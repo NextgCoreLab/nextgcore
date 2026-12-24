@@ -7,12 +7,14 @@
 //!   - **ContextStatus** subscriptions (SMF-facing): resource path
 //!     `/mbs-sessions/contexts/subscriptions`.
 //!
-//! Both are stored as bare subscription documents (serde_json::Value) together
-//! with derived fast-path fields (notifyUri, event_types, mbsSessionId key).
-//! RFC 6902 PATCH (PATCH /subscriptions/{id}) mutates the document in-place and
-//! re-derives the fast-path fields, returning the modified document as the 200 body.
+//! Both are stored as bare subscription documents (serde_json::Value) with the
+//! fields derived from them (see [`SubEntry::from_document`]). A PATCH changes the
+//! document and derives them again. A subscription ends at its expiry time, with
+//! its session, or when the subscriber deletes it.
 
-use crate::types::{MbsSessionId, PatchItem};
+use crate::context::{unix_to_rfc3339, MbsSession};
+use crate::service_info::{self, Refusal};
+use crate::types::MbsSessionId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -88,7 +90,7 @@ pub struct StatusSubscribeReqData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusSubscribeRspData {
-    pub subscription: MbsSessionSubscription,
+    pub subscription: serde_json::Value,
 }
 
 /// POST /mbs-sessions/contexts/subscriptions body (TS 29.532 §5.3.2.9).
@@ -102,7 +104,19 @@ pub struct ContextStatusSubscribeReqData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextStatusSubscribeRspData {
-    pub subscription: ContextStatusSubscription,
+    pub subscription: serde_json::Value,
+    /// The immediate reports the consumer asked for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub report_list: Vec<ContextStatusEventReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mbs_context_info: Option<MbsContextInfo>,
+}
+
+/// TS 29.532 `MbsContextInfo`, the members this MB-SMF knows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MbsContextInfo {
+    pub mbs_service_area: serde_json::Value,
 }
 
 // ---------------------------------------------------------------------------
@@ -146,6 +160,57 @@ pub struct StatusNotifyReqData {
 pub struct ContextStatusEventReport {
     pub event_type: String,
     pub time_stamp: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qos_info: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_info: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mbs_service_area: Option<serde_json::Value>,
+}
+
+impl ContextStatusEventReport {
+    /// A report of `event_type` at `now` (Unix seconds), without its details.
+    pub fn new(event_type: &str, now: u64) -> Self {
+        Self {
+            event_type: event_type.to_string(),
+            time_stamp: unix_to_rfc3339(now),
+            qos_info: None,
+            status_info: None,
+            mbs_service_area: None,
+        }
+    }
+
+    /// What `session` has to say on `event_type`: its current status, or with
+    /// `before`, what changed since. `None` when that is nothing.
+    pub fn of(
+        event_type: &str,
+        session: &MbsSession,
+        before: Option<&MbsSession>,
+        now: u64,
+    ) -> Option<Self> {
+        let mut report = Self::new(event_type, now);
+        match event_type {
+            "QOS_INFO" => {
+                let old = before.map_or(&[][..], |b| &b.qos_flows[..]);
+                report.qos_info = Some(service_info::qos_info(old, &session.qos_flows)?);
+            }
+            "STATUS_INFO" => {
+                let status = |s: &MbsSession| service_info::activity_status(s.state);
+                if before.is_some_and(|b| status(b) == status(session)) {
+                    return None;
+                }
+                report.status_info = Some(status(session).to_string());
+            }
+            "SERVICE_AREA_INFO" => {
+                if before.is_some_and(|b| b.service_area == session.service_area) {
+                    return None;
+                }
+                report.mbs_service_area = Some(session.service_area.clone()?);
+            }
+            _ => return None,
+        }
+        Some(report)
+    }
 }
 
 /// Body POSTed to the subscriber's notifyUri for a ContextStatus event
@@ -162,17 +227,58 @@ pub struct ContextStatusNotifyReqData {
 // In-memory subscription store
 // ---------------------------------------------------------------------------
 
+/// The two subscription families.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    /// `MbsSessionSubscription`, for the NEF, MBSF or AF.
+    Status,
+    /// `ContextStatusSubscription`, for the SMF.
+    ContextStatus,
+}
+
+/// The ContextStatus events that report a change of the session.
+pub const CHANGE_EVENTS: [&str; 3] = ["QOS_INFO", "STATUS_INFO", "SERVICE_AREA_INFO"];
+
+impl Family {
+    /// Whether this MB-SMF ever reports `event`. Another one is left out of the
+    /// accepted list (TS 29.532 §5.3.2.9.2).
+    fn reports(self, event: &str) -> bool {
+        match self {
+            Self::Status => event == "BROADCAST_DELIVERY_STATUS",
+            Self::ContextStatus => event == "SESSION_RELEASE" || CHANGE_EVENTS.contains(&event),
+        }
+    }
+}
+
+/// How long a subscription lives at most when the operator sets nothing: a day.
+pub const DEFAULT_MAX_SUBSCRIPTION_SECS: u64 = 86_400;
+
+/// One event a subscription still waits for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingEvent {
+    pub event_type: String,
+    /// `reportingMode` `ONE_TIME`: reported once, then no more.
+    pub one_time: bool,
+    /// `immediateReportInd`: its current status goes in the response.
+    pub immediate: bool,
+}
+
 /// A single subscription document held in the store.
 #[derive(Debug, Clone)]
 pub struct SubEntry {
+    pub family: Family,
     pub notify_uri: String,
     pub notify_correlation_id: Option<String>,
-    /// Empty means "all events".
-    pub event_types: Vec<String>,
-    /// Normalized mbsSessionId for ContextStatus keying; None = match all sessions.
-    pub mbs_session_id: Option<serde_json::Value>,
+    /// The events still to be reported; an event not listed is not.
+    pub events: Vec<WaitingEvent>,
+    /// When the subscription ends (Unix seconds).
+    pub expires_at: u64,
+    /// The MBS session subscribed to. `None` (a document that names none)
+    /// matches no session.
+    pub mbs_session_id: Option<MbsSessionId>,
     /// Bare subscription document (MbsSessionSubscription or ContextStatusSubscription
-    /// serialized to JSON) — the source of truth for PATCH echo.
+    /// serialized to JSON), as accepted: only the events this MB-SMF reports, and
+    /// the expiry time it grants.
     pub document: serde_json::Value,
     /// #1865: the verified NF Instance ID of the consumer that subscribed, the
     /// only one that may modify or unsubscribe (TS 33.501 §13.4.1). `None`
@@ -180,48 +286,134 @@ pub struct SubEntry {
     pub owner: Option<String>,
 }
 
+fn refuse(cause: &'static str, detail: impl Into<String>) -> Refusal {
+    Refusal {
+        detail: detail.into(),
+        cause,
+    }
+}
+
 impl SubEntry {
-    /// Returns true when this subscription should receive `event_type`.
-    pub fn matches(&self, event_type: &str) -> bool {
-        self.event_types.is_empty() || self.event_types.iter().any(|e| e == event_type)
-    }
-
-    /// Returns true when this subscription's session key matches `key`.
-    /// A subscription with no session key matches any session.
-    pub fn matches_session(&self, key: &Option<serde_json::Value>) -> bool {
-        match (&self.mbs_session_id, key) {
-            (Some(a), Some(b)) => a == b,
-            (Some(_), None) => true,
-            (None, _) => true,
+    /// The subscription `document` describes, as this MB-SMF accepts it at `now`:
+    /// the events it reports, for at most `max_secs`.
+    pub fn from_document(
+        family: Family,
+        document: &serde_json::Value,
+        owner: Option<String>,
+        now: u64,
+        max_secs: u64,
+    ) -> Result<Self, Refusal> {
+        fn typed<T: Serialize + serde::de::DeserializeOwned>(
+            document: &serde_json::Value,
+        ) -> Result<serde_json::Value, Refusal> {
+            serde_json::from_value::<T>(document.clone())
+                .and_then(serde_json::to_value)
+                .map_err(|e| refuse("INVALID_MSG_FORMAT", format!("subscription: {e}")))
         }
+        let mut document = match family {
+            Family::Status => typed::<MbsSessionSubscription>(document)?,
+            Family::ContextStatus => typed::<ContextStatusSubscription>(document)?,
+        };
+        let text = |name: &str| {
+            document
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        };
+        let notify_uri = text("notifyUri")
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| refuse("MANDATORY_IE_MISSING", "subscription needs a notifyUri"))?;
+        let notify_correlation_id = text("notifyCorrelationId");
+        let limit = now.saturating_add(max_secs);
+        let expires_at = match text("expiryTime") {
+            None => limit,
+            Some(t) => nextgcore_sbi::datetime::rfc3339_to_epoch(&t)
+                .filter(|at| *at > now)
+                .ok_or_else(|| {
+                    refuse(
+                        "OPTIONAL_IE_INCORRECT",
+                        "expiryTime is not a date-time in the future",
+                    )
+                })?
+                .min(limit),
+        };
+        document["expiryTime"] = unix_to_rfc3339(expires_at).into();
+
+        let mut events = Vec::new();
+        if let Some(list) = document["eventList"].as_array_mut() {
+            if list.is_empty() {
+                return Err(refuse(
+                    "MANDATORY_IE_MISSING",
+                    "subscription needs an eventList",
+                ));
+            }
+            list.retain(|e| e["eventType"].as_str().is_some_and(|t| family.reports(t)));
+            events.extend(list.iter().map(|e| WaitingEvent {
+                event_type: e["eventType"].as_str().unwrap_or_default().to_string(),
+                one_time: e["reportingMode"] == "ONE_TIME",
+                immediate: e["immediateReportInd"] == true,
+            }));
+        }
+        if events.is_empty() {
+            return Err(refuse(
+                "MANDATORY_IE_INCORRECT",
+                "none of the events in eventList is reported by this MB-SMF",
+            ));
+        }
+        let mbs_session_id = document
+            .get("mbsSessionId")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        Ok(Self {
+            family,
+            notify_uri,
+            notify_correlation_id,
+            events,
+            expires_at,
+            mbs_session_id,
+            document,
+            owner,
+        })
     }
 
-    /// Re-sync derived fast-path fields from the stored document after a PATCH.
-    pub fn refresh_from_document(&mut self) {
-        let d = &self.document;
-        self.notify_uri = d
-            .get("notifyUri")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&self.notify_uri)
-            .to_string();
-        self.notify_correlation_id = d
-            .get("notifyCorrelationId")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        self.event_types = d
-            .get("eventList")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|e| {
-                        e.get("eventType")
-                            .and_then(|t| t.as_str())
-                            .map(|s| s.to_string())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        self.mbs_session_id = d.get("mbsSessionId").cloned();
+    /// Make this the subscription of `session`: one in a session create does not
+    /// name it (TS 29.571 Table 5.9.4.7-1).
+    pub fn for_session(mut self, session: MbsSessionId) -> Self {
+        self.document["mbsSessionId"] = serde_json::to_value(&session).unwrap_or_default();
+        self.mbs_session_id = Some(session);
+        self
+    }
+
+    /// The immediate reports asked for, from the present state of `session`. An
+    /// event reported here whose mode is one-time is done (TS 29.532 §5.3.2.9.2).
+    pub fn immediate_reports(
+        &mut self,
+        session: &MbsSession,
+        now: u64,
+    ) -> Vec<ContextStatusEventReport> {
+        let mut reports = Vec::new();
+        self.events.retain(|e| {
+            let report = e
+                .immediate
+                .then(|| ContextStatusEventReport::of(&e.event_type, session, None, now))
+                .flatten();
+            let done = e.one_time && report.is_some();
+            reports.extend(report);
+            !done
+        });
+        reports
+    }
+
+    /// Whether `event_type` is still to be reported.
+    pub fn matches(&self, event_type: &str) -> bool {
+        self.events.iter().any(|e| e.event_type == event_type)
+    }
+
+    /// Whether this subscription is for `session` (#3111). The session is not
+    /// optional: an event always belongs to one.
+    pub fn matches_session(&self, session: &MbsSessionId) -> bool {
+        self.mbs_session_id
+            .as_ref()
+            .is_some_and(|named| named.same_session(session))
     }
 }
 
@@ -262,23 +454,79 @@ impl SubscriptionStore {
         self.entries.get(id)
     }
 
-    /// Apply a JSON Patch (RFC 6902 subset) to the subscription document;
-    /// re-syncs derived fields and returns the modified bare document.
-    /// Returns None if the subscription does not exist.
-    pub fn patch(&mut self, id: &str, ops: &[PatchItem]) -> Option<serde_json::Value> {
-        let e = self.entries.get_mut(id)?;
-        json_patch_apply(&mut e.document, ops);
-        e.refresh_from_document();
-        Some(e.document.clone())
+    /// Apply the RFC 6902 `patch` to subscription `id`, all of it or nothing, and
+    /// return the document as accepted. `None`: no such subscription.
+    ///
+    /// The MBS session is not one of the attributes a consumer may change
+    /// (TS 29.532 §5.3.2.6.3, §5.3.2.9.3).
+    pub fn patch(
+        &mut self,
+        id: &str,
+        patch: &serde_json::Value,
+        now: u64,
+        max_secs: u64,
+    ) -> Option<Result<serde_json::Value, Refusal>> {
+        self.purge_expired(now);
+        let entry = self.entries.get_mut(id)?;
+        let mut document = entry.document.clone();
+        if let Err(e) = nextgcore_sbi::json_patch::apply_patch(&mut document, patch) {
+            return Some(Err(refuse(
+                "OPTIONAL_IE_INCORRECT",
+                format!("PatchData: {e}"),
+            )));
+        }
+        if document.get("mbsSessionId") != entry.document.get("mbsSessionId") {
+            return Some(Err(refuse(
+                "OPTIONAL_IE_INCORRECT",
+                "mbsSessionId of a subscription cannot be changed",
+            )));
+        }
+        let same_events = document.get("eventList") == entry.document.get("eventList");
+        let owner = entry.owner.clone();
+        Some(
+            SubEntry::from_document(entry.family, &document, owner, now, max_secs).map(
+                |mut new| {
+                    // What was reported once stays so, unless the events are set anew.
+                    if same_events {
+                        new.events = std::mem::take(&mut entry.events);
+                    }
+                    *entry = new;
+                    entry.document.clone()
+                },
+            ),
+        )
     }
 
-    /// Collect all entries that match `event_type` and `session` key.
-    pub fn matching(&self, event_type: &str, session: &Option<serde_json::Value>) -> Vec<SubEntry> {
-        self.entries
-            .values()
-            .filter(|e| e.matches(event_type) && e.matches_session(session))
-            .cloned()
-            .collect()
+    /// The subscriptions `event_type` of `session` is to be reported to. A
+    /// one-time event is reported with this, so it is not returned again.
+    pub fn take_matching(
+        &mut self,
+        event_type: &str,
+        session: &MbsSessionId,
+        now: u64,
+    ) -> Vec<SubEntry> {
+        self.purge_expired(now);
+        let mut matching = Vec::new();
+        for entry in self.entries.values_mut() {
+            if entry.matches(event_type) && entry.matches_session(session) {
+                matching.push(entry.clone());
+                entry
+                    .events
+                    .retain(|e| !(e.one_time && e.event_type == event_type));
+            }
+        }
+        matching
+    }
+
+    /// `session` is gone, and its subscriptions with it: a later session with the
+    /// same TMGI is another one.
+    pub fn end_session(&mut self, session: &MbsSessionId) {
+        self.entries.retain(|_, e| !e.matches_session(session));
+    }
+
+    /// Drop the subscriptions whose expiry time has come.
+    pub fn purge_expired(&mut self, now: u64) {
+        self.entries.retain(|_, e| e.expires_at > now);
     }
 
     /// Number of active subscriptions.
@@ -288,60 +536,6 @@ impl SubscriptionStore {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Minimal RFC 6902 JSON Patch applier (top-level + one-level object paths)
-// ---------------------------------------------------------------------------
-
-fn json_patch_apply(doc: &mut serde_json::Value, ops: &[PatchItem]) {
-    for op in ops {
-        match op.op.as_str() {
-            "remove" => {
-                let (parent_opt, key_opt) = split_pointer(doc, &op.path);
-                if let (Some(parent), Some(key)) = (parent_opt, key_opt) {
-                    if let Some(m) = parent.as_object_mut() {
-                        m.remove(&key);
-                    }
-                }
-            }
-            "add" | "replace" => {
-                if let Some(val) = &op.value {
-                    let val = val.clone();
-                    let (parent_opt, key_opt) = split_pointer(doc, &op.path);
-                    if let (Some(parent), Some(key)) = (parent_opt, key_opt) {
-                        if let Some(m) = parent.as_object_mut() {
-                            m.insert(key, val);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Split a JSON Pointer path (RFC 6901) into the mutable parent Value and
-/// the final key string. Handles top-level (`/key`) and one-level (`/a/b`).
-/// Returns `(None, None)` for empty or unparseable paths.
-fn split_pointer<'a>(
-    doc: &'a mut serde_json::Value,
-    path: &str,
-) -> (Option<&'a mut serde_json::Value>, Option<String>) {
-    let path = path.trim_start_matches('/');
-    if path.is_empty() {
-        return (None, None);
-    }
-    if let Some(slash) = path.find('/') {
-        let parent_ptr = format!("/{}", &path[..slash]);
-        let key = path[slash + 1..].to_string();
-        if key.is_empty() {
-            return (None, None);
-        }
-        (doc.pointer_mut(&parent_ptr), Some(key))
-    } else {
-        (Some(doc), Some(path.to_string()))
     }
 }
 
@@ -417,17 +611,44 @@ mod tests {
     use super::*;
     use crate::types;
 
-    // ---- SubscriptionStore helpers ----
+    const NOW: u64 = 1_900_000_000;
 
-    fn entry(uri: &str, corr: &str) -> SubEntry {
-        SubEntry {
-            notify_uri: uri.to_string(),
-            notify_correlation_id: Some(corr.to_string()),
-            event_types: vec![],
-            mbs_session_id: None,
-            document: serde_json::json!({}),
-            owner: None,
-        }
+    fn session(service: &str) -> serde_json::Value {
+        serde_json::json!({ "tmgi": { "mbsServiceId": service,
+                                      "plmnId": { "mcc": "001", "mnc": "01" } } })
+    }
+
+    fn id_of(service: &str) -> MbsSessionId {
+        serde_json::from_value(session(service)).unwrap()
+    }
+
+    /// A ContextStatus subscription of `service` to `events`, known by `corr`.
+    fn document(service: &str, corr: &str, events: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "nfcInstanceId": "smf-1", "mbsSessionId": session(service),
+                            "eventList": events, "notifyUri": "http://a/cb",
+                            "notifyCorrelationId": corr })
+    }
+
+    fn entry_of(document: &serde_json::Value) -> Result<SubEntry, Refusal> {
+        SubEntry::from_document(Family::ContextStatus, document, None, NOW, 3600)
+    }
+
+    fn entry(service: &str, corr: &str) -> SubEntry {
+        let events = serde_json::json!([{ "eventType": "SESSION_RELEASE" }]);
+        entry_of(&document(service, corr, events)).unwrap()
+    }
+
+    fn reported_to(
+        store: &mut SubscriptionStore,
+        event: &str,
+        service: &str,
+        now: u64,
+    ) -> Vec<String> {
+        store
+            .take_matching(event, &id_of(service), now)
+            .into_iter()
+            .filter_map(|e| e.notify_correlation_id)
+            .collect()
     }
 
     // ---- SubscriptionStore CRUD ----
@@ -435,7 +656,7 @@ mod tests {
     #[test]
     fn test_store_add_remove() {
         let mut store = SubscriptionStore::new();
-        let id = store.add(entry("http://a/cb", "c1"));
+        let id = store.add(entry("010203", "c1"));
         assert_eq!(store.len(), 1);
         assert!(store.get(&id).is_some());
 
@@ -445,65 +666,182 @@ mod tests {
         assert!(!store.remove(&id));
     }
 
+    /// #3112: a PATCH is applied as RFC 6902 has it, or refused and nothing is.
     #[test]
-    fn test_store_update() {
+    fn a_patched_subscription_is_checked_like_a_new_one_3112() {
         let mut store = SubscriptionStore::new();
-        // Build an entry with a real document so patch can update it.
-        let doc = serde_json::json!({
-            "notifyUri": "http://a/cb",
-            "notifyCorrelationId": "c1",
-            "eventList": []
-        });
-        let id = store.add(SubEntry {
-            notify_uri: "http://a/cb".to_string(),
-            notify_correlation_id: Some("c1".to_string()),
-            event_types: vec![],
-            mbs_session_id: None,
-            document: doc,
-            owner: None,
-        });
-
-        // Patch replaces notifyCorrelationId.
-        let ops = vec![PatchItem {
-            op: "replace".to_string(),
-            path: "/notifyCorrelationId".to_string(),
-            from: None,
-            value: Some(serde_json::json!("c2")),
-        }];
-        let result = store.patch(&id, &ops);
-        assert!(result.is_some());
+        let id = store.add(entry("010203", "c1"));
+        let set = |path: &str, value: serde_json::Value| serde_json::json!([{ "op": "add", "path": path, "value": value }]);
+        let doc = store
+            .patch(&id, &set("/notifyCorrelationId", "c2".into()), NOW, 3600)
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc["notifyCorrelationId"], "c2");
         assert_eq!(
-            store.get(&id).unwrap().notify_correlation_id.as_deref(),
-            Some("c2")
+            reported_to(&mut store, "SESSION_RELEASE", "010203", NOW),
+            ["c2"]
         );
 
-        // Patch on unknown id returns None.
-        assert!(store.patch("nonexistent", &ops).is_none());
+        for (bad, why) in [
+            (set("/mbsSessionId", session("ffffff")), "another session"),
+            (
+                serde_json::json!([{ "op": "remove", "path": "/mbsSessionId" }]),
+                "no session",
+            ),
+            (
+                serde_json::json!([{ "op": "remove", "path": "/notifyUri" }]),
+                "no notifyUri",
+            ),
+            (set("/eventList", serde_json::json!([])), "no event"),
+            (
+                set("/expiryTime", unix_to_rfc3339(NOW - 1).into()),
+                "expired",
+            ),
+            (
+                serde_json::json!([{ "op": "replace", "path": "/nothing", "value": 1 }]),
+                "no target",
+            ),
+        ] {
+            assert!(store.patch(&id, &bad, NOW, 3600).unwrap().is_err(), "{why}");
+            assert_eq!(store.get(&id).unwrap().document, doc, "{why}");
+        }
+        assert!(store
+            .patch(
+                "nonexistent",
+                &set("/notifyCorrelationId", "c".into()),
+                NOW,
+                3600
+            )
+            .is_none());
     }
 
     #[test]
     fn test_store_matching_event_filter() {
         let mut store = SubscriptionStore::new();
-        // Sub A: all events (empty event_types).
-        store.add(entry("http://a/cb", "ca"));
-        // Sub B: only SESSION_RELEASE.
+        store.add(entry("010203", "release"));
+        let both =
+            serde_json::json!([{ "eventType": "SESSION_RELEASE" }, { "eventType": "QOS_INFO" }]);
+        store.add(entry_of(&document("010203", "both", both)).unwrap());
+
+        let mut release = reported_to(&mut store, "SESSION_RELEASE", "010203", NOW);
+        release.sort();
+        assert_eq!(release, ["both", "release"]);
+        assert_eq!(reported_to(&mut store, "QOS_INFO", "010203", NOW), ["both"]);
+    }
+
+    /// #3111: an event of a session reaches the subscriptions that name this
+    /// session, and one that names none gets nothing.
+    #[test]
+    fn a_subscription_gets_the_events_of_its_own_session_only_3111() {
+        let mut store = SubscriptionStore::new();
+        store.add(entry("010203", "a"));
+        store.add(entry("0a0b0c", "b"));
         store.add(SubEntry {
-            notify_uri: "http://b/cb".to_string(),
-            notify_correlation_id: Some("cb".to_string()),
-            event_types: vec!["SESSION_RELEASE".to_string()],
             mbs_session_id: None,
-            document: serde_json::json!({}),
-            owner: None,
+            ..entry("010203", "none")
         });
+        for (service, expected) in [
+            ("010203", vec!["a"]),
+            ("0A0B0C", vec!["b"]),
+            ("ffffff", vec![]),
+        ] {
+            let got = reported_to(&mut store, "SESSION_RELEASE", service, NOW);
+            assert_eq!(got, expected, "{service}");
+        }
+        store.end_session(&id_of("010203"));
+        assert_eq!(store.len(), 2, "only the subscription of that session ends");
+    }
 
-        // Both A and B match SESSION_RELEASE.
-        let release = store.matching("SESSION_RELEASE", &None);
-        assert_eq!(release.len(), 2);
+    /// #3112: a subscription ends at its expiry time, which is the operator's
+    /// limit unless the consumer asks for less.
+    #[test]
+    fn a_subscription_ends_at_its_expiry_time_3112() {
+        let mut store = SubscriptionStore::new();
+        for (corr, asked, granted) in [
+            ("none", None, NOW + 3600),
+            ("less", Some(NOW + 60), NOW + 60),
+            ("more", Some(NOW + 9999), NOW + 3600),
+        ] {
+            let mut doc = entry("010203", corr).document;
+            doc.as_object_mut().unwrap().remove("expiryTime");
+            if let Some(at) = asked {
+                doc["expiryTime"] = unix_to_rfc3339(at).into();
+            }
+            let entry = entry_of(&doc).unwrap();
+            assert_eq!(entry.expires_at, granted, "{corr}");
+            assert_eq!(
+                entry.document["expiryTime"],
+                unix_to_rfc3339(granted),
+                "{corr}"
+            );
+            store.add(entry);
+        }
+        for bad in ["yesterday", "2001-01-01T00:00:00Z"] {
+            let mut doc = entry("010203", "bad").document;
+            doc["expiryTime"] = bad.into();
+            assert_eq!(
+                entry_of(&doc).unwrap_err().cause,
+                "OPTIONAL_IE_INCORRECT",
+                "{bad}"
+            );
+        }
 
-        // Only A (all-events) matches QOS_INFO.
-        let qos = store.matching("QOS_INFO", &None);
-        assert_eq!(qos.len(), 1);
-        assert_eq!(qos[0].notify_uri, "http://a/cb");
+        assert_eq!(
+            reported_to(&mut store, "SESSION_RELEASE", "010203", NOW + 59).len(),
+            3
+        );
+        let mut left = reported_to(&mut store, "SESSION_RELEASE", "010203", NOW + 60);
+        left.sort();
+        assert_eq!(left, ["more", "none"]);
+        assert_eq!(store.len(), 2, "gone, not only silent");
+        assert!(reported_to(&mut store, "SESSION_RELEASE", "010203", NOW + 3600).is_empty());
+        assert!(store.is_empty());
+    }
+
+    /// #3112: a one-time event is reported once; another PATCH does not renew it,
+    /// setting the events does.
+    #[test]
+    fn a_one_time_event_is_reported_once_3112() {
+        let mut store = SubscriptionStore::new();
+        let events = serde_json::json!([
+            { "eventType": "QOS_INFO", "reportingMode": "ONE_TIME" },
+            { "eventType": "SESSION_RELEASE", "reportingMode": "CONTINUOUS" },
+        ]);
+        let id = store.add(entry_of(&document("010203", "c", events.clone())).unwrap());
+        let reports = |store: &mut SubscriptionStore, event: &str| {
+            reported_to(store, event, "010203", NOW).len()
+        };
+        assert_eq!(reports(&mut store, "QOS_INFO"), 1);
+        assert_eq!(reports(&mut store, "QOS_INFO"), 0);
+        assert_eq!(reports(&mut store, "SESSION_RELEASE"), 1);
+        assert_eq!(reports(&mut store, "SESSION_RELEASE"), 1);
+
+        let mut patch = |path: &str, value: serde_json::Value| {
+            let ops = serde_json::json!([{ "op": "add", "path": path, "value": value }]);
+            store.patch(&id, &ops, NOW, 3600).unwrap().unwrap();
+            reports(&mut store, "QOS_INFO")
+        };
+        assert_eq!(patch("/notifyUri", "http://b/cb".into()), 0);
+        let mut renewed = events;
+        renewed.as_array_mut().unwrap().reverse();
+        assert_eq!(patch("/eventList", renewed), 1);
+    }
+
+    /// #3112: an event this MB-SMF never reports is left out of the accepted list.
+    #[test]
+    fn an_event_that_is_never_reported_is_not_accepted_3112() {
+        let events = serde_json::json!([
+            { "eventType": "MULT_TRANS_ADD_CHANGE" },
+            { "eventType": "STATUS_INFO" },
+        ]);
+        let entry = entry_of(&document("010203", "c", events)).unwrap();
+        assert_eq!(
+            entry.document["eventList"],
+            serde_json::json!([{ "eventType": "STATUS_INFO" }])
+        );
+        assert!(!entry.matches("MULT_TRANS_ADD_CHANGE"));
+        let none = serde_json::json!([{ "eventType": "MULT_TRANS_ADD_CHANGE" }]);
+        assert!(entry_of(&document("010203", "c", none)).is_err());
     }
 
     // ---- extract_path ----
@@ -514,33 +852,6 @@ mod tests {
         assert_eq!(extract_path("https://host:443/notify"), "/notify");
         assert_eq!(extract_path("http://host:8080"), "/");
         assert_eq!(extract_path("/direct/path"), "/direct/path");
-    }
-
-    // ---- SubEntry.matches ----
-
-    #[test]
-    fn test_sub_entry_matches() {
-        let all_events = SubEntry {
-            notify_uri: "u".to_string(),
-            notify_correlation_id: None,
-            event_types: vec![],
-            mbs_session_id: None,
-            document: serde_json::json!({}),
-            owner: None,
-        };
-        assert!(all_events.matches("SESSION_RELEASE"));
-        assert!(all_events.matches("QOS_INFO"));
-
-        let release_only = SubEntry {
-            event_types: vec!["SESSION_RELEASE".to_string()],
-            notify_uri: all_events.notify_uri.clone(),
-            notify_correlation_id: None,
-            mbs_session_id: None,
-            document: serde_json::json!({}),
-            owner: None,
-        };
-        assert!(release_only.matches("SESSION_RELEASE"));
-        assert!(!release_only.matches("QOS_INFO"));
     }
 
     // ---- StatusSubscribeReqData serde ----
@@ -628,10 +939,7 @@ mod tests {
     #[test]
     fn test_context_status_notify_req_roundtrip() {
         let n = ContextStatusNotifyReqData {
-            report_list: vec![ContextStatusEventReport {
-                event_type: "SESSION_RELEASE".to_string(),
-                time_stamp: "2026-06-28T00:00:00Z".to_string(),
-            }],
+            report_list: vec![ContextStatusEventReport::new("SESSION_RELEASE", NOW)],
             notify_correlation_id: None,
         };
         let json = serde_json::to_string(&n).unwrap();

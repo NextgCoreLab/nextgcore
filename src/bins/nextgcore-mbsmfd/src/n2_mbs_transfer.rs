@@ -13,6 +13,7 @@
 //! every parser, against octets derived by hand from TS 38.413 and X.691
 //! (`golden`), not against either encoder.
 
+use crate::service_info::MbsQosFlow;
 use nextgcore_ngap_gen::generated as g;
 
 /// A TMGI as its two halves: the PLMN identity (TS 24.008 BCD) and the MBS
@@ -116,45 +117,15 @@ pub(crate) struct SharedMulticastTunnel {
 const MAX_QFI: u8 = 63;
 
 /// `MBS-DistributionSetupResponseTransfer` (TS 38.413 §9.3.5.8): no MBS Area
-/// Session ID, the shared multicast tunnel, one QoS flow with a standardized
-/// 5QI and ARP 8 / shall-not-trigger / not-pre-emptable, status activated.
+/// Session ID, the shared multicast tunnel, the session's QoS flows, status
+/// activated.
 pub(crate) fn setup_response_transfer(
     tmgi: NgapTmgi,
     tunnel: SharedMulticastTunnel,
-    qfi: u8,
-    five_qi: u8,
+    flows: &[MbsQosFlow],
 ) -> Result<Vec<u8>, TransferError> {
     const WHAT: &str = "MBS-DistributionSetupResponseTransfer";
-    if qfi > MAX_QFI {
-        return Err(TransferError(format!("{WHAT}: QFI {qfi} > {MAX_QFI}")));
-    }
-    let flow = g::MBS_QoSFlowsToBeSetupItem {
-        mb_sqos_flow_identifier: g::QosFlowIdentifier(qfi),
-        mb_sqos_flow_level_qos_parameters: g::QosFlowLevelQosParameters {
-            qos_characteristics: g::QosCharacteristics::NonDynamic5QI(g::NonDynamic5QIDescriptor {
-                five_qi: g::FiveQI(five_qi),
-                priority_level_qos: None,
-                averaging_window: None,
-                maximum_data_burst_volume: None,
-                ie_extensions: None,
-            }),
-            allocation_and_retention_priority: g::AllocationAndRetentionPriority {
-                priority_level_arp: g::PriorityLevelARP(8),
-                pre_emption_capability: g::Pre_emptionCapability(
-                    g::Pre_emptionCapability::SHALL_NOT_TRIGGER_PRE_EMPTION,
-                ),
-                pre_emption_vulnerability: g::Pre_emptionVulnerability(
-                    g::Pre_emptionVulnerability::NOT_PRE_EMPTABLE,
-                ),
-                ie_extensions: None,
-            },
-            gbr_qos_information: None,
-            reflective_qos_attribute: None,
-            additional_qos_flow_information: None,
-            ie_extensions: None,
-        },
-        ie_extensions: None,
-    };
+    let flows = qos_flow_list(WHAT, flows)?;
     encode(
         WHAT,
         &g::MBS_DistributionSetupResponseTransfer {
@@ -166,7 +137,7 @@ pub(crate) fn setup_response_transfer(
                 gtp_teid: g::GTP_TEID(tunnel.teid.to_be_bytes().to_vec()),
                 ie_extensions: None,
             }),
-            mbs_qo_s_flows_to_be_setup_list: g::MBS_QoSFlowsToBeSetupList(vec![flow]),
+            mbs_qo_s_flows_to_be_setup_list: flows,
             mbs_session_status: g::MBSSessionStatus(g::MBSSessionStatus::ACTIVATED),
             mbs_service_area: None,
             ie_extensions: None,
@@ -174,30 +145,64 @@ pub(crate) fn setup_response_transfer(
     )
 }
 
-/// One MBS QoS flow with a standardized 5QI and ARP 8 / shall-not-trigger /
-/// not-pre-emptable, as every transfer this MB-SMF builds carries it.
-fn mbs_qos_flow(qfi: u8, five_qi: u8) -> g::MBS_QoSFlowsToBeSetupItem {
+/// The MBS QoS Flows To Be Setup List (TS 38.413 §9.3.1.236) for `flows`.
+fn qos_flow_list(
+    what: &str,
+    flows: &[MbsQosFlow],
+) -> Result<g::MBS_QoSFlowsToBeSetupList, TransferError> {
+    if flows.is_empty() {
+        return Err(TransferError(format!("{what}: no QoS flow")));
+    }
+    if let Some(f) = flows.iter().find(|f| f.qfi > MAX_QFI) {
+        return Err(TransferError(format!("{what}: QFI {} > {MAX_QFI}", f.qfi)));
+    }
+    Ok(g::MBS_QoSFlowsToBeSetupList(
+        flows.iter().map(mbs_qos_flow).collect(),
+    ))
+}
+
+/// One MBS QoS flow with a standardized or pre-configured 5QI.
+fn mbs_qos_flow(flow: &MbsQosFlow) -> g::MBS_QoSFlowsToBeSetupItem {
+    // An MBS session has no uplink user plane; the uplink rates are mandatory in
+    // the IE (TS 38.413 §9.3.1.10).
+    let gbr_qos_information = flow.gbr.map(|gbr| g::GBR_QosInformation {
+        maximum_flow_bit_rate_dl: nextgcore_ngap_gen::bit_rate(gbr.maximum),
+        maximum_flow_bit_rate_ul: nextgcore_ngap_gen::bit_rate(0),
+        guaranteed_flow_bit_rate_dl: nextgcore_ngap_gen::bit_rate(gbr.guaranteed),
+        guaranteed_flow_bit_rate_ul: nextgcore_ngap_gen::bit_rate(0),
+        notification_control: None,
+        maximum_packet_loss_rate_dl: None,
+        maximum_packet_loss_rate_ul: None,
+        ie_extensions: None,
+    });
     g::MBS_QoSFlowsToBeSetupItem {
-        mb_sqos_flow_identifier: g::QosFlowIdentifier(qfi),
+        mb_sqos_flow_identifier: g::QosFlowIdentifier(flow.qfi),
         mb_sqos_flow_level_qos_parameters: g::QosFlowLevelQosParameters {
             qos_characteristics: g::QosCharacteristics::NonDynamic5QI(g::NonDynamic5QIDescriptor {
-                five_qi: g::FiveQI(five_qi),
+                five_qi: g::FiveQI(flow.five_qi),
                 priority_level_qos: None,
-                averaging_window: None,
+                averaging_window: flow
+                    .gbr
+                    .and_then(|gbr| gbr.averaging_window)
+                    .map(g::AveragingWindow),
                 maximum_data_burst_volume: None,
                 ie_extensions: None,
             }),
             allocation_and_retention_priority: g::AllocationAndRetentionPriority {
-                priority_level_arp: g::PriorityLevelARP(8),
-                pre_emption_capability: g::Pre_emptionCapability(
-                    g::Pre_emptionCapability::SHALL_NOT_TRIGGER_PRE_EMPTION,
-                ),
-                pre_emption_vulnerability: g::Pre_emptionVulnerability(
-                    g::Pre_emptionVulnerability::NOT_PRE_EMPTABLE,
-                ),
+                priority_level_arp: g::PriorityLevelARP(flow.arp.priority_level),
+                pre_emption_capability: g::Pre_emptionCapability(if flow.arp.may_preempt {
+                    g::Pre_emptionCapability::MAY_TRIGGER_PRE_EMPTION
+                } else {
+                    g::Pre_emptionCapability::SHALL_NOT_TRIGGER_PRE_EMPTION
+                }),
+                pre_emption_vulnerability: g::Pre_emptionVulnerability(if flow.arp.preemptable {
+                    g::Pre_emptionVulnerability::PRE_EMPTABLE
+                } else {
+                    g::Pre_emptionVulnerability::NOT_PRE_EMPTABLE
+                }),
                 ie_extensions: None,
             },
-            gbr_qos_information: None,
+            gbr_qos_information,
             reflective_qos_attribute: None,
             additional_qos_flow_information: None,
             ie_extensions: None,
@@ -209,17 +214,14 @@ fn mbs_qos_flow(qfi: u8, five_qi: u8) -> g::MBS_QoSFlowsToBeSetupItem {
 /// `MBSSessionSetupOrModRequestTransfer` (TS 38.413 §9.3.5.x,
 /// `ngap-17.9.asn:7425`): the N2 MBS SM container of a broadcast
 /// Namf_MBSBroadcast_ContextCreate (TS 23.247 §7.3.1 step 2: "N2 SM information
-/// ([LL SSM], 5G QoS Profile)"), #1796. Carries the session's one MBS QoS flow.
+/// ([LL SSM], 5G QoS Profile)"), #1796. Carries the session's MBS QoS flows.
 /// The LL SSM (`MBS-SessionTNLInfo5GC`) is optional and not included: without
 /// it the NG-RAN uses N3mb unicast transport (step 5b).
 pub(crate) fn setup_or_mod_request_transfer(
-    qfi: u8,
-    five_qi: u8,
+    flows: &[MbsQosFlow],
 ) -> Result<Vec<u8>, TransferError> {
     const WHAT: &str = "MBSSessionSetupOrModRequestTransfer";
-    if qfi > MAX_QFI {
-        return Err(TransferError(format!("{WHAT}: QFI {qfi} > {MAX_QFI}")));
-    }
+    let flows = qos_flow_list(WHAT, flows)?;
     encode(
         WHAT,
         &g::MBSSessionSetupOrModRequestTransfer {
@@ -228,7 +230,7 @@ pub(crate) fn setup_or_mod_request_transfer(
                     id: g::ProtocolIE_ID(g::ID_MBS_QO_S_FLOWS_TO_BE_SETUP_MOD_LIST),
                     criticality: g::Criticality(g::Criticality::REJECT),
                     value: g::MBSSessionSetupOrModRequestTransferProtocolIEs_EntryValue::Id_MBS_QoSFlowsToBeSetupModList(
-                        g::MBS_QoSFlowsToBeSetupList(vec![mbs_qos_flow(qfi, five_qi)]),
+                        flows,
                     ),
                 },
             ]),

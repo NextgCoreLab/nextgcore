@@ -36,7 +36,7 @@ proptest! {
         qfi in 0u8..=MAX_QFI,
         five_qi in any::<u8>(),
     ) {
-        let bytes = setup_response_transfer(t, tunnel, qfi, five_qi).unwrap();
+        let bytes = setup_response_transfer(t, tunnel, &[MbsQosFlow::non_gbr(qfi, five_qi)]).unwrap();
         prop_assert_eq!(&bytes, &setup_response_octets(t, tunnel, qfi, five_qi));
         // And the strict generated decode reads them back.
         prop_assert_eq!(
@@ -155,7 +155,82 @@ fn a_qfi_past_63_is_refused_as_before() {
         source_address: [10, 0, 0, 1],
         teid: 1,
     };
-    assert!(
-        setup_response_transfer((Default::default(), Default::default()), tunnel, 64, 9).is_err()
+    assert!(setup_response_transfer(
+        (Default::default(), Default::default()),
+        tunnel,
+        &[MbsQosFlow::non_gbr(64, 9)]
+    )
+    .is_err());
+}
+
+/// #3110: a GBR flow carries its rates, window and ARP, beside a non-GBR one.
+#[test]
+fn every_flow_of_the_session_is_in_both_transfers_3110() {
+    use crate::service_info::{Arp, GbrRates};
+    let flows = [
+        MbsQosFlow {
+            component: Some(1),
+            qfi: 1,
+            five_qi: 2,
+            arp: Arp {
+                priority_level: 3,
+                may_preempt: true,
+                preemptable: true,
+            },
+            gbr: Some(GbrRates {
+                guaranteed: 3_000_000,
+                maximum: 5_000_000,
+                averaging_window: Some(1000),
+            }),
+        },
+        MbsQosFlow::non_gbr(2, 7),
+    ];
+    let tunnel = SharedMulticastTunnel {
+        multicast_address: [232, 0, 0, 1],
+        source_address: [10, 0, 0, 1],
+        teid: 1,
+    };
+    let id = (Default::default(), Default::default());
+    let response =
+        nextgcore_ngap_gen::decode_contained::<g::MBS_DistributionSetupResponseTransfer>(
+            &setup_response_transfer(id, tunnel, &flows).unwrap(),
+        )
+        .unwrap()
+        .mbs_qo_s_flows_to_be_setup_list;
+    let request = nextgcore_ngap_gen::decode_contained::<g::MBSSessionSetupOrModRequestTransfer>(
+        &setup_or_mod_request_transfer(&flows).unwrap(),
+    )
+    .unwrap();
+    let g::MBSSessionSetupOrModRequestTransferProtocolIEs_EntryValue::Id_MBS_QoSFlowsToBeSetupModList(requested) =
+        &request.protocol_i_es.0[0].value
+    else {
+        panic!("the QoS flow list");
+    };
+    assert_eq!(requested, &response);
+    let [gbr, other] = &response.0[..] else {
+        panic!("two flows");
+    };
+    let qos = &gbr.mb_sqos_flow_level_qos_parameters;
+    let rates = qos.gbr_qos_information.as_ref().expect("a GBR flow");
+    assert_eq!(rates.maximum_flow_bit_rate_dl.0, 5_000_000);
+    assert_eq!(rates.guaranteed_flow_bit_rate_dl.0, 3_000_000);
+    let arp = &qos.allocation_and_retention_priority;
+    assert_eq!(
+        (
+            arp.priority_level_arp.0,
+            arp.pre_emption_capability.0,
+            arp.pre_emption_vulnerability.0
+        ),
+        (3, 1, 1)
     );
+    let g::QosCharacteristics::NonDynamic5QI(five_qi) = &qos.qos_characteristics else {
+        panic!("a 5QI");
+    };
+    assert_eq!(five_qi.five_qi.0, 2);
+    assert_eq!(five_qi.averaging_window, Some(g::AveragingWindow(1000)));
+    assert_eq!(other.mb_sqos_flow_identifier.0, 2);
+    assert!(other
+        .mb_sqos_flow_level_qos_parameters
+        .gbr_qos_information
+        .is_none());
 }

@@ -7,8 +7,6 @@
 //!   TS 29.532 §6.2.3.3). [mbsmfd-07]
 //! - [`CreateReqData`] / [`CreateRspData`] wrapping [`ExtMbsSession`] and reading
 //!   `mbsSession.serviceType` (TS 29.532 §6.2.6.2.2/3, §6.2.6.4.1). [mbsmfd-06]
-//! - [`PatchItem`] / [`PatchData`] for the MBS session PATCH operation
-//!   (TS 29.532 §5.3.2.3). [mbsmfd-08]
 
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +39,15 @@ pub struct Tmgi {
 }
 
 impl Tmgi {
+    /// Equality of the identity: `mbsServiceId` is hexadecimal, so its letter
+    /// case does not count.
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.plmn_id == other.plmn_id
+            && self
+                .mbs_service_id
+                .eq_ignore_ascii_case(&other.mbs_service_id)
+    }
+
     /// Decode the 6 hex-digit `mbsServiceId` into its 3-octet binary form.
     ///
     /// Invalid / short input is zero-padded and truncated to 3 octets so a
@@ -66,12 +73,33 @@ pub struct IpAddr {
     pub ipv6_addr: Option<String>,
 }
 
+impl IpAddr {
+    fn same_as(&self, other: &Self) -> bool {
+        fn same(a: &Option<String>, b: &Option<String>) -> bool {
+            let parsed = |t: &Option<String>| t.as_ref()?.parse::<std::net::IpAddr>().ok();
+            match (parsed(a), parsed(b)) {
+                (Some(a), Some(b)) => a == b,
+                _ => a == b,
+            }
+        }
+        same(&self.ipv4_addr, &other.ipv4_addr) && same(&self.ipv6_addr, &other.ipv6_addr)
+    }
+}
+
 /// Source-specific multicast address (TS 29.571 `Ssm`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Ssm {
     pub source_ip_addr: IpAddr,
     pub dest_ip_addr: IpAddr,
+}
+
+impl Ssm {
+    /// Equality of the addresses: an IPv6 address has several textual forms.
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.source_ip_addr.same_as(&other.source_ip_addr)
+            && self.dest_ip_addr.same_as(&other.dest_ip_addr)
+    }
 }
 
 /// MBS Session Id (TS 29.571 `MbsSessionId`): a TMGI and/or SSM.
@@ -84,6 +112,29 @@ pub struct MbsSessionId {
     pub tmgi: Option<Tmgi>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssm: Option<Ssm>,
+}
+
+impl MbsSessionId {
+    /// Whether both name the same MBS session.
+    ///
+    /// Every identifier present on both sides must agree, and at least one must
+    /// be on both: a TMGI says nothing about a session named only by its SSM.
+    pub fn same_session(&self, other: &Self) -> bool {
+        let tmgi = self
+            .tmgi
+            .as_ref()
+            .zip(other.tmgi.as_ref())
+            .map(|(a, b)| a.same_as(b));
+        let ssm = self
+            .ssm
+            .as_ref()
+            .zip(other.ssm.as_ref())
+            .map(|(a, b)| a.same_as(b));
+        match (tmgi, ssm) {
+            (None, None) => false,
+            (t, s) => t.unwrap_or(true) && s.unwrap_or(true),
+        }
+    }
 }
 
 /// Extended MBS Session (TS 29.532 §6.2.6.4.1 `ExtMbsSession`), the
@@ -153,6 +204,11 @@ pub struct ExtMbsSession {
     /// (TS29532_Nmbsmf_MBSSession.yaml:809-828), #76.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mbs_security_context: Option<serde_json::Value>,
+    /// `mbsSessionSubsc`: a Status subscription made with the session (TS 29.571
+    /// `MbsSessionSubscription`). In the answer, as accepted, with its
+    /// `mbsSessionSubscUri`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mbs_session_subsc: Option<serde_json::Value>,
     /// `contactPcfInd` from `MbsSessionExtension`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contact_pcf_ind: Option<bool>,
@@ -173,131 +229,6 @@ pub struct CreateReqData {
 #[serde(rename_all = "camelCase")]
 pub struct CreateRspData {
     pub mbs_session: ExtMbsSession,
-}
-
-/// JSON Patch operation (RFC 6902) used by the MBS session PATCH
-/// (TS 29.532 §5.3.2.3 `PatchItem`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PatchItem {
-    pub op: String,
-    pub path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub from: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub value: Option<serde_json::Value>,
-}
-
-/// PatchData — the PATCH body is an array of [`PatchItem`] (TS 29.532
-/// §5.3.2.3).
-pub type PatchData = Vec<PatchItem>;
-
-/// Outcome of applying a [`PatchData`] to a session.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PatchOutcome {
-    /// Patch applied; respond 204 No Content (TS 29.532 §5.3.2.3).
-    NoContent,
-    /// MBS service area reduced; respond 200 + `redMbsServArea` carrying the
-    /// resulting (reduced) area value.
-    ReducedArea(serde_json::Value),
-}
-
-/// What a [`PatchData`] changed, beyond the service area (#76).
-///
-/// Returned alongside the outcome so the caller persists exactly what the patch
-/// touched. An `Option` per member rather than a bool: "the patch did not mention
-/// activityStatus" and "the patch set it to something" are different, and collapsing
-/// them would have an unrelated patch reset a session's activity status.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PatchChanges {
-    /// New `activityStatus`, when the patch set one.
-    pub activity_status: Option<String>,
-    /// New `mbsServInfo` (the QoS request), when the patch set one.
-    pub mbs_serv_info: Option<serde_json::Value>,
-    /// New `mbsSecurityContext`, when the patch set one.
-    pub mbs_security_context: Option<serde_json::Value>,
-}
-
-impl PatchChanges {
-    /// Whether the patch changed anything this MB-SMF models.
-    pub fn is_empty(&self) -> bool {
-        self.activity_status.is_none()
-            && self.mbs_serv_info.is_none()
-            && self.mbs_security_context.is_none()
-    }
-}
-
-/// Apply a [`PatchData`] to the session's modifiable attributes.
-///
-/// # What #76 changed
-///
-/// This used to inspect **only** paths beginning `/mbsServiceArea` and return
-/// `ReducedArea` for *any* operation on one — including an `add`. TS 29.532 §5.3.2.3
-/// gives the `200` + `redMbsServArea` body to a service-area **reduction**: it is
-/// the MB-SMF telling the consumer which part of the requested area it could not
-/// serve. Returning it for an addition tells the consumer its enlarged area was cut
-/// back to exactly what it asked for, which is a different and confusing statement.
-/// So the outcome now depends on the RFC 6902 `op`: `remove` and `replace` can
-/// reduce, `add` cannot.
-///
-/// `activityStatus`, `mbsServInfo` (QoS) and `mbsSecurityContext` are now applied
-/// too; they were silently ignored, so a PATCH activating a session answered `204`
-/// and changed nothing.
-pub fn apply_patch_data(
-    patch: &PatchData,
-    tacs: &mut Vec<u32>,
-    changes: &mut PatchChanges,
-) -> PatchOutcome {
-    let mut reduced: Option<serde_json::Value> = None;
-    for item in patch {
-        // RFC 6902 ops this MB-SMF acts on. `move`/`copy`/`test` are accepted and
-        // ignored rather than refused: refusing a legal op would reject a conformant
-        // patch, and acting on one whose semantics need a source document we do not
-        // keep would be inventing behaviour.
-        let is_removal = item.op == "remove";
-        let is_set = item.op == "add" || item.op == "replace";
-
-        if item.path.starts_with("/mbsServiceArea") {
-            if let Some(value) = &item.value {
-                // Persist any TAC list carried in the new service area so a
-                // subsequent GET reflects the change.
-                if let Some(arr) = value.as_array() {
-                    *tacs = arr
-                        .iter()
-                        .filter_map(|v| v.as_u64().map(|n| n as u32))
-                        .collect();
-                }
-                // Only a reduction gets the 200 + redMbsServArea body.
-                if item.op == "replace" || is_removal {
-                    reduced = Some(value.clone());
-                }
-            } else if is_removal {
-                // `remove` with no value: the whole area went away, which is the
-                // maximal reduction.
-                tacs.clear();
-                reduced = Some(serde_json::Value::Array(Vec::new()));
-            }
-            continue;
-        }
-
-        if !is_set {
-            continue;
-        }
-        let Some(value) = &item.value else { continue };
-        match item.path.as_str() {
-            "/activityStatus" => {
-                if let Some(status) = value.as_str() {
-                    changes.activity_status = Some(status.to_string());
-                }
-            }
-            "/mbsServInfo" => changes.mbs_serv_info = Some(value.clone()),
-            "/mbsSecurityContext" => changes.mbs_security_context = Some(value.clone()),
-            other => log::debug!("MBS session PATCH: path '{other}' is not modelled; ignored"),
-        }
-    }
-    match reduced {
-        Some(value) => PatchOutcome::ReducedArea(value),
-        None => PatchOutcome::NoContent,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -565,103 +496,39 @@ mod tests {
         assert_eq!(back, rsp);
     }
 
-    // ---- mbsmfd-08: PatchData 204 / reduced-area 200 ----
-
-    fn patch_of(json: &str) -> (PatchOutcome, Vec<u32>, PatchChanges) {
-        let patch: PatchData = serde_json::from_str(json).unwrap();
-        let mut tacs = vec![];
-        let mut changes = PatchChanges::default();
-        let outcome = apply_patch_data(&patch, &mut tacs, &mut changes);
-        (outcome, tacs, changes)
-    }
-
+    /// #3111: one session has several spellings, two sessions have none in common.
     #[test]
-    fn test_patch_data_no_content() {
-        let (outcome, tacs, changes) =
-            patch_of(r#"[{"op":"replace","path":"/mbsServiceInfo","value":{"5qi":9}}]"#);
-        assert_eq!(outcome, PatchOutcome::NoContent);
-        assert!(tacs.is_empty());
-        // `/mbsServiceInfo` is not the spec's `/mbsServInfo`, so nothing is applied.
-        assert!(changes.is_empty());
-    }
-
-    #[test]
-    fn test_patch_data_reduced_area() {
-        let (outcome, tacs, _) =
-            patch_of(r#"[{"op":"replace","path":"/mbsServiceArea","value":[1,2,3]}]"#);
-        match outcome {
-            PatchOutcome::ReducedArea(v) => {
-                assert_eq!(v, serde_json::json!([1, 2, 3]));
-            }
-            other => panic!("expected ReducedArea, got {other:?}"),
+    fn the_identity_of_a_session_is_compared_by_value_3111() {
+        let id = |v: serde_json::Value| serde_json::from_value::<MbsSessionId>(v).unwrap();
+        let tmgi = |service: &str| {
+            serde_json::json!({ "mbsServiceId": service,
+                                "plmnId": { "mcc": "001", "mnc": "01" } })
+        };
+        let ssm = |dest: &str| {
+            serde_json::json!({ "sourceIpAddr": { "ipv6Addr": "2001:db8::1" },
+                                "destIpAddr": { "ipv6Addr": dest } })
+        };
+        let session = id(serde_json::json!({ "tmgi": tmgi("0a0b0c"), "ssm": ssm("ff3e::1") }));
+        for (named, same) in [
+            (serde_json::json!({ "tmgi": tmgi("0A0B0C") }), true),
+            (serde_json::json!({ "tmgi": tmgi("0a0b0d") }), false),
+            (
+                serde_json::json!({ "ssm": ssm("ff3e:0:0:0:0:0:0:1") }),
+                true,
+            ),
+            (serde_json::json!({ "ssm": ssm("ff3e::2") }), false),
+            (
+                serde_json::json!({ "tmgi": tmgi("0a0b0c"), "ssm": ssm("ff3e::2") }),
+                false,
+            ),
+            (serde_json::json!({}), false),
+        ] {
+            assert_eq!(session.same_session(&id(named.clone())), same, "{named}");
         }
-        assert_eq!(tacs, vec![1, 2, 3]);
-    }
-
-    /// #76 criterion 8, the half that was wrong in a way a consumer would act on: an
-    /// `add` to the service area is NOT a reduction.
-    ///
-    /// TS 29.532 §5.3.2.3 gives the `200` + `redMbsServArea` body to a reduction — it
-    /// is the MB-SMF saying which part of the requested area it could not serve.
-    /// Returning it for an addition tells the consumer its enlarged area was cut back
-    /// to exactly what it asked for, which is a different statement and one it may
-    /// act on by re-requesting.
-    #[test]
-    fn an_added_service_area_is_not_reported_as_a_reduction() {
-        let (outcome, tacs, _) =
-            patch_of(r#"[{"op":"add","path":"/mbsServiceArea","value":[7,8]}]"#);
-        assert_eq!(
-            outcome,
-            PatchOutcome::NoContent,
-            "an addition answers 204, not 200 + redMbsServArea"
-        );
-        assert_eq!(tacs, vec![7, 8], "but the new area is still persisted");
-
-        // `replace` and `remove` can reduce, and both do report it.
-        let (outcome, _, _) =
-            patch_of(r#"[{"op":"replace","path":"/mbsServiceArea","value":[7]}]"#);
-        assert!(matches!(outcome, PatchOutcome::ReducedArea(_)));
-        let (outcome, tacs, _) = patch_of(r#"[{"op":"remove","path":"/mbsServiceArea"}]"#);
-        assert_eq!(outcome, PatchOutcome::ReducedArea(serde_json::json!([])));
-        assert!(tacs.is_empty(), "removing the area clears the TAC list");
-    }
-
-    /// #76 criterion 8: `activityStatus`, QoS and security are APPLIED, not ignored.
-    #[test]
-    fn activity_status_qos_and_security_are_applied_rather_than_acknowledged() {
-        let (outcome, _, changes) = patch_of(
-            r#"[{"op":"replace","path":"/activityStatus","value":"ACTIVE"},
-                 {"op":"replace","path":"/mbsServInfo","value":{"mbsQoSReq":{"5qi":7}}},
-                 {"op":"add","path":"/mbsSecurityContext","value":{"keyList":["k1"]}}]"#,
-        );
-        assert_eq!(
-            outcome,
-            PatchOutcome::NoContent,
-            "none of these is a service-area reduction"
-        );
-        assert_eq!(changes.activity_status.as_deref(), Some("ACTIVE"));
-        assert_eq!(
-            changes
-                .mbs_serv_info
-                .as_ref()
-                .and_then(|v| v.pointer("/mbsQoSReq/5qi"))
-                .and_then(serde_json::Value::as_u64),
-            Some(7)
-        );
-        assert!(changes.mbs_security_context.is_some());
-        assert!(!changes.is_empty());
-
-        // An unmodelled path changes nothing rather than being refused: refusing a
-        // legal RFC 6902 op would reject a conformant patch.
-        let (_, _, changes) = patch_of(r#"[{"op":"replace","path":"/somethingElse","value":1}]"#);
-        assert!(changes.is_empty());
-
-        // A `test` op is accepted and applies nothing.
-        let (_, _, changes) =
-            patch_of(r#"[{"op":"test","path":"/activityStatus","value":"ACTIVE"}]"#);
         assert!(
-            changes.is_empty(),
-            "a `test` op must not be treated as a set"
+            !id(serde_json::json!({ "tmgi": tmgi("0a0b0c") }))
+                .same_session(&id(serde_json::json!({ "ssm": ssm("ff3e::1") }))),
+            "nothing in common to compare"
         );
     }
 

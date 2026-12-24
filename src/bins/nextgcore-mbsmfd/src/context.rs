@@ -8,8 +8,8 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::subscription::{SubEntry, SubscriptionStore};
-use crate::types::PatchItem;
+use crate::service_info::Refusal;
+use crate::subscription::{Family, SubEntry, SubscriptionStore};
 
 /// S-NSSAI (Single Network Slice Selection Assistance Information)
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -257,6 +257,21 @@ pub const MAX_AMF_NOTIFY_TOKENS: usize = 4096;
 /// `MAX_AMF_NOTIFY_TOKENS + MAX_PENDING_NOTIFY_TOKENS`.
 pub const MAX_PENDING_NOTIFY_TOKENS: usize = crate::reconcile::MAX_PENDING;
 
+/// The `mbsSecurityContext` of a session. It holds the MBS keys (TS 29.571
+/// `MbsSecurityContext`), so its `Debug` says only whether there is one.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SecurityContext(pub Option<serde_json::Value>);
+
+impl std::fmt::Debug for SecurityContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "SecurityContext(set)"
+        } else {
+            "SecurityContext(none)"
+        })
+    }
+}
+
 /// MBS Session Context (TS 23.247 5.3)
 #[derive(Debug, Clone)]
 pub struct MbsSession {
@@ -276,14 +291,13 @@ pub struct MbsSession {
     pub s_nssai: SNssai,
     /// DNN
     pub dnn: Option<String>,
-    /// MBS service area (list of TAIs)
-    pub service_area_tacs: Vec<u32>,
-    /// QoS flow ID
-    pub qfi: u8,
-    /// 5QI for the MBS QoS flow
-    pub fiveqi: u8,
-    /// Maximum bitrate (bps)
-    pub max_bitrate: u64,
+    /// The MBS service area (TS 29.571 `MbsServiceArea`), as the consumer gave it.
+    pub service_area: Option<serde_json::Value>,
+    /// The MBS Service Information (TS 29.571 `MbsServiceInfo`), as given.
+    pub serv_info: Option<serde_json::Value>,
+    /// The QoS flows derived from [`Self::serv_info`]; at least one.
+    pub qos_flows: Vec<crate::service_info::MbsQosFlow>,
+    pub security_context: SecurityContext,
     /// Multicast transport address (for NGAP)
     pub transport_address: Option<String>,
     /// GTP-U TEID for multicast data
@@ -473,10 +487,10 @@ impl MbsSession {
             state: MbsSessionState::Created,
             s_nssai: SNssai::default(),
             dnn: None,
-            service_area_tacs: Vec::new(),
-            qfi: 1,
-            fiveqi: 9,
-            max_bitrate: 10_000_000, // 10 Mbps default
+            service_area: None,
+            serv_info: None,
+            qos_flows: crate::service_info::default_flows(),
+            security_context: SecurityContext::default(),
             transport_address: None,
             gtp_teid: 0,
             joined_ue_count: 0,
@@ -487,6 +501,21 @@ impl MbsSession {
             consumers: HashSet::new(),
             ran_nodes: HashSet::new(),
             owner: None,
+        }
+    }
+
+    /// Every identifier the session has: its TMGI, and the SSM the consumer named
+    /// it by.
+    pub fn identity(&self) -> crate::types::MbsSessionId {
+        crate::types::MbsSessionId {
+            tmgi: Some(crate::types::Tmgi {
+                mbs_service_id: hex::encode(self.tmgi.mbs_service_id),
+                plmn_id: crate::types::PlmnId {
+                    mcc: self.tmgi.plmn_id.mcc.clone(),
+                    mnc: self.tmgi.plmn_id.mnc.clone(),
+                },
+            }),
+            ssm: self.ssm.clone(),
         }
     }
 
@@ -880,6 +909,8 @@ pub struct MbSmfContext {
     max_tmgis_per_consumer: usize,
     /// Status subscription store (NEF/MBSF/AF-facing). [mbsmfd-05]
     status_subs: Mutex<SubscriptionStore>,
+    /// How long a subscription lives at most (seconds).
+    max_subscription_secs: u64,
     /// ContextStatus subscription store (SMF-facing). [mbsmfd-05]
     context_status_subs: Mutex<SubscriptionStore>,
     /// #1758: the AMF broadcast MBS contexts each session created, by session id.
@@ -917,6 +948,7 @@ impl MbSmfContext {
             tmgi_pool: Mutex::new(TmgiPool::new()),
             max_tmgis_per_consumer: DEFAULT_MAX_TMGIS_PER_CONSUMER as usize,
             status_subs: Mutex::new(SubscriptionStore::new()),
+            max_subscription_secs: crate::subscription::DEFAULT_MAX_SUBSCRIPTION_SECS,
             context_status_subs: Mutex::new(SubscriptionStore::new()),
             amf_contexts: Mutex::new(HashMap::new()),
             amf_notify_tokens: Mutex::new(HashMap::new()),
@@ -1456,6 +1488,7 @@ impl MbSmfContext {
         session_list.get(&id).cloned()
     }
 
+    #[cfg(test)]
     pub fn session_update(&self, session: &MbsSession) -> bool {
         if let Ok(mut session_list) = self.session_list.write() {
             if let Some(existing) = session_list.get_mut(&session.id) {
@@ -1464,6 +1497,20 @@ impl MbSmfContext {
             }
         }
         false
+    }
+
+    /// Change session `id` in place under the store's lock, so two changes never
+    /// overwrite each other. Returns what `change` returns with the session as it
+    /// is afterwards, or `None` when there is no such session.
+    pub fn session_modify<R>(
+        &self,
+        id: u64,
+        change: impl FnOnce(&mut MbsSession) -> R,
+    ) -> Option<(R, MbsSession)> {
+        let mut session_list = self.session_list.write().ok()?;
+        let session = session_list.get_mut(&id)?;
+        let result = change(session);
+        Some((result, session.clone()))
     }
 
     pub fn session_count(&self) -> usize {
@@ -1718,108 +1765,95 @@ impl MbSmfContext {
 
     // ---- mbsmfd-05: Status / ContextStatus subscription CRUD ----
 
-    /// Add a Status subscription (NEF/MBSF/AF-facing). Returns the new ID.
-    pub fn status_sub_add(&self, entry: SubEntry) -> Option<String> {
-        self.status_subs.lock().ok().map(|mut s| s.add(entry))
+    /// How long a subscription lives at most (seconds).
+    pub fn max_subscription_secs(&self) -> u64 {
+        self.max_subscription_secs
     }
 
-    /// Apply a JSON Patch (RFC 6902 subset) to a Status subscription.
-    /// Returns the modified bare document, or None if not found.
-    pub fn status_sub_patch(&self, id: &str, ops: &[PatchItem]) -> Option<serde_json::Value> {
-        self.status_subs
-            .lock()
-            .ok()
-            .and_then(|mut s| s.patch(id, ops))
+    /// Set [`Self::max_subscription_secs`] (startup).
+    pub fn set_max_subscription_secs(&mut self, max: u64) {
+        self.max_subscription_secs = max;
     }
 
-    /// #1865: the owner of Status subscription `id` (`None`: no such
-    /// subscription; `Some(None)`: ownerless).
-    pub fn status_sub_owner(&self, id: &str) -> Option<Option<String>> {
-        self.status_subs.lock().ok().and_then(|s| s.owner_of(id))
+    fn subs(&self, family: Family) -> &Mutex<SubscriptionStore> {
+        match family {
+            Family::Status => &self.status_subs,
+            Family::ContextStatus => &self.context_status_subs,
+        }
     }
 
-    /// Remove a Status subscription (DELETE). Returns false if not found.
-    pub fn status_sub_remove(&self, id: &str) -> bool {
-        self.status_subs
-            .lock()
-            .ok()
-            .map(|mut s| s.remove(id))
-            .unwrap_or(false)
+    /// The session `id` names, by TMGI, SSM or both.
+    pub fn session_find(&self, id: &crate::types::MbsSessionId) -> Option<MbsSession> {
+        let session_list = self.session_list.read().ok()?;
+        session_list
+            .values()
+            .find(|s| id.same_session(&s.identity()))
+            .cloned()
     }
 
-    /// Collect Status subscriptions that match `event_type` and `session` key
-    /// (for notify fan-out).
-    pub fn status_subs_matching(
+    /// Store `entry` if the session it names exists. `prepare` sees the entry and
+    /// that session first, under the lock every notification takes: a change of
+    /// the session is either in what it sees or notified to the new entry.
+    /// Returns the subscription ID, what `prepare` returned and the session.
+    pub fn sub_add<R>(
         &self,
-        event_type: &str,
-        session: &Option<serde_json::Value>,
-    ) -> Vec<SubEntry> {
-        self.status_subs
+        mut entry: SubEntry,
+        prepare: impl FnOnce(&mut SubEntry, &MbsSession) -> R,
+    ) -> Option<(String, R)> {
+        let mut subs = self.subs(entry.family).lock().ok()?;
+        subs.purge_expired(now_unix());
+        let session = self.session_find(entry.mbs_session_id.as_ref()?)?;
+        let prepared = prepare(&mut entry, &session);
+        Some((subs.add(entry), prepared))
+    }
+
+    /// Apply an RFC 6902 patch to a subscription: `None` if there is none, else
+    /// the document as accepted or why the patch is refused.
+    pub fn sub_patch(
+        &self,
+        family: Family,
+        id: &str,
+        patch: &serde_json::Value,
+    ) -> Option<Result<serde_json::Value, Refusal>> {
+        self.subs(family)
             .lock()
-            .ok()
-            .map(|s| s.matching(event_type, session))
+            .ok()?
+            .patch(id, patch, now_unix(), self.max_subscription_secs)
+    }
+
+    /// #1865: the owner of subscription `id` (`None`: no such subscription;
+    /// `Some(None)`: ownerless).
+    pub fn sub_owner(&self, family: Family, id: &str) -> Option<Option<String>> {
+        let mut subs = self.subs(family).lock().ok()?;
+        subs.purge_expired(now_unix());
+        subs.owner_of(id)
+    }
+
+    /// Remove a subscription (DELETE). Returns false if not found.
+    pub fn sub_remove(&self, family: Family, id: &str) -> bool {
+        self.subs(family).lock().is_ok_and(|mut s| s.remove(id))
+    }
+
+    /// The subscriptions `event_type` of `session` is to be reported to now.
+    pub fn subs_to_notify(
+        &self,
+        family: Family,
+        event_type: &str,
+        session: &crate::types::MbsSessionId,
+    ) -> Vec<SubEntry> {
+        self.subs(family)
+            .lock()
+            .map(|mut s| s.take_matching(event_type, session, now_unix()))
             .unwrap_or_default()
     }
 
-    /// Number of active Status subscriptions.
-    pub fn status_sub_count(&self) -> usize {
-        self.status_subs.lock().map(|s| s.len()).unwrap_or(0)
-    }
-
-    /// Add a ContextStatus subscription (SMF-facing). Returns the new ID.
-    pub fn ctx_sub_add(&self, entry: SubEntry) -> Option<String> {
-        self.context_status_subs
-            .lock()
-            .ok()
-            .map(|mut s| s.add(entry))
-    }
-
-    /// Apply a JSON Patch (RFC 6902 subset) to a ContextStatus subscription.
-    /// Returns the modified bare document, or None if not found.
-    pub fn ctx_sub_patch(&self, id: &str, ops: &[PatchItem]) -> Option<serde_json::Value> {
-        self.context_status_subs
-            .lock()
-            .ok()
-            .and_then(|mut s| s.patch(id, ops))
-    }
-
-    /// #1865: the owner of ContextStatus subscription `id` (`None`: no such
-    /// subscription; `Some(None)`: ownerless).
-    pub fn ctx_sub_owner(&self, id: &str) -> Option<Option<String>> {
-        self.context_status_subs
-            .lock()
-            .ok()
-            .and_then(|s| s.owner_of(id))
-    }
-
-    /// Remove a ContextStatus subscription (DELETE). Returns false if not found.
-    pub fn ctx_sub_remove(&self, id: &str) -> bool {
-        self.context_status_subs
-            .lock()
-            .ok()
-            .map(|mut s| s.remove(id))
-            .unwrap_or(false)
-    }
-
-    /// Collect ContextStatus subscriptions that match `event_type` and `session` key.
-    pub fn ctx_subs_matching(
-        &self,
-        event_type: &str,
-        session: &Option<serde_json::Value>,
-    ) -> Vec<SubEntry> {
-        self.context_status_subs
-            .lock()
-            .ok()
-            .map(|s| s.matching(event_type, session))
-            .unwrap_or_default()
-    }
-
-    /// Number of active ContextStatus subscriptions.
-    pub fn ctx_sub_count(&self) -> usize {
-        self.context_status_subs
-            .lock()
-            .map(|s| s.len())
-            .unwrap_or(0)
+    /// End the subscriptions of `session`, which has been removed.
+    pub fn subs_end_session(&self, session: &crate::types::MbsSessionId) {
+        for family in [Family::Status, Family::ContextStatus] {
+            if let Ok(mut subs) = self.subs(family).lock() {
+                subs.end_session(session);
+            }
+        }
     }
 
     // ---- mbsmfd-03: ContextUpdate Start / Terminate ----

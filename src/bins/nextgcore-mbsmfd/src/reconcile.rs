@@ -27,6 +27,7 @@
 use crate::context::AmfMbsContext;
 use crate::namf_client::ContextDeleteOutcome;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,7 +58,13 @@ struct Parked {
     ctx: AmfMbsContext,
     /// Wall-clock, so a test can set it back past [`MAX_AGE`].
     since: std::time::SystemTime,
+    /// The place in the order of parking, which evicts the oldest: two records can
+    /// have the same `since`, and the wall clock can step back.
+    seq: u64,
 }
+
+/// The next [`Parked::seq`]. Taken with the pending set locked.
+static NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The parked ContextDeletes, oldest first.
 ///
@@ -175,6 +182,7 @@ pub fn park(contexts: Vec<AmfMbsContext>) {
         set.push_back(Parked {
             ctx: c,
             since: std::time::SystemTime::now(),
+            seq: NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
         });
         abandoned.extend(evict(&mut set));
     }
@@ -214,14 +222,14 @@ fn forget_abandoned(abandoned: &[AmfMbsContext]) {
 #[cfg(test)]
 pub static BEFORE_FORGET_SEAM: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
-/// Evict down to [`MAX_PENDING`], the oldest by park time first, wherever
+/// Evict down to [`MAX_PENDING`], the first parked first, wherever
 /// rotation has put it (#1994: it popped the front, which rotation makes the
 /// next to be tried, not the oldest). Returns the evicted contexts, whose
 /// notify tokens the caller forgets with the set unlocked (#1985).
 fn evict(set: &mut VecDeque<Parked>) -> Vec<AmfMbsContext> {
     let mut abandoned = Vec::new();
     for Parked { ctx: old, .. } in
-        nextgcore_core::backoff::evict_oldest(set, MAX_PENDING, |p| p.since)
+        nextgcore_core::backoff::evict_oldest(set, MAX_PENDING, |p| p.seq)
     {
         log::error!(
             "MBS: abandoning the ContextDelete of AMF {}:{} MBS context {}: {} \
@@ -578,6 +586,9 @@ mod tests {
     ///
     /// REVERT-VERIFIED: with `evict` popping the front, as before, this fails:
     /// the younger front entry is evicted and the oldest kept.
+    ///
+    /// The records have one park time, as those parked within a tick of the
+    /// clock do: with eviction by that time this fails too.
     #[tokio::test]
     async fn eviction_takes_the_oldest_after_rotation_1994() {
         let _g = PENDING_TEST_LOCK.lock().await;
@@ -586,6 +597,10 @@ mod tests {
         // A pass tried the oldest and it failed: it is at the back now.
         {
             let mut set = pending().lock().unwrap();
+            let parked_at = set[0].since;
+            for p in set.iter_mut() {
+                p.since = parked_at;
+            }
             let oldest = set.pop_front().expect("parked");
             set.push_back(oldest);
         }
