@@ -57,11 +57,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `POLICY_MISMATCH` and any other failed verification 403 `UNSPECIFIED`; they were 400 with the N32-f
   error type, which is now only in the `n32f-error` report. A report is accepted only from the peer
   whose context it is about.
-- **seppd's log lines name a message by its method, `n32fContextId` and message ID** (#2961). They have
-  no URL, path, query, header value, `Location` or body, at any log level (lines of the shared SBI
-  library are not covered). An error text has none of these either, but may name the scheme, host and
-  port of a target NF. The details of a received `n32f-error` report are counted in the log, not
-  quoted.
+- **seppd's log lines name a message by its method, service, `n32fContextId` and message ID**
+  (#2961). They have no URL, path, query, header value, `Location` or body, at any log level (lines
+  of the shared SBI library are not covered). An error text has none of these either, but may name
+  the scheme, host and port of a target NF. The details of a received `n32f-error` report are
+  counted in the log, not quoted.
 - **seppd verifies a dialled peer's certificate against the FQDN of its `--peer-sepp`**, not against
   the host of the apiroot. A peer whose certificate names only the host or IP address that is dialled
   needs a certificate with its SEPP FQDN as a DNS name (TS 33.310 §6.1.4a). The log has the expected
@@ -69,6 +69,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - **seppd takes the sender of an N32-f message in TLS mode from the client certificate** (TS 29.573
   §5.3.3.2.1). Under `production` a peer must present a client certificate with its SEPP FQDN on
   N32-f too, as it already must on N32-c.
+- **Upgrade both SEPPs of a pair together when N32-f uses TLS mode** (#2938). seppd now sends the
+  HTTP request itself, as TS 29.573 §5.3.3.1 says; it used a JSON object of its own on
+  `/n32f-forward/v1/n32f-process`. There is no fallback. A request in the old form is refused 400
+  `INVALID_MSG_FORMAT`, with a WARN that names the peer SEPP to upgrade. An older seppd answers the
+  request of a new one with 404 `RESOURCE_NOT_FOUND`, and the consumer NF gets that error. It can read
+  it as "not found" from the target NF, for example an unknown subscriber, so upgrade both SEPPs in
+  one maintenance window.
 - **amfd gives up a gNB that stopped answering** (#2673). With the default SCTP backend
   (`userspace`) amfd now sends HEARTBEATs and closes the association of a gNB at the sixth in a
   row that stays unanswered; its UEs become CM-IDLE. The new `amf.ngap.sctp` changes the times. A
@@ -529,6 +536,30 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Modification, and its `Installed`, `Changed` and `Removed PCF PCC rule` lines name the UPF's
   SEID too; before, only the establishment's did. A log scrape that matches the zero-padded form
   must change.
+- **Bodies cross N32-f byte for byte in TLS mode** (#2941). A `multipart/related` body keeps its N1 and
+  N2 parts, and a body that is not UTF-8 is no longer dropped.
+- **An object without attributes crosses N32-f in PRINS mode.** A member such as `"a": {}` of a JSON
+  body was missing in the body that the other side got. It is now a payload element of its own.
+- **N1 and N2 parts cross N32-f in PRINS mode** (#2941), each as the two payload elements of TS 29.573
+  §6.2.5.2.8, with the data encrypted. A part that no `contentId` of the JSON body refers to has no
+  such form: the message is refused, 415 for a request and 502 for an answer. The encrypted values of
+  one message, each counted once per reference to it, may have 1 MiB together, the limit of a request
+  body on the SBI. Beyond it seppd does not send the message, and refuses a received one with
+  `MESSAGE_RECONSTRUCTION_FAILED`. A request whose whole N32-f message in PRINS mode is over 1 MiB is
+  answered with 413 and not sent. Upgrade both SEPPs before multipart bodies go through PRINS.
+- **seppd relays the headers of an answer** (#2940). `Location`, `ETag`, `Retry-After`, `Content-Type`,
+  the `3gpp-Sbi-*` headers and every other end-to-end header reach the consumer NF in TLS and in PRINS
+  mode; every answer was labelled `application/json` before. Each SEPP adds itself to `Via` (TS 29.500
+  §6.10.8.3). A 307 or 308 goes to the consumer NF; seppd does not follow it any more. seppd does not
+  relay `x-forwarded-client-cert`, which is about one connection, in a request or an answer.
+- **seppd uses the standard form of N32-f in TLS mode** (#2938). It sends and accepts ordinary SBI
+  requests on N32-f: method, path, query, headers and body, with the target NF in
+  `3gpp-Sbi-Target-apiRoot`, or in the request URI when a SEPP does not support that header (TS 29.500
+  §6.1.4.3.4). Request bodies now reach the target NF. The checks of a received request are the same
+  as before.
+- **seppd forwards the query of a request** (#2939). A request to another PLMN lost everything after
+  `?`, in TLS and in PRINS mode. It now leaves as the NF encoded it, and
+  `GET /nsepp-telescopic/v1/mapping` reads its two parameters from a real request.
 - **pcfd changes an AF app session as TS 29.514 says** (#2842). A PATCH is merged into the service
   information pcfd holds; before, a PATCH of one rate made the PCC rule again from that rate alone,
   without its flows. `null` and `fStatus: REMOVED` remove. An app session restored from an older state

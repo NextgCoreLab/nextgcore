@@ -251,6 +251,11 @@ pub struct SbiClientConfig {
     /// found while reading, fails the request with `InvalidResponse`
     /// (nextgsim#468: a model download must not exhaust memory).
     pub max_response_body: Option<usize>,
+    /// Hand over the body of a response as it was received, for a proxy that
+    /// sends it on: `http.binary_content` has the bytes, `http.content` the same
+    /// as text if it is UTF-8, and `multipart/related` is not taken apart into
+    /// `http.parts`. Default `false`.
+    pub raw_body: bool,
     /// Name the server certificate of `host` is verified against (and sent as
     /// SNI) instead of `host` itself; `None` (the default) uses `host`. For a
     /// server dialled by an address its certificate does not name, e.g. the
@@ -284,6 +289,7 @@ impl Default for SbiClientConfig {
             client_key: None,
             pool_size: DEFAULT_POOL_SIZE,
             max_response_body: None,
+            raw_body: false,
             tls_server_name: None,
             tls_config_error: None,
             nrf_oauth2: false,
@@ -1809,6 +1815,9 @@ impl SbiClient {
                 &request.http.parts,
                 &boundary,
             ))
+        } else if let Some(binary) = &request.http.binary_content {
+            // As in a response: these bytes are the whole body.
+            binary.clone()
         } else {
             request
                 .http
@@ -1945,7 +1954,10 @@ impl SbiClient {
         // multipart/related responses (N1/N2 binary containers, TS 29.500
         // §6.1.2.3) are decoded into the JSON root + binary parts before any
         // UTF-8 conversion so binary content survives byte-exact.
-        if !body_bytes.is_empty() {
+        if self.config.raw_body && !body_bytes.is_empty() {
+            sbi_response.http.content = std::str::from_utf8(&body_bytes).ok().map(str::to_string);
+            sbi_response.http.binary_content = Some(body_bytes);
+        } else if !body_bytes.is_empty() {
             let multipart_content_type = sbi_response
                 .http
                 .get_header(crate::constants::header::CONTENT_TYPE)

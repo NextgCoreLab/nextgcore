@@ -274,14 +274,8 @@ pub fn forward_n32f_request(
             serde_json::to_vec(&msg).ok()
         }
         _ => {
-            // TLS or None: build pass-through N32f message
-            let msg = crate::n32c_build::build_n32f_tls_message(
-                &request.method,
-                &request.uri,
-                &header_pairs,
-                request.body.as_deref(),
-            );
-            serde_json::to_vec(&msg).ok()
+            // TLS: the request itself (TS 29.573 §5.3.3.1)
+            request.body.clone()
         }
     };
 

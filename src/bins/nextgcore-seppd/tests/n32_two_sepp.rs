@@ -16,9 +16,14 @@
 //! 5. Capability mismatch -> negotiation failure (HTTP 403,
 //!    NEGOTIATION_NOT_ALLOWED)
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nextgcore_sbi::test_support::{NfProcess, NfSpawn};
+use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::server::SbiServerConfig;
+use nextgcore_sbi::test_support::{
+    sbi_server_on_free_port, sbi_server_on_free_port_with, NfProcess, NfSpawn,
+};
 
 use nextgcore_seppd::context::{sepp_self, SecurityCapability};
 use nextgcore_seppd::jose::{b64url_decode, b64url_encode};
@@ -156,17 +161,12 @@ async fn raw_post(api_root: &str, path: &str, body: String) -> (u16, String) {
     (response.status, response.http.content.unwrap_or_default())
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReconstructedJson {
-    method: String,
-    url: String,
-    body: Option<String>,
-    message_id: Option<String>,
-}
+/// The SEPP context is process-wide.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_sepp_n32_handshake_and_forwarding() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let _ = env_logger::builder().is_test(true).try_init();
 
     tokio::time::timeout(PHASE_TIMEOUT * 3, async {
@@ -223,27 +223,31 @@ async fn two_sepp_n32_handshake_and_forwarding() {
         // ------------------------------------------------------------------
         // Phase 2: full PRINS request + response round trip (TS 29.573
         // §6.2.4.2). The receiving SEPP (B1) unprotects the request, forwards
-        // it to the target NF — here routed back to B1's own HTTP server via
-        // 3gpp-Sbi-Target-apiRoot — then PRINS-protects the NF's HTTP response
-        // as an N32fReformattedRspMsg and returns it; forward_via_n32f
-        // unprotects that response. B1 exposes no /nudm-sdm resource, so it
-        // answers 404 RESOURCE_NOT_FOUND: end-to-end proof that the request
-        // path was reconstructed + forwarded and the response was PRINS-
-        // protected, returned, and unprotected.
+        // it to the target NF, then PRINS-protects the NF's HTTP response as an
+        // N32fReformattedRspMsg and returns it; forward_via_n32f unprotects it.
         // ------------------------------------------------------------------
+        let seen = Arc::new(Mutex::new(Vec::<SbiRequest>::new()));
+        let keep = seen.clone();
+        let (_nf, nf) = sbi_server_on_free_port(move |req: SbiRequest| {
+            keep.lock().unwrap().push(req);
+            async { SbiResponse::with_status(201).with_body("{\"nf\":1}", "application/json") }
+        })
+        .await;
         let body = serde_json::json!({
             "supi": "imsi-999700000000001",
             "nssai": {"sst": 1}
         });
         let headers = vec![
             ("content-type".to_string(), "application/json".to_string()),
-            // Route the reconstructed request back to B1's own HTTP server.
-            ("3gpp-Sbi-Target-apiRoot".to_string(), b1.api_root()),
+            (
+                "3gpp-Sbi-Target-apiRoot".to_string(),
+                format!("http://{nf}"),
+            ),
         ];
         // Include a query string so the spec RequestLine (sepp-03,
         // scheme/authority/path/queryFragment) round-trips over real HTTP.
-        let forward_url = "/nudm-sdm/v1/supi?supported-features=1";
-        let (status, rsp_body) = forward_via_n32f(
+        let forward_url = "/nudm-sdm/v1/supi?supported-features=1&dnn=a%2Cb&dnn=c%20d&flag";
+        let answer = forward_via_n32f(
             outcome.node_id,
             "POST",
             forward_url,
@@ -253,13 +257,17 @@ async fn two_sepp_n32_handshake_and_forwarding() {
         )
         .await
         .expect("N32-f forward round trip");
-        // The unprotected response is the target NF's (B1's) answer to the
-        // forwarded request.
-        assert_eq!(status, 404, "unexpected N32-f response status: {rsp_body}");
-        assert!(
-            rsp_body.contains("RESOURCE_NOT_FOUND"),
-            "expected forwarded 404 from target NF, got: {rsp_body}"
-        );
+        assert_eq!(answer.status, 201);
+        assert_eq!(answer.http.content.as_deref(), Some("{\"nf\":1}"));
+        let arrived = |body: &serde_json::Value| {
+            let got = seen.lock().unwrap().pop().expect("the NF got the request");
+            assert_eq!(got.header.method, "POST");
+            assert_eq!(got.header.uri, "/nudm-sdm/v1/supi");
+            let query = forward_url.split_once('?').map(|(_, query)| query);
+            assert_eq!(got.header.query.as_deref(), query);
+            assert_eq!(got.http.content, Some(body.to_string()));
+        };
+        arrived(&body);
 
         // ------------------------------------------------------------------
         // Phase 3: tampered message -> 403 + n32f-error report back to A
@@ -332,40 +340,20 @@ async fn two_sepp_n32_handshake_and_forwarding() {
             "TLS must be preferred"
         );
 
-        let (status, rsp_body) = forward_via_n32f(
+        let answer = forward_via_n32f(
             outcome2.node_id,
-            "GET",
-            "/nnrf-disc/v1/nf-instances",
+            "POST",
+            forward_url,
             &headers,
-            None,
+            Some(body.to_string().as_bytes()),
             None,
         )
         .await
         .expect("TLS-mode N32-f forward");
-        // Issue #99, criterion 2: the receiving SEPP must FORWARD to the target
-        // NF, not echo the reconstructed request back to us.
-        //
-        // This block used to assert the echo -- `rec.method == "GET"` and
-        // `rec.url == "/nnrf-disc/v1/nf-instances"` -- i.e. it pinned the defect
-        // as the expected behaviour. In TLS security mode roaming SBI traffic
-        // therefore never traversed the SEPP-to-NF hop and no service request was
-        // ever fulfilled, while this test stayed green.
-        //
-        // No target NF is reachable here and the URL is relative with no
-        // `3gpp-Sbi-Target-apiRoot`, so the SEPP cannot resolve a target and
-        // answers 400. That is the honest outcome of an ATTEMPTED forward, and it
-        // is what distinguishes forwarding from echoing.
-        assert_ne!(
-            status, 200,
-            "a TLS-mode N32-f message with no resolvable target must not succeed; \
-             a 200 here means the request was echoed rather than forwarded"
-        );
-        assert!(
-            serde_json::from_str::<ReconstructedJson>(&rsp_body)
-                .map(|rec| rec.url != "/nnrf-disc/v1/nf-instances")
-                .unwrap_or(true),
-            "the response must not be the inbound reconstructed request, got {rsp_body}"
-        );
+        // The target NF got the request, and its answer came back (#99, #2938).
+        assert_eq!(answer.status, 201);
+        assert_eq!(answer.http.content.as_deref(), Some("{\"nf\":1}"));
+        arrived(&body);
 
         // ------------------------------------------------------------------
         // Phase 5: capability mismatch -> negotiation failure
@@ -431,4 +419,216 @@ async fn two_sepp_n32_handshake_and_forwarding() {
     })
     .await
     .expect("two-SEPP N32 test timed out");
+}
+
+/// #2940: the status, the headers and the body of the target NF's answer cross
+/// N32-f in both security modes (TS 29.500 §6.10.8.3), a redirect included.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_answer_of_the_target_nf_keeps_its_headers() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (_nf, nf) = sbi_server_on_free_port(|req: SbiRequest| async move {
+        let answer = |status, content_type: &str, headers: &[(&str, &str)]| {
+            let body = format!("{{\"status\":{status}}}");
+            let mut answer = SbiResponse::with_status(status).with_body(body, content_type);
+            for (name, value) in headers {
+                answer.http.set_header(*name, *value);
+            }
+            answer
+        };
+        match req.header.uri.as_str() {
+            "/created" => answer(
+                201,
+                "application/json",
+                &[
+                    ("Location", "http://udm.example/nudm-sdm/v2/x/subs/1"),
+                    ("ETag", "\"7\""),
+                    ("3gpp-Sbi-Binding", "bl=nf-instance; nfinst=1"),
+                ],
+            ),
+            "/moved" => {
+                let to = req.http.get_header("x-to").unwrap();
+                answer(307, "application/json", &[("Location", to)])
+            }
+            _ => answer(
+                403,
+                "application/problem+json",
+                &[("Retry-After", "5"), ("Server", "UDM-1")],
+            ),
+        }
+    })
+    .await;
+    // On the target NF itself: a client that follows redirects would go there.
+    let moved_to = format!("http://{nf}/created");
+    let headers = [
+        (
+            "3gpp-Sbi-Target-apiRoot".to_string(),
+            format!("http://{nf}"),
+        ),
+        ("X-To".to_string(), moved_to.clone()),
+    ];
+    // A PLMN belongs to one peer, and the tests here share the SEPP context.
+    for (name, prins, plmn) in [
+        ("sepp-h1.example.com", false, "999:73"),
+        ("sepp-h2.example.com", true, "999:74"),
+    ] {
+        configure_local_sepp(!prins, prins);
+        let peer = ChildSepp::spawn(name, prins, plmn).await;
+        let outcome = initiate_n32c_handshake(name, &peer.api_root(), None, None)
+            .await
+            .expect("handshake");
+        for (path, status, wanted) in [
+            (
+                "/created",
+                201,
+                &[
+                    ("content-type", "application/json"),
+                    ("location", "http://udm.example/nudm-sdm/v2/x/subs/1"),
+                    ("etag", "\"7\""),
+                    ("3gpp-sbi-binding", "bl=nf-instance; nfinst=1"),
+                ][..],
+            ),
+            ("/moved", 307, &[("location", moved_to.as_str())]),
+            (
+                "/refused",
+                403,
+                &[
+                    ("content-type", "application/problem+json"),
+                    ("retry-after", "5"),
+                    ("server", "UDM-1"),
+                ],
+            ),
+        ] {
+            let answer = forward_via_n32f(outcome.node_id, "GET", path, &headers, None, None)
+                .await
+                .expect("N32-f");
+            assert_eq!(answer.status, status, "{name} {path}");
+            assert_eq!(
+                answer.http.content,
+                Some(format!("{{\"status\":{status}}}")),
+                "{name} {path}"
+            );
+            let via = format!("2.0 SEPP-{name}");
+            for (header, value) in wanted.iter().chain(&[("via", via.as_str())]) {
+                assert_eq!(
+                    answer.http.get_header(header).map(String::as_str),
+                    Some(*value),
+                    "{name} {path} {header}"
+                );
+            }
+        }
+        if prins {
+            // The message that leaves this SEPP, at a server that keeps it.
+            let sent = Arc::new(Mutex::new(String::new()));
+            let keep = sent.clone();
+            let (_peer, addr) = sbi_server_on_free_port(move |req: SbiRequest| {
+                *keep.lock().unwrap() = req.http.content.unwrap_or_default();
+                async { SbiResponse::with_status(503) }
+            })
+            .await;
+            {
+                let ctx = sepp_self();
+                let context = ctx.read().unwrap();
+                let mut node = context.node_find(outcome.node_id).unwrap();
+                node.peer_api_root = Some(format!("http://{addr}"));
+                assert!(context.node_update(&node));
+            }
+            let mut headers = headers.to_vec();
+            headers.push(("X-Forwarded-Client-Cert".to_string(), "Hash=1".to_string()));
+            let error = forward_via_n32f(outcome.node_id, "GET", "/x", &headers, None, None)
+                .await
+                .expect_err("not a protected answer");
+            assert!(error.to_string().contains("HTTP 503"), "{error}");
+            // The headers are in its integrity-protected part.
+            let sent: serde_json::Value = serde_json::from_str(&sent.lock().unwrap()).unwrap();
+            let aad = sent["reformattedData"]["aad"].as_str().unwrap();
+            let sent = String::from_utf8(b64url_decode(aad).unwrap()).unwrap();
+            let sent = sent.to_ascii_lowercase();
+            assert!(sent.contains("x-to"), "{sent}");
+            assert!(!sent.contains("x-forwarded-client-cert"), "{sent}");
+        }
+    }
+}
+
+/// #2941: the parts of a multipart body, not UTF-8, reach the target NF and come
+/// back through two SEPPs: byte for byte in TLS mode, as the same parts in PRINS
+/// mode. An answer that has no form in PRINS is an error for the consumer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_multipart_body_crosses_two_sepps() {
+    const PARTS: &[u8] = b"--b\r\nContent-Type: application/json\r\n\r\n\
+        {\"n2\":{\"contentId\":\"a\"}}\r\n\
+        --b\r\nContent-Id: a\r\nContent-Type: application/vnd.3gpp.ngap\r\n\r\n\
+        \x00\xff\x80\r\n--b--\r\n";
+    let _one = ONE_AT_A_TIME.lock().await;
+    let raw = |addr| SbiServerConfig {
+        raw_body: true,
+        ..SbiServerConfig::new(addr)
+    };
+    // It answers with the body it got.
+    let (_nf, nf) = sbi_server_on_free_port_with(raw, |req: SbiRequest| async move {
+        let mut answer = SbiResponse::with_status(200);
+        let content_type = req.http.get_header("content-type").unwrap();
+        answer.http.set_header("Content-Type", content_type);
+        answer.http.set_header("X-Forwarded-Client-Cert", "Hash=1");
+        answer.http.binary_content = req.http.binary_content;
+        if req.header.uri == "/no-reference" {
+            let body = nextgcore_sbi::multipart::encode(Some("{}"), &[a_part()], "b");
+            answer.http.binary_content = Some(body.into());
+            answer
+                .http
+                .set_header("Content-Type", "multipart/related; boundary=b");
+        }
+        answer
+    })
+    .await;
+    let headers = [
+        (
+            "3gpp-Sbi-Target-apiRoot".to_string(),
+            format!("http://{nf}"),
+        ),
+        (
+            "content-type".to_string(),
+            "multipart/related; boundary=b".to_string(),
+        ),
+    ];
+    for (name, prins, plmn) in [
+        ("sepp-m1.example.com", false, "999:75"),
+        ("sepp-m2.example.com", true, "999:76"),
+    ] {
+        configure_local_sepp(!prins, prins);
+        let peer = ChildSepp::spawn(name, prins, plmn).await;
+        let outcome = initiate_n32c_handshake(name, &peer.api_root(), None, None)
+            .await
+            .expect("handshake");
+        let send =
+            |path| forward_via_n32f(outcome.node_id, "POST", path, &headers, Some(PARTS), None);
+        let answer = send("/x").await.expect("N32-f");
+        assert_eq!(answer.status, 200, "{name}");
+        // The peer SEPP does not relay it, in either mode.
+        assert_eq!(answer.http.get_header("x-forwarded-client-cert"), None);
+        let body = answer.http.binary_content.as_deref().unwrap();
+        if !prins {
+            assert_eq!(body, PARTS);
+            continue;
+        }
+        let content_type = answer.http.get_header("content-type").unwrap();
+        let got = nextgcore_sbi::multipart::decode(content_type, body).unwrap();
+        assert_eq!(got.json.as_deref(), Some("{\"n2\":{\"contentId\":\"a\"}}"));
+        assert_eq!(got.parts.len(), 1);
+        assert_eq!(got.parts[0].content_id, a_part().content_id);
+        assert_eq!(got.parts[0].content_type, a_part().content_type);
+        assert_eq!(got.parts[0].data, a_part().data);
+
+        let answer = send("/no-reference").await.expect("N32-f");
+        assert_eq!(answer.status, 502);
+        let text = answer.http.content.unwrap();
+        assert!(text.contains("processed the request"), "{text}");
+    }
+}
+
+fn a_part() -> nextgcore_sbi::message::SbiPart {
+    nextgcore_sbi::message::SbiPart {
+        content_id: Some("a".to_string()),
+        content_type: Some("application/vnd.3gpp.ngap".to_string()),
+        data: b"\x00\xff\x80"[..].into(),
+    }
 }
