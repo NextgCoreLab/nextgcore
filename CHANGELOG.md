@@ -505,8 +505,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   body was missing in the body that the other side got. It is now a payload element of its own.
 - **N1 and N2 parts cross N32-f in PRINS mode** (#2941), each as the two payload elements of TS 29.573
   §6.2.5.2.8, with the data encrypted. A part that no `contentId` of the JSON body refers to has no
-  such form: the message is refused, 415 for a request and 502 for an answer. Upgrade both SEPPs
-  before multipart bodies go through PRINS.
+  such form: the message is refused, 415 for a request and 502 for an answer. The encrypted values of
+  one message, each counted once per reference to it, may have 1 MiB together, the limit of a request
+  body on the SBI. Beyond it seppd does not send the message, and refuses a received one with
+  `MESSAGE_RECONSTRUCTION_FAILED`. Upgrade both SEPPs before multipart bodies go through PRINS.
 - **seppd relays the headers of an answer** (#2940). `Location`, `ETag`, `Retry-After`, `Content-Type`,
   the `3gpp-Sbi-*` headers and every other end-to-end header reach the consumer NF in TLS and in PRINS
   mode; every answer was labelled `application/json` before. Each SEPP adds itself to `Via` (TS 29.500

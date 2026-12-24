@@ -24,6 +24,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use nextgcore_sbi::message::SbiPart;
 use nextgcore_sbi::multipart;
+use nextgcore_sbi::server::DEFAULT_MAX_REQUEST_BODY_SIZE;
 use nextgcore_sbi::types::SbiServiceType;
 use p256::ecdsa::{SigningKey, VerifyingKey};
 
@@ -972,6 +973,47 @@ fn body_payload(
     with_binary_parts(payload, &parts, cipher_block)
 }
 
+/// How much more the encrypted values of one message may have together, each
+/// counted every time the message refers to it: the limit of a request body on
+/// the SBI.
+struct EncryptedValueBudget(usize);
+
+impl EncryptedValueBudget {
+    fn new() -> Self {
+        Self(DEFAULT_MAX_REQUEST_BODY_SIZE)
+    }
+
+    /// Whether `bytes` more are within the limit, which then has them.
+    fn take(&mut self, bytes: usize) -> bool {
+        match self.0.checked_sub(bytes) {
+            Some(left) => {
+                self.0 = left;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// The length of `value` as JSON text, which is not built.
+fn json_len(value: &serde_json::Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    match serde_json::to_writer(&mut count, value) {
+        Ok(()) => count.0,
+        Err(_) => usize::MAX,
+    }
+}
+
 /// `payload` with the binary parts of the message (TS 29.573 Table 6.2.5.2.8-1,
 /// Annex B.3): after the leaf with a `contentId` (RefToBinaryData of TS 29.571)
 /// come the content type of that part in the clear, and its data encrypted.
@@ -979,6 +1021,10 @@ fn body_payload(
 /// A part is named by the attribute that refers to it. One without a reference,
 /// a `Content-Id` or a `Content-Type` has no such form, so the message is
 /// refused rather than sent without it.
+///
+/// A part is written once per reference. The message is refused when its
+/// encrypted values are then beyond [`EncryptedValueBudget`], as the receiving
+/// SEPP would refuse it.
 fn with_binary_parts(
     payload: Vec<N32fPayloadElement>,
     parts: &[SbiPart],
@@ -1003,6 +1049,11 @@ fn with_binary_parts(
             ));
         }
     }
+    let mut budget = EncryptedValueBudget::new();
+    let mut within = cipher_block
+        .data_to_encrypt
+        .iter()
+        .all(|value| budget.take(json_len(value)));
     let mut sent = HashSet::new();
     let mut out = Vec::new();
     for element in payload {
@@ -1021,6 +1072,14 @@ fn with_binary_parts(
                 continue;
             };
             sent.insert(known);
+            // The base64 text with its quotes, and the content type.
+            let written = data.len().div_ceil(3) * 4 + 2 + content_type.len();
+            within = within && budget.take(written);
+            if !within {
+                return Err(JoseError::UnsupportedBody(
+                    "the binary parts are too large for one N32-f message",
+                ));
+            }
             let index = cipher_block.data_to_encrypt.len();
             cipher_block
                 .data_to_encrypt
@@ -1400,10 +1459,24 @@ fn unprotect_common(
             detail,
         )
     };
-    let resolve = |value: &serde_json::Value| match value.get("encBlockIndex") {
-        Some(serde_json::Value::Number(index)) => enc_block_index(value)
-            .and_then(|i| cipher_block.data_to_encrypt.get(i).cloned())
-            .ok_or_else(|| broken(format!("encBlockIndex {index} out of range"))),
+    // Several elements can refer to one encrypted value, so what they take
+    // together is limited, before each copy.
+    let mut budget = EncryptedValueBudget::new();
+    let mut decrypted = |index: usize| {
+        let value = cipher_block
+            .data_to_encrypt
+            .get(index)
+            .ok_or_else(|| broken(format!("encBlockIndex {index} out of range")))?;
+        if !budget.take(json_len(value)) {
+            return Err(broken("the encrypted values are too large".into()));
+        }
+        Ok(value.clone())
+    };
+    let mut resolve = |value: &serde_json::Value| match value.get("encBlockIndex") {
+        Some(serde_json::Value::Number(index)) => match enc_block_index(value) {
+            Some(index) => decrypted(index),
+            None => Err(broken(format!("encBlockIndex {index} out of range"))),
+        },
         _ => Ok(value.clone()),
     };
     let mut body_json: Option<serde_json::Value> = None;
@@ -1454,22 +1527,12 @@ fn unprotect_common(
     // cleartext value is used as-is; an `{encBlockIndex}` reference resolves to
     // the corresponding encrypted leaf in the cipher block.
     let mut headers: HashMap<String, String> = HashMap::new();
-    for (n, h) in integrity_block.headers.iter().enumerate() {
+    for h in &integrity_block.headers {
         let value = match &h.value {
             EncodedHttpHeaderValue::Plain(s) => s.clone(),
             EncodedHttpHeaderValue::Encrypted { enc_block_index } => {
-                let v = cipher_block
-                    .data_to_encrypt
-                    .get(*enc_block_index)
-                    .ok_or_else(|| {
-                        N32fUnprotectError::new(
-                            N32fErrorType::MessageReconstructionFailed,
-                            Some(message_id.clone()),
-                            format!("header {n}: encBlockIndex {enc_block_index} out of range"),
-                        )
-                    })?;
-                match v {
-                    serde_json::Value::String(s) => s.clone(),
+                match decrypted(*enc_block_index)? {
+                    serde_json::Value::String(s) => s,
                     other => other.to_string(),
                 }
             }
@@ -1480,7 +1543,7 @@ fn unprotect_common(
     let multipart_type = content_type(&headers).is_some_and(is_multipart);
     let body = if integrity_block.payload.is_empty() {
         None
-    } else if multipart_type || !parts.0.is_empty() {
+    } else if multipart_type || !parts.parts.is_empty() {
         let (true, Some(json), None) = (multipart_type, &body_json, &body_raw) else {
             return Err(broken(
                 "the payload and the Content-Type do not agree on a multipart body".into(),
@@ -1501,22 +1564,27 @@ fn unprotect_common(
 }
 
 /// The binary parts of a received message, by the pointer of the attribute that
-/// refers to each: its content type and its data.
+/// refers to each: its content type and its data, in the order of the message.
 #[derive(Default)]
-struct BinaryParts(Vec<(String, Option<String>, Option<Vec<u8>>)>);
+struct BinaryParts {
+    parts: Vec<(String, Option<String>, Option<Vec<u8>>)>,
+    /// Where the part of a pointer is in `parts`.
+    at: HashMap<String, usize>,
+}
 
 impl BinaryParts {
     /// Take the value of a `MULTIPART_BINARY` element with a path.
     fn add(&mut self, path: &str, value: String) -> Result<(), String> {
         let (pointer, name) = path.rsplit_once('/').unwrap_or_default();
-        let at = match self.0.iter().position(|(p, ..)| p == pointer) {
-            Some(at) => at,
+        let at = match self.at.get(pointer) {
+            Some(at) => *at,
             None => {
-                self.0.push((pointer.to_string(), None, None));
-                self.0.len() - 1
+                self.parts.push((pointer.to_string(), None, None));
+                self.at.insert(pointer.to_string(), self.parts.len() - 1);
+                self.parts.len() - 1
             }
         };
-        let (_, content_type, data) = &mut self.0[at];
+        let (_, content_type, data) = &mut self.parts[at];
         let twice = match name {
             "contenttype" => content_type.replace(value).is_some(),
             "data" => {
@@ -1538,7 +1606,8 @@ impl BinaryParts {
     /// Content-ID of each part.
     fn message(self, json: &serde_json::Value) -> Result<(String, Vec<u8>), String> {
         let mut parts: Vec<SbiPart> = Vec::new();
-        for (pointer, content_type, data) in self.0 {
+        let mut by_id: HashMap<&str, usize> = HashMap::new();
+        for (pointer, content_type, data) in self.parts {
             let id = json
                 .pointer(&format!("{pointer}/contentId"))
                 .and_then(|id| id.as_str())
@@ -1559,10 +1628,13 @@ impl BinaryParts {
                 data: data.into(),
             };
             // Several attributes can refer to one part.
-            match parts.iter().find(|p| p.content_id == part.content_id) {
+            match by_id.get(id).map(|at| &parts[*at]) {
                 Some(p) if p.content_type == part.content_type && p.data == part.data => {}
                 Some(_) => return Err("two binary parts have the same Content-ID".into()),
-                None => parts.push(part),
+                None => {
+                    by_id.insert(id, parts.len());
+                    parts.push(part);
+                }
             }
         }
         let boundary = multipart::generate_boundary();
@@ -2630,14 +2702,119 @@ mod tests {
         content_type: &str,
         payload: serde_json::Value,
     ) -> N32fReformattedMessage {
+        let encrypted = vec![serde_json::json!("AP8="), serde_json::json!(5)];
+        with_encrypted(ctx, content_type, payload, Vec::new(), encrypted)
+    }
+
+    /// [`with_payload`] with these headers more and these encrypted values.
+    fn with_encrypted(
+        ctx: &PrinsContext,
+        content_type: &str,
+        payload: serde_json::Value,
+        headers: Vec<HttpHeader>,
+        encrypted: Vec<serde_json::Value>,
+    ) -> N32fReformattedMessage {
         let msg = protect_message(ctx, "POST", "/x", &typed(content_type), None).unwrap();
         let aad = b64url_decode(msg.reformatted_data.aad.as_ref().unwrap()).unwrap();
         let mut block: DataToIntegrityProtectBlock = serde_json::from_slice(&aad).unwrap();
         block.payload = serde_json::from_value(payload).unwrap();
+        block.headers.extend(headers);
         let cipher = DataToIntegrityProtectAndCipherBlock {
-            data_to_encrypt: vec![serde_json::json!("AP8="), serde_json::json!(5)],
+            data_to_encrypt: encrypted,
         };
         seal(ctx, N32fDirection::Request, &block, &cipher).unwrap()
+    }
+
+    /// How often a value of a quarter of the limit fits.
+    const FITS: usize = 3;
+
+    /// A multipart body with one part that has more than a quarter of the limit
+    /// in base64, that `references` attributes name.
+    fn one_part(references: usize) -> Vec<u8> {
+        let json: serde_json::Map<_, _> = (0..references)
+            .map(|i| (format!("a{i}"), serde_json::json!({ "contentId": "one" })))
+            .collect();
+        let part = SbiPart {
+            data: vec![0xff; DEFAULT_MAX_REQUEST_BODY_SIZE / 5].into(),
+            ..part("one", "a/b", b"")
+        };
+        let json = serde_json::Value::Object(json).to_string();
+        multipart::encode(Some(&json), &[part], "b")
+    }
+
+    /// The parts of a message are limited by what is written, once for each
+    /// attribute that refers to a part.
+    #[test]
+    fn a_part_that_many_attributes_name_is_not_sent() {
+        let (sender, receiver) = ctx_pair();
+        let headers = typed(MULTIPART);
+        let fits = one_part(FITS);
+        let msg = protect_message(&sender, "POST", "/x", &headers, Some(&fits)).unwrap();
+        let rec = unprotect_message(&receiver, &msg).unwrap();
+        let got = multipart::decode(content_type(&rec.headers).unwrap(), &rec.body.unwrap());
+        assert_eq!(got.unwrap().parts.len(), 1);
+
+        let many = one_part(FITS + 1);
+        assert!(many.len() < DEFAULT_MAX_REQUEST_BODY_SIZE / 4);
+        for refused in [
+            protect_message(&sender, "POST", "/x", &headers, Some(&many)),
+            protect_response_message(&sender, "00ab", 200, &headers, Some(&many)),
+        ] {
+            assert!(
+                matches!(refused, Err(JoseError::UnsupportedBody(t)) if t.contains("too large")),
+                "{refused:?}"
+            );
+        }
+    }
+
+    /// The limit of the receiving SEPP, for every place that can refer to an
+    /// encrypted value: a part, an attribute of the body and a header.
+    #[test]
+    fn an_encrypted_value_that_many_elements_name_is_refused() {
+        let (sender, receiver) = ctx_pair();
+        let index = || serde_json::json!({ "encBlockIndex": 0 });
+        let element = |path: String, location: &str, value: serde_json::Value| serde_json::json!({ "iePath": path, "ieValueLocation": location, "value": value });
+        let block = "AAAA".repeat(DEFAULT_MAX_REQUEST_BODY_SIZE / 16 + 1);
+        for (what, content_type) in [
+            ("parts", MULTIPART),
+            ("body", "application/json"),
+            ("headers", "application/json"),
+        ] {
+            let message = |count: usize| {
+                let mut payload = Vec::new();
+                let mut headers = Vec::new();
+                for i in 0..count {
+                    match what {
+                        "parts" => payload.extend([
+                            element(format!("/a{i}/contentId"), "BODY", "one".into()),
+                            element(
+                                format!("/a{i}/contenttype"),
+                                "MULTIPART_BINARY",
+                                "a/b".into(),
+                            ),
+                            element(format!("/a{i}/data"), "MULTIPART_BINARY", index()),
+                        ]),
+                        "body" => payload.push(element(format!("/a{i}"), "BODY", index())),
+                        _ => headers.push(HttpHeader {
+                            header: format!("x-{i}"),
+                            value: EncodedHttpHeaderValue::Encrypted { enc_block_index: 0 },
+                        }),
+                    }
+                }
+                let encrypted = vec![serde_json::json!(block)];
+                let payload = payload.into();
+                with_encrypted(&sender, content_type, payload, headers, encrypted)
+            };
+            let fits = unprotect_message(&receiver, &message(FITS));
+            assert!(fits.is_ok(), "{what}: {:?}", fits.err());
+            let error = unprotect_message(&receiver, &message(FITS + 1)).expect_err(what);
+            assert_eq!(
+                error.error_type,
+                N32fErrorType::MessageReconstructionFailed,
+                "{what}"
+            );
+            assert!(error.detail.contains("too large"), "{what}: {error}");
+        }
     }
 
     /// A payload that gives no whole body is MESSAGE_RECONSTRUCTION_FAILED. The
