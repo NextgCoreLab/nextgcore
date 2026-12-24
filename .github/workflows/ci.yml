@@ -357,6 +357,8 @@ jobs:
         nextgcore-nwdafd:demo-d445e-nwdaf-hfl
         nextgcore-pcfd:intent-loop
         nextgcore-pcfd:demo-d441a-congestion-loop
+        nextgcore-pcfd:demo-d442f-geofence-policy
+        nextgcore-pcfd:demo-d441a-congestion-loop,demo-d442f-geofence-policy
         nextgcore-amfd:ntn
         nextgcore-amfd:demo-d440a-ai-paging
         nextgcore-amfd:demo-d440c-nwdaf-paging
