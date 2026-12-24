@@ -426,7 +426,7 @@ fn parse_peer_encryption(spec: &str) -> Result<(String, Vec<n32c_handler::IeType
     }
     let kind = |name: &str| {
         protection_policy::ie_type(name)
-            .filter(|kind| protection_policy::is_offered(*kind))
+            .filter(protection_policy::is_offered)
             .ok_or_else(|| format!("{}; {name:?} is no type of TS 29.573 for it", want()))
     };
     let types = types.split(',').map(kind).collect::<Result<_, _>>()?;

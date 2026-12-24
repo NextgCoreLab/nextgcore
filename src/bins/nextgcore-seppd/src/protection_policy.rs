@@ -62,11 +62,13 @@ static MAPPINGS: LazyLock<Vec<ApiIeMapping>> = LazyLock::new(|| {
 
 /// The `IeType` with this name in TS 29.573 Table 6.1.5.3.5-1.
 pub fn ie_type(name: &str) -> Option<IeType> {
-    serde_json::from_value(name.into()).ok()
+    serde_json::from_value(name.into())
+        .ok()
+        .filter(|kind| !matches!(kind, IeType::Unknown(_)))
 }
 
 /// The name of `kind` in TS 29.573 Table 6.1.5.3.5-1.
-fn name_of(kind: IeType) -> String {
+fn name_of(kind: &IeType) -> String {
     match serde_json::to_value(kind) {
         Ok(serde_json::Value::String(name)) => name,
         _ => format!("{kind:?}"),
@@ -74,8 +76,8 @@ fn name_of(kind: IeType) -> String {
 }
 
 /// Whether a policy can ask for `kind`.
-pub fn is_offered(kind: IeType) -> bool {
-    OFFERED.contains(&kind)
+pub fn is_offered(kind: &IeType) -> bool {
+    OFFERED.contains(kind)
 }
 
 /// The mappings in `text`, whose form is described in the file.
@@ -106,13 +108,13 @@ fn parse(text: &str) -> Result<Vec<ApiIeMapping>, String> {
                 ie_list: HEADERS
                     .iter()
                     .map(|(name, kind, answer)| {
-                        ie(IeLocation::Header, *kind, name, !answer, *answer)
+                        ie(IeLocation::Header, kind.clone(), name, !answer, *answer)
                     })
                     .collect(),
             });
         } else if let Some(members) = group.and_then(|name| groups.get_mut(name)) {
             let kind = ie_type(first).ok_or_else(bad)?;
-            members.extend(words.map(|pointer| (kind, pointer)));
+            members.extend(words.map(|pointer| (kind.clone(), pointer)));
         } else {
             let list = &mut mappings.last_mut().ok_or_else(bad)?.ie_list;
             let (req, rsp) = match first {
@@ -126,7 +128,7 @@ fn parse(text: &str) -> Result<Vec<ApiIeMapping>, String> {
                 let members = groups.get(name).ok_or_else(bad)?;
                 list.extend(members.iter().map(|(kind, pointer)| {
                     let pointer = format!("{root}{}", pointer.trim_start_matches('-'));
-                    ie(IeLocation::Body, *kind, &pointer, req, rsp)
+                    ie(IeLocation::Body, kind.clone(), &pointer, req, rsp)
                 }));
                 continue;
             }
@@ -135,12 +137,15 @@ fn parse(text: &str) -> Result<Vec<ApiIeMapping>, String> {
                 word = words.next().ok_or_else(bad)?;
             }
             let kind = ie_type(word).ok_or_else(bad)?;
-            list.extend(words.map(|name| match name.as_bytes()[0] {
-                b'-' => ie(IeLocation::Body, kind, "", req, rsp),
-                b'/' if part => ie(IeLocation::MultipartBinary, kind, name, req, rsp),
-                b'/' => ie(IeLocation::Body, kind, name, req, rsp),
-                b'{' => ie(IeLocation::UriPath, kind, name, req, rsp),
-                _ => ie(IeLocation::UriParam, kind, name, req, rsp),
+            list.extend(words.map(|name| {
+                let (location, name) = match name.as_bytes()[0] {
+                    b'-' => (IeLocation::Body, ""),
+                    b'/' if part => (IeLocation::MultipartBinary, name),
+                    b'/' => (IeLocation::Body, name),
+                    b'{' => (IeLocation::UriPath, name),
+                    _ => (IeLocation::UriParam, name),
+                };
+                ie(location, kind.clone(), name, req, rsp)
             }));
         }
     }
@@ -169,7 +174,8 @@ pub fn local_protection_policy() -> ProtectionPolicy {
 }
 
 /// The policy that this SEPP selects for the one of the peer: the entries of both,
-/// and the types that both list.
+/// the types that both list, and those of the peer that this SEPP does not know. So
+/// an IE of an unknown type is encrypted if the peer asks for it.
 pub fn select_protection_policy(peer: Option<&ProtectionPolicy>) -> ProtectionPolicy {
     let mut selected = local_protection_policy();
     let Some(peer) = peer else {
@@ -178,6 +184,13 @@ pub fn select_protection_policy(peer: Option<&ProtectionPolicy>) -> ProtectionPo
     let types = peer.data_type_enc_policy.as_deref().unwrap_or_default();
     if let Some(own) = selected.data_type_enc_policy.as_mut() {
         own.retain(|kind| types.contains(kind));
+        let mut seen = HashSet::new();
+        own.extend(
+            types
+                .iter()
+                .filter(|kind| matches!(kind, IeType::Unknown(_)) && seen.insert(*kind))
+                .cloned(),
+        );
     }
 
     let key = |api: &ApiIeMapping| (api.api_signature.clone(), api.api_method.clone());
@@ -214,7 +227,7 @@ pub fn check_peer_policy(
     demanded: &[IeType],
 ) -> Result<(), String> {
     let names = |types: &[IeType]| {
-        let names: Vec<String> = types.iter().map(|kind| name_of(*kind)).collect();
+        let names: Vec<String> = types.iter().map(name_of).collect();
         names.join(", ")
     };
     let Some(policy) = policy else {
@@ -237,7 +250,7 @@ pub fn check_peer_policy(
         let mut seen = Vec::new();
         missing.retain(|kind| {
             let new = !types.contains(kind) && !seen.contains(kind);
-            seen.push(*kind);
+            seen.push(kind.clone());
             new
         });
         missing
@@ -292,7 +305,7 @@ mod tests {
             let mut names = HashSet::new();
             for ie in &api.ie_list {
                 let what = format!("{what}: {ie:?}");
-                assert!(is_offered(ie.ie_type), "{what}");
+                assert!(is_offered(&ie.ie_type), "{what}");
                 assert!(ie.req_ie.is_some() || ie.rsp_ie.is_some(), "{what}");
                 for (name, answer) in [(&ie.req_ie, false), (&ie.rsp_ie, true)] {
                     let Some(name) = name else { continue };
@@ -399,7 +412,7 @@ mod tests {
                 })
                 .flat_map(|api| &api.ie_list)
                 .filter(|ie| [&ie.req_ie, &ie.rsp_ie].contains(&&Some(name.to_string())))
-                .map(|ie| ie.ie_type)
+                .map(|ie| ie.ie_type.clone())
                 .collect();
             assert!(!kinds.is_empty(), "{operation} {name}");
             assert!(
@@ -407,6 +420,31 @@ mod tests {
                 "{operation} {name}: {kinds:?}"
             );
         }
+    }
+
+    /// #2950: a type that the specification does not have is no error, and it is
+    /// selected if the peer wants it encrypted, with its entries.
+    #[test]
+    fn a_type_that_is_not_known_is_encrypted_if_the_peer_asks_for_it() {
+        let mut offered = serde_json::to_value(local_protection_policy()).unwrap();
+        let types = offered["dataTypeEncPolicy"].as_array_mut().unwrap();
+        types.extend(["OF_LATER".into(), "OF_LATER".into()]);
+        offered["apiIeMappingList"] = serde_json::json!([{
+            "apiSignature": { "callbackType": "Nof_Later_Notify" },
+            "apiMethod": "POST",
+            "IeList": [{ "ieLoc": "BODY", "ieType": "OF_LATER", "reqIe": "/new" }],
+        }]);
+        let offered: ProtectionPolicy = serde_json::from_value(offered).unwrap();
+        check_peer_policy("sepp.example.com", Some(&offered), &[]).unwrap();
+        let selected = select_protection_policy(Some(&offered));
+        let later = IeType::Unknown("OF_LATER".to_string());
+        let types = selected.data_type_enc_policy.unwrap();
+        assert_eq!(types.iter().filter(|kind| **kind == later).count(), 1);
+        assert_eq!(types.len(), OFFERED.len() + 1);
+        assert!(selected
+            .api_ie_mapping_list
+            .contains(&offered.api_ie_mapping_list[0]));
+        assert_eq!(ie_type("OF_LATER"), None, "not for --peer-encryption");
     }
 
     #[test]
@@ -469,8 +507,9 @@ mod tests {
             let policy = with_types(&rest);
             let result = check_peer_policy("sepp.a.example", Some(&policy), &[]);
             assert_eq!(result.is_err(), MANDATORY.contains(&kind), "{kind:?}");
-            let demanded = check_peer_policy("sepp.a.example", Some(&policy), &[kind]);
-            assert!(demanded.unwrap_err().ends_with(&name_of(kind)), "{kind:?}");
+            let demanded =
+                check_peer_policy("sepp.a.example", Some(&policy), std::slice::from_ref(&kind));
+            assert!(demanded.unwrap_err().ends_with(&name_of(&kind)), "{kind:?}");
         }
         let all = local_protection_policy();
         assert_eq!(check_peer_policy("a", Some(&all), &OFFERED), Ok(()));

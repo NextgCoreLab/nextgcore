@@ -709,7 +709,18 @@ fn resolve_exchange_params_peer(req: &SecParamExchReqData) -> Option<String> {
         return Some(sender.to_string());
     }
     let nodes = sepp_self().read().ok()?.node_list();
-    single_pending_peer(&nodes)
+    if !req.is_update() {
+        return single_pending_peer(&nodes);
+    }
+    // The context is there, and the peer gave it its ID.
+    let mut of_context = nodes.iter().filter(|node| {
+        let id = node.n32f_security.as_ref().map(|c| &c.peer_context_id);
+        id.is_some_and(|id| id.eq_ignore_ascii_case(&req.n32f_context_id))
+    });
+    match (of_context.next(), of_context.next()) {
+        (Some(node), None) => Some(node.receiver.clone()),
+        _ => None,
+    }
 }
 
 /// The one SEPP node with an N32-c handshake in flight, or `None` when there is not
@@ -800,6 +811,30 @@ async fn handle_exchange_params(
         );
     };
 
+    let refused = |e: ExchangeParamsError| {
+        let (status, cause) = e.status_and_cause();
+        log::warn!("cid={cid} peer=[{peer}] reason={cause}: {e}");
+        let title = match status {
+            400 => "Bad Request",
+            403 => "Forbidden",
+            404 => "Not Found",
+            409 => "Conflict",
+            _ => "Internal Server Error",
+        };
+        send_error(status, title, &e.to_string(), Some(cause))
+    };
+    if req.is_update() {
+        return match update_context(&node, &req) {
+            Ok(rsp) => {
+                log::info!("cid={cid} peer=[{peer}] N32-f parameters updated");
+                HttpResponse::ok()
+                    .with_json_body(&rsp)
+                    .unwrap_or_else(|_| HttpResponse::internal_error())
+            }
+            Err(e) => refused(e),
+        };
+    }
+
     match n32c_handler::handle_exchange_params_request(&mut node, &req, tls_secret) {
         Ok(rsp) => {
             match store_context(&node, true) {
@@ -815,18 +850,24 @@ async fn handle_exchange_params(
                 .with_json_body(&rsp)
                 .unwrap_or_else(|_| HttpResponse::internal_error())
         }
-        Err(e) => {
-            let (status, cause) = e.status_and_cause();
-            log::warn!("cid={cid} peer=[{peer}] reason={cause}: {e}");
-            let title = match status {
-                400 => "Bad Request",
-                403 => "Forbidden",
-                409 => "Conflict",
-                _ => "Internal Server Error",
-            };
-            send_error(status, title, &e.to_string(), Some(cause))
-        }
+        Err(e) => refused(e),
     }
+}
+
+/// An exchange without cipher suites: check it, then change the context in use.
+fn update_context(
+    node: &SeppNode,
+    req: &SecParamExchReqData,
+) -> Result<n32c_handler::SecParamExchRspData, ExchangeParamsError> {
+    let (answer, keys) = n32c_handler::handle_parameter_update(node, req)?;
+    if let Some(keys) = keys {
+        sepp_self()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .node_update_context(node.id, &answer.n32f_context_id, keys)
+            .map_err(|_| ExchangeParamsError::NoContext)?;
+    }
+    Ok(answer)
 }
 
 /// The n32f-error reports received from one peer SEPP.

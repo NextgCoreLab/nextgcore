@@ -709,6 +709,25 @@ impl SeppContext {
         Ok(())
     }
 
+    /// Replace the keys of intermediaries of the PRINS context `local_context_id`,
+    /// which the peer has sent again (TS 29.573 §5.2.3.4).
+    pub fn node_update_context(
+        &self,
+        id: u64,
+        local_context_id: &str,
+        keys: VerifyingKeys,
+    ) -> Result<(), StoreRefusal> {
+        let mut peer_list = self.peer_list.write().map_err(|_| StoreRefusal::NoNode)?;
+        let node = peer_list.get_mut(&id).ok_or(StoreRefusal::NoNode)?;
+        let context = node
+            .n32f_security
+            .as_mut()
+            .filter(|context| context.local_context_id == local_context_id)
+            .ok_or(StoreRefusal::NoNode)?;
+        context.verifying_keys = keys;
+        Ok(())
+    }
+
     /// The peer does not have the context of handshake number `handshake`: another
     /// one is needed, if no later one has replaced it.
     pub fn node_refuse_handshake(&self, id: u64, handshake: u64) {

@@ -336,6 +336,15 @@ impl Peer {
 
     /// The whole PRINS handshake as `fqdn`; the peer's side of the context.
     async fn establish_prins(&self, fqdn: &str) -> PrinsContext {
+        let policy = protection_policy::local_protection_policy();
+        self.establish_prins_with(fqdn, Some(policy)).await
+    }
+
+    async fn establish_prins_with(
+        &self,
+        fqdn: &str,
+        policy: Option<n32c_handler::ProtectionPolicy>,
+    ) -> PrinsContext {
         let (status, body) = self.negotiate(fqdn, Value::Null).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["selectedSecCapability"], "PRINS");
@@ -344,7 +353,7 @@ impl Peer {
             n32f_context_id: prins::generate_n32f_context_id(),
             jwe_cipher_suite_list: vec!["A256GCM".to_string()],
             jws_cipher_suite_list: vec!["ES256".to_string()],
-            protection_policy_info: Some(protection_policy::local_protection_policy()),
+            protection_policy_info: policy,
             sec_profiles: None,
             ipx_provider_sec_info_list: None,
         };
@@ -993,6 +1002,113 @@ async fn a_request_with_a_weaker_policy_gives_no_context() {
         }
         assert!(home.hits() > 0, "messages with the context in use");
     }
+}
+
+/// #2950: cipher suites, protection policy and security information list in three
+/// exchanges make one context (TS 29.573 §5.2.3.2 to §5.2.3.4). Each changes its own
+/// part, and one that is refused changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn three_parameter_exchanges_make_one_context() {
+    use p256::pkcs8::EncodePublicKey;
+    const RI: &str = "ri.a.example";
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(true).await;
+    let (a, b) = (home.peer(&[A]), home.peer(&[B]));
+    let ctx = a.establish_prins_with(A, None).await;
+    b.establish_prins(B).await;
+    let kid = || node(A).unwrap().n32f_security.unwrap().kid;
+    let path = "/n32c-handshake/v1/exchange-params";
+    // What the peer calls the context, as in the first exchange.
+    let of = |mut part: Value| {
+        part["n32fContextId"] = json!(ctx.local_context_id);
+        part
+    };
+    let key = |seed: u8| p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+    let list = |pem: &str| json!({ "ipxProviderSecInfoList": [{ "ipxProviderId": RI, "rawPublicKeyList": [pem] }] });
+    let pem = |seed: u8| {
+        let public = *key(seed).verifying_key();
+        public.to_public_key_pem(Default::default()).unwrap()
+    };
+    // A message that the intermediary has signed, without a change.
+    let signed = |seed: u8| {
+        let url = format!("{}/nudm-sdm/v2/x", home.target);
+        let mut msg = prins::protect_message(&ctx, "GET", &url, &[], None).unwrap();
+        let entry = json!({ "identity": RI, "operations": [], "tag": msg.reformatted_data.tag });
+        let entry = entry.to_string();
+        let entry =
+            nextgcore_seppd::jose::jws_sign_es256(&key(seed), entry.as_bytes(), Some(RI)).unwrap();
+        msg.modifications_block.push(entry);
+        a.post(
+            "/n32f-forward/v1/n32f-process",
+            serde_json::to_value(msg).unwrap(),
+        )
+    };
+    assert_eq!(a.send_prins(&ctx, &home.target).await.0, 200);
+    assert_eq!(signed(1).await.0, 403, "no key yet");
+
+    // The protection policy, with an entry of a callback and a type of its own.
+    let mut policy = serde_json::to_value(protection_policy::local_protection_policy()).unwrap();
+    policy["dataTypeEncPolicy"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("OF_LATER"));
+    policy["apiIeMappingList"] = json!([{
+        "apiSignature": { "callbackType": "Nof_Later_Notify" },
+        "apiMethod": "POST",
+        "IeList": [{ "ieLoc": "BODY", "ieType": "OF_LATER", "reqIe": "/new" }],
+    }]);
+    let request = of(json!({ "sender": A, "protectionPolicyInfo": policy }));
+    let (status, body) = a.post(path, request).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["n32fContextId"], ctx.peer_context_id);
+    assert!(body.get("selectedJweCipherSuite").is_none(), "{body}");
+    let types = body["selProtectionPolicyInfo"]["dataTypeEncPolicy"].as_array();
+    assert!(types.unwrap().contains(&json!("OF_LATER")));
+
+    // The security information list, without a sender: the ID says which peer.
+    let (status, body) = a.post(path, of(list(&pem(1)))).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.get("selProtectionPolicyInfo").is_none(), "{body}");
+    assert_eq!(signed(1).await.0, 200);
+    assert_eq!(kid(), ctx.kid, "the same context");
+    assert_eq!(node(A).unwrap().handshakes, 1);
+
+    // Refused: a bad key, a weak policy next to a good key, an unknown context, a
+    // security profile, and the context of A from B.
+    let mut weak = of(list(&pem(2)));
+    weak["protectionPolicyInfo"] = json!({
+        "apiIeMappingList": [], "dataTypeEncPolicy": ["UEID"],
+    });
+    let mut unknown = list(&pem(2));
+    unknown["n32fContextId"] = json!("0000000000000000");
+    unknown["sender"] = json!(A);
+    let mut of_b = of(list(&pem(2)));
+    of_b["sender"] = json!(B);
+    for (what, from, request, status, cause) in [
+        ("a key", &a, of(list("x")), 400, "OPTIONAL_IE_INCORRECT"),
+        ("a policy", &a, weak, 409, "REQUESTED_PARAM_MISMATCH"),
+        ("a context", &a, unknown, 404, "CONTEXT_NOT_FOUND"),
+        (
+            "a profile",
+            &a,
+            of(json!({ "secProfiles": ["x"] })),
+            409,
+            "REQUESTED_PARAM_MISMATCH",
+        ),
+        ("B", &b, of_b, 404, "CONTEXT_NOT_FOUND"),
+    ] {
+        let (got, body) = from.post(path, request).await;
+        assert_eq!((got, &body["cause"]), (status, &json!(cause)), "{what}");
+    }
+    let (status, _) = b.post(path, of(list(&pem(2)))).await;
+    assert_eq!(status, 403, "B without a sender");
+    assert_eq!(signed(2).await.0, 403, "no refused key is used");
+    assert_eq!(signed(1).await.0, 200);
+
+    // Another list takes the place of the first.
+    assert_eq!(a.post(path, of(list(&pem(2)))).await.0, 200);
+    assert_eq!(signed(1).await.0, 403);
+    assert_eq!(signed(2).await.0, 200);
 }
 
 /// The same for the policy that the peer SEPP selects, when this SEPP asked: it
