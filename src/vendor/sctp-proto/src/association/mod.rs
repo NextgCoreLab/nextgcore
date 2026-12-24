@@ -124,6 +124,9 @@ pub enum Event {
 pub struct Association {
     side: Side,
     state: AssociationState,
+    /// The association has ended for good. `Closed` alone does not say so: a server side
+    /// is `Closed` until its COOKIE ECHO. nextgcore patch (#2673).
+    ended: bool,
     handshake_completed: bool,
     max_message_size: u32,
     inflight_queue_length: usize,
@@ -221,6 +224,7 @@ impl Default for Association {
         Association {
             side: Side::default(),
             state: AssociationState::default(),
+            ended: false,
             handshake_completed: false,
             max_message_size: 0,
             inflight_queue_length: 0,
@@ -518,6 +522,9 @@ impl Association {
                     return;
                 }*/
 
+                if self.ended {
+                    return;
+                }
                 if let Payload::PartialDecode(partial_decode) = transmit.payload {
                     // nextgcore #1142, RFC 9260 §8.5.1 B: a packet under another tag
                     // than ours is accepted only as an ABORT or SHUTDOWN COMPLETE with
@@ -550,7 +557,11 @@ impl Association {
 
                     if let Err(err) = self.handle_inbound(pkt, transmit.now) {
                         error!("handle_inbound got err: {}", err);
-                        let _ = self.close();
+                        let reason = match err {
+                            Error::ErrAbortChunk(_) => AssociationError::AssociationClosed,
+                            _ => AssociationError::TransportError,
+                        };
+                        self.lose(reason);
                     }
                 } else {
                     trace!("discarding invalid partial_decode");
@@ -645,15 +656,27 @@ impl Association {
             self.set_state(AssociationState::ShutdownSent);
         }
 
-        self.endpoint_events.push_back(EndpointEventInner::Drained);
-
         Ok(())
     }
 
-    /// Close ends the SCTP Association and cleans up any state
+    /// The association ended other than by a call of `close`: end it and tell the
+    /// application why, once. nextgcore patch (#2673).
+    fn lose(&mut self, reason: AssociationError) {
+        if !self.ended {
+            self.error = Some(reason);
+            let _ = self.close();
+        }
+    }
+
+    /// Close ends the SCTP Association and cleans up any state. The caller knows that it
+    /// is closed, so no `AssociationLost` follows; the endpoint is told to release it
+    /// (`poll_endpoint_event`). Nothing is sent to the peer.
     pub fn close(&mut self) -> Result<()> {
-        if self.state() != AssociationState::Closed {
+        if !self.ended {
+            self.ended = true;
             self.set_state(AssociationState::Closed);
+            self.control_queue.clear();
+            self.endpoint_events.push_back(EndpointEventInner::Drained);
 
             debug!("[{}] closing association..", self.side);
 
@@ -846,6 +869,9 @@ impl Association {
 
         for c in &p.chunks {
             self.handle_chunk(&p, c, now)?;
+            if self.ended {
+                return Ok(());
+            }
         }
 
         self.handle_chunk_end(now);
@@ -890,7 +916,7 @@ impl Association {
             for e in &c.error_causes {
                 if matches!(e.code, USER_INITIATED_ABORT) {
                     debug!("User initiated abort received");
-                    let _ = self.close();
+                    self.lose(AssociationError::ApplicationClosed);
                     return Ok(());
                 }
                 err_str += &format!("({})", e);
@@ -1551,7 +1577,7 @@ impl Association {
         let state = self.state();
         if state == AssociationState::ShutdownAckSent {
             self.timers.stop(Timer::T2Shutdown);
-            self.close()?;
+            self.lose(AssociationError::ApplicationClosed);
         }
 
         Ok(vec![])
@@ -2377,6 +2403,8 @@ impl Association {
             {
                 raw_packets.push(raw);
                 ok = false;
+                // RFC 9260 §9.2: the SHUTDOWN COMPLETE ends the association here too.
+                self.lose(AssociationError::LocallyClosed);
             } else {
                 warn!(
                     "[{}] failed to serialize a ShutdownComplete packet",
@@ -2873,8 +2901,7 @@ impl Association {
              answer, Association.Max.Retrans is {}",
             self.side, self.remote_addr, self.error_count, max
         );
-        self.error = Some(AssociationError::TimedOut);
-        let _ = self.close();
+        self.lose(AssociationError::TimedOut);
         true
     }
 
@@ -3004,20 +3031,21 @@ impl Association {
         match id {
             Timer::T1Init => {
                 error!("[{}] retransmission failure: T1-init", self.side);
-                self.error = Some(AssociationError::HandshakeFailed(
+                self.lose(AssociationError::HandshakeFailed(
                     Error::ErrHandshakeInitAck,
                 ));
             }
 
             Timer::T1Cookie => {
                 error!("[{}] retransmission failure: T1-cookie", self.side);
-                self.error = Some(AssociationError::HandshakeFailed(
+                self.lose(AssociationError::HandshakeFailed(
                     Error::ErrHandshakeCookieEcho,
                 ));
             }
 
             Timer::T2Shutdown => {
                 error!("[{}] retransmission failure: T2-shutdown", self.side);
+                self.lose(AssociationError::TimedOut);
             }
 
             Timer::T3RTX => {

@@ -254,3 +254,93 @@ fn an_error_chunk_does_not_end_an_established_association() {
     a.set_state(AssociationState::CookieEchoed);
     assert!(a.handle_chunk(&packet, &chunk, now).is_err());
 }
+
+fn drained(a: &mut Association) -> usize {
+    std::iter::from_fn(|| a.poll_endpoint_event()).count()
+}
+
+/// Each way to end reports one `AssociationLost` with its reason and one `Drained`, and
+/// nothing after it does so again.
+#[test]
+fn every_end_is_reported_once_and_released_once() {
+    let now = Instant::now();
+    let abort = |a: &Association, code| {
+        let packet = a.create_packet(vec![]);
+        let error_causes = vec![crate::chunk::ErrorCause {
+            code,
+            raw: Bytes::new(),
+        }];
+        let chunk: Box<dyn Chunk + Send + Sync> = Box::new(ChunkAbort { error_causes });
+        Packet {
+            common_header: CommonHeader {
+                source_port: packet.common_header.destination_port,
+                destination_port: packet.common_header.source_port,
+                verification_tag: a.my_verification_tag,
+            },
+            chunks: vec![chunk],
+        }
+        .marshal()
+        .unwrap()
+    };
+    for (code, reason) in [
+        (USER_INITIATED_ABORT, AssociationError::ApplicationClosed),
+        (
+            crate::chunk::OUT_OF_RESOURCE,
+            AssociationError::AssociationClosed,
+        ),
+    ] {
+        let (mut a, _b) = pair(now);
+        let packet = abort(&a, code);
+        deliver(&mut a, &packet, now);
+        deliver(&mut a, &packet, now);
+        a.close().unwrap();
+        assert!(a.is_closed());
+        assert_eq!(lost(&mut a), [reason]);
+        assert_eq!(drained(&mut a), 1);
+    }
+
+    // The peer's SHUTDOWN, seen from both sides.
+    let (mut a, mut b) = pair(now);
+    b.shutdown().unwrap();
+    assert_eq!(drained(&mut b), 0, "not over before the peer answered");
+    exchange(&mut a, &mut b, now);
+    assert!(a.is_closed() && b.is_closed());
+    assert_eq!(lost(&mut a), [AssociationError::ApplicationClosed]);
+    assert_eq!(lost(&mut b), [AssociationError::LocallyClosed]);
+    assert_eq!((drained(&mut a), drained(&mut b)), (1, 1));
+
+    // `close` is the application's own doing: it is released, not reported.
+    let (mut a, _b) = pair(now);
+    a.close().unwrap();
+    a.close().unwrap();
+    assert!(lost(&mut a).is_empty());
+    assert_eq!(drained(&mut a), 1);
+}
+
+/// RFC 9260 §9.2: a SHUTDOWN, or a SHUTDOWN ACK, that nobody answers is repeated at most
+/// Association.Max.Retrans times.
+#[test]
+fn an_unanswered_shutdown_ends() {
+    let now = Instant::now();
+    for peer_first in [false, true] {
+        let (mut a, mut b) = pair(now);
+        if peer_first {
+            b.shutdown().unwrap();
+            sent(&mut b, now)
+                .iter()
+                .for_each(|p| deliver(&mut a, p, now));
+        } else {
+            a.shutdown().unwrap();
+        }
+        let chunk_type = if peer_first { 8 } else { 7 };
+        let mut repeated = count(&sent(&mut a, now), chunk_type) - 1;
+        while !a.is_closed() {
+            let at = next_timer(&mut a);
+            repeated += count(&sent(&mut a, at), chunk_type);
+            assert!(repeated <= MAX_RETRANS, "repeated without an end");
+        }
+        assert_eq!(repeated, MAX_RETRANS);
+        assert_eq!(lost(&mut a), [AssociationError::TimedOut]);
+        assert_eq!(drained(&mut a), 1);
+    }
+}
