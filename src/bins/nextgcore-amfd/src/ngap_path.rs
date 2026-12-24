@@ -2103,16 +2103,15 @@ impl UeNasContext {
         self.pending_idle_move.is_some()
     }
 
-    /// A SECURITY MODE COMMAND is unanswered: of the messages T3560 supervises, the only one
-    /// that is protected.
+    /// A SECURITY MODE COMMAND is unanswered.
     fn awaits_security_mode_complete(&self) -> bool {
         matches!(
-            self.retx,
+            &self.retx,
             Some(NasRetx {
                 timer: NasProcTimer::T3560,
-                nas: RetxNas::Protected { .. },
+                nas: RetxNas::Protected { plain, .. },
                 ..
-            })
+            }) if plain.get(2) == Some(&message_type::SECURITY_MODE_COMMAND)
         )
     }
 
