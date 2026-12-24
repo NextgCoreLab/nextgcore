@@ -58,6 +58,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod af_policy; // nef.af_policy: what each AF may monitor
 mod context;
 mod location_accuracy; // #2323: T8 accuracy -> AMF locationFilterList, under nef.cell_location_afs
 mod location_info; // #2636: AMF UserLocation -> TS 29.122 LocationInfo, under the negotiated features
@@ -537,6 +538,10 @@ async fn main() -> Result<()> {
     // start-up rather than grant or withhold cell level by accident.
     let cell_location_afs = location_accuracy::cell_location_afs_from_root(&config_root)
         .map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
+    // What each AF may monitor (TS 33.501 §12.4); a malformed list fails start-up.
+    let production = nextgcore_sbi::security::SbiProfile::resolve().is_production();
+    let af_policies = af_policy::AfPolicies::from_root(&config_root, production)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
     // nextgsim#480: UE ID retrieval, decided once here, before the route can be
     // reached and before the NRF registration that advertises it.
     #[cfg(feature = "demo-d445a-fl-t8")]
@@ -628,6 +633,10 @@ async fn main() -> Result<()> {
                 );
             }
             context.set_cell_location_afs(cell_location_afs.clone());
+            for warning in af_policies.startup_warnings(&cell_location_afs) {
+                log::warn!("{warning}");
+            }
+            context.set_af_policies(af_policies.clone());
             if context.udm_sdm_uri().is_none() {
                 log::warn!(
                     "no --udm-sdm-uri or --udm-uri configured: AF monitoring requests that target \
@@ -637,6 +646,26 @@ async fn main() -> Result<()> {
                 );
             }
         };
+    }
+
+    // A restored subscription the policy does not cover ends now. Without a config
+    // file there is no policy to judge by: a file that is missing by mistake must not
+    // cost the AFs their subscriptions.
+    if config_root.is_null() {
+        log::warn!(
+            "{} is missing or empty: restored subscriptions are kept without a check against \
+             nef.{}",
+            args.config,
+            af_policy::AF_POLICY_KEY
+        );
+    } else {
+        let removed = remove_uncovered_subscriptions(&af_policies);
+        if removed > 0 {
+            log::warn!(
+                "{removed} restored subscription(s) are not covered by nef.{} and were removed",
+                af_policy::AF_POLICY_KEY
+            );
+        }
     }
 
     // #2323: a restored cell-level grant the allow-list no longer permits is
@@ -1367,6 +1396,30 @@ async fn handle_monitoring_subscription_create_inner(
     let af_target = external_id
         .map(|e| AfTarget::ExternalId(e.to_string()))
         .or_else(|| msisdn.map(|m| AfTarget::Msisdn(m.to_string())));
+
+    // TS 33.501 §12.4: what this AF may ask for, before the UDM or the AMF is asked
+    // anything. One answer for every reason; the log has which.
+    let policies = match nef_self().read() {
+        Ok(c) => c.af_policies(),
+        Err(_) => return send_internal_error("NEF context lock poisoned"),
+    };
+    let asked = af_policy::Asked {
+        api,
+        scs_as_id,
+        monitoring_type: &monitoring_type,
+        body: &data,
+    };
+    if let Err(what) = policies.check(owner_id.as_deref(), &asked) {
+        log::info!(
+            "monitoring subscription create refused: {what} not covered by nef.{} for caller \
+             {owner_id:?}",
+            af_policy::AF_POLICY_KEY
+        );
+        return nextgcore_sbi::server::send_forbidden(
+            "The AF is not authorized for this monitoring request",
+            None,
+        );
+    }
 
     // Snapshot endpoint config out of the context so no lock is held across
     // the southbound await.
@@ -2575,6 +2628,39 @@ impl RefreshReport {
 /// (UNIX seconds).
 pub async fn refresh_live_subscriptions_at(now: u64) -> RefreshReport {
     refresh_live_subscriptions_with(Arc::new(move || now)).await
+}
+
+/// At start-up, after the state file is restored: remove every subscription that
+/// `policies` would refuse now, as [`revoke_withdrawn_cell_grants`] does for a
+/// withdrawn cell-level grant. Returns how many were removed.
+fn remove_uncovered_subscriptions(policies: &af_policy::AfPolicies) -> usize {
+    let stored = match nef_self().read() {
+        Ok(c) => {
+            let mut subs = c.subscriptions_live();
+            subs.extend(c.subscriptions_pending());
+            subs
+        }
+        Err(_) => return 0,
+    };
+    let mut removed = 0;
+    for sub in stored {
+        let Err(what) = policies.still_covers(&sub) else {
+            continue;
+        };
+        log::warn!(
+            "monitoring subscription {} (owner {:?}): {what} not covered by nef.{}; removed, the \
+             AF is told",
+            sub.id,
+            sub.owner_id,
+            af_policy::AF_POLICY_KEY,
+        );
+        match &sub.southbound {
+            Some(southbound) => remove_lapsed_leg(&sub.id, southbound),
+            None => remove_and_tell_af(&sub.id),
+        }
+        removed += 1;
+    }
+    removed
 }
 
 /// #2323: at startup, after the state file is restored and the allow-list is
@@ -4028,13 +4114,13 @@ mod tests {
     /// Serializes the tests that touch the process-global NEF context so
     /// they cannot race. The lock itself lives beside the global
     /// (`context::NEF_CONTEXT_TEST_LOCK`) so every test module shares it.
-    fn lock_globals() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn lock_globals() -> std::sync::MutexGuard<'static, ()> {
         crate::context::lock_nef_context_for_test()
     }
 
     /// Reset the process-global context to a fresh, initialized state.
     /// Callers must hold [`lock_globals`].
-    fn reset_context() {
+    pub(super) fn reset_context() {
         reset_context_with_capacity(1024, 1024);
     }
 
@@ -4059,6 +4145,7 @@ mod tests {
             c.set_udm_sdm_uri(None);
             c.set_udr_uri(None);
             c.set_cell_location_afs(Vec::new());
+            c.set_af_policies(af_policy::AfPolicies::open());
         }
     }
 
@@ -4070,7 +4157,7 @@ mod tests {
     /// client's `tokio::time::timeout` PANICKED with "timers are disabled" instead
     /// of returning a connection error. Enabling them costs nothing and removes the
     /// whole class, rather than leaving the next author to discover it.
-    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    pub(super) fn block_on<F: std::future::Future>(fut: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -4079,13 +4166,13 @@ mod tests {
     }
 
     /// `request` as one whose bearer token the server verified for `sub` (#2276).
-    fn verified(mut request: SbiRequest, sub: &str) -> SbiRequest {
+    pub(super) fn verified(mut request: SbiRequest, sub: &str) -> SbiRequest {
         request.oauth2_subject = Some(sub.to_string());
         request
     }
 
     /// Run `fut` under OAuth2 enforcement, so a verified `sub` is an identity.
-    fn as_scs_as<F: std::future::Future>(fut: F) -> F::Output {
+    pub(super) fn as_scs_as<F: std::future::Future>(fut: F) -> F::Output {
         block_on(TEST_NORTHBOUND_AUTH.scope(
             NorthboundAuth {
                 oauth2: true,
@@ -4472,13 +4559,13 @@ mod tests {
         assert_eq!(call("GET", None).status, 404, "recalled");
     }
 
-    fn monitoring_request(body: serde_json::Value) -> SbiRequest {
+    pub(super) fn monitoring_request(body: serde_json::Value) -> SbiRequest {
         SbiRequest::post("/3gpp-monitoring-event/v1/af1/subscriptions")
             .with_json_body(&body)
             .expect("serialize test body")
     }
 
-    fn valid_monitoring_body() -> serde_json::Value {
+    pub(super) fn valid_monitoring_body() -> serde_json::Value {
         serde_json::json!({
             "monitoringType": "LOCATION_REPORTING",
             "notificationDestination": "http://af.example.com:8080/notifications",
@@ -5092,7 +5179,7 @@ mod tests {
 
     /// Point the context's southbound producer URIs somewhere. `None` leaves the
     /// leg DEFERRED; a URI makes it attempt and (against nothing listening) FAIL.
-    fn set_producers(amf: Option<&str>, udm: Option<&str>) {
+    pub(super) fn set_producers(amf: Option<&str>, udm: Option<&str>) {
         if let Ok(mut c) = nef_self().write() {
             c.set_endpoints(
                 amf.map(str::to_string),
@@ -5159,13 +5246,13 @@ mod tests {
     }
 
     /// #2102: what a stand-in producer saw: (method, uri, JSON body).
-    type Seen2102 = Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>>;
+    pub(super) type Seen2102 = Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>>;
 
     /// #2102: a stand-in AMF or UDM. A subscribe is answered 201 after
     /// `post_delay`, with a Location and the body it took (the expiry it asked
     /// for, confirmed); a PATCH with `patch` as it stands, echoing the expiry the
     /// patch set.
-    async fn producer_2102(
+    pub(super) async fn producer_2102(
         producer: SouthboundProducer,
         post_delay: Duration,
         patch: Arc<std::sync::atomic::AtomicU16>,
@@ -5231,7 +5318,7 @@ mod tests {
         (srv, format!("http://127.0.0.1:{}", addr.port()), seen)
     }
 
-    fn requests_2102(seen: &Seen2102, method: &str) -> Vec<(String, serde_json::Value)> {
+    pub(super) fn requests_2102(seen: &Seen2102, method: &str) -> Vec<(String, serde_json::Value)> {
         seen.lock()
             .unwrap()
             .iter()

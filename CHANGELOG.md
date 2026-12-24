@@ -119,6 +119,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   instance ID and the `ueId`s of its EECs. An EEC registration, PUT or PATCH with a `ueId` that the
   list does not cover is answered 403, and without a list that is every one with a `ueId`. Without
   a `ueId` nothing changes. Under `dev` without a list nothing changes but a start-up warning.
+- **nefd needs `nef.af_policy`, the list of what each AF may monitor** (TS 33.501 §12.4). Under the
+  `production` SBI profile set it before upgrading: per AF its verified identity, the `scsAsId`s, the
+  event types, and the subscribers (external identifier domains, external identifiers, MSISDNs, or
+  `allow_supi`). A monitoring request that the list does not cover is answered 403, and without a
+  list that is every request. Restored subscriptions that it does not cover are removed at start-up
+  and the AF is told. Under `dev` without a list nothing changes but a start-up warning.
 - **Upgrade the AMFs of an AMF set together** (#2385 → PR #2437). An upgraded amfd sends a PDU
   session's `smContextRef` in a UE context transfer as the SM context's URI, apiRoot included, as
   TS 29.518 `PduSessionContext` defines it. An amfd from before #2385 reads that value as a bare
