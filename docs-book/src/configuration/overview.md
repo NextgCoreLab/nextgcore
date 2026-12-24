@@ -262,11 +262,15 @@ E2E path is unchanged:
 | `--verify-client-cacert` | CA bundle for the above |
 | `--udm-sdm-uri` | UDM used for GPSI→SUPI resolution; defaults to `--udm-uri` |
 
+A token that is presented to a monitoring route is verified even when none is
+required, and identifies its AF from then on (#2637). A token that does not
+verify is refused rather than ignored.
+
 With authentication enabled, **subscription ownership is keyed to the
 authenticated identity** rather than to the `{scsAsId}` path segment, so one
 client can no longer delete another's subscriptions by naming their ID. With it
-disabled the NF logs a startup warning and ownership falls back to that path
-segment, which is a routing check and not a security one — do not expose such a
+disabled the NF logs a startup warning and, for a caller that presents no token,
+ownership falls back to that path segment, which is a routing check and not a security one — do not expose such a
 listener to an untrusted or partner-facing network.
 
 Two limits worth knowing. `--verify-client` without `--tls` **fails startup**

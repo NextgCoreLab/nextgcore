@@ -552,8 +552,9 @@ pub fn bearer_decision(
 /// §6.7.3: a request that "did not contain a token" is answered without an
 /// `error` attribute. A request using another scheme carries no Bearer token
 /// either (RFC 6750 §3.1), and nor does a bare `Bearer` with nothing after it.
-/// Same test as nrfd's `oauth2_gate`.
-fn bearer_presented(auth_header: Option<&str>) -> bool {
+/// Same test as nrfd's `oauth2_gate`. Public for a handler that verifies a token
+/// only when one is presented (nefd, #2637).
+pub fn bearer_presented(auth_header: Option<&str>) -> bool {
     auth_header.is_some_and(|h| {
         h.trim()
             .get(..7)

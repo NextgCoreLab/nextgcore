@@ -29,15 +29,16 @@ use std::time::Duration;
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::constants::{custom_header, discovery_header};
 use nextgcore_sbi::message::{
-    ProblemDetails, SbiHttpMessage, SbiRequest, SbiResponse, UriComponents,
+    InvalidParam, ProblemDetails, SbiHttpMessage, SbiRequest, SbiResponse, UriComponents,
 };
-use nextgcore_sbi::oauth::{OAuth2Client, TokenConsumer, TokenRefusalCode};
+use nextgcore_sbi::oauth::{OAuth2Client, TokenRefusalCode};
 use nextgcore_sbi::security::{SbiProfile, TlsPaths};
 use nextgcore_sbi::types::{NfType, UriScheme};
 use nextgcore_sbi::SbiError;
 
 use crate::cache::BoundedCache;
 use crate::circuit_breaker::CircuitBreaker;
+use crate::consumer_identity::{identify, Consumer, Policy, Refusal};
 use crate::sbi_path::{
     parse_search_result, rank_nf_service_endpoints, DiscoveryCache, EndpointSelectionError,
 };
@@ -136,22 +137,11 @@ pub struct ScpProxyConfig {
     pub circuit_failure_threshold: u32,
     /// Time a tripped circuit stays Open before admitting a probe.
     pub circuit_open_timeout: Duration,
-    /// Assert the requesting consumer's identity in a delegated (Model D) token
-    /// request **even when the consumer supplied no CCA of its own**
-    /// (nextgcore #101 criterion 2).
-    ///
-    /// Default `false`, and that default is not timidity. After #64 the NRF's
-    /// token endpoint authenticates the requester by a CCA keyed to
-    /// `nfInstanceId`; the SCP can only sign with its OWN key, so naming the
-    /// consumer in the body while signing as ourselves produces a request a
-    /// conformant NRF rejects. Asserting the consumer's identity is therefore
-    /// only safe when the consumer attests it (its own CCA — the conformant
-    /// Model D case, TS 33.501 §13.4.1.3.2) or when the operator declares the
-    /// NRF does not require client authentication, which is what this flag is.
-    ///
-    /// Set it only for such an NRF: with it on and no consumer CCA, the token
-    /// request carries an unattested identity.
-    pub trust_requester_identity: bool,
+    /// The CAs (DER) that issue the NFs' certificates for signing Client
+    /// Credentials Assertions, `scp.sbi.oauth2.cca_trust_anchors`. With them the
+    /// SCP verifies a consumer's assertion itself; `None` means it cannot, see
+    /// [`crate::consumer_identity`].
+    pub cca_trust_anchors: Option<Vec<Vec<u8>>>,
     /// Maximum producers a single Model D request may be forwarded to before the
     /// SCP gives up (scpd-#209). `1` disables reselection; the default `3` bounds
     /// the fan-out so one consumer request cannot walk a large `SearchResult`.
@@ -190,7 +180,7 @@ impl Default for ScpProxyConfig {
             cache_ttl: DEFAULT_CACHE_TTL,
             circuit_failure_threshold: DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
             circuit_open_timeout: DEFAULT_CIRCUIT_OPEN_TIMEOUT,
-            trust_requester_identity: false,
+            cca_trust_anchors: None,
             max_producer_attempts: DEFAULT_MAX_PRODUCER_ATTEMPTS,
             sbi_profile: SbiProfile::resolve(),
             forward_tls: TlsPaths::from_env(),
@@ -285,23 +275,55 @@ fn normalize_binding(value: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Everything the SCP needs to mint a delegated (Model D) access token for the
-/// NF Service Consumer that sent the request (TS 33.501 §13.4.1.3.2).
-#[derive(Debug, Clone)]
+/// What a Model D forward needs for the producer's access token
+/// (TS 33.501 §13.4.1.3.2). Its presence means that the consumer's own
+/// `Authorization` is not passed on.
+#[derive(Clone)]
 struct DelegatedAuth {
-    /// NF type of the discovered producer — the token's `targetNfType`.
+    /// `None` when the request names no service and no scope: no token is needed.
+    grant: Option<TokenGrant>,
+}
+
+/// The access token to request for the consumer.
+#[derive(Clone)]
+struct TokenGrant {
+    /// The NF Service Consumer that sent the request, as established by
+    /// [`identify`].
+    consumer: Consumer,
+    /// NF type of the discovered producer: the token's `targetNfType`.
     target_nf_type: NfType,
-    /// Whose token this is. Either the consumer (when its identity can be
-    /// attested) or the SCP itself; see [`ScpProxy::delegated_auth`].
-    consumer: TokenConsumer,
-    /// The scope the consumer explicitly asked for in `3gpp-Sbi-Access-Scope`,
-    /// if any. When absent the scope is derived from the request URI's service
-    /// name, as before.
-    requested_scope: Option<String>,
-    /// True when `consumer` is the requester rather than the SCP. Only used for
-    /// logging, so an operator can tell an SCP-attested token from a
-    /// consumer-attested one.
-    consumer_attested: bool,
+    /// `3gpp-Sbi-Access-Scope` when the consumer sent it, else the scope the
+    /// request needs ([`delegated_token_scope`]).
+    scope: String,
+}
+
+/// The answer to a Model D request whose consumer was not accepted
+/// (TS 29.500 §6.10.11.2.2): 400 `MISSING_ACCESS_TOKEN_INFO` naming the header
+/// when the request does not say who the consumer is, 403 `ACCESS_TOKEN_DENIED`
+/// when it says so without proof.
+fn identity_refusal_response(refusal: &Refusal) -> SbiResponse {
+    match refusal {
+        Refusal::MissingInfo { header, reason } => {
+            let mut problem = ProblemDetails::with_status(400)
+                .with_title("Bad Request")
+                .with_detail(format!(
+                    "SCP cannot request an access token for the consumer: {header} is missing or \
+                     invalid"
+                ))
+                .with_cause("MISSING_ACCESS_TOKEN_INFO");
+            problem.invalid_params = Some(vec![InvalidParam {
+                param: (*header).to_string(),
+                reason: Some((*reason).to_string()),
+            }]);
+            SbiResponse::with_status(400).with_problem(&problem)
+        }
+        Refusal::NotShown(why) => problem_response(
+            403,
+            "Forbidden",
+            &format!("SCP did not request an access token for the consumer: {why}"),
+            "ACCESS_TOKEN_DENIED",
+        ),
+    }
 }
 
 /// Remove any `Authorization` header (case-insensitive) from a forwardable
@@ -316,7 +338,7 @@ fn strip_authorization(headers: &mut HashMap<String, String>) {
 /// case-insensitive) to an [`NfType`] for OAuth2 token scoping. Mirrors
 /// [`NfType::to_str`]; unknown values yield `None` (the SCP then forwards
 /// without minting a token rather than guessing a wrong audience).
-fn nf_type_from_str(s: &str) -> Option<NfType> {
+pub(crate) fn nf_type_from_str(s: &str) -> Option<NfType> {
     let upper = s.trim().to_ascii_uppercase();
     let nf = match upper.as_str() {
         "NRF" => NfType::Nrf,
@@ -976,15 +998,10 @@ enum RouteDecision {
 /// The SCP proxy: per-request async forwarding engine.
 pub struct ScpProxy {
     config: ScpProxyConfig,
-    /// HTTP/2 client cache keyed by `scheme://host:port` (no OAuth2 — used for
-    /// Model C / sticky-binding forwarding and NRF discovery). Bounded and
+    /// HTTP/2 client cache keyed by `scheme://host:port`, for forwarding and NRF
+    /// discovery. None of them attaches an access token by itself. Bounded and
     /// TTL'd (scpd-#102) so idle producer connections are reclaimed.
     clients: BoundedCache<String, Arc<SbiClient>>,
-    /// HTTP/2 client cache for OAuth2-attaching clients, keyed by
-    /// `scheme://host:port|TARGET_NF_TYPE`. Used only on the Model D
-    /// (delegated) path so the SCP, acting as the consumer's delegate,
-    /// attaches a valid access token for the discovered producer.
-    oauth_clients: BoundedCache<String, Arc<SbiClient>>,
     /// Binding stickiness cache: normalized `3gpp-Sbi-Binding` value →
     /// producer apiRoot it was returned from (TS 29.500 §6.12). Peer-influenced,
     /// so bounded and TTL'd (scpd-#102).
@@ -1010,8 +1027,8 @@ pub struct ScpProxy {
 
 impl ScpProxy {
     pub fn new(config: ScpProxyConfig) -> Self {
-        // The SCP is itself an OAuth2 client (NfType::Scp) when it knows its
-        // NRF; tokens are acquired lazily per (target NF type, scope).
+        // The SCP asks its NRF for tokens for its consumers, lazily per
+        // (consumer, target NF type, scope). It requests none for itself.
         let oauth2 = config.nrf_uri.as_deref().map(|nrf_uri| {
             let nf_instance_id = config
                 .nf_instance_id
@@ -1023,7 +1040,6 @@ impl ScpProxy {
         let ttl = config.cache_ttl;
         Self {
             clients: BoundedCache::new(max, ttl),
-            oauth_clients: BoundedCache::new(max, ttl),
             bindings: BoundedCache::new(max, ttl),
             set_bindings: BoundedCache::new(max, ttl),
             circuit_breakers: BoundedCache::new(max, ttl),
@@ -1038,7 +1054,6 @@ impl ScpProxy {
     /// without waiting for the next `insert` on that key.
     pub fn purge_expired_caches(&self) {
         self.clients.purge_expired();
-        self.oauth_clients.purge_expired();
         self.bindings.purge_expired();
         self.set_bindings.purge_expired();
         self.circuit_breakers.purge_expired();
@@ -1234,7 +1249,17 @@ impl ScpProxy {
 
     /// Get or create a pooled HTTP/2 client for a target authority.
     fn client_for(&self, target: &ApiRoot) -> Arc<SbiClient> {
-        let key = target.authority_key();
+        self.pooled_client(target.authority_key(), target)
+    }
+
+    /// The client for a Model D forward, in a pool of its own as a client keeps
+    /// state between requests (the bindings it learnt from responses). It attaches
+    /// no access token: the caller sets the consumer's.
+    fn client_for_delegated(&self, target: &ApiRoot) -> Arc<SbiClient> {
+        self.pooled_client(format!("delegated|{}", target.authority_key()), target)
+    }
+
+    fn pooled_client(&self, key: String, target: &ApiRoot) -> Arc<SbiClient> {
         if let Some(client) = self.clients.get(&key) {
             return client;
         }
@@ -1292,135 +1317,77 @@ impl ScpProxy {
         client
     }
 
-    /// Get or create a pooled HTTP/2 client that automatically attaches a
-    /// delegated OAuth2 Bearer token for `target_nf_type` (TS 33.501 §13;
-    /// TS 29.510 client-credentials grant). Returns `None` when the SCP has no
-    /// OAuth2 client configured (no NRF), in which case the caller forwards
-    /// without minting a token.
+    /// What the producer's access token needs, for a Model D request.
     ///
-    /// The token is acquired by L1 (`SbiClient` + `OAuth2Client`) on send: it
-    /// derives the scope from the request URI's service name and only attaches
-    /// a token when the request carries no `Authorization` header — so the
-    /// Model D path strips the consumer's opaque Authorization first.
-    fn oauth_client_for(&self, target: &ApiRoot, target_nf_type: NfType) -> Option<Arc<SbiClient>> {
-        let oauth2 = self.oauth2.clone()?;
-        let key = format!("{}|{}", target.authority_key(), target_nf_type.to_str());
-        if let Some(client) = self.oauth_clients.get(&key) {
-            return Some(client);
-        }
-        let config = self.forward_client_config(target);
-        let client = Arc::new(SbiClient::new(config).with_oauth2(oauth2, target_nf_type));
-        self.oauth_clients.insert(key, client.clone());
-        Some(client)
-    }
+    /// The token is always requested for the consumer that sent the request, never
+    /// for the SCP, so the consumer must be established first: `Err` is the
+    /// refusal to answer with, before the NRF or a producer is asked anything.
+    /// `Ok(None)` when the SCP requests no token: it has no NRF, the target NF
+    /// type is unknown, or a mandatory discovery header is missing, which
+    /// [`Self::discover`] answers.
+    fn delegated_auth(&self, request: &SbiRequest) -> Result<Option<DelegatedAuth>, Refusal> {
+        let target_nf_type = request
+            .http
+            .get_header(discovery_header::TARGET_NF_TYPE)
+            .and_then(|t| nf_type_from_str(t));
+        let (Some(_), Some(target_nf_type), Some(_)) = (
+            self.oauth2.as_ref(),
+            target_nf_type,
+            request.http.get_header(discovery_header::REQUESTER_NF_TYPE),
+        ) else {
+            return Ok(None);
+        };
 
-    /// Resolve whose identity a delegated token request should assert
-    /// (nextgcore #101 criterion 2, TS 33.501 §13.4.1.3.2).
-    ///
-    /// The governing rule is **never assert an identity you cannot attest**.
-    /// Sending the consumer's `nfInstanceId` unconditionally would break the
-    /// delegated path outright against our own NRF: after #64 that token
-    /// endpoint requires a CCA keyed to the `nfInstanceId` in the body, and the
-    /// SCP can only sign with its own key. Consumer identity and an
-    /// SCP-signed CCA are therefore mutually exclusive, which is why a bare
-    /// feature flag would just turn delegated discovery off.
-    ///
-    /// So, in order:
-    ///
-    /// 1. the consumer conveyed its own CCA in `3gpp-Sbi-Client-Credentials`
-    ///    → assert the consumer's identity and forward that CCA, which the NRF
-    ///    verifies against the consumer's registered key. This is the
-    ///    conformant Model D case;
-    /// 2. no consumer CCA, but the operator set `trust_requester_identity` for
-    ///    an NRF that does not require client authentication → assert the
-    ///    consumer's identity with no assertion attached;
-    /// 3. otherwise → keep the SCP's own identity and log, so the token is
-    ///    honestly SCP-attested rather than a forgery of the consumer's.
-    ///
-    /// Note the asymmetry with discovery: `requester-nf-type` is mandatory for
-    /// delegated discovery (rejected with 400 in [`ScpProxy::discover`]) but
-    /// `requester-nf-instance-id` is optional, so a consumer can be typed
-    /// without being named. An unnamed consumer cannot be asserted at all, and
-    /// falls to case 3 regardless of the other inputs.
-    fn delegated_auth(&self, request: &SbiRequest, target_nf_type: NfType) -> DelegatedAuth {
-        let requested_scope = request
+        let scope = request
             .http
             .get_header(custom_header::ACCESS_SCOPE)
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let scp_consumer = || {
-            self.oauth2
-                .as_ref()
-                .map(|o| o.self_consumer())
-                .unwrap_or_else(|| {
-                    TokenConsumer::new(
-                        self.config
-                            .nf_instance_id
-                            .clone()
-                            .unwrap_or_else(|| DEFAULT_SCP_NF_INSTANCE_ID.to_string()),
-                        NfType::Scp,
-                    )
-                })
-        };
-
-        // The consumer must be both named and typed before it can be asserted.
-        let requester = request
-            .http
-            .get_header(discovery_header::REQUESTER_NF_INSTANCE_ID)
-            .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .and_then(|id| {
-                request
-                    .http
-                    .get_header(discovery_header::REQUESTER_NF_TYPE)
-                    .and_then(|t| nf_type_from_str(t))
-                    .map(|nf_type| (id.to_string(), nf_type))
-            });
+            .unwrap_or_else(|| delegated_token_scope(request));
+        if scope.is_empty() {
+            return Ok(Some(DelegatedAuth { grant: None }));
+        }
 
-        let consumer_cca = request
-            .http
-            .get_header(custom_header::CLIENT_CREDENTIALS)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(u64::MAX);
+        let policy = Policy {
+            production: self.config.sbi_profile.is_production(),
+            cca_trust_anchors: self.config.cca_trust_anchors.as_deref(),
+        };
+        match identify(request, policy, now) {
+            Ok(consumer) => Ok(Some(DelegatedAuth {
+                grant: Some(TokenGrant {
+                    consumer,
+                    target_nf_type,
+                    scope,
+                }),
+            })),
+            Err(refusal) => {
+                log::warn!("SCP Model D: request refused before discovery: {refusal:?}");
+                Err(refusal)
+            }
+        }
+    }
 
-        match requester {
-            Some((id, nf_type)) => match consumer_cca {
-                // Case 1: attested by the consumer itself.
-                Some(cca) => DelegatedAuth {
-                    target_nf_type,
-                    consumer: TokenConsumer::new(id, nf_type).with_cca(cca),
-                    requested_scope,
-                    consumer_attested: true,
-                },
-                // Case 2: attested by operator declaration.
-                None if self.config.trust_requester_identity => DelegatedAuth {
-                    target_nf_type,
-                    consumer: TokenConsumer::new(id, nf_type),
-                    requested_scope,
-                    consumer_attested: true,
-                },
-                // Case 3: not attestable — stay honest about who we are.
-                None => {
-                    log::debug!(
-                        "SCP Model D: consumer {id} sent no 3gpp-Sbi-Client-Credentials and \
-                         trust_requester_identity is off; requesting an SCP-attested token \
-                         instead of asserting an identity we cannot attest"
-                    );
-                    DelegatedAuth {
-                        target_nf_type,
-                        consumer: scp_consumer(),
-                        requested_scope,
-                        consumer_attested: false,
-                    }
-                }
-            },
-            None => DelegatedAuth {
-                target_nf_type,
-                consumer: scp_consumer(),
-                requested_scope,
-                consumer_attested: false,
-            },
+    /// The producer's access token for `grant`. The cache serves only a consumer
+    /// this SCP verified on this request ([`Consumer::may_use_cached_token`]); for
+    /// any other the NRF is asked each time.
+    async fn delegated_token(
+        oauth2: &OAuth2Client,
+        grant: &TokenGrant,
+    ) -> Result<String, SbiError> {
+        let (consumer, target) = (&grant.consumer.token, grant.target_nf_type);
+        if grant.consumer.may_use_cached_token() {
+            oauth2
+                .get_token_on_behalf_of(consumer, target, &grant.scope)
+                .await
+        } else {
+            oauth2
+                .request_token_on_behalf_of(consumer, target, &grant.scope)
+                .await
+                .map(|response| response.access_token)
         }
     }
 
@@ -1767,7 +1734,7 @@ impl ScpProxy {
             // Build the producer ApiRoot from the NF profile fields parsed out of
             // the SearchResult: scheme, port and prefix come from the MATCHED
             // `nfServices` entry (scpd-#207); host is ipv4→fqdn→ipv6(bracketed).
-            // `client_for`/`oauth_client_for` already honour the scheme field, so
+            // `client_for` already honours the scheme field, so
             // an `https` producer is now contacted over TLS automatically.
             DiscoveredProducer {
                 target: ApiRoot {
@@ -1978,20 +1945,13 @@ impl ScpProxy {
             );
         }
 
-        // Model D: if the SCP can mint a delegated token, drop whatever
-        // Authorization the consumer sent (it was scoped to the consumer, not
-        // to this producer) so the delegated Bearer token replaces it. If no
-        // OAuth2 client is configured, fall back to forwarding the request
-        // as-is (Authorization, if any, passes through).
-        let (client, delegated) = match delegated
-            .as_ref()
-            .and_then(|d| self.oauth_client_for(target, d.target_nf_type))
-        {
-            Some(oauth_client) => {
-                strip_authorization(&mut fwd.http.headers);
-                (oauth_client, delegated)
-            }
-            None => (self.client_for(target), None),
+        // Model D: drop whatever Authorization the consumer sent. The SCP attaches
+        // the token for this producer itself, below.
+        let client = if delegated.is_some() {
+            strip_authorization(&mut fwd.http.headers);
+            self.client_for_delegated(target)
+        } else {
+            self.client_for(target)
         };
 
         // The consumer's CCA authenticates it to the NRF's token endpoint; it is
@@ -2009,58 +1969,29 @@ impl ScpProxy {
         // 403 ACCESS_TOKEN_DENIED ProblemDetails instead of silently forwarding
         // tokenless (TS 29.500 §6.10.11.2.2 / §6.10.11.2.2A).
         //
-        // #101 criterion 2: the token is minted for the CONSUMER, so this path
-        // attaches the Bearer header ITSELF rather than leaving it to L1.
-        // `SbiClient::with_oauth2` has no per-request hook — it would re-derive
-        // the token from the SCP's own identity — but it only attaches when the
-        // request carries no `Authorization`, so setting the header here makes
-        // its attach step a no-op by construction rather than by ordering luck.
-        //
-        // A no-scope request (no service name and no Access-Scope) needs no token.
-        let token_scope = delegated.as_ref().map(|d| {
-            d.requested_scope
-                .clone()
-                .unwrap_or_else(|| delegated_token_scope(request))
-        });
+        // The token is always the consumer's (#101). `client` never attaches one of
+        // its own, so a request leaves with this token or with none.
+        let grant = delegated.as_ref().and_then(|d| d.grant.as_ref());
 
         // scpd-07: keep a pristine (pre-token) copy for a single refresh-and-
         // retry on a delegated 401/403 Bearer challenge. Cloned BEFORE the
         // Bearer header is set, so the retry cannot replay the token the
         // producer just refused.
-        let retry_fwd = if delegated.is_some() {
-            Some(fwd.clone())
-        } else {
-            None
-        };
+        let retry_fwd = grant.map(|_| fwd.clone());
 
-        if let (Some(oauth2), Some(d), Some(scope)) = (
-            self.oauth2.as_ref(),
-            delegated.as_ref(),
-            token_scope.as_ref(),
-        ) {
-            if !scope.is_empty() {
-                match oauth2
-                    .get_token_on_behalf_of(&d.consumer, d.target_nf_type, scope)
-                    .await
-                {
-                    Ok(token) => {
-                        fwd.http
-                            .set_header("Authorization", format!("Bearer {token}"));
-                        if !d.consumer_attested {
-                            log::debug!(
-                                "SCP Model D: forwarding an SCP-attested token for scope {scope}"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        // scpd-#209: Final, not Undeliverable. The token is minted
-                        // for (consumer, target NF TYPE, scope), so every instance
-                        // of that type would get the same refusal — reselecting
-                        // would just repeat the NRF round-trip.
-                        return ForwardOutcome::Final(
-                            self.stamp_server(token_acquisition_failure_response(&e)),
-                        );
-                    }
+        if let (Some(oauth2), Some(grant)) = (self.oauth2.as_ref(), grant) {
+            match Self::delegated_token(oauth2, grant).await {
+                Ok(token) => fwd
+                    .http
+                    .set_header("Authorization", format!("Bearer {token}")),
+                Err(e) => {
+                    // scpd-#209: Final, not Undeliverable. The token is minted
+                    // for (consumer, target NF TYPE, scope), so every instance
+                    // of that type would get the same refusal — reselecting
+                    // would just repeat the NRF round-trip.
+                    return ForwardOutcome::Final(
+                        self.stamp_server(token_acquisition_failure_response(&e)),
+                    );
                 }
             }
         }
@@ -2090,36 +2021,34 @@ impl ScpProxy {
         // 401/403 + a Bearer `WWW-Authenticate`, the cached token was refused —
         // invalidate it, mint a fresh one, and retry exactly once
         // (TS 29.500 §6.10.11.2.3). If it still fails, the response is relayed.
-        if delegated.is_some()
-            && matches!(upstream.status, 401 | 403)
-            && www_authenticate_is_bearer(&upstream)
-        {
-            if let (Some(oauth2), Some(d), Some(scope), Some(mut retry)) = (
-                self.oauth2.as_ref(),
-                delegated.as_ref(),
-                token_scope.as_ref(),
-                retry_fwd,
-            ) {
+        // Without a fresh token there is nothing to retry with.
+        if matches!(upstream.status, 401 | 403) && www_authenticate_is_bearer(&upstream) {
+            if let (Some(oauth2), Some(grant), Some(mut retry)) =
+                (self.oauth2.as_ref(), grant, retry_fwd)
+            {
                 // #101 criterion 4: evict only THIS consumer's token. The
                 // producer refused a token minted for this consumer, which says
                 // nothing about any other consumer's — and clearing the whole
                 // cache would make one consumer's 401 re-mint the entire
                 // fleet's tokens.
-                oauth2
-                    .invalidate_token(&d.consumer, d.target_nf_type, scope)
-                    .await;
-                if !scope.is_empty() {
-                    if let Ok(token) = oauth2
-                        .get_token_on_behalf_of(&d.consumer, d.target_nf_type, scope)
-                        .await
-                    {
+                if grant.consumer.may_use_cached_token() {
+                    oauth2
+                        .invalidate_token(&grant.consumer.token, grant.target_nf_type, &grant.scope)
+                        .await;
+                }
+                match Self::delegated_token(oauth2, grant).await {
+                    Ok(token) => {
                         retry
                             .http
                             .set_header("Authorization", format!("Bearer {token}"));
+                        if let Ok(retried) = client.send_request(retry).await {
+                            upstream = retried;
+                        }
                     }
-                }
-                if let Ok(retried) = client.send_request(retry).await {
-                    upstream = retried;
+                    Err(_) => log::warn!(
+                        "SCP Model D: no fresh access token after the producer refused the last \
+                         one; relaying the producer's answer"
+                    ),
                 }
             }
         }
@@ -2379,33 +2308,32 @@ impl ScpProxy {
                 )
                 .await
             }
-            RouteDecision::Discover => match self.discover(&request).await {
-                Ok(outcome) => {
-                    // The producer NF type comes from the delegated-discovery
-                    // header; used to scope the OAuth2 token the SCP attaches.
-                    // #101 criterion 2: the token is minted for the requesting
-                    // consumer when its identity can be attested.
-                    let delegated_auth = request
-                        .http
-                        .get_header(discovery_header::TARGET_NF_TYPE)
-                        .and_then(|s| nf_type_from_str(s))
-                        .map(|nf| self.delegated_auth(&request, nf));
-                    log::debug!(
-                        "SCP Model D: {} {} -> {} (producer {}, {} alternate(s))",
-                        request.header.method,
-                        nextgcore_sbi::log_redact::redact_callback_tokens(&request.header.uri),
-                        outcome.primary.target.to_uri(),
-                        outcome.primary.nf_instance_id,
-                        outcome.alternates.len()
-                    );
-                    // scpd-#209: fails over to the next-best discovered producer
-                    // when a forward provably never arrived.
-                    self.forward_with_reselection(&request, outcome, delegated_auth)
-                        .await
+            RouteDecision::Discover => {
+                // Who sent the request is settled first: a refused consumer costs
+                // no NRF request and learns nothing about the producers.
+                let delegated_auth = match self.delegated_auth(&request) {
+                    Ok(delegated_auth) => delegated_auth,
+                    Err(refusal) => return self.stamp_server(identity_refusal_response(&refusal)),
+                };
+                match self.discover(&request).await {
+                    Ok(outcome) => {
+                        log::debug!(
+                            "SCP Model D: {} {} -> {} (producer {}, {} alternate(s))",
+                            request.header.method,
+                            nextgcore_sbi::log_redact::redact_callback_tokens(&request.header.uri),
+                            outcome.primary.target.to_uri(),
+                            outcome.primary.nf_instance_id,
+                            outcome.alternates.len()
+                        );
+                        // scpd-#209: fails over to the next-best discovered producer
+                        // when a forward provably never arrived.
+                        self.forward_with_reselection(&request, outcome, delegated_auth)
+                            .await
+                    }
+                    // scpd-03: SCP-originated discovery errors carry our `Server`.
+                    Err(error_response) => self.stamp_server(error_response),
                 }
-                // scpd-03: SCP-originated discovery errors carry our `Server`.
-                Err(error_response) => self.stamp_server(error_response),
-            },
+            }
             // scpd-03: SCP-originated routing rejection carries our `Server`.
             RouteDecision::Reject => self.stamp_server(problem_response(
                 400,
@@ -2445,6 +2373,33 @@ mod tests {
         ScpProxyConfig {
             sbi_profile: SbiProfile::Dev,
             ..ScpProxyConfig::default()
+        }
+    }
+
+    /// A Client Credentials Assertion with valid claims for `nf_instance_id`. No
+    /// certificate: the SCPs of this module have no trust anchors and leave the
+    /// verification to the NRF.
+    fn consumer_cca(nf_instance_id: &str) -> String {
+        let key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).expect("key");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        nextgcore_sbi::oauth::mint_cca(&key, nf_instance_id, "NRF", now, 300, &[])
+    }
+
+    trait SentBy {
+        /// The request as sent by the consumer `nf_instance_id`, with its CCA.
+        fn sent_by(self, nf_instance_id: &str) -> Self;
+    }
+
+    impl SentBy for SbiRequest {
+        fn sent_by(self, nf_instance_id: &str) -> Self {
+            self.with_header(discovery_header::REQUESTER_NF_INSTANCE_ID, nf_instance_id)
+                .with_header(
+                    custom_header::CLIENT_CREDENTIALS,
+                    consumer_cca(nf_instance_id),
+                )
         }
     }
 
@@ -2994,6 +2949,7 @@ mod tests {
             .with_body(r#"{"amf":"reg"}"#, "application/json")
             .with_header("3gpp-Sbi-Discovery-target-nf-type", "UDM")
             .with_header("3gpp-Sbi-Discovery-requester-nf-type", "AMF")
+            .sent_by("amf-instance-7")
             .with_header("3gpp-Sbi-Discovery-service-names", "nudm-uecm");
 
         let client = fast_client(scp_port);
@@ -3162,7 +3118,7 @@ mod tests {
             request_timeout: Duration::from_millis(500),
             ..dev_config()
         });
-        let mut req = SbiRequest::get("/nudm-sdm/v1/x");
+        let mut req = SbiRequest::get("/nudm-sdm/v1/x").sent_by("amf-instance-7");
         req.http.set_header(discovery_header::TARGET_NF_TYPE, "UDM");
         req.http
             .set_header(discovery_header::REQUESTER_NF_TYPE, "AMF");
@@ -3182,7 +3138,7 @@ mod tests {
     /// Drive one Model D request against `proxy` and return its
     /// `(status, cause)`.
     async fn discovery_failure_of(proxy: &ScpProxy) -> (u16, String) {
-        let mut req = SbiRequest::get("/nudm-sdm/v1/x");
+        let mut req = SbiRequest::get("/nudm-sdm/v1/x").sent_by("amf-instance-7");
         req.http.set_header(discovery_header::TARGET_NF_TYPE, "UDM");
         req.http
             .set_header(discovery_header::REQUESTER_NF_TYPE, "AMF");
@@ -3383,12 +3339,11 @@ mod tests {
                 let token_hits = token_hits.clone();
                 async move {
                     if request.header.uri == "/nnrf-oauth2/v1/access-token" {
-                        // The SCP is the OAuth2 client: it must identify itself
-                        // as an SCP and request a token for the producer (UDM).
+                        // The token is the consumer's (an AMF), for the producer (UDM).
                         let body = request.http.content.clone().unwrap_or_default();
                         assert!(
-                            body.contains("nfType=SCP"),
-                            "SCP must claim nfType=SCP in the token request, got: {body}"
+                            body.contains("nfType=AMF"),
+                            "the token request must name the consumer, got: {body}"
                         );
                         assert!(
                             body.contains("targetNfType=UDM"),
@@ -3488,6 +3443,7 @@ mod tests {
             .with_body(r#"{"amf":"reg"}"#, "application/json")
             .with_header(discovery_header::TARGET_NF_TYPE, "UDM")
             .with_header(discovery_header::REQUESTER_NF_TYPE, "AMF")
+            .sent_by("amf-instance-7")
             .with_header(discovery_header::SERVICE_NAMES, "nudm-uecm")
             .with_header("Authorization", "Bearer consumer-supplied-stale");
 
@@ -3599,11 +3555,8 @@ mod tests {
     }
 
     /// #1811: with no Access-Scope header, a delegated token for the UDR's
-    /// AuthenticationSubscription REQUESTS its resource scope too. Whether the NRF
-    /// grants it depends on whose identity the token carries. If the consumer
-    /// attested itself with its own CCA as a UDM, the NRF grants it. If the token
-    /// is SCP-attested (no consumer CCA, `trust_requester_identity` off), the UDR
-    /// grants the SCP `nudr-dr` only, and the read is refused 403: fail closed.
+    /// AuthenticationSubscription requests its resource scope too. The token is the
+    /// consumer's, so the NRF grants it to a UDM and refuses it to others.
     #[test]
     fn the_delegated_scope_carries_the_resource_scope_1811() {
         let path = "/nudr-dr/v2/subscription-data/imsi-001010000000001/authentication-data/authentication-subscription";
@@ -3617,27 +3570,20 @@ mod tests {
         );
     }
 
-    /// A Model D request from consumer `amf-instance-7`, optionally attesting
-    /// itself with its own CCA and optionally naming an explicit access scope.
-    fn model_d_request(cca: Option<&str>, access_scope: Option<&str>) -> SbiRequest {
+    /// A Model D request from consumer `amf-instance-7`, optionally naming an
+    /// explicit access scope.
+    fn model_d_request(access_scope: Option<&str>) -> SbiRequest {
         let mut request = SbiRequest::post("/nudm-uecm/v1/registrations")
             .with_body(r#"{"amf":"reg"}"#, "application/json")
             .with_header(discovery_header::TARGET_NF_TYPE, "UDM")
             .with_header(discovery_header::REQUESTER_NF_TYPE, "AMF")
-            .with_header(discovery_header::REQUESTER_NF_INSTANCE_ID, "amf-instance-7")
+            .sent_by("amf-instance-7")
             .with_header(discovery_header::SERVICE_NAMES, "nudm-uecm");
-        if let Some(cca) = cca {
-            request = request.with_header(custom_header::CLIENT_CREDENTIALS, cca);
-        }
         if let Some(scope) = access_scope {
             request = request.with_header(custom_header::ACCESS_SCOPE, scope);
         }
         request
     }
-
-    /// A CCA-shaped value. Only its opacity matters here: the SCP must forward
-    /// it verbatim to the NRF, not interpret it.
-    const CONSUMER_CCA: &str = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJhbWYtaW5zdGFuY2UtNyJ9.c2lnbmF0dXJl";
 
     /// #101 criterion 2: when the consumer attests itself with its own CCA, the
     /// delegated token request must name the CONSUMER — not `nextgcore-scp` /
@@ -3672,7 +3618,7 @@ mod tests {
         .await;
 
         let response = fast_client(scp_port)
-            .send_request(model_d_request(Some(CONSUMER_CCA), None))
+            .send_request(model_d_request(None))
             .await
             .expect("model D roundtrip");
         assert_eq!(response.status, 200);
@@ -3692,9 +3638,9 @@ mod tests {
             !body.contains("scp-instance-1") && !body.contains("nfType=SCP"),
             "the SCP must not name itself once the consumer is attested, got: {body}"
         );
-        // The consumer's assertion is forwarded verbatim (percent-encoded).
+        // The consumer's assertion is forwarded.
         assert!(
-            body.contains("cca=eyJhbGciOiJFUzI1NiJ9"),
+            body.contains("&cca=eyJ"),
             "the consumer's CCA must be forwarded, got: {body}"
         );
 
@@ -3704,103 +3650,6 @@ mod tests {
         assert_eq!(
             echoed["cca_leaked"], false,
             "3gpp-Sbi-Client-Credentials must not be relayed to the producer"
-        );
-
-        scp.stop().await.expect("scp stop");
-        nrf.stop().await.expect("nrf stop");
-        producer.stop().await.expect("producer stop");
-    }
-
-    /// The other half of the rule, and the reason a blind feature flag would be
-    /// wrong: with no consumer CCA the SCP cannot attest the consumer's
-    /// identity, so it must name ITSELF rather than assert an identity it
-    /// cannot prove. Naming the consumer here would be rejected by our own NRF
-    /// after #64, because the CCA we can sign has `sub` = the SCP.
-    #[tokio::test]
-    async fn delegated_token_stays_scp_attested_without_a_consumer_cca() {
-        let producer_listener = reserve_port();
-        let producer_port = producer_listener.port();
-        let nrf_listener = reserve_port();
-        let nrf_port = nrf_listener.port();
-        let scp_listener = reserve_port();
-        let scp_port = scp_listener.port();
-        let bodies = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-
-        let producer = start_header_echo_producer(producer_listener).await;
-        let nrf =
-            start_recording_nrf(nrf_listener, producer_port, "scp-token", bodies.clone()).await;
-        let scp = start_scp(
-            scp_listener,
-            ScpProxyConfig {
-                nrf_uri: Some(format!("http://127.0.0.1:{nrf_port}")),
-                nf_instance_id: Some("scp-instance-1".into()),
-                ..dev_config()
-            },
-        )
-        .await;
-
-        let response = fast_client(scp_port)
-            .send_request(model_d_request(None, None))
-            .await
-            .expect("model D roundtrip");
-        assert_eq!(response.status, 200);
-
-        let bodies = bodies.lock().await;
-        let body = &bodies[0];
-        assert!(
-            body.contains("nfInstanceId=scp-instance-1") && body.contains("nfType=SCP"),
-            "an unattestable consumer must leave the token SCP-attested, got: {body}"
-        );
-        assert!(
-            !body.contains("amf-instance-7"),
-            "the consumer's identity must not be asserted unattested, got: {body}"
-        );
-
-        scp.stop().await.expect("scp stop");
-        nrf.stop().await.expect("nrf stop");
-        producer.stop().await.expect("producer stop");
-    }
-
-    /// The operator escape hatch for an NRF that does not require client
-    /// authentication: assert the consumer's identity with no assertion.
-    #[tokio::test]
-    async fn trust_requester_identity_asserts_the_consumer_without_a_cca() {
-        let producer_listener = reserve_port();
-        let producer_port = producer_listener.port();
-        let nrf_listener = reserve_port();
-        let nrf_port = nrf_listener.port();
-        let scp_listener = reserve_port();
-        let scp_port = scp_listener.port();
-        let bodies = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-
-        let producer = start_header_echo_producer(producer_listener).await;
-        let nrf = start_recording_nrf(nrf_listener, producer_port, "tok", bodies.clone()).await;
-        let scp = start_scp(
-            scp_listener,
-            ScpProxyConfig {
-                nrf_uri: Some(format!("http://127.0.0.1:{nrf_port}")),
-                nf_instance_id: Some("scp-instance-1".into()),
-                trust_requester_identity: true,
-                ..dev_config()
-            },
-        )
-        .await;
-
-        let response = fast_client(scp_port)
-            .send_request(model_d_request(None, None))
-            .await
-            .expect("model D roundtrip");
-        assert_eq!(response.status, 200);
-
-        let bodies = bodies.lock().await;
-        let body = &bodies[0];
-        assert!(
-            body.contains("nfInstanceId=amf-instance-7") && body.contains("nfType=AMF"),
-            "the declared-trust path must assert the consumer, got: {body}"
-        );
-        assert!(
-            !body.contains("cca="),
-            "no assertion exists to send, so none must be fabricated, got: {body}"
         );
 
         scp.stop().await.expect("scp stop");
@@ -3835,7 +3684,7 @@ mod tests {
         .await;
 
         let response = fast_client(scp_port)
-            .send_request(model_d_request(Some(CONSUMER_CCA), Some("nudm-sdm")))
+            .send_request(model_d_request(Some("nudm-sdm")))
             .await
             .expect("model D roundtrip");
         assert_eq!(response.status, 200);
@@ -3885,19 +3734,15 @@ mod tests {
 
         let client = fast_client(scp_port);
         // Consumer A, attested.
-        let first = model_d_request(Some(CONSUMER_CCA), None);
+        let first = model_d_request(None);
         assert_eq!(client.send_request(first).await.expect("A").status, 200);
         // Consumer B: same target and scope, different identity and assertion.
         let second = SbiRequest::post("/nudm-uecm/v1/registrations")
             .with_body(r#"{"smf":"reg"}"#, "application/json")
             .with_header(discovery_header::TARGET_NF_TYPE, "UDM")
             .with_header(discovery_header::REQUESTER_NF_TYPE, "SMF")
-            .with_header(discovery_header::REQUESTER_NF_INSTANCE_ID, "smf-instance-9")
-            .with_header(discovery_header::SERVICE_NAMES, "nudm-uecm")
-            .with_header(
-                custom_header::CLIENT_CREDENTIALS,
-                "eyJhbGciOiJFUzI1NiJ9.c21m.c2ln",
-            );
+            .sent_by("smf-instance-9")
+            .with_header(discovery_header::SERVICE_NAMES, "nudm-uecm");
         assert_eq!(client.send_request(second).await.expect("B").status, 200);
 
         let bodies = bodies.lock().await;
@@ -4133,6 +3978,7 @@ mod tests {
         let request = SbiRequest::post("/nudm-uecm/v1/registrations")
             .with_header(discovery_header::TARGET_NF_TYPE, "UDM")
             .with_header(discovery_header::REQUESTER_NF_TYPE, "AMF")
+            .sent_by("amf-instance-7")
             .with_header(discovery_header::SERVICE_NAMES, "nudm-uecm");
         let response = fast_client(scp_port)
             .send_request(request)
@@ -4206,6 +4052,7 @@ mod tests {
         let v2 = SbiRequest::post("/nudm-uecm/v2/registrations")
             .with_header(discovery_header::TARGET_NF_TYPE, "UDM")
             .with_header(discovery_header::REQUESTER_NF_TYPE, "AMF")
+            .sent_by("amf-instance-7")
             .with_header(discovery_header::SERVICE_NAMES, "nudm-uecm");
         let response = client.send_request(v2).await.expect("roundtrip");
         assert_eq!(response.status, 400);
@@ -4222,6 +4069,7 @@ mod tests {
         let v1 = SbiRequest::post("/nudm-uecm/v1/registrations")
             .with_header(discovery_header::TARGET_NF_TYPE, "UDM")
             .with_header(discovery_header::REQUESTER_NF_TYPE, "AMF")
+            .sent_by("amf-instance-7")
             .with_header(discovery_header::SERVICE_NAMES, "nudm-uecm");
         let response = client.send_request(v1).await.expect("roundtrip");
         assert_eq!(response.status, 200);
@@ -4267,6 +4115,7 @@ mod tests {
         SbiRequest::post("/nudm-uecm/v1/registrations")
             .with_header(discovery_header::TARGET_NF_TYPE, "UDM")
             .with_header(discovery_header::REQUESTER_NF_TYPE, "AMF")
+            .sent_by("amf-instance-7")
             .with_header(discovery_header::SERVICE_NAMES, "nudm-uecm")
     }
 
@@ -5049,7 +4898,8 @@ mod tests {
         .with_body(r#"{"event":"ping"}"#, "application/json")
         .with_header(custom_header::CALLBACK, "Namf_Communication_N1N2Notify")
         .with_header(discovery_header::TARGET_NF_TYPE, "UDM")
-        .with_header(discovery_header::REQUESTER_NF_TYPE, "AMF");
+        .with_header(discovery_header::REQUESTER_NF_TYPE, "AMF")
+        .sent_by("amf-instance-7");
 
         let response = proxy.handle(request).await;
         assert_eq!(response.status, 200);
@@ -5132,7 +4982,8 @@ mod tests {
                 format!("http://127.0.0.1:{callback_port}"),
             )
             .with_header(discovery_header::TARGET_NF_TYPE, "UDM")
-            .with_header(discovery_header::REQUESTER_NF_TYPE, "AMF");
+            .with_header(discovery_header::REQUESTER_NF_TYPE, "AMF")
+            .sent_by("amf-instance-7");
 
         let response = fast_client(scp_port)
             .send_request(request)
@@ -5832,6 +5683,7 @@ mod tests {
         let request = SbiRequest::post("/nudm-uecm/v1/registrations")
             .with_header("3gpp-Sbi-Discovery-target-nf-type", "UDM")
             .with_header("3gpp-Sbi-Discovery-requester-nf-type", "AMF")
+            .sent_by("amf-instance-7")
             .with_header("3gpp-Sbi-Discovery-service-names", "nudm-uecm")
             .with_header("3gpp-Sbi-Discovery-guami", "001-01-cafe00")
             .with_header("3gpp-Sbi-Discovery-tai", "001-01-000001")
@@ -5908,6 +5760,7 @@ mod tests {
             .with_body(r#"{"amf":"reg"}"#, "application/json")
             .with_header(discovery_header::TARGET_NF_TYPE, "UDM")
             .with_header(discovery_header::REQUESTER_NF_TYPE, "AMF")
+            .sent_by("amf-instance-7")
             .with_header(discovery_header::SERVICE_NAMES, "nudm-uecm");
         let response = fast_client(scp_port)
             .send_request(request)
@@ -5959,6 +5812,7 @@ mod tests {
         let request = SbiRequest::post("/nudm-uecm/v1/registrations")
             .with_header(discovery_header::TARGET_NF_TYPE, "UDM")
             .with_header(discovery_header::REQUESTER_NF_TYPE, "AMF")
+            .sent_by("amf-instance-7")
             .with_header(discovery_header::SERVICE_NAMES, "nudm-uecm");
         let response = fast_client(scp_port)
             .send_request(request)
@@ -5999,6 +5853,7 @@ mod tests {
             let request = SbiRequest::post("/nudm-uecm/v1/registrations")
                 .with_header("3gpp-Sbi-Discovery-target-nf-type", "UDM")
                 .with_header("3gpp-Sbi-Discovery-requester-nf-type", "AMF")
+                .sent_by("amf-instance-7")
                 .with_header("3gpp-Sbi-Discovery-service-names", "nudm-uecm");
             let response = client.send_request(request).await.expect("roundtrip");
             assert_eq!(response.status, 200);
@@ -6108,6 +5963,7 @@ mod tests {
         let request = SbiRequest::post("/nudm-uecm/v1/registrations")
             .with_header("3gpp-Sbi-Discovery-target-nf-type", "UDM")
             .with_header("3gpp-Sbi-Discovery-requester-nf-type", "AMF")
+            .sent_by("amf-instance-7")
             .with_header("3gpp-Sbi-Discovery-service-names", "nudm-uecm");
         let response = client.send_request(request).await.expect("roundtrip");
 
@@ -6173,6 +6029,7 @@ mod tests {
         let request = SbiRequest::post("/nudm-uecm/v1/registrations")
             .with_header("3gpp-Sbi-Discovery-target-nf-type", "UDM")
             .with_header("3gpp-Sbi-Discovery-requester-nf-type", "AMF")
+            .sent_by("amf-instance-7")
             .with_header("3gpp-Sbi-Discovery-service-names", "nudm-uecm");
         let response = fast_client(scp_port)
             .send_request(request)
@@ -6345,6 +6202,7 @@ mod tests {
         let model_d = SbiRequest::post("/nudm-uecm/v1/registrations")
             .with_header("3gpp-Sbi-Discovery-target-nf-type", "UDM")
             .with_header("3gpp-Sbi-Discovery-requester-nf-type", "AMF")
+            .sent_by("amf-instance-7")
             .with_header("3gpp-Sbi-Discovery-service-names", "nudm-uecm");
         let resp = client.send_request(model_d).await.expect("model D");
         let binding = resp.http.binding().cloned().expect("binding");
@@ -6422,6 +6280,7 @@ mod tests {
         let request = SbiRequest::post("/nudm-uecm/v1/registrations")
             .with_header("3gpp-Sbi-Discovery-target-nf-type", "UDM")
             .with_header("3gpp-Sbi-Discovery-requester-nf-type", "AMF")
+            .sent_by("amf-instance-7")
             .with_header("3gpp-Sbi-Discovery-service-names", "nudm-uecm");
         let response = fast_client(scp_port)
             .send_request(request)
@@ -6473,6 +6332,7 @@ mod tests {
         let request = SbiRequest::post("/nudm-uecm/v1/registrations")
             .with_header("3gpp-Sbi-Discovery-target-nf-type", "UDM")
             .with_header("3gpp-Sbi-Discovery-requester-nf-type", "AMF")
+            .sent_by("amf-instance-7")
             .with_header("3gpp-Sbi-Discovery-service-names", "nudm-uecm");
         let response = fast_client(scp_port)
             .send_request(request)
@@ -6897,10 +6757,10 @@ mod tests {
         );
     }
 
-    /// #1868: the production forwarding client, with and without OAuth2, is
-    /// https, verifies the producer against the profile CA and presents the
-    /// SCP's own client certificate (mTLS). Dev keeps the target's scheme and
-    /// carries no TLS material.
+    /// #1868: the production forwarding client, Model D's too, is https, verifies
+    /// the producer against the profile CA and presents the SCP's own client
+    /// certificate (mTLS). Dev keeps the target's scheme and carries no TLS
+    /// material.
     #[test]
     fn production_forwarding_client_presents_the_scp_certificate_1868() {
         let proxy = ScpProxy::new(ScpProxyConfig {
@@ -6908,9 +6768,11 @@ mod tests {
             ..production_config()
         });
         let target = ApiRoot::parse("https://udm.5gc.example:8443").unwrap();
-        let plain = proxy.client_for(&target);
-        let tokened = proxy.oauth_client_for(&target, NfType::Udm).unwrap();
-        for config in [plain.config(), tokened.config()] {
+        for client in [
+            proxy.client_for(&target),
+            proxy.client_for_delegated(&target),
+        ] {
+            let config = client.config();
             assert_eq!(config.scheme, UriScheme::Https);
             assert_eq!(config.ca_cert.as_deref(), Some("/tls/ca/ca.crt"));
             assert_eq!(config.client_cert.as_deref(), Some("/tls/scp/client.crt"));

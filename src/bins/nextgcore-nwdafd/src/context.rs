@@ -658,6 +658,18 @@ fn event_level_key(subscription_id: &str, event: AnalyticsId, nf_instance_id: &s
     )
 }
 
+/// The subscription an [`event_level_key`] belongs to.
+fn event_level_subscription(key: &str) -> &str {
+    key.split('\u{1f}').next().unwrap_or(key)
+}
+
+/// How many of `subs` have not ended.
+fn live_subscriptions(subs: &HashMap<String, AnalyticsSubscription>) -> usize {
+    subs.values()
+        .filter(|s| s.termination_cause().is_none())
+        .count()
+}
+
 /// S-NSSAI (Single Network Slice Selection Assistance Information)
 ///
 /// PERSISTED (issue #66/#192). The field names are already the TS 29.571
@@ -736,8 +748,14 @@ pub struct AnalyticsSubscription {
     pub reports_sent: u64,
     /// Set once a termination notification carrying `termCause` has been sent,
     /// so it is emitted exactly once (issue #108).
+    ///
+    /// Only read, from a state file written before #2878: such a subscription is
+    /// not restored. Now it is removed once the notice is dealt with.
     #[serde(default)]
     pub termination_notified: bool,
+    /// How many termination notices the consumer did not take (#2878).
+    #[serde(default)]
+    pub termination_tries: u32,
     /// #1865: the verified NF Instance ID of the consumer that created this
     /// subscription, the only one that may update or delete it (TS 33.501
     /// §13.4.1). `None` when created with no verified identity (`dev`) or
@@ -808,6 +826,7 @@ impl AnalyticsSubscription {
             max_report_nbr: None,
             reports_sent: 0,
             termination_notified: false,
+            termination_tries: 0,
             owner: None,
         }
     }
@@ -1573,10 +1592,19 @@ impl NwdafContext {
         }
 
         let mut restored = 0usize;
+        let mut ended = Vec::new();
         if let Some(arr) = doc.get("analyticsSubscriptions").and_then(|v| v.as_array()) {
             if let Ok(mut subs) = self.analytics_subscriptions.write() {
                 for v in arr {
                     match serde_json::from_value::<AnalyticsSubscription>(v.clone()) {
+                        // #2878: it ended and its consumer was told: nothing is
+                        // left to do for it.
+                        Ok(sub)
+                            if sub.termination_notified && sub.termination_cause().is_some() =>
+                        {
+                            log::info!("not restoring ended subscription {}", sub.subscription_id);
+                            ended.push(sub.subscription_id);
+                        }
                         Ok(sub) => {
                             subs.insert(sub.subscription_id.clone(), sub);
                             restored += 1;
@@ -1608,6 +1636,9 @@ impl NwdafContext {
         if let Some(map) = doc.get("eventLevels").and_then(|v| v.as_object()) {
             if let Ok(mut levels) = self.event_levels.write() {
                 for (k, v) in map {
+                    if ended.iter().any(|id| id == event_level_subscription(k)) {
+                        continue;
+                    }
                     match v.as_f64() {
                         Some(level) => {
                             levels.insert(k.clone(), level);
@@ -1619,6 +1650,9 @@ impl NwdafContext {
                     }
                 }
             }
+        }
+        if !ended.is_empty() {
+            self.mark_dirty();
         }
         Ok(restored)
     }
@@ -1662,7 +1696,7 @@ impl NwdafContext {
     /// end of each notification-dispatcher tick.
     ///
     /// WHY THESE ARE DEFERRED. `update_subscription_last_notification`,
-    /// `mark_subscription_terminated`, `mark_ml_prov_notified` and
+    /// `remove_ended_subscription`, `mark_ml_prov_notified` and
     /// `set_event_level` are called *per subscription per tick*, and
     /// `StateStore::persist` rewrites the entire store with two `fsync`s. At the
     /// shipped `--max-subscriptions 1024` a synchronous persist per call would
@@ -1688,12 +1722,17 @@ impl NwdafContext {
         self.state.is_enabled()
     }
 
-    /// Add an analytics subscription
+    /// Add an analytics subscription. `None` when `max_subscriptions` are live
+    /// (#2878: one that has ended and waits for its termination notice does not
+    /// count), or when twice that many are held, so that the ended ones are
+    /// bounded too.
     pub fn add_subscription(&self, subscription: AnalyticsSubscription) -> Option<String> {
         let sub_id = {
             let mut subs = self.analytics_subscriptions.write().ok()?;
 
-            if subs.len() >= self.max_subscriptions {
+            if live_subscriptions(&subs) >= self.max_subscriptions
+                || subs.len() >= self.max_subscriptions.saturating_mul(2)
+            {
                 log::error!(
                     "Maximum analytics subscriptions [{}] reached",
                     self.max_subscriptions
@@ -1723,6 +1762,7 @@ impl NwdafContext {
         // consumer deleted and the NWDAF resumes POSTing analytics for it.
         if removed.is_some() {
             log::info!("Analytics subscription removed: {subscription_id}");
+            self.forget_event_levels(subscription_id);
             self.persist();
         }
         removed
@@ -2014,9 +2054,7 @@ impl NwdafContext {
                     // the defect. `is_due_for_notification` still gates the
                     // ordinary reports, so a terminating subscription emits its
                     // termination and nothing else.
-                    .filter(|s| {
-                        s.active && (s.termination_cause().is_none() || !s.termination_notified)
-                    })
+                    .filter(|s| s.active)
                     .cloned()
                     .collect()
             })
@@ -2053,28 +2091,67 @@ impl NwdafContext {
         }
     }
 
-    /// Mark a subscription's termination notification as delivered, so the
-    /// `termCause` report is emitted exactly once (issue #108).
-    ///
-    /// Durable, but written by the dispatcher's end-of-tick flush rather than
-    /// here — see [`flush_state_if_dirty`](Self::flush_state_if_dirty). This is
-    /// the flag that keeps "exactly once" true across a restart.
-    pub fn mark_subscription_terminated(&self, subscription_id: &str) {
-        let changed = match self.analytics_subscriptions.write() {
+    /// Count a termination notice that ended subscription `subscription_id` did
+    /// not take, and return how many were tried. Durable at the end of the tick,
+    /// see [`flush_state_if_dirty`](Self::flush_state_if_dirty).
+    pub fn note_termination_try(&self, subscription_id: &str) -> u32 {
+        let tries = match self.analytics_subscriptions.write() {
             Ok(mut subs) => match subs.get_mut(subscription_id) {
-                Some(sub) => {
-                    sub.termination_notified = true;
-                    true
+                Some(sub) if sub.termination_cause().is_some() => {
+                    sub.termination_tries = sub.termination_tries.saturating_add(1);
+                    sub.termination_tries
                 }
-                None => false,
+                _ => 0,
             },
+            Err(_) => 0,
+        };
+        if tries > 0 {
+            self.mark_dirty();
+        }
+        tries
+    }
+
+    /// #2878: remove subscription `subscription_id` once its termination notice
+    /// is dealt with (TS 29.523 §5.6.2.4: it "ceases to exist"). One that a PUT
+    /// extended meanwhile has not ended and stays.
+    ///
+    /// Written by the dispatcher's end-of-tick flush, not here: many can end in
+    /// one tick. A crash before it repeats the notice, it brings nothing back.
+    pub fn remove_ended_subscription(&self, subscription_id: &str) -> bool {
+        let removed = match self.analytics_subscriptions.write() {
+            Ok(mut subs) => {
+                let ended = subs
+                    .get(subscription_id)
+                    .is_some_and(|s| s.termination_cause().is_some());
+                ended && subs.remove(subscription_id).is_some()
+            }
             Err(_) => false,
         };
-        if changed {
+        if removed {
+            log::info!("Analytics subscription ended and removed: {subscription_id}");
+            self.forget_event_levels(subscription_id);
             self.mark_dirty();
+        }
+        removed
+    }
+
+    /// Drop the THRESHOLD levels of a subscription that is gone.
+    fn forget_event_levels(&self, subscription_id: &str) {
+        if let Ok(mut levels) = self.event_levels.write() {
+            levels.retain(|key, _| event_level_subscription(key) != subscription_id);
         }
     }
 
+    /// How many analytics subscriptions have not ended (#2878): what the
+    /// capacity limit and the load sent to the NRF count.
+    pub fn live_subscription_count(&self) -> usize {
+        self.analytics_subscriptions
+            .read()
+            .map(|subs| live_subscriptions(&subs))
+            .unwrap_or(0)
+    }
+
+    /// How many are held, with the ended ones whose termination notice is pending.
     pub fn subscription_count(&self) -> usize {
         self.analytics_subscriptions
             .read()
@@ -2666,11 +2743,93 @@ mod tests {
             "an expired subscription is still listed so its termCause can be sent"
         );
 
-        ctx.mark_subscription_terminated("s-term");
-        assert!(
-            ctx.get_all_active_subscriptions().is_empty(),
-            "once notified it drops out"
-        );
+        assert!(ctx.remove_ended_subscription("s-term"));
+        assert_eq!(ctx.subscription_count(), 0, "then it is gone");
+    }
+
+    /// #2878: only live subscriptions count towards the limit and the load. Ended
+    /// ones that wait for their termination notice are bounded at the same number.
+    #[test]
+    fn ended_subscriptions_do_not_use_up_the_limit() {
+        let mut ctx = NwdafContext::new("nwdaf-test".to_string());
+        ctx.init(2);
+        let add = |id: &str, expiry: u64| {
+            ctx.add_subscription(AnalyticsSubscription::new(
+                id.into(),
+                AnalyticsId::NfLoad,
+                "http://x/y".into(),
+                expiry,
+            ))
+            .is_some()
+        };
+        assert!(add("ended-1", 1) && add("ended-2", 1));
+        assert!(add("live-1", u64::MAX) && add("live-2", u64::MAX));
+        assert_eq!(ctx.live_subscription_count(), 2);
+        assert!(!add("live-3", u64::MAX), "two are live");
+        assert!(ctx.remove_ended_subscription("ended-1"));
+        assert!(!add("live-3", u64::MAX), "still two");
+        assert!(ctx.remove_subscription("live-1").is_some());
+        assert!(add("ended-3", 1) && add("ended-4", 1));
+        assert!(!add("live-3", u64::MAX), "four are held, the bound");
+        assert!(ctx.get_subscription("live-2").is_some());
+    }
+
+    /// #2878: a subscription that a PUT extended while its termination notice was
+    /// on the way has not ended: it stays.
+    #[test]
+    fn a_subscription_extended_meanwhile_is_not_removed() {
+        let mut ctx = NwdafContext::new("nwdaf-test".to_string());
+        ctx.init(2);
+        let sub = |expiry| {
+            AnalyticsSubscription::new(
+                "sub-1".into(),
+                AnalyticsId::NfLoad,
+                "http://x/y".into(),
+                expiry,
+            )
+        };
+        ctx.add_subscription(sub(1)).expect("added");
+        assert!(ctx.update_subscription(sub(u64::MAX)));
+        assert_eq!(ctx.note_termination_try("sub-1"), 0);
+        assert!(!ctx.remove_ended_subscription("sub-1"));
+        assert!(ctx.get_subscription("sub-1").is_some());
+    }
+
+    /// #2878: a state file from before holds ended subscriptions whose consumer was
+    /// told. They and their levels are not restored; one that ended while the NWDAF
+    /// was down is, so that its consumer is still told.
+    #[test]
+    fn ended_subscriptions_are_not_restored_once_notified() {
+        let path = temp_state_path("ended-2878");
+        {
+            let ctx = ctx_with_state(&path);
+            for (id, expiry, notified) in [
+                ("told", 1, true),
+                ("untold", 1, false),
+                ("live", u64::MAX, false),
+            ] {
+                let mut sub = rich_subscription(id);
+                sub.expiry = expiry;
+                sub.termination_notified = notified;
+                ctx.add_subscription(sub).expect("stored");
+                ctx.set_event_level(id, AnalyticsId::NfLoad, "amf-1", 42.0);
+            }
+            ctx.flush_state_if_dirty();
+        }
+        for restart in 1..=2 {
+            let ctx = ctx_with_state(&path);
+            let held = |id: &str| {
+                let level = ctx.get_event_level(id, AnalyticsId::NfLoad, "amf-1");
+                (ctx.get_subscription(id).is_some(), level.is_some())
+            };
+            assert_eq!(held("told"), (false, false), "restart {restart}");
+            assert_eq!(held("untold"), (true, true), "restart {restart}");
+            assert_eq!(held("live"), (true, true), "restart {restart}");
+            ctx.flush_state_if_dirty();
+        }
+        let file = std::fs::read_to_string(&path).expect("state file");
+        assert!(!file.contains("\"told\""), "gone from the file too");
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A dispatched notification counts against `maxReportNbr` (issue #108).
@@ -3279,7 +3438,7 @@ mod tests {
             .expect("in");
         ctx.set_event_level("sub-1", AnalyticsId::NfLoad, "amf-1", 1.0);
         ctx.update_subscription_last_notification("sub-1");
-        ctx.mark_subscription_terminated("sub-1");
+        ctx.note_termination_try("sub-1");
         // A no-op rather than a panic or a write: there is no path to write to,
         // which IS the property.
         ctx.flush_state_if_dirty();

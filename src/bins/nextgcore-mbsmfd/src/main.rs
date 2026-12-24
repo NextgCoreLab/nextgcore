@@ -95,6 +95,15 @@ struct Args {
     #[arg(long, default_value = "256")]
     max_sessions: usize,
 
+    /// Maximum TMGIs one consumer may hold at a time (Nmbsmf_TMGI, and the TMGIs
+    /// its MBS sessions use); also the longest `tmgiList` a refresh may carry
+    #[arg(
+        long,
+        default_value_t = context::DEFAULT_MAX_TMGIS_PER_CONSUMER,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    max_tmgis_per_consumer: u32,
+
     /// NRF URI for registration
     #[arg(long, default_value = "http://127.0.0.1:7777")]
     nrf_uri: String,
@@ -299,6 +308,9 @@ async fn main() -> Result<()> {
 
     // Initialize context
     mbsmf_context_init(args.max_sessions);
+    if let Ok(mut context) = mbsmf_self().write() {
+        context.set_max_tmgis_per_consumer(args.max_tmgis_per_consumer as usize);
+    }
 
     let nf_instance_id =
         nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Mbsmf)
@@ -708,7 +720,10 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
             let allocation = ctx.read().ok().and_then(|c| c.tmgi_allocation(&tmgi));
             if let Some(allocated_to) = allocation {
                 if !may_manage(allocated_to.as_deref(), request) {
-                    return tmgi_not_owned("MBS Session Create", &tmgi);
+                    return tmgi_refused(
+                        "MBS Session Create",
+                        &context::TmgiRefusal::NotOwned(tmgi),
+                    );
                 }
             }
             tmgi
@@ -722,15 +737,18 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
             // an implicit request, which is the reading that makes both the criterion
             // and the schema's intent satisfiable. Stated rather than silent: a
             // conformance suite exercising the `anyOf` will see it accepted.
-            let allocated = ctx.read().ok().and_then(|c| {
-                let (tmgis, _expiry) = c.tmgi_allocate_owned(
+            let allocated = match ctx.read().ok().map(|c| {
+                c.tmgi_allocate_owned(
                     &default_plmn(),
                     1,
                     context::TMGI_DEFAULT_TTL_SECS,
                     owner.as_deref(),
-                );
-                tmgis.into_iter().next()
-            });
+                )
+            }) {
+                Some(Ok((tmgis, _expiry))) => tmgis.into_iter().next(),
+                Some(Err(refusal)) => return tmgi_refused("MBS Session Create", &refusal),
+                None => None,
+            };
             match allocated {
                 Some(t) => t,
                 None => {
@@ -753,9 +771,7 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
             may_manage(o, request)
         }) {
             Ok(session) => session,
-            Err(context::TmgiRefusal::NotOwned(t)) => {
-                return tmgi_not_owned("MBS Session Create", &t);
-            }
+            Err(refusal) => return tmgi_refused("MBS Session Create", &refusal),
         },
         Err(_) => None,
     };
@@ -892,7 +908,16 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
                 .with_json_body(&rsp)
                 .unwrap_or_else(|_| SbiResponse::with_status(201))
         }
-        None => send_bad_request("Failed to create MBS session", Some("CREATION_FAILED")),
+        None => {
+            // The TMGI allocated for this create goes back: the consumer never
+            // learned it, and it would count towards its limit until it expired.
+            if spec_tmgi.is_none() {
+                if let Ok(context) = ctx.read() {
+                    let _ = context.tmgi_deallocate(&[tmgi], |o| may_manage(o, request));
+                }
+            }
+            send_bad_request("Failed to create MBS session", Some("CREATION_FAILED"))
+        }
     }
 }
 
@@ -2542,6 +2567,9 @@ async fn handle_context_update_amf(
 /// Handle TMGI Allocate (TS 29.532 §5.2.2.2, POST /nmbsmf-tmgi/v1/tmgi).
 /// [mbsmfd-04] Allocates `tmgiNumber` fresh TMGIs and/or refreshes a supplied
 /// `tmgiList`, returning `TmgiAllocated` with one common `expirationTime`.
+/// `tmgiNumber` is 1 to 255 (§6.1.6.2.2) and `tmgiList` at most what one consumer
+/// may hold, both checked before the pool is touched; the consumer may not hold
+/// more than `--max-tmgis-per-consumer`.
 async fn handle_tmgi_allocate(request: &SbiRequest) -> SbiResponse {
     // #1863: TMGIs are allocated to the consumer's verified identity, refused
     // before anything is read or allocated.
@@ -2574,40 +2602,50 @@ async fn handle_tmgi_allocate(request: &SbiRequest) -> SbiResponse {
         Err(_) => return send_bad_request("Context unavailable", None),
     };
 
-    let mut allocated: Vec<Tmgi> = Vec::new();
-    let mut expiry = 0u64;
-
-    let fresh_count = req.tmgi_number.filter(|n| *n > 0);
+    if let Some(n) = req.tmgi_number {
+        if !(1..=context::TMGI_NUMBER_MAX).contains(&n) {
+            return send_bad_request(
+                &format!(
+                    "tmgiNumber is 1 to {} (TS 29.532 §6.1.6.2.2)",
+                    context::TMGI_NUMBER_MAX
+                ),
+                Some("MANDATORY_IE_INCORRECT"),
+            );
+        }
+    }
+    let max_held = context.max_tmgis_per_consumer();
+    if req.tmgi_list.as_ref().is_some_and(|l| l.len() > max_held) {
+        return send_bad_request(
+            &format!("tmgiList names more than the {max_held} TMGIs a consumer may hold"),
+            Some("MANDATORY_IE_INCORRECT"),
+        );
+    }
     let refresh: Vec<Tmgi> = req
         .tmgi_list
         .iter()
         .flatten()
         .map(|t| context_tmgi_from(Some(t)))
         .collect();
-    if refresh.is_empty() && fresh_count.is_none() {
+    if refresh.is_empty() && req.tmgi_number.is_none() {
         return send_bad_request(
             "TmgiAllocate requires tmgiNumber and/or tmgiList",
             Some("MANDATORY_IE_MISSING"),
         );
     }
-    // Refresh any supplied TMGIs (TS 29.532 §5.2.2.2). #1863: only TMGIs
-    // allocated to this consumer, and checked before anything is allocated, so a
-    // refused request changes nothing.
-    if !refresh.is_empty() {
-        match context.tmgi_refresh(&refresh, ttl, |o| may_manage(o, request)) {
-            Ok(e) => expiry = e,
-            Err(context::TmgiRefusal::NotOwned(t)) => {
-                return tmgi_not_owned("TMGI Allocate (refresh)", &t);
-            }
-        }
-        allocated.extend(refresh);
-    }
-    // Allocate the requested number of fresh TMGIs.
-    if let Some(count) = fresh_count {
-        let (fresh, e) = context.tmgi_allocate_owned(&plmn, count, ttl, owner.as_deref());
-        expiry = e;
-        allocated.extend(fresh);
-    }
+    // Refresh any supplied TMGIs, then allocate the requested number of fresh
+    // ones (TS 29.532 §5.2.2.2). #1863: only TMGIs allocated to this consumer are
+    // refreshed; a refused request changes nothing.
+    let (allocated, expiry) = match context.tmgi_allocate_or_refresh(
+        &plmn,
+        req.tmgi_number.unwrap_or(0),
+        &refresh,
+        ttl,
+        owner.as_deref(),
+        |o| may_manage(o, request),
+    ) {
+        Ok(done) => done,
+        Err(refusal) => return tmgi_refused("TMGI Allocate", &refusal),
+    };
     drop(context);
 
     let spec_list: Vec<types::Tmgi> = allocated.iter().map(spec_tmgi_from).collect();
@@ -2631,13 +2669,30 @@ fn may_manage(owner: Option<&str>, request: &SbiRequest) -> bool {
     nextgcore_sbi::owner_binding::non_owner_refusal(owner, request).is_none()
 }
 
-/// #1863: the 403 for a TMGI that is not allocated to the requester.
-fn tmgi_not_owned(operation: &str, tmgi: &Tmgi) -> SbiResponse {
-    log::debug!("{operation} refused: TMGI {tmgi:?} is not allocated to the requester");
-    nextgcore_sbi::server::send_forbidden(
-        &format!("{operation}: a listed TMGI is not allocated to the requester"),
-        None,
-    )
+/// The answer to a refused TMGI operation: 403 for a TMGI that is not allocated
+/// to the requester (#1863), 500 `INSUFFICIENT_RESOURCES` (TS 29.500 Table
+/// 5.2.7.2-1) for a requester that would hold more than one consumer may.
+fn tmgi_refused(operation: &str, refusal: &context::TmgiRefusal) -> SbiResponse {
+    match refusal {
+        context::TmgiRefusal::NotOwned(tmgi) => {
+            log::debug!("{operation} refused: TMGI {tmgi:?} is not allocated to the requester");
+            nextgcore_sbi::server::send_forbidden(
+                &format!("{operation}: a listed TMGI is not allocated to the requester"),
+                None,
+            )
+        }
+        context::TmgiRefusal::LimitReached(max) => {
+            log::debug!("{operation} refused: more than {max} TMGIs for one consumer");
+            nextgcore_sbi::server::send_error(
+                500,
+                "Internal Server Error",
+                &format!(
+                    "{operation}: a consumer may hold at most {max} TMGIs; deallocate some first"
+                ),
+                Some("INSUFFICIENT_RESOURCES"),
+            )
+        }
+    }
 }
 
 /// Handle TMGI Deallocate (TS 29.532 §5.2.2.3, DELETE /nmbsmf-tmgi/v1/tmgi).
@@ -2683,9 +2738,7 @@ async fn handle_tmgi_deallocate(request: &SbiRequest) -> SbiResponse {
     let freed = match ctx.read() {
         Ok(c) => match c.tmgi_deallocate(&ctmgis, |o| may_manage(o, request)) {
             Ok(n) => n,
-            Err(context::TmgiRefusal::NotOwned(t)) => {
-                return tmgi_not_owned("TMGI Deallocate", &t);
-            }
+            Err(refusal) => return tmgi_refused("TMGI Deallocate", &refusal),
         },
         Err(_) => 0,
     };
@@ -5744,6 +5797,198 @@ mod tmgi_session_owner_tests_1863 {
         let rsp = mbsmf_sbi_request_handler(as_nf(deallocate(&theirs), NEF_B)).await;
         assert_eq!(rsp.status, 204);
         assert_eq!(held(&all), 0);
+    }
+
+    fn allocate_request(body: serde_json::Value, who: &str) -> SbiRequest {
+        as_nf(
+            SbiRequest::post("/nmbsmf-tmgi/v1/tmgi")
+                .with_body(body.to_string(), "application/json"),
+            who,
+        )
+    }
+
+    fn held_by(who: &str) -> usize {
+        mbsmf_self().read().unwrap().tmgi_held_by(Some(who))
+    }
+
+    fn cause(rsp: &SbiResponse) -> String {
+        serde_json::from_str::<serde_json::Value>(rsp.http.content.as_deref().unwrap_or("{}"))
+            .unwrap()["cause"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// TS 29.532 §6.1.6.2.2: `tmgiNumber` is 1 to 255. Anything else is a 400
+    /// that allocates nothing and refreshes nothing; 255 is served.
+    #[tokio::test]
+    async fn tmgi_number_outside_1_to_255_is_refused() {
+        const NEF: &str = "cccccccc-0255-4000-8000-0000000000c1";
+        mbsmf_context_init(256);
+        let one = allocate(NEF, 1).await;
+        let expiry = || {
+            let ctx = mbsmf_self();
+            let ctx = ctx.read().unwrap();
+            ctx.tmgi_expiry_of(&context_tmgi_from(Some(&one[0])))
+        };
+        let before = expiry();
+        for n in ["0", "256", "-1", "4294967295", "18446744073709551615"] {
+            for body in [
+                format!(r#"{{"tmgiNumber":{n}}}"#),
+                format!(
+                    r#"{{"tmgiNumber":{n},"tmgiList":{}}}"#,
+                    serde_json::to_string(&one).unwrap()
+                ),
+            ] {
+                let request = SbiRequest::post("/nmbsmf-tmgi/v1/tmgi")
+                    .with_body(body.clone(), "application/json");
+                let rsp = mbsmf_sbi_request_handler(as_nf(request, NEF)).await;
+                assert_eq!(rsp.status, 400, "{body}: {:?}", rsp.http.content);
+                assert_eq!(held_by(NEF), 1, "{body} allocated nothing");
+                assert_eq!(expiry(), before, "{body} refreshed nothing");
+            }
+        }
+        assert_eq!(allocate(NEF, 255).await.len(), 255);
+        assert_eq!(held_by(NEF), 256);
+    }
+
+    /// One consumer may hold `--max-tmgis-per-consumer` TMGIs over any number of
+    /// requests, MBS session creates included; another consumer is not affected,
+    /// and a deallocated TMGI makes room again.
+    #[tokio::test]
+    async fn a_consumer_holds_at_most_its_limit_of_tmgis() {
+        const NEF: &str = "cccccccc-1024-4000-8000-0000000000c2";
+        const OTHER: &str = "cccccccc-1024-4000-8000-0000000000c3";
+        let max = context::DEFAULT_MAX_TMGIS_PER_CONSUMER as usize;
+        mbsmf_context_init(256);
+        let mut mine = Vec::new();
+        for _ in 0..max / 255 {
+            mine.extend(allocate(NEF, 255).await);
+        }
+        let room = (max - mine.len()) as u32;
+        assert!(room > 0 && room < 255, "{room}");
+        let over = |n: u32| allocate_request(serde_json::json!({ "tmgiNumber": n }), NEF);
+
+        // One more than there is room for: refused whole, not cut to fit.
+        let rsp = mbsmf_sbi_request_handler(over(room + 1)).await;
+        assert_eq!(rsp.status, 500, "{:?}", rsp.http.content);
+        assert_eq!(cause(&rsp), "INSUFFICIENT_RESOURCES");
+        assert_eq!(held_by(NEF), mine.len());
+        mine.extend(allocate(NEF, room).await);
+        assert_eq!(held_by(NEF), max);
+        let rsp = mbsmf_sbi_request_handler(over(1)).await;
+        assert_eq!(rsp.status, 500, "at the limit");
+        // The identity is a UUID: another spelling of it is the same consumer.
+        let request = allocate_request(
+            serde_json::json!({ "tmgiNumber": 1 }),
+            &NEF.to_ascii_uppercase(),
+        );
+        assert_eq!(mbsmf_sbi_request_handler(request).await.status, 500);
+
+        // Nor does a session create go past it, with a TMGI of its own or not.
+        let sessions = || mbsmf_self().read().unwrap().all_sessions().len();
+        for id in [
+            serde_json::Value::Null,
+            serde_json::json!({"tmgi": {
+                "mbsServiceId": "c21024",
+                "plmnId": {"mcc": "999", "mnc": "24"},
+            }}),
+        ] {
+            let mut session = serde_json::json!({ "serviceType": "MULTICAST" });
+            if !id.is_null() {
+                session["mbsSessionId"] = id;
+            }
+            let request = as_nf(
+                SbiRequest::post("/nmbsmf-mbssession/v1/mbs-sessions").with_body(
+                    serde_json::json!({ "mbsSession": session }).to_string(),
+                    "application/json",
+                ),
+                NEF,
+            );
+            let rsp = mbsmf_sbi_request_handler(request).await;
+            assert_eq!(rsp.status, 500, "{session}: {:?}", rsp.http.content);
+            assert_eq!(cause(&rsp), "INSUFFICIENT_RESOURCES");
+            assert_eq!(held_by(NEF), max);
+        }
+        assert!(
+            sessions() < max,
+            "sanity: the session cap is not what refused"
+        );
+
+        // All of them can still be refreshed at once, and another consumer served.
+        let rsp = mbsmf_sbi_request_handler(allocate_request(
+            serde_json::json!({ "tmgiList": mine }),
+            NEF,
+        ))
+        .await;
+        assert_eq!(rsp.status, 200);
+        assert_eq!(allocate(OTHER, 255).await.len(), 255);
+
+        let rsp = mbsmf_sbi_request_handler(as_nf(deallocate(&mine[..2]), NEF)).await;
+        assert_eq!(rsp.status, 204);
+        assert_eq!(allocate(NEF, 2).await.len(), 2);
+        assert_eq!(held_by(NEF), max);
+    }
+
+    /// A `tmgiList` longer than a consumer can hold is a 400 and refreshes
+    /// nothing, even when every entry is the caller's.
+    #[tokio::test]
+    async fn a_tmgi_list_longer_than_the_limit_is_refused() {
+        const NEF: &str = "cccccccc-1025-4000-8000-0000000000c4";
+        mbsmf_context_init(256);
+        let one = allocate(NEF, 1).await.remove(0);
+        let max = context::DEFAULT_MAX_TMGIS_PER_CONSUMER as usize;
+        for (len, status) in [(max, 200), (max + 1, 400)] {
+            let list = vec![one.clone(); len];
+            let rsp = mbsmf_sbi_request_handler(allocate_request(
+                serde_json::json!({ "tmgiList": list }),
+                NEF,
+            ))
+            .await;
+            assert_eq!(rsp.status, status, "{len} entries");
+        }
+        assert_eq!(held_by(NEF), 1);
+    }
+
+    /// A create that fails after its TMGI was allocated gives the TMGI back, so
+    /// failed creates do not use up the consumer's limit.
+    #[tokio::test]
+    async fn a_failed_create_gives_its_tmgi_back() {
+        const NEF: &str = "cccccccc-0507-4000-8000-0000000000c5";
+        // Its own context: at a session cap of 0 every create fails.
+        let mut ctx = MbSmfContext::new();
+        ctx.init(0);
+        let ctx = Arc::new(std::sync::RwLock::new(ctx));
+        let request = as_nf(
+            SbiRequest::post("/nmbsmf-mbssession/v1/mbs-sessions").with_body(
+                r#"{"mbsSession":{"serviceType":"MULTICAST"}}"#,
+                "application/json",
+            ),
+            NEF,
+        );
+        let rsp = TEST_CONTEXT
+            .scope(ctx.clone(), mbsmf_sbi_request_handler(request))
+            .await;
+        assert_eq!(rsp.status, 400, "{:?}", rsp.http.content);
+        assert_eq!(cause(&rsp), "CREATION_FAILED");
+        assert_eq!(ctx.read().unwrap().tmgi_count(), 0);
+    }
+
+    /// The limit is a command-line setting of at least 1.
+    #[test]
+    fn the_tmgi_limit_is_a_flag() {
+        let parse = |args: &[&str]| {
+            Args::try_parse_from([&["nextgcore-mbsmfd"], args].concat())
+                .map(|a| a.max_tmgis_per_consumer)
+        };
+        assert_eq!(parse(&[]).unwrap(), context::DEFAULT_MAX_TMGIS_PER_CONSUMER);
+        assert_eq!(parse(&["--max-tmgis-per-consumer", "8"]).unwrap(), 8);
+        assert!(parse(&["--max-tmgis-per-consumer", "0"]).is_err());
+        let mut pool_limit = MbSmfContext::new();
+        pool_limit.set_max_tmgis_per_consumer(8);
+        let ask = |n| pool_limit.tmgi_allocate_owned(&default_plmn(), n, 60, Some("a"));
+        assert_eq!(ask(9), Err(context::TmgiRefusal::LimitReached(8)));
+        assert_eq!(ask(8).unwrap().0.len(), 8);
     }
 
     /// REVERT-VERIFIED: with the Release check removed NEF-B's stale DELETE

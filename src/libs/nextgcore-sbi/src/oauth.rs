@@ -1007,6 +1007,11 @@ pub struct TokenConsumer {
     /// `sub` disagrees with the body, which a conformant NRF rejects — see
     /// [`OAuth2Client::request_token_on_behalf_of`].
     pub cca: Option<String>,
+    /// The consumer's own client certificate, as an `x-forwarded-client-cert`
+    /// value, when the requesting SCP verified it on the consumer's connection.
+    /// Sent with the token request; an NRF believes it only from a TLS terminator
+    /// it trusts. Never a value the consumer sent.
+    pub forwarded_cert: Option<String>,
 }
 
 impl std::fmt::Debug for TokenConsumer {
@@ -1015,6 +1020,7 @@ impl std::fmt::Debug for TokenConsumer {
             .field("nf_instance_id", &self.nf_instance_id)
             .field("nf_type", &self.nf_type)
             .field("cca", &redacted(&self.cca))
+            .field("forwarded_cert", &redacted(&self.forwarded_cert))
             .finish()
     }
 }
@@ -1026,6 +1032,7 @@ impl TokenConsumer {
             nf_instance_id: nf_instance_id.into(),
             nf_type,
             cca: None,
+            forwarded_cert: None,
         }
     }
 
@@ -1034,10 +1041,28 @@ impl TokenConsumer {
         self.cca = Some(cca.into());
         self
     }
+
+    /// Attach the consumer's certificate, see [`Self::forwarded_cert`].
+    pub fn with_forwarded_cert(mut self, forwarded_cert: Option<String>) -> Self {
+        self.forwarded_cert = forwarded_cert;
+        self
+    }
+
+    /// The consumer part of a token's cache key: the instance ID, a UUID without
+    /// regard to case, and the NF type the token was requested for.
+    fn cache_key(&self) -> String {
+        format!(
+            "{}\u{1f}{}",
+            self.nf_instance_id.trim().to_ascii_lowercase(),
+            self.nf_type.to_str()
+        )
+    }
 }
 
-/// Cache key for tokens: (consumer_nf_instance_id, target_nf_type_str,
-/// target_nf_instance_id, scope).
+/// Cache key for tokens: (consumer, target_nf_type_str, target_nf_instance_id,
+/// scope). The consumer is [`TokenConsumer::cache_key`]; in
+/// [`OAuth2Client::get_token_for_instance`], which only asks for this NF itself,
+/// it is the plain instance ID.
 ///
 /// The target instance is `None` for a token issued for every NF of the target
 /// type. A token issued for one instance has that instance as its audience, so
@@ -1743,8 +1768,11 @@ impl OAuth2Client {
     /// [`crate::client::SbiClient::with_oauth2`], and this keeps the
     /// non-delegated path unchanged by construction rather than by review.
     ///
-    /// The token is cached per consumer, so one consumer's token is never
-    /// replayed for another.
+    /// The token is cached per consumer (instance ID and NF type). The cache is
+    /// read before the NRF is asked, so the caller must have PROVED on this
+    /// request that it comes from `consumer`: the assertion in it is not checked
+    /// here. With no proof, use [`OAuth2Client::request_token_on_behalf_of`],
+    /// which leaves the decision to the NRF each time.
     pub async fn get_token_on_behalf_of(
         &self,
         consumer: &TokenConsumer,
@@ -1754,7 +1782,7 @@ impl OAuth2Client {
         // Check cache first
         if let Some(cached) = self
             .cache
-            .get(&consumer.nf_instance_id, target_nf_type, scope)
+            .get(&consumer.cache_key(), target_nf_type, scope)
             .await
         {
             return Ok(cached.access_token);
@@ -1768,7 +1796,7 @@ impl OAuth2Client {
 
         // Cache it
         self.cache
-            .put(&consumer.nf_instance_id, target_nf_type, scope, response)
+            .put(&consumer.cache_key(), target_nf_type, scope, response)
             .await;
 
         Ok(token)
@@ -1783,7 +1811,7 @@ impl OAuth2Client {
         scope: &str,
     ) {
         self.cache
-            .invalidate(&consumer.nf_instance_id, target_nf_type, scope)
+            .invalidate(&consumer.cache_key(), target_nf_type, scope)
             .await;
     }
 
@@ -1797,7 +1825,7 @@ impl OAuth2Client {
         rejected: &str,
     ) -> bool {
         self.cache
-            .invalidate_if(&consumer.nf_instance_id, target_nf_type, scope, rejected)
+            .invalidate_if(&consumer.cache_key(), target_nf_type, scope, rejected)
             .await
     }
 
@@ -1877,10 +1905,14 @@ impl OAuth2Client {
         )
         .await?;
 
-        let http_request = hyper::Request::builder()
+        let mut http_request = hyper::Request::builder()
             .method(hyper::Method::POST)
             .uri(&uri)
-            .header("content-type", "application/x-www-form-urlencoded")
+            .header("content-type", "application/x-www-form-urlencoded");
+        if let Some(cert) = &consumer.forwarded_cert {
+            http_request = http_request.header("x-forwarded-client-cert", cert);
+        }
+        let http_request = http_request
             .body(http_body_util::Full::new(bytes::Bytes::from(body)))
             .map_err(|e| SbiError::ClientError(e.to_string()))?;
 
@@ -4037,5 +4069,27 @@ mod tests {
             .await
             .expect("standard path used by default when the flag is on");
         assert_eq!(resp.access_token, "tok");
+    }
+
+    /// The cache key tells consumers apart by instance ID and by NF type, and
+    /// reads a UUID without regard to case. `Debug` shows no assertion and no
+    /// certificate.
+    #[test]
+    fn token_consumer_cache_key_and_debug() {
+        let key = |id: &str, t| TokenConsumer::new(id, t).cache_key();
+        assert_eq!(key("0A-b", NfType::Amf), key("0a-B", NfType::Amf));
+        assert_ne!(key("0a-b", NfType::Amf), key("0a-b", NfType::Smf));
+        assert_ne!(key("0a-b", NfType::Amf), key("0a-c", NfType::Amf));
+        let shown = format!(
+            "{:?}",
+            TokenConsumer::new("id", NfType::Amf)
+                .with_cca("the-cca")
+                .with_forwarded_cert(Some("the-cert".into()))
+        );
+        assert_eq!(shown.matches("<redacted>").count(), 2, "{shown}");
+        assert!(
+            !shown.contains("the-cca") && !shown.contains("the-cert"),
+            "{shown}"
+        );
     }
 }

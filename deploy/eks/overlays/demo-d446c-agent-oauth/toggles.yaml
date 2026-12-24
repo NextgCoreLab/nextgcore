@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nextg-demo-toggles
+data:
+  key: d446c-agent-oauth
+  # nwdafd holds the mode; the gNB runs the same agents in both.
+  targets: nwdaf.yaml gnb.yaml
