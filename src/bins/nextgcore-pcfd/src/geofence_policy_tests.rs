@@ -154,11 +154,8 @@ impl Drop for Installed {
 }
 
 async fn call(method: &str, uri: &str, body: Option<Value>, who: &str) -> SbiResponse {
-    let req = match method {
-        "GET" => SbiRequest::get(uri),
-        "DELETE" => SbiRequest::delete(uri),
-        _ => SbiRequest::post(uri),
-    };
+    let mut req = SbiRequest::post(uri);
+    req.header.method = method.to_string();
     let mut req = match body {
         Some(b) => req.with_json_body(&b).unwrap(),
         None => req,
