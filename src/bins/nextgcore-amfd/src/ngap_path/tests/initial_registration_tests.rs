@@ -208,6 +208,7 @@ async fn an_initial_registration_releases_the_sessions_of_the_earlier_registrati
         .handle_authentication_response_nas(ASSOC, new, 42, &authentication_response())
         .await
         .expect("authentication response handled");
+    server.settle_steps().await;
     // #774 review M1: the releases run off the NGAP task.
     server.sbi_offload.settle().await;
 
@@ -271,6 +272,7 @@ async fn a_connected_earlier_registration_also_gets_its_n2_connection_released()
         .handle_authentication_response_nas(ASSOC, new, 52, &authentication_response())
         .await
         .expect("authentication response handled");
+    server.settle_steps().await;
     // #774 review M1: the releases run off the NGAP task.
     server.sbi_offload.settle().await;
 
@@ -316,6 +318,7 @@ async fn a_reused_ran_ue_ngap_id_is_not_released() {
         .handle_authentication_response_nas(ASSOC, new, 61, &authentication_response())
         .await
         .expect("authentication response handled");
+    server.settle_steps().await;
     // #774 review M1: the releases run off the NGAP task.
     server.sbi_offload.settle().await;
 
@@ -349,6 +352,7 @@ async fn a_failed_authentication_keeps_the_earlier_registration() {
     let _ = server
         .handle_authentication_response_nas(ASSOC, new, 72, &authentication_response())
         .await;
+    server.settle_steps().await;
     server.sbi_offload.settle().await;
 
     assert_eq!(released_refs(&seen), Vec::<String>::new());
@@ -385,6 +389,7 @@ async fn a_mobility_registration_does_not_release_the_earlier_sessions() {
         .handle_authentication_response_nas(ASSOC, new, 82, &authentication_response())
         .await
         .expect("authentication response handled");
+    server.settle_steps().await;
     // #774 review M1: the releases run off the NGAP task.
     server.sbi_offload.settle().await;
 
@@ -419,6 +424,7 @@ async fn sessions_carried_into_the_initial_registration_are_released() {
         .handle_authentication_response_nas(ASSOC, ue, 91, &authentication_response())
         .await
         .expect("authentication response handled");
+    server.settle_steps().await;
     // #774 review M1: the releases run off the NGAP task.
     server.sbi_offload.settle().await;
 
@@ -489,6 +495,7 @@ async fn a_blackholed_smf_holds_neither_the_registration_nor_the_new_sessions_fo
         .handle_authentication_response_nas(ASSOC, new, 94, &authentication_response())
         .await
         .expect("authentication response handled");
+    server.settle_steps().await;
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "the NGAP task did not wait for the blackholed SMF: {:?}",
@@ -572,6 +579,7 @@ async fn the_new_establishments_reach_the_smf_after_the_earlier_releases() {
         .handle_authentication_response_nas(ASSOC, new, 96, &authentication_response())
         .await
         .expect("authentication response handled");
+    server.settle_steps().await;
     // Before the releases' outcomes are back on the NGAP task.
     server
         .handle_5gsm_message(ASSOC, new, 96, &establishment_request(1), None)
@@ -652,6 +660,7 @@ async fn a_successful_initial_registration_stops_the_answered_page_1698() {
         .handle_authentication_response_nas(ASSOC, new, 43, &authentication_response())
         .await
         .expect("authentication response handled");
+    server.settle_steps().await;
     server.sbi_offload.settle().await;
 
     assert!(
@@ -825,11 +834,13 @@ async fn a_callback_while_authentication_waits_on_the_ausf_is_kept_1774() {
     secured_registered_ue(&mut server, id, 71);
     hold_am_policy_1774(&mut server, id, supi);
 
-    let (auth, status) = tokio::join!(
-        server.start_authentication(ASSOC, id, 71, None),
+    let ((), status) = tokio::join!(
+        async {
+            server.start_authentication(id, None);
+            server.settle_steps().await;
+        },
         terminate_while_the_ausf_holds_1774(supi, &seen, &release),
     );
-    auth.expect("start_authentication");
     assert_eq!(status, 204, "applied while the AUSF answers");
     assert_eq!(
         am_policy_of_1774(&server, id),
@@ -876,7 +887,13 @@ async fn a_callback_while_the_ausf_confirms_is_kept_1774() {
 
     let response = authentication_response();
     let (auth, status) = tokio::join!(
-        server.handle_authentication_response_nas(ASSOC, id, 72, &response),
+        async {
+            let handled = server
+                .handle_authentication_response_nas(ASSOC, id, 72, &response)
+                .await;
+            server.settle_steps().await;
+            handled
+        },
         terminate_while_the_ausf_holds_1774(supi, &seen, &release),
     );
     auth.expect("handle_authentication_response_nas");

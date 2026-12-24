@@ -91,6 +91,7 @@ async fn an_unauthenticated_emergency_registration_advances_the_uplink_count() {
             .handle_registration_request_nas(ASSOC, id, ran, &request, false)
             .await
             .expect("Registration Request handled");
+        server.settle_steps().await;
 
         let sent = downlink_nas(&mut server);
         assert_eq!(sent.len(), 1, "canary={canary}: the SMC: {sent:02x?}");
@@ -283,6 +284,7 @@ async fn an_authenticated_emergency_registration_is_not_given_ia0() {
             .handle_authentication_response_nas(ASSOC, id, ran, &authentication_response())
             .await
             .expect("authentication response handled");
+        server.settle_steps().await;
         assert!(
             !server.emergency.is_unauthenticated_emergency(id),
             "{what}: precondition, the AUSF confirmed: an AUTHENTICATED emergency registration"
@@ -372,6 +374,7 @@ async fn an_emergency_context_that_authenticates_is_no_longer_unauthenticated() 
         .handle_registration_request_nas(ASSOC, id, ran, &request, false)
         .await
         .expect("Registration Request handled");
+    server.settle_steps().await;
     let mut complete = vec![0x7E, 0x00, message_type::SECURITY_MODE_COMPLETE, 0x77];
     complete.extend_from_slice(&(IMEISV.len() as u16).to_be_bytes());
     complete.extend_from_slice(&IMEISV);
@@ -556,6 +559,7 @@ async fn the_unauthenticated_emergency_context_is_named_by_ngksi_000() {
             .handle_registration_request_nas(ASSOC, id, ran, &request, false)
             .await
             .expect("Registration Request handled");
+        server.settle_steps().await;
 
         let sent = downlink_nas(&mut server);
         let [smc] = sent.as_slice() else {

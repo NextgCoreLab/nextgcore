@@ -2368,7 +2368,8 @@ pub(super) async fn registering_udm_and_pcf() -> (
 /// [`registering_udm_and_pcf`] answering 500 to one create: `"sdm"` (the SDM
 /// subscription), `"am"` (the AM policy association) or `"ue"` (the UE policy
 /// association); `""` refuses nothing. With `"late purge"` it answers a purge after 2 s,
-/// and notes that as `"purged <uri>"`.
+/// and notes that as `"purged <uri>"`. With `"late put"` it answers a UECM registration
+/// after 400 ms, with `"silent put"` never.
 pub(super) async fn registering_udm_and_pcf_refusing(
     refuse: &'static str,
 ) -> (
@@ -2414,7 +2415,15 @@ pub(super) async fn registering_udm_and_pcf_refusing(
                     ("POST", "/npcf-ue-policy-control/v1/policies") => {
                         created("/npcf-ue-policy-control/v1/policies/ue-new".to_string())
                     }
-                    ("PUT", _) => SResp::with_status(201),
+                    ("PUT", _) => {
+                        let wait = match refuse {
+                            "late put" => 400,
+                            "silent put" => 60_000,
+                            _ => 0,
+                        };
+                        tokio::time::sleep(Duration::from_millis(wait)).await;
+                        SResp::with_status(201)
+                    }
                     ("PATCH", _) if refuse == "late purge" => {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         sink.lock().expect("sink").push(format!("purged {uri}"));
@@ -2507,6 +2516,7 @@ async fn a_registration_replaces_the_previous_am_policy_and_sdm_subscription() {
         seen.lock().expect("seen").clear();
 
         let _ = server.complete_registration(ASSOC, id, ran).await;
+        server.settle_steps().await;
 
         let state = server.ue_auth_state.get(id).expect("the UE is registered");
         assert!(
@@ -2792,6 +2802,7 @@ async fn a_pcf_change_ends_the_replaced_associations_where_they_are_held() {
     });
 
     let _ = server.complete_registration(ASSOC, id, ran).await;
+    server.settle_steps().await;
 
     let state = server.ue_auth_state.get(id).expect("the UE is registered");
     assert!(state.registration_accept_sent, "the Accept went out");
@@ -3448,6 +3459,7 @@ async fn a_replacement_that_fails_leaves_nothing_behind() {
         });
 
         let _ = server.complete_registration(ASSOC, id, ran).await;
+        server.settle_steps().await;
 
         let old = "sdm-subscriptions/sub-old";
         let (am, ue) = (

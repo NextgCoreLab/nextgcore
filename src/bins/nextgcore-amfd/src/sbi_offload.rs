@@ -59,6 +59,8 @@ use tokio::task::JoinHandle;
 /// feature that offloads adds its variant.
 #[derive(Debug)]
 pub(crate) enum SbiOutcome {
+    /// #2797: the answer to a step of a registration.
+    Registration(Box<crate::ngap_path::registration_steps::StepAnswer>),
     /// #796: a re-selection attempt for a waiting PDU Session Establishment.
     Establishment(crate::ngap_path::EstablishmentAttempt),
     /// #747: the outcome of a UE radio capability ID Resolve at the UCMF, to be
