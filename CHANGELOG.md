@@ -667,12 +667,6 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   subscription that names no UE and has no `anyUeInd: true`, or whose target is malformed, is refused
   with 400. So is one with `groupId`: smfd does not know the groups of a UE. A consumer that named its
   UE by GPSI gets the GPSI in the notification and not the SUPI.
-- **smfd checks a session against the subscription** (#2731, TS 23.502 §4.3.2.2.1 step 4). With
-  `SMF_UDM=1`, a create is refused when neither the DNN nor `*` is subscribed (403 `DNN_DENIED`, 5GSM
-  cause #27), when the UDM does not know the subscriber (`SUBSCRIPTION_DENIED`, #33), and when the
-  subscription has no IPv4 session (`PDUTYPE_DENIED`) or not the SSC mode (`SSC_DENIED`). A UDM that
-  cannot be reached or read gives 500 `SYSTEM_FAILURE`; the session used to be set up on the configured
-  QoS. A failed read after an SDM notification leaves the session as it is.
 - **nwdafd: an events subscription that has ended is removed** (#2878). Once `monDur` or `maxReportNbr`
   was reached and its consumer told, it stayed in the store and the state file for ever, so after 1024
   of them every new one was refused, and the load sent to the NRF only grew. Its termination notice is

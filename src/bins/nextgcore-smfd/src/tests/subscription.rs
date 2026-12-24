@@ -150,6 +150,15 @@ async fn a_create_follows_the_subscription_2731() {
             (status, cause.to_string(), Some(gsm)),
             "{case}"
         );
+        if cause == "SSC_DENIED" {
+            // No mode is both subscribed and supported: the reject ends with its cause.
+            let n1 = resp
+                .http
+                .parts
+                .iter()
+                .find(|p| p.data.first() == Some(&0x2E));
+            assert_eq!(n1.unwrap().data.len(), 5, "no Allowed SSC mode IE");
+        }
         side_effects_settled().await;
         assert_eq!(nsac_order(&nsac_seen, supi), ["INC", "DEC"], "{case}");
         let held = smf_self().read().unwrap().ipv4_pool.active_count();

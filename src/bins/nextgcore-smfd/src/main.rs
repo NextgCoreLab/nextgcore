@@ -4953,7 +4953,8 @@ fn sm_context_create_ssc_error(
         psi,
         pti,
         policy::gsm_cause::NOT_SUPPORTED_SSC_MODE,
-        Some(allowed_ssc_bitmap),
+        // Left out when it would allow nothing.
+        (allowed_ssc_bitmap != 0).then_some(allowed_ssc_bitmap),
         // #68 carries no Back-off timer, whoever it goes to.
         policy::RejectTo::default(),
     );
