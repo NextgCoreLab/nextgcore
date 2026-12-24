@@ -1581,10 +1581,10 @@ mod tests {
             .unwrap()
     }
 
-    /// One report a period from an ACTIVE SenE seeing a still target at
+    /// A report every 300 ms from an ACTIVE SenE seeing a still target at
     /// (63.21 m, 47.9°, 12.4°) from it: after the reorder window the tracker
-    /// confirms it on the third hit (3 of 4) as Object Id 1, which Nsenf can
-    /// read. The SenE handed to the tracker is the setup's.
+    /// confirms it on the first hit 0.7 s after its first one, as the first
+    /// Object Id, which Nsenf can read. The SenE handed to the tracker is the setup's.
     #[test]
     fn active_reports_reach_the_tracker_and_confirm_an_object() {
         let r = rig();
@@ -1596,7 +1596,7 @@ mod tests {
         let target = fixture("report.json")["detections"][0].clone();
         let mut confirmed = Vec::new();
         for seq in 0..4u64 {
-            let now = NOW_MS + seq as i64 * ACTIVE_PERIOD_MS as i64;
+            let now = NOW_MS + 300 * seq as i64;
             r.now.store(now, Ordering::SeqCst);
             let mut v = report(seq, 0);
             v["tMs"] = json!(now);
@@ -1608,8 +1608,8 @@ mod tests {
             for p in r.tracking.tick() {
                 confirmed.extend(p.outcome.confirmed);
             }
-            if seq < 2 {
-                assert!(confirmed.is_empty(), "seq {seq}: not yet 3 hits");
+            if seq < 3 {
+                assert!(confirmed.is_empty(), "seq {seq}: not yet 0.7 s old");
             }
         }
         assert_eq!(confirmed, [FIRST_OBJECT_ID]);
@@ -2118,7 +2118,7 @@ mod tests {
             r.advance(ACTIVE_PERIOD_MS as i64);
             let _ = r.tracking.tick();
         };
-        for _ in 0..6 {
+        for _ in 0..10 {
             send(&r, json!([target]));
         }
         r.advance(300);
@@ -2139,7 +2139,7 @@ mod tests {
             r.tracking.verdict(id, t).0,
             crate::validation::Verdict::Pass
         );
-        for _ in 0..12 {
+        for _ in 0..32 {
             send(&r, json!([]));
         }
         r.advance(300);
@@ -2215,7 +2215,7 @@ mod tests {
     }
 
     /// Flies a target east at 20 m/s past `gnb-west` toward the boundary
-    /// with `gnb-east` (e = 0, which it reaches at seq 17), one report per
+    /// with `gnb-east` (e = 0, which it reaches at seq 27), one report per
     /// 100 ms, each followed by one senfd tick as `main` runs it
     /// ([`Sen2::tick`]). Returns `(seq, HINT)` for every HINT west's answers
     /// carried, and the time of seq 0.
@@ -2224,7 +2224,7 @@ mod tests {
         let mut carried = Vec::new();
         for seq in 0..FLIGHT_REPORTS {
             let now = r.now.load(Ordering::SeqCst);
-            let p = [-34.0 + 2.0 * seq as f64, 41.0, 24.0];
+            let p = [-54.0 + 2.0 * seq as f64, 41.0, 24.0];
             let mut v = report(seq, 0);
             v["tMs"] = json!(now);
             v["detections"] = json!([west_detection_of(p)]);
@@ -2234,28 +2234,30 @@ mod tests {
                     carried.push((seq, c.clone()));
                 }
             }
+            // East stays alive; the target is still out of its range.
+            if seq % 10 == 0 && p[0] <= -30.0 {
+                poll(r, "gnb-east", seq);
+            }
             r.advance(ACTIVE_PERIOD_MS as i64);
             r.sen2.tick(|| ());
         }
         (carried, start)
     }
 
-    const FLIGHT_REPORTS: u64 = 10;
+    const FLIGHT_REPORTS: u64 = 15;
     /// The answer that carries the flight's first HINT, derived:
-    /// - `TrackerConfig::default` confirms on the 3rd hit in 4
-    ///   (`confirm_hits: 3`): the report of seq 2;
+    /// - `TrackerConfig::default` confirms a track 0.7 s
+    ///   old (`confirm_after_ms`): the report of seq 7;
     /// - report k is stamped `start + 100k` and the tick follows its answer
     ///   by 100 ms; the reorder buffer releases what is at or before
     ///   `now − 200` (`REORDER_WINDOW_MS`), so seq k is tracked in the tick
-    ///   after seq k+1's answer: seq 2 in the tick after seq 3;
+    ///   after seq k+1's answer: seq 7 in the tick after seq 8;
     /// - that tick computes the HINT and queues it; west's next answer, seq
-    ///   4's, carries it.
+    ///   9's, carries it.
     ///
-    /// This needs the crossing within the 3 s horizon at seq 2: the track's
-    /// speed estimate after three hits must exceed 10 m/s (30 m to go).
-    /// GATE: checked against the first run; any difference is explained in
-    /// the spec before it is pinned.
-    const FIRST_HINT_SEQ: u64 = 4;
+    /// This needs the crossing within the 3 s horizon at seq 7: 40 m to go
+    /// at 20 m/s.
+    const FIRST_HINT_SEQ: u64 = 9;
 
     /// The tick's HINT step through a real tracker: the confirmed track
     /// heading for `gnb-east` gives `gnb-west` a HINT naming east, for Object
@@ -2273,14 +2275,11 @@ mod tests {
             json!({"seneId": "gnb-east", "nci": "000000020"})
         );
         assert_eq!(h["detectionIds"], json!([0]));
-        // Sent at seq's time; the target is at e = 0 at seq 17's.
+        // Sent at seq's time; the target is at e = 0 at seq 27's.
         let send = start + seq as i64 * ACTIVE_PERIOD_MS as i64;
-        let truth_in = start + 17 * ACTIVE_PERIOD_MS as i64 - send;
-        // The HINT is computed from the 3-hit track: its velocity starts at 0
-        // (sigma_v_init 5 m/s) and after three 100 ms updates still lags the
-        // true 20 m/s (about 16 m/s here), so the predicted crossing can only
-        // be late, never early: within 500 ms of the truth (356 ms in the
-        // first run).
+        let truth_in = start + 27 * ACTIVE_PERIOD_MS as i64 - send;
+        // The track's velocity starts at 0 and still lags the true 20 m/s a
+        // little, so the predicted crossing is late, never early.
         let got = h["crossingInMs"].as_i64().unwrap();
         assert!(
             (truth_in..=truth_in + 500).contains(&got),
@@ -2354,13 +2353,13 @@ mod tests {
         ok(&r.report(&v))
     }
 
-    /// `gnb-west` (ACTIVE) sees the fixture's still target four times; the
+    /// `gnb-west` (ACTIVE) sees the fixture's still target four times in 0.9 s; the
     /// tracker confirms it as Object Id 1, about 63 m from `gnb-west`.
     fn confirm_from_west(r: &Rig) {
         let target = fixture("report.json")["detections"][0].clone();
         let start = r.now.load(Ordering::SeqCst);
         for seq in 0..4u64 {
-            let now = start + seq as i64 * ACTIVE_PERIOD_MS as i64;
+            let now = start + 300 * seq as i64;
             r.now.store(now, Ordering::SeqCst);
             let mut v = report(seq, 0);
             v["tMs"] = json!(now);

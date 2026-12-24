@@ -498,11 +498,11 @@ fn with_mode(mode: Mode) -> ReplayConfig {
     cfg
 }
 
-/// The story under the `one-of-one` mode: confirm on 1 of 1.
+/// The story under the `one-of-one` mode: confirm on the first detection.
 fn one_of_one_mode() -> ReplayConfig {
     let mut cfg = ReplayConfig::story();
     cfg.tracker.confirm_hits = 1;
-    cfg.tracker.confirm_window = 1;
+    cfg.tracker.confirm_after_ms = 0;
     cfg
 }
 
@@ -643,18 +643,22 @@ fn live(mut cfg: ReplayConfig) -> ReplayConfig {
 /// ran on the same period.
 /// - `biased` gnb-east: still one Object Id; the {east} phase's horizontal
 ///   accuracy collapses.
-/// - `overconfident` gnb-east: its too-small covariance pulls the track off
-///   the drone, so many replays (339 of 1000) *split* the drone into several
-///   Object Ids (at 1 s, every replay kept one); the {east} coverage
-///   collapses.
+/// - `overconfident` gnb-east: the coverage collapses with both SenEs and with
+///   the east one alone, where `honest` keeps it. (An earlier check asked for a
+///   split drone in a fifth of the replays. That measured the late take-off of
+///   heartbeats without a velocity, NextgCoreLab/nextgsim#825, and how soon a
+///   lost track was replaced, nextgcore#2504: with a velocity in them this arm
+///   splits none.)
 /// - `one-of-one`: more ghosts than the honest maximum in every replay; a
 ///   few replays split the drone too.
 fn assert_live_controls(honest: &Tally, biased: &Tally, over: &Tally, loose: &Tally) {
     assert_eq!(biased.one_of_one, biased.replays, "{}", biased.summary());
     assert!(biased.phase_rate(2, 2) < 0.5, "{}", biased.summary());
 
-    assert!(over.several * 5 >= over.replays, "{}", over.summary());
-    assert!(over.phase_rate(2, 1) < 0.8, "{}", over.summary());
+    for ph in [1, 2] {
+        assert!(over.phase_rate(ph, 1) < 0.8, "{}", over.summary());
+        assert!(honest.phase_rate(ph, 1) > 0.9, "{}", honest.summary());
+    }
 
     let above: u32 = loose.ghost_hist[honest.ghosts_max + 1..].iter().sum();
     assert_eq!(above, loose.replays, "{}", loose.summary());
@@ -671,17 +675,7 @@ fn assert_live_controls(honest: &Tally, biased: &Tally, over: &Tally, loose: &Ta
 fn live_period_smoke() {
     let honest = tally(&ReplayConfig::story_live(), 5000..5100);
     eprintln!("live honest smoke: {}", honest.summary());
-    // At 100 ms a few honest replays split the drone (2 in 10 000 in
-    // `calibration_live`, 1 of these 100): a track is deleted after
-    // `max_misses` reports, 0.4 s here against 4 s at 1 s (#2504; kept for
-    // the demo, since a longer count doubles the ghosts). So this smoke
-    // allows one, and leaves M to the calibration (a split's second Object Id
-    // counts as a truth-matched ghost).
-    assert!(
-        honest.one_of_one + 1 >= honest.replays,
-        "{}",
-        honest.summary()
-    );
+    assert_eq!(honest.one_of_one, honest.replays, "{}", honest.summary());
     assert_eq!(
         honest.drone_updates[1] + honest.drone_updates[2],
         0,
@@ -729,8 +723,7 @@ fn calibration_live() {
     eprintln!("calibration live Overconfident: {}", over.summary());
     let loose = tally(&live(one_of_one_mode()), 300_000..301_000);
     eprintln!("calibration live one-of-one: {}", loose.summary());
-    // The 1 s calibration's bars: at 100 ms a few honest replays (2 in
-    // 10 000) split the drone, within the 3 allowed.
+    // The 1 s calibration's bars.
     assert!(honest.one_of_one >= 9_997, "{}", honest.summary());
     assert!(
         honest.m_for(3) <= TRUTH_ASSOCIATION_M,

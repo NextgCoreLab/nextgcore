@@ -22,8 +22,11 @@
 //!   the gate, so objects that meet keep their Object Ids (nextgcore#2488);
 //!   it neither gates nor updates a track (see
 //!   [`TrackerConfig::doppler_d2_max`]);
-//! - confirmation on 3 hits in the last 4 opportunities, where an opportunity
-//!   is a report from a SenE whose sensing range covers the track;
+//! - confirmation and deletion in time, not in reports, so the tracker decides
+//!   alike at any SEN2 period (nextgcore#2504): a track is confirmed once it is
+//!   0.7 s old with 3 hits and a hit in 3 of 4 opportunities, and deleted
+//!   after 3 s of misses. An opportunity is a report from a SenE whose sensing
+//!   range covers the track;
 //! - the 200 ms reorder buffer ([`reorder`]) in front of it, so arrival order
 //!   never changes the result;
 //! - the joint 3-D 95 % ellipsoid ([`ellipsoid`]).
@@ -120,10 +123,24 @@ pub struct TrackerConfig {
     /// gates nor updates: with it in the update, the coverage of demo D442S's
     /// 2.5 m/s flight fell from 0.787 to 0.654 (nextgcore#2488).
     pub doppler_d2_max: f64,
-    /// Confirm on `confirm_hits` hits in the last `confirm_window`
-    /// opportunities (3 of 4; `one-of-one` is 1 of 1).
+    /// Confirm a track once its first detection is `confirm_after_ms` old, it
+    /// has at least `confirm_hits` hits, and at least `confirm_ratio` of its
+    /// opportunities were hits. `one-of-one` is 1 hit at once.
+    ///
+    /// With one report a second from one SenE these defaults are "3 hits in
+    /// the first 4 opportunities". `confirm_after_ms` has no effect at that
+    /// period: the third hit is 2 s after the first, or 1 s when two SenEs
+    /// report. It is there for shorter periods: at 100 ms, 3 hits take only
+    /// 0.2 s, and short ghosts would get an Object Id.
     pub confirm_hits: u32,
-    pub confirm_window: u32,
+    pub confirm_ratio: f64,
+    pub confirm_after_ms: u64,
+    /// A track not confirmed by this age is dropped, ms.
+    pub confirm_by_ms: u64,
+    /// A track not confirmed yet is dropped at a miss this long after its last
+    /// hit, ms. It must exceed one report period, or a single miss drops the
+    /// track and "3 of 4" cannot hold.
+    pub tentative_miss_ms: u64,
     /// The white-noise acceleration spectral density on each axis, m²/s³.
     /// 0.04 is C4a2's calibration. Honest replays of the story cover the truth
     /// with the 95 % ellipsoid at 0.970, and demo D442S's turning flights at
@@ -131,8 +148,10 @@ pub struct TrackerConfig {
     pub q_accel: f64,
     /// The 1-σ velocity of a new track on each axis, m/s.
     pub sigma_v_init: f64,
-    /// A confirmed track is deleted after this many consecutive misses.
-    pub max_misses: u32,
+    /// A confirmed track is deleted when a miss comes this long after the
+    /// first of its consecutive misses, ms: the fourth miss at one report a
+    /// second.
+    pub max_miss_ms: u64,
     /// Any track is deleted when it had no detection for this long, ms.
     pub max_coast_ms: u64,
     /// A report is an opportunity for a track only when the track's
@@ -153,10 +172,13 @@ impl Default for TrackerConfig {
             gate_d2: 64.0,
             doppler_d2_max: 9.0,
             confirm_hits: 3,
-            confirm_window: 4,
+            confirm_ratio: 0.75,
+            confirm_after_ms: 700,
+            confirm_by_ms: 3_000,
+            tentative_miss_ms: 2_000,
             q_accel: 0.04,
             sigma_v_init: 5.0,
-            max_misses: 4,
+            max_miss_ms: 3_000,
             max_coast_ms: 5_000,
             coverage_margin_m: 2.0,
             max_tracks: 256,
@@ -282,12 +304,15 @@ struct Track {
     est: Estimate,
     /// The time `est` is at.
     t_ms: u64,
+    /// The time of its first detection.
+    born_ms: u64,
     last_hit_ms: u64,
-    /// The last opportunities, newest in bit 0: 1 for a hit.
-    history: u32,
-    /// How many opportunities `history` holds (up to `confirm_window`).
+    /// Its opportunities so far, and how many were hits. Confirmation reads
+    /// them; every track is confirmed or dropped by `confirm_by_ms`.
     opportunities: u32,
-    consecutive_misses: u32,
+    hits: u32,
+    /// The first miss since the last hit, and the last miss.
+    misses_ms: Option<(u64, u64)>,
     object_id: Option<u64>,
     /// The report index of the detection this track took in the current
     /// report, if any (for [`ReportOutcome::updated`]).
@@ -295,23 +320,37 @@ struct Track {
 }
 
 impl Track {
-    fn record(&mut self, hit: bool, window: u32) {
-        let mask = if window >= 32 {
-            u32::MAX
+    /// Records an opportunity at `t` (ms).
+    fn record(&mut self, hit: bool, t: u64) {
+        self.opportunities = self.opportunities.saturating_add(1);
+        if hit {
+            self.hits = self.hits.saturating_add(1);
+            self.misses_ms = None;
         } else {
-            (1u32 << window) - 1
-        };
-        self.history = ((self.history << 1) | u32::from(hit)) & mask;
-        self.opportunities = (self.opportunities + 1).min(window);
-        self.consecutive_misses = if hit { 0 } else { self.consecutive_misses + 1 };
+            let first = self.misses_ms.map_or(t, |(first, _)| first);
+            self.misses_ms = Some((first, t));
+        }
     }
 
-    fn hits(&self) -> u32 {
-        self.history.count_ones()
+    /// Whether a tentative track is confirmed at `t` (ms).
+    fn confirms(&self, cfg: &TrackerConfig, t: u64) -> bool {
+        self.hits >= cfg.confirm_hits.max(1)
+            && t.saturating_sub(self.born_ms) >= cfg.confirm_after_ms
+            && f64::from(self.hits) >= cfg.confirm_ratio * f64::from(self.opportunities)
     }
 
-    fn misses(&self) -> u32 {
-        self.opportunities - self.hits()
+    /// Whether a tentative track that is not confirmed at `t` (ms) goes: it
+    /// is too old, or it had no hit for `tentative_miss_ms`.
+    fn expires(&self, cfg: &TrackerConfig, t: u64) -> bool {
+        t.saturating_sub(self.born_ms) >= cfg.confirm_by_ms
+            || (self.misses_ms.is_some()
+                && t.saturating_sub(self.last_hit_ms) >= cfg.tentative_miss_ms)
+    }
+
+    /// Whether a confirmed track's misses last `max_miss_ms`.
+    fn missed_out(&self, cfg: &TrackerConfig) -> bool {
+        self.misses_ms
+            .is_some_and(|(first, last)| last - first >= cfg.max_miss_ms)
     }
 }
 
@@ -504,7 +543,6 @@ impl Tracker {
         // 5. Opportunities: a track inside this SenE's coverage was either hit
         //    or missed; one outside it, or straight above the SenE, was not
         //    looked for.
-        let window = self.cfg.confirm_window.max(1);
         for (i, tr) in self.tracks.iter_mut().enumerate() {
             let p = pos(&tr.est);
             let covered = dist(&p, &sene)
@@ -512,10 +550,10 @@ impl Tracker {
                 && ((p[0] - sene[0]).powi(2) + (p[1] - sene[1]).powi(2)).sqrt()
                     >= ekf::MIN_HORIZONTAL_M;
             if hit[i] || covered {
-                tr.record(hit[i], window);
+                tr.record(hit[i], t);
             }
         }
-        self.confirm_and_prune(&mut outcome);
+        self.confirm_and_prune(&mut outcome, t);
 
         // 6. Every detection left starts a tentative track.
         for (j, m) in meas.iter().enumerate() {
@@ -529,18 +567,19 @@ impl Tracker {
             let mut tr = Track {
                 est: ekf::initiate(&m.z, &m.r, &sene, self.cfg.sigma_v_init),
                 t_ms: t,
+                born_ms: t,
                 last_hit_ms: t,
-                history: 0,
                 opportunities: 0,
-                consecutive_misses: 0,
+                hits: 0,
+                misses_ms: None,
                 object_id: None,
                 took: Some(meas_src[j]),
             };
-            tr.record(true, window);
+            tr.record(true, t);
             self.tracks.push(tr);
             self.stats.tracks_started += 1;
         }
-        self.confirm_and_prune(&mut outcome);
+        self.confirm_and_prune(&mut outcome, t);
         outcome.updated = self
             .tracks
             .iter()
@@ -563,22 +602,20 @@ impl Tracker {
         ekf::range_rate_d2(&updated, rate, sigma, sene).map_or(max, |d2| d2.min(max))
     }
 
-    fn confirm_and_prune(&mut self, outcome: &mut ReportOutcome) {
-        let (hits_needed, window) = (self.cfg.confirm_hits.max(1), self.cfg.confirm_window.max(1));
+    /// Confirms and drops tracks at the report's time `t` (ms).
+    fn confirm_and_prune(&mut self, outcome: &mut ReportOutcome, t: u64) {
+        let cfg = self.cfg;
         for tr in &mut self.tracks {
-            if tr.object_id.is_none() && tr.hits() >= hits_needed {
+            if tr.object_id.is_none() && tr.confirms(&cfg, t) {
                 let id = self.ids.fetch_add(1, Ordering::Relaxed);
                 tr.object_id = Some(id);
                 outcome.confirmed.push(id);
                 self.stats.tracks_confirmed += 1;
             }
         }
-        let max_misses = self.cfg.max_misses;
-        // A tentative track goes once it can no longer reach the hits it needs
-        // inside its window; a confirmed one after `max_misses` misses in a row.
         self.drop_tracks(outcome, |tr| match tr.object_id {
-            None => tr.misses() > window.saturating_sub(hits_needed),
-            Some(_) => tr.consecutive_misses >= max_misses,
+            None => tr.expires(&cfg, t),
+            Some(_) => tr.missed_out(&cfg),
         });
     }
 

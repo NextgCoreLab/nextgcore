@@ -66,7 +66,7 @@ pub enum TrackingMode {
     /// No prediction: `predictedLocation` is the current estimate, held still
     /// (the arm fails C5's prediction check).
     Hold,
-    /// Confirm a track on one detection instead of 3 of 4 (the arm reports
+    /// Confirm a track on one detection at once (the arm reports
     /// more ghosts than the honest bound).
     OneOfOne,
 }
@@ -90,7 +90,7 @@ impl TrackingMode {
         match self {
             Self::OneOfOne => TrackerConfig {
                 confirm_hits: 1,
-                confirm_window: 1,
+                confirm_after_ms: 0,
                 ..cfg
             },
             _ => cfg,
@@ -668,11 +668,11 @@ pub(crate) mod tests {
             assert_eq!(mode.tracker_config(cfg), cfg, "{mode:?}");
         }
         let loose = OneOfOne.tracker_config(cfg);
-        assert_eq!((loose.confirm_hits, loose.confirm_window), (1, 1));
+        assert_eq!((loose.confirm_hits, loose.confirm_after_ms), (1, 0));
         assert_eq!(
             TrackerConfig {
                 confirm_hits: cfg.confirm_hits,
-                confirm_window: cfg.confirm_window,
+                confirm_after_ms: cfg.confirm_after_ms,
                 ..loose
             },
             cfg
@@ -685,10 +685,13 @@ pub(crate) mod tests {
     fn a_tick_returns_each_processed_report_with_its_updates() {
         let now = Arc::new(AtomicI64::new(0));
         let still = |_t: f64| [300.0, 400.0, 20.0];
-        let (_t, got) = run(TrackingMode::Honest, &now, T0, &[sene()], 4, &[&still]);
+        let (_t, got) = run(TrackingMode::Honest, &now, T0, &[sene()], 5, &[&still]);
         let times: Vec<u64> = got.iter().map(|p| p.t_ms).collect();
         let t0 = clock_ms(T0);
-        assert_eq!(times, [t0 - 1_200, t0 - 900, t0 - 600, t0 - 300]);
+        assert_eq!(
+            times,
+            [t0 - 1_500, t0 - 1_200, t0 - 900, t0 - 600, t0 - 300]
+        );
         let seen: Vec<(String, u64, Vec<u64>, Vec<(usize, u64)>)> = got
             .into_iter()
             .map(|p| (p.sene_id, p.seq, p.outcome.confirmed, p.outcome.updated))
@@ -699,8 +702,10 @@ pub(crate) mod tests {
             [
                 (id(), 0, vec![], vec![]),
                 (id(), 1, vec![], vec![]),
-                (id(), 2, vec![1], vec![(0, 1)]),
-                (id(), 3, vec![], vec![(0, 1)]),
+                (id(), 2, vec![], vec![]),
+                // The first report at least 0.7 s after the first one.
+                (id(), 3, vec![1], vec![(0, 1)]),
+                (id(), 4, vec![], vec![(0, 1)]),
             ]
         );
     }
