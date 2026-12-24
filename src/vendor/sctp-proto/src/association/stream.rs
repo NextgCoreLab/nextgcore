@@ -103,13 +103,16 @@ impl<'a> Stream<'a> {
     /// Returns EOF when the stream is reset or an error if the stream is closed
     /// otherwise.
     pub fn read_sctp(&mut self) -> Result<Option<Chunks>> {
-        if let Some(s) = self.association.streams.get_mut(&self.stream_identifier) {
-            if s.state == RecvSendState::ReadWritable || s.state == RecvSendState::Readable {
-                return Ok(s.reassembly_queue.read());
-            }
+        let read = self.association.with_stream(self.stream_identifier, |s| {
+            s.can_read().then(|| s.reassembly_queue.read())
+        });
+        let Some(Some(chunks)) = read else {
+            return Err(Error::ErrStreamClosed);
+        };
+        if chunks.is_some() {
+            self.association.update_window();
         }
-
-        Err(Error::ErrStreamClosed)
+        Ok(chunks)
     }
 
     /// write_sctp writes len(p) bytes from p to the DTLS connection
@@ -373,25 +376,28 @@ impl StreamState {
         }
     }
 
-    pub(crate) fn handle_data(&mut self, pd: &ChunkPayloadData) {
-        self.reassembly_queue.push(pd.clone());
+    /// Whether the application can read from this stream. nextgcore patch.
+    pub(crate) fn can_read(&self) -> bool {
+        matches!(
+            self.state,
+            RecvSendState::ReadWritable | RecvSendState::Readable
+        )
+    }
+
+    pub(crate) fn handle_data(&mut self, pd: ChunkPayloadData) {
+        // nextgcore patch: nobody would read it.
+        if self.can_read() {
+            self.reassembly_queue.push(pd);
+        }
     }
 
     pub(crate) fn handle_forward_tsn_for_ordered(&mut self, ssn: u16) {
-        if self.unordered {
-            return; // unordered chunks are handled by handleForwardUnordered method
-        }
-
         // Remove all chunks older than or equal to the new TSN from
         // the reassembly_queue.
         self.reassembly_queue.forward_tsn_for_ordered(ssn);
     }
 
     pub(crate) fn handle_forward_tsn_for_unordered(&mut self, new_cumulative_tsn: u32) {
-        if !self.unordered {
-            return; // ordered chunks are handled by handleForwardTSNOrdered method
-        }
-
         // Remove all chunks older than or equal to the new TSN from
         // the reassembly_queue.
         self.reassembly_queue
@@ -487,6 +493,7 @@ impl StreamState {
         from_amount > buffered_amount_low && new_amount <= buffered_amount_low
     }
 
+    #[cfg(test)]
     pub(crate) fn get_num_bytes_in_reassembly_queue(&self) -> usize {
         // No lock is required as it reads the size with atomic load function.
         self.reassembly_queue.get_num_bytes()

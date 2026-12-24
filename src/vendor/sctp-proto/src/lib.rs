@@ -46,6 +46,8 @@ pub use crate::endpoint::{AssociationHandle, ConnectError, DatagramEvent, Endpoi
 mod error;
 #[cfg(test)]
 mod malformed_test;
+#[cfg(test)]
+mod receive_limit_test;
 pub use crate::error::Error;
 
 mod packet;

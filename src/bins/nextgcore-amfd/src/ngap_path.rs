@@ -195,12 +195,12 @@ impl NgapTransport {
         }
     }
 
-    /// Handshakes the association limit has refused (#2674); the kernel backend has none.
-    fn refused_handshakes(&self) -> u64 {
+    /// What the limits of the SCTP server have turned away; the kernel backend has none.
+    fn refusals(&self) -> nextgcore_sctp::Refusals {
         match self {
-            Self::Userspace(s) => s.refused_handshakes(),
+            Self::Userspace(s) => s.refusals(),
             #[cfg(feature = "kernel-sctp")]
-            Self::Kernel(_) => 0,
+            Self::Kernel(_) => Default::default(),
         }
     }
 
@@ -210,6 +210,19 @@ impl NgapTransport {
             Self::Userspace(s) => s.outbound_streams(association_id),
             #[cfg(feature = "kernel-sctp")]
             Self::Kernel(s) => s.outbound_streams(association_id),
+        }
+    }
+
+    /// End `association_id` with an SCTP SHUTDOWN; its end is reported when it is complete.
+    async fn shutdown_association(&mut self, association_id: u64) {
+        match self {
+            Self::Userspace(s) => s.shutdown_association(association_id).await,
+            #[cfg(feature = "kernel-sctp")]
+            Self::Kernel(s) => {
+                if let Err(e) = s.close_association(association_id) {
+                    log::warn!("NG association {association_id} not shut down: {e}");
+                }
+            }
         }
     }
 
@@ -261,6 +274,63 @@ impl Default for NgapSctpConfig {
             failure_detection: FailureDetection::default(),
             max_associations: nextgcore_sctp::DEFAULT_MAX_ASSOCIATIONS,
         }
+    }
+}
+
+/// How long an association may exist without a successful NG Setup (#3141). TS 38.413 names
+/// no time.
+pub const DEFAULT_NG_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The Time to Wait of every NG SETUP FAILURE: the time limit must leave room for another try
+/// after it (TS 38.413 §8.7.1.3).
+pub const NG_SETUP_TIME_TO_WAIT: Duration = Duration::from_secs(1);
+
+/// How long a peer has to complete the SHUTDOWN of an association without NG Setup.
+const NG_SETUP_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
+/// How often the associations are checked for a missing NG Setup.
+const NG_SETUP_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How many refused gNBs, and how many additional associations, one check names in the log.
+const NG_SETUP_ENDS_LOGGED: usize = 10;
+
+/// How far NG Setup came on an association without a successful one (#3141).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum NgSetupTried {
+    /// Neither of the two below.
+    #[default]
+    Nothing,
+    /// NG SETUP FAILURE was the answer; the (group, value) of the last one.
+    Refused(u8, i64),
+    /// A RAN CONFIGURATION UPDATE came instead: an additional association of a gNB
+    /// (TS 38.413 §8.7.2.2), which this AMF does not bind to the gNB (#2689).
+    Additional(Option<crate::ngap_types::GlobalRanNodeId>),
+}
+
+/// The RAN node of an additional association, for the operator.
+fn ran_node_text(id: Option<&crate::ngap_types::GlobalRanNodeId>) -> String {
+    use crate::ngap_types::GlobalRanNodeId as Id;
+    match id {
+        Some(Id::GlobalGnbId { gnb_id, .. }) => format!("gNB {gnb_id}"),
+        Some(Id::GlobalNgEnbId { ng_enb_id, .. }) => format!("ng-eNB {ng_enb_id:?}"),
+        None => "a RAN node that did not name itself".to_string(),
+    }
+}
+
+/// The cause of an NG SETUP FAILURE in words, for the operator.
+fn ng_setup_failure_text(group: u8, value: i64) -> String {
+    use ngap_handler::{cause_group, misc_cause, protocol_cause};
+    match (group, value) {
+        (cause_group::MISC, misc_cause::UNKNOWN_PLMN_OR_SNPN) => {
+            "Unknown PLMN or SNPN: the AMF serves none of the gNB's TAIs".to_string()
+        }
+        (cause_group::PROTOCOL, protocol_cause::SEMANTIC_ERROR) => {
+            "Semantic Error: the request is incomplete or not decodable".to_string()
+        }
+        (cause_group::PROTOCOL, protocol_cause::ABSTRACT_SYNTAX_ERROR_REJECT) => {
+            "Abstract Syntax Error (Reject): an IE is missing or not known".to_string()
+        }
+        _ => format!("cause group {group}, value {value}"),
     }
 }
 
@@ -736,6 +806,12 @@ pub struct GnbSession {
     pub gnb: AmfGnb,
     /// SCTP info
     pub sctp_info: NextgcoreSctpInfo,
+    /// When the association began. NG Setup must succeed within a time from then (#3141).
+    started: Instant,
+    /// When its SHUTDOWN was sent because NG Setup did not.
+    shutdown_since: Option<Instant>,
+    /// What the peer has done about NG Setup, while it has not succeeded.
+    setup_tried: NgSetupTried,
 }
 
 impl GnbSession {
@@ -747,6 +823,9 @@ impl GnbSession {
             fsm: NgapFsm::new(id),
             gnb: AmfGnb::new(id, &addr.to_string()),
             sctp_info: NextgcoreSctpInfo::default(),
+            started: Instant::now(),
+            shutdown_since: None,
+            setup_tried: NgSetupTried::Nothing,
         }
     }
 }
@@ -2329,6 +2408,10 @@ pub struct NgapServer {
     up_active: std::collections::HashSet<(u64, u8)>,
     /// When `sweep_orphaned_session_state` last ran (#756).
     last_session_sweep: std::time::Instant,
+    /// `amf.ngap.setup_timeout_ms` (#3141).
+    ng_setup_timeout: Duration,
+    /// When `end_associations_without_ng_setup` last looked.
+    last_ng_setup_check: Option<Instant>,
     /// #686: the UE context storage, when armed ([`ue_context_store`]).
     ue_context_store: Option<ue_context_store::UeContextStore>,
     /// #686 PR 2: the Initial UE Messages held for each 5G-S-TMSI whose stored context is
@@ -2980,6 +3063,8 @@ impl NgapServer {
             ngap_overload_declared: false,
             up_active: std::collections::HashSet::new(),
             last_session_sweep: std::time::Instant::now(),
+            ng_setup_timeout: DEFAULT_NG_SETUP_TIMEOUT,
+            last_ng_setup_check: None,
             ue_context_store: None,
             pending_takeovers: HashMap::new(),
             #[cfg(test)]
@@ -3050,6 +3135,8 @@ impl NgapServer {
     /// so a unit test that drives this takes `context::REACHABILITY_SWEEP_TEST_LOCK`
     /// (#1974).
     async fn process_local_timers(&mut self) -> Result<()> {
+        self.end_associations_without_ng_setup().await?;
+
         // Check GMM procedure timers (T3550/T3555/T3560/T3570/T3522 retransmission)
         self.process_nas_timers().await?;
 
@@ -3200,7 +3287,7 @@ impl NgapServer {
             .recv_or_wake(timeout, self.sbi_offload.report_arrived())
             .await
             .map_err(|e| anyhow::anyhow!("SCTP receive error: {e}"))?;
-        crate::metrics::set_refused_handshakes(self.transport.refused_handshakes());
+        crate::metrics::set_sctp_refusals(self.transport.refusals());
         if outcome == nextgcore_sctp::RecvOutcome::Data {
             // Data was received, process any new events
             while let Ok(event) = self.server_event_rx.try_recv() {
@@ -3286,6 +3373,7 @@ impl NgapServer {
 
         let mut session = GnbSession::new(gnb_id, association_id, remote_addr);
         session.fsm.init();
+        session.started = self.now();
 
         self.sessions.write().await.insert(association_id, session);
         self.assoc_to_addr
@@ -3293,6 +3381,111 @@ impl NgapServer {
             .await
             .insert(association_id, remote_addr);
 
+        Ok(())
+    }
+
+    async fn note_ng_setup_failure(&self, association_id: u64, group: u8, value: i64) {
+        if let Some(session) = self.sessions.write().await.get_mut(&association_id) {
+            session.setup_tried = NgSetupTried::Refused(group, value);
+        }
+    }
+
+    /// Count and log the associations that end without NG Setup, by what their peers did.
+    fn report_ng_setup_ends(&self, ends: &[(u64, SocketAddr, NgSetupTried)]) {
+        let (mut silent, mut refused, mut additional) = (Vec::new(), Vec::new(), Vec::new());
+        for (association_id, addr, tried) in ends {
+            match tried {
+                NgSetupTried::Nothing => silent.push((association_id, addr)),
+                NgSetupTried::Refused(group, value) => refused.push(format!(
+                    "gNB {addr} (association {association_id}) disconnected: every NG Setup \
+                     within {:?} was refused, the last one with {}. Check its configuration and \
+                     the AMF's",
+                    self.ng_setup_timeout,
+                    ng_setup_failure_text(*group, *value)
+                )),
+                NgSetupTried::Additional(node) => additional.push(format!(
+                    "additional association of {}, not supported: association {association_id} \
+                     from {addr} disconnected",
+                    ran_node_text(node.as_ref())
+                )),
+            }
+        }
+        crate::metrics::count_ng_setup_timeouts(
+            silent.len() as u64,
+            refused.len() as u64,
+            additional.len() as u64,
+        );
+        for (lines, what) in [
+            (&refused, "gNB(s) whose NG Setup was refused"),
+            (&additional, "additional association(s), not supported,"),
+        ] {
+            for line in lines.iter().take(NG_SETUP_ENDS_LOGGED) {
+                log::warn!("{line}");
+            }
+            if lines.len() > NG_SETUP_ENDS_LOGGED {
+                let more = lines.len() - NG_SETUP_ENDS_LOGGED;
+                log::warn!("{more} more {what} disconnected");
+            }
+        }
+        if let Some((association_id, addr)) = silent.first() {
+            log::warn!(
+                "{} association(s) without an NG SETUP REQUEST within {:?} disconnected, one of \
+                 them {association_id} from {addr}",
+                silent.len(),
+                self.ng_setup_timeout
+            );
+        }
+    }
+
+    /// End every association whose NG Setup has not succeeded in time (#3141): NG Setup is
+    /// the first procedure on an association (TS 38.413 §8.7.1.1), and one without it holds a
+    /// place that a gNB needs. A failed NG Setup does not extend the time. The end goes the
+    /// way of a lost association, also when the peer does not complete the SHUTDOWN.
+    async fn end_associations_without_ng_setup(&mut self) -> Result<()> {
+        let now = self.now();
+        if self
+            .last_ng_setup_check
+            .is_some_and(|t| now.saturating_duration_since(t) < NG_SETUP_CHECK_INTERVAL)
+        {
+            return Ok(());
+        }
+        self.last_ng_setup_check = Some(now);
+
+        let (mut late, mut stuck) = (Vec::new(), Vec::new());
+        for session in self.sessions.write().await.values_mut() {
+            let passed = |since: Instant| now.saturating_duration_since(since);
+            match session.shutdown_since {
+                Some(since) if passed(since) >= NG_SETUP_SHUTDOWN_WAIT => {
+                    stuck.push(session.association_id);
+                }
+                Some(_) => {}
+                None if !session.gnb.state.ng_setup_success
+                    && passed(session.started) >= self.ng_setup_timeout =>
+                {
+                    session.shutdown_since = Some(now);
+                    late.push((
+                        session.association_id,
+                        session.addr,
+                        session.setup_tried.clone(),
+                    ));
+                }
+                None => {}
+            }
+        }
+        self.report_ng_setup_ends(&late);
+        for (association_id, ..) in late {
+            self.transport.shutdown_association(association_id).await;
+        }
+        for association_id in stuck {
+            if let Err(e) = self.transport.close_association(association_id) {
+                log::warn!("NG association {association_id} not closed: {e}");
+            }
+            self.handle_server_event(ServerEvent::AssociationClosed {
+                association_id,
+                reason: "no NG Setup, and the SHUTDOWN was not answered".to_string(),
+            })
+            .await?;
+        }
         Ok(())
     }
 
@@ -3983,6 +4176,12 @@ impl NgapServer {
                     Some(time_to_wait::V1S),
                     &diagnostics,
                 );
+                self.note_ng_setup_failure(
+                    association_id,
+                    ngap_handler::cause_group::PROTOCOL,
+                    ngap_handler::protocol_cause::ABSTRACT_SYNTAX_ERROR_REJECT,
+                )
+                .await;
                 if !failure.is_empty() {
                     self.send_to_association(association_id, &failure).await?;
                 }
@@ -4000,6 +4199,12 @@ impl NgapServer {
                     4, // Protocol / SemanticError
                     Some(time_to_wait::V1S),
                 );
+                self.note_ng_setup_failure(
+                    association_id,
+                    ngap_handler::cause_group::PROTOCOL,
+                    ngap_handler::protocol_cause::SEMANTIC_ERROR,
+                )
+                .await;
                 if !failure.is_empty() {
                     self.send_to_association(association_id, &failure).await?;
                 }
@@ -4063,6 +4268,7 @@ impl NgapServer {
                         }
                     }
                     NgapHandlerResult::Failure(cause) => {
+                        session.setup_tried = NgSetupTried::Refused(cause.group, cause.cause);
                         log::warn!(
                             "NG Setup failed for association {}: cause group={}, cause={}",
                             association_id,
@@ -4544,6 +4750,12 @@ impl NgapServer {
         {
             let mut sessions = self.sessions.write().await;
             if let Some(session) = sessions.get_mut(&association_id) {
+                // A refused NG Setup says more about why the association ends (#3141).
+                if !session.gnb.state.ng_setup_success
+                    && !matches!(session.setup_tried, NgSetupTried::Refused(..))
+                {
+                    session.setup_tried = NgSetupTried::Additional(upd.global_ran_node_id);
+                }
                 match upd.supported_ta_list {
                     Some(converted) => {
                         log::info!(
@@ -26694,6 +26906,7 @@ pub async fn amf_ngap_open(
     bind_addr: Option<SocketAddr>,
     backend: SctpBackend,
     sctp: NgapSctpConfig,
+    ng_setup_timeout: Duration,
     event_tx: mpsc::Sender<AmfEvent>,
 ) -> Result<()> {
     let addr = bind_addr.unwrap_or_else(|| {
@@ -26707,6 +26920,7 @@ pub async fn amf_ngap_open(
     // association, so a returning UE finds its context.
     {
         let mut server = handle.inner.lock().await;
+        server.ng_setup_timeout = ng_setup_timeout;
         ue_context_store::open_from_env(&mut server).await;
     }
     let local_addr = handle.local_addr().await;
@@ -27012,6 +27226,7 @@ mod tests {
     mod integrity_failure_tests;
     /// #1334: the `/metrics` counters follow the NGAP and NAS on the wire.
     mod metrics_tests;
+    mod ng_setup_timeout_tests;
     /// #2340: security-protected uplink NAS for a UE with no NAS security context.
     mod no_security_context_tests;
     mod off_task_smf_tests;

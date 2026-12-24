@@ -98,15 +98,12 @@ impl TimerTable {
         self.data[timer as usize] = Some(time);
     }
 
-    /// Restarts the timer if the current instant is none or elapsed.
-    pub fn restart_if_stale(&mut self, timer: Timer, now: Instant, interval: u64) {
-        if let Some(current) = self.data[timer as usize] {
-            if current >= now {
-                return;
-            }
+    /// Starts the timer if it is not running. nextgcore patch: one that is due stays due until
+    /// `is_expired` has seen it, also when a packet is handled before that.
+    pub fn start_if_stopped(&mut self, timer: Timer, now: Instant, interval: u64) {
+        if self.data[timer as usize].is_none() {
+            self.start(timer, now, interval);
         }
-
-        self.start(timer, now, interval);
     }
 
     pub fn stop(&mut self, timer: Timer) {
