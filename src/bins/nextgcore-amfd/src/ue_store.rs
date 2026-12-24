@@ -281,8 +281,9 @@ impl<T: Clone + UeIdentity> UeStore<T> {
         ids
     }
 
-    /// Every (id, record) pair, cloned. For the sweeps that need to filter on
-    /// record state before deciding which UEs to visit.
+    /// Every (id, record) pair, cloned. A record holds a UE's keys and subscription data, so
+    /// this is for the few that need all of every record; [`UeStore::ids_matching`],
+    /// [`UeStore::find_matching`] and [`UeStore::read_matching`] clone no other.
     ///
     /// Sorted by id for the same determinism reason as [`UeStore::snapshot_ids`].
     pub fn snapshot(&self) -> Vec<(u64, T)> {
@@ -308,6 +309,30 @@ impl<T: Clone + UeIdentity> UeStore<T> {
             .collect();
         ids.sort_unstable();
         ids
+    }
+
+    /// The first record by id that satisfies `pred`, the only one cloned. `pred` runs as in
+    /// [`UeStore::count_matching`].
+    pub fn find_matching(&self, pred: impl Fn(&T) -> bool) -> Option<(u64, T)> {
+        self.read()
+            .ues
+            .iter()
+            .filter(|(_, ue)| pred(ue))
+            .min_by_key(|(id, _)| **id)
+            .map(|(id, ue)| (*id, ue.clone()))
+    }
+
+    /// What `read` takes from the records for which it returns something, sorted by id; no
+    /// record is cloned. `read` runs as the predicate of [`UeStore::count_matching`] does.
+    pub fn read_matching<R>(&self, read: impl Fn(&T) -> Option<R>) -> Vec<(u64, R)> {
+        let mut all: Vec<(u64, R)> = self
+            .read()
+            .ues
+            .iter()
+            .filter_map(|(id, ue)| read(ue).map(|r| (*id, r)))
+            .collect();
+        all.sort_unstable_by_key(|(id, _)| *id);
+        all
     }
 
     /// How many records satisfy `pred` (#1334: the UE census `/metrics` reports).
@@ -676,6 +701,24 @@ mod tests {
                 .map(|(id, _)| id)
                 .collect::<Vec<_>>(),
             vec![1, 3, 5, 9]
+        );
+    }
+
+    /// Of several records that match, the one with the lowest id; and what `read_matching`
+    /// takes comes in the order of the ids.
+    #[test]
+    fn the_scans_answer_in_the_order_of_the_ids() {
+        let store = UeStore::new();
+        for id in [5_u64, 1, 9, 3] {
+            store.insert(id, ue(id, None));
+        }
+        let over_two = |u: &TestUe| u.ran_ue_ngap_id > 2;
+        assert_eq!(store.find_matching(over_two).map(|(id, _)| id), Some(3));
+        assert!(store.find_matching(|u| u.ran_ue_ngap_id > 9).is_none());
+        assert_eq!(store.ids_matching(over_two), vec![3, 5, 9]);
+        assert_eq!(
+            store.read_matching(|u| over_two(u).then_some(u.ran_ue_ngap_id * 2)),
+            vec![(3, 6), (5, 10), (9, 18)]
         );
     }
 

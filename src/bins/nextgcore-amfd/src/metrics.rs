@@ -250,6 +250,18 @@ pub fn global() -> &'static AmfMetrics {
     GLOBAL.get_or_init(AmfMetrics::new)
 }
 
+#[cfg(test)]
+thread_local! {
+    static ADDED: std::cell::RefCell<HashMap<GlobalMetric, u64>> = Default::default();
+}
+
+/// What this thread has added to `metric`: the counters are process-wide, and other tests
+/// add to them at the same time.
+#[cfg(test)]
+pub(crate) fn added_on_this_thread(metric: GlobalMetric) -> u64 {
+    ADDED.with_borrow(|added| added.get(&metric).copied().unwrap_or(0))
+}
+
 impl AmfMetrics {
     /// Create a new metrics manager
     pub fn new() -> Self {
@@ -291,14 +303,14 @@ impl AmfMetrics {
 
     /// Increment a global counter
     pub fn inc(&self, metric: GlobalMetric) {
-        if let Some(counter) = self.global_counters.get(&metric) {
-            counter.fetch_add(1, Ordering::Relaxed);
-        }
+        self.add(metric, 1);
     }
 
     /// Add to a global counter
     pub fn add(&self, metric: GlobalMetric, value: u64) {
         if let Some(counter) = self.global_counters.get(&metric) {
+            #[cfg(test)]
+            ADDED.with_borrow_mut(|added| *added.entry(metric).or_insert(0) += value);
             counter.fetch_add(value, Ordering::Relaxed);
         }
     }

@@ -9,19 +9,19 @@ use super::unconfirmed_identity_tests::{as_itself, dead_port, naming, Rig};
 use super::*;
 
 /// The association of the UEs here; its loss ends no other test's.
-const ASSOC: u64 = 28_001;
+pub(super) const ASSOC: u64 = 28_001;
 
 /// Every way an NG connection ends.
-const ENDS: [&str; 4] = ["complete", "no complete", "ng reset", "association loss"];
+pub(super) const ENDS: [&str; 4] = ["complete", "no complete", "ng reset", "association loss"];
 
 /// A rig whose server has an empty UE store.
-async fn rig() -> Rig {
+pub(super) async fn rig() -> Rig {
     let mut rig = Rig::new().await;
     rig.server.ue_auth_state = Arc::new(crate::ue_store::UeStore::new());
     rig
 }
 
-async fn uplink(server: &mut NgapServer, id: u64, ran: u32, nas: &[u8]) {
+pub(super) async fn uplink(server: &mut NgapServer, id: u64, ran: u32, nas: &[u8]) {
     server
         .handle_uplink_nas_transport(
             ASSOC,
@@ -32,7 +32,7 @@ async fn uplink(server: &mut NgapServer, id: u64, ran: u32, nas: &[u8]) {
 }
 
 /// End the NG connection of UE (`id`, `ran`) on [`ASSOC`].
-async fn end(server: &mut NgapServer, how: &str, id: u64, ran: u32) {
+pub(super) async fn end(server: &mut NgapServer, how: &str, id: u64, ran: u32) {
     match how {
         "complete" => server
             .handle_ue_context_release_complete(ASSOC, &release_complete_pdu(id, Some(ran)))
@@ -216,11 +216,11 @@ async fn a_pending_transfer_is_handed_back() {
     sink.stop().await.expect("sink stop");
 }
 
-const SUPI: &str = "imsi-999700000000095";
+pub(super) const SUPI: &str = "imsi-999700000000095";
 
 /// A UDM, PCF and SMF in one for `rig`, as `registering_udm_and_pcf_refusing`, and what it
 /// is asked.
-async fn peers(
+pub(super) async fn peers(
     rig: &mut Rig,
     refuse: &'static str,
 ) -> (
@@ -237,7 +237,7 @@ async fn peers(
 }
 
 /// What the peers were asked to end, sorted, once `n` such requests arrived.
-async fn ended(seen: &Arc<std::sync::Mutex<Vec<String>>>, n: usize) -> Vec<String> {
+pub(super) async fn ended(seen: &Arc<std::sync::Mutex<Vec<String>>>, n: usize) -> Vec<String> {
     let get = || {
         let mut v: Vec<String> = seen
             .lock()
@@ -262,13 +262,15 @@ async fn ended(seen: &Arc<std::sync::Mutex<Vec<String>>>, n: usize) -> Vec<Strin
     get()
 }
 
-const UNSUBSCRIBE: &str = "DELETE /nudm-sdm/v2/imsi-999700000000095/sdm-subscriptions/sub-new";
-const PURGE: &str = "PATCH /nudm-uecm/v1/imsi-999700000000095/registrations/amf-3gpp-access";
-const END_AM_POLICY: &str = "DELETE /npcf-am-policy-control/v1/policies/am-new";
-const END_UE_POLICY: &str = "DELETE /npcf-ue-policy-control/v1/policies/ue-new";
+pub(super) const UNSUBSCRIBE: &str =
+    "DELETE /nudm-sdm/v2/imsi-999700000000095/sdm-subscriptions/sub-new";
+pub(super) const PURGE: &str =
+    "PATCH /nudm-uecm/v1/imsi-999700000000095/registrations/amf-3gpp-access";
+pub(super) const END_AM_POLICY: &str = "DELETE /npcf-am-policy-control/v1/policies/am-new";
+pub(super) const END_UE_POLICY: &str = "DELETE /npcf-ue-policy-control/v1/policies/ue-new";
 
 /// A UE whose registration went as far as the REGISTRATION ACCEPT, which could not be sent.
-fn registered_at_peers(id: u64, ran: u32) -> UeNasContext {
+pub(super) fn registered_at_peers(id: u64, ran: u32) -> UeNasContext {
     let mut s = UeNasContext::new(id, ran, ASSOC, false);
     s.amf_ue.supi = Some(SUPI.to_string());
     s.amf_ue.access_type = ACCESS_TYPE_3GPP;
@@ -306,6 +308,7 @@ async fn a_registration_refused_midway_is_undone_at_the_peers() {
             .complete_registration(ASSOC, id, ran)
             .await
             .expect("rejected");
+        rig.server.settle_steps().await;
         assert_eq!(rig.server.ue_auth_state.len(), 0, "{refuse}");
         assert_eq!(ended(&seen, expected.len()).await, expected, "{refuse}");
         nf.stop().await.expect("stop");
@@ -378,6 +381,7 @@ async fn a_slow_purge_holds_up_its_own_subscriber_only() {
         s.amf_ue.supi = Some(supi(n));
         rig.server.ue_auth_state.insert(id, s);
         let _ = rig.server.complete_registration(OTHER_GNB, id, ran).await;
+        rig.server.settle_steps().await;
     }
     assert!(
         lost.elapsed() < Duration::from_millis(1_500),
@@ -440,6 +444,7 @@ async fn a_returning_subscriber_does_not_wait_for_the_whole_queue() {
         .complete_registration(ASSOC, id, 1)
         .await
         .expect("held");
+    rig.server.settle_steps().await;
     let uecm = format!("/nudm-uecm/v1/{}/registrations/amf-3gpp-access", supi(199));
     let position = |line: String| {
         let seen = seen.lock().expect("seen");
@@ -719,6 +724,7 @@ async fn a_refused_request_of_a_registered_ue_leaves_it_registered() {
         .handle_registration_request_nas(ASSOC, id, ran, &nas, true)
         .await
         .expect("handled");
+    rig.server.settle_steps().await;
     assert_rejected(&rig.sent(), cause, false, what);
     assert!(rig.server.ue_auth_state.get(id).expect("kept").registered);
 
@@ -732,6 +738,7 @@ async fn a_refused_request_of_a_registered_ue_leaves_it_registered() {
         .handle_registration_request_nas(ASSOC, id, ran, &nas, false)
         .await
         .expect("handled");
+    rig.server.settle_steps().await;
     assert_rejected(&rig.sent(), cause, false, what);
     let s = rig.server.ue_auth_state.get(id).expect("kept");
     assert!(s.registered && s.retx.is_some() && s.reauth_rollback.is_some());
@@ -763,6 +770,7 @@ async fn a_refused_request_does_not_cut_an_emergency_registration_short() {
             .handle_registration_request_nas(ASSOC, id, ran, &nas, false)
             .await
             .expect("handled");
+        rig.server.settle_steps().await;
         assert_rejected(&rig.sent(), cause, !running, what);
         assert_eq!(rig.server.ue_auth_state.len(), left, "running={running}");
     }
@@ -993,4 +1001,54 @@ fn the_limit_is_read_from_the_environment() {
 fn the_default_limit_is_worth_the_memory_it_says() {
     let size = std::mem::size_of::<UeNasContext>();
     assert!(size <= 3 * 1024, "a record grew to {size} octets");
+}
+
+/// `amf_ng_reset_ue_idled` counts each UE that an NG RESET moves to CM-IDLE once, also one
+/// that the message names twice. A UE that is CM-IDLE already, one that is not registered
+/// and one of another gNB are not counted (TS 38.413 §8.7.4.2.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ng_reset_counts_each_ue_it_idles_once() {
+    use crate::ngap_types::{ResetType, UeAssociatedLogicalNgConnectionItem};
+    let mut rig = rig().await;
+    let other = ASSOC + 1;
+    for assoc in [ASSOC, other] {
+        seed_gnb_session(&rig.server, assoc).await;
+    }
+    let item = |ue: u64| UeAssociatedLogicalNgConnectionItem {
+        amf_ue_ngap_id: Some(ue),
+        ran_ue_ngap_id: Some(ue as u32),
+    };
+    let all = (1..=6).map(item).collect();
+    for (what, reset, idled) in [
+        ("whole interface", ResetType::NgInterface, vec![1, 2, 3]),
+        (
+            "part of it",
+            ResetType::PartOfNgInterface([2, 2, 4, 5, 6].map(item).to_vec()),
+            vec![2],
+        ),
+        (
+            "all by name",
+            ResetType::PartOfNgInterface(all),
+            vec![1, 2, 3],
+        ),
+    ] {
+        rig.server.ue_auth_state.clear();
+        // 4 is CM-IDLE, 5 is not registered, 6 is another gNB's.
+        for ue in 1..=6 {
+            let assoc = if ue == 6 { other } else { ASSOC };
+            let mut state = UeNasContext::new(ue, ue as u32, assoc, false);
+            state.registered = ue != 5;
+            state.cm_idle = ue == 4;
+            rig.server.ue_auth_state.insert(ue, state);
+        }
+        let before = ng_reset_idled();
+        rig.server
+            .handle_ng_reset(ASSOC, &ng_reset_pdu(reset))
+            .await
+            .expect("handled");
+        assert_eq!(ng_reset_idled() - before, idled.len() as u64, "{what}");
+        let store = &rig.server.ue_auth_state;
+        let idle = store.ids_matching(|ue| ue.cm_idle && ue.ran_ue_ngap_id != 4);
+        assert_eq!(idle, idled, "{what}");
+    }
 }

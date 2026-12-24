@@ -6067,6 +6067,7 @@ async fn unverified_session_ies_are_not_recorded() {
     let _ = server
         .handle_registration_request_nas(ASSOC, ue, ran, &rr, false)
         .await;
+    server.settle_steps().await;
     assert_eq!(
         server
             .ue_auth_state
@@ -7001,6 +7002,7 @@ async fn an_unauthenticated_emergency_registration_gets_its_accept_2033() {
     server.emergency.handle_emergency_registration(ue, false);
 
     let _ = server.complete_registration(ASSOC, ue, ran).await;
+    server.settle_steps().await;
 
     let ics: Vec<SentIcs> = take_sent_ngap(&mut server)
         .iter()

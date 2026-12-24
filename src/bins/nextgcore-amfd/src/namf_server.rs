@@ -952,7 +952,8 @@ fn handle_dereg_notify_callback(
         .uecm_dereg_token
         .as_deref()
         .zip(token)
-        .is_some_and(|(held, got)| nextgcore_sbi::callback_auth::token_eq(held, got));
+        .is_some_and(|(held, got)| nextgcore_sbi::callback_auth::token_eq(held, got))
+        && !ue.uecm_registration_running;
     if !current {
         // The UE's CURRENT token is never logged: with it, anyone who reads the
         // log and reaches the SBI could forge a notification that acts.

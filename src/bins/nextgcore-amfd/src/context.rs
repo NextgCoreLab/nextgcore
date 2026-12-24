@@ -2237,13 +2237,7 @@ impl AmfContext {
             return None;
         }
 
-        for (_, record) in self.ue_store.snapshot() {
-            // #2370 review R2 B1: a provisional copy is not the UE (yet).
-            if record.is_provisional() {
-                continue;
-            }
-            let ue = record.amf_ue();
-
+        let holds = |ue: &AmfUe| {
             // 1. The native 5G-GUTI, mapped forward into the EPS space.
             if ue.current_guti.tmsi != 0 {
                 let mapped = five_g_guti_to_eps_guti(&nextgcore_nas::fiveg::types::FiveGGuti {
@@ -2254,16 +2248,17 @@ impl AmfContext {
                     tmsi: ue.current_guti.tmsi,
                 });
                 if &mapped == guti {
-                    return Some(ue.clone());
+                    return true;
                 }
             }
 
             // 2. A 4G-GUTI this UE arrived with, recorded by #116.
-            if ue.mapped_eps_guti.as_ref() == Some(guti) {
-                return Some(ue.clone());
-            }
-        }
-        None
+            ue.mapped_eps_guti.as_ref() == Some(guti)
+        };
+        // #2370 review R2 B1: a provisional copy is not the UE (yet).
+        self.ue_store
+            .find_matching(|record| !record.is_provisional() && holds(record.amf_ue()))
+            .map(|(_, record)| record.amf_ue)
     }
 
     /// Find an AMF UE by a 5G-GUTI this AMF issued but the UE has not yet
@@ -2291,11 +2286,8 @@ impl AmfContext {
             return None;
         }
         self.ue_store
-            .snapshot()
-            .into_iter()
-            .map(|(_, ue)| ue)
-            .find(|ue| !ue.is_provisional() && ue.amf_ue().next_guti == *guti)
-            .map(|ue| ue.amf_ue().clone())
+            .find_matching(|ue| !ue.is_provisional() && ue.amf_ue().next_guti == *guti)
+            .map(|(_, ue)| ue.amf_ue)
     }
 
     /// Set SUCI for an AMF UE
@@ -3714,11 +3706,9 @@ impl AmfContext {
     pub fn amf_ue_find_by_gpsi(&self, gpsi: &str) -> Option<AmfUe> {
         if let Some((_, ue)) = self
             .ue_store
-            .snapshot()
-            .into_iter()
-            .find(|(_, ue)| !ue.is_provisional() && ue.amf_ue().gpsi.as_deref() == Some(gpsi))
+            .find_matching(|ue| !ue.is_provisional() && ue.amf_ue().gpsi.as_deref() == Some(gpsi))
         {
-            return Some(ue.amf_ue().clone());
+            return Some(ue.amf_ue);
         }
         let amf_ue_list = self.amf_ue_list.read().ok()?;
         amf_ue_list
@@ -3732,11 +3722,9 @@ impl AmfContext {
         // #1641 review (m5): the live store first, as for the GPSI.
         if let Some((_, ue)) = self
             .ue_store
-            .snapshot()
-            .into_iter()
-            .find(|(_, ue)| !ue.is_provisional() && ue.amf_ue().pei.as_deref() == Some(pei))
+            .find_matching(|ue| !ue.is_provisional() && ue.amf_ue().pei.as_deref() == Some(pei))
         {
-            return Some(ue.amf_ue().clone());
+            return Some(ue.amf_ue);
         }
         let amf_ue_list = self.amf_ue_list.read().ok()?;
         amf_ue_list
@@ -5023,6 +5011,10 @@ pub struct AmfUe {
     /// longer holds (one made before a restart, under a different
     /// `amfInstanceId`). Acting on it would tear down the UE's new registration.
     pub uecm_dereg_token: Option<String>,
+    /// A new Nudm_UECM registration of this UE is on its way to the UDM (#2797). Until its
+    /// answer is applied `uecm_dereg_token` acts on nothing: the UDM can be ending the
+    /// registration it belongs to because of the new one.
+    pub uecm_registration_running: bool,
     /// The GUAMI of that registration, which ends it (TS 29.503 §6.2.6.2.7).
     pub uecm_guami: Option<UecmGuami>,
     /// #1748: the token in the `callbackReference` of this UE's CURRENT Nudm_SDM
@@ -5926,6 +5918,7 @@ impl AmfUe {
         Self {
             id,
             uecm_dereg_token: None,
+            uecm_registration_running: false,
             uecm_guami: None,
             sdm_notify_token: None,
             am_data: None,
