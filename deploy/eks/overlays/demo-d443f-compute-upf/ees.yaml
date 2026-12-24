@@ -37,6 +37,15 @@ data:
         server:
           - address: 0.0.0.0
             port: 7777
+      # Which consumer may register which EAS, and where (docs-book: ees.md). The EASes'
+      # nfInstanceIds and N6 addresses are fixed, so the list is set under `dev` too.
+      eas_policy:
+        - nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000476a1
+          eas_ids: [eas-a]
+          addresses: [10.61.0.11]
+        - nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000476a2
+          eas_ids: [eas-b]
+          addresses: [10.62.0.11]
       # D443A's `static` ranking: no smf_uri, so no QOS_MON subscription.
       edge_budget:
         deadline_ms: 15

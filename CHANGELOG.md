@@ -72,6 +72,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   caller's own EEC or EAS registration covers the UE; ACR parameters are also taken from an EES in
   `ees.peer_ees`. An EEC must register with `ueId`, and with an AC profile naming the EAS if that
   EAS is to act for the UE.
+- **eesd needs `ees.eas_policy`, the list of which consumer may register which EAS** (TS 29.558
+  §5.2.2.2.2). Under the `production` SBI profile set it before upgrading: per consumer its NF
+  instance ID, its `easId`s, and the addresses its EASes may have (IP addresses, prefixes, FQDNs). A
+  registration, PUT or PATCH that the list does not cover is answered 403, and without a list that
+  is every one. Under `dev` without a list nothing changes but a start-up warning. The configs of
+  demos D443A, D443B and D443F set the list.
 - **Upgrade the AMFs of an AMF set together** (#2385 → PR #2437). An upgraded amfd sends a PDU
   session's `smContextRef` in a UE context transfer as the SM context's URI, apiRoot included, as
   TS 29.518 `PduSessionContext` defines it. An amfd from before #2385 reads that value as a bare

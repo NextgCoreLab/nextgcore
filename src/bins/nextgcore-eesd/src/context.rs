@@ -187,6 +187,8 @@ pub enum UpdateError {
     /// reason given) → 400 `MANDATORY_IE_INCORRECT`, as a POST or PUT of the
     /// same body gets.
     Incorrect(String),
+    /// The result is not what the caller may register (`ees.eas_policy`) → 403.
+    NotAuthorized,
     /// Internal lock/serialization failure → 500.
     Internal,
 }
@@ -892,11 +894,13 @@ impl EesContext {
 
     /// eesd-04: RFC 7396 merge-patch an EAS registration
     /// (`ModifyIndEASRegistration`, PATCH). Applies `patch` onto the stored
-    /// JSON, re-validates, and rejects an `easId` change.
+    /// JSON, re-validates, and rejects an `easId` change. `may_register` decides
+    /// on the resulting profile before it is stored.
     pub fn eas_modify(
         &self,
         registration_id: &str,
         patch: &serde_json::Value,
+        may_register: impl FnOnce(&EasProfile) -> bool,
     ) -> Result<EasReplaced, UpdateError> {
         let mut regs = self
             .registrations
@@ -920,6 +924,9 @@ impl EesContext {
             .eas_prof
             .validate()
             .map_err(UpdateError::Incorrect)?;
+        if !may_register(&updated.eas_prof) {
+            return Err(UpdateError::NotAuthorized);
+        }
         updated.registration_id = Some(registration_id.to_string());
         let previous = regs.insert(registration_id.to_string(), updated.clone());
         log::info!("EAS registration merge-patched: registrationId={registration_id}");
@@ -3014,13 +3021,16 @@ mod tests {
         let reg_id = stored.registration_id.unwrap();
 
         let patch = serde_json::json!({"easProf": {"type": "AR"}});
-        let updated = ctx.eas_modify(&reg_id, &patch).unwrap().current;
+        let updated = ctx.eas_modify(&reg_id, &patch, |_| true).unwrap().current;
         assert_eq!(updated.eas_prof.eas_type.as_deref(), Some("AR"));
         assert_eq!(updated.eas_prof.eas_id, "eas1.example.com"); // untouched
 
         // Patching the immutable easId is rejected.
         let bad = serde_json::json!({"easProf": {"easId": "other.example.com"}});
-        assert_eq!(ctx.eas_modify(&reg_id, &bad), Err(UpdateError::IdImmutable));
+        assert_eq!(
+            ctx.eas_modify(&reg_id, &bad, |_| true),
+            Err(UpdateError::IdImmutable)
+        );
     }
 
     fn make_eec(eec_id: &str) -> EecRegistration {

@@ -116,6 +116,7 @@ mod capabilities;
 mod compute_upf; // nextgsim#476: demo d443f-compute-upf (EDN filter by request source)
 mod context;
 mod demos; // X3 (nextgsim#472, #476): the demos this build registers, and their /metrics
+mod eas_policy; // ees.eas_policy: who may register which EAS, and where
 mod ecs_registration;
 mod ecs_role; // #107: the ECS role (EDGE-4 provisioning, EDGE-6 registration, discovery)
 #[cfg(feature = "demo-d443a-edge-budget")]
@@ -432,6 +433,14 @@ async fn main() -> Result<()> {
         relocation::PEER_EES_KEY
     );
     relocation::set_peers(peers);
+    // Who may register which EAS (TS 29.558 §5.2.2.2.2); a bad entry fails start-up.
+    let production = nextgcore_sbi::owner_binding::identity_required();
+    let eas_policies = eas_policy::EasPolicies::from_root(&config_root, production)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    for warning in eas_policies.startup_warnings() {
+        log::warn!("{warning}");
+    }
+    eas_policy::set_policies(eas_policies);
     nextgcore_demo::init_from_root(&config_root, &demos::registry())
         .map_err(|e| anyhow::anyhow!("{e} ({e:?})"))?;
     // nextgsim#471: `ees.edge_budget` is validated whenever the feature is built,
@@ -1148,6 +1157,7 @@ fn update_error_response(err: UpdateError, resource: &str) -> SbiResponse {
             Some(cause::MANDATORY_IE_MISSING),
         ),
         UpdateError::Incorrect(why) => send_bad_request(&why, Some(cause::MANDATORY_IE_INCORRECT)),
+        UpdateError::NotAuthorized => eas_not_authorized(),
         UpdateError::Internal => send_error(
             500,
             "Internal Server Error",
@@ -1233,6 +1243,10 @@ async fn handle_eas_register(request: &SbiRequest) -> SbiResponse {
         return send_bad_request(&why, Some(cause::MANDATORY_IE_INCORRECT));
     }
 
+    if !may_register_eas(owner.as_deref(), &reg.eas_prof) {
+        return eas_not_authorized();
+    }
+
     // eesd-11: negotiate suppFeat (echoed in the 201 body).
     reg.supp_feat = types::negotiate_supp_feat(reg.supp_feat.as_deref());
 
@@ -1268,6 +1282,33 @@ async fn handle_eas_register(request: &SbiRequest) -> SbiResponse {
             Some(cause::INSUFFICIENT_RESOURCES),
         ),
     }
+}
+
+/// The caller's verified identity, for a resource it was already found to own.
+fn verified_consumer(request: &SbiRequest) -> Option<String> {
+    owner_binding::verified_consumer_id(request).ok().flatten()
+}
+
+/// Whether `caller` may have `profile` registered (`ees.eas_policy`). The log says
+/// what is not covered; the answer is the same for every reason.
+fn may_register_eas(caller: Option<&str>, profile: &types::EasProfile) -> bool {
+    let refused = eas_policy::policies().check(caller, profile).err();
+    if let Some(what) = refused {
+        log::info!(
+            "EAS registration refused: {what} not covered by ees.{} for consumer {caller:?}",
+            eas_policy::EAS_POLICY_KEY
+        );
+    }
+    refused.is_none()
+}
+
+fn eas_not_authorized() -> SbiResponse {
+    send_error(
+        403,
+        "Forbidden",
+        "The consumer is not authorized to register this EAS",
+        None,
+    )
 }
 
 /// eesd-04: handle EAS Registration full-replace (`UpdateIndEASRegistration`,
@@ -1306,6 +1347,9 @@ async fn handle_eas_update(registration_id: &str, request: &SbiRequest) -> SbiRe
     }
     if let Err(why) = reg.eas_prof.validate() {
         return send_bad_request(&why, Some(cause::MANDATORY_IE_INCORRECT));
+    }
+    if !may_register_eas(verified_consumer(request).as_deref(), &reg.eas_prof) {
+        return eas_not_authorized();
     }
     reg.supp_feat = types::negotiate_supp_feat(reg.supp_feat.as_deref());
 
@@ -1354,7 +1398,10 @@ async fn handle_eas_modify(registration_id: &str, request: &SbiRequest) -> SbiRe
     };
     let ctx = ees_self();
     let result = ctx.read().map_err(|_| UpdateError::Internal).and_then(|c| {
-        let r = c.eas_modify(registration_id, &patch)?;
+        let caller = verified_consumer(request);
+        let r = c.eas_modify(registration_id, &patch, |profile| {
+            may_register_eas(caller.as_deref(), profile)
+        })?;
         notify_eas_replaced(&c, &r);
         Ok(r.current)
     });
