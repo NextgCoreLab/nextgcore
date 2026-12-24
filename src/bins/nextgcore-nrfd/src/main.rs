@@ -3757,13 +3757,7 @@ async fn handle_subscription_create_under(
     let manager = nf_manager();
     manager.add_subscription(subscription_data);
 
-    // Start a subscription validity timer
-    let timer_mgr = timer_manager();
-    timer_mgr.start_timer(
-        nextgcore_nrfd::NrfTimerId::SubscriptionValidity,
-        Duration::from_secs(validity_duration),
-        subscription_id.clone(),
-    );
+    arm_subscription_timer(&subscription_id, validity_duration);
 
     log::info!("Created subscription: {subscription_id} (validity={validity_duration}s)");
 
@@ -3812,6 +3806,24 @@ fn subscription_response_json(
     obj
 }
 
+/// Arm the validity timer of a subscription, in place of the one it has. Call it
+/// after the validity is stored, so the timer never fires before the stored end.
+fn arm_subscription_timer(subscription_id: &str, validity_secs: u64) {
+    timer_manager().replace_timer(
+        nextgcore_nrfd::NrfTimerId::SubscriptionValidity,
+        Duration::from_secs(validity_secs),
+        subscription_id.to_string(),
+    );
+}
+
+/// The validity timer of a subscription fired: remove the subscription, unless it
+/// was renewed or removed in the meantime.
+fn on_subscription_timer(subscription_id: &str) {
+    if nf_manager().remove_subscription_if_expired(subscription_id, std::time::Instant::now()) {
+        log::info!("Subscription {subscription_id} validity expired, removed");
+    }
+}
+
 /// Re-arm supervision timers for records restored from the state file.
 ///
 /// Restored NFs get a no-heartbeat timer so a stale registration is eventually
@@ -3827,7 +3839,6 @@ fn subscription_response_json(
 /// missed heartbeat still suspends it.
 fn rearm_restored_timers() {
     let manager = nf_manager();
-    let timer_mgr = timer_manager();
 
     let mut nf_count = 0usize;
     for profile in manager.list() {
@@ -3844,11 +3855,7 @@ fn rearm_restored_timers() {
                 // Stored too, so what the NRF holds matches what it enforces.
                 manager.set_subscription_validity(&id, validity);
             }
-            timer_mgr.start_timer(
-                nextgcore_nrfd::NrfTimerId::SubscriptionValidity,
-                Duration::from_secs(validity),
-                id.clone(),
-            );
+            arm_subscription_timer(&id, validity);
             sub_count += 1;
         }
     }
@@ -3904,6 +3911,10 @@ async fn handle_subscription_delete(subscription_id: &str, request: &SbiRequest)
         }
     }
     if manager.remove_subscription(subscription_id) {
+        timer_manager().cancel_timers(
+            nextgcore_nrfd::NrfTimerId::SubscriptionValidity,
+            subscription_id,
+        );
         log::info!("Subscription {subscription_id} removed");
         SbiResponse::with_status(204) // No Content
     } else {
@@ -3991,23 +4002,14 @@ async fn handle_subscription_update(subscription_id: &str, request: &SbiRequest)
     let validity_time = epoch_to_rfc3339(now + validity_duration);
 
     if !manager.set_subscription_validity(subscription_id, validity_duration) {
-        return send_error(
-            500,
-            "Internal Server Error",
-            "Failed to store the updated subscription validity",
-            Some("SYSTEM_FAILURE"),
+        // It ended or was removed since it was looked up above.
+        return send_not_found(
+            &format!("Subscription {subscription_id} not found"),
+            Some("SUBSCRIPTION_NOT_FOUND"),
         );
     }
 
-    // Re-arm the validity timer, which is the whole point of the PATCH: without
-    // this the subscription still expires at the ORIGINAL time and the
-    // consumer's extension is silently ineffective.
-    let timer_mgr = timer_manager();
-    timer_mgr.start_timer(
-        nextgcore_nrfd::NrfTimerId::SubscriptionValidity,
-        Duration::from_secs(validity_duration),
-        subscription_id.to_string(),
-    );
+    arm_subscription_timer(subscription_id, validity_duration);
     log::info!(
         "Subscription {subscription_id} validity extended to {validity_time} \
          ({validity_duration}s); timer re-armed"
@@ -6614,11 +6616,8 @@ async fn run_event_loop_async(_nrf_sm: &mut NrfSmContext, shutdown: Arc<AtomicBo
 
             match event.timer_id {
                 Some(nextgcore_nrfd::NrfTimerId::SubscriptionValidity) => {
-                    // Subscription has expired -- remove it
                     if let Some(ref subscription_id) = event.subscription_id {
-                        log::info!("Subscription {subscription_id} validity expired, removing");
-                        let manager = nf_manager();
-                        manager.remove_subscription(subscription_id);
+                        on_subscription_timer(subscription_id);
                     }
                 }
                 Some(nextgcore_nrfd::NrfTimerId::NfInstanceNoHeartbeat) => {
@@ -6788,6 +6787,9 @@ fn test_xfcc(id: &str, nf_types: &[&str]) -> String {
         nextgcore_sbi::uri_encode::encode_query_value(&cert.pem())
     )
 }
+
+#[cfg(test)]
+mod subscription_validity_tests;
 
 #[cfg(test)]
 mod tests {

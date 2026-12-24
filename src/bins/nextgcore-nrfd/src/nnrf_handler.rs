@@ -3,9 +3,11 @@
 //! Port of src/nrf/nnrf-handler.c - Handlers for NF management and discovery
 
 use crate::nf_sm::{nrf_nf_fsm_fini, nrf_nf_fsm_init, NfSmContext, NfState};
+use crate::timer::deadline_after;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 /// The registry key of an NF Instance ID (#1633): a UUID in lower case. TS 29.510
 /// §5.2.2.2.2: "if the NF Service Consumer sends a request where the UUIDs are
@@ -970,6 +972,21 @@ pub enum HandlerResult {
     Error(u16, String),
 }
 
+/// A subscription the NRF holds, and when it ends.
+struct HeldSubscription {
+    data: SubscriptionData,
+    /// The end of the granted validity, on the monotonic clock: a step of the wall
+    /// clock neither ends a subscription early nor keeps it.
+    expires_at: Instant,
+}
+
+impl HeldSubscription {
+    fn new(data: SubscriptionData) -> Self {
+        let expires_at = deadline_after(Duration::from_secs(data.validity_duration));
+        Self { data, expires_at }
+    }
+}
+
 /// NF Instance manager
 ///
 /// When a `state_path` is configured, registered NFProfiles and subscriptions
@@ -982,7 +999,7 @@ pub struct NfInstanceManager {
     /// NF profiles by ID
     profiles: RwLock<HashMap<String, NfProfile>>,
     /// Subscriptions by ID
-    subscriptions: RwLock<HashMap<String, SubscriptionData>>,
+    subscriptions: RwLock<HashMap<String, HeldSubscription>>,
     /// Optional on-disk snapshot path. `None` => purely in-memory.
     state_path: Option<PathBuf>,
     /// Issue #66: set when `load` could not read the snapshot. While set,
@@ -1025,7 +1042,7 @@ impl NfInstanceManager {
         let subscriptions: Vec<serde_json::Value> = self
             .subscriptions
             .read()
-            .map(|s| s.values().map(subscription_to_json).collect())
+            .map(|s| s.values().map(|h| subscription_to_json(&h.data)).collect())
             .unwrap_or_default();
         serde_json::json!({
             "version": 1,
@@ -1129,7 +1146,7 @@ impl NfInstanceManager {
             for sd in arr {
                 if let Some(sub) = subscription_from_json(sd) {
                     if let Ok(mut subs) = self.subscriptions.write() {
-                        subs.insert(sub.id.clone(), sub);
+                        subs.insert(sub.id.clone(), HeldSubscription::new(sub));
                     }
                 }
             }
@@ -1325,7 +1342,7 @@ impl NfInstanceManager {
     pub fn add_subscription(&self, subscription: SubscriptionData) -> bool {
         let added = {
             if let Ok(mut subscriptions) = self.subscriptions.write() {
-                subscriptions.insert(subscription.id.clone(), subscription);
+                subscriptions.insert(subscription.id.clone(), HeldSubscription::new(subscription));
                 true
             } else {
                 false
@@ -1340,18 +1357,19 @@ impl NfInstanceManager {
     /// Find a subscription by ID
     pub fn find_subscription(&self, id: &str) -> Option<SubscriptionData> {
         let subscriptions = self.subscriptions.read().ok()?;
-        subscriptions.get(id).cloned()
+        subscriptions.get(id).map(|held| held.data.clone())
     }
 
-    /// Replace a subscription's validity duration, returning false when no such
+    /// Grant a subscription `validity_duration` from now, returning false when no such
     /// subscription exists (so the caller can answer 404 rather than a silent
     /// 200 -- TS 29.510 §5.2.2.5.6).
     pub fn set_subscription_validity(&self, id: &str, validity_duration: u64) -> bool {
         let updated = {
             match self.subscriptions.write() {
                 Ok(mut subscriptions) => match subscriptions.get_mut(id) {
-                    Some(sub) => {
-                        sub.validity_duration = validity_duration;
+                    Some(held) => {
+                        held.data.validity_duration = validity_duration;
+                        held.expires_at = deadline_after(Duration::from_secs(validity_duration));
                         true
                     }
                     None => false,
@@ -1412,22 +1430,22 @@ impl NfInstanceManager {
     pub fn list_subscriptions(&self) -> Vec<SubscriptionData> {
         self.subscriptions
             .read()
-            .map(|s| s.values().cloned().collect())
+            .map(|s| s.values().map(|held| held.data.clone()).collect())
             .expect("value expected")
     }
 
-    /// Remove expired subscriptions (returns number removed)
-    pub fn remove_expired_subscriptions(&self, expired_ids: &[String]) -> usize {
-        let mut removed = 0;
-        if let Ok(mut subscriptions) = self.subscriptions.write() {
-            for id in expired_ids {
-                if subscriptions.remove(id).is_some() {
-                    log::info!("Removed expired subscription: {id}");
-                    removed += 1;
-                }
+    /// Remove a subscription whose validity has ended at `now`. One renewed in the
+    /// meantime stays, so a timer that fires while the renewal is being stored does
+    /// not take it (TS 29.510 §5.2.2.5.6). Returns whether it was removed.
+    pub fn remove_subscription_if_expired(&self, id: &str, now: Instant) -> bool {
+        let removed = match self.subscriptions.write() {
+            Ok(mut subscriptions) => {
+                let ended = subscriptions.get(id).is_some_and(|h| h.expires_at <= now);
+                ended && subscriptions.remove(id).is_some()
             }
-        }
-        if removed > 0 {
+            Err(_) => false,
+        };
+        if removed {
             self.persist();
         }
         removed

@@ -10,6 +10,13 @@ use std::time::{Duration, Instant};
 /// Timer callback function type
 pub type TimerCallback = Box<dyn Fn() + Send + Sync>;
 
+/// `duration` from now. One too long for the clock, as a damaged state file can
+/// hold, ends in 100 years instead of a panic.
+pub(crate) fn deadline_after(duration: Duration) -> Instant {
+    const CENTURY: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+    Instant::now() + duration.min(CENTURY)
+}
+
 /// Timer entry
 pub struct TimerEntry {
     /// Timer ID
@@ -30,7 +37,7 @@ impl TimerEntry {
         Self {
             id,
             timer_type,
-            expires_at: Instant::now() + duration,
+            expires_at: deadline_after(duration),
             data,
             active: true,
         }
@@ -48,7 +55,7 @@ impl TimerEntry {
 
     /// Restart the timer with a new duration
     pub fn restart(&mut self, duration: Duration) {
-        self.expires_at = Instant::now() + duration;
+        self.expires_at = deadline_after(duration);
         self.active = true;
     }
 }
@@ -99,6 +106,33 @@ impl NrfTimerManager {
         data: String,
     ) -> Option<u64> {
         self.add_timer(timer_type, duration, data)
+    }
+
+    /// Start a timer in place of every timer of the same type and `data`, so that
+    /// one is left: the new one.
+    pub fn replace_timer(
+        &self,
+        timer_type: NrfTimerId,
+        duration: Duration,
+        data: String,
+    ) -> Option<u64> {
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut timers = self.timers.write().ok()?;
+        timers.retain(|_, t| t.timer_type != timer_type || t.data != data);
+        timers.insert(id, TimerEntry::new(id, timer_type, duration, data));
+        Some(id)
+    }
+
+    /// Delete every timer of this type and `data`; returns how many there were.
+    pub fn cancel_timers(&self, timer_type: NrfTimerId, data: &str) -> usize {
+        let Ok(mut timers) = self.timers.write() else {
+            return 0;
+        };
+        let before = timers.len();
+        timers.retain(|_, t| t.timer_type != timer_type || t.data != data);
+        before - timers.len()
     }
 
     /// Stop a timer
