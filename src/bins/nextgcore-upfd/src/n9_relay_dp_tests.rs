@@ -769,3 +769,44 @@ async fn a_psa_downlink_on_an_unknown_n9_teid_is_not_found_by_ue_address() {
     assert!(recv(&r.psa).await.is_none(), "nothing else goes up");
     assert_eq!(r.dp.stats.drops(DropReason::UnknownTeid), 1);
 }
+
+/// #2745 (TS 23.501 §5.8.2.9.1, TS 29.281 §7.3.2): the I-UPF sends an End Marker from
+/// the PSA on to the NG-RAN after the G-PDUs before it, once for each N3 tunnel, and
+/// one from the NG-RAN on to the PSA. One on an unknown TEID, or whose FAR buffers, is
+/// ignored: no Error Indication and no report.
+///
+/// REVERT-VERIFIED: with the End Marker only logged, neither side receives one.
+#[tokio::test]
+async fn an_i_upf_sends_the_end_marker_on_2745() {
+    let mut r = i_upf().await;
+    let session = r.dp.sessions.find_by_seid(SEID).unwrap();
+    // A second downlink PDR on the same F-TEID and FAR: still one End Marker.
+    session.pdrs.write().unwrap().push(pdr(3, SRC_INTF_CORE, 2));
+    session.pdr_teids.write().unwrap().insert(3, N9_TEID);
+
+    let c = PduSessionContainer::dl(QFI);
+    r.send_as_psa(&gpdu(N9_TEID, &c, &inner_ul())).await;
+    r.send_as_psa(&build_gtpu_end_marker(N9_TEID)).await;
+    let first = recv(&r.gnb).await.expect("the G-PDU");
+    assert_eq!(first[1], gtpu_msg_type::GPDU);
+    let golden = [0x30, 254, 0, 0, 0x00, 0x01, 0x45, 0x03];
+    assert_eq!(recv(&r.gnb).await.as_deref(), Some(&golden[..]));
+    assert!(recv(&r.gnb).await.is_none(), "one for each tunnel");
+
+    r.send_as_gnb(&build_gtpu_end_marker(UL_TEID)).await;
+    assert_eq!(recv(&r.psa).await, Some(build_gtpu_end_marker(PSA_TEID)));
+
+    r.send_as_psa(&build_gtpu_end_marker(0x7777)).await;
+    session
+        .fars
+        .write()
+        .unwrap()
+        .get_mut(&2)
+        .unwrap()
+        .apply_action = FAR_ACTION_BUFF | FAR_ACTION_NOCP;
+    r.send_as_psa(&build_gtpu_end_marker(N9_TEID)).await;
+    assert!(recv(&r.psa).await.is_none());
+    assert!(recv(&r.gnb).await.is_none());
+    assert!(r._reports.try_recv().is_err());
+    assert_eq!(r.dp.stats.dropped_packets.load(Ordering::Relaxed), 0);
+}

@@ -3811,6 +3811,40 @@ impl DataPlaneSession {
         })
     }
 
+    /// #2745: the GTP-U tunnels the G-PDUs received on `teid` are forwarded on, each
+    /// once, whatever QoS flow or SDF their PDRs detect; and for an indirect forwarding
+    /// tunnel (Access to Access) the QFI its G-PDUs are given.
+    fn end_marker_tunnels(&self, teid: u32) -> Vec<(GtpuForward, Option<u8>)> {
+        let mut out: Vec<(GtpuForward, Option<u8>)> = Vec::new();
+        let tunnels = self.pdr_teids.read().unwrap().clone();
+        for pdr in self.pdrs.read().unwrap().iter() {
+            // As `match_tunnel_pdr`: a PDR on its own F-TEID, or an establishment
+            // uplink PDR on the session's.
+            let detects = match tunnels.get(&pdr.pdr_id) {
+                Some(own) => *own == teid,
+                None => pdr.source_interface == SRC_INTF_ACCESS && teid == self.ul_teid,
+            };
+            if !detects {
+                continue;
+            }
+            let from_core = pdr.source_interface == SRC_INTF_CORE;
+            let Some(far_id) = pdr.far_id else {
+                continue;
+            };
+            let onward = self.gtpu_forward(far_id, from_core).map(|f| (f, None));
+            let onward = onward.or_else(|| {
+                let relay = self.gtpu_forward(far_id, true).filter(|_| !from_core)?;
+                Some((relay, self.qer_marking(&pdr.qer_ids).qfi))
+            });
+            if let Some(onward) = onward {
+                if !out.iter().any(|(f, _)| *f == onward.0) {
+                    out.push(onward);
+                }
+            }
+        }
+        out
+    }
+
     /// Look up a FAR and derive the forwarding decision (TS 29.244 8.2.26).
     ///
     /// Unknown FAR IDs yield Drop: forwarding traffic that has no
@@ -5023,9 +5057,7 @@ impl DataPlane {
                 return;
             }
             gtpu_msg_type::END_MARKER => {
-                // End Marker on the uplink tunnel: the old source stopped
-                // sending (handover). Nothing to forward (TS 29.281 7.3.2).
-                log::debug!("GTP-U End Marker from {from}, TEID=0x{:x}", header.teid);
+                self.forward_end_marker(pkt, header.teid, from).await;
                 return;
             }
             gtpu_msg_type::GPDU => {
@@ -6609,6 +6641,48 @@ impl DataPlane {
                 self.stats.record_drop(DropReason::SendError, || {
                     format!("I-UPF forward to {to} TEID 0x{:x}: {e}", fwd.teid)
                 });
+            }
+        }
+    }
+
+    /// #2745: an End Marker on `teid`. When the tunnel's G-PDUs go on over GTP-U (an
+    /// I-UPF's N9 to N3 or N3 to N9, an indirect forwarding tunnel), it goes on too, once
+    /// on each tunnel they take (TS 23.501 §5.8.2.9.1), so the receiver learns that the
+    /// old path is empty. Packets are handled in the order they arrived, so it follows
+    /// the G-PDUs already accepted.
+    ///
+    /// Otherwise it is discarded silently: it ends here, at a PSA; its FAR buffers or
+    /// drops (TS 29.244 §5.2.3.1 NOTE 4); or `teid` has no context (TS 29.281
+    /// §7.3.2.1), for which no Error Indication is due either.
+    async fn forward_end_marker(&self, pkt: &[u8], teid: u32, from: SocketAddr) {
+        let onward = self
+            .sessions
+            .find_by_ul_teid(teid)
+            .map(|s| s.end_marker_tunnels(teid))
+            .unwrap_or_default();
+        log::debug!(
+            "GTP-U End Marker from {from}, TEID=0x{teid:x}: sent on to {} tunnel(s)",
+            onward.len()
+        );
+        for (fwd, qfi) in onward {
+            // The container it came with; toward the NG-RAN on a data forwarding tunnel
+            // the one its G-PDUs are given (TS 29.281 §7.3.2.3).
+            let made = qfi.map(|q| {
+                nextgcore_gtp::v1::types::PduSessionContainer::dl_with_marking(q, false, None)
+                    .encode_content()
+            });
+            let container = pdu_session_container_content(pkt).or(made.as_deref());
+            let Some(mut out) = build_relay_gpdu(fwd.teid, container, &[]) else {
+                continue;
+            };
+            out[1] = gtpu_msg_type::END_MARKER;
+            let to = SocketAddr::new(fwd.addr, GTPU_PORT);
+            let sent = match self.socket_for(&to) {
+                Some(sock) => sock.send_to(&out, to).await.map(|_| ()),
+                None => Err(io::ErrorKind::AddrNotAvailable.into()),
+            };
+            if let Err(e) = sent {
+                log::debug!("End Marker to {to} TEID 0x{:x} failed: {e}", fwd.teid);
             }
         }
     }
@@ -9080,6 +9154,20 @@ mod tests {
             0,
             "not an uplink"
         );
+
+        // #2745 (TS 29.281 §7.3.2.3): the End Marker follows its G-PDUs, with the QFI.
+        dp.handle_uplink_packet(&build_gtpu_end_marker(0x833), sgw, tun_fd)
+            .await;
+        let (n, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            target.recv_from(&mut buf),
+        )
+        .await
+        .expect("the End Marker is sent on")
+        .unwrap();
+        assert_eq!(buf[1], gtpu_msg_type::END_MARKER);
+        assert_eq!(buf[4..8], 0xF0Du32.to_be_bytes());
+        assert_eq!(extract_qfi_from_gtp_header(&buf[..n]), Some(5));
 
         // The session's own uplink tunnel is not taken by the forwarding PDR, although
         // that PDR is first in precedence order.
