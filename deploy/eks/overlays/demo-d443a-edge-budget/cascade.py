@@ -6,7 +6,9 @@
                              REVERT_TARGET fails and every other one passes)
     cascade.py --self-test   every check passes on a complete fixture and fails on
                              each of its negative controls, alone: with it forced
-                             to pass, the verdict holds. No cluster, no network
+                             to pass, the verdict holds. A control with a budget
+                             past the deadline names c_margins as failing with it.
+                             No cluster, no network
 
 DIR is what scenario.sh and cascade.sh captured: analyze.py's layout, one act per
 batch (BATCH), plus <act>/upf-{before,after}.prom and <act>/cli.txt. The capture
@@ -273,6 +275,28 @@ def c_act_b(d):
                   f'{UE_DEADLINE_MS}; {CORRECT_UE} correct, as the UE alone')
 
 
+def c_margins(d):
+    """eesd's budget for its first choice, per batch, against the UE's deadline.
+    Below it (above it in act b) by 1 ms or more: at 0 the next millisecond turns
+    the act's result over. The deadline was fixed before any budget was known."""
+    out, gone = [], []
+    for act in A.acts_of(d)[1:]:
+        got = []
+        for m in A.grep(SEL, A.delta(d, A.acts_of(d), act, 'ees.log')):
+            v = fields(m.group(3).replace(',', ' ')).get(m.group(2).split(',')[0])
+            if v is not None:
+                got.append(int(v))
+        if not got:
+            out.append(f'{act} none')
+            continue
+        margin = min(got) - UE_DEADLINE_MS if act == 'b' else UE_DEADLINE_MS - max(got)
+        out.append(f'{act} {min(got)}..{max(got)} (margin {margin})')
+        if margin <= 0:
+            gone.append(act)
+    table = f'budgets in ms against the UE\'s {UE_DEADLINE_MS}: ' + ', '.join(out)
+    return not gone, (f'no margin left in {", ".join(gone)}; ' if gone else '') + table
+
+
 def c_baselines(d):
     for act, esc, ok in (('a-ue', 0, CORRECT_UE), ('a-all', N, CORRECT_ALL)):
         ss = samples(d, act)
@@ -377,12 +401,12 @@ def c_no_gate_pre(d):
 
 BASE = [A.c_caps, A.c_relay, c_infer_routes, A.c_acts_ordered, A.c_registrations, A.c_standin, A.c_eas_isolation,
         *A.MEASURES]
-RUN = BASE + [c_ue_weights, c_eas_weights, c_no_drops, c_batches, c_act_a]
+RUN = BASE + [c_ue_weights, c_eas_weights, c_no_drops, c_batches, c_margins, c_act_a]
 ARMS = {
     'cascade': RUN + [c_baselines, c_ul_bytes, c_switch, c_act_a2, c_act_b, A.c_n3_relay],
     'cascade-tau0': RUN,
     'cascade-small-sha': BASE + [c_eas_weights, c_no_drops, c_small_pre, c_act_a],
-    'cascade-large-sha': BASE + [c_ue_weights, c_no_drops, c_batches, c_large_pre, c_act_a],
+    'cascade-large-sha': BASE + [c_ue_weights, c_no_drops, c_batches, c_margins, c_large_pre, c_act_a],
     'cascade-static-eas': RUN + [c_static_pre, c_act_a2],
     'cascade-no-deadline-gate': RUN + [c_no_gate_pre, c_act_b, A.c_n3_relay],
 }
@@ -508,6 +532,14 @@ def render_summary(act, rs):
                    f'correct_ue_only={right("local")}')
 
 
+def sel_line(eas, budget):
+    ids, budgets = f'{eas},eas-cloud', f'{eas}={budget},eas-cloud=46'
+    if eas == 'eas-cloud':
+        ids, budgets = eas, f'{eas}={budget}'
+    return (f'{TS} INFO [demo:{A.KEY}] EES-SEL ac=ac-d443a src={A.MEASURED} selected=[{ids}] '
+            f'budget=[{budgets}] deadline=60 n3_rt=6 result=201')
+
+
 def fixture(arm, recs=None):
     """The capture of a run of `arm` with these per-sample records."""
     recs = records(arm) if recs is None else recs
@@ -536,8 +568,7 @@ def fixture(arm, recs=None):
                 cur['ue.log'].append(ue_line('CASCADE-POLICY batch=4 from=always-offload to=ue-only'))
             if r['kind'] not in ('policy', 'confident'):
                 cur['ees.log'] += [
-                    f'{TS} INFO [demo:{A.KEY}] EES-SEL ac=ac-d443a src={A.MEASURED} selected=[{r["sel"]},eas-cloud] '
-                    f'budget=[{r["sel"]}={r["sel_budget"]},eas-cloud=46] deadline=60 n3_rt=6 result=201',
+                    sel_line(r['sel'], r['sel_budget']),
                     f'{TS} [INFO  nextgcore_eesd] EEC Deregister: r-{r["n"]}']
                 ul += 2000
             if r['kind'] == 'answered':
@@ -615,6 +646,13 @@ def negatives(arm):
         ]
         if arm != 'cascade-tau0':   # kept as confident below the threshold
             n['c_batches'].append(ue(sub(rf'( n={sure} .*local=\d)/0\.95', r'\1/0.50')))
+        # At the deadline the UE still escalates, so no other check says it.
+        n['c_margins'] = [changed(arm, act, unsure[0], budget=25, sel_budget=25)
+                          for act in ACTS[arm][1:] if act != 'b' and records(arm)[act][unsure[0]]['kind'] == 'answered']
+        if arm == 'cascade-tau0':   # it asks for nothing, unless eesd logged it
+            n['c_margins'] = [edit(fx, 'a', 'ees.log', append(sel_line('eas-local', 25)))]
+        if arm == 'cascade-large-sha':
+            n['c_margins'] = [changed(arm, 'a', unsure[0], budget=25, sel_budget=25)]
     n['c_act_a'] = [] if REVERT_TARGET.get(arm) == 'c_act_a' else act_controls(arm, 'a', fixed, sure, unsure)
     n['c_act_a2'] = [] if arm != 'cascade' else act_controls(arm, 'a2', fixed, sure, unsure) + [
         # The static-eas revert itself.
@@ -626,7 +664,7 @@ def negatives(arm):
             # within the deadline; other samples; a selection eesd did not make.
             no_gate(arm, unsure),
             no_gate(arm, unsure[:1]),
-            changed(arm, 'b', unsure[0], budget=25, sel_budget=25),
+            no_margin(changed(arm, 'b', unsure[0], budget=25, sel_budget=25)),
             changed(arm, 'b', unsure[0], budget=33),
             ees('b', A.drop_nth(r'EES-SEL')), ees('b', A.drop_nth(r'EEC Deregister')),
             edit(fx, 'b', 'eas.log', append(eas_line('eas-local', f'EAS-INFER batch=6 n={unsure[0]} src=127.45.0.2 '
@@ -659,15 +697,20 @@ def negatives(arm):
     if arm == 'cascade-large-sha':
         n['c_large_pre'] = [
             edit(fx, 'warm', 'eas.log', drop(r'\[eas-cloud\].*refused')),
-            changed(arm, 'a', unsure[0], kind='deadline', budget=26, sel_budget=26),
+            no_margin(changed(arm, 'a', unsure[0], kind='deadline', budget=26, sel_budget=26)),
             changed(arm, 'a', right, local=other(TRUTH[right]), final=other(TRUTH[right]))]
     if arm == 'cascade-static-eas':
         # The fault not there: the samples followed eesd, or eesd never moved.
         n['c_static_pre'] = [changed(arm, 'a2', unsure[0], eas='eas-regional', by=['eas-regional'])]
     if arm == 'cascade-no-deadline-gate':
-        n['c_no_gate_pre'] = [changed(arm, 'b', unsure[0], budget=25, sel_budget=25)]
+        n['c_no_gate_pre'] = [no_margin(changed(arm, 'b', unsure[0], budget=25, sel_budget=25))]
     names = {c.__name__ for c in ARMS[arm]}
     return {k: v for k, v in n.items() if k in names}
+
+
+def no_margin(fx):
+    """A control whose budget is also past the deadline: c_margins fails with it."""
+    return {**fx, '_linked': {'c_margins'}}
 
 
 def swapped(ls, a, b):
@@ -696,7 +739,7 @@ def act_controls(arm, act, fixed, sure, unsure):
         changed(arm, act, fixed, kind='no-answer', final=MODEL[fixed][1]),        # an answer missing
         changed(arm, act, fixed, remote=wrong, by_label=wrong, final=wrong),      # one wrong answer more
         changed(arm, act, unsure, eas='eas-cloud', sel='eas-cloud', by=['eas-cloud']),   # eesd chose another EAS
-        changed(arm, act, unsure[0], budget=26, sel_budget=26),                   # above the UE's deadline
+        no_margin(changed(arm, act, unsure[0], budget=26, sel_budget=26)),        # above the UE's deadline
         changed(arm, act, unsure[0], budget=13),                                  # not eesd's budget
         changed(arm, act, unsure[0], by=[]),                                      # an answer no EAS gave
         changed(arm, act, unsure[0], by=[here, 'eas-cloud']),                     # two EASes ran it
@@ -733,13 +776,15 @@ def self_test():
                 fails.append(f'{arm}: {name} has no negative control')
             for i, neg in enumerate(negs.get(name, [])):
                 count += 1
+                neg = dict(neg)
+                linked = neg.pop('_linked', set())
                 with tempfile.TemporaryDirectory() as d:
                     A.write(neg, d)
                     if c(d)[0]:
                         fails.append(f'{arm}: {name} does not react to its negative control #{i}')
-                    others = [n for n, ok, _ in verdict(arm, d)[1] if ok == (n == target) and n != name]
-                    if others:
-                        fails.append(f'{arm}: {name}\'s control #{i} also changes {others}')
+                    others = {n for n, ok, _ in verdict(arm, d)[1] if ok == (n == target) and n != name}
+                    if others != linked:
+                        fails.append(f'{arm}: {name}\'s control #{i} also changes {sorted(others)}, want {sorted(linked)}')
     for f in fails:
         print('not ok -', f)
     print(f'ok - {len(ARMS)} cascade arms, {count} negative controls' if not fails else f'{len(fails)} failure(s)')
