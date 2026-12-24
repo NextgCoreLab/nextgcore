@@ -25,6 +25,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   scpd verified on the consumer's connection goes with the token request in
   `x-forwarded-client-cert`; an NRF that trusts this SCP as a terminator
   (`nrf.sbi.oauth2.trusted_xfcc_terminators`) authenticates the consumer by it.
+- **nrfd accepts a token request that an SCP relays for a consumer** (TS 33.501 §13.4.1.3.2). When
+  the certificate of the connection has the NF type `SCP` and names another instance than the
+  request, the consumer's client credentials assertion decides, if nrfd verified it itself
+  (`cca_verify_signature` on, and an `exp` in it). Before, every such request was refused. A
+  certificate of any other NF type still speaks only for its own instance, and
+  `require_client_cert_binding` still needs a certificate of the consumer.
 - **nrfd grants a token through `allowedOperationsPerNfInstance` only to a client that proved its NF
   instance ID** (NextgCoreLab/nextgsim#485). With `nrf.sbi.oauth2.require_client_auth: false`, a
   client that only names an instance no longer gets what a producer grants to that instance, and an
