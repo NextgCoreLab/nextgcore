@@ -1322,6 +1322,19 @@ fn report_auth_result(ue: &crate::AusfUe, method: &'static str) {
     });
 }
 
+/// End an EAP-AKA' session with the result in `ue`, whatever led to it: store
+/// it and report it to the UDM, both once (TS 33.501 §5.8a, #2646), and answer.
+/// Only a response that verifies gets the key.
+fn end_eap_session(ue: &crate::AusfUe, eap_id: u8) -> SbiResponse {
+    let Some(finished) = finish_authentication(ue) else {
+        return auth_ctx_not_found();
+    };
+    if finished.first {
+        report_auth_result(&finished.ue, "EAP_AKA_PRIME");
+    }
+    eap_result(&finished.ue, eap_id)
+}
+
 /// The answer that ends an EAP-AKA' session with the result in `ue`.
 /// ausfd-01, ausfd-04, TS 29.509 §6.1.6.2.8: kSeaf only on success; supi only
 /// on success and when the identity sent was a SUCI.
@@ -1594,10 +1607,7 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
                         );
                         ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
                         ausf_ue.eap_session = Some(session);
-                        return match finish_authentication(&ausf_ue) {
-                            Some(finished) => eap_result(&finished.ue, eap_id),
-                            None => auth_ctx_not_found(),
-                        };
+                        return end_eap_session(&ausf_ue, eap_id);
                     }
                     KdfNegotiation::Renegotiate(kdf) => {
                         log::info!("[{}] EAP-AKA' renegotiating AT_KDF -> {kdf}", ausf_ue.suci);
@@ -1647,23 +1657,12 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
             }
             ausf_ue.eap_session = Some(session);
 
-            // As for 5G-AKA: only the first result is stored and reported, and
-            // only a response that verifies gets the key.
-            let Some(finished) = finish_authentication(&ausf_ue) else {
-                return auth_ctx_not_found();
-            };
-            if finished.first {
-                report_auth_result(&finished.ue, "EAP_AKA_PRIME");
-            }
-            eap_result(&finished.ue, eap_id)
+            end_eap_session(&ausf_ue, eap_id)
         }
         // Authentication-Reject (subtype=2)
         2 => {
             ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
-            match finish_authentication(&ausf_ue) {
-                Some(finished) => eap_result(&finished.ue, eap_id),
-                None => auth_ctx_not_found(),
-            }
+            end_eap_session(&ausf_ue, eap_id)
         }
         // Synchronization-Failure (subtype=4): extract AT_AUTS, resync with
         // the UDM (TS 33.102 §6.3.5) and issue a fresh challenge.
@@ -4673,13 +4672,17 @@ mod tests {
     }
 
     const SUPI_2642: &str = "imsi-001010000002642";
-    static UDM_TOLD_2642: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    /// The `success` of each AuthEvent the mock UDM got
+    static UDM_TOLD_2642: std::sync::Mutex<Vec<bool>> = std::sync::Mutex::new(Vec::new());
 
     /// [`mock_udm_handler`], with every SUCI one of [`SUPI_2642`]'s, except the
     /// `suci-unknown` ones, which are nobody's.
     async fn mock_udm_2642(mut request: SbiRequest) -> SbiResponse {
         if request.header.uri.contains("/auth-events") {
-            UDM_TOLD_2642.fetch_add(1, Ordering::SeqCst);
+            let event: serde_json::Value =
+                serde_json::from_str(request.http.content.as_deref().unwrap()).unwrap();
+            let success = event["success"].as_bool().expect("success");
+            UDM_TOLD_2642.lock().unwrap().push(success);
         }
         if request.header.uri.contains("/suci-unknown") {
             return SbiResponse::with_status(404);
@@ -4704,6 +4707,92 @@ mod tests {
         std::env::set_var("UDM_SBI_ADDR", "127.0.0.1");
         std::env::set_var("UDM_SBI_PORT", addr.port().to_string());
         server
+    }
+
+    /// Results go only to a UDM the AUSF discovered (#2649): make the mock one.
+    async fn discover_udm_2642() {
+        use nextgcore_sbi::{context::*, types::*};
+        let mut service = NfService::new("nudm-ueau", SbiServiceType::NudmUeau);
+        service.ip_addresses = vec!["127.0.0.1".to_string()];
+        service.port = std::env::var("UDM_SBI_PORT").unwrap().parse().unwrap();
+        let mut instance = NfInstance::new("udm-2642", NfType::Udm);
+        instance.services.push(service);
+        global_context().add_nf_instance(instance).await;
+        UDM_TOLD_2642.lock().unwrap().clear();
+    }
+
+    /// What the UDM was told once `n` reports have arrived, with time for one
+    /// too many. Undoes [`discover_udm_2642`].
+    async fn told_2642(n: usize) -> Vec<bool> {
+        while UDM_TOLD_2642.lock().unwrap().len() < n {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        nextgcore_sbi::context::global_context()
+            .remove_nf_instance("udm-2642")
+            .await;
+        std::mem::take(&mut *UDM_TOLD_2642.lock().unwrap())
+    }
+
+    /// Start an EAP-AKA' authentication: its authCtxId.
+    async fn start_eap_2646() -> String {
+        let r = handle_ue_authentication(&authenticate_req_2642(SUPI_EAP)).await;
+        assert_eq!(r.status, 201, "{:?}", r.http.content);
+        let location = r.http.get_header("location").expect("Location");
+        location.rsplit('/').next().unwrap().to_string()
+    }
+
+    async fn send_eap_2646(ctx_id: &str, packet: &[u8]) -> SbiResponse {
+        let payload = nextgcore_crypt::base64::encode(packet);
+        let body = serde_json::json!({ "eapPayload": payload }).to_string();
+        handle_eap_session(ctx_id, &amf_a_2642().with_body(body, "application/json")).await
+    }
+
+    /// #2646: an unsupported KDF, a bidding down and a UE that rejects the
+    /// network each end the authentication as failed, and the UDM is told so,
+    /// once, also when the same response comes again.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn every_failed_eap_authentication_is_reported_2646() {
+        use crate::eap_aka_prime::{AkaPrimeAttribute, AkaPrimeSubtype, EapCode, EapPacket};
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(8, 8);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let udm = start_udm_2642().await;
+            discover_udm_2642().await;
+            for (subtype, attributes) in [
+                (
+                    AkaPrimeSubtype::Challenge,
+                    vec![(AkaPrimeAttribute::AtKdf as u8, vec![0, 99])],
+                ),
+                (
+                    AkaPrimeSubtype::Challenge,
+                    vec![(AkaPrimeAttribute::AtBidding as u8, vec![0x80, 0])],
+                ),
+                (AkaPrimeSubtype::AuthenticationReject, Vec::new()),
+            ] {
+                let ctx_id = start_eap_2646().await;
+                let packet = EapPacket {
+                    code: EapCode::Response,
+                    identifier: 1,
+                    eap_type: Some(crate::eap_aka_prime::EapType::AkaPrime),
+                    subtype: Some(subtype),
+                    attributes,
+                }
+                .encode();
+                for _ in 0..2 {
+                    let r = send_eap_2646(&ctx_id, &packet).await;
+                    assert_eq!(r.status, 200, "{:?}", r.http.content);
+                    assert!(r.http.content.unwrap().contains("AUTHENTICATION_FAILURE"));
+                }
+            }
+            assert_eq!(told_2642(3).await, [false; 3]);
+            udm.stop().await.ok();
+        })
+        .await
+        .expect("no hang");
     }
 
     fn amf_a_2642() -> SbiRequest {
@@ -4845,20 +4934,11 @@ mod tests {
         let _limits = Limits2642::set(4, 8);
         tokio::time::timeout(Duration::from_secs(60), async {
             let udm = start_udm_2642().await;
-            // Results go only to a UDM the AUSF discovered (#2649).
-            use nextgcore_sbi::{context::*, types::*};
-            let mut service = NfService::new("nudm-ueau", SbiServiceType::NudmUeau);
-            service.ip_addresses = vec!["127.0.0.1".to_string()];
-            service.port = std::env::var("UDM_SBI_PORT").unwrap().parse().unwrap();
-            let mut instance = NfInstance::new("udm-2642", NfType::Udm);
-            instance.services.push(service);
-            global_context().add_nf_instance(instance).await;
+            discover_udm_2642().await;
             let right = |rand: &[u8; 16]| confirm_req_1872(rand, amf_a_2642());
             let wrong = |_: &[u8; 16]| confirm_req_1872(&[0; 16], amf_a_2642());
             let null =
                 |_: &[u8; 16]| amf_a_2642().with_body(r#"{"resStar":null}"#, "application/json");
-            let told = || UDM_TOLD_2642.load(Ordering::SeqCst);
-            let before = told();
             type Build<'a> = &'a dyn Fn(&[u8; 16]) -> SbiRequest;
             for (first, verdict) in [
                 (&right as Build, "AUTHENTICATION_SUCCESS"),
@@ -4878,13 +4958,7 @@ mod tests {
                     assert_eq!(r.http.content, answer.http.content);
                 }
             }
-            while told() < before + 2 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            // Time for a report too many to arrive.
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            assert_eq!(told(), before + 2);
-            global_context().remove_nf_instance("udm-2642").await;
+            assert_eq!(told_2642(2).await, [true, false]);
             udm.stop().await.ok();
         })
         .await

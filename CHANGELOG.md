@@ -472,6 +472,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   confirmation after a success gets no key. The latest KAUSF is kept for at most `--max-kausf`
   (65536) subscribers: set it to at least the number this AUSF serves. An authentication stores its
   KAUSF once, and SoR and UPU protection take the key and its counter together.
+- **ausfd reports every failed EAP-AKA' authentication to the UDM** (#2646), also for an unsupported
+  KDF, a detected bidding down and an AKA'-Authentication-Reject (TS 33.501 §5.8a).
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
   server's limit (1 MiB by default, 64 KiB in senfd), every NF answers 413 with the ProblemDetails
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,
