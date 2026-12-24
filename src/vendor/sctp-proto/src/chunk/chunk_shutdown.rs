@@ -43,7 +43,7 @@ impl Chunk for ChunkShutdown {
             return Err(Error::ErrInvalidChunkSize);
         }
 
-        let reader = &mut raw.slice(CHUNK_HEADER_SIZE..CHUNK_HEADER_SIZE + header.value_length());
+        let reader = &mut chunk_value(raw, &header, CUMULATIVE_TSN_ACK_LENGTH)?;
 
         let cumulative_tsn_ack = reader.get_u32();
 

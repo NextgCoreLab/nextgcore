@@ -322,6 +322,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     report, with exactly the objects that report carries, and once when a subscription ends.
 
 ### Fixed
+- **sctp-proto checks lengths before it reads.** A chunk or parameter shorter than its fields (RFC
+  9260 sections 3.2 and 3.3) is an error in every parser, whatever follows it in the packet. An
+  endpoint without a server configuration ignores an INIT. TSNs wrap around in every sum, and a
+  FORWARD TSN moves the cumulative TSN in one step.
 - **amfd notices that a gNB is gone** (#2673). The default SCTP backend reported neither an ABORT, a
   SHUTDOWN nor a silent peer, so the gNB's UEs stayed CM-CONNECTED and were not paged. Each now ends
   the gNB's session once and frees the association. The UEs are released 100 at a time, so that the

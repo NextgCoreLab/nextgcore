@@ -255,7 +255,8 @@ impl Endpoint {
             return None;
         }
 
-        let server_config = self.server_config.as_ref().unwrap();
+        // nextgcore patch: an endpoint that only connects has no server configuration.
+        let server_config = self.server_config.as_ref()?;
 
         if self.associations.len() >= server_config.concurrent_associations as usize
             || self.reject_new_associations
