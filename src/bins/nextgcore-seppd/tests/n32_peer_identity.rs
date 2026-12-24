@@ -174,7 +174,11 @@ impl Home {
                     *last.lock().unwrap() = req.http.headers.clone().into_iter().collect();
                     async move {
                         seen.fetch_add(1, Ordering::SeqCst);
-                        SbiResponse::with_status(204)
+                        let answer = match req.http.get_header("x-to") {
+                            Some(to) => SbiResponse::with_status(307).with_header("Location", to),
+                            None => SbiResponse::with_status(204),
+                        };
+                        answer.with_header(CLIENT_CERT, "Hash=1")
                     }
                 },
             )
@@ -227,7 +231,7 @@ impl Home {
         config.client_cert = Some(cert);
         config.client_key = Some(key);
         config.pool_size = 1;
-        Peer(SbiClient::new(config))
+        Peer(SbiClient::new(config).without_redirects())
     }
 }
 
@@ -397,6 +401,7 @@ impl Peer {
 }
 
 const ORIGINATING: &str = "3gpp-Sbi-Originating-Network-Id";
+const CLIENT_CERT: &str = "x-forwarded-client-cert";
 
 fn originating(headers: &HashMap<String, String>) -> Option<String> {
     headers
@@ -633,6 +638,63 @@ async fn a_tls_message_goes_to_a_target_of_this_plmn() {
     sepp_self().read().unwrap().node_update(&peer);
     let (status, body) = a.send_tls(&home.target, None).await;
     assert_eq!((status, &body["cause"]), (403, &json!("CONTEXT_NOT_FOUND")));
+    assert_eq!(home.hits(), 1);
+}
+
+/// The certificate of a client on some connection of the peer does not reach the
+/// target NF, and the one in an answer does not reach the peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_client_certificate_of_another_connection_is_not_relayed() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let sent = [header(CLIENT_CERT, "Hash=1"), header("X-Other", "1")].concat();
+    for prins in [false, true] {
+        let home = Home::start(prins).await;
+        let a = home.peer(&[A]);
+        if prins {
+            let ctx = a.establish_prins(A).await;
+            let (status, body) = a.send_prins_with(&ctx, &home.target, &sent).await;
+            assert_eq!(status, 200, "{body}");
+        } else {
+            assert_eq!(a.negotiate(A, Value::Null).await.0, 200);
+            let mut request = SbiRequest::get("/nudm-sdm/v2/x/am-data");
+            request
+                .http
+                .set_header("3gpp-Sbi-Target-apiRoot", &home.target);
+            for (name, value) in &sent {
+                request.http.set_header(name, value);
+            }
+            let answer = a.0.send_request(request).await.unwrap();
+            assert_eq!(answer.status, 204);
+            assert_eq!(answer.http.get_header(CLIENT_CERT), None);
+        }
+        let last = home.last.lock().unwrap();
+        assert!(last.contains_key("x-other"), "{last:?}");
+        assert!(!last.contains_key(CLIENT_CERT), "{last:?}");
+    }
+}
+
+/// A redirect of the target NF goes back over N32-f. The request that the
+/// consumer NF then sends to the new target is checked like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_target_of_a_redirect_is_checked_again() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(false).await;
+    let a = home.peer(&[A]);
+    assert_eq!(a.negotiate(A, Value::Null).await.0, 200);
+    let outside = "https://udm.5gc.mnc002.mcc002.3gppnetwork.org";
+    let mut request = SbiRequest::get("/redirect");
+    for (name, value) in [
+        ("3gpp-Sbi-Target-apiRoot", home.target.as_str()),
+        ("X-To", outside),
+    ] {
+        request.http.set_header(name, value);
+    }
+    let answer = a.0.send_request(request).await.unwrap();
+    assert_eq!(answer.status, 307);
+    let location = answer.http.get_header("location").unwrap();
+    assert_eq!(location, outside);
+    let (status, body) = a.send_tls(location, None).await;
+    assert_eq!(status, 400, "{body}");
     assert_eq!(home.hits(), 1);
 }
 

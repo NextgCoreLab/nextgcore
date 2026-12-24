@@ -499,6 +499,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Modification, and its `Installed`, `Changed` and `Removed PCF PCC rule` lines name the UPF's
   SEID too; before, only the establishment's did. A log scrape that matches the zero-padded form
   must change.
+- **seppd relays the headers of an answer** (#2940). `Location`, `ETag`, `Retry-After`, `Content-Type`,
+  the `3gpp-Sbi-*` headers and every other end-to-end header reach the consumer NF in TLS and in PRINS
+  mode; every answer was labelled `application/json` before. Each SEPP adds itself to `Via` (TS 29.500
+  §6.10.8.3). A 307 or 308 goes to the consumer NF; seppd does not follow it any more. seppd does not
+  relay `x-forwarded-client-cert`, which is about one connection, in a request or an answer.
 - **seppd uses the standard form of N32-f in TLS mode** (#2938). It sends and accepts ordinary SBI
   requests on N32-f: method, path, query, headers and body, with the target NF in
   `3gpp-Sbi-Target-apiRoot`, or in the request URI when a SEPP does not support that header (TS 29.500

@@ -94,6 +94,7 @@ async fn the_peer_sepp_gets_the_request_itself() {
         ("3gpp-Sbi-Message-Priority", "5"),
         ("Via", "2.0 SCP-scp.home.example"),
         ("Proxy-Authorization", "Basic x"),
+        ("X-Forwarded-Client-Cert", "Hash=1"),
         ("3gpp-sbi-sender-sepp", "sepp.other.example"),
     ] {
         request.http.set_header(name, value);
@@ -132,6 +133,7 @@ async fn the_peer_sepp_gets_the_request_itself() {
             assert_eq!(header(name), Some(value), "{name}");
         }
         assert_eq!(header("proxy-authorization"), None);
+        assert_eq!(header("x-forwarded-client-cert"), None);
         assert_eq!(header("3gpp-sbi-sender-sepp"), None);
     }
     let target = |n: usize| {
@@ -257,4 +259,52 @@ async fn a_forwarded_request_keeps_its_query() {
     let (path, query) = url.split_once('?').unwrap();
     assert_eq!(seen[0].header.uri, path);
     assert_eq!(seen[0].header.query.as_deref(), Some(query));
+}
+
+/// The consumer NF gets the answer that the peer SEPP sent, headers included,
+/// with this SEPP in `Via`. A redirect is its own to follow.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_consumer_gets_the_headers_of_the_answer() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (_peer, root, seen) = recorder(|req| {
+        let mut answer = match req.header.uri.as_str() {
+            "/moved" => SbiResponse::with_status(307),
+            "/gone" => SbiResponse::with_status(204),
+            _ => SbiResponse::with_status(403)
+                .with_body("{\"status\":403}", "application/problem+json"),
+        };
+        let to = req.http.get_header("x-to").unwrap();
+        answer.http.set_header("Location", to);
+        answer.http.set_header("Via", "2.0 SEPP-sepp.peer.example");
+        answer.http.set_header("X-Forwarded-Client-Cert", "Hash=1");
+        answer
+    })
+    .await;
+    reset_home(&root);
+    let (_sbi, nf) = consumer().await;
+    let nf = nf.without_redirects();
+    // On the peer SEPP itself: a client that follows redirects would go there.
+    let elsewhere = format!("{root}/elsewhere");
+    for (path, status, content_type) in [
+        ("/moved", 307, None),
+        ("/gone", 204, None),
+        ("/refused", 403, Some("application/problem+json")),
+    ] {
+        let mut request = SbiRequest::get(path);
+        request
+            .http
+            .set_header("3gpp-Sbi-Target-apiRoot", REMOTE_NF);
+        request.http.set_header("X-To", &elsewhere);
+        let answer = nf.send_request(request).await.unwrap();
+        assert_eq!(answer.status, status);
+        let header = |name| answer.http.get_header(name).map(String::as_str);
+        assert_eq!(header("content-type"), content_type, "{path}");
+        assert_eq!(header("x-forwarded-client-cert"), None, "{path}");
+        assert_eq!(header("location"), Some(elsewhere.as_str()), "{path}");
+        assert_eq!(
+            header("via"),
+            Some("2.0 SEPP-sepp.peer.example, 2.0 SEPP-sepp.home.example")
+        );
+    }
+    assert_eq!(seen.lock().unwrap().len(), 3, "no redirect was followed");
 }

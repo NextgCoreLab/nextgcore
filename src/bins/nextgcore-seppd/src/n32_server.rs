@@ -1476,7 +1476,7 @@ impl N32fForwardPolicy {
         if !self.profile.is_production() {
             // Dev: the target's own scheme and no TLS material, as before. Not
             // the peer-SEPP material `n32_client` falls back to: that is N32's.
-            return n32_client_with(api_root, None, None);
+            return Ok(n32_client_with(api_root, None, None)?.without_redirects());
         }
         let (https, host, port) = parse_api_root(api_root)?;
         self.check_target(https, &host, port)
@@ -1488,13 +1488,13 @@ impl N32fForwardPolicy {
         config.ca_cert = Some(self.tls.ca_cert.clone());
         config.client_cert = self.tls.client_cert.clone();
         config.client_key = self.tls.client_key.clone();
-        // #1915 / R26 MAJOR on #1901: a 307/308 (or an OCI alternate) from an
-        // admitted target is re-checked against this same policy before it is
-        // dialled, so an admitted host cannot bounce the roaming request (SUPI,
-        // bearer) out of the PLMN or onto cleartext.
+        // A 307/308 goes back to the consumer NF, which sends the request again
+        // through its SEPP, and the new target is checked here like the first
+        // one. #1915: any other target the client could choose, an alternate
+        // among them, is checked against this same policy before it is dialled.
         let policy = self.clone();
-        Ok(
-            nextgcore_sbi::client::SbiClient::new(config).with_target_policy(std::sync::Arc::new(
+        Ok(nextgcore_sbi::client::SbiClient::new(config)
+            .with_target_policy(std::sync::Arc::new(
                 move |t: &nextgcore_sbi::client::SbiTarget| {
                     // The client hands an IPv6 host unbracketed; admission and the
                     // allowlist use the bracketed authority form.
@@ -1509,12 +1509,12 @@ impl N32fForwardPolicy {
                         t.port,
                     )
                 },
-            )),
-        )
+            ))
+            .without_redirects())
     }
 
     /// The production admission rule for one target (#1870), shared by the
-    /// first dial and every redirect or alternate (#1915): `https`, a DNS name or
+    /// first dial and every alternate (#1915): `https`, a DNS name or
     /// an IP literal, and inside this PLMN on an allowed port.
     fn check_target(&self, https: bool, host: &str, port: u16) -> Result<(), String> {
         if !https {
@@ -1603,9 +1603,26 @@ fn n32f_forward_policy() -> N32fForwardPolicy {
     N32fForwardPolicy::new(SbiProfile::resolve(), home_domains, Vec::new())
 }
 
-/// Request headers the receiving SEPP does not copy onto the SEPP-to-NF hop
-/// (#1870): RFC 9110 §7.6.1 hop-by-hop fields, the length the client recomputes,
-/// the N32 hop's own proxy credentials, and the SEPP routing header.
+/// The fields of one connection (RFC 9110 §7.6.1), the client certificate that a
+/// proxy saw on one, and the length, which is computed again. They are not relayed
+/// in either direction.
+fn is_connection_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+            | "x-forwarded-client-cert"
+    ) || name.starts_with(':')
+}
+
+/// Request headers that a SEPP does not copy onto the next hop (#1870): the
+/// connection's own, the proxy credentials, and the SEPP routing header.
 ///
 /// `Authorization` is deliberately NOT here. In roaming the consumer's access
 /// token is minted by the home NRF for the home producer and carried through
@@ -1614,29 +1631,29 @@ fn n32f_forward_policy() -> N32fForwardPolicy {
 ///
 /// [`SENDER_SEPP`] is of older versions of seppd; `Via` has the name now.
 fn is_n32f_hop_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-connection"
-            | "proxy-authorization"
-            | "proxy-authenticate"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-            | "host"
-            | "content-length"
-            | TARGET_APIROOT
-            | SENDER_SEPP
-    ) || name.starts_with(':')
+    is_connection_header(name)
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "proxy-authorization" | "proxy-authenticate" | "host" | TARGET_APIROOT | SENDER_SEPP
+        )
 }
 
-/// The headers of `rec` to copy to the target NF: [`is_n32f_hop_header`] is
-/// dropped, and so is every field the request's own `Connection` names
-/// (RFC 9110 §7.6.1).
-fn forwardable_n32f_headers(
+/// Response headers that a SEPP does not copy onto the next hop: the
+/// connection's own, the ones about a proxy, and `Alt-Svc`, which names another
+/// address for the connection.
+fn is_response_hop_header(name: &str) -> bool {
+    is_connection_header(name)
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "proxy-authenticate" | "proxy-authentication-info" | "alt-svc"
+        )
+}
+
+/// `headers` without the ones `of_this_hop`, and without the fields that
+/// `Connection` names (RFC 9110 §7.6.1).
+fn end_to_end(
     headers: &std::collections::HashMap<String, String>,
+    of_this_hop: fn(&str) -> bool,
 ) -> Vec<(String, String)> {
     let named: Vec<String> = headers
         .iter()
@@ -1646,9 +1663,22 @@ fn forwardable_n32f_headers(
         .collect();
     headers
         .iter()
-        .filter(|(k, _)| !is_n32f_hop_header(k) && !named.contains(&k.to_ascii_lowercase()))
+        .filter(|(k, _)| !of_this_hop(k) && !named.contains(&k.to_ascii_lowercase()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
+}
+
+/// The headers of a response that this SEPP relays: every other one unchanged,
+/// and this SEPP in `Via`, so that the consumer can tell a relayed error from
+/// one of the SEPP (TS 29.500 §6.10.8.3).
+///
+/// `Location` stays as it is. The NFs here address another PLMN with
+/// `3gpp-Sbi-Target-apiRoot` and not with a telescopic FQDN, so no URI of a
+/// response has to be changed (TS 29.500 §6.1.4.3.3 NOTE 2).
+fn relayed_response_headers(
+    headers: &std::collections::HashMap<String, String>,
+) -> Vec<(String, String)> {
+    with_own_via(&end_to_end(headers, is_response_hop_header))
 }
 
 /// Resolve and reach the target NF for a reconstructed N32-f request, returning
@@ -1697,7 +1727,7 @@ async fn forward_to_target_nf_under(
     let mut request = HttpRequest::get(path);
     request.header.method = method;
     // #1870: hop-by-hop fields and the SEPP routing header stay on this hop.
-    for (k, v) in forwardable_n32f_headers(&rec.headers) {
+    for (k, v) in end_to_end(&rec.headers, is_n32f_hop_header) {
         request.http.set_header(k, v);
     }
     if let Some(via) = own_via() {
@@ -1711,19 +1741,7 @@ async fn forward_to_target_nf_under(
 
     match client.send_request(request).await {
         Ok(resp) => {
-            let headers: Vec<(String, String)> = resp
-                .http
-                .headers
-                .iter()
-                // Drop hop-by-hop / length headers the sending side regenerates.
-                .filter(|(k, _)| {
-                    !matches!(
-                        k.to_ascii_lowercase().as_str(),
-                        "content-length" | "transfer-encoding" | "connection"
-                    )
-                })
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
+            let headers = relayed_response_headers(&resp.http.headers);
             let body = resp.http.content.map(|c| c.into_bytes());
             (resp.status, headers, body)
         }
@@ -2122,7 +2140,7 @@ fn prins_answer(
     request_id: String,
     status: u16,
     body: &str,
-) -> Result<(u16, String), ForwardError> {
+) -> Result<HttpResponse, ForwardError> {
     let unknown = |text: String| {
         ForwardError::OutcomeUnknown(format!("N32-f answer of [{}]: {text}", node.receiver))
     };
@@ -2143,11 +2161,15 @@ fn prins_answer(
         .and_then(|msg| prins::unprotect_response_message(prins_ctx, &msg, &request_id));
     match answer {
         Ok(rec) => {
-            let body = rec
-                .body
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default();
-            Ok((rec.status_code, body))
+            let mut restored = HttpResponse::with_status(rec.status_code);
+            for (name, value) in rec.headers {
+                restored.http.set_header(name, value);
+            }
+            if let Some(body) = rec.body {
+                let text = String::from_utf8_lossy(&body).into_owned();
+                restored.http.set_content(text);
+            }
+            Ok(restored)
         }
         Err(mut e) => {
             e.message_id = e.message_id.or(Some(request_id));
@@ -2189,7 +2211,7 @@ async fn forward_in_tls_mode(
     url: &str,
     headers: &[(String, String)],
     body: Option<&[u8]>,
-) -> Result<(u16, String), ForwardError> {
+) -> Result<HttpResponse, ForwardError> {
     let target = headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(TARGET_APIROOT))
@@ -2207,7 +2229,7 @@ async fn forward_in_tls_mode(
         format!("{target}{path}")
     });
     request.header.method = method.to_string();
-    for (name, value) in forwardable_n32f_headers(&headers.iter().cloned().collect()) {
+    for (name, value) in end_to_end(&headers.iter().cloned().collect(), is_n32f_hop_header) {
         request.http.set_header(name, value);
     }
     if by_header {
@@ -2217,15 +2239,15 @@ async fn forward_in_tls_mode(
         let text = String::from_utf8(body.to_vec()).map_err(|_| "the body is not text")?;
         request.http.set_content(text);
     }
-    let answer = client
+    client
         .send_request(request)
         .await
-        .map_err(|e| ForwardError::of(node, &e))?;
-    Ok((answer.status, answer.http.content.unwrap_or_default()))
+        .map_err(|e| ForwardError::of(node, &e))
 }
 
 /// Forward an SBI request to the peer SEPP over N32-f in the negotiated
-/// security mode: PRINS (JWE/JWS), or TLS.
+/// security mode: PRINS (JWE/JWS), or TLS. The answer has its headers as the
+/// peer SEPP sent them.
 pub async fn forward_via_n32f(
     node_id: u64,
     method: &str,
@@ -2233,7 +2255,7 @@ pub async fn forward_via_n32f(
     headers: &[(String, String)],
     body: Option<&[u8]>,
     tls: Option<&N32TlsConfig>,
-) -> Result<(u16, String), ForwardError> {
+) -> Result<HttpResponse, ForwardError> {
     let node = {
         let ctx = sepp_self();
         let context = ctx.read().map_err(|_| "context poisoned".to_string())?;
@@ -2245,35 +2267,32 @@ pub async fn forward_via_n32f(
         .peer_api_root
         .clone()
         .ok_or("Peer apiRoot not configured")?;
-    let headers = with_own_via(headers);
+    let headers = end_to_end(&headers.iter().cloned().collect(), is_connection_header);
+    let headers = with_own_via(&headers);
 
-    let mut prins_request = None;
-    let n32f_body = match node.negotiated_security_scheme {
+    let (prins_ctx, request_id, message) = match node.negotiated_security_scheme {
         SecurityCapability::Prins => {
             let prins_ctx = crate::sbi_path::build_prins_context(node_id)
                 .ok_or("PRINS negotiated but no N32-f security context")?;
             let msg = prins::protect_message(&prins_ctx, method, url, &headers, body)
                 .map_err(|e| format!("PRINS protection failed: {e}"))?;
             let id = peek_meta_data(&msg, "messageId").ok_or("PRINS message without an ID")?;
-            prins_request = Some((prins_ctx, id));
-            serde_json::to_string(&msg).map_err(|e| e.to_string())?
+            let message = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
+            (prins_ctx, id, message)
         }
         SecurityCapability::Tls => {
-            let client = n32_client(&node.receiver, &api_root, tls)?;
+            // A redirect is the consumer NF's to follow, through this SEPP.
+            let client = n32_client(&node.receiver, &api_root, tls)?.without_redirects();
             return forward_in_tls_mode(&node, &client, method, url, &headers, body).await;
         }
         other => return Err(format!("No N32-f security established ({other:?})").into()),
     };
 
     let client = n32_client(&node.receiver, &api_root, tls)?;
-    let (status, resp_body) = post_n32(&client, "/n32f-forward/v1/n32f-process", n32f_body)
+    let (status, answer) = post_n32(&client, "/n32f-forward/v1/n32f-process", message)
         .await
         .map_err(|e| ForwardError::of(&node, &e))?;
-
-    if let Some((prins_ctx, request_id)) = prins_request {
-        return prins_answer(&node, &prins_ctx, request_id, status, &resp_body);
-    }
-    Ok((status, resp_body))
+    prins_answer(&node, &prins_ctx, request_id, status, &answer)
 }
 
 // ============================================================================
@@ -2519,16 +2538,16 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
     let url = path_and_query(&request);
 
     match forward_via_n32f(node.id, &method, &url, &headers, body.as_deref(), None).await {
-        Ok((status, rsp_body)) => {
+        Ok(mut answer) => {
             log::info!(
-                "SBI forward {} -> peer [{}] status={status}",
+                "SBI forward {} -> peer [{}] status={}",
                 logged_method(&method),
-                node.receiver
+                node.receiver,
+                answer.status
             );
-            let mut resp = HttpResponse::with_status(status);
-            resp.http.set_content(rsp_body);
-            resp.http.set_header("Content-Type", "application/json");
-            resp
+            let headers = relayed_response_headers(&answer.http.headers);
+            answer.http.headers = headers.into_iter().collect();
+            answer
         }
         Err(ForwardError::NotSent(e)) => {
             log::error!("SBI forward to peer [{}] failed: {e}", node.receiver);
@@ -3000,6 +3019,46 @@ mod tests {
         let body = answer.http.content.unwrap();
         assert!(body.contains("MANDATORY_IE_MISSING"), "{body}");
         assert!(!body.contains("nnrf-disc"), "{body}");
+    }
+
+    /// What is of one connection is not relayed; everything else is.
+    #[test]
+    fn a_relayed_response_keeps_its_end_to_end_headers() {
+        let kept = [
+            "location",
+            "etag",
+            "retry-after",
+            "content-type",
+            "server",
+            "www-authenticate",
+            "3gpp-sbi-binding",
+            "3gpp-sbi-oci",
+            "3gpp-sbi-target-apiroot",
+            "3gpp-sbi-producer-id",
+        ];
+        let dropped = [
+            "keep-alive",
+            "x-hop",
+            "content-length",
+            "transfer-encoding",
+            "proxy-authenticate",
+            "alt-svc",
+            "x-forwarded-client-cert",
+        ];
+        let mut headers: std::collections::HashMap<String, String> = kept
+            .iter()
+            .chain(&dropped)
+            .map(|name| (name.to_string(), format!("value of {name}")))
+            .collect();
+        headers.insert("connection".to_string(), "keep-alive, X-Hop".to_string());
+        let relayed: std::collections::HashMap<String, String> =
+            end_to_end(&headers, is_response_hop_header)
+                .into_iter()
+                .collect();
+        assert_eq!(relayed.len(), kept.len(), "{relayed:?}");
+        for name in kept {
+            assert_eq!(relayed[name], format!("value of {name}"));
+        }
     }
 
     /// The apiRoot of an absolute URI, which is logged, has no query in it.
@@ -3865,14 +3924,11 @@ mod tests {
         (server, addr, hits)
     }
 
-    /// #1870 / #1915, R26's redirect MAJOR on #1901: an ADMITTED target that
-    /// answers 307 with an off-PLMN Location, or with a cleartext one, does not
-    /// bounce the roaming request (SUPI, bearer) there. Through the real
-    /// `forward_to_target_nf_under` with the production policy, neither host
-    /// sees so much as a TCP connection. The control, a redirect to another
-    /// ADMITTED host, is followed and served, so the zeroes are the policy's.
+    /// #1870 / #1915, #2940: a redirect of the target NF goes back to the
+    /// consumer NF, which has to follow it (TS 29.500 §6.10.9.1). The SEPP itself
+    /// dials none of the targets, admitted or not.
     #[tokio::test]
-    async fn a_redirect_from_an_admitted_target_to_off_plmn_is_not_followed_1870() {
+    async fn a_redirect_of_the_target_nf_is_relayed_and_not_followed_1870() {
         let dir = std::env::temp_dir().join(format!(
             "h2-1870-redir-{}-{}",
             std::process::id(),
@@ -3888,22 +3944,13 @@ mod tests {
         let (_final, final_addr, final_hits) =
             tls_target(&pem, || HttpResponse::with_status(200)).await;
 
-        for (location, followed) in [
+        for location in [
             // Off-PLMN: 127.0.0.1 is no home host and not allowlisted.
-            (
-                format!("https://127.0.0.1:{}/nudm-sdm/v2/x", off_addr.port()),
-                false,
-            ),
+            format!("https://127.0.0.1:{}/nudm-sdm/v2/x", off_addr.port()),
             // Cleartext: http, whatever the host.
-            (
-                format!("http://localhost:{}/nudm-sdm/v2/x", clear_addr.port()),
-                false,
-            ),
-            // Control: another admitted https host.
-            (
-                format!("https://localhost:{}/nudm-sdm/v2/x", final_addr.port()),
-                true,
-            ),
+            format!("http://localhost:{}/nudm-sdm/v2/x", clear_addr.port()),
+            // Another admitted https host.
+            format!("https://localhost:{}/nudm-sdm/v2/x", final_addr.port()),
         ] {
             let loc = location.clone();
             let (_admitted, admitted_addr, admitted_hits) = tls_target(&pem, move || {
@@ -3921,27 +3968,17 @@ mod tests {
                 &format!("https://localhost:{}", admitted_addr.port()),
                 &[("authorization", "Bearer roaming-token")],
             );
-            let before = final_hits.load(std::sync::atomic::Ordering::SeqCst);
-            let (status, _, body) = forward_to_target_nf_under(&rec, &policy).await;
-            let text = body
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default();
+            let (status, headers, _) = forward_to_target_nf_under(&rec, &policy).await;
+            assert_eq!(status, 307, "{location}");
+            let relayed = headers.iter().find(|(name, _)| name == "location");
+            assert_eq!(relayed.map(|(_, v)| v), Some(&location));
             assert_eq!(
                 admitted_hits.load(std::sync::atomic::Ordering::SeqCst),
                 1,
                 "{location}: the admitted host was reached"
             );
-            if followed {
-                assert_eq!(status, 200, "{location}: followed and served: {text}");
-                assert_eq!(
-                    final_hits.load(std::sync::atomic::Ordering::SeqCst),
-                    before + 1
-                );
-            } else {
-                assert_ne!(status, 200, "{location}: not followed: {text}");
-                assert!(text.contains("refused"), "{location}: refused: {text}");
-            }
         }
+        assert_eq!(final_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(
             !was_dialled(&off_plmn),
             "the off-PLMN host must not be dialled"
