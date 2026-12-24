@@ -99,6 +99,12 @@ impl ReorderBuffer {
         out
     }
 
+    /// Every report measured up to here has been released: a later one is late.
+    /// `None` before the first release.
+    pub fn horizon(&self) -> Option<u64> {
+        self.horizon
+    }
+
     pub fn stats(&self) -> ReorderStats {
         self.stats
     }

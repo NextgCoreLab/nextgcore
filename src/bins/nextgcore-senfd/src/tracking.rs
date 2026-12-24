@@ -135,6 +135,17 @@ impl Trackers {
         }
     }
 
+    /// [`Tracker::expire`] on each tracker.
+    pub(crate) fn expire(&mut self, horizon_ms: u64) -> Vec<u64> {
+        match self {
+            Self::One(t) => t.expire(horizon_ms),
+            Self::PerSene { by_sene, .. } => by_sene
+                .values_mut()
+                .flat_map(|t| t.expire(horizon_ms))
+                .collect(),
+        }
+    }
+
     fn each(&self) -> Box<dyn Iterator<Item = &Tracker> + '_> {
         match self {
             Self::One(t) => Box::new(std::iter::once(t)),
@@ -382,7 +393,8 @@ impl Tracking {
         push
     }
 
-    /// Release the reports that are due now and track them; returns each
+    /// Release the reports that are due now and track them, then delete what
+    /// has coasted too long, reports or not; returns each
     /// processed report with what it changed, in processing order. The
     /// caller reads it after the lock is released (nextgsim#451's HINT takes
     /// SEN2's state for it, which ranks before this lock).
@@ -405,9 +417,16 @@ impl Tracking {
                 outcome,
             });
         }
+        let expired = match p.reorder.horizon() {
+            Some(horizon_ms) => p.trackers.expire(horizon_ms),
+            None => Vec::new(),
+        };
+        for id in &expired {
+            log::info!("track obj={id} lost");
+        }
         drop(p);
         if let Some(mut v) = self.verdicts() {
-            for id in out.iter().flat_map(|r| &r.outcome.lost) {
+            for id in out.iter().flat_map(|r| &r.outcome.lost).chain(&expired) {
                 v.forget(*id);
             }
         }
@@ -744,6 +763,55 @@ pub(crate) mod tests {
                 (id(), 4, vec![], vec![(0, 1)]),
             ]
         );
+    }
+
+    /// Every SenE stops reporting (withdrawn, or IDLE): the object goes after
+    /// `max_coast_ms` all the same, with no report to delete it at, and its
+    /// verdict with it. Until then it is listed, moving on.
+    #[test]
+    fn an_object_nobody_reports_on_any_more_goes_after_max_coast() {
+        use TrackingMode::*;
+        let fly = |t: f64| [300.0 + (t - T0 as f64 / 1000.0), 400.0, 20.0];
+        let coast = i64::try_from(TrackerConfig::default().max_coast_ms).unwrap();
+        for mode in [Honest, PerSene, Hold, OneOfOne] {
+            let now = Arc::new(AtomicI64::new(0));
+            let (t, _) = run(mode, &now, T0, &[sene()], 5, &[&fly]);
+            let t = t.with_verdicts();
+            let epoch = MatchedEpoch {
+                horizontal_err_m: 0.1,
+                vertical_err_m: 0.1,
+                inside_95: true,
+            };
+            t.record_epoch(1, clock_ms(T0), &epoch);
+            // The last report was measured 300 ms before T0.
+            let gone = T0 - 300 + coast + 200;
+            for at in (T0..=gone + 1_000).step_by(100) {
+                now.store(at, Ordering::SeqCst);
+                assert!(t.tick().is_empty(), "no report to process");
+                let listed = t.report(clock_ms(at)).len();
+                assert_eq!(
+                    listed,
+                    usize::from(at <= gone),
+                    "{mode:?} at T0 + {}",
+                    at - T0
+                );
+                let known = t.verdict(1, clock_ms(at)).1 > 0;
+                assert_eq!(
+                    known,
+                    at <= gone,
+                    "{mode:?}: the verdict at T0 + {}",
+                    at - T0
+                );
+            }
+            let mut m = String::new();
+            t.render_metrics(&mut m);
+            for line in [
+                "senf_tracker_tracks 0",
+                "senf_tracker_tracks_deleted_total 1",
+            ] {
+                assert!(m.lines().any(|l| l == line), "{mode:?}: {line} in {m}");
+            }
+        }
     }
 
     /// `per-sene`: each SenE that sees the object gives it its own Object Id;

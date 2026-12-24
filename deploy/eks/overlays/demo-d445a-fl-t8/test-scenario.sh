@@ -9,9 +9,120 @@
 # cca.py --self-test: the per-arm AF configs, and (with `cryptography`) that a
 # generated CCA verifies against its JWK.
 # test-sidecar.sh: the AF sidecar against stubs.
+# Then what the scenario leaves behind (#2639): d445a_main against a stand-in
+# kubectl and python3, ended by a signal, by a failure or at its end.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 bash -n "${here}/scenario.sh"
 python3 "${here}/checks.py" --self-test
 python3 "${here}/cca.py" --self-test
 "${here}/test-sidecar.sh"
+
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+n=0
+ok() { n=$((n + 1)); echo "ok ${n} - $1"; }
+not_ok() { echo "not ok - $1" >&2; exit 1; }
+# The stand-in cluster keeps the policy as the file ${FAKE}/policy and writes each
+# command to calls.log. ${FAKE}/signal-at-{policy,keys} hold a signal to send to
+# the scenario, right after the policy's apply or once the keys exist.
+mkdir "${work}/bin"
+cat >"${work}/bin/kubectl" <<'SH'
+#!/usr/bin/env bash
+line="$*"
+echo "${line}" >>"${FAKE}/calls.log"
+[[ "${line}" == "-n nextg-demo "* ]] || { echo "stand-in kubectl: ${line}" >&2; exit 1; }
+case "${line#-n nextg-demo }" in
+  "get networkpolicy d445a-udm-not-to-amf "*)
+    [[ ! -e "${FAKE}/no-read" ]] || { echo "forbidden" >&2; exit 1; }
+    [[ ! -e "${FAKE}/policy" ]] || echo networkpolicy.networking.k8s.io/d445a-udm-not-to-amf ;;
+  "delete networkpolicy d445a-udm-not-to-amf "*)
+    if [[ -e "${FAKE}/no-delete" ]]; then echo "forbidden" >&2; exit 1; fi
+    if [[ -e "${FAKE}/slow-delete" ]]; then rm "${FAKE}/slow-delete"; echo "timed out" >&2; exit 1; fi
+    rm -f "${FAKE}/policy" ;;
+  "apply -f -")
+    body="$(cat)"
+    [[ "${body}" == *"kind: NetworkPolicy"* ]] || exit 0
+    grep -qx '  name: d445a-udm-not-to-amf' <<<"${body}" || { echo "another policy" >&2; exit 1; }
+    : >"${FAKE}/policy"
+    if [[ -e "${FAKE}/signal-at-policy" ]]; then kill -s "$(cat "${FAKE}/signal-at-policy")" "${PPID}"; fi
+    [[ ! -e "${FAKE}/apply-fails" ]] || { echo "timeout" >&2; exit 1; } ;;
+  "create configmap d445a-cca-trusted "*)
+    if [[ -e "${FAKE}/signal-at-keys" ]]; then kill -s "$(cat "${FAKE}/signal-at-keys")" "${PPID}"; fi ;;
+  *"addr show uesimtun0"*) echo 10.45.0.2 ;;
+esac
+SH
+# Stands for cca.py and checks.py: `keygen` writes a key and notes where.
+cat >"${work}/bin/python3" <<'SH'
+#!/usr/bin/env bash
+case "$2" in
+  keygen) echo "$3" >"${FAKE}/keys-dir"; echo secret >"$3/$4.key"; echo '{}' >"$3/$4.jwk" ;;
+  *) exit 1 ;;
+esac
+SH
+chmod +x "${work}/bin/kubectl" "${work}/bin/python3"
+# play NAME ARM [FILE...]: one run of the arm with these files in the stand-in's
+# directory; its status in RC, its output in OUTPUT. The clock jumps 100 s at each
+# look, so that a wait for something the stand-in never says ends at once.
+play() {
+  local fake="${work}/$1.fake" f
+  mkdir -p "${fake}"
+  for f in "${@:3}"; do printf '%s\n' "${f#*=}" >"${fake}/${f%%=*}"; done
+  OUTPUT="${work}/$1.out" RC=0
+  # shellcheck disable=SC2016  # expanded by the inner bash
+  PATH="${work}/bin:${PATH}" FAKE="${fake}" NAMESPACE=nextg-demo DEMO_MODE=t8-exclusion D445A_ARM="$2" OUT="${work}/$1" \
+    bash -c 'sleep() { :; }
+      date() { if [[ "$*" == +%s ]]; then echo x >>"${FAKE}/clock"; echo $(($(wc -l <"${FAKE}/clock") * 100)); else command date "$@"; fi; }
+      . "$1"; d445a_main; exit $?' _ "${here}/scenario.sh" >"${OUTPUT}" 2>&1 || RC=$?
+  POLICY="${fake}/policy" CALLS="${fake}/calls.log" KEYS="$(cat "${fake}/keys-dir" 2>/dev/null || true)"
+}
+policy_gone() { [[ ! -e "${POLICY}" ]] && grep -q 'delete networkpolicy' "${CALLS}"; }
+keys_gone() { [[ -n "${KEYS}" && ! -e "${KEYS}" ]]; }
+for sig in HUP:129 INT:130 TERM:143; do
+  play "policy-${sig%:*}" udm-fallback "signal-at-policy=${sig%:*}"
+  { policy_gone && [[ "${RC}" == "${sig#*:}" && -z "${KEYS}" ]]; } \
+    && ok "SIG${sig%:*} right after the apply: the policy is deleted" || not_ok "SIG${sig%:*} after the apply: rc ${RC}, $(cat "${OUTPUT}")"
+  play "keys-${sig%:*}" udm-fallback "signal-at-keys=${sig%:*}"
+  { policy_gone && [[ "${RC}" == "${sig#*:}" ]]; } \
+    && ok "SIG${sig%:*} with policy and keys: the policy is deleted" || not_ok "SIG${sig%:*} with both, policy: rc ${RC}, $(cat "${OUTPUT}")"
+  keys_gone && ok "SIG${sig%:*} with policy and keys: the keys are removed" || not_ok "SIG${sig%:*} with both, keys: ${KEYS}"
+done
+play whole udm-fallback
+{ policy_gone && keys_gone && [[ "${RC}" == 1 ]] && grep -q 'checks.py udm-fallback' "${OUTPUT}"; } \
+  && ok "a run to the end leaves neither" || not_ok "a run to the end: rc ${RC}, $(cat "${OUTPUT}")"
+play other main signal-at-keys=TERM
+{ keys_gone && [[ "${RC}" == 143 ]] && ! grep -q 'delete networkpolicy' "${CALLS}"; } \
+  && ok "another arm removes its keys and deletes no policy" || not_ok "arm main: rc ${RC}, $(cat "${OUTPUT}")"
+play cut udm-fallback apply-fails signal-at-keys=TERM
+policy_gone && ok "an apply that failed half-way is cleaned up" || not_ok "a failed apply"
+play slow udm-fallback slow-delete signal-at-keys=TERM
+{ policy_gone && ! grep -q 'is still in' "${OUTPUT}"; } && ok "a delete that fails once is tried again" || not_ok "a slow delete"
+play kept udm-fallback no-delete signal-at-keys=TERM
+{ [[ -e "${POLICY}" && "${RC}" == 143 ]] && keys_gone \
+  && grep -q 'FAIL: NetworkPolicy d445a-udm-not-to-amf is still in nextg-demo' "${OUTPUT}"; } \
+  && ok "a failed delete names the policy, and the keys still go" || not_ok "a failed delete: rc ${RC}, $(cat "${OUTPUT}")"
+# The handler alone, on a run that would have passed; the halves set in the other
+# order too.
+handler() {   # RC, after SETUP in a shell that then exits 0
+  local rc=0
+  # shellcheck disable=SC2016  # expanded by the inner bash
+  PATH="${work}/bin:${PATH}" FAKE="${work}/$1.fake" NAMESPACE=nextg-demo \
+    bash -c 'sleep() { :; }; . "$1"; trap d445a_cleanup EXIT; eval "$2"; exit 0' _ "${here}/scenario.sh" "$2" >/dev/null 2>&1 || rc=$?
+  echo "${rc}"
+}
+[[ "$(handler kept 'D445A_POLICY_SET=1')" == 1 ]] \
+  && ok "a failed delete fails a run that passed" || not_ok "a failed delete passes"
+mkdir "${work}/order.fake" "${work}/order.keys"; : >"${work}/order.fake/policy"
+{ [[ "$(handler order "D445A_KEYS='${work}/order.keys'; D445A_POLICY_SET=1")" == 0 ]] \
+  && [[ ! -e "${work}/order.keys" && ! -e "${work}/order.fake/policy" ]]; } \
+  && ok "keys set before the policy: both go, and the run still passes" || not_ok "keys first"
+for arm in main probe gates no-t8 freeze-global leak-raw nat-on nefd-down udm-fallback eth0; do
+  play "left-${arm}" "${arm}" policy
+  { [[ -e "${POLICY}" && "${RC}" == 1 ]] && grep -q 'of an earlier run is still in nextg-demo' "${OUTPUT}" \
+    && [[ "$(wc -l <"${CALLS}" | tr -d ' ')" == 1 ]]; } \
+    && ok "arm ${arm}: a policy left behind ends the run at once, untouched" || not_ok "arm ${arm}, a leftover: rc ${RC}, $(cat "${OUTPUT}")"
+done
+play unread main no-read
+{ [[ "${RC}" == 1 ]] && grep -q 'cannot read whether NetworkPolicy' "${OUTPUT}"; } \
+  && ok "a policy that cannot be read ends the run" || not_ok "unreadable: rc ${RC}"
+echo "1..${n} all passed"
