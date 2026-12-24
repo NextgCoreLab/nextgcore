@@ -4371,7 +4371,9 @@ impl DataPlaneStats {
         self.drops_by_reason[reason as usize].load(Ordering::Relaxed)
     }
 
-    /// Count one dropped packet against `reason` (#1345): the total, the reason, and
+    /// Count one dropped packet against `reason` (#1345), and log it. This is the only
+    /// log a dropped packet gets (#2762): a line of its own next to this call is one for
+    /// each packet anybody sends. Counted are the total, the reason, and
     /// the legacy `spoofed`/`oversize` counters for those two reasons.
     ///
     /// Logs the first drop of each reason at info (reason and count only) and later
@@ -5128,10 +5130,6 @@ impl DataPlane {
                 // once (TS 23.527 §5.3.3.1), so none is sent for a while (§4.3.2).
                 let held_back = self.started.elapsed() < self.error_indication_holdoff;
                 if header.teid != 0 && !held_back {
-                    log::warn!(
-                        "G-PDU for unknown TEID 0x{:x} from {from} — sending Error Indication",
-                        header.teid
-                    );
                     // §7.3.1: the destination address of the offending G-PDU, so
                     // the address of the socket it arrived on (#985).
                     let local = if from.is_ipv6() {
@@ -5210,7 +5208,6 @@ impl DataPlane {
                             );
                         }
                         Err(e) => {
-                            log::warn!("GTP-U forward to {to} failed: {e}");
                             self.stats.record_drop(DropReason::SendError, || {
                                 format!(
                                     "relay from TEID 0x{:x} to {to} TEID 0x{teid:x}: {e}",
@@ -5248,13 +5245,10 @@ impl DataPlane {
                     ip_payload[15],
                 );
                 if src_ip != ue_ip {
-                    log::warn!(
-                        "UL source spoofing on TEID 0x{:x}: inner src {src_ip} != UE IP {ue_ip} — dropped",
-                        header.teid
-                    );
                     self.stats.record_drop(DropReason::Spoofed, || {
                         format!(
-                            "UL TEID 0x{:x} from {from}: {}",
+                            "UL TEID 0x{:x} from {from}: inner source is not the UE's \
+                             {ue_ip}: {}",
                             header.teid,
                             describe_tuple(pkt_tuple.as_ref())
                         )
@@ -5274,14 +5268,11 @@ impl DataPlane {
         // header and any other version are no packet of this UE either.
         if let Some(prefix) = session.ue_ipv6().filter(|_| !downlink) {
             if let Some(why) = ipv6_session_source_refusal(ip_payload, prefix, session.ue_ipv4()) {
-                log::warn!(
-                    "UL source spoofing on TEID 0x{:x}: {why} (UE prefix {}/{}) — dropped",
-                    header.teid,
-                    prefix.prefix,
-                    prefix.len
-                );
                 self.stats.record_drop(DropReason::Spoofed, || {
-                    format!("UL TEID 0x{:x} from {from}: {why}", header.teid)
+                    format!(
+                        "UL TEID 0x{:x} from {from}: {why} (UE prefix {}/{})",
+                        header.teid, prefix.prefix, prefix.len
+                    )
                 });
                 return;
             }
@@ -5457,7 +5448,6 @@ impl DataPlane {
 
         if ret < 0 {
             let err = io::Error::last_os_error();
-            log::error!("TUN write failed: {err}");
             self.stats.record_drop(DropReason::TunWriteError, || {
                 format!("UL TEID 0x{:x}: {err}", header.teid)
             });
@@ -5704,13 +5694,10 @@ impl DataPlane {
             match self.gtpu_socket6.as_deref() {
                 Some(s) => s,
                 None => {
-                    log::warn!(
-                        "DL G-PDU to IPv6 gNB {gnb_addr} dropped: no IPv6 GTP-U socket \
-                         (start upfd with --gtpu-addr6)"
-                    );
                     self.stats.record_drop(DropReason::NoGtpuSocket, || {
                         format!(
-                            "DL SEID 0x{:x} to {gnb_addr} TEID 0x{dl_teid:x}: {}",
+                            "DL SEID 0x{:x} to {gnb_addr} TEID 0x{dl_teid:x}, no IPv6 GTP-U \
+                             socket (--gtpu-addr6): {}",
                             session.upf_seid,
                             describe_tuple(dl_pkt_tuple.as_ref())
                         )
@@ -5741,7 +5728,6 @@ impl DataPlane {
                 );
             }
             Err(e) => {
-                log::error!("GTP-U send failed: {e}");
                 self.stats.record_drop(DropReason::SendError, || {
                     format!(
                         "DL SEID 0x{:x} to {gnb_addr} TEID 0x{dl_teid:x}: {e}",
@@ -5926,7 +5912,6 @@ impl DataPlane {
                     self.stats.dl_bytes.fetch_add(len, Ordering::Relaxed);
                 }
                 Err(e) => {
-                    log::error!("GTP-U send failed while flushing DL buffer: {e}");
                     self.stats.record_drop(DropReason::SendError, || {
                         format!(
                             "DL buffer flush, SEID 0x{upf_seid:x} to {addr} TEID 0x{teid:x}: {e}"
@@ -6649,7 +6634,6 @@ impl DataPlane {
                 self.stats.ul_bytes.fetch_add(len, Ordering::Relaxed);
             }
             Err(e) => {
-                log::warn!("GTP-U forward to {to} failed: {e}");
                 self.stats.record_drop(DropReason::SendError, || {
                     format!("I-UPF forward to {to} TEID 0x{:x}: {e}", fwd.teid)
                 });
@@ -12691,6 +12675,61 @@ mod tests {
         rig.ul(&gpdu).await;
         assert!(rig.gnb_received(1000).await, "after the period");
         rig.assert_only(DropReason::UnknownTeid, 2);
+    }
+
+    /// #2762: dropped packets do not each write a log line. 1000 G-PDUs on an unknown
+    /// TEID, 1000 with another inner source and 1000 unmatched Error Indications give
+    /// one line for each reason, without an address; the counters stay exact.
+    ///
+    /// REVERT-VERIFIED: with the `log::warn!` for an unknown TEID back, 1003 lines.
+    #[tokio::test]
+    async fn dropped_packets_give_a_bounded_number_of_log_lines_2762() {
+        let rig = drop_rig().await;
+        let spoofed = rig.ul_gpdu(Ipv4Addr::new(10, 45, 99, 99));
+        let unknown = encapsulate_dl_gpdu(&[0x45; 20], 0x0002_2762, None);
+        let ei = build_gtpu_error_indication(0x0002_2762, rig.gnb_addr.ip());
+        LOGGED.with(|l| *l.borrow_mut() = Some(Vec::new()));
+        // Fails when another logger is set, and the count of lines below then too.
+        let _ = log::set_logger(&ThreadLog);
+        log::set_max_level(log::LevelFilter::Info);
+        for _ in 0..1000 {
+            rig.ul(&unknown).await;
+            rig.ul(&spoofed).await;
+            rig.ul(&ei).await;
+        }
+        let lines = LOGGED.with(|l| l.borrow_mut().take()).unwrap();
+        assert_eq!(lines.len(), 3, "{:?}", &lines[..lines.len().min(5)]);
+        assert!(!lines.iter().any(|l| l.contains("10.45.")), "{lines:?}");
+        for reason in [
+            DropReason::UnknownTeid,
+            DropReason::Spoofed,
+            DropReason::UnmatchedErrorIndication,
+        ] {
+            assert_eq!(rig.dp.stats.drops(reason), 1000, "{reason:?}");
+        }
+    }
+
+    thread_local! {
+        /// The lines this thread logged, while a test collects them.
+        static LOGGED: std::cell::RefCell<Option<Vec<String>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Collects a thread's own log lines, so that tests running beside it do not count.
+    struct ThreadLog;
+
+    impl log::Log for ThreadLog {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            LOGGED.with(|l| l.borrow().is_some())
+        }
+        fn log(&self, record: &log::Record) {
+            LOGGED.with(|l| {
+                if let Some(lines) = l.borrow_mut().as_mut() {
+                    lines.push(record.args().to_string());
+                }
+            });
+        }
+        fn flush(&self) {}
     }
 
     /// #2234: a G-PDU with TEID 0 carrying a UE's source address is discarded
