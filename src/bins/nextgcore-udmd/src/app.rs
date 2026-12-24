@@ -4386,7 +4386,8 @@ mod tests {
 
     /// #1866: the NRF grants an `nudm-ueau` token only to the types listed on the
     /// NFService (TS 29.510 Table 6.1.6.2.3-1), so the profile must carry
-    /// `["AUSF"]` there, and nowhere else narrower than the profile-level list.
+    /// `["AUSF"]` there, and nowhere else narrower than the UDM's default list. The
+    /// profile adds the NWDAF to that list, which no service does (#2699).
     #[test]
     fn the_profile_offers_nudm_ueau_to_the_ausf_only_1866() {
         let profile = build_udm_nf_profile(
@@ -4402,7 +4403,8 @@ mod tests {
             .expect("nudm-ueau registered");
         assert_eq!(ueau["allowedNfTypes"], serde_json::json!(["AUSF"]));
         for s in services.iter().filter(|s| s["serviceName"] != "nudm-ueau") {
-            assert!(s.get("allowedNfTypes").is_none(), "{s}");
+            let consumers = &crate::context::NfProfileConfig::default().allowed_nf_types;
+            assert_eq!(s["allowedNfTypes"], serde_json::json!(consumers), "{s}");
         }
         // The profile-level list must still admit the AUSF, or nothing could
         // authenticate (the NRF ANDs both levels).
@@ -8218,7 +8220,8 @@ mod tests {
         assert_eq!(profile["heartBeatTimer"], 10);
         assert_eq!(
             profile["allowedNfTypes"],
-            serde_json::json!(["AMF", "SMF", "AUSF", "PCF", "SCP", "UDR"])
+            serde_json::json!(["AMF", "SMF", "AUSF", "PCF", "SCP", "UDR", "NWDAF"]),
+            "#2699: the NWDAF gets the UDM's status"
         );
 
         // Configured knobs reach the wire.

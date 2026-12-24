@@ -131,6 +131,10 @@ pub fn build_udm_nf_profile(
     for name in nextgcore_sbi::nf_profiles::narrow_services_to_profile(&mut profile) {
         log::warn!("{name} is not registered: allowed_nf_types admits none of its consumers");
     }
+    // A list that differs from the default is the operator's own: registered as it is.
+    if config.allowed_nf_types == NfProfileConfig::default().allowed_nf_types {
+        profile = nextgcore_sbi::nf_profiles::visible_to_nwdaf(profile);
+    }
     profile
 }
 

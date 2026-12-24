@@ -39,37 +39,39 @@ pub fn build_nf_profile(
     sbi_port: u16,
     scheme: nextgcore_sbi::types::UriScheme,
 ) -> serde_json::Value {
-    nextgcore_sbi::nf_addressing::classify_profile_host(
-        serde_json::json!({
-            "nfInstanceId": nf_instance_id,
-            "nfType": nextgcore_sbi::types::NfType::Senf.to_str(),
-            "nfStatus": "REGISTERED",
-            "ipv4Addresses": [sbi_addr],
-            "allowedNfTypes": ALLOWED_NF_TYPES,
-            "heartBeatTimer": 10,
-            "nfServices": [
-                {
-                    "serviceInstanceId": format!("{nf_instance_id}-{NSENF_SERVICE}"),
-                    "serviceName": NSENF_SERVICE,
-                    "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.0.0"}],
-                    "scheme": scheme.as_str(),
-                    "nfServiceStatus": "REGISTERED",
-                    "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}],
-                    "allowedNfTypes": ALLOWED_NF_TYPES
-                },
-                {
-                    "serviceInstanceId": format!("{nf_instance_id}-{SEN2_SERVICE}"),
-                    "serviceName": SEN2_SERVICE,
-                    "versions": [{"apiVersionInUri": "v0", "apiFullVersion": "0.1.0"}],
-                    "scheme": scheme.as_str(),
-                    "nfServiceStatus": "REGISTERED",
-                    "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}],
-                    "allowedNfTypes": SEN2_ALLOWED_NF_TYPES,
-                    "customInfo": {"nonNormative": SEN2_NOTE}
-                }
-            ]
-        }),
-        sbi_addr,
+    nextgcore_sbi::nf_profiles::visible_to_nwdaf(
+        nextgcore_sbi::nf_addressing::classify_profile_host(
+            serde_json::json!({
+                "nfInstanceId": nf_instance_id,
+                "nfType": nextgcore_sbi::types::NfType::Senf.to_str(),
+                "nfStatus": "REGISTERED",
+                "ipv4Addresses": [sbi_addr],
+                "allowedNfTypes": ALLOWED_NF_TYPES,
+                "heartBeatTimer": 10,
+                "nfServices": [
+                    {
+                        "serviceInstanceId": format!("{nf_instance_id}-{NSENF_SERVICE}"),
+                        "serviceName": NSENF_SERVICE,
+                        "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.0.0"}],
+                        "scheme": scheme.as_str(),
+                        "nfServiceStatus": "REGISTERED",
+                        "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}],
+                        "allowedNfTypes": ALLOWED_NF_TYPES
+                    },
+                    {
+                        "serviceInstanceId": format!("{nf_instance_id}-{SEN2_SERVICE}"),
+                        "serviceName": SEN2_SERVICE,
+                        "versions": [{"apiVersionInUri": "v0", "apiFullVersion": "0.1.0"}],
+                        "scheme": scheme.as_str(),
+                        "nfServiceStatus": "REGISTERED",
+                        "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}],
+                        "allowedNfTypes": SEN2_ALLOWED_NF_TYPES,
+                        "customInfo": {"nonNormative": SEN2_NOTE}
+                    }
+                ]
+            }),
+            sbi_addr,
+        ),
     )
 }
 
@@ -171,7 +173,7 @@ mod tests {
                 "nfType": "SENF",
                 "nfStatus": "REGISTERED",
                 "ipv4Addresses": ["10.0.0.5"],
-                "allowedNfTypes": ["AF", "NEF", "SCP"],
+                "allowedNfTypes": ["AF", "NEF", "SCP", "NWDAF"],
                 "heartBeatTimer": 10,
                 "nfServices": [{
                     "serviceInstanceId": "senf-1-nsenf-sensing",

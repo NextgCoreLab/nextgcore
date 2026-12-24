@@ -3979,7 +3979,10 @@ fn build_nf_profile(
     if ueid::serving() {
         ueid::admit_af(&mut profile);
     }
-    nextgcore_sbi::nf_addressing::classify_profile_host(profile, sbi_addr)
+    nextgcore_sbi::nf_addressing::classify_profile_host(
+        nextgcore_sbi::nf_profiles::visible_to_nwdaf(profile),
+        sbi_addr,
+    )
 }
 
 /// Register NEF with NRF (PUT /nnrf-nfm/v1/nf-instances/{id}, nwdafd
@@ -4618,10 +4621,10 @@ mod tests {
         assert_eq!(profile["nfType"], "NEF");
         assert_eq!(profile["nfStatus"], "REGISTERED");
         // #2141: the UCMF discovers the NEF to type a NEF provisioner. #2271: the
-        // GMLC and the LMF consume nnef-ueid.
+        // GMLC and the LMF consume nnef-ueid. #2699: the NWDAF gets the status.
         assert_eq!(
             profile["allowedNfTypes"],
-            serde_json::json!(["AF", "AMF", "UDM", "SCP", "UCMF", "GMLC", "LMF"])
+            serde_json::json!(["AF", "AMF", "UDM", "SCP", "UCMF", "GMLC", "LMF", "NWDAF"])
         );
         // #2271: Nnef_UEId (TS 29.591 §5.6), for the GMLC and the LMF only.
         assert_eq!(profile["nfServices"][1]["serviceName"], "nnef-ueid");
