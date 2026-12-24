@@ -510,6 +510,22 @@ pub struct AmfSubscription {
     pub n2_token: CallbackToken,
     /// Start order, for evicting the oldest.
     seq: u64,
+    /// The store key of the subscription this one is created to replace (#3084).
+    replaces: Option<String>,
+    /// When it was replaced and its unsubscribe began.
+    retired_at: Option<std::time::Instant>,
+}
+
+/// How long the tokens of a replaced subscription are still admitted (#3084), for
+/// a notification the AMF sent on it just before it was unsubscribed.
+const RETIRED_SUBSCRIPTION_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl AmfSubscription {
+    /// Whether it was replaced so long ago that its tokens are refused.
+    fn is_over(&self) -> bool {
+        self.retired_at
+            .is_some_and(|t| t.elapsed() >= RETIRED_SUBSCRIPTION_GRACE)
+    }
 }
 
 /// The start order of [`AmfSubscription`]s.
@@ -1938,8 +1954,12 @@ impl LmfContext {
     /// Start a subscription for `key` (#1518): mint its callback tokens and hold
     /// them, so the AMF's notifications are admitted from the moment it has the
     /// URIs (it may notify before its 201 reaches this LMF). `None` when `key`
-    /// already has a subscription, created or in flight: one create per key at a
-    /// time, and the in-flight one serves both callers.
+    /// has one in flight: one create per key at a time, and it serves both callers.
+    ///
+    /// #3084: a UE's subscription that exists is replaced, because the AMF may have
+    /// dropped it with the UE context and nothing tells this LMF. The old one stays
+    /// admitted while the new one is created, and comes back if that fails. The
+    /// non-UE one belongs to no UE context, so it is kept (`None`).
     ///
     /// At [`MAX_AMF_SUBSCRIPTIONS`] the oldest created entry is evicted (its tokens
     /// stop being admitted) and returned, so the caller can unsubscribe it at its
@@ -1952,9 +1972,12 @@ impl LmfContext {
         ue_context_id: Option<&str>,
     ) -> Option<(SubscriptionStart, Option<AmfSubscription>)> {
         let mut subs = self.amf_subscriptions.write().ok()?;
-        if subs.contains_key(key) {
-            return None;
-        }
+        subs.retain(|_, s| !s.is_over());
+        let mut replaces = match subs.get(key) {
+            Some(s) if s.subscription_id.is_none() || ue_context_id.is_none() => return None,
+            Some(s) => Some(format!("{key}#{}", s.seq)),
+            None => None,
+        };
         let mut evicted = None;
         if subs.len() >= MAX_AMF_SUBSCRIPTIONS {
             let oldest = subs
@@ -1962,7 +1985,16 @@ impl LmfContext {
                 .filter(|(_, s)| s.subscription_id.is_some())
                 .min_by_key(|(_, s)| s.seq)
                 .map(|(k, _)| k.clone())?;
-            evicted = subs.remove(&oldest);
+            if oldest == key {
+                replaces = None;
+            }
+            // A replaced one is unsubscribed already.
+            evicted = subs.remove(&oldest).filter(|s| s.retired_at.is_none());
+        }
+        if let Some(old_key) = &replaces {
+            if let Some(old) = subs.remove(key) {
+                subs.insert(old_key.clone(), old);
+            }
         }
         let sub = AmfSubscription {
             subscription_id: None,
@@ -1971,6 +2003,8 @@ impl LmfContext {
             n1_token: ue_context_id.map(|_| CallbackToken::mint()),
             n2_token: CallbackToken::mint(),
             seq: AMF_SUBSCRIPTION_SEQ.fetch_add(1, Ordering::Relaxed),
+            replaces,
+            retired_at: None,
         };
         let start = SubscriptionStart {
             n1_token: sub.n1_token.clone(),
@@ -2003,27 +2037,55 @@ impl LmfContext {
         }
     }
 
+    /// The subscription `start` replaced for `key` (#3084), for the caller to
+    /// unsubscribe, once `start`'s own is created. Its tokens are admitted for
+    /// [`RETIRED_SUBSCRIPTION_GRACE`] more.
+    pub fn amf_subscription_retire_replaced(
+        &self,
+        key: &str,
+        start: &SubscriptionStart,
+    ) -> Option<AmfSubscription> {
+        let mut subs = self.amf_subscriptions.write().ok()?;
+        let old_key = subs
+            .get_mut(key)
+            .filter(|s| s.seq == start.seq)?
+            .replaces
+            .take()?;
+        let old = subs.get_mut(&old_key)?;
+        old.retired_at = Some(std::time::Instant::now());
+        Some(old.clone())
+    }
+
     /// The create `start` began for `key` ended without a subscription: it
     /// failed, or the task running it was cancelled (#1518, R8 M2). Forget the
     /// entry if it is still that start's and still in flight, so the key can be
-    /// subscribed again and the entry does not hold a cap slot forever.
+    /// subscribed again and the entry does not hold a cap slot forever. The
+    /// subscription it was to replace takes its place again.
     pub fn amf_subscription_abandon(&self, key: &str, start: &SubscriptionStart) {
         if let Ok(mut subs) = self.amf_subscriptions.write() {
             if subs
                 .get(key)
                 .is_some_and(|s| s.seq == start.seq && s.subscription_id.is_none())
             {
-                subs.remove(key);
+                let old = subs
+                    .remove(key)
+                    .and_then(|s| s.replaces)
+                    .and_then(|old_key| subs.remove(&old_key));
+                if let Some(old) = old {
+                    subs.insert(key.to_string(), old);
+                }
             }
         }
     }
 
     /// Forget the subscription for `key`: its create failed, or the AMF no longer
     /// knows the UE (404, so it holds no subscription for it either). Its tokens
-    /// are no longer admitted, and the next request subscribes again.
+    /// are no longer admitted, and the next request subscribes again. The ones it
+    /// replaced go with it.
     pub fn amf_subscription_forget(&self, key: &str) {
         if let Ok(mut subs) = self.amf_subscriptions.write() {
-            subs.remove(key);
+            let replaced = format!("{key}#");
+            subs.retain(|k, _| k != key && !k.starts_with(&replaced));
         }
     }
 
@@ -2035,7 +2097,7 @@ impl LmfContext {
         // Every entry is compared, in constant time, so the answer's timing does
         // not depend on which (if any) holds the token.
         let mut found = None;
-        for s in subs.values() {
+        for s in subs.values().filter(|s| !s.is_over()) {
             let held = match kind {
                 NotifyKind::N1 => s.n1_token.as_ref(),
                 NotifyKind::N2 => Some(&s.n2_token),
@@ -2069,7 +2131,8 @@ impl LmfContext {
 
     /// #2085: forget every created AMF subscription and return each one's AMF
     /// and resource path, so shutdown can unsubscribe them. Entries still in
-    /// flight are left alone (their create commits or abandons them).
+    /// flight are left alone (their create commits or abandons them), and so are
+    /// replaced ones, which are unsubscribed already.
     pub fn amf_subscriptions_take_created(
         &self,
     ) -> Vec<(crate::namf_client::DiscoveredAmf, String)> {
@@ -2078,7 +2141,7 @@ impl LmfContext {
         };
         let created: Vec<String> = subs
             .iter()
-            .filter(|(_, s)| s.subscription_id.is_some())
+            .filter(|(_, s)| s.subscription_id.is_some() && s.retired_at.is_none())
             .map(|(k, _)| k.clone())
             .collect();
         created
@@ -4073,6 +4136,72 @@ mod tests_real_solve {
         }
         assert!(full.amf_subscription_begin("p-new", &amf, None).is_none());
         assert_eq!(full.amf_subscription_count(), MAX_AMF_SUBSCRIPTIONS);
+    }
+
+    /// #3084: a UE's subscription is replaced on the next start. The old token is
+    /// admitted until the new subscription exists and a grace time has passed, and a
+    /// create that fails leaves the old subscription in place.
+    #[test]
+    fn a_ue_subscription_is_replaced_1_create_at_a_time() {
+        let ctx = LmfContext::new();
+        let amf = crate::namf_client::DiscoveredAmf {
+            host: "10.0.0.1".into(),
+            port: 80,
+            scheme: "http".into(),
+            nf_instance_id: None,
+        };
+        let (key, ue) = ("10.0.0.1:80|imsi-1", Some("imsi-1"));
+        let admitted = |s: &SubscriptionStart| {
+            ctx.notify_subscriber(NotifyKind::N2, s.n2_token.as_str())
+                .is_some_and(|o| o.serves(ue))
+        };
+        let begin = || ctx.amf_subscription_begin(key, &amf, ue).map(|(s, _)| s);
+
+        let first = begin().unwrap();
+        assert!(ctx.amf_subscription_created(key, &first, "s-1"));
+        assert!(ctx.amf_subscription_retire_replaced(key, &first).is_none());
+
+        // The create fails: the first one is back.
+        let failed = begin().expect("the first is replaced");
+        assert!(begin().is_none(), "one create at a time");
+        assert!(admitted(&first) && admitted(&failed));
+        ctx.amf_subscription_abandon(key, &failed);
+        assert!(!admitted(&failed));
+        assert_eq!(ctx.amf_subscription_get(key).as_deref(), Some("s-1"));
+
+        // It succeeds: the first one is handed out to be unsubscribed.
+        let second = begin().unwrap();
+        assert!(ctx.amf_subscription_created(key, &second, "s-2"));
+        let old = ctx.amf_subscription_retire_replaced(key, &second).unwrap();
+        assert_eq!(old.subscription_id.as_deref(), Some("s-1"));
+        assert_eq!(ctx.amf_subscription_get(key).as_deref(), Some("s-2"));
+        assert!(admitted(&first) && admitted(&second));
+        for s in ctx.amf_subscriptions.write().unwrap().values_mut() {
+            s.retired_at = s.retired_at.map(|t| t - RETIRED_SUBSCRIPTION_GRACE);
+        }
+        assert!(!admitted(&first), "its grace time is over");
+
+        // Forgetting drops the current one and the one it replaces.
+        let third = begin().unwrap();
+        assert_eq!(ctx.amf_subscription_count(), 2, "the first is gone");
+        ctx.amf_subscription_forget(key);
+        assert!(!admitted(&second) && !admitted(&third));
+        assert_eq!(ctx.amf_subscription_count(), 0);
+
+        // Shutdown unsubscribes the current one only.
+        let fourth = begin().unwrap();
+        assert!(ctx.amf_subscription_created(key, &fourth, "s-4"));
+        let fifth = begin().unwrap();
+        assert!(ctx.amf_subscription_created(key, &fifth, "s-5"));
+        ctx.amf_subscription_retire_replaced(key, &fifth).unwrap();
+        let taken = ctx.amf_subscriptions_take_created();
+        assert_eq!(taken.len(), 1, "{taken:?}");
+        assert!(taken[0].1.ends_with("/s-5"));
+
+        // The non-UE one is kept.
+        let (non_ue, _) = ctx.amf_subscription_begin("non-ue", &amf, None).unwrap();
+        assert!(ctx.amf_subscription_created("non-ue", &non_ue, "n-1"));
+        assert!(ctx.amf_subscription_begin("non-ue", &amf, None).is_none());
     }
 
     #[test]

@@ -10230,6 +10230,81 @@ mod positioning_chain_strict_peer {
         let _ = nrf_server.stop().await;
     }
 
+    /// #3084: amfd drops a UE's N1N2 subscriptions with the UE context, e.g. when
+    /// the UE registers again, and still accepts transfers for it. The next
+    /// DetermineLocation gets the UE's answer all the same: it is delivered here to
+    /// the callback URI amfd holds, through this LMF's router and its token check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_positioning_chain_survives_a_new_registration_of_the_ue() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _serial = chain_lock().lock().await;
+        let supi = "imsi-001010000030840".to_string();
+        lmf_context_init(1024);
+        prime_lmf_self();
+        seed_amf_connected_ue(&supi);
+        seed_capabilities_reported(&supi);
+        let (amf_server, nrf_server, mut tap_rx) = start_positioning_harness(supi.clone()).await;
+        let held = || {
+            let amf = amf_self();
+            let g = amf.read().unwrap();
+            g.n1n2_subscription_count(&supi)
+        };
+
+        for what in ["the first request", "the one after a new registration"] {
+            // It empties the store of positions, so each request measures.
+            lmf_context_init(1024);
+            lmf_self().read().unwrap().set_cell_coord(
+                "pci-77",
+                crate::positioning::TrpCoord::new(40.1, -74.5, 0.0),
+            );
+            let req = SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
+                format!(
+                    r#"{{"supi":"{supi}","ecgi":{{"plmnId":{{"mcc":"001","mnc":"01"}},
+                        "eutraCellId":"0000001"}}}}"#
+                ),
+                "application/json",
+            );
+            let det = tokio::spawn(async move { handle_determine_location(&req).await });
+            let (corr, _dl, txn) = next_downlink(&mut tap_rx).await;
+            let callback = amf_self()
+                .read()
+                .unwrap()
+                .n1n2_subscription_find_n1(&supi, "LPP")
+                .and_then(|s| s.n1_notify_callback_uri)
+                .unwrap_or_else(|| panic!("{what}: amfd has nowhere to send the UE's answer"));
+            let mut notify = amfd_notify_request(&corr, &supi, &build_ecid_lpp(77, 60, 800, txn));
+            notify.header.uri = callback[callback.find("/nlmf-loc").unwrap()..].to_string();
+            let resp = lmf_sbi_request_handler(notify).await;
+            assert_eq!(resp.status, 204, "{what}: {:?}", resp.http.content);
+            let resp = det.await.unwrap();
+            assert_eq!(resp.status, 200, "{what}: {:?}", resp.http.content);
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while held() != 1 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(held(), 1, "{what}: amfd holds one subscription");
+            if what == "the first request" {
+                let amf = amf_self();
+                amf.read().unwrap().n1n2_subscriptions_remove_for_ue(&supi);
+            }
+        }
+        // A UE that did not register again: the next request replaces the
+        // subscription, and does not add one.
+        let amf = namf_client::discover_amf(None)
+            .await
+            .expect("the harness AMF");
+        namf_client::ensure_n1n2_subscription(&amf, &supi).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while held() != 1 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(held(), 1, "the replaced subscription is deleted at amfd");
+        let _ = amf_server.stop().await;
+        let _ = nrf_server.stop().await;
+    }
+
     /// Three TRPs, so the registry does not force E-CID (#906 chain tests).
     fn seed_three_cells() {
         let ctx = lmf_self();
@@ -11949,16 +12024,16 @@ mod callback_tokens_1518 {
         );
     }
 
-    /// #1518, restarts of both peers. The subscription is made once and reused;
-    /// after the AMF loses it (it answers a transfer 404) the LMF forgets it and the
+    /// #1518, restarts of both peers. Each request makes the subscription anew and
+    /// unsubscribes the one before (#3084), whose token is admitted a little longer;
+    /// after the AMF loses it (it answers a transfer 404) the LMF forgets both and the
     /// next request subscribes again with a new token, the old one now refused;
     /// after the LMF restarts, its old token is refused and it subscribes again; a
     /// subscribe the AMF refuses leaves no token admitted.
     ///
     /// REVERT-VERIFIED: without the 404 forget, the lost subscription's token is
     /// still admitted; with `fini` not clearing the store, the pre-restart token is;
-    /// with a refused create not forgotten, its token is; without one create per
-    /// key, the second call subscribes again.
+    /// with a refused create not forgotten, its token is.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn both_peers_restarting_leave_only_live_tokens_admitted_1518() {
         let _state = PROCESS_STATE_TEST_LOCK.lock().await;
@@ -11973,19 +12048,31 @@ mod callback_tokens_1518 {
         namf_client::ensure_n1n2_subscription(&amf.amf, ue).await;
         namf_client::ensure_n1n2_subscription(&amf.amf, ue).await;
         let tokens = amf.subscribed_n1_tokens();
-        assert_eq!(tokens.len(), 1, "made once, then reused");
-        assert!(admitted(&tokens[0]).await);
+        assert_eq!(tokens.len(), 2, "one for each request");
+        assert!(admitted(&tokens[0]).await && admitted(&tokens[1]).await);
+        let unsubscribed = || {
+            let seen = amf.seen.lock().unwrap();
+            seen.iter()
+                .filter(|(uri, _)| uri.ends_with("/subscriptions/s1"))
+                .count()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while unsubscribed() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(unsubscribed(), 1, "the first is deleted at the AMF");
 
         // The AMF restarted: it no longer knows the UE.
         amf.transfer_status.store(404, Ordering::SeqCst);
         let outcome = namf_client::send_n1n2_transfer(&amf.amf, ue, "c", "lmf", vec![0x90]).await;
         assert!(matches!(outcome, namf_client::TransferOutcome::Failed(_)));
-        assert!(!admitted(&tokens[0]).await, "the lost subscription's token");
+        assert!(!admitted(&tokens[0]).await, "the replaced one's token");
+        assert!(!admitted(&tokens[1]).await, "the lost subscription's token");
         namf_client::ensure_n1n2_subscription(&amf.amf, ue).await;
         let tokens = amf.subscribed_n1_tokens();
-        assert_eq!(tokens.len(), 2, "subscribed again");
-        assert_ne!(tokens[0], tokens[1]);
-        assert!(admitted(&tokens[1]).await);
+        assert_eq!(tokens.len(), 3, "subscribed again");
+        assert_ne!(tokens[1], tokens[2]);
+        assert!(admitted(&tokens[2]).await);
 
         // The LMF restarts: nothing it held survives.
         lmf_context_final();
@@ -11994,19 +12081,19 @@ mod callback_tokens_1518 {
             .read()
             .unwrap()
             .set_callback_base("http://127.0.0.1:7816");
-        assert!(!admitted(&tokens[1]).await, "the pre-restart token");
+        assert!(!admitted(&tokens[2]).await, "the pre-restart token");
         namf_client::ensure_n1n2_subscription(&amf.amf, ue).await;
         let tokens = amf.subscribed_n1_tokens();
-        assert_eq!(tokens.len(), 3);
-        assert!(admitted(&tokens[2]).await);
+        assert_eq!(tokens.len(), 4);
+        assert!(admitted(&tokens[3]).await);
 
         // A subscribe the AMF refuses is forgotten, its token with it.
         let other = "imsi-001010000015187";
         amf.subscribe_status.store(500, Ordering::SeqCst);
         namf_client::ensure_n1n2_subscription(&amf.amf, other).await;
         let tokens = amf.subscribed_n1_tokens();
-        assert_eq!(tokens.len(), 4);
-        assert!(!admitted(&tokens[3]).await, "a refused create's token");
+        assert_eq!(tokens.len(), 5);
+        assert!(!admitted(&tokens[4]).await, "a refused create's token");
         assert!(lmf_self()
             .read()
             .unwrap()
