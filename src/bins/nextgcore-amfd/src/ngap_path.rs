@@ -1655,7 +1655,7 @@ pub struct UeNasContext {
 /// unchanged". The claim is used to authenticate the UE and for nothing else. It becomes
 /// the UE's identity in two places: the AUSF confirms the authentication
 /// ([`UeNasContext::authenticated_as`]), or a message passes the integrity check under the
-/// held 5G NAS security context ([`UeNasContext::confirm_claim_by_integrity`]). A context
+/// held 5G NAS security context ([`NgapServer::move_held_context`]). A context
 /// that ends before that ends without an identity.
 #[derive(Clone)]
 struct ClaimedIdentity {
@@ -2275,14 +2275,42 @@ impl UeNasContext {
         self.amf_ue.supi = Some(supi.to_string());
     }
 
-    /// A message on this connection passed the integrity check. Under the claimed
-    /// subscriber's 5G NAS security context that proves the claim; the id of the UE that
-    /// context was taken from is returned.
-    fn confirm_claim_by_integrity(&mut self) -> Option<u64> {
-        let keys_of = self.claimed_identity.as_ref()?.keys_of?;
-        let claim = self.claimed_identity.take()?;
-        self.take_identity(*claim);
-        Some(keys_of)
+    /// The id of the UE whose 5G NAS security context this connection has a copy of, taken
+    /// with its claim. A message that passes the integrity check under it proves the claim.
+    fn claimed_keys_of(&self) -> Option<u64> {
+        self.claimed_identity.as_ref()?.keys_of
+    }
+
+    /// This held context on the connection of `new`, which proved to be the same UE's: as
+    /// [`take_connection_and_security`] does it, with the identity the UE presented there.
+    /// The registration that runs on that connection has not succeeded, so this context is
+    /// kept for the case that it does not (TS 24.501 §4.4.4.3).
+    fn on_connection_of(&self, mut new: UeNasContext, had_emergency_context: bool) -> UeNasContext {
+        let mut kept = self.clone();
+        kept.reauth_rollback = None;
+        let mut live = self.clone();
+        live.seed_location_baseline();
+        let baseline = live.location_evaluated.clone();
+        let claim = new.claimed_identity.take();
+        // One 5G NAS security context: each NAS COUNT goes on from the higher value.
+        let ul_count = self.amf_ue.ul_count.max(new.amf_ue.ul_count);
+        let dl_count = self.amf_ue.dl_count.max(new.amf_ue.dl_count);
+        take_connection_and_security(&mut live, new);
+        live.amf_ue.ul_count = ul_count;
+        live.amf_ue.ul_count_established = true;
+        live.amf_ue.dl_count = dl_count;
+        live.location_evaluated = baseline;
+        live.left_cm_idle = true;
+        if let Some(claim) = claim {
+            live.take_identity(*claim);
+        }
+        live.reauth_rollback = Some(Box::new(ReauthRollback {
+            context: kept,
+            had_emergency_context,
+            requested_capability_id: None,
+            authenticated: false,
+        }));
+        live
     }
 
     /// Forget the claim, and the 5G NAS security context taken with it.
@@ -2638,6 +2666,9 @@ pub struct NgapServer {
     /// #922 part 2: NGAP steps waiting for several sessions' SMF answers, by join
     /// id. See [`SmfJoin`].
     smf_joins: HashMap<u64, SmfJoin>,
+    /// UEs whose context moved to another connection while work for them could be under way:
+    /// the old id, the new one and when ([`NgapServer::ue_id_now`]).
+    moved_ues: HashMap<u64, (u64, Instant)>,
     /// The id the next [`SmfJoin`] gets.
     next_smf_join: u64,
     /// Tests: the EPS bearers the last EPS→5GS preparation reported as set up.
@@ -2873,6 +2904,9 @@ struct SmfJoin {
     deadline: Instant,
     then: JoinThen,
 }
+
+/// How long a UE's former id is remembered: longer than an exchange with another NF lasts.
+const MOVED_UE_REMEMBERED: Duration = Duration::from_secs(120);
 
 /// What an [`SmfJoin`] does once its answers are in.
 enum JoinThen {
@@ -3362,6 +3396,7 @@ impl NgapServer {
             held_positioning: Vec::new(),
             supersede_barrier_max: SUPERSEDE_RELEASE_BARRIER,
             smf_joins: HashMap::new(),
+            moved_ues: HashMap::new(),
             next_smf_join: 1,
             #[cfg(test)]
             last_eps_prepared_ebis: None,
@@ -5656,14 +5691,6 @@ impl NgapServer {
             // ([`UeNasContext::secure_exchange`]); a SECURITY MODE COMPLETE among them.
             if decoded.is_ok() {
                 state.secure_exchange = true;
-                if let Some(held_id) = state.confirm_claim_by_integrity() {
-                    // One COUNT is accepted once (§4.4.3.2), here or on the held context.
-                    let ul_count = state.amf_ue.ul_count;
-                    self.ue_auth_state.with_mut(held_id, |held| {
-                        held.amf_ue.ul_count = ul_count;
-                        held.amf_ue.ul_count_established = true;
-                    });
-                }
             }
             let secure_exchange = state.secure_exchange;
             // #2370: both decoders return Err(MacVerificationFailed) on MAC mismatch or
@@ -5684,7 +5711,18 @@ impl NgapServer {
             } else {
                 None
             };
-            self.ue_auth_state.insert(ul_nas.amf_ue_ngap_id, state);
+            match state.claimed_keys_of().filter(|_| decoded.is_ok()) {
+                Some(held_id) => {
+                    if !Box::pin(self.move_held_context(held_id, ul_nas.amf_ue_ngap_id, state))
+                        .await
+                    {
+                        return Ok(());
+                    }
+                }
+                None => {
+                    self.ue_auth_state.insert(ul_nas.amf_ue_ngap_id, state);
+                }
+            }
             match decoded {
                 Ok(plain) => (plain, true),
                 Err(nas_security::NasSecurityError::MacVerificationFailed) => {
@@ -10360,25 +10398,7 @@ impl NgapServer {
             return false;
         };
         if answers_page {
-            let g = &old.amf_ue.current_guti;
-            let answered = {
-                let ctx = crate::context::amf_self();
-                let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
-                guard.paging_mark_answered_by_s_tmsi(
-                    g.amf_set_id,
-                    g.amf_pointer,
-                    g.tmsi,
-                    amf_ue_ngap_id,
-                )
-            };
-            if let Some(p) = &answered {
-                clear_session_paging(p);
-                log::info!(
-                    "UE {old_id}: the Registration Request answers its page (PSI {:?}), PAGING \
-                     stopped",
-                    p.pdu_session_id
-                );
-            }
+            answer_page(old_id, amf_ue_ngap_id, &old.amf_ue.current_guti);
         }
         let Some(copy) = self.ue_auth_state.get(amf_ue_ngap_id) else {
             return false;
@@ -10396,37 +10416,156 @@ impl NgapServer {
             "[{supi}] authenticated and secured: the context of UE {old_id} moves to UE \
              {amf_ue_ngap_id} (TS 24.501 §4.4.4.3)"
         );
-        let new_leg = self
-            .ue_auth_state
-            .with_mut(amf_ue_ngap_id, |s| (s.association_id, s.ran_ue_ngap_id));
-        // The gNB reuses a RAN UE NGAP ID once it has dropped the connection that held
-        // it; then the old connection is already gone there (as in #774's supersede).
-        if !old.cm_idle && new_leg != Some((old.association_id, old.ran_ue_ngap_id)) {
-            match crate::ngap_asn1::build_ue_context_release_command_asn1(
+        if !old.cm_idle {
+            self.release_old_connection(
                 old_id,
-                old.ran_ue_ngap_id,
-                ngap_handler::cause_group::RADIO_NETWORK,
-                ngap_handler::radio_network_cause::RELEASE_DUE_TO_5GC_GENERATED_REASON,
-            ) {
-                Some(cmd) => {
-                    self.note_release_command(old.association_id, old_id, old.ran_ue_ngap_id);
-                    match self.send_to_association(old.association_id, &cmd).await {
-                        Ok(()) => log::info!(
-                            "[{supi}] the old N2 connection of UE {old_id} is released \
-                             (TS 38.413 §8.3.3.1)"
-                        ),
-                        Err(e) => log::warn!(
-                            "[{supi}] UE Context Release Command for the old connection of \
-                             UE {old_id} not sent: {e}"
-                        ),
-                    }
-                }
-                None => log::warn!(
-                    "[{supi}] UE Context Release Command for UE {old_id} could not be built"
-                ),
-            }
+                (old.association_id, old.ran_ue_ngap_id),
+                amf_ue_ngap_id,
+            )
+            .await;
         }
         true
+    }
+
+    /// Release the NG connection `old` (association, RAN UE NGAP ID) of a UE that was
+    /// `old_id` and is `amf_ue_ngap_id` on a new one (TS 38.413 §8.3.3.1). Not when the gNB
+    /// uses the RAN UE NGAP ID for the new connection already: the old one is gone there.
+    async fn release_old_connection(&mut self, old_id: u64, old: (u64, u32), amf_ue_ngap_id: u64) {
+        let new = self
+            .ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| (s.association_id, s.ran_ue_ngap_id));
+        if new == Some(old) {
+            return;
+        }
+        let (association_id, ran_ue_ngap_id) = old;
+        let Some(command) = crate::ngap_asn1::build_ue_context_release_command_asn1(
+            old_id,
+            ran_ue_ngap_id,
+            ngap_handler::cause_group::RADIO_NETWORK,
+            ngap_handler::radio_network_cause::RELEASE_DUE_TO_5GC_GENERATED_REASON,
+        ) else {
+            log::warn!("UE Context Release Command for UE {old_id} could not be built");
+            return;
+        };
+        self.note_release_command(association_id, old_id, ran_ue_ngap_id);
+        match self.send_to_association(association_id, &command).await {
+            Ok(()) => log::info!(
+                "UE {amf_ue_ngap_id}: its old N2 connection, as UE {old_id}, is released \
+                 (TS 38.413 §8.3.3.1)"
+            ),
+            Err(e) => log::warn!(
+                "UE Context Release Command for the old connection of UE {old_id} not sent: {e}"
+            ),
+        }
+    }
+
+    /// A message on the connection of UE `amf_ue_ngap_id`, whose record is `new`, passed the
+    /// integrity check under the 5G NAS security context of UE `held_id`, which `new` has a
+    /// copy of. So both are one UE, and its context moves to the new connection. A 5G NAS
+    /// security context belongs to one record: two would each protect a downlink message
+    /// with the same NAS COUNT (TS 33.501 §6.4.3.1, §6.4.5).
+    ///
+    /// The old NG connection, if there is one, ends first, as if released: a handover in
+    /// preparation is cancelled at the target and the SMFs, the user planes are deactivated,
+    /// a procedure on it is aborted. False when the UE has no context to move after that. It
+    /// was de-registered, or taken over, or its registration had not completed. The new
+    /// connection then has to authenticate, and the message proves nothing.
+    async fn move_held_context(
+        &mut self,
+        held_id: u64,
+        amf_ue_ngap_id: u64,
+        mut new: UeNasContext,
+    ) -> bool {
+        let old_connection = self
+            .ue_auth_state
+            .with_mut(held_id, |s| {
+                (!s.cm_idle).then_some((s.association_id, s.ran_ue_ngap_id))
+            })
+            .flatten();
+        if let Some((association_id, ran_ue_ngap_id)) = old_connection {
+            self.release_cancelled_handover_target(held_id, "HO_CANCEL")
+                .await;
+            self.cancel_fivegs_to_eps_relocation(held_id).await;
+            self.forget_handover_preparation(held_id);
+            if let Err(e) = self
+                .apply_release_complete(association_id, Some(held_id), Some(ran_ue_ngap_id), None)
+                .await
+            {
+                log::warn!("UE {held_id}: the end of its old connection failed: {e}");
+            }
+        }
+        let had_emergency_context = self.emergency.emergency_context(held_id).is_some();
+        let mut guti = None;
+        let moved = self.ue_auth_state.move_to(held_id, amf_ue_ngap_id, |held| {
+            let same = held.registered
+                && held.cm_idle
+                && held.amf_ue.security_context_available
+                && held.amf_ue.kamf == new.amf_ue.kamf;
+            same.then(|| {
+                guti = Some(held.amf_ue.current_guti.clone());
+                held.on_connection_of(new.clone(), had_emergency_context)
+            })
+        });
+        if !moved {
+            log::info!(
+                "UE {amf_ue_ngap_id}: UE {held_id}, whose security context its message was \
+                 verified with, has no registration to move any more; the message is discarded \
+                 and the UE is to be authenticated"
+            );
+            new.drop_claimed_keys();
+            new.secure_exchange = false;
+            self.ue_auth_state.insert(amf_ue_ngap_id, new);
+        }
+        if moved {
+            if let Some(guti) = guti {
+                answer_page(held_id, amf_ue_ngap_id, &guti);
+            }
+            self.rekey_ue_sessions(held_id, amf_ue_ngap_id);
+            // What still waits for an SMF belonged to the old connection. An answer finds the
+            // UE under its new id, and its handler sees that the connection is another one.
+            for join in self.smf_joins.values_mut() {
+                if join.amf_ue_ngap_id == held_id {
+                    join.amf_ue_ngap_id = amf_ue_ngap_id;
+                }
+            }
+            // An establishment cannot be answered there any more: its SM context is released
+            // when it comes.
+            self.pending_establishments
+                .retain(|(ue, _), _| *ue != held_id);
+            self.ul_request_types.retain(|(ue, _), _| *ue != held_id);
+            self.note_moved_ue(held_id, amf_ue_ngap_id);
+            log::info!(
+                "UE {held_id} is UE {amf_ue_ngap_id} now: a message on its new connection \
+                 passed the integrity check (TS 24.501 §4.4.4.3)"
+            );
+            self.complete_takeover(
+                amf_ue_ngap_id,
+                ue_context_takeover::TakeoverVia::Registration,
+            );
+        }
+        if let Some(old) = old_connection {
+            self.release_old_connection(held_id, old, amf_ue_ngap_id)
+                .await;
+        }
+        moved
+    }
+
+    /// UE `old` is `new` now. Remembered as long as work started for `old` can come back.
+    fn note_moved_ue(&mut self, old: u64, new: u64) {
+        let now = Instant::now();
+        self.moved_ues
+            .retain(|_, (_, since)| now.duration_since(*since) < MOVED_UE_REMEMBERED);
+        self.moved_ues.insert(old, (new, now));
+    }
+
+    /// The id of the UE that was `amf_ue_ngap_id` when some work was started for it.
+    fn ue_id_now(&self, amf_ue_ngap_id: u64) -> u64 {
+        let mut id = amf_ue_ngap_id;
+        // Each move is to a new id, so this ends.
+        while let Some((new, _)) = self.moved_ues.get(&id) {
+            id = *new;
+        }
+        id
     }
 
     /// #2370 review R2 B1: a SECURITY MODE COMPLETE on `amf_ue_ngap_id` that passed the
@@ -14718,7 +14857,8 @@ impl NgapServer {
             };
             guard.connected_downlink_drain()
         };
-        for item in pending {
+        for mut item in pending {
+            item.amf_ue_ngap_id = self.ue_id_now(item.amf_ue_ngap_id);
             self.deliver_connected_downlink(item).await;
         }
     }
@@ -14737,6 +14877,7 @@ impl NgapServer {
             guard.ue_ambr_modification_drain()
         };
         for amf_ue_ngap_id in pending {
+            let amf_ue_ngap_id = self.ue_id_now(amf_ue_ngap_id);
             if let Err(e) = self.send_ue_ambr_modification(amf_ue_ngap_id).await {
                 log::warn!("UE {amf_ue_ngap_id}: UE Context Modification (UE-AMBR) not sent: {e}");
             }
@@ -15885,7 +16026,21 @@ impl NgapServer {
     }
 
     /// Apply an SMF answer an NGAP step was waiting for (#922 part 2).
-    async fn apply_smf_answer(&mut self, answer: SmfAnswer) -> Result<()> {
+    async fn apply_smf_answer(&mut self, mut answer: SmfAnswer) -> Result<()> {
+        match &mut answer {
+            SmfAnswer::Modification { amf_ue_ngap_id, .. }
+            | SmfAnswer::ReleaseRequested { amf_ue_ngap_id, .. }
+            | SmfAnswer::NotifyReleased { amf_ue_ngap_id, .. }
+            | SmfAnswer::N1Relayed { amf_ue_ngap_id, .. }
+            | SmfAnswer::SmContextLost { amf_ue_ngap_id, .. } => {
+                *amf_ue_ngap_id = self.ue_id_now(*amf_ue_ngap_id);
+            }
+            SmfAnswer::DownlinkActivation(a) => {
+                a.amf_ue_ngap_id = self.ue_id_now(a.amf_ue_ngap_id);
+            }
+            // The join has the id.
+            SmfAnswer::JoinPart { .. } => {}
+        }
         match answer {
             SmfAnswer::Modification {
                 amf_ue_ngap_id,
@@ -16411,7 +16566,8 @@ impl NgapServer {
             };
             guard.network_dereg_drain()
         };
-        for item in pending {
+        for mut item in pending {
+            item.amf_ue_ngap_id = self.ue_id_now(item.amf_ue_ngap_id);
             if item.local {
                 // #1185 review M1: with the UE context store, the UE may have been
                 // taken over by another AMF of the set: its context, sessions and
@@ -25572,6 +25728,29 @@ fn own_guami(amf_ue: &AmfUe) -> (PlmnId, crate::context::AmfId) {
                 pointer: 0,
             },
         ),
+    }
+}
+
+/// The REGISTRATION REQUEST of UE `old_id` on its new connection `amf_ue_ngap_id` answers a
+/// page that runs for it (#1102, TS 24.501 §5.6.2.2.1), so PAGING stops. `guti` is the one
+/// the UE is paged by. Called before its sessions move.
+fn answer_page(old_id: u64, amf_ue_ngap_id: u64, guti: &Guti5gs) {
+    let answered = {
+        let ctx = crate::context::amf_self();
+        let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+        guard.paging_mark_answered_by_s_tmsi(
+            guti.amf_set_id,
+            guti.amf_pointer,
+            guti.tmsi,
+            amf_ue_ngap_id,
+        )
+    };
+    if let Some(p) = &answered {
+        clear_session_paging(p);
+        log::info!(
+            "UE {old_id}: the Registration Request answers its page (PSI {:?}), PAGING stopped",
+            p.pdu_session_id
+        );
     }
 }
 

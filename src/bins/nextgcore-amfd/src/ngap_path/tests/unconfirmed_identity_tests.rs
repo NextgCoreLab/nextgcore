@@ -983,8 +983,8 @@ async fn a_held_context_without_integrity_does_not_confirm_the_claim() {
 }
 
 /// The genuine UE on a new connection: a message that passes the integrity check under
-/// the held context confirms it, and it is then deregistered as itself. The COUNT it used
-/// is used on the held context too.
+/// the held context confirms it. The held context moves to the new connection, and the UE is
+/// then deregistered as itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_verified_message_confirms_the_claim() {
     let mut rig = Rig::new().await;
@@ -1018,7 +1018,10 @@ async fn a_verified_message_confirms_the_claim() {
             owner.tmsi,
         )
     );
-    assert!(rig.held(owner.id).contains("ul=5/true"));
+    assert_eq!(rig.held(owner.id), "nothing");
+    let held = rig.held(id);
+    assert!(held.contains("registered=true") && held.contains("ul=5/true"));
+    assert!(held.contains(&format!("session={:?}", Some(sm_ref(owner.id)))));
 
     rig.uplink(id, ran, &protected(&deregistration_request(), 6))
         .await;
@@ -1232,5 +1235,384 @@ async fn a_claim_on_an_unauthenticated_connection_is_not_confirmed_by_5g_ia0() {
     assert!(s.secure_exchange, "precondition: the message verified");
     assert!(s.amf_ue.supi.is_none());
     rig.assert_untouched(&mut owner).await;
+    rig.finish(&owner, &[id]);
+}
+
+/// `message` as `owner` protects it with uplink COUNT `count`.
+fn protected(owner: &Owner, message: &[u8], count: u32) -> Vec<u8> {
+    protect_uplink(
+        &owner.keys,
+        message,
+        security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+        count,
+    )
+}
+
+fn update_complete() -> Vec<u8> {
+    plain(message_type::CONFIGURATION_UPDATE_COMPLETE, &[])
+}
+
+impl Rig {
+    /// The owner is CM-CONNECTED on `assoc`, with its session's user plane set up.
+    fn connected(&mut self, owner: &mut Owner, assoc: u64) {
+        self.server.ue_auth_state.with_mut(owner.id, |s| {
+            s.cm_idle = false;
+            s.secure_exchange = true;
+            s.association_id = assoc;
+        });
+        self.server.mark_up_active(owner.id, PSI);
+        owner.held = self.held(owner.id);
+    }
+
+    /// The records that hold the owner's K_AMF as their own, not as part of a claim.
+    fn records_of(&self, owner: &Owner) -> Vec<u64> {
+        self.server
+            .ue_auth_state
+            .ids_matching(|s| s.amf_ue.kamf == owner.keys.kamf && s.claimed_keys_of().is_none())
+    }
+}
+
+/// The owner's connection. Not [`ASSOC`], so that what is sent on it can be told apart.
+const OWNERS_GNB: u64 = 27_002;
+
+/// The held UE is CM-CONNECTED and went on using its context after the claim. The move ends
+/// its connection and its user plane, and each direction goes on from the higher COUNT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_context_of_a_connected_ue_moves_with_its_counts() {
+    let mut rig = Rig::new().await;
+    let mut owner = rig.owner(30).await;
+    rig.connected(&mut owner, OWNERS_GNB);
+    let (id, ran) = rig.claim(&owner).await;
+    let status = plain(message_type::GMM_STATUS, &[0x6F]);
+    let before = rig.server.protect_nas(owner.id, &status).expect("held");
+    assert_eq!(before[6], 7);
+    assert_eq!(rig.server.protect_nas(id, &status), None, "only a claim");
+    rig.server
+        .handle_uplink_nas_transport(
+            OWNERS_GNB,
+            &uplink_nas_transport(
+                owner.id,
+                owner.ran,
+                &protected(&owner, &update_complete(), 5),
+            ),
+        )
+        .await
+        .expect("handled");
+    rig.sent();
+
+    let message = protected(&owner, &update_complete(), 6);
+    rig.uplink(id, ran, &message).await;
+    assert_eq!(rig.held(owner.id), "nothing");
+    assert_eq!(rig.records_of(&owner), vec![id]);
+    let on_old: Vec<_> = take_sent_ngap(&mut rig.server)
+        .into_iter()
+        .filter(|(assoc, _)| *assoc == OWNERS_GNB)
+        .filter_map(|(_, pdu)| super::decoded_release_command(&pdu))
+        .map(|(ue, ran, _)| (ue, ran))
+        .collect();
+    assert_eq!(on_old, vec![(owner.id, Some(owner.ran))]);
+    settle_offloaded_sbi(&mut rig.server).await;
+    let deactivate = format!("/sm-contexts/{}/modify", sm_ref(owner.id));
+    assert!(super::nf_saw(&rig.seen, &format!("POST /nsmf-pdusession/v1{deactivate}")).await);
+    assert!(rig.server.up_active.is_empty());
+
+    let after = rig.server.protect_nas(id, &status).expect("the UE's");
+    assert_eq!(after[6], 8, "a downlink COUNT not used before");
+    let s = rig.server.ue_auth_state.get(id).expect("UE");
+    assert_eq!(s.amf_ue.ul_count, 6);
+    assert!(s.registered && !s.cm_idle && s.association_id == ASSOC);
+    // One COUNT is accepted once, on whichever connection.
+    rig.uplink(id, ran, &protected(&owner, &deregistration_request(), 6))
+        .await;
+    assert!(rig.held(id).contains("registered=true"));
+
+    // The Release Complete of the old connection changes nothing.
+    let held = rig.held(id);
+    rig.server
+        .apply_release_complete(OWNERS_GNB, Some(owner.id), Some(owner.ran), None)
+        .await
+        .expect("handled");
+    assert_eq!(rig.held(id), held);
+    rig.finish(&owner, &[id]);
+}
+
+/// The registration on the new connection does not succeed: the UE stays registered with the
+/// context it had, on its new connection, and goes to CM-IDLE with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_context_outlasts_a_failed_authentication() {
+    let mut rig = Rig::new().await;
+    let owner = rig.owner(31).await;
+    let (id, ran) = rig.claim(&owner).await;
+    rig.uplink(id, ran, &protected(&owner, &update_complete(), 5))
+        .await;
+    let wrong = protected(&owner, &wrong_authentication_response(), 6);
+    rig.uplink(id, ran, &wrong).await;
+    rig.server
+        .apply_release_complete(ASSOC, Some(id), Some(ran), None)
+        .await
+        .expect("handled");
+    assert_eq!(rig.records_of(&owner), vec![id]);
+    let held = rig.held(id);
+    for part in ["idle=true", "registered=true", "ul=6/true", "sec=true"] {
+        assert!(held.contains(part), "{part}: {held}");
+    }
+    assert!(held.contains(&format!("session={:?}", Some(sm_ref(owner.id)))));
+    rig.finish(&owner, &[id]);
+}
+
+/// The held UE has a handover in preparation, in 5GS or to EPS. The target and the SMF are
+/// told before the context moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handover_in_preparation_is_cancelled_before_the_move() {
+    const TARGET: u64 = 27_003;
+    let mut rig = Rig::new().await;
+    let mut owner = rig.owner(32).await;
+    rig.connected(&mut owner, OWNERS_GNB);
+    rig.server
+        .handover_target_assoc
+        .insert(owner.id, (TARGET, 77));
+    rig.server
+        .handover_prepared_psis
+        .insert(owner.id, vec![PSI]);
+    crate::n26_path::record_pending_forward_relocation_for_test(
+        0x0027_0032,
+        crate::n26_path::PendingForwardRelocation {
+            amf_ue_ngap_id: owner.id,
+            dl_count_used: 0,
+            peer: "127.0.0.1:2123".parse().expect("address"),
+        },
+    );
+    let (id, ran) = rig.claim(&owner).await;
+    rig.sent();
+    rig.uplink(id, ran, &protected(&owner, &update_complete(), 5))
+        .await;
+    assert_eq!(rig.records_of(&owner), vec![id]);
+    let released: Vec<_> = take_sent_ngap(&mut rig.server)
+        .into_iter()
+        .filter_map(|(assoc, pdu)| {
+            super::decoded_release_command(&pdu).map(|(ue, ran, _)| (assoc, ue, ran))
+        })
+        .collect();
+    assert_eq!(
+        released,
+        vec![
+            (TARGET, owner.id, Some(77)),
+            (OWNERS_GNB, owner.id, Some(owner.ran)),
+        ]
+    );
+    assert!(rig.server.handover_target_assoc.is_empty());
+    assert!(rig.server.handover_prepared_psis.is_empty());
+    assert!(crate::n26_path::take_fivegs_to_eps_relocation(owner.id).is_none());
+    settle_offloaded_sbi(&mut rig.server).await;
+    let modify = format!("/sm-contexts/{}/modify", sm_ref(owner.id));
+    let updates = rig.requests_about(&owner);
+    assert_eq!(
+        updates.iter().filter(|r| r.ends_with(&modify)).count(),
+        2,
+        "CANCELLED and DEACTIVATED: {updates:?}"
+    );
+    rig.finish(&owner, &[id]);
+}
+
+/// SMF answers that were under way when the context moved are applied to it, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_smf_answer_finds_the_moved_ue() {
+    let mut rig = Rig::new().await;
+    let mut owner = rig.owner(33).await;
+    rig.connected(&mut owner, OWNERS_GNB);
+    // A SERVICE REQUEST on the old connection waits for its session's activation.
+    let join = rig.server.open_smf_join(
+        owner.id,
+        &[PSI],
+        JoinThen::ConnectedServiceRequest {
+            association_id: OWNERS_GNB,
+            ran_ue_ngap_id: owner.ran,
+            sessions: vec![(PSI, sm_ref(owner.id), crate::nsac::tests::snssai(1))],
+            accept: ConnectedAccept {
+                pdu_session_status: None,
+                reactivation_result: Some(0),
+            },
+        },
+    );
+    let (id, ran) = rig.claim(&owner).await;
+    rig.uplink(id, ran, &protected(&owner, &update_complete(), 5))
+        .await;
+    settle_offloaded_sbi(&mut rig.server).await;
+    rig.sent();
+    let updates = |rig: &Rig| {
+        let all = rig.requests_about(&owner);
+        all.iter().filter(|r| r.ends_with("/modify")).count()
+    };
+    assert_eq!(updates(&rig), 1, "DEACTIVATED at the end of the connection");
+    let activated = SmfAnswer::JoinPart {
+        join,
+        psi: PSI,
+        answer: JoinAnswer::Activated(Ok(vec![1])),
+    };
+    rig.server
+        .apply_smf_answer(activated)
+        .await
+        .expect("applied");
+    settle_offloaded_sbi(&mut rig.server).await;
+    assert_eq!(rig.sent(), vec![], "nothing for a connection that ended");
+    assert_eq!(updates(&rig), 2, "the activation is rolled back");
+
+    let lost = |sm_ref: String| SmfAnswer::SmContextLost {
+        amf_ue_ngap_id: owner.id,
+        psi: PSI,
+        sm_ref,
+    };
+    rig.server
+        .apply_smf_answer(lost("another".to_string()))
+        .await
+        .expect("applied");
+    assert!(rig.server.sm_context_refs.contains_key(&(id, PSI)));
+    rig.server
+        .apply_smf_answer(lost(sm_ref(owner.id)))
+        .await
+        .expect("applied");
+    assert!(!rig.server.sm_context_refs.contains_key(&(id, PSI)));
+    rig.finish(&owner, &[id]);
+}
+
+/// At any time during the move exactly one record is the subscriber's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_record_is_the_subscribers_during_the_move() {
+    let mut rig = Rig::new().await;
+    let mut owner = rig.owner(34).await;
+    rig.connected(&mut owner, OWNERS_GNB);
+    let (id, ran) = rig.claim(&owner).await;
+    let store = Arc::clone(&rig.server.ue_auth_state);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (supi, stopped) = (owner.supi.clone(), Arc::clone(&stop));
+    let watcher = std::thread::spawn(move || {
+        let mut seen = std::collections::BTreeSet::new();
+        while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            seen.insert(store.find_all_by_supi(&supi).len());
+        }
+        seen
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    rig.uplink(id, ran, &protected(&owner, &update_complete(), 5))
+        .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let seen = watcher.join().expect("watcher");
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), vec![1]);
+    assert_eq!(rig.records_of(&owner), vec![id]);
+    rig.finish(&owner, &[id]);
+}
+
+/// The held UE is being de-registered by the network, or has not completed its registration.
+/// The end of its connection ends its record, so there is nothing to move: the new connection
+/// has no keys and is authenticated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_context_that_ends_with_its_connection_does_not_move() {
+    let mut rig = Rig::new().await;
+    for (n, registered) in [(35, true), (36, false)] {
+        let mut owner = rig.owner(n).await;
+        rig.connected(&mut owner, OWNERS_GNB);
+        rig.server.ue_auth_state.with_mut(owner.id, |s| {
+            s.registered = registered;
+            s.retx = registered.then(|| NasRetx {
+                timer: NasProcTimer::T3522,
+                deadline: Instant::now() + Duration::from_secs(60),
+                retries: 0,
+                ngap_pdu: vec![0x00],
+                nas: RetxNas::Protected {
+                    plain: plain(message_type::DEREGISTRATION_REQUEST_TO_UE, &[1]),
+                    sht: security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+                },
+            });
+        });
+        let (id, ran) = rig.claim(&owner).await;
+        rig.uplink(id, ran, &protected(&owner, &deregistration_request(), 5))
+            .await;
+        assert_eq!(rig.held(owner.id), "nothing", "registered={registered}");
+        let s = rig.server.ue_auth_state.get(id).expect("goes on");
+        assert!(!s.registered && s.amf_ue.supi.is_none() && !s.secure_exchange);
+        assert!(!s.amf_ue.security_context_available);
+        assert!(rig.server.protect_nas(id, &update_complete()).is_none());
+        rig.uplink(id, ran, &authentication_response()).await;
+        let s = rig.server.ue_auth_state.get(id).expect("UE");
+        assert_eq!(s.amf_ue.supi.as_deref(), Some(owner.supi.as_str()));
+        rig.server.forget_ue(id);
+    }
+    crate::nsac::clear_for_test();
+}
+
+/// Two connections name one held UE. The first that proves it gets the context. The other one
+/// has nothing left to prove it with, and its end leaves the UE alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_of_two_connections_that_proves_it_gets_the_context() {
+    const OTHER: u64 = 27_004;
+    let mut rig = Rig::new().await;
+    let owner = rig.owner(37).await;
+    let (first, first_ran) = rig.claim(&owner).await;
+    let (other, other_ran) = rig.connect(OTHER, 437, naming(owner.tmsi)).await;
+    rig.uplink(first, first_ran, &protected(&owner, &update_complete(), 5))
+        .await;
+    assert_eq!(rig.records_of(&owner), vec![first]);
+    let held = rig.held(first);
+    let nas = protected(&owner, &deregistration_request(), 6);
+    rig.server
+        .handle_uplink_nas_transport(OTHER, &uplink_nas_transport(other, other_ran, &nas))
+        .await
+        .expect("handled");
+    let s = rig.server.ue_auth_state.get(other).expect("claims");
+    assert!(s.amf_ue.supi.is_none() && !s.amf_ue.security_context_available);
+    rig.server
+        .apply_release_complete(OTHER, Some(other), Some(other_ran), None)
+        .await
+        .expect("handled");
+    assert!(!rig.server.ue_auth_state.contains(other));
+    assert_eq!(rig.held(first), held);
+    assert_eq!(rig.records_of(&owner), vec![first]);
+    rig.finish(&owner, &[first]);
+}
+
+/// The held UE's re-authentication is given up with its connection, and it has its former
+/// K_AMF again. A message under the K_AMF that was given up moves nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_context_that_changes_when_its_connection_ends_does_not_move() {
+    let mut rig = Rig::new().await;
+    let mut owner = rig.owner(38).await;
+    rig.connected(&mut owner, OWNERS_GNB);
+    let former = owner.keys.kamf;
+    rig.server.ue_auth_state.with_mut(owner.id, |s| {
+        let context = s.clone();
+        s.reauth_rollback = Some(Box::new(ReauthRollback {
+            context,
+            had_emergency_context: false,
+            requested_capability_id: None,
+            authenticated: true,
+        }));
+        s.amf_ue.kamf = [0x38; 32];
+    });
+    let (id, ran) = rig.claim(&owner).await;
+    rig.uplink(id, ran, &protected(&owner, &deregistration_request(), 5))
+        .await;
+    let held = rig.server.ue_auth_state.get(owner.id).expect("held");
+    assert!(held.registered && held.cm_idle && held.amf_ue.kamf == former);
+    assert!(rig.server.sm_context_refs.contains_key(&(owner.id, PSI)));
+    let s = rig.server.ue_auth_state.get(id).expect("goes on");
+    assert!(!s.amf_ue.security_context_available && s.amf_ue.supi.is_none());
+    rig.finish(&owner, &[id]);
+}
+
+/// A CM-IDLE record that is not registered has nothing to move either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_context_without_a_registration_does_not_move() {
+    let mut rig = Rig::new().await;
+    let owner = rig.owner(39).await;
+    let (id, ran) = rig.claim(&owner).await;
+    rig.server
+        .ue_auth_state
+        .with_mut(owner.id, |s| s.registered = false);
+    rig.uplink(id, ran, &protected(&owner, &update_complete(), 5))
+        .await;
+    assert!(rig.server.ue_auth_state.contains(owner.id));
+    let s = rig.server.ue_auth_state.get(id).expect("goes on");
+    assert!(!s.amf_ue.security_context_available && !s.registered);
     rig.finish(&owner, &[id]);
 }

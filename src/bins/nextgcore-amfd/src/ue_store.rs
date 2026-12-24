@@ -160,6 +160,21 @@ impl<T: Clone + UeIdentity> UeStore<T> {
         previous
     }
 
+    /// Replace the record of `old` by the one `f` makes of it, under the id `new`. One lock,
+    /// so that nobody sees both records or neither, and no write to the old one is lost.
+    /// Nothing changes when there is no record of `old` or `f` makes none.
+    pub fn move_to(&self, old: u64, new: u64, f: impl FnOnce(&T) -> Option<T>) -> bool {
+        let mut guard = self.write();
+        let Some(ue) = guard.ues.get(&old).and_then(f) else {
+            return false;
+        };
+        guard.ues.remove(&old);
+        guard.ues.insert(new, ue);
+        guard.track(old);
+        guard.track(new);
+        true
+    }
+
     /// Remove and return the record for `amf_ue_ngap_id`.
     pub fn remove(&self, amf_ue_ngap_id: u64) -> Option<T> {
         let mut guard = self.write();

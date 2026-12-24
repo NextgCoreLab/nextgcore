@@ -602,6 +602,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (TS 24.501 §5.4.2.5). A UE that is authenticated again and rejects the SECURITY MODE COMMAND, does
   not answer it or loses its connection goes on with the context, the keys and the NAS COUNTs it had.
   Only what the request and the authentication wrote is taken back.
+- **amfd holds a 5G NAS security context in one record.** When a UE that registers on a new NG
+  connection proves with a protected message that it is a UE amfd holds, its context moves there, with
+  its sessions, policy associations and NAS COUNTs. Its old connection is released, and a handover in
+  preparation is cancelled first.
 - **amfd processes a SECURITY MODE REJECT only as the answer to a SECURITY MODE COMMAND** on the same
   connection. Any other one is logged and discarded.
 - **The HTTP/3 SBI transport answers an oversize body as HTTP/2 does** (#2483; `nextgcore-sbi`
