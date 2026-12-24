@@ -78,6 +78,8 @@
 #      the expected failures unread, no port preflight).
 #      Section 7 scores mode-switch, the senf-only modes, no-senf and
 #      rls-revert through their arms.
+#  10. The UE's restart (d442a_restart_ue): the new UE starts only once senfd
+#      has dropped the parked drone's track; ue-restart-cases.sh has the cases.
 # Exit 0 when every case holds.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -909,5 +911,10 @@ mk_copy
 # shellcheck disable=SC2016  # the edit's text, not an expansion
 edit "${T}/ov/scenario.sh" 's = s.replace("d442a_expected_fail \"${score_rc}\"", "true \"${score_rc}\"", 1)'
 expect fail "arms wiring control: the expected failures unread" arms_wiring "${T}/ov/scenario.sh"
+
+# --- 10. the UE's restart ---------------------------------------------------------------------------
+# shellcheck source=/dev/null
+. "${HERE}/ue-restart-cases.sh"
+ue_restart_cases "${HERE}/scenario.sh" "${HERE}/scenario.sh"
 
 exit "${bad}"

@@ -49,7 +49,9 @@
 #      D442A's d442a_af_up: the AF unsuspended, both subscriptions made;
 #   3. the run's UE config: for p2, ue-p2.yaml copied over ue.yaml. Then the
 #      route unparked (86400 -> 30, D442A's d442a_unpark; 30 + SENF_HOLD_S on
-#      senf-restart, the hover held) and the UE restarted.
+#      senf-restart, the hover held) and the UE restarted (D442A's
+#      d442a_restart_ue: the new UE starts once senfd has dropped the parked
+#      drone's track).
 #      Its log is streamed from the restart (a rotation cannot cut it; one
 #      dropped stream is restarted, a second fails the run), and its truth
 #      relayed to the AF (D442A's relay);
@@ -576,16 +578,7 @@ d442s_select_path "${S}/nextgsim-configs.json" "${RUN_PATH}" >"${S}/nextgsim-con
 ROUTE_START_SECS="${ROUTE_START_RUN}" d442a_unpark "${S}/nextgsim-configs-path.json" >"${S}/nextgsim-configs-unparked.json" \
   || die_harness "cannot unpark the route"
 "${K[@]}" replace -f "${S}/nextgsim-configs-unparked.json" >/dev/null || die_harness "cannot replace nextgsim-configs"
-UE_UP_MS="$(now_ms)"
-UE_UP_RFC="$(date -u +%FT%TZ)"
-"${K[@]}" rollout restart deployment/ue >/dev/null
-"${K[@]}" rollout status deployment/ue --timeout=180s >/dev/null || die "UE rollout"
-for _ in $(seq 1 30); do
-  UE_POD="$(pod_of ue)"
-  [[ -n "${UE_POD}" ]] && [[ "$("${K[@]}" get pods -l app.kubernetes.io/name=ue --no-headers 2>/dev/null | wc -l)" -eq 1 ]] && break
-  sleep 2
-done
-[[ -n "${UE_POD}" ]] || die "no restarted UE pod"
+d442a_restart_ue
 : >"${S}/ue.log"
 ue_stream_start
 wait_for 60 "${K[@]}" exec "${UE_POD}" -c ue -- test -e "${TRUTH}" || die "the restarted UE wrote no truth log at ${TRUTH}"

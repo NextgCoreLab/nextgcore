@@ -75,7 +75,9 @@
 #      so the whole flight lies inside the window: the UE must start within
 #      RESTART_BUDGET_S of the subscription (test-scenario.sh holds
 #      RESTART_BUDGET_S + the hover + the flight + the capture tail + a margin
-#      to the AF's --window-s);
+#      to the AF's --window-s). The old UE is stopped first, and the new one
+#      starts once senfd has dropped the parked drone's track
+#      (d442a_restart_ue, nextgcore#2617);
 #   5. the truth relay (off too: the AF's assistance must meet a 404 there). The UE's sim_truth_log is in its own pod; the AF
 #      reads a copy in its own (af.yaml). `kubectl exec ue -- tail -F` is piped
 #      into `kubectl exec -i af -- cat >>`, in the background, its PID tracked
@@ -121,6 +123,10 @@ CAPTURE_END_S=130
 # The longest the UE restart may take, from the AF's subscription to the new
 # UE's start, and the slack kept at the window's end.
 RESTART_BUDGET_S=90
+# The longest senfd may hold the parked drone's track once the old UE is gone:
+# the gNB's scene keeps a source 3 s after its last Echo, senfd then deletes the
+# track after its misses, or after 5 s without a hit. Part of the restart budget.
+PARKED_TRACK_WAIT_S=20
 # shellcheck disable=SC2034  # read by test-scenario.sh
 WINDOW_MARGIN_S=10
 # The AF's longest gap between two relayed truth points, and its wait for the
@@ -769,6 +775,68 @@ d442a_collect() {
   fi
 }
 
+# d442a_open_tracks <senfd log>: the Object Ids confirmed and not lost, one per
+# line (tracking.rs logs both events).
+d442a_open_tracks() {
+  sed -nE 's/.*track obj=([0-9]+) (confirmed|lost).*/\1 \2/p' "$1" \
+    | awk '$2 == "confirmed" { o[$1] = 1 } $2 == "lost" { delete o[$1] } END { for (i in o) print i }' | sort -n
+}
+# d442a_parked_track_dropped: with the old UE gone, senfd holds no track of it.
+# The first Object Ids found open are the ones waited for (PARKED_IDS): a false
+# alarm's track that opens later is not the drone's. With none open, a track not
+# confirmed yet may be the drone's, so senfd must hold no track at all
+# (senf_tracker_tracks 0). The log is the current container's: a senfd that has
+# restarted holds nothing from before. PARKED_WHY says what is still missing.
+# shellcheck disable=SC2329  # called through wait_for
+d442a_parked_track_dropped() {
+  local log="${S}/parked-track-senf.log" open left held
+  logs_of "${SENF_POD}" senf >"${log}" || { PARKED_WHY="the log of senfd's pod '${SENF_POD}' cannot be read"; return 1; }
+  open="$(d442a_open_tracks "${log}")"
+  [[ -n "${PARKED_IDS}" ]] || PARKED_IDS="${open}"
+  if [[ -n "${PARKED_IDS}" ]]; then
+    left="$(grep -xF -- "${PARKED_IDS}" <<<"${open}" | paste -sd, -)"
+    PARKED_WHY="no 'track obj=<n> lost' for the open track obj=${left}"
+    [[ -z "${left}" ]]; return
+  fi
+  held="$("${K[@]}" exec "${SENF_POD}" -c senf -- curl -sf --max-time 5 http://127.0.0.1:9090/metrics 2>/dev/null \
+    | sed -n 's/^senf_tracker_tracks //p')"
+  PARKED_WHY="senfd holds ${held:-an unknown number of} unconfirmed track(s) (senf_tracker_tracks, want 0)"
+  [[ "${held}" == 0 ]]
+}
+# d442a_restart_ue: the UE stopped, its pod gone, the parked drone's track
+# dropped by senfd, then the UE started on the config now in nextgsim-configs.
+# A new UE sensed at the same place while the old track lives would feed that
+# track, and no new object would be confirmed (nextgcore#2617). Reads SENF_POD;
+# sets UE_UP_MS and UE_UP_RFC (just before the new UE's start) and UE_POD.
+d442a_restart_ue() {
+  local pods gone_at
+  "${K[@]}" scale deployment/ue --replicas=0 >/dev/null || die "cannot stop the parked UE"
+  # `wait` fails when no pod is left to wait for.
+  "${K[@]}" wait --for=delete pod -l app.kubernetes.io/name=ue --timeout=120s >/dev/null 2>&1 \
+    || { pods="$("${K[@]}" get pods -l app.kubernetes.io/name=ue -o name)" && [[ -z "${pods}" ]]; } \
+    || die "the parked UE's pod did not go away"
+  gone_at="$(date +%s)"
+  PARKED_IDS="" PARKED_WHY=""
+  if ! wait_for "${PARKED_TRACK_WAIT_S}" d442a_parked_track_dropped; then
+    # Do not leave the deployment without its UE.
+    "${K[@]}" scale deployment/ue --replicas=1 >/dev/null
+    die "senfd did not drop the parked drone's track within ${PARKED_TRACK_WAIT_S} s of the old UE's end: ${PARKED_WHY}"
+  fi
+  if [[ -n "${PARKED_IDS}" ]]; then
+    say "senfd dropped the parked drone's track (obj=$(paste -sd, - <<<"${PARKED_IDS}")), seen $(( $(date +%s) - gone_at )) s after the old UE's end"
+  else
+    say "senfd holds no track: nothing of the parked drone to wait for"
+  fi
+  UE_UP_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+  # shellcheck disable=SC2034  # read by the D442S scenario
+  UE_UP_RFC="$(date -u +%FT%TZ)"
+  "${K[@]}" scale deployment/ue --replicas=1 >/dev/null || die "cannot start the UE"
+  "${K[@]}" rollout status deployment/ue --timeout=180s >/dev/null || die "UE rollout"
+  wait_for 60 d442a_ue_pod || die "no restarted UE pod"
+}
+# shellcheck disable=SC2329  # called through wait_for
+d442a_ue_pod() { UE_POD="$(pod_of ue)"; [[ -n "${UE_POD}" ]]; }
+
 [[ "${BASH_SOURCE[0]}" == "${0}" ]] || return 0
 
 : "${NAMESPACE:?}" "${DEMO_MODE:?}" "${OUT:?}"
@@ -888,15 +956,7 @@ say "unparking the route (start_after_secs ${ROUTE_START_SECS}) and restarting t
 "${K[@]}" get configmap nextgsim-configs -o json >"${S}/nextgsim-configs.json" || die "cannot read nextgsim-configs"
 d442a_unpark "${S}/nextgsim-configs.json" >"${S}/nextgsim-configs-unparked.json" || die "cannot unpark the route"
 "${K[@]}" replace -f "${S}/nextgsim-configs-unparked.json" >/dev/null || die "cannot replace nextgsim-configs"
-UE_UP_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
-"${K[@]}" rollout restart deployment/ue >/dev/null
-"${K[@]}" rollout status deployment/ue --timeout=180s >/dev/null || die "UE rollout"
-for _ in $(seq 1 30); do
-  UE_POD="$(pod_of ue)"
-  [[ -n "${UE_POD}" ]] && [[ "$("${K[@]}" get pods -l app.kubernetes.io/name=ue --no-headers 2>/dev/null | wc -l)" -eq 1 ]] && break
-  sleep 2
-done
-[[ -n "${UE_POD}" ]] || die "no restarted UE pod"
+d442a_restart_ue
 wait_for 60 "${K[@]}" exec "${UE_POD}" -c ue -- test -e "${TRUTH}" || die "the restarted UE wrote no truth log at ${TRUTH}"
 T_UE="$(date +%s)"
 echo "t_sub ${T_SUB} t_ue ${T_UE} restart_s $((T_UE - T_SUB)) budget_s ${RESTART_BUDGET_S}" >"${S}/scenario-times.txt"
