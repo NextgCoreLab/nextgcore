@@ -30,3 +30,16 @@ Two changes in `src/association/mod.rs`, both about stream counts:
 No wire octet changes except the counts advertised in an INIT ACK, which are now
 the RFC ones. Since this patch the crate is no longer byte-identical to
 nextgsim's copy; the PPID patch is unchanged.
+
+## Third patch: lengths
+
+- Each chunk and parameter parser checks the length of its own chunk or parameter against
+  the fields it reads (RFC 9260 sections 3.2 and 3.3); the bytes that follow do not count.
+  A shorter one is an error.
+- An endpoint without a server configuration ignores an INIT.
+- TSNs and request sequence numbers wrap around (section 1.6), a FORWARD TSN moves the
+  cumulative TSN in one step (RFC 3758 section 3.6), and the queues sort serial numbers by
+  their distance from the first one.
+
+`src/malformed_test.rs` has the tests. Of what the crate sends,
+only the gap blocks of a SACK change, when the TSN wraps around between them.

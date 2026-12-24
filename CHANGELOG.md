@@ -308,6 +308,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     report, with exactly the objects that report carries, and once when a subscription ends.
 
 ### Fixed
+- **sctp-proto checks lengths before it reads.** A chunk or parameter shorter than its fields (RFC
+  9260 sections 3.2 and 3.3) is an error in every parser, whatever follows it in the packet. An
+  endpoint without a server configuration ignores an INIT. TSNs wrap around in every sum, and a
+  FORWARD TSN moves the cumulative TSN in one step.
 - **The error of a failed access token request no longer holds the NRF's answer** (#2626). The whole
   body of a refusal, or the value a malformed token response carried, went into the log of the NF
   that asked and, through the SCP, into the ProblemDetails sent to the consumer. The error now
