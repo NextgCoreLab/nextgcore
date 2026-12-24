@@ -346,10 +346,17 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   decimals there. **Upgrade the AF probe before the UE**: an older probe skips a truth line with a
   decimal. senfd's replay mirrors this and flies D442S's two routes: 10 000 of 10 000 honest runs of
   each pass.
+- **lmfd: each DetermineLocation positions the UE** (#3083). The first position of a UE answered all
+  later requests, whatever its age. Now it may answer only for `--position-reuse-secs` (default 5, 0 is
+  off), in the same serving cell and when it meets the requested accuracy, and never an emergency
+  request. Stored positions are removed after 10 minutes.
 - **The D442A and D442S runs on Kubernetes wait for senfd to drop the parked drone's track before the
   new UE starts** (#2617). A new UE sensed while that track lived fed it, so no new object was
   confirmed. The wait reads senfd's `track obj=<n> lost` line. A track not dropped within 20 s fails
   the run, which names it.
+- **lmfd: a UE that registers again can be positioned** (#3084). The AMF drops the N1N2 subscription of
+  the LMF with the UE context, and the LMF went on relying on it, so each request ended in 504. The LMF
+  now subscribes for each positioning request and deletes the subscription before it.
 - **smfd names a SEID as upfd does, and its PCC rule lines name it** (#2508). Every smfd log line
   that prints a SEID now prints it as `0x2`, the form upfd uses, rather than zero-padded to 16
   digits (`0x0000000000000002`), so the same session's smfd and upfd lines match. On a PCF decision
@@ -381,6 +388,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   server (cause `MAX_JSON_SIZE_EXCEEDED`), built by the same function, logs the same WARN, and
   enforces `Http3ServerConfig::max_request_body_size`. That field is new: build the config with
   `Http3ServerConfig::new`, which sets the default, and `with_max_request_body_size`.
+- **lmfd: a finished positioning leaves the measurement store** (#3082). Its entry and its report are
+  removed when it completes, fails, times out or is reaped, so `--max-measurements` limits the
+  positionings in progress and not all of them since the start. A result that arrives in the moment
+  the response-time budget ends is returned instead of 504.
 - **The HTTP/3 SBI transport answers a malformed path as HTTP/2 does** (#2490; feature `http3`).
   Before, it refused an empty or dot path segment (#1939) with a bare 400 and no ProblemDetails.
   It now sends the HTTP/2 server's 400 ProblemDetails, cause `INVALID_MSG_FORMAT`

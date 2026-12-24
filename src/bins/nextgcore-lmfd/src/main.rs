@@ -99,6 +99,14 @@ struct Args {
     #[arg(long, default_value = "1024")]
     max_measurements: usize,
 
+    /// For how many seconds a UE's last position may answer a further
+    /// DetermineLocation without a new positioning; 0 is never. It has to meet the
+    /// requested accuracy, and the serving cell has to be the same. An emergency
+    /// request is always positioned.
+    #[arg(long, default_value_t = context::DEFAULT_POSITION_REUSE_SECS,
+          value_parser = clap::value_parser!(u64).range(0..=60))]
+    position_reuse_secs: u64,
+
     #[arg(long, default_value = "http://127.0.0.1:7777")]
     nrf_uri: String,
 
@@ -315,6 +323,9 @@ async fn main() -> Result<()> {
     log::info!("Location Management Function (3GPP TS 23.273)");
 
     lmf_context_init(args.max_measurements);
+    if let Ok(context) = lmf_self().read() {
+        context.set_position_reuse_secs(args.position_reuse_secs);
+    }
 
     // #834 review: reap positioning sessions whose DetermineLocation went away
     // without expiring them. Twice the hard response-time cap, so no live
@@ -325,6 +336,7 @@ async fn main() -> Result<()> {
             tick.tick().await;
             if let Ok(context) = lmf_self().read() {
                 context.positioning_session_reap(SESSION_REAP_AGE);
+                context.ue_locations_reap(STORED_POSITION_AGE);
             }
         }
     });
@@ -1166,12 +1178,14 @@ async fn initiate_positioning(
         Ok(context) => context
             .measurement_request(0, stored_method, None, None, qos)
             .map(|req| {
-                context.positioning_session_register_for(
+                let (corr, rx) = context.positioning_session_register_for(
                     Some(target.to_string()),
                     input.supi.clone(),
                     txn,
                     req.request_id,
-                )
+                );
+                context.positioning_session_set_serving_cell(&corr, input.serving_cell());
+                (corr, rx)
             }),
         Err(_) => None,
     };
@@ -1891,11 +1905,16 @@ fn positioning_qos_from_input(input: &nlmf::InputData) -> PositioningQos {
 /// hard cap of [`wait_budget`].
 const SESSION_REAP_AGE: Duration = Duration::from_secs(40);
 
+/// A stored position is removed after this time (#3083). It is longer than
+/// `--position-reuse-secs` can be, because a velocity is derived from the UE's
+/// position before the current one.
+const STORED_POSITION_AGE: Duration = Duration::from_secs(600);
+
 /// A2: bounded wait budget for the positioning procedure —
 /// `min(maxRespTime, locationQoS-derived bound, hard cap 20 s)`.
 /// `maxRespTime` is TS 29.571 DurationSec (seconds). `responseTime`
-/// (TS 29.572 ResponseTime): `NO_DELAY` waits not at all (only an already-
-/// stored fix could have answered), `LOW_DELAY` is bounded to 5 s.
+/// (TS 29.572 ResponseTime): `NO_DELAY` waits not at all (it is for the GMLC,
+/// which does not pass it on, Table 6.1.6.3.5-1), `LOW_DELAY` is bounded to 5 s.
 /// The SBI client timeouts (2 s connect / 3 s request) nest inside this cap.
 fn wait_budget(input: &nlmf::InputData) -> Duration {
     const HARD_CAP: Duration = Duration::from_secs(20);
@@ -1935,10 +1954,10 @@ async fn await_positioning_outcome(
 async fn await_positioning_outcome_within(
     input: &nlmf::InputData,
     corr: String,
-    rx: tokio::sync::oneshot::Receiver<PositioningOutcome>,
+    mut rx: tokio::sync::oneshot::Receiver<PositioningOutcome>,
     budget: Duration,
 ) -> SbiResponse {
-    match tokio::time::timeout(budget, rx).await {
+    match tokio::time::timeout(budget, &mut rx).await {
         Ok(Ok(PositioningOutcome::Fix(est))) => encode_location_response(input, &est, 0),
         Ok(Ok(PositioningOutcome::SolverFailed)) => problem(
             500,
@@ -1954,28 +1973,33 @@ async fn await_positioning_outcome_within(
         Err(_elapsed) => {
             // #715 review: a leg that reported is used; only a session that heard from
             // nobody is unreachable.
-            let solved = lmf_self()
-                .read()
-                .ok()
-                .and_then(|c| c.positioning_session_solve_now(&corr));
-            match solved {
-                Some(PositioningOutcome::Fix(est)) => encode_location_response(input, &est, 0),
-                Some(PositioningOutcome::SolverFailed) => problem(
+            let unreachable = lmf_self().read().ok().is_none_or(|c| {
+                c.positioning_session_solve_now(&corr);
+                // Still there: no leg reported.
+                c.positioning_session_expire(&corr)
+            });
+            // Otherwise the session is complete, by the call above or by a leg that
+            // arrived at the same moment, and whoever completed it sends the outcome
+            // (or drops the sender) without waiting for anything.
+            let outcome = if unreachable { None } else { Some(rx.await) };
+            match outcome {
+                Some(Ok(PositioningOutcome::Fix(est))) => encode_location_response(input, &est, 0),
+                Some(Ok(PositioningOutcome::SolverFailed)) => problem(
                     500,
                     nlmf::cause::POSITIONING_FAILED,
                     "The measurements received within the response-time budget give no \
                      location fix",
                 ),
-                None => {
-                    if let Ok(context) = lmf_self().read() {
-                        context.positioning_session_expire(&corr);
-                    }
-                    problem(
-                        504,
-                        nlmf::cause::UNREACHABLE_USER,
-                        "Positioning did not complete within the response-time budget",
-                    )
-                }
+                Some(Err(_)) => problem(
+                    500,
+                    nlmf::cause::POSITIONING_FAILED,
+                    "The positioning session was aborted",
+                ),
+                None => problem(
+                    504,
+                    nlmf::cause::UNREACHABLE_USER,
+                    "Positioning did not complete within the response-time budget",
+                ),
             }
         }
     }
@@ -2001,6 +2025,42 @@ fn age_of_fix_minutes(timestamp: u64) -> Option<u16> {
     Some(age_min.min(32_767) as u16)
 }
 
+/// The UE's last position and its age in minutes, when it may answer `input`
+/// without a new positioning (#3083).
+///
+/// DetermineLocation asks for the current location (TS 23.273 §6.1.1 step 7), so
+/// this is only for a request that follows a positioning by at most
+/// `--position-reuse-secs`: from the same serving cell, with an accuracy that
+/// meets the requested one, and not for an emergency.
+fn position_from_store(input: &nlmf::InputData) -> Option<(LocationEstimate, u16)> {
+    if positioning_qos_from_input(input) == PositioningQos::Emergency {
+        return None;
+    }
+    let supi = input.supi.as_deref()?;
+    let (limit, (fix, stored_cell)) = {
+        let ctx = lmf_self();
+        let c = ctx.read().ok()?;
+        (c.position_reuse_secs(), c.stored_fix(supi)?)
+    };
+    let cell = input.serving_cell();
+    if cell.is_empty() || cell != stored_cell {
+        return None;
+    }
+    let qos = input.location_qos.as_ref();
+    let h_met = qos
+        .and_then(|q| q.h_accuracy)
+        .is_none_or(|want| fix.horizontal_accuracy <= want);
+    let v_met = qos
+        .and_then(|q| q.v_accuracy)
+        .is_none_or(|want| fix.vertical_accuracy.is_some_and(|got| got <= want));
+    if !(h_met && v_met) {
+        return None;
+    }
+    // A capture time in the future (the clock was set back) is no known age.
+    let age = unix_now().checked_sub(fix.timestamp)?;
+    (age < limit).then(|| age_of_fix_minutes(fix.timestamp).map(|m| (fix, m)))?
+}
+
 /// Handle Determine Location (Nlmf_Location, AMF -> LMF; TS 29.572 §6.1.4.2).
 ///
 /// Returns **200 OK** with a `LocationDataExt` (GAD `locationEstimate`,
@@ -2015,8 +2075,8 @@ fn age_of_fix_minutes(timestamp: u64) -> Option<u16> {
 /// completion channel within [`wait_budget`]. The fix comes exclusively from
 /// the session's own measurement report (fed by the uplink notify legs);
 /// the retired global newest-report fallback is unreachable from this path.
-/// A stored per-SUPI fix short-circuits the procedure ONLY when its age can
-/// be reported honestly ([`age_of_fix_minutes`]). Failures map per TS 29.572
+/// The UE's last position answers only in the case of [`position_from_store`].
+/// Failures map per TS 29.572
 /// Table 6.1.7.3-1: timeout/unreachable → 504 `UNREACHABLE_USER`, solver
 /// failure → 500 `POSITIONING_FAILED` — the handler never fabricates
 /// coordinates.
@@ -2236,21 +2296,11 @@ async fn handle_determine_location_with(request: &SbiRequest, production: bool) 
         }
     }
 
-    // A2: per-SUPI stored-fix short-circuit — ONLY when the age of the fix
-    // can be reported honestly (a real capture timestamp exists). The global
-    // newest-report fallback is retired from this path: another UE's fix can
-    // never be served for this target.
-    if let Some(supi) = input.supi.as_deref() {
-        if let Some(fix) = lmf_self().read().ok().and_then(|c| c.stored_fix(supi)) {
-            if let Some(age_min) = age_of_fix_minutes(fix.timestamp) {
-                let resp = encode_location_response(&input, &fix, age_min);
-                return with_sl_ranging(&input, resp, wait_budget(&input)).await;
-            }
-            log::debug!(
-                "stored fix for [{supi}] has no capture timestamp; \
-                 running the live positioning procedure instead"
-            );
-        }
+    // #3083: a position measured a moment ago may answer; otherwise position the
+    // UE now. Only ever this UE's own position.
+    if let Some((fix, age_min)) = position_from_store(&input) {
+        let resp = encode_location_response(&input, &fix, age_min);
+        return with_sl_ranging(&input, resp, wait_budget(&input)).await;
     }
 
     // A2: the live 5GC-MT-LR procedure — LPP request → Namf N1N2 POST to the
@@ -2498,6 +2548,7 @@ async fn handle_mo_lr_lpp(request: &SbiRequest, input: &nlmf::InputData) -> SbiR
             .map(|req| {
                 let (corr, rx) =
                     context.positioning_session_register(input.supi.clone(), txn, req.request_id);
+                context.positioning_session_set_serving_cell(&corr, input.serving_cell());
                 (corr, rx, req.request_id)
             }),
         Err(_) => None,
@@ -4558,6 +4609,7 @@ mod tests {
         assert_eq!(args.config, "/etc/nextgcore/lmf.yaml");
         assert_eq!(args.sbi_port, None);
         assert_eq!(args.max_measurements, 1024);
+        assert_eq!(args.position_reuse_secs, 5);
         // A7 (lmfd-11): the bespoke/debug ingest routes are OFF by default.
         assert!(!args.debug_endpoints);
     }
@@ -4623,13 +4675,42 @@ mod tests {
     /// non-fabricating determine-location handler returns 200. Mirrors what the
     /// A2 session-completion path stores (fix + REAL capture timestamp — a
     /// fix with an unknown capture instant is never short-circuit-served).
+    ///
+    /// The UE is in the cell of [`NCGI`], which a request has to name for the fix
+    /// to answer it (#3083).
     fn seed_fix(supi: &str, h_accuracy: f64) {
         seed_fix_at(supi, h_accuracy, unix_now());
+    }
+
+    /// The `ncgi` member of a request from the cell the seeded fixes are from.
+    const NCGI: &str = r#""ncgi":{"plmnId":{"mcc":"001","mnc":"01"},"nrCellId":"000003083"}"#;
+
+    fn ncgi_cell() -> String {
+        serde_json::from_str::<nlmf::InputData>(&format!("{{{NCGI}}}"))
+            .unwrap()
+            .serving_cell()
+    }
+
+    fn seed(supi: &str, loc: LocationEstimate, cell: String) {
+        assert!(lmf_self()
+            .read()
+            .unwrap()
+            .ue_location_update_in_cell(supi, loc, cell));
     }
 
     /// #104: seed a fix at an explicit position AND timestamp, so a test can build
     /// the two-fix history a velocity is derived from.
     fn seed_fix_displaced(supi: &str, latitude: f64, longitude: f64, timestamp: u64) {
+        seed_fix_displaced_in(supi, latitude, longitude, timestamp, ncgi_cell());
+    }
+
+    fn seed_fix_displaced_in(
+        supi: &str,
+        latitude: f64,
+        longitude: f64,
+        timestamp: u64,
+        cell: String,
+    ) {
         let loc = LocationEstimate {
             latitude,
             longitude,
@@ -4638,12 +4719,16 @@ mod tests {
             timestamp,
             ..Default::default()
         };
-        assert!(lmf_self().read().unwrap().ue_location_update(supi, loc));
+        seed(supi, loc, cell);
     }
 
     /// Seed a fix with an explicit capture timestamp (Unix seconds; 0 =
     /// unknown capture instant).
     fn seed_fix_at(supi: &str, h_accuracy: f64, timestamp: u64) {
+        seed_fix_in(supi, h_accuracy, timestamp, ncgi_cell());
+    }
+
+    fn seed_fix_in(supi: &str, h_accuracy: f64, timestamp: u64, cell: String) {
         let loc = LocationEstimate {
             latitude: 37.5,
             longitude: -122.3,
@@ -4652,7 +4737,7 @@ mod tests {
             timestamp,
             ..Default::default()
         };
-        assert!(lmf_self().read().unwrap().ue_location_update(supi, loc));
+        seed(supi, loc, cell);
     }
 
     // -- lmfd-01: apiName routing (nlmf-loc dispatches; nlmf-location 404) ---
@@ -4664,8 +4749,10 @@ mod tests {
         // A real measurement-derived fix must exist for a non-fabricating 200.
         seed_fix("imsi-001010000000099", 40.0);
         let req = as_test_amf(
-            SbiRequest::post("/nlmf-loc/v1/determine-location")
-                .with_body(r#"{"supi":"imsi-001010000000099"}"#, "application/json"),
+            SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
+                format!(r#"{{"supi":"imsi-001010000000099",{NCGI}}}"#),
+                "application/json",
+            ),
         );
         let resp = lmf_sbi_request_handler(req).await;
         // Dispatched (not 404); the conformant handler returns 200.
@@ -4779,11 +4866,14 @@ mod tests {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         // Seed a real fix (h_accuracy 50 < requested 100 -> FULFILLED).
         seed_fix("imsi-001010000000001", 50.0);
-        let body = r#"{
+        let body = format!(
+            r#"{{
             "supi": "imsi-001010000000001",
-            "locationQoS": { "hAccuracy": 100.0 },
-            "supportedGADShapes": ["POINT_UNCERTAINTY_CIRCLE"]
-        }"#;
+            "locationQoS": {{ "hAccuracy": 100.0 }},
+            "supportedGADShapes": ["POINT_UNCERTAINTY_CIRCLE"],
+            {NCGI}
+        }}"#
+        );
         let req =
             SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(body, "application/json");
         let resp = handle_determine_location(&req).await;
@@ -4809,29 +4899,33 @@ mod tests {
     /// REFUSED — the estimate is discarded — while `BEST_EFFORT` (and an unstated
     /// class) still answers `200 NOT_FULFILLED`.
     ///
-    /// Both branches in one test against the same seeded fix, because the defect
+    /// Both branches in one test against the same fix, because the defect
     /// was that they were the SAME branch: `lcsQosClass` was not a member of
     /// `LocationQoS`, so an assured request got best-effort semantics and a worse
     /// fix labelled as a success. A consumer that needs an assured fix (an
     /// emergency or regulatory one) could not tell.
-    #[tokio::test]
-    async fn test_assured_qos_class_refuses_an_unmet_accuracy() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-        // 200 m achieved accuracy against a 10 m request: not fulfillable.
-        seed_fix("imsi-001010000000101", 200.0);
-        let request = |qos: &str| {
-            let body = format!(
+    #[test]
+    fn test_assured_qos_class_refuses_an_unmet_accuracy() {
+        // The fix a positioning gave. (#3083: a stored one that misses the requested
+        // accuracy no longer answers, so this is the encoding of a fresh fix.)
+        let answer = |qos: &str, horizontal_accuracy: f64| {
+            let input: nlmf::InputData = serde_json::from_str(&format!(
                 r#"{{"supi":"imsi-001010000000101","locationQoS":{qos},
                      "supportedGADShapes":["POINT_UNCERTAINTY_CIRCLE"]}}"#
-            );
-            SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(body, "application/json")
+            ))
+            .unwrap();
+            let fix = LocationEstimate {
+                latitude: 37.5,
+                longitude: -122.3,
+                horizontal_accuracy,
+                ..Default::default()
+            };
+            encode_location_response(&input, &fix, 0)
         };
 
         // BEST_EFFORT: 200 with NOT_FULFILLED (unchanged behaviour).
-        let resp = handle_determine_location(&request(
-            r#"{"hAccuracy":10.0,"lcsQosClass":"BEST_EFFORT"}"#,
-        ))
-        .await;
+        // 200 m achieved accuracy against a 10 m request.
+        let resp = answer(r#"{"hAccuracy":10.0,"lcsQosClass":"BEST_EFFORT"}"#, 200.0);
         assert_eq!(resp.status, 200);
         let ext: nlmf::LocationDataExt =
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
@@ -4842,13 +4936,11 @@ mod tests {
 
         // No class at all behaves as best effort, so a pre-#104 consumer is
         // unaffected.
-        let resp = handle_determine_location(&request(r#"{"hAccuracy":10.0}"#)).await;
+        let resp = answer(r#"{"hAccuracy":10.0}"#, 200.0);
         assert_eq!(resp.status, 200);
 
         // ASSURED: refused, and the response carries NO location estimate.
-        let resp =
-            handle_determine_location(&request(r#"{"hAccuracy":10.0,"lcsQosClass":"ASSURED"}"#))
-                .await;
+        let resp = answer(r#"{"hAccuracy":10.0,"lcsQosClass":"ASSURED"}"#, 200.0);
         assert_eq!(
             resp.status, 500,
             "an ASSURED request whose accuracy cannot be met must not be a 200"
@@ -4865,13 +4957,8 @@ mod tests {
 
         // ASSURED whose accuracy IS met still succeeds — the refusal is about the
         // accuracy, not about the class.
-        seed_fix("imsi-001010000000102", 5.0);
-        let met = SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
-            r#"{"supi":"imsi-001010000000102","locationQoS":{"hAccuracy":10.0,
-                "lcsQosClass":"ASSURED"},"supportedGADShapes":["POINT_UNCERTAINTY_CIRCLE"]}"#,
-            "application/json",
-        );
-        assert_eq!(handle_determine_location(&met).await.status, 200);
+        let met = answer(r#"{"hAccuracy":10.0,"lcsQosClass":"ASSURED"}"#, 5.0);
+        assert_eq!(met.status, 200);
     }
 
     /// #104 acceptance: `velocityRequested` populates `velocityEstimate` when a
@@ -4886,7 +4973,7 @@ mod tests {
         let ask = |members: &str| {
             SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
                 format!(
-                    r#"{{"supi":"{SUPI}","locationQoS":{{"hAccuracy":100.0}},
+                    r#"{{"supi":"{SUPI}","locationQoS":{{"hAccuracy":100.0}},{NCGI},
                         "supportedGADShapes":["POINT_UNCERTAINTY_CIRCLE"]{members}}}"#
                 ),
                 "application/json",
@@ -4897,8 +4984,9 @@ mod tests {
         // which is the two-fix history the derivation needs. So velocity is
         // derivable in every case, and only the request decides whether it is sent.
         let velocity_for = |request: SbiRequest| async move {
-            seed_fix_displaced(SUPI, 37.5000, -122.3, 1_000);
-            seed_fix_displaced(SUPI, 37.5010, -122.3, 1_010);
+            let now = unix_now();
+            seed_fix_displaced(SUPI, 37.5000, -122.3, now - 10);
+            seed_fix_displaced(SUPI, 37.5010, -122.3, now);
             let resp = handle_determine_location(&request).await;
             assert_eq!(resp.status, 200, "{:?}", resp.http.content);
             let ext: nlmf::LocationDataExt =
@@ -4946,7 +5034,7 @@ mod tests {
         // such member. It is an unknown `LocationQoS` member now, so it is ignored.
         let legacy = SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
             format!(
-                r#"{{"supi":"{SUPI}","locationQoS":{{"hAccuracy":100.0,"velocityRequested":true}},
+                r#"{{"supi":"{SUPI}","locationQoS":{{"hAccuracy":100.0,"velocityRequested":true}},{NCGI},
                     "supportedGADShapes":["POINT_UNCERTAINTY_CIRCLE"]}}"#
             ),
             "application/json",
@@ -4969,11 +5057,14 @@ mod tests {
     async fn test_determine_location_negotiates_ellipse_shape() {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         seed_fix("imsi-001010000000002", 40.0);
-        let body = r#"{
+        let body = format!(
+            r#"{{
             "supi": "imsi-001010000000002",
-            "locationQoS": { "verticalRequested": true },
-            "supportedGADShapes": ["POINT_UNCERTAINTY_ELLIPSE", "POINT_UNCERTAINTY_CIRCLE"]
-        }"#;
+            "locationQoS": {{ "verticalRequested": true }},
+            "supportedGADShapes": ["POINT_UNCERTAINTY_ELLIPSE", "POINT_UNCERTAINTY_CIRCLE"],
+            {NCGI}
+        }}"#
+        );
         let req =
             SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(body, "application/json");
         let resp = handle_determine_location(&req).await;
@@ -5140,7 +5231,7 @@ mod tests {
         assert_eq!(v["positioningDataList"][0]["method"], "NR_ECID");
         // The completed session also cached the fix per-SUPI with a REAL
         // capture timestamp (age semantics honoured on later requests).
-        let cached = lmf_self()
+        let (cached, _) = lmf_self()
             .read()
             .unwrap()
             .stored_fix("imsi-001010000000406")
@@ -5176,6 +5267,31 @@ mod tests {
             .is_none());
     }
 
+    /// #3082: a leg can complete the session just as the budget runs out. The
+    /// session is then gone from the store and its outcome not yet on the channel;
+    /// the request waits for it instead of answering 504.
+    #[tokio::test]
+    async fn an_outcome_that_arrives_as_the_budget_ends_is_served() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        lmf_context_init(1024);
+        let input: nlmf::InputData =
+            serde_json::from_str(r#"{ "supi": "imsi-001010000003082" }"#).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = tx.send(PositioningOutcome::SolverFailed);
+        });
+        let taken = "a session no longer in the store".to_string();
+        let resp =
+            await_positioning_outcome_within(&input, taken, rx, Duration::from_millis(10)).await;
+        assert_eq!(resp.status, 500, "{:?}", resp.http.content);
+        assert_eq!(
+            body_json(&resp)["cause"],
+            nlmf::cause::POSITIONING_FAILED,
+            "the outcome, not UNREACHABLE_USER"
+        );
+    }
+
     // -- A2: no target UE identity -> 400 MANDATORY_IE_MISSING ---------------
     #[tokio::test]
     async fn test_determine_location_no_target_identity_400() {
@@ -5193,9 +5309,11 @@ mod tests {
     #[tokio::test]
     async fn test_determine_location_stored_fix_reports_real_age() {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-        // Captured 5 minutes ago.
+        lmf_context_init(1024);
+        lmf_self().read().unwrap().set_position_reuse_secs(600);
+        // Captured 5 minutes ago, with the reuse time raised to let it answer.
         seed_fix_at("imsi-001010000000408", 40.0, unix_now() - 300);
-        let body = r#"{ "supi": "imsi-001010000000408" }"#;
+        let body = format!(r#"{{ "supi": "imsi-001010000000408", {NCGI} }}"#);
         let req =
             SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(body, "application/json");
         let resp = handle_determine_location(&req).await;
@@ -5205,6 +5323,78 @@ mod tests {
             v["ageOfLocationEstimate"], 5,
             "ageOfLocationEstimate must be the REAL age in minutes, not 0"
         );
+        lmf_self()
+            .read()
+            .unwrap()
+            .set_position_reuse_secs(context::DEFAULT_POSITION_REUSE_SECS);
+    }
+
+    /// #3083: DetermineLocation asks for the current location, so a stored
+    /// position answers only what follows it by a few seconds from the same cell,
+    /// asks for no better accuracy, and is no emergency.
+    #[tokio::test]
+    async fn a_stored_position_answers_only_a_close_equal_request() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        lmf_context_init(1024);
+        const SUPI: &str = "imsi-001010000003083";
+        let served = |members: &str| {
+            let sep = if members.is_empty() { "" } else { "," };
+            let input: nlmf::InputData =
+                serde_json::from_str(&format!(r#"{{"supi":"{SUPI}"{sep}{members}}}"#)).unwrap();
+            position_from_store(&input).is_some()
+        };
+        assert!(!served(NCGI), "nothing is stored");
+        seed_fix(SUPI, 40.0);
+        assert!(served(NCGI));
+        assert!(served(&format!(
+            r#"{NCGI},"locationQoS":{{"hAccuracy":40}}"#
+        )));
+
+        let nr = |mnc: &str, cell: &str| {
+            format!(r#""ncgi":{{"plmnId":{{"mcc":"001","mnc":"{mnc}"}},"nrCellId":"{cell}"}}"#)
+        };
+        for (what, members) in [
+            ("no serving cell", String::new()),
+            ("another cell", nr("01", "000003084")),
+            ("another PLMN", nr("02", "000003083")),
+            (
+                "the same number of an E-UTRA cell",
+                NCGI.replace("ncgi", "ecgi")
+                    .replace("nrCellId", "eutraCellId"),
+            ),
+            (
+                "a better horizontal accuracy",
+                format!(r#"{NCGI},"locationQoS":{{"hAccuracy":39}}"#),
+            ),
+            (
+                "a vertical accuracy it does not have",
+                format!(r#"{NCGI},"locationQoS":{{"vAccuracy":10}}"#),
+            ),
+            (
+                "an emergency",
+                format!(r#"{NCGI},"externalClientType":"EMERGENCY_SERVICES""#),
+            ),
+        ] {
+            assert!(!served(&members), "{what}");
+        }
+
+        lmf_self().read().unwrap().set_position_reuse_secs(0);
+        assert!(!served(NCGI), "0 turns it off");
+        lmf_context_init(1024);
+        seed_fix_at(SUPI, 40.0, unix_now() - 5);
+        assert!(!served(NCGI), "too old");
+        seed_fix_at(SUPI, 40.0, unix_now() + 3600);
+        assert!(!served(NCGI), "from the future");
+        seed(
+            SUPI,
+            LocationEstimate {
+                horizontal_accuracy: 40.0,
+                timestamp: unix_now(),
+                ..Default::default()
+            },
+            String::new(),
+        );
+        assert!(!served(""), "two unknown cells are not the same cell");
     }
 
     // -- A2: a stored fix with UNKNOWN capture instant is not short-circuited -
@@ -5227,7 +5417,7 @@ mod tests {
         // timestamp 0 = capture instant unknown -> age cannot be honoured ->
         // the live procedure runs (and 504s here: no AMF discoverable).
         seed_fix_at("imsi-001010000000409", 40.0, 0);
-        let body = r#"{ "supi": "imsi-001010000000409" }"#;
+        let body = format!(r#"{{ "supi": "imsi-001010000000409", {NCGI} }}"#);
         let req =
             SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(body, "application/json");
         let resp = handle_determine_location(&req).await;
@@ -7426,12 +7616,15 @@ lmf:
     async fn test_determine_location_deferred_ldr_registers_and_cancellable() {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         seed_fix("imsi-001010000000013", 40.0);
-        let body = r#"{
+        let body = format!(
+            r#"{{
             "supi": "imsi-001010000000013",
             "ldrType": "PERIODIC",
             "ldrReference": "cc01",
-            "hgmlcCallBackURI": "http://gmlc/cb"
-        }"#;
+            "hgmlcCallBackURI": "http://gmlc/cb",
+            {NCGI}
+        }}"#
+        );
         let req = from_amf_2214(
             SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(body, "application/json"),
         );
@@ -7460,6 +7653,7 @@ lmf:
             "ldrType": "PERIODIC",
             "ldrReference": reference,
             "hgmlcCallBackURI": "http://gmlc/cb",
+            "ncgi": { "plmnId": { "mcc": "001", "mnc": "01" }, "nrCellId": "000003083" },
         });
         SbiRequest::post("/nlmf-loc/v1/determine-location")
             .with_body(body.to_string(), "application/json")
@@ -7607,7 +7801,6 @@ lmf:
         const CERT: &str = "cccccccc-2237-4000-8000-0000000000c1";
         owner_binding::seed_nf_type_for_test(AMF_2214, nextgcore_sbi::types::NfType::Amf);
         let supi = "imsi-001010000022370";
-        seed_fix(supi, 40.0);
         let mut ue = nextgcore_amfd::context::AmfUe::new(2237, 2237);
         ue.supi = Some(supi.to_string());
         ue.nr_cgi.plmn_id = nextgcore_amfd::context::PlmnId::new("001", "01");
@@ -7615,7 +7808,7 @@ lmf:
         // A GMLC RequestPosInfo, as amfd's ProvidePositioningInfo receives it, with
         // its TS 29.518 member names (#2474).
         let request_pos_info = serde_json::json!({
-            "lcsClientType": "EMERGENCY_SERVICES",
+            "lcsClientType": "VALUE_ADDED_SERVICES",
             "lcsLocation": "CURRENT_LOCATION",
             "lcsQoS": { "hAccuracy": 50.0 },
             "lcsSupportedGADShapes": "POINT",
@@ -7625,6 +7818,10 @@ lmf:
             nextgcore_amfd::sbi_path::determine_location_input(&ue, supi, &request_pos_info);
         assert_eq!(input["supi"], supi, "the fixture is amfd's body");
         assert!(input["ncgi"]["nrCellId"].is_string());
+        let cell = serde_json::from_value::<nlmf::InputData>(input.clone())
+            .unwrap()
+            .serving_cell();
+        seed_fix_in(supi, 40.0, unix_now(), cell);
         assert_eq!(input["locationQoS"]["hAccuracy"], 50.0, "{input}");
         assert_eq!(
             input["supportedGADShapes"],
@@ -7679,7 +7876,7 @@ lmf:
         ue.nr_cgi.cell_id = 0x0_0247_4001;
         let velocity_for = |velocity: Option<&str>| {
             let mut request_pos_info = serde_json::json!({
-                "lcsClientType": "EMERGENCY_SERVICES",
+                "lcsClientType": "VALUE_ADDED_SERVICES",
                 "lcsLocation": "CURRENT_LOCATION",
                 "lcsQoS": { "hAccuracy": 100.0 },
                 "lcsSupportedGADShapes": "POINT_UNCERTAINTY_CIRCLE",
@@ -7690,8 +7887,12 @@ lmf:
             let input =
                 nextgcore_amfd::sbi_path::determine_location_input(&ue, supi, &request_pos_info);
             async move {
-                seed_fix_displaced(supi, 37.5000, -122.3, 1_000);
-                seed_fix_displaced(supi, 37.5010, -122.3, 1_010);
+                let cell = serde_json::from_value::<nlmf::InputData>(input.clone())
+                    .unwrap()
+                    .serving_cell();
+                let now = unix_now();
+                seed_fix_displaced_in(supi, 37.5000, -122.3, now - 10, cell.clone());
+                seed_fix_displaced_in(supi, 37.5010, -122.3, now, cell);
                 let resp = handle_determine_location(
                     &SbiRequest::post("/nlmf-loc/v1/determine-location")
                         .with_json_body(&input)
@@ -7894,11 +8095,14 @@ lmf:
             "ueLocationServiceInd":"LOCATION_ESTIMATE",
             "lppMessage":{"contentId":"lpp-mo-lr"}}"#;
         let req = multipart_lpp_request(input, &[("lpp-mo-lr", lpp)]);
+        let held = || lmf_self().read().unwrap().measurement_count();
+        let before = held();
         let resp = handle_determine_location(&req).await;
         assert_eq!(
             resp.status, 200,
             "the UE-provided LPP measurements must be decoded and solved"
         );
+        assert_eq!(held(), before, "#3082: it leaves nothing in the store");
         let v = body_json(&resp);
         // A real-solver fix (NOT the (0,0) placeholder): near the seeded scene.
         let lat = v["locationEstimate"]["point"]["lat"].as_f64().unwrap();
@@ -8011,11 +8215,14 @@ lmf:
     async fn test_determine_location_plain_json_unaffected() {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         seed_fix("imsi-001010000000505", 50.0);
-        let body = r#"{
+        let body = format!(
+            r#"{{
             "supi": "imsi-001010000000505",
-            "locationQoS": { "hAccuracy": 100.0 },
-            "supportedGADShapes": ["POINT_UNCERTAINTY_CIRCLE"]
-        }"#;
+            "locationQoS": {{ "hAccuracy": 100.0 }},
+            "supportedGADShapes": ["POINT_UNCERTAINTY_CIRCLE"],
+            {NCGI}
+        }}"#
+        );
         let req =
             SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(body, "application/json");
         let resp = handle_determine_location(&req).await;
@@ -8298,15 +8505,16 @@ lmf:
             Vec::new(),
         );
 
-        // The session completed (outcome delivered) and the report was stored.
+        // The session completed: the outcome is delivered, and nothing of the
+        // session stays in the stores (#3082).
         let _outcome = tokio::time::timeout(Duration::from_secs(2), rx)
             .await
             .expect("session completed within budget")
             .expect("completion sender was not dropped");
-        assert!(
-            lmf_self().read().unwrap().report_find(request_id).is_some(),
-            "the uplink NRPPa report must be attached to the session's request_id"
-        );
+        let ctx = lmf_self();
+        let ctx = ctx.read().unwrap();
+        assert!(ctx.report_find(request_id).is_none());
+        assert!(ctx.measurement_find(request_id).is_none());
     }
 
     // -- #859: a real NR gNB's E-CID answer (NR-TADV, SS-RSRP) arrives over
@@ -9943,6 +10151,158 @@ mod positioning_chain_strict_peer {
             .transaction_number
             .0;
         (corr, dl, txn)
+    }
+
+    /// #3083: each DetermineLocation positions the UE. Two requests whose
+    /// measurements differ get two positions, and an emergency request right after
+    /// a stored position sends an LPP request of its own; only a further normal
+    /// request in the same cell is answered from the store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_positioning_chain_each_request_measures_again() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _serial = chain_lock().lock().await;
+        let supi = "imsi-001010000030830".to_string();
+        lmf_context_init(1024);
+        prime_lmf_self();
+        {
+            let ctx = lmf_self();
+            let g = ctx.read().unwrap();
+            for (k, lat) in [("pci-77", 40.0), ("pci-78", 42.0)] {
+                g.set_cell_coord(k, crate::positioning::TrpCoord::new(lat, -74.5, 0.0));
+            }
+        }
+        seed_amf_connected_ue(&supi);
+        seed_capabilities_reported(&supi);
+        let (amf_server, nrf_server, mut tap_rx) = start_positioning_harness(supi.clone()).await;
+
+        let request = |members: &str| {
+            SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
+                format!(
+                    r#"{{"supi":"{supi}","supportedGADShapes":["POINT_UNCERTAINTY_CIRCLE"],
+                        "ecgi":{{"plmnId":{{"mcc":"001","mnc":"01"}},
+                        "eutraCellId":"0000001"}}{members}}}"#
+                ),
+                "application/json",
+            )
+        };
+        let near = |resp: &SbiResponse, lat: f64, what: &str| {
+            assert_eq!(resp.status, 200, "{what}: {:?}", resp.http.content);
+            let got = body_json(resp)["locationEstimate"]["point"]["lat"]
+                .as_f64()
+                .unwrap();
+            assert!(
+                (got - lat).abs() < 0.5,
+                "{what}: {got}, expected near {lat}"
+            );
+        };
+
+        for (what, members, reuse, pci, lat) in [
+            ("the first", "", 5, 77, 40.0),
+            (
+                "an emergency",
+                r#","externalClientType":"EMERGENCY_SERVICES""#,
+                5,
+                78,
+                42.0,
+            ),
+            ("one with reuse off", "", 0, 77, 40.0),
+        ] {
+            lmf_self().read().unwrap().set_position_reuse_secs(reuse);
+            let req = request(members);
+            let det = tokio::spawn(async move { handle_determine_location(&req).await });
+            let (corr, _dl, txn) = next_downlink(&mut tap_rx).await;
+            let report = amfd_notify_request(&corr, &supi, &build_ecid_lpp(pci, 60, 800, txn));
+            assert_eq!(notify_n1(&report).await.status, 204, "{what}");
+            near(&det.await.unwrap(), lat, what);
+        }
+
+        // The reuse time is long here so that a slow run does not outlast it.
+        lmf_self().read().unwrap().set_position_reuse_secs(60);
+        let resp = handle_determine_location(&request("")).await;
+        near(&resp, 40.0, "one more in the same cell");
+        assert!(tap_rx.try_recv().is_err(), "it is answered from the store");
+        lmf_self()
+            .read()
+            .unwrap()
+            .set_position_reuse_secs(context::DEFAULT_POSITION_REUSE_SECS);
+        let _ = amf_server.stop().await;
+        let _ = nrf_server.stop().await;
+    }
+
+    /// #3084: amfd drops a UE's N1N2 subscriptions with the UE context, e.g. when
+    /// the UE registers again, and still accepts transfers for it. The next
+    /// DetermineLocation gets the UE's answer all the same: it is delivered here to
+    /// the callback URI amfd holds, through this LMF's router and its token check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_positioning_chain_survives_a_new_registration_of_the_ue() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _serial = chain_lock().lock().await;
+        let supi = "imsi-001010000030840".to_string();
+        lmf_context_init(1024);
+        prime_lmf_self();
+        seed_amf_connected_ue(&supi);
+        seed_capabilities_reported(&supi);
+        let (amf_server, nrf_server, mut tap_rx) = start_positioning_harness(supi.clone()).await;
+        let held = || {
+            let amf = amf_self();
+            let g = amf.read().unwrap();
+            g.n1n2_subscription_count(&supi)
+        };
+
+        for what in ["the first request", "the one after a new registration"] {
+            // It empties the store of positions, so each request measures.
+            lmf_context_init(1024);
+            lmf_self().read().unwrap().set_cell_coord(
+                "pci-77",
+                crate::positioning::TrpCoord::new(40.1, -74.5, 0.0),
+            );
+            let req = SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
+                format!(
+                    r#"{{"supi":"{supi}","ecgi":{{"plmnId":{{"mcc":"001","mnc":"01"}},
+                        "eutraCellId":"0000001"}}}}"#
+                ),
+                "application/json",
+            );
+            let det = tokio::spawn(async move { handle_determine_location(&req).await });
+            let (corr, _dl, txn) = next_downlink(&mut tap_rx).await;
+            let callback = amf_self()
+                .read()
+                .unwrap()
+                .n1n2_subscription_find_n1(&supi, "LPP")
+                .and_then(|s| s.n1_notify_callback_uri)
+                .unwrap_or_else(|| panic!("{what}: amfd has nowhere to send the UE's answer"));
+            let mut notify = amfd_notify_request(&corr, &supi, &build_ecid_lpp(77, 60, 800, txn));
+            notify.header.uri = callback[callback.find("/nlmf-loc").unwrap()..].to_string();
+            let resp = lmf_sbi_request_handler(notify).await;
+            assert_eq!(resp.status, 204, "{what}: {:?}", resp.http.content);
+            let resp = det.await.unwrap();
+            assert_eq!(resp.status, 200, "{what}: {:?}", resp.http.content);
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while held() != 1 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(held(), 1, "{what}: amfd holds one subscription");
+            if what == "the first request" {
+                let amf = amf_self();
+                amf.read().unwrap().n1n2_subscriptions_remove_for_ue(&supi);
+            }
+        }
+        // A UE that did not register again: the next request replaces the
+        // subscription, and does not add one.
+        let amf = namf_client::discover_amf(None)
+            .await
+            .expect("the harness AMF");
+        namf_client::ensure_n1n2_subscription(&amf, &supi).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while held() != 1 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(held(), 1, "the replaced subscription is deleted at amfd");
+        let _ = amf_server.stop().await;
+        let _ = nrf_server.stop().await;
     }
 
     /// Three TRPs, so the registry does not force E-CID (#906 chain tests).
@@ -11664,16 +12024,16 @@ mod callback_tokens_1518 {
         );
     }
 
-    /// #1518, restarts of both peers. The subscription is made once and reused;
-    /// after the AMF loses it (it answers a transfer 404) the LMF forgets it and the
+    /// #1518, restarts of both peers. Each request makes the subscription anew and
+    /// unsubscribes the one before (#3084), whose token is admitted a little longer;
+    /// after the AMF loses it (it answers a transfer 404) the LMF forgets both and the
     /// next request subscribes again with a new token, the old one now refused;
     /// after the LMF restarts, its old token is refused and it subscribes again; a
     /// subscribe the AMF refuses leaves no token admitted.
     ///
     /// REVERT-VERIFIED: without the 404 forget, the lost subscription's token is
     /// still admitted; with `fini` not clearing the store, the pre-restart token is;
-    /// with a refused create not forgotten, its token is; without one create per
-    /// key, the second call subscribes again.
+    /// with a refused create not forgotten, its token is.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn both_peers_restarting_leave_only_live_tokens_admitted_1518() {
         let _state = PROCESS_STATE_TEST_LOCK.lock().await;
@@ -11688,19 +12048,31 @@ mod callback_tokens_1518 {
         namf_client::ensure_n1n2_subscription(&amf.amf, ue).await;
         namf_client::ensure_n1n2_subscription(&amf.amf, ue).await;
         let tokens = amf.subscribed_n1_tokens();
-        assert_eq!(tokens.len(), 1, "made once, then reused");
-        assert!(admitted(&tokens[0]).await);
+        assert_eq!(tokens.len(), 2, "one for each request");
+        assert!(admitted(&tokens[0]).await && admitted(&tokens[1]).await);
+        let unsubscribed = || {
+            let seen = amf.seen.lock().unwrap();
+            seen.iter()
+                .filter(|(uri, _)| uri.ends_with("/subscriptions/s1"))
+                .count()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while unsubscribed() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(unsubscribed(), 1, "the first is deleted at the AMF");
 
         // The AMF restarted: it no longer knows the UE.
         amf.transfer_status.store(404, Ordering::SeqCst);
         let outcome = namf_client::send_n1n2_transfer(&amf.amf, ue, "c", "lmf", vec![0x90]).await;
         assert!(matches!(outcome, namf_client::TransferOutcome::Failed(_)));
-        assert!(!admitted(&tokens[0]).await, "the lost subscription's token");
+        assert!(!admitted(&tokens[0]).await, "the replaced one's token");
+        assert!(!admitted(&tokens[1]).await, "the lost subscription's token");
         namf_client::ensure_n1n2_subscription(&amf.amf, ue).await;
         let tokens = amf.subscribed_n1_tokens();
-        assert_eq!(tokens.len(), 2, "subscribed again");
-        assert_ne!(tokens[0], tokens[1]);
-        assert!(admitted(&tokens[1]).await);
+        assert_eq!(tokens.len(), 3, "subscribed again");
+        assert_ne!(tokens[1], tokens[2]);
+        assert!(admitted(&tokens[2]).await);
 
         // The LMF restarts: nothing it held survives.
         lmf_context_final();
@@ -11709,19 +12081,19 @@ mod callback_tokens_1518 {
             .read()
             .unwrap()
             .set_callback_base("http://127.0.0.1:7816");
-        assert!(!admitted(&tokens[1]).await, "the pre-restart token");
+        assert!(!admitted(&tokens[2]).await, "the pre-restart token");
         namf_client::ensure_n1n2_subscription(&amf.amf, ue).await;
         let tokens = amf.subscribed_n1_tokens();
-        assert_eq!(tokens.len(), 3);
-        assert!(admitted(&tokens[2]).await);
+        assert_eq!(tokens.len(), 4);
+        assert!(admitted(&tokens[3]).await);
 
         // A subscribe the AMF refuses is forgotten, its token with it.
         let other = "imsi-001010000015187";
         amf.subscribe_status.store(500, Ordering::SeqCst);
         namf_client::ensure_n1n2_subscription(&amf.amf, other).await;
         let tokens = amf.subscribed_n1_tokens();
-        assert_eq!(tokens.len(), 4);
-        assert!(!admitted(&tokens[3]).await, "a refused create's token");
+        assert_eq!(tokens.len(), 5);
+        assert!(!admitted(&tokens[4]).await, "a refused create's token");
         assert!(lmf_self()
             .read()
             .unwrap()
