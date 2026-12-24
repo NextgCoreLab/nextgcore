@@ -209,7 +209,7 @@ impl Chunk for ChunkPayloadData {
             return Err(Error::ErrChunkPayloadSmall);
         }
 
-        let reader = &mut raw.slice(CHUNK_HEADER_SIZE..CHUNK_HEADER_SIZE + header.value_length());
+        let reader = &mut chunk_value(raw, &header, PAYLOAD_DATA_HEADER_SIZE)?;
 
         let tsn = reader.get_u32();
         let stream_identifier = reader.get_u16();

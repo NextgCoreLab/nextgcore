@@ -60,22 +60,14 @@ impl Chunk for ChunkForwardTsn {
             return Err(Error::ErrChunkTypeNotForwardTsn);
         }
 
-        let mut offset = CHUNK_HEADER_SIZE + NEW_CUMULATIVE_TSN_LENGTH;
-        if buf.len() < offset {
-            return Err(Error::ErrChunkTooShort);
-        }
-
-        let reader = &mut buf.slice(CHUNK_HEADER_SIZE..CHUNK_HEADER_SIZE + header.value_length());
-        let new_cumulative_tsn = reader.get_u32();
+        let value = chunk_value(buf, &header, NEW_CUMULATIVE_TSN_LENGTH)?;
+        let new_cumulative_tsn = value.clone().get_u32();
 
         let mut streams = vec![];
-        let mut remaining = buf.len() - offset;
-        while remaining > 0 {
-            let s = ChunkForwardTsnStream::unmarshal(
-                &buf.slice(offset..CHUNK_HEADER_SIZE + header.value_length()),
-            )?;
+        let mut offset = NEW_CUMULATIVE_TSN_LENGTH;
+        while offset < value.len() {
+            let s = ChunkForwardTsnStream::unmarshal(&value.slice(offset..))?;
             offset += s.value_length();
-            remaining -= s.value_length();
             streams.push(s);
         }
 
