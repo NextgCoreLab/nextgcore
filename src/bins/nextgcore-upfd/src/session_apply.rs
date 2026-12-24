@@ -1088,7 +1088,7 @@ mod tests {
     /// Buffer a packet of session `seid` under FAR 2: whether it is an episode's first.
     fn push_first(dp: &DataPlane, seid: u64, n: u8) -> bool {
         let flow = (2, None);
-        dp.dl_buffers.push(seid, flow, &[n], 512) && dp.dl_buffers.claim_report(seid, flow)
+        dp.dl_buffers.push(seid, flow, &[n], 512) && dp.dl_buffers.claim_report(seid, flow, 9)
     }
 
     fn far_with_ohc(

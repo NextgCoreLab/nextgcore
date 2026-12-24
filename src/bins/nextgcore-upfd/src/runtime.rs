@@ -155,10 +155,10 @@ pub fn start(
                     upf_seid,
                     smf_seid,
                     pdr_id,
-                    qfi,
+                    flow,
                 } => {
                     if let Err(e) = pfcp_for_reports
-                        .send_downlink_data_report(upf_seid, smf_seid, pdr_id, qfi)
+                        .send_downlink_data_report(upf_seid, smf_seid, pdr_id, flow)
                         .await
                     {
                         log::error!("Failed to send Downlink Data Report: {e}");
@@ -334,6 +334,18 @@ pub fn start(
             events_applied.mark_applied();
         }
         log::info!("PFCP session event handler finished");
+        Ok::<(), std::io::Error>(())
+    });
+
+    // #2749: raise the Downlink Data Reports again that did not reach the CP function.
+    let dp_for_buffers = data_plane.clone();
+    let shutdown_buffers = shutdown.clone();
+    runtime.spawn_watched("downlink buffer", async move {
+        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
+        while !shutdown_buffers.load(Ordering::SeqCst) {
+            interval.tick().await;
+            dp_for_buffers.repeat_lost_downlink_reports(std::time::Instant::now());
+        }
         Ok::<(), std::io::Error>(())
     });
 

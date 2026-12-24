@@ -481,7 +481,7 @@ struct HeldReport {
     smf_addr: SocketAddr,
     payload: Vec<u8>,
     what: String,
-    usage: Vec<crate::data_plane::UrrReportEntry>,
+    content: ReportContent,
 }
 
 /// The upper bounds of [`ApplyWaitStats`]' histogram buckets, in seconds.
@@ -749,6 +749,19 @@ pub const PFCP_T1_DURATION: std::time::Duration = std::time::Duration::from_secs
 /// request is abandoned and the peer is treated as unresponsive.
 pub const PFCP_N1_MAX_RETRANSMIT: u32 = 3;
 
+/// What a Session Report Request carries that must not be lost with it.
+#[derive(Debug, Clone, Default)]
+pub struct ReportContent {
+    /// The usage this request carries, TAKEN from its URRs by the harvest (#771).
+    /// Handed back to the data plane if the request is abandoned after N1, so a
+    /// report the CP function never acknowledged does not take its usage with it
+    /// (#780 review m2). Empty for requests that carry no harvested usage.
+    pub usage: Vec<crate::data_plane::UrrReportEntry>,
+    /// The flow whose buffered downlink packets it reports: reported again when it is
+    /// not delivered (#2749).
+    pub downlink: Option<crate::dl_buffer::Flow>,
+}
+
 /// A request message awaiting a response, tracked for T1/N1 retransmission
 /// (TS 29.244 §7.2.2.3). Keyed by PFCP sequence number.
 #[derive(Debug, Clone)]
@@ -763,11 +776,7 @@ pub struct PendingReport {
     pub attempts: u32,
     /// When the current (re)transmission was sent.
     pub last_sent: std::time::Instant,
-    /// The usage this request carries, TAKEN from its URRs by the harvest (#771).
-    /// Handed back to the data plane if the request is abandoned after N1, so a
-    /// report the CP function never acknowledged does not take its usage with it
-    /// (#780 review m2). Empty for requests that carry no harvested usage.
-    pub usage: Vec<crate::data_plane::UrrReportEntry>,
+    pub content: ReportContent,
 }
 
 /// PFCP messages refused because they did not come from the associated CP function
@@ -2349,6 +2358,13 @@ impl PfcpServer {
                         "Session Report accepted (seq={}, tracked={removed})",
                         header.sequence_number
                     );
+                    if let Some((flow, report)) =
+                        pending.and_then(|p| Some((p.content.downlink?, p)))
+                    {
+                        if let Some(dp) = self.data_plane.read().unwrap().as_ref() {
+                            dp.dl_buffers.report_delivered(report.upf_seid, flow);
+                        }
+                    }
                 } else {
                     log::warn!(
                         "Session Report rejected: cause={cause} (seq={}, tracked={removed})",
@@ -2375,13 +2391,16 @@ impl PfcpServer {
     async fn on_report_refused(&self, report: PendingReport, cause: u8) {
         SESSION_REPORTS_REFUSED.fetch_add(1, Ordering::Relaxed);
         let upf_seid = report.upf_seid;
-        if !report.usage.is_empty() {
+        let mut content = report.content;
+        // A cause that finds fault with the message itself (TS 29.244 §8.2.1) would
+        // answer the same report again.
+        if matches!(cause, 66..=69) || cause == PfcpCause::ServiceNotSupported as u8 {
+            content.downlink = None;
+        }
+        {
             // Under the session table, so a deletion's final report has it (#842).
             let _sessions = self.sessions.read().await;
-            let dp = self.data_plane.read().unwrap().clone();
-            if let Some(dp) = dp {
-                dp.restore_urr_usage(&report.usage);
-            }
+            self.report_not_delivered(upf_seid, &content);
         }
         if cause != PfcpCause::SessionContextNotFound as u8 {
             return;
@@ -2426,6 +2445,21 @@ impl PfcpServer {
             ue_ipv4: info.ue_ipv4,
         };
         let _ = self.send_session_event(event).await;
+    }
+
+    /// What the lost or refused report `content` carried is reported again: its usage
+    /// goes back to the URRs, its downlink data is notified after a back-off (#2749).
+    fn report_not_delivered(&self, upf_seid: u64, content: &ReportContent) {
+        let Some(dp) = self.data_plane.read().unwrap().clone() else {
+            return;
+        };
+        if !content.usage.is_empty() {
+            dp.restore_urr_usage(&content.usage);
+        }
+        if let Some(flow) = content.downlink {
+            dp.dl_buffers
+                .report_lost(upf_seid, flow, std::time::Instant::now());
+        }
     }
 
     /// Compare a peer-reported Recovery Time Stamp against the stored
@@ -5259,7 +5293,7 @@ impl PfcpServer {
                 smf_addr,
                 &payload,
                 "QoS Monitoring Report",
-                Vec::new(),
+                ReportContent::default(),
             )
             .await?;
         }
@@ -5387,7 +5421,7 @@ impl PfcpServer {
                 upf_seid: 0,
                 attempts: 0,
                 last_sent: std::time::Instant::now(),
-                usage: Vec::new(),
+                content: ReportContent::default(),
             },
         );
         if let Err(e) = self.send_request(&message, peer).await {
@@ -5705,7 +5739,7 @@ impl PfcpServer {
                 upf_seid: 0,
                 attempts: 0,
                 last_sent: std::time::Instant::now(),
-                usage: Vec::new(),
+                content: ReportContent::default(),
             },
         );
         if let Err(e) = self.send_request(&message, peer).await {
@@ -5722,14 +5756,31 @@ impl PfcpServer {
 
     /// Send a Session Report Request carrying a Downlink Data Report
     /// (TS 29.244 7.5.8.2) when the first DL packet is buffered under a
-    /// BUFF+NOCP FAR.
+    /// BUFF+NOCP FAR. One that is not delivered is raised again (#2749).
     pub async fn send_downlink_data_report(
         &self,
         upf_seid: u64,
         smf_seid: u64,
         pdr_id: u16,
-        qfi: Option<u8>,
+        flow: crate::dl_buffer::Flow,
     ) -> Result<(), String> {
+        let content = ReportContent {
+            usage: Vec::new(),
+            downlink: Some(flow),
+        };
+        self.try_downlink_data_report(upf_seid, smf_seid, pdr_id, content.clone())
+            .await
+            .inspect_err(|_| self.report_not_delivered(upf_seid, &content))
+    }
+
+    async fn try_downlink_data_report(
+        &self,
+        upf_seid: u64,
+        smf_seid: u64,
+        pdr_id: u16,
+        content: ReportContent,
+    ) -> Result<(), String> {
+        let qfi = content.downlink.and_then(|flow| flow.1);
         let smf_addr = {
             let sessions = self.sessions.read().await;
             sessions.get(&upf_seid).map(|s| s.smf_addr)
@@ -5758,7 +5809,7 @@ impl PfcpServer {
             smf_addr,
             &payload,
             "Downlink Data Report",
-            Vec::new(),
+            content,
         )
         .await?;
         log::info!(
@@ -5815,7 +5866,7 @@ impl PfcpServer {
             smf_addr,
             &payload,
             "Error Indication Report",
-            Vec::new(),
+            ReportContent::default(),
         )
         .await?;
         log::info!(
@@ -5985,7 +6036,10 @@ impl PfcpServer {
             smf_addr,
             &payload,
             "Session Report Request (URR)",
-            reports.clone(),
+            ReportContent {
+                usage: reports.clone(),
+                downlink: None,
+            },
         )
         .await?;
 
@@ -6091,7 +6145,10 @@ impl PfcpServer {
             smf_addr,
             &payload,
             "Session Report Request (quota exhausted)",
-            vec![report.clone()],
+            ReportContent {
+                usage: vec![report.clone()],
+                downlink: None,
+            },
         )
         .await
         .inspect_err(|_| {
@@ -6134,7 +6191,7 @@ impl PfcpServer {
         smf_addr: SocketAddr,
         payload: &[u8],
         what: &str,
-        usage: Vec<crate::data_plane::UrrReportEntry>,
+        content: ReportContent,
     ) -> Result<(), String> {
         {
             let mut q = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
@@ -6148,7 +6205,7 @@ impl PfcpServer {
                     smf_addr,
                     payload: payload.to_vec(),
                     what: what.to_string(),
-                    usage,
+                    content,
                 });
                 log::debug!(
                     "{what} for SEID {upf_seid:#x} held behind the response that is waiting \
@@ -6157,7 +6214,7 @@ impl PfcpServer {
                 return Ok(());
             }
         }
-        self.transmit_report(upf_seid, smf_seid, smf_addr, payload, usage, false)
+        self.transmit_report(upf_seid, smf_seid, smf_addr, payload, content, false)
             .await
             .map_err(|e| format!("Failed to send {what}: {e}"))
     }
@@ -6166,7 +6223,9 @@ impl PfcpServer {
     /// stays pending: T1 retransmits it and N1 gives its usage back.
     async fn send_held_report(&self, upf_seid: u64, h: HeldReport) {
         if let Err(e) = self
-            .transmit_report(upf_seid, h.smf_seid, h.smf_addr, &h.payload, h.usage, true)
+            .transmit_report(
+                upf_seid, h.smf_seid, h.smf_addr, &h.payload, h.content, true,
+            )
             .await
         {
             log::warn!(
@@ -6186,7 +6245,7 @@ impl PfcpServer {
         smf_seid: u64,
         smf_addr: SocketAddr,
         payload: &[u8],
-        usage: Vec<crate::data_plane::UrrReportEntry>,
+        content: ReportContent,
         keep_unsent: bool,
     ) -> std::io::Result<()> {
         let seq = self.alloc_seq();
@@ -6209,7 +6268,7 @@ impl PfcpServer {
                     upf_seid,
                     attempts: 0,
                     last_sent: std::time::Instant::now(),
-                    usage,
+                    content,
                 },
             );
         }
@@ -6232,7 +6291,7 @@ impl PfcpServer {
         // Collect work under the lock, then send without holding it.
         let now = std::time::Instant::now();
         let mut to_send: Vec<(u32, Vec<u8>, SocketAddr)> = Vec::new();
-        let mut gave_up: Vec<(u32, u64, Vec<crate::data_plane::UrrReportEntry>)> = Vec::new();
+        let mut gave_up: Vec<(u32, u64, ReportContent)> = Vec::new();
         {
             let mut pending = self.pending_reports.lock().await;
             pending.retain(|&seq, p| {
@@ -6241,7 +6300,7 @@ impl PfcpServer {
                 }
                 if p.attempts >= PFCP_N1_MAX_RETRANSMIT {
                     // N1 exhausted: give up on this request.
-                    gave_up.push((seq, p.upf_seid, std::mem::take(&mut p.usage)));
+                    gave_up.push((seq, p.upf_seid, std::mem::take(&mut p.content)));
                     return false;
                 }
                 p.attempts += 1;
@@ -6258,7 +6317,7 @@ impl PfcpServer {
                 Err(e) => log::error!("Failed to retransmit Session Report (seq={seq}): {e}"),
             }
         }
-        for (seq, upf_seid, usage) in gave_up {
+        for (seq, upf_seid, content) in gave_up {
             // #1513: an abandoned path report was not delivered either.
             self.path_ledger.lock().unwrap().answered(seq, false);
             log::error!(
@@ -6271,12 +6330,7 @@ impl PfcpServer {
             // arrived but whose every response was lost -- is the less likely of the
             // two, and an over-report is visible to the CP function where a dropped one
             // is not.)
-            if !usage.is_empty() {
-                let dp = self.data_plane.read().unwrap().clone();
-                if let Some(dp) = dp {
-                    dp.restore_urr_usage(&usage);
-                }
-            }
+            self.report_not_delivered(upf_seid, &content);
         }
     }
 
@@ -6660,7 +6714,7 @@ mod tests {
         let upf_seid = upf_seid.expect("the response waits for the data plane");
 
         server
-            .send_downlink_data_report(upf_seid, 0x2287_0003, 1, None)
+            .send_downlink_data_report(upf_seid, 0x2287_0003, 1, (2, None))
             .await
             .expect("queued");
         let mut buf = vec![0u8; 4096];
@@ -6781,7 +6835,7 @@ mod tests {
                 smf.local_addr().unwrap(),
                 &[],
                 "Session Report Request (URR)",
-                Vec::new(),
+                ReportContent::default(),
             )
             .await
             .expect("sent");
@@ -6987,7 +7041,7 @@ mod tests {
                 let upf_seid = server.sessions.read().await.keys().copied().next();
                 let upf_seid = upf_seid.expect("the session");
                 server
-                    .send_downlink_data_report(upf_seid, 0x2301_0004, 1, None)
+                    .send_downlink_data_report(upf_seid, 0x2301_0004, 1, (2, None))
                     .await
                     .expect("sent or held");
                 (rx, events_applied)
@@ -14233,7 +14287,7 @@ mod tests {
     async fn responses_from_the_wrong_host_are_dropped() {
         let (server, smf, upf_seid, smf_seid) = server_with_session().await;
         server
-            .send_downlink_data_report(upf_seid, smf_seid, 2, Some(9))
+            .send_downlink_data_report(upf_seid, smf_seid, 2, (2, Some(9)))
             .await
             .unwrap();
         let (hdr, _) = {
@@ -14770,13 +14824,13 @@ mod tests {
         for (seid, cp_seid, _) in held(&server).await {
             if seid != z {
                 server
-                    .send_downlink_data_report(seid, cp_seid, 1, None)
+                    .send_downlink_data_report(seid, cp_seid, 1, (2, None))
                     .await
                     .unwrap();
             }
         }
         server
-            .send_downlink_data_report(z, FIRST_CP_SEID, 7, None)
+            .send_downlink_data_report(z, FIRST_CP_SEID, 7, (2, None))
             .await
             .unwrap();
         assert_eq!(
@@ -14822,7 +14876,7 @@ mod tests {
             vec![(x, FIRST_CP_SEID, smf_b.local_addr().unwrap())]
         );
         server
-            .send_downlink_data_report(x, FIRST_CP_SEID, 1, None)
+            .send_downlink_data_report(x, FIRST_CP_SEID, 1, (2, None))
             .await
             .unwrap();
         assert_eq!(first_report(&smf_b).await, (FIRST_CP_SEID, 1));
@@ -16009,7 +16063,7 @@ mod tests {
         let (server, smf, upf_seid, smf_seid) = server_with_session().await;
 
         server
-            .send_downlink_data_report(upf_seid, smf_seid, 2, Some(9))
+            .send_downlink_data_report(upf_seid, smf_seid, 2, (2, Some(9)))
             .await
             .unwrap();
 
@@ -16136,7 +16190,7 @@ mod tests {
                 assert_eq!(sent, Ok(1));
                 let _ = recv_report(smf).await;
                 let seq = server.test_only_pending_seq().await;
-                let bytes = server.pending_reports.lock().await[&seq].usage[0].total_bytes;
+                let bytes = server.pending_reports.lock().await[&seq].content.usage[0].total_bytes;
                 let mut b = crate::n4_build::PfcpMessageBuilder::new();
                 b.add_u8(pfcp_ie::CAUSE, cause as u8);
                 let kind = pfcp_type::SESSION_REPORT_RESPONSE;
@@ -16179,6 +16233,54 @@ mod tests {
         );
     }
 
+    /// **#2749** (TS 29.244 §5.2.3.1). A Downlink Data Report that the CP function
+    /// refuses for the moment, or does not answer, is raised again while its packet is
+    /// buffered; one it accepted, or whose message it finds faulty, is not.
+    #[tokio::test]
+    async fn an_undelivered_downlink_report_is_raised_again_2749() {
+        let (server, smf, upf_seid, smf_seid) = server_with_session().await;
+        let dp = Arc::new(crate::data_plane::DataPlane::new(Arc::new(
+            std::sync::atomic::AtomicBool::new(false),
+        )));
+        server.set_data_plane(Arc::clone(&dp));
+        let flow = (2, Some(9));
+        dp.dl_buffers.push(upf_seid, flow, &[1], 8);
+        assert!(dp.dl_buffers.claim_report(upf_seid, flow, 2));
+        let due = || {
+            let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            !dp.dl_buffers.claim_lost_reports(later).is_empty()
+        };
+        let send = || server.send_downlink_data_report(upf_seid, smf_seid, 2, flow);
+
+        for (cause, again) in [
+            (PfcpCause::PfcpEntityInCongestion, true),
+            (PfcpCause::SessionContextNotFound, true), // established a moment ago
+            (PfcpCause::MandatoryIeIncorrect, false),
+            (PfcpCause::RequestAccepted, false),
+        ] {
+            send().await.unwrap();
+            let _ = recv_report(&smf).await;
+            let seq = server.test_only_pending_seq().await;
+            let mut b = crate::n4_build::PfcpMessageBuilder::new();
+            b.add_u8(pfcp_ie::CAUSE, cause as u8);
+            let kind = pfcp_type::SESSION_REPORT_RESPONSE;
+            let answer = encode_pfcp(kind, Some(0), seq, &b.build());
+            let from = smf.local_addr().unwrap();
+            server.handle_message(&answer, from).await.unwrap();
+            assert_eq!(due(), again, "{cause:?}");
+        }
+
+        send().await.unwrap();
+        for _ in 0..=PFCP_N1_MAX_RETRANSMIT {
+            assert!(!due(), "still retransmitted");
+            server.test_expire_pending_t1().await;
+            server.retransmit_pending_reports().await;
+        }
+        assert!(due(), "not answered");
+        let gone = server.send_downlink_data_report(0xDEAD, smf_seid, 2, flow);
+        assert!(gone.await.is_err());
+    }
+
     /// With no response, a Session Report Request is retransmitted on each T1
     /// expiry up to N1 times, then abandoned (TS 29.244 §7.2.2.3).
     #[tokio::test]
@@ -16186,7 +16288,7 @@ mod tests {
         let (server, smf, upf_seid, smf_seid) = server_with_session().await;
 
         server
-            .send_downlink_data_report(upf_seid, smf_seid, 2, Some(9))
+            .send_downlink_data_report(upf_seid, smf_seid, 2, (2, Some(9)))
             .await
             .unwrap();
         let _original = recv_report(&smf).await; // attempt 0 (original)

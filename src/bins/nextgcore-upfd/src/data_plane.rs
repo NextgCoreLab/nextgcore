@@ -4094,7 +4094,7 @@ pub enum UpfReportEvent {
         upf_seid: u64,
         smf_seid: u64,
         pdr_id: u16,
-        qfi: Option<u8>,
+        flow: Flow,
     },
     /// GTP-U Error Indication received for one of our DL tunnels →
     /// Error Indication Report (TS 23.527 / TS 29.244 7.5.8.4)
@@ -4673,16 +4673,26 @@ impl DataPlane {
         *self.report_tx.write().unwrap() = Some(tx);
     }
 
-    /// Raise a report event toward the PFCP layer (best effort).
-    pub(crate) fn send_report_event(&self, event: UpfReportEvent) {
+    /// Raise a report event toward the PFCP layer (best effort): whether it was queued.
+    pub(crate) fn send_report_event(&self, event: UpfReportEvent) -> bool {
         let tx = self.report_tx.read().unwrap().clone();
-        if let Some(tx) = tx {
-            if let Err(e) = tx.try_send(event) {
-                log::warn!("Failed to queue UPF report event: {e}");
-            }
-        } else {
+        let Some(tx) = tx else {
             log::debug!("No report channel attached; dropping report event");
+            return false;
+        };
+        // A Downlink Data Report that finds no room is raised again (#2749), the other
+        // reports are not: downlink data for many idle UEs leaves them half the queue.
+        if matches!(event, UpfReportEvent::DownlinkDataReport { .. })
+            && tx.capacity() <= tx.max_capacity() / 2
+        {
+            log::debug!("The report queue is half full: a Downlink Data Report waits");
+            return false;
         }
+        if let Err(e) = tx.try_send(event) {
+            log::warn!("Failed to queue UPF report event: {e}");
+            return false;
+        }
+        true
     }
 
     /// Initialize the data plane
@@ -5772,13 +5782,39 @@ impl DataPlane {
     /// Raise the Downlink Data Report of `flow`, whose FAR says BUFF and NOCP, unless
     /// this buffering episode has had it.
     fn report_downlink(&self, session: &DataPlaneSession, flow: Flow, pdr_id: u16) {
-        if self.dl_buffers.claim_report(session.upf_seid, flow) {
-            self.send_report_event(UpfReportEvent::DownlinkDataReport {
-                upf_seid: session.upf_seid,
-                smf_seid: session.smf_seid,
-                pdr_id,
-                qfi: flow.1,
-            });
+        if self.dl_buffers.claim_report(session.upf_seid, flow, pdr_id) {
+            self.queue_downlink_report(session, flow, pdr_id);
+        }
+    }
+
+    fn queue_downlink_report(&self, session: &DataPlaneSession, flow: Flow, pdr_id: u16) {
+        let queued = self.send_report_event(UpfReportEvent::DownlinkDataReport {
+            upf_seid: session.upf_seid,
+            smf_seid: session.smf_seid,
+            pdr_id,
+            flow,
+        });
+        if !queued {
+            let now = std::time::Instant::now();
+            self.dl_buffers.report_lost(session.upf_seid, flow, now);
+        }
+    }
+
+    /// Raise again the Downlink Data Reports that did not reach the CP function and
+    /// whose back-off is over at `now` (#2749), or the UE would never be paged for the
+    /// packets that wait.
+    pub fn repeat_lost_downlink_reports(&self, now: std::time::Instant) {
+        for (upf_seid, flow, pdr_id) in self.dl_buffers.claim_lost_reports(now) {
+            let Some(session) = self.sessions.find_by_seid(upf_seid) else {
+                continue;
+            };
+            if matches!(
+                session.apply_far(flow.0),
+                FarDecision::Buffer { nocp: true, .. }
+            ) {
+                log::info!("Downlink Data Report for SEID 0x{upf_seid:x} raised again");
+                self.queue_downlink_report(&session, flow, pdr_id);
+            }
         }
     }
 
@@ -13400,8 +13436,8 @@ mod tests {
         rig.dp.set_report_channel(tx);
         let mut reports = || {
             let mut got = Vec::new();
-            while let Ok(UpfReportEvent::DownlinkDataReport { pdr_id, qfi, .. }) = rx.try_recv() {
-                got.push((pdr_id, qfi));
+            while let Ok(UpfReportEvent::DownlinkDataReport { pdr_id, flow, .. }) = rx.try_recv() {
+                got.push((pdr_id, flow.1));
             }
             got
         };
@@ -13427,6 +13463,43 @@ mod tests {
         rig.dl(&rig.voice()).await;
         assert!(reports().is_empty());
         assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 5);
+    }
+
+    /// **#2749**. A Downlink Data Report that finds the queue half full waits for its
+    /// back-off, and an Error Indication Report still finds room.
+    #[tokio::test]
+    async fn a_downlink_report_without_room_is_raised_again_2749() {
+        let rig = drop_rig().await;
+        let (tx, mut rx) = mpsc::channel(2);
+        rig.dp.set_report_channel(tx);
+        rig.add_voice_flow();
+        for far_id in [2, 12] {
+            rig.set_action(far_id, FAR_ACTION_BUFF | FAR_ACTION_NOCP);
+        }
+        rig.dl(&rig.dl_to(rig.ue_ip)).await;
+        rig.dl(&rig.voice()).await;
+        assert!(rig
+            .dp
+            .send_report_event(UpfReportEvent::ErrorIndicationReport {
+                upf_seid: RIG_SEID,
+                smf_seid: 1,
+                remote_teid: 1,
+                peer: None,
+            }));
+        let mut flow_of_next = || match rx.try_recv() {
+            Ok(UpfReportEvent::DownlinkDataReport { flow, .. }) => Some(flow),
+            Ok(_) => Some((0, None)),
+            Err(_) => None,
+        };
+        assert_eq!(flow_of_next().unwrap().0, 2);
+        assert_eq!(flow_of_next().unwrap().0, 0, "the Error Indication Report");
+        assert_eq!(flow_of_next(), None);
+
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        rig.dp.repeat_lost_downlink_reports(later);
+        assert_eq!(flow_of_next(), Some((12, Some(2))));
+        rig.dp.repeat_lost_downlink_reports(later);
+        assert_eq!(flow_of_next(), None);
     }
 
     /// **#2748** (TS 29.244 §5.2.2.2.2). A buffered packet is charged when it is
