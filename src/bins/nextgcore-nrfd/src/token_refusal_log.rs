@@ -59,6 +59,9 @@ pub struct RefusedRequest<'a> {
     pub target_nf_type: &'a str,
     pub target_nf_instance_id: &'a str,
     pub scope: &'a str,
+    /// The check that the times of its client credentials assertion failed, in
+    /// fixed words that quote nothing of the assertion.
+    pub assertion_fault: Option<&'static str>,
 }
 
 /// `value` quoted, in printable ASCII, at most `max` characters between the quotes.
@@ -101,6 +104,9 @@ impl RefusedRequest<'_> {
             );
         }
         let _ = write!(line, ", scope {}", quoted(self.scope, MAX_SCOPE));
+        if let Some(fault) = self.assertion_fault {
+            let _ = write!(line, "; its assertion: {fault}");
+        }
         line
     }
 }
@@ -196,6 +202,7 @@ mod tests {
             target_nf_type: "NWDAF",
             target_nf_instance_id: "",
             scope: "nnwdaf-analyticsinfo",
+            assertion_fault: None,
         }
     }
 
