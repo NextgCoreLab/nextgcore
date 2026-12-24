@@ -847,9 +847,15 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
             let _in_progress = in_progress;
             // Health/readiness probe — handled before the NF handler
             if probe {
-                let body = Full::new(Bytes::from(r#"{"status":"healthy"}"#));
+                // #2964: an NF that waits for something is alive, and not ready.
+                let (status, body) = if path != "/ready" || nextgcore_metrics::nf::is_ready() {
+                    (200, r#"{"status":"healthy"}"#)
+                } else {
+                    (503, r#"{"status":"not ready"}"#)
+                };
+                let body = Full::new(Bytes::from(body));
                 return Ok(Response::builder()
-                    .status(200)
+                    .status(status)
                     .header("content-type", "application/json")
                     .body(body)
                     .expect("value expected"));

@@ -235,8 +235,9 @@ pub fn metrics_bind_addr_from(host: Option<&str>, port: u16) -> SocketAddr {
 }
 
 /// Serve `render()` at `GET /metrics` over a minimal real HTTP/1.1 listener
-/// (`GET /` and `GET /healthz` answer `ok`; anything else is 404). Returns
-/// the bound address (useful with port 0) and the accept-loop task handle.
+/// (`GET /` and `GET /healthz` answer `ok`, `GET /ready` answers 200 or 503
+/// ([`crate::nf::set_ready`]); anything else is 404). Returns the bound address
+/// (useful with port 0) and the accept-loop task handle.
 pub async fn serve_metrics(
     addr: SocketAddr,
     render: Arc<dyn Fn() -> String + Send + Sync>,
@@ -303,6 +304,14 @@ pub async fn serve_metrics_with(
                         render(),
                     ),
                     "/" | "/healthz" => ("200 OK", "text/plain", "ok\n".to_string()),
+                    "/ready" if crate::nf::is_ready() => {
+                        ("200 OK", "text/plain", "ready\n".to_string())
+                    }
+                    "/ready" => (
+                        "503 Service Unavailable",
+                        "text/plain",
+                        "not ready\n".to_string(),
+                    ),
                     _ => ("404 Not Found", "text/plain", "not found\n".to_string()),
                 };
                 let response = format!(
@@ -540,6 +549,17 @@ mod tests {
 
         let health = http_get(bound, "/healthz").await;
         assert!(health.starts_with("HTTP/1.1 200 OK"));
+
+        // #2964: not ready is not dead.
+        assert!(http_get(bound, "/ready").await.starts_with("HTTP/1.1 200"));
+        crate::nf::set_ready(false);
+        let (ready, health) = (
+            http_get(bound, "/ready").await,
+            http_get(bound, "/healthz").await,
+        );
+        crate::nf::set_ready(true);
+        assert!(ready.starts_with("HTTP/1.1 503"), "{ready}");
+        assert!(health.starts_with("HTTP/1.1 200"), "{health}");
 
         let missing = http_get(bound, "/nope").await;
         assert!(missing.starts_with("HTTP/1.1 404"));

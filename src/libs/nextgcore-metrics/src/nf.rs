@@ -57,6 +57,20 @@ pub const DEFAULT_NF_METRICS_PORT: u16 = 9090;
 /// into `service="other",operation="other"`.
 pub const MAX_SBI_SERIES: usize = 1024;
 
+static READY: AtomicBool = AtomicBool::new(true);
+
+/// Whether `GET /ready` answers 200 or 503, at the metrics endpoint and at the SBI
+/// listener. An NF that waits for something it cannot serve without is alive but not
+/// ready (#2964). An NF that never calls this is ready.
+pub fn set_ready(ready: bool) {
+    READY.store(ready, Ordering::SeqCst);
+}
+
+/// See [`set_ready`].
+pub fn is_ready() -> bool {
+    READY.load(Ordering::SeqCst)
+}
+
 /// Upper bounds of `nextgcore_sbi_request_duration_seconds` (seconds).
 pub const SBI_DURATION_BUCKETS: [f64; 12] = [
     0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,

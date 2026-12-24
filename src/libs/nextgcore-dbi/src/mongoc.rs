@@ -61,6 +61,19 @@ pub enum DbiError {
     Retry,
 }
 
+impl DbiError {
+    /// Whether the connection URI itself is wrong, so that another attempt with it
+    /// fails the same way.
+    pub fn is_invalid_uri(&self) -> bool {
+        use mongodb::error::ErrorKind;
+        match self {
+            DbiError::NoDbUri => true,
+            DbiError::MongoDb(e) => matches!(*e.kind, ErrorKind::InvalidArgument { .. }),
+            _ => false,
+        }
+    }
+}
+
 /// Result type for database operations
 pub type DbiResult<T> = Result<T, DbiError>;
 
@@ -102,6 +115,61 @@ fn masked_db_uri(db_uri: &str) -> String {
     }
 }
 
+/// A connection that answered a ping, not yet the global one.
+struct OpenStore {
+    client: Client,
+    database: Database,
+    name: String,
+    masked_uri: String,
+}
+
+/// Connect to `db_uri` and ping it. The global lock is not taken: every read of the
+/// store takes it, and must not wait here for a server that does not answer (#2964).
+fn open_store(db_uri: &str) -> DbiResult<OpenStore> {
+    if db_uri.is_empty() {
+        log::error!("No DB_URI");
+        return Err(DbiError::NoDbUri);
+    }
+    let masked_uri = masked_db_uri(db_uri);
+
+    // Parse client options (sync version)
+    let mut client_options = ClientOptions::parse(db_uri)?;
+    bound_store_timeouts(&mut client_options);
+
+    // Get database name from URI or use default
+    let name = client_options
+        .default_database
+        .clone()
+        .unwrap_or_else(|| crate::types::NEXTGCORE_DEFAULT_DB_NAME.to_string());
+    let client = Client::with_options(client_options)?;
+    let database = client.database(&name);
+
+    // Test connection with ping command
+    if let Err(e) = database.run_command(doc! { "ping": 1 }, None) {
+        log::warn!("Failed to connect to server [{masked_uri}]: {e}");
+        return Err(DbiError::Retry);
+    }
+    log::info!("MongoDB URI: '{masked_uri}'");
+    Ok(OpenStore {
+        client,
+        database,
+        name,
+        masked_uri,
+    })
+}
+
+impl NextgcoreMongoc {
+    fn install(&mut self, store: OpenStore) {
+        *self = NextgcoreMongoc {
+            initialized: true,
+            name: store.name,
+            client: Some(store.client),
+            database: Some(store.database),
+            masked_db_uri: Some(store.masked_uri),
+        };
+    }
+}
+
 /// Initialize MongoDB connection
 ///
 /// # Arguments
@@ -112,55 +180,10 @@ fn masked_db_uri(db_uri: &str) -> String {
 /// * `Err(DbiError::NoDbUri)` if URI is empty
 /// * `Err(DbiError::Retry)` if connection failed but can be retried
 pub fn nextgcore_mongoc_init(db_uri: &str) -> DbiResult<()> {
-    if db_uri.is_empty() {
-        log::error!("No DB_URI");
-        return Err(DbiError::NoDbUri);
-    }
-
+    let store = open_store(db_uri)?;
     let dbi = nextgcore_mongoc();
     let mut dbi_guard = dbi.lock().unwrap();
-
-    dbi_guard.mongoc.masked_db_uri = Some(masked_db_uri(db_uri));
-
-    // Parse client options (sync version)
-    let mut client_options = ClientOptions::parse(db_uri)?;
-    bound_store_timeouts(&mut client_options);
-
-    // Get database name from URI or use default
-    let db_name = client_options
-        .default_database
-        .clone()
-        .unwrap_or_else(|| crate::types::NEXTGCORE_DEFAULT_DB_NAME.to_string());
-
-    // Create client
-    let client = Client::with_options(client_options)?;
-
-    // Get database reference
-    let database = client.database(&db_name);
-
-    // Test connection with ping command
-    match database.run_command(doc! { "ping": 1 }, None) {
-        Ok(_) => {
-            log::info!(
-                "MongoDB URI: '{}'",
-                dbi_guard.mongoc.masked_db_uri.as_deref().unwrap_or("")
-            );
-        }
-        Err(e) => {
-            log::warn!(
-                "Failed to connect to server [{}]: {}",
-                dbi_guard.mongoc.masked_db_uri.as_deref().unwrap_or(""),
-                e
-            );
-            return Err(DbiError::Retry);
-        }
-    }
-
-    dbi_guard.mongoc.initialized = true;
-    dbi_guard.mongoc.name = db_name;
-    dbi_guard.mongoc.client = Some(client);
-    dbi_guard.mongoc.database = Some(database);
-
+    dbi_guard.mongoc.install(store);
     Ok(())
 }
 
@@ -196,18 +219,11 @@ pub async fn nextgcore_dbi_init_async(db_uri: String) -> DbiResult<()> {
 /// Note: this function performs blocking I/O (TCP + ping).  Call
 /// [`nextgcore_dbi_init_async`] instead when running inside a tokio async context.
 pub fn nextgcore_dbi_init(db_uri: &str) -> DbiResult<()> {
-    nextgcore_mongoc_init(db_uri)?;
-
+    let store = open_store(db_uri)?;
     let dbi = nextgcore_mongoc();
     let mut dbi_guard = dbi.lock().unwrap();
-
-    if let Some(ref client) = dbi_guard.mongoc.client {
-        let collection = client
-            .database(&dbi_guard.mongoc.name)
-            .collection::<Document>("subscribers");
-        dbi_guard.subscriber_collection = Some(collection);
-    }
-
+    dbi_guard.subscriber_collection = Some(store.database.collection("subscribers"));
+    dbi_guard.mongoc.install(store);
     Ok(())
 }
 
@@ -309,6 +325,30 @@ mod tests {
                 "{uri}"
             );
         }
+    }
+
+    /// #2964: while a connect waits for a server that does not answer, a read of the
+    /// store does not wait with it.
+    #[test]
+    fn a_read_does_not_wait_for_a_connect_2964() {
+        let connect = std::thread::spawn(|| nextgcore_dbi_init("mongodb://127.0.0.1:1/nextgcore"));
+        std::thread::sleep(Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        let _ = get_subscriber_collection();
+        let took = started.elapsed();
+        assert!(!connect.is_finished(), "the connect is still waiting");
+        assert!(took < Duration::from_millis(200), "the read took {took:?}");
+        assert!(matches!(connect.join(), Ok(Err(DbiError::Retry))));
+    }
+
+    /// #2964: only a wrong URI is final. A server that does not answer is not.
+    #[test]
+    fn only_a_wrong_uri_is_final_2964() {
+        let error = |uri: &str| open_store(uri).err().expect("no store there");
+        for uri in ["", "http://mongodb/nextgcore", "mongodb://"] {
+            assert!(error(uri).is_invalid_uri(), "{uri:?}");
+        }
+        assert!(!error("mongodb://127.0.0.1:1/nextgcore").is_invalid_uri());
     }
 
     /// The init path applies the bound (#1462): a shipped-shape URI naming a port

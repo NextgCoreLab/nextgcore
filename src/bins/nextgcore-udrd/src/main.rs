@@ -7,6 +7,8 @@
 //!
 //! UDR is a stateless data repository that queries the database directly.
 
+mod store_open;
+
 use anyhow::{Context, Result};
 use clap::Parser;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
@@ -480,14 +482,28 @@ async fn main() -> Result<()> {
     log::info!("UDR state machine initialized");
 
     // Parse configuration to get db_uri and seed NRF URI
-    let db_uri = parse_db_uri(&args.config);
+    let StoreUri {
+        uri: db_uri,
+        configured,
+    } = store_uri(
+        std::fs::read_to_string(&args.config).ok().as_deref(),
+        std::env::var("DB_URI").ok(),
+    );
+    let mut store_open = false;
     if !db_uri.is_empty() {
-        match nextgcore_dbi::nextgcore_dbi_init_async(db_uri.clone()).await {
-            Ok(()) => log::info!("MongoDB connected: {}", mask_uri(&db_uri)),
-            Err(e) => log::warn!("MongoDB init failed (will use defaults): {e:?}"),
-        }
-    } else {
-        log::warn!("No db_uri configured, UDR will return hardcoded test data");
+        log::info!("Opening the subscriber store at {}", mask_uri(&db_uri));
+        store_open = store_open::open_first(&db_uri).await?;
+    }
+    // #2964: a UDR that was given a database waits for it, alive but not ready.
+    let wait_for_store = configured && !store_open;
+    nextgcore_metrics::nf::set_ready(!wait_for_store);
+    if wait_for_store {
+        log::error!(
+            "Every request is answered 503, and the UDR does not register with the NRF, until \
+             the subscriber store is open. Trying again"
+        );
+    } else if !store_open {
+        log::warn!("No db_uri configured: serving without a subscriber store, reads of it fail");
     }
 
     // Seed NRF URI into SBI context for NF registration, and pick up the
@@ -644,43 +660,20 @@ async fn main() -> Result<()> {
     )
     .await;
 
-    // Register with NRF and start heartbeat worker. #1482: a failed attempt is
-    // retried in the background, and the heartbeat starts after the one that
-    // succeeds.
-    match sbi.registration_host() {
-        Ok(host) => {
-            let (host, port) = (host.to_string(), sbi.port);
-            nextgcore_sbi::heartbeat::register_or_retry(
-                "UDR",
-                Default::default(),
-                move || {
-                    let host = host.clone();
-                    async move {
-                        register_with_nrf(&host, port, sbi_scheme)
-                            .await
-                            .map(nextgcore_sbi::heartbeat::registered_id)
-                    }
-                },
-                |nf_instance_id| {
-                    // G2-2: PATCH a real NFProfile "/load" gauge to NRF each heartbeat
-                    // (tracked subscribers, saturated at 100; TS 29.510 §5.2.2.3.2).
-                    nextgcore_sbi::heartbeat::spawn_heartbeat_worker_with_load(
-                        nf_instance_id,
-                        5,
-                        || {
-                            let ctx = nextgcore_udrd::context::udr_self();
-                            let load = ctx.read().map(|c| c.get_load()).unwrap_or(0);
-                            load.clamp(0, 100) as u8
-                        },
-                    );
-                },
-            )
-            .await;
+    // #2964: once the subscriber store is open, register with the NRF. Both go on in
+    // the background, so the listener and the shutdown do not wait for them.
+    let registration = tokio::spawn({
+        let shutdown = Arc::clone(&shutdown);
+        let host = sbi.registration_host().map(str::to_string);
+        let port = sbi.port;
+        async move {
+            if !wait_for_store || store_open::open_until(&db_uri, &shutdown).await {
+                nextgcore_metrics::nf::set_ready(true);
+                register(host, port, sbi_scheme).await;
+                log::info!("NextGCore UDR ready");
+            }
         }
-        Err(e) => log::warn!("NRF registration not attempted (will operate without NRF): {e}"),
-    }
-
-    log::info!("NextGCore UDR ready");
+    });
 
     // Main event loop (async)
     run_event_loop_async(shutdown).await?;
@@ -692,6 +685,8 @@ async fn main() -> Result<()> {
     // away, so the NRF stops handing this profile to consumers instead of
     // waiting out its supervision timer. Stopping the server first would
     // open the bad window: not serving, but still advertised.
+    // A first NFRegister on its way now would land after the NFDeregister (#2964).
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), registration).await;
     nextgcore_sbi::heartbeat::deregister_self().await;
 
     // Stop SBI server
@@ -718,6 +713,45 @@ async fn main() -> Result<()> {
 
     log::info!("NextGCore UDR stopped");
     Ok(())
+}
+
+/// Register with NRF and start heartbeat worker. #1482: a failed attempt is
+/// retried in the background, and the heartbeat starts after the one that
+/// succeeds.
+async fn register(
+    host: Result<String, String>,
+    port: u16,
+    sbi_scheme: nextgcore_sbi::types::UriScheme,
+) {
+    let host = match host {
+        Ok(host) => host,
+        Err(e) => {
+            log::warn!("NRF registration not attempted (will operate without NRF): {e}");
+            return;
+        }
+    };
+    nextgcore_sbi::heartbeat::register_or_retry(
+        "UDR",
+        Default::default(),
+        move || {
+            let host = host.clone();
+            async move {
+                register_with_nrf(&host, port, sbi_scheme)
+                    .await
+                    .map(nextgcore_sbi::heartbeat::registered_id)
+            }
+        },
+        |nf_instance_id| {
+            // G2-2: PATCH a real NFProfile "/load" gauge to NRF each heartbeat
+            // (tracked subscribers, saturated at 100; TS 29.510 §5.2.2.3.2).
+            nextgcore_sbi::heartbeat::spawn_heartbeat_worker_with_load(nf_instance_id, 5, || {
+                let ctx = nextgcore_udrd::context::udr_self();
+                let load = ctx.read().map(|c| c.get_load()).unwrap_or(0);
+                load.clamp(0, 100) as u8
+            });
+        },
+    )
+    .await;
 }
 
 /// #2123 (R41 M1): record this UDR as the global context's self NF instance
@@ -858,11 +892,23 @@ async fn udr_sbi_request_handler(request: SbiRequest) -> SbiResponse {
     }
     // #1334: Nudr operations, counted by outcome.
     let operation = nextgcore_udrd::metrics::classify(&request.header.method, &request.header.uri);
-    let response = udr_sbi_route(request).await;
+    let response = if nextgcore_metrics::nf::is_ready() {
+        udr_sbi_route(request).await
+    } else {
+        store_not_open()
+    };
     if let Some(op) = operation {
         nextgcore_udrd::metrics::observe(op, response.status);
     }
     response
+}
+
+/// #2964: the answer to every request while the UDR waits for its store. A 404 or an
+/// empty list would say that a UE has no registration or no subscription, and a UDM
+/// acts on that.
+fn store_not_open() -> SbiResponse {
+    nextgcore_sbi::server::send_service_unavailable("The subscriber store is not open yet")
+        .with_header("Retry-After", "5")
 }
 
 async fn udr_sbi_route(request: SbiRequest) -> SbiResponse {
@@ -5123,27 +5169,35 @@ fn format_ambr(bps: u64) -> String {
 // Config parsing
 // ============================================================================
 
-/// Parse db_uri from YAML config file
-fn parse_db_uri(config_path: &str) -> String {
-    // Try config file first
-    if let Ok(content) = std::fs::read_to_string(config_path) {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("db_uri:") {
-                let uri = trimmed.trim_start_matches("db_uri:").trim();
-                if !uri.is_empty() {
-                    log::info!("Found db_uri in config: {}", mask_uri(uri));
-                    return uri.to_string();
-                }
-            }
-        }
+/// The address of the subscriber store.
+#[derive(Debug, PartialEq)]
+struct StoreUri {
+    uri: String,
+    /// Whether the operator named it. The built-in default is a guess: a UDR without a
+    /// database gets it too, and does not wait for it (#2964).
+    configured: bool,
+}
+
+/// `db_uri` of the config file, else `DB_URI`, else the address of the Docker
+/// deployment. An empty `DB_URI` means no database.
+fn store_uri(yaml: Option<&str>, env: Option<String>) -> StoreUri {
+    let configured = yaml.and_then(|yaml| {
+        yaml.lines()
+            .filter_map(|line| line.trim().strip_prefix("db_uri:"))
+            // The value is a YAML scalar: it can be quoted, or have a comment after it.
+            .filter_map(|value| serde_yaml::from_str::<String>(value.trim()).ok())
+            .find(|uri| !uri.is_empty())
+    });
+    match configured.or(env) {
+        Some(uri) => StoreUri {
+            configured: !uri.is_empty(),
+            uri,
+        },
+        None => StoreUri {
+            uri: String::from("mongodb://172.23.0.2/nextgcore"),
+            configured: false,
+        },
     }
-    // Fall back to env var
-    if let Ok(uri) = std::env::var("DB_URI") {
-        return uri;
-    }
-    // Default for Docker deployment
-    String::from("mongodb://172.23.0.2/nextgcore")
 }
 
 /// Mask MongoDB URI for logging (hide credentials)
@@ -6251,6 +6305,33 @@ udr:
         assert!(args.tls);
         assert_eq!(args.tls_cert, Some("/path/to/cert.pem".to_string()));
         assert_eq!(args.tls_key, Some("/path/to/key.pem".to_string()));
+    }
+
+    /// #2964: only an address the operator gave is one to wait for. The value is a YAML
+    /// scalar.
+    #[test]
+    fn the_store_uri_and_whether_it_was_configured_2964() {
+        let uri = "mongodb://db:27017/nextgcore";
+        let default = "mongodb://172.23.0.2/nextgcore";
+        let quoted = format!("logger: {{}}\ndb_uri: \"{uri}\" # the store\n");
+        let plain = format!("db_uri: {uri}\n");
+        for (yaml, env, want, configured) in [
+            (Some(plain.as_str()), Some("mongodb://other"), uri, true),
+            (Some(quoted.as_str()), None, uri, true),
+            (Some("# db_uri: x\ndb_uri:\n"), Some(uri), uri, true),
+            (Some("udr: {}\n"), None, default, false),
+            (None, None, default, false),
+            (None, Some(""), "", false),
+        ] {
+            assert_eq!(
+                store_uri(yaml, env.map(str::to_string)),
+                StoreUri {
+                    uri: want.to_string(),
+                    configured
+                },
+                "{yaml:?} {env:?}"
+            );
+        }
     }
 
     #[test]
