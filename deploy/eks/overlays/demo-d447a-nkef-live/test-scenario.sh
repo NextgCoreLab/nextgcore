@@ -163,4 +163,79 @@ breaks "metric: other mode"                    nkef_metric "${prom}" baseline
 breaks "metric: header only"                   nkef_metric "$(put m2.prom '# TYPE nextg_demo_enabled gauge')" on
 breaks "metric: absent file"                   nkef_metric "${absent}" on
 
+# --- the network policy, against a stand-in kubectl -----------------------------------
+# nkef_main runs up to the policy and is ended there, or later. The stand-in keeps
+# the policy as the file ${FAKE}/policy and writes each command to calls.log.
+mkdir "${work}/bin"
+cat >"${work}/bin/kubectl" <<'SH'
+#!/usr/bin/env bash
+line="$*"
+echo "${line}" >>"${FAKE}/calls.log"
+[[ "${line}" == "-n nextg-demo "* ]] || { echo "stand-in kubectl: ${line}" >&2; exit 1; }
+case "${line#-n nextg-demo }" in
+  "get networkpolicy nkef-demo-bsf-no-egress "*)
+    [[ ! -e "${FAKE}/no-read" ]] || { echo "forbidden" >&2; exit 1; }
+    [[ ! -e "${FAKE}/policy" ]] || echo networkpolicy.networking.k8s.io/nkef-demo-bsf-no-egress ;;
+  "delete networkpolicy nkef-demo-bsf-no-egress "*)
+    if [[ -e "${FAKE}/no-delete" ]]; then echo "forbidden" >&2; exit 1; fi
+    if [[ -e "${FAKE}/slow-delete" ]]; then rm "${FAKE}/slow-delete"; echo "timed out" >&2; exit 1; fi
+    rm -f "${FAKE}/policy" ;;
+  "apply -f "*bsf-no-egress.yaml)
+    : >"${FAKE}/policy"
+    if [[ -e "${FAKE}/signal" ]]; then kill -s "$(cat "${FAKE}/signal")" "${PPID}"; fi
+    [[ ! -e "${FAKE}/apply-fails" ]] || { echo "timeout" >&2; exit 1; } ;;
+  *"get pods"*) echo pod-1 ;;
+  *"--dump") echo gnb-1 ;;
+  *"nkef-query bsf instance") cat "${FAKE}/bundle" ;;
+  *"nf-instances/"*) echo '{"heartBeatTimer":1}' ;;
+  "logs pod-1 "*) cat "${FAKE}/gnb.log" ;;
+  "exec "* | "logs "* | "scale "* | "wait "* | "rollout "*) ;;
+  *) echo "stand-in kubectl: ${line}" >&2; exit 1 ;;
+esac
+SH
+chmod +x "${work}/bin/kubectl"
+# play NAME [FILE...]: one run in mode on with these files in the stand-in's
+# directory; its status in RC, its output in OUTPUT.
+play() {
+  local fake="${work}/$1.fake" f
+  mkdir -p "${fake}"
+  cp "${before}" "${fake}/bundle"
+  { echo 'Received NG Setup Response'; cat "${tslog}"; } >"${fake}/gnb.log"
+  for f in "${@:2}"; do printf '%s\n' "${f#*=}" >"${fake}/${f%%=*}"; done
+  OUTPUT="${work}/$1.out" RC=0
+  PATH="${work}/bin:${PATH}" FAKE="${fake}" NAMESPACE=nextg-demo DEMO_MODE=on OUT="${work}/$1" \
+    bash -c 'sleep() { :; }; . "$1"; nkef_main; exit $?' _ "${here}/scenario.sh" >"${OUTPUT}" 2>&1 || RC=$?
+  POLICY="${fake}/policy" CALLS="${fake}/calls.log"
+}
+gone() { [[ ! -e "${POLICY}" ]] && grep -q 'delete networkpolicy' "${CALLS}"; }
+play whole
+{ gone && [[ "${RC}" == 1 ]] && grep -q 'after the restart' "${OUTPUT}"; } \
+  && ok "policy: a run to the end deletes it" || not_ok "policy: a run to the end: rc ${RC}, $(cat "${OUTPUT}")"
+for sig in HUP:129 INT:130 TERM:143; do
+  play "sig${sig%:*}" "signal=${sig%:*}"
+  { gone && [[ "${RC}" == "${sig#*:}" ]] && ! grep -q 'scale deploy/ue' "${CALLS}"; } \
+    && ok "policy: SIG${sig%:*} right after the apply deletes it" || not_ok "policy: SIG${sig%:*}: rc ${RC}, $(cat "${OUTPUT}")"
+done
+play cut apply-fails
+gone && ok "policy: an apply that failed half-way is cleaned up" || not_ok "policy: a failed apply"
+play slow slow-delete
+{ gone && ! grep -q 'is still in' "${OUTPUT}"; } && ok "policy: a delete that fails once is tried again" || not_ok "policy: a slow delete"
+play kept no-delete
+{ [[ -e "${POLICY}" && "${RC}" != 0 ]] && grep -q 'FAIL: NetworkPolicy nkef-demo-bsf-no-egress is still in nextg-demo' "${OUTPUT}"; } \
+  && ok "policy: a failed delete names it" || not_ok "policy: a failed delete: rc ${RC}"
+# The status alone, on a run that would have passed.
+rc=0
+(cd "${work}" && PATH="${work}/bin:${PATH}" FAKE="${work}/kept.fake" NAMESPACE=nextg-demo \
+  bash -c 'sleep() { :; }; . "$1"; trap nkef_drop_policy EXIT; exit 0' _ "${here}/scenario.sh") >/dev/null 2>&1 || rc=$?
+[[ "${rc}" == 1 ]] && ok "policy: a failed delete fails a run that passed" || not_ok "policy: a failed delete leaves rc ${rc}"
+play left policy
+{ [[ -e "${POLICY}" && "${RC}" == 1 ]] && grep -q 'of an earlier run is still in nextg-demo' "${OUTPUT}" \
+  && [[ "$(wc -l <"${CALLS}" | tr -d ' ')" == 1 ]]; } \
+  && ok "policy: one left behind ends the run at once, untouched" || not_ok "policy: a leftover: rc ${RC}, $(cat "${OUTPUT}")"
+play unread no-read
+{ [[ "${RC}" == 1 ]] && grep -q 'cannot read whether NetworkPolicy' "${OUTPUT}"; } \
+  && ok "policy: one that cannot be read ends the run" || not_ok "policy: unreadable: rc ${RC}"
+grep -q "^  name: nkef-demo-bsf-no-egress$" "${here}/bsf-no-egress.yaml" \
+  && ok "policy: the scenario deletes the name the file has" || not_ok "policy: another name in bsf-no-egress.yaml"
+
 echo "1..${n} all passed"
