@@ -1027,6 +1027,110 @@ async fn a_peer_that_was_down_gets_requests_after_its_own_handshake() {
     let _ = server.stop().await;
 }
 
+/// TS 29.573 §5.2.2, §5.2.3.2: when both SEPPs start a handshake, the one whose
+/// FQDN comes first goes on and refuses the other's, which waits for it. The
+/// peer here starts its own while it has this SEPP's request.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_crossing_handshakes_the_first_fqdn_goes_on() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    for (peer_name, home_goes_on) in [(A, false), (STRANGER, true)] {
+        let home = Home::start(true).await;
+        sepp_self().write().unwrap().peer_policy =
+            PeerPolicy::new(&[(peer_name.to_string(), plmn(1, 1))], &[plmn(999, 70)]).unwrap();
+        let (cert, key) = home.pki.issue(&[HOME]);
+        let tls = N32TlsConfig {
+            client_cert: Some(cert),
+            client_key: Some(key),
+            ca_cert: Some(home.pki.path("ca.crt")),
+            ..Default::default()
+        };
+        let capability = json!({
+            "sender": peer_name,
+            "supportedSecCapabilityList": ["PRINS"],
+            "plmnIdList": claim(&[("001", "01")]),
+        });
+        let params = json!({
+            "sender": peer_name,
+            "n32fContextId": "0123456789ABCDEF",
+            "jweCipherSuiteList": ["A256GCM"],
+            "jwsCipherSuiteList": ["ES256"],
+        });
+        let client = Arc::new(home.peer(&[peer_name]));
+        // The peer's side of the context, if this SEPP makes it.
+        let theirs = Arc::new(Mutex::new(SeppNode::new(0, HOME)));
+        let own = Arc::new(Mutex::new(Vec::new()));
+        let (cert, key) = home.pki.issue(&[peer_name]);
+        let (keep, tasks) = (theirs.clone(), own.clone());
+        let (_server, addr) = sbi_server_on_free_port_with(
+            |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+            move |req: SbiRequest| {
+                let body: Value = serde_json::from_str(&req.http.content.unwrap()).unwrap();
+                let first = req.header.uri.ends_with("/exchange-capability");
+                let mut answer = json!({ "sender": peer_name, "selectedSecCapability": "PRINS" });
+                if !first {
+                    let request = serde_json::from_value(body).unwrap();
+                    let secret = req.tls_exporter_secret.as_ref().map(|s| s.as_bytes());
+                    let mut node = keep.lock().unwrap();
+                    node.negotiated_security_scheme = SecurityCapability::Prins;
+                    let mut made =
+                        n32c_handler::handle_exchange_params_request(&mut node, &request, secret)
+                            .unwrap();
+                    made.sender = Some(peer_name.to_string());
+                    answer = serde_json::to_value(made).unwrap();
+                }
+                let (client, capability, params) =
+                    (client.clone(), capability.clone(), params.clone());
+                let tasks = tasks.clone();
+                async move {
+                    let exchange = async move {
+                        let path = "/n32c-handshake/v1/exchange-";
+                        let one = client.post(&format!("{path}capability"), capability).await;
+                        let two = client.post(&format!("{path}params"), params).await;
+                        [one, two].map(|(status, body)| (status, body["cause"].clone()))
+                    };
+                    if home_goes_on {
+                        let refused = exchange.await;
+                        tasks.lock().unwrap().push(tokio::spawn(async { refused }));
+                        return SbiResponse::ok().with_json_body(&answer).unwrap();
+                    }
+                    tasks.lock().unwrap().push(tokio::spawn(exchange));
+                    // It waits at this SEPP until this request has an answer.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    assert!(node(peer_name).unwrap().own_exchange);
+                    assert!(node(peer_name).unwrap().n32f_security.is_none());
+                    let refused = json!({ "cause": "N32C_EXCHANGE_CAPABILITY_ONGOING" });
+                    SbiResponse::with_status(409)
+                        .with_json_body(&refused)
+                        .unwrap()
+                }
+            },
+        )
+        .await;
+        let root = format!("https://localhost:{}", addr.port());
+        let outcome = initiate_n32c_handshake(peer_name, &root, Some(&tls)).await;
+        assert_eq!(outcome.unwrap().security, SecurityCapability::Prins);
+        let mine = node(peer_name).unwrap();
+        assert_eq!((mine.handshakes, mine.own_exchange), (1, false));
+        let mine = mine.n32f_security.unwrap();
+        let tasks = std::mem::take(&mut *own.lock().unwrap());
+        for task in tasks {
+            let answers = task.await.unwrap();
+            let refused = [
+                (409, json!("N32C_EXCHANGE_CAPABILITY_ONGOING")),
+                (409, json!("SECURITY_PARAM_EXCHANGE_COLLISION")),
+            ];
+            let taken = [(200, Value::Null), (200, Value::Null)];
+            assert_eq!(answers, if home_goes_on { refused } else { taken });
+        }
+        let theirs = theirs.lock().unwrap().n32f_security.clone();
+        assert_eq!(theirs.is_some(), home_goes_on);
+        match theirs {
+            Some(theirs) => assert_eq!(mine.kid, theirs.kid),
+            None => assert_eq!(mine.peer_context_id, "0123456789ABCDEF"),
+        }
+    }
+}
+
 /// A response has the exporter secret of its own connection, and only for a
 /// client that asks for it.
 #[tokio::test(flavor = "multi_thread")]

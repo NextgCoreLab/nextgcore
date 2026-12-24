@@ -411,6 +411,43 @@ async fn two_sepp_n32_handshake_and_forwarding() {
     .expect("two-SEPP N32 test timed out");
 }
 
+/// Two SEPPs that dial each other within the same moment, so that the handshakes
+/// may cross, have one context, whichever FQDN comes first (TS 29.573 §5.2.2,
+/// §5.2.3.2).
+#[tokio::test(flavor = "multi_thread")]
+async fn two_sepps_that_dial_each_other_have_one_context() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (_nf, nf) = sbi_server_on_free_port(|_| async { SbiResponse::with_status(204) }).await;
+    let headers = [(
+        "3gpp-Sbi-Target-apiRoot".to_string(),
+        format!("http://{nf}"),
+    )];
+    for round in 0..8 {
+        let prins = round % 4 < 2;
+        configure_local_sepp(!prins, prins);
+        let (_server, a_root) = loop {
+            let port = free_port();
+            if let Ok(server) = start_n32_listener("127.0.0.1", port, None).await {
+                break (server, format!("http://127.0.0.1:{port}"));
+            }
+        };
+        // "sepp-0" comes before "sepp-a", "sepp-z" after it.
+        let name = format!("sepp-{}-{round}.example.com", ["0", "z"][round % 2]);
+        let peer = format!("sepp-a.example.com={a_root}");
+        let plmn = format!("998:{}", 10 + round);
+        let child = ChildSepp::spawn_with_peer(&name, prins, &plmn, &peer).await;
+        let outcome = initiate_n32c_handshake(&name, &child.api_root(), None)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        // Its own handshake at its start is over.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for _ in 0..3 {
+            let answer = forward_via_n32f(outcome.node_id, "GET", "/x", &headers, None, None).await;
+            assert_eq!(answer.unwrap_or_else(|e| panic!("{name}: {e}")).status, 204);
+        }
+    }
+}
+
 /// #2940: the status, the headers and the body of the target NF's answer cross
 /// N32-f in both security modes (TS 29.500 §6.10.8.3), a redirect included.
 #[tokio::test(flavor = "multi_thread")]

@@ -795,10 +795,6 @@ pub fn handle_exchange_params_request(
     let (sel_policy, enc_profiles) =
         negotiate_protection_policy(req.protection_policy_info.as_ref());
 
-    // #2087: the context this one replaces leaves no SEQ or replay state.
-    if let Some(old) = node.n32f_security.as_ref() {
-        crate::prins::forget_context(&old.kid);
-    }
     node.n32f_security = Some(crate::context::N32fSecurityInfo {
         local_context_id: local_context_id.clone(),
         peer_context_id: req.n32f_context_id.clone(),
@@ -891,10 +887,6 @@ pub fn handle_exchange_params_response(
         None => negotiate_protection_policy(None).1,
     };
 
-    // #2087: the context this one replaces leaves no SEQ or replay state.
-    if let Some(old) = node.n32f_security.as_ref() {
-        crate::prins::forget_context(&old.kid);
-    }
     node.n32f_security = Some(crate::context::N32fSecurityInfo {
         local_context_id: sent_req.n32f_context_id.clone(),
         peer_context_id: rsp.n32f_context_id.clone(),
@@ -1010,6 +1002,7 @@ fn register_peer_ipx_sec_info(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::StoreRefusal;
 
     #[test]
     fn test_handle_security_capability_request_tls() {
@@ -1458,11 +1451,8 @@ mod tests {
 
     /// #2096 (R30 on #2092): a second exchange-params that replaces an N32-f
     /// context drops the replaced context's PRINS SEQ counters and replay
-    /// windows, on the responder (`handle_exchange_params_request`) and on the
-    /// initiator (`handle_exchange_params_response`).
-    ///
-    /// REVERT-VERIFIED: with the prune removed at the responder's install, the
-    /// first state assertion fails; at the initiator's, the second.
+    /// windows when it is stored, as responder and as initiator. One that is not
+    /// stored leaves them: the context stays in use, and its counter goes on.
     #[test]
     fn a_replaced_n32f_context_leaves_no_prins_state_2096() {
         let _g = crate::context::lock_global_test_state();
@@ -1485,38 +1475,58 @@ mod tests {
             }]),
         };
         let secret = Some(&[0x5au8; N32F_EXPORTER_SECRET_LEN][..]);
-        let mut node_b = SeppNode::new(20, "sepp-a.example.com");
-        node_b.negotiated_security_scheme = SecurityCapability::Prins;
-        let mut node_a = SeppNode::new(21, "sepp.local.example.com");
-        node_a.negotiated_security_scheme = SecurityCapability::Prins;
+        let ctx = sepp_self();
+        let context = ctx.read().unwrap();
+        for by_peer in [true, false] {
+            let peer = format!("sepp-2096-{by_peer}.example.com");
+            let mut node = context.node_find_or_add(&peer, None).unwrap();
+            node.negotiated_security_scheme = SecurityCapability::Prins;
+            let mut exchange = |id: &str| {
+                let mut req = request(id);
+                req.sender = None;
+                if by_peer {
+                    handle_exchange_params_request(&mut node, &req, secret).unwrap();
+                } else {
+                    let mut responder = SeppNode::new(21, "sepp-a.example.com");
+                    responder.negotiated_security_scheme = SecurityCapability::Prins;
+                    let mut rsp =
+                        handle_exchange_params_request(&mut responder, &req, secret).unwrap();
+                    rsp.sender = None;
+                    handle_exchange_params_response(&mut node, &req, &rsp, secret).unwrap();
+                }
+                node.clone()
+            };
+            let kept = || {
+                let node = context.node_find_by_receiver(&peer).unwrap();
+                node.n32f_security.unwrap().kid
+            };
 
-        // The first context, and SEQ state for it, as after its first message.
-        let req1 = request(&crate::prins::generate_n32f_context_id());
-        let rsp1 = handle_exchange_params_request(&mut node_b, &req1, secret).unwrap();
-        handle_exchange_params_response(&mut node_a, &req1, &rsp1, secret).unwrap();
-        let old = node_b.n32f_security.as_ref().unwrap().kid.clone();
-        assert_eq!(node_a.n32f_security.as_ref().unwrap().kid, old);
-        crate::prins::seed_context_state(&old);
+            // The first context, and SEQ state for it, as after its first message.
+            context
+                .node_store_context(&exchange("first"), by_peer)
+                .unwrap();
+            let old = kept();
+            crate::prins::seed_context_state(&old);
+            let held = crate::prins::context_state_len(&old);
+            assert!(held > 0);
 
-        // The responder replaces it.
-        let req2 = request(&crate::prins::generate_n32f_context_id());
-        let rsp2 = handle_exchange_params_request(&mut node_b, &req2, secret).unwrap();
-        assert_ne!(node_b.n32f_security.as_ref().unwrap().kid, old);
-        assert_eq!(
-            crate::prins::context_state_len(&old),
-            0,
-            "the responder's replacement drops the old context's state"
-        );
+            let second = exchange("second");
+            if by_peer {
+                context.node_begin_exchange(second.id).unwrap();
+                assert_eq!(
+                    context.node_store_context(&second, true),
+                    Err(StoreRefusal::OwnExchange)
+                );
+                context.node_end_exchange(second.id);
+            }
+            assert_eq!(kept(), old, "not stored yet");
+            assert_eq!(crate::prins::context_state_len(&old), held);
 
-        // The initiator replaces it too.
-        crate::prins::seed_context_state(&old);
-        handle_exchange_params_response(&mut node_a, &req2, &rsp2, secret).unwrap();
-        assert_ne!(node_a.n32f_security.as_ref().unwrap().kid, old);
-        assert_eq!(
-            crate::prins::context_state_len(&old),
-            0,
-            "the initiator's replacement drops the old context's state"
-        );
+            context.node_store_context(&second, by_peer).unwrap();
+            assert_ne!(kept(), old);
+            assert_eq!(crate::prins::context_state_len(&old), 0, "{by_peer}");
+            context.node_remove(second.id);
+        }
     }
 
     /// #100: an `exchange-params` request that OMITS `sender` is accepted end to end

@@ -226,6 +226,22 @@ pub struct SeppNode {
     pub peer_api_root: Option<String>,
     /// N32-f security material (PRINS), established via exchange-params
     pub n32f_security: Option<N32fSecurityInfo>,
+    /// An N32-c exchange that this SEPP started with the peer is not finished.
+    pub own_exchange: bool,
+    /// How many handshakes with the peer were completed, by either side.
+    pub handshakes: u64,
+}
+
+/// Why the result of an N32-c exchange is not stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreRefusal {
+    /// The peer started the exchange, and one that this SEPP started is not
+    /// finished.
+    OwnExchange,
+    /// Another peer SEPP has this PLMN ID (TS 33.501 §13.1.2).
+    PlmnTaken(PlmnId),
+    /// There is no such node.
+    NoNode,
 }
 
 impl SeppNode {
@@ -244,6 +260,8 @@ impl SeppNode {
             n32f_client_id: None,
             peer_api_root: None,
             n32f_security: None,
+            own_exchange: false,
+            handshakes: 0,
         }
     }
 
@@ -539,27 +557,106 @@ impl SeppContext {
         false
     }
 
-    /// [`Self::node_update`] for a node whose PLMN IDs an N32-c handshake just
-    /// set. A PLMN ID belongs to at most one peer SEPP (TS 33.501 §13.1.2): when
-    /// another node already has one of them nothing is stored, and the error is
-    /// that PLMN ID. Checked and stored under one lock.
-    pub fn node_update_plmns(&self, node: &SeppNode) -> Result<bool, PlmnId> {
-        let Ok(mut peer_list) = self.peer_list.write() else {
-            return Ok(false);
-        };
-        let taken = node.plmn_ids.iter().find(|p| {
-            peer_list
-                .values()
-                .any(|other| other.id != node.id && other.plmn_ids.iter().any(|o| same_route(o, p)))
+    /// Mark that this SEPP starts an N32-c exchange with the peer. `None` if one
+    /// that it started is not finished, else the node as it is now.
+    pub fn node_begin_exchange(&self, id: u64) -> Option<SeppNode> {
+        let mut peer_list = self.peer_list.write().ok()?;
+        let node = peer_list.get_mut(&id).filter(|node| !node.own_exchange)?;
+        node.own_exchange = true;
+        Some(node.clone())
+    }
+
+    /// The exchange of [`Self::node_begin_exchange`] is finished.
+    pub fn node_end_exchange(&self, id: u64) {
+        if let Ok(mut peer_list) = self.peer_list.write() {
+            if let Some(node) = peer_list.get_mut(&id) {
+                node.own_exchange = false;
+            }
+        }
+    }
+
+    /// Store what a capability negotiation agreed on, taken from `agreed`; the
+    /// other fields stay as they are now. Checked and stored under one lock: a
+    /// PLMN ID belongs to at most one peer SEPP (TS 33.501 §13.1.2), and a
+    /// negotiation `by_peer` does not cross one of this SEPP.
+    ///
+    /// TLS mode is established by it. PRINS needs the parameter exchange; until
+    /// then a context that the two SEPPs have stays in use.
+    pub fn node_store_capabilities(
+        &self,
+        agreed: &SeppNode,
+        by_peer: bool,
+    ) -> Result<(), StoreRefusal> {
+        let mut peer_list = self.peer_list.write().map_err(|_| StoreRefusal::NoNode)?;
+        let taken = agreed.plmn_ids.iter().find(|p| {
+            peer_list.values().any(|other| {
+                other.id != agreed.id && other.plmn_ids.iter().any(|o| same_route(o, p))
+            })
         });
         if let Some(plmn) = taken {
-            return Err(plmn.clone());
+            return Err(StoreRefusal::PlmnTaken(plmn.clone()));
         }
-        let Some(existing) = peer_list.get_mut(&node.id) else {
-            return Ok(false);
+        let node = peer_list.get_mut(&agreed.id).ok_or(StoreRefusal::NoNode)?;
+        if by_peer && node.own_exchange {
+            return Err(StoreRefusal::OwnExchange);
+        }
+        node.negotiated_security_scheme = agreed.negotiated_security_scheme;
+        node.target_apiroot_supported = agreed.target_apiroot_supported;
+        node.plmn_ids = agreed.plmn_ids.clone();
+        node.target_plmn_id = agreed.target_plmn_id.clone();
+        node.supported_features = agreed.supported_features;
+        if agreed.negotiated_security_scheme != SecurityCapability::Prins {
+            if let Some(old) = node.n32f_security.take() {
+                crate::prins::forget_context(&old.kid);
+            }
+        }
+        node.handshake_state = match agreed.negotiated_security_scheme {
+            SecurityCapability::Tls => {
+                node.handshakes += 1;
+                HandshakeState::Established
+            }
+            SecurityCapability::Prins if node.n32f_security.is_some() => node.handshake_state,
+            _ => HandshakeState::WillEstablish,
         };
-        *existing = node.clone();
-        Ok(true)
+        Ok(())
+    }
+
+    /// Store the PRINS context of `agreed`, which a parameter exchange made. The
+    /// context that it replaces is deleted with its SEQ counters and replay
+    /// windows (#2087), and only then: they belong to its keys.
+    pub fn node_store_context(&self, agreed: &SeppNode, by_peer: bool) -> Result<(), StoreRefusal> {
+        let mut peer_list = self.peer_list.write().map_err(|_| StoreRefusal::NoNode)?;
+        let node = peer_list.get_mut(&agreed.id).ok_or(StoreRefusal::NoNode)?;
+        if by_peer && node.own_exchange {
+            return Err(StoreRefusal::OwnExchange);
+        }
+        if let Some(old) = std::mem::replace(&mut node.n32f_security, agreed.n32f_security.clone())
+        {
+            crate::prins::forget_context(&old.kid);
+        }
+        node.handshake_state = HandshakeState::Established;
+        node.handshakes += 1;
+        Ok(())
+    }
+
+    /// Delete the PRINS context `context_id` of a node, with its keys, SEQ
+    /// counters and replay windows. `false` if the node has another one or none.
+    pub fn node_delete_context(&self, id: u64, context_id: &str) -> bool {
+        let Ok(mut peer_list) = self.peer_list.write() else {
+            return false;
+        };
+        let Some(node) = peer_list.get_mut(&id) else {
+            return false;
+        };
+        let Some(old) = node
+            .n32f_security
+            .take_if(|security| security.local_context_id == context_id)
+        else {
+            return false;
+        };
+        crate::prins::forget_context(&old.kid);
+        node.handshake_state = HandshakeState::Initial;
+        true
     }
 
     /// Get all nodes
