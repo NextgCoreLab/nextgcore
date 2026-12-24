@@ -22,6 +22,9 @@
 //!   the gate, so objects that meet keep their Object Ids (nextgcore#2488);
 //!   it neither gates nor updates a track (see
 //!   [`TrackerConfig::doppler_d2_max`]);
+//! - a confirmed track whose recent residuals all point one way is taken to
+//!   manoeuvre, and its velocity becomes uncertain again ([`ResidualSum`],
+//!   nextgcore#2614);
 //! - confirmation and deletion in time, not in reports, so the tracker decides
 //!   alike at any SEN2 period (nextgcore#2504): a track is confirmed once it is
 //!   0.7 s old with 3 hits and a hit in 3 of 4 opportunities, and deleted
@@ -146,6 +149,19 @@ pub struct TrackerConfig {
     /// with the 95 % ellipsoid at 0.970, and demo D442S's turning flights at
     /// 0.84 (2.5 m/s) and 0.93 (1.5 m/s) while they move (#2582). Crossing objects swap as at 0.05 (C4a1's table).
     pub q_accel: f64,
+    /// A confirmed track is taken to manoeuvre when the sum of its recent
+    /// position residuals is further than this from zero (squared Mahalanobis
+    /// distance, 3 dof), nextgcore#2614. `q_accel` alone lets a drone that
+    /// accelerates after a hover fly out of the gate, and its Object Id is
+    /// lost. Infinity turns this off. The three values are a sweep's: a lower
+    /// limit or a larger velocity change keeps more of the fastest drones, but
+    /// raises the largest error of demo D442S's slow ones.
+    pub manoeuvre_d2: f64,
+    /// The time constant with which that sum forgets, s.
+    pub manoeuvre_memory_s: f64,
+    /// The 1-σ velocity change, on each axis, that a manoeuvre adds to the
+    /// track's uncertainty, m/s.
+    pub manoeuvre_sigma_v: f64,
     /// The 1-σ velocity of a new track on each axis, m/s.
     pub sigma_v_init: f64,
     /// A confirmed track is deleted when a miss comes this long after the
@@ -177,6 +193,9 @@ impl Default for TrackerConfig {
             confirm_by_ms: 3_000,
             tentative_miss_ms: 2_000,
             q_accel: 0.04,
+            manoeuvre_d2: 30.0,
+            manoeuvre_memory_s: 0.3,
+            manoeuvre_sigma_v: 2.0,
             sigma_v_init: 5.0,
             max_miss_ms: 3_000,
             max_coast_ms: 5_000,
@@ -205,6 +224,9 @@ pub struct TrackerStats {
     pub tracks_started: u64,
     pub tracks_confirmed: u64,
     pub tracks_deleted: u64,
+    /// Times a confirmed track was taken to manoeuvre
+    /// ([`TrackerConfig::manoeuvre_d2`]).
+    pub manoeuvres: u64,
 }
 
 impl std::ops::AddAssign for TrackerStats {
@@ -220,6 +242,7 @@ impl std::ops::AddAssign for TrackerStats {
             tracks_started,
             tracks_confirmed,
             tracks_deleted,
+            manoeuvres,
         } = o;
         self.reports += reports;
         self.out_of_order += out_of_order;
@@ -230,6 +253,7 @@ impl std::ops::AddAssign for TrackerStats {
         self.tracks_started += tracks_started;
         self.tracks_confirmed += tracks_confirmed;
         self.tracks_deleted += tracks_deleted;
+        self.manoeuvres += manoeuvres;
     }
 }
 
@@ -299,6 +323,38 @@ struct Measurement {
     doppler: Option<(f64, f64)>,
 }
 
+/// The recent position residuals of a track, summed with exponentially falling
+/// weights, and that sum's covariance. The residuals of an object that flies as
+/// the filter expects are independent and of zero mean, so the sum stays near
+/// zero; one that accelerates leaves the same way every time and the sum grows
+/// long before a single residual leaves the gate.
+#[derive(Debug, Clone, Copy, Default)]
+struct ResidualSum {
+    sum: V3,
+    cov: M3,
+    t_ms: u64,
+}
+
+impl ResidualSum {
+    /// Adds the residual of `m`, taken at `t_ms`, against the predicted `est`.
+    fn add(&mut self, est: &Estimate, m: &Measurement, sene: &V3, t_ms: u64, memory_s: f64) {
+        let at = ekf::initiate(&m.z, &m.r, sene, 0.0);
+        let w = (-((t_ms - self.t_ms) as f64) / 1000.0 / memory_s).exp();
+        for a in 0..3 {
+            self.sum[a] = self.sum[a] * w + at.x[a] - est.x[a];
+            for b in 0..3 {
+                self.cov[a][b] = self.cov[a][b] * w * w + at.p[a][b] + est.p[a][b];
+            }
+        }
+        self.t_ms = t_ms;
+    }
+
+    /// The sum's squared Mahalanobis distance from zero.
+    fn d2(&self) -> Option<f64> {
+        linalg::inv3(&self.cov).map(|inv| linalg::quad3(&inv, &self.sum))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Track {
     est: Estimate,
@@ -317,6 +373,7 @@ struct Track {
     /// The report index of the detection this track took in the current
     /// report, if any (for [`ReportOutcome::updated`]).
     took: Option<usize>,
+    residuals: ResidualSum,
 }
 
 impl Track {
@@ -529,6 +586,19 @@ impl Tracker {
                 let (i, j) = (rows[ri], cols[ci]);
                 if let Some(inn) = &inns[ri][ci] {
                     let tr = &mut self.tracks[i];
+                    if tr.object_id.is_some() {
+                        let sum = &mut tr.residuals;
+                        sum.add(&tr.est, &meas[j], &sene, t, self.cfg.manoeuvre_memory_s);
+                        if sum.d2().is_some_and(|d2| d2 > self.cfg.manoeuvre_d2) {
+                            *sum = ResidualSum::default();
+                            // The innovation holds: it depends on the position
+                            // part of the covariance only.
+                            for k in 3..6 {
+                                tr.est.p[k][k] += self.cfg.manoeuvre_sigma_v.powi(2);
+                            }
+                            self.stats.manoeuvres += 1;
+                        }
+                    }
                     tr.est = ekf::update(&tr.est, inn, &meas[j].z, &meas[j].r, &sene);
                     tr.last_hit_ms = t;
                     tr.took = Some(meas_src[j]);
@@ -574,6 +644,7 @@ impl Tracker {
                 misses_ms: None,
                 object_id: None,
                 took: Some(meas_src[j]),
+                residuals: ResidualSum::default(),
             };
             tr.record(true, t);
             self.tracks.push(tr);

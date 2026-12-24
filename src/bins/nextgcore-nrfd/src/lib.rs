@@ -16,6 +16,7 @@ pub mod nnrf_handler;
 pub mod nrf_sm;
 pub mod sbi_path;
 pub mod timer;
+pub mod token_refusal_log;
 
 // Re-export commonly used types
 pub use context::{nrf_context_final, nrf_context_init, nrf_self, NrfAssoc, NrfContext};
