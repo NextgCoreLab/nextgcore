@@ -4110,12 +4110,16 @@ pub enum UpfReportEvent {
     /// GTP-U path QoS reports (#1389, TS 29.244 §5.24.5.2) → PFCP Node Report
     /// Request with GPQR and one GTP-U Path QoS Report IE per report.
     PathQosReport {
+        /// The CP function that asked for them (#2760).
+        cp: crate::per_cp::CpNodeId,
         reports: Vec<nextgcore_pfcp::qos_monitoring::GtpUPathQosReport>,
     },
     /// N6 delay measurement reports (#1389 part 2, TS 29.244 §5.33.8.3) → PFCP
     /// Node Report Request with N6DR and one N6 Delay Measurement Report IE per
     /// report.
     N6DelayReport {
+        /// The CP function that asked for them (#2760).
+        cp: crate::per_cp::CpNodeId,
         reports: Vec<nextgcore_pfcp::qos_monitoring::N6DelayMeasurementReport>,
     },
     /// Per QoS flow QoS monitoring reports of one session (#1389 part 3, TS
@@ -4204,11 +4208,11 @@ pub struct DataPlane {
     /// Per GTP-U path QoS monitoring (#1389, TS 29.244 §5.24.5): inactive until
     /// the SMF provisions GTP-U Path QoS Control Information and the feature is
     /// enabled (`--gtpu-path-qos-monitoring`).
-    pub path_qos: std::sync::Mutex<crate::path_qos::PathQosMonitor>,
+    pub path_qos: std::sync::Mutex<crate::per_cp::PerCp<crate::path_qos::PathQosMonitor>>,
     /// #1389 part 2: N6 delay measurement (TS 29.244 §5.33.8, UN6DM). Inert
     /// unless the SMF provisions N6 Delay Measurement Control Information and
     /// the feature is enabled (`--n6-delay-measurement`).
-    pub n6_delay: std::sync::Mutex<crate::n6_delay::N6DelayMonitor>,
+    pub n6_delay: std::sync::Mutex<crate::per_cp::PerCp<crate::n6_delay::N6DelayMonitor>>,
     /// #1389 part 3: per QoS flow per UE QoS monitoring (TS 29.244 §5.24.4,
     /// QFQM). Inert unless the SMF provisions an SRR with QoS Monitoring per QoS
     /// flow Control Information and the feature is enabled
@@ -4657,8 +4661,8 @@ impl DataPlane {
             local_gtpu_addr: RwLock::new(Ipv4Addr::UNSPECIFIED),
             local_gtpu_addr6: RwLock::new(None),
             path_table: RwLock::new(GtpuPathTable::default()),
-            path_qos: std::sync::Mutex::new(crate::path_qos::PathQosMonitor::default()),
-            n6_delay: std::sync::Mutex::new(crate::n6_delay::N6DelayMonitor::default()),
+            path_qos: std::sync::Mutex::default(),
+            n6_delay: std::sync::Mutex::default(),
             qos_flow: std::sync::Mutex::new(crate::qos_flow_mon::QosFlowMonitor::default()),
             qos_flow_active: AtomicBool::new(false),
             transport_delay: std::sync::Mutex::new(
@@ -6451,25 +6455,38 @@ impl DataPlane {
         let now = std::time::Instant::now();
         // One lock and no session-table scan: this runs on the GTP-U receive path
         // (#1417 review M2). Whether the peer is N3 was recorded with the probe.
-        let reports = {
-            let mut m = self.path_qos.lock().unwrap();
+        // The CP functions number their probes apart, so one answer can match a probe
+        // of each (#2760).
+        let mut answered = false;
+        let mut due = Vec::new();
+        for (cp, m) in self.path_qos.lock().unwrap().iter_mut() {
             let Some((rtt, n3)) = m.on_echo_response(from, seq, now) else {
-                return false;
+                continue;
             };
+            answered = true;
             let delay = crate::path_qos::path_delay_ms(rtt);
             log::debug!("GTP-U path QoS probe to {from}: RTT {rtt:?}, path delay {delay} ms");
-            m.on_sample(
-                from.ip().to_canonical(),
-                delay,
-                n3,
-                now,
-                std::time::SystemTime::now(),
-            )
-        };
-        if !reports.is_empty() {
-            self.send_report_event(UpfReportEvent::PathQosReport { reports });
+            let wall = std::time::SystemTime::now();
+            let reports = m.on_sample(from.ip().to_canonical(), delay, n3, now, wall);
+            due.push((cp.clone(), reports));
         }
-        true
+        self.send_path_qos_reports(due);
+        answered
+    }
+
+    /// Hand each CP function's GTP-U path QoS reports to the PFCP layer (#2760).
+    fn send_path_qos_reports(
+        &self,
+        due: Vec<(
+            crate::per_cp::CpNodeId,
+            Vec<nextgcore_pfcp::qos_monitoring::GtpUPathQosReport>,
+        )>,
+    ) {
+        for (cp, reports) in due {
+            if !reports.is_empty() {
+                self.send_report_event(UpfReportEvent::PathQosReport { cp, reports });
+            }
+        }
     }
 
     /// #1389: one round of GTP-U path QoS monitoring. Sends an Echo Request
@@ -6483,17 +6500,18 @@ impl DataPlane {
         let n3_in_use = self.probeable_paths(n3_in_use);
         let now = std::time::Instant::now();
         let probes: Vec<(SocketAddr, u16)> = {
-            let mut m = self.path_qos.lock().unwrap();
-            if !m.is_active() {
+            let mut all = self.path_qos.lock().unwrap();
+            if !all.values().any(|m| m.is_active()) {
                 return;
             }
-            m.targets(&n3_in_use)
-                .into_iter()
-                .map(|peer| {
+            let mut probes = Vec::new();
+            for (_, m) in all.iter_mut() {
+                for peer in m.targets(&n3_in_use) {
                     let n3 = n3_in_use.contains(&peer);
-                    (peer, m.probe_sent(peer, now, n3))
-                })
-                .collect()
+                    probes.push((peer, m.probe_sent(peer, now, n3)));
+                }
+            }
+            probes
         };
         for (peer, seq) in probes {
             let Some(sock) = self.socket_for(&peer) else {
@@ -6503,14 +6521,15 @@ impl DataPlane {
                 log::debug!("GTP-U path QoS probe to {peer} failed: {e}");
             }
         }
-        let reports = self
+        let wall = std::time::SystemTime::now();
+        let due: Vec<_> = self
             .path_qos
             .lock()
             .unwrap()
-            .due_periodic(now, std::time::SystemTime::now());
-        if !reports.is_empty() {
-            self.send_report_event(UpfReportEvent::PathQosReport { reports });
-        }
+            .iter_mut()
+            .map(|(cp, m)| (cp.clone(), m.due_periodic(now, wall)))
+            .collect();
+        self.send_path_qos_reports(due);
     }
 
     /// #1389 part 3: a G-PDU from the NG-RAN on `teid`. Returns whether it is a
@@ -13779,6 +13798,7 @@ mod tests {
         dp.path_qos
             .lock()
             .unwrap()
+            .of(b"smf")
             .configure(&[GtpUPathQosControlInformation {
                 gtpu_path_interface_type: Some(GtpUPathInterfaceType {
                     n9: false,
@@ -13831,9 +13851,10 @@ mod tests {
             .await
             .expect("an immediate report")
             .unwrap();
-        let UpfReportEvent::PathQosReport { reports } = ev else {
+        let UpfReportEvent::PathQosReport { cp, reports } = ev else {
             panic!("expected a GTP-U path QoS report");
         };
+        assert_eq!(cp, b"smf", "to the CP function that asked (#2760)");
         assert_eq!(reports.len(), 1);
         let r = &reports[0];
         assert!(r.qos_report_trigger.ire);

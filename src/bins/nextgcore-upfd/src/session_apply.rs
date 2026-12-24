@@ -1061,19 +1061,14 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
             data_plane.remove_session_from_pfcp(upf_seid);
         }
 
-        PfcpSessionEvent::PeerFailure { peer } => {
-            // CP peer restarted or released the association: every session
-            // it controlled is stale (TS 23.527 4.2) — remove them all
-            let seids: Vec<u64> = data_plane
-                .get_all_session_stats()
-                .iter()
-                .map(|(seid, ..)| *seid)
-                .collect();
+        PfcpSessionEvent::PeerFailure { peer, upf_seids } => {
+            // The CP function restarted or released its association: its sessions
+            // are stale (TS 23.527 4.2). Those of the other CP functions stay (#2760).
             log::warn!(
-                "PFCP peer {peer} failed — removing {} stale sessions",
-                seids.len()
+                "PFCP peer {peer} failed: removing its {} session(s)",
+                upf_seids.len()
             );
-            for seid in seids {
+            for seid in upf_seids {
                 data_plane.remove_session_from_pfcp(seid);
             }
         }

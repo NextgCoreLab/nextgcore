@@ -187,14 +187,17 @@ pub fn start(
                 // duplicate carries its own UR-SEQN, which is what §8.2.60 exists for.
                 // #935: N3 path failure/recovery -> PFCP Node Report (§7.4.5.1).
                 // #1389: GTP-U path QoS -> PFCP Node Report with GPQR (§5.24.5.2).
-                data_plane::UpfReportEvent::PathQosReport { reports } => {
-                    if let Err(e) = pfcp_for_reports.send_gtpu_path_qos_report(&reports).await {
+                data_plane::UpfReportEvent::PathQosReport { cp, reports } => {
+                    if let Err(e) = pfcp_for_reports
+                        .send_gtpu_path_qos_report(&cp, &reports)
+                        .await
+                    {
                         log::warn!("GTP-U path QoS report was NOT sent: {e}");
                     }
                 }
                 // #1389 part 2: N6 delay -> PFCP Node Report with N6DR (§5.33.8.3).
-                data_plane::UpfReportEvent::N6DelayReport { reports } => {
-                    if let Err(e) = pfcp_for_reports.send_n6_delay_report(&reports).await {
+                data_plane::UpfReportEvent::N6DelayReport { cp, reports } => {
+                    if let Err(e) = pfcp_for_reports.send_n6_delay_report(&cp, &reports).await {
                         log::warn!("N6 delay measurement report was NOT sent: {e}");
                     }
                 }
@@ -230,7 +233,7 @@ pub fn start(
         Ok::<(), std::io::Error>(())
     });
 
-    // UPF-initiated PFCP heartbeats toward the associated CP function
+    // UPF-initiated PFCP heartbeats toward every associated CP function
     // (TS 29.244 6.2.2: either node may initiate heartbeats)
     let pfcp_for_hb = pfcp_server.clone();
     let shutdown_hb = shutdown.clone();
@@ -241,18 +244,13 @@ pub fn start(
             if shutdown_hb.load(Ordering::SeqCst) {
                 break;
             }
-            if pfcp_for_hb.is_associated().await {
-                // Close the PREVIOUS round first: whatever was sent last tick
-                // has had a full interval to be answered, so anything still
-                // outstanding is a miss. Three consecutive misses declare the
-                // peer down (TS 23.007 Section 19A). Without this the heartbeat
-                // was fire-and-forget and a silently dead CP function was never
-                // detected.
-                pfcp_for_hb.close_heartbeat_round().await;
-                if pfcp_for_hb.is_associated().await {
-                    pfcp_for_hb.send_heartbeat_request().await;
-                }
-            }
+            // Close the PREVIOUS round first: whatever was sent last tick has had a
+            // full interval to be answered, so anything still outstanding is a miss.
+            // Three consecutive misses declare that peer down (TS 23.007 Section
+            // 19A). Without this the heartbeat was fire-and-forget and a silently
+            // dead CP function was never detected.
+            pfcp_for_hb.close_heartbeat_round().await;
+            pfcp_for_hb.send_heartbeat_requests().await;
         }
     });
     // GTP-U N3 path management (upfd-04): periodic Echo Request / path-failure detection

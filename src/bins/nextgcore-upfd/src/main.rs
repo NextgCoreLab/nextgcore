@@ -91,8 +91,9 @@ struct Args {
     /// CP functions (SMF / PGW-C) allowed to set up a PFCP association: IP addresses,
     /// CIDR prefixes or host names, comma-separated (e.g. `172.23.0.4`, `10.0.0.0/8`,
     /// `smf-pfcp.nextg-system.svc.cluster.local`; names are re-resolved every 10 s).
-    /// Only the source IP is compared, never the port. A listed host may also replace
-    /// or move a live association (CP failover). FAIL CLOSED: unset refuses every
+    /// Only the source IP is compared, never the port. Each CP function (Node ID) gets
+    /// an association of its own; a listed host may also move the live association of
+    /// its Node ID (CP failover). FAIL CLOSED: unset refuses every
     /// Association Setup; `0.0.0.0/0` / `::/0` admit any host (labs only). Security,
     /// TS 29.244 §6.2.6 / TS 33.501 §9.9. `UPF_PFCP_ALLOWED_PEERS` is read when this
     /// flag is not given.
@@ -334,7 +335,7 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// Handles rather than values: both are owned by the `PfcpServer`, and a copy here would
 /// be the second store #325 rejected. Installed once, after the server exists.
 struct MetricsSources {
-    associated: Arc<AtomicBool>,
+    associations: Arc<std::sync::atomic::AtomicUsize>,
     sessions: Arc<std::sync::atomic::AtomicUsize>,
     /// The forwarding data plane whose `stats` are rendered as the
     /// `upf_dataplane_*_total` counters (#581). The same `Arc` the forwarding task runs.
@@ -364,14 +365,11 @@ fn metrics_addr() -> SocketAddr {
 /// association, so a UPF whose N4/Sxb association never came up cannot carry a single
 /// session — and `kill -0 1` reports it healthy anyway.
 ///
-/// 0 or 1, not a count: this UPF holds at most ONE association
-/// (`PfcpServer::association` is an `Option`, not a map), which is the TS 29.244 §6.2.6
-/// one-association-per-CP/UP-function-pair model. Rendered as a gauge rather than under a
-/// boolean name so the assertion reads identically to the SGW-U's.
+/// A count: one association for each CP function (#2760, TS 29.244 §5.8.1).
 fn render_metrics() -> String {
     let (associations, sessions) = match METRICS_SOURCES.get() {
         Some(src) => (
-            u8::from(src.associated.load(Ordering::Relaxed)),
+            src.associations.load(Ordering::Relaxed),
             src.sessions.load(Ordering::Relaxed),
         ),
         // Before the PFCP server exists there is genuinely no association and no
@@ -414,13 +412,13 @@ fn render_metrics() -> String {
         nrf_client: true,
     });
     body.push_str(&format!(
-        "# HELP upf_pfcp_associations Associated CP peers on N4/Sxb (0 or 1: TS 29.244 6.2.6 scopes an association to one CP/UP function pair)\n\
+        "# HELP upf_pfcp_associations CP functions associated on N4/Sxb\n\
          # TYPE upf_pfcp_associations gauge\n\
          upf_pfcp_associations {associations}\n\
          # HELP upf_pfcp_sessions Number of PFCP sessions held on N4/Sxb\n\
          # TYPE upf_pfcp_sessions gauge\n\
          upf_pfcp_sessions {sessions}\n\
-         # HELP upf_pfcp_unauthorized_messages_total PFCP messages refused for not coming from the associated CP function\n\
+         # HELP upf_pfcp_unauthorized_messages_total PFCP messages refused for not coming from an associated CP function, or not from the one that controls the session\n\
          # TYPE upf_pfcp_unauthorized_messages_total counter\n\
          upf_pfcp_unauthorized_messages_total {unauthorized}\n\
          # HELP upf_pfcp_session_reports_refused_total Session Reports the CP function answered with a cause other than success\n\
@@ -705,7 +703,7 @@ async fn main() -> Result<()> {
     // of the very `DataPlane` the forwarding task below increments. A scrape before this
     // point renders honest zeros.
     let _ = METRICS_SOURCES.set(MetricsSources {
-        associated: pfcp_server.associated_handle(),
+        associations: pfcp_server.association_count_handle(),
         sessions: pfcp_server.session_count_handle(),
         data_plane: data_plane.clone(),
         apply_wait: pfcp_server.apply_wait_handle(),
@@ -1305,7 +1303,7 @@ mod tests {
             );
         }
 
-        let associated = Arc::new(AtomicBool::new(true));
+        let associations = Arc::new(std::sync::atomic::AtomicUsize::new(2));
         let sessions = Arc::new(std::sync::atomic::AtomicUsize::new(7));
         // #581: the data-plane counters come from the installed `DataPlane`, not a copy.
         let dp = Arc::new(DataPlane::new(Arc::new(AtomicBool::new(false))));
@@ -1317,7 +1315,7 @@ mod tests {
             .push(1, (2, None), &[1; 4], 8, std::time::Instant::now());
         let apply_wait = Arc::new(pfcp_path::ApplyWaitStats::default());
         let _ = METRICS_SOURCES.set(MetricsSources {
-            associated: associated.clone(),
+            associations: associations.clone(),
             sessions,
             data_plane: dp.clone(),
             apply_wait: apply_wait.clone(),
@@ -1328,8 +1326,8 @@ mod tests {
             "{body}"
         );
         assert!(
-            body.contains("upf_pfcp_associations 1"),
-            "an installed association must be reported, in:\n{body}"
+            body.contains("upf_pfcp_associations 2"),
+            "every association must be reported (#2760), in:\n{body}"
         );
         assert!(
             body.contains("upf_pfcp_sessions 7"),
@@ -1338,7 +1336,7 @@ mod tests {
 
         // And it must come back down: a render that ignored the handle would pass the
         // assertion above and still report a dead association as up forever.
-        associated.store(false, Ordering::Relaxed);
+        associations.store(0, Ordering::Relaxed);
         assert!(
             render_metrics().contains("upf_pfcp_associations 0"),
             "the render must re-read the handle on every scrape"
