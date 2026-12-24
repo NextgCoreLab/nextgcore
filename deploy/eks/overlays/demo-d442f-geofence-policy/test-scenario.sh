@@ -421,7 +421,7 @@ for chk in $(sed -n 's/^def \([a-z0-9_]*\)(r):$/\1/p' "${HERE}/analyze.py"); do
     nok "sweep: ${chk} always-pass and the self-test still passes"; missed=1
   fi
 done
-if [[ ${nchecks} != 8 ]]; then nok "sweep found ${nchecks} checks in analyze.py (want 8)"
+if [[ ${nchecks} != 10 ]]; then nok "sweep found ${nchecks} checks in analyze.py (want 10)"
 elif [[ ${missed} == 0 ]]; then ok "sweep: each of the ${nchecks} D442F checks has a control that catches it always-pass"; fi
 
 # --- 6. the scorer ------------------------------------------------------------------------------------
@@ -493,6 +493,8 @@ for x in "restrict  restrict" "observe  observe" "off  off-all" "restrict track-
 done
 expect pass "score control: observe's run as restrict" scored_fails restrict "" observe
 expect pass "score control: policy-off's run as off" scored_fails off "" off
+expect pass "score control: a lift with leaving as track-lost" scored_fails restrict track-lost restrict
+expect pass "score control: its reason fails" grep -F "reason: the AF lifted with leaving, expected track-lost" "${T}/run-restrict-track-lost-restrict/score.txt"
 expect pass "score control: the story as revert-cap" scored_fails restrict revert-cap restrict
 expect pass "traffic: an earlier run's seconds left out" is "" d442f_traffic "${T}/run-restrict--restrict/iperf-dn.log" 9999999999999
 

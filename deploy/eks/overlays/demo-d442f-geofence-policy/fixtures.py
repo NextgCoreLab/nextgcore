@@ -16,6 +16,7 @@ controls (a value at its limit) must pass.
 """
 
 import copy
+import datetime as dt
 import hashlib
 import importlib.util
 import json
@@ -58,6 +59,24 @@ def withdrawn(sene, s=0):
     return c8.restamp(c8.info_line(sene, f"SEN2 withdrawn sene={sene} (isac-config disable)"), WITHDRAWN, s)
 
 
+def at(s):
+    """The kubelet's stamp, s seconds into the fixture."""
+    return dt.datetime.fromtimestamp(c8.T0_MS / 1000 + s, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "000Z"
+
+
+def pcf_log(variant):
+    """[[s, line]]: pcfd's lines of an arm. The drone enters at 30 s, and leaves at
+    50 s, or at 80 s in the longer area."""
+    g, sm = f"INFO [demo:{KEY}] geofence: ", "sm_policy_id=3"
+    cap, sub = "ambr=1000000/1000000 bps", "ambr=1000000000/1000000000 bps"
+    out = [[31.0, f"{g}action=restrict app_session=17 {sm} {cap}"], [31.2, f"{g}confirmed by the SMF {sm} cap=in-force {cap}"]]
+    if variant == "pcf-restart":
+        out += [[40.0, "INFO Received shutdown signal"], [40.3, "INFO NextGCore PCF stopped"], [41.1, "INFO NextGCore PCF starting"],
+                [41.4, f"{g}action=reinstate {sm} {cap}"], [41.6, f"{g}confirmed by the SMF {sm} cap=in-force {cap}"]]
+    up = {"track-lost": 55.0, "pcf-restart": 80.5}.get(variant, 50.5)
+    return out + [[up, f"{g}action=restore app_session=17 deleted {sm} {sub}"], [up + 0.2, f"{g}confirmed by the SMF {sm} cap=lifted {sub}"]]
+
+
 def run(mode, variant):
     """One passing run of the arm, as data."""
     if variant == "invalid":
@@ -71,6 +90,10 @@ def run(mode, variant):
     f["peers"] = ["10.45.0.2", "10.45.0.3"]
     f["traffic"] = [c8.T0_MS + 1000 * k for k in range(110)]
     f["drops"] = [c8.T0_MS - 500 + 1000 * k for k in range(114)]
+    if mode == "restrict" and variant in ("none", "track-lost", "pcf-restart"):
+        f["pcf"] = pcf_log(variant)
+        area = HERE.parent / "demo-d442a-senf-tracking/areas/no-fly-area.json" if variant == "none" else HERE / "areas/no-fly-area-long.json"
+        f["files"]["no-fly-area.json"] = area.read_text()
     if variant == "track-lost":
         f["facts"]["sensing_off_ms"] = WITHDRAWN_MS - 400
         for i, g in enumerate(("west", "east")):
@@ -89,6 +112,8 @@ def run(mode, variant):
 def write(d, f):
     d = Path(d)
     c8.write(d, f)
+    if "pcf" in f:
+        (d / "pcf.log").write_text("".join(f"{at(s)} {t}\n" for s, t in f["pcf"]))
     if "traffic" not in f:
         return
     (d / "iperf-dn.log").write_text("".join(
@@ -149,6 +174,27 @@ def withdrew_before(f):
     f["facts"]["sensing_off_ms"] = WITHDRAWN_MS + 60_000
 
 
+def pcf_later(name, text, by):
+    """pcfd's lines from the first with `text` on, `by` seconds later."""
+    def fault(f):
+        i = next(i for i, (_, t) in enumerate(f["pcf"]) if text in t)
+        for row in f["pcf"][i:]:
+            row[0] += by
+    fault.__name__ = name
+    return fault
+
+
+def pcf_without(name, text):
+    def fault(f):
+        f["pcf"] = [row for row in f["pcf"] if text not in row[1]]
+    fault.__name__ = name
+    return fault
+
+
+def short_area(f):
+    f["files"]["no-fly-area.json"] = (HERE.parent / "demo-d442a-senf-tracking/areas/no-fly-area.json").read_text()
+
+
 def not_restored(f):
     f["files"]["restore.jsonl"] = f["files"]["restore.jsonl"].replace('"config_restored": true', '"config_restored": false')
 
@@ -184,6 +230,13 @@ CONTROLS = [
     ("restrict", "pcf-restart", fact("back_late", pcf_back_ms=c8.T0_MS + 57_001), "pcf_came_back"),
     ("restrict", "pcf-restart", fact("back_at_limit", pcf_back_ms=c8.T0_MS + 57_000), None),
     ("restrict", "pcf-restart", fact("no_restart_ms", pcf_restart_ms=None), "pcf_came_back"),
+    ("restrict", "track-lost", pcf_later("lift_after_leaving", "action=restore", 26), "acted_inside"),
+    ("restrict", "track-lost", pcf_later("lift_just_inside", "action=restore", 24), None),
+    ("restrict", "track-lost", short_area, "acted_inside"),
+    ("restrict", "pcf-restart", pcf_later("cap_back_after_leaving", "action=reinstate", 40), "acted_inside"),
+    ("restrict", "none", pcf_without("lift_unconfirmed", "cap=lifted"), "times_measured"),
+    ("restrict", "none", pcf_later("smf_slow_is_recorded", "cap=lifted", 9), None),
+    ("restrict", "pcf-restart", pcf_without("no_clean_stop", "PCF stopped"), "times_measured"),
     ("restrict", "policy-off", not_restored, "pair_restored"),
     ("restrict", "invalid", not_restored, "pair_restored"),
     ("restrict", "invalid", other_demo, "pcf_refused"),

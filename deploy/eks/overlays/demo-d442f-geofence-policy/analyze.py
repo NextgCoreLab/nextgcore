@@ -28,6 +28,10 @@ With a variant:
                      harness asked for it, the two at most WITHDRAW_SPREAD_MS apart;
   pcf_came_back      (pcf-restart) run.json has the SIGTERM and the time pcfd was
                      Ready again, at most PCF_BACK_MAX_MS later;
+  acted_inside       (track-lost, pcf-restart) the SMF confirmed the lift, or the
+                     reinstated cap, before the drone left the area by its truth log;
+  times_measured     (these two, and the story) measured.json has how long the SMF
+                     took to confirm each change, and pcfd to stop and start;
   revert_image       (revert-*) pcfd ran the image of this arm's patch, and the
                      patch is the one in reverts/ (its SHA-256);
   pair_restored      (policy-off, invalid) D442A's: pcf.yaml put back as it was, on
@@ -39,6 +43,7 @@ With a variant:
 import hashlib
 import importlib.util
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -64,6 +69,10 @@ PCF_BACK_MAX_MS = 17_000
 a.UNKNOWN_MODE = f'unknown mode "bogus" for demo "{KEY}"'
 a.RESTORED = {"policy-off": ["pcf"], "invalid": ["pcf"]}
 PEER = re.compile(r"local 10\.45\.0\.1 port 5201 connected to ([\d.]+) port \d+")
+
+
+ACTION = re.compile(r"geofence: action=(restrict|reinstate|restore) .*?sm_policy_id=(\S+)")
+CONFIRMED = re.compile(r"geofence: confirmed by the SMF sm_policy_id=(\S+) cap=(in-force|lifted) ")
 
 
 class Run(a.Run):
@@ -133,6 +142,58 @@ def pcf_came_back(r):
     return ok, f"SIGTERM at {t0}, Ready at {t1} (max {PCF_BACK_MAX_MS} ms later)"
 
 
+def smf_confirms(log):
+    """[(action, its ms, ms until the SMF confirmed it)] of pcfd's log (a helper)."""
+    out, asked = [], {}
+    for ms, t in log:
+        if m := ACTION.search(t):
+            asked[m.group(2)] = (m.group(1), ms)
+        elif (m := CONFIRMED.search(t)) and m.group(1) in asked:
+            action, at = asked.pop(m.group(1))
+            if (action == "restore") == (m.group(2) == "lifted"):
+                out.append((action, at, ms - at))
+    return out
+
+
+def east_edge_m(d):
+    """How far east of the tracking origin the run's no-fly area ends (a helper)."""
+    lat, lon = map(float, re.search(r"--geofence-origin ([\d.]+),([\d.]+)", (HERE / "patches/af-d442f.yaml").read_text()).groups())
+    phi = math.radians(lat)
+    per_rad = 6378137.0 / math.sqrt(1 - 6.69437999014e-3 * math.sin(phi) ** 2) * math.cos(phi)  # WGS 84
+    return max(math.radians(p["lon"] - lon) * per_rad for p in json.loads(a.text(d / "no-fly-area.json"))["pointList"])
+
+
+def acted_inside(r):
+    """The lift (track-lost) or the reinstated cap (pcf-restart) confirmed while the
+    drone was inside by the truth log: later, its leaving could explain it."""
+    want = {"track-lost": "restore", "pcf-restart": "reinstate"}[r.variant]
+    done = [at + took for action, at, took in smf_confirms(a.stamped(a.ANSI.sub("", a.text(r.d / "pcf.log")))) if action == want]
+    east = east_edge_m(r.d)
+    left = next((p["t_ms"] for p in r.truth if p["x"] >= east), None)
+    if len(done) != 1 or left is None:
+        return False, f"{len(done)} confirmed {want}(s), the drone at x = {east:.0f} m at {left}"
+    return done[0] < left, f"{want} confirmed {(left - done[0]) / 1000:.1f} s before the drone reached x = {east:.0f} m"
+
+
+def times_measured(r):
+    """Records measured.json: what test-scenario.sh's timing assumes until a run
+    has measured it (SMF_S, and pcfd's stop inside PCF_RESTART_WAIT_S). All on
+    the node's clock. It fails when a time cannot be read, not when it is long."""
+    log = a.stamped(a.ANSI.sub("", a.text(r.d / "pcf.log")))
+    got = {"smf_confirm_ms": [{"action": action, "ms": took} for action, _, took in smf_confirms(log)]}
+    want = ["restrict", "restore"]
+    if r.variant == "pcf-restart":
+        want.insert(1, "reinstate")
+        term = next((ms for ms, t in log if "Received shutdown signal" in t), None)
+        stop = next((i for i, (_, t) in enumerate(log) if "NextGCore PCF stopped" in t), None)
+        again = log[stop + 1][0] if stop is not None and stop + 1 < len(log) else None
+        got["pcf_stop_ms"] = None if None in (term, stop) else log[stop][0] - term
+        got["pcf_down_ms"] = None if again is None else again - log[stop][0]
+    (r.d / "measured.json").write_text(json.dumps(got) + "\n")
+    ok = [x["action"] for x in got["smf_confirm_ms"]] == want and None not in got.values()
+    return ok, json.dumps(got) + ("" if ok else f" (want the SMF's answer to {want})")
+
+
 def revert_image(r):
     want = REVERTS[r.variant]
     sha = hashlib.sha256((HERE / "reverts" / f"{want}.patch").read_bytes()).hexdigest()
@@ -148,7 +209,8 @@ def pcf_refused(r):
 FLIGHT = [a.af_exit, a.af_subscribed, a.af_terminated, a.sp_period, a.relay_integrity,
           one_clock, restarts, traffic_from_ue, drops_read]
 SENSED = [a.assistance_accepted, a.sen2_capture, a.gnb_sen2_status]
-EXTRA = {"track-lost": [sensing_stopped], "pcf-restart": [pcf_came_back], "policy-off": [a.pair_restored],
+EXTRA = {"track-lost": [sensing_stopped, acted_inside, times_measured],
+         "pcf-restart": [pcf_came_back, acted_inside, times_measured], "policy-off": [a.pair_restored],
          "revert-cap": [revert_image], "revert-restore": [revert_image]}
 
 
@@ -158,6 +220,8 @@ def analyze(d, mode, variant):
         checks = [pcf_refused, a.pair_restored]
     else:
         checks = FLIGHT + (SENSED if mode != "off" else []) + EXTRA.get(variant, [])
+        if (mode, variant) == ("restrict", "none"):
+            checks.append(times_measured)
     results = []
     for check in checks:
         try:

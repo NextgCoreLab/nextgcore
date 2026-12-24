@@ -42,8 +42,9 @@
 #      TRAFFIC_S;
 #   5. track-lost and pcf-restart act as soon as pcfd logs that the SMF confirmed
 #      the cap. The drone enters about 30 s after the UE's start. It is inside for
-#      20 s, too short for these two arms, so they get a longer no-fly area
-#      (areas/no-fly-area-long.json, 50 s) on the same flight:
+#      20 s (25 to 45 m east) in every arm but these two. They need up to 38.7 s
+#      (track-lost) and 41 s (pcf-restart), so they get a longer no-fly area,
+#      areas/no-fly-area-long.json: 50 s inside (25 to 75 m east), same flight:
 #        track-lost   `isac-config disable` on both gNBs at once. senfd keeps
 #                     listing the drone for 5 s, and the AF lifts the restriction
 #                     HOLD_S after the last report that lists it, before the drone
@@ -98,7 +99,8 @@ WITHDRAW_S=4
 # The kubelet restarts a container at once, but waits 10 s when it had already
 # restarted it in the last 10 minutes.
 PCF_RESTART_WAIT_S=15
-# An allowance, not a limit the run holds: from pcfd's decision (a cap reinstated, or
+# An allowance, not a limit the run holds, until a run has measured it
+# (measured.json, analyze.py's times_measured): from pcfd's decision (a cap reinstated, or
 # lifted) to the SMF's confirmation.
 # shellcheck disable=SC2034  # read by test-scenario.sh
 SMF_S=3
