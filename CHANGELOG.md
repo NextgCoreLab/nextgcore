@@ -72,6 +72,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   reached the LMF. Those names were never in a tagged release (amfd started calling the LMF with
   #74, after 0.1.0). They are no longer read: amfd logs a WARN naming them, and the LMF uses its
   defaults. A GMLC that sent them must use the TS 29.518 names.
+- **nefd's T8 location reports have the TS 29.122 form** (#2636). `locationInfo` was the AMF's
+  `UserLocation` (`{"nrLocation": ...}`). It is now a `LocationInfo`: `cellId`, `trackingAreaId`,
+  `plmnId` and `ageOfLocationInfo`, or `{"userLocation": ...}` for an AF that offers the feature
+  `enNB1` in `supportedFeatures`. A subscription at TA level no longer gets the cell; before, every
+  report named it, whatever accuracy the 201 said. An AF that read `locationInfo.nrLocation` must
+  offer `enNB1` and read `locationInfo.userLocation.nrLocation`, or read the attributes. The 201 now
+  carries the common `supportedFeatures` instead of echoing the offer.
+- **nefd refuses a monitoring request whose access token does not verify, also when no token is
+  required** (#2637). Before, a listener without OAuth2 enforcement ignored the token. An AF that
+  sends none is served as before.
 
 ### Added
 - **nrfd logs each refused access token request** (#2620). One WARN line names the RFC 6749 error,
@@ -299,6 +309,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     report, with exactly the objects that report carries, and once when a subscription ends.
 
 ### Fixed
+- **nefd identifies an AF by the access token it presents, without requiring one** (#2637). Under the
+  `dev` SBI profile no caller had an identity, so no AF could have the cell-level location
+  `nef.cell_location_afs` lists it for, and its subscriptions were anyone's to delete. A token
+  presented to the monitoring APIs is now verified (the NRF's signature, expiry, audience `NEF`, scope
+  `nnef-eventexposure`) and its subject owns what it creates.
 - **Demo D442S no longer refuses an honest HINT** (#2582). The simulator rounded positions to whole
   metres, which gave every sensing report of a second the same error, and the tracker's covariance
   came out too small: 260 of 1000 honest p1 replays failed validation. nextgsim now carries
