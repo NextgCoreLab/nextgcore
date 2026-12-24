@@ -346,7 +346,7 @@ impl Peer {
             jws_cipher_suite_list: vec!["ES256".to_string()],
             protection_policy_info: Some(protection_policy::local_protection_policy()),
             sec_profiles: None,
-            ipx_provider_sec_info_list: n32c_handler::local_ipx_provider_sec_info(fqdn),
+            ipx_provider_sec_info_list: None,
         };
         let mut http = SbiRequest::post("/n32c-handshake/v1/exchange-params");
         http.http
@@ -375,7 +375,6 @@ impl Peer {
             security.kid,
             fqdn,
         );
-        ctx.local_signing_key = prins::local_signing_key();
         ctx.peer_verifying_keys = security.verifying_keys;
         ctx
     }
@@ -2214,12 +2213,7 @@ async fn a_prins_answer_that_is_not_protected_is_refused() {
         let got = reports.lock().unwrap().clone();
         assert_eq!(got.len(), usize::from(reported), "{kind}: {got:?}");
         if let Some(report) = got.first() {
-            // The signature of the peer covers the tag, and is checked first.
-            let error = match kind {
-                "altered" => "INTEGRITY_CHECK_ON_MODIFICATIONS_FAILED",
-                _ => "INTEGRITY_CHECK_FAILED",
-            };
-            assert_eq!(report["n32fErrorType"], error, "{kind}");
+            assert_eq!(report["n32fErrorType"], "INTEGRITY_CHECK_FAILED", "{kind}");
             assert_eq!(report["n32fContextId"], a_ctx.local_context_id, "{kind}");
             if kind == "plain" {
                 let request = requests.lock().unwrap().last().cloned().unwrap();
@@ -2363,12 +2357,14 @@ async fn a_log_line_has_no_part_of_a_message() {
             v.to_string().as_bytes()
         ))
     };
+    let entry =
+        |header: Value| json!([{ "protected": part(header), "payload": "", "signature": "" }]);
     let mut encryption = as_json(message(&home.target));
     encryption["reformattedData"]["protected"] = part(json!({ "alg": SUPI, "enc": SUPI }));
     let mut signature = as_json(message(&home.target));
-    signature["modificationsBlock"][0]["protected"] = part(json!({ "alg": SUPI }));
+    signature["modificationsBlock"] = entry(json!({ "alg": SUPI }));
     let mut signer = as_json(message(&home.target));
-    signer["modificationsBlock"][0]["protected"] = part(json!({ "alg": "ES256", "kid": SUPI }));
+    signer["modificationsBlock"] = entry(json!({ "alg": "ES256", "kid": SUPI }));
     let mut context = as_json(message(&home.target));
     let meta = json!({ "n32fContextId": SUPI, "messageId": SUPI, "authorizedIpxId": SUPI });
     context["reformattedData"]["aad"] = part(json!({ "metaData": meta }));

@@ -228,9 +228,8 @@ pub fn handle_security_capability_response(
 /// N32-c TLS connection's 64-octet RFC 5705 master exporter (see
 /// [`derive_n32f_key_material`]). Both SEPPs export that secret from the N32-c
 /// TLS connection; it is NEVER carried in this message, so there is no
-/// `keyNonce`. The asymmetric (ES256) public key each SEPP uses to sign its
-/// modificationsBlock entries IS exchanged here so the receiver can verify them
-/// (TS 33.501 §13.2.4.6).
+/// `keyNonce`. The public keys of the roaming intermediaries of each SEPP are, as
+/// they verify the modificationsBlock entries (TS 33.501 §13.2.4.6).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecParamExchReqData {
@@ -262,9 +261,8 @@ pub struct SecParamExchReqData {
     /// Named security profiles the requester supports (opaque identifiers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sec_profiles: Option<Vec<String>>,
-    /// IPX provider security info (raw public keys / certificates) of the RIs
-    /// on the requester's side, incl. this SEPP's own ES256 modifications-
-    /// signing raw public key (TS 29.573 §6.1.5.2.15; TS 33.501 §13.2.4.6).
+    /// Raw public keys and certificates of the RIs on the requester's side (TS
+    /// 29.573 §6.1.5.2.15). This SEPP has none and leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipx_provider_sec_info_list: Option<Vec<IpxProviderSecInfo>>,
 }
@@ -293,8 +291,7 @@ pub struct SecParamExchRspData {
     /// The security profiles selected by the responder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sel_sec_profiles: Option<Vec<String>>,
-    /// IPX provider security info on the responder's side, incl. this SEPP's own
-    /// ES256 modifications-signing raw public key (TS 29.573 §6.1.5.2.15).
+    /// The same on the responder's side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipx_provider_sec_info_list: Option<Vec<IpxProviderSecInfo>>,
 }
@@ -720,7 +717,7 @@ pub fn handle_exchange_params_request(
         selected_jws_cipher_suite: jws.clone(),
         sel_protection_policy_info: Some(select_protection_policy(policy)),
         sel_sec_profiles: req.sec_profiles.clone(),
-        ipx_provider_sec_info_list: local_ipx_provider_sec_info(&local_fqdn),
+        ipx_provider_sec_info_list: None,
     };
     // The selected policy has the entries of both SEPPs.
     let bytes = serde_json::to_vec(&answer).map_or(usize::MAX, |body| body.len());
@@ -883,35 +880,6 @@ fn local_identity() -> Result<(String, ()), String> {
         .clone()
         .ok_or("local sender FQDN not configured")?;
     Ok((sender, ()))
-}
-
-/// PEM-encode this SEPP's ES256 modifications-signing public key for the
-/// exchange-params message, ensuring a local identity exists first.
-fn local_signing_public_key_pem() -> Option<String> {
-    use p256::pkcs8::{EncodePublicKey, LineEnding};
-    // Lazily mint an identity if none was provisioned, so a SEPP always has
-    // an asymmetric signing key for the modificationsBlock.
-    if crate::prins::local_signing_key().is_none() {
-        crate::prins::generate_local_identity();
-    }
-    let sk = crate::prins::local_signing_key()?;
-    let vk = sk.verifying_key();
-    vk.to_public_key_pem(LineEnding::LF).ok()
-}
-
-/// Build this SEPP's `IpxProviderSecInfo` advertising its ES256 modifications-
-/// signing raw public key (RFC 7468 SubjectPublicKeyInfo PEM) under `fqdn`. In
-/// this deployment the SEPP is the sole reformatting entity (RI) on its side, so
-/// it advertises its own signing key so the peer can verify the modificationsBlock
-/// entries it originates (TS 29.573 §6.1.5.2.15, TS 33.501 §13.2.4.6).
-pub fn local_ipx_provider_sec_info(fqdn: &str) -> Option<Vec<IpxProviderSecInfo>> {
-    local_signing_public_key_pem().map(|pem| {
-        vec![IpxProviderSecInfo {
-            ipx_provider_id: fqdn.to_string(),
-            raw_public_key_list: Some(vec![pem]),
-            certificate_list: None,
-        }]
-    })
 }
 
 /// The ES256 keys in the `ipxProviderSecInfoList` of `peer`, by `ipxProviderId`:
@@ -1378,9 +1346,8 @@ mod tests {
         let rsp = handle_exchange_params_request(&mut node_b, &req, secret).unwrap();
         assert_eq!(rsp.selected_jwe_cipher_suite, "A256GCM");
         assert_eq!(rsp.selected_jws_cipher_suite, "ES256");
-        // The responder advertises its own signing pubkey back via ipxProviderSecInfoList.
-        let rsp_ipx = rsp.ipx_provider_sec_info_list.as_ref().unwrap();
-        assert!(rsp_ipx.iter().any(|i| i.raw_public_key_list.is_some()));
+        // The responder has no intermediary to list.
+        assert!(rsp.ipx_provider_sec_info_list.is_none());
 
         // A (initiator) handles the response
         let mut node_a = SeppNode::new(11, "sepp.local.example.com");
@@ -1665,8 +1632,6 @@ mod tests {
         };
         let rsp = handle_exchange_params_request(&mut node_b, &req, None).unwrap();
         assert_eq!(rsp.selected_jws_cipher_suite, "ES256");
-        // And the responder advertises ITS signing key via ipxProviderSecInfoList.
-        assert!(rsp.ipx_provider_sec_info_list.is_some());
     }
 
     #[test]

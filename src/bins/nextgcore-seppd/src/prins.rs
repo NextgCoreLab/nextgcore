@@ -7,9 +7,9 @@
 //!   payload with `encBlockIndex` references) travels as the JWE AAD
 //! - `DataToIntegrityProtectAndCipherBlock` (`dataToEncrypt` array) is the
 //!   JWE plaintext (alg="dir", enc="A256GCM")
-//! - `modificationsBlock` is a chain of flattened JWS objects; the first
-//!   entry is created by the sending SEPP over the JWE tag, each IPX
-//!   modification appends a JWS whose payload references the previous tag
+//! - `modificationsBlock` is there only if an intermediary changed something
+//!   (TS 29.573 Table 6.2.5.2.2-1): one flattened JWS for each, whose payload has
+//!   the JWE tag. This SEPP sends none, and checks those that it gets
 //! - decode/verify failures map onto `N32fErrorType` for the
 //!   `/n32c-handshake/v1/n32f-error` report (TS 29.573 sec 6.1.5.4)
 //!
@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -26,21 +26,12 @@ use nextgcore_sbi::message::SbiPart;
 use nextgcore_sbi::multipart;
 use nextgcore_sbi::server::DEFAULT_MAX_REQUEST_BODY_SIZE;
 use nextgcore_sbi::types::SbiServiceType;
-use p256::ecdsa::{SigningKey, VerifyingKey};
+use p256::ecdsa::VerifyingKey;
 
 use crate::context::{normalized_sepp_fqdn, PlmnId};
 use crate::jose::{self, b64url_decode, b64url_encode, FlatJwe, FlatJws, JoseError, JweEnc};
 use crate::n32c_handler::{N32fDirection, N32fKeyMaterial, N32fRole};
 use crate::request_uri;
-
-// ============================================================================
-// Asymmetric (ES256) identity key store (TS 33.501 §13.2.4.6)
-//
-// The SEPP has a single asymmetric identity used to sign the first
-// modificationsBlock entry of every message it originates. The public keys that
-// verify received entries belong to the N32-f context they came with
-// (`N32fSecurityInfo::verifying_keys`).
-// ============================================================================
 
 /// ES256 public keys by the identity that signs with them, which is the JWS `kid`.
 /// An intermediary can have several, for example while it changes its key.
@@ -60,47 +51,6 @@ pub(crate) fn add_key(keys: &mut VerifyingKeys, identity: &str, key: VerifyingKe
         of_node.push(key);
     }
     room
-}
-
-struct Es256KeyStore {
-    /// This SEPP's own ES256 signing key (its asymmetric identity)
-    local_signing_key: Option<Arc<SigningKey>>,
-}
-
-fn es256_store() -> &'static RwLock<Es256KeyStore> {
-    static STORE: OnceLock<RwLock<Es256KeyStore>> = OnceLock::new();
-    STORE.get_or_init(|| {
-        RwLock::new(Es256KeyStore {
-            local_signing_key: None,
-        })
-    })
-}
-
-/// Install this SEPP's own ES256 signing key (its asymmetric identity for
-/// signing modificationsBlock entries). Loaded from PEM at startup.
-pub fn set_local_signing_key(key: SigningKey) {
-    if let Ok(mut store) = es256_store().write() {
-        store.local_signing_key = Some(Arc::new(key));
-    }
-}
-
-/// Get this SEPP's own ES256 signing key, if configured.
-pub fn local_signing_key() -> Option<Arc<SigningKey>> {
-    es256_store()
-        .read()
-        .ok()
-        .and_then(|s| s.local_signing_key.clone())
-}
-
-/// Generate a fresh ES256 identity keypair, install the private half as this
-/// SEPP's local signing key, and return the public key (for tests / when no
-/// PEM key is provisioned). Self-signed asymmetric identity.
-pub fn generate_local_identity() -> VerifyingKey {
-    use p256::elliptic_curve::rand_core::OsRng;
-    let sk = SigningKey::random(&mut OsRng);
-    let vk = *sk.verifying_key();
-    set_local_signing_key(sk);
-    vk
 }
 
 // ============================================================================
@@ -236,10 +186,9 @@ pub struct ModificationPolicy {
 ///
 /// The symmetric `session_key` is used **only** for the JWE
 /// (confidentiality + integrity of the protected payload). The
-/// modificationsBlock JWS chain is signed/verified with *asymmetric* keys
-/// (TS 33.501 §13.2.4.6): each SEPP/IPX signs its own entry with its
-/// private key, and every entry is verified against the registered public
-/// key for the entity that created it.
+/// modificationsBlock entries are verified with *asymmetric* keys (TS 33.501
+/// §13.2.4.6): each intermediary signs its own with its private key, and it is
+/// verified with the public key that the peer listed for it.
 #[derive(Clone)]
 pub struct PrinsContext {
     /// N32-f context ID allocated by the local SEPP (peer puts this into
@@ -259,12 +208,8 @@ pub struct PrinsContext {
     pub kid: String,
     /// The SEQ counters and replay windows that belong to `key_material`.
     pub seq: Arc<SeqState>,
-    /// This SEPP's FQDN (JWS identity of locally created modification entries)
+    /// This SEPP's FQDN
     pub local_fqdn: String,
-    /// This SEPP's asymmetric (ES256) signing key, used to sign the first
-    /// modificationsBlock entry. `None` => this SEPP cannot originate
-    /// PRINS-protected messages with a signed modifications chain.
-    pub local_signing_key: Option<Arc<SigningKey>>,
     /// The ES256 public keys that the peer listed for this context, keyed by
     /// identity FQDN (== the JWS `kid` / modificationsBlock identity).
     /// A modificationsBlock entry is rejected unless the signer's public
@@ -291,7 +236,6 @@ impl std::fmt::Debug for PrinsContext {
             .field("peer_context_id", &self.peer_context_id)
             .field("kid", &self.kid)
             .field("local_fqdn", &self.local_fqdn)
-            .field("has_local_signing_key", &self.local_signing_key.is_some())
             .field(
                 "registered_verifying_keys",
                 &self.peer_verifying_keys.keys().collect::<Vec<_>>(),
@@ -318,7 +262,6 @@ impl PrinsContext {
             kid: kid.into(),
             seq: Arc::default(),
             local_fqdn: local_fqdn.into(),
-            local_signing_key: None,
             peer_verifying_keys: HashMap::new(),
             modification_policy: ModificationPolicy::default(),
             jwe_enc: JweEnc::A256Gcm,
@@ -356,13 +299,6 @@ impl PrinsContext {
             .lock()
             .map_err(|_| "N32-f replay window poisoned".to_string())?;
         w.check_and_commit(seq)
-    }
-
-    /// Install this SEPP's asymmetric (ES256) signing key for originating
-    /// PRINS-protected messages.
-    pub fn with_signing_key(mut self, key: Arc<SigningKey>) -> Self {
-        self.local_signing_key = Some(key);
-        self
     }
 
     /// Register a peer/IPX ES256 public key under its identity FQDN. The
@@ -559,7 +495,7 @@ pub struct N32fReformattedMessage {
     /// FlatJweJson: AAD = DataToIntegrityProtectBlock,
     /// plaintext = DataToIntegrityProtectAndCipherBlock
     pub reformatted_data: FlatJwe,
-    /// FlatJwsJson chain (first entry by the sending SEPP)
+    /// One FlatJwsJson for each intermediary that changed something; else absent
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modifications_block: Vec<FlatJws>,
 }
@@ -1162,25 +1098,9 @@ fn seal(
         Some(&ctx.kid),
     )?;
 
-    // First modificationsBlock entry: signed by the sending SEPP over the
-    // JWE tag (binds the chain to this exact protected message). Per
-    // TS 33.501 §13.2.4.6 this uses the SEPP's *asymmetric* (ES256) key,
-    // keyed (kid) by its identity FQDN so the receiver can locate the
-    // public key. The symmetric session key is NOT used here.
-    let signing_key = ctx.local_signing_key.as_ref().ok_or_else(|| {
-        JoseError::Crypto("no local ES256 signing key for modificationsBlock".into())
-    })?;
-    let mods_payload = ModificationsBlockPayload {
-        identity: ctx.local_fqdn.clone(),
-        operations: Vec::new(),
-        tag: jwe.tag.clone(),
-    };
-    let mods_bytes =
-        serde_json::to_vec(&mods_payload).map_err(|e| JoseError::Format(e.to_string()))?;
-    let jws = jose::jws_sign_es256(signing_key, &mods_bytes, Some(&ctx.local_fqdn))?;
     Ok(N32fReformattedMessage {
         reformatted_data: jwe,
-        modifications_block: vec![jws],
+        modifications_block: Vec::new(),
     })
 }
 
@@ -1279,14 +1199,8 @@ fn unprotect_common(
         ));
     }
 
-    // --- Verify the JWS modification chain ---
-    if msg.modifications_block.is_empty() {
-        return Err(N32fUnprotectError::new(
-            N32fErrorType::IntegrityCheckOnModificationsFailed,
-            Some(message_id),
-            "empty modificationsBlock",
-        ));
-    }
+    // --- Verify the entries of the intermediaries, if there are any (TS 33.501
+    // §13.2.4.7). What the peer SEPP itself sent is protected by the JWE.
     let mut operations: Vec<serde_json::Value> = Vec::new();
     // sepp-08: every entry's `tag` must equal the JWE Authentication Tag
     // (TS 33.501 §13.2.4.5.1); entries are not chained to the prior signature.
@@ -2031,6 +1945,7 @@ pub fn generate_n32f_context_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p256::ecdsa::SigningKey;
 
     const SENDER_FQDN: &str = "sepp.home.example.com";
     const RECEIVER_FQDN: &str = "sepp.visited.example.com";
@@ -2050,10 +1965,8 @@ mod tests {
 
     /// Build a sender/receiver PrinsContext pair sharing the N32-f key
     /// hierarchy with MIRRORED roles (sender = initiator/parallel, receiver =
-    /// responder/reverse), with the sender's ES256 signing key installed and
-    /// its public key registered (under the sender FQDN) on the receiver.
+    /// responder/reverse).
     fn ctx_pair() -> (PrinsContext, PrinsContext) {
-        let (sender_sk, sender_vk) = es256_keypair();
         let km = shared_material();
         let kid = format!("kid-{}", generate_n32f_context_id());
         let sender = PrinsContext::new(
@@ -2063,9 +1976,8 @@ mod tests {
             N32fRole::Initiator,
             kid.clone(),
             SENDER_FQDN,
-        )
-        .with_signing_key(sender_sk);
-        let mut receiver = PrinsContext::new(
+        );
+        let receiver = PrinsContext::new(
             "ctx-peer-2222",
             "ctx-local-1111",
             km,
@@ -2073,16 +1985,39 @@ mod tests {
             kid,
             RECEIVER_FQDN,
         );
-        receiver.register_verifying_key(SENDER_FQDN, sender_vk);
         (sender, receiver)
     }
 
-    /// [`ctx_pair`] where the receiver can sign answers too.
-    fn two_way() -> (PrinsContext, PrinsContext) {
-        let (mut sender, receiver) = ctx_pair();
-        let (key, public) = es256_keypair();
-        sender.register_verifying_key(RECEIVER_FQDN, public);
-        (sender, receiver.with_signing_key(key))
+    /// Append what an intermediary adds to a message: its `operations`, signed with
+    /// `key` under the name `kid`, as `identity`.
+    fn modify(
+        msg: &mut N32fReformattedMessage,
+        key: &SigningKey,
+        [kid, identity]: [&str; 2],
+        operations: Vec<serde_json::Value>,
+    ) {
+        let payload = ModificationsBlockPayload {
+            identity: identity.to_string(),
+            operations,
+            tag: msg.reformatted_data.tag.clone(),
+        };
+        let payload = serde_json::to_vec(&payload).unwrap();
+        let entry = jose::jws_sign_es256(key, &payload, Some(kid)).unwrap();
+        msg.modifications_block.push(entry);
+    }
+
+    /// A message without `modificationsBlock` is taken, and this SEPP sends it
+    /// without, in both directions (TS 29.573 Table 6.2.5.2.2-1).
+    #[test]
+    fn a_message_without_a_modifications_block_is_taken() {
+        let (sender, receiver) = ctx_pair();
+        let sent = protect_message(&sender, "POST", "/x", &[], Some(&sample_body())).unwrap();
+        let json = serde_json::to_value(&sent).unwrap();
+        assert!(json.get("modificationsBlock").is_none(), "{json}");
+        let got = unprotect_message(&receiver, &sent).unwrap();
+        let answer = protect_response_message(&receiver, &got.message_id, 204, &[], None).unwrap();
+        assert!(answer.modifications_block.is_empty());
+        unprotect_response_message(&sender, &answer, &got.message_id).unwrap();
     }
 
     /// At the limit the counter stops, whoever asks: no value comes twice.
@@ -2133,7 +2068,7 @@ mod tests {
     /// however their header is written (TS 33.501 §5.9.3.3).
     #[test]
     fn credentials_are_encrypted_in_requests_and_answers() {
-        let (sender, receiver) = two_way();
+        let (sender, receiver) = ctx_pair();
         let headers: Vec<(String, String)> = [
             ("authorization", "Bearer secret-1"),
             ("3gpp-Sbi-Client-Credentials", "secret-2"),
@@ -2164,7 +2099,7 @@ mod tests {
     /// as keys. The target NF gets the request as it was.
     #[test]
     fn a_request_has_only_names_in_the_clear() {
-        let (sender, receiver) = two_way();
+        let (sender, receiver) = ctx_pair();
         let headers: Vec<(String, String)> = [
             ("content-type", "application/json"),
             ("3gpp-Sbi-Correlation-Info", "imsi-001010000000001"),
@@ -2222,7 +2157,7 @@ mod tests {
     /// NF gets it byte for byte.
     #[test]
     fn the_location_of_an_answer_is_encrypted() {
-        let (sender, receiver) = two_way();
+        let (sender, receiver) = ctx_pair();
         for (status, name, location) in [
             (
                 201,
@@ -2256,7 +2191,7 @@ mod tests {
     /// An error about the URI of a request does not have a part of it.
     #[test]
     fn a_request_uri_that_cannot_be_put_together_is_refused() {
-        let (sender, receiver) = two_way();
+        let (sender, receiver) = ctx_pair();
         let refused = protect_message(&sender, "GET", r#"/x?a={"encBlockIndex":0}"#, &[], None);
         assert!(
             matches!(refused, Err(JoseError::UnsupportedUri(_))),
@@ -2278,7 +2213,7 @@ mod tests {
     /// the consumer NF gets the body as it was.
     #[test]
     fn the_body_of_an_answer_is_encrypted() {
-        let (sender, receiver) = two_way();
+        let (sender, receiver) = ctx_pair();
         let json = r#"{"5gAuthData":{"hxresStar":"secret-2","rand":"secret-1"},"kseaf":"secret-3","list":[{"key":"secret-4"}],"supi":"imsi-secret-5"}"#;
         let parts = [part("n2", "a/b", b"secret-6")];
         let multipart = multipart::encode(
@@ -2356,7 +2291,7 @@ mod tests {
             assert_eq!(is_subscriber_id(key), wanted, "{key}");
         }
 
-        let (sender, receiver) = two_way();
+        let (sender, receiver) = ctx_pair();
         let headers = typed("application/json");
         for (body, paths) in [
             // UeIdentifiers of Nudm_SDM, keyed by GPSI.
@@ -2412,7 +2347,7 @@ mod tests {
     /// POLICY_MISMATCH, and the error does not have the value.
     #[test]
     fn a_message_with_a_clear_credential_or_answer_is_refused() {
-        let (sender, receiver) = two_way();
+        let (sender, receiver) = ctx_pair();
         let index = || serde_json::json!({ "encBlockIndex": 0 });
         let refused = |direction, content_type: &str, header: Option<&str>, payload| {
             let (from, to) = match direction {
@@ -2487,7 +2422,7 @@ mod tests {
     /// PRINS mode. An empty body is none.
     #[test]
     fn a_json_body_that_is_not_json_is_not_sent() {
-        let (sender, receiver) = two_way();
+        let (sender, receiver) = ctx_pair();
         let headers = typed("application/json");
         let refused = protect_message(&sender, "POST", "/x", &headers, Some(b"{"));
         assert!(
@@ -2545,7 +2480,7 @@ mod tests {
     /// empty values cross too, in a request and in an answer.
     #[test]
     fn an_empty_object_crosses() {
-        let (sender, receiver) = two_way();
+        let (sender, receiver) = ctx_pair();
         for body in [
             "{}",
             "[]",
@@ -2569,32 +2504,7 @@ mod tests {
     /// and the sending SEPP recovers the original status/headers/body.
     #[test]
     fn protect_unprotect_response_roundtrip() {
-        // Full bidirectional pair: the responder SEPP signs the response, the
-        // initiator SEPP verifies it (reverse of the request direction).
-        let (sender_sk, sender_vk) = es256_keypair();
-        let (recv_sk, recv_vk) = es256_keypair();
-        let km = shared_material();
-        let kid = format!("kid-{}", generate_n32f_context_id());
-        let mut sender = PrinsContext::new(
-            "ctx-local-1111",
-            "ctx-peer-2222",
-            km.clone(),
-            N32fRole::Initiator,
-            kid.clone(),
-            SENDER_FQDN,
-        )
-        .with_signing_key(sender_sk);
-        sender.register_verifying_key(RECEIVER_FQDN, recv_vk);
-        let mut receiver = PrinsContext::new(
-            "ctx-peer-2222",
-            "ctx-local-1111",
-            km,
-            N32fRole::Responder,
-            kid,
-            RECEIVER_FQDN,
-        )
-        .with_signing_key(recv_sk);
-        receiver.register_verifying_key(SENDER_FQDN, sender_vk);
+        let (sender, receiver) = ctx_pair();
 
         // The receiving SEPP protects the target NF's HTTP response.
         let headers = vec![("content-type".to_string(), "application/json".to_string())];
@@ -2673,7 +2583,7 @@ mod tests {
 
     #[test]
     fn tampered_modifications_chain_detected() {
-        let (sender, receiver) = ctx_pair();
+        let (sender, mut receiver) = ctx_pair();
         let mut msg = protect_message(
             &sender,
             "POST",
@@ -2683,16 +2593,16 @@ mod tests {
         )
         .unwrap();
 
-        // Forge the modification entry payload without a valid signature
-        msg.modifications_block[0].payload = b64url_encode(
-            serde_json::to_vec(&ModificationsBlockPayload {
-                identity: "evil-ipx".to_string(),
-                operations: vec![serde_json::json!({"op":"replace","path":"/nssai/sst","value":9})],
-                tag: msg.reformatted_data.tag.clone(),
-            })
-            .unwrap()
-            .as_slice(),
-        );
+        // An entry whose payload is not what the intermediary signed
+        let (ipx_sk, ipx_vk) = es256_keypair();
+        let ipx_id = "ipx1.example.com";
+        receiver.register_verifying_key(ipx_id, ipx_vk);
+        let patch =
+            |value| vec![serde_json::json!({"op":"replace","path":"/nssai/sst","value":value})];
+        modify(&mut msg, &ipx_sk, [ipx_id; 2], patch(1));
+        modify(&mut msg, &ipx_sk, [ipx_id; 2], patch(9));
+        let other = msg.modifications_block.pop().unwrap();
+        msg.modifications_block[0].payload = other.payload;
 
         let err = unprotect_message(&receiver, &msg).unwrap_err();
         assert_eq!(
@@ -2704,13 +2614,13 @@ mod tests {
 
     /// CORE C7 PROPERTY: a modificationsBlock entry forged with the *shared
     /// symmetric session key* (HS256) — which both peers know — must be
-    /// rejected. Only the SEPP's asymmetric (ES256) key may sign its entry.
+    /// rejected. Only an asymmetric (ES256) key signs an entry.
     #[test]
-    fn symmetric_key_forged_first_entry_rejected() {
+    fn symmetric_key_forged_entry_rejected() {
         let (sender, receiver) = ctx_pair();
 
-        // Build a legitimately-encrypted message, then REPLACE the first
-        // (asymmetric) entry with one forged using the shared session key.
+        // A legitimately-encrypted message, with an entry forged using the shared
+        // session key.
         let mut msg = protect_message(
             &sender,
             "POST",
@@ -2735,7 +2645,7 @@ mod tests {
             Some(SENDER_FQDN),
         )
         .unwrap();
-        msg.modifications_block[0] = forged;
+        msg.modifications_block.push(forged);
 
         let err = unprotect_message(&receiver, &msg).unwrap_err();
         // The HS256 alg is refused outright for the modificationsBlock.
@@ -2761,20 +2671,12 @@ mod tests {
             Some(&sample_body()),
         )
         .unwrap();
-        // sepp-08: a chained entry binds to the JWE tag, not the prior signature.
-        let jwe_tag = msg.reformatted_data.tag.clone();
-        let payload = ModificationsBlockPayload {
-            identity: "rogue-ipx.example.com".to_string(),
-            operations: Vec::new(),
-            tag: jwe_tag,
-        };
-        let jws = jose::jws_sign_es256(
+        modify(
+            &mut msg,
             &rogue_sk,
-            &serde_json::to_vec(&payload).unwrap(),
-            Some("rogue-ipx.example.com"),
-        )
-        .unwrap();
-        msg.modifications_block.push(jws);
+            ["rogue-ipx.example.com", "rogue-ipx.example.com"],
+            Vec::new(),
+        );
 
         let err = unprotect_message(&receiver, &msg).unwrap_err();
         assert_eq!(
@@ -2801,21 +2703,13 @@ mod tests {
             Some(&sample_body()),
         )
         .unwrap();
-        // sepp-08: a chained entry binds to the JWE tag, not the prior signature.
-        let jwe_tag = msg.reformatted_data.tag.clone();
         // ...but the payload claims a DIFFERENT identity than the kid.
-        let payload = ModificationsBlockPayload {
-            identity: "someone-else.example.com".to_string(),
-            operations: Vec::new(),
-            tag: jwe_tag,
-        };
-        let jws = jose::jws_sign_es256(
+        modify(
+            &mut msg,
             &ipx_sk,
-            &serde_json::to_vec(&payload).unwrap(),
-            Some("ipx-real.example.com"),
-        )
-        .unwrap();
-        msg.modifications_block.push(jws);
+            ["ipx-real.example.com", "someone-else.example.com"],
+            Vec::new(),
+        );
 
         let err = unprotect_message(&receiver, &msg).unwrap_err();
         assert_eq!(
@@ -2845,22 +2739,13 @@ mod tests {
         )
         .unwrap();
 
-        // The IPX appends a chained entry signed with ITS OWN asymmetric key
-        // (kid = its identity FQDN), referencing the previous entry's sig.
-        // sepp-08: a chained entry binds to the JWE tag, not the prior signature.
-        let jwe_tag = msg.reformatted_data.tag.clone();
-        let patch_payload = ModificationsBlockPayload {
-            identity: ipx_id.to_string(),
-            operations: vec![serde_json::json!({"op":"replace","path":"/nssai/sst","value":7})],
-            tag: jwe_tag,
-        };
-        let jws = jose::jws_sign_es256(
+        // The IPX appends an entry signed with ITS OWN asymmetric key.
+        modify(
+            &mut msg,
             &ipx_sk,
-            &serde_json::to_vec(&patch_payload).unwrap(),
-            Some(ipx_id),
-        )
-        .unwrap();
-        msg.modifications_block.push(jws);
+            [ipx_id, ipx_id],
+            vec![serde_json::json!({"op":"replace","path":"/nssai/sst","value":7})],
+        );
 
         let rec = unprotect_message(&receiver, &msg).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&rec.body.unwrap()).unwrap();
@@ -2903,20 +2788,12 @@ mod tests {
             Some(&sample_body()),
         )
         .unwrap();
-        // sepp-08: a chained entry binds to the JWE tag, not the prior signature.
-        let jwe_tag = msg.reformatted_data.tag.clone();
-        let patch_payload = ModificationsBlockPayload {
-            identity: ipx_id.to_string(),
-            operations: vec![serde_json::json!({"op":"replace","path":"/nssai/sst","value":7})],
-            tag: jwe_tag,
-        };
-        let jws = jose::jws_sign_es256(
+        modify(
+            &mut msg,
             &ipx_sk,
-            &serde_json::to_vec(&patch_payload).unwrap(),
-            Some(ipx_id),
-        )
-        .unwrap();
-        msg.modifications_block.push(jws);
+            [ipx_id, ipx_id],
+            vec![serde_json::json!({"op":"replace","path":"/nssai/sst","value":7})],
+        );
 
         let err = unprotect_message(&receiver, &msg).unwrap_err();
         assert_eq!(err.error_type, N32fErrorType::PolicyMismatch);
@@ -2939,9 +2816,6 @@ mod tests {
         )
         .unwrap();
         let err = unprotect_message(&receiver, &msg).unwrap_err();
-        // The modificationsBlock JWS now uses the *asymmetric* key, so the
-        // chain check passes; the wrong symmetric session key is caught at
-        // the JWE AEAD step instead.
         assert_eq!(err.error_type, N32fErrorType::IntegrityCheckFailed);
     }
 
@@ -3661,18 +3535,9 @@ mod tests {
             Some(&sender.kid),
         )
         .unwrap();
-        let signing_key = sender.local_signing_key.clone().unwrap();
-        let mods_payload = ModificationsBlockPayload {
-            identity: sender.local_fqdn.clone(),
-            operations: vec![],
-            tag: jwe.tag.clone(),
-        };
-        let mods_bytes = serde_json::to_vec(&mods_payload).unwrap();
-        let jws =
-            jose::jws_sign_es256(&signing_key, &mods_bytes, Some(&sender.local_fqdn)).unwrap();
         let msg = N32fReformattedMessage {
             reformatted_data: jwe,
-            modifications_block: vec![jws],
+            modifications_block: Vec::new(),
         };
 
         let err = unprotect_message(&receiver, &msg).unwrap_err();
@@ -3830,21 +3695,9 @@ mod tests {
             Some(&sender.kid),
         )
         .unwrap();
-        let signing_key = sender.local_signing_key.clone().unwrap();
-        let mods_payload = ModificationsBlockPayload {
-            identity: sender.local_fqdn.clone(),
-            operations: vec![],
-            tag: jwe.tag.clone(),
-        };
-        let jws = jose::jws_sign_es256(
-            &signing_key,
-            &serde_json::to_vec(&mods_payload).unwrap(),
-            Some(&sender.local_fqdn),
-        )
-        .unwrap();
         let msg = N32fReformattedMessage {
             reformatted_data: jwe,
-            modifications_block: vec![jws],
+            modifications_block: Vec::new(),
         };
         let rec = unprotect_message(&receiver, &msg).unwrap();
         assert_eq!(

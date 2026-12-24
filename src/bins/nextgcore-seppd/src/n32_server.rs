@@ -2310,10 +2310,6 @@ pub async fn initiate_n32c_handshake(
                 let context = ctx.read().map_err(|_| "context poisoned".to_string())?;
                 context.sender.clone().ok_or("sender not configured")?
             };
-            // Advertise our ES256 modifications-signing raw public key inside
-            // ipxProviderSecInfoList so the peer can verify our modificationsBlock
-            // entries (TS 29.573 §6.1.5.2.15, TS 33.501 §13.2.4.6).
-            let local_ipx = n32c_handler::local_ipx_provider_sec_info(&local_sender);
             let params_req = SecParamExchReqData {
                 sender: Some(local_sender),
                 n32f_context_id: prins::generate_n32f_context_id(),
@@ -2329,7 +2325,7 @@ pub async fn initiate_n32c_handshake(
                 // the dataTypeEncPolicy (TS 29.573 §6.1.5.2.4).
                 protection_policy_info: Some(crate::protection_policy::local_protection_policy()),
                 sec_profiles: None,
-                ipx_provider_sec_info_list: local_ipx,
+                ipx_provider_sec_info_list: None,
             };
             let params_body = serde_json::to_string(&params_req).map_err(|e| e.to_string())?;
             // The keys come from the TLS connection that carries this exchange
@@ -3556,7 +3552,6 @@ mod tests {
             let seq = std::sync::Arc::new(prins::SeqState::starting_at(used));
             node.n32f_security.as_mut().unwrap().seq = seq;
             assert!(sepp_self().read().unwrap().node_update(&node));
-            prins::generate_local_identity();
             let sent = forward_via_n32f(node_id, "GET", "/x", &[], None, None).await;
             assert!(matches!(sent, Err(ForwardError::NotSent(_))), "{sent:?}");
             assert_eq!(find().renewal_due, used >= 1 << 31, "{peer}");

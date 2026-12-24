@@ -363,8 +363,6 @@ async fn a_body_crosses_byte_for_byte() {
 
 /// A context in PRINS mode with the peer SEPP.
 fn use_prins() {
-    let key = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
-    nextgcore_seppd::prins::set_local_signing_key(key);
     let ctx = sepp_self();
     let c = ctx.read().unwrap();
     let mut node = c.node_find_by_receiver(PEER).unwrap();

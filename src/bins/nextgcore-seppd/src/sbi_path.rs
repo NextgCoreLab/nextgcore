@@ -339,11 +339,7 @@ fn prins_context_of(
     // received messages against the peer's PLMN-IDs bound to this N32-f context.
     prins_ctx.local_plmn_ids = local_plmns;
     prins_ctx.peer_plmn_ids = peer_plmns;
-    // Install our asymmetric signing identity (for the first modificationsBlock
-    // entry) and the keys that came with this context (TS 33.501 §13.2.4.7).
-    if let Some(key) = crate::prins::local_signing_key() {
-        prins_ctx.local_signing_key = Some(key);
-    }
+    // The keys that came with this context (TS 33.501 §13.2.4.7).
     prins_ctx.peer_verifying_keys = security.verifying_keys;
     Some(prins_ctx)
 }

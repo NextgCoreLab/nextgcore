@@ -235,8 +235,8 @@ async fn two_sepp_n32_handshake_and_forwarding() {
         assert!(!security.local_context_id.is_empty());
         assert!(!security.peer_context_id.is_empty());
         assert_eq!(security.jwe_cipher_suite, "A256GCM");
-        // modificationsBlock is signed with the asymmetric ES256 key
-        // (TS 33.501 §13.2.4.6), not the symmetric session key.
+        // For the modificationsBlock entries of intermediaries (TS 33.501
+        // §13.2.4.6), not the symmetric session key.
         assert_eq!(security.jws_cipher_suite, "ES256");
         // Peer learned our serving PLMN list (sent in the handshake)
         // and we learned the peer's (configured as 999:70 on the child)
