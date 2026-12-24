@@ -1752,7 +1752,7 @@ impl MbSmfContext {
     pub fn status_subs_matching(
         &self,
         event_type: &str,
-        session: &Option<serde_json::Value>,
+        session: &crate::types::MbsSessionId,
     ) -> Vec<SubEntry> {
         self.status_subs
             .lock()
@@ -1805,7 +1805,7 @@ impl MbSmfContext {
     pub fn ctx_subs_matching(
         &self,
         event_type: &str,
-        session: &Option<serde_json::Value>,
+        session: &crate::types::MbsSessionId,
     ) -> Vec<SubEntry> {
         self.context_status_subs
             .lock()

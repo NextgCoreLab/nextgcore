@@ -36,6 +36,9 @@ mod types;
 // is bin-only; request construction stays independent of `crate::types`.
 #[cfg(test)]
 mod strict_peer_test;
+// The notifications of an MBS session, read at the consumer's own server.
+#[cfg(test)]
+mod session_events_test;
 
 pub use context::*;
 
@@ -1608,17 +1611,13 @@ async fn handle_mbs_session_release(session_id: &str, request: &SbiRequest) -> S
             if !amf_contexts.is_empty() {
                 let _ = spawn_detached(release_amf_contexts(amf_contexts)).await;
             }
+            let identity = session_identity(&session);
             // For Broadcast sessions: emit BROADCAST_DELIVERY_STATUS/TERMINATED to Status subs.
             if matches!(session.session_type, MbsSessionType::Broadcast) {
-                emit_status_notify(session_id);
+                emit_status_notify(&identity);
             }
-            // Emit SESSION_RELEASE to ContextStatus subs keyed by this session's MbsSessionId.
-            let session_key = serde_json::to_value(types::MbsSessionId {
-                tmgi: Some(spec_tmgi_from(&session.tmgi)),
-                ssm: None,
-            })
-            .unwrap_or_default();
-            emit_ctx_status_notify("SESSION_RELEASE", Some(session_key));
+            // Emit SESSION_RELEASE to the ContextStatus subscribers of this session.
+            emit_ctx_status_notify("SESSION_RELEASE", &identity);
             SbiResponse::with_status(204)
         }
         None => send_not_found(
@@ -2929,6 +2928,9 @@ async fn handle_status_subscribe(request: &SbiRequest) -> SbiResponse {
                 Some("MANDATORY_IE_MISSING"),
             );
         }
+        if let Some(refused) = refuse_unnamed_session(sub.mbs_session_id.as_ref()) {
+            return refused;
+        }
         let document = serde_json::to_value(sub).unwrap_or_default();
         subscription::SubEntry {
             notify_uri: sub.notify_uri.clone(),
@@ -2938,7 +2940,7 @@ async fn handle_status_subscribe(request: &SbiRequest) -> SbiResponse {
                 .iter()
                 .map(|e| e.event_type.clone())
                 .collect(),
-            mbs_session_id: document.get("mbsSessionId").cloned(),
+            mbs_session_id: sub.mbs_session_id.clone(),
             document,
             owner,
         }
@@ -3064,8 +3066,10 @@ async fn handle_ctx_status_subscribe(request: &SbiRequest) -> SbiResponse {
                 Some("MANDATORY_IE_MISSING"),
             );
         }
+        if let Some(refused) = refuse_unnamed_session(Some(&sub.mbs_session_id)) {
+            return refused;
+        }
         let document = serde_json::to_value(sub).unwrap_or_default();
-        let session_id_val = serde_json::to_value(&sub.mbs_session_id).unwrap_or_default();
         subscription::SubEntry {
             notify_uri: sub.notify_uri.clone(),
             notify_correlation_id: sub.notify_correlation_id.clone(),
@@ -3074,7 +3078,7 @@ async fn handle_ctx_status_subscribe(request: &SbiRequest) -> SbiResponse {
                 .iter()
                 .map(|e| e.event_type.clone())
                 .collect(),
-            mbs_session_id: Some(session_id_val),
+            mbs_session_id: Some(sub.mbs_session_id.clone()),
             document,
             owner,
         }
@@ -3178,16 +3182,35 @@ async fn handle_ctx_status_unsubscribe(sub_id: &str, request: &SbiRequest) -> Sb
     }
 }
 
+/// Every identifier `session` has: its TMGI, and the SSM the consumer named it by.
+fn session_identity(session: &MbsSession) -> types::MbsSessionId {
+    types::MbsSessionId {
+        tmgi: Some(spec_tmgi_from(&session.tmgi)),
+        ssm: session.ssm.clone(),
+    }
+}
+
+/// 400 for a subscription that names no MBS session: it "shall be present"
+/// outside a session create (TS 29.571 Table 5.9.4.7-1).
+fn refuse_unnamed_session(session: Option<&types::MbsSessionId>) -> Option<SbiResponse> {
+    match session {
+        Some(id) if id.tmgi.is_some() || id.ssm.is_some() => None,
+        _ => Some(send_bad_request(
+            "subscription.mbsSessionId with a tmgi or an ssm is required",
+            Some("MANDATORY_IE_MISSING"),
+        )),
+    }
+}
+
 /// Fan out a Status notification for a broadcast session delivery termination.
-/// Fires BROADCAST_DELIVERY_STATUS / TERMINATED to all matching Status subscribers.
+/// Fires BROADCAST_DELIVERY_STATUS / TERMINATED to the Status subscribers of `session`.
 /// Called only when a Broadcast session is released. [mbsmfd-05]
-fn emit_status_notify(session_id: &str) {
-    let _ = session_id; // session_id is available for future session-keyed filtering
+fn emit_status_notify(session: &types::MbsSessionId) {
     let ctx = mbsmf_self();
     let subs = ctx
         .read()
         .ok()
-        .map(|c| c.status_subs_matching("BROADCAST_DELIVERY_STATUS", &None))
+        .map(|c| c.status_subs_matching("BROADCAST_DELIVERY_STATUS", session))
         .unwrap_or_default();
     let ts = crate::context::unix_to_rfc3339(crate::context::now_unix());
     for sub in subs {
@@ -3209,13 +3232,13 @@ fn emit_status_notify(session_id: &str) {
 }
 
 /// Fan out a ContextStatus notification for `event_type` to all matching
-/// ContextStatus subscribers (SMF-facing), filtered by `session_key`. [mbsmfd-05]
-fn emit_ctx_status_notify(event_type: &str, session_key: Option<serde_json::Value>) {
+/// ContextStatus subscribers (SMF-facing) of `session`. [mbsmfd-05]
+fn emit_ctx_status_notify(event_type: &str, session: &types::MbsSessionId) {
     let ctx = mbsmf_self();
     let subs = ctx
         .read()
         .ok()
-        .map(|c| c.ctx_subs_matching(event_type, &session_key))
+        .map(|c| c.ctx_subs_matching(event_type, session))
         .unwrap_or_default();
     let ts = crate::context::unix_to_rfc3339(crate::context::now_unix());
     let event_type = event_type.to_string();
@@ -5113,7 +5136,7 @@ mod tests {
     #[tokio::test]
     async fn test_router_status_subscribe_and_unsubscribe() {
         mbsmf_context_init(256);
-        let body = r#"{"subscription":{"eventList":[{"eventType":"BROADCAST_DELIVERY_STATUS"}],"notifyUri":"http://nef:9000/notify"}}"#;
+        let body = r#"{"subscription":{"mbsSessionId":{"tmgi":{"mbsServiceId":"010203","plmnId":{"mcc":"001","mnc":"01"}}},"eventList":[{"eventType":"BROADCAST_DELIVERY_STATUS"}],"notifyUri":"http://nef:9000/notify"}}"#;
         let rsp = mbsmf_sbi_request_handler(
             as_nf(SbiRequest::post(
                 "/nmbsmf-mbssession/v1/mbs-sessions/subscriptions",
@@ -5145,7 +5168,7 @@ mod tests {
     #[tokio::test]
     async fn test_router_status_subscribe_update() {
         mbsmf_context_init(256);
-        let create_body = r#"{"subscription":{"eventList":[{"eventType":"BROADCAST_DELIVERY_STATUS"}],"notifyUri":"http://nef/cb","notifyCorrelationId":"corr-orig"}}"#;
+        let create_body = r#"{"subscription":{"mbsSessionId":{"tmgi":{"mbsServiceId":"010203","plmnId":{"mcc":"001","mnc":"01"}}},"eventList":[{"eventType":"BROADCAST_DELIVERY_STATUS"}],"notifyUri":"http://nef/cb","notifyCorrelationId":"corr-orig"}}"#;
         let rsp = mbsmf_sbi_request_handler(
             as_nf(SbiRequest::post(
                 "/nmbsmf-mbssession/v1/mbs-sessions/subscriptions",
@@ -5449,7 +5472,7 @@ mod tests {
         // Subscribe to SESSION_RELEASE on this notifyUri (unreachable in unit
         // tests — the notify POST is spawned async and fails silently).
         let sub_body = format!(
-            r#"{{"subscription":{{"eventList":[{{"eventType":"SESSION_RELEASE"}}],"notifyUri":"http://127.0.0.1:1/notify","notifyCorrelationId":"rel-corr-{session_id}"}}}}"#
+            r#"{{"subscription":{{"mbsSessionId":{{"tmgi":{{"mbsServiceId":"010203","plmnId":{{"mcc":"001","mnc":"01"}}}}}},"eventList":[{{"eventType":"SESSION_RELEASE"}}],"notifyUri":"http://127.0.0.1:1/notify","notifyCorrelationId":"rel-corr-{session_id}"}}}}"#
         );
         let sub_rsp = mbsmf_sbi_request_handler(
             as_nf(SbiRequest::post(
@@ -6194,7 +6217,7 @@ mod subscription_owner_tests_1865 {
         Kind {
             collection: "/nmbsmf-mbssession/v1/mbs-sessions/subscriptions",
             body: format!(
-                r#"{{"subscription":{{"eventList":[{{"eventType":"BROADCAST_DELIVERY_STATUS"}}],"notifyUri":"http://nef/{tag}","notifyCorrelationId":"orig"}}}}"#
+                r#"{{"subscription":{{"mbsSessionId":{{"tmgi":{{"mbsServiceId":"010203","plmnId":{{"mcc":"001","mnc":"01"}}}}}},"eventList":[{{"eventType":"BROADCAST_DELIVERY_STATUS"}}],"notifyUri":"http://nef/{tag}","notifyCorrelationId":"orig"}}}}"#
             ),
             owner_of: |id| mbsmf_self().read().unwrap().status_sub_owner(id),
         }
@@ -6310,10 +6333,20 @@ mod subscription_owner_tests_1865 {
             assert_eq!(rsp.status, 403);
             let c = mbsmf_self();
             let c = c.read().unwrap();
+            let named = types::MbsSessionId {
+                tmgi: Some(types::Tmgi {
+                    mbs_service_id: "010203".to_string(),
+                    plmn_id: types::PlmnId {
+                        mcc: "001".to_string(),
+                        mnc: "01".to_string(),
+                    },
+                }),
+                ssm: None,
+            };
             let stored = c
-                .status_subs_matching(event, &None)
+                .status_subs_matching(event, &named)
                 .into_iter()
-                .chain(c.ctx_subs_matching(event, &None))
+                .chain(c.ctx_subs_matching(event, &named))
                 .any(|e| e.notify_uri.contains("mixed-"));
             assert!(!stored, "nothing stored for a refused subscribe");
         }

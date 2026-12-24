@@ -169,8 +169,9 @@ pub struct SubEntry {
     pub notify_correlation_id: Option<String>,
     /// Empty means "all events".
     pub event_types: Vec<String>,
-    /// Normalized mbsSessionId for ContextStatus keying; None = match all sessions.
-    pub mbs_session_id: Option<serde_json::Value>,
+    /// The MBS session subscribed to. `None` (a document that names none)
+    /// matches no session.
+    pub mbs_session_id: Option<MbsSessionId>,
     /// Bare subscription document (MbsSessionSubscription or ContextStatusSubscription
     /// serialized to JSON) — the source of truth for PATCH echo.
     pub document: serde_json::Value,
@@ -186,14 +187,12 @@ impl SubEntry {
         self.event_types.is_empty() || self.event_types.iter().any(|e| e == event_type)
     }
 
-    /// Returns true when this subscription's session key matches `key`.
-    /// A subscription with no session key matches any session.
-    pub fn matches_session(&self, key: &Option<serde_json::Value>) -> bool {
-        match (&self.mbs_session_id, key) {
-            (Some(a), Some(b)) => a == b,
-            (Some(_), None) => true,
-            (None, _) => true,
-        }
+    /// Whether this subscription is for `session` (#3111). The session is not
+    /// optional: an event always belongs to one.
+    pub fn matches_session(&self, session: &MbsSessionId) -> bool {
+        self.mbs_session_id
+            .as_ref()
+            .is_some_and(|named| named.same_session(session))
     }
 
     /// Re-sync derived fast-path fields from the stored document after a PATCH.
@@ -221,7 +220,9 @@ impl SubEntry {
                     .collect()
             })
             .unwrap_or_default();
-        self.mbs_session_id = d.get("mbsSessionId").cloned();
+        self.mbs_session_id = d
+            .get("mbsSessionId")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
     }
 }
 
@@ -272,8 +273,8 @@ impl SubscriptionStore {
         Some(e.document.clone())
     }
 
-    /// Collect all entries that match `event_type` and `session` key.
-    pub fn matching(&self, event_type: &str, session: &Option<serde_json::Value>) -> Vec<SubEntry> {
+    /// Collect all entries for `event_type` of `session`.
+    pub fn matching(&self, event_type: &str, session: &MbsSessionId) -> Vec<SubEntry> {
         self.entries
             .values()
             .filter(|e| e.matches(event_type) && e.matches_session(session))
@@ -419,12 +420,25 @@ mod tests {
 
     // ---- SubscriptionStore helpers ----
 
+    fn session(service: &str) -> MbsSessionId {
+        MbsSessionId {
+            tmgi: Some(types::Tmgi {
+                mbs_service_id: service.to_string(),
+                plmn_id: types::PlmnId {
+                    mcc: "001".to_string(),
+                    mnc: "01".to_string(),
+                },
+            }),
+            ssm: None,
+        }
+    }
+
     fn entry(uri: &str, corr: &str) -> SubEntry {
         SubEntry {
             notify_uri: uri.to_string(),
             notify_correlation_id: Some(corr.to_string()),
             event_types: vec![],
-            mbs_session_id: None,
+            mbs_session_id: Some(session("010203")),
             document: serde_json::json!({}),
             owner: None,
         }
@@ -491,19 +505,47 @@ mod tests {
             notify_uri: "http://b/cb".to_string(),
             notify_correlation_id: Some("cb".to_string()),
             event_types: vec!["SESSION_RELEASE".to_string()],
-            mbs_session_id: None,
+            mbs_session_id: Some(session("010203")),
             document: serde_json::json!({}),
             owner: None,
         });
 
         // Both A and B match SESSION_RELEASE.
-        let release = store.matching("SESSION_RELEASE", &None);
+        let release = store.matching("SESSION_RELEASE", &session("010203"));
         assert_eq!(release.len(), 2);
 
         // Only A (all-events) matches QOS_INFO.
-        let qos = store.matching("QOS_INFO", &None);
+        let qos = store.matching("QOS_INFO", &session("010203"));
         assert_eq!(qos.len(), 1);
         assert_eq!(qos[0].notify_uri, "http://a/cb");
+    }
+
+    /// #3111: an event of a session reaches the subscriptions that name this
+    /// session, and one that names none gets nothing.
+    #[test]
+    fn a_subscription_gets_the_events_of_its_own_session_only_3111() {
+        let mut store = SubscriptionStore::new();
+        store.add(entry("http://a/cb", "a"));
+        store.add(SubEntry {
+            mbs_session_id: Some(session("0a0b0c")),
+            ..entry("http://b/cb", "b")
+        });
+        store.add(SubEntry {
+            mbs_session_id: None,
+            ..entry("http://none/cb", "none")
+        });
+        for (service, expected) in [
+            ("010203", vec!["a"]),
+            ("0A0B0C", vec!["b"]),
+            ("ffffff", vec![]),
+        ] {
+            let got: Vec<_> = store
+                .matching("BROADCAST_DELIVERY_STATUS", &session(service))
+                .into_iter()
+                .filter_map(|e| e.notify_correlation_id)
+                .collect();
+            assert_eq!(got, expected, "{service}");
+        }
     }
 
     // ---- extract_path ----

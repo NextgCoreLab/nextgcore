@@ -41,6 +41,15 @@ pub struct Tmgi {
 }
 
 impl Tmgi {
+    /// Equality of the identity: `mbsServiceId` is hexadecimal, so its letter
+    /// case does not count.
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.plmn_id == other.plmn_id
+            && self
+                .mbs_service_id
+                .eq_ignore_ascii_case(&other.mbs_service_id)
+    }
+
     /// Decode the 6 hex-digit `mbsServiceId` into its 3-octet binary form.
     ///
     /// Invalid / short input is zero-padded and truncated to 3 octets so a
@@ -66,12 +75,33 @@ pub struct IpAddr {
     pub ipv6_addr: Option<String>,
 }
 
+impl IpAddr {
+    fn same_as(&self, other: &Self) -> bool {
+        fn same(a: &Option<String>, b: &Option<String>) -> bool {
+            let parsed = |t: &Option<String>| t.as_ref()?.parse::<std::net::IpAddr>().ok();
+            match (parsed(a), parsed(b)) {
+                (Some(a), Some(b)) => a == b,
+                _ => a == b,
+            }
+        }
+        same(&self.ipv4_addr, &other.ipv4_addr) && same(&self.ipv6_addr, &other.ipv6_addr)
+    }
+}
+
 /// Source-specific multicast address (TS 29.571 `Ssm`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Ssm {
     pub source_ip_addr: IpAddr,
     pub dest_ip_addr: IpAddr,
+}
+
+impl Ssm {
+    /// Equality of the addresses: an IPv6 address has several textual forms.
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.source_ip_addr.same_as(&other.source_ip_addr)
+            && self.dest_ip_addr.same_as(&other.dest_ip_addr)
+    }
 }
 
 /// MBS Session Id (TS 29.571 `MbsSessionId`): a TMGI and/or SSM.
@@ -84,6 +114,29 @@ pub struct MbsSessionId {
     pub tmgi: Option<Tmgi>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssm: Option<Ssm>,
+}
+
+impl MbsSessionId {
+    /// Whether both name the same MBS session.
+    ///
+    /// Every identifier present on both sides must agree, and at least one must
+    /// be on both: a TMGI says nothing about a session named only by its SSM.
+    pub fn same_session(&self, other: &Self) -> bool {
+        let tmgi = self
+            .tmgi
+            .as_ref()
+            .zip(other.tmgi.as_ref())
+            .map(|(a, b)| a.same_as(b));
+        let ssm = self
+            .ssm
+            .as_ref()
+            .zip(other.ssm.as_ref())
+            .map(|(a, b)| a.same_as(b));
+        match (tmgi, ssm) {
+            (None, None) => false,
+            (t, s) => t.unwrap_or(true) && s.unwrap_or(true),
+        }
+    }
 }
 
 /// Extended MBS Session (TS 29.532 §6.2.6.4.1 `ExtMbsSession`), the
@@ -662,6 +715,42 @@ mod tests {
         assert!(
             changes.is_empty(),
             "a `test` op must not be treated as a set"
+        );
+    }
+
+    /// #3111: one session has several spellings, two sessions have none in common.
+    #[test]
+    fn the_identity_of_a_session_is_compared_by_value_3111() {
+        let id = |v: serde_json::Value| serde_json::from_value::<MbsSessionId>(v).unwrap();
+        let tmgi = |service: &str| {
+            serde_json::json!({ "mbsServiceId": service,
+                                "plmnId": { "mcc": "001", "mnc": "01" } })
+        };
+        let ssm = |dest: &str| {
+            serde_json::json!({ "sourceIpAddr": { "ipv6Addr": "2001:db8::1" },
+                                "destIpAddr": { "ipv6Addr": dest } })
+        };
+        let session = id(serde_json::json!({ "tmgi": tmgi("0a0b0c"), "ssm": ssm("ff3e::1") }));
+        for (named, same) in [
+            (serde_json::json!({ "tmgi": tmgi("0A0B0C") }), true),
+            (serde_json::json!({ "tmgi": tmgi("0a0b0d") }), false),
+            (
+                serde_json::json!({ "ssm": ssm("ff3e:0:0:0:0:0:0:1") }),
+                true,
+            ),
+            (serde_json::json!({ "ssm": ssm("ff3e::2") }), false),
+            (
+                serde_json::json!({ "tmgi": tmgi("0a0b0c"), "ssm": ssm("ff3e::2") }),
+                false,
+            ),
+            (serde_json::json!({}), false),
+        ] {
+            assert_eq!(session.same_session(&id(named.clone())), same, "{named}");
+        }
+        assert!(
+            !id(serde_json::json!({ "tmgi": tmgi("0a0b0c") }))
+                .same_session(&id(serde_json::json!({ "ssm": ssm("ff3e::1") }))),
+            "nothing in common to compare"
         );
     }
 
