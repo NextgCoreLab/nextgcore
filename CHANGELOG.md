@@ -382,6 +382,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   handed back unless its subscriber authenticates.
 - **amfd processes a DEREGISTRATION ACCEPT only as the answer to its own DEREGISTRATION REQUEST**
   (TS 24.501 §5.5.2.3). Any other one is logged and discarded.
+- **amfd keeps a UE's record after its NG connection ends only if the UE is registered.** One rule
+  now covers the UE Context Release Complete, a release without one, NG Reset and the loss of the
+  association. A UE whose REGISTRATION ACCEPT is unanswered counts as registered (TS 24.501
+  §5.5.1.2.8 a)), under the mobile reachable timer. A REGISTRATION REJECT that ends the procedure
+  releases the connection. At most `AMF_MAX_UNAUTHENTICATED_UES` (default 4096) UEs that have not
+  authenticated are held: the oldest makes room, counted by `amf_unauthenticated_ue_dropped`.
+- **amfd undoes a registration that does not complete.** The UDM registration, the SDM subscription,
+  the policy associations, the NSACF admissions and the SMF sessions made for it are ended when the
+  UE's record is dropped.
 - **The HTTP/3 SBI transport answers an oversize body as HTTP/2 does** (#2483; `nextgcore-sbi`
   feature `http3`, a prototype). Before, it refused the body with a bare 413 with no ProblemDetails,
   and always against the 1 MiB default. It now sends the same 413 ProblemDetails as the HTTP/2

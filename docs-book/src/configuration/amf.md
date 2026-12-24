@@ -125,6 +125,7 @@ Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker build
 | `AMF_T3513_SECS` | Paging timer T3513, default `5` s. |
 | `AMF_MOBILE_REACHABLE_SECS` / `AMF_IMPLICIT_DEREG_SECS` | Override the mobile-reachable timer (default T3512 + 240 s) and implicit-deregistration timer (default 240 s). `0` disables a timer. A disabled mobile-reachable timer arms no supervision at a release, but the CM-IDLE `CONNECTIVITY_STATE_REPORT` still fires (#1701). |
 | `AMF_NAS_CONGESTION_THRESHOLD` / `AMF_T3346_SECS` | Registered-UE count above which NAS congestion is declared (unset or `0` = off), and the T3346 back-off imposed while congested. |
+| `AMF_MAX_UNAUTHENTICATED_UES` | How many UEs that have not authenticated yet the AMF holds at once, default `4096` (about 35 MiB). When one more connects, the oldest of them is released, and `amf_unauthenticated_ue_dropped` counts it. Registered UEs, authenticated ones and emergency registrations are not counted and never dropped. `0` or an invalid value is logged and the default used. |
 | `AMF_OVERLOAD_REDUCE_PERCENT` | Traffic reduction requested in NGAP Overload Start while congested, default `50`. |
 | `AMF_SNPN_ALLOWED_NIDS` / `AMF_UAV_GEOFENCE` | Rel-17/18 knobs: served SNPN NIDs, and the UAV geofence (see `docker/rust/README.md`). |
 | `AMF_NTN_TIMING_ADVANCE_US` | Default NTN timing advance; read only in an `ntn` feature build. |

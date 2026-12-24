@@ -392,7 +392,11 @@ impl NgapServer {
             amf_id_hex.clone(),
         );
         let old_sdm_subscription = state.sdm_subscription_id.clone();
+        let purge = self.await_udm_purge(&supi);
         self.sbi_offload.spawn(async move {
+            if let Some(purge) = purge {
+                super::udm_purge_ended(purge).await;
+            }
             let (host, port) = match udm {
                 Some(udm) => udm,
                 None => crate::sbi_path::resolve_nf_endpoint_async(
