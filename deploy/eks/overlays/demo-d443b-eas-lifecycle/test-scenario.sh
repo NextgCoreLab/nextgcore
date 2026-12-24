@@ -183,11 +183,16 @@ def ctr(p, n): return next(c for c in p['containers'] if c['name'] == n)
 
 ees_a, ees_b = (yaml.safe_load(cm(r, 'ees-config')['ees.yaml']) for r in (a, b))
 inst = ees_b['ees'].pop('eas_instantiation')
-assert ees_a == ees_b, "ees.yaml differs from D443A's beyond eas_instantiation"
+pol_a, pol_b = (e['ees'].pop('eas_policy') for e in (ees_a, ees_b))
+assert ees_a == ees_b, "ees.yaml differs from D443A's beyond eas_instantiation and eas_policy"
 assert cm(a, 'ees-config')['nrf-standin.sh'] == cm(b, 'ees-config')['nrf-standin.sh']
 ea, eb = cm(a, 'd443a-eas'), dict(cm(b, 'd443a-eas'))
 rows_a, rows_b = ea['eases'].splitlines(), eb.pop('eases').splitlines()
 assert rows_b[:3] == rows_a, rows_b
+# ees.eas_policy lets each EAS register as itself, at its address, and nothing else.
+for pol, rows in ((pol_a, rows_a), (pol_b, rows_b)):
+    want = [{'nf_instance_id': x[4], 'eas_ids': [x[0]], 'addresses': [x[1]]} for x in map(str.split, rows)]
+    assert pol == want, (pol, want)
 extra = [x.split() for x in rows_b[3:]]
 assert [(x[0], x[-1]) for x in extra] == [('eas-local-2', 'deferred'), ('eas-ar', 'deferred')], extra
 for i in (1, 4, 6):   # address, nfInstanceId, uid

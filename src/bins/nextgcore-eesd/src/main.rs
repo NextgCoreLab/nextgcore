@@ -116,11 +116,13 @@ mod capabilities;
 mod compute_upf; // nextgsim#476: demo d443f-compute-upf (EDN filter by request source)
 mod context;
 mod demos; // X3 (nextgsim#472, #476): the demos this build registers, and their /metrics
+mod eas_policy; // ees.eas_policy: who may register which EAS, and where
 mod ecs_registration;
 mod ecs_role; // #107: the ECS role (EDGE-4 provisioning, EDGE-6 registration, discovery)
 #[cfg(feature = "demo-d443a-edge-budget")]
 mod edge_budget; // nextgsim#471: demo d443a-edge-budget (QOS_MON consumer, budget ranking)
 mod eec;
+mod eec_policy; // ees.eec_policy: which consumer registers for which UE
 #[cfg(feature = "demo-d443b-eas-lifecycle")]
 mod instantiation; // nextgsim#472: demo d443b-eas-lifecycle (Act 1, instantiation on a discovery miss)
 mod notifier;
@@ -432,6 +434,21 @@ async fn main() -> Result<()> {
         relocation::PEER_EES_KEY
     );
     relocation::set_peers(peers);
+    // Who may register which EAS (TS 29.558 §5.2.2.2.2); a bad entry fails start-up.
+    let production = nextgcore_sbi::owner_binding::identity_required();
+    let eas_policies = eas_policy::EasPolicies::from_root(&config_root, production)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    for warning in eas_policies.startup_warnings() {
+        log::warn!("{warning}");
+    }
+    eas_policy::set_policies(eas_policies);
+    // Who may register an EEC for which UE (TS 24.558 §5.2.2.2), likewise.
+    let eec_policies = eec_policy::EecPolicies::from_root(&config_root, production)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    for warning in eec_policies.startup_warnings() {
+        log::warn!("{warning}");
+    }
+    eec_policy::set_policies(eec_policies);
     nextgcore_demo::init_from_root(&config_root, &demos::registry())
         .map_err(|e| anyhow::anyhow!("{e} ({e:?})"))?;
     // nextgsim#471: `ees.edge_budget` is validated whenever the feature is built,
@@ -1148,6 +1165,8 @@ fn update_error_response(err: UpdateError, resource: &str) -> SbiResponse {
             Some(cause::MANDATORY_IE_MISSING),
         ),
         UpdateError::Incorrect(why) => send_bad_request(&why, Some(cause::MANDATORY_IE_INCORRECT)),
+        UpdateError::NotAuthorized => eas_not_authorized(),
+        UpdateError::EecNotAuthorized => eec_not_authorized(),
         UpdateError::Internal => send_error(
             500,
             "Internal Server Error",
@@ -1233,6 +1252,10 @@ async fn handle_eas_register(request: &SbiRequest) -> SbiResponse {
         return send_bad_request(&why, Some(cause::MANDATORY_IE_INCORRECT));
     }
 
+    if !may_register_eas(owner.as_deref(), &reg.eas_prof) {
+        return eas_not_authorized();
+    }
+
     // eesd-11: negotiate suppFeat (echoed in the 201 body).
     reg.supp_feat = types::negotiate_supp_feat(reg.supp_feat.as_deref());
 
@@ -1268,6 +1291,33 @@ async fn handle_eas_register(request: &SbiRequest) -> SbiResponse {
             Some(cause::INSUFFICIENT_RESOURCES),
         ),
     }
+}
+
+/// The caller's verified identity, for a resource it was already found to own.
+fn verified_consumer(request: &SbiRequest) -> Option<String> {
+    owner_binding::verified_consumer_id(request).ok().flatten()
+}
+
+/// Whether `caller` may have `profile` registered (`ees.eas_policy`). The log says
+/// what is not covered; the answer is the same for every reason.
+fn may_register_eas(caller: Option<&str>, profile: &types::EasProfile) -> bool {
+    let refused = eas_policy::policies().check(caller, profile).err();
+    if let Some(what) = refused {
+        log::info!(
+            "EAS registration refused: {what} not covered by ees.{} for consumer {caller:?}",
+            eas_policy::EAS_POLICY_KEY
+        );
+    }
+    refused.is_none()
+}
+
+fn eas_not_authorized() -> SbiResponse {
+    send_error(
+        403,
+        "Forbidden",
+        "The consumer is not authorized to register this EAS",
+        None,
+    )
 }
 
 /// eesd-04: handle EAS Registration full-replace (`UpdateIndEASRegistration`,
@@ -1306,6 +1356,9 @@ async fn handle_eas_update(registration_id: &str, request: &SbiRequest) -> SbiRe
     }
     if let Err(why) = reg.eas_prof.validate() {
         return send_bad_request(&why, Some(cause::MANDATORY_IE_INCORRECT));
+    }
+    if !may_register_eas(verified_consumer(request).as_deref(), &reg.eas_prof) {
+        return eas_not_authorized();
     }
     reg.supp_feat = types::negotiate_supp_feat(reg.supp_feat.as_deref());
 
@@ -1354,7 +1407,10 @@ async fn handle_eas_modify(registration_id: &str, request: &SbiRequest) -> SbiRe
     };
     let ctx = ees_self();
     let result = ctx.read().map_err(|_| UpdateError::Internal).and_then(|c| {
-        let r = c.eas_modify(registration_id, &patch)?;
+        let caller = verified_consumer(request);
+        let r = c.eas_modify(registration_id, &patch, |profile| {
+            may_register_eas(caller.as_deref(), profile)
+        })?;
         notify_eas_replaced(&c, &r);
         Ok(r.current)
     });
@@ -2018,6 +2074,30 @@ async fn retrieve_relocated_eec_context(reg: &EecRegistration) {
     }
 }
 
+/// Whether `caller` may hold the registration `reg` (`ees.eec_policy`). The log says
+/// what is not covered, without the `ueId`; the answer is the same for every reason.
+fn may_register_eec(caller: Option<&str>, reg: &EecRegistration) -> bool {
+    let refused = eec_policy::policies()
+        .check(caller, reg.ue_id.as_deref())
+        .err();
+    if let Some(what) = refused {
+        log::info!(
+            "EEC registration refused: {what} not covered by ees.{} for consumer {caller:?}",
+            eec_policy::EEC_POLICY_KEY
+        );
+    }
+    refused.is_none()
+}
+
+fn eec_not_authorized() -> SbiResponse {
+    send_error(
+        403,
+        "Forbidden",
+        "The consumer is not authorized to register an EEC for this UE",
+        None,
+    )
+}
+
 /// `CreateEECReg` (POST /registrations): register an EEC with a server-minted
 /// `registrationId` and an `expTime` lifecycle (minted when absent, eesd-12).
 ///
@@ -2048,6 +2128,9 @@ async fn handle_eec_register(request: &SbiRequest) -> SbiResponse {
     };
     if let Err(detail) = reg.validate() {
         return send_bad_request(&detail, Some(cause::MANDATORY_IE_MISSING));
+    }
+    if !may_register_eec(owner.as_deref(), &reg) {
+        return eec_not_authorized();
     }
     // §5.2.2.2 step 1: match the AC profiles before anything is created.
     if let Ok(guard) = ees_self().read() {
@@ -2173,6 +2256,9 @@ async fn handle_eec_update(registration_id: &str, request: &SbiRequest) -> SbiRe
     if let Err(detail) = reg.validate() {
         return send_bad_request(&detail, Some(cause::MANDATORY_IE_MISSING));
     }
+    if !may_register_eec(verified_consumer(request).as_deref(), &reg) {
+        return eec_not_authorized();
+    }
     // §5.2.2.3 applies the same matching to an update: *"when a matching EAS is
     // identified for atleast one AC profile ... shall update the resource"*, and
     // the same partial-fulfilment report goes in the response. Checked BEFORE the
@@ -2218,10 +2304,12 @@ async fn handle_eec_modify(registration_id: &str, request: &SbiRequest) -> SbiRe
         Err(resp) => return *resp,
     };
     let ctx = ees_self();
-    let result = ctx
-        .read()
-        .map_err(|_| UpdateError::Internal)
-        .and_then(|c| c.eec_modify(registration_id, &patch));
+    let result = ctx.read().map_err(|_| UpdateError::Internal).and_then(|c| {
+        let caller = verified_consumer(request);
+        c.eec_modify(registration_id, &patch, |reg| {
+            may_register_eec(caller.as_deref(), reg)
+        })
+    });
     match result {
         Ok(updated) => SbiResponse::with_status(200)
             .with_json_body(&updated)
