@@ -11,6 +11,8 @@
 # test-sidecar.sh: the AF sidecar against stubs.
 # Then what the scenario leaves behind (#2639): d445a_main against a stand-in
 # kubectl and python3, ended by a signal, by a failure or at its end.
+# Last, d445a_location against a stand-in nefd: every row passes on right answers,
+# and one wrong answer fails its row and no other.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 bash -n "${here}/scenario.sh"
@@ -125,4 +127,76 @@ done
 play unread main no-read
 { [[ "${RC}" == 1 ]] && grep -q 'cannot read whether NetworkPolicy' "${OUTPUT}"; } \
   && ok "a policy that cannot be read ends the run" || not_ok "unreadable: rc ${RC}"
+# d445a_location with nefd's answers and reports from here; WRONG names the one
+# that is not what the row wants.
+cat >"${work}/nef-has.py" <<'PY'
+# FILE LIST AF: whether the nef: block's list names the AF, and the demo's own AF still has its entry.
+import sys, yaml
+nef = yaml.safe_load(open(sys.argv[1]))['nef']
+afs = [e['af'] for e in nef['af_policy']]
+names = afs if sys.argv[2] == 'af_policy' else nef.get(sys.argv[2], [])
+sys.exit(not (sys.argv[3] in names and '6b1d7e3c-0000-4000-8000-00000000480a' in afs))
+PY
+python3 -c 'import sys, yaml
+print([d for d in yaml.safe_load_all(open(sys.argv[1])) if d["kind"] == "ConfigMap"][0]["data"]["nef.yaml"])' \
+  "${here}/nef.yaml" >"${work}/nef-overlay.yaml"
+location() {   # -> the gate rows; nefd's config is the overlay's own
+  # shellcheck disable=SC2030,SC2034  # d445a_location reads them
+  ( S="${work}/location"; mkdir -p "${S}"; cp "${work}/nef-overlay.yaml" "${S}/nef-on.yaml"; : >"${S}/nef.log"
+    # shellcheck source=/dev/null
+    . "${here}/scenario.sh"; set +e
+    K=(kc) AF2=probe-af
+    sleep() { :; }
+    gate() { echo "$1 $2"; }
+    status() { awk 'NR==1{print $2}' <<<"$1" | tr -d '\r'; }
+    access() { cat; }
+    token() { echo "token-$4"; }
+    nef_with() { cp "$1" "${S}/nef-now.yaml"; }
+    kc() {
+      local text name code=500 more=""
+      case "$*" in
+        *podIP*) echo 10.1.1.1 ;;
+        logs*) cat "${S}/nef.log" ;;
+        *"-c sink"*"sleep 30"*) [[ "${WRONG}" != leak ]] || echo '{"monitoringEventReports":[]}' ;;
+        *"-c sink"*)
+          name="$(cat "${S}/n" 2>/dev/null)"; echo $((${name:-0} + 1)) >"${S}/n"
+          case "${name:-0}" in
+            0) text='"cellId":"1","trackingAreaId":"2"'; [[ "${WRONG}" != cell ]] || text+=',"nrLocation":{}' ;;
+            1) text='"userLocation":{"nrLocation":{}}'; [[ "${WRONG}" != ennb1 ]] || text='"cellId":"1"' ;;
+            *) text='"trackingAreaId":"2"'; [[ "${WRONG}" != ta ]] || text+=',"cellId":"1"' ;;
+          esac
+          [[ "${WRONG}" == silent ]] || printf 'PRI * HTTP/2.0\001{"monitoringEventReports":[{"locationInfo":{%s}}]}' "${text}" ;;
+        *curl*)
+          text="$(cat)"
+          case "$* ${text}" in
+            *"-X DELETE"*Bearer*) code=204 ;;
+            *"-X DELETE"*) code=404; [[ "${WRONG}" != delete ]] || code=204 ;;
+            *garbage*) code=401; [[ "${WRONG}" != verify ]] || code=201 ;;
+            *token-nnef-ueid*) code=403; [[ "${WRONG}" != scope ]] || code=201 ;;
+            *token-nnef-eventexposure*) name=""
+              if ! python3 "${work}/nef-has.py" "${S}/nef-now.yaml" af_policy "${AF2}"; then name=AF
+              elif [[ "$*" != */d445a-gates/* ]]; then name=scsAsId
+              elif [[ "${text}" == *LOSS_OF_CONNECTIVITY* ]]; then name=event
+              elif [[ "${text}" != *@fl.nextg* || "${text}" == *supi* ]]; then name=subscriber; fi
+              if [[ -n "${name}" && "${WRONG}" != "${name}" ]]; then
+                code=403; [[ "${WRONG}" == unnamed ]] || echo "create refused: ${name} not covered by nef.af_policy" >>"${S}/nef.log"
+              else code=201 more="$(sed -nE 's/^data = "(.*)"$/\1/p' <<<"${text}" | sed 's/\\"/"/g')"
+              python3 "${work}/nef-has.py" "${S}/nef-now.yaml" cell_location_afs "${AF2}" || more="${more//CGI_ECGI/TA_RA}"
+              [[ "${WRONG}" != accuracy ]] || more="${more//CGI_ECGI/TA_RA}"; fi ;;
+          esac
+          printf 'HTTP/2 %s \r\nlocation: http://nef:7777/3gpp-monitoring-event/v1/x/subscriptions/s1\r\n\r\n%s' "${code}" "${more}" ;;
+      esac
+    }
+    rm -f "${S}/n"; cp "${S}/nef-on.yaml" "${S}/nef-now.yaml"
+    d445a_location "${S}"; cmp "${S}/nef-now.yaml" "${S}/nef-on.yaml" || gate FAIL "the config is not put back" )
+}
+WRONG=none; location >"${work}/rows"
+[[ "$(grep -c '^PASS' "${work}/rows")" == 12 && "$(wc -l <"${work}/rows" | tr -d ' ')" == 12 ]] \
+  && ok "the monitoring checks pass on right answers" || not_ok "the monitoring checks: $(cat "${work}/rows")"
+for WRONG in verify:1 scope:1 cell:1 ennb1:1 ta:1 delete:1 accuracy:1 silent:3 \
+    AF:1 scsAsId:1 event:1 subscriber:2 unnamed:5 leak:1; do
+  fails="${WRONG#*:}" WRONG="${WRONG%:*}"; location >"${work}/rows"
+  [[ "$(grep -c '^FAIL' "${work}/rows")" == "${fails}" && "$(wc -l <"${work}/rows" | tr -d ' ')" == 12 ]] \
+    && ok "a wrong answer (${WRONG}) fails its row" || not_ok "${WRONG}: $(cat "${work}/rows")"
+done
 echo "1..${n} all passed"
