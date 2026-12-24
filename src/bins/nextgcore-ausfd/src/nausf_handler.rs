@@ -70,18 +70,10 @@ pub fn validate_confirmation_data(res_star: Option<&str>) -> Result<(), &'static
 /// the authentication successful." (The HRES*/HXRES* comparison of step 9 is
 /// the SEAF's job, not the AUSF's.)
 ///
-/// The byte comparison is constant-time (fold-XOR over all bytes) so that a
-/// mismatching RES* cannot be distinguished from a matching one by timing.
-/// A length mismatch (public information) short-circuits to `false`.
+/// The comparison is constant-time, so that a mismatching RES* cannot be
+/// distinguished from a matching one by timing.
 pub fn compare_res_star(res_star: &[u8], xres_star: &[u8]) -> bool {
-    if res_star.len() != xres_star.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (a, b) in res_star.iter().zip(xres_star.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+    nextgcore_crypt::ct::ct_eq(res_star, xres_star)
 }
 
 /// Parse the MCC/MNC out of a serving network name (ausfd-05).

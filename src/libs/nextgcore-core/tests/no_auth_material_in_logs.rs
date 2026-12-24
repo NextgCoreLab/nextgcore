@@ -392,6 +392,10 @@ const DEBUG_ALLOWED: &[&str] = &[
     "libs/nextgcore-crypt/src/tuak.rs::Instance",
     // `KAnonymity { k }`: the k of k-anonymity, a group size.
     "libs/nextgcore-dbi/src/federation.rs::AnonymizationMethod",
+    // `max_kausf` is how many KAUSFs are kept.
+    "bins/nextgcore-ausfd/src/context.rs::AusfLimits",
+    // `kausf` is the running number and the owner of one, not the key.
+    "bins/nextgcore-ausfd/src/context.rs::SupiAuths",
 ];
 
 /// `CamelCase` -> `camel_case`, so a tuple type or variant named for the

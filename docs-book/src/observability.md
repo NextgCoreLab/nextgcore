@@ -177,6 +177,8 @@ Each NF's `metrics.rs`. Every `result` is `success` for a 2xx answer, else `fail
 | `ausf_operations_total` | counter | `operation` (`authenticate`, `5g_aka_confirmation`, `eap_session`, `deregister`, `delete`, `sor_protection`, `upu_protection`), `result` | Nausf operations answered (TS 29.509) |
 | `ausf_authentication_results_total` | counter | `method` (`5g_aka`, `eap_aka_prime`), `result` | verdicts returned, read from `authResult` (a failed authentication is still a 200) |
 | `ausf_ue_authentication_contexts`, `ausf_kausf_anchors` | gauge | | contexts held, KAUSF anchors stored |
+| `ausf_authentications_dropped_total` | counter | | running authentications dropped, the oldest first, because the limit `--max-ue` was reached (#2642) |
+| `ausf_kausf_evicted_total` | counter | | KAUSF anchors of the oldest authentications removed because `--max-kausf` were stored (#2642) |
 | `udm_operations_total` | counter | `service` (a TS 29.503 Nudm service), `operation` (`generate_auth_data`, `auth_event`, `auth_event_cancel`, `amf_registration`, `amf_registration_update`, `amf_deregistration`, `smf_registration`, `smf_deregistration`, `get_registrations`, `get`, `subscribe`, `unsubscribe`, `modify_subscription`, `other`), `result` | Nudm operations answered |
 | `udm_ue_contexts`, `udm_amf_registered_ues`, `udm_pdu_sessions`, `udm_sdm_subscriptions` | gauge | | UE contexts, UEs with an AMF registered for 3GPP access, SMF-registered PDU sessions, SDM subscriptions |
 | `udm_ee_amf_unsubscribes_pending` | gauge | | Namf_EventExposure unsubscribes (for EE subscriptions forwarded to the AMF, #1440) that failed and are parked; retried every 30 s until the AMF answers 2xx or 404, at most 4096 kept (#1877) |

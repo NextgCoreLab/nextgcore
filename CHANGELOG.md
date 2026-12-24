@@ -635,6 +635,24 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   server (cause `MAX_JSON_SIZE_EXCEEDED`), built by the same function, logs the same WARN, and
   enforces `Http3ServerConfig::max_request_body_size`. That field is new: build the config with
   `Http3ServerConfig::new`, which sets the default, and `with_max_request_body_size`.
+- **ausfd removes authentications that have ended** (#2642). Contexts were never removed, so after
+  `--max-ue` (1024) different SUCIs every new one was refused with 400. An unconfirmed one now ends
+  after 60 s (`--auth-timeout`), a finished one after 30 s (`--auth-retention`), and an identity the
+  UDM refuses is not stored. A second authentication of a subscriber no longer cancels the first. In
+  a full table the oldest makes room, counted by `ausf_authentications_dropped_total`. The default
+  of `--max-ue` is 4096 instead of 1024, at most 3 KB each. The first result is final; a wrong
+  confirmation after a success gets no key. The latest KAUSF is kept for at most `--max-kausf`
+  (65536) subscribers: set it to at least the number this AUSF serves. An authentication stores its
+  KAUSF once, and SoR and UPU protection take the key and its counter together.
+- **ausfd reports every failed EAP-AKA' authentication to the UDM** (#2646), also for an unsupported
+  KDF, a detected bidding down and an AKA'-Authentication-Reject (TS 33.501 §5.8a).
+- **ausfd checks the attribute lengths of an EAP-AKA' packet** (#2648). A response that is not well
+  formed is a failed authentication, answered and reported to the UDM as such.
+- **ausfd's Debug output of the EAP-AKA' keys holds none of them** (#2655), MSK and EMSK included.
+- **ausfd and nextgcore-crypt compare received MACs and RES in constant time** (#2654): AT_MAC, RES,
+  RES*, the MAC tags of ECIES Profile A and B, and AES-CMAC, all with `nextgcore_crypt::ct::ct_eq`.
+- **ausfd logs no SUPI or SUCI at info level and above** (#2656). Lines name an authentication by its
+  `authCtxId`; the identity is in debug lines.
 - **lmfd: a finished positioning leaves the measurement store** (#3082). Its entry and its report are
   removed when it completes, fails, times out or is reaped, so `--max-measurements` limits the
   positionings in progress and not all of them since the start. A result that arrives in the moment

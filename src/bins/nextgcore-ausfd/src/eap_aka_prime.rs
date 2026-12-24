@@ -259,7 +259,9 @@ impl EapPacket {
         }
     }
 
-    /// Decode from bytes.
+    /// Decode from bytes. They come from the UE before anything is verified:
+    /// `None` for a packet that is not well formed, one with an attribute of
+    /// length 0 or past the end, or with bytes left over, included (#2648).
     pub fn decode(data: &[u8]) -> Option<Self> {
         if data.len() < 4 {
             return None;
@@ -288,19 +290,16 @@ impl EapPacket {
                 let eap_type = EapType::from_u8(data[4])?;
                 let subtype = AkaPrimeSubtype::from_u8(data[5])?;
 
-                // Parse attributes
+                // Attributes: type, length in 4-byte words, value (RFC 4187 §8.1)
                 let mut attributes = Vec::new();
-                let mut offset = 8;
-                while offset + 2 <= length {
-                    let attr_type = data[offset];
-                    let attr_len_words = data[offset + 1] as usize;
-                    let attr_len_bytes = attr_len_words * 4;
-                    if offset + attr_len_bytes > length {
-                        break;
+                let mut rest = &data[8..length];
+                while !rest.is_empty() {
+                    let len = usize::from(*rest.get(1)?) * 4;
+                    if len == 0 || len > rest.len() {
+                        return None;
                     }
-                    let attr_data = data[offset + 2..offset + attr_len_bytes].to_vec();
-                    attributes.push((attr_type, attr_data));
-                    offset += attr_len_bytes;
+                    attributes.push((rest[0], rest[2..len].to_vec()));
+                    rest = &rest[len..];
                 }
 
                 Some(Self {
@@ -422,17 +421,17 @@ pub struct EapAkaPrimeKeys {
     pub emsk: [u8; 64],
 }
 
-/// Manual `Debug` (no-auth-material-in-logs): the authentication material in
-/// this type (k_encr, k_aut, k_re) prints as `<redacted>`, so a future
-/// `{:?}` in a log line cannot leak it.
+/// Manual `Debug` (no-auth-material-in-logs): every key in this type prints as
+/// `<redacted>`, so a future `{:?}` in a log line cannot leak it. The EMSK
+/// holds the KAUSF (#2655).
 impl std::fmt::Debug for EapAkaPrimeKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut d = f.debug_struct("EapAkaPrimeKeys");
         d.field("k_encr", &"<redacted>");
         d.field("k_aut", &"<redacted>");
         d.field("k_re", &"<redacted>");
-        d.field("msk", &self.msk);
-        d.field("emsk", &self.emsk);
+        d.field("msk", &"<redacted>");
+        d.field("emsk", &"<redacted>");
         d.finish()
     }
 }
@@ -501,7 +500,7 @@ pub fn compute_mac(k_aut: &[u8; 32], eap_data: &[u8]) -> [u8; 16] {
 /// Verify AT_MAC in received EAP-AKA' message.
 pub fn verify_mac(k_aut: &[u8; 32], eap_data: &[u8], expected_mac: &[u8; 16]) -> bool {
     let computed = compute_mac(k_aut, eap_data);
-    computed == *expected_mac
+    nextgcore_crypt::ct::ct_eq(&computed, expected_mac)
 }
 
 // ============================================================================
@@ -625,6 +624,20 @@ impl std::fmt::Debug for EapAkaSession {
         d.field("offered_kdf", &self.offered_kdf);
         d.field("kdf_renegotiated", &self.kdf_renegotiated);
         d.finish()
+    }
+}
+
+/// #2642: every copy of the session is wiped when it goes.
+impl Drop for EapAkaSession {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.rand.zeroize();
+        self.autn.zeroize();
+        self.xres.zeroize();
+        self.ck_prime.zeroize();
+        self.ik_prime.zeroize();
+        self.kausf.zeroize();
+        self.k_aut.zeroize();
     }
 }
 
@@ -851,7 +864,7 @@ impl EapAkaSession {
         let res = &res_data[2..2 + res_bytes];
 
         // Compare RES with XRES
-        if res.len() != self.xres.len() || res != self.xres.as_slice() {
+        if !nextgcore_crypt::ct::ct_eq(res, &self.xres) {
             log::warn!("EAP-AKA': RES mismatch (authentication failed)");
             self.state = EapAkaState::Failure;
             return false;
@@ -1380,5 +1393,99 @@ mod tests {
         let result = session.process_challenge_response(&response);
         assert!(!result);
         assert_eq!(session.state, EapAkaState::Failure);
+    }
+
+    /// #2654: AT_MAC and RES, right, and wrong in the first or the last byte.
+    #[test]
+    fn mac_and_res_are_compared_in_full_2654() {
+        let mac = compute_mac(&[7; 32], b"packet");
+        assert!(verify_mac(&[7; 32], b"packet", &mac));
+        for at in [0, 15] {
+            let mut wrong = mac;
+            wrong[at] ^= 1;
+            assert!(!verify_mac(&[7; 32], b"packet", &wrong), "byte {at}");
+        }
+
+        let xres: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+        let accepts = |res: &[u8]| {
+            let mut session = EapAkaSession::new("5G:mnc001.mcc001.3gppnetwork.org");
+            session.xres = xres.to_vec();
+            let mut at_res = ((res.len() * 8) as u16).to_be_bytes().to_vec();
+            at_res.extend_from_slice(res);
+            session.process_challenge_response(&EapPacket {
+                code: EapCode::Response,
+                identifier: 1,
+                eap_type: Some(EapType::AkaPrime),
+                subtype: Some(AkaPrimeSubtype::Challenge),
+                attributes: vec![(AkaPrimeAttribute::AtRes as u8, at_res)],
+            })
+        };
+        assert!(accepts(&xres));
+        assert!(!accepts(&[9, 2, 3, 4, 5, 6, 7, 8]));
+        assert!(!accepts(&[1, 2, 3, 4, 5, 6, 7, 9]));
+        assert!(!accepts(&xres[..7]));
+        assert!(!accepts(&[1, 2, 3, 4, 5, 6, 7, 8, 0]));
+    }
+
+    #[test]
+    fn the_debug_output_holds_no_key_2655() {
+        let keys = EapAkaPrimeKeys {
+            k_encr: [201; 16],
+            k_aut: [202; 32],
+            k_re: [203; 32],
+            msk: [204; 64],
+            emsk: [205; 64],
+        };
+        for text in [format!("{keys:?}"), format!("{keys:#?}")] {
+            assert_eq!(text.matches("<redacted>").count(), 5);
+            assert!(!text.contains("20"), "{text}");
+        }
+    }
+
+    /// #2648: a packet with these attribute bytes.
+    fn raw_packet(subtype: u8, attributes: &[u8]) -> Vec<u8> {
+        let length = 8 + attributes.len() as u8;
+        [&[2, 1, 0, length, 50, subtype, 0, 0], attributes].concat()
+    }
+
+    #[test]
+    fn malformed_attributes_are_refused_2648() {
+        let good = [24, 1, 0, 1];
+        let decode = |attributes: &[u8]| EapPacket::decode(&raw_packet(1, attributes));
+        assert_eq!(decode(&good).unwrap().attributes, [(24, vec![0, 1])]);
+        assert_eq!(decode(&[]).unwrap().attributes, []);
+        for bad in [
+            &[3, 0][..],   // length 0
+            &[3, 0, 0, 0], // length 0, a whole word
+            &[3, 2, 0, 0], // past the end
+            &[3, 255],     // far past the end
+            &[3],          // no length
+        ] {
+            assert!(decode(bad).is_none(), "first: {bad:?}");
+            assert!(decode(&[&good, bad].concat()).is_none(), "last: {bad:?}");
+            assert!(decode(&[bad, &good].concat()).is_none() || bad == [3, 2, 0, 0]);
+        }
+    }
+
+    /// Whatever the UE sends, decoding ends without a panic.
+    #[test]
+    fn random_packets_do_not_panic_2648() {
+        let mut state = 0x2648_u32;
+        let mut byte = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        for _ in 0..100_000 {
+            let attributes: Vec<u8> = (0..byte() % 40)
+                .map(|i| if i % 4 == 1 { byte() % 4 } else { byte() })
+                .collect();
+            let mut raw = raw_packet([1, 2, 4][usize::from(byte() % 3)], &attributes);
+            if byte() % 4 == 0 {
+                let at = usize::from(byte()) % raw.len();
+                raw[at] = byte();
+            }
+            let _ = EapPacket::decode(&raw);
+            let _ = zero_at_mac(&raw);
+        }
     }
 }

@@ -301,7 +301,8 @@ fn resolve_sor_mac_inputs(
 /// `POST /nausf-sorprotection/v1/{supi}/ue-sor` — Nausf_SoRProtection Protect
 /// (TS 29.509, TS 33.501 §14.1.3).
 pub fn handle_sor_protect(supi: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("Nausf_SoRProtection Protect: supi={supi}");
+    log::info!("Nausf_SoRProtection Protect");
+    log::debug!("Nausf_SoRProtection Protect: supi={supi}");
 
     let Some(body) = request.http.content.as_deref() else {
         return problem(400, "MANDATORY_IE_MISSING", "Missing SorInfo request body");
@@ -338,26 +339,19 @@ pub fn handle_sor_protect(supi: &str, request: &SbiRequest) -> SbiResponse {
 
     // TS 33.501 §6.14.1: the MAC key is the latest KAUSF from the anchor
     // store. Absent anchor → 404, never a MAC with a zero key (fail-closed).
-    let Some(kausf) = context.anchor_lookup_kausf(supi) else {
-        return problem(
-            404,
-            "CONTEXT_NOT_FOUND",
-            &format!(
-                "No SoR/UPU anchor for {supi}: no completed primary authentication \
-                 in this AUSF (TS 33.501 §6.14.1)"
-            ),
-        );
-    };
-
+    //
     // §6.14.2.3 counter lifecycle: this allocator is the ONLY counter read
     // path; on wrap the counter is NOT consumed and the service is suspended.
-    let counter_sor = match context.anchor_next_sor_counter(supi) {
-        Ok(counter) => counter,
+    let (kausf, counter_sor) = match context.anchor_next_sor(supi) {
+        Ok(key_and_counter) => key_and_counter,
         Err(AnchorCounterError::NoAnchor) => {
             return problem(
                 404,
                 "CONTEXT_NOT_FOUND",
-                &format!("No SoR/UPU anchor for {supi} (TS 33.501 §6.14.1)"),
+                &format!(
+                    "No SoR/UPU anchor for {supi}: no completed primary authentication \
+                     in this AUSF (TS 33.501 §6.14.1)"
+                ),
             );
         }
         Err(AnchorCounterError::CounterWrap) => {
@@ -521,6 +515,7 @@ mod tests {
 
     #[test]
     fn sor_happy_path_with_ack_returns_all_three_fields_and_mac_is_reproducible() {
+        let _guard = crate::test_support::lock_context();
         ausf_context_init(64);
         let supi = "imsi-999700000000101";
         let kausf = test_kausf(0xA1);
@@ -559,6 +554,7 @@ mod tests {
 
     #[test]
     fn sor_without_ack_omits_xmac() {
+        let _guard = crate::test_support::lock_context();
         ausf_context_init(64);
         let supi = "imsi-999700000000102";
         ausf_self()
@@ -584,6 +580,7 @@ mod tests {
 
     #[test]
     fn sor_no_steering_container_is_hplmn_no_change_with_p2_omitted() {
+        let _guard = crate::test_support::lock_context();
         ausf_context_init(64);
         let supi = "imsi-999700000000103";
         let kausf = test_kausf(0xA3);
@@ -603,6 +600,7 @@ mod tests {
 
     #[test]
     fn sor_secured_packet_container_uses_decoded_octets_as_p2() {
+        let _guard = crate::test_support::lock_context();
         ausf_context_init(64);
         let supi = "imsi-999700000000104";
         let kausf = test_kausf(0xA4);
@@ -629,6 +627,7 @@ mod tests {
 
     #[test]
     fn sor_provided_header_wins_and_transparent_info_requires_header() {
+        let _guard = crate::test_support::lock_context();
         ausf_context_init(64);
         let supi = "imsi-999700000000105";
         let kausf = test_kausf(0xA5);
@@ -676,6 +675,7 @@ mod tests {
 
     #[test]
     fn sor_missing_ack_ind_is_400_mandatory_ie_missing() {
+        let _guard = crate::test_support::lock_context();
         ausf_context_init(64);
         let supi = "imsi-999700000000106";
         ausf_self()
@@ -701,6 +701,7 @@ mod tests {
 
     #[test]
     fn sor_unknown_supi_is_404_context_not_found_never_a_mac() {
+        let _guard = crate::test_support::lock_context();
         ausf_context_init(64);
         let response = post_sor(
             "imsi-999700000000199",
@@ -720,6 +721,7 @@ mod tests {
 
     #[test]
     fn sor_counter_freshness_two_calls_two_counters_two_macs() {
+        let _guard = crate::test_support::lock_context();
         ausf_context_init(64);
         let supi = "imsi-999700000000107";
         ausf_self()
@@ -741,6 +743,7 @@ mod tests {
 
     #[test]
     fn sor_counter_wrap_is_503_and_not_consumed() {
+        let _guard = crate::test_support::lock_context();
         ausf_context_init(64);
         let supi = "imsi-999700000000108";
         let ctx = ausf_self();

@@ -7,8 +7,8 @@
 //! - Authentication result confirmation
 
 use crate::{
-    ausf_context_final, ausf_context_init, ausf_sbi_close, ausf_sbi_open, ausf_self, timer_manager,
-    AusfEvent, AusfSmContext, SbiServerConfig,
+    ausf_context_final, ausf_context_init_with, ausf_sbi_close, ausf_sbi_open, ausf_self,
+    timer_manager, AusfEvent, AusfLimits, AusfSmContext, SbiServerConfig,
 };
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -79,9 +79,34 @@ struct Args {
     #[arg(long)]
     tls_key: Option<String>,
 
-    /// Maximum number of UEs
-    #[arg(long, default_value = "1024")]
+    /// Maximum number of authentications held at once (#2642)
+    #[arg(long, default_value_t = AusfLimits::DEFAULT_MAX_UE)]
     max_ue: usize,
+
+    /// Maximum number of subscribers whose latest KAUSF is kept for SoR/UPU
+    /// protection; set it to at least the number of subscribers this AUSF
+    /// serves (#2642)
+    #[arg(long, default_value_t = AusfLimits::DEFAULT_MAX_KAUSF)]
+    max_kausf: usize,
+
+    /// Seconds an authentication waits for its next step before it is removed
+    #[arg(long, default_value_t = AusfLimits::DEFAULT_AUTH_TIMEOUT_SECS, value_parser = clap::value_parser!(u64).range(1..))]
+    auth_timeout: u64,
+
+    /// Seconds a finished authentication still answers a repeated confirmation
+    #[arg(long, default_value_t = AusfLimits::DEFAULT_AUTH_RETENTION_SECS)]
+    auth_retention: u64,
+}
+
+impl Args {
+    fn limits(&self) -> AusfLimits {
+        AusfLimits {
+            max_ue: self.max_ue,
+            max_kausf: self.max_kausf,
+            auth_timeout: Duration::from_secs(self.auth_timeout),
+            auth_retention: Duration::from_secs(self.auth_retention),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -262,8 +287,7 @@ pub async fn run() -> Result<()> {
     setup_signal_handlers(shutdown.clone())?;
 
     // Initialize AUSF context
-    ausf_context_init(args.max_ue);
-    log::info!("AUSF context initialized (max_ue={})", args.max_ue);
+    ausf_context_init_with(args.limits());
 
     // Initialize AUSF state machine
     let mut ausf_sm = AusfSmContext::new();
@@ -640,49 +664,32 @@ pub async fn handle_ue_authentication_deregister(request: &SbiRequest) -> SbiRes
         }
     };
 
-    log::info!("[{supi}] UE Authentication Deregister");
+    log::info!("UE Authentication Deregister");
+    log::debug!("Deregister: supi={supi}");
 
     let ctx = ausf_self();
 
-    let ue = ctx
+    let checked = ctx
         .read()
-        .ok()
-        .and_then(|context| context.ue_find_by_supi(supi));
-    // #1907: only the UDM or the context's owner, before anything is purged.
-    if let Some(refused) = refuse_deregister(ue.as_ref(), request).await {
-        return refused;
-    }
-    // #1928: the authentication the caller was checked against; it is removed
-    // only while it is still the current one.
-    let checked = ue.map(|ue| (ue.id, ue.ctx_id));
-
-    // Purge the SoR/UPU anchor: the whole point of the operation is that a stale
-    // KAUSF must not survive it.
-    let anchor_removed = ctx
-        .read()
-        .map(|context| context.anchor_remove(supi))
-        .unwrap_or(false);
-
-    let context_removed = match checked {
-        Some((id, ctx_id)) => {
-            let removed = ctx
-                .read()
-                .ok()
-                .and_then(|context| context.ue_remove_if_ctx(id, &ctx_id));
-            match removed {
-                Some(mut ue) => {
-                    // Zeroize KAUSF/KSEAF/XRES* before the context is dropped.
-                    ue.zeroize();
-                    true
-                }
-                None => false,
-            }
-        }
-        None => false,
+        .map(|context| context.supi_auths(supi))
+        .unwrap_or_default();
+    // #1907: only the UDM or the NF that started it, before anything is purged.
+    let only = match deregister_scope(&checked, request).await {
+        Ok(DeregisterScope::All) => None,
+        Ok(DeregisterScope::StartedBy(nf)) => Some(nf),
+        Err(refused) => return *refused,
     };
 
-    if !context_removed && !anchor_removed {
-        log::info!("[{supi}] Deregister: no security context or anchor held → 404");
+    // #2642: every authentication of the SUPI, not only the newest, and the
+    // SoR/UPU anchor: the whole point of the operation is that a stale KAUSF
+    // must not survive it. #1928: only what the caller was checked against.
+    let (contexts_removed, anchor_removed) = ctx
+        .read()
+        .map(|context| context.supi_remove(supi, &checked, only.as_deref()))
+        .unwrap_or((0, false));
+
+    if contexts_removed == 0 && !anchor_removed {
+        log::info!("Deregister: no security context or anchor held → 404");
         return send_not_found(
             "No security context for the requested SUPI",
             Some("CONTEXT_NOT_FOUND"),
@@ -690,7 +697,7 @@ pub async fn handle_ue_authentication_deregister(request: &SbiRequest) -> SbiRes
     }
 
     log::info!(
-        "[{supi}] Security context cleared and zeroized (auth context: {context_removed}, \
+        "Deregister: security context cleared and zeroized (auth contexts: {contexts_removed}, \
          SoR/UPU anchor: {anchor_removed})"
     );
     SbiResponse::with_status(204)
@@ -777,43 +784,35 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
         return refused;
     }
 
-    log::info!("UE Authentication: SUPI/SUCI={supi_or_suci}, SNN={serving_network_name}");
-
-    // Find or create UE in context
-    let ctx = ausf_self();
-    let ausf_ue = {
-        if let Ok(context) = ctx.read() {
-            let existing = context.ue_find_by_suci_or_supi(supi_or_suci);
-            if let Some(ue) = existing {
-                Some(ue)
-            } else {
-                context.ue_add(supi_or_suci)
-            }
-        } else {
-            None
-        }
-    };
-
-    let mut ausf_ue = match ausf_ue {
-        Some(ue) => ue,
-        None => return send_bad_request("Failed to allocate UE context", Some("INTERNAL_ERROR")),
-    };
-
-    // Set serving network name
-    ausf_ue.serving_network_name = Some(serving_network_name.to_string());
-    // #1872: every authentication is a new resource with its own unguessable
-    // authCtxId (stored, and the previous one retired, by `ue_update` below),
-    // bound to the verified identity of the NF that started it.
-    ausf_ue.ctx_id = crate::context::new_auth_ctx_id();
-    ausf_ue.owner = owner;
-
-    // Send request to UDM to get authentication vector
-    // Build UDM NUDM-UEAU request
     let resync_info = auth_info.get("resynchronizationInfo").and_then(|ri| {
         let rand = ri.get("rand")?.as_str()?.to_string();
         let auts = ri.get("auts")?.as_str()?.to_string();
         Some(crate::ResynchronizationInfo { rand, auts })
     });
+
+    let ctx = ausf_self();
+    // #2642: a resynchronisation belongs to the authentication whose challenge
+    // the UE refused, and ends it. Its place is free for the new one.
+    let refused_rand = resync_info
+        .as_ref()
+        .and_then(|r| <[u8; 16]>::try_from(crate::nudm_handler::hex_to_bytes(&r.rand)).ok());
+    if let (Some(rand), Ok(context)) = (refused_rand, ctx.read()) {
+        context.auth_end_for_resync(&rand, owner.as_deref());
+    }
+    // #1872: every authentication is a new resource with its own unguessable
+    // authCtxId, bound to the verified identity of the NF that started it. It
+    // is stored once the UDM has answered (#2642): a refused identity leaves
+    // nothing behind.
+    let mut ausf_ue = crate::AusfUe::new(supi_or_suci);
+    ausf_ue.serving_network_name = Some(serving_network_name.to_string());
+    ausf_ue.owner = owner;
+    // #2656: log lines name an authentication by its authCtxId. The subscriber
+    // is in debug lines only.
+    log::info!(
+        "[{}] UE Authentication: SNN={serving_network_name}",
+        ausf_ue.ctx_id
+    );
+    log::debug!("[{}] SUPI/SUCI={supi_or_suci}", ausf_ue.ctx_id);
 
     // Try to get auth vector from UDM via SBI client
     let udm_response =
@@ -833,20 +832,13 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
             ausf_ue.xres_star = xres_star;
             ausf_ue.autn = autn;
             ausf_ue.kausf = kausf;
-            ausf_ue.eap_session = None;
-            if let Some(ref supi) = supi {
-                ausf_ue.supi = Some(supi.clone());
-            }
+            ausf_ue.supi = supi;
 
             // Calculate HXRES* from RAND and XRES*
             ausf_ue.calculate_hxres_star();
 
-            // Update UE in context
-            if let Ok(context) = ctx.read() {
-                context.ue_begin_authentication(&ausf_ue);
-                if let Some(ref supi) = supi {
-                    context.ue_set_supi(ausf_ue.id, supi);
-                }
+            if !ctx.read().is_ok_and(|context| context.auth_start(&ausf_ue)) {
+                return not_stored();
             }
 
             let rand_hex = crate::nudm_handler::bytes_to_hex(&ausf_ue.rand);
@@ -889,9 +881,7 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
             // transformed AV. The peer identity for the RFC 5448 key schedule
             // is the SUPI.
             ausf_ue.auth_type = crate::AuthType::EapAkaPrime;
-            if let Some(ref supi) = supi {
-                ausf_ue.supi = Some(supi.clone());
-            }
+            ausf_ue.supi = supi;
             let identity = ausf_ue
                 .supi
                 .clone()
@@ -909,11 +899,8 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
             let eap_payload_b64 = nextgcore_crypt::base64::encode(&challenge.encode());
             ausf_ue.eap_session = Some(session);
 
-            if let Ok(context) = ctx.read() {
-                context.ue_begin_authentication(&ausf_ue);
-                if let Some(ref supi) = supi {
-                    context.ue_set_supi(ausf_ue.id, supi);
-                }
+            if !ctx.read().is_ok_and(|context| context.auth_start(&ausf_ue)) {
+                return not_stored();
             }
 
             let auth_ctx_id = ausf_ue.ctx_id.clone();
@@ -936,11 +923,10 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
                 .unwrap_or_else(|_| SbiResponse::with_status(201))
         }
         Err(e) => {
-            log::error!("Failed to get auth vector from UDM: {e}");
-            // Update context anyway
-            if let Ok(context) = ctx.read() {
-                context.ue_begin_authentication(&ausf_ue);
-            }
+            log::error!(
+                "[{}] Failed to get auth vector from UDM: {e}",
+                ausf_ue.ctx_id
+            );
             SbiResponse::with_status(503)
                 .with_json_body(&serde_json::json!({
                     "status": 503,
@@ -1017,11 +1003,19 @@ fn send_problem(status: u16, cause: &str, detail: &str) -> SbiResponse {
         .unwrap_or_else(|_| SbiResponse::with_status(status))
 }
 
-/// #1907: the answer to a request whose authCtxId a concurrent
-/// re-authentication retired while it ran: the resource is gone (TS 29.509
-/// §5.2.2.2.2), and nothing it computed was stored.
-fn retired_auth_ctx() -> SbiResponse {
-    send_not_found("Authentication context not found", None)
+/// The answer for an authCtxId the AUSF does not hold (TS 29.509 Table
+/// 6.1.7.3-1): unknown, ended, or removed while the request ran, in which case
+/// nothing it computed was stored.
+fn auth_ctx_not_found() -> SbiResponse {
+    send_not_found(
+        "Authentication context not found",
+        Some("CONTEXT_NOT_FOUND"),
+    )
+}
+
+/// The authentication could not be stored: the context lock is poisoned.
+fn not_stored() -> SbiResponse {
+    send_problem(500, "SYSTEM_FAILURE", "The authentication was not stored")
 }
 
 /// #1872/#1907: the verified identity of the NF calling, one rule for create
@@ -1141,16 +1135,21 @@ fn forbidden(detail: &str) -> SbiResponse {
     nextgcore_sbi::server::send_error(403, "Forbidden", detail, None)
 }
 
-/// #1872: refuse a caller that is not the NF that started `ue`'s current
-/// authentication. A context bound to an identity is acted on only by a caller
-/// proving that identity (compared case-insensitively, as NF Instance IDs are
-/// UUIDs); `403`, with nothing verified, reported to the UDM or zeroized. An
+/// #1872: refuse a caller that is not the NF that started authentication
+/// `ctx_id`, its `owner`. A context bound to an identity is acted on only by a
+/// caller proving that identity (compared case-insensitively, as NF Instance
+/// IDs are UUIDs); `403`, with nothing verified, reported to the UDM or zeroized. An
 /// unbound context (its creator proved no identity) binds nothing, but a
 /// caller whose identities conflict is refused either way (#1907). `Some` is
 /// the refusal to send.
-fn refuse_foreign_caller(ue: &crate::context::AusfUe, request: &SbiRequest) -> Option<SbiResponse> {
+fn refuse_foreign_caller(
+    ctx_id: &str,
+    owner: Option<&str>,
+    request: &SbiRequest,
+) -> Option<SbiResponse> {
     refuse_foreign_caller_with(
-        ue,
+        ctx_id,
+        owner,
         request,
         nextgcore_sbi::security::SbiProfile::resolve().is_production(),
     )
@@ -1161,23 +1160,23 @@ fn refuse_foreign_caller(ue: &crate::context::AusfUe, request: &SbiRequest) -> O
 /// caller that proved no identity under dev) is frozen, as `owner_binding` freezes
 /// an ownerless resource: no caller can show it started it.
 fn refuse_foreign_caller_with(
-    ue: &crate::context::AusfUe,
+    ctx_id: &str,
+    owner: Option<&str>,
     request: &SbiRequest,
     production: bool,
 ) -> Option<SbiResponse> {
     let caller = match caller_identity_with(request, production) {
         Ok(caller) => caller,
         Err(why) => {
-            log::debug!("authCtxId {} refused: {why}", ue.ctx_id);
+            log::debug!("authCtxId {ctx_id} refused: {why}");
             return Some(forbidden(&why));
         }
     };
-    let Some(owner) = ue.owner.as_deref() else {
+    let Some(owner) = owner else {
         if production {
             log::debug!(
-                "authCtxId {} refused: it has no verified owner and is frozen under the \
-                 production profile",
-                ue.ctx_id
+                "authCtxId {ctx_id} refused: it has no verified owner and is frozen under the \
+                 production profile"
             );
             return Some(forbidden(
                 "the authentication context has no verified owner, so no caller can be \
@@ -1193,8 +1192,7 @@ fn refuse_foreign_caller_with(
         return None;
     }
     log::debug!(
-        "authCtxId {} refused: started by NF {owner}, called by {}",
-        ue.ctx_id,
+        "authCtxId {ctx_id} refused: started by NF {owner}, called by {}",
         caller.as_deref().unwrap_or("an unverified caller")
     );
     Some(forbidden(
@@ -1251,57 +1249,121 @@ async fn refuse_authenticate(caller: Option<&str>, request: &SbiRequest) -> Opti
     }
 }
 
+/// What a Deregister may remove of a SUPI ([`deregister_scope`]).
+#[derive(Debug)]
+enum DeregisterScope {
+    /// The UDM's: all of it
+    All,
+    /// Another NF's: what this NF started
+    StartedBy(String),
+}
+
 /// #1907: who may Deregister a SUPI (TS 29.509 §5.2.2.3): "the NF Service
 /// Consumer (e.g. UDM)" clearing a stale security context. A caller with a
-/// verified identity must be the NF that started the UE's current
-/// authentication, or be a UDM ([`caller_has_type`], #1918/#1964): by its
-/// certificate's RFC 9310 NFTypes, or, reaching this AUSF through an SCP (whose
+/// verified identity must be the NF that started something held for the SUPI,
+/// and then it clears only that (#2642), or be a UDM ([`caller_has_type`],
+/// #1918/#1964): by its certificate's RFC 9310 NFTypes, or, reaching this AUSF through an SCP (whose
 /// certificate is the SCP's) or by token alone, by its NRF profile. Not by the
 /// `nausf-auth:ue-authentications` scope: the AMF holds it too (R31 M1). Any
 /// other AMF is refused, so it cannot purge another UE's KAUSF; a type that
 /// cannot be checked refuses. A caller with no verified identity is refused
-/// (#1928). `Some` is the refusal to send, before anything is removed.
-async fn refuse_deregister(
-    ue: Option<&crate::context::AusfUe>,
+/// (#1928). `Err` is the refusal to send, before anything is removed.
+async fn deregister_scope(
+    held: &crate::context::SupiAuths,
     request: &SbiRequest,
-) -> Option<SbiResponse> {
+) -> Result<DeregisterScope, Box<SbiResponse>> {
     // #1948: Deregister is the home UDM's (TS 29.509 §5.2.2.3) and so never
     // inter-PLMN: a SEPP-relayed one is refused.
     if relayed_by(request, "SEPP") {
-        return Some(forbidden(
+        return Err(Box::new(forbidden(
             "Deregister is the home UDM's (TS 29.509 §5.2.2.3); a SEPP relays only \
              inter-PLMN signalling",
-        ));
+        )));
     }
     let caller = match caller_identity(request) {
         Ok(caller) => caller,
-        Err(why) => return Some(forbidden(&why)),
+        Err(why) => return Err(Box::new(forbidden(&why))),
     };
-    let owner = ue.and_then(|ue| ue.owner.as_deref());
     // #1928: never anonymous, dev included. Deregister purges the SUPI's
     // SoR/UPU anchor, the latest KAUSF (TS 33.501 §6.14.1), whether or not an
     // authentication context is bound. No NextGCore NF calls it unauthenticated.
     let Some(caller) = caller else {
-        return Some(forbidden("Deregister needs a verified caller identity"));
+        return Err(Box::new(forbidden(
+            "Deregister needs a verified caller identity",
+        )));
     };
-    if owner.is_some_and(|o| o.eq_ignore_ascii_case(&caller)) {
-        return None;
+    if held.any_started_by(&caller) {
+        return Ok(DeregisterScope::StartedBy(caller));
     }
     // #1964 (R31 M1): the UDM, by NF type. Not by the ue-authentications scope,
     // which the AMF holds too (TS 29.509 OpenAPI), so it would admit every AMF.
     match caller_has_type(request, nextgcore_sbi::types::NfType::Udm).await {
-        Ok(()) => None,
+        Ok(()) => Ok(DeregisterScope::All),
         Err(why) => {
             log::debug!(
-                "Deregister refused: NF {caller} is not the context's owner, and not shown to \
-                 be the UDM: {why}"
+                "Deregister refused: NF {caller} started nothing held for the SUPI, and is not \
+                 shown to be the UDM: {why}"
             );
-            Some(forbidden(&format!(
+            Err(Box::new(forbidden(&format!(
                 "Deregister is for the UDM (TS 29.509 §5.2.2.3) or the NF that started the \
                  authentication: {why}"
-            )))
+            ))))
         }
     }
+}
+
+/// Store the result in `ue`, or get the one stored before
+/// ([`crate::AusfContext::ue_finish`]).
+fn finish_authentication(ue: &crate::AusfUe) -> Option<crate::context::Finished> {
+    ausf_self().read().ok()?.ue_finish(ue)
+}
+
+/// Notify the UDM of the authentication result (fire-and-forget).
+fn report_auth_result(ue: &crate::AusfUe, method: &'static str) {
+    let (Some(supi), Some(snn)) = (ue.supi.clone(), ue.serving_network_name.clone()) else {
+        return;
+    };
+    let success = ue.auth_result == crate::AuthResult::AuthenticationSuccess;
+    tokio::spawn(async move {
+        if let Err(e) = send_udm_auth_result(&supi, success, &snn, method).await {
+            log::warn!("Failed to notify UDM of {method} auth result: {e}");
+        }
+    });
+}
+
+/// End an EAP-AKA' session with the result in `ue`, whatever led to it: store
+/// it and report it to the UDM, both once (TS 33.501 §5.8a, #2646), and answer.
+/// Only a response that verifies gets the key.
+fn end_eap_session(ue: &crate::AusfUe, eap_id: u8) -> SbiResponse {
+    let Some(finished) = finish_authentication(ue) else {
+        return auth_ctx_not_found();
+    };
+    if finished.first {
+        report_auth_result(&finished.ue, "EAP_AKA_PRIME");
+    }
+    eap_result(&finished.ue, eap_id)
+}
+
+/// The answer that ends an EAP-AKA' session with the result in `ue`.
+/// ausfd-01, ausfd-04, TS 29.509 §6.1.6.2.8: kSeaf only on success; supi only
+/// on success and when the identity sent was a SUCI.
+fn eap_result(ue: &crate::AusfUe, eap_id: u8) -> SbiResponse {
+    let success = ue.auth_result == crate::AuthResult::AuthenticationSuccess;
+    // EAP-Success or EAP-Failure, with the identifier of the last EAP-Request
+    let packet = [if success { 3u8 } else { 4 }, eap_id, 0, 4];
+    let mut body = serde_json::json!({
+        "authResult": if success { "AUTHENTICATION_SUCCESS" } else { "AUTHENTICATION_FAILURE" },
+        "eapPayload": nextgcore_crypt::base64::encode(&packet),
+    });
+    if success {
+        body["kSeaf"] = crate::nudm_handler::bytes_to_hex(&ue.kseaf).into();
+        if ue.suci.starts_with("suci-") {
+            body["supi"] = serde_json::json!(ue.supi);
+        }
+    }
+    SbiResponse::with_status(200)
+        .with_json_body(&body)
+        .unwrap_or_else(|_| SbiResponse::with_status(200))
 }
 
 pub async fn handle_5g_aka_confirmation(auth_ctx_id: &str, request: &SbiRequest) -> SbiResponse {
@@ -1350,119 +1412,71 @@ pub async fn handle_5g_aka_confirmation(auth_ctx_id: &str, request: &SbiRequest)
     let mut ausf_ue = match ausf_ue {
         Some(ue) => ue,
         None => {
-            return send_not_found("Authentication context not found", None);
+            return auth_ctx_not_found();
         }
     };
     // #1872: only the NF that started this authentication may act on it,
     // checked before anything is verified, reported or changed.
-    if let Some(refused) = refuse_foreign_caller(&ausf_ue, request) {
+    if let Some(refused) = refuse_foreign_caller(auth_ctx_id, ausf_ue.owner.as_deref(), request) {
         return refused;
     }
 
-    // ausfd-03: null/absent resStar → 200 AUTHENTICATION_FAILURE (no kseaf, no supi)
-    // TS 29.509 §6.1.6.2.8: both kseaf and supi are conditional on authentication success.
-    if res_star_null_or_absent {
+    let matches = if let Some(res_star_hex) = res_star_hex_opt {
+        // RES* is authentication material: never logged.
+        log::info!("[{}] 5G-AKA Confirmation received", ausf_ue.ctx_id);
+
+        if ausf_ue.supi.is_none() {
+            return send_bad_request("No SUPI available for UE", Some("MISSING_SUPI"));
+        }
+
+        // Decode hex; genuinely malformed non-null hex → 400 INVALID_REQUEST
+        let res_star_bytes = crate::nudm_handler::hex_to_bytes(res_star_hex);
+        let Ok(res_star) = <[u8; 16]>::try_from(res_star_bytes) else {
+            return send_bad_request(
+                "Invalid ConfirmationData.resStar (bad hex or wrong length)",
+                Some("INVALID_REQUEST"),
+            );
+        };
+
+        // ausfd-02: the AUSF compares the received RES* directly against the stored
+        // XRES* using a constant-time comparison (TS 33.501 §6.1.3.2 step 11). The
+        // HRES*/HXRES* comparison (step 9) is the SEAF's job; HXRES* is computed only
+        // for the 201 `5gAuthData.hxresStar` body, not for this decision.
+        crate::nausf_handler::compare_res_star(&res_star, &ausf_ue.xres_star)
+    } else {
+        // ausfd-03: null/absent resStar → 200 AUTHENTICATION_FAILURE
         log::warn!(
             "[{}] 5G-AKA: resStar null/absent → AUTHENTICATION_FAILURE",
-            ausf_ue.suci
+            ausf_ue.ctx_id
         );
-        ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
-        if let Ok(context) = ctx.read() {
-            if !context.ue_update(&ausf_ue) {
-                // #1907: a re-authentication retired this authCtxId meanwhile.
-                return retired_auth_ctx();
-            }
-        }
-        if let (Some(supi), Some(snn)) =
-            (ausf_ue.supi.clone(), ausf_ue.serving_network_name.clone())
-        {
-            tokio::spawn(async move {
-                if let Err(e) = send_udm_auth_result(&supi, false, &snn, "5G_AKA").await {
-                    log::warn!("Failed to notify UDM of auth result: {e}");
-                }
-            });
-        }
-        return SbiResponse::with_status(200)
-            .with_json_body(&serde_json::json!({"authResult": "AUTHENTICATION_FAILURE"}))
-            .unwrap_or_else(|_| SbiResponse::with_status(200));
-    }
-
-    // resStar is present and non-null from here on
-    let res_star_hex = res_star_hex_opt.expect("value expected");
-    // RES* is authentication material: never logged.
-    log::info!("[{}] 5G-AKA Confirmation received", ausf_ue.suci);
-
-    if ausf_ue.supi.is_none() {
-        return send_bad_request("No SUPI available for UE", Some("MISSING_SUPI"));
-    }
-
-    // Decode hex; genuinely malformed non-null hex → 400 INVALID_REQUEST
-    let res_star_bytes = crate::nudm_handler::hex_to_bytes(res_star_hex);
-    if res_star_bytes.len() != 16 {
-        return send_bad_request(
-            "Invalid ConfirmationData.resStar (bad hex or wrong length)",
-            Some("INVALID_REQUEST"),
-        );
-    }
-
-    let mut res_star = [0u8; 16];
-    res_star.copy_from_slice(&res_star_bytes);
-
-    // ausfd-02: the AUSF compares the received RES* directly against the stored
-    // XRES* using a constant-time comparison (TS 33.501 §6.1.3.2 step 11). The
-    // HRES*/HXRES* comparison (step 9) is the SEAF's job; HXRES* is computed only
-    // for the 201 `5gAuthData.hxresStar` body, not for this decision.
-    if crate::nausf_handler::compare_res_star(&res_star, &ausf_ue.xres_star) {
-        ausf_ue.auth_result = crate::AuthResult::AuthenticationSuccess;
-        log::info!("[{}] 5G-AKA authentication succeeded", ausf_ue.suci);
-    } else {
-        ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
-        log::warn!(
-            "[{}] 5G-AKA authentication failed (RES* != XRES*)",
-            ausf_ue.suci
-        );
-    }
-
-    let auth_success = ausf_ue.auth_result == crate::AuthResult::AuthenticationSuccess;
+        false
+    };
 
     // ausfd-01: calculate KSEAF only on authentication success.
     // TS 29.509 §6.1.6.2.8: kseaf is conditional "if authentication is successful".
-    if auth_success {
+    if matches {
+        ausf_ue.auth_result = crate::AuthResult::AuthenticationSuccess;
         ausf_ue.calculate_kseaf();
+    } else {
+        ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
     }
 
-    // Update UE in context
-    if let Ok(context) = ctx.read() {
-        if !context.ue_update(&ausf_ue) {
-            // #1907: a re-authentication retired this authCtxId meanwhile.
-            return retired_auth_ctx();
-        }
-        // F-02 / TS 33.501 §6.14.1 (and §6.15 for UPU): a SoR/UPU-capable AUSF
-        // "shall store the latest K_AUSF after the completion of the latest
-        // primary authentication". The anchor store is separate from the auth
-        // context and survives its deletion; counters reset to 0x0001 only
-        // when this KAUSF is genuinely new (§6.14.2.3/§6.15.2.2 — a
-        // retransmitted confirmation must not reset them).
+    // F-02 / TS 33.501 §6.14.1 (and §6.15 for UPU): a success also stores its
+    // KAUSF as the SUPI's latest, once. A repeated confirmation is not reported
+    // to the UDM again, and gets the key only for the right RES* (#2642).
+    let Some(finished) = finish_authentication(&ausf_ue) else {
+        return auth_ctx_not_found();
+    };
+    let ausf_ue = finished.ue;
+    let auth_success = ausf_ue.auth_result == crate::AuthResult::AuthenticationSuccess;
+    if finished.first {
         if auth_success {
-            if let Some(supi) = ausf_ue.supi.as_deref() {
-                context.anchor_refresh(supi, &ausf_ue.kausf);
-            }
+            log::info!("[{}] 5G-AKA authentication succeeded", ausf_ue.ctx_id);
+        } else {
+            log::warn!("[{}] 5G-AKA authentication failed", ausf_ue.ctx_id);
         }
+        report_auth_result(&ausf_ue, "5G_AKA");
     }
-
-    // Notify UDM of authentication result (fire-and-forget)
-    let supi_for_udm = ausf_ue.supi.clone().expect("value expected");
-    let snn_for_udm = ausf_ue
-        .serving_network_name
-        .clone()
-        .expect("value expected");
-    tokio::spawn(async move {
-        if let Err(e) =
-            send_udm_auth_result(&supi_for_udm, auth_success, &snn_for_udm, "5G_AKA").await
-        {
-            log::warn!("Failed to notify UDM of auth result: {e}");
-        }
-    });
 
     // ausfd-01, ausfd-04: build response body conditionally.
     // TS 29.509 §6.1.6.2.8 Table 6.1.6.2.8-1:
@@ -1535,12 +1549,12 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
     let mut ausf_ue = match ausf_ue {
         Some(ue) => ue,
         None => {
-            return send_not_found("Authentication context not found", None);
+            return auth_ctx_not_found();
         }
     };
     // #1872: only the NF that started this authentication may act on it,
     // checked before anything is verified, reported or changed.
-    if let Some(refused) = refuse_foreign_caller(&ausf_ue, request) {
+    if let Some(refused) = refuse_foreign_caller(auth_ctx_id, ausf_ue.owner.as_deref(), request) {
         return refused;
     }
 
@@ -1598,26 +1612,17 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
                     KdfNegotiation::BiddingDown | KdfNegotiation::Unsupported(_) => {
                         log::warn!(
                             "[{}] EAP-AKA' rejected: KDF/bidding negotiation failure",
-                            ausf_ue.suci
+                            ausf_ue.ctx_id
                         );
                         ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
                         ausf_ue.eap_session = Some(session);
-                        if let Ok(context) = ctx.read() {
-                            if !context.ue_update(&ausf_ue) {
-                                // #1907: a re-authentication retired this authCtxId meanwhile.
-                                return retired_auth_ctx();
-                            }
-                        }
-                        let eap_failure = vec![4u8, eap_id, 0, 4];
-                        return SbiResponse::with_status(200)
-                            .with_json_body(&serde_json::json!({
-                                "authResult": "AUTHENTICATION_FAILURE",
-                                "eapPayload": nextgcore_crypt::base64::encode(&eap_failure)
-                            }))
-                            .unwrap_or_else(|_| SbiResponse::with_status(200));
+                        return end_eap_session(&ausf_ue, eap_id);
                     }
                     KdfNegotiation::Renegotiate(kdf) => {
-                        log::info!("[{}] EAP-AKA' renegotiating AT_KDF -> {kdf}", ausf_ue.suci);
+                        log::info!(
+                            "[{}] EAP-AKA' renegotiating AT_KDF -> {kdf}",
+                            ausf_ue.ctx_id
+                        );
                         session.offered_kdf = kdf;
                         session.kdf_renegotiated = true;
                         session.identifier = session.identifier.wrapping_add(1);
@@ -1626,8 +1631,7 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
                         ausf_ue.eap_session = Some(session);
                         if let Ok(context) = ctx.read() {
                             if !context.ue_update(&ausf_ue) {
-                                // #1907: a re-authentication retired this authCtxId meanwhile.
-                                return retired_auth_ctx();
+                                return auth_ctx_not_found();
                             }
                         }
                         return SbiResponse::with_status(200)
@@ -1655,112 +1659,40 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
                 ausf_ue.auth_result = crate::AuthResult::AuthenticationSuccess;
                 ausf_ue.kausf = session.kausf;
                 ausf_ue.calculate_kseaf();
-                log::info!("[{}] EAP-AKA' authentication succeeded", ausf_ue.suci);
+                log::info!("[{}] EAP-AKA' authentication succeeded", ausf_ue.ctx_id);
             } else {
                 ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
                 log::warn!(
                     "[{}] EAP-AKA' authentication failed (AT_MAC or RES mismatch)",
-                    ausf_ue.suci
+                    ausf_ue.ctx_id
                 );
             }
             ausf_ue.eap_session = Some(session);
 
-            if let Ok(context) = ctx.read() {
-                if !context.ue_update(&ausf_ue) {
-                    // #1907: a re-authentication retired this authCtxId meanwhile.
-                    return retired_auth_ctx();
-                }
-                // F-02 / TS 33.501 §6.14.1: store the latest KAUSF after the
-                // completion of the latest primary authentication (EAP-AKA'
-                // success path; kausf comes from the RFC 5448/9048 key
-                // schedule via session.kausf above). Same-KAUSF refreshes do
-                // not reset the SoR/UPU counters (§6.14.2.3/§6.15.2.2).
-                if auth_success {
-                    if let Some(supi) = ausf_ue.supi.as_deref() {
-                        context.anchor_refresh(supi, &ausf_ue.kausf);
-                    }
-                }
-            }
-
-            // Notify UDM of the authentication result (fire-and-forget)
-            if let Some(supi) = ausf_ue.supi.clone() {
-                if let Some(snn) = ausf_ue.serving_network_name.clone() {
-                    let ok = auth_success;
-                    tokio::spawn(async move {
-                        if let Err(e) = send_udm_auth_result(&supi, ok, &snn, "EAP_AKA_PRIME").await
-                        {
-                            log::warn!("Failed to notify UDM of EAP auth result: {e}");
-                        }
-                    });
-                }
-            }
-
-            if auth_success {
-                // EAP-Success keeps the identifier of the last EAP-Request
-                let eap_success = vec![3u8, eap_id, 0, 4];
-                // ausfd-01, ausfd-04: build response body conditionally.
-                // TS 29.509 §6.1.6.2.8: kSeaf conditional on success; supi conditional
-                // on success AND original identity was a SUCI.
-                let mut eap_body = serde_json::Map::new();
-                eap_body.insert(
-                    "authResult".to_string(),
-                    serde_json::json!("AUTHENTICATION_SUCCESS"),
-                );
-                eap_body.insert(
-                    "kSeaf".to_string(),
-                    serde_json::json!(crate::nudm_handler::bytes_to_hex(&ausf_ue.kseaf)),
-                );
-                if ausf_ue.suci.starts_with("suci-") {
-                    eap_body.insert("supi".to_string(), serde_json::json!(ausf_ue.supi));
-                }
-                eap_body.insert(
-                    "eapPayload".to_string(),
-                    serde_json::json!(nextgcore_crypt::base64::encode(&eap_success)),
-                );
-                SbiResponse::with_status(200)
-                    .with_json_body(&serde_json::Value::Object(eap_body))
-                    .unwrap_or_else(|_| SbiResponse::with_status(200))
-            } else {
-                let eap_failure = vec![4u8, eap_id, 0, 4];
-                SbiResponse::with_status(200)
-                    .with_json_body(&serde_json::json!({
-                        "authResult": "AUTHENTICATION_FAILURE",
-                        "eapPayload": nextgcore_crypt::base64::encode(&eap_failure)
-                    }))
-                    .unwrap_or_else(|_| SbiResponse::with_status(200))
-            }
+            end_eap_session(&ausf_ue, eap_id)
         }
         // Authentication-Reject (subtype=2)
         2 => {
             ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
-            if let Ok(context) = ctx.read() {
-                if !context.ue_update(&ausf_ue) {
-                    // #1907: a re-authentication retired this authCtxId meanwhile.
-                    return retired_auth_ctx();
-                }
-            }
-
-            let eap_failure = vec![4u8, eap_id, 0, 4];
-            SbiResponse::with_status(200)
-                .with_json_body(&serde_json::json!({
-                    "authResult": "AUTHENTICATION_FAILURE",
-                    "eapPayload": nextgcore_crypt::base64::encode(&eap_failure)
-                }))
-                .unwrap_or_else(|_| SbiResponse::with_status(200))
+            end_eap_session(&ausf_ue, eap_id)
         }
         // Synchronization-Failure (subtype=4): extract AT_AUTS, resync with
         // the UDM (TS 33.102 §6.3.5) and issue a fresh challenge.
         4 => {
             log::info!(
                 "[{}] EAP-AKA' synchronization failure, resyncing with UDM",
-                ausf_ue.suci
+                ausf_ue.ctx_id
             );
-            let packet = crate::eap_aka_prime::EapPacket::decode(&eap_bytes);
-            let auts = packet.as_ref().and_then(|p| {
-                p.find_attribute(crate::eap_aka_prime::AkaPrimeAttribute::AtAuts)
-                    .filter(|d| d.len() >= 14)
-                    .map(|d| d[..14].to_vec())
-            });
+            // #2648: a packet that is not well formed fails the authentication,
+            // as one with a wrong AT_MAC does.
+            let Some(packet) = crate::eap_aka_prime::EapPacket::decode(&eap_bytes) else {
+                ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
+                return end_eap_session(&ausf_ue, eap_id);
+            };
+            let auts = packet
+                .find_attribute(crate::eap_aka_prime::AkaPrimeAttribute::AtAuts)
+                .filter(|d| d.len() >= 14)
+                .map(|d| d[..14].to_vec());
             let auts = match auts {
                 Some(a) => a,
                 None => {
@@ -1799,8 +1731,7 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
 
                     if let Ok(context) = ctx.read() {
                         if !context.ue_update(&ausf_ue) {
-                            // #1907: a re-authentication retired this authCtxId meanwhile.
-                            return retired_auth_ctx();
+                            return auth_ctx_not_found();
                         }
                     }
 
@@ -1818,11 +1749,11 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
                         .unwrap_or_else(|_| SbiResponse::with_status(200))
                 }
                 Ok(_) => {
-                    log::error!("[{}] UDM returned non-EAP AV on resync", ausf_ue.suci);
+                    log::error!("[{}] UDM returned non-EAP AV on resync", ausf_ue.ctx_id);
                     send_problem(500, "UNSPECIFIED", "UDM returned non-EAP AV on resync")
                 }
                 Err(e) => {
-                    log::error!("[{}] Resync with UDM failed: {e}", ausf_ue.suci);
+                    log::error!("[{}] Resync with UDM failed: {e}", ausf_ue.ctx_id);
                     send_problem(403, "AUTHENTICATION_REJECTED", "Resynchronization failed")
                 }
             }
@@ -1850,49 +1781,32 @@ pub async fn handle_auth_context_delete(auth_ctx_id: &str, request: &SbiRequest)
     // Nausf_SoRProtection/Nausf_UPUProtection keep working after the AMF
     // deletes the authentication context. §6.1.4.1a's zeroization is scoped
     // to the authentication context (AusfUe) only.
+    //
+    // #2642: the AMF may send it at purge, hours after the context ended. The
+    // owner is known as long as this authentication's KAUSF is the latest.
     let ctx = ausf_self();
-
-    let ue_id = {
-        if let Ok(context) = ctx.read() {
-            context.ue_find_by_ctx_id(auth_ctx_id)
-        } else {
-            None
-        }
+    let Some(owner) = ctx
+        .read()
+        .ok()
+        .and_then(|context| context.auth_owner(auth_ctx_id))
+    else {
+        return auth_ctx_not_found();
     };
-
-    let ue_id = match ue_id {
-        Some(ue) => {
-            // #1872: only the NF that started this authentication may delete
-            // it, checked before anything is removed or zeroized.
-            if let Some(refused) = refuse_foreign_caller(&ue, request) {
-                return refused;
-            }
-            ue.id
-        }
-        None => {
-            return send_not_found("Authentication context not found", None);
-        }
-    };
-
-    // #1928: only while the authentication checked above is still current: a
-    // re-authentication by another AMF in between keeps its context (404).
-    let removed = {
-        if let Ok(context) = ctx.read() {
-            context.ue_remove_if_ctx(ue_id, auth_ctx_id)
-        } else {
-            None
-        }
-    };
-
-    match removed {
-        Some(mut ue) => {
-            // Zeroize the removed context's keys before it is dropped.
-            ue.zeroize();
-            log::info!("[{}] Authentication context deleted and zeroized", ue.suci);
-            SbiResponse::with_status(204)
-        }
-        None => send_not_found("Authentication context not found", None),
+    // #1872: only the NF that started this authentication may delete it,
+    // checked before anything is removed or zeroized.
+    if let Some(refused) = refuse_foreign_caller(auth_ctx_id, owner.as_deref(), request) {
+        return refused;
     }
+    // #1928: an authCtxId names one authentication for good, so this cannot
+    // reach one that another AMF started meanwhile.
+    if !ctx
+        .read()
+        .is_ok_and(|context| context.auth_delete(auth_ctx_id))
+    {
+        return auth_ctx_not_found();
+    }
+    log::info!("Authentication {auth_ctx_id} deleted");
+    SbiResponse::with_status(204)
 }
 
 /// Validate the UDM AuthenticationInfoResult `avType` against the selected
@@ -2273,14 +2187,14 @@ const AUSF_SERVICES: &[(nextgcore_sbi::types::SbiServiceType, &[&str])] = &[
 /// 6.1.6.2.3-1 NOTE 11), so the NRF grants it to that type only. The UDM
 /// Deregisters (TS 29.509 §5.2.2.3) and, reaching the AUSF through an SCP,
 /// presents the SCP's certificate, so its type is proven by the NRF's grant of
-/// this scope instead ([`refuse_deregister`]). Spelling: the vendored OpenAPI's
+/// this scope instead ([`deregister_scope`]). Spelling: the vendored OpenAPI's
 /// (`nextgcore_sbi::resource_scope`).
 ///
 /// #1964: the vendored TS 29.509 OpenAPI defines this scope for the whole
 /// ue-authentications collection (authenticate, 5g-aka-confirmation,
 /// eap-session, deregister), so the AMF holds it as the UDM does. It therefore
 /// tells no AMF from a UDM: which operation a caller may invoke is decided by
-/// its NF type ([`refuse_authenticate`], [`refuse_deregister`]).
+/// its NF type ([`refuse_authenticate`], [`deregister_scope`]).
 const AUSF_RESOURCE_SCOPES: &[(&str, &str, &str)] = &[
     (
         "nausf-auth",
@@ -2697,6 +2611,15 @@ async fn run_event_loop_async(
         // Poll with a reasonable interval
         tokio::time::sleep(Duration::from_millis(100)).await;
 
+        // #2642: authentications nobody finished, and finished ones
+        let ended = ausf_self()
+            .read()
+            .map(|context| context.remove_ended())
+            .unwrap_or(0);
+        if ended > 0 {
+            log::debug!("{ended} ended authentications removed");
+        }
+
         // Process timer expirations and dispatch to state machine
         let expired = timer_mgr.process_expired();
         for entry in expired {
@@ -2733,6 +2656,16 @@ mod tests {
     use super::*;
 
     use super::TEST_MUTEX;
+    use crate::ausf_context_init;
+
+    /// Seed a running authentication of `supi` started by `owner`.
+    fn seed_auth(suci: &str, supi: &str, owner: Option<&str>) -> crate::AusfUe {
+        let mut ue = crate::AusfUe::new(suci);
+        ue.supi = Some(supi.into());
+        ue.owner = owner.map(str::to_string);
+        assert!(ausf_self().read().unwrap().auth_start(&ue));
+        ue
+    }
 
     /// Initiate a 5G-AKA authentication session and return the confirmation href
     /// and the RAND bytes needed to compute a valid RES*.
@@ -2785,7 +2718,10 @@ mod tests {
         assert_eq!(args.sbi_addr, None);
         assert_eq!(args.sbi_port, None);
         assert!(!args.tls);
-        assert_eq!(args.max_ue, 1024);
+        assert_eq!(args.limits(), AusfLimits::default());
+        assert_eq!(args.max_ue, 4096);
+        assert_eq!(args.max_kausf, 65536);
+        assert_eq!((args.auth_timeout, args.auth_retention), (60, 30));
     }
 
     #[test]
@@ -2802,7 +2738,23 @@ mod tests {
             "8080",
             "--max-ue",
             "2048",
+            "--max-kausf",
+            "500000",
+            "--auth-timeout",
+            "90",
+            "--auth-retention",
+            "0",
         ]);
+        assert_eq!(
+            args.limits(),
+            AusfLimits {
+                max_ue: 2048,
+                max_kausf: 500_000,
+                auth_timeout: Duration::from_secs(90),
+                auth_retention: Duration::ZERO,
+            }
+        );
+        assert!(Args::try_parse_from(["nextgcore-ausfd", "--auth-timeout", "0"]).is_err());
         assert_eq!(args.config, "/custom/ausf.yaml");
         assert_eq!(args.log_level.as_deref(), Some("debug"));
         assert_eq!(args.sbi_addr.as_deref(), Some("0.0.0.0"));
@@ -3059,24 +3011,6 @@ mod tests {
             let res_star =
                 nextgcore_crypt::kdf::nextgcore_kdf_xres_star(&ck, &ik, TEST_SNN, &rand, &res);
 
-            // Wrong RES* first -> AUTHENTICATION_FAILURE
-            let resp = client
-                .put_json(
-                    href,
-                    &serde_json::json!({
-                        "resStar": "00000000000000000000000000000000"
-                    }),
-                )
-                .await
-                .expect("send");
-            assert_eq!(resp.status, 200);
-            let conf: serde_json::Value =
-                serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-            assert_eq!(
-                conf.get("authResult").and_then(|v| v.as_str()),
-                Some("AUTHENTICATION_FAILURE")
-            );
-
             // Correct RES* -> AUTHENTICATION_SUCCESS with KSEAF
             let resp = client
                 .put_json(
@@ -3101,6 +3035,25 @@ mod tests {
             );
             let kseaf_hex = conf.get("kseaf").and_then(|v| v.as_str()).expect("kseaf");
             assert_eq!(kseaf_hex.len(), 64);
+
+            // A wrong RES* after it -> AUTHENTICATION_FAILURE, no KSEAF (#2642)
+            let resp = client
+                .put_json(
+                    href,
+                    &serde_json::json!({
+                        "resStar": "00000000000000000000000000000000"
+                    }),
+                )
+                .await
+                .expect("send");
+            assert_eq!(resp.status, 200);
+            let conf: serde_json::Value =
+                serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                conf.get("authResult").and_then(|v| v.as_str()),
+                Some("AUTHENTICATION_FAILURE")
+            );
+            assert!(conf.get("kseaf").is_none());
 
             // ---- EAP-AKA' success ----
             let resp = client
@@ -3307,6 +3260,29 @@ mod tests {
                 Some(crate::nudm_handler::bytes_to_hex(&ue_kseaf).as_str()),
                 "AUSF KSEAF must match the UE-derived KSEAF"
             );
+
+            // #2642: after the success, a response with a wrong RES or a wrong
+            // AT_MAC gets no key; the right one gets the same answer again.
+            let ctx_id = eap_href.rsplit('/').nth(1).expect("authCtxId");
+            let mut bad_mac = good_response.clone();
+            *bad_mac.last_mut().unwrap() ^= 1;
+            let bad_res = build_eap_response2(&[0xFF; 8], challenge.identifier);
+            for (packet, right) in [(&bad_res, false), (&bad_mac, false), (&good_response, true)] {
+                let payload = nextgcore_crypt::base64::encode(packet);
+                let req = SbiRequest::default().with_body(
+                    serde_json::json!({ "eapPayload": payload }).to_string(),
+                    "application/json",
+                );
+                let r = handle_eap_session(ctx_id, &req).await;
+                let body: serde_json::Value =
+                    serde_json::from_str(r.http.content.as_deref().unwrap()).unwrap();
+                if right {
+                    assert_eq!(body, sess);
+                } else {
+                    assert_eq!(body["authResult"], "AUTHENTICATION_FAILURE");
+                    assert!(body.get("kSeaf").is_none() && body.get("supi").is_none());
+                }
+            }
 
             // #1334: the verdicts above are counted from their authResult
             // (REVERT-VERIFIED: without `crate::metrics::observe` in
@@ -3657,7 +3633,7 @@ mod tests {
             let ue = guard
                 .ue_add("suci-0-001-01-0000-0-0-7777777701")
                 .expect("ue_add");
-            ue.ctx_id
+            ue.ctx_id.clone()
         };
 
         // Present before delete.
@@ -3901,12 +3877,13 @@ mod tests {
         assert_ne!(a.ctx_id, b.ctx_id);
         assert!(ctx.ue_find_by_ctx_id(&a.ctx_id).is_some());
         // The pool index is not an authCtxId any more.
-        assert!(ctx.ue_find_by_ctx_id(&a.id.to_string()).is_none());
+        assert!(ctx.ue_find_by_ctx_id("0").is_none());
         assert!(ctx.ue_find_by_ctx_id("1").is_none());
     }
 
     /// The whole flow through the production handlers against a mock UDM:
-    /// - a re-authentication gets a new authCtxId and retires the old one;
+    /// - a second authentication gets an authCtxId of its own, and the RES* of
+    ///   one does not confirm the other (#2642);
     /// - another AMF's confirmation or DELETE is refused 403 with nothing
     ///   applied (no result, no KSEAF, no anchor, context still there);
     /// - the creating AMF confirms and deletes, also through an SCP whose
@@ -3914,8 +3891,6 @@ mod tests {
     ///
     /// REVERT-VERIFIED: with `refuse_foreign_caller` returning `None`, AMF B's
     /// confirmation succeeds and the first 403 assertion fails; with
-    /// `ausf_ue.ctx_id` no longer re-minted per authentication, the second
-    /// authentication reuses the first authCtxId and its assertion fails; with
     /// the owner not recorded, AMF B is admitted.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
@@ -3943,8 +3918,13 @@ mod tests {
             let (first, _) = authenticate_1872(supi, amf_a()).await;
             let (ctx_id, rand) = authenticate_1872(supi, amf_a()).await;
             assert_ne!(first, ctx_id, "a new authentication is a new resource");
-            let stale = handle_5g_aka_confirmation(&first, &confirm_req_1872(&rand, amf_a())).await;
-            assert_eq!(stale.status, 404, "the retired authCtxId finds nothing");
+            let other = handle_5g_aka_confirmation(&first, &confirm_req_1872(&rand, amf_a())).await;
+            assert_eq!(other.status, 200);
+            assert!(other
+                .http
+                .content
+                .unwrap()
+                .contains("AUTHENTICATION_FAILURE"));
             let ue = ausf_self()
                 .read()
                 .unwrap()
@@ -4030,44 +4010,48 @@ mod tests {
     // #1907: R26's #1905 minors.
     // ====================================================================
 
-    /// (1) A copy read before a re-authentication cannot revive the retired
-    /// authCtxId, or its old owner, by being written back.
-    ///
-    /// REVERT-VERIFIED: with `ue_update` allowed to change the authCtxId (the
-    /// `new_authentication` guard removed), the stale write succeeds, the old
-    /// id resolves again and the first assertion fails.
+    /// (1) A copy read before the authentication went cannot revive its
+    /// authCtxId, or its old owner, by being written back: neither after AMF B
+    /// authenticated the UE again, nor after a DELETE.
     #[test]
     fn a_stale_copy_cannot_revive_a_retired_auth_ctx_id_1907() {
         let mut ctx = crate::context::AusfContext::new();
         ctx.init(8);
-        let mut first = ctx.ue_add("suci-0-001-01-0000-0-0-1907000001").unwrap();
+        let supi = "imsi-001010000019071";
+        let mut first = crate::AusfUe::new("suci-0-001-01-0000-0-0-1907000001");
+        first.supi = Some(supi.into());
         first.owner = Some(AMF_A_1872.into());
-        assert!(ctx.ue_begin_authentication(&first));
-        let stale = ctx.ue_find_by_ctx_id(&first.ctx_id).unwrap();
+        assert!(ctx.auth_start(&first));
+        assert!(ctx.ue_update(&first), "a write-back of a current one works");
+        let mut stale = ctx.ue_find_by_ctx_id(&first.ctx_id).unwrap();
+        first.auth_result = crate::AuthResult::AuthenticationFailure;
+        assert!(ctx.ue_finish(&first).is_some());
 
-        // A re-authentication by AMF B retires the first authCtxId...
-        let mut second = stale.clone();
-        second.ctx_id = crate::context::new_auth_ctx_id();
+        // An authentication by AMF B retires the finished one...
+        let mut second = crate::AusfUe::new("suci-0-001-01-0000-0-0-1907000004");
+        second.supi = Some(supi.into());
         second.owner = Some(AMF_B_1872.into());
-        assert!(ctx.ue_begin_authentication(&second));
+        assert!(ctx.auth_start(&second));
 
         // ...and the request that read the first one writes back late.
-        assert!(
-            !ctx.ue_update(&stale),
-            "a write-back for a retired authCtxId is refused"
-        );
-        assert!(
-            ctx.ue_find_by_ctx_id(&first.ctx_id).is_none(),
-            "not revived"
-        );
+        let refused = |ue: &mut crate::AusfUe| {
+            assert!(!ctx.ue_update(ue), "a step is refused");
+            ue.auth_result = crate::AuthResult::AuthenticationSuccess;
+            assert!(ctx.ue_finish(ue).is_none(), "a result is refused");
+            assert!(ctx.ue_find_by_ctx_id(&ue.ctx_id).is_none(), "not revived");
+            assert!(ctx.anchor_lookup_kausf(supi).is_none(), "no KAUSF stored");
+        };
+        refused(&mut stale);
         let current = ctx.ue_find_by_ctx_id(&second.ctx_id).expect("current");
         assert_eq!(
             current.owner.as_deref(),
             Some(AMF_B_1872),
             "owner unchanged"
         );
-        // A write-back of the current one still works.
-        assert!(ctx.ue_update(&current));
+
+        // The same after a DELETE.
+        assert!(ctx.auth_delete(&second.ctx_id));
+        refused(&mut second);
     }
 
     /// (2) A token `sub` naming another NF than the caller's own certificate is
@@ -4168,10 +4152,11 @@ mod tests {
         let unbound = ctx.ue_add("suci-0-001-01-0000-0-0-2065000001").unwrap();
         assert!(unbound.owner.is_none());
         let caller = as_amf_1872(SbiRequest::default(), Some(AMF_A_1872), None);
-        let refused = refuse_foreign_caller_with(&unbound, &caller, true).expect("frozen");
+        let refused =
+            refuse_foreign_caller_with(&unbound.ctx_id, None, &caller, true).expect("frozen");
         assert_eq!(refused.status, 403);
         assert!(
-            refuse_foreign_caller_with(&unbound, &caller, false).is_none(),
+            refuse_foreign_caller_with(&unbound.ctx_id, None, &caller, false).is_none(),
             "dev: open"
         );
     }
@@ -4211,13 +4196,7 @@ mod tests {
         ausf_context_init(128);
         let supi = "imsi-001010000001907";
         let seed = || {
-            let ctx = ausf_self();
-            let guard = ctx.read().unwrap();
-            let mut ue = guard.ue_add("suci-0-001-01-0000-0-0-1907000003").unwrap();
-            ue.supi = Some(supi.into());
-            ue.owner = Some(AMF_A_1872.into());
-            assert!(guard.ue_begin_authentication(&ue));
-            guard.ue_set_supi(ue.id, supi);
+            seed_auth("suci-0-001-01-0000-0-0-1907000003", supi, Some(AMF_A_1872));
         };
         let deregister = |caller: SbiRequest| {
             caller.with_body(
@@ -4380,15 +4359,7 @@ mod tests {
         let _lock = TEST_MUTEX.lock().await;
         ausf_context_init(128);
         let supi = "imsi-001010000001918";
-        let ctx = ausf_self();
-        {
-            let guard = ctx.read().unwrap();
-            let mut ue = guard.ue_add("suci-0-001-01-0000-0-0-1918000001").unwrap();
-            ue.supi = Some(supi.into());
-            ue.owner = Some(AMF_A_1872.into());
-            assert!(guard.ue_begin_authentication(&ue));
-            guard.ue_set_supi(ue.id, supi);
-        }
+        seed_auth("suci-0-001-01-0000-0-0-1918000001", supi, Some(AMF_A_1872));
         let held = || ausf_self().read().unwrap().ue_find_by_supi(supi).is_some();
         const SCOPE: &str = "nausf-auth nausf-auth:ue-authentications";
         let scp_cert = "19180000-0000-4000-8000-0000000000c1";
@@ -4574,11 +4545,7 @@ mod tests {
                 let r = handle_ue_authentication(&auth(req, snn)).await;
                 assert_eq!(r.status, 403, "{what}: {:?}", r.http.content);
             }
-            assert!(ausf_self()
-                .read()
-                .unwrap()
-                .ue_find_by_suci_or_supi(supi)
-                .is_none());
+            assert!(ausf_self().read().unwrap().ue_find_by_suci(supi).is_none());
 
             let (ctx_id, rand) = authenticate_1872(supi, roaming()).await;
             let ue = ausf_self()
@@ -4629,37 +4596,32 @@ mod tests {
         assert_eq!(caller_identity(&scp).unwrap().as_deref(), Some(AMF_A_1872));
     }
 
-    /// (2) A DELETE checked against one authentication cannot remove the one
-    /// another AMF started in between.
-    ///
-    /// REVERT-VERIFIED: with `ue_remove_if_ctx` ignoring the authCtxId (plain
-    /// `ue_remove`), the re-authenticated context is removed and the first
-    /// assertion fails.
+    /// (2) Deleting one authentication cannot remove the one another AMF
+    /// started for the same SUPI.
     #[test]
     fn a_removal_spares_an_authentication_started_meanwhile_1928() {
         let mut ctx = crate::context::AusfContext::new();
         ctx.init(8);
-        let mut ue = ctx.ue_add("suci-0-001-01-0000-0-0-1928000001").unwrap();
-        ue.owner = Some(AMF_A_1872.into());
-        assert!(ctx.ue_begin_authentication(&ue));
-        let checked = ue.ctx_id.clone();
-
-        // AMF B re-authenticates between the DELETE's check and its removal.
-        let mut reauth = ue.clone();
-        reauth.ctx_id = crate::context::new_auth_ctx_id();
-        reauth.owner = Some(AMF_B_1872.into());
-        assert!(ctx.ue_begin_authentication(&reauth));
-
-        assert!(
-            ctx.ue_remove_if_ctx(ue.id, &checked).is_none(),
-            "the checked authentication is gone, so nothing is removed"
-        );
-        let current = ctx
-            .ue_find_by_ctx_id(&reauth.ctx_id)
-            .expect("B's context stays");
-        assert_eq!(current.owner.as_deref(), Some(AMF_B_1872));
-        assert!(ctx.ue_remove_if_ctx(ue.id, &reauth.ctx_id).is_some());
-        assert!(ctx.ue_find_by_ctx_id(&reauth.ctx_id).is_none());
+        let mut a = crate::AusfUe::new("suci-0-001-01-0000-0-0-1928000001");
+        a.supi = Some("imsi-001010000019281".into());
+        a.owner = Some(AMF_A_1872.into());
+        let mut b = a.clone();
+        b.ctx_id = crate::context::new_auth_ctx_id();
+        b.owner = Some(AMF_B_1872.into());
+        assert!(ctx.auth_start(&a));
+        // AMF B authenticates between the DELETE's check and its removal.
+        assert_eq!(ctx.auth_owner(&a.ctx_id), Some(Some(AMF_A_1872.into())));
+        assert!(ctx.auth_start(&b));
+        assert!(ctx.auth_delete(&a.ctx_id));
+        assert!(!ctx.auth_delete(&a.ctx_id), "gone for good");
+        assert!(ctx.ue_find_by_ctx_id(&a.ctx_id).is_none());
+        for current in [
+            ctx.ue_find_by_ctx_id(&b.ctx_id),
+            ctx.ue_find_by_supi("imsi-001010000019281"),
+        ] {
+            let current = current.expect("B's context stays");
+            assert_eq!(current.owner.as_deref(), Some(AMF_B_1872));
+        }
     }
 
     /// (3) An anonymous Deregister purges nothing, even of an unbound context
@@ -4678,11 +4640,8 @@ mod tests {
             let ctx = ausf_self();
             let guard = ctx.read().unwrap();
             guard.anchor_refresh(supi, &[7u8; 32]);
-            let mut ue = guard.ue_add("suci-0-001-01-0000-0-0-1928000002").unwrap();
-            ue.supi = Some(supi.into());
-            assert!(guard.ue_begin_authentication(&ue)); // unbound: no owner
-            guard.ue_set_supi(ue.id, supi);
         }
+        seed_auth("suci-0-001-01-0000-0-0-1928000002", supi, None); // unbound
         let req = SbiRequest::default().with_body(
             serde_json::json!({ "supi": supi }).to_string(),
             "application/json",
@@ -4698,6 +4657,455 @@ mod tests {
             "the latest KAUSF survives an anonymous Deregister"
         );
         assert!(ausf_self().read().unwrap().ue_find_by_supi(supi).is_some());
+    }
+
+    // ====================================================================
+    // #2642: limits and ends, through the handlers.
+    // ====================================================================
+
+    /// The global context with limits of the test's own; a new one follows, so
+    /// the next test sets its limits.
+    struct Limits2642;
+
+    impl Limits2642 {
+        fn set(max_ue: usize, max_kausf: usize) -> Self {
+            *ausf_self().write().unwrap() = crate::AusfContext::new();
+            crate::ausf_context_init_with(AusfLimits {
+                max_ue,
+                max_kausf,
+                ..AusfLimits::default()
+            });
+            Self
+        }
+    }
+
+    impl Drop for Limits2642 {
+        fn drop(&mut self) {
+            *ausf_self()
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = crate::AusfContext::new();
+        }
+    }
+
+    const SUPI_2642: &str = "imsi-001010000002642";
+    /// The `success` of each AuthEvent the mock UDM got
+    static UDM_TOLD_2642: std::sync::Mutex<Vec<bool>> = std::sync::Mutex::new(Vec::new());
+
+    /// [`mock_udm_handler`], with every SUCI one of [`SUPI_2642`]'s, except the
+    /// `suci-unknown` ones, which are nobody's.
+    async fn mock_udm_2642(mut request: SbiRequest) -> SbiResponse {
+        if request.header.uri.contains("/auth-events") {
+            let event: serde_json::Value =
+                serde_json::from_str(request.http.content.as_deref().unwrap()).unwrap();
+            let success = event["success"].as_bool().expect("success");
+            UDM_TOLD_2642.lock().unwrap().push(success);
+        }
+        if request.header.uri.contains("/suci-unknown") {
+            return SbiResponse::with_status(404);
+        }
+        let mut parts: Vec<String> = request.header.uri.split('/').map(String::from).collect();
+        for part in &mut parts {
+            if part.starts_with("suci-") {
+                *part = SUPI_2642.to_string();
+            }
+        }
+        request.header.uri = parts.join("/");
+        mock_udm_handler(request).await
+    }
+
+    async fn start_udm_2642() -> SbiServer {
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let server = SbiServer::on_listener(
+            NextgcoreSbiServerConfig::new(SocketAddr::from(([127, 0, 0, 1], addr.port()))),
+            listener,
+        );
+        server.start(mock_udm_2642).await.expect("udm start");
+        std::env::set_var("UDM_SBI_ADDR", "127.0.0.1");
+        std::env::set_var("UDM_SBI_PORT", addr.port().to_string());
+        server
+    }
+
+    /// Results go only to a UDM the AUSF discovered (#2649): make the mock one.
+    async fn discover_udm_2642() {
+        use nextgcore_sbi::{context::*, types::*};
+        let mut service = NfService::new("nudm-ueau", SbiServiceType::NudmUeau);
+        service.ip_addresses = vec!["127.0.0.1".to_string()];
+        service.port = std::env::var("UDM_SBI_PORT").unwrap().parse().unwrap();
+        let mut instance = NfInstance::new("udm-2642", NfType::Udm);
+        instance.services.push(service);
+        global_context().add_nf_instance(instance).await;
+        UDM_TOLD_2642.lock().unwrap().clear();
+    }
+
+    /// What the UDM was told once `n` reports have arrived, with time for one
+    /// too many. Undoes [`discover_udm_2642`].
+    async fn told_2642(n: usize) -> Vec<bool> {
+        while UDM_TOLD_2642.lock().unwrap().len() < n {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        nextgcore_sbi::context::global_context()
+            .remove_nf_instance("udm-2642")
+            .await;
+        std::mem::take(&mut *UDM_TOLD_2642.lock().unwrap())
+    }
+
+    /// Start an EAP-AKA' authentication: its authCtxId.
+    async fn start_eap_2646() -> String {
+        let r = handle_ue_authentication(&authenticate_req_2642(SUPI_EAP)).await;
+        assert_eq!(r.status, 201, "{:?}", r.http.content);
+        let location = r.http.get_header("location").expect("Location");
+        location.rsplit('/').next().unwrap().to_string()
+    }
+
+    async fn send_eap_2646(ctx_id: &str, packet: &[u8]) -> SbiResponse {
+        let payload = nextgcore_crypt::base64::encode(packet);
+        let body = serde_json::json!({ "eapPayload": payload }).to_string();
+        handle_eap_session(ctx_id, &amf_a_2642().with_body(body, "application/json")).await
+    }
+
+    /// #2646: an unsupported KDF, a bidding down and a UE that rejects the
+    /// network each end the authentication as failed, and the UDM is told so,
+    /// once, also when the same response comes again.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn every_failed_eap_authentication_is_reported_2646() {
+        use crate::eap_aka_prime::{AkaPrimeAttribute, AkaPrimeSubtype, EapCode, EapPacket};
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(8, 8);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let udm = start_udm_2642().await;
+            discover_udm_2642().await;
+            for (subtype, attributes) in [
+                (
+                    AkaPrimeSubtype::Challenge,
+                    vec![(AkaPrimeAttribute::AtKdf as u8, vec![0, 99])],
+                ),
+                (
+                    AkaPrimeSubtype::Challenge,
+                    vec![(AkaPrimeAttribute::AtBidding as u8, vec![0x80, 0])],
+                ),
+                (AkaPrimeSubtype::AuthenticationReject, Vec::new()),
+            ] {
+                let ctx_id = start_eap_2646().await;
+                let packet = EapPacket {
+                    code: EapCode::Response,
+                    identifier: 1,
+                    eap_type: Some(crate::eap_aka_prime::EapType::AkaPrime),
+                    subtype: Some(subtype),
+                    attributes,
+                }
+                .encode();
+                for _ in 0..2 {
+                    let r = send_eap_2646(&ctx_id, &packet).await;
+                    assert_eq!(r.status, 200, "{:?}", r.http.content);
+                    assert!(r.http.content.unwrap().contains("AUTHENTICATION_FAILURE"));
+                }
+            }
+            // #2648: so does a response that is not well formed: an attribute of
+            // length 0, first or last, and one past the end of the packet.
+            for subtype in [1, 4] {
+                for attributes in [&[4, 0][..], &[24, 1, 0, 1, 4, 0], &[24, 1, 0, 1, 4, 5]] {
+                    let ctx_id = start_eap_2646().await;
+                    let length = 8 + attributes.len() as u8;
+                    let header = [2, 1, 0, length, 50, subtype, 0, 0];
+                    let r = send_eap_2646(&ctx_id, &[&header, attributes].concat()).await;
+                    assert_eq!(r.status, 200, "{:?}", r.http.content);
+                    assert!(r.http.content.unwrap().contains("AUTHENTICATION_FAILURE"));
+                }
+            }
+            assert_eq!(told_2642(9).await, [false; 9]);
+            udm.stop().await.ok();
+        })
+        .await
+        .expect("no hang");
+    }
+
+    fn amf_a_2642() -> SbiRequest {
+        as_amf_1872(SbiRequest::default(), Some(AMF_A_1872), None)
+    }
+
+    fn authenticate_req_2642(identity: &str) -> SbiRequest {
+        amf_a_2642().with_body(
+            serde_json::json!({"supiOrSuci": identity, "servingNetworkName": TEST_SNN}).to_string(),
+            "application/json",
+        )
+    }
+
+    fn cause_2642(r: &SbiResponse) -> String {
+        let body: serde_json::Value =
+            serde_json::from_str(r.http.content.as_deref().unwrap_or("null")).unwrap();
+        body["cause"].as_str().unwrap_or_default().to_string()
+    }
+
+    /// More registrations of one subscriber than `--max-ue`, each with a new
+    /// SUCI, all succeed; identities the UDM refuses leave nothing; a
+    /// resynchronisation takes the place of the authentication it names, and
+    /// the others still complete.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn the_table_is_not_filled_by_registrations_2642() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(3, 8);
+        let held = || ausf_self().read().unwrap().ue_count();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let udm = start_udm_2642().await;
+            for i in 0..10 {
+                let suci = format!("suci-0-001-01-0-1-1-{i:010}");
+                let (ctx_id, rand) = authenticate_1872(&suci, amf_a_2642()).await;
+                let r = handle_5g_aka_confirmation(&ctx_id, &confirm_req_1872(&rand, amf_a_2642()))
+                    .await;
+                assert!(r.http.content.unwrap().contains("AUTHENTICATION_SUCCESS"));
+            }
+            assert_eq!(held(), 1);
+
+            for i in 0..5 {
+                let r =
+                    handle_ue_authentication(&authenticate_req_2642(&format!("suci-unknown-{i}")))
+                        .await;
+                assert_ne!(r.status, 201);
+                assert_eq!(held(), 1, "a refused identity is not stored");
+            }
+
+            let mut running = Vec::new();
+            for i in 0..3 {
+                running.push(
+                    authenticate_1872(&format!("imsi-00101000026420{i}"), amf_a_2642()).await,
+                );
+            }
+            // One of them is resynchronised: it takes its own place.
+            let (synced, rand) = running.pop().expect("three");
+            let resync = amf_a_2642().with_body(
+                serde_json::json!({
+                    "supiOrSuci": "imsi-001010000264202",
+                    "servingNetworkName": TEST_SNN,
+                    "resynchronizationInfo": {
+                        "rand": crate::nudm_handler::bytes_to_hex(&rand),
+                        "auts": "00".repeat(14),
+                    },
+                })
+                .to_string(),
+                "application/json",
+            );
+            let r = handle_ue_authentication(&resync).await;
+            assert_eq!(r.status, 201, "{:?}", r.http.content);
+            assert_eq!(held(), 3);
+            let late = confirm_req_1872(&rand, amf_a_2642());
+            let r = handle_5g_aka_confirmation(&synced, &late).await;
+            assert_eq!(r.status, 404, "the refused challenge is over");
+
+            for (ctx_id, rand) in running {
+                let r = handle_5g_aka_confirmation(&ctx_id, &confirm_req_1872(&rand, amf_a_2642()))
+                    .await;
+                assert!(r.http.content.unwrap().contains("AUTHENTICATION_SUCCESS"));
+            }
+            udm.stop().await.ok();
+        })
+        .await
+        .expect("no hang");
+    }
+
+    /// The replayed SUCI of one subscriber fills the table, and another
+    /// subscriber still authenticates.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn replays_do_not_keep_another_subscriber_out_2642() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(4, 8);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let udm = start_udm_2642().await;
+            let dropped = || {
+                let mut body = String::new();
+                crate::metrics::render_ausf_families(&mut body, &Default::default());
+                nextgcore_metrics::nf::sample_value(&body, "ausf_authentications_dropped_total")
+                    .expect("in the metrics")
+            };
+            let before = dropped();
+            let (oldest, its_rand) = authenticate_1872("suci-1", amf_a_2642()).await;
+            for _ in 0..9 {
+                authenticate_1872("suci-1", amf_a_2642()).await;
+            }
+            // The counter is the process's: other tests may add to it.
+            assert!(dropped() >= before + 6.0);
+            // A dropped one is an unknown one.
+            let late = confirm_req_1872(&its_rand, amf_a_2642());
+            let r = handle_5g_aka_confirmation(&oldest, &late).await;
+            assert_eq!(
+                (r.status, cause_2642(&r)),
+                (404, "CONTEXT_NOT_FOUND".to_string())
+            );
+            let (ctx_id, rand) = authenticate_1872(SUPI_5G_AKA, amf_a_2642()).await;
+            let r =
+                handle_5g_aka_confirmation(&ctx_id, &confirm_req_1872(&rand, amf_a_2642())).await;
+            assert!(r.http.content.unwrap().contains("AUTHENTICATION_SUCCESS"));
+            udm.stop().await.ok();
+        })
+        .await
+        .expect("no hang");
+    }
+
+    /// After a success a wrong or null RES* gets a failure without key or SUPI,
+    /// and the right one the same answer as before. After a failure all get the
+    /// failure. The UDM is told each result once.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn a_repeated_confirmation_changes_nothing_2642() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(4, 8);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let udm = start_udm_2642().await;
+            discover_udm_2642().await;
+            let right = |rand: &[u8; 16]| confirm_req_1872(rand, amf_a_2642());
+            let wrong = |_: &[u8; 16]| confirm_req_1872(&[0; 16], amf_a_2642());
+            let null =
+                |_: &[u8; 16]| amf_a_2642().with_body(r#"{"resStar":null}"#, "application/json");
+            type Build<'a> = &'a dyn Fn(&[u8; 16]) -> SbiRequest;
+            for (first, verdict) in [
+                (&right as Build, "AUTHENTICATION_SUCCESS"),
+                (&wrong as Build, "AUTHENTICATION_FAILURE"),
+            ] {
+                let (ctx_id, rand) = authenticate_1872("suci-1", amf_a_2642()).await;
+                let answer = handle_5g_aka_confirmation(&ctx_id, &first(&rand)).await;
+                assert!(answer.http.content.as_ref().unwrap().contains(verdict));
+                for repeat in [&wrong as Build, &null as Build] {
+                    let r = handle_5g_aka_confirmation(&ctx_id, &repeat(&rand)).await;
+                    assert_eq!(r.status, 200);
+                    let body: serde_json::Value =
+                        serde_json::from_str(r.http.content.as_deref().unwrap()).unwrap();
+                    let failure = serde_json::json!({"authResult": "AUTHENTICATION_FAILURE"});
+                    assert_eq!(body, failure, "no key and no SUPI");
+                    let r = handle_5g_aka_confirmation(&ctx_id, &right(&rand)).await;
+                    assert_eq!(r.http.content, answer.http.content);
+                }
+            }
+            assert_eq!(told_2642(2).await, [true, false]);
+            udm.stop().await.ok();
+        })
+        .await
+        .expect("no hang");
+    }
+
+    /// The daemon's loop removes what has ended. After that a confirmation gets
+    /// the standard's 404, and a DELETE the answer it would have got before:
+    /// 204 for the AMF that started it, 403 for another. Once the KAUSF entry
+    /// is evicted, 404.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn after_the_end_a_confirmation_is_404_and_a_delete_is_served_2642() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(8, 1);
+        let done = |supi: &str, key: u8| {
+            let mut ue = crate::AusfUe::new("suci-2642");
+            ue.supi = Some(supi.into());
+            ue.owner = Some(AMF_A_1872.into());
+            ue.kausf = [key; 32];
+            let ctx = ausf_self();
+            let ctx = ctx.read().unwrap();
+            assert!(ctx.auth_start(&ue));
+            ue.auth_result = crate::AuthResult::AuthenticationSuccess;
+            assert!(ctx.ue_finish(&ue).is_some());
+            ue
+        };
+        let ue = done("imsi-26421", 1);
+        // Let it end: its retention is over.
+        {
+            let ctx = ausf_self();
+            let mut ctx = ctx.write().unwrap();
+            ctx.set_retention(Duration::ZERO);
+        }
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = shutdown.clone();
+        let mut sm = AusfSmContext::new();
+        let (looped, ()) = tokio::join!(run_event_loop_async(&mut sm, shutdown), async {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            stop.store(true, Ordering::SeqCst);
+        });
+        looped.expect("loop");
+        assert_eq!(ausf_self().read().unwrap().ue_count(), 0, "swept");
+
+        let late = confirm_req_1872(&[0; 16], amf_a_2642());
+        let r = handle_5g_aka_confirmation(&ue.ctx_id, &late).await;
+        assert_eq!(
+            (r.status, cause_2642(&r)),
+            (404, "CONTEXT_NOT_FOUND".into())
+        );
+        let eap = amf_a_2642().with_body(r#"{"eapPayload":"AQ=="}"#, "application/json");
+        let r = handle_eap_session(&ue.ctx_id, &eap).await;
+        assert_eq!(
+            (r.status, cause_2642(&r)),
+            (404, "CONTEXT_NOT_FOUND".into())
+        );
+
+        let amf_b = as_amf_1872(SbiRequest::default(), Some(AMF_B_1872), None);
+        let r = handle_auth_context_delete(&ue.ctx_id, &amf_b).await;
+        assert_eq!(r.status, 403);
+        let r = handle_auth_context_delete(&ue.ctx_id, &amf_a_2642()).await;
+        assert_eq!(r.status, 204);
+        let r = handle_auth_context_delete(&ue.ctx_id, &amf_a_2642()).await;
+        assert_eq!(
+            (r.status, cause_2642(&r)),
+            (404, "CONTEXT_NOT_FOUND".into())
+        );
+
+        let evicted = done("imsi-26421", 2);
+        done("imsi-26422", 3);
+        let r = handle_auth_context_delete(&evicted.ctx_id, &amf_a_2642()).await;
+        assert_eq!(r.status, 404);
+        let mut body = String::new();
+        crate::metrics::render_ausf_families(&mut body, &Default::default());
+        let evictions = nextgcore_metrics::nf::sample_value(&body, "ausf_kausf_evicted_total");
+        assert!(evictions.expect("in the metrics") >= 1.0);
+    }
+
+    /// A Deregister leaves no authentication of the SUPI. An AMF's removes what
+    /// that AMF started, and leaves another AMF's.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn a_deregister_leaves_no_context_of_the_supi_2642() {
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(8, 8);
+        let of_b = seed_auth("suci-1", SUPI_2642, Some(AMF_B_1872));
+        seed_auth("suci-2", SUPI_2642, Some(AMF_A_1872));
+        seed_auth("suci-3", SUPI_2642, Some(AMF_A_1872));
+        let other = seed_auth("suci-4", "imsi-26424", Some(AMF_A_1872));
+        let deregister = |caller: SbiRequest| {
+            caller.with_body(
+                serde_json::json!({ "supi": SUPI_2642 }).to_string(),
+                "application/json",
+            )
+        };
+        let held = |ue: &crate::AusfUe| {
+            let ctx = ausf_self();
+            let ctx = ctx.read().unwrap();
+            ctx.ue_find_by_ctx_id(&ue.ctx_id).is_some()
+        };
+        let r = handle_ue_authentication_deregister(&deregister(amf_a_2642())).await;
+        assert_eq!(r.status, 204);
+        assert_eq!(ausf_self().read().unwrap().ue_count(), 2);
+        assert!(held(&of_b) && held(&other));
+
+        seed_auth("suci-5", SUPI_2642, Some(AMF_A_1872));
+        let mut udm = as_amf_1872(
+            SbiRequest::default(),
+            None,
+            Some("26420000-0000-4000-8000-0000000000d1"),
+        );
+        udm.peer_cert_nf_types = vec!["UDM".into()];
+        let r = handle_ue_authentication_deregister(&deregister(udm)).await;
+        assert_eq!(r.status, 204);
+        assert_eq!(ausf_self().read().unwrap().ue_count(), 1);
+        assert!(held(&other));
     }
 
     // ====================================================================
@@ -5504,7 +5912,7 @@ mod oauth2_h8_tests {
     }
 
     async fn start_server(jwks: serde_json::Value) -> (SbiServer, u16) {
-        super::ausf_context_init(64);
+        crate::ausf_context_init(64);
         let (port_listener, port_addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
         let port = port_addr.port();
         let mut cfg = SbiServerConfig::new(SocketAddr::from(([127, 0, 0, 1], port)));
