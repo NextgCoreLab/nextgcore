@@ -14,9 +14,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ### Upgrade notes
 - **amfd gives up a gNB that stopped answering** (#2673). With the default SCTP backend
-  (`userspace`) amfd now sends HEARTBEATs and closes the association of a gNB that leaves 5 in a row
-  unanswered; its UEs become CM-IDLE. The new `amf.ngap.sctp` changes the times. A gNB must answer a
-  HEARTBEAT, as RFC 9260 §8.3 requires; nextgsim's does.
+  (`userspace`) amfd now sends HEARTBEATs and closes the association of a gNB at the sixth in a
+  row that stays unanswered; its UEs become CM-IDLE. The new `amf.ngap.sctp` changes the times. A
+  gNB must answer a HEARTBEAT, as RFC 9260 §8.3 requires; nextgsim's does.
+- **The default SCTP backend holds at most 1024 associations** (#2674), in amfd (N2) and in mmed (S1
+  and SBc). The next peer is refused with an ABORT, "Out of Resource". amfd reads another limit from
+  `amf.ngap.sctp.max_associations` and counts the refusals in `amf_sctp_handshakes_refused_total`.
+  At the limit an association that has left 2 probes in a row unanswered ends for a new peer.
 - **nrfd grants a token through `allowedOperationsPerNfInstance` only to a client that proved its NF
   instance ID** (NextgCoreLab/nextgsim#485). With `nrf.sbi.oauth2.require_client_auth: false`, a
   client that only names an instance no longer gets what a producer grants to that instance, and an
@@ -322,6 +326,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     report, with exactly the objects that report carries, and once when a subscription ends.
 
 ### Fixed
+- **The default SCTP backend keeps nothing for an INIT** (#2674). An association began with the INIT
+  and stayed if the peer went no further. Now its state travels in the State Cookie, signed and valid
+  for 60 s, and the COOKIE ECHO sets the association up (RFC 9260 section 5.1.3). An INIT no longer
+  reaches a live association. When a gNB restarts and connects again from its address, amfd first
+  ends the old association, with its UEs, and then takes up the new one (section 5.2.4).
 - **sctp-proto checks lengths before it reads.** A chunk or parameter shorter than its fields (RFC
   9260 sections 3.2 and 3.3) is an error in every parser, whatever follows it in the packet. An
   endpoint without a server configuration ignores an INIT. TSNs wrap around in every sum, and a

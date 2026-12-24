@@ -24,6 +24,10 @@ struct Gnb {
 impl Gnb {
     async fn start(server: SocketAddr) -> Self {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        Self::start_on(socket, server)
+    }
+
+    fn start_on(socket: tokio::net::UdpSocket, server: SocketAddr) -> Self {
         let mut endpoint = sp::Endpoint::new(Arc::new(sp::EndpointConfig::new()), None);
         let (_, association) = endpoint.connect(sp::ClientConfig::new(), server).unwrap();
         Self {
@@ -82,10 +86,14 @@ async fn turn(server: &mut NgapServer) {
 async fn server_from(first: u64) -> NgapServer {
     let (etx, erx) = mpsc::channel(64);
     std::mem::forget(erx);
-    let mut server = NgapServer::with_failure_detection(
+    let sctp = NgapSctpConfig {
+        failure_detection: FAST,
+        max_associations: 2,
+    };
+    let mut server = NgapServer::with_sctp_config(
         "127.0.0.1:0".parse().unwrap(),
         SctpBackend::Userspace,
-        FAST,
+        sctp,
         etx,
     )
     .await
@@ -100,7 +108,11 @@ async fn server_from(first: u64) -> NgapServer {
 
 /// Connect a gNB and set it up for TAC 0x74; the caller names the association id it gets.
 async fn connect(server: &mut NgapServer, association_id: u64) -> Gnb {
-    let mut gnb = Gnb::start(server.local_addr()).await;
+    let gnb = Gnb::start(server.local_addr()).await;
+    set_up(server, gnb, association_id).await
+}
+
+async fn set_up(server: &mut NgapServer, mut gnb: Gnb, association_id: u64) -> Gnb {
     let deadline = Instant::now() + Duration::from_secs(5);
     while gnb.association.is_handshaking()
         || !server.sessions.read().await.contains_key(&association_id)
@@ -242,4 +254,45 @@ async fn the_ues_of_a_lost_gnb_are_released_in_slices() {
     for n in 0..UES {
         server.forget_ue(FIRST + n);
     }
+}
+
+/// #2674: a gNB that restarts without a word connects again from the same address. Its old
+/// session ends, with its UEs, before the new one begins, also when the association limit
+/// is reached; another gNB above the limit is refused and counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_gnb_replaces_its_session() {
+    let (_smf, smf_port, _seen) = handover_smf().await;
+    let first = 22_660;
+    let mut server = server_from(first).await;
+    let gnb = connect(&mut server, first).await;
+    let _other = connect(&mut server, first + 1).await;
+    let ue = 26_750_001;
+    connected_ue_on(&mut server, first, ue, 3, "restart2674", smf_port);
+
+    let again = Gnb::start_on(gnb.socket, server.local_addr());
+    let _again = set_up(&mut server, again, first + 2).await;
+    let sessions: Vec<u64> = {
+        let sessions = server.sessions.read().await;
+        let mut ids: Vec<u64> = sessions.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(sessions, [first + 1, first + 2]);
+    turn(&mut server).await;
+    assert!(server.ue_auth_state.get(ue).expect("the UE").is_cm_idle());
+    server.forget_ue(ue);
+
+    assert_eq!(
+        server.transport.refused_handshakes(),
+        0,
+        "a restart is within the limit"
+    );
+    let mut third = Gnb::start(server.local_addr()).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.transport.refused_handshakes() == 0 {
+        assert!(Instant::now() < deadline, "refused within 5 s");
+        third.pump().await;
+        turn(&mut server).await;
+    }
+    assert_eq!(server.sessions.read().await.len(), 2);
 }
