@@ -14,7 +14,8 @@
 //!   R = 90 m.
 //!
 //! **Each replay:**
-//! - the UE's heartbeat reaches both gNBs every second. It carries the
+//! - the UE's heartbeat reaches both gNBs every second, and once more when the
+//!   velocity changes ([`Heartbeats::Motion`]). It carries the velocity and the
 //!   position to the millimetre ([`scene`]), which is also what S1's
 //!   `sim_truth_log` writes, so it is the truth the epochs are scored
 //!   against;
@@ -22,13 +23,13 @@
 //!   detections from its own stage ([`stage`]), seeded `seed ^ nci` as the gNB
 //!   seeds it. [`ReplayConfig::story`] reports once a second;
 //!   [`ReplayConfig::story_live`] at SEN2's ACTIVE period (100 ms), as the
-//!   demo runs. Either way the scene gets one heartbeat a second, so between
-//!   heartbeats a report detects the scene extrapolated from the last ones;
+//!   demo runs. Between heartbeats a report detects the scene
+//!   extrapolated from the last one;
 //! - each report arrives 0-150 ms after its `tMs`, and the buffer is released
 //!   every 10 ms;
-//! - one epoch per heartbeat: the confirmed objects predicted to the
+//! - one epoch per regular heartbeat: the confirmed objects predicted to the
 //!   heartbeat's time, with that heartbeat's truth;
-//! - the heartbeat and report phases and the network delays come from a
+//! - the report phases and the network delays come from a
 //!   second stream on the same seed, so they differ between replays as they
 //!   would between runs.
 //!
@@ -172,8 +173,8 @@ impl ReplayConfig {
             tracking: TrackingMode::Honest,
             sp_period_ms: None,
             truth: story_truth,
-            heartbeats: Heartbeats::Position,
-            heartbeat_phase_ms: None,
+            heartbeats: Heartbeats::Motion { delay_ms: 20 },
+            heartbeat_phase_ms: Some(0),
         }
     }
 

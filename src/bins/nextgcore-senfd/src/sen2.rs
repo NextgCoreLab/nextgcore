@@ -1616,6 +1616,7 @@ mod tests {
         assert_eq!(tracker_metric(&r, "senf_tracker_reports_total"), 4);
         assert_eq!(tracker_metric(&r, "senf_tracker_tracks_confirmed_total"), 1);
         assert_eq!(tracker_metric(&r, "senf_tracker_tracks"), 1);
+        assert_eq!(tracker_metric(&r, "senf_tracker_manoeuvres_total"), 0);
         let t = crate::tracking::clock_ms(r.now.load(Ordering::SeqCst));
         let objects = r.tracking.objects(t);
         assert_eq!(objects.len(), 1);
