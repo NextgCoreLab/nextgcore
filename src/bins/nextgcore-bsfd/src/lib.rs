@@ -1146,7 +1146,7 @@ async fn handle_pcf_binding_create(request: &SbiRequest) -> SbiResponse {
             // for a binding created by a different PCF.
             spawn_bsf_notifications(
                 "PCF_PDU_SESSION_BINDING_REGISTRATION",
-                sess.supi.as_deref(),
+                &pdu_session_subject(&sess),
                 &sess.binding_id,
                 pdu_session_event_info(&sess),
             );
@@ -1190,6 +1190,16 @@ fn pdu_session_event_info(sess: &context::BsfSess) -> serde_json::Value {
     serde_json::json!({ "pcfForPduSessInfos": [serde_json::Value::Object(info)] })
 }
 
+/// The identities a PDU-session event is about, for subscription matching: the
+/// session's SUPI and GPSI, and its DNN and S-NSSAI (the `snssaiDnnPairs` key).
+fn pdu_session_subject(sess: &context::BsfSess) -> context::EventSubject<'_> {
+    context::EventSubject {
+        supi: sess.supi.as_deref(),
+        gpsi: sess.gpsi.as_deref(),
+        pdu_session: sess.dnn.as_deref().map(|dnn| (dnn, &sess.s_nssai)),
+    }
+}
+
 /// The `PcfForUeInfo`-shaped members describing a UE binding
 /// (TS 29.521 `BsfEventNotification.pcfForUeInfo`).
 fn ue_binding_event_info(binding: &context::PcfUeBinding) -> serde_json::Value {
@@ -1216,6 +1226,60 @@ const BSF_REPORTABLE_EVENTS: &[&str] = &[
     "PCF_UE_BINDING_REGISTRATION",
     "PCF_UE_BINDING_DEREGISTRATION",
 ];
+
+/// Parse one `snssaiDnnPairs` or `addSnssaiDnnPairs` array into `out`. Each member
+/// names an S-NSSAI and a DNN, and both are mandatory; an absent array adds nothing.
+fn parse_snssai_dnn_pairs(
+    doc: &serde_json::Value,
+    member: &str,
+    out: &mut Vec<context::SnssaiDnnPair>,
+) -> Result<(), Box<SbiResponse>> {
+    let Some(value) = doc.get(member) else {
+        return Ok(());
+    };
+    let refuse = |detail: String| {
+        Box::new(nextgcore_sbi::server::send_bad_request(
+            &detail,
+            Some("MANDATORY_IE_INCORRECT"),
+        ))
+    };
+    let Some(items) = value.as_array() else {
+        return Err(refuse(format!("{member} must be an array")));
+    };
+    for item in items {
+        let snssai = item.get("snssai");
+        let sst = snssai
+            .and_then(|s| s.get("sst"))
+            .and_then(|v| v.as_u64())
+            .filter(|v| *v <= u64::from(u8::MAX));
+        // `sd` is six hex digits (TS 29.571 Sd), as the PCF-binding path reads it.
+        let sd = match snssai.and_then(|s| s.get("sd")) {
+            None => None,
+            Some(v) => match v
+                .as_str()
+                .and_then(|s| u32::from_str_radix(s, 16).ok())
+                .filter(|sd| *sd <= 0xFF_FFFF)
+            {
+                Some(sd) => Some(sd),
+                None => return Err(refuse(format!("{member} has an invalid snssai.sd"))),
+            },
+        };
+        let dnn = item
+            .get("dnn")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let (Some(sst), Some(dnn)) = (sst, dnn) else {
+            return Err(refuse(format!(
+                "each {member} member needs an snssai.sst and a dnn"
+            )));
+        };
+        out.push(context::SnssaiDnnPair {
+            snssai: context::SNssai::new(sst as u8, sd),
+            dnn: dnn.to_string(),
+        });
+    }
+    Ok(())
+}
 
 /// Parse and validate a `BsfSubscription` (TS 29.521 §4.2.6.2).
 ///
@@ -1306,6 +1370,25 @@ fn parse_bsf_subscription(
         )));
     }
 
+    // TS 29.521 §4.2.8.2: a PDU-session event is reported only for a DNN and S-NSSAI
+    // the subscriber named. Without any pair the subscription could match nothing it
+    // was asked about, so it is refused rather than accepted and silently inert.
+    let mut snssai_dnn_pairs = Vec::new();
+    parse_snssai_dnn_pairs(&doc, "snssaiDnnPairs", &mut snssai_dnn_pairs)?;
+    parse_snssai_dnn_pairs(&doc, "addSnssaiDnnPairs", &mut snssai_dnn_pairs)?;
+    if events.iter().any(|e| context::is_pdu_session_event(e)) && snssai_dnn_pairs.is_empty() {
+        return Err(Box::new(nextgcore_sbi::server::send_bad_request(
+            "a PDU-session event needs snssaiDnnPairs or addSnssaiDnnPairs naming the DNN and S-NSSAI",
+            Some("MANDATORY_IE_MISSING"),
+        )));
+    }
+    // `gpsi` is optional; it narrows matching only when the binding also has one.
+    let gpsi = doc
+        .get("gpsi")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
     // #2084, TS 29.521 Table 5.6.2.4-1: a suggested `expiry` is confirmed no later
     // than [`timer::defaults::SUBSCRIPTION_VALIDITY`] from now ("the confirmed expiry
     // time shall be less than or equal to the expiry time suggested in the request"),
@@ -1345,6 +1428,8 @@ fn parse_bsf_subscription(
         notif_uri: notif_uri.to_string(),
         notif_corre_id: notif_corre_id.expect("checked above").to_string(),
         supi: supi.expect("checked above").to_string(),
+        gpsi,
+        snssai_dnn_pairs,
         events,
         expiry,
         raw: doc,
@@ -1513,13 +1598,13 @@ fn split_notify_uri(uri: &str) -> Option<(String, u16, String)> {
 /// all before #98, so even a subscriber that existed received nothing.
 fn spawn_bsf_notifications(
     event: &str,
-    supi: Option<&str>,
+    subject: &context::EventSubject<'_>,
     binding_id: &str,
     info: serde_json::Value,
 ) {
     let ctx = context::bsf_self();
     let subs = match ctx.read() {
-        Ok(c) => c.subscriptions_wanting(event, supi),
+        Ok(c) => c.subscriptions_wanting(event, subject),
         Err(_) => return,
     };
     if subs.is_empty() {
@@ -1765,7 +1850,7 @@ async fn handle_pcf_binding_delete(binding_id: &str, request: &SbiRequest) -> Sb
                 // a binding is gone while it is still discoverable.
                 spawn_bsf_notifications(
                     "PCF_PDU_SESSION_BINDING_DEREGISTRATION",
-                    sess.supi.as_deref(),
+                    &pdu_session_subject(sess),
                     binding_id,
                     pdu_session_event_info(sess),
                 );
@@ -2261,7 +2346,11 @@ async fn handle_pcf_ue_binding_create(request: &SbiRequest) -> SbiResponse {
     // which resource changed.
     spawn_bsf_notifications(
         "PCF_UE_BINDING_REGISTRATION",
-        supi,
+        &context::EventSubject {
+            supi,
+            gpsi,
+            pdu_session: None,
+        },
         &binding_id,
         ue_binding_event_info(&binding),
     );
@@ -2344,7 +2433,11 @@ async fn handle_pcf_ue_binding_delete(binding_id: &str, request: &SbiRequest) ->
             log::info!("PCF UE Binding {binding_id} deleted");
             spawn_bsf_notifications(
                 "PCF_UE_BINDING_DEREGISTRATION",
-                removed.supi.as_deref(),
+                &context::EventSubject {
+                    supi: removed.supi.as_deref(),
+                    gpsi: removed.gpsi.as_deref(),
+                    pdu_session: None,
+                },
                 binding_id,
                 ue_binding_event_info(&removed),
             );
@@ -5164,12 +5257,18 @@ mod tests {
     // ── #98: Nbsf_Management Subscribe / Unsubscribe / Notify ─────────────────
 
     fn bsf_sub_doc(notif_uri: &str, supi: &str, events: &[&str]) -> serde_json::Value {
-        json!({
+        let mut doc = json!({
             "notifUri": notif_uri,
             "notifCorreId": "corr-98",
             "supi": supi,
             "events": events,
-        })
+        });
+        // A PDU-session event needs a DNN/S-NSSAI pair (TS 29.521 §4.2.8.2), or it is
+        // refused 400. Tests that need another pair override it.
+        if events.iter().any(|e| context::is_pdu_session_event(e)) {
+            doc["snssaiDnnPairs"] = json!([{"snssai": {"sst": 1}, "dnn": "internet"}]);
+        }
+        doc
     }
 
     /// R32 on #1959: pcf-ue-bindings and pcf-mbs-bindings are updated and
@@ -5600,7 +5699,13 @@ mod tests {
             bsf_self()
                 .read()
                 .unwrap()
-                .subscriptions_wanting("PCF_UE_BINDING_REGISTRATION", Some(supi))
+                .subscriptions_wanting(
+                    "PCF_UE_BINDING_REGISTRATION",
+                    &context::EventSubject {
+                        supi: Some(supi),
+                        ..Default::default()
+                    },
+                )
                 .is_empty(),
             "nothing stored"
         );
@@ -5830,6 +5935,11 @@ mod tests {
                 notif_uri: "http://127.0.0.1:1/bsf-notify".to_string(),
                 notif_corre_id: "corr-2084".to_string(),
                 supi: supi.to_string(),
+                gpsi: None,
+                snssai_dnn_pairs: vec![context::SnssaiDnnPair {
+                    snssai: context::SNssai::new(1, None),
+                    dnn: "internet".to_string(),
+                }],
                 events: vec!["PCF_PDU_SESSION_BINDING_REGISTRATION".to_string()],
                 expiry: None,
                 raw: json!({}),
@@ -5842,10 +5952,15 @@ mod tests {
                 .map(|c| c.subscription_get(sub_id).is_some())
                 .unwrap_or(false)
         };
+        let snssai = context::SNssai::new(1, None);
         for _ in 0..context::MAX_NOTIFY_FAILURES {
             spawn_bsf_notifications(
                 "PCF_PDU_SESSION_BINDING_REGISTRATION",
-                Some(supi),
+                &context::EventSubject {
+                    supi: Some(supi),
+                    gpsi: None,
+                    pdu_session: Some(("internet", &snssai)),
+                },
                 "2084",
                 json!({}),
             );
@@ -6064,18 +6179,18 @@ mod tests {
         let notif_uri = format!("http://127.0.0.1:{}/bsf-notify", cb_addr.port());
 
         let supi = "imsi-001010000000099";
+        let mut sub_doc = bsf_sub_doc(
+            &notif_uri,
+            supi,
+            &[
+                "PCF_PDU_SESSION_BINDING_REGISTRATION",
+                "PCF_PDU_SESSION_BINDING_DEREGISTRATION",
+            ],
+        );
+        // The binding below is in S-NSSAI SST 98, so the subscription names that pair.
+        sub_doc["snssaiDnnPairs"] = json!([{"snssai": {"sst": 98}, "dnn": "internet"}]);
         let resp = client
-            .post_json(
-                "/nbsf-management/v1/subscriptions",
-                &bsf_sub_doc(
-                    &notif_uri,
-                    supi,
-                    &[
-                        "PCF_PDU_SESSION_BINDING_REGISTRATION",
-                        "PCF_PDU_SESSION_BINDING_DEREGISTRATION",
-                    ],
-                ),
-            )
+            .post_json("/nbsf-management/v1/subscriptions", &sub_doc)
             .await
             .expect("POST subscription");
         assert_eq!(resp.status, 201);
@@ -6322,15 +6437,32 @@ mod tests {
                 notif_uri: "http://127.0.0.1:9/cb".to_string(),
                 notif_corre_id: "corr".to_string(),
                 supi: "imsi-watched".to_string(),
+                gpsi: None,
+                snssai_dnn_pairs: vec![context::SnssaiDnnPair {
+                    snssai: context::SNssai::new(1, None),
+                    dnn: "internet".to_string(),
+                }],
                 events: vec!["PCF_PDU_SESSION_BINDING_REGISTRATION".to_string()],
                 expiry: None,
                 raw: json!({}),
                 owner: None,
             });
         }
+        // Every PDU session asked about is in `internet`/SST 1, the subscribed pair.
+        let internet = context::SNssai::new(1, None);
         let wanting = |event: &str, supi: Option<&str>| {
             ctx.read()
-                .map(|c| c.subscriptions_wanting(event, supi).len())
+                .map(|c| {
+                    c.subscriptions_wanting(
+                        event,
+                        &context::EventSubject {
+                            supi,
+                            gpsi: None,
+                            pdu_session: Some(("internet", &internet)),
+                        },
+                    )
+                    .len()
+                })
                 .unwrap_or(0)
         };
 
@@ -6375,6 +6507,100 @@ mod tests {
             c.subscription_remove("sub-98s");
         }
         drop(ctx);
+    }
+
+    /// REGRESSION (#3012): a PDU-session subscription is notified only for the DNN and
+    /// S-NSSAI pairs it names, not for every PDU session of the UE. One UE with two
+    /// sessions, `internet` and `ims`, and one subscription for `internet`: exactly one
+    /// session is notified. A GPSI on both sides must agree; a PDU-session event with no
+    /// pair is refused 400.
+    ///
+    /// The subscriptions come from `parse_bsf_subscription`, so the pair parsing is
+    /// covered too, and matching goes through the same `wants` the fan-out uses.
+    #[test]
+    fn pdu_session_notifications_match_the_subscribed_dnn_snssai_pairs() {
+        const EVENT: &str = "PCF_PDU_SESSION_BINDING_REGISTRATION";
+        let supi = "imsi-001010000003012";
+        let now = nextgcore_sbi::datetime::now_epoch_secs();
+        let body = |extra: serde_json::Value| {
+            let mut doc = json!({
+                "notifUri": "http://pcf.example.com/notify",
+                "notifCorreId": "corr-3012",
+                "supi": supi,
+                "events": [EVENT],
+            });
+            for (k, v) in extra.as_object().expect("object") {
+                doc[k.as_str()] = v.clone();
+            }
+            doc.to_string()
+        };
+        let parse = |body: &str| match parse_bsf_subscription("sub-3012", body) {
+            Ok(sub) => sub,
+            Err(resp) => panic!("a valid subscription was refused {}", resp.status),
+        };
+
+        let internet = context::SNssai::new(1, Some(0x010203));
+        let sub = parse(&body(json!({
+            "snssaiDnnPairs": [{"snssai": {"sst": 1, "sd": "010203"}, "dnn": "internet"}],
+        })));
+
+        // The UE's two PDU sessions, same slice, different DNNs.
+        let notified = |sub: &context::BsfSubscription, dnn: &str, snssai: &context::SNssai| {
+            let subject = context::EventSubject {
+                supi: Some(supi),
+                gpsi: None,
+                pdu_session: Some((dnn, snssai)),
+            };
+            sub.wants(EVENT, &subject, now)
+        };
+        let notifications = ["internet", "ims"]
+            .iter()
+            .filter(|dnn| notified(&sub, dnn, &internet))
+            .count();
+        assert_eq!(
+            notifications, 1,
+            "one subscription for internet must produce one notification, not one per session"
+        );
+        assert!(
+            !notified(&sub, "internet", &context::SNssai::new(2, Some(0x010203))),
+            "the same DNN in another S-NSSAI is not the subscribed pair"
+        );
+
+        // addSnssaiDnnPairs adds to the same set: a subscription for ims matches ims.
+        let add_sub = parse(&body(json!({
+            "addSnssaiDnnPairs": [{"snssai": {"sst": 1, "sd": "010203"}, "dnn": "ims"}],
+        })));
+        assert!(notified(&add_sub, "ims", &internet));
+        assert!(!notified(&add_sub, "internet", &internet));
+
+        // The GPSI narrows matching only when both sides have one.
+        let mut gpsi_sub = sub.clone();
+        gpsi_sub.gpsi = Some("msisdn-1".to_string());
+        let with_gpsi = |gpsi: Option<&str>| {
+            let subject = context::EventSubject {
+                supi: Some(supi),
+                gpsi,
+                pdu_session: Some(("internet", &internet)),
+            };
+            gpsi_sub.wants(EVENT, &subject, now)
+        };
+        assert!(with_gpsi(Some("msisdn-1")));
+        assert!(!with_gpsi(Some("msisdn-2")), "a different GPSI must not match");
+        assert!(with_gpsi(None), "a binding without a GPSI is not narrowed by it");
+
+        // A PDU-session event with no pair is refused; a UE-binding event is not.
+        match parse_bsf_subscription("sub-3012-none", &body(json!({}))) {
+            Err(resp) => assert_eq!(resp.status, 400),
+            Ok(_) => panic!("a PDU-session subscription without a pair must be refused"),
+        }
+        let ue_only = json!({
+            "notifUri": "http://pcf.example.com/notify",
+            "notifCorreId": "corr-3012",
+            "supi": supi,
+            "events": ["PCF_UE_BINDING_REGISTRATION"],
+        })
+        .to_string();
+        assert!(parse_bsf_subscription("sub-3012-ue", &ue_only).is_ok());
     }
 
     /// The notification URI splitter handles the forms a consumer may send.

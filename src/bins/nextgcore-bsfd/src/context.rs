@@ -681,6 +681,13 @@ pub struct BsfSubscription {
     /// it cares about, so fanning every binding change out to every subscriber
     /// would leak one UE's binding activity to a consumer watching another.
     pub supi: String,
+    /// `gpsi` — optional. Compared only when both this subscription and the binding
+    /// an event is about carry one; a subscription without it is not narrowed by it.
+    pub gpsi: Option<String>,
+    /// `snssaiDnnPairs` and `addSnssaiDnnPairs`, merged. A PDU-session event matches
+    /// only a binding whose DNN and S-NSSAI are one of these pairs, so a subscriber
+    /// that asked about one DNN is not told about the UE's other PDU sessions.
+    pub snssai_dnn_pairs: Vec<SnssaiDnnPair>,
     /// `events` — the subscribed `BsfEvent` tokens, verbatim.
     pub events: Vec<String>,
     /// `expiry` — RFC 3339. THIS is where TS 29.521 puts `expiry`: on the
@@ -695,17 +702,69 @@ pub struct BsfSubscription {
     pub owner: Option<String>,
 }
 
+/// One `snssaiDnnPairs` / `addSnssaiDnnPairs` entry of a `BsfSubscription`: a
+/// PDU session is of interest only when both its S-NSSAI and its DNN are this pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnssaiDnnPair {
+    pub snssai: SNssai,
+    pub dnn: String,
+}
+
+impl SnssaiDnnPair {
+    /// Same comparison as [`BindingFilter`] discovery: S-NSSAI exactly, DNN
+    /// case-insensitively.
+    pub fn matches(&self, dnn: &str, snssai: &SNssai) -> bool {
+        self.snssai == *snssai && self.dnn.eq_ignore_ascii_case(dnn)
+    }
+}
+
+/// The identities a binding event is about, as a subscription filter sees them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EventSubject<'a> {
+    pub supi: Option<&'a str>,
+    pub gpsi: Option<&'a str>,
+    /// DNN and S-NSSAI of the PDU session the event is about. `None` for a UE
+    /// policy binding, which has no PDU session.
+    pub pdu_session: Option<(&'a str, &'a SNssai)>,
+}
+
+/// The two TS 29.521 PDU-session binding events. Only these are narrowed by the
+/// subscription's DNN/S-NSSAI pairs.
+pub fn is_pdu_session_event(event: &str) -> bool {
+    matches!(
+        event,
+        "PCF_PDU_SESSION_BINDING_REGISTRATION" | "PCF_PDU_SESSION_BINDING_DEREGISTRATION"
+    )
+}
+
 impl BsfSubscription {
-    /// Whether this subscription wants `event` for `supi` and has not expired.
-    pub fn wants(&self, event: &str, supi: Option<&str>, now_secs: u64) -> bool {
+    /// Whether this subscription wants `event` for `subject` and has not expired.
+    ///
+    /// Matching is per-SUPI; the GPSI is compared when both sides have one; and a
+    /// PDU-session event additionally needs the session's DNN and S-NSSAI to be one
+    /// of `snssai_dnn_pairs` (TS 29.521 §4.2.8.2). A PDU-session event with no pair
+    /// subscribed, or with no session identity, matches nothing.
+    pub fn wants(&self, event: &str, subject: &EventSubject<'_>, now_secs: u64) -> bool {
         if !self.events.iter().any(|e| e == event) {
             return false;
         }
         // A binding with no SUPI cannot be matched against a SUPI-scoped
         // subscription; "unknown" must not be read as "matches".
-        match supi {
+        match subject.supi {
             Some(s) if s == self.supi => {}
             _ => return false,
+        }
+        if let (Some(wanted), Some(got)) = (self.gpsi.as_deref(), subject.gpsi) {
+            if wanted != got {
+                return false;
+            }
+        }
+        if is_pdu_session_event(event) {
+            match subject.pdu_session {
+                Some((dnn, snssai))
+                    if self.snssai_dnn_pairs.iter().any(|p| p.matches(dnn, snssai)) => {}
+                _ => return false,
+            }
         }
         if let Some(ref e) = self.expiry {
             // #98 used the offset-REJECTING shared parser here while the binding
@@ -879,14 +938,18 @@ impl BsfContext {
     ///
     /// Returns clones so the caller can POST notifications without holding the
     /// lock across an await.
-    pub fn subscriptions_wanting(&self, event: &str, supi: Option<&str>) -> Vec<BsfSubscription> {
+    pub fn subscriptions_wanting(
+        &self,
+        event: &str,
+        subject: &EventSubject<'_>,
+    ) -> Vec<BsfSubscription> {
         let now = nextgcore_sbi::datetime::now_epoch_secs();
         let Ok(m) = self.subscription_list.read() else {
             return Vec::new();
         };
         let mut out: Vec<BsfSubscription> = m
             .values()
-            .filter(|s| s.wants(event, supi, now))
+            .filter(|s| s.wants(event, subject, now))
             .cloned()
             .collect();
         // Stable order so a multi-subscriber fan-out is deterministic in tests
@@ -2247,6 +2310,8 @@ mod tests {
             notif_uri: "http://pcf.example.com/notify".to_string(),
             notif_corre_id: "corr-1".to_string(),
             supi: "imsi-001010000000001".to_string(),
+            gpsi: None,
+            snssai_dnn_pairs: Vec::new(),
             events: vec!["PCF_UE_BINDING_REGISTRATION".to_string()],
             expiry: expiry.map(String::from),
             raw: serde_json::json!({}),
@@ -2271,6 +2336,10 @@ mod tests {
         let now = 1781222401u64;
         let event = "PCF_UE_BINDING_REGISTRATION";
         let supi = Some("imsi-001010000000001");
+        let subject = EventSubject {
+            supi,
+            ..Default::default()
+        };
 
         for expiry in [
             "2026-06-12T00:00:00Z",
@@ -2279,7 +2348,7 @@ mod tests {
             "2026-06-12T02:00:00+0200",
         ] {
             assert!(
-                !subscription_with_expiry(Some(expiry)).wants(event, supi, now),
+                !subscription_with_expiry(Some(expiry)).wants(event, &subject, now),
                 "an expired subscription must not match, expiry={expiry}"
             );
         }
@@ -2288,18 +2357,18 @@ mod tests {
         // instants one second EARLIER are still live.
         for expiry in ["2026-06-12T00:00:00Z", "2026-06-12T02:00:00+02:00"] {
             assert!(
-                subscription_with_expiry(Some(expiry)).wants(event, supi, 1781222399),
+                subscription_with_expiry(Some(expiry)).wants(event, &subject, 1781222399),
                 "a subscription that has not expired must match, expiry={expiry}"
             );
         }
 
         // No expiry at all is unbounded, unchanged.
-        assert!(subscription_with_expiry(None).wants(event, supi, now));
+        assert!(subscription_with_expiry(None).wants(event, &subject, now));
 
         // An expiry that cannot be parsed at all now fails CLOSED: it used to be
         // read as "no deadline", which is the same fail-open this test exists for.
         assert!(
-            !subscription_with_expiry(Some("garbage")).wants(event, supi, now),
+            !subscription_with_expiry(Some("garbage")).wants(event, &subject, now),
             "an unreadable expiry must not be treated as permission to keep notifying"
         );
     }
