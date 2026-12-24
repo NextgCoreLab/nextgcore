@@ -3262,28 +3262,22 @@ impl SmfContext {
 
     /// Whether `smf_seid` is a 5G session's, the kind the snapshot carries.
     ///
-    /// #1075: answered from the SEID itself, not from clones of `pfcp_sessions` and
-    /// `cp_n4_seids`. A SEID minted by [`derive_cp_n4_seid`] (at or above
-    /// [`FIVE_G_CP_SEID_BASE`]) names its reference directly; only the SEIDs a
-    /// session inherited (a version-1 snapshot's, an EPS→5GS handover's EPC one) are
-    /// looked up, among the inherited ones alone.
+    /// Told from the SEID, without a scan of the sessions for each change (#1075): from
+    /// [`FIVE_G_CP_SEID_BASE`] on they are [`derive_cp_n4_seid`]'s, but for those of the
+    /// I-UPF legs, whose peers are not in the snapshot. The reference itself cannot be
+    /// told, as the SEID has only its index (#3237); for a session that is gone this costs
+    /// one write. Below are the SEIDs a session inherited (a version-1 snapshot's, an
+    /// EPS→5GS handover's EPC one), looked up among the inherited ones alone.
     fn is_durable_session_seid(&self, smf_seid: u64) -> bool {
+        if smf_seid >= FIVE_G_CP_SEID_BASE {
+            return !crate::iupf::is_leg_seid(smf_seid);
+        }
         let Ok(sessions) = self.pfcp_sessions.read() else {
             return false;
         };
         let Ok(inherited) = self.cp_n4_seids.read() else {
             return false;
         };
-        if smf_seid >= FIVE_G_CP_SEID_BASE {
-            let reference = (smf_seid & (FIVE_G_CP_SEID_BASE - 1)).to_string();
-            if sessions.contains_key(&reference)
-                && inherited
-                    .get(&reference)
-                    .is_none_or(|&seid| seid == smf_seid)
-            {
-                return true;
-            }
-        }
         inherited
             .iter()
             .any(|(r, &seid)| seid == smf_seid && sessions.contains_key(r))
@@ -6220,53 +6214,53 @@ mod tests {
             build_create_far, build_session_modification_request, FarParams, PfcpMessageBuilder,
             SessionModificationParams,
         };
-        let path = temp_state_path("far-edits");
-        let accepted = [0u8, 19, 0, 1, 1];
-        let seid = derive_cp_n4_seid("10281");
-        {
-            let ctx = ctx_with_state(&path);
-            ctx.pfcp_sessions
-                .write()
+        // A reference of before #1860, and one as the SMF mints it (#3237).
+        for reference in ["10281".to_string(), mint_sm_context_ref(10282)] {
+            let path = temp_state_path("far-edits");
+            let accepted = [0u8, 19, 0, 1, 1];
+            let seid = derive_cp_n4_seid(&reference);
+            {
+                let ctx = ctx_with_state(&path);
+                ctx.pfcp_sessions.write().unwrap().insert(reference, 0x1028);
+                let far = build_create_far(&FarParams {
+                    far_id: 2,
+                    apply_action: crate::n4_build::apply_action::FORW,
+                    destination_interface: Some(0),
+                    outer_header_creation: Some((0x0100, 0x77, Some([10, 0, 0, 5]), None)),
+                    network_instance: None,
+                });
+                let mut est = PfcpMessageBuilder::new();
+                est.add_tlv(crate::n4_build::pfcp_ie::CREATE_FAR, &far);
+                assert!(ctx.note_far_edits(seid, 50, &est.build(), &accepted));
+                // A handover to the gNB at 10.0.0.6.
+                let moved = build_session_modification_request(&SessionModificationParams {
+                    update_fars_activate: vec![(
+                        2,
+                        0,
+                        Some((0x0100, 0x78, Some([10, 0, 0, 6]), None)),
+                        false,
+                    )],
+                    ..Default::default()
+                });
+                assert!(ctx.note_far_edits(seid, 52, &moved, &accepted));
+                assert!(
+                    !ctx.note_far_edits(seid, 52, &moved, &accepted),
+                    "no change"
+                );
+                // No explicit persist: the edits wrote the snapshot themselves.
+            }
+            let restored = ctx_with_state(&path);
+            let peer = restored
+                .far_peers
+                .read()
                 .unwrap()
-                .insert("10281".to_string(), 0x1028);
-            let far = build_create_far(&FarParams {
-                far_id: 2,
-                apply_action: crate::n4_build::apply_action::FORW,
-                destination_interface: Some(0),
-                outer_header_creation: Some((0x0100, 0x77, Some([10, 0, 0, 5]), None)),
-                network_instance: None,
-            });
-            let mut est = PfcpMessageBuilder::new();
-            est.add_tlv(crate::n4_build::pfcp_ie::CREATE_FAR, &far);
-            assert!(ctx.note_far_edits(seid, 50, &est.build(), &accepted));
-            // A handover to the gNB at 10.0.0.6.
-            let moved = build_session_modification_request(&SessionModificationParams {
-                update_fars_activate: vec![(
-                    2,
-                    0,
-                    Some((0x0100, 0x78, Some([10, 0, 0, 6]), None)),
-                    false,
-                )],
-                ..Default::default()
-            });
-            assert!(ctx.note_far_edits(seid, 52, &moved, &accepted));
-            assert!(
-                !ctx.note_far_edits(seid, 52, &moved, &accepted),
-                "no change"
-            );
-            // No explicit persist: the edits wrote the snapshot themselves.
+                .get(&seid)
+                .and_then(|f| f.get(&2))
+                .copied();
+            assert_eq!(peer.map(|p| p.ip), Some("10.0.0.6".parse().unwrap()));
+            drop(restored);
+            let _ = std::fs::remove_file(&path);
         }
-        let restored = ctx_with_state(&path);
-        let peer = restored
-            .far_peers
-            .read()
-            .unwrap()
-            .get(&seid)
-            .and_then(|f| f.get(&2))
-            .copied();
-        assert_eq!(peer.map(|p| p.ip), Some("10.0.0.6".parse().unwrap()));
-        drop(restored);
-        let _ = std::fs::remove_file(&path);
 
         // The failed paths go into the snapshot and come back.
         let path = temp_state_path("failed-paths");

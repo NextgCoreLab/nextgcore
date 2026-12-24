@@ -24604,7 +24604,8 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let reference = "10751".to_string();
+        // As the SMF mints it (#1860).
+        let reference = context::mint_sm_context_ref(10751);
         let seid = context::derive_cp_n4_seid(&reference);
         let _armed = ArmedStateFile::arm(&path, &reference, seid, 0x1075);
         let accepted = [0u8, 19, 0, 1, 1];
