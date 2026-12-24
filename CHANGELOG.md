@@ -54,6 +54,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   integer (`ten`, `-1`) now fails startup, naming the variable and the value. Nothing shipped sets
   it, so this matters only where an environment already carries a `UPF_MAX_SESSIONS` upfd used to
   ignore.
+- **mbsmfd checks how many TMGIs a consumer asks for and holds.** A TMGI Allocate whose `tmgiNumber`
+  is not 1 to 255 (TS 29.532 §6.1.6.2.2), 0 included, gets 400 `MANDATORY_IE_INCORRECT`. One
+  consumer may hold at most `--max-tmgis-per-consumer` TMGIs at a time, 1024 by default, counting
+  those its MBS sessions use; a request that would pass that gets 500 `INSUFFICIENT_RESOURCES` and
+  allocates nothing, and a `tmgiList` longer than that gets 400. An MBS session create that fails
+  gives back the TMGI it allocated. Raise the limit for a consumer that needs more.
 - **nefd refuses a T8 `LOCATION_REPORTING` accuracy that 5G does not use** (#2433). A monitoring
   subscription create whose `accuracy` is not `CGI_ECGI`, `TA_RA`, `GEO_AREA` or `CIVIC_ADDR` (TS
   29.522 §4.4.2), such as `ENODEB`, `PLMN` or `TWAN_ID`, now gets 400 `OPTIONAL_IE_INCORRECT` with
