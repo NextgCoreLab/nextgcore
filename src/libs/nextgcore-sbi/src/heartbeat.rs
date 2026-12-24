@@ -1207,6 +1207,9 @@ where
 
         let interval = tokio::time::Duration::from_secs(interval_secs);
         let mut ticker = tokio::time::interval(interval);
+        // #2910: a beat that was not answered takes longer than an interval. The
+        // beats missed meanwhile are not made up for in a burst.
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // #434: a daemon that never recorded its profile cannot re-register. Say
         // so once, rather than on every 404 tick.
         let mut warned_no_profile = false;

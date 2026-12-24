@@ -359,7 +359,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   client's request time-out (30 s by default) now covers the response body, and so do the 10 s for
   an access token and for the NRF's token keys. A heartbeat waits for the NRF for two intervals, at
   least 5 s, and then the next one is sent; before, one stalled answer ended the heartbeats, and
-  the NRF suspended the NF.
+  the NRF suspended the NF. A connection on which a request got no answer is not used again,
+  also when the caller gave up before the time-out.
 - **A quiet or slow peer no longer keeps an SBI connection for ever** (#2911): time-outs, a PING and
   connection limits in the SBI server, set with the `NEXTGCORE_SBI_*` variables of the
   configuration overview. `stop()` no longer waits for peers that have not opened HTTP/2. New

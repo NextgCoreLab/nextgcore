@@ -4,7 +4,7 @@
 //! Matches the interface in lib/sbi/client.h
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -355,8 +355,52 @@ impl SbiClientConfig {
 }
 
 /// Connection state for HTTP/2
+#[derive(Clone)]
 struct ConnectionState {
     sender: SendRequest<Full<Bytes>>,
+    /// Set when a request on this connection got no answer; no later request may
+    /// use it. It belongs to the connection, not to the pool slot, so it can be
+    /// set without the slot's lock and never hits a connection dialled since.
+    distrusted: Arc<AtomicBool>,
+}
+
+impl ConnectionState {
+    fn new(sender: SendRequest<Full<Bytes>>) -> Self {
+        Self {
+            sender,
+            distrusted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn is_usable(&self) -> bool {
+        self.sender.is_ready() && !self.distrusted.load(Ordering::Acquire)
+    }
+}
+
+/// Distrusts the connection a request is on unless [`InFlight::answered`] is
+/// called: also when the caller gives up first and drops the request (#2910).
+struct InFlight {
+    distrusted: Option<Arc<AtomicBool>>,
+}
+
+impl InFlight {
+    fn on(connection: &ConnectionState) -> Self {
+        Self {
+            distrusted: Some(connection.distrusted.clone()),
+        }
+    }
+
+    fn answered(mut self) {
+        self.distrusted = None;
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(distrusted) = &self.distrusted {
+            distrusted.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// SBI Client - HTTP/2 client for SBI communication
@@ -891,43 +935,41 @@ impl SbiClient {
     /// Get or create a connection from the pool.
     ///
     /// Picks a slot round-robin, reuses its cached multiplexed connection when
-    /// the sender is still ready, and otherwise (re)connects that slot. Only the
+    /// it is still usable, and otherwise (re)connects that slot. Only the
     /// chosen slot's mutex is held across the connect, so concurrent requests
     /// routed to other slots are not blocked during connection establishment.
-    async fn get_connection(&self) -> SbiResult<(usize, SendRequest<Full<Bytes>>)> {
+    async fn get_connection(&self) -> SbiResult<(usize, ConnectionState)> {
         let slot = self.next_slot.fetch_add(1, Ordering::Relaxed) % self.pool.len();
         let mut conn_guard = self.pool[slot].lock().await;
 
         if let Some(ref state) = *conn_guard {
-            if state.sender.is_ready() {
-                return Ok((slot, state.sender.clone()));
+            if state.is_usable() {
+                return Ok((slot, state.clone()));
             }
         }
 
         // Slot empty or its connection is no longer usable — (re)connect it.
-        let sender = self.redial_slot_locked(&mut conn_guard).await?;
-        Ok((slot, sender))
+        let connection = self.redial_slot_locked(&mut conn_guard).await?;
+        Ok((slot, connection))
     }
 
     /// Dial a fresh connection into an already-locked pool slot.
     async fn redial_slot_locked(
         &self,
         conn_guard: &mut Option<ConnectionState>,
-    ) -> SbiResult<SendRequest<Full<Bytes>>> {
-        let sender = self.connect().await?;
-        *conn_guard = Some(ConnectionState {
-            sender: sender.clone(),
-        });
-        Ok(sender)
+    ) -> SbiResult<ConnectionState> {
+        let connection = ConnectionState::new(self.connect().await?);
+        *conn_guard = Some(connection.clone());
+        Ok(connection)
     }
 
     /// Replace pool slot `slot`'s connection with a fresh one, unless another
-    /// request already did so (its sender is ready again).
-    async fn redial_slot(&self, slot: usize) -> SbiResult<SendRequest<Full<Bytes>>> {
+    /// request already did so (it is usable again).
+    async fn redial_slot(&self, slot: usize) -> SbiResult<ConnectionState> {
         let mut conn_guard = self.pool[slot].lock().await;
         if let Some(ref state) = *conn_guard {
-            if state.sender.is_ready() {
-                return Ok(state.sender.clone());
+            if state.is_usable() {
+                return Ok(state.clone());
             }
         }
         self.redial_slot_locked(&mut conn_guard).await
@@ -1647,26 +1689,40 @@ impl SbiClient {
         request: &SbiRequest,
         target: Option<&ConnectTarget>,
     ) -> SbiResult<SbiResponse> {
-        let (pooled_slot, sender) = match target {
+        let (pooled_slot, connection) = match target {
             None => {
-                let (slot, sender) = self.get_connection().await?;
-                (Some(slot), sender)
+                let (slot, connection) = self.get_connection().await?;
+                (Some(slot), connection)
             }
-            Some(t) => (None, self.connect_to(t).await?),
+            Some(t) => (None, ConnectionState::new(self.connect_to(t).await?)),
         };
-        let result = self.send_on(request, pooled_slot, sender).await;
+        let mut in_flight = InFlight::on(&connection);
+        let result = self
+            .send_on(request, pooled_slot, connection.sender, &mut in_flight)
+            .await;
         // #664: a pooled connection whose request timed out, or that failed
         // mid-request, is not trusted again. `is_ready()` stays true for a peer
         // that vanished without a RST (a deleted pod), so without this every
         // later request on the slot waited out the full request timeout until
         // the kernel gave up on the TCP connection, and a hostname-keyed pool
         // (the NRF, an env-var Service name) never re-resolved its target.
-        if let (
-            Some(slot),
-            Err(SbiError::Timeout | SbiError::HyperError(_) | SbiError::SentButFailed(_)),
-        ) = (pooled_slot, &result)
-        {
-            *self.pool[slot].lock().await = None;
+        // #2910: `in_flight` does the same when the caller gives up before
+        // `request_timeout` and this future is dropped.
+        let no_answer = matches!(
+            result,
+            Err(SbiError::Timeout | SbiError::HyperError(_) | SbiError::SentButFailed(_))
+        );
+        if !no_answer {
+            in_flight.answered();
+            return result;
+        }
+        drop(in_flight);
+        if let Some(slot) = pooled_slot {
+            // Only the connection that failed: another request may have redialled.
+            let mut conn_guard = self.pool[slot].lock().await;
+            if conn_guard.as_ref().is_some_and(|c| !c.is_usable()) {
+                *conn_guard = None;
+            }
         }
         result
     }
@@ -1677,6 +1733,7 @@ impl SbiClient {
         request: &SbiRequest,
         pooled_slot: Option<usize>,
         mut sender: SendRequest<Full<Bytes>>,
+        in_flight: &mut InFlight,
     ) -> SbiResult<SbiResponse> {
         #[cfg(test)]
         if pooled_slot.is_some() {
@@ -1808,7 +1865,8 @@ impl SbiClient {
                         self.config.base_uri()
                     );
                     let mut fresh = self.redial_slot(slot).await?;
-                    tokio::time::timeout_at(deadline, fresh.send_request(unsent))
+                    *in_flight = InFlight::on(&fresh);
+                    tokio::time::timeout_at(deadline, fresh.sender.send_request(unsent))
                         .await
                         .map_err(|_| SbiError::Timeout)?
                         .map_err(|e| SbiError::HyperError(e.to_string()))?
@@ -2318,6 +2376,57 @@ mod tests {
                 assert!(client.pool[0].lock().await.is_none(), "connection dropped");
             }
         }
+    }
+
+    /// #2910: a caller that gives up before `request_timeout` drops the request.
+    /// The connection got no answer all the same, so the next request opens
+    /// another one, also while the pool slot is locked at that moment.
+    #[tokio::test]
+    async fn a_request_its_caller_gave_up_on_does_not_keep_the_connection() {
+        let (addr, connections) = crate::test_support::first_connection_silent().await;
+        let client =
+            SbiClient::new(SbiClientConfig::new("127.0.0.1", addr.port()).with_pool_size(1));
+        {
+            let request = client.get("/nx-test/v1/x");
+            tokio::pin!(request);
+            tokio::time::timeout(Duration::from_millis(300), &mut request)
+                .await
+                .expect_err("the first connection never answers");
+            assert_eq!(connections.load(Ordering::SeqCst), 1, "premise: connected");
+            let _locked = client.pool[0].try_lock().expect("premise: not locked");
+            // Dropped here, before the lock.
+        }
+        let answer = tokio::time::timeout(Duration::from_secs(10), client.get("/nx-test/v1/x"))
+            .await
+            .expect("not on the silent connection")
+            .expect("answered");
+        assert_eq!(answer.status, 204);
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+
+        // A connection that answers is kept.
+        client.get("/nx-test/v1/x").await.expect("answered");
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+    }
+
+    /// #2910: a late failure on a replaced connection leaves the new one alone.
+    #[tokio::test]
+    async fn a_failure_on_an_old_connection_keeps_the_new_one() {
+        let (addr, connections) = crate::test_support::first_connection_silent().await;
+        let client = SbiClient::new(
+            SbiClientConfig::new("127.0.0.1", addr.port())
+                .with_pool_size(1)
+                .with_request_timeout(Duration::from_secs(1)),
+        );
+        let (late, _) = tokio::join!(client.get("/nx-test/v1/x"), async {
+            // On the same connection, given up early; the next one is on a new one.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ =
+                tokio::time::timeout(Duration::from_millis(100), client.get("/nx-test/v1/x")).await;
+            client.get("/nx-test/v1/x").await.expect("answered");
+        });
+        assert!(matches!(late, Err(SbiError::Timeout)), "{late:?}");
+        client.get("/nx-test/v1/x").await.expect("answered");
+        assert_eq!(connections.load(Ordering::SeqCst), 2, "still the new one");
     }
 
     /// nextgsim#468: `max_response_body` refuses a body over the cap and

@@ -547,6 +547,43 @@ pub async fn stalling_peer(
     (addr, seen)
 }
 
+/// A cleartext HTTP/2 peer that takes its first connection and never reads from it,
+/// like a deleted pod whose address goes nowhere, and answers 204 on every later one
+/// (#2910). Returns its address and the number of connections it has taken.
+pub async fn first_connection_silent(
+) -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let connections = std::sync::Arc::new(AtomicUsize::new(0));
+    let (listener, addr) = bound_listener().into_parts();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+    let count = connections.clone();
+    tokio::spawn(async move {
+        let mut silent = None;
+        while let Ok((stream, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            if silent.is_none() {
+                silent = Some(stream);
+                continue;
+            }
+            let service =
+                hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
+                    hyper::Response::builder()
+                        .status(204)
+                        .body(http_body_util::Empty::<bytes::Bytes>::new())
+                });
+            tokio::spawn(async move {
+                let _ =
+                    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await;
+            });
+        }
+    });
+    (addr, connections)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
