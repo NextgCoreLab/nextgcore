@@ -6875,16 +6875,20 @@ fn next_free_ebi(assigned: &[AssignedEbi]) -> Option<u8> {
 /// exists only to map one of those sessions into EPS. A UE with no sessions holding
 /// EBIs is the state this restores.
 pub(crate) fn release_all_ebis_on_deregistration(supi: &str) -> usize {
-    let Some(mut ue) = find_ue_by_context_id(supi) else {
+    let Some(ue) = find_ue_by_context_id(supi) else {
         return 0;
     };
-    if ue.assigned_ebis.is_empty() {
+    let freed: Vec<u8> = amf_self()
+        .read()
+        .ok()
+        .and_then(|guard| {
+            guard.amf_ue_with_mut(ue.id, |ue| {
+                ue.assigned_ebis.drain(..).map(|a| a.ebi).collect()
+            })
+        })
+        .unwrap_or_default();
+    if freed.is_empty() {
         return 0;
-    }
-    let freed: Vec<u8> = ue.assigned_ebis.iter().map(|a| a.ebi).collect();
-    ue.assigned_ebis.clear();
-    if let Ok(guard) = amf_self().read() {
-        guard.amf_ue_update(&ue);
     }
     log::info!(
         "[{supi}] deregistration freed EPS bearer identities {freed:?}: the UE holds no \
@@ -6907,7 +6911,7 @@ pub(crate) fn release_all_ebis_on_deregistration(supi: &str) -> usize {
 /// out. Doing it the other way round would fail an assignment that the release in
 /// the same request had just made possible.
 fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
-    let Some(mut ue) = find_ue_by_context_id(ue_context_id) else {
+    let Some(ue) = find_ue_by_context_id(ue_context_id) else {
         return context_not_found(ue_context_id);
     };
     let Some(body) = parse_json_body(request) else {
@@ -6926,7 +6930,7 @@ fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
         None => return mandatory_ie_missing("pduSessionId"),
     };
 
-    // ---- releasedEbiList: free these before allocating anything ----
+    // The whole request is read before the UE's EBIs are touched.
     let mut released: Vec<u8> = Vec::new();
     if let Some(list) = body.get("releasedEbiList").and_then(Value::as_array) {
         for entry in list {
@@ -6936,18 +6940,13 @@ fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
                     "entries must be an EpsBearerId in 0..=15",
                 );
             };
-            // Release is idempotent: an EBI this AMF does not hold is reported as
-            // released anyway, because the SMF's intent (it is not in use) is
-            // already satisfied and a 4xx would strand the SMF's retry.
-            ue.assigned_ebis.retain(|a| a.ebi != ebi);
             if !released.contains(&ebi) {
                 released.push(ebi);
             }
         }
     }
 
-    // ---- modifiedEbiList: re-ARP an EBI already held ----
-    let mut modified: Vec<u8> = Vec::new();
+    let mut to_modify: Vec<(u8, EbiArp)> = Vec::new();
     if let Some(list) = body.get("modifiedEbiList").and_then(Value::as_array) {
         for entry in list {
             let Some(ebi) = entry
@@ -6965,59 +6964,67 @@ fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
                 },
                 None => return mandatory_ie_missing("modifiedEbiList.arp"),
             };
-            match ue.assigned_ebis.iter_mut().find(|a| a.ebi == ebi) {
-                Some(existing) => {
-                    existing.arp = arp;
-                    existing.pdu_session_id = pdu_session_id;
-                    if !modified.contains(&ebi) {
-                        modified.push(ebi);
-                    }
-                }
-                None => {
-                    // Modifying an EBI this AMF never assigned is a state
-                    // disagreement, not a malformed request. 409 is what the
-                    // operation defines for exactly that, and answering 200 while
-                    // silently ignoring the entry would leave the SMF believing an
-                    // ARP change took effect.
-                    return assign_ebi_error(
-                        409,
-                        "Conflict",
-                        &format!("EBI {ebi} is not assigned to UE '{ue_context_id}'"),
-                        "EBI_NOT_ASSIGNED",
-                        pdu_session_id,
-                        &[],
-                    );
-                }
+            to_modify.push((ebi, arp));
+        }
+    }
+
+    let mut wanted: Vec<EbiArp> = Vec::new();
+    if let Some(list) = body.get("arpList").and_then(Value::as_array) {
+        for entry in list {
+            match parse_arp(entry, "arpList") {
+                Ok(arp) => wanted.push(arp),
+                Err(response) => return *response,
             }
         }
     }
 
-    // ---- arpList: one EBI per ARP, in the order given ----
-    let mut assigned_now: Vec<AssignedEbi> = Vec::new();
-    let mut failed: Vec<EbiArp> = Vec::new();
-    if let Some(list) = body.get("arpList").and_then(Value::as_array) {
-        for entry in list {
-            let arp = match parse_arp(entry, "arpList") {
-                Ok(arp) => arp,
-                Err(response) => return *response,
-            };
-            match next_free_ebi(&ue.assigned_ebis) {
-                Some(ebi) => {
-                    let assignment = AssignedEbi {
-                        ebi,
-                        pdu_session_id,
-                        arp,
-                    };
-                    ue.assigned_ebis.push(assignment.clone());
-                    assigned_now.push(assignment);
+    // Free, change and allocate in one step on the live record: two requests for the UE
+    // must not both find the same EBI free, and nothing else in the record is written.
+    // The new list is stored only when the request succeeds.
+    let outcome = {
+        let ctx = amf_self();
+        let Ok(guard) = ctx.read() else {
+            return send_error(500, "Internal Server Error", "context lock poisoned", None);
+        };
+        guard.amf_ue_with_mut(ue.id, |ue| {
+            let outcome = allocate_ebis(
+                &ue.assigned_ebis,
+                pdu_session_id,
+                &released,
+                &to_modify,
+                &wanted,
+            );
+            if let Ok(done) = &outcome {
+                if done.failed.is_empty() || !done.assigned_now.is_empty() {
+                    ue.assigned_ebis.clone_from(&done.held);
                 }
-                // Exhaustion is a modelled outcome, not an error: eleven EBIs is
-                // also the most EPS bearers a UE can have, so a twelfth request is
-                // the SMF asking for something that cannot exist.
-                None => failed.push(arp),
             }
+            outcome
+        })
+    };
+    let EbiAllocation {
+        held,
+        modified,
+        assigned_now,
+        failed,
+    } = match outcome {
+        None => return context_not_found(ue_context_id),
+        // Modifying an EBI this AMF never assigned is a state disagreement, not a
+        // malformed request. 409 is what the operation defines for exactly that, and
+        // answering 200 while silently ignoring the entry would leave the SMF believing
+        // an ARP change took effect.
+        Some(Err(ebi)) => {
+            return assign_ebi_error(
+                409,
+                "Conflict",
+                &format!("EBI {ebi} is not assigned to UE '{ue_context_id}'"),
+                "EBI_NOT_ASSIGNED",
+                pdu_session_id,
+                &[],
+            )
         }
-    }
+        Some(Ok(done)) => done,
+    };
 
     // Every ARP failed AND at least one was asked for: nothing was achieved, so
     // the operation failed. TS 29.518 defines 403 + AssignEbiError for this, which
@@ -7035,13 +7042,6 @@ fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
             pdu_session_id,
             &failed,
         );
-    }
-
-    // Persist before answering: an EBI reported as assigned and not recorded would
-    // be handed out again on the next request, and two PDU sessions of one UE
-    // would map to one EPS bearer.
-    if let Ok(guard) = amf_self().read() {
-        guard.amf_ue_update(&ue);
     }
 
     let mut response = json!({
@@ -7072,13 +7072,76 @@ fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
         failed.len(),
         released,
         modified,
-        ue.assigned_ebis.len(),
+        held.len(),
         EBI_ASSIGNABLE.clone().count()
     );
 
     SbiResponse::with_status(200)
         .with_json_body(&response)
         .unwrap_or_else(|_| SbiResponse::with_status(200))
+}
+
+/// What an EBIAssignment request leaves a UE with ([`allocate_ebis`]).
+struct EbiAllocation {
+    /// Every EBI the UE holds afterwards.
+    held: Vec<AssignedEbi>,
+    modified: Vec<u8>,
+    assigned_now: Vec<AssignedEbi>,
+    /// The ARPs no EBI was left for.
+    failed: Vec<EbiArp>,
+}
+
+/// Release, then modify, then assign, on a copy of the EBIs `current` that a UE holds.
+/// `Err` names an EBI to modify that the UE does not hold.
+fn allocate_ebis(
+    current: &[AssignedEbi],
+    pdu_session_id: u8,
+    released: &[u8],
+    to_modify: &[(u8, EbiArp)],
+    wanted: &[EbiArp],
+) -> Result<EbiAllocation, u8> {
+    // Release is idempotent: an EBI this AMF does not hold is reported as released
+    // anyway, because the SMF's intent (it is not in use) is already satisfied and a
+    // 4xx would strand the SMF's retry.
+    let mut held: Vec<AssignedEbi> = current
+        .iter()
+        .filter(|a| !released.contains(&a.ebi))
+        .cloned()
+        .collect();
+    let mut modified = Vec::new();
+    for (ebi, arp) in to_modify {
+        let existing = held.iter_mut().find(|a| a.ebi == *ebi).ok_or(*ebi)?;
+        existing.arp = arp.clone();
+        existing.pdu_session_id = pdu_session_id;
+        if !modified.contains(ebi) {
+            modified.push(*ebi);
+        }
+    }
+    let mut assigned_now = Vec::new();
+    let mut failed = Vec::new();
+    for arp in wanted {
+        match next_free_ebi(&held) {
+            Some(ebi) => {
+                let assignment = AssignedEbi {
+                    ebi,
+                    pdu_session_id,
+                    arp: arp.clone(),
+                };
+                held.push(assignment.clone());
+                assigned_now.push(assignment);
+            }
+            // Exhaustion is a modelled outcome, not an error: eleven EBIs is also the
+            // most EPS bearers a UE can have, so a twelfth request is the SMF asking for
+            // something that cannot exist.
+            None => failed.push(arp.clone()),
+        }
+    }
+    Ok(EbiAllocation {
+        held,
+        modified,
+        assigned_now,
+        failed,
+    })
 }
 
 /// An `AssignEbiError` response: `error` + `failureDetails`, both `required`.
@@ -7116,7 +7179,7 @@ fn assign_ebi_error(
 /// POST /namf-comm/v1/ue-contexts/{ueContextId}/transfer —
 /// Namf_Communication_UEContextTransfer (TS 29.518 §5.2.2.2.1).
 fn handle_ue_context_transfer(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
-    let Some(mut ue) = find_ue_by_context_id(ue_context_id) else {
+    let Some(ue) = find_ue_by_context_id(ue_context_id) else {
         return context_not_found(ue_context_id);
     };
     let Some(body) = parse_json_body(request) else {
@@ -7181,17 +7244,24 @@ fn handle_ue_context_transfer(ue_context_id: &str, request: &SbiRequest) -> SbiR
     // TRANSFERRED releases exactly these and NOT_TRANSFERRED keeps them. A retried
     // transfer (#1726 M1) records the same set again.
     let handed_over = event_subscriptions_handed_over(&ue);
-    ue.handed_over_event_subscriptions = handed_over
+    let handed_over_ids: Vec<String> = handed_over
         .iter()
         .map(|s| s.subscription_id.clone())
         .collect();
-    ue.amf_ue_context_transfer_state = UeContextTransferState::TransferOldAmf;
-    {
+    let ue = {
         let Ok(guard) = ctx.read() else {
             return send_error(500, "Internal Server Error", "context lock poisoned", None);
         };
-        guard.amf_ue_update(&ue);
-    }
+        let marked = guard.amf_ue_with_mut(ue.id, |ue| {
+            ue.handed_over_event_subscriptions = handed_over_ids;
+            ue.amf_ue_context_transfer_state = UeContextTransferState::TransferOldAmf;
+            ue.clone()
+        });
+        let Some(ue) = marked else {
+            return context_not_found(ue_context_id);
+        };
+        ue
+    };
 
     let mut ue_context = build_ue_context_json(&ue, &sessions);
     // #1727: the event subscriptions targeting the UE go with its context (TS 29.518
@@ -7231,7 +7301,7 @@ fn handle_ue_context_transfer(ue_context_id: &str, request: &SbiRequest) -> SbiR
 /// POST /namf-comm/v1/ue-contexts/{ueContextId}/transfer-update —
 /// Namf_Communication_RegistrationStatusUpdate (TS 29.518 §5.2.2.2.2).
 fn handle_registration_status_update(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
-    let Some(mut ue) = find_ue_by_context_id(ue_context_id) else {
+    let Some(ue) = find_ue_by_context_id(ue_context_id) else {
         return context_not_found(ue_context_id);
     };
     let Some(body) = parse_json_body(request) else {
@@ -7254,7 +7324,6 @@ fn handle_registration_status_update(ue_context_id: &str, request: &SbiRequest) 
 
     let ctx = amf_self();
     if transfer_status == "TRANSFERRED" {
-        ue.amf_ue_context_transfer_state = UeContextTransferState::RegistrationStatusUpdateOldAmf;
         // #1727 review M2: the new AMF has created the UE-specific event
         // subscriptions this AMF handed over (TS 29.518 §5.2.2.2.1.1) and serves
         // them now, so they are released here; left in place, they would report
@@ -7262,12 +7331,17 @@ fn handle_registration_status_update(ue_context_id: &str, request: &SbiRequest) 
         // what was handed over: a group subscription is not (it was never
         // carried, `event_subscriptions_targeting_ue`), and §5.2.2.2.1.1 keeps it
         // until its expiry (`29518-k00.txt:2446-2449`).
-        let released = std::mem::take(&mut ue.handed_over_event_subscriptions);
         {
             let Ok(guard) = ctx.read() else {
                 return send_error(500, "Internal Server Error", "context lock poisoned", None);
             };
-            guard.amf_ue_update(&ue);
+            let released = guard
+                .amf_ue_with_mut(ue.id, |ue| {
+                    ue.amf_ue_context_transfer_state =
+                        UeContextTransferState::RegistrationStatusUpdateOldAmf;
+                    std::mem::take(&mut ue.handed_over_event_subscriptions)
+                })
+                .unwrap_or_default();
             for id in &released {
                 // R27: and its PERIODIC timer with it.
                 cancel_periodic_location_reports(id);
@@ -7307,10 +7381,11 @@ fn handle_registration_status_update(ue_context_id: &str, request: &SbiRequest) 
         // NOT_TRANSFERRED: registration at the new AMF failed; keep the
         // context and clear any transfer state. The event subscriptions handed
         // over stay here (#1727 review M2): this AMF goes on serving the UE.
-        ue.amf_ue_context_transfer_state = UeContextTransferState::Initial;
-        ue.handed_over_event_subscriptions.clear();
         if let Ok(guard) = ctx.read() {
-            guard.amf_ue_update(&ue);
+            guard.amf_ue_with_mut(ue.id, |ue| {
+                ue.amf_ue_context_transfer_state = UeContextTransferState::Initial;
+                ue.handed_over_event_subscriptions.clear();
+            });
         }
     }
 
@@ -13882,6 +13957,81 @@ mod tests {
             "preemptCap": "NOT_PREEMPT",
             "preemptVuln": "PREEMPTABLE",
         })
+    }
+
+    /// #2826: requests of several sessions of one UE at the same time never get the same
+    /// EBI, and all of them are recorded.
+    #[test]
+    fn parallel_ebi_assignments_get_distinct_ebis_2826() {
+        let _guard = crate::test_support::CONTEXT_GUARD.blocking_lock();
+        let supi = "imsi-001010000282601";
+        for round in 0..200 {
+            let ue = setup_ue(supi, true, true);
+            let start = std::sync::Barrier::new(4);
+            let mut got: Vec<u64> = std::thread::scope(|scope| {
+                let requests: Vec<_> = (1..=4u8)
+                    .map(|psi| {
+                        let start = &start;
+                        scope.spawn(move || {
+                            let body = json!({ "pduSessionId": psi, "arpList": [arp(8), arp(9)] });
+                            let req = SbiRequest::post("/unused")
+                                .with_body(body.to_string(), "application/json");
+                            start.wait();
+                            let resp = handle_assign_ebi(supi, &req);
+                            assert_eq!(resp.status, 200);
+                            body_json(&resp)["assignedEbiList"]
+                                .as_array()
+                                .expect("assignedEbiList")
+                                .iter()
+                                .map(|m| m["epsBearerId"].as_u64().expect("epsBearerId"))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                requests
+                    .into_iter()
+                    .flat_map(|r| r.join().expect("request"))
+                    .collect()
+            });
+            got.sort_unstable();
+            assert_eq!(got, (5..=12).collect::<Vec<u64>>(), "round {round}");
+            let held = find_ue_by_context_id(supi).expect("UE").assigned_ebis.len();
+            assert_eq!(held, 8, "round {round}: every one is recorded");
+            let ctx = amf_self();
+            let guard = ctx.read().expect("ctx lock");
+            guard.amf_ue_remove(ue.id);
+            guard.amf_ue_unpublish(ue.id);
+        }
+    }
+
+    /// #2826: an EBI assignment changes the UE's EBIs and nothing else. The NGAP task
+    /// advances the NAS COUNTs in the meantime; none of its steps is undone.
+    #[test]
+    fn an_ebi_assignment_keeps_a_nas_count_advanced_meanwhile_2826() {
+        let _guard = crate::test_support::CONTEXT_GUARD.blocking_lock();
+        let supi = "imsi-001010000282602";
+        let ue = setup_ue(supi, true, true);
+        const STEPS: u32 = 20_000;
+        std::thread::scope(|scope| {
+            let ngap = scope.spawn(|| {
+                let store = amf_self().read().expect("ctx lock").ue_store();
+                for _ in 0..STEPS {
+                    store.with_mut(ue.id, |s| s.amf_ue.ul_count += 1);
+                }
+            });
+            while !ngap.is_finished() {
+                for body in [
+                    json!({ "pduSessionId": 5, "arpList": [arp(8)] }),
+                    json!({ "pduSessionId": 5, "releasedEbiList": [5] }),
+                ] {
+                    let req =
+                        SbiRequest::post("/unused").with_body(body.to_string(), "application/json");
+                    assert_eq!(handle_assign_ebi(supi, &req).status, 200);
+                }
+            }
+        });
+        let after = find_ue_by_context_id(supi).expect("UE");
+        assert_eq!(after.ul_count, ue.ul_count + STEPS);
     }
 
     /// #117 criterion 1: the operation is routed, allocates from a per-UE pool,

@@ -2317,6 +2317,34 @@ impl AmfContext {
         in_list || in_store
     }
 
+    /// Change the fields `f` writes on UE `amf_ue_id`, in place, and return what `f`
+    /// returned; `None` when there is no such UE.
+    ///
+    /// For a UE of the live store `f` runs on the live record under the store's lock, so
+    /// it decides on the current state and nothing written meanwhile is lost: not another
+    /// request's EBIs, and not a NAS COUNT the NGAP task advanced. [`Self::amf_ue_update`]
+    /// writes a whole copy back and is only for a UE nobody else can write yet.
+    ///
+    /// `f` must not use the store or the UE list again and must not block.
+    pub fn amf_ue_with_mut<R>(&self, amf_ue_id: u64, f: impl FnOnce(&mut AmfUe) -> R) -> Option<R> {
+        // The list is held across the store access, so its copy is never older than an
+        // earlier call's. The order is always list, then store.
+        let mut list = self.amf_ue_list.write().unwrap_or_else(|e| e.into_inner());
+        let mut f = Some(f);
+        let live = self.ue_store.with_mut(amf_ue_id, |ue| {
+            let result = f.take().map(|f| f(&mut ue.amf_ue));
+            (result, ue.amf_ue.clone())
+        });
+        if let Some((result, now)) = live {
+            if let Some(listed) = list.get_mut(&amf_ue_id) {
+                *listed = now;
+            }
+            return result;
+        }
+        let listed = list.get_mut(&amf_ue_id)?;
+        f.take().map(|f| f(listed))
+    }
+
     /// Associate AMF UE with RAN UE
     pub fn amf_ue_associate_ran_ue(&self, amf_ue_id: u64, ran_ue_id: u64) -> bool {
         let mut amf_ue_list = self.amf_ue_list.write().unwrap();

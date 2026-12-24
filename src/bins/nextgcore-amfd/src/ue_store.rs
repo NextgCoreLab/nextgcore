@@ -190,6 +190,9 @@ impl<T: Clone + UeIdentity> UeStore<T> {
     /// closure precisely so it cannot `.await`: use this for field updates, and
     /// [`UeStore::get`] plus [`UeStore::update`] when the work between reading
     /// and writing needs to `.await`.
+    ///
+    /// Never take the UE list inside a store closure: `AmfContext::amf_ue_with_mut` holds
+    /// the list while it takes the store, so the other order can deadlock.
     pub fn with_mut<R>(&self, amf_ue_ngap_id: u64, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         let mut guard = self.write();
         let result = guard.ues.get_mut(&amf_ue_ngap_id).map(f);

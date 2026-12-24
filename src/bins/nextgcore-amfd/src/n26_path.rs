@@ -2020,21 +2020,20 @@ pub async fn send_forward_relocation_request(
     let ctx = amf_self();
     let (ue, dl_count_used) = {
         let guard = ctx.read().map_err(|_| "AMF context poisoned".to_string())?;
-        let mut ue = guard
-            .amf_ue_find_by_id(ue_id)
-            .ok_or_else(|| format!("UE {ue_id} is gone"))?;
-        let used = ue.dl_count;
-        // The advance TS 33.501 §8.3.2 step 2 requires: "and then increments its stored
-        // downlink 5G NAS COUNT value by one". Not optional -- a second handover reusing the
-        // count would derive the same K_ASME' twice and step 8 has the UE refuse it.
-        //
-        // `saturating_add` rather than wrapping: a count at u32::MAX means this UE's NAS
-        // security has run out of COUNT space and must be re-keyed, and silently wrapping to 0
-        // would reuse every key it ever had.
-        ue.dl_count = ue.dl_count.saturating_add(1);
-        // The clone is written back, which is what makes the advance real (#223/#361).
-        guard.amf_ue_update(&ue);
-        (ue, used)
+        guard
+            .amf_ue_with_mut(ue_id, |ue| {
+                let used = ue.dl_count;
+                // The advance TS 33.501 §8.3.2 step 2 requires: "and then increments its stored
+                // downlink 5G NAS COUNT value by one". Not optional -- a second handover reusing the
+                // count would derive the same K_ASME' twice and step 8 has the UE refuse it.
+                //
+                // `saturating_add` rather than wrapping: a count at u32::MAX means this UE's NAS
+                // security has run out of COUNT space and must be re-keyed, and silently wrapping to 0
+                // would reuse every key it ever had.
+                ue.dl_count = ue.dl_count.saturating_add(1);
+                (ue.clone(), used)
+            })
+            .ok_or_else(|| format!("UE {ue_id} is gone"))?
     };
 
     // The MM Context, with FC 0x74 over the PRE-increment count and {NH, NCC=2}. Built from
