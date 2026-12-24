@@ -139,6 +139,9 @@ struct SbiYaml {
 
 #[derive(Debug, Default, Deserialize)]
 struct AusfSection {
+    /// Whether an authentication for disaster roaming is served (#2651)
+    #[serde(default)]
+    disaster_roaming: bool,
     sbi: Option<SbiYaml>,
 }
 
@@ -310,6 +313,9 @@ pub async fn run() -> Result<()> {
                         anyhow::anyhow!("configuration file {} does not parse: {e}", args.config)
                     })?;
                     if let Some(ausf) = yaml.ausf {
+                        if let Ok(mut context) = ausf_self().write() {
+                            context.set_disaster_roaming(ausf.disaster_roaming);
+                        }
                         if let Some(sbi) = ausf.sbi {
                             // Override the advertised/bind SBI address with the
                             // routable address from config so the NRF NFProfile
@@ -790,7 +796,26 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
         Some(crate::ResynchronizationInfo { rand, auts })
     });
 
+    let for_udm = match crate::nudm_build::ForUdm::parse(&auth_info) {
+        Ok(for_udm) => for_udm,
+        Err(name) => {
+            return send_bad_request(
+                &format!("{name} is not of its type (TS 29.509 §6.1.6.2.2)"),
+                Some("OPTIONAL_IE_INCORRECT"),
+            )
+        }
+    };
+
     let ctx = ausf_self();
+    // TS 33.501 §6.1.2: disaster roaming only if the configuration allows it.
+    if for_udm.disaster_roaming() && !ctx.read().is_ok_and(|context| context.disaster_roaming()) {
+        log::warn!("Disaster roaming asked for, and ausf.disaster_roaming is not set");
+        return send_problem(
+            403,
+            "SERVING_NETWORK_NOT_AUTHORIZED",
+            "Disaster roaming is not allowed",
+        );
+    }
     // #2642: a resynchronisation belongs to the authentication whose challenge
     // the UE refused, and ends it. Its place is free for the new one.
     let refused_rand = resync_info
@@ -806,6 +831,7 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
     let mut ausf_ue = crate::AusfUe::new(supi_or_suci);
     ausf_ue.serving_network_name = Some(serving_network_name.to_string());
     ausf_ue.owner = owner;
+    ausf_ue.for_udm = for_udm;
     // #2656: log lines name an authentication by its authCtxId. The subscriber
     // is in debug lines only.
     log::info!(
@@ -815,8 +841,13 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
     log::debug!("[{}] SUPI/SUCI={supi_or_suci}", ausf_ue.ctx_id);
 
     // Try to get auth vector from UDM via SBI client
-    let udm_response =
-        send_udm_generate_auth_data(supi_or_suci, serving_network_name, resync_info.as_ref()).await;
+    let udm_response = send_udm_generate_auth_data(
+        supi_or_suci,
+        serving_network_name,
+        resync_info.as_ref(),
+        &ausf_ue.for_udm,
+    )
+    .await;
 
     match udm_response {
         Ok(UdmAuthData::FiveGAka {
@@ -878,14 +909,16 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
             ik_prime,
         }) => {
             // TS 33.501 §6.1.3.1: build EAP-Request/AKA'-Challenge from the
-            // transformed AV. The peer identity for the RFC 5448 key schedule
-            // is the SUPI.
+            // transformed AV, with the keys of the SUPI.
             ausf_ue.auth_type = crate::AuthType::EapAkaPrime;
-            ausf_ue.supi = supi;
-            let identity = ausf_ue
-                .supi
-                .clone()
-                .unwrap_or_else(|| supi_or_suci.to_string());
+            // TS 29.503 Table 6.3.6.2.3-1: the UDM names the SUPI of a SUCI.
+            // Without it there are no keys (#2643).
+            let named = Some(supi_or_suci.to_string()).filter(|id| !id.starts_with("suci-"));
+            let Some(identity) = supi.or(named) else {
+                return UdmFailure::NoVector("no SUPI for the SUCI".to_string())
+                    .answer(&ausf_ue.ctx_id);
+            };
+            ausf_ue.supi = Some(identity.clone());
 
             let mut session = crate::eap_aka_prime::EapAkaSession::new(serving_network_name);
             session.init_from_transformed_av(&rand, &autn, &xres, &ck_prime, &ik_prime, &identity);
@@ -922,19 +955,7 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
                 }))
                 .unwrap_or_else(|_| SbiResponse::with_status(201))
         }
-        Err(e) => {
-            log::error!(
-                "[{}] Failed to get auth vector from UDM: {e}",
-                ausf_ue.ctx_id
-            );
-            SbiResponse::with_status(503)
-                .with_json_body(&serde_json::json!({
-                    "status": 503,
-                    "cause": "UDM_UNAVAILABLE",
-                    "detail": format!("Failed to contact UDM: {}", e)
-                }))
-                .unwrap_or_else(|_| SbiResponse::with_status(503))
-        }
+        Err(failure) => failure.answer(&ausf_ue.ctx_id),
     }
 }
 
@@ -1529,12 +1550,23 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
         Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
     };
 
-    let eap_payload = eap_session
-        .get("eapPayload")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    // TS 29.509 Table 6.1.6.2.7-1: mandatory, and null when the UE gave no EAP
+    // packet (#2647).
+    let eap_payload = match eap_session.get("eapPayload") {
+        Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(payload)) => Some(payload.as_str()),
+        _ => {
+            return send_bad_request(
+                "eapPayload is missing or not a string",
+                Some("INVALID_REQUEST"),
+            )
+        }
+    };
 
-    log::info!("EAP Session: payload_len={}", eap_payload.len());
+    log::info!(
+        "EAP Session: payload_len={}",
+        eap_payload.map_or(0, str::len)
+    );
 
     // Find UE by auth context ID
     let ctx = ausf_self();
@@ -1558,6 +1590,24 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
         return refused;
     }
 
+    // An EAP session must have been initiated via POST /ue-authentications
+    let mut session = match ausf_ue.eap_session.clone() {
+        Some(s) => s,
+        None => {
+            return send_bad_request(
+                "No EAP-AKA' session for this authentication context",
+                Some("INVALID_EAP_SESSION"),
+            );
+        }
+    };
+
+    let Some(eap_payload) = eap_payload else {
+        log::warn!("[{}] No EAP packet from the UE", ausf_ue.ctx_id);
+        let eap_id = session.identifier;
+        ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
+        return end_eap_session(&ausf_ue, eap_id);
+    };
+
     // Decode EAP payload (base64)
     let eap_bytes = match nextgcore_crypt::base64::decode(eap_payload) {
         Some(bytes) => bytes,
@@ -1578,23 +1628,19 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
 
     log::debug!("EAP-AKA': code={eap_code}, id={eap_id}, type={eap_type}, subtype={eap_subtype}");
 
+    // #2647: a Nak (RFC 3748 §5.3), legacy or expanded, refuses EAP-AKA'. The
+    // AUSF has no other method to offer.
+    if eap_code == 2 && matches!(eap_type, 3 | 254) {
+        log::warn!("[{}] The UE refused EAP-AKA' with a Nak", ausf_ue.ctx_id);
+        ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
+        return end_eap_session(&ausf_ue, eap_id);
+    }
     if eap_type != 50 {
         return send_bad_request(
             &format!("Unsupported EAP type: {eap_type} (expected 50 for EAP-AKA')"),
             Some("UNSUPPORTED_EAP_TYPE"),
         );
     }
-
-    // An EAP session must have been initiated via POST /ue-authentications
-    let mut session = match ausf_ue.eap_session.clone() {
-        Some(s) => s,
-        None => {
-            return send_bad_request(
-                "No EAP-AKA' session for this authentication context",
-                Some("INVALID_EAP_SESSION"),
-            );
-        }
-    };
 
     let auth_ctx_id_owned = auth_ctx_id.to_string();
 
@@ -1671,8 +1717,13 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
 
             end_eap_session(&ausf_ue, eap_id)
         }
-        // Authentication-Reject (subtype=2)
-        2 => {
+        // Authentication-Reject (2) and Client-Error (14) end the exchange
+        // (RFC 4187 §6.3.1, TS 33.501 Annex F.2)
+        2 | 14 => {
+            log::warn!(
+                "[{}] EAP-AKA' ended by the UE, subtype {eap_subtype}",
+                ausf_ue.ctx_id
+            );
             ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
             end_eap_session(&ausf_ue, eap_id)
         }
@@ -1710,7 +1761,9 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
             let identity = ausf_ue.supi.clone().unwrap_or_else(|| ausf_ue.suci.clone());
             let snn = session.serving_network_name.clone();
 
-            match send_udm_generate_auth_data(&identity, &snn, Some(&resync)).await {
+            match send_udm_generate_auth_data(&identity, &snn, Some(&resync), &ausf_ue.for_udm)
+                .await
+            {
                 Ok(UdmAuthData::EapAkaPrime {
                     rand,
                     xres,
@@ -1748,14 +1801,9 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
                         }))
                         .unwrap_or_else(|_| SbiResponse::with_status(200))
                 }
-                Ok(_) => {
-                    log::error!("[{}] UDM returned non-EAP AV on resync", ausf_ue.ctx_id);
-                    send_problem(500, "UNSPECIFIED", "UDM returned non-EAP AV on resync")
-                }
-                Err(e) => {
-                    log::error!("[{}] Resync with UDM failed: {e}", ausf_ue.ctx_id);
-                    send_problem(403, "AUTHENTICATION_REJECTED", "Resynchronization failed")
-                }
+                Ok(_) => UdmFailure::NoVector("not an EAP-AKA' vector".to_string())
+                    .answer(&ausf_ue.ctx_id),
+                Err(failure) => failure.answer(&ausf_ue.ctx_id),
             }
         }
         _ => {
@@ -1907,12 +1955,76 @@ enum UdmAuthData {
 #[cfg(test)]
 pub(crate) static TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Why the UDM gave no authentication vector (#2644). The texts are for the
+/// log; the AMF gets [`UdmFailure::answer`].
+#[derive(Debug)]
+enum UdmFailure {
+    /// No UDM is known, or it did not answer
+    NoAnswer(String),
+    /// The UDM refused with a status and cause that the AUSF passes on
+    Refused(u16, &'static str),
+    /// Any other answer
+    NoVector(String),
+}
+
+impl UdmFailure {
+    /// The refusals of TS 29.509 Table 6.1.7.3-1 that can come from the UDM.
+    const PASSED_ON: [(u16, &'static str); 6] = [
+        (403, "AUTHENTICATION_REJECTED"),
+        (403, "SERVING_NETWORK_NOT_AUTHORIZED"),
+        (403, "INVALID_HN_PUBLIC_KEY_IDENTIFIER"),
+        (403, "INVALID_SCHEME_OUTPUT"),
+        (404, "USER_NOT_FOUND"),
+        (501, "UNSUPPORTED_PROTECTION_SCHEME"),
+    ];
+
+    /// An answer without a vector. A 403 or 404 without one of these causes says
+    /// nothing about the subscriber: it may be about this AUSF's access token or
+    /// the URI, and amfd rejects the UE with 5GMM cause #7 for a 403.
+    fn of_answer(response: &SbiResponse) -> Self {
+        let body = response.http.content.as_deref().unwrap_or_default();
+        let problem: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let known = Self::PASSED_ON.into_iter().find(|(status, cause)| {
+            response.status == *status && problem["cause"].as_str() == Some(*cause)
+        });
+        match (known, response.status) {
+            (Some((status, cause)), _) => Self::Refused(status, cause),
+            // from a relay such as the SCP: the UDM did not answer
+            (None, 504) => Self::NoAnswer("status 504".to_string()),
+            (None, status) => Self::NoVector(format!("status {status}")),
+        }
+    }
+
+    /// Log it, and the ProblemDetails for the AMF (TS 29.509 Table 6.1.7.3-1).
+    fn answer(&self, ctx_id: &str) -> SbiResponse {
+        match self {
+            Self::NoAnswer(why) => {
+                log::error!("[{ctx_id}] No answer from the UDM: {why}");
+                send_problem(504, "UPSTREAM_SERVER_ERROR", "No answer from the UDM")
+            }
+            Self::Refused(status, cause) => {
+                log::warn!("[{ctx_id}] The UDM refused the authentication: {status} {cause}");
+                send_problem(*status, cause, "The UDM refused the authentication")
+            }
+            Self::NoVector(why) => {
+                log::error!("[{ctx_id}] No authentication vector from the UDM: {why}");
+                send_problem(
+                    500,
+                    "AV_GENERATION_PROBLEM",
+                    "The UDM gave no authentication vector",
+                )
+            }
+        }
+    }
+}
+
 /// Send NUDM-UEAU generate-auth-data request to UDM via SBI client
 async fn send_udm_generate_auth_data(
     supi_or_suci: &str,
     serving_network_name: &str,
     resync_info: Option<&crate::ResynchronizationInfo>,
-) -> Result<UdmAuthData, String> {
+    for_udm: &crate::nudm_build::ForUdm,
+) -> Result<UdmAuthData, UdmFailure> {
     let sbi_ctx = nextgcore_sbi::context::global_context();
 
     // Find UDM instance via cached discovery results or env var fallback
@@ -1935,7 +2047,7 @@ async fn send_udm_generate_auth_data(
     if let Some(udm_instance) = udm_instances.first() {
         let udm_service = udm_instance
             .find_service(nextgcore_sbi::types::SbiServiceType::NudmUeau)
-            .ok_or("UDM instance has no nudm-ueau service")?;
+            .ok_or_else(|| UdmFailure::NoAnswer("no nudm-ueau service".to_string()))?;
         host_owned = udm_service
             .fqdn
             .clone()
@@ -1943,12 +2055,13 @@ async fn send_udm_generate_auth_data(
             .or(udm_service.ip_addresses.first().cloned())
             .or(udm_instance.ipv4_addresses.first().cloned())
             .or(udm_instance.ipv6_addresses.first().cloned())
-            .ok_or("No UDM endpoint address available")?;
+            .ok_or_else(|| UdmFailure::NoAnswer("no address of a UDM".to_string()))?;
         port = udm_service.port;
     } else {
         // Fallback: use UDM_SBI_ADDR/UDM_SBI_PORT env vars
-        host_owned = std::env::var("UDM_SBI_ADDR")
-            .map_err(|_| "No UDM instance available and UDM_SBI_ADDR not set".to_string())?;
+        host_owned = std::env::var("UDM_SBI_ADDR").map_err(|_| {
+            UdmFailure::NoAnswer("no UDM discovered and UDM_SBI_ADDR not set".to_string())
+        })?;
         port = std::env::var("UDM_SBI_PORT")
             .ok()
             .and_then(|p| p.parse().ok())
@@ -1962,7 +2075,9 @@ async fn send_udm_generate_auth_data(
 
     // ausfd-09: populate ausfInstanceId from the real registered NF instance id.
     let ausf_instance_id = resolve_ausf_instance_id().await;
-    let body = build_generate_auth_data_body(serving_network_name, &ausf_instance_id, resync_info);
+    let mut body =
+        build_generate_auth_data_body(serving_network_name, &ausf_instance_id, resync_info);
+    for_udm.add_to(&mut body);
 
     let path = format!("/nudm-ueau/v1/{supi_or_suci}/security-information/generate-auth-data");
 
@@ -1971,16 +2086,19 @@ async fn send_udm_generate_auth_data(
     let response = client
         .post_json(&path, &body)
         .await
-        .map_err(|e| format!("UDM request failed: {e}"))?;
+        .map_err(|e| UdmFailure::NoAnswer(e.to_string()))?;
 
     if response.status != 200 && response.status != 201 {
-        return Err(format!("UDM returned status {}", response.status));
+        return Err(UdmFailure::of_answer(&response));
     }
+    let vector = parse_auth_data(response.http.content.as_deref().unwrap_or_default());
+    vector.map_err(UdmFailure::NoVector)
+}
 
-    // Parse UDM response
-    let response_body = response.http.content.ok_or("Empty UDM response body")?;
-    let json: serde_json::Value = serde_json::from_str(&response_body)
-        .map_err(|e| format!("Invalid UDM response JSON: {e}"))?;
+/// The authentication vector in an `AuthenticationInfoResult`.
+fn parse_auth_data(body: &str) -> Result<UdmAuthData, String> {
+    let json: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Invalid UDM response JSON: {e}"))?;
 
     // Extract authentication vector
     let supi = json.get("supi").and_then(|v| v.as_str()).map(String::from);
@@ -2796,6 +2914,8 @@ mod tests {
     ];
     const SUPI_5G_AKA: &str = "imsi-001010000000001";
     const SUPI_EAP: &str = "imsi-001010000000002";
+    /// The digits of [`SUPI_EAP`]: what the UE derives its keys from (#2643)
+    const IMSI_EAP: &str = "001010000000002";
     const TEST_SNN: &str = "5G:mnc001.mcc001.3gppnetwork.org";
 
     /// Spec-shaped mock UDM: real Milenage + TS 33.501 KDFs, AMF separation
@@ -3107,7 +3227,7 @@ mod tests {
             sqn_xor_ak.copy_from_slice(&autn[..6]);
             let (ck_prime, ik_prime) =
                 nextgcore_crypt::kdf::nextgcore_kdf_ck_ik_prime(&ck, &ik, TEST_SNN, &sqn_xor_ak);
-            let ue_keys = derive_keys_aka_prime(&ck_prime, &ik_prime, SUPI_EAP);
+            let ue_keys = derive_keys_aka_prime(&ck_prime, &ik_prime, IMSI_EAP);
 
             // UE side: verify the network's AT_MAC over the challenge
             let at_mac = challenge.find_attribute(AkaPrimeAttribute::AtMac).unwrap();
@@ -3201,7 +3321,7 @@ mod tests {
             sqn_xor_ak.copy_from_slice(&autn[..6]);
             let (ck_prime, ik_prime) =
                 nextgcore_crypt::kdf::nextgcore_kdf_ck_ik_prime(&ck, &ik, TEST_SNN, &sqn_xor_ak);
-            let ue_keys = derive_keys_aka_prime(&ck_prime, &ik_prime, SUPI_EAP);
+            let ue_keys = derive_keys_aka_prime(&ck_prime, &ik_prime, IMSI_EAP);
             let build_eap_response2 = |res: &[u8], identifier: u8| -> Vec<u8> {
                 let mut response = EapPacket {
                     code: EapCode::Response,
@@ -4700,6 +4820,14 @@ mod tests {
             let success = event["success"].as_bool().expect("success");
             UDM_TOLD_2642.lock().unwrap().push(success);
         }
+        if request.header.uri.contains("/generate-auth-data") {
+            let body = serde_json::from_str(request.http.content.as_deref().unwrap()).unwrap();
+            UDM_ASKED_2651.lock().unwrap().push(body);
+            if let Some((status, body)) = UDM_REFUSES_2644.lock().unwrap().clone() {
+                return SbiResponse::with_status(status)
+                    .with_body(body, "application/problem+json");
+            }
+        }
         if request.header.uri.contains("/suci-unknown") {
             return SbiResponse::with_status(404);
         }
@@ -4762,6 +4890,347 @@ mod tests {
         let payload = nextgcore_crypt::base64::encode(packet);
         let body = serde_json::json!({ "eapPayload": payload }).to_string();
         handle_eap_session(ctx_id, &amf_a_2642().with_body(body, "application/json")).await
+    }
+
+    /// The UE's answer to an EAP-Request/AKA'-Challenge, and its KSEAF. The UE
+    /// has the IMSI digits, and checks the network's AT_MAC first.
+    fn ue_answers_2643(challenge: &[u8]) -> (Vec<u8>, String) {
+        use crate::eap_aka_prime::*;
+        use nextgcore_crypt::{kdf, milenage};
+        let packet = EapPacket::decode(challenge).expect("a challenge");
+        let value = |attribute| -> [u8; 16] {
+            packet.find_attribute(attribute).unwrap()[2..18]
+                .try_into()
+                .unwrap()
+        };
+        let (rand, autn) = (
+            value(AkaPrimeAttribute::AtRand),
+            value(AkaPrimeAttribute::AtAutn),
+        );
+        let (res, ck, ik, _, _) =
+            milenage::milenage_f2345(&TEST_OPC, &TEST_K, &rand).expect("milenage");
+        let sqn_xor_ak = autn[..6].try_into().unwrap();
+        let (ck_prime, ik_prime) = kdf::nextgcore_kdf_ck_ik_prime(&ck, &ik, TEST_SNN, &sqn_xor_ak);
+        let keys = derive_keys_aka_prime(&ck_prime, &ik_prime, IMSI_EAP);
+        assert!(
+            verify_mac(
+                &keys.k_aut,
+                &zero_at_mac(challenge).unwrap(),
+                &value(AkaPrimeAttribute::AtMac)
+            ),
+            "the UE accepts the network's AT_MAC"
+        );
+        let mut answer = EapPacket {
+            code: EapCode::Response,
+            identifier: packet.identifier,
+            eap_type: Some(EapType::AkaPrime),
+            subtype: Some(AkaPrimeSubtype::Challenge),
+            attributes: vec![
+                (
+                    AkaPrimeAttribute::AtRes as u8,
+                    [&(res.len() as u16 * 8).to_be_bytes()[..], &res].concat(),
+                ),
+                (AkaPrimeAttribute::AtMac as u8, vec![0; 18]),
+            ],
+        };
+        let mac = compute_mac(&keys.k_aut, &answer.encode());
+        answer.set_mac(&mac);
+        let kseaf = kdf::nextgcore_kdf_kseaf(TEST_SNN, &kausf_from_emsk(&keys.emsk));
+        (answer.encode(), crate::nudm_handler::bytes_to_hex(&kseaf))
+    }
+
+    fn json_2643(r: &SbiResponse) -> serde_json::Value {
+        serde_json::from_str(r.http.content.as_deref().expect("a body")).expect("JSON")
+    }
+
+    fn eap_packet_2643(payload: &serde_json::Value) -> Vec<u8> {
+        nextgcore_crypt::base64::decode(payload.as_str().expect("an EAP packet")).expect("base64")
+    }
+
+    /// #2643: a UE that has only the digits of its IMSI completes EAP-AKA', at
+    /// once and after a synchronisation failure, with the same KSEAF.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn a_ue_completes_eap_aka_prime_with_its_imsi_digits_2643() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(8, 8);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let udm = start_udm_2642().await;
+            for resync in [false, true] {
+                let r = handle_ue_authentication(&authenticate_req_2642(SUPI_EAP)).await;
+                assert_eq!(r.status, 201, "{:?}", r.http.content);
+                let location = r.http.get_header("location").expect("Location");
+                let ctx_id = location.rsplit('/').next().unwrap().to_string();
+                let mut challenge = eap_packet_2643(&json_2643(&r)["5gAuthData"]);
+                if resync {
+                    // AT_AUTS (4), 4 words: 14 octets of AUTS
+                    let mut packet = vec![2, challenge[1], 0, 24, 50, 4, 0, 0, 4, 4];
+                    packet.extend([0u8; 14]);
+                    let r = send_eap_2646(&ctx_id, &packet).await;
+                    assert_eq!(r.status, 200, "{:?}", r.http.content);
+                    let fresh = eap_packet_2643(&json_2643(&r)["eapPayload"]);
+                    assert_ne!(fresh, challenge);
+                    challenge = fresh;
+                }
+                let (answer, kseaf) = ue_answers_2643(&challenge);
+                let r = json_2643(&send_eap_2646(&ctx_id, &answer).await);
+                assert_eq!(r["authResult"], "AUTHENTICATION_SUCCESS", "resync {resync}");
+                assert_eq!(r["kSeaf"], kseaf);
+            }
+            udm.stop().await.ok();
+        })
+        .await
+        .expect("no hang");
+    }
+
+    /// The bodies of the generate-auth-data requests the mock UDM got
+    static UDM_ASKED_2651: std::sync::Mutex<Vec<serde_json::Value>> =
+        std::sync::Mutex::new(Vec::new());
+    /// What the mock UDM answers instead of a vector: a status and its body
+    static UDM_REFUSES_2644: std::sync::Mutex<Option<(u16, String)>> = std::sync::Mutex::new(None);
+
+    /// #2644: the AMF gets the UDM's refusal, 504 when no UDM answers and 500
+    /// for any other failure, for a first request and for a resynchronisation
+    /// in 5G AKA and in EAP-AKA'. No text of the UDM or of this code is in it.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn the_amf_gets_the_udm_s_refusal_2644() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(64, 8);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let udm = start_udm_2642().await;
+            let udm_port = std::env::var("UDM_SBI_PORT").unwrap();
+            let av = (500, "AV_GENERATION_PROBLEM");
+            let none = (504, "UPSTREAM_SERVER_ERROR");
+            let mut cases: Vec<(Option<(u16, &str)>, (u16, &str))> = UdmFailure::PASSED_ON
+                .iter()
+                .map(|refusal| (Some(*refusal), *refusal))
+                .collect();
+            cases.extend([
+                (Some((403, "")), av),
+                (Some((403, "INSUFFICIENT_SCOPE")), av),
+                (Some((404, "")), av),
+                (Some((404, "AUTHENTICATION_REJECTED")), av),
+                (Some((400, "MANDATORY_IE_MISSING")), av),
+                (Some((500, "UNSPECIFIED")), av),
+                (Some((503, "")), av),
+                // a success without a vector
+                (Some((200, "")), av),
+                (Some((504, "")), none),
+                // no UDM listens
+                (None, none),
+            ]);
+            for (udm_answer, (status, cause)) in cases {
+                // An EAP session that is waiting for the UE's answer
+                std::env::set_var("UDM_SBI_PORT", &udm_port);
+                let ctx_id = start_eap_2646().await;
+                match udm_answer {
+                    Some((status, cause)) => {
+                        let body = serde_json::json!({"cause": cause, "detail": "SECRET"});
+                        *UDM_REFUSES_2644.lock().unwrap() = Some((status, body.to_string()));
+                    }
+                    None => std::env::set_var("UDM_SBI_PORT", "1"),
+                }
+                let first = handle_ue_authentication(&authenticate_req_2642(SUPI_2642)).await;
+                let resync = amf_a_2642().with_body(
+                    serde_json::json!({
+                        "supiOrSuci": SUPI_2642,
+                        "servingNetworkName": TEST_SNN,
+                        "resynchronizationInfo": {"rand": "00".repeat(16), "auts": "00".repeat(14)}
+                    })
+                    .to_string(),
+                    "application/json",
+                );
+                let resync = handle_ue_authentication(&resync).await;
+                let mut packet = vec![2, 1, 0, 24, 50, 4, 0, 0, 4, 4];
+                packet.extend([0u8; 14]);
+                let eap = send_eap_2646(&ctx_id, &packet).await;
+                *UDM_REFUSES_2644.lock().unwrap() = None;
+                for r in [first, resync, eap] {
+                    assert_eq!(
+                        (r.status, &cause_2642(&r)[..]),
+                        (status, cause),
+                        "{udm_answer:?}"
+                    );
+                    let body = r.http.content.unwrap();
+                    for text in ["SECRET", "nudm", "imsi-", "status 4", "127.0.0.1"] {
+                        assert!(!body.contains(text), "{text} in {body}");
+                    }
+                }
+            }
+            // An EAP-AKA' vector for a SUCI, without the SUPI that it is of
+            std::env::set_var("UDM_SBI_PORT", &udm_port);
+            let zeros = "00".repeat(16);
+            let nameless = serde_json::json!({
+                "authType": "EAP_AKA_PRIME",
+                "authenticationVector": {
+                    "avType": "EAP_AKA_PRIME", "rand": zeros, "autn": zeros, "xres": zeros,
+                    "ckPrime": zeros, "ikPrime": zeros
+                }
+            });
+            *UDM_REFUSES_2644.lock().unwrap() = Some((200, nameless.to_string()));
+            let suci = authenticate_req_2642("suci-0-001-01-0-0-0-1");
+            let suci = handle_ue_authentication(&suci).await;
+            let supi = handle_ue_authentication(&authenticate_req_2642(SUPI_EAP)).await;
+            *UDM_REFUSES_2644.lock().unwrap() = None;
+            assert_eq!((suci.status, &cause_2642(&suci)[..]), av);
+            assert_eq!(supi.status, 201);
+            udm.stop().await.ok();
+        })
+        .await
+        .expect("no hang");
+    }
+
+    /// #2647: no EAP packet from the UE, a Client-Error and a Nak end the
+    /// session: EAP-Failure, the stored result and one report to the UDM. A
+    /// body without `eapPayload` changes nothing.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn a_ue_that_gives_no_answer_ends_the_eap_session_2647() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(8, 8);
+        let send = |ctx_id: String, body: serde_json::Value| async move {
+            let req = amf_a_2642().with_body(body.to_string(), "application/json");
+            handle_eap_session(&ctx_id, &req).await
+        };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let udm = start_udm_2642().await;
+            discover_udm_2642().await;
+            for packet in [
+                None,
+                // Client-Error with AT_CLIENT_ERROR_CODE (22) 0
+                Some(&[2, 1, 0, 12, 50, 14, 0, 0, 22, 1, 0, 0][..]),
+                // Legacy Nak that asks for EAP-TLS (13), and an expanded Nak
+                Some(&[2, 1, 0, 6, 3, 13]),
+                Some(&[2, 1, 0, 12, 254, 0, 0, 0, 0, 0, 0, 3]),
+            ] {
+                let r = handle_ue_authentication(&authenticate_req_2642(SUPI_EAP)).await;
+                assert_eq!(r.status, 201, "{:?}", r.http.content);
+                let location = r.http.get_header("location").expect("Location");
+                let ctx_id = location.rsplit('/').next().unwrap().to_string();
+                let challenge = eap_packet_2643(&json_2643(&r)["5gAuthData"]);
+
+                for body in [
+                    serde_json::json!({}),
+                    serde_json::json!({"eapPayload": 1}),
+                    serde_json::json!({"eapPayload": ""}),
+                    // an EAP type that nobody asked for: Identity
+                    serde_json::json!({"eapPayload": "AgEABgEx"}),
+                ] {
+                    let r = send(ctx_id.clone(), body).await;
+                    assert_eq!(r.status, 400, "{:?}", r.http.content);
+                }
+                let result = || {
+                    let ausf = ausf_self();
+                    let ue = ausf.read().unwrap().ue_find_by_ctx_id(&ctx_id).unwrap();
+                    ue.auth_result
+                };
+                assert_eq!(result(), crate::AuthResult::AuthenticationOngoing);
+
+                let payload = packet.map(nextgcore_crypt::base64::encode);
+                let body = serde_json::json!({ "eapPayload": payload });
+                for _ in 0..2 {
+                    let r = send(ctx_id.clone(), body.clone()).await;
+                    assert_eq!(r.status, 200, "{packet:?}: {:?}", r.http.content);
+                    let r = json_2643(&r);
+                    assert_eq!(r["authResult"], "AUTHENTICATION_FAILURE", "{packet:?}");
+                    assert!(r.get("kSeaf").is_none() && r.get("supi").is_none());
+                    let failure = eap_packet_2643(&r["eapPayload"]);
+                    assert_eq!(failure, [4, challenge[1], 0, 4]);
+                }
+                assert_eq!(result(), crate::AuthResult::AuthenticationFailure);
+            }
+            assert_eq!(told_2642(4).await, [false; 4]);
+            udm.stop().await.ok();
+        })
+        .await
+        .expect("no hang");
+    }
+
+    /// #2651: what the AMF says for the UDM reaches it, also with the
+    /// resynchronisation of an EAP session. Disaster roaming is refused unless
+    /// the configuration allows it, and the UDM is not asked.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn the_udm_gets_what_the_amf_says_for_it_2651() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(8, 8);
+        let request = |extra: &serde_json::Value| {
+            let mut info =
+                serde_json::json!({"supiOrSuci": SUPI_EAP, "servingNetworkName": TEST_SNN});
+            for (name, value) in extra.as_object().unwrap() {
+                info[name] = value.clone();
+            }
+            amf_a_2642().with_body(info.to_string(), "application/json")
+        };
+        // Without what every request has
+        let asked = || {
+            let mut asked = std::mem::take(&mut *UDM_ASKED_2651.lock().unwrap());
+            for body in &mut asked {
+                let body = body.as_object_mut().unwrap();
+                assert!(body.remove("servingNetworkName").is_some());
+                assert!(body.remove("ausfInstanceId").is_some());
+                body.remove("resynchronizationInfo");
+            }
+            asked
+        };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let udm = start_udm_2642().await;
+            asked();
+            for extra in [
+                serde_json::json!({}),
+                serde_json::json!({"cellCagInfo": ["0000aBcD"], "n5gcInd": true, "nswoInd": false,
+                    "disasterRoamingInd": false, "aun3Ind": true}),
+            ] {
+                let r = handle_ue_authentication(&request(&extra)).await;
+                assert_eq!(r.status, 201, "{:?}", r.http.content);
+                let location = r.http.get_header("location").expect("Location");
+                let ctx_id = location.rsplit('/').next().unwrap();
+                let mut packet = vec![2, 1, 0, 24, 50, 4, 0, 0, 4, 4];
+                packet.extend([0u8; 14]);
+                assert_eq!(send_eap_2646(ctx_id, &packet).await.status, 200);
+                assert_eq!(asked(), [extra.clone(), extra]);
+            }
+
+            let r = handle_ue_authentication(&request(&serde_json::json!({"aun3Ind": 1}))).await;
+            assert_eq!(
+                (r.status, &cause_2642(&r)[..]),
+                (400, "OPTIONAL_IE_INCORRECT")
+            );
+
+            let disaster = serde_json::json!({"disasterRoamingInd": true});
+            let r = handle_ue_authentication(&request(&disaster)).await;
+            let refused = (403, "SERVING_NETWORK_NOT_AUTHORIZED");
+            assert_eq!((r.status, &cause_2642(&r)[..]), refused);
+            assert!(asked().is_empty());
+            ausf_self().write().unwrap().set_disaster_roaming(true);
+            let r = handle_ue_authentication(&request(&disaster)).await;
+            assert_eq!(r.status, 201, "{:?}", r.http.content);
+            assert_eq!(asked(), [disaster]);
+            udm.stop().await.ok();
+        })
+        .await
+        .expect("no hang");
+    }
+
+    #[test]
+    fn disaster_roaming_is_off_unless_configured_2651() {
+        for (yaml, allowed) in [
+            ("ausf: {}", false),
+            ("ausf: {disaster_roaming: false}", false),
+            ("ausf: {disaster_roaming: true}", true),
+        ] {
+            let yaml: AusfYaml = serde_yaml::from_str(yaml).unwrap();
+            assert_eq!(yaml.ausf.unwrap().disaster_roaming, allowed);
+        }
     }
 
     /// #2646: an unsupported KDF, a bidding down and a UE that rejects the

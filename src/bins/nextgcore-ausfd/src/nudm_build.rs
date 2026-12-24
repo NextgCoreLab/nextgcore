@@ -85,6 +85,68 @@ fn is_leap_year(year: u64) -> bool {
     (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
+/// What the AMF's `AuthenticationInfo` (TS 29.509 Table 6.1.6.2.2-1) says that
+/// the UDM's `AuthenticationInfoRequest` (TS 29.503 Table 6.3.6.2.2-1) has a
+/// place for. The AUSF passes it on and acts on none of it (#2651).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForUdm {
+    /// `cellCagInfo`: the CAG IDs of the cell, 8 hexadecimal digits each
+    cell_cag_info: Vec<[u8; 8]>,
+    /// The value of each of [`Self::INDICATIONS`] that was there
+    indications: [Option<bool>; 4],
+}
+
+impl ForUdm {
+    const INDICATIONS: [&'static str; 4] = ["n5gcInd", "nswoInd", "disasterRoamingInd", "aun3Ind"];
+
+    /// The most CAG IDs a cell has (`maxnoofCAGSperCell`, TS 38.413 §9.4.7). It
+    /// bounds what one authentication stores.
+    const MAX_CAGS: usize = 64;
+
+    /// Read them from an `AuthenticationInfo`. `Err` is the name of the
+    /// attribute that is not of its type.
+    pub fn parse(info: &serde_json::Value) -> Result<Self, &'static str> {
+        let mut parsed = Self::default();
+        if let Some(cags) = info.get("cellCagInfo") {
+            parsed.cell_cag_info = cags
+                .as_array()
+                .filter(|cags| (1..=Self::MAX_CAGS).contains(&cags.len()))
+                .and_then(|cags| cags.iter().map(cag_id).collect())
+                .ok_or("cellCagInfo")?;
+        }
+        for (value, name) in parsed.indications.iter_mut().zip(Self::INDICATIONS) {
+            if let Some(given) = info.get(name) {
+                *value = Some(given.as_bool().ok_or(name)?);
+            }
+        }
+        Ok(parsed)
+    }
+
+    /// Whether the AMF asks for disaster roaming.
+    pub fn disaster_roaming(&self) -> bool {
+        self.indications[2] == Some(true)
+    }
+
+    /// Put them into an `AuthenticationInfoRequest`.
+    pub fn add_to(&self, request: &mut serde_json::Value) {
+        if !self.cell_cag_info.is_empty() {
+            let cags = self.cell_cag_info.iter();
+            request["cellCagInfo"] = cags.map(|cag| String::from_utf8_lossy(cag)).collect();
+        }
+        for (value, name) in self.indications.iter().zip(Self::INDICATIONS) {
+            if let Some(value) = value {
+                request[name] = (*value).into();
+            }
+        }
+    }
+}
+
+/// A `CagId` (TS 29.571): 8 hexadecimal digits.
+fn cag_id(value: &serde_json::Value) -> Option<[u8; 8]> {
+    let digits: [u8; 8] = value.as_str()?.as_bytes().try_into().ok()?;
+    digits.iter().all(u8::is_ascii_hexdigit).then_some(digits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +175,45 @@ mod tests {
         assert!(is_leap_year(2000));
         assert!(!is_leap_year(1900));
         assert!(is_leap_year(2024));
+    }
+
+    /// #2651: what the AMF gave comes out unchanged, and nothing else does.
+    #[test]
+    fn the_attributes_for_the_udm_are_checked_and_unchanged_2651() {
+        use serde_json::json;
+        let out = |info: &serde_json::Value| {
+            let mut request = json!({});
+            ForUdm::parse(info).expect("valid").add_to(&mut request);
+            request
+        };
+        assert_eq!(out(&json!({"supiOrSuci": "imsi-1", "pei": "x"})), json!({}));
+        for info in [
+            json!({"cellCagInfo": ["0000aBcD", "00000002"]}),
+            json!({"cellCagInfo": vec!["00000001"; 64]}),
+            json!({"n5gcInd": true}),
+            json!({"nswoInd": true}),
+            json!({"disasterRoamingInd": true}),
+            json!({"aun3Ind": true}),
+            json!({"n5gcInd": false, "nswoInd": false, "disasterRoamingInd": false, "aun3Ind": false}),
+        ] {
+            assert_eq!(out(&info), info);
+            let asked = info["disasterRoamingInd"] == true;
+            assert_eq!(ForUdm::parse(&info).unwrap().disaster_roaming(), asked);
+        }
+        for (info, name) in [
+            (json!({"cellCagInfo": []}), "cellCagInfo"),
+            (json!({"cellCagInfo": null}), "cellCagInfo"),
+            (json!({"cellCagInfo": "00000001"}), "cellCagInfo"),
+            (json!({"cellCagInfo": ["00000001", 2]}), "cellCagInfo"),
+            (json!({"cellCagInfo": ["0000000g"]}), "cellCagInfo"),
+            (json!({"cellCagInfo": ["000000001"]}), "cellCagInfo"),
+            (json!({"cellCagInfo": vec!["00000001"; 65]}), "cellCagInfo"),
+            (json!({"n5gcInd": "true"}), "n5gcInd"),
+            (json!({"nswoInd": 1}), "nswoInd"),
+            (json!({"disasterRoamingInd": null}), "disasterRoamingInd"),
+            (json!({"aun3Ind": []}), "aun3Ind"),
+        ] {
+            assert_eq!(ForUdm::parse(&info), Err(name), "{info}");
+        }
     }
 }

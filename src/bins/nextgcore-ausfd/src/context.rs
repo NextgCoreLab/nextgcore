@@ -104,6 +104,8 @@ pub struct AusfUe {
     pub stream_id: Option<u64>,
     /// SNPN NID (Network Identifier) - Rel-17
     pub snpn_nid: Option<String>,
+    /// What the AMF said for the UDM, sent again with a resynchronisation
+    pub for_udm: crate::nudm_build::ForUdm,
 }
 
 /// Manual `Debug` (no-auth-material-in-logs): the authentication material in
@@ -130,6 +132,7 @@ impl std::fmt::Debug for AusfUe {
         d.field("eap_session", &self.eap_session);
         d.field("stream_id", &self.stream_id);
         d.field("snpn_nid", &self.snpn_nid);
+        d.field("for_udm", &self.for_udm);
         d.finish()
     }
 }
@@ -164,6 +167,7 @@ impl AusfUe {
             eap_session: None,
             stream_id: None,
             snpn_nid: None,
+            for_udm: Default::default(),
         }
     }
 
@@ -779,6 +783,8 @@ pub struct AusfContext {
     /// be retained for SoR/UPU protection), and the end of the context.
     anchors: RwLock<AnchorStore>,
     limits: AusfLimits,
+    /// `ausf.disaster_roaming`: whether disaster roaming is served (#2651)
+    disaster_roaming: bool,
     /// Context initialized flag
     initialized: AtomicBool,
 }
@@ -793,8 +799,18 @@ impl AusfContext {
                 max_ue: 0,
                 ..AusfLimits::default()
             },
+            disaster_roaming: false,
             initialized: AtomicBool::new(false),
         }
+    }
+
+    /// Whether the configuration allows disaster roaming (TS 33.501 §6.1.2)
+    pub fn disaster_roaming(&self) -> bool {
+        self.disaster_roaming
+    }
+
+    pub fn set_disaster_roaming(&mut self, allowed: bool) {
+        self.disaster_roaming = allowed;
     }
 
     /// Initialize the AUSF context
