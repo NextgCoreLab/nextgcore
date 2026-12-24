@@ -389,10 +389,8 @@ impl Peer {
         target: &str,
         extra: &[(String, String)],
     ) -> (u16, Value) {
-        let mut headers = vec![("3gpp-Sbi-Target-apiRoot".to_string(), target.to_string())];
-        headers.extend_from_slice(extra);
-        let msg =
-            prins::protect_message(ctx, "GET", "/nudm-sdm/v2/x/am-data", &headers, None).unwrap();
+        let url = format!("{target}/nudm-sdm/v2/x/am-data");
+        let msg = prins::protect_message(ctx, "GET", &url, extra, None).unwrap();
         self.post(
             "/n32f-forward/v1/n32f-process",
             serde_json::to_value(msg).unwrap(),
@@ -714,8 +712,8 @@ async fn a_prins_message_belongs_to_the_context_whose_keys_protect_it() {
     assert_eq!(home.hits(), 1);
 
     // The answer has the message ID of its request (TS 33.501 §13.2.4.3.1.2).
-    let target = header("3gpp-Sbi-Target-apiRoot", &home.target);
-    let msg = prins::protect_message(&a_ctx, "GET", "/nudm-sdm/v2/x", &target, None).unwrap();
+    let url = format!("{}/nudm-sdm/v2/x", home.target);
+    let msg = prins::protect_message(&a_ctx, "GET", &url, &[], None).unwrap();
     let msg = serde_json::to_value(msg).unwrap();
     let message_id = |msg: &Value| {
         let aad = msg["reformattedData"]["aad"].as_str().unwrap();
@@ -986,8 +984,8 @@ async fn a_request_with_a_weaker_policy_gives_no_context() {
             assert_eq!(after, before, "{what}: the context in use");
             assert_eq!(kept.handshake_state, HandshakeState::Established, "{what}");
             if after == ctx.kid {
-                let to = [("3gpp-Sbi-Target-apiRoot".to_string(), home.target.clone())];
-                let msg = prins::protect_message(&ctx, "GET", "/nudm-sdm/v2/x", &to, None);
+                let url = format!("{}/nudm-sdm/v2/x", home.target);
+                let msg = prins::protect_message(&ctx, "GET", &url, &[], None);
                 let msg = serde_json::to_value(msg.unwrap()).unwrap();
                 let (status, body) = a.post("/n32f-forward/v1/n32f-process", msg).await;
                 assert_eq!(status, 200, "{what}: {body}");
@@ -1936,14 +1934,64 @@ async fn n32_failures_have_the_codes_of_ts_29_573() {
     assert_eq!((status, &body["cause"]), (403, &json!("POLICY_MISMATCH")));
 
     // Sent twice: a failed verification.
-    let headers = [("3gpp-Sbi-Target-apiRoot".to_string(), home.target.clone())];
-    let msg = prins::protect_message(&ctx, "GET", "/nudm-sdm/v2/x", &headers, None).unwrap();
+    let url = format!("{}/nudm-sdm/v2/x", home.target);
+    let msg = prins::protect_message(&ctx, "GET", &url, &[], None).unwrap();
     let msg = serde_json::to_value(msg).unwrap();
     let path = "/n32f-forward/v1/n32f-process";
     assert_eq!(a.post(path, msg.clone()).await.0, 200);
     let (status, body) = a.post(path, msg).await;
     assert_eq!((status, &body["cause"]), (403, &json!("UNSPECIFIED")));
     assert_eq!(home.hits(), 1);
+}
+
+/// #2963, #2946: a PRINS message must name the target NF in its request line. One of
+/// an older seppd, with the target in a header, is refused, and so is this SEPP's
+/// message by such a peer; the log says once what to do about it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_form_of_prins_messages_is_refused_and_named_in_the_log() {
+    assert!(nextgcore_core::test_log::init(), "the capturing logger");
+    let _one = ONE_AT_A_TIME.lock().await;
+    let log = nextgcore_core::test_log::watch("upgrade both SEPPs");
+    let by_header = |home: &Home| header("3gpp-Sbi-Target-apiRoot", &home.target);
+    let process = "/n32f-forward/v1/n32f-process";
+
+    let home = Home::start(true).await;
+    let a = home.peer(&[A]);
+    let ctx = a.establish_prins(A).await;
+    let send = |url: &str, headers: &[(String, String)]| {
+        let msg = prins::protect_message(&ctx, "GET", url, headers, None).unwrap();
+        a.post(process, serde_json::to_value(msg).unwrap())
+    };
+    let refused = (403, json!("UNSPECIFIED"));
+    // No target at all is a broken message, not an older one.
+    let (status, body) = send("/nudm-sdm/v2/x", &[]).await;
+    assert_eq!((status, body["cause"].clone()), refused);
+    assert!(log.records().is_empty());
+    for _ in 0..2 {
+        let (status, body) = send("/nudm-sdm/v2/x", &by_header(&home)).await;
+        assert_eq!((status, body["cause"].clone()), refused);
+        assert_eq!(log.records().len(), 1, "{:?}", log.records());
+    }
+    assert!(log.records()[0].contains(A));
+    assert_eq!(home.hits(), 0, "no NF got it");
+    // With both, the request line counts.
+    let other = header("3gpp-Sbi-Target-apiRoot", "https://127.0.0.1:1");
+    let (status, body) = send(&format!("{}/nudm-sdm/v2/x", home.target), &other).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(home.hits(), 1);
+
+    // The report of an older peer about a message without modificationsBlock.
+    let home = Home::start(true).await;
+    let a = home.peer(&[A]);
+    let ctx = a.establish_prins(A).await;
+    let report = json!({
+        "n32fMessageId": "1",
+        "n32fErrorType": "INTEGRITY_CHECK_ON_MODIFICATIONS_FAILED",
+        "n32fContextId": ctx.peer_context_id,
+    });
+    let (status, body) = a.post("/n32c-handshake/v1/n32f-error", report).await;
+    assert_eq!(status, 204, "{body}");
+    assert_eq!(log.records().len(), 2);
 }
 
 /// Give peers a CA bundle of their own (`--peer-ca`).
@@ -2328,23 +2376,20 @@ async fn a_log_line_has_no_part_of_a_message() {
 
     // From the peer: a request that passes, one whose target is refused, and
     // broken ones.
-    let headers = |target: &str| {
-        vec![
-            ("3gpp-Sbi-Target-apiRoot".to_string(), target.to_string()),
-            ("3gpp-Sbi-Callback".to_string(), marked.clone()),
-        ]
-    };
+    let headers = header("3gpp-Sbi-Callback", &marked);
     let message = |target: &str| {
         let body = Some(body.as_bytes());
-        prins::protect_message(&ctx, "POST", &url, &headers(target), body).unwrap()
+        prins::protect_message(&ctx, "POST", &format!("{target}{url}"), &headers, body).unwrap()
     };
     let process = "/n32f-forward/v1/n32f-process";
     let as_json = |msg| serde_json::to_value(msg).unwrap();
     assert_eq!(a.post(process, as_json(message(&home.target))).await.0, 200);
     assert_eq!(home.hits(), 1);
-    let registration = format!("/nudm-uecm/v1/{SUPI}/registrations/smf-registrations/1");
-    let to = headers(&home.target);
-    let registering = prins::protect_message(&ctx, "PUT", &registration, &to, None).unwrap();
+    let registration = format!(
+        "{}/nudm-uecm/v1/{SUPI}/registrations/smf-registrations/1",
+        home.target
+    );
+    let registering = prins::protect_message(&ctx, "PUT", &registration, &headers, None).unwrap();
     assert_eq!(a.post(process, as_json(registering)).await.0, 200);
     let mut altered = as_json(message(&home.target));
     altered["reformattedData"]["ciphertext"] = json!(SUPI);
@@ -2368,8 +2413,8 @@ async fn a_log_line_has_no_part_of_a_message() {
     let mut context = as_json(message(&home.target));
     let meta = json!({ "n32fContextId": SUPI, "messageId": SUPI, "authorizedIpxId": SUPI });
     context["reformattedData"]["aad"] = part(json!({ "metaData": meta }));
-    let to = headers(&home.target);
-    let method = prins::protect_message(&ctx, SUPI, &url, &to, None).unwrap();
+    let to = format!("{}{url}", home.target);
+    let method = prins::protect_message(&ctx, SUPI, &to, &headers, None).unwrap();
     for (what, sent) in [
         ("an encryption algorithm", encryption),
         ("a signature algorithm", signature),

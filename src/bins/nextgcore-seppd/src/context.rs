@@ -255,6 +255,8 @@ pub struct SeppNode {
     pub completed_by_peer: Option<Instant>,
     /// The peer answered that it does not have the context of the last handshake.
     pub context_refused: bool,
+    /// The log has said that the peer uses the older form of PRINS messages.
+    pub older_form_logged: bool,
     /// This SEPP starts no handshake with the peer before this time.
     pub next_handshake: Option<Instant>,
 }
@@ -293,6 +295,7 @@ impl SeppNode {
             handshakes: 0,
             completed_by_peer: None,
             context_refused: false,
+            older_form_logged: false,
             next_handshake: None,
         }
     }
@@ -726,6 +729,16 @@ impl SeppContext {
                 }
             }
         });
+    }
+
+    /// The peer uses the older form of PRINS messages. Whether this is the first
+    /// time that it is noted.
+    pub fn node_note_older_form(&self, id: u64) -> bool {
+        let mut first = false;
+        self.with_node(id, |node| {
+            first = !std::mem::replace(&mut node.older_form_logged, true);
+        });
+        first
     }
 
     /// The peer has sent a message with the PRINS context `kid`: it has it, and

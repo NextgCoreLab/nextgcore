@@ -914,6 +914,11 @@ fn handle_n32f_error_report(body: &str, request: &HttpRequest) -> HttpResponse {
         );
     };
 
+    // This SEPP sends no modificationsBlock, and only an older one demands it.
+    if info.n32f_error_type == N32fErrorType::IntegrityCheckOnModificationsFailed {
+        log_older_form(&node);
+    }
+
     if let Ok(mut peers) = RECEIVED_N32F_ERRORS.lock() {
         let received = peers
             .entry(normalized_sepp_fqdn(&node.receiver))
@@ -1417,6 +1422,44 @@ fn report_n32f_error(node: &SeppNode, error: &N32fUnprotectError) {
     });
 }
 
+/// The request of a PRINS message, whose request line must name the target NF (TS
+/// 29.573 Table 6.2.5.2.6-1). `3gpp-Sbi-Target-apiRoot` is not used between SEPPs
+/// in PRINS mode (TS 29.500 §6.1.4.3.4), so it does not count.
+fn with_target(
+    node: &SeppNode,
+    mut rec: prins::ReconstructedRequest,
+) -> Result<prins::ReconstructedRequest, N32fUnprotectError> {
+    let headers = rec.headers.len();
+    rec.headers
+        .retain(|name, _| !name.eq_ignore_ascii_case(TARGET_APIROOT));
+    if authority_from_url(&rec.url).is_some() {
+        return Ok(rec);
+    }
+    if rec.headers.len() < headers {
+        log_older_form(node);
+    }
+    Err(N32fUnprotectError::new(
+        N32fErrorType::MessageReconstructionFailed,
+        Some(rec.message_id),
+        "the request line has no scheme and authority of the target NF",
+    ))
+}
+
+/// Say once per peer that it uses the PRINS messages of an older seppd: the target
+/// NF in a header, and always a `modificationsBlock`.
+fn log_older_form(node: &SeppNode) {
+    let first = sepp_self()
+        .read()
+        .is_ok_and(|context| context.node_note_older_form(node.id));
+    if first {
+        log::error!(
+            "Peer SEPP [{}] uses the older form of PRINS messages, which is refused: upgrade both \
+             SEPPs",
+            node.receiver
+        );
+    }
+}
+
 async fn handle_prins_message(msg: &N32fReformattedMessage) -> HttpResponse {
     // Locate the node by the context ID we allocated
     let context_id = peek_meta_data(msg, "n32fContextId");
@@ -1472,7 +1515,7 @@ async fn handle_prins_message(msg: &N32fReformattedMessage) -> HttpResponse {
         return no_context();
     };
 
-    match prins::unprotect_message(&prins_ctx, msg) {
+    match prins::unprotect_message(&prins_ctx, msg).and_then(|rec| with_target(&node, rec)) {
         Ok(mut rec) => {
             if let Ok(context) = sepp_self().read() {
                 context.node_confirm_context(node.id, &prins_ctx.kid);
@@ -2529,6 +2572,17 @@ fn with_own_via(headers: &[(String, String)]) -> Vec<(String, String)> {
     headers
 }
 
+/// The apiRoot of the target NF of a request to a peer SEPP, with its prefix.
+fn target_of(url: &str, headers: &[(String, String)]) -> Result<String, ForwardError> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(TARGET_APIROOT))
+        .map(|(_, value)| value.trim().trim_end_matches('/').to_string())
+        .or_else(|| authority_from_url(url))
+        .filter(|target| authority_from_url(target).is_some())
+        .ok_or_else(|| "no apiRoot of the target NF".into())
+}
+
 /// Send a request to the peer SEPP in TLS mode: the request itself, with the
 /// apiRoot of that SEPP (TS 29.573 §5.3.3.1, TS 29.500 §6.1.4.3.4). Hop-by-hop
 /// headers stay here.
@@ -2540,13 +2594,7 @@ async fn forward_in_tls_mode(
     headers: &[(String, String)],
     body: Option<&[u8]>,
 ) -> Result<HttpResponse, ForwardError> {
-    let target = headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(TARGET_APIROOT))
-        .map(|(_, value)| value.trim().trim_end_matches('/').to_string())
-        .or_else(|| authority_from_url(url))
-        .filter(|target| authority_from_url(target).is_some())
-        .ok_or("no apiRoot of the target NF")?;
+    let target = target_of(url, headers)?;
     let path = path_and_query_from_url(url);
     // Without the header at both SEPPs the request URI names the target NF. The
     // connection is to the peer SEPP either way.
@@ -2710,9 +2758,15 @@ pub async fn forward_via_n32f(
 
     match node.negotiated_security_scheme {
         SecurityCapability::Prins => {
+            // The request line names the target NF, not the header (TS 29.500
+            // §6.1.4.3.4, TS 33.501 §13.1.1.2).
+            let target = target_of(url, &headers)?;
+            let url = format!("{target}{}", path_and_query_from_url(url));
+            let mut headers = headers;
+            headers.retain(|(name, _)| !name.eq_ignore_ascii_case(TARGET_APIROOT));
             let request = Outgoing {
                 method,
-                url,
+                url: &url,
                 headers: &headers,
                 body,
             };
@@ -3552,7 +3606,8 @@ mod tests {
             let seq = std::sync::Arc::new(prins::SeqState::starting_at(used));
             node.n32f_security.as_mut().unwrap().seq = seq;
             assert!(sepp_self().read().unwrap().node_update(&node));
-            let sent = forward_via_n32f(node_id, "GET", "/x", &[], None, None).await;
+            let url = "https://nf.example/x";
+            let sent = forward_via_n32f(node_id, "GET", url, &[], None, None).await;
             assert!(matches!(sent, Err(ForwardError::NotSent(_))), "{sent:?}");
             assert_eq!(find().renewal_due, used >= 1 << 31, "{peer}");
             assert!(!find().needs_handshake());
