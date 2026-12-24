@@ -1727,57 +1727,48 @@ async fn handle_pcf_binding_delete(binding_id: &str, request: &SbiRequest) -> Sb
 
     let ctx = bsf_self();
 
-    // Parse binding ID to session ID
-    let sess_id: Option<u64> = binding_id.parse().ok();
-
-    match sess_id {
-        Some(id) => {
-            // #1937: only the PCF that registered it, checked against the
-            // binding stored under `id` at removal time, under the same lock
-            // (a pool id reused by another PCF's binding in between is not
-            // removed), before anything is unpersisted or notified. Unknown
-            // stays 404 below.
-            let removed = ctx.read().ok().map(|context| {
-                context.sess_remove_checked(id, |sess| {
-                    match nextgcore_sbi::owner_binding::refuse_non_owner(
-                        sess.owner.as_deref(),
-                        request,
-                        "Nbsf_Management_Deregister",
-                    ) {
-                        Some(refused) => Err(Box::new(refused)),
-                        None => Ok(()),
-                    }
-                })
-            });
-            // The session is taken out by the removal itself: the notification
-            // identifies the binding that went away.
-            let removed_sess = match removed {
-                Some(Ok(sess)) => sess,
-                Some(Err(refused)) => return *refused,
-                None => None,
-            };
-            if let Some(ref sess) = removed_sess {
-                // Guard dropped above; unpersist off-thread.
-                context::unpersist_binding_async(binding_id.to_string()).await;
-                log::info!("PCF Binding {binding_id} deleted");
-                // #98 / TS 29.521 §4.2.6.3: the deregistration half. Emitted after
-                // the removal has actually happened, so a subscriber is never told
-                // a binding is gone while it is still discoverable.
-                spawn_bsf_notifications(
-                    "PCF_PDU_SESSION_BINDING_DEREGISTRATION",
-                    sess.supi.as_deref(),
-                    binding_id,
-                    pdu_session_event_info(sess),
-                );
-                return SbiResponse::with_status(204);
+    // #1937: only the PCF that registered it, checked against the binding stored
+    // at removal time, under the same lock, before anything is unpersisted or
+    // notified. An id that names no binding, one from before a restart included
+    // (#3010), is 404.
+    let removed = ctx.read().ok().and_then(|context| {
+        let id = context.sess_find_by_binding_id(binding_id)?.id;
+        Some(context.sess_remove_checked(id, |sess| {
+            match nextgcore_sbi::owner_binding::refuse_non_owner(
+                sess.owner.as_deref(),
+                request,
+                "Nbsf_Management_Deregister",
+            ) {
+                Some(refused) => Err(Box::new(refused)),
+                None => Ok(()),
             }
-            send_not_found(
+        }))
+    });
+    // The session is taken out by the removal itself: the notification identifies
+    // the binding that went away.
+    let sess = match removed {
+        Some(Ok(Some(sess))) => sess,
+        Some(Err(refused)) => return *refused,
+        Some(Ok(None)) | None => {
+            return send_not_found(
                 &format!("PCF Binding {binding_id} not found"),
                 Some("BINDING_NOT_FOUND"),
             )
         }
-        None => send_bad_request("Invalid binding ID format", Some("INVALID_BINDING_ID")),
-    }
+    };
+    // Guard dropped above; unpersist off-thread.
+    context::unpersist_binding_async(binding_id.to_string()).await;
+    log::info!("PCF Binding {binding_id} deleted");
+    // #98 / TS 29.521 §4.2.6.3: the deregistration half. Emitted after the removal
+    // has actually happened, so a subscriber is never told a binding is gone while
+    // it is still discoverable.
+    spawn_bsf_notifications(
+        "PCF_PDU_SESSION_BINDING_DEREGISTRATION",
+        sess.supi.as_deref(),
+        binding_id,
+        pdu_session_event_info(&sess),
+    );
+    SbiResponse::with_status(204)
 }
 
 /// RFC 7396 merge-patch interpretation of a single attribute in a PATCH body.
@@ -2959,16 +2950,15 @@ async fn run_event_loop_async(bsf_sm: &mut BsfSmContext, shutdown: Arc<AtomicBoo
                 if let Some(ref binding_id) = entry.data {
                     log::info!("PCF Binding {binding_id} expired (TTL), removing");
                     let ctx = bsf_self();
-                    if let Ok(sess_id) = binding_id.parse::<u64>() {
-                        let removed = ctx
-                            .read()
-                            .map(|context| context.sess_remove(sess_id).is_some())
-                            .unwrap_or(false);
-                        if removed {
-                            // Guard dropped above; unpersist off-thread.
-                            context::unpersist_binding_async(binding_id.clone()).await;
-                            log::info!("PCF Binding {binding_id} auto-removed on TTL expiry");
-                        }
+                    let removed = ctx.read().is_ok_and(|context| {
+                        context
+                            .sess_find_by_binding_id(binding_id)
+                            .is_some_and(|sess| context.sess_remove(sess.id).is_some())
+                    });
+                    if removed {
+                        // Guard dropped above; unpersist off-thread.
+                        context::unpersist_binding_async(binding_id.clone()).await;
+                        log::info!("PCF Binding {binding_id} auto-removed on TTL expiry");
                     }
                 }
                 continue;
@@ -5358,6 +5348,54 @@ mod tests {
             Some(B)
         );
         let _ = guard.sess_remove(b.id);
+    }
+
+    /// #3010: DELETE and PATCH with a binding id this BSF did not give answer 404
+    /// and leave every binding as it is: the numbers earlier versions gave, and an
+    /// id from before a restart.
+    #[tokio::test]
+    async fn an_id_from_before_a_restart_reaches_no_binding_3010() {
+        let (server, client) = start_bsf().await;
+        let created = client
+            .post_json(
+                "/nbsf-management/v1/pcfBindings",
+                &json!({"supi": "imsi-001010000003010", "dnn": "internet",
+                        "snssai": {"sst": 1}, "ipv4Addr": "10.30.10.10",
+                        "pcfFqdn": "pcf.example.com"}),
+            )
+            .await
+            .expect("POST");
+        assert_eq!(created.status, 201);
+        let held = bsf_self()
+            .read()
+            .unwrap()
+            .sess_find_by_ipv4addr("10.30.10.10")
+            .expect("stored");
+        let location = created.http.get_header("location").expect("Location");
+        assert!(location.ends_with(&format!("/pcfBindings/{}", held.binding_id)));
+
+        let old_uuid = nextgcore_sbi::owner_binding::unguessable_id();
+        for stale in [held.id.to_string(), old_uuid] {
+            let path = format!("/nbsf-management/v1/pcfBindings/{stale}");
+            let mut patch = SbiRequest::patch(&path);
+            patch
+                .http
+                .set_content(json!({"pcfFqdn": "other.example.com"}).to_string());
+            let patched = client.send_request(patch).await.expect("PATCH");
+            assert_eq!(patched.status, 404, "PATCH {stale}");
+            let deleted = client.delete(&path).await.expect("DELETE");
+            assert_eq!(deleted.status, 404, "DELETE {stale}");
+        }
+        let now = bsf_self()
+            .read()
+            .unwrap()
+            .sess_find_by_binding_id(&held.binding_id)
+            .expect("still there");
+        assert_eq!(now.pcf_fqdn.as_deref(), Some("pcf.example.com"));
+
+        let path = format!("/nbsf-management/v1/pcfBindings/{}", held.binding_id);
+        assert_eq!(client.delete(&path).await.expect("DELETE").status, 204);
+        let _ = server.stop().await;
     }
 
     /// #1937: a PCF binding is updated (TS 29.521 §5.2.2.4) or deregistered

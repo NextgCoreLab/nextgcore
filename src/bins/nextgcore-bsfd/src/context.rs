@@ -383,9 +383,11 @@ fn ipv6_in_cidr(addr: &Ipv6Addr, cidr: &str) -> bool {
 /// Port of bsf_sess_t from context.h
 #[derive(Debug, Clone)]
 pub struct BsfSess {
-    /// Session pool ID
+    /// Key in the session list. Internal: it starts at 1 in every process and is
+    /// never sent.
     pub id: u64,
-    /// Binding ID (string representation of pool index)
+    /// `{bindingId}` of the resource (TS 29.521 §5.3.3): not guessable, and not
+    /// given again by a later process (#3010).
     pub binding_id: String,
 
     /// SUPI (Subscription Permanent Identifier)
@@ -467,7 +469,7 @@ impl BsfSess {
     pub fn new(id: u64) -> Self {
         Self {
             id,
-            binding_id: id.to_string(),
+            binding_id: nextgcore_sbi::owner_binding::unguessable_id(),
             supi: None,
             gpsi: None,
             ipv4addr_string: None,
@@ -753,6 +755,8 @@ pub struct BsfContext {
     ipv6prefix_hash: RwLock<HashMap<Vec<u8>, u64>>,
     /// MAC address (canonical form) -> session ID hash
     mac_hash: RwLock<HashMap<String, u64>>,
+    /// `{bindingId}` -> session ID (#3010)
+    binding_id_hash: RwLock<HashMap<String, u64>>,
     /// Session list (by pool ID)
     sess_list: RwLock<HashMap<u64, BsfSess>>,
     /// Next session ID
@@ -900,6 +904,7 @@ impl BsfContext {
             ipv4addr_hash: RwLock::new(HashMap::new()),
             ipv6prefix_hash: RwLock::new(HashMap::new()),
             mac_hash: RwLock::new(HashMap::new()),
+            binding_id_hash: RwLock::new(HashMap::new()),
             sess_list: RwLock::new(HashMap::new()),
             next_sess_id: AtomicUsize::new(1),
             max_num_of_sess: 0,
@@ -971,39 +976,16 @@ impl BsfContext {
         let id = self.next_sess_id.fetch_add(1, Ordering::SeqCst) as u64;
         let mut sess = BsfSess::new(id);
 
-        // Set IPv4 address
-        if let Some(ipv4) = ipv4addr_string {
-            if !sess.set_ipv4addr(ipv4) {
-                return None;
-            }
-            // Add to IPv4 hash
-            if let (Ok(mut hash), Some(addr)) = (self.ipv4addr_hash.write(), sess.ipv4addr) {
-                hash.insert(addr, id);
-            }
+        // Every address is checked before any index names this session: one that
+        // does not parse must not leave the others pointing at a binding that is
+        // not stored.
+        if ipv4addr_string.is_some_and(|v| !sess.set_ipv4addr(v))
+            || ipv6prefix_string.is_some_and(|v| !sess.set_ipv6prefix(v))
+            || mac_addr48.is_some_and(|v| !sess.set_mac_addr48(v))
+        {
+            return None;
         }
-
-        // Set IPv6 prefix
-        if let Some(ipv6) = ipv6prefix_string {
-            if !sess.set_ipv6prefix(ipv6) {
-                return None;
-            }
-            // Add to IPv6 hash
-            if let (Ok(mut hash), Some(ref prefix)) =
-                (self.ipv6prefix_hash.write(), &sess.ipv6prefix)
-            {
-                hash.insert(prefix.hash_key(), id);
-            }
-        }
-
-        // Set MAC address
-        if let Some(mac) = mac_addr48 {
-            if !sess.set_mac_addr48(mac) {
-                return None;
-            }
-            if let (Ok(mut hash), Some(ref m)) = (self.mac_hash.write(), &sess.mac_addr48) {
-                hash.insert(m.clone(), id);
-            }
-        }
+        self.index_sess(&sess);
 
         sess_list.insert(id, sess.clone());
         log::debug!(
@@ -1011,6 +993,23 @@ impl BsfContext {
         );
 
         Some(sess)
+    }
+
+    /// Point the lookup indexes at `sess`. Called with `sess_list` locked, which
+    /// comes before every index in the lock order.
+    fn index_sess(&self, sess: &BsfSess) {
+        if let Ok(mut hash) = self.binding_id_hash.write() {
+            hash.insert(sess.binding_id.clone(), sess.id);
+        }
+        if let (Ok(mut hash), Some(addr)) = (self.ipv4addr_hash.write(), sess.ipv4addr) {
+            hash.insert(addr, sess.id);
+        }
+        if let (Ok(mut hash), Some(prefix)) = (self.ipv6prefix_hash.write(), &sess.ipv6prefix) {
+            hash.insert(prefix.hash_key(), sess.id);
+        }
+        if let (Ok(mut hash), Some(mac)) = (self.mac_hash.write(), &sess.mac_addr48) {
+            hash.insert(mac.clone(), sess.id);
+        }
     }
 
     /// Remove session
@@ -1039,6 +1038,9 @@ impl BsfContext {
         }
 
         if let Some(sess) = sess_list.remove(&id) {
+            if let Ok(mut hash) = self.binding_id_hash.write() {
+                hash.remove(&sess.binding_id);
+            }
             // #1877 (R27 on #1976): an address index entry goes only when it still
             // names THIS binding. A newer binding for the same UE address (a PDU
             // session re-established with a new SM policy) re-pointed it, and an
@@ -1080,6 +1082,9 @@ impl BsfContext {
             ipv4_hash.clear();
             ipv6_hash.clear();
             mac_hash.clear();
+            if let Ok(mut hash) = self.binding_id_hash.write() {
+                hash.clear();
+            }
         }
         if let Ok(mut list) = self.ue_binding_list.write() {
             list.clear();
@@ -1167,8 +1172,10 @@ impl BsfContext {
 
     /// Find session by binding ID
     pub fn sess_find_by_binding_id(&self, binding_id: &str) -> Option<BsfSess> {
-        let index: u64 = binding_id.parse().ok()?;
-        self.sess_find(index)
+        // Lock order sess_list < binding_id_hash, as in sess_add_binding.
+        let sess_list = self.sess_list.read().ok()?;
+        let id = *self.binding_id_hash.read().ok()?.get(binding_id)?;
+        sess_list.get(&id).cloned()
     }
 
     /// Find session by IPv4 address string
@@ -1514,18 +1521,8 @@ impl BsfContext {
             now_epoch() + crate::timer::defaults::BINDING_EXPIRY.as_secs() as i64
         });
         let id = sess.id;
-        if let (Ok(mut ipv4_hash), Some(addr)) = (self.ipv4addr_hash.write(), sess.ipv4addr) {
-            ipv4_hash.insert(addr, id);
-        }
-        if let (Ok(mut ipv6_hash), Some(ref prefix)) =
-            (self.ipv6prefix_hash.write(), &sess.ipv6prefix)
-        {
-            ipv6_hash.insert(prefix.hash_key(), id);
-        }
-        if let (Ok(mut mac_hash), Some(ref mac)) = (self.mac_hash.write(), &sess.mac_addr48) {
-            mac_hash.insert(mac.clone(), id);
-        }
         if let Ok(mut sess_list) = self.sess_list.write() {
+            self.index_sess(&sess);
             sess_list.insert(id, sess);
         }
         // Keep the allocator ahead of restored ids.
@@ -2134,6 +2131,50 @@ mod tests {
         let found = ctx.sess_find_by_binding_id(&binding_id);
         assert!(found.is_some());
         assert_eq!(found.unwrap().id, sess.id);
+    }
+
+    /// #3010: a binding id of an earlier process names no binding of this one, and
+    /// an id cannot be derived from another.
+    #[test]
+    fn a_binding_id_is_not_given_again_after_a_restart_3010() {
+        let mut before = BsfContext::new();
+        before.init(100);
+        let old = before
+            .sess_add_by_ip_address(Some("10.30.10.1"), None)
+            .unwrap();
+        let mut after = BsfContext::new();
+        after.init(100);
+        let new = after
+            .sess_add_by_ip_address(Some("10.30.10.2"), None)
+            .unwrap();
+
+        assert_ne!(old.binding_id, new.binding_id);
+        assert!(after.sess_find_by_binding_id(&old.binding_id).is_none());
+        assert!(after.sess_find_by_binding_id("1").is_none());
+        assert_eq!(
+            after.sess_find_by_binding_id(&new.binding_id).map(|s| s.id),
+            Some(new.id)
+        );
+        after.sess_remove(new.id);
+        assert!(after.sess_find_by_binding_id(&new.binding_id).is_none());
+    }
+
+    /// A create refused for one bad address leaves the binding that holds the other
+    /// address discoverable by it.
+    #[test]
+    fn a_refused_create_does_not_touch_the_indexes_3010() {
+        let mut ctx = BsfContext::new();
+        ctx.init(100);
+        let held = ctx
+            .sess_add_by_ip_address(Some("10.30.10.3"), None)
+            .unwrap();
+        assert!(ctx
+            .sess_add_by_ip_address(Some("10.30.10.3"), Some("not-a-prefix"))
+            .is_none());
+        assert_eq!(
+            ctx.sess_find_by_ipv4addr("10.30.10.3").map(|s| s.id),
+            Some(held.id)
+        );
     }
 
     #[test]

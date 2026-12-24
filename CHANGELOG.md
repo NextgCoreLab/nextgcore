@@ -521,6 +521,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   of its token. The token for a pull is issued for that one NF instance and sent over https only. A
   received context is stored when its `cntxId` and `eecId` are the ones asked for, and never replaces
   another EEC's; the query values are encoded.
+- **bsfd does not give a PDU session binding ID twice** (#3010). The IDs counted from 1 at every
+  start, so after a restart of the BSF a PCF could change or remove a new binding with an ID it held
+  from before. They are now random. DELETE with an ID the BSF does not know is 404, no longer 400.
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
   server's limit (1 MiB by default, 64 KiB in senfd), every NF answers 413 with the ProblemDetails
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,
