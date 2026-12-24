@@ -349,6 +349,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Before, it refused an empty or dot path segment (#1939) with a bare 400 and no ProblemDetails.
   It now sends the HTTP/2 server's 400 ProblemDetails, cause `INVALID_MSG_FORMAT`
   (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
+- **nwdafd: an events subscription that has ended is removed** (#2878). Once `monDur` or `maxReportNbr`
+  was reached and its consumer told, it stayed in the store and the state file for ever, so after 1024
+  of them every new one was refused, and the load sent to the NRF only grew. Its termination notice is
+  now tried on up to three dispatcher ticks. A full store answers 503 `NF_CONGESTION` with
+  `Retry-After`, no longer 400, for ML model provision subscriptions too.
 - **eesd takes an ACR status update only from an EAS of the relocation** (#2634). Any caller with the
   `eees-acrstatus-update` scope could complete or fail another EAS's relocation by giving its `easId`.
   The reporter is now the caller's own registration of that `easId`; a caller without one gets 403.

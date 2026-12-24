@@ -1572,11 +1572,40 @@ fn events_subscription_echo(sub: &AnalyticsSubscription) -> serde_json::Value {
     serde_json::Value::Object(obj)
 }
 
+/// #2878: no room for a new subscription: 503 `NF_CONGESTION` (TS 29.500 Table
+/// 5.2.7.2-1), since the request is correct. `Retry-After` is one dispatcher tick,
+/// after which ended subscriptions are gone.
+fn subscription_limit_reached() -> SbiResponse {
+    nextgcore_sbi::server::send_error(
+        503,
+        "Service Unavailable",
+        "the subscription limit is reached",
+        Some("NF_CONGESTION"),
+    )
+    .with_header(
+        "Retry-After",
+        crate::notification_dispatcher::DEFAULT_DISPATCH_INTERVAL_SECS.to_string(),
+    )
+}
+
 /// Handle analytics subscription creation (POST /subscriptions).
 ///
 /// `required` is the router's SBI profile (`true` = production: the creator must
 /// prove an identity), passed in, not read from the process (#2239).
 pub async fn handle_subscription_create(request: &SbiRequest, required: bool) -> SbiResponse {
+    let ctx = nwdaf_self();
+    let Ok(context) = ctx.read() else {
+        return subscription_limit_reached();
+    };
+    handle_subscription_create_with_ctx(&context, request, required)
+}
+
+/// [`handle_subscription_create`] on a given context.
+fn handle_subscription_create_with_ctx(
+    context: &NwdafContext,
+    request: &SbiRequest,
+    required: bool,
+) -> SbiResponse {
     log::info!("Analytics Subscription Create");
 
     // #1865: bound to the verified identity of its creator, checked before the
@@ -1593,14 +1622,7 @@ pub async fn handle_subscription_create(request: &SbiRequest, required: bool) ->
     subscription.owner = owner;
     let echo = events_subscription_echo(&subscription);
 
-    let ctx = nwdaf_self();
-    let result = if let Ok(context) = ctx.read() {
-        context.add_subscription(subscription)
-    } else {
-        None
-    };
-
-    match result {
+    match context.add_subscription(subscription) {
         Some(sub_id) => SbiResponse::with_status(201)
             .with_header(
                 "Location",
@@ -1608,7 +1630,7 @@ pub async fn handle_subscription_create(request: &SbiRequest, required: bool) ->
             )
             .with_json_body(&echo)
             .unwrap_or_else(|_| SbiResponse::with_status(201)),
-        None => send_bad_request("Failed to create subscription", Some("SUBSCRIPTION_FAILED")),
+        None => subscription_limit_reached(),
     }
 }
 
@@ -1809,10 +1831,7 @@ pub async fn handle_ml_prov_subscription_create(
 ) -> SbiResponse {
     let ctx = nwdaf_self();
     let Ok(context) = ctx.read() else {
-        return send_bad_request(
-            "Failed to create ML-provision subscription",
-            Some("SUBSCRIPTION_FAILED"),
-        );
+        return subscription_limit_reached();
     };
     handle_ml_prov_subscription_create_with_ctx(&context, request, required)
 }
@@ -1859,10 +1878,7 @@ pub fn handle_ml_prov_subscription_create_with_ctx(
             )
             .with_json_body(&ml_prov_representation(&sub, failed))
             .unwrap_or_else(|_| SbiResponse::with_status(201)),
-        None => send_bad_request(
-            "Failed to create ML-provision subscription",
-            Some("SUBSCRIPTION_FAILED"),
-        ),
+        None => subscription_limit_reached(),
     }
 }
 
@@ -2188,6 +2204,39 @@ mod tests {
             ("anonymous", request()),
             ("certificate/token mismatch", mismatch),
         ]
+    }
+
+    /// #2878: a full store is the server's trouble, not a fault in the request:
+    /// 503 `NF_CONGESTION` with Retry-After, for both kinds of subscription.
+    #[test]
+    fn a_full_subscription_store_is_answered_503() {
+        let mut ctx = NwdafContext::new("nwdaf-2878".to_string());
+        ctx.init(1);
+        let events = as_consumer(
+            &SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions").with_body(
+                r#"{"eventSubscriptions":[{"event":"NF_LOAD"}],"notificationURI":"http://c/n"}"#,
+                "application/json",
+            ),
+        );
+        let models = as_consumer(
+            &SbiRequest::post("/nnwdaf-mlmodelprovision/v1/subscriptions").with_body(
+                r#"{"mLEventSubscs":[{"mLEvent":"NF_LOAD"}],"notifUri":"http://c/n"}"#,
+                "application/json",
+            ),
+        );
+        let create = |req: &SbiRequest, events: bool| match events {
+            true => handle_subscription_create_with_ctx(&ctx, req, true),
+            false => super::handle_ml_prov_subscription_create_with_ctx(&ctx, req, true),
+        };
+        for (req, is_events) in [(&events, true), (&models, false)] {
+            assert_eq!(create(req, is_events).status, 201, "{is_events}");
+            let full = create(req, is_events);
+            assert_eq!(full.status, 503, "{is_events}");
+            let wait = full.http.get_header("Retry-After");
+            assert_eq!(wait.map(String::as_str), Some("30"));
+            let body = full.http.content.as_deref().expect("a ProblemDetails");
+            assert!(body.contains("NF_CONGESTION"), "{body}");
+        }
     }
 
     /// #1865: an analytics (events) subscription is read, replaced and deleted
