@@ -21,7 +21,10 @@
 #                 cannot reach the T8 port (while it does reach the FL port). Last,
 #                 nefd's checks of a monitoring request (d445a_location): the token
 #                 it presents, whose the subscription is, and what a location
-#                 report says at each accuracy.
+#                 report says at each accuracy. Then the NRF's own answers
+#                 (d445a_nrf): both token URIs, the token's key, an assertion that
+#                 does not expire in time, a patch over the limits and a renewed
+#                 subscription.
 # Revert arms (each holds only when the check it targets FAILS and its
 # preconditions hold; checks.py names both):
 #   no-t8         the AF with --no-t8 (revert-hooks build): chain fails, straggler.
@@ -389,13 +392,13 @@ d445a_gates() {
       "http://${nef_ip}:7777/3gpp-ueid/v1/retrieve" 2>&1
   }
   status() { awk 'NR==1{print $2}' <<<"$1" | tr -d '\r'; }
-  token() {      # ID TYPE TARGET SCOPE -> access_token or the error body
-    local cca; cca="$(python3 "${HERE}/cca.py" cca "${keys}" "$1")"
+  token() {      # ID TYPE TARGET SCOPE [LIFETIME [PATH]] -> access_token or the error body
+    local cca; cca="$(python3 "${HERE}/cca.py" cca "${keys}" "$1" "${5:-300}")"
     "${K[@]}" exec deploy/nrf -c nrf -- curl -s --http2 --cacert /etc/nextgcore/certs/ca.crt --max-time 10 -X POST \
       -H 'Content-Type: application/x-www-form-urlencoded' \
       --data-urlencode grant_type=client_credentials --data-urlencode "nfInstanceId=$1" \
       --data-urlencode "nfType=$2" --data-urlencode "targetNfType=$3" --data-urlencode "scope=$4" \
-      --data-urlencode "cca=${cca}" "${nrf}/nnrf-oauth2/v1/access-token" 2>&1
+      --data-urlencode "cca=${cca}" "${nrf}${6:-/oauth2/token}" 2>&1
   }
   # #1617 step f: the NRF refuses NFRegister without a verified certificate
   # identity, so each probe registers with its own (row ROW of
@@ -531,6 +534,72 @@ d445a_gates() {
   if grep -q 'DEMO MODE ACTIVE.*d445a-fl-t8=t8-exclusion' "${S}/nef-back.log"; then gate PASS "nefd back on: banner again"
   else gate FAIL "nefd did not come back with the demo on"; fi
   d445a_location "${S}"
+  d445a_nrf
+}
+
+# d445a_nrf: what the NRF itself answers the AF probe consumer (nextgcore#2694,
+# #2695, #2703, #2704). d445a_gates calls it, whose gate, token, access, nrf and AF2
+# it uses. Its times come from the cluster's clock.
+d445a_nrf() {
+  local c=/etc/nextgcore/certs/probe-af profile r t now at
+  profile="/nnrf-nfm/v1/nf-instances/${AF2}"
+  ask() {        # METHOD PATH CONTENT-TYPE, the body on stdin -> the body, then the status on a line
+    "${K[@]}" exec -i deploy/nrf -c probe -- curl -s -w '\n%{http_code}' --http2 --cacert "${c}/ca.crt" \
+      --cert "${c}/probe-af.crt" --key "${c}/probe-af.key" --max-time 10 \
+      -X "$1" -H "Content-Type: $3" --data-binary @- "${nrf}$2" 2>&1
+  }
+  code() { tail -1 <<<"$1"; }
+  # The access token service (TS 29.510 §5.4.2), and its URI before that.
+  r="$(token "${AF2}" AF NEF nnef-ueid 300 /nnrf-oauth2/v1/access-token | access)"
+  t="$(token "${AF2}" AF NEF nnef-ueid | access)"
+  if [[ -n "${r}" && -n "${t}" ]]; then gate PASS "an access token at /oauth2/token and at the NRF's own URI"
+  else gate FAIL "access token at /oauth2/token: ${t:+yes}, at the NRF's own URI: ${r:+yes}, want yes, yes"; fi
+  r="$(python3 -c '
+import base64, json, sys
+part = lambda p: json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)))
+head, claims = map(part, sys.stdin.read().strip().split(".")[:2])
+print(json.dumps({"issuer": claims["iss"], "headerParameters": {k: head[k] for k in ("alg", "kid")}}))' <<<"${t}" 2>/dev/null \
+    | ask POST /oauth2/retrieve-key application/json)"
+  # The DER of every P-256 SubjectPublicKeyInfo starts so.
+  if [[ "$(code "${r}")" == 200 ]] && grep -q '"rawPubKey": *"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE' <<<"${r}"; then
+    gate PASS "/oauth2/retrieve-key: the P-256 key of that token"
+  else gate FAIL "/oauth2/retrieve-key: $(head -c 200 <<<"${r}")"; fi
+  # An assertion lives at most nrf.sbi.oauth2.cca_max_lifetime, 600 s.
+  r=""
+  for t in none 660 600; do
+    r+=" ${t}=$(token "${AF2}" AF NEF nnef-ueid "${t}" | python3 -c '
+import json, sys
+a = json.loads(sys.stdin.read())
+print("token" if a.get("access_token") else a.get("error"))' 2>/dev/null)"
+  done
+  if [[ "${r}" == " none=invalid_client 660=invalid_client 600=token" ]]; then gate PASS "assertion by lifetime:${r}"
+  else gate FAIL "assertion by lifetime:${r}, want none=invalid_client 660=invalid_client 600=token"; fi
+  # A patch over a limit changes nothing, and the next one is served.
+  patch() { python3 -c "import json; print(json.dumps($1))" | ask PATCH "${profile}" application/json-patch+json; }
+  r="$(code "$(patch '[{"op": "replace", "path": "/nfStatus", "value": "SUSPENDED"}] * 257')")"
+  r+=" $(code "$(patch '[{"op": "add", "path": "/customInfo", "value": {"a": "x" * 1000}}] + [{"op": "copy", "from": "/customInfo", "path": f"/customInfo/{n}"} for n in range(20)]')")"
+  t="$(ask GET "${profile}" application/json </dev/null)"
+  if ! grep -q '"nfStatus": *"REGISTERED"' <<<"${t}" || grep -q customInfo <<<"${t}"; then r+=" changed"; fi
+  t="$(code "$(patch '[{"op": "replace", "path": "/nfStatus", "value": "REGISTERED"}]')")"
+  if [[ "${r}" == "400 413" && "${t}" =~ ^20[04]$ ]]; then gate PASS "patch with 257 operations and one that grows: ${r}, the profile stays; the next patch: ${t}"
+  else gate FAIL "patches over the limits and the next one: ${r}, ${t}, want 400 413, 200 or 204"; fi
+  # Subscriptions for 10 s: one renewed to 60 s, one to 20 s. After 30 s only the first is there.
+  until_s() { python3 -c 'import sys, time; print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(sys.argv[1]) + int(sys.argv[2]))))' "${now}" "$1"; }
+  now="$(d445a_now_epoch)" r=""
+  local ids=() renew
+  for renew in 60 20; do
+    t="$(printf '{"nfStatusNotificationUri":"http://127.0.0.1:9/nrf","subscrCond":{"nfType":"SMSF"},"validityTime":"%s"}' "$(until_s 10)" \
+      | ask POST /nnrf-nfm/v1/subscriptions application/json)"
+    at="$(sed -nE 's/.*"subscriptionId": *"([^"]+)".*/\1/p' <<<"${t}" | head -1)"
+    ids+=("${at:-none}")
+    t="$(printf '[{"op":"replace","path":"/validityTime","value":"%s"}]' "$(until_s "${renew}")" \
+      | ask PATCH "/nnrf-nfm/v1/subscriptions/${at:-none}" application/json-patch+json)"
+    r+="$(code "${t}") "
+  done
+  sleep 30
+  for at in "${ids[@]}"; do r+="$(code "$(ask DELETE "/nnrf-nfm/v1/subscriptions/${at}" application/json </dev/null)") "; done
+  if [[ "${r}" == "200 200 204 404 " ]]; then gate PASS "subscriptions for 10 s, renewed to 60 s and to 20 s: after 30 s the first is there, the second not"
+  else gate FAIL "subscriptions, renewed twice and deleted after 30 s: ${r}, want 200 200 204 404"; fi
 }
 
 # d445a_location S: the monitoring API (TS 29.122 §5.3) for an AF without an entry

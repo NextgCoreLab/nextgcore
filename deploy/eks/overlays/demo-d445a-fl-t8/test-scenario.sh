@@ -199,4 +199,58 @@ for WRONG in verify:1 scope:1 cell:1 ennb1:1 ta:1 delete:1 accuracy:1 silent:3 \
   [[ "$(grep -c '^FAIL' "${work}/rows")" == "${fails}" && "$(wc -l <"${work}/rows" | tr -d ' ')" == 12 ]] \
     && ok "a wrong answer (${WRONG}) fails its row" || not_ok "${WRONG}: $(cat "${work}/rows")"
 done
+# d445a_nrf with the NRF's answers from here; WRONG names one that is not right.
+nrf_rows() {
+  # shellcheck disable=SC2030,SC2034  # d445a_nrf reads them
+  ( S="${work}/nrf-rows"; rm -rf "${S}"; mkdir -p "${S}"
+    # shellcheck source=/dev/null
+    . "${here}/scenario.sh"; set +e
+    K=(kc) AF2=probe-af nrf=https://nrf:7777
+    sleep() { :; }
+    d445a_now_epoch() { echo 1000.5; }
+    gate() { echo "$1 $(tr '\n' ' ' <<<"$2")"; }
+    access() { python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("access_token",""))' 2>/dev/null; }
+    token() {   # the header and the claims are {"alg":"ES256","kid":"k"} and {"iss":"nrf"}
+      case "${WRONG}:${5:-300}:${6:-/oauth2/token}" in
+        new-uri:300:/oauth2/token|old-uri:300:/nnrf*) return ;;
+        no-exp:none:*|long:660:*) ;;
+        short:600:*|*:none:*|*:660:*) echo '{"error":"invalid_client"}'; return ;;
+      esac
+      echo '{"access_token":"eyJhbGciOiJFUzI1NiIsImtpZCI6ImsifQ.eyJpc3MiOiJucmYifQ.c2ln"}'
+    }
+    kc() {
+      local text code=500 out=""
+      text="$(cat)"
+      case "$*" in
+        *"-X POST"*/oauth2/retrieve-key) code=200 out='{"rawPubKey":"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEabc"}'
+          [[ "${text}" == '{"issuer": "nrf", "headerParameters": {"alg": "ES256", "kid": "k"}}' ]] || code=400
+          [[ "${WRONG}" != key ]] || out='{"rawPubKey":"abc"}' ;;
+        *"-X PATCH"*/nf-instances/probe-af)
+          case "$(python3 -c 'import json,sys; p = json.load(sys.stdin); print(len(p), p[-1]["op"])' <<<"${text}")" in
+            "257 replace") code=400; [[ "${WRONG}" != many ]] || code=200 ;;
+            "21 copy") code=413; [[ "${WRONG}" != grows ]] || code=200 ;;
+            "1 replace") code=200; [[ "${WRONG}" != gone ]] || code=000 ;;
+          esac ;;
+        *"-X GET"*/nf-instances/probe-af) code=200 out='{"nfStatus":"REGISTERED"}'
+          [[ "${WRONG}" != changed ]] || out='{"nfStatus":"SUSPENDED"}' ;;
+        *"-X POST"*/subscriptions) echo x >>"${S}/n"; code=201
+          [[ "${text}" == *'"1970-01-01T00:16:50Z"'* ]] || code=400
+          out="{\"subscriptionId\":\"s$(wc -l <"${S}/n" | tr -d ' ')\"}" ;;
+        *"-X PATCH"*/subscriptions/s1) [[ "${text}" == *T00:17:40Z* ]] && code=200 ;;
+        *"-X PATCH"*/subscriptions/s2) [[ "${text}" == *T00:17:00Z* ]] && code=200 ;;
+        *"-X DELETE"*/subscriptions/s1) code=204; [[ "${WRONG}" != ended ]] || code=404 ;;
+        *"-X DELETE"*/subscriptions/s2) code=404; [[ "${WRONG}" != kept ]] || code=204 ;;
+      esac
+      printf '%s\n%s' "${out}" "${code}"
+    }
+    d445a_nrf )
+}
+WRONG=none; nrf_rows >"${work}/rows"
+[[ "$(grep -c '^PASS' "${work}/rows")" == 5 && "$(wc -l <"${work}/rows" | tr -d ' ')" == 5 ]] \
+  && ok "the checks of the NRF pass on right answers" || not_ok "the checks of the NRF: $(cat "${work}/rows")"
+for WRONG in new-uri:2 old-uri:1 key:1 no-exp:1 long:1 short:1 many:1 grows:1 gone:1 changed:1 ended:1 kept:1; do
+  fails="${WRONG#*:}" WRONG="${WRONG%:*}"; nrf_rows >"${work}/rows"
+  [[ "$(grep -c '^FAIL' "${work}/rows")" == "${fails}" && "$(wc -l <"${work}/rows" | tr -d ' ')" == 5 ]] \
+    && ok "a wrong answer of the NRF (${WRONG}) fails its row" || not_ok "${WRONG}: $(cat "${work}/rows")"
+done
 echo "1..${n} all passed"
