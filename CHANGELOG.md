@@ -370,6 +370,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   - Two fixes to the FL client of the earlier part: `modelInterInfo` is a string (TS 29.520 Table
     5.4.6.2.3-1; an object was wrongly required), and a Notify answered 401 or 404 ends the
     subscription.
+- **The AF probe's geofence policy** (part of NextgCoreLab/nextgsim#798). With `--geofence-pcf`,
+  `nsenf_af_probe` creates one app session (TS 29.514) when the drone enters the event area. It
+  deletes it when the drone leaves, when senfd has not listed the drone for `--geofence-hold-s`
+  (default 10 s; this fails open), when the PCF terminates it, and at the end of the run. The reason
+  is logged. Which object is the drone comes from the simulated ground truth, a demo aid that a real
+  AF does not have. Exit status 6 means an app session was left behind. Without the flag nothing
+  changes.
 - **D442A, the sensing story: the AF probe** (NextgCoreLab/nextgsim#469 C6, Act 1). A test-only
   example, `cargo build -p nextgcore-sbi --example nsenf_af_probe`, plays the demo's AF against
   senfd. It finds SENF at the NRF (or takes `--senf`), optionally gets a Client Credentials token as
