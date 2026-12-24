@@ -199,6 +199,9 @@ pub enum PositioningQos {
     Emergency,
 }
 
+/// Default of `--position-reuse-secs`.
+pub const DEFAULT_POSITION_REUSE_SECS: u64 = 5;
+
 /// UE location context
 #[derive(Debug, Clone)]
 pub struct UeLocationContext {
@@ -206,7 +209,8 @@ pub struct UeLocationContext {
     pub supi: String,
     /// AMF UE NGAP ID
     pub amf_ue_ngap_id: u64,
-    /// Current serving cell
+    /// The serving cell named by the request `last_location` answered
+    /// ([`crate::nlmf::InputData::serving_cell`]); empty when unknown
     pub serving_cell: String,
     /// Last known location
     pub last_location: Option<LocationEstimate>,
@@ -219,6 +223,8 @@ pub struct UeLocationContext {
     pub previous_location: Option<LocationEstimate>,
     /// Active measurement request ID
     pub active_measurement: Option<u64>,
+    /// When `last_location` was stored, for [`LmfContext::ue_locations_reap`].
+    pub stored_at: std::time::Instant,
 }
 
 /// Periodic-reporting parameters for a deferred LDR (A8, TS 29.572
@@ -290,6 +296,8 @@ pub struct PositioningSession {
     /// the GPSI or PEI); only notifications on that UE's subscription act on it
     /// (#1518).
     pub ue_context_id: Option<String>,
+    /// The UE's serving cell, as the request named it; empty when it did not.
+    serving_cell: String,
     /// The measurement-store request id measurements are reported against.
     pub request_id: u64,
     /// Session creation instant (timeout bookkeeping).
@@ -537,6 +545,8 @@ pub struct LmfContext {
     /// Maximum concurrent measurements: positionings in progress, and the debug
     /// routes' requests
     max_measurements: usize,
+    /// How many seconds a stored position may answer a new request (#3083).
+    position_reuse_secs: std::sync::atomic::AtomicU64,
     /// Supported positioning methods
     supported_methods: Vec<PositioningMethod>,
     /// Context initialized
@@ -659,6 +669,7 @@ impl LmfContext {
             reports: RwLock::new(HashMap::new()),
             next_request_id: AtomicUsize::new(1),
             max_measurements: 0,
+            position_reuse_secs: std::sync::atomic::AtomicU64::new(DEFAULT_POSITION_REUSE_SECS),
             supported_methods: vec![
                 PositioningMethod::Ecid,
                 PositioningMethod::Otdoa,
@@ -1043,8 +1054,27 @@ impl LmfContext {
         self.reports.read().ok()?.get(&request_id).cloned()
     }
 
-    /// Store/update UE location
+    /// Set how long a stored position may answer a new request; 0 is never.
+    pub fn set_position_reuse_secs(&self, secs: u64) {
+        self.position_reuse_secs.store(secs, Ordering::Relaxed);
+    }
+
+    pub fn position_reuse_secs(&self) -> u64 {
+        self.position_reuse_secs.load(Ordering::Relaxed)
+    }
+
+    /// Store/update UE location, its serving cell unknown
     pub fn ue_location_update(&self, supi: &str, location: LocationEstimate) -> bool {
+        self.ue_location_update_in_cell(supi, location, String::new())
+    }
+
+    /// Store/update UE location, measured while `cell` served the UE
+    pub fn ue_location_update_in_cell(
+        &self,
+        supi: &str,
+        location: LocationEstimate,
+        cell: String,
+    ) -> bool {
         if let Ok(mut locs) = self.ue_locations.write() {
             if let Some(ctx) = locs.get_mut(supi) {
                 // #104: the displaced fix becomes `previous_location`, giving the
@@ -1052,6 +1082,8 @@ impl LmfContext {
                 // displaced by a NEWER fix, so `previous` is older than `last`.
                 ctx.previous_location = ctx.last_location.take();
                 ctx.last_location = Some(location);
+                ctx.serving_cell = cell;
+                ctx.stored_at = std::time::Instant::now();
                 return true;
             }
             locs.insert(
@@ -1059,10 +1091,11 @@ impl LmfContext {
                 UeLocationContext {
                     supi: supi.to_string(),
                     amf_ue_ngap_id: 0,
-                    serving_cell: String::new(),
+                    serving_cell: cell,
                     last_location: Some(location),
                     previous_location: None,
                     active_measurement: None,
+                    stored_at: std::time::Instant::now(),
                 },
             );
             return true;
@@ -1075,6 +1108,17 @@ impl LmfContext {
         self.ue_locations.read().ok()?.get(supi).cloned()
     }
 
+    /// Remove the positions of UEs that got no new one for `max_age` (#3083).
+    /// Returns how many.
+    pub fn ue_locations_reap(&self, max_age: std::time::Duration) -> usize {
+        let Ok(mut locs) = self.ue_locations.write() else {
+            return 0;
+        };
+        let before = locs.len();
+        locs.retain(|_, l| l.stored_at.elapsed() < max_age);
+        before - locs.len()
+    }
+
     /// Return the target UE's stored **per-SUPI** location fix, or `None`.
     ///
     /// A2: this replaces the retired `latest_location` global newest-report
@@ -1082,10 +1126,12 @@ impl LmfContext {
     /// DetermineLocation MT-LR path. Only the UE's own stored fix (with a
     /// real horizontal accuracy > 0) is ever returned; the caller MUST NOT
     /// fabricate a location when this is `None`.
-    pub fn stored_fix(&self, supi: &str) -> Option<LocationEstimate> {
-        self.ue_location_get(supi)
-            .and_then(|c| c.last_location)
-            .filter(|l| l.horizontal_accuracy > 0.0)
+    ///
+    /// With it, the serving cell it was measured in (#3083); empty when unknown.
+    pub fn stored_fix(&self, supi: &str) -> Option<(LocationEstimate, String)> {
+        let ue = self.ue_location_get(supi)?;
+        let fix = ue.last_location.filter(|l| l.horizontal_accuracy > 0.0)?;
+        Some((fix, ue.serving_cell))
     }
 
     pub fn measurement_count(&self) -> usize {
@@ -1265,6 +1311,7 @@ impl LmfContext {
             lpp_transaction,
             supi,
             ue_context_id,
+            serving_cell: String::new(),
             request_id,
             created_at: std::time::Instant::now(),
             nrppa_peer: None,
@@ -1323,7 +1370,7 @@ impl LmfContext {
         if let (PositioningOutcome::Fix(fix), Some(supi)) = (&outcome, session.supi.as_ref()) {
             let mut cached = fix.clone();
             cached.timestamp = unix_now();
-            self.ue_location_update(supi, cached);
+            self.ue_location_update_in_cell(supi, cached, session.serving_cell.clone());
         }
         if let Some(tx) = session.sender.take() {
             // A dropped receiver just means the waiter timed out first.
@@ -1371,6 +1418,16 @@ impl LmfContext {
                 request_id: s.request_id,
                 nrppa_peer: s.nrppa_peer.clone(),
             })
+    }
+
+    /// Record the serving cell the request named (#3083): the position is stored
+    /// with it.
+    pub fn positioning_session_set_serving_cell(&self, corr: &str, cell: String) {
+        if let Ok(mut sessions) = self.positioning_sessions.write() {
+            if let Some(session) = sessions.get_mut(corr) {
+                session.serving_cell = cell;
+            }
+        }
     }
 
     /// Record where a session's NRPPa leg was relayed (#515).
@@ -2998,6 +3055,7 @@ pub fn lmf_context_init(max_measurements: usize) {
             if let Ok(mut locs) = context.ue_locations.write() {
                 locs.clear();
             }
+            context.set_position_reuse_secs(DEFAULT_POSITION_REUSE_SECS);
         }
     };
 }
@@ -3750,7 +3808,7 @@ mod tests_real_solve {
         }
         assert!(ctx.positioning_session_find(&corr).is_none());
         // Cached per-SUPI with a real timestamp (honest age on later reads).
-        let cached = ctx.stored_fix("imsi-001010000000777").expect("cached");
+        let (cached, _) = ctx.stored_fix("imsi-001010000000777").expect("cached");
         assert!(cached.timestamp > 0);
     }
 
@@ -3831,7 +3889,7 @@ mod tests_real_solve {
         // Double-complete: fail-closed false (no orphan ingestion).
         assert!(!ctx.positioning_session_complete(&corr, PositioningOutcome::SolverFailed));
         // The fix was cached per-SUPI with a REAL capture timestamp.
-        let cached = ctx.stored_fix("imsi-001010000000001").expect("cached fix");
+        let (cached, _) = ctx.stored_fix("imsi-001010000000001").expect("cached fix");
         assert!(cached.timestamp > 0);
     }
 
@@ -5550,6 +5608,26 @@ mod tests_session_bounds {
             request().is_none(),
             "{waiting} and {last} wait for a report"
         );
+    }
+
+    /// #3083: a stored position goes after a limited time, and a new one for the
+    /// same UE starts that time again.
+    #[test]
+    fn stored_positions_expire() {
+        let c = ctx();
+        let fix = || LocationEstimate {
+            horizontal_accuracy: 20.0,
+            ..Default::default()
+        };
+        let age = std::time::Duration::from_millis(200);
+        c.ue_location_update("imsi-old", fix());
+        c.ue_location_update("imsi-renewed", fix());
+        assert_eq!(c.ue_locations_reap(age), 0, "both are new");
+        std::thread::sleep(age);
+        c.ue_location_update("imsi-renewed", fix());
+        assert_eq!(c.ue_locations_reap(age), 1);
+        assert!(c.ue_location_get("imsi-old").is_none());
+        assert!(c.ue_location_get("imsi-renewed").is_some());
     }
 
     /// A session older than the reap age goes, with its measurement-store entry;

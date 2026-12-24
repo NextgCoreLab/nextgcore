@@ -322,6 +322,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   decimals there. **Upgrade the AF probe before the UE**: an older probe skips a truth line with a
   decimal. senfd's replay mirrors this and flies D442S's two routes: 10 000 of 10 000 honest runs of
   each pass.
+- **lmfd: each DetermineLocation positions the UE** (#3083). The first position of a UE answered all
+  later requests, whatever its age. Now it may answer only for `--position-reuse-secs` (default 5, 0 is
+  off), in the same serving cell and when it meets the requested accuracy, and never an emergency
+  request. Stored positions are removed after 10 minutes.
 - **The D442A and D442S runs on Kubernetes wait for senfd to drop the parked drone's track before the
   new UE starts** (#2617). A new UE sensed while that track lived fed it, so no new object was
   confirmed. The wait reads senfd's `track obj=<n> lost` line. A track not dropped within 20 s fails
