@@ -393,9 +393,7 @@ fn apply_update_far(far: &mut data_plane::DataPlaneFar, u: &crate::n4_build::Par
 
 /// Handle PFCP session events (connect PFCP to data plane)
 pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessionEvent) {
-    use data_plane::{
-        DataPlaneBar, DataPlanePdr, DataPlaneQer, DataPlaneUrr, FAR_ACTION_FORW, GTPU_PORT,
-    };
+    use data_plane::{DataPlaneBar, DataPlanePdr, DataPlaneQer, DataPlaneUrr, GTPU_PORT};
     use std::net::IpAddr;
     use std::sync::Arc;
 
@@ -634,7 +632,6 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
             }
 
             // Update FAR rules in the data plane session
-            let mut any_far_forwards = false;
             if let Some(session) = data_plane.sessions.find_by_seid(upf_seid) {
                 // Removals first (`pfcp_path::held_after`'s order), so a modification that
                 // removes and re-creates one rule id ends holding the NEW rule
@@ -923,17 +920,12 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                         written.push((u.far_id, u.apply_action));
                     }
                     for (far_id, action) in &written {
-                        // A FAR that forwards now, whether this message made it
-                        // forward or gave a forwarding one its tunnel.
-                        any_far_forwards |= dp_fars
-                            .get(far_id)
-                            .is_some_and(|f| f.apply_action & FAR_ACTION_FORW != 0);
                         // #1629 review: BUFF with NOCP instructs the UP function to
                         // notify the first downlink packet (TS 29.244 §5.2.3.1),
                         // which starts a new buffering episode.
                         let buff_nocp = data_plane::FAR_ACTION_BUFF | data_plane::FAR_ACTION_NOCP;
                         if action.is_some_and(|a| a & buff_nocp == buff_nocp) {
-                            session.rearm_dl_notification();
+                            data_plane.dl_buffers.rearm(upf_seid);
                             rearmed_far.get_or_insert(*far_id);
                         }
                     }
@@ -1023,7 +1015,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
 
                 // DROBU: discard buffered DL packets without forwarding
                 if drop_buffered {
-                    let dropped = session.drain_dl_buffer().len();
+                    let dropped = data_plane.dl_buffers.clear(upf_seid);
                     if dropped > 0 {
                         log::info!(
                             "DROBU: discarded {dropped} buffered DL packets for SEID={upf_seid:#x}"
@@ -1037,7 +1029,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 // packet arrives, which may be never. After DROBU, so a discarded
                 // buffer is not reported.
                 if let Some(far_id) = rearmed_far {
-                    if session.claim_dl_backlog_report() {
+                    if data_plane.dl_buffers.claim_backlog(upf_seid) {
                         data_plane.report_dl_backlog(&session, far_id);
                     }
                 }
@@ -1067,12 +1059,9 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 }
             }
 
-            // FAR switched to FORW → flush packets buffered under BUFF.
-            // flush_buffered_dl looks the session up by SEID; since #822 it is the
-            // same session object update_session_from_pfcp moved in place.
-            if any_far_forwards && !drop_buffered {
-                data_plane.flush_buffered_dl(upf_seid).await;
-            }
+            // The buffered packets go by the rules as they are now: a FAR switched to
+            // FORW, a PDR moved to another FAR, a tunnel given (#2748).
+            data_plane.flush_buffered_dl(upf_seid).await;
         }
 
         PfcpSessionEvent::SessionDeleted {
@@ -1105,10 +1094,16 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dl_buffer::Pushed;
     use crate::pfcp_path::PfcpSessionEvent;
     use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    /// Buffer a packet of session `seid`: whether it is an episode's first.
+    fn push_first(dp: &DataPlane, seid: u64, n: u8) -> bool {
+        dp.dl_buffers.push(seid, &[n], 512) == Pushed::Buffered { first: true }
+    }
 
     fn far_with_ohc(
         far_id: u32,
@@ -1662,7 +1657,6 @@ mod tests {
             },
         )
         .await;
-        let session = dp.sessions.find_by_seid(seid).expect("installed");
         let modify = |f| PfcpSessionEvent::SessionModified {
             upf_seid: seid,
             dl_teid: None,
@@ -1683,7 +1677,7 @@ mod tests {
             drop_buffered: false,
             refiltered_pdrs: Vec::new(),
         };
-        let first = |n: u8| session.buffer_dl_packet(vec![n], None).1;
+        let first = |n: u8| push_first(&dp, seid, n);
 
         assert!(first(1), "the create's BUFF FAR: the first packet");
         assert!(!first(2), "the same episode");
@@ -1707,12 +1701,12 @@ mod tests {
             "BUFF|NOCP: a new episode, already reported for the buffered packets"
         );
         assert_eq!(
-            session.dl_buffer.lock().unwrap().len(),
+            dp.dl_buffers.len(seid),
             4,
             "the packets buffered before stay buffered"
         );
         // With nothing buffered, the next packet is the episode's first.
-        session.drain_dl_buffer();
+        dp.dl_buffers.clear(seid);
         handle_pfcp_session_event(
             &dp,
             modify(far(
@@ -1776,7 +1770,6 @@ mod tests {
         .await;
         let (tx, mut reports) = tokio::sync::mpsc::channel(16);
         dp.set_report_channel(tx);
-        let session = dp.sessions.find_by_seid(seid).expect("installed");
         let modify = |drop_buffered: bool| PfcpSessionEvent::SessionModified {
             upf_seid: seid,
             dl_teid: None,
@@ -1808,8 +1801,8 @@ mod tests {
         };
 
         // Buffered under the create's BUFF (no NOCP): nothing was reported.
-        session.buffer_dl_packet(vec![1], None);
-        session.buffer_dl_packet(vec![2], None);
+        dp.dl_buffers.push(seid, &[1], 512);
+        dp.dl_buffers.push(seid, &[2], 512);
         handle_pfcp_session_event(&dp, modify(false)).await;
         let got = drain();
         assert_eq!(got.len(), 1, "one report for the backlog: {got:?}");
@@ -1826,7 +1819,7 @@ mod tests {
             "{got:?}"
         );
         assert!(
-            !session.buffer_dl_packet(vec![3], None).1,
+            !push_first(&dp, seid, 3),
             "the backlog took the episode's report"
         );
 
@@ -1834,15 +1827,15 @@ mod tests {
         handle_pfcp_session_event(&dp, modify(true)).await;
         assert!(drain().is_empty(), "a discarded buffer is not reported");
         assert!(
-            session.buffer_dl_packet(vec![4], None).1,
+            push_first(&dp, seid, 4),
             "the episode's report is still owed to the next packet"
         );
 
         // An empty buffer: the next packet reports, as before.
-        session.drain_dl_buffer();
+        dp.dl_buffers.clear(seid);
         handle_pfcp_session_event(&dp, modify(false)).await;
         assert!(drain().is_empty(), "nothing buffered, nothing reported");
-        assert!(session.buffer_dl_packet(vec![5], None).1);
+        assert!(push_first(&dp, seid, 5));
     }
 
     /// #953 review (minor): an Update URR that CARRIES a Measurement Method changes

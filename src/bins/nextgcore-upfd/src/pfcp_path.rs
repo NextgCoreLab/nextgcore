@@ -7856,9 +7856,9 @@ mod tests {
         u64,
     ) {
         let (server, smf, addr, mut rx) = spawn_test_server().await;
-        let dp = Arc::new(crate::data_plane::DataPlane::new(Arc::new(
-            AtomicBool::new(false),
-        )));
+        let mut dp = crate::data_plane::DataPlane::new(Arc::new(AtomicBool::new(false)));
+        dp.gtpu_socket = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        let dp = Arc::new(dp);
         server.set_data_plane(dp.clone());
 
         let assoc = build_association_setup_request_payload(Some(1));
@@ -9497,13 +9497,13 @@ mod tests {
         apply_next(&mut rx, &dp).await;
         assert_eq!(far(2), (0x0C, 0, tunnel(0x0A0A), Some(1)));
         assert_eq!(session.dl_buffer_capacity(Some(1)), 5);
-        session.buffer_dl_packet(vec![0x45; 20], Some(1));
+        dp.dl_buffers.push(session.upf_seid, &[0x45; 20], 5);
         let resp = exchange(&smf, addr, &modify(action_only(0x02))).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
         apply_next(&mut rx, &dp).await;
         assert_eq!(far(2), (0x02, 0, tunnel(0x0A0A), Some(1)));
         assert!(
-            session.dl_buffer.lock().unwrap().is_empty(),
+            dp.dl_buffers.len(session.upf_seid) == 0,
             "the buffered packet is flushed on the kept tunnel"
         );
 
