@@ -84,9 +84,10 @@ pub fn jwks_for(sk: &p256::ecdsa::SigningKey, kid: &str) -> serde_json::Value {
 }
 
 /// A stand-in NRF token endpoint. It mints an ES256 token signed by `sk` whose
-/// `aud` is the request's `targetNfType` and whose `scope` is the request's
-/// `scope` (TS 29.510 §6.3.5.2.2 AccessTokenReq), so a producer that checks both
-/// accepts it. It answers the bespoke and the TS 29.510 standard token path, and
+/// `aud` is the request's `targetNfInstanceId`, else its `targetNfType` (as the
+/// NRF does), whose `sub` is its `nfInstanceId` and whose `scope` is its `scope`
+/// (TS 29.510 §6.3.5.2.2 AccessTokenReq), so a producer that checks them accepts
+/// it. It answers the bespoke and the TS 29.510 standard token path, and
 /// 404 to anything else. Returns the server (keep it alive) and its port.
 pub async fn token_nrf(sk: p256::ecdsa::SigningKey) -> (SbiServer, u16) {
     let (listener, addr) = super::bound_listener().into_parts();
@@ -108,8 +109,19 @@ pub async fn token_nrf(sk: p256::ecdsa::SigningKey) -> (SbiServer, u16) {
                         .map(crate::uri_encode::decode_form_value)
                         .unwrap_or_default()
                 };
-                let token =
-                    es256_access_token(&sk, TEST_NRF_KID, &field("targetNfType"), &field("scope"));
+                let instance = field("targetNfInstanceId");
+                let aud = if instance.is_empty() {
+                    field("targetNfType")
+                } else {
+                    instance
+                };
+                let token = es256_access_token_for(
+                    &sk,
+                    TEST_NRF_KID,
+                    &aud,
+                    &field("scope"),
+                    &field("nfInstanceId"),
+                );
                 SbiResponse::with_status(200)
                     .with_json_body(&serde_json::json!({
                         "access_token": token,
@@ -213,6 +225,43 @@ mod tests {
         let client = oauth2_client_for(1, NfType::Udm);
         assert!(!client.has_cca_signing_key());
         assert!(!client.has_cca_cert_chain());
+    }
+
+    /// A token for one instance names it as the audience, and is never served for
+    /// the NF type or for another instance, nor the other way round.
+    #[tokio::test]
+    async fn a_token_for_one_instance_is_cached_apart() {
+        let sk = crate::oauth::generate_es256_key();
+        let (_nrf, nrf_port) = token_nrf(sk.clone()).await;
+        let client = oauth2_client_for(nrf_port, NfType::Af);
+        let jwks = jwks_for(&sk, TEST_NRF_KID);
+        let audience_is = |token: &str, aud: &str| {
+            let claims =
+                crate::oauth::authorize_bearer(Some(&format!("Bearer {token}")), &jwks).unwrap();
+            crate::oauth::check_audience(&claims.aud, aud).is_ok()
+        };
+        let (a, b) = (
+            "6b1d7e3c-0000-4000-8000-00000000000a",
+            "6b1d7e3c-0000-4000-8000-00000000000b",
+        );
+        let any = client.get_token(NfType::Af, "s").await.unwrap();
+        let for_a = client
+            .get_token_for_instance(NfType::Af, a, "s")
+            .await
+            .unwrap();
+        let for_b = client
+            .get_token_for_instance(NfType::Af, b, "s")
+            .await
+            .unwrap();
+        assert!(audience_is(&any, "AF") && !audience_is(&any, a));
+        assert!(audience_is(&for_a, a) && !audience_is(&for_a, "AF"));
+        assert!(audience_is(&for_b, b) && !audience_is(&for_b, a));
+        let again = client
+            .get_token_for_instance(NfType::Af, &a.to_uppercase(), "s")
+            .await
+            .unwrap();
+        assert_eq!(again, for_a, "served from the cache");
+        assert_eq!(client.get_token(NfType::Af, "s").await.unwrap(), any);
     }
 
     /// The two stand-ins agree with each other and with the shared client: a client

@@ -30,3 +30,39 @@ Two changes in `src/association/mod.rs`, both about stream counts:
 No wire octet changes except the counts advertised in an INIT ACK, which are now
 the RFC ones. Since this patch the crate is no longer byte-identical to
 nextgsim's copy; the PPID patch is unchanged.
+
+## Third patch (nextgcore #2673)
+
+An association that ends is noticed, reported and released.
+
+Off by default, set in `TransportConfig`:
+
+- `with_heartbeat_interval_ms`: HEARTBEAT on an idle association (RFC 9260 §8.3).
+  A HEARTBEAT ACK counts only if it returns the random value of the outstanding
+  HEARTBEAT.
+- `with_max_association_retransmits`: Association.Max.Retrans for unanswered
+  retransmissions and HEARTBEATs (§8.1), SHUTDOWN and SHUTDOWN ACK (§9.2).
+
+For every user of the crate:
+
+- A HEARTBEAT ACK is parsed. Upstream dropped the packet it was in.
+- Every end gives one `Event::AssociationLost` with its reason, except a call of
+  `close()`, and one `Drained` for the endpoint. Upstream reported only a failed
+  handshake, and queued `Drained` when `shutdown()` was called, before the end.
+- The side that starts a SHUTDOWN closes after its SHUTDOWN COMPLETE (§9.2).
+- An ERROR chunk is logged and ends nothing, except a "Stale Cookie" during the
+  handshake it answers (§3.3.10, §5.2.6).
+- `Endpoint::num_associations()`.
+
+## Fourth patch: lengths
+
+- Each chunk and parameter parser checks the length of its own chunk or parameter against
+  the fields it reads (RFC 9260 sections 3.2 and 3.3); the bytes that follow do not count.
+  A shorter one is an error.
+- An endpoint without a server configuration ignores an INIT.
+- TSNs and request sequence numbers wrap around (section 1.6), a FORWARD TSN moves the
+  cumulative TSN in one step (RFC 3758 section 3.6), and the queues sort serial numbers by
+  their distance from the first one.
+
+`src/malformed_test.rs` has the tests. Of what the crate sends,
+only the gap blocks of a SACK change, when the TSN wraps around between them.

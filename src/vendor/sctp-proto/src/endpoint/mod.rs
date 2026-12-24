@@ -122,6 +122,11 @@ impl Endpoint {
         None
     }
 
+    /// The number of associations this endpoint holds. nextgcore patch (#2673).
+    pub fn num_associations(&self) -> usize {
+        self.associations.len()
+    }
+
     /// Process an incoming UDP datagram
     pub fn handle(
         &mut self,
@@ -250,7 +255,8 @@ impl Endpoint {
             return None;
         }
 
-        let server_config = self.server_config.as_ref().unwrap();
+        // nextgcore patch: an endpoint that only connects has no server configuration.
+        let server_config = self.server_config.as_ref()?;
 
         if self.associations.len() >= server_config.concurrent_associations as usize
             || self.reject_new_associations

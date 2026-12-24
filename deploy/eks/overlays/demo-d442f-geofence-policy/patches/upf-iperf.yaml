@@ -1,0 +1,41 @@
+# iperf-dn in the upf pod (nextgsim#798): the receiver of the drone's uplink, in
+# the UPF's network namespace, bound to 10.45.0.1 (the UE subnet's gateway on the
+# UPF's TUN). Its one line a second, stamped by the kubelet, is traffic.jsonl.
+# D446B's sidecar (../demo-d446b-agent-mbr/patches/upf-iperf.yaml has why it is
+# appended, unprivileged and without a port); test-scenario.sh holds the two equal.
+#
+# If 10.45.0.1 does not appear within 180 s (the data plane is off, or the UPF
+# failed), it exits 1 and the upf pod reports NotReady: read
+# `kubectl logs deploy/upf -c iperf-dn` first.
+- op: add
+  path: /spec/template/spec/containers/-
+  value:
+    name: iperf-dn
+    image: nextgsim-ue:latest
+    imagePullPolicy: IfNotPresent
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        i=0
+        until ip -4 addr show | grep -q 'inet 10\.45\.0\.1/'; do
+          i=$((i + 1))
+          if [ "$i" -gt 180 ]; then echo "iperf-dn: no 10.45.0.1 in the UPF's netns after 180 s" >&2; exit 1; fi
+          sleep 1
+        done
+        exec iperf3 -s -B 10.45.0.1 -p 5201 --forceflush
+    securityContext:
+      runAsUser: 65534
+      runAsGroup: 65534
+      runAsNonRoot: true
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
+    resources:
+      requests:
+        cpu: 50m
+        memory: 32Mi
+      limits:
+        cpu: "1"
+        memory: 64Mi

@@ -1,0 +1,17 @@
+# One clock for D442F (nextgsim#798): the scorer orders the AF's, pcfd's, smfd's
+# and the UE's lines and cuts the traffic by them, 200 ms apart at most, so the
+# pods whose times it compares run on one node. This side only labels the upf
+# pod: the data-plane swap's nodeSelector alone places it, and the others follow
+# (clock-follow.yaml, clock-af.yaml). A term on upf as well could leave it
+# unschedulable, when another pod was placed first on a node its nodeSelector
+# excludes. analyze.py's one_clock fails the run when the nodes differ.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: upf
+  namespace: nextg-demo
+spec:
+  template:
+    metadata:
+      labels:
+        nextg-demo/clock-anchor: d442f

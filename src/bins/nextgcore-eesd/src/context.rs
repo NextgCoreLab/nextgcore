@@ -421,6 +421,27 @@ pub enum Owned {
     ActStatusSubscription,
 }
 
+/// Why [`EesContext::eec_contexts_push`] stored nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextStoreError {
+    /// A `cntxId` is held for, or given to, two EECs.
+    OtherEec,
+    /// The capacity is exhausted.
+    Capacity,
+    /// The context store is not usable.
+    Internal,
+}
+
+impl std::fmt::Display for ContextStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::OtherEec => "its cntxId is another EEC's",
+            Self::Capacity => "capacity exhausted",
+            Self::Internal => "context lock failure",
+        })
+    }
+}
+
 pub struct EesContext {
     /// Stored EAS registrations, keyed by the server-minted `registrationId`.
     registrations: RwLock<HashMap<String, EasRegistration>>,
@@ -2309,20 +2330,40 @@ impl EesContext {
 
     // ---- eees-eeccontextreloc — EEC contexts (TS 29.558 §8.7.2) --------------
 
-    /// Push (store/replace) an EEC context, keyed by the spec pull key
-    /// `cntxId` (TS29558_Eees_EECContextRelocation.yaml:236-238).
-    pub fn eec_context_push(&self, ctx: EECContext) -> Option<()> {
-        let mut ctxs = self.eec_contexts.write().ok()?;
-        if !ctxs.contains_key(&ctx.cntx_id) && ctxs.len() >= self.max_eas {
-            return None;
+    /// Store EEC contexts, each keyed by the spec pull key `cntxId`
+    /// (TS29558_Eees_EECContextRelocation.yaml:236-238): all of them or, when one
+    /// cannot be, none.
+    ///
+    /// A context replaces the one held under its `cntxId` only when both are the
+    /// same EEC's (`eecId`), so a relocation never overwrites another EEC's.
+    pub fn eec_contexts_push(&self, new: Vec<EECContext>) -> Result<(), ContextStoreError> {
+        let mut ctxs = self
+            .eec_contexts
+            .write()
+            .map_err(|_| ContextStoreError::Internal)?;
+        let mut added: HashMap<&str, &str> = HashMap::new();
+        for ctx in &new {
+            let (cntx_id, eec_id) = (ctx.cntx_id.as_str(), ctx.eec_id.as_str());
+            let holder = match ctxs.get(cntx_id) {
+                Some(held) => held.eec_id.as_str(),
+                None => added.entry(cntx_id).or_insert(eec_id),
+            };
+            if holder != eec_id {
+                return Err(ContextStoreError::OtherEec);
+            }
         }
-        log::info!(
-            "EEC context pushed: cntxId={} eecId={}",
-            ctx.cntx_id,
-            ctx.eec_id
-        );
-        ctxs.insert(ctx.cntx_id.clone(), ctx);
-        Some(())
+        if !added.is_empty() && ctxs.len() + added.len() > self.max_eas {
+            return Err(ContextStoreError::Capacity);
+        }
+        for ctx in new {
+            log::info!(
+                "EEC context stored: cntxId={:?} eecId={:?}",
+                ctx.cntx_id,
+                ctx.eec_id
+            );
+            ctxs.insert(ctx.cntx_id.clone(), ctx);
+        }
+        Ok(())
     }
 
     /// Pull a stored EEC context by its `cntxId` (the `eec-cntx-id` query

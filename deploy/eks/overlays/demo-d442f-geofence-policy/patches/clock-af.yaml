@@ -1,0 +1,16 @@
+# The AF Job on the upf pod's node (nextgsim#798; clock-upf.yaml says why).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: af
+  namespace: nextg-demo
+spec:
+  template:
+    spec:
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  nextg-demo/clock-anchor: d442f
+              topologyKey: kubernetes.io/hostname

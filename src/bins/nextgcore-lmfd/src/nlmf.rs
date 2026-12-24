@@ -155,6 +155,19 @@ pub struct InputData {
     pub related_ues: Option<Vec<RelatedUe>>,
 }
 
+impl InputData {
+    /// The UE's serving cell as this request names it, or empty. The RAT is part
+    /// of it, and hex digits compare without regard to case.
+    pub fn serving_cell(&self) -> String {
+        let (rat, plmn, cell) = match (&self.ncgi, &self.ecgi) {
+            (Some(n), _) => ("nr", &n.plmn_id, &n.nr_cell_id),
+            (None, Some(e)) => ("eutra", &e.plmn_id, &e.eutra_cell_id),
+            (None, None) => return String::new(),
+        };
+        format!("{rat}-{}-{}-{}", plmn.mcc, plmn.mnc, cell.to_lowercase())
+    }
+}
+
 /// `RelatedUe` (TS29572_Nlmf_Location.yaml:1805-1815). Both members are
 /// required, and the spec spells the first one `applicationlayerId`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

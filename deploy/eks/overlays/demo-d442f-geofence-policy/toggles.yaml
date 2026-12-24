@@ -1,0 +1,18 @@
+# Demo d442f-geofence-policy's toggles (nextgsim#798), a patch on D442A's. The
+# demo post-render (profiles/demo/demo_toggles.py) merges:
+#   - pcf.yaml: d442f-geofence-policy in the run's mode (restrict or observe);
+#   - senf.yaml, gnb.yaml, gnb-east.yaml: d442a-senf-tracking=honest, whatever
+#     the mode, so the drone is sensed and tracked.
+# DEMO_MODE=off renders no block anywhere, D442A's neither: nothing senses the
+# drone then. The arm with D442A on and the policy off is DEMO_VARIANT=policy-off
+# (scenario.sh takes the block out of pcf.yaml).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nextg-demo-toggles
+  namespace: nextg-demo
+data:
+  key: d442f-geofence-policy
+  targets: pcf.yaml
+  requires: |
+    d442a-senf-tracking=honest senf.yaml gnb.yaml gnb-east.yaml
