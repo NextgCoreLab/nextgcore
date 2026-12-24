@@ -5,7 +5,9 @@
 #   VERIFY_CASE=no-setup k8s/demo-check.sh verify-n2    one of them (scenario.sh lists them)
 #
 #   peer.yaml          n2-peer, a pod with the stock AMF image that only waits
-#   peer.pl            the SCTP peer that scenario.sh runs in it
+#   gnb.yaml           n2-gnb, a second gNB with peer.pl as its AMF, for the case take-back
+#   n2-gnb.yaml        its configuration
+#   peer.pl            the SCTP peer that scenario.sh runs in both
 #   scenario.sh        the run; see its header
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
 #
@@ -18,6 +20,7 @@ namespace: nextg-demo
 resources:
   - ../demo
   - peer.yaml
+  - gnb.yaml
 patches:
   - target:
       kind: Deployment
@@ -30,5 +33,8 @@ configMapGenerator:
   - name: verify-n2-peer
     files:
       - peer.pl
+  - name: verify-n2-gnb
+    files:
+      - n2-gnb.yaml
 generatorOptions:
   disableNameSuffixHash: true

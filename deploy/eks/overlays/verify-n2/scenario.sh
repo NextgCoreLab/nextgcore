@@ -16,6 +16,11 @@
 #   refused-gnb #3141  The AMF serves another TAC, so the gNB is refused. The AMF ends two of
 #                      its associations, one after the other, so the gNB has come back after the
 #                      first. Then the AMF gets its TAC back, and the gNB sets NG up.
+#   take-back   #3198  n2-gnb, a second gNB, has peer.pl as its AMF, which answers no NG Setup, so
+#                      the gNB sends it a second time after some seconds. peer.pl reports that one
+#                      in a gap block and then takes it back (RFC 9260 section 6.2.1): within 90 s
+#                      the gNB sends it again, with the same TSN and the same bytes. Needs a gNB
+#                      whose sctp-proto is nextgcore f82b0bc4 or later.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. At the end no container may have restarted.
@@ -25,7 +30,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="no-setup handshake restart lost-gnb refused-gnb"
+CASES="no-setup handshake restart lost-gnb refused-gnb take-back"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
@@ -187,6 +192,21 @@ case_refused-gnb() {
   return "${ok}"
 }
 
+case_take-back() {
+  "${K[@]}" exec deploy/n2-gnb -c peer -- perl /verify/peer.pl 127.0.0.1 38412 take-back 90 \
+    >"${S}/take-back.txt" 2>"${S}/take-back.err"
+  "${K[@]}" logs deploy/n2-gnb -c gnb >"${S}/take-back.gnb" 2>/dev/null
+  seen="connect=$(field take-back connect= connect) second=$(field take-back second ngap)"
+  seen+=" again=$(field take-back again= again) same=$(field take-back again= same)"
+  # 0015 is an initiatingMessage of the procedure NG Setup (21).
+  [[ "${seen}" == "connect=COOKIE-ACK second=0015 again=yes same=yes" ]] || {
+    seen+=" end=$(field take-back again= end)"
+    return 1
+  }
+  seen+=" after=$(field take-back again= after)s"
+}
+
+"${K[@]}" rollout status deployment/n2-gnb --timeout=180s >/dev/null || die "n2-gnb did not become ready"
 "${K[@]}" rollout status deployment/n2-peer --timeout=180s >/dev/null || die "n2-peer did not become ready"
 wait_for 60 is amf_gnb_count 1 || die "the gNB has not set NG up before the first case"
 : >"${S}/results.txt"
@@ -198,7 +218,7 @@ for c in ${CASES}; do
   printf '%s %s: %s\n' "${v}" "${c}" "${seen}" | tee -a "${S}/results.txt"
 done
 amf_log >"${S}/amf.log"
-"${K[@]}" get pods -l 'app.kubernetes.io/name in (amf,gnb,n2-peer)' \
+"${K[@]}" get pods -l 'app.kubernetes.io/name in (amf,gnb,n2-peer,n2-gnb)' \
   -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.name}={.restartCount} {end}{end}' >"${S}/restarts.txt"
 # A pod that is still ending is listed too: each container once, unless their counts differ.
 restarts="$(tr ' ' '\n' <"${S}/restarts.txt" | sort -u | xargs)"

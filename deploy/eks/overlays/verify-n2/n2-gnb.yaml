@@ -1,0 +1,20 @@
+# The gNB of n2-gnb: as in the demo base, but all of it on the pod's loopback, and without a UPF.
+nci: 0x000000010
+gnb_id_length: 32
+plmn:
+  mcc: 999
+  mnc: 70
+  long_mnc: false
+tac: 1
+nssai:
+  - sst: 1
+    sd: null
+amf_configs:
+  - address: 127.0.0.1
+    port: 38412
+link_ip: 127.0.0.1
+ngap_ip: 127.0.0.1
+gtp_ip: 127.0.0.1
+ignore_stream_ids: false
+upf_addr: null
+upf_port: 2152

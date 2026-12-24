@@ -1,0 +1,74 @@
+# n2-gnb: a second gNB, the stock image, whose AMF is peer.pl in the same pod (case take-back).
+# Everything it speaks stays on the pod's loopback, so no other pod sees it. While no peer.pl
+# listens, it tries to connect again and again.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: n2-gnb
+  labels:
+    app.kubernetes.io/name: n2-gnb
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: n2-gnb
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: n2-gnb
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: gnb
+          image: nextgsim-gnb:latest
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "/etc/nextgsim/gnb.yaml"]
+          env:
+            - name: RUST_LOG
+              value: info
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "grep -qi ':1385' /proc/net/udp"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nextgsim
+              readOnly: true
+        - name: peer
+          # As in peer.yaml: for its perl.
+          image: nextgcore-rust/amf:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sleep", "infinity"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: script
+              mountPath: /verify
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: verify-n2-gnb
+            items:
+              - key: n2-gnb.yaml
+                path: gnb.yaml
+        - name: script
+          configMap:
+            name: verify-n2-peer

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Self-tests of verify-n2, no cluster (CI runs every overlay's):
-#   1. peer.pl against a small SCTP server that checks its packets;
+#   1. peer.pl against a small SCTP server that checks its packets, and as the AMF of a small
+#      client;
 #   2. scenario.sh against a stub kubectl. What peer.pl and the AMF say about it is recorded
 #      from an amfd on loopback; the lines about the gNB are written after amfd's source. It
 #      passes, one case can be run alone, and each case fails, alone, on every answer that is
@@ -69,6 +70,73 @@ perl "${here}/peer.pl" 127.0.0.1 "$(cat "${T}/port")" wait 15 >"${T}/peer" 2>&1
 wait "${server}" && ok "the server took every packet of peer.pl" || { nok "a packet of peer.pl"; cat "${T}/server.err"; }
 grep -qE '^connect=COOKIE-ACK port=[0-9]+$' "${T}/peer" && grep -qE '^end=SHUTDOWN after=[0-9] complete=yes heartbeats=1$' "${T}/peer" \
   && ok "peer.pl tells how the association ended" || { nok "peer.pl"; cat "${T}/peer"; }
+
+# The other side: a gNB that sends two messages, and the second again once it is taken back. HOW
+# is what goes otherwise.
+cat >"${T}/client.py" <<'PY'
+import socket, struct, sys, time
+src = open(sys.argv[1]).read().split('assert crc32c(b')[0]
+exec(src)
+port, how = int(sys.argv[2]), sys.argv[3]
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(0.5)
+
+def give(tag, kind, value):
+    p = struct.pack('!HHII', 5000, 5000, tag, 0) + struct.pack('!BBH', kind, 3 if kind == 0 else 0, 4 + len(value))
+    p += value + bytes(-len(value) % 4)
+    s.sendto(p[:8] + struct.pack('<I', crc32c(p)) + p[12:], ('127.0.0.1', port))
+
+def take(kind):
+    p = s.recv(65535)
+    assert struct.unpack('<I', p[8:12])[0] == crc32c(p[:8] + bytes(4) + p[12:]), 'checksum'
+    assert struct.unpack('!I', p[4:8])[0] == 7 and p[12] == kind, p
+    return p[16:12 + struct.unpack('!H', p[14:16])[0]]
+
+LAST = 0xFFFFFFFF  # the second message is TSN 0
+for _ in range(40):
+    give(0, 1, struct.pack('!IIHHI', 7, 65536, 2, 2, LAST))
+    try:
+        ack = take(2)
+        break
+    except (socket.timeout, ConnectionRefusedError):
+        time.sleep(0.1)
+tag = struct.unpack('!I', ack[:4])[0]
+assert ack[16:18] == b'\0\7'
+give(tag, 10, ack[20:16 + struct.unpack('!H', ack[18:20])[0]])
+take(11)
+data = lambda tsn, body: give(tag, 0, struct.pack('!IHHI', tsn, 0, 0, 60) + body)
+held = lambda: struct.unpack('!IIHH', take(3)[:12])[0::2]
+data(LAST, b'\0\x15first')
+assert held() == (LAST - 1, 0)
+data(0, b'\0\x15second')
+gap = take(3)
+assert gap[:4] == struct.pack('!I', LAST - 1) and gap[8:] == struct.pack('!HHHH', 1, 0, 2, 2), gap
+assert held() == (LAST - 1, 0)
+data(LAST, b'\0\x15first')
+assert held() == (LAST - 1, 0)
+data(1, b'\0\x15second')  # a third message with the bytes of the second
+assert held() == (LAST - 1, 0)
+if how != 'silent':
+    data(0, b'\0\x15second' if how == 'good' else b'\0\x15SECOND')
+assert take(6) == b''
+PY
+for how in good altered silent; do
+  port="$(python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+  # The client's last wait is shorter than the peer's when it stays silent.
+  sed 's/^assert take(6)/s.settimeout(20)\n&/' "${T}/client.py" >"${T}/client-${how}.py"
+  python3 "${T}/client-${how}.py" "${T}/server.py" "${port}" "${how}" 2>"${T}/client.err" &
+  client=$!
+  perl "${here}/peer.pl" 127.0.0.1 "${port}" take-back 3 >"${T}/take-back" 2>&1
+  wait "${client}" && ok "take-back, ${how}: the client took every packet of peer.pl" \
+    || { nok "take-back, ${how}: a packet of peer.pl"; cat "${T}/client.err"; }
+  case "${how}" in
+    good) want='again=yes same=yes' ;;
+    altered) want='again=yes same=no' ;;
+    silent) want='again=no same=no' ;;
+  esac
+  grep -qE '^second after=[0-9] ngap=0015 bytes=8$' "${T}/take-back" && grep -qE "^${want} after=[0-9] others=3 end=none\$" "${T}/take-back" \
+    && ok "take-back, ${how}: ${want}" || { nok "take-back, ${how}"; cat "${T}/take-back"; }
+done
 
 # --- 2. scenario.sh --------------------------------------------------------------------------
 mkdir "${T}/bin"
@@ -143,6 +211,16 @@ case "$*" in
     fault init-kept && new 7:50001 7
     new 7:63561 8
     end 8 'aborted by peer' ;;
+  "logs deploy/n2-gnb -c gnb") echo 'Sent NG Setup Request to AMF 0' ;;
+  "exec deploy/n2-gnb -c peer -- perl /verify/peer.pl 127.0.0.1 38412 take-back 90")
+    fault no-gnb && { echo 'connect=none'; exit 1; }
+    echo 'connect=COOKIE-ACK'
+    fault one-setup && { echo 'again=no same=no after=90 others=5 end=none'; exit; }
+    fault other-message && echo 'second after=7 ngap=000f bytes=60' || echo 'second after=7 ngap=0015 bytes=60'
+    if fault not-again; then echo 'again=no same=no after=90 others=8 end=none'
+    elif fault gave-up; then echo 'again=no same=no after=31 others=4 end=ABORT'
+    elif fault other-bytes; then echo 'again=yes same=no after=2 others=1 end=none'
+    else echo 'again=yes same=yes after=2 others=1 end=none'; fi ;;
   "get pods -l app.kubernetes.io/name=gnb -o name") echo pod/gnb-1 ;;
   "exec deploy/gnb -c gnb -- sh -c "*"kill -STOP "*)
     fault no-process && exit
@@ -155,7 +233,7 @@ case "$*" in
     printf 'amf:\n  tai:\n    - plmn_id:\n        mcc: "999"\n        mnc: "70"\n      tac: 1\n'
     fault two-tacs && printf '    - tac: 1\n      tac: 1\n' || true ;;
   "patch configmap nextgcore-configs --type merge -p "*) echo "${*: -1}" >"${STUB}/patch"; echo "${*: -1}" >>"${STUB}/patches" ;;
-  "get pods -l app.kubernetes.io/name in (amf,gnb,n2-peer) -o jsonpath="*)
+  "get pods -l app.kubernetes.io/name in (amf,gnb,n2-peer,n2-gnb) -o jsonpath="*)
     # The AMF's old pod is still ending.
     fault restarted && printf 'amf=0 amf=1 gnb=0 peer=0 ' || printf 'amf=0 amf=0 gnb=0 peer=0 ' ;;
   *) echo "unexpected: kubectl $*" >&2; exit 1 ;;
@@ -172,15 +250,15 @@ run() { # NAME CASE [FAULT]
 fails() { # FAULT CASE TEXT: with FAULT, all cases but CASE pass, and TEXT is what was seen
   local d="fault-$1"
   if run "${d}" all "$1"; then nok "$1: the run passed"; cat "${T}/${d}/log"; return; fi
-  if [[ "$(grep '^FAIL ' "${T}/${d}/log" | cut -d: -f1)" == "FAIL $2" && "$(grep -c '^PASS ' "${T}/${d}/log")" == 4 ]] \
+  if [[ "$(grep '^FAIL ' "${T}/${d}/log" | cut -d: -f1)" == "FAIL $2" && "$(grep -c '^PASS ' "${T}/${d}/log")" == 5 ]] \
     && grep -qF -- "$3" "${T}/${d}/log"; then ok "$1: $2 fails, and no other"; else nok "$1"; cat "${T}/${d}/log"; fi
 }
-run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == 5 ]] && grep -qxF '[scenario] PASS: 5 case(s)' "${T}/good/log" \
+run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == 6 ]] && grep -qxF '[scenario] PASS: 6 case(s)' "${T}/good/log" \
   && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
 sed 's/^/# /' "${T}/good/log"
 [[ "$(grep -c 'tac: 2' "${T}/good/stub/patches")" == 1 ]] && tail -1 "${T}/good/stub/patches" | grep -qF 'tac: 1' \
   && ok "the AMF gets its configuration back" || nok "the AMF's configuration"
-for c in no-setup handshake restart lost-gnb refused-gnb; do
+for c in no-setup handshake restart lost-gnb refused-gnb take-back; do
   run "alone-${c}" "${c}" && [[ "$(grep '^PASS ' "${T}/alone-${c}/log" | cut -d: -f1)" == "PASS ${c}" ]] \
     && ok "${c} alone" || { nok "${c} alone"; cat "${T}/alone-${c}/log"; }
 done
@@ -207,6 +285,12 @@ gnb-stays-out|refused-gnb|refused=1 associations ended=1
 tac2-served|refused-gnb|set up=1
 not-corrected|refused-gnb|TAC 1: not set up
 two-tacs|refused-gnb|has not the one TAC 1
+no-gnb|take-back|connect=none second= again=
+one-setup|take-back|second= again=no
+other-message|take-back|second=000f
+not-again|take-back|again=no same=no end=none
+gave-up|take-back|again=no same=no end=ABORT
+other-bytes|take-back|again=yes same=no
 FAULTS
 run no-metric all no-metric && nok "no metric: the run passed" || {
   [[ "$(grep '^FAIL ' "${T}/no-metric/log" | cut -d: -f1 | xargs)" == "FAIL no-setup FAIL refused-gnb" ]] \
@@ -237,6 +321,19 @@ gnb = get('Deployment', 'gnb')['spec']['template']['spec']
 assert gnb['shareProcessNamespace'] is True and [c['name'] for c in gnb['containers']] == ['gnb']
 for probe in ('livenessProbe', 'readinessProbe'):
     assert gnb['containers'][0][probe]['exec']['command'][2] == "grep -qi ':1385' /proc/net/udp", probe
+# take-back: the stock gNB, and nothing of it leaves the pod.
+d = get('Deployment', 'n2-gnb')
+pod = d['spec']['template']['spec']
+assert d['metadata']['namespace'] == 'nextg-demo' and not pod.get('hostNetwork') and 'securityContext' not in pod
+g, p = pod['containers']
+assert g['image'] == gnb['containers'][0]['image'] and p['image'] == c['image']
+assert not any(k in x for x in (g, p) for k in ('securityContext', 'ports'))
+assert not any(d['kind'] == 'Service' and d['spec'].get('selector', {}).get('app.kubernetes.io/name') == 'n2-gnb' for d in docs)
+conf = yaml.safe_load(get('ConfigMap', 'verify-n2-gnb')['data']['n2-gnb.yaml'])
+base = yaml.safe_load(get('ConfigMap', 'nextgsim-configs')['data']['gnb.yaml'])
+own = {'link_ip', 'ngap_ip', 'gtp_ip'}
+assert {conf[k] for k in own} == {'127.0.0.1'} and conf['amf_configs'] == [{'address': '127.0.0.1', 'port': 38412}]
+assert all(conf[k] == base[k] for k in base if k not in own | {'amf_configs', 'upf_addr'}) and conf['upf_addr'] is None
 # What refused-gnb changes, and what the gNB then has.
 amf = yaml.safe_load(get('ConfigMap', 'nextgcore-configs')['data']['amf.yaml'])['amf']
 assert [t['tac'] for t in amf['tai']] == [1] and 'setup_timeout_ms' not in amf['ngap']
