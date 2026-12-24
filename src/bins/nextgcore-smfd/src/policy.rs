@@ -27,12 +27,10 @@ use std::time::Duration;
 // ---------------------------------------------------------------------------
 pub mod gsm_cause {
     pub const INSUFFICIENT_RESOURCES: u8 = 26;
-    #[allow(dead_code)]
     pub const MISSING_OR_UNKNOWN_DNN: u8 = 27;
     /// #70 Missing or unknown DNN in a slice (TS 24.501 §9.11.4.2): the DNN is not
     /// subscribed on the requested S-NSSAI (#1878).
     pub const MISSING_OR_UNKNOWN_DNN_IN_A_SLICE: u8 = 70;
-    #[allow(dead_code)]
     pub const UNKNOWN_PDU_SESSION_TYPE: u8 = 28;
     pub const USER_AUTHENTICATION_OR_AUTHORIZATION_FAILED: u8 = 29;
     #[allow(dead_code)]
@@ -40,12 +38,15 @@ pub mod gsm_cause {
     /// #36 Regular deactivation (TS 24.501 §9.11.4.2): the network releases the
     /// session in the ordinary course -- here, because the NG-RAN released it (#582).
     pub const REGULAR_DEACTIVATION: u8 = 36;
+    /// #33 Requested service option not subscribed (TS 24.501 §9.11.4.2).
+    pub const REQUESTED_SERVICE_OPTION_NOT_SUBSCRIBED: u8 = 33;
     pub const NETWORK_FAILURE: u8 = 38;
     /// #39 Reactivation requested (TS 24.501 §9.11.4.2): the network releases the
     /// session and asks the UE to establish it again -- here, because the UPF that
     /// anchored it restarted and holds none of its state (#667, TS 23.527 §4.2).
     pub const REACTIVATION_REQUESTED: u8 = 39;
     pub const PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED: u8 = 50;
+    pub const PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED: u8 = 51;
     /// #69 Insufficient resources for specific slice (TS 24.501 §9.11.4.2).
     /// Used when the NSACF declines a PDU-session admission for the S-NSSAI
     /// (slice PDU-session quota exhausted: NSACF 403, or 200 acuFailureList):
