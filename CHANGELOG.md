@@ -78,6 +78,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   reached the LMF. Those names were never in a tagged release (amfd started calling the LMF with
   #74, after 0.1.0). They are no longer read: amfd logs a WARN naming them, and the LMF uses its
   defaults. A GMLC that sent them must use the TS 29.518 names.
+- **mbsmfd checks how many TMGIs a consumer asks for and holds.** A TMGI Allocate whose `tmgiNumber`
+  is not 1 to 255 (TS 29.532 §6.1.6.2.2), 0 included, gets 400 `MANDATORY_IE_INCORRECT`. One
+  consumer may hold at most `--max-tmgis-per-consumer` TMGIs at a time, 1024 by default, counting
+  those its MBS sessions use; a request that would pass that gets 500 `INSUFFICIENT_RESOURCES` and
+  allocates nothing, and a `tmgiList` longer than that gets 400. An MBS session create that fails
+  gives back the TMGI it allocated. Raise the limit for a consumer that needs more.
 
 ### Added
 - **nrfd logs each refused access token request** (#2620). One WARN line names the RFC 6749 error,
