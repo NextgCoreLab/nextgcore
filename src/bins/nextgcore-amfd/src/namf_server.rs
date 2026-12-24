@@ -6257,6 +6257,28 @@ pub fn handle_n1_n2_message_transfer_request(
         return resp;
     }
 
+    // What is left is session management. No other N1 class has a way to the UE here, and
+    // "initiated" would tell its sender that the message is on its way (TS 29.518
+    // §6.1.6.3.6). Paging would not help, so this holds for an idle UE too.
+    if let Some(container) = n1_container {
+        match container.get("n1MessageClass").and_then(Value::as_str) {
+            Some("SM") => {}
+            None => return mandatory_ie_missing("n1MessageContainer.n1MessageClass"),
+            Some(class) => {
+                log::warn!(
+                    "[{ue_context_id}] N1N2MessageTransfer refused: no relay for \
+                     n1MessageClass '{class}'"
+                );
+                return send_error(
+                    403,
+                    "Forbidden",
+                    &format!("N1 messages of class '{class}' are not relayed to the UE"),
+                    Some("UNSPECIFIED"),
+                );
+            }
+        }
+    }
+
     // N1 message: RefToBinaryData into the multipart binary parts
     let n1_message = match n1_container {
         Some(c) => {
@@ -6334,30 +6356,8 @@ pub fn handle_n1_n2_message_transfer_request(
 
     let ran_ue = ue_ran_context(&ue);
 
-    // Pure N1 transfer without an SM context: LPP and UPDP are relayed by the
-    // classful handlers above; any class remaining here has NO downlink
-    // forwarding path yet. Wave-6 E5: name the dropped class in a WARN
-    // instead of silently faking success (the 200 is kept this wave for
-    // backward compatibility — the full fail-closed fix is WS-A scope).
     let Some(psi) = pdu_session_id else {
-        return if ue_ng_connected(&ue) {
-            let class = body
-                .pointer("/n1MessageContainer/n1MessageClass")
-                .and_then(Value::as_str)
-                .unwrap_or("<none>");
-            log::warn!(
-                "[{ue_context_id}] N1N2MessageTransfer with unhandled pure-N1 \
-                 class '{class}' acknowledged (200) but NOT forwarded to the \
-                 UE — no relay for this n1MessageClass"
-            );
-            let rsp = json!({ "cause": "N1_N2_TRANSFER_INITIATED" });
-            match SbiResponse::ok().with_json_body(&rsp) {
-                Ok(resp) => resp,
-                Err(e) => send_error(500, "Internal Server Error", &e.to_string(), None),
-            }
-        } else {
-            ue_not_reachable_error()
-        };
+        return mandatory_ie_missing("pduSessionId");
     };
 
     // Look up the session for this PSI
@@ -11278,6 +11278,10 @@ mod tests {
         assert_eq!(resp.status, 504, "CM-IDLE UPDP must be 504, never 200");
         let err = body_json(&resp);
         assert_eq!(err["error"]["cause"].as_str(), Some("UE_NOT_REACHABLE"));
+        // #1704: the cause is in the N1N2MessageTransferError's ProblemDetails only
+        // (TS 29.518 Table 6.1.3.5.3.1-3, Table 6.1.7.3-1).
+        assert_eq!(err["error"]["status"].as_u64(), Some(504));
+        assert!(err.get("cause").is_none(), "no transfer cause: {err}");
         // #1704: the 504 is the failure; no N1N2MsgTxfrFailureNotification for a
         // transfer that was never accepted (TS 29.518 §5.2.2.3.2).
         assert_eq!(
@@ -11955,50 +11959,6 @@ mod tests {
             failure_notifications_on_this_thread(),
             notified_before,
             "a skipped N1 is no delivery failure"
-        );
-    }
-
-    /// #1704: a pure N1 transfer to a UE with no NG connection is answered 504 with
-    /// the application error UE_NOT_REACHABLE in the N1N2MessageTransferError's
-    /// ProblemDetails (TS 29.518 Table 6.1.3.5.3.1-3, Table 6.1.7.3-1), and no
-    /// N1N2MsgTxfrFailureNotification: §5.2.2.3.2 sends one for an accepted
-    /// transfer the AMF then failed to deliver, and this one was refused.
-    ///
-    /// REVERT-VERIFIED: with the notification sent from the 504 again, the
-    /// counter moves by one.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_504_carries_ue_not_reachable_in_problem_details_only_1704() {
-        let supi = "imsi-001010000060024";
-        let _ue = setup_ue(supi, false, false);
-        let body = json!({
-            "n1n2FailureTxfNotifURI": "http://127.0.0.1:9/smf-n1n2-failure",
-            "n1MessageContainer": {
-                "n1MessageClass": "SM",
-                "n1MessageContent": { "contentId": "5gnas-sm" },
-            },
-        });
-        let req = SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/n1-n2-messages"))
-            .with_json_body(&body)
-            .expect("json")
-            .with_part(SbiPart::with_content(
-                "5gnas-sm",
-                "application/vnd.3gpp.5gnas",
-                bytes::Bytes::from_static(&[0x2e, 0x01, 0x01, 0xc1]),
-            ));
-        let notified_before = failure_notifications_on_this_thread();
-        let resp = namf_request_handler(req).await;
-        assert_eq!(resp.status, 504, "{:?}", resp.http.content);
-        let err = body_json(&resp);
-        assert_eq!(err["error"]["status"].as_u64(), Some(504));
-        assert_eq!(err["error"]["cause"].as_str(), Some("UE_NOT_REACHABLE"));
-        assert!(
-            err.get("cause").is_none(),
-            "not an N1N2MessageTransferRspData cause: {err}"
-        );
-        assert_eq!(
-            failure_notifications_on_this_thread(),
-            notified_before,
-            "no failure notification for a refused transfer"
         );
     }
 

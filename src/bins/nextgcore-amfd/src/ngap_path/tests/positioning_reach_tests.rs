@@ -300,29 +300,49 @@ async fn a_connected_ues_location_and_domain_selection_info_say_it_is_attached()
     server.forget_ue(ue);
 }
 
-/// #1087: a pure-N1 transfer of a class the AMF has no relay for is acknowledged
-/// for a CM-CONNECTED UE (logged as not forwarded), not refused 504.
+/// #2830: an N1 message of a class the AMF has no relay for is refused, for a connected
+/// UE and with or without a PDU session ID, and never reported as initiated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unhandled_n1_class_for_a_connected_ue_is_not_refused_unreachable() {
+async fn an_n1_class_without_a_relay_is_refused_2830() {
     let mut server = capturing_ngap_server().await;
     let (ue, ran, supi) = (7_108_708u64, 94, "imsi-001010010870008");
     live_ue(&mut server, ue, ran, supi);
-    let req =
+    let transfer = |body: serde_json::Value| {
         nextgcore_sbi::SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/n1-n2-messages"))
-            .with_json_body(&serde_json::json!({
-                "n1MessageContainer": {
-                    "n1MessageClass": "SMS",
-                    "n1MessageContent": { "contentId": "sms" }
-                }
-            }))
+            .with_json_body(&body)
             .expect("json")
             .with_part(SbiPart::with_content(
-                "sms",
-                "application/vnd.3gpp.sms",
+                "n1",
+                "application/vnd.3gpp.5gnas",
                 bytes::Bytes::from_static(&[0x01]),
-            ));
-    let resp = crate::namf_server::test_namf_request_handler(req).await;
-    assert_eq!(resp.status, 200, "{}", json_of(&resp));
+            ))
+    };
+    for class in ["SMS", "LCS", "5GMM", "UPP-CM"] {
+        for psi in [None, Some(5)] {
+            let mut body = serde_json::json!({
+                "n1MessageContainer": {
+                    "n1MessageClass": class,
+                    "n1MessageContent": { "contentId": "n1" }
+                }
+            });
+            if let Some(psi) = psi {
+                body["pduSessionId"] = serde_json::json!(psi);
+            }
+            let resp = crate::namf_server::test_namf_request_handler(transfer(body)).await;
+            assert_eq!(resp.status, 403, "{class}, {psi:?}: {}", json_of(&resp));
+            assert_eq!(cause_of(&resp), "UNSPECIFIED");
+        }
+    }
+    // A session management message needs its PDU session.
+    let body = serde_json::json!({
+        "n1MessageContainer": {
+            "n1MessageClass": "SM",
+            "n1MessageContent": { "contentId": "n1" }
+        }
+    });
+    let resp = crate::namf_server::test_namf_request_handler(transfer(body)).await;
+    assert_eq!(resp.status, 400, "{}", json_of(&resp));
+    assert_eq!(cause_of(&resp), "MANDATORY_IE_MISSING");
     server.forget_ue(ue);
 }
 
