@@ -90,7 +90,7 @@ struct Run {
     dir: PathBuf,
     port: u16,
     pcf: Pcf,
-    _senf: Stub,
+    senf: Stub,
     p: String,
     e: String,
     reports: u64,
@@ -135,7 +135,7 @@ impl Run {
             dir,
             port,
             pcf,
-            _senf: senf,
+            senf,
             reports: 0,
             stop,
             task,
@@ -397,6 +397,24 @@ async fn a_termination_is_answered_and_the_app_session_deleted_798() {
     r.pcf_saw(&[CREATE.into(), delete_of(1)]).await;
     assert_eq!(r.reasons(), ["terminated"]);
     assert_eq!(r.stop().await, EXIT_OK);
+}
+
+/// The pod's grace period is short: a slow SENF must not use it up first.
+#[tokio::test]
+async fn a_signal_lifts_before_senf_has_answered_798() {
+    let mut r = Run::start("gf-slow-senf", PcfScript::default()).await;
+    r.enter().await;
+    until("the id", || {
+        !actions(&r.dir, "app-session-created").is_empty()
+    })
+    .await;
+    r.senf.script.lock().unwrap().delete_delay = Duration::from_secs(2);
+    let asked = Instant::now();
+    r.stop.send(true).unwrap();
+    r.pcf_saw(&[CREATE.into(), delete_of(1)]).await;
+    assert!(asked.elapsed() < Duration::from_millis(1500));
+    assert!(!r.task.is_finished(), "SENF has not answered yet");
+    assert_eq!((&mut r.task).await.unwrap(), EXIT_OK);
 }
 
 #[tokio::test]

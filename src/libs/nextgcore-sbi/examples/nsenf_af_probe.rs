@@ -2072,6 +2072,8 @@ mod tests {
         refuse_again: Option<(u16, &'static str)>,
         /// Answers for successive DELETEs of ids not lost; 204 once empty.
         delete: VecDeque<(u16, &'static str)>,
+        /// How long each DELETE waits for its answer.
+        pub(crate) delete_delay: Duration,
         /// The Subscribes created so far: S-P, S-E.
         created: (u32, u32),
         /// Notify `(port, path, body)`, 200 ms before answering the next Subscribe.
@@ -2099,7 +2101,7 @@ mod tests {
 
     pub(crate) struct Stub {
         seen: Arc<Mutex<Vec<Seen>>>,
-        script: Arc<Mutex<Script>>,
+        pub(crate) script: Arc<Mutex<Script>>,
         pub(crate) port: u16,
         _server: SbiServer,
     }
@@ -2155,6 +2157,10 @@ mod tests {
                             script.lock().unwrap().notify_answers.push(status);
                             tokio::time::sleep(Duration::from_millis(200)).await;
                         }
+                    }
+                    if req.header.method == "DELETE" {
+                        let delay = script.lock().unwrap().delete_delay;
+                        tokio::time::sleep(delay).await;
                     }
                     let problem = senfd_problem;
                     let mut script = script.lock().unwrap();
