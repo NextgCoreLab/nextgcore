@@ -4068,7 +4068,7 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
             Ok(r) => r,
             Err(e) => return av_error_response(algorithm, e),
         };
-        if mac_s != auts_bytes[6..nextgcore_crypt::milenage::NEXTGCORE_AUTS_LEN] {
+        if !nextgcore_crypt::ct::ct_eq(&mac_s, &auts_bytes[6..]) {
             log::error!("Generate Auth Data: AUTS MAC-S verification failed");
             return send_problem(
                 403,
@@ -5358,21 +5358,24 @@ mod tests {
                     .and_then(|v| v.as_str())
                     .unwrap(),
             );
-            let mut bad_auts = auts.clone();
-            bad_auts[13] ^= 0xFF;
-            let bad_resync = serde_json::json!({
-                "servingNetworkName": TEST_SNN,
-                "ausfInstanceId": "test-ausf",
-                "resynchronizationInfo": {
-                    "rand": crate::nudm_handler::bytes_to_hex(&rand2),
-                    "auts": crate::nudm_handler::bytes_to_hex(&bad_auts)
-                }
-            });
-            let resp = client
-                .post_json(&gen_path(null_suci), &bad_resync)
-                .await
-                .expect("send");
-            assert_eq!(resp.status, 403, "broken AUTS MAC-S must be rejected");
+            // The first and the last byte of MAC-S (#2654).
+            for at in [6, 13] {
+                let mut bad_auts = auts.clone();
+                bad_auts[at] ^= 0xFF;
+                let bad_resync = serde_json::json!({
+                    "servingNetworkName": TEST_SNN,
+                    "ausfInstanceId": "test-ausf",
+                    "resynchronizationInfo": {
+                        "rand": crate::nudm_handler::bytes_to_hex(&rand2),
+                        "auts": crate::nudm_handler::bytes_to_hex(&bad_auts)
+                    }
+                });
+                let resp = client
+                    .post_json(&gen_path(null_suci), &bad_resync)
+                    .await
+                    .expect("send");
+                assert_eq!(resp.status, 403, "broken AUTS MAC-S must be rejected");
+            }
 
             // ---- Profile A concealed SUCI ----
             // Conceal MSIN 0000000001 with the provisioned key (TBCD nibbles)
