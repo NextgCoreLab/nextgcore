@@ -63,17 +63,17 @@ struct ChildSepp {
 }
 
 impl ChildSepp {
-    async fn spawn(sender: &str, prins: bool) -> Self {
-        Self::spawn_inner(sender, prins, None).await
+    async fn spawn(sender: &str, prins: bool, plmn: &str) -> Self {
+        Self::spawn_inner(sender, prins, plmn, None).await
     }
 
     /// Spawn a peer SEPP that itself initiates the N32-c handshake
     /// towards `peer` ("fqdn=apiroot") at startup.
-    async fn spawn_with_peer(sender: &str, prins: bool, peer: &str) -> Self {
-        Self::spawn_inner(sender, prins, Some(peer)).await
+    async fn spawn_with_peer(sender: &str, prins: bool, plmn: &str, peer: &str) -> Self {
+        Self::spawn_inner(sender, prins, plmn, Some(peer)).await
     }
 
-    async fn spawn_inner(sender: &str, prins: bool, peer: Option<&str>) -> Self {
+    async fn spawn_inner(sender: &str, prins: bool, plmn: &str, peer: Option<&str>) -> Self {
         let nf = NfSpawn::new(env!("CARGO_BIN_EXE_nextgcore-seppd"), sender)
             .ready_when_accepting(std::net::Ipv4Addr::LOCALHOST.into())
             .within(STARTUP_TIMEOUT)
@@ -95,7 +95,7 @@ impl ChildSepp {
                     "--sender",
                     sender,
                     "--serving-plmn",
-                    "999:70",
+                    plmn,
                 ]);
                 if prins {
                     cmd.arg("--prins");
@@ -195,7 +195,7 @@ async fn two_sepp_n32_handshake_and_forwarding() {
         // ------------------------------------------------------------------
         // Phase 1: PRINS handshake against B1 (capability + exchange-params)
         // ------------------------------------------------------------------
-        let b1 = ChildSepp::spawn("sepp-b1.example.com", true).await;
+        let b1 = ChildSepp::spawn("sepp-b1.example.com", true, "999:70").await;
 
         let outcome =
             initiate_n32c_handshake("sepp-b1.example.com", &b1.api_root(), Some(&a_root), None)
@@ -314,7 +314,7 @@ async fn two_sepp_n32_handshake_and_forwarding() {
         // Phase 4: TLS preferred when both sides support it + TLS forward
         // ------------------------------------------------------------------
         configure_local_sepp(true, true); // we offer TLS + PRINS
-        let b2 = ChildSepp::spawn("sepp-b2.example.com", false).await; // TLS only
+        let b2 = ChildSepp::spawn("sepp-b2.example.com", false, "999:71").await; // TLS only
 
         let outcome2 =
             initiate_n32c_handshake("sepp-b2.example.com", &b2.api_root(), Some(&a_root), None)
@@ -387,6 +387,7 @@ async fn two_sepp_n32_handshake_and_forwarding() {
         let b3 = ChildSepp::spawn_with_peer(
             "sepp-b3.example.com",
             true,
+            "999:72",
             &format!("sepp-a.example.com={a_root}"),
         )
         .await;

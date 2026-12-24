@@ -23,7 +23,7 @@ use nextgcore_sbi::message::{SbiRequest as HttpRequest, SbiResponse as HttpRespo
 use nextgcore_sbi::security::{SbiProfile, TlsPaths};
 use nextgcore_sbi::server::{send_error, SbiServer, SbiServerConfig};
 
-use crate::context::{sepp_self, PlmnId, SecurityCapability, SeppNode};
+use crate::context::{normalized_sepp_fqdn, sepp_self, PlmnId, SecurityCapability, SeppNode};
 use crate::n32c_build::{
     build_security_capability_request, build_security_capability_response, PlmnIdJson,
     SecurityCapabilityRequestJson, SecurityCapabilityResponseJson,
@@ -31,6 +31,7 @@ use crate::n32c_build::{
 use crate::n32c_handler::{
     self, SecNegotiateReqData, SecNegotiateRspData, SecParamExchReqData, SecParamExchRspData,
 };
+use crate::peer_policy::{plmn_from_digits, plmn_text, PeerPolicy, PeerRefusal};
 use crate::prins::{self, N32fErrorInfo, N32fErrorType, N32fReformattedMessage};
 
 /// Bounded timeouts for all N32 client calls
@@ -165,7 +166,7 @@ async fn n32_request_handler(request: HttpRequest) -> HttpResponse {
         // previously absent -- a peer's terminate request fell through to the 404
         // below, so terminated contexts and their keys persisted indefinitely.
         ("POST", "/n32c-handshake/v1/n32f-terminate") => handle_n32f_terminate(&body, &request),
-        ("POST", "/n32f-forward/v1/n32f-process") => handle_n32f_process(&body).await,
+        ("POST", "/n32f-forward/v1/n32f-process") => handle_n32f_process(&body, &request).await,
         _ => send_error(
             404,
             "Not Found",
@@ -179,16 +180,14 @@ async fn n32_request_handler(request: HttpRequest) -> HttpResponse {
 // JSON <-> internal conversions
 // ============================================================================
 
-fn plmn_from_json(j: &PlmnIdJson) -> PlmnId {
-    PlmnId::new(
-        j.mcc.parse().unwrap_or(0),
-        j.mnc.parse().unwrap_or(0),
-        j.mnc.len() as u8,
-    )
+fn plmns_from_json(list: &[PlmnIdJson]) -> Result<Vec<PlmnId>, String> {
+    list.iter()
+        .map(|j| plmn_from_digits("plmnIdList", &j.mcc, &j.mnc))
+        .collect()
 }
 
-fn req_data_from_json(j: &SecurityCapabilityRequestJson) -> SecNegotiateReqData {
-    SecNegotiateReqData {
+fn req_data_from_json(j: &SecurityCapabilityRequestJson) -> Result<SecNegotiateReqData, String> {
+    Ok(SecNegotiateReqData {
         sender: j.sender.clone(),
         supported_sec_capability_list: j
             .supported_sec_capability_list
@@ -196,20 +195,24 @@ fn req_data_from_json(j: &SecurityCapabilityRequestJson) -> SecNegotiateReqData 
             .map(|s| SecurityCapability::from_string(s))
             .collect(),
         target_apiroot_supported: j.target_apiroot_supported,
-        plmn_id_list: j.plmn_id_list.iter().map(plmn_from_json).collect(),
-        target_plmn_id: j.target_plmn_id.as_ref().map(plmn_from_json),
+        plmn_id_list: plmns_from_json(&j.plmn_id_list)?,
+        target_plmn_id: j
+            .target_plmn_id
+            .as_ref()
+            .map(|p| plmn_from_digits("targetPlmnId", &p.mcc, &p.mnc))
+            .transpose()?,
         supported_features: j.supported_features.clone(),
-    }
+    })
 }
 
-fn rsp_data_from_json(j: &SecurityCapabilityResponseJson) -> SecNegotiateRspData {
-    SecNegotiateRspData {
+fn rsp_data_from_json(j: &SecurityCapabilityResponseJson) -> Result<SecNegotiateRspData, String> {
+    Ok(SecNegotiateRspData {
         sender: j.sender.clone(),
         selected_sec_capability: SecurityCapability::from_string(&j.selected_sec_capability),
         target_apiroot_supported: j.target_apiroot_supported,
-        plmn_id_list: j.plmn_id_list.iter().map(plmn_from_json).collect(),
+        plmn_id_list: plmns_from_json(&j.plmn_id_list)?,
         supported_features: j.supported_features.clone(),
-    }
+    })
 }
 
 // ============================================================================
@@ -232,6 +235,57 @@ fn update_node(node: &SeppNode) {
     if let Ok(context) = ctx.read() {
         context.node_update(node);
     };
+}
+
+/// The configured peer SEPPs and their PLMN IDs.
+fn peer_policy() -> PeerPolicy {
+    sepp_self()
+        .read()
+        .map(|c| c.peer_policy.clone())
+        .unwrap_or_default()
+}
+
+/// The PLMN IDs to bind to peer SEPP `fqdn`, whose N32-c message claims
+/// `claimed` (TS 33.501 §5.9.3.2; see [`PeerPolicy::authorize`]).
+fn authorize_peer_plmns(fqdn: &str, claimed: &[PlmnId]) -> Result<Vec<PlmnId>, PeerRefusal> {
+    let policy = peer_policy();
+    let plmns = policy.authorize(fqdn, claimed, SbiProfile::resolve().is_production())?;
+    if !policy.is_configured(fqdn) {
+        log::warn!(
+            "peer SEPP [{fqdn}] has no --peer-plmn: its own PLMN list {:?} is taken unchecked \
+             (dev SBI profile)",
+            plmns.iter().map(plmn_text).collect::<Vec<_>>()
+        );
+    }
+    Ok(plmns)
+}
+
+/// Store `node` with the PLMN IDs its N32-c handshake bound to it, unless
+/// another peer SEPP already holds one of them.
+fn store_negotiated_node(node: &SeppNode) -> Result<(), PeerRefusal> {
+    let ctx = sepp_self();
+    let Ok(context) = ctx.read() else {
+        return Ok(());
+    };
+    context
+        .node_update_plmns(node)
+        .map(|_| ())
+        .map_err(PeerRefusal::PlmnNotAllowed)
+}
+
+/// The answer to an N32-c request of a peer SEPP that is not configured, or that
+/// claims a PLMN ID it may not represent. It does not say who holds the PLMN ID.
+fn refuse_peer_plmns(cid: &str, peer: &str, refusal: &PeerRefusal) -> HttpResponse {
+    log::warn!(
+        "cid={cid} peer=[{peer}] exchange-capability refused, nothing stored: {refusal}; the \
+         PLMN IDs of a peer SEPP are configured with --peer-plmn"
+    );
+    send_error(
+        403,
+        "Forbidden",
+        &refusal.to_string(),
+        Some("NEGOTIATION_NOT_ALLOWED"),
+    )
 }
 
 /// #2076: refuse an N32-c request whose claimed peer, the FQDN of the SEPP it
@@ -295,12 +349,6 @@ fn peer_binding(request: &HttpRequest, claimed: &str) -> PeerBinding {
     peer_binding_of(request, &normalized_sepp_fqdn(claimed))
 }
 
-/// A SEPP FQDN as a certificate's DNS SAN is compared: trimmed, without a
-/// trailing dot, lowercase.
-fn normalized_sepp_fqdn(fqdn: &str) -> String {
-    fqdn.trim().trim_end_matches('.').to_ascii_lowercase()
-}
-
 /// [`peer_binding`] for a `claimed` already [`normalized_sepp_fqdn`] (#2137:
 /// normalised once, by whichever caller holds it).
 fn peer_binding_of(request: &HttpRequest, claimed: &str) -> PeerBinding {
@@ -331,11 +379,23 @@ fn handle_exchange_capability(body: &str, cid: &str, request: &HttpRequest) -> H
             );
         }
     };
-    let req_data = req_data_from_json(&json);
+    let mut req_data = match req_data_from_json(&json) {
+        Ok(data) => data,
+        Err(e) => {
+            log::warn!("cid={cid} reason=MALFORMED_PLMN_ID: {e}");
+            return send_error(400, "Bad Request", &e, Some("OPTIONAL_IE_INCORRECT"));
+        }
+    };
     // #2076: the sender is the SEPP that called, before a node is found or made.
     if let Some(refused) = refuse_unbound_peer(request, &req_data.sender, "exchange-capability") {
         return refused;
     }
+    // TS 33.501 §5.9.3.2: and one that may represent the PLMN IDs it lists.
+    // Before a node is made, so a refused SEPP takes no place in the peer pool.
+    req_data.plmn_id_list = match authorize_peer_plmns(&req_data.sender, &req_data.plmn_id_list) {
+        Ok(plmns) => plmns,
+        Err(refusal) => return refuse_peer_plmns(cid, &req_data.sender, &refusal),
+    };
 
     let mut node = match find_or_add_node(&req_data.sender) {
         Some(n) => n,
@@ -356,7 +416,9 @@ fn handle_exchange_capability(body: &str, cid: &str, request: &HttpRequest) -> H
                 SecurityCapability::Tls => crate::handshake_sm::HandshakeState::Established,
                 _ => crate::handshake_sm::HandshakeState::WillEstablish,
             };
-            update_node(&node);
+            if let Err(refusal) = store_negotiated_node(&node) {
+                return refuse_peer_plmns(cid, &node.receiver, &refusal);
+            }
             // Peer-initiated TLS handshake completes here; register its
             // forwarding client if we learned its apiRoot.
             if node.negotiated_security_scheme == SecurityCapability::Tls
@@ -494,16 +556,20 @@ fn handle_exchange_params(
         return refused;
     }
 
-    let mut node = match find_or_add_node(&peer) {
-        Some(n) => n,
-        None => {
-            return send_error(
-                500,
-                "Internal Server Error",
-                "Cannot allocate SEPP node",
-                Some("SYSTEM_FAILURE"),
-            )
-        }
+    // Only a peer whose exchange-capability was accepted has a node, with the
+    // PLMN IDs it may represent; no node is made here.
+    let known = sepp_self()
+        .read()
+        .ok()
+        .and_then(|c| c.node_find_by_receiver(&peer));
+    let Some(mut node) = known else {
+        log::warn!("cid={cid} peer=[{peer}] exchange-params before exchange-capability refused");
+        return send_error(
+            400,
+            "Bad Request",
+            "exchange-params requires negotiated PRINS",
+            Some("NEGOTIATION_NOT_ALLOWED"),
+        );
     };
 
     // #2096 (R30 on #2092): only once the peer is bound and its node exists, so a
@@ -594,7 +660,7 @@ pub struct ReconstructedRequestJson {
     pub message_id: Option<String>,
 }
 
-async fn handle_n32f_process(body: &str) -> HttpResponse {
+async fn handle_n32f_process(body: &str, request: &HttpRequest) -> HttpResponse {
     let json: serde_json::Value = match serde_json::from_str(body) {
         Ok(j) => j,
         Err(e) => {
@@ -625,16 +691,18 @@ async fn handle_n32f_process(body: &str) -> HttpResponse {
         // TLS-mode pass-through envelope
         match crate::n32c_build::parse_n32f_message(body.as_bytes()) {
             Ok(msg) => {
-                // Identify the sending peer from the carried sender-SEPP
-                // header and enforce: TLS negotiated + handshake established.
+                // The sender is the SEPP of the verified certificate, with an
+                // established TLS context; the name it states only chooses
+                // between the names of that certificate.
                 let sender_sepp = msg
                     .header
                     .iter()
                     .find(|h| h.name.eq_ignore_ascii_case("3gpp-sbi-sender-sepp"))
                     .map(|h| h.value.clone());
-                if let Some(resp) = enforce_tls_mode_peer(sender_sepp.as_deref()) {
-                    return resp;
-                }
+                let peer = match n32f_tls_peer(request, sender_sepp.as_deref()) {
+                    Ok(node) => node,
+                    Err(refused) => return *refused,
+                };
                 // Issue #99: FORWARD to the target NF. This used to build a
                 // `ReconstructedRequestJson` and return it as a 200 body -- the
                 // reconstructed request was reflected to the SENDING SEPP instead
@@ -658,7 +726,8 @@ async fn handle_n32f_process(body: &str) -> HttpResponse {
                     message_id: String::new(),
                 };
                 log::info!(
-                    "N32-f TLS-mode message accepted, forwarding to target NF: {} {}",
+                    "N32-f TLS-mode message from [{}] accepted, forwarding to target NF: {} {}",
+                    peer.receiver,
                     rec.method,
                     rec.url
                 );
@@ -798,61 +867,84 @@ fn handle_n32f_terminate(body: &str, request: &HttpRequest) -> HttpResponse {
         .unwrap_or_else(|_| HttpResponse::internal_error())
 }
 
-/// Enforce that a TLS-mode N32-f message comes from a known peer SEPP whose
-/// N32-c handshake is Established and whose negotiated scheme is TLS. With a
-/// real N32 listener mTLS verifies the transport; this additionally binds
-/// the message to a completed N32-c negotiation (TS 29.573 sec 5.3).
-/// Returns `Some(error_response)` to reject, `None` to accept.
-fn enforce_tls_mode_peer(sender_sepp: Option<&str>) -> Option<HttpResponse> {
-    let Some(sender) = sender_sepp else {
-        log::error!("[DROP] TLS-mode N32-f message without 3gpp-sbi-sender-sepp header");
-        return Some(send_error(
-            400,
-            "Bad Request",
-            "Missing sender SEPP identity",
-            Some("MANDATORY_IE_INCORRECT"),
-        ));
-    };
-    let node = {
-        let ctx = sepp_self();
-        ctx.read()
-            .ok()
-            .and_then(|c| c.node_find_by_receiver(sender))
-    };
-    let Some(node) = node else {
-        log::error!("[DROP] TLS-mode N32-f message from unknown peer SEPP [{sender}]");
-        return Some(send_error(
-            403,
-            "Forbidden",
-            "Unknown sender SEPP (no N32-c handshake)",
-            Some("NEGOTIATION_NOT_ALLOWED"),
-        ));
-    };
-    if node.handshake_state != crate::handshake_sm::HandshakeState::Established {
-        log::error!(
-            "[DROP] TLS-mode N32-f message from peer [{sender}] with unestablished handshake ({:?})",
-            node.handshake_state
+/// The peer SEPP that sent a request over N32-f in TLS mode, or the refusal.
+///
+/// TS 33.501 §13.1.2 and TS 29.573 §5.3.3.2.1: the N32-f connection belongs to
+/// the N32-c context whose peer FQDN the verified client certificate names. That
+/// context must be established with TLS. `named` is the sender the message states
+/// about itself, if any. It is no proof of anything: it only chooses between
+/// several SEPPs that one certificate names (the NOTE of §5.3.3.2.1), and one
+/// that the certificate does not name is refused.
+///
+/// With no verified client certificate the request is refused under the
+/// `production` SBI profile; under `dev` (lab) `named` is taken, as #2076 does
+/// for N32-c.
+///
+/// Reads nothing of the message but `named`, so every receive path can call it.
+/// Every refusal is 403 `CONTEXT_NOT_FOUND` (Table 5.3.3.4-1) with one text; the
+/// log has the reason.
+fn n32f_tls_peer(
+    request: &HttpRequest,
+    named: Option<&str>,
+) -> Result<SeppNode, Box<HttpResponse>> {
+    find_n32f_tls_peer(request, named).map_err(|reason| {
+        log::warn!(
+            "[DROP] N32-f message in TLS mode: {reason} (stated sender {named:?}, certificate \
+             names {:?})",
+            request.peer_cert_dns_sans
         );
-        return Some(send_error(
+        Box::new(send_error(
             403,
             "Forbidden",
-            "N32-c handshake not established for this peer",
-            Some("NEGOTIATION_NOT_ALLOWED"),
-        ));
+            "No established N32-c context with TLS for the sending SEPP",
+            Some("CONTEXT_NOT_FOUND"),
+        ))
+    })
+}
+
+/// [`n32f_tls_peer`]'s decision; the error is the reason for the log.
+fn find_n32f_tls_peer(
+    request: &HttpRequest,
+    named: Option<&str>,
+) -> Result<SeppNode, &'static str> {
+    let named = named
+        .map(normalized_sepp_fqdn)
+        .filter(|name| !name.is_empty());
+    if let Some(name) = &named {
+        match peer_binding_of(request, name) {
+            PeerBinding::Bound => {}
+            PeerBinding::NoCertificate => return Err("no verified peer SEPP certificate"),
+            PeerBinding::OtherPeer => {
+                return Err("the peer certificate does not name the stated sender")
+            }
+        }
+    } else if !request.peer_cert_present {
+        return Err("neither a verified peer SEPP certificate nor a stated sender");
     }
-    if node.negotiated_security_scheme != SecurityCapability::Tls {
-        log::error!(
-            "[DROP] TLS-shaped N32-f message from peer [{sender}] but negotiated scheme is {:?}",
-            node.negotiated_security_scheme
-        );
-        return Some(send_error(
-            403,
-            "Forbidden",
-            "Negotiated N32-f scheme is not TLS",
-            Some("NEGOTIATION_NOT_ALLOWED"),
-        ));
+    let is_sender = |node: &SeppNode| {
+        let receiver = normalized_sepp_fqdn(&node.receiver);
+        match &named {
+            Some(name) => receiver == *name,
+            None => request.peer_cert_dns_sans.contains(&receiver),
+        }
+    };
+    let mut contexts = sepp_self()
+        .read()
+        .map(|c| c.node_list())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(is_sender)
+        .filter(|node| {
+            node.handshake_state == crate::handshake_sm::HandshakeState::Established
+                && node.negotiated_security_scheme == SecurityCapability::Tls
+        });
+    match (contexts.next(), contexts.next()) {
+        (Some(node), None) => Ok(node),
+        (None, _) => Err("no established N32-c context with TLS for this SEPP"),
+        (Some(_), Some(_)) => {
+            Err("the certificate names several SEPPs with a context, and no sender is stated")
+        }
     }
-    None
 }
 
 /// Extract the n32fContextId from the (not yet authenticated) JWE AAD so
@@ -949,8 +1041,9 @@ async fn handle_prins_message(msg: &N32fReformattedMessage) -> HttpResponse {
             );
             if let Some(api_root) = node.peer_api_root.clone() {
                 let report = info.clone();
+                let peer = node.receiver.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = send_n32f_error(&api_root, &report).await {
+                    if let Err(err) = send_n32f_error(&peer, &api_root, &report).await {
                         log::warn!("n32f-error report to {api_root} failed: {err}");
                     }
                 });
@@ -1128,7 +1221,7 @@ impl N32fForwardPolicy {
         if !self.profile.is_production() {
             // Dev: the target's own scheme and no TLS material, as before. Not
             // the peer-SEPP material `n32_client` falls back to: that is N32's.
-            return n32_client_with(api_root, None);
+            return n32_client_with(api_root, None, None);
         }
         let (https, host, port) = parse_api_root(api_root)?;
         self.check_target(https, &host, port)
@@ -1455,9 +1548,12 @@ pub fn set_n32_client_tls(tls: Option<N32TlsConfig>) {
     *N32_CLIENT_TLS.write().unwrap_or_else(|e| e.into_inner()) = tls;
 }
 
-/// A client for the PEER SEPP at `api_root`, with `tls` or, when the caller has
-/// none, the installed [`set_n32_client_tls`] material.
+/// A client for the PEER SEPP `peer_fqdn` at `api_root`, with `tls` or, when the
+/// caller has none, the installed [`set_n32_client_tls`] material. Over `https`
+/// the server certificate must name `peer_fqdn`, not only the host of
+/// `api_root`: a SEPP is the FQDN its certificate names (TS 33.310 §6.1.4a).
 fn n32_client(
+    peer_fqdn: &str,
     api_root: &str,
     tls: Option<&N32TlsConfig>,
 ) -> Result<nextgcore_sbi::client::SbiClient, String> {
@@ -1472,13 +1568,15 @@ fn n32_client(
             installed.as_ref()
         }
     };
-    n32_client_with(api_root, tls)
+    n32_client_with(api_root, tls, Some(peer_fqdn))
 }
 
-/// A client for `api_root` presenting exactly `tls` (none when `None`).
+/// A client for `api_root` presenting exactly `tls` (none when `None`). The
+/// server certificate is verified as `server_name`, else as the host.
 fn n32_client_with(
     api_root: &str,
     tls: Option<&N32TlsConfig>,
+    server_name: Option<&str>,
 ) -> Result<nextgcore_sbi::client::SbiClient, String> {
     let (https, host, port) = parse_api_root(api_root)?;
     let mut config = nextgcore_sbi::client::SbiClientConfig::new(&host, port)
@@ -1486,6 +1584,9 @@ fn n32_client_with(
         .with_request_timeout(N32_REQUEST_TIMEOUT);
     if https {
         config = config.with_https();
+        if let Some(name) = server_name {
+            config = config.with_tls_server_name(normalized_sepp_fqdn(name));
+        }
         if let Some(tls_cfg) = tls {
             // mTLS: present our client certificate to the peer SEPP
             config.client_cert = tls_cfg.client_cert.clone();
@@ -1566,7 +1667,7 @@ pub async fn initiate_n32c_handshake(
     let req_json = serde_json::to_string(&SecurityCapabilityRequestJson::from(&req_data))
         .map_err(|e| e.to_string())?;
 
-    let client = n32_client(peer_api_root, tls)?;
+    let client = n32_client(peer_fqdn, peer_api_root, tls)?;
     let (status, body) =
         post_json(&client, "/n32c-handshake/v1/exchange-capability", req_json).await?;
     if status != 200 {
@@ -1578,13 +1679,21 @@ pub async fn initiate_n32c_handshake(
 
     let rsp_json: SecurityCapabilityResponseJson =
         serde_json::from_str(&body).map_err(|e| format!("bad SecNegotiateRspData: {e}"))?;
-    let rsp_data = rsp_data_from_json(&rsp_json);
+    let mut rsp_data =
+        rsp_data_from_json(&rsp_json).map_err(|e| format!("bad SecNegotiateRspData: {e}"))?;
+    // TS 33.501 §5.9.3.2: the answering SEPP may represent the PLMN IDs it
+    // lists, or the handshake fails and nothing of the answer is stored.
+    let refused = |refusal: PeerRefusal| {
+        format!("exchange-capability answer refused: {refusal} (configured with --peer-plmn)")
+    };
+    rsp_data.plmn_id_list =
+        authorize_peer_plmns(peer_fqdn, &rsp_data.plmn_id_list).map_err(refused)?;
     n32c_handler::handle_security_capability_response(&mut node, &rsp_data)?;
 
     match node.negotiated_security_scheme {
         SecurityCapability::Tls => {
             node.handshake_state = crate::handshake_sm::HandshakeState::Established;
-            update_node(&node);
+            store_negotiated_node(&node).map_err(refused)?;
             register_n32f_client_for_node(&node, tls.is_some());
             log::info!("[{peer_fqdn}] N32-c handshake complete: TLS");
             Ok(HandshakeOutcome {
@@ -1625,7 +1734,7 @@ pub async fn initiate_n32c_handshake(
             let (status, body) =
                 post_json(&client, "/n32c-handshake/v1/exchange-params", params_body).await?;
             if status != 200 {
-                update_node(&node);
+                store_negotiated_node(&node).map_err(refused)?;
                 return Err(format!(
                     "exchange-params rejected by peer: HTTP {status} ({body})"
                 ));
@@ -1635,7 +1744,7 @@ pub async fn initiate_n32c_handshake(
             n32c_handler::handle_exchange_params_response(&mut node, &params_req, &params_rsp)?;
 
             node.handshake_state = crate::handshake_sm::HandshakeState::Established;
-            update_node(&node);
+            store_negotiated_node(&node).map_err(refused)?;
             register_n32f_client_for_node(&node, tls.is_some());
             log::info!("[{peer_fqdn}] N32-c handshake complete: PRINS (keys established)");
             Ok(HandshakeOutcome {
@@ -1644,7 +1753,7 @@ pub async fn initiate_n32c_handshake(
             })
         }
         other => {
-            update_node(&node);
+            store_negotiated_node(&node).map_err(refused)?;
             Err(format!("Handshake ended without security: {other:?}"))
         }
     }
@@ -1702,7 +1811,7 @@ pub async fn forward_via_n32f(
         other => return Err(format!("No N32-f security established ({other:?})")),
     };
 
-    let client = n32_client(&api_root, tls)?;
+    let client = n32_client(&node.receiver, &api_root, tls)?;
     let (status, resp_body) =
         post_json(&client, "/n32f-forward/v1/n32f-process", n32f_body).await?;
 
@@ -1979,9 +2088,13 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
 }
 
 /// POST an N32fErrorInfo report to the peer SEPP (TS 29.573 sec 6.1.5.4)
-pub async fn send_n32f_error(peer_api_root: &str, info: &N32fErrorInfo) -> Result<(), String> {
+pub async fn send_n32f_error(
+    peer_fqdn: &str,
+    peer_api_root: &str,
+    info: &N32fErrorInfo,
+) -> Result<(), String> {
     let body = serde_json::to_string(info).map_err(|e| e.to_string())?;
-    let client = n32_client(peer_api_root, None)?;
+    let client = n32_client(peer_fqdn, peer_api_root, None)?;
     let (status, _) = post_json(&client, "/n32c-handshake/v1/n32f-error", body).await?;
     if status == 204 || status == 200 {
         Ok(())
@@ -2287,39 +2400,71 @@ mod tests {
                 "tag": crate::jose::b64url_encode(&[0u8; 16])
             }
         });
-        let resp = handle_n32f_process(&serde_json::to_string(&msg).unwrap()).await;
+        let resp = handle_n32f_process(
+            &serde_json::to_string(&msg).unwrap(),
+            &HttpRequest::default(),
+        )
+        .await;
         // Rejected at the handshake-state gate (403), not processed.
         assert_eq!(resp.status, 403, "unestablished peer must be rejected");
     }
 
+    /// The TLS-mode sender is the SEPP of the verified certificate with an
+    /// established TLS context (TS 29.573 §5.3.3.2.1); every refusal is one
+    /// answer. The stated sender only chooses between names of the certificate.
     #[test]
-    fn test_enforce_tls_mode_peer_unknown_sender_rejected() {
-        ensure_ctx_initialized();
-        // No node registered for this sender => rejected (403).
-        let resp = enforce_tls_mode_peer(Some("sepp-stranger.example.com"))
-            .expect("unknown sender must be rejected");
-        assert_eq!(resp.status, 403);
-    }
-
-    #[test]
-    fn test_enforce_tls_mode_peer_missing_header_rejected() {
-        let resp =
-            enforce_tls_mode_peer(None).expect("missing sender-sepp header must be rejected");
-        assert_eq!(resp.status, 400);
-    }
-
-    #[test]
-    fn test_enforce_tls_mode_peer_established_tls_accepted() {
-        ensure_ctx_initialized();
+    fn the_n32f_tls_sender_is_the_sepp_of_the_certificate() {
+        let (a, b) = ("n32f-tls-a.example.com", "n32f-tls-b.example.com");
+        let (idle, prins) = ("n32f-tls-idle.example.com", "n32f-tls-prins.example.com");
+        for peer in [a, b, idle, prins] {
+            tls_peer_with_context(peer, &format!("ctx-{peer}"));
+        }
         {
             let ctx = sepp_self();
             let c = ctx.read().unwrap();
-            let mut node = c.node_add("sepp-tls-ok.example.com").unwrap();
-            node.negotiated_security_scheme = SecurityCapability::Tls;
-            node.handshake_state = crate::handshake_sm::HandshakeState::Established;
+            let mut node = c.node_find_by_receiver(idle).unwrap();
+            node.handshake_state = crate::handshake_sm::HandshakeState::WillEstablish;
+            c.node_update(&node);
+            let mut node = c.node_find_by_receiver(prins).unwrap();
+            node.negotiated_security_scheme = SecurityCapability::Prins;
             c.node_update(&node);
         }
-        assert!(enforce_tls_mode_peer(Some("sepp-tls-ok.example.com")).is_none());
+        let from = |names: &[&str], stated: Option<&str>| {
+            n32f_tls_peer(&from_sepp(HttpRequest::default(), names), stated)
+        };
+        for (names, stated) in [
+            (&[a][..], None),
+            (&[a], Some("N32F-TLS-A.example.com.")),
+            (&[b, a], Some(a)),
+            (&["other.example.com", a], None),
+        ] {
+            assert_eq!(from(names, stated).unwrap().receiver, a, "{names:?}");
+        }
+        let mut answers = Vec::new();
+        for (names, stated) in [
+            (&[b][..], Some(a)),
+            (&[a, b], None),
+            (&["other.example.com"], None),
+            (&["other.example.com"], Some("other.example.com")),
+            (&[idle], None),
+            (&[prins], None),
+            (&[], None),
+            (&[], Some(a)),
+        ] {
+            let refused = from(names, stated).expect_err(&format!("{names:?} {stated:?}"));
+            assert_eq!(refused.status, 403);
+            answers.push(refused.http.content.unwrap());
+        }
+        // No certificate: refused in production, the default profile here.
+        assert!(SbiProfile::resolve().is_production());
+        for stated in [None, Some(a)] {
+            let refused = n32f_tls_peer(&HttpRequest::default(), stated).unwrap_err();
+            assert_eq!(refused.status, 403);
+            answers.push(refused.http.content.unwrap());
+        }
+        assert!(answers[0].contains("CONTEXT_NOT_FOUND"), "{}", answers[0]);
+        answers.dedup();
+        assert_eq!(answers.len(), 1, "one answer for every reason");
     }
 
     // ── issue #99: N32-f forwarding and context termination ─────────────────
@@ -2378,7 +2523,11 @@ mod tests {
             )],
             None,
         );
-        let resp = handle_n32f_process(&serde_json::to_string(&msg).unwrap()).await;
+        let resp = handle_n32f_process(
+            &serde_json::to_string(&msg).unwrap(),
+            &from_sepp(HttpRequest::default(), &["sepp-echo-guard.example.com"]),
+        )
+        .await;
         // Must have reached the TLS branch: a parse/authorisation rejection would
         // make the assertions below pass for the wrong reason.
         let body = resp.http.content.clone().unwrap_or_default();
@@ -2996,7 +3145,8 @@ mod tests {
             ca_cert: Some("/tls/n32/ca.crt".to_string()),
             ..Default::default()
         }));
-        let client = n32_client("https://sepp.peer.example:443", None).unwrap();
+        let client =
+            n32_client("sepp.peer.example", "https://sepp.peer.example:443", None).unwrap();
         let config = client.config().clone();
         set_n32_client_tls(None);
         assert_eq!(config.client_cert.as_deref(), Some("/tls/n32/client.crt"));
@@ -3031,7 +3181,7 @@ mod tests {
             error_details_list: Vec::new(),
             n32f_context_id: None,
         };
-        let err = send_n32f_error(&format!("https://{addr}"), &info)
+        let err = send_n32f_error("sepp-1870.peer.example", &format!("https://{addr}"), &info)
             .await
             .unwrap_err();
         set_n32_client_tls(None);

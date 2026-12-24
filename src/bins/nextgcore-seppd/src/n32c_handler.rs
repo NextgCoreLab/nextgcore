@@ -2,7 +2,7 @@
 //!
 //! Port of src/sepp/n32c-handler.c - Security capability request/response handlers
 
-use crate::context::{sepp_self, PlmnId, SecurityCapability, SeppNode};
+use crate::context::{normalized_sepp_fqdn, sepp_self, PlmnId, SecurityCapability, SeppNode};
 use crate::prins::{DataTypeProfile, IeDescriptor, IeLocation};
 
 /// Security capability request data (from OpenAPI SecNegotiateReqData)
@@ -37,8 +37,17 @@ pub struct SecNegotiateRspData {
     pub supported_features: Option<String>,
 }
 
+/// Whether two FQDNs name one SEPP: without case or a trailing dot, as its
+/// certificate is compared.
+fn same_sepp(a: &str, b: &str) -> bool {
+    normalized_sepp_fqdn(a) == normalized_sepp_fqdn(b)
+}
+
 /// Handle security capability request from peer SEPP
 /// Port of sepp_n32c_handshake_handle_security_capability_request
+///
+/// Binds `req_data.plmn_id_list` to the node as it is: the caller has already
+/// replaced the peer's claim by what [`crate::peer_policy::PeerPolicy`] allows.
 pub fn handle_security_capability_request(
     node: &mut SeppNode,
     req_data: &SecNegotiateReqData,
@@ -49,7 +58,7 @@ pub fn handle_security_capability_request(
     }
 
     // Verify sender matches receiver
-    if req_data.sender != node.receiver {
+    if !same_sepp(&req_data.sender, &node.receiver) {
         return Err(format!(
             "FQDN mismatch: expected [{}], got [{}]",
             node.receiver, req_data.sender
@@ -136,6 +145,9 @@ pub fn handle_security_capability_request(
 
 /// Handle security capability response from peer SEPP
 /// Port of sepp_n32c_handshake_handle_security_capability_response
+///
+/// As [`handle_security_capability_request`]: `rsp_data.plmn_id_list` is already
+/// the authorized list.
 pub fn handle_security_capability_response(
     node: &mut SeppNode,
     rsp_data: &SecNegotiateRspData,
@@ -146,7 +158,7 @@ pub fn handle_security_capability_response(
     }
 
     // Verify sender matches receiver
-    if rsp_data.sender != node.receiver {
+    if !same_sepp(&rsp_data.sender, &node.receiver) {
         return Err(format!(
             "FQDN mismatch: expected [{}], got [{}]",
             node.receiver, rsp_data.sender
@@ -497,7 +509,7 @@ fn exporter_secret_store() -> &'static std::sync::RwLock<std::collections::HashM
 /// surfaces the connection; see `export_n32f_exporter_secret`.
 pub fn set_n32c_tls_exporter_secret(peer_fqdn: &str, secret: Vec<u8>) {
     if let Ok(mut store) = exporter_secret_store().write() {
-        store.insert(peer_fqdn.to_string(), secret);
+        store.insert(normalized_sepp_fqdn(peer_fqdn), secret);
     }
 }
 
@@ -506,7 +518,7 @@ pub fn take_n32c_tls_exporter_secret(peer_fqdn: &str) -> Option<Vec<u8>> {
     exporter_secret_store()
         .write()
         .ok()
-        .and_then(|mut s| s.remove(peer_fqdn))
+        .and_then(|mut s| s.remove(&normalized_sepp_fqdn(peer_fqdn)))
 }
 
 /// Production-strict gate for the deterministic no-TLS key-derivation fallback
@@ -721,14 +733,13 @@ pub fn handle_exchange_params_request(
     // Present-and-different is still a mismatch, because a body naming a third party
     // on an established association is either misrouted or an impersonation attempt.
     let sender = match req.sender.as_deref().filter(|s| !s.is_empty()) {
-        Some(s) if s != node.receiver => {
+        Some(s) if !same_sepp(s, &node.receiver) => {
             return Err(format!(
                 "FQDN mismatch: expected [{}], got [{s}]",
                 node.receiver
             ));
         }
-        Some(s) => s.to_string(),
-        None => node.receiver.clone(),
+        _ => node.receiver.clone(),
     };
     if node.negotiated_security_scheme != SecurityCapability::Prins {
         return Err("exchange-params requires negotiated PRINS".to_string());
@@ -814,14 +825,13 @@ pub fn handle_exchange_params_response(
 ) -> Result<(), String> {
     // Optional `sender`, same rule as the request leg.
     let sender = match rsp.sender.as_deref().filter(|s| !s.is_empty()) {
-        Some(s) if s != node.receiver => {
+        Some(s) if !same_sepp(s, &node.receiver) => {
             return Err(format!(
                 "FQDN mismatch: expected [{}], got [{s}]",
                 node.receiver
             ));
         }
-        Some(s) => s.to_string(),
-        None => node.receiver.clone(),
+        _ => node.receiver.clone(),
     };
     if !SUPPORTED_JWE_SUITES.contains(&rsp.selected_jwe_cipher_suite.as_str()) {
         return Err(format!(

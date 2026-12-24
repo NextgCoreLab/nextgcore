@@ -13,6 +13,19 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Upgrade notes
+- **seppd needs the PLMN IDs of every peer SEPP** (TS 33.501 §5.9.3.2). Under the `production` SBI
+  profile, give each peer `--peer-plmn <fqdn>=<mcc>:<mnc>`, repeated per PLMN ID, before upgrading.
+  seppd does not start while a `--peer-sepp` has none, and refuses the handshake of any other peer
+  that has none. A peer whose `plmnIdList` has a PLMN ID beyond its list is refused. Two peers with
+  one PLMN ID, or a peer with a `--serving-plmn`, fail startup in every profile. Under `dev` a peer
+  without `--peer-plmn` is still accepted, with a warning.
+- **seppd verifies a dialled peer's certificate against the FQDN of its `--peer-sepp`**, not against
+  the host of the apiroot. A peer whose certificate names only the host or IP address that is dialled
+  needs a certificate with its SEPP FQDN as a DNS name (TS 33.310 §6.1.4a). The log has the expected
+  FQDN and the names in the certificate.
+- **seppd takes the sender of an N32-f message in TLS mode from the client certificate** (TS 29.573
+  §5.3.3.2.1). Under `production` a peer must present a client certificate with its SEPP FQDN on
+  N32-f too, as it already must on N32-c.
 - **nrfd grants a token through `allowedOperationsPerNfInstance` only to a client that proved its NF
   instance ID** (NextgCoreLab/nextgsim#485). With `nrf.sbi.oauth2.require_client_auth: false`, a
   client that only names an instance no longer gets what a producer grants to that instance, and an
