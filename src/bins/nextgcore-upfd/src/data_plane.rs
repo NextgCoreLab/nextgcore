@@ -2980,8 +2980,9 @@ impl SessionManager {
             seid_map.insert(session.upf_seid, session.clone());
         }
 
-        // Add to UL TEID map
-        {
+        // Add to UL TEID map. #2759: not a session with no uplink F-TEID (0), whose
+        // PDRs detect on tunnels of their own.
+        if session.ul_teid != 0 {
             let mut ul_map = self.ul_teid_map.write().unwrap();
             ul_map.insert(session.ul_teid, session.clone());
         }
@@ -4763,7 +4764,8 @@ impl DataPlane {
         static WARNED: AtomicBool = AtomicBool::new(false);
         // #1345: a session with no gNB endpoint yet holds `NO_DL_ENDPOINT`; there
         // is no path to probe.
-        in_use.retain(|p| !p.ip().is_unspecified());
+        // #2759: a multicast group (an N4mb session's) is no GTP-U entity that answers.
+        in_use.retain(|p| !p.ip().is_unspecified() && !p.ip().is_multicast());
         if self.gtpu_socket6.is_none() {
             let before = in_use.len();
             in_use.retain(|p| p.is_ipv4());
@@ -5172,67 +5174,30 @@ impl DataPlane {
         let matched = session.match_tunnel_pdr(header.teid, pkt_tuple.as_ref(), pkt_qfi);
         // #1450: a PDR with Source Interface Core detecting on an F-TEID of its own is
         // an I-UPF's downlink from the PSA over N9 (TS 23.501 §5.6.4).
-        let downlink = matched
+        let from_core = matched
             .as_ref()
             .is_some_and(|m| m.source_interface == SRC_INTF_CORE);
-
         // #583: a PDR whose FAR forwards back toward the ACCESS side is a GTP-U relay, not
         // an uplink -- the indirect data forwarding tunnel of an EPS→5GS handover (TS 23.502
         // §4.11.1.2.2.3 step 3: *"The v-UPF forwards the data packets to the NG-RAN using
-        // the N3 Tunnel Info for data forwarding, adding the QFI information"*). Its inner
-        // packets are DOWNLINK packets addressed to the UE, so the uplink anti-spoofing
-        // check below does not apply to them and they never reach the TUN.
-        if let Some((fid, qer_ids)) = matched
+        // the N3 Tunnel Info for data forwarding, adding the QFI information"*), or an
+        // MB-SMF's N4mb session. Its inner packets are DOWNLINK packets, so the uplink
+        // anti-spoofing check below does not apply to them and they never reach the TUN.
+        // #2759: its QERs, URRs and FAR apply as to any other downlink; they were
+        // passed over.
+        let relay = matched
             .as_ref()
-            .filter(|m| m.source_interface == SRC_INTF_ACCESS)
-            .and_then(|m| Some((m.far_id?, &m.qer_ids)))
-        {
-            let relay = {
-                let fars = session.fars.read().unwrap();
-                fars.get(&fid).and_then(|f| {
-                    (f.destination_interface == SRC_INTF_ACCESS
-                        && f.apply_action & FAR_ACTION_FORW != 0)
-                        .then_some((f.ohc_teid, f.ohc_addr))
-                })
-            };
-            if let Some((Some(teid), Some(addr))) = relay {
-                let qfi = session.qer_marking(qer_ids).qfi;
-                let out = encapsulate_dl_gpdu(ip_payload, teid, qfi);
-                let to = SocketAddr::new(addr, GTPU_PORT);
-                match self.socket_for(&to) {
-                    Some(sock) => match sock.send_to(&out, to).await {
-                        Ok(_) => {
-                            self.stats.dl_packets.fetch_add(1, Ordering::Relaxed);
-                            self.stats
-                                .dl_bytes
-                                .fetch_add(payload_len, Ordering::Relaxed);
-                            log::trace!(
-                                "Forwarded {payload_len}B from TEID 0x{:x} to {to} TEID \
-                                 0x{teid:x} QFI={qfi:?}",
-                                header.teid
-                            );
-                        }
-                        Err(e) => {
-                            self.stats.record_drop(DropReason::SendError, || {
-                                format!(
-                                    "relay from TEID 0x{:x} to {to} TEID 0x{teid:x}: {e}",
-                                    header.teid
-                                )
-                            });
-                        }
-                    },
-                    None => {
-                        self.stats.record_drop(DropReason::NoGtpuSocket, || {
-                            format!(
-                                "relay from TEID 0x{:x} to {to}: no GTP-U socket for it",
-                                header.teid
-                            )
-                        });
-                    }
-                }
-                return;
-            }
-        }
+            .filter(|_| !from_core)
+            .and_then(|m| m.far_id)
+            .is_some_and(|fid| {
+                session
+                    .fars
+                    .read()
+                    .unwrap()
+                    .get(&fid)
+                    .is_some_and(|f| f.destination_interface == SRC_INTF_ACCESS)
+            });
+        let downlink = from_core || relay;
 
         // --- Uplink anti-spoofing (TS 23.501 §5.6.1): the inner source IP of
         // a G-PDU received on a tunnel MUST equal the UE IP allocated to that
@@ -5323,11 +5288,11 @@ impl DataPlane {
                         return;
                     }
                     FarDecision::Buffer { .. } if downlink => {
-                        // #1450: an I-UPF does not buffer the PSA's downlink.
+                        // #1450: neither an I-UPF nor a relay buffers.
                         self.stats.record_drop(DropReason::NoDlEndpoint, || {
                             format!(
-                                "N9 DL TEID 0x{:x} FAR {fid} buffers: not supported on an \
-                                 I-UPF",
+                                "DL G-PDU TEID 0x{:x} FAR {fid} buffers: not supported on an \
+                                 I-UPF or a relay",
                                 header.teid
                             )
                         });
@@ -5394,7 +5359,7 @@ impl DataPlane {
                 // A downlink FAR with no GTP-U Outer Header Creation has nowhere to go.
                 self.stats.record_drop(DropReason::NoDlEndpoint, || {
                     format!(
-                        "N9 DL TEID 0x{:x} FAR {far_id:?}: no GTP-U Outer Header Creation",
+                        "DL G-PDU TEID 0x{:x} FAR {far_id:?}: no GTP-U Outer Header Creation",
                         header.teid
                     )
                 });
@@ -13421,7 +13386,8 @@ mod tests {
     fn a_session_with_no_dl_endpoint_is_not_a_path_to_probe() {
         let dp = DataPlane::new(Arc::new(AtomicBool::new(false)));
         let real: SocketAddr = "10.0.0.9:2152".parse().unwrap();
-        let probed = dp.probeable_paths([NO_DL_ENDPOINT, real].into_iter().collect());
+        let group = "239.1.2.3:2152".parse().unwrap();
+        let probed = dp.probeable_paths([NO_DL_ENDPOINT, group, real].into_iter().collect());
         assert_eq!(probed, [real].into_iter().collect());
     }
 

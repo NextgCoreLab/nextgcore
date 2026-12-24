@@ -1175,6 +1175,35 @@ fn first_unappliable_pdr<'a>(
     })
 }
 
+/// #2759: the first Create PDR of an establishment that no packet can be found for.
+///
+/// The data plane finds a packet's session by the UE's address (from N6) or by the
+/// F-TEID it arrived on (from N3 and N9), and the UE IP Address is optional in a PDI
+/// (TS 29.244 Table 7.5.2.2-2). Without a UE address in the request, a PDR therefore
+/// needs a local F-TEID; an Access PDR may leave it to another Access PDR, whose
+/// tunnel is the session's uplink.
+fn undetectable_pdr(pdrs: &[crate::n4_build::ParsedCreatePdr]) -> Option<u16> {
+    let ue_named = pdrs.iter().any(|p| {
+        pdi_ue_ipv6(&p.pdi).is_some()
+            || p.pdi
+                .ue_ip_address
+                .as_ref()
+                .is_some_and(|ip| ip.ipv4.is_some())
+    });
+    if ue_named {
+        return None;
+    }
+    let access = |p: &crate::n4_build::ParsedCreatePdr| {
+        p.pdi.source_interface == crate::data_plane::SRC_INTF_ACCESS
+    };
+    let uplink_tunnel = pdrs
+        .iter()
+        .any(|p| access(p) && p.pdi.local_f_teid.is_some());
+    pdrs.iter()
+        .find(|p| p.pdi.local_f_teid.is_none() && !(access(p) && uplink_tunnel))
+        .map(|p| p.pdr_id)
+}
+
 /// #2395: whether the PDR `(PDR ID, FAR ID, QER IDs, URR IDs)` (the IDs a Create
 /// PDR or an Update PDR carries) names a FAR, QER or URR the session would not
 /// hold; `far`, `qer` and `urr` tell which it would. Logged when it does.
@@ -3089,6 +3118,23 @@ impl PfcpServer {
             })
         {
             let resp_payload = crate::n4_build::build_rule_failure_response(rule);
+            let response =
+                self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
+            self.reply(&response, src_addr)
+                .await
+                .map_err(|e| format!("Send error: {e}"))?;
+            return Ok(());
+        }
+
+        // #2759: and so does a Create PDR that no packet could be found for.
+        if let Some(pdr_id) = undetectable_pdr(&create_pdrs) {
+            log::warn!(
+                "Session Establishment from {src_addr}: PDR {pdr_id} names no local F-TEID and \
+                 the session no UE IP address, so no packet can match it; refused"
+            );
+            let resp_payload = crate::n4_build::build_rule_failure_response(
+                crate::n4_build::FailedRule::Pdr(pdr_id),
+            );
             let response =
                 self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
             self.reply(&response, src_addr)
@@ -18078,6 +18124,123 @@ mod tests {
         )
         .await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+    }
+
+    /// A socket on GTP-U port 2152 of a free loopback address, `127.59.x.1` where the
+    /// host has them (Linux), else `127.0.0.1`.
+    async fn gtpu_peer_2759() -> (UdpSocket, Ipv4Addr) {
+        let addresses = (1..=254u8).map(|x| Ipv4Addr::new(127, 59, x, 1));
+        for ip in addresses.chain([Ipv4Addr::LOCALHOST]) {
+            if let Ok(s) = UdpSocket::bind((ip, crate::data_plane::GTPU_PORT)).await {
+                return (s, ip);
+            }
+        }
+        panic!("no free loopback address on port 2152");
+    }
+
+    /// **#2759.** The session an MB-SMF establishes over N4mb (the message as
+    /// `nextgcore-mbsmfd`'s `build_establishment_request` builds it): one PDR on
+    /// an F-TEID, Access to Access, with no UE address. It is installed and its
+    /// G-PDUs are sent on. Before, it was answered success, nothing was installed
+    /// and every G-PDU got an Error Indication.
+    #[tokio::test]
+    async fn a_relay_session_without_a_ue_address_forwards_2759() {
+        use nextgcore_pfcp::message::{PfcpMessage, SessionEstablishmentRequest};
+        use nextgcore_pfcp::types as pt;
+        let (server, smf, addr, mut rx, _dp, _seid) = established_session().await;
+        let (peer, peer_ip) = gtpu_peer_2759().await;
+        let mut dp = crate::data_plane::DataPlane::new(Arc::new(AtomicBool::new(false)));
+        let gtpu = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        dp.gtpu_socket = Some(Arc::new(gtpu));
+
+        let mut pdi = pt::Pdi::new(pt::SourceInterface::Access);
+        pdi.local_f_teid = Some(pt::FTeid::new_ipv4(0x2759, [127, 0, 0, 4]));
+        let mut pdr = pt::CreatePdr::new(1, 100, pdi);
+        pdr.far_id = Some(1);
+        let mut far = pt::CreateFar::new(1, pt::ApplyAction::forward());
+        let mut fp = pt::ForwardingParameters::new(pt::DestinationInterface::Access);
+        fp.outer_header_creation = Some(pt::OuterHeaderCreation::new_gtpu_ipv4(
+            0xc7e1d,
+            peer_ip.octets(),
+        ));
+        far.forwarding_parameters = Some(fp);
+        let mut req = SessionEstablishmentRequest::new(
+            pt::NodeId::new_ipv4([127, 0, 0, 9]),
+            pt::FSeid::new_ipv4(0x2759, [127, 0, 0, 9]),
+        );
+        req.create_pdrs.push(pdr);
+        req.create_fars.push(far);
+        let mut body = bytes::BytesMut::new();
+        PfcpMessage::SessionEstablishmentRequest(req).encode_body(&mut body);
+
+        let resp = exchange(&smf, addr, &encode_pfcp(50, Some(0), 30, &body)).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        assert_eq!(server.sessions.read().await.len(), 2);
+        let event = rx.recv().await.expect("SessionEstablished");
+        crate::handle_pfcp_session_event(&dp, event).await;
+        assert!(dp.sessions.find_by_ul_teid(0x2759).is_some(), "installed");
+
+        // One G-PDU with an IPv4 packet to the group.
+        let inner = ipv4_packet_2392(17, [10, 9, 8, 7], 4000, [239, 1, 2, 3], 5000);
+        let mut gpdu = vec![0x30, 0xff];
+        gpdu.extend_from_slice(&(inner.len() as u16).to_be_bytes());
+        gpdu.extend_from_slice(&0x2759u32.to_be_bytes());
+        gpdu.extend_from_slice(&inner);
+        let from = "127.0.0.1:9".parse().unwrap();
+        dp.handle_uplink_packet(&gpdu, from, -1).await;
+        let mut buf = [0u8; 2048];
+        let (n, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), peer.recv_from(&mut buf))
+                .await
+                .expect("the G-PDU is sent on")
+                .unwrap();
+        assert_eq!(buf[1], 0xff, "a G-PDU");
+        assert_eq!(buf[4..8], 0xc7e1du32.to_be_bytes(), "on the FAR's TEID");
+        assert!(buf[..n].ends_with(&inner), "the packet unchanged");
+        assert_eq!(dp.stats.dl_packets.load(Ordering::Relaxed), 1);
+
+        // The relay obeys the PDR's QER: with the downlink gate closed, nothing goes on.
+        let session = dp.sessions.find_by_ul_teid(0x2759).unwrap();
+        let mut qer = crate::data_plane::DataPlaneQer::new(9);
+        qer.dl_gate_open = false;
+        session.qers.write().unwrap().insert(9, qer);
+        session.pdrs.write().unwrap()[0].qer_ids = vec![9].into();
+        dp.handle_uplink_packet(&gpdu, from, -1).await;
+        assert_eq!(dp.stats.dl_packets.load(Ordering::Relaxed), 1, "gated");
+    }
+
+    /// **#2759.** An establishment with no UE address and a PDR with no F-TEID: no
+    /// packet could match the PDR, so it is refused naming it (TS 29.244 §6.3.2.3).
+    #[tokio::test]
+    async fn a_pdr_no_packet_can_be_found_for_is_refused_2759() {
+        let (server, smf, addr, mut rx, _dp, _seid) = established_session().await;
+        let mut pdi = crate::n4_build::PfcpMessageBuilder::new();
+        pdi.add_u8(pfcp_ie::SOURCE_INTERFACE, 1); // Core
+        let mut pdr = crate::n4_build::PfcpMessageBuilder::new();
+        pdr.add_pdr_id(0x24);
+        pdr.add_u32(pfcp_ie::PRECEDENCE, 50);
+        pdr.add_tlv(pfcp_ie::PDI, &pdi.build());
+        pdr.add_u32(pfcp_ie::FAR_ID, 1);
+        let resp = establish_2394(
+            &smf,
+            addr,
+            30,
+            0x2759_0001,
+            &[
+                (pfcp_ie::CREATE_PDR, pdr.build()),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+            ],
+        )
+        .await;
+        assert_eq!(
+            (response_cause(&resp), failed_rule_id(&resp)),
+            (
+                PfcpCause::RuleCreationModificationFailure as u8,
+                Some(crate::n4_build::FailedRule::Pdr(0x24).encode_value())
+            )
+        );
+        assert_eq!(server.sessions.read().await.len(), 1, "no session");
+        assert!(rx.try_recv().is_err(), "nothing for the data plane");
     }
 
     /// The rule IE body `rule` with the IE `extra` added, inside its grouped IE
