@@ -426,6 +426,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "nextgcore-amfd/src/ngap_path.rs",
+        "process_udm_purges",
+        1,
+        PROCEDURE,
+    ),
+    (
+        "nextgcore-amfd/src/ngap_path.rs",
         "reconcile_update_sessions",
         1,
         PROCEDURE,
