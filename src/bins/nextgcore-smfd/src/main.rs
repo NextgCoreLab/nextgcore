@@ -4905,9 +4905,48 @@ fn authorize_ssc_mode(requested: u8) -> Result<u8, u8> {
     }
 }
 
+/// The answer to a create the subscription does not allow, or whose subscription is not
+/// known (#2731; TS 29.502 Table 6.1.7.3-1, TS 24.501 §9.11.4.2).
+fn subscription_refusal(
+    why: udm::SmDataError,
+    psi: u8,
+    pti: u8,
+    reject_to: policy::RejectTo,
+) -> SbiResponse {
+    use policy::gsm_cause as gsm;
+    use udm::SmDataError as E;
+    let (status, cause, gsm_cause) = match why {
+        E::Unavailable => (500, "SYSTEM_FAILURE", gsm::NETWORK_FAILURE),
+        E::NotFound => (
+            403,
+            "SUBSCRIPTION_DENIED",
+            gsm::REQUESTED_SERVICE_OPTION_NOT_SUBSCRIBED,
+        ),
+        E::SliceNotSubscribed => (403, "SNSSAI_DENIED", gsm::MISSING_OR_UNKNOWN_DNN_IN_A_SLICE),
+        E::DnnNotSubscribed => (403, "DNN_DENIED", gsm::MISSING_OR_UNKNOWN_DNN),
+        E::PduTypeNotSubscribed { ipv6_only: true } => (
+            403,
+            "PDUTYPE_DENIED",
+            gsm::PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED,
+        ),
+        E::PduTypeNotSubscribed { ipv6_only: false } => {
+            (403, "PDUTYPE_DENIED", gsm::UNKNOWN_PDU_SESSION_TYPE)
+        }
+        E::SscNotSubscribed { allowed } => {
+            return sm_context_create_ssc_error("SSC_DENIED", psi, pti, allowed)
+        }
+    };
+    sm_context_create_error(status, cause, psi, pti, gsm_cause, reject_to)
+}
+
 /// An establishment reject carrying the Allowed SSC mode IE alongside the cause
 /// (TS 24.501 §8.3.3.1), so the UE learns which mode to request instead.
-fn sm_context_create_ssc_error(psi: u8, pti: u8, allowed_ssc_bitmap: u8) -> SbiResponse {
+fn sm_context_create_ssc_error(
+    cause: &str,
+    psi: u8,
+    pti: u8,
+    allowed_ssc_bitmap: u8,
+) -> SbiResponse {
     use nextgcore_sbi::constants::content_type;
     use nextgcore_sbi::message::SbiPart;
     let n1 = policy::build_establishment_reject_ext(
@@ -4919,7 +4958,7 @@ fn sm_context_create_ssc_error(psi: u8, pti: u8, allowed_ssc_bitmap: u8) -> SbiR
         policy::RejectTo::default(),
     );
     let body = serde_json::json!({
-        "error": { "status": 403, "cause": "SSC_NOT_SUPPORTED" },
+        "error": { "status": 403, "cause": cause },
         "n1SmMsg": { "contentId": "n1SmMsg" },
     });
     SbiResponse::with_status(403)
@@ -5872,7 +5911,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                         req.pti,
                         req.requested_pdu_session_type
                             .unwrap_or(policy::pdu_session_type::IPV4),
-                        req.requested_ssc_mode.unwrap_or(1),
+                        req.requested_ssc_mode.unwrap_or(0),
                     )
                 }
                 None => {
@@ -5921,7 +5960,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 "Requested SSC mode {requested_ssc} is not supported (allowed bitmap \
                  {allowed:#05b}) — rejecting with 5GSM cause #68"
             );
-            return sm_context_create_ssc_error(pdu_session_id, pti, allowed);
+            return sm_context_create_ssc_error("SSC_NOT_SUPPORTED", pdu_session_id, pti, allowed);
         }
     };
 
@@ -6161,9 +6200,9 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // are an INPUT to the policy decision, so fetching them afterwards could only
     // override a PCF decision -- a conformance defect rather than a degradation.
     //
-    // Off by default (`SMF_UDM=1`). Both are non-fatal: a session that could not
-    // reach the UDM is a working session on config-default QoS, and refusing it
-    // would make a UDM outage a total outage.
+    // Off by default (`SMF_UDM=1`). A failed registration is not fatal. Without the
+    // subscription data the session is refused (#2731): it is what says whether the UE may
+    // have it.
     //
     // The registration is awaited rather than spawned so its failure is logged
     // against this session rather than arriving after the response.
@@ -6271,17 +6310,27 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         eps_interworking,
     )
     .await;
-    let subscribed = match udm::fetch_sm_data(&supi, &dnn, sst, snssai_sd.as_deref()).await {
-        Ok(subscribed) => subscribed,
-        Err(udm::SliceNotSubscribed) => {
-            // #1878: the UDM holds this DNN's subscription for other slices only. TS
-            // 29.502 Table 6.1.3.2.3.1-3: 403 SNSSAI_DENIED, "the subscriber does not
-            // have the necessary subscription to access the SNSSAI"; TS 24.501
-            // §9.11.4.2: 5GSM cause #70, missing or unknown DNN in a slice. Before,
-            // the session took the first entry's (another slice's) AMBR and 5QI.
+    // #2731: "The SMF checks the validity of the UE request" against the subscription. An
+    // emergency session has none to follow (TS 23.501 §5.16.4).
+    let emergency = is_emergency_request(&req_body);
+    let checked = match emergency {
+        true => Ok(None),
+        false => udm::fetch_sm_data(&supi, &dnn, sst, snssai_sd.as_deref()).await,
+    };
+    let checked = checked.and_then(|subscribed| {
+        let Some(sub) = &subscribed else {
+            return Ok((subscribed, selected_ssc));
+        };
+        sub.check_ipv4()?;
+        let ssc = sub.select_ssc_mode(requested_ssc, ALLOWED_SSC_MODE_BITMAP)?;
+        Ok((subscribed, ssc))
+    });
+    let (subscribed, selected_ssc) = match checked {
+        Ok(checked) => checked,
+        Err(why) => {
             log::warn!(
-                "[{supi}] DNN {dnn} is not subscribed on S-NSSAI[SST:{sst} SD:{snssai_sd:?}]: \
-                 rejecting (SNSSAI_DENIED, 5GSM cause #70)"
+                "[{supi}] PDU session {pdu_session_id} to DNN {dnn} on S-NSSAI[SST:{sst} \
+                 SD:{snssai_sd:?}] refused: {why:?}"
             );
             fsm.transition_to(gsm_sm::GsmState::Exception);
             rollback();
@@ -6297,14 +6346,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 snssai_sd.as_deref(),
             )
             .await;
-            return sm_context_create_error(
-                403,
-                "SNSSAI_DENIED",
-                pdu_session_id,
-                pti,
-                policy::gsm_cause::MISSING_OR_UNKNOWN_DNN_IN_A_SLICE,
-                reject_to,
-            );
+            return subscription_refusal(why, pdu_session_id, pti, reject_to);
         }
     };
 
@@ -6325,14 +6367,19 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // §13.4.1, TS 29.500 §6.10.7 NOTE) and a sender without the token gets nowhere.
     let sdm_notify_token = nextgcore_sbi::callback_auth::CallbackToken::mint();
     let sm_policy_notify_token = nextgcore_sbi::callback_auth::CallbackToken::mint();
-    let sdm_subscription_id = udm::subscribe_sm_data(
-        &supi,
-        &sdm_notify_uri(&sm_context_ref, &sdm_notify_token),
-        &dnn,
-        sst,
-        snssai_sd.as_deref(),
-    )
-    .await;
+    let sdm_subscription_id = match emergency {
+        true => None,
+        false => {
+            udm::subscribe_sm_data(
+                &supi,
+                &sdm_notify_uri(&sm_context_ref, &sdm_notify_token),
+                &dnn,
+                sst,
+                snssai_sd.as_deref(),
+            )
+            .await
+        }
+    };
 
     // ---- Npcf_SMPolicyControl_Create (TS 29.512 §4.2.2) ----
     let notification_uri = sm_policy_notify_uri(&sm_context_ref, &sm_policy_notify_token);
@@ -14803,8 +14850,7 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
 
     // Scoped to the DNN *and* the S-NSSAI the session was created for: `sm-data` is
     // one entry per S-NSSAI, so a guessed slice would apply another slice's
-    // session-AMBR to this session -- and `parse_sm_data` falls back to the first
-    // entry rather than failing, so the mistake would look like a successful update.
+    // session-AMBR to this session.
     //
     // #310: this re-read is now shared by BOTH arms. Before, the PCF arm returned 204
     // before reaching it, so the change reached a PCF-authorised session through no
@@ -14817,8 +14863,8 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
     )
     .await
     else {
-        // #1878: an `Err` (the slice is no longer subscribed for the DNN) is not
-        // answered with another slice's values either; the session keeps its QoS.
+        // #1878, #2731: neither a failure nor a subscription that no longer has the DNN
+        // or the slice says what QoS to enforce: the session keeps what it has.
         log::warn!(
             "[{}] SM data changed but could not be re-read: ref={sm_context_ref} keeps \
              the QoS it was established with",
@@ -15179,6 +15225,7 @@ async fn handle_amf_status_change(sm_context_ref: &str) -> SbiResponse {
 mod tests {
     mod event_targets;
     mod session_release;
+    mod subscription;
 
     /// #691 follow-up: smfd's hand-read flags, used before its logger exists.
     #[test]
@@ -23248,7 +23295,7 @@ mod tests {
                     }
                     if req.header.uri.contains("/sm-data") {
                         return SbiResponse::with_status(200)
-                            .with_json_body(&serde_json::json!([]))
+                            .with_json_body(&subscription::any_dnn())
                             .unwrap_or_else(|_| SbiResponse::with_status(200));
                     }
                     SbiResponse::with_status(201)
@@ -25149,7 +25196,7 @@ mod tests {
                         return json(201, serde_json::json!({ "subscriptionId": "sub-1874" }));
                     }
                     if uri.contains("/sm-data") {
-                        return json(200, serde_json::json!([]));
+                        return json(200, subscription::any_dnn());
                     }
                     SbiResponse::with_status(201)
                 }
@@ -27160,7 +27207,7 @@ mod tests {
                     }
                     if req.header.uri.contains("/sm-data") {
                         return SbiResponse::with_status(200)
-                            .with_json_body(&serde_json::json!([]))
+                            .with_json_body(&subscription::any_dnn())
                             .unwrap_or_else(|_| SbiResponse::with_status(200));
                     }
                     SbiResponse::with_status(201)
@@ -29556,7 +29603,7 @@ mod tests {
 
     #[test]
     fn ssc_reject_carries_cause_68_and_the_allowed_ssc_mode_ie() {
-        let resp = sm_context_create_ssc_error(5, 2, ALLOWED_SSC_MODE_BITMAP);
+        let resp = sm_context_create_ssc_error("SSC_NOT_SUPPORTED", 5, 2, ALLOWED_SSC_MODE_BITMAP);
         assert_eq!(resp.status, 403);
         let n1_part = resp
             .http
@@ -31729,6 +31776,7 @@ mod tests {
             sess_ambr_dl_bps: Some(500_000_000),
             default_5qi: Some(7),
             arp_priority_level: Some(3),
+            ..Default::default()
         };
         let mut decision = policy::PolicyDecision::config_default_for_dnn("internet");
         let configured_5qi = decision.def_five_qi;

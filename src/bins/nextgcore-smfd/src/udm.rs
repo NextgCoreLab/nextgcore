@@ -118,9 +118,50 @@ pub struct SubscribedSmData {
     pub default_5qi: Option<u8>,
     /// ARP priority level from the subscribed default QoS profile.
     pub arp_priority_level: Option<u8>,
+    /// The PDU session types of the subscription, its default first; empty when it
+    /// states none.
+    pub pdu_session_types: Vec<String>,
+    /// The default SSC mode, 1 to 3.
+    pub default_ssc_mode: Option<u8>,
+    /// The SSC modes of the subscription, the default included: bit 0 is mode 1. 0 when
+    /// it states none.
+    pub ssc_modes: u8,
 }
 
 impl SubscribedSmData {
+    /// Whether an IPv4 session is subscribed (#2731), the only type this SMF serves.
+    /// IPV4V6 covers it: each of the two is a part of what is allowed.
+    pub fn check_ipv4(&self) -> Result<(), SmDataError> {
+        let has = |t: &str| self.pdu_session_types.iter().any(|s| s == t);
+        if self.pdu_session_types.is_empty() || has("IPV4") || has("IPV4V6") {
+            return Ok(());
+        }
+        Err(SmDataError::PduTypeNotSubscribed {
+            ipv6_only: has("IPV6"),
+        })
+    }
+
+    /// The SSC mode of the session (#2731): the one the UE asked for (`requested`, 0 for
+    /// none) if it is subscribed, else the subscribed default, or another subscribed
+    /// mode when this SMF does not support that one. `supported` is this SMF's bitmap.
+    pub fn select_ssc_mode(&self, requested: u8, supported: u8) -> Result<u8, SmDataError> {
+        let usable = |mode: u8| supported & self.ssc_modes & (1 << (mode - 1)) != 0;
+        let allowed = supported & self.ssc_modes;
+        match requested {
+            _ if self.ssc_modes == 0 => Ok(match requested {
+                0 => supported.trailing_zeros() as u8 + 1,
+                mode => mode,
+            }),
+            mode @ 1..=3 if usable(mode) => Ok(mode),
+            0 => self
+                .default_ssc_mode
+                .filter(|m| usable(*m))
+                .or_else(|| (1..=3).find(|m| usable(*m)))
+                .ok_or(SmDataError::SscNotSubscribed { allowed }),
+            _ => Err(SmDataError::SscNotSubscribed { allowed }),
+        }
+    }
+
     /// Whether anything enforceable was retrieved. A response that parsed but
     /// carried none of these is not an error — the subscription simply states no
     /// override — but it is worth distinguishing from a failed fetch at the call
@@ -178,24 +219,37 @@ pub fn same_sd(a: Option<&str>, b: Option<&str>) -> bool {
     norm(a) == norm(b)
 }
 
-/// #1878: the UDM holds Session Management Subscription data for the DNN, and none
-/// of it is for the session's S-NSSAI: the subscriber has no subscription for the
-/// DNN on this slice (TS 29.502 `SNSSAI_DENIED`, 5GSM cause #70).
+/// Why the Session Management Subscription data does not allow a session (#2731, TS
+/// 23.502 §4.3.2.2.1 step 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SliceNotSubscribed;
+pub enum SmDataError {
+    /// Not known: no UDM found, no answer, an error of the UDM, or an answer that cannot
+    /// be read. Temporary, and no statement about the subscriber.
+    Unavailable,
+    /// The UDM has no such subscriber, or no data of it (404).
+    NotFound,
+    /// #1878: there is data, and none of it is for the session's S-NSSAI.
+    SliceNotSubscribed,
+    /// Neither the DNN nor the wildcard DNN is subscribed.
+    DnnNotSubscribed,
+    /// No IPv4 session is subscribed.
+    PduTypeNotSubscribed { ipv6_only: bool },
+    /// The SSC mode is not subscribed; `allowed` is what the UE may ask for.
+    SscNotSubscribed { allowed: u8 },
+}
 
 /// Extract the enforceable subscription values for `dnn` out of an `sm-data` body.
 ///
 /// The response is either one `SessionManagementSubscriptionData` or an array of
 /// them (one per S-NSSAI); both are accepted, and only the entry for the session's
 /// own S-NSSAI is used (#1878: the SD compared in either case). None for it, among
-/// entries that name one, is [`SliceNotSubscribed`]: this used to fall back to the
-/// FIRST entry, giving the session another slice's Session-AMBR and default 5QI.
-/// Entries without a `singleNssai` (required by TS 29.503) are malformed and
-/// ignored; a body with no well-formed entry at all states no values, as before.
+/// entries that name one, is [`SmDataError::SliceNotSubscribed`]: this used to fall
+/// back to the FIRST entry, giving the session another slice's Session-AMBR and default
+/// 5QI. Entries without a `singleNssai` (required by TS 29.503) are malformed and
+/// ignored; a body with nothing else cannot be read. An empty list has no DNN.
 /// Inside the entry, `dnnConfigurations` is a
-/// map keyed by DNN, and TS 29.503 allows the **wildcard DNN** as a key, so an
-/// exact match is tried first and the wildcard second.
+/// map keyed by DNN, and TS 29.503 allows the **wildcard DNN** as a key, so a
+/// match is tried first and the wildcard second. Neither: the DNN is not subscribed.
 ///
 /// Split out from the request so every one of those shapes is testable without a
 /// UDM — which matters more than usual here, because `dnnConfigurations` being a
@@ -206,17 +260,20 @@ pub fn parse_sm_data(
     dnn: &str,
     sst: u8,
     sd: Option<&str>,
-) -> Result<SubscribedSmData, SliceNotSubscribed> {
+) -> Result<SubscribedSmData, SmDataError> {
     let entries: Vec<&serde_json::Value> = match json {
         serde_json::Value::Array(items) => items.iter().collect(),
         other => vec![other],
     };
+    if entries.is_empty() {
+        return Err(SmDataError::DnnNotSubscribed);
+    }
     let well_formed: Vec<&serde_json::Value> = entries
         .into_iter()
         .filter(|e| e["singleNssai"]["sst"].as_u64().is_some())
         .collect();
     if well_formed.is_empty() {
-        return Ok(SubscribedSmData::default());
+        return Err(SmDataError::Unavailable);
     }
     let entry = well_formed
         .into_iter()
@@ -224,14 +281,47 @@ pub fn parse_sm_data(
             let nssai = &e["singleNssai"];
             nssai["sst"].as_u64() == Some(u64::from(sst)) && same_sd(nssai["sd"].as_str(), sd)
         })
-        .ok_or(SliceNotSubscribed)?;
+        .ok_or(SmDataError::SliceNotSubscribed)?;
 
     let configs = &entry["dnnConfigurations"];
-    // TS 29.503: the wildcard DNN is a permitted key. Exact match wins.
+    // TS 29.503: the wildcard DNN is a permitted key. A match wins.
     let config = configs
         .get(dnn)
+        .or_else(|| {
+            let mut named = configs.as_object()?.iter();
+            Some(
+                named
+                    .find(|(key, _)| crate::event_exposure::same_dnn(key, dnn))?
+                    .1,
+            )
+        })
         .or_else(|| configs.get("*"))
-        .unwrap_or(&serde_json::Value::Null);
+        .ok_or(SmDataError::DnnNotSubscribed)?;
+
+    let types = &config["pduSessionTypes"];
+    let pdu_session_types = std::iter::once(&types["defaultSessionType"])
+        .chain(
+            types["allowedSessionTypes"]
+                .as_array()
+                .into_iter()
+                .flatten(),
+        )
+        .filter_map(|t| t.as_str().map(str::to_string))
+        .collect();
+    let ssc_mode = |v: &serde_json::Value| match v.as_str() {
+        Some("SSC_MODE_1") => Some(1u8),
+        Some("SSC_MODE_2") => Some(2),
+        Some("SSC_MODE_3") => Some(3),
+        _ => None,
+    };
+    let default_ssc_mode = ssc_mode(&config["sscModes"]["defaultSscMode"]);
+    let ssc_modes = config["sscModes"]["allowedSscModes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(ssc_mode)
+        .chain(default_ssc_mode)
+        .fold(0, |modes, mode| modes | 1 << (mode - 1));
 
     let ambr = &config["sessionAmbr"];
     let qos = &config["5gQosProfile"];
@@ -244,6 +334,9 @@ pub fn parse_sm_data(
             .as_u64()
             .filter(|p| (1..=15).contains(p))
             .map(|p| p as u8),
+        pdu_session_types,
+        default_ssc_mode,
+        ssc_modes,
     })
 }
 
@@ -281,55 +374,55 @@ pub(crate) async fn udm_client(
 /// conformantly-encoded value cannot round-trip in-tree. The S-NSSAI is instead
 /// matched inside [`parse_sm_data`], which needs no wire support.
 ///
-/// `Ok(None)` when no values could be read (leg off, UDM unreachable or failing, a
-/// body that is not JSON): the session runs on the configured default. `Err` when
-/// the UDM answered and has no subscription for the DNN on this S-NSSAI (#1878).
+/// `Ok(None)` only with the leg off: the session runs on the configured default. A UDM
+/// that cannot be asked is [`SmDataError::Unavailable`] (#2731), any other `Err` says
+/// what is not subscribed.
 pub async fn fetch_sm_data(
     supi: &str,
     dnn: &str,
     sst: u8,
     sd: Option<&str>,
-) -> Result<Option<SubscribedSmData>, SliceNotSubscribed> {
+) -> Result<Option<SubscribedSmData>, SmDataError> {
     if !enabled() {
         return Ok(None);
     }
     let Some((host, port)) = crate::discover_udm_sdm_endpoint().await else {
-        return Ok(None);
+        log::warn!("[{supi}] no UDM nudm-sdm endpoint: sm-data cannot be read");
+        return Err(SmDataError::Unavailable);
     };
     let client = udm_client(&host, port).await;
     let path = format!("/nudm-sdm/v2/{supi}/sm-data?dnn={dnn}");
     let response = match client.get(&path).await {
         Ok(r) => r,
         Err(e) => {
-            log::warn!(
-                "[{supi}] Nudm_SDM_Get sm-data failed: {e}. QoS falls back to the \
-                 configured default for DNN {dnn}."
-            );
-            return Ok(None);
+            log::warn!("[{supi}] Nudm_SDM_Get sm-data for DNN {dnn} failed: {e}");
+            return Err(SmDataError::Unavailable);
         }
     };
     if !response.is_success() {
         log::warn!(
-            "[{supi}] Nudm_SDM_Get sm-data returned status {}. QoS falls back to the \
-             configured default for DNN {dnn}.",
+            "[{supi}] Nudm_SDM_Get sm-data for DNN {dnn} returned status {}",
             response.status
         );
-        return Ok(None);
+        return Err(match response.status {
+            404 => SmDataError::NotFound,
+            _ => SmDataError::Unavailable,
+        });
     }
     let body = response.http.content.as_deref().unwrap_or_default();
     let json: serde_json::Value = match serde_json::from_str(body) {
         Ok(j) => j,
         Err(e) => {
             log::warn!("[{supi}] sm-data is not valid JSON: {e}");
-            return Ok(None);
+            return Err(SmDataError::Unavailable);
         }
     };
     let data = match parse_sm_data(&json, dnn, sst, sd) {
         Ok(data) => data,
         Err(e) => {
             log::warn!(
-                "[{supi}] sm-data for DNN {dnn} has no entry for S-NSSAI[SST:{sst} SD:{sd:?}]: \
-                 the subscriber is not subscribed to this DNN on this slice"
+                "[{supi}] sm-data has nothing usable for DNN {dnn} on S-NSSAI[SST:{sst} \
+                 SD:{sd:?}]: {e:?}"
             );
             return Err(e);
         }
@@ -849,13 +942,13 @@ mod tests {
         assert_eq!(data.arp_priority_level, Some(3));
         assert!(!data.is_empty());
 
-        // A DNN the subscription does not configure yields nothing enforceable --
+        // A DNN the subscription does not configure is not subscribed (#2731) --
         // NOT another DNN's values, which is what a "take the first entry" lookup
         // over a map would do.
-        let other = parse_sm_data(&sm_data_body(), "ims", 1, Some("010203")).unwrap();
-        assert!(
-            other.is_empty(),
-            "an unconfigured DNN must not inherit another DNN's subscription, got {other:?}"
+        assert_eq!(
+            parse_sm_data(&sm_data_body(), "ims", 1, Some("010203")),
+            Err(SmDataError::DnnNotSubscribed),
+            "an unconfigured DNN must not inherit another DNN's subscription"
         );
     }
 
@@ -955,40 +1048,38 @@ mod tests {
         }]);
         assert_eq!(
             parse_sm_data(&other, "internet", 1, Some("010203")),
-            Err(SliceNotSubscribed)
+            Err(SmDataError::SliceNotSubscribed)
         );
         // Same SST, another SD; and an SD where the entry has none.
         let other_sd = serde_json::json!({ "singleNssai": { "sst": 1, "sd": "010204" },
             "dnnConfigurations": { "internet": {} } });
         assert_eq!(
             parse_sm_data(&other_sd, "internet", 1, Some("010203")),
-            Err(SliceNotSubscribed)
+            Err(SmDataError::SliceNotSubscribed)
         );
         let no_sd = serde_json::json!({ "singleNssai": { "sst": 1 },
             "dnnConfigurations": { "internet": {} } });
         assert_eq!(
             parse_sm_data(&no_sd, "internet", 1, Some("010203")),
-            Err(SliceNotSubscribed)
+            Err(SmDataError::SliceNotSubscribed)
         );
-        // No entries at all (or only malformed ones) states nothing, as before.
-        for nothing in [
-            serde_json::json!([]),
-            serde_json::json!({}),
-            serde_json::json!([{}]),
+        // #2731: no entries are no subscription, malformed ones say nothing.
+        for (body, why) in [
+            (serde_json::json!([]), SmDataError::DnnNotSubscribed),
+            (serde_json::json!({}), SmDataError::Unavailable),
+            (serde_json::json!([{}]), SmDataError::Unavailable),
         ] {
             assert_eq!(
-                parse_sm_data(&nothing, "internet", 1, Some("010203")),
-                Ok(SubscribedSmData::default()),
-                "{nothing}"
+                parse_sm_data(&body, "internet", 1, Some("010203")),
+                Err(why),
+                "{body}"
             );
         }
     }
 
     #[test]
-    fn a_malformed_or_absent_subscription_yields_nothing_rather_than_zero() {
+    fn a_malformed_or_empty_configuration_yields_nothing_rather_than_zero() {
         for body in [
-            serde_json::json!({}),
-            serde_json::json!({ "singleNssai": { "sst": 1 } }),
             serde_json::json!({ "singleNssai": { "sst": 1 },
                                 "dnnConfigurations": { "internet": {} } }),
             // An AMBR whose units are unrecognisable: better no override than a 0.

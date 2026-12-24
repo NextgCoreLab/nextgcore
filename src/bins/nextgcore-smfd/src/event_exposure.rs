@@ -154,7 +154,7 @@ impl<'a> From<&'a crate::context::PolicyBinding> for EventSession<'a> {
 /// Whether two DNNs name the same data network, ignoring case. A DNN may be the full
 /// one or its Network Identifier only (TS 29.571 `Dnn`): the Operator Identifiers
 /// (TS 23.003 §9A) are compared when both have one.
-fn same_dnn(a: &str, b: &str) -> bool {
+pub(crate) fn same_dnn(a: &str, b: &str) -> bool {
     fn split(dnn: &str) -> (&str, Option<&str>) {
         // ".mnc<3 digits>.mcc<3 digits>.gprs"
         const LEN: usize = ".mnc001.mcc001.gprs".len();
