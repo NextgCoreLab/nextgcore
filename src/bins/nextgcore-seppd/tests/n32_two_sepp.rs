@@ -20,7 +20,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
-use nextgcore_sbi::test_support::{sbi_server_on_free_port, NfProcess, NfSpawn};
+use nextgcore_sbi::server::SbiServerConfig;
+use nextgcore_sbi::test_support::{
+    sbi_server_on_free_port, sbi_server_on_free_port_with, NfProcess, NfSpawn,
+};
 
 use nextgcore_seppd::context::{sepp_self, SecurityCapability};
 use nextgcore_seppd::jose::{b64url_decode, b64url_encode};
@@ -542,6 +545,64 @@ async fn the_answer_of_the_target_nf_keeps_its_headers() {
             let sent = sent.to_ascii_lowercase();
             assert!(sent.contains("x-to"), "{sent}");
             assert!(!sent.contains("x-forwarded-client-cert"), "{sent}");
+        }
+    }
+}
+
+/// #2941: bytes that are not UTF-8 reach the target NF and come back through two
+/// SEPPs in TLS mode, multipart included. In PRINS mode the multipart answer of
+/// an NF is an error for the consumer, not an answer without its parts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_multipart_body_crosses_two_sepps() {
+    const PARTS: &[u8] = b"--b\r\nContent-Type: application/json\r\n\r\n{\"n2\":\"a\"}\r\n\
+        --b\r\nContent-Id: a\r\nContent-Type: application/vnd.3gpp.ngap\r\n\r\n\
+        \x00\xff\x80\r\n--b--\r\n";
+    let _one = ONE_AT_A_TIME.lock().await;
+    let raw = |addr| SbiServerConfig {
+        raw_body: true,
+        ..SbiServerConfig::new(addr)
+    };
+    let (_nf, nf) = sbi_server_on_free_port_with(raw, |req: SbiRequest| async move {
+        let mut answer = SbiResponse::with_status(200);
+        // A request without a body is answered with the same parts.
+        let body = req.http.binary_content.unwrap_or(PARTS.into());
+        answer.http.binary_content = Some(body);
+        answer
+            .http
+            .set_header("Content-Type", "multipart/related; boundary=b");
+        answer
+    })
+    .await;
+    let headers = [
+        (
+            "3gpp-Sbi-Target-apiRoot".to_string(),
+            format!("http://{nf}"),
+        ),
+        (
+            "content-type".to_string(),
+            "multipart/related; boundary=b".to_string(),
+        ),
+    ];
+    for (name, prins, plmn, body) in [
+        ("sepp-m1.example.com", false, "999:75", Some(PARTS)),
+        ("sepp-m2.example.com", true, "999:76", None),
+    ] {
+        configure_local_sepp(!prins, prins);
+        let peer = ChildSepp::spawn(name, prins, plmn).await;
+        let outcome = initiate_n32c_handshake(name, &peer.api_root(), None, None)
+            .await
+            .expect("handshake");
+        let sent = &headers[..if prins { 1 } else { 2 }];
+        let answer = forward_via_n32f(outcome.node_id, "POST", "/x", sent, body, None)
+            .await
+            .expect("N32-f");
+        if prins {
+            assert_eq!(answer.status, 502);
+            let text = answer.http.content.unwrap();
+            assert!(text.contains("multipart"), "{text}");
+        } else {
+            assert_eq!(answer.status, 200);
+            assert_eq!(answer.http.binary_content.as_deref(), Some(PARTS));
         }
     }
 }

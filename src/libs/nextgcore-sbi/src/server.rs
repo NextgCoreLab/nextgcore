@@ -177,6 +177,11 @@ pub struct SbiServerConfig {
     /// without allocating the full body. Defaults to
     /// [`DEFAULT_MAX_REQUEST_BODY_SIZE`].
     pub max_request_body_size: usize,
+    /// Hand over the body of a request as it was received, for a proxy that sends
+    /// it on: `http.binary_content` has the bytes, `http.content` the same as
+    /// text if it is UTF-8, and `multipart/related` is not taken apart into
+    /// `http.parts`. Default `false`.
+    pub raw_body: bool,
     /// Cap on concurrent HTTP/2 streams per connection. `None` leaves hyper's
     /// own default in place. Defaults to
     /// `Some(`[`DEFAULT_MAX_CONCURRENT_STREAMS`]`)`.
@@ -233,6 +238,7 @@ impl Default for SbiServerConfig {
             oauth2_callback_exemptions: Vec::new(),
             oauth2_resource_scopes: None,
             max_request_body_size: DEFAULT_MAX_REQUEST_BODY_SIZE,
+            raw_body: false,
             max_concurrent_streams: Some(DEFAULT_MAX_CONCURRENT_STREAMS),
             max_frame_size: Some(DEFAULT_MAX_FRAME_SIZE),
             max_header_list_size: Some(DEFAULT_MAX_HEADER_LIST_SIZE),
@@ -757,6 +763,8 @@ struct SbiService<H: SbiRequestHandler> {
     /// Maximum request body size, in bytes, buffered before rejecting with
     /// 413 (T1.4).
     max_request_body_size: usize,
+    /// [`SbiServerConfig::raw_body`].
+    raw_body: bool,
     /// How long the peer has to send a request body (#2911).
     request_body_timeout: Duration,
     /// Counts the requests in progress on this connection (#2911).
@@ -798,6 +806,7 @@ impl<H: SbiRequestHandler> Clone for SbiService<H> {
             handler: self.handler.clone(),
             oauth: self.oauth.clone(),
             max_request_body_size: self.max_request_body_size,
+            raw_body: self.raw_body,
             request_body_timeout: self.request_body_timeout,
             activity: self.activity.clone(),
             tls_exporter_secret: self.tls_exporter_secret.clone(),
@@ -823,6 +832,7 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
         let handler = self.handler.clone();
         let oauth = self.oauth.clone();
         let max_body = self.max_request_body_size;
+        let raw_body = self.raw_body;
         let body_timeout = self.request_body_timeout;
         let in_progress = self.activity.request();
         let tls_exporter_secret = self.tls_exporter_secret.clone();
@@ -861,6 +871,7 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
             let mut sbi_request = match convert_request(
                 req,
                 max_body,
+                raw_body,
                 body_timeout,
                 tls_exporter_secret,
                 peer_cert_nf_instance_id,
@@ -1211,6 +1222,7 @@ pub fn path_segment_refusal(path: &str) -> Option<String> {
 async fn convert_request(
     req: Request<Incoming>,
     max_body_size: usize,
+    raw_body: bool,
     body_timeout: Duration,
     tls_exporter_secret: Option<Vec<u8>>,
     peer_cert_nf_instance_id: Option<String>,
@@ -1329,7 +1341,10 @@ async fn convert_request(
                 );
                 return Err(ConvertRequestError::BodyReadFailed);
             }
-            if !bytes.is_empty() {
+            if raw_body && !bytes.is_empty() {
+                http.content = std::str::from_utf8(&bytes).ok().map(str::to_string);
+                http.binary_content = Some(bytes);
+            } else if !bytes.is_empty() {
                 let multipart_content_type = http
                     .get_header(crate::constants::header::CONTENT_TYPE)
                     .filter(|ct| crate::multipart::is_multipart_related(ct))
@@ -1794,6 +1809,7 @@ impl SbiServer {
         // a consistently-configured HTTP/2 builder and per-request body cap
         // (T1.4) without borrowing `self`.
         let max_request_body_size = self.config.max_request_body_size;
+        let raw_body = self.config.raw_body;
         let http2_limits = Http2Limits::from_config(&self.config);
         // sbi-02: resolve the NF identity once for Server-header stamping.
         let server_identity = self.config.server_identity();
@@ -1955,6 +1971,7 @@ impl SbiServer {
                                                     handler: handler_ref,
                                                     oauth: oauth_ref,
                                                     max_request_body_size,
+                                                    raw_body,
                                                     request_body_timeout: http2_limits.connection.request_body_timeout,
                                                     activity: activity.clone(),
                                                     tls_exporter_secret,
@@ -1999,6 +2016,7 @@ impl SbiServer {
                                         handler: handler_ref,
                                         oauth: oauth_ref,
                                         max_request_body_size,
+                                        raw_body,
                                         request_body_timeout: http2_limits.connection.request_body_timeout,
                                         activity: activity.clone(),
                                         // No TLS on plaintext connections, so no
@@ -3040,6 +3058,64 @@ mod tests {
         assert_eq!(ok.status, 200);
 
         server.stop().await.expect("value expected");
+    }
+
+    /// With `raw_body` a handler and a caller get the bytes of a body as they
+    /// were sent. Without it both get what they got before: `multipart/related`
+    /// taken apart, and text. The size limit is the same.
+    #[tokio::test]
+    async fn raw_body_hands_over_the_bytes_that_were_sent() {
+        use crate::client::{SbiClient, SbiClientConfig};
+        use std::sync::Mutex;
+
+        const TYPE: &str = "multipart/related; boundary=\"own boundary\"";
+        const PARTS: &[u8] = b"--own boundary\r\nContent-Type: application/json\r\n\r\n{}\r\n\
+            --own boundary\r\nContent-Id: n1\r\nContent-Type: application/vnd.3gpp.5gnas\r\n\r\n\
+            \x7e\x00\xff\r\n--own boundary--\r\n";
+        for raw in [true, false] {
+            let seen = Arc::new(Mutex::new(Vec::<SbiRequest>::new()));
+            let keep = seen.clone();
+            let mut config = SbiServerConfig::default().with_max_request_body_size(256);
+            config.raw_body = raw;
+            let (server, port) = start_test_server(config, move |req: SbiRequest| {
+                let mut answer = SbiResponse::ok().with_header("Content-Type", TYPE);
+                answer.http.binary_content = Some(Bytes::from_static(PARTS));
+                keep.lock().unwrap().push(req);
+                async move { answer }
+            })
+            .await;
+            let mut config = SbiClientConfig::new("127.0.0.1", port);
+            config.raw_body = raw;
+            let client = SbiClient::new(config);
+            let post = |body: &[u8]| {
+                let mut request =
+                    SbiRequest::post("/x?a=%5B1%5D&a=2").with_header("Content-Type", TYPE);
+                request.http.binary_content = Some(Bytes::copy_from_slice(body));
+                client.send_request(request)
+            };
+            let answer = post(PARTS).await.expect("answer");
+            assert_eq!(post(&[0xff; 257]).await.expect("answer").status, 413);
+
+            let mut seen = std::mem::take(&mut *seen.lock().unwrap());
+            assert_eq!(seen.len(), 1, "the one over the limit is not handed over");
+            let request = seen.pop().unwrap();
+            assert_eq!(request.header.uri, "/x");
+            assert_eq!(request.header.query.as_deref(), Some("a=%5B1%5D&a=2"));
+            for http in [&request.http, &answer.http] {
+                if raw {
+                    assert_eq!(http.binary_content.as_deref(), Some(PARTS));
+                    assert_eq!(http.content, None, "not UTF-8");
+                    assert!(http.parts.is_empty());
+                } else {
+                    assert_eq!(http.binary_content, None);
+                    assert_eq!(http.content.as_deref(), Some("{}"));
+                    assert_eq!(http.parts.len(), 1);
+                    assert_eq!(http.parts[0].content_id.as_deref(), Some("n1"));
+                    assert_eq!(http.parts[0].data.as_ref(), b"\x7e\x00\xff");
+                }
+            }
+            server.stop().await.expect("stop");
+        }
     }
 
     /// #2481: the 413 for an oversize body carries the TS 29.500 Table 5.2.7.2-1

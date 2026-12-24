@@ -499,6 +499,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Modification, and its `Installed`, `Changed` and `Removed PCF PCC rule` lines name the UPF's
   SEID too; before, only the establishment's did. A log scrape that matches the zero-padded form
   must change.
+- **Bodies cross N32-f byte for byte in TLS mode** (#2941). A `multipart/related` body keeps its N1 and
+  N2 parts, and a body that is not UTF-8 is no longer dropped. In PRINS mode seppd refuses a multipart
+  body with an error instead of sending it without its parts: 415 for a request, 502 for an answer.
 - **seppd relays the headers of an answer** (#2940). `Location`, `ETag`, `Retry-After`, `Content-Type`,
   the `3gpp-Sbi-*` headers and every other end-to-end header reach the consumer NF in TLS and in PRINS
   mode; every answer was labelled `application/json` before. Each SEPP adds itself to `Via` (TS 29.500

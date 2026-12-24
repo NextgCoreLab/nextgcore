@@ -10,7 +10,7 @@ use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::security::{set_sbi_profile_override, SbiProfile};
 use nextgcore_sbi::server::{send_error, SbiServer, SbiServerConfig};
-use nextgcore_sbi::test_support::{free_port, sbi_server_on_free_port};
+use nextgcore_sbi::test_support::{free_port, sbi_server_on_free_port_with};
 
 use nextgcore_seppd::context::{sepp_self, PlmnId, SecurityCapability};
 use nextgcore_seppd::handshake_sm::HandshakeState;
@@ -46,11 +46,23 @@ fn reset_home(peer_api_root: &str) {
 /// The requests a server got, in order.
 type Seen = Arc<Mutex<Vec<SbiRequest>>>;
 
-/// A server that keeps every request and answers it with `answer`.
+/// A `multipart/related` body with an N2 part that is not UTF-8, in a form that
+/// no encoder here writes: preamble, other part headers, the JSON part last.
+const MULTIPART: &str = "multipart/related; boundary=\"b 1\"; type=\"application/json\"";
+const PARTS: &[u8] = b"preamble\r\n--b 1\r\nContent-Id: n2\r\nX-Other: 1\r\n\
+    Content-Type: application/vnd.3gpp.ngap\r\n\r\n\x00\xff\xfe\r\n\x80\r\n--b 1\r\n\
+    Content-Type: application/json\r\n\r\n{\"n2\":{\"contentId\":\"n2\"}}\r\n--b 1--\r\nend";
+
+/// A server that keeps every request, with the bytes of its body, and answers it
+/// with `answer`.
 async fn recorder(answer: fn(&SbiRequest) -> SbiResponse) -> (SbiServer, String, Seen) {
     let seen = Seen::default();
     let keep = seen.clone();
-    let (server, addr) = sbi_server_on_free_port(move |req: SbiRequest| {
+    let raw = |addr| SbiServerConfig {
+        raw_body: true,
+        ..SbiServerConfig::new(addr)
+    };
+    let (server, addr) = sbi_server_on_free_port_with(raw, move |req: SbiRequest| {
         let response = answer(&req);
         keep.lock().unwrap().push(req);
         async move { response }
@@ -64,8 +76,9 @@ async fn consumer() -> (SbiServer, SbiClient) {
     for _ in 0..5 {
         let at = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
         if let Ok(server) = start_sbi_server(SbiServerConfig::new(at)).await {
-            let nf = SbiClient::new(SbiClientConfig::new("127.0.0.1", at.port()));
-            return (server, nf);
+            let mut config = SbiClientConfig::new("127.0.0.1", at.port());
+            config.raw_body = true;
+            return (server, SbiClient::new(config));
         }
     }
     panic!("the consumer SBI server did not start");
@@ -307,4 +320,67 @@ async fn the_consumer_gets_the_headers_of_the_answer() {
         );
     }
     assert_eq!(seen.lock().unwrap().len(), 3, "no redirect was followed");
+}
+
+/// Every body crosses byte for byte, in both directions: a multipart body as it
+/// was written, one that is not UTF-8, and JSON with its spaces.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_crosses_byte_for_byte() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (_peer, root, seen) = recorder(|req| {
+        let mut answer = SbiResponse::with_status(200);
+        answer.http.binary_content = req.http.binary_content.clone();
+        let content_type = req.http.get_header("content-type").unwrap();
+        answer.http.set_header("Content-Type", content_type);
+        answer
+    })
+    .await;
+    reset_home(&root);
+    let (_sbi, nf) = consumer().await;
+    for (content_type, body) in [
+        (MULTIPART, PARTS),
+        ("application/octet-stream", &[0u8, 0xff, 0x80, b'\n'][..]),
+        // Not what it says it is, which is for the NF to find.
+        ("multipart/related", b"\xffno boundary"),
+        ("application/json", b"{ \"b\" : 1.0,\n\"a\":[ ] }"),
+    ] {
+        let mut request = SbiRequest::post("/nsmf-pdusession/v1/pdu-sessions");
+        request.http.binary_content = Some(body.to_vec().into());
+        request.http.set_header("Content-Type", content_type);
+        request
+            .http
+            .set_header("3gpp-Sbi-Target-apiRoot", REMOTE_NF);
+        let answer = nf.send_request(request).await.unwrap();
+        let sent = seen.lock().unwrap().pop().unwrap();
+        for http in [&sent.http, &answer.http] {
+            assert_eq!(http.binary_content.as_deref(), Some(body), "{content_type}");
+            let got = http.get_header("content-type").map(String::as_str);
+            assert_eq!(got, Some(content_type));
+        }
+    }
+}
+
+/// In PRINS mode a multipart body is refused, and not sent without its parts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_multipart_body_is_refused_in_prins_mode() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (_peer, root, seen) = recorder(|_| SbiResponse::with_status(204)).await;
+    reset_home(&root);
+    {
+        let ctx = sepp_self();
+        let c = ctx.read().unwrap();
+        let mut node = c.node_find_by_receiver(PEER).unwrap();
+        node.negotiated_security_scheme = SecurityCapability::Prins;
+        c.node_update(&node);
+    }
+    let (_sbi, nf) = consumer().await;
+    let mut request = SbiRequest::post("/nsmf-pdusession/v1/pdu-sessions");
+    request.http.binary_content = Some(PARTS.to_vec().into());
+    request.http.set_header("Content-Type", MULTIPART);
+    request
+        .http
+        .set_header("3gpp-Sbi-Target-apiRoot", REMOTE_NF);
+    let answer = nf.send_request(request).await.unwrap();
+    assert_eq!(answer.status, 415, "{:?}", answer.http.content);
+    assert!(seen.lock().unwrap().is_empty(), "not sent");
 }

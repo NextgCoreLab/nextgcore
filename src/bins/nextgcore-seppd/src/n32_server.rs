@@ -93,6 +93,7 @@ pub async fn start_n32_listener(
 ) -> Result<SbiServer, String> {
     let mut config = SbiServerConfig::with_host_port(host, port).map_err(|e| e.to_string())?;
     config = config.with_interface("n32");
+    config.raw_body = true;
 
     let mut mtls_on = false;
     if let Some(tls_cfg) = tls {
@@ -841,7 +842,7 @@ async fn handle_tls_mode_request(request: &HttpRequest) -> HttpResponse {
         method: request.header.method.clone(),
         url: path_and_query(request),
         headers,
-        body: request.http.content.clone().map(String::into_bytes),
+        body: body_of(&request.http),
         // Of PRINS mode only.
         message_id: String::new(),
     };
@@ -858,10 +859,29 @@ async fn handle_tls_mode_request(request: &HttpRequest) -> HttpResponse {
     for (name, value) in headers {
         answer.http.set_header(name, value);
     }
-    if let Some(text) = body.and_then(|body| String::from_utf8(body).ok()) {
-        answer.http.set_content(text);
-    }
+    answer.http.binary_content = body.map(Into::into);
     answer
+}
+
+/// The body of a message, byte for byte.
+fn body_of(http: &nextgcore_sbi::message::SbiHttpMessage) -> Option<Vec<u8>> {
+    match &http.binary_content {
+        Some(bytes) => Some(bytes.to_vec()),
+        None => http.content.clone().map(String::into_bytes),
+    }
+}
+
+/// Whether these headers announce a multipart body. In PRINS mode each part is a
+/// payload element of its own (TS 29.573 Table 6.1.5.3.6-1, `MULTIPART_BINARY`),
+/// which this SEPP does not write or read yet.
+fn is_multipart<'a>(headers: impl IntoIterator<Item = (&'a String, &'a String)>) -> bool {
+    headers.into_iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-type")
+            && value
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("multipart/")
+    })
 }
 
 /// The SEPP that a `Via` value names last: the one that sent the message
@@ -1328,7 +1348,15 @@ async fn forward_and_protect_response(
     prins_ctx: &prins::PrinsContext,
     rec: prins::ReconstructedRequest,
 ) -> HttpResponse {
-    let (status, resp_headers, resp_body) = forward_to_target_nf(&rec).await;
+    let (mut status, mut resp_headers, mut resp_body) = forward_to_target_nf(&rec).await;
+    if is_multipart(resp_headers.iter().map(|(name, value)| (name, value))) {
+        log::warn!("N32-f: the target NF answered {status} with a multipart body, not relayed");
+        (status, resp_headers, resp_body) = problem_response(
+            502,
+            "The target NF processed the request; its answer has a multipart body, which this \
+             SEPP does not carry in PRINS mode",
+        );
+    }
     let answer = prins::protect_response_message(
         prins_ctx,
         &rec.message_id,
@@ -1485,6 +1513,7 @@ impl N32fForwardPolicy {
             .with_connect_timeout(N32_CONNECT_TIMEOUT)
             .with_request_timeout(N32_REQUEST_TIMEOUT)
             .with_https();
+        config.raw_body = true;
         config.ca_cert = Some(self.tls.ca_cert.clone());
         config.client_cert = self.tls.client_cert.clone();
         config.client_key = self.tls.client_key.clone();
@@ -1733,16 +1762,12 @@ async fn forward_to_target_nf_under(
     if let Some(via) = own_via() {
         request.http.append_header("Via", via);
     }
-    if let Some(body) = &rec.body {
-        if let Ok(s) = String::from_utf8(body.clone()) {
-            request.http.set_content(s);
-        }
-    }
+    request.http.binary_content = rec.body.clone().map(Into::into);
 
     match client.send_request(request).await {
         Ok(resp) => {
             let headers = relayed_response_headers(&resp.http.headers);
-            let body = resp.http.content.map(|c| c.into_bytes());
+            let body = body_of(&resp.http);
             (resp.status, headers, body)
         }
         Err(e) => {
@@ -1866,6 +1891,7 @@ fn n32_client_with(
     let mut config = nextgcore_sbi::client::SbiClientConfig::new(&host, port)
         .with_connect_timeout(N32_CONNECT_TIMEOUT)
         .with_request_timeout(N32_REQUEST_TIMEOUT);
+    config.raw_body = true;
     if https {
         config = config.with_https();
         if let Some(name) = server_name {
@@ -2166,8 +2192,8 @@ fn prins_answer(
                 restored.http.set_header(name, value);
             }
             if let Some(body) = rec.body {
-                let text = String::from_utf8_lossy(&body).into_owned();
-                restored.http.set_content(text);
+                restored.http.content = String::from_utf8(body.clone()).ok();
+                restored.http.binary_content = Some(body.into());
             }
             Ok(restored)
         }
@@ -2235,10 +2261,7 @@ async fn forward_in_tls_mode(
     if by_header {
         request.http.set_header(TARGET_APIROOT, target);
     }
-    if let Some(body) = body {
-        let text = String::from_utf8(body.to_vec()).map_err(|_| "the body is not text")?;
-        request.http.set_content(text);
-    }
+    request.http.binary_content = body.map(|body| body.to_vec().into());
     client
         .send_request(request)
         .await
@@ -2363,7 +2386,8 @@ pub fn check_n32_transport(
 
 /// Start the consumer-facing SBI server on `host:port` with `config` from
 /// [`sbi_server_config`]. Returns the handle the caller stops on shutdown.
-pub async fn start_sbi_server(config: SbiServerConfig) -> Result<SbiServer, String> {
+pub async fn start_sbi_server(mut config: SbiServerConfig) -> Result<SbiServer, String> {
+    config.raw_body = true;
     let (host, port) = (config.addr.ip(), config.addr.port());
     let server = SbiServer::new(config);
     server
@@ -2533,7 +2557,16 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
     if let Err(refused) = state_originating_network(&mut headers, production) {
         return *refused;
     }
-    let body = request.http.content.clone().map(|c| c.into_bytes());
+    let prins = node.negotiated_security_scheme == SecurityCapability::Prins;
+    if prins && is_multipart(&request.http.headers) {
+        return send_error(
+            415,
+            "Unsupported Media Type",
+            "This SEPP does not carry a multipart body in PRINS mode",
+            None,
+        );
+    }
+    let body = body_of(&request.http);
     // Not logged: the query can have subscriber identifiers in it.
     let url = path_and_query(&request);
 
@@ -2547,6 +2580,9 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
             );
             let headers = relayed_response_headers(&answer.http.headers);
             answer.http.headers = headers.into_iter().collect();
+            if answer.http.binary_content.is_some() {
+                answer.http.content = None;
+            }
             answer
         }
         Err(ForwardError::NotSent(e)) => {
