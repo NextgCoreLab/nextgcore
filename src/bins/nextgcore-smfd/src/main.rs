@@ -73,6 +73,7 @@ mod reconcile; // #1875: parked release-side cleanups, retried until delivered
 mod restoration; // #193: restoration signalling for resources the UPF no longer holds
 mod session_extensions; // #199-#201: IPv6 dual-stack, SSC modes, Ethernet PDU
 mod session_metrics; // #1368: PDU session establishment counters (TS 28.552 §5.3.1)
+mod session_modification;
 pub mod slicing; // Rel-17: per-slice QoS profiles
 mod smf_sm;
 mod state_writer; // #3232: the durable state is written off the request path
@@ -7858,6 +7859,18 @@ fn record_serving_amf(sm_context_ref: &str, serving_nf_id: &str, status_uri: &st
 
 /// Activate the user plane of an SM context toward the gNB the answer goes to.
 async fn activate_user_plane(sm_context_ref: &str) -> SbiResponse {
+    // #2661, TS 24.501 §6.3.3.5 d): "the SMF shall not re-establish the user-plane
+    // resources for the PDU session".
+    if session_modification::release_running(sm_context_ref).is_some() {
+        log::info!("ref={sm_context_ref}: no UP activation, the session is being released");
+        return eps_to_5gs::sm_context_update_error_with(
+            500,
+            "SYSTEM_FAILURE",
+            "the PDU session is being released",
+            serde_json::json!({ "upCnxState": "DEACTIVATED" }),
+            None,
+        );
+    }
     // #518 / TS 29.502 §5.2.2.3.2.2, TS 23.502 §4.2.3.2 step 4-5: the AMF
     // re-activates the user plane of a session whose UE came back from
     // CM-IDLE. The SMF answers ACTIVATING with the N2 SM information the
@@ -7904,6 +7917,224 @@ async fn activate_user_plane(sm_context_ref: &str) -> SbiResponse {
         mark_up_cnx_state(sm_context_ref, context::UpCnxState::Activating);
     }
     resp
+}
+
+/// A PDU SESSION MODIFICATION REQUEST of the UE, with or without an `n2SmInfoType`: the
+/// PCF authorises it, the UPF gets the QoS, and the UE and the NG-RAN are told under
+/// T3591 (TS 24.501 §6.4.2.3: "the SMF shall perform the network-requested PDU session
+/// modification procedure").
+async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> SbiResponse {
+    let Some(hdr) = policy::parse_n1_sm_header(n1_sm_msg) else {
+        return eps_to_5gs::sm_context_error(403, "N1_SM_ERROR", "n1SmMsg is not a 5GSM message");
+    };
+    if let Some(answer) = refuse_by_pti(sm_context_ref, &hdr) {
+        return answer;
+    }
+    let binding = lookup_policy_binding(sm_context_ref);
+    let psi = binding.as_ref().map(|b| b.psi).unwrap_or_else(|| {
+        context::sm_context_ref_index(sm_context_ref)
+            .and_then(|i| u8::try_from(i).ok())
+            .unwrap_or(1)
+    });
+    let pti = hdr.pti;
+    log::info!(
+        "SM Context Update (UE modification): PSI={psi}, PTI={pti}, msg=0x{:02x}",
+        hdr.message_type
+    );
+
+    // Re-authorize via PCF (trigger RES_MO_RE, TS 29.512 §4.2.4)
+    //
+    // #1399: the answer is a delta (TS 29.512 §4.2.6.1), merged onto what the
+    // session enforces when it is applied: under the policy-apply lock, taken
+    // only after the PCF has answered (as the SE_AMBR_CH arm, #1387 review
+    // m1), and onto the binding read under it, so an UpdateNotify applied
+    // while the update was in flight is the base, not overwritten.
+    let mut _applying = None;
+    // #1573: the merged decision as a whole (Session-AMBR, default 5QI, ARP),
+    // with the binding it is merged onto. TS 29.512 §4.2.2.5 / §4.2.2.6: "the
+    // SMF shall apply" the authorised Session-AMBR and default QoS "towards the
+    // access network, the UE and the UPF".
+    let (decision, enforced) = match binding.as_ref() {
+        Some(b) => {
+            let mut answer = None;
+            if let Some(ref pol_id) = b.sm_policy_id {
+                match policy::resolve_pcf_endpoint().await {
+                    Some(pcf) => {
+                        // #310: no `subsSessAmbr`. A UE-initiated resource
+                        // modification reports no subscription change, and
+                        // restating an unchanged subscribed value would have
+                        // the PCF re-evaluate a bound that did not move.
+                        match policy::sm_policy_update(&pcf, pol_id, &["RES_MO_RE"], None, None)
+                            .await
+                        {
+                            Ok(json) => answer = Some(json),
+                            Err(policy::PolicyError::Rejected { status, detail }) => {
+                                // Abnormal path: PCF rejects the
+                                // modification → 403 + 5GSM cause 29, in a
+                                // PDU SESSION MODIFICATION REJECT (#1590,
+                                // TS 24.501 §6.4.2.4.1). Before, an
+                                // ESTABLISHMENT REJECT (0xC3) answered it.
+                                log::error!(
+                                    "PCF rejected SM policy update (status={status}): {detail}"
+                                );
+                                return sm_context_modification_reject(
+                                    403,
+                                    "SUBSCRIPTION_DENIED",
+                                    psi,
+                                    pti,
+                                    policy::gsm_cause::USER_AUTHENTICATION_OR_AUTHORIZATION_FAILED,
+                                );
+                            }
+                            Err(e) => {
+                                log::warn!("SM policy update failed ({e}) — keeping current QoS");
+                            }
+                        }
+                    }
+                    None => log::warn!("PCF unresolved — keeping current QoS"),
+                }
+            }
+            // #1565 review: on every arm, the answer, a PCF failure or no
+            // PCF, so a "keep current QoS" outcome keeps what the session
+            // enforces NOW, not the binding read before the await (which an
+            // UpdateNotify applied meanwhile has replaced).
+            _applying = Some(SmContextLock::acquire(policy_apply_locks(), sm_context_ref).await);
+            let enforced = lookup_policy_binding(sm_context_ref).unwrap_or_else(|| b.clone());
+            let decision = match answer {
+                Some(json) => {
+                    policy::merge_sm_policy_decision(enforced_policy_decision(&enforced), &json)
+                }
+                None => enforced_policy_decision(&enforced),
+            };
+            apply_qos_monitoring_policy(sm_context_ref, &decision);
+            (decision, Some(enforced))
+        }
+        None => {
+            log::warn!("No policy binding for ref={sm_context_ref} — applying config-default QoS");
+            (policy::PolicyDecision::config_default(), None)
+        }
+    };
+    let qfi = enforced
+        .as_ref()
+        .map_or_else(|| decision.default_qfi(), |b| b.qfi);
+    let (ambr_ul, ambr_dl) = (decision.sess_ambr_ul_bps, decision.sess_ambr_dl_bps);
+
+    // Apply the authorized QoS to the N4 session QER
+    let mut pcc_sdf = PccSdfOutcome::default();
+    if let Some(seid) = lookup_upf_seid(sm_context_ref) {
+        let dscp = enforced.as_ref().and_then(|b| {
+            transport_marking::changed(b, decision.def_five_qi, decision.arp_priority_level)
+        });
+        let smf_seid = smf_n4_seid_for(sm_context_ref);
+        if let Err(e) = pfcp_update_session_qer(smf_seid, seid, qfi, ambr_ul, ambr_dl, dscp).await {
+            log::error!("{e}");
+            return eps_to_5gs::sm_context_error(
+                504,
+                "UPF_NOT_RESPONDING",
+                "the UPF did not apply the modification",
+            );
+        }
+        if let Some(ref enf) = enforced {
+            pcc_sdf = apply_pcc_sdf(sm_context_ref, enf, &decision, seid).await;
+        }
+    } else {
+        log::warn!("No PFCP session found for modification: ref={sm_context_ref}");
+    }
+
+    if let Some(ref enforced) = enforced {
+        session_modification::store_decision(sm_context_ref, &decision, &mut pcc_sdf, enforced);
+    }
+    drop(_applying);
+    if let Some(pol_id) = enforced.as_ref().and_then(|b| b.sm_policy_id.as_deref()) {
+        spawn_pcc_rule_report(
+            sm_context_ref,
+            pol_id,
+            pcc_sdf.rule_reports,
+            pcc_sdf.allocated,
+        );
+    }
+
+    // N1: PDU Session Modification Command (PTI echoed, authorized AMBR); N2:
+    // real-APER PDUSessionResourceModifyRequestTransfer (TS 38.413 clause
+    // 9.3.4.3) carrying the re-authorized Session-AMBR and the QoS flow to
+    // modify; the gNB decodes it with its strict APER decoder -- a hand-rolled
+    // blob is rejected (smfd#2). #1573: a changed default 5QI or ARP goes in
+    // both legs, as the PCF-notify path sends it ([`default_flow_modification_legs`]):
+    // the 5QI as the flow's QoS flow description in N1, both in N2's QoS Flow
+    // Level QoS Parameters.
+    let after = enforced
+        .as_ref()
+        .and_then(|_| lookup_policy_binding(sm_context_ref));
+    let qos_changed = enforced
+        .as_ref()
+        .zip(after.as_ref())
+        .filter(|(before, after)| {
+            (before.five_qi, before.arp_priority_level) != (after.five_qi, after.arp_priority_level)
+        });
+    let legs = match qos_changed {
+        Some((before, after)) => default_flow_modification_legs(
+            sm_context_ref,
+            after,
+            pti,
+            before.five_qi != after.five_qi,
+        )
+        .map(|legs| (legs.n1, legs.n2, legs.paged)),
+        None => build_modify_request_transfer(qfi, ambr_dl, ambr_ul).map(|n2| {
+            (
+                policy::build_modification_command(psi, pti, ambr_dl, ambr_ul),
+                n2,
+                None,
+            )
+        }),
+    };
+    let (n1_mod_cmd, n2_sm_info, paged) = match legs {
+        Ok(legs) => legs,
+        Err(e) => {
+            log::error!("Failed to encode PDUSessionResourceModifyRequestTransfer: {e:?}");
+            return eps_to_5gs::sm_context_error(
+                500,
+                "SYSTEM_FAILURE",
+                "N2 SM information encode failed",
+            );
+        }
+    };
+
+    // The release that began while the PCF or the UPF was asked goes on alone.
+    if session_modification::release_running(sm_context_ref).is_some() {
+        log::info!("ref={sm_context_ref}: being released, the modification ends here");
+        return SbiResponse::with_status(204);
+    }
+    // The NG-RAN has nothing to modify for a session without a User Plane
+    // connection (TS 23.502 §4.3.3.2 step 3a).
+    let n2_sm_info = up_connection_active(sm_context_ref).then_some(n2_sm_info);
+    // #2660: TS 24.501 §6.4.2.3, §6.3.2.2.
+    if let Some(ref enforced) = enforced {
+        arm_gsm_timer_with_n2(
+            sm_context_ref,
+            timer::SmfTimerId::T3591,
+            &n1_mod_cmd,
+            &enforced.supi,
+            psi,
+            enforced.sm_context_status_uri.as_deref(),
+            n2_sm_info.clone().map(|transfer| GsmN2 {
+                transfer,
+                kind: GsmN2Kind::ModifyRequest,
+                paged,
+                qos_monitoring: false,
+                before: Some(session_modification::DefaultQos::of(enforced)),
+            }),
+        );
+    }
+    // N1 (PDU Session Modification Command) + N2 (QoS flow mod) carried
+    // as multipart/related binary parts referenced by RefToBinaryData.
+    match n2_sm_info {
+        Some(n2_sm_info) => sbi_response_with_n1_n2(
+            200,
+            serde_json::json!({ "n2SmInfoType": "PDU_RES_MOD_REQ" }),
+            &n1_mod_cmd,
+            &n2_sm_info,
+        ),
+        None => sbi_response_with_n1(200, serde_json::json!({}), &n1_mod_cmd),
+    }
 }
 
 /// Answer `upCnxState: ACTIVATING` (#518, TS 29.502 §5.2.2.3.2.2): rebuild the
@@ -8823,17 +9054,27 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
         "PDU_RES_SETUP_RSP" | "PATH_SWITCH_REQ" => {
             // #2761: End Markers only at a path switch of an active user plane. A setup
             // response follows an AN release, or a re-activation that gave up the old
-            // tunnel. Read before the state changes.
+            // tunnel.
             let end_marker = n2_sm_info_type == "PATH_SWITCH_REQ"
                 && an_tunnel_in_use(up_cnx_state_of(sm_context_ref));
-            // #540: the gNB holds the session's user plane again -- after
-            // establishment, a Service Request re-activation or a path switch.
-            mark_up_cnx_state(sm_context_ref, context::UpCnxState::Activated);
+            // #2662: an activation that fails here leaves the session DEACTIVATED (TS
+            // 29.502 §5.2.2.3.2.2 step 3), else a Downlink Data Report pages nobody. A
+            // path switch that fails changes nothing: the UPF still forwards to the
+            // source gNB, and the state stays.
+            let activating = n2_sm_info_type == "PDU_RES_SETUP_RSP";
+            let failed = |mut answer: serde_json::Value| {
+                if activating {
+                    mark_up_cnx_state(sm_context_ref, context::UpCnxState::Deactivated);
+                    answer["upCnxState"] = "DEACTIVATED".into();
+                }
+                answer
+            };
             // N2 SM transfer: multipart ngap part (RefToBinaryData) or legacy
             // base64 string — `resolve_binary_ref` accepts both.
             let Some(n2_bytes) = resolve_binary_ref(request, &req_body["n2SmInfo"]) else {
                 // #1144 round 2 C: absent is a missing IE (400); present but
                 // unreadable is erroneous SM information (403).
+                failed(serde_json::json!({}));
                 return missing_or_erroneous(&req_body["n2SmInfo"], "n2SmInfo", "N2_SM_ERROR");
             };
 
@@ -8845,10 +9086,12 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                 decode_setup_response_dl_endpoint(&n2_bytes)
             };
             let Some((gnb_teid, gnb_addr, qfi)) = endpoint else {
-                return eps_to_5gs::sm_context_error(
+                return eps_to_5gs::sm_context_update_error_with(
                     403,
                     "N2_SM_ERROR",
                     "could not decode gNB DL F-TEID from N2 SM transfer",
+                    failed(serde_json::json!({})),
+                    None,
                 );
             };
 
@@ -8873,7 +9116,7 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                     500,
                     "SYSTEM_FAILURE",
                     "no N4 session for this SM context",
-                    serde_json::json!({ "upCnxState": "DEACTIVATED" }),
+                    failed(serde_json::json!({})),
                     None,
                 );
             };
@@ -8891,6 +9134,9 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                     log::info!(
                         "PFCP Session Modified: DL FAR activated with gNB TEID=0x{gnb_teid:08x}"
                     );
+                    // #540: the gNB holds the session's user plane again -- after
+                    // establishment, a Service Request re-activation or a path switch.
+                    mark_up_cnx_state(sm_context_ref, context::UpCnxState::Activated);
                     // #1390: a QOS_MON subscription covering the session, not yet
                     // installed on it, is now. After an Xn path switch the new gNB
                     // is asked to measure again (review m6).
@@ -8907,7 +9153,7 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                         504,
                         "UPF_NOT_RESPONDING",
                         "the UPF did not activate the downlink",
-                        serde_json::json!({ "upCnxState": "DEACTIVATED" }),
+                        failed(serde_json::json!({})),
                         None,
                     );
                 }
@@ -9012,252 +9258,7 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                 // unreadable is erroneous SM information (403).
                 return missing_or_erroneous(&req_body["n1SmMsg"], "n1SmMsg", "N1_SM_ERROR");
             };
-            let Some(hdr) = policy::parse_n1_sm_header(&n1_sm_msg) else {
-                return eps_to_5gs::sm_context_error(
-                    403,
-                    "N1_SM_ERROR",
-                    "n1SmMsg is not a 5GSM message",
-                );
-            };
-            if let Some(answer) = refuse_by_pti(sm_context_ref, &hdr) {
-                return answer;
-            }
-            let binding = lookup_policy_binding(sm_context_ref);
-            let psi = binding.as_ref().map(|b| b.psi).unwrap_or_else(|| {
-                context::sm_context_ref_index(sm_context_ref)
-                    .and_then(|i| u8::try_from(i).ok())
-                    .unwrap_or(1)
-            });
-            let pti = hdr.pti;
-            log::info!(
-                "SM Context Update (UE modification): PSI={psi}, PTI={pti}, msg=0x{:02x}",
-                hdr.message_type
-            );
-
-            // Re-authorize via PCF (trigger RES_MO_RE, TS 29.512 §4.2.4)
-            //
-            // #1399: the answer is a delta (TS 29.512 §4.2.6.1), merged onto what the
-            // session enforces when it is applied: under the policy-apply lock, taken
-            // only after the PCF has answered (as the SE_AMBR_CH arm, #1387 review
-            // m1), and onto the binding read under it, so an UpdateNotify applied
-            // while the update was in flight is the base, not overwritten.
-            let mut _applying = None;
-            // #1573: the merged decision as a whole (Session-AMBR, default 5QI, ARP),
-            // with the binding it is merged onto. TS 29.512 §4.2.2.5 / §4.2.2.6: "the
-            // SMF shall apply" the authorised Session-AMBR and default QoS "towards the
-            // access network, the UE and the UPF".
-            let (decision, enforced) = match binding.as_ref() {
-                Some(b) => {
-                    let mut answer = None;
-                    if let Some(ref pol_id) = b.sm_policy_id {
-                        match policy::resolve_pcf_endpoint().await {
-                            Some(pcf) => {
-                                // #310: no `subsSessAmbr`. A UE-initiated resource
-                                // modification reports no subscription change, and
-                                // restating an unchanged subscribed value would have
-                                // the PCF re-evaluate a bound that did not move.
-                                match policy::sm_policy_update(
-                                    &pcf,
-                                    pol_id,
-                                    &["RES_MO_RE"],
-                                    None,
-                                    None,
-                                )
-                                .await
-                                {
-                                    Ok(json) => answer = Some(json),
-                                    Err(policy::PolicyError::Rejected { status, detail }) => {
-                                        // Abnormal path: PCF rejects the
-                                        // modification → 403 + 5GSM cause 29, in a
-                                        // PDU SESSION MODIFICATION REJECT (#1590,
-                                        // TS 24.501 §6.4.2.4.1). Before, an
-                                        // ESTABLISHMENT REJECT (0xC3) answered it.
-                                        log::error!(
-                                            "PCF rejected SM policy update (status={status}): {detail}"
-                                        );
-                                        return sm_context_modification_reject(
-                                            403,
-                                            "SUBSCRIPTION_DENIED",
-                                            psi,
-                                            pti,
-                                            policy::gsm_cause::USER_AUTHENTICATION_OR_AUTHORIZATION_FAILED,
-                                        );
-                                    }
-                                    Err(e) => {
-                                        log::warn!(
-                                            "SM policy update failed ({e}) — keeping current QoS"
-                                        );
-                                    }
-                                }
-                            }
-                            None => log::warn!("PCF unresolved — keeping current QoS"),
-                        }
-                    }
-                    // #1565 review: on every arm, the answer, a PCF failure or no
-                    // PCF, so a "keep current QoS" outcome keeps what the session
-                    // enforces NOW, not the binding read before the await (which an
-                    // UpdateNotify applied meanwhile has replaced).
-                    _applying =
-                        Some(SmContextLock::acquire(policy_apply_locks(), sm_context_ref).await);
-                    let enforced =
-                        lookup_policy_binding(sm_context_ref).unwrap_or_else(|| b.clone());
-                    let decision = match answer {
-                        Some(json) => policy::merge_sm_policy_decision(
-                            enforced_policy_decision(&enforced),
-                            &json,
-                        ),
-                        None => enforced_policy_decision(&enforced),
-                    };
-                    apply_qos_monitoring_policy(sm_context_ref, &decision);
-                    (decision, Some(enforced))
-                }
-                None => {
-                    log::warn!(
-                        "No policy binding for ref={sm_context_ref} — applying config-default QoS"
-                    );
-                    (policy::PolicyDecision::config_default(), None)
-                }
-            };
-            let qfi = enforced
-                .as_ref()
-                .map_or_else(|| decision.default_qfi(), |b| b.qfi);
-            let (ambr_ul, ambr_dl) = (decision.sess_ambr_ul_bps, decision.sess_ambr_dl_bps);
-
-            // Apply the authorized QoS to the N4 session QER
-            let mut pcc_sdf = PccSdfOutcome::default();
-            if let Some(seid) = lookup_upf_seid(sm_context_ref) {
-                if let Err(e) = pfcp_update_session_qer(
-                    smf_n4_seid_for(sm_context_ref),
-                    seid,
-                    qfi,
-                    ambr_ul,
-                    ambr_dl,
-                    enforced.as_ref().and_then(|b| {
-                        transport_marking::changed(
-                            b,
-                            decision.def_five_qi,
-                            decision.arp_priority_level,
-                        )
-                    }),
-                )
-                .await
-                {
-                    log::error!("{e}");
-                    return eps_to_5gs::sm_context_error(
-                        504,
-                        "UPF_NOT_RESPONDING",
-                        "the UPF did not apply the modification",
-                    );
-                }
-                if let Some(ref enf) = enforced {
-                    pcc_sdf = apply_pcc_sdf(sm_context_ref, enf, &decision, seid).await;
-                }
-            } else {
-                log::warn!("No PFCP session found for modification: ref={sm_context_ref}");
-            }
-
-            // #1573: the merged decision is persisted whole, as the UpdateNotify path
-            // does: the Session-AMBR, the default 5QI and its ARP in the binding (a
-            // re-activation rebuilds the setup transfer from it), and the Session-AMBR
-            // on the session too (the Retrieve and the EPS interworking encoders read
-            // it). Before, only the binding's AMBR was written, and only with an N4
-            // session.
-            if enforced.is_some() {
-                if let Ok(ctx) = smf_self().read() {
-                    if let Ok(mut bindings) = ctx.policy_bindings.write() {
-                        if let Some(b) = bindings.get_mut(sm_context_ref) {
-                            b.ambr_ul_bps = ambr_ul;
-                            b.ambr_dl_bps = ambr_dl;
-                            b.five_qi = decision.def_five_qi;
-                            b.arp_priority_level = decision.arp_priority_level;
-                            // #2315: the whole ARP, merged like its level.
-                            b.def_arp = decision.def_arp.clone();
-                            // #2313: merged onto the binding's, or the binding's own;
-                            // #2315: those the UPF did not take as they were.
-                            if let Some(ref enf) = enforced {
-                                b.pcc_decisions =
-                                    pcc_sdf.held_decisions(&decision.pcc_decisions, enf);
-                            }
-                            // #2315: what the UPF accepted.
-                            if let Some(rules) = pcc_sdf.installed.take() {
-                                b.pcc_sdf = rules;
-                            }
-                            if let Some(u) = pcc_sdf.unconfirmed.take() {
-                                b.pcc_sdf_unconfirmed = u;
-                            }
-                        }
-                    }
-                    ctx.sess_modify_by_sm_context_ref(sm_context_ref, |sess| {
-                        sess.session_ambr = context::SessionAmbr {
-                            uplink: ambr_ul,
-                            downlink: ambr_dl,
-                        };
-                    });
-                    // Issue #191: durable too, not just in memory.
-                    ctx.persist();
-                }
-            }
-            drop(_applying);
-            if let Some(pol_id) = enforced.as_ref().and_then(|b| b.sm_policy_id.as_deref()) {
-                spawn_pcc_rule_report(
-                    sm_context_ref,
-                    pol_id,
-                    pcc_sdf.rule_reports,
-                    pcc_sdf.allocated,
-                );
-            }
-
-            // N1: PDU Session Modification Command (PTI echoed, authorized AMBR); N2:
-            // real-APER PDUSessionResourceModifyRequestTransfer (TS 38.413 clause
-            // 9.3.4.3) carrying the re-authorized Session-AMBR and the QoS flow to
-            // modify; the gNB decodes it with its strict APER decoder -- a hand-rolled
-            // blob is rejected (smfd#2). #1573: a changed default 5QI or ARP goes in
-            // both legs, as the PCF-notify path sends it ([`default_flow_modification_legs`]):
-            // the 5QI as the flow's QoS flow description in N1, both in N2's QoS Flow
-            // Level QoS Parameters.
-            let after = enforced
-                .as_ref()
-                .and_then(|_| lookup_policy_binding(sm_context_ref));
-            let qos_changed = enforced
-                .as_ref()
-                .zip(after.as_ref())
-                .filter(|(before, after)| {
-                    (before.five_qi, before.arp_priority_level)
-                        != (after.five_qi, after.arp_priority_level)
-                });
-            let legs = match qos_changed {
-                Some((before, after)) => default_flow_modification_legs(
-                    sm_context_ref,
-                    after,
-                    pti,
-                    before.five_qi != after.five_qi,
-                )
-                .map(|legs| (legs.n1, legs.n2)),
-                None => build_modify_request_transfer(qfi, ambr_dl, ambr_ul).map(|n2| {
-                    (
-                        policy::build_modification_command(psi, pti, ambr_dl, ambr_ul),
-                        n2,
-                    )
-                }),
-            };
-            let (n1_mod_cmd, n2_sm_info) = match legs {
-                Ok(legs) => legs,
-                Err(e) => {
-                    log::error!("Failed to encode PDUSessionResourceModifyRequestTransfer: {e:?}");
-                    return eps_to_5gs::sm_context_error(
-                        500,
-                        "SYSTEM_FAILURE",
-                        "N2 SM information encode failed",
-                    );
-                }
-            };
-
-            // N1 (PDU Session Modification Command) + N2 (QoS flow mod) carried
-            // as multipart/related binary parts referenced by RefToBinaryData.
-            let response_body = serde_json::json!({
-                "n2SmInfoType": "PDU_RES_MOD_REQ"
-            });
-            sbi_response_with_n1_n2(200, response_body, &n1_mod_cmd, &n2_sm_info)
+            ue_requested_modification(sm_context_ref, &n1_sm_msg).await
         }
 
         // gNB confirmed a modification / released resources / reported
@@ -9266,8 +9267,12 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
             log::info!(
                 "SM Context Update ({n2_sm_info_type}) acknowledged for ref={sm_context_ref}"
             );
-            if n2_sm_info_type == "PDU_RES_REL_RSP" {
-                drop_release_n2_from_t3592(sm_context_ref);
+            match n2_sm_info_type {
+                "PDU_RES_REL_RSP" => {
+                    drop_release_n2_from_t3592(sm_context_ref);
+                }
+                "PDU_RES_MOD_RSP" => session_modification::accepted_by_ran(sm_context_ref),
+                _ => {}
             }
             SbiResponse::with_status(200)
                 .with_body(serde_json::json!({}).to_string(), "application/json")
@@ -9278,6 +9283,12 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
             let up_cnx_state = req_body["upCnxState"].as_str().unwrap_or("");
             if up_cnx_state == "DEACTIVATED" {
                 // UE went idle: buffer downlink traffic at the UPF
+                //
+                // #540: record it. The Downlink Data Report handler pages only for a
+                // session whose UP connection is DEACTIVATED (TS 29.244 §7.5.8.2). #2662:
+                // also when the UPF does not answer: it may have applied the change, and
+                // DEACTIVATED is what the AMF is told either way.
+                mark_up_cnx_state(sm_context_ref, context::UpCnxState::Deactivated);
                 if let Some(upf_seid) = lookup_upf_seid(sm_context_ref) {
                     if let Err(e) =
                         pfcp_deactivate_dl_far(smf_n4_seid_for(sm_context_ref), upf_seid).await
@@ -9294,10 +9305,6 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                         );
                     }
                 }
-                // #540: record it. The Downlink Data Report handler pages only for a
-                // session whose UP connection is DEACTIVATED (TS 29.244 §7.5.8.2), and
-                // nothing set that state, so buffered downlink data never paged the UE.
-                mark_up_cnx_state(sm_context_ref, context::UpCnxState::Deactivated);
                 let response_body = serde_json::json!({ "upCnxState": "DEACTIVATED" });
                 return SbiResponse::with_status(200)
                     .with_body(response_body.to_string(), "application/json");
@@ -9384,16 +9391,9 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
             an_initiated_modification(sm_context_ref, &n2_bytes).await
         }
 
-        // The gNB could not carry out a modification the SMF requested
-        // (TS 38.413 §8.2.2.3): the session keeps its previous configuration.
-        "PDU_RES_MOD_FAIL" => {
-            log::warn!(
-                "SM Context Update (PDU_RES_MOD_FAIL): the NG-RAN failed to modify \
-                 ref={sm_context_ref}; the previous QoS stays in force"
-            );
-            SbiResponse::with_status(200)
-                .with_body(serde_json::json!({}).to_string(), "application/json")
-        }
+        // The gNB could not carry out a modification the SMF requested (TS 38.413
+        // §8.2.2.3).
+        "PDU_RES_MOD_FAIL" => session_modification::refused_by_ran(sm_context_ref).await,
 
         // QoS notification control (TS 38.413 §8.2.5, TS 23.501 §5.7.2.4): the
         // NG-RAN reports a GBR flow's QoS as no longer, or again, fulfilled.
@@ -9466,6 +9466,9 @@ struct GsmN2 {
     /// session's `qos_mon` RAN-leg owner, so none can overtake a later request
     /// (#1390 review round 4).
     qos_monitoring: bool,
+    /// #2663: what a modification goes back to when the NG-RAN refuses it, until the
+    /// NG-RAN has taken it.
+    before: Option<session_modification::DefaultQos>,
 }
 
 /// The N2 SM information a 5GSM command went out with (TS 29.518 §6.1.6.3.x
@@ -9489,6 +9492,7 @@ impl GsmN2 {
             kind: GsmN2Kind::ReleaseCommand,
             paged: None,
             qos_monitoring: false,
+            before: None,
         }
     }
 }
@@ -9565,7 +9569,7 @@ fn arm_gsm_timer_with_n2(
         .get(timer_id)
         .map(|c| c.duration)
         .unwrap_or_else(|| std::time::Duration::from_secs(16));
-    let entry = GsmProcedureTimer {
+    let mut entry = GsmProcedureTimer {
         timer_id,
         command: command.to_vec(),
         supi: supi.to_string(),
@@ -9579,6 +9583,22 @@ fn arm_gsm_timer_with_n2(
         record_release(sm_context_ref, command);
     }
     if let Ok(mut timers) = gsm_procedure_timers().lock() {
+        if let Some(running) = timers.get(sm_context_ref) {
+            // #2661: a release is not given up for a modification.
+            if running.timer_id == timer::SmfTimerId::T3592 && running.timer_id != timer_id {
+                log::warn!(
+                    "ref={sm_context_ref}: {} not armed, the session is being released",
+                    timer_id.name()
+                );
+                return;
+            }
+            // #2663: the NG-RAN has not taken the change this one replaces, so what is
+            // in force there is what was before both.
+            let not_taken = running.n2.as_ref().and_then(|n2| n2.before.clone());
+            if let (Some(n2), Some(before)) = (entry.n2.as_mut(), not_taken) {
+                n2.before = Some(before);
+            }
+        }
         if let Some(prev) = timers.insert(sm_context_ref.to_string(), entry) {
             log::warn!(
                 "{} armed for ref={sm_context_ref} while {} was still running; \
@@ -12573,7 +12593,11 @@ fn refuse_by_pti(sm_context_ref: &str, hdr: &policy::N1SmHeader) -> Option<SbiRe
         {
             return Some(gsm_status_answer(hdr, policy::gsm_cause::INVALID_PTI_VALUE));
         }
-        _ => return None,
+        // #2661.
+        _ => {
+            return session_modification::collision(sm_context_ref, message_type, pti)
+                .and_then(ignored)
+        }
     };
     // The command's own header has the PTI in use (TS 24.501 §9.1.1).
     let running = gsm_procedure_timers().lock().ok().and_then(|t| {
@@ -12686,27 +12710,8 @@ async fn handle_n1_sm_message(sm_context_ref: &str, n1: &[u8]) -> SbiResponse {
             }
         }
 
-        N1SmIntent::ModificationRequested { psi, pti } => {
-            log::info!(
-                "UE-requested PDU session modification for ref={sm_context_ref} \
-                 (PSI={psi}, PTI={pti})"
-            );
-            let n1_cmd = policy::build_modification_command(
-                psi,
-                pti,
-                binding.ambr_dl_bps,
-                binding.ambr_ul_bps,
-            );
-            arm_gsm_timer(
-                sm_context_ref,
-                timer::SmfTimerId::T3591,
-                &n1_cmd,
-                &binding.supi,
-                psi,
-                amf_uri.as_deref(),
-            );
-            let body = serde_json::json!({ "n1SmMsg": { "contentId": "n1SmMsg" } });
-            sbi_response_with_n1(200, body, &n1_cmd)
+        N1SmIntent::ModificationRequested { .. } => {
+            ue_requested_modification(sm_context_ref, n1).await
         }
 
         N1SmIntent::ModificationComplete => {
@@ -14051,6 +14056,7 @@ pub(crate) async fn signal_qos_monitoring(
             kind: GsmN2Kind::ModifyRequest,
             paged,
             qos_monitoring: true,
+            before: None,
         }),
     );
     // Awaited, not spawned (#1390 review round 3): `qos_mon` sends one at a time
@@ -14283,6 +14289,11 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
         );
         return;
     }
+    // #2661: a release whose command is not sent yet has no timer.
+    if session_modification::release_running(sm_context_ref).is_some() {
+        log::info!("ref={sm_context_ref}: being released; no PDU Session Modification");
+        return;
+    }
     if after.fsm.state == gsm_sm::GsmState::Exception {
         log::warn!(
             "ref={sm_context_ref}: the session is in Exception; no PDU Session Modification"
@@ -14335,6 +14346,7 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
             kind: GsmN2Kind::ModifyRequest,
             paged,
             qos_monitoring: false,
+            before: Some(session_modification::DefaultQos::of(before)),
         }),
     );
     let sm_context_ref = sm_context_ref.to_string();
@@ -14646,36 +14658,7 @@ async fn handle_sm_policy_notify(sm_context_ref: &str, request: &SbiRequest) -> 
     // And `SmfSess.session_ambr`, which the Retrieve and the EPS/GTP-C encoders read,
     // as the SDM arm already does: left stale, an EPS move carried the AMBR from
     // establishment.
-    if let Ok(ctx) = smf_self().read() {
-        if let Ok(mut bindings) = ctx.policy_bindings.write() {
-            if let Some(b) = bindings.get_mut(sm_context_ref) {
-                b.ambr_ul_bps = dec.sess_ambr_ul_bps;
-                b.ambr_dl_bps = dec.sess_ambr_dl_bps;
-                b.five_qi = dec.def_five_qi;
-                b.arp_priority_level = dec.arp_priority_level;
-                // #2315: the whole ARP, merged like its level.
-                b.def_arp = dec.def_arp.clone();
-                // #2313: the merged PCC rules, so the next notify merges onto them;
-                // #2315: those the UPF did not take as they were.
-                b.pcc_decisions = pcc_sdf.held_decisions(&dec.pcc_decisions, &binding);
-                // #2315: what the UPF accepted.
-                if let Some(rules) = pcc_sdf.installed.take() {
-                    b.pcc_sdf = rules;
-                }
-                if let Some(u) = pcc_sdf.unconfirmed.take() {
-                    b.pcc_sdf_unconfirmed = u;
-                }
-            }
-        }
-        ctx.sess_modify_by_sm_context_ref(sm_context_ref, |sess| {
-            sess.session_ambr = context::SessionAmbr {
-                uplink: dec.sess_ambr_ul_bps,
-                downlink: dec.sess_ambr_dl_bps,
-            };
-        });
-        // Issue #191: durable too, not just in memory.
-        ctx.persist();
-    }
+    session_modification::store_decision(sm_context_ref, &dec, &mut pcc_sdf, &binding);
 
     // #1385: the UE and the NG-RAN learn the change too (TS 23.502 §4.3.3.2 step 3b).
     signal_policy_change(sm_context_ref, &binding);
@@ -15531,6 +15514,7 @@ mod tests {
     mod event_targets;
     mod limits;
     mod pcc_rules;
+    mod session_modification;
     mod session_release;
     mod subscription;
 
@@ -28834,6 +28818,7 @@ mod tests {
         .await;
         let psi = 27;
         let reference = seed_authorised_1399("imsi-001010000001573", psi, "pol-1573");
+        mark_up_cnx_state(&reference, context::UpCnxState::Activated);
         let before = lookup_policy_binding(&reference).expect("binding");
         assert_eq!((before.five_qi, before.arp_priority_level), (7, 8));
         let resp =
