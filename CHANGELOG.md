@@ -13,6 +13,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Upgrade notes
+- **nrfd grants a token through `allowedOperationsPerNfInstance` only to a client that proved its NF
+  instance ID** (NextgCoreLab/nextgsim#485). With `nrf.sbi.oauth2.require_client_auth: false`, a
+  client that only names an instance no longer gets what a producer grants to that instance, and an
+  entry with `allowedOperationsPerNfInstanceOverrides` does not fall back to the NF type's rule:
+  both are refused `unauthorized_client`. `allowedNfTypes` and `allowedOperationsPerNfType` decide
+  as before. With client authentication on, the default, nothing changes.
 - **smfd refuses to start with an instance ID that is not a UUID** (#2331 → PR #2386, #2412). An
   smfd whose `NEXTGCORE_SMF_INSTANCE_ID` or `NEXTGCORE_NF_INSTANCE_ID` is set to anything but a UUID
   version 4 (TS 29.571 §5.3.2 `NfInstanceId`), such as `smf-1`, now exits at startup, naming the
@@ -344,6 +350,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Refused at start-up together with `d441a-congestion-loop`. In every build, pcfd now checks its
   `demo:` block before it restores its durable state, so a bad block fails start-up without sending
   the SMF anything.
+- **nwdafd: deny by default for application functions** (NextgCoreLab/nextgsim#485, cargo feature
+  `demo-d446c-agent-oauth`, demo key `d446c-agent-oauth`). While the demo is on, nwdafd registers
+  TS 29.510 `allowedOperationsPerNfType` without AF on every service that admits AFs, and in mode
+  `granted` lists the instances of `nwdaf.demo_d446c.granted_instances` for
+  `nnwdaf-analyticsinfo`. Both modes need `sbi.oauth2.require`. With the demo off the NF profile is
+  unchanged.
 - **D445E, federated learning among NWDAFs: the Kubernetes overlay** (NextgCoreLab/nextgsim#482,
   part P6). `deploy/eks/overlays/demo-d445e-nwdaf-hfl/` runs the FL server, two FL clients and the
   model's consumer over the demo base, the same on EKS, kind and OpenShift. `k8s/demo-check.sh
@@ -379,6 +391,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   - Two fixes to the FL client of the earlier part: `modelInterInfo` is a string (TS 29.520 Table
     5.4.6.2.3-1; an object was wrongly required), and a Notify answered 401 or 404 ends the
     subscription.
+- **The AF probe's geofence policy** (part of NextgCoreLab/nextgsim#798). With `--geofence-pcf`,
+  `nsenf_af_probe` creates one app session (TS 29.514) when the drone enters the event area. It
+  deletes it when the drone leaves, when senfd has not listed the drone for `--geofence-hold-s`
+  (default 10 s; this fails open), when the PCF terminates it, and at the end of the run. The reason
+  is logged. Which object is the drone comes from the simulated ground truth, a demo aid that a real
+  AF does not have. Exit status 6 means an app session was left behind. Without the flag nothing
+  changes.
 - **D442A, the sensing story: the AF probe** (NextgCoreLab/nextgsim#469 C6, Act 1). A test-only
   example, `cargo build -p nextgcore-sbi --example nsenf_af_probe`, plays the demo's AF against
   senfd. It finds SENF at the NRF (or takes `--senf`), optionally gets a Client Credentials token as

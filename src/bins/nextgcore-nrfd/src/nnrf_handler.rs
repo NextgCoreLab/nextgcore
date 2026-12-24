@@ -387,6 +387,18 @@ impl NfProfile {
         consumer_nf_instance_id: &str,
         scope: &str,
     ) -> (bool, bool) {
+        let consumer = ConsumerInstance::Proven(consumer_nf_instance_id);
+        self.authorizes_scope_for(consumer_nf_type, consumer, scope)
+    }
+
+    /// [`Self::authorizes_scope`] for a consumer whose NF Instance ID may be only
+    /// claimed (nextgsim#485): see [`ConsumerInstance`].
+    pub fn authorizes_scope_for(
+        &self,
+        consumer_nf_type: &str,
+        consumer: ConsumerInstance<'_>,
+        scope: &str,
+    ) -> (bool, bool) {
         let service_name = scope.split(':').next().unwrap_or(scope);
         let resource_level = service_name.len() != scope.len();
         let (offered, permitted) = self.authorizes_service(consumer_nf_type, service_name);
@@ -401,13 +413,8 @@ impl NfProfile {
             .filter(|s| effective_allows(&self.attributes, s, consumer_nf_type))
         {
             matched = true;
-            if service_operation_allows(
-                service,
-                consumer_nf_type,
-                consumer_nf_instance_id,
-                scope,
-                resource_level,
-            ) {
+            if service_operation_allows(service, consumer_nf_type, consumer, scope, resource_level)
+            {
                 return (true, true);
             }
         }
@@ -443,13 +450,26 @@ fn effective_allows(
     })
 }
 
+/// The NF Instance ID an access token is requested for, and whether the client
+/// proved it is that instance (its certificate, or the signature of its client
+/// credentials assertion; TS 33.501 §13.3.8, §13.4.1.1).
+///
+/// A grant to one instance is worth nothing if any client can name that instance,
+/// so for a [`Self::Claimed`] ID `allowedOperationsPerNfInstance` grants nothing.
+/// The NRF only sees one when `nrf.sbi.oauth2.require_client_auth` is off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsumerInstance<'a> {
+    Proven(&'a str),
+    Claimed(&'a str),
+}
+
 /// TS 29.510 Table 6.1.6.2.3-1 NOTE 11 for one registered NFService document:
 /// whether `scope` may be granted to the consumer (#1811). See
 /// [`NfProfile::authorizes_scope`].
 fn service_operation_allows(
     service: &serde_json::Value,
     consumer_nf_type: &str,
-    consumer_nf_instance_id: &str,
+    consumer: ConsumerInstance<'_>,
     scope: &str,
     resource_level: bool,
 ) -> bool {
@@ -473,15 +493,21 @@ fn service_operation_allows(
             .find(|(k, _)| k.eq_ignore_ascii_case(consumer_nf_type))
             .map(|(_, v)| v)
     });
-    let instance_entry = per_instance.and_then(|m| m.get(consumer_nf_instance_id));
+    let (id, proven) = match consumer {
+        ConsumerInstance::Proven(id) => (id, true),
+        ConsumerInstance::Claimed(id) => (id, false),
+    };
+    let instance_entry = per_instance.and_then(|m| m.get(id));
     let overrides = service
         .get("allowedOperationsPerNfInstanceOverrides")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    // An entry that overrides replaces the type's rule, also for a claimed ID:
+    // falling back to the type's rule could grant what the entry withholds.
     if overrides && instance_entry.is_some() {
-        return lists(instance_entry);
+        return proven && lists(instance_entry);
     }
-    lists(type_entry) || lists(instance_entry)
+    lists(type_entry) || (proven && lists(instance_entry))
 }
 
 /// PLMN ID

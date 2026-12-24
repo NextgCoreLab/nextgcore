@@ -35,17 +35,21 @@
 //! (`nextgcore-senfd` `subscription.rs`, `nsenf.rs`); the assistance resource
 //! is the demo's validation side channel (plan §5 step 8).
 //!
-//! **Act 1 only.** The plan's Act 2 parts (`--geofence`, binding an ENTERING
-//! to a pcfd app session, the `{notifUri}/terminate` handler) are not built:
-//! the operator chose Act 1.
+//! # The geofence policy (nextgsim#798)
+//!
+//! Only with `--geofence-pcf`: when the drone's object enters the event area, the
+//! probe creates an Npcf_PolicyAuthorization application session (TS 29.514) on the
+//! UE's PDU session, and deletes it when the drone leaves or its track is lost for
+//! `--geofence-hold-s`. [`geofence`] has the rules and [`enforcer`] the requests.
+//! Without the flag nothing of it runs.
 //!
 //! # Usage and exit status
 //!
 //! `nsenf_af_probe --help` prints both ([`USAGE`]). In short: 0 when every
 //! subscription terminated (or on a signal, after deleting the live ones), 2
 //! for a usage error, 3 when SENF refused a Subscribe, 4 when SENF or a token
-//! cannot be had, and 5 when no termination arrived by the window end plus
-//! `--grace-s`.
+//! cannot be had, 5 when no termination arrived by the window end plus
+//! `--grace-s`, and 6 when an app session of the geofence policy was left behind.
 
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
@@ -59,7 +63,15 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+
+#[path = "nsenf_af_probe/enforcer.rs"]
+mod enforcer;
+#[cfg(test)]
+#[path = "nsenf_af_probe/enforcer_tests.rs"]
+mod enforcer_tests;
+#[path = "nsenf_af_probe/geofence.rs"]
+mod geofence;
 
 /// The Nsenf subscription collection (senfd `nsenf::COLLECTION`).
 const COLLECTION: &str = "/nsenf-sensing/v1/subscriptions";
@@ -68,6 +80,8 @@ const COLLECTION: &str = "/nsenf-sensing/v1/subscriptions";
 const EVENT_AREA_NAME: &str = "no-fly";
 /// The Nsenf service name and OAuth2 scope.
 const NSENF_SERVICE: &str = "nsenf-sensing";
+/// The PCF's service name and OAuth2 scope for `--geofence-pcf`.
+const PA_SERVICE: &str = "npcf-policyauthorization";
 /// The most truth points in one assistance POST (C5a2's cap).
 const MAX_TRUTH_PER_POST: usize = 1000;
 /// How often the assistance feed reads the truth log and POSTs.
@@ -99,6 +113,9 @@ usage: nsenf_af_probe (--nrf <http://host:port> | --senf <http://host:port>) --a
     (--window-s <n> | --window-start <rfc3339> --window-end <rfc3339>)
     --out-dir <dir> [--truth <truth.jsonl> [--truth-offset-m <m>]] [--period-ms <ms>]
     [--oauth2-key <pem> --instance-id <uuid>] [--wait-s <s>] [--grace-s <s>] [--verbose]
+    [--geofence-pcf <http://host:port> --geofence-ue-ipv4 <addr|@file>
+     --geofence-origin <lat,lon> [--geofence-af-app-id <id>] [--geofence-hold-s <3-60>]
+     [--geofence-gate-m <1-100>]]
 
 exit status:
   0  every subscription terminated, or a signal after deleting the live ones
@@ -108,10 +125,17 @@ exit status:
   4  SENF not found or not reachable, or no token
   5  no termination Notify by the window end plus --grace-s; the live
      subscriptions are deleted first
+  6  --geofence-pcf: the run would end 0, but an app session could not be deleted
 
 With --truth, an assistance POST answered 404 SUBSCRIPTION_NOT_FOUND (SENF
 lost the subscriptions, e.g. on a restart) re-creates every live one with
 the same window, at most 3 times a run, never at or after the window end.
+
+With --geofence-pcf (needs --event-area and --truth) the drone entering the event
+area gets a PolicyAuthorization app session with --geofence-af-app-id (default
+d442f-no-fly), deleted when the drone leaves, or when no report has listed it for
+--geofence-hold-s (default 10): this fails open. Which object is the drone comes
+from --truth, within --geofence-gate-m (default 10): a demo aid, non-normative.
 ";
 
 const EXIT_OK: i32 = 0;
@@ -119,6 +143,7 @@ const EXIT_USAGE: i32 = 2;
 const EXIT_REFUSED: i32 = 3;
 const EXIT_UNREACHABLE: i32 = 4;
 const EXIT_NO_TERMINATION: i32 = 5;
+const EXIT_APP_SESSION_LEFT: i32 = 6;
 
 // ---------------------------------------------------------------------------
 // The agreed shapes. Each lives in one function, so a change is one edit.
@@ -407,6 +432,7 @@ struct Config {
     /// in the tests.
     resubscribe_settle: Duration,
     resubscribe_backoff: Duration,
+    geofence: Option<enforcer::Settings>,
     verbose: bool,
 }
 
@@ -433,6 +459,12 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
         "--out-dir",
         "--wait-s",
         "--grace-s",
+        "--geofence-pcf",
+        "--geofence-ue-ipv4",
+        "--geofence-origin",
+        "--geofence-af-app-id",
+        "--geofence-hold-s",
+        "--geofence-gate-m",
     ];
     while let Some(flag) = it.next() {
         if flag == "--verbose" {
@@ -539,7 +571,9 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
                 .ok_or("--truth-offset-m: metres, a finite number within ±1000")?,
         ),
     };
+    let geofence = geofence_args(&get, event_area.as_ref())?;
     Ok(Config {
+        geofence,
         senf,
         nrf,
         af_id,
@@ -559,6 +593,56 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
         resubscribe_backoff: RESUBSCRIBE_BACKOFF,
         verbose,
     })
+}
+
+/// The `--geofence-*` flags. `Ok(None)` without `--geofence-pcf`.
+fn geofence_args(
+    get: &std::collections::HashMap<&str, String>,
+    event_area: Option<&Value>,
+) -> Result<Option<enforcer::Settings>, String> {
+    let Some(pcf) = get.get("--geofence-pcf") else {
+        return match get.keys().find(|k| k.starts_with("--geofence-")) {
+            Some(k) => Err(format!("{k} needs --geofence-pcf")),
+            None => Ok(None),
+        };
+    };
+    let pcf = parse_http_authority(pcf)?;
+    if !get.contains_key("--truth") {
+        return Err("--geofence-pcf needs --truth".into());
+    }
+    let event_area = event_area.ok_or("--geofence-pcf needs --event-area")?;
+    let required = |k: &str| get.get(k).cloned().ok_or(format!("{k} is required"));
+    let bounded = |k: &str, default: f64, low: f64, high: f64| match get.get(k) {
+        None => Ok(default),
+        Some(v) => v
+            .parse::<f64>()
+            .ok()
+            .filter(|n| (low..=high).contains(n))
+            .ok_or(format!("{k}: a number from {low} to {high}")),
+    };
+    let origin = geofence::Origin::parse(&required("--geofence-origin")?)
+        .ok_or("--geofence-origin: <lat>,<lon> in degrees")?;
+    let area = geofence::Area::parse(event_area, origin)
+        .ok_or("--event-area: --geofence-pcf needs a POLYGON with a pointList")?;
+    let ue_ipv4 = required("--geofence-ue-ipv4")?;
+    if !ue_ipv4.starts_with('@') && ue_ipv4.parse::<std::net::Ipv4Addr>().is_err() {
+        return Err("--geofence-ue-ipv4: an IPv4 address, or @file".into());
+    }
+    let af_app_id = get
+        .get("--geofence-af-app-id")
+        .map_or("d442f-no-fly", String::as_str);
+    if af_app_id.is_empty() {
+        return Err("--geofence-af-app-id must not be empty".into());
+    }
+    Ok(Some(enforcer::Settings {
+        pcf,
+        ue_ipv4,
+        af_app_id: af_app_id.to_string(),
+        origin,
+        area,
+        gate_m: bounded("--geofence-gate-m", 10.0, 1.0, 100.0)?,
+        hold: Duration::from_secs_f64(bounded("--geofence-hold-s", 10.0, 3.0, 60.0)?),
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -605,6 +689,9 @@ struct Shared {
     notify_log: Mutex<File>,
     /// Woken on every termination.
     changed: tokio::sync::Notify,
+    /// With `--geofence-pcf`: where the policy takes its Notifies from, and the app
+    /// session it holds.
+    geofence: Option<(mpsc::UnboundedSender<enforcer::Input>, enforcer::Held)>,
     verbose: bool,
 }
 
@@ -619,6 +706,11 @@ impl Shared {
     }
     fn action(&self, v: Value) {
         Self::record(&self.af_log, v);
+    }
+    fn to_geofence(&self, input: impl FnOnce() -> enforcer::Input) {
+        if let Some((inputs, _)) = &self.geofence {
+            let _ = inputs.send(input());
+        }
     }
     fn debug(&self, msg: &str) {
         if self.verbose {
@@ -696,9 +788,11 @@ impl Shared {
                     "report sub={sub} reportId={} objects={count}",
                     n.body["reportId"]
                 ));
+                self.to_geofence(|| enforcer::Input::Report(n.body));
             }
             NotifyKind::Event { direction, object } => {
                 println!("AF: EVENT {direction} obj={object} sub={sub}");
+                self.to_geofence(|| enforcer::Input::Event { direction, object });
             }
             NotifyKind::Termination { cause } => {
                 println!("AF: TERMINATED sub={sub} cause={cause}");
@@ -868,21 +962,27 @@ async fn discover(nrf: &str, wait: Duration) -> Result<(String, u16), String> {
     }
 }
 
-/// Sends requests to SENF, with the bearer token when one is configured.
-struct Senf {
+/// Sends requests to one NF, with the bearer token when one is configured.
+struct Peer {
     client: SbiClient,
     oauth2: Option<OAuth2Client>,
+    nf: NfType,
+    /// The service name, which is the token's scope.
+    service: &'static str,
 }
 
-impl Senf {
+/// The [`Peer`] that is SENF.
+type Senf = Peer;
+
+impl Peer {
     async fn bearer(&self) -> Result<Option<String>, String> {
         match &self.oauth2 {
             None => Ok(None),
             Some(o) => o
-                .get_token(NfType::Senf, NSENF_SERVICE)
+                .get_token(self.nf, self.service)
                 .await
                 .map(Some)
-                .map_err(|e| format!("no {NSENF_SERVICE} token: {e}")),
+                .map_err(|e| format!("no {} token: {e}", self.service)),
         }
     }
     async fn send(&self, mut request: SbiRequest) -> Result<SbiResponse, String> {
@@ -1318,7 +1418,10 @@ async fn run(cfg: Config, listener: std::net::TcpListener, mut stop: watch::Rece
             held: Vec::new(),
         });
     }
+    let (inputs, held) = (mpsc::unbounded_channel(), enforcer::Held::default());
+    let geofence = cfg.geofence.is_some().then(|| (inputs.0, held.clone()));
     let shared = Arc::new(Shared {
+        geofence,
         subs: Mutex::new(subs),
         af_log: Mutex::new(af_log),
         notify_log: Mutex::new(notify_log),
@@ -1343,7 +1446,15 @@ async fn run(cfg: Config, listener: std::net::TcpListener, mut stop: watch::Rece
                 if req.header.method != "POST" {
                     return SbiResponse::with_status(405);
                 }
-                on_notify(&shared, &path, req.http.content.as_deref())
+                let content = req.http.content.as_deref();
+                match &shared.geofence {
+                    Some((inputs, held))
+                        if path.strip_prefix(enforcer::NOTIF_PATH) == Some("/terminate") =>
+                    {
+                        enforcer::on_terminate(held, inputs, content)
+                    }
+                    _ => on_notify(&shared, &path, content),
+                }
             }
         })
         .await;
@@ -1351,7 +1462,7 @@ async fn run(cfg: Config, listener: std::net::TcpListener, mut stop: watch::Rece
         eprintln!("AF: the Notify listener could not start: {e}");
         return EXIT_USAGE;
     }
-    let code = run_subscribed(&cfg, shared, &mut stop).await;
+    let code = run_subscribed(&cfg, shared, inputs.1, held, &mut stop).await;
     let _ = server.stop().await;
     code
 }
@@ -1359,6 +1470,8 @@ async fn run(cfg: Config, listener: std::net::TcpListener, mut stop: watch::Rece
 async fn run_subscribed(
     cfg: &Config,
     shared: Arc<Shared>,
+    inputs: mpsc::UnboundedReceiver<enforcer::Input>,
+    held: enforcer::Held,
     stop: &mut watch::Receiver<bool>,
 ) -> i32 {
     // Find SENF.
@@ -1379,7 +1492,7 @@ async fn run_subscribed(
     println!("AF: SENF at {host}:{port}");
     shared.action(json!({"action": "senf", "host": host, "port": port}));
 
-    let oauth2 = match &cfg.oauth2 {
+    let token_client = match &cfg.oauth2 {
         None => None,
         Some((key_file, instance_id)) => {
             // Refuse an absent key: the loader would create one the NRF has
@@ -1396,12 +1509,18 @@ async fn run_subscribed(
                 }
             };
             let nrf = cfg.nrf.clone().unwrap_or_default();
-            Some(OAuth2Client::new(nrf, instance_id.clone(), NfType::Af).with_cca_signing_key(key))
+            let instance_id = instance_id.clone();
+            Some(move || {
+                OAuth2Client::new(nrf.clone(), instance_id.clone(), NfType::Af)
+                    .with_cca_signing_key(key.clone())
+            })
         }
     };
     let senf = Arc::new(Senf {
         client: client(&host, port),
-        oauth2,
+        oauth2: token_client.as_ref().map(|new| new()),
+        nf: NfType::Senf,
+        service: NSENF_SERVICE,
     });
     if senf.oauth2.is_some() {
         // Fail early, and wait for the NRF to know SENF (#1391).
@@ -1419,6 +1538,29 @@ async fn run_subscribed(
         }
         println!("AF: token for scope {NSENF_SERVICE} obtained");
     }
+
+    // Before the Subscribes: the first Notify may come before their answers.
+    let geofence = cfg
+        .geofence
+        .clone()
+        .zip(cfg.truth.clone())
+        .map(|(g, truth)| {
+            let pcf = Peer {
+                client: client(&g.pcf.0, g.pcf.1),
+                oauth2: token_client.as_ref().map(|new| new()),
+                nf: NfType::Pcf,
+                service: PA_SERVICE,
+            };
+            tokio::spawn(enforcer::run(
+                g,
+                truth,
+                pcf,
+                cfg.notify_base.clone(),
+                shared.clone(),
+                held,
+                inputs,
+            ))
+        });
 
     // Subscribe, S-P first.
     let now_s = (now_ms() / 1000) as i64;
@@ -1490,15 +1632,18 @@ async fn run_subscribed(
     let deadline = tokio::time::Instant::now()
         + Duration::from_millis(end_ms.saturating_sub(now_ms()))
         + cfg.grace;
-    let code = loop {
+    let mut code = loop {
         let changed = shared.changed.notified();
         if shared.all_ended() {
+            shared.to_geofence(|| enforcer::Input::End("window-ended"));
             break EXIT_OK;
         }
         tokio::select! {
             _ = changed => {}
             _ = stop.changed() => {
                 println!("AF: stopping on a signal");
+                // Before the DELETEs: a slow SENF must not keep the restriction.
+                shared.to_geofence(|| enforcer::Input::End("stopping"));
                 delete_live_subscriptions(&senf, &shared).await;
                 break EXIT_OK;
             }
@@ -1507,11 +1652,17 @@ async fn run_subscribed(
                     "WARN AF: no termination Notify by the window end plus {} s",
                     cfg.grace.as_secs()
                 );
+                shared.to_geofence(|| enforcer::Input::End("no-termination"));
                 delete_live_subscriptions(&senf, &shared).await;
                 break EXIT_NO_TERMINATION;
             }
         }
     };
+    if let Some(g) = geofence {
+        if !g.await.unwrap_or(false) && code == EXIT_OK {
+            code = EXIT_APP_SESSION_LEFT;
+        }
+    }
     if let Some(f) = feed {
         let _ = f.await;
     }
@@ -1659,6 +1810,7 @@ mod tests {
             EXIT_REFUSED,
             EXIT_UNREACHABLE,
             EXIT_NO_TERMINATION,
+            EXIT_APP_SESSION_LEFT,
         ] {
             assert!(USAGE.contains(&format!("\n  {code}  ")), "exit {code}");
         }
@@ -1680,6 +1832,12 @@ mod tests {
             "--out-dir",
             "--wait-s",
             "--grace-s",
+            "--geofence-pcf",
+            "--geofence-ue-ipv4",
+            "--geofence-origin",
+            "--geofence-af-app-id",
+            "--geofence-hold-s",
+            "--geofence-gate-m",
             "--verbose",
         ] {
             assert!(USAGE.contains(flag), "{flag}");
@@ -1893,16 +2051,16 @@ mod tests {
     // ---- the stub SENF and NRF -------------------------------------------
 
     #[derive(Debug, Clone)]
-    struct Seen {
-        method: String,
-        path: String,
-        bearer: Option<String>,
-        body: Value,
+    pub(crate) struct Seen {
+        pub(crate) method: String,
+        pub(crate) path: String,
+        pub(crate) bearer: Option<String>,
+        pub(crate) body: Value,
     }
 
     /// What the stub SENF answers.
     #[derive(Default)]
-    struct Script {
+    pub(crate) struct Script {
         /// A refusal `(status, cause)` for the S-E Subscribe.
         refuse_event: Option<(u16, &'static str)>,
         /// Answers for successive assistance POSTs; 204 once empty.
@@ -1914,6 +2072,8 @@ mod tests {
         refuse_again: Option<(u16, &'static str)>,
         /// Answers for successive DELETEs of ids not lost; 204 once empty.
         delete: VecDeque<(u16, &'static str)>,
+        /// How long each DELETE waits for its answer.
+        pub(crate) delete_delay: Duration,
         /// The Subscribes created so far: S-P, S-E.
         created: (u32, u32),
         /// Notify `(port, path, body)`, 200 ms before answering the next Subscribe.
@@ -1939,10 +2099,10 @@ mod tests {
         }
     }
 
-    struct Stub {
+    pub(crate) struct Stub {
         seen: Arc<Mutex<Vec<Seen>>>,
-        script: Arc<Mutex<Script>>,
-        port: u16,
+        pub(crate) script: Arc<Mutex<Script>>,
+        pub(crate) port: u16,
         _server: SbiServer,
     }
 
@@ -1952,10 +2112,10 @@ mod tests {
             let mut script = self.script.lock().unwrap();
             script.lost.extend(ids.iter().map(|i| i.to_string()));
         }
-        fn seen(&self) -> Vec<Seen> {
+        pub(crate) fn seen(&self) -> Vec<Seen> {
             self.seen.lock().unwrap().clone()
         }
-        fn count(&self, method: &str, path_part: &str) -> usize {
+        pub(crate) fn count(&self, method: &str, path_part: &str) -> usize {
             self.seen()
                 .iter()
                 .filter(|s| s.method == method && s.path.contains(path_part))
@@ -1963,7 +2123,7 @@ mod tests {
         }
     }
 
-    async fn start_stub_senf(script: Script) -> Stub {
+    pub(crate) async fn start_stub_senf(script: Script) -> Stub {
         let seen = Arc::new(Mutex::new(Vec::<Seen>::new()));
         let script = Arc::new(Mutex::new(script));
         let (listener, _) = nextgcore_sbi::test_support::bound_listener().into_parts();
@@ -1997,6 +2157,10 @@ mod tests {
                             script.lock().unwrap().notify_answers.push(status);
                             tokio::time::sleep(Duration::from_millis(200)).await;
                         }
+                    }
+                    if req.header.method == "DELETE" {
+                        let delay = script.lock().unwrap().delete_delay;
+                        tokio::time::sleep(delay).await;
                     }
                     let problem = senfd_problem;
                     let mut script = script.lock().unwrap();
@@ -2066,7 +2230,7 @@ mod tests {
 
     /// A stub NRF: discovery points at `senf_port` (none with `None`), and
     /// every token request is granted.
-    async fn start_stub_nrf(senf_port: Option<u16>) -> Stub {
+    pub(crate) async fn start_stub_nrf(senf_port: Option<u16>) -> Stub {
         let seen = Arc::new(Mutex::new(Vec::<Seen>::new()));
         let (listener, _) = nextgcore_sbi::test_support::bound_listener().into_parts();
         let port = listener.local_addr().unwrap().port();
@@ -2112,7 +2276,7 @@ mod tests {
         }
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
+    pub(crate) fn temp_dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "nsenf-af-probe-{name}-{}-{}",
             std::process::id(),
@@ -2124,18 +2288,27 @@ mod tests {
 
     /// A probe config against `senf_port`, with its Notify listener bound.
     fn probe(dir: &Path, senf_port: u16, extra: &str) -> (Config, std::net::TcpListener, u16) {
+        probe_with_area(dir, senf_port, extra, r#"{"nofly":1}"#)
+    }
+
+    pub(crate) fn probe_with_area(
+        dir: &Path,
+        senf_port: u16,
+        extra: &str,
+        event_area: &str,
+    ) -> (Config, std::net::TcpListener, u16) {
         let (listener, _) = nextgcore_sbi::test_support::bound_listener().into_parts();
         let port = listener.local_addr().unwrap().port();
         let args = format!(
             "--senf http://127.0.0.1:{senf_port} --af-id af-1 --notify-bind 127.0.0.1:{port} \
              --notify-base http://127.0.0.1:{port} --target-area {{\"t\":1}} \
-             --event-area {{\"nofly\":1}} --window-s 600 --out-dir {} --wait-s 2 {extra}",
+             --event-area {event_area} --window-s 600 --out-dir {} --wait-s 2 {extra}",
             dir.display()
         );
         (parse_args(&argv(&args)).expect("valid"), listener, port)
     }
 
-    fn lines(dir: &Path, name: &str) -> Vec<Value> {
+    pub(crate) fn lines(dir: &Path, name: &str) -> Vec<Value> {
         std::fs::read_to_string(dir.join(name))
             .unwrap_or_default()
             .lines()
@@ -2143,7 +2316,7 @@ mod tests {
             .collect()
     }
 
-    async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    pub(crate) async fn until(what: &str, mut f: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !f() {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
@@ -2152,7 +2325,7 @@ mod tests {
     }
 
     /// The correlation id the probe sent for `role`'s Subscribe.
-    fn correlation(stub: &Stub, mode: &str) -> String {
+    pub(crate) fn correlation(stub: &Stub, mode: &str) -> String {
         stub.seen()
             .iter()
             .find(|s| s.path == COLLECTION && s.body["reportingMode"]["type"] == mode)
@@ -2164,7 +2337,7 @@ mod tests {
             .expect("subscribed")
     }
 
-    async fn notify(port: u16, path: &str, body: &str) -> u16 {
+    pub(crate) async fn notify(port: u16, path: &str, body: &str) -> u16 {
         SbiClient::with_host_port("127.0.0.1", port)
             .send_request(SbiRequest::post(path).with_body(body.to_string(), "application/json"))
             .await
@@ -2173,7 +2346,7 @@ mod tests {
     }
 
     /// `af.jsonl`'s records of `action`.
-    fn actions(dir: &Path, action: &str) -> Vec<Value> {
+    pub(crate) fn actions(dir: &Path, action: &str) -> Vec<Value> {
         lines(dir, "af.jsonl")
             .into_iter()
             .filter(|l| l["action"] == action)
