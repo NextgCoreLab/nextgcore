@@ -10,6 +10,7 @@ use tokio::time::Instant;
 
 use crate::handshake_sm::HandshakeState;
 use crate::n32_server::{OLD_CONTEXT_TIME, SEND_ON_OLD_CONTEXT};
+use crate::n32c_handler::{ApiIeMapping, ParameterUpdate};
 use crate::peer_policy::{same_route, PeerPolicy};
 use crate::prins::VerifyingKeys;
 
@@ -199,6 +200,9 @@ pub struct N32fSecurityInfo {
     /// `ipxProviderId` (TS 33.501 §13.2.4.7). They serve the messages of this
     /// context only, and go away with it.
     pub verifying_keys: VerifyingKeys,
+    /// The IEs that the intermediaries on the side of the peer SEPP may change, from
+    /// its policy.
+    pub modifiable: Arc<Vec<ApiIeMapping>>,
 }
 
 /// The N32-f context that a newer one has replaced.
@@ -709,13 +713,13 @@ impl SeppContext {
         Ok(())
     }
 
-    /// Replace the keys of intermediaries of the PRINS context `local_context_id`,
-    /// which the peer has sent again (TS 29.573 §5.2.3.4).
+    /// Replace the parts of the PRINS context `local_context_id` that the peer has sent
+    /// again (TS 29.573 §5.2.3.3, §5.2.3.4).
     pub fn node_update_context(
         &self,
         id: u64,
         local_context_id: &str,
-        keys: VerifyingKeys,
+        update: ParameterUpdate,
     ) -> Result<(), StoreRefusal> {
         let mut peer_list = self.peer_list.write().map_err(|_| StoreRefusal::NoNode)?;
         let node = peer_list.get_mut(&id).ok_or(StoreRefusal::NoNode)?;
@@ -724,7 +728,12 @@ impl SeppContext {
             .as_mut()
             .filter(|context| context.local_context_id == local_context_id)
             .ok_or(StoreRefusal::NoNode)?;
-        context.verifying_keys = keys;
+        if let Some(keys) = update.verifying_keys {
+            context.verifying_keys = keys;
+        }
+        if let Some(modifiable) = update.modifiable {
+            context.modifiable = Arc::new(modifiable);
+        }
         Ok(())
     }
 

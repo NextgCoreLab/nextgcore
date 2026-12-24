@@ -377,6 +377,7 @@ fn use_prins() {
         jwe_cipher_suite: "A256GCM".to_string(),
         jws_cipher_suite: "ES256".to_string(),
         verifying_keys: Default::default(),
+        modifiable: Default::default(),
     });
     c.node_update(&node);
 }

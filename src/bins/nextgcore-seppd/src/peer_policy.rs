@@ -7,6 +7,7 @@
 //! says in N32-c is compared with it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use nextgcore_core::plmn::{check_digits, PlmnPart};
 use nextgcore_sbi::tls::ClientTrustAnchor;
@@ -14,6 +15,7 @@ use nextgcore_sbi::tls::ClientTrustAnchor;
 use crate::context::{
     normalized_sepp_fqdn, PlmnId, SecurityCapability, SecurityCapabilityConfig, MAX_NUM_OF_PLMN,
 };
+use crate::intermediary::{ByPeer, Intermediaries};
 use crate::n32c_handler::IeType;
 
 /// The configured peer SEPPs with the PLMN IDs each one may represent.
@@ -32,6 +34,8 @@ pub struct PeerPolicy {
     /// The types that the protection policy of a peer must list, next to the
     /// mandatory ones (`--peer-encryption`).
     encryption: BTreeMap<String, Vec<IeType>>,
+    /// The intermediaries on the way to a peer (`--peer-intermediary`).
+    intermediaries: ByPeer,
 }
 
 /// Why a peer SEPP's claim is refused.
@@ -122,6 +126,7 @@ impl PeerPolicy {
             cas: BTreeMap::new(),
             security: BTreeMap::new(),
             encryption: BTreeMap::new(),
+            intermediaries: ByPeer::new(),
         })
     }
 
@@ -235,6 +240,48 @@ impl PeerPolicy {
         self.encryption
             .get(&normalized_sepp_fqdn(fqdn))
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// Add the `--peer-intermediary` entries, as (FQDN, content of the file), after
+    /// [`Self::with_security`]. An error when an entry names no configured peer, when a
+    /// peer has two, when PRINS is not possible with it, or when the file is not right.
+    pub fn with_intermediaries(
+        mut self,
+        entries: &[(String, String)],
+        own: &SecurityCapabilityConfig,
+    ) -> Result<Self, String> {
+        for (fqdn, text) in entries {
+            let fqdn = normalized_sepp_fqdn(fqdn);
+            if !self.known.contains(&fqdn) {
+                return Err(format!(
+                    "--peer-intermediary names [{fqdn}], which has no --peer-plmn and no \
+                     --peer-sepp"
+                ));
+            }
+            if !self.security_with(&fqdn, own).prins {
+                return Err(format!(
+                    "--peer-intermediary of [{fqdn}] is for PRINS, which needs --prins and no \
+                     --peer-security {fqdn}=tls"
+                ));
+            }
+            let settings = Intermediaries::parse(&fqdn, text)
+                .map_err(|e| format!("--peer-intermediary of [{fqdn}]: {e}"))?;
+            if self
+                .intermediaries
+                .insert(fqdn.clone(), Arc::new(settings))
+                .is_some()
+            {
+                return Err(format!("--peer-intermediary is given twice for [{fqdn}]"));
+            }
+        }
+        Ok(self)
+    }
+
+    /// What is configured about the intermediaries on the way to peer SEPP `fqdn`.
+    pub fn intermediaries_of(&self, fqdn: &str) -> Option<Arc<Intermediaries>> {
+        self.intermediaries
+            .get(&normalized_sepp_fqdn(fqdn))
+            .cloned()
     }
 
     /// The CA bundle of peer SEPP `fqdn`, if it has its own.

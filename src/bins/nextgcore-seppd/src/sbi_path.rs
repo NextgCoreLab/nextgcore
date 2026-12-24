@@ -312,14 +312,15 @@ fn prins_context_of(
     choose: impl Fn(&crate::context::SeppNode) -> Option<crate::context::N32fSecurityInfo>,
 ) -> Option<crate::prins::PrinsContext> {
     let ctx = sepp_self();
-    let (security, local_fqdn, local_plmns, peer_plmns) = {
+    let (security, own_side, local_fqdn, local_plmns, peer_plmns) = {
         let context = ctx.read().ok()?;
         let node = context.node_find(node_id)?;
         let security = choose(&node)?;
         let local_fqdn = context.sender.clone().unwrap_or_default();
         let local_plmns = context.serving_plmn_ids.clone();
         let peer_plmns = node.plmn_ids.clone();
-        (security, local_fqdn, local_plmns, peer_plmns)
+        let own_side = context.peer_policy.intermediaries_of(&node.receiver);
+        (security, own_side, local_fqdn, local_plmns, peer_plmns)
     };
     // sepp-12: the negotiated JWE enc profile (A128GCM/A256GCM) selects the
     // session-key length used for the JWE.
@@ -341,6 +342,8 @@ fn prins_context_of(
     prins_ctx.peer_plmn_ids = peer_plmns;
     // The keys that came with this context (TS 33.501 §13.2.4.7).
     prins_ctx.peer_verifying_keys = security.verifying_keys;
+    prins_ctx.peer_modifiable = security.modifiable;
+    prins_ctx.own_side = own_side;
     Some(prins_ctx)
 }
 

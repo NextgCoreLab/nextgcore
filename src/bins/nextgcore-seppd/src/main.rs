@@ -15,6 +15,7 @@ use std::time::Duration;
 mod context;
 mod event;
 mod handshake_sm;
+mod intermediary;
 mod jose;
 mod n32_server;
 mod n32c_build;
@@ -157,6 +158,14 @@ struct Args {
     /// context. Needs --prins. Not read from the configuration file.
     #[arg(long = "peer-encryption", value_parser = parse_peer_encryption)]
     peer_encryption: Vec<(String, Vec<n32c_handler::IeType>)>,
+
+    /// The roaming intermediary on the way to one peer SEPP in PRINS mode, as
+    /// "fqdn=path" of a JSON file (repeatable, one per peer): `operator`, `nodes` with
+    /// their keys, `modifiable` with the IEs that they may change, and `peerNodes` with
+    /// keys for nodes on the side of the peer. Without one no intermediary may change
+    /// a message. Needs --prins. Not read from the configuration file.
+    #[arg(long = "peer-intermediary", value_parser = parse_peer_intermediary)]
+    peer_intermediary: Vec<(String, String)>,
 
     /// The --serving-plmn, as mcc:mnc, that this SEPP writes into
     /// 3gpp-Sbi-Originating-Network-Id when a message for a peer has none and
@@ -417,6 +426,17 @@ fn parse_peer_security(spec: &str) -> Result<(String, context::SecurityCapabilit
     Ok((fqdn.to_string(), security))
 }
 
+/// Parse "fqdn=path" (`--peer-intermediary`): the FQDN and the content of the file.
+fn parse_peer_intermediary(spec: &str) -> Result<(String, String), String> {
+    let (fqdn, path) = spec
+        .split_once('=')
+        .filter(|(fqdn, path)| !fqdn.trim().is_empty() && !path.is_empty())
+        .ok_or_else(|| format!("--peer-intermediary={spec:?}: want fqdn=path"))?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("--peer-intermediary of {fqdn}: {path}: {e}"))?;
+    Ok((fqdn.to_string(), text))
+}
+
 /// Parse "fqdn=TYPE,TYPE" (`--peer-encryption`).
 fn parse_peer_encryption(spec: &str) -> Result<(String, Vec<n32c_handler::IeType>), String> {
     let want = || format!("--peer-encryption={spec:?}: want fqdn=TYPE,TYPE");
@@ -605,7 +625,8 @@ async fn main() -> Result<()> {
                 };
                 policy
                     .with_security(&args.peer_security, &own)?
-                    .with_encryption(&args.peer_encryption, &own)
+                    .with_encryption(&args.peer_encryption, &own)?
+                    .with_intermediaries(&args.peer_intermediary, &own)
             })
             .and_then(|policy| check_prins_has_tls(&args).map(|()| policy))
             .map_err(|e| anyhow::anyhow!(e))?;

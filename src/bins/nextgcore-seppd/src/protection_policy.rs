@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
+use crate::intermediary::Intermediaries;
 use crate::n32c_handler::{ApiIeMapping, ApiSignature, IeInfo, IeType, ProtectionPolicy};
 use crate::prins::IeLocation;
 
@@ -78,6 +79,12 @@ fn name_of(kind: &IeType) -> String {
 /// Whether a policy can ask for `kind`.
 pub fn is_offered(kind: &IeType) -> bool {
     OFFERED.contains(kind)
+}
+
+/// Whether an IE of this type is always encrypted, so that no intermediary may change
+/// it.
+pub(crate) fn is_mandatory(kind: &IeType) -> bool {
+    MANDATORY.contains(kind)
 }
 
 /// The mappings in `text`, whose form is described in the file.
@@ -173,11 +180,55 @@ pub fn local_protection_policy() -> ProtectionPolicy {
     }
 }
 
+/// The same for a peer SEPP with `--peer-intermediary`: the IEs that the intermediary on
+/// the side of this SEPP may change have `isModifiable` (TS 29.573 Table 6.1.5.2.8-1).
+pub fn policy_with(own: Option<&Intermediaries>) -> ProtectionPolicy {
+    let mut policy = local_protection_policy();
+    let list = &mut policy.api_ie_mapping_list;
+    for api in own.iter().flat_map(|own| &own.modifiable) {
+        let same = |a: &ApiIeMapping| {
+            a.api_signature == api.api_signature && a.api_method == api.api_method
+        };
+        let at = list.iter().position(same).unwrap_or_else(|| {
+            list.push(ApiIeMapping {
+                ie_list: Vec::new(),
+                ..api.clone()
+            });
+            list.len() - 1
+        });
+        let ies = &mut list[at].ie_list;
+        for ie in &api.ie_list {
+            // An IE is in one entry only, so another one gives up this name.
+            for other in ies.iter_mut().filter(|other| other.ie_loc == ie.ie_loc) {
+                let same = |a: &Option<String>, b: &Option<String>| match (a, b) {
+                    (Some(a), Some(b)) if ie.ie_loc == IeLocation::Header => {
+                        a.eq_ignore_ascii_case(b)
+                    }
+                    _ => a.is_some() && a == b,
+                };
+                if same(&other.req_ie, &ie.req_ie) {
+                    other.req_ie = None;
+                }
+                if same(&other.rsp_ie, &ie.rsp_ie) {
+                    other.rsp_ie = None;
+                }
+            }
+            ies.retain(|other| other.req_ie.is_some() || other.rsp_ie.is_some());
+            ies.push(ie.clone());
+        }
+    }
+    policy
+}
+
 /// The policy that this SEPP selects for the one of the peer: the entries of both,
 /// the types that both list, and those of the peer that this SEPP does not know. So
-/// an IE of an unknown type is encrypted if the peer asks for it.
-pub fn select_protection_policy(peer: Option<&ProtectionPolicy>) -> ProtectionPolicy {
-    let mut selected = local_protection_policy();
+/// an IE of an unknown type is encrypted if the peer asks for it. `isModifiable` is only
+/// about the side of the SEPP that sends the policy, so it is not taken over.
+pub fn select_protection_policy(
+    peer: Option<&ProtectionPolicy>,
+    own: Option<&Intermediaries>,
+) -> ProtectionPolicy {
+    let mut selected = policy_with(own);
     let Some(peer) = peer else {
         return selected;
     };
@@ -199,7 +250,7 @@ pub fn select_protection_policy(peer: Option<&ProtectionPolicy>) -> ProtectionPo
     let mut known: HashSet<(usize, IeInfo)> = list
         .iter()
         .enumerate()
-        .flat_map(|(n, api)| api.ie_list.iter().map(move |ie| (n, ie.clone())))
+        .flat_map(|(n, api)| api.ie_list.iter().map(move |ie| (n, without_flags(ie))))
         .collect();
     for api in &peer.api_ie_mapping_list {
         let place = *places.entry(key(api)).or_insert_with(|| {
@@ -210,12 +261,22 @@ pub fn select_protection_policy(peer: Option<&ProtectionPolicy>) -> ProtectionPo
             list.len() - 1
         });
         for ie in &api.ie_list {
+            let ie = without_flags(ie);
             if known.insert((place, ie.clone())) {
-                list[place].ie_list.push(ie.clone());
+                list[place].ie_list.push(ie);
             }
         }
     }
     selected
+}
+
+/// `ie` without what intermediaries may do with it.
+fn without_flags(ie: &IeInfo) -> IeInfo {
+    IeInfo {
+        is_modifiable: None,
+        is_modifiable_by_ipx: None,
+        ..ie.clone()
+    }
 }
 
 /// Whether PRINS may be used with `peer`, whose message has `policy`: it must list
@@ -436,7 +497,7 @@ mod tests {
         }]);
         let offered: ProtectionPolicy = serde_json::from_value(offered).unwrap();
         check_peer_policy("sepp.example.com", Some(&offered), &[]).unwrap();
-        let selected = select_protection_policy(Some(&offered));
+        let selected = select_protection_policy(Some(&offered), None);
         let later = IeType::Unknown("OF_LATER".to_string());
         let types = selected.data_type_enc_policy.unwrap();
         assert_eq!(types.iter().filter(|kind| **kind == later).count(), 1);
@@ -466,8 +527,8 @@ mod tests {
     #[test]
     fn the_selected_policy_has_the_entries_of_both() {
         let own = local_protection_policy();
-        assert_eq!(select_protection_policy(Some(&own)), own);
-        assert_eq!(select_protection_policy(None), own);
+        assert_eq!(select_protection_policy(Some(&own), None), own);
+        assert_eq!(select_protection_policy(None, None), own);
 
         let mut peer = with_types(&[IeType::Location, IeType::Ueid]);
         peer.api_ie_mapping_list.truncate(1);
@@ -490,11 +551,17 @@ mod tests {
         };
         peer.api_ie_mapping_list.push(other.clone());
 
-        let selected = select_protection_policy(Some(&peer));
+        let selected = select_protection_policy(Some(&peer), None);
         let mut wanted = own;
         wanted.data_type_enc_policy = Some(vec![IeType::Ueid, IeType::Location]);
-        wanted.api_ie_mapping_list[0].ie_list.push(more);
-        wanted.api_ie_mapping_list.push(other);
+        // What intermediaries on the side of the peer may change is not repeated.
+        wanted.api_ie_mapping_list[0]
+            .ie_list
+            .push(without_flags(&more));
+        wanted.api_ie_mapping_list.push(ApiIeMapping {
+            ie_list: vec![without_flags(&more)],
+            ..other
+        });
         assert_eq!(selected, wanted);
     }
 

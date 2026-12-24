@@ -1111,6 +1111,123 @@ async fn three_parameter_exchanges_make_one_context() {
     assert_eq!(signed(2).await.0, 200);
 }
 
+/// #2947: the intermediary on the side of the peer changes a header that the policy of
+/// the peer permits, and the target NF gets the change. The peer SEPP learns of the
+/// intermediary on this side, and cannot take its name. After a policy without the
+/// permission the same change is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_intermediary_changes_what_the_policy_permits() {
+    use nextgcore_seppd::intermediary::Intermediaries;
+    use p256::pkcs8::EncodePublicKey;
+    const RI: &str = "node1.ri-a.example";
+    const HOME_RI: &str = "node1.ri-h.example";
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(true).await;
+    let key = |seed: u8| p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+    let ri_node = |id: &str, seed: u8| {
+        let public = *key(seed).verifying_key();
+        let pem = public.to_public_key_pem(Default::default()).unwrap();
+        json!({ "ipxProviderId": id, "rawPublicKeyList": [pem] })
+    };
+    let settings = |operator: &str, ri: Value, header: &str| {
+        json!({
+            "operator": operator,
+            "nodes": [ri],
+            "modifiable": [{
+                "apiSignature": "{apiRoot}/nudm-sdm/v2/{supi}/am-data",
+                "apiMethod": "GET",
+                "IeList": [{ "ieLoc": "HEADER", "ieType": "NONSENSITIVE", "reqIe": header }],
+            }],
+        })
+        .to_string()
+    };
+    {
+        let ctx = sepp_self();
+        let mut c = ctx.write().unwrap();
+        c.security_capability.prins = true;
+        let own = c.security_capability.clone();
+        let text = settings("ri-h.example", ri_node(HOME_RI, 1), "X-Home");
+        let entries = [(A.to_string(), text)];
+        let policy = c.peer_policy.clone();
+        c.peer_policy = policy.with_intermediaries(&entries, &own).unwrap();
+    }
+    let a = home.peer(&[A]);
+    let mut ctx = a.establish_prins(A).await;
+    let a_side = settings("ri-a.example", ri_node(RI, 2), "X-A");
+    let a_side = Intermediaries::parse(HOME, &a_side).unwrap();
+    let policy = protection_policy::policy_with(Some(&a_side));
+    ctx.own_side = Some(Arc::new(a_side));
+
+    let path = "/n32c-handshake/v1/exchange-params";
+    // The peer also lists the node of this side, with a key of its own.
+    let request = json!({
+        "n32fContextId": ctx.local_context_id,
+        "protectionPolicyInfo": policy,
+        "ipxProviderSecInfoList": [ri_node(RI, 2), ri_node(HOME_RI, 3)],
+    });
+    let (status, body) = a.post(path, request).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ipxProviderSecInfoList"], json!([ri_node(HOME_RI, 1)]));
+    let selected = serde_json::from_value(body["selProtectionPolicyInfo"].clone()).unwrap();
+    let flagged = nextgcore_seppd::intermediary::modifiable_ies(Some(&selected));
+    let names: Vec<_> = flagged.iter().flat_map(|api| &api.ie_list).collect();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0].req_ie.as_deref(), Some("X-Home"));
+
+    // A request with both headers, whose header `name` the node `id` changes.
+    let changed = |id: &str, seed: u8, name: &str| {
+        let url = format!("{}/nudm-sdm/v2/imsi-001010000000001/am-data", home.target);
+        let headers = ["X-A", "X-Home"].map(|name| (name.to_string(), "old".to_string()));
+        let mut msg = prins::protect_message(&ctx, "GET", &url, &headers, None).unwrap();
+        let clear = msg.reformatted_data.aad.as_ref().unwrap();
+        let clear = nextgcore_seppd::jose::b64url_decode(clear).unwrap();
+        let clear: Value = serde_json::from_slice(&clear).unwrap();
+        assert_eq!(clear["metaData"]["authorizedIpxId"], "ri-a.example");
+        let mut sent = clear["headers"].as_array().unwrap().iter();
+        let at = sent.position(|h| h["header"] == name).unwrap();
+        let entry = json!({
+            "identity": id,
+            "operations": [
+                { "op": "replace", "path": format!("/headers/{at}/value"), "value": "new" },
+            ],
+            "tag": msg.reformatted_data.tag,
+        });
+        let entry = entry.to_string();
+        let entry =
+            nextgcore_seppd::jose::jws_sign_es256(&key(seed), entry.as_bytes(), Some(id)).unwrap();
+        msg.modifications_block.push(entry);
+        a.post(
+            "/n32f-forward/v1/n32f-process",
+            serde_json::to_value(msg).unwrap(),
+        )
+    };
+    let last = |name: &str| {
+        let last = home.last.lock().unwrap();
+        let found = last.iter().find(|(n, _)| n.eq_ignore_ascii_case(name));
+        found.map(|(_, value)| value.clone()).unwrap()
+    };
+    assert_eq!(changed(RI, 2, "X-A").await.0, 200);
+    assert_eq!((last("X-A"), last("X-Home")), ("new".into(), "old".into()));
+    assert_eq!(changed(HOME_RI, 1, "X-Home").await.0, 200);
+    assert_eq!((last("X-A"), last("X-Home")), ("old".into(), "new".into()));
+    let hits = home.hits();
+    for (what, id, seed, name) in [
+        ("another IE", RI, 2, "X-Home"),
+        ("another IE, this side", HOME_RI, 1, "X-A"),
+        ("the key of the peer for this side", HOME_RI, 3, "X-Home"),
+    ] {
+        assert_eq!(changed(id, seed, name).await.0, 403, "{what}");
+    }
+
+    let request = json!({
+        "n32fContextId": ctx.local_context_id,
+        "protectionPolicyInfo": protection_policy::local_protection_policy(),
+    });
+    assert_eq!(a.post(path, request).await.0, 200);
+    assert_eq!(changed(RI, 2, "X-A").await.0, 403, "no permission any more");
+    assert_eq!(home.hits(), hits);
+}
+
 /// The same for the policy that the peer SEPP selects, when this SEPP asked: it
 /// stores nothing of the answer, and keeps the context in use.
 #[tokio::test(flavor = "multi_thread")]

@@ -3,10 +3,12 @@
 //! Port of src/sepp/n32c-handler.c - Security capability request/response handlers
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::context::{
     normalized_sepp_fqdn, sepp_self, PlmnId, SecurityCapability, SecurityCapabilityConfig, SeppNode,
 };
+use crate::intermediary::{modifiable_ies, Intermediaries};
 use crate::prins::{add_key, IeLocation, VerifyingKeys, MAX_KEYS};
 use crate::protection_policy::{check_peer_policy, select_protection_policy};
 use nextgcore_sbi::server::DEFAULT_MAX_REQUEST_BODY_SIZE;
@@ -719,14 +721,22 @@ impl SecParamExchReqData {
     }
 }
 
+/// What an exchange without cipher suites changes in the context.
+#[derive(Debug, Default)]
+pub struct ParameterUpdate {
+    /// For [`crate::context::N32fSecurityInfo::verifying_keys`].
+    pub verifying_keys: Option<VerifyingKeys>,
+    /// For [`crate::context::N32fSecurityInfo::modifiable`].
+    pub modifiable: Option<Vec<ApiIeMapping>>,
+}
+
 /// Handle an exchange without cipher suites ([`SecParamExchReqData::is_update`]).
-/// The answer has the parts that the request has. The keys, if there are any, take
-/// the place of those of the context ([`crate::context::SeppContext::node_update_context`]).
+/// The answer has the parts that the request has. The update is for the context ([`crate::context::SeppContext::node_update_context`]).
 /// After an error the old values stay.
 pub fn handle_parameter_update(
     node: &SeppNode,
     req: &SecParamExchReqData,
-) -> Result<(SecParamExchRspData, Option<VerifyingKeys>), ExchangeParamsError> {
+) -> Result<(SecParamExchRspData, ParameterUpdate), ExchangeParamsError> {
     let sender = sender_of_request(node, req)?;
     let context = node
         .n32f_security
@@ -745,19 +755,25 @@ pub fn handle_parameter_update(
         return Err(mismatch("no security profile is supported".to_string()));
     }
     let list = req.ipx_provider_sec_info_list.as_deref();
-    let keys = verifying_keys_of(&sender, list).map_err(ExchangeParamsError::BadSecurityInfo)?;
+    let own = intermediaries_of(&node.receiver);
+    let keys = keys_for_context(&sender, list, own.as_deref())?;
     let (local_fqdn, _) = local_identity().map_err(ExchangeParamsError::Local)?;
     let answer = SecParamExchRspData {
         sender: Some(local_fqdn),
         n32f_context_id: context.local_context_id.clone(),
         selected_jwe_cipher_suite: None,
         selected_jws_cipher_suite: None,
-        sel_protection_policy_info: policy.map(|policy| select_protection_policy(Some(policy))),
+        sel_protection_policy_info: policy
+            .map(|policy| select_protection_policy(Some(policy), own.as_deref())),
         sel_sec_profiles: None,
-        ipx_provider_sec_info_list: None,
+        ipx_provider_sec_info_list: list.and_then(|_| nodes_of(own.as_deref())),
     };
     check_size(node, &answer)?;
-    Ok((answer, list.map(|_| keys)))
+    let update = ParameterUpdate {
+        verifying_keys: list.map(|_| keys),
+        modifiable: policy.map(|policy| modifiable_ies(Some(policy))),
+    };
+    Ok((answer, update))
 }
 
 /// An answer that the peer SEPP would refuse for its size is not sent: the selected
@@ -799,22 +815,23 @@ pub fn handle_exchange_params_request(
 
     let (local_fqdn, _) = local_identity().map_err(ExchangeParamsError::Local)?;
 
+    let own = intermediaries_of(&node.receiver);
     let answer = SecParamExchRspData {
         sender: Some(local_fqdn.clone()),
         n32f_context_id: crate::prins::generate_n32f_context_id(),
         selected_jwe_cipher_suite: Some(jwe.clone()),
         selected_jws_cipher_suite: Some(jws.clone()),
-        sel_protection_policy_info: Some(select_protection_policy(policy)),
+        sel_protection_policy_info: Some(select_protection_policy(policy, own.as_deref())),
         sel_sec_profiles: req.sec_profiles.clone(),
-        ipx_provider_sec_info_list: None,
+        ipx_provider_sec_info_list: nodes_of(own.as_deref()),
     };
     check_size(node, &answer)?;
     let local_context_id = answer.n32f_context_id.clone();
 
     // The keys that verify the modificationsBlock of this context's messages
     // (TS 33.501 §13.2.4.7).
-    let verifying_keys = verifying_keys_of(&sender, req.ipx_provider_sec_info_list.as_deref())
-        .map_err(ExchangeParamsError::BadSecurityInfo)?;
+    let list = req.ipx_provider_sec_info_list.as_deref();
+    let verifying_keys = keys_for_context(&sender, list, own.as_deref())?;
 
     // TS 33.501 §13.2.4.4.1: derive the full N32-f key hierarchy from the
     // 64-octet N32 master (RFC 5705 exporter). The requester is the N32-c
@@ -843,6 +860,7 @@ pub fn handle_exchange_params_request(
         jwe_cipher_suite: jwe.clone(),
         jws_cipher_suite: jws.clone(),
         verifying_keys,
+        modifiable: Arc::new(modifiable_ies(policy)),
     });
 
     log::info!(
@@ -892,8 +910,9 @@ pub fn handle_exchange_params_response(
 
     // The keys that verify the modificationsBlock of this context's messages
     // (TS 33.501 §13.2.4.7).
-    let verifying_keys = verifying_keys_of(&sender, rsp.ipx_provider_sec_info_list.as_deref())
-        .map_err(ExchangeParamsError::BadSecurityInfo)?;
+    let own = intermediaries_of(&node.receiver);
+    let list = rsp.ipx_provider_sec_info_list.as_deref();
+    let verifying_keys = keys_for_context(&sender, list, own.as_deref())?;
 
     // TS 33.501 §13.2.4.4.1: derive the full N32-f key hierarchy from the
     // 64-octet N32 master (RFC 5705 exporter). We (the request sender) are the
@@ -922,6 +941,7 @@ pub fn handle_exchange_params_response(
         jwe_cipher_suite: jwe.clone(),
         jws_cipher_suite: jws.clone(),
         verifying_keys,
+        modifiable: Arc::new(modifiable_ies(policy)),
     });
 
     log::info!(
@@ -944,6 +964,34 @@ fn demanded_of(fqdn: &str) -> Vec<IeType> {
         .to_vec()
 }
 
+/// What `--peer-intermediary` says about the way to peer SEPP `fqdn`.
+pub(crate) fn intermediaries_of(fqdn: &str) -> Option<Arc<Intermediaries>> {
+    sepp_self()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .peer_policy
+        .intermediaries_of(fqdn)
+}
+
+/// The `ipxProviderSecInfoList` of this SEPP: the nodes on its side.
+pub(crate) fn nodes_of(own: Option<&Intermediaries>) -> Option<Vec<IpxProviderSecInfo>> {
+    own.map(|own| own.nodes.clone())
+        .filter(|nodes| !nodes.is_empty())
+}
+
+/// The keys of the intermediaries on the side of `peer`, which sent `list`.
+fn keys_for_context(
+    peer: &str,
+    list: Option<&[IpxProviderSecInfo]>,
+    own: Option<&Intermediaries>,
+) -> Result<VerifyingKeys, ExchangeParamsError> {
+    let keys = verifying_keys_of(peer, list).map_err(ExchangeParamsError::BadSecurityInfo)?;
+    Ok(match own {
+        Some(own) => own.keys_of_peer(peer, keys),
+        None => keys,
+    })
+}
+
 /// Get this SEPP's sender FQDN from the global context
 fn local_identity() -> Result<(String, ()), String> {
     let ctx = sepp_self();
@@ -962,7 +1010,7 @@ fn local_identity() -> Result<(String, ()), String> {
 /// certificates (TS 29.573 §6.1.5.2.18). The list is optional, and so are both
 /// members; one that cannot be read is an error, and so are more than 8
 /// keys of one intermediary.
-fn verifying_keys_of(
+pub(crate) fn verifying_keys_of(
     peer: &str,
     list: Option<&[IpxProviderSecInfo]>,
 ) -> Result<VerifyingKeys, String> {

@@ -33,6 +33,7 @@ use tokio::time::Instant;
 use crate::context::{
     normalized_sepp_fqdn, sepp_self, PlmnId, SecurityCapability, SeppNode, StoreRefusal,
 };
+use crate::intermediary::ApiCall;
 use crate::jose::{json_error, JoseError};
 use crate::n32c_build::{
     build_security_capability_request, build_security_capability_response, PlmnIdJson,
@@ -859,14 +860,12 @@ fn update_context(
     node: &SeppNode,
     req: &SecParamExchReqData,
 ) -> Result<n32c_handler::SecParamExchRspData, ExchangeParamsError> {
-    let (answer, keys) = n32c_handler::handle_parameter_update(node, req)?;
-    if let Some(keys) = keys {
-        sepp_self()
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .node_update_context(node.id, &answer.n32f_context_id, keys)
-            .map_err(|_| ExchangeParamsError::NoContext)?;
-    }
+    let (answer, update) = n32c_handler::handle_parameter_update(node, req)?;
+    sepp_self()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .node_update_context(node.id, &answer.n32f_context_id, update)
+        .map_err(|_| ExchangeParamsError::NoContext)?;
     Ok(answer)
 }
 
@@ -955,8 +954,11 @@ fn handle_n32f_error_report(body: &str, request: &HttpRequest) -> HttpResponse {
         );
     };
 
-    // This SEPP sends no modificationsBlock, and only an older one demands it.
-    if info.n32f_error_type == N32fErrorType::IntegrityCheckOnModificationsFailed {
+    // This SEPP sends no modificationsBlock, and only an older one demands it. With an
+    // intermediary on the way the block can be there and wrong.
+    if info.n32f_error_type == N32fErrorType::IntegrityCheckOnModificationsFailed
+        && n32c_handler::intermediaries_of(&node.receiver).is_none()
+    {
         log_older_form(&node);
     }
 
@@ -2403,6 +2405,7 @@ pub async fn initiate_n32c_handshake(
                 let context = ctx.read().map_err(|_| "context poisoned".to_string())?;
                 context.sender.clone().ok_or("sender not configured")?
             };
+            let own = n32c_handler::intermediaries_of(&node.receiver);
             let params_req = SecParamExchReqData {
                 sender: Some(local_sender),
                 n32f_context_id: prins::generate_n32f_context_id(),
@@ -2416,9 +2419,9 @@ pub async fn initiate_n32c_handshake(
                     .collect(),
                 // Advertise our protection policy so the responder can negotiate
                 // the dataTypeEncPolicy (TS 29.573 §6.1.5.2.4).
-                protection_policy_info: Some(crate::protection_policy::local_protection_policy()),
+                protection_policy_info: Some(crate::protection_policy::policy_with(own.as_deref())),
                 sec_profiles: None,
-                ipx_provider_sec_info_list: None,
+                ipx_provider_sec_info_list: n32c_handler::nodes_of(own.as_deref()),
             };
             let params_body = serde_json::to_string(&params_req).map_err(|e| e.to_string())?;
             // The keys come from the TLS connection that carries this exchange
@@ -2546,7 +2549,7 @@ fn stated_cause(body: &str) -> String {
 fn prins_answer(
     node: &SeppNode,
     prins_ctx: &prins::PrinsContext,
-    request_id: String,
+    (request_id, call): (String, Option<ApiCall>),
     status: u16,
     body: &str,
 ) -> Result<HttpResponse, ForwardError> {
@@ -2572,7 +2575,9 @@ fn prins_answer(
                 "the answer is not a protected message",
             )
         })
-        .and_then(|msg| prins::unprotect_response_message(prins_ctx, &msg, &request_id));
+        .and_then(|msg| {
+            prins::unprotect_response_message(prins_ctx, &msg, &request_id, call.as_ref())
+        });
     match answer {
         Ok(rec) => {
             let mut restored = HttpResponse::with_status(rec.status_code);
@@ -2752,6 +2757,7 @@ async fn forward_in_prins_mode(
         e => format!("PRINS protection failed: {e}").into(),
     })?;
     let id = peek_meta_data(&msg, "messageId").ok_or("PRINS message without an ID")?;
+    let call = prins::call_of(&msg);
     let message = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
     // The peer would refuse it as well, but nothing protects that answer.
     if message.len() > DEFAULT_MAX_REQUEST_BODY_SIZE {
@@ -2761,7 +2767,7 @@ async fn forward_in_prins_mode(
     let (status, answer) = post_n32(&client, "/n32f-forward/v1/n32f-process", message)
         .await
         .map_err(|e| ForwardError::of(node, &e))?;
-    let answer = prins_answer(node, prins_ctx, id, status, &answer);
+    let answer = prins_answer(node, prins_ctx, (id, call), status, &answer);
     if matches!(answer, Err(ForwardError::NoContext(_))) {
         peer_has_no_context(node, api_root, Some(&prins_ctx.kid));
     }
@@ -3477,6 +3483,7 @@ mod tests {
                 jwe_cipher_suite: "A256GCM".to_string(),
                 jws_cipher_suite: "ES256".to_string(),
                 verifying_keys: Default::default(),
+                modifiable: Default::default(),
             });
             c.node_update(&node);
             node_id = node.id;
@@ -3591,6 +3598,7 @@ mod tests {
             jwe_cipher_suite: "A256GCM".to_string(),
             jws_cipher_suite: "ES256".to_string(),
             verifying_keys: Default::default(),
+            modifiable: Default::default(),
         });
         let id = node.id;
         c.node_update(&node);
