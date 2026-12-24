@@ -500,7 +500,7 @@ pub fn compute_mac(k_aut: &[u8; 32], eap_data: &[u8]) -> [u8; 16] {
 /// Verify AT_MAC in received EAP-AKA' message.
 pub fn verify_mac(k_aut: &[u8; 32], eap_data: &[u8], expected_mac: &[u8; 16]) -> bool {
     let computed = compute_mac(k_aut, eap_data);
-    computed == *expected_mac
+    nextgcore_crypt::ct::ct_eq(&computed, expected_mac)
 }
 
 // ============================================================================
@@ -864,7 +864,7 @@ impl EapAkaSession {
         let res = &res_data[2..2 + res_bytes];
 
         // Compare RES with XRES
-        if res.len() != self.xres.len() || res != self.xres.as_slice() {
+        if !nextgcore_crypt::ct::ct_eq(res, &self.xres) {
             log::warn!("EAP-AKA': RES mismatch (authentication failed)");
             self.state = EapAkaState::Failure;
             return false;
@@ -1393,6 +1393,38 @@ mod tests {
         let result = session.process_challenge_response(&response);
         assert!(!result);
         assert_eq!(session.state, EapAkaState::Failure);
+    }
+
+    /// #2654: AT_MAC and RES, right, and wrong in the first or the last byte.
+    #[test]
+    fn mac_and_res_are_compared_in_full_2654() {
+        let mac = compute_mac(&[7; 32], b"packet");
+        assert!(verify_mac(&[7; 32], b"packet", &mac));
+        for at in [0, 15] {
+            let mut wrong = mac;
+            wrong[at] ^= 1;
+            assert!(!verify_mac(&[7; 32], b"packet", &wrong), "byte {at}");
+        }
+
+        let xres: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+        let accepts = |res: &[u8]| {
+            let mut session = EapAkaSession::new("5G:mnc001.mcc001.3gppnetwork.org");
+            session.xres = xres.to_vec();
+            let mut at_res = ((res.len() * 8) as u16).to_be_bytes().to_vec();
+            at_res.extend_from_slice(res);
+            session.process_challenge_response(&EapPacket {
+                code: EapCode::Response,
+                identifier: 1,
+                eap_type: Some(EapType::AkaPrime),
+                subtype: Some(AkaPrimeSubtype::Challenge),
+                attributes: vec![(AkaPrimeAttribute::AtRes as u8, at_res)],
+            })
+        };
+        assert!(accepts(&xres));
+        assert!(!accepts(&[9, 2, 3, 4, 5, 6, 7, 8]));
+        assert!(!accepts(&[1, 2, 3, 4, 5, 6, 7, 9]));
+        assert!(!accepts(&xres[..7]));
+        assert!(!accepts(&[1, 2, 3, 4, 5, 6, 7, 8, 0]));
     }
 
     #[test]

@@ -19,6 +19,7 @@ elliptic-curve = { workspace = true, features = ["sec1"] }
 x25519-dalek = { workspace = true }
 rand = { workspace = true }
 thiserror.workspace = true
+subtle = "2.6"
 ml-kem = "0.2"
 ml-dsa = "0.1.0-rc.7"
 

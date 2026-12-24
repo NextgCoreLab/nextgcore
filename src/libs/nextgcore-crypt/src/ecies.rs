@@ -150,7 +150,7 @@ pub fn ecies_profile_a_decrypt(
     let (enc_key, icb, mac_key) = nextgcore_kdf_ansi_x963(shared.as_bytes(), ephemeral_pub);
 
     let expected = hmac_tag(&mac_key, ciphertext)?;
-    if expected != *mac_tag {
+    if !crate::ct::ct_eq(&expected, mac_tag) {
         return Err(EciesError::MacVerificationFailed);
     }
 
@@ -279,12 +279,15 @@ mod tests {
     fn test_ecies_profile_a_tampered_mac() {
         let hn_priv = [0x42u8; 32];
         let hn_pub = x25519_public_key(&hn_priv);
-        let (eph_pub, ct, mut tag) = ecies_profile_a_encrypt(&hn_pub, b"data").unwrap();
-        tag[0] ^= 0xFF;
-        assert!(matches!(
-            ecies_profile_a_decrypt(&hn_priv, &eph_pub, &ct, &tag),
-            Err(EciesError::MacVerificationFailed)
-        ));
+        let (eph_pub, ct, tag) = ecies_profile_a_encrypt(&hn_pub, b"data").unwrap();
+        for at in [0, ECIES_MAC_TAG_SIZE - 1] {
+            let mut wrong = tag;
+            wrong[at] ^= 1;
+            assert!(matches!(
+                ecies_profile_a_decrypt(&hn_priv, &eph_pub, &ct, &wrong),
+                Err(EciesError::MacVerificationFailed)
+            ));
+        }
     }
 
     #[test]
