@@ -77,7 +77,8 @@ impl N32TlsConfig {
     }
 }
 
-/// Start the N32 listener. Returns the server handle (caller stops it).
+/// Start the N32 listener. Returns the server handle (caller stops it). The CAs
+/// of the peer SEPPs are those of the context's `peer_policy` at this moment.
 pub async fn start_n32_listener(
     host: &str,
     port: u16,
@@ -93,10 +94,19 @@ pub async fn start_n32_listener(
             // N32-c MUST be mutually-authenticated TLS (TS 33.501). mTLS is
             // ON by default whenever TLS is configured; it is only skipped
             // when explicitly opted out, and even then we warn loudly.
+            // TS 33.501 §13.1.2: a peer with its own CA is verified against
+            // that CA only.
+            let anchors = peer_policy().trust_anchors();
             match tls_cfg.effective_client_cacert() {
                 Some(ca) if !tls_cfg.allow_insecure_no_mtls => {
                     config.verify_client = true;
                     config.verify_client_cacert = Some(ca.to_string());
+                    config.client_trust_anchors = anchors;
+                    mtls_on = true;
+                }
+                None if !tls_cfg.allow_insecure_no_mtls && !anchors.is_empty() => {
+                    config.verify_client = true;
+                    config.client_trust_anchors = anchors;
                     mtls_on = true;
                 }
                 Some(_) => {
@@ -1772,6 +1782,10 @@ fn n32_client_with(
             config.client_cert = tls_cfg.client_cert.clone();
             config.client_key = tls_cfg.client_key.clone();
             config.ca_cert = tls_cfg.ca_cert.clone();
+        }
+        // TS 33.501 §13.1.2: only the CA of this peer, when it has its own.
+        if let Some(ca) = server_name.and_then(|name| peer_policy().ca_of(name).map(String::from)) {
+            config.ca_cert = Some(ca);
         }
     }
     Ok(nextgcore_sbi::client::SbiClient::new(config))

@@ -13,6 +13,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Upgrade notes
+- **seppd verifies a peer SEPP against its own CA** (TS 33.501 §13.1.2) when `--peer-ca <fqdn>=<path>`
+  gives one. A peer without it is verified against the common bundle, as before. Under `production`
+  with several peers a start-up warning lists those peers; give each its own CA.
 - **seppd needs the PLMN IDs of every peer SEPP** (TS 33.501 §5.9.3.2). Under the `production` SBI
   profile, give each peer `--peer-plmn <fqdn>=<mcc>:<mnc>`, repeated per PLMN ID, before upgrading.
   seppd does not start while a `--peer-sepp` has none, and refuses the handshake of any other peer

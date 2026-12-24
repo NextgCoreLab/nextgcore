@@ -6,9 +6,10 @@
 //! (`--peer-plmn`), never from what the peer says about itself; what the peer
 //! says in N32-c is compared with it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nextgcore_core::plmn::{check_digits, PlmnPart};
+use nextgcore_sbi::tls::ClientTrustAnchor;
 
 use crate::context::{normalized_sepp_fqdn, PlmnId, MAX_NUM_OF_PLMN};
 
@@ -19,6 +20,10 @@ pub struct PeerPolicy {
     peers: BTreeMap<String, Vec<PlmnId>>,
     /// This SEPP's own PLMN IDs, which no peer may claim.
     serving: Vec<PlmnId>,
+    /// The CA bundle of each peer that has its own (`--peer-ca`).
+    cas: BTreeMap<String, String>,
+    /// Every configured peer, by `--peer-plmn` or `--peer-sepp`.
+    known: BTreeSet<String>,
 }
 
 /// Why a peer SEPP's claim is refused.
@@ -103,9 +108,78 @@ impl PeerPolicy {
             held.push(plmn.clone());
         }
         Ok(Self {
+            known: peers.keys().cloned().collect(),
             peers,
             serving: serving.to_vec(),
+            cas: BTreeMap::new(),
         })
+    }
+
+    /// Add the dialled peers (`--peer-sepp`) and the `--peer-ca` entries, as
+    /// (FQDN, path). An error when a peer has two CA bundles, or an entry names
+    /// no configured peer: that peer would silently stay with the common CA.
+    pub fn with_cas(
+        mut self,
+        dialled: &[&str],
+        entries: &[(String, String)],
+    ) -> Result<Self, String> {
+        self.known
+            .extend(dialled.iter().map(|fqdn| normalized_sepp_fqdn(fqdn)));
+        for (fqdn, path) in entries {
+            let fqdn = normalized_sepp_fqdn(fqdn);
+            if !self.known.contains(&fqdn) {
+                return Err(format!(
+                    "--peer-ca names [{fqdn}], which has no --peer-plmn and no --peer-sepp"
+                ));
+            }
+            if self.cas.insert(fqdn.clone(), path.clone()).is_some() {
+                return Err(format!(
+                    "--peer-ca is given twice for [{fqdn}]; put its CAs into one file"
+                ));
+            }
+        }
+        Ok(self)
+    }
+
+    /// The CA bundle of peer SEPP `fqdn`, if it has its own.
+    pub fn ca_of(&self, fqdn: &str) -> Option<&str> {
+        self.cas
+            .get(&normalized_sepp_fqdn(fqdn))
+            .map(String::as_str)
+    }
+
+    /// The roots for the client certificate of each configured peer (TS 33.501
+    /// §13.1.2). Empty when no peer has its own CA.
+    pub fn trust_anchors(&self) -> Vec<ClientTrustAnchor> {
+        if self.cas.is_empty() {
+            return Vec::new();
+        }
+        self.known
+            .iter()
+            .map(|fqdn| ClientTrustAnchor {
+                names: vec![fqdn.clone()],
+                ca_path: self.cas.get(fqdn).cloned(),
+            })
+            .collect()
+    }
+
+    /// The start-up warning when there are several peers and some have no CA of
+    /// their own.
+    pub fn common_ca_warning(&self) -> Option<String> {
+        let common: Vec<&str> = self
+            .known
+            .iter()
+            .filter(|fqdn| !self.cas.contains_key(*fqdn))
+            .map(String::as_str)
+            .collect();
+        if self.known.len() < 2 || common.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "there are several peer SEPPs, and these are verified against the common CA bundle: \
+             {}. Give each one its own CA with --peer-ca <fqdn>=<path> (TS 33.501 §13.1.2)",
+            common.join(", ")
+        ))
     }
 
     /// Whether no peer is configured.
@@ -198,6 +272,58 @@ mod tests {
             ("sepp.a.example".to_string(), plmn("001", "01")),
         ];
         assert!(PeerPolicy::new(&twice, &[]).is_ok());
+    }
+
+    #[test]
+    fn a_peer_has_one_ca_and_several_peers_need_one_each() {
+        let ca = |fqdn: &str, path: &str| (fqdn.to_string(), path.to_string());
+        let none = policy().with_cas(&[], &[]).unwrap();
+        assert!(none.trust_anchors().is_empty());
+        let warning = none.common_ca_warning().unwrap();
+        assert!(
+            warning.contains(": sepp.a.example, sepp.b.example. Give"),
+            "{warning}"
+        );
+
+        let one = policy()
+            .with_cas(&["Sepp.C.example."], &[ca("SEPP.A.example", "a.crt")])
+            .unwrap();
+        assert_eq!(one.ca_of("sepp.a.example."), Some("a.crt"));
+        assert_eq!(one.ca_of("sepp.b.example"), None);
+        let anchors: Vec<_> = one
+            .trust_anchors()
+            .into_iter()
+            .map(|a| (a.names.join(","), a.ca_path))
+            .collect();
+        assert_eq!(
+            anchors,
+            [
+                ("sepp.a.example".to_string(), Some("a.crt".to_string())),
+                ("sepp.b.example".to_string(), None),
+                ("sepp.c.example".to_string(), None),
+            ]
+        );
+        assert!(one
+            .common_ca_warning()
+            .unwrap()
+            .contains(": sepp.b.example, sepp.c.example. Give"));
+
+        let all = [ca("sepp.a.example", "a.crt"), ca("sepp.b.example", "b.crt")];
+        let all = policy().with_cas(&[], &all).unwrap();
+        assert_eq!(all.common_ca_warning(), None);
+        let single = PeerPolicy::new(&[("sepp.a.example".to_string(), plmn("001", "01"))], &[]);
+        assert_eq!(single.unwrap().common_ca_warning(), None, "one peer");
+
+        for (entries, wanted) in [
+            (vec![ca("sepp.x.example", "x.crt")], "[sepp.x.example]"),
+            (
+                vec![ca("sepp.a.example", "a.crt"), ca("sepp.a.example", "b.crt")],
+                "twice",
+            ),
+        ] {
+            let err = policy().with_cas(&[], &entries).unwrap_err();
+            assert!(err.contains(wanted), "{err}");
+        }
     }
 
     #[test]

@@ -65,15 +65,18 @@ struct Pki {
 impl Pki {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "seppd-peer-identity-{}-{}",
+            "seppd-peer-identity-{}-{number}",
             std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, format!("test CA {number}"));
         let ca = params.self_signed(&ca_key).unwrap();
         std::fs::write(dir.join("ca.crt"), ca.pem()).unwrap();
         Self { dir, ca, ca_key }
@@ -242,6 +245,28 @@ async fn listen(tls: Option<&N32TlsConfig>) -> (u16, SbiServer) {
 struct Peer(SbiClient);
 
 impl Peer {
+    /// A client of the N32 listener on `port` with a certificate of `issuer`;
+    /// the listener's own certificate is of `server_pki`.
+    fn of(issuer: &Pki, names: &[&str], port: u16, server_pki: &Pki) -> Self {
+        let (cert, key) = issuer.issue(names);
+        let mut config = SbiClientConfig::new("localhost", port)
+            .with_request_timeout(Duration::from_secs(10))
+            .with_https();
+        config.ca_cert = Some(server_pki.path("ca.crt"));
+        config.client_cert = Some(cert);
+        config.client_key = Some(key);
+        Self(SbiClient::new(config))
+    }
+
+    /// The status of an exchange-capability, or `None` when TLS refuses it.
+    async fn try_negotiate(&self, sender: &str) -> Option<u16> {
+        let mut request = SbiRequest::post("/n32c-handshake/v1/exchange-capability");
+        let body = json!({ "sender": sender, "supportedSecCapabilityList": ["TLS"] });
+        request.http.set_content(body.to_string());
+        request.http.set_header("Content-Type", "application/json");
+        self.0.send_request(request).await.ok().map(|r| r.status)
+    }
+
     async fn post(&self, path: &str, body: Value) -> (u16, Value) {
         let mut request = SbiRequest::post(path);
         request.http.set_content(body.to_string());
@@ -914,4 +939,130 @@ async fn n32_failures_have_the_codes_of_ts_29_573() {
     let (status, body) = a.post(path, msg).await;
     assert_eq!((status, &body["cause"]), (403, &json!("UNSPECIFIED")));
     assert_eq!(home.hits(), 1);
+}
+
+/// Give peers a CA bundle of their own (`--peer-ca`).
+fn set_peer_cas(entries: &[(&str, &Pki)]) {
+    let entries: Vec<(String, String)> = entries
+        .iter()
+        .map(|(fqdn, pki)| (fqdn.to_string(), pki.path("ca.crt")))
+        .collect();
+    let ctx = sepp_self();
+    let mut c = ctx.write().unwrap();
+    c.peer_policy = c.peer_policy.clone().with_cas(&[], &entries).unwrap();
+}
+
+/// TS 33.501 §13.1.2 on the listener: a certificate that names a peer is of the
+/// CA of that peer. Another partner's CA, and the common one, do not count.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_certificate_is_of_the_ca_of_the_peer_it_names() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (common, ca_a, ca_b) = (Pki::new(), Pki::new(), Pki::new());
+    let (cert, key) = common.issue(&["localhost", HOME]);
+    let listener = |common_ca: bool| N32TlsConfig {
+        cert: Some(cert.clone()),
+        key: Some(key.clone()),
+        verify_client_cacert: common_ca.then(|| common.path("ca.crt")),
+        ..Default::default()
+    };
+    let (a, b) = (&[A][..], &[B][..]);
+
+    // A and B with a CA each, and a common one for the others.
+    reset_home(SbiProfile::Production, false);
+    set_peer_cas(&[(A, &ca_a), (B, &ca_b)]);
+    let (port, _n32) = listen(Some(&listener(true))).await;
+    for (issuer, names, sender, wanted) in [
+        (&ca_a, b, B, None),
+        (&ca_b, a, A, None),
+        (&common, a, A, None),
+        (&common, b, B, None),
+        // Names of two CAs in one certificate.
+        (&ca_a, &[A, B], A, None),
+        (&ca_a, &[B, A], A, None),
+        // A partner's CA is not a common one.
+        (&ca_a, &[STRANGER], STRANGER, None),
+        (&common, &[STRANGER], STRANGER, Some(403)),
+    ] {
+        let got = Peer::of(issuer, names, port, &common)
+            .try_negotiate(sender)
+            .await;
+        assert_eq!(got, wanted, "{names:?}");
+        assert!(node(sender).is_none(), "{names:?}: nothing stored");
+    }
+    for (issuer, names, sender) in [(&ca_a, a, A), (&ca_b, b, B)] {
+        let peer = Peer::of(issuer, names, port, &common);
+        assert_eq!(peer.try_negotiate(sender).await, Some(200), "{sender}");
+    }
+
+    // B without its own CA stays with the common one, and A's does not count
+    // for it, alone or beside A's name.
+    reset_home(SbiProfile::Production, false);
+    set_peer_cas(&[(A, &ca_a)]);
+    let (port, _n32) = listen(Some(&listener(true))).await;
+    for (issuer, names, sender, wanted) in [
+        (&ca_a, b, B, None),
+        (&ca_a, &[A, B][..], B, None),
+        (&common, b, B, Some(200)),
+        (&ca_a, a, A, Some(200)),
+    ] {
+        let got = Peer::of(issuer, names, port, &common)
+            .try_negotiate(sender)
+            .await;
+        assert_eq!(got, wanted, "{names:?}");
+    }
+
+    // No common CA: only the peers with their own.
+    reset_home(SbiProfile::Production, false);
+    set_peer_cas(&[(A, &ca_a)]);
+    let (port, _n32) = listen(Some(&listener(false))).await;
+    let peer = Peer::of(&common, b, port, &common);
+    assert_eq!(peer.try_negotiate(B).await, None);
+    let peer = Peer::of(&ca_a, a, port, &common);
+    assert_eq!(peer.try_negotiate(A).await, Some(200));
+}
+
+/// The same when dialling: the server certificate is of the CA of the peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dialled_peer_has_a_certificate_of_its_own_ca() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (common, ca_a, ca_b) = (Pki::new(), Pki::new(), Pki::new());
+    let (client_cert, client_key) = common.issue(&[HOME]);
+    let tls = N32TlsConfig {
+        client_cert: Some(client_cert),
+        client_key: Some(client_key),
+        ca_cert: Some(common.path("ca.crt")),
+        ..Default::default()
+    };
+    for (own_ca_of_b, issuer, accepted) in [
+        (true, &ca_a, false),
+        (true, &common, false),
+        (true, &ca_b, true),
+        (false, &ca_a, false),
+        (false, &common, true),
+    ] {
+        reset_home(SbiProfile::Production, false);
+        set_peer_cas(&[(A, &ca_a)]);
+        if own_ca_of_b {
+            set_peer_cas(&[(B, &ca_b)]);
+        }
+        let (cert, key) = issuer.issue(&["localhost", B]);
+        let (_server, addr) = sbi_server_on_free_port_with(
+            |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+            move |_req: SbiRequest| async move {
+                let answer = json!({ "sender": B, "selectedSecCapability": "TLS" });
+                SbiResponse::ok().with_json_body(&answer).unwrap()
+            },
+        )
+        .await;
+        let root = format!("https://localhost:{}", addr.port());
+        let outcome = initiate_n32c_handshake(B, &root, None, Some(&tls)).await;
+        assert_eq!(
+            outcome.is_ok(),
+            accepted,
+            "own CA {own_ca_of_b}: {outcome:?}"
+        );
+        if let Err(e) = outcome {
+            assert!(e.contains("UnknownIssuer"), "{e}");
+        }
+    }
 }
