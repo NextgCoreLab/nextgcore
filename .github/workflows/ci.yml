@@ -211,6 +211,11 @@ jobs:
           cd src && cargo test -p nextgcore-easdfd --features dns-udp
           cargo test -p nextgcore-sbi --features http3 --lib http3
 
+      - name: cargo test (vendored sctp-proto)
+        # Outside the workspace (`[patch.crates-io]`), with patches of ours (HOME.md
+        # there).
+        run: cargo test --manifest-path src/vendor/sctp-proto/Cargo.toml
+
       - name: cargo test (kernel SCTP)
         # Deployments that face an independent RAN run amfd with `kernel-sctp`
         # (native Linux SCTP), which the default build never compiles. Built and
@@ -308,6 +313,9 @@ jobs:
         # invisible to a default-feature lint. One line per gated feature
         # (research features: see the research-features job).
         run: cd src && cargo clippy -p nextgcore-easdfd --features dns-udp --all-targets -- -D warnings
+
+      - name: cargo clippy (vendored sctp-proto)
+        run: cargo clippy --manifest-path src/vendor/sctp-proto/Cargo.toml --all-targets -- -D warnings
 
       - name: cargo clippy (kernel SCTP)
         # The kernel-sctp backend (see the test job): linted like the default one.
