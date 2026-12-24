@@ -1324,3 +1324,203 @@ async fn a_request_that_was_not_sent_is_told_from_one_without_an_answer() {
     }
     set_n32_client_tls(None);
 }
+
+/// No log line of this SEPP, at any level, and no error answer has a part of a
+/// message: not its path, query, header values, body, or the `Location` of its
+/// answer. Checked with a subscriber identifier and a callback token in each of
+/// them, in both directions, for messages that pass and for those that fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_line_has_no_part_of_a_message() {
+    const SUPI: &str = "imsi-001017766554433";
+    const TOKEN: &str = "cb7f3a91d2e4";
+    assert!(nextgcore_core::test_log::init(), "the capturing logger");
+    let watches = [SUPI, TOKEN].map(nextgcore_core::test_log::watch);
+    let all = nextgcore_core::test_log::watch("nextgcore_seppd");
+
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(true).await;
+    let a = home.peer(&[A]);
+    let ctx = Arc::new(a.establish_prins(A).await);
+    let url = format!("/namf-callback/v1/{SUPI}/sm-context-status/{TOKEN}?supi={SUPI}&t={TOKEN}");
+    let marked = format!("https://nf/{SUPI}/{TOKEN}?supi={SUPI}");
+    let body = json!({ SUPI: { "uri": marked } }).to_string();
+
+    // From the peer: a request that passes, one whose target is refused, and
+    // broken ones.
+    let headers = |target: &str| {
+        vec![
+            ("3gpp-Sbi-Target-apiRoot".to_string(), target.to_string()),
+            ("3gpp-Sbi-Callback".to_string(), marked.clone()),
+        ]
+    };
+    let message = |target: &str| {
+        let body = Some(body.as_bytes());
+        prins::protect_message(&ctx, "POST", &url, &headers(target), body).unwrap()
+    };
+    let process = "/n32f-forward/v1/n32f-process";
+    let as_json = |msg| serde_json::to_value(msg).unwrap();
+    assert_eq!(a.post(process, as_json(message(&home.target))).await.0, 200);
+    assert_eq!(home.hits(), 1);
+    let mut altered = as_json(message(&home.target));
+    altered["reformattedData"]["ciphertext"] = json!(SUPI);
+    let mut unknown = json!({ "reformattedData": SUPI });
+    unknown["modificationsBlock"] = json!(TOKEN);
+    let plain = json!({ "requestLine": url, "headers": marked });
+    // Headers and IDs that are read before the message is verified.
+    let part = |v: Value| {
+        json!(nextgcore_seppd::jose::b64url_encode(
+            v.to_string().as_bytes()
+        ))
+    };
+    let mut encryption = as_json(message(&home.target));
+    encryption["reformattedData"]["protected"] = part(json!({ "alg": SUPI, "enc": SUPI }));
+    let mut signature = as_json(message(&home.target));
+    signature["modificationsBlock"][0]["protected"] = part(json!({ "alg": SUPI }));
+    let mut signer = as_json(message(&home.target));
+    signer["modificationsBlock"][0]["protected"] = part(json!({ "alg": "ES256", "kid": SUPI }));
+    let mut context = as_json(message(&home.target));
+    let meta = json!({ "n32fContextId": SUPI, "messageId": SUPI, "authorizedIpxId": SUPI });
+    context["reformattedData"]["aad"] = part(json!({ "metaData": meta }));
+    let to = headers(&home.target);
+    let method = prins::protect_message(&ctx, SUPI, &url, &to, None).unwrap();
+    for (what, sent) in [
+        ("an encryption algorithm", encryption),
+        ("a signature algorithm", signature),
+        ("a signer", signer),
+        ("a context", context),
+        ("a method", as_json(method)),
+        ("a refused target", as_json(message(&marked))),
+        ("altered", altered),
+        ("not a message", unknown),
+        ("not protected", plain),
+    ] {
+        let (_, answer) = a.post(process, sent).await;
+        let answer = answer.to_string();
+        assert!(!answer.contains(SUPI), "{what}: {answer}");
+        assert!(!answer.contains(TOKEN), "{what}: {answer}");
+    }
+    for path in [
+        url.as_str(),
+        "/n32c-handshake/v1/n32f-error",
+        "/n32c-handshake/v1/n32f-terminate",
+        "/n32c-handshake/v1/exchange-capability",
+        "/n32c-handshake/v1/exchange-params",
+    ] {
+        let (status, answer) = a.post(path, json!(SUPI)).await;
+        assert!((400..500).contains(&status), "{path}: {status}");
+        assert!(!answer.to_string().contains(SUPI), "{path}: {answer}");
+    }
+    let unknown = json!({ "n32fContextId": SUPI });
+    let (status, answer) = a.post("/n32c-handshake/v1/n32f-terminate", unknown).await;
+    assert_eq!(status, 404, "{answer}");
+    assert!(!answer.to_string().contains(SUPI), "{answer}");
+    let report = json!({
+        "n32fMessageId": SUPI,
+        "n32fErrorType": "MESSAGE_RECONSTRUCTION_FAILED",
+        "n32fContextId": ctx.peer_context_id,
+        "errorDetailsList": [{ "attribute": url, "msgReconstructFailReason": SUPI }],
+    });
+    let (status, answer) = a.post("/n32c-handshake/v1/n32f-error", report).await;
+    assert_eq!(status, 204, "{answer}");
+
+    // To the peer: an answer with a Location, and errors with a text.
+    let kind = Arc::new(Mutex::new("answer"));
+    let (cert, key) = home.pki.issue(&["localhost", A]);
+    let (_peer, addr) = {
+        let (ctx, kind, marked) = (ctx.clone(), kind.clone(), marked.clone());
+        sbi_server_on_free_port_with(
+            |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+            move |req: SbiRequest| {
+                let content = req.http.content.unwrap_or_default();
+                let response = match *kind.lock().unwrap() {
+                    "answer" => {
+                        let msg = serde_json::from_str(&content).unwrap();
+                        let id = prins::unprotect_message(&ctx, &msg).unwrap().message_id;
+                        let headers = header("Location", &marked);
+                        let body = Some(marked.as_bytes());
+                        let msg = prins::protect_response_message(&ctx, &id, 201, &headers, body);
+                        SbiResponse::with_status(200)
+                            .with_json_body(&msg.unwrap())
+                            .unwrap()
+                    }
+                    "refused" => SbiResponse::with_status(403)
+                        .with_json_body(&json!({ "cause": SUPI, "detail": marked }))
+                        .unwrap(),
+                    _ => SbiResponse::with_status(200)
+                        .with_json_body(&json!({ "reformattedData": marked }))
+                        .unwrap(),
+                };
+                async move { response }
+            },
+        )
+        .await
+    };
+    let mut peer = node(A).unwrap();
+    peer.peer_api_root = Some(format!("https://localhost:{}", addr.port()));
+    sepp_self().read().unwrap().node_update(&peer);
+    let (client_cert, client_key) = home.pki.issue(&[HOME]);
+    set_n32_client_tls(Some(N32TlsConfig {
+        client_cert: Some(client_cert),
+        client_key: Some(client_key),
+        ca_cert: Some(home.pki.path("ca.crt")),
+        ..Default::default()
+    }));
+    let (_sbi, nf) = consumer().await;
+    let peer_nf = "https://amf.5gc.mnc001.mcc001.3gppnetwork.org";
+    for (what, target, status) in [
+        ("answer", peer_nf, 201),
+        ("refused", peer_nf, 502),
+        ("not protected", peer_nf, 502),
+        ("no peer", marked.as_str(), 404),
+        ("no target", "", 400),
+    ] {
+        *kind.lock().unwrap() = what;
+        let mut request = SbiRequest::post(url.as_str());
+        request.http.set_content(body.clone());
+        request
+            .http
+            .set_header("3gpp-Sbi-Callback", marked.as_str());
+        if !target.is_empty() {
+            request.http.set_header("3gpp-Sbi-Target-apiRoot", target);
+        }
+        let answer = nf.send_request(request).await.expect("SBI request");
+        let text = answer.http.content.unwrap_or_default();
+        assert_eq!(answer.status, status, "{what}: {text}");
+        if status >= 400 {
+            assert!(!text.contains(SUPI), "{what}: {text}");
+            assert!(!text.contains(TOKEN), "{what}: {text}");
+        }
+    }
+    set_n32_client_tls(None);
+
+    // The lines are there, so that the check is not empty.
+    let seen = all.records();
+    for line in [
+        "PRINS protect: POST",
+        "PRINS unprotect OK: POST",
+        "N32 request: ",
+        "N32-f: refusing target NF",
+        "msg_id=malformed type=",
+        "alg=unknown enc=unknown",
+        "alg [unknown]",
+        "signer has no registered key",
+        "for unknown context [malformed]",
+        "PRINS unprotect OK: unknown",
+        "n32f-terminate of malformed",
+        "SBI forward POST -> peer",
+        "outcome unknown",
+    ] {
+        assert!(seen.iter().any(|r| r.contains(line)), "no line {line:?}");
+    }
+    // The other crates write their own lines, some of them below `info` with
+    // the frames of a connection.
+    for watch in &watches {
+        let own = |r: &String| {
+            r.split(' ')
+                .nth(1)
+                .is_some_and(|t| t.starts_with("nextgcore_seppd"))
+        };
+        let found: Vec<String> = watch.records().into_iter().filter(own).collect();
+        assert!(found.is_empty(), "{found:#?}");
+    }
+}

@@ -903,10 +903,11 @@ pub fn protect_message(
     let jws = jose::jws_sign_es256(signing_key, &mods_bytes, Some(&ctx.local_fqdn))?;
 
     log::info!(
-        "PRINS protect: {} {} ({} encrypted IEs, msg_id in AAD)",
-        method,
-        url,
-        cipher_block.data_to_encrypt.len()
+        "PRINS protect: {} ({} encrypted IEs, n32fContextId={}, msg_id={})",
+        logged_method(method),
+        cipher_block.data_to_encrypt.len(),
+        logged_id(&integrity_block.meta_data.n32f_context_id),
+        integrity_block.meta_data.message_id
     );
 
     Ok(N32fReformattedMessage {
@@ -1094,7 +1095,7 @@ fn unprotect_common(
             N32fUnprotectError::new(
                 N32fErrorType::MessageReconstructionFailed,
                 None,
-                format!("bad DataToIntegrityProtectBlock: {e}"),
+                format!("bad DataToIntegrityProtectBlock: {}", jose::json_error(&e)),
             )
         })?;
     let message_id = integrity_block.meta_data.message_id.clone();
@@ -1104,10 +1105,7 @@ fn unprotect_common(
         return Err(N32fUnprotectError::new(
             N32fErrorType::UnavailablePrinsContext,
             Some(message_id),
-            format!(
-                "unknown n32fContextId [{}]",
-                integrity_block.meta_data.n32f_context_id
-            ),
+            "unknown n32fContextId",
         ));
     }
 
@@ -1141,7 +1139,10 @@ fn unprotect_common(
             let mut err = N32fUnprotectError::new(
                 N32fErrorType::IntegrityCheckOnModificationsFailed,
                 Some(message_id.clone()),
-                format!("modificationsBlock[{i}] uses non-asymmetric alg [{alg}]"),
+                format!(
+                    "modificationsBlock[{i}] uses non-asymmetric alg [{}]",
+                    jose::known_algorithm(&alg)
+                ),
             );
             err.failed_modifications
                 .push(kid.unwrap_or_else(|| format!("entry-{i}")));
@@ -1160,7 +1161,7 @@ fn unprotect_common(
             let mut err = N32fUnprotectError::new(
                 N32fErrorType::IntegrityCheckOnModificationsFailed,
                 Some(message_id.clone()),
-                format!("modificationsBlock[{i}] signer [{signer_id}] has no registered key"),
+                format!("modificationsBlock[{i}] signer has no registered key"),
             );
             err.failed_modifications.push(signer_id.clone());
             err
@@ -1179,7 +1180,7 @@ fn unprotect_common(
                 N32fUnprotectError::new(
                     N32fErrorType::IntegrityCheckOnModificationsFailed,
                     Some(message_id.clone()),
-                    format!("modificationsBlock[{i}] payload: {e}"),
+                    format!("modificationsBlock[{i}] payload: {}", jose::json_error(&e)),
                 )
             })?;
         // Bind the signed identity to the key used to verify it.
@@ -1187,10 +1188,7 @@ fn unprotect_common(
             let mut err = N32fUnprotectError::new(
                 N32fErrorType::IntegrityCheckOnModificationsFailed,
                 Some(message_id.clone()),
-                format!(
-                    "modificationsBlock[{i}] identity [{}] != kid [{signer_id}]",
-                    payload.identity
-                ),
+                format!("modificationsBlock[{i}] identity is not that of the key"),
             );
             err.failed_modifications.push(payload.identity.clone());
             return Err(err);
@@ -1207,7 +1205,7 @@ fn unprotect_common(
             return Err(err);
         }
         // Policy check on requested modifications
-        for op in &payload.operations {
+        for (n, op) in payload.operations.iter().enumerate() {
             let path = op.get("path").and_then(|p| p.as_str()).unwrap_or("");
             if !ctx
                 .modification_policy
@@ -1218,7 +1216,7 @@ fn unprotect_common(
                 let mut err = N32fUnprotectError::new(
                     N32fErrorType::PolicyMismatch,
                     Some(message_id.clone()),
-                    format!("modification of [{path}] not permitted by policy"),
+                    format!("modificationsBlock[{i}] operation {n} not permitted by policy"),
                 );
                 err.failed_modifications.push(payload.identity.clone());
                 return Err(err);
@@ -1245,7 +1243,10 @@ fn unprotect_common(
             N32fUnprotectError::new(
                 N32fErrorType::DecipheringFailed,
                 Some(message_id.clone()),
-                format!("bad DataToIntegrityProtectAndCipherBlock: {e}"),
+                format!(
+                    "bad DataToIntegrityProtectAndCipherBlock: {}",
+                    jose::json_error(&e)
+                ),
             )
         })?;
 
@@ -1278,10 +1279,7 @@ fn unprotect_common(
             return Err(N32fUnprotectError::new(
                 N32fErrorType::PolicyMismatch,
                 Some(message_id.clone()),
-                format!(
-                    "sender PLMN-ID {}-{} is not bound to the N32-f context",
-                    claimed.mcc, claimed.mnc
-                ),
+                "sender PLMN-ID is not bound to the N32-f context",
             ));
         }
     }
@@ -1292,7 +1290,7 @@ fn unprotect_common(
     let mut body_json: Option<serde_json::Value> = None;
     let mut body_raw: Option<Vec<u8>> = None;
 
-    for element in &integrity_block.payload {
+    for (n, element) in integrity_block.payload.iter().enumerate() {
         match element.ie_value_location {
             IeLocation::Body => {
                 // Encrypted leaf: `{encBlockIndex}` ref; else cleartext value.
@@ -1318,7 +1316,7 @@ fn unprotect_common(
                     N32fUnprotectError::new(
                         N32fErrorType::MessageReconstructionFailed,
                         Some(message_id.clone()),
-                        format!("INVALID_JSON_POINTER [{}]: {detail}", element.ie_path),
+                        format!("INVALID_JSON_POINTER of payload element {n}: {detail}"),
                     )
                 })?;
             }
@@ -1367,7 +1365,7 @@ fn unprotect_common(
     // cleartext value is used as-is; an `{encBlockIndex}` reference resolves to
     // the corresponding encrypted leaf in the cipher block.
     let mut headers: HashMap<String, String> = HashMap::new();
-    for h in &integrity_block.headers {
+    for (n, h) in integrity_block.headers.iter().enumerate() {
         let value = match &h.value {
             EncodedHttpHeaderValue::Plain(s) => s.clone(),
             EncodedHttpHeaderValue::Encrypted { enc_block_index } => {
@@ -1378,10 +1376,7 @@ fn unprotect_common(
                         N32fUnprotectError::new(
                             N32fErrorType::MessageReconstructionFailed,
                             Some(message_id.clone()),
-                            format!(
-                                "header [{}] encBlockIndex {enc_block_index} out of range",
-                                h.header
-                            ),
+                            format!("header {n}: encBlockIndex {enc_block_index} out of range"),
                         )
                     })?;
                 match v {
@@ -1413,10 +1408,10 @@ pub fn unprotect_message(
     })?;
     let url = join_request_line(&request_line);
     log::info!(
-        "PRINS unprotect OK: {} {} (msg_id={})",
-        request_line.method,
-        url,
-        message_id
+        "PRINS unprotect OK: {} (n32fContextId={}, msg_id={})",
+        logged_method(&request_line.method),
+        ctx.local_context_id,
+        logged_id(&message_id)
     );
     Ok(ReconstructedRequest {
         method: request_line.method.clone(),
@@ -1462,10 +1457,13 @@ pub fn unprotect_response_message(
             N32fUnprotectError::new(
                 N32fErrorType::MessageReconstructionFailed,
                 Some(message_id.clone()),
-                format!("malformed statusLine [{status_line}]"),
+                "malformed statusLine",
             )
         })?;
-    log::info!("PRINS unprotect response OK: {status_code} (msg_id={message_id})");
+    log::info!(
+        "PRINS unprotect response OK: {status_code} (msg_id={})",
+        logged_id(&message_id)
+    );
     Ok(ReconstructedResponse {
         status_code,
         headers,
@@ -1483,7 +1481,7 @@ fn apply_json_patch_replaces(
     for op in operations {
         let kind = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
         if kind != "replace" {
-            return Err(format!("unsupported JSON-Patch op [{kind}]"));
+            return Err("unsupported JSON-Patch op".to_string());
         }
         let path = op
             .get("path")
@@ -1492,7 +1490,7 @@ fn apply_json_patch_replaces(
         let value = op.get("value").cloned().ok_or("missing value")?;
         let target = json
             .pointer_mut(path)
-            .ok_or_else(|| format!("path [{path}] not found"))?;
+            .ok_or("path of a JSON-Patch op not found")?;
         *target = value;
     }
     Ok(())
@@ -1657,6 +1655,29 @@ fn same_message_id(a: &str, b: &str) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     }
+}
+
+/// An `n32fContextId` or a message ID that the peer sent, for a log line: 1 to 16
+/// hexadecimal digits (TS 29.573 Table 6.2.5.2.9-1), or "malformed".
+pub(crate) fn logged_id(id: &str) -> &str {
+    let well_formed = (1..=16).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit());
+    if well_formed {
+        id
+    } else {
+        "malformed"
+    }
+}
+
+/// The method of a message, for a log line: a known one (RFC 9110 §9.3,
+/// RFC 5789), or "unknown".
+pub(crate) fn logged_method(method: &str) -> &'static str {
+    const KNOWN: [&str; 9] = [
+        "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE",
+    ];
+    let known = KNOWN
+        .into_iter()
+        .find(|known| known.eq_ignore_ascii_case(method));
+    known.unwrap_or("unknown")
 }
 
 /// Generate a unique message ID for n32f-error correlation
@@ -2145,6 +2166,19 @@ mod tests {
         .unwrap();
         let err = unprotect_message(&receiver, &msg).unwrap_err();
         assert_eq!(err.error_type, N32fErrorType::UnavailablePrinsContext);
+    }
+
+    /// An ID and a method of the peer are logged only in the form they must have.
+    #[test]
+    fn a_malformed_id_or_method_is_not_logged() {
+        for id in ["1", "0600AD1855BD6007", "deadbeef"] {
+            assert_eq!(logged_id(id), id);
+        }
+        for id in ["", "imsi-1", "00600AD1855BD6007", "12\n", "+1"] {
+            assert_eq!(logged_id(id), "malformed", "{id:?}");
+        }
+        assert_eq!(logged_method("post"), "POST");
+        assert_eq!(logged_method("imsi-1"), "unknown");
     }
 
     #[test]

@@ -39,6 +39,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `POLICY_MISMATCH` and any other failed verification 403 `UNSPECIFIED`; they were 400 with the N32-f
   error type, which is now only in the `n32f-error` report. A report is accepted only from the peer
   whose context it is about.
+- **seppd's log lines name a message by its method, `n32fContextId` and message ID** (#2961). They have
+  no URL, path, query, header value, `Location` or body, at any log level (lines of the shared SBI
+  library are not covered). An error text has none of these either, but may name the scheme, host and
+  port of a target NF. The details of a received `n32f-error` report are counted in the log, not
+  quoted.
 - **seppd verifies a dialled peer's certificate against the FQDN of its `--peer-sepp`**, not against
   the host of the apiroot. A peer whose certificate names only the host or IP address that is dialled
   needs a certificate with its SEPP FQDN as a DNS name (TS 33.310 §6.1.4a). The log has the expected
