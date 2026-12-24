@@ -2877,7 +2877,7 @@ mod tests {
                 async move {
                     // A real NRF serves both nnrf-disc and nnrf-oauth2; the SCP
                     // acquires a delegated token before forwarding (TS 33.501 §13).
-                    if request.header.uri == "/nnrf-oauth2/v1/access-token" {
+                    if request.header.uri == "/oauth2/token" {
                         return SbiResponse::ok().with_body(
                             r#"{"access_token":"scp-test-token","token_type":"Bearer","expires_in":3600}"#.to_string(),
                             "application/json",
@@ -3338,7 +3338,7 @@ mod tests {
             .start(move |request: SbiRequest| {
                 let token_hits = token_hits.clone();
                 async move {
-                    if request.header.uri == "/nnrf-oauth2/v1/access-token" {
+                    if request.header.uri == "/oauth2/token" {
                         // The token is the consumer's (an AMF), for the producer (UDM).
                         let body = request.http.content.clone().unwrap_or_default();
                         assert!(
@@ -3490,7 +3490,7 @@ mod tests {
             .start(move |request: SbiRequest| {
                 let token_bodies = token_bodies.clone();
                 async move {
-                    if request.header.uri == "/nnrf-oauth2/v1/access-token" {
+                    if request.header.uri == "/oauth2/token" {
                         let body = request.http.content.clone().unwrap_or_default();
                         token_bodies.lock().await.push(body);
                         let resp = format!(
@@ -3903,7 +3903,7 @@ mod tests {
             .start(move |request: SbiRequest| {
                 let search_result = search_result.clone();
                 async move {
-                    if request.header.uri == "/nnrf-oauth2/v1/access-token" {
+                    if request.header.uri == "/oauth2/token" {
                         return SbiResponse::ok().with_body(
                             r#"{"access_token":"scp-test-token","token_type":"Bearer","expires_in":3600}"#.to_string(),
                             "application/json",
@@ -4830,7 +4830,7 @@ mod tests {
                 let disc_hits = disc_hits.clone();
                 let token_hits = token_hits.clone();
                 async move {
-                    if request.header.uri == "/nnrf-oauth2/v1/access-token" {
+                    if request.header.uri == "/oauth2/token" {
                         token_hits.fetch_add(1, Ordering::SeqCst);
                         return SbiResponse::ok().with_body(
                             r#"{"access_token":"scp-test-token","token_type":"Bearer","expires_in":3600}"#.to_string(),
@@ -5375,7 +5375,7 @@ mod tests {
                 async move {
                     // Serve the SCP's delegated OAuth2 token before discovery
                     // capture, so the token request is not recorded as a factor.
-                    if request.header.uri == "/nnrf-oauth2/v1/access-token" {
+                    if request.header.uri == "/oauth2/token" {
                         return SbiResponse::ok().with_body(
                             r#"{"access_token":"scp-test-token","token_type":"Bearer","expires_in":3600}"#.to_string(),
                             "application/json",
@@ -5928,7 +5928,7 @@ mod tests {
         );
         nrf_server
             .start(move |request: SbiRequest| async move {
-                if request.header.uri == "/nnrf-oauth2/v1/access-token" {
+                if request.header.uri == "/oauth2/token" {
                     return SbiResponse::with_status(status)
                         .with_body(body.to_string(), "application/json");
                 }
@@ -5993,7 +5993,7 @@ mod tests {
             .start(move |request: SbiRequest| async move {
                 // A real NRF serves both nnrf-disc and nnrf-oauth2; the SCP
                 // acquires a delegated token before forwarding (TS 33.501 §13).
-                if request.header.uri == "/nnrf-oauth2/v1/access-token" {
+                if request.header.uri == "/oauth2/token" {
                     return SbiResponse::ok().with_body(
                         r#"{"access_token":"scp-test-token","token_type":"Bearer","expires_in":3600}"#.to_string(),
                         "application/json",
@@ -6243,7 +6243,7 @@ mod tests {
             .start(move |request: SbiRequest| async move {
                 // A real NRF serves both nnrf-disc and nnrf-oauth2; the SCP
                 // acquires a delegated token before forwarding (TS 33.501 §13).
-                if request.header.uri == "/nnrf-oauth2/v1/access-token" {
+                if request.header.uri == "/oauth2/token" {
                     return SbiResponse::ok().with_body(
                         r#"{"access_token":"scp-test-token","token_type":"Bearer","expires_in":3600}"#.to_string(),
                         "application/json",

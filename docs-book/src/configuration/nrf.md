@@ -85,7 +85,7 @@ The three files must exist at startup, or nrfd exits naming the missing one. `--
 |---|---|
 | `POST /oauth2/token` | Access token request (TS 29.510 §5.4.2.2). |
 | `POST /oauth2/retrieve-key` | The key that validates a token (TS 29.510 §5.4.2.3). |
-| `POST /nnrf-oauth2/v1/access-token` | The same endpoint as `/oauth2/token`, at the URI this NRF had before. The other NFs of nextgcore still use it. |
+| `POST /nnrf-oauth2/v1/access-token` | The same endpoint as `/oauth2/token`, at the URI this NRF had before. Kept for NFs of nextgcore from before `/oauth2/token`. |
 | `GET /nnrf-oauth2/v1/jwks` | The same key as a JWK Set (RFC 7517). The other NFs of nextgcore read it. |
 
 `GET /bootstrapping` names the first two. Both token URIs authenticate the client in the same way.

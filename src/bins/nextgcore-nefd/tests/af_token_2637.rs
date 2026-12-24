@@ -22,7 +22,7 @@ async fn nefd_verifies_a_presented_token_with_its_nrfs_keys_2637() {
         let jwks = jwks.clone();
         async move {
             let path = req.header.uri.split('?').next().unwrap_or_default();
-            if path == JwksCache::NRF_JWKS_PATH || path == JwksCache::NRF_KEY_PATH_STANDARD {
+            if path == JwksCache::NRF_JWKS_PATH {
                 SbiResponse::with_status(200).with_json_body(&jwks).unwrap()
             } else {
                 SbiResponse::with_status(404)

@@ -19,126 +19,90 @@ use crate::error::{SbiError, SbiResult};
 use crate::types::NfType;
 
 // ============================================================================
-// I4 — flag-gated default OAuth2 resource paths (TS 29.510 §5.4 Nnrf_AccessToken)
+// The access token URI (TS 29.510 §5.4.2.2, §6.3)
 // ============================================================================
-//
-// H8-AB / sbi-06 made the standard TS 29.510 paths (`/oauth2/token`,
-// `/oauth2/retrieve-key`) selectable *per instance* while keeping the bespoke
-// Open5GS-style paths as the compiled-in default. I4 adds a single process-wide
-// flip so a deployment can make the *default* path set the standard one without
-// touching every construction site — shipped OFF (bespoke) so the matched-sim
-// E2E, whose NRF still serves the bespoke endpoints, stays green until the
-// consumers move. Explicit per-instance overrides ([`OAuth2Client::with_token_path`],
-// [`JwksCache::for_nrf_with_path`]) always win over this selector.
 
-/// Environment variable selecting, process-wide, whether newly-constructed
-/// OAuth2 clients and JWKS caches default to the **standard** TS 29.510
-/// resource paths (`/oauth2/token`, `/oauth2/retrieve-key`) instead of the
-/// bespoke Open5GS-style paths (`/nnrf-oauth2/v1/access-token`,
-/// `/nnrf-oauth2/v1/jwks`).
-///
-/// Truthy values (`1`, `true`, `yes`, `on`, case-insensitive) enable the
-/// standard paths; anything else — including the variable being unset — keeps
-/// the bespoke default. A programmatic override via
-/// [`set_oauth2_standard_paths_default`] takes precedence over the env var.
+/// Environment variable that pins the access token URI of new [`OAuth2Client`]s:
+/// `true` (also `1`, `yes`, `on`) asks only [`OAuth2Client::TOKEN_PATH_STANDARD`],
+/// `false` (`0`, `no`, `off`) only [`OAuth2Client::TOKEN_PATH_BESPOKE`]. Not set,
+/// the standard one is asked, and the old one after a 404 (see `TokenUri`).
 pub const OAUTH2_STANDARD_PATHS_ENV: &str = "NEXTGCORE_SBI_OAUTH2_STANDARD_PATHS";
 
-/// Tri-state programmatic override of the default-path selector:
-/// `0` = unset (consult [`OAUTH2_STANDARD_PATHS_ENV`]), `1` = force bespoke,
-/// `2` = force standard.
-static OAUTH2_PATH_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// How long a client keeps to the old token URI after the NRF answered 404 at the
+/// standard one. Then it asks the standard one again, as the NRF may be a newer one.
+const OLD_TOKEN_URI_TIME: Duration = Duration::from_secs(600);
 
-/// Force (or clear) the process-wide default OAuth2 resource-path selection,
-/// overriding [`OAUTH2_STANDARD_PATHS_ENV`].
-///
-/// `true` makes every subsequently-constructed [`OAuth2Client::new`] /
-/// [`JwksCache::for_nrf`] default to the TS 29.510 standard paths; `false`
-/// forces the bespoke default. Instances built with an explicit path
-/// ([`OAuth2Client::with_token_path`] / [`JwksCache::for_nrf_with_path`]) are
-/// unaffected. The shipped default is **bespoke** (env unset, no override) so
-/// the matched-sim E2E stays green until the NRF serves the standard paths.
-pub fn set_oauth2_standard_paths_default(enabled: bool) {
-    OAUTH2_PATH_MODE.store(
-        if enabled { 2 } else { 1 },
-        std::sync::atomic::Ordering::Relaxed,
-    );
+/// Where a client asks for access tokens.
+#[derive(Debug)]
+enum TokenUri {
+    /// This path and no other.
+    Only(String),
+    /// The standard path; after a 404, which is how an NRF without that path
+    /// answers, the old one.
+    StandardThenOld(OldTokenUri),
 }
 
-/// Clear a programmatic override set by [`set_oauth2_standard_paths_default`],
-/// restoring env-var-driven resolution.
-pub fn reset_oauth2_standard_paths_default() {
-    OAUTH2_PATH_MODE.store(0, std::sync::atomic::Ordering::Relaxed);
-}
+impl TokenUri {
+    /// What [`OAUTH2_STANDARD_PATHS_ENV`] asks for.
+    fn from_env() -> Self {
+        let value = std::env::var(OAUTH2_STANDARD_PATHS_ENV).ok();
+        Self::from_setting(value.as_deref()).unwrap_or_else(|| {
+            log::warn!(
+                "{OAUTH2_STANDARD_PATHS_ENV} is neither true nor false: it is not used, and \
+                 access tokens are requested as if it were not set"
+            );
+            Self::default()
+        })
+    }
 
-/// Serializes every test that reads or mutates [`OAUTH2_PATH_MODE`], the
-/// process-wide default OAuth2 path selector (I4).
-///
-/// Declared here beside the global rather than inside this module's `mod tests`,
-/// where it lived until #308. The move is the whole fix: a lock inside a test
-/// submodule is unreachable from a sibling module, and this selector has readers
-/// in TWO sibling modules —
-/// - `security.rs`'s `production_profile_configures_tls_mtls_and_oauth2` asserts the
-///   derived JWKS URI is the BESPOKE `/nnrf-oauth2/v1/jwks`, which
-///   `apply_sbi_security_policy` obtains through [`JwksCache::for_nrf`] and therefore
-///   through this selector. With `test_flag_flips_default_to_standard` in flight it
-///   gets `/oauth2/retrieve-key`, and it failed 1 of 20 `cargo test --workspace` runs.
-/// - `client.rs`'s `test_oauth2_token_attached_when_enabled` stubs a token endpoint at
-///   the bespoke `/nnrf-oauth2/v1/access-token` only, so a flipped selector makes its
-///   client dial `/oauth2/token` and get nothing. That one was found by WIDENING the
-///   writer's window during #308's revert pass, not by a failing CI run — it is the
-///   same defect, one window narrower.
-///
-/// A `tokio::sync::Mutex` rather than a `std` one: two of the guarded tests await
-/// while holding it (they drive loopback token endpoints), and a `std` guard held
-/// across an await blocks the executor thread — `clippy::await_holding_lock`, which
-/// those two were already tripping before #308. Tokio mutexes do not poison, so the
-/// poison tolerance the `std` version needed is gone rather than lost.
-#[cfg(test)]
-pub(crate) static PATH_MODE_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// Take [`PATH_MODE_GUARD`] from a **sync** test and pin the shipped (env-driven)
-/// baseline, clearing any override leaked by a previously-panicked guarded test.
-///
-/// `blocking_lock` is sound here precisely because a sync `#[test]` has no runtime
-/// to block; async tests must use [`lock_path_mode_async`].
-#[cfg(test)]
-pub(crate) fn lock_path_mode() -> tokio::sync::MutexGuard<'static, ()> {
-    let g = PATH_MODE_GUARD.blocking_lock();
-    reset_oauth2_standard_paths_default();
-    g
-}
-
-/// [`lock_path_mode`] for an `async` test.
-#[cfg(test)]
-pub(crate) async fn lock_path_mode_async() -> tokio::sync::MutexGuard<'static, ()> {
-    let g = PATH_MODE_GUARD.lock().await;
-    reset_oauth2_standard_paths_default();
-    g
-}
-
-/// Whether newly-constructed OAuth2 clients / JWKS caches default to the
-/// standard TS 29.510 paths. Resolves the programmatic override first, then
-/// [`OAUTH2_STANDARD_PATHS_ENV`], defaulting to `false` (bespoke).
-pub fn oauth2_standard_paths_default() -> bool {
-    match OAUTH2_PATH_MODE.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => env_flag_truthy(std::env::var(OAUTH2_STANDARD_PATHS_ENV).ok().as_deref()),
+    /// `None` for a value that is neither true nor false.
+    fn from_setting(value: Option<&str>) -> Option<Self> {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("") => Some(Self::default()),
+            Some("1" | "true" | "yes" | "on") => {
+                Some(Self::Only(OAuth2Client::TOKEN_PATH_STANDARD.to_string()))
+            }
+            Some("0" | "false" | "no" | "off") => {
+                Some(Self::Only(OAuth2Client::TOKEN_PATH_BESPOKE.to_string()))
+            }
+            Some(_) => None,
+        }
     }
 }
 
-/// Pure truthiness test for the standard-paths env value (unit-testable without
-/// touching the process environment).
-fn env_flag_truthy(value: Option<&str>) -> bool {
-    match value {
-        Some(v) => {
-            let v = v.trim();
-            v.eq_ignore_ascii_case("1")
-                || v.eq_ignore_ascii_case("true")
-                || v.eq_ignore_ascii_case("yes")
-                || v.eq_ignore_ascii_case("on")
-        }
-        None => false,
+impl Default for TokenUri {
+    fn default() -> Self {
+        Self::StandardThenOld(OldTokenUri::default())
+    }
+}
+
+/// Whether a client is at the old token URI, and since when.
+#[derive(Debug, Default)]
+struct OldTokenUri {
+    since: std::sync::Mutex<Option<Instant>>,
+    logged: std::sync::atomic::AtomicBool,
+}
+
+impl OldTokenUri {
+    fn since(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn in_use(&self, now: Instant) -> bool {
+        self.since()
+            .is_some_and(|t| now.saturating_duration_since(t) < OLD_TOKEN_URI_TIME)
+    }
+
+    /// Keep to the old URI from `now` on. True the first time, for the log line.
+    fn start(&self, now: Instant) -> bool {
+        *self.since() = Some(now);
+        !self.logged.swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn stop(&self) {
+        *self.since() = None;
     }
 }
 
@@ -1494,14 +1458,8 @@ pub struct OAuth2Client {
     /// TLS connector used for `https://` NRF URIs; `None` keeps the cleartext
     /// `http://` path unchanged (the connector is consulted only for `https`).
     tls: Option<TlsConnector>,
-    /// Resource path (appended to `nrf_uri`) of the NRF access-token endpoint
-    /// (sbi-06). [`OAuth2Client::new`] seeds this from
-    /// [`OAuth2Client::default_token_path`], which honours the process-wide
-    /// selector (I4): the standard [`OAuth2Client::TOKEN_PATH_STANDARD`] when
-    /// [`oauth2_standard_paths_default`] is on, else the bespoke
-    /// [`OAuth2Client::TOKEN_PATH_BESPOKE`]. Override per instance with
-    /// [`OAuth2Client::with_token_path`].
-    token_path: String,
+    /// Where on the NRF the token requests go.
+    token_uri: TokenUri,
     /// ES256 key this NF signs its Client Credentials Assertion with (issue #64
     /// gaps 1 and 2). Seeded from the process-wide
     /// [`cca_signing_key_default`]; override per instance with
@@ -1518,30 +1476,16 @@ pub struct OAuth2Client {
 }
 
 impl OAuth2Client {
-    /// Bespoke (Open5GS-style) access-token path — the **default**, kept until
-    /// the nrfd consumer is migrated to the standard path (sbi-06).
+    /// The access token URI that nextgcore's NRF had before it served
+    /// [`OAuth2Client::TOKEN_PATH_STANDARD`], and still has.
     pub const TOKEN_PATH_BESPOKE: &'static str = "/nnrf-oauth2/v1/access-token";
-    /// TS 29.510 §5.4 / clause 6.3 standard access-token path
-    /// (`POST {nrfApiRoot}/oauth2/token`). Opt in with
-    /// [`OAuth2Client::with_token_path`].
+    /// The access token URI of TS 29.510 §6.3 (`POST {nrfApiRoot}/oauth2/token`).
     pub const TOKEN_PATH_STANDARD: &'static str = "/oauth2/token";
 
-    /// The access-token resource path a freshly-built client uses by default,
-    /// per the process-wide selector (I4, [`oauth2_standard_paths_default`]):
-    /// the TS 29.510 [`TOKEN_PATH_STANDARD`](Self::TOKEN_PATH_STANDARD) when the
-    /// standard-paths flag is on, else the bespoke
-    /// [`TOKEN_PATH_BESPOKE`](Self::TOKEN_PATH_BESPOKE).
-    pub fn default_token_path() -> &'static str {
-        if oauth2_standard_paths_default() {
-            Self::TOKEN_PATH_STANDARD
-        } else {
-            Self::TOKEN_PATH_BESPOKE
-        }
-    }
-
-    /// Create a new OAuth2 client. Its access-token path defaults to
-    /// [`OAuth2Client::default_token_path`] (the process-wide selector, I4);
-    /// override per instance with [`OAuth2Client::with_token_path`].
+    /// Create a new OAuth2 client. It asks at
+    /// [`OAuth2Client::TOKEN_PATH_STANDARD`], unless
+    /// [`OAUTH2_STANDARD_PATHS_ENV`] or [`OAuth2Client::with_token_path`] says
+    /// otherwise.
     ///
     /// Issue #187: this also PUBLISHES the public half of the resolved CCA
     /// signing key when [`CCA_PUBLIC_JWK_DIR_ENV`] is set, so an NRF can be given
@@ -1567,7 +1511,7 @@ impl OAuth2Client {
             nf_type,
             cache: TokenCache::new(),
             tls: None,
-            token_path: Self::default_token_path().to_string(),
+            token_uri: TokenUri::from_env(),
             cca_signing_key,
             cca_cert_chain: cca_cert_chain_default(),
             answer_timeout: NRF_EXCHANGE_TIMEOUT,
@@ -1591,7 +1535,7 @@ impl OAuth2Client {
             nf_type,
             cache: TokenCache::new(),
             tls: None,
-            token_path: Self::default_token_path().to_string(),
+            token_uri: TokenUri::default(),
             cca_signing_key: None,
             cca_cert_chain: Arc::new(Vec::new()),
             answer_timeout: NRF_EXCHANGE_TIMEOUT,
@@ -1666,18 +1610,10 @@ impl OAuth2Client {
         ))
     }
 
-    /// Override the access-token resource path (sbi-06). The default is the
-    /// bespoke [`OAuth2Client::TOKEN_PATH_BESPOKE`]; pass
-    /// [`OAuth2Client::TOKEN_PATH_STANDARD`] (or a custom path) to address an
-    /// NRF that serves the TS 29.510 standard route. Leading slash expected.
+    /// Ask at `token_path` (with a leading slash) and at no other URI.
     pub fn with_token_path(mut self, token_path: impl Into<String>) -> Self {
-        self.token_path = token_path.into();
+        self.token_uri = TokenUri::Only(token_path.into());
         self
-    }
-
-    /// The configured access-token resource path.
-    pub fn token_path(&self) -> &str {
-        &self.token_path
     }
 
     /// Enable TLS for `https://` NRF URIs. Default off (`None`) ⇒ the
@@ -1893,12 +1829,7 @@ impl OAuth2Client {
             None => None,
         };
 
-        let body = request.to_form_body();
-        // sbi-06/I4: the resource path is configurable; the process-wide
-        // selector defaults it (bespoke `/nnrf-oauth2/v1/access-token` unless
-        // the standard-paths flag is on) so the wire request is unchanged until
-        // the NRF is migrated to the TS 29.510 standard path.
-        let uri = format!("{}{}", self.nrf_uri, self.token_path);
+        let body = bytes::Bytes::from(request.to_form_body());
 
         // Cleartext for `http://`, TLS for `https://` (scheme-branched).
         // Boxed: this future is large, and without the box every SBI call of an NF holds
@@ -1910,27 +1841,42 @@ impl OAuth2Client {
             "OAuth2 HTTP/2 connection error",
         ))
         .await?;
+        let cert = consumer.forwarded_cert.as_deref();
 
-        let mut http_request = hyper::Request::builder()
-            .method(hyper::Method::POST)
-            .uri(&uri)
-            .header("content-type", "application/x-www-form-urlencoded");
-        if let Some(cert) = &consumer.forwarded_cert {
-            http_request = http_request.header("x-forwarded-client-cert", cert);
-        }
-        let http_request = http_request
-            .body(http_body_util::Full::new(bytes::Bytes::from(body)))
-            .map_err(|e| SbiError::ClientError(e.to_string()))?;
-
-        // #1681: an AccessTokenRsp (TS 29.510 §6.3.5.2.2) is a few KiB.
-        let (status, body_bytes) = exchange(
-            &mut sender,
-            http_request,
-            TOKEN_RESPONSE_MAX_BODY,
-            "token response",
-            self.answer_timeout,
-        )
-        .await?;
+        let (status, body_bytes) = match &self.token_uri {
+            TokenUri::Only(path) => self.post_form(&mut sender, path, &body, cert).await?,
+            TokenUri::StandardThenOld(old) if old.in_use(Instant::now()) => {
+                let answer = self
+                    .post_form(&mut sender, Self::TOKEN_PATH_BESPOKE, &body, cert)
+                    .await?;
+                if answer.0 == 404 {
+                    old.stop();
+                }
+                answer
+            }
+            TokenUri::StandardThenOld(old) => {
+                let answer = self
+                    .post_form(&mut sender, Self::TOKEN_PATH_STANDARD, &body, cert)
+                    .await?;
+                // Only an NRF that does not know the URI gets the credentials again.
+                if answer.0 == 404 {
+                    let answer = self
+                        .post_form(&mut sender, Self::TOKEN_PATH_BESPOKE, &body, cert)
+                        .await?;
+                    if answer.0 != 404 && old.start(Instant::now()) {
+                        log::info!(
+                            "The NRF {} does not serve {}: access tokens are requested at {}",
+                            self.nrf_uri,
+                            Self::TOKEN_PATH_STANDARD,
+                            Self::TOKEN_PATH_BESPOKE
+                        );
+                    }
+                    answer
+                } else {
+                    answer
+                }
+            }
+        };
 
         if status != 200 {
             return Err(SbiError::TokenRequestRefused {
@@ -1953,6 +1899,37 @@ impl OAuth2Client {
 
         validate_token_response(&token_response)?;
         Ok(token_response)
+    }
+
+    /// POST the token request `form` to `path` of the NRF: the status and the body
+    /// of its answer.
+    async fn post_form(
+        &self,
+        sender: &mut hyper::client::conn::http2::SendRequest<http_body_util::Full<bytes::Bytes>>,
+        path: &str,
+        form: &bytes::Bytes,
+        forwarded_cert: Option<&str>,
+    ) -> SbiResult<(u16, bytes::Bytes)> {
+        let mut http_request = hyper::Request::builder()
+            .method(hyper::Method::POST)
+            .uri(format!("{}{path}", self.nrf_uri))
+            .header("content-type", "application/x-www-form-urlencoded");
+        if let Some(cert) = forwarded_cert {
+            http_request = http_request.header("x-forwarded-client-cert", cert);
+        }
+        let http_request = http_request
+            .body(http_body_util::Full::new(form.clone()))
+            .map_err(|e| SbiError::ClientError(e.to_string()))?;
+
+        // #1681: an AccessTokenRsp (TS 29.510 §6.3.5.2.2) is a few KiB.
+        exchange(
+            sender,
+            http_request,
+            TOKEN_RESPONSE_MAX_BODY,
+            "token response",
+            self.answer_timeout,
+        )
+        .await
     }
 
     /// Invalidate all cached tokens.
@@ -2251,28 +2228,10 @@ impl JwksCache {
     pub const MAX_AGE_ENV: &'static str = "NEXTGCORE_SBI_KEY_MAX_AGE_SECS";
     /// The least time between two fetches for an unknown `kid` (#2915).
     pub const UNKNOWN_KID_INTERVAL: Duration = Duration::from_secs(10);
-    /// Bespoke (Open5GS-style) JWKS endpoint path — the **default** used by
-    /// [`JwksCache::for_nrf`], kept until the nrfd consumer is migrated
-    /// (sbi-06).
+    /// The JWK Set (RFC 7517) with the keys of nextgcore's NRF. TS 29.510 has no
+    /// such resource: its `/oauth2/retrieve-key` takes the header of one token and
+    /// returns that token's key.
     pub const NRF_JWKS_PATH: &'static str = "/nnrf-oauth2/v1/jwks";
-    /// TS 29.510 standard key-retrieval path
-    /// (`POST {nrfApiRoot}/oauth2/retrieve-key`). Opt in via
-    /// [`JwksCache::for_nrf_with_path`].
-    pub const NRF_KEY_PATH_STANDARD: &'static str = "/oauth2/retrieve-key";
-
-    /// The NRF key-retrieval resource path [`JwksCache::for_nrf`] uses by
-    /// default, per the process-wide selector (I4,
-    /// [`oauth2_standard_paths_default`]): the TS 29.510
-    /// [`NRF_KEY_PATH_STANDARD`](Self::NRF_KEY_PATH_STANDARD) when the
-    /// standard-paths flag is on, else the bespoke
-    /// [`NRF_JWKS_PATH`](Self::NRF_JWKS_PATH).
-    pub fn default_key_path() -> &'static str {
-        if oauth2_standard_paths_default() {
-            Self::NRF_KEY_PATH_STANDARD
-        } else {
-            Self::NRF_JWKS_PATH
-        }
-    }
 
     /// Create a cache for an explicit JWKS URI.
     pub fn new(jwks_uri: impl Into<String>) -> Self {
@@ -2287,22 +2246,14 @@ impl JwksCache {
         }
     }
 
-    /// Create a cache pointing at the NRF's key endpoint, using
-    /// [`JwksCache::default_key_path`] — the process-wide selector (I4): the
-    /// standard TS 29.510 `/oauth2/retrieve-key` when
-    /// [`oauth2_standard_paths_default`] is on, else the bespoke
-    /// [`JwksCache::NRF_JWKS_PATH`]. Use [`JwksCache::for_nrf_with_path`] to
-    /// pin an explicit path regardless of the selector.
+    /// Create a cache for the keys of the NRF at `nrf_uri`
+    /// ([`JwksCache::NRF_JWKS_PATH`]).
     pub fn for_nrf(nrf_uri: &str) -> Self {
-        Self::for_nrf_with_path(nrf_uri, Self::default_key_path())
-    }
-
-    /// Create a cache pointing at the NRF, with an explicit key resource path
-    /// (sbi-06). Pass [`JwksCache::NRF_KEY_PATH_STANDARD`] for the TS 29.510
-    /// route, or [`JwksCache::NRF_JWKS_PATH`] (the [`for_nrf`](Self::for_nrf)
-    /// default) for the bespoke one.
-    pub fn for_nrf_with_path(nrf_uri: &str, path: &str) -> Self {
-        let mut cache = Self::new(format!("{}{}", nrf_uri.trim_end_matches('/'), path));
+        let mut cache = Self::new(format!(
+            "{}{}",
+            nrf_uri.trim_end_matches('/'),
+            Self::NRF_JWKS_PATH
+        ));
         cache.nrf_uri = Some(nrf_uri.to_string());
         cache
     }
@@ -2687,13 +2638,8 @@ mod key_tests;
 mod tests {
     use super::*;
 
-    /// The selector's guard now lives beside the global it guards, because
-    /// `security.rs`'s tests take the SAME one (#308) and a sibling module cannot
-    /// reach a static inside this file's test submodule.
-    use super::{lock_path_mode, lock_path_mode_async};
-
-    /// Same treatment for the process-wide CCA signing key (issue #64): tests
-    /// that flip it must not perturb one asserting the default.
+    /// For the process-wide CCA signing key (issue #64): tests that flip it must
+    /// not perturb one asserting the default.
     static CCA_KEY_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn lock_cca_key() -> std::sync::MutexGuard<'static, ()> {
@@ -3714,7 +3660,6 @@ mod tests {
 
     #[test]
     fn test_jwks_cache_uri_construction() {
-        let _g = lock_path_mode(); // for_nrf honours the I4 selector; pin baseline
         assert_eq!(
             JwksCache::for_nrf("http://nrf:7777").jwks_uri(),
             "http://nrf:7777/nnrf-oauth2/v1/jwks"
@@ -3939,78 +3884,60 @@ mod tests {
         }
     }
 
-    // --- sbi-06: configurable OAuth2 token + JWKS resource paths ---
+    // --- the access token URI (#2695) ---
 
-    #[test]
-    fn test_token_path_defaults_to_bespoke() {
-        let _g = lock_path_mode(); // pin the I4 baseline (shipped: bespoke)
-                                   // The default keeps the bespoke path so the wire request is unchanged
-                                   // until the NRF is migrated to the TS 29.510 route.
-        let c = OAuth2Client::new("http://nrf:7777", "amf-1", NfType::Amf);
-        assert_eq!(c.token_path(), "/nnrf-oauth2/v1/access-token");
-        assert_eq!(c.token_path(), OAuth2Client::TOKEN_PATH_BESPOKE);
-
-        // Opt-in override to the standard TS 29.510 path.
-        let c = c.with_token_path(OAuth2Client::TOKEN_PATH_STANDARD);
-        assert_eq!(c.token_path(), "/oauth2/token");
+    /// An NRF that answers `status` at the standard token URI and issues tokens at
+    /// the old one, unless `status` is 200: then it has the standard one only. It
+    /// notes the URI of each request.
+    async fn token_uris_nrf(
+        status: u16,
+    ) -> (
+        crate::server::SbiServer,
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let (listener, addr) = crate::test_support::bound_listener().into_parts();
+        let server = crate::server::SbiServer::on_listener(
+            crate::server::SbiServerConfig::new(addr),
+            listener,
+        );
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        server
+            .start(move |request: crate::message::SbiRequest| {
+                let path = request.header.uri.clone();
+                seen.lock().unwrap().push(path.clone());
+                async move {
+                    let status = match path.as_str() {
+                        OAuth2Client::TOKEN_PATH_STANDARD => status,
+                        OAuth2Client::TOKEN_PATH_BESPOKE if status != 200 => 200,
+                        _ => 404,
+                    };
+                    let body = if status == 200 {
+                        r#"{"access_token":"tok","token_type":"Bearer","expires_in":3600}"#
+                    } else {
+                        "{}"
+                    };
+                    crate::message::SbiResponse::with_status(status)
+                        .with_body(body, "application/json")
+                }
+            })
+            .await
+            .expect("the NRF starts");
+        (server, format!("http://{addr}"), asked)
     }
 
-    #[test]
-    fn test_jwks_path_default_and_standard() {
-        let _g = lock_path_mode(); // pin the I4 baseline (shipped: bespoke)
-                                   // Default `for_nrf` uses the bespoke path.
-        assert_eq!(
-            JwksCache::for_nrf("http://nrf:7777").jwks_uri(),
-            "http://nrf:7777/nnrf-oauth2/v1/jwks"
-        );
-        // Opt-in to the TS 29.510 standard key-retrieval path.
-        assert_eq!(
-            JwksCache::for_nrf_with_path("http://nrf:7777", JwksCache::NRF_KEY_PATH_STANDARD)
-                .jwks_uri(),
-            "http://nrf:7777/oauth2/retrieve-key"
-        );
-    }
-
-    /// Serve an access-token response only for `expected_path`; 404 otherwise.
-    /// Lets a test assert which path the client actually requested on the wire.
-    async fn serve_token_on_path(expected_path: &'static str) -> std::net::SocketAddr {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                tokio::spawn(async move {
-                    let io = hyper_util::rt::TokioIo::new(stream);
-                    let svc = hyper::service::service_fn(
-                        move |req: hyper::Request<hyper::body::Incoming>| {
-                            let path = req.uri().path().to_string();
-                            async move {
-                                let resp = if path == expected_path {
-                                    hyper::Response::builder().status(200).body(
-                                        http_body_util::Full::new(bytes::Bytes::from(
-                                            r#"{"access_token":"tok","token_type":"Bearer","expires_in":3600}"#,
-                                        )),
-                                    )
-                                } else {
-                                    hyper::Response::builder()
-                                        .status(404)
-                                        .body(http_body_util::Full::new(bytes::Bytes::from("nope")))
-                                };
-                                Ok::<_, std::convert::Infallible>(resp.unwrap())
-                            }
-                        },
-                    );
-                    let _ = hyper::server::conn::http2::Builder::new(
-                        hyper_util::rt::TokioExecutor::new(),
-                    )
-                    .serve_connection(io, svc)
-                    .await;
-                });
-            }
-        });
-        addr
+    /// Ask for a token `times` times: the statuses, 200 for a token.
+    async fn ask_for_tokens(client: &OAuth2Client, times: usize) -> Vec<u16> {
+        let mut statuses = Vec::new();
+        for _ in 0..times {
+            statuses.push(match client.request_token(NfType::Udm, "nudm-sdm").await {
+                Ok(_) => 200,
+                Err(SbiError::TokenRequestRefused { status, .. }) => status,
+                Err(e) => panic!("{e}"),
+            });
+        }
+        statuses
     }
 
     /// A body streamed in chunks with no size hint, so hyper sends no
@@ -4234,146 +4161,73 @@ mod tests {
         );
     }
 
+    /// The standard URI (TS 29.510 §6.3) is asked. An NRF without it, which says so
+    /// with 404, is asked at the old one, and then only there for a while (#2695).
     #[tokio::test]
-    async fn test_default_token_path_used_on_wire() {
-        // A server that only answers the bespoke path → default client succeeds.
-        let addr = serve_token_on_path("/nnrf-oauth2/v1/access-token").await;
-        // The I4 selector is read at construction; hold the guard only over the
-        // (synchronous) build to pin the bespoke baseline, then release before I/O.
-        let client = {
-            let _g = lock_path_mode_async().await;
-            OAuth2Client::new(format!("http://{addr}"), "amf-1", NfType::Amf)
+    async fn tokens_come_from_the_standard_uri_and_after_a_404_from_the_old_one_2695() {
+        const NEW: &str = OAuth2Client::TOKEN_PATH_STANDARD;
+        const OLD: &str = OAuth2Client::TOKEN_PATH_BESPOKE;
+        let (_nrf, uri, asked) = token_uris_nrf(200).await;
+        let client = OAuth2Client::isolated_for_test(&uri, "amf-1", NfType::Amf);
+        assert_eq!(ask_for_tokens(&client, 2).await, [200, 200]);
+        assert_eq!(*asked.lock().unwrap(), [NEW, NEW]);
+
+        let (_nrf, uri, asked) = token_uris_nrf(404).await;
+        let client = OAuth2Client::isolated_for_test(&uri, "amf-1", NfType::Amf);
+        assert_eq!(ask_for_tokens(&client, 3).await, [200, 200, 200]);
+        assert_eq!(*asked.lock().unwrap(), [NEW, OLD, OLD, OLD]);
+        let TokenUri::StandardThenOld(old) = &client.token_uri else {
+            panic!("{:?}", client.token_uri)
         };
-        let resp = client
-            .request_token(NfType::Udm, "nudm-sdm")
-            .await
-            .expect("default bespoke token path succeeds");
-        assert_eq!(resp.access_token, "tok");
-    }
+        let now = Instant::now();
+        assert!(old.in_use(now) && !old.in_use(now + OLD_TOKEN_URI_TIME));
+        assert!(!old.start(now), "the change is logged once");
 
-    #[tokio::test]
-    async fn test_standard_token_path_override_used_on_wire() {
-        // A server that only answers the standard path → overridden client wins.
-        let addr = serve_token_on_path("/oauth2/token").await;
-        let client = OAuth2Client::new(format!("http://{addr}"), "amf-1", NfType::Amf)
-            .with_token_path(OAuth2Client::TOKEN_PATH_STANDARD);
-        let resp = client
-            .request_token(NfType::Udm, "nudm-sdm")
-            .await
-            .expect("standard token path succeeds when configured");
-        assert_eq!(resp.access_token, "tok");
-    }
-
-    // --- I4: flag-gated default OAuth2 resource paths (TS 29.510 §5.4) ---
-
-    #[test]
-    fn test_env_flag_truthy_pure() {
-        // Truthy spellings (trimmed, case-insensitive) select the standard paths.
-        for v in ["1", "true", "TRUE", "Yes", " on ", "On"] {
-            assert!(env_flag_truthy(Some(v)), "{v:?} should be truthy");
+        // An NRF that no longer has the old URI is asked at the standard one again.
+        let (_nrf, uri, asked) = token_uris_nrf(200).await;
+        let client = OAuth2Client::isolated_for_test(&uri, "amf-1", NfType::Amf);
+        if let TokenUri::StandardThenOld(old) = &client.token_uri {
+            old.start(now);
         }
-        // Everything else — including unset — keeps the bespoke default.
-        for v in ["0", "false", "no", "off", "", "bespoke", "2", "enable"] {
-            assert!(!env_flag_truthy(Some(v)), "{v:?} should be falsey");
-        }
-        assert!(!env_flag_truthy(None));
+        assert_eq!(ask_for_tokens(&client, 2).await, [404, 200]);
+        assert_eq!(*asked.lock().unwrap(), [OLD, NEW]);
     }
 
-    #[test]
-    fn test_default_paths_bespoke_out_of_the_box() {
-        let _g = lock_path_mode();
-        // Shipped default (no programmatic override, env unset in the gate):
-        // bespoke on both surfaces, so the matched-sim wire is unchanged.
-        assert!(!oauth2_standard_paths_default());
-        assert_eq!(
-            OAuth2Client::default_token_path(),
-            OAuth2Client::TOKEN_PATH_BESPOKE
-        );
-        assert_eq!(JwksCache::default_key_path(), JwksCache::NRF_JWKS_PATH);
-        assert_eq!(
-            OAuth2Client::new("http://nrf:7777", "amf-1", NfType::Amf).token_path(),
-            "/nnrf-oauth2/v1/access-token"
-        );
-        assert_eq!(
-            JwksCache::for_nrf("http://nrf:7777").jwks_uri(),
-            "http://nrf:7777/nnrf-oauth2/v1/jwks"
-        );
-    }
-
-    #[test]
-    fn test_flag_flips_default_to_standard() {
-        let _g = lock_path_mode();
-        set_oauth2_standard_paths_default(true);
-        assert!(oauth2_standard_paths_default());
-        assert_eq!(
-            OAuth2Client::default_token_path(),
-            OAuth2Client::TOKEN_PATH_STANDARD
-        );
-        assert_eq!(
-            JwksCache::default_key_path(),
-            JwksCache::NRF_KEY_PATH_STANDARD
-        );
-        // Constructors now default to the TS 29.510 standard paths.
-        assert_eq!(
-            OAuth2Client::new("http://nrf:7777", "amf-1", NfType::Amf).token_path(),
-            "/oauth2/token"
-        );
-        assert_eq!(
-            JwksCache::for_nrf("http://nrf:7777").jwks_uri(),
-            "http://nrf:7777/oauth2/retrieve-key"
-        );
-        reset_oauth2_standard_paths_default();
-    }
-
-    #[test]
-    fn test_force_bespoke_overrides_env() {
-        let _g = lock_path_mode();
-        // A programmatic `false` forces bespoke even if the env asked for
-        // standard (the override wins over the env var).
-        set_oauth2_standard_paths_default(false);
-        assert!(!oauth2_standard_paths_default());
-        assert_eq!(
-            OAuth2Client::default_token_path(),
-            OAuth2Client::TOKEN_PATH_BESPOKE
-        );
-        assert_eq!(JwksCache::default_key_path(), JwksCache::NRF_JWKS_PATH);
-        reset_oauth2_standard_paths_default();
-    }
-
-    #[test]
-    fn test_per_instance_override_wins_over_flag() {
-        let _g = lock_path_mode();
-        // Even with the standard-paths flag ON, an explicit per-instance path
-        // wins (H8-AB / sbi-06 override semantics preserved, not undone).
-        set_oauth2_standard_paths_default(true);
-        let c = OAuth2Client::new("http://nrf:7777", "amf-1", NfType::Amf)
-            .with_token_path(OAuth2Client::TOKEN_PATH_BESPOKE);
-        assert_eq!(c.token_path(), "/nnrf-oauth2/v1/access-token");
-        let cache = JwksCache::for_nrf_with_path("http://nrf:7777", JwksCache::NRF_JWKS_PATH);
-        assert_eq!(cache.jwks_uri(), "http://nrf:7777/nnrf-oauth2/v1/jwks");
-        reset_oauth2_standard_paths_default();
-    }
-
+    /// Any answer but 404 is the NRF's decision: the credentials are not sent again.
+    /// Nor is another URI asked when one was chosen.
     #[tokio::test]
-    async fn test_flag_default_hits_standard_path_on_wire() {
-        // Server answers ONLY the TS 29.510 standard path; with the flag on, the
-        // default-constructed client (no per-instance override) must request it.
-        let addr = serve_token_on_path("/oauth2/token").await;
-        // The selector is read at construction; flip → build → reset all under
-        // the guard, then release before the network I/O (no lock across await).
-        let client = {
-            let _g = lock_path_mode_async().await;
-            set_oauth2_standard_paths_default(true);
-            let c = OAuth2Client::new(format!("http://{addr}"), "amf-1", NfType::Amf);
-            reset_oauth2_standard_paths_default();
-            c
+    async fn no_other_answer_than_404_moves_the_token_request_2695() {
+        const NEW: &str = OAuth2Client::TOKEN_PATH_STANDARD;
+        for status in [400, 401, 403, 405, 500, 503] {
+            let (_nrf, uri, asked) = token_uris_nrf(status).await;
+            let client = OAuth2Client::isolated_for_test(&uri, "amf-1", NfType::Amf);
+            assert_eq!(ask_for_tokens(&client, 1).await, [status]);
+            assert_eq!(*asked.lock().unwrap(), [NEW], "{status}");
+        }
+        let (_nrf, uri, asked) = token_uris_nrf(404).await;
+        let client =
+            OAuth2Client::isolated_for_test(&uri, "amf-1", NfType::Amf).with_token_path(NEW);
+        assert_eq!(ask_for_tokens(&client, 1).await, [404]);
+        assert_eq!(*asked.lock().unwrap(), [NEW]);
+    }
+
+    #[test]
+    fn the_token_uri_setting_2695() {
+        let path = |value| match TokenUri::from_setting(value) {
+            Some(TokenUri::Only(path)) => path,
+            Some(TokenUri::StandardThenOld(_)) => "both".to_string(),
+            None => "refused".to_string(),
         };
-        assert_eq!(client.token_path(), "/oauth2/token");
-        let resp = client
-            .request_token(NfType::Udm, "nudm-sdm")
-            .await
-            .expect("standard path used by default when the flag is on");
-        assert_eq!(resp.access_token, "tok");
+        for value in [None, Some(""), Some(" ")] {
+            assert_eq!(path(value), "both", "{value:?}");
+        }
+        for value in ["1", "true", "Yes", " on "] {
+            assert_eq!(path(Some(value)), "/oauth2/token", "{value}");
+        }
+        for value in ["0", "FALSE", "no", "off"] {
+            assert_eq!(path(Some(value)), "/nnrf-oauth2/v1/access-token", "{value}");
+        }
+        assert_eq!(path(Some("standard")), "refused");
     }
 
     /// The cache key tells consumers apart by instance ID and by NF type, and

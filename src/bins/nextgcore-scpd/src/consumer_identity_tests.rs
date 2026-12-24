@@ -210,7 +210,7 @@ impl Net {
         nrf.start(move |request: SbiRequest| {
             let state = state.clone();
             async move {
-                if request.header.uri == "/nnrf-oauth2/v1/access-token" {
+                if request.header.uri == "/oauth2/token" {
                     let body = request.http.content.clone().unwrap_or_default();
                     let xfcc = request.http.get_header(XFCC).cloned();
                     let n = {
