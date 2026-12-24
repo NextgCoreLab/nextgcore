@@ -1,0 +1,35 @@
+# Demo d445d-fl-handover (nextgsim#481): an FL round survives an N2 handover.
+# Three UEs train together. ue3 holds its update of round 4 while it walks from
+# gnb-west to gnb-east; the update then arrives through gnb-east on the same TCP
+# connection. A patch on D445A's overlay (../demo-d445a-fl-t8): its AF, NEF, UEs
+# and fl-dn are used as they are. ClusterIP only, no port published.
+#
+#   toggles.yaml            the demo key on ue3 alone (the run's mode), and
+#                           d445a-fl-t8=t8-exclusion on nefd, the AF and the UEs.
+#   sim-configs.yaml        gnb.yaml with gnb-east as its neighbour; gnb-east.yaml;
+#                           ue-3.yaml, the base ue.yaml with ue3's walk.
+#   gnb-east.yaml           the second gNB. The base gnb Deployment is gnb-west.
+#   ue-3-fl.yaml            fl-config.sh for ue3: the fl: block with the hold.
+#   patches/ue-3.yaml       ue3 reads ue-3.yaml and that script; its handover
+#                           lines at info.
+#   patches/gnb-log-level.yaml   the base gNB at info: at debug the kubelet
+#                           rotates its log within a run.
+#   scenario.sh / checks.py      the run and its checks; test-scenario.sh (CI).
+#   build-images.sh         D445A's, for this overlay.
+#
+# Runs (DEMO_MODE, DEMO_VARIANT): handover (none, no-hold or dl-blocked),
+# no-handover, rolling. scenario.sh's header says what each shows.
+#
+# Images: D445A's, with nr-ue built with --features demo-d445d-fl-handover.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo-d445a-fl-t8
+  - gnb-east.yaml
+  - ue-3-fl.yaml
+patches:
+  - path: toggles.yaml
+  - path: sim-configs.yaml
+  - path: patches/ue-3.yaml
+  - path: patches/gnb-log-level.yaml

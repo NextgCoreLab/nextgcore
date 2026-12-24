@@ -1,0 +1,50 @@
+# ue3's FL client config (nextgsim#481): D445A's fl-config.sh for the one UE that
+# moves. Appended to ue3's rendered config, by mode (the demo: block's):
+#   handover     holds its update of round 4 until `nr-cli fl-release 4`, for at
+#                most 75 s. FL_HOLD=off (variant no-hold) leaves the hold out.
+#   no-handover  the same hold, and the walk is put off for good.
+#   rolling      no hold.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: d445d-ue-fl
+  labels:
+    app.kubernetes.io/part-of: nextgsim
+data:
+  fl-config.sh: |
+    set -eu
+    src="$1"; f="${2:-/etc/nextgsim/ue.yaml}"
+    die() { echo "[d445d-fl-config] FATAL: $*" >&2; exit 1; }
+    cp "$src" "$f"
+    if grep -qE '^(federated_learning_enabled|fl):' "$f"; then
+      die "$f already sets federated_learning_enabled/fl"
+    fi
+    mode="$(sed -n '/^  d445d-fl-handover:/,/^    mode:/s/^    mode: *//p' "$f")"
+    hold=4
+    case "$mode" in
+      handover) ;;
+      no-handover)
+        [ "$(grep -cE '^  start_after_secs: ' "$f")" = 1 ] || die "not one start_after_secs"
+        sed 's/^  start_after_secs: .*/  start_after_secs: 86400/' "$f" >"$f.new"
+        cat "$f.new" >"$f"; rm "$f.new" ;;
+      rolling) hold="" ;;
+      *) die "demo mode '$mode' unknown here" ;;
+    esac
+    [ "${FL_HOLD:-on}" = on ] || hold=""
+    cat >>"$f" <<YAML
+
+    # d445d-fl-handover (nextgsim#481)
+    federated_learning_enabled: true
+    fl:
+      server: 10.46.0.10:7480
+      device: uesimtun0
+      member: 3
+      clients: 3
+      seed: 480
+      # Longer than any hold: an idle reconnect would be a second join.
+      idle_timeout_s: 1200
+    YAML
+    if [ -n "$hold" ]; then
+      printf '  hold_submit_round: %s\n  hold_timeout_s: 75\n' "$hold" >>"$f"
+    fi
+    grep -nE '^(sim_movement|federated_learning_enabled|fl:|demo:)' -A9 "$f"

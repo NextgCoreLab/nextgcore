@@ -1,0 +1,15 @@
+# gnb-west at info (nextgsim#481): every line checks.py reads is INFO or WARN, and
+# at the base's debug the kubelet rotates the log within a run.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gnb
+  namespace: nextg-demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: gnb
+          env:
+            - name: RUST_LOG
+              value: info

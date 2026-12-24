@@ -465,9 +465,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   the amf and stayed behind in an OpenShift project, which outlives the run. The policy now goes on
   every exit, together with the run's keys directory; a run fails if it cannot be deleted, and every
   arm refuses to start if an earlier run left it.
-- **Demo D445D, the checks of its Kubernetes run** (NextgCoreLab/nextgsim#481): `checks.py` of overlay
-  `demo-d445d-fl-handover` reads the N3 capture and the logs of a run in which a UE hands over by N2 while its
-  FL update is held, and tells which gNB carried each FL frame. The overlay itself follows.
+- **Demo D445D, an FL round survives an N2 handover, on Kubernetes** (NextgCoreLab/nextgsim#481): overlay
+  `demo-d445d-fl-handover` stands on D445A's. ue3 holds its FL update of round 4 while it hands over to a second
+  gNB, and sends it from there on the same TCP connection. `checks.py` reads the N3 capture and the logs, and
+  tells which gNB carried each FL frame. Needs an nr-ue built with `demo-d445d-fl-handover`.
 
 ## [0.2.0] — 2026-12-10
 
