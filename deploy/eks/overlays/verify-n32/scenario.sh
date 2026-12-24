@@ -168,6 +168,11 @@ request() { # NAME TO CERT
     get)
       send "$@" '/nnrf-disc/v1/nf-instances?target-nf-type=AMF&requester-nf-type=SMF&supi=imsi-001010000000001' \
         -H "3gpp-Sbi-Target-apiRoot: https://${NRF}" </dev/null ;;
+    path)
+      # The answer of the NRF has the last segment in it.
+      echo path=imsi-001010000000001 >"${S}/$1.sent"
+      send "$@" '/nnrf-nfm/v1/nf-instances/imsi-001010000000001?requester-features=1' \
+        -H "3gpp-Sbi-Target-apiRoot: https://${NRF}" </dev/null ;;
     post | direct | other-cert | wrong-ca) subscribe "$@" "${NRF}" ;;
     token-plmn) subscribe "$@" "${NRF}" -H "Authorization: Bearer ${token}" ;;
     origin-plmn) subscribe "$@" "${NRF}" -H '3gpp-Sbi-Originating-Network-Id: 002-02' ;;

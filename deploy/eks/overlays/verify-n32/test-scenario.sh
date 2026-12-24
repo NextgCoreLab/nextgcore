@@ -184,6 +184,10 @@ elif arrived == 'body':
     add('target', f'[target] request: {len(body)} bytes{parts} sha256=' + ('-' if parts else hashlib.sha256(got).hexdigest()))
     if location == 'redirect':
         head['location'] = URI
+elif arrived == 'path':
+    answer = {'status': 404, 'cause': cause, 'detail': 'NF instance ' + ('%69' if fault == 'altered' else 'i') + 'msi-001010000000001 not found'}
+    if fault != 'reason':
+        add('sepp', f'[t INFO  nextgcore_seppd::n32_server] {why} (peer')
 elif status[0] == '4':
     answer = {'status': int(status), 'detail': 'another reason' if fault == 'reason' else f'x {why} x'}
     if cause != '-':
@@ -236,7 +240,7 @@ judge() {
 }
 total="$(grep -vE '^(#|$)' "${here}/cases.txt" | awk '$2 !~ /^(prins|recovery-.*)$/' | wc -l | tr -d ' ')"
 run good all && grep -qxF "[scenario] PASS: ${total} requests" "${T}/good/log" \
-  && grep -qxF '[scenario] PASS: 7 requests' "${T}/good/log" && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+  && grep -qxF '[scenario] PASS: 8 requests' "${T}/good/log" && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
 [[ "$(grep -cE '^\[scenario\] case [a-z-]+: PASS$' "${T}/good/log")" == 10 ]] && ok "ten cases" || nok "ten cases"
 grep -qxF '[scenario] PASS: tls recovery-tls prins recovery-prins' "${T}/good/log" && ok "four runs" || nok "four runs"
 stopped="$(sed -nE 's/^(scale|delete|get) (deployment.|secret )?(sepp-home|pods).*/\1/p' "${T}/good/stub/all/calls" | xargs)"
@@ -288,7 +292,7 @@ PY
 multipart multipart '{"empty": {}, "n1SmMsg": {"contentId": "n1"}}'
 
 # PRINS mode: both SEPPs are set to it before they start, and the requests.
-run prins prins && grep -qxF '[scenario] PASS: 7 requests' "${T}/prins/log" && ok "PRINS mode" || { nok "PRINS mode"; cat "${T}/prins/log"; }
+run prins prins && grep -qxF '[scenario] PASS: 8 requests' "${T}/prins/log" && ok "PRINS mode" || { nok "PRINS mode"; cat "${T}/prins/log"; }
 A="${T}/prins/stub/prins"
 patched="$(sed -n '/^patch/{s/^patch deployment.\([^ ]*\) --type=json -p /\1 /;p;}' "${A}/calls" | python3 -c '
 import json, sys
@@ -300,10 +304,11 @@ for line in sys.stdin:
 [[ "${patched}" == "sepp-home --prins --peer-security sepp.5gc.mnc001.mcc001.3gppnetwork.org=prins
 sepp-visited --prins --peer-security sepp.5gc.mnc070.mcc999.3gppnetwork.org=prins" ]] && ok "both SEPPs only take PRINS" || nok "patched: ${patched}"
 [[ "$(sed -nE 's/^(patch|scale) .*/\1/p' "${A}/calls" | xargs)" == "patch patch scale scale scale" ]] && ok "set before they start" || nok "set before they start"
-for c in prins-get prins-post prins-multipart prins-direct.after; do has "${c}" "${P}/nf.crt" ::sepp-visited:7777; lacks "${c}" "${VIA}"; done
+for c in prins-get prins-path prins-post prins-multipart prins-direct.after; do has "${c}" "${P}/nf.crt" ::sepp-visited:7777; lacks "${c}" "${VIA}"; done
 for c in prins-direct prins-tls-offer; do has "${c}" "${P}/visited.crt" ::sepp-home:7778; done
 has prins-direct "${NRF}" "${VIA}"
 sends prins-tls-offer '{"sender": "sepp.5gc.mnc001.mcc001.3gppnetwork.org", "supportedSecCapabilityList": ["TLS"], "plmnIdList": [{"mcc": "001", "mnc": "01"}]}'
+has prins-path 'https://sepp.5gc.mnc001.mcc001.3gppnetwork.org:7777/nnrf-nfm/v1/nf-instances/imsi-001010000000001?requester-features=1'
 sends prins-redirect-307 '{"nfStatusNotificationUri":"https://amf.5gc.mnc001.mcc001.3gppnetwork.org/verify/prins-redirect-307"}'
 multipart prins-multipart '{"empty":{},"n1SmMsg":{"contentId":"n1"}}'
 
@@ -326,6 +331,7 @@ while read -r name case _ _ status _ _ _ _ _ why; do
     200) faults="refused altered via" ;;
     204) faults="refused altered via" ;;
     30*) faults="refused altered via location followed" ;;
+    404) faults="refused altered via forwarded reached reason" ;;
     tls) faults="forwarded reached reason absent" ;;
     *) faults="forwarded reached reason" ;;
   esac

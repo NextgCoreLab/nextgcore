@@ -12,7 +12,8 @@
 #   via       the SEPPs in the Via header of the answer: both, home, visited
 #   location  nrf: the subscription that the NRF created; redirect: the URI that the NF
 #             redirects to, unchanged
-#   arrived   what the home NF got unchanged: the query, the body
+#   arrived   what the home NF got unchanged: the query, the body, or the path, which has a
+#             SUPI in it
 #   target    how many requests the home NFs got
 #   why       a part of the answer's detail or of the home SEPP's log
 #
@@ -40,6 +41,7 @@ redirect-307        redirect     sepps  nf        307     -                     
 redirect-308        redirect     sepps  nf        308     -                                both  redirect  body     1       -
 multipart           multipart    sepps  nf        204     -                                both  -         body     1       -
 prins-get           prins        sepps  nf        200     -                                both  -         query    1       N32-f PRINS request verified: GET
+prins-path          prins        sepps  nf        404     NF_NOT_FOUND                     both  -         path     1       N32-f PRINS request verified: GET nnrf-nfm
 prins-post          prins        sepps  nf        201     -                                both  nrf       body     1       N32-f PRINS request verified: POST
 prins-redirect-307  prins        sepps  nf        307     -                                both  redirect  body     1       N32-f PRINS request verified: POST
 prins-redirect-308  prins        sepps  nf        308     -                                both  redirect  body     1       N32-f PRINS request verified: POST
