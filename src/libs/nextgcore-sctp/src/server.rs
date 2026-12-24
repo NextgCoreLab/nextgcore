@@ -40,6 +40,10 @@ fn received_ppid(ppi: PayloadProtocolIdentifier, configured: u32) -> u32 {
     }
 }
 
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Server errors
 #[derive(Debug, Error)]
 pub enum ServerError {
@@ -51,6 +55,8 @@ pub enum ServerError {
     AssociationNotFound(u64),
     #[error("Send error: {0}")]
     SendError(String),
+    #[error("Configuration: {0}")]
+    Config(String),
 }
 
 pub type Result<T> = std::result::Result<T, ServerError>;
@@ -75,6 +81,85 @@ pub struct SctpServerConfig {
     /// association is what the PPID identifies, so it belongs to the server's
     /// configuration rather than being hardcoded at the send site.
     pub ppid: u32,
+    /// When a peer that stopped answering is given up. The userspace backend applies it;
+    /// the kernel backend uses the host's `net.sctp` settings.
+    pub failure_detection: FailureDetection,
+}
+
+/// How the userspace backend finds out that a peer is gone (RFC 9260 §8.1, §8.3): it
+/// repeats DATA, and on an idle association sends a HEARTBEAT, and gives the peer up after
+/// [`Self::max_retransmissions`] of them in a row without an answer.
+///
+/// The defaults find a silent peer in about 60 s when idle (at most 82 s) and in 22 s to
+/// 28 s with data outstanding. RFC 9260 §16 suggests HB.interval 30 s, RTO.Max 60 s and 10
+/// retransmissions, which take about 12 and 6 minutes: too long for UEs that cannot be
+/// paged meanwhile. 5 retransmissions is Path.Max.Retrans, which the limit should not
+/// exceed on an association with one path (§8.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailureDetection {
+    /// HB.interval: the wait before a HEARTBEAT, added to the RTO.
+    pub heartbeat_interval: Duration,
+    /// RTO.Initial: the retransmission time-out before the first round trip is measured.
+    pub rto_initial: Duration,
+    /// RTO.Min.
+    pub rto_min: Duration,
+    /// RTO.Max: the bound of the doubling.
+    pub rto_max: Duration,
+    /// Association.Max.Retrans.
+    pub max_retransmissions: usize,
+}
+
+impl Default for FailureDetection {
+    fn default() -> Self {
+        Self {
+            heartbeat_interval: Duration::from_secs(5),
+            rto_initial: Duration::from_secs(3),
+            rto_min: Duration::from_secs(1),
+            rto_max: Duration::from_secs(5),
+            max_retransmissions: 5,
+        }
+    }
+}
+
+impl FailureDetection {
+    /// Why these values cannot work, if they cannot.
+    pub fn check(&self) -> std::result::Result<(), String> {
+        for (name, value) in [
+            ("heartbeat interval", self.heartbeat_interval),
+            ("RTO.Initial", self.rto_initial),
+            ("RTO.Min", self.rto_min),
+            ("RTO.Max", self.rto_max),
+        ] {
+            if value.as_millis() == 0 {
+                return Err(format!("the SCTP {name} must be at least 1 ms"));
+            }
+            if value > Self::LONGEST {
+                return Err(format!(
+                    "the SCTP {name} is {value:?}, above {:?}",
+                    Self::LONGEST
+                ));
+            }
+        }
+        if self.max_retransmissions == 0 {
+            return Err("the SCTP retransmission limit must be at least 1".to_string());
+        }
+        if self.rto_max < self.rto_min {
+            return Err(format!(
+                "SCTP RTO.Max ({:?}) is below RTO.Min ({:?})",
+                self.rto_max, self.rto_min
+            ));
+        }
+        if !(self.rto_min..=self.rto_max).contains(&self.rto_initial) {
+            return Err(format!(
+                "SCTP RTO.Initial ({:?}) is not between RTO.Min ({:?}) and RTO.Max ({:?})",
+                self.rto_initial, self.rto_min, self.rto_max
+            ));
+        }
+        Ok(())
+    }
+
+    /// A longer time is a mistake in the unit.
+    const LONGEST: Duration = Duration::from_secs(3600);
 }
 
 impl Default for SctpServerConfig {
@@ -85,6 +170,7 @@ impl Default for SctpServerConfig {
             max_message_size: 65536,
             receive_buffer_size: 262144,
             ppid: crate::NGAP_PPID,
+            failure_detection: FailureDetection::default(),
         }
     }
 }
@@ -110,7 +196,9 @@ pub enum ServerEvent {
         /// Remote address
         remote_addr: SocketAddr,
     },
-    /// Association closed
+    /// The association is gone: the peer aborted it or shut it down, or stopped answering.
+    /// Sent once, and not for [`SctpServer::close_association`]. The association id is no
+    /// longer valid.
     AssociationClosed { association_id: u64, reason: String },
     /// The peer restarted the association (RFC 9260 §5.2.2; kernel `SCTP_RESTART`): the
     /// association id is unchanged, but the peer is a new endpoint instance and the stream
@@ -125,11 +213,8 @@ pub enum ServerEvent {
 
 /// Managed association state
 struct ManagedAssociation {
-    #[allow(dead_code)]
-    handle: AssociationHandle,
     association: Association,
     remote_addr: SocketAddr,
-    pending_transmits: VecDeque<Transmit>,
 }
 
 /// SCTP Server using sctp-proto
@@ -154,6 +239,11 @@ pub struct SctpServer {
     handle_to_id: HashMap<AssociationHandle, u64>,
     /// ID to handle mapping
     id_to_handle: HashMap<u64, AssociationHandle>,
+    /// Packets to send. Not kept per association, so that the last ones of an association
+    /// that just ended (a SHUTDOWN COMPLETE) still go out.
+    outbox: VecDeque<Transmit>,
+    /// Packets the socket refused to send.
+    send_failures: u64,
     /// Configuration
     config: SctpServerConfig,
     /// Event sender
@@ -167,6 +257,8 @@ pub struct SctpServer {
 impl SctpServer {
     /// Create a new SCTP server bound to the given address
     pub async fn bind(addr: SocketAddr, config: SctpServerConfig) -> Result<Self> {
+        let detection = config.failure_detection;
+        detection.check().map_err(ServerError::Config)?;
         let socket = UdpSocket::bind(addr).await?;
         let local_addr = socket.local_addr()?;
 
@@ -183,7 +275,12 @@ impl SctpServer {
             .with_max_num_inbound_streams(config.max_inbound_streams)
             .with_max_num_outbound_streams(config.max_outbound_streams)
             .with_max_message_size(config.max_message_size)
-            .with_max_receive_buffer_size(config.receive_buffer_size);
+            .with_max_receive_buffer_size(config.receive_buffer_size)
+            .with_heartbeat_interval_ms(Some(millis(detection.heartbeat_interval)))
+            .with_max_association_retransmits(Some(detection.max_retransmissions))
+            .with_rto_initial_ms(millis(detection.rto_initial))
+            .with_rto_min_ms(millis(detection.rto_min))
+            .with_rto_max_ms(millis(detection.rto_max));
 
         let mut server_config = ServerConfig::new();
         server_config.transport = Arc::new(transport_config);
@@ -199,6 +296,8 @@ impl SctpServer {
             next_association_id: 1,
             handle_to_id: HashMap::new(),
             id_to_handle: HashMap::new(),
+            outbox: VecDeque::new(),
+            send_failures: 0,
             config,
             event_tx: None,
             running: true,
@@ -225,6 +324,12 @@ impl SctpServer {
         self.associations.len()
     }
 
+    /// The associations the SCTP endpoint holds: the same number as
+    /// [`Self::num_associations`], or state has leaked (#2673).
+    pub fn num_endpoint_associations(&self) -> usize {
+        self.endpoint.num_associations()
+    }
+
     /// Set event sender for receiving server events
     pub fn set_event_sender(&mut self, tx: mpsc::UnboundedSender<ServerEvent>) {
         self.event_tx = Some(tx);
@@ -244,12 +349,12 @@ impl SctpServer {
                 buf.truncate(len);
                 trace!("Received {} bytes from {}", len, from);
 
-                self.handle_datagram(from, Bytes::from(buf)).await?;
+                self.handle_datagram(from, Bytes::from(buf)).await;
                 Ok(true)
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                 // No data available, process timeouts
-                self.process_timeouts().await?;
+                self.process_timeouts().await;
                 Ok(false)
             }
             Err(e) => Err(ServerError::Io(e)),
@@ -289,78 +394,77 @@ impl SctpServer {
                 buf.truncate(len);
                 trace!("Received {} bytes from {}", len, from);
 
-                self.handle_datagram(from, Bytes::from(buf)).await?;
+                self.handle_datagram(from, Bytes::from(buf)).await;
                 Ok(RecvOutcome::Data)
             }
             Some(Ok(Err(e))) => Err(ServerError::Io(e)),
             Some(Err(_)) => {
                 // Timeout, process any pending timeouts
-                self.process_timeouts().await?;
+                self.process_timeouts().await;
                 Ok(RecvOutcome::Timeout)
             }
             None => {
                 // Woken early: the association timers still run, as on a timeout.
-                self.process_timeouts().await?;
+                self.process_timeouts().await;
                 Ok(RecvOutcome::Woken)
             }
         }
     }
 
     /// Handle an incoming datagram
-    async fn handle_datagram(&mut self, from: SocketAddr, data: Bytes) -> Result<()> {
+    async fn handle_datagram(&mut self, from: SocketAddr, data: Bytes) {
         let now = Instant::now();
 
         let raw = data.clone();
-        let Some((handle, event)) = self.endpoint.handle(now, from, None, None, data) else {
-            // #1142, RFC 9260 §8.4: a packet no association claims. A peer still
-            // talking on an association this endpoint no longer has (it restarted)
-            // is told with an ABORT, so it sets up a new one at once.
-            if let Some(answer) = crate::ootb::ootb_response(&raw) {
-                if self.ootb_limiter.allow(std::time::Instant::now()) {
-                    debug!("Out-of-the-blue packet from {from}: answered (RFC 9260 §8.4)");
-                    if let Err(e) = self.socket.send_to(&answer, from).await {
-                        warn!("Out-of-the-blue answer to {from} not sent: {e}");
-                    }
-                } else if self.ootb_limiter.suppressed.is_power_of_two() {
-                    // Logged at 1, 2, 4, 8, ... suppressions, so a flood is visible
-                    // without the log becoming the flood.
-                    warn!(
-                        "Out-of-the-blue answers over the limit ({} per s, burst {}): {} \
-                         suppressed so far, the latest to {from}",
-                        crate::ootb::OOTB_ANSWERS_PER_SEC,
-                        crate::ootb::OOTB_ANSWER_BURST,
-                        self.ootb_limiter.suppressed
-                    );
-                }
+        match self.endpoint.handle(now, from, None, None, data) {
+            None => self.answer_out_of_the_blue(from, &raw).await,
+            Some((handle, DatagramEvent::NewAssociation(association))) => {
+                self.handle_new_association(handle, association, from);
+                self.service(handle, now);
             }
-            self.flush_all_transmits().await?;
-            return Ok(());
-        };
-        {
-            match event {
-                DatagramEvent::NewAssociation(association) => {
-                    self.handle_new_association(handle, association, from)
-                        .await?;
-                }
-                DatagramEvent::AssociationEvent(assoc_event) => {
-                    self.handle_association_event(handle, assoc_event).await?;
+            Some((handle, DatagramEvent::AssociationEvent(event))) => {
+                if let Some(managed) = self.associations.get_mut(&handle) {
+                    managed.association.handle_event(event);
+                    self.service(handle, now);
                 }
             }
         }
 
-        // Flush any pending transmits
-        self.flush_all_transmits().await?;
+        self.flush().await;
+    }
 
-        Ok(())
+    /// #1142, RFC 9260 §8.4: a packet no association claims. A peer still talking on an
+    /// association this endpoint no longer has (it restarted, or gave the peer up) is told
+    /// with an ABORT, so it sets up a new one at once.
+    async fn answer_out_of_the_blue(&mut self, from: SocketAddr, raw: &[u8]) {
+        let Some(answer) = crate::ootb::ootb_response(raw) else {
+            return;
+        };
+        if self.ootb_limiter.allow(std::time::Instant::now()) {
+            debug!("Out-of-the-blue packet from {from}: answered (RFC 9260 §8.4)");
+            if let Err(e) = self.socket.send_to(&answer, from).await {
+                warn!("Out-of-the-blue answer to {from} not sent: {e}");
+            }
+        } else if self.ootb_limiter.suppressed.is_power_of_two() {
+            // Logged at 1, 2, 4, 8, ... suppressions, so a flood is visible
+            // without the log becoming the flood.
+            warn!(
+                "Out-of-the-blue answers over the limit ({} per s, burst {}): {} \
+                 suppressed so far, the latest to {from}",
+                crate::ootb::OOTB_ANSWERS_PER_SEC,
+                crate::ootb::OOTB_ANSWER_BURST,
+                self.ootb_limiter.suppressed
+            );
+        }
     }
 
     /// Handle a new association
-    async fn handle_new_association(
+    fn handle_new_association(
         &mut self,
         handle: AssociationHandle,
         association: Association,
         remote_addr: SocketAddr,
-    ) -> Result<()> {
+    ) {
         let association_id = self.next_association_id;
         self.next_association_id += 1;
 
@@ -370,10 +474,8 @@ impl SctpServer {
         );
 
         let managed = ManagedAssociation {
-            handle,
             association,
             remote_addr,
-            pending_transmits: VecDeque::new(),
         };
 
         self.associations.insert(handle, managed);
@@ -381,89 +483,81 @@ impl SctpServer {
         self.handle_to_id.insert(handle, association_id);
         self.id_to_handle.insert(association_id, handle);
 
-        // Send event
-        if let Some(tx) = &self.event_tx {
-            let _ = tx.send(ServerEvent::NewAssociation {
-                association_id,
-                remote_addr,
-            });
-        }
-
-        Ok(())
+        self.emit(ServerEvent::NewAssociation {
+            association_id,
+            remote_addr,
+        });
     }
 
-    /// Handle an association event
-    async fn handle_association_event(
-        &mut self,
-        handle: AssociationHandle,
-        event: sctp_proto::AssociationEvent,
-    ) -> Result<()> {
-        // First, handle the event and collect all necessary info
-        let (events_to_process, check_data, readable) = {
-            if let Some(managed) = self.associations.get_mut(&handle) {
-                managed.association.handle_event(event);
-
-                // Collect events
-                let mut events = Vec::new();
-                let mut need_data_check = false;
-                let mut readable: Vec<u16> = Vec::new();
-
-                while let Some(evt) = managed.association.poll() {
-                    match &evt {
-                        Event::Stream(StreamEvent::Readable { id }) => {
-                            need_data_check = true;
-                            if !readable.contains(id) {
-                                readable.push(*id);
-                            }
-                        }
-                        Event::Stream(_) | Event::DatagramReceived => {
-                            need_data_check = true;
-                        }
-                        _ => {}
-                    }
-                    events.push(evt);
-                }
-
-                // Collect transmits
-                while let Some(transmit) = managed.association.poll_transmit(Instant::now()) {
-                    managed.pending_transmits.push_back(transmit);
-                }
-
-                (events, need_data_check, readable)
-            } else {
-                return Ok(());
-            }
-        };
-
-        // Process events (no longer borrowing associations mutably)
-        for evt in events_to_process {
-            match evt {
-                Event::Connected => {
-                    debug!("Association {:?} connected", handle);
-                }
-                Event::AssociationLost { reason } => {
-                    warn!("Association {:?} lost: {}", handle, reason);
-                    if let Some(&id) = self.handle_to_id.get(&handle) {
-                        if let Some(tx) = &self.event_tx {
-                            let _ = tx.send(ServerEvent::AssociationClosed {
-                                association_id: id,
-                                reason: reason.to_string(),
-                            });
+    /// Take everything out of an association after something was put in (a packet, a timer,
+    /// data to send): its events, the data that arrived, the packets to send. When it has
+    /// ended, release it and report it (#2673).
+    fn service(&mut self, handle: AssociationHandle, now: Instant) {
+        let mut lost = None;
+        loop {
+            let Some(managed) = self.associations.get_mut(&handle) else {
+                return;
+            };
+            let mut progress = false;
+            let mut check_data = false;
+            let mut readable: Vec<u16> = Vec::new();
+            while let Some(event) = managed.association.poll() {
+                progress = true;
+                match event {
+                    Event::Connected => debug!("Association {handle:?} connected"),
+                    Event::AssociationLost { reason } => lost = Some(reason),
+                    Event::Stream(StreamEvent::Readable { id }) => {
+                        check_data = true;
+                        if !readable.contains(&id) {
+                            readable.push(id);
                         }
                     }
-                }
-                Event::Stream(_) | Event::DatagramReceived => {
-                    // Handled below
+                    Event::Stream(_) | Event::DatagramReceived => check_data = true,
                 }
             }
+            while let Some(transmit) = managed.association.poll_transmit(now) {
+                progress = true;
+                self.outbox.push_back(transmit);
+            }
+            if check_data {
+                self.check_for_data(handle, readable);
+            }
+            // Sending the SHUTDOWN COMPLETE ends an association, so look again.
+            if !progress {
+                break;
+            }
         }
-
-        // Check for data if needed
-        if check_data {
-            self.check_for_data(handle, readable)?;
+        if let Some(association_id) = self.release_if_ended(handle) {
+            let reason = lost.map_or_else(|| "closed".to_string(), |r| r.to_string());
+            warn!("SCTP association {association_id} lost: {reason}");
+            self.emit(ServerEvent::AssociationClosed {
+                association_id,
+                reason,
+            });
         }
+    }
 
-        Ok(())
+    /// Drop an association that has ended from the endpoint and from the maps. Its id, if
+    /// it had ended.
+    fn release_if_ended(&mut self, handle: AssociationHandle) -> Option<u64> {
+        let managed = self.associations.get_mut(&handle)?;
+        let ended = managed.association.poll_endpoint_event()?;
+        let remote_addr = managed.remote_addr;
+        self.endpoint.handle_event(handle, ended);
+        self.associations.remove(&handle);
+        // A newer association from the same address keeps its entry.
+        if self.addr_to_handle.get(&remote_addr) == Some(&handle) {
+            self.addr_to_handle.remove(&remote_addr);
+        }
+        let association_id = self.handle_to_id.remove(&handle)?;
+        self.id_to_handle.remove(&association_id);
+        Some(association_id)
+    }
+
+    fn emit(&self, event: ServerEvent) {
+        if let Some(tx) = &self.event_tx {
+            let _ = tx.send(event);
+        }
     }
 
     /// Deliver every message waiting on the association's inbound streams.
@@ -475,10 +569,10 @@ impl SctpServer {
     /// fixed streams 0 and 1 were read, so a second message on stream 2 or higher stayed
     /// queued in sctp-proto and was never delivered (TS 38.412 §7 and TS 36.412 §7 allow
     /// a peer to use every negotiated stream).
-    fn check_for_data(&mut self, handle: AssociationHandle, readable: Vec<u16>) -> Result<()> {
+    fn check_for_data(&mut self, handle: AssociationHandle, readable: Vec<u16>) {
         let configured_ppid = self.config.ppid;
         let Some(managed) = self.associations.get_mut(&handle) else {
-            return Ok(());
+            return;
         };
         let association_id = self.handle_to_id.get(&handle).copied();
 
@@ -534,72 +628,54 @@ impl SctpServer {
                 }
             }
         }
-
-        Ok(())
     }
 
-    /// Process timeouts for all associations
-    async fn process_timeouts(&mut self) -> Result<()> {
+    /// Run the timers that are due, for all associations, and send what there is to send.
+    async fn process_timeouts(&mut self) {
         let now = Instant::now();
-
-        for managed in self.associations.values_mut() {
-            if let Some(timeout_instant) = managed.association.poll_timeout() {
-                if now >= timeout_instant {
-                    managed.association.handle_timeout(now);
-                }
+        let due: Vec<AssociationHandle> = self
+            .associations
+            .iter_mut()
+            .filter_map(|(handle, managed)| {
+                (managed.association.poll_timeout()? <= now).then_some(*handle)
+            })
+            .collect();
+        for handle in due {
+            if let Some(managed) = self.associations.get_mut(&handle) {
+                managed.association.handle_timeout(now);
             }
-
-            // Collect transmits
-            while let Some(transmit) = managed.association.poll_transmit(now) {
-                managed.pending_transmits.push_back(transmit);
-            }
+            self.service(handle, now);
         }
-
-        // Flush transmits
-        self.flush_all_transmits().await?;
-
-        Ok(())
+        self.flush().await;
     }
 
-    /// Flush all pending transmits
-    async fn flush_all_transmits(&mut self) -> Result<()> {
-        // Collect all transmits first to avoid borrow issues
-        let mut all_transmits: Vec<Transmit> = Vec::new();
-
-        // Collect endpoint transmits
+    /// Send every waiting packet. One the socket refuses, for example because there is no
+    /// route to that peer any more, is lost as if on the wire: SCTP repeats what matters,
+    /// and the packets of the other peers still go out.
+    async fn flush(&mut self) {
         while let Some(transmit) = self.endpoint.poll_transmit() {
-            all_transmits.push(transmit);
+            self.outbox.push_back(transmit);
         }
-
-        // Collect association transmits
-        for managed in self.associations.values_mut() {
-            while let Some(transmit) = managed.pending_transmits.pop_front() {
-                all_transmits.push(transmit);
-            }
-        }
-
-        // Now send all collected transmits
-        for transmit in all_transmits {
-            self.send_transmit(&transmit).await?;
-        }
-
-        Ok(())
-    }
-
-    /// Send a transmit
-    async fn send_transmit(&self, transmit: &Transmit) -> Result<()> {
-        match &transmit.payload {
-            Payload::RawEncode(chunks) => {
-                for chunk in chunks {
-                    self.socket.send_to(chunk, transmit.remote).await?;
-                    trace!("Sent {} bytes to {}", chunk.len(), transmit.remote);
+        while let Some(transmit) = self.outbox.pop_front() {
+            let Payload::RawEncode(packets) = &transmit.payload else {
+                continue;
+            };
+            for packet in packets {
+                match self.socket.send_to(packet, transmit.remote).await {
+                    Ok(_) => trace!("Sent {} bytes to {}", packet.len(), transmit.remote),
+                    Err(e) => {
+                        self.send_failures += 1;
+                        // Logged at 1, 2, 4, 8, ... failures.
+                        if self.send_failures.is_power_of_two() {
+                            warn!(
+                                "SCTP packet to {} not sent: {e} ({} failed so far)",
+                                transmit.remote, self.send_failures
+                            );
+                        }
+                    }
                 }
             }
-            Payload::PartialDecode(_) => {
-                // Skip - this is for incoming packets
-            }
         }
-        Ok(())
     }
 
     /// The negotiated number of outbound streams of `association_id` (RFC 9260 §5.1.1):
@@ -629,12 +705,12 @@ impl SctpServer {
         data: &[u8],
         ppid: u32,
     ) -> Result<()> {
-        let handle = self
+        let handle = *self
             .id_to_handle
             .get(&association_id)
             .ok_or(ServerError::AssociationNotFound(association_id))?;
 
-        if let Some(managed) = self.associations.get_mut(handle) {
+        if let Some(managed) = self.associations.get_mut(&handle) {
             let ppi = PayloadProtocolIdentifier::from(ppid);
 
             // Try to get an existing stream first, fall back to opening a new one
@@ -660,12 +736,8 @@ impl SctpServer {
                 stream_id
             );
 
-            // Collect and flush transmits
-            while let Some(transmit) = managed.association.poll_transmit(Instant::now()) {
-                managed.pending_transmits.push_back(transmit);
-            }
-
-            self.flush_all_transmits().await?;
+            self.service(handle, Instant::now());
+            self.flush().await;
 
             Ok(())
         } else {
@@ -692,16 +764,18 @@ impl SctpServer {
         }
     }
 
-    /// Close a specific association
+    /// Close a specific association. The caller ends it, so no
+    /// [`ServerEvent::AssociationClosed`] follows. Nothing is sent now; the peer's next
+    /// packet is answered with an ABORT (RFC 9260 §8.4).
     pub fn close_association(&mut self, association_id: u64) -> Result<()> {
-        if let Some(handle) = self.id_to_handle.remove(&association_id) {
-            if let Some(mut managed) = self.associations.remove(&handle) {
-                let _ = managed.association.close();
-                self.addr_to_handle.remove(&managed.remote_addr);
-                self.handle_to_id.remove(&handle);
-
-                info!("Closed association {}", association_id);
-            }
+        let Some(&handle) = self.id_to_handle.get(&association_id) else {
+            return Ok(());
+        };
+        if let Some(managed) = self.associations.get_mut(&handle) {
+            let _ = managed.association.close();
+        }
+        if self.release_if_ended(handle).is_some() {
+            info!("Closed association {}", association_id);
         }
         Ok(())
     }
@@ -712,15 +786,16 @@ impl SctpServer {
     /// restarted endpoint's out-of-the-blue handling (§8.4) on its next packet.
     pub async fn shutdown_gracefully(&mut self, wait: Duration) -> Result<()> {
         let now = Instant::now();
-        for managed in self.associations.values_mut() {
-            if let Err(e) = managed.association.shutdown() {
-                debug!("Association to {} not shut down: {e}", managed.remote_addr);
+        let handles: Vec<AssociationHandle> = self.associations.keys().copied().collect();
+        for handle in handles {
+            if let Some(managed) = self.associations.get_mut(&handle) {
+                if let Err(e) = managed.association.shutdown() {
+                    debug!("Association to {} not shut down: {e}", managed.remote_addr);
+                }
             }
-            while let Some(transmit) = managed.association.poll_transmit(now) {
-                managed.pending_transmits.push_back(transmit);
-            }
+            self.service(handle, now);
         }
-        self.flush_all_transmits().await?;
+        self.flush().await;
         let deadline = Instant::now() + wait;
         while Instant::now() < deadline
             && self
@@ -748,14 +823,10 @@ impl SctpServer {
         info!("Stopping SCTP server on {}", self.local_addr);
         self.running = false;
 
-        // Close all associations
-        for (_, mut managed) in self.associations.drain() {
-            let _ = managed.association.close();
+        let ids: Vec<u64> = self.id_to_handle.keys().copied().collect();
+        for id in ids {
+            let _ = self.close_association(id);
         }
-
-        self.addr_to_handle.clear();
-        self.handle_to_id.clear();
-        self.id_to_handle.clear();
     }
 
     /// Check if running
@@ -862,6 +933,32 @@ mod tests {
             .unwrap();
         assert_eq!(quiet, RecvOutcome::Timeout);
         assert!(!server.recv(Duration::from_millis(20)).await.unwrap());
+    }
+
+    /// #2673: a packet the socket refuses does not cost the other peers theirs.
+    #[tokio::test]
+    async fn a_failed_send_loses_only_its_own_packet() {
+        let mut server =
+            SctpServer::bind("127.0.0.1:0".parse().unwrap(), SctpServerConfig::default())
+                .await
+                .unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // A broadcast without SO_BROADCAST is refused by the socket.
+        let refused = "255.255.255.255:9".parse().unwrap();
+        for remote in [refused, peer.local_addr().unwrap()] {
+            server.outbox.push_back(Transmit {
+                now: Instant::now(),
+                remote,
+                ecn: None,
+                local_ip: None,
+                payload: Payload::RawEncode(vec![Bytes::from_static(b"packet")]),
+            });
+        }
+        server.flush().await;
+        assert_eq!(server.send_failures, 1);
+        let mut buf = [0u8; 16];
+        let got = timeout(Duration::from_secs(1), peer.recv(&mut buf)).await;
+        assert_eq!(got.expect("sent").unwrap(), 6);
     }
 
     #[tokio::test]

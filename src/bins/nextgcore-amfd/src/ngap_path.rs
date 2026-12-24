@@ -2713,6 +2713,7 @@ impl NgapServer {
             // NGAP PPID 60 (TS 38.412) — the default, named explicitly here so
             // the contrast with the S1AP server's PPID 18 is visible.
             ppid: nextgcore_sctp::NGAP_PPID,
+            failure_detection: Default::default(),
         };
 
         let mut transport = NgapTransport::bind(backend, bind_addr, config).await?;
