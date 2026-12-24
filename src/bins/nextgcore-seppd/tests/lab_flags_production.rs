@@ -20,6 +20,7 @@ fn run(flags: &[&str], profile: &str) -> Option<(bool, String)> {
         ])
         .args(flags)
         .env("NEXTGCORE_SBI_PROFILE", profile)
+        .env("SEPP_METRICS_PORT", "0")
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

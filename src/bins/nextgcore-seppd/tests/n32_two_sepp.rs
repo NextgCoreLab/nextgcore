@@ -29,7 +29,9 @@ use nextgcore_seppd::context::{sepp_self, SecurityCapability, SeppNode};
 use nextgcore_seppd::jose::{b64url_decode, b64url_encode};
 use nextgcore_seppd::n32_server::{
     forward_via_n32f, initiate_n32c_handshake, start_n32_listener, take_received_n32f_errors,
+    ForwardError,
 };
+use nextgcore_seppd::peer_link::{keep_established, render_prometheus};
 use nextgcore_seppd::prins::{protect_message, N32fErrorType};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -114,6 +116,7 @@ impl ChildSepp {
                 // production profile seppd refuses to start without TLS. #1870:
                 // and a peer-supplied http N32-f target is refused.
                 cmd.env("NEXTGCORE_SBI_PROFILE", "dev");
+                cmd.env("SEPP_METRICS_PORT", "0");
                 if let Some(peer) = peer {
                     cmd.args(["--peer-sepp", peer]);
                 }
@@ -139,7 +142,7 @@ fn configure_local_sepp(tls: bool, prins: bool) {
     let ctx = sepp_self();
     let mut context = ctx.write().expect("context lock");
     if !context.is_initialized() {
-        context.init(16, 100);
+        context.init(32, 100);
     }
     context.set_sender("sepp-a.example.com");
     context.security_capability.tls = tls;
@@ -381,7 +384,7 @@ async fn two_sepp_n32_handshake_and_forwarding() {
             .await
             .expect_err("mismatched capabilities must fail the handshake");
         assert!(
-            err.contains("403"),
+            err.to_string().contains("403"),
             "expected HTTP 403 negotiation failure, got: {err}"
         );
 
@@ -658,4 +661,121 @@ fn a_part() -> nextgcore_sbi::message::SbiPart {
         content_type: Some("application/vnd.3gpp.ngap".to_string()),
         data: b"\x00\xff\x80"[..].into(),
     }
+}
+
+/// A fixed address for a peer SEPP that is started and stopped behind it.
+struct Address {
+    port: u16,
+    peer: Arc<Mutex<Option<u16>>>,
+}
+
+impl Address {
+    async fn new() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = Arc::new(Mutex::new(None));
+        let to = peer.clone();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let Some(port) = *to.lock().unwrap() else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let mut peer = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+                    tokio::io::copy_bidirectional(&mut client, &mut peer).await
+                });
+            }
+        });
+        Self { port, peer }
+    }
+
+    fn is_of(&self, peer: Option<&ChildSepp>) {
+        *self.peer.lock().unwrap() = peer.map(|peer| peer.nf.port());
+    }
+}
+
+/// A peer SEPP that starts later than this one, and that loses its contexts in a
+/// restart, gets requests again without a restart of this SEPP. The request that
+/// it refuses reaches the target NF once, with the new context. A refusal of the
+/// target NF itself with the same cause is an answer like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_starts_later_or_again_gets_requests() {
+    const PEER: &str = "sepp-r1.example.com";
+    let _one = ONE_AT_A_TIME.lock().await;
+    configure_local_sepp(false, true);
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let seen = hits.clone();
+    let (_nf, nf) = sbi_server_on_free_port(move |req: SbiRequest| {
+        let uri = req.header.uri;
+        let status = if uri == "/refused" { 403 } else { 201 };
+        seen.lock().unwrap().push(uri);
+        let body = serde_json::json!({ "cause": "CONTEXT_NOT_FOUND" });
+        async move {
+            SbiResponse::with_status(status)
+                .with_json_body(&body)
+                .unwrap()
+        }
+    })
+    .await;
+    let address = Address::new().await;
+    let link = tokio::spawn(keep_established(
+        PEER.to_string(),
+        format!("http://127.0.0.1:{}", address.port),
+        None,
+    ));
+    let node = || sepp_self().read().unwrap().node_find_by_receiver(PEER);
+    let gauge = |value: u8| {
+        let line = format!("sepp_n32_peer_established{{peer=\"{PEER}\"}} {value}\n");
+        let metrics = render_prometheus();
+        assert!(metrics.contains(&line), "{metrics}");
+    };
+    let failed_once = async {
+        while node().is_none_or(|node| node.next_handshake.is_none()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(PHASE_TIMEOUT, failed_once)
+        .await
+        .expect("a handshake that fails");
+    gauge(0);
+
+    let first = ChildSepp::spawn(PEER, true, "999:77").await;
+    address.is_of(Some(&first));
+    let id = established_by(PEER).await.id;
+    gauge(1);
+    let headers = |limit: &str| {
+        [
+            (
+                "3gpp-Sbi-Target-apiRoot".to_string(),
+                format!("http://{nf}"),
+            ),
+            ("3gpp-Sbi-Max-Rsp-Time".to_string(), limit.to_string()),
+        ]
+    };
+    let send = |path: &'static str, limit: &str| {
+        let headers = headers(limit);
+        async move { forward_via_n32f(id, "POST", path, &headers, Some(b"{}"), None).await }
+    };
+    assert_eq!(send("/one", "9000").await.unwrap().status, 201);
+    assert_eq!(send("/refused", "9000").await.unwrap().status, 403);
+    assert!(!node().unwrap().needs_handshake());
+
+    // It loses its state.
+    address.is_of(None);
+    drop(first);
+    let second = ChildSepp::spawn(PEER, true, "999:77").await;
+    address.is_of(Some(&second));
+    assert_eq!(send("/two", "9000").await.unwrap().status, 201);
+    assert_eq!(node().unwrap().handshakes, 2);
+    gauge(1);
+
+    // And again, with a consumer NF that does not wait for the next handshake.
+    address.is_of(None);
+    drop(second);
+    let third = ChildSepp::spawn(PEER, true, "999:77").await;
+    address.is_of(Some(&third));
+    let error = send("/three", "1").await.unwrap_err();
+    assert!(matches!(error, ForwardError::NoContext(_)), "{error}");
+    assert_eq!(*hits.lock().unwrap(), ["/one", "/refused", "/two"]);
+    link.abort();
 }

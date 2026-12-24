@@ -20,6 +20,7 @@ mod n32_server;
 mod n32c_build;
 mod n32c_handler;
 mod network_id;
+mod peer_link;
 mod peer_policy;
 mod prins;
 mod sbi_path;
@@ -775,17 +776,27 @@ async fn main() -> Result<()> {
         n32_listener = Some(server);
     }
 
+    // Prometheus `/metrics`, on NEXTGCORE_METRICS_BIND (loopback by default) and
+    // SEPP_METRICS_PORT (9090).
+    let _metrics = nextgcore_metrics::nf::serve_nf_metrics(
+        "SEPP",
+        "SEPP_METRICS_PORT",
+        Arc::new(peer_link::render_prometheus),
+    )
+    .await;
+
     // Initiate the N32-c handshake towards configured peer SEPPs
-    for (fqdn, api_root) in &peers {
-        match n32_server::initiate_n32c_handshake(fqdn, api_root, peer_tls_opt).await {
-            Ok(outcome) => log::info!(
-                "Peer SEPP [{fqdn}] established (node={}, security={:?})",
-                outcome.node_id,
-                outcome.security
-            ),
-            Err(e) => log::error!("Peer SEPP [{fqdn}] handshake failed: {e}"),
-        }
-    }
+    // and start another one whenever the peer needs it.
+    let peer_links: Vec<_> = peers
+        .iter()
+        .map(|(fqdn, api_root)| {
+            tokio::spawn(peer_link::keep_established(
+                fqdn.to_string(),
+                api_root.to_string(),
+                peer_tls_opt.cloned(),
+            ))
+        })
+        .collect();
 
     log::info!("NextGCore SEPP ready");
 
@@ -794,6 +805,9 @@ async fn main() -> Result<()> {
 
     // Graceful shutdown
     log::info!("Shutting down...");
+    for link in &peer_links {
+        link.abort();
+    }
 
     // Stop the N32 listener
     if let Some(server) = n32_listener.take() {

@@ -20,6 +20,7 @@
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+use nextgcore_sbi::constants::custom_header::MAX_RSP_TIME;
 use nextgcore_sbi::error::SbiError;
 use nextgcore_sbi::log_redact::target_origin;
 use nextgcore_sbi::message::{SbiRequest as HttpRequest, SbiResponse as HttpResponse};
@@ -27,6 +28,7 @@ use nextgcore_sbi::security::{SbiProfile, TlsPaths};
 use nextgcore_sbi::server::{
     send_error, SbiServer, SbiServerConfig, DEFAULT_MAX_REQUEST_BODY_SIZE,
 };
+use tokio::time::Instant;
 
 use crate::context::{
     normalized_sepp_fqdn, sepp_self, PlmnId, SecurityCapability, SeppNode, StoreRefusal,
@@ -287,6 +289,11 @@ const PEER_HANDSHAKE_WAIT: Duration = Duration::from_secs(2 * N32_REQUEST_TIMEOU
 const CAPABILITY_ONGOING: &str = "N32C_EXCHANGE_CAPABILITY_ONGOING";
 const PARAMS_COLLISION: &str = "SECURITY_PARAM_EXCHANGE_COLLISION";
 
+/// The causes of TS 29.573 Table 6.1.6.3-1 and Table 6.2.4.2.2-2 for a
+/// negotiation that a SEPP does not allow, and for a context that it does not have.
+const NOT_ALLOWED: &str = "NEGOTIATION_NOT_ALLOWED";
+const NO_CONTEXT: &str = "CONTEXT_NOT_FOUND";
+
 /// An N32-c exchange that this SEPP started with a peer; it ends on drop.
 struct OwnExchange(u64);
 
@@ -310,8 +317,37 @@ impl Drop for OwnExchange {
     }
 }
 
+/// How long a message waits for the end of a handshake that this SEPP started.
+/// The peer has the new context when it answers, and can use it before this SEPP
+/// has read the answer.
+const NEW_CONTEXT_WAIT: Duration = Duration::from_secs(1);
+
+/// What `find` finds, also if it is there only once the handshakes that this
+/// SEPP started have ended.
+async fn once_handshakes_end<T>(find: impl Fn() -> Option<T>) -> Option<T> {
+    let wait = async {
+        loop {
+            let changed = HANDSHAKE_CHANGED.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if let Some(found) = find() {
+                return Some(found);
+            }
+            let nodes = sepp_self().read().ok()?.node_list();
+            if !nodes.iter().any(|node| node.own_exchange) {
+                return None;
+            }
+            changed.await;
+        }
+    };
+    tokio::time::timeout(NEW_CONTEXT_WAIT, wait)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Wait until `done` holds for the node, at most for `limit`. The node then.
-async fn wait_for_node(
+pub(crate) async fn wait_for_node(
     node_id: u64,
     limit: Duration,
     done: impl Fn(&SeppNode) -> bool,
@@ -944,6 +980,7 @@ async fn handle_tls_mode_request(request: &HttpRequest) -> HttpResponse {
         .http
         .get_header("Via")
         .and_then(|via| last_sepp(via));
+    once_handshakes_end(|| find_n32f_tls_peer(request, via).ok()).await;
     let peer = match n32f_tls_peer(request, via) {
         Ok(node) => node,
         Err(refused) => return *refused,
@@ -1129,6 +1166,7 @@ fn handle_n32f_terminate(body: &str, request: &HttpRequest) -> HttpResponse {
     if let Ok(context) = ctx.read() {
         context.node_delete_context(node.id, context_id);
     }
+    HANDSHAKE_CHANGED.notify_waiters();
     log::info!("N32-f context {context_id} terminated: context and keys deleted");
 
     HttpResponse::ok()
@@ -1357,11 +1395,12 @@ fn report_n32f_error(node: &SeppNode, error: &N32fUnprotectError) {
 async fn handle_prins_message(msg: &N32fReformattedMessage) -> HttpResponse {
     // Locate the node by the context ID we allocated
     let context_id = peek_meta_data(msg, "n32fContextId");
-    let node = context_id.as_ref().and_then(|id| {
+    let find = || {
         let ctx = sepp_self();
         let context = ctx.read().ok()?;
-        context.node_find_by_n32f_context_id(id)
-    });
+        context.node_find_by_n32f_context_id(context_id.as_ref()?)
+    };
+    let node = once_handshakes_end(find).await;
 
     // One answer, whatever the reason: there is no PRINS context with this id
     // (TS 29.573 Table 6.2.4.2.2-2), so the peer negotiates again.
@@ -2082,6 +2121,48 @@ fn register_n32f_client_for_node(node: &SeppNode, tls_enabled: bool) {
     }
 }
 
+/// Why a handshake that this SEPP started did not end in a context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandshakeError {
+    /// The peer SEPP does not allow it (`NEGOTIATION_NOT_ALLOWED`), which only a
+    /// change of its configuration or of this SEPP's can change.
+    NotAllowed(String),
+    Failed(String),
+}
+
+impl HandshakeError {
+    /// The peer SEPP answered `exchange` with an error.
+    fn rejected(exchange: &str, status: u16, body: &str) -> Self {
+        let cause = stated_cause(body);
+        let text = format!("{exchange} rejected by peer: HTTP {status}, cause {cause}");
+        if status == 403 && cause == NOT_ALLOWED {
+            Self::NotAllowed(text)
+        } else {
+            Self::Failed(text)
+        }
+    }
+}
+
+impl From<String> for HandshakeError {
+    fn from(text: String) -> Self {
+        Self::Failed(text)
+    }
+}
+
+impl From<&str> for HandshakeError {
+    fn from(text: &str) -> Self {
+        Self::Failed(text.to_string())
+    }
+}
+
+impl std::fmt::Display for HandshakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAllowed(text) | Self::Failed(text) => f.write_str(text),
+        }
+    }
+}
+
 /// Whether the peer SEPP refused an exchange because it goes on with its own.
 fn refused_as_crossing(status: u16, body: &str) -> bool {
     status == 409 && [CAPABILITY_ONGOING, PARAMS_COLLISION].contains(&stated_cause(body).as_str())
@@ -2089,7 +2170,7 @@ fn refused_as_crossing(status: u16, body: &str) -> bool {
 
 /// The outcome of the handshake that the peer SEPP goes on with, the first one
 /// after the `before` completed ones.
-async fn handshake_of_peer(node_id: u64, before: u64) -> Result<HandshakeOutcome, String> {
+async fn handshake_of_peer(node_id: u64, before: u64) -> Result<HandshakeOutcome, HandshakeError> {
     wait_for_node(node_id, PEER_HANDSHAKE_WAIT, |node| {
         node.handshakes > before
     })
@@ -2109,7 +2190,7 @@ pub async fn initiate_n32c_handshake(
     peer_fqdn: &str,
     peer_api_root: &str,
     tls: Option<&N32TlsConfig>,
-) -> Result<HandshakeOutcome, String> {
+) -> Result<HandshakeOutcome, HandshakeError> {
     let node_id = configure_peer(peer_fqdn, peer_api_root)?.id;
     let (exchange, mut node) = OwnExchange::begin(node_id)
         .ok_or("the last N32-c exchange with this peer is not finished")?;
@@ -2129,9 +2210,10 @@ pub async fn initiate_n32c_handshake(
         return handshake_of_peer(node_id, before).await;
     }
     if status != 200 {
-        return Err(format!(
-            "exchange-capability rejected by peer: HTTP {status}, cause {}",
-            stated_cause(&body)
+        return Err(HandshakeError::rejected(
+            "exchange-capability",
+            status,
+            &body,
         ));
     }
 
@@ -2208,10 +2290,7 @@ pub async fn initiate_n32c_handshake(
                 return handshake_of_peer(node_id, before).await;
             }
             if status != 200 {
-                return Err(format!(
-                    "exchange-params rejected by peer: HTTP {status}, cause {}",
-                    stated_cause(&body)
-                ));
+                return Err(HandshakeError::rejected("exchange-params", status, &body));
             }
             let params_rsp: SecParamExchRspData = serde_json::from_str(&body)
                 .map_err(|e| format!("bad SecParamExchRspData: {}", json_error(&e)))?;
@@ -2231,7 +2310,7 @@ pub async fn initiate_n32c_handshake(
                 security: SecurityCapability::Prins,
             })
         }
-        other => Err(format!("Handshake ended without security: {other:?}")),
+        other => Err(format!("Handshake ended without security: {other:?}").into()),
     }
 }
 
@@ -2245,6 +2324,9 @@ pub enum ForwardError {
     /// Nor did this one: its N32-f message has this many bytes, more than a peer
     /// SEPP takes.
     TooLarge(usize),
+    /// The peer SEPP itself refused it, before it read the request in it: it does
+    /// not have the N32-f context.
+    NoContext(String),
     /// The request was sent, and there is no answer that can be trusted: the
     /// target NF may have processed it.
     OutcomeUnknown(String),
@@ -2277,7 +2359,9 @@ impl From<&str> for ForwardError {
 impl std::fmt::Display for ForwardError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotSent(text) | Self::OutcomeUnknown(text) => f.write_str(text),
+            Self::NotSent(text) | Self::NoContext(text) | Self::OutcomeUnknown(text) => {
+                f.write_str(text)
+            }
             Self::UnsupportedBody(text) => f.write_str(text),
             Self::TooLarge(bytes) => write!(f, "the N32-f message has {bytes} bytes"),
         }
@@ -2331,10 +2415,15 @@ fn prins_answer(
         ForwardError::OutcomeUnknown(format!("N32-f answer of [{}]: {text}", node.receiver))
     };
     if status != 200 {
-        return Err(unknown(format!(
-            "HTTP {status}, cause {}",
-            stated_cause(body)
-        )));
+        let cause = stated_cause(body);
+        // The 403 of a target NF is in a protected message, in a 200.
+        if status == 403 && cause == NO_CONTEXT {
+            return Err(ForwardError::NoContext(format!(
+                "the peer SEPP [{}] does not have the N32-f context",
+                node.receiver
+            )));
+        }
+        return Err(unknown(format!("HTTP {status}, cause {cause}")));
     }
     let answer = serde_json::from_str::<N32fReformattedMessage>(body)
         .map_err(|_| {
@@ -2428,9 +2517,100 @@ async fn forward_in_tls_mode(
         .map_err(|e| ForwardError::of(node, &e))
 }
 
+/// How long the consumer NF waits for the answer to a request that is sent once
+/// more, counted from its arrival: its `3gpp-Sbi-Max-Rsp-Time` (TS 29.500
+/// §5.2.3.3.3, in milliseconds), and at most this.
+const SEND_AGAIN_WITHIN: Duration = Duration::from_secs(10);
+
+fn send_again_within(headers: &[(String, String)]) -> Duration {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(MAX_RSP_TIME))
+        .and_then(|(_, value)| value.trim().parse().ok())
+        .map(Duration::from_millis)
+        .map_or(SEND_AGAIN_WITHIN, |limit| limit.min(SEND_AGAIN_WITHIN))
+}
+
+/// The peer SEPP answered that it does not have the context of `node`: this SEPP
+/// negotiates again ([`crate::peer_link`]). Only on the word of the peer itself:
+/// over `https` the client has checked that the certificate names it. Without
+/// `https` nothing shows that, and only the `dev` profile goes on, as for N32-c.
+fn peer_has_no_context(node: &SeppNode, api_root: &str) {
+    let verified = parse_api_root(api_root).is_ok_and(|(https, ..)| https);
+    if !verified && SbiProfile::resolve().is_production() {
+        return;
+    }
+    if let Ok(context) = sepp_self().read() {
+        context.node_refuse_context(node.id, node.handshakes);
+    }
+    HANDSHAKE_CHANGED.notify_waiters();
+}
+
+/// The node of `refused` with the context of a later handshake, which is there
+/// before `deadline`. `None` at once if the next one starts only after that.
+async fn with_new_context(refused: &SeppNode, deadline: Instant) -> Option<SeppNode> {
+    let now = sepp_self().read().ok()?.node_find(refused.id)?;
+    let renewed = |node: &SeppNode| node.handshakes > refused.handshakes;
+    if !renewed(&now) && now.next_handshake.is_some_and(|at| at >= deadline) {
+        return None;
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    wait_for_node(refused.id, left, renewed).await
+}
+
+/// An SBI request on its way to a peer SEPP.
+struct Outgoing<'a> {
+    method: &'a str,
+    url: &'a str,
+    headers: &'a [(String, String)],
+    body: Option<&'a [u8]>,
+}
+
+/// Send a request to the peer SEPP in PRINS mode, once.
+async fn forward_in_prins_mode(
+    node: &SeppNode,
+    api_root: &str,
+    request: &Outgoing<'_>,
+    tls: Option<&N32TlsConfig>,
+) -> Result<HttpResponse, ForwardError> {
+    let prins_ctx = crate::sbi_path::build_prins_context(node.id)
+        .ok_or("PRINS negotiated but no N32-f security context")?;
+    let msg = prins::protect_message(
+        &prins_ctx,
+        request.method,
+        request.url,
+        request.headers,
+        request.body,
+    )
+    .map_err(|e| match e {
+        JoseError::UnsupportedBody(reason) => ForwardError::UnsupportedBody(reason),
+        e => format!("PRINS protection failed: {e}").into(),
+    })?;
+    let id = peek_meta_data(&msg, "messageId").ok_or("PRINS message without an ID")?;
+    let message = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
+    // The peer would refuse it as well, but nothing protects that answer.
+    if message.len() > DEFAULT_MAX_REQUEST_BODY_SIZE {
+        return Err(ForwardError::TooLarge(message.len()));
+    }
+    let client = n32_client(&node.receiver, api_root, tls)?;
+    let (status, answer) = post_n32(&client, "/n32f-forward/v1/n32f-process", message)
+        .await
+        .map_err(|e| ForwardError::of(node, &e))?;
+    let answer = prins_answer(node, &prins_ctx, id, status, &answer);
+    if matches!(answer, Err(ForwardError::NoContext(_))) {
+        peer_has_no_context(node, api_root);
+    }
+    answer
+}
+
 /// Forward an SBI request to the peer SEPP over N32-f in the negotiated
 /// security mode: PRINS (JWE/JWS), or TLS. The answer has its headers as the
 /// peer SEPP sent them.
+///
+/// In PRINS mode a request that the peer SEPP refused because it does not have
+/// the context is sent once more, in PRINS mode only, when there is a new one.
+/// In TLS mode the answer goes to the consumer: nothing in it tells the peer
+/// SEPP's own refusal from an answer of the target NF.
 pub async fn forward_via_n32f(
     node_id: u64,
     method: &str,
@@ -2439,6 +2619,7 @@ pub async fn forward_via_n32f(
     body: Option<&[u8]>,
     tls: Option<&N32TlsConfig>,
 ) -> Result<HttpResponse, ForwardError> {
+    let deadline = Instant::now() + send_again_within(headers);
     let node = {
         let ctx = sepp_self();
         let context = ctx.read().map_err(|_| "context poisoned".to_string())?;
@@ -2453,37 +2634,46 @@ pub async fn forward_via_n32f(
     let headers = end_to_end(&headers.iter().cloned().collect(), is_connection_header);
     let headers = with_own_via(&headers);
 
-    let (prins_ctx, request_id, message) = match node.negotiated_security_scheme {
+    match node.negotiated_security_scheme {
         SecurityCapability::Prins => {
-            let prins_ctx = crate::sbi_path::build_prins_context(node_id)
-                .ok_or("PRINS negotiated but no N32-f security context")?;
-            let msg = prins::protect_message(&prins_ctx, method, url, &headers, body).map_err(
-                |e| match e {
-                    JoseError::UnsupportedBody(reason) => ForwardError::UnsupportedBody(reason),
-                    e => format!("PRINS protection failed: {e}").into(),
-                },
-            )?;
-            let id = peek_meta_data(&msg, "messageId").ok_or("PRINS message without an ID")?;
-            let message = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
-            // The peer would refuse it as well, but nothing protects that answer.
-            if message.len() > DEFAULT_MAX_REQUEST_BODY_SIZE {
-                return Err(ForwardError::TooLarge(message.len()));
-            }
-            (prins_ctx, id, message)
+            let request = Outgoing {
+                method,
+                url,
+                headers: &headers,
+                body,
+            };
+            let refused = match forward_in_prins_mode(&node, &api_root, &request, tls).await {
+                Err(ForwardError::NoContext(refused)) => refused,
+                answer => return answer,
+            };
+            let node = with_new_context(&node, deadline)
+                .await
+                .filter(|node| node.negotiated_security_scheme == SecurityCapability::Prins)
+                .ok_or(ForwardError::NoContext(refused))?;
+            let again = forward_in_prins_mode(&node, &api_root, &request, tls);
+            tokio::time::timeout_at(deadline, again)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(ForwardError::OutcomeUnknown(format!(
+                        "no N32-f answer of [{}] within the time of the consumer NF",
+                        node.receiver
+                    )))
+                })
         }
         SecurityCapability::Tls => {
             // A redirect is the consumer NF's to follow, through this SEPP.
             let client = n32_client(&node.receiver, &api_root, tls)?.without_redirects();
-            return forward_in_tls_mode(&node, &client, method, url, &headers, body).await;
+            let answer = forward_in_tls_mode(&node, &client, method, url, &headers, body).await?;
+            if answer.status == 403 {
+                let body = body_of(&answer.http).unwrap_or_default();
+                if stated_cause(&String::from_utf8_lossy(&body)) == NO_CONTEXT {
+                    peer_has_no_context(&node, &api_root);
+                }
+            }
+            Ok(answer)
         }
-        other => return Err(format!("No N32-f security established ({other:?})").into()),
-    };
-
-    let client = n32_client(&node.receiver, &api_root, tls)?;
-    let (status, answer) = post_n32(&client, "/n32f-forward/v1/n32f-process", message)
-        .await
-        .map_err(|e| ForwardError::of(&node, &e))?;
-    prins_answer(&node, &prins_ctx, request_id, status, &answer)
+        other => Err(format!("No N32-f security established ({other:?})").into()),
+    }
 }
 
 // ============================================================================
@@ -2762,7 +2952,7 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
                 None,
             )
         }
-        Err(ForwardError::NotSent(e)) => {
+        Err(ForwardError::NotSent(e) | ForwardError::NoContext(e)) => {
             log::error!(
                 "SBI forward {} {} to peer [{}] failed: {e}",
                 logged_method(&method),

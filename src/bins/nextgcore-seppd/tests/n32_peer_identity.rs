@@ -36,6 +36,7 @@ use nextgcore_seppd::n32_server::{
     N32TlsConfig, N32fForwardPolicy,
 };
 use nextgcore_seppd::n32c_handler::{self, SecParamExchReqData, SecParamExchRspData};
+use nextgcore_seppd::peer_link::keep_established;
 use nextgcore_seppd::peer_policy::PeerPolicy;
 use nextgcore_seppd::prins::{self, PrinsContext};
 use nextgcore_seppd::sbi_path::select_peer_for_target;
@@ -794,7 +795,10 @@ async fn a_dialled_peer_is_the_configured_sepp_with_the_configured_plmns() {
             Some(texts) => {
                 let err = outcome.expect_err("refused");
                 for text in texts {
-                    assert!(err.contains(text), "{names:?}: {text} in: {err}");
+                    assert!(
+                        err.to_string().contains(text),
+                        "{names:?}: {text} in: {err}"
+                    );
                 }
                 let kept = node(A).unwrap();
                 assert_ne!(kept.handshake_state, HandshakeState::Established);
@@ -902,7 +906,7 @@ async fn the_initiator_offers_the_configured_mechanism_only() {
         assert_eq!(seen[0]["supportedSecCapabilityList"], offer, "{what}");
         assert_eq!(outcome.is_ok(), established, "{what}");
         if let Err(error) = outcome {
-            assert!(error.contains("did not offer"), "{error}");
+            assert!(error.to_string().contains("did not offer"), "{error}");
             let kept = node(A).unwrap();
             assert_ne!(kept.handshake_state, HandshakeState::Established);
             assert_eq!(kept.negotiated_security_scheme, SecurityCapability::Null);
@@ -1129,6 +1133,157 @@ async fn of_two_crossing_handshakes_the_first_fqdn_goes_on() {
             None => assert_eq!(mine.peer_context_id, "0123456789ABCDEF"),
         }
     }
+}
+
+/// Wait until `done` holds, at most five seconds.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..250 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("not within five seconds: {what}");
+}
+
+/// This SEPP as a client of peer SEPPs.
+fn home_client(pki: &Pki) -> N32TlsConfig {
+    let (cert, key) = pki.issue(&[HOME]);
+    N32TlsConfig {
+        client_cert: Some(cert),
+        client_key: Some(key),
+        ca_cert: Some(pki.path("ca.crt")),
+        ..Default::default()
+    }
+}
+
+/// A peer SEPP that completes every handshake and then says that it has no
+/// context gets no more handshakes than the delays between them allow. In TLS
+/// mode its answers go to the consumer, each request once. A server that is not
+/// the peer starts no handshake.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_refuses_every_context_gets_few_handshakes() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(false).await;
+    let peer = Arc::new(home.peer(&[A]));
+    let handshakes = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let early = Arc::new(Mutex::new(None));
+    let serve = |names: &[&str]| {
+        let (cert, key) = home.pki.issue(names);
+        let (handshakes, requests) = (handshakes.clone(), requests.clone());
+        let (peer, early, target) = (peer.clone(), early.clone(), home.target.clone());
+        sbi_server_on_free_port_with(
+            |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+            move |req: SbiRequest| {
+                let negotiation = req.header.uri.starts_with("/n32c-handshake/");
+                let count = if negotiation { &handshakes } else { &requests };
+                let before = count.fetch_add(1, Ordering::SeqCst);
+                let (peer, early, target) = (peer.clone(), early.clone(), target.clone());
+                async move {
+                    if !negotiation {
+                        let gone = json!({ "cause": "CONTEXT_NOT_FOUND" });
+                        return SbiResponse::with_status(403).with_json_body(&gone).unwrap();
+                    }
+                    if before == 0 {
+                        // The peer uses the context before this SEPP has the answer.
+                        let send = async move { peer.send_tls(&target, None).await.0 };
+                        *early.lock().unwrap() = Some(tokio::spawn(send));
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                    let answer = json!({ "sender": A, "selectedSecCapability": "TLS" });
+                    SbiResponse::ok().with_json_body(&answer).unwrap()
+                }
+            },
+        )
+    };
+    let (_a, a_addr) = serve(&["localhost", A]).await;
+    let (_b, b_addr) = serve(&["localhost", B]).await;
+    let root = |port: u16| format!("https://localhost:{port}");
+    let tls = home_client(&home.pki);
+    let link = tokio::spawn(keep_established(
+        A.to_string(),
+        root(a_addr.port()),
+        Some(tls.clone()),
+    ));
+    until("a context", || node(A).is_some_and(|n| n.handshakes == 1)).await;
+    let early = early.lock().unwrap().take().unwrap();
+    assert_eq!(early.await.unwrap(), 204);
+
+    let id = node(A).unwrap().id;
+    let request = [(
+        "3gpp-Sbi-Target-apiRoot".to_string(),
+        "https://udm.a.example".to_string(),
+    )];
+    let send = || forward_via_n32f(id, "POST", "/x", &request, None, Some(&tls));
+    let start = std::time::Instant::now();
+    let mut sent = 0;
+    while start.elapsed() < Duration::from_secs(4) {
+        assert_eq!(send().await.unwrap().status, 403);
+        sent += 1;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), sent);
+    // The first one, and then after about 1 and 3 seconds.
+    let count = handshakes.load(Ordering::SeqCst);
+    assert!((2..=3).contains(&count), "{count}");
+    link.abort();
+
+    // The certificate of the server names another SEPP.
+    let mut peer = node(A).unwrap();
+    peer.peer_api_root = Some(root(b_addr.port()));
+    peer.context_refused = false;
+    sepp_self().read().unwrap().node_update(&peer);
+    assert!(send().await.is_err());
+    assert!(!node(A).unwrap().needs_handshake());
+    assert_eq!(requests.load(Ordering::SeqCst), sent);
+}
+
+/// `n32f-terminate` of the peer starts a handshake. One that the peer does not
+/// allow is tried again after about a minute, or once the peer has done one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminated_context_is_negotiated_again() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(true).await;
+    let peer = home.peer(&[A]);
+    let handshakes = Arc::new(AtomicUsize::new(0));
+    let (cert, key) = home.pki.issue(&["localhost", A]);
+    let count = handshakes.clone();
+    let (_a, addr) = sbi_server_on_free_port_with(
+        |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+        move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let refused = json!({ "cause": "NEGOTIATION_NOT_ALLOWED" });
+            let answer = SbiResponse::with_status(403).with_json_body(&refused);
+            async move { answer.unwrap() }
+        },
+    )
+    .await;
+    let mut ctx = peer.establish_prins(A).await;
+    let link = tokio::spawn(keep_established(
+        A.to_string(),
+        format!("https://localhost:{}", addr.port()),
+        Some(home_client(&home.pki)),
+    ));
+    for round in 1..=2 {
+        // The peer has made the context itself: nothing to do.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(handshakes.load(Ordering::SeqCst), round - 1);
+        let context = json!({ "n32fContextId": ctx.peer_context_id });
+        let (status, body) = peer
+            .post("/n32c-handshake/v1/n32f-terminate", context)
+            .await;
+        assert_eq!(status, 200, "{body}");
+        until("a handshake", || handshakes.load(Ordering::SeqCst) == round).await;
+        let later = tokio::time::Instant::now() + Duration::from_secs(40);
+        until("the time of the next", || {
+            node(A).unwrap().next_handshake.is_some_and(|at| at > later)
+        })
+        .await;
+        assert!(node(A).unwrap().needs_handshake());
+        ctx = peer.establish_prins(A).await;
+    }
+    link.abort();
 }
 
 /// A response has the exporter secret of its own connection, and only for a
@@ -1587,7 +1742,7 @@ async fn a_dialled_peer_has_a_certificate_of_its_own_ca() {
             "own CA {own_ca_of_b}: {outcome:?}"
         );
         if let Err(e) = outcome {
-            assert!(e.contains("UnknownIssuer"), "{e}");
+            assert!(e.to_string().contains("UnknownIssuer"), "{e}");
         }
     }
 }

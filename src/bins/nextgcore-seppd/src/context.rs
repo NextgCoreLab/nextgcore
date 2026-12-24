@@ -232,6 +232,10 @@ pub struct SeppNode {
     pub own_exchange: bool,
     /// How many handshakes with the peer were completed, by either side.
     pub handshakes: u64,
+    /// The peer answered that it does not have the context of the last handshake.
+    pub context_refused: bool,
+    /// This SEPP starts no handshake with the peer before this time.
+    pub next_handshake: Option<tokio::time::Instant>,
 }
 
 /// Why the result of an N32-c exchange is not stored.
@@ -264,7 +268,14 @@ impl SeppNode {
             n32f_security: None,
             own_exchange: false,
             handshakes: 0,
+            context_refused: false,
+            next_handshake: None,
         }
+    }
+
+    /// Whether messages can go to the peer only after another handshake.
+    pub fn needs_handshake(&self) -> bool {
+        self.handshake_state != HandshakeState::Established || self.context_refused
     }
 
     pub fn add_plmn_id(&mut self, plmn_id: PlmnId) {
@@ -613,6 +624,7 @@ impl SeppContext {
         node.handshake_state = match agreed.negotiated_security_scheme {
             SecurityCapability::Tls => {
                 node.handshakes += 1;
+                node.context_refused = false;
                 HandshakeState::Established
             }
             SecurityCapability::Prins if node.n32f_security.is_some() => node.handshake_state,
@@ -633,7 +645,32 @@ impl SeppContext {
         node.n32f_security = agreed.n32f_security.clone();
         node.handshake_state = HandshakeState::Established;
         node.handshakes += 1;
+        node.context_refused = false;
         Ok(())
+    }
+
+    /// The peer does not have the context of handshake number `handshake`.
+    /// `false` if a later handshake has replaced it, or if this is known.
+    pub fn node_refuse_context(&self, id: u64, handshake: u64) -> bool {
+        let Ok(mut peer_list) = self.peer_list.write() else {
+            return false;
+        };
+        match peer_list.get_mut(&id) {
+            Some(node) if node.handshakes == handshake && !node.context_refused => {
+                node.context_refused = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// This SEPP starts the next handshake with the peer at `at` or later.
+    pub fn node_set_next_handshake(&self, id: u64, at: tokio::time::Instant) {
+        if let Ok(mut peer_list) = self.peer_list.write() {
+            if let Some(node) = peer_list.get_mut(&id) {
+                node.next_handshake = Some(at);
+            }
+        }
     }
 
     /// Delete the PRINS context `context_id` of a node, with its keys, SEQ
