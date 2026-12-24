@@ -16,7 +16,7 @@
 //! Session keys are per-peer, established during the N32-c
 //! exchange-params handshake (see `n32c_handler::derive_n32f_key_material`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -791,52 +791,16 @@ pub fn protect_message(
     let profile = ctx.find_profile(&service_name);
 
     let mut cipher_block = DataToIntegrityProtectAndCipherBlock::default();
-    let mut payload_elements: Vec<N32fPayloadElement> = Vec::new();
-
-    if let Some(body_bytes) = body {
-        let parsed: Option<serde_json::Value> = serde_json::from_slice(body_bytes).ok();
-        match parsed {
-            Some(json) => {
-                // Flatten the body into one HttpPayload per leaf (RFC 6901
-                // pointers). Profile-designated IEs are moved into the cipher
-                // block and referenced by `{encBlockIndex}`; everything else is
-                // a cleartext leaf. The whole-body "$" element is gone.
-                let encrypt_paths: std::collections::HashSet<&str> = profile
-                    .map(|p| {
-                        p.encrypt_ies
-                            .iter()
-                            .filter(|ie| ie.location == "BODY")
-                            .map(|ie| ie.path.as_str())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                flatten_body_leaves(
-                    &json,
-                    String::new(),
-                    &encrypt_paths,
-                    &mut cipher_block,
-                    &mut payload_elements,
-                );
-                if payload_elements.is_empty() {
-                    // Degenerate structureless body (e.g. `{}`): carry it whole
-                    // so the receiver reproduces it byte-for-byte.
-                    payload_elements.push(N32fPayloadElement {
-                        ie_path: String::new(),
-                        ie_value_location: IeLocation::Body,
-                        value: json,
-                    });
-                }
-            }
-            None => {
-                // Non-JSON body: single MULTIPART_BINARY element, base64url-encoded
-                payload_elements.push(N32fPayloadElement {
-                    ie_path: String::new(),
-                    ie_value_location: IeLocation::MultipartBinary,
-                    value: serde_json::Value::String(b64url_encode(body_bytes)),
-                });
-            }
-        }
-    }
+    let encrypt_paths: HashSet<&str> = profile
+        .map(|p| {
+            p.encrypt_ies
+                .iter()
+                .filter(|ie| ie.location == "BODY")
+                .map(|ie| ie.path.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    let payload = body_payload(body, &encrypt_paths, &mut cipher_block);
 
     let integrity_block = DataToIntegrityProtectBlock {
         meta_data: N32fMetaData {
@@ -860,22 +824,136 @@ pub fn protect_message(
                 value: EncodedHttpHeaderValue::Plain(value.clone()),
             })
             .collect(),
-        payload: payload_elements,
+        payload,
     };
 
-    let aad_bytes =
-        serde_json::to_vec(&integrity_block).map_err(|e| JoseError::Format(e.to_string()))?;
-    let plaintext =
-        serde_json::to_vec(&cipher_block).map_err(|e| JoseError::Format(e.to_string()))?;
+    let msg = seal(ctx, N32fDirection::Request, &integrity_block, &cipher_block)?;
 
-    // The forwarded SBI request is an N32-f request: protect it with this
-    // SEPP's request-direction session key + IV salt, selected by role from
-    // the N32-f key hierarchy (TS 33.501 §13.2.4.4.1). sepp-02: the 96-bit GCM
-    // nonce is `IV salt (8B) || SEQ (32-bit)`, the SEQ allocated from this
-    // SEPP's per-salt request counter. sepp-12: the enc (A128/A256GCM) follows
-    // the negotiated profile; the session key is its leading `key_len` octets.
-    let (key, iv_salt) = ctx.protect_key(N32fDirection::Request);
-    let seq = ctx.next_send_seq(N32fDirection::Request)?;
+    log::info!(
+        "PRINS protect: {} ({} encrypted IEs, n32fContextId={}, msg_id={})",
+        logged_method(method),
+        cipher_block.data_to_encrypt.len(),
+        logged_id(&integrity_block.meta_data.n32f_context_id),
+        integrity_block.meta_data.message_id
+    );
+
+    Ok(msg)
+}
+
+/// Apply PRINS protection to an outgoing SBI *response*, producing the
+/// N32fReformattedMessage (N32fReformattedRspMsg shape) per TS 29.573 §6.3.
+/// The receiving SEPP calls this after forwarding the reconstructed request to
+/// the target NF, to protect that NF's HTTP response for return over N32-f.
+/// The body is carried integrity-protected in the clear (response-IE
+/// encryption is policy-driven and not applied here).
+///
+/// `request_id` is the message ID of the request it answers: a response has the
+/// same one (TS 33.501 §13.2.4.3.1.2).
+pub fn protect_response_message(
+    ctx: &PrinsContext,
+    request_id: &str,
+    status_code: u16,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> Result<N32fReformattedMessage, JoseError> {
+    let mut cipher_block = DataToIntegrityProtectAndCipherBlock::default();
+    let payload = body_payload(body, &HashSet::new(), &mut cipher_block);
+
+    let integrity_block = DataToIntegrityProtectBlock {
+        meta_data: N32fMetaData {
+            n32f_context_id: ctx.peer_context_id.clone(),
+            message_id: request_id.to_string(),
+            authorized_ipx_id: AUTHORIZED_IPX_ID_NONE.to_string(),
+            sender_plmn_id: ctx.local_plmn_ids.first().map(PlmnIdMeta::from_plmn),
+        },
+        request_line: None,
+        status_line: Some(status_code.to_string()),
+        headers: headers
+            .iter()
+            .map(|(name, value)| HttpHeader {
+                header: name.clone(),
+                value: EncodedHttpHeaderValue::Plain(value.clone()),
+            })
+            .collect(),
+        payload,
+    };
+
+    let msg = seal(
+        ctx,
+        N32fDirection::Response,
+        &integrity_block,
+        &cipher_block,
+    )?;
+
+    log::info!(
+        "PRINS protect response: status={} ({} payload leaves)",
+        status_code,
+        integrity_block.payload.len()
+    );
+
+    Ok(msg)
+}
+
+/// The payload elements of `body`: one per leaf of a JSON body (RFC 6901
+/// pointers), and those at `encrypt_paths` as an `{encBlockIndex}` reference
+/// into `cipher_block`.
+fn body_payload(
+    body: Option<&[u8]>,
+    encrypt_paths: &HashSet<&str>,
+    cipher_block: &mut DataToIntegrityProtectAndCipherBlock,
+) -> Vec<N32fPayloadElement> {
+    let mut payload = Vec::new();
+    let Some(body) = body else {
+        return payload;
+    };
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) else {
+        // Not JSON: a single element, base64url-encoded.
+        payload.push(N32fPayloadElement {
+            ie_path: String::new(),
+            ie_value_location: IeLocation::MultipartBinary,
+            value: serde_json::Value::String(b64url_encode(body)),
+        });
+        return payload;
+    };
+    flatten_body_leaves(
+        &json,
+        String::new(),
+        encrypt_paths,
+        cipher_block,
+        &mut payload,
+    );
+    if payload.is_empty() {
+        // A body without a leaf (`{}`) is carried whole, so that the receiver
+        // reproduces it.
+        payload.push(N32fPayloadElement {
+            ie_path: String::new(),
+            ie_value_location: IeLocation::Body,
+            value: json,
+        });
+    }
+    payload
+}
+
+/// The protected message of the two blocks, as this SEPP sends it in
+/// `direction`.
+fn seal(
+    ctx: &PrinsContext,
+    direction: N32fDirection,
+    integrity_block: &DataToIntegrityProtectBlock,
+    cipher_block: &DataToIntegrityProtectAndCipherBlock,
+) -> Result<N32fReformattedMessage, JoseError> {
+    let aad_bytes =
+        serde_json::to_vec(integrity_block).map_err(|e| JoseError::Format(e.to_string()))?;
+    let plaintext =
+        serde_json::to_vec(cipher_block).map_err(|e| JoseError::Format(e.to_string()))?;
+
+    // This SEPP's session key and IV salt for the direction, selected by role
+    // from the N32-f key hierarchy (TS 33.501 §13.2.4.4.1). sepp-02: the 96-bit
+    // GCM nonce is `IV salt (8B) || SEQ (32-bit)`, the SEQ allocated from this
+    // SEPP's per-salt counter. sepp-12: the enc (A128/A256GCM) follows the
+    // negotiated profile; the session key is its leading `key_len` octets.
+    let (key, iv_salt) = ctx.protect_key(direction);
+    let seq = ctx.next_send_seq(direction)?;
     let jwe = jose::jwe_encrypt_with_iv_salt(
         key,
         ctx.jwe_enc,
@@ -902,126 +980,6 @@ pub fn protect_message(
     let mods_bytes =
         serde_json::to_vec(&mods_payload).map_err(|e| JoseError::Format(e.to_string()))?;
     let jws = jose::jws_sign_es256(signing_key, &mods_bytes, Some(&ctx.local_fqdn))?;
-
-    log::info!(
-        "PRINS protect: {} ({} encrypted IEs, n32fContextId={}, msg_id={})",
-        logged_method(method),
-        cipher_block.data_to_encrypt.len(),
-        logged_id(&integrity_block.meta_data.n32f_context_id),
-        integrity_block.meta_data.message_id
-    );
-
-    Ok(N32fReformattedMessage {
-        reformatted_data: jwe,
-        modifications_block: vec![jws],
-    })
-}
-
-/// Apply PRINS protection to an outgoing SBI *response*, producing the
-/// N32fReformattedMessage (N32fReformattedRspMsg shape) per TS 29.573 §6.3.
-/// The receiving SEPP calls this after forwarding the reconstructed request to
-/// the target NF, to protect that NF's HTTP response for return over N32-f.
-/// The body is carried integrity-protected in the clear (response-IE
-/// encryption is policy-driven and not applied here).
-///
-/// `request_id` is the message ID of the request it answers: a response has the
-/// same one (TS 33.501 §13.2.4.3.1.2).
-pub fn protect_response_message(
-    ctx: &PrinsContext,
-    request_id: &str,
-    status_code: u16,
-    headers: &[(String, String)],
-    body: Option<&[u8]>,
-) -> Result<N32fReformattedMessage, JoseError> {
-    let mut cipher_block = DataToIntegrityProtectAndCipherBlock::default();
-    let mut payload_elements: Vec<N32fPayloadElement> = Vec::new();
-
-    if let Some(body_bytes) = body {
-        match serde_json::from_slice::<serde_json::Value>(body_bytes).ok() {
-            Some(json) => {
-                let no_encrypt: std::collections::HashSet<&str> = std::collections::HashSet::new();
-                flatten_body_leaves(
-                    &json,
-                    String::new(),
-                    &no_encrypt,
-                    &mut cipher_block,
-                    &mut payload_elements,
-                );
-                if payload_elements.is_empty() {
-                    payload_elements.push(N32fPayloadElement {
-                        ie_path: String::new(),
-                        ie_value_location: IeLocation::Body,
-                        value: json,
-                    });
-                }
-            }
-            None => {
-                payload_elements.push(N32fPayloadElement {
-                    ie_path: String::new(),
-                    ie_value_location: IeLocation::MultipartBinary,
-                    value: serde_json::Value::String(b64url_encode(body_bytes)),
-                });
-            }
-        }
-    }
-
-    let integrity_block = DataToIntegrityProtectBlock {
-        meta_data: N32fMetaData {
-            n32f_context_id: ctx.peer_context_id.clone(),
-            message_id: request_id.to_string(),
-            authorized_ipx_id: AUTHORIZED_IPX_ID_NONE.to_string(),
-            sender_plmn_id: ctx.local_plmn_ids.first().map(PlmnIdMeta::from_plmn),
-        },
-        request_line: None,
-        status_line: Some(status_code.to_string()),
-        headers: headers
-            .iter()
-            .map(|(name, value)| HttpHeader {
-                header: name.clone(),
-                value: EncodedHttpHeaderValue::Plain(value.clone()),
-            })
-            .collect(),
-        payload: payload_elements,
-    };
-
-    let aad_bytes =
-        serde_json::to_vec(&integrity_block).map_err(|e| JoseError::Format(e.to_string()))?;
-    let plaintext =
-        serde_json::to_vec(&cipher_block).map_err(|e| JoseError::Format(e.to_string()))?;
-
-    // Response direction: protect with this SEPP's response-direction session
-    // key + IV salt (TS 33.501 §13.2.4.4.1); SEQ from the per-salt response
-    // counter.
-    let (key, iv_salt) = ctx.protect_key(N32fDirection::Response);
-    let seq = ctx.next_send_seq(N32fDirection::Response)?;
-    let jwe = jose::jwe_encrypt_with_iv_salt(
-        key,
-        ctx.jwe_enc,
-        iv_salt,
-        seq,
-        &plaintext,
-        Some(&aad_bytes),
-        Some(&ctx.kid),
-    )?;
-
-    let signing_key = ctx.local_signing_key.as_ref().ok_or_else(|| {
-        JoseError::Crypto("no local ES256 signing key for modificationsBlock".into())
-    })?;
-    let mods_payload = ModificationsBlockPayload {
-        identity: ctx.local_fqdn.clone(),
-        operations: Vec::new(),
-        tag: jwe.tag.clone(),
-    };
-    let mods_bytes =
-        serde_json::to_vec(&mods_payload).map_err(|e| JoseError::Format(e.to_string()))?;
-    let jws = jose::jws_sign_es256(signing_key, &mods_bytes, Some(&ctx.local_fqdn))?;
-
-    log::info!(
-        "PRINS protect response: status={} ({} payload leaves)",
-        status_code,
-        integrity_block.payload.len()
-    );
-
     Ok(N32fReformattedMessage {
         reformatted_data: jwe,
         modifications_block: vec![jws],
@@ -1520,7 +1478,7 @@ fn rfc6901_unescape(token: &str) -> String {
 fn flatten_body_leaves(
     value: &serde_json::Value,
     pointer: String,
-    encrypt_paths: &std::collections::HashSet<&str>,
+    encrypt_paths: &HashSet<&str>,
     cipher_block: &mut DataToIntegrityProtectAndCipherBlock,
     out: &mut Vec<N32fPayloadElement>,
 ) {
