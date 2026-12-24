@@ -6313,6 +6313,10 @@ pub async fn handle_app_session_modify(app_session_id: &str, request: &SbiReques
                     }
                 }
             }
+            // nextgsim#798: the cap follows a changed `afAppId`. Before the notify
+            // below, which then carries the cap now in force.
+            #[cfg(feature = "demo-d442f-geofence-policy")]
+            crate::geofence_policy::on_app_modified(app.id, req_root);
             if !asc.med_components.is_empty() {
                 // Re-derive the AF PCC rules and push them to the SMF.
                 let mut installed = 0usize;

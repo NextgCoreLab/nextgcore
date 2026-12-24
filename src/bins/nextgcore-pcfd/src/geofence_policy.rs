@@ -329,6 +329,50 @@ pub fn on_app_deleted(app: &PcfApp) {
     }
 }
 
+/// An app session was modified: a PATCH may set, replace or remove its `afAppId`
+/// (TS 29.514 Table 5.6.2.5-1), and the cap follows. The body is a JSON Merge Patch
+/// (§4.2.3.2, RFC 7396): absent leaves the ID, `null` removes it. A value that is no
+/// ID replaces it by none, as at the create.
+pub fn on_app_modified(app_id: u64, req_root: &serde_json::Value) {
+    if req_root.get("afAppId").is_none() {
+        return;
+    }
+    let Some((before, app)) = pcf_self().read().ok().and_then(|ctx| {
+        let before = ctx.app_find_by_id(app_id)?;
+        let mut app = before.clone();
+        app.af_app_id = af_app_id_of(req_root);
+        ctx.app_update(&app);
+        Some((before, app))
+    }) else {
+        return;
+    };
+    let Some(a) = active().filter(|a| is_geofence(&before, a) != is_geofence(&app, a)) else {
+        return;
+    };
+    let Some(sess) = session(app.sess_id) else {
+        return;
+    };
+    let settled = settle(&a, &sess);
+    let action = match settled {
+        _ if !a.restrict => OBSERVE,
+        Settled::Capped => RESTRICT,
+        Settled::StillCapped => "keep",
+        Settled::Lifted => "restore",
+        Settled::Uncapped => "none",
+    };
+    nextgcore_demo::demo_log!(
+        info,
+        DEMO_KEY,
+        "geofence: action={action} app_session={} modified sm_policy_id={}{}",
+        app.app_session_id,
+        sess.sm_policy_id,
+        ambr_text(&sess)
+    );
+    if matches!(settled, Settled::Capped | Settled::Lifted) {
+        tell_smf(&a, &sess);
+    }
+}
+
 /// App sessions went without a request (restored ownerless records lapsed, #1992):
 /// lift every cap that has none left.
 pub fn on_apps_lapsed() {

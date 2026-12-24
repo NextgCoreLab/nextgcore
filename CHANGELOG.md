@@ -328,7 +328,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - **pcfd: a geofence app session caps the Session-AMBR** (demo `d442f-geofence-policy`, first part
   of NextgCoreLab/nextgsim#798). With cargo feature `demo-d442f-geofence-policy` built and the demo
   on in mode `restrict`, an AF app session (TS 29.514) with the configured `afAppId` caps its PDU
-  session's Session-AMBR until it is deleted; mode `observe` only logs it. A restarted pcfd puts the
+  session's Session-AMBR until it is deleted, or a PATCH takes that `afAppId` away; a PATCH that sets
+  it caps too. Mode `observe` only logs it. A restarted pcfd puts the
   cap back while that app session exists, and restores the subscribed rate when the demo is off.
   Refused at start-up together with `d441a-congestion-loop`. In every build, pcfd now checks its
   `demo:` block before it restores its durable state, so a bad block fails start-up without sending

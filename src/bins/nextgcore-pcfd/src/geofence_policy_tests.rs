@@ -249,6 +249,20 @@ impl Drone {
         location.expect("Location")
     }
 
+    async fn patch_as(&self, app: &str, changes: Value, flat: bool, who: &str) -> u16 {
+        let body = if flat {
+            changes
+        } else {
+            json!({ "ascReqData": changes })
+        };
+        let uri = format!("/npcf-policyauthorization/v1/app-sessions/{app}");
+        call("PATCH", &uri, Some(body), who).await.status
+    }
+
+    async fn patch(&self, app: &str, changes: Value, flat: bool) {
+        assert_eq!(self.patch_as(app, changes, flat, AF).await, 200);
+    }
+
     async fn leave_as(&self, app: &str, who: &str) -> u16 {
         call(
             "POST",
@@ -396,6 +410,93 @@ async fn a_repeated_entering_keeps_one_cap_until_the_last_delete_798() {
     d.settled().await;
     assert_eq!(d.record(), None);
     assert_eq!(d.leave_as(&second, AF).await, 404, "a repeated LEAVING");
+    d.done(peer).await;
+}
+
+/// A PATCH moves the cap with the `afAppId` (TS 29.514 Table 5.6.2.5-1): to the
+/// configured one caps; another, or `null`, lifts; without the attribute, or with the
+/// same value, nothing changes. The later delete finds nothing left to restore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // serialises the process-global PCF context
+async fn a_patch_of_the_af_app_id_moves_the_cap_798() {
+    let _guard = serial!();
+    let _on = Installed::mode(RESTRICT);
+    let peer = Peer::start().await;
+    let d = Drone::new(31, &peer).await;
+    let app = d.enter(json!("another-app"), &peer).await;
+    peer.wait_for(1).await;
+    assert_eq!(d.record(), None);
+    for flat in [false, true] {
+        for other in [json!("another-app"), Value::Null] {
+            peer.clear();
+            d.patch(&app, json!({ "afAppId": NO_FLY }), flat).await;
+            assert_eq!(peer.wait_for(1).await, strs(&[CAP]), "to {NO_FLY}");
+            d.settled().await;
+            let record = d.record().expect("capped");
+
+            for same in [json!({ "aspId": "x" }), json!({ "afAppId": NO_FLY })] {
+                d.patch(&app, same.clone(), flat).await;
+                assert!(!is_driving(d.sess_id), "{same}: nothing to tell");
+                assert_eq!(d.record(), Some(record.clone()), "{same}");
+                assert!(holds_cap(&d.sm_policy_id), "{same}");
+            }
+
+            peer.clear();
+            d.patch(&app, json!({ "afAppId": other }), flat).await;
+            assert_eq!(peer.wait_for(1).await, strs(&[SUBSCRIBED]), "to {other}");
+            d.settled().await;
+            assert_eq!(d.record(), None, "{other}");
+            d.patch(&app, json!({ "aspId": "x" }), flat).await;
+            assert_eq!(d.record(), None, "no attribute, no cap");
+        }
+    }
+    peer.clear();
+    d.leave(&app).await;
+    d.settled().await;
+    assert_eq!(peer.ambrs(), strs(&[]), "there was no cap to restore");
+    d.done(peer).await;
+}
+
+/// A PATCH away from the configured `afAppId` keeps the cap while another geofence app
+/// session stands, and one from another NF changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // serialises the process-global PCF context
+async fn a_patch_lifts_only_the_last_cap_798() {
+    let _guard = serial!();
+    let _on = Installed::mode(RESTRICT);
+    let peer = Peer::start().await;
+    let d = Drone::new(32, &peer).await;
+    let first = d.enter(json!(NO_FLY), &peer).await;
+    let second = d.enter(json!(NO_FLY), &peer).await;
+    d.settled().await;
+    let away = json!({ "afAppId": "another-app" });
+    assert_eq!(d.patch_as(&first, away.clone(), false, OTHER).await, 403);
+    d.patch(&first, away.clone(), false).await;
+    d.settled().await;
+    assert!(holds_cap(&d.sm_policy_id), "the second still holds it");
+    peer.clear();
+    d.patch(&second, away, false).await;
+    assert_eq!(peer.wait_for(1).await, strs(&[SUBSCRIBED]));
+    d.settled().await;
+    assert_eq!(d.record(), None);
+    d.done(peer).await;
+}
+
+/// `observe` and the demo off: a PATCH to the configured `afAppId` caps nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // serialises the process-global PCF context
+async fn observe_and_off_cap_nothing_on_a_patch_798() {
+    let _guard = serial!();
+    let peer = Peer::start().await;
+    let d = Drone::new(33, &peer).await;
+    for observe in [true, false] {
+        let _on = observe.then(|| Installed::mode(OBSERVE));
+        let app = d.enter(json!("another-app"), &peer).await;
+        d.patch(&app, json!({ "afAppId": NO_FLY }), false).await;
+        assert_eq!(d.record(), None);
+        assert!(!holds_cap(&d.sm_policy_id) && !is_driving(d.sess_id));
+        d.leave(&app).await;
+    }
     d.done(peer).await;
 }
 
