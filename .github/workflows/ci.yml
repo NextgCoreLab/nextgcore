@@ -33,9 +33,24 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request ends the run of the one before. On main one push
+# run goes at a time and at most one waits: a newer push takes the place of the
+# waiting one, and its run covers both. A nightly or dispatched run is alone in its
+# group, so nothing ends or replaces it.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.event.number || github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # A runner that cannot reach crates.io for a moment must not fail a job.
+  CARGO_NET_RETRY: 10
+  # File and line in a backtrace, without the rest of the debug information: less to
+  # compile, link and cache. GitHub keeps 10 GB of caches for the repository and
+  # drops the oldest beyond that, so only main saves them (save-if below); a pull
+  # request reads main's.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   check:
@@ -48,6 +63,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src
       - name: cargo check
         run: cd src && cargo check --workspace
@@ -124,6 +140,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src
       - name: cargo test
         # No retry, and nothing left for one to hide. There was one, for two named
@@ -271,6 +288,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src
       - name: build the smfd test binary
         run: cd src && cargo test -p nextgcore-smfd --no-run
@@ -294,6 +312,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src
       - name: cargo clippy
         # #643: the workspace is warning-clean across all targets (tests
@@ -386,6 +405,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src
       - name: cargo clippy (per crate and feature)
         run: |
@@ -471,6 +491,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src
       - name: cargo doc (warnings are errors)
         env:
@@ -1310,6 +1331,7 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src/fuzz
       - name: cargo fmt (fuzz)
         run: cd src/fuzz && cargo fmt -- --check
@@ -1341,6 +1363,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src
       - name: build upfd
         run: cd src && cargo build -p nextgcore-upfd
@@ -3257,6 +3280,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src
       - name: build upfd
         run: cd src && cargo build -p nextgcore-upfd
