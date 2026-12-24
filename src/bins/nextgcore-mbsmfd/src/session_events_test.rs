@@ -86,7 +86,7 @@ async fn create_session(service: &str, service_type: &str) -> String {
 /// #3111: the release of one broadcast session is told to the subscriber of that
 /// session only.
 #[tokio::test]
-async fn a_release_is_reported_to_the_subscriber_of_that_session_only_3111() {
+async fn an_ended_session_is_reported_to_its_own_subscriber_only_3111() {
     mbsmf_context_init(256);
     let mut consumer = Consumer::start().await;
     let mut sessions = Vec::new();
@@ -286,4 +286,201 @@ async fn a_create_with_unusable_service_information_is_refused_3110() {
             .tmgi_allocation(&context_tmgi_from(Some(&named)));
         assert_eq!(held, None, "{member}");
     }
+}
+
+/// Subscribe to the context of `service` as an SMF.
+async fn subscribe_context(service: &str, notify_uri: &str, events: Value) -> SbiResponse {
+    post(
+        &format!("{SESSIONS}/contexts/subscriptions"),
+        json!({ "subscription": {
+            "nfcInstanceId": TEST_CONSUMER_1863,
+            "mbsSessionId": { "tmgi": tmgi(service) },
+            "eventList": events,
+            "notifyUri": notify_uri,
+        } }),
+    )
+    .await
+}
+
+/// #3112: the immediate report has the QoS flows, the state and the area of the
+/// session; later changes are notified, except for an event reported one time.
+#[tokio::test]
+async fn an_smf_gets_the_present_state_and_then_the_changes_3112() {
+    mbsmf_context_init(256);
+    let mut smf = Consumer::start().await;
+    let area = json!({ "taiList": [{ "plmnId": { "mcc": "001", "mnc": "01" }, "tac": "000001" }] });
+    let rsp = post(
+        SESSIONS,
+        json!({ "mbsSession": {
+            "mbsSessionId": { "tmgi": tmgi("311201") },
+            "serviceType": "MULTICAST",
+            "activityStatus": "INACTIVE",
+            "mbsServiceArea": area,
+            "mbsServInfo": { "mbsMediaComps": {
+                "1": { "mbsMedCompNum": 1, "mbsQoSReq": {
+                    "5qi": 2, "guarBitRate": "3 Mbps", "maxBitRate": "5 Mbps" } },
+                "2": { "mbsMedCompNum": 2, "mbsQoSReq": { "5qi": 7 } },
+            } },
+        } }),
+    )
+    .await;
+    assert_eq!(rsp.status, 201, "{:?}", rsp.http.content);
+    let session = location(&rsp);
+
+    let rsp = subscribe_context(
+        "311201",
+        &format!("{}/smf", smf.base),
+        json!([
+            { "eventType": "QOS_INFO", "immediateReportInd": true },
+            { "eventType": "STATUS_INFO", "immediateReportInd": true },
+            { "eventType": "SERVICE_AREA_INFO", "immediateReportInd": true,
+              "reportingMode": "ONE_TIME" },
+            { "eventType": "SESSION_RELEASE", "immediateReportInd": true },
+            { "eventType": "MULT_TRANS_ADD_CHANGE" },
+        ]),
+    )
+    .await;
+    assert_eq!(rsp.status, 201, "{:?}", rsp.http.content);
+    let body = body_of(&rsp);
+    let accepted: Vec<_> = body["subscription"]["eventList"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["eventType"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        accepted,
+        [
+            "QOS_INFO",
+            "STATUS_INFO",
+            "SERVICE_AREA_INFO",
+            "SESSION_RELEASE"
+        ]
+    );
+    assert!(body["subscription"]["expiryTime"].is_string());
+    assert_eq!(body["mbsContextInfo"]["mbsServiceArea"], area);
+    let reports = body["reportList"].as_array().expect("immediate reports");
+    assert_eq!(reports.len(), 3, "{reports:?}");
+    let flows = &reports[0]["qosInfo"]["qosFlowsAddModRequestList"];
+    assert_eq!(flows[0]["qosFlowProfile"]["5qi"], 2);
+    assert_eq!(
+        flows[0]["qosFlowProfile"]["gbrQosFlowInfo"],
+        json!({ "maxFbrDl": "5000000 bps", "guaFbrDl": "3000000 bps" })
+    );
+    assert_eq!(
+        (&flows[1]["qfi"], &flows[1]["qosFlowProfile"]["5qi"]),
+        (&json!(2), &json!(7))
+    );
+    assert_eq!(reports[1]["statusInfo"], "INACTIVE");
+    assert_eq!(reports[2]["mbsServiceArea"], area);
+
+    // One PATCH that changes all three: the area was reported its one time.
+    let rsp = send(
+        SbiRequest::patch(session.clone()).with_body(
+            json!([
+                { "op": "replace", "path": "/activityStatus", "value": "ACTIVE" },
+                { "op": "replace", "path": "/mbsServiceArea/taiList/0/tac", "value": "000002" },
+                { "op": "remove", "path": "/mbsServInfo/mbsMediaComps/2" },
+                { "op": "replace", "path": "/mbsServInfo/mbsMediaComps/1/mbsQoSReq/5qi", "value": 4 },
+            ])
+            .to_string(),
+            "application/json-patch+json",
+        ),
+    )
+    .await;
+    assert_eq!(rsp.status, 204, "{:?}", rsp.http.content);
+    let mut changes = Vec::new();
+    for _ in 0..2 {
+        changes.push(smf.next().await.1["reportList"][0].take());
+    }
+    changes.sort_by_key(|c| c["eventType"].to_string());
+    assert_eq!(changes[0]["eventType"], "QOS_INFO");
+    let qos = &changes[0]["qosInfo"];
+    assert_eq!(
+        qos["qosFlowsAddModRequestList"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        qos["qosFlowsAddModRequestList"][0]["qosFlowProfile"]["5qi"],
+        4
+    );
+    assert_eq!(qos["qosFlowsRelRequestList"], json!([2]));
+    assert_eq!(changes[1]["statusInfo"], "ACTIVE");
+
+    // The release is the next thing the SMF hears, and ends its subscription.
+    assert_eq!(send(SbiRequest::delete(session)).await.status, 204);
+    let (_, last) = smf.next().await;
+    assert_eq!(last["reportList"][0]["eventType"], "SESSION_RELEASE");
+    let named: types::MbsSessionId =
+        serde_json::from_value(json!({ "tmgi": tmgi("311201") })).unwrap();
+    let left = mbsmf_self().read().unwrap().subs_to_notify(
+        subscription::Family::ContextStatus,
+        "SESSION_RELEASE",
+        &named,
+    );
+    assert!(left.is_empty());
+}
+
+/// #3112: an MBS session that does not exist cannot be subscribed to.
+#[tokio::test]
+async fn an_unknown_session_cannot_be_subscribed_to_3112() {
+    mbsmf_context_init(256);
+    let events = json!([{ "eventType": "SESSION_RELEASE" }]);
+    let rsp = subscribe_context("3112ff", "http://127.0.0.1:1/never", events).await;
+    assert_eq!(rsp.status, 404);
+    assert_eq!(body_of(&rsp)["cause"], "UNKNOWN_MBS_SESSION");
+}
+
+/// #3112: the subscription inside a session create is stored for that session
+/// and returned with its URI.
+#[tokio::test]
+async fn the_subscription_of_a_session_create_is_served_3112() {
+    mbsmf_context_init(256);
+    let mut af = Consumer::start().await;
+    let create = |service: &str, events: Value| {
+        post(
+            SESSIONS,
+            json!({ "mbsSession": {
+                "mbsSessionId": { "tmgi": tmgi(service) },
+                "serviceType": "BROADCAST",
+                "mbsSessionSubsc": {
+                    "eventList": events,
+                    "notifyUri": format!("{}/af", af.base),
+                    "notifyCorrelationId": service,
+                },
+            } }),
+        )
+    };
+    let refused = create("311202", json!([])).await;
+    assert_eq!(refused.status, 400, "a subscription without events");
+
+    let rsp = create(
+        "311202",
+        json!([{ "eventType": "BROADCAST_DELIVERY_STATUS" },
+               { "eventType": "INGRESS_TUNNEL_ADD_CHANGE" }]),
+    )
+    .await;
+    assert_eq!(rsp.status, 201, "{:?}", rsp.http.content);
+    let subscription = &body_of(&rsp)["mbsSession"]["mbsSessionSubsc"];
+    assert_eq!(
+        subscription["eventList"],
+        json!([{ "eventType": "BROADCAST_DELIVERY_STATUS" }])
+    );
+    assert_eq!(subscription["mbsSessionId"]["tmgi"], tmgi("311202"));
+    let uri = subscription["mbsSessionSubscUri"]
+        .as_str()
+        .expect("its URI");
+    let rsp_patch = send(
+        SbiRequest::patch(uri).with_body(
+            json!([{ "op": "replace", "path": "/notifyCorrelationId", "value": "changed" }])
+                .to_string(),
+            "application/json-patch+json",
+        ),
+    )
+    .await;
+    assert_eq!(rsp_patch.status, 200, "{:?}", rsp_patch.http.content);
+
+    assert_eq!(send(SbiRequest::delete(location(&rsp))).await.status, 204);
+    let (_, body) = af.next().await;
+    assert_eq!(body["eventList"]["notifyCorrelationId"], "changed");
 }

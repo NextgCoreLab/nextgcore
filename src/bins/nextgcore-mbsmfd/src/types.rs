@@ -7,8 +7,6 @@
 //!   TS 29.532 §6.2.3.3). [mbsmfd-07]
 //! - [`CreateReqData`] / [`CreateRspData`] wrapping [`ExtMbsSession`] and reading
 //!   `mbsSession.serviceType` (TS 29.532 §6.2.6.2.2/3, §6.2.6.4.1). [mbsmfd-06]
-//! - [`PatchItem`] / [`PatchData`] for the MBS session PATCH operation
-//!   (TS 29.532 §5.3.2.3). [mbsmfd-08]
 
 use serde::{Deserialize, Serialize};
 
@@ -206,6 +204,11 @@ pub struct ExtMbsSession {
     /// (TS29532_Nmbsmf_MBSSession.yaml:809-828), #76.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mbs_security_context: Option<serde_json::Value>,
+    /// `mbsSessionSubsc`: a Status subscription made with the session (TS 29.571
+    /// `MbsSessionSubscription`). In the answer, as accepted, with its
+    /// `mbsSessionSubscUri`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mbs_session_subsc: Option<serde_json::Value>,
     /// `contactPcfInd` from `MbsSessionExtension`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contact_pcf_ind: Option<bool>,
@@ -227,22 +230,6 @@ pub struct CreateReqData {
 pub struct CreateRspData {
     pub mbs_session: ExtMbsSession,
 }
-
-/// JSON Patch operation (RFC 6902) used by the MBS session PATCH
-/// (TS 29.532 §5.3.2.3 `PatchItem`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PatchItem {
-    pub op: String,
-    pub path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub from: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub value: Option<serde_json::Value>,
-}
-
-/// PatchData — the PATCH body is an array of [`PatchItem`] (TS 29.532
-/// §5.3.2.3).
-pub type PatchData = Vec<PatchItem>;
 
 // ---------------------------------------------------------------------------
 // mbsmfd-03: ContextUpdate service operation (TS 29.532 §5.3.2.5, §6.2.6.2.5/6)

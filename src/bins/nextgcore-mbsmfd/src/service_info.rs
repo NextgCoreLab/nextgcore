@@ -305,6 +305,57 @@ pub fn qos_flows(info: &Value, current: &[MbsQosFlow]) -> Result<Vec<MbsQosFlow>
     Ok(flows)
 }
 
+/// TS 29.532 `QosInfo` for the change from `old` to `new`: the flows to add or
+/// modify, and the QFIs to release. `None` when nothing changed.
+pub fn qos_info(old: &[MbsQosFlow], new: &[MbsQosFlow]) -> Option<Value> {
+    let bit_rate = |bits: u64| format!("{bits} bps");
+    let changed: Vec<Value> = new
+        .iter()
+        .filter(|f| !old.contains(f))
+        .map(|f| {
+            let mut profile = json!({
+                "5qi": f.five_qi,
+                "arp": {
+                    "priorityLevel": f.arp.priority_level,
+                    "preemptCap": if f.arp.may_preempt { "MAY_PREEMPT" } else { "NOT_PREEMPT" },
+                    "preemptVuln": if f.arp.preemptable { "PREEMPTABLE" } else { "NOT_PREEMPTABLE" },
+                },
+            });
+            if let Some(gbr) = f.gbr {
+                profile["gbrQosFlowInfo"] = json!({
+                    "maxFbrDl": bit_rate(gbr.maximum),
+                    "guaFbrDl": bit_rate(gbr.guaranteed),
+                });
+                if let Some(window) = gbr.averaging_window {
+                    profile["nonDynamic5Qi"] = json!({ "averWindow": window });
+                }
+            }
+            json!({ "qfi": f.qfi, "qosFlowProfile": profile })
+        })
+        .collect();
+    let released: Vec<u8> = old
+        .iter()
+        .map(|f| f.qfi)
+        .filter(|q| !new.iter().any(|f| f.qfi == *q))
+        .collect();
+    let mut info = Map::new();
+    if !changed.is_empty() {
+        info.insert("qosFlowsAddModRequestList".into(), changed.into());
+    }
+    if !released.is_empty() {
+        info.insert("qosFlowsRelRequestList".into(), json!(released));
+    }
+    (!info.is_empty()).then_some(Value::Object(info))
+}
+
+/// The state a session is created in: `activityStatus`, active when absent.
+pub fn initial_state(activity_status: Option<&str>) -> MbsSessionState {
+    match activity_status {
+        Some("INACTIVE") => MbsSessionState::Suspended,
+        _ => MbsSessionState::Created,
+    }
+}
+
 /// Check a TS 29.571 `MbsServiceArea`: a list of tracking areas, of cells with
 /// their tracking area, or both.
 pub fn check_service_area(area: &Value) -> Result<(), Refusal> {
