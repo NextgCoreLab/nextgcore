@@ -19,6 +19,8 @@ mod jose;
 mod n32_server;
 mod n32c_build;
 mod n32c_handler;
+mod network_id;
+mod peer_policy;
 mod prins;
 mod sbi_path;
 mod sbi_response;
@@ -128,6 +130,21 @@ struct Args {
     /// (repeatable, e.g. --peer-sepp sepp.visited.com=http://10.0.0.2:7778)
     #[arg(long = "peer-sepp")]
     peer_sepp: Vec<String>,
+
+    /// The --serving-plmn, as mcc:mnc, that this SEPP writes into
+    /// 3gpp-Sbi-Originating-Network-Id when a message for a peer has none and
+    /// there are several serving PLMNs. With one serving PLMN it is that one.
+    /// Not read from the configuration file.
+    #[arg(long = "originating-plmn", value_parser = parse_originating_plmn)]
+    originating_plmn: Option<PlmnId>,
+
+    /// A PLMN ID that a peer SEPP may represent, as "fqdn=mcc:mnc" (repeatable,
+    /// e.g. --peer-plmn sepp.visited.com=001:01). The FQDN is a DNS name of the
+    /// peer's certificate. Also for a peer that only connects to this SEPP. Under
+    /// the `production` SBI profile a peer without one is refused, and every
+    /// --peer-sepp needs one. Not read from the configuration file.
+    #[arg(long = "peer-plmn", value_parser = parse_peer_plmn)]
+    peer_plmn: Vec<(String, PlmnId)>,
 
     /// CA bundle for verifying peer-SEPP client certificates on the N32
     /// listener (enables mTLS; requires --tls/--tls-cert/--tls-key)
@@ -284,15 +301,98 @@ fn n32_peer_client_tls(
 /// (TS 23.003 §2.2): anything else is refused rather than padded, since `1:01`
 /// would otherwise become MCC 001 and MNC 70 and 070 are different PLMNs (#2115).
 fn parse_plmn(spec: &str) -> Result<PlmnId, String> {
-    use nextgcore_core::plmn::{check_digits, PlmnPart};
     let (mcc, mnc) = spec
         .split_once(':')
         .ok_or_else(|| format!("--serving-plmn={spec:?}: want mcc:mnc"))?;
-    check_digits("--serving-plmn mcc", PlmnPart::Mcc, mcc)?;
-    check_digits("--serving-plmn mnc", PlmnPart::Mnc, mnc)?;
-    // Both are 2-3 ASCII digits, so they parse.
-    let number = |digits: &str| digits.parse::<u16>().map_err(|e| format!("{spec:?}: {e}"));
-    Ok(PlmnId::new(number(mcc)?, number(mnc)?, mnc.len() as u8))
+    peer_policy::plmn_from_digits("--serving-plmn", mcc, mnc)
+}
+
+/// Parse "mcc:mnc" (`--originating-plmn`), as `--serving-plmn`.
+fn parse_originating_plmn(spec: &str) -> Result<PlmnId, String> {
+    let (mcc, mnc) = spec
+        .split_once(':')
+        .ok_or_else(|| format!("--originating-plmn={spec:?}: want mcc:mnc"))?;
+    peer_policy::plmn_from_digits("--originating-plmn", mcc, mnc)
+}
+
+/// `--originating-plmn` is a `--serving-plmn` (TS 33.501 §5.9.3.2: the SEPP
+/// states a PLMN ID it represents).
+fn check_originating_plmn(serving: &[PlmnId], originating: Option<&PlmnId>) -> Result<(), String> {
+    match originating {
+        Some(plmn) if !serving.contains(plmn) => Err(format!(
+            "--originating-plmn {} is not a --serving-plmn of this SEPP",
+            peer_policy::plmn_text(plmn)
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The start-up warning when this SEPP cannot tell the originating PLMN of a
+/// message that does not state it: which requests `production` will refuse, and
+/// the flag that fixes it. Not a start-up error, as received N32 traffic is not
+/// affected.
+fn unknown_originating_plmn(serving: &[PlmnId], originating: Option<&PlmnId>) -> Option<String> {
+    match (serving, originating) {
+        ([_], _) | (_, Some(_)) => None,
+        ([], None) => Some(
+            "there is no --serving-plmn: every request of a home NF to a peer SEPP will be \
+             refused, with 403 if it has 3gpp-Sbi-Originating-Network-Id, else with 500 \
+             SYSTEM_FAILURE. Give --serving-plmn <mcc>:<mnc>"
+                .to_string(),
+        ),
+        (_, None) => Some(
+            "there are several --serving-plmn and no --originating-plmn: a request of a home \
+             NF to a peer SEPP without 3gpp-Sbi-Originating-Network-Id will be refused with \
+             500 SYSTEM_FAILURE. Give --originating-plmn <mcc>:<mnc>, one of the --serving-plmn"
+                .to_string(),
+        ),
+    }
+}
+
+/// Parse "fqdn=mcc:mnc" (`--peer-plmn`), with the digits as strict as
+/// `--serving-plmn`.
+fn parse_peer_plmn(spec: &str) -> Result<(String, PlmnId), String> {
+    let want = || format!("--peer-plmn={spec:?}: want fqdn=mcc:mnc");
+    let (fqdn, plmn) = spec.split_once('=').ok_or_else(want)?;
+    let (mcc, mnc) = plmn.split_once(':').ok_or_else(want)?;
+    let fqdn = context::normalized_sepp_fqdn(fqdn);
+    if fqdn.is_empty() {
+        return Err(want());
+    }
+    Ok((
+        fqdn,
+        peer_policy::plmn_from_digits("--peer-plmn", mcc, mnc)?,
+    ))
+}
+
+/// The dialled peers (`--peer-sepp`) that have no `--peer-plmn`: a start-up error
+/// under `production`, naming all of them, since each handshake would be refused
+/// (TS 33.501 §5.9.3.2). Under `dev` their own PLMN lists are taken, with a WARN.
+fn check_dialled_peers(
+    profile: nextgcore_sbi::security::SbiProfile,
+    peers: &[String],
+    policy: &peer_policy::PeerPolicy,
+) -> Result<(), String> {
+    let without: Vec<&str> = peers
+        .iter()
+        .filter_map(|p| p.split_once('=').map(|(fqdn, _)| fqdn))
+        .filter(|fqdn| !policy.is_configured(fqdn))
+        .collect();
+    if without.is_empty() {
+        return Ok(());
+    }
+    let named = without.join(", ");
+    if profile.is_production() {
+        return Err(format!(
+            "the SBI profile is production and these --peer-sepp have no PLMN ID configured: \
+             {named}. Give each one --peer-plmn <fqdn>=<mcc>:<mnc> (TS 33.501 §5.9.3.2)"
+        ));
+    }
+    log::warn!(
+        "no --peer-plmn for peer SEPP {named}: the PLMN IDs they claim are taken unchecked \
+         (dev SBI profile)"
+    );
+    Ok(())
 }
 
 /// Global shutdown flag
@@ -370,6 +470,33 @@ async fn main() -> Result<()> {
                 context.security_capability.prins = true;
                 log::info!("PRINS security capability enabled");
             }
+        };
+    }
+
+    // TS 33.501 §5.9.3.2, §13.1.2: the PLMN IDs each peer SEPP may represent.
+    {
+        let profile = nextgcore_sbi::security::SbiProfile::resolve();
+        let policy = peer_policy::PeerPolicy::new(&args.peer_plmn, &args.serving_plmn)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        check_dialled_peers(profile, &args.peer_sepp, &policy).map_err(|e| anyhow::anyhow!(e))?;
+        if profile.is_production() && args.n32_port.is_some() && policy.is_empty() {
+            log::warn!(
+                "the N32 listener has no --peer-plmn, so every peer SEPP's handshake will be \
+                 refused"
+            );
+        }
+        check_originating_plmn(&args.serving_plmn, args.originating_plmn.as_ref())
+            .map_err(|e| anyhow::anyhow!(e))?;
+        if profile.is_production() && (args.n32_port.is_some() || !args.peer_sepp.is_empty()) {
+            if let Some(warning) =
+                unknown_originating_plmn(&args.serving_plmn, args.originating_plmn.as_ref())
+            {
+                log::warn!("{warning}");
+            }
+        }
+        if let Ok(mut context) = sepp_self().write() {
+            context.peer_policy = policy;
+            context.originating_plmn = args.originating_plmn.clone();
         };
     }
 
@@ -845,6 +972,89 @@ mod tests {
             let err = parse_plmn(spec).expect_err(spec);
             assert!(err.contains(want), "{spec}: {err}");
         }
+    }
+
+    fn peers(args: &[&str]) -> Args {
+        let mut line = vec!["nextgcore-seppd"];
+        line.extend(args);
+        Args::try_parse_from(line).expect("command line")
+    }
+
+    #[test]
+    fn peer_plmn_is_fqdn_and_ts_23_003_digits() {
+        let args = peers(&["--peer-plmn", "SEPP.b.example.=001:01"]);
+        assert_eq!(
+            args.peer_plmn,
+            [("sepp.b.example".to_string(), PlmnId::new(1, 1, 2))]
+        );
+        for (spec, want) in [
+            ("sepp.b.example", "want fqdn=mcc:mnc"),
+            ("sepp.b.example=00101", "want fqdn=mcc:mnc"),
+            ("=001:01", "want fqdn=mcc:mnc"),
+            ("sepp.b.example=1:01", "an MCC is 3 digits"),
+            ("sepp.b.example=001:1", "an MNC is 2 or 3 digits"),
+        ] {
+            let err = Args::try_parse_from(["nextgcore-seppd", "--peer-plmn", spec])
+                .expect_err(spec)
+                .to_string();
+            assert!(err.contains(want), "{spec}: {err}");
+        }
+    }
+
+    #[test]
+    fn originating_plmn_is_a_serving_plmn() {
+        let args = peers(&["--serving-plmn=999:70", "--originating-plmn=999:70"]);
+        let originating = args.originating_plmn.as_ref();
+        check_originating_plmn(&args.serving_plmn, originating).expect("a serving PLMN");
+        let err = check_originating_plmn(&[PlmnId::new(1, 1, 2)], originating).unwrap_err();
+        assert!(err.contains("999-70 is not a --serving-plmn"), "{err}");
+        assert!(
+            Args::try_parse_from(["nextgcore-seppd", "--originating-plmn", "999:7"]).is_err(),
+            "digits as --serving-plmn"
+        );
+    }
+
+    /// The warning says which requests will be refused and which flag fixes it,
+    /// and there is none when the originating PLMN is known.
+    #[test]
+    fn an_unknown_originating_plmn_is_warned_about_at_startup() {
+        let (one, two) = (PlmnId::new(999, 70, 2), PlmnId::new(999, 71, 2));
+        let both = [one.clone(), two];
+        assert_eq!(unknown_originating_plmn(&both[..1], None), None);
+        assert_eq!(unknown_originating_plmn(&both, Some(&one)), None);
+        let none = unknown_originating_plmn(&[], None).expect("no serving PLMN");
+        assert!(none.contains("every request of a home NF"), "{none}");
+        assert!(none.ends_with("Give --serving-plmn <mcc>:<mnc>"), "{none}");
+        let several = unknown_originating_plmn(&both, None).expect("several");
+        assert!(
+            several.contains("without 3gpp-Sbi-Originating-Network-Id"),
+            "{several}"
+        );
+        assert!(several.contains("Give --originating-plmn"), "{several}");
+        for warning in [none, several] {
+            assert!(warning.contains("500 SYSTEM_FAILURE"), "{warning}");
+        }
+    }
+
+    /// Production does not start with a dialled peer whose PLMN IDs are not
+    /// configured, and names every such peer; dev starts.
+    #[test]
+    fn production_needs_the_plmns_of_every_dialled_peer() {
+        use nextgcore_sbi::security::SbiProfile;
+        let args = peers(&[
+            "--peer-sepp=sepp.a.example=https://sepp.a.example",
+            "--peer-sepp=SEPP.b.example=https://sepp.b.example",
+            "--peer-sepp=sepp.c.example=https://sepp.c.example",
+            "--peer-plmn=sepp.b.example=001:01",
+        ]);
+        let policy = peer_policy::PeerPolicy::new(&args.peer_plmn, &[]).unwrap();
+        let err =
+            check_dialled_peers(SbiProfile::Production, &args.peer_sepp, &policy).unwrap_err();
+        assert!(err.contains("sepp.a.example, sepp.c.example."), "{err}");
+        assert!(!err.contains("SEPP.b.example"), "{err}");
+        check_dialled_peers(SbiProfile::Dev, &args.peer_sepp, &policy).expect("dev starts");
+        check_dialled_peers(SbiProfile::Production, &args.peer_sepp[1..2], &policy)
+            .expect("a configured peer starts");
     }
 
     /// #2115 (R41 on #2127): a malformed `--serving-plmn` fails the command

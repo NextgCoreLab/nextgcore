@@ -6,7 +6,7 @@ use crate::chunk::chunk_forward_tsn::ChunkForwardTsn;
 use crate::chunk::chunk_header::*;
 use crate::chunk::chunk_heartbeat::ChunkHeartbeat;
 use crate::chunk::chunk_heartbeat_ack::ChunkHeartbeatAck;
-use crate::chunk::chunk_init::ChunkInit;
+use crate::chunk::chunk_init::{ChunkInit, INIT_CHUNK_MIN_LENGTH};
 use crate::chunk::chunk_payload_data::ChunkPayloadData;
 use crate::chunk::chunk_reconfig::ChunkReconfig;
 use crate::chunk::chunk_selective_ack::ChunkSelectiveAck;
@@ -109,6 +109,9 @@ impl PartialDecode {
         let mut cookie = None;
         match header.typ {
             CT_INIT | CT_INIT_ACK => {
+                if header.value_length() < INIT_CHUNK_MIN_LENGTH {
+                    return Err(Error::ErrChunkValueNotLongEnough);
+                }
                 initiate_tag = Some(reader.get_u32());
             }
             CT_COOKIE_ECHO => {

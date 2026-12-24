@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::handshake_sm::HandshakeState;
+use crate::peer_policy::{same_route, PeerPolicy};
 
 /// Maximum number of PLMN IDs per SEPP node
 pub const MAX_NUM_OF_PLMN: usize = 16;
@@ -159,6 +160,12 @@ impl PlmnId {
     pub fn mnc(&self) -> u16 {
         self.mnc
     }
+}
+
+/// A SEPP FQDN as a certificate's DNS SAN is compared: trimmed, without a
+/// trailing dot, lowercase.
+pub fn normalized_sepp_fqdn(fqdn: &str) -> String {
+    fqdn.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// N32-f security material established via the N32-c exchange-params
@@ -315,6 +322,11 @@ pub struct SeppContext {
     pub target_apiroot_supported: bool,
     /// PLMN IDs served by this SEPP (sent in N32-c handshake messages)
     pub serving_plmn_ids: Vec<PlmnId>,
+    /// The serving PLMN a message without an originating network is of, when
+    /// there are several (`--originating-plmn`)
+    pub originating_plmn: Option<PlmnId>,
+    /// Which PLMN IDs each peer SEPP may represent (`--peer-plmn`)
+    pub peer_policy: PeerPolicy,
     /// Peer SEPP node list (by ID)
     peer_list: RwLock<HashMap<u64, SeppNode>>,
     /// Association list (by ID)
@@ -341,6 +353,8 @@ impl SeppContext {
             },
             target_apiroot_supported: true,
             serving_plmn_ids: Vec::new(),
+            originating_plmn: None,
+            peer_policy: PeerPolicy::default(),
             peer_list: RwLock::new(HashMap::new()),
             assoc_list: RwLock::new(HashMap::new()),
             next_node_id: AtomicUsize::new(1),
@@ -432,12 +446,13 @@ impl SeppContext {
         }
     }
 
-    /// Find node by receiver FQDN
+    /// Find node by receiver FQDN, without case or a trailing dot
     /// Port of sepp_node_find_by_receiver
     pub fn node_find_by_receiver(&self, receiver: &str) -> Option<SeppNode> {
         let peer_list = self.peer_list.read().ok()?;
+        let receiver = normalized_sepp_fqdn(receiver);
         for node in peer_list.values() {
-            if node.receiver == receiver {
+            if normalized_sepp_fqdn(&node.receiver) == receiver {
                 return Some(node.clone());
             }
         }
@@ -485,6 +500,29 @@ impl SeppContext {
             }
         }
         false
+    }
+
+    /// [`Self::node_update`] for a node whose PLMN IDs an N32-c handshake just
+    /// set. A PLMN ID belongs to at most one peer SEPP (TS 33.501 §13.1.2): when
+    /// another node already has one of them nothing is stored, and the error is
+    /// that PLMN ID. Checked and stored under one lock.
+    pub fn node_update_plmns(&self, node: &SeppNode) -> Result<bool, PlmnId> {
+        let Ok(mut peer_list) = self.peer_list.write() else {
+            return Ok(false);
+        };
+        let taken = node.plmn_ids.iter().find(|p| {
+            peer_list
+                .values()
+                .any(|other| other.id != node.id && other.plmn_ids.iter().any(|o| same_route(o, p)))
+        });
+        if let Some(plmn) = taken {
+            return Err(plmn.clone());
+        }
+        let Some(existing) = peer_list.get_mut(&node.id) else {
+            return Ok(false);
+        };
+        *existing = node.clone();
+        Ok(true)
     }
 
     /// Get all nodes

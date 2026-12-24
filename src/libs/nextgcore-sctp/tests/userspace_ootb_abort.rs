@@ -364,3 +364,100 @@ async fn a_flood_of_out_of_the_blue_packets_is_answered_at_the_bounded_rate() {
         "the rest are counted"
     );
 }
+
+/// One packet of `chunk`, under `tag`.
+fn sealed(tag: u32, chunk: &[u8]) -> Vec<u8> {
+    let mut p = vec![0x13, 0x88, 0x13, 0x88];
+    p.extend_from_slice(&tag.to_be_bytes());
+    p.extend_from_slice(&[0; 4]);
+    p.extend_from_slice(chunk);
+    nextgcore_sctp::ootb::set_checksum(&mut p);
+    p
+}
+
+/// Chunks that claim fewer or more bytes than their fields take, outside an association and
+/// in one, change nothing for the next peer: it connects, sends a message and gets one back.
+#[tokio::test]
+async fn a_client_is_served_after_chunks_of_every_length() {
+    let mut server = SctpServer::bind("127.0.0.1:0".parse().unwrap(), SctpServerConfig::default())
+        .await
+        .expect("bind");
+    let addr = server.local_addr();
+    let wait = Duration::from_millis(200);
+    let mut buf = [0u8; 2048];
+    for chunk_type in (0..=14).chain([130, 192]) {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.expect("bind peer");
+        // The handshake by hand, to know the server's tag.
+        let init = [1, 0, 0, 20, 0, 0, 0, 9, 0, 1, 0, 0, 0, 2, 0, 2, 0, 0, 0, 1];
+        peer.send_to(&sealed(0, &init), addr).await.expect("send");
+        assert!(server.recv(wait).await.expect("serving"));
+        // The answer to an INIT leaves with the server's next timeout.
+        server
+            .recv(Duration::from_millis(1))
+            .await
+            .expect("serving");
+        let (n, _) = timeout(wait, peer.recv_from(&mut buf))
+            .await
+            .expect("an answer")
+            .expect("receive");
+        assert_eq!(buf[12], 2, "an INIT ACK");
+        let tag = u32::from_be_bytes(buf[16..20].try_into().unwrap());
+        let cookie = {
+            let mut at = 32;
+            loop {
+                let len = usize::from(u16::from_be_bytes([buf[at + 2], buf[at + 3]]));
+                if buf[at..at + 2] == [0, 7] {
+                    break buf[at + 4..at + len].to_vec();
+                }
+                at += len.next_multiple_of(4);
+                assert!(at < n, "a state cookie");
+            }
+        };
+        let mut echo = vec![10, 0];
+        echo.extend_from_slice(&(4 + cookie.len() as u16).to_be_bytes());
+        echo.extend_from_slice(&cookie);
+        peer.send_to(&sealed(tag, &echo), addr).await.expect("send");
+        assert!(server.recv(wait).await.expect("serving"));
+
+        for claimed in 0..=36u16 {
+            for sent in [4, usize::from(claimed).next_multiple_of(4).max(4), 32] {
+                let mut chunk = vec![0; sent];
+                chunk[0] = chunk_type;
+                chunk[2..4].copy_from_slice(&claimed.to_be_bytes());
+                for tag in [0, tag] {
+                    peer.send_to(&sealed(tag, &chunk), addr)
+                        .await
+                        .expect("send");
+                    let taken = server.recv(wait).await;
+                    assert!(
+                        taken.expect("serving"),
+                        "type {chunk_type} length {claimed}"
+                    );
+                }
+            }
+        }
+    }
+
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    server.set_event_sender(tx);
+    tokio::spawn(async move {
+        while server.recv(Duration::from_millis(5)).await.is_ok() {
+            while let Ok(event) = events.try_recv() {
+                if let nextgcore_sctp::ServerEvent::DataReceived {
+                    association_id,
+                    message,
+                } = event
+                {
+                    let (stream, data) = (message.stream_id, message.data);
+                    server
+                        .send(association_id, stream, &data)
+                        .await
+                        .expect("answer");
+                }
+            }
+        }
+    });
+    let mut client = TestClient::connect(addr).await;
+    client.send(0, b"ng setup", NGAP_PPID).await;
+    assert_eq!(client.recv_on(0).await, (b"ng setup".to_vec(), NGAP_PPID));
+}

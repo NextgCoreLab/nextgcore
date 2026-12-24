@@ -572,6 +572,8 @@ d442a_refuse() {
   case "${app}" in
     senf) cm=senf-config; key=senf.yaml; container=senf; old="${SENF_POD}" ;;
     gnb-east) cm=nextgsim-configs; key=gnb-east.yaml; container=gnb; old="${GNB_EAST}" ;;
+    # The D442F overlay's (nextgsim#798).
+    pcf) cm=nextgcore-configs; key=pcf.yaml; container=pcf; old="$(pod_of pcf)" ;;
     *) die "no refusal arm for ${app}" ;;
   esac
   d442a_cm_edit "${cm}" "${key}" "refuse-${app}" d442a_set_demo_mode bogus || die "cannot set ${app}'s mode to bogus in ${cm}"
@@ -615,6 +617,7 @@ d442a_restore() {
     senf) cm=senf-config; key=senf.yaml; container=senf ;;
     gnb) cm=nextgsim-configs; key=gnb.yaml; container=gnb ;;
     gnb-east) cm=nextgsim-configs; key=gnb-east.yaml; container=gnb ;;
+    pcf) cm=nextgcore-configs; key=pcf.yaml; container=pcf ;;
     *) die "no restore for ${app}" ;;
   esac
   [[ -s "${S}/${tag}-before.yaml" ]] || die "no saved ${key} to restore (${tag}-before.yaml)"
