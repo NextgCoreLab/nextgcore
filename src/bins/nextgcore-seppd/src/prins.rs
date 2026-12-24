@@ -932,7 +932,26 @@ fn message_headers(
 enum Encrypt<'a> {
     /// Those at these RFC 6901 pointers.
     Paths(HashSet<&'a str>),
+    /// Every value. An object with a key that is a SUPI or a GPSI is one value,
+    /// as its keys would be in the clear otherwise ([`is_subscriber_id`]).
     All,
+}
+
+/// Whether `key` has a form that TS 29.571 defines for a `Supi` or a `Gpsi`. The
+/// last alternative of both patterns, `.+`, is not one of them.
+fn is_subscriber_id(key: &str) -> bool {
+    let digits = |id: &str| (5..=15).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit());
+    let Some((kind, id)) = key.split_once('-') else {
+        return false;
+    };
+    match kind {
+        "imsi" | "msisdn" => digits(id),
+        "nai" | "gci" | "gli" => !id.is_empty(),
+        "extid" => id.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+        }),
+        _ => false,
+    }
 }
 
 impl DataToIntegrityProtectAndCipherBlock {
@@ -1070,7 +1089,8 @@ fn json_len(value: &serde_json::Value) -> usize {
 ///
 /// A part is named by the attribute that refers to it. One without a reference,
 /// a `Content-Id` or a `Content-Type` has no such form, so the message is
-/// refused rather than sent without it.
+/// refused rather than sent without it. So is one where the pointer would show a
+/// subscriber identifier of an encrypted value.
 ///
 /// A part is written once per reference. The message is refused when its
 /// encrypted values are then beyond [`EncryptedValueBudget`], as the receiving
@@ -1108,12 +1128,24 @@ fn with_binary_parts(
     let mut out = Vec::new();
     for element in payload {
         let mut references = Vec::new();
-        let value = match enc_block_index(&element.value) {
+        let index = enc_block_index(&element.value);
+        let value = match index {
             Some(index) => cipher_block.data_to_encrypt.get(index),
             None => Some(&element.value),
         };
         if let Some(value) = value {
             binary_references(value, &element.ie_path, &mut references);
+        }
+        let shown = |pointer: &str| {
+            let below = pointer.strip_prefix(&element.ie_path).unwrap_or(pointer);
+            below
+                .split('/')
+                .any(|t| is_subscriber_id(&rfc6901_unescape(t)))
+        };
+        if index.is_some() && references.iter().any(|(pointer, _)| shown(pointer)) {
+            return Err(JoseError::UnsupportedBody(
+                "a binary part is named by a subscriber identifier",
+            ));
         }
         out.push(element);
         for (pointer, id) in references {
@@ -1857,7 +1889,7 @@ fn rfc6901_unescape(token: &str) -> String {
 
 /// Recursively flatten a JSON body into one `N32fPayloadElement` per leaf,
 /// keyed by its RFC 6901 JSON Pointer. Objects are descended into; any value at
-/// one of the [`Encrypt::Paths`], or every leaf with [`Encrypt::All`], is moved
+/// one of the [`Encrypt::Paths`], or every one that [`Encrypt::All`] names, is moved
 /// into `cipher_block` and emitted as an `{encBlockIndex}` reference (without
 /// recursing into it); every other value, an empty object included, is emitted
 /// as a cleartext leaf. An array is one leaf. The receiver restores the same
@@ -1869,9 +1901,13 @@ fn flatten_body_leaves(
     cipher_block: &mut DataToIntegrityProtectAndCipherBlock,
     out: &mut Vec<N32fPayloadElement>,
 ) {
-    let named = matches!(encrypt, Encrypt::Paths(paths) if paths.contains(pointer.as_str()));
+    let whole = match (encrypt, value) {
+        (Encrypt::Paths(paths), _) => paths.contains(pointer.as_str()),
+        (Encrypt::All, serde_json::Value::Object(map)) => map.keys().any(|k| is_subscriber_id(k)),
+        (Encrypt::All, _) => true,
+    };
     match value {
-        serde_json::Value::Object(map) if !map.is_empty() && !named => {
+        serde_json::Value::Object(map) if !map.is_empty() && !whole => {
             for (k, v) in map {
                 let child = format!("{pointer}/{}", rfc6901_escape(k));
                 flatten_body_leaves(v, child, encrypt, cipher_block, out);
@@ -1880,7 +1916,7 @@ fn flatten_body_leaves(
         leaf => out.push(N32fPayloadElement {
             ie_path: pointer,
             ie_value_location: IeLocation::Body,
-            value: if named || matches!(encrypt, Encrypt::All) {
+            value: if whole || matches!(encrypt, Encrypt::All) {
                 cipher_block.reference(leaf.clone())
             } else {
                 leaf.clone()
@@ -2219,6 +2255,87 @@ mod tests {
         let msg = protect_response_message(&receiver, "1", 200, &headers, Some(large.as_bytes()));
         let got = unprotect_response_message(&sender, &msg.unwrap(), "1").unwrap();
         assert!(got.body.unwrap() == large.as_bytes());
+    }
+
+    /// The keys of an object in an answer are in the clear, but not those that
+    /// are a SUPI or a GPSI: such an object is one encrypted element.
+    #[test]
+    fn subscriber_identifiers_that_are_keys_are_encrypted() {
+        for (key, wanted) in [
+            ("imsi-00101", true),
+            ("imsi-001010000000001", true),
+            ("nai-user@example.org", true),
+            ("gci-1", true),
+            ("gli-1", true),
+            ("msisdn-15551234567", true),
+            ("extid-a@example.org", true),
+            ("imsi-0010", false),
+            ("imsi-0010100000000012", false),
+            ("imsi-00101000000000x", false),
+            ("msisdn-", false),
+            ("nai-", false),
+            ("extid-a", false),
+            ("extid-a@", false),
+            ("extid-a@b@c", false),
+            ("extgroupid-a@b", false),
+            ("imsi", false),
+            ("supi", false),
+            ("some-key", false),
+            ("001010000000001", false),
+        ] {
+            assert_eq!(is_subscriber_id(key), wanted, "{key}");
+        }
+
+        let (sender, receiver) = two_way();
+        let headers = typed("application/json");
+        for (body, paths) in [
+            // UeIdentifiers of Nudm_SDM, keyed by GPSI.
+            (
+                r#"{"ueIdList":{"msisdn-15551234567":{"supiList":["imsi-001010000000001"]}}}"#,
+                &["/ueIdList"][..],
+            ),
+            // UeACResponseData of Nnsacf_NSAC, keyed by SUPI, with a key of
+            // another form in the same object.
+            (
+                r#"{"acuFailureList":{"imsi-001010000000001":[{"reason":"X"}],"other":[]},"n":1}"#,
+                &["/acuFailureList", "/n"][..],
+            ),
+            (r#"{"imsi-001010000000001":{}}"#, &[""][..]),
+            (
+                r#"{"a":{"b":{"extid-a@example.org":null},"c":2}}"#,
+                &["/a/b", "/a/c"][..],
+            ),
+            (
+                r#"{"a":{"b":1,"some-key":{"c":2}}}"#,
+                &["/a/b", "/a/some-key/c"][..],
+            ),
+        ] {
+            let bytes = Some(body.as_bytes());
+            let msg = protect_response_message(&receiver, "1", 200, &headers, bytes).unwrap();
+            let clear = clear_part(&msg);
+            let got: Vec<&str> = clear.payload.iter().map(|e| e.ie_path.as_str()).collect();
+            assert_eq!(got, paths, "{body}");
+            let all = clear.payload.iter().map(|e| enc_block_index(&e.value));
+            assert!(all.into_iter().all(|index| index.is_some()), "{body}");
+            let got = unprotect_response_message(&sender, &msg, "1").unwrap();
+            assert_eq!(String::from_utf8(got.body.unwrap()).unwrap(), body);
+        }
+
+        // The elements of a binary part have the pointer to it in the clear.
+        let parts = [part("n2", "a/b", b"x")];
+        for (json, sent) in [
+            (
+                r#"{"m":{"imsi-001010000000001":{"contentId":"n2"}}}"#,
+                false,
+            ),
+            (r#"{"m":[{"gci-1":{"contentId":"n2"}}]}"#, false),
+            (r#"{"m":[{"some-key":{"contentId":"n2"}}]}"#, true),
+        ] {
+            let body = multipart::encode(Some(json), &parts, "b");
+            let headers = typed(MULTIPART);
+            let got = protect_response_message(&receiver, "1", 200, &headers, Some(&body));
+            assert_eq!(got.is_ok(), sent, "{json}: {:?}", got.err());
+        }
     }
 
     /// A message with something in the clear that must be encrypted is
