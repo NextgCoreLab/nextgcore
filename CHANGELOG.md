@@ -13,6 +13,30 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Upgrade notes
+- **seppd needs the PLMN IDs of every peer SEPP** (TS 33.501 §5.9.3.2). Under the `production` SBI
+  profile, give each peer `--peer-plmn <fqdn>=<mcc>:<mnc>`, repeated per PLMN ID, before upgrading.
+  seppd does not start while a `--peer-sepp` has none, and refuses the handshake of any other peer
+  that has none. A peer whose `plmnIdList` has a PLMN ID beyond its list is refused. Two peers with
+  one PLMN ID, or a peer with a `--serving-plmn`, fail startup in every profile. Under `dev` a peer
+  without `--peer-plmn` is still accepted, with a warning.
+- **seppd checks the PLMN of every message on N32** (TS 33.501 §5.9.3.2, §13.4.1.2.2). A received
+  request whose access token has a `consumerPlmnId`, or whose `3gpp-Sbi-Originating-Network-Id` has a
+  PLMN ID, that is not one of the sending peer is refused 403. A request of a home NF gets the header
+  when it has none. A SEPP with several `--serving-plmn`, or with none, needs `--originating-plmn` for
+  that; under `production` it refuses a request without the header otherwise.
+- **seppd answers N32 failures with the status codes of TS 29.573**. No common security capability is
+  403 `NEGOTIATION_NOT_ALLOWED` and no common cipher suite 409 `REQUESTED_PARAM_MISMATCH`; both were
+  400. In PRINS mode an unknown context is 403 `CONTEXT_NOT_FOUND`, a policy error 403
+  `POLICY_MISMATCH` and any other failed verification 403 `UNSPECIFIED`; they were 400 with the N32-f
+  error type, which is now only in the `n32f-error` report. A report is accepted only from the peer
+  whose context it is about.
+- **seppd verifies a dialled peer's certificate against the FQDN of its `--peer-sepp`**, not against
+  the host of the apiroot. A peer whose certificate names only the host or IP address that is dialled
+  needs a certificate with its SEPP FQDN as a DNS name (TS 33.310 §6.1.4a). The log has the expected
+  FQDN and the names in the certificate.
+- **seppd takes the sender of an N32-f message in TLS mode from the client certificate** (TS 29.573
+  §5.3.3.2.1). Under `production` a peer must present a client certificate with its SEPP FQDN on
+  N32-f too, as it already must on N32-c.
 - **amfd gives up a gNB that stopped answering** (#2673). With the default SCTP backend
   (`userspace`) amfd now sends HEARTBEATs and closes the association of a gNB that leaves 5 in a row
   unanswered; its UEs become CM-IDLE. The new `amf.ngap.sctp` changes the times. A gNB must answer a
