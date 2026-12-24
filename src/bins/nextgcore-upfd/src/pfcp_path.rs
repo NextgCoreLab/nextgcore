@@ -775,6 +775,21 @@ pub struct PendingReport {
 /// `upf_pfcp_unauthorized_messages_total`.
 pub static PFCP_UNAUTHORIZED: AtomicU64 = AtomicU64::new(0);
 
+/// Session Report Requests the CP function answered with a cause other than success
+/// (#2763). Rendered as `upf_pfcp_session_reports_refused_total`.
+pub static SESSION_REPORTS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Sessions deleted because the CP function does not know them (#2763, cause 65).
+/// Rendered as `upf_pfcp_unknown_sessions_deleted_total`.
+pub static UNKNOWN_SESSIONS_DELETED: AtomicU64 = AtomicU64::new(0);
+
+/// How long after its establishment a session may be unknown to the CP function, which
+/// learns the UP F-SEID from an answer it may still be asking for: the time a request is
+/// retransmitted (T1 for the first transmission and each of the N1 others).
+const ESTABLISHMENT_SETTLED: std::time::Duration = std::time::Duration::from_secs(
+    PFCP_T1_DURATION.as_secs() * (PFCP_N1_MAX_RETRANSMIT as u64 + 1),
+);
+
 /// Rate limit for the refusal log lines (#968 review): the counter above counts every
 /// refused datagram; the log speaks once per interval so a flood is not a log flood.
 static REFUSAL_LOG: RefusalLog = RefusalLog::new();
@@ -1375,6 +1390,8 @@ pub struct PfcpSessionInfo {
     /// writes, so it is the one where "the UPF's own state" means something. The
     /// parallel-store defect is filed as its own issue rather than fixed here.
     pub tsn_bridge: Option<crate::context::TsnBridge>,
+    /// When the session was established (#2763: `ESTABLISHMENT_SETTLED`).
+    pub established_at: std::time::Instant,
 }
 
 /// The UE IPv4 address an Update PDR's PDI moves the session to (#1682): the one it
@@ -2288,12 +2305,12 @@ impl PfcpServer {
                 // Response to a UPF-initiated Session Report Request: clear the
                 // matching pending request so T1/N1 retransmission stops
                 // (TS 29.244 §7.2.2.3).
-                let removed = self
+                let pending = self
                     .pending_reports
                     .lock()
                     .await
-                    .remove(&header.sequence_number)
-                    .is_some();
+                    .remove(&header.sequence_number);
+                let removed = pending.is_some();
                 let ies = ParsedIe::parse_all(payload);
                 let cause = ParsedIe::find_ie(&ies, pfcp_ie::CAUSE)
                     .and_then(|ie| ie.value.first().copied())
@@ -2305,9 +2322,12 @@ impl PfcpServer {
                     );
                 } else {
                     log::warn!(
-                        "Session Report rejected: cause={cause} (seq={})",
+                        "Session Report rejected: cause={cause} (seq={}, tracked={removed})",
                         header.sequence_number
                     );
+                    if let Some(pending) = pending {
+                        self.on_report_refused(pending, cause).await;
+                    }
                 }
             }
             _ => {
@@ -2316,6 +2336,67 @@ impl PfcpServer {
         }
 
         Ok(())
+    }
+
+    /// #2763: the CP function refused a Session Report, so nothing in it was delivered
+    /// (TS 29.244 §6.3.5.2: only the cause "success" delivers it). Its usage goes back to
+    /// the URRs, as after N1. With "Session context not found" the CP function does not
+    /// have the session, and would never delete it: it is deleted here, unless it is so
+    /// new that the CP function may not have its establishment answer yet.
+    async fn on_report_refused(&self, report: PendingReport, cause: u8) {
+        SESSION_REPORTS_REFUSED.fetch_add(1, Ordering::Relaxed);
+        let upf_seid = report.upf_seid;
+        if !report.usage.is_empty() {
+            // Under the session table, so a deletion's final report has it (#842).
+            let _sessions = self.sessions.read().await;
+            let dp = self.data_plane.read().unwrap().clone();
+            if let Some(dp) = dp {
+                dp.restore_urr_usage(&report.usage);
+            }
+        }
+        if cause != PfcpCause::SessionContextNotFound as u8 {
+            return;
+        }
+        let deleted = {
+            let mut sessions = self.sessions.write().await;
+            match sessions.get(&upf_seid) {
+                None => return,
+                Some(s) if s.established_at.elapsed() < ESTABLISHMENT_SETTLED => {
+                    log::info!(
+                        "Session {upf_seid:#x} is not known to the CP function yet: kept, it \
+                         was established less than {ESTABLISHMENT_SETTLED:?} ago"
+                    );
+                    return;
+                }
+                Some(_) => {}
+            }
+            let deleted = sessions.remove(&upf_seid);
+            self.publish_session_count(&sessions);
+            deleted
+        };
+        let Some(info) = deleted else { return };
+        self.release_teids(info.rules.held_teids.iter().copied());
+        UNKNOWN_SESSIONS_DELETED.fetch_add(1, Ordering::Relaxed);
+        let unreported: u64 = self
+            .data_plane
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|dp| dp.sessions.find_by_seid(upf_seid))
+            .map_or(0, |s| {
+                let urrs = s.urrs.read().unwrap();
+                urrs.values().map(|u| u.usage().total_bytes()).sum()
+            });
+        log::warn!(
+            "Session {upf_seid:#x} (CP SEID {:#x}) deleted: the CP function does not have it \
+             (cause 65); {unreported}B counted by its URRs were not reported",
+            info.smf_seid
+        );
+        let event = PfcpSessionEvent::SessionDeleted {
+            upf_seid,
+            ue_ipv4: info.ue_ipv4,
+        };
+        let _ = self.send_session_event(event).await;
     }
 
     /// Compare a peer-reported Recovery Time Stamp against the stored
@@ -3364,6 +3445,7 @@ impl PfcpServer {
             // `None` would then both mean "not configured", and the transition
             // #284's criterion 4 asks about would no longer be observable.
             tsn_bridge: None,
+            established_at: std::time::Instant::now(),
         };
 
         // #2424: the session this one replaces (its CP F-SEID), or a UE address a
@@ -15829,6 +15911,7 @@ mod tests {
                 gnb_addr: Some(Ipv4Addr::new(127, 0, 0, 1)),
                 rules: SessionRuleIds::default(),
                 tsn_bridge: None,
+                established_at: std::time::Instant::now(),
             })
             .await;
         (server, smf, upf_seid, smf_seid)
@@ -15944,6 +16027,82 @@ mod tests {
             urr.usage().ul_bytes,
             1234,
             "the abandoned report's usage is back on the URR for the next report"
+        );
+    }
+
+    /// #2763: a refused report gives its usage back, so the next one carries it. After
+    /// cause 65 a session the CP function does not have is deleted, but not one that was
+    /// established a moment ago: its answer may not have arrived there yet.
+    #[tokio::test]
+    async fn a_refused_urr_report_is_not_delivered_2763() {
+        let (server, smf, upf_seid, smf_seid) = server_with_session().await;
+        let dp = Arc::new(crate::data_plane::DataPlane::new(Arc::new(
+            std::sync::atomic::AtomicBool::new(false),
+        )));
+        dp.add_session_from_pfcp(
+            upf_seid,
+            smf_seid,
+            std::net::Ipv4Addr::new(10, 45, 27, 63),
+            0x2763,
+            0x2764,
+            "127.0.0.1:2152".parse().unwrap(),
+            Some(5),
+            Some(9),
+        );
+        let urr = Arc::new(crate::data_plane::DataPlaneUrr::new(1));
+        urr.set_reporting(Some(1), None, None, None, None);
+        let session = dp.sessions.find_by_seid(upf_seid).unwrap();
+        session.urrs.write().unwrap().insert(1, Arc::clone(&urr));
+        server.set_data_plane(Arc::clone(&dp));
+
+        // Report what is due, have it answered with `cause`, and return its volume.
+        let report_answered = |cause: PfcpCause| {
+            let (server, smf) = (&server, &smf);
+            async move {
+                let sent = server.send_due_urr_reports(upf_seid, smf_seid).await;
+                assert_eq!(sent, Ok(1));
+                let _ = recv_report(smf).await;
+                let seq = server.test_only_pending_seq().await;
+                let bytes = server.pending_reports.lock().await[&seq].usage[0].total_bytes;
+                let mut b = crate::n4_build::PfcpMessageBuilder::new();
+                b.add_u8(pfcp_ie::CAUSE, cause as u8);
+                let kind = pfcp_type::SESSION_REPORT_RESPONSE;
+                let answer = encode_pfcp(kind, Some(0), seq, &b.build());
+                let from = smf.local_addr().unwrap();
+                server.handle_message(&answer, from).await.unwrap();
+                assert_eq!(server.pending_report_count().await, 0);
+                bytes
+            }
+        };
+
+        urr.record(1000, true);
+        let first = report_answered(PfcpCause::PfcpEntityInCongestion).await;
+        assert_eq!((first, urr.usage().ul_bytes), (1000, 1000), "refused: kept");
+        urr.record(10, true);
+        let second = report_answered(PfcpCause::RequestAccepted).await;
+        assert_eq!((second, urr.usage().ul_bytes), (1010, 0), "both, once");
+
+        urr.record(20, true);
+        report_answered(PfcpCause::SessionContextNotFound).await;
+        assert_eq!(server.sessions.read().await.len(), 1, "just established");
+        assert_eq!(urr.usage().ul_bytes, 20);
+
+        let settled = std::time::Instant::now() - ESTABLISHMENT_SETTLED;
+        let mut sessions = server.sessions.write().await;
+        sessions.get_mut(&upf_seid).unwrap().established_at = settled;
+        drop(sessions);
+        urr.record(30, true);
+        let deleted = UNKNOWN_SESSIONS_DELETED.load(Ordering::Relaxed);
+        let last = report_answered(PfcpCause::SessionContextNotFound).await;
+        assert_eq!(last, 50);
+        assert_eq!(
+            server.sessions.read().await.len(),
+            0,
+            "unknown to the CP function"
+        );
+        assert_eq!(
+            UNKNOWN_SESSIONS_DELETED.load(Ordering::Relaxed),
+            deleted + 1
         );
     }
 

@@ -386,6 +386,8 @@ fn render_metrics() -> String {
         None => pfcp_path::ApplyWaitStats::default().render_prometheus(),
     };
     let unauthorized = pfcp_path::PFCP_UNAUTHORIZED.load(Ordering::Relaxed);
+    let refused = pfcp_path::SESSION_REPORTS_REFUSED.load(Ordering::Relaxed);
+    let unknown = pfcp_path::UNKNOWN_SESSIONS_DELETED.load(Ordering::Relaxed);
     // #1368: the families every NF serves first (NRF client, process; the UPF serves
     // no SBI, so its SBI families stay empty), then the UPF's own.
     let mut body = nextgcore_metrics::nf::render_common(&nextgcore_metrics::nf::NfIdentity {
@@ -403,6 +405,12 @@ fn render_metrics() -> String {
          # HELP upf_pfcp_unauthorized_messages_total PFCP messages refused for not coming from the associated CP function\n\
          # TYPE upf_pfcp_unauthorized_messages_total counter\n\
          upf_pfcp_unauthorized_messages_total {unauthorized}\n\
+         # HELP upf_pfcp_session_reports_refused_total Session Reports the CP function answered with a cause other than success\n\
+         # TYPE upf_pfcp_session_reports_refused_total counter\n\
+         upf_pfcp_session_reports_refused_total {refused}\n\
+         # HELP upf_pfcp_unknown_sessions_deleted_total Sessions deleted because the CP function does not know them (cause 65)\n\
+         # TYPE upf_pfcp_unknown_sessions_deleted_total counter\n\
+         upf_pfcp_unknown_sessions_deleted_total {unknown}\n\
          # HELP upf_up 1 when the UPF runtime is serving\n\
          # TYPE upf_up gauge\n\
          upf_up 1\n"
