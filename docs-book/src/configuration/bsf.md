@@ -123,6 +123,9 @@ of the default size take about 570 MB. A process that runs out of memory loses e
 limits below what its container may use. `k8s/manifests` gives the pod 128 MiB and sets each limit to
 10,000. The Helm chart sets no memory limit.
 
+Every lookup by UE address, SUPI, GPSI or MBS session ID uses an index, so its cost does not grow with
+the number of bindings.
+
 ## Lifetime of a binding
 
 A PDU-session binding stays until its PCF removes it (#3009). Age alone does not end it: a PDU session

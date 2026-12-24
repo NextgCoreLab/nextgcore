@@ -33,6 +33,7 @@ pub mod nnrf_handler;
 pub mod sbi_path;
 pub mod sbi_response;
 pub mod stale;
+mod table;
 pub mod timer;
 
 pub use bsf_sm::{BsfSmContext, BsfState};
@@ -1943,15 +1944,15 @@ async fn handle_pcf_binding_update(binding_id: &str, request: &SbiRequest) -> Sb
             Patch::Keep => {}
         }
 
-        // UE addresses are routed through the context so the lookup hashes stay
-        // consistent on both set and clear (bsfd-10). ipv4 null also clears
-        // ipDomain inside the helper (TS 29.521 §4.2.5.2).
+        // The lookups follow in `sess_update` below, once the whole patch is good: a
+        // refused one changes nothing. ipv4 null also clears ipDomain (TS 29.521
+        // §4.2.5.2).
         match patch_str(&update_data, "ipv4Addr") {
             Patch::Clear => {
-                context.set_ue_ipv4(&mut sess, None);
+                sess.set_ue_ipv4(None);
             }
             Patch::Set(s) => {
-                if !context.set_ue_ipv4(&mut sess, Some(s)) {
+                if !sess.set_ue_ipv4(Some(s)) {
                     return nextgcore_sbi::server::send_error(
                         400,
                         "Bad Request",
@@ -1964,10 +1965,10 @@ async fn handle_pcf_binding_update(binding_id: &str, request: &SbiRequest) -> Sb
         }
         match patch_str(&update_data, "ipv6Prefix") {
             Patch::Clear => {
-                context.set_ue_ipv6(&mut sess, None);
+                sess.set_ue_ipv6(None);
             }
             Patch::Set(s) => {
-                if !context.set_ue_ipv6(&mut sess, Some(s)) {
+                if !sess.set_ue_ipv6(Some(s)) {
                     return nextgcore_sbi::server::send_error(
                         400,
                         "Bad Request",
@@ -1980,10 +1981,10 @@ async fn handle_pcf_binding_update(binding_id: &str, request: &SbiRequest) -> Sb
         }
         match patch_str(&update_data, "macAddr48") {
             Patch::Clear => {
-                context.set_ue_mac(&mut sess, None);
+                sess.set_ue_mac(None);
             }
             Patch::Set(s) => {
-                if !context.set_ue_mac(&mut sess, Some(s)) {
+                if !sess.set_ue_mac(Some(s)) {
                     return nextgcore_sbi::server::send_error(
                         400,
                         "Bad Request",
@@ -5804,6 +5805,34 @@ mod tests {
         ] {
             assert_eq!(ask(name, value).await.status, 204, "{name}={value}");
         }
+    }
+
+    /// #3011: a PATCH that is refused for one member changes no lookup either.
+    #[tokio::test]
+    async fn a_refused_patch_changes_no_lookup_3011() {
+        let (server, client) = start_bsf().await;
+        let path = "/nbsf-management/v1/pcfBindings";
+        let made = client
+            .post_json(path, &binding_body("10.30.11.41", json!({})))
+            .await
+            .expect("POST");
+        let id = created_id(&made);
+        let mut req = SbiRequest::patch(format!("{path}/{id}"));
+        req.http
+            .set_content(json!({"ipv4Addr": "10.30.11.42", "macAddr48": "x"}).to_string());
+        assert_eq!(client.send_request(req).await.expect("PATCH").status, 400);
+        let at = |ip: &str| {
+            let ctx = bsf_self();
+            let ctx = ctx.read().unwrap();
+            ctx.sess_find_by_ipv4addr(ip).map(|s| s.binding_id)
+        };
+        assert_eq!(at("10.30.11.41"), Some(id.clone()));
+        assert_eq!(at("10.30.11.42"), None);
+        client
+            .delete(&format!("{path}/{id}"))
+            .await
+            .expect("DELETE");
+        server.stop().await.ok();
     }
 
     /// #3009: a binding registered without an `expiry` has none, and a PATCH with

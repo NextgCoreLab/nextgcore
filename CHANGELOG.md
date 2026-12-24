@@ -541,6 +541,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - **bsfd refuses a discovery with a malformed UE address** (#3161): 400
   `MANDATORY_QUERY_PARAM_INCORRECT` for `ipv4Addr`, `ipv6Prefix` and `macAddr48`. The first two were
   answered 204, and a malformed `macAddr48` could return the binding of another UE.
+- **A bsfd lookup no longer reads every binding** (#3011). Discovery of PDU session, UE and MBS session
+  bindings and the check for an existing one use an index.
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
   server's limit (1 MiB by default, 64 KiB in senfd), every NF answers 413 with the ProblemDetails
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,
