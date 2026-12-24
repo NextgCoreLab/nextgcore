@@ -8,6 +8,9 @@ one for the UE's EEC, so each gets NRF tokens as an nfType AF consumer.
                               from its cca_trusted_keys_dir)
     cca.py --self-test        (with `cryptography`) a key and its JWK agree
 
+cca(DIR, ID) signs a Client Credentials Assertion (TS 33.501 §13.3.8.2) with
+DIR/<ID>.key, for callers.py.
+
 The same key format as demo d445a-fl-t8's cca.py (nextgsim-sbi-client CcaKey).
 keygen needs the `cryptography` package (the operator's machine, never the
 cluster). Private keys are written only to DIR, which scenario.sh keeps outside
@@ -18,6 +21,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 
 
 def b64(b):
@@ -40,8 +44,23 @@ def keygen(d, ids):
         print(f'{i}: key and JWK written')
 
 
-def self_test():
+def cca(d, i):
+    from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    with open(os.path.join(d, f'{i}.key')) as f:
+        k = ec.derive_private_key(int(f.read(), 16), ec.SECP256R1())
+    now = int(time.time())
+    claims = {'sub': i, 'iss': i, 'aud': 'NRF', 'iat': now, 'exp': now + 300}
+    text = '.'.join(b64(json.dumps(p, separators=(',', ':')).encode()) for p in ({'alg': 'ES256', 'typ': 'JWT'}, claims))
+    r, s = decode_dss_signature(k.sign(text.encode(), ec.ECDSA(hashes.SHA256())))
+    return f'{text}.{b64(r.to_bytes(32, "big") + s.to_bytes(32, "big"))}'
+
+
+def self_test():
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
     with tempfile.TemporaryDirectory() as d:
         keygen(d, ['6b1d7e3c-0000-4000-8000-0000000471a1'])
         p = os.path.join(d, '6b1d7e3c-0000-4000-8000-0000000471a1')
@@ -51,6 +70,11 @@ def self_test():
         pub = k.public_key().public_numbers()
         assert jwk['x'] == b64(pub.x.to_bytes(32, 'big')) and jwk['y'] == b64(pub.y.to_bytes(32, 'big'))
         assert jwk['kid'] == '6b1d7e3c-0000-4000-8000-0000000471a1' and 'd' not in jwk
+        head, claims, sig = cca(d, jwk['kid']).split('.')
+        raw = [base64.urlsafe_b64decode(x + '=' * (-len(x) % 4)) for x in (claims, sig)]
+        assert json.loads(raw[0])['sub'] == jwk['kid'] and len(raw[1]) == 64
+        k.public_key().verify(encode_dss_signature(int.from_bytes(raw[1][:32], 'big'), int.from_bytes(raw[1][32:], 'big')),
+                              f'{head}.{claims}'.encode(), ec.ECDSA(hashes.SHA256()))
     print('ok')
 
 
