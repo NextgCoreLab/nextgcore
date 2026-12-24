@@ -185,6 +185,8 @@ pub struct N32fSecurityInfo {
     pub role: crate::n32c_handler::N32fRole,
     /// Key identifier for JOSE headers (the canonical N32-f context ID)
     pub kid: String,
+    /// The SEQ counters and replay windows that belong to `key_material`.
+    pub seq: Arc<crate::prins::SeqState>,
     /// Selected JWE cipher suite (e.g. "A256GCM")
     pub jwe_cipher_suite: String,
     /// Selected JWS cipher suite (e.g. "ES256")
@@ -606,9 +608,7 @@ impl SeppContext {
         node.target_plmn_id = agreed.target_plmn_id.clone();
         node.supported_features = agreed.supported_features;
         if agreed.negotiated_security_scheme != SecurityCapability::Prins {
-            if let Some(old) = node.n32f_security.take() {
-                crate::prins::forget_context(&old.kid);
-            }
+            node.n32f_security = None;
         }
         node.handshake_state = match agreed.negotiated_security_scheme {
             SecurityCapability::Tls => {
@@ -622,25 +622,23 @@ impl SeppContext {
     }
 
     /// Store the PRINS context of `agreed`, which a parameter exchange made. The
-    /// context that it replaces is deleted with its SEQ counters and replay
-    /// windows (#2087), and only then: they belong to its keys.
+    /// one that it replaces goes only then, with its SEQ counters and replay
+    /// windows: they belong to its keys.
     pub fn node_store_context(&self, agreed: &SeppNode, by_peer: bool) -> Result<(), StoreRefusal> {
         let mut peer_list = self.peer_list.write().map_err(|_| StoreRefusal::NoNode)?;
         let node = peer_list.get_mut(&agreed.id).ok_or(StoreRefusal::NoNode)?;
         if by_peer && node.own_exchange {
             return Err(StoreRefusal::OwnExchange);
         }
-        if let Some(old) = std::mem::replace(&mut node.n32f_security, agreed.n32f_security.clone())
-        {
-            crate::prins::forget_context(&old.kid);
-        }
+        node.n32f_security = agreed.n32f_security.clone();
         node.handshake_state = HandshakeState::Established;
         node.handshakes += 1;
         Ok(())
     }
 
     /// Delete the PRINS context `context_id` of a node, with its keys, SEQ
-    /// counters and replay windows. `false` if the node has another one or none.
+    /// counters and replay windows; nothing more is sent with it, also not the
+    /// answer to a request under way. `false` if the node has another one or none.
     pub fn node_delete_context(&self, id: u64, context_id: &str) -> bool {
         let Ok(mut peer_list) = self.peer_list.write() else {
             return false;
@@ -654,7 +652,7 @@ impl SeppContext {
         else {
             return false;
         };
-        crate::prins::forget_context(&old.kid);
+        old.seq.close();
         node.handshake_state = HandshakeState::Initial;
         true
     }

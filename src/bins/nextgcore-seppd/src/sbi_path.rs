@@ -296,7 +296,8 @@ pub fn forward_n32f_request(
 
 /// Build a PRINS protection context for a peer node from the N32-f
 /// security material established during the N32-c handshake.
-/// Copies the data out of the context locks (no guard is held afterwards).
+/// No guard is held afterwards; the SEQ counters and replay windows are shared,
+/// not copied.
 pub fn build_prins_context(node_id: u64) -> Option<crate::prins::PrinsContext> {
     let ctx = sepp_self();
     let (security, local_fqdn, local_plmns, peer_plmns) = {
@@ -321,6 +322,7 @@ pub fn build_prins_context(node_id: u64) -> Option<crate::prins::PrinsContext> {
         security.kid,
         local_fqdn,
     );
+    prins_ctx.seq = security.seq;
     prins_ctx.jwe_enc = jwe_enc;
     // sepp-09: stamp our serving PLMN-IDs on messages we originate, and verify
     // received messages against the peer's PLMN-IDs bound to this N32-f context.

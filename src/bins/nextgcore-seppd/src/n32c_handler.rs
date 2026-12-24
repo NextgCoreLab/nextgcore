@@ -796,6 +796,7 @@ pub fn handle_exchange_params_request(
         negotiate_protection_policy(req.protection_policy_info.as_ref());
 
     node.n32f_security = Some(crate::context::N32fSecurityInfo {
+        seq: Default::default(),
         local_context_id: local_context_id.clone(),
         peer_context_id: req.n32f_context_id.clone(),
         key_material,
@@ -888,6 +889,7 @@ pub fn handle_exchange_params_response(
     };
 
     node.n32f_security = Some(crate::context::N32fSecurityInfo {
+        seq: Default::default(),
         local_context_id: sent_req.n32f_context_id.clone(),
         peer_context_id: rsp.n32f_context_id.clone(),
         key_material,
@@ -1449,12 +1451,11 @@ mod tests {
         );
     }
 
-    /// #2096 (R30 on #2092): a second exchange-params that replaces an N32-f
-    /// context drops the replaced context's PRINS SEQ counters and replay
-    /// windows when it is stored, as responder and as initiator. One that is not
-    /// stored leaves them: the context stays in use, and its counter goes on.
+    /// The SEQ counters go with their context, as responder and as initiator: they go
+    /// on while it is in use and with whoever still has it once another one is stored.
+    /// The new one starts at 0.
     #[test]
-    fn a_replaced_n32f_context_leaves_no_prins_state_2096() {
+    fn a_replaced_n32f_context_keeps_its_seq_counters() {
         let _g = crate::context::lock_global_test_state();
         {
             let ctx = sepp_self();
@@ -1501,14 +1502,15 @@ mod tests {
                 node.n32f_security.unwrap().kid
             };
 
-            // The first context, and SEQ state for it, as after its first message.
-            context
-                .node_store_context(&exchange("first"), by_peer)
-                .unwrap();
+            // The first context, after its first message.
+            let first = exchange("first");
+            context.node_store_context(&first, by_peer).unwrap();
             let old = kept();
-            crate::prins::seed_context_state(&old);
-            let held = crate::prins::context_state_len(&old);
-            assert!(held > 0);
+            let used = crate::sbi_path::build_prins_context(first.id).unwrap();
+            let sent = |ctx: &crate::prins::PrinsContext| {
+                ctx.next_send_seq(N32fDirection::Request).unwrap()
+            };
+            assert_eq!(sent(&used), 0);
 
             let second = exchange("second");
             if by_peer {
@@ -1520,11 +1522,15 @@ mod tests {
                 context.node_end_exchange(second.id);
             }
             assert_eq!(kept(), old, "not stored yet");
-            assert_eq!(crate::prins::context_state_len(&old), held);
+            let again = crate::sbi_path::build_prins_context(first.id).unwrap();
+            assert_eq!(sent(&again), 1);
 
             context.node_store_context(&second, by_peer).unwrap();
             assert_ne!(kept(), old);
-            assert_eq!(crate::prins::context_state_len(&old), 0, "{by_peer}");
+            // Whoever still has the old one goes on with its counter.
+            assert_eq!(sent(&used), 2);
+            let new = crate::sbi_path::build_prins_context(first.id).unwrap();
+            assert_eq!(sent(&new), 0);
             context.node_remove(second.id);
         }
     }

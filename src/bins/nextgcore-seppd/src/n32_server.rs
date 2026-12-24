@@ -3098,6 +3098,7 @@ mod tests {
             node.negotiated_security_scheme = SecurityCapability::Prins;
             node.handshake_state = crate::handshake_sm::HandshakeState::WillEstablish;
             node.n32f_security = Some(crate::context::N32fSecurityInfo {
+                seq: Default::default(),
                 local_context_id: "unestab-local-ctx".to_string(),
                 peer_context_id: "unestab-peer-ctx".to_string(),
                 key_material: crate::n32c_handler::derive_n32f_key_material(
@@ -3214,6 +3215,7 @@ mod tests {
         node.negotiated_security_scheme = SecurityCapability::Tls;
         node.handshake_state = crate::handshake_sm::HandshakeState::Established;
         node.n32f_security = Some(crate::context::N32fSecurityInfo {
+            seq: Default::default(),
             local_context_id: context_id.to_string(),
             peer_context_id: format!("peer-{context_id}"),
             key_material: crate::n32c_handler::derive_n32f_key_material(&[7u8; 64], context_id),
@@ -3613,9 +3615,10 @@ mod tests {
         };
         let before = held();
         assert!(before.0);
-        // #2087: the context has SEQ state, as after its first message.
-        crate::prins::seed_context_state("ctx-2076");
-        assert!(crate::prins::context_state_len("ctx-2076") > 0);
+        // A request of the context is under way.
+        let used = crate::sbi_path::build_prins_context(node_id).unwrap();
+        let next = || used.next_send_seq(crate::n32c_handler::N32fDirection::Response);
+        assert_eq!(next().unwrap(), 0);
 
         let capability = serde_json::json!({
             "sender": a, "supportedSecCapabilityList": ["PRINS"],
@@ -3652,7 +3655,7 @@ mod tests {
             "another peer's context is answered as an unknown one"
         );
         assert_eq!(held(), before, "nothing of A's changed");
-        assert!(crate::prins::context_state_len("ctx-2076") > 0);
+        assert_eq!(next().unwrap(), 1);
 
         // No verified certificate at all: refused under production (as unknown).
         if nextgcore_sbi::security::SbiProfile::resolve().is_production() {
@@ -3670,11 +3673,7 @@ mod tests {
         );
         assert_eq!(rsp.status, 200, "{:?}", rsp.http.content);
         assert!(!held().0, "A's own terminate deletes its context");
-        assert_eq!(
-            crate::prins::context_state_len("ctx-2076"),
-            0,
-            "#2087: and its SEQ counters and replay windows"
-        );
+        assert!(next().is_err(), "nothing more is sent with it");
         assert!(refuse_unbound_peer(
             &from_sepp(HttpRequest::default(), &[a]),
             "SEPP-A-2076.example.com.",

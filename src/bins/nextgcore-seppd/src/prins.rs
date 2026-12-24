@@ -101,98 +101,62 @@ pub fn generate_local_identity() -> VerifyingKey {
 }
 
 // ============================================================================
-// N32-f SEQ counters + anti-replay windows (TS 33.501 §13.2.4.4.1, sepp-02)
+// N32-f SEQ counters + anti-replay windows (TS 33.501 §13.2.4.4.1)
 //
 // Nonce = IV salt(8) || SEQ(32-bit). SEQ starts at 0 and increments per
 // encryption, with a separate counter per IV salt (i.e. per (N32-f context,
 // originator role, direction)). The receiver reads SEQ back from the JWE nonce
-// and runs a sliding-window anti-replay check. These stores are keyed by the
-// canonical N32-f context id (`kid`) so they persist across the per-message
-// PrinsContext rebuilds (`build_prins_context`).
+// and runs a sliding-window anti-replay check.
 // ============================================================================
 
-/// Store key for a (context, originator role, direction) sequence space.
-fn seq_key(kid: &str, originator: N32fRole, dir: N32fDirection) -> String {
-    format!("{kid}|{originator:?}|{dir:?}")
+/// The SEQ counters and replay windows of one N32-f context, by direction. They
+/// belong to its keys: every user of the context shares this one, for as long as
+/// it has the keys, so that no SEQ is used twice with a key.
+#[derive(Default)]
+pub struct SeqState {
+    /// The next SEQ to send, which is also how many were used.
+    next: [AtomicU32; 2],
+    received: [Mutex<ReplayWindow>; 2],
 }
 
-fn send_seq_counters() -> &'static RwLock<HashMap<String, Arc<AtomicU32>>> {
-    static S: OnceLock<RwLock<HashMap<String, Arc<AtomicU32>>>> = OnceLock::new();
-    S.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-/// Next SEQ for the (kid, originator, direction) sequence space (starts at 0).
-/// Errors when the 32-bit space is exhausted (force rekey / new context).
-fn next_send_seq(kid: &str, originator: N32fRole, dir: N32fDirection) -> Result<u32, JoseError> {
-    let key = seq_key(kid, originator, dir);
-    let counter = {
-        let mut map = send_seq_counters()
-            .write()
-            .map_err(|_| JoseError::Crypto("N32-f SEQ store poisoned".into()))?;
-        map.entry(key)
-            .or_insert_with(|| Arc::new(AtomicU32::new(0)))
-            .clone()
-    };
-    let seq = counter.fetch_add(1, Ordering::SeqCst);
-    if seq == u32::MAX {
-        return Err(JoseError::Crypto(
-            "N32-f SEQ space exhausted; rekey required".into(),
-        ));
-    }
-    Ok(seq)
-}
-
-/// #2087: drop the SEQ counters and anti-replay windows of N32-f context
-/// `kid`. Each handshake mints a new `kid`, so without this an N32-f context
-/// that was terminated or replaced kept its entries for the life of the process.
-/// Called where a context's keys go (n32f-terminate) and where a new context
-/// replaces one (exchange-params).
-pub fn forget_context(kid: &str) {
-    let prefix = format!("{kid}|");
-    if let Ok(mut map) = send_seq_counters().write() {
-        map.retain(|k, _| !k.starts_with(&prefix));
-    }
-    if let Ok(mut map) = recv_replay_windows().write() {
-        map.retain(|k, _| !k.starts_with(&prefix));
+impl std::fmt::Debug for SeqState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeqState")
+            .field("next", &self.next)
+            .finish()
     }
 }
 
-/// #2087: give `kid` a SEQ counter, as its first encryption does (tests).
-#[cfg(test)]
-pub(crate) fn seed_context_state(kid: &str) {
-    next_send_seq(kid, N32fRole::Initiator, N32fDirection::Request).unwrap();
-}
+impl SeqState {
+    /// The SEQ of the next message that this SEPP sends in `direction`. At the
+    /// limit there is none: the counter stays there and does not start again.
+    fn next(&self, direction: N32fDirection) -> Result<u32, JoseError> {
+        self.next[direction as usize]
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |seq| seq.checked_add(1))
+            .map_err(|_| JoseError::Crypto("the N32-f context sends no more messages".into()))
+    }
 
-/// #2087: how many SEQ counters and replay windows `kid` holds (tests).
-#[cfg(test)]
-pub(crate) fn context_state_len(kid: &str) -> usize {
-    let prefix = format!("{kid}|");
-    let count = |keys: Vec<String>| keys.iter().filter(|k| k.starts_with(&prefix)).count();
-    count(
-        send_seq_counters()
-            .read()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect(),
-    ) + count(
-        recv_replay_windows()
-            .read()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect(),
-    )
-}
+    /// Nothing more is sent with this context, by no user of it.
+    pub fn close(&self) {
+        for next in &self.next {
+            next.store(u32::MAX, Ordering::SeqCst);
+        }
+    }
 
-fn recv_replay_windows() -> &'static RwLock<HashMap<String, Arc<Mutex<ReplayWindow>>>> {
-    static S: OnceLock<RwLock<HashMap<String, Arc<Mutex<ReplayWindow>>>>> = OnceLock::new();
-    S.get_or_init(|| RwLock::new(HashMap::new()))
+    /// A state in which `next` is the next SEQ in both directions (tests).
+    #[cfg(test)]
+    pub(crate) fn starting_at(next: u32) -> Self {
+        Self {
+            next: [AtomicU32::new(next), AtomicU32::new(next)],
+            received: Default::default(),
+        }
+    }
 }
 
 /// 64-entry sliding anti-replay window (IPsec/RFC 6479 style). `high` is the
 /// largest accepted SEQ; bit `high - seq` of `bitmap` marks an accepted SEQ
 /// within the window.
+#[derive(Default)]
 struct ReplayWindow {
     high: Option<u32>,
     bitmap: u64,
@@ -200,13 +164,6 @@ struct ReplayWindow {
 
 impl ReplayWindow {
     const WIDTH: u32 = 64;
-
-    fn new() -> Self {
-        Self {
-            high: None,
-            bitmap: 0,
-        }
-    }
 
     /// Accept `seq` if it is new and within the window, committing it; reject a
     /// duplicate or a SEQ older than the window.
@@ -302,6 +259,8 @@ pub struct PrinsContext {
     pub role: N32fRole,
     /// Key identifier (kid) for the session key
     pub kid: String,
+    /// The SEQ counters and replay windows that belong to `key_material`.
+    pub seq: Arc<SeqState>,
     /// This SEPP's FQDN (JWS identity of locally created modification entries)
     pub local_fqdn: String,
     /// This SEPP's asymmetric (ES256) signing key, used to sign the first
@@ -362,6 +321,7 @@ impl PrinsContext {
             key_material,
             role,
             kid: kid.into(),
+            seq: Arc::default(),
             local_fqdn: local_fqdn.into(),
             local_signing_key: None,
             peer_verifying_keys: HashMap::new(),
@@ -390,9 +350,9 @@ impl PrinsContext {
     /// Allocate the next SEQ for a message this SEPP ORIGINATES in `direction`
     /// (sepp-02). SEQ starts at 0 and increments per encryption, with a
     /// separate counter per (N32-f context, originator role, direction) — i.e.
-    /// per IV salt. Errors when the 32-bit SEQ space is exhausted (rekey).
+    /// per IV salt. An error when all of them are used ([`SeqState`]).
     pub fn next_send_seq(&self, direction: N32fDirection) -> Result<u32, JoseError> {
-        next_send_seq(&self.kid, self.role, direction)
+        self.seq.next(direction)
     }
 
     /// Anti-replay check + commit for a received message the PEER originated in
@@ -400,16 +360,7 @@ impl PrinsContext {
     /// sliding window. Must be called only AFTER the JWE AEAD authenticates the
     /// message, so a tampered message never advances the window.
     pub fn check_recv_seq(&self, direction: N32fDirection, seq: u32) -> Result<(), String> {
-        let key = seq_key(&self.kid, self.role.opposite(), direction);
-        let win = {
-            let mut map = recv_replay_windows()
-                .write()
-                .map_err(|_| "N32-f replay-window store poisoned".to_string())?;
-            map.entry(key)
-                .or_insert_with(|| Arc::new(Mutex::new(ReplayWindow::new())))
-                .clone()
-        };
-        let mut w = win
+        let mut w = self.seq.received[direction as usize]
             .lock()
             .map_err(|_| "N32-f replay window poisoned".to_string())?;
         w.check_and_commit(seq)
@@ -2134,8 +2085,6 @@ mod tests {
     fn ctx_pair() -> (PrinsContext, PrinsContext) {
         let (sender_sk, sender_vk) = es256_keypair();
         let km = shared_material();
-        // Unique kid per pair isolates the global SEQ-counter / replay-window
-        // stores (keyed by kid) across tests (sepp-02).
         let kid = format!("kid-{}", generate_n32f_context_id());
         let sender = PrinsContext::new(
             "ctx-local-1111",
@@ -2164,6 +2113,27 @@ mod tests {
         let (key, public) = es256_keypair();
         sender.register_verifying_key(RECEIVER_FQDN, public);
         (sender, receiver.with_signing_key(key))
+    }
+
+    /// At the limit the counter stops, whoever asks: no value comes twice.
+    #[test]
+    fn no_seq_is_used_twice_at_the_limit() {
+        let state = SeqState::starting_at(u32::MAX - 100);
+        let mut used: Vec<u32> = std::thread::scope(|scope| {
+            let tasks: Vec<_> = (0..8)
+                .map(|_| {
+                    let next = || state.next(N32fDirection::Request).ok();
+                    scope.spawn(move || (0..50).filter_map(|_| next()).collect::<Vec<_>>())
+                })
+                .collect();
+            tasks.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        used.sort_unstable();
+        assert_eq!(used, (u32::MAX - 100..u32::MAX).collect::<Vec<_>>());
+        assert!(state.next(N32fDirection::Request).is_err());
+        assert!(state.next(N32fDirection::Response).is_ok());
+        state.close();
+        assert!(state.next(N32fDirection::Response).is_err());
     }
 
     /// The part of `msg` that is not encrypted.

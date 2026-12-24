@@ -370,6 +370,7 @@ fn use_prins() {
     let mut node = c.node_find_by_receiver(PEER).unwrap();
     node.negotiated_security_scheme = SecurityCapability::Prins;
     node.n32f_security = Some(N32fSecurityInfo {
+        seq: Default::default(),
         local_context_id: "0a".to_string(),
         peer_context_id: "0b".to_string(),
         key_material: derive_n32f_key_material(&[1; 64], "0a0b"),
