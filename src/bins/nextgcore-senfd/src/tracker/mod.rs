@@ -527,10 +527,7 @@ impl Tracker {
         let sene = report.sene.position_enu_m;
 
         // 1. Tracks that coasted too long go.
-        let max_coast = self.cfg.max_coast_ms;
-        self.drop_tracks(&mut outcome, |tr| {
-            tr.last_hit_ms.saturating_add(max_coast) < t
-        });
+        self.drop_coasted(&mut outcome, t);
 
         // 2. Every track to the report's time.
         for tr in &mut self.tracks {
@@ -688,6 +685,23 @@ impl Tracker {
             None => tr.expires(&cfg, t),
             Some(_) => tr.missed_out(&cfg),
         });
+    }
+
+    /// Deletes the tracks that coasted too long when no report comes to do it
+    /// (every SenE withdrawn, or IDLE), and returns the Object Ids lost. Every
+    /// report measured up to `horizon_ms` has been processed, so the next one
+    /// would delete the same tracks before anything else: this changes when
+    /// they go, not which.
+    pub fn expire(&mut self, horizon_ms: u64) -> Vec<u64> {
+        let mut outcome = ReportOutcome::default();
+        self.drop_coasted(&mut outcome, horizon_ms);
+        outcome.lost
+    }
+
+    /// Drops the tracks without a detection for `max_coast_ms` at `t` (ms).
+    fn drop_coasted(&mut self, outcome: &mut ReportOutcome, t: u64) {
+        let max_coast = self.cfg.max_coast_ms;
+        self.drop_tracks(outcome, |tr| tr.last_hit_ms.saturating_add(max_coast) < t);
     }
 
     fn drop_tracks(&mut self, outcome: &mut ReportOutcome, gone: impl Fn(&Track) -> bool) {

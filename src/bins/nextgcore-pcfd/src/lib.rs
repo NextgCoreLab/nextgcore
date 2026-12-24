@@ -12,7 +12,7 @@
 /// around [`app::run`]. Peer NF crates drive `pcf_sbi_request_handler` (and the
 /// AM/SM/UE-policy sub-handlers below) in-process for strict-peer tests.
 /// nextgsim#465: the per-session Session-AMBR override layer (demo-only).
-#[cfg(feature = "demo-d441a-congestion-loop")]
+#[cfg(feature = "ambr-override")]
 pub mod ambr_override;
 pub mod app;
 pub mod bsf_reconcile; // #1877: failed BSF binding deregistrations, retried until delivered
@@ -23,6 +23,9 @@ pub mod context;
 /// #1621 review B1: the operator setting `pcf.policy.emergency_dnns`.
 pub mod emergency_dnn;
 pub mod event;
+/// nextgsim#798: the geofence Session-AMBR policy (demo-only).
+#[cfg(feature = "demo-d442f-geofence-policy")]
+pub mod geofence_policy;
 /// Issue #24: intent-driven closed-loop policy controller (non-normative 6G
 /// research spike, off by default). Crate-internal like `intent_policy`; the
 /// `pcf.intent` YAML block + `--features intent-loop` activate it.

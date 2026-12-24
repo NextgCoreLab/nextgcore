@@ -31,7 +31,7 @@ use nextgcore_sbi::constants::{custom_header, discovery_header};
 use nextgcore_sbi::message::{
     ProblemDetails, SbiHttpMessage, SbiRequest, SbiResponse, UriComponents,
 };
-use nextgcore_sbi::oauth::{OAuth2Client, TokenConsumer};
+use nextgcore_sbi::oauth::{OAuth2Client, TokenConsumer, TokenRefusalCode};
 use nextgcore_sbi::security::{SbiProfile, TlsPaths};
 use nextgcore_sbi::types::{NfType, UriScheme};
 use nextgcore_sbi::SbiError;
@@ -889,11 +889,18 @@ fn discovery_cache_discriminator(http: &SbiHttpMessage) -> String {
 /// * any other NRF rejection / failure to obtain a token → 403 with cause
 ///   `ACCESS_TOKEN_DENIED`.
 ///
-/// The NRF's own error body (carried in `SbiError::AuthorizationFailed`) is
-/// inspected for the `MISSING_PARAMETER` OAuth2 error code to pick between them.
+/// The NRF's error code (`SbiError::TokenRequestRefused`) picks between them. No
+/// other text of the NRF's answer decides it or reaches the consumer (#2626).
 fn token_acquisition_failure_response(err: &SbiError) -> SbiResponse {
     let detail = err.to_string();
-    if detail.to_ascii_uppercase().contains("MISSING_PARAMETER") {
+    let missing_info = matches!(
+        err,
+        SbiError::TokenRequestRefused {
+            code: TokenRefusalCode::MissingParameter,
+            ..
+        }
+    );
+    if missing_info {
         problem_response(
             400,
             "Bad Request",
@@ -2478,9 +2485,10 @@ mod tests {
     fn test_token_acquisition_failure_mapping() {
         // NRF MISSING_PARAMETER (or the SCP lacking requester info) -> 400
         // MISSING_ACCESS_TOKEN_INFO (TS 29.500 §6.10.11.2.2).
-        let missing = token_acquisition_failure_response(&SbiError::AuthorizationFailed(
-            "NRF token request failed (HTTP 400): {\"error\":\"MISSING_PARAMETER\"}".into(),
-        ));
+        let missing = token_acquisition_failure_response(&SbiError::TokenRequestRefused {
+            status: 400,
+            code: TokenRefusalCode::MissingParameter,
+        });
         assert_eq!(missing.status, 400);
         assert!(missing
             .http
@@ -2491,9 +2499,12 @@ mod tests {
 
         // Any other rejection / unreachable NRF -> 403 ACCESS_TOKEN_DENIED.
         for e in [
-            SbiError::AuthorizationFailed(
-                "NRF token request failed (HTTP 403): {\"error\":\"invalid_client\"}".into(),
-            ),
+            SbiError::TokenRequestRefused {
+                status: 403,
+                code: TokenRefusalCode::InvalidClient,
+            },
+            // The word in a text decides nothing (#2626).
+            SbiError::AuthorizationFailed("MISSING_PARAMETER".into()),
             SbiError::Timeout,
         ] {
             let denied = token_acquisition_failure_response(&e);
@@ -6008,6 +6019,46 @@ mod tests {
     /// cause ACCESS_TOKEN_DENIED rather than forwarding tokenless.
     #[tokio::test]
     async fn test_delegated_token_rejection_maps_to_403() {
+        // (not with MISSING_PARAMETER)
+        let response = delegated_token_refusal(403, r#"{"error":"invalid_client"}"#).await;
+        assert_eq!(response.status, 403);
+        let body = response.http.content.unwrap_or_default();
+        assert!(body.contains("ACCESS_TOKEN_DENIED"), "{body}");
+    }
+
+    /// #2626: the NRF's code alone decides between 400 and 403, and nothing else of
+    /// its answer reaches the consumer.
+    #[tokio::test]
+    async fn a_delegated_token_refusal_is_judged_by_its_code_2626() {
+        for (nrf_body, status, cause) in [
+            (
+                r#"{"error":"MISSING_PARAMETER","error_description":"nrf-text"}"#,
+                400,
+                "MISSING_ACCESS_TOKEN_INFO",
+            ),
+            (
+                r#"{"detail":"nrf-text","cause":"MISSING_PARAMETER"}"#,
+                400,
+                "MISSING_ACCESS_TOKEN_INFO",
+            ),
+            (
+                r#"{"error":"invalid_scope","error_description":"nrf-text MISSING_PARAMETER"}"#,
+                403,
+                "ACCESS_TOKEN_DENIED",
+            ),
+            (r#"nrf-text MISSING_PARAMETER"#, 403, "ACCESS_TOKEN_DENIED"),
+        ] {
+            let response = delegated_token_refusal(400, nrf_body).await;
+            assert_eq!(response.status, status, "{nrf_body}");
+            let body = response.http.content.unwrap_or_default();
+            assert!(body.contains(cause), "{nrf_body}: {body}");
+            assert!(!body.contains("nrf-text"), "{nrf_body}: {body}");
+        }
+    }
+
+    /// The SCP's answer to a Model D request when the NRF answers discovery and
+    /// refuses the access token request with `status` and `body`.
+    async fn delegated_token_refusal(status: u16, body: &'static str) -> SbiResponse {
         let producer_listener = reserve_port();
         let producer_port = producer_listener.port();
         let nrf_listener = reserve_port();
@@ -6016,8 +6067,6 @@ mod tests {
         let scp_port = scp_listener.port();
 
         let producer = start_mock_producer(producer_listener).await;
-        // NRF answers discovery but rejects the access-token request (not with
-        // MISSING_PARAMETER) — the SCP must map this to 403 ACCESS_TOKEN_DENIED.
         let nrf_server = nextgcore_sbi::server::SbiServer::on_listener(
             nextgcore_sbi::server::SbiServerConfig::new(nrf_listener.addr()),
             nrf_listener.into_listener(),
@@ -6025,10 +6074,8 @@ mod tests {
         nrf_server
             .start(move |request: SbiRequest| async move {
                 if request.header.uri == "/nnrf-oauth2/v1/access-token" {
-                    return SbiResponse::with_status(403).with_body(
-                        r#"{"error":"invalid_client"}"#.to_string(),
-                        "application/json",
-                    );
+                    return SbiResponse::with_status(status)
+                        .with_body(body.to_string(), "application/json");
                 }
                 let search_result = serde_json::json!({
                     "validityPeriod": 3600,
@@ -6063,17 +6110,11 @@ mod tests {
             .with_header("3gpp-Sbi-Discovery-requester-nf-type", "AMF")
             .with_header("3gpp-Sbi-Discovery-service-names", "nudm-uecm");
         let response = client.send_request(request).await.expect("roundtrip");
-        assert_eq!(response.status, 403);
-        assert!(response
-            .http
-            .content
-            .as_deref()
-            .unwrap_or_default()
-            .contains("ACCESS_TOKEN_DENIED"));
 
         scp.stop().await.expect("scp stop");
         nrf_server.stop().await.expect("nrf stop");
         producer.stop().await.expect("producer stop");
+        response
     }
 
     /// scpd-09: a discovered `apiPrefix` is prepended to the forwarded request

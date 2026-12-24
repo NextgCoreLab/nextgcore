@@ -13,7 +13,8 @@
 //! cannot lift a session past the subscribed cap `pcf.policy.session_ambr_cap`
 //! applies before it (#1402).
 //!
-//! Compiled only with `demo-d441a-congestion-loop`; without it the call sites in
+//! Compiled only with the internal `ambr-override` feature, which the demos that
+//! write the layer enable; without it the call sites in
 //! `sbi_path` and `app` use the session data unchanged.
 
 use std::collections::{BTreeMap, HashMap};
@@ -24,7 +25,12 @@ use crate::nudr_handler::SessionData;
 /// The demos that write this layer. pcfd arbitrates between writers by taking
 /// the minimum, which is only meaningful for writers built to share a session;
 /// until one is, two active writers fail start-up ([`check_writers`]).
-pub const WRITERS: &[&str] = &[crate::congestion_loop::DEMO_KEY];
+pub const WRITERS: &[&str] = &[
+    #[cfg(feature = "demo-d441a-congestion-loop")]
+    crate::congestion_loop::DEMO_KEY,
+    #[cfg(feature = "demo-d442f-geofence-policy")]
+    crate::geofence_policy::DEMO_KEY,
+];
 
 /// One writer's cap, bits per second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
