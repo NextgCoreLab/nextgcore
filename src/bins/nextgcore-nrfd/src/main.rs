@@ -3757,7 +3757,7 @@ async fn handle_subscription_create_under(
     let manager = nf_manager();
     manager.add_subscription(subscription_data);
 
-    arm_subscription_timer(&subscription_id, validity_duration);
+    arm_subscription_timer(&subscription_id, Duration::from_secs(validity_duration));
 
     log::info!("Created subscription: {subscription_id} (validity={validity_duration}s)");
 
@@ -3808,20 +3808,29 @@ fn subscription_response_json(
 
 /// Arm the validity timer of a subscription, in place of the one it has. Call it
 /// after the validity is stored, so the timer never fires before the stored end.
-fn arm_subscription_timer(subscription_id: &str, validity_secs: u64) {
+fn arm_subscription_timer(subscription_id: &str, validity: Duration) {
     timer_manager().replace_timer(
         nextgcore_nrfd::NrfTimerId::SubscriptionValidity,
-        Duration::from_secs(validity_secs),
+        validity,
         subscription_id.to_string(),
     );
 }
 
-/// The validity timer of a subscription fired: remove the subscription, unless it
-/// was renewed or removed in the meantime.
+/// The validity timer of a subscription fired: remove the subscription. One that was
+/// renewed in the meantime gets a timer for what is left, so that it always has one.
 fn on_subscription_timer(subscription_id: &str) {
-    if nf_manager().remove_subscription_if_expired(subscription_id, std::time::Instant::now()) {
+    let manager = nf_manager();
+    if manager.remove_subscription_if_expired(subscription_id, std::time::Instant::now()) {
         log::info!("Subscription {subscription_id} validity expired, removed");
+    } else if let Some(left) = manager.subscription_time_left(subscription_id) {
+        arm_subscription_timer(subscription_id, rearm_delay(left));
     }
+}
+
+/// How long the timer of a subscription with `left` to go waits when it is armed again:
+/// at least a second, so that a timer that keeps firing early does not keep the NRF busy.
+fn rearm_delay(left: Duration) -> Duration {
+    left.max(Duration::from_secs(1))
 }
 
 /// Re-arm supervision timers for records restored from the state file.
@@ -3849,13 +3858,8 @@ fn rearm_restored_timers() {
 
     let mut sub_count = 0usize;
     for id in manager.subscription_ids() {
-        if let Some(sub) = manager.find_subscription(&id) {
-            let validity = restored_validity(&sub);
-            if validity != sub.validity_duration {
-                // Stored too, so what the NRF holds matches what it enforces.
-                manager.set_subscription_validity(&id, validity);
-            }
-            arm_subscription_timer(&id, validity);
+        if let Some(left) = restored_validity(&manager, &id) {
+            arm_subscription_timer(&id, left);
             sub_count += 1;
         }
     }
@@ -3879,19 +3883,25 @@ fn rearm_restored_timers() {
 // leap-year or offset fix applied here would otherwise stay unapplied in the other
 // five copies.
 
-/// #1809 (R26 on #1831): the validity a restored subscription is re-armed
-/// with. An ownerless one (written before #1809) is frozen under production,
-/// so it must not outlive the NRF's own maximum: it is capped at
+/// The validity a restored subscription is re-armed with: what is left of the one
+/// it was granted, so a restart does not move its end (TS 29.510 §5.2.2.5.2).
+///
+/// #1809 (R26 on #1831): an ownerless one (written before #1809) is frozen under
+/// production, so it must not outlive the NRF's own maximum: it is capped at
 /// [`NRF_SUBSCRIPTION_DEFAULT_VALIDITY`] (24 h), after which its consumer
 /// re-subscribes, bound. Before that cap a PATCH could set any validity, so a
 /// frozen subscription could otherwise have lasted indefinitely. An owned
 /// subscription keeps what was stored: its owner can still extend or cancel it.
-fn restored_validity(sub: &nextgcore_nrfd::SubscriptionData) -> u64 {
-    if sub.owner.is_none() {
-        sub.validity_duration.min(NRF_SUBSCRIPTION_DEFAULT_VALIDITY)
-    } else {
-        sub.validity_duration
+fn restored_validity(manager: &nextgcore_nrfd::NfInstanceManager, id: &str) -> Option<Duration> {
+    let sub = manager.find_subscription(id)?;
+    let left = manager.subscription_time_left(id)?;
+    let cap = Duration::from_secs(NRF_SUBSCRIPTION_DEFAULT_VALIDITY);
+    if sub.owner.is_some() || left <= cap {
+        return Some(left);
     }
+    // Stored too, so what the NRF holds matches what it enforces.
+    manager.set_subscription_validity(id, NRF_SUBSCRIPTION_DEFAULT_VALIDITY);
+    Some(cap)
 }
 
 /// Handle Subscription Delete request
@@ -4009,7 +4019,7 @@ async fn handle_subscription_update(subscription_id: &str, request: &SbiRequest)
         );
     }
 
-    arm_subscription_timer(subscription_id, validity_duration);
+    arm_subscription_timer(subscription_id, Duration::from_secs(validity_duration));
     log::info!(
         "Subscription {subscription_id} validity extended to {validity_time} \
          ({validity_duration}s); timer re-armed"

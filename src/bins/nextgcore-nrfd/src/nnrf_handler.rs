@@ -985,6 +985,44 @@ impl HeldSubscription {
         let expires_at = deadline_after(Duration::from_secs(data.validity_duration));
         Self { data, expires_at }
     }
+
+    /// The record for the state file. The end of the validity goes in as wall-clock
+    /// time, the one clock that means the same after a restart.
+    fn to_json(&self) -> serde_json::Value {
+        let mut record = subscription_to_json(&self.data);
+        let left = self.expires_at.saturating_duration_since(Instant::now());
+        record[VALID_UNTIL] = since_epoch().saturating_add(left).as_secs().into();
+        record
+    }
+
+    /// The record of a state file, or `None` when it is malformed or its validity has
+    /// ended. A file from before the end was stored grants the whole duration again.
+    /// More than the granted duration is never left, whatever the clock says now.
+    fn from_json(record: &serde_json::Value) -> Option<Self> {
+        let data = subscription_from_json(record)?;
+        let mut held = Self::new(data);
+        if let Some(until) = record.get(VALID_UNTIL).and_then(|v| v.as_u64()) {
+            let left = Duration::from_secs(until).saturating_sub(since_epoch());
+            if left.is_zero() {
+                log::info!(
+                    "Subscription {} ended while the NRF was down, not restored",
+                    held.data.id
+                );
+                return None;
+            }
+            held.expires_at = held.expires_at.min(deadline_after(left));
+        }
+        Some(held)
+    }
+}
+
+/// The member of a stored subscription that holds its end, in seconds since the epoch.
+const VALID_UNTIL: &str = "validUntil";
+
+fn since_epoch() -> Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }
 
 /// NF Instance manager
@@ -1042,7 +1080,7 @@ impl NfInstanceManager {
         let subscriptions: Vec<serde_json::Value> = self
             .subscriptions
             .read()
-            .map(|s| s.values().map(|h| subscription_to_json(&h.data)).collect())
+            .map(|s| s.values().map(HeldSubscription::to_json).collect())
             .unwrap_or_default();
         serde_json::json!({
             "version": 1,
@@ -1144,9 +1182,9 @@ impl NfInstanceManager {
         }
         if let Some(arr) = doc.get("subscriptions").and_then(|v| v.as_array()) {
             for sd in arr {
-                if let Some(sub) = subscription_from_json(sd) {
+                if let Some(held) = HeldSubscription::from_json(sd) {
                     if let Ok(mut subs) = self.subscriptions.write() {
-                        subs.insert(sub.id.clone(), HeldSubscription::new(sub));
+                        subs.insert(held.data.id.clone(), held);
                     }
                 }
             }
@@ -1358,6 +1396,13 @@ impl NfInstanceManager {
     pub fn find_subscription(&self, id: &str) -> Option<SubscriptionData> {
         let subscriptions = self.subscriptions.read().ok()?;
         subscriptions.get(id).map(|held| held.data.clone())
+    }
+
+    /// How long a subscription is still valid.
+    pub fn subscription_time_left(&self, id: &str) -> Option<Duration> {
+        let subscriptions = self.subscriptions.read().ok()?;
+        let held = subscriptions.get(id)?;
+        Some(held.expires_at.saturating_duration_since(Instant::now()))
     }
 
     /// Grant a subscription `validity_duration` from now, returning false when no such
