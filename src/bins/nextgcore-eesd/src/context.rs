@@ -767,33 +767,48 @@ impl EesContext {
         self.registrations.read().map(|r| r.len()).unwrap_or(0)
     }
 
-    /// #2634: the endpoints at which the caller of a status update has `eas_id`
-    /// registered. The EASes of one application share their `easId` (TS 23.558
-    /// §7.2.4), so the ID alone does not say which EAS is calling: `may_act`
-    /// tells the caller's registrations by the owner recorded for each. `None`
-    /// when `eas_id` is registered here, but not by the caller.
-    pub fn reporting_eas(
-        &self,
-        eas_id: &str,
-        may_act: impl Fn(Option<&str>) -> bool,
-    ) -> Option<Vec<crate::types::EndPoint>> {
-        let registered: Vec<(String, crate::types::EndPoint)> = self
-            .registrations
+    /// The unexpired EAS registrations: registration ID, `easId` and endpoint.
+    /// The owner of each is looked up after the store lock is released.
+    pub fn live_eas(&self) -> Vec<(String, String, crate::types::EndPoint)> {
+        let now = crate::types::now_epoch();
+        self.registrations
             .read()
             .map(|regs| {
                 regs.iter()
-                    .filter(|(_, r)| r.eas_prof.eas_id == eas_id)
-                    .map(|(id, r)| (id.clone(), r.eas_prof.end_pt.clone()))
+                    .filter(|(_, r)| !is_expired(r.exp_time.as_deref(), now))
+                    .map(|(id, r)| {
+                        (
+                            id.clone(),
+                            r.eas_prof.eas_id.clone(),
+                            r.eas_prof.end_pt.clone(),
+                        )
+                    })
                     .collect()
             })
-            .unwrap_or_default();
-        let any = !registered.is_empty();
-        let own: Vec<_> = registered
-            .into_iter()
-            .filter(|(id, _)| may_act(self.owner_of(Owned::EasRegistration, id).as_deref()))
-            .map(|(_, at)| at)
-            .collect();
-        (!any || !own.is_empty()).then_some(own)
+            .unwrap_or_default()
+    }
+
+    /// The unexpired EEC registrations.
+    pub fn live_eec(&self) -> Vec<EecRegistration> {
+        let now = crate::types::now_epoch();
+        let mut regs = self.eec_list();
+        regs.retain(|r| !is_expired(r.exp_time.as_deref(), now));
+        regs
+    }
+
+    /// Whether an EEC context held here satisfies `wanted`.
+    pub fn eec_context_any(&self, wanted: impl Fn(&EECContext) -> bool) -> bool {
+        self.eec_contexts
+            .read()
+            .is_ok_and(|ctxs| ctxs.values().any(wanted))
+    }
+
+    /// The ACR records that satisfy `wanted`.
+    pub fn acr_states_where(&self, wanted: impl Fn(&AcrState) -> bool) -> Vec<AcrState> {
+        self.acr_states
+            .read()
+            .map(|sts| sts.values().filter(|st| wanted(st)).cloned().collect())
+            .unwrap_or_default()
     }
 
     /// The registered profile of `eas_id` at `at` (#2635). The `easId` alone
@@ -1996,6 +2011,11 @@ impl EesContext {
             );
         }
         true
+    }
+
+    #[cfg(test)]
+    pub fn acr_states_clear(&self) {
+        self.acr_states.write().unwrap().clear();
     }
 
     /// The `acr_states` keys (test-only inspector: #2319 asserts that a status

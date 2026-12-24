@@ -38,6 +38,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   first `deploy-eks.sh` run issues a new nf-tls CA version for that namespace (the SMF's
   certificate names its `urn:uuid`) and stamps it into every NF's pod template, so every NF rolls
   onto it, once. The old version's Secrets stay until `k8s/nf-tls-secrets.sh --prune`.
+- **eesd's ACR operations check whose UE it is** (TS 24.558 §5.5, TS 29.558 §5.9, §5.11, §5.13).
+  Determine, Initiate, Declare, EEL-managed ACR and ACR parameters are answered 403 unless the
+  caller's own EEC or EAS registration covers the UE; ACR parameters are also taken from an EES in
+  `ees.peer_ees`. An EEC must register with `ueId`, and with an AC profile naming the EAS if that
+  EAS is to act for the UE.
 - **Upgrade the AMFs of an AMF set together** (#2385 → PR #2437). An upgraded amfd sends a PDU
   session's `smContextRef` in a UE context transfer as the SM context's URI, apiRoot included, as
   TS 29.518 `PduSessionContext` defines it. An amfd from before #2385 reads that value as a bare
