@@ -36,7 +36,7 @@ data:
     agent_enabled: true
     agent_oauth:
       nrf_uri: https://nrf.nextg-system.svc.cluster.local:7777
-      nrf_ca_cert: /etc/nextgcore/agent-a/ca.crt
+      nrf_ca_cert: /etc/nextgcore/certs/agent-a/ca.crt
       # nrf.crt names DNS:nrf.
       nrf_server_name: nrf
       cca_public_jwk_dir: /run/agents/public
@@ -50,14 +50,14 @@ data:
           nf_instance_id: d446c000-0485-4000-8000-00000000000a
           behaviour: client-credentials
           cca_key_file: /run/agents/agent-a.key
-          client_cert: /etc/nextgcore/agent-a/agent-a.crt
-          client_key: /etc/nextgcore/agent-a/agent-a.key
+          client_cert: /etc/nextgcore/certs/agent-a/agent-a.crt
+          client_key: /etc/nextgcore/certs/agent-a/agent-a.key
         - id: agent-b
           nf_instance_id: d446c000-0485-4000-8000-00000000000b
           behaviour: client-credentials
           cca_key_file: /run/agents/agent-b.key
-          client_cert: /etc/nextgcore/agent-b/agent-b.crt
-          client_key: /etc/nextgcore/agent-b/agent-b.key
+          client_cert: /etc/nextgcore/certs/agent-b/agent-b.crt
+          client_key: /etc/nextgcore/certs/agent-b/agent-b.key
         # No certificate and no key file: the NRF never hears of it.
         - id: agent-c
           nf_instance_id: d446c000-0485-4000-8000-00000000000c

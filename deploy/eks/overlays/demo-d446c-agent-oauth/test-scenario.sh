@@ -217,6 +217,8 @@ want('agents', [(a['id'], a['nf_instance_id'], a['behaviour']) for a in oauth['a
 want('agent C has no key or certificate', sorted(oauth['agents'][2]), ['behaviour', 'id', 'nf_instance_id'])
 
 deps = {n: get('Deployment', n)['spec'] for n in ('nwdaf', 'gnb', 'nrf')}
+gnb_env = {e['name']: e.get('value') for e in deps['gnb']['template']['spec']['containers'][0]['env']}
+want('the NRF name, agents and gNB', (oauth['nrf_server_name'], gnb_env['NEXTGCORE_NRF_TLS_SERVER_NAME']), ('nrf', 'nrf'))
 mounts = {}
 for n in ('nwdaf', 'gnb'):
     pod = deps[n]['template']['spec']
@@ -229,6 +231,7 @@ for n in ('nwdaf', 'gnb'):
         want(f'{n} {key}', pod.get(key), None)
 want('NWDAF Deployments', (deps['nwdaf']['replicas'], [d['metadata']['name'] for d in docs if d['kind'] == 'Deployment' and 'nwdaf' in d['metadata']['name']]), (1, ['nwdaf']))
 volume = lambda n, path: next(v for m, v in mounts[n].items() if path.startswith(m + '/'))
+want('the agents\' CA volume', volume('gnb', oauth['nrf_ca_cert']).get('secret', {}).get('secretName'), 'nf-tls-agent-a')
 for a in oauth['agents'][:2]:
     want(f"{a['id']} CCA key volume", volume('gnb', a['cca_key_file']).get('emptyDir', {}).get('medium'), 'Memory')
     for k in ('client_cert', 'client_key'):

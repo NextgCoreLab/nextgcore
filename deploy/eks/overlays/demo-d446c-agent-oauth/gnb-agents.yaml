@@ -21,12 +21,17 @@ spec:
           env:
             - name: RUST_LOG
               value: info
+            # nrf.crt names DNS:nrf. The agents take the name from gnb.yaml
+            # (agent_oauth.nrf_server_name); every other NRF client in the gNB
+            # reads this.
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
           volumeMounts:
             - name: agent-a
-              mountPath: /etc/nextgcore/agent-a
+              mountPath: /etc/nextgcore/certs/agent-a
               readOnly: true
             - name: agent-b
-              mountPath: /etc/nextgcore/agent-b
+              mountPath: /etc/nextgcore/certs/agent-b
               readOnly: true
             - name: agents
               mountPath: /run/agents
