@@ -198,6 +198,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (`hSpeed`, `bearing`). amfd passes the LMF's `LocationData` through unchanged in Namf_Location
   ProvidePosInfo, so a GMLC or other consumer that scaled lmfd's `hSpeed` by 3.6, or read
   `velocityType`, must stop doing so.
+- **bsfd keeps a PDU session binding until its PCF removes it** (#3009), not for 3600 s. A PCF that
+  crashes and comes back with another NF instance ID leaves its bindings at the BSF. Set
+  `NEXTGCORE_PCF_INSTANCE_ID` to a UUID v4 of its own for each PCF, and the BSF cleans them up.
+  Watch `bsf_pcf_bindings_unanswered`.
 - **lmfd reads `velocityRequested` where TS 29.572 puts it** (#2471). It is a top-level
   DetermineLocation `InputData` member holding the `VelocityRequested` enumeration (§6.1.6.3.11):
   `"VELOCITY_IS_REQUESTED"` asks for a `velocityEstimate`, and `"VELOCITY_IS_NOT_REQUESTED"`, any
@@ -709,6 +713,24 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   of them every new one was refused, and the load sent to the NRF only grew. Its termination notice is
   now tried on up to three dispatcher ticks. A full store answers 503 `NF_CONGESTION` with
   `Retry-After`, no longer 400, for ML model provision subscriptions too.
+- **bsfd does not give a PDU session binding ID twice** (#3010). The IDs counted from 1 at every
+  start, so after a restart of the BSF a PCF could change or remove a new binding with an ID it held
+  from before. They are now random. DELETE with an ID the BSF does not know is 404, no longer 400.
+- **bsfd no longer drops the binding of a live PDU session after an hour** (#3009). A PDU session
+  binding without an `expiry` was removed 3600 s after its registration, and an AF then no longer found
+  the PCF. It now stays until its PCF removes it. For bindings a PCF lost, the BSF asks the PCF at its
+  `cleanUpCallbackUri` (TS 29.521 §4.2.8.2, StaleRegistration), which pcfd now registers. A PATCH that
+  moves the `expiry` is also honoured: the binding used to go at the old time. The new gauge
+  `bsf_pcf_bindings_unanswered` counts the bindings whose PCF does not answer.
+- **bsfd takes 100,000 bindings of each kind** (#3011), no longer 1024 PDU session bindings and any
+  number of UE and MBS bindings. `bsf.limits` sets each limit, and `--max-sess` still sets the first.
+  A full table is answered 500 `INSUFFICIENT_RESOURCES`, not 400, and the new gauge
+  `bsf_pcf_bindings_limit` shows the limits.
+- **bsfd refuses a discovery with a malformed UE address** (#3161): 400
+  `MANDATORY_QUERY_PARAM_INCORRECT` for `ipv4Addr`, `ipv6Prefix` and `macAddr48`. The first two were
+  answered 204, and a malformed `macAddr48` could return the binding of another UE.
+- **A bsfd lookup no longer reads every binding** (#3011). Discovery of PDU session, UE and MBS session
+  bindings and the check for an existing one use an index.
 - **eesd takes an ACR status update only from an EAS of the relocation** (#2634). Any caller with the
   `eees-acrstatus-update` scope could complete or fail another EAS's relocation by giving its `easId`.
   The reporter is now the caller's own registration of that `easId`; a caller without one gets 403.

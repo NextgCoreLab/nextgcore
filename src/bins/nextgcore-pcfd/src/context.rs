@@ -3043,6 +3043,21 @@ impl PcfContext {
         found
     }
 
+    /// Of the BSF binding ids in `asked`, those no session holds (#3009).
+    pub fn bsf_bindings_not_held(&self, asked: &[String]) -> Vec<String> {
+        let mut left: std::collections::HashSet<&str> = asked.iter().map(String::as_str).collect();
+        for sess in read_through_poison(&self.sess_list).values() {
+            if let Some(id) = &sess.binding.id {
+                left.remove(id.as_str());
+            }
+        }
+        asked
+            .iter()
+            .filter(|id| left.contains(id.as_str()))
+            .cloned()
+            .collect()
+    }
+
     pub fn sess_find_by_id(&self, id: u64) -> Option<PcfSess> {
         let sess_list = read_through_poison(&self.sess_list);
         sess_list.get(&id).cloned()

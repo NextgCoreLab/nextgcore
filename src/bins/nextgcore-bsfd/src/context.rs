@@ -33,6 +33,7 @@
 //! being true. The same page records what would have to change to make it durable,
 //! bindings first and subscriptions with them.
 
+use crate::table::{Keyed, KeyedTable, SessTable};
 use std::collections::HashMap;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -126,6 +127,36 @@ pub struct PcfMbsBinding {
     /// #1937: the verified identity of the PCF that registered it
     /// (`nextgcore_sbi::owner_binding`); only it may update or delete it.
     pub owner: Option<String>,
+}
+
+fn ue_supi_key(supi: &str) -> String {
+    format!("supi:{supi}")
+}
+
+fn ue_gpsi_key(gpsi: &str) -> String {
+    format!("gpsi:{gpsi}")
+}
+
+impl Keyed for PcfUeBinding {
+    fn binding_id(&self) -> &str {
+        &self.binding_id
+    }
+
+    fn keys(&self) -> Vec<String> {
+        let supi = self.supi.as_deref().map(ue_supi_key);
+        let gpsi = self.gpsi.as_deref().map(ue_gpsi_key);
+        supi.into_iter().chain(gpsi).collect()
+    }
+}
+
+impl Keyed for PcfMbsBinding {
+    fn binding_id(&self) -> &str {
+        &self.binding_id
+    }
+
+    fn keys(&self) -> Vec<String> {
+        mbs_session_key(&self.mbs_session_id).into_iter().collect()
+    }
 }
 
 /// Canonical comparison key for a TS 29.571 `MbsSessionId`.
@@ -344,34 +375,45 @@ impl BindingFilter {
     pub fn has_ue_address(&self) -> bool {
         self.ipv4addr.is_some() || self.ipv6prefix.is_some() || self.mac_addr48.is_some()
     }
+
+    /// The first UE address parameter whose value is not an address (#3161).
+    pub fn malformed_ue_address(&self) -> Option<&'static str> {
+        let bad =
+            |v: &Option<String>, parses: fn(&str) -> bool| v.as_deref().is_some_and(|v| !parses(v));
+        if bad(&self.ipv4addr, |v| v.parse::<Ipv4Addr>().is_ok()) {
+            return Some("ipv4Addr");
+        }
+        if bad(&self.ipv6prefix, |v| parse_query_ipv6(v).is_some()) {
+            return Some("ipv6Prefix");
+        }
+        bad(&self.mac_addr48, |v| normalize_mac(v).is_some()).then_some("macAddr48")
+    }
 }
 
 /// Parse a discovery IPv6 query value into a host address, accepting both the
 /// bare-address form (`2001:db8::1`) and the `addr/len` form (`2001:db8::1/128`)
 /// the TS 29.521 spec describes ("formatted as … /128"). The prefix length, if
 /// present, is ignored — the query is always treated as a single host address.
-fn parse_query_ipv6(v: &str) -> Option<Ipv6Addr> {
+pub(crate) fn parse_query_ipv6(v: &str) -> Option<Ipv6Addr> {
     let addr_part = v.split('/').next().unwrap_or(v);
     addr_part.parse::<Ipv6Addr>().ok()
 }
 
-/// True when `addr` falls within the IPv4 CIDR `cidr` (`a.b.c.d/n`).
+/// An IPv4 CIDR (`a.b.c.d/n`), or an address alone, which is a /32.
+pub(crate) fn ipv4_cidr(cidr: &str) -> Option<(Ipv4Addr, u8)> {
+    let Some((net, len)) = cidr.split_once('/') else {
+        return Some((cidr.parse().ok()?, 32));
+    };
+    let len = len.parse().ok().filter(|len| *len <= 32)?;
+    Some((net.parse().ok()?, len))
+}
+
+/// True when `addr` falls within the IPv4 CIDR `cidr`.
 fn ipv4_in_cidr(addr: Ipv4Addr, cidr: &str) -> bool {
-    let (net_str, len_str) = match cidr.split_once('/') {
-        Some(parts) => parts,
-        None => return cidr.parse::<Ipv4Addr>().map(|n| n == addr).unwrap_or(false),
-    };
-    let Ok(net) = net_str.parse::<Ipv4Addr>() else {
-        return false;
-    };
-    let Ok(len) = len_str.parse::<u8>() else {
-        return false;
-    };
-    if len > 32 {
-        return false;
-    }
-    let mask: u32 = if len == 0 { 0 } else { u32::MAX << (32 - len) };
-    (u32::from(addr) & mask) == (u32::from(net) & mask)
+    ipv4_cidr(cidr).is_some_and(|(net, len)| {
+        let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+        (u32::from(addr) & mask) == (u32::from(net) & mask)
+    })
 }
 
 /// True when `addr` falls within the IPv6 CIDR `cidr` (`addr/len`).
@@ -383,9 +425,11 @@ fn ipv6_in_cidr(addr: &Ipv6Addr, cidr: &str) -> bool {
 /// Port of bsf_sess_t from context.h
 #[derive(Debug, Clone)]
 pub struct BsfSess {
-    /// Session pool ID
+    /// Key in the session list. Internal: it starts at 1 in every process and is
+    /// never sent.
     pub id: u64,
-    /// Binding ID (string representation of pool index)
+    /// `{bindingId}` of the resource (TS 29.521 §5.3.3): not guessable, and not
+    /// given again by a later process (#3010).
     pub binding_id: String,
 
     /// SUPI (Subscription Permanent Identifier)
@@ -452,12 +496,32 @@ pub struct BsfSess {
     /// SBI management features
     pub management_features: u64,
 
+    /// Where the BSF asks the PCF whether this binding is still valid (#3009,
+    /// PcfBinding.cleanUpCallbackUri). Held only when the PCF supports
+    /// "StaleRegistration".
+    pub clean_up_callback: Option<CleanUpCallback>,
+    /// When it asks next (Unix epoch seconds); `None`: never.
+    pub stale_check_at: Option<i64>,
+    /// When the first question was asked that the PCF has not answered for this
+    /// binding (Unix epoch seconds).
+    pub unanswered_since: Option<i64>,
+
     /// #1937: the verified identity of the PCF that registered this binding
     /// (`nextgcore_sbi::owner_binding`); only it may update or deregister it
     /// (TS 29.521 §5.2.2.3, §5.2.2.4). `None` when the creator proved none
     /// (dev), or for a binding restored from before #1937, which is frozen
     /// under the production profile.
     pub owner: Option<String>,
+}
+
+/// A `cleanUpCallbackUri`. It may hold a token of the PCF, so `Debug` does not show it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CleanUpCallback(pub String);
+
+impl fmt::Debug for CleanUpCallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CleanUpCallback(..)")
+    }
 }
 
 /// SBI feature flag for binding update
@@ -467,7 +531,7 @@ impl BsfSess {
     pub fn new(id: u64) -> Self {
         Self {
             id,
-            binding_id: id.to_string(),
+            binding_id: nextgcore_sbi::owner_binding::unguessable_id(),
             supi: None,
             gpsi: None,
             ipv4addr_string: None,
@@ -493,8 +557,19 @@ impl BsfSess {
             pcf_diam_host: None,
             pcf_diam_realm: None,
             owner: None,
+            clean_up_callback: None,
+            stale_check_at: None,
+            unanswered_since: None,
             management_features: SBI_NBSF_MANAGEMENT_BINDING_UPDATE,
         }
+    }
+
+    /// Set or clear the clean-up callback, and with it the time of the first
+    /// question (#3009).
+    pub fn set_clean_up_callback(&mut self, uri: Option<&str>) {
+        self.clean_up_callback = uri.map(|u| CleanUpCallback(u.to_string()));
+        self.stale_check_at = uri.and_then(|_| crate::stale::next_check(now_epoch()));
+        self.unanswered_since = None;
     }
 
     /// Set IPv4 address from string
@@ -539,6 +614,38 @@ impl BsfSess {
                 false
             }
         }
+    }
+
+    /// Set the UE IPv4 address, or clear it and with it the `ipDomain` (TS 29.521
+    /// §4.2.5.2). `false`, and no change, when it does not parse. The lookups follow
+    /// when the session is stored ([`BsfContext::sess_update`]), as for the two below.
+    pub fn set_ue_ipv4(&mut self, value: Option<&str>) -> bool {
+        if let Some(v) = value {
+            return self.set_ipv4addr(v);
+        }
+        self.ipv4addr = None;
+        self.ipv4addr_string = None;
+        self.ip_domain = None;
+        true
+    }
+
+    /// Set or clear the UE IPv6 prefix.
+    pub fn set_ue_ipv6(&mut self, value: Option<&str>) -> bool {
+        if let Some(v) = value {
+            return self.set_ipv6prefix(v);
+        }
+        self.ipv6prefix = None;
+        self.ipv6prefix_string = None;
+        true
+    }
+
+    /// Set or clear the UE MAC address.
+    pub fn set_ue_mac(&mut self, value: Option<&str>) -> bool {
+        if let Some(v) = value {
+            return self.set_mac_addr48(v);
+        }
+        self.mac_addr48 = None;
+        true
     }
 
     /// Set expiry from an RFC 3339 DateTime; returns false on parse failure.
@@ -625,7 +732,7 @@ impl BsfSess {
                 })
             && f.mac_addr48
                 .as_deref()
-                .is_none_or(|v| normalize_mac(v).as_deref() == self.mac_addr48.as_deref())
+                .is_none_or(|v| normalize_mac(v).is_some_and(|v| self.mac_addr48 == Some(v)))
             && f.supi
                 .as_deref()
                 .is_none_or(|v| self.supi.as_deref() == Some(v))
@@ -746,25 +853,51 @@ impl BsfSubscription {
     }
 }
 
+/// The most bindings held of each kind unless configured (#3011). Above the 65,534 UE
+/// addresses of a /16 pool.
+pub const DEFAULT_MAX_BINDINGS: usize = 100_000;
+
+/// The most bindings held, by kind. A create past one is refused with 500
+/// INSUFFICIENT_RESOURCES (TS 29.500 Table 5.2.7.2-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BindingLimits {
+    pub pdu_session: usize,
+    pub ue: usize,
+    pub mbs: usize,
+}
+
+impl Default for BindingLimits {
+    fn default() -> Self {
+        Self {
+            pdu_session: DEFAULT_MAX_BINDINGS,
+            ue: DEFAULT_MAX_BINDINGS,
+            mbs: DEFAULT_MAX_BINDINGS,
+        }
+    }
+}
+
+/// Why a binding was not stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingRefused {
+    /// No UE address, or one that does not parse.
+    Address,
+    /// The table is full.
+    Full,
+}
+
 pub struct BsfContext {
-    /// IPv4 address -> session ID hash
-    ipv4addr_hash: RwLock<HashMap<u32, u64>>,
-    /// IPv6 prefix -> session ID hash
-    ipv6prefix_hash: RwLock<HashMap<Vec<u8>, u64>>,
-    /// MAC address (canonical form) -> session ID hash
-    mac_hash: RwLock<HashMap<String, u64>>,
-    /// Session list (by pool ID)
-    sess_list: RwLock<HashMap<u64, BsfSess>>,
+    /// The PDU session bindings, with the index of their lookup keys
+    sess_list: RwLock<SessTable>,
     /// Next session ID
     next_sess_id: AtomicUsize,
-    /// Maximum number of sessions (pool size)
-    max_num_of_sess: usize,
+    /// The most bindings held of each kind
+    limits: BindingLimits,
     /// Context initialized flag
     initialized: AtomicBool,
     /// UE policy bindings (pcf-ue-bindings, keyed by binding_id, bsfd-11)
-    ue_binding_list: RwLock<HashMap<String, PcfUeBinding>>,
+    ue_binding_list: RwLock<KeyedTable<PcfUeBinding>>,
     /// MBS bindings (pcf-mbs-bindings, keyed by binding_id, bsfd-12)
-    mbs_binding_list: RwLock<HashMap<String, PcfMbsBinding>>,
+    mbs_binding_list: RwLock<KeyedTable<PcfMbsBinding>>,
     /// Nbsf_Management event subscriptions, keyed by subId (#98).
     subscription_list: RwLock<HashMap<String, BsfSubscription>>,
     /// #2084: per subId, the BsfNotifications that failed in a row. Read and
@@ -897,27 +1030,39 @@ impl BsfContext {
 
     pub fn new() -> Self {
         Self {
-            ipv4addr_hash: RwLock::new(HashMap::new()),
-            ipv6prefix_hash: RwLock::new(HashMap::new()),
-            mac_hash: RwLock::new(HashMap::new()),
-            sess_list: RwLock::new(HashMap::new()),
+            sess_list: RwLock::new(SessTable::new()),
             next_sess_id: AtomicUsize::new(1),
-            max_num_of_sess: 0,
+            limits: BindingLimits::default(),
             initialized: AtomicBool::new(false),
-            ue_binding_list: RwLock::new(HashMap::new()),
-            mbs_binding_list: RwLock::new(HashMap::new()),
+            ue_binding_list: RwLock::new(KeyedTable::new()),
+            mbs_binding_list: RwLock::new(KeyedTable::new()),
             notify_failures: RwLock::new(HashMap::new()),
             subscription_list: RwLock::new(HashMap::new()),
         }
     }
 
+    /// Initialize with room for `max_sess` PDU session bindings and the default for
+    /// the other kinds.
     pub fn init(&mut self, max_sess: usize) {
+        self.init_with(BindingLimits {
+            pdu_session: max_sess,
+            ..Default::default()
+        });
+    }
+
+    /// Initialize with these limits.
+    pub fn init_with(&mut self, limits: BindingLimits) {
         if self.initialized.load(Ordering::SeqCst) {
             return;
         }
-        self.max_num_of_sess = max_sess;
+        self.limits = limits;
         self.initialized.store(true, Ordering::SeqCst);
-        log::info!("BSF context initialized with max {max_sess} sessions");
+        log::info!("BSF context initialized with {limits:?}");
+    }
+
+    /// The most bindings held of each kind.
+    pub fn limits(&self) -> BindingLimits {
+        self.limits
     }
 
     pub fn fini(&mut self) {
@@ -939,7 +1084,7 @@ impl BsfContext {
         &self,
         ipv4addr_string: Option<&str>,
         ipv6prefix_string: Option<&str>,
-    ) -> Option<BsfSess> {
+    ) -> Result<BsfSess, BindingRefused> {
         self.sess_add_binding(ipv4addr_string, ipv6prefix_string, None)
     }
 
@@ -952,65 +1097,37 @@ impl BsfContext {
         ipv4addr_string: Option<&str>,
         ipv6prefix_string: Option<&str>,
         mac_addr48: Option<&str>,
-    ) -> Option<BsfSess> {
+    ) -> Result<BsfSess, BindingRefused> {
         if ipv4addr_string.is_none() && ipv6prefix_string.is_none() && mac_addr48.is_none() {
             log::error!("At least one of IPv4 address, IPv6 prefix, or MAC address is required");
-            return None;
+            return Err(BindingRefused::Address);
         }
 
-        let mut sess_list = self.sess_list.write().ok()?;
+        let mut sess_list = self.sess_list.write().unwrap_or_else(|e| e.into_inner());
 
-        if sess_list.len() >= self.max_num_of_sess {
+        if sess_list.len() >= self.limits.pdu_session {
             log::error!(
-                "Maximum number of sessions [{}] reached",
-                self.max_num_of_sess
+                "PDU session binding refused: {} are already held",
+                self.limits.pdu_session
             );
-            return None;
+            return Err(BindingRefused::Full);
         }
 
         let id = self.next_sess_id.fetch_add(1, Ordering::SeqCst) as u64;
         let mut sess = BsfSess::new(id);
 
-        // Set IPv4 address
-        if let Some(ipv4) = ipv4addr_string {
-            if !sess.set_ipv4addr(ipv4) {
-                return None;
-            }
-            // Add to IPv4 hash
-            if let (Ok(mut hash), Some(addr)) = (self.ipv4addr_hash.write(), sess.ipv4addr) {
-                hash.insert(addr, id);
-            }
+        if ipv4addr_string.is_some_and(|v| !sess.set_ipv4addr(v))
+            || ipv6prefix_string.is_some_and(|v| !sess.set_ipv6prefix(v))
+            || mac_addr48.is_some_and(|v| !sess.set_mac_addr48(v))
+        {
+            return Err(BindingRefused::Address);
         }
-
-        // Set IPv6 prefix
-        if let Some(ipv6) = ipv6prefix_string {
-            if !sess.set_ipv6prefix(ipv6) {
-                return None;
-            }
-            // Add to IPv6 hash
-            if let (Ok(mut hash), Some(ref prefix)) =
-                (self.ipv6prefix_hash.write(), &sess.ipv6prefix)
-            {
-                hash.insert(prefix.hash_key(), id);
-            }
-        }
-
-        // Set MAC address
-        if let Some(mac) = mac_addr48 {
-            if !sess.set_mac_addr48(mac) {
-                return None;
-            }
-            if let (Ok(mut hash), Some(ref m)) = (self.mac_hash.write(), &sess.mac_addr48) {
-                hash.insert(m.clone(), id);
-            }
-        }
-
-        sess_list.insert(id, sess.clone());
+        sess_list.put(sess.clone());
         log::debug!(
             "BSF session added (id={id}, ipv4={ipv4addr_string:?}, ipv6={ipv6prefix_string:?}, mac={mac_addr48:?})"
         );
 
-        Some(sess)
+        Ok(sess)
     }
 
     /// Remove session
@@ -1033,70 +1150,35 @@ impl BsfContext {
         let Ok(mut sess_list) = self.sess_list.write() else {
             return Ok(None);
         };
-        match sess_list.get(&id) {
+        match sess_list.get(id) {
             Some(current) => check(current)?,
             None => return Ok(None),
         }
-
-        if let Some(sess) = sess_list.remove(&id) {
-            // #1877 (R27 on #1976): an address index entry goes only when it still
-            // names THIS binding. A newer binding for the same UE address (a PDU
-            // session re-established with a new SM policy) re-pointed it, and an
-            // unconditional remove dropped the newer binding from discovery by UE
-            // address (TS 29.521 §5.2.2.4) while it stayed stored.
-            if let (Ok(mut hash), Some(addr)) = (self.ipv4addr_hash.write(), sess.ipv4addr) {
-                if hash.get(&addr) == Some(&id) {
-                    hash.remove(&addr);
-                }
-            }
-            if let (Ok(mut hash), Some(ref prefix)) =
-                (self.ipv6prefix_hash.write(), &sess.ipv6prefix)
-            {
-                let key = prefix.hash_key();
-                if hash.get(&key) == Some(&id) {
-                    hash.remove(&key);
-                }
-            }
-            if let (Ok(mut hash), Some(ref mac)) = (self.mac_hash.write(), &sess.mac_addr48) {
-                if hash.get(mac) == Some(&id) {
-                    hash.remove(mac);
-                }
-            }
-            log::debug!("BSF session removed (id={id})");
-            return Ok(Some(sess));
-        }
-        Ok(None)
+        log::debug!("BSF session removed (id={id})");
+        Ok(sess_list.remove(id))
     }
 
     /// Remove all sessions
     pub fn sess_remove_all(&self) {
-        if let (Ok(mut sess_list), Ok(mut ipv4_hash), Ok(mut ipv6_hash), Ok(mut mac_hash)) = (
-            self.sess_list.write(),
-            self.ipv4addr_hash.write(),
-            self.ipv6prefix_hash.write(),
-            self.mac_hash.write(),
-        ) {
-            sess_list.clear();
-            ipv4_hash.clear();
-            ipv6_hash.clear();
-            mac_hash.clear();
+        if let Ok(mut list) = self.sess_list.write() {
+            *list = SessTable::new();
         }
         if let Ok(mut list) = self.ue_binding_list.write() {
-            list.clear();
+            *list = KeyedTable::new();
         }
         if let Ok(mut list) = self.mbs_binding_list.write() {
-            list.clear();
+            *list = KeyedTable::new();
         }
     }
 
     /// Find session by MAC address (any accepted format)
     pub fn sess_find_by_mac(&self, mac: &str) -> Option<BsfSess> {
         let canonical = normalize_mac(mac)?;
-        let mac_hash = self.mac_hash.read().ok()?;
-        let sess_id = *mac_hash.get(&canonical)?;
-        drop(mac_hash);
-        let sess_list = self.sess_list.read().ok()?;
-        sess_list.get(&sess_id).cloned()
+        self.sess_list
+            .read()
+            .ok()?
+            .newest_of_mac(&canonical)
+            .cloned()
     }
 
     /// Find all non-expired sessions matching a discovery filter (TS 29.521
@@ -1106,8 +1188,11 @@ impl BsfContext {
             Ok(l) => l,
             Err(_) => return Vec::new(),
         };
-        let matches: Vec<BsfSess> = sess_list
-            .values()
+        let candidates = sess_list
+            .candidates(filter)
+            .unwrap_or_else(|| sess_list.values().collect());
+        let matches: Vec<BsfSess> = candidates
+            .into_iter()
             .filter(|s| !s.is_expired(now) && s.matches(filter))
             .cloned()
             .collect();
@@ -1159,42 +1244,95 @@ impl BsfContext {
         removed
     }
 
+    /// The bindings whose PCF is to be asked at `now` whether they are still valid
+    /// (#3009), at most `max_batches` callback URIs with one batch each. Their next
+    /// question is moved to the retry time, so one that is not answered comes again.
+    pub fn take_stale_batches(&self, now: i64, max_batches: usize) -> Vec<crate::stale::Batch> {
+        let Ok(sess_list) = self.sess_list.read() else {
+            return Vec::new();
+        };
+        let mut batches: HashMap<String, Vec<String>> = HashMap::new();
+        let mut taken = Vec::new();
+        for sess in sess_list.values() {
+            if sess.is_expired(now) || sess.stale_check_at.is_none_or(|at| at > now) {
+                continue;
+            }
+            let Some(CleanUpCallback(uri)) = &sess.clean_up_callback else {
+                continue;
+            };
+            if batches.len() >= max_batches && !batches.contains_key(uri) {
+                continue;
+            }
+            let ids = batches.entry(uri.clone()).or_default();
+            if ids.len() < crate::stale::MAX_IDS {
+                ids.push(sess.binding_id.clone());
+                taken.push((sess.id, sess.unanswered_since.unwrap_or(now)));
+            }
+        }
+        drop(sess_list);
+        // Most passes take none, and then no lookup waits for this one.
+        if !taken.is_empty() {
+            if let Ok(mut sess_list) = self.sess_list.write() {
+                for (id, since) in taken {
+                    let retry = crate::stale::next_retry(now);
+                    sess_list.set_stale_check(id, Some(retry), Some(since));
+                }
+            }
+        }
+        batches
+            .into_iter()
+            .map(|(uri, ids)| crate::stale::Batch { uri, ids })
+            .collect()
+    }
+
+    /// The PCF said at `now` that these bindings are valid: the registration
+    /// expiration time starts again (TS 29.521 §4.2.8.2).
+    pub fn confirm_bindings(&self, binding_ids: &[String], now: i64) {
+        let Ok(mut sess_list) = self.sess_list.write() else {
+            return;
+        };
+        for id in binding_ids {
+            if let Some(id) = sess_list.by_binding_id(id).map(|s| s.id) {
+                sess_list.set_stale_check(id, crate::stale::next_check(now), None);
+            }
+        }
+    }
+
+    /// How many bindings the PCF has not confirmed for [`crate::stale::UNANSWERED_SECS`]
+    /// after it was first asked (#3009).
+    pub fn unanswered_count(&self, now: i64) -> usize {
+        let Ok(sess_list) = self.sess_list.read() else {
+            return 0;
+        };
+        let long = |since: i64| now - since >= crate::stale::UNANSWERED_SECS;
+        sess_list
+            .values()
+            .filter(|s| s.unanswered_since.is_some_and(long))
+            .count()
+    }
+
     /// Find session by pool index
     pub fn sess_find(&self, index: u64) -> Option<BsfSess> {
         let sess_list = self.sess_list.read().ok()?;
-        sess_list.get(&index).cloned()
+        sess_list.get(index).cloned()
     }
 
     /// Find session by binding ID
     pub fn sess_find_by_binding_id(&self, binding_id: &str) -> Option<BsfSess> {
-        let index: u64 = binding_id.parse().ok()?;
-        self.sess_find(index)
+        let sess_list = self.sess_list.read().ok()?;
+        sess_list.by_binding_id(binding_id).cloned()
     }
 
     /// Find session by IPv4 address string
     pub fn sess_find_by_ipv4addr(&self, ipv4addr_string: &str) -> Option<BsfSess> {
         let addr: Ipv4Addr = ipv4addr_string.parse().ok()?;
-        let addr_u32 = u32::from(addr);
-
-        // Lock order sess_list < ipv4addr_hash (matches sess_add_binding/sess_remove,
-        // which hold sess_list while inserting into the hash). Acquiring the hash
-        // before sess_list would be an AB-BA deadlock vs sess_add_binding.
-        let sess_list = self.sess_list.read().ok()?;
-        let ipv4_hash = self.ipv4addr_hash.read().ok()?;
-        let sess_id = ipv4_hash.get(&addr_u32)?;
-        sess_list.get(sess_id).cloned()
+        self.sess_list.read().ok()?.newest_of_ipv4(addr).cloned()
     }
 
     /// Find session by IPv6 prefix string
     pub fn sess_find_by_ipv6prefix(&self, ipv6prefix_string: &str) -> Option<BsfSess> {
         let prefix = Ipv6Prefix::from_string(ipv6prefix_string)?;
-        let key = prefix.hash_key();
-
-        // Lock order sess_list < ipv6prefix_hash (matches sess_add_binding/sess_remove).
-        let sess_list = self.sess_list.read().ok()?;
-        let ipv6_hash = self.ipv6prefix_hash.read().ok()?;
-        let sess_id = ipv6_hash.get(&key)?;
-        sess_list.get(sess_id).cloned()
+        self.sess_list.read().ok()?.newest_of_ipv6(&prefix).cloned()
     }
 
     /// Find session by S-NSSAI and DNN
@@ -1215,121 +1353,27 @@ impl BsfContext {
     /// Update session in the context
     pub fn sess_update(&self, sess: &BsfSess) -> bool {
         if let Ok(mut sess_list) = self.sess_list.write() {
-            if let Some(existing) = sess_list.get_mut(&sess.id) {
+            if let Some(existing) = sess_list.get(sess.id) {
                 // #1937: a pool id freed and reused by another PCF's binding
                 // while this update ran is not overwritten with the old one.
                 // A fresh register sets the owner of an ownerless record.
                 if existing.owner.is_some() && existing.owner != sess.owner {
                     return false;
                 }
-                *existing = sess.clone();
+                sess_list.put(sess.clone());
                 return true;
             }
         }
         false
     }
 
-    /// Set or clear a binding's UE IPv4 address, keeping the `ipv4addr_hash`
-    /// lookup index consistent (bsfd-10).
-    ///
-    /// `Some(addr)` parses and sets the address, removing the old hash key and
-    /// inserting the new one; `None` clears the address (and, per
-    /// TS 29.521 §4.2.5.2, the dependent `ipDomain`) and drops the old hash key.
-    /// Returns `false` only when a provided address fails to parse (the session
-    /// is left unchanged in that case).
-    pub fn set_ue_ipv4(&self, sess: &mut BsfSess, value: Option<&str>) -> bool {
-        let old = sess.ipv4addr;
-        match value {
-            Some(v) => {
-                if !sess.set_ipv4addr(v) {
-                    return false;
-                }
-                if let Ok(mut hash) = self.ipv4addr_hash.write() {
-                    if let Some(o) = old {
-                        hash.remove(&o);
-                    }
-                    if let Some(addr) = sess.ipv4addr {
-                        hash.insert(addr, sess.id);
-                    }
-                }
-            }
-            None => {
-                sess.ipv4addr = None;
-                sess.ipv4addr_string = None;
-                // ipv4 removal also clears ipDomain (TS 29.521 §4.2.5.2).
-                sess.ip_domain = None;
-                if let (Ok(mut hash), Some(o)) = (self.ipv4addr_hash.write(), old) {
-                    hash.remove(&o);
-                }
-            }
-        }
-        true
-    }
-
-    /// Set or clear a binding's UE IPv6 prefix, keeping the `ipv6prefix_hash`
-    /// lookup index consistent (bsfd-10).
-    pub fn set_ue_ipv6(&self, sess: &mut BsfSess, value: Option<&str>) -> bool {
-        let old_key = sess.ipv6prefix.as_ref().map(|p| p.hash_key());
-        match value {
-            Some(v) => {
-                if !sess.set_ipv6prefix(v) {
-                    return false;
-                }
-                if let Ok(mut hash) = self.ipv6prefix_hash.write() {
-                    if let Some(k) = old_key {
-                        hash.remove(&k);
-                    }
-                    if let Some(ref p) = sess.ipv6prefix {
-                        hash.insert(p.hash_key(), sess.id);
-                    }
-                }
-            }
-            None => {
-                sess.ipv6prefix = None;
-                sess.ipv6prefix_string = None;
-                if let (Ok(mut hash), Some(k)) = (self.ipv6prefix_hash.write(), old_key) {
-                    hash.remove(&k);
-                }
-            }
-        }
-        true
-    }
-
-    /// Set or clear a binding's UE MAC address, keeping the `mac_hash` lookup
-    /// index consistent (bsfd-10).
-    pub fn set_ue_mac(&self, sess: &mut BsfSess, value: Option<&str>) -> bool {
-        let old = sess.mac_addr48.clone();
-        match value {
-            Some(v) => {
-                if !sess.set_mac_addr48(v) {
-                    return false;
-                }
-                if let Ok(mut hash) = self.mac_hash.write() {
-                    if let Some(ref o) = old {
-                        hash.remove(o);
-                    }
-                    if let Some(ref m) = sess.mac_addr48 {
-                        hash.insert(m.clone(), sess.id);
-                    }
-                }
-            }
-            None => {
-                sess.mac_addr48 = None;
-                if let (Ok(mut hash), Some(ref o)) = (self.mac_hash.write(), old) {
-                    hash.remove(o);
-                }
-            }
-        }
-        true
-    }
-
     /// Get session load percentage
     pub fn get_sess_load(&self) -> i32 {
         let sess_count = self.sess_list.read().map(|l| l.len()).unwrap_or(0);
-        if self.max_num_of_sess == 0 {
+        if self.limits.pdu_session == 0 {
             return 0;
         }
-        ((sess_count * 100) / self.max_num_of_sess) as i32
+        ((sess_count * 100) / self.limits.pdu_session) as i32
     }
 
     /// Get session count
@@ -1350,14 +1394,13 @@ impl BsfContext {
         supi: &str,
     ) -> Option<BsfSess> {
         let sess_list = self.sess_list.read().ok()?;
-        for sess in sess_list.values() {
+        for sess in sess_list.of_supi(supi) {
             if sess
                 .dnn
                 .as_deref()
                 .is_some_and(|d| d.eq_ignore_ascii_case(dnn))
                 && sess.s_nssai.sst == snssai.sst
                 && sess.s_nssai.sd == snssai.sd
-                && sess.supi.as_deref() == Some(supi)
             {
                 return Some(sess.clone());
             }
@@ -1369,10 +1412,18 @@ impl BsfContext {
     // bsfd-11: pcf-ue-bindings CRUD
     // ------------------------------------------------------------------
 
-    pub fn ue_binding_add(&self, binding: PcfUeBinding) {
-        if let Ok(mut list) = self.ue_binding_list.write() {
-            list.insert(binding.binding_id.clone(), binding);
+    /// Store a new binding; `Err` when the table is full (#3011).
+    pub fn ue_binding_add(&self, binding: PcfUeBinding) -> Result<(), BindingRefused> {
+        let mut list = self
+            .ue_binding_list
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if list.len() >= self.limits.ue {
+            log::error!("UE binding refused: {} are already held", self.limits.ue);
+            return Err(BindingRefused::Full);
         }
+        list.put(binding);
+        Ok(())
     }
 
     pub fn ue_binding_find_by_id(&self, id: &str) -> Option<PcfUeBinding> {
@@ -1387,17 +1438,22 @@ impl BsfContext {
         supi: Option<&str>,
         gpsi: Option<&str>,
     ) -> Vec<PcfUeBinding> {
-        match self.ue_binding_list.read() {
-            Ok(list) => list
-                .values()
-                .filter(|b| {
-                    supi.is_none_or(|s| b.supi.as_deref() == Some(s))
-                        && gpsi.is_none_or(|g| b.gpsi.as_deref() == Some(g))
-                })
-                .cloned()
-                .collect(),
-            Err(_) => Vec::new(),
-        }
+        let Ok(list) = self.ue_binding_list.read() else {
+            return Vec::new();
+        };
+        let key = supi.map(ue_supi_key).or_else(|| gpsi.map(ue_gpsi_key));
+        let candidates: Vec<&PcfUeBinding> = match key {
+            Some(key) => list.with_key(&key).collect(),
+            None => list.values().collect(),
+        };
+        candidates
+            .into_iter()
+            .filter(|b| {
+                supi.is_none_or(|s| b.supi.as_deref() == Some(s))
+                    && gpsi.is_none_or(|g| b.gpsi.as_deref() == Some(g))
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn ue_binding_remove(&self, id: &str) -> Option<PcfUeBinding> {
@@ -1423,8 +1479,8 @@ impl BsfContext {
 
     pub fn ue_binding_update(&self, binding: &PcfUeBinding) -> bool {
         if let Ok(mut list) = self.ue_binding_list.write() {
-            if let Some(existing) = list.get_mut(&binding.binding_id) {
-                *existing = binding.clone();
+            if list.get(&binding.binding_id).is_some() {
+                list.put(binding.clone());
                 return true;
             }
         }
@@ -1435,10 +1491,18 @@ impl BsfContext {
     // bsfd-12: pcf-mbs-bindings CRUD
     // ------------------------------------------------------------------
 
-    pub fn mbs_binding_add(&self, binding: PcfMbsBinding) {
-        if let Ok(mut list) = self.mbs_binding_list.write() {
-            list.insert(binding.binding_id.clone(), binding);
+    /// Store a new binding; `Err` when the table is full (#3011).
+    pub fn mbs_binding_add(&self, binding: PcfMbsBinding) -> Result<(), BindingRefused> {
+        let mut list = self
+            .mbs_binding_list
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if list.len() >= self.limits.mbs {
+            log::error!("MBS binding refused: {} are already held", self.limits.mbs);
+            return Err(BindingRefused::Full);
         }
+        list.put(binding);
+        Ok(())
     }
 
     pub fn mbs_binding_find_by_id(&self, id: &str) -> Option<PcfMbsBinding> {
@@ -1458,11 +1522,7 @@ impl BsfContext {
             return Vec::new();
         };
         match self.mbs_binding_list.read() {
-            Ok(list) => list
-                .values()
-                .filter(|b| mbs_session_key(&b.mbs_session_id).as_deref() == Some(want.as_str()))
-                .cloned()
-                .collect(),
+            Ok(list) => list.with_key(&want).cloned().collect(),
             Err(_) => Vec::new(),
         }
     }
@@ -1490,8 +1550,8 @@ impl BsfContext {
 
     pub fn mbs_binding_update(&self, binding: &PcfMbsBinding) -> bool {
         if let Ok(mut list) = self.mbs_binding_list.write() {
-            if let Some(existing) = list.get_mut(&binding.binding_id) {
-                *existing = binding.clone();
+            if list.get(&binding.binding_id).is_some() {
+                list.put(binding.clone());
                 return true;
             }
         }
@@ -1505,28 +1565,13 @@ impl BsfContext {
     /// Re-populates every lookup hash (including MAC) and advances the
     /// session-id allocator past the loaded id to avoid collisions.
     pub fn install_loaded_binding(&self, mut sess: BsfSess) {
-        // #2084: a binding is installed with a deadline. One created with the default
-        // TTL had it only as an in-memory timer, which a restart does not restore, and
-        // `sweep_expired` reads `expiry_epoch` alone: such a binding lived for good and
-        // counted against `max_sess`. It gets the default TTL from now (its creation
-        // time is not stored).
-        sess.expiry_epoch.get_or_insert_with(|| {
-            now_epoch() + crate::timer::defaults::BINDING_EXPIRY.as_secs() as i64
-        });
+        // #3009: its PCF is asked about it; age alone does not remove it.
+        if sess.clean_up_callback.is_some() {
+            sess.stale_check_at = crate::stale::next_check(now_epoch());
+        }
         let id = sess.id;
-        if let (Ok(mut ipv4_hash), Some(addr)) = (self.ipv4addr_hash.write(), sess.ipv4addr) {
-            ipv4_hash.insert(addr, id);
-        }
-        if let (Ok(mut ipv6_hash), Some(ref prefix)) =
-            (self.ipv6prefix_hash.write(), &sess.ipv6prefix)
-        {
-            ipv6_hash.insert(prefix.hash_key(), id);
-        }
-        if let (Ok(mut mac_hash), Some(ref mac)) = (self.mac_hash.write(), &sess.mac_addr48) {
-            mac_hash.insert(mac.clone(), id);
-        }
         if let Ok(mut sess_list) = self.sess_list.write() {
-            sess_list.insert(id, sess);
+            sess_list.put(sess);
         }
         // Keep the allocator ahead of restored ids.
         let mut current = self.next_sess_id.load(Ordering::SeqCst);
@@ -1621,6 +1666,9 @@ pub fn sess_to_doc(sess: &BsfSess) -> nextgcore_dbi::mongodb::bson::Document {
     if let Some(ref v) = sess.owner {
         d.insert("owner", v);
     }
+    if let Some(CleanUpCallback(ref v)) = sess.clean_up_callback {
+        d.insert("clean_up_callback", v);
+    }
     if let Some(ref v) = sess.pcf_diam_realm {
         d.insert("pcf_diam_realm", v);
     }
@@ -1708,6 +1756,9 @@ pub fn doc_to_sess(doc: &nextgcore_dbi::mongodb::bson::Document) -> BsfSess {
     }
     if let Ok(v) = doc.get_str("owner") {
         sess.owner = Some(v.to_string());
+    }
+    if let Ok(v) = doc.get_str("clean_up_callback") {
+        sess.clean_up_callback = Some(CleanUpCallback(v.to_string()));
     }
     if let Ok(v) = doc.get_str("pcf_diam_realm") {
         sess.pcf_diam_realm = Some(v.to_string());
@@ -1851,6 +1902,14 @@ pub fn bsf_self() -> Arc<RwLock<BsfContext>> {
     GLOBAL_BSF_CONTEXT
         .get_or_init(|| Arc::new(RwLock::new(BsfContext::new())))
         .clone()
+}
+
+/// Initialize the global BSF context with these limits (#3011).
+pub fn bsf_context_init_with(limits: BindingLimits) {
+    let ctx = bsf_self();
+    if let Ok(mut context) = ctx.write() {
+        context.init_with(limits);
+    };
 }
 
 /// Initialize the global BSF context
@@ -2136,6 +2195,106 @@ mod tests {
         assert_eq!(found.unwrap().id, sess.id);
     }
 
+    /// #3010: a binding id of an earlier process names no binding of this one, and
+    /// an id cannot be derived from another.
+    #[test]
+    fn a_binding_id_is_not_given_again_after_a_restart_3010() {
+        let mut before = BsfContext::new();
+        before.init(100);
+        let old = before
+            .sess_add_by_ip_address(Some("10.30.10.1"), None)
+            .unwrap();
+        let mut after = BsfContext::new();
+        after.init(100);
+        let new = after
+            .sess_add_by_ip_address(Some("10.30.10.2"), None)
+            .unwrap();
+
+        assert_ne!(old.binding_id, new.binding_id);
+        assert!(after.sess_find_by_binding_id(&old.binding_id).is_none());
+        assert!(after.sess_find_by_binding_id("1").is_none());
+        assert_eq!(
+            after.sess_find_by_binding_id(&new.binding_id).map(|s| s.id),
+            Some(new.id)
+        );
+        after.sess_remove(new.id);
+        assert!(after.sess_find_by_binding_id(&new.binding_id).is_none());
+    }
+
+    /// A create refused for one bad address leaves the binding that holds the other
+    /// address discoverable by it.
+    #[test]
+    fn a_refused_create_does_not_touch_the_indexes_3010() {
+        let mut ctx = BsfContext::new();
+        ctx.init(100);
+        let held = ctx
+            .sess_add_by_ip_address(Some("10.30.10.3"), None)
+            .unwrap();
+        assert_eq!(
+            ctx.sess_add_by_ip_address(Some("10.30.10.3"), Some("not-a-prefix"))
+                .err(),
+            Some(BindingRefused::Address)
+        );
+        assert_eq!(
+            ctx.sess_find_by_ipv4addr("10.30.10.3").map(|s| s.id),
+            Some(held.id)
+        );
+    }
+
+    /// #3011: each table refuses a create at its own limit, says that it is full, and
+    /// takes one again after a removal.
+    #[test]
+    fn each_table_has_its_own_limit_3011() {
+        let mut ctx = BsfContext::new();
+        assert_eq!(ctx.limits(), BindingLimits::default());
+        ctx.init_with(BindingLimits {
+            pdu_session: 2,
+            ue: 1,
+            mbs: 1,
+        });
+        let add = |n: u8| ctx.sess_add_by_ip_address(Some(&format!("10.30.11.{n}")), None);
+        let first = add(1).unwrap();
+        add(2).unwrap();
+        assert_eq!(ctx.get_sess_load(), 100);
+        assert_eq!(add(3).err(), Some(BindingRefused::Full));
+        assert_eq!(ctx.sess_count(), 2);
+        ctx.sess_remove(first.id);
+        assert!(add(3).is_ok());
+
+        let ue = |id: &str| PcfUeBinding {
+            binding_id: id.to_string(),
+            supi: None,
+            gpsi: None,
+            pcf_fqdn: None,
+            pcf_ip: Vec::new(),
+            pcf_id: None,
+            pcf_set_id: None,
+            bind_level: None,
+            recovery_time: None,
+            management_features: 0,
+            owner: None,
+        };
+        assert!(ctx.ue_binding_add(ue("a")).is_ok());
+        assert_eq!(ctx.ue_binding_add(ue("b")), Err(BindingRefused::Full));
+        assert_eq!(ctx.ue_binding_count(), 1);
+
+        let mbs = |id: &str| PcfMbsBinding {
+            binding_id: id.to_string(),
+            mbs_session_id: serde_json::json!({ "ssm": id }),
+            pcf_fqdn: None,
+            pcf_ip: Vec::new(),
+            pcf_id: None,
+            pcf_set_id: None,
+            bind_level: None,
+            recovery_time: None,
+            management_features: 0,
+            owner: None,
+        };
+        assert!(ctx.mbs_binding_add(mbs("a")).is_ok());
+        assert_eq!(ctx.mbs_binding_add(mbs("b")), Err(BindingRefused::Full));
+        assert!(ctx.mbs_binding_find_by_id("b").is_none());
+    }
+
     #[test]
     fn test_get_sess_load() {
         let mut ctx = BsfContext::new();
@@ -2145,7 +2304,8 @@ mod tests {
 
         // Add 10 sessions
         for i in 0..10 {
-            ctx.sess_add_by_ip_address(Some(&format!("192.168.1.{i}")), None);
+            ctx.sess_add_by_ip_address(Some(&format!("192.168.1.{i}")), None)
+                .unwrap();
         }
 
         assert_eq!(ctx.get_sess_load(), 10); // 10/100 = 10%
@@ -2341,7 +2501,10 @@ mod tests {
         assert!(ctx.sess_find_by_mac("00-1b-44-11-3a-b7").is_none());
 
         // No address at all is rejected.
-        assert!(ctx.sess_add_binding(None, None, None).is_none());
+        assert_eq!(
+            ctx.sess_add_binding(None, None, None).err(),
+            Some(BindingRefused::Address)
+        );
     }
 
     #[test]
@@ -2513,6 +2676,31 @@ mod tests {
         assert_eq!(ctx.sess_find_matching(&f, now).len(), 1);
     }
 
+    /// #3161: a MAC address that is not one matches no binding. It matched every
+    /// binding without a MAC address.
+    #[test]
+    fn a_malformed_mac_address_matches_nothing_3161() {
+        assert!(!BsfSess::new(1).matches(&BindingFilter {
+            mac_addr48: Some("not-a-mac".to_string()),
+            ..Default::default()
+        }));
+    }
+
+    /// #3011: a removed binding, or a PATCH of one, leaves a newer binding for the same
+    /// address where a lookup finds it.
+    #[test]
+    fn a_change_of_an_old_binding_leaves_the_newer_one_found_3011() {
+        let mut ctx = BsfContext::new();
+        ctx.init(10);
+        let mut old = ctx.sess_add_by_ip_address(Some("10.45.3.1"), None).unwrap();
+        let new = ctx.sess_add_by_ip_address(Some("10.45.3.1"), None).unwrap();
+        assert!(old.set_ue_ipv4(Some("10.45.3.2")));
+        assert!(ctx.sess_update(&old));
+        let found = |ip: &str| ctx.sess_find_by_ipv4addr(ip).map(|s| s.id);
+        assert_eq!(found("10.45.3.1"), Some(new.id));
+        assert_eq!(found("10.45.3.2"), Some(old.id));
+    }
+
     #[test]
     fn test_context_rekey_ipv4() {
         let mut ctx = BsfContext::new();
@@ -2523,13 +2711,13 @@ mod tests {
         assert!(ctx.sess_find_by_ipv4addr("10.45.1.1").is_some());
 
         // Change A -> B: hash follows.
-        assert!(ctx.set_ue_ipv4(&mut sess, Some("10.45.1.2")));
+        assert!(sess.set_ue_ipv4(Some("10.45.1.2")));
         ctx.sess_update(&sess);
         assert!(ctx.sess_find_by_ipv4addr("10.45.1.1").is_none());
         assert!(ctx.sess_find_by_ipv4addr("10.45.1.2").is_some());
 
         // Clear: hash key dropped and ipDomain cleared.
-        assert!(ctx.set_ue_ipv4(&mut sess, None));
+        assert!(sess.set_ue_ipv4(None));
         ctx.sess_update(&sess);
         assert!(ctx.sess_find_by_ipv4addr("10.45.1.2").is_none());
         assert!(sess.ip_domain.is_none());
@@ -2537,7 +2725,7 @@ mod tests {
 
         // Invalid address leaves the session unchanged.
         let mut s2 = ctx.sess_add_by_ip_address(Some("10.45.1.3"), None).unwrap();
-        assert!(!ctx.set_ue_ipv4(&mut s2, Some("not-an-ip")));
+        assert!(!s2.set_ue_ipv4(Some("not-an-ip")));
         assert_eq!(s2.ipv4addr_string.as_deref(), Some("10.45.1.3"));
     }
 
@@ -2550,13 +2738,13 @@ mod tests {
             .unwrap();
 
         // Re-key IPv6 prefix.
-        assert!(ctx.set_ue_ipv6(&mut sess, Some("2001:db8:1::/64")));
+        assert!(sess.set_ue_ipv6(Some("2001:db8:1::/64")));
         ctx.sess_update(&sess);
         assert!(ctx.sess_find_by_ipv6prefix("2001:db8::/64").is_none());
         assert!(ctx.sess_find_by_ipv6prefix("2001:db8:1::/64").is_some());
 
         // Clear MAC: mac_hash drops the key.
-        assert!(ctx.set_ue_mac(&mut sess, None));
+        assert!(sess.set_ue_mac(None));
         ctx.sess_update(&sess);
         assert!(ctx.sess_find_by_mac("aa-bb-cc-dd-ee-01").is_none());
         assert!(sess.mac_addr48.is_none());
@@ -2733,7 +2921,7 @@ mod tests {
             management_features: 0x1,
             owner: None,
         };
-        ctx.ue_binding_add(b.clone());
+        ctx.ue_binding_add(b.clone()).unwrap();
 
         // Find by ID.
         assert!(ctx.ue_binding_find_by_id("ue-1").is_some());
@@ -2795,7 +2983,7 @@ mod tests {
             management_features: 0x1,
             owner: None,
         };
-        ctx.mbs_binding_add(b1.clone());
+        ctx.mbs_binding_add(b1.clone()).unwrap();
 
         // Find by id.
         assert!(ctx.mbs_binding_find_by_id("mbs-1").is_some());
@@ -2817,7 +3005,7 @@ mod tests {
             management_features: 0x1,
             owner: None,
         };
-        ctx.mbs_binding_add(b2);
+        ctx.mbs_binding_add(b2).unwrap();
         assert_eq!(ctx.mbs_binding_find_by_mbs_session_id(&id_abc).len(), 2);
 
         // Remove one; only one left.
@@ -2899,45 +3087,96 @@ mod tests {
         );
     }
 
-    /// #2084: a binding loaded with no deadline (created with the default TTL, whose
-    /// timer a restart does not restore) gets one, the default TTL from now, and is
-    /// swept at it. A loaded deadline is kept.
-    ///
-    /// REVERT-VERIFIED: with `install_loaded_binding` not filling `expiry_epoch`, this
-    /// fails: the binding has no deadline and is never swept.
+    /// #3009: a loaded binding is not removed by age. One with a callback is due
+    /// for a question to its PCF; one with an `expiry` of its PCF goes at that time.
     #[test]
-    fn a_loaded_binding_without_a_deadline_is_swept_at_the_default_ttl_2084() {
+    fn a_loaded_binding_is_not_removed_by_age_3009() {
         let mut ctx = BsfContext::new();
         ctx.init(100);
-        let ttl = crate::timer::defaults::BINDING_EXPIRY.as_secs() as i64;
-        let mut timerless = BsfSess::new(11);
-        timerless.binding_id = "11".to_string();
-        timerless.set_ipv4addr("10.45.20.84");
+        let now = now_epoch();
+        let year = 365 * 86_400;
+        let mut plain = BsfSess::new(11);
+        plain.set_ipv4addr("10.45.20.84");
         let mut dated = BsfSess::new(12);
-        dated.binding_id = "12".to_string();
-        let dated_deadline = now_epoch() + 10 * ttl;
-        dated.expiry_epoch = Some(dated_deadline);
-        let before = now_epoch();
-        ctx.install_loaded_binding(timerless);
-        ctx.install_loaded_binding(dated);
+        dated.expiry_epoch = Some(now + 100);
+        let mut asked = BsfSess::new(13);
+        asked.clean_up_callback = Some(CleanUpCallback("http://pcf:7777/x/t".to_string()));
+        let dated_id = dated.binding_id.clone();
+        for sess in [plain, dated, asked] {
+            ctx.install_loaded_binding(sess);
+        }
+        assert!(ctx.sweep_expired(now).is_empty(), "nothing is due yet");
+        assert_eq!(ctx.sweep_expired(now + year), vec![dated_id]);
+        assert!(ctx
+            .sess_find(11)
+            .is_some_and(|s| s.stale_check_at.is_none()));
+        assert!(ctx
+            .sess_find(13)
+            .is_some_and(|s| s.stale_check_at.is_some()));
+    }
 
-        let deadline = ctx.sess_find(11).and_then(|s| s.expiry_epoch);
-        assert!(
-            deadline.is_some_and(|d| d >= before + ttl && d <= now_epoch() + ttl),
-            "the default TTL from now: {deadline:?}"
-        );
-        assert_eq!(
-            ctx.sess_find(12).and_then(|s| s.expiry_epoch),
-            Some(dated_deadline),
-            "a loaded deadline is kept"
-        );
-        assert!(ctx.sweep_expired(before).is_empty(), "nothing is due yet");
-        assert_eq!(
-            ctx.sweep_expired(now_epoch() + ttl + 1),
-            vec!["11".to_string()],
-            "swept at its deadline, not kept for good"
-        );
-        assert!(ctx.sess_find(12).is_some());
+    /// #3009: a binding whose PCF does not answer is counted after an hour of
+    /// questions, and no longer once the PCF confirms it.
+    #[test]
+    fn a_binding_without_an_answer_is_counted_3009() {
+        let mut ctx = BsfContext::new();
+        ctx.init(10);
+        let now = now_epoch();
+        let mut sess = ctx
+            .sess_add_by_ip_address(Some("10.30.9.20"), None)
+            .unwrap();
+        sess.set_clean_up_callback(Some("http://pcf:7777/x/t"));
+        sess.stale_check_at = Some(now);
+        assert!(ctx.sess_update(&sess));
+        let hour = crate::stale::UNANSWERED_SECS;
+        assert_eq!(ctx.take_stale_batches(now, 1).len(), 1);
+        assert_eq!(ctx.take_stale_batches(now + 600, 1).len(), 1, "again");
+        assert_eq!(ctx.unanswered_count(now + hour - 1), 0);
+        assert_eq!(ctx.unanswered_count(now + hour), 1);
+        ctx.confirm_bindings(&[sess.binding_id], now + hour);
+        assert_eq!(ctx.unanswered_count(now + hour), 0);
+    }
+
+    /// #3009: the questions are bounded: one batch per callback URI, at most
+    /// `MAX_IDS` ids in it, at most the given number of URIs. What is left over is
+    /// still due; what was taken comes again at the retry time.
+    #[test]
+    fn stale_questions_are_bounded_3009() {
+        let mut ctx = BsfContext::new();
+        ctx.init(1000);
+        let now = now_epoch();
+        let due = |n: usize, uri: &str| {
+            let addr = format!("10.30.{}.{}", 90 + n / 250, n % 250);
+            let mut sess = ctx.sess_add_by_ip_address(Some(&addr), None).unwrap();
+            sess.set_clean_up_callback(Some(uri));
+            sess.stale_check_at = Some(now);
+            assert!(ctx.sess_update(&sess));
+        };
+        for n in 0..crate::stale::MAX_IDS + 1 {
+            due(n, "http://pcf-a:7777/x/t");
+        }
+        let first = ctx.take_stale_batches(now, 4);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].ids.len(), crate::stale::MAX_IDS);
+        let second = ctx.take_stale_batches(now, 4);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].ids.len(), 1, "the one left over");
+        assert!(ctx.take_stale_batches(now, 4).is_empty(), "all are asked");
+
+        for n in 0..3 {
+            due(300 + n, &format!("http://pcf-{n}:7777/x/t"));
+        }
+        assert_eq!(ctx.take_stale_batches(now, 2).len(), 2);
+        assert_eq!(ctx.take_stale_batches(now, 2).len(), 1);
+
+        let retried: usize = ctx
+            .take_stale_batches(now + crate::stale::RETRY_SECS, 8)
+            .iter()
+            .map(|b| b.ids.len())
+            .sum();
+        assert_eq!(retried, crate::stale::MAX_IDS + 3, "one batch per URI");
+        let shown = format!("{:?}", ctx.sess_find(1).unwrap());
+        assert!(!shown.contains("pcf-a"), "the callback is not shown");
     }
 
     fn subscription_2084(n: usize, expiry: Option<&str>) -> BsfSubscription {

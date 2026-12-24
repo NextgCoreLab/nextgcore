@@ -3495,6 +3495,9 @@ pub fn build_pcf_binding_body_with(
                 b["pcfFqdn"] = serde_json::json!(fqdn);
             }
             b["pcfId"] = serde_json::json!(info.nf_instance_id);
+            // #3009: the BSF asks here whether the binding is still valid.
+            b["suppFeat"] = serde_json::json!(crate::bsf_cleanup::BINDING_SUPP_FEAT);
+            b["cleanUpCallbackUri"] = serde_json::json!(crate::bsf_cleanup::callback_uri(info));
         }
         None => {
             log::warn!(

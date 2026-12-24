@@ -17,6 +17,7 @@ pub mod af_service_info; // #2842: an app session's service information and its 
 #[cfg(feature = "ambr-override")]
 pub mod ambr_override;
 pub mod app;
+pub mod bsf_cleanup; // #3009: tells the BSF which bindings are still valid
 pub mod bsf_reconcile; // #1877: failed BSF binding deregistrations, retried until delivered
 /// nextgsim#465: the User Data Congestion Session-AMBR controller (demo-only).
 #[cfg(feature = "demo-d441a-congestion-loop")]

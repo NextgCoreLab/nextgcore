@@ -191,6 +191,12 @@ data:
         ue: 1024
         peer: 64
     bsf:
+      # Full tables of this size need about 60 MB, half of the pod's memory limit
+      # (bsf.yaml). Raise both together (#3011).
+      limits:
+        pdu_session_bindings: 10000
+        ue_bindings: 10000
+        mbs_bindings: 10000
       sbi:
         server:
           - address: 0.0.0.0
