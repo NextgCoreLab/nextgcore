@@ -153,9 +153,12 @@ spec:
               readOnly: true
             - name: logs
               mountPath: /var/log/nextgcore
+          # 503 while it waits for MongoDB (#2964). On the metrics port: the kubelet
+          # speaks HTTP/1.1, the SBI listener HTTP/2 only.
           readinessProbe:
-            tcpSocket:
-              port: 7777
+            httpGet:
+              path: /ready
+              port: metrics
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:

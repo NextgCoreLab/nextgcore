@@ -513,6 +513,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   of its token. The token for a pull is issued for that one NF instance and sent over https only. A
   received context is stored when its `cntxId` and `eecId` are the ones asked for, and never replaces
   another EEC's; the query values are encoded.
+- **udrd opens a MongoDB that was not up when it started** (#2964). It tried once and then answered
+  every read of subscriber data 500 until it was restarted. It now tries until MongoDB answers, and
+  registers with the NRF only then. Until then it answers every request 503, and is alive but not
+  ready (`GET /ready` is 503, which the Kubernetes readiness probe asks on the metrics port). A
+  `db_uri` that is not a MongoDB URI fails startup, so correct one that is there without effect, or
+  remove it. A UDR with neither `db_uri` nor `DB_URI` serves and registers as before.
 - **The SBI server's 413 has the TS 29.500 cause** (#2481). When a request body is over the
   server's limit (1 MiB by default, 64 KiB in senfd), every NF answers 413 with the ProblemDetails
   cause `MAX_JSON_SIZE_EXCEEDED` and title "Content Too Large" (TS 29.500 Table 5.2.7.2-1). Before,
