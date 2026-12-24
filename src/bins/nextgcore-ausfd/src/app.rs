@@ -1519,12 +1519,23 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
         Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
     };
 
-    let eap_payload = eap_session
-        .get("eapPayload")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    // TS 29.509 Table 6.1.6.2.7-1: mandatory, and null when the UE gave no EAP
+    // packet (#2647).
+    let eap_payload = match eap_session.get("eapPayload") {
+        Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(payload)) => Some(payload.as_str()),
+        _ => {
+            return send_bad_request(
+                "eapPayload is missing or not a string",
+                Some("INVALID_REQUEST"),
+            )
+        }
+    };
 
-    log::info!("EAP Session: payload_len={}", eap_payload.len());
+    log::info!(
+        "EAP Session: payload_len={}",
+        eap_payload.map_or(0, str::len)
+    );
 
     // Find UE by auth context ID
     let ctx = ausf_self();
@@ -1548,6 +1559,24 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
         return refused;
     }
 
+    // An EAP session must have been initiated via POST /ue-authentications
+    let mut session = match ausf_ue.eap_session.clone() {
+        Some(s) => s,
+        None => {
+            return send_bad_request(
+                "No EAP-AKA' session for this authentication context",
+                Some("INVALID_EAP_SESSION"),
+            );
+        }
+    };
+
+    let Some(eap_payload) = eap_payload else {
+        log::warn!("[{}] No EAP packet from the UE", ausf_ue.ctx_id);
+        let eap_id = session.identifier;
+        ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
+        return end_eap_session(&ausf_ue, eap_id);
+    };
+
     // Decode EAP payload (base64)
     let eap_bytes = match nextgcore_crypt::base64::decode(eap_payload) {
         Some(bytes) => bytes,
@@ -1568,23 +1597,19 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
 
     log::debug!("EAP-AKA': code={eap_code}, id={eap_id}, type={eap_type}, subtype={eap_subtype}");
 
+    // #2647: a Nak (RFC 3748 §5.3), legacy or expanded, refuses EAP-AKA'. The
+    // AUSF has no other method to offer.
+    if eap_code == 2 && matches!(eap_type, 3 | 254) {
+        log::warn!("[{}] The UE refused EAP-AKA' with a Nak", ausf_ue.ctx_id);
+        ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
+        return end_eap_session(&ausf_ue, eap_id);
+    }
     if eap_type != 50 {
         return send_bad_request(
             &format!("Unsupported EAP type: {eap_type} (expected 50 for EAP-AKA')"),
             Some("UNSUPPORTED_EAP_TYPE"),
         );
     }
-
-    // An EAP session must have been initiated via POST /ue-authentications
-    let mut session = match ausf_ue.eap_session.clone() {
-        Some(s) => s,
-        None => {
-            return send_bad_request(
-                "No EAP-AKA' session for this authentication context",
-                Some("INVALID_EAP_SESSION"),
-            );
-        }
-    };
 
     let auth_ctx_id_owned = auth_ctx_id.to_string();
 
@@ -1661,8 +1686,13 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
 
             end_eap_session(&ausf_ue, eap_id)
         }
-        // Authentication-Reject (subtype=2)
-        2 => {
+        // Authentication-Reject (2) and Client-Error (14) end the exchange
+        // (RFC 4187 §6.3.1, TS 33.501 Annex F.2)
+        2 | 14 => {
+            log::warn!(
+                "[{}] EAP-AKA' ended by the UE, subtype {eap_subtype}",
+                ausf_ue.ctx_id
+            );
             ausf_ue.auth_result = crate::AuthResult::AuthenticationFailure;
             end_eap_session(&ausf_ue, eap_id)
         }
@@ -5008,6 +5038,74 @@ mod tests {
             *UDM_REFUSES_2644.lock().unwrap() = None;
             assert_eq!((suci.status, &cause_2642(&suci)[..]), av);
             assert_eq!(supi.status, 201);
+            udm.stop().await.ok();
+        })
+        .await
+        .expect("no hang");
+    }
+
+    /// #2647: no EAP packet from the UE, a Client-Error and a Nak end the
+    /// session: EAP-Failure, the stored result and one report to the UDM. A
+    /// body without `eapPayload` changes nothing.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn a_ue_that_gives_no_answer_ends_the_eap_session_2647() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(8, 8);
+        let send = |ctx_id: String, body: serde_json::Value| async move {
+            let req = amf_a_2642().with_body(body.to_string(), "application/json");
+            handle_eap_session(&ctx_id, &req).await
+        };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let udm = start_udm_2642().await;
+            discover_udm_2642().await;
+            for packet in [
+                None,
+                // Client-Error with AT_CLIENT_ERROR_CODE (22) 0
+                Some(&[2, 1, 0, 12, 50, 14, 0, 0, 22, 1, 0, 0][..]),
+                // Legacy Nak that asks for EAP-TLS (13), and an expanded Nak
+                Some(&[2, 1, 0, 6, 3, 13]),
+                Some(&[2, 1, 0, 12, 254, 0, 0, 0, 0, 0, 0, 3]),
+            ] {
+                let r = handle_ue_authentication(&authenticate_req_2642(SUPI_EAP)).await;
+                assert_eq!(r.status, 201, "{:?}", r.http.content);
+                let location = r.http.get_header("location").expect("Location");
+                let ctx_id = location.rsplit('/').next().unwrap().to_string();
+                let challenge = eap_packet_2643(&json_2643(&r)["5gAuthData"]);
+
+                for body in [
+                    serde_json::json!({}),
+                    serde_json::json!({"eapPayload": 1}),
+                    serde_json::json!({"eapPayload": ""}),
+                    // an EAP type that nobody asked for: Identity
+                    serde_json::json!({"eapPayload": "AgEABgEx"}),
+                ] {
+                    let r = send(ctx_id.clone(), body).await;
+                    assert_eq!(r.status, 400, "{:?}", r.http.content);
+                }
+                let result = || {
+                    let ausf = ausf_self();
+                    let ue = ausf.read().unwrap().ue_find_by_ctx_id(&ctx_id).unwrap();
+                    ue.auth_result
+                };
+                assert_eq!(result(), crate::AuthResult::AuthenticationOngoing);
+
+                let payload = packet.map(nextgcore_crypt::base64::encode);
+                let body = serde_json::json!({ "eapPayload": payload });
+                for _ in 0..2 {
+                    let r = send(ctx_id.clone(), body.clone()).await;
+                    assert_eq!(r.status, 200, "{packet:?}: {:?}", r.http.content);
+                    let r = json_2643(&r);
+                    assert_eq!(r["authResult"], "AUTHENTICATION_FAILURE", "{packet:?}");
+                    assert!(r.get("kSeaf").is_none() && r.get("supi").is_none());
+                    let failure = eap_packet_2643(&r["eapPayload"]);
+                    assert_eq!(failure, [4, challenge[1], 0, 4]);
+                }
+                assert_eq!(result(), crate::AuthResult::AuthenticationFailure);
+            }
+            assert_eq!(told_2642(4).await, [false; 4]);
             udm.stop().await.ok();
         })
         .await
