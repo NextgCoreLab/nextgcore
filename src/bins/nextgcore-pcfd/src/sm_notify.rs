@@ -13,7 +13,7 @@
 //!   ([`crate::rule_status`]), also when it refused them since the first attempt.
 //! - What was removed is kept on the session ([`SmRemovals`]) and named in every
 //!   notify until the SMF has answered one 2xx. When a notify stays undelivered, it is
-//!   repeated for the removals alone, with growing pauses ([`REMOVAL_RETRY`]). That
+//!   repeated for the removals alone, with growing pauses (`REMOVAL_RETRY`). That
 //!   ends when the SMF takes one, when it answers 4xx, with the session, or after the
 //!   last round. A 404 says the SMF does not have the association any more, so there
 //!   is nothing left to remove. Between attempts nothing is held: a later notify goes
@@ -51,7 +51,7 @@ const REMOVAL_RETRY: RestoreRetry = RestoreRetry {
     max: Duration::from_secs(60),
 };
 
-/// The task that repeats a session's removals ([`repeat_removals`]), if one runs.
+/// The task that repeats a session's removals (`repeat_removals`), if one runs.
 #[derive(Debug, Default)]
 pub struct RemovalRetry {
     running: AtomicBool,
