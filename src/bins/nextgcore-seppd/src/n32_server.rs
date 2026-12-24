@@ -177,9 +177,12 @@ async fn n32_request_handler(request: HttpRequest) -> HttpResponse {
         ("POST", "/n32c-handshake/v1/exchange-capability") => {
             handle_exchange_capability(&body, &cid, &request)
         }
-        ("POST", "/n32c-handshake/v1/exchange-params") => {
-            handle_exchange_params(&body, tls_secret.as_deref(), &cid, &request)
-        }
+        ("POST", "/n32c-handshake/v1/exchange-params") => handle_exchange_params(
+            &body,
+            tls_secret.as_ref().map(|secret| secret.as_bytes()),
+            &cid,
+            &request,
+        ),
         ("POST", "/n32c-handshake/v1/n32f-error") => handle_n32f_error_report(&body, &request),
         // Issue #99: N32-f context termination (TS 29.573 5.2.4). Mandatory, and
         // previously absent -- a peer's terminate request fell through to the 404
@@ -486,12 +489,6 @@ fn handle_exchange_capability(body: &str, cid: &str, request: &HttpRequest) -> H
     }
 }
 
-/// Handle an exchange-params request (responder side, T1.5b).
-///
-/// `tls_secret` is the RFC 5705 exporter secret extracted by the server
-/// glue from the N32-c TLS connection. When present (real TLS transport), we
-/// deposit it into the n32c_handler store keyed by the sender FQDN so
-/// `resolve_exporter_secret` picks it up instead of the no-TLS fallback.
 /// Resolve which peer an `exchange-params` request came from.
 ///
 /// `sender` is OPTIONAL in `SecParamExchReqData`, so it cannot be the only source
@@ -560,6 +557,8 @@ fn single_pending_peer(nodes: &[crate::context::SeppNode]) -> Option<String> {
     Some(first.receiver.clone())
 }
 
+/// Handle an exchange-params request (responder side). `tls_secret` is the RFC
+/// 5705 exporter secret of the TLS connection that the request came on.
 fn handle_exchange_params(
     body: &str,
     tls_secret: Option<&[u8]>,
@@ -614,16 +613,7 @@ fn handle_exchange_params(
         );
     };
 
-    // #2096 (R30 on #2092): only once the peer is bound and its node exists, so a
-    // request that goes no further leaves no secret behind.
-    // T1.5b: deposit the real TLS exporter secret before the handler calls
-    // `resolve_exporter_secret`, replacing the deterministic fallback.
-    if let Some(secret) = tls_secret {
-        log::debug!("cid={cid} depositing N32-c TLS exporter secret for peer [{peer}] (T1.5b)");
-        n32c_handler::set_n32c_tls_exporter_secret(&peer, secret.to_vec());
-    }
-
-    match n32c_handler::handle_exchange_params_request(&mut node, &req) {
+    match n32c_handler::handle_exchange_params_request(&mut node, &req, tls_secret) {
         Ok(rsp) => {
             node.handshake_state = crate::handshake_sm::HandshakeState::Established;
             update_node(&node);
@@ -635,8 +625,6 @@ fn handle_exchange_params(
                 .unwrap_or_else(|_| HttpResponse::internal_error())
         }
         Err(e) => {
-            // #2087: a failed exchange-params leaves no exporter secret behind.
-            let _ = n32c_handler::take_n32c_tls_exporter_secret(&peer);
             let (status, cause) = e.status_and_cause();
             log::warn!("cid={cid} peer=[{peer}] reason={cause}: {e}");
             let title = match status {
@@ -1924,11 +1912,19 @@ async fn post_n32(
     path: &str,
     body: String,
 ) -> Result<(u16, String), SbiError> {
+    let response = send_n32(client, path, body).await?;
+    Ok((response.status, response.http.content.unwrap_or_default()))
+}
+
+async fn send_n32(
+    client: &nextgcore_sbi::client::SbiClient,
+    path: &str,
+    body: String,
+) -> Result<HttpResponse, SbiError> {
     let mut request = HttpRequest::post(path);
     request.http.set_content(body);
     request.http.set_header("Content-Type", "application/json");
-    let response = client.send_request(request).await?;
-    Ok((response.status, response.http.content.unwrap_or_default()))
+    client.send_request(request).await
 }
 
 /// Outcome of a completed N32-c handshake
@@ -1987,7 +1983,7 @@ pub async fn initiate_n32c_handshake(
     let req_json = serde_json::to_string(&SecurityCapabilityRequestJson::from(&req_data))
         .map_err(|e| e.to_string())?;
 
-    let client = n32_client(peer_fqdn, peer_api_root, tls)?;
+    let client = n32_client(peer_fqdn, peer_api_root, tls)?.with_tls_exporter_secret();
     let (status, body) =
         post_json(&client, "/n32c-handshake/v1/exchange-capability", req_json).await?;
     if status != 200 {
@@ -2056,8 +2052,14 @@ pub async fn initiate_n32c_handshake(
                 sender_api_root: local_api_root.map(|s| s.to_string()),
             };
             let params_body = serde_json::to_string(&params_req).map_err(|e| e.to_string())?;
-            let (status, body) =
-                post_json(&client, "/n32c-handshake/v1/exchange-params", params_body).await?;
+            // The keys come from the TLS connection that carries this exchange
+            // (TS 29.573 §5.3.2.1).
+            let path = "/n32c-handshake/v1/exchange-params";
+            let answer = send_n32(&client, path, params_body)
+                .await
+                .map_err(|e| format!("N32 request to {path} failed: {e}"))?;
+            let secret = answer.tls_exporter_secret;
+            let (status, body) = (answer.status, answer.http.content.unwrap_or_default());
             if status != 200 {
                 store_negotiated_node(&node).map_err(refused)?;
                 return Err(format!(
@@ -2067,7 +2069,12 @@ pub async fn initiate_n32c_handshake(
             }
             let params_rsp: SecParamExchRspData = serde_json::from_str(&body)
                 .map_err(|e| format!("bad SecParamExchRspData: {}", json_error(&e)))?;
-            n32c_handler::handle_exchange_params_response(&mut node, &params_req, &params_rsp)?;
+            n32c_handler::handle_exchange_params_response(
+                &mut node,
+                &params_req,
+                &params_rsp,
+                secret.as_ref().map(|s| s.as_bytes()),
+            )?;
 
             node.handshake_state = crate::handshake_sm::HandshakeState::Established;
             store_negotiated_node(&node).map_err(refused)?;
@@ -3334,37 +3341,6 @@ mod tests {
         }
         assert!(drain_reports_of(a).is_empty());
         assert!(drain_reports_of(b).is_empty());
-    }
-
-    /// #2087 (R30's audit): a failed exchange-params leaves no TLS exporter
-    /// secret behind for its peer.
-    ///
-    /// REVERT-VERIFIED: without the removal on failure, the secret is still
-    /// there.
-    #[test]
-    fn a_failed_exchange_params_leaves_no_exporter_secret_2087() {
-        ensure_ctx_initialized();
-        let peer = "sepp-fail-2087.example.com";
-        {
-            let ctx = sepp_self();
-            let c = ctx.read().unwrap();
-            let mut node = c.node_add(peer).unwrap();
-            node.negotiated_security_scheme = SecurityCapability::Prins;
-            c.node_update(&node);
-        }
-        let body = serde_json::json!({
-            "sender": peer, "n32fContextId": "ctx-fail-2087",
-            "jweCipherSuiteList": ["BOGUS"], "jwsCipherSuiteList": ["BOGUS"],
-        })
-        .to_string();
-        let rsp = handle_exchange_params(
-            &body,
-            Some(&[9u8; 64]),
-            "cid",
-            &from_sepp(HttpRequest::default(), &[peer]),
-        );
-        assert_eq!(rsp.status, 409, "{:?}", rsp.http.content);
-        assert!(n32c_handler::take_n32c_tls_exporter_secret(peer).is_none());
     }
 
     /// **#2112** (R31 on #2110), **#2137** (R42 on #2135): a foreign

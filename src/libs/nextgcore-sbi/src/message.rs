@@ -546,8 +546,8 @@ pub struct SbiRequest {
     /// (T1.5b / TS 33.501 §13.2.4.4). Present only on requests received over
     /// TLS; `None` for plaintext connections and for requests constructed
     /// programmatically. The SEPP N32-c handler consumes this to derive the
-    /// N32-f session key via `set_n32c_tls_exporter_secret`.
-    pub tls_exporter_secret: Option<Vec<u8>>,
+    /// N32-f session keys.
+    pub tls_exporter_secret: Option<TlsExporterSecret>,
     /// NF Instance ID from the URI SubjectAltName of the peer's **verified**
     /// client certificate (issue #186, TS 33.310, TS 33.501 §13.4.1.1).
     ///
@@ -751,6 +751,29 @@ pub struct SbiResponse {
     pub http: SbiHttpMessage,
     /// HTTP status code
     pub status: u16,
+    /// The RFC 5705 exporter secret of the TLS connection this response came on,
+    /// for a client with `SbiClientConfig::tls_exporter_secret`.
+    pub tls_exporter_secret: Option<TlsExporterSecret>,
+}
+
+/// An RFC 5705 TLS exporter secret. `Debug` does not show it.
+#[derive(Clone)]
+pub struct TlsExporterSecret(std::sync::Arc<[u8]>);
+
+impl TlsExporterSecret {
+    pub fn new(secret: Vec<u8>) -> Self {
+        Self(secret.into())
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for TlsExporterSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TlsExporterSecret(..)")
+    }
 }
 
 impl SbiResponse {

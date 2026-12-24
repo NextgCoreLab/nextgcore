@@ -83,9 +83,7 @@ pub mod conn_limits; // time-outs and connection limits of the SBI listener (#29
 pub mod server;
 
 // Re-export commonly used types
-pub use client::{
-    register_tls_exporter_hook, RetryPolicy, SbiClient, SbiClientConfig, TlsExporterHook,
-};
+pub use client::{RetryPolicy, SbiClient, SbiClientConfig};
 pub use context::{global_context, NfInstance, NfService, NfStatus, NfSubscription, SbiContext};
 pub use error::{SbiError, SbiResult};
 #[cfg(feature = "6g-extensions")]

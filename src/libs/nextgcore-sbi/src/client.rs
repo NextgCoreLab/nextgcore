@@ -21,7 +21,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::constants::custom_header;
 use crate::error::{SbiError, SbiResult};
-use crate::message::{SbiRequest, SbiResponse};
+use crate::message::{SbiRequest, SbiResponse, TlsExporterSecret};
 use crate::oauth::OAuth2Client;
 use crate::overload::{OverloadRegistry, SendDecision, ShedPolicy};
 use crate::tls;
@@ -51,61 +51,6 @@ fn new_trace_id() -> [u8; 16] {
 /// Generate a random 8-byte W3C span ID (sbi-09).
 fn new_span_id() -> [u8; 8] {
     random_nonzero_bytes::<8>()
-}
-
-// ── T1.5b: TLS exporter hook (client side) ──────────────────────────────────
-// The SBI client is used by every NF, but only seppd needs the N32-f TLS
-// exporter secret. Rather than adding a hard compile-time dependency on the
-// seppd crate from nextgcore-sbi, we let seppd register a one-time callback at
-// startup. The hook receives `(peer_fqdn, secret_bytes)` and deposits it into
-// the seppd-side store (`set_n32c_tls_exporter_secret`).
-//
-// Design: `Option<fn(&str, Vec<u8>)>` stored in a `OnceLock` so it is both
-// `Send + Sync` and requires no heap allocation for the function pointer.
-// Non-SEPP NFs never call `register_tls_exporter_hook`, so the lock stays
-// `None` and the fast-path is a single load.
-
-/// Type alias for the TLS exporter deposit hook.
-pub type TlsExporterHook = fn(&str, Vec<u8>);
-
-static TLS_EXPORTER_HOOK: TlsExporterHookSlot = TlsExporterHookSlot::new();
-
-struct TlsExporterHookSlot(std::sync::OnceLock<TlsExporterHook>);
-
-impl TlsExporterHookSlot {
-    const fn new() -> Self {
-        Self(std::sync::OnceLock::new())
-    }
-
-    fn load(&self) -> Option<TlsExporterHook> {
-        self.0.get().copied()
-    }
-
-    fn store(&self, hook: TlsExporterHook) {
-        // Ignore if already set (e.g. called twice in tests).
-        let _ = self.0.set(hook);
-    }
-}
-
-// SAFETY: fn pointers are Send+Sync.
-unsafe impl Send for TlsExporterHookSlot {}
-unsafe impl Sync for TlsExporterHookSlot {}
-
-/// Register a hook that the SBI client calls after every successful TLS
-/// handshake to deposit the RFC 5705 N32-f exporter secret.
-///
-/// Only seppd needs to call this. The hook is invoked with `(peer_fqdn,
-/// secret_bytes)`. Call once at NF startup before the first outbound
-/// connection is made. Subsequent calls are silently ignored.
-///
-/// # Example (seppd startup)
-/// ```ignore
-/// nextgcore_sbi::client::register_tls_exporter_hook(
-///     nextgcore_seppd::n32c_handler::set_n32c_tls_exporter_secret
-/// );
-/// ```
-pub fn register_tls_exporter_hook(hook: TlsExporterHook) {
-    TLS_EXPORTER_HOOK.store(hook);
 }
 
 /// Default connection timeout in seconds
@@ -273,6 +218,10 @@ pub struct SbiClientConfig {
     /// send time rather than when the client is built, because NRF clients are
     /// cached (`GlobalContext::get_client`) and can predate the installation.
     pub nrf_oauth2: bool,
+    /// Take the RFC 5705 exporter secret of each TLS connection and give it to
+    /// the responses received on it ([`SbiResponse::tls_exporter_secret`]).
+    /// Default `false`. Only the N32-c client of a SEPP needs it.
+    pub tls_exporter_secret: bool,
 }
 
 impl Default for SbiClientConfig {
@@ -293,6 +242,7 @@ impl Default for SbiClientConfig {
             tls_server_name: None,
             tls_config_error: None,
             nrf_oauth2: false,
+            tls_exporter_secret: false,
         }
     }
 }
@@ -368,12 +318,15 @@ struct ConnectionState {
     /// use it. It belongs to the connection, not to the pool slot, so it can be
     /// set without the slot's lock and never hits a connection dialled since.
     distrusted: Arc<AtomicBool>,
+    /// With [`SbiClientConfig::tls_exporter_secret`], the one of this connection.
+    exporter_secret: Option<TlsExporterSecret>,
 }
 
 impl ConnectionState {
-    fn new(sender: SendRequest<Full<Bytes>>) -> Self {
+    fn new(sender: SendRequest<Full<Bytes>>, exporter_secret: Option<TlsExporterSecret>) -> Self {
         Self {
             sender,
+            exporter_secret,
             distrusted: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -572,6 +525,12 @@ impl SbiClient {
     /// Never follow a 307/308: hand it back to the caller verbatim (#1915).
     pub fn without_redirects(mut self) -> Self {
         self.follow_redirects = false;
+        self
+    }
+
+    /// See [`SbiClientConfig::tls_exporter_secret`].
+    pub fn with_tls_exporter_secret(mut self) -> Self {
+        self.config.tls_exporter_secret = true;
         self
     }
 
@@ -788,20 +747,20 @@ impl SbiClient {
     /// Thin forwarder over [`connect_target`](Self::connect_target) with the
     /// client's configured scheme/host/port, so the pooled connection path is
     /// byte-for-byte identical to the pre-refactor inline code.
-    async fn connect(&self) -> SbiResult<SendRequest<Full<Bytes>>> {
+    async fn connect(&self) -> SbiResult<ConnectionState> {
         self.connect_target(self.config.scheme, &self.config.host, self.config.port)
             .await
     }
 
     /// Open a fresh (non-pooled) connection to an explicit redirect target
     /// (sbi-04). Used only when following a 307/308 to a different authority.
-    async fn connect_to(&self, target: &ConnectTarget) -> SbiResult<SendRequest<Full<Bytes>>> {
+    async fn connect_to(&self, target: &ConnectTarget) -> SbiResult<ConnectionState> {
         self.connect_target(target.scheme, &target.host, target.port)
             .await
     }
 
     /// Connect to an arbitrary `scheme://host:port`, performing the TLS
-    /// handshake (and N32-f exporter deposit) for `https`. The TLS material
+    /// handshake for `https`. The TLS material
     /// (CA / client cert / verify policy) is taken from the client config; only
     /// the dial target (scheme/host/port) is parametrised so the same logic
     /// serves both the configured target and a redirect target.
@@ -810,7 +769,7 @@ impl SbiClient {
         scheme: UriScheme,
         host: &str,
         port: u16,
-    ) -> SbiResult<SendRequest<Full<Bytes>>> {
+    ) -> SbiResult<ConnectionState> {
         // An IPv6 literal is bracketed, or `fd00::1:7777` is no socket address.
         let addr = crate::uri_encode::uri_authority(host, port);
 
@@ -862,47 +821,14 @@ impl SbiClient {
             })?
             .map_err(|e| SbiError::TlsError(format!("TLS handshake failed: {e}")))?;
 
-            // ── T1.5b: extract RFC 5705 N32-f exporter secret (client side) ──
-            // `get_ref()` on a tokio_rustls client TlsStream yields
-            // `(&TcpStream, &ClientConnection)`. `ClientConnection` derefs to
-            // `ConnectionCommon<ClientConnectionData>` which exposes
-            // `export_keying_material`. We call this BEFORE `TokioIo::new()`
-            // moves the stream, then deposit it into the SEPP-side store keyed
-            // by the peer host so `take_n32c_tls_exporter_secret` can pick it
-            // up during the N32-c exchange-params handshake.
-            {
-                let (_, client_conn) = tls_stream.get_ref();
-                match crate::tls::export_n32_master_key(client_conn, None) {
-                    Ok(secret) => {
-                        log::debug!("N32 master key (64B) derived for peer {host}");
-                        // The seppd n32c_handler consumes this via
-                        // `take_n32c_tls_exporter_secret(peer_fqdn)`.
-                        // We key by host (FQDN or IP) which the handler
-                        // uses as the peer identifier.
-                        //
-                        // This import is resolved at link time only when
-                        // nextgcore-seppd is in the binary; for other NFs
-                        // the function is unused but not dead (the seppd
-                        // crate re-exports it). We call it via the nextgcore-sbi
-                        // public re-export to avoid a hard dep on seppd here.
-                        // The side-channel store lives in seppd; we reach it
-                        // through a thin hook registered at startup (below).
-                        // For now, store it on the request side via the hook
-                        // if one is registered; otherwise log and discard.
-                        if let Some(hook) = TLS_EXPORTER_HOOK.load() {
-                            hook(host, secret);
-                        } else {
-                            log::debug!(
-                                "No TLS exporter hook registered; secret for {host} discarded \
-                                 (non-SEPP NF)"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!("N32-f TLS exporter failed for peer {host}: {e}");
-                    }
-                }
-            }
+            let exporter_secret = if self.config.tls_exporter_secret {
+                let (_, connection) = tls_stream.get_ref();
+                let secret = crate::tls::export_n32_master_key(connection, None)
+                    .map_err(|e| SbiError::TlsError(format!("TLS exporter: {e}")))?;
+                Some(TlsExporterSecret::new(secret))
+            } else {
+                None
+            };
 
             let io = TokioIo::new(tls_stream);
 
@@ -918,7 +844,7 @@ impl SbiClient {
                 }
             });
 
-            Ok(sender)
+            Ok(ConnectionState::new(sender, exporter_secret))
         } else {
             let io = TokioIo::new(stream);
 
@@ -934,7 +860,7 @@ impl SbiClient {
                 }
             });
 
-            Ok(sender)
+            Ok(ConnectionState::new(sender, None))
         }
     }
 
@@ -964,7 +890,7 @@ impl SbiClient {
         &self,
         conn_guard: &mut Option<ConnectionState>,
     ) -> SbiResult<ConnectionState> {
-        let connection = ConnectionState::new(self.connect().await?);
+        let connection = self.connect().await?;
         *conn_guard = Some(connection.clone());
         Ok(connection)
     }
@@ -1700,11 +1626,11 @@ impl SbiClient {
                 let (slot, connection) = self.get_connection().await?;
                 (Some(slot), connection)
             }
-            Some(t) => (None, ConnectionState::new(self.connect_to(t).await?)),
+            Some(t) => (None, self.connect_to(t).await?),
         };
         let mut in_flight = InFlight::on(&connection);
         let result = self
-            .send_on(request, pooled_slot, connection.sender, &mut in_flight)
+            .send_on(request, pooled_slot, connection, &mut in_flight)
             .await;
         // #664: a pooled connection whose request timed out, or that failed
         // mid-request, is not trusted again. `is_ready()` stays true for a peer
@@ -1738,7 +1664,7 @@ impl SbiClient {
         &self,
         request: &SbiRequest,
         pooled_slot: Option<usize>,
-        mut sender: SendRequest<Full<Bytes>>,
+        mut connection: ConnectionState,
         in_flight: &mut InFlight,
     ) -> SbiResult<SbiResponse> {
         #[cfg(test)]
@@ -1861,9 +1787,10 @@ impl SbiClient {
         // connection and then failed is NOT retried here — that is the
         // sbi-05 RetryPolicy's call, as before.
         let deadline = tokio::time::Instant::now() + self.config.request_timeout;
-        let first = tokio::time::timeout_at(deadline, sender.try_send_request(http_request))
-            .await
-            .map_err(|_| SbiError::Timeout)?;
+        let first =
+            tokio::time::timeout_at(deadline, connection.sender.try_send_request(http_request))
+                .await
+                .map_err(|_| SbiError::Timeout)?;
         let response = match first {
             Ok(response) => response,
             Err(mut err) => match (pooled_slot, (err.error().to_string(), err.take_message())) {
@@ -1873,9 +1800,9 @@ impl SbiClient {
                          was sent; redialling slot {slot} and sending once",
                         self.config.base_uri()
                     );
-                    let mut fresh = self.redial_slot(slot).await?;
-                    *in_flight = InFlight::on(&fresh);
-                    tokio::time::timeout_at(deadline, fresh.sender.send_request(unsent))
+                    connection = self.redial_slot(slot).await?;
+                    *in_flight = InFlight::on(&connection);
+                    tokio::time::timeout_at(deadline, connection.sender.send_request(unsent))
                         .await
                         .map_err(|_| SbiError::Timeout)?
                         .map_err(|e| SbiError::HyperError(e.to_string()))?
@@ -1887,9 +1814,11 @@ impl SbiClient {
         // Convert to SbiResponse. #2910: the body has what is left of the same
         // deadline. Giving up drops the body, which resets the stream, and
         // `send_once` then drops the pooled connection, as for a late answer.
-        tokio::time::timeout_at(deadline, self.convert_response(response))
+        let mut response = tokio::time::timeout_at(deadline, self.convert_response(response))
             .await
-            .map_err(|_| SbiError::Timeout)?
+            .map_err(|_| SbiError::Timeout)??;
+        response.tls_exporter_secret = connection.exporter_secret;
+        Ok(response)
     }
 
     /// Convert hyper response to SbiResponse
