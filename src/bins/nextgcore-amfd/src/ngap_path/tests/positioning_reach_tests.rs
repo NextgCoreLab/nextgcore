@@ -380,7 +380,7 @@ fn rfc3339_secs(v: &serde_json::Value) -> u64 {
 /// on the default path, with no test write of `ue_location_timestamp`:
 /// - Namf_Location ProvideLocationInfo `location.nrLocation.ueLocationTimestamp`
 ///   (TS 29.571 §5.4.4.9, "the UTC time when the UeLocation information was acquired")
-///   and its `locationAge` (seconds, `ngap_location_age_secs`);
+///   and its `locationAge` (minutes, `ngap_location_age_minutes`);
 /// - Namf_MT ProvideDomainSelectionInfo `lastActTime`;
 /// - an immediate LOCATION_REPORT's `reportList` (TS 29.518, "Last Known Location (if
 ///   the immediateFlag is set)").
@@ -446,8 +446,8 @@ async fn an_uplink_nas_transports_location_reaches_namf_with_the_time_it_was_acq
     );
     let age = body["locationAge"].as_u64().expect("locationAge");
     assert!(
-        age <= epoch_secs_now() - stamp,
-        "the age is in seconds since the stamp, not since the epoch: {age}"
+        age <= (epoch_secs_now() - stamp) / 60,
+        "the age counts from the stamp, not from the epoch: {age}"
     );
 
     let req = nextgcore_sbi::SbiRequest::get(format!("/namf-mt/v1/ue-contexts/{supi}"))

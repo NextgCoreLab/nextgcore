@@ -8409,17 +8409,18 @@ fn handle_mt_ue_context_info(ue_context_id: &str, request: &SbiRequest) -> SbiRe
 // Namf_Location (TS 29.518 §6.4)
 // ============================================================================
 
-/// The age, in seconds, of the AMF's stored NGAP location estimate for `ue`.
+/// The age, in whole minutes, of the AMF's stored NGAP location estimate for `ue`.
 ///
-/// Clamped to the `AgeOfLocationEstimate` range (TS 29.572: 0..32767).
-fn ngap_location_age_secs(ue: &AmfUe) -> Option<u64> {
+/// Clamped to the `AgeOfLocationEstimate` range (TS 29.572 §6.1.6.3.6: minutes,
+/// 0..32767).
+fn ngap_location_age_minutes(ue: &AmfUe) -> Option<u64> {
     // An unknown or implausible stamp has no age (nextgsim#488 review).
     location_acquired_at(ue)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    Some(now.saturating_sub(ue.ue_location_timestamp).min(32_767))
+    Some((now.saturating_sub(ue.ue_location_timestamp) / 60).min(32_767))
 }
 
 /// The `ProvidePosInfo` the AMF can answer from NGAP alone: the serving cell and how
@@ -8430,7 +8431,7 @@ fn ngap_location_age_secs(ue: &AmfUe) -> Option<u64> {
 /// bring-up degrades to the previous behaviour rather than failing the operation.
 fn ngap_provide_pos_info(ue: &AmfUe) -> Value {
     let mut body = json!({ "ncgi": ncgi_json(&ue.nr_cgi) });
-    if let Some(age) = ngap_location_age_secs(ue) {
+    if let Some(age) = ngap_location_age_minutes(ue) {
         body["ageOfLocationEstimate"] = json!(age);
     }
     body
@@ -8567,7 +8568,7 @@ fn handle_provide_location_info(ue_context_id: &str, request: &SbiRequest) -> Sb
         "currentLoc": false,
         "location": nr_location_json(&ue),
     });
-    if let Some(age) = ngap_location_age_secs(&ue) {
+    if let Some(age) = ngap_location_age_minutes(&ue) {
         response_body["locationAge"] = json!(age);
     }
     // `ratType` only when the UE is genuinely attached over NR. `reqRatType` is a
@@ -12041,6 +12042,39 @@ mod tests {
             stored.amf_ue_context_transfer_state,
             UeContextTransferState::TransferOldAmf
         );
+    }
+
+    /// #2829: `locationAge` and `ageOfLocationEstimate` are whole minutes, up to 32767.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_location_age_is_in_minutes_2829() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let supi = "imsi-001010000282901";
+        let ue = setup_ue(supi, true, true);
+        for (seconds, minutes) in [(0u64, 0u64), (59, 0), (630, 10), (40_000 * 60, 32_767)] {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_secs();
+            let ue = amf_self()
+                .read()
+                .expect("ctx lock")
+                .amf_ue_with_mut(ue.id, |ue| {
+                    ue.ue_location_timestamp = now - seconds;
+                    ue.clone()
+                })
+                .expect("UE");
+            let resp = namf_request_handler(SbiRequest::post(format!(
+                "/namf-loc/v1/{supi}/provide-loc-info"
+            )))
+            .await;
+            assert_eq!(resp.status, 200);
+            assert_eq!(body_json(&resp)["locationAge"], minutes, "{seconds} s");
+            assert_eq!(
+                ngap_provide_pos_info(&ue)["ageOfLocationEstimate"],
+                minutes,
+                "{seconds} s"
+            );
+        }
     }
 
     const PLAIN_REGISTRATION_REQUEST: [u8; 3] = [0x7e, 0x00, 0x41];
