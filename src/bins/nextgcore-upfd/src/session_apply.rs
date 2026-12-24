@@ -1052,6 +1052,8 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
             }
 
             if let Some(session) = data_plane.sessions.find_by_seid(upf_seid) {
+                // #2744: an Error Indication is matched against the tunnels as they are now.
+                data_plane.sessions.index_remote_tunnels(&session);
                 warn_several_qfis(&session);
             }
 

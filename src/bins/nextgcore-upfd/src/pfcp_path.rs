@@ -9319,6 +9319,10 @@ mod tests {
             assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
             apply_next(&mut rx, &dp).await;
             assert_eq!(far(far_id), (0x02, interface, tunnel(teid), bar));
+            // #2744: and an Error Indication for the new tunnel finds the session.
+            let peer = Ipv4Addr::LOCALHOST.into();
+            let found = dp.sessions.find_by_remote_tunnel(peer, teid);
+            assert_eq!(found.map(|s| s.upf_seid), Some(upf_seid));
         }
         assert_eq!(server.sessions.read().await[&upf_seid].dl_teid, before);
         assert_eq!(session.dl_teid(), before);

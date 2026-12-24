@@ -2750,7 +2750,13 @@ pub struct DataPlaneSession {
     /// when its PDI carried one: what tells an NG-RAN preceding peer from a UPF
     /// (an I-UPF) for Transport Delay Reporting.
     pub pdr_source_types: RwLock<HashMap<u16, u8>>,
+    /// #2744: this session's keys in [`SessionManager::index_remote_tunnels`]'s index.
+    remote_tunnels: std::sync::Mutex<std::collections::HashSet<RemoteTunnel>>,
 }
+
+/// #2744: a GTP-U tunnel endpoint of a peer, `(address, TEID)`. Only the two together
+/// identify a tunnel: each peer numbers its TEIDs itself (TS 29.281 §7.3.1).
+type RemoteTunnel = (IpAddr, u32);
 
 impl DataPlaneSession {
     /// [`DataPlane::take_urr_reports`] of this session, which need not be in the
@@ -2841,6 +2847,7 @@ impl DataPlaneSession {
             ddn_sent: AtomicBool::new(false),
             pdr_teids: RwLock::new(HashMap::new()),
             pdr_source_types: RwLock::new(HashMap::new()),
+            remote_tunnels: Default::default(),
         }
     }
 
@@ -2927,6 +2934,8 @@ pub struct SessionManager {
     /// an indirect-forwarding tunnel). Keyed to the SEID rather than the session `Arc`,
     /// because `update_session_from_pfcp` replaces the `Arc`; dropped with the session.
     extra_ul_teids: RwLock<HashMap<u32, u64>>,
+    /// #2744: the SEID of the session that sends to each remote tunnel.
+    remote_tunnels: RwLock<HashMap<RemoteTunnel, u64>>,
     /// Next TEID to allocate
     next_teid: AtomicU64,
     /// Next SEID to allocate
@@ -2941,6 +2950,7 @@ impl SessionManager {
             ue_ip_map: RwLock::new(HashMap::new()),
             ue_ipv6_map: RwLock::new(Default::default()),
             extra_ul_teids: RwLock::new(HashMap::new()),
+            remote_tunnels: RwLock::new(HashMap::new()),
             next_teid: AtomicU64::new(1),
             next_seid: AtomicU64::new(1),
         }
@@ -2985,6 +2995,7 @@ impl SessionManager {
                 .or_default()
                 .insert(u128::from(p.prefix), session.clone());
         }
+        self.index_remote_tunnels(&session);
 
         log::info!(
             "Session added: SEID={:#x}, UL_TEID={:#x}, DL_TEID={:#x}, UE_IP={:?}, gNB={}",
@@ -3010,6 +3021,56 @@ impl SessionManager {
             return Some(s);
         }
         let seid = self.extra_ul_teids.read().unwrap().get(&teid).copied()?;
+        self.find_by_seid(seid)
+    }
+
+    /// #2744: bring the index of remote tunnels up to date with every tunnel `session`
+    /// sends to: that of each FAR with an Outer Header Creation (its own tunnels and an
+    /// I-UPF's N9 among them) and the session's downlink tunnel. Called when the
+    /// session is added and after each modification.
+    pub fn index_remote_tunnels(&self, session: &DataPlaneSession) {
+        let mut now: std::collections::HashSet<RemoteTunnel> = session
+            .fars
+            .read()
+            .unwrap()
+            .values()
+            .filter_map(|f| Some((f.ohc_addr?, f.ohc_teid?)))
+            .collect();
+        let (teid, peer) = session.dl_tunnel();
+        now.insert((peer.ip(), teid));
+        // A session has these until the gNB's F-TEID is known.
+        now.retain(|(addr, teid)| !addr.is_unspecified() && *teid != 0);
+        let mut index = self.remote_tunnels.write().unwrap();
+        let mut held = session.remote_tunnels.lock().unwrap();
+        for gone in held.difference(&now) {
+            if index.get(gone) == Some(&session.upf_seid) {
+                index.remove(gone);
+            }
+        }
+        for new in now.difference(&held) {
+            index.insert(*new, session.upf_seid);
+        }
+        *held = now;
+    }
+
+    /// #2744: drop a removed session's remote tunnels from the index.
+    fn forget_remote_tunnels(&self, session: &DataPlaneSession) {
+        let mut index = self.remote_tunnels.write().unwrap();
+        for key in session.remote_tunnels.lock().unwrap().drain() {
+            if index.get(&key) == Some(&session.upf_seid) {
+                index.remove(&key);
+            }
+        }
+    }
+
+    /// #2744: the session that sends to TEID `teid` of the GTP-U peer `peer`.
+    pub fn find_by_remote_tunnel(&self, peer: IpAddr, teid: u32) -> Option<Arc<DataPlaneSession>> {
+        let seid = self
+            .remote_tunnels
+            .read()
+            .unwrap()
+            .get(&(peer, teid))
+            .copied()?;
         self.find_by_seid(seid)
     }
 
@@ -3257,6 +3318,7 @@ impl SessionManager {
             if let Some(p) = sess.ue_ipv6() {
                 Self::forget_ipv6(&mut self.ue_ipv6_map.write().unwrap(), p, seid);
             }
+            self.forget_remote_tunnels(&sess);
 
             log::info!("Session removed: SEID={seid:#x}");
             true
@@ -3290,6 +3352,7 @@ impl SessionManager {
             if let Some(p) = sess.ue_ipv6() {
                 Self::forget_ipv6(&mut self.ue_ipv6_map.write().unwrap(), p, sess.upf_seid);
             }
+            self.forget_remote_tunnels(&sess);
         }
     }
 
@@ -4163,11 +4226,14 @@ pub enum DropReason {
     SendError,
     /// `write` to the TUN failed.
     TunWriteError,
+    /// Error Indication for no tunnel this UPF sends to, or not from the peer it names
+    /// (#2744, TS 29.281 §7.3.1).
+    UnmatchedErrorIndication,
 }
 
 impl DropReason {
     /// Number of reasons (the length of [`DropReason::ALL`]).
-    pub const COUNT: usize = 17;
+    pub const COUNT: usize = 18;
 
     /// Every reason, in `as usize` order.
     pub const ALL: [DropReason; DropReason::COUNT] = [
@@ -4188,6 +4254,7 @@ impl DropReason {
         DropReason::NoGtpuSocket,
         DropReason::SendError,
         DropReason::TunWriteError,
+        DropReason::UnmatchedErrorIndication,
     ];
 
     /// The `reason` label in the stats line and on `/metrics`.
@@ -4210,6 +4277,7 @@ impl DropReason {
             DropReason::NoGtpuSocket => "no_gtpu_socket",
             DropReason::SendError => "send_error",
             DropReason::TunWriteError => "tun_write_error",
+            DropReason::UnmatchedErrorIndication => "unmatched_error_indication",
         }
     }
 }
@@ -4844,6 +4912,43 @@ impl DataPlane {
         Ok(())
     }
 
+    /// #2744: a peer has no context for a TEID this UPF sends to (TS 29.281 §7.3.1).
+    /// Report it to the SMF for the session it is about (TS 29.244 §5.10, TS 23.527
+    /// §5.3.2, §5.3.3.2).
+    ///
+    /// The TEID and the GTP-U Peer Address together identify the tunnel: the TEID alone
+    /// named whichever session came first when two gNBs number alike. One that names no
+    /// tunnel this UPF sends to, or that does not come from the peer it names, is
+    /// ignored and counted. Both IEs are mandatory (Table 7.3.1-1).
+    fn handle_error_indication(&self, ies: Option<&[u8]>, from: SocketAddr) {
+        let Some((teid, Some(peer))) = ies.and_then(parse_gtpu_error_indication) else {
+            self.stats.record_drop(DropReason::MalformedGtpu, || {
+                format!("Error Indication from {from} without a TEID or a GTP-U Peer Address")
+            });
+            return;
+        };
+        let session = (from.ip() == peer)
+            .then(|| self.sessions.find_by_remote_tunnel(peer, teid))
+            .flatten();
+        let Some(session) = session else {
+            self.stats
+                .record_drop(DropReason::UnmatchedErrorIndication, || {
+                    format!("Error Indication from {from} for TEID 0x{teid:x} of {peer}")
+                });
+            return;
+        };
+        log::debug!(
+            "GTP-U Error Indication from {from}: SEID {:#x} TEID 0x{teid:x}",
+            session.upf_seid
+        );
+        self.send_report_event(UpfReportEvent::ErrorIndicationReport {
+            upf_seid: session.upf_seid,
+            smf_seid: session.smf_seid,
+            remote_teid: teid,
+            peer: Some(peer),
+        });
+    }
+
     /// Handle uplink packet (from gNB via GTP-U, to TUN)
     pub(crate) async fn handle_uplink_packet(&self, pkt: &[u8], from: SocketAddr, tun_fd: RawFd) {
         // Parse GTP-U header
@@ -4870,34 +4975,7 @@ impl DataPlane {
                 return;
             }
             gtpu_msg_type::ERROR_INDICATION => {
-                // Peer reports it has no context for a TEID we send to
-                // (TS 29.281 7.3.1): identify the session by DL TEID and
-                // raise an Error Indication Report toward the SMF
-                // (TS 23.527 4.3.2).
-                if pkt.len() > header.header_len {
-                    if let Some((teid, peer)) =
-                        parse_gtpu_error_indication(&pkt[header.header_len..])
-                    {
-                        log::warn!(
-                            "GTP-U Error Indication from {from}: TEID=0x{teid:x}, peer={peer:?}"
-                        );
-                        // Find the session whose downlink tunnel matches
-                        let session = {
-                            let map = self.sessions.seid_map.read().unwrap();
-                            map.values().find(|s| s.dl_teid() == teid).cloned()
-                        };
-                        if let Some(sess) = session {
-                            self.send_report_event(UpfReportEvent::ErrorIndicationReport {
-                                upf_seid: sess.upf_seid,
-                                smf_seid: sess.smf_seid,
-                                remote_teid: teid,
-                                peer,
-                            });
-                        }
-                    } else {
-                        log::warn!("Malformed GTP-U Error Indication from {from}");
-                    }
-                }
+                self.handle_error_indication(pkt.get(header.header_len..), from);
                 return;
             }
             gtpu_msg_type::ECHO_RESPONSE => {
@@ -10452,6 +10530,90 @@ mod tests {
             }
             other => panic!("expected an Error Indication Report, got {other:?}"),
         }
+    }
+
+    /// #2744 (TS 29.281 §7.3.1): an Error Indication is matched by TEID and GTP-U Peer
+    /// Address, over every tunnel the UPF sends to, and only from that peer. Here two
+    /// gNBs gave two UEs the same TEID, one session has a tunnel of its own, and an
+    /// I-UPF's session sends uplink over N9.
+    ///
+    /// REVERT-VERIFIED: with the lookup by TEID alone, session 1 is reported for the
+    /// second gNB's Error Indication.
+    #[tokio::test]
+    async fn an_error_indication_is_matched_by_teid_and_peer_address_2744() {
+        let dp = DataPlane::new(Arc::new(AtomicBool::new(false)));
+        let (tx, mut rx) = mpsc::channel(8);
+        dp.set_report_channel(tx);
+        let peer = |last: u8| SocketAddr::from(([198, 51, 100, last], GTPU_PORT));
+        let ue = |last: u8| Ipv4Addr::new(10, 45, 27, last);
+        const TEID: u32 = 1;
+        dp.add_session_from_pfcp(0x1, 0x11, ue(1), 0x101, TEID, peer(1), Some(1), Some(9));
+        dp.add_session_from_pfcp(0x2, 0x12, ue(2), 0x102, TEID, peer(2), Some(1), Some(9));
+        // Session 1 also sends on a FAR's own tunnel, session 2 uplink over N9.
+        for (seid, far_id, toward, to) in [
+            (0x1, 0x81, SRC_INTF_ACCESS, peer(3)),
+            (0x2, 0x82, SRC_INTF_CORE, peer(4)),
+        ] {
+            let session = dp.sessions.find_by_seid(seid).unwrap();
+            let far = DataPlaneFar {
+                far_id,
+                apply_action: FAR_ACTION_FORW,
+                destination_interface: toward,
+                ohc_teid: Some(TEID),
+                ohc_addr: Some(to.ip()),
+                bar_id: None,
+            };
+            session.fars.write().unwrap().insert(far_id, far);
+            dp.sessions.index_remote_tunnels(&session);
+        }
+        // Give the data plane an Error Indication: the SEID it reports, if any.
+        let mut reported = |about: u32, named: SocketAddr, from: SocketAddr| {
+            let ei = build_gtpu_error_indication(about, named.ip());
+            dp.handle_error_indication(ei.get(12..), from);
+            match rx.try_recv() {
+                Ok(UpfReportEvent::ErrorIndicationReport {
+                    upf_seid,
+                    remote_teid,
+                    peer,
+                    ..
+                }) => {
+                    assert_eq!((remote_teid, peer), (about, Some(named.ip())));
+                    Some(upf_seid)
+                }
+                Err(_) => None,
+                other => panic!("unexpected event {other:?}"),
+            }
+        };
+        for (gnb, seid) in [(1, 0x1), (2, 0x2), (3, 0x1), (4, 0x2)] {
+            let from = peer(gnb);
+            assert_eq!(reported(TEID, from, from), Some(seid), "peer {gnb}");
+        }
+
+        // Ignored and counted: another host naming a gNB, a TEID nobody has, and a peer
+        // no session sends to.
+        assert_eq!(reported(TEID, peer(1), peer(9)), None);
+        assert_eq!(reported(0x77, peer(1), peer(1)), None);
+        assert_eq!(reported(TEID, peer(9), peer(9)), None);
+        let unmatched = || dp.stats.drops(DropReason::UnmatchedErrorIndication);
+        assert_eq!(unmatched(), 3);
+
+        // A moved tunnel is found where it is now, and a removed session's not at all.
+        let session = dp.sessions.find_by_seid(0x1).unwrap();
+        dp.update_session_from_pfcp(0x1, Some(5), Some(peer(5)));
+        dp.sessions.index_remote_tunnels(&session);
+        assert_eq!(reported(TEID, peer(1), peer(1)), None);
+        assert_eq!(reported(5, peer(5), peer(5)), Some(0x1));
+        dp.remove_session_from_pfcp(0x2);
+        assert_eq!(reported(TEID, peer(2), peer(2)), None);
+        assert_eq!(reported(TEID, peer(4), peer(4)), None);
+        assert_eq!(unmatched(), 6);
+        assert_eq!(dp.sessions.remote_tunnels.read().unwrap().len(), 2);
+
+        // The GTP-U Peer Address is mandatory (Table 7.3.1-1).
+        let mut ei = build_gtpu_error_indication(5, peer(5).ip());
+        ei.truncate(12 + 5);
+        dp.handle_uplink_packet(&ei, peer(5), -1).await;
+        assert_eq!(dp.stats.drops(DropReason::MalformedGtpu), 1);
     }
 
     /// The outer marking actually applied to a socket, read back from the kernel.
