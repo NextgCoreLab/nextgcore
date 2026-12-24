@@ -344,6 +344,19 @@ impl BindingFilter {
     pub fn has_ue_address(&self) -> bool {
         self.ipv4addr.is_some() || self.ipv6prefix.is_some() || self.mac_addr48.is_some()
     }
+
+    /// The first UE address parameter whose value is not an address (#3161).
+    pub fn malformed_ue_address(&self) -> Option<&'static str> {
+        let bad =
+            |v: &Option<String>, parses: fn(&str) -> bool| v.as_deref().is_some_and(|v| !parses(v));
+        if bad(&self.ipv4addr, |v| v.parse::<Ipv4Addr>().is_ok()) {
+            return Some("ipv4Addr");
+        }
+        if bad(&self.ipv6prefix, |v| parse_query_ipv6(v).is_some()) {
+            return Some("ipv6Prefix");
+        }
+        bad(&self.mac_addr48, |v| normalize_mac(v).is_some()).then_some("macAddr48")
+    }
 }
 
 /// Parse a discovery IPv6 query value into a host address, accepting both the
@@ -658,7 +671,7 @@ impl BsfSess {
                 })
             && f.mac_addr48
                 .as_deref()
-                .is_none_or(|v| normalize_mac(v).as_deref() == self.mac_addr48.as_deref())
+                .is_none_or(|v| normalize_mac(v).is_some_and(|v| self.mac_addr48 == Some(v)))
             && f.supi
                 .as_deref()
                 .is_none_or(|v| self.supi.as_deref() == Some(v))
@@ -2776,6 +2789,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ctx.sess_find_matching(&f, now).len(), 1);
+    }
+
+    /// #3161: a MAC address that is not one matches no binding. It matched every
+    /// binding without a MAC address.
+    #[test]
+    fn a_malformed_mac_address_matches_nothing_3161() {
+        assert!(!BsfSess::new(1).matches(&BindingFilter {
+            mac_addr48: Some("not-a-mac".to_string()),
+            ..Default::default()
+        }));
     }
 
     #[test]

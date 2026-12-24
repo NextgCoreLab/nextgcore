@@ -1738,6 +1738,13 @@ async fn handle_pcf_binding_discovery(request: &SbiRequest) -> SbiResponse {
             Some("MANDATORY_QUERY_PARAM_MISSING"),
         );
     }
+    // #3161: "no binding" would be the wrong answer to a query that names no address.
+    if let Some(name) = filter.malformed_ue_address() {
+        return send_bad_request(
+            &format!("{name} is not a valid address"),
+            Some("MANDATORY_QUERY_PARAM_INCORRECT"),
+        );
+    }
 
     let ctx = bsf_self();
     let matches = if let Ok(context) = ctx.read() {
@@ -5764,6 +5771,39 @@ mod tests {
             body[k] = v.clone();
         }
         body
+    }
+
+    /// #3161 (TS 29.500 Table 5.2.7.2-1): a UE address that is not one is 400, for each
+    /// kind of address alike; an unknown one is 204, in every accepted form.
+    #[tokio::test]
+    async fn a_malformed_ue_address_is_refused_3161() {
+        bsf_context_init(1024);
+        let ask = |name: &'static str, value: &'static str| async move {
+            let mut req = SbiRequest::get("/nbsf-management/v1/pcfBindings");
+            req.http.set_param(name, value);
+            bsf_sbi_request_handler(req).await
+        };
+        for (name, value) in [
+            ("ipv4Addr", "10.0.0"),
+            ("ipv6Prefix", "2001:db8::x/128"),
+            ("macAddr48", "02-00-00"),
+        ] {
+            let resp = ask(name, value).await;
+            assert_eq!(resp.status, 400, "{name}={value}");
+            let body = resp.http.content.unwrap_or_default();
+            assert!(body.contains("MANDATORY_QUERY_PARAM_INCORRECT"), "{body}");
+            assert!(body.contains(name) && !body.contains(value), "{body}");
+        }
+        for (name, value) in [
+            ("ipv4Addr", "192.0.2.161"),
+            ("ipv6Prefix", "2001:db8:3161::1/128"),
+            ("ipv6Prefix", "2001:db8:3161::1%2F128"),
+            ("ipv6Prefix", "2001:db8:3161::1"),
+            ("macAddr48", "02-00-00-31-61-01"),
+            ("macAddr48", "02:00:00:31:61:01"),
+        ] {
+            assert_eq!(ask(name, value).await.status, 204, "{name}={value}");
+        }
     }
 
     /// #3009: a binding registered without an `expiry` has none, and a PATCH with
