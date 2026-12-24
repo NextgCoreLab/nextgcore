@@ -135,6 +135,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   integer (`ten`, `-1`) now fails startup, naming the variable and the value. Nothing shipped sets
   it, so this matters only where an environment already carries a `UPF_MAX_SESSIONS` upfd used to
   ignore.
+- **pcfd answers app sessions with the `AppSessionContext` of TS 29.514, and reports allocated
+  resources only when the SMF does** (#2845, #2846). `appSessionId`, `notifUri` and `suppFeat` are no
+  longer at the top level of a create, PATCH or GET answer: the id is in the create's `Location`, the
+  rest in `ascReqData` and `ascRespData`. `SUCCESSFUL_RESOURCES_ALLOCATION` used to be sent, under
+  another name, as soon as pcfd had made a rule. It now needs an SMF that reports `SUCC_RES_ALLO`,
+  which smfd does not yet (#3155), so no AF gets it until then.
 - **The SBI listener of every NF closes connections that are not used** (#2911). A peer has 10 s for
   the TLS handshake and again for the HTTP/2 preface, and 30 s for a request body (then 408). A
   connection without a request for 10 minutes gets a GOAWAY, and a peer silent for 60 s is sent a
@@ -500,6 +506,20 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Modification, and its `Installed`, `Changed` and `Removed PCF PCC rule` lines name the UPF's
   SEID too; before, only the establishment's did. A log scrape that matches the zero-padded form
   must change.
+- **pcfd changes an AF app session as TS 29.514 says** (#2842). A PATCH is merged into the service
+  information pcfd holds; before, a PATCH of one rate made the PCC rule again from that rate alone,
+  without its flows. `null` and `fStatus: REMOVED` remove. An app session restored from an older state
+  file holds no such information: a PATCH of a part of a media component is refused 400
+  `INVALID_SERVICE_INFORMATION` and changes nothing; the whole component is applied.
+- **pcfd no longer loses a change made at the same time as another** (#2847). Two AFs on one PDU session,
+  or an AMF's Update during a re-evaluation, could each write back an old copy.
+- **A retried policy notification of pcfd no longer undoes a later one** (#2854). pcfd sends the SMF one
+  UpdateNotify of an SM policy at a time, builds each attempt from the state at that moment, and names a
+  removed rule until the SMF has taken the removal, repeating it for about 35 minutes at most. It
+  waits 15 s for the SMF's answer, not 3 s; an AF's request does not wait for it.
+- **pcfd's allocation events have the names of TS 29.514 and say what the SMF reported** (#2844, #2845):
+  `SUCCESSFUL_RESOURCES_ALLOCATION` and `FAILED_RESOURCES_ALLOCATION`, the latter with
+  `failedResourcAllocReports`. See the upgrade note.
 - **An SBI answer that stops in the middle no longer holds the caller for ever** (#2910). The SBI
   client's request time-out (30 s by default) now covers the response body, and so do the 10 s for
   an access token and for the NRF's token keys. A heartbeat waits for the NRF for two intervals, at
