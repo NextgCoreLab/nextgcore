@@ -155,9 +155,13 @@ impl NgapServer {
     /// Go on with the registrations whose step has an answer or is out of time.
     pub(super) async fn process_registration_answers(&mut self) {
         while let Some(outcome) = self.registration_offload.try_recv() {
-            if let SbiOutcome::Registration(answer) = outcome {
-                self.registration_steps.remove(&answer.step);
-                self.apply_step_answer(*answer).await;
+            match outcome {
+                SbiOutcome::Registration(answer) => {
+                    self.registration_steps.remove(&answer.step);
+                    self.apply_step_answer(*answer).await;
+                }
+                SbiOutcome::UePolicyCreated(created) => self.apply_ue_policy_created(*created),
+                _ => {}
             }
         }
         let now = Instant::now();
@@ -295,14 +299,18 @@ impl NgapServer {
         loop {
             self.process_registration_answers().await;
             self.process_udm_purges().await;
-            if self.completions.is_empty() && self.udm_purges.is_empty() {
+            if self.completions.is_empty()
+                && self.ue_policy_creates.is_empty()
+                && self.udm_purges.is_empty()
+            {
                 return;
             }
             if Instant::now() >= end {
                 log::warn!(
-                    "shutdown: {} registrations and {} updates at \
+                    "shutdown: {} registrations, {} UE policy associations and {} updates at \
                      the UDM have not ended within {limit:?}",
                     self.completions.len(),
+                    self.ue_policy_creates.len(),
                     self.udm_purges.len()
                 );
                 return;
@@ -319,7 +327,7 @@ impl NgapServer {
         if self.steps_run_free {
             return;
         }
-        while !self.registration_steps.is_empty() {
+        while !self.registration_steps.is_empty() || !self.ue_policy_creates.is_empty() {
             self.registration_offload.settle().await;
             self.process_registration_answers().await;
         }
@@ -911,5 +919,130 @@ impl NgapServer {
         });
         #[cfg(test)]
         self.cleanups.push(_cleanup);
+    }
+}
+
+/// The PCF's answer to the creation of a UE policy association.
+pub(crate) struct UePolicyCreated {
+    ue: u64,
+    supi: String,
+    /// The association and its PCF; `None` when none was created.
+    created: Option<UePolicyAssociation>,
+}
+
+struct UePolicyAssociation {
+    id: String,
+    pcf: (String, u16),
+    token: String,
+}
+
+impl std::fmt::Debug for UePolicyCreated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UePolicyCreated")
+            .field("ue", &self.ue)
+            .field("created", &self.created.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a UE policy association is created with.
+pub(super) struct UePolicyJob {
+    pub(super) ue: u64,
+    pub(super) supi: String,
+    /// The PCF, if recorded, of the association the UE holds, if any.
+    pub(super) held_at: Option<Option<(String, u16)>>,
+    pub(super) serving: (String, String),
+    pub(super) guami: (String, String),
+    pub(super) amf_id_hex: String,
+    pub(super) container: Option<Vec<u8>>,
+}
+
+pub(super) async fn create_ue_policy_at_pcf(job: UePolicyJob) -> Option<SbiOutcome> {
+    let mut answer = UePolicyCreated {
+        ue: job.ue,
+        supi: job.supi.clone(),
+        created: None,
+    };
+    // The same PCF that serves AM policy: TS 29.525 and TS 29.507 are two services of one
+    // NF, and this build has no separate UE-policy PCF.
+    let pcf = crate::sbi_path::resolve_nf_endpoint_async(
+        crate::sbi_path::SbiServiceType::NpcfAmPolicyControl,
+    )
+    .await
+    .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777));
+    // #2370 review R2 M2: kept only where it is held. On a PCF change the new PCF gets one,
+    // and the old one is deleted at its PCF once the new one exists, so a failed create
+    // leaves the UE the association it had. One whose PCF was not recorded is taken to be
+    // at the PCF selected now.
+    let kept = job
+        .held_at
+        .is_some_and(|held_at| held_at.is_none_or(|held_at| held_at == pcf));
+    if !kept {
+        // #1518: the association's own notificationUri token.
+        let token = crate::sbi_path::new_callback_token();
+        match crate::sbi_path::call_pcf_ue_policy_create(
+            &pcf.0,
+            pcf.1,
+            &job.supi,
+            &job.serving.0,
+            &job.serving.1,
+            &job.guami.0,
+            &job.guami.1,
+            &job.amf_id_hex,
+            job.container.as_deref(),
+            &token,
+        )
+        .await
+        {
+            Ok(id) => answer.created = Some(UePolicyAssociation { id, pcf, token }),
+            Err(e) => log::warn!(
+                "[{}] Npcf_UEPolicyControl_Create failed ({e}); the registration is not affected",
+                job.supi
+            ),
+        }
+    }
+    Some(SbiOutcome::UePolicyCreated(Box::new(answer)))
+}
+
+impl NgapServer {
+    /// Record the UE policy association the PCF created. That of a UE that left meanwhile is
+    /// deleted, and so is the one it replaces.
+    fn apply_ue_policy_created(&mut self, answer: UePolicyCreated) {
+        let UePolicyCreated { ue, supi, created } = answer;
+        self.ue_policy_creates.remove(&ue);
+        let Some(UePolicyAssociation { id, pcf, token }) = created else {
+            return;
+        };
+        let recorded = self
+            .ue_auth_state
+            .with_mut(self.ue_id_now(ue), |s| {
+                (s.amf_ue.supi.as_deref() == Some(supi.as_str())).then(|| {
+                    let held = &mut s.amf_ue.ue_policy_association;
+                    held.id = Some(id.clone());
+                    held.notify_token = Some(token);
+                    let old_pcf = held.pcf.replace(pcf.clone());
+                    let old = s.ue_policy_association_id.replace(id.clone());
+                    old.filter(|old| *old != id)
+                        .map(|old| (old, old_pcf.unwrap_or_else(|| pcf.clone())))
+                })
+            })
+            .flatten();
+        let ended = match recorded {
+            Some(replaced) => {
+                log::info!(
+                    "[{supi}] UE policy association created after Registration Accept \
+                     (polAssoId={id})"
+                );
+                replaced
+            }
+            None => Some((id, pcf)),
+        };
+        if let Some((id, (host, port))) = ended {
+            self.spawn_cleanup(async move {
+                if let Err(e) = crate::sbi_path::call_pcf_ue_policy_delete(&host, port, &id).await {
+                    log::warn!("[{supi}] Npcf_UEPolicyControl_Delete({id}) failed: {e}");
+                }
+            });
+        }
     }
 }

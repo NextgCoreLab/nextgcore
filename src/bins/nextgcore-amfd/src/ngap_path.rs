@@ -37,8 +37,8 @@ use crate::sbi_path::{split_authority, SessionSmf};
 use crate::timer::{AmfTimerConfigs, AmfTimerId};
 use nextgcore_ngap_gen::generated as ngap_gen;
 use registration_steps::{
-    Identified, RegistrationProcedure, RunningCompletion, RunningStep, StepKind, StepResult,
-    TransferredContext, MAX_REGISTRATION_STEPS,
+    create_ue_policy_at_pcf, Identified, RegistrationProcedure, RunningCompletion, RunningStep,
+    StepKind, StepResult, TransferredContext, UePolicyJob, MAX_REGISTRATION_STEPS,
 };
 
 // ============================================================================
@@ -2410,7 +2410,8 @@ impl UeNasContext {
 enum UePolicyCreate {
     /// The create was not attempted; the `&'static str` says why.
     Skipped(&'static str),
-    /// The guard passed and `Npcf_UEPolicyControl_Create` was called.
+    /// The guard passed: `Npcf_UEPolicyControl_Create` is called off the NGAP task, unless
+    /// the UE holds an association at the PCF selected now.
     Attempted,
 }
 
@@ -2665,6 +2666,8 @@ pub struct NgapServer {
     next_registration_step: u64,
     /// The completions of registrations that run, by SUPI: one at a time for each.
     completions: HashMap<String, RunningCompletion>,
+    /// The UEs whose UE policy association is being created.
+    ue_policy_creates: HashSet<u64>,
     /// Tests: the handlers do not wait for the steps they start
     /// ([`NgapServer::settle_steps`]).
     #[cfg(test)]
@@ -3479,6 +3482,7 @@ impl NgapServer {
             registration_steps: HashMap::new(),
             next_registration_step: 1,
             completions: HashMap::new(),
+            ue_policy_creates: HashSet::new(),
             #[cfg(test)]
             steps_run_free: false,
             #[cfg(test)]
@@ -9457,7 +9461,7 @@ impl NgapServer {
             }
             self.report_location_change(amf_ue_ngap_id);
             crate::namf_server::fire_ues_in_area_report();
-            let _ = self.create_ue_policy_association(amf_ue_ngap_id).await;
+            let _ = self.create_ue_policy_association(amf_ue_ngap_id);
             return Ok(());
         }
 
@@ -9679,7 +9683,7 @@ impl NgapServer {
         // same cell reports nothing to a TA subscriber); a new context reports all.
         self.report_location_change(amf_ue_ngap_id);
         crate::namf_server::fire_ues_in_area_report();
-        let _ = self.create_ue_policy_association(amf_ue_ngap_id).await;
+        let _ = self.create_ue_policy_association(amf_ue_ngap_id);
         Ok(())
     }
 
@@ -9697,7 +9701,7 @@ impl NgapServer {
     /// Failures log a WARN and never affect the registration -- the UE is already
     /// accepted by this point, and the policy feature fails closed (no association,
     /// no URSP). `AMF_UE_POLICY_ASSOC=off` restores the pre-E7 byte-flow.
-    async fn create_ue_policy_association(&mut self, amf_ue_ngap_id: u64) -> UePolicyCreate {
+    fn create_ue_policy_association(&mut self, amf_ue_ngap_id: u64) -> UePolicyCreate {
         if !crate::sbi_path::ue_policy_assoc_enabled() {
             return UePolicyCreate::Skipped("kill-switch off");
         }
@@ -9723,10 +9727,10 @@ impl NgapServer {
         // create another and overwrite the id, and the PCF kept the old ones. One the PCF
         // terminated is forgotten (`forget_ue_policy_association`), so the next Accept
         // creates it again.
-        let held = state.ue_policy_association_id.clone().map(|id| {
-            let pcf = state.amf_ue.ue_policy_association.pcf.clone();
-            (id, pcf)
-        });
+        let held_at = state
+            .ue_policy_association_id
+            .as_ref()
+            .map(|_| state.amf_ue.ue_policy_association.pcf.clone());
         let (serving_mcc, serving_mnc) = plmn_mcc_mnc_strings(&state.amf_ue.nr_tai.plmn_id);
         let ue_policy_container = state.ue_policy_container.clone();
 
@@ -9766,79 +9770,21 @@ impl NgapServer {
         });
         let (guami_mcc, guami_mnc) = plmn_mcc_mnc_strings(&guami_plmn);
 
-        // The same PCF that serves AM policy: TS 29.525 and TS 29.507 are two
-        // services of one NF, and this build has no separate UE-policy PCF. Reusing
-        // the AM-policy service name is also what step 3b did.
         #[cfg(test)]
         crate::test_support::assert_pcf_env_lock_held();
-        let (pcf_host, pcf_port) = crate::sbi_path::resolve_nf_endpoint_async(
-            crate::sbi_path::SbiServiceType::NpcfAmPolicyControl,
-        )
-        .await
-        .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777));
-        // #2370 review R2 M2: kept only where it is held. On a PCF change the new PCF
-        // gets one, and the old one is deleted at its PCF once the new one exists, so a
-        // failed create leaves the UE the association it had. One whose PCF was not
-        // recorded is taken to be at the PCF selected now.
-        let selected = (pcf_host.clone(), pcf_port);
-        let replaced = match held {
-            Some((_, Some(ref pcf))) if *pcf != selected => held,
-            Some(_) => return UePolicyCreate::Skipped("UE policy association already held"),
-            None => None,
-        };
-
-        // #1518: the association's own notificationUri token.
-        let ue_policy_token = crate::sbi_path::new_callback_token();
-        match crate::sbi_path::call_pcf_ue_policy_create(
-            &pcf_host,
-            pcf_port,
-            &supi,
-            &serving_mcc,
-            &serving_mnc,
-            &guami_mcc,
-            &guami_mnc,
-            &amf_id_hex,
-            ue_policy_container.as_deref(),
-            &ue_policy_token,
-        )
-        .await
-        {
-            Ok(assoc) => {
-                log::info!(
-                    "[{supi}] UE policy association created after Registration Accept \
-                     (polAssoId={assoc}, uePolReq={})",
-                    if ue_policy_container.is_some() {
-                        "present"
-                    } else {
-                        "absent"
-                    }
-                );
-                self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
-                    state.ue_policy_association_id = Some(assoc.clone());
-                    state.amf_ue.ue_policy_association.id = Some(assoc);
-                    state.amf_ue.ue_policy_association.notify_token = Some(ue_policy_token);
-                    state.amf_ue.ue_policy_association.pcf = Some(selected);
-                });
-                if let Some((old, Some((host, port)))) = replaced {
-                    log::info!(
-                        "[{supi}] the PCF changed: UE policy association {old} is deleted at \
-                         the PCF that holds it"
-                    );
-                    if let Err(e) =
-                        crate::sbi_path::call_pcf_ue_policy_delete(&host, port, &old).await
-                    {
-                        log::warn!(
-                            "[{supi}] Npcf_UEPolicyControl_Delete({old}) of the replaced \
-                             association failed: {e}"
-                        );
-                    }
-                }
-            }
-            Err(e) => log::warn!(
-                "[{supi}] Npcf_UEPolicyControl_Create failed \
-                 (registration already accepted, unaffected): {e}"
-            ),
+        if !self.ue_policy_creates.insert(amf_ue_ngap_id) {
+            return UePolicyCreate::Skipped("UE policy association being created");
         }
+        self.registration_offload
+            .spawn(create_ue_policy_at_pcf(UePolicyJob {
+                ue: amf_ue_ngap_id,
+                supi,
+                held_at,
+                serving: (serving_mcc, serving_mnc),
+                guami: (guami_mcc, guami_mnc),
+                amf_id_hex,
+                container: ue_policy_container,
+            }));
         UePolicyCreate::Attempted
     }
 
@@ -12786,15 +12732,7 @@ impl NgapServer {
         // Purge the AMF registration at UDM
         if let Some(state) = self.ue_auth_state.get(amf_ue_ngap_id) {
             if let Some(supi) = state.amf_ue.supi.clone() {
-                let (udm_host, udm_port) = udm_or_selected(self.pinned_udm()).await;
-                let guami = registered_uecm_guami(&state.amf_ue);
-                if let Err(e) = crate::sbi_path::call_udm_uecm_deregistration(
-                    &udm_host, udm_port, &supi, &guami,
-                )
-                .await
-                {
-                    log::warn!("[{supi}] UDM purge on deregistration failed: {e}");
-                }
+                self.spawn_udm_purge(supi, registered_uecm_guami(&state.amf_ue));
             }
         }
 
@@ -15851,7 +15789,8 @@ impl NgapServer {
         while let Some(outcome) = self.sbi_offload.try_recv() {
             match outcome {
                 // Comes through `registration_offload`.
-                crate::sbi_offload::SbiOutcome::Registration(_) => {}
+                crate::sbi_offload::SbiOutcome::Registration(_)
+                | crate::sbi_offload::SbiOutcome::UePolicyCreated(_) => {}
                 crate::sbi_offload::SbiOutcome::N2Handover(answer) => {
                     if let Err(e) = self.apply_n2_handover_answer(answer).await {
                         log::warn!("N2 handover SMF answer not applied: {e}");
@@ -27740,7 +27679,7 @@ pub async fn amf_ngap_open(
 
 /// #686: store the UE contexts one last time before shutdown, waiting at most
 /// [`ue_context_store::SHUTDOWN_FLUSH_TIMEOUT`]. The registrations that are being completed
-/// end first, for at most [`registration_steps::SHUTDOWN_LIMIT`] (#2797).
+/// end first, for at most 5 s (#2797).
 pub async fn amf_ngap_flush_ue_contexts() {
     if let Some(handle) = NGAP_SERVER.get() {
         let mut server = handle.inner.lock().await;
@@ -30256,7 +30195,7 @@ mod tests {
         );
 
         assert_eq!(
-            ngap.create_ue_policy_association(amf_ue_ngap_id).await,
+            ngap.create_ue_policy_association(amf_ue_ngap_id),
             UePolicyCreate::Skipped("Registration Accept not yet sent"),
             "creating the association here is what let the URSP delivery overtake the \
              Registration Accept"
@@ -30268,7 +30207,7 @@ mod tests {
             .with_mut(amf_ue_ngap_id, |s| s.registration_accept_sent = true)
             .expect("ctx");
         assert_eq!(
-            ngap.create_ue_policy_association(amf_ue_ngap_id).await,
+            ngap.create_ue_policy_association(amf_ue_ngap_id),
             UePolicyCreate::Attempted
         );
     }

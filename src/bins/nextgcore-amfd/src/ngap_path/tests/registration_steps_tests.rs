@@ -683,3 +683,53 @@ async fn a_late_completion_is_undone() {
         nf.stop().await.expect("stop");
     }
 }
+
+/// Nor does anyone wait for a PCF that creates a UE policy association, or for a UDM that
+/// purges a deregistered UE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_policy_create_and_a_purge_hold_up_no_other_ue() {
+    let mut rig = free_rig().await;
+    let (_held, silent) = hanging_smf();
+    std::env::set_var("PCF_SBI_PORT", silent.to_string());
+    rig.server.udm_override = Some(("127.0.0.1".to_string(), silent));
+    let (id, ran) = (29_000_010u64, 2_900_010u32);
+    let mut s = registered_at_peers(id, ran);
+    s.registration_accept_sent = true;
+    s.ue_policy_association_id = None;
+    rig.server.ue_auth_state.insert(id, s);
+    let _ = rig.server.create_ue_policy_association(id);
+    serves_another_ue(&mut rig, 10, "UE policy").await;
+    assert_eq!(rig.server.ue_policy_creates.len(), 1);
+
+    let started = Instant::now();
+    rig.server
+        .handle_deregistration_request_nas(ASSOC, id, ran, &[0x7E, 0x00, 0x45, 0x09])
+        .await
+        .expect("handled");
+    assert!(started.elapsed() < AT_ONCE);
+    serves_another_ue(&mut rig, 11, "purge").await;
+    assert!(rig.server.udm_purges.contains_key(SUPI));
+}
+
+/// The PCF creates the UE policy association after the UE left: it is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_policy_association_of_a_ue_that_left_is_deleted() {
+    let mut rig = free_rig().await;
+    let (nf, _, seen) = peers(&mut rig, "").await;
+    let (id, ran) = (29_080_000u64, 2_908_000u32);
+    let mut s = registered_at_peers(id, ran);
+    s.registration_accept_sent = true;
+    s.ue_policy_association_id = None;
+    rig.server.ue_auth_state.insert(id, s);
+    for expected in [
+        UePolicyCreate::Attempted,
+        UePolicyCreate::Skipped("UE policy association being created"),
+    ] {
+        let done = rig.server.create_ue_policy_association(id);
+        assert_eq!(format!("{done:?}"), format!("{expected:?}"));
+    }
+    rig.server.ue_auth_state.remove(id);
+    apply_until(&mut rig.server, SOON, |s| s.ue_policy_creates.is_empty()).await;
+    assert_eq!(ended(&seen, 1).await, [END_UE_POLICY]);
+    nf.stop().await.expect("stop");
+}
