@@ -1,4 +1,4 @@
-//! #2673: the userspace SCTP server reports each association that ends, once, and
+//! #2673, #2677: the userspace SCTP server reports each association that ends, once, and
 //! keeps nothing of it. The peers are sctp-proto clients over real UDP sockets; no event
 //! is injected.
 
@@ -315,6 +315,64 @@ async fn a_healthy_idle_peer_is_kept() {
     assert!(server.closed().is_empty());
     server.assert_holds(1);
     server.server.send(1, 0, b"downlink").await.expect("alive");
+}
+
+/// #2677: the timers of one peer run although another one never lets the server time out.
+/// The server waits 1 s for a packet and gets one every few milliseconds.
+#[tokio::test]
+async fn a_busy_peer_does_not_hold_up_the_others() {
+    let mut server = Server::start().await;
+    let addr = server.server.local_addr();
+    let mut busy = Client::connect(&mut server).await;
+    let mut other = Client::connect(&mut server).await;
+    let silent = Client::connect(&mut server).await;
+    server.events();
+
+    // The first DATA to `other` is lost on the way; it must be repeated all the same.
+    server.server.send(2, 0, b"downlink").await.expect("queued");
+    timeout(Duration::from_secs(1), other.socket.readable())
+        .await
+        .expect("the first DATA")
+        .unwrap();
+    let lost = other.receive();
+    assert!(lost.iter().any(|p| p[12] == DATA));
+
+    // A new peer connects meanwhile.
+    let mut late = Client::start(addr).await;
+
+    let started = Instant::now();
+    let (mut repeated, mut connected, mut given_up) = (None, None, None);
+    while given_up.is_none() || repeated.is_none() || connected.is_none() {
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < GIVEN_UP + Duration::from_secs(3),
+            "repeated {repeated:?}, connected {connected:?}, given up {given_up:?}"
+        );
+        busy.send(b"uplink").await;
+        let wait = server.server.recv(Duration::from_secs(1));
+        assert!(wait.await.expect("recv"), "a packet always came");
+        busy.pump(addr).await;
+        for packet in other.receive() {
+            if packet[12] == DATA {
+                repeated.get_or_insert(elapsed);
+            }
+            other.take(packet, addr);
+        }
+        other.pump(addr).await;
+        late.pump(addr).await;
+        if !late.association.is_handshaking() {
+            connected.get_or_insert(elapsed);
+        }
+        if let Some(closed) = server.closed().first() {
+            assert_eq!(closed.0, 3, "only the silent peer");
+            given_up = Some(elapsed);
+        }
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    // The client repeats its INIT after 3 s: the first one was answered.
+    assert!(connected.unwrap() < Duration::from_secs(1), "{connected:?}");
+    server.assert_holds(3);
+    drop(silent);
 }
 
 #[tokio::test]

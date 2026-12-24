@@ -411,7 +411,8 @@ impl SctpServer {
         }
     }
 
-    /// Handle an incoming datagram
+    /// Handle an incoming datagram, then the timers that are due: a peer that keeps
+    /// sending must not hold up the timers of the others (#2677).
     async fn handle_datagram(&mut self, from: SocketAddr, data: Bytes) {
         let now = Instant::now();
 
@@ -430,7 +431,7 @@ impl SctpServer {
             }
         }
 
-        self.flush().await;
+        self.process_timeouts().await;
     }
 
     /// #1142, RFC 9260 §8.4: a packet no association claims. A peer still talking on an
