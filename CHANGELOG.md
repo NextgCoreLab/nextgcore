@@ -341,6 +341,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
 
 ### Demos (feature-gated, off by default)
+- **D446C, agents authorised by the core: the Kubernetes overlay** (NextgCoreLab/nextgsim#485).
+  `deploy/eks/overlays/demo-d446c-agent-oauth/` runs nwdafd and three agents in the gNB over the demo
+  base, the same on EKS, kind and OpenShift: A is granted and reads NF load analytics, B is
+  authenticated and refused a token, C's forged token is refused by the NWDAF. `k8s/demo-check.sh
+  d446c-agent-oauth granted|deny-default|off` runs an arm; `DEMO_VARIANT=no-producer` stops the NWDAF,
+  and three variants run an nwdaf image built with a patch of `reverts/`, which must break its check.
+  `docker/rust/certs/nf-identities.txt` has two new rows, `agent-a` and `agent-b`. Not yet run on a
+  cluster.
 - **nwdafd: deny by default for application functions** (NextgCoreLab/nextgsim#485, cargo feature
   `demo-d446c-agent-oauth`, demo key `d446c-agent-oauth`). While the demo is on, nwdafd registers
   TS 29.510 `allowedOperationsPerNfType` without AF on every service that admits AFs, and in mode
