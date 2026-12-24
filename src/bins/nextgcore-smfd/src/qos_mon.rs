@@ -553,7 +553,7 @@ fn monitors(sub: &EventSubscription) -> bool {
 fn covers(sub: &EventSubscription, r: &str) -> bool {
     monitors(sub)
         && crate::lookup_policy_binding(r)
-            .is_some_and(|b| sub.matches(event_exposure::event::QOS_MON, &b.supi, b.psi))
+            .is_some_and(|b| sub.matches(event_exposure::event::QOS_MON, &(&b).into()))
 }
 
 /// The Measurement Period `sub` asks for.
@@ -603,7 +603,7 @@ fn sessions_for(sub: &EventSubscription) -> Vec<String> {
         .and_then(|ctx| {
             ctx.policy_bindings.read().ok().map(|b| {
                 b.iter()
-                    .filter(|(_, pb)| sub.matches(event_exposure::event::QOS_MON, &pb.supi, pb.psi))
+                    .filter(|(_, pb)| sub.matches(event_exposure::event::QOS_MON, &(*pb).into()))
                     .map(|(r, _)| r.clone())
                     .collect()
             })
@@ -720,13 +720,12 @@ pub fn on_user_plane_active(sm_context_ref: &str) {
     };
     // #2208: the PCF's QoS monitoring decisions the session's PCC rules
     // reference, beside the QOS_MON subscriptions covering it.
-    let keys: Vec<String> =
-        event_exposure::matching(event_exposure::event::QOS_MON, &b.supi, b.psi)
-            .into_iter()
-            .filter(monitors)
-            .map(|s| s.id)
-            .chain(crate::pcc_qos_mon::requesters(sm_context_ref))
-            .collect();
+    let keys: Vec<String> = event_exposure::matching(event_exposure::event::QOS_MON, &(&b).into())
+        .into_iter()
+        .filter(monitors)
+        .map(|s| s.id)
+        .chain(crate::pcc_qos_mon::requesters(sm_context_ref))
+        .collect();
     if keys.is_empty() {
         return;
     }
@@ -1502,13 +1501,13 @@ pub async fn on_session_report(smf_seid: u64, payload: &[u8]) {
         let Some(sub) = subscription_of(&r, srr_id)
             .and_then(|id| event_exposure::find(&id))
             .filter(|sub| {
-                monitors(sub) && sub.matches(event_exposure::event::QOS_MON, &b.supi, b.psi)
+                monitors(sub) && sub.matches(event_exposure::event::QOS_MON, &(&b).into())
             })
         else {
             log::info!("ref={r}: SRR {srr_id} serves no live QOS_MON subscription covering the session: not notified");
             continue;
         };
-        let Some(body) = event_exposure::build_qos_mon_notification(&sub, &b.supi, b.psi, &result)
+        let Some(body) = event_exposure::build_qos_mon_notification(&sub, &(&b).into(), &result)
         else {
             log::info!(
                 "ref={r}: SRR {srr_id}: a measurement failure, but subscription {} did not \

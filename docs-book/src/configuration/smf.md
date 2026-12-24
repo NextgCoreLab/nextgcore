@@ -100,6 +100,7 @@ The N4/PFCP endpoints are configured by environment variables, **not** by the `s
 | `SMF_PFCP_RELEASE_ON_SHUTDOWN` | unset | Whether a graceful shutdown sends PFCP Association Release. Unset: released unless durable state (`--state-file` / `NEXTGCORE_SMF_STATE_FILE`) is armed. Without durable state the next SMF knows none of the sessions, so the UPF deletes them rather than keep them orphaned (#718). With durable state the association is kept, and the next SMF asks the UPF to retain the restored sessions (PFCP Session Retention Information, TS 29.244 §6.2.6.2); EPC PDN connections are not durable, so they are deleted at the PGW-U and toward the SGW first. `true` or `false` overrides either way. Without durable state an SMF that is killed (SIGKILL, OOM, node loss) cannot tell any UE: the next SMF knows none of the sessions, and the UPF deletes them when it associates. The same happens when a durable SMF is replaced by one without its state file. The AMF finds out at each session's next exchange with the SMF, which answers 404 CONTEXT_NOT_FOUND and names itself in a `3gpp-Sbi-Producer-Id` header, as it does on every Nsmf_PDUSession answer. The AMF trusts the 404 only from the session's own SMF instance (#2312), or, for a session with no recorded instance, only from the AMF's configured `SMF_SBI_ADDR` target; an SMF from before #2312 names no producer, so upgrade the SMF before the AMF. The check assumes the SMF instance ID (`NEXTGCORE_SMF_INSTANCE_ID`) is unique in the network and kept across restarts (#2331): each shipped stack and EKS namespace runs its SMF under its own, and a restarted SMF without durable state releases its predecessor's sessions only under the same, pinned ID. An unpinned SMF generates a new ID at each start, so its 404s name another instance and the sessions are kept as failed re-activations; since #2330 that holds for an SMF reached through `SMF_SBI_ADDR` without an NRF too. The AMF then releases the session locally, and the next Service Accept or Registration Accept carries a PDU session status IE without it, so the UE releases it too (#2309). Only durable state, or TS 23.527 SMF restoration, keeps the sessions. A graceful shutdown deregisters from the NRF and refuses new SM contexts (500 `NF_FAILOVER`) before it releases anything. |
 | `SMF_SHUTDOWN_BUDGET_SECS` | `43` | The one deadline a graceful shutdown runs against, from the signal: NFDeregister, the releases, the S5/S8 drain and the SBI server stop all fit inside it. Clamped to 30-3600 s with a warning. Keep it 2 s under the termination grace period; the shipped manifests do, and the Helm chart derives it from `smf.terminationGracePeriodSeconds` and refuses a grace period under 32 s. See "Termination grace period" below. |
 | `SMF_UP_PATH_FAILURE_HOLD_SECS` | `120` | How long sessions toward a GTP-U peer that a UPF reported failed are kept (deactivated, downlink buffered) before they are released: the operator maximum path failure duration of TS 23.007 §20.3.1. `0` releases them at once; at most 3600. See [User plane path failure](#user-plane-path-failure-994). |
+| `SMF_N4_DELETION_ADDRESS_HOLD_SECS` | unset (no limit) | After how many seconds without an association with the UPF the UE address of a released session is given out again although the UPF has not confirmed the PFCP Session Deletion. `0` is no limit too. See [Unconfirmed session deletions](#unconfirmed-session-deletions-2658). |
 
 **Who may talk to the SMF on N4 (#971).** A datagram is handled as a UPF's only when it comes from a configured or associated UPF: from its exact endpoint, or, for a request, from any port of its address or any of its other addresses (TS 29.244 §4.2.2, §5.8.1; the Node ID's address, or what its FQDN or configured hostname resolves to, learnt at each Association Setup). A response is accepted only from the exact endpoint its request went to (§4.2.3). From any other host:
 - a Heartbeat Request is answered with the SMF's own Recovery Time Stamp, and nothing is taken from it (TS 23.007 §19A);
@@ -159,6 +160,7 @@ snapshots three things on every mutation and reloads them at boot:
 |---|---|
 | PFCP sessions (`sm_context_ref` → UPF SEID) | Without it the UPF holds N4 sessions the SMF can no longer delete or modify. |
 | Policy bindings (PCF association, authorized QoS, GSM FSM state, EASDF DNS context) | Without it a restarted SMF cannot terminate or update policy for a live session. |
+| Unconfirmed N4 session deletions, with the address held for each | Without it the address goes to another UE while the UPF still forwards it for the old session. |
 | IPv4-pool allocations | **The one with a correctness consequence beyond lost state.** The pool is a bitmap; rebuilt empty, the next allocation returns an address a live UE still holds, and nothing logs the collision. |
 
 Uses the shared `nextgcore-core::state_store::StateStore`: atomic +
@@ -246,6 +248,39 @@ A release (or a create's rollback) owes four peers a cleanup: the NSACF DECREASE
 | `smf_release_cleanups_pending` | gauge | `kind`: `nsac_decrease`, `sm_policy_delete`, `uecm_deregister`, `sdm_unsubscribe` | cleanups parked now |
 | `smf_release_cleanups_parked_total` | counter | `kind` | cleanups that failed and were parked |
 | `smf_release_cleanups_reconciled_total` | counter | `kind`, `result`: `delivered`, `superseded`, `refused`, `abandoned` | parked cleanups the reconciler ended, and how |
+
+## Unconfirmed session deletions (#2658)
+
+A released session's UE address goes back to the pool only when the UPF has confirmed the PFCP Session Deletion. Until then the UPF may still forward for it.
+
+- **Retried.** An unconfirmed deletion is sent again every 30 s while the UPF is associated, and as soon as the UPF is associated again with its sessions kept.
+- **Ended** when the UPF accepts it, answers that it has no such session (cause 65), or has lost its sessions: it restarted, the association was released, or a new one was set up without session retention.
+- **Durable.** Kept in the state snapshot (`pendingN4Deletions`) when the durable state is configured.
+- **Deletions only.** The address of a session whose PFCP Session Establishment got no answer is not held. It goes back to the pool at once, although the UPF may have set the session up.
+
+### What to watch
+
+| Metric | Type | Counts |
+|---|---|---|
+| `smf_n4_deletions_unconfirmed` | gauge | deletions a UPF has not confirmed |
+| `smf_ipv4_pool_held_addresses` | gauge | addresses of released sessions held for them |
+
+Both are 0 in normal operation and go back to 0 by themselves when the UPF answers again. When a new session finds no free address and some are held, the SMF logs an error:
+
+```text
+<n> UE address(es) of released sessions are not given out: UPF(s) {"<host:port>"} have not confirmed the session deletions. ...
+```
+
+### When a UPF does not come back
+
+By default its addresses stay held without a time limit. There are two ways to free them, and both need a restart of the SMF, because the settings are read at its start:
+
+1. **Remove the UPF from `UPF_PFCP_ADDR`.** Its deletions are dropped and their addresses are free again.
+   *This assumes that the UPF is out of service:* switched off, or cut off from N3 and N6. If it still runs, it can still forward traffic of the old sessions, so stop it first.
+2. **Set `SMF_N4_DELETION_ADDRESS_HOLD_SECS`.** An address is given out again when its UPF has had no PFCP association for this long. The time starts again whenever the UPF is associated, and at a restart of the SMF. The deletion is still sent as soon as the UPF is back.
+   *This assumes that a UPF without an association for this long does not forward any more.* The SMF cannot see that: a UPF that has lost only N4 may still forward. Choose a time longer than any N4 outage in which the UPF keeps running.
+
+As long as a UPF is associated, its unconfirmed addresses are never given out by the second way.
 
 ## Restoration signalling (#193)
 

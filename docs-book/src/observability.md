@@ -136,6 +136,15 @@ Release-side cleanups (NSACF DECREASE, SM policy delete, UECM deregistration, SD
 | `smf_release_cleanups_parked_total` | counter | `kind` | cleanups that failed and were parked |
 | `smf_release_cleanups_reconciled_total` | counter | `kind`, `result` (`delivered`, `superseded`, `refused`, `abandoned`) | parked cleanups the reconciler ended |
 
+### SMF unconfirmed session deletions (`src/bins/nextgcore-smfd/src/n4_release.rs`, #2658)
+
+See [SMF configuration](configuration/smf.md#unconfirmed-session-deletions-2658).
+
+| Metric | Type | Labels | Counts |
+|---|---|---|---|
+| `smf_n4_deletions_unconfirmed` | gauge | | PFCP Session Deletions a UPF has not confirmed |
+| `smf_ipv4_pool_held_addresses` | gauge | | UE addresses of released sessions held for them |
+
 ### NRF families (`src/bins/nextgcore-nrfd/src/metrics.rs`, #1334)
 
 | Metric | Type | Labels | Counts |

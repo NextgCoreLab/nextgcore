@@ -106,8 +106,14 @@ pub struct EventSubscription {
     pub events: Vec<String>,
     /// SUPI filter, when the subscription is scoped to one UE.
     pub supi: Option<String>,
+    /// GPSI filter, when the subscription names its UE by GPSI.
+    pub gpsi: Option<String>,
     /// PDU session id filter, when scoped to one session.
     pub pdu_session_id: Option<u8>,
+    /// DNN filter.
+    pub dnn: Option<String>,
+    /// S-NSSAI filter: SST and SD.
+    pub snssai: Option<(u8, Option<String>)>,
     /// The optional features negotiated with the consumer ([`feature`]); 0 when
     /// its document carried no `supportedFeatures`.
     pub features: u64,
@@ -121,28 +127,88 @@ pub struct EventSubscription {
     pub owner: Option<String>,
 }
 
+/// The PDU session an event is about, as far as a subscription can select it.
+#[derive(Debug, Clone, Copy)]
+pub struct EventSession<'a> {
+    pub supi: &'a str,
+    pub gpsi: Option<&'a str>,
+    pub psi: u8,
+    pub dnn: &'a str,
+    pub sst: u8,
+    pub sd: Option<&'a str>,
+}
+
+impl<'a> From<&'a crate::context::PolicyBinding> for EventSession<'a> {
+    fn from(b: &'a crate::context::PolicyBinding) -> Self {
+        Self {
+            supi: &b.supi,
+            gpsi: b.gpsi.as_deref(),
+            psi: b.psi,
+            dnn: &b.dnn,
+            sst: b.sst,
+            sd: b.sd.as_deref(),
+        }
+    }
+}
+
+/// Whether two DNNs name the same data network, ignoring case. A DNN may be the full
+/// one or its Network Identifier only (TS 29.571 `Dnn`): the Operator Identifiers
+/// (TS 23.003 §9A) are compared when both have one.
+fn same_dnn(a: &str, b: &str) -> bool {
+    fn split(dnn: &str) -> (&str, Option<&str>) {
+        // ".mnc<3 digits>.mcc<3 digits>.gprs"
+        const LEN: usize = ".mnc001.mcc001.gprs".len();
+        let operator = dnn
+            .len()
+            .checked_sub(LEN)
+            .filter(|at| *at > 0)
+            .and_then(|at| Some((dnn.get(..at)?, dnn.get(at..)?)))
+            .filter(|(_, oi)| {
+                oi.bytes()
+                    .zip(".mnc000.mcc000.gprs".bytes())
+                    .all(|(c, want)| match want {
+                        b'0' => c.is_ascii_digit(),
+                        _ => c.eq_ignore_ascii_case(&want),
+                    })
+            });
+        match operator {
+            Some((ni, oi)) => (ni, Some(oi)),
+            None => (dnn, None),
+        }
+    }
+    let ((a_ni, a_oi), (b_ni, b_oi)) = (split(a), split(b));
+    a_ni.eq_ignore_ascii_case(b_ni)
+        && match (a_oi, b_oi) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => true,
+        }
+}
+
+/// Whether two SDs are the same. "FFFFFF" is the value of a slice without one (TS
+/// 23.003 §28.4.2).
+fn same_sd(a: Option<&str>, b: Option<&str>) -> bool {
+    let norm = |sd: Option<&str>| {
+        sd.map(str::to_ascii_lowercase)
+            .filter(|sd| sd.as_str() != "ffffff")
+    };
+    norm(a) == norm(b)
+}
+
 impl EventSubscription {
-    /// Does an occurrence of `event` for `supi`/`psi` match this subscription?
+    /// Does an occurrence of `event` on `session` match this subscription?
     ///
-    /// An absent filter matches anything — `anyUeInd` semantics — while a present
-    /// one must match exactly. Getting this backwards would notify every consumer
-    /// about every UE, which is a subscriber-data leak rather than a bug in
-    /// reporting.
-    pub fn matches(&self, event: &str, supi: &str, psi: u8) -> bool {
-        if !self.events.iter().any(|e| e == event) {
-            return false;
-        }
-        if let Some(ref want) = self.supi {
-            if want != supi {
-                return false;
-            }
-        }
-        if let Some(want) = self.pdu_session_id {
-            if want != psi {
-                return false;
-            }
-        }
-        true
+    /// Every filter the subscription has must match (TS 29.508 Table 5.6.2.2-1). It
+    /// names a UE or has `anyUeInd` true: [`parse_subscription`] refuses the rest.
+    pub fn matches(&self, event: &str, session: &EventSession<'_>) -> bool {
+        self.events.iter().any(|e| e == event)
+            && self.supi.as_deref().is_none_or(|w| w == session.supi)
+            && self.gpsi.as_deref().is_none_or(|w| Some(w) == session.gpsi)
+            && self.pdu_session_id.is_none_or(|w| w == session.psi)
+            && self.dnn.as_deref().is_none_or(|w| same_dnn(w, session.dnn))
+            && self
+                .snssai
+                .as_ref()
+                .is_none_or(|(sst, sd)| *sst == session.sst && same_sd(sd.as_deref(), session.sd))
     }
 
     /// Whether the consumer negotiated `f` ([`feature`]).
@@ -174,6 +240,10 @@ pub enum ParseError {
     NoEvent,
     /// The body was not a JSON object.
     NotAnObject,
+    /// Neither one UE (`supi`, `gpsi`) nor `anyUeInd` true.
+    NoTarget,
+    /// The attribute's value cannot be used, and why.
+    Incorrect(&'static str, &'static str),
 }
 
 impl ParseError {
@@ -186,21 +256,117 @@ impl ParseError {
                     .to_string()
             }
             Self::NotAnObject => "Request body is not an NsmfEventExposure object".to_string(),
+            Self::NoTarget => "The subscription names no target: supi, gpsi or anyUeInd true is \
+                               required (TS 29.508 Table 5.6.2.2-1, NOTE 1)"
+                .to_string(),
+            Self::Incorrect(attribute, why) => format!("Attribute '{attribute}': {why}"),
         }
     }
 
     pub fn cause(&self) -> &'static str {
         match self {
-            Self::Missing(_) | Self::NoEvent => "MANDATORY_IE_MISSING",
+            Self::Missing(_) | Self::NoEvent | Self::NoTarget => "MANDATORY_IE_MISSING",
+            Self::Incorrect(..) => "MANDATORY_IE_INCORRECT",
             Self::NotAnObject => "INVALID_MSG_FORMAT",
         }
     }
 }
 
+/// A non-empty string attribute; any other value is refused.
+fn text(
+    obj: &serde_json::Map<String, Value>,
+    name: &'static str,
+) -> Result<Option<String>, ParseError> {
+    match obj.get(name) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| Some(s.to_string()))
+            .ok_or(ParseError::Incorrect(name, "not a non-empty string")),
+    }
+}
+
+/// Which sessions a subscription is about.
+struct Target {
+    supi: Option<String>,
+    gpsi: Option<String>,
+    pdu_session_id: Option<u8>,
+    dnn: Option<String>,
+    snssai: Option<(u8, Option<String>)>,
+}
+
+/// Read the target (TS 29.508 Table 5.6.2.2-1, NOTE 1): "the PDU session of a single UE
+/// (pduSeId, and gpsi/supi) shall be included; otherwise one and only one of a single UE
+/// (gpsi/supi), a group of UEs (groupId), or anyUeInd set to true".
+///
+/// A target that cannot be read or served is refused and never ignored: without it the
+/// subscription would be about more UEs than its consumer named.
+fn parse_target(obj: &serde_json::Map<String, Value>) -> Result<Target, ParseError> {
+    if obj.contains_key("groupId") {
+        return Err(ParseError::Incorrect(
+            "groupId",
+            "this SMF does not know the groups of a UE; subscribe by supi, gpsi or anyUeInd",
+        ));
+    }
+    let supi = text(obj, "supi")?;
+    let gpsi = text(obj, "gpsi")?;
+    let any_ue = match obj.get("anyUeInd") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or(ParseError::Incorrect("anyUeInd", "not a boolean"))?,
+    };
+    let one_ue = supi.is_some() || gpsi.is_some();
+    if one_ue && any_ue {
+        return Err(ParseError::Incorrect(
+            "anyUeInd",
+            "true together with supi or gpsi",
+        ));
+    }
+    let pdu_session_id = match obj.get("pduSeId") {
+        None => None,
+        Some(v) => Some(v.as_u64().and_then(|v| u8::try_from(v).ok()).ok_or(
+            ParseError::Incorrect("pduSeId", "not a number from 0 to 255"),
+        )?),
+    };
+    if pdu_session_id.is_some() && !one_ue {
+        return Err(ParseError::Incorrect("pduSeId", "needs supi or gpsi"));
+    }
+    if !one_ue && !any_ue {
+        return Err(ParseError::NoTarget);
+    }
+    let snssai = match obj.get("snssai") {
+        None => None,
+        Some(v) => Some(parse_snssai(v).ok_or(ParseError::Incorrect("snssai", "not an S-NSSAI"))?),
+    };
+    Ok(Target {
+        supi,
+        gpsi,
+        pdu_session_id,
+        dnn: text(obj, "dnn")?,
+        snssai,
+    })
+}
+
+/// An `Snssai` (TS 29.571 §5.4.4.2).
+fn parse_snssai(v: &Value) -> Option<(u8, Option<String>)> {
+    let sst = u8::try_from(v.get("sst")?.as_u64()?).ok()?;
+    let sd = match v.get("sd") {
+        None => None,
+        Some(sd) => Some(
+            sd.as_str()
+                .filter(|sd| crate::policy::valid_sd(sd))?
+                .to_string(),
+        ),
+    };
+    Some((sst, sd))
+}
+
 /// Parse an `NsmfEventExposure` document.
 ///
 /// Enforces the three `required` members TS 29.508 declares — `notifId`, `notifUri`
-/// and `eventSubs` — and nothing else. `eventSubs` items require `event`, so an
+/// and `eventSubs` — and the target ([`parse_target`]). `eventSubs` items require `event`, so an
 /// `eventSubs` naming none is refused too: it would create a subscription that can
 /// never fire, which is the shape of resource this repo has decided repeatedly not
 /// to accept.
@@ -233,6 +399,8 @@ pub fn parse_subscription(body: &Value, id: String) -> Result<EventSubscription,
         return Err(ParseError::NoEvent);
     }
 
+    let target = parse_target(obj)?;
+
     // TS 29.500 §6.6.2: the consumer lists the features it supports, and the
     // answer (here the stored and echoed document) carries those the SMF
     // supports too.
@@ -248,11 +416,11 @@ pub fn parse_subscription(body: &Value, id: String) -> Result<EventSubscription,
         notif_id,
         notif_uri,
         events,
-        supi: obj.get("supi").and_then(Value::as_str).map(str::to_string),
-        pdu_session_id: obj
-            .get("pduSeId")
-            .and_then(Value::as_u64)
-            .and_then(|v| u8::try_from(v).ok()),
+        supi: target.supi,
+        gpsi: target.gpsi,
+        pdu_session_id: target.pdu_session_id,
+        dnn: target.dnn,
+        snssai: target.snssai,
         features,
         document,
         owner: None,
@@ -338,7 +506,7 @@ pub fn resource_path(id: &str) -> String {
 }
 
 /// Every subscription that matches an occurrence.
-pub(crate) fn matching(event: &str, supi: &str, psi: u8) -> Vec<EventSubscription> {
+pub(crate) fn matching(event: &str, session: &EventSession<'_>) -> Vec<EventSubscription> {
     SUBSCRIPTIONS
         .read()
         .ok()
@@ -346,7 +514,7 @@ pub(crate) fn matching(event: &str, supi: &str, psi: u8) -> Vec<EventSubscriptio
             g.as_ref().map(|store| {
                 store
                     .values()
-                    .filter(|s| s.matches(event, supi, psi))
+                    .filter(|s| s.matches(event, session))
                     .cloned()
                     .collect::<Vec<_>>()
             })
@@ -360,18 +528,34 @@ pub(crate) fn matching(event: &str, supi: &str, psi: u8) -> Vec<EventSubscriptio
 /// subscription's, not the SMF's — it is the consumer's correlator) and
 /// `eventNotifs`, which is `minItems: 1` and therefore always carries exactly the
 /// one occurrence being reported.
-pub fn build_notification(sub: &EventSubscription, event: &str, supi: &str, psi: u8) -> Value {
-    serde_json::json!({
+///
+/// The UE's identities are those the consumer named; for any UE the SUPI and, if
+/// available, the GPSI (§4.2.3.2 items 8 and 9). A consumer that knows its UE by GPSI
+/// is not told the SUPI.
+pub fn build_notification(
+    sub: &EventSubscription,
+    event: &str,
+    session: &EventSession<'_>,
+) -> Value {
+    let any_ue = sub.supi.is_none() && sub.gpsi.is_none();
+    let mut notification = serde_json::json!({
         "notifId": sub.notif_id,
         "eventNotifs": [{
             "event": event,
             "timeStamp": nextgcore_sbi::datetime::epoch_to_rfc3339(
                 nextgcore_sbi::datetime::now_epoch_secs(),
             ),
-            "supi": supi,
-            "pduSeId": psi,
+            "pduSeId": session.psi,
         }],
-    })
+    });
+    let entry = &mut notification["eventNotifs"][0];
+    if any_ue || sub.supi.is_some() {
+        entry["supi"] = serde_json::json!(session.supi);
+    }
+    if let Some(gpsi) = session.gpsi.filter(|_| any_ue || sub.gpsi.is_some()) {
+        entry["gpsi"] = serde_json::json!(gpsi);
+    }
+    notification
 }
 
 /// Emit `Nsmf_EventExposure_Notify` to every subscription matching an occurrence
@@ -380,14 +564,14 @@ pub fn build_notification(sub: &EventSubscription, event: &str, supi: &str, psi:
 /// Failures are logged and swallowed: an event is a report about something that
 /// already happened, so a consumer being unreachable must not fail the procedure
 /// that generated it. There is no retry queue, which is stated rather than implied.
-pub async fn notify(event: &str, supi: &str, psi: u8) {
-    let subs = matching(event, supi, psi);
+pub async fn notify(event: &str, session: &EventSession<'_>) {
+    let subs = matching(event, session);
     if subs.is_empty() {
         return;
     }
     for sub in subs {
-        let body = build_notification(&sub, event, supi, psi);
-        deliver(&sub, &body, event, supi, psi).await;
+        let body = build_notification(&sub, event, session);
+        deliver(&sub, &body, event, session.supi, session.psi).await;
     }
 }
 
@@ -418,11 +602,10 @@ pub struct QosMonResult {
 /// `None` when the report carries nothing the consumer negotiated.
 pub fn build_qos_mon_notification(
     sub: &EventSubscription,
-    supi: &str,
-    psi: u8,
+    session: &EventSession<'_>,
     r: &QosMonResult,
 ) -> Option<Value> {
-    let mut n = build_notification(sub, event::QOS_MON, supi, psi);
+    let mut n = build_notification(sub, event::QOS_MON, session);
     let e = &mut n["eventNotifs"][0];
     let mut any = false;
     if sub.supports(feature::QOS_MONITORING) {
@@ -530,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn the_three_required_members_are_enforced_and_nothing_else_is() {
+    fn the_three_required_members_are_enforced() {
         let sub = parse_subscription(&document(), "sub-1".into()).expect("parses");
         assert_eq!(sub.notif_id, "corr-1");
         assert_eq!(sub.events, vec!["PDU_SES_REL", "PDU_SES_EST"]);
@@ -570,6 +753,159 @@ mod tests {
         );
     }
 
+    const SUPI: &str = "imsi-001010000000079";
+
+    fn session(supi: &str, psi: u8) -> EventSession<'_> {
+        EventSession {
+            supi,
+            gpsi: Some("msisdn-0900000079"),
+            psi,
+            dnn: "internet",
+            sst: 1,
+            sd: Some("0000aB"),
+        }
+    }
+
+    /// `document()` with its target replaced by `target`.
+    fn aimed(target: Value) -> Result<EventSubscription, ParseError> {
+        let mut doc = document();
+        let obj = doc.as_object_mut().expect("obj");
+        obj.remove("supi");
+        obj.remove("pduSeId");
+        obj.extend(target.as_object().expect("obj").clone());
+        parse_subscription(&doc, "s".into())
+    }
+
+    /// #2718, TS 29.508 Table 5.6.2.2-1: dnn, snssai and gpsi select the session too.
+    #[test]
+    fn dnn_slice_and_gpsi_select_the_session() {
+        let hit = |target: Value, s: &EventSession<'_>| {
+            aimed(target).expect("parses").matches("PDU_SES_REL", s)
+        };
+        let s = session(SUPI, 5);
+        for (target, expected) in [
+            (serde_json::json!({"anyUeInd": true}), true),
+            (
+                serde_json::json!({"anyUeInd": true, "dnn": "Internet"}),
+                true,
+            ),
+            (
+                serde_json::json!({"anyUeInd": true, "dnn": "internet.mnc001.mcc001.gprs"}),
+                true,
+            ),
+            (serde_json::json!({"anyUeInd": true, "dnn": "ims"}), false),
+            (
+                serde_json::json!({"anyUeInd": true, "snssai": {"sst": 1, "sd": "0000AB"}}),
+                true,
+            ),
+            (
+                serde_json::json!({"anyUeInd": true, "snssai": {"sst": 1, "sd": "0000ac"}}),
+                false,
+            ),
+            (
+                serde_json::json!({"anyUeInd": true, "snssai": {"sst": 1}}),
+                false,
+            ),
+            (
+                serde_json::json!({"anyUeInd": true, "snssai": {"sst": 2, "sd": "0000ab"}}),
+                false,
+            ),
+            (serde_json::json!({"gpsi": "msisdn-0900000079"}), true),
+            (serde_json::json!({"gpsi": "msisdn-0900000080"}), false),
+            (
+                serde_json::json!({"supi": SUPI, "gpsi": "msisdn-0900000080"}),
+                false,
+            ),
+            (serde_json::json!({"supi": SUPI, "dnn": "ims"}), false),
+        ] {
+            assert_eq!(hit(target.clone(), &s), expected, "{target}");
+        }
+        let no_gpsi = EventSession { gpsi: None, ..s };
+        assert!(!hit(
+            serde_json::json!({"gpsi": "msisdn-0900000079"}),
+            &no_gpsi
+        ));
+        let no_sd = EventSession { sd: None, ..s };
+        assert!(hit(
+            serde_json::json!({"anyUeInd": true, "snssai": {"sst": 1, "sd": "FFFFFF"}}),
+            &no_sd
+        ));
+        assert!(!same_dnn(
+            "internet.mnc001.mcc001.gprs",
+            "internet.mnc002.mcc001.gprs"
+        ));
+    }
+
+    /// #2718: a target that is absent, unusable or not supported is refused.
+    #[test]
+    fn a_target_that_cannot_be_served_is_refused() {
+        assert_eq!(aimed(serde_json::json!({})), Err(ParseError::NoTarget));
+        assert_eq!(
+            aimed(serde_json::json!({"anyUeInd": false})),
+            Err(ParseError::NoTarget)
+        );
+        assert_eq!(ParseError::NoTarget.cause(), "MANDATORY_IE_MISSING");
+        for (target, attribute) in [
+            (
+                serde_json::json!({"groupId": "0a0b0c0d-001-01-01"}),
+                "groupId",
+            ),
+            (
+                serde_json::json!({"supi": SUPI, "groupId": "0a0b0c0d-001-01-01"}),
+                "groupId",
+            ),
+            (
+                serde_json::json!({"supi": SUPI, "anyUeInd": true}),
+                "anyUeInd",
+            ),
+            (serde_json::json!({"anyUeInd": "true"}), "anyUeInd"),
+            (serde_json::json!({"supi": 7}), "supi"),
+            (serde_json::json!({"supi": SUPI, "gpsi": ""}), "gpsi"),
+            (serde_json::json!({"supi": SUPI, "pduSeId": 256}), "pduSeId"),
+            (serde_json::json!({"supi": SUPI, "pduSeId": "5"}), "pduSeId"),
+            (
+                serde_json::json!({"anyUeInd": true, "pduSeId": 5}),
+                "pduSeId",
+            ),
+            (serde_json::json!({"supi": SUPI, "dnn": 1}), "dnn"),
+            (
+                serde_json::json!({"supi": SUPI, "snssai": {"sd": "0000ab"}}),
+                "snssai",
+            ),
+            (
+                serde_json::json!({"supi": SUPI, "snssai": {"sst": 1, "sd": "ab"}}),
+                "snssai",
+            ),
+        ] {
+            let refused = aimed(target.clone()).expect_err("refused");
+            assert!(
+                matches!(refused, ParseError::Incorrect(a, _) if a == attribute),
+                "{target}: {refused:?}"
+            );
+            assert_eq!(refused.cause(), "MANDATORY_IE_INCORRECT");
+        }
+    }
+
+    /// #2718: a consumer that named its UE by GPSI is not told the SUPI.
+    #[test]
+    fn a_notification_names_the_ue_as_the_consumer_did() {
+        let entry = |target: Value| {
+            let sub = aimed(target).expect("parses");
+            build_notification(&sub, "PDU_SES_REL", &session(SUPI, 5))["eventNotifs"][0].clone()
+        };
+        let by_gpsi = entry(serde_json::json!({"gpsi": "msisdn-0900000079"}));
+        assert_eq!(by_gpsi["gpsi"], "msisdn-0900000079");
+        assert!(by_gpsi.get("supi").is_none());
+        let by_supi = entry(serde_json::json!({"supi": SUPI}));
+        assert_eq!(by_supi["supi"], SUPI);
+        assert!(by_supi.get("gpsi").is_none());
+        let any = entry(serde_json::json!({"anyUeInd": true}));
+        assert_eq!(
+            (&any["supi"], &any["gpsi"]),
+            (&SUPI.into(), &"msisdn-0900000079".into())
+        );
+    }
+
     /// An absent filter matches anything; a present one must match exactly.
     ///
     /// The negative direction is the one that matters: a subscription scoped to one
@@ -578,25 +914,22 @@ mod tests {
     #[test]
     fn filters_scope_a_subscription_and_an_absent_filter_matches_anything() {
         let scoped = parse_subscription(&document(), "s".into()).expect("parses");
-        assert!(scoped.matches("PDU_SES_REL", "imsi-001010000000079", 5));
+        assert!(scoped.matches("PDU_SES_REL", &session(SUPI, 5)));
         assert!(
-            !scoped.matches("PDU_SES_REL", "imsi-999990000000000", 5),
+            !scoped.matches("PDU_SES_REL", &session("imsi-999990000000000", 5)),
             "a SUPI-scoped subscription must not match another subscriber"
         );
         assert!(
-            !scoped.matches("PDU_SES_REL", "imsi-001010000000079", 6),
+            !scoped.matches("PDU_SES_REL", &session(SUPI, 6)),
             "a session-scoped subscription must not match another session"
         );
         assert!(
-            !scoped.matches("UP_PATH_CH", "imsi-001010000000079", 5),
+            !scoped.matches("UP_PATH_CH", &session(SUPI, 5)),
             "an event this subscription did not name must not match"
         );
 
-        let mut doc = document();
-        doc.as_object_mut().expect("obj").remove("supi");
-        doc.as_object_mut().expect("obj").remove("pduSeId");
-        let any = parse_subscription(&doc, "s".into()).expect("parses");
-        assert!(any.matches("PDU_SES_REL", "imsi-whoever", 99));
+        let any = aimed(serde_json::json!({"anyUeInd": true})).expect("parses");
+        assert!(any.matches("PDU_SES_REL", &session("imsi-whoever", 99)));
     }
 
     #[test]
@@ -646,7 +979,7 @@ mod tests {
     #[test]
     fn the_notification_carries_both_required_members() {
         let sub = parse_subscription(&document(), "s".into()).expect("parses");
-        let notif = build_notification(&sub, "PDU_SES_REL", "imsi-001010000000079", 5);
+        let notif = build_notification(&sub, "PDU_SES_REL", &session(SUPI, 5));
         assert_eq!(
             notif["notifId"],
             serde_json::json!("corr-1"),
