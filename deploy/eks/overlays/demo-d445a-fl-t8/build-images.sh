@@ -25,6 +25,10 @@
 # overwritten: the script stops before building anything. The repos must
 # exist; this script creates none. Demo images for devtest1 only.
 #
+# D445_OVERLAY=demo-d445d-fl-handover (that overlay's build-images.sh) builds the
+# images of nextgsim#481: the tags carry that name, and nr-ue must be built with
+# --features demo-d445d-fl-handover, which implies demo-d445a-fl-t8.
+#
 # Then:
 #   CORE_IMAGE_TAG=<core tag> SIM_IMAGE_TAG=<sim tag> YES=true \
 #     flock /tmp/eks-nextg-demo.lock k8s/demo-check.sh d445a-fl-t8 <mode>
@@ -36,6 +40,11 @@ REGION="${AWS_REGION:-us-west-2}"
 REPO_PREFIX="${REPO_PREFIX:-nextg}"
 : "${CORE_BIN_DIR:?set CORE_BIN_DIR}" "${SIM_BIN_DIR:?set SIM_BIN_DIR}"
 die() { echo "build-images: $*" >&2; exit 1; }
+OVERLAY="${D445_OVERLAY:-demo-d445a-fl-t8}"
+case "${OVERLAY}" in
+  demo-d445a-fl-t8 | demo-d445d-fl-handover) ;;
+  *) die "D445_OVERLAY=${OVERLAY}: demo-d445a-fl-t8 or demo-d445d-fl-handover" ;;
+esac
 
 # The source trees the binaries were built from (default: this checkout and its
 # sibling nextgsim). Run from a branch that only adds deploy files, point
@@ -49,8 +58,8 @@ for dir in "${CORE_SRC}" "${SIM_SRC}"; do
 done
 CORE_SHA="$(git -C "${CORE_SRC}" rev-parse --short=12 HEAD)"
 SIM_SHA="$(git -C "${SIM_SRC}" rev-parse --short=12 HEAD)"
-CORE_TAG="demo-d445a-fl-t8-${CORE_SHA}"
-SIM_TAG="demo-d445a-fl-t8-${SIM_SHA}"
+CORE_TAG="${OVERLAY}-${CORE_SHA}"
+SIM_TAG="${OVERLAY}-${SIM_SHA}"
 # The tag's SHA is the tree's HEAD, now and at push time.                 TAG DIR
 assert_tag() {
   [[ "${1##*-}" == "$(git -C "$2" rev-parse --short=12 HEAD)" ]] \
@@ -77,6 +86,7 @@ has() { grep -aqF "$2" "$1" || die "$1 lacks '$2': wrong feature set"; }
 has "${CORE_BIN_DIR}/nextgcore-nefd" "T8 delivery sub="
 has "${SIM_BIN_DIR}/nr-ue" "no FL client in this UE"
 has "${SIM_BIN_DIR}/nr-ue" "fl.leak_raw is a revert arm and needs a revert-hooks build"
+[[ "${OVERLAY}" != demo-d445d-fl-handover ]] || has "${SIM_BIN_DIR}/nr-ue" "usage: fl-release <round>"
 has "${SIM_BIN_DIR}/nr-ue-revert-hooks" "no FL client in this UE"
 ! grep -aqF "fl.leak_raw is a revert arm and needs" "${SIM_BIN_DIR}/nr-ue-revert-hooks" \
   || die "nr-ue-revert-hooks is not a revert-hooks build"

@@ -9,11 +9,11 @@
 //! Scenarios:
 //! 1. N32-c handshake with PRINS selection + exchange-params key agreement
 //! 2. N32-f PRINS-protected forward, reconstructed by the peer
-//! 3. Tampered N32-f message: peer rejects (400) AND delivers an
+//! 3. Tampered N32-f message: peer rejects (403) AND delivers an
 //!    n32f-error report back to SEPP-A (produced and consumed)
 //! 4. TLS preferred over PRINS/NONE when both sides support it + TLS-mode
 //!    forward round trip
-//! 5. Capability mismatch -> negotiation failure (HTTP 400,
+//! 5. Capability mismatch -> negotiation failure (HTTP 403,
 //!    NEGOTIATION_NOT_ALLOWED)
 
 use std::time::Duration;
@@ -63,17 +63,17 @@ struct ChildSepp {
 }
 
 impl ChildSepp {
-    async fn spawn(sender: &str, prins: bool) -> Self {
-        Self::spawn_inner(sender, prins, None).await
+    async fn spawn(sender: &str, prins: bool, plmn: &str) -> Self {
+        Self::spawn_inner(sender, prins, plmn, None).await
     }
 
     /// Spawn a peer SEPP that itself initiates the N32-c handshake
     /// towards `peer` ("fqdn=apiroot") at startup.
-    async fn spawn_with_peer(sender: &str, prins: bool, peer: &str) -> Self {
-        Self::spawn_inner(sender, prins, Some(peer)).await
+    async fn spawn_with_peer(sender: &str, prins: bool, plmn: &str, peer: &str) -> Self {
+        Self::spawn_inner(sender, prins, plmn, Some(peer)).await
     }
 
-    async fn spawn_inner(sender: &str, prins: bool, peer: Option<&str>) -> Self {
+    async fn spawn_inner(sender: &str, prins: bool, plmn: &str, peer: Option<&str>) -> Self {
         let nf = NfSpawn::new(env!("CARGO_BIN_EXE_nextgcore-seppd"), sender)
             .ready_when_accepting(std::net::Ipv4Addr::LOCALHOST.into())
             .within(STARTUP_TIMEOUT)
@@ -95,7 +95,7 @@ impl ChildSepp {
                     "--sender",
                     sender,
                     "--serving-plmn",
-                    "999:70",
+                    plmn,
                 ]);
                 if prins {
                     cmd.arg("--prins");
@@ -195,7 +195,7 @@ async fn two_sepp_n32_handshake_and_forwarding() {
         // ------------------------------------------------------------------
         // Phase 1: PRINS handshake against B1 (capability + exchange-params)
         // ------------------------------------------------------------------
-        let b1 = ChildSepp::spawn("sepp-b1.example.com", true).await;
+        let b1 = ChildSepp::spawn("sepp-b1.example.com", true, "999:70").await;
 
         let outcome =
             initiate_n32c_handshake("sepp-b1.example.com", &b1.api_root(), Some(&a_root), None)
@@ -262,7 +262,7 @@ async fn two_sepp_n32_handshake_and_forwarding() {
         );
 
         // ------------------------------------------------------------------
-        // Phase 3: tampered message -> 400 + n32f-error report back to A
+        // Phase 3: tampered message -> 403 + n32f-error report back to A
         // ------------------------------------------------------------------
         let _ = take_received_n32f_errors(); // drain
         let prins_ctx = nextgcore_seppd::sbi_path::build_prins_context(outcome.node_id).unwrap();
@@ -284,10 +284,10 @@ async fn two_sepp_n32_handshake_and_forwarding() {
             serde_json::to_string(&msg).unwrap(),
         )
         .await;
-        assert_eq!(status, 400, "tampered message must be rejected");
+        assert_eq!(status, 403, "tampered message must be rejected");
         assert!(
-            err_body.contains("INTEGRITY_CHECK_FAILED"),
-            "expected integrity cause, got: {err_body}"
+            err_body.contains("UNSPECIFIED"),
+            "expected the cause of a reported error, got: {err_body}"
         );
 
         // B1 must deliver an n32f-error report to SEPP-A (produced there,
@@ -305,16 +305,22 @@ async fn two_sepp_n32_handshake_and_forwarding() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
         assert_eq!(
-            received[0].n32f_error_type,
+            received[0].1.n32f_error_type,
             N32fErrorType::IntegrityCheckFailed
         );
-        assert!(!received[0].n32f_message_id.is_empty());
+        assert!(!received[0].1.n32f_message_id.is_empty());
+        // It names the context by the id this SEPP gave it.
+        assert_eq!(received[0].0, "sepp-b1.example.com");
+        assert_eq!(
+            received[0].1.n32f_context_id.as_deref(),
+            Some(prins_ctx.local_context_id.as_str())
+        );
 
         // ------------------------------------------------------------------
         // Phase 4: TLS preferred when both sides support it + TLS forward
         // ------------------------------------------------------------------
         configure_local_sepp(true, true); // we offer TLS + PRINS
-        let b2 = ChildSepp::spawn("sepp-b2.example.com", false).await; // TLS only
+        let b2 = ChildSepp::spawn("sepp-b2.example.com", false, "999:71").await; // TLS only
 
         let outcome2 =
             initiate_n32c_handshake("sepp-b2.example.com", &b2.api_root(), Some(&a_root), None)
@@ -374,8 +380,8 @@ async fn two_sepp_n32_handshake_and_forwarding() {
         .await
         .expect_err("mismatched capabilities must fail the handshake");
         assert!(
-            err.contains("400"),
-            "expected HTTP 400 negotiation failure, got: {err}"
+            err.contains("403"),
+            "expected HTTP 403 negotiation failure, got: {err}"
         );
 
         // ------------------------------------------------------------------
@@ -387,6 +393,7 @@ async fn two_sepp_n32_handshake_and_forwarding() {
         let b3 = ChildSepp::spawn_with_peer(
             "sepp-b3.example.com",
             true,
+            "999:72",
             &format!("sepp-a.example.com={a_root}"),
         )
         .await;

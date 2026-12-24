@@ -1,0 +1,26 @@
+# pcfd in demo d442f-geofence-policy (nextgsim#798).
+#   - Its durable state on the pod's `logs` emptyDir: the app sessions, the SM
+#     policy associations and the record of a cap. A restarted CONTAINER finds
+#     them (the pcf-restart arm); a re-created pod does not. A pod re-created under
+#     the cap leaves the drone capped until its PDU session is released.
+#   - Readiness each second. The base's first look is after 5 s and then every
+#     10 s, which would keep a restarted pcfd out of its Service for much of
+#     the drone's stay in the area.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pcf
+  namespace: nextg-demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: pcf
+          env:
+            - name: NEXTGCORE_PCF_STATE_FILE
+              value: /var/log/nextgcore/pcf-state.json
+          readinessProbe:
+            tcpSocket:
+              port: 7777
+            initialDelaySeconds: 1
+            periodSeconds: 1

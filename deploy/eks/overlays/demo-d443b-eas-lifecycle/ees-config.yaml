@@ -1,6 +1,7 @@
 # eesd's config for demo d443b-eas-lifecycle (nextgsim#472): D443A's ees.yaml
 # (a ConfigMap value is one string, so the file is whole; test-scenario.sh holds
-# it to D443A's but for this block) plus ees.eas_instantiation. The spool is
+# it to D443A's but for this) plus ees.eas_instantiation, and the entries of
+# eas-local-2 and eas-ar in ees.eas_policy. The spool is
 # eesd's: it creates spool_dir 0700 in the emptyDir of patches/ees-spool.yaml.
 # wait_ms must equal the UE's eec.act1.wait_ms (ue-eec.yaml).
 apiVersion: v1
@@ -17,6 +18,24 @@ data:
         server:
           - address: 0.0.0.0
             port: 7777
+      # Which consumer may register which EAS, and where (docs-book: ees.md). The EASes'
+      # nfInstanceIds and N6 addresses are fixed, so the list is set under `dev` too.
+      eas_policy:
+        - nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000471a1
+          eas_ids: [eas-local]
+          addresses: [10.60.0.11]
+        - nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000471a2
+          eas_ids: [eas-regional]
+          addresses: [10.60.0.12]
+        - nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000471a3
+          eas_ids: [eas-cloud]
+          addresses: [10.60.0.13]
+        - nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000471a4
+          eas_ids: [eas-local-2]
+          addresses: [10.60.0.14]
+        - nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000471a5
+          eas_ids: [eas-ar]
+          addresses: [10.60.0.15]
       edge_budget:
         smf_uri: http://smf.nextg-system.svc.cluster.local:7777
         deadline_ms: 15

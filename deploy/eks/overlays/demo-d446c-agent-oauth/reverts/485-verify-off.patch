@@ -1,0 +1,16 @@
+diff --git a/src/bins/nextgcore-nwdafd/src/main.rs b/src/bins/nextgcore-nwdafd/src/main.rs
+index d5be1bc2..76a907a7 100644
+--- a/src/bins/nextgcore-nwdafd/src/main.rs
++++ b/src/bins/nextgcore-nwdafd/src/main.rs
+@@ -733,9 +733,8 @@ async fn main() -> Result<()> {
+     ));
+     // #1667: the same client gives this NF's own NRF calls their access token.
+     nextgcore_sbi::nrf_tls::set_nrf_oauth2_client(OAUTH2_CLIENT.get().cloned().flatten());
+-    if require_oauth2 {
+-        sbi_server_config = apply_oauth2_enforcement(sbi_server_config, &args.nrf_uri);
+-    }
++    // d446c revert arm (no-verification): the listener takes any bearer, or none.
++    let _ = apply_oauth2_enforcement;
+     // #1795: the listener follows the SBI security profile.
+     let sbi_server_config = sbi_listener_config(
+         sbi_server_config,

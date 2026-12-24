@@ -2,7 +2,7 @@
 
 The EES (Edge Enabler Server, `nextgcore-eesd`) is an Edge Enabler Layer entity per TS 23.558 / TS 24.558 / TS 29.558 — **not** an NRF-discoverable 5GC NF (there is no `nfType "EES"` in TS 29.510, per the daemon's module doc comment). It self-registers toward the Edge Configuration Server (ECS) over EDGE-6 instead of the NRF, and serves twelve `eees-*` service APIs with the `{apiRoot}/<apiName>/<apiVersion>` layout (router in `src/bins/nextgcore-eesd/src/main.rs`, TS section numbers as cited in its route comments): `eees-easregistration` (TS 29.558 §5.2, EAS registration CRUD with PUT full-replace and RFC 7396 PATCH), `eees-easdiscovery` (TS 24.558 §5.3, `request-discovery` plus discovery-change subscriptions), `eees-eecregistration` (TS 24.558 §5.2), `eees-appctxtreloc` (TS 24.558 §5.5, Determine/Initiate/Declare), `eees-eel-acr` (TS 29.558 §5.11), `eees-acrstatus-update` (TS 29.558 §5.12), `eees-cea` (TS 29.558 Common EAS Announcement, single `POST /declare` custom operation), `eees-appclientinformation` (TS 29.558 §8.4), `eees-acrmgntevent` (TS 29.558 §5.8), `eees-eeccontextreloc` (TS 29.558 §8.7.2, push/pull on `/eec-contexts` only), `eees-acr-param` (TS 29.558 ACR Parameter Information, `POST /send-acrparamsinfo`), and `eees-acrevents` (TS 24.558 §6.4, subscribe/notify). Anything else — including the legacy bespoke `nees-*` paths — falls through to 404.
 
-Configuration is unusual for this project: the binary accepts a `-c/--config` flag (default path `/etc/nextgcore/ees.yaml`), but **the daemon never opens or parses that file** — `args.config` appears only in a unit-test assertion, and the only file `main.rs` ever reads is the OAuth2 JWKS (`--oauth2-jwks-file`). Every runtime knob is a CLI flag, plus two environment variables (`RUST_LOG` and `OTEL_EXPORTER_OTLP_ENDPOINT`). The shared `nextgcore-app` config layer is a declared dependency but is not called from any `nextgcore-eesd` source file.
+Configuration is unusual for this project: the binary accepts a `-c/--config` flag (default path `/etc/nextgcore/ees.yaml`), but **reads only a few keys of that file** (see YAML parameters). Every other runtime knob is a CLI flag, plus two environment variables (`RUST_LOG` and `OTEL_EXPORTER_OTLP_ENDPOINT`). The shared `nextgcore-app` config layer is a declared dependency but is not called from any `nextgcore-eesd` source file.
 
 > **Honesty note:** EES behavior is validated by this project's own unit tests and matched-simulator Docker E2E only, not by third-party conformance certification. Several pieces are explicitly stubbed or deferred in the source: there is no live ECS peer in this stack (without `--ecs-uri` the EDGE-6 registration request is built, logged, and skipped), full CAPIF onboarding (AEF credential exchange) is deferred — token verification uses an out-of-band JWKS file instead — and UE location/identifier exposure (eesd-09/10, NEF path) plus SessionWithQoS/TIE are deferred per the module doc comments. The `EESProfile`/`EESRegistration` structures sent to the ECS are documented in code as TS 29.558 §8 *subsets*.
 
@@ -29,11 +29,17 @@ The docker deployment does its real configuration on the command line: `command:
 
 ## YAML parameters
 
-**None.** The daemon defines no `#[derive(Deserialize)]` configuration struct and never reads the file named by `-c/--config`. All `Deserialize` structs in this crate are SBI message bodies (`types.rs`, `services.rs`, `acr.rs`, `acrevents.rs`, `eec.rs`, `ecs_registration.rs`), not configuration. If you need to change the bind address, port, capacity, ECS URI, or OAuth2 keys, use the command-line flags below — editing `ees.yaml` has no effect on `nextgcore-eesd`.
+The file is read for `logger.level`, `ees.sbi.server[0]`, `ees.peer_ees`, `ees.eas_policy`, `ees.eec_policy` and the `demo:` block (with the keys of a demo the build includes). Everything else, such as capacity, the ECS and NRF URIs or the OAuth2 keys, is a command-line flag below.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `ees.peer_ees` | list | empty | The EESs this EES exchanges EEC contexts with; see EEC context relocation below. |
+| `ees.eas_policy` | list | not set | Which consumer may register which EAS, and at which addresses; see EAS policy below. Not set: the `production` SBI profile refuses every EAS registration, `dev` admits them all. |
+| `ees.eec_policy` | list | not set | Which consumer may register an EEC for which UE; see EEC policy below. Not set: the `production` SBI profile refuses every EEC registration with a `ueId`, `dev` admits them all. |
 
 ### Parsed-but-inert / decorative YAML fields
 
-Since the YAML file is never parsed, **every** field in the shipped example is decorative:
+Of the fields in the shipped example:
 
 - **`logger.level` is read.** The log level is `-e/--log-level` when given, else this file's `logger.level`, else `info`; `RUST_LOG`, when set, overrides all three (#691).
 - **`ees.sbi.server[0]` is read (#1312).** The SBI bind is `--sbi-addr`/`--sbi-port`, else `address`/`port` here, else `127.0.0.1` and the default port. The advertised host is `--sbi-advertise`, else `NEXTGCORE_SBI_ADVERTISE`, else `advertise` here, else the bind address when it is not a wildcard; it is used in the `EESRegistration` endpoint sent to the ECS (the EES has no NRF registration); with a wildcard bind and nothing to advertise, the ECS registration is skipped and the reason logged. A wildcard is never advertised: with a wildcard bind and nothing set to advertise, the NF does not register and logs why. A config that does not parse fails startup (#1313).
@@ -70,6 +76,43 @@ From the clap `Args` struct in `src/bins/nextgcore-eesd/src/main.rs`:
 
 - **Resources are bound to their creator (#1865, #1937).** EAS/EEC registrations and every EES subscription record the verified identity of the consumer that created them (its token `sub`, else its client certificate; `nextgcore_sbi::owner_binding`). Only that consumer may read, update or delete them. A collection `GET` lists only the caller's own records, the same callers each item's `GET` admits. With the ECS role on, an EES registration (`eecs-eesregistration`) is refreshed, read and removed only by the EES that registered it. **Gap, stated:** the ECS routes run no per-route token gate, unlike every `eees-*` route, and eesd's production listener verifies no client certificate. So under the `production` profile an ECS caller has no verified identity, and an EES registration is refused. Authenticating the ECS routes needs the EES-side ECS client to present a token, which it does not yet do.
 
+- **Who may act for a UE** (TS 24.558 §5.5.2.3.2, TS 29.558 §5.9.2.2.2): besides the scope, the ACR operations check the caller's own registrations. `requestorId`, `eecId` and `easId` only say which of them is meant. A caller that no registration covers gets **403**, and nothing is recorded or notified; the answer is the same whether the named client or server is another consumer's or does not exist.
+  - **An EEC** acts for the UE its own registration names in `ueId`. An EEC that registers without `ueId` can only determine an ACR that names no UE.
+  - **An EAS** acts for a UE it serves. The ACR in progress for the UE decides, where one names the S-EAS. Otherwise an EEC registration of the UE must have an AC profile whose `eass` names the EAS, or an EEC context held here must have a session with it. A registration made by the EAS's own provider does not count. So for an EAS to act without an ACR in progress, the UE's EEC must register with `ueId` and such an AC profile.
+  - **Determine and Initiate** are for the EEC or the S-EAS, **EEL-managed ACR** for an EAS that serves the UE. **Declare** is for the S-EAS named in `requestorId`; without `requestorId`, only for the S-EAS of the ACR in progress.
+  - **ACR parameters** are for a peer EES of `ees.peer_ees` (TS 29.558 §5.13.1: an S-EES or CES), or for the S-EAS of a client it serves.
+  - **AC information** (TS 29.558 §5.5.2.2.2) is for the consumer that registered the EAS in `easId`, else 403 `REGISTRATION_REQUIRED`, and reports only the AC profiles that name that EAS. **ACR events** are for the EEC of `eecId`, and `ueId`, if given, must be the UE of that registration; the reports are of that UE's ACRs. Both are checked on create, PUT and PATCH, and again for each report, so a removed registration ends the reports.
+  - **UE identifiers** are for the EASes the caller registered; a UE without a client of them gets 404, registered here or not.
+  - **An `eecId` has one holder.** While a registration of it lives, another consumer's registration of the same `eecId` gets 403. Its holder may register again at any time, and an expired registration frees it.
+  - Where a request lists several UEs (`ueIds`, `appGrpUeIds`), each must pass.
+  - **Limit.** The Declare of a partner or leading EES (TS 23.558 §8.18.2.4.3) has no role here and is refused.
+- **EAS policy (TS 29.558 §5.2.2.2.2).** An EAS registration is checked against `ees.eas_policy` on create, and the resulting profile again on PUT and PATCH. A registration that the list does not cover gets **403** with one text for every reason, and nothing is stored; the log names what is not covered (`consumer`, `easId`, `endPt`, or `unreadable endPt`). One entry per consumer; several consumers may have the same `easId`:
+  ```yaml
+  ees:
+    eas_policy:
+      - nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000471a1  # the verified identity
+        eas_ids: [app.example.com]
+        addresses: [10.60.0.11, 10.60.1.0/24, "2001:db8::/32", eas.example.com]
+  ```
+  - All three members are mandatory. A malformed entry, or a second one for the same consumer, fails start-up.
+  - Every address in `endPt` must be in `addresses`: the host of `uri`, `fqdn`, each of `ipv4Addrs` and `ipv6Addrs`. Ports and paths are not compared. Addresses compare by value: an IPv4-mapped IPv6 address is the IPv4 one, and a name matches in any case, with or without the trailing dot. An `endPt` with an address that cannot be read, or a `uri` with userinfo, is refused.
+  - A name in `addresses` allows the name, **not the addresses it resolves to**: the EES does not resolve it. An EAS that registers an IP address needs that address or a prefix in the list, and whoever controls the DNS name decides where clients go.
+  - `0.0.0.0/0` and `::/0` allow every address of that family, for a list that is to control `easId` only; a warning at start-up names the entry. Another warning names each pair of entries with addresses in common, up to ten: at such an address the endpoint alone does not tell the two consumers apart.
+  - With a list, also an empty one, a consumer without a verified identity is refused in every profile.
+  - The list is read at start-up only. Registrations are held in memory, so after a restart with another list every EAS registers again under it.
+- **EEC policy (TS 24.558 §5.2.2.2).** An EEC registration that names a UE (`ueId`) is checked against `ees.eec_policy` on create, and the resulting registration again on PUT and PATCH, also where the `ueId` stays. One that the list does not cover gets **403** with one text for every reason, and nothing is stored; the log names what is not covered (`consumer` or `ueId`), without the `ueId`. One entry per consumer:
+  ```yaml
+  ees:
+    eec_policy:
+      - nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000471e1  # the verified identity
+        ue_ids: [msisdn-821000000001, extid-ue1@example.com]
+  ```
+  - **What the list proves:** the operator assigned this UE to this consumer. It does not prove that the request comes from the UE. The list needs one identifier per UE, so it suits managed devices rather than a mass-market service.
+  - `ue_ids` compare exactly, with the prefix the EEC sends. A malformed entry, or a second one for the same consumer, fails start-up. A `ueId` listed for two consumers is allowed, and a warning at start-up names the two entries (up to ten pairs).
+  - A registration without `ueId` is admitted, as the attribute is optional. It gives no right to act for a UE.
+  - With a list, also an empty one, a consumer without a verified identity cannot name a UE in any profile.
+  - The list is read at start-up only. Registrations are held in memory, so after a restart with another list every EEC registers again under it.
+  - The `ueId` of a discovery request or discovery subscription is not checked: the EES decides nothing by it. EEC contexts from a peer EES rest on `ees.peer_ees`.
 - **OAuth2 is fail-closed and per-operation** (eesd-08, `auth.rs`): every `eees-*` route runs `require_oauth2` *before* method dispatch. No JWKS configured, or a missing/invalid/expired bearer → 401; a valid token whose space-delimited `scope` lacks the per-API scope (the scope string equals the apiName, e.g. `eees-easregistration`) → 403 `INSUFFICIENT_SCOPE`. The shipped docker-compose command passes no `--oauth2-jwks-file`, so in that deployment every protected EES operation answers 401; `main.rs` logs a startup warning to that effect.
 - **ECS, not NRF**: with `--ecs-uri` set, the EES POSTs an `EESRegistration` to `{ecsApiRoot}/eecs-eesregistration/v1/registrations` and, on 200/201, spawns a refresh task that PUTs the resource every 60 s; without `--ecs-uri` the daemon runs standalone. As of #107 the initial POST is **retried with capped exponential backoff** (5 attempts, 500 ms doubling to a 30 s cap) instead of being abandoned after one failure, the refresh **re-POSTs** on any non-2xx instead of looping on a resource the ECS no longer has, and the body carries live `easIds` and an `expTime` instead of `null` — see *Restoring a lost registration* below.
 
@@ -137,13 +180,24 @@ Three things were silently brittle before #107, and one thing was missing entire
   - **some profiles matched** → **201**, with the failures reported in the response body as `unfulfilledAcProfs` (exactly one failure) or `unfulfillAcProfs` (two or more), per NOTE 2 of the clause. Reason is `EAS_NOT_AVAILABLE` when no EAS answers to the `easId`, `REQ_UNFULFILLED` when one does but misses the KPIs. There is **no 422** — the OpenAPI declares none for `CreateEECReg`, and both members belong to `EECRegistration`, which is the 201 body;
   - `easSelReqInd: true` additionally returns the EASes the EES selected in `discoveredEas`. Omitted or `false` means the EES does not select, and the member is left as the EEC sent it.
   `ueMobilityReq` and `ueType` are stored but drive nothing: the EdgeApp_2 behaviour behind them (subscribing to UE location via NEF/NWDAF) has no path in this binary. `easBundleInfos` is not modelled at all.
-- **EEC context relocation** (#105, TS 29.558 §5.10): a registration presenting **both** `eecCntxId` and `srcEesId` makes the EES `GET {srcEesId}/eees-eeccontextreloc/v1/eec-contexts?ees-id={--ees-id}&eec-cntx-id={eecCntxId}` and store a retrieved context under its own `cntxId`, so a later pull from this EES serves it. Operational limits:
-  - `srcEesId` must be an **absolute `http(s)` URI** — it is used as the source EES `apiRoot`. A bare identifier logs `not addressable` and the registration proceeds without the relocated context; there is no EES-level NRF discovery in this tree to resolve one, and the OpenAPI has no companion member carrying the source EES endpoint.
+- **EEC context relocation** (#105, TS 29.558 §5.10): a registration presenting **both** `eecCntxId` and `srcEesId` makes the EES `GET {api_root of that peer}/eees-eeccontextreloc/v1/eec-contexts?ees-id={--ees-id}&eec-cntx-id={eecCntxId}` and store a retrieved context under its own `cntxId`, so a later pull from this EES serves it. Operational limits:
+  - `srcEesId` must name a **configured peer EES**: an entry of `ees.peer_ees`, by its `ees_id` or by its `api_root` spelled the same. The request goes to the configured `api_root`. Any other value asks nobody: the registration succeeds without the context, with one `info` line.
+  - `ees.peer_ees` is a list, empty by default, so **no context is relocated until it is set**, on both EESs. A malformed or duplicate entry fails start-up:
+    ```yaml
+    ees:
+      peer_ees:
+        - ees_id: ees-b.example.com
+          api_root: https://ees-b.example.com:7777
+          nf_instance_id: 6b1d7e3c-0000-4000-8000-0000000004e5
+    ```
+    `nf_instance_id` is the AF instance the peer registers as at the NRF. The peer logs it at start (`EES registered at the NRF as AF nfInstanceId ...`); give it a fixed `--ees-id`, or the id changes at each start.
   - **Security (#1664)**:
-    - With `--nrf-uri`, the pull presents an NRF-issued token of scope `eees-eeccontextreloc`, target type AF. Without one, a source EES's gate refuses the pull with 401. The NRF issues that scope because every EES registers it as an `nfServices` entry of its AF profile, offered to AF consumers only.
+    - With `--nrf-uri`, the pull presents an NRF-issued token of scope `eees-eeccontextreloc` for the peer's NF instance alone (`targetNfInstanceId`). It is sent over https only; over http the pull carries no token, and the source EES refuses it with 401.
     - The source EES checks the token against its `--oauth2-jwks-file`, so that file must hold the NRF's public keys. It also checks the token's audience: it must be `AF` or this EES's own AF `nfInstanceId`. A token for any other audience is refused 401, even with the right scope (TS 33.501 §13.4.1.1.2). That includes `EES`: this EES has one trust source and cannot tell a CAPIF-issued token from an NRF-issued one, so CAPIF tokens on this route are out of scope until a separate CAPIF trust source exists.
-    - **Known limit:** EESs register at the NRF as plain AFs, so under option 1 any AF-type consumer in the PLMN can obtain an `eees-eeccontextreloc` token and pull an EEC context it can name, not only an EES. The operator accepted this when choosing option 1, which is not CAPIF-conformant; CAPIF authorization (TS 29.558 §10.2) or an EES identity check would close it.
-    - Under the `production` SBI profile the pull is https with this EES's client certificate, whatever scheme `srcEesId` names. Under `dev` it uses `srcEesId`'s scheme.
+    - The pull and the push are for peer EESs only: the token's subject must be the `nf_instance_id` of a `peer_ees` entry, else 403 (TS 29.558 §5.10.2.2.2 and §5.10.2.3.2, step 1), under every SBI profile. The scope alone is not enough, as the NRF issues it to any AF.
+    - A pulled context is stored only when its `cntxId` is the requested one and its `eecId` the registering EEC's. A context, pulled or pushed, never replaces one held for another `eecId`; such a push is refused 403 and nothing of it is stored.
+    - **Known limit:** a pull names a context by its `eec-cntx-id` only (the OpenAPI has no `eecId` parameter), so a peer can read every context whose id it knows.
+    - Under the `production` SBI profile the pull is https with this EES's client certificate, whatever scheme `api_root` has. Under `dev` it uses the scheme of `api_root`.
   - The pull is bounded at **3 s** and never fails the registration. An unreachable, 404-ing, or malformed-responding source EES produces a `warn` and a registration that succeeded *without* continuity data — that log line is the only signal, so watch for it.
   - Only one of the two identifiers present is treated as **no** relocation (a context id with no source EES names a context nobody can be asked for, and vice versa).
   - The EES does **not** mint a new `eecCntxId` on registration, which §5.2.2.2 permits but does not require; the context keeps the id its owner gave it.

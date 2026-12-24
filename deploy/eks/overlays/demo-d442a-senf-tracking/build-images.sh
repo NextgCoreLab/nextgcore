@@ -7,7 +7,9 @@
 # D442_OVERLAY picks the overlay the images are for (default this one):
 # demo-d442s-sense-to-connect (nextgsim#451 K, whose build-images.sh sets it)
 # builds senfd and the gNB with demo-d442s-sense-to-connect instead, which
-# implies demo-d442a-senf-tracking in both trees. Everything else is the same.
+# implies demo-d442a-senf-tracking in both trees. demo-d442f-geofence-policy
+# (nextgsim#798) builds pcfd with its feature, and senfd and the gNB as here.
+# Everything else is the same.
 #
 # One tag for every image, <overlay>-<nextgcore sha8>-<nextgsim sha8>,
 # the HEADs of the two trees the binaries are built from:
@@ -59,7 +61,8 @@ fi
 die() { echo "build-images: $*" >&2; exit 1; }
 case "${OVERLAY}" in
   demo-d442a-senf-tracking | demo-d442s-sense-to-connect) GNB_FEATURE="${OVERLAY}" ;;
-  *) die "D442_OVERLAY=${OVERLAY}: demo-d442a-senf-tracking or demo-d442s-sense-to-connect" ;;
+  demo-d442f-geofence-policy) GNB_FEATURE=demo-d442a-senf-tracking ;;
+  *) die "D442_OVERLAY=${OVERLAY}: demo-d442a-senf-tracking, demo-d442s-sense-to-connect or demo-d442f-geofence-policy" ;;
 esac
 [[ -d "${SIM_DIR}/.git" || -f "${SIM_DIR}/.git" ]] || die "no nextgsim checkout at ${SIM_DIR}"
 SIM_DIR="$(cd "${SIM_DIR}" && pwd)"

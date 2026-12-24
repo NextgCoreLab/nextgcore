@@ -1,0 +1,248 @@
+//! Which PLMN IDs each peer SEPP may represent.
+//!
+//! TS 33.501 §5.9.3.2: the receiving SEPP verifies whether the sending SEPP is
+//! authorized to use the PLMN ID in an N32 message. §13.1.2: a PLMN ID belongs
+//! to at most one trust anchor. The list comes from configuration
+//! (`--peer-plmn`), never from what the peer says about itself; what the peer
+//! says in N32-c is compared with it.
+
+use std::collections::BTreeMap;
+
+use nextgcore_core::plmn::{check_digits, PlmnPart};
+
+use crate::context::{normalized_sepp_fqdn, PlmnId, MAX_NUM_OF_PLMN};
+
+/// The configured peer SEPPs with the PLMN IDs each one may represent.
+#[derive(Debug, Clone, Default)]
+pub struct PeerPolicy {
+    /// By [`normalized_sepp_fqdn`].
+    peers: BTreeMap<String, Vec<PlmnId>>,
+    /// This SEPP's own PLMN IDs, which no peer may claim.
+    serving: Vec<PlmnId>,
+}
+
+/// Why a peer SEPP's claim is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerRefusal {
+    /// The SEPP has no `--peer-plmn`, under the `production` SBI profile.
+    NotConfigured,
+    /// It claims this PLMN ID, which it may not represent.
+    PlmnNotAllowed(PlmnId),
+}
+
+impl std::fmt::Display for PeerRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConfigured => write!(f, "this SEPP is not configured as a peer"),
+            Self::PlmnNotAllowed(p) => {
+                write!(f, "the peer SEPP may not represent PLMN {}", plmn_text(p))
+            }
+        }
+    }
+}
+
+/// `mcc-mnc`, with the leading zeros and the length of the MNC.
+pub fn plmn_text(p: &PlmnId) -> String {
+    format!(
+        "{:03}-{:0width$}",
+        p.mcc,
+        p.mnc,
+        width = usize::from(p.mnc_len)
+    )
+}
+
+/// A PLMN ID from its digit strings: 3 digits, and 2 or 3 (TS 23.003 §2.2).
+/// `field` names the value in the error.
+pub fn plmn_from_digits(field: &str, mcc: &str, mnc: &str) -> Result<PlmnId, String> {
+    check_digits(&format!("{field} mcc"), PlmnPart::Mcc, mcc)?;
+    check_digits(&format!("{field} mnc"), PlmnPart::Mnc, mnc)?;
+    // Both are 2-3 ASCII digits, so they parse.
+    let number = |d: &str| d.parse::<u16>().map_err(|e| format!("{field} {d:?}: {e}"));
+    Ok(PlmnId::new(number(mcc)?, number(mnc)?, mnc.len() as u8))
+}
+
+/// The same PLMN for routing. A target FQDN pads a 2-digit MNC to three
+/// (TS 23.003 §28.2), so 999-70 and 999-070 cannot be told apart there.
+pub fn same_route(a: &PlmnId, b: &PlmnId) -> bool {
+    a.mcc == b.mcc && a.mnc == b.mnc
+}
+
+impl PeerPolicy {
+    /// The policy for the `--peer-plmn` entries. An error when two peers have
+    /// one PLMN ID, or a peer has one of this SEPP's own.
+    pub fn new(entries: &[(String, PlmnId)], serving: &[PlmnId]) -> Result<Self, String> {
+        let mut peers: BTreeMap<String, Vec<PlmnId>> = BTreeMap::new();
+        for (fqdn, plmn) in entries {
+            let fqdn = normalized_sepp_fqdn(fqdn);
+            if serving.iter().any(|s| same_route(s, plmn)) {
+                return Err(format!(
+                    "--peer-plmn gives peer SEPP [{fqdn}] PLMN {}, which is a --serving-plmn \
+                     of this SEPP",
+                    plmn_text(plmn)
+                ));
+            }
+            if let Some((other, _)) = peers
+                .iter()
+                .find(|(name, held)| **name != fqdn && held.iter().any(|h| same_route(h, plmn)))
+            {
+                return Err(format!(
+                    "--peer-plmn gives PLMN {} to both [{other}] and [{fqdn}]; a PLMN ID belongs \
+                     to at most one peer SEPP (TS 33.501 §13.1.2)",
+                    plmn_text(plmn)
+                ));
+            }
+            let held = peers.entry(fqdn.clone()).or_default();
+            if held.contains(plmn) {
+                continue;
+            }
+            if held.len() >= MAX_NUM_OF_PLMN {
+                return Err(format!(
+                    "--peer-plmn gives peer SEPP [{fqdn}] more than {MAX_NUM_OF_PLMN} PLMN IDs"
+                ));
+            }
+            held.push(plmn.clone());
+        }
+        Ok(Self {
+            peers,
+            serving: serving.to_vec(),
+        })
+    }
+
+    /// Whether no peer is configured.
+    pub fn is_empty(&self) -> bool {
+        self.peers.is_empty()
+    }
+
+    /// Whether SEPP `fqdn` has a configured PLMN list.
+    pub fn is_configured(&self, fqdn: &str) -> bool {
+        self.peers.contains_key(&normalized_sepp_fqdn(fqdn))
+    }
+
+    /// The PLMN IDs to bind to peer SEPP `fqdn` when it claims `claimed`.
+    ///
+    /// Every claimed PLMN ID must be configured for the peer. The claim is
+    /// optional in N32-c (TS 29.573 §6.1.5.2.2 `plmnIdList`); without one the
+    /// configured list is bound. A SEPP with no configuration is refused under
+    /// `production`; under `dev` its claim is taken, except for a PLMN ID that
+    /// belongs to a configured peer or to this SEPP.
+    pub fn authorize(
+        &self,
+        fqdn: &str,
+        claimed: &[PlmnId],
+        production: bool,
+    ) -> Result<Vec<PlmnId>, PeerRefusal> {
+        match self.peers.get(&normalized_sepp_fqdn(fqdn)) {
+            Some(allowed) if claimed.is_empty() => Ok(allowed.clone()),
+            Some(allowed) => match claimed.iter().find(|p| !allowed.contains(p)) {
+                Some(p) => Err(PeerRefusal::PlmnNotAllowed(p.clone())),
+                None => Ok(claimed.to_vec()),
+            },
+            None if production => Err(PeerRefusal::NotConfigured),
+            None => {
+                let taken = |p: &&PlmnId| {
+                    self.serving
+                        .iter()
+                        .chain(self.peers.values().flatten())
+                        .any(|held| same_route(held, p))
+                };
+                match claimed.iter().find(taken) {
+                    Some(p) => Err(PeerRefusal::PlmnNotAllowed(p.clone())),
+                    None => Ok(claimed.to_vec()),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plmn(mcc: &str, mnc: &str) -> PlmnId {
+        plmn_from_digits("test", mcc, mnc).unwrap()
+    }
+
+    fn policy() -> PeerPolicy {
+        PeerPolicy::new(
+            &[
+                ("sepp.a.example".to_string(), plmn("001", "01")),
+                ("SEPP.A.example.".to_string(), plmn("001", "02")),
+                ("sepp.b.example".to_string(), plmn("002", "02")),
+            ],
+            &[plmn("999", "70")],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_plmn_belongs_to_one_peer_and_never_to_this_sepp() {
+        // 999-70 and 999-070 give one target domain, so they count as one.
+        for (mcc, mnc, wanted) in [
+            ("001", "01", "to both [sepp.a.example] and [sepp.c.example]"),
+            ("001", "001", "to both"),
+            ("999", "070", "--serving-plmn"),
+        ] {
+            let err = PeerPolicy::new(
+                &[
+                    ("sepp.a.example".to_string(), plmn("001", "01")),
+                    ("sepp.c.example".to_string(), plmn(mcc, mnc)),
+                ],
+                &[plmn("999", "70")],
+            )
+            .expect_err(mnc);
+            assert!(err.contains(wanted), "{mcc}-{mnc}: {err}");
+        }
+        // The same entry twice is one entry.
+        let twice = [
+            ("sepp.a.example".to_string(), plmn("001", "01")),
+            ("sepp.a.example".to_string(), plmn("001", "01")),
+        ];
+        assert!(PeerPolicy::new(&twice, &[]).is_ok());
+    }
+
+    #[test]
+    fn a_configured_peer_may_claim_only_its_own_plmns_in_every_profile() {
+        let p = policy();
+        for production in [true, false] {
+            assert_eq!(
+                p.authorize("Sepp.A.example", &[plmn("001", "02")], production),
+                Ok(vec![plmn("001", "02")])
+            );
+            assert_eq!(
+                p.authorize("sepp.a.example", &[], production),
+                Ok(vec![plmn("001", "01"), plmn("001", "02")]),
+                "no claim: the configured list"
+            );
+            for other in [plmn("002", "02"), plmn("003", "03"), plmn("001", "001")] {
+                assert_eq!(
+                    p.authorize(
+                        "sepp.a.example",
+                        &[plmn("001", "01"), other.clone()],
+                        production
+                    ),
+                    Err(PeerRefusal::PlmnNotAllowed(other))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unconfigured_peer_is_refused_in_production_and_limited_in_dev() {
+        let p = policy();
+        let free = [plmn("003", "03")];
+        assert_eq!(
+            p.authorize("sepp.x.example", &free, true),
+            Err(PeerRefusal::NotConfigured)
+        );
+        assert_eq!(
+            p.authorize("sepp.x.example", &free, false),
+            Ok(free.to_vec())
+        );
+        for held in [plmn("002", "02"), plmn("999", "70")] {
+            assert_eq!(
+                p.authorize("sepp.x.example", std::slice::from_ref(&held), false),
+                Err(PeerRefusal::PlmnNotAllowed(held))
+            );
+        }
+    }
+}

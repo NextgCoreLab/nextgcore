@@ -1,0 +1,14 @@
+# Demo d445d-fl-handover's toggles (nextgsim#481), a patch on D445A's: the demo
+# post-render (profiles/demo/demo_toggles.py) merges the run's mode into ue3's
+# config alone, and d445a-fl-t8=t8-exclusion, which the demo needs, into every
+# config D445A's own run puts it in, and ue3's.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nextg-demo-toggles
+  namespace: nextg-demo
+data:
+  key: d445d-fl-handover
+  targets: ue-3.yaml
+  requires: |
+    d445a-fl-t8=t8-exclusion nef.yaml ue.yaml af.yaml ue-3.yaml

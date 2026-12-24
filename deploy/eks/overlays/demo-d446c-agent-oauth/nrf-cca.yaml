@@ -1,0 +1,10 @@
+# The NRF's CCA trusted-key directory (nextgsim#485). Empty at deploy: scenario.sh
+# copies in the public JWKs that the NWDAF and the agents A and B publish when they
+# start, and the kubelet syncs them into the mounted directory. No private key is in
+# git or leaves its pod.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: d446c-cca-trusted
+  namespace: nextg-system
+data: {}

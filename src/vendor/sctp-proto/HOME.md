@@ -53,3 +53,16 @@ For every user of the crate:
 - An ERROR chunk is logged and ends nothing, except a "Stale Cookie" during the
   handshake it answers (§3.3.10, §5.2.6).
 - `Endpoint::num_associations()`.
+
+## Fourth patch: lengths
+
+- Each chunk and parameter parser checks the length of its own chunk or parameter against
+  the fields it reads (RFC 9260 sections 3.2 and 3.3); the bytes that follow do not count.
+  A shorter one is an error.
+- An endpoint without a server configuration ignores an INIT.
+- TSNs and request sequence numbers wrap around (section 1.6), a FORWARD TSN moves the
+  cumulative TSN in one step (RFC 3758 section 3.6), and the queues sort serial numbers by
+  their distance from the first one.
+
+`src/malformed_test.rs` has the tests. Of what the crate sends,
+only the gap blocks of a SACK change, when the TSN wraps around between them.

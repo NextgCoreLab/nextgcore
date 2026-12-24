@@ -492,7 +492,8 @@ pub struct QosTscSubscription {
     pub subscription_id: String,
     pub notification_target_addr: String,
     pub notification_correlation_id: Option<String>,
-    /// The transaction this subscription reports on, when scoped to one.
+    /// The transaction this subscription reports on, when scoped to one. Without
+    /// it, the sessions of the consumer that subscribed.
     pub transaction_ref_id: Option<String>,
     /// Events subscribed to.
     pub events: Vec<String>,
