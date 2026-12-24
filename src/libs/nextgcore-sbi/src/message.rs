@@ -126,6 +126,12 @@ pub struct SbiHeader {
     /// request that arrived AT an SCP it is the SCP's own address, so treating it
     /// as a destination would loop.
     pub authority: Option<String>,
+    /// The query of a received request, as the peer encoded it, without the `?`.
+    /// Handlers read the decoded parameters from [`SbiHttpMessage::params`]; a
+    /// proxy that sends the request on needs this form, which keeps the order
+    /// and repeated names (TS 29.500 §6.1.4.3.4). The client does not send it:
+    /// it is written into `uri` for that.
+    pub query: Option<String>,
     /// Service name
     pub service_name: Option<String>,
     /// API version

@@ -1217,6 +1217,7 @@ async fn convert_request(
 ) -> Result<SbiRequest, ConvertRequestError> {
     let method = req.method().to_string();
     let uri = req.uri().path().to_string();
+    let query = req.uri().query().map(str::to_string);
 
     // #259: keep the authority the peer addressed, BESIDE the path rather than
     // folded into it. hyper surfaces HTTP/2's `:authority` pseudo-header and an
@@ -1380,6 +1381,7 @@ async fn convert_request(
     // API version and resource components without re-parsing the path.
     let mut header = crate::message::SbiHeader::with_method_uri(method, uri);
     header.authority = authority;
+    header.query = query;
     header.decompose_uri();
 
     Ok(SbiRequest {

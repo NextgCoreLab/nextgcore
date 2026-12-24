@@ -492,6 +492,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Modification, and its `Installed`, `Changed` and `Removed PCF PCC rule` lines name the UPF's
   SEID too; before, only the establishment's did. A log scrape that matches the zero-padded form
   must change.
+- **seppd forwards the query of a request** (#2939). A request to another PLMN lost everything after
+  `?`, in TLS and in PRINS mode. It now leaves as the NF encoded it, and
+  `GET /nsepp-telescopic/v1/mapping` reads its two parameters from a real request.
 - **An SBI answer that stops in the middle no longer holds the caller for ever** (#2910). The SBI
   client's request time-out (30 s by default) now covers the response body, and so do the 10 s for
   an access token and for the NRF's token keys. A heartbeat waits for the NRF for two intervals, at

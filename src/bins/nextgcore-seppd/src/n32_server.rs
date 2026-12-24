@@ -2250,16 +2250,6 @@ pub async fn start_sbi_server(config: SbiServerConfig) -> Result<SbiServer, Stri
 /// (`TS29573_SeppTelescopicFqdnMapping.yaml:22-24`).
 const TELESCOPIC_MAPPING_PATH: &str = "/nsepp-telescopic/v1/mapping";
 
-/// One query parameter's raw value from a request URI, or `None`.
-fn query_param<'a>(uri: &'a str, key: &str) -> Option<&'a str> {
-    uri.split_once('?')?
-        .1
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .find(|(k, _)| *k == key)
-        .map(|(_, v)| v)
-}
-
 /// `GetTelescopicMapping` (`GET /nsepp-telescopic/v1/mapping`, TS 29.573 §5.4).
 ///
 /// The two query parameters select the two procedures, and **exactly one** must be
@@ -2268,9 +2258,13 @@ fn query_param<'a>(uri: &'a str, key: &str) -> Option<&'a str> {
 /// nothing, and a request with both asks two contradictory questions — answering
 /// one of them silently would return a mapping the consumer did not unambiguously
 /// request.
-fn handle_telescopic_mapping(uri: &str) -> HttpResponse {
-    let foreign_fqdn = query_param(uri, "foreign-fqdn").filter(|v| !v.is_empty());
-    let telescopic_label = query_param(uri, "telescopic-label").filter(|v| !v.is_empty());
+fn handle_telescopic_mapping(request: &HttpRequest) -> HttpResponse {
+    let param = |name| {
+        let value = request.http.get_param(name).map(String::as_str);
+        value.filter(|v| !v.is_empty())
+    };
+    let foreign_fqdn = param("foreign-fqdn");
+    let telescopic_label = param("telescopic-label");
 
     match (foreign_fqdn, telescopic_label) {
         // §5.4.2: flatten a foreign FQDN into a label under our own domain.
@@ -2331,6 +2325,14 @@ fn handle_telescopic_mapping(uri: &str) -> HttpResponse {
     }
 }
 
+/// The path of a received request with its query, if it has one.
+fn path_and_query(request: &HttpRequest) -> String {
+    match &request.header.query {
+        Some(query) => format!("{}?{query}", request.header.uri),
+        None => request.header.uri.clone(),
+    }
+}
+
 /// Consumer SBI handler: forward outbound VPLMN requests through the peer
 /// SEPP via N32-f, relaying the peer's response.
 async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
@@ -2341,7 +2343,7 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
     // PLMN, so it is answered locally and must be matched before the
     // target-apiRoot check below — a mapping GET carries no target-apiRoot and would
     // otherwise be refused 400 as "not a roaming request".
-    if uri.split('?').next().unwrap_or(&uri).trim_end_matches('/') == TELESCOPIC_MAPPING_PATH {
+    if uri.trim_end_matches('/') == TELESCOPIC_MAPPING_PATH {
         if !method.eq_ignore_ascii_case("GET") {
             return send_error(
                 405,
@@ -2350,7 +2352,7 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
                 Some("MANDATORY_IE_INCORRECT"),
             );
         }
-        return handle_telescopic_mapping(&uri);
+        return handle_telescopic_mapping(&request);
     }
 
     // Liveness/local endpoints are handled by nextgcore-sbi; everything else with a
@@ -2404,8 +2406,10 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
         return *refused;
     }
     let body = request.http.content.clone().map(|c| c.into_bytes());
+    // Not logged: the query can have subscriber identifiers in it.
+    let url = path_and_query(&request);
 
-    match forward_via_n32f(node.id, &method, &uri, &headers, body.as_deref(), None).await {
+    match forward_via_n32f(node.id, &method, &url, &headers, body.as_deref(), None).await {
         Ok((status, rsp_body)) => {
             log::info!(
                 "SBI forward {} -> peer [{}] status={status}",
@@ -2461,8 +2465,15 @@ mod tests {
     use super::*;
     use crate::sbi_path::select_peer_for_target;
 
+    /// A GET over a real connection: the server takes the URI apart.
     async fn get(uri: &str) -> HttpResponse {
-        sbi_consumer_handler(HttpRequest::get(uri)).await
+        let (_server, addr) =
+            nextgcore_sbi::test_support::sbi_server_on_free_port(sbi_consumer_handler).await;
+        n32_client_with(&format!("http://{addr}"), None, None)
+            .unwrap()
+            .send_request(HttpRequest::get(uri))
+            .await
+            .unwrap()
     }
 
     /// #100: `GET /nsepp-telescopic/v1/mapping` is routed and answers both TS 29.573
