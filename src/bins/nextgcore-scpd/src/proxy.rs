@@ -6716,9 +6716,10 @@ mod tests {
         );
     }
 
-    /// #1868: the production forwarding client, Model D's too, is https, verifies the producer against the profile CA and presents the
-    /// SCP's own client certificate (mTLS). Dev keeps the target's scheme and
-    /// carries no TLS material.
+    /// #1868: the production forwarding client, Model D's too, is https, verifies
+    /// the producer against the profile CA and presents the SCP's own client
+    /// certificate (mTLS). Dev keeps the target's scheme and carries no TLS
+    /// material.
     #[test]
     fn production_forwarding_client_presents_the_scp_certificate_1868() {
         let proxy = ScpProxy::new(ScpProxyConfig {

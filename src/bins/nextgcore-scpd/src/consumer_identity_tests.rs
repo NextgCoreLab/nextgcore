@@ -18,6 +18,7 @@ use crate::consumer_identity::{identify, missing_trust_anchors_warning, Policy, 
 use crate::proxy::{ScpProxy, ScpProxyConfig};
 
 const AMF: &str = "0a000000-0000-4000-8000-000000000001";
+const AMF_2: &str = "0a000000-0000-4000-8000-000000000004";
 const SMF: &str = "0b000000-0000-4000-8000-000000000002";
 const XFCC: &str = "x-forwarded-client-cert";
 const OTHER_SCP: &str = "0c000000-0000-4000-8000-000000000003";
@@ -366,6 +367,12 @@ async fn a_client_certificate_decides_whose_token_is_used() {
     assert_eq!(Net::bearer(&again), amf);
     assert_eq!(net.seen.tokens.lock().unwrap().len(), 2);
 
+    // Another instance of the same NF type gets its own token too.
+    net.pki.issue("amf2", Some((AMF_2, &["AMF"])));
+    let second_amf = Net::bearer(&net.send("amf2", request(AMF_2, "AMF")).await);
+    assert_ne!(second_amf, amf);
+    assert!(net.token_body(2).contains(&format!("nfInstanceId={AMF_2}")));
+
     let before = net.seen.counts();
     let response = net.send("smf", request(AMF, "AMF")).await;
     net.assert_refused(&response, before, "another consumer's ID");
@@ -418,7 +425,10 @@ async fn a_cached_token_needs_a_proof_on_every_request() {
 
     let (header, rest) = good.split_once('.').unwrap();
     let (payload, _) = rest.split_once('.').unwrap();
-    let forged = format!("{header}.{payload}.{}", "A".repeat(86));
+    // A well-formed ES256 signature, but over another assertion.
+    let other = net.pki.cca(SMF);
+    let (_, signature) = other.rsplit_once('.').unwrap();
+    let forged = format!("{header}.{payload}.{signature}");
     let other_ca = Pki::new();
     for (why, cca) in [
         ("expired", net.pki.cca_with(AMF, AMF, now() - 600, 300)),
