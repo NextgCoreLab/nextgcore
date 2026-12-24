@@ -98,6 +98,11 @@ async fn bind_2152(net: u8) -> (tokio::net::UdpSocket, std::net::Ipv4Addr) {
 
 /// A UPF with GPQM and QFQM, its PFCP server and GTP-U socket on one address.
 pub(crate) async fn upf(net: u8) -> Upf {
+    upf_from_seid(net, None).await
+}
+
+/// [`upf`], whose first session gets `first_seid` when one is given.
+async fn upf_from_seid(net: u8, first_seid: Option<u64>) -> Upf {
     let (sock, ip) = bind_2152(net).await;
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut dp = DataPlane::new(shutdown.clone());
@@ -112,6 +117,9 @@ pub(crate) async fn upf(net: u8) -> Upf {
     );
     server.set_path_qos_monitoring(true);
     server.set_qos_flow_monitoring(true);
+    if let Some(seid) = first_seid {
+        server.set_next_seid_for_test(seid);
+    }
     let pfcp = server.local_addr().unwrap();
     let sessions = server.session_count_handle();
     let mut fds = [0 as libc::c_int; 2];
@@ -1374,8 +1382,8 @@ async fn an_i_upf_downlink_data_report_pages_for_its_psa_session_2225() {
     drop(psa);
 }
 
-/// R45 M1 on #2268: a restarted I-UPF holds none of the old sessions, and counts
-/// its SEIDs from the start again. The deletion queued at the loss names an old
+/// R45 M1 on #2268: a restarted I-UPF holds none of the old sessions, and may give
+/// out their SEIDs again (upfd does not since #2747, another UPF can). The deletion queued at the loss names an old
 /// I-UPF SEID that a new session's leg can now have. The new association does
 /// not confirm retention, so the queue is dropped unsent, no resend pass starts,
 /// and the new leg survives.
@@ -1411,8 +1419,8 @@ async fn a_restarted_i_upf_gets_no_stale_deletion_and_its_new_leg_survives_2225(
         "queued at the loss"
     );
 
-    // The restarted I-UPF: a fresh upfd, whose SEIDs start again.
-    let fresh = upf(35).await;
+    // The restarted I-UPF: a fresh upfd that gives out the old leg's SEID first.
+    let fresh = upf_from_seid(35, Some(leg.upf_seid)).await;
     let sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let restarted = Arc::new(pfcp_path::PfcpClient::new(
         sock.clone(),

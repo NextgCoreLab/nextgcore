@@ -1731,6 +1731,13 @@ impl PfcpServer {
         Some((ipv4, ipv6))
     }
 
+    /// Tests: the UP SEID of the next session. One run does not repeat the SEIDs of the
+    /// last (#2747), so a test of a CP function facing a UPF that does sets it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_next_seid_for_test(&self, seid: u64) {
+        self.next_seid.store(seid, Ordering::SeqCst);
+    }
+
     /// Allocate a new SEID
     fn alloc_seid(&self) -> u64 {
         self.next_seid.fetch_add(1, Ordering::SeqCst)

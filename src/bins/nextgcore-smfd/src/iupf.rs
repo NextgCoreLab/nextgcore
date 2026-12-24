@@ -54,8 +54,8 @@
 //!   - When the I-UPF confirms retention (PSREI), the queue is resent, one pass at
 //!     a time, stopping at the first unanswered deletion.
 //!   - When it does not, it holds none of those sessions, and the queue is dropped
-//!     unsent (R45 M1 on #2268). A restarted I-UPF counts its SEIDs from the start
-//!     again, so a queued SEID could otherwise delete a new session's leg.
+//!     unsent (R45 M1 on #2268). A restarted I-UPF may give out the same
+//!     SEIDs again, so a queued one could otherwise delete a new session's leg.
 //!
 //! Not done, stated: an I-UPF chosen per location (one configured I-UPF serves
 //! every session it applies to), relocation or removal of the I-UPF mid-session
