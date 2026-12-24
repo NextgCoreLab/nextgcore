@@ -1551,6 +1551,10 @@ pub struct UeNasContext {
     /// #686 PR 2: taken over from another AMF of the set; the peer updates are owed until
     /// its first message verifies ([`ue_context_takeover`]).
     taken_over: bool,
+    /// The integrity protected REGISTRATION REQUEST that opened this connection, when no
+    /// NAS security context here could verify it. An old AMF that holds the context
+    /// checks it as the UE sent it (TS 29.518 §5.2.2.2.1.1); taken when it is asked.
+    protected_registration_request: Option<Vec<u8>>,
     /// #1329: restored by this AMF instance after its own restart. Its UDM and PCF still
     /// hold the callback addresses of the process that stored it, whose pod IP is gone,
     /// so those of the takeover's peer updates are owed until its first message
@@ -2075,6 +2079,7 @@ impl UeNasContext {
             pending_context_transfer: None,
             arrived_from_eps: false,
             restored: false,
+            protected_registration_request: None,
             taken_over: false,
             peers_stale: false,
             guti_reallocation_owed: false,
@@ -5097,6 +5102,7 @@ impl NgapServer {
 
         match msg_type {
             message_type::REGISTRATION_REQUEST => {
+                let as_sent = idle_registration.is_some().then(|| nas.to_vec());
                 let (registration_request, check) = idle_registration
                     .unwrap_or_else(|| (nas.clone(), IdleRegistrationCheck::Unverified));
                 if check == IdleRegistrationCheck::IntegrityFailed {
@@ -5165,6 +5171,7 @@ impl NgapServer {
                     // nextgsim#488: the InitialUEMessage's ULI was acquired now.
                     state.amf_ue.stamp_location_now();
                     state.amf_ue.access_type = 1; // 3GPP access
+                    state.protected_registration_request = as_sent;
                     self.ue_auth_state.insert(amf_ue_ngap_id, state);
                     // An emergency registration takes nobody's place.
                     if !asks_for_emergency_registration(&registration_request) {
@@ -6435,6 +6442,13 @@ impl NgapServer {
                         .send_registration_accept(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
                         .await;
                 }
+
+                // An old AMF verifies the request as the UE sent it.
+                let as_sent = self
+                    .ue_auth_state
+                    .with_mut(amf_ue_ngap_id, |s| s.protected_registration_request.take())
+                    .flatten();
+                let nas = as_sent.as_deref().unwrap_or(nas);
 
                 // #352: decide what this 5G-GUTI actually is before asking for a SUCI.
                 //
@@ -27798,6 +27812,7 @@ mod tests {
     mod racs_handler_tests;
     mod racs_mapping_tests;
     mod reject_path_tests;
+    mod transfer_verification_tests;
     mod ue_context_modification_tests;
     /// #686: UE contexts survive an AMF restart.
     mod ue_context_store_tests;
@@ -49659,7 +49674,7 @@ mod tests {
         let (event_sink, event_port, mut event_rx) = notify_sink().await;
 
         // AMF-1: the UE, under the 5G-GUTI it presents, with its NAS security context.
-        {
+        let known_at_amf1 = {
             let ctx = crate::context::amf_self();
             let guard = ctx.read().expect("ctx");
             let ran_ue = guard.ran_ue_add(901_727, 1727).expect("ran_ue");
@@ -49669,8 +49684,11 @@ mod tests {
             ue.current_guti = foreign.clone();
             ue.current_m_tmsi = Some(foreign.tmsi);
             ue.security_context_available = true;
+            ue.selected_int_algorithm = 2;
+            ue.knas_int = [0x17; 16];
             guard.amf_ue_publish(&ue, 1727, 9_727);
-        }
+            ue
+        };
         let created = crate::namf_server::test_namf_request_handler(
             SbiRequest::post("/namf-evts/v1/subscriptions")
                 .with_json_body(&serde_json::json!({ "subscription": {
@@ -49713,6 +49731,7 @@ mod tests {
             &foreign,
             crate::gmm_build::registration_type::MOBILITY_UPDATING,
         );
+        let nas = integrity_failure_tests::protect_uplink(&known_at_amf1, &nas, 1, 1);
         let identified = ngap
             .resolve_registration_by_guti(
                 id,

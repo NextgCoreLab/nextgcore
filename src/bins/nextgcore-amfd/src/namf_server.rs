@@ -7176,6 +7176,46 @@ fn assign_ebi_error(
         .unwrap_or_else(|_| SbiResponse::with_status(status))
 }
 
+/// Whether `message` is a REGISTRATION REQUEST that UE `ue` protected with the 5G NAS
+/// security context held here (TS 29.518 §5.2.2.2.1.1, TS 33.501 §6.9.3). On success its
+/// uplink NAS COUNT is taken as used; otherwise nothing of `ue` changes.
+///
+/// 5G-IA0 proves nothing, so a context with it verifies no message. The same request may
+/// arrive twice for one transfer, when the new AMF did not get the first answer: it is
+/// accepted again while that transfer is open.
+fn verify_registration_request(ue: &mut AmfUe, message: &[u8]) -> bool {
+    use crate::gmm_build::security_header::{
+        INTEGRITY_PROTECTED, INTEGRITY_PROTECTED_AND_CIPHERED, PLAIN_NAS_MESSAGE,
+    };
+    let (Some(0x7e), Some(&sht), Some(&sqn)) = (message.first(), message.get(1), message.get(6))
+    else {
+        return false;
+    };
+    if !ue.security_context_available
+        || ue.selected_int_algorithm == 0
+        || !matches!(sht, INTEGRITY_PROTECTED | INTEGRITY_PROTECTED_AND_CIPHERED)
+    {
+        return false;
+    }
+    let mut check = ue.clone();
+    if ue.amf_ue_context_transfer_state == UeContextTransferState::TransferOldAmf
+        && u32::from(sqn) == ue.ul_count & 0xff
+    {
+        check.ul_count_established = false;
+    }
+    let Ok(plain) = crate::nas_security::nas_5gs_security_decode(&mut check, sht, message) else {
+        return false;
+    };
+    let is_registration_request = plain.first() == Some(&0x7e)
+        && plain.get(1) == Some(&PLAIN_NAS_MESSAGE)
+        && plain.get(2) == Some(&crate::gmm_build::message_type::REGISTRATION_REQUEST);
+    if is_registration_request {
+        ue.ul_count = check.ul_count;
+        ue.ul_count_established = check.ul_count_established;
+    }
+    is_registration_request
+}
+
 /// POST /namf-comm/v1/ue-contexts/{ueContextId}/transfer —
 /// Namf_Communication_UEContextTransfer (TS 29.518 §5.2.2.2.1).
 fn handle_ue_context_transfer(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
@@ -7203,25 +7243,44 @@ fn handle_ue_context_transfer(ue_context_id: &str, request: &SbiRequest) -> SbiR
         }
     }
 
-    if reason == "MOBI_REG" {
-        // The integrity-protected Registration Request must be supplied so
-        // the old AMF can verify it (TS 29.518 §5.2.2.2.1.1)
+    if reason == "MOBI_REG_UE_VALIDATED" {
+        // TS 29.518 §5.2.2.2.1.1: the new AMF validated the UE itself and names it by its
+        // SUPI. A 5G-GUTI is sent in clear, so naming one shows nothing.
+        if !(ue_context_id.starts_with("imsi-") || ue_context_id.starts_with("nai-")) {
+            return mandatory_ie_incorrect(
+                "reason",
+                "MOBI_REG_UE_VALIDATED needs the SUPI as ueContextId",
+            );
+        }
+    } else {
+        // INIT_REG and MOBI_REG both carry the integrity protected Registration Request
+        // that triggered the transfer (§5.2.2.2.1.1).
         let Some(reg_content_id) = body
             .pointer("/regRequest/n1MessageContent/contentId")
             .and_then(Value::as_str)
         else {
-            return mandatory_ie_missing("regRequest (required for MOBI_REG)");
+            return mandatory_ie_missing("regRequest (required for INIT_REG and MOBI_REG)");
         };
-        if find_binary_part(request, reg_content_id).is_none() {
+        let Some(registration_request) = find_binary_part(request, reg_content_id) else {
             return mandatory_ie_incorrect(
                 "regRequest.n1MessageContent.contentId",
                 &format!("no binary part with contentId '{reg_content_id}'"),
             );
-        }
-        // Integrity check of the Registration Request against the stored
-        // security context. Without a valid security context the transfer
-        // is rejected with 403 INTEGRITY_CHECK_FAIL.
-        if !ue.security_context_available || ue.mac_failed {
+        };
+        let verified = {
+            let ctx = amf_self();
+            let Ok(guard) = ctx.read() else {
+                return send_error(500, "Internal Server Error", "context lock poisoned", None);
+            };
+            guard.amf_ue_with_mut(ue.id, |ue| {
+                verify_registration_request(ue, &registration_request)
+            })
+        };
+        if verified != Some(true) {
+            log::warn!(
+                "UEContextTransfer refused, reason={reason}: the Registration Request does \
+                 not pass the integrity check under the UE's NAS security context"
+            );
             return send_error(
                 403,
                 "Forbidden",
@@ -11875,7 +11934,9 @@ mod tests {
         setup_sess(&ue, 9);
 
         let req = SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/transfer"))
-            .with_json_body(&json!({ "reason": "INIT_REG", "accessType": "3GPP_ACCESS" }))
+            .with_json_body(
+                &json!({ "reason": "MOBI_REG_UE_VALIDATED", "accessType": "3GPP_ACCESS" }),
+            )
             .expect("json");
         let resp = namf_request_handler(req).await;
         assert_eq!(resp.status, 200);
@@ -11902,6 +11963,174 @@ mod tests {
             stored.amf_ue_context_transfer_state,
             UeContextTransferState::TransferOldAmf
         );
+    }
+
+    const PLAIN_REGISTRATION_REQUEST: [u8; 3] = [0x7e, 0x00, 0x41];
+
+    /// Give UE `id` a NAS security context with 128-5G-IA2 and protect `plain` with it.
+    fn protected_nas(id: u64, sht: u8, count: u32, plain: &[u8]) -> Vec<u8> {
+        let ue = amf_self()
+            .read()
+            .expect("ctx lock")
+            .amf_ue_with_mut(id, |ue| {
+                ue.security_context_available = true;
+                ue.selected_int_algorithm = 2;
+                ue.selected_enc_algorithm = 0;
+                ue.knas_int = [0x28; 16];
+                ue.clone()
+            })
+            .expect("UE");
+        let mut covered = vec![count as u8];
+        covered.extend_from_slice(plain);
+        let mac = crate::nas_security::nas_mac_calculate(
+            ue.selected_int_algorithm,
+            &ue.knas_int,
+            count,
+            ue.access_type,
+            crate::nas_security::direction::UPLINK,
+            &covered,
+        );
+        let mut frame = vec![0x7e, sht];
+        frame.extend_from_slice(&mac);
+        frame.extend_from_slice(&covered);
+        frame
+    }
+
+    fn protected_registration_request(id: u64, count: u32) -> Vec<u8> {
+        protected_nas(id, 1, count, &PLAIN_REGISTRATION_REQUEST)
+    }
+
+    fn transfer_with_registration_request(
+        ue_context_id: &str,
+        reason: &str,
+        nas: &[u8],
+    ) -> SbiRequest {
+        SbiRequest::post(format!(
+            "/namf-comm/v1/ue-contexts/{ue_context_id}/transfer"
+        ))
+        .with_json_body(&json!({
+            "reason": reason,
+            "accessType": "3GPP_ACCESS",
+            "regRequest": {
+                "n1MessageClass": "5GMM",
+                "n1MessageContent": { "contentId": "reg-req" },
+            },
+        }))
+        .expect("json")
+        .with_part(SbiPart::with_content(
+            "reg-req",
+            "application/vnd.3gpp.5gnas",
+            bytes::Bytes::copy_from_slice(nas),
+        ))
+    }
+
+    /// #2818: a UE context goes out only for a Registration Request that passes the
+    /// integrity check, for both reasons that carry one. A refusal changes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ue_context_transfer_needs_a_verified_registration_request_2818() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        for (n, reason) in ["INIT_REG", "MOBI_REG"].into_iter().enumerate() {
+            let supi = format!("imsi-00101000028180{n}");
+            let ue = setup_ue(&supi, true, true);
+            let good = protected_registration_request(ue.id, 7);
+            let mut forged = good.clone();
+            forged[3] ^= 1;
+            let mut changed = good.clone();
+            changed.push(0);
+            let deregistration = protected_nas(ue.id, 1, 7, &[0x7e, 0x00, 0x45]);
+            let new_context = protected_nas(ue.id, 3, 7, &PLAIN_REGISTRATION_REQUEST);
+            for (what, nas) in [
+                ("a plain request", PLAIN_REGISTRATION_REQUEST.to_vec()),
+                ("a wrong MAC", forged),
+                ("a changed message", changed),
+                ("another message", deregistration),
+                ("a new-context header", new_context),
+                ("a header alone", good[..7].to_vec()),
+                ("nothing", Vec::new()),
+            ] {
+                let resp =
+                    namf_request_handler(transfer_with_registration_request(&supi, reason, &nas))
+                        .await;
+                assert_eq!(resp.status, 403, "{reason}, {what}");
+                assert_eq!(problem_cause(&resp), "INTEGRITY_CHECK_FAIL");
+                let held = find_ue_by_context_id(&supi).expect("UE");
+                assert_eq!(held.ul_count, ue.ul_count, "{reason}, {what}");
+                assert_eq!(
+                    held.amf_ue_context_transfer_state,
+                    UeContextTransferState::Initial,
+                    "{reason}, {what}"
+                );
+            }
+
+            let resp = namf_request_handler(
+                SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/transfer"))
+                    .with_json_body(&json!({ "reason": reason, "accessType": "3GPP_ACCESS" }))
+                    .expect("json"),
+            )
+            .await;
+            assert_eq!(resp.status, 400, "{reason} without a regRequest");
+            assert_eq!(problem_cause(&resp), "MANDATORY_IE_MISSING");
+
+            // The genuine one, and the same again as after a lost answer.
+            for attempt in ["first", "repeated"] {
+                let resp =
+                    namf_request_handler(transfer_with_registration_request(&supi, reason, &good))
+                        .await;
+                assert_eq!(resp.status, 200, "{reason}, {attempt}");
+                assert_eq!(body_json(&resp)["ueContext"]["supi"], supi.as_str());
+                assert_eq!(find_ue_by_context_id(&supi).expect("UE").ul_count, 7);
+            }
+            // Once the transfer is over, the same message is a replay.
+            let over = namf_request_handler(
+                SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/transfer-update"))
+                    .with_json_body(&json!({ "transferStatus": "NOT_TRANSFERRED" }))
+                    .expect("json"),
+            )
+            .await;
+            assert_eq!(over.status, 200);
+            let resp =
+                namf_request_handler(transfer_with_registration_request(&supi, reason, &good))
+                    .await;
+            assert_eq!(resp.status, 403, "{reason}, a replay");
+        }
+    }
+
+    /// #2818: 5G-IA0 verifies nothing, and MOBI_REG_UE_VALIDATED names the UE by SUPI.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ue_context_transfer_takes_no_unproven_ue_2818() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let supi = "imsi-001010000281810";
+        let ue = setup_ue(supi, true, true);
+        let frame = protected_registration_request(ue.id, 7);
+        let guti = crate::context::Guti5gs {
+            plmn_id: crate::context::PlmnId::new("001", "01"),
+            amf_region_id: 0x02,
+            amf_set_id: 0x001,
+            amf_pointer: 0x00,
+            tmsi: 0x2818_0001,
+        };
+        amf_self()
+            .read()
+            .expect("ctx lock")
+            .amf_ue_with_mut(ue.id, |ue| {
+                ue.selected_int_algorithm = 0;
+                ue.current_guti = guti.clone();
+            });
+        let resp =
+            namf_request_handler(transfer_with_registration_request(supi, "MOBI_REG", &frame))
+                .await;
+        assert_eq!(resp.status, 403, "5G-IA0");
+        assert_eq!(problem_cause(&resp), "INTEGRITY_CHECK_FAIL");
+
+        let by_guti = SbiRequest::post(format!(
+            "/namf-comm/v1/ue-contexts/{}/transfer",
+            guti.to_context_id()
+        ))
+        .with_json_body(&json!({ "reason": "MOBI_REG_UE_VALIDATED", "accessType": "3GPP_ACCESS" }))
+        .expect("json");
+        let resp = namf_request_handler(by_guti).await;
+        assert_eq!(resp.status, 400, "validated, but named by a 5G-GUTI");
+        assert_eq!(problem_cause(&resp), "MANDATORY_IE_INCORRECT");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12054,7 +12283,9 @@ mod tests {
             supi,
         );
         let req = SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/transfer"))
-            .with_json_body(&json!({ "reason": "INIT_REG", "accessType": "3GPP_ACCESS" }))
+            .with_json_body(
+                &json!({ "reason": "MOBI_REG_UE_VALIDATED", "accessType": "3GPP_ACCESS" }),
+            )
             .expect("json");
         let resp = namf_request_handler(req).await;
         assert_eq!(resp.status, 200);
@@ -12124,7 +12355,9 @@ mod tests {
         let _expired = EventSubscriptionGuard::id("sub-1727-expired");
 
         let req = SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/transfer"))
-            .with_json_body(&json!({ "reason": "INIT_REG", "accessType": "3GPP_ACCESS" }))
+            .with_json_body(
+                &json!({ "reason": "MOBI_REG_UE_VALIDATED", "accessType": "3GPP_ACCESS" }),
+            )
             .expect("json");
         let resp = namf_request_handler(req).await;
         assert_eq!(resp.status, 200);
@@ -12186,7 +12419,9 @@ mod tests {
 
         let transfer = namf_request_handler(
             SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/transfer"))
-                .with_json_body(&json!({ "reason": "INIT_REG", "accessType": "3GPP_ACCESS" }))
+                .with_json_body(
+                    &json!({ "reason": "MOBI_REG_UE_VALIDATED", "accessType": "3GPP_ACCESS" }),
+                )
                 .expect("json"),
         )
         .await;
@@ -12360,11 +12595,8 @@ mod tests {
             "precondition: the path component is the 5G-GUTI form, got {ue_context_id}"
         );
 
-        let req = SbiRequest::post(format!(
-            "/namf-comm/v1/ue-contexts/{ue_context_id}/transfer"
-        ))
-        .with_json_body(&json!({ "reason": "INIT_REG", "accessType": "3GPP_ACCESS" }))
-        .expect("json");
+        let frame = protected_registration_request(ue.id, 1);
+        let req = transfer_with_registration_request(&ue_context_id, "INIT_REG", &frame);
         let resp = namf_request_handler(req).await;
 
         assert_eq!(
