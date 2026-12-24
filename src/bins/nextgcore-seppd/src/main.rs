@@ -327,6 +327,28 @@ fn check_originating_plmn(serving: &[PlmnId], originating: Option<&PlmnId>) -> R
     }
 }
 
+/// The start-up warning when this SEPP cannot tell the originating PLMN of a
+/// message that does not state it: which requests `production` will refuse, and
+/// the flag that fixes it. Not a start-up error, as received N32 traffic is not
+/// affected.
+fn unknown_originating_plmn(serving: &[PlmnId], originating: Option<&PlmnId>) -> Option<String> {
+    match (serving, originating) {
+        ([_], _) | (_, Some(_)) => None,
+        ([], None) => Some(
+            "there is no --serving-plmn: every request of a home NF to a peer SEPP will be \
+             refused, with 403 if it has 3gpp-Sbi-Originating-Network-Id, else with 500 \
+             SYSTEM_FAILURE. Give --serving-plmn <mcc>:<mnc>"
+                .to_string(),
+        ),
+        (_, None) => Some(
+            "there are several --serving-plmn and no --originating-plmn: a request of a home \
+             NF to a peer SEPP without 3gpp-Sbi-Originating-Network-Id will be refused with \
+             500 SYSTEM_FAILURE. Give --originating-plmn <mcc>:<mnc>, one of the --serving-plmn"
+                .to_string(),
+        ),
+    }
+}
+
 /// Parse "fqdn=mcc:mnc" (`--peer-plmn`), with the digits as strict as
 /// `--serving-plmn`.
 fn parse_peer_plmn(spec: &str) -> Result<(String, PlmnId), String> {
@@ -465,17 +487,12 @@ async fn main() -> Result<()> {
         }
         check_originating_plmn(&args.serving_plmn, args.originating_plmn.as_ref())
             .map_err(|e| anyhow::anyhow!(e))?;
-        let has_peers = args.n32_port.is_some() || !args.peer_sepp.is_empty();
-        if profile.is_production()
-            && has_peers
-            && args.serving_plmn.len() != 1
-            && args.originating_plmn.is_none()
-        {
-            log::warn!(
-                "{} --serving-plmn and no --originating-plmn: a message for a peer SEPP without \
-                 3gpp-Sbi-Originating-Network-Id will be refused, as its PLMN is not known",
-                args.serving_plmn.len()
-            );
+        if profile.is_production() && (args.n32_port.is_some() || !args.peer_sepp.is_empty()) {
+            if let Some(warning) =
+                unknown_originating_plmn(&args.serving_plmn, args.originating_plmn.as_ref())
+            {
+                log::warn!("{warning}");
+            }
         }
         if let Ok(mut context) = sepp_self().write() {
             context.peer_policy = policy;
@@ -995,6 +1012,28 @@ mod tests {
             Args::try_parse_from(["nextgcore-seppd", "--originating-plmn", "999:7"]).is_err(),
             "digits as --serving-plmn"
         );
+    }
+
+    /// The warning says which requests will be refused and which flag fixes it,
+    /// and there is none when the originating PLMN is known.
+    #[test]
+    fn an_unknown_originating_plmn_is_warned_about_at_startup() {
+        let (one, two) = (PlmnId::new(999, 70, 2), PlmnId::new(999, 71, 2));
+        let both = [one.clone(), two];
+        assert_eq!(unknown_originating_plmn(&both[..1], None), None);
+        assert_eq!(unknown_originating_plmn(&both, Some(&one)), None);
+        let none = unknown_originating_plmn(&[], None).expect("no serving PLMN");
+        assert!(none.contains("every request of a home NF"), "{none}");
+        assert!(none.ends_with("Give --serving-plmn <mcc>:<mnc>"), "{none}");
+        let several = unknown_originating_plmn(&both, None).expect("several");
+        assert!(
+            several.contains("without 3gpp-Sbi-Originating-Network-Id"),
+            "{several}"
+        );
+        assert!(several.contains("Give --originating-plmn"), "{several}");
+        for warning in [none, several] {
+            assert!(warning.contains("500 SYSTEM_FAILURE"), "{warning}");
+        }
     }
 
     /// Production does not start with a dialled peer whose PLMN IDs are not
