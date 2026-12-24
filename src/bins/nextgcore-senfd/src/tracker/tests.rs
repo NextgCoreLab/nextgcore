@@ -589,6 +589,52 @@ fn a_track_with_no_detection_for_max_coast_is_deleted() {
     assert_eq!(tr.track_count(), 0);
 }
 
+/// [`Tracker::expire`] at any time between two reports changes when a coasted
+/// track goes, and nothing else: the same Object Ids, estimates and counters after
+/// every report, over gaps shorter and longer than `max_coast_ms`.
+#[test]
+fn expiring_between_reports_changes_no_track() {
+    let w = west();
+    let (a, b) = ([30.0, 0.0, 30.0], [60.0, 10.0, 25.0]);
+    let (mut plain, mut expiring) = (
+        Tracker::new(TrackerConfig::default()),
+        Tracker::new(TrackerConfig::default()),
+    );
+    let (mut t, mut early, mut lost) = (T0, 0, (vec![], vec![]));
+    let gaps = [
+        1_000, 1_000, 1_000, 1_000, 4_999, 1_000, 5_000, 1_000, 5_001, 1_000, 1_000, 1_000, 300,
+        300, 9_000, 1_000, 1_000, 1_000,
+    ];
+    for (k, gap) in gaps.into_iter().enumerate() {
+        for horizon in (t..t + gap).step_by(100).chain([t + gap - 1]) {
+            let gone = expiring.expire(horizon);
+            early += gone.len();
+            lost.1.extend(gone);
+        }
+        t += gap;
+        let mut dets = vec![det(&w, a, None)];
+        if k % 5 != 3 {
+            dets.push(det(&w, b, None));
+        }
+        let r = report(&w, k as u64, t, dets);
+        let (p, e) = (plain.process(&r), expiring.process(&r));
+        assert_eq!(
+            (&p.confirmed, &p.updated),
+            (&e.confirmed, &e.updated),
+            "{k}"
+        );
+        lost.0.extend(p.lost);
+        lost.1.extend(e.lost);
+        // Of two tracks that go in one gap, the one unseen for longer goes first.
+        lost.0.sort_unstable();
+        lost.1.sort_unstable();
+        assert_eq!(lost.0, lost.1, "{k}");
+        assert_eq!(plain.objects(t), expiring.objects(t), "{k}");
+        assert_eq!(plain.stats(), expiring.stats(), "{k}");
+    }
+    assert!(early >= 2, "tracks went between reports: {early}");
+}
+
 /// Beyond `max_tracks`, a detection starts nothing and is counted.
 #[test]
 fn the_track_cap_refuses_and_counts() {

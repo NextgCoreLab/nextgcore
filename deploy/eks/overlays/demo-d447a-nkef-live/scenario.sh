@@ -23,7 +23,7 @@
 #   5. `set mode=bogus` is refused, audited (`[demo:d447a-nkef-live] audit:
 #      rejected set mode="bogus"`) and the mode stays `on`;
 #   6. expiry: the BSF fact has no expired_at; then a NetworkPolicy
-#      (bsf-no-egress.yaml, applied here, gone with the namespace) cuts the
+#      (bsf-no-egress.yaml, applied here and deleted on every exit) cuts the
 #      BSF's egress, so it stops heartbeating WITHOUT the NFDeregister a
 #      graceful stop sends (bsfd lib.rs, #235). The nrf logs `NF instance <bsf>
 #      missed heartbeat, marking SUSPENDED` and no `NF Deregister: <bsf>`; the
@@ -125,11 +125,42 @@ nkef_within() {                                                                 
 }
 nkef_metric() { grep -qF "nextg_demo_enabled{demo=\"${NKEF_KEY}\",mode=\"$2\"} 1" "$1"; }  # PROMFILE MODE
 
+# The policy of bsf-no-egress.yaml. The project of an OpenShift deploy outlives
+# the run, and its teardown knows only the deploy's objects, so the scenario
+# deletes the policy itself (#2632). Both run in the scenario's shell.
+NKEF_POLICY=nkef-demo-bsf-no-egress
+# nkef_no_policy: fails, and says why, if the policy is there or cannot be read.
+nkef_no_policy() {
+  local found
+  found="$(kubectl -n "${NAMESPACE}" get networkpolicy "${NKEF_POLICY}" --ignore-not-found -o name)" \
+    || { echo "cannot read whether NetworkPolicy ${NKEF_POLICY} is in ${NAMESPACE}"; return 1; }
+  [[ -z "${found}" ]] || {
+    echo "NetworkPolicy ${NKEF_POLICY} of an earlier run is still in ${NAMESPACE}, so the BSF has no egress; delete it first"
+    return 1
+  }
+}
+# nkef_drop_policy: the EXIT trap. Exits with the run's status, or 1 if that was
+# 0 and the policy could not be deleted. A second signal does not stop it.
+# shellcheck disable=SC2329  # reached through the trap
+nkef_drop_policy() {
+  local rc=$? try
+  trap - EXIT
+  trap '' INT TERM HUP
+  for try in 1 2 3; do
+    kubectl -n "${NAMESPACE}" delete networkpolicy "${NKEF_POLICY}" --ignore-not-found --timeout=60s && exit "${rc}"
+    echo "NetworkPolicy ${NKEF_POLICY} was not deleted (attempt ${try} of 3)"
+    sleep 2
+  done
+  echo "FAIL: NetworkPolicy ${NKEF_POLICY} is still in ${NAMESPACE}: the BSF of every later deploy there has no egress until it is deleted"
+  [[ "${rc}" -ne 0 ]] || rc=1
+  exit "${rc}"
+}
+
 nkef_main() {
   set -uo pipefail
   : "${NAMESPACE:?}" "${DEMO_MODE:?}" "${OUT:?}"
   local K=(kubectl -n "${NAMESPACE}") D="${OUT}/nkef" FAILS=() POD="" NODE="" rc
-  local here q started_loc hb bound t0 t1 bsf burst ue tun
+  local why here q started_loc hb bound t0 t1 bsf burst ue tun
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || return 2
   q='is my route congested and which core functions serve me?'
   mkdir -p "${D}" "${OUT}/metrics" || return 2
@@ -152,6 +183,7 @@ nkef_main() {
   # The NRF serves TLS (#1617): the amf pod's CA certificate, the name nrf.crt carries.
   nrf_get() { "${K[@]}" exec deploy/amf -c amf -- curl -s --max-time 5 --http2 --cacert /etc/nextgcore/certs/ca.crt "https://nrf:7777$1"; }
 
+  why="$(nkef_no_policy)" || { fail "${why}"; return 1; }
   attach || return 1
   sleep 8  # an NRF poll and several RLS windows
   cli "demo metrics" >"${OUT}/metrics/${POD}-nr-cli.prom" 2>&1
@@ -234,6 +266,9 @@ nkef_main() {
     else
       bound=$((2 * hb + NKEF_POLL_SECS))
       t0="$(date -u +%s)"
+      # Before the apply: one that is cut short may still have created it.
+      trap nkef_drop_policy EXIT
+      trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
       "${K[@]}" apply -f "${here}/bsf-no-egress.yaml" >"${D}/policy.txt" 2>&1 \
         || fail "could not apply bsf-no-egress.yaml: $(cat "${D}/policy.txt")"
       for _ in $(seq 1 $(((bound + 30) / 3))); do

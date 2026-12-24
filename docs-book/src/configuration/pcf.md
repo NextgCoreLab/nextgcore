@@ -64,6 +64,21 @@ These are the fields actually deserialized by the daemon (`#[derive(Deserialize)
 | `pcf.policy.emergency_dnns` | list of DNNs | `[sos]` | The Emergency DNs (#1621, TS 29.512 §4.2.2.2: "one of the Emergency DNs from the configurable list"). An SM policy create for one of them is authorised from local policy, without a UDR subscription check, so a UDR outage cannot refuse it. The same list marks an AF session as an emergency one for `ascRespData` (TS 29.514 §4.2.2.2); before #1621 that matched `sos` and `emergency`. DNNs compare case-insensitively. Anything but a list of non-empty strings **fails startup**; an empty list makes no DN an emergency one. |
 | `pcf.policy.udr_required` | bool | `false` | What a policy create does when an NRF is configured, the NRF does not answer the UDR discovery (an error or the 2 s discovery bound), and no UDR is known (#1639, operator decision): none discovered since start-up or the remembered one expired (a remembered UDR past its `validityPeriod` counts as none known, operator-confirmed on #1639), and no still-valid NRF answer saying none is deployed (it expires after the SearchResult's `validityPeriod`, at most 24 h). `true`: the AM policy create, the SM policy create and UE policy delivery treat it as an outage, so the creates are refused `500 SYSTEM_FAILURE` (TS 29.500 Table 5.2.7.2-1) and leave nothing behind. Fail closed: a PCF started before its NRF refuses creates until the NRF answers. `false`: the local default policy, as before #1639. Fail open: until the first discovery, creates get the built-in policy without the subscriber's restrictions. The specs are silent on this case (TS 29.512 §4.2.2.2, TS 29.507, TS 29.510). It does not apply when no NRF is configured, when the NRF lists no UDR, or to an Emergency DN, which never reads the UDR. Shipped: `true` in the Helm chart (`pcf.policy.udrRequired` in `values.yaml`, where anything but a boolean fails the render) and in `k8s/manifests/configmap.yaml`, the base of the EKS profiles (and of the demo-d441a overlay's pcf.yaml); `false` in `docker/rust/configs/5gc/pcf.yaml`, which every compose file mounts. Anything but a YAML boolean (`"true"`, `yes`, `1`) **fails startup**. The value in force is logged at startup. |
 
+## Demo: geofence Session-AMBR policy
+
+pcfd reads the shared `demo:` block at the root of its config file (nextgsim#458) and checks it before it restores durable state. The demo `d442f-geofence-policy` (nextgsim#798) exists only in a build with cargo feature `demo-d442f-geofence-policy`; its modes are `restrict` and `observe`. It needs this block, and start-up fails without it or with an unknown field:
+
+| Parameter | Type | Description |
+|---|---|---|
+| `pcf.geofence_policy.af_app_id` | string | The `afAppId` (TS 29.514 `AppSessionContextReqData`) that selects the policy. |
+| `pcf.geofence_policy.ambr_cap.uplink`, `.downlink` | BitRate, e.g. `1 Mbps` | The Session-AMBR cap per direction, at least 64 Kbps. |
+
+- **`restrict`:** while an AF application session with that `afAppId` exists, its PDU session is authorised at most the cap. Deleting the last one restores the rate the subscription gives. This is PCF local policy; no 3GPP text ties a Session-AMBR to an area.
+- **`observe`:** such app sessions are logged and nothing is capped.
+- **Restart with durable state:** in `restrict`, a restored app session with that `afAppId` caps its session again. With the demo off, or in `observe`, the subscribed rate is sent to the SMF until it confirms it.
+- **An AF that dies** leaves its app session, and so the cap, until the PDU session is released.
+- It cannot run together with `d441a-congestion-loop`: both lower the Session-AMBR of live sessions, so pcfd refuses to start.
+
 ## Parsed-but-inert / decorative YAML fields
 
 The daemon deserializes only the fields above; unknown YAML keys are silently ignored by serde. In the shipped example file:
