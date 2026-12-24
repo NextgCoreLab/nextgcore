@@ -13,6 +13,24 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Upgrade notes
+- **scpd checks who the consumer of a Model D request is before it requests an access token** (TS
+  33.501 §13.4.1.3.2). The instance ID and NF type in `3gpp-Sbi-Discovery-requester-nf-instance-id`
+  and `-requester-nf-type` must be shown by the client certificate of the connection or by the
+  consumer's `3gpp-Sbi-Client-Credentials` assertion, on every request. Otherwise the answer is 403
+  `ACCESS_TOKEN_DENIED`; without the instance ID it is 400 `MISSING_ACCESS_TOKEN_INFO`. scpd no
+  longer requests tokens for itself, and keeps cached tokens apart by NF type too. New setting
+  `scp.sbi.oauth2.cca_trust_anchors`: the CAs scpd verifies assertions with; set it where requests
+  arrive through another SCP. A Model D consumer must now send its instance ID, and without a client
+  certificate an assertion too. No shipped NF sends Model D requests. The client certificate that
+  scpd verified on the consumer's connection goes with the token request in
+  `x-forwarded-client-cert`; an NRF that trusts this SCP as a terminator
+  (`nrf.sbi.oauth2.trusted_xfcc_terminators`) authenticates the consumer by it.
+- **nrfd accepts a token request that an SCP relays for a consumer** (TS 33.501 §13.4.1.3.2). When
+  the certificate of the connection has the NF type `SCP` and names another instance than the
+  request, the consumer's client credentials assertion decides, if nrfd verified it itself
+  (`cca_verify_signature` on, and an `exp` in it). Before, every such request was refused. A
+  certificate of any other NF type still speaks only for its own instance, and
+  `require_client_cert_binding` still needs a certificate of the consumer.
 - **seppd needs the PLMN IDs of every peer SEPP** (TS 33.501 §5.9.3.2). Under the `production` SBI
   profile, give each peer `--peer-plmn <fqdn>=<mcc>:<mnc>`, repeated per PLMN ID, before upgrading.
   seppd does not start while a `--peer-sepp` has none, and refuses the handshake of any other peer

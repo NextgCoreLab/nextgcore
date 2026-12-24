@@ -1,0 +1,667 @@
+//! Whose access token a Model D request gets: a real SCP server with two
+//! consumers, a stand-in NRF and a stand-in producer that record what they see.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
+use nextgcore_sbi::constants::{custom_header, discovery_header};
+use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::oauth::mint_cca;
+use nextgcore_sbi::security::{SbiProfile, TlsPaths};
+use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
+use nextgcore_sbi::test_support::bound_listener;
+use p256::ecdsa::SigningKey;
+
+use crate::consumer_identity::{identify, missing_trust_anchors_warning, Policy, Proof, Refusal};
+use crate::proxy::{ScpProxy, ScpProxyConfig};
+
+const AMF: &str = "0a000000-0000-4000-8000-000000000001";
+const AMF_2: &str = "0a000000-0000-4000-8000-000000000004";
+const SMF: &str = "0b000000-0000-4000-8000-000000000002";
+const XFCC: &str = "x-forwarded-client-cert";
+const OTHER_SCP: &str = "0c000000-0000-4000-8000-000000000003";
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// A CA with its files: it issues TLS and assertion signing certificates.
+struct Pki {
+    dir: tempfile::TempDir,
+    ca: rcgen::Certificate,
+    ca_key: rcgen::KeyPair,
+}
+
+impl Pki {
+    fn new() -> Self {
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "scpd test CA");
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca = params.self_signed(&ca_key).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ca.crt"), ca.pem()).unwrap();
+        Self { dir, ca, ca_key }
+    }
+
+    fn file(&self, name: &str) -> String {
+        self.dir.path().join(name).display().to_string()
+    }
+
+    fn sign(&self, nf: Option<(&str, &[&str])>, key: &rcgen::KeyPair) -> rcgen::Certificate {
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()));
+        if let Some((id, nf_types)) = nf {
+            params.subject_alt_names.push(rcgen::SanType::URI(
+                format!("urn:uuid:{id}").as_str().try_into().unwrap(),
+            ));
+            if !nf_types.is_empty() {
+                // NFTypes ::= SEQUENCE OF IA5String (TS 33.310 §6.1.3c.3)
+                let mut body = Vec::new();
+                for t in nf_types {
+                    body.extend([0x16, t.len() as u8]);
+                    body.extend_from_slice(t.as_bytes());
+                }
+                let mut der = vec![0x30, body.len() as u8];
+                der.extend(body);
+                params
+                    .custom_extensions
+                    .push(rcgen::CustomExtension::from_oid_content(
+                        &[1, 3, 6, 1, 5, 5, 7, 1, 34],
+                        der,
+                    ));
+            }
+        }
+        let now = time::OffsetDateTime::now_utc();
+        params.not_before = now - time::Duration::hours(1);
+        params.not_after = now + time::Duration::days(30);
+        params.signed_by(key, &self.ca, &self.ca_key).unwrap()
+    }
+
+    /// Issue `<name>.crt` and `<name>.key`.
+    fn issue(&self, name: &str, nf: Option<(&str, &[&str])>) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = self.sign(nf, &key);
+        std::fs::write(self.file(&format!("{name}.crt")), cert.pem()).unwrap();
+        std::fs::write(self.file(&format!("{name}.key")), key.serialize_pem()).unwrap();
+    }
+
+    /// A CCA of `id`, signed with a key this CA certified for `id`.
+    fn cca(&self, id: &str) -> String {
+        self.cca_with(id, id, now(), 300)
+    }
+
+    fn cca_with(&self, subject: &str, certified: &str, iat: u64, lifetime: u64) -> String {
+        use p256::pkcs8::EncodePrivateKey;
+        let key = SigningKey::from_slice(&[9u8; 32]).unwrap();
+        let pkcs8 = key.to_pkcs8_der().unwrap();
+        let certified_key = rcgen::KeyPair::try_from(pkcs8.as_bytes()).unwrap();
+        let leaf = self.sign(Some((certified, &[])), &certified_key);
+        mint_cca(&key, subject, "NRF", iat, lifetime, &[leaf.der().to_vec()])
+    }
+
+    /// The `x-forwarded-client-cert` value for `<name>.crt`.
+    fn xfcc(&self, name: &str) -> String {
+        let certs = nextgcore_sbi::tls::load_certs(&self.file(&format!("{name}.crt"))).unwrap();
+        let mut request = SbiRequest::get("/x");
+        request.peer_cert_der = Some(Arc::new(certs[0].to_vec()));
+        crate::proxy::forwarded_client_cert(&request).unwrap()
+    }
+
+    fn anchors(&self) -> Option<Vec<Vec<u8>>> {
+        Some(vec![self.ca.der().to_vec()])
+    }
+}
+
+/// What the stand-in NRF and producer saw, and how they answer.
+#[derive(Default)]
+struct Seen {
+    discoveries: AtomicUsize,
+    /// The token requests: body and `x-forwarded-client-cert`.
+    tokens: Mutex<Vec<(String, Option<String>)>>,
+    /// The `Authorization` of each request at the producer.
+    producer: Mutex<Vec<Option<String>>>,
+    /// The `x-forwarded-client-cert` of the last request at the producer.
+    producer_xfcc: Mutex<Option<String>>,
+    nrf_refuses: AtomicBool,
+    producer_refuses: AtomicBool,
+}
+
+impl Seen {
+    fn counts(&self) -> (usize, usize, usize) {
+        (
+            self.discoveries.load(Ordering::SeqCst),
+            self.tokens.lock().unwrap().len(),
+            self.producer.lock().unwrap().len(),
+        )
+    }
+}
+
+struct Net {
+    pki: Pki,
+    seen: Arc<Seen>,
+    scp_port: u16,
+    production: bool,
+    _servers: Vec<SbiServer>,
+}
+
+impl Net {
+    /// The production profile: the SCP requires a client certificate, and the
+    /// producer is reached over TLS.
+    async fn production(anchors: bool) -> Self {
+        Self::start(true, anchors).await
+    }
+
+    /// The dev profile: cleartext, no client certificates.
+    async fn dev(anchors: bool) -> Self {
+        Self::start(false, anchors).await
+    }
+
+    async fn start(production: bool, anchors: bool) -> Self {
+        let pki = Pki::new();
+        pki.issue("server", None);
+        pki.issue("scp", Some((OTHER_SCP, &["SCP"])));
+        let seen = Arc::new(Seen::default());
+        let tls = |config: SbiServerConfig| {
+            if production {
+                let mut config = config.with_tls(pki.file("server.key"), pki.file("server.crt"));
+                config.verify_client = true;
+                config.verify_client_cacert = Some(pki.file("ca.crt"));
+                config
+            } else {
+                config
+            }
+        };
+
+        let (listener, addr) = bound_listener().into_parts();
+        let producer_port = addr.port();
+        let producer = SbiServer::on_listener(tls(SbiServerConfig::new(addr)), listener);
+        let state = seen.clone();
+        producer
+            .start(move |request: SbiRequest| {
+                let state = state.clone();
+                async move {
+                    let bearer = request.http.get_header("Authorization").cloned();
+                    state.producer.lock().unwrap().push(bearer.clone());
+                    *state.producer_xfcc.lock().unwrap() = request.http.get_header(XFCC).cloned();
+                    if state.producer_refuses.load(Ordering::SeqCst) {
+                        return SbiResponse::with_status(401)
+                            .with_header("WWW-Authenticate", "Bearer error=\"invalid_token\"");
+                    }
+                    SbiResponse::ok().with_body(bearer.unwrap_or_default(), "text/plain")
+                }
+            })
+            .await
+            .unwrap();
+
+        let (listener, addr) = bound_listener().into_parts();
+        let nrf_port = addr.port();
+        let nrf = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
+        let state = seen.clone();
+        nrf.start(move |request: SbiRequest| {
+            let state = state.clone();
+            async move {
+                if request.header.uri == "/nnrf-oauth2/v1/access-token" {
+                    let body = request.http.content.clone().unwrap_or_default();
+                    let xfcc = request.http.get_header(XFCC).cloned();
+                    let n = {
+                        let mut tokens = state.tokens.lock().unwrap();
+                        tokens.push((body, xfcc));
+                        tokens.len()
+                    };
+                    if state.nrf_refuses.load(Ordering::SeqCst) {
+                        return SbiResponse::with_status(400)
+                            .with_body(r#"{"error":"invalid_client"}"#, "application/json");
+                    }
+                    return SbiResponse::ok().with_body(
+                        serde_json::json!({
+                            "access_token": format!("secret-token-{n}"),
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                        })
+                        .to_string(),
+                        "application/json",
+                    );
+                }
+                state.discoveries.fetch_add(1, Ordering::SeqCst);
+                SbiResponse::ok().with_body(
+                    serde_json::json!({
+                        "validityPeriod": 3600,
+                        "nfInstances": [{
+                            "nfInstanceId": "udm-1",
+                            "nfType": "UDM",
+                            "nfStatus": "REGISTERED",
+                            "ipv4Addresses": ["127.0.0.1"],
+                            "nfServices": [{
+                                "serviceInstanceId": "uecm",
+                                "serviceName": "nudm-uecm",
+                                "scheme": if production { "https" } else { "http" },
+                                "ipEndPoints": [
+                                    {"ipv4Address": "127.0.0.1", "port": producer_port}
+                                ],
+                            }],
+                        }],
+                    })
+                    .to_string(),
+                    "application/json",
+                )
+            }
+        })
+        .await
+        .unwrap();
+
+        let proxy = Arc::new(ScpProxy::new(ScpProxyConfig {
+            nrf_uri: Some(format!("http://127.0.0.1:{nrf_port}")),
+            nf_instance_id: Some("this-scp".into()),
+            cca_trust_anchors: if anchors { pki.anchors() } else { None },
+            sbi_profile: if production {
+                SbiProfile::Production
+            } else {
+                SbiProfile::Dev
+            },
+            forward_tls: TlsPaths {
+                cert: pki.file("server.crt"),
+                key: pki.file("server.key"),
+                ca_cert: pki.file("ca.crt"),
+                client_cert: Some(pki.file("scp.crt")),
+                client_key: Some(pki.file("scp.key")),
+            },
+            ..ScpProxyConfig::default()
+        }));
+        let (listener, addr) = bound_listener().into_parts();
+        let scp = SbiServer::on_listener(tls(SbiServerConfig::new(addr)), listener);
+        scp.start(move |request: SbiRequest| {
+            let proxy = proxy.clone();
+            async move { proxy.handle(request).await }
+        })
+        .await
+        .unwrap();
+
+        Self {
+            pki,
+            seen,
+            scp_port: addr.port(),
+            production,
+            _servers: vec![producer, nrf, scp],
+        }
+    }
+
+    /// Send `request` to the SCP, under production with the certificate `cert`.
+    async fn send(&self, cert: &str, request: SbiRequest) -> SbiResponse {
+        let mut config = SbiClientConfig::new("127.0.0.1", self.scp_port)
+            .with_connect_timeout(Duration::from_secs(5))
+            .with_request_timeout(Duration::from_secs(20));
+        if self.production {
+            config = config.with_https();
+            config.ca_cert = Some(self.pki.file("ca.crt"));
+            config.client_cert = Some(self.pki.file(&format!("{cert}.crt")));
+            config.client_key = Some(self.pki.file(&format!("{cert}.key")));
+        }
+        SbiClient::new(config).send_request(request).await.unwrap()
+    }
+
+    /// Assert that `response` refuses the consumer and that neither the NRF nor
+    /// the producer was asked anything since `before`.
+    fn assert_refused(&self, response: &SbiResponse, before: (usize, usize, usize), why: &str) {
+        assert_eq!(response.status, 403, "{why}");
+        let problem: serde_json::Value = response.json_body().unwrap();
+        assert_eq!(problem["cause"], "ACCESS_TOKEN_DENIED", "{why}");
+        assert_eq!(
+            response.http.get_header("Server").map(String::as_str),
+            Some("SCP-scp.5gc.local"),
+            "{why}"
+        );
+        assert_eq!(self.seen.counts(), before, "{why}: nobody may be asked");
+    }
+
+    fn bearer(response: &SbiResponse) -> String {
+        assert_eq!(response.status, 200, "{:?}", response.http.content);
+        response.http.content.clone().unwrap_or_default()
+    }
+
+    fn token_body(&self, n: usize) -> String {
+        self.seen.tokens.lock().unwrap()[n].0.clone()
+    }
+}
+
+/// A Model D request that names `id` and `nf_type` as its consumer.
+fn request(id: &str, nf_type: &str) -> SbiRequest {
+    SbiRequest::post("/nudm-uecm/v1/registrations")
+        .with_body("{}", "application/json")
+        .with_header(discovery_header::TARGET_NF_TYPE, "UDM")
+        .with_header(discovery_header::REQUESTER_NF_TYPE, nf_type)
+        .with_header(discovery_header::REQUESTER_NF_INSTANCE_ID, id)
+}
+
+fn with_cca(request: SbiRequest, cca: &str) -> SbiRequest {
+    request.with_header(custom_header::CLIENT_CREDENTIALS, cca)
+}
+
+/// Each consumer gets the token requested for it, and its certificate decides
+/// which one that is: naming the other consumer is refused, also when a token of
+/// that consumer is cached and also with an assertion.
+#[tokio::test]
+async fn a_client_certificate_decides_whose_token_is_used() {
+    let net = Net::production(true).await;
+    net.pki.issue("amf", Some((AMF, &["AMF"])));
+    net.pki.issue("smf", Some((SMF, &["SMF"])));
+
+    let amf = Net::bearer(&net.send("amf", request(AMF, "AMF")).await);
+    let smf = Net::bearer(&net.send("smf", request(SMF, "SMF")).await);
+    assert_ne!(amf, smf);
+    assert!(net.token_body(0).contains(&format!("nfInstanceId={AMF}")));
+    assert!(net.token_body(0).contains("nfType=AMF"));
+    assert!(net.token_body(1).contains(&format!("nfInstanceId={SMF}")));
+
+    // The AMF again, its ID in upper case: the cached token, no new request.
+    let again = net.send("amf", request(&AMF.to_uppercase(), "AMF")).await;
+    assert_eq!(Net::bearer(&again), amf);
+    assert_eq!(net.seen.tokens.lock().unwrap().len(), 2);
+
+    // Another instance of the same NF type gets its own token too.
+    net.pki.issue("amf2", Some((AMF_2, &["AMF"])));
+    let second_amf = Net::bearer(&net.send("amf2", request(AMF_2, "AMF")).await);
+    assert_ne!(second_amf, amf);
+    assert!(net.token_body(2).contains(&format!("nfInstanceId={AMF_2}")));
+
+    let before = net.seen.counts();
+    let response = net.send("smf", request(AMF, "AMF")).await;
+    net.assert_refused(&response, before, "another consumer's ID");
+    let valid = net.pki.cca(AMF);
+    let response = net.send("smf", with_cca(request(AMF, "AMF"), &valid)).await;
+    net.assert_refused(&response, before, "another consumer's ID and assertion");
+    let response = net.send("smf", request(SMF, "AMF")).await;
+    net.assert_refused(&response, before, "an NF type the certificate lacks");
+    let response = net.send("smf", with_cca(request(SMF, "SMF"), &valid)).await;
+    net.assert_refused(&response, before, "an assertion of somebody else");
+    net.pki.issue("nobody", None);
+    let response = net
+        .send("nobody", with_cca(request(AMF, "AMF"), &valid))
+        .await;
+    net.assert_refused(&response, before, "a certificate of no NF");
+}
+
+/// A certificate with several NF types: the claimed one must be among them, and
+/// the token is cached for the claimed one.
+#[tokio::test]
+async fn the_claimed_nf_type_is_one_of_the_certificates_and_keys_the_token() {
+    let net = Net::production(false).await;
+    net.pki.issue("both", Some((AMF, &["AMF", "SMF"])));
+
+    let as_amf = Net::bearer(&net.send("both", request(AMF, "AMF")).await);
+    let as_smf = Net::bearer(&net.send("both", request(AMF, "SMF")).await);
+    assert_ne!(as_amf, as_smf, "a token is for one NF type");
+    assert!(net.token_body(0).contains("nfType=AMF"));
+    assert!(net.token_body(1).contains("nfType=SMF"));
+
+    let before = net.seen.counts();
+    let response = net.send("both", request(AMF, "PCF")).await;
+    net.assert_refused(&response, before, "a type the certificate lacks");
+}
+
+/// A cached token does not outlive the proof: every request shows its consumer.
+#[tokio::test]
+async fn a_cached_token_needs_a_proof_on_every_request() {
+    let net = Net::dev(true).await;
+    let good = net.pki.cca(AMF);
+    let token = Net::bearer(&net.send("", with_cca(request(AMF, "AMF"), &good)).await);
+    // Cached for the consumer it was requested for.
+    let again = net.send("", with_cca(request(AMF, "AMF"), &good)).await;
+    assert_eq!(Net::bearer(&again), token);
+    assert_eq!(net.seen.tokens.lock().unwrap().len(), 1);
+
+    let before = net.seen.counts();
+    let response = net.send("", request(AMF, "AMF")).await;
+    net.assert_refused(&response, before, "no assertion");
+
+    let (header, rest) = good.split_once('.').unwrap();
+    let (payload, _) = rest.split_once('.').unwrap();
+    // A well-formed ES256 signature, but over another assertion.
+    let other = net.pki.cca(SMF);
+    let (_, signature) = other.rsplit_once('.').unwrap();
+    let forged = format!("{header}.{payload}.{signature}");
+    let other_ca = Pki::new();
+    for (why, cca) in [
+        ("expired", net.pki.cca_with(AMF, AMF, now() - 600, 300)),
+        (
+            "not yet issued",
+            net.pki.cca_with(AMF, AMF, now() + 600, 300),
+        ),
+        ("another subject", net.pki.cca(SMF)),
+        (
+            "another NF's certificate",
+            net.pki.cca_with(AMF, SMF, now(), 300),
+        ),
+        ("another CA", other_ca.cca(AMF)),
+        ("forged signature", forged),
+        ("not an assertion", "x".to_string()),
+    ] {
+        let response = net.send("", with_cca(request(AMF, "AMF"), &cca)).await;
+        net.assert_refused(&response, before, why);
+    }
+}
+
+/// A request that does not say who the consumer is gets 400, naming the header
+/// (TS 29.500 §6.10.11.2.2).
+#[tokio::test]
+async fn a_request_without_the_consumers_identity_is_400() {
+    let net = Net::dev(false).await;
+    let cca = net.pki.cca(AMF);
+    for (header, request) in [
+        (
+            discovery_header::REQUESTER_NF_INSTANCE_ID,
+            request("", "AMF"),
+        ),
+        (
+            discovery_header::REQUESTER_NF_TYPE,
+            request(AMF, "NONSENSE"),
+        ),
+    ] {
+        let response = net.send("", with_cca(request, &cca)).await;
+        assert_eq!(response.status, 400);
+        let problem: serde_json::Value = response.json_body().unwrap();
+        assert_eq!(problem["cause"], "MISSING_ACCESS_TOKEN_INFO");
+        assert_eq!(problem["invalidParams"][0]["param"], header);
+        assert_eq!(net.seen.counts(), (0, 0, 0));
+    }
+}
+
+/// Behind another SCP the connection shows only that SCP: the consumer is shown
+/// by an assertion this SCP verified, and by nothing else.
+#[tokio::test]
+async fn a_request_relayed_by_another_scp_needs_a_verified_assertion() {
+    let net = Net::production(true).await;
+    let before = net.seen.counts();
+    let response = net.send("scp", request(AMF, "AMF")).await;
+    net.assert_refused(&response, before, "no assertion");
+    let expired = net.pki.cca_with(AMF, AMF, now() - 600, 300);
+    let response = net
+        .send("scp", with_cca(request(AMF, "AMF"), &expired))
+        .await;
+    net.assert_refused(&response, before, "expired assertion");
+
+    let good = with_cca(request(AMF, "AMF"), &net.pki.cca(AMF));
+    let token = Net::bearer(&net.send("scp", good.clone()).await);
+    assert!(net.token_body(0).contains(&format!("nfInstanceId={AMF}")));
+    assert!(net.token_body(0).contains("cca="));
+    // Verified, so the cache may serve it.
+    assert_eq!(Net::bearer(&net.send("scp", good).await), token);
+    assert_eq!(net.seen.tokens.lock().unwrap().len(), 1);
+
+    let net = Net::production(false).await;
+    let good = with_cca(request(AMF, "AMF"), &net.pki.cca(AMF));
+    let response = net.send("scp", good).await;
+    net.assert_refused(&response, (0, 0, 0), "nothing to verify it with");
+}
+
+/// The NRF gets the certificate this SCP verified on the consumer's connection.
+/// An `x-forwarded-client-cert` in the consumer's request reaches nobody.
+#[tokio::test]
+async fn only_the_verified_certificate_is_passed_on() {
+    let net = Net::production(true).await;
+    net.pki.issue("amf", Some((AMF, &["AMF"])));
+    net.pki.issue("smf", Some((SMF, &["SMF"])));
+    let forged = net.pki.xfcc("smf");
+    let last_xfcc = |net: &Net| net.seen.tokens.lock().unwrap().last().unwrap().1.clone();
+
+    let sent = request(AMF, "AMF").with_header(XFCC, forged.as_str());
+    Net::bearer(&net.send("amf", sent).await);
+    let own = Some(net.pki.xfcc("amf"));
+    assert_eq!(last_xfcc(&net), own, "the NRF");
+    assert_eq!(*net.seen.producer_xfcc.lock().unwrap(), own, "the producer");
+
+    // Behind another SCP the certificate is that SCP's: not the consumer's, so
+    // the NRF gets none and goes by the assertion.
+    let sent = with_cca(request(SMF, "SMF"), &net.pki.cca(SMF));
+    let sent = sent.with_header(XFCC, forged.as_str());
+    Net::bearer(&net.send("scp", sent).await);
+    assert_eq!(last_xfcc(&net), None, "the NRF, request relayed");
+    assert_eq!(
+        *net.seen.producer_xfcc.lock().unwrap(),
+        Some(net.pki.xfcc("scp")),
+        "the producer, request relayed"
+    );
+
+    // No certificate on the connection: none is passed on.
+    let net = Net::dev(true).await;
+    let sent = with_cca(request(SMF, "SMF"), &net.pki.cca(SMF));
+    Net::bearer(&net.send("", sent.with_header(XFCC, forged)).await);
+    assert_eq!(last_xfcc(&net), None, "the NRF, no certificate");
+    assert_eq!(*net.seen.producer_xfcc.lock().unwrap(), None);
+}
+
+/// Dev without trust anchors: the NRF decides on every request, and what it once
+/// granted is not reused.
+#[tokio::test]
+async fn an_assertion_this_scp_cannot_verify_is_left_to_the_nrf_each_time() {
+    let net = Net::dev(false).await;
+    let sent = || with_cca(request(AMF, "AMF"), &net.pki.cca(AMF));
+    let first = Net::bearer(&net.send("", sent()).await);
+    let second = Net::bearer(&net.send("", sent()).await);
+    assert_ne!(first, second, "no token is taken from a cache");
+
+    net.seen.nrf_refuses.store(true, Ordering::SeqCst);
+    let producer_calls = net.seen.counts().2;
+    let response = net.send("", sent()).await;
+    assert_eq!(response.status, 403);
+    assert_eq!(net.seen.counts().1, 3, "the NRF was asked");
+    assert_eq!(net.seen.counts().2, producer_calls, "nothing was forwarded");
+
+    let before = net.seen.counts();
+    let response = net
+        .send("", with_cca(request(AMF, "AMF"), &net.pki.cca(SMF)))
+        .await;
+    net.assert_refused(&response, before, "an assertion of somebody else");
+    let response = net.send("", request(AMF, "AMF")).await;
+    net.assert_refused(&response, before, "no assertion");
+}
+
+/// When the producer refuses the token and no fresh one is to be had, its answer
+/// is relayed. The request is not sent again without the consumer's token.
+#[tokio::test]
+async fn a_failed_token_refresh_does_not_send_the_request_again() {
+    let net = Net::dev(true).await;
+    let sent = || with_cca(request(AMF, "AMF"), &net.pki.cca(AMF));
+    Net::bearer(&net.send("", sent()).await);
+
+    net.seen.producer_refuses.store(true, Ordering::SeqCst);
+    net.seen.nrf_refuses.store(true, Ordering::SeqCst);
+    let response = net.send("", sent()).await;
+    assert_eq!(response.status, 401);
+    let producer = net.seen.producer.lock().unwrap().clone();
+    assert_eq!(producer.len(), 2, "one request each: {producer:?}");
+    let tokens = net.seen.tokens.lock().unwrap().clone();
+    assert_eq!(tokens.len(), 2, "one token and one failed refresh");
+    assert!(
+        tokens.iter().all(|(body, _)| body.contains(AMF)),
+        "no token was requested for the SCP: {tokens:?}"
+    );
+}
+
+/// No log line of the SCP holds a token or any part of an assertion.
+#[tokio::test]
+async fn tokens_and_assertions_are_not_logged() {
+    nextgcore_core::test_log::init();
+    let net = Net::dev(true).await;
+    // An ID of this test only, so its own lines are found in the shared capture.
+    let id = "0d000000-0000-4000-8000-00000000106d";
+    let good = net.pki.cca(id);
+    let expired = net.pki.cca_with(id, id, now() - 600, 300);
+    // Watches: the shared capture drops old lines when parallel tests log a lot.
+    let mut secrets = vec!["secret-token-".to_string()];
+    for cca in [&good, &expired] {
+        secrets.extend(cca.split('.').skip(1).map(|part| part[..24].to_string()));
+    }
+    let watches: Vec<_> = secrets
+        .iter()
+        .map(|s| nextgcore_core::test_log::watch(s.as_str()))
+        .collect();
+    let refusals = nextgcore_core::test_log::watch("request refused before discovery");
+
+    Net::bearer(&net.send("", with_cca(request(id, "AMF"), &good)).await);
+    net.send("", with_cca(request(id, "AMF"), &expired)).await;
+    net.seen.producer_refuses.store(true, Ordering::SeqCst);
+    net.seen.nrf_refuses.store(true, Ordering::SeqCst);
+    net.send("", with_cca(request(id, "AMF"), &good)).await;
+
+    assert!(!refusals.records().is_empty(), "the capture works");
+    for (secret, watch) in secrets.iter().zip(&watches) {
+        // Not hyper and h2, whose trace lines the test's own peers write too.
+        let own: Vec<String> = watch
+            .records()
+            .into_iter()
+            .filter(|line| line.contains("nextgcore_"))
+            .collect();
+        assert!(own.is_empty(), "{secret}: {own:?}");
+    }
+}
+
+/// The certificate rules that differ between the profiles.
+#[test]
+fn a_certificate_without_nf_types_is_accepted_only_under_dev() {
+    let mut request = request(AMF, "AMF");
+    request.peer_cert_present = true;
+    request.peer_cert_nf_instance_id = Some(AMF.to_string());
+    let policy = |production| Policy {
+        production,
+        cca_trust_anchors: None,
+    };
+    assert!(matches!(
+        identify(&request, policy(true), now()),
+        Err(Refusal::NotShown(_))
+    ));
+    let consumer = identify(&request, policy(false), now()).ok().unwrap();
+    assert_eq!(consumer.proof, Proof::Certificate);
+
+    // Production without any certificate: an assertion alone is not enough.
+    let pki = Pki::new();
+    let anchors = pki.anchors();
+    let only_cca = with_cca(self::request(AMF, "AMF"), &pki.cca(AMF));
+    let policy = Policy {
+        production: true,
+        cca_trust_anchors: anchors.as_deref(),
+    };
+    assert!(matches!(
+        identify(&only_cca, policy, now()),
+        Err(Refusal::NotShown(_))
+    ));
+}
+
+#[test]
+fn the_startup_warning_says_what_happens_without_trust_anchors() {
+    assert_eq!(missing_trust_anchors_warning(true, true), None);
+    assert_eq!(missing_trust_anchors_warning(false, true), None);
+    let production = missing_trust_anchors_warning(true, false).unwrap();
+    assert!(production.contains("will be refused"), "{production}");
+    let dev = missing_trust_anchors_warning(false, false).unwrap();
+    assert!(dev.contains("the NRF alone decides"), "{dev}");
+}
