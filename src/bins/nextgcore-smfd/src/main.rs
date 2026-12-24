@@ -3344,6 +3344,8 @@ struct PfcpSessionResult {
     upf_seid: u64,
     upf_teid: u32,
     upf_addr: [u8; 4],
+    /// #3169: `established` once the session is stored; dropped, the session is deleted.
+    record: n4_release::Establishment,
 }
 
 /// QoS applied to the N4 session, derived from the PCF SM policy decision
@@ -3781,13 +3783,9 @@ async fn pfcp_session_establish_with(
     // Send through the transaction engine: T1 retransmission up to N1
     // attempts, exhaustion = error (TS 29.244 7.2.1). SEID=0 for a new
     // session (TS 29.244 7.2.2.4.2).
-    let (resp_type, resp_body) = client
-        .session_request(
-            pfcp_path::pfcp_message_type::SESSION_ESTABLISHMENT_REQUEST,
-            smf_n4_seid,
-            Some(0),
-            &payload,
-        )
+    let record = n4_release::Establishment::begin(&client, smf_n4_seid, ue_ip.into(), &payload);
+    let (resp_type, resp_body) = record
+        .send(&payload)
         .await
         .map_err(|e| pfcp_request_error("Session Establishment", e))?;
 
@@ -3912,11 +3910,7 @@ async fn pfcp_session_establish_with(
     if upf_teid == 0 {
         // Conditional IE failure: with FTUP the UPF must return the
         // allocated F-TEID in a Created PDR (TS 29.244 7.5.3.2)
-        // The UPF has the session, and no caller learns its SEID.
-        pfcp_path::record_session_upf(smf_n4_seid, &client);
-        if let Err(e) = pfcp_session_delete(smf_n4_seid, upf_seid, Some(ue_ip.into())).await {
-            log::warn!("The unusable session SEID={upf_seid:#x} was not deleted: {e}");
-        }
+        // The UPF has the session: dropping `record` deletes it.
         anyhow::bail!("PFCP Session Establishment Response missing Created PDR F-TEID");
     }
 
@@ -3964,6 +3958,7 @@ async fn pfcp_session_establish_with(
         upf_seid,
         upf_teid,
         upf_addr: upf_ip,
+        record,
     })
 }
 
@@ -6705,10 +6700,9 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                         (result.upf_teid, result.upf_addr),
                     );
                 }
-                // Issue #191: after the write guard drops -- `persist` takes a
-                // read lock on this same map and RwLock is not reentrant.
-                ctx.persist();
             }
+            // Persists the session (#191), and that it needs no deletion (#3169).
+            result.record.established();
             // FSM: WaitPfcpEstablishment → Operational
             fsm.dispatch(&event::SmfEvent::n4_message(0, 0, Vec::new()));
             (result.upf_teid, result.upf_addr)
@@ -15224,6 +15218,7 @@ async fn handle_amf_status_change(sm_context_ref: &str) -> SbiResponse {
 
 #[cfg(test)]
 mod tests {
+    mod establishment_outcome;
     mod event_targets;
     mod session_release;
     mod subscription;

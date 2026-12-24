@@ -26,7 +26,7 @@ use nextgcore_pfcp::message::{
 };
 use nextgcore_pfcp::types::{CpFunctionFeatures, NodeId, UpFunctionFeatures};
 use tokio::net::UdpSocket;
-use tokio::sync::{oneshot, Mutex, RwLock};
+use tokio::sync::{oneshot, RwLock};
 
 use crate::context::smf_self;
 use crate::timer::SmfTimerConfigs;
@@ -474,6 +474,122 @@ pub struct AssociationState {
 // PFCP client (transaction engine)
 // ============================================================================
 
+/// The type and the body of a response.
+pub type PfcpAnswer = (u8, Vec<u8>);
+
+/// How many establishments whose sender gave up a client keeps waiting for (#3169). One
+/// more is not waited for: its record is settled by a new association all the same.
+const MAX_LATE: usize = 1024;
+
+/// A Sequence Number no other outstanding request of this SMF has, which "shall be unique
+/// for each outstanding Request message sourced from the same IP/UDP endpoint" (TS 29.244
+/// §6.4). Free again when dropped.
+struct SequenceNumber(u32);
+
+static SEQUENCE_NUMBERS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+impl SequenceNumber {
+    fn next() -> Self {
+        let mut used = SEQUENCE_NUMBERS.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let seq = crate::PFCP_SEQ.fetch_add(1, Ordering::Relaxed) & 0x00FF_FFFF;
+            if used.insert(seq) {
+                return Self(seq);
+            }
+        }
+    }
+}
+
+impl Drop for SequenceNumber {
+    fn drop(&mut self) {
+        SEQUENCE_NUMBERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// A request without a response so far.
+struct Waiting {
+    /// Where it went. Only a response from there answers it (TS 29.244 §4.3.3, §6.4).
+    to: SocketAddr,
+    /// `None` once its sender stopped waiting.
+    answer: Option<oneshot::Sender<PfcpAnswer>>,
+    /// #3169: the SMF-side SEID of a Session Establishment. A UPF that accepted one has a
+    /// session, so its response counts however late it comes.
+    establishment: Option<u64>,
+    _seq: SequenceNumber,
+}
+
+/// The sender's side of a [`Waiting`] request.
+struct Transaction<'a> {
+    client: &'a PfcpClient,
+    seq: u32,
+    establishment: Option<u64>,
+    sent: bool,
+    answer: oneshot::Receiver<PfcpAnswer>,
+}
+
+impl<'a> Transaction<'a> {
+    fn begin(client: &'a PfcpClient, to: SocketAddr, establishment: Option<u64>) -> Self {
+        let (tx, answer) = oneshot::channel();
+        let number = SequenceNumber::next();
+        let seq = number.0;
+        client.waiting().insert(
+            seq,
+            Waiting {
+                to,
+                answer: Some(tx),
+                establishment,
+                _seq: number,
+            },
+        );
+        Self {
+            client,
+            seq,
+            establishment,
+            sent: false,
+            answer,
+        }
+    }
+}
+
+impl Drop for Transaction<'_> {
+    /// The sender has its answer, gave up, or was cancelled. An establishment stays
+    /// outstanding without one.
+    fn drop(&mut self) {
+        let unread = {
+            let mut waiting = self.client.waiting();
+            let late = waiting.values().filter(|w| w.answer.is_none()).count();
+            match waiting.get_mut(&self.seq) {
+                Some(w) if self.establishment.is_some() && self.sent && late < MAX_LATE => {
+                    w.answer = None;
+                    None
+                }
+                Some(_) => {
+                    waiting.remove(&self.seq);
+                    None
+                }
+                // Answered: read, unless the sender left at that very moment.
+                None => self.answer.try_recv().ok(),
+            }
+        };
+        if let (Some(answer), Some(smf_seid)) = (unread, self.establishment) {
+            crate::n4_release::late_answer(self.client, smf_seid, &answer);
+        }
+    }
+}
+
+/// Stop waiting for late responses to the establishments of `smf_seid` (#3169).
+pub fn forget_late_answers(smf_seid: u64) {
+    for client in global_pool() {
+        client
+            .waiting()
+            .retain(|_, w| w.answer.is_some() || w.establishment != Some(smf_seid));
+    }
+}
+
 /// The SMF's PFCP endpoint: one shared socket for requests and responses,
 /// transactions matched on sequence number.
 pub struct PfcpClient {
@@ -503,7 +619,11 @@ pub struct PfcpClient {
     /// The latest `node_addrs` lookup started (#1091 review E): only its result is
     /// installed, so an older lookup that finishes last cannot overwrite it.
     node_addrs_generation: Arc<std::sync::atomic::AtomicU64>,
-    pending: Mutex<HashMap<u32, oneshot::Sender<(u8, Vec<u8>)>>>,
+    /// The requests waiting for their response, by Sequence Number.
+    waiting: std::sync::Mutex<HashMap<u32, Waiting>>,
+    /// Holds a request back just before it is sent.
+    #[cfg(test)]
+    send_gate: tokio::sync::Mutex<()>,
     assoc: RwLock<AssociationState>,
     /// Synchronously-readable projection of `assoc.associated` (#380).
     ///
@@ -1252,7 +1372,9 @@ impl PfcpClient {
             recovery_time_stamp,
             node_addrs: Arc::new(std::sync::RwLock::new(Vec::new())),
             node_addrs_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            pending: Mutex::new(HashMap::new()),
+            waiting: Default::default(),
+            #[cfg(test)]
+            send_gate: Default::default(),
             assoc: RwLock::new(AssociationState::default()),
             associated_gauge: std::sync::atomic::AtomicBool::new(false),
             timers: SmfTimerConfigs::default(),
@@ -1534,6 +1656,10 @@ impl PfcpClient {
         client
     }
 
+    fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Waiting>> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// T1/N1 parameters for a given request type.
     fn retransmit_params(&self, msg_type: u8) -> (Duration, u32) {
         let cfg = match msg_type {
@@ -1557,7 +1683,7 @@ impl PfcpClient {
         seid: Option<u64>,
         body: &[u8],
     ) -> Result<(u8, Vec<u8>), PfcpRequestError> {
-        self.request_on(msg_type, seid, body, None).await.0
+        self.request_on(msg_type, seid, body, None, None).await.0
     }
 
     /// The generation of the association with this UPF: incremented by every
@@ -1587,8 +1713,16 @@ impl PfcpClient {
         body: &[u8],
     ) -> Result<(u8, Vec<u8>), PfcpRequestError> {
         let mut sent_on = self.assoc.read().await.generation;
-        self.request_sent_on(msg_type, None, body, &mut sent_on, Exhaustion::Report, None)
-            .await
+        self.request_sent_on(
+            msg_type,
+            None,
+            body,
+            &mut sent_on,
+            Exhaustion::Report,
+            None,
+            None,
+        )
+        .await
     }
 
     /// [`Self::request`], and the association generation the request was last sent on
@@ -1599,12 +1733,15 @@ impl PfcpClient {
     /// the association is generation `only_on`: a transmission that would leave
     /// under another is not sent, and the request fails
     /// [`PfcpRequestError::Local`].
+    ///
+    /// `establishment`: see [`Waiting::establishment`].
     async fn request_on(
         &self,
         msg_type: u8,
         seid: Option<u64>,
         body: &[u8],
         only_on: Option<u64>,
+        establishment: Option<u64>,
     ) -> (Result<(u8, Vec<u8>), PfcpRequestError>, u64) {
         let mut sent_on = self.assoc.read().await.generation;
         let result = self
@@ -1615,11 +1752,13 @@ impl PfcpClient {
                 &mut sent_on,
                 Exhaustion::MarkDown,
                 only_on,
+                establishment,
             )
             .await;
         (result, sent_on)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn request_sent_on(
         &self,
         msg_type: u8,
@@ -1628,9 +1767,8 @@ impl PfcpClient {
         sent_on: &mut u64,
         exhaustion: Exhaustion,
         only_on: Option<u64>,
+        establishment: Option<u64>,
     ) -> Result<(u8, Vec<u8>), PfcpRequestError> {
-        let seq = crate::PFCP_SEQ.fetch_add(1, Ordering::Relaxed) & 0x00FF_FFFF;
-        let pkt = encode_wire_message(msg_type, seid, seq, body);
         let (t1, n1) = self.retransmit_params(msg_type);
 
         // attempts = first transmission + up to N1 retransmissions
@@ -1645,18 +1783,21 @@ impl PfcpClient {
             )));
         }
 
+        // One registration for every transmission, so that a response between two of them
+        // is not lost.
+        let mut transaction = Transaction::begin(self, peer, establishment);
+        let seq = transaction.seq;
+        let pkt = encode_wire_message(msg_type, seid, seq, body);
+
         let result = loop {
             attempt += 1;
 
-            // (Re-)register the response slot for this sequence number
-            let (tx, rx) = oneshot::channel();
-            self.pending.lock().await.insert(seq, tx);
-
+            #[cfg(test)]
+            drop(self.send_gate.lock().await);
             let assoc = self.assoc.read().await;
             let now = assoc.generation;
             if let Some(g) = only_on.filter(|g| *g != now) {
                 drop(assoc);
-                self.pending.lock().await.remove(&seq);
                 break Err(PfcpRequestError::Local(format!(
                     "the association changed (generation {g}, now {now}): type={msg_type} \
                      seq={seq} not sent"
@@ -1670,9 +1811,9 @@ impl PfcpClient {
             let sent = self.socket.send_to(&pkt, peer).await;
             drop(held);
             if let Err(e) = sent {
-                self.pending.lock().await.remove(&seq);
                 break Err(PfcpRequestError::Local(format!("send failed: {e}")));
             }
+            transaction.sent = true;
             if attempt > 1 {
                 log::warn!(
                     "PFCP T1 expired: retransmitting type={msg_type} seq={seq} \
@@ -1680,12 +1821,11 @@ impl PfcpClient {
                 );
             }
 
-            match tokio::time::timeout(t1, rx).await {
+            match tokio::time::timeout(t1, &mut transaction.answer).await {
                 Ok(Ok((resp_type, resp_body))) => break Ok((resp_type, resp_body)),
                 Ok(Err(_)) => break Err(PfcpRequestError::Local("response channel closed".into())),
                 Err(_) => {
                     // T1 expired
-                    self.pending.lock().await.remove(&seq);
                     if attempt >= max_attempts {
                         log::error!(
                             "PFCP request type={msg_type} seq={seq} exhausted \
@@ -1698,6 +1838,7 @@ impl PfcpClient {
                 }
             }
         };
+        drop(transaction);
 
         // Exhaustion abnormal action: a node-level silence means the peer is
         // gone — drop the association so new sessions are refused until the
@@ -1877,7 +2018,12 @@ impl PfcpClient {
         only_on: Option<u64>,
     ) -> Result<(u8, Vec<u8>), PfcpRequestError> {
         // #966 follow-up 2: the generation as the request left, not as this was called.
-        let (result, generation) = self.request_on(msg_type, upf_seid, body, only_on).await;
+        let establishment = (msg_type == pfcp_message_type::SESSION_ESTABLISHMENT_REQUEST
+            && !crate::iupf::is_leg_seid(smf_seid))
+        .then_some(smf_seid);
+        let (result, generation) = self
+            .request_on(msg_type, upf_seid, body, only_on, establishment)
+            .await;
         if let Ok((_, response)) = &result {
             crate::up_path::note_session_request(smf_seid, msg_type, body, response);
             // #2208: the PSA's Transport Delay Reporting follows its access peer.
@@ -1954,15 +2100,36 @@ impl PfcpClient {
 
         // Responses: complete the matching pending transaction
         if is_response_type(header.msg_type) {
-            if let Some(tx) = self.pending.lock().await.remove(&header.sequence_number) {
-                let _ = tx.send((header.msg_type, body.to_vec()));
-                return true;
+            let answered = {
+                let mut waiting = self.waiting();
+                let to = waiting.get(&header.sequence_number).map(|w| w.to);
+                let same = |to: SocketAddr| {
+                    to.port() == from.port() && to.ip().to_canonical() == from.ip().to_canonical()
+                };
+                to.is_some_and(same)
+                    .then(|| waiting.remove(&header.sequence_number))
+                    .flatten()
+                    .map(|w| {
+                        let answer = (header.msg_type, body.to_vec());
+                        // Handed over under the lock: `Transaction::drop` relies on it.
+                        let unread = match w.answer {
+                            Some(sender) => sender.send(answer).err(),
+                            None => Some(answer),
+                        };
+                        unread.zip(w.establishment)
+                    })
+            };
+            match answered {
+                Some(Some((answer, smf_seid))) => {
+                    crate::n4_release::late_answer(self, smf_seid, &answer)
+                }
+                Some(None) => {}
+                None => log::debug!(
+                    "PFCP response type={} seq={} from {from} answers no outstanding request",
+                    header.msg_type,
+                    header.sequence_number
+                ),
             }
-            log::debug!(
-                "PFCP response type={} seq={} with no pending transaction",
-                header.msg_type,
-                header.sequence_number
-            );
             return true;
         }
 
@@ -4942,10 +5109,10 @@ mod tests {
         });
         // Held so the request is called but cannot leave until the association is
         // replaced.
-        let pending = client.pending.lock().await;
+        let held = client.send_gate.lock().await;
         let reassociate = async {
             client.assoc.write().await.generation += 1;
-            drop(pending);
+            drop(held);
         };
         let (result, ()) = tokio::join!(
             client.session_request(
@@ -6413,5 +6580,16 @@ mod tests {
             "an unchanged stamp is not a restart, so releasing the session would be a fabricated \
              outage"
         );
+    }
+
+    /// #3169: a Sequence Number that comes round again is not given to a second request
+    /// while the first is outstanding (TS 29.244 §6.4).
+    #[test]
+    fn an_outstanding_sequence_number_is_not_used_again_3169() {
+        let first = SequenceNumber::next();
+        crate::PFCP_SEQ.store(first.0 + (1 << 24), Ordering::Relaxed);
+        let second = SequenceNumber::next();
+        assert_ne!(second.0, first.0);
+        assert!(second.0 < 1 << 24);
     }
 }

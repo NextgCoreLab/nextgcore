@@ -1,29 +1,37 @@
-//! #2658: N4 Session Deletions until the UPF confirms them.
+//! The N4 sessions a UPF may have and no SM context has: released ones until the UPF
+//! confirms the deletion (#2658), and ones whose establishment got no usable answer
+//! (#3169).
 //!
-//! A released session's PFCP Session Deletion was sent once. When it failed, the SMF
-//! dropped the session all the same and gave its UE address to the next session, while
-//! the UPF still had the old one: the UPF kept forwarding for it, and refused the new
-//! session on that address.
+//! A deletion is recorded here before it is sent, an establishment before it is sent and
+//! until its session is stored. A record ends when its UPF has no session of it:
 //!
-//! Now a deletion is recorded here before it is sent, and stays until its UPF says the
-//! session is gone:
-//!
-//! - **Ended by** the UPF accepting the deletion, answering that it has no such session
-//!   (cause 65), or losing its sessions: a restart, a release of the association, or a new
-//!   association in which it did not keep them (TS 29.244 §6.2.6.2).
+//! - **Deleted**: the UPF accepted the deletion or answered that it has no such session
+//!   (cause 65), or refused the establishment.
+//! - **Lost**: a restart, a release of the association, or a new association in which the
+//!   UPF did not keep its sessions (TS 29.244 §6.2.6.2).
 //! - **Retried** when the UPF is associated again with its sessions kept, and every
 //!   [`RETRY_PERIOD`] while it is associated. Each pass sends under one association only:
 //!   a UPF that restarted gives the same SEIDs to new sessions.
-//! - **The address** is held in the pool ([`Ipv4Pool::hold`]) for as long, so no other
-//!   session gets it. It is freed without the UPF's word in two cases: the UPF is no
-//!   longer configured, or it has had no association for the time `HOLD_ENV` sets.
-//! - **Durable** with the SMF state (`pendingN4Deletions`), like the sessions.
 //!
-//! The record needs no size limit of its own: it holds at most the sessions a UPF had.
+//! **An establishment without an answer** may have made a session whose UP F-SEID only the
+//! answer carries. The request stays outstanding, so a late answer still names it. When
+//! none comes, the retry asks again ([`ask_again`]): it sends the same establishment, with
+//! the same CP F-SEID, twice. A UPF that replaces a session by its CP F-SEID then no longer
+//! has the first of the two, and so nothing older either. With one that keeps both, nobody
+//! can say whether a third is left: both are deleted, and the record stays.
+//!
+//! **The address** is held in the pool ([`Ipv4Pool::hold`]) for as long, so no other
+//! session gets it. It is freed without the UPF's word in two cases: the UPF is no longer
+//! configured, or it has had no association for the time `HOLD_ENV` sets.
+//!
+//! The records are durable with the SMF state (`pendingN4Deletions`), like the sessions.
+//! They need no size limit of their own: each has an address of the pool, or is one of the
+//! sessions a UPF had.
 //!
 //! [`Ipv4Pool::hold`]: crate::session_extensions::Ipv4Pool::hold
 
-use crate::pfcp_path::{self, pfcp_cause, pfcp_message_type, PfcpClient};
+use crate::pfcp_path::{self, pfcp_cause, pfcp_message_type, PfcpAnswer, PfcpClient};
+use crate::pfcp_path::{find_ie, PfcpRequestError};
 use crate::{n4_build, restoration, smf_self};
 use anyhow::Result;
 use std::collections::BTreeMap;
@@ -38,12 +46,19 @@ pub const RETRY_PERIOD: Duration = Duration::from_secs(30);
 /// unconfirmed deletion is freed all the same. Unset or 0: never.
 pub const HOLD_ENV: &str = "SMF_N4_DELETION_ADDRESS_HOLD_SECS";
 
-/// A session whose deletion its UPF has not confirmed.
+/// What a UPF may have under one SMF-side SEID.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pending {
     pub smf_seid: u64,
-    pub upf_seid: u64,
+    /// The sessions to delete, by UP F-SEID. `upfSeid`, one, in a state file of before
+    /// #3169.
+    #[serde(default, alias = "upfSeid", deserialize_with = "one_or_more")]
+    pub upf_seids: Vec<u64>,
+    /// #3169: the body (hex) of an establishment, while it is not known whether the UPF
+    /// set up a session for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub establishment: Option<String>,
     /// The UPF's durable identity ([`PfcpClient::recovery_time_stamp_key`]).
     pub upf: String,
     /// The UE address held for it.
@@ -51,10 +66,29 @@ pub struct Pending {
     pub address: Option<Ipv4Addr>,
 }
 
+fn one_or_more<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<u64>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Seids {
+        One(u64),
+        More(Vec<u64>),
+    }
+    Ok(match serde::Deserialize::deserialize(from)? {
+        Seids::One(seid) => vec![seid],
+        Seids::More(seids) => seids,
+    })
+}
+
 struct Entry {
     pending: Pending,
     /// Being sent now, so no other sender takes it.
     in_flight: bool,
+    /// Its establishment is still running: nothing is left behind so far.
+    establishing: bool,
+    /// How many establishments are without an answer.
+    unanswered: usize,
+    /// The UPF keeps sessions with one CP F-SEID side by side: asking again tells nothing.
+    keeps_both: bool,
     /// Since when its UPF has had no association, as far as [`free_overdue`] saw.
     unreachable_since: Instant,
 }
@@ -79,14 +113,204 @@ fn end_hold(address: Option<Ipv4Addr>) {
     }
 }
 
-/// The UPF has no such session any more: forget the deletion, free its address.
-fn confirmed(smf_seid: u64) {
-    let Some(entry) = lock().remove(&smf_seid) else {
-        return;
+impl Entry {
+    fn new(pending: Pending) -> Self {
+        Entry {
+            unanswered: usize::from(pending.establishment.is_some()),
+            pending,
+            in_flight: false,
+            establishing: false,
+            keeps_both: false,
+            unreachable_since: Instant::now(),
+        }
+    }
+
+    /// One establishment was answered.
+    fn note(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Session(upf_seid) => self.add(upf_seid),
+            Outcome::Refused => {}
+            Outcome::Unclear => return,
+        }
+        self.unanswered = self.unanswered.saturating_sub(1);
+        if self.unanswered == 0 {
+            self.pending.establishment = None;
+        }
+    }
+
+    fn add(&mut self, upf_seid: u64) {
+        if !self.pending.upf_seids.contains(&upf_seid) {
+            self.pending.upf_seids.push(upf_seid);
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        self.pending.upf_seids.is_empty() && self.pending.establishment.is_none()
+    }
+
+    /// Whether a retry has something to send.
+    fn is_due(&self) -> bool {
+        !self.in_flight
+            && (!self.pending.upf_seids.is_empty()
+                || self.pending.establishment.is_some() && !self.keeps_both)
+    }
+}
+
+/// Change the record of `smf_seid`, if there is one. It ends, and frees its address, once
+/// the UPF has no session of it.
+fn update(smf_seid: u64, change: impl FnOnce(&mut Entry)) {
+    let ended = {
+        let mut set = lock();
+        let Some(entry) = set.get_mut(&smf_seid) else {
+            return;
+        };
+        change(entry);
+        if entry.is_over() {
+            set.remove(&smf_seid)
+        } else {
+            None
+        }
     };
-    pfcp_path::forget_session_peer(smf_seid);
-    end_hold(entry.pending.address);
-    persist();
+    if let Some(entry) = ended {
+        forget(&entry.pending);
+        persist();
+    }
+}
+
+/// What an ended record leaves to clear.
+fn forget(p: &Pending) {
+    pfcp_path::forget_session_peer(p.smf_seid);
+    pfcp_path::forget_late_answers(p.smf_seid);
+    end_hold(p.address);
+}
+
+/// What a UPF's answer to a Session Establishment says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// It has this session, by UP F-SEID.
+    Session(u64),
+    /// It has none.
+    Refused,
+    /// Neither.
+    Unclear,
+}
+
+impl Outcome {
+    fn of((kind, body): &PfcpAnswer) -> Self {
+        if *kind != pfcp_message_type::SESSION_ESTABLISHMENT_RESPONSE {
+            return Outcome::Unclear;
+        }
+        let upf_seid = find_ie(body, n4_build::pfcp_ie::F_SEID)
+            .and_then(|v| Some(u64::from_be_bytes(v.get(1..9)?.try_into().ok()?)))
+            .filter(|seid| *seid != 0);
+        match (pfcp_path::parse_cause(body), upf_seid) {
+            // TS 29.244 Table 8.2.1-1: 1 to 63 accept, 64 to 255 reject.
+            (Some(1..=63), Some(seid)) => Outcome::Session(seid),
+            (Some(64..), _) => Outcome::Refused,
+            _ => Outcome::Unclear,
+        }
+    }
+}
+
+/// One Session Establishment, recorded from [`Self::begin`] until the caller has stored
+/// the session ([`Self::established`]). Dropped before that, as when the UPF does not
+/// answer or the caller goes away, it leaves the record: a session the UPF has, or may
+/// have, is deleted.
+#[must_use = "a session that is not `established` is deleted"]
+pub struct Establishment {
+    smf_seid: u64,
+    client: Arc<PfcpClient>,
+}
+
+impl Establishment {
+    pub fn begin(client: &Arc<PfcpClient>, smf_seid: u64, address: Ipv4Addr, body: &[u8]) -> Self {
+        let address = hold(Some(address));
+        let hex = body.iter().map(|b| format!("{b:02x}")).collect();
+        let mut entry = Entry::new(Pending {
+            smf_seid,
+            upf_seids: Vec::new(),
+            establishment: Some(hex),
+            upf: client.recovery_time_stamp_key(),
+            address,
+        });
+        entry.in_flight = true;
+        entry.establishing = true;
+        // An SMF-side SEID is not used twice, and an earlier attempt with it was refused.
+        let earlier = lock().insert(smf_seid, entry);
+        end_hold(earlier.and_then(|e| e.pending.address));
+        persist();
+        Self {
+            smf_seid,
+            client: client.clone(),
+        }
+    }
+
+    pub async fn send(&self, body: &[u8]) -> Result<PfcpAnswer, PfcpRequestError> {
+        let answer = self
+            .client
+            .session_request(
+                pfcp_message_type::SESSION_ESTABLISHMENT_REQUEST,
+                self.smf_seid,
+                Some(0),
+                body,
+            )
+            .await?;
+        update(self.smf_seid, |e| e.note(Outcome::of(&answer)));
+        Ok(answer)
+    }
+
+    /// The session is stored: it is the SM context's now. Persists both.
+    pub fn established(self) {
+        let entry = lock().remove(&self.smf_seid);
+        end_hold(entry.and_then(|e| e.pending.address));
+        persist();
+    }
+}
+
+impl Drop for Establishment {
+    fn drop(&mut self) {
+        let left = lock().get_mut(&self.smf_seid).map(|e| {
+            e.in_flight = false;
+            e.establishing = false;
+            e.pending.clone()
+        });
+        let Some(left) = left else {
+            return;
+        };
+        log::warn!(
+            "UPF {} {} a session for SEID {:#x} that no SM context has: it is deleted, and its \
+             address is not given out until then",
+            left.upf,
+            if left.upf_seids.is_empty() {
+                "may have"
+            } else {
+                "has"
+            },
+            self.smf_seid
+        );
+        persist();
+        if !left.upf_seids.is_empty() {
+            spawn_retry(&self.client);
+        }
+    }
+}
+
+/// The UPF answered an establishment nobody waits for any more (#3169).
+pub fn late_answer(client: &PfcpClient, smf_seid: u64, answer: &PfcpAnswer) {
+    let outcome = Outcome::of(answer);
+    log::info!(
+        "UPF {}: late answer to the Session Establishment of SEID {smf_seid:#x}: {outcome:?}",
+        client.recovery_time_stamp_key()
+    );
+    update(smf_seid, |e| e.note(outcome));
+    if lock().get(&smf_seid).is_some_and(Entry::is_due) {
+        spawn_retry(client);
+    }
+}
+
+/// Hold `address` for a record, before it is recorded: a recorded one is always held.
+fn hold(address: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+    address.filter(|a| smf_self().read().is_ok_and(|ctx| ctx.ipv4_pool.hold(*a)))
 }
 
 /// One Session Deletion, recorded from [`Self::begin`] on.
@@ -119,11 +343,11 @@ impl Deletion {
         else {
             return deletion;
         };
-        // Held before it is recorded, so a recorded address is always a held one.
-        let address = address.filter(|a| smf_self().read().is_ok_and(|ctx| ctx.ipv4_pool.hold(*a)));
+        let address = hold(address);
         let mut set = lock();
         if let Some(entry) = set.get_mut(&smf_seid) {
             deletion.owner = !std::mem::replace(&mut entry.in_flight, true);
+            entry.add(upf_seid);
             let extra = if entry.pending.address.is_none() {
                 entry.pending.address = address;
                 None
@@ -134,19 +358,15 @@ impl Deletion {
             end_hold(extra);
             return deletion;
         }
-        set.insert(
+        let mut entry = Entry::new(Pending {
             smf_seid,
-            Entry {
-                pending: Pending {
-                    smf_seid,
-                    upf_seid,
-                    upf,
-                    address,
-                },
-                in_flight: true,
-                unreachable_since: Instant::now(),
-            },
-        );
+            upf_seids: vec![upf_seid],
+            establishment: None,
+            upf,
+            address,
+        });
+        entry.in_flight = true;
+        set.insert(smf_seid, entry);
         deletion
     }
 
@@ -159,7 +379,8 @@ impl Deletion {
         if !self.owner {
             anyhow::bail!("a PFCP Session Deletion for this session is already being sent");
         }
-        if !lock().contains_key(&self.smf_seid) {
+        let recorded = |e: &Entry| e.pending.upf_seids.contains(&self.upf_seid);
+        if !lock().get(&self.smf_seid).is_some_and(recorded) {
             // The UPF lost its sessions since `begin`: this SEID may be another's now.
             return Ok(());
         }
@@ -178,7 +399,7 @@ impl Deletion {
             )
             .await
             .map_err(|e| anyhow::anyhow!("PFCP Session Deletion failed: {e}"))?;
-        match judge(self.smf_seid, &answer) {
+        match judge(self.smf_seid, self.upf_seid, &answer) {
             Answer::Deleted => {
                 log::info!("PFCP Session Deletion successful");
                 Ok(())
@@ -230,20 +451,21 @@ enum Answer {
 }
 
 /// What the UPF's answer says, ending the deletion when the session is gone.
-fn judge(smf_seid: u64, (kind, body): &(u8, Vec<u8>)) -> Answer {
+fn judge(smf_seid: u64, upf_seid: u64, (kind, body): &PfcpAnswer) -> Answer {
+    let confirmed = || update(smf_seid, |e| e.pending.upf_seids.retain(|s| *s != upf_seid));
     if *kind != pfcp_message_type::SESSION_DELETION_RESPONSE {
         let why = format!("unexpected PFCP response type {kind} to Session Deletion");
         return Answer::Refused(why, false);
     }
     match pfcp_path::parse_cause(body) {
         Some(pfcp_cause::REQUEST_ACCEPTED) => {
-            confirmed(smf_seid);
+            confirmed();
             Answer::Deleted
         }
         Some(cause) => {
             let gone = restoration::cause_means_session_gone(cause);
             if gone {
-                confirmed(smf_seid);
+                confirmed();
             }
             let why = format!(
                 "PFCP Session Deletion rejected: cause {cause} ({})",
@@ -258,24 +480,24 @@ fn judge(smf_seid: u64, (kind, body): &(u8, Vec<u8>)) -> Answer {
     }
 }
 
-/// `client`'s UPF has none of its earlier sessions any more: their deletions are done.
+/// `client`'s UPF has none of its earlier sessions any more: they need no deletion.
 pub fn sessions_lost(client: &PfcpClient, why: &str) {
-    let n = end_all(|p| p.upf == client.recovery_time_stamp_key());
+    let key = client.recovery_time_stamp_key();
+    // An establishment still being sent may make its session after this.
+    let being_sent = |e: &Entry| e.establishing && e.pending.establishment.is_some();
+    let n = end_all(|e| e.pending.upf == key && !being_sent(e));
     if n > 0 {
-        log::info!(
-            "UPF {}: {why}; {n} unconfirmed session deletion(s) are done",
-            client.recovery_time_stamp_key()
-        );
+        log::info!("UPF {key}: {why}; {n} session(s) no SM context has are gone with it");
     }
 }
 
-/// End every deletion `which` names, those being sent included. Returns how many.
-fn end_all(which: impl Fn(&Pending) -> bool) -> usize {
+/// End every record `which` names, those being sent included. Returns how many.
+fn end_all(which: impl Fn(&Entry) -> bool) -> usize {
     let ended: Vec<Pending> = {
         let mut set = lock();
         let seids: Vec<u64> = set
             .values()
-            .filter(|e| which(&e.pending))
+            .filter(|e| which(e))
             .map(|e| e.pending.smf_seid)
             .collect();
         seids
@@ -284,18 +506,15 @@ fn end_all(which: impl Fn(&Pending) -> bool) -> usize {
             .map(|e| e.pending)
             .collect()
     };
-    for p in &ended {
-        pfcp_path::forget_session_peer(p.smf_seid);
-        end_hold(p.address);
-    }
+    ended.iter().for_each(forget);
     if !ended.is_empty() {
         persist();
     }
     ended.len()
 }
 
-/// Send `client`'s unconfirmed deletions again, one after the other, all under the
-/// association it has now. Stops when the UPF does not answer or the association changes.
+/// Settle `client`'s records, one after the other, all under the association it has now.
+/// Stops when the UPF does not answer or the association changes.
 pub async fn retry(client: &PfcpClient) {
     if !client.is_associated().await {
         return;
@@ -304,44 +523,134 @@ pub async fn retry(client: &PfcpClient) {
     let key = client.recovery_time_stamp_key();
     let due: Vec<u64> = lock()
         .values()
-        .filter(|e| e.pending.upf == key && !e.in_flight)
+        .filter(|e| e.pending.upf == key && e.is_due())
         .map(|e| e.pending.smf_seid)
         .collect();
-    let payload = n4_build::build_session_deletion_request();
     for smf_seid in due {
-        let upf_seid = {
-            let mut set = lock();
-            let Some(e) = set.get_mut(&smf_seid).filter(|e| !e.in_flight) else {
-                continue;
-            };
-            e.in_flight = true;
-            e.pending.upf_seid
+        let taken = match lock().get_mut(&smf_seid).filter(|e| e.is_due()) {
+            Some(e) => {
+                e.in_flight = true;
+                e.pending.clone()
+            }
+            None => continue,
         };
         let _free = InFlight(smf_seid);
-        let sent = client
-            .session_request_within(
-                generation,
-                pfcp_message_type::SESSION_DELETION_REQUEST,
-                smf_seid,
-                Some(upf_seid),
-                &payload,
-            )
-            .await;
-        match sent {
-            Ok(answer) => match judge(smf_seid, &answer) {
-                Answer::Deleted | Answer::Refused(_, true) => {
-                    log::info!("UPF {key}: SEID {upf_seid:#x} deleted on retry")
-                }
-                Answer::Refused(why, false) => {
-                    log::warn!("UPF {key}: SEID {upf_seid:#x} still not deleted: {why}")
-                }
-            },
-            Err(e) => {
-                log::warn!("UPF {key}: session deletions wait for the UPF ({e})");
-                return;
-            }
+        let settled = settle(client, generation, &taken).await;
+        if let Err(e) = settled {
+            log::warn!("UPF {key}: session deletions wait for the UPF ({e})");
+            return;
         }
     }
+}
+
+/// Delete the sessions of `p`, and find those it does not know.
+async fn settle(client: &PfcpClient, generation: u64, p: &Pending) -> Result<(), PfcpRequestError> {
+    for upf_seid in &p.upf_seids {
+        delete(client, generation, p.smf_seid, *upf_seid).await?;
+    }
+    // A late answer may have come meanwhile.
+    let open = |e: &Entry| e.pending.establishment.clone();
+    let body = lock().get(&p.smf_seid).and_then(open);
+    match body.as_deref().and_then(from_hex) {
+        Some(body) => ask_again(client, generation, p.smf_seid, &body).await,
+        None => Ok(()),
+    }
+}
+
+/// Send one Session Deletion of a retry. `true` when the UPF did not have the session.
+async fn delete(
+    client: &PfcpClient,
+    generation: u64,
+    smf_seid: u64,
+    upf_seid: u64,
+) -> Result<bool, PfcpRequestError> {
+    let answer = client
+        .session_request_within(
+            generation,
+            pfcp_message_type::SESSION_DELETION_REQUEST,
+            smf_seid,
+            Some(upf_seid),
+            &n4_build::build_session_deletion_request(),
+        )
+        .await?;
+    let key = client.recovery_time_stamp_key();
+    Ok(match judge(smf_seid, upf_seid, &answer) {
+        Answer::Refused(why, false) => {
+            log::warn!("UPF {key}: SEID {upf_seid:#x} still not deleted: {why}");
+            false
+        }
+        gone => {
+            log::info!("UPF {key}: SEID {upf_seid:#x} deleted on retry");
+            matches!(gone, Answer::Refused(..))
+        }
+    })
+}
+
+/// Find out what the UPF made of an establishment it never answered (#3169), as the
+/// module documentation says.
+async fn ask_again(
+    client: &PfcpClient,
+    generation: u64,
+    smf_seid: u64,
+    body: &[u8],
+) -> Result<(), PfcpRequestError> {
+    let mut made = Vec::new();
+    for _ in 0..2 {
+        update(smf_seid, |e| e.unanswered += 1);
+        let answer = client
+            .session_request_within(
+                generation,
+                pfcp_message_type::SESSION_ESTABLISHMENT_REQUEST,
+                smf_seid,
+                Some(0),
+                body,
+            )
+            .await?;
+        let outcome = Outcome::of(&answer);
+        update(smf_seid, |e| e.note(outcome));
+        match outcome {
+            Outcome::Session(upf_seid) => made.push(upf_seid),
+            _ => break,
+        }
+    }
+    let key = client.recovery_time_stamp_key();
+    let [first, second] = made[..] else {
+        log::warn!(
+            "UPF {key}: an establishment without an answer (SEID {smf_seid:#x}) is still open; \
+             asked again later"
+        );
+        for upf_seid in made {
+            delete(client, generation, smf_seid, upf_seid).await?;
+        }
+        return Ok(());
+    };
+    if first == second || delete(client, generation, smf_seid, first).await? {
+        log::info!("UPF {key}: only its latest session has the CP F-SEID {smf_seid:#x}");
+        update(smf_seid, |e| {
+            e.unanswered = 0;
+            e.pending.establishment = None;
+            e.pending.upf_seids = vec![second];
+        });
+    } else {
+        log::warn!(
+            "UPF {key} keeps sessions with the same CP F-SEID side by side, so it may still have \
+             one for SEID {smf_seid:#x} that it never named. The session's address is not given \
+             out until the UPF answers the establishment or loses its sessions"
+        );
+        update(smf_seid, |e| e.keeps_both = true);
+    }
+    delete(client, generation, smf_seid, second).await?;
+    Ok(())
+}
+
+fn from_hex(hex: &str) -> Option<Vec<u8>> {
+    let digits: Option<Vec<u8>> = hex.chars().map(|c| Some(c.to_digit(16)? as u8)).collect();
+    Some(
+        digits?
+            .chunks(2)
+            .map(|d| d[0] << 4 | d.get(1).copied().unwrap_or(0))
+            .collect(),
+    )
 }
 
 /// Lets the next sender have the deletion, if it is still recorded.
@@ -358,7 +667,7 @@ impl Drop for InFlight {
 /// [`retry`] in its own task, for an association just set up (its caller holds it).
 pub fn spawn_retry(client: &PfcpClient) {
     let key = client.recovery_time_stamp_key();
-    if !lock().values().any(|e| e.pending.upf == key) {
+    if !lock().values().any(|e| e.pending.upf == key && e.is_due()) {
         return;
     }
     let client = pfcp_path::global_pool()
@@ -379,7 +688,7 @@ pub fn drop_unconfigured() {
     if known.is_empty() {
         return;
     }
-    let n = end_all(|p| !known.contains(&p.upf));
+    let n = end_all(|e| !known.contains(&e.pending.upf));
     if n > 0 {
         log::warn!(
             "{n} session deletion(s) were waiting for a UPF that is not configured any more: \
@@ -485,7 +794,8 @@ pub fn snapshot() -> Vec<Pending> {
 }
 
 /// Restore them (boot). The caller has put the addresses back into `pool`; one that no
-/// restored session has (`in_use`) was released already.
+/// restored session has (`in_use`) was released already. A record with nothing left to
+/// do would never end: it is dropped, and its address freed.
 pub fn restore(
     pending: Vec<Pending>,
     pool: &crate::session_extensions::Ipv4Pool,
@@ -497,14 +807,14 @@ pub fn restore(
         if let Some(a) = p.address.filter(|a| !in_use(*a)) {
             pool.release(a);
         }
-        set.insert(
-            p.smf_seid,
-            Entry {
-                pending: p,
-                in_flight: false,
-                unreachable_since: Instant::now(),
-            },
-        );
+        let entry = Entry::new(p);
+        if entry.is_over() {
+            if let Some(a) = entry.pending.address {
+                pool.end_hold(a);
+            }
+            continue;
+        }
+        set.insert(entry.pending.smf_seid, entry);
     }
 }
 
@@ -515,11 +825,19 @@ pub fn render(out: &mut String) {
         .read()
         .map(|ctx| ctx.ipv4_pool.held_after_release())
         .unwrap_or(0);
+    let count = |which: fn(&Entry) -> bool| lock().values().filter(|e| which(e)).count();
     for (name, help, value) in [
         (
             "smf_n4_deletions_unconfirmed",
-            "PFCP Session Deletions the UPF has not confirmed yet",
-            lock().len(),
+            "Sessions a UPF has or may have and no SM context has, until their deletion is \
+             confirmed",
+            count(|e| !e.establishing),
+        ),
+        (
+            "smf_n4_establishments_unanswered",
+            "Those of smf_n4_deletions_unconfirmed whose PFCP Session Establishment the UPF has \
+             not answered",
+            count(|e| !e.establishing && e.pending.establishment.is_some()),
         ),
         (
             "smf_ipv4_pool_held_addresses",
@@ -735,7 +1053,8 @@ mod tests {
         let ip = Ipv4Addr::new(10, 45, 9, 106);
         let pending = Pending {
             smf_seid: 0x2658,
-            upf_seid: 0x99,
+            upf_seids: vec![0x99],
+            establishment: Some("00ff".to_string()),
             upf: "upf.example:8805".to_string(),
             address: Some(ip),
         };
@@ -759,5 +1078,18 @@ mod tests {
         after.ipv4_pool.end_hold(ip);
         assert!(after.ipv4_pool.reserve(ip), "and free once confirmed");
         lock().clear();
+
+        // #3169: a record as written before it, and one with nothing left to do.
+        let old = |json| serde_json::from_value::<Pending>(json).unwrap();
+        let json = serde_json::json!({ "smfSeid": 7, "upfSeid": 0x99, "upf": "u", "address": ip });
+        restore(vec![old(json)], &after.ipv4_pool, |_| false);
+        assert_eq!(snapshot()[0].upf_seids, [0x99]);
+        lock().clear();
+        after.ipv4_pool.end_hold(ip);
+        assert!(after.ipv4_pool.reserve(ip));
+        let json = serde_json::json!({ "smfSeid": 7, "upf": "u", "address": ip });
+        restore(vec![old(json)], &after.ipv4_pool, |_| false);
+        assert!(snapshot().is_empty(), "it is over");
+        assert!(after.ipv4_pool.reserve(ip), "and its address free");
     }
 }

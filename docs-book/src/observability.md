@@ -142,7 +142,8 @@ See [SMF configuration](configuration/smf.md#unconfirmed-session-deletions-2658)
 
 | Metric | Type | Labels | Counts |
 |---|---|---|---|
-| `smf_n4_deletions_unconfirmed` | gauge | | PFCP Session Deletions a UPF has not confirmed |
+| `smf_n4_deletions_unconfirmed` | gauge | | Sessions a UPF has or may have and no SM context has, until their deletion is confirmed |
+| `smf_n4_establishments_unanswered` | gauge | | Those of them whose PFCP Session Establishment got no answer |
 | `smf_ipv4_pool_held_addresses` | gauge | | UE addresses of released sessions held for them |
 
 ### NRF families (`src/bins/nextgcore-nrfd/src/metrics.rs`, #1334)
