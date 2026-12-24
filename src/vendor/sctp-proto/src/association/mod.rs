@@ -11,7 +11,7 @@ use crate::chunk::{
     chunk_reconfig::ChunkReconfig, chunk_selective_ack::ChunkSelectiveAck,
     chunk_shutdown::ChunkShutdown, chunk_shutdown_ack::ChunkShutdownAck,
     chunk_shutdown_complete::ChunkShutdownComplete, chunk_type::CT_FORWARD_TSN, Chunk,
-    ErrorCauseUnrecognizedChunkType, USER_INITIATED_ABORT,
+    ErrorCauseUnrecognizedChunkType, STALE_COOKIE_ERROR, USER_INITIATED_ABORT,
 };
 use crate::config::{ServerConfig, TransportConfig, COMMON_HEADER_SIZE, DATA_CHUNK_HEADER_SIZE};
 use crate::error::{Error, Result};
@@ -29,7 +29,7 @@ use crate::shared::{AssociationEventInner, AssociationId, EndpointEvent, Endpoin
 use crate::util::{sna16lt, sna32gt, sna32gte, sna32lt, sna32lte};
 use crate::{AssociationEvent, Payload, Side, Transmit};
 use stream::{ReliabilityType, Stream, StreamEvent, StreamId, StreamState};
-use timer::{RtoManager, Timer, TimerTable, ACK_INTERVAL};
+use timer::{calculate_next_timeout, RtoManager, Timer, TimerTable, ACK_INTERVAL};
 
 use crate::association::stream::RecvSendState;
 use bytes::Bytes;
@@ -50,6 +50,11 @@ mod timer;
 
 #[cfg(test)]
 mod association_test;
+#[cfg(test)]
+mod failure_detection_test;
+
+/// Length of the random value in a HEARTBEAT that its HEARTBEAT ACK must return.
+const HEARTBEAT_NONCE_LEN: usize = 16;
 
 /// Reasons why an association might be lost
 #[derive(Debug, Error, Eq, Clone, PartialEq)]
@@ -169,6 +174,16 @@ pub struct Association {
     pub(crate) rto_mgr: RtoManager,
     timers: TimerTable,
 
+    // Failure detection (RFC 9260 §8.1, §8.3), nextgcore patch (#2673).
+    heartbeat_interval: Option<u64>,
+    max_association_retransmits: Option<usize>,
+    /// Consecutive retransmissions and HEARTBEATs the peer has not answered.
+    error_count: usize,
+    /// The HEARTBEAT that waits for its HEARTBEAT ACK: its nonce and when it was sent.
+    outstanding_heartbeat: Option<([u8; HEARTBEAT_NONCE_LEN], Instant)>,
+    /// HEARTBEATs in a row without an answer; the RTO doubles with each.
+    unanswered_heartbeats: usize,
+
     // Congestion control parameters
     max_receive_buffer_size: u32,
     // my congestion window size
@@ -256,6 +271,12 @@ impl Default for Association {
             rto_mgr: RtoManager::default(),
             timers: TimerTable::default(),
 
+            heartbeat_interval: None,
+            max_association_retransmits: None,
+            error_count: 0,
+            outstanding_heartbeat: None,
+            unanswered_heartbeats: 0,
+
             // Congestion control parameters
             max_receive_buffer_size: 0,
             // my congestion window size
@@ -336,8 +357,11 @@ impl Association {
             timers: TimerTable::new(
                 config.max_init_retransmits(),
                 config.max_data_retransmits(),
+                config.max_association_retransmits(),
                 config.rto_max_ms(),
             ),
+            heartbeat_interval: config.heartbeat_interval_ms(),
+            max_association_retransmits: config.max_association_retransmits(),
 
             mtu,
             cwnd,
@@ -464,6 +488,10 @@ impl Association {
 
             if timer == Timer::Ack {
                 self.on_ack_timeout();
+            } else if timer == Timer::Heartbeat {
+                self.on_heartbeat_timeout(now);
+            } else if timer == Timer::T3RTX && self.count_unanswered() {
+                // The peer is given up: nothing more is sent to it.
             } else if failure {
                 self.on_retransmission_failure(timer);
             } else {
@@ -873,13 +901,25 @@ impl Association {
             for e in &c.error_causes {
                 err_str += &format!("({})", e);
             }
-            return Err(Error::ErrAbortChunk(err_str));
+            // nextgcore #2673, RFC 9260 §3.3.10: an ERROR "is not considered fatal in
+            // and of itself". The one that ends something is a "Stale Cookie" for the
+            // handshake it answers (§5.2.6).
+            if self.state() == AssociationState::CookieEchoed
+                && c.error_causes.iter().any(|e| e.code == STALE_COOKIE_ERROR)
+            {
+                return Err(Error::ErrAbortChunk(err_str));
+            }
+            warn!("[{}] the peer reports an error: {}", self.side, err_str);
+            vec![]
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkHeartbeat>() {
             self.handle_heartbeat(c)?
+        } else if let Some(c) = chunk_any.downcast_ref::<ChunkHeartbeatAck>() {
+            self.handle_heartbeat_ack(c, now);
+            vec![]
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkCookieEcho>() {
-            self.handle_cookie_echo(c)?
+            self.handle_cookie_echo(c, now)?
         } else if chunk_any.downcast_ref::<ChunkCookieAck>().is_some() {
-            self.handle_cookie_ack()?
+            self.handle_cookie_ack(now)?
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkPayloadData>() {
             self.handle_data(c)?
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkSelectiveAck>() {
@@ -1118,7 +1158,7 @@ impl Association {
         Ok(vec![])
     }
 
-    fn handle_cookie_echo(&mut self, c: &ChunkCookieEcho) -> Result<Vec<Packet>> {
+    fn handle_cookie_echo(&mut self, c: &ChunkCookieEcho, now: Instant) -> Result<Vec<Packet>> {
         let state = self.state();
         debug!("[{}] COOKIE-ECHO received in state '{}'", self.side, state);
 
@@ -1145,6 +1185,7 @@ impl Association {
                     self.events.push_back(Event::Connected);
                     self.set_state(AssociationState::Established);
                     self.handshake_completed = true;
+                    self.start_heartbeat_timer(now);
                 }
                 _ => return Ok(vec![]),
             };
@@ -1163,7 +1204,7 @@ impl Association {
         }])
     }
 
-    fn handle_cookie_ack(&mut self) -> Result<Vec<Packet>> {
+    fn handle_cookie_ack(&mut self, now: Instant) -> Result<Vec<Packet>> {
         let state = self.state();
         debug!("[{}] COOKIE-ACK received in state '{}'", self.side, state);
         if state != AssociationState::CookieEchoed {
@@ -1180,6 +1221,7 @@ impl Association {
         self.events.push_back(Event::Connected);
         self.set_state(AssociationState::Established);
         self.handshake_completed = true;
+        self.start_heartbeat_timer(now);
 
         Ok(vec![])
     }
@@ -1279,6 +1321,12 @@ impl Association {
 
         // Process selective ack
         let (bytes_acked_per_stream, htna) = self.process_selective_ack(d, now)?;
+
+        // RFC 9260 §8.1: acknowledged data resets the error counter. So does a closed
+        // window (§6.1 A): the peer answers, it only cannot take more. nextgcore #2673.
+        if !bytes_acked_per_stream.is_empty() || d.advertised_receiver_window_credit == 0 {
+            self.error_count = 0;
+        }
 
         let mut total_bytes_acked = 0;
         for n_bytes_acked in bytes_acked_per_stream.values() {
@@ -2734,6 +2782,100 @@ impl Association {
         for timer in Timer::VALUES {
             self.timers.stop(timer);
         }
+    }
+
+    /// Arm the timer of the next HEARTBEAT: HB.interval plus the RTO, the RTO jittered by
+    /// +/- 50% and doubled for each HEARTBEAT in a row without an answer (RFC 9260 §8.3).
+    fn start_heartbeat_timer(&mut self, now: Instant) {
+        let Some(interval) = self.heartbeat_interval else {
+            return;
+        };
+        let rto = calculate_next_timeout(
+            self.rto_mgr.get_rto(),
+            self.unanswered_heartbeats,
+            self.rto_mgr.rto_max,
+        );
+        let jittered = rto / 2 + random::<u64>() % (rto + 1);
+        self.timers.set(
+            Timer::Heartbeat,
+            Some(now + Duration::from_millis(interval.saturating_add(jittered))),
+        );
+    }
+
+    /// RFC 9260 §8.3: count the last HEARTBEAT if it was not answered, and send the next.
+    /// None is sent while T3-rtx runs: the DATA it repeats probes the peer already.
+    fn on_heartbeat_timeout(&mut self, now: Instant) {
+        if !matches!(
+            self.state(),
+            AssociationState::Established
+                | AssociationState::ShutdownPending
+                | AssociationState::ShutdownReceived
+        ) {
+            // §8.3: discontinued once a SHUTDOWN or SHUTDOWN ACK is sent.
+            return;
+        }
+        if self.outstanding_heartbeat.take().is_some() {
+            self.unanswered_heartbeats += 1;
+            if self.count_unanswered() {
+                return;
+            }
+        }
+        if self.timers.get(Timer::T3RTX).is_none() {
+            let nonce: [u8; HEARTBEAT_NONCE_LEN] = random();
+            let heartbeat = ChunkHeartbeat {
+                params: vec![Box::new(ParamHeartbeatInfo {
+                    heartbeat_information: Bytes::copy_from_slice(&nonce),
+                })],
+            };
+            let packet = self.create_packet(vec![Box::new(heartbeat)]);
+            self.control_queue.push_back(packet);
+            self.outstanding_heartbeat = Some((nonce, now));
+            self.awake_write_loop();
+        }
+        self.start_heartbeat_timer(now);
+    }
+
+    /// The answer to our last HEARTBEAT. Any other one is ignored: only the nonce shows
+    /// that the peer received what we sent (RFC 9260 §8.3).
+    fn handle_heartbeat_ack(&mut self, c: &ChunkHeartbeatAck, now: Instant) {
+        let info = c
+            .params
+            .first()
+            .and_then(|p| p.as_any().downcast_ref::<ParamHeartbeatInfo>())
+            .map(|p| &p.heartbeat_information);
+        let answered = match (&self.outstanding_heartbeat, info) {
+            (Some((nonce, sent)), Some(info)) if info[..] == nonce[..] => *sent,
+            _ => {
+                debug!("[{}] HEARTBEAT ACK for no outstanding HEARTBEAT", self.side);
+                return;
+            }
+        };
+        self.outstanding_heartbeat = None;
+        self.unanswered_heartbeats = 0;
+        self.error_count = 0;
+        let rtt = now.saturating_duration_since(answered).as_millis() as u64;
+        self.rto_mgr.set_new_rtt(rtt);
+    }
+
+    /// Count one retransmission or HEARTBEAT the peer did not answer. Above
+    /// Association.Max.Retrans the peer is unreachable and the association is lost
+    /// (RFC 9260 §8.1): then true.
+    fn count_unanswered(&mut self) -> bool {
+        self.error_count += 1;
+        let Some(max) = self.max_association_retransmits else {
+            return false;
+        };
+        if self.error_count <= max {
+            return false;
+        }
+        warn!(
+            "[{}] peer {} unreachable: {} retransmissions or HEARTBEATs in a row without an \
+             answer, Association.Max.Retrans is {}",
+            self.side, self.remote_addr, self.error_count, max
+        );
+        self.error = Some(AssociationError::TimedOut);
+        let _ = self.close();
+        true
     }
 
     fn on_ack_timeout(&mut self) {

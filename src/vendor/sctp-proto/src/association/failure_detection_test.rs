@@ -1,0 +1,256 @@
+//! nextgcore #2673: HEARTBEAT, the error counter and Association.Max.Retrans
+//! (RFC 9260 §8.1, §8.3). Time is passed in, so nothing here waits.
+use super::*;
+use crate::packet::PartialDecode;
+
+const INTERVAL_MS: u64 = 5_000;
+const RTO_MS: u64 = 1_000;
+const RTO_MAX_MS: u64 = 5_000;
+const MAX_RETRANS: usize = 5;
+
+/// Two associations that completed the four-way handshake at `now`. Only `a` watches its
+/// peer: `b` has the crate's defaults, like a peer that knows nothing of this patch.
+fn pair(now: Instant) -> (Association, Association) {
+    let watching = TransportConfig::default()
+        .with_heartbeat_interval_ms(Some(INTERVAL_MS))
+        .with_max_association_retransmits(Some(MAX_RETRANS))
+        .with_rto_initial_ms(RTO_MS)
+        .with_rto_max_ms(RTO_MAX_MS);
+    let new = |config, tag| {
+        let addr = SocketAddr::from_str("192.0.2.1:5000").unwrap();
+        Association::new(None, Arc::new(config), 1200, tag, addr, None, now)
+    };
+    let mut a = new(watching, 0xA);
+    let mut b = new(TransportConfig::default(), 0xB);
+    // `b` answers: it is the side that got no INIT of its own out.
+    b.set_state(AssociationState::Closed);
+    b.close_all_timers();
+    b.control_queue.clear();
+    b.stored_init = None;
+    exchange(&mut a, &mut b, now);
+    assert_eq!(a.state(), AssociationState::Established);
+    assert_eq!(b.state(), AssociationState::Established);
+    while a.poll().is_some() {}
+    while b.poll().is_some() {}
+    (a, b)
+}
+
+/// Everything `from` has to send at `now`.
+fn sent(from: &mut Association, now: Instant) -> Vec<Bytes> {
+    let mut out = vec![];
+    while let Some(t) = from.poll_transmit(now) {
+        if let Payload::RawEncode(packets) = t.payload {
+            out.extend(packets);
+        }
+    }
+    out
+}
+
+fn deliver(to: &mut Association, packet: &Bytes, now: Instant) {
+    to.handle_event(AssociationEvent(AssociationEventInner::Datagram(
+        Transmit {
+            now,
+            remote: to.remote_addr,
+            ecn: None,
+            local_ip: None,
+            payload: Payload::PartialDecode(PartialDecode::unmarshal(packet).unwrap()),
+        },
+    )));
+}
+
+fn exchange(a: &mut Association, b: &mut Association, now: Instant) {
+    loop {
+        let (to_b, to_a) = (sent(a, now), sent(b, now));
+        if to_b.is_empty() && to_a.is_empty() {
+            return;
+        }
+        to_b.iter().for_each(|p| deliver(b, p, now));
+        to_a.iter().for_each(|p| deliver(a, p, now));
+    }
+}
+
+/// Run `a`'s next timer; the time it ran at.
+fn next_timer(a: &mut Association) -> Instant {
+    let at = a.poll_timeout().expect("a timer runs");
+    a.handle_timeout(at);
+    at
+}
+
+fn count(packets: &[Bytes], chunk_type: u8) -> usize {
+    packets.iter().filter(|p| p[12] == chunk_type).count()
+}
+
+fn lost(a: &mut Association) -> Vec<AssociationError> {
+    std::iter::from_fn(|| a.poll())
+        .filter_map(|e| match e {
+            Event::AssociationLost { reason } => Some(reason),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_answered_heartbeat_keeps_an_idle_association() {
+    let start = Instant::now();
+    let (mut a, mut b) = pair(start);
+    let mut last = start;
+    for _ in 0..10 * MAX_RETRANS {
+        let at = next_timer(&mut a);
+        let waited = (at - last).as_millis() as u64;
+        // HB.interval plus the RTO with +/- 50% jitter.
+        assert!(
+            (INTERVAL_MS + RTO_MS / 2..=INTERVAL_MS + RTO_MS * 3 / 2 + 1).contains(&waited),
+            "{waited} ms"
+        );
+        last = at;
+        let packets = sent(&mut a, at);
+        assert_eq!(count(&packets, 4), 1, "one HEARTBEAT");
+        packets.iter().for_each(|p| deliver(&mut b, p, at));
+        let answers = sent(&mut b, at);
+        assert_eq!(count(&answers, 5), 1, "one HEARTBEAT ACK");
+        assert_eq!(packets[0][16..], answers[0][16..], "the same information");
+        answers.iter().for_each(|p| deliver(&mut a, p, at));
+        assert_eq!(a.error_count, 0);
+    }
+    assert_eq!(a.state(), AssociationState::Established);
+    assert!(lost(&mut a).is_empty());
+}
+
+#[test]
+fn a_silent_peer_of_an_idle_association_is_given_up_in_bounded_time() {
+    let start = Instant::now();
+    let (mut a, _b) = pair(start);
+    let mut heartbeats = 0;
+    let mut at = start;
+    while !a.is_closed() {
+        at = next_timer(&mut a);
+        heartbeats += count(&sent(&mut a, at), 4);
+        assert!(heartbeats <= MAX_RETRANS + 1, "never given up");
+    }
+    assert_eq!(heartbeats, MAX_RETRANS + 1);
+    assert_eq!(lost(&mut a), [AssociationError::TimedOut]);
+    // Seven waits of HB.interval, and RTOs of 1, 1, 2, 4, 5, 5 and 5 s, jittered by half.
+    let took = (at - start).as_millis() as u64;
+    assert!((46_500..=69_600).contains(&took), "{took} ms");
+    assert!(a.poll_timeout().is_none(), "no timer is left");
+}
+
+#[test]
+fn only_the_answer_to_the_outstanding_heartbeat_counts() {
+    let start = Instant::now();
+    let (mut a, mut b) = pair(start);
+    // The answer to the first HEARTBEAT, replayed after every later one.
+    let at = next_timer(&mut a);
+    sent(&mut a, at).iter().for_each(|p| deliver(&mut b, p, at));
+    let old_answer = sent(&mut b, at);
+    old_answer.iter().for_each(|p| deliver(&mut a, p, at));
+    assert!(
+        a.outstanding_heartbeat.is_none(),
+        "the real answer is taken"
+    );
+    let mut rounds = 0;
+    while !a.is_closed() {
+        let at = next_timer(&mut a);
+        let _ = sent(&mut a, at);
+        old_answer.iter().for_each(|p| deliver(&mut a, p, at));
+        rounds += 1;
+        assert!(
+            rounds <= MAX_RETRANS + 2,
+            "a stray HEARTBEAT ACK keeps a dead peer"
+        );
+    }
+    assert_eq!(lost(&mut a), [AssociationError::TimedOut]);
+}
+
+fn write(a: &mut Association, data: &'static [u8]) {
+    let ppi = PayloadProtocolIdentifier::Other(60);
+    if a.stream(0).is_err() {
+        a.open_stream(0, ppi).unwrap();
+    }
+    let bytes = Bytes::from_static(data);
+    a.stream(0).unwrap().write_sctp(&bytes, ppi).unwrap();
+}
+
+#[test]
+fn a_silent_peer_with_data_outstanding_is_given_up_by_t3_rtx() {
+    let start = Instant::now();
+    let (mut a, _b) = pair(start);
+    write(&mut a, b"downlink");
+    let _ = sent(&mut a, start);
+    let (mut at, mut heartbeats) = (start, 0);
+    while !a.is_closed() {
+        at = next_timer(&mut a);
+        heartbeats += count(&sent(&mut a, at), 4);
+        assert!(at - start < Duration::from_secs(60), "never given up");
+    }
+    assert_eq!(lost(&mut a), [AssociationError::TimedOut]);
+    assert_eq!(heartbeats, 0, "the DATA probes the peer");
+    // RTO 1 s, doubled to at most 5 s: 1 + 2 + 4 + 5 + 5 + 5.
+    assert_eq!((at - start).as_secs(), 22);
+}
+
+#[test]
+fn acknowledged_data_and_a_closed_window_reset_the_counter() {
+    let start = Instant::now();
+    let (mut a, mut b) = pair(start);
+    let mut at = start;
+    // More expiries in all than Association.Max.Retrans, never more than two in a row.
+    for _ in 0..MAX_RETRANS {
+        write(&mut a, b"downlink");
+        let _ = sent(&mut a, at);
+        while a.error_count < 2 {
+            at = next_timer(&mut a);
+        }
+        exchange(&mut a, &mut b, at);
+        let ack = at + Duration::from_millis(ACK_INTERVAL + 1);
+        b.handle_timeout(ack);
+        exchange(&mut a, &mut b, ack);
+        assert_eq!(a.error_count, 0, "a SACK that acknowledges data");
+        at = ack;
+    }
+    a.error_count = MAX_RETRANS;
+    let sack = ChunkSelectiveAck {
+        cumulative_tsn_ack: a.cumulative_tsn_ack_point,
+        ..Default::default()
+    };
+    a.handle_sack(&sack, at).unwrap();
+    assert_eq!(a.error_count, 0, "a SACK that closes the window");
+    assert!(lost(&mut a).is_empty());
+}
+
+#[test]
+fn without_the_two_settings_nothing_is_sent_and_nobody_is_given_up() {
+    let start = Instant::now();
+    let (_a, mut b) = pair(start);
+    assert!(
+        b.poll_timeout().is_none(),
+        "an idle association has no timer"
+    );
+    write(&mut b, b"uplink");
+    let _ = sent(&mut b, start);
+    for _ in 0..50 {
+        let at = next_timer(&mut b);
+        assert_eq!(count(&sent(&mut b, at), 4), 0);
+    }
+    assert_eq!(b.state(), AssociationState::Established);
+}
+
+/// RFC 9260 §3.3.10: an ERROR chunk is not fatal in and of itself.
+#[test]
+fn an_error_chunk_does_not_end_an_established_association() {
+    let now = Instant::now();
+    let (mut a, _b) = pair(now);
+    let error = |code| ChunkError {
+        error_causes: vec![crate::chunk::ErrorCause {
+            code,
+            raw: Bytes::new(),
+        }],
+    };
+    let chunk: Box<dyn Chunk + Send + Sync> = Box::new(error(STALE_COOKIE_ERROR));
+    let packet = a.create_packet(vec![]);
+    a.handle_chunk(&packet, &chunk, now).unwrap();
+    assert_eq!(a.state(), AssociationState::Established);
+    // The handshake a "Stale Cookie" answers is over (§5.2.6).
+    a.set_state(AssociationState::CookieEchoed);
+    assert!(a.handle_chunk(&packet, &chunk, now).is_err());
+}
