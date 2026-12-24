@@ -43,6 +43,9 @@ version = "1.5.0"
 [dependencies.crc]
 version = "=3.2.1"
 
+[dependencies.hmac]
+version = "0.12"
+
 [dependencies.log]
 version = "0.4.21"
 
@@ -51,6 +54,9 @@ version = "0.9.1"
 
 [dependencies.rustc-hash]
 version = "2.1.1"
+
+[dependencies.sha2]
+version = "0.10"
 
 [dependencies.slab]
 version = "0.4.9"

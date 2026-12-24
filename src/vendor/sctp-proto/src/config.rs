@@ -278,7 +278,8 @@ pub struct ServerConfig {
     /// Transport configuration to use for incoming associations
     pub transport: Arc<TransportConfig>,
 
-    /// Maximum number of concurrent associations
+    /// Maximum number of concurrent associations. The COOKIE ECHO of one more is answered with
+    /// an ABORT, "Out of Resource".
     pub(crate) concurrent_associations: u32,
 }
 
@@ -295,6 +296,12 @@ impl ServerConfig {
     /// Create a default config with a particular handshake token key
     pub fn new() -> Self {
         ServerConfig::default()
+    }
+
+    /// Set the maximum number of concurrent associations. nextgcore patch (#2674).
+    pub fn with_concurrent_associations(mut self, value: u32) -> Self {
+        self.concurrent_associations = value;
+        self
     }
 }
 

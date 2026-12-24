@@ -4414,9 +4414,11 @@ version = "0.6.0"
 dependencies = [
  "bytes",
  "crc",
+ "hmac",
  "log",
  "rand 0.9.2",
  "rustc-hash",
+ "sha2",
  "slab",
  "thiserror 2.0.17",
 ]

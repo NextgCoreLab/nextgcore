@@ -14,6 +14,7 @@ use crate::chunk::{
     ErrorCauseUnrecognizedChunkType, STALE_COOKIE_ERROR, USER_INITIATED_ABORT,
 };
 use crate::config::{ServerConfig, TransportConfig, COMMON_HEADER_SIZE, DATA_CHUNK_HEADER_SIZE};
+use crate::endpoint::{cookie::Cookie, AssociationHandle};
 use crate::error::{Error, Result};
 use crate::packet::{CommonHeader, Packet};
 use crate::param::{
@@ -159,7 +160,10 @@ pub struct Association {
     destination_port: u16,
     my_max_num_inbound_streams: u16,
     my_max_num_outbound_streams: u16,
-    my_cookie: Option<ParamStateCookie>,
+    /// The State Cookie that set this association up.
+    my_cookie: Option<Bytes>,
+    /// The association of the same peer that this one takes the place of.
+    replaces: Option<AssociationHandle>,
 
     payload_queue: PayloadQueue,
     inflight_queue: PayloadQueue,
@@ -258,6 +262,7 @@ impl Default for Association {
             my_max_num_inbound_streams: 0,
             my_max_num_outbound_streams: 0,
             my_cookie: None,
+            replaces: None,
 
             payload_queue: PayloadQueue::default(),
             inflight_queue: PayloadQueue::default(),
@@ -402,6 +407,68 @@ impl Association {
         }
 
         this
+    }
+
+    /// The association that `cookie`, back in a COOKIE ECHO, sets up (RFC 9260 section
+    /// 5.1.5). nextgcore patch (#2674).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn accept(
+        server_config: Arc<ServerConfig>,
+        max_payload_size: u32,
+        remote_addr: SocketAddr,
+        local_ip: Option<IpAddr>,
+        now: Instant,
+        cookie: &Cookie,
+        sealed: Bytes,
+        replaces: Option<AssociationHandle>,
+    ) -> Self {
+        let transport = server_config.transport.clone();
+        let mut this = Association::new(
+            Some(server_config),
+            transport,
+            max_payload_size,
+            cookie.local_tag,
+            remote_addr,
+            local_ip,
+            now,
+        );
+        this.my_next_tsn = cookie.local_tsn;
+        this.my_next_rsn = cookie.local_tsn;
+        this.min_tsn2measure_rtt = cookie.local_tsn;
+        this.cumulative_tsn_ack_point = cookie.local_tsn.wrapping_sub(1);
+        this.advanced_peer_tsn_ack_point = cookie.local_tsn.wrapping_sub(1);
+        this.peer_verification_tag = cookie.peer_tag;
+        this.peer_last_tsn = cookie.peer_tsn.wrapping_sub(1);
+        this.my_max_num_outbound_streams = cookie.outbound_streams;
+        this.my_max_num_inbound_streams = cookie.inbound_streams;
+        this.source_port = cookie.local_port;
+        this.destination_port = cookie.peer_port;
+        this.use_forward_tsn = cookie.forward_tsn;
+        // Section 7.2.1: the first ssthresh may be the peer's window.
+        this.rwnd = cookie.peer_window;
+        this.ssthresh = cookie.peer_window;
+        this.my_cookie = Some(sealed);
+        this.replaces = replaces;
+
+        this.events.push_back(Event::Connected);
+        this.set_state(AssociationState::Established);
+        this.handshake_completed = true;
+        this.start_heartbeat_timer(now);
+        this
+    }
+
+    /// How many retransmissions and HEARTBEATs in a row the peer has not answered (RFC 9260
+    /// section 8.1). nextgcore patch (#2674).
+    pub fn num_unanswered(&self) -> usize {
+        self.error_count
+    }
+
+    /// The association this one takes the place of: the peer restarted (RFC 9260 section
+    /// 5.2.4 A), or the limit was reached (`Endpoint::set_yielding`). The endpoint routes
+    /// nothing new to it; its owner closes it, before it takes this one up. nextgcore patch
+    /// (#2674).
+    pub fn replaces(&self) -> Option<AssociationHandle> {
+        self.replaces
     }
 
     /// Returns application-facing event
@@ -942,7 +1009,10 @@ impl Association {
             if c.is_ack {
                 self.handle_init_ack(p, c, now)?
             } else {
-                self.handle_init(p, c)?
+                // The endpoint answers INITs (#2674). One under this association's tag breaks
+                // RFC 9260 section 8.5.1 A.
+                debug!("[{}] INIT discarded", self.side);
+                vec![]
             }
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkAbort>() {
             let mut err_str = String::new();
@@ -976,7 +1046,7 @@ impl Association {
             self.handle_heartbeat_ack(c, now);
             vec![]
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkCookieEcho>() {
-            self.handle_cookie_echo(c, now)?
+            self.handle_cookie_echo(c)?
         } else if chunk_any.downcast_ref::<ChunkCookieAck>().is_some() {
             self.handle_cookie_ack(now)?
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkPayloadData>() {
@@ -1004,97 +1074,6 @@ impl Association {
         }
 
         Ok(())
-    }
-
-    fn handle_init(&mut self, p: &Packet, i: &ChunkInit) -> Result<Vec<Packet>> {
-        let state = self.state();
-        debug!("[{}] chunkInit received in state '{}'", self.side, state);
-
-        // https://tools.ietf.org/html/rfc4960#section-5.2.1
-        // Upon receipt of an INIT in the COOKIE-WAIT state, an endpoint MUST
-        // respond with an INIT ACK using the same parameters it sent in its
-        // original INIT chunk (including its Initiate Tag, unchanged).  When
-        // responding, the endpoint MUST send the INIT ACK back to the same
-        // address that the original INIT (sent by this endpoint) was sent.
-
-        if state != AssociationState::Closed
-            && state != AssociationState::CookieWait
-            && state != AssociationState::CookieEchoed
-        {
-            // 5.2.2.  Unexpected INIT in States Other than CLOSED, COOKIE-ECHOED,
-            //        COOKIE-WAIT, and SHUTDOWN-ACK-SENT
-            return Err(Error::ErrHandleInitState);
-        }
-
-        // Should we be setting any of these permanently until we've ACKed further?
-        // RFC 9260 §5.1.1: this endpoint's outbound streams are bounded by the peer's
-        // MIS ("Number of Inbound Streams"), its inbound streams by the peer's OS.
-        // Upstream compared like with like (inbound with inbound), which reported the
-        // peer's OS as this endpoint's usable outbound count. nextgcore patch (#813).
-        self.my_max_num_inbound_streams =
-            std::cmp::min(i.num_outbound_streams, self.my_max_num_inbound_streams);
-        self.my_max_num_outbound_streams =
-            std::cmp::min(i.num_inbound_streams, self.my_max_num_outbound_streams);
-        self.peer_verification_tag = i.initiate_tag;
-        self.source_port = p.common_header.destination_port;
-        self.destination_port = p.common_header.source_port;
-
-        // 13.2 This is the last TSN received in sequence.  This value
-        // is set initially by taking the peer's initial TSN,
-        // received in the INIT or INIT ACK chunk, and
-        // subtracting one from it.
-        self.peer_last_tsn = if i.initial_tsn == 0 {
-            u32::MAX
-        } else {
-            i.initial_tsn - 1
-        };
-
-        for param in &i.params {
-            if let Some(v) = param.as_any().downcast_ref::<ParamSupportedExtensions>() {
-                for t in &v.chunk_types {
-                    if *t == CT_FORWARD_TSN {
-                        debug!("[{}] use ForwardTSN (on init)", self.side);
-                        self.use_forward_tsn = true;
-                    }
-                }
-            }
-        }
-        if !self.use_forward_tsn {
-            warn!("[{}] not using ForwardTSN (on init)", self.side);
-        }
-
-        let mut outbound = Packet {
-            common_header: CommonHeader {
-                verification_tag: self.peer_verification_tag,
-                source_port: self.source_port,
-                destination_port: self.destination_port,
-            },
-            chunks: vec![],
-        };
-
-        let mut init_ack = ChunkInit {
-            is_ack: true,
-            initial_tsn: self.my_next_tsn,
-            num_outbound_streams: self.my_max_num_outbound_streams,
-            num_inbound_streams: self.my_max_num_inbound_streams,
-            initiate_tag: self.my_verification_tag,
-            advertised_receiver_window_credit: self.max_receive_buffer_size,
-            ..Default::default()
-        };
-
-        if self.my_cookie.is_none() {
-            self.my_cookie = Some(ParamStateCookie::new());
-        }
-
-        if let Some(my_cookie) = &self.my_cookie {
-            init_ack.params = vec![Box::new(my_cookie.clone())];
-        }
-
-        init_ack.set_supported_extensions();
-
-        outbound.chunks = vec![Box::new(init_ack)];
-
-        Ok(vec![outbound])
     }
 
     fn handle_init_ack(
@@ -1217,39 +1196,13 @@ impl Association {
         Ok(vec![])
     }
 
-    fn handle_cookie_echo(&mut self, c: &ChunkCookieEcho, now: Instant) -> Result<Vec<Packet>> {
+    fn handle_cookie_echo(&mut self, c: &ChunkCookieEcho) -> Result<Vec<Packet>> {
         let state = self.state();
         debug!("[{}] COOKIE-ECHO received in state '{}'", self.side, state);
 
-        if let Some(my_cookie) = &self.my_cookie {
-            match state {
-                AssociationState::Established => {
-                    if my_cookie.cookie != c.cookie {
-                        return Ok(vec![]);
-                    }
-                }
-                AssociationState::Closed
-                | AssociationState::CookieWait
-                | AssociationState::CookieEchoed => {
-                    if my_cookie.cookie != c.cookie {
-                        return Ok(vec![]);
-                    }
-
-                    self.timers.stop(Timer::T1Init);
-                    self.stored_init = None;
-
-                    self.timers.stop(Timer::T1Cookie);
-                    self.stored_cookie_echo = None;
-
-                    self.events.push_back(Event::Connected);
-                    self.set_state(AssociationState::Established);
-                    self.handshake_completed = true;
-                    self.start_heartbeat_timer(now);
-                }
-                _ => return Ok(vec![]),
-            };
-        } else {
-            debug!("[{}] COOKIE-ECHO received before initialization", self.side);
+        // Only the cookie that set this association up is answered, again if its COOKIE ACK
+        // was lost (RFC 9260 section 5.2.4 D).
+        if state != AssociationState::Established || self.my_cookie.as_ref() != Some(&c.cookie) {
             return Ok(vec![]);
         }
 
