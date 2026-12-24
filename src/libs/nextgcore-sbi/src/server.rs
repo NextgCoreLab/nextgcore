@@ -125,6 +125,11 @@ pub struct SbiServerConfig {
     /// against `verify_client_cacert`. Default `false` (a certificate is
     /// required).
     pub verify_client_optional: bool,
+    /// With `verify_client`: the CA bundle of the client certificates that name
+    /// one of these ([`tls::build_server_config_mtls_anchored`]); any other
+    /// certificate is verified against `verify_client_cacert`, which may then be
+    /// unset. Empty by default. Not together with `verify_client_optional`.
+    pub client_trust_anchors: Vec<tls::ClientTrustAnchor>,
     /// Require a valid OAuth2 bearer token on incoming requests (default false).
     /// When true, verification keys come from `oauth2_jwks` (static) or
     /// `oauth2_jwks_uri` (fetched live); with neither configured the server
@@ -219,6 +224,7 @@ impl Default for SbiServerConfig {
             verify_client: false,
             verify_client_cacert: None,
             verify_client_optional: false,
+            client_trust_anchors: Vec::new(),
             require_oauth2: false,
             oauth2_jwks: None,
             oauth2_jwks_uri: None,
@@ -1695,7 +1701,16 @@ impl SbiServer {
         let certs = tls::load_certs(cert_path)?;
         let key = tls::load_private_key(key_path)?;
 
-        let mut server_config = if self.config.verify_client {
+        let anchors = &self.config.client_trust_anchors;
+        let mut server_config = if self.config.verify_client && !anchors.is_empty() {
+            if self.config.verify_client_optional {
+                return Err(SbiError::TlsError(
+                    "client_trust_anchors need a required client certificate".into(),
+                ));
+            }
+            let common = self.config.verify_client_cacert.as_deref();
+            tls::build_server_config_mtls_anchored(certs, key, common, anchors)?
+        } else if self.config.verify_client {
             let ca_path = self.config.verify_client_cacert.as_ref().ok_or_else(|| {
                 SbiError::TlsError(
                     "Client CA certificate required for mTLS but not configured".into(),

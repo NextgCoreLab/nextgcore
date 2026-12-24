@@ -333,9 +333,8 @@ pub fn build_n32f_tls_message(
     let payload = body.map(crate::jose::b64url_encode);
 
     log::debug!(
-        "Built N32f TLS message: {} {} ({} headers, payload={})",
-        method,
-        url,
+        "Built N32f TLS message: {} ({} headers, payload={})",
+        crate::prins::logged_method(method),
         n32f_headers.len(),
         payload.is_some()
     );
@@ -349,7 +348,12 @@ pub fn build_n32f_tls_message(
 
 /// Parse an N32f TLS-mode message received from peer SEPP
 pub fn parse_n32f_message(json_bytes: &[u8]) -> Result<N32fMessage, String> {
-    serde_json::from_slice(json_bytes).map_err(|e| format!("Failed to parse N32f message: {e}"))
+    serde_json::from_slice(json_bytes).map_err(|e| {
+        format!(
+            "Failed to parse N32f message: {}",
+            crate::jose::json_error(&e)
+        )
+    })
 }
 
 #[cfg(test)]

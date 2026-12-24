@@ -9,13 +9,20 @@
 //! - PQC signature algorithms (ML-DSA-65)
 //! - Certificate chain validation with PQC
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::WebPkiClientVerifier;
-use rustls::{ClientConfig, RootCertStore, ServerConfig, SignatureScheme};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig,
+    SignatureScheme,
+};
 
 use crate::error::{SbiError, SbiResult};
 
@@ -338,6 +345,223 @@ pub fn build_server_config_client_auth_with_pqc(
     Ok(config)
 }
 
+/// The roots for the client certificates that name one of `names`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientTrustAnchor {
+    /// DNS names, as [`crate::peer_cert::dns_sans_from_der`] gives them:
+    /// lowercase, without a trailing dot.
+    pub names: Vec<String>,
+    /// The CA bundle (PEM) of these names; `None` is the common one.
+    pub ca_path: Option<String>,
+}
+
+/// Build a server-side mTLS config that chooses the roots by the names in the
+/// client certificate (TS 33.501 §13.1.2, for the SEPPs on N32).
+///
+/// A certificate that names one of `anchors` is verified against the CA bundle
+/// of that name only. One that names none of them is verified against
+/// `common_ca_path`, or refused without it. One whose names have different
+/// bundles is refused. The choice is made inside the TLS handshake, so a
+/// connection that is served has a certificate of the right CA.
+pub fn build_server_config_mtls_anchored(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    common_ca_path: Option<&str>,
+    anchors: &[ClientTrustAnchor],
+) -> SbiResult<ServerConfig> {
+    let config = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| SbiError::TlsError(format!("Failed to set protocol versions: {e}")))?
+        .with_client_cert_verifier(Arc::new(AnchoredClientVerifier::new(
+            common_ca_path,
+            anchors,
+        )?))
+        .with_single_cert(certs, key)
+        .map_err(|e| SbiError::TlsError(format!("Failed to build mTLS server config: {e}")))?;
+    Ok(config)
+}
+
+/// The client verifier of [`build_server_config_mtls_anchored`].
+#[derive(Debug)]
+struct AnchoredClientVerifier {
+    /// One per CA bundle. The first is the common one, `None` without it.
+    verifiers: Vec<Option<Arc<dyn ClientCertVerifier>>>,
+    /// The index into `verifiers` of each name.
+    by_name: HashMap<String, usize>,
+    root_hints: Vec<DistinguishedName>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    refusals: Mutex<RefusalWarnings>,
+}
+
+/// How often a refusal of certificates that name one peer is logged. Any client
+/// can cause one: the names are read before the certificate is verified.
+const REFUSAL_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// When a refusal was last logged for each configured name, and how many were
+/// left out since. Only configured names get here, so it does not grow.
+#[derive(Debug, Default)]
+struct RefusalWarnings(HashMap<String, (Instant, u64)>);
+
+impl RefusalWarnings {
+    /// `Some(left out)` when a refusal for `name` is to be logged at `now`.
+    fn note(&mut self, name: &str, now: Instant) -> Option<u64> {
+        match self.0.get_mut(name) {
+            Some((last, left_out)) if now.duration_since(*last) < REFUSAL_WARN_INTERVAL => {
+                *left_out += 1;
+                None
+            }
+            Some((last, left_out)) => {
+                *last = now;
+                Some(std::mem::take(left_out))
+            }
+            None => {
+                self.0.insert(name.to_string(), (now, 0));
+                Some(0)
+            }
+        }
+    }
+}
+
+impl AnchoredClientVerifier {
+    /// Log a refused certificate that has the configured names `known`, at most
+    /// once per [`REFUSAL_WARN_INTERVAL`] and first name.
+    fn warn_refused(&self, known: &[&String], why: &str) {
+        let noted = known.first().and_then(|name| {
+            self.refusals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note(name, Instant::now())
+        });
+        if let Some(left_out) = noted {
+            log::warn!(
+                "client certificate refused: {known:?}: {why} ({left_out} more refused since the \
+                 previous warning for this name, at most one warning per {}s)",
+                REFUSAL_WARN_INTERVAL.as_secs()
+            );
+        }
+    }
+
+    fn new(common_ca_path: Option<&str>, anchors: &[ClientTrustAnchor]) -> SbiResult<Self> {
+        let provider = provider();
+        let mut root_hints: Vec<DistinguishedName> = Vec::new();
+        let mut load = |path: &str| -> SbiResult<Arc<dyn ClientCertVerifier>> {
+            let verifier = WebPkiClientVerifier::builder_with_provider(
+                Arc::new(load_root_store(path)?),
+                provider.clone(),
+            )
+            .build()
+            .map_err(|e| SbiError::TlsError(format!("Failed to build client verifier: {e}")))?;
+            for subject in verifier.root_hint_subjects() {
+                if !root_hints.iter().any(|h| h.as_ref() == subject.as_ref()) {
+                    root_hints.push(subject.clone());
+                }
+            }
+            Ok(verifier)
+        };
+        let mut paths = vec![common_ca_path];
+        let mut verifiers = vec![common_ca_path.map(&mut load).transpose()?];
+        let mut by_name = HashMap::new();
+        for anchor in anchors {
+            let index = match anchor.ca_path.as_deref() {
+                None => 0,
+                Some(path) => match paths.iter().position(|p| *p == Some(path)) {
+                    Some(index) => index,
+                    None => {
+                        paths.push(Some(path));
+                        verifiers.push(Some(load(path)?));
+                        verifiers.len() - 1
+                    }
+                },
+            };
+            for name in &anchor.names {
+                if by_name
+                    .insert(name.clone(), index)
+                    .is_some_and(|other| other != index)
+                {
+                    return Err(SbiError::TlsError(format!(
+                        "two CA bundles for client certificates that name {name}"
+                    )));
+                }
+            }
+        }
+        Ok(Self {
+            verifiers,
+            by_name,
+            root_hints,
+            provider,
+            refusals: Mutex::default(),
+        })
+    }
+}
+
+impl ClientCertVerifier for AnchoredClientVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &self.root_hints
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let names = crate::peer_cert::dns_sans_from_der(end_entity.as_ref());
+        // The configured names in the certificate. Only these are logged: the
+        // others are not verified yet.
+        let known: Vec<&String> = names
+            .iter()
+            .filter(|name| self.by_name.contains_key(*name))
+            .collect();
+        let index = known.first().map_or(0, |name| self.by_name[*name]);
+        if known.iter().any(|name| self.by_name[*name] != index) {
+            self.warn_refused(&known, "these names have different CAs");
+            return Err(rustls::CertificateError::ApplicationVerificationFailure.into());
+        }
+        let verified = match &self.verifiers[index] {
+            Some(verifier) => verifier.verify_client_cert(end_entity, intermediates, now),
+            None => Err(rustls::CertificateError::UnknownIssuer.into()),
+        };
+        if let (Err(e), false) = (&verified, known.is_empty()) {
+            self.warn_refused(&known, &format!("against the CA of that name: {e}"));
+        }
+        verified
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 /// Build a client-side TLS config (server auth only, no client cert).
 pub fn build_client_config(
     ca_path: Option<&str>,
@@ -632,6 +856,51 @@ mod tests {
     fn test_build_client_config_insecure() {
         let config = build_client_config(None, true);
         assert!(config.is_ok());
+    }
+
+    /// One warning per name and interval, with the number of those left out.
+    #[test]
+    fn refused_client_certificates_are_logged_once_per_name_and_interval() {
+        let mut warnings = RefusalWarnings::default();
+        let start = Instant::now();
+        let inside = start + REFUSAL_WARN_INTERVAL - Duration::from_millis(1);
+        let next = start + REFUSAL_WARN_INTERVAL;
+        assert_eq!(warnings.note("a", start), Some(0));
+        assert_eq!(warnings.note("a", start), None);
+        assert_eq!(warnings.note("b", inside), Some(0), "another name");
+        assert_eq!(warnings.note("a", inside), None);
+        assert_eq!(warnings.note("a", next), Some(2));
+        assert_eq!(warnings.note("a", next), None, "a new interval");
+        assert_eq!(warnings.note("a", next + REFUSAL_WARN_INTERVAL), Some(1));
+        assert_eq!(warnings.0.len(), 2);
+    }
+
+    /// One name has one CA bundle, and a bundle that cannot be read is an error.
+    #[test]
+    fn a_name_has_one_ca_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = |file: &str| {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            let path = dir.path().join(file);
+            std::fs::write(&path, params.self_signed(&key).unwrap().pem()).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let (a, b) = (bundle("a.crt"), bundle("b.crt"));
+        let anchor = |ca: Option<&String>| ClientTrustAnchor {
+            names: vec!["sepp.a.example".to_string()],
+            ca_path: ca.cloned(),
+        };
+        let build = |anchors: &[ClientTrustAnchor]| AnchoredClientVerifier::new(Some(&b), anchors);
+
+        let same = build(&[anchor(Some(&a)), anchor(Some(&a))]).unwrap();
+        assert_eq!(same.verifiers.len(), 2, "the common one and one for a.crt");
+        for other in [anchor(Some(&b)), anchor(None)] {
+            // The common bundle by its path is the common one.
+            assert!(build(&[anchor(Some(&a)), other]).is_err());
+        }
+        assert!(build(&[anchor(Some(&"/nonexistent/a.crt".to_string()))]).is_err());
     }
 
     // --- RFC 5705 TLS exporter (B2/SEPP N32-f dependency) ---

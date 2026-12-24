@@ -131,6 +131,14 @@ struct Args {
     #[arg(long = "peer-sepp")]
     peer_sepp: Vec<String>,
 
+    /// The CA bundle (PEM) of one peer SEPP, as "fqdn=path" (repeatable, one per
+    /// peer). A certificate that names this peer is verified against this CA
+    /// only, on the N32 listener and when dialling. A peer without one is
+    /// verified against --n32-mtls-cacert / --n32-ca-cert. Not read from the
+    /// configuration file.
+    #[arg(long = "peer-ca", value_parser = parse_peer_ca)]
+    peer_ca: Vec<(String, String)>,
+
     /// The --serving-plmn, as mcc:mnc, that this SEPP writes into
     /// 3gpp-Sbi-Originating-Network-Id when a message for a peer has none and
     /// there are several serving PLMNs. With one serving PLMN it is that one.
@@ -365,6 +373,16 @@ fn parse_peer_plmn(spec: &str) -> Result<(String, PlmnId), String> {
     ))
 }
 
+/// Parse "fqdn=path" (`--peer-ca`).
+fn parse_peer_ca(spec: &str) -> Result<(String, String), String> {
+    match spec.split_once('=') {
+        Some((fqdn, path)) if !fqdn.trim().is_empty() && !path.is_empty() => {
+            Ok((fqdn.to_string(), path.to_string()))
+        }
+        _ => Err(format!("--peer-ca={spec:?}: want fqdn=path")),
+    }
+}
+
 /// The dialled peers (`--peer-sepp`) that have no `--peer-plmn`: a start-up error
 /// under `production`, naming all of them, since each handshake would be refused
 /// (TS 33.501 §5.9.3.2). Under `dev` their own PLMN lists are taken, with a WARN.
@@ -476,8 +494,24 @@ async fn main() -> Result<()> {
     // TS 33.501 §5.9.3.2, §13.1.2: the PLMN IDs each peer SEPP may represent.
     {
         let profile = nextgcore_sbi::security::SbiProfile::resolve();
+        let dialled: Vec<&str> = args
+            .peer_sepp
+            .iter()
+            .filter_map(|p| p.split_once('=').map(|(fqdn, _)| fqdn))
+            .collect();
         let policy = peer_policy::PeerPolicy::new(&args.peer_plmn, &args.serving_plmn)
+            .and_then(|policy| policy.with_cas(&dialled, &args.peer_ca))
             .map_err(|e| anyhow::anyhow!(e))?;
+        for (fqdn, path) in &args.peer_ca {
+            nextgcore_sbi::tls::load_certs(path)
+                .map_err(|e| anyhow::anyhow!("--peer-ca of {fqdn}: {e}"))?;
+        }
+        if let Some(warning) = policy
+            .common_ca_warning()
+            .filter(|_| profile.is_production())
+        {
+            log::warn!("{warning}");
+        }
         check_dialled_peers(profile, &args.peer_sepp, &policy).map_err(|e| anyhow::anyhow!(e))?;
         if profile.is_production() && args.n32_port.is_some() && policy.is_empty() {
             log::warn!(
