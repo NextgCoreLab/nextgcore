@@ -3262,6 +3262,46 @@ mod tests {
         assert!(crate::sbi_path::allowed_nf_types_for("npcf-smpolicycontrol").is_empty());
     }
 
+    /// TS 29.521 §4.1.3.2 names the consumers of Nbsf_Management: the PCF, AF, NEF,
+    /// SMF, SCP, NWDAF (discovers the PCF of a PDU session), TSCTSF, MBSF and 5G
+    /// DDNMF. The registered profile must admit every one of them, both on the
+    /// service and at NF level (a type barred at NF level never reaches a service).
+    #[test]
+    fn the_bsf_profile_admits_every_consumer_section_4_1_3_2_names() {
+        const SECTION_4_1_3_2_CONSUMERS: &[&str] =
+            &["PCF", "AF", "NEF", "SMF", "SCP", "NWDAF", "TSCTSF", "MBSF", "5G_DDNMF"];
+
+        let profile = bsf_nf_profile_json("bsf-test-instance", "10.45.0.17", 7777, false);
+        let strings = |v: &serde_json::Value| -> Vec<String> {
+            v.as_array()
+                .expect("allowedNfTypes is an array")
+                .iter()
+                .filter_map(|t| t.as_str().map(str::to_string))
+                .collect()
+        };
+
+        let nf_level = strings(&profile["allowedNfTypes"]);
+        let svc = profile["nfServices"]
+            .as_array()
+            .expect("nfServices")
+            .iter()
+            .find(|s| s["serviceName"] == "nbsf-management")
+            .expect("the BSF registers nbsf-management");
+        let svc_level = strings(&svc["allowedNfTypes"]);
+
+        for consumer in SECTION_4_1_3_2_CONSUMERS {
+            assert!(
+                svc_level.iter().any(|t| t == consumer),
+                "{consumer} is named by TS 29.521 §4.1.3.2 but not admitted to \
+                 nbsf-management: {svc_level:?}"
+            );
+            assert!(
+                nf_level.iter().any(|t| t == consumer),
+                "{consumer} is barred at NF level: {nf_level:?}"
+            );
+        }
+    }
+
     /// #1308: with no flag the SBI listener binds loopback, not every interface.
     #[test]
     fn sbi_listener_defaults_to_loopback_1308() {

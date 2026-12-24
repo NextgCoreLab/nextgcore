@@ -79,10 +79,12 @@ fn parse_uri_host_port(uri_str: &str) -> Result<(String, u16), String> {
 /// the whole advertised surface.
 pub const BSF_SERVICES: &[(SbiServiceType, &[&str])] = &[
     // TS 29.521 Nbsf_Management. The PCF registers and the AF/NEF/SMF look up
-    // PCF bindings; SCP is allowed because it proxies on their behalf.
+    // PCF bindings; SCP is allowed because it proxies on their behalf. TS 29.521
+    // §4.1.3.2 also names the NWDAF (discovers the PCF of a PDU session), the
+    // TSCTSF, the MBSF and the 5G DDNMF as consumers.
     (
         SbiServiceType::NbsfManagement,
-        &["PCF", "AF", "NEF", "SMF", "SCP"],
+        &["PCF", "AF", "NEF", "SMF", "SCP", "NWDAF", "TSCTSF", "MBSF", "5G_DDNMF"],
     ),
 ];
 
