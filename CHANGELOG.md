@@ -305,6 +305,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
     report, with exactly the objects that report carries, and once when a subscription ends.
 
 ### Fixed
+- **The error of a failed access token request no longer holds the NRF's answer** (#2626). The whole
+  body of a refusal, or the value a malformed token response carried, went into the log of the NF
+  that asked and, through the SCP, into the ProblemDetails sent to the consumer. The error now
+  carries the status and a known code (TS 29.510 AccessTokenErr, `MISSING_PARAMETER`,
+  `MISSING_BODY`), else `(unknown code)`; the NRF's own log has the reason. The SCP chooses 400
+  `MISSING_ACCESS_TOKEN_INFO` or 403 `ACCESS_TOKEN_DENIED` by that code, not by searching the text.
+  The `Debug` output of the token request, response and consumer shows no token and no assertion.
 - **Demo D442S no longer refuses an honest HINT** (#2582). The simulator rounded positions to whole
   metres, which gave every sensing report of a second the same error, and the tracker's covariance
   came out too small: 260 of 1000 honest p1 replays failed validation. nextgsim now carries
