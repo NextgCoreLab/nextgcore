@@ -63,9 +63,19 @@ no target would activate time distribution for nobody.
 `POST` / `GET` / `PATCH` / `PUT` / `DELETE` on
 `/ntsctsf-qos-tsctsf/v1/tsc-qos-requests[/{transactionRefId}]`, plus
 Subscribe/Unsubscribe on `/ntsctsf-qos-tsctsf/v1/subscriptions`, with an outbound
-Notify to every subscriber scoped to the transaction on an Update. An **unscoped**
-subscription (no `transactionRefId`) is notified for every transaction, because a
-subscriber that named none asked for everything.
+Notify on an Update of a transaction. Who is notified follows who may read the session
+([Resources are bound to the NF that created them](overview.md#resources-are-bound-to-the-nf-that-created-them-1809-1865-1937)):
+
+- A subscription **with** a `transactionRefId` covers that transaction. Subscribing to one
+  the caller may not read is answered as a read of it is, `404` when it does not exist and
+  `403` when another consumer created it, and nothing is stored.
+- A subscription **without** a `transactionRefId` covers the sessions of the consumer that
+  subscribed, not those of other consumers.
+- The session's owner and the subscription's are compared again when a notification is sent.
+- A session or subscription made with no verified identity has no owner. Under `dev` an
+  ownerless session is notified to every matching subscriber, as anyone may read it, and an
+  ownerless subscription gets ownerless sessions only. Under `production` neither can be
+  created, and an ownerless session is notified to nobody.
 
 ### Administrative route (not a 3GPP service operation)
 
