@@ -86,6 +86,17 @@ pub enum SbiError {
     #[error("Authorization failed: {0}")]
     AuthorizationFailed(String),
 
+    /// The NRF refused an access token request (TS 29.510 §5.4.2.2). It carries the
+    /// refusal's code and nothing else of the answer, whose text could hold a token
+    /// or a client assertion (#2626).
+    #[error("Authorization failed: NRF token request failed (HTTP {status}): {code}")]
+    TokenRequestRefused {
+        /// The answer's HTTP status.
+        status: u16,
+        /// Its error code.
+        code: crate::oauth::TokenRefusalCode,
+    },
+
     /// Resource not found
     #[error("Resource not found: {0}")]
     NotFound(String),
@@ -127,7 +138,7 @@ impl SbiError {
             Self::NotFound(_) => Some(404),
             Self::Conflict(_) => Some(409),
             Self::AuthenticationFailed(_) => Some(401),
-            Self::AuthorizationFailed(_) => Some(403),
+            Self::AuthorizationFailed(_) | Self::TokenRequestRefused { .. } => Some(403),
             Self::ServiceUnavailable(_) => Some(503),
             // #65: what the caller should report onward. The request was not
             // served, and 503 is the status a consumer of THIS NF should see when

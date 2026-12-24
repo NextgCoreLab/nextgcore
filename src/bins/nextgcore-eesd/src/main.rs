@@ -2753,7 +2753,7 @@ async fn handle_acr_status_update(request: &SbiRequest) -> SbiResponse {
         );
     }
     if let Some(info) = req.act_result_info.as_ref() {
-        if let Err(resp) = apply_act_result(&req.eas_id, info) {
+        if let Err(resp) = apply_act_result(&req.eas_id, info, request) {
             return *resp;
         }
     }
@@ -2790,7 +2790,20 @@ async fn handle_acr_status_update(request: &SbiRequest) -> SbiResponse {
 /// (TS 23.558 §8.8.3.8 step 2), complete or fail it, and tell its ACT-status
 /// and ACR-events subscribers. `Err` is the response to send instead: 400 for
 /// an unusable `actResultInfo`, 404 `RESOURCE_NOT_FOUND` for no such ACR.
-fn apply_act_result(eas_id: &str, info: &acr::ACTResultInfo) -> Result<(), Box<SbiResponse>> {
+///
+/// #2634: only for the EAS that reports it. `easId` is what the request says, and
+/// the token's scope is any EAS's, so the reporter is the caller's own
+/// registration of `easId`; with none, 403 and nothing changes. The rule is
+/// `owner_binding`'s, as for the registration itself: every route of this EES
+/// requires a token under either SBI profile, so a registration has an owner,
+/// and it alone reports. A registration without one (made with a token that
+/// names no subject, possible under `dev` only) is anyone's under `dev` and
+/// nobody's under `production`.
+fn apply_act_result(
+    eas_id: &str,
+    info: &acr::ACTResultInfo,
+    request: &SbiRequest,
+) -> Result<(), Box<SbiResponse>> {
     if info.ue_id.trim().is_empty() || info.eas_end_point.is_empty() {
         return Err(Box::new(send_bad_request(
             "Mandatory IE actResultInfo.ueId/easEndPoint is empty",
@@ -2810,8 +2823,19 @@ fn apply_act_result(eas_id: &str, info: &acr::ACTResultInfo) -> Result<(), Box<S
         }
     };
     let ctx = ees_self();
+    let reporter_at = ctx
+        .read()
+        .ok()
+        .and_then(|c| c.reporting_eas(eas_id, visible_to(request)));
+    let Some(reporter_at) = reporter_at else {
+        log::warn!("ACR status update refused: easId={eas_id:?} is not registered by the caller");
+        return Err(Box::new(nextgcore_sbi::server::send_forbidden(
+            "ACR status update: the EAS is not registered by the requester",
+            None,
+        )));
+    };
     let updated = ctx.read().ok().and_then(|c| {
-        let updated = c.acr_status_update(eas_id, info, status.clone())?;
+        let updated = c.acr_status_update(eas_id, &reporter_at, info, status.clone())?;
         // #106: an ACR that reached a terminal ACT outcome is what an
         // `ACTStatusSubsc` subscribes to (TS 29.558 §5.11). R1 m3: once, when
         // it reaches it.
@@ -3312,12 +3336,11 @@ fn emit_acrevents(
 /// subscribers, carrying the selected T-EAS as `trgtInfo.trgetEASInfo`.
 fn emit_acrevents_target_info(req: &AcrDetermReq, state: &AcrState) {
     // Build the T-EAS DiscoveredEas from a short read of the registered pool.
-    let trgt_info = state.t_eas_id.as_deref().and_then(|tid| {
+    // #2635: by its endpoint, since the S-EAS has the same `easId`.
+    let selected = state.t_eas_id.as_deref().zip(state.t_eas_endpoint.as_ref());
+    let trgt_info = selected.and_then(|(tid, at)| {
         let ctx = ees_self();
-        let profile = ctx
-            .read()
-            .ok()
-            .and_then(|c| c.eas_discover(Some(tid), None).into_iter().next());
+        let profile = ctx.read().ok().and_then(|c| c.eas_at(tid, at));
         profile.map(|eas| TargetInfo {
             trget_eas_info: Some(types::DiscoveredEas::of(eas)),
             trget_ees_info: None,
@@ -9066,6 +9089,198 @@ mod tests {
         assert!(st.acr_res);
         assert_eq!(st.t_eas_endpoint.fqdn.as_deref(), Some("t.2319-ok"));
 
+        notifier::set_notifier(std::sync::Arc::new(notifier::QueueNotifier::default()));
+        auth::clear_auth_jwks();
+    }
+
+    /// #2634: register `eas_id` at `end_pt` (JSON) with a token for `sub`.
+    fn register_eas_as_2634(sk: &SigningKey, sub: &str, eas_id: &str, end_pt: &str) {
+        let req = SbiRequest::post("/eees-easregistration/v1/registrations")
+            .with_header(
+                "Authorization",
+                bearer_sub(sk, "k1", "eees-easregistration", sub),
+            )
+            .with_body(
+                format!(r#"{{"easProf":{{"easId":"{eas_id}","endPt":{end_pt},"type":"V2X"}}}}"#),
+                "application/json",
+            );
+        assert_eq!(block_on(ees_sbi_request_handler(req)).status, 201);
+    }
+
+    /// #2634: `sub` reports a successful ACT for `ue`, naming the EAS at `other`.
+    fn report_as_2634(sk: &SigningKey, sub: &str, ue: &str, other: &str) -> SbiResponse {
+        let req = SbiRequest::post("/eees-acrstatus-update/v1/request-acrupdate")
+            .with_header(
+                "Authorization",
+                bearer_sub(sk, "k1", auth::SCOPE_ACRSTATUS_UPDATE, sub),
+            )
+            .with_body(
+                format!(
+                    r#"{{"easId":"eas.{ue}","actResultInfo":{{"actResult":"SUCCESSFUL",
+                        "ueId":"{ue}","easEndPoint":{{"fqdn":"{other}"}}}}}}"#
+                ),
+                "application/json",
+            );
+        block_on(ees_sbi_request_handler(req))
+    }
+
+    /// #2634: only the EAS that takes part in the relocation reports its result.
+    /// Its `easId` is every instance's, and the token's scope is any EAS's, so a
+    /// caller without a registration of that `easId` is refused, and one that has
+    /// another instance's cannot report as that one. Nothing changes and nobody
+    /// is told.
+    ///
+    /// REVERT-VERIFIED: with the owner not looked at, the stranger completes the
+    /// ACR; with any registration of the `easId` taken as the reporter's, the
+    /// S-EAS naming itself does.
+    #[test]
+    fn only_a_party_to_the_acr_reports_its_result_2634() {
+        use notifier::Notifier;
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let n = std::sync::Arc::new(notifier::QueueNotifier::default());
+        notifier::set_notifier(n.clone());
+        for (ue, reporter, other) in [
+            ("msisdn-2634-s", "eas-s", "t.2634"),
+            ("msisdn-2634-t", "eas-t", "s.2634"),
+        ] {
+            let eas = format!("eas.{ue}");
+            register_eas_as_2634(&sk, "eas-s", &eas, r#"{"fqdn":"s.2634"}"#);
+            register_eas_as_2634(&sk, "eas-t", &eas, r#"{"fqdn":"t.2634"}"#);
+            // An EAS of another application, with the same scope.
+            register_eas_as_2634(&sk, "eas-x", "eas.x", r#"{"fqdn":"x.2634"}"#);
+            initiate_acr(&sk, ue, "s.2634", "t.2634");
+            create_acrevents_ok(
+                &sk,
+                &format!(
+                    r#"{{"eecId":"eec-2634","ueId":"{ue}","easIds":["{eas}"],
+                        "eventIds":"ACR_COMPLETE","notificationDestination":"http://eec-2634/"}}"#
+                ),
+            );
+            let _ = n.drain();
+
+            for named in ["s.2634", "t.2634"] {
+                let refused = report_as_2634(&sk, "eas-x", ue, named);
+                assert_eq!(refused.status, 403, "{ue}: {named}");
+                let said = refused.http.content.unwrap_or_default();
+                assert!(!said.contains("eas-s") && !said.contains("eas-t"), "{said}");
+            }
+            // The reporter names its own endpoint: that is the other's report.
+            let own = if reporter == "eas-s" {
+                "s.2634"
+            } else {
+                "t.2634"
+            };
+            assert_eq!(report_as_2634(&sk, reporter, ue, own).status, 404);
+            assert_eq!(acr_status_of(ue), Some(acr::AcrStatus::Initiated));
+            assert!(n.drain().is_empty());
+
+            assert_eq!(report_as_2634(&sk, reporter, ue, other).status, 204);
+            assert_eq!(acr_status_of(ue), Some(acr::AcrStatus::Completed));
+            assert_eq!(n.drain().len(), 1);
+        }
+        notifier::set_notifier(std::sync::Arc::new(notifier::QueueNotifier::default()));
+        auth::clear_auth_jwks();
+    }
+
+    /// #2634: the owner check under each SBI profile. This EES requires a token
+    /// under both, so a registration has an owner, and the check is the same. One
+    /// without (its token named no subject, admitted under `dev` only) is open
+    /// under `dev`, so nobody is locked out there, and frozen under `production`.
+    /// An `easId` registered nowhere here is not refused by this check: it is the
+    /// 404 of an unknown ACR.
+    #[test]
+    fn the_reporter_is_the_registrations_owner_under_either_profile_2634() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        register_eas_as_2634(&sk, "eas-s", "owned", r#"{"fqdn":"s.2634p"}"#);
+        register_eas_as_2634(&sk, " ", "ownerless", r#"{"fqdn":"o.2634p"}"#);
+        let reporter = |eas_id: &str, sub: &str, production: bool| {
+            let mut request = SbiRequest::post("/");
+            request.oauth2_subject = Some(sub.to_string());
+            let found = ees_self().read().unwrap().reporting_eas(eas_id, |owner| {
+                owner_binding::non_owner_refusal_with(owner, &request, production).is_none()
+            });
+            found.map(|at| at.len())
+        };
+        for production in [false, true] {
+            assert_eq!(reporter("owned", "eas-s", production), Some(1));
+            assert_eq!(reporter("owned", "eas-x", production), None);
+            assert_eq!(reporter("owned", "", production), None);
+            assert_eq!(reporter("unknown", "eas-x", production), Some(0));
+        }
+        assert_eq!(reporter("ownerless", "eas-x", false), Some(1));
+        assert_eq!(reporter("ownerless", "eas-x", true), None);
+
+        // And with no key to verify a token by, no caller gets as far as this.
+        auth::clear_auth_jwks();
+        assert_eq!(report_as_2634(&sk, "eas-s", "owned", "s.2634p").status, 401);
+    }
+
+    /// #2635: TARGET_INFORMATION names the T-EAS that was selected, by its
+    /// endpoint, never the S-EAS, whose `easId` is the same. The S-EAS is not
+    /// selected either when the request writes its endpoint another way than its
+    /// registration does. Repeated, because the registrations are in a hash map,
+    /// whose order changes from one map to the next.
+    ///
+    /// REVERT-VERIFIED: with the profile looked up by `easId`, or the S-EAS
+    /// compared field for field, a round names s.2635.
+    #[test]
+    fn target_information_names_the_selected_t_eas_2635() {
+        use notifier::Notifier;
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let n = std::sync::Arc::new(notifier::QueueNotifier::default());
+        notifier::set_notifier(n.clone());
+        let determine = |eas_id: &str| {
+            let req = SbiRequest::post("/eees-appctxtreloc/v1/determine")
+                .with_header("Authorization", bearer(&sk, "k1", auth::SCOPE_APPCTXTRELOC))
+                .with_body(
+                    format!(
+                        r#"{{"requestorId":"eec-2635","ueId":"msisdn-2635","easId":"{eas_id}",
+                            "sEasEndpoint":{{"fqdn":"s.2635"}}}}"#
+                    ),
+                    "application/json",
+                );
+            block_on(ees_sbi_request_handler(req)).status
+        };
+        let s_eas = r#"{"fqdn":"s.2635","ipv4Addrs":["192.0.2.35"]}"#;
+        for round in 0..24 {
+            ees_context_init(512);
+            let eas = format!("eas.2635-{round}");
+            register_eas_as_2634(&sk, "eas-s", &eas, s_eas);
+            assert_eq!(determine(&eas), 503, "the S-EAS is no target of its own");
+            register_eas_as_2634(&sk, "eas-t", &eas, r#"{"fqdn":"t.2635"}"#);
+            let id = create_acrevents_ok(
+                &sk,
+                &format!(
+                    r#"{{"eecId":"eec-2635","ueId":"msisdn-2635","easIds":["{eas}"],
+                        "eventIds":"TARGET_INFORMATION",
+                        "notificationDestination":"http://eec-2635/"}}"#
+                ),
+            );
+            let _ = n.drain();
+            assert_eq!(determine(&eas), 204);
+            let got = n.drain();
+            assert_eq!(got.len(), 1);
+            assert_eq!(
+                got[0].body["trgtInfo"]["trgetEASInfo"]["eas"]["endPt"]["fqdn"], "t.2635",
+                "round {round}: {}",
+                got[0].body
+            );
+            delete_acrevents(&sk, &id);
+        }
         notifier::set_notifier(std::sync::Arc::new(notifier::QueueNotifier::default()));
         auth::clear_auth_jwks();
     }

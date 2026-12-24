@@ -767,6 +767,47 @@ impl EesContext {
         self.registrations.read().map(|r| r.len()).unwrap_or(0)
     }
 
+    /// #2634: the endpoints at which the caller of a status update has `eas_id`
+    /// registered. The EASes of one application share their `easId` (TS 23.558
+    /// §7.2.4), so the ID alone does not say which EAS is calling: `may_act`
+    /// tells the caller's registrations by the owner recorded for each. `None`
+    /// when `eas_id` is registered here, but not by the caller.
+    pub fn reporting_eas(
+        &self,
+        eas_id: &str,
+        may_act: impl Fn(Option<&str>) -> bool,
+    ) -> Option<Vec<crate::types::EndPoint>> {
+        let registered: Vec<(String, crate::types::EndPoint)> = self
+            .registrations
+            .read()
+            .map(|regs| {
+                regs.iter()
+                    .filter(|(_, r)| r.eas_prof.eas_id == eas_id)
+                    .map(|(id, r)| (id.clone(), r.eas_prof.end_pt.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let any = !registered.is_empty();
+        let own: Vec<_> = registered
+            .into_iter()
+            .filter(|(id, _)| may_act(self.owner_of(Owned::EasRegistration, id).as_deref()))
+            .map(|(_, at)| at)
+            .collect();
+        (!any || !own.is_empty()).then_some(own)
+    }
+
+    /// The registered profile of `eas_id` at `at` (#2635). The `easId` alone
+    /// names every EAS of the application, the S-EAS of a relocation included.
+    pub fn eas_at(&self, eas_id: &str, at: &crate::types::EndPoint) -> Option<EasProfile> {
+        self.registrations
+            .read()
+            .ok()?
+            .values()
+            .map(|r| &r.eas_prof)
+            .find(|p| p.eas_id == eas_id && p.end_pt == *at)
+            .cloned()
+    }
+
     /// Minimal EAS discovery by `easId` and/or `type` filter.
     ///
     /// NOTE: the full `EasDiscoveryReq`/`EasDiscoveryFilter`/`EasDiscoveryResp`
@@ -1372,7 +1413,9 @@ impl EesContext {
         let t_profile = req.eas_id.as_deref().and_then(|s_eas_id| {
             regs.values()
                 .map(|r| &r.eas_prof)
-                .find(|p| p.eas_id == s_eas_id && p.end_pt != req.s_eas_endpoint)
+                // #2635: another server, not another way of writing the S-EAS's
+                // endpoint (an FQDN here, the FQDN and its addresses there).
+                .find(|p| p.eas_id == s_eas_id && !p.end_pt.shares_address(&req.s_eas_endpoint))
         });
         let (t_eas_id, t_endpoint) = match t_profile {
             Some(p) => (Some(p.eas_id.clone()), Some(p.end_pt.clone())),
@@ -1584,20 +1627,13 @@ impl EesContext {
     pub fn acr_status_update(
         &self,
         eas_id: &str,
+        reporter_at: &[crate::types::EndPoint],
         info: &crate::acr::ACTResultInfo,
         status: AcrStatus,
     ) -> Option<AcrStatusUpdated> {
         // R5-M3: the reporter is "the EAS involved in the ACT" other than the
-        // one it names (§8.8.3.8 step 2), an EAS registered here.
-        let reporter_at: Vec<crate::types::EndPoint> = self
-            .registrations
-            .read()
-            .ok()?
-            .values()
-            .map(|r| &r.eas_prof)
-            .filter(|p| p.eas_id == eas_id)
-            .map(|p| p.end_pt.clone())
-            .collect();
+        // one it names (§8.8.3.8 step 2), an EAS registered here. #2634: at
+        // `reporter_at`, the endpoints of the caller's own registrations.
         let reporter_is_other_end = |st: &AcrState| {
             let named = |e: &Option<crate::types::EndPoint>| {
                 e.as_ref()
@@ -1628,7 +1664,7 @@ impl EesContext {
         // as S-EES: the contexts it held then are claimed (`held_cntx_ids`).
         // A retransmission finds no such context: it was removed
         // (cancellation) or is claimed (otherwise).
-        let recorded = self.acr_as_target(eas_id, info, &reporter_at);
+        let recorded = self.acr_as_target(eas_id, info, reporter_at);
         let live = self.live_cntx_ids();
         let (state, first, in_use) = {
             let mut states = self.acr_states.write().ok()?;
@@ -1840,14 +1876,12 @@ impl EesContext {
         };
         drop(ctxs);
         // The reporter is the T-EAS, registered here: its endpoint is the
-        // T-EAS endpoint (the registration of that EAS ID not at the S-EAS's
-        // address, should both instances be registered here).
-        let t_eas_endpoint = self.registrations.read().ok().and_then(|regs| {
-            regs.values()
-                .map(|r| &r.eas_prof)
-                .find(|p| p.eas_id == eas_id && !p.end_pt.shares_address(&info.eas_end_point))
-                .map(|p| p.end_pt.clone())
-        });
+        // T-EAS endpoint (of the reporter's registrations, the one not at the
+        // S-EAS's address).
+        let t_eas_endpoint = reporter_at
+            .iter()
+            .find(|e| !e.shares_address(&info.eas_end_point))
+            .cloned();
         Some((
             None,
             AcrState {
