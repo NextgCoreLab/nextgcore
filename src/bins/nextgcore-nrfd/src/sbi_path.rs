@@ -2,12 +2,9 @@
 //!
 //! Port of src/nrf/sbi-path.c - SBI server open/close and notification sending
 
-use crate::nnrf_build::{
-    nrf_nnrf_nfm_build_nf_profile_changed_notify, nrf_nnrf_nfm_build_nf_status_notify, ChangeItem,
-    NotificationEventType,
-};
+use crate::nnrf_build::{Notification, NotificationEventType};
 use crate::nnrf_handler::{
-    nf_manager, same_nf_set_id, NfProfile, SubscrCond, SubscrCondKind, SubscriptionData,
+    same_nf_set_id, NfProfile, SubscrCond, SubscrCondKind, SubscriptionData,
 };
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::message::SbiRequest;
@@ -16,6 +13,7 @@ use nextgcore_sbi::security::{sbi_client_config_for_profile, SbiProfile};
 use nextgcore_sbi::types::{NfType, UriScheme};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 /// SBI server state
 static SBI_SERVER_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -181,16 +179,21 @@ pub fn nrf_sbi_is_running() -> bool {
     SBI_SERVER_RUNNING.load(Ordering::SeqCst)
 }
 
-/// Notification send result
+/// How one try to send a notification ended.
 #[derive(Debug)]
 pub enum NotifySendResult {
-    /// Successfully sent
+    /// The subscriber took it.
     Success,
-    /// Failed to send
-    Failed(String),
-    /// No client available
-    NoClient,
+    /// The subscriber does not want it, or it may not be sent: no use to try again.
+    Refused(String),
+    /// No answer, or a 5xx: a later try can succeed.
+    Unreachable(String),
 }
+
+/// How long the subscriber has to accept the connection, and then to answer. Short,
+/// as its later notifications wait meanwhile.
+const NOTIFY_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const NOTIFY_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Whether a subscription may name `notification_uri` under `profile` (#1869).
 ///
@@ -242,36 +245,24 @@ fn notify_client_config(
     Ok(sbi_client_config_for_profile(host, port, profile))
 }
 
-/// Send a pre-built notify request over HTTP/2 to the subscriber URI.
-/// Shared by all async single-subscriber send functions.
-async fn dispatch_notify_request_async(
-    notify_request: &crate::nnrf_build::SbiNotifyRequest,
-    nf_instance_id: &str,
-    notification_uri: &str,
-    req_nf_type: Option<&str>,
-    event_str: &str,
+/// Send `notification` to the subscriber once.
+pub async fn send_status_notification(
+    subscription: &SubscriptionData,
+    notification: &Notification,
 ) -> NotifySendResult {
-    dispatch_notify_request_under(
-        notify_request,
-        nf_instance_id,
-        notification_uri,
-        req_nf_type,
-        event_str,
-        SbiProfile::resolve(),
-    )
-    .await
+    send_status_notification_under(subscription, notification, SbiProfile::resolve()).await
 }
 
-/// [`dispatch_notify_request_async`] under an explicit profile, so a test can
-/// drive the production path without the process-global override.
-async fn dispatch_notify_request_under(
-    notify_request: &crate::nnrf_build::SbiNotifyRequest,
-    nf_instance_id: &str,
-    notification_uri: &str,
-    req_nf_type: Option<&str>,
-    event_str: &str,
+/// [`send_status_notification`] under an explicit profile, so a test can drive the
+/// production path without the process-global override.
+async fn send_status_notification_under(
+    subscription: &SubscriptionData,
+    notification: &Notification,
     profile: SbiProfile,
 ) -> NotifySendResult {
+    let notification_uri = subscription.notification_uri.as_str();
+    let nf_instance_id = notification.nf_instance_id.as_str();
+    let event_str = notification.event.as_str();
     // #940: the subscriber's callback URI may carry a bearer token (the AMF's does),
     // so it is logged with its last segment redacted, never whole. Every use below
     // is a log line or a logged error; named `logged_uri` so the #1018 scan sees it
@@ -282,11 +273,11 @@ async fn dispatch_notify_request_under(
          nf_instance={nf_instance_id})"
     );
 
-    let (host, port, path, scheme) = match parse_notification_uri(&notify_request.callback_uri) {
+    let (host, port, path, scheme) = match parse_notification_uri(notification_uri) {
         Some(parts) => parts,
         None => {
             log::error!("Failed to parse notification URI: {logged_uri}");
-            return NotifySendResult::Failed(format!("Invalid notification URI: {logged_uri}"));
+            return NotifySendResult::Refused(format!("Invalid notification URI: {logged_uri}"));
         }
     };
 
@@ -297,10 +288,14 @@ async fn dispatch_notify_request_under(
         Ok(config) => config,
         Err(reason) => {
             log::warn!("NF status notify to {logged_uri} not sent: {reason}");
-            return NotifySendResult::Failed(reason);
+            return NotifySendResult::Refused(reason);
         }
     };
-    let client = SbiClient::new(client_config);
+    let client = SbiClient::new(
+        client_config
+            .with_connect_timeout(NOTIFY_CONNECT_TIMEOUT)
+            .with_request_timeout(NOTIFY_ANSWER_TIMEOUT),
+    );
 
     // OAuth2 audience must be the ACTUAL subscriber NF type (TS 33.501 §13.4.1:
     // the access token's `audience` claim identifies the NF service producer the
@@ -318,7 +313,7 @@ async fn dispatch_notify_request_under(
     // The subscriber rejects an unauthenticated notify with 401, which is a
     // truthful and debuggable failure, unlike a plausible token for the wrong
     // audience.
-    let client = match req_nf_type {
+    let client = match subscription.req_nf_type.as_deref() {
         Some(raw) => match nf_type_from_str(raw) {
             Some(target) => attach_oauth2(client, target),
             None => {
@@ -342,9 +337,9 @@ async fn dispatch_notify_request_under(
     };
 
     let sbi_request = SbiRequest::post(&path)
-        .with_header("Content-Type", &notify_request.content_type)
-        .with_header("Accept", &notify_request.accept)
-        .with_body(notify_request.body.clone(), &notify_request.content_type);
+        .with_header("Content-Type", "application/json")
+        .with_header("Accept", "application/problem+json")
+        .with_body(notification.text.clone(), "application/json");
 
     match client.send_request(sbi_request).await {
         Ok(response) => {
@@ -366,123 +361,20 @@ async fn dispatch_notify_request_under(
                     event_str,
                     status
                 );
-                NotifySendResult::Failed(format!("HTTP {status}"))
+                // 429 (TS 29.500 §5.2.7.2) and a 5xx can pass.
+                if status == 429 || status >= 500 {
+                    NotifySendResult::Unreachable(format!("HTTP {status}"))
+                } else {
+                    NotifySendResult::Refused(format!("HTTP {status}"))
+                }
             }
         }
         Err(e) => {
             let e = nextgcore_sbi::log_redact::redact_callback_tokens(&e.to_string());
-            log::error!("Failed to deliver NF status notify to {logged_uri}: {e}");
-            NotifySendResult::Failed(e)
+            log::warn!("NF status notify to {logged_uri} not delivered: {e}");
+            NotifySendResult::Unreachable(e)
         }
     }
-}
-
-/// Send NF status notify to a single subscriber (async version)
-///
-/// Builds and sends an NF status notification to the subscriber's callback URI
-/// using the nextgcore-sbi HTTP/2 client.
-pub async fn nrf_nnrf_nfm_send_nf_status_notify_async(
-    subscription_data: &SubscriptionData,
-    event: NotificationEventType,
-    nf_instance: &NfProfile,
-    server_uri: &str,
-) -> NotifySendResult {
-    let notify_request = match nrf_nnrf_nfm_build_nf_status_notify(
-        subscription_data,
-        event,
-        nf_instance,
-        server_uri,
-    ) {
-        Some(req) => req,
-        None => {
-            log::error!("nrf_nnrf_nfm_build_nf_status_notify() failed");
-            return NotifySendResult::Failed("Failed to build notification".to_string());
-        }
-    };
-
-    dispatch_notify_request_async(
-        &notify_request,
-        &nf_instance.nf_instance_id,
-        &subscription_data.notification_uri,
-        subscription_data.req_nf_type.as_deref(),
-        event.as_str(),
-    )
-    .await
-}
-
-/// Send an NF_PROFILE_CHANGED notification carrying `profile_changes` to a
-/// single subscriber (async version, TS 29.510 §5.2.2.6).
-pub async fn nrf_nnrf_nfm_send_nf_profile_changed_notify_async(
-    subscription_data: &SubscriptionData,
-    nf_instance: &NfProfile,
-    server_uri: &str,
-    profile_changes: Vec<ChangeItem>,
-) -> NotifySendResult {
-    let notify_request = match nrf_nnrf_nfm_build_nf_profile_changed_notify(
-        subscription_data,
-        nf_instance,
-        server_uri,
-        profile_changes,
-    ) {
-        Some(req) => req,
-        None => {
-            log::error!("nrf_nnrf_nfm_build_nf_profile_changed_notify() failed");
-            return NotifySendResult::Failed(
-                "Failed to build profile-changed notification".to_string(),
-            );
-        }
-    };
-
-    dispatch_notify_request_async(
-        &notify_request,
-        &nf_instance.nf_instance_id,
-        &subscription_data.notification_uri,
-        subscription_data.req_nf_type.as_deref(),
-        NotificationEventType::NfProfileChanged.as_str(),
-    )
-    .await
-}
-
-/// Send NF status notify to a single subscriber (sync stub for backward compat)
-///
-/// Builds and sends an NF status notification to the subscriber's callback URI
-pub fn nrf_nnrf_nfm_send_nf_status_notify(
-    subscription_data: &SubscriptionData,
-    event: NotificationEventType,
-    nf_instance: &NfProfile,
-    server_uri: &str,
-) -> NotifySendResult {
-    // Build the notification request
-    let request = match nrf_nnrf_nfm_build_nf_status_notify(
-        subscription_data,
-        event,
-        nf_instance,
-        server_uri,
-    ) {
-        Some(req) => req,
-        None => {
-            log::error!("nrf_nnrf_nfm_build_nf_status_notify() failed");
-            return NotifySendResult::Failed("Failed to build notification".to_string());
-        }
-    };
-
-    // The subscriber's callback URI may carry its bearer token (#940): logged
-    // with the last segment redacted, as the queued line below (#1026 review).
-    log::debug!(
-        "Sending NF status notify to {} (event={:?}, nf_instance={})",
-        nextgcore_sbi::log_redact::redact_last_segment(&request.callback_uri),
-        event,
-        nf_instance.nf_instance_id
-    );
-
-    log::info!(
-        "NF status notify queued: {} -> {} ({})",
-        nf_instance.nf_instance_id,
-        nextgcore_sbi::log_redact::redact_last_segment(&subscription_data.notification_uri),
-        event.as_str()
-    );
-
-    NotifySendResult::Success
 }
 
 /// Parse a notification URI into (host, port, path, scheme) components.
@@ -515,223 +407,11 @@ fn parse_notification_uri(uri: &str) -> Option<(String, u16, String, UriScheme)>
     Some((host, port, path.to_string(), scheme))
 }
 
-/// Send NF status notify to all matching subscribers (async version)
-///
-/// Iterates through all subscriptions and sends notifications to those
-/// that match the NF instance based on subscription conditions.
-/// Delivers notifications concurrently using tokio tasks.
-pub async fn nrf_nnrf_nfm_send_nf_status_notify_all_async(
-    event: NotificationEventType,
-    nf_instance: &NfProfile,
-    server_uri: &str,
-) -> Result<u32, String> {
-    let manager = nf_manager();
-    let subscriptions = manager.list_subscriptions();
-
-    let mut sent_count = 0u32;
-
-    for subscription in &subscriptions {
-        if !subscription_matches(subscription, nf_instance) {
-            continue;
-        }
-        if !subscription_accepts_event(subscription, event) {
-            continue;
-        }
-
-        // Send notification asynchronously
-        match nrf_nnrf_nfm_send_nf_status_notify_async(subscription, event, nf_instance, server_uri)
-            .await
-        {
-            NotifySendResult::Success => {
-                sent_count += 1;
-            }
-            NotifySendResult::Failed(err) => {
-                log::error!(
-                    "Failed to send NF status notify to {}: {}",
-                    nextgcore_sbi::log_redact::redact_last_segment(&subscription.notification_uri),
-                    err
-                );
-                // Continue sending to other subscribers rather than aborting
-            }
-            NotifySendResult::NoClient => {
-                log::warn!("No client for subscription {}", subscription.id);
-            }
-        }
-    }
-
-    log::info!(
-        "Sent {} NF status notifications for {} (event={:?})",
-        sent_count,
-        nf_instance.nf_instance_id,
-        event
-    );
-
-    Ok(sent_count)
-}
-
-/// Send NF_PROFILE_CHANGED notifications to all matching subscribers (async).
-///
-/// Mirrors `nrf_nnrf_nfm_send_nf_status_notify_all_async` but carries the
-/// RFC 6902-style `profileChanges` list in the body (TS 29.510 §5.2.2.6).
-pub async fn nrf_nnrf_nfm_send_nf_profile_changed_notify_all_async(
-    nf_instance: &NfProfile,
-    server_uri: &str,
-    profile_changes: Vec<ChangeItem>,
-) -> Result<u32, String> {
-    let manager = nf_manager();
-    let subscriptions = manager.list_subscriptions();
-    let mut sent_count = 0u32;
-
-    let changed_attributes = changed_attribute_names(&profile_changes);
-
-    for subscription in &subscriptions {
-        if !subscription_matches(subscription, nf_instance) {
-            continue;
-        }
-        if !subscription_accepts_event(subscription, NotificationEventType::NfProfileChanged) {
-            continue;
-        }
-        if !subscription_accepts_profile_changes(subscription, &changed_attributes) {
-            continue;
-        }
-
-        match nrf_nnrf_nfm_send_nf_profile_changed_notify_async(
-            subscription,
-            nf_instance,
-            server_uri,
-            profile_changes.clone(),
-        )
-        .await
-        {
-            NotifySendResult::Success => {
-                sent_count += 1;
-            }
-            NotifySendResult::Failed(err) => {
-                log::error!(
-                    "Failed to send NF_PROFILE_CHANGED notify to {}: {}",
-                    nextgcore_sbi::log_redact::redact_last_segment(&subscription.notification_uri),
-                    err
-                );
-                // Continue to remaining subscribers.
-            }
-            NotifySendResult::NoClient => {
-                log::warn!("No client for subscription {}", subscription.id);
-            }
-        }
-    }
-
-    log::info!(
-        "Sent {} NF_PROFILE_CHANGED notifications for {}",
-        sent_count,
-        nf_instance.nf_instance_id
-    );
-
-    Ok(sent_count)
-}
-
-/// Send NF_PROFILE_CHANGED notifications to a provided subscriber list (sync
-/// stub, used in unit tests — mirrors the existing sync all function).
-pub fn nrf_nnrf_nfm_send_nf_profile_changed_notify_all(
-    nf_instance: &NfProfile,
-    server_uri: &str,
-    subscriptions: &[SubscriptionData],
-    profile_changes: Vec<ChangeItem>,
-) -> Result<u32, String> {
-    let mut sent_count = 0u32;
-    let changed_attributes = changed_attribute_names(&profile_changes);
-
-    for subscription in subscriptions {
-        if !subscription_matches(subscription, nf_instance) {
-            continue;
-        }
-        if !subscription_accepts_event(subscription, NotificationEventType::NfProfileChanged) {
-            continue;
-        }
-        if !subscription_accepts_profile_changes(subscription, &changed_attributes) {
-            continue;
-        }
-
-        let notify_request = nrf_nnrf_nfm_build_nf_profile_changed_notify(
-            subscription,
-            nf_instance,
-            server_uri,
-            profile_changes.clone(),
-        );
-        match notify_request {
-            Some(_) => {
-                log::info!(
-                    "NF_PROFILE_CHANGED notify queued: {} -> {}",
-                    nf_instance.nf_instance_id,
-                    nextgcore_sbi::log_redact::redact_last_segment(&subscription.notification_uri)
-                );
-                sent_count += 1;
-            }
-            None => {
-                return Err("Failed to build NF_PROFILE_CHANGED notification".to_string());
-            }
-        }
-    }
-
-    log::info!(
-        "Sent {} NF_PROFILE_CHANGED notifications for {}",
-        sent_count,
-        nf_instance.nf_instance_id
-    );
-
-    Ok(sent_count)
-}
-
-/// Send NF status notify to all matching subscribers (sync version)
-///
-/// Iterates through all subscriptions and sends notifications to those
-/// that match the NF instance based on subscription conditions
-pub fn nrf_nnrf_nfm_send_nf_status_notify_all(
-    event: NotificationEventType,
-    nf_instance: &NfProfile,
-    server_uri: &str,
-    subscriptions: &[SubscriptionData],
-) -> Result<u32, String> {
-    let mut sent_count = 0u32;
-
-    for subscription in subscriptions {
-        if !subscription_matches(subscription, nf_instance) {
-            continue;
-        }
-        if !subscription_accepts_event(subscription, event) {
-            continue;
-        }
-
-        // Send notification
-        match nrf_nnrf_nfm_send_nf_status_notify(subscription, event, nf_instance, server_uri) {
-            NotifySendResult::Success => {
-                sent_count += 1;
-            }
-            NotifySendResult::Failed(err) => {
-                log::error!(
-                    "Failed to send NF status notify to {}: {}",
-                    nextgcore_sbi::log_redact::redact_last_segment(&subscription.notification_uri),
-                    err
-                );
-                return Err(err);
-            }
-            NotifySendResult::NoClient => {
-                log::warn!("No client for subscription {}", subscription.id);
-            }
-        }
-    }
-
-    log::info!(
-        "Sent {} NF status notifications for {} (event={:?})",
-        sent_count,
-        nf_instance.nf_instance_id,
-        event
-    );
-
-    Ok(sent_count)
-}
-
 /// Check if a subscription matches an NF instance for notification delivery.
-fn subscription_matches(subscription: &SubscriptionData, nf_instance: &NfProfile) -> bool {
+pub(crate) fn subscription_matches(
+    subscription: &SubscriptionData,
+    nf_instance: &NfProfile,
+) -> bool {
     // Skip if the requester is the same as the NF instance
     if let Some(ref req_nf_instance_id) = subscription.req_nf_instance_id {
         if crate::nnrf_handler::same_nf_instance_id(req_nf_instance_id, &nf_instance.nf_instance_id)
@@ -767,9 +447,9 @@ pub fn subscription_accepts_event(
 /// Does at least one of `changed_attributes` warrant an `NF_PROFILE_CHANGED`
 /// notification under the subscriber's `notifCondition`?
 ///
-/// TS 29.510 §5.2.2.5.2. An absent condition, or an empty change list (a
-/// complete-replacement notification carries the profile rather than a change
-/// list), is "no restriction".
+/// TS 29.510 §5.2.2.5.2. The attributes are JSON Pointers to what changed, and
+/// `notifCondition` lists pointers too (§6.1.6.2.43). An absent condition is "no
+/// restriction".
 pub fn subscription_accepts_profile_changes(
     subscription: &SubscriptionData,
     changed_attributes: &[String],
@@ -777,29 +457,9 @@ pub fn subscription_accepts_profile_changes(
     let Some(ref cond) = subscription.notif_condition else {
         return true;
     };
-    if changed_attributes.is_empty() {
-        return true;
-    }
     changed_attributes
         .iter()
         .any(|attr| cond.notifies_attribute(attr))
-}
-
-/// The location each `ChangeItem` touches, as an RFC 6901 pointer (`/load`,
-/// `/nfServices/0/priority`). `notifCondition` lists pointers too (TS 29.510
-/// §6.1.6.2.43), and [`NotifCondition::notifies_attribute`] matches them on
-/// whole reference tokens. The whole-document path (`""` or `"/"`) is dropped:
-/// it names no attribute, and an empty list is "no restriction".
-///
-/// [`NotifCondition::notifies_attribute`]: crate::nnrf_handler::NotifCondition::notifies_attribute
-fn changed_attribute_names(changes: &[ChangeItem]) -> Vec<String> {
-    changes
-        .iter()
-        .filter_map(|c| {
-            let p = c.path.trim_start_matches('/').trim_end_matches('/');
-            (!p.is_empty()).then(|| format!("/{p}"))
-        })
-        .collect()
 }
 
 /// Evaluate a recognised `SubscrCond` against an NF profile.
@@ -1475,102 +1135,6 @@ mod tests {
     }
 
     #[test]
-    fn test_send_nf_status_notify() {
-        let subscription = create_test_subscription(Some("AMF"));
-        let profile = create_test_profile();
-
-        let result = nrf_nnrf_nfm_send_nf_status_notify(
-            &subscription,
-            NotificationEventType::NfRegistered,
-            &profile,
-            "http://nrf.example.com",
-        );
-
-        match result {
-            NotifySendResult::Success => {}
-            _ => panic!("Expected success"),
-        }
-    }
-
-    /// #1026 review: the subscriber's notification URI (here carrying an AMF
-    /// NF status token, #940) never reaches a log line whole. The positive
-    /// half (both lines were captured for this NF instance) comes first.
-    ///
-    /// Revert-verified: logging `request.uri` whole fails this test.
-    #[test]
-    fn the_status_notify_callback_token_is_not_logged() {
-        assert!(
-            nextgcore_core::test_log::init(),
-            "the capture logger is installed"
-        );
-        let token = "nf-status-tok-1026";
-        let mut subscription = create_test_subscription(Some("AMF"));
-        subscription.notification_uri =
-            format!("http://10.0.0.7:7777/namf-callback/v1/nf-status-notify/{token}");
-        let mut profile = create_test_profile();
-        profile.nf_instance_id = "nf-1026-capture".to_string();
-
-        let _ = nrf_nnrf_nfm_send_nf_status_notify(
-            &subscription,
-            NotificationEventType::NfRegistered,
-            &profile,
-            "http://nrf.example.com",
-        );
-
-        let lines = nextgcore_core::test_log::captured("nf-1026-capture");
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("Sending NF status notify to")
-                    && l.contains("nf-status-notify/<redacted>")),
-            "{lines:#?}"
-        );
-        assert!(
-            lines.iter().any(|l| l.contains("NF status notify queued")),
-            "{lines:#?}"
-        );
-        assert!(lines.iter().all(|l| !l.contains(token)), "{lines:#?}");
-    }
-
-    #[test]
-    fn test_send_nf_status_notify_all_matching() {
-        let profile = create_test_profile();
-        let subscriptions = vec![
-            create_test_subscription(Some("AMF")), // Should match
-            create_test_subscription(Some("SMF")), // Should not match
-        ];
-
-        let result = nrf_nnrf_nfm_send_nf_status_notify_all(
-            NotificationEventType::NfRegistered,
-            &profile,
-            "http://nrf.example.com",
-            &subscriptions,
-        );
-
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 1); // Only one subscription matches
-    }
-
-    #[test]
-    fn test_send_nf_status_notify_all_skip_self() {
-        let profile = create_test_profile();
-        let mut subscription = create_test_subscription(Some("AMF"));
-        subscription.req_nf_instance_id = Some("test-nf-123".to_string()); // Same as profile
-
-        let subscriptions = vec![subscription];
-
-        let result = nrf_nnrf_nfm_send_nf_status_notify_all(
-            NotificationEventType::NfRegistered,
-            &profile,
-            "http://nrf.example.com",
-            &subscriptions,
-        );
-
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 0); // Should skip self
-    }
-
-    #[test]
     fn test_client_notify_cb_success() {
         let result = client_notify_cb(0, Some(204));
         match result {
@@ -1625,7 +1189,7 @@ mod tests {
     fn test_nf_type_from_str_covers_types_beyond_the_old_local_table() {
         // Regression: this mapping used to be a local 11-entry table, so every
         // other TS 29.510 NFType returned None and was then coerced to
-        // NfType::Amf by dispatch_notify_request_async's `.unwrap_or`. Those
+        // NfType::Amf by the notification sender's `.unwrap_or`. Those
         // subscribers got an AMF-audience OAuth2 token.
         //
         // Each of these is a legitimate NRF subscriber that the old table missed.
@@ -2186,51 +1750,6 @@ mod tests {
             &sub,
             &["capacity".to_string(), "load".to_string()]
         ));
-
-        // An empty change list is a complete-replacement notification (the
-        // profile is carried instead of a change list), so it is not narrowed.
-        assert!(subscription_accepts_profile_changes(&sub, &[]));
-    }
-
-    /// Every change path becomes a pointer; the whole-document path is dropped.
-    #[test]
-    fn changed_attribute_names_are_pointers() {
-        let changes = vec![
-            ChangeItem {
-                op: "replace".to_string(),
-                path: "/load".to_string(),
-                value: None,
-                orig_value: None,
-            },
-            ChangeItem {
-                op: "replace".to_string(),
-                path: "/nfServices/0/priority".to_string(),
-                value: None,
-                orig_value: None,
-            },
-            // A path with no leading slash, and the whole-document path, must
-            // not produce an empty attribute name that matches nothing.
-            ChangeItem {
-                op: "replace".to_string(),
-                path: "capacity".to_string(),
-                value: None,
-                orig_value: None,
-            },
-            ChangeItem {
-                op: "replace".to_string(),
-                path: "/".to_string(),
-                value: None,
-                orig_value: None,
-            },
-        ];
-        assert_eq!(
-            changed_attribute_names(&changes),
-            vec![
-                "/load".to_string(),
-                "/nfServices/0/priority".to_string(),
-                "/capacity".to_string()
-            ]
-        );
     }
 
     /// #940: `monitoredAttributes` / `unmonitoredAttributes` are JSON Pointers
@@ -2372,27 +1891,19 @@ mod tests {
         let mut sub = create_test_subscription(None);
         sub.notification_uri = format!("http://{addr}/nnrf-callback/notify");
         let profile = create_test_profile();
-        let request = nrf_nnrf_nfm_build_nf_status_notify(
-            &sub,
-            NotificationEventType::NfRegistered,
-            &profile,
-            "https://nrf.5gc.example:7777",
-        )
-        .expect("notify request");
-        let send = |p: SbiProfile| {
-            dispatch_notify_request_under(
-                &request,
-                &profile.nf_instance_id,
-                &sub.notification_uri,
-                sub.req_nf_type.as_deref(),
-                "NF_REGISTERED",
-                p,
-            )
+        let event = crate::nnrf_build::StatusEvent {
+            event: NotificationEventType::NfRegistered,
+            condition_event: None,
+            nf_instance_id: profile.nf_instance_id.clone(),
+            nf_profile: Some(Arc::new(profile.to_json())),
         };
+        static HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let notification = Notification::new(&event, "https://nrf.5gc.example:7777", &HELD);
+        let send = |p: SbiProfile| send_status_notification_under(&sub, &notification, p);
 
         assert!(matches!(
             send(SbiProfile::Production).await,
-            NotifySendResult::Failed(_)
+            NotifySendResult::Refused(_)
         ));
         assert_eq!(
             hits.load(Ordering::SeqCst),
@@ -2404,26 +1915,11 @@ mod tests {
         // dial, http or an upgraded https, in its backlog for `accept` to find.
         let (bare, bare_addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
         bare.set_nonblocking(true).unwrap();
-        let bare_uri = format!("http://{bare_addr}/nnrf-callback/notify");
         let mut bare_sub = sub.clone();
-        bare_sub.notification_uri = bare_uri.clone();
-        let bare_request = nrf_nnrf_nfm_build_nf_status_notify(
-            &bare_sub,
-            NotificationEventType::NfRegistered,
-            &profile,
-            "https://nrf.5gc.example:7777",
-        )
-        .expect("notify request");
-        let sent = dispatch_notify_request_under(
-            &bare_request,
-            &profile.nf_instance_id,
-            &bare_uri,
-            sub.req_nf_type.as_deref(),
-            "NF_REGISTERED",
-            SbiProfile::Production,
-        )
-        .await;
-        assert!(matches!(sent, NotifySendResult::Failed(_)));
+        bare_sub.notification_uri = format!("http://{bare_addr}/nnrf-callback/notify");
+        let sent =
+            send_status_notification_under(&bare_sub, &notification, SbiProfile::Production).await;
+        assert!(matches!(sent, NotifySendResult::Refused(_)));
         assert_eq!(
             bare.accept().map(|_| ()).map_err(|e| e.kind()),
             Err(std::io::ErrorKind::WouldBlock),

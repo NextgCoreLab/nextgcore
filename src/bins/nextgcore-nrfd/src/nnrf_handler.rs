@@ -48,7 +48,7 @@ pub fn same_nf_set_id(a: &str, b: &str) -> bool {
 }
 
 /// NF Profile data structure
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct NfProfile {
     /// NF Instance ID
     pub nf_instance_id: String,
@@ -563,14 +563,14 @@ fn service_operation_allows(
 }
 
 /// PLMN ID
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlmnId {
     pub mcc: String,
     pub mnc: String,
 }
 
 /// NF Service
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NfService {
     pub service_instance_id: String,
     pub service_name: String,
@@ -581,7 +581,7 @@ pub struct NfService {
 }
 
 /// IP Endpoint
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IpEndpoint {
     pub ipv4_address: Option<String>,
     pub ipv6_address: Option<String>,
@@ -676,7 +676,7 @@ impl NotifCondition {
         serde_json::Value::Object(map)
     }
 
-    /// Does a change at `path` (an RFC 6902 `ChangeItem.path`, i.e. an RFC 6901
+    /// Does a change at `path` (an RFC 6901
     /// JSON Pointer into the NFProfile) warrant a notification under this
     /// condition?
     ///
@@ -1088,6 +1088,9 @@ pub struct NfInstanceManager {
     profiles: RwLock<HashMap<String, NfProfile>>,
     /// Subscriptions by ID
     subscriptions: RwLock<HashMap<String, HeldSubscription>>,
+    /// Held for the whole of one change to an NF profile, from reading the stored
+    /// one to telling the subscribers ([`Self::change`]).
+    changes: std::sync::Mutex<()>,
     /// Optional on-disk snapshot path. `None` => purely in-memory.
     state_path: Option<PathBuf>,
     /// Issue #66: set when `load` could not read the snapshot. While set,
@@ -1104,6 +1107,7 @@ impl NfInstanceManager {
             instances: RwLock::new(HashMap::new()),
             profiles: RwLock::new(HashMap::new()),
             subscriptions: RwLock::new(HashMap::new()),
+            changes: std::sync::Mutex::new(()),
             state_path: None,
             state_unreadable: std::sync::atomic::AtomicBool::new(false),
         }
@@ -1295,8 +1299,48 @@ impl NfInstanceManager {
         self.instances.read().map(|i| i.len()).unwrap_or(0)
     }
 
+    /// Change the profile of one NF as one step (TS 29.510 §5.2.2.3.1B: an update
+    /// is "executed atomically").
+    ///
+    /// `make` gets the stored profile and returns the one to store, or `None` to
+    /// remove the NF; an error leaves the registry as it is. A profile that is the
+    /// same, as after a heartbeat, is not stored again. `then` gets the profile
+    /// before and after. The next change of any NF waits for both, so none
+    /// is lost, and `then` sees the changes in the order they were stored in.
+    ///
+    /// Neither may call a function of this manager that changes a profile.
+    pub fn change<E>(
+        &self,
+        id: &str,
+        make: impl FnOnce(Option<&NfProfile>) -> Result<Option<NfProfile>, E>,
+        then: impl FnOnce(Option<&NfProfile>, Option<&NfProfile>),
+    ) -> Result<(Option<NfProfile>, Option<NfProfile>), E> {
+        let _one_at_a_time = self.one_change();
+        let before = self.get(id);
+        let after = make(before.as_ref())?;
+        match after {
+            Some(_) if after == before => {}
+            Some(ref profile) => self.store(profile.clone()),
+            None => {
+                self.remove_instance(id);
+            }
+        }
+        then(before.as_ref(), after.as_ref());
+        Ok((before, after))
+    }
+
+    fn one_change(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Register an NF profile
-    pub fn register(&self, mut profile: NfProfile) -> Result<(), String> {
+    pub fn register(&self, profile: NfProfile) -> Result<(), String> {
+        let _one_at_a_time = self.one_change();
+        self.store(profile);
+        Ok(())
+    }
+
+    fn store(&self, mut profile: NfProfile) {
         // #1633: a profile built in code (not through `from_json`) is keyed the
         // same way.
         profile.nf_instance_id = canonical_nf_instance_id(&profile.nf_instance_id);
@@ -1314,101 +1358,21 @@ impl NfInstanceManager {
         self.add_instance(id.clone());
 
         // Store profile
-        let stored = {
-            if let Ok(mut profiles) = self.profiles.write() {
-                profiles.insert(id, profile);
-                true
-            } else {
-                false
-            }
-        };
-        if stored {
-            self.persist();
-            Ok(())
-        } else {
-            Err("Failed to acquire write lock".to_string())
-        }
+        self.profiles
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, profile);
+        self.persist();
     }
 
     /// Deregister an NF
     pub fn deregister(&self, id: &str) -> Result<(), String> {
+        let _one_at_a_time = self.one_change();
         if self.remove_instance(id) {
             Ok(())
         } else {
             Err(format!("NF instance {id} not found"))
         }
-    }
-
-    /// Suspend an NF (mark as SUSPENDED due to missed heartbeat, TS 29.510)
-    ///
-    /// The NF is not deregistered yet - it will be auto-deregistered if no
-    /// heartbeat is received within the grace period.
-    pub fn suspend(&self, id: &str) -> bool {
-        let id = canonical_nf_instance_id(id);
-        let id = id.as_str();
-        let changed = {
-            if let Ok(mut profiles) = self.profiles.write() {
-                if let Some(profile) = profiles.get_mut(id) {
-                    log::warn!(
-                        "[{}] NF status: {} -> SUSPENDED (missed heartbeat)",
-                        id,
-                        profile.nf_status
-                    );
-                    profile.nf_status = "SUSPENDED".to_string();
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
-        if changed {
-            self.persist();
-        }
-        changed
-    }
-
-    /// Reactivate a SUSPENDED NF (heartbeat received within grace period, TS 29.510)
-    ///
-    /// Returns true only if the NF was SUSPENDED and is now REGISTERED again.
-    pub fn reactivate(&self, id: &str) -> bool {
-        let id = canonical_nf_instance_id(id);
-        let id = id.as_str();
-        let changed = {
-            if let Ok(mut profiles) = self.profiles.write() {
-                if let Some(profile) = profiles.get_mut(id) {
-                    if profile.nf_status == "SUSPENDED" {
-                        log::info!(
-                            "[{id}] NF status: SUSPENDED -> REGISTERED (heartbeat received)"
-                        );
-                        profile.nf_status = "REGISTERED".to_string();
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
-        if changed {
-            self.persist();
-        }
-        changed
-    }
-
-    /// Check if an NF is suspended
-    pub fn is_suspended(&self, id: &str) -> bool {
-        let id = canonical_nf_instance_id(id);
-        if let Ok(profiles) = self.profiles.read() {
-            if let Some(profile) = profiles.get(&id) {
-                return profile.nf_status == "SUSPENDED";
-            }
-        }
-        false
     }
 
     /// Get an NF profile by ID
@@ -3164,6 +3128,13 @@ mod tests {
         }
     }
 
+    /// What a missed heartbeat does to the profile.
+    fn suspend(manager: &NfInstanceManager, id: &str) {
+        let mut profile = manager.get(id).expect("registered");
+        profile.nf_status = "SUSPENDED".to_string();
+        manager.register(profile).expect("stored");
+    }
+
     #[test]
     fn test_nf_suspend_and_deregister() {
         let manager = NfInstanceManager::new();
@@ -3179,13 +3150,11 @@ mod tests {
         manager.register(profile).unwrap();
 
         // Verify initially registered
-        assert!(!manager.is_suspended("nf-suspend-test"));
         let p = manager.get("nf-suspend-test").unwrap();
         assert_eq!(p.nf_status, "REGISTERED");
 
         // Suspend on first missed heartbeat
-        assert!(manager.suspend("nf-suspend-test"));
-        assert!(manager.is_suspended("nf-suspend-test"));
+        suspend(&manager, "nf-suspend-test");
         let p = manager.get("nf-suspend-test").unwrap();
         assert_eq!(p.nf_status, "SUSPENDED");
 
@@ -3725,7 +3694,7 @@ mod tests {
 
         let suspended = NfProfile::from_json(&full_profile_doc(suspended_id, "SMF")).unwrap();
         manager.register(suspended).unwrap();
-        manager.suspend(suspended_id);
+        suspend(&manager, suspended_id);
 
         let base = |target: &str| DiscoveryQuery {
             target_nf_type: target.to_string(),

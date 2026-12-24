@@ -2449,19 +2449,15 @@ mod tests {
 ///
 /// The conformant peer is our REAL nrfd: its NF-instance registry
 /// (`nf_manager`), its real `apply_json_patch`, its real
-/// `NotificationData`/`profileChanges` serializer and its real HTTP notify
-/// sender (`nrf_nnrf_nfm_send_*_notify_all_async`) deliver TS 29.510
-/// NFStatusNotify bodies over a real socket to nwdafd's REAL SBI server and
+/// `NotificationData` serializer and its real queue and HTTP notify sender
+/// (`notify::status_changed`) deliver TS 29.510 NFStatusNotify bodies over a real socket to nwdafd's REAL SBI server and
 /// router. Analytics are then queried back over the wire via
 /// Nnwdaf_AnalyticsInfo.
 #[cfg(test)]
 mod g21_strict_peer_tests {
     use super::*;
-    use nextgcore_nrfd::{
-        apply_json_patch, nf_manager, nrf_nnrf_nfm_send_nf_profile_changed_notify_all_async,
-        nrf_nnrf_nfm_send_nf_status_notify_all_async, ChangeItem, NfProfile, NotificationEventType,
-        SubscriptionData,
-    };
+    use nextgcore_nrfd::notify::status_changed;
+    use nextgcore_nrfd::{apply_json_patch, nf_manager, NfProfile, SubscriptionData};
     use nextgcore_sbi::client::SbiClient;
     use serde_json::{json, Value};
 
@@ -2485,14 +2481,21 @@ mod g21_strict_peer_tests {
         (resp.status, body)
     }
 
-    fn avg_of(body: &Option<Value>) -> u64 {
-        body.as_ref()
-            .and_then(|b| b.get("nfLoadLevelInfos"))
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|i| i.get("nfLoadLevelAverage"))
-            .and_then(|v| v.as_u64())
-            .expect("nfLoadLevelAverage present")
+    fn avg_of(body: &Option<Value>) -> Option<u64> {
+        body.as_ref()?["nfLoadLevelInfos"][0]["nfLoadLevelAverage"].as_u64()
+    }
+
+    /// NF_LOAD once its average is `avg` (`None`: no analytics), or what it is after
+    /// 10 s: nrfd sends its notifications from a queue.
+    async fn nf_load_at(client: &SbiClient, avg: Option<u64>) -> (u16, Option<Value>) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let (status, body) = get_nf_load(client).await;
+            if avg_of(&body) == avg || std::time::Instant::now() > end {
+                return (status, body);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     /// Full chain: NRF NF_REGISTERED → PATCH /load (two different values) →
@@ -2546,18 +2549,15 @@ mod g21_strict_peer_tests {
         let client = SbiClient::with_host_port("127.0.0.1", port);
 
         // ── Leg A: NF_REGISTERED (full profile, load 40) ────────────────────
-        let sent = nrf_nnrf_nfm_send_nf_status_notify_all_async(
-            NotificationEventType::NfRegistered,
-            &profile,
-            NRF_SELF_URI,
-        )
-        .await
-        .expect("nrfd delivers NF_REGISTERED");
-        assert_eq!(sent, 1, "exactly our subscription must be notified");
+        status_changed(None, Some(&profile), NRF_SELF_URI);
 
-        let (status, body) = get_nf_load(&client).await;
+        let (status, body) = nf_load_at(&client, Some(40)).await;
         assert_eq!(status, 200, "data exists after NF_REGISTERED");
-        assert_eq!(avg_of(&body), 40, "average must equal the registered load");
+        assert_eq!(
+            avg_of(&body),
+            Some(40),
+            "average must equal the registered load"
+        );
         let info = body.as_ref().expect("body")["nfLoadLevelInfos"][0].clone();
         assert_eq!(info["nfInstanceId"].as_str(), Some(INSTANCE));
         assert_eq!(
@@ -2577,26 +2577,14 @@ mod g21_strict_peer_tests {
         let mut post = pre.clone();
         apply_json_patch(&mut post, &patch).expect("nrfd applies the PATCH");
         let updated80 = NfProfile::from_json(&post).expect("patched profile");
-        let sent = nrf_nnrf_nfm_send_nf_profile_changed_notify_all_async(
-            &updated80,
-            NRF_SELF_URI,
-            vec![ChangeItem {
-                op: "replace".to_string(),
-                path: "/load".to_string(),
-                value: Some(json!(80)),
-                orig_value: Some(json!(40)),
-            }],
-        )
-        .await
-        .expect("nrfd delivers NF_PROFILE_CHANGED");
-        assert_eq!(sent, 1);
+        status_changed(Some(&profile), Some(&updated80), NRF_SELF_URI);
 
-        let (status, body) = get_nf_load(&client).await;
+        let (status, body) = nf_load_at(&client, Some(60)).await;
         assert_eq!(status, 200);
         // Samples [40, 80] → average 60.
         assert_eq!(
             avg_of(&body),
-            60,
+            Some(60),
             "the reported average must move with the PATCHed load (40→80)"
         );
 
@@ -2605,27 +2593,15 @@ mod g21_strict_peer_tests {
         let mut post90 = post.clone();
         apply_json_patch(&mut post90, &patch).expect("nrfd applies the PATCH");
         let updated90 = NfProfile::from_json(&post90).expect("patched profile");
-        let sent = nrf_nnrf_nfm_send_nf_profile_changed_notify_all_async(
-            &updated90,
-            NRF_SELF_URI,
-            vec![ChangeItem {
-                op: "replace".to_string(),
-                path: "/load".to_string(),
-                value: Some(json!(90)),
-                orig_value: Some(json!(80)),
-            }],
-        )
-        .await
-        .expect("nrfd delivers NF_PROFILE_CHANGED");
-        assert_eq!(sent, 1);
+        status_changed(Some(&updated80), Some(&updated90), NRF_SELF_URI);
 
-        let (status, body) = get_nf_load(&client).await;
+        let (status, body) = nf_load_at(&client, Some(70)).await;
         assert_eq!(status, 200);
         // Samples [40, 80, 90] → average 70 — a constant/fabricated value
         // could not produce 40 → 60 → 70 tracking the PATCH sequence.
         assert_eq!(
             avg_of(&body),
-            70,
+            Some(70),
             "a second, different PATCH value must move the average again"
         );
 
@@ -2640,16 +2616,9 @@ mod g21_strict_peer_tests {
         assert_eq!(bad.status, 400, "missing event must fail closed with 400");
 
         // ── Leg C: NF_DEREGISTERED → analytics go dark (204, no fabrication) ─
-        let sent = nrf_nnrf_nfm_send_nf_status_notify_all_async(
-            NotificationEventType::NfDeregistered,
-            &updated90,
-            NRF_SELF_URI,
-        )
-        .await
-        .expect("nrfd delivers NF_DEREGISTERED");
-        assert_eq!(sent, 1);
+        status_changed(Some(&updated90), None, NRF_SELF_URI);
 
-        let (status, body) = get_nf_load(&client).await;
+        let (status, body) = nf_load_at(&client, None).await;
         assert_eq!(
             status, 204,
             "after the data source is gone, NF_LOAD must be 204 — numbers here would mean fabricated analytics"
@@ -3243,8 +3212,9 @@ mod callback_oauth2_1421_tests {
     //! carries no bearer (TS 33.501 §13.4.1); each callback this NWDAF subscribed
     //! for is admitted on its own token, and nothing else is.
     use super::*;
-    use nextgcore_nrfd::sbi_path::{nrf_nnrf_nfm_send_nf_status_notify_async, NotifySendResult};
-    use nextgcore_nrfd::{NfProfile, NotificationEventType, SubscriptionData};
+    use nextgcore_nrfd::nnrf_build::{Notification, NotificationEventType, StatusEvent};
+    use nextgcore_nrfd::sbi_path::{send_status_notification, NotifySendResult};
+    use nextgcore_nrfd::SubscriptionData;
     use nextgcore_sbi::client::SbiClient;
     use serde_json::json;
 
@@ -3530,21 +3500,19 @@ mod callback_oauth2_1421_tests {
         let (server, port) = oauth2_listener().await;
         let base = format!("http://127.0.0.1:{port}");
         let id = "nwdaf-1421-amf";
-        let profile = NfProfile::from_json(&json!({
-            "nfInstanceId": id, "nfType": "AMF", "nfStatus": "REGISTERED", "load": 55,
-        }))
-        .expect("profile");
+        static HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let event = StatusEvent {
+            event: NotificationEventType::NfRegistered,
+            condition_event: None,
+            nf_instance_id: id.to_string(),
+            nf_profile: Some(Arc::new(json!({
+                "nfInstanceId": id, "nfType": "AMF", "nfStatus": "REGISTERED", "load": 55,
+            }))),
+        };
+        let notification = Notification::new(&event, "http://nrf.test:7777", &HELD);
         let notify = |uri: String| {
-            let profile = profile.clone();
-            async move {
-                nrf_nnrf_nfm_send_nf_status_notify_async(
-                    &subscription(uri),
-                    NotificationEventType::NfRegistered,
-                    &profile,
-                    "http://nrf.test:7777",
-                )
-                .await
-            }
+            let notification = &notification;
+            async move { send_status_notification(&subscription(uri), notification).await }
         };
         let token = nrf_collector::callback_token();
         assert!(nrf_collector::callback_path().ends_with(&format!("/nf-status-notify/{token}")));
@@ -3567,7 +3535,7 @@ mod callback_oauth2_1421_tests {
             ),
         ] {
             match notify(uri.clone()).await {
-                NotifySendResult::Failed(why) => assert_eq!(why, refused, "{uri}"),
+                NotifySendResult::Refused(why) => assert_eq!(why, refused, "{uri}"),
                 other => panic!("{uri}: {other:?}"),
             }
         }

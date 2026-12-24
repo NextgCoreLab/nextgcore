@@ -264,4 +264,62 @@ for WRONG in new-uri:2 old-uri:1 key:1 no-exp:1 long:1 short:1 many:1 grows:1 go
   [[ "$(grep -c '^FAIL' "${work}/rows")" == "${fails}" && "$(wc -l <"${work}/rows" | tr -d ' ')" == 5 ]] \
     && ok "a wrong answer of the NRF (${WRONG}) fails its row" || not_ok "${WRONG}: $(cat "${work}/rows")"
 done
+
+# d445a_nrf_status with the NRF's answers and its notifications from here. The sink of the
+# stub prints what the last PATCH brought, so it is written after that.
+status_rows() {
+  # shellcheck disable=SC2030,SC2031,SC2034  # d445a_nrf_status reads them
+  ( S="${work}/status-rows"; rm -rf "${S}"; mkdir -p "${S}"
+    # shellcheck source=/dev/null
+    . "${here}/scenario.sh"; set +e
+    K=(kc) AF2=probe-af
+    sleep() { :; }
+    gate() { echo "$1 $(tr '\n' ' ' <<<"$2")"; }
+    code() { tail -1 <<<"$1"; }
+    kc() {   # the sink; `command sleep` would end it here in bash 3.2
+      local i
+      for ((i = 0; i < 100; i++)); do [[ ! -s "${S}/sent" ]] || break; env sleep 0.05; done
+      printf 'PRI * HTTP/2.0\0'; cat "${S}/sent"; rm -f "${S}/sent"
+    }
+    patch() {
+      local more="" lists=""
+      case "$1" in
+        *'"NEF"'*) more=',"conditionEvent":"NF_REMOVED"' ;;
+        *allowedNfTypes*add*|*add*allowedNfTypes*) more=',"conditionEvent":"NF_ADDED"' ;;
+        *remove*) printf '{}\n200'; return ;;
+      esac
+      case "${WRONG}" in
+        lists) lists=',"allowedNfTypes":["AF"]' ;;
+        both) more+=',"profileChanges":[]' ;;
+        silent) [[ "$1" == *load* ]] && more=nothing ;;
+        no-condition) more="" ;;
+      esac
+      [[ ! -e "${S}/first" ]] || [[ "${more}" == nothing ]] \
+        || printf '{"event":"NF_PROFILE_CHANGED","nfInstanceUri":"https://nrf/nnrf-nfm/v1/nf-instances/probe-af","nfProfile":{"load":7%s}%s}' "${lists}" "${more}" >"${S}/sent"
+      : >"${S}/first"
+      printf '{}\n200'
+    }
+    ask() {
+      local text code=500 out='{}'
+      text="$(cat)"
+      case "$1 $2 ${text}" in
+        "POST "*'"reqNfType":"PCF"'*) code=403 out='{"cause":"SUBSCRIPTION_NOT_ALLOWED"}'
+          [[ "${WRONG}" != hidden ]] || code=201 out='{"subscriptionId":"s0"}' ;;
+        "POST "*'"reqNfType":"AF"'*) code=201 out='{"subscriptionId":"s1"}' ;;
+        "GET /nnrf-disc/"*requester-nf-type=AF*) code=200 out='{"nfInstances":[{"nfInstanceId":"probe-af"}]}'
+          [[ "${WRONG}" != shown ]] || out='{"nfInstances":[{"nfInstanceId":"probe-af","allowedNfTypes":["AF"]}]}' ;;
+        "DELETE "*/subscriptions/s1*) code=204; [[ "${WRONG}" != kept ]] || code=404 ;;
+      esac
+      printf '%s\n%s' "${out}" "${code}"
+    }
+    d445a_nrf_status "${S}" )
+}
+WRONG=none; status_rows >"${work}/rows"
+[[ "$(grep -c '^PASS' "${work}/rows")" == 5 && "$(wc -l <"${work}/rows" | tr -d ' ')" == 5 ]] \
+  && ok "the checks of the NRF's notifications pass on right ones" || not_ok "the NRF's notifications: $(cat "${work}/rows")"
+for WRONG in hidden:1 shown:1 lists:3 both:3 silent:1 no-condition:2 kept:1; do
+  fails="${WRONG#*:}" WRONG="${WRONG%:*}"; status_rows >"${work}/rows"
+  [[ "$(grep -c '^FAIL' "${work}/rows")" == "${fails}" ]] \
+    && ok "a wrong notification or answer (${WRONG}) fails its row" || not_ok "${WRONG}: $(cat "${work}/rows")"
+done
 echo "1..${n} all passed"

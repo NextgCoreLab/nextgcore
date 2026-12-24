@@ -357,6 +357,13 @@ fn parse_notification_data(
         }
     };
 
+    // The NF left what this NWDAF may see: no more is heard of it, so nothing of it is
+    // kept (TS 29.510 Table 6.1.6.2.17-1, `conditionEvent`).
+    let event = match data.get("conditionEvent").and_then(|v| v.as_str()) {
+        Some("NF_REMOVED") => NfStatusEvent::Deregistered,
+        _ => event,
+    };
+
     let nf_instance_uri = match data.get("nfInstanceUri").and_then(|v| v.as_str()) {
         Some(u) if !u.is_empty() => u,
         _ => {
@@ -1113,6 +1120,27 @@ mod tests {
         );
         let infos = nf_load_infos(&ctx, "upf-g21-rm");
         assert_eq!(infos[0]["nfLoadLevelAverage"].as_u64(), Some(50));
+    }
+
+    /// #2698: `conditionEvent` NF_REMOVED ends what this NWDAF hears of the NF, so its
+    /// samples go as for a deregistration.
+    #[tokio::test]
+    async fn an_nf_that_is_removed_from_the_subscription_is_dropped() {
+        let ctx = isolated_ctx();
+        let uri = "http://n/nnrf-nfm/v1/nf-instances/smf-2698";
+        let profile = |load| {
+            json!({"nfInstanceId": "smf-2698", "nfType": "SMF", "nfStatus": "REGISTERED",
+                   "load": load})
+        };
+        let added = json!({"event": "NF_PROFILE_CHANGED", "nfInstanceUri": uri,
+                           "conditionEvent": "NF_ADDED", "nfProfile": profile(50)});
+        handle_nf_status_notify_with_ctx(&ctx, &notify_req(&added)).await;
+        assert_eq!(nf_load_infos(&ctx, "smf-2698").len(), 1);
+        let removed = json!({"event": "NF_PROFILE_CHANGED", "nfInstanceUri": uri,
+                             "conditionEvent": "NF_REMOVED", "nfProfile": profile(60)});
+        let answer = handle_nf_status_notify_with_ctx(&ctx, &notify_req(&removed)).await;
+        assert_eq!(answer.status, 204);
+        assert!(nf_load_infos(&ctx, "smf-2698").is_empty());
     }
 
     /// NF_DEREGISTERED drops the instance's samples: analytics stop reporting

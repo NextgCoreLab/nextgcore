@@ -535,6 +535,7 @@ d445a_gates() {
   else gate FAIL "nefd did not come back with the demo on"; fi
   d445a_location "${S}"
   d445a_nrf
+  d445a_nrf_status "${S}"
 }
 
 # d445a_nrf: what the NRF itself answers the AF probe consumer (nextgcore#2694,
@@ -600,6 +601,56 @@ print("token" if a.get("access_token") else a.get("error"))' 2>/dev/null)"
   for at in "${ids[@]}"; do r+="$(code "$(ask DELETE "/nnrf-nfm/v1/subscriptions/${at}" application/json </dev/null)") "; done
   if [[ "${r}" == "200 200 204 404 " ]]; then gate PASS "subscriptions for 10 s, renewed to 60 s and to 20 s: after 30 s the first is there, the second not"
   else gate FAIL "subscriptions, renewed twice and deleted after 30 s: ${r}, want 200 200 204 404"; fi
+}
+
+# d445a_nrf_status S: what the NRF shows of AF2 to a consumer AF2 allows and to one it
+# does not (nextgcore#2696 to #2700). Runs after d445a_nrf, whose ask, code and patch it
+# uses. The callback is the `sink` in the NRF's own pod: it prints what it gets and
+# answers nothing. At the end AF2's profile has no allowedNfTypes, as before.
+d445a_nrf_status() {
+  local S="$1" subs=/nnrf-nfm/v1/subscriptions r t id
+  allow() {   # NF-TYPE; bash 3.2 expands the braces of a text written inside "$(...)"
+    local change
+    printf -v change '[{"op": "add", "path": "/allowedNfTypes", "value": ["%s"]}]' "$1"
+    code "$(patch "${change}")"
+  }
+  watch() {   # NF-TYPE: a subscription to AF2 as a consumer of that type
+    printf '{"nfStatusNotificationUri":"http://127.0.0.1:7483/status","reqNfType":"%s","subscrCond":{"nfInstanceId":"%s"}}' "$1" "${AF2}" \
+      | ask POST "${subs}" application/json
+  }
+  r="$(allow AF)"
+  t="$(watch PCF)"; r+=" PCF=$(code "${t}")"
+  grep -q SUBSCRIPTION_NOT_ALLOWED <<<"${t}" || r+=" no-cause"
+  t="$(watch AF)"; r+=" AF=$(code "${t}")"
+  id="$(sed -nE 's/.*"subscriptionId": *"([^"]+)".*/\1/p' <<<"${t}" | head -1)"
+  if [[ "${r}" == "200 PCF=403 AF=201" && -n "${id}" ]]; then gate PASS "subscription to an NF that allows only AFs: ${r}"
+  else gate FAIL "subscription to an NF that allows only AFs: ${r}, want 200 PCF=403 AF=201"; fi
+  t="$(ask GET "/nnrf-disc/v1/nf-instances?target-nf-type=AF&requester-nf-type=AF&target-nf-instance-id=${AF2}" application/json </dev/null)"
+  if grep -q "\"nfInstanceId\": *\"${AF2}\"" <<<"${t}" && ! grep -q '"allowed' <<<"${t}"; then gate PASS "discovery finds it and shows no allowedNfTypes"
+  else gate FAIL "discovery of it: $(head -c 300 <<<"${t}")"; fi
+  # One change each; the sink takes one connection.
+  told() {   # NAME WANT COMMAND...: the notification COMMAND causes has every pattern of WANT
+    local name="$1" want="$2" pid pattern why=""; shift 2
+    "${K[@]}" exec deploy/nrf -c sink -- sh -c 'sleep 20 | timeout 20 nc -l -p 7483' >"${S}/status-${name}.txt" 2>/dev/null &
+    pid=$!
+    sleep 3
+    "$@" >/dev/null
+    wait "${pid}"
+    for pattern in '"event": *"NF_PROFILE_CHANGED"' "nf-instances/${AF2}\"" '"nfProfile"' ${want}; do
+      grep -qaE "${pattern}" "${S}/status-${name}.txt" || why+=" no ${pattern};"
+    done
+    for pattern in '"allowed' '"profileChanges"'; do
+      if grep -qaF "${pattern}" "${S}/status-${name}.txt"; then why+=" has ${pattern};"; fi
+    done
+    if [[ -z "${why}" ]]; then gate PASS "notification, ${name}"
+    else gate FAIL "notification, ${name}:${why} (status-${name}.txt)"; fi
+  }
+  told load '"load":7' patch '[{"op": "add", "path": "/load", "value": 7}]'
+  told access-ends '"conditionEvent":"NF_REMOVED"' allow NEF
+  told access-starts '"conditionEvent":"NF_ADDED" "load":7' allow AF
+  r="$(code "$(ask DELETE "${subs}/${id:-none}" application/json </dev/null)")"
+  r+=" $(code "$(patch '[{"op": "remove", "path": "/allowedNfTypes"}, {"op": "remove", "path": "/load"}]')")"
+  [[ "${r}" == "204 200" ]] || gate FAIL "the subscription's DELETE and AF2's old profile: ${r}, want 204 200"
 }
 
 # d445a_location S: the monitoring API (TS 29.122 §5.3) for an AF without an entry

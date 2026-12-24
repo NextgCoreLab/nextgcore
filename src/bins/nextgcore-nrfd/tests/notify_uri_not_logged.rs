@@ -5,11 +5,12 @@
 //! An integration test, so it runs in its own process and can install the one
 //! global `log` logger.
 
+use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
 
-use nextgcore_nrfd::nnrf_build::NotificationEventType;
-use nextgcore_nrfd::nnrf_handler::{NfProfile, SubscriptionData};
-use nextgcore_nrfd::sbi_path::{nrf_nnrf_nfm_send_nf_status_notify_async, NotifySendResult};
+use nextgcore_nrfd::nnrf_build::{Notification, NotificationEventType, StatusEvent};
+use nextgcore_nrfd::nnrf_handler::SubscriptionData;
+use nextgcore_nrfd::sbi_path::{send_status_notification, NotifySendResult};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 
 static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -51,12 +52,14 @@ async fn the_callback_token_never_reaches_the_log() {
     log::set_max_level(log::LevelFilter::Trace);
     nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
 
-    let profile = NfProfile::from_json(&serde_json::json!({
-        "nfInstanceId": "6680a6c8-0000-4000-8000-000000000940",
-        "nfType": "SMF",
-        "nfStatus": "REGISTERED",
-    }))
-    .expect("profile");
+    let event = StatusEvent {
+        event: NotificationEventType::NfDeregistered,
+        condition_event: None,
+        nf_instance_id: "6680a6c8-0000-4000-8000-000000000940".to_string(),
+        nf_profile: None,
+    };
+    static HELD: AtomicUsize = AtomicUsize::new(0);
+    let notification = Notification::new(&event, "http://127.0.0.1:7777", &HELD);
 
     // Delivered (204), refused (403), and failed (nothing listening).
     for status in [204u16, 403] {
@@ -67,13 +70,7 @@ async fn the_callback_token_never_reaches_the_log() {
         let sub = subscription(format!(
             "http://{addr}/namf-callback/v1/nf-status-notify/{TOKEN}"
         ));
-        let sent = nrf_nnrf_nfm_send_nf_status_notify_async(
-            &sub,
-            NotificationEventType::NfDeregistered,
-            &profile,
-            "http://127.0.0.1:7777",
-        )
-        .await;
+        let sent = send_status_notification(&sub, &notification).await;
         assert_eq!(matches!(sent, NotifySendResult::Success), status == 204);
     }
     // A port that refuses for certain: a dropped probe listener's port could be handed
@@ -82,13 +79,7 @@ async fn the_callback_token_never_reaches_the_log() {
     let sub = subscription(format!(
         "http://{closed}/namf-callback/v1/nf-status-notify/{TOKEN}"
     ));
-    let sent = nrf_nnrf_nfm_send_nf_status_notify_async(
-        &sub,
-        NotificationEventType::NfDeregistered,
-        &profile,
-        "http://127.0.0.1:7777",
-    )
-    .await;
+    let sent = send_status_notification(&sub, &notification).await;
     assert!(!matches!(sent, NotifySendResult::Success));
 
     let lines = LINES.lock().unwrap_or_else(|p| p.into_inner()).clone();
