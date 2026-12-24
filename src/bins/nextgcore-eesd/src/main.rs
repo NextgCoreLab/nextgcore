@@ -933,6 +933,10 @@ async fn ees_sbi_request_handler(mut request: SbiRequest) -> SbiResponse {
             {
                 return resp;
             }
+            // TS 29.558 §5.10.2.2.2/§5.10.2.3.2 step 1: only a peer EES.
+            if let Some(refused) = relocation::refuse_non_peer(&request) {
+                return refused;
+            }
             match method {
                 "POST" => handle_eec_context_push(&request).await,
                 "GET" => handle_eec_context_pull(&request).await,
@@ -3874,11 +3878,26 @@ mod tests {
 
     /// #1664 review M1: the `eees-eeccontextreloc` route checks the audience,
     /// which must name this EES as an AF.
+    ///
+    /// The route also admits only a configured peer EES, so this configures the
+    /// test's peers and names the first as the subject. Its callers hold
+    /// `auth::GLOBAL_STATE_TEST_LOCK`, under which the peer list is written.
     fn reloc_bearer(sk: &SigningKey, kid: &str) -> String {
-        bearer_aud(sk, kid, "eees-eeccontextreloc", "AF")
+        relocation::set_peers(relocation::test_peers());
+        bearer_aud_sub(
+            sk,
+            kid,
+            "eees-eeccontextreloc",
+            "AF",
+            relocation::TEST_PEER_NF_ID,
+        )
     }
 
     fn bearer_aud(sk: &SigningKey, kid: &str, scope: &str, aud: &str) -> String {
+        bearer_aud_sub(sk, kid, scope, aud, "eec-1")
+    }
+
+    fn bearer_aud_sub(sk: &SigningKey, kid: &str, scope: &str, aud: &str, sub: &str) -> String {
         let exp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -3886,7 +3905,7 @@ mod tests {
             + 3600;
         let header = format!(r#"{{"alg":"ES256","typ":"JWT","kid":"{kid}"}}"#);
         let claims = serde_json::json!({
-            "iss":"CAPIF","sub":"eec-1","aud":aud,"scope":scope,"exp":exp,"iat":0
+            "iss":"CAPIF","sub":sub,"aud":aud,"scope":scope,"exp":exp,"iat":0
         })
         .to_string();
         let h = URL_SAFE_NO_PAD.encode(header.as_bytes());
@@ -5951,6 +5970,75 @@ mod tests {
         assert!(ees.eec_context_pull("c2").is_none());
         assert_eq!(ees.eec_contexts_push(vec![of("c1"), of("c2")]), Ok(()));
         assert_eq!(ees.eec_contexts_push(vec![of("c2")]), Ok(()));
+    }
+
+    /// TS 29.558 §5.10.2.2.2 and §5.10.2.3.2 step 1: the pull and the push are for
+    /// a configured peer EES, known by its token's subject. A valid token with the
+    /// scope, another subject, is 403, and what the request says of itself does
+    /// not help.
+    #[test]
+    fn the_context_routes_admit_only_a_configured_peer_ees() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        ees_self()
+            .read()
+            .unwrap()
+            .eec_contexts_push(vec![eec_context("eec-p", "cntx-p", "msisdn-p")])
+            .unwrap();
+        let token = |sub: &str| bearer_aud_sub(&sk, "k1", "eees-eeccontextreloc", "AF", sub);
+        let pull = |bearer: String, cntx: &str| {
+            block_on(ees_sbi_request_handler(
+                SbiRequest::get(format!(
+                    "/eees-eeccontextreloc/v1/eec-contexts?ees-id=s-ees.example.com&eec-cntx-id={cntx}"
+                ))
+                .with_header("Authorization", bearer),
+            ))
+        };
+        let push = |bearer: String| {
+            block_on(ees_sbi_request_handler(
+                SbiRequest::post("/eees-eeccontextreloc/v1/eec-contexts")
+                    .with_header("Authorization", bearer)
+                    .with_body(
+                        r#"{"eesId":"s-ees.example.com","eecCntx":{"eecId":"eec-n","cntxId":"cntx-n"}}"#,
+                        "application/json",
+                    ),
+            ))
+            .status
+        };
+        let peer = relocation::TEST_PEER_NF_ID;
+        let stranger = "6b1d7e3c-0000-4000-8000-00000000dead";
+
+        // No peer configured: nobody, the default.
+        relocation::set_peers(Vec::new());
+        assert_eq!(pull(token(peer), "cntx-p").status, 403);
+        assert_eq!(push(token(peer)), 403);
+
+        relocation::set_peers(relocation::test_peers());
+        let refused = pull(token(stranger), "cntx-p");
+        assert_eq!(refused.status, 403);
+        let body = refused.http.content.unwrap_or_default();
+        assert!(
+            !body.contains("msisdn-p") && !body.contains("eec-p"),
+            "{body}"
+        );
+        assert_eq!(
+            pull(token(stranger), "cntx-none").status,
+            403,
+            "the refusal does not show which contexts exist"
+        );
+        assert_eq!(push(token(stranger)), 403);
+        assert!(held_context("cntx-n").is_none());
+        assert_eq!(pull(token(peer), "cntx-p").status, 200);
+        assert_eq!(pull(token(&peer.to_uppercase()), "cntx-p").status, 200);
+        assert_eq!(push(token(peer)), 204);
+        assert!(held_context("cntx-n").is_some());
+
+        relocation::set_peers(Vec::new());
+        auth::clear_auth_jwks();
     }
 
     /// #105 criterion 6: AC profiles the EES cannot match are reported in the
@@ -10721,7 +10809,7 @@ mod relocation_pull_token_1664_tests {
     use nextgcore_sbi::test_support::oauth2 as stand_in;
 
     /// The S-EES here is eesd's real router on loopback, trusting the stand-in
-    /// NRF's JWKS. An unknown context answers 404 only
+    /// NRF's JWKS, with the T-EES as its peer. An unknown context answers 404 only
     /// past the gate, so `NotFound` is a pull that passed it.
     ///
     /// The same pull over cleartext carries no token and is refused 401.
@@ -10768,7 +10856,8 @@ mod relocation_pull_token_1664_tests {
             .await
             .expect("S-EES starts");
 
-        // The EES asked is this process, and so has its own AF instance id.
+        // Each EES is the other's peer: the caller, and the EES asked, which is
+        // this process and so has its own AF instance id.
         let own = auth::eec_context_reloc_audiences()[1].clone();
         let peer = |ees_id: &str, api_root: String, nf_instance_id: &str| relocation::PeerEes {
             ees_id: ees_id.into(),
@@ -10781,6 +10870,12 @@ mod relocation_pull_token_1664_tests {
             &own,
         );
         let clear = peer("s-ees", format!("http://127.0.0.1:{}", addr.port()), &own);
+        let t_ees = peer(
+            "t-ees",
+            "https://t-ees.example.com".into(),
+            client.nf_instance_id(),
+        );
+        relocation::set_peers(vec![t_ees]);
         *nrf_af::OAUTH2_CLIENT_TEST_OVERRIDE
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(client);

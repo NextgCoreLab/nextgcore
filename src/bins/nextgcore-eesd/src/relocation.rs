@@ -27,10 +27,15 @@
 //! for that one NF instance. Any other value is [`PullOutcome::UnknownSource`] and
 //! no request is made. The registry of the ECS role is not a source: an
 //! `EESProfile` names no NF instance to ask a token for.
+//!
+//! The same list says who may use `eees-eeccontextreloc` here: TS 29.558
+//! §5.10.2.2.2 and §5.10.2.3.2 step 1 have the EES *"verify whether the service
+//! consumer is authorized to relocate the EEC context"* ([`refuse_non_peer`]).
 
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
+use nextgcore_sbi::message::SbiResponse;
 use nextgcore_sbi::owner_binding::same_nf_instance_id;
 use nextgcore_sbi::security::{sbi_client_config_for_profile, SbiProfile};
 use nextgcore_sbi::types::NfType;
@@ -68,7 +73,8 @@ pub struct PeerEes {
     /// Its `apiRoot`, the address contexts are pulled from.
     pub api_root: String,
     /// The NF instance it is registered as at the NRF (an AF, see
-    /// [`crate::nrf_af`]): the audience of the token sent to it.
+    /// [`crate::nrf_af`]): the audience of the token sent to it, and the subject
+    /// of the tokens it presents here.
     pub nf_instance_id: String,
 }
 
@@ -151,6 +157,28 @@ fn find_peer(wanted: impl Fn(&PeerEes) -> bool) -> Option<PeerEes> {
 fn peer_named(src_ees_id: &str) -> Option<PeerEes> {
     let root = src_ees_id.trim_end_matches('/');
     find_peer(|p| p.ees_id == src_ees_id || p.api_root == root)
+}
+
+/// `None` when the caller of an `eees-eeccontextreloc` operation is a configured
+/// peer EES, else the 403. The caller is the subject of the token the gate
+/// verified; what the request says about itself (`ees-id`, `eesId`) is not used.
+/// The scope alone does not show an EES: the NRF issues it to every AF, as which
+/// EESs register too.
+pub fn refuse_non_peer(request: &SbiRequest) -> Option<SbiResponse> {
+    let caller = request.oauth2_subject.as_deref();
+    if caller
+        .is_some_and(|sub| find_peer(|p| same_nf_instance_id(&p.nf_instance_id, sub)).is_some())
+    {
+        return None;
+    }
+    log::warn!(
+        "{} EEC context relocation refused: the consumer {caller:?} is not one of ees.{PEER_EES_KEY}",
+        request.header.method
+    );
+    Some(nextgcore_sbi::server::send_forbidden(
+        "The consumer is not authorized to relocate EEC contexts",
+        Some("UNAUTHORIZED"),
+    ))
 }
 
 /// What this EES asks the source EES for.

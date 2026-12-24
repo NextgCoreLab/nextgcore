@@ -142,7 +142,7 @@ Three things were silently brittle before #107, and one thing was missing entire
   `ueMobilityReq` and `ueType` are stored but drive nothing: the EdgeApp_2 behaviour behind them (subscribing to UE location via NEF/NWDAF) has no path in this binary. `easBundleInfos` is not modelled at all.
 - **EEC context relocation** (#105, TS 29.558 §5.10): a registration presenting **both** `eecCntxId` and `srcEesId` makes the EES `GET {api_root of that peer}/eees-eeccontextreloc/v1/eec-contexts?ees-id={--ees-id}&eec-cntx-id={eecCntxId}` and store a retrieved context under its own `cntxId`, so a later pull from this EES serves it. Operational limits:
   - `srcEesId` must name a **configured peer EES**: an entry of `ees.peer_ees`, by its `ees_id` or by its `api_root` spelled the same. The request goes to the configured `api_root`. Any other value asks nobody: the registration succeeds without the context, with one `info` line.
-  - `ees.peer_ees` is a list, empty by default, so **no context is relocated until it is set**. A malformed or duplicate entry fails start-up:
+  - `ees.peer_ees` is a list, empty by default, so **no context is relocated until it is set**, on both EESs. A malformed or duplicate entry fails start-up:
     ```yaml
     ees:
       peer_ees:
@@ -154,8 +154,9 @@ Three things were silently brittle before #107, and one thing was missing entire
   - **Security (#1664)**:
     - With `--nrf-uri`, the pull presents an NRF-issued token of scope `eees-eeccontextreloc` for the peer's NF instance alone (`targetNfInstanceId`). It is sent over https only; over http the pull carries no token, and the source EES refuses it with 401.
     - The source EES checks the token against its `--oauth2-jwks-file`, so that file must hold the NRF's public keys. It also checks the token's audience: it must be `AF` or this EES's own AF `nfInstanceId`. A token for any other audience is refused 401, even with the right scope (TS 33.501 §13.4.1.1.2). That includes `EES`: this EES has one trust source and cannot tell a CAPIF-issued token from an NRF-issued one, so CAPIF tokens on this route are out of scope until a separate CAPIF trust source exists.
+    - The pull and the push are for peer EESs only: the token's subject must be the `nf_instance_id` of a `peer_ees` entry, else 403 (TS 29.558 §5.10.2.2.2 and §5.10.2.3.2, step 1), under every SBI profile. The scope alone is not enough, as the NRF issues it to any AF.
     - A pulled context is stored only when its `cntxId` is the requested one and its `eecId` the registering EEC's. A context, pulled or pushed, never replaces one held for another `eecId`; such a push is refused 403 and nothing of it is stored.
-    - **Known limit:** EESs register at the NRF as plain AFs, so under option 1 any AF-type consumer in the PLMN can obtain an `eees-eeccontextreloc` token and pull an EEC context it can name, not only an EES. The operator accepted this when choosing option 1, which is not CAPIF-conformant; CAPIF authorization (TS 29.558 §10.2) or an EES identity check would close it.
+    - **Known limit:** a pull names a context by its `eec-cntx-id` only (the OpenAPI has no `eecId` parameter), so a peer can read every context whose id it knows.
     - Under the `production` SBI profile the pull is https with this EES's client certificate, whatever scheme `api_root` has. Under `dev` it uses the scheme of `api_root`.
   - The pull is bounded at **3 s** and never fails the registration. An unreachable, 404-ing, or malformed-responding source EES produces a `warn` and a registration that succeeded *without* continuity data — that log line is the only signal, so watch for it.
   - Only one of the two identifiers present is treated as **no** relocation (a context id with no source EES names a context nobody can be asked for, and vice versa).

@@ -13,10 +13,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Upgrade notes
-- **eesd pulls EEC contexts only from the EESs listed in `ees.peer_ees`** (TS 29.558 §5.10). The list
-  is empty by default. An EES that pulls contexts must list the source (`ees_id`, `api_root`,
-  `nf_instance_id`) before the upgrade, over https. Without an entry a registration still succeeds,
-  without the relocated context.
+- **eesd relocates EEC contexts only with the EESs listed in `ees.peer_ees`** (TS 29.558 §5.10). The
+  list is empty by default. EESs that exchange contexts must each list the other (`ees_id`,
+  `api_root`, `nf_instance_id`) before the upgrade, over https. Without an entry a registration
+  still succeeds, without the relocated context, and a pull or push from that EES is answered 403.
 - **nrfd grants a token through `allowedOperationsPerNfInstance` only to a client that proved its NF
   instance ID** (NextgCoreLab/nextgsim#485). With `nrf.sbi.oauth2.require_client_auth: false`, a
   client that only names an instance no longer gets what a producer grants to that instance, and an
@@ -343,10 +343,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Before, it refused an empty or dot path segment (#1939) with a bare 400 and no ProblemDetails.
   It now sends the HTTP/2 server's 400 ProblemDetails, cause `INVALID_MSG_FORMAT`
   (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
-- eesd checks the source of an EEC context relocation (TS 29.558 §5.10): `srcEesId` must name a
-  configured peer EES. The token for the pull is issued for that one NF instance and sent over https
-  only. A received context is stored when its `cntxId` and `eecId` are the ones asked for, and never
-  replaces another EEC's; the query values are encoded.
+- eesd checks both sides of an EEC context relocation (TS 29.558 §5.10): `srcEesId` must name a
+  configured peer EES, and the pull and push operations admit only such a peer, known by the subject
+  of its token. The token for a pull is issued for that one NF instance and sent over https only. A
+  received context is stored when its `cntxId` and `eecId` are the ones asked for, and never replaces
+  another EEC's; the query values are encoded.
 
 ### Demos (feature-gated, off by default)
 - **nwdafd: deny by default for application functions** (NextgCoreLab/nextgsim#485, cargo feature
