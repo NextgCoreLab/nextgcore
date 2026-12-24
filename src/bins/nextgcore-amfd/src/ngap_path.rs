@@ -1523,6 +1523,43 @@ pub struct UeNasContext {
     /// procedure fails or times out, or the connection ends first, this copy is
     /// discarded ([`NgapServer::discard_provisional_context`]).
     pending_idle_move: Option<u64>,
+    /// The identity this connection has named by a 5G-GUTI and not proven
+    /// ([`ClaimedIdentity`]). While it is set, `amf_ue.supi`, `amf_ue.pei` and the
+    /// 5G-GUTIs do not name that subscriber, so nothing that ends this context can act on
+    /// them. Set only by [`UeNasContext::claim_identity`].
+    claimed_identity: Option<Box<ClaimedIdentity>>,
+    /// A network-initiated DEREGISTRATION REQUEST is unanswered (TS 24.501 §5.5.2.3): the
+    /// only time a DEREGISTRATION ACCEPT is processed. Kept apart from T3522 in `retx`,
+    /// the UE's one retransmission slot, which another procedure can take over.
+    network_deregistration_pending: bool,
+}
+
+/// The subscriber a REGISTRATION REQUEST names by its 5G-GUTI, as read from the context
+/// this AMF holds for the 5G-GUTI or from the old AMF, until the connection proves it is
+/// that subscriber's.
+///
+/// The 5G-GUTI is sent in clear, so anyone can name one. TS 24.501 §5.5.1.2.8 f): "if
+/// network considers REGISTRATION REQUEST message was not sent by a genuine UE based on
+/// authentication procedure the network shall maintain the 5GMM-context, if any,
+/// unchanged". The claim is used to authenticate the UE and for nothing else. It becomes
+/// the UE's identity in two places: the AUSF confirms the authentication
+/// ([`UeNasContext::authenticated_as`]), or a message passes the integrity check under the
+/// held 5G NAS security context ([`UeNasContext::confirm_claim_by_integrity`]). A context
+/// that ends before that ends without an identity.
+#[derive(Clone)]
+struct ClaimedIdentity {
+    supi: String,
+    suci: Option<String>,
+    pei: Option<String>,
+    /// The 5G-GUTI the UE presented.
+    guti: crate::context::Guti5gs,
+    /// This AMF issued `guti`: on confirmation it becomes the only valid one (TS 24.501
+    /// §5.4.4.6 b)-1) ii)).
+    issued_here: bool,
+    /// `Some(id)` when the 5G NAS security context in `amf_ue` is a copy of the one of UE
+    /// `id`, taken with the claim. Only then does a verified MAC prove the claim, and only
+    /// while UE `id` still uses that context ([`NgapServer::follow_held_security_context`]).
+    keys_of: Option<u64>,
 }
 
 /// A SERVICE REQUEST waiting for the security mode control its integrity check failure
@@ -1585,6 +1622,11 @@ impl std::fmt::Debug for UeNasContext {
         d.field("reauth_rollback", &self.reauth_rollback.is_some());
         d.field("emergency_service_request", &self.emergency_service_request);
         d.field("pending_idle_move", &self.pending_idle_move);
+        d.field("claimed_identity", &self.claimed_identity.is_some());
+        d.field(
+            "network_deregistration_pending",
+            &self.network_deregistration_pending,
+        );
         d.finish()
     }
 }
@@ -1906,6 +1948,108 @@ impl UeNasContext {
             reauth_rollback: None,
             emergency_service_request: None,
             pending_idle_move: None,
+            claimed_identity: None,
+            network_deregistration_pending: false,
+        }
+    }
+
+    /// Record that this connection names the subscriber of `claim`. False, with nothing
+    /// recorded, when the connection already belongs to another subscriber: a message sent
+    /// by one UE never turns its context into another's. For the same subscriber there is
+    /// nothing left to prove.
+    fn claim_identity(&mut self, claim: ClaimedIdentity) -> bool {
+        match self.amf_ue.supi.as_deref() {
+            Some(own) if own != claim.supi => false,
+            Some(_) => {
+                self.take_identity(claim);
+                true
+            }
+            None => {
+                self.claimed_identity = Some(Box::new(claim));
+                true
+            }
+        }
+    }
+
+    /// The identity of `claim` is this UE's.
+    fn take_identity(&mut self, claim: ClaimedIdentity) {
+        if self.amf_ue.supi.is_none() {
+            // A SUCI sent before the claim may be another subscriber's.
+            self.suci.clear();
+            self.amf_ue.suci = None;
+        }
+        self.amf_ue.supi = Some(claim.supi);
+        if claim.pei.is_some() {
+            self.amf_ue.pei = claim.pei;
+        }
+        if let Some(suci) = claim.suci {
+            self.suci = suci.clone();
+            self.amf_ue.suci = Some(suci);
+        }
+        if claim.issued_here {
+            self.amf_ue.next_guti = claim.guti.clone();
+        }
+        self.amf_ue.current_m_tmsi = Some(claim.guti.tmsi);
+        self.amf_ue.current_guti = claim.guti;
+    }
+
+    /// The AUSF confirmed that the UE on this connection is `supi`. What was claimed is
+    /// the UE's if it was that subscriber's, and is dropped otherwise.
+    fn authenticated_as(&mut self, supi: &str) {
+        if let Some(claim) = self.claimed_identity.take() {
+            if claim.supi == supi {
+                self.take_identity(*claim);
+            }
+        }
+        self.amf_ue.supi = Some(supi.to_string());
+    }
+
+    /// A message on this connection passed the integrity check. Under the claimed
+    /// subscriber's 5G NAS security context that proves the claim; the id of the UE that
+    /// context was taken from is returned.
+    fn confirm_claim_by_integrity(&mut self) -> Option<u64> {
+        let keys_of = self.claimed_identity.as_ref()?.keys_of?;
+        let claim = self.claimed_identity.take()?;
+        self.take_identity(*claim);
+        Some(keys_of)
+    }
+
+    /// Forget the claim, and the 5G NAS security context taken with it.
+    fn drop_claim(&mut self) {
+        self.drop_claimed_keys();
+        self.claimed_identity = None;
+    }
+
+    /// Forget the 5G NAS security context taken with the claim, if one was.
+    fn drop_claimed_keys(&mut self) {
+        let Some(claim) = self.claimed_identity.as_mut() else {
+            return;
+        };
+        if claim.keys_of.take().is_some() {
+            let u = &mut self.amf_ue;
+            u.security_context_available = false;
+            u.kamf = [0; 32];
+            u.knas_int = [0; 16];
+            u.knas_enc = [0; 16];
+            u.selected_int_algorithm = 0;
+            u.selected_enc_algorithm = 0;
+            u.ul_count = 0;
+            u.dl_count = 0;
+            u.ul_count_established = false;
+        }
+    }
+
+    /// The identity to authenticate the UE by at the AUSF: the claimed one's while there
+    /// is a claim, its SUCI if known and its SUPI otherwise.
+    fn authentication_identity(&self) -> String {
+        let (suci, supi) = match &self.claimed_identity {
+            Some(c) => (c.suci.as_deref().unwrap_or_default(), Some(&c.supi)),
+            None => (self.suci.as_str(), self.amf_ue.supi.as_ref()),
+        };
+        if suci.is_empty() {
+            supi.cloned().unwrap_or_default()
+        } else {
+            suci.to_string()
         }
     }
 
@@ -4895,6 +5039,7 @@ impl NgapServer {
             (ul_nas.nas_pdu.clone(), false)
         } else {
             // Security-protected: decode with the UE's NAS security context
+            self.follow_held_security_context(ul_nas.amf_ue_ngap_id);
             let Some(mut state) = self.ue_auth_state.remove(ul_nas.amf_ue_ngap_id) else {
                 log::warn!(
                     "Protected NAS from unknown UE {} discarded",
@@ -4916,6 +5061,14 @@ impl NgapServer {
             // ([`UeNasContext::secure_exchange`]); a SECURITY MODE COMPLETE among them.
             if decoded.is_ok() {
                 state.secure_exchange = true;
+                if let Some(held_id) = state.confirm_claim_by_integrity() {
+                    // One COUNT is accepted once (§4.4.3.2), here or on the held context.
+                    let ul_count = state.amf_ue.ul_count;
+                    self.ue_auth_state.with_mut(held_id, |held| {
+                        held.amf_ue.ul_count = ul_count;
+                        held.amf_ue.ul_count_established = true;
+                    });
+                }
             }
             let secure_exchange = state.secure_exchange;
             // #2370: both decoders return Err(MacVerificationFailed) on MAC mismatch or
@@ -5104,6 +5257,9 @@ impl NgapServer {
                         crate::racs::commit_in_flight(&mut state.amf_ue);
                     }
                     state.registered = true;
+                    // The UE completed a registration, so no deregistration is left for it
+                    // to answer.
+                    state.network_deregistration_pending = false;
                     // #889: an update Accept with no new 5G-GUTI (`next_guti` TMSI 0,
                     // #653) can still be acknowledged, for its UE radio capability ID
                     // (§5.5.1.3.4). The UE keeps its 5G-GUTI then.
@@ -5211,7 +5367,20 @@ impl NgapServer {
                 .await?;
             }
             message_type::DEREGISTRATION_ACCEPT_TO_UE => {
-                // UE acknowledged a network-initiated deregistration
+                // UE acknowledged a network-initiated deregistration. With none pending
+                // there is nothing it can answer (TS 24.501 §5.5.2.3).
+                if !self
+                    .ue_auth_state
+                    .with_mut(ul_nas.amf_ue_ngap_id, |s| s.network_deregistration_pending)
+                    .unwrap_or(false)
+                {
+                    log::warn!(
+                        "Deregistration Accept from UE {} answers no DEREGISTRATION REQUEST \
+                         of this AMF: discarded (TS 24.501 §5.5.2.3)",
+                        ul_nas.amf_ue_ngap_id
+                    );
+                    return Ok(());
+                }
                 log::info!(
                     "Deregistration Accept from UE {} (network-initiated procedure done)",
                     ul_nas.amf_ue_ngap_id
@@ -5535,6 +5704,9 @@ impl NgapServer {
                 .await?;
             return Ok(());
         };
+
+        // This request names the UE afresh, so what an earlier one claimed is gone.
+        state.drop_claim();
 
         state.amf_ue.registration_type = req.registration_type;
         state.amf_ue.nas_ue_tsc = req.tsc;
@@ -5990,38 +6162,58 @@ impl NgapServer {
             return false;
         };
 
-        // Adopt the identity and the security context onto THIS registration's
-        // record, then write back. `ue_auth_state.get` returned a clone
-        // (`ue_store.rs`, deliberately, so no guard crosses an `.await`), and this
-        // very handler was the site where #361/PR #389 found ~40 mutated fields
-        // silently discarded for want of this insert.
-        self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
-            s.amf_ue.supi = Some(supi.clone());
-            s.amf_ue.pei = known.pei.clone();
-            s.amf_ue.suci = known.suci.clone();
-            if let Some(ref suci) = known.suci {
-                s.suci = suci.clone();
-            }
-            // The NAS security context, so the mobility update can be integrity
-            // protected without a fresh 5G-AKA run (TS 33.501 §6.9.3).
-            s.amf_ue.kamf = known.kamf;
-            s.amf_ue.knas_int = known.knas_int;
-            s.amf_ue.knas_enc = known.knas_enc;
-            s.amf_ue.selected_int_algorithm = known.selected_int_algorithm;
-            s.amf_ue.selected_enc_algorithm = known.selected_enc_algorithm;
-            s.amf_ue.security_context_available = known.security_context_available;
-            s.amf_ue.ul_count = known.ul_count;
-            s.amf_ue.dl_count = known.dl_count;
-            // TS 24.501 §5.4.4.6 b)-1) ii): the identity the UE actually used
-            // becomes the valid one and the other becomes invalid. Committed for
-            // BOTH matches, not only the `next_guti` one -- when the UE presents
-            // the old GUTI after an aborted reallocation, §5.4.4.6 b)-1) iii)
-            // makes the old one the valid identity, so the dangling `next_guti`
-            // must stop resolving too.
-            s.amf_ue.current_guti = presented.clone();
-            s.amf_ue.current_m_tmsi = Some(presented.tmsi);
-            s.amf_ue.next_guti = presented.clone();
-        });
+        // Record the subscriber on THIS registration's record, in place: a clone changed
+        // and not written back loses it (#361/PR #389). It is a claim until the UE proves
+        // it ([`ClaimedIdentity`]): the request came without integrity protection, and the
+        // 5G-GUTI it names is sent in clear.
+        //
+        // TS 24.501 §5.4.4.6 b)-1) ii): the 5G-GUTI the UE used becomes the valid one and
+        // the other invalid, once confirmed. For BOTH matches: when the UE presents the
+        // old one after an aborted reallocation, b)-1) iii) makes that one valid.
+        let recorded = self
+            .ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| {
+                // The 5G NAS security context comes along, so that a message the UE
+                // protects with it on this connection verifies (TS 33.501 §6.9.3). Not
+                // over a context this connection has, and not one with 5G-IA0, under
+                // which any message passes the check.
+                let take_keys = s.amf_ue.supi.is_none()
+                    && !s.amf_ue.security_context_available
+                    && known.security_context_available
+                    && known.selected_int_algorithm != 0;
+                if !s.claim_identity(ClaimedIdentity {
+                    supi: supi.clone(),
+                    suci: known.suci.clone(),
+                    pei: known.pei.clone(),
+                    guti: presented.clone(),
+                    issued_here: true,
+                    keys_of: take_keys.then_some(known.id),
+                }) {
+                    return false;
+                }
+                if take_keys {
+                    s.amf_ue.security_context_available = true;
+                    s.amf_ue.kamf = known.kamf;
+                    s.amf_ue.knas_int = known.knas_int;
+                    s.amf_ue.knas_enc = known.knas_enc;
+                    s.amf_ue.selected_int_algorithm = known.selected_int_algorithm;
+                    s.amf_ue.selected_enc_algorithm = known.selected_enc_algorithm;
+                    s.amf_ue.ul_count = known.ul_count;
+                    s.amf_ue.dl_count = known.dl_count;
+                    s.amf_ue.ul_count_established = known.ul_count_established;
+                }
+                true
+            })
+            .unwrap_or(false);
+        if !recorded {
+            log::warn!(
+                "Registration on the connection of UE {amf_ue_ngap_id} names a 5G-GUTI \
+                 (5G-TMSI=0x{:08x}) of another subscriber: not taken, identifying the UE by \
+                 SUCI (TS 24.501 §5.4.3)",
+                presented.tmsi
+            );
+            return false;
+        }
 
         if matched_next_guti {
             log::info!(
@@ -6034,8 +6226,8 @@ impl NgapServer {
         } else {
             log::info!(
                 "[{supi}] Registration with a 5G-GUTI this AMF issued \
-                 (5G-TMSI=0x{:08x}): UE identified from the held context, no Identity Request \
-                 needed (TS 23.502 §4.2.2.2.2)",
+                 (5G-TMSI=0x{:08x}): UE identified from the held context, to be \
+                 authenticated; no Identity Request needed (TS 23.502 §4.2.2.2.2)",
                 presented.tmsi
             );
         }
@@ -6066,13 +6258,29 @@ impl NgapServer {
     ///   TS 23.502 step 5 licenses expires, and never learns whether the UE registered
     ///   here. Best-effort, and off the NGAP task.
     fn commit_context_transfer(&mut self, amf_ue_ngap_id: u64) {
-        let Some(pending) = self
+        let Some((pending, supi)) = self
             .ue_auth_state
-            .with_mut(amf_ue_ngap_id, |s| s.pending_context_transfer.take())
+            .with_mut(amf_ue_ngap_id, |s| {
+                s.pending_context_transfer
+                    .take()
+                    .map(|pending| (pending, s.amf_ue.supi.clone()))
+            })
             .flatten()
         else {
             return;
         };
+        // The UE can have named another subscriber's 5G-GUTI first and then registered as
+        // itself. The old AMF keeps that subscriber's context.
+        if supi.as_deref() != Some(pending.supi.as_str()) {
+            log::warn!(
+                "UE {amf_ue_ngap_id} did not authenticate as the subscriber whose context \
+                 {}:{} transferred: handed back (TS 23.502 §4.2.2.2.2 step 10)",
+                pending.peer_host,
+                pending.peer_port
+            );
+            spawn_registration_status_update(pending, false);
+            return;
+        }
         let subscriptions = crate::namf_server::take_over_transferred_event_subscriptions(
             &pending.supi,
             Some(&pending.supi),
@@ -6086,6 +6294,34 @@ impl NgapServer {
             pending.peer_port
         );
         spawn_registration_status_update(pending, true);
+    }
+
+    /// While UE `amf_ue_ngap_id` only claims an identity and holds a copy of the claimed
+    /// subscriber's 5G NAS security context, keep the copy in step with the held one, for
+    /// the integrity check about to run. The held UE goes on using its context: without
+    /// this, a message it sent after the copy was made, captured and sent again on this
+    /// connection, would pass the check and confirm the claim (TS 24.501 §4.4.3.2: "for a
+    /// given 5G NAS security context, a given NAS COUNT value shall be accepted at most
+    /// one time"). Once the held UE is gone or has another context, the copy is dropped.
+    fn follow_held_security_context(&self, amf_ue_ngap_id: u64) {
+        let Some(held_id) = self
+            .ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| {
+                s.claimed_identity.as_ref().and_then(|c| c.keys_of)
+            })
+            .flatten()
+        else {
+            return;
+        };
+        let held = self.ue_auth_state.get(held_id).map(|s| s.amf_ue);
+        self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| match held {
+            Some(held) if held.security_context_available && held.kamf == s.amf_ue.kamf => {
+                s.amf_ue.ul_count = held.ul_count;
+                s.amf_ue.ul_count_established = held.ul_count_established;
+                s.amf_ue.dl_count = held.dl_count;
+            }
+            _ => s.drop_claimed_keys(),
+        });
     }
 
     /// Fetch a UE context from the AMF that issued the presented 5G-GUTI
@@ -6194,37 +6430,56 @@ impl NgapServer {
         // authenticates, so importing the old NAS keys would seed a context that
         // is about to be replaced -- and doing it half-way (algorithms without
         // keys) is how a security context ends up self-inconsistent.
+        //
+        // The identity is a claim until the UE is authenticated here ([`ClaimedIdentity`]).
+        // On confirmation the presented 5G-GUTI is the UE's until this AMF issues its own
+        // in `complete_registration` (which calls `generate_new_guti` and stamps this
+        // AMF's GUAMI).
+        let pending = PendingContextTransfer {
+            peer_host: peer_host.clone(),
+            peer_port,
+            presented: presented.clone(),
+            supi: supi.clone(),
+            ue_context: transferred.ue_context.clone(),
+        };
+        let claimed = self
+            .ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| {
+                s.claim_identity(ClaimedIdentity {
+                    supi: supi.clone(),
+                    suci: None,
+                    pei: transferred.pei.clone(),
+                    guti: presented.clone(),
+                    issued_here: false,
+                    keys_of: None,
+                })
+            })
+            .unwrap_or(false);
+        if !claimed {
+            log::warn!(
+                "Registration on the connection of UE {amf_ue_ngap_id} names a 5G-GUTI of \
+                 another subscriber, whose context the old AMF transferred: handed back, \
+                 identifying the UE by SUCI (TS 24.501 §5.4.3)"
+            );
+            spawn_registration_status_update(pending, false);
+            return false;
+        }
         let replaced = self
             .ue_auth_state
             .with_mut(amf_ue_ngap_id, |s| {
-                s.amf_ue.supi = Some(supi.clone());
-                if let Some(ref pei) = transferred.pei {
-                    s.amf_ue.pei = Some(pei.clone());
-                }
                 s.amf_ue.amf_ue_context_transfer_state =
                     crate::context::UeContextTransferState::TransferNewAmf;
                 // #1645: an inter-AMF mobility registration into this AMF (TS 23.502
                 // §4.2.2.2.2 steps 4-5) ends with the UE CM-CONNECTED here, where it had
                 // no connection. The Registration Accept reports that transition once.
                 s.left_cm_idle = true;
-                // The presented GUTI stays current until this AMF issues its own in
-                // `complete_registration` (which calls `generate_new_guti` and stamps
-                // this AMF's GUAMI), so the UE remains addressable in the meantime.
-                s.amf_ue.current_guti = presented.clone();
-                s.amf_ue.current_m_tmsi = Some(presented.tmsi);
                 // #1731: held until the UE is authenticated here. Committing it now, the
                 // old AMF told TRANSFERRED and the subscriptions taken over, would leave
                 // both done for a UE whose authentication then fails, where TS 23.502
                 // §4.2.2.2.2 step 10 has the old AMF continue "as if the UE context
                 // transfer service operation was never received" (`23502-k20.txt:
                 // 4180-4185`). A retried registration replaces it.
-                s.pending_context_transfer.replace(PendingContextTransfer {
-                    peer_host: peer_host.clone(),
-                    peer_port,
-                    presented: presented.clone(),
-                    supi: supi.clone(),
-                    ue_context: transferred.ue_context.clone(),
-                })
+                s.pending_context_transfer.replace(pending)
             })
             .flatten();
         // #1731: a retried registration that names a DIFFERENT context (another
@@ -6270,12 +6525,10 @@ impl NgapServer {
         let Some((suci, snn)) = self.ue_auth_state.get(amf_ue_ngap_id).map(|state| {
             // Serving network name from the serving PLMN (TS 24.501 / TS 33.501
             // 6.1.1.4), augmented with the NID when this is an SNPN (Annex I.3.2, #115).
-            let suci = if state.suci.is_empty() {
-                state.amf_ue.supi.clone().unwrap_or_default()
-            } else {
-                state.suci.clone()
-            };
-            (suci, serving_network_name_for_ue(&state.amf_ue))
+            (
+                state.authentication_identity(),
+                serving_network_name_for_ue(&state.amf_ue),
+            )
         }) else {
             return Ok(());
         };
@@ -6478,6 +6731,9 @@ impl NgapServer {
                 .handle_emergency_registration(amf_ue_ngap_id, false);
         }
 
+        // No authentication, so what the request claimed stays unproven for good. The
+        // 5G-IA0 context set up below verifies any message, so it must not confirm it.
+        state.drop_claim();
         state.amf_ue.unauthenticated_emergency = true;
         // §4.4.4.3 keeps the context unchanged on a failed authentication only for a
         // registration that is not for emergency services; an emergency one goes on
@@ -6750,7 +7006,11 @@ impl NgapServer {
         // KAMF under a fabricated identity would key the whole NAS security
         // context to the wrong subscriber. Reject the registration instead --
         // same reasoning as the NIA selection below.
-        let Some(supi) = confirm.supi.clone().or_else(|| supi_from_suci(&state.suci)) else {
+        let Some(supi) = confirm
+            .supi
+            .clone()
+            .or_else(|| supi_from_suci(&state.authentication_identity()))
+        else {
             log::error!(
                 "UE {amf_ue_ngap_id}: AUSF returned no SUPI and the SUCI is not null-scheme, \
                  so no SUPI can be recovered; rejecting registration rather than deriving \
@@ -6763,7 +7023,7 @@ impl NgapServer {
                 .await?;
             return Ok(());
         };
-        state.amf_ue.supi = Some(supi.clone());
+        state.authenticated_as(&supi);
 
         // #2370 review R2 B1: a provisional copy stays one until the security mode control
         // on this connection completes (`commit_provisional_context`); a SECURITY MODE
@@ -7129,6 +7389,8 @@ impl NgapServer {
                 if let Some((suci, plmn)) = parse_suci_identity(content) {
                     log::info!("Identity Response: SUCI {suci}");
                     self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
+                        // The UE is now authenticated by this SUCI, not by a 5G-GUTI.
+                        state.drop_claim();
                         state.suci = suci.clone();
                         state.amf_ue.suci = Some(suci);
                         state.amf_ue.home_plmn_id = plmn;
@@ -12018,12 +12280,35 @@ impl NgapServer {
         // REGISTRATION_STATE_REPORT used to fire `false` from
         // `gmm_handler::handle_deregistration_request` (`:368`), whose only caller is in
         // `mod tests` (#397 criterion 1).
-        if let Some(state) = self.ue_auth_state.get(amf_ue_ngap_id) {
+        //
+        // Not for a registration that ended before the UE was identified: nobody was
+        // registered, so nobody is deregistered.
+        if let Some(state) = self
+            .ue_auth_state
+            .get(amf_ue_ngap_id)
+            .filter(|s| s.registered || s.amf_ue.supi.is_some())
+        {
             crate::namf_server::fire_registration_state_report(&state.amf_ue, false);
             crate::namf_server::fire_loss_of_connectivity(&state.amf_ue, "DEREGISTERED");
         }
 
-        self.ue_auth_state.remove(amf_ue_ngap_id);
+        self.remove_ue_record(amf_ue_ngap_id);
+    }
+
+    /// Remove the NAS state of a UE that is gone.
+    ///
+    /// #1731: a context transferred from the old AMF and not yet committed (the UE was
+    /// never authenticated here: an authentication failure, a Security Mode Reject, a
+    /// deregistration, a release) is handed back. The old AMF is told NOT_TRANSFERRED
+    /// and keeps it (TS 29.518 §5.2.2.2.2), and nothing was taken over.
+    fn remove_ue_record(&self, amf_ue_ngap_id: u64) {
+        if let Some(pending) = self
+            .ue_auth_state
+            .remove(amf_ue_ngap_id)
+            .and_then(|s| s.pending_context_transfer)
+        {
+            spawn_registration_status_update(pending, false);
+        }
     }
 
     /// LOCAL deregistration (#602): the old AMF's side of TS 23.502 §4.2.2.2.2 step
@@ -12408,6 +12693,9 @@ impl NgapServer {
                 sht: security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
             },
         );
+        self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            s.network_deregistration_pending = true;
+        });
         log::info!("Network-initiated Deregistration Request sent to UE {amf_ue_ngap_id}");
         Ok(())
     }
@@ -16472,6 +16760,15 @@ impl NgapServer {
             if !state.amf_ue.security_context_available {
                 return None;
             }
+            // The keys of a subscriber this connection only claims to be: a message under
+            // them would use a COUNT, and so a keystream, the held UE is still to use.
+            if state
+                .claimed_identity
+                .as_ref()
+                .is_some_and(|c| c.keys_of.is_some())
+            {
+                return None;
+            }
             nas_security::nas_5gs_security_encode(
                 &mut state.amf_ue,
                 plain,
@@ -17506,17 +17803,7 @@ impl NgapServer {
         // a deregistration aborted by a release or an NG Reset (TS 24.501 §5.5.2.3.5 b),
         // §5.5.2.3.6), stops its paging. Before the record goes.
         self.stop_paging_on_deregistration(amf_ue_ngap_id);
-        // #1731: a context transferred from the old AMF and not yet committed (the UE
-        // was never authenticated here: an authentication failure, a Security Mode
-        // Reject, a release) is handed back. The old AMF is told NOT_TRANSFERRED and
-        // keeps it (TS 29.518 §5.2.2.2.2), and nothing was taken over.
-        if let Some(pending) = self
-            .ue_auth_state
-            .remove(amf_ue_ngap_id)
-            .and_then(|s| s.pending_context_transfer)
-        {
-            spawn_registration_status_update(pending, false);
-        }
+        self.remove_ue_record(amf_ue_ngap_id);
         self.clear_up_active_for_ue(amf_ue_ngap_id);
         // #756: the UE's per-session state goes with it. AMF UE NGAP IDs are never
         // reused, so an entry left here is never overwritten. Before this, every
@@ -26587,6 +26874,9 @@ enum AbortedProcedure {
 /// leaving `current_guti` and `next_guti` as they are; `resolve_registration_by_guti`
 /// accepts either (see the T3555 exhaustion arm). Await-free, for `UeStore::with_mut`.
 fn abort_on_ng_release(amf_ue_ngap_id: u64, state: &mut UeNasContext) -> AbortedProcedure {
+    // Both belong to the connection: what it claimed, and the request it left unanswered.
+    state.drop_claim();
+    state.network_deregistration_pending = false;
     let Some(retx) = state.retx.take() else {
         return AbortedProcedure::None;
     };
@@ -26631,6 +26921,9 @@ mod tests {
     mod ue_context_modification_tests;
     /// #686: UE contexts survive an AMF restart.
     mod ue_context_store_tests;
+    /// A connection that names a subscriber by 5G-GUTI is not that subscriber until it
+    /// proves it.
+    mod unconfirmed_identity_tests;
     /// #999: every handler's undecodable arm answers TS 38.413 §10.2.
     mod undecodable_tests;
     /// #2382 / #2383: what an UPLINK NAS TRANSPORT may carry, and for which connection.
@@ -47812,12 +48105,14 @@ mod tests {
              Identity Request"
         );
 
-        let state = ngap
+        let mut state = ngap
             .ue_auth_state
             .get(new_ngap_id)
             .expect("the new registration's record must survive the identification");
+        // The request came without integrity protection: a claim until the UE proves it.
+        assert!(state.amf_ue.supi.is_none(), "not this UE's SUPI yet");
         assert_eq!(
-            state.amf_ue.supi.as_deref(),
+            state.claimed_identity.as_ref().map(|c| c.supi.as_str()),
             Some(supi),
             "the UE must be identified from the context found by 5G-GUTI. This SUPI exists \
              nowhere in the request -- only on the OTHER record -- so it can only have \
@@ -47833,6 +48128,8 @@ mod tests {
             state.amf_ue.selected_int_algorithm, 2,
             "including the selected algorithms, not merely the availability flag"
         );
+        state.authenticated_as(supi);
+        assert_eq!(state.amf_ue.supi.as_deref(), Some(supi));
         assert_eq!(
             state.amf_ue.current_guti, guti,
             "TS 24.501 §5.4.4.6 b)-1) ii): the identity the UE actually used becomes the \
@@ -48074,17 +48371,21 @@ mod tests {
             "the UE must be identified from the transferred context (TS 23.502 \
              §4.2.2.2.2 step 5)"
         );
-        let state = ngap
+        let mut state = ngap
             .ue_auth_state
             .get(ngap_id)
             .expect("the record must survive the transfer");
+        // The request came without integrity protection: a claim until the UE proves it.
+        assert!(state.amf_ue.supi.is_none(), "not this UE's SUPI yet");
         assert_eq!(
-            state.amf_ue.supi.as_deref(),
+            state.claimed_identity.as_ref().map(|c| c.supi.as_str()),
             Some(peer_only_supi),
             "the SUPI must come from the OLD AMF. It exists nowhere in this AMF's state, so \
              it can only have arrived over Namf_Communication_UEContextTransfer -- which had \
              no consumer at all before #352"
         );
+        state.authenticated_as(peer_only_supi);
+        assert_eq!(state.amf_ue.supi.as_deref(), Some(peer_only_supi));
         assert_eq!(
             state.amf_ue.pei.as_deref(),
             Some("imeisv-0123456789012345"),
@@ -48142,6 +48443,8 @@ mod tests {
             rx.try_recv().is_err(),
             "nothing more before the UE is authenticated"
         );
+        ngap.ue_auth_state
+            .with_mut(ngap_id, |s| s.authenticated_as(peer_only_supi));
         ngap.commit_context_transfer(ngap_id);
         let (update_uri, update_body, _) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
             .await
@@ -48369,6 +48672,8 @@ mod tests {
         std::env::remove_var("AMF_PEER_SBI_PORT");
         assert!(identified, "the context came from the old AMF");
         // #1731: taken over once the UE is authenticated here.
+        ngap.ue_auth_state
+            .with_mut(id, |s| s.authenticated_as(supi));
         ngap.commit_context_transfer(id);
 
         let body = tokio::time::timeout(Duration::from_secs(3), change_rx.recv())
@@ -48542,6 +48847,8 @@ mod tests {
             "precondition: AMF-2 fetched the context from AMF-1"
         );
         // #1731: AMF-2 takes the context over once the UE is authenticated there.
+        ngap.ue_auth_state
+            .with_mut(id, |s| s.authenticated_as(supi));
         ngap.commit_context_transfer(id);
 
         let body = tokio::time::timeout(Duration::from_secs(3), change_rx.recv())
@@ -48697,6 +49004,8 @@ mod tests {
                 "attempt {attempt}: the context came from the old AMF"
             );
             // #1731: each attempt authenticated, so each commits its transfer.
+            ngap.ue_auth_state
+                .with_mut(id, |s| s.authenticated_as(supi));
             ngap.commit_context_transfer(id);
         }
         std::env::remove_var("AMF_PEER_SBI_ADDR");
@@ -49364,6 +49673,8 @@ mod tests {
             "nor is anything taken over"
         );
 
+        ngap.ue_auth_state
+            .with_mut(id, |s| s.authenticated_as(supi));
         let smc = smc_with_replayed_caps(0xF0, 0xF0);
         ngap.handle_security_mode_complete_nas(1, id, 55, &smc)
             .await
@@ -49632,16 +49943,19 @@ mod tests {
              after the abort, so this must resolve rather than fall through to a SUCI request"
         );
 
-        let state = ngap
+        let mut state = ngap
             .ue_auth_state
             .get(new_ngap_id)
             .expect("the record must survive");
+        // The request came without integrity protection: a claim until the UE proves it.
+        assert!(state.amf_ue.supi.is_none(), "not this UE's SUPI yet");
         assert_eq!(
-            state.amf_ue.supi.as_deref(),
+            state.claimed_identity.as_ref().map(|c| c.supi.as_str()),
             Some(supi),
             "the UE must be identified by the UNACKNOWLEDGED 5G-GUTI: §5.4.4.6 b)-1) keeps it \
              valid, and this SUPI is reachable only through that resolution"
         );
+        state.authenticated_as(supi);
         assert_eq!(
             state.amf_ue.current_guti, realloc_guti,
             "§5.4.4.6 b)-1) ii): the identity the UE used becomes the valid one"
