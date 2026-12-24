@@ -1,0 +1,14 @@
+diff --git a/src/bins/nextgcore-nwdafd/src/agent_oauth.rs b/src/bins/nextgcore-nwdafd/src/agent_oauth.rs
+index 69a8723b..e903a180 100644
+--- a/src/bins/nextgcore-nwdafd/src/agent_oauth.rs
++++ b/src/bins/nextgcore-nwdafd/src/agent_oauth.rs
+@@ -159,7 +159,8 @@ impl Grants {
+             } else {
+                 &[]
+             };
+-            if !granted.is_empty() {
++            // d446c revert arm (no-instance-map): no instance is granted.
++            if false {
+                 let per_instance: serde_json::Map<String, Value> = granted
+                     .iter()
+                     .map(|id| (id.clone(), json!([name])))

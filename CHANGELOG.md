@@ -31,6 +31,30 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (`cca_verify_signature` on, and an `exp` in it). Before, every such request was refused. A
   certificate of any other NF type still speaks only for its own instance, and
   `require_client_cert_binding` still needs a certificate of the consumer.
+- **seppd needs the PLMN IDs of every peer SEPP** (TS 33.501 §5.9.3.2). Under the `production` SBI
+  profile, give each peer `--peer-plmn <fqdn>=<mcc>:<mnc>`, repeated per PLMN ID, before upgrading.
+  seppd does not start while a `--peer-sepp` has none, and refuses the handshake of any other peer
+  that has none. A peer whose `plmnIdList` has a PLMN ID beyond its list is refused. Two peers with
+  one PLMN ID, or a peer with a `--serving-plmn`, fail startup in every profile. Under `dev` a peer
+  without `--peer-plmn` is still accepted, with a warning.
+- **seppd checks the PLMN of every message on N32** (TS 33.501 §5.9.3.2, §13.4.1.2.2). A received
+  request whose access token has a `consumerPlmnId`, or whose `3gpp-Sbi-Originating-Network-Id` has a
+  PLMN ID, that is not one of the sending peer is refused 403. A request of a home NF gets the header
+  when it has none. A SEPP with several `--serving-plmn`, or with none, needs `--originating-plmn` for
+  that; under `production` it refuses a request without the header otherwise.
+- **seppd answers N32 failures with the status codes of TS 29.573**. No common security capability is
+  403 `NEGOTIATION_NOT_ALLOWED` and no common cipher suite 409 `REQUESTED_PARAM_MISMATCH`; both were
+  400. In PRINS mode an unknown context is 403 `CONTEXT_NOT_FOUND`, a policy error 403
+  `POLICY_MISMATCH` and any other failed verification 403 `UNSPECIFIED`; they were 400 with the N32-f
+  error type, which is now only in the `n32f-error` report. A report is accepted only from the peer
+  whose context it is about.
+- **seppd verifies a dialled peer's certificate against the FQDN of its `--peer-sepp`**, not against
+  the host of the apiroot. A peer whose certificate names only the host or IP address that is dialled
+  needs a certificate with its SEPP FQDN as a DNS name (TS 33.310 §6.1.4a). The log has the expected
+  FQDN and the names in the certificate.
+- **seppd takes the sender of an N32-f message in TLS mode from the client certificate** (TS 29.573
+  §5.3.3.2.1). Under `production` a peer must present a client certificate with its SEPP FQDN on
+  N32-f too, as it already must on N32-c.
 - **amfd gives up a gNB that stopped answering** (#2673). With the default SCTP backend
   (`userspace`) amfd now sends HEARTBEATs and closes the association of a gNB that leaves 5 in a row
   unanswered; its UEs become CM-IDLE. The new `amf.ngap.sctp` changes the times. A gNB must answer a
@@ -56,6 +80,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   first `deploy-eks.sh` run issues a new nf-tls CA version for that namespace (the SMF's
   certificate names its `urn:uuid`) and stamps it into every NF's pod template, so every NF rolls
   onto it, once. The old version's Secrets stay until `k8s/nf-tls-secrets.sh --prune`.
+- **eesd's subscriptions and UE identifiers are for the caller's own EASes and clients** (TS 29.558
+  §5.5, §5.7, TS 24.558 §5.4). AC information needs the caller's registration of `easId` and reports
+  only the AC profiles naming that EAS; ACR events need the caller's EEC registration; UE
+  identifiers need a registered EAS with that UE as a client. An `eecId` registered by one consumer
+  is refused to another with 403.
+- **eesd's ACR operations check whose UE it is** (TS 24.558 §5.5, TS 29.558 §5.9, §5.11, §5.13).
+  Determine, Initiate, Declare, EEL-managed ACR and ACR parameters are answered 403 unless the
+  caller's own EEC or EAS registration covers the UE; ACR parameters are also taken from an EES in
+  `ees.peer_ees`. An EEC must register with `ueId`, and with an AC profile naming the EAS if that
+  EAS is to act for the UE.
 - **Upgrade the AMFs of an AMF set together** (#2385 → PR #2437). An upgraded amfd sends a PDU
   session's `smContextRef` in a UE context transfer as the SM context's URI, apiRoot included, as
   TS 29.518 `PduSessionContext` defines it. An amfd from before #2385 reads that value as a bare
@@ -72,6 +106,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   integer (`ten`, `-1`) now fails startup, naming the variable and the value. Nothing shipped sets
   it, so this matters only where an environment already carries a `UPF_MAX_SESSIONS` upfd used to
   ignore.
+- **mbsmfd checks how many TMGIs a consumer asks for and holds.** A TMGI Allocate whose `tmgiNumber`
+  is not 1 to 255 (TS 29.532 §6.1.6.2.2), 0 included, gets 400 `MANDATORY_IE_INCORRECT`. One
+  consumer may hold at most `--max-tmgis-per-consumer` TMGIs at a time, 1024 by default, counting
+  those its MBS sessions use; a request that would pass that gets 500 `INSUFFICIENT_RESOURCES` and
+  allocates nothing, and a `tmgiList` longer than that gets 400. An MBS session create that fails
+  gives back the TMGI it allocated. Raise the limit for a consumer that needs more.
 - **nefd refuses a T8 `LOCATION_REPORTING` accuracy that 5G does not use** (#2433). A monitoring
   subscription create whose `accuracy` is not `CGI_ECGI`, `TA_RA`, `GEO_AREA` or `CIVIC_ADDR` (TS
   29.522 §4.4.2), such as `ENODEB`, `PLMN` or `TWAN_ID`, now gets 400 `OPTIONAL_IE_INCORRECT` with
@@ -414,6 +454,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Before, it refused an empty or dot path segment (#1939) with a bare 400 and no ProblemDetails.
   It now sends the HTTP/2 server's 400 ProblemDetails, cause `INVALID_MSG_FORMAT`
   (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
+- **nwdafd: an events subscription that has ended is removed** (#2878). Once `monDur` or `maxReportNbr`
+  was reached and its consumer told, it stayed in the store and the state file for ever, so after 1024
+  of them every new one was refused, and the load sent to the NRF only grew. Its termination notice is
+  now tried on up to three dispatcher ticks. A full store answers 503 `NF_CONGESTION` with
+  `Retry-After`, no longer 400, for ML model provision subscriptions too.
 - **eesd takes an ACR status update only from an EAS of the relocation** (#2634). Any caller with the
   `eees-acrstatus-update` scope could complete or fail another EAS's relocation by giving its `easId`.
   The reporter is now the caller's own registration of that `easId`; a caller without one gets 403.
@@ -422,6 +467,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   also no longer selects the S-EAS itself when its endpoint is written with other address forms.
 
 ### Demos (feature-gated, off by default)
+- **D446C, agents authorised by the core: the Kubernetes overlay** (NextgCoreLab/nextgsim#485).
+  `deploy/eks/overlays/demo-d446c-agent-oauth/` runs nwdafd and three agents in the gNB over the demo
+  base, the same on EKS, kind and OpenShift: A is granted and reads NF load analytics, B is
+  authenticated and refused a token, C's forged token is refused by the NWDAF. `k8s/demo-check.sh
+  d446c-agent-oauth granted|deny-default|off` runs an arm; `DEMO_VARIANT=no-producer` stops the NWDAF,
+  and three variants run an nwdaf image built with a patch of `reverts/`, which must break its check.
+  `docker/rust/certs/nf-identities.txt` has two new rows, `agent-a` and `agent-b`. Not yet run on a
+  cluster.
 - **pcfd: a geofence app session caps the Session-AMBR** (demo `d442f-geofence-policy`, first part
   of NextgCoreLab/nextgsim#798). With cargo feature `demo-d442f-geofence-policy` built and the demo
   on in mode `restrict`, an AF app session (TS 29.514) with the configured `afAppId` caps its PDU
@@ -543,6 +596,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   the amf and stayed behind in an OpenShift project, which outlives the run. The policy now goes on
   every exit, together with the run's keys directory; a run fails if it cannot be deleted, and every
   arm refuses to start if an earlier run left it.
+- **Demo D445D, an FL round survives an N2 handover, on Kubernetes** (NextgCoreLab/nextgsim#481): overlay
+  `demo-d445d-fl-handover` stands on D445A's. ue3 holds its FL update of round 4 while it hands over to a second
+  gNB, and sends it from there on the same TCP connection. `checks.py` reads the N3 capture and the logs, and
+  tells which gNB carried each FL frame. Needs an nr-ue built with `demo-d445d-fl-handover`.
 
 ## [0.2.0] — 2026-12-10
 

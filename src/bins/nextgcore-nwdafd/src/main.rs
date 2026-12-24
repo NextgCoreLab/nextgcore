@@ -793,7 +793,7 @@ async fn main() -> Result<()> {
                         || {
                             let load = nwdaf_self()
                                 .read()
-                                .map(|c| c.subscription_count())
+                                .map(|c| c.live_subscription_count())
                                 .unwrap_or(0);
                             load.min(100) as u8
                         },

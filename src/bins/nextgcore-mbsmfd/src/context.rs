@@ -612,6 +612,15 @@ pub fn unix_to_rfc3339(secs: u64) -> String {
 /// Default TMGI lifetime (seconds) before expiry. Refreshed on re-allocation.
 pub const TMGI_DEFAULT_TTL_SECS: u64 = 3600;
 
+/// The most TMGIs one Allocate may ask for (TS 29.532 §6.1.6.2.2 `tmgiNumber`:
+/// "Minimum: 1. Maximum: 255.").
+pub const TMGI_NUMBER_MAX: u32 = 255;
+
+/// Default of `--max-tmgis-per-consumer`: the most TMGIs one consumer may hold
+/// at a time. Four full Allocates (4 x 255) and a few more, a small part of the
+/// 2^24 a PLMN has.
+pub const DEFAULT_MAX_TMGIS_PER_CONSUMER: u32 = 1024;
+
 /// Per-PLMN TMGI allocation pool with per-allocation expiry (TS 29.532 §5.2.2).
 ///
 /// `mbsServiceId` is a 3-octet value allocated monotonically per PLMN; each
@@ -646,6 +655,8 @@ pub enum TmgiRefusal {
     /// A listed TMGI is not allocated to the requester (allocated to another
     /// consumer, frozen, or, for a refresh, not allocated at all).
     NotOwned(Tmgi),
+    /// The requester would hold more TMGIs than one consumer may (this many).
+    LimitReached(usize),
 }
 
 impl TmgiPool {
@@ -678,7 +689,8 @@ impl TmgiPool {
         in_use: impl Fn(&Tmgi) -> bool,
     ) -> (Vec<Tmgi>, u64) {
         let expiry = now.saturating_add(ttl_secs);
-        let mut out = Vec::with_capacity(count as usize);
+        // Grows with what is allocated: `count` comes from the request.
+        let mut out = Vec::new();
         // #1863 (R32 on #1943 M1): the counter starts at a per-boot random
         // point, not at 1, so a restart does not hand out the TMGIs the previous
         // process allocated (which other consumers may still hold).
@@ -762,13 +774,14 @@ impl TmgiPool {
     /// created on a TMGI this MB-SMF did not allocate, or one that expired), so
     /// it is recorded as the creator's and no later Allocate hands it out. An
     /// allocated one is left as it is, and `Err` when `may_use` refuses its
-    /// owner.
+    /// owner. A new one counts towards `max_held` ([`Self::check_limit`]).
     pub fn claim(
         &mut self,
         tmgi: &Tmgi,
         owner: Option<&str>,
         ttl_secs: u64,
         now: u64,
+        max_held: usize,
         may_use: impl Fn(Option<&str>) -> bool,
     ) -> Result<(), TmgiRefusal> {
         if self.allocated.contains_key(tmgi) {
@@ -778,10 +791,37 @@ impl TmgiPool {
                 Err(TmgiRefusal::NotOwned(tmgi.clone()))
             };
         }
+        self.check_limit(owner, 1, max_held)?;
         self.allocated
             .insert(tmgi.clone(), now.saturating_add(ttl_secs));
         if let Some(owner) = owner {
             self.owners.insert(tmgi.clone(), owner.to_string());
+        }
+        Ok(())
+    }
+
+    /// How many TMGIs `owner` holds. `None` counts the ones allocated with no
+    /// verified identity (`dev`), which cannot be told apart by consumer.
+    pub fn held_by(&self, owner: Option<&str>) -> usize {
+        match owner {
+            Some(owner) => self
+                .owners
+                .values()
+                .filter(|o| nextgcore_sbi::owner_binding::same_nf_instance_id(o, owner))
+                .count(),
+            None => self.allocated.len().saturating_sub(self.owners.len()),
+        }
+    }
+
+    /// `Err` when `count` more TMGIs would take `owner` over `max_held`.
+    pub fn check_limit(
+        &self,
+        owner: Option<&str>,
+        count: u32,
+        max_held: usize,
+    ) -> Result<(), TmgiRefusal> {
+        if self.held_by(owner).saturating_add(count as usize) > max_held {
+            return Err(TmgiRefusal::LimitReached(max_held));
         }
         Ok(())
     }
@@ -836,6 +876,8 @@ pub struct MbSmfContext {
     next_mcast_teid: AtomicU32,
     /// Nmbsmf_TMGI allocation pool (per-PLMN, with expiry). [mbsmfd-04]
     tmgi_pool: Mutex<TmgiPool>,
+    /// The most TMGIs one consumer may hold (`--max-tmgis-per-consumer`).
+    max_tmgis_per_consumer: usize,
     /// Status subscription store (NEF/MBSF/AF-facing). [mbsmfd-05]
     status_subs: Mutex<SubscriptionStore>,
     /// ContextStatus subscription store (SMF-facing). [mbsmfd-05]
@@ -873,6 +915,7 @@ impl MbSmfContext {
             next_n4mb_seid: AtomicUsize::new(0x100),
             next_mcast_teid: AtomicU32::new(0x0BCA_0001),
             tmgi_pool: Mutex::new(TmgiPool::new()),
+            max_tmgis_per_consumer: DEFAULT_MAX_TMGIS_PER_CONSUMER as usize,
             status_subs: Mutex::new(SubscriptionStore::new()),
             context_status_subs: Mutex::new(SubscriptionStore::new()),
             amf_contexts: Mutex::new(HashMap::new()),
@@ -1273,8 +1316,9 @@ impl MbSmfContext {
     /// [`Self::session_add_owned`], also claiming the TMGI for `owner` in the
     /// pool (#1863, R32 on #1943) under the same locks as the add, so no
     /// Allocate can hand it out between the check and the add: an unallocated
-    /// or expired TMGI becomes the creator's, and one allocated to a consumer
-    /// `may_use` refuses is `Err`, adding nothing. `Ok(None)` is the existing
+    /// or expired TMGI becomes the creator's (`Err` when that is one more than a
+    /// consumer may hold), and one allocated to a consumer `may_use` refuses is
+    /// `Err`, adding nothing. `Ok(None)` is the existing
     /// refusals (cap, duplicate TMGI).
     pub fn session_add_claiming(
         &self,
@@ -1315,7 +1359,14 @@ impl MbSmfContext {
             let now = now_unix();
             let mut pool = self.tmgi_pool.lock().expect("tmgi pool poisoned");
             pool.purge_expired(now);
-            pool.claim(&tmgi, owner.as_deref(), TMGI_DEFAULT_TTL_SECS, now, may_use)?;
+            pool.claim(
+                &tmgi,
+                owner.as_deref(),
+                TMGI_DEFAULT_TTL_SECS,
+                now,
+                self.max_tmgis_per_consumer,
+                may_use,
+            )?;
         }
 
         let id = self.next_session_id.fetch_add(1, Ordering::SeqCst) as u64;
@@ -1559,18 +1610,40 @@ impl MbSmfContext {
 
     /// Allocate `count` fresh TMGIs in `plmn` (TS 29.532 §5.2.2.2). Returns the
     /// allocated TMGIs and the common expiry (Unix seconds).
-    pub fn tmgi_allocate(&self, plmn: &PlmnId, count: u32, ttl_secs: u64) -> (Vec<Tmgi>, u64) {
+    pub fn tmgi_allocate(
+        &self,
+        plmn: &PlmnId,
+        count: u32,
+        ttl_secs: u64,
+    ) -> Result<(Vec<Tmgi>, u64), TmgiRefusal> {
         self.tmgi_allocate_owned(plmn, count, ttl_secs, None)
     }
 
-    /// [`Self::tmgi_allocate`] bound to `owner` (#1863).
+    /// [`Self::tmgi_allocate`] bound to `owner` (#1863), which may not hold more
+    /// than [`Self::max_tmgis_per_consumer`].
     pub fn tmgi_allocate_owned(
         &self,
         plmn: &PlmnId,
         count: u32,
         ttl_secs: u64,
         owner: Option<&str>,
-    ) -> (Vec<Tmgi>, u64) {
+    ) -> Result<(Vec<Tmgi>, u64), TmgiRefusal> {
+        self.tmgi_allocate_or_refresh(plmn, count, &[], ttl_secs, owner, |_| true)
+    }
+
+    /// One TMGI Allocate request (TS 29.532 §5.2.2.2): refresh `refresh`, then
+    /// allocate `count` fresh TMGIs to `owner`. Returns both, the refreshed ones
+    /// first, and their common expiry (Unix seconds). Checked and done under one
+    /// lock, so a refused request changed nothing.
+    pub fn tmgi_allocate_or_refresh(
+        &self,
+        plmn: &PlmnId,
+        count: u32,
+        refresh: &[Tmgi],
+        ttl_secs: u64,
+        owner: Option<&str>,
+        may_manage: impl Fn(Option<&str>) -> bool,
+    ) -> Result<(Vec<Tmgi>, u64), TmgiRefusal> {
         let now = now_unix();
         // The TMGIs live sessions name, read BEFORE the pool lock:
         // `session_add_owned` takes `tmgi_hash` then the pool, so this order
@@ -1582,22 +1655,34 @@ impl MbSmfContext {
             .unwrap_or_default();
         let mut pool = self.tmgi_pool.lock().expect("tmgi pool poisoned");
         pool.purge_expired(now);
-        pool.allocate_owned(plmn, count, ttl_secs, now, owner, |t| in_use.contains(t))
+        if count > 0 {
+            pool.check_limit(owner, count, self.max_tmgis_per_consumer)?;
+        }
+        let mut expiry = pool.refresh(refresh, ttl_secs, now, may_manage)?;
+        let mut tmgis = refresh.to_vec();
+        if count > 0 {
+            let (fresh, e) =
+                pool.allocate_owned(plmn, count, ttl_secs, now, owner, |t| in_use.contains(t));
+            tmgis.extend(fresh);
+            expiry = e;
+        }
+        Ok((tmgis, expiry))
     }
 
-    /// Refresh the supplied TMGIs' expiry (TS 29.532 §5.2.2.2). Returns the new
-    /// common expiry (Unix seconds), or the TMGI the requester may not refresh
-    /// (#1863), in which case nothing changed.
-    pub fn tmgi_refresh(
-        &self,
-        tmgis: &[Tmgi],
-        ttl_secs: u64,
-        may_manage: impl Fn(Option<&str>) -> bool,
-    ) -> Result<u64, TmgiRefusal> {
-        let now = now_unix();
-        let mut pool = self.tmgi_pool.lock().expect("tmgi pool poisoned");
-        pool.purge_expired(now);
-        pool.refresh(tmgis, ttl_secs, now, may_manage)
+    /// The most TMGIs one consumer may hold.
+    pub fn max_tmgis_per_consumer(&self) -> usize {
+        self.max_tmgis_per_consumer
+    }
+
+    /// Set [`Self::max_tmgis_per_consumer`] (startup).
+    pub fn set_max_tmgis_per_consumer(&mut self, max: usize) {
+        self.max_tmgis_per_consumer = max;
+    }
+
+    /// How many TMGIs `owner` holds.
+    #[cfg(test)]
+    pub fn tmgi_held_by(&self, owner: Option<&str>) -> usize {
+        self.tmgi_pool.lock().map_or(0, |p| p.held_by(owner))
     }
 
     /// Deallocate specific TMGIs (TS 29.532 §5.2.2.3); returns how many existed,
@@ -1994,8 +2079,19 @@ impl Default for MbSmfContext {
 static GLOBAL_MBSMF_CONTEXT: std::sync::OnceLock<Arc<RwLock<MbSmfContext>>> =
     std::sync::OnceLock::new();
 
+#[cfg(test)]
+tokio::task_local! {
+    /// The context [`mbsmf_self`] returns inside `TEST_CONTEXT.scope(..)`, for a
+    /// test that needs a cap the shared one does not have.
+    pub(crate) static TEST_CONTEXT: Arc<RwLock<MbSmfContext>>;
+}
+
 /// Get the global MB-SMF context
 pub fn mbsmf_self() -> Arc<RwLock<MbSmfContext>> {
+    #[cfg(test)]
+    if let Ok(context) = TEST_CONTEXT.try_with(Arc::clone) {
+        return context;
+    }
     GLOBAL_MBSMF_CONTEXT
         .get_or_init(|| Arc::new(RwLock::new(MbSmfContext::new())))
         .clone()
@@ -2602,7 +2698,9 @@ mod tests {
     fn test_tmgi_allocate_distinct_and_expiry() {
         let mut ctx = MbSmfContext::new();
         ctx.init(256);
-        let (tmgis, expiry) = ctx.tmgi_allocate(&plmn(), 3, TMGI_DEFAULT_TTL_SECS);
+        let (tmgis, expiry) = ctx
+            .tmgi_allocate(&plmn(), 3, TMGI_DEFAULT_TTL_SECS)
+            .unwrap();
         assert_eq!(tmgis.len(), 3);
         // All three are distinct service ids.
         let mut ids: Vec<[u8; 3]> = tmgis.iter().map(|t| t.mbs_service_id).collect();
@@ -2617,12 +2715,12 @@ mod tests {
     fn test_tmgi_refresh_extends_expiry() {
         let mut ctx = MbSmfContext::new();
         ctx.init(256);
-        let (tmgis, first) = ctx.tmgi_allocate(&plmn(), 1, 1);
+        let (tmgis, first) = ctx.tmgi_allocate(&plmn(), 1, 1).unwrap();
         let before = ctx.tmgi_expiry_of(&tmgis[0]).unwrap();
         assert_eq!(before, first);
         // Refresh with a longer TTL extends the recorded expiry.
-        let extended = ctx
-            .tmgi_refresh(&tmgis, TMGI_DEFAULT_TTL_SECS, |_| true)
+        let (_, extended) = ctx
+            .tmgi_allocate_or_refresh(&plmn(), 0, &tmgis, TMGI_DEFAULT_TTL_SECS, None, |_| true)
             .unwrap();
         assert!(extended >= before);
         assert_eq!(ctx.tmgi_expiry_of(&tmgis[0]), Some(extended));
@@ -2633,7 +2731,9 @@ mod tests {
     fn test_tmgi_deallocate_one_and_all() {
         let mut ctx = MbSmfContext::new();
         ctx.init(256);
-        let (tmgis, _) = ctx.tmgi_allocate(&plmn(), 3, TMGI_DEFAULT_TTL_SECS);
+        let (tmgis, _) = ctx
+            .tmgi_allocate(&plmn(), 3, TMGI_DEFAULT_TTL_SECS)
+            .unwrap();
         // Deallocate exactly one leaves the rest.
         assert_eq!(
             ctx.tmgi_deallocate(std::slice::from_ref(&tmgis[0]), |_| true),
@@ -2780,7 +2880,7 @@ mod tests {
             .unwrap()
             .next_id
             .insert(plmn(), service_id(&tmgi));
-        let (fresh, _) = ctx.tmgi_allocate_owned(&plmn(), 1, 60, Some("b"));
+        let (fresh, _) = ctx.tmgi_allocate_owned(&plmn(), 1, 60, Some("b")).unwrap();
         assert_ne!(fresh[0], tmgi, "a live session's TMGI is never allocated");
         assert_ne!(fresh[0], other);
     }

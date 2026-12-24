@@ -62,6 +62,8 @@
 #   nwdaf-fl-server,  deploy/eks/overlays/demo-d445e-nwdaf-hfl (nextgsim#482):
 #   nwdaf-fl-c1/-c2,  the FL server, its two clients and the federated model's
 #   nwdaf-hfl-consumer  consumer (--nf-instance-id)
+#   agent-a, agent-b  deploy/eks/overlays/demo-d446c-agent-oauth (nextgsim#485): two
+#                     third-party agents, AFs run in the gNB (sim-configs.yaml)
 #   gnb-exporter      deploy/eks/overlays/demo-d441a-congestion-loop: the gNB's
 #                     congestion exporter, an AF (gnb-config.yaml nf_instance_id)
 #   probe-af,         deploy/eks/overlays/demo-d445a-fl-t8: scenario.sh's probe
@@ -113,6 +115,8 @@ nwdaf-fl-server     NWDAF  d445e000-0482-4000-8000-00000000f001  -
 nwdaf-fl-c1         NWDAF  d445e000-0482-4000-8000-00000000c001  -
 nwdaf-fl-c2         NWDAF  d445e000-0482-4000-8000-00000000c002  -
 nwdaf-hfl-consumer  NWDAF  d445e000-0482-4000-8000-00000000a001  -
+agent-a             AF     d446c000-0485-4000-8000-00000000000a  -
+agent-b             AF     d446c000-0485-4000-8000-00000000000b  -
 gnb-exporter  AF      6b1d7e3c-0000-4000-8000-00000000465a  -
 probe-af      AF      6b1d7e3c-0000-4000-8000-0000000480af  -
 probe-nwdaf   NWDAF   6b1d7e3c-0000-4000-8000-0000000480bb  -

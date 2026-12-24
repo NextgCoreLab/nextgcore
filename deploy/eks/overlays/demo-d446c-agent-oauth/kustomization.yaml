@@ -1,0 +1,38 @@
+# Demo d446c-agent-oauth (nextgsim#485): the core decides which third-party agent may
+# read network analytics, over the demo-OFF base. Three agents run in the gNB process
+# as stand-ins for agents outside the network. All are strangers to each other:
+#
+#   agent A   an AF the NWDAF grants: the NRF issues it a token, the NWDAF answers it
+#   agent B   an AF like A, authenticated the same way, not granted: no token
+#   agent C   sends the NWDAF a token it signed itself: 401
+#
+#   nwdaf.yaml          nwdafd (built with --features demo-d446c-agent-oauth;
+#                       profiles/demo/profile.env adds it) and the grant
+#   sim-configs.yaml, gnb-agents.yaml   the agents, their certificates and keys. The
+#                       gNB image is built with nextgsim-gnb's feature
+#                       demo-d446c-agent-oauth (build-images.sh)
+#   core-configs.yaml, nrf-cca*.yaml    the NRF trusts the CCA keys of the NWDAF, A
+#                       and B
+#   scenario.sh, chain.py   the run, its arms and its assertions; see their headers
+#   reverts/            what each revert arm's nwdaf image is built with
+#   test-scenario.sh    the self-tests, no cluster (CI runs every overlay's)
+#
+# ClusterIP only: the one addition is the NWDAF's SBI and metrics Service. Nothing
+# needs a privilege, a host path or a node change, so EKS, kind and OpenShift run
+# the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - toggles.yaml
+  - nrf-cca.yaml
+  - nwdaf.yaml
+patches:
+  - path: core-configs.yaml
+  - path: sim-configs.yaml
+  - path: nrf-cca-mount.yaml
+  - path: gnb-agents.yaml
+    target:
+      kind: Deployment
+      name: gnb
