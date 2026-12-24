@@ -982,6 +982,13 @@ fn supi_from_suci(suci_or_supi: &str) -> Option<String> {
     }
 }
 
+/// How many entries go from a store of `len` for a new one, at most `limit` in it
+/// (#2769, #2770). Finding them looks at every entry, so a large store makes room
+/// for some more at once.
+fn room_to_make(len: usize, limit: usize) -> usize {
+    (len + 1).saturating_sub(limit) + limit / 2048
+}
+
 /// UDM Context - main context structure for UDM
 pub struct UdmContext {
     /// UE list (by pool ID)
@@ -1338,27 +1345,36 @@ impl UdmContext {
         let mut sdm_list = self.sdm_subscription_list.write().ok()?;
         let limit = self.max_num_of_sdm_subscriptions;
         let mut dropped = Vec::new();
-        while limit > 0 && sdm_list.len() >= limit && !sdm_list.contains_key(&sub.id) {
+        if limit > 0 && sdm_list.len() >= limit && !sdm_list.contains_key(&sub.id) {
             let now = now_unix_secs();
-            let mut held: HashMap<(&str, Option<&str>), usize> = HashMap::new();
-            for s in sdm_list.values() {
-                *held
-                    .entry((&s.supi, s.nf_instance_id.as_deref()))
-                    .or_default() += 1;
-            }
-            let first_to_go = sdm_list
-                .values()
-                .min_by_key(|s| {
-                    let of_the_nf = held[&(s.supi.as_str(), s.nf_instance_id.as_deref())];
+            let mut newest_first: Vec<&UdmSdmSubscription> = sdm_list.values().collect();
+            newest_first.sort_unstable_by_key(|s| std::cmp::Reverse(s.order));
+            // How many newer ones the same NF has for the same SUPI.
+            let mut newer: HashMap<(&str, Option<&str>), usize> = HashMap::new();
+            let mut first_to_go: Vec<_> = newest_first
+                .into_iter()
+                .map(|s| {
+                    let of_the_nf = newer
+                        .entry((&s.supi, s.nf_instance_id.as_deref()))
+                        .or_default();
+                    *of_the_nf += 1;
                     (
                         !s.is_expired(now),
-                        std::cmp::Reverse(of_the_nf),
+                        std::cmp::Reverse(*of_the_nf),
                         s.order,
-                        s.id.clone(),
+                        s.id.as_str(),
                     )
                 })
-                .map(|s| s.id.clone())?;
-            dropped.extend(sdm_list.remove(&first_to_go));
+                .collect();
+            let room = room_to_make(sdm_list.len(), limit);
+            if room < first_to_go.len() {
+                first_to_go.select_nth_unstable(room);
+                first_to_go.truncate(room);
+            }
+            let ids: Vec<String> = first_to_go.iter().map(|(.., id)| id.to_string()).collect();
+            for id in ids {
+                dropped.extend(sdm_list.remove(&id));
+            }
         }
         sub.order = self.next_sdm_order.fetch_add(1, Ordering::Relaxed);
         log::debug!("SDM subscription inserted (id={})", sub.id);
@@ -1523,21 +1539,24 @@ impl UdmContext {
         suci_hash: &mut HashMap<String, u64>,
         supi_hash: &mut HashMap<String, u64>,
     ) {
-        while ue_list.len() >= self.max_num_of_ue.max(1) {
-            let first_to_go = ue_list
-                .values()
-                .min_by_key(|ue| {
-                    (
-                        ue.awaits_ack(),
-                        ue.is_amf_registered(),
-                        ue.last_used.load(Ordering::Relaxed),
-                        ue.id,
-                    )
-                })
-                .map(|ue| ue.id);
-            let Some(id) = first_to_go else {
-                return;
-            };
+        let limit = self.max_num_of_ue.max(1);
+        if ue_list.len() < limit {
+            return;
+        }
+        let mut first_to_go: Vec<_> = ue_list
+            .values()
+            .map(|ue| {
+                (
+                    ue.awaits_ack(),
+                    ue.is_amf_registered(),
+                    ue.last_used.load(Ordering::Relaxed),
+                    ue.id,
+                )
+            })
+            .collect();
+        first_to_go.sort_unstable();
+        first_to_go.truncate(room_to_make(ue_list.len(), limit));
+        for (.., id) in first_to_go {
             self.release_locked(id, ue_list, suci_hash, supi_hash);
             crate::metrics::ue_context_dropped();
             if let Ok(mut dropped) = self.dropped.lock() {
@@ -2048,11 +2067,7 @@ impl UdmContext {
     pub fn amf_registered_ue_count(&self) -> usize {
         self.ue_list
             .read()
-            .map(|l| {
-                l.values()
-                    .filter(|ue| ue.amf_3gpp_access_registration.is_some())
-                    .count()
-            })
+            .map(|l| l.values().filter(|ue| ue.amf_instance_id.is_some()).count())
             .unwrap_or(0)
     }
 
@@ -2640,5 +2655,57 @@ mod tests {
             let cause = ctx.deconceal_suci(&suci).err().map(SuciError::problem);
             assert_eq!(cause, expected, "{suci}");
         }
+    }
+
+    /// #1334: the gauge counts the UEs with an AMF for 3GPP access.
+    #[test]
+    fn ues_with_a_3gpp_amf_are_counted() {
+        let ctx = limited(4);
+        for supi in ["imsi-3gpp", "imsi-non-3gpp", "imsi-none"] {
+            ctx.ue_add(supi).unwrap();
+        }
+        change(&ctx, "imsi-3gpp", |ue| {
+            ue.amf_instance_id = Some("a".into())
+        });
+        change(&ctx, "imsi-non-3gpp", |ue| {
+            ue.non_3gpp_amf_instance_id = Some("a".into());
+        });
+        assert_eq!(ctx.amf_registered_ue_count(), 1);
+    }
+
+    /// #2769, #2770: large stores make room for several at once, and still in order.
+    #[test]
+    fn several_go_at_once() {
+        assert_eq!(room_to_make(1024, 1024), 1);
+        assert_eq!(room_to_make(100_000, 100_000), 49);
+
+        let ctx = limited(2048);
+        for i in 0..2049 {
+            ctx.ue_add(&format!("imsi-{i}")).unwrap();
+        }
+        assert_eq!(ctx.ue_count(), 2047);
+        assert!(ctx.ue_find_by_supi("imsi-2").is_some());
+
+        // Down to four subscriptions: each NF keeps its newest.
+        let mut ctx = limited(2);
+        let subscribe = |ctx: &UdmContext, supi: &str| {
+            let sub = UdmSdmSubscription::for_supi(supi, Some("nf".into()), None, Vec::new());
+            let id = sub.id.clone();
+            (id, ctx.sdm_subscription_store(sub).unwrap().len())
+        };
+        let mut kept = Vec::new();
+        for (supi, many) in [("imsi-a", 4), ("imsi-b", 3), ("imsi-c", 1)] {
+            let ids: Vec<_> = (0..many).map(|_| subscribe(&ctx, supi)).collect();
+            assert!(ids.iter().all(|(_, dropped)| *dropped == 0));
+            kept.push(ids.last().unwrap().0.clone());
+        }
+        ctx.set_max_ue(1);
+        let (new, dropped) = subscribe(&ctx, "imsi-d");
+        kept.push(new);
+        assert_eq!(dropped, 5);
+        assert_eq!(ctx.sdm_subscription_count(), 4);
+        assert!(kept
+            .iter()
+            .all(|id| ctx.sdm_subscription_find_by_id(id).is_some()));
     }
 }

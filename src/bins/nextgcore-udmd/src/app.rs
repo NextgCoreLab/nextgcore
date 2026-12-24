@@ -2895,7 +2895,7 @@ pub async fn handle_sdm_unsubscribe(
             .filter(|sub| sub.supi == supi && !sub.is_expired(crate::context::now_unix_secs()))
     };
     let Some(sub) = found else {
-        return send_problem(404, "NOT_FOUND", "Subscription not found");
+        return send_problem(404, "SUBSCRIPTION_NOT_FOUND", "Subscription not found");
     };
     // #1865: only the consumer that created it, checked before any side effect.
     if let Some(refused) = nextgcore_sbi::owner_binding::refuse_non_owner(
@@ -5847,7 +5847,7 @@ mod tests {
             );
         }
 
-        // Unsubscribe with a bad id → 404 NOT_FOUND.
+        // Unsubscribe with a bad id → 404.
         let resp = handle_sdm_unsubscribe(
             supi,
             "nonexistent-uuid-0000",
@@ -5859,8 +5859,8 @@ mod tests {
             serde_json::from_str(resp.http.content.as_deref().unwrap_or("{}")).unwrap();
         assert_eq!(
             pd.get("cause").and_then(|v| v.as_str()),
-            Some("NOT_FOUND"),
-            "cause must be NOT_FOUND"
+            Some("SUBSCRIPTION_NOT_FOUND"),
+            "TS 29.503 Table 6.1.3.4.3.1-3"
         );
 
         // Unsubscribe with the real id → 204.
