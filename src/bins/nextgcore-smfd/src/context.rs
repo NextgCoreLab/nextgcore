@@ -2564,6 +2564,13 @@ impl SmfContext {
         restored
     }
 
+    /// A context of a test's own that saves and restores the process's N4 records.
+    #[cfg(test)]
+    pub(crate) fn into_global_for_test(mut self) -> Self {
+        self.is_global = true;
+        self
+    }
+
     /// The largest boot epoch; EPC SEIDs stay below the 5G base (2^48).
     const MAX_BOOT_EPOCH: u64 = 0xFFFF;
 
@@ -2726,7 +2733,12 @@ impl SmfContext {
             // not forget them.
             "pendingCleanups": crate::reconcile::snapshot(),
             // #2658: the N4 sessions a UPF may still have, and the addresses held for them.
-            "pendingN4Deletions": crate::n4_release::snapshot(),
+            // The process's records, so the global context's.
+            "pendingN4Deletions": if self.is_global {
+                crate::n4_release::snapshot()
+            } else {
+                Vec::new()
+            },
         })
     }
 
@@ -3090,7 +3102,10 @@ impl SmfContext {
                 .values()
                 .map(|b| b.ue_ip)
                 .collect();
-        crate::n4_release::restore(pending_n4, &self.ipv4_pool, |a| bound.contains(&a.octets()));
+        if self.is_global {
+            let in_use = |a: Ipv4Addr| bound.contains(&a.octets());
+            crate::n4_release::restore(pending_n4, &self.ipv4_pool, in_use);
+        }
 
         // #193: only sessions that actually restored are worth signalling about --
         // an entry for a binding with no session under the same key describes

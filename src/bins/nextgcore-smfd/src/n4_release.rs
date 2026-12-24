@@ -741,7 +741,7 @@ mod tests {
         };
         let path = std::env::temp_dir().join(format!("smf-2658-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let mut before = SmfContext::new();
+        let mut before = SmfContext::new().into_global_for_test();
         before.init(64, 256, 512);
         before.set_state_file(path.clone()).unwrap();
         assert!(before.ipv4_pool.reserve(ip));
@@ -750,7 +750,7 @@ mod tests {
         retain_for_test(&Default::default(), &before.ipv4_pool);
         assert!(before.ipv4_pool.reserve(ip), "the test's own hold ended");
 
-        let mut after = SmfContext::new();
+        let mut after = SmfContext::new().into_global_for_test();
         after.init(64, 256, 512);
         after.set_state_file(path.clone()).unwrap();
         let _ = std::fs::remove_file(&path);
