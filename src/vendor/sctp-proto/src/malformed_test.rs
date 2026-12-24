@@ -174,13 +174,10 @@ fn altered_chunks_at_the_parsers_and_an_endpoint() {
     for (name, chunk) in CHUNKS {
         let valid = packet(0, chunk);
         assert_eq!(chunk.len() % 4, 0, "{name}");
-        // Every other type has a parser.
-        if *name != "HEARTBEAT ACK" {
-            PartialDecode::unmarshal(&valid)
-                .and_then(PartialDecode::finish)
-                .unwrap_or_else(|e| panic!("{name} is valid: {e}"));
-            Packet::unmarshal(&valid).unwrap_or_else(|e| panic!("{name} is valid: {e}"));
-        }
+        PartialDecode::unmarshal(&valid)
+            .and_then(PartialDecode::finish)
+            .unwrap_or_else(|e| panic!("{name} is valid: {e}"));
+        Packet::unmarshal(&valid).unwrap_or_else(|e| panic!("{name} is valid: {e}"));
         for server in [None, Some(Arc::new(ServerConfig::new()))] {
             for c in altered(chunk) {
                 let p = packet(0, &c);
@@ -347,7 +344,8 @@ fn random_chunk(rng: &mut Rng, a: &Association) -> Vec<u8> {
             c.extend_from_slice(&(rng.below(3) as u16).to_be_bytes());
             c
         }
-        92..=98 => vec![4, 0, 0, 8, 0, 1, 0, 4],
+        // A HEARTBEAT or a HEARTBEAT ACK.
+        92..=98 => vec![4 + rng.below(2) as u8, 0, 0, 8, 0, 1, 0, 4],
         _ => {
             let mut c = CHUNKS[rng.below(CHUNKS.len() as u32) as usize].1.to_vec();
             for _ in 0..rng.below(4) {

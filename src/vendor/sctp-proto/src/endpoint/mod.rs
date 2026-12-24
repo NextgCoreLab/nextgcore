@@ -122,6 +122,11 @@ impl Endpoint {
         None
     }
 
+    /// The number of associations this endpoint holds. nextgcore patch (#2673).
+    pub fn num_associations(&self) -> usize {
+        self.associations.len()
+    }
+
     /// Process an incoming UDP datagram
     pub fn handle(
         &mut self,

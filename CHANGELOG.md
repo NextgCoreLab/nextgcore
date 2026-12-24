@@ -13,6 +13,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Upgrade notes
+- **amfd gives up a gNB that stopped answering** (#2673). With the default SCTP backend
+  (`userspace`) amfd now sends HEARTBEATs and closes the association of a gNB that leaves 5 in a row
+  unanswered; its UEs become CM-IDLE. The new `amf.ngap.sctp` changes the times. A gNB must answer a
+  HEARTBEAT, as RFC 9260 §8.3 requires; nextgsim's does.
 - **nrfd grants a token through `allowedOperationsPerNfInstance` only to a client that proved its NF
   instance ID** (NextgCoreLab/nextgsim#485). With `nrf.sbi.oauth2.require_client_auth: false`, a
   client that only names an instance no longer gets what a producer grants to that instance, and an
@@ -312,6 +316,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   9260 sections 3.2 and 3.3) is an error in every parser, whatever follows it in the packet. An
   endpoint without a server configuration ignores an INIT. TSNs wrap around in every sum, and a
   FORWARD TSN moves the cumulative TSN in one step.
+- **amfd notices that a gNB is gone** (#2673). The default SCTP backend reported neither an ABORT, a
+  SHUTDOWN nor a silent peer, so the gNB's UEs stayed CM-CONNECTED and were not paged. Each now ends
+  the gNB's session once and frees the association. The UEs are released 100 at a time, so that the
+  other gNBs are served meanwhile.
+- **One busy gNB no longer delays the SCTP timers of the others** (#2677): retransmissions and
+  handshakes waited until no packet had arrived for 100 ms.
 - **The error of a failed access token request no longer holds the NRF's answer** (#2626). The whole
   body of a refusal, or the value a malformed token response carried, went into the log of the NF
   that asked and, through the SCP, into the ProblemDetails sent to the consumer. The error now
@@ -353,6 +363,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Before, it refused an empty or dot path segment (#1939) with a bare 400 and no ProblemDetails.
   It now sends the HTTP/2 server's 400 ProblemDetails, cause `INVALID_MSG_FORMAT`
   (TS 29.500 Table 5.2.7.2-1), built by the same function. The handler still does not run.
+- **eesd takes an ACR status update only from an EAS of the relocation** (#2634). Any caller with the
+  `eees-acrstatus-update` scope could complete or fail another EAS's relocation by giving its `easId`.
+  The reporter is now the caller's own registration of that `easId`; a caller without one gets 403.
+- **eesd's TARGET_INFORMATION names the selected T-EAS** (#2635). The profile was looked up by `easId`,
+  which all instances of an application share, so the notification could name the S-EAS. `determine`
+  also no longer selects the S-EAS itself when its endpoint is written with other address forms.
 
 ### Demos (feature-gated, off by default)
 - **pcfd: a geofence app session caps the Session-AMBR** (demo `d442f-geofence-policy`, first part
