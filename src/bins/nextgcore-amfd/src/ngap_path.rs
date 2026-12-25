@@ -1654,7 +1654,7 @@ pub struct UeNasContext {
     /// #2810: the AS key the gNB has to get after a new authentication on this connection.
     as_rekeying: as_rekeying::AsRekeying,
     /// The location reports the gNB was asked for on this NG connection.
-    location_reports: location_reporting::RequestedReports,
+    location_reports: Option<Box<location_reporting::RequestedReports>>,
     /// #2397: the identity the most recent IDENTITY REQUEST asked for (the 5GS mobile
     /// identity type, SUCI or IMEISV). An IDENTITY RESPONSE is processed only while
     /// T3570 supervises that request and only for that identity (TS 24.501 §5.4.3.4:
@@ -2308,7 +2308,7 @@ impl UeNasContext {
             secure_exchange: false,
             smc_complete_ul_count: None,
             as_rekeying: Default::default(),
-            location_reports: Default::default(),
+            location_reports: None,
             identity_requested: None,
             reauth_rollback: None,
             emergency_service_request: None,
@@ -10724,7 +10724,7 @@ impl NgapServer {
         // #2390: no SECURITY MODE COMPLETE on this connection yet.
         state.smc_complete_ul_count = None;
         state.as_rekeying = Default::default();
-        state.location_reports = Default::default();
+        state.location_reports = None;
         state.amf_ue.nr_tai = crate::context::Tai5gs {
             plmn_id: initial_ue.plmn_id.clone(),
             tac: initial_ue.tac,
@@ -22108,7 +22108,7 @@ impl NgapServer {
             state.association_id = association_id;
             state.ran_ue_ngap_id = notify.ran_ue_ngap_id;
             state.as_rekeying.gnb_changed();
-            state.location_reports.gnb_changed();
+            location_reporting::gnb_changed(state);
             // #738 review: the UE has ARRIVED on the target, so it is CM-CONNECTED
             // whatever happened to the source leg meanwhile. A source Release Complete
             // that came BEFORE this Notify (a source-raised release mid-execution) was
@@ -24015,7 +24015,7 @@ impl NgapServer {
                     state.ran_ue_ngap_id = req.ran_ue_ngap_id;
                     state.association_id = association_id;
                     state.as_rekeying.gnb_changed();
-                    state.location_reports.gnb_changed();
+                    location_reporting::gnb_changed(state);
                     if let Some(uli) = &req.user_location_info {
                         apply_user_location(&mut state.amf_ue, uli);
                     }
@@ -24411,7 +24411,7 @@ impl NgapServer {
                 state.secure_exchange = false;
                 state.smc_complete_ul_count = None;
                 state.as_rekeying = Default::default();
-                state.location_reports = Default::default();
+                state.location_reports = None;
                 // #1442: a recommendation from an earlier release is stale; the
                 // Release Complete answering the command below brings the new one.
                 state.amf_ue.recommended_paging.clear();
@@ -28876,7 +28876,7 @@ fn end_ng_connection(
     state.secure_exchange = false;
     state.smc_complete_ul_count = None;
     state.as_rekeying = Default::default();
-    state.location_reports = Default::default();
+    state.location_reports = None;
     state.procedure = RegistrationProcedure::default();
     // #885: the release is a lower layer failure to the NAS procedure running on the
     // connection. Its retransmission would go out under a RAN UE NGAP ID the gNB may have

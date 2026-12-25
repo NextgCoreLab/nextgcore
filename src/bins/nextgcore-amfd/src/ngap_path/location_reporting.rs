@@ -10,7 +10,8 @@ use crate::ngap_asn1::location_reporting::{
     decode_location_reporting_failure_asn1, LocationReport, LocationRequest, Presence,
 };
 use crate::ngap_asn1::NasTransportDecode;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::btree_map::{BTreeMap, Entry};
+use std::collections::BTreeSet;
 use std::time::SystemTime;
 
 /// LocationReportingReferenceID ::= INTEGER (1..64, ...), and maxnoofAoI.
@@ -28,12 +29,14 @@ pub(super) struct RequestedReports {
     ask_again: bool,
 }
 
-impl RequestedReports {
-    /// The UE was handed over. The target may not have the requests of the source.
-    pub(super) fn gnb_changed(&mut self) {
-        self.ask_again = true;
+/// The UE was handed over. The target may not have the requests of the source.
+pub(super) fn gnb_changed(s: &mut UeNasContext) {
+    if let Some(asked) = &mut s.location_reports {
+        asked.ask_again = true;
     }
+}
 
+impl RequestedReports {
     /// The requests that turn what was asked for into `need`.
     fn update(&mut self, need: &LocationNeed) -> Vec<LocationRequest> {
         let ask_again = std::mem::take(&mut self.ask_again);
@@ -57,9 +60,9 @@ impl RequestedReports {
         };
         let mut new = need.areas.difference(&known).peekable();
         for id in REFERENCE_IDS {
-            if !self.areas.contains_key(&id) {
+            if let Entry::Vacant(free) = self.areas.entry(id) {
                 let Some(area) = new.next() else { break };
-                self.areas.insert(id, area.clone());
+                free.insert(area.clone());
                 asked.insert(id, area.clone());
             }
         }
@@ -75,10 +78,6 @@ impl RequestedReports {
             requests.push(LocationRequest::Presence(asked.into_iter().collect()));
         }
         requests
-    }
-
-    fn differs_from(&self, need: &LocationNeed) -> bool {
-        !self.clone().update(need).is_empty()
     }
 }
 
@@ -148,7 +147,8 @@ impl NgapServer {
         }
         let needs = &self.location_reporting.needs;
         let concerned = self.ue_auth_state.ids_matching(|s| {
-            has_context_at_gnb(s) && s.location_reports.differs_from(&needs.of(&s.amf_ue))
+            let asked = || s.location_reports.as_deref().cloned().unwrap_or_default();
+            has_context_at_gnb(s) && !asked().update(&needs.of(&s.amf_ue)).is_empty()
         });
         self.location_reporting.waiting.extend(concerned);
         true
@@ -163,7 +163,9 @@ impl NgapServer {
         let asked = self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
             // Without a context at the gNB, its setup makes this due again.
             has_context_at_gnb(s).then(|| {
-                let requests = s.location_reports.update(&needs.of(&s.amf_ue));
+                let mut asked = s.location_reports.take().unwrap_or_default();
+                let requests = asked.update(&needs.of(&s.amf_ue));
+                s.location_reports = (*asked != RequestedReports::default()).then_some(asked);
                 (s.association_id, s.ran_ue_ngap_id, requests)
             })
         });
@@ -301,7 +303,10 @@ impl NgapServer {
                 let verdicts: Vec<(Area, Presence)> = report
                     .presence
                     .iter()
-                    .filter_map(|(id, p)| Some((s.location_reports.areas.get(id)?.clone(), *p)))
+                    .filter_map(|(id, p)| {
+                        let asked = s.location_reports.as_ref()?;
+                        Some((asked.areas.get(id)?.clone(), *p))
+                    })
                     .collect();
                 (s.amf_ue.clone(), moved, verdicts)
             })
