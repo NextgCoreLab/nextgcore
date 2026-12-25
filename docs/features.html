@@ -87,7 +87,7 @@
 <tr><td>NRF registration (opt-in SBI client)</td><td>NFRegister PUT nf-instances, heartbeat PATCH /load; off by default, no SBI server</td><td>TS 29.510</td><td><span class="fm-status fm-partial">partial</span></td></tr>
 <tr><td>ARP/ND proxy</td><td>ARP reply, IPv6 neighbor advertisement for TAP devices (module unwired to data path)</td><td>(no spec cited; Open5GS port)</td><td><span class="fm-status fm-partial">partial</span></td></tr>
 <tr><td>TSN bridge (Rel-17/18)</td><td>QFI-&gt;PCP mapping, bridge port mgmt; CNC/PSFP are stubs</td><td>TS 23.501 5.28</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
-<tr><td>MBS multicast forwarding (N4mb)</td><td>Mcast session activate/deactivate, 1-to-many GTP-U fan-out; not wired into dispatch</td><td>TS 23.247</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
+<tr><td>MBS multicast forwarding (N4mb)</td><td>upfd sends the session's G-PDUs on to the one tunnel its FAR names (a multicast group or one gNB); the 1-to-many GTP-U fan-out is not wired into dispatch</td><td>TS 23.247</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
 <tr><td>Programmable plane / energy-aware 6G</td><td>P4/eBPF-style match-action tables, energy-aware forwarding, ISAC mirror; unwired</td><td>non-normative (item #193)</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
 </table></div>
 <p class="fm-notes">UPF serves no SBI server; only surfaces are PFCP (N4), GTP-U (N3/N9), and an opt-in NRF client. All files under nextgcore/src/bins/nextgcore-upfd/src.</p>

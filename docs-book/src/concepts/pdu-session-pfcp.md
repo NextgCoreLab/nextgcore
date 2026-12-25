@@ -150,12 +150,12 @@ The TUN device is **its own inline `TunDevice`** (`data_plane.rs`), which opens 
 1. Find the session by destination UE IP (`find_by_ue_ip`).
 2. `match_pdr_with_packet(SRC_INTF_CORE, …)` → QER gate + QFI → apply the FAR:
    - `Forward` → resolve `(dl_teid, gnb_addr)` from the FAR's `OuterHeaderCreation` (or the session default);
-   - `Buffer` → queue the packet, and on the first buffered packet with NOCP set, emit a **Downlink Data Report** to the SMF (per code comments, TS 29.244 5.2.3);
+   - `Buffer` → queue the packet, and on the first buffered packet of each QoS flow with NOCP set, emit a **Downlink Data Report** to the SMF (TS 29.244 §5.2.3.1);
    - `Drop` → drop.
 3. The **outer** header gets the DSCP of the FAR's Transport Level Marking (TS 29.244 §5.4.13), else `--default-dscp`; the inner packet is carried byte for byte. smfd chooses that DSCP from the 5QI and ARP of the default QoS flow (`smf.policy.transport_marking`, then its standard table) and sends it when it activates the FAR and when the PCF changes the 5QI. The QFI is only a label and gives no DSCP. A dedicated EPS bearer's flow that came with a handover from EPS shares FAR 2, and so the default flow's marking, unless it has an NG-U tunnel of its own.
 4. `encapsulate_dl_gpdu` prepends the GTP-U header, carrying the QFI in a PDU Session Container extension header (per code comments, TS 38.415 / TS 29.281), and `send_to` the gNB.
 
-When the SMF's modification flips the DL FAR to FORW, `main.rs`'s `handle_pfcp_session_event` calls `update_session_from_pfcp` (record gNB TEID/addr) and then `flush_buffered_dl`, draining any packets buffered during establishment. Per-session and aggregate packet/byte counters are maintained throughout (the same counters surfaced in [Observability](../observability.md)).
+When the SMF's modification flips the DL FAR to FORW, `main.rs`'s `handle_pfcp_session_event` calls `update_session_from_pfcp` (record gNB TEID/addr) and then, as after every modification, `flush_buffered_dl`, which sends each buffered packet whose own FAR forwards now. Per-session and aggregate packet/byte counters are maintained throughout (the same counters surfaced in [Observability](../observability.md)).
 
 ## Simplifications and known gaps
 

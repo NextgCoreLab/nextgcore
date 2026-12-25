@@ -261,6 +261,8 @@ def self_test():
             self.assertEqual(profile_names('demo')[0], ['upf'])
             self.assertEqual(profile_names('demo', DEMO_OVERLAY='demo-d443f-compute-upf')[0],
                              ['upf', 'upf-b'])
+            self.assertEqual(profile_names('demo', DEMO_OVERLAY='verify-upf')[0],
+                             ['upf', 'verify-upf'])
 
         def test_two_upfs_both_swap_and_keep_the_sidecar(self):
             out = swap(patch, d443f_render(), ['upf', 'upf-b'])
