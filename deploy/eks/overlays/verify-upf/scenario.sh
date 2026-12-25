@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The run of verify-upf, called by k8s/demo-check.sh with NAMESPACE, VERIFY_CASE and OUT set.
 # peer.pl, in the pod upf-peer, is the SMF, the gNB and the data network of verify-upf, a second
-# UPF beside the base one. VERIFY_CASE is one of these cases, or `all`, in this order:
+# UPF beside the base one. VERIFY_CASE is one of these cases, or `all`, in this order
+# and without throughput:
 #
 #   n3-address        #2742  The F-TEIDs carry the UPF's N3 address: that of the pod, and with
 #                            PFCP and GTP-U on two addresses the GTP-U one. With --gtpu-addr
@@ -32,6 +33,13 @@
 #                            packet, and the UE gets the one it waits for.
 #   idle-latency      #2766  One downlink packet a second: how long from the data network to the
 #                            gNB, and how much CPU time the UPF takes meanwhile.
+#   throughput        #2766  Packets of 64 bytes, up and down, of 1 UE and of 64: how many are
+#                            offered, forwarded, arrive and are lost where, for 10 s each. It
+#                            fails if none are forwarded or the counters do not add up, not
+#                            below a rate. limit=sender: the UPF kept up with all that was sent,
+#                            so the rate is not the UPF's. limit=path: lost before the UPF.
+#                            Only when it is named, not in `all`: it sends with up to 4 CPUs for
+#                            about a minute through a network that others use too.
 #   two-smfs          #2760  Two SMFs with a session each. B may not delete A's session. B goes
 #                            without a word: its association and session end, A's traffic loses
 #                            nothing. B comes back.
@@ -58,12 +66,13 @@ set -uo pipefail
 CASE="${VERIFY_CASE:-all}"
 CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ies zero-quota n4mb"
 CASES+=" report-refused dl-buffer ddn-lost idle-latency two-smfs report-burst path-failure restart"
+NAMED="throughput" # not in `all`
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
 say() { printf '[scenario] %s\n' "$*"; }
 die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
-[[ "${CASE}" == all || " ${CASES} " == *" ${CASE} "* ]] || die "no case '${CASE}': all ${CASES}"
+[[ "${CASE}" == all || " ${CASES} ${NAMED} " == *" ${CASE} "* ]] || die "no case '${CASE}': all ${CASES} ${NAMED}"
 WORKERS="${VERIFY_WORKERS:-}" CPU="${VERIFY_CPU:-1}"
 [[ -z "${WORKERS}" ]] || { [[ "${WORKERS}" =~ ^[1-9][0-9]?$ ]] && ((WORKERS <= 64)); } || die "VERIFY_WORKERS=${WORKERS} is not 1 to 64"
 [[ "${CPU}" =~ ^[1-9][0-9]?$ ]] || die "VERIFY_CPU=${CPU} is not a number of CPUs"
@@ -193,6 +202,31 @@ case_idle-latency() {
     && number "$(field upf_tun_dropped_packets_total "${told}")"
 }
 
+# adds_up: what `told` counts. A few packets more may come from the UPF's own kernel.
+adds_up() {
+  local k offered forwarded arrived
+  for k in offered forwarded arrived queue_full kernel dropped; do
+    number "$(field "${k}" "${told}")" || return 1
+  done
+  [[ "${told}" == "ping=yes senders="* ]] || return 1
+  offered="$(field offered "${told}")" forwarded="$(field forwarded "${told}")" arrived="$(field arrived "${told}")"
+  ((forwarded > 0 && arrived > 0 && arrived <= forwarded + 10)) \
+    && ((forwarded + $(field dropped "${told}") + $(field kernel "${told}") <= offered + 10)) \
+    && (($(field queue_full "${told}") <= $(field dropped "${told}")))
+}
+case_throughput() {
+  local dir ues all="" good=0
+  for dir in ul dl; do
+    for ues in 1 64; do
+      AS="throughput-${dir}-${ues}" peer throughput "dir=${dir}" "ues=${ues}"
+      all+="${all:+; }${dir} ${ues} UE: ${told}"
+      if adds_up; then good=$((good + 1)); fi
+    done
+  done
+  seen="${all}"
+  ((good == 4))
+}
+
 told_up() { grep -q '^up=[0-9a-f]* ping=' "${S}/two-smfs-a.txt"; }
 # The associations and sessions that A saw, one after the other.
 counts() { sed -nE 's/^associations=(.*) sessions=(.*)$/\1+\2/p' "${S}/two-smfs-a.txt" | xargs; }
@@ -271,8 +305,8 @@ workers="$(upf_log | sed -nE 's/.*Forwarding with ([0-9]+) worker.*/\1/p' | tail
 [[ -z "${WORKERS}" || "${workers}" == "${WORKERS}" ]] || die "the UPF has ${workers:-no} worker(s), not ${WORKERS}"
 : >"${S}/results.txt"
 failed="" restarted=0
+[[ "${CASE}" == all ]] || CASES="${CASE}"
 for c in ${CASES}; do
-  [[ "${CASE}" == all || "${CASE}" == "${c}" ]] || continue
   seen="" told=""
   if "case_${c}"; then v=PASS; else v=FAIL failed+=" ${c}"; fi
   printf '%s %s: %s\n' "${v}" "${c}" "${seen}" | tee -a "${S}/results.txt"

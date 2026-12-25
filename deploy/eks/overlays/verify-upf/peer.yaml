@@ -30,9 +30,10 @@ spec:
             requests:
               cpu: 10m
               memory: 32Mi
+            # For the senders of the case throughput: they must not be the limit.
             limits:
-              cpu: 200m
-              memory: 64Mi
+              cpu: "4"
+              memory: 256Mi
           volumeMounts:
             - name: script
               mountPath: /verify

@@ -591,6 +591,81 @@ sub case_idle_latency { # one downlink packet a second, from the data network to
     show(map { $_ => metric($_) } qw(upf_gtpu_socket_dropped_packets_total upf_tun_dropped_packets_total));
 }
 
+# How many packets of 64 bytes a second the UPF forwards: dir=ul or dl, ues=N, secs=10.
+# SENDERS processes send as fast as they can for SECS. -> how many packets they sent
+sub blast { my ($senders, $secs, $from, @packets) = @_; # [packet, address]
+    my @children;
+    for (1 .. $senders) {
+        pipe my $told, my $tell or stop("pipe: $!");
+        my $pid = fork // stop("fork: $!");
+        if (!$pid) {
+            my ($sent, $end) = (0, now + $secs);
+            while (now < $end) {
+                for (1 .. 1 + 64 / @packets) { for my $p (@packets) { $sent++ if defined send $from, $p->[0], 0, $p->[1] } }
+            }
+            syswrite $tell, $sent;
+            POSIX::_exit(0);
+        }
+        push @children, [$pid, $told];
+    }
+    # What arrives stays unread: it would cost the CPU time that the senders need.
+    delete local @socket{qw(n3 5000 5001)};
+    run($secs + 1);
+    my $sent = 0;
+    for (@children) { sysread $_->[1], my $n, 32; $sent += $n || 0; waitpid $_->[0], 0 }
+    return $sent;
+}
+# What the kernel dropped at the socket of a port, for nobody read it, or none (not Linux).
+sub unread { my ($port) = @_;
+    open my $f, '<', '/proc/net/udp' or return 'none';
+    my $hex = sprintf ':%04X', $port;
+    for (<$f>) { my @f = split; return $f[-1] if $f[1] =~ /$hex$/ }
+    return 'none';
+}
+sub case_throughput {
+    my ($ul, $ues, $secs) = (($arg{dir} // 'ul') eq 'ul', $arg{ues} // 1, $arg{secs} // 10);
+    associate();
+    my @s = map { session(ue => "10.45.0.$_", gnb_teid => 0x100 + $_) } 11 .. 10 + $ues;
+    my $ping = 'yes';
+    reach($_) eq 'yes' or $ping = 'no' for @s;
+    show(ping => $ping);
+    return if $ping eq 'no';
+    my $text = '.' x 36; # and 28 octets of headers
+    my ($from, $at, $port) = $ul ? ($socket{n3}, $socket{5000}, 5000) : ($socket{5000}, $socket{n3}, 2152);
+    my @packets = map { $ul ? [gpdu($_->{teid}, inner($_->{ue}, 5000, $text), $_->{qfi}), $n3_upf] : [$text, $nat{"$_->{ue} 5000"}] } @s;
+    my @counters = ($ul ? qw(upf_dataplane_ul_packets_total upf_gtpu_socket_dropped_packets_total)
+        : qw(upf_dataplane_dl_packets_total upf_tun_dropped_packets_total), 'upf_dataplane_dropped_packets_total');
+    my $measure = sub { my ($senders, $secs) = @_;
+        my @before = ((map { metric($_) } @counters), dropped('queue_full'), unread($port));
+        my $sent = blast($senders, $secs, $from, @packets);
+        my @after = ((map { metric($_) } @counters), dropped('queue_full'), unread($port));
+        my ($forwarded, $kernel, $dropped, $queue_full, $unread) = map { grown($before[$_], $after[$_]) } 0 .. 4;
+        # What is left in the socket is no more than its buffer holds.
+        my $left = 0;
+        while (1) {
+            vec(my $bits = '', fileno $at, 1) = 1;
+            last unless select($bits, undef, undef, 0) > 0;
+            my ($p, undef, $tos) = receive($at) or last;
+            if ($ul || unpack('xC', $p) == 255) { $left++ } else { on_n3($p, $tos) if length $p >= 8 }
+        }
+        my %r = (senders => $senders, offered => $sent, forwarded => $forwarded, arrived => $unread eq 'none' ? 'none' : $unread + $left,
+            queue_full => $queue_full, kernel => $kernel, dropped => $dropped);
+        return \%r if grep { $_ eq 'none' } $forwarded, $kernel, $dropped, $queue_full;
+        # Packets that neither the UPF nor its sockets have seen: lost on the way to it.
+        $r{elsewhere} = $sent - $forwarded - $dropped - $kernel;
+        $r{limit} = $queue_full + $kernel >= $sent / 100 ? 'upf' : $r{elsewhere} >= $sent / 100 ? 'path' : 'sender';
+        return \%r;
+    };
+    # No more senders than it takes: they may need the CPUs of the UPF.
+    my ($senders, $most) = (1, $arg{senders} // 4);
+    $senders *= 2 while $senders < $most && ($measure->($senders, $arg{probe} // 1)->{limit} // '') ne 'upf';
+    my $r = $measure->($senders, $secs);
+    # A burst that filled a buffer in the short time need not do so in the long one.
+    $r = $measure->($senders *= 2, $secs) while $senders < $most && ($r->{limit} // '') eq 'sender';
+    show(map({ $_ => $r->{$_} // 'none' } qw(senders offered forwarded arrived queue_full kernel dropped elsewhere limit)),
+        offered_pps => int $r->{offered} / $secs, pps => $r->{forwarded} eq 'none' ? 'none' : int $r->{forwarded} / $secs);
+}
+
 # SMF A: traffic for SECS, and what the UPF tells of its associations and sessions meanwhile.
 sub case_smf_a {
     associate();

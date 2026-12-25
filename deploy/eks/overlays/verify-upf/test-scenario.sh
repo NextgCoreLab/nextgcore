@@ -22,9 +22,9 @@ nok() { n=$((n + 1)); bad=$((bad + 1)); echo "not ok ${n} - $*"; }
 
 # --- 1. peer.pl ------------------------------------------------------------------------------
 cat >"${T}/upf.py" <<'PY'
-# PFCP and GTP-U as far as the cases `address` and `dscp` need them. A packet that is not as it
+# PFCP and GTP-U as far as the cases `address`, `dscp` and `throughput` need them. A packet that is not as it
 # must be ends the UPF, and peer.pl gets no answer.
-import select, socket, struct
+import http.server, select, socket, struct, threading
 
 def udp():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -46,8 +46,23 @@ def one(d, t):
 def ie(t, v):
     return struct.pack('!HH', t, len(v)) + v
 
+packets = {'ul': 0, 'dl': 0}
+
+class Metrics(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(('upf_dataplane_ul_packets_total %(ul)d\nupf_dataplane_dl_packets_total %(dl)d\n' % packets
+            + 'upf_dataplane_dropped_packets_total 0\nupf_gtpu_socket_dropped_packets_total 0\n'
+            + 'upf_tun_dropped_packets_total 0\n'
+            + 'upf_dataplane_dropped_packets_by_reason_total{reason="queue_full"} 0\n').encode())
+    def log_message(self, *a):
+        pass
+
 n4, n3 = udp(), udp()
-print(n4.getsockname()[1], n3.getsockname()[1], flush=True)
+metrics = http.server.HTTPServer(('127.0.0.1', 0), Metrics)
+threading.Thread(target=metrics.serve_forever, daemon=True).start()
+print(n4.getsockname()[1], n3.getsockname()[1], metrics.server_port, flush=True)
 ME = socket.inet_aton('127.0.0.1')
 fars, pdrs, nat, last = {}, {}, {}, 0
 
@@ -131,17 +146,19 @@ while True:
             pfcp(p, peer)
         elif s is n3:
             uplink(p)
+            packets['ul'] += 1
         else:
+            packets['dl'] += 1
             ue = next(k for k, v in nat.items() if v is s)[0]
             tunnel(pdrs[ue], b'\x45' + bytes(11) + ME + ue + bytes(8) + p)
 PY
-upf_run() { # CASE: peer.pl against the small UPF, its lines into $T/told
+upf_run() { # CASE [ARGUMENT...]: peer.pl against the small UPF, its lines into $T/told
   : >"${T}/ports"
   python3 "${T}/upf.py" >"${T}/ports" 2>"${T}/upf.err" &
-  local upf=$! pfcp gtpu
+  local upf=$! pfcp gtpu metrics
   for _ in $(seq 100); do [[ -s "${T}/ports" ]] && break; sleep 0.1; done
-  read -r pfcp gtpu <"${T}/ports"
-  perl "${here}/peer.pl" "$1" 127.0.0.1 "pfcp=${pfcp}" "gtpu=${gtpu}" >"${T}/told" 2>"${T}/told.err"
+  read -r pfcp gtpu metrics <"${T}/ports"
+  perl "${here}/peer.pl" "$1" 127.0.0.1 "pfcp=${pfcp}" "gtpu=${gtpu}" "metrics=${metrics}" "${@:2}" >"${T}/told" 2>"${T}/told.err"
   kill "${upf}" 2>/dev/null
   wait "${upf}" 2>/dev/null
 }
@@ -156,6 +173,20 @@ if [[ "$(uname -s)" == Linux ]]; then
 else
   upf_told dscp "ping=yes n3=none updated=none n6=none n9=none teids=101,101"
 fi
+# The small UPF counts no drops, so what it cannot follow is lost before it: limit=path, or sender.
+for dir in ul dl; do
+  upf_run throughput "dir=${dir}" ues=3 secs=1 probe=0.2
+  python3 - "${T}/told" "$(uname -s)" <<'PY' && [[ ! -s "${T}/told.err" ]] && ok "peer.pl throughput ${dir}: $(xargs <"${T}/told")" || { nok "peer.pl throughput ${dir}"; cat "${T}/told" "${T}/told.err" "${T}/upf.err"; }
+import sys
+r = dict(f.split('=') for f in open(sys.argv[1]).read().split())
+assert r['ping'] == 'yes' and r['limit'] in ('path', 'sender') and r['senders'] == '4'
+n = {k: int(r[k]) for k in ('offered', 'forwarded', 'elsewhere', 'offered_pps', 'pps')}
+assert 0 < n['forwarded'] <= n['offered'] and n['forwarded'] + n['elsewhere'] == n['offered']
+assert n['pps'] == n['forwarded'] and n['offered_pps'] == n['offered']
+# What nobody reads is counted all the same, on Linux.
+assert r['arrived'] == str(n['forwarded']) if sys.argv[2] == 'Linux' else r['arrived'] == 'none'
+PY
+done
 perl "${here}/peer.pl" nothing 127.0.0.1 >"${T}/told" 2>&1 && nok "an unknown case of peer.pl passed" \
   || { grep -qF 'no case nothing' "${T}/told" && ok "an unknown case of peer.pl" || nok "an unknown case of peer.pl"; }
 
@@ -209,6 +240,9 @@ case "$*" in
     tell idle-latency "ping=yes sent=100 got=100 median=0.33 max=0.65"
     tell idle-latency "upf_gtpu_socket_dropped_packets_total=0 upf_tun_dropped_packets_total=0"
     touch "${STUB}/latency" ;;
+  *"peer.pl throughput verify-upf dir="*)
+    tell "${*: -2:1}-${*: -1}" "ping=yes"
+    tell "${*: -2:1}-${*: -1}" "senders=2 offered=3000000 forwarded=1900000 arrived=1899990 queue_full=900000 kernel=199000 dropped=900001 elsewhere=999 limit=upf offered_pps=300000 pps=190000" ;;
   "exec deploy/verify-upf -c upf -- sh -c cat /proc/1/stat")
     ticks=60
     [[ ! -e "${STUB}/latency" ]] || ticks="$(tell cpu 95)"
@@ -251,18 +285,20 @@ CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ie
 CASES+=" report-refused dl-buffer ddn-lost idle-latency two-smfs report-burst path-failure restart"
 all="$(wc -w <<<"${CASES}" | xargs)"
 f=0
-fails() { # CASE FAULT: with FAULT, all cases but CASE pass
+fails() { # CASE FAULT: with FAULT, all cases but CASE pass. throughput is not in `all`
   f=$((f + 1))
-  local d="fault-${f}"
-  if run "${d}" all "$2"; then nok "$2: the run passed"; cat "${T}/${d}/log"; return; fi
-  if [[ "$(grep '^FAIL ' "${T}/${d}/log" | cut -d: -f1)" == "FAIL $1" && "$(grep -c '^PASS ' "${T}/${d}/log")" == $((all - 1)) ]]; then
+  local d="fault-${f}" what=all pass=$((all - 1))
+  [[ "$1" != throughput ]] || what=throughput pass=0
+  if run "${d}" "${what}" "$2"; then nok "$2: the run passed"; cat "${T}/${d}/log"; return; fi
+  if [[ "$(grep '^FAIL ' "${T}/${d}/log" | cut -d: -f1)" == "FAIL $1" && "$(grep -c '^PASS ' "${T}/${d}/log")" == "${pass}" ]]; then
     ok "$1 fails, and no other: $2"
   else nok "$1: $2"; cat "${T}/${d}/log"; fi
 }
 run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == "${all}" ]] && grep -qxF "[scenario] PASS: ${all} case(s), 1 worker(s), CPU limit 1" "${T}/good/log" \
   && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
 sed 's/^/# /' "${T}/good/log"
-for c in ${CASES}; do
+! grep -q throughput "${T}/good/log" && ok "all does not run throughput" || nok "all runs throughput"
+for c in ${CASES} throughput; do
   run "alone-${c}" "${c}" && [[ "$(grep '^PASS ' "${T}/alone-${c}/log" | cut -d: -f1)" == "PASS ${c}" ]] \
     && ok "${c} alone" || { nok "${c} alone"; cat "${T}/alone-${c}/log"; }
 done
@@ -317,6 +353,13 @@ idle-latency idle-latency|got=100|got=99
 idle-latency idle-latency|median=0.33|median=5.20
 idle-latency idle-latency|upf_tun_dropped_packets_total=0|upf_tun_dropped_packets_total=none
 idle-latency cpu|95|2000
+throughput dir=ul-ues=1|forwarded=1900000|forwarded=0
+throughput dir=ul-ues=64|arrived=1899990|arrived=0
+throughput dir=dl-ues=1|arrived=1899990|arrived=1900011
+throughput dir=dl-ues=64|kernel=199000|kernel=300000
+throughput dir=dl-ues=64|dropped=900001|dropped=800000
+throughput dir=ul-ues=1|kernel=199000|kernel=none
+throughput dir=ul-ues=1|ping=yes|error=the_UPF_does_not_answer_PFCP_message_5
 two-smfs smf-a|lost=0|lost=3
 two-smfs smf-a|associations=2 sessions=2|associations=1 sessions=1
 two-smfs smf-a|associations=1 sessions=1|associations=2 sessions=2
