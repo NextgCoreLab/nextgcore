@@ -458,6 +458,14 @@ pub(crate) fn run_timer_once() {
         Err(_) => return,
     };
     for sub in due {
+        // A consumer that is slower than its period misses one; what it gets is current.
+        if crate::event_queue::is_sending(&sub.subscription_id) {
+            log::debug!(
+                "PcEvent subscription {}: a period skipped",
+                sub.subscription_id
+            );
+            continue;
+        }
         let values = current_values(&sub);
         if !values.is_empty() {
             crate::event_queue::report(&sub, values);

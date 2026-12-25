@@ -2048,7 +2048,10 @@ impl PcfContext {
     /// The PERIODIC subscriptions whose period ended. The next one starts now.
     pub fn event_subs_periodic_due(&self) -> Vec<PcEventSubscription> {
         let now = now_secs();
-        let due = self.event_subs_where(|s| s.period.is_some_and(|p| s.period_start + p <= now));
+        let due = self.event_subs_where(|s| {
+            s.period
+                .is_some_and(|p| s.period_start.saturating_add(p) <= now)
+        });
         if !due.is_empty() {
             let mut list = write_through_poison(&self.event_sub_list);
             for sub in &due {

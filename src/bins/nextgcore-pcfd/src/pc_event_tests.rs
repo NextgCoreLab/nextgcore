@@ -505,3 +505,54 @@ fn an_af_notification_has_a_complete_uri_2872() {
     let session = sbi_path::pcf_resource_uri(&format!("{sessions}/a-1"));
     assert_eq!(session, format!("{root}{sessions}/a-1"));
 }
+
+/// #2866: a period of any length is taken, and one report at a time is under way for a
+/// consumer that does not answer, however many periods pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)]
+async fn periodic_reports_do_not_pile_up_2866() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rig = Rig::new().await;
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = format!("http://{}/events", silent.local_addr().unwrap());
+    session(B, 6, "pile-2866", json!({ "sst": 6 })).await;
+    let mut ids = Vec::new();
+    for (id, uri, period) in [
+        ("never", &rig.uri, u64::MAX),
+        ("answers", &rig.uri, 1),
+        ("silent", &dead, 1),
+    ] {
+        let more = json!({
+            "notifUri": uri,
+            "filterDnns": ["pile-2866"],
+            "eventsRepInfo": { "notifMethod": "PERIODIC", "repPeriod": period },
+        });
+        let (status, uri, body) = rig.subscribe(id, &["AC_TY_CH"], more).await;
+        assert_eq!(status, 201, "{body}");
+        ids.push(uri.rsplit('/').next().unwrap().to_string());
+    }
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        crate::npcf_eventexposure::run_timer_once();
+        assert!(!crate::event_queue::is_sending(&ids[0]));
+    }
+    assert_eq!(rig.heard("answers", 3).await.len(), 3);
+    assert_eq!(rig.heard("never", 0).await.len(), 0);
+    let sent = |id: &str| {
+        let context = pcf_self();
+        let context = context.read().unwrap();
+        context
+            .event_sub_find_by_subscription_id(id)
+            .unwrap()
+            .report_count
+    };
+    assert_eq!([sent(&ids[0]), sent(&ids[1]), sent(&ids[2])], [0, 3, 1]);
+    // The one report is taken by its task; nothing waits behind it.
+    assert_eq!(crate::event_queue::waiting(&ids[2]), 0);
+    for id in ids {
+        call("DELETE", &format!("{SUBSCRIPTIONS}/{id}"), Value::Null).await;
+    }
+    rig.server.stop().await.ok();
+}

@@ -56,6 +56,11 @@ pub fn report(sub: &PcEventSubscription, notifs: Vec<Value>) -> bool {
     true
 }
 
+/// Whether a report for the subscription is still being sent or waits.
+pub fn is_sending(subscription_id: &str) -> bool {
+    queues().contains_key(subscription_id)
+}
+
 /// Drop what waits for a subscription that its consumer deleted.
 pub fn forget(subscription_id: &str) {
     if let Some(queue) = queues().get_mut(subscription_id) {
