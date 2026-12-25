@@ -184,21 +184,20 @@ async fn the_first_of_the_lookup_follows_priority_and_capacity() {
     assert_eq!(count["big"] + count["small"], 2_000);
     assert_eq!(firsts(Among::Fixed).await["big"], 2_000);
 
-    // Failed ones are passed over, the last one left is still given.
-    let first = || async {
+    // Failed ones are passed over, the last one left is still given. The two lookups draw
+    // separately, so they agree only when one producer is left.
+    let both_firsts = || async {
         let by_type = context.find_nf_instances_by_type(NfType::Smf).await;
         let by_service = context.find_nf_instances_by_service(SERVICE).await;
-        assert_eq!(by_type[0].id, by_service[0].id);
-        by_type[0].id.clone()
+        [by_type[0].id.clone(), by_service[0].id.clone()]
     };
     context.note_endpoint_failure("127.0.0.1", 7001, true);
-    assert_eq!(first().await, "small");
+    assert_eq!(both_firsts().await, ["small", "small"]);
     context.note_endpoint_failure("127.0.0.1", 7002, true);
-    assert_eq!(first().await, "standby");
+    assert_eq!(both_firsts().await, ["standby", "standby"]);
     context.note_endpoint_failure("127.0.0.1", 7003, true);
-    assert_ne!(
-        first().await,
-        "standby",
+    assert!(
+        !both_firsts().await.contains(&"standby".to_string()),
         "all failed: priority counts again"
     );
 }
