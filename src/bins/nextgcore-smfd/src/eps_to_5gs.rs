@@ -232,8 +232,8 @@ async fn pfcp_create_n3_uplink(
             pdr_id: N3_UL_PDR_ID,
             // #2314: the default flow's match-all, as PDR 1 is.
             precedence: crate::n4_build::MATCH_ALL_PDR_PRECEDENCE,
-            source_interface: 0,           // Access
-            f_teid: Some((0, None, None)), // CHOOSE: the UPF allocates
+            source_interface: 0, // Access
+            f_teid: Some(crate::n4_build::CHOOSE_F_TEID),
             ue_ip_address: Some((Some(ue_ip), None, true)),
             outer_header_removal: Some(0), // GTP-U/UDP/IPv4
             far_id: Some(1),
@@ -556,8 +556,8 @@ async fn pfcp_create_indirect_forwarding(
             .map(|&ebi| PdrParams {
                 pdr_id: u16::from(FORWARDING_RULE_BASE + ebi),
                 precedence: FORWARDING_PRECEDENCE,
-                source_interface: 0,           // Access: from the source SGW
-                f_teid: Some((0, None, None)), // CHOOSE
+                source_interface: 0, // Access: from the source SGW
+                f_teid: Some(crate::n4_build::CHOOSE_F_TEID),
                 outer_header_removal: Some(0),
                 far_id: Some(FORWARDING_FAR_ID),
                 qer_id: Some(u32::from(FORWARDING_RULE_BASE + ebi)),

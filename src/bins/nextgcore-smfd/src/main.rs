@@ -3752,8 +3752,8 @@ async fn pfcp_session_establish_with(
         pdr_id: 1,
         // #2314: behind every PCC rule's PDR.
         precedence: n4_build::MATCH_ALL_PDR_PRECEDENCE,
-        source_interface: 0,                            // Access
-        f_teid: Some((0, None, None)),                  // teid=0: UPF allocates
+        source_interface: 0, // Access
+        f_teid: Some(n4_build::CHOOSE_F_TEID),
         ue_ip_address: Some((Some(ue_ip), None, true)), // source
         outer_header_removal: Some(0),                  // GTP-U/UDP/IPv4
         far_id: Some(1),
@@ -7358,6 +7358,7 @@ fn mark_up_cnx_state(sm_context_ref: &str, state: context::UpCnxState) {
     if let Ok(ctx) = smf_self().read() {
         ctx.sess_modify_by_sm_context_ref(sm_context_ref, |sess| {
             sess.up_cnx_state = state;
+            sess.up_cnx_restored = false;
         });
         if let Ok(mut bindings) = ctx.policy_bindings.write() {
             if let Some(b) = bindings.get_mut(sm_context_ref) {
@@ -8546,7 +8547,7 @@ async fn recover_upf_ul_endpoint(sm_context_ref: &str) -> Option<(u32, [u8; 4])>
         // #2314: as at establishment.
         precedence: n4_build::MATCH_ALL_PDR_PRECEDENCE,
         source_interface: 0,
-        f_teid: Some((0, None, None)),
+        f_teid: Some(n4_build::CHOOSE_F_TEID),
         ue_ip_address: Some((Some(binding.ue_ip), None, true)),
         outer_header_removal: Some(0),
         far_id: Some(1),
@@ -9767,10 +9768,9 @@ fn drop_release_n2_from_t3592(sm_context_ref: &str) -> bool {
 /// of a PDU Session Release (TS 23.502 §4.3.4.2 steps 3a/3b, `23502-k20.txt:14016-
 /// 14020`): N2 SM Resource Release request only for an activated one (#1563).
 /// ACTIVATING counts as active: the NG-RAN may already hold the resources the
-/// activation set up. A context with no session record (one restored after a
-/// restart, whose UP state is not persisted) also counts as active: the SMF cannot
-/// tell the UP connection is down, and a release missing its N2 would leave the
-/// NG-RAN's resources allocated.
+/// activation set up. A context whose state is from the state file, or that has no
+/// session record, also counts as active: the state can be behind, and a release
+/// missing its N2 would leave the NG-RAN's resources allocated.
 fn up_connection_active(sm_context_ref: &str) -> bool {
     // #1631: ACTIVATING by a paging the UE has not answered set nothing up at the
     // NG-RAN.
@@ -9781,7 +9781,9 @@ fn up_connection_active(sm_context_ref: &str) -> bool {
         .read()
         .ok()
         .and_then(|ctx| ctx.sess_find_by_sm_context_ref(sm_context_ref))
-        .is_none_or(|sess| sess.up_cnx_state != context::UpCnxState::Deactivated)
+        .is_none_or(|sess| {
+            sess.up_cnx_restored || sess.up_cnx_state != context::UpCnxState::Deactivated
+        })
 }
 
 /// PTI values (TS 24.007 §11.2.3.1a, TS 24.501 §9.6): 0 is "no procedure
@@ -11558,12 +11560,22 @@ async fn trigger_network_initiated_service_request(seid: u64, qfi: Option<u8>) {
                 .as_ref()
                 .and_then(|b| b.sm_context_status_uri.clone())
                 .or_else(|| sess.sm_context_status_uri.clone());
+            // #3261: a restored state can be behind the UPF, which reports only when it
+            // buffers.
+            if sess.up_cnx_restored {
+                ctx.sess_modify(sess.id, |s| {
+                    if s.up_cnx_restored {
+                        s.up_cnx_state = context::UpCnxState::Deactivated;
+                        s.up_cnx_restored = false;
+                    }
+                });
+            }
             Some((
                 reference,
                 supi,
                 sess.psi,
                 amf_uri,
-                sess.up_cnx_state == context::UpCnxState::Deactivated,
+                sess.up_cnx_restored || sess.up_cnx_state == context::UpCnxState::Deactivated,
             ))
         })
     }) else {
@@ -13627,12 +13639,16 @@ async fn handle_sm_context_retrieve(sm_context_ref: &str) -> SbiResponse {
 
     let ctx = smf_self();
     if let Ok(context) = ctx.read() {
-        if let Some(sess) = context.sess_find_by_sm_context_ref(sm_context_ref) {
+        if let Some(mut sess) = context.sess_find_by_sm_context_ref(sm_context_ref) {
             // #117: the EBI the AMF assigned this session, when interworking is on.
             // Read from the policy binding, which is where the create path recorded
             // it; `None` reproduces #78's output exactly.
             let eps_bearer_id = context.policy_bindings.read().ok().and_then(|b| {
                 let binding = b.get(sm_context_ref)?;
+                // #3261: the 5QI in force; the record of a session made in 5GS has none.
+                if binding.five_qi != 0 {
+                    sess.session_qos.index = binding.five_qi;
+                }
                 // #2666: it stays in 5GS.
                 if up_security::integrity_required(binding.up_security) {
                     return None;
@@ -15603,6 +15619,7 @@ mod tests {
     mod event_targets;
     mod limits;
     mod pcc_rules;
+    mod restored;
     mod session_modification;
     mod session_release;
     mod subscription;
@@ -31747,6 +31764,7 @@ mod tests {
                         supi: "imsi-001010000000124".to_string(),
                         psi: 8,
                         dnn: "internet".to_string(),
+                        five_qi: 9,
                         mapped_eps_bearer_id: Some(6),
                         ..context::PolicyBinding::snapshot_default()
                     },
@@ -35716,20 +35734,8 @@ mod tests {
         }
         let _ = std::fs::remove_file(&path);
         let cleanup = || {
-            if let Ok(ctx) = smf_self().read() {
-                ctx.pfcp_sessions.write().unwrap().remove(REF);
-                ctx.policy_bindings.write().unwrap().remove(REF);
-                ctx.upf_ul_endpoints.write().unwrap().remove(REF);
-            }
+            take_sm_context(REF);
         };
-        assert!(
-            smf_self()
-                .read()
-                .unwrap()
-                .sess_find_by_sm_context_ref(REF)
-                .is_none_or(|s| s.sm_context_ref.as_deref() != Some(REF)),
-            "no in-memory session: only what the snapshot holds"
-        );
 
         // The UE's Service Request: the user plane is activated on the restored F-TEID.
         let activate = SbiRequest::post(format!("/nsmf-pdusession/v1/sm-contexts/{REF}/modify"))
@@ -35747,7 +35753,8 @@ mod tests {
             .map(|p| p.data.to_vec());
         let activated = (resp.status, n2.clone());
 
-        // Downlink data for the idle UE: paged.
+        // The UE is idle again. Downlink data for it: paged.
+        mark_up_cnx_state(REF, context::UpCnxState::Deactivated);
         let upf = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let smf_sock =
             std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -35876,7 +35883,8 @@ mod tests {
         let again = handle_sm_context_update(REF, &activate()).await;
         let mods_after = upf.modification_bodies().len();
 
-        // Downlink data for the idle UE: paged, from the UPF serving it.
+        // The UE is idle again. Downlink data for it: paged, from the UPF serving it.
+        mark_up_cnx_state(REF, context::UpCnxState::Deactivated);
         let smf_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         handle_pfcp_session_report(
             &smf_sock,
@@ -35888,7 +35896,10 @@ mod tests {
         amf.stop().await.expect("stop");
 
         let pdr_1 = [0x00, 0x38, 0x00, 0x02, 0x00, 0x01];
-        assert_eq!(mods.len(), 2, "remove, then create: {mods:02x?}");
+        // The file has no peers, so the user plane counts as active, and its old tunnel
+        // is removed (#1629): the FAR buffers (BUFF, NOCP).
+        assert_eq!(mods.len(), 3, "remove, create, buffer: {mods:02x?}");
+        assert!(mods[2].ends_with(&[0x00, 0x2c, 0x00, 0x02, 0x0c, 0x00]));
         assert!(
             mods[0].windows(4).any(|w| w == [0x00, 0x0f, 0x00, 0x06])
                 && mods[0].windows(6).any(|w| w == pdr_1),
@@ -35909,7 +35920,7 @@ mod tests {
             "the transfer names the UPF's new F-TEID {teid:#x}"
         );
         assert_eq!(again.status, 200);
-        assert_eq!(mods_after, 2, "a known endpoint is not recovered again");
+        assert_eq!(mods_after, 3, "a known endpoint is not recovered again");
         assert_eq!(paged, 1, "and the idle UE is paged for downlink data");
     }
 
@@ -36028,6 +36039,7 @@ mod tests {
         let mods = upf.modification_bodies();
         let recovered = lookup_upf_ul_endpoint(REF);
         let paged = pages.load(std::sync::atomic::Ordering::SeqCst);
+        let state = up_cnx_state_of(REF);
         amf.stop().await.expect("stop");
         assert_recovery_mods(&mods);
         assert_eq!(mods.len(), 2);
@@ -36036,6 +36048,11 @@ mod tests {
             "recorded: {recovered:?}"
         );
         assert_eq!(paged, 1, "paged");
+        assert_eq!(
+            state,
+            Some(context::UpCnxState::Activating),
+            "taken as idle"
+        );
     }
 
     /// #2395: the recovered PDR 1 names QER 1, the Session-AMBR QER every establishment

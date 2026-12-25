@@ -432,7 +432,7 @@ The example file follows an Open5GS-style layout, but the typed deserializer rea
 
 `global.max.ue` is the number of UEs that can have a session at the same time: 1024 when it is not set or 0. The SMF holds four times as many sessions and eight times as many bearers. A UE no longer counts when its last session has ended.
 
-At a limit a new session is refused with `500 INSUFFICIENT_RESOURCES` and 5GSM cause #26. The SMF logs an error that names `global.max.ue`, and `smf_limit_refusals_total{limit="ue"|"session"}` counts it. Sessions restored from the state file do not count.
+At a limit a new session is refused with `500 INSUFFICIENT_RESOURCES` and 5GSM cause #26. The SMF logs an error that names `global.max.ue`, and `smf_limit_refusals_total{limit="ue"|"session"}` counts it. Sessions restored from the state file count too, but are always kept.
 
 ## Subscribed default DNN (#204)
 

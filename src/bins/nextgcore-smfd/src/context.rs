@@ -1282,6 +1282,9 @@ pub struct SmfSess {
     pub data_change_subscription: DataChangeSubscription,
     /// UP Connection State
     pub up_cnx_state: UpCnxState,
+    /// `up_cnx_state` is from a snapshot, which can be a second behind the UPF, and
+    /// nothing has set it since.
+    pub up_cnx_restored: bool,
     /// Serving PLMN ID
     pub serving_plmn_id: PlmnId,
     /// Home PLMN ID
@@ -1424,6 +1427,7 @@ impl SmfSess {
             policy_association: PolicyAssociation::default(),
             data_change_subscription: DataChangeSubscription::default(),
             up_cnx_state: UpCnxState::default(),
+            up_cnx_restored: false,
             serving_plmn_id: PlmnId::default(),
             home_plmn_id: PlmnId::default(),
             e_tai: EpsTai::default(),
@@ -1482,6 +1486,27 @@ impl SmfSess {
     /// Check if this is a home-routed roaming session in H-SMF
     pub fn is_home_routed_roaming_in_hsmf(&self) -> bool {
         self.vsmf_pdu_session_uri.is_some()
+    }
+
+    /// Take over what the policy binding says about the session.
+    fn describe(&mut self, b: &PolicyBinding) {
+        self.session_name = Some(b.dnn.clone());
+        self.full_dnn = Some(b.dnn.clone());
+        self.pti = b.pti;
+        self.ue_session_type = b.pdu_session_type;
+        self.ue_ssc_mode = b.ssc_mode;
+        self.s_nssai = SNssai {
+            sst: b.sst,
+            sd: b
+                .sd
+                .as_deref()
+                .and_then(|s| u32::from_str_radix(s, 16).ok()),
+        };
+        self.sm_context_status_uri = b.sm_context_status_uri.clone();
+        self.session_ambr = SessionAmbr {
+            uplink: b.ambr_ul_bps,
+            downlink: b.ambr_dl_bps,
+        };
     }
 
     /// Set IPv4 address
@@ -2993,10 +3018,11 @@ impl SmfContext {
 
         // #994: absent before it existed; then nothing is known about the restored
         // sessions' GTP-U peers until their next modification, as before.
-        let far_peers: HashMap<String, std::collections::BTreeMap<u32, FarPeer>> = doc
+        let far_peers: Option<HashMap<String, std::collections::BTreeMap<u32, FarPeer>>> = doc
             .get("farPeers")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        self.restore_sessions(&policy_bindings, far_peers.as_ref());
+        let far_peers = far_peers.unwrap_or_default();
         let far_peers: Vec<(u64, std::collections::BTreeMap<u32, FarPeer>)> = far_peers
             .into_iter()
             .filter(|(r, _)| pfcp_sessions.contains_key(r))
@@ -3759,13 +3785,82 @@ impl SmfContext {
 
     /// A session's record with identifiers of its own.
     fn new_session(&self, s5c_teid_hash: &HashMap<u32, u64>, ue_id: u64) -> SmfSess {
-        let id = self.next_sess_id.fetch_add(1, Ordering::SeqCst) as u64;
         let index = self.sess_index.fetch_add(1, Ordering::SeqCst) as u32;
+        self.session_with_index(s5c_teid_hash, ue_id, index)
+    }
+
+    fn session_with_index(
+        &self,
+        s5c_teid_hash: &HashMap<u32, u64>,
+        ue_id: u64,
+        index: u32,
+    ) -> SmfSess {
+        let id = self.next_sess_id.fetch_add(1, Ordering::SeqCst) as u64;
         let mut sess = SmfSess::new(id, index, ue_id);
         sess.smf_n4_seid = self.next_n4_seid_with_teid(s5c_teid_hash);
         sess.smf_n4_teid = sess.smf_n4_seid as u32;
         sess.charging.id = index;
         sess
+    }
+
+    /// The UE and session records of the bindings a snapshot had (#3261), which are not
+    /// in it themselves. They count for the limits, and are kept above them.
+    ///
+    /// The user plane is taken as active when the UPF forwards to a GTP-U peer, or when
+    /// the snapshot is from before it had the peers (`far_peers` is `None`).
+    fn restore_sessions(
+        &self,
+        bindings: &HashMap<String, PolicyBinding>,
+        far_peers: Option<&HashMap<String, std::collections::BTreeMap<u32, FarPeer>>>,
+    ) {
+        let (
+            Ok(mut sess_list),
+            Ok(mut smf_n4_seid_hash),
+            Ok(mut s5c_teid_hash),
+            Ok(mut ipv4_hash),
+            Ok(mut smf_ue_list),
+            Ok(mut supi_hash),
+        ) = (
+            self.sess_list.write(),
+            self.smf_n4_seid_hash.write(),
+            self.s5c_teid_hash.write(),
+            self.ipv4_hash.write(),
+            self.smf_ue_list.write(),
+            self.supi_hash.write(),
+        )
+        else {
+            return;
+        };
+        for (reference, b) in bindings {
+            let Some(index) = sm_context_ref_index(reference) else {
+                continue;
+            };
+            let ue_id = self.supi_ue_id(&mut smf_ue_list, &mut supi_hash, &b.supi);
+            let mut sess = self.session_with_index(&s5c_teid_hash, ue_id, index);
+            sess.psi = b.psi;
+            sess.sm_context_ref = Some(reference.clone());
+            sess.describe(b);
+            sess.establishment_accept_sent = true;
+            let forwards = far_peers.is_none_or(|m| {
+                m.get(reference)
+                    .is_some_and(|fars| fars.values().any(|p| p.forwarding))
+            });
+            if forwards {
+                sess.up_cnx_state = UpCnxState::Activated;
+            }
+            sess.up_cnx_restored = true;
+            if b.ue_ip != [0; 4] {
+                let ip = Ipv4Addr::from(b.ue_ip);
+                sess.set_ipv4_addr(ip);
+                ipv4_hash.insert(u32::from(ip), sess.id);
+            }
+            smf_n4_seid_hash.insert(sess.smf_n4_seid, sess.id);
+            s5c_teid_hash.insert(sess.smf_n4_teid, sess.id);
+            if let Some(ue) = smf_ue_list.get_mut(&ue_id) {
+                ue.sess_ids.push(sess.id);
+            }
+            sess_list.insert(sess.id, sess);
+        }
     }
 
     /// Add a session to the UE `smf_ue_id`. Tests only, see [`Self::sm_context_add`].
@@ -4023,7 +4118,9 @@ impl SmfContext {
             sess.ipv6_prefix,
             sess.paging_n1n2message_location.clone(),
         );
+        let state = sess.up_cnx_state;
         let r = f(sess);
+        sess.up_cnx_restored &= sess.up_cnx_state == state;
         // The id is the key: `f` cannot move the session to another one.
         sess.id = id;
         if ipv4 != sess.ipv4_addr {
@@ -5817,6 +5914,78 @@ mod tests {
         assert_eq!(ctx.sess_count(), 0);
         assert!(ctx.smf_ue_list.read().unwrap().is_empty());
         assert!(ctx.supi_hash.read().unwrap().is_empty());
+    }
+
+    /// #3261: a restored session has its UE and session records again, whatever the
+    /// limits, and its user plane state is what the UPF was last told.
+    #[test]
+    fn a_restored_session_has_its_records_3261() {
+        let path = temp_state_path("records-3261");
+        let bound = |supi, psi, ip| binding(supi, psi, ip, crate::gsm_sm::GsmState::Initial);
+        let peer = |forwarding| serde_json::json!({ "2": { "ip": "10.0.0.7", "access": true, "forwarding": forwarding } });
+        let mut slice = bound("imsi-001010000032611", 6, [10, 45, 0, 8]);
+        (slice.sst, slice.sd) = (2, Some("0000a1".to_string()));
+        let mut doc = serde_json::json!({
+            "version": SmfContext::SNAPSHOT_VERSION,
+            "pfcpSessions": { "7-aa": 0x17u64, "8-bb": 0x18u64, "9-cc": 0x19u64 },
+            "policyBindings": {
+                "7-aa": bound("imsi-001010000032611", 5, [10, 45, 0, 7]),
+                "8-bb": slice,
+                "9-cc": bound("imsi-001010000032612", 5, [10, 45, 0, 9]),
+            },
+            "ipv4Allocations": ["10.45.0.7", "10.45.0.8", "10.45.0.9"],
+            "farPeers": { "7-aa": peer(true), "8-bb": peer(false) },
+        });
+        let restore = |doc: &serde_json::Value| {
+            std::fs::write(&path, serde_json::to_string(doc).unwrap()).unwrap();
+            let mut ctx = SmfContext::new();
+            ctx.init(1, 1, 1);
+            ctx.set_state_file(path.clone()).unwrap();
+            ctx
+        };
+        let ctx = restore(&doc);
+        let sess = |r: &str| ctx.sess_find_by_sm_context_ref(r).expect(r);
+        let states = ["7-aa", "8-bb", "9-cc"].map(|r| sess(r).up_cnx_state);
+        let (up, down) = (UpCnxState::Activated, UpCnxState::Deactivated);
+        assert_eq!(states, [up, down, down]);
+
+        let s = sess("8-bb");
+        assert_eq!(s.session_name.as_deref(), Some("internet"));
+        assert_eq!((s.s_nssai.sst, s.s_nssai.sd), (2, Some(0xa1)));
+        assert_eq!(
+            (s.psi, s.pti, s.ue_session_type, s.ue_ssc_mode),
+            (6, 3, 1, 1)
+        );
+        assert_eq!(s.ipv4_addr, Some(Ipv4Addr::new(10, 45, 0, 8)));
+        assert_eq!(s.session_ambr.downlink, 200_000_000);
+        assert_eq!(
+            s.sm_context_status_uri.as_deref(),
+            Some("http://amf/status")
+        );
+        assert_eq!(s.smf_ue_id, sess("7-aa").smf_ue_id, "one UE for both");
+        let by_ip = ctx.sess_find_by_ipv4(Ipv4Addr::new(10, 45, 0, 8));
+        assert_eq!(by_ip.map(|s| s.id), Some(s.id));
+
+        // They count, and their places and addresses become free.
+        assert_eq!(ctx.sess_count(), 3);
+        assert!(ctx.sm_context_add("imsi-001010000032613", 5).is_none());
+        let ue = s.smf_ue_id;
+        ctx.sess_remove(sess("7-aa").id);
+        assert!(ctx.ue_find_by_id(ue).is_some(), "it has a session left");
+        ctx.sess_remove(s.id);
+        assert!(ctx.ue_find_by_id(ue).is_none());
+        ctx.sess_remove(sess("9-cc").id);
+        assert!(ctx.smf_ue_list.read().unwrap().is_empty());
+        assert!(ctx.ipv4_pool.reserve(Ipv4Addr::new(10, 45, 0, 8)));
+        let new = ctx.sm_context_add("imsi-001010000032613", 5).expect("free");
+        assert!(new.index > 9, "not a restored reference");
+
+        // A file from before it had the peers does not say who is idle.
+        doc.as_object_mut().unwrap().remove("farPeers");
+        let old = restore(&doc);
+        let _ = std::fs::remove_file(&path);
+        let s = old.sess_find_by_sm_context_ref("9-cc").expect("restored");
+        assert_eq!((s.up_cnx_state, s.up_cnx_restored), (up, true));
     }
 
     /// #718 review n3: EPC sessions are not in the snapshot, so after a crash with

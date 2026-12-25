@@ -1659,9 +1659,6 @@ impl UpFunctionFeatures {
     /// wire format older CP functions were tested against (#1386).
     pub const EXTENDED_LEN: usize = 10;
 
-    /// Minimum feature octets accepted from a peer (octets 5-10, Rel-16)
-    pub const MIN_LEN: usize = 6;
-
     /// Number of value octets [`Self::encode`] emits: [`Self::ENCODED_LEN`]
     /// unless an octet-13/14 bit is set, then [`Self::EXTENDED_LEN`].
     pub fn encoded_len(&self) -> usize {
@@ -1748,24 +1745,12 @@ impl UpFunctionFeatures {
 
     /// Decode from bytes
     ///
-    /// Strict on length: at least the 6 octets of the Rel-16 bitmask are
-    /// required; legacy 2/4-octet encodings are rejected. The additional
-    /// octets 11-14 are parsed when present; any octet beyond (up to octet 16
-    /// in Rel-20, or later ones a newer peer sends) is left unread, and spare
-    /// or unmodelled bits are ignored, as §8.2.25 requires of the receiver.
+    /// Any length is accepted: the IE is extendable (TS 29.244 Table 8.1.2-1), so
+    /// a peer of an earlier release sends fewer octets. A feature whose octet is
+    /// not there is not supported. Any octet beyond 14 (up to octet 16 in Rel-20,
+    /// or later ones a newer peer sends) is left unread, and spare or unmodelled
+    /// bits are ignored, as §8.2.25 requires of the receiver.
     pub fn decode(buf: &mut Bytes) -> PfcpResult<Self> {
-        if buf.remaining() < Self::MIN_LEN {
-            return Err(PfcpError::BufferTooShort {
-                needed: Self::MIN_LEN,
-                available: buf.remaining(),
-            });
-        }
-        let b0 = buf.get_u8();
-        let b1 = buf.get_u8();
-        let b2 = buf.get_u8();
-        let b3 = buf.get_u8();
-        let b4 = buf.get_u8();
-        let b5 = buf.get_u8();
         let mut next = || {
             if buf.remaining() >= 1 {
                 buf.get_u8()
@@ -1773,7 +1758,7 @@ impl UpFunctionFeatures {
                 0
             }
         };
-        let b6 = next();
+        let [b0, b1, b2, b3, b4, b5, b6] = std::array::from_fn(|_| next());
         let _b7 = next(); // octet 12: no modelled bit
         let b8 = next();
         let b9 = next();
@@ -5018,11 +5003,18 @@ mod tests {
         );
     }
 
+    /// #3260: the octets that are there count; the others are features not supported.
     #[test]
-    fn test_strict_peer_rejects_four_byte_up_function_features() {
-        // The legacy truncated 4-octet encoding must be rejected
-        let mut bytes = Bytes::from_static(&[0x22, 0x01, 0x10, 0x00]);
-        assert!(UpFunctionFeatures::decode(&mut bytes).is_err());
+    fn up_function_features_of_an_earlier_release_are_accepted() {
+        let all = [0x10, 0x01, 0x10, 0x01, 0x02, 0x00];
+        for len in 0..=all.len() {
+            let f = UpFunctionFeatures::decode(&mut Bytes::copy_from_slice(&all[..len])).unwrap();
+            assert_eq!(
+                (f.ftup, f.empu, f.mnop, f.mpas, f.qfqm),
+                (len > 0, len > 1, len > 2, len > 3, len > 4),
+                "{len} octets"
+            );
+        }
     }
 
     #[test]
