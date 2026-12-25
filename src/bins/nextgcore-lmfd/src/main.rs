@@ -25,7 +25,7 @@ use std::time::Duration;
 // CellMeasurement.  Exposes the two inbound binary-report route helpers used
 // by `handle_nrppa_binary_report` and `handle_lpp_binary_report` below.
 mod amf_unsubscribe; // #2085: the reconciler for failed AMF unsubscribes
-mod broadcast_exposure; // #104: Nlmf_Broadcast + Nlmf_DataExposure
+mod broadcast; // #104: Nlmf_Broadcast
 mod codec_glue;
 mod context;
 mod dl_prs_assistance; // #911: NR DL-PRS assistance data for Multi-RTT and DL-TDOA
@@ -620,7 +620,8 @@ async fn lmf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
         // a served resource: a PERIODIC deferred LDR (registered via
         // determine-location) drives [`run_periodic_ldr`], which POSTs
         // `EventNotifyDataExt` to the request's `hgmlcCallBackURI` each interval
-        // (A8). UPNotify (§6.1.5.2) remains deferred (needs the LCS-UP data path).
+        // (A8). There is no LCS-UP connection to a UE (#3094), so configure-up and
+        // up-subscriptions are refused and UPNotify (§6.1.5.2) has nothing to tell.
         ["nlmf-loc", "v1", "cancel-location"] => match method {
             "POST" => handle_cancel_location(&request).await,
             _ => send_method_not_allowed(method, "cancel-location"),
@@ -634,16 +635,15 @@ async fn lmf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
             _ => send_method_not_allowed(method, "measure-location"),
         },
         ["nlmf-loc", "v1", "configure-up"] => match method {
-            "POST" => handle_configure_up(&request).await,
+            "POST" => not_served("Configuring an LCS-UP connection", None),
             _ => send_method_not_allowed(method, "configure-up"),
         },
         ["nlmf-loc", "v1", "up-subscriptions"] => match method {
-            "POST" => handle_up_subscribe(&request).await,
+            "POST" => not_served(
+                "Reporting the status of an LCS-UP connection",
+                Some(nlmf::cause::UNSUPPORTED_EVENT_TYPE),
+            ),
             _ => send_method_not_allowed(method, "up-subscriptions"),
-        },
-        ["nlmf-loc", "v1", "up-subscriptions", subscription_id] => match method {
-            "DELETE" => handle_up_unsubscribe(subscription_id, &request).await,
-            _ => send_method_not_allowed(method, "up-subscriptions/{subscriptionId}"),
         },
         // A4: Namf_Communication notify callbacks (TS 29.518 §5.2.2.3.5
         // N1MessageNotify / §5.2.2.3.6 N2InfoNotify, §5.2.2.4.4 NonUeN2InfoNotify). These are consumer-chosen
@@ -685,26 +685,27 @@ async fn lmf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
             "POST" => handle_cipher_key_data(&request).await,
             _ => send_method_not_allowed(method, "cipher-key-data"),
         },
-        // ---- #104: Nlmf_DataExposure (TS 29.572 §5.4) -----------------------
+        // #3095: Nlmf_DataExposure (TS 29.572 §5.4) is not offered. Each sample it
+        // reports has a ground truth, and this LMF knows the true place of no UE.
         ["nlmf-dataexposure", "v1", "subscriptions"] => match method {
-            "POST" => handle_exposure_subscribe(&request).await,
+            "POST" => not_served("Exposing data for AI/ML positioning", None),
             _ => send_method_not_allowed(method, "subscriptions"),
-        },
-        ["nlmf-dataexposure", "v1", "subscriptions", subscription_id] => match method {
-            "PATCH" => handle_exposure_modify(subscription_id, &request).await,
-            "DELETE" => handle_exposure_unsubscribe(subscription_id, &request).await,
-            _ => send_method_not_allowed(method, "subscriptions/{subscriptionId}"),
         },
         _ => send_not_found(&format!("Resource not found: {path}"), None),
     }
 }
 
 // ---------------------------------------------------------------------------
-// #104: Nlmf_Broadcast + Nlmf_DataExposure handlers
+// #104: Nlmf_Broadcast handler
 // ---------------------------------------------------------------------------
 
-/// Resource collection path for LMF data-exposure subscriptions.
-const EXPOSURE_SUBSCRIPTIONS_PATH: &str = "/nlmf-dataexposure/v1/subscriptions";
+/// The answer to an operation this LMF does not have (#3094, #3095): 501, so that the
+/// consumer stays with the control plane or chooses another source. Nothing is stored.
+fn not_served(what: &str, cause: Option<&str>) -> SbiResponse {
+    let detail = format!("{what} is not supported by this LMF");
+    log::warn!("{detail}: refused");
+    nextgcore_sbi::server::send_error(501, "Not Implemented", &detail, cause)
+}
 
 /// `POST /nlmf-broadcast/v1/cipher-key-data` — `CipheringKeyData`
 /// (TS 29.572 §5.3), #104.
@@ -727,7 +728,7 @@ async fn handle_cipher_key_data(request: &SbiRequest) -> SbiResponse {
             "Missing CipherRequestData body",
         );
     };
-    let data: broadcast_exposure::CipherRequestData = match serde_json::from_str(body) {
+    let data: broadcast::CipherRequestData = match serde_json::from_str(body) {
         Ok(d) => d,
         Err(e) => {
             return problem(
@@ -751,8 +752,8 @@ async fn handle_cipher_key_data(request: &SbiRequest) -> SbiResponse {
         "Nlmf_Broadcast CipheringKeyData request from {}: no ciphering key data held",
         data.amf_call_back_uri
     );
-    let response = broadcast_exposure::CipherResponseData {
-        data_availability: broadcast_exposure::data_availability::NOT_AVAILABLE.to_string(),
+    let response = broadcast::CipherResponseData {
+        data_availability: broadcast::data_availability::NOT_AVAILABLE.to_string(),
     };
     SbiResponse::with_status(200)
         .with_json_body(&response)
@@ -763,223 +764,6 @@ async fn handle_cipher_key_data(request: &SbiRequest) -> SbiResponse {
                 "Failed to encode CipherResponseData",
             )
         })
-}
-
-/// `POST /nlmf-dataexposure/v1/subscriptions` — `CreateSubscription`
-/// (TS 29.572 §5.4), #104. `201` + `Location` + the echoed resource.
-async fn handle_exposure_subscribe(request: &SbiRequest) -> SbiResponse {
-    // #1865: bound to the verified identity of its creator, checked before the
-    // body is read or anything is stored.
-    let owner = match owner_binding::owner_for_new_resource(request, "CreateSubscription") {
-        Ok(owner) => owner,
-        Err(refused) => return *refused,
-    };
-    let Some(body) = request.http.content.as_deref() else {
-        return problem(
-            400,
-            nlmf::cause::MANDATORY_IE_MISSING,
-            "Missing LmfDataExposureSubscription body",
-        );
-    };
-    let sub: broadcast_exposure::LmfDataExposureSubscription = match serde_json::from_str(body) {
-        Ok(d) => d,
-        Err(e) => {
-            return problem(
-                400,
-                nlmf::cause::INVALID_MSG_FORMAT,
-                &format!("Malformed LmfDataExposureSubscription: {e}"),
-            )
-        }
-    };
-    if let Some(missing) = sub.validate() {
-        return problem(
-            400,
-            nlmf::cause::MANDATORY_IE_MISSING,
-            &format!("{missing} is mandatory (LmfDataExposureSubscription required)"),
-        );
-    }
-
-    let Some(id) = lmf_self()
-        .read()
-        .ok()
-        .and_then(|c| c.exposure_subscription_insert(sub.clone(), owner))
-    else {
-        return problem(
-            500,
-            nlmf::cause::UNSPECIFIED,
-            "Failed to store the data-exposure subscription",
-        );
-    };
-    log::info!("Nlmf_DataExposure subscription created: id={id}");
-    SbiResponse::with_status(201)
-        .with_header("Location", format!("{EXPOSURE_SUBSCRIPTIONS_PATH}/{id}"))
-        .with_json_body(&sub)
-        .unwrap_or_else(|_| {
-            problem(
-                500,
-                nlmf::cause::UNSPECIFIED,
-                "Failed to encode LmfDataExposureSubscription",
-            )
-        })
-}
-
-/// `PATCH /nlmf-dataexposure/v1/subscriptions/{id}` — `ModifySubscription`, #104.
-///
-/// The yaml's body is an array of TS 29.571 `PatchItem`s (RFC 6902 JSON Patch) and
-/// the success response is `204`. Only `replace` on a top-level member is applied;
-/// anything else is refused rather than silently ignored, because a consumer whose
-/// patch was dropped believes its subscription changed.
-async fn handle_exposure_modify(subscription_id: &str, request: &SbiRequest) -> SbiResponse {
-    let Some(existing) = lmf_self()
-        .read()
-        .ok()
-        .and_then(|c| c.exposure_subscription_find(subscription_id))
-    else {
-        return problem(
-            404,
-            nlmf::cause::SUBSCRIPTION_NOT_FOUND,
-            &format!("No data-exposure subscription {subscription_id}"),
-        );
-    };
-    // #1865: only the consumer that created the subscription may modify it,
-    // checked before the body is read or anything is stored.
-    if let Some(refused) = exposure_owner_refusal(subscription_id, request, "ModifySubscription") {
-        return refused;
-    }
-    let Some(body) = request.http.content.as_deref() else {
-        return problem(
-            400,
-            nlmf::cause::MANDATORY_IE_MISSING,
-            "Missing PatchItem array body",
-        );
-    };
-    let patches: Vec<serde_json::Value> = match serde_json::from_str(body) {
-        Ok(serde_json::Value::Array(items)) => items,
-        Ok(_) => {
-            return problem(
-                400,
-                nlmf::cause::INVALID_MSG_FORMAT,
-                "ModifySubscription takes an array of PatchItem (RFC 6902)",
-            )
-        }
-        Err(e) => {
-            return problem(
-                400,
-                nlmf::cause::INVALID_MSG_FORMAT,
-                &format!("Malformed PatchItem array: {e}"),
-            )
-        }
-    };
-
-    let mut document = match serde_json::to_value(&existing) {
-        Ok(v) => v,
-        Err(_) => {
-            return problem(
-                500,
-                nlmf::cause::UNSPECIFIED,
-                "Failed to serialize the stored subscription",
-            )
-        }
-    };
-    for patch in &patches {
-        let op = patch.get("op").and_then(|v| v.as_str()).unwrap_or_default();
-        let path = patch
-            .get("path")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        // Only a top-level `/member` replace is supported. A nested pointer or an
-        // add/remove/move is refused: applying part of a patch is worse than
-        // refusing all of it, because the consumer cannot tell which part landed.
-        let member = path.strip_prefix('/').filter(|m| !m.contains('/'));
-        match (op, member, patch.get("value")) {
-            ("replace", Some(member), Some(value)) => {
-                if let Some(obj) = document.as_object_mut() {
-                    obj.insert(member.to_string(), value.clone());
-                }
-            }
-            _ => {
-                return problem(
-                    400,
-                    nlmf::cause::INVALID_MSG_FORMAT,
-                    &format!(
-                        "Unsupported patch operation (op={op:?}, path={path:?}): only a \
-                         top-level `replace` with a value is applied"
-                    ),
-                )
-            }
-        }
-    }
-    let updated: broadcast_exposure::LmfDataExposureSubscription =
-        match serde_json::from_value(document) {
-            Ok(u) => u,
-            Err(e) => {
-                return problem(
-                    400,
-                    nlmf::cause::INVALID_MSG_FORMAT,
-                    &format!("The patched subscription is not a valid resource: {e}"),
-                )
-            }
-        };
-    if let Some(missing) = updated.validate() {
-        return problem(
-            400,
-            nlmf::cause::MANDATORY_IE_MISSING,
-            &format!("The patch would remove the mandatory {missing}"),
-        );
-    }
-    if lmf_self()
-        .read()
-        .ok()
-        .map(|c| c.exposure_subscription_replace(subscription_id, updated))
-        != Some(true)
-    {
-        return problem(
-            500,
-            nlmf::cause::UNSPECIFIED,
-            "Failed to store the patched subscription",
-        );
-    }
-    log::info!("Nlmf_DataExposure subscription modified: id={subscription_id}");
-    SbiResponse::no_content()
-}
-
-/// `DELETE /nlmf-dataexposure/v1/subscriptions/{id}` — `DeleteSubscription`, #104.
-/// `204` when it existed, `404` when it did not, `403` when the caller is not
-/// the consumer that created it (#1865; nothing is removed).
-async fn handle_exposure_unsubscribe(subscription_id: &str, request: &SbiRequest) -> SbiResponse {
-    if let Some(refused) = exposure_owner_refusal(subscription_id, request, "DeleteSubscription") {
-        return refused;
-    }
-    match lmf_self()
-        .read()
-        .ok()
-        .and_then(|c| c.exposure_subscription_remove(subscription_id))
-    {
-        Some(_) => {
-            log::info!("Nlmf_DataExposure subscription deleted: id={subscription_id}");
-            SbiResponse::no_content()
-        }
-        None => problem(
-            404,
-            nlmf::cause::SUBSCRIPTION_NOT_FOUND,
-            &format!("No data-exposure subscription {subscription_id}"),
-        ),
-    }
-}
-
-/// #1865: the `403` for a caller that did not create data-exposure
-/// subscription `subscription_id`; `None` when it may act, or when the id is
-/// unknown (the handler answers that 404 itself).
-fn exposure_owner_refusal(
-    subscription_id: &str,
-    request: &SbiRequest,
-    operation: &str,
-) -> Option<SbiResponse> {
-    let owner = lmf_self()
-        .read()
-        .ok()?
-        .exposure_subscription_owner(subscription_id)?;
-    owner_binding::refuse_non_owner(owner.as_deref(), request, operation)
 }
 
 /// Build a `ProblemDetails` error response (`application/problem+json`,
@@ -3602,157 +3386,6 @@ async fn handle_measure_location(request: &SbiRequest) -> SbiResponse {
     )
 }
 
-/// POST /nlmf-loc/v1/configure-up (TS 29.572 §6.1.4.7).
-///
-/// Configures user-plane location reporting for a UE. Validates that at least
-/// one of `supi` or `gpsi` is present. Returns 204 on success.
-async fn handle_configure_up(request: &SbiRequest) -> SbiResponse {
-    let body = match &request.http.content {
-        Some(c) => c,
-        None => {
-            return problem(
-                400,
-                nlmf::cause::MANDATORY_IE_MISSING,
-                "Missing request body",
-            )
-        }
-    };
-    let data: nlmf::UpConfig = match serde_json::from_str(body) {
-        Ok(d) => d,
-        Err(e) => {
-            return problem(
-                400,
-                nlmf::cause::INVALID_MSG_FORMAT,
-                &format!("Malformed UpConfig: {e}"),
-            )
-        }
-    };
-    // UpConfig requires anyOf[supi, gpsi] (TS 29.572 §6.1.6.2.x).
-    if data.supi.is_none() && data.gpsi.is_none() {
-        return problem(
-            400,
-            nlmf::cause::MANDATORY_IE_MISSING,
-            "UpConfig requires supi or gpsi",
-        );
-    }
-    // #104: persist it. This used to validate and discard, so a consumer that
-    // configured UP reporting and then asked what the LMF held got nothing back —
-    // fabricated success with no way to detect the divergence.
-    match lmf_self().read().ok().and_then(|c| c.up_config_store(data)) {
-        Some(key) => {
-            log::info!(
-                "UP location configuration stored for {}",
-                log_ue::ue_ref(&key)
-            );
-            SbiResponse::no_content()
-        }
-        None => problem(
-            500,
-            nlmf::cause::UNSPECIFIED,
-            "Failed to store the UP location configuration",
-        ),
-    }
-}
-
-/// POST /nlmf-loc/v1/up-subscriptions (TS 29.572 §6.1.4.8).
-///
-/// Creates a UP location reporting subscription. Returns 201 Created with the
-/// subscription resource location header and the subscription body.
-async fn handle_up_subscribe(request: &SbiRequest) -> SbiResponse {
-    // #1865: bound to the verified identity of its creator, checked before the
-    // body is read or anything is stored.
-    let owner = match owner_binding::owner_for_new_resource(request, "Subscribe") {
-        Ok(owner) => owner,
-        Err(refused) => return *refused,
-    };
-    let body = match &request.http.content {
-        Some(c) => c,
-        None => {
-            return problem(
-                400,
-                nlmf::cause::MANDATORY_IE_MISSING,
-                "Missing request body",
-            )
-        }
-    };
-    let sub: nlmf::UpSubscription = match serde_json::from_str(body) {
-        Ok(d) => d,
-        Err(e) => {
-            return problem(
-                400,
-                nlmf::cause::INVALID_MSG_FORMAT,
-                &format!("Malformed UpSubscription: {e}"),
-            )
-        }
-    };
-    // #104: STORE it. The id used to be minted, echoed in `Location`, and
-    // dropped, so the subscription existed only in the consumer's belief.
-    let Some(id) = lmf_self()
-        .read()
-        .ok()
-        .and_then(|c| c.up_subscription_insert(sub.clone(), owner))
-    else {
-        return problem(
-            500,
-            nlmf::cause::UNSPECIFIED,
-            "Failed to store the UP location subscription",
-        );
-    };
-    let location = format!("/nlmf-loc/v1/up-subscriptions/{id}");
-    log::info!("UP location subscription created: id={id}");
-    SbiResponse::with_status(201)
-        .with_header("Location", location)
-        .with_json_body(&sub)
-        .unwrap_or_else(|_| {
-            problem(
-                500,
-                nlmf::cause::UNSPECIFIED,
-                "Failed to encode UpSubscription",
-            )
-        })
-}
-
-/// DELETE /nlmf-loc/v1/up-subscriptions/{subscriptionId} (TS 29.572 §6.1.4.9).
-///
-/// `204` when the subscription existed and was removed, `404` when it did not
-/// (#104).
-///
-/// This used to ignore the id entirely and always answer `204`, so a consumer
-/// reconciling its state by deleting a stale subscription was told the delete
-/// succeeded against an LMF that had never held one. §6.1.4.9 requires the 404,
-/// and the distinction is the only way a consumer can detect the divergence.
-///
-/// #1865: only the consumer that subscribed may unsubscribe; another caller gets
-/// `403` and the subscription stays.
-async fn handle_up_unsubscribe(subscription_id: &str, request: &SbiRequest) -> SbiResponse {
-    let owner = lmf_self()
-        .read()
-        .ok()
-        .and_then(|c| c.up_subscription_owner(subscription_id));
-    if let Some(owner) = owner {
-        if let Some(refused) =
-            owner_binding::refuse_non_owner(owner.as_deref(), request, "Unsubscribe")
-        {
-            return refused;
-        }
-    }
-    match lmf_self()
-        .read()
-        .ok()
-        .and_then(|c| c.up_subscription_remove(subscription_id))
-    {
-        Some(_) => {
-            log::info!("UP location subscription deleted: id={subscription_id}");
-            SbiResponse::no_content()
-        }
-        None => problem(
-            404,
-            nlmf::cause::SUBSCRIPTION_NOT_FOUND,
-            &format!("No UP location subscription {subscription_id}"),
-        ),
-    }
-}
-
 /// Handle a (bespoke/debug) measurement request — NOT a TS 29.572 resource.
 ///
 /// Retained behind the `nlmf-loc/v1/measurements` debug route until lmfd-11.
@@ -4798,10 +4431,9 @@ fn parse_qos(s: &str) -> PositioningQos {
 /// (TS 29.510 §6.1.6.2.3 `NFService.allowedNfTypes`).
 ///
 /// ONE table (#392), consumed by both [`build_lmf_nf_instance`] (the typed self
-/// instance) and [`build_lmf_nf_profile`] (the NFProfile PUT to the NRF). #104
-/// had already fixed the profile to advertise all three services TS 23.501
-/// Table 7.2.25-1 lists, but the self instance was still built with `nlmf-loc`
-/// alone, so the two disagreed about what this LMF serves.
+/// instance) and [`build_lmf_nf_profile`] (the NFProfile PUT to the NRF), so the
+/// two agree. The third service of TS 23.501 Table 7.2.25-1, Nlmf_DataExposure, is
+/// not served and so not here (#3095).
 const LMF_SERVICES: &[(nextgcore_sbi::types::SbiServiceType, &[&str])] = &[
     // TS 29.572 Nlmf_Location, consumed by the AMF (and the GMLC via the AMF).
     (
@@ -4812,11 +4444,6 @@ const LMF_SERVICES: &[(nextgcore_sbi::types::SbiServiceType, &[&str])] = &[
     (
         nextgcore_sbi::types::SbiServiceType::NlmfBroadcast,
         &["AMF", "SCP"],
-    ),
-    // TS 29.572 LMF data exposure, consumed by analytics/exposure NFs.
-    (
-        nextgcore_sbi::types::SbiServiceType::NlmfDataexposure,
-        &["NWDAF", "DCCF", "NEF", "AMF", "SCP"],
     ),
 ];
 
@@ -4842,9 +4469,7 @@ fn build_lmf_nf_instance(
 /// Build the NFProfile registered with the NRF (TS 29.510 §6.1.6.2.2), #104.
 ///
 /// Extracted from `register_with_nrf` so the advertised service list is
-/// assertable: it was inline, and it was wrong — TS 23.501 Table 7.2.25-1 lists
-/// three LMF services and only `nlmf-loc` appeared, so a consumer discovering
-/// this LMF could not find the other two even once they existed.
+/// assertable.
 ///
 /// #392: now rendered from [`LMF_SERVICES`], with per-service `allowedNfTypes`
 /// and an NF-level union, so the profile and the self instance cannot drift.
@@ -6119,35 +5744,6 @@ mod tests {
         assert_eq!(v["cause"], "MANDATORY_IE_INCORRECT");
     }
 
-    // -- lmfd#0: configure-up -------------------------------------------------
-
-    #[tokio::test]
-    async fn test_configure_up_204() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-        let body = r#"{
-            "upNotifyCallBackUri": "http://af/up-notify",
-            "notifCorrelationId": "nc-001",
-            "supi": "imsi-001010000000070"
-        }"#;
-        let req = SbiRequest::post("/nlmf-loc/v1/configure-up").with_body(body, "application/json");
-        let resp = handle_configure_up(&req).await;
-        assert_eq!(resp.status, 204);
-    }
-
-    #[tokio::test]
-    async fn test_configure_up_missing_ue_id_400() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-        let body = r#"{
-            "upNotifyCallBackUri": "http://af/up-notify",
-            "notifCorrelationId": "nc-002"
-        }"#;
-        let req = SbiRequest::post("/nlmf-loc/v1/configure-up").with_body(body, "application/json");
-        let resp = handle_configure_up(&req).await;
-        assert_eq!(resp.status, 400);
-        let v = body_json(&resp);
-        assert_eq!(v["cause"], "MANDATORY_IE_MISSING");
-    }
-
     // -- lmfd#0: measure-location -> 403 LOCATION_MEASUREMENT_UNKNOWN --------
 
     #[tokio::test]
@@ -6498,67 +6094,6 @@ mod tests {
         }
     }
 
-    // -- lmfd#0: up-subscriptions 201 + unsubscribe 204 ----------------------
-
-    #[tokio::test]
-    async fn test_up_subscribe_201_and_unsubscribe_204() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-        lmf_context_init(1024);
-        let body = r#"{
-            "upNotifyCallBackUri": "http://af/up",
-            "notifCorrelationId": "nc-sub-1",
-            "supi": "imsi-001010000000080"
-        }"#;
-        let req =
-            SbiRequest::post("/nlmf-loc/v1/up-subscriptions").with_body(body, "application/json");
-        let resp = handle_up_subscribe(&owned_1865(req)).await;
-        assert_eq!(resp.status, 201);
-        let location = resp
-            .http
-            .get_header("Location")
-            .cloned()
-            .expect("Location header missing on 201");
-        let id = location.rsplit('/').next().unwrap().to_string();
-
-        // #104: the subscription is RETRIEVABLE, which is what makes the 201
-        // more than an echo. It used to be minted and dropped.
-        let stored = lmf_self()
-            .read()
-            .ok()
-            .and_then(|c| c.up_subscription_find(&id))
-            .expect("the subscription must be stored under the id in Location");
-        assert_eq!(stored.notif_correlation_id, "nc-sub-1");
-        assert_eq!(stored.supi, "imsi-001010000000080");
-        assert_eq!(stored.up_notify_call_back_uri, "http://af/up");
-
-        // #104: 201 -> 204 -> 404. This assertion is INVERTED from what it was.
-        // It previously read "DELETE any subscriptionId -> 204" and passed an
-        // arbitrary id, pinning the defect AS the requirement: TS 29.572 §6.1.4.9
-        // requires a 404 for a subscription that does not exist, and answering 204
-        // told a consumer reconciling its state that a delete had succeeded against
-        // an LMF that never held the subscription.
-        assert_eq!(
-            handle_up_unsubscribe(&id, &owned_1865(SbiRequest::delete("/")))
-                .await
-                .status,
-            204
-        );
-        assert_eq!(
-            handle_up_unsubscribe(&id, &owned_1865(SbiRequest::delete("/")))
-                .await
-                .status,
-            404,
-            "a second delete of the same id must be 404, not another 204"
-        );
-        assert_eq!(
-            handle_up_unsubscribe("sub-never-existed", &owned_1865(SbiRequest::delete("/")))
-                .await
-                .status,
-            404,
-            "an id that was never issued must be 404"
-        );
-    }
-
     const OWNER_1865: &str = "aaaaaaaa-1865-4000-8000-00000000000a";
     const OTHER_1865: &str = "bbbbbbbb-1865-4000-8000-00000000000b";
 
@@ -6589,180 +6124,43 @@ mod tests {
         ]
     }
 
-    /// #1865: an Nlmf_DataExposure subscription is modified and deleted only by
-    /// the consumer that created it; every other caller gets 403 and nothing
-    /// changes. REVERT-VERIFIED: with the PATCH check removed the foreign PATCH
-    /// returns 204; with the DELETE check removed the foreign DELETE returns
-    /// 204; with the owner not recorded at create (`None` passed to the insert)
-    /// the bound-owner assertion fails; with the create check ignored the
-    /// mismatched create returns 201.
+    /// #3094, #3095: what this LMF does not have is refused with 501, so the AMF stays
+    /// with the control plane and the consumer of samples chooses another source.
     #[tokio::test]
-    async fn data_exposure_subscriptions_are_managed_by_their_creator_1865() {
+    async fn user_plane_and_data_exposure_are_refused() {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         lmf_context_init(1024);
-        let body = r#"{"notificationUri":"http://nwdaf/x","notifyCorrelationId":"c-1865",
+        let up = r#"{"upNotifyCallBackUri":"http://amf/up","notifCorrelationId":"n",
+            "supi":"imsi-001010000003094"}"#;
+        let exposure = r#"{"notificationUri":"http://nwdaf/x","notifyCorrelationId":"c",
             "aoi":{"praId":"pra-1"},"numOfSamples":10}"#;
-        let create = || {
-            SbiRequest::post("/nlmf-dataexposure/v1/subscriptions")
-                .with_body(body, "application/json")
-        };
-        let resp = lmf_sbi_request_handler(owned_1865(create())).await;
-        assert_eq!(resp.status, 201);
-        let id = resp
-            .http
-            .get_header("Location")
-            .and_then(|l| l.rsplit('/').next().map(str::to_string))
-            .expect("Location");
-        let uri = format!("{EXPOSURE_SUBSCRIPTIONS_PATH}/{id}");
-        assert_eq!(
-            lmf_self().read().unwrap().exposure_subscription_owner(&id),
-            Some(Some(OWNER_1865.to_string())),
-            "bound to the verified creator"
-        );
-        let samples = || {
-            lmf_self()
-                .read()
-                .unwrap()
-                .exposure_subscription_find(&id)
-                .and_then(|s| s.num_of_samples)
-        };
-        let patch = || {
-            SbiRequest::patch(uri.clone()).with_body(
-                r#"[{"op":"replace","path":"/numOfSamples","value":99}]"#,
-                "application/json",
-            )
-        };
-        for (who, req) in strangers_1865(patch) {
-            assert_eq!(
-                lmf_sbi_request_handler(req).await.status,
-                403,
-                "{who} PATCH"
-            );
-            assert_eq!(samples(), Some(10), "{who}: the PATCH applied nothing");
+        for (path, body, cause) in [
+            ("/nlmf-loc/v1/configure-up", up, None),
+            (
+                "/nlmf-loc/v1/up-subscriptions",
+                up,
+                Some("UNSUPPORTED_EVENT_TYPE"),
+            ),
+            ("/nlmf-dataexposure/v1/subscriptions", exposure, None),
+        ] {
+            let post = SbiRequest::post(path).with_body(body, "application/json");
+            let resp = lmf_sbi_request_handler(owned_1865(post)).await;
+            assert_eq!(resp.status, 501, "{path}");
+            assert!(resp.http.get_header("Location").is_none(), "{path}");
+            let problem = body_json(&resp);
+            assert_eq!(problem["cause"].as_str(), cause, "{path}");
+            assert_eq!(problem["status"], 501, "{path}");
+
+            let get = lmf_sbi_request_handler(SbiRequest::get(path)).await;
+            assert_eq!(get.status, 405, "{path}");
         }
-        for (who, req) in strangers_1865(|| SbiRequest::delete(uri.clone())) {
-            assert_eq!(
-                lmf_sbi_request_handler(req).await.status,
-                403,
-                "{who} DELETE"
-            );
-            assert_eq!(
-                samples(),
-                Some(10),
-                "{who}: the subscription is still stored"
-            );
+        for path in [
+            "/nlmf-loc/v1/up-subscriptions/1",
+            "/nlmf-dataexposure/v1/subscriptions/1",
+        ] {
+            let delete = owned_1865(SbiRequest::delete(path));
+            assert_eq!(lmf_sbi_request_handler(delete).await.status, 404, "{path}");
         }
-        // The owner, proven by its certificate this time.
-        let mut by_cert = patch();
-        by_cert.peer_cert_nf_instance_id = Some(OWNER_1865.to_uppercase());
-        // #2065: typed, as a consumer's certificate is (RFC 9310).
-        by_cert.peer_cert_nf_types = vec!["AMF".into()];
-        assert_eq!(lmf_sbi_request_handler(by_cert).await.status, 204);
-        assert_eq!(samples(), Some(99));
-        assert_eq!(
-            lmf_sbi_request_handler(owned_1865(SbiRequest::delete(uri.clone())))
-                .await
-                .status,
-            204
-        );
-        assert_eq!(samples(), None);
-
-        // A caller whose certificate and token disagree stores nothing.
-        let before = lmf_self().read().unwrap().exposure_subscription_count();
-        let mut mixed = create();
-        mixed.peer_cert_nf_instance_id = Some(OWNER_1865.to_string());
-        // #2065: typed, as a consumer's certificate is (RFC 9310).
-        mixed.peer_cert_nf_types = vec!["AMF".into()];
-        mixed.oauth2_subject = Some(OTHER_1865.to_string());
-        assert_eq!(lmf_sbi_request_handler(mixed).await.status, 403);
-        assert_eq!(
-            lmf_self().read().unwrap().exposure_subscription_count(),
-            before
-        );
-    }
-
-    /// #1865: a UP-location subscription is deleted only by the consumer that
-    /// created it. REVERT-VERIFIED: with the DELETE check removed every
-    /// stranger's DELETE returns 204; with the create check removed the
-    /// mismatched create returns 201 and the count grows.
-    #[tokio::test]
-    async fn up_subscriptions_are_deleted_by_their_creator_only_1865() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-        lmf_context_init(1024);
-        let create = || {
-            SbiRequest::post("/nlmf-loc/v1/up-subscriptions").with_body(
-                r#"{"upNotifyCallBackUri":"http://af/up","notifCorrelationId":"nc-1865",
-                    "supi":"imsi-001010000001865"}"#,
-                "application/json",
-            )
-        };
-        let resp = lmf_sbi_request_handler(owned_1865(create())).await;
-        assert_eq!(resp.status, 201);
-        let id = resp
-            .http
-            .get_header("Location")
-            .and_then(|l| l.rsplit('/').next().map(str::to_string))
-            .expect("Location");
-        let uri = format!("/nlmf-loc/v1/up-subscriptions/{id}");
-        for (who, req) in strangers_1865(|| SbiRequest::delete(uri.clone())) {
-            assert_eq!(lmf_sbi_request_handler(req).await.status, 403, "{who}");
-            assert!(
-                lmf_self()
-                    .read()
-                    .unwrap()
-                    .up_subscription_find(&id)
-                    .is_some(),
-                "{who}: the subscription is still stored"
-            );
-        }
-        assert_eq!(
-            lmf_sbi_request_handler(owned_1865(SbiRequest::delete(uri.clone())))
-                .await
-                .status,
-            204
-        );
-
-        let before = lmf_self().read().unwrap().up_subscription_count();
-        let mut mixed = create();
-        mixed.peer_cert_nf_instance_id = Some(OWNER_1865.to_string());
-        // #2065: typed, as a consumer's certificate is (RFC 9310).
-        mixed.peer_cert_nf_types = vec!["AMF".into()];
-        mixed.oauth2_subject = Some(OTHER_1865.to_string());
-        assert_eq!(lmf_sbi_request_handler(mixed).await.status, 403);
-        assert_eq!(lmf_self().read().unwrap().up_subscription_count(), before);
-    }
-
-    /// #104: `configure-up` PERSISTS the configuration; it used to validate and
-    /// discard, so a consumer could not tell a stored configuration from a
-    /// forgotten one.
-    #[tokio::test]
-    async fn test_configure_up_persists_the_configuration() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-        lmf_context_init(1024);
-        let body = r#"{
-            "upNotifyCallBackUri": "http://af/up-cfg",
-            "notifCorrelationId": "nc-cfg-1",
-            "supi": "imsi-001010000000081",
-            "amfReallocationInd": true
-        }"#;
-        let req = SbiRequest::post("/nlmf-loc/v1/configure-up").with_body(body, "application/json");
-        assert_eq!(handle_configure_up(&req).await.status, 204);
-
-        let stored = lmf_self()
-            .read()
-            .ok()
-            .and_then(|c| c.up_config_find("imsi-001010000000081"))
-            .expect("the configuration must be stored under the UE identity");
-        assert_eq!(stored.notif_correlation_id, "nc-cfg-1");
-        assert_eq!(stored.up_notify_call_back_uri, "http://af/up-cfg");
-        assert_eq!(stored.amf_reallocation_ind, Some(true));
-
-        // Neither supi nor gpsi is still a 400 (unchanged).
-        let bad = SbiRequest::post("/nlmf-loc/v1/configure-up").with_body(
-            r#"{"upNotifyCallBackUri":"http://af/x","notifCorrelationId":"n"}"#,
-            "application/json",
-        );
-        assert_eq!(handle_configure_up(&bad).await.status, 400);
     }
 
     /// #104: `measurement_source_available` is false until a measurement source is
@@ -6875,12 +6273,12 @@ mod tests {
         let resp = lmf_sbi_request_handler(req).await;
         assert_ne!(resp.status, 404, "the service must be routed");
         assert_eq!(resp.status, 200);
-        let body: broadcast_exposure::CipherResponseData =
+        let body: broadcast::CipherResponseData =
             serde_json::from_str(resp.http.content.as_deref().unwrap())
                 .expect("a conformant CipherResponseData");
         assert_eq!(
             body.data_availability,
-            broadcast_exposure::data_availability::NOT_AVAILABLE
+            broadcast::data_availability::NOT_AVAILABLE
         );
 
         // The sole mandatory IE is enforced, including present-but-empty.
@@ -6900,128 +6298,10 @@ mod tests {
         assert_eq!(lmf_sbi_request_handler(wrong).await.status, 405);
     }
 
-    /// #104 acceptance: `Nlmf_DataExposure` CRUD per
-    /// `TS29572_Nlmf_DataExposure.yaml`.
-    #[tokio::test]
-    async fn test_nlmf_dataexposure_subscription_crud() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-        lmf_context_init(1024);
-
-        let body = r#"{
-            "notificationUri": "http://nwdaf/lmf-exposure",
-            "notifyCorrelationId": "corr-exp-1",
-            "aoi": {"praId": "pra-1"},
-            "dataSources": ["NG_RAN"],
-            "numOfSamples": 10
-        }"#;
-        let req = SbiRequest::post("/nlmf-dataexposure/v1/subscriptions")
-            .with_body(body, "application/json");
-        let resp = lmf_sbi_request_handler(owned_1865(req)).await;
-        assert_ne!(resp.status, 404, "the service must be routed");
-        assert_eq!(resp.status, 201);
-        let location = resp
-            .http
-            .get_header("Location")
-            .cloned()
-            .expect("Location is required: true in the yaml");
-        assert!(
-            location.starts_with(EXPOSURE_SUBSCRIPTIONS_PATH),
-            "got {location}"
-        );
-        let id = location.rsplit('/').next().unwrap().to_string();
-        let echoed: broadcast_exposure::LmfDataExposureSubscription =
-            serde_json::from_str(resp.http.content.as_deref().unwrap())
-                .expect("the 201 echoes the resource");
-        assert_eq!(echoed.notify_correlation_id, "corr-exp-1");
-
-        // Retrievable: the 201 is not just an echo.
-        assert!(lmf_self()
-            .read()
-            .ok()
-            .and_then(|c| c.exposure_subscription_find(&id))
-            .is_some());
-
-        // PATCH a top-level member -> 204, and the change is observable.
-        let patch = SbiRequest::patch(format!("{EXPOSURE_SUBSCRIPTIONS_PATH}/{id}")).with_body(
-            r#"[{"op":"replace","path":"/numOfSamples","value":42}]"#,
-            "application/json",
-        );
-        assert_eq!(lmf_sbi_request_handler(owned_1865(patch)).await.status, 204);
-        assert_eq!(
-            lmf_self()
-                .read()
-                .ok()
-                .and_then(|c| c.exposure_subscription_find(&id))
-                .and_then(|s| s.num_of_samples),
-            Some(42),
-            "the patch must be applied, not accepted and dropped"
-        );
-
-        // A patch that would remove a mandatory member, and an unsupported
-        // operation, are both refused rather than silently ignored.
-        for patch_body in [
-            r#"[{"op":"replace","path":"/notificationUri","value":""}]"#,
-            r#"[{"op":"remove","path":"/numOfSamples"}]"#,
-        ] {
-            let bad = SbiRequest::patch(format!("{EXPOSURE_SUBSCRIPTIONS_PATH}/{id}"))
-                .with_body(patch_body, "application/json");
-            assert_eq!(
-                lmf_sbi_request_handler(owned_1865(bad)).await.status,
-                400,
-                "patch {patch_body}"
-            );
-        }
-
-        // DELETE -> 204, then 404: the same honesty as up-unsubscribe.
-        let del = SbiRequest::delete(format!("{EXPOSURE_SUBSCRIPTIONS_PATH}/{id}"));
-        assert_eq!(lmf_sbi_request_handler(owned_1865(del)).await.status, 204);
-        let del_again = SbiRequest::delete(format!("{EXPOSURE_SUBSCRIPTIONS_PATH}/{id}"));
-        assert_eq!(
-            lmf_sbi_request_handler(owned_1865(del_again)).await.status,
-            404
-        );
-        // PATCH on an unknown id is 404, not a create at a consumer-chosen id.
-        let patch_unknown = SbiRequest::patch(format!("{EXPOSURE_SUBSCRIPTIONS_PATH}/{id}"))
-            .with_body(
-                r#"[{"op":"replace","path":"/numOfSamples","value":1}]"#,
-                "application/json",
-            );
-        assert_eq!(
-            lmf_sbi_request_handler(owned_1865(patch_unknown))
-                .await
-                .status,
-            404
-        );
-
-        // Each mandatory member is enforced on create.
-        for (body, why) in [
-            (
-                r#"{"notifyCorrelationId":"c","aoi":{}}"#,
-                "no notificationUri",
-            ),
-            (
-                r#"{"notificationUri":"http://x","aoi":{}}"#,
-                "no notifyCorrelationId",
-            ),
-            (
-                r#"{"notificationUri":"http://x","notifyCorrelationId":"c"}"#,
-                "no aoi",
-            ),
-        ] {
-            let req = SbiRequest::post("/nlmf-dataexposure/v1/subscriptions")
-                .with_body(body, "application/json");
-            assert_eq!(
-                lmf_sbi_request_handler(owned_1865(req)).await.status,
-                400,
-                "must be 400: {why}"
-            );
-        }
-    }
-
-    /// #104 acceptance: all three LMF services are advertised to the NRF
-    /// (TS 23.501 Table 7.2.25-1). Only `nlmf-loc` used to be.
+    /// #104, #3095: the services that are served are advertised to the NRF, and no
+    /// other of TS 23.501 Table 7.2.25-1.
     #[test]
-    fn test_nf_profile_advertises_all_three_lmf_services() {
+    fn test_nf_profile_advertises_the_served_lmf_services() {
         let profile = build_lmf_nf_profile(
             "lmf-1",
             "127.0.0.1",
@@ -7034,12 +6314,7 @@ mod tests {
             .iter()
             .filter_map(|s| s["serviceName"].as_str())
             .collect();
-        for expected in ["nlmf-loc", "nlmf-broadcast", "nlmf-dataexposure"] {
-            assert!(
-                names.contains(&expected),
-                "{expected} must be advertised, got {names:?}"
-            );
-        }
+        assert_eq!(names, ["nlmf-loc", "nlmf-broadcast"]);
 
         // #392: each service carries its own endpoint and consumer set. Without
         // ipEndPoints a consumer that discovers the service has no port to dial,
@@ -7067,10 +6342,8 @@ mod tests {
     /// #392: the typed self instance and the registered profile advertise the SAME
     /// surface, because both render `LMF_SERVICES`.
     ///
-    /// #104 had already fixed the PROFILE to carry all three services TS 23.501
-    /// Table 7.2.25-1 lists, but the self instance was still built with
-    /// `nlmf-loc` alone — so this LMF held two different answers to "what do I
-    /// serve", and which one a caller saw depended on which it read.
+    /// The self instance was once built with `nlmf-loc` alone, so this LMF held two
+    /// different answers to "what do I serve".
     #[test]
     fn the_lmf_self_instance_matches_the_registered_profile() {
         let instance = build_lmf_nf_instance("lmf-test-instance", "10.45.0.13", 7777);
@@ -7094,7 +6367,7 @@ mod tests {
 
         assert_eq!(
             from_instance, from_profile,
-            "the self instance carried nlmf-loc alone while the profile carried three"
+            "the self instance and the profile name the same services"
         );
         assert_eq!(from_instance.len(), LMF_SERVICES.len());
     }
