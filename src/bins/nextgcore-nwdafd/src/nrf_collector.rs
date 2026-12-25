@@ -484,6 +484,7 @@ fn ingest_notification(ctx: &NwdafContext, parsed: &ParsedNfStatusNotification) 
         NfStatusEvent::Deregistered => {
             log::debug!("NFStatusNotify: NF_DEREGISTERED {id} — dropping samples");
             engine.remove_nf_instance(id);
+            ctx.forget_instance_levels(id);
             return;
         }
         NfStatusEvent::Registered | NfStatusEvent::ProfileChanged => {}
@@ -534,6 +535,7 @@ fn ingest_notification(ctx: &NwdafContext, parsed: &ParsedNfStatusNotification) 
             0.0,
             0,
         ));
+        ctx.note_load_sample();
     }
 }
 
