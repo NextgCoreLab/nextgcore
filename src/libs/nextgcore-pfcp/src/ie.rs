@@ -285,11 +285,14 @@ pub enum IeType {
     /// MBS on N4mb (TS 29.244 §5.34.2); the types are in [`crate::mbs`].
     MbsSessionN4mbControlInformation = 300,
     MbsMulticastParameters = 301,
+    AddMbsUnicastParameters = 302,
     MbsSessionN4mbInformation = 303,
+    RemoveMbsUnicastParameters = 304,
     MbsSessionIdentifier = 305,
     MulticastTransportInformation = 306,
     MbsN4mbReqFlags = 307,
     LocalIngressTunnel = 308,
+    MbsUnicastParametersId = 309,
     AreaSessionId = 314,
     QerIndications = 319,
     /// N6 delay measurement (TS 29.244 §5.33.8), node-level IEs 354-358 and the

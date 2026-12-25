@@ -36,7 +36,7 @@ proptest! {
         qfi in 0u8..=MAX_QFI,
         five_qi in any::<u8>(),
     ) {
-        let bytes = setup_response_transfer(t, Some(tunnel), &[MbsQosFlow::non_gbr(qfi, five_qi)]).unwrap();
+        let bytes = setup_response_transfer(t, Some(tunnel), &[MbsQosFlow::non_gbr(qfi, five_qi)], true).unwrap();
         prop_assert_eq!(&bytes, &setup_response_octets(t, tunnel, qfi, five_qi));
         // And the strict generated decode reads them back.
         prop_assert_eq!(
@@ -52,7 +52,7 @@ proptest! {
 
     #[test]
     fn a_minimal_setup_request_reads_to_its_tmgi(t in tmgi()) {
-        prop_assert_eq!(parse_setup_request_tmgi(&setup_request_minimal_octets(t)).unwrap(), t);
+        prop_assert_eq!(parse_setup_request(&setup_request_minimal_octets(t)).unwrap(), (t, None));
     }
 
     #[test]
@@ -63,12 +63,13 @@ proptest! {
         teid in any::<u32>(),
     ) {
         let bytes = setup_request_area_tunnel_octets(t, area, address, teid);
-        prop_assert_eq!(parse_setup_request_tmgi(&bytes).unwrap(), t);
+        let tunnel = Tunnel { addr: address.into(), teid };
+        prop_assert_eq!(parse_setup_request(&bytes).unwrap(), (t, Some(tunnel)));
     }
 
     #[test]
     fn a_setup_request_with_a_nid_reads_to_its_tmgi(t in tmgi()) {
-        prop_assert_eq!(parse_setup_request_tmgi(&setup_request_with_nid_octets(t)).unwrap(), t);
+        prop_assert_eq!(parse_setup_request(&setup_request_with_nid_octets(t)).unwrap(), (t, Some(Tunnel { addr: [10, 1, 2, 3].into(), teid: 0x3039 })));
     }
 
     #[test]
@@ -117,7 +118,7 @@ fn an_unknown_extension_is_skipped_unless_its_criticality_is_reject() {
         for (criticality, accepted) in [(0u8, false), (1, true), (2, true)] {
             let bytes = setup_request_with_extension_octets(t, id, criticality);
             assert_eq!(
-                parse_setup_request_tmgi(&bytes).ok(),
+                parse_setup_request(&bytes).ok().map(|(t, _)| t),
                 accepted.then_some(t),
                 "id {id}, criticality {criticality}"
             );
@@ -134,7 +135,16 @@ fn the_golden_requests_parse() {
         0x03, 0x00, 0x00, 0x30, 0x39,
     ];
     let t = ([0x02, 0xF8, 0x39], [0x00, 0x00, 0x01]);
-    assert_eq!(parse_setup_request_tmgi(&setup).unwrap(), t);
+    assert_eq!(
+        parse_setup_request(&setup).unwrap(),
+        (
+            t,
+            Some(Tunnel {
+                addr: [10, 1, 2, 3].into(),
+                teid: 0x3039
+            })
+        )
+    );
     // The same vector, from the derivation here.
     assert_eq!(
         setup_request_area_tunnel_octets(t, 1, [10, 1, 2, 3], 0x3039),
@@ -154,7 +164,7 @@ fn the_golden_requests_parse() {
 fn a_setup_response_has_the_tunnel_the_session_has() {
     let id = ([0x02, 0xF8, 0x39], [0xC1, 0x02, 0x02]);
     let flows = [MbsQosFlow::non_gbr(1, 9)];
-    let none = setup_response_transfer(id, None, &flows).unwrap();
+    let none = setup_response_transfer(id, None, &flows, true).unwrap();
     let decoded = decode_setup_response(&none).unwrap();
     assert_eq!(
         (decoded.tmgi, decoded.tunnel, decoded.qfis),
@@ -167,7 +177,7 @@ fn a_setup_response_has_the_tunnel_the_session_has() {
         source_address: [10, 0, 0, 1].into(),
         teid: 1,
     };
-    let bytes = setup_response_transfer(id, Some(tunnel), &flows).unwrap();
+    let bytes = setup_response_transfer(id, Some(tunnel), &flows, true).unwrap();
     let t =
         nextgcore_ngap_gen::decode_contained::<g::MBS_DistributionSetupResponseTransfer>(&bytes)
             .unwrap()
@@ -190,7 +200,8 @@ fn a_qfi_past_63_is_refused_as_before() {
     assert!(setup_response_transfer(
         (Default::default(), Default::default()),
         Some(tunnel),
-        &[MbsQosFlow::non_gbr(64, 9)]
+        &[MbsQosFlow::non_gbr(64, 9)],
+        true
     )
     .is_err());
 }
@@ -225,7 +236,7 @@ fn every_flow_of_the_session_is_in_both_transfers_3110() {
     let id = (Default::default(), Default::default());
     let response =
         nextgcore_ngap_gen::decode_contained::<g::MBS_DistributionSetupResponseTransfer>(
-            &setup_response_transfer(id, Some(tunnel), &flows).unwrap(),
+            &setup_response_transfer(id, Some(tunnel), &flows, true).unwrap(),
         )
         .unwrap()
         .mbs_qo_s_flows_to_be_setup_list;
@@ -265,4 +276,55 @@ fn every_flow_of_the_session_is_in_both_transfers_3110() {
         .mb_sqos_flow_level_qos_parameters
         .gbr_qos_information
         .is_none());
+}
+
+/// #3109: the update names the session, the new area, the present flows and the released
+/// ones; an area that is not given is not in it.
+#[test]
+fn an_update_carries_what_the_ng_ran_is_to_change_3109() {
+    use g::MulticastSessionUpdateRequestTransferProtocolIEs_EntryValue as Ie;
+    let id = ([0x00, 0xf1, 0x10], [0x31, 0x09, 0x01]);
+    let plmn = serde_json::json!({ "mcc": "001", "mnc": "01" });
+    let tai = serde_json::json!({ "plmnId": plmn, "tac": "0000a1" });
+    let area = serde_json::json!({
+        "taiList": [tai],
+        "ncgiList": [{ "tai": tai, "cellList": [{ "plmnId": plmn, "nrCellId": "123456789" }] }],
+    });
+    let flows = [MbsQosFlow::non_gbr(2, 7)];
+    let read = |area, released: &[u8]| {
+        let bytes = update_request_transfer(id, area, &flows, released).unwrap();
+        let t = nextgcore_ngap_gen::decode_contained::<g::MulticastSessionUpdateRequestTransfer>(
+            &bytes,
+        );
+        t.unwrap().protocol_i_es.0
+    };
+    let ies = read(Some(&area), &[1]);
+    let ids: Vec<u16> = ies.iter().map(|ie| ie.id.0).collect();
+    // TS 38.413: id-MBS-SessionID, -ServiceArea, -QoSFlowsToBeSetupModList and
+    // -QoSFlowToReleaseList.
+    assert_eq!(ids, [299, 298, 297, 351]);
+    let Ie::Id_MBS_ServiceArea(g::MBS_ServiceArea::Locationindependent(area)) = &ies[1].value
+    else {
+        panic!("a location independent area")
+    };
+    let tais = &area.mbs_service_area_tai_list.as_ref().unwrap().0;
+    assert_eq!(
+        (tais.len(), &tais[0].tac.0[..]),
+        (1, &[0x00, 0x00, 0xa1][..])
+    );
+    assert_eq!(tais[0].plmn_identity.0, [0x00, 0xf1, 0x10]);
+    let cells = &area.mbs_service_area_cell_list.as_ref().unwrap().0;
+    let cell = &cells[0].nr_cell_identity.0;
+    assert_eq!(cell.len(), 36);
+    assert_eq!(
+        cell.iter().fold(0u64, |n, b| n << 1 | u64::from(*b)),
+        0x1_2345_6789
+    );
+    let Ie::Id_MBS_QoSFlowToReleaseList(released) = &ies[3].value else {
+        panic!("the released flows")
+    };
+    assert_eq!(released.0[0].qos_flow_identifier.0, 1);
+
+    let ids: Vec<u16> = read(None, &[]).iter().map(|ie| ie.id.0).collect();
+    assert_eq!(ids, [299, 297]);
 }

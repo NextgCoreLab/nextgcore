@@ -20,6 +20,7 @@ use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::context::global_context;
 use serde_json::{json, Value};
 
+use crate::amf_events::UpdateScope;
 use crate::context::Tmgi;
 
 /// An AMF the MB-SMF may drive MBS N2 signalling through.
@@ -39,7 +40,33 @@ pub struct DiscoveredAmf {
 /// so, rather than falling back to a hardcoded address: a wrong AMF would set up
 /// a bearer in the wrong service area.
 pub async fn discover_amf() -> Option<DiscoveredAmf> {
-    let nrf_uri = global_context().get_nrf_uri().await?;
+    // `service-names` filters to AMFs that actually advertise the MBS broadcast
+    // service; an AMF without it would 404 the ContextCreate.
+    discover("namf-mbs-bc", "").await
+}
+
+/// The AMF with the NF instance ID `id`, for Namf_MBSCommunication.
+pub async fn discover_amf_by_id(id: &str) -> Option<DiscoveredAmf> {
+    let id = nextgcore_sbi::uri_encode::encode_query_value(id);
+    discover("namf-mbs-comm", &format!("&target-nf-instance-id={id}")).await
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// The NRF of a test, in the place of the configured one.
+    pub(crate) static TEST_NRF_URI: String;
+}
+
+async fn nrf_uri() -> Option<String> {
+    #[cfg(test)]
+    if let Ok(uri) = TEST_NRF_URI.try_with(Clone::clone) {
+        return Some(uri);
+    }
+    global_context().get_nrf_uri().await
+}
+
+async fn discover(service: &str, more: &str) -> Option<DiscoveredAmf> {
+    let nrf_uri = nrf_uri().await?;
     // #1617: the NRF client TLS (https + this NF's certificate) for an https
     // NRF URI or the production profile.
     let client = SbiClient::new(
@@ -48,11 +75,11 @@ pub async fn discover_amf() -> Option<DiscoveredAmf> {
             .with_request_timeout(Duration::from_secs(3)),
     );
 
-    // `service-names` filters to AMFs that actually advertise the MBS broadcast
-    // service; an AMF without it would 404 the ContextCreate.
-    let path = "/nnrf-disc/v1/nf-instances?target-nf-type=AMF\
-                &requester-nf-type=MB_SMF&service-names=namf-mbs-bc";
-    let response = match client.get(path).await {
+    let path = format!(
+        "/nnrf-disc/v1/nf-instances?target-nf-type=AMF\
+         &requester-nf-type=MB_SMF&service-names={service}{more}"
+    );
+    let response = match client.get(&path).await {
         Ok(r) => r,
         Err(e) => {
             log::warn!("MBS: NRF discovery of a serving AMF failed: {e}");
@@ -68,17 +95,17 @@ pub async fn discover_amf() -> Option<DiscoveredAmf> {
     }
 
     let json: Value = serde_json::from_str(&response.http.content?).ok()?;
-    parse_amf_search_result(&json)
+    parse_amf_search_result(&json, service)
 }
 
 /// Pick an AMF out of an NRF `SearchResult` (TS 29.510 §6.2.6.2.2).
 ///
-/// Takes the first instance carrying a usable `namf-mbs-bc` endpoint, in a fixed order
-/// by priority (#2919): a broadcast context is found again by discovering anew.
-fn parse_amf_search_result(json: &Value) -> Option<DiscoveredAmf> {
+/// Takes the first instance carrying a usable endpoint of `service`, in a fixed order by
+/// priority (#2919): a broadcast context is found again by discovering anew.
+fn parse_amf_search_result(json: &Value, service: &str) -> Option<DiscoveredAmf> {
     let instances = nextgcore_sbi::selection::order_profiles(
         json.get("nfInstances")?.as_array()?,
-        "namf-mbs-bc",
+        service,
         nextgcore_sbi::selection::Among::Fixed,
     );
     for instance in instances {
@@ -87,7 +114,7 @@ fn parse_amf_search_result(json: &Value) -> Option<DiscoveredAmf> {
             .and_then(Value::as_str)
             .map(str::to_owned);
 
-        // Prefer an ipEndPoint on the namf-mbs-bc service, then fall back to the
+        // Prefer an ipEndPoint on the service, then fall back to the
         // instance's own ipv4Addresses -- the same order the other consumers use.
         let from_service = instance
             .get("nfServices")
@@ -98,7 +125,7 @@ fn parse_amf_search_result(json: &Value) -> Option<DiscoveredAmf> {
                     .filter(|s| {
                         s.get("serviceName")
                             .and_then(Value::as_str)
-                            .is_some_and(|n| n == "namf-mbs-bc")
+                            .is_some_and(|n| n == service)
                     })
                     // #1324: the endpoint's IPv4 or IPv6 address, else the
                     // service's or the AMF's (IPv4, IPv6, FQDN), on the endpoint port.
@@ -152,7 +179,7 @@ const N2_CONTENT_ID: &str = "n2MbsSmInfo";
 
 /// What the MB-SMF hands the AMF for a broadcast session (TS 23.247 §7.3.1
 /// step 2: TMGI, N2 SM information, MBS service area), #1796.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AmfLeg {
     /// The session's TS 29.571 `MbsServiceArea`, as the consumer gave it.
     pub mbs_service_area: Value,
@@ -171,7 +198,7 @@ pub struct AmfLeg {
 /// or Modification Request Transfer as an `MBS_SES_REQ` binary part, the S-NSSAI,
 /// and the `notifyUri` the AMF reports later NG-RAN answers to.
 ///
-/// Returns the AMF's `mbsContextRef` on 201. `None` on any failure, logged:
+/// Returns the AMF's `mbsContextRef` on 201, with its answer. `None` on any failure, logged:
 /// this is best-effort relative to the session create, which has already
 /// succeeded locally by the time it runs. A failed AMF leg means the RAN does
 /// not have the session, which the caller reports rather than hides.
@@ -181,7 +208,7 @@ pub async fn context_create(
     leg: &AmfLeg,
     notify_base: &str,
     notify_token: &str,
-) -> Option<MbsContextRef> {
+) -> Option<(MbsContextRef, AmfAnswer)> {
     let request = context_create_request(tmgi, leg, notify_base, notify_token)?;
     // #1662: a service request to the AMF, so it carries the NRF-issued token.
     let client = crate::attach_oauth2(
@@ -230,8 +257,11 @@ pub async fn context_create(
             .map_or(0, Vec::len),
         json.get("operationStatus").and_then(Value::as_str)
     );
-    context_ref
+    Some((context_ref?, (json, response.http.parts)))
 }
+
+/// The JSON of an AMF's answer, and the binary parts it refers to.
+pub type AmfAnswer = (Value, Vec<nextgcore_sbi::message::SbiPart>);
 
 /// The multipart ContextCreate request (`ContextCreateReqData` and the N2 MBS SM
 /// container part), with the `notifyUri` for `notify_token` under `notify_base`.
@@ -284,33 +314,45 @@ fn setup_or_mod_request_part(
 }
 
 /// `POST /namf-mbs-bc/v1/mbs-contexts/{mbsContextRef}/update` — Namf_MBSBroadcast
-/// ContextUpdate (TS 29.518 §5.6.2.3) that starts the session at the NG-RAN nodes
-/// `ran_ids` only (TS 23.527 §8.3.2.3 step 6). Returns whether the AMF has
-/// decided on it; `false` is worth another attempt.
+/// ContextUpdate (TS 29.518 §5.6.2.3) with `session` as it is now: for some NG-RAN nodes
+/// only (TS 23.527 §8.3.2.3 step 6), or because it has changed (TS 23.247 §7.3.3 step 2).
+/// Returns the answer of an AMF that has decided on it; `None` is worth another attempt.
 pub async fn context_update(
     context: &crate::context::AmfMbsContext,
-    flows: &[crate::service_info::MbsQosFlow],
-    ran_ids: &[Value],
-) -> bool {
-    let Some(part) = setup_or_mod_request_part(flows) else {
-        return true;
+    session: &crate::context::MbsSession,
+    scope: &UpdateScope,
+) -> Option<AmfAnswer> {
+    let decided = (Value::Null, Vec::new());
+    let Some(part) = setup_or_mod_request_part(&session.qos_flows) else {
+        return Some(decided);
     };
     let path = format!(
         "/namf-mbs-bc/v1/mbs-contexts/{}/update",
         nextgcore_sbi::uri_encode::encode_query_value(&context.context_ref)
     );
-    let body = json!({
+    let mut body = json!({
         "n2MbsSmInfo": {
             "ngapIeType": "MBS_SES_REQ",
             "ngapData": { "contentId": N2_CONTENT_ID },
         },
-        "ranIdList": ran_ids,
     });
+    match scope {
+        UpdateScope::Nodes(nodes) => body["ranIdList"] = json!(nodes),
+        UpdateScope::Session {
+            service_area,
+            qos_flows,
+        } => {
+            body["n2MbsInfoChangeInd"] = json!(qos_flows);
+            if let Some(area) = session.service_area.as_ref().filter(|_| *service_area) {
+                body["mbsServiceArea"] = area.clone();
+            }
+        }
+    }
     let request = match nextgcore_sbi::message::SbiRequest::post(path).with_json_body(&body) {
         Ok(r) => r.with_part(part),
         Err(e) => {
             log::warn!("MBS: ContextUpdate body build failed: {e}");
-            return true;
+            return Some(decided);
         }
     };
     let client = crate::attach_oauth2(
@@ -324,13 +366,13 @@ pub async fn context_update(
     let outcome = match client.send_request(request).await {
         Ok(r) if (200..300).contains(&r.status) => {
             log::info!(
-                "MBS: AMF {}:{} MBS context {} is started at {} NG-RAN node(s)",
+                "MBS: AMF {}:{} MBS context {} is updated ({scope:?})",
                 context.host,
                 context.port,
                 context.context_ref,
-                ran_ids.len()
             );
-            return true;
+            let body = r.http.content.as_deref().unwrap_or("null");
+            return Some((serde_json::from_str(body).unwrap_or_default(), r.http.parts));
         }
         Ok(r) if r.status < 500 && r.status != 429 => Ok(r.status),
         Ok(r) => Err(format!("status {}", r.status)),
@@ -346,7 +388,78 @@ pub async fn context_update(
             Err(e) => e.clone(),
         }
     );
-    outcome.is_ok()
+    outcome.is_ok().then_some(decided)
+}
+
+/// `POST /namf-mbs-comm/v1/n2-messages/transfer`, Namf_MBSCommunication N2MessageTransfer
+/// (TS 29.518 §5.7.2.2): `container` for the NG-RAN nodes `nodes` of the multicast session
+/// `tmgi`. Returns whether the AMF has decided on it; `false` is worth another attempt.
+pub async fn n2_message_transfer(
+    amf: &DiscoveredAmf,
+    tmgi: &Tmgi,
+    nodes: Vec<Value>,
+    kind: &str,
+    container: Vec<u8>,
+) -> bool {
+    let body = json!({
+        "mbsSessionId": mbs_session_id_json(tmgi),
+        "n2MbsSmInfo": {
+            "ngapIeType": kind,
+            "ngapData": { "contentId": N2_CONTENT_ID },
+        },
+        "ranNodeIdList": nodes,
+    });
+    let part = nextgcore_sbi::message::SbiPart::with_content(
+        N2_CONTENT_ID,
+        nextgcore_sbi::constants::content_type::APPLICATION_NGAP,
+        bytes::Bytes::from(container),
+    );
+    let request =
+        nextgcore_sbi::message::SbiRequest::post("/namf-mbs-comm/v1/n2-messages/transfer")
+            .with_json_body(&body);
+    let request = match request {
+        Ok(r) => r.with_part(part),
+        Err(e) => {
+            log::warn!("MBS: N2MessageTransfer body build failed: {e}");
+            return true;
+        }
+    };
+    let client = crate::attach_oauth2(
+        SbiClient::new(
+            nextgcore_sbi::security::sbi_peer_client_config(&amf.host, amf.port)
+                .with_connect_timeout(Duration::from_secs(2))
+                .with_request_timeout(Duration::from_secs(3)),
+        ),
+        nextgcore_sbi::types::NfType::Amf,
+    );
+    let (said, decided) = match client.send_request(request).await {
+        Ok(r) if (200..300).contains(&r.status) => {
+            let body: Value = serde_json::from_str(r.http.content.as_deref().unwrap_or("null"))
+                .unwrap_or_default();
+            if body["result"] == "N2_INFO_TRANSFER_INITIATED" {
+                log::info!(
+                    "MBS: AMF {}:{} sends {kind} to {} NG-RAN node(s)",
+                    amf.host,
+                    amf.port,
+                    nodes.len()
+                );
+                return true;
+            }
+            (format!("result {}", body["result"]), true)
+        }
+        Ok(r) => {
+            let decided = r.status < 500 && r.status != 429;
+            (format!("status {}", r.status), decided)
+        }
+        Err(e) => (e.to_string(), false),
+    };
+    log::warn!(
+        "MBS: AMF {}:{} did not send {kind} to all of {} NG-RAN node(s): {said}",
+        amf.host,
+        amf.port,
+        nodes.len()
+    );
+    decided
 }
 
 /// How one Namf_MBSBroadcast ContextDelete ended (#1758).
@@ -529,8 +642,8 @@ mod tests {
             )
             .await;
 
-        assert_eq!(without, None, "refused 401 without a token");
-        assert_eq!(with.as_deref(), Some("ctx-1662"));
+        assert!(without.is_none(), "refused 401 without a token");
+        assert_eq!(with.expect("created").0, "ctx-1662");
         assert_eq!(
             stand_in::bearer_requests(&seen, "POST", "/namf-mbs-bc/v1/mbs-contexts"),
             1
@@ -574,7 +687,7 @@ mod tests {
             )
             .await;
 
-        assert_eq!(outcome, None);
+        assert!(outcome.is_none());
         assert_eq!(
             seen.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -635,7 +748,10 @@ mod tests {
             )
             .await;
 
-        assert_eq!(bare, None, "the AMF's gate refuses a bare ContextCreate");
+        assert!(
+            bare.is_none(),
+            "the AMF's gate refuses a bare ContextCreate"
+        );
         assert_eq!(
             after_bare, before,
             "a refused ContextCreate creates nothing"
@@ -643,8 +759,8 @@ mod tests {
         let first = first.expect("with the token amfd creates the MBS context");
         assert_eq!(after_first, before + 1);
         assert_eq!(
-            retry.as_deref(),
-            Some(first.as_str()),
+            retry.map(|(context_ref, _)| context_ref),
+            Some(first.0),
             "a retry returns the same ref"
         );
         assert_eq!(sessions(), before + 1, "and creates no second context");
@@ -1535,7 +1651,7 @@ mod tests {
                 ],
             }]
         });
-        let amf = parse_amf_search_result(&json).expect("an AMF must be selected");
+        let amf = parse_amf_search_result(&json, "namf-mbs-bc").expect("an AMF must be selected");
         assert_eq!(amf.host, "10.0.0.2");
         assert_eq!(amf.port, 8888, "the namf-mbs-bc endpoint, not namf-comm's");
         assert_eq!(amf.nf_instance_id.as_deref(), Some("amf-1"));
@@ -1548,7 +1664,7 @@ mod tests {
         let json = json!({
             "nfInstances": [{ "nfInstanceId": "amf-2", "ipv4Addresses": ["10.0.0.9"] }]
         });
-        let amf = parse_amf_search_result(&json).expect("an AMF must be selected");
+        let amf = parse_amf_search_result(&json, "namf-mbs-bc").expect("an AMF must be selected");
         assert_eq!((amf.host.as_str(), amf.port), ("10.0.0.9", 80));
     }
 
@@ -1557,11 +1673,11 @@ mod tests {
     /// area, so no AMF is better than a guessed one.
     #[test]
     fn discovery_yields_none_rather_than_a_default_address() {
-        assert!(parse_amf_search_result(&json!({ "nfInstances": [] })).is_none());
-        assert!(parse_amf_search_result(&json!({})).is_none());
+        let parse = |json| parse_amf_search_result(&json, "namf-mbs-bc");
+        assert!(parse(json!({ "nfInstances": [] })).is_none());
+        assert!(parse(json!({})).is_none());
         assert!(
-            parse_amf_search_result(&json!({ "nfInstances": [{ "nfInstanceId": "amf-3" }] }))
-                .is_none(),
+            parse(json!({ "nfInstances": [{ "nfInstanceId": "amf-3" }] })).is_none(),
             "an instance with no address at all must not be selected"
         );
     }
@@ -1693,7 +1809,7 @@ mod tests {
             host: amf.host.clone(),
             port: amf.port,
             nf_instance_id: None,
-            context_ref,
+            context_ref: context_ref.0,
             notify_token: String::new(),
             tmgi: None,
         };
@@ -2458,7 +2574,7 @@ mod tests_peer_host_kind_1324 {
     fn a_peer_at_any_host_type_is_resolved() {
         for host in SAMPLE_HOSTS {
             let r = sample_search_result("AMF", "namf-mbs-bc", host, 7797);
-            let amf = parse_amf_search_result(&r).expect("an AMF");
+            let amf = parse_amf_search_result(&r, "namf-mbs-bc").expect("an AMF");
             assert_eq!((amf.host, amf.port), (dialled_host(host), 7797));
         }
     }

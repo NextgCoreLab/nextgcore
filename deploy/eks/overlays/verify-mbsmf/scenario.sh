@@ -26,6 +26,12 @@
 #                             sets up the association and restores the session.
 #   deletion-retry     #3122  The stand-in MB-UPF does not answer a Session Deletion: it is sent
 #                             again until it does.
+#   ran-tunnels        #3118  Two gNBs name their tunnels, one in its answer to the setup and one in a
+#                             transport request (#3119): the stand-in MB-UPF is told of both. What
+#                             it refuses is a failure for the gNB, and lost gNBs are taken out.
+#   session-change     #3109  The AF makes a session inactive and active and changes a rate: so it is
+#                             at the MB-UPF, and one that this refuses is not changed. The AMF
+#                             gets the new area of a broadcast session.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.
@@ -39,6 +45,7 @@ set -uo pipefail
 CASE="${VERIFY_CASE:-all}"
 CASES="qos-flows bad-service-info own-events immediate-report one-time expiry session-restart"
 CASES+=" transport-request n4mb no-mb-upf ingress mb-upf-restart deletion-retry"
+CASES+=" ran-tunnels session-change"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
