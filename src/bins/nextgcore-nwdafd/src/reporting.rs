@@ -31,6 +31,9 @@ pub struct EvtReq {
     /// `monDur` as received: "it shall be present in the subscription response".
     #[serde(default)]
     pub mon_dur: Option<String>,
+    /// `immRep`: the answer to the subscription has the reports (#2884).
+    #[serde(default)]
+    pub imm_rep: Option<bool>,
 }
 
 /// TS 29.508 `NotificationMethod`.
@@ -156,6 +159,9 @@ impl AnalyticsSubscription {
         if let Some(period) = self.evt_req.rep_period_secs {
             obj.insert("repPeriod".into(), json!(period));
         }
+        if let Some(immediate) = self.evt_req.imm_rep {
+            obj.insert("immRep".into(), json!(immediate));
+        }
         (!obj.is_empty()).then_some(Value::Object(obj))
     }
 }
@@ -199,7 +205,15 @@ pub fn parse_evt_req(evt_req: &Value) -> Result<(EvtReq, u64), Refusal> {
         }
     };
     let rep_period_secs = parse_period(evt_req, "repPeriod")?;
+    let imm_rep = match evt_req.get("immRep") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_bool()
+                .ok_or_else(|| incorrect("evtReq.immRep is not a boolean"))?,
+        ),
+    };
     let parsed = EvtReq {
+        imm_rep,
         notif_method,
         rep_period_secs,
         mon_dur,

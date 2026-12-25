@@ -1713,16 +1713,31 @@ pub(crate) fn handle_subscription_create_with_ctx(
     if let Some(refused) = refuse_without_data(context, &subscription) {
         return refused;
     }
-    let echo = events_subscription_echo(&subscription);
+    let mut echo = events_subscription_echo(&subscription);
+    let mut told = Vec::new();
+    if subscription.evt_req.imm_rep == Some(true) {
+        let (reports, levels) =
+            crate::notification_dispatcher::first_reports(context, &mut subscription);
+        if !reports.is_empty() {
+            echo["eventNotifications"] = serde_json::Value::Array(reports);
+        }
+        told = levels;
+    }
 
     match context.add_subscription(subscription) {
-        Some(sub_id) => SbiResponse::with_status(201)
-            .with_header(
-                "Location",
-                format!("/nnwdaf-eventssubscription/v1/subscriptions/{sub_id}"),
-            )
-            .with_json_body(&echo)
-            .unwrap_or_else(|_| SbiResponse::with_status(201)),
+        Some(sub_id) => {
+            // The stored one: `note_levels` compares the revision, which it has got now.
+            if let Some(stored) = context.get_subscription(&sub_id) {
+                context.note_levels(&stored, &told);
+            }
+            SbiResponse::with_status(201)
+                .with_header(
+                    "Location",
+                    format!("/nnwdaf-eventssubscription/v1/subscriptions/{sub_id}"),
+                )
+                .with_json_body(&echo)
+                .unwrap_or_else(|_| SbiResponse::with_status(201))
+        }
         None => subscription_limit_reached(),
     }
 }
@@ -1965,6 +1980,12 @@ pub fn handle_ml_prov_subscription_create_with_ctx(
     let mut sub = MlProvSubscription::from_parsed(subscription_id.clone(), parsed);
     sub.consumer_id = nwdaf_consumer_of(request);
     sub.owner = owner;
+    let mut body = ml_prov_representation(&sub, failed);
+    if data["eventReq"]["immRep"] == true {
+        if let Some(reports) = first_model_reports(context, &mut sub) {
+            body["mLEventNotifs"] = reports;
+        }
+    }
 
     match context.add_ml_prov_subscription(sub.clone()) {
         Some(sub_id) => SbiResponse::with_status(201)
@@ -1972,10 +1993,32 @@ pub fn handle_ml_prov_subscription_create_with_ctx(
                 "Location",
                 format!("/nnwdaf-mlmodelprovision/v1/subscriptions/{sub_id}"),
             )
-            .with_json_body(&ml_prov_representation(&sub, failed))
+            .with_json_body(&body)
             .unwrap_or_else(|_| SbiResponse::with_status(201)),
         None => subscription_limit_reached(),
     }
+}
+
+/// #2884: `mLEventNotifs` for the answer to a new subscription with `immRep`; `sub` then
+/// counts as told of the active model. `None` when there is no model to give, and while a
+/// federated learning server runs: its models go out through the dispatcher only.
+fn first_model_reports(
+    context: &NwdafContext,
+    sub: &mut MlProvSubscription,
+) -> Option<serde_json::Value> {
+    if !crate::role::current().serves_mtlf() {
+        return None;
+    }
+    #[cfg(feature = "hfl")]
+    if context.fl_server().is_some() {
+        return None;
+    }
+    let model = context.current_model_version()?;
+    let base_uri = context.sbi_base_uri();
+    let mut body = crate::ml_service::build_ml_model_prov_notif_body(sub, &base_uri, &model)?;
+    sub.notified = true;
+    sub.delivered_sha256 = Some(model.sha256.clone());
+    Some(body[0]["eventNotifs"].take())
 }
 
 /// Handle `PUT /nnwdaf-mlmodelprovision/v1/subscriptions/{id}` — replace an

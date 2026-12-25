@@ -22,7 +22,8 @@ change of the load counts), confident (statistics have a confidence), cpu (the l
 the CPU usage), mean (no prediction, so no confidence), oracle (predicts any period), silent
 (drops the threshold without notice), lenient (takes a subscription without a threshold),
 forgetful (has no evtReq in its answer),
-mixed (takes a period over the present), terse (does not show the filters), blind (never has data)."""
+mixed (takes a period over the present), terse (does not show the filters),
+later (has no report in its answer), blind (never has data)."""
 import json, os, sys
 STATE, BREAK = os.environ['STUB_STATE'], os.environ['STUB_BREAK']
 asked = int(open(STATE).read()) if os.path.exists(STATE) else 0
@@ -51,6 +52,9 @@ if '/nnwdaf-eventssubscription/' in url:
     if 'offsetPeriod' in extra:
         shown = {'event': 'NF_LOAD'} if BREAK == 'terse' else event
         answer(201, {'subscriptionId': 'sub-1', 'eventSubscriptions': [shown]})
+    if sub.get('evtReq', {}).get('immRep'):
+        report = {'event': 'NF_LOAD', 'nfLoadLevelInfos': [{'nfLoadLevelAverage': 1}]}
+        answer(201, {'subscriptionId': 'sub-1', **({} if BREAK == 'later' else {'eventNotifications': [report]})})
     if 'evtReq' in sub:
         if not sub['evtReq'] and BREAK != 'lenient':
             answer(400, {'status': 400, 'cause': 'MANDATORY_IE_MISSING'})
@@ -79,8 +83,8 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" \
     OUT="${T}/$1" POLL_SECONDS=0 "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 5 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
-for c in statistics prediction thresholds reporting scope; do
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 6 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+for c in statistics prediction thresholds reporting scope immediate; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -100,6 +104,7 @@ lenient reporting
 forgetful reporting
 mixed scope
 terse scope
+later immediate
 blind statistics prediction
 FAULTS
 
