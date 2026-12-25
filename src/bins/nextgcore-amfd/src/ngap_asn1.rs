@@ -3393,6 +3393,14 @@ pub fn build_ue_context_release_command_ids_asn1(
     }
 }
 
+/// What a UE CONTEXT MODIFICATION REQUEST changes.
+pub enum UeContextChange<'a> {
+    /// The UE-AMBR, downlink and uplink, in bit/s.
+    UeAmbr(u64, u64),
+    /// K_gNB, with the UE security capabilities (TS 33.501 §6.9.4.4).
+    AsKey(&'a [u8; 32], &'a UeSecurityCapabilities),
+}
+
 /// Build a UE CONTEXT MODIFICATION REQUEST (AMF -> NG-RAN, TS 38.413 §9.2.2.7)
 /// carrying a new UE Aggregate Maximum Bit Rate (§9.3.1.58), with the generated
 /// codec (#1776).
@@ -3406,7 +3414,7 @@ pub fn build_ue_context_release_command_ids_asn1(
 pub fn build_ue_context_modification_request_asn1(
     amf_ue_ngap_id: u64,
     ran_ue_ngap_id: u32,
-    ue_ambr: (u64, u64),
+    change: &UeContextChange,
 ) -> Option<Vec<u8>> {
     use ngap_gen::{
         ProtocolIE_ID, UEContextModificationRequest, UEContextModificationRequestProtocolIEs,
@@ -3414,13 +3422,6 @@ pub fn build_ue_context_modification_request_asn1(
         UEContextModificationRequestProtocolIEs_EntryValue as Ie, NGAP_PDU,
     };
 
-    let (dl, ul) = ue_ambr;
-    if dl > MAX_BIT_RATE || ul > MAX_BIT_RATE {
-        log::error!(
-            "Failed to encode UEContextModificationRequest: UE AMBR {dl}/{ul} past {MAX_BIT_RATE}"
-        );
-        return None;
-    }
     let reject = ngap_gen::Criticality(ngap_gen::Criticality::REJECT);
     let ignore = ngap_gen::Criticality(ngap_gen::Criticality::IGNORE);
     let entry = |id: u16, criticality: &ngap_gen::Criticality, value: Ie| Entry {
@@ -3428,7 +3429,7 @@ pub fn build_ue_context_modification_request_asn1(
         criticality: criticality.clone(),
         value,
     };
-    let ies = vec![
+    let mut ies = vec![
         entry(
             ngap_gen::ID_AMF_UE_NGAP_ID,
             &reject,
@@ -3439,7 +3440,16 @@ pub fn build_ue_context_modification_request_asn1(
             &reject,
             Ie::Id_RAN_UE_NGAP_ID(ngap_gen::RAN_UE_NGAP_ID(ran_ue_ngap_id)),
         ),
-        entry(
+    ];
+    match *change {
+        UeContextChange::UeAmbr(dl, ul) if dl > MAX_BIT_RATE || ul > MAX_BIT_RATE => {
+            log::error!(
+                "Failed to encode UEContextModificationRequest: UE AMBR {dl}/{ul} past \
+                 {MAX_BIT_RATE}"
+            );
+            return None;
+        }
+        UeContextChange::UeAmbr(dl, ul) => ies.push(entry(
             ngap_gen::ID_UE_AGGREGATE_MAXIMUM_BIT_RATE,
             &ignore,
             Ie::Id_UEAggregateMaximumBitRate(ngap_gen::UEAggregateMaximumBitRate {
@@ -3447,8 +3457,23 @@ pub fn build_ue_context_modification_request_asn1(
                 ue_aggregate_maximum_bit_rate_ul: ngap_gen::BitRate(ul),
                 ie_extensions: None,
             }),
-        ),
-    ];
+        )),
+        UeContextChange::AsKey(key, capabilities) => {
+            ies.push(entry(
+                ngap_gen::ID_SECURITY_KEY,
+                &reject,
+                Ie::Id_SecurityKey(ngap_gen::SecurityKey(bitvec::vec::BitVec::<
+                    u8,
+                    bitvec::order::Msb0,
+                >::from_slice(key))),
+            ));
+            ies.push(entry(
+                ngap_gen::ID_UE_SECURITY_CAPABILITIES,
+                &reject,
+                Ie::Id_UESecurityCapabilities(generated_ue_security_capabilities(capabilities)),
+            ));
+        }
+    }
     let pdu = NGAP_PDU::InitiatingMessage(ngap_gen::InitiatingMessage {
         procedure_code: ngap_gen::ProcedureCode(ngap_gen::ID_UE_CONTEXT_MODIFICATION),
         criticality: reject.clone(),
@@ -16470,7 +16495,11 @@ mod object_set_conformance_tests {
         check(
             "UE Context Modification Request",
             "UEContextModificationRequestIEs",
-            build_ue_context_modification_request_asn1(1, 2, (1_000_000, 500_000)),
+            build_ue_context_modification_request_asn1(
+                1,
+                2,
+                &UeContextChange::UeAmbr(1_000_000, 500_000),
+            ),
             &[10, 85, 110],
         );
         check(

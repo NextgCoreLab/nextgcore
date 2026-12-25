@@ -28,7 +28,7 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasher;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use crate::pfcp_path::{PFCP_N1_MAX_RETRANSMIT, PFCP_T1_DURATION};
@@ -266,14 +266,15 @@ impl ResponseCache {
         }
     }
 
-    /// Forget every kept response: the peer's requests from here on belong to a new
-    /// association (a new Setup, or a restart detected), so a request matching one
-    /// of the old ones is the new incarnation's and is handled, not answered with
-    /// what its predecessor was told. Pending ones go too: their responses are
-    /// still sent, but not kept. The request in flight is unaffected.
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
+    /// Forget the kept responses to the peers `from` names: their requests from here
+    /// on belong to a new association (a new Setup, or a restart detected), so a
+    /// request matching one of the old ones is the new incarnation's and is handled,
+    /// not answered with what its predecessor was told. Pending ones go too: their
+    /// responses are still sent, but not kept. The request in flight is unaffected,
+    /// and so is every other CP function (#2760).
+    pub fn forget(&mut self, from: impl Fn(IpAddr) -> bool) {
+        self.entries.retain(|(peer, _), _| !from(peer.ip()));
+        self.order.retain(|((peer, _), _, _)| !from(peer.ip()));
     }
 
     /// How many insertion-order items are held (test accessor, #1898).
@@ -456,7 +457,7 @@ mod tests {
         answer(&mut c, peer(8805), 1, b"old", &node_response(1, 0));
         c.begin(peer(8805), 2, b"setup");
         c.record(peer(8805), &node_response(2, 0));
-        c.clear();
+        c.forget(|_| true);
         c.finish(true, Instant::now());
         let now = Instant::now();
         assert!(c.replay(peer(8805), 1, b"old", now).is_none());
@@ -595,7 +596,7 @@ mod tests {
         c.begin(peer(8805), 4, b"deletion");
         c.defer(peer(8805), &session_response(4));
         c.finish(true, Instant::now());
-        c.clear();
+        c.forget(|_| true);
         c.record(peer(8805), &session_response(4));
         assert!(c
             .replay(peer(8805), 4, b"deletion", Instant::now())

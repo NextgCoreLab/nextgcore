@@ -111,6 +111,7 @@ async fn gnb(server: &mut NgapServer) {
             s_nssai: Vec::new(),
         }],
     }];
+    session.gnb.state.ng_setup_success = true;
     session.gnb.num_of_supported_ta_list = 1;
     server.sessions.write().await.insert(GNB_ASSOC, session);
 }

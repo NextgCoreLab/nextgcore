@@ -3,10 +3,12 @@
 //! Port of src/nssf/context.c - NSSF context with NSI list and Home list
 
 use crate::availability::{self, Area, Entry};
+use crate::home_nssf::{HomeAnswers, NsiInformation};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 /// S-NSSAI (Single Network Slice Selection Assistance Information)
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -143,41 +145,6 @@ impl NssfNsi {
             nsi_id: uuid::Uuid::new_v4().to_string(),
             s_nssai: SNssai::new(sst, sd),
         }
-    }
-}
-
-/// NSSF Home network context
-/// Port of nssf_home_t from context.h
-#[derive(Debug, Clone)]
-pub struct NssfHome {
-    pub id: u64,
-    pub plmn_id: PlmnId,
-    pub s_nssai: SNssai,
-    pub nrf_id: Option<String>,
-    pub nsi_id: Option<String>,
-    /// Associated stream ID for SBI operations
-    pub stream_id: Option<u64>,
-}
-
-impl NssfHome {
-    pub fn new(id: u64, plmn_id: PlmnId, s_nssai: SNssai) -> Self {
-        Self {
-            id,
-            plmn_id,
-            s_nssai,
-            nrf_id: None,
-            nsi_id: None,
-            stream_id: None,
-        }
-    }
-
-    pub fn set_nrf_info(&mut self, nrf_id: &str, nsi_id: &str) {
-        self.nrf_id = Some(nrf_id.to_string());
-        self.nsi_id = Some(nsi_id.to_string());
-    }
-
-    pub fn has_nrf_info(&self) -> bool {
-        self.nrf_id.is_some() && self.nsi_id.is_some()
     }
 }
 
@@ -380,12 +347,12 @@ pub fn availability_info_from_doc(nf_id: &str, doc: serde_json::Value) -> NssaiA
 pub struct NssfContext {
     /// NSI list (by pool ID)
     nsi_list: RwLock<HashMap<u64, NssfNsi>>,
-    /// Home list (by pool ID)
-    home_list: RwLock<HashMap<u64, NssfHome>>,
+    /// Where the NSSFs of home PLMNs are (`nssf.home_nssf`)
+    home_nssfs: RwLock<Vec<(PlmnId, (String, u16))>>,
+    /// What they answered
+    home_answers: RwLock<HomeAnswers>,
     /// S-NSSAI -> NSI ID hash for quick lookup
     snssai_hash: RwLock<HashMap<(u8, Option<u32>), u64>>,
-    /// (PLMN ID, S-NSSAI) -> Home ID hash for quick lookup
-    home_hash: RwLock<HashMap<(String, String, u8, Option<u32>), u64>>,
     /// NSSAI availability per NF instance ID (B24.4)
     pub(crate) nssai_availability: RwLock<HashMap<String, NssaiAvailabilityInfo>>,
     /// Availability-change subscriptions by subscriptionId (TS 29.531 §5.2.2.5)
@@ -406,8 +373,6 @@ pub struct NssfContext {
     per_plmn_snssai_restrictions: RwLock<HashMap<(String, String), Vec<SNssai>>>,
     /// Next NSI ID
     next_nsi_id: AtomicUsize,
-    /// Next Home ID
-    next_home_id: AtomicUsize,
     /// Maximum number of NF instances (pool size)
     max_num_of_nf: usize,
     /// Context initialized flag
@@ -426,16 +391,15 @@ impl NssfContext {
     pub fn new() -> Self {
         Self {
             nsi_list: RwLock::new(HashMap::new()),
-            home_list: RwLock::new(HashMap::new()),
+            home_nssfs: RwLock::default(),
+            home_answers: RwLock::default(),
             snssai_hash: RwLock::new(HashMap::new()),
-            home_hash: RwLock::new(HashMap::new()),
             nssai_availability: RwLock::new(HashMap::new()),
             subscriptions: RwLock::new(HashMap::new()),
             target_amf_set: RwLock::new(None),
             plmn_supported_snssai_restriction: RwLock::new(None),
             per_plmn_snssai_restrictions: RwLock::new(HashMap::new()),
             next_nsi_id: AtomicUsize::new(1),
-            next_home_id: AtomicUsize::new(1),
             max_num_of_nf: 0,
             initialized: AtomicBool::new(false),
             state_path: None,
@@ -570,7 +534,6 @@ impl NssfContext {
             return;
         }
         self.nsi_remove_all();
-        self.home_remove_all();
         self.initialized.store(false, Ordering::SeqCst);
         log::info!("NSSF context finalized");
     }
@@ -646,100 +609,36 @@ impl NssfContext {
         false
     }
 
-    // Home management
+    // The home NSSFs and their answers
 
-    pub fn home_add(&self, plmn_id: &PlmnId, s_nssai: &SNssai) -> Option<NssfHome> {
-        let mut home_list = self.home_list.write().ok()?;
-        let mut home_hash = self.home_hash.write().ok()?;
-
-        if home_list.len() >= self.max_num_of_nf {
-            log::error!(
-                "Maximum number of Home contexts [{}] reached",
-                self.max_num_of_nf
-            );
-            return None;
-        }
-
-        let id = self.next_home_id.fetch_add(1, Ordering::SeqCst) as u64;
-        let home = NssfHome::new(id, plmn_id.clone(), s_nssai.clone());
-
-        let key = (
-            plmn_id.mcc.clone(),
-            plmn_id.mnc.clone(),
-            s_nssai.sst,
-            s_nssai.sd,
-        );
-        home_hash.insert(key, id);
-        home_list.insert(id, home.clone());
-
-        log::debug!(
-            "NSSF Home added (id={}, plmn={}{}, sst={}, sd={:?})",
-            id,
-            plmn_id.mcc,
-            plmn_id.mnc,
-            s_nssai.sst,
-            s_nssai.sd
-        );
-        Some(home)
-    }
-
-    pub fn home_remove(&self, id: u64) -> Option<NssfHome> {
-        let mut home_list = self.home_list.write().ok()?;
-        let mut home_hash = self.home_hash.write().ok()?;
-
-        if let Some(home) = home_list.remove(&id) {
-            let key = (
-                home.plmn_id.mcc.clone(),
-                home.plmn_id.mnc.clone(),
-                home.s_nssai.sst,
-                home.s_nssai.sd,
-            );
-            home_hash.remove(&key);
-            log::debug!("NSSF Home removed (id={id})");
-            return Some(home);
-        }
-        None
-    }
-
-    pub fn home_remove_all(&self) {
-        if let (Ok(mut home_list), Ok(mut home_hash)) =
-            (self.home_list.write(), self.home_hash.write())
-        {
-            home_list.clear();
-            home_hash.clear();
+    /// Configure where the NSSFs of home PLMNs are: `nssf.home_nssf`, in its order.
+    pub fn set_home_nssfs(&self, list: Vec<(PlmnId, (String, u16))>) {
+        if let Ok(mut nssfs) = self.home_nssfs.write() {
+            *nssfs = list;
         }
     }
 
-    pub fn home_find(&self, plmn_id: &PlmnId, s_nssai: &SNssai) -> Option<NssfHome> {
-        // Lock order home_list < home_hash (matches home_add/home_remove); taking
-        // home_hash first would be an AB-BA deadlock vs home_add (live under
-        // concurrent SBI reads in nssf_nnssf_nsselection_handle_get_from_amf_or_vnssf).
-        let home_list = self.home_list.read().ok()?;
-        let home_hash = self.home_hash.read().ok()?;
-        let key = (
-            plmn_id.mcc.clone(),
-            plmn_id.mnc.clone(),
-            s_nssai.sst,
-            s_nssai.sd,
-        );
-        home_hash
-            .get(&key)
-            .and_then(|&id| home_list.get(&id).cloned())
+    pub fn home_nssf_addresses(&self, plmn: &PlmnId) -> Vec<(String, u16)> {
+        let of_plmn = |list: &Vec<(PlmnId, (String, u16))>| {
+            let own = list.iter().filter(|(p, _)| p == plmn);
+            own.map(|(_, address)| address.clone()).collect()
+        };
+        self.home_nssfs
+            .read()
+            .map(|l| of_plmn(&l))
+            .unwrap_or_default()
     }
 
-    pub fn home_find_by_id(&self, id: u64) -> Option<NssfHome> {
-        let home_list = self.home_list.read().ok()?;
-        home_list.get(&id).cloned()
+    /// The answer of the home NSSF for this S-NSSAI, if there is a recent one.
+    pub fn home_answer(&self, plmn: &PlmnId, snssai: &SNssai) -> Option<NsiInformation> {
+        let answers = self.home_answers.read().ok()?;
+        answers.get(plmn, snssai, Instant::now())
     }
 
-    pub fn home_update(&self, home: &NssfHome) -> bool {
-        if let Ok(mut home_list) = self.home_list.write() {
-            if let Some(existing) = home_list.get_mut(&home.id) {
-                *existing = home.clone();
-                return true;
-            }
+    pub fn keep_home_answer(&self, plmn: &PlmnId, snssai: &SNssai, info: NsiInformation) {
+        if let Ok(mut answers) = self.home_answers.write() {
+            answers.put(plmn, snssai, info, Instant::now(), self.max_num_of_nf);
         }
-        false
     }
 
     // NSSAI Availability management (B24.4)
@@ -1101,8 +1000,9 @@ impl NssfContext {
         self.nsi_list.read().map(|l| l.len()).unwrap_or(0)
     }
 
+    #[cfg(test)]
     pub fn home_count(&self) -> usize {
-        self.home_list.read().map(|l| l.len()).unwrap_or(0)
+        self.home_answers.read().map(|l| l.len()).unwrap_or(0)
     }
 }
 
@@ -1249,24 +1149,6 @@ mod tests {
 
         ctx.nsi_remove(nsi.id);
         assert_eq!(ctx.nsi_count(), 0);
-    }
-
-    #[test]
-    fn test_home_add_remove() {
-        let mut ctx = NssfContext::new();
-        ctx.init(100);
-
-        let plmn_id = PlmnId::new("001", "01");
-        let s_nssai = SNssai::new(1, Some(0x010203));
-        let home = ctx.home_add(&plmn_id, &s_nssai).unwrap();
-        assert_eq!(home.plmn_id.mcc, "001");
-        assert_eq!(ctx.home_count(), 1);
-
-        let found = ctx.home_find(&plmn_id, &s_nssai);
-        assert!(found.is_some());
-
-        ctx.home_remove(home.id);
-        assert_eq!(ctx.home_count(), 0);
     }
 
     #[test]

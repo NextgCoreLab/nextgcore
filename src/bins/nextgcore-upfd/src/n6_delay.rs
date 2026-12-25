@@ -315,7 +315,7 @@ struct Probe {
 pub type StampProbe = (u32, SocketAddr, [u8; STAMP_LEN]);
 
 /// The monitor: what to measure, the outstanding probes, and the statistics.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct N6DelayMonitor {
     controls: BTreeMap<u16, N6Control>,
     state: HashMap<(u16, IpAddr), Endpoint>,
@@ -797,7 +797,10 @@ pub async fn run_n6_delay_measurement(
 ) {
     use std::sync::atomic::Ordering;
     use tokio::net::UdpSocket;
-    dp.n6_delay.lock().unwrap().set_probe_interval(interval);
+    dp.n6_delay
+        .lock()
+        .unwrap()
+        .set_all(|m| m.set_probe_interval(interval));
     let v4 = match UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).await {
         Ok(s) => Some(std::sync::Arc::new(s)),
         Err(e) => {
@@ -822,17 +825,17 @@ pub async fn run_n6_delay_measurement(
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 };
-                let reports = dp.n6_delay.lock().unwrap().on_reply(
-                    from,
-                    &buf[..n],
-                    Instant::now(),
-                    SystemTime::now(),
-                );
-                if !reports.is_empty() {
-                    dp.send_report_event(crate::data_plane::UpfReportEvent::N6DelayReport {
-                        reports,
-                    });
-                }
+                // A probe is matched by its sequence number, address and time, so a
+                // reflection is the one CP function's whose probe it answers.
+                let (now, wall) = (Instant::now(), SystemTime::now());
+                let due: Vec<_> = dp
+                    .n6_delay
+                    .lock()
+                    .unwrap()
+                    .iter_mut()
+                    .map(|(cp, m)| (cp.clone(), m.on_reply(from, &buf[..n], now, wall)))
+                    .collect();
+                send_reports(&dp, due);
             }
         });
     }
@@ -843,11 +846,13 @@ pub async fn run_n6_delay_measurement(
         if dp.shutdown.load(Ordering::Relaxed) {
             break;
         }
-        let (probes, reports) = dp
-            .n6_delay
-            .lock()
-            .unwrap()
-            .round(Instant::now(), SystemTime::now());
+        let (mut probes, mut due) = (Vec::new(), Vec::new());
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        for (cp, m) in dp.n6_delay.lock().unwrap().iter_mut() {
+            let (p, reports) = m.round(now, wall);
+            probes.extend(p);
+            due.push((cp.clone(), reports));
+        }
         for (_, to, pkt) in probes {
             let sock = if to.is_ipv4() { &v4 } else { &v6 };
             if let Some(s) = sock {
@@ -856,8 +861,18 @@ pub async fn run_n6_delay_measurement(
                 }
             }
         }
+        send_reports(&dp, due);
+    }
+}
+
+/// Hand each CP function's reports to the PFCP layer (#2760).
+fn send_reports(
+    dp: &crate::data_plane::DataPlane,
+    due: Vec<(crate::per_cp::CpNodeId, Vec<N6DelayMeasurementReport>)>,
+) {
+    for (cp, reports) in due {
         if !reports.is_empty() {
-            dp.send_report_event(crate::data_plane::UpfReportEvent::N6DelayReport { reports });
+            dp.send_report_event(crate::data_plane::UpfReportEvent::N6DelayReport { cp, reports });
         }
     }
 }

@@ -49,6 +49,8 @@ proptest.workspace = true
 p256 = { workspace = true, features = ["ecdsa"] }
 # nextgsim#480: the demo's T8 delivery line is asserted from the captured log.
 nextgcore-core = { workspace = true, features = ["test-log"] }
+# #3024: an AF with a certificate of its own CA.
+rcgen = "0.13"
 
 [lints]
 workspace = true

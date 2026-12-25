@@ -1,0 +1,117 @@
+# The UPF under test: a copy of the base UPF Deployment as the 5G profile renders it, under its own
+# name, so the base SMF does not know it and only the peers may set up an association. With
+# ENABLE_DATAPLANE=true deploy-eks.sh swaps it like the base one, with the privileges and the
+# wrapper.sh of that (PROFILE_DATAPLANE_DEPLOYMENT="upf verify-upf" in profiles/demo/profile.env).
+# test-scenario.sh compares the two.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: verify-upf
+  namespace: nextg-system
+  labels:
+    app.kubernetes.io/name: verify-upf
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: verify-upf
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: verify-upf
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      containers:
+        - name: upf
+          image: nextgcore-rust/upf:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/nf-binary"]
+          args:
+            - "-c"
+            - "/etc/nextgcore/upf.yaml"
+            - "--pfcp-addr"
+            - "0.0.0.0"
+            - "--gtpu-addr"
+            - "0.0.0.0"
+            - "--no-dataplane"
+          env:
+            - name: RUST_LOG
+              value: info
+            - name: RUST_BACKTRACE
+              value: "1"
+            - name: UPF_PFCP_ALLOWED_PEERS
+              value: upf-peer.nextg-system.svc.cluster.local,upf-peer-b.nextg-system.svc.cluster.local
+            - name: NEXTGCORE_METRICS_BIND
+              value: 0.0.0.0
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          ports:
+            - containerPort: 2152
+              name: gtpu
+              protocol: UDP
+            - containerPort: 8805
+              name: pfcp
+              protocol: UDP
+            - containerPort: 9090
+              name: metrics
+          readinessProbe:
+            tcpSocket:
+              port: 9090
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nextgcore/upf.yaml
+              subPath: upf.yaml
+              readOnly: true
+            - name: logs
+              mountPath: /var/log/nextgcore
+            - name: script
+              mountPath: /verify
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: nextgcore-configs
+        - name: logs
+          emptyDir: {}
+        - name: script
+          configMap:
+            name: verify-upf-peer
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: verify-upf
+  namespace: nextg-system
+  labels:
+    app.kubernetes.io/name: verify-upf
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  # Headless: its name is the pod's address, which PFCP and GTP-U are bound to.
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: verify-upf
+  ports:
+    - {name: gtpu, port: 2152, protocol: UDP}
+    - {name: pfcp, port: 8805, protocol: UDP}
+    - {name: metrics, port: 9090, protocol: TCP}

@@ -18,37 +18,14 @@
 //! `UserLocation` cannot leave it out (`ncgi` is mandatory in `NrLocation`), so
 //! such a subscription gets the individual attributes whatever it negotiated.
 
+use crate::t8_features::{common, EN_NB1, MONITORING_EVENT};
 use serde_json::{json, Value};
-
-/// The T8 Monitoring Event features this NEF supports (TS 29.122 §5.3.4), as a
-/// bitmask with feature 1 in the lowest bit (TS 29.571 `SupportedFeatures`):
-/// Loss_of_connectivity_notification (1), Ue-reachability_notification (2),
-/// Location_notification (3) and enNB1 (31), whose only effect in this API is
-/// `LocationInfo.userLocation`.
-const SUPPORTED: u64 = 0b111 | EN_NB1;
-const EN_NB1: u64 = 1 << 30;
-
-/// The features common to the `supportedFeatures` of `subscription` (a create
-/// body) and this NEF: `None` when it offers none, `Err` for a value that is no
-/// TS 29.571 `SupportedFeatures`.
-pub(crate) fn negotiated(subscription: &Value) -> Result<Option<u64>, String> {
-    let offered = match subscription.get("supportedFeatures") {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::String(s)) if s.bytes().all(|b| b.is_ascii_hexdigit()) => s,
-        Some(_) => return Err("must be a hexadecimal string (TS 29.571)".to_string()),
-    };
-    // Every feature this NEF knows is in the last 16 digits.
-    let low = &offered[offered.len().saturating_sub(16)..];
-    Ok(Some(
-        u64::from_str_radix(low, 16).unwrap_or_default() & SUPPORTED,
-    ))
-}
 
 /// Whether the stored create body `raw` negotiated `enNB1`.
 pub(crate) fn en_nb1(raw: &str) -> bool {
     serde_json::from_str::<Value>(raw)
         .ok()
-        .and_then(|v| negotiated(&v).ok().flatten())
+        .and_then(|v| common(&v, MONITORING_EVENT).ok().flatten())
         .is_some_and(|features| features & EN_NB1 != 0)
 }
 
@@ -181,6 +158,7 @@ mod tests {
     /// digit from the right.
     #[test]
     fn features_are_the_common_ones_2636() {
+        let negotiated = |body: &Value| common(body, MONITORING_EVENT);
         let of = |f: Value| negotiated(&json!({ "supportedFeatures": f }));
         assert_eq!(negotiated(&json!({})), Ok(None));
         assert_eq!(of(json!("40000000")), Ok(Some(0x4000_0000)));

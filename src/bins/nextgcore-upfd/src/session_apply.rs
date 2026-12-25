@@ -393,9 +393,7 @@ fn apply_update_far(far: &mut data_plane::DataPlaneFar, u: &crate::n4_build::Par
 
 /// Handle PFCP session events (connect PFCP to data plane)
 pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessionEvent) {
-    use data_plane::{
-        DataPlaneBar, DataPlanePdr, DataPlaneQer, DataPlaneUrr, FAR_ACTION_FORW, GTPU_PORT,
-    };
+    use data_plane::{DataPlaneBar, DataPlanePdr, DataPlaneQer, DataPlaneUrr, GTPU_PORT};
     use std::net::IpAddr;
     use std::sync::Arc;
 
@@ -418,188 +416,173 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 "PFCP Session Established: UPF_SEID={upf_seid:#x}, SMF_SEID={smf_seid:#x}, UE={ue_ipv4:?}, UL_TEID={ul_teid:#x}, DL_TEID={dl_teid:#x}"
             );
 
-            // #1450: an I-UPF's session need not name the UE's address (TS 29.244
-            // Table 7.5.2.2-2: the UE IP Address is conditional in the PDI); it is
-            // one that forwards over a GTP-U tunnel toward the PSA.
-            let iupf = fars.iter().any(|f| {
-                f.forwarding_parameters.as_ref().is_some_and(|fp| {
-                    fp.destination_interface == data_plane::SRC_INTF_CORE
-                        && fp.outer_header_creation.is_some()
-                })
-            });
-            // #2396: an IPv6 PDU session is a session too; it used to be left out
-            // of the data plane, with no PDR, FAR or URR installed.
-            if ue_ipv4.is_some() || ue_ipv6.is_some() || iupf {
-                let gnb_socket = if let Some(addr) = gnb_addr {
-                    SocketAddr::new(IpAddr::V4(addr), GTPU_PORT)
-                } else {
-                    // #1345: no N3 endpoint until the Session Modification brings
-                    // one; DL traffic before then is buffered or counted as
-                    // `no_dl_endpoint`, not sent to the loopback.
-                    log::info!(
-                        "No gNB address at establishment: DL endpoint pending the \
-                         Session Modification"
-                    );
-                    data_plane::NO_DL_ENDPOINT
-                };
-
-                // Extract QFI from QERs
-                let qfi = qers.iter().find_map(|q| q.qfi);
-
-                // #1348: every rule the Establishment Request created is built first and
-                // the session is published once, with them (TS 29.244 §5.2.1, §7.5.2).
-                // It used to be published with invented match-all FORW rules that the
-                // SMF's were then written over one lock at a time, so a packet in
-                // between was forwarded, unpoliced and uncharged, even when the SMF's
-                // FAR said BUFF or DROP. No PDR in the request matches nothing.
-                let mut dp_pdrs: Vec<DataPlanePdr> =
-                    pdrs.iter().map(data_plane_pdr_from_parsed).collect();
-                dp_pdrs.sort_by_key(|p| p.precedence);
-                let dp_fars: std::collections::HashMap<u32, data_plane::DataPlaneFar> = fars
-                    .iter()
-                    .map(|f| (f.far_id, data_plane_far_from_parsed(f)))
-                    .collect();
-                // #619 review: the FARs with a tunnel of their own, by the PFCP layer's
-                // rule for an establishment.
-                let own_tunnel_fars = crate::pfcp_path::own_tunnel_fars_established(
-                    &pdrs,
-                    &fars,
-                    (dl_teid, gnb_addr),
+            // #2759: every session is installed, whatever its rules detect on. The UE IP
+            // Address is optional in the PDI (TS 29.244 Table 7.5.2.2-2): an I-UPF's
+            // session (#1450), a data forwarding tunnel and an MB-SMF's N4mb session
+            // are found by their F-TEIDs alone. The PFCP server refused a PDR that has
+            // neither.
+            let gnb_socket = if let Some(addr) = gnb_addr {
+                SocketAddr::new(IpAddr::V4(addr), GTPU_PORT)
+            } else {
+                // #1345: no N3 endpoint until the Session Modification brings
+                // one; DL traffic before then is buffered or counted as
+                // `no_dl_endpoint`, not sent to the loopback.
+                log::info!(
+                    "No gNB address at establishment: DL endpoint pending the \
+                     Session Modification"
                 );
-                let mut dp_bars = std::collections::HashMap::new();
-                for b in &bars {
-                    dp_bars.insert(
-                        b.bar_id,
-                        DataPlaneBar {
-                            bar_id: b.bar_id,
-                            suggested_buffering_packets_count: b.suggested_buffering_packets_count,
-                            ddn_delay: b.ddn_delay,
-                        },
-                    );
-                }
-                let mut dp_qers = std::collections::HashMap::new();
-                for q in &qers {
-                    let mut qer = DataPlaneQer::new(q.qer_id);
-                    // Reflective QoS / paging policy the SMF asked for.
-                    // Parsed since #81; previously decoded nowhere, so a
-                    // QER requesting them had no effect on the wire.
-                    qer.rqi = q.rqi;
-                    qer.ppi = q.ppi;
-                    qer.ul_gate_open = q.ul_gate == 0;
-                    qer.dl_gate_open = q.dl_gate == 0;
-                    qer.set_mbr(q.ul_mbr, q.dl_mbr);
-                    qer.set_gbr(q.ul_gbr, q.dl_gbr);
-                    if let Some(qfi_val) = q.qfi {
-                        qer.set_qfi(qfi_val);
-                    }
-                    if qer.is_xr {
-                        log::info!(
-                            "Installed XR QER {} (QFI={:?}, GBR UL/DL={}/{} kbps) for SEID={upf_seid:#x}",
-                            qer.qer_id, qer.qfi, qer.ul_gbr, qer.dl_gbr
-                        );
-                    }
-                    dp_qers.insert(q.qer_id, qer);
-                }
-                let mut dp_urrs = std::collections::HashMap::new();
-                for u in &urrs {
-                    let urr = DataPlaneUrr::new(u.urr_id);
-                    urr.set_reporting(
-                        u.volume_threshold_total,
-                        u.volume_threshold_ul,
-                        u.volume_threshold_dl,
-                        u.time_threshold_secs,
-                        // #306: parsed from the wire since the Measurement
-                        // Period IE is; before that the PERIO trigger flag
-                        // arrived with no cadence behind it.
-                        u.measurement_period_secs,
-                    );
-                    // #80: the quota half. Propagated since Volume Quota (IE
-                    // 73) and Time Quota (IE 74) are now parsed; before that a
-                    // conformant SMF's quota decoded into nothing and the
-                    // subscriber was never gated.
-                    urr.set_quotas(
-                        u.volume_quota_total,
-                        u.volume_quota_ul,
-                        u.volume_quota_dl,
-                        u.time_quota_secs,
-                    );
-                    // #820: how TIME is measured (§5.2.2.2).
-                    // #818: a URR measuring time reports a Duration Measurement.
-                    urr.set_measure_duration(u.measure_duration);
-                    urr.set_time_metering(
-                        u.inactivity_detection_secs,
-                        u.immediate_start_time_metering,
-                    );
-                    dp_urrs.insert(u.urr_id, Arc::new(urr));
-                }
-                let session = data_plane.add_established_session(
-                    upf_seid,
-                    smf_seid,
-                    ue_ipv4,
-                    ue_ipv6,
-                    ul_teid,
-                    dl_teid,
-                    gnb_socket,
-                    qfi,
-                    data_plane::EstablishedRules {
-                        pdrs: dp_pdrs,
-                        fars: dp_fars,
-                        own_tunnel_fars,
-                        qers: dp_qers,
-                        urrs: dp_urrs,
-                        bars: dp_bars,
+                data_plane::NO_DL_ENDPOINT
+            };
+
+            // Extract QFI from QERs
+            let qfi = qers.iter().find_map(|q| q.qfi);
+
+            // #1348: every rule the Establishment Request created is built first and
+            // the session is published once, with them (TS 29.244 §5.2.1, §7.5.2).
+            // It used to be published with invented match-all FORW rules that the
+            // SMF's were then written over one lock at a time, so a packet in
+            // between was forwarded, unpoliced and uncharged, even when the SMF's
+            // FAR said BUFF or DROP. No PDR in the request matches nothing.
+            let mut dp_pdrs: Vec<DataPlanePdr> =
+                pdrs.iter().map(data_plane_pdr_from_parsed).collect();
+            dp_pdrs.sort_by_key(|p| p.precedence);
+            let dp_fars: std::collections::HashMap<u32, data_plane::DataPlaneFar> = fars
+                .iter()
+                .map(|f| (f.far_id, data_plane_far_from_parsed(f)))
+                .collect();
+            // #619 review: the FARs with a tunnel of their own, by the PFCP layer's
+            // rule for an establishment.
+            let own_tunnel_fars =
+                crate::pfcp_path::own_tunnel_fars_established(&pdrs, &fars, (dl_teid, gnb_addr));
+            let mut dp_bars = std::collections::HashMap::new();
+            for b in &bars {
+                dp_bars.insert(
+                    b.bar_id,
+                    DataPlaneBar {
+                        bar_id: b.bar_id,
+                        suggested_buffering_packets_count: b.suggested_buffering_packets_count,
+                        ddn_delay: b.ddn_delay,
                     },
                 );
-                // #2208: each PDR's Source Interface Type (IE 160), when its PDI has one.
-                note_source_types(&session, pdrs.iter().map(|p| (p.pdr_id, Some(&p.pdi))));
-                // #1450: an I-UPF's downlink PDR detects on its N9 F-TEID (the PFCP
-                // layer wrote the chosen TEID into its PDI).
-                //
-                // #2234 (R47 M1): an uplink PDR on an F-TEID of its own, other than
-                // the session's `ul_teid` (the last uplink PDR's), detects on it the
-                // same way, and the TEID routes to this session. Before, only
-                // `ul_teid` was indexed, and the UE-address fallback found the
-                // session for the other uplink PDRs' G-PDUs (TS 29.281 §7.3.1 has
-                // no such fallback). The modification path binds every Create PDR's
-                // F-TEID already (#583); removal and deletion unbind them.
-                {
-                    let mut tunnels = session.pdr_teids.write().unwrap();
-                    for p in pdrs.iter() {
-                        if let Some(f) = p
-                            .pdi
-                            .local_f_teid
-                            .as_ref()
-                            .filter(|f| !f.ch && f.teid != 0)
-                            .filter(|f| {
-                                p.pdi.source_interface == data_plane::SRC_INTF_CORE
-                                    || (p.pdi.source_interface == data_plane::SRC_INTF_ACCESS
-                                        && f.teid != ul_teid)
-                            })
-                        {
-                            tunnels.insert(p.pdr_id, f.teid);
-                            data_plane.sessions.bind_ul_teid(f.teid, upf_seid);
-                        }
+            }
+            let mut dp_qers = std::collections::HashMap::new();
+            for q in &qers {
+                let mut qer = DataPlaneQer::new(q.qer_id);
+                // Reflective QoS / paging policy the SMF asked for.
+                // Parsed since #81; previously decoded nowhere, so a
+                // QER requesting them had no effect on the wire.
+                qer.rqi = q.rqi;
+                qer.ppi = q.ppi;
+                qer.ul_gate_open = q.ul_gate == 0;
+                qer.dl_gate_open = q.dl_gate == 0;
+                qer.set_mbr(q.ul_mbr, q.dl_mbr);
+                qer.set_gbr(q.ul_gbr, q.dl_gbr);
+                if let Some(qfi_val) = q.qfi {
+                    qer.set_qfi(qfi_val);
+                }
+                if qer.is_xr {
+                    log::info!(
+                        "Installed XR QER {} (QFI={:?}, GBR UL/DL={}/{} kbps) for SEID={upf_seid:#x}",
+                        qer.qer_id, qer.qfi, qer.ul_gbr, qer.dl_gbr
+                    );
+                }
+                dp_qers.insert(q.qer_id, qer);
+            }
+            let mut dp_urrs = std::collections::HashMap::new();
+            for u in &urrs {
+                let urr = DataPlaneUrr::new(u.urr_id);
+                urr.set_reporting(
+                    u.volume_threshold_total,
+                    u.volume_threshold_ul,
+                    u.volume_threshold_dl,
+                    u.time_threshold_secs,
+                    // #306: parsed from the wire since the Measurement
+                    // Period IE is; before that the PERIO trigger flag
+                    // arrived with no cadence behind it.
+                    u.measurement_period_secs,
+                );
+                // #80: the quota half. Propagated since Volume Quota (IE
+                // 73) and Time Quota (IE 74) are now parsed; before that a
+                // conformant SMF's quota decoded into nothing and the
+                // subscriber was never gated.
+                urr.set_quotas(
+                    u.volume_quota_total,
+                    u.volume_quota_ul,
+                    u.volume_quota_dl,
+                    u.time_quota_secs,
+                );
+                // #820: how TIME is measured (§5.2.2.2).
+                // #818: a URR measuring time reports a Duration Measurement.
+                urr.set_measure_duration(u.measure_duration);
+                urr.set_time_metering(u.inactivity_detection_secs, u.immediate_start_time_metering);
+                dp_urrs.insert(u.urr_id, Arc::new(urr));
+            }
+            let session = data_plane.add_established_session(
+                upf_seid,
+                smf_seid,
+                ue_ipv4,
+                ue_ipv6,
+                ul_teid,
+                dl_teid,
+                gnb_socket,
+                qfi,
+                data_plane::EstablishedRules {
+                    pdrs: dp_pdrs,
+                    fars: dp_fars,
+                    own_tunnel_fars,
+                    qers: dp_qers,
+                    urrs: dp_urrs,
+                    bars: dp_bars,
+                },
+            );
+            // #2208: each PDR's Source Interface Type (IE 160), when its PDI has one.
+            note_source_types(&session, pdrs.iter().map(|p| (p.pdr_id, Some(&p.pdi))));
+            // #1450: an I-UPF's downlink PDR detects on its N9 F-TEID (the PFCP
+            // layer wrote the chosen TEID into its PDI).
+            //
+            // #2234 (R47 M1): an uplink PDR on an F-TEID of its own, other than
+            // the session's `ul_teid` (the last uplink PDR's), detects on it the
+            // same way, and the TEID routes to this session. Before, only
+            // `ul_teid` was indexed, and the UE-address fallback found the
+            // session for the other uplink PDRs' G-PDUs (TS 29.281 §7.3.1 has
+            // no such fallback). The modification path binds every Create PDR's
+            // F-TEID already (#583); removal and deletion unbind them.
+            {
+                let mut tunnels = session.pdr_teids.write().unwrap();
+                let tunnels = Arc::make_mut(&mut tunnels);
+                for p in pdrs.iter() {
+                    if let Some(f) = p
+                        .pdi
+                        .local_f_teid
+                        .as_ref()
+                        .filter(|f| !f.ch && f.teid != 0)
+                        .filter(|f| {
+                            p.pdi.source_interface == data_plane::SRC_INTF_CORE
+                                || (p.pdi.source_interface == data_plane::SRC_INTF_ACCESS
+                                    && f.teid != ul_teid)
+                        })
+                    {
+                        tunnels.insert(p.pdr_id, f.teid);
+                        data_plane.sessions.bind_ul_teid(f.teid, upf_seid);
                     }
                 }
-                for p in &pdrs {
-                    apply_transport_delay(
-                        data_plane,
-                        upf_seid,
-                        p.pdr_id,
-                        p.transport_delay_reporting.as_deref(),
-                    );
-                }
-                if pdrs.is_empty() {
-                    log::warn!(
-                        "PFCP Session Establishment SEID={upf_seid:#x} created no PDR: the \
-                         session matches no packet"
-                    );
-                }
-                if let Some(session) = data_plane.sessions.find_by_seid(upf_seid) {
-                    warn_several_qfis(&session);
-                }
-            } else {
-                log::warn!("Session established without UE IP address");
+            }
+            for p in &pdrs {
+                apply_transport_delay(
+                    data_plane,
+                    upf_seid,
+                    p.pdr_id,
+                    p.transport_delay_reporting.as_deref(),
+                );
+            }
+            if pdrs.is_empty() {
+                log::warn!(
+                    "PFCP Session Establishment SEID={upf_seid:#x} created no PDR: the \
+                     session matches no packet"
+                );
+            }
+            if let Some(session) = data_plane.sessions.find_by_seid(upf_seid) {
+                warn_several_qfis(&session);
             }
         }
 
@@ -627,6 +610,20 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
 
             let gnb_socket = gnb_addr.map(|addr| SocketAddr::new(IpAddr::V4(addr), GTPU_PORT));
 
+            // Whether it changes where packets go or what counts them.
+            let moves_packets = dl_teid.is_some()
+                || gnb_addr.is_some()
+                || !(removed_pdr_ids.is_empty()
+                    && created_pdrs.is_empty()
+                    && updated_pdrs.is_empty()
+                    && refiltered_pdrs.is_empty()
+                    && removed_far_ids.is_empty()
+                    && created_fars.is_empty()
+                    && updated_fars.is_empty()
+                    && removed_urr_ids.is_empty()
+                    && created_urrs.is_empty()
+                    && updated_urrs.is_empty());
+
             // SNDEM (#2761): the tunnel each such FAR sends to now and its marking, read
             // before anything below moves it.
             let end_marker_fars: Vec<(u32, (u32, SocketAddr), Option<u8>)> = data_plane
@@ -650,7 +647,6 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
             }
 
             // Update FAR rules in the data plane session
-            let mut any_far_forwards = false;
             if let Some(session) = data_plane.sessions.find_by_seid(upf_seid) {
                 // Removals first (`pfcp_path::held_after`'s order), so a modification that
                 // removes and re-creates one rule id ends holding the NEW rule
@@ -712,18 +708,18 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                                 .filter_map(|u| u.pdi.as_ref().map(|pdi| (u.pdr_id, Some(pdi)))),
                         ),
                 );
+                // The TEIDs this message can leave without a PDR, looked at below, once
+                // its PDRs are as it wants them.
+                let mut teids_before: Vec<u32> = Vec::new();
+                if !removed_pdr_ids.is_empty() || !created_pdrs.is_empty() {
+                    teids_before.push(session.ul_teid);
+                    teids_before.extend(session.pdr_teids.read().unwrap().values());
+                }
                 if !removed_pdr_ids.is_empty() {
                     let mut tunnels = session.pdr_teids.write().unwrap();
+                    let tunnels = Arc::make_mut(&mut tunnels);
                     for id in &removed_pdr_ids {
-                        // #2197 review M1: a removed PDR's own F-TEID stops routing
-                        // to the session once no PDR of it detects on that TEID
-                        // (TS 29.244 §5.5.3), so a stale N9 TEID is no longer
-                        // matched (a G-PDU on it is an unknown TEID, §7.3.1).
-                        if let Some(teid) = tunnels.remove(id) {
-                            if teid != session.ul_teid && !tunnels.values().any(|t| *t == teid) {
-                                data_plane.sessions.unbind_ul_teid(teid, upf_seid);
-                            }
-                        }
+                        tunnels.remove(id);
                         apply_transport_delay(data_plane, upf_seid, *id, None);
                     }
                 }
@@ -746,14 +742,12 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 if !created_pdrs.is_empty() {
                     // #583: a PDR created on its own F-TEID (chosen by the PFCP handler, or
                     // named by the SMF) detects on that tunnel, and the tunnel routes to
-                    // this session. #2665: one on the session's `ul_teid` is recorded
-                    // no more than an establishment PDR, so that all PDRs on that tunnel
-                    // are tried by precedence (TS 29.244 §5.2.1).
+                    // this session.
                     {
                         let mut tunnels = session.pdr_teids.write().unwrap();
+                        let tunnels = Arc::make_mut(&mut tunnels);
                         for p in &created_pdrs {
-                            let own = |teid| teid != 0 && teid != session.ul_teid;
-                            match p.pdi.local_f_teid.as_ref().filter(|f| !f.ch && own(f.teid)) {
+                            match p.pdi.local_f_teid.as_ref().filter(|f| !f.ch && f.teid != 0) {
                                 Some(f) => {
                                     tunnels.insert(p.pdr_id, f.teid);
                                     data_plane.sessions.bind_ul_teid(f.teid, upf_seid);
@@ -904,6 +898,10 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                     }
                 }
 
+                data_plane
+                    .sessions
+                    .release_unused_teids(&session, &teids_before);
+
                 // TS 29.244 §5.2.1A.3: a bidirectional SDF filter this message
                 // redefined, in each other PDR of the session that names it.
                 if !refiltered_pdrs.is_empty() {
@@ -915,9 +913,6 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                     }
                 }
 
-                // #1631: the FAR this modification set to BUFF|NOCP, for the backlog
-                // report below.
-                let mut rearmed_far: Option<u32> = None;
                 if !created_fars.is_empty() || !updated_fars.is_empty() {
                     let mut dp_fars = session.fars.write().unwrap();
                     // Each FAR written, with the Apply Action the message gives it.
@@ -942,18 +937,12 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                         written.push((u.far_id, u.apply_action));
                     }
                     for (far_id, action) in &written {
-                        // A FAR that forwards now, whether this message made it
-                        // forward or gave a forwarding one its tunnel.
-                        any_far_forwards |= dp_fars
-                            .get(far_id)
-                            .is_some_and(|f| f.apply_action & FAR_ACTION_FORW != 0);
                         // #1629 review: BUFF with NOCP instructs the UP function to
                         // notify the first downlink packet (TS 29.244 §5.2.3.1),
                         // which starts a new buffering episode.
                         let buff_nocp = data_plane::FAR_ACTION_BUFF | data_plane::FAR_ACTION_NOCP;
                         if action.is_some_and(|a| a & buff_nocp == buff_nocp) {
-                            session.rearm_dl_notification();
-                            rearmed_far.get_or_insert(*far_id);
+                            data_plane.dl_buffers.rearm(upf_seid, *far_id);
                         }
                     }
                     log::info!("Installed {} FARs for SEID={upf_seid:#x}", written.len());
@@ -1042,24 +1031,19 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
 
                 // DROBU: discard buffered DL packets without forwarding
                 if drop_buffered {
-                    let dropped = session.drain_dl_buffer().len();
+                    let dropped = data_plane.dl_buffers.clear(upf_seid);
                     if dropped > 0 {
                         log::info!(
                             "DROBU: discarded {dropped} buffered DL packets for SEID={upf_seid:#x}"
                         );
                     }
                 }
+            }
 
-                // #1631 (#1635 review m3): the instruction to buffer and notify makes
-                // the packets already buffered the episode's first (TS 29.244
-                // §5.2.3.1), so they are reported now, once, rather than when a later
-                // packet arrives, which may be never. After DROBU, so a discarded
-                // buffer is not reported.
-                if let Some(far_id) = rearmed_far {
-                    if session.claim_dl_backlog_report() {
-                        data_plane.report_dl_backlog(&session, far_id);
-                    }
-                }
+            // No packet goes by the old tunnel, or is counted by the old URRs, after this
+            // (#2766).
+            if moves_packets {
+                data_plane.settled().await;
             }
 
             if let Some(session) = data_plane.sessions.find_by_seid(upf_seid) {
@@ -1086,12 +1070,10 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 }
             }
 
-            // FAR switched to FORW → flush packets buffered under BUFF.
-            // flush_buffered_dl looks the session up by SEID; since #822 it is the
-            // same session object update_session_from_pfcp moved in place.
-            if any_far_forwards && !drop_buffered {
-                data_plane.flush_buffered_dl(upf_seid).await;
-            }
+            // The buffered packets go by the rules as they are now: a FAR switched to
+            // FORW, a PDR moved to another FAR, a tunnel given (#2748). After DROBU, so
+            // that a discarded packet is not reported (#1631, #1635 review m3).
+            data_plane.flush_buffered_dl(upf_seid).await;
         }
 
         PfcpSessionEvent::SessionDeleted {
@@ -1100,23 +1082,21 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
         } => {
             log::info!("PFCP Session Deleted: UPF_SEID={upf_seid:#x}");
             data_plane.remove_session_from_pfcp(upf_seid);
+            // Its final usage report has every packet that was forwarded (#2766).
+            data_plane.settled().await;
         }
 
-        PfcpSessionEvent::PeerFailure { peer } => {
-            // CP peer restarted or released the association: every session
-            // it controlled is stale (TS 23.527 4.2) — remove them all
-            let seids: Vec<u64> = data_plane
-                .get_all_session_stats()
-                .iter()
-                .map(|(seid, ..)| *seid)
-                .collect();
+        PfcpSessionEvent::PeerFailure { peer, upf_seids } => {
+            // The CP function restarted or released its association: its sessions
+            // are stale (TS 23.527 4.2). Those of the other CP functions stay (#2760).
             log::warn!(
-                "PFCP peer {peer} failed — removing {} stale sessions",
-                seids.len()
+                "PFCP peer {peer} failed: removing its {} session(s)",
+                upf_seids.len()
             );
-            for seid in seids {
+            for seid in upf_seids {
                 data_plane.remove_session_from_pfcp(seid);
             }
+            data_plane.settled().await;
         }
     }
 }
@@ -1128,6 +1108,14 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    /// Buffer a packet of session `seid` under FAR 2: whether it is an episode's first.
+    fn push_first(dp: &DataPlane, seid: u64, n: u8) -> bool {
+        let flow = (2, None);
+        dp.dl_buffers
+            .push(seid, flow, &[n], 512, std::time::Instant::now());
+        dp.dl_buffers.claim_report(seid, flow, 9)
+    }
 
     fn far_with_ohc(
         far_id: u32,
@@ -1312,6 +1300,80 @@ mod tests {
             assert_eq!(m.pdr_id, matched);
             assert!(dp.sessions.find_by_ul_teid(ul_teid).is_some());
         }
+    }
+
+    /// **#3267.** Of the PDRs on one TEID the one with the lowest precedence value takes a
+    /// packet (TS 29.244 §5.2.1), whether the establishment or a modification created it.
+    /// The TEID routes to the session until its last PDR on it is removed.
+    #[tokio::test]
+    async fn precedence_decides_between_old_and_new_uplink_pdrs_3267() {
+        let dp = DataPlane::new(Arc::new(AtomicBool::new(false)));
+        let seid = 0x2877;
+        let mut established = i_upf_established(seid);
+        let PfcpSessionEvent::SessionEstablished { pdrs, .. } = &mut established else {
+            unreachable!()
+        };
+        pdrs[0].precedence = 100;
+        let mut f_teid = pdrs[1].pdi.local_f_teid.clone().unwrap();
+        f_teid.teid = 0x1450a;
+        pdrs[0].pdi.local_f_teid = Some(f_teid);
+        let first = pdrs[0].clone();
+        handle_pfcp_session_event(&dp, established).await;
+        let modify = |removed: &[u16], created: &[(u16, u32)]| PfcpSessionEvent::SessionModified {
+            upf_seid: seid,
+            dl_teid: None,
+            gnb_addr: None,
+            removed_pdr_ids: removed.to_vec(),
+            removed_far_ids: Vec::new(),
+            removed_qer_ids: Vec::new(),
+            removed_urr_ids: Vec::new(),
+            created_pdrs: created
+                .iter()
+                .map(|&(pdr_id, precedence)| {
+                    let mut pdr = first.clone();
+                    (pdr.pdr_id, pdr.precedence) = (pdr_id, precedence);
+                    pdr
+                })
+                .collect(),
+            created_fars: Vec::new(),
+            created_qers: Vec::new(),
+            created_urrs: Vec::new(),
+            updated_pdrs: Vec::new(),
+            updated_fars: Vec::new(),
+            updated_qers: Vec::new(),
+            updated_urrs: Vec::new(),
+            updated_bars: Vec::new(),
+            drop_buffered: false,
+            refiltered_pdrs: Vec::new(),
+        };
+        let taker = || {
+            let session = dp.sessions.find_by_ul_teid(0x1450a)?;
+            let m = session.match_tunnel_pdr(0x1450a, None, None)?;
+            Some(m.pdr_id)
+        };
+        assert_eq!(taker(), Some(1));
+        let (before, after) = (99, 101);
+        for (removed, created, expected) in [
+            (vec![], vec![(3, after)], Some(1)),
+            (vec![], vec![(4, before)], Some(4)),
+            (vec![4], vec![], Some(1)),
+            // The establishment's own PDR goes, the later one stays.
+            (vec![1], vec![], Some(3)),
+            (vec![3], vec![], None),
+        ] {
+            handle_pfcp_session_event(&dp, modify(&removed, &created)).await;
+            assert_eq!(taker(), expected, "after -{removed:?} +{created:?}");
+        }
+        assert!(
+            dp.sessions.find_by_ul_teid(0x1450a).is_none(),
+            "no PDR detects on it"
+        );
+        let session = dp.sessions.find_by_seid(seid).unwrap();
+        let n9 = session.match_tunnel_pdr(0x1450b, None, None).unwrap();
+        assert_eq!(n9.pdr_id, 2, "the N9 tunnel has its own PDR");
+        // The TEID can be another PDR's again.
+        handle_pfcp_session_event(&dp, modify(&[], &[(5, before)])).await;
+        assert_eq!(taker(), Some(5));
     }
 
     /// **#1450.** The data plane installs an I-UPF session with no UE address,
@@ -1734,7 +1796,15 @@ mod tests {
                 ul_teid: 0x1629,
                 dl_teid: 0,
                 gnb_addr: None,
-                pdrs: Vec::new(),
+                pdrs: vec![crate::n4_build::ParsedCreatePdr {
+                    pdr_id: 9,
+                    pdi: crate::n4_build::ParsedPdi {
+                        source_interface: data_plane::SRC_INTF_CORE,
+                        ..Default::default()
+                    },
+                    far_id: Some(2),
+                    ..Default::default()
+                }],
                 fars: vec![far(data_plane::FAR_ACTION_BUFF)],
                 qers: Vec::new(),
                 urrs: Vec::new(),
@@ -1742,7 +1812,6 @@ mod tests {
             },
         )
         .await;
-        let session = dp.sessions.find_by_seid(seid).expect("installed");
         let modify = |f| PfcpSessionEvent::SessionModified {
             upf_seid: seid,
             dl_teid: None,
@@ -1763,7 +1832,7 @@ mod tests {
             drop_buffered: false,
             refiltered_pdrs: Vec::new(),
         };
-        let first = |n: u8| session.buffer_dl_packet(vec![n], None).1;
+        let first = |n: u8| push_first(&dp, seid, n);
 
         assert!(first(1), "the create's BUFF FAR: the first packet");
         assert!(!first(2), "the same episode");
@@ -1787,12 +1856,12 @@ mod tests {
             "BUFF|NOCP: a new episode, already reported for the buffered packets"
         );
         assert_eq!(
-            session.dl_buffer.lock().unwrap().len(),
+            dp.dl_buffers.len(seid),
             4,
             "the packets buffered before stay buffered"
         );
         // With nothing buffered, the next packet is the episode's first.
-        session.drain_dl_buffer();
+        dp.dl_buffers.clear(seid);
         handle_pfcp_session_event(
             &dp,
             modify(far(
@@ -1856,7 +1925,6 @@ mod tests {
         .await;
         let (tx, mut reports) = tokio::sync::mpsc::channel(16);
         dp.set_report_channel(tx);
-        let session = dp.sessions.find_by_seid(seid).expect("installed");
         let modify = |drop_buffered: bool| PfcpSessionEvent::SessionModified {
             upf_seid: seid,
             dl_teid: None,
@@ -1888,8 +1956,10 @@ mod tests {
         };
 
         // Buffered under the create's BUFF (no NOCP): nothing was reported.
-        session.buffer_dl_packet(vec![1], None);
-        session.buffer_dl_packet(vec![2], None);
+        for n in [1, 2] {
+            dp.dl_buffers
+                .push(seid, (2, None), &[n], 512, std::time::Instant::now());
+        }
         handle_pfcp_session_event(&dp, modify(false)).await;
         let got = drain();
         assert_eq!(got.len(), 1, "one report for the backlog: {got:?}");
@@ -1906,7 +1976,7 @@ mod tests {
             "{got:?}"
         );
         assert!(
-            !session.buffer_dl_packet(vec![3], None).1,
+            !push_first(&dp, seid, 3),
             "the backlog took the episode's report"
         );
 
@@ -1914,15 +1984,15 @@ mod tests {
         handle_pfcp_session_event(&dp, modify(true)).await;
         assert!(drain().is_empty(), "a discarded buffer is not reported");
         assert!(
-            session.buffer_dl_packet(vec![4], None).1,
+            push_first(&dp, seid, 4),
             "the episode's report is still owed to the next packet"
         );
 
         // An empty buffer: the next packet reports, as before.
-        session.drain_dl_buffer();
+        dp.dl_buffers.clear(seid);
         handle_pfcp_session_event(&dp, modify(false)).await;
         assert!(drain().is_empty(), "nothing buffered, nothing reported");
-        assert!(session.buffer_dl_packet(vec![5], None).1);
+        assert!(push_first(&dp, seid, 5));
     }
 
     /// #953 review (minor): an Update URR that CARRIES a Measurement Method changes

@@ -8,8 +8,8 @@
 //!   [`AcrDetermReq`] (§6.5.5.2.2), [`AcrInitReq`] (§6.5.5.2.3) and
 //!   [`AcrDecReq`] (§6.5.5.2.4). Success is **204 No Content** (no response
 //!   body) per the API tables (§8.x), so there are no `*Resp` body types.
-//! * `eees-eelmanagedacr` (**TS 29.558 §8.8**): [`EELACRReq`] (§8.8.6.2.2) /
-//!   [`EELACRResp`] (§8.8.6.2.3).
+//! * `eees-eelmanagedacr` (**TS 29.558 §8.8**): [`EELACRReq`] (§8.8.6.2.2), which is
+//!   checked and answered 501 (#3037).
 //! * `eees-acrstatus-update` (**TS 29.558 §8.9**): [`ACRUpdateData`]
 //!   (§8.9.6.2.2), with [`ACRDataStatus`] (§8.9.6.2.3) as the optional
 //!   response body.
@@ -259,20 +259,6 @@ pub struct EELACRReq {
     pub supp_feat: Option<String>,
 }
 
-/// `EELACRResp` (TS 29.558 §8.8.6.2.3) — response body of
-/// `Eees_EELManagedACR_Request`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct EELACRResp {
-    /// URI via which the Application Context can be accessed for ACT
-    /// (included if not received in the request).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub app_ctxt_store_addr: Option<String>,
-    /// Negotiated supported features.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supp_feat: Option<String>,
-}
-
 /// `ACTStatusSubsc` (`TS29558_Eees_EELManagedACR.yaml`, `ACTStatusSubsc`) — a
 /// subscription to ACT status reporting (#106, TS 29.558 §5.11).
 ///
@@ -433,7 +419,7 @@ pub struct AcrState {
     /// change): no context was transferred to it, so it has none to remove.
     pub transferred_cntx_ids: Option<Vec<String>>,
     /// The `cntxId`s of the UE's EEC contexts this EES held when it ran this
-    /// ACR as its S-EES (determine, initiate, declare or EEL-managed ACR).
+    /// ACR as its S-EES (determine, initiate or declare).
     /// They are the UE's live contexts, the source of this ACR, so they
     /// cannot be the transferred context of an ACR reported later (R4 sweep:
     /// a retransmitted S-EAS report in a ping-pong A->B->A would otherwise

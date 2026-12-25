@@ -38,6 +38,7 @@ data:
     ignore_stream_ids: false
     upf_addr: upf.nextg-system.svc.cluster.local
     upf_port: 2152
+    as_security_enabled: true
     handover_neighbours:
       - nci: 32
         tac: 1
@@ -62,6 +63,7 @@ data:
     ignore_stream_ids: false
     upf_addr: upf.nextg-system.svc.cluster.local
     upf_port: 2152
+    as_security_enabled: true
     sim_position:
       x: 120
       y: 0
@@ -110,6 +112,7 @@ data:
         - sst: 1
           sd: null
     tun_name: "uesimtun"
+    as_security_enabled: true
     sim_position:
       x: 35
       y: 0

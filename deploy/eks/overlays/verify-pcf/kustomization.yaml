@@ -1,0 +1,26 @@
+# verify-pcf: one PCF, checked from its interfaces. Not a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-pcf                           every case
+#   VERIFY_CASE=updates k8s/demo-check.sh verify-pcf          one of them (scenario.sh lists them)
+#
+#   pcf.yaml           verify-pcf, a pod with the stock PCF image that only waits
+#   peer.pl            starts the PCF in it, and is the NFs around it
+#   scenario.sh        the run; see its header
+#   cases.txt          what each case must give
+#   recorded.txt       what a real PCF gave, before and after the fixes, for test-scenario.sh
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# The base core is that of the demo base and is not touched. No Service, no port, no privilege,
+# no host path and no node change, so EKS, kind and OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - pcf.yaml
+configMapGenerator:
+  - name: verify-pcf-peer
+    files:
+      - peer.pl
+generatorOptions:
+  disableNameSuffixHash: true

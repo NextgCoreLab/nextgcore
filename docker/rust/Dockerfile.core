@@ -15,6 +15,9 @@ LABEL org.opencontainers.image.description="Shared base image for all NextGCore 
 # Install all runtime dependencies (shared across all NFs)
 # openssl: the compose stacks' one-shot `sbi-tls` service runs
 # certs/generate-dev-certs.sh in this image to issue the dev SBI PKI (#1617).
+# perl is in the base image already (perl-base, an essential package of Debian):
+# deploy/eks/overlays/verify-upf runs a script with it in this image, also in the
+# container of the UPF. An image without it needs it here.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libssl3 \

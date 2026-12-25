@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
+use crate::af_notify::AfNotify;
 use crate::af_policy::AfPolicies;
+use crate::af_qos::{AfQosPolicies, QosSession};
 
 /// Southbound 5GC event producer a northbound monitoring subscription was
 /// translated to.
@@ -317,6 +319,15 @@ impl NefMonitoringSubscription {
             (None, _) => self.scs_as_id == scs_as_id,
         }
     }
+
+    /// Whether this is a T8 resource under `{scsAsId}` that the caller may read
+    /// (#3022): its own, and one it has been told of.
+    pub fn is_t8_of(&self, caller_id: Option<&str>, scs_as_id: &str) -> bool {
+        self.northbound_api == crate::NorthboundApi::T8MonitoringEvent
+            && self.scs_as_id == scs_as_id
+            && !self.establishing
+            && self.is_owned_by(caller_id, scs_as_id)
+    }
 }
 
 /// #2260: one "Individual UE ID Mapping Information Provisioning" (TS 29.522
@@ -458,6 +469,14 @@ pub struct NefContext {
     cell_location_afs: Vec<String>,
     /// `nef.af_policy`: what each AF may monitor. Nothing until it is set.
     af_policies: Arc<AfPolicies>,
+    /// `nef.af_notify`: how an AF is called (#3024).
+    af_notify: Arc<AfNotify>,
+    /// `nef.af_qos`: the QoS each AF may ask for (#3025).
+    af_qos: Arc<AfQosPolicies>,
+    /// #3025: the AF sessions with QoS, by ID.
+    qos_sessions: RwLock<HashMap<String, QosSession>>,
+    /// The BSF, which knows the PCF of a UE address. None: no AF session with QoS.
+    bsf_uri: Option<String>,
     /// Maximum stored monitoring subscriptions.
     max_subscriptions: usize,
     /// Maximum stored device triggering transactions.
@@ -490,6 +509,10 @@ impl NefContext {
             nf_instance_id: None,
             cell_location_afs: Vec::new(),
             af_policies: Default::default(),
+            af_notify: Default::default(),
+            af_qos: Default::default(),
+            qos_sessions: RwLock::new(HashMap::new()),
+            bsf_uri: None,
             max_subscriptions: 0,
             max_transactions: 0,
             initialized: AtomicBool::new(false),
@@ -520,6 +543,9 @@ impl NefContext {
         }
         if let Ok(mut pps) = self.ueid_provisionings.write() {
             pps.clear();
+        }
+        if let Ok(mut sessions) = self.qos_sessions.write() {
+            sessions.clear();
         }
         self.initialized.store(false, Ordering::SeqCst);
     }
@@ -567,6 +593,31 @@ impl NefContext {
     /// What each AF may monitor.
     pub(crate) fn af_policies(&self) -> Arc<AfPolicies> {
         self.af_policies.clone()
+    }
+
+    /// Set `nef.af_notify` (startup, and tests).
+    pub(crate) fn set_af_notify(&mut self, af_notify: AfNotify) {
+        self.af_notify = Arc::new(af_notify);
+    }
+
+    /// How an AF is called at its `notificationDestination`.
+    pub(crate) fn af_notify(&self) -> Arc<AfNotify> {
+        self.af_notify.clone()
+    }
+
+    /// Set `nef.af_qos` and the BSF for it (startup, and tests).
+    pub(crate) fn set_af_qos(&mut self, policies: AfQosPolicies, bsf_uri: Option<String>) {
+        self.af_qos = Arc::new(policies);
+        self.bsf_uri = bsf_uri;
+    }
+
+    /// The QoS each AF may ask for.
+    pub(crate) fn af_qos(&self) -> Arc<AfQosPolicies> {
+        self.af_qos.clone()
+    }
+
+    pub fn bsf_uri(&self) -> Option<String> {
+        self.bsf_uri.clone()
     }
 
     /// #2260: point UE ID mapping provisioning at a UDR (`--udr-uri`).
@@ -621,7 +672,7 @@ impl NefContext {
     }
 
     /// Serialize the two northbound maps to one snapshot document.
-    fn snapshot(&self) -> serde_json::Value {
+    pub(crate) fn snapshot(&self) -> serde_json::Value {
         let subs: Vec<NefMonitoringSubscription> = self
             .subscriptions
             .read()
@@ -638,6 +689,12 @@ impl NefContext {
             "transactions": txns,
             // #2086: the producer-side subscriptions still owed a DELETE.
             "parkedUnsubscribes": crate::southbound_reconcile::snapshot(),
+            // #3025: those that exist at the PCF.
+            "qosSessions": self
+                .qos_sessions()
+                .into_iter()
+                .filter(|s| s.pcf.is_some())
+                .collect::<Vec<_>>(),
             // #2260: the AFs' UE ID mapping provisionings.
             "ueIdProvisionings": self
                 .ueid_provisionings
@@ -651,7 +708,7 @@ impl NefContext {
     /// were installed. An individual malformed record is skipped rather than
     /// costing the whole file -- the file itself was already validated as JSON by
     /// the store, so a bad record here means a schema change, not corruption.
-    fn restore_from(&self, doc: &serde_json::Value) -> usize {
+    pub(crate) fn restore_from(&self, doc: &serde_json::Value) -> usize {
         let mut restored = 0usize;
         if let Some(arr) = doc.get("subscriptions").and_then(|v| v.as_array()) {
             if let Ok(mut subs) = self.subscriptions.write() {
@@ -662,6 +719,19 @@ impl NefContext {
                             restored += 1;
                         }
                         Err(e) => log::warn!("skipping unreadable NEF subscription record: {e}"),
+                    }
+                }
+            }
+        }
+        if let Some(arr) = doc.get("qosSessions").and_then(|v| v.as_array()) {
+            if let Ok(mut sessions) = self.qos_sessions.write() {
+                for v in arr {
+                    match serde_json::from_value::<QosSession>(v.clone()) {
+                        Ok(session) => {
+                            sessions.insert(session.id.clone(), session);
+                            restored += 1;
+                        }
+                        Err(e) => log::warn!("skipping unreadable NEF QoS session record: {e}"),
                     }
                 }
             }
@@ -815,6 +885,27 @@ impl NefContext {
     pub fn subscription_find(&self, id: &str) -> Option<NefMonitoringSubscription> {
         let subs = self.subscriptions.read().ok()?;
         subs.get(id).cloned()
+    }
+
+    /// The T8 monitoring subscriptions of an AF (#3022), in the order of their ids: those
+    /// [`NefMonitoringSubscription::is_t8_of`] it.
+    pub fn subscriptions_of(
+        &self,
+        caller_id: Option<&str>,
+        scs_as_id: &str,
+    ) -> Vec<NefMonitoringSubscription> {
+        let mut own: Vec<_> = self
+            .subscriptions
+            .read()
+            .map(|subs| {
+                subs.values()
+                    .filter(|s| s.is_t8_of(caller_id, scs_as_id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        own.sort_by(|a, b| a.id.cmp(&b.id));
+        own
     }
 
     /// Remove a monitoring subscription by NEF subscription ID.
@@ -1042,6 +1133,55 @@ impl NefContext {
             .and_then(|mut t| t.remove(id))
             .is_some();
         if removed {
+            self.persist();
+        }
+        removed
+    }
+
+    /// #3025: store a new AF session with QoS. As many as monitoring subscriptions fit.
+    pub fn qos_session_insert(&self, session: QosSession) -> Result<(), NefContextError> {
+        let mut sessions = self
+            .qos_sessions
+            .write()
+            .map_err(|_| NefContextError::LockPoisoned)?;
+        if sessions.len() >= self.max_subscriptions {
+            return Err(NefContextError::MaxSubscriptionsReached);
+        }
+        // Not persisted: the PCF does not have it yet.
+        sessions.insert(session.id.clone(), session);
+        Ok(())
+    }
+
+    /// #3025: put `session` in the place of the one with its ID, and persist. False when
+    /// there is none.
+    pub fn qos_session_replace(&self, session: QosSession) -> bool {
+        let replaced = self.qos_sessions.write().is_ok_and(|mut sessions| {
+            sessions
+                .get_mut(&session.id)
+                .map(|stored| *stored = session)
+                .is_some()
+        });
+        if replaced {
+            self.persist();
+        }
+        replaced
+    }
+
+    pub fn qos_session_find(&self, id: &str) -> Option<QosSession> {
+        self.qos_sessions.read().ok()?.get(id).cloned()
+    }
+
+    pub fn qos_sessions(&self) -> Vec<QosSession> {
+        self.qos_sessions
+            .read()
+            .map(|sessions| sessions.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// #3025: forget an AF session with QoS, and persist.
+    pub fn qos_session_remove(&self, id: &str) -> Option<QosSession> {
+        let removed = self.qos_sessions.write().ok()?.remove(id);
+        if removed.is_some() {
             self.persist();
         }
         removed

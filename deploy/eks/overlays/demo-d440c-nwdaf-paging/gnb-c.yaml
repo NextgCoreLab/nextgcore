@@ -57,7 +57,7 @@ data:
     nkef_enabled: false
     isac_enabled: false
     agent_enabled: false
-    as_security_enabled: false
+    as_security_enabled: true
     sim_position: { x: 50, y: 87, z: 0 }
     handover_neighbours:
       - nci: 0x000000010

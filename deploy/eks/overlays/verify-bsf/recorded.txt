@@ -1,0 +1,19 @@
+# What peer.pl printed for a real BSF, before and after the fixes: CASE before|now LINE.
+known before nothing_there=none
+known before both_there=none
+known before replaced=none
+known now nothing_there=none
+known now both_there=session,ue
+known now replaced=ue
+event before told=session[dnn+snssai]
+event before told=ue[]
+event now told=session[bindLevel+dnn+ipv4Addr+ipv6Prefixes+pcfIpEndPoints+pcfSetId+snssai]
+event now told=ue[bindLevel+pcfIpEndPoints+pcfSetId]
+same-pcf before first=201
+same-pcf before other_dnn=201 cause=none pcf=none
+same-pcf before per_dnn=403
+same-pcf before at_once=40 taken=1 refused=39
+same-pcf now first=201
+same-pcf now other_dnn=403 cause=EXISTING_BINDING_INFO_FOUND pcf=pcf1.example.com
+same-pcf now per_dnn=201
+same-pcf now at_once=40 taken=1 refused=39
