@@ -89,3 +89,9 @@ policy-kept before change=204 new=nothing
 policy-kept now complete=204 stored=PATCH upsis=APEQAAE=
 policy-kept now update=200/UE_POLICY
 policy-kept now change=204 new=001-01/1:ims
+am-policy before create=201 rfsp=1 pras=none triggers=none
+am-policy before gold=204 told=nothing
+am-policy before gone=204 told=nothing
+am-policy now create=201 rfsp=2 pras=none triggers=none
+am-policy now gold=204 rfsp=7 pras=11 triggers=PRA_CH
+am-policy now gone=204 rfsp=2 pras=null triggers=null

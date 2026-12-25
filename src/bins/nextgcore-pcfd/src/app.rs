@@ -31,7 +31,7 @@ use crate::pcf_sm::PcfSmContext;
 use crate::sbi_path::*;
 use crate::sm_policy_build::{build_sm_policy_decision, format_bitrate, parse_bitrate};
 use crate::timer::timer_manager;
-use crate::{npcf_handler, nudr_handler, sbi_path, ue_policy};
+use crate::{am_policy, npcf_handler, nudr_handler, sbi_path, ue_policy};
 
 /// NextGCore PCF - Policy Control Function
 #[derive(Parser, Debug)]
@@ -404,6 +404,11 @@ pub async fn run() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("configuration file {}: {e}", args.config))?;
     log::info!("pcf.policy.home_plmns = {home_plmns:?}");
     crate::home_plmn::set(home_plmns);
+    // #2864: `pcf.policy.am_categories`, the AM policy of a subscriber category.
+    let am_categories = crate::am_policy::from_config_root(&demo_config_root(&args.config)?)
+        .map_err(|e| anyhow::anyhow!("configuration file {}: {e}", args.config))?;
+    log::info!("pcf.policy.am_categories = {am_categories:?}");
+    crate::am_policy::set(am_categories);
     log::info!(
         "pcf.policy.udr_required = {}: a policy create while the NRF does not answer and no \
          UDR is known is {}",
@@ -1401,31 +1406,6 @@ fn negotiated_feature_bits(consumer_hex: Option<&str>, supported: u64) -> u64 {
 
 // AM Policy Control handlers
 
-/// Provision the access-and-mobility policy for an association from the UDR's AM
-/// subscription data (TS 29.507 §4.2.2.2).
-///
-/// Returns the wire members of the policy — `ueAmbr`, and `rfsp` /`servAreaRes`
-/// when the operator provisioned them — as a map with **absent members simply
-/// absent**. Before #89 the create emitted `"servAreaRes": null` and
-/// `"rfsp": null`, which no `ServiceAreaRestriction` / `RfspIndex` schema accepts,
-/// so a strict AMF's validator rejected the body.
-///
-/// The UDR is the source; the local subscriber DB is the fallback for `ueAmbr`
-/// only, which is all it holds. `rfsp` is range-checked (1..=256) because a value
-/// outside it is not an `RfspIndex` and forwarding it would push the rejection
-/// onto the AMF.
-///
-/// #1597: `Err` when the UDR answered a 5xx (TS 29.504 SYSTEM_FAILURE, #1534),
-/// and (#1613) when a discovered UDR gave no answer. That is not "nothing
-/// provisioned": deciding from it would authorise an AM policy without the
-/// subscriber's restrictions.
-async fn provision_am_policy(
-    supi: &str,
-) -> Result<serde_json::Map<String, serde_json::Value>, sbi_path::UdrError> {
-    let am_data = sbi_path::pcf_udr_am_subscription_data(supi).await?;
-    Ok(am_policy_from(supi, am_data.as_ref()))
-}
-
 /// #1597: the answer to a policy create whose UDR read failed: `500
 /// SYSTEM_FAILURE` (TS 29.500 Table 5.2.7.2-1, "generic error condition in the
 /// NF"). The PCF has no basis for a decision, and authorising the local default
@@ -1438,62 +1418,6 @@ fn udr_read_failed(what: &str, supi: &str, e: &sbi_path::UdrError) -> SbiRespons
         &format!("{what}: the subscription data could not be read from the UDR"),
         Some("SYSTEM_FAILURE"),
     )
-}
-
-/// [`provision_am_policy`] from an AM subscription data document already read
-/// (`None`: nothing provisioned), so a re-evaluation that read it itself (#1261)
-/// decides with the same rules.
-fn am_policy_from(
-    supi: &str,
-    am_data: Option<&serde_json::Value>,
-) -> serde_json::Map<String, serde_json::Value> {
-    let mut policy = serde_json::Map::new();
-
-    if let Some(am_data) = am_data {
-        if let Some(ambr) = am_data.get("subscribedUeAmbr") {
-            policy.insert("ueAmbr".to_string(), ambr.clone());
-        }
-        match am_data.get("rfspIndex").and_then(|v| v.as_u64()) {
-            Some(rfsp) if (1..=256).contains(&rfsp) => {
-                policy.insert("rfsp".to_string(), serde_json::json!(rfsp));
-            }
-            Some(rfsp) => log::warn!("[{supi}] UDR rfspIndex {rfsp} is outside 1..=256; omitted"),
-            None => {}
-        }
-        // ServiceAreaRestriction: restrictionType and areas are both-or-neither
-        // (TS 29.571), so a half-populated one is dropped rather than forwarded.
-        if let Some(sar) = am_data.get("serviceAreaRestriction") {
-            let has_type = sar.get("restrictionType").is_some();
-            let has_areas = sar.get("areas").is_some();
-            if has_type == has_areas {
-                policy.insert("servAreaRes".to_string(), sar.clone());
-            } else {
-                log::warn!(
-                    "[{supi}] UDR serviceAreaRestriction has restrictionType xor areas; omitted"
-                );
-            }
-        }
-    }
-
-    // ueAmbr fallback: the local subscriber DB, which is where the pre-#89 code
-    // read it from and all it can supply. #1460: a failed or empty read leaves
-    // `ueAmbr` out (there is no subscribed UE-AMBR to authorise, TS 29.507
-    // §4.2.2.2 item c), so the AMF keeps its own; it used to be 1 Gbps.
-    if !policy.contains_key("ueAmbr") {
-        match nudr_handler::pcf_read_subscription_data(supi) {
-            Ok(sd) => {
-                policy.insert(
-                    "ueAmbr".to_string(),
-                    serde_json::json!({
-                        "uplink": format_bitrate(sd.ambr_uplink),
-                        "downlink": format_bitrate(sd.ambr_downlink),
-                    }),
-                );
-            }
-            Err(why) => log::warn!("[{supi}] AM policy carries no ueAmbr: {why}"),
-        }
-    }
-    policy
 }
 
 /// #1524: whether an AM policy association carries an authorised UE-AMBR. TS
@@ -1677,10 +1601,10 @@ pub async fn handle_am_policy_create(request: &SbiRequest) -> SbiResponse {
         return send_bad_request("suppFeat is required", Some("MANDATORY_IE_MISSING"));
     };
 
-    // Provision the access-and-mobility policy before the association exists, so a
-    // failed UDR read (#1597) refuses the create without leaving one behind.
-    let mut policy = match provision_am_policy(supi).await {
-        Ok(policy) => policy,
+    // The subscriber's AM policy data before the association exists, so a failed
+    // UDR read (#1597) refuses the create without leaving one behind.
+    let policy_doc = match sbi_path::pcf_udr_am_policy_data(supi).await {
+        Ok(doc) => doc,
         Err(e) => return udr_read_failed("AM policy create", supi, &e),
     };
 
@@ -1694,6 +1618,10 @@ pub async fn handle_am_policy_create(request: &SbiRequest) -> SbiResponse {
 
     match ue_am {
         Some(ue_am) => {
+            // #2864: the subscribed values are the AMF's, which has them from the UDM.
+            let mut subscribed = serde_json::Map::new();
+            am_policy::take_subscribed(&mut subscribed, &policy_data, &ue_am.association_id);
+            let mut policy = am_policy::decide(&subscribed, policy_doc.as_ref());
             // The triggers before storing, so the association carries them and the
             // policy from the moment it exists.
             let mut triggers = am_policy_triggers(&policy_data, &policy);
@@ -1711,6 +1639,7 @@ pub async fn handle_am_policy_create(request: &SbiRequest) -> SbiResponse {
             } else {
                 Some(serde_json::Value::Object(policy))
             };
+            am_policy::set_pra_trigger(am_policy.as_ref(), &mut triggers);
             let alt_notif_uris = alternate_notification_uris(&policy_data, notification_uri);
 
             // Persist the notification URI so later AM policy update notifies
@@ -1720,6 +1649,7 @@ pub async fn handle_am_policy_create(request: &SbiRequest) -> SbiResponse {
                 updated.alt_notif_uris = alt_notif_uris;
                 updated.triggers = triggers.clone();
                 updated.am_policy = am_policy.clone();
+                updated.am_subscribed = subscribed;
                 if let Ok(context) = ctx.read() {
                     context.ue_am_update(&updated);
                 }
@@ -2033,6 +1963,8 @@ pub async fn handle_am_policy_update(pol_asso_id: &str, request: &SbiRequest) ->
             // #1580: as `servAreaRes` / `rfsp` the AMF reports changed (items 3, 4).
             updated.serv_area_res_requested |= update_has_serv_area_res;
             updated.rfsp_requested |= update_has_rfsp;
+            let id = updated.association_id.clone();
+            am_policy::take_subscribed(&mut updated.am_subscribed, &update_data, &id);
             apply_am_policy_update(updated, &update_data, &mut changed)
         })
     });
@@ -2045,15 +1977,28 @@ pub async fn handle_am_policy_update(pol_asso_id: &str, request: &SbiRequest) ->
     // ueAmbr able to change after the association is created.
     // #1597: a failed UDR read keeps the policy the association holds rather than
     // re-deciding from an outage, which would drop provisioned restrictions.
-    let provisioned = provision_am_policy(&ue_am.supi).await;
+    let provisioned = sbi_path::pcf_udr_am_policy_data(&ue_am.supi).await;
+    // #2864: what the answer says of the presence reporting areas, and the changed
+    // members it does not carry because this request has not got them.
+    let mut pra_changes = serde_json::Map::new();
+    let mut unanswered = serde_json::Map::new();
     let decided = ctx.read().ok().and_then(|context| {
         context.ue_am_modify(ue_am.id, |updated| {
             let authorised = am_ue_ambr_authorised(updated);
             match provisioned {
-                Ok(mut policy) => {
+                Ok(doc) => {
+                    let mut policy = am_policy::decide(&updated.am_subscribed, doc.as_ref());
                     gate_am_ue_ambr(authorised, &mut policy, &mut updated.triggers);
+                    (unanswered, _) = am_policy_changes(updated.am_policy.as_ref(), &policy);
+                    unanswered.retain(|member, _| update_data.get(member).is_none());
                     let am_policy =
                         (!policy.is_empty()).then_some(serde_json::Value::Object(policy));
+                    am_policy::set_pra_trigger(am_policy.as_ref(), &mut updated.triggers);
+                    pra_changes = am_policy::pra_update(
+                        updated.am_policy.as_ref(),
+                        am_policy.as_ref(),
+                        &updated.triggers,
+                    );
                     if am_policy != updated.am_policy {
                         updated.am_policy = am_policy;
                         changed.push("policy");
@@ -2110,10 +2055,22 @@ pub async fn handle_am_policy_update(pol_asso_id: &str, request: &SbiRequest) ->
         update_has_serv_area_res,
         update_has_rfsp,
     );
-    if !update_has_ue_ambr {
-        if let Some(policy) = answered.as_mut().and_then(|p| p.as_object_mut()) {
+    if let Some(policy) = answered.as_mut().and_then(|p| p.as_object_mut()) {
+        if !update_has_ue_ambr {
             policy.remove("ueAmbr");
         }
+        policy.remove("pras");
+    }
+    if !pra_changes.is_empty() {
+        let policy = answered.get_or_insert_with(|| serde_json::json!({}));
+        for (member, value) in pra_changes {
+            policy[member] = value;
+        }
+    }
+    // The policy data changed since the last decision, and the notification of it will
+    // find nothing new.
+    if !unanswered.is_empty() {
+        sbi_path::pcf_sbi_send_am_policy_control_notify(updated.id, &unanswered);
     }
     SbiResponse::with_status(200)
         .with_json_body(&sbi_path::build_am_policy_update(
@@ -4379,17 +4336,8 @@ async fn reauthorise_sm_sessions(
 /// live-path reads use, so a stuck UDR cannot hold the notification's answer.
 const UDR_REREAD_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The AM policy members a PCF-initiated PolicyUpdate carries when they change
-/// (TS 29.507 §4.2.3.3.2): the Service Area Restriction, the RFSP index and the
-/// UE-AMBR.
-///
-/// §4.2.3.3.2 includes `ueAmbr` only "if the UE-AMBR_Authorization feature is
-/// supported": #1524, [`reevaluate_am_policy`] drops it from both policies it
-/// compares unless the association authorises one ([`gate_am_ue_ambr`]).
-const AM_UPDATE_NOTIFY_MEMBERS: [&str; 3] = ["servAreaRes", "rfsp", "ueAmbr"];
-
 /// The members of a re-evaluated AM policy that a PCF-initiated PolicyUpdate must
-/// carry (#1261): each [`AM_UPDATE_NOTIFY_MEMBERS`] member that was added or whose
+/// carry (#1261): each [`am_policy::SUBSCRIBED_MEMBERS`] member that was added or whose
 /// value changed, as its complete new value (TS 29.507 §4.2.3.3.1 bullets 3 and 4;
 /// the unchanged ones are not provided, bullet 6), and the names of those that
 /// were removed.
@@ -4398,6 +4346,10 @@ const AM_UPDATE_NOTIFY_MEMBERS: [&str; 3] = ["servAreaRes", "rfsp", "ueAmbr"];
 /// PolicyUpdate (TS 29.507 Annex A), so the bullet 5 "NULL" does not apply, and
 /// the §4.2.3.3.2 NOTE leaves how a PCF reverts an attribute "out of
 /// specification". So a removal is reported to the caller and not sent.
+///
+/// §4.2.3.3.2 includes `ueAmbr` only "if the UE-AMBR_Authorization feature is
+/// supported": #1524, the callers drop it from both policies unless the association
+/// authorises one ([`gate_am_ue_ambr`]).
 fn am_policy_changes(
     old: Option<&serde_json::Value>,
     new: &serde_json::Map<String, serde_json::Value>,
@@ -4407,7 +4359,7 @@ fn am_policy_changes(
 ) {
     let mut changes = serde_json::Map::new();
     let mut removed = Vec::new();
-    for member in AM_UPDATE_NOTIFY_MEMBERS {
+    for member in am_policy::SUBSCRIBED_MEMBERS {
         let was = old.and_then(|o| o.get(member));
         match (was, new.get(member)) {
             (was, Some(now)) if was != Some(now) => {
@@ -4426,50 +4378,54 @@ fn am_policy_changes(
 /// notification was sent.
 ///
 /// No notification is sent when the decision did not change (§5.1.2.2 step 3:
-/// only "if the PCF decided to update" the policy), or when the AM subscription
+/// only "if the PCF decided to update" the policy), or when the AM policy
 /// data could not be read: a failed read is not "nothing provisioned", and
 /// deciding from it would revert the UE's restrictions on a transient error.
 async fn reevaluate_am_policy(udr: &sbi_path::DiscoveredEndpoint, ue_am: PcfUeAm) -> bool {
-    let supi = ue_am.supi.clone();
+    let id = ue_am.association_id.clone();
     let read = tokio::time::timeout(
         UDR_REREAD_TIMEOUT,
-        sbi_path::pcf_udr_get_am_subscription_data_from(udr, &supi),
+        sbi_path::pcf_udr_get_am_policy_data_from(udr, &ue_am.supi),
     )
     .await;
-    let am_data = match read {
+    let doc = match read {
         Ok(Ok(doc)) => doc,
         Ok(Err(e)) => {
             log::warn!(
-                "[{supi}] AM policy re-evaluation: reading the AM subscription data failed \
-                 ({e}); association {} keeps its policy",
-                ue_am.association_id
+                "[{id}] AM policy re-evaluation: reading the AM policy data failed ({e}); the \
+                 association keeps its policy"
             );
             return false;
         }
         Err(_) => {
             log::warn!(
-                "[{supi}] AM policy re-evaluation: the AM subscription data read timed out; \
-                 association {} keeps its policy",
-                ue_am.association_id
+                "[{id}] AM policy re-evaluation: reading the AM policy data timed out; the \
+                 association keeps its policy"
             );
             return false;
         }
     };
-    let mut policy = am_policy_from(&supi, am_data.as_ref());
     // Compared with, and written to, the association as it is now: an Update of the
     // AMF may have landed during the read above (#2847).
     let decided = pcf_self().read().ok().and_then(|ctx| {
         ctx.ue_am_modify(ue_am.id, |ue_am| {
             let authorised = am_ue_ambr_authorised(ue_am);
+            let mut policy = am_policy::decide(&ue_am.am_subscribed, doc.as_ref());
             gate_am_ue_ambr(authorised, &mut policy, &mut Vec::new());
             let mut stored = ue_am.am_policy.clone();
             if let Some(stored) = stored.as_mut().and_then(|p| p.as_object_mut()) {
                 // A policy stored before #1524 can hold an unauthorised `ueAmbr`.
                 gate_am_ue_ambr(authorised, stored, &mut Vec::new());
             }
-            let (changes, removed) = am_policy_changes(stored.as_ref(), &policy);
+            let (mut changes, removed) = am_policy_changes(stored.as_ref(), &policy);
             let fresh = (!policy.is_empty()).then_some(serde_json::Value::Object(policy));
             let changed = fresh != ue_am.am_policy;
+            am_policy::set_pra_trigger(fresh.as_ref(), &mut ue_am.triggers);
+            changes.extend(am_policy::pra_update(
+                ue_am.am_policy.as_ref(),
+                fresh.as_ref(),
+                &ue_am.triggers,
+            ));
             // Stored whatever changed, so the AMF's next Update is answered with the
             // decision this re-evaluation made (TS 29.507 §4.2.3).
             ue_am.am_policy = fresh;
@@ -4477,31 +4433,30 @@ async fn reevaluate_am_policy(udr: &sbi_path::DiscoveredEndpoint, ue_am: PcfUeAm
         })
     });
     let Some((changes, removed, changed)) = decided else {
-        log::debug!("[{supi}] AM policy re-evaluation: the association is gone");
+        log::debug!("[{id}] AM policy re-evaluation: the association is gone");
         return false;
     };
     if !removed.is_empty() {
         log::warn!(
-            "[{supi}] AM policy re-evaluation: {removed:?} no longer provisioned. PolicyUpdate \
+            "[{id}] AM policy re-evaluation: {removed:?} no longer provisioned. PolicyUpdate \
              cannot remove them (not nullable, TS 29.507 §4.2.3.3.2 NOTE), so the AMF keeps \
              the values it has"
         );
     }
     if !changed {
-        log::debug!("[{supi}] AM policy re-evaluation: unchanged");
+        log::debug!("[{id}] AM policy re-evaluation: unchanged");
         return false;
     }
     if changes.is_empty() {
         log::info!(
-            "[{supi}] AM policy re-evaluation: stored, but no member PolicyUpdate carries \
+            "[{id}] AM policy re-evaluation: stored, but no member PolicyUpdate carries \
              changed; no UpdateNotify"
         );
         return false;
     }
     log::info!(
-        "[{supi}] AM policy re-evaluation: {:?} changed; sending UpdateNotify for {}",
-        changes.keys().collect::<Vec<_>>(),
-        ue_am.association_id
+        "[{id}] AM policy re-evaluation: {:?} changed; sending UpdateNotify",
+        changes.keys().collect::<Vec<_>>()
     );
     sbi_path::pcf_sbi_send_am_policy_control_notify(ue_am.id, &changes)
 }
@@ -8437,9 +8392,14 @@ mod tests {
     // notification, the SmPolicyControl envelope.
     // ========================================================================
 
+    /// Whether `path` is an AmPolicyData resource (TS 29.519 §5.2.4).
+    fn is_am_policy_data(path: &str) -> bool {
+        path.starts_with("/nudr-dr/v2/policy-data/ues/") && path.ends_with("/am-data")
+    }
+
     /// Start a mock NRF+UDR on one port: the NRF SearchResult points back at
-    /// itself, and the UDR leg serves the AM subscription data an association's
-    /// policy is provisioned from.
+    /// itself, and the UDR leg serves the AmPolicyData an association's policy is
+    /// decided on.
     async fn start_mock_nrf_udr_am_data(
         am_data: serde_json::Value,
     ) -> nextgcore_sbi::server::SbiServer {
@@ -8469,7 +8429,7 @@ mod tests {
                         }))
                         .unwrap_or_else(|_| SbiResponse::with_status(500));
                 }
-                if path.ends_with("/provisioned-data/am-data") {
+                if is_am_policy_data(&path) {
                     return SbiResponse::with_status(200)
                         .with_json_body(&am_data)
                         .unwrap_or_else(|_| SbiResponse::with_status(500));
@@ -9316,7 +9276,7 @@ mod tests {
                                 Some("SYSTEM_FAILURE"),
                             );
                         }
-                        if path.ends_with("/provisioned-data/am-data") {
+                        if is_am_policy_data(&path) {
                             return SbiResponse::with_status(200)
                                 .with_json_body(&am_data)
                                 .unwrap_or_else(|_| SbiResponse::with_status(500));
@@ -9361,8 +9321,11 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         crate::test_support::init_context();
         let status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(500));
+        let _gold = crate::test_support::am_categories(
+            serde_json::json!([{ "category": "gold", "rfsp": 5 }]),
+        );
         let (udr, _nrf) =
-            start_mock_udr_1597(status.clone(), serde_json::json!({ "rfspIndex": 5 })).await;
+            start_mock_udr_1597(status.clone(), serde_json::json!({ "subscCats": ["gold"] })).await;
         let create = |supi: &str| {
             make_request(
                 "POST",
@@ -9411,8 +9374,11 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         crate::test_support::init_context();
         let status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let _gold = crate::test_support::am_categories(
+            serde_json::json!([{ "category": "gold", "rfsp": 5 }]),
+        );
         let (udr, _nrf) =
-            start_mock_udr_1597(status.clone(), serde_json::json!({ "rfspIndex": 5 })).await;
+            start_mock_udr_1597(status.clone(), serde_json::json!({ "subscCats": ["gold"] })).await;
         let resp = pcf_sbi_request_handler(make_request(
             "POST",
             "/npcf-am-policy-control/v1/policies",
@@ -9727,7 +9693,7 @@ mod tests {
     const UDR_EMPTY_1621: u16 = 2;
 
     /// #1621: a mock UDR (no NRF) whose every nudr-dr GET answers per `mode`:
-    /// [`UDR_OK_1621`] am-data `{ "rfspIndex": 5 }` (other reads 404),
+    /// [`UDR_OK_1621`] an AmPolicyData with the category `gold` (other reads 404),
     /// [`UDR_GARBLED_1621`], [`UDR_EMPTY_1621`], or else that HTTP status.
     async fn start_udr_1621(
         mode: std::sync::Arc<std::sync::atomic::AtomicU16>,
@@ -9757,11 +9723,9 @@ mod tests {
                     tokio::time::sleep(delay).await;
                     let path = req.header.uri.split('?').next().unwrap_or("").to_string();
                     match mode {
-                        UDR_OK_1621 if path.ends_with("/provisioned-data/am-data") => {
-                            SbiResponse::with_status(200)
-                                .with_json_body(&serde_json::json!({ "rfspIndex": 5 }))
-                                .unwrap_or_else(|_| SbiResponse::with_status(500))
-                        }
+                        UDR_OK_1621 if is_am_policy_data(&path) => SbiResponse::with_status(200)
+                            .with_json_body(&serde_json::json!({ "subscCats": ["gold"] }))
+                            .unwrap_or_else(|_| SbiResponse::with_status(500)),
                         UDR_OK_1621 => SbiResponse::with_status(404),
                         UDR_GARBLED_1621 => SbiResponse::with_status(200)
                             .with_body("{not json".to_string(), "application/json"),
@@ -9881,6 +9845,9 @@ mod tests {
         let _ues = cleanup_1621((16211u64..=16215).map(|n| format!("imsi-0010100000{n}")));
         crate::test_support::init_context();
         let mode = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(UDR_OK_1621));
+        let _gold = crate::test_support::am_categories(
+            serde_json::json!([{ "category": "gold", "rfsp": 5 }]),
+        );
         let (udr, port) = start_udr_1621(mode.clone()).await;
         let udr_port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(port));
         let (nrf, _nrf_uri) = start_mock_nrf_1613(udr_port.clone()).await;
@@ -9947,6 +9914,9 @@ mod tests {
         let _ues = cleanup_1621((16241u64..=16245).map(|n| format!("imsi-0010100000{n}")));
         crate::test_support::init_context();
         let mode = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(UDR_OK_1621));
+        let _gold = crate::test_support::am_categories(
+            serde_json::json!([{ "category": "gold", "rfsp": 5 }]),
+        );
         let (udr, port) = start_udr_1621(mode.clone()).await;
         let mock = std::sync::Arc::new(NrfMock1621 {
             udr_port: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(port)),
@@ -10015,6 +9985,9 @@ mod tests {
         let _ues = cleanup_1621((16531u64..=16537).map(|n| format!("imsi-0010100000{n}")));
         crate::test_support::init_context();
         let mode = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(UDR_OK_1621));
+        let _gold = crate::test_support::am_categories(
+            serde_json::json!([{ "category": "gold", "rfsp": 5 }]),
+        );
         let (udr, port) = start_udr_1621(mode.clone()).await;
         let mock = std::sync::Arc::new(NrfMock1621 {
             udr_port: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(port)),
@@ -10092,6 +10065,9 @@ mod tests {
         crate::test_support::init_context();
         let mode = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(UDR_OK_1621));
         let udr_delay = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let _gold = crate::test_support::am_categories(
+            serde_json::json!([{ "category": "gold", "rfsp": 5 }]),
+        );
         let (udr, port) = start_udr_delayed_1621(mode, udr_delay.clone()).await;
         let mock = std::sync::Arc::new(NrfMock1621 {
             udr_port: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(port)),
@@ -10164,6 +10140,9 @@ mod tests {
         );
         crate::test_support::init_context();
         let mode = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(UDR_OK_1621));
+        let _gold = crate::test_support::am_categories(
+            serde_json::json!([{ "category": "gold", "rfsp": 5 }]),
+        );
         let (udr, port) = start_udr_1621(mode.clone()).await;
         let (nrf, _nrf_uri) =
             start_mock_nrf_1613(std::sync::Arc::new(std::sync::atomic::AtomicU16::new(port))).await;
@@ -10507,15 +10486,16 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         crate::test_support::init_context();
-        let udr = start_mock_nrf_udr_am_data(serde_json::json!({
-            "subscribedUeAmbr": { "uplink": "1 Gbps", "downlink": "2 Gbps" },
-            "rfspIndex": 7,
-            "serviceAreaRestriction": {
+        let _gold = crate::test_support::am_categories(serde_json::json!([{
+            "category": "gold",
+            "rfsp": 7,
+            "service_area": {
                 "restrictionType": "ALLOWED_AREAS",
                 "areas": [{ "tacs": ["000001"] }]
-            }
-        }))
-        .await;
+            },
+            "ue_ambr": { "uplink": "1 Gbps", "downlink": "2 Gbps" }
+        }]));
+        let udr = start_mock_nrf_udr_am_data(serde_json::json!({ "subscCats": ["gold"] })).await;
 
         let resp = pcf_sbi_request_handler(make_request(
             "POST",
@@ -10538,7 +10518,7 @@ mod tests {
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
         let pol_id = body["polAssoId"].as_str().unwrap().to_string();
 
-        assert_eq!(body["rfsp"], 7, "rfsp provisioned from UDR am-data: {body}");
+        assert_eq!(body["rfsp"], 7, "the RFSP of the category: {body}");
         assert_eq!(body["servAreaRes"]["restrictionType"], "ALLOWED_AREAS");
         assert_eq!(body["ueAmbr"]["uplink"], "1 Gbps");
         assert_eq!(body["suppFeat"], "4");
@@ -10567,7 +10547,7 @@ mod tests {
     /// #1580: TS 29.507 §4.2.2.2 / §4.2.3.2 items a and b. The create, the GET and
     /// the Update answer `servAreaRes` / `rfsp` only when the AMF sent that attribute
     /// (on the create, or for the Update in that request), with the PCF's authorised
-    /// value (the UDR's, not the AMF's).
+    /// value (the category's, not the AMF's).
     ///
     /// REVERT-VERIFIED: with `am_answer_policy` returning the policy whole, the
     /// create without either member answers both; with the update answer filtered
@@ -10584,11 +10564,10 @@ mod tests {
             "restrictionType": "ALLOWED_AREAS",
             "areas": [{ "tacs": ["000001"] }]
         });
-        let udr = start_mock_nrf_udr_am_data(serde_json::json!({
-            "rfspIndex": 7,
-            "serviceAreaRestriction": sar
-        }))
-        .await;
+        let _gold = crate::test_support::am_categories(
+            serde_json::json!([{ "category": "gold", "rfsp": 7, "service_area": sar }]),
+        );
+        let udr = start_mock_nrf_udr_am_data(serde_json::json!({ "subscCats": ["gold"] })).await;
         let create = |supi: &str, extra: serde_json::Value| {
             let mut body = serde_json::json!({
                 "supi": supi,
@@ -10625,7 +10604,7 @@ mod tests {
             assert!(body.get("rfsp").is_none(), "{body}");
         }
 
-        // Only rfsp sent: the authorised (UDR) RFSP, and no servAreaRes.
+        // Only rfsp sent: the authorised RFSP, and no servAreaRes.
         let created = json(
             pcf_sbi_request_handler(create(
                 "imsi-001010000025801",
@@ -10680,13 +10659,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         crate::test_support::init_context();
-        // am-data with no rfspIndex and a HALF-populated serviceAreaRestriction
-        // (restrictionType without areas), which TS 29.571 forbids.
-        let udr = start_mock_nrf_udr_am_data(serde_json::json!({
-            "subscribedUeAmbr": { "uplink": "1 Gbps", "downlink": "2 Gbps" },
-            "serviceAreaRestriction": { "restrictionType": "ALLOWED_AREAS" }
-        }))
-        .await;
+        let udr = start_mock_nrf_udr_am_data(serde_json::json!({})).await;
 
         let resp = pcf_sbi_request_handler(make_request(
             "POST",
@@ -10694,181 +10667,29 @@ mod tests {
             Some(serde_json::json!({
                 "supi": "imsi-001010000000891",
                 "notificationUri": "http://127.0.0.1:9/namf-callback/v1/am-policy/89",
-                "suppFeat": "0"
+                "suppFeat": "4",
+                // An RfspIndex is 1..=256; restrictionType without areas, which TS
+                // 29.571 forbids; and an Ambr with one direction.
+                "rfsp": 257,
+                "servAreaRes": { "restrictionType": "ALLOWED_AREAS" },
+                "ueAmbr": { "uplink": "1 Gbps" }
             })),
         ))
         .await;
         assert_eq!(resp.status, 201);
         let body: serde_json::Value =
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        for member in ["servAreaRes", "rfsp"] {
+        for member in ["servAreaRes", "rfsp", "ueAmbr", "pras", "triggers"] {
             assert!(
                 body.get(member).is_none(),
                 "{member} must be ABSENT, not null: {body}"
             );
         }
-        // An out-of-range rfspIndex is dropped rather than forwarded.
-        assert!(body.get("rfsp").is_none());
         udr.stop().await.ok();
     }
 
-    /// #1460: create an AM policy for `supi` against UDR am-data with an RFSP index
-    /// and no `subscribedUeAmbr`, the AMF sending its own `ueAmbr`; answers the create
-    /// body and the GET body.
-    async fn am_create_without_udr_ue_ambr_1460(
-        supi: &str,
-    ) -> (serde_json::Value, serde_json::Value) {
-        let udr = start_mock_nrf_udr_am_data(serde_json::json!({ "rfspIndex": 5 })).await;
-        let resp = pcf_sbi_request_handler(make_request(
-            "POST",
-            "/npcf-am-policy-control/v1/policies",
-            Some(serde_json::json!({
-                "supi": supi,
-                "notificationUri": "http://127.0.0.1:9/namf-callback/v1/am-policy/1460",
-                // #1524: UE-AMBR_Authorization negotiated, so the #1460 rules for
-                // the authorised UE-AMBR are what decides.
-                "suppFeat": "4",
-                // #1580: the AMF's UDM RFSP, so the answer carries the authorised one.
-                "rfsp": 1,
-                "ueAmbr": { "uplink": "500 Mbps", "downlink": "500 Mbps" }
-            })),
-        ))
-        .await;
-        assert_eq!(resp.status, 201, "create: {:?}", resp.http.content);
-        let created: serde_json::Value =
-            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        let pol_id = created["polAssoId"].as_str().unwrap().to_string();
-        let resp = pcf_sbi_request_handler(make_request(
-            "GET",
-            &format!("/npcf-am-policy-control/v1/policies/{pol_id}"),
-            None,
-        ))
-        .await;
-        assert_eq!(resp.status, 200);
-        let got: serde_json::Value =
-            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        udr.stop().await.ok();
-        (created, got)
-    }
-
-    /// #1460: with no `subscribedUeAmbr` from the UDR and no subscriber in the store,
-    /// there is no UE-AMBR to authorise, so the policy carries none (TS 29.507
-    /// §4.2.2.2 item c), and the AMF's own value is not reported as a change.
-    ///
-    /// REVERT-VERIFIED: with the 1 Gbps fallback back in `pcf_read_subscription_data`,
-    /// the create answers `ueAmbr` 1 Gbps/1 Gbps and adds `UE_AMBR_CH`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global NRF URI / PCF context
-    async fn am_policy_with_no_subscribed_ue_ambr_carries_none_1460() {
-        let _guard = crate::test_support::CONTEXT_GUARD
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        crate::test_support::init_context();
-        let (created, got) = am_create_without_udr_ue_ambr_1460("imsi-001010000001460").await;
-        for body in [&created, &got] {
-            assert_eq!(body["rfsp"], 5, "the UDR's policy is provisioned: {body}");
-            assert!(body.get("ueAmbr").is_none(), "no invented UE-AMBR: {body}");
-            assert!(body.get("triggers").is_none(), "{body}");
-        }
-    }
-
-    /// #1526 review: the success path. The UDR's am-data has no `subscribedUeAmbr`,
-    /// and the subscriber store provisions the subscriber's `ambr` (30/60 Mbps): that
-    /// is the UE-AMBR there is, and both the create and the GET carry it.
-    ///
-    /// REVERT-VERIFIED: with `pcf_read_subscription_data` always answering `Err`,
-    /// this fails (no `ueAmbr`).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global NRF URI / PCF context
-    async fn am_policy_carries_the_stores_ue_ambr_1460() {
-        let _guard = crate::test_support::CONTEXT_GUARD
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        crate::test_support::init_context();
-        let supi = "imsi-001010000031460";
-        nextgcore_dbi::test_store::provision_subscriber_document(
-            supi,
-            nextgcore_dbi::mongodb::bson::doc! {
-                "imsi": supi.trim_start_matches("imsi-"),
-                "ambr": { "uplink": { "value": 30, "unit": 2 },
-                          "downlink": { "value": 60, "unit": 2 } },
-            },
-        );
-        let (created, got) = am_create_without_udr_ue_ambr_1460(supi).await;
-        for body in [&created, &got] {
-            assert_eq!(
-                body["ueAmbr"],
-                serde_json::json!({ "uplink": "30 Mbps", "downlink": "60 Mbps" }),
-                "the store's UE-AMBR: {body}"
-            );
-            assert_eq!(body["rfsp"], 5, "{body}");
-        }
-    }
-
-    /// #1526 review: a store `ambr` with one direction missing is not a UE-AMBR
-    /// (TS 29.571 Table 5.5.4.2-1: both members are mandatory), so the policy
-    /// carries none, rather than "0 bps" for the missing direction.
-    ///
-    /// REVERT-VERIFIED: without the one-direction check, the create answers
-    /// `ueAmbr` with downlink "0 bps".
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global NRF URI / PCF context
-    async fn am_policy_for_half_a_stored_ambr_carries_none_1460() {
-        let _guard = crate::test_support::CONTEXT_GUARD
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        crate::test_support::init_context();
-        let supi = "imsi-001010000041460";
-        nextgcore_dbi::test_store::provision_subscriber_document(
-            supi,
-            nextgcore_dbi::mongodb::bson::doc! {
-                "imsi": supi.trim_start_matches("imsi-"),
-                "ambr": { "uplink": { "value": 30, "unit": 2 } },
-            },
-        );
-        let (created, got) = am_create_without_udr_ue_ambr_1460(supi).await;
-        for body in [&created, &got] {
-            assert_eq!(body["rfsp"], 5, "{body}");
-            assert!(body.get("ueAmbr").is_none(), "no half UE-AMBR: {body}");
-        }
-        assert!(
-            crate::nudr_handler::pcf_read_subscription_data(supi)
-                .unwrap_err()
-                .contains("only one direction"),
-            "it was the half ambr that decided"
-        );
-    }
-
-    /// #1460: a subscriber the store knows, with no `ambr` in its document (dbi
-    /// reads 0/0), has no UE-AMBR either: the policy carries none, not "0 bps".
-    ///
-    /// REVERT-VERIFIED: without the 0/0 check, the create answers `ueAmbr` with
-    /// 0 in both directions.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global NRF URI / PCF context
-    async fn am_policy_for_a_subscriber_with_no_ambr_carries_none_1460() {
-        let _guard = crate::test_support::CONTEXT_GUARD
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        crate::test_support::init_context();
-        let supi = "imsi-001010000011460";
-        nextgcore_dbi::test_store::provision_subscriber(supi, &[]);
-        let (created, got) = am_create_without_udr_ue_ambr_1460(supi).await;
-        for body in [&created, &got] {
-            assert_eq!(body["rfsp"], 5, "{body}");
-            assert!(body.get("ueAmbr").is_none(), "no 0 bps UE-AMBR: {body}");
-        }
-        // And it was the empty subscriber that decided, not a failed read.
-        assert_eq!(
-            crate::nudr_handler::pcf_read_subscription_data(supi)
-                .err()
-                .as_deref(),
-            Some("the subscriber carries no ambr"),
-        );
-    }
-
-    /// #1524: create an AM policy for `supi` against UDR am-data provisioning a
-    /// 1/2 Gbps `subscribedUeAmbr`, with the given `suppFeat` and, when
+    /// #1524: create an AM policy for `supi`, whose category has a UE-AMBR of 1/2
+    /// Gbps, with the given `suppFeat` and, when
     /// `amf_ue_ambr`, the AMF's own (different) `ueAmbr`; the consumer also asks
     /// for `UE_AMBR_CH`. Answers the create body and the GET body.
     async fn am_create_1524(
@@ -10876,11 +10697,12 @@ mod tests {
         supp_feat: &str,
         amf_ue_ambr: bool,
     ) -> (serde_json::Value, serde_json::Value) {
-        let udr = start_mock_nrf_udr_am_data(serde_json::json!({
-            "subscribedUeAmbr": { "uplink": "1 Gbps", "downlink": "2 Gbps" },
-            "rfspIndex": 5
-        }))
-        .await;
+        let _gold = crate::test_support::am_categories(serde_json::json!([{
+            "category": "gold",
+            "rfsp": 5,
+            "ue_ambr": { "uplink": "1 Gbps", "downlink": "2 Gbps" }
+        }]));
+        let udr = start_mock_nrf_udr_am_data(serde_json::json!({ "subscCats": ["gold"] })).await;
         let mut req = serde_json::json!({
             "supi": supi,
             "notificationUri": "http://127.0.0.1:9/namf-callback/v1/am-policy/1524",
@@ -11012,11 +10834,12 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         crate::test_support::init_context();
-        let udr = start_mock_nrf_udr_am_data(serde_json::json!({
-            "subscribedUeAmbr": { "uplink": "1 Gbps", "downlink": "2 Gbps" },
-            "rfspIndex": 5
-        }))
-        .await;
+        let _gold = crate::test_support::am_categories(serde_json::json!([{
+            "category": "gold",
+            "rfsp": 5,
+            "ue_ambr": { "uplink": "1 Gbps", "downlink": "2 Gbps" }
+        }]));
+        let udr = start_mock_nrf_udr_am_data(serde_json::json!({ "subscCats": ["gold"] })).await;
         let ue_ambr = serde_json::json!({ "uplink": "1 Gbps", "downlink": "2 Gbps" });
         let update = |pol_id: String, body: serde_json::Value| async move {
             let resp = pcf_sbi_request_handler(make_request(
@@ -11129,7 +10952,7 @@ mod tests {
                             }))
                             .unwrap_or_else(|_| SbiResponse::with_status(500));
                     }
-                    if path.ends_with("/provisioned-data/am-data") {
+                    if is_am_policy_data(&path) {
                         let body = am_data.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         return SbiResponse::with_status(200)
                             .with_json_body(&body)
@@ -11174,13 +10997,14 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         crate::test_support::init_context();
-        let am_data = |rfsp: u64, ul: &str, dl: &str| {
-            serde_json::json!({
-                "subscribedUeAmbr": { "uplink": ul, "downlink": dl },
-                "rfspIndex": rfsp
-            })
-        };
-        let data = std::sync::Arc::new(std::sync::Mutex::new(am_data(5, "1 Gbps", "2 Gbps")));
+        let _categories = crate::test_support::am_categories(serde_json::json!([
+            { "category": "silver", "rfsp": 5,
+              "ue_ambr": { "uplink": "1 Gbps", "downlink": "2 Gbps" } },
+            { "category": "gold", "rfsp": 7,
+              "ue_ambr": { "uplink": "3 Gbps", "downlink": "4 Gbps" } }
+        ]));
+        let of = |category: &str| serde_json::json!({ "subscCats": [category] });
+        let data = std::sync::Arc::new(std::sync::Mutex::new(of("silver")));
         let (peer, port, notified) = start_mock_am_peer_1524(data.clone()).await;
         let cases = [("imsi-001010000051524", "4"), ("imsi-001010000061524", "0")];
         for (supi, supp_feat) in cases {
@@ -11197,7 +11021,7 @@ mod tests {
             .await;
             assert_eq!(resp.status, 201);
         }
-        *data.lock().unwrap_or_else(|e| e.into_inner()) = am_data(7, "3 Gbps", "4 Gbps");
+        *data.lock().unwrap_or_else(|e| e.into_inner()) = of("gold");
         for (supi, _) in cases {
             let resp = pcf_sbi_request_handler(make_request(
                 "POST",
@@ -11234,6 +11058,218 @@ mod tests {
         peer.stop().await.ok();
     }
 
+    /// The peer of #1524, and one association of `supi` with it, which sends `rfsp` 2 as
+    /// the subscribed one. Answers the peer, the association and what it was notified.
+    #[allow(clippy::type_complexity)]
+    async fn am_association_2864(
+        supi: &str,
+        doc: std::sync::Arc<std::sync::Mutex<serde_json::Value>>,
+    ) -> (
+        nextgcore_sbi::server::SbiServer,
+        serde_json::Value,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+    ) {
+        let (peer, port, notified) = start_mock_am_peer_1524(doc).await;
+        let resp = pcf_sbi_request_handler(make_request(
+            "POST",
+            "/npcf-am-policy-control/v1/policies",
+            Some(serde_json::json!({
+                "supi": supi,
+                "notificationUri": format!("http://127.0.0.1:{port}/namf-callback/v1/am"),
+                "suppFeat": "0",
+                "rfsp": 2
+            })),
+        ))
+        .await;
+        assert_eq!(resp.status, 201, "{:?}", resp.http.content);
+        let created = serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+        (peer, created, notified)
+    }
+
+    /// Put `new` in the UDR, tell the PCF, and answer the UpdateNotify that follows
+    /// `seen` others, without its `resourceUri`.
+    async fn am_data_changes_2864(
+        supi: &str,
+        doc: &std::sync::Mutex<serde_json::Value>,
+        new: serde_json::Value,
+        notified: &std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+        seen: usize,
+    ) -> serde_json::Value {
+        *doc.lock().unwrap() = new;
+        let resp = pcf_sbi_request_handler(make_request(
+            "POST",
+            &crate::policy_data_sub::test_notify_path(),
+            Some(serde_json::json!({ "ueId": supi })),
+        ))
+        .await;
+        assert_eq!(resp.status, 204);
+        am_notified_2864(notified, seen).await
+    }
+
+    async fn am_notified_2864(
+        notified: &std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+        seen: usize,
+    ) -> serde_json::Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let got = notified.lock().unwrap().clone();
+            if let Some((_, body)) = got.get(seen) {
+                let mut body = body.clone();
+                assert!(body["resourceUri"].is_string(), "{body}");
+                body.as_object_mut().unwrap().remove("resourceUri");
+                return body;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no UpdateNotify number {seen}: {got:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// #2864: the AM policy is decided on the subscriber's AmPolicyData (TS 29.513
+    /// §5.1.1), and a change of that document is an UpdateNotify. The mock UDR has no
+    /// subscription data to answer with.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global NRF URI / PCF context
+    async fn the_am_policy_follows_the_am_policy_data_2864() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::test_support::init_context();
+        let _gold = crate::test_support::am_categories(serde_json::json!([
+            { "category": "gold", "rfsp": 7 }
+        ]));
+        let supi = "imsi-001010000028640";
+        let doc = std::sync::Arc::new(std::sync::Mutex::new(serde_json::json!({})));
+        let (peer, created, notified) = am_association_2864(supi, doc.clone()).await;
+        let id = created["polAssoId"].as_str().unwrap().to_string();
+        assert_eq!(created["rfsp"], 2, "the subscribed one: {created}");
+        assert!(created.get("triggers").is_none(), "{created}");
+
+        let change = |new, seen| am_data_changes_2864(supi, &doc, new, &notified, seen);
+        // The category's RFSP, and an area to report on.
+        let new = serde_json::json!({
+            "subscCats": ["gold"],
+            "praInfos": { "11": { "praId": "11" }, "12": { "praId": "12" } }
+        });
+        assert_eq!(
+            change(new, 0).await,
+            serde_json::json!({
+                "rfsp": 7,
+                "pras": { "11": { "praId": "11" }, "12": { "praId": "12" } },
+                "triggers": ["PRA_CH"]
+            })
+        );
+        // The AMF reports on it. Nothing changed, so the answer has no `pras`.
+        let update = |body: serde_json::Value| {
+            let path = format!("/npcf-am-policy-control/v1/policies/{id}/update");
+            async move {
+                let resp = pcf_sbi_request_handler(make_request("POST", &path, Some(body))).await;
+                assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+                let body: serde_json::Value =
+                    serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+                body
+            }
+        };
+        let answered = update(serde_json::json!({
+            "triggers": ["PRA_CH"],
+            "praStatuses": { "11": { "praId": "11", "presenceState": "IN_AREA" } }
+        }))
+        .await;
+        assert!(answered.get("pras").is_none(), "{answered}");
+        assert_eq!(answered["triggers"], serde_json::json!(["PRA_CH"]));
+
+        // One area goes; the trigger stays.
+        let new = serde_json::json!({
+            "subscCats": ["gold"],
+            "praInfos": { "11": { "praId": "11" } }
+        });
+        assert_eq!(
+            change(new, 1).await,
+            serde_json::json!({ "pras": { "12": null } })
+        );
+        // Everything goes: the subscribed RFSP is in force again.
+        assert_eq!(
+            change(serde_json::json!({}), 2).await,
+            serde_json::json!({ "rfsp": 2, "pras": null, "triggers": null })
+        );
+        let resp = pcf_sbi_request_handler(make_request(
+            "GET",
+            &format!("/npcf-am-policy-control/v1/policies/{id}"),
+            None,
+        ))
+        .await;
+        let got: serde_json::Value =
+            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+        assert_eq!(got["rfsp"], 2, "{got}");
+        assert!(got.get("pras").is_none() && got.get("triggers").is_none());
+
+        // The AMF's Update is the first to see a change: the answer has the areas, and an
+        // UpdateNotify the RFSP, which that request did not carry (§4.2.3.2 item b).
+        *doc.lock().unwrap() = serde_json::json!({
+            "subscCats": ["gold"],
+            "praInfos": { "11": { "praId": "11" } }
+        });
+        let answered = update(serde_json::json!({ "triggers": ["LOC_CH"] })).await;
+        assert_eq!(
+            answered["pras"],
+            serde_json::json!({ "11": { "praId": "11" } })
+        );
+        assert_eq!(answered["triggers"], serde_json::json!(["PRA_CH"]));
+        assert!(answered.get("rfsp").is_none(), "{answered}");
+        assert_eq!(
+            am_notified_2864(&notified, 3).await,
+            serde_json::json!({ "rfsp": 7 })
+        );
+        // The subscribed RFSP changes while the category's is in force; then it is not.
+        let answered = update(serde_json::json!({ "triggers": ["RFSP_CH"], "rfsp": 3 })).await;
+        assert_eq!(answered["rfsp"], 7, "{answered}");
+        *doc.lock().unwrap() = serde_json::json!({});
+        let answered = update(serde_json::json!({ "triggers": ["RFSP_CH"], "rfsp": 4 })).await;
+        assert_eq!(answered["rfsp"], 4, "{answered}");
+        assert_eq!(answered["pras"], serde_json::Value::Null, "{answered}");
+        assert!(answered.as_object().unwrap().contains_key("pras"));
+        assert_eq!(answered["triggers"], serde_json::Value::Null);
+        assert_eq!(notified.lock().unwrap().len(), 4, "all of it was answered");
+        peer.stop().await.ok();
+    }
+
+    /// #2864: an AmPolicyData that is not an object is a failed read, and the error of a
+    /// request without an answer names its kind, not the request, whose URI has the SUPI.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_am_policy_data_read_is_an_error_that_names_its_kind_2864() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (server, addr) =
+            nextgcore_sbi::test_support::sbi_server_on_free_port(|_req: SbiRequest| async move {
+                SbiResponse::with_status(200)
+                    .with_json_body(&serde_json::json!(["gold"]))
+                    .unwrap()
+            })
+            .await;
+        let ep = |port| sbi_path::DiscoveredEndpoint {
+            host: "127.0.0.1".to_string(),
+            port,
+            scheme: "http".to_string(),
+        };
+        let supi = "imsi-001010000028649";
+        let read = sbi_path::pcf_udr_get_am_policy_data_from(&ep(addr.port()), supi).await;
+        assert!(
+            matches!(read, Err(sbi_path::UdrError::Other(_))),
+            "{read:?}"
+        );
+        server.stop().await.ok();
+
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        drop(listener);
+        let read = sbi_path::pcf_udr_get_am_policy_data_from(&ep(addr.port()), supi).await;
+        let Err(sbi_path::UdrError::NoAnswer(why)) = read else {
+            panic!("{read:?}");
+        };
+        // The kind of the failure only, whatever text the client has for it.
+        assert_eq!(why, "nudr-dr AM policy data GET failed: connect");
+    }
+
     /// AM policy Update applies the request and answers a `PolicyUpdate` carrying
     /// `resourceUri` and the applied triggers. #1247: the answer IS the delivery
     /// (TS 29.507 §4.2.3); the AMF's `{notificationUri}/update` gets no UpdateNotify
@@ -11248,11 +11284,12 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         crate::test_support::init_context();
-        let udr = start_mock_nrf_udr_am_data(serde_json::json!({
-            "subscribedUeAmbr": { "uplink": "1 Gbps", "downlink": "2 Gbps" },
-            "rfspIndex": 3
-        }))
-        .await;
+        let _gold = crate::test_support::am_categories(serde_json::json!([{
+            "category": "gold",
+            "rfsp": 3,
+            "ue_ambr": { "uplink": "1 Gbps", "downlink": "2 Gbps" }
+        }]));
+        let udr = start_mock_nrf_udr_am_data(serde_json::json!({ "subscCats": ["gold"] })).await;
 
         // A mock AMF that records the notifications it receives.
         let seen: Arc<StdMutex<Vec<(String, serde_json::Value)>>> =
@@ -18200,6 +18237,7 @@ mod shipped_config_tests {
             "udr_required" => "true",
             "ue_requested_5qis" => "[1, 2]",
             "home_plmns" => "[{ mcc: \"001\", mnc: \"01\" }]",
+            "am_categories" => "[{ category: gold, rfsp: 7 }]",
             other => panic!("give {other} a value here"),
         };
         let settings = documented.iter().map(|k| format!("{k}: {}", value(k)));
@@ -18214,8 +18252,9 @@ mod shipped_config_tests {
                 crate::udr_required::from_config_root(&root).err(),
                 crate::ue_rules::from_config_root(&root).err(),
                 crate::home_plmn::from_config_root(&root).err(),
+                crate::am_policy::from_config_root(&root).err(),
             ];
-            assert_eq!(read, [None, None, None, None, None], "{yaml}");
+            assert_eq!(read, [None, None, None, None, None, None], "{yaml}");
         }
     }
 
