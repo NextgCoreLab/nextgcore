@@ -7,9 +7,9 @@
 //!   payload with `encBlockIndex` references) travels as the JWE AAD
 //! - `DataToIntegrityProtectAndCipherBlock` (`dataToEncrypt` array) is the
 //!   JWE plaintext (alg="dir", enc="A256GCM")
-//! - `modificationsBlock` is a chain of flattened JWS objects; the first
-//!   entry is created by the sending SEPP over the JWE tag, each IPX
-//!   modification appends a JWS whose payload references the previous tag
+//! - `modificationsBlock` is there only if an intermediary changed something
+//!   (TS 29.573 Table 6.2.5.2.2-1): one flattened JWS for each, whose payload has
+//!   the JWE tag. This SEPP sends none, and checks those that it gets
 //! - decode/verify failures map onto `N32fErrorType` for the
 //!   `/n32c-handshake/v1/n32f-error` report (TS 29.573 sec 6.1.5.4)
 //!
@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -26,173 +26,108 @@ use nextgcore_sbi::message::SbiPart;
 use nextgcore_sbi::multipart;
 use nextgcore_sbi::server::DEFAULT_MAX_REQUEST_BODY_SIZE;
 use nextgcore_sbi::types::SbiServiceType;
-use p256::ecdsa::{SigningKey, VerifyingKey};
+use p256::ecdsa::VerifyingKey;
 
-use crate::context::PlmnId;
+use crate::context::{normalized_sepp_fqdn, PlmnId};
+use crate::intermediary::{
+    self, is_node_of, may_change, ApiCall, ChangeError, Intermediaries, MAX_OPERATIONS,
+};
 use crate::jose::{self, b64url_decode, b64url_encode, FlatJwe, FlatJws, JoseError, JweEnc};
-use crate::n32c_handler::{N32fDirection, N32fKeyMaterial, N32fRole};
+use crate::n32c_handler::{ApiIeMapping, N32fDirection, N32fKeyMaterial, N32fRole};
+use crate::request_uri;
 
-// ============================================================================
-// Asymmetric (ES256) identity key store (TS 33.501 §13.2.4.6)
-//
-// The SEPP has a single asymmetric identity used to sign the first
-// modificationsBlock entry of every message it originates. Peer-SEPP and
-// IPX public keys are registered by identity FQDN so received
-// modificationsBlock entries can be verified against the correct key.
-// ============================================================================
+/// ES256 public keys by the identity that signs with them, which is the JWS `kid`.
+/// An intermediary can have several, for example while it changes its key.
+pub type VerifyingKeys = HashMap<String, Vec<VerifyingKey>>;
 
-struct Es256KeyStore {
-    /// This SEPP's own ES256 signing key (its asymmetric identity)
-    local_signing_key: Option<Arc<SigningKey>>,
-    /// Registered ES256 public keys of peers/IPX, keyed by identity FQDN
-    verifying_keys: HashMap<String, VerifyingKey>,
-}
+/// How many keys an intermediary can have.
+pub(crate) const MAX_KEYS: usize = 8;
 
-fn es256_store() -> &'static RwLock<Es256KeyStore> {
-    static STORE: OnceLock<RwLock<Es256KeyStore>> = OnceLock::new();
-    STORE.get_or_init(|| {
-        RwLock::new(Es256KeyStore {
-            local_signing_key: None,
-            verifying_keys: HashMap::new(),
-        })
-    })
-}
-
-/// Install this SEPP's own ES256 signing key (its asymmetric identity for
-/// signing modificationsBlock entries). Loaded from PEM at startup.
-pub fn set_local_signing_key(key: SigningKey) {
-    if let Ok(mut store) = es256_store().write() {
-        store.local_signing_key = Some(Arc::new(key));
+/// Add a key of `identity`, an FQDN. `false` if it has [`MAX_KEYS`] others.
+pub(crate) fn add_key(keys: &mut VerifyingKeys, identity: &str, key: VerifyingKey) -> bool {
+    let of_node = keys.entry(normalized_sepp_fqdn(identity)).or_default();
+    if of_node.contains(&key) {
+        return true;
     }
-}
-
-/// Get this SEPP's own ES256 signing key, if configured.
-pub fn local_signing_key() -> Option<Arc<SigningKey>> {
-    es256_store()
-        .read()
-        .ok()
-        .and_then(|s| s.local_signing_key.clone())
-}
-
-/// Register a peer/IPX ES256 public key under its identity FQDN.
-pub fn register_verifying_key(identity: impl Into<String>, key: VerifyingKey) {
-    if let Ok(mut store) = es256_store().write() {
-        store.verifying_keys.insert(identity.into(), key);
+    let room = of_node.len() < MAX_KEYS;
+    if room {
+        of_node.push(key);
     }
-}
-
-/// Snapshot of all registered verifying keys (for building a PrinsContext).
-pub fn all_verifying_keys() -> HashMap<String, VerifyingKey> {
-    es256_store()
-        .read()
-        .map(|s| s.verifying_keys.clone())
-        .unwrap_or_default()
-}
-
-/// Generate a fresh ES256 identity keypair, install the private half as this
-/// SEPP's local signing key, and return the public key (for tests / when no
-/// PEM key is provisioned). Self-signed asymmetric identity.
-pub fn generate_local_identity() -> VerifyingKey {
-    use p256::elliptic_curve::rand_core::OsRng;
-    let sk = SigningKey::random(&mut OsRng);
-    let vk = *sk.verifying_key();
-    set_local_signing_key(sk);
-    vk
+    room
 }
 
 // ============================================================================
-// N32-f SEQ counters + anti-replay windows (TS 33.501 §13.2.4.4.1, sepp-02)
+// N32-f SEQ counters + anti-replay windows (TS 33.501 §13.2.4.4.1)
 //
 // Nonce = IV salt(8) || SEQ(32-bit). SEQ starts at 0 and increments per
 // encryption, with a separate counter per IV salt (i.e. per (N32-f context,
 // originator role, direction)). The receiver reads SEQ back from the JWE nonce
-// and runs a sliding-window anti-replay check. These stores are keyed by the
-// canonical N32-f context id (`kid`) so they persist across the per-message
-// PrinsContext rebuilds (`build_prins_context`).
+// and runs a sliding-window anti-replay check.
 // ============================================================================
 
-/// Store key for a (context, originator role, direction) sequence space.
-fn seq_key(kid: &str, originator: N32fRole, dir: N32fDirection) -> String {
-    format!("{kid}|{originator:?}|{dir:?}")
+/// A new exchange of keys is due when half of the SEQ values are used.
+const RENEW_AT: u32 = 1 << 31;
+
+/// The SEQ counters and replay windows of one N32-f context, by direction. They
+/// belong to its keys: every user of the context shares this one, for as long as
+/// it has the keys, so that no SEQ is used twice with a key.
+#[derive(Default)]
+pub struct SeqState {
+    /// The next SEQ to send, which is also how many were used.
+    next: [AtomicU32; 2],
+    received: [Mutex<ReplayWindow>; 2],
 }
 
-fn send_seq_counters() -> &'static RwLock<HashMap<String, Arc<AtomicU32>>> {
-    static S: OnceLock<RwLock<HashMap<String, Arc<AtomicU32>>>> = OnceLock::new();
-    S.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-/// Next SEQ for the (kid, originator, direction) sequence space (starts at 0).
-/// Errors when the 32-bit space is exhausted (force rekey / new context).
-fn next_send_seq(kid: &str, originator: N32fRole, dir: N32fDirection) -> Result<u32, JoseError> {
-    let key = seq_key(kid, originator, dir);
-    let counter = {
-        let mut map = send_seq_counters()
-            .write()
-            .map_err(|_| JoseError::Crypto("N32-f SEQ store poisoned".into()))?;
-        map.entry(key)
-            .or_insert_with(|| Arc::new(AtomicU32::new(0)))
-            .clone()
-    };
-    let seq = counter.fetch_add(1, Ordering::SeqCst);
-    if seq == u32::MAX {
-        return Err(JoseError::Crypto(
-            "N32-f SEQ space exhausted; rekey required".into(),
-        ));
-    }
-    Ok(seq)
-}
-
-/// #2087: drop the SEQ counters and anti-replay windows of N32-f context
-/// `kid`. Each handshake mints a new `kid`, so without this an N32-f context
-/// that was terminated or replaced kept its entries for the life of the process.
-/// Called where a context's keys go (n32f-terminate) and where a new context
-/// replaces one (exchange-params).
-pub fn forget_context(kid: &str) {
-    let prefix = format!("{kid}|");
-    if let Ok(mut map) = send_seq_counters().write() {
-        map.retain(|k, _| !k.starts_with(&prefix));
-    }
-    if let Ok(mut map) = recv_replay_windows().write() {
-        map.retain(|k, _| !k.starts_with(&prefix));
+impl std::fmt::Debug for SeqState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeqState")
+            .field("next", &self.next)
+            .finish()
     }
 }
 
-/// #2087: give `kid` a SEQ counter, as its first encryption does (tests).
-#[cfg(test)]
-pub(crate) fn seed_context_state(kid: &str) {
-    next_send_seq(kid, N32fRole::Initiator, N32fDirection::Request).unwrap();
-}
+impl SeqState {
+    /// The SEQ of the next message that this SEPP sends in `direction`. At the
+    /// limit there is none: the counter stays there and does not start again.
+    fn next(&self, direction: N32fDirection) -> Result<u32, JoseError> {
+        self.next[direction as usize]
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |seq| seq.checked_add(1))
+            .map_err(|_| JoseError::Crypto("the N32-f context sends no more messages".into()))
+    }
 
-/// #2087: how many SEQ counters and replay windows `kid` holds (tests).
-#[cfg(test)]
-pub(crate) fn context_state_len(kid: &str) -> usize {
-    let prefix = format!("{kid}|");
-    let count = |keys: Vec<String>| keys.iter().filter(|k| k.starts_with(&prefix)).count();
-    count(
-        send_seq_counters()
-            .read()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect(),
-    ) + count(
-        recv_replay_windows()
-            .read()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect(),
-    )
-}
+    /// Nothing more is sent with this context, by no user of it.
+    pub fn close(&self) {
+        for next in &self.next {
+            next.store(u32::MAX, Ordering::SeqCst);
+        }
+    }
 
-fn recv_replay_windows() -> &'static RwLock<HashMap<String, Arc<Mutex<ReplayWindow>>>> {
-    static S: OnceLock<RwLock<HashMap<String, Arc<Mutex<ReplayWindow>>>>> = OnceLock::new();
-    S.get_or_init(|| RwLock::new(HashMap::new()))
+    /// Whether so many SEQ values are used, by this SEPP or by the peer, that the
+    /// context must be replaced. The peer's count too: it may have no address of
+    /// this SEPP, and cannot start the exchange then.
+    pub fn renewal_due(&self) -> bool {
+        let sent = |next: &AtomicU32| next.load(Ordering::SeqCst) >= RENEW_AT;
+        let received = |window: &Mutex<ReplayWindow>| {
+            let window = window.lock().unwrap_or_else(|e| e.into_inner());
+            window.high.is_some_and(|seq| seq >= RENEW_AT)
+        };
+        self.next.iter().any(sent) || self.received.iter().any(received)
+    }
+
+    /// A state in which `next` is the next SEQ in both directions (tests).
+    #[cfg(test)]
+    pub(crate) fn starting_at(next: u32) -> Self {
+        Self {
+            next: [AtomicU32::new(next), AtomicU32::new(next)],
+            received: Default::default(),
+        }
+    }
 }
 
 /// 64-entry sliding anti-replay window (IPsec/RFC 6479 style). `high` is the
 /// largest accepted SEQ; bit `high - seq` of `bitmap` marks an accepted SEQ
 /// within the window.
+#[derive(Default)]
 struct ReplayWindow {
     high: Option<u32>,
     bitmap: u64,
@@ -200,13 +135,6 @@ struct ReplayWindow {
 
 impl ReplayWindow {
     const WIDTH: u32 = 64;
-
-    fn new() -> Self {
-        Self {
-            high: None,
-            bitmap: 0,
-        }
-    }
 
     /// Accept `seq` if it is new and within the window, committing it; reject a
     /// duplicate or a SEQ older than the window.
@@ -245,46 +173,13 @@ impl ReplayWindow {
     }
 }
 
-// ============================================================================
-// Data-type / protection-policy profiles (TS 29.573 sec 6.1.5.3.4)
-// ============================================================================
-
-/// Data-type profile defining which IEs to protect for a given API.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DataTypeProfile {
-    /// Profile identifier
-    pub id: String,
-    /// API service name this profile applies to
-    pub service_name: String,
-    /// IEs that must be encrypted (JSON paths into the body)
-    pub encrypt_ies: Vec<IeDescriptor>,
-}
-
-/// Descriptor for an information element to protect
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IeDescriptor {
-    /// Location: "BODY", "HEADER", or "URI_PARAM"
-    pub location: String,
-    /// RFC 6901 JSON Pointer into the body (e.g., "/supi", "/a/supi")
-    pub path: String,
-}
-
-/// Modification policy: which IE paths an intermediary (or peer) is
-/// allowed to modify via the modificationsBlock JSON-Patch operations.
-#[derive(Debug, Clone, Default)]
-pub struct ModificationPolicy {
-    /// JSON paths that may be modified (empty = nothing may be modified)
-    pub allowed_paths: Vec<String>,
-}
-
 /// PRINS security context for an established N32-f connection.
 ///
 /// The symmetric `session_key` is used **only** for the JWE
 /// (confidentiality + integrity of the protected payload). The
-/// modificationsBlock JWS chain is signed/verified with *asymmetric* keys
-/// (TS 33.501 §13.2.4.6): each SEPP/IPX signs its own entry with its
-/// private key, and every entry is verified against the registered public
-/// key for the entity that created it.
+/// modificationsBlock entries are verified with *asymmetric* keys (TS 33.501
+/// §13.2.4.6): each intermediary signs its own with its private key, and it is
+/// verified with the public key that the peer listed for it.
 #[derive(Clone)]
 pub struct PrinsContext {
     /// N32-f context ID allocated by the local SEPP (peer puts this into
@@ -302,21 +197,20 @@ pub struct PrinsContext {
     pub role: N32fRole,
     /// Key identifier (kid) for the session key
     pub kid: String,
-    /// This SEPP's FQDN (JWS identity of locally created modification entries)
+    /// The SEQ counters and replay windows that belong to `key_material`.
+    pub seq: Arc<SeqState>,
+    /// This SEPP's FQDN
     pub local_fqdn: String,
-    /// This SEPP's asymmetric (ES256) signing key, used to sign the first
-    /// modificationsBlock entry. `None` => this SEPP cannot originate
-    /// PRINS-protected messages with a signed modifications chain.
-    pub local_signing_key: Option<Arc<SigningKey>>,
-    /// Registered ES256 public keys of peers/IPX intermediaries, keyed by
-    /// their identity FQDN (== the JWS `kid` / modificationsBlock identity).
+    /// The ES256 public keys that the peer listed for this context, keyed by
+    /// identity FQDN (== the JWS `kid` / modificationsBlock identity).
     /// A modificationsBlock entry is rejected unless the signer's public
     /// key is registered here.
-    pub peer_verifying_keys: HashMap<String, VerifyingKey>,
-    /// Data-type profiles agreed during the N32-c handshake
-    pub profiles: Vec<DataTypeProfile>,
-    /// Modification policy agreed during the N32-c handshake
-    pub modification_policy: ModificationPolicy,
+    pub peer_verifying_keys: VerifyingKeys,
+    /// What the intermediaries on the side of the peer may change, from its policy.
+    pub peer_modifiable: Arc<Vec<ApiIeMapping>>,
+    /// The intermediary on the side of this SEPP, with its keys and what it may change,
+    /// from the configuration.
+    pub own_side: Option<Arc<Intermediaries>>,
     /// Negotiated JWE content-encryption profile (sepp-12): A128GCM or A256GCM.
     /// The session-key length follows it (16 vs 32 octets of `key_material`).
     pub jwe_enc: JweEnc,
@@ -336,13 +230,10 @@ impl std::fmt::Debug for PrinsContext {
             .field("peer_context_id", &self.peer_context_id)
             .field("kid", &self.kid)
             .field("local_fqdn", &self.local_fqdn)
-            .field("has_local_signing_key", &self.local_signing_key.is_some())
             .field(
                 "registered_verifying_keys",
                 &self.peer_verifying_keys.keys().collect::<Vec<_>>(),
             )
-            .field("profiles", &self.profiles)
-            .field("modification_policy", &self.modification_policy)
             .finish()
     }
 }
@@ -356,23 +247,29 @@ impl PrinsContext {
         kid: impl Into<String>,
         local_fqdn: impl Into<String>,
     ) -> Self {
-        let mut ctx = Self {
+        Self {
             local_context_id: local_context_id.into(),
             peer_context_id: peer_context_id.into(),
             key_material,
             role,
             kid: kid.into(),
+            seq: Arc::default(),
             local_fqdn: local_fqdn.into(),
-            local_signing_key: None,
             peer_verifying_keys: HashMap::new(),
-            profiles: Vec::new(),
-            modification_policy: ModificationPolicy::default(),
+            peer_modifiable: Arc::default(),
+            own_side: None,
             jwe_enc: JweEnc::A256Gcm,
             local_plmn_ids: Vec::new(),
             peer_plmn_ids: Vec::new(),
-        };
-        ctx.add_default_profiles();
-        ctx
+        }
+    }
+
+    /// The `authorizedIpxId` of the messages that this SEPP sends.
+    fn authorized_ipx_id(&self) -> String {
+        self.own_side
+            .as_ref()
+            .and_then(|own| own.operator.clone())
+            .unwrap_or_else(default_authorized_ipx_id)
     }
 
     /// The (session key, IV salt) this SEPP uses to PROTECT a message it
@@ -390,9 +287,9 @@ impl PrinsContext {
     /// Allocate the next SEQ for a message this SEPP ORIGINATES in `direction`
     /// (sepp-02). SEQ starts at 0 and increments per encryption, with a
     /// separate counter per (N32-f context, originator role, direction) — i.e.
-    /// per IV salt. Errors when the 32-bit SEQ space is exhausted (rekey).
+    /// per IV salt. An error when all of them are used ([`SeqState`]).
     pub fn next_send_seq(&self, direction: N32fDirection) -> Result<u32, JoseError> {
-        next_send_seq(&self.kid, self.role, direction)
+        self.seq.next(direction)
     }
 
     /// Anti-replay check + commit for a received message the PEER originated in
@@ -400,59 +297,17 @@ impl PrinsContext {
     /// sliding window. Must be called only AFTER the JWE AEAD authenticates the
     /// message, so a tampered message never advances the window.
     pub fn check_recv_seq(&self, direction: N32fDirection, seq: u32) -> Result<(), String> {
-        let key = seq_key(&self.kid, self.role.opposite(), direction);
-        let win = {
-            let mut map = recv_replay_windows()
-                .write()
-                .map_err(|_| "N32-f replay-window store poisoned".to_string())?;
-            map.entry(key)
-                .or_insert_with(|| Arc::new(Mutex::new(ReplayWindow::new())))
-                .clone()
-        };
-        let mut w = win
+        let mut w = self.seq.received[direction as usize]
             .lock()
             .map_err(|_| "N32-f replay window poisoned".to_string())?;
         w.check_and_commit(seq)
     }
 
-    /// Install this SEPP's asymmetric (ES256) signing key for originating
-    /// PRINS-protected messages.
-    pub fn with_signing_key(mut self, key: Arc<SigningKey>) -> Self {
-        self.local_signing_key = Some(key);
-        self
-    }
-
     /// Register a peer/IPX ES256 public key under its identity FQDN. The
     /// modificationsBlock JWS for that identity is verified against it.
     pub fn register_verifying_key(&mut self, identity: impl Into<String>, key: VerifyingKey) {
-        self.peer_verifying_keys.insert(identity.into(), key);
+        add_key(&mut self.peer_verifying_keys, &identity.into(), key);
     }
-
-    /// Add the default data-type profiles for common 5G APIs. These are this
-    /// SEPP's **local protection-policy capability** (advertised in
-    /// exchange-params); the runtime profile set actually used to protect
-    /// messages is driven by the NEGOTIATED `dataTypeEncPolicy`
-    /// (see `n32c_handler::negotiate_protection_policy` / `build_prins_context`).
-    pub fn add_default_profiles(&mut self) {
-        self.profiles = default_data_type_profiles();
-    }
-
-    /// Find applicable profile for a given service name
-    pub fn find_profile(&self, service_name: &str) -> Option<&DataTypeProfile> {
-        self.profiles
-            .iter()
-            .find(|p| p.service_name == service_name)
-    }
-}
-
-/// This SEPP's default runtime data-type profiles: the projection of its local
-/// protection-policy capability under the full local `dataTypeEncPolicy`. Used
-/// as the local capability advertisement and as the fallback when no policy is
-/// negotiated (single source of truth: `n32c_handler::local_protection_policy`).
-pub fn default_data_type_profiles() -> Vec<DataTypeProfile> {
-    let policy = crate::n32c_handler::local_protection_policy();
-    let types = policy.data_type_enc_policy.clone().unwrap_or_default();
-    crate::n32c_handler::profiles_from_protection_policy(&policy, &types)
 }
 
 // ============================================================================
@@ -462,7 +317,7 @@ pub fn default_data_type_profiles() -> Vec<DataTypeProfile> {
 /// Location of an IE within the reformatted HTTP message (TS 29.573
 /// §6.1.5.3.6 / OpenAPI `IeLocation`). Shared by `RequestLine` (sepp-03) and
 /// `HttpPayload` (sepp-04).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum IeLocation {
     UriParam,
@@ -625,14 +480,23 @@ pub struct DataToIntegrityProtectAndCipherBlock {
 pub struct ModificationsBlockPayload {
     /// FQDN of the entity that created this entry
     pub identity: String,
-    /// JSON-Patch (RFC 6902) operations against the clear payload
-    #[serde(default)]
+    /// JSON Patch operations (RFC 6902) on the clear part of the message. Without a
+    /// change it is absent, or null (TS 33.501 §13.2.4.5.2).
+    #[serde(default, deserialize_with = "null_is_empty")]
     pub operations: Vec<serde_json::Value>,
     /// The JWE Authentication Tag of the sending SEPP's JWE (TS 33.501
     /// §13.2.4.5.1 / TS 29.573 §6.2.5.2.10): EVERY modificationsBlock entry
     /// binds to this same tag for replay protection — entries are NOT chained
     /// to the previous JWS signature (RI ordering is the array order). sepp-08.
     pub tag: String,
+}
+
+fn null_is_empty<'de, D>(input: D) -> Result<Vec<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let list: Option<Vec<serde_json::Value>> = serde::Deserialize::deserialize(input)?;
+    Ok(list.unwrap_or_default())
 }
 
 /// The protected N32-f message (N32fReformattedReqMsg shape)
@@ -642,7 +506,7 @@ pub struct N32fReformattedMessage {
     /// FlatJweJson: AAD = DataToIntegrityProtectBlock,
     /// plaintext = DataToIntegrityProtectAndCipherBlock
     pub reformatted_data: FlatJwe,
-    /// FlatJwsJson chain (first entry by the sending SEPP)
+    /// One FlatJwsJson for each intermediary that changed something; else absent
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modifications_block: Vec<FlatJws>,
 }
@@ -651,23 +515,64 @@ pub struct N32fReformattedMessage {
 // n32f-error reporting (TS 29.573 sec 6.1.5.4, N32fErrorInfo)
 // ============================================================================
 
-/// N32-f error types (TS 29.573 table 6.1.5.4.x)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// N32-f error types (TS 29.573 Table 6.1.5.3.7-1).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum N32fErrorType {
-    #[serde(rename = "INTEGRITY_CHECK_FAILED")]
     IntegrityCheckFailed,
-    #[serde(rename = "INTEGRITY_CHECK_ON_MODIFICATIONS_FAILED")]
     IntegrityCheckOnModificationsFailed,
-    #[serde(rename = "MODIFICATIONS_INSTRUCTIONS_FAILED")]
     ModificationsInstructionsFailed,
-    #[serde(rename = "DECIPHERING_FAILED")]
     DecipheringFailed,
-    #[serde(rename = "MESSAGE_RECONSTRUCTION_FAILED")]
     MessageReconstructionFailed,
-    #[serde(rename = "UNAVAILABLE_PRINS_CONTEXT")]
-    UnavailablePrinsContext,
-    #[serde(rename = "POLICY_MISMATCH")]
+    /// "shall not be used by N32-f error reporting procedure over the N32-c
+    /// interface": this SEPP answers it on N32-f.
+    ContextNotFound,
+    IntegrityKeyExpired,
+    EncryptionKeyExpired,
     PolicyMismatch,
+    // The ones that a roaming intermediary sends (NOTE 2 of the table).
+    NetworkMaintenance,
+    InsufficientResources,
+    NoConnectionDueToContract,
+    #[serde(rename = "IDLE_N32F_CONNECTION")]
+    IdleN32fConnection,
+    SwitchingToAnotherRi,
+    NoConnectionDueToConnectivity,
+    /// A value that the table does not have.
+    #[serde(untagged)]
+    Other(String),
+}
+
+/// Why an attribute of a message is not reconstructed (TS 29.573 Table
+/// 6.1.5.3.8-1).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FailureReason {
+    InvalidJsonPointer,
+    InvalidIndexToEncryptedBlock,
+    InvalidHttpHeader,
+    /// A value that the table does not have.
+    #[serde(untagged)]
+    Other(String),
+}
+
+/// An [`N32fErrorType`] or a [`FailureReason`] in a log line: as in the message, if
+/// it has the form of an enumeration value.
+pub(crate) fn logged_value(value: &impl serde::Serialize) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(text)) if is_enumeration_value(&text) => text,
+        _ => "of another form".to_string(),
+    }
+}
+
+/// Whether `text` has the form of an enumeration value or a cause (TS 29.501
+/// §5.2.2): upper case, digits and `_`.
+pub(crate) fn is_enumeration_value(text: &str) -> bool {
+    text.len() <= 64
+        && text.starts_with(|c: char| c.is_ascii_uppercase())
+        && text
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
 /// N32fErrorInfo body POSTed to {apiRoot}/n32c-handshake/v1/n32f-error
@@ -708,20 +613,18 @@ pub struct FailedModificationInfo {
     pub n32f_error_type: N32fErrorType,
 }
 
-/// One reconstruction diagnostic (TS 29.573 §6.1.5.4 `N32fErrorDetail`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// An attribute that was not reconstructed (TS 29.573 Table 6.1.5.2.13-1). Both
+/// members are mandatory and this SEPP sends both; an older one sends only the
+/// second.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct N32fErrorDetail {
-    /// The JSON attribute that could not be reconstructed.
-    ///
-    /// Optional and left unset by the current error path, which does not track
-    /// which attribute failed. Omitted rather than fabricated -- an invented
-    /// attribute name in a diagnostic report is worse than a missing one.
+    /// The name of a header, or an `iePath` of the message. It can have an
+    /// identifier in it, so it is for the peer that has the message, not for the log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribute: Option<String>,
-    /// Human-readable reason the message could not be reconstructed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub msg_reconstruct_fail_reason: Option<String>,
+    pub msg_reconstruct_fail_reason: Option<FailureReason>,
 }
 
 /// Error raised while unprotecting an N32-f message; carries everything
@@ -732,6 +635,8 @@ pub struct N32fUnprotectError {
     pub message_id: Option<String>,
     pub detail: String,
     pub failed_modifications: Vec<String>,
+    /// The attribute that was not reconstructed, and why, for the report.
+    pub not_reconstructed: Box<N32fErrorDetail>,
 }
 
 impl N32fUnprotectError {
@@ -745,7 +650,18 @@ impl N32fUnprotectError {
             message_id,
             detail: detail.into(),
             failed_modifications: Vec::new(),
+            not_reconstructed: Box::default(),
         }
+    }
+
+    fn because(mut self, reason: FailureReason) -> Self {
+        self.not_reconstructed.msg_reconstruct_fail_reason = Some(reason);
+        self
+    }
+
+    fn in_attribute(mut self, attribute: &str) -> Self {
+        self.not_reconstructed.attribute = Some(attribute.to_string());
+        self
     }
 
     /// Convert into the on-the-wire `N32fErrorInfo`.
@@ -754,23 +670,28 @@ impl N32fUnprotectError {
     /// is raised deep in unprotection, which does not know the context, while the
     /// caller emitting the report always does (issue #99, criterion 4).
     pub fn to_error_info(&self, n32f_context_id: Option<&str>) -> N32fErrorInfo {
+        // Only these two are for a modification (Table 6.1.5.2.12-1).
+        let of_modification = match self.error_type {
+            N32fErrorType::IntegrityCheckOnModificationsFailed => self.error_type.clone(),
+            _ => N32fErrorType::ModificationsInstructionsFailed,
+        };
+        let detail = Some(&*self.not_reconstructed).filter(|detail| {
+            self.error_type == N32fErrorType::MessageReconstructionFailed
+                && detail.attribute.is_some()
+                && detail.msg_reconstruct_fail_reason.is_some()
+        });
         N32fErrorInfo {
             n32f_message_id: self.message_id.clone().unwrap_or_else(|| "unknown".into()),
-            n32f_error_type: self.error_type,
-            // Issue #99: the stored strings are IPX identifiers, so each becomes
-            // a FailedModificationInfo carrying this report's error type.
+            n32f_error_type: self.error_type.clone(),
             failed_modification_list: self
                 .failed_modifications
                 .iter()
                 .map(|ipx_id| FailedModificationInfo {
                     ipx_id: ipx_id.clone(),
-                    n32f_error_type: self.error_type,
+                    n32f_error_type: of_modification.clone(),
                 })
                 .collect(),
-            error_details_list: vec![N32fErrorDetail {
-                attribute: None,
-                msg_reconstruct_fail_reason: Some(self.detail.clone()),
-            }],
+            error_details_list: detail.into_iter().cloned().collect(),
             n32f_context_id: n32f_context_id.map(str::to_string),
         }
     }
@@ -788,6 +709,12 @@ impl std::fmt::Display for N32fUnprotectError {
 
 /// Apply PRINS protection to an outgoing SBI request, producing the
 /// N32fReformattedMessage per TS 29.573 sec 6.3.
+///
+/// Whatever policy was exchanged, encrypted are every value of the body, as in an
+/// answer ([`protect_response_message`]), every value of the query, the UE
+/// identities in the path, and the headers that can have a credential or a UE
+/// identity (TS 33.501 §5.9.3.3). The names of resources, parameters and
+/// attributes are in the clear.
 pub fn protect_message(
     ctx: &PrinsContext,
     method: &str,
@@ -795,22 +722,11 @@ pub fn protect_message(
     headers: &[(String, String)],
     body: Option<&[u8]>,
 ) -> Result<N32fReformattedMessage, JoseError> {
-    let service_name = extract_service_name(url);
-    let profile = ctx.find_profile(&service_name);
-
     let mut cipher_block = DataToIntegrityProtectAndCipherBlock::default();
-    let encrypt = Encrypt::Paths(
-        profile
-            .map(|p| {
-                p.encrypt_ies
-                    .iter()
-                    .filter(|ie| ie.location == "BODY")
-                    .map(|ie| ie.path.as_str())
-                    .collect()
-            })
-            .unwrap_or_default(),
-    );
-    let payload = body_payload(headers, body, &encrypt, &mut cipher_block)?;
+    let mut request_line = build_request_line(method, url);
+    request_uri::protect(&mut request_line, |value| cipher_block.add(value.into()))
+        .map_err(JoseError::UnsupportedUri)?;
+    let payload = body_payload(headers, body, &mut cipher_block)?;
     let headers = message_headers(headers, &mut cipher_block);
 
     let integrity_block = DataToIntegrityProtectBlock {
@@ -818,13 +734,12 @@ pub fn protect_message(
             // The receiver looks the context up by the ID *it* allocated
             n32f_context_id: ctx.peer_context_id.clone(),
             message_id: generate_message_id(),
-            // sepp-07: mandatory; "NULL" when no first-hop RI is authorized.
-            authorized_ipx_id: AUTHORIZED_IPX_ID_NONE.to_string(),
+            authorized_ipx_id: ctx.authorized_ipx_id(),
             // sepp-09: stamp this SEPP's serving PLMN-ID (if configured) so the
             // receiver can verify PLMN-ID consistency against the N32-f context.
             sender_plmn_id: ctx.local_plmn_ids.first().map(PlmnIdMeta::from_plmn),
         },
-        request_line: Some(build_request_line(method, url)),
+        request_line: Some(request_line),
         status_line: None,
         headers,
         payload,
@@ -847,9 +762,10 @@ pub fn protect_message(
 /// N32fReformattedMessage (N32fReformattedRspMsg shape) per TS 29.573 §6.3.
 /// The receiving SEPP calls this after forwarding the reconstructed request to
 /// the target NF, to protect that NF's HTTP response for return over N32-f.
-/// Every value of the body is encrypted, whatever the negotiated policy says: an
+/// Every value of the body is encrypted, whatever policy was exchanged: an
 /// answer can have authentication vectors, keys and subscriber identifiers in it
-/// (TS 33.501 §5.9.3.3). The names of its attributes are in the clear.
+/// (TS 33.501 §5.9.3.3). The names of its attributes are in the clear. The headers
+/// are as in a request.
 ///
 /// `request_id` is the message ID of the request it answers: a response has the
 /// same one (TS 33.501 §13.2.4.3.1.2).
@@ -861,14 +777,14 @@ pub fn protect_response_message(
     body: Option<&[u8]>,
 ) -> Result<N32fReformattedMessage, JoseError> {
     let mut cipher_block = DataToIntegrityProtectAndCipherBlock::default();
-    let payload = body_payload(headers, body, &Encrypt::All, &mut cipher_block)?;
+    let payload = body_payload(headers, body, &mut cipher_block)?;
     let headers = message_headers(headers, &mut cipher_block);
 
     let integrity_block = DataToIntegrityProtectBlock {
         meta_data: N32fMetaData {
             n32f_context_id: ctx.peer_context_id.clone(),
             message_id: request_id.to_string(),
-            authorized_ipx_id: AUTHORIZED_IPX_ID_NONE.to_string(),
+            authorized_ipx_id: ctx.authorized_ipx_id(),
             sender_plmn_id: ctx.local_plmn_ids.first().map(PlmnIdMeta::from_plmn),
         },
         request_line: None,
@@ -909,7 +825,17 @@ fn credential_header(name: &str) -> Option<&'static str> {
         .find(|known| known.eq_ignore_ascii_case(name))
 }
 
-/// `headers` as `HttpHeader`s, the values of [`CREDENTIAL_HEADERS`] encrypted.
+/// Whether the header `name` can have a UE identity in its value: the URI of a
+/// resource, the UE that a message is about (TS 29.500 §5.2.3.3), or a parameter
+/// of a delegated discovery.
+fn can_name_a_ue(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["location", "content-location", "3gpp-sbi-correlation-info"].contains(&name.as_str())
+        || name.starts_with("3gpp-sbi-discovery-")
+}
+
+/// `headers` as `HttpHeader`s, the values of [`CREDENTIAL_HEADERS`] and of those
+/// that [`can_name_a_ue`] encrypted.
 fn message_headers(
     headers: &[(String, String)],
     cipher_block: &mut DataToIntegrityProtectAndCipherBlock,
@@ -918,23 +844,15 @@ fn message_headers(
         .iter()
         .map(|(name, value)| HttpHeader {
             header: name.clone(),
-            value: match credential_header(name) {
-                Some(_) => EncodedHttpHeaderValue::Encrypted {
+            value: if credential_header(name).is_some() || can_name_a_ue(name) {
+                EncodedHttpHeaderValue::Encrypted {
                     enc_block_index: cipher_block.add(value.clone().into()),
-                },
-                None => EncodedHttpHeaderValue::Plain(value.clone()),
+                }
+            } else {
+                EncodedHttpHeaderValue::Plain(value.clone())
             },
         })
         .collect()
-}
-
-/// Which values of a JSON body are encrypted.
-enum Encrypt<'a> {
-    /// Those at these RFC 6901 pointers.
-    Paths(HashSet<&'a str>),
-    /// Every value. An object with a key that is a SUPI or a GPSI is one value,
-    /// as its keys would be in the clear otherwise ([`is_subscriber_id`]).
-    All,
 }
 
 /// Whether `key` has a form that TS 29.571 defines for a `Supi` or a `Gpsi`. The
@@ -991,14 +909,12 @@ fn is_multipart(content_type: &str) -> bool {
 }
 
 /// The payload elements of `body`: one per leaf of the JSON body (RFC 6901
-/// pointers), and those that `encrypt` names as an `{encBlockIndex}` reference
-/// into `cipher_block`. The binary parts of a `multipart/related` body follow
+/// pointers), each an `{encBlockIndex}` reference into `cipher_block`. The binary parts of a `multipart/related` body follow
 /// the leaf that refers to them ([`with_binary_parts`]). A body of another media
-/// type is one encrypted element, as no policy says what is in it.
+/// type is one encrypted element.
 fn body_payload(
     headers: &[(String, String)],
     body: Option<&[u8]>,
-    encrypt: &Encrypt,
     cipher_block: &mut DataToIntegrityProtectAndCipherBlock,
 ) -> Result<Vec<N32fPayloadElement>, JoseError> {
     let Some(body) = body.filter(|body| !body.is_empty()) else {
@@ -1038,7 +954,7 @@ fn body_payload(
         },
     };
     let mut payload = Vec::new();
-    flatten_body_leaves(&json, String::new(), encrypt, cipher_block, &mut payload);
+    flatten_body_leaves(&json, String::new(), cipher_block, &mut payload);
     with_binary_parts(payload, &parts, cipher_block)
 }
 
@@ -1249,25 +1165,9 @@ fn seal(
         Some(&ctx.kid),
     )?;
 
-    // First modificationsBlock entry: signed by the sending SEPP over the
-    // JWE tag (binds the chain to this exact protected message). Per
-    // TS 33.501 §13.2.4.6 this uses the SEPP's *asymmetric* (ES256) key,
-    // keyed (kid) by its identity FQDN so the receiver can locate the
-    // public key. The symmetric session key is NOT used here.
-    let signing_key = ctx.local_signing_key.as_ref().ok_or_else(|| {
-        JoseError::Crypto("no local ES256 signing key for modificationsBlock".into())
-    })?;
-    let mods_payload = ModificationsBlockPayload {
-        identity: ctx.local_fqdn.clone(),
-        operations: Vec::new(),
-        tag: jwe.tag.clone(),
-    };
-    let mods_bytes =
-        serde_json::to_vec(&mods_payload).map_err(|e| JoseError::Format(e.to_string()))?;
-    let jws = jose::jws_sign_es256(signing_key, &mods_bytes, Some(&ctx.local_fqdn))?;
     Ok(N32fReformattedMessage {
         reformatted_data: jwe,
-        modifications_block: vec![jws],
+        modifications_block: Vec::new(),
     })
 }
 
@@ -1295,6 +1195,19 @@ pub struct ReconstructedResponse {
     pub message_id: String,
 }
 
+/// Why the URI of a received request is not put together.
+enum UriError {
+    /// The encrypted value cannot be used.
+    Value(N32fUnprotectError),
+    Uri(String),
+}
+
+impl From<String> for UriError {
+    fn from(detail: String) -> Self {
+        Self::Uri(detail)
+    }
+}
+
 /// Core PRINS verify+decrypt+reassemble, shared by the request and response
 /// unprotect paths. Returns the authenticated integrity block plus the
 /// reconstructed headers/body and the messageId.
@@ -1310,6 +1223,7 @@ fn unprotect_common(
     ctx: &PrinsContext,
     msg: &N32fReformattedMessage,
     direction: N32fDirection,
+    call: Option<&ApiCall>,
 ) -> Result<
     (
         DataToIntegrityProtectBlock,
@@ -1334,8 +1248,8 @@ fn unprotect_common(
             e.to_string(),
         )
     })?;
-    let integrity_block: DataToIntegrityProtectBlock =
-        serde_json::from_slice(&aad_bytes).map_err(|e| {
+    let mut integrity_block: DataToIntegrityProtectBlock = serde_json::from_slice(&aad_bytes)
+        .map_err(|e| {
             N32fUnprotectError::new(
                 N32fErrorType::MessageReconstructionFailed,
                 None,
@@ -1347,21 +1261,15 @@ fn unprotect_common(
     // The peer must address us by the context ID we allocated
     if integrity_block.meta_data.n32f_context_id != ctx.local_context_id {
         return Err(N32fUnprotectError::new(
-            N32fErrorType::UnavailablePrinsContext,
+            N32fErrorType::ContextNotFound,
             Some(message_id),
             "unknown n32fContextId",
         ));
     }
 
-    // --- Verify the JWS modification chain ---
-    if msg.modifications_block.is_empty() {
-        return Err(N32fUnprotectError::new(
-            N32fErrorType::IntegrityCheckOnModificationsFailed,
-            Some(message_id),
-            "empty modificationsBlock",
-        ));
-    }
-    let mut operations: Vec<serde_json::Value> = Vec::new();
+    // --- Verify the entries of the intermediaries, if there are any (TS 33.501
+    // §13.2.4.7). What the peer SEPP itself sent is protected by the JWE.
+    let mut changes: Vec<ModificationsBlockPayload> = Vec::new();
     // sepp-08: every entry's `tag` must equal the JWE Authentication Tag
     // (TS 33.501 §13.2.4.5.1); entries are not chained to the prior signature.
     let jwe_tag = &msg.reformatted_data.tag;
@@ -1371,13 +1279,11 @@ fn unprotect_common(
         // rejected: the symmetric session key is NOT accepted for the
         // modificationsBlock (TS 33.501 §13.2.4.6).
         let (alg, kid) = jose::jws_peek_header(jws).map_err(|e| {
-            let mut err = N32fUnprotectError::new(
+            N32fUnprotectError::new(
                 N32fErrorType::IntegrityCheckOnModificationsFailed,
                 Some(message_id.clone()),
                 format!("modificationsBlock[{i}] header: {e}"),
-            );
-            err.failed_modifications.push(format!("entry-{i}"));
-            err
+            )
         })?;
         if alg != "ES256" {
             let mut err = N32fUnprotectError::new(
@@ -1388,20 +1294,20 @@ fn unprotect_common(
                     jose::known_algorithm(&alg)
                 ),
             );
-            err.failed_modifications
-                .push(kid.unwrap_or_else(|| format!("entry-{i}")));
+            err.failed_modifications.extend(kid);
             return Err(err);
         }
         let signer_id = kid.ok_or_else(|| {
-            let mut err = N32fUnprotectError::new(
+            N32fUnprotectError::new(
                 N32fErrorType::IntegrityCheckOnModificationsFailed,
                 Some(message_id.clone()),
                 format!("modificationsBlock[{i}] missing signer kid"),
-            );
-            err.failed_modifications.push(format!("entry-{i}"));
-            err
+            )
         })?;
-        let verifying_key = ctx.peer_verifying_keys.get(&signer_id).ok_or_else(|| {
+        let signer = normalized_sepp_fqdn(&signer_id);
+        let own_keys = ctx.own_side.as_ref().and_then(|own| own.keys.get(&signer));
+        let keys = own_keys.or_else(|| ctx.peer_verifying_keys.get(&signer));
+        let keys = keys.ok_or_else(|| {
             let mut err = N32fUnprotectError::new(
                 N32fErrorType::IntegrityCheckOnModificationsFailed,
                 Some(message_id.clone()),
@@ -1410,7 +1316,11 @@ fn unprotect_common(
             err.failed_modifications.push(signer_id.clone());
             err
         })?;
-        let payload_bytes = jose::jws_verify_es256(verifying_key, jws).map_err(|e| {
+        let mut verified = Err(JoseError::Tampered);
+        for key in keys {
+            verified = verified.or_else(|_| jose::jws_verify_es256(key, jws));
+        }
+        let payload_bytes = verified.map_err(|e| {
             let mut err = N32fUnprotectError::new(
                 N32fErrorType::IntegrityCheckOnModificationsFailed,
                 Some(message_id.clone()),
@@ -1448,25 +1358,7 @@ fn unprotect_common(
             err.failed_modifications.push(payload.identity.clone());
             return Err(err);
         }
-        // Policy check on requested modifications
-        for (n, op) in payload.operations.iter().enumerate() {
-            let path = op.get("path").and_then(|p| p.as_str()).unwrap_or("");
-            if !ctx
-                .modification_policy
-                .allowed_paths
-                .iter()
-                .any(|allowed| allowed == path)
-            {
-                let mut err = N32fUnprotectError::new(
-                    N32fErrorType::PolicyMismatch,
-                    Some(message_id.clone()),
-                    format!("modificationsBlock[{i}] operation {n} not permitted by policy"),
-                );
-                err.failed_modifications.push(payload.identity.clone());
-                return Err(err);
-            }
-        }
-        operations.extend(payload.operations.iter().cloned());
+        changes.push(payload);
     }
 
     // --- AEAD decrypt; authenticates the AAD (integrity block) ---
@@ -1528,13 +1420,24 @@ fn unprotect_common(
         }
     }
 
-    check_encrypted(&integrity_block, direction).map_err(|detail| {
-        N32fUnprotectError::new(
-            N32fErrorType::PolicyMismatch,
-            Some(message_id.clone()),
-            detail,
-        )
-    })?;
+    let all_encrypted = |message: &DataToIntegrityProtectBlock| {
+        check_encrypted(message, direction).map_err(|detail| {
+            N32fUnprotectError::new(
+                N32fErrorType::PolicyMismatch,
+                Some(message_id.clone()),
+                detail,
+            )
+        })
+    };
+    all_encrypted(&integrity_block)?;
+
+    // --- The changes of the intermediaries, in their order, to the clear part ---
+    if changes.iter().any(|entry| !entry.operations.is_empty()) {
+        let of_request = ApiCall::of(&integrity_block);
+        let call = of_request.as_ref().or(call);
+        apply_changes(ctx, &mut integrity_block, &changes, direction, call)?;
+        all_encrypted(&integrity_block)?;
+    }
 
     // --- Reassemble the original request ---
     // Each HttpPayload leaf is applied back to the rebuilt body at its RFC 6901
@@ -1546,6 +1449,10 @@ fn unprotect_common(
             detail,
         )
     };
+    let bad_index = |index: &str| {
+        broken(format!("encBlockIndex {index} out of range"))
+            .because(FailureReason::InvalidIndexToEncryptedBlock)
+    };
     // Several elements can refer to one encrypted value, so what they take
     // together is limited, before each copy. An answer can be larger than a
     // request may be, and each of its values has one reference.
@@ -1554,16 +1461,24 @@ fn unprotect_common(
         let value = cipher_block
             .data_to_encrypt
             .get(index)
-            .ok_or_else(|| broken(format!("encBlockIndex {index} out of range")))?;
+            .ok_or_else(|| bad_index(&index.to_string()))?;
         if !budget.take(json_len(value)) {
             return Err(broken("the encrypted values are too large".into()));
         }
         Ok(value.clone())
     };
+    if let Some(line) = integrity_block.request_line.as_mut() {
+        request_uri::restore(line, |index| decrypted(index).map_err(UriError::Value)).map_err(
+            |e| match e {
+                UriError::Value(e) => e,
+                UriError::Uri(detail) => broken(detail),
+            },
+        )?;
+    }
     let mut resolve = |value: &serde_json::Value| match value.get("encBlockIndex") {
         Some(serde_json::Value::Number(index)) => match enc_block_index(value) {
             Some(index) => decrypted(index),
-            None => Err(broken(format!("encBlockIndex {index} out of range"))),
+            None => Err(bad_index(&index.to_string())),
         },
         _ => Ok(value.clone()),
     };
@@ -1572,42 +1487,40 @@ fn unprotect_common(
     let mut parts = BinaryParts::default();
 
     for (n, element) in integrity_block.payload.iter().enumerate() {
+        let here = |error: N32fUnprotectError| error.in_attribute(&element.ie_path);
+        let bad_pointer =
+            |detail: String| here(broken(detail).because(FailureReason::InvalidJsonPointer));
         match element.ie_value_location {
             IeLocation::Body => {
-                let resolved = resolve(&element.value)?;
+                let resolved = resolve(&element.value).map_err(here)?;
                 let root = body_json.get_or_insert(serde_json::Value::Null);
                 set_at_json_pointer(root, &element.ie_path, resolved).map_err(|detail| {
-                    broken(format!(
+                    bad_pointer(format!(
                         "INVALID_JSON_POINTER of payload element {n}: {detail}"
                     ))
                 })?;
             }
             IeLocation::MultipartBinary => {
-                let serde_json::Value::String(value) = resolve(&element.value)? else {
+                let value = resolve(&element.value).map_err(here)?;
+                let serde_json::Value::String(value) = value else {
                     return Err(broken("a MULTIPART_BINARY value is not a string".into()));
                 };
                 if element.ie_path.is_empty() {
                     body_raw = Some(b64url_decode(&value).map_err(|e| broken(e.to_string()))?);
+                } else if !["/contenttype", "/data"]
+                    .iter()
+                    .any(|name| element.ie_path.ends_with(name))
+                {
+                    return Err(bad_pointer(format!(
+                        "INVALID_JSON_POINTER of payload element {n}: a binary part has \
+                         contenttype and data"
+                    )));
                 } else {
                     parts.add(&element.ie_path, value).map_err(broken)?;
                 }
             }
-            // URI_PARAM / HEADER / URI_PATH IEs are not carried in the body
-            // payload by this SEPP; ignore for body reconstruction.
+            // Not in the body: these are in the request line and the headers.
             _ => {}
-        }
-    }
-
-    // Apply policy-approved JSON-Patch replace operations from the chain
-    if !operations.is_empty() {
-        if let Some(ref mut json) = body_json {
-            apply_json_patch_replaces(json, &operations).map_err(|detail| {
-                N32fUnprotectError::new(
-                    N32fErrorType::ModificationsInstructionsFailed,
-                    Some(message_id.clone()),
-                    detail,
-                )
-            })?;
         }
     }
 
@@ -1615,11 +1528,16 @@ fn unprotect_common(
     // cleartext value is used as-is; an `{encBlockIndex}` reference resolves to
     // the corresponding encrypted leaf in the cipher block.
     let mut headers: HashMap<String, String> = HashMap::new();
-    for h in &integrity_block.headers {
+    for (n, h) in integrity_block.headers.iter().enumerate() {
+        let here = |error: N32fUnprotectError| error.in_attribute(&h.header);
+        if !is_header_name(&h.header) {
+            let error = broken(format!("header {n} has no valid name"));
+            return Err(here(error.because(FailureReason::InvalidHttpHeader)));
+        }
         let value = match &h.value {
             EncodedHttpHeaderValue::Plain(s) => s.clone(),
             EncodedHttpHeaderValue::Encrypted { enc_block_index } => {
-                match decrypted(*enc_block_index)? {
+                match decrypted(*enc_block_index).map_err(here)? {
                     serde_json::Value::String(s) => s,
                     other => other.to_string(),
                 }
@@ -1652,6 +1570,12 @@ fn unprotect_common(
     };
 
     Ok((integrity_block, headers, body, message_id))
+}
+
+/// Whether `name` is the name of an HTTP header (RFC 9110 §5.6.2 `token`).
+fn is_header_name(name: &str) -> bool {
+    let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    !name.is_empty() && name.bytes().all(token)
 }
 
 /// Whether what must be encrypted is (TS 33.501 §5.9.3.3): the credentials in
@@ -1775,7 +1699,7 @@ pub fn unprotect_message(
     msg: &N32fReformattedMessage,
 ) -> Result<ReconstructedRequest, N32fUnprotectError> {
     let (integrity_block, headers, body, message_id) =
-        unprotect_common(ctx, msg, N32fDirection::Request)?;
+        unprotect_common(ctx, msg, N32fDirection::Request, None)?;
     let request_line = integrity_block.request_line.ok_or_else(|| {
         N32fUnprotectError::new(
             N32fErrorType::MessageReconstructionFailed,
@@ -1802,14 +1726,16 @@ pub fn unprotect_message(
 /// Verify and remove PRINS protection from a received N32-f *response*
 /// (N32fReformattedRspMsg), reconstructing the original SBI response. It must
 /// answer the request with message ID `request_id` (TS 33.501 §13.2.4.3.1.2),
-/// and `ctx` is the context that request was protected with.
+/// and `ctx` is the context that request was protected with. `call` is its service
+/// operation ([`call_of`]): without it no intermediary may change the answer.
 pub fn unprotect_response_message(
     ctx: &PrinsContext,
     msg: &N32fReformattedMessage,
     request_id: &str,
+    call: Option<&ApiCall>,
 ) -> Result<ReconstructedResponse, N32fUnprotectError> {
     let (integrity_block, headers, body, message_id) =
-        unprotect_common(ctx, msg, N32fDirection::Response)?;
+        unprotect_common(ctx, msg, N32fDirection::Response, call)?;
     if !same_message_id(&message_id, request_id) {
         return Err(N32fUnprotectError::new(
             N32fErrorType::IntegrityCheckFailed,
@@ -1849,28 +1775,89 @@ pub fn unprotect_response_message(
     })
 }
 
-/// Apply RFC 6902 "replace" operations (the only kind PRINS intermediaries
-/// use against the cleartext body). Paths use JSON-Pointer (e.g. "/amount").
-fn apply_json_patch_replaces(
-    json: &mut serde_json::Value,
-    operations: &[serde_json::Value],
-) -> Result<(), String> {
-    for op in operations {
-        let kind = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
-        if kind != "replace" {
-            return Err("unsupported JSON-Patch op".to_string());
+/// Apply the `changes` of the intermediaries to the clear part of a message (TS 33.501
+/// §13.2.4.7). The operator of an intermediary on the side of the sending SEPP is the
+/// one in `authorizedIpxId`, and the policy of the peer says what it may change. For an
+/// intermediary on the side of this SEPP the configuration does. When the sending SEPP
+/// authorizes none, nobody may change the message.
+///
+/// TS 29.573 §5.3.2.3, step 4 of the receiving SEPP: "Apply the modifications as a JSON
+/// patch in the DataToIntegrityProtectBlock (from the decoded "aad" part)". The body is
+/// formed after that (step 5), "from the decrypted ciphertext and the decoded integrity
+/// verified "aad" block possibly modified as described in step 4".
+fn apply_changes(
+    ctx: &PrinsContext,
+    message: &mut DataToIntegrityProtectBlock,
+    changes: &[ModificationsBlockPayload],
+    direction: N32fDirection,
+    call: Option<&ApiCall>,
+) -> Result<(), N32fUnprotectError> {
+    let id = Some(message.meta_data.message_id.clone());
+    let refuse = |error_type, detail: String, entry: &ModificationsBlockPayload| {
+        let mut err = N32fUnprotectError::new(error_type, id.clone(), detail);
+        err.failed_modifications.push(entry.identity.clone());
+        err
+    };
+    let authorized = message.meta_data.authorized_ipx_id.as_str();
+    let none = authorized.is_empty() || authorized == AUTHORIZED_IPX_ID_NONE;
+    let authorized = normalized_sepp_fqdn(authorized);
+    let mut count = 0;
+    for (i, entry) in changes.iter().enumerate() {
+        if entry.operations.is_empty() {
+            continue;
         }
-        let path = op
-            .get("path")
-            .and_then(|v| v.as_str())
-            .ok_or("missing path")?;
-        let value = op.get("value").cloned().ok_or("missing value")?;
-        let target = json
-            .pointer_mut(path)
-            .ok_or("path of a JSON-Patch op not found")?;
-        *target = value;
+        let signer = normalized_sepp_fqdn(&entry.identity);
+        let own = ctx
+            .own_side
+            .as_ref()
+            .filter(|own| own.keys.contains_key(&signer));
+        let (list, operator) = match own {
+            Some(own) => (&own.modifiable, own.operator.clone().unwrap_or_default()),
+            None => (&*ctx.peer_modifiable, authorized.clone()),
+        };
+        if none || !is_node_of(&signer, &operator) {
+            return Err(refuse(
+                N32fErrorType::IntegrityCheckOnModificationsFailed,
+                format!("modificationsBlock[{i}] signer is not of the authorizedIpxId"),
+                entry,
+            ));
+        }
+        count += entry.operations.len();
+        if count > MAX_OPERATIONS {
+            return Err(refuse(
+                N32fErrorType::ModificationsInstructionsFailed,
+                format!("more than {MAX_OPERATIONS} operations"),
+                entry,
+            ));
+        }
+        for (n, operation) in entry.operations.iter().enumerate() {
+            let permitted =
+                |ie: (IeLocation, &str)| may_change(list, &operator, call, direction, ie);
+            intermediary::apply(message, operation, permitted).map_err(|e| match e {
+                ChangeError::NotPermitted => refuse(
+                    N32fErrorType::PolicyMismatch,
+                    format!("modificationsBlock[{i}] operation {n} not permitted by policy"),
+                    entry,
+                ),
+                ChangeError::Invalid(why) => refuse(
+                    N32fErrorType::ModificationsInstructionsFailed,
+                    format!("modificationsBlock[{i}] operation {n}: {why}"),
+                    entry,
+                ),
+            })?;
+        }
     }
+    log::debug!(
+        "{count} changes of intermediaries applied (n32fContextId={})",
+        ctx.local_context_id
+    );
     Ok(())
+}
+
+/// The service operation of a request that this SEPP has protected.
+pub fn call_of(msg: &N32fReformattedMessage) -> Option<ApiCall> {
+    let clear = b64url_decode(msg.reformatted_data.aad.as_ref()?).ok()?;
+    ApiCall::of(&serde_json::from_slice(&clear).ok()?)
 }
 
 // ============================================================================
@@ -1888,39 +1875,30 @@ fn rfc6901_unescape(token: &str) -> String {
 }
 
 /// Recursively flatten a JSON body into one `N32fPayloadElement` per leaf,
-/// keyed by its RFC 6901 JSON Pointer. Objects are descended into; any value at
-/// one of the [`Encrypt::Paths`], or every one that [`Encrypt::All`] names, is moved
-/// into `cipher_block` and emitted as an `{encBlockIndex}` reference (without
-/// recursing into it); every other value, an empty object included, is emitted
-/// as a cleartext leaf. An array is one leaf. The receiver restores the same
-/// JSON value.
+/// keyed by its RFC 6901 JSON Pointer. Every leaf is moved into `cipher_block`
+/// and emitted as an `{encBlockIndex}` reference. An array and an empty object
+/// are one leaf each. So is an object with a key that is a SUPI or a GPSI, as its
+/// keys would be in the clear otherwise ([`is_subscriber_id`]). The receiver
+/// restores the same JSON value.
 fn flatten_body_leaves(
     value: &serde_json::Value,
     pointer: String,
-    encrypt: &Encrypt,
     cipher_block: &mut DataToIntegrityProtectAndCipherBlock,
     out: &mut Vec<N32fPayloadElement>,
 ) {
-    let whole = match (encrypt, value) {
-        (Encrypt::Paths(paths), _) => paths.contains(pointer.as_str()),
-        (Encrypt::All, serde_json::Value::Object(map)) => map.keys().any(|k| is_subscriber_id(k)),
-        (Encrypt::All, _) => true,
-    };
     match value {
-        serde_json::Value::Object(map) if !map.is_empty() && !whole => {
+        serde_json::Value::Object(map)
+            if !map.is_empty() && !map.keys().any(|k| is_subscriber_id(k)) =>
+        {
             for (k, v) in map {
                 let child = format!("{pointer}/{}", rfc6901_escape(k));
-                flatten_body_leaves(v, child, encrypt, cipher_block, out);
+                flatten_body_leaves(v, child, cipher_block, out);
             }
         }
         leaf => out.push(N32fPayloadElement {
             ie_path: pointer,
             ie_value_location: IeLocation::Body,
-            value: if whole || matches!(encrypt, Encrypt::All) {
-                cipher_block.reference(leaf.clone())
-            } else {
-                leaf.clone()
-            },
+            value: cipher_block.reference(leaf.clone()),
         }),
     }
 }
@@ -2015,16 +1993,6 @@ fn join_request_line(rl: &RequestLine) -> String {
     url
 }
 
-/// Extract service name from URL (e.g., "/nudm-sdm/v1/..." -> "nudm-sdm")
-pub fn extract_service_name(url: &str) -> String {
-    let path = url.split('?').next().unwrap_or(url);
-    path.trim_start_matches('/')
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .to_string()
-}
-
 /// Whether two message IDs are the same 64-bit integer, which is written as 1 to
 /// 16 hexadecimal digits of either case (TS 29.573 Table 6.2.5.2.9-1).
 fn same_message_id(a: &str, b: &str) -> bool {
@@ -2110,6 +2078,7 @@ pub fn generate_n32f_context_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p256::ecdsa::SigningKey;
 
     const SENDER_FQDN: &str = "sepp.home.example.com";
     const RECEIVER_FQDN: &str = "sepp.visited.example.com";
@@ -2129,13 +2098,9 @@ mod tests {
 
     /// Build a sender/receiver PrinsContext pair sharing the N32-f key
     /// hierarchy with MIRRORED roles (sender = initiator/parallel, receiver =
-    /// responder/reverse), with the sender's ES256 signing key installed and
-    /// its public key registered (under the sender FQDN) on the receiver.
+    /// responder/reverse).
     fn ctx_pair() -> (PrinsContext, PrinsContext) {
-        let (sender_sk, sender_vk) = es256_keypair();
         let km = shared_material();
-        // Unique kid per pair isolates the global SEQ-counter / replay-window
-        // stores (keyed by kid) across tests (sepp-02).
         let kid = format!("kid-{}", generate_n32f_context_id());
         let sender = PrinsContext::new(
             "ctx-local-1111",
@@ -2144,9 +2109,8 @@ mod tests {
             N32fRole::Initiator,
             kid.clone(),
             SENDER_FQDN,
-        )
-        .with_signing_key(sender_sk);
-        let mut receiver = PrinsContext::new(
+        );
+        let receiver = PrinsContext::new(
             "ctx-peer-2222",
             "ctx-local-1111",
             km,
@@ -2154,16 +2118,77 @@ mod tests {
             kid,
             RECEIVER_FQDN,
         );
-        receiver.register_verifying_key(SENDER_FQDN, sender_vk);
         (sender, receiver)
     }
 
-    /// [`ctx_pair`] where the receiver can sign answers too.
-    fn two_way() -> (PrinsContext, PrinsContext) {
-        let (mut sender, receiver) = ctx_pair();
-        let (key, public) = es256_keypair();
-        sender.register_verifying_key(RECEIVER_FQDN, public);
-        (sender, receiver.with_signing_key(key))
+    /// Append what an intermediary adds to a message: its `operations`, signed with
+    /// `key` under the name `kid`, as `identity`.
+    fn modify(
+        msg: &mut N32fReformattedMessage,
+        key: &SigningKey,
+        [kid, identity]: [&str; 2],
+        operations: Vec<serde_json::Value>,
+    ) {
+        let payload = ModificationsBlockPayload {
+            identity: identity.to_string(),
+            operations,
+            tag: msg.reformatted_data.tag.clone(),
+        };
+        let payload = serde_json::to_vec(&payload).unwrap();
+        let entry = jose::jws_sign_es256(key, &payload, Some(kid)).unwrap();
+        msg.modifications_block.push(entry);
+    }
+
+    /// A message without `modificationsBlock` is taken, and this SEPP sends it
+    /// without, in both directions (TS 29.573 Table 6.2.5.2.2-1).
+    #[test]
+    fn a_message_without_a_modifications_block_is_taken() {
+        let (sender, receiver) = ctx_pair();
+        let sent = protect_message(&sender, "POST", "/x", &[], Some(&sample_body())).unwrap();
+        let json = serde_json::to_value(&sent).unwrap();
+        assert!(json.get("modificationsBlock").is_none(), "{json}");
+        let got = unprotect_message(&receiver, &sent).unwrap();
+        let answer = protect_response_message(&receiver, &got.message_id, 204, &[], None).unwrap();
+        assert!(answer.modifications_block.is_empty());
+        unprotect_response_message(&sender, &answer, &got.message_id, None).unwrap();
+    }
+
+    /// At the limit the counter stops, whoever asks: no value comes twice.
+    #[test]
+    fn no_seq_is_used_twice_at_the_limit() {
+        let state = SeqState::starting_at(u32::MAX - 100);
+        let mut used: Vec<u32> = std::thread::scope(|scope| {
+            let tasks: Vec<_> = (0..8)
+                .map(|_| {
+                    let next = || state.next(N32fDirection::Request).ok();
+                    scope.spawn(move || (0..50).filter_map(|_| next()).collect::<Vec<_>>())
+                })
+                .collect();
+            tasks.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        used.sort_unstable();
+        assert_eq!(used, (u32::MAX - 100..u32::MAX).collect::<Vec<_>>());
+        assert!(state.next(N32fDirection::Request).is_err());
+        assert!(state.next(N32fDirection::Response).is_ok());
+        state.close();
+        assert!(state.next(N32fDirection::Response).is_err());
+    }
+
+    #[test]
+    fn a_renewal_is_due_at_half_of_the_seq_values_of_either_side() {
+        let state = SeqState::starting_at(RENEW_AT - 1);
+        assert!(!state.renewal_due());
+        state.next(N32fDirection::Response).unwrap();
+        assert!(state.renewal_due());
+
+        let (sender, receiver) = ctx_pair();
+        for (seq, due) in [(RENEW_AT - 1, false), (RENEW_AT, true)] {
+            receiver
+                .check_recv_seq(N32fDirection::Request, seq)
+                .unwrap();
+            assert_eq!(receiver.seq.renewal_due(), due);
+        }
+        assert!(!sender.seq.renewal_due());
     }
 
     /// The part of `msg` that is not encrypted.
@@ -2176,8 +2201,7 @@ mod tests {
     /// however their header is written (TS 33.501 §5.9.3.3).
     #[test]
     fn credentials_are_encrypted_in_requests_and_answers() {
-        let (mut sender, receiver) = two_way();
-        sender.profiles.clear();
+        let (sender, receiver) = ctx_pair();
         let headers: Vec<(String, String)> = [
             ("authorization", "Bearer secret-1"),
             ("3gpp-Sbi-Client-Credentials", "secret-2"),
@@ -2199,16 +2223,130 @@ mod tests {
             unprotect_message(&receiver, &request).unwrap().headers,
             wanted
         );
-        let got = unprotect_response_message(&sender, &answer, "1").unwrap();
+        let got = unprotect_response_message(&sender, &answer, "1", None).unwrap();
         assert_eq!(got.headers, wanted);
+    }
+
+    /// Nothing of a request but names is readable: not the location or a SUPI in
+    /// its body, a SUPI in its path, a value of its query, or an object with GPSIs
+    /// as keys. The target NF gets the request as it was.
+    #[test]
+    fn a_request_has_only_names_in_the_clear() {
+        let (sender, receiver) = ctx_pair();
+        let headers: Vec<(String, String)> = [
+            ("content-type", "application/json"),
+            ("3gpp-Sbi-Correlation-Info", "imsi-001010000000001"),
+            ("3GPP-SBI-DISCOVERY-supi", "imsi-001010000000001"),
+            ("3gpp-Sbi-Discovery-tai", "secret-tac"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .into();
+        for (method, url, body, names) in [
+            (
+                "POST",
+                "/nsmf-pdusession/v1/pdu-sessions",
+                Some(
+                    r#"{"supi":"imsi-001010000000001","ueLocation":{"nrLocation":{"ncgi":{"nrCellId":"secret-cell"}}}}"#,
+                ),
+                &["/ueLocation/nrLocation/ncgi/nrCellId", "pdu-sessions"][..],
+            ),
+            (
+                "GET",
+                "/nudm-sdm/v2/imsi-001010000000001/am-data?plmn-id=%7B%22mcc%22:%22secret%22%7D",
+                None,
+                &["/am-data", "plmn-id="][..],
+            ),
+            // 5GVnGroupConfiguration of Nudm_PP.
+            (
+                "PUT",
+                "/nudm-pp/v1/5g-vn-groups/extgroupid-1@example.org",
+                Some(
+                    r#"{"5gVnGroupData":{"dnn":"secret-dnn"},"membersData":{"msisdn-15551234567":{}}}"#,
+                ),
+                &["/membersData", "/5gVnGroupData/dnn"][..],
+            ),
+            (
+                "POST",
+                "https://smf.example.org/cb/imsi-001010000000001?t=secret",
+                None,
+                &["/cb/"][..],
+            ),
+        ] {
+            let bytes = body.map(str::as_bytes);
+            let msg = protect_message(&sender, method, url, &headers, bytes).unwrap();
+            let clear = serde_json::to_string(&clear_part(&msg)).unwrap();
+            for hidden in ["001010000000001", "15551234567", "secret"] {
+                assert!(!clear.contains(hidden), "{hidden}: {clear}");
+            }
+            assert!(names.iter().all(|name| clear.contains(name)), "{clear}");
+            let got = unprotect_message(&receiver, &msg).unwrap();
+            assert_eq!((got.method.as_str(), got.url.as_str()), (method, url));
+            assert_eq!(got.headers, headers.iter().cloned().collect());
+            assert_eq!(got.body.as_deref(), bytes);
+        }
+    }
+
+    /// The `Location` of an answer, a redirect too, is encrypted, and the consumer
+    /// NF gets it byte for byte.
+    #[test]
+    fn the_location_of_an_answer_is_encrypted() {
+        let (sender, receiver) = ctx_pair();
+        for (status, name, location) in [
+            (
+                201,
+                "location",
+                "https://udm/nudm-sdm/v2/imsi-001010000000001/sdm-subscriptions/1",
+            ),
+            (
+                307,
+                "Location",
+                "/nudm-sdm/v2/imsi%2D001010000000001/am-data?a=%7B%22b%22:1%7D",
+            ),
+            (
+                308,
+                "Location",
+                "https://udm-2/nudm-sdm/v2/imsi-001010000000001/am-data",
+            ),
+            (200, "Content-Location", "/x/imsi-001010000000001"),
+        ] {
+            let headers = vec![(name.to_string(), location.to_string())];
+            let msg = protect_response_message(&receiver, "1", status, &headers, None).unwrap();
+            let clear = serde_json::to_string(&clear_part(&msg)).unwrap();
+            assert!(!clear.contains("001010000000001"), "{clear}");
+            let got = unprotect_response_message(&sender, &msg, "1", None).unwrap();
+            assert_eq!(
+                (got.status_code, &got.headers[name][..]),
+                (status, location)
+            );
+        }
+    }
+
+    /// An error about the URI of a request does not have a part of it.
+    #[test]
+    fn a_request_uri_that_cannot_be_put_together_is_refused() {
+        let (sender, receiver) = ctx_pair();
+        let refused = protect_message(&sender, "GET", r#"/x?a={"encBlockIndex":0}"#, &[], None);
+        assert!(
+            matches!(refused, Err(JoseError::UnsupportedUri(_))),
+            "{refused:?}"
+        );
+        for value in ["imsi-1/am-data", "imsi-1?a", ""] {
+            let msg = protect_message(&sender, "GET", "/nudm-sdm/v2/x/nssai", &[], None).unwrap();
+            let cipher = DataToIntegrityProtectAndCipherBlock {
+                data_to_encrypt: vec![value.into()],
+            };
+            let msg = seal(&sender, N32fDirection::Request, &clear_part(&msg), &cipher).unwrap();
+            let error = unprotect_message(&receiver, &msg).expect_err(value);
+            assert_eq!(error.error_type, N32fErrorType::MessageReconstructionFailed);
+            assert!(!error.detail.contains("imsi"), "{error}");
+        }
     }
 
     /// Every value in the body of an answer is encrypted without any policy, and
     /// the consumer NF gets the body as it was.
     #[test]
     fn the_body_of_an_answer_is_encrypted() {
-        let (sender, mut receiver) = two_way();
-        receiver.profiles.clear();
+        let (sender, receiver) = ctx_pair();
         let json = r#"{"5gAuthData":{"hxresStar":"secret-2","rand":"secret-1"},"kseaf":"secret-3","list":[{"key":"secret-4"}],"supi":"imsi-secret-5"}"#;
         let parts = [part("n2", "a/b", b"secret-6")];
         let multipart = multipart::encode(
@@ -2234,7 +2372,7 @@ mod tests {
                     "{content_type}: {element:?}"
                 );
             }
-            let got = unprotect_response_message(&sender, &msg, "1").unwrap();
+            let got = unprotect_response_message(&sender, &msg, "1", None).unwrap();
             let got_body = got.body.unwrap();
             if content_type == MULTIPART {
                 let got_type = super::content_type(&got.headers).unwrap();
@@ -2253,7 +2391,7 @@ mod tests {
         );
         let headers = typed("application/json");
         let msg = protect_response_message(&receiver, "1", 200, &headers, Some(large.as_bytes()));
-        let got = unprotect_response_message(&sender, &msg.unwrap(), "1").unwrap();
+        let got = unprotect_response_message(&sender, &msg.unwrap(), "1", None).unwrap();
         assert!(got.body.unwrap() == large.as_bytes());
     }
 
@@ -2286,7 +2424,7 @@ mod tests {
             assert_eq!(is_subscriber_id(key), wanted, "{key}");
         }
 
-        let (sender, receiver) = two_way();
+        let (sender, receiver) = ctx_pair();
         let headers = typed("application/json");
         for (body, paths) in [
             // UeIdentifiers of Nudm_SDM, keyed by GPSI.
@@ -2317,7 +2455,7 @@ mod tests {
             assert_eq!(got, paths, "{body}");
             let all = clear.payload.iter().map(|e| enc_block_index(&e.value));
             assert!(all.into_iter().all(|index| index.is_some()), "{body}");
-            let got = unprotect_response_message(&sender, &msg, "1").unwrap();
+            let got = unprotect_response_message(&sender, &msg, "1", None).unwrap();
             assert_eq!(String::from_utf8(got.body.unwrap()).unwrap(), body);
         }
 
@@ -2342,7 +2480,7 @@ mod tests {
     /// POLICY_MISMATCH, and the error does not have the value.
     #[test]
     fn a_message_with_a_clear_credential_or_answer_is_refused() {
-        let (sender, receiver) = two_way();
+        let (sender, receiver) = ctx_pair();
         let index = || serde_json::json!({ "encBlockIndex": 0 });
         let refused = |direction, content_type: &str, header: Option<&str>, payload| {
             let (from, to) = match direction {
@@ -2366,7 +2504,7 @@ mod tests {
             let msg = seal(from, direction, &block, &cipher).unwrap();
             match direction {
                 N32fDirection::Request => unprotect_message(to, &msg).err(),
-                N32fDirection::Response => unprotect_response_message(to, &msg, "1").err(),
+                N32fDirection::Response => unprotect_response_message(to, &msg, "1", None).err(),
             }
         };
         let element = |path: &str, location: &str, value: serde_json::Value| serde_json::json!({ "iePath": path, "ieValueLocation": location, "value": value });
@@ -2417,7 +2555,7 @@ mod tests {
     /// PRINS mode. An empty body is none.
     #[test]
     fn a_json_body_that_is_not_json_is_not_sent() {
-        let (sender, receiver) = two_way();
+        let (sender, receiver) = ctx_pair();
         let headers = typed("application/json");
         let refused = protect_message(&sender, "POST", "/x", &headers, Some(b"{"));
         assert!(
@@ -2456,8 +2594,10 @@ mod tests {
         let aad_str = String::from_utf8(aad).unwrap();
         assert!(!aad_str.contains("imsi-001010000000001"));
         assert!(!aad_str.contains("imeisv-1234567890123456"));
-        // Non-sensitive IE stays cleartext
-        assert!(aad_str.contains("nssai"));
+        // The names of the attributes are readable, no value is.
+        assert!(aad_str.contains("/nssai/sst"));
+        let payload = clear_part(&msg).payload;
+        assert!(payload.iter().all(|e| enc_block_index(&e.value).is_some()));
 
         let rec = unprotect_message(&receiver, &msg).unwrap();
         assert_eq!(rec.method, "POST");
@@ -2473,7 +2613,7 @@ mod tests {
     /// empty values cross too, in a request and in an answer.
     #[test]
     fn an_empty_object_crosses() {
-        let (sender, receiver) = two_way();
+        let (sender, receiver) = ctx_pair();
         for body in [
             "{}",
             "[]",
@@ -2487,7 +2627,7 @@ mod tests {
 
             let bytes = Some(body.as_bytes());
             let msg = protect_response_message(&receiver, "1", 200, &[], bytes).unwrap();
-            let got = unprotect_response_message(&sender, &msg, "1").unwrap();
+            let got = unprotect_response_message(&sender, &msg, "1", None).unwrap();
             assert_eq!(String::from_utf8(got.body.unwrap()).unwrap(), body);
         }
     }
@@ -2497,32 +2637,7 @@ mod tests {
     /// and the sending SEPP recovers the original status/headers/body.
     #[test]
     fn protect_unprotect_response_roundtrip() {
-        // Full bidirectional pair: the responder SEPP signs the response, the
-        // initiator SEPP verifies it (reverse of the request direction).
-        let (sender_sk, sender_vk) = es256_keypair();
-        let (recv_sk, recv_vk) = es256_keypair();
-        let km = shared_material();
-        let kid = format!("kid-{}", generate_n32f_context_id());
-        let mut sender = PrinsContext::new(
-            "ctx-local-1111",
-            "ctx-peer-2222",
-            km.clone(),
-            N32fRole::Initiator,
-            kid.clone(),
-            SENDER_FQDN,
-        )
-        .with_signing_key(sender_sk);
-        sender.register_verifying_key(RECEIVER_FQDN, recv_vk);
-        let mut receiver = PrinsContext::new(
-            "ctx-peer-2222",
-            "ctx-local-1111",
-            km,
-            N32fRole::Responder,
-            kid,
-            RECEIVER_FQDN,
-        )
-        .with_signing_key(recv_sk);
-        receiver.register_verifying_key(SENDER_FQDN, sender_vk);
+        let (sender, receiver) = ctx_pair();
 
         // The receiving SEPP protects the target NF's HTTP response.
         let headers = vec![("content-type".to_string(), "application/json".to_string())];
@@ -2540,7 +2655,7 @@ mod tests {
         assert!(block.request_line.is_none());
 
         // The sending SEPP recovers the NF response.
-        let rec = unprotect_response_message(&sender, &msg, "AB").unwrap();
+        let rec = unprotect_response_message(&sender, &msg, "AB", None).unwrap();
         assert_eq!(rec.status_code, 200);
         let rbody: serde_json::Value = serde_json::from_slice(&rec.body.unwrap()).unwrap();
         assert_eq!(rbody["supi"], "imsi-001010000000001");
@@ -2552,7 +2667,7 @@ mod tests {
 
         // The answer to another request (TS 33.501 §13.2.4.3.1.2).
         let msg = protect_response_message(&receiver, "ac", 200, &headers, Some(&body)).unwrap();
-        let err = unprotect_response_message(&sender, &msg, "ab").unwrap_err();
+        let err = unprotect_response_message(&sender, &msg, "ab", None).unwrap_err();
         assert_eq!(err.error_type, N32fErrorType::IntegrityCheckFailed);
         assert_eq!(err.message_id.as_deref(), Some("ac"));
         assert!(!same_message_id("x", "y"), "not an ID");
@@ -2601,7 +2716,7 @@ mod tests {
 
     #[test]
     fn tampered_modifications_chain_detected() {
-        let (sender, receiver) = ctx_pair();
+        let (sender, mut receiver) = ctx_pair();
         let mut msg = protect_message(
             &sender,
             "POST",
@@ -2611,16 +2726,16 @@ mod tests {
         )
         .unwrap();
 
-        // Forge the modification entry payload without a valid signature
-        msg.modifications_block[0].payload = b64url_encode(
-            serde_json::to_vec(&ModificationsBlockPayload {
-                identity: "evil-ipx".to_string(),
-                operations: vec![serde_json::json!({"op":"replace","path":"/nssai/sst","value":9})],
-                tag: msg.reformatted_data.tag.clone(),
-            })
-            .unwrap()
-            .as_slice(),
-        );
+        // An entry whose payload is not what the intermediary signed
+        let (ipx_sk, ipx_vk) = es256_keypair();
+        let ipx_id = "ipx1.example.com";
+        receiver.register_verifying_key(ipx_id, ipx_vk);
+        let patch =
+            |value| vec![serde_json::json!({"op":"replace","path":"/nssai/sst","value":value})];
+        modify(&mut msg, &ipx_sk, [ipx_id; 2], patch(1));
+        modify(&mut msg, &ipx_sk, [ipx_id; 2], patch(9));
+        let other = msg.modifications_block.pop().unwrap();
+        msg.modifications_block[0].payload = other.payload;
 
         let err = unprotect_message(&receiver, &msg).unwrap_err();
         assert_eq!(
@@ -2632,13 +2747,13 @@ mod tests {
 
     /// CORE C7 PROPERTY: a modificationsBlock entry forged with the *shared
     /// symmetric session key* (HS256) — which both peers know — must be
-    /// rejected. Only the SEPP's asymmetric (ES256) key may sign its entry.
+    /// rejected. Only an asymmetric (ES256) key signs an entry.
     #[test]
-    fn symmetric_key_forged_first_entry_rejected() {
+    fn symmetric_key_forged_entry_rejected() {
         let (sender, receiver) = ctx_pair();
 
-        // Build a legitimately-encrypted message, then REPLACE the first
-        // (asymmetric) entry with one forged using the shared session key.
+        // A legitimately-encrypted message, with an entry forged using the shared
+        // session key.
         let mut msg = protect_message(
             &sender,
             "POST",
@@ -2663,7 +2778,7 @@ mod tests {
             Some(SENDER_FQDN),
         )
         .unwrap();
-        msg.modifications_block[0] = forged;
+        msg.modifications_block.push(forged);
 
         let err = unprotect_message(&receiver, &msg).unwrap_err();
         // The HS256 alg is refused outright for the modificationsBlock.
@@ -2689,20 +2804,12 @@ mod tests {
             Some(&sample_body()),
         )
         .unwrap();
-        // sepp-08: a chained entry binds to the JWE tag, not the prior signature.
-        let jwe_tag = msg.reformatted_data.tag.clone();
-        let payload = ModificationsBlockPayload {
-            identity: "rogue-ipx.example.com".to_string(),
-            operations: Vec::new(),
-            tag: jwe_tag,
-        };
-        let jws = jose::jws_sign_es256(
+        modify(
+            &mut msg,
             &rogue_sk,
-            &serde_json::to_vec(&payload).unwrap(),
-            Some("rogue-ipx.example.com"),
-        )
-        .unwrap();
-        msg.modifications_block.push(jws);
+            ["rogue-ipx.example.com", "rogue-ipx.example.com"],
+            Vec::new(),
+        );
 
         let err = unprotect_message(&receiver, &msg).unwrap_err();
         assert_eq!(
@@ -2729,21 +2836,13 @@ mod tests {
             Some(&sample_body()),
         )
         .unwrap();
-        // sepp-08: a chained entry binds to the JWE tag, not the prior signature.
-        let jwe_tag = msg.reformatted_data.tag.clone();
         // ...but the payload claims a DIFFERENT identity than the kid.
-        let payload = ModificationsBlockPayload {
-            identity: "someone-else.example.com".to_string(),
-            operations: Vec::new(),
-            tag: jwe_tag,
-        };
-        let jws = jose::jws_sign_es256(
+        modify(
+            &mut msg,
             &ipx_sk,
-            &serde_json::to_vec(&payload).unwrap(),
-            Some("ipx-real.example.com"),
-        )
-        .unwrap();
-        msg.modifications_block.push(jws);
+            ["ipx-real.example.com", "someone-else.example.com"],
+            Vec::new(),
+        );
 
         let err = unprotect_message(&receiver, &msg).unwrap_err();
         assert_eq!(
@@ -2753,85 +2852,297 @@ mod tests {
         assert!(err.detail.contains("identity"));
     }
 
-    #[test]
-    fn modification_chain_with_valid_allowed_patch_applies() {
-        let (sender, mut receiver) = ctx_pair();
-        receiver.modification_policy.allowed_paths = vec!["/nssai/sst".to_string()];
-
-        // An IPX intermediary has its own asymmetric keypair; the receiver
-        // must have its public key registered under the IPX identity.
-        let (ipx_sk, ipx_vk) = es256_keypair();
-        let ipx_id = "ipx1.example.com";
-        receiver.register_verifying_key(ipx_id, ipx_vk);
-
-        let mut msg = protect_message(
-            &sender,
-            "POST",
-            "/nudm-sdm/v1/supi",
-            &[],
-            Some(&sample_body()),
-        )
-        .unwrap();
-
-        // The IPX appends a chained entry signed with ITS OWN asymmetric key
-        // (kid = its identity FQDN), referencing the previous entry's sig.
-        // sepp-08: a chained entry binds to the JWE tag, not the prior signature.
-        let jwe_tag = msg.reformatted_data.tag.clone();
-        let patch_payload = ModificationsBlockPayload {
-            identity: ipx_id.to_string(),
-            operations: vec![serde_json::json!({"op":"replace","path":"/nssai/sst","value":7})],
-            tag: jwe_tag,
-        };
-        let jws = jose::jws_sign_es256(
-            &ipx_sk,
-            &serde_json::to_vec(&patch_payload).unwrap(),
-            Some(ipx_id),
-        )
-        .unwrap();
-        msg.modifications_block.push(jws);
-
-        let rec = unprotect_message(&receiver, &msg).unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&rec.body.unwrap()).unwrap();
-        assert_eq!(body["nssai"]["sst"], 7);
-        // Encrypted IEs still restored
-        assert_eq!(body["supi"], "imsi-001010000000001");
+    /// What an intermediary may change in these tests, in requests and in answers.
+    fn modifiable(names: &[(&str, &str)]) -> Vec<ApiIeMapping> {
+        let ies: Vec<_> = names
+            .iter()
+            .map(|(location, name)| {
+                serde_json::json!({ "ieLoc": location, "ieType": "NONSENSITIVE",
+                    "reqIe": name, "rspIe": name, "isModifiable": true })
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!([{
+            "apiSignature": "{apiRoot}/nudm-uecm/v1/{ueId}/registrations",
+            "apiMethod": "POST",
+            "IeList": ies,
+        }]))
+        .unwrap()
     }
 
+    /// #2945: a signature is of any of the keys that the intermediary has.
     #[test]
-    fn modification_violating_policy_rejected() {
-        let (sender, mut receiver) = ctx_pair(); // empty policy: nothing modifiable
+    fn an_intermediary_can_have_two_keys() {
+        let (sender, mut receiver) = ctx_pair();
+        let keys = [es256_keypair(), es256_keypair(), es256_keypair()];
+        for (_, public) in &keys[..2] {
+            receiver.register_verifying_key("RI.example.com.", *public);
+        }
+        for (n, (key, _)) in keys.iter().enumerate() {
+            let mut msg = protect_message(&sender, "GET", "/x", &[], None).unwrap();
+            modify(&mut msg, key, ["ri.example.com"; 2], vec![]);
+            let got = unprotect_message(&receiver, &msg);
+            assert_eq!(got.is_ok(), n < 2, "key {n}");
+        }
+    }
 
-        // The IPX's key is registered (so the entry verifies) but the empty
-        // policy must still reject the requested modification.
-        let (ipx_sk, ipx_vk) = es256_keypair();
-        let ipx_id = "ipx1.example.com";
-        receiver.register_verifying_key(ipx_id, ipx_vk);
+    const RI_A: &str = "node1.ri-a.example";
+    const RI_B: &str = "node1.ri-b.example";
 
-        let mut msg = protect_message(
-            &sender,
-            "POST",
-            "/nudm-sdm/v1/supi",
-            &[],
-            Some(&sample_body()),
-        )
-        .unwrap();
-        // sepp-08: a chained entry binds to the JWE tag, not the prior signature.
-        let jwe_tag = msg.reformatted_data.tag.clone();
-        let patch_payload = ModificationsBlockPayload {
-            identity: ipx_id.to_string(),
-            operations: vec![serde_json::json!({"op":"replace","path":"/nssai/sst","value":7})],
-            tag: jwe_tag,
+    /// Two SEPPs with an intermediary on each side, that may change `names`, and the
+    /// keys of both.
+    fn with_intermediaries(names: &[(&str, &str)]) -> [(PrinsContext, Arc<SigningKey>); 2] {
+        let (mut a, mut b) = ctx_pair();
+        let ((key_a, public_a), (key_b, public_b)) = (es256_keypair(), es256_keypair());
+        let side = |operator: &str, node: &str, key| Intermediaries {
+            operator: Some(operator.to_string()),
+            keys: VerifyingKeys::from([(node.to_string(), vec![key])]),
+            modifiable: modifiable(names),
+            ..Default::default()
         };
-        let jws = jose::jws_sign_es256(
-            &ipx_sk,
-            &serde_json::to_vec(&patch_payload).unwrap(),
-            Some(ipx_id),
-        )
-        .unwrap();
-        msg.modifications_block.push(jws);
+        a.own_side = Some(Arc::new(side("ri-a.example", RI_A, public_a)));
+        b.own_side = Some(Arc::new(side("ri-b.example", RI_B, public_b)));
+        a.register_verifying_key(RI_B, public_b);
+        b.register_verifying_key(RI_A, public_a);
+        a.peer_modifiable = Arc::new(modifiable(names));
+        b.peer_modifiable = Arc::new(modifiable(names));
+        [(a, key_a), (b, key_b)]
+    }
 
-        let err = unprotect_message(&receiver, &msg).unwrap_err();
-        assert_eq!(err.error_type, N32fErrorType::PolicyMismatch);
+    const REGISTRATIONS: &str =
+        "https://udm.example:7443/root/nudm-uecm/v1/imsi-001010000000001/registrations";
+
+    /// A request of A with two clear headers and a body.
+    fn request_with_headers(a: &PrinsContext) -> N32fReformattedMessage {
+        let headers = [
+            ("X-A", "1"),
+            ("X-B", "2"),
+            ("Content-Type", "application/json"),
+        ]
+        .map(|(n, v)| (n.to_string(), v.to_string()));
+        protect_message(a, "POST", REGISTRATIONS, &headers, Some(&sample_body())).unwrap()
+    }
+
+    /// Where a header is in the clear part of a message.
+    fn header_at(msg: &N32fReformattedMessage, name: &str) -> usize {
+        let clear = b64url_decode(msg.reformatted_data.aad.as_ref().unwrap()).unwrap();
+        let block: DataToIntegrityProtectBlock = serde_json::from_slice(&clear).unwrap();
+        let mut headers = block.headers.iter();
+        headers.position(|h| h.header == name).unwrap()
+    }
+
+    /// #2947: the intermediaries of both sides change what the policy permits, in the
+    /// order of their entries, in a request and in its answer.
+    #[test]
+    fn permitted_changes_of_both_intermediaries_are_applied() {
+        let [(a, key_a), (b, key_b)] =
+            with_intermediaries(&[("HEADER", "x-a"), ("HEADER", "X-New")]);
+        let mut msg = request_with_headers(&a);
+        let path = format!("/headers/{}/value", header_at(&msg, "X-A"));
+        let change =
+            |value: &str| vec![serde_json::json!({"op":"replace","path":path,"value":value})];
+        modify(&mut msg, &key_a, [RI_A; 2], change("from A"));
+        let mut second = change("from B");
+        second.push(serde_json::json!({"op":"add","path":"/headers/-",
+            "value":{"header":"X-New","value":"n"}}));
+        modify(&mut msg, &key_b, [RI_B; 2], second);
+        let got = unprotect_message(&b, &msg).unwrap();
+        assert_eq!(got.headers["X-A"], "from B");
+        assert_eq!(got.headers["X-New"], "n");
+        assert_eq!(got.headers["X-B"], "2");
+        let body: serde_json::Value = serde_json::from_slice(&got.body.unwrap()).unwrap();
+        let sent: serde_json::Value = serde_json::from_slice(&sample_body()).unwrap();
+        assert_eq!(body, sent);
+
+        // The answer has the operation of its request.
+        let headers = [("X-A".to_string(), "1".to_string())];
+        let mut answer =
+            protect_response_message(&b, &got.message_id, 204, &headers, None).unwrap();
+        let remove = serde_json::json!({"op":"remove","path":"/headers/0"});
+        modify(&mut answer, &key_b, [RI_B; 2], vec![remove]);
+        let call = call_of(&msg);
+        let refused = unprotect_response_message(&a, &answer, &got.message_id, None);
+        assert_eq!(
+            refused.unwrap_err().error_type,
+            N32fErrorType::PolicyMismatch
+        );
+        let headers = [("X-A".to_string(), "1".to_string())];
+        let mut answer =
+            protect_response_message(&b, &got.message_id, 204, &headers, None).unwrap();
+        let remove = serde_json::json!({"op":"remove","path":"/headers/0"});
+        modify(&mut answer, &key_b, [RI_B; 2], vec![remove]);
+        let got = unprotect_response_message(&a, &answer, &got.message_id, call.as_ref()).unwrap();
+        assert!(!got.headers.contains_key("X-A"));
+    }
+
+    /// #2947: nothing else is changed: not by another signer, not another IE, not an
+    /// encrypted value, and not when the sending SEPP authorizes nobody.
+    #[test]
+    fn other_changes_of_intermediaries_are_refused() {
+        use N32fErrorType::{
+            IntegrityCheckOnModificationsFailed as Signer, ModificationsInstructionsFailed as Bad,
+            PolicyMismatch as Policy,
+        };
+        let names = [
+            ("HEADER", "X-A"),
+            ("HEADER", "Authorization"),
+            ("BODY", "/nssai"),
+            ("BODY", "/new"),
+        ];
+        let [(mut a, key_a), (mut b, key_b)] = with_intermediaries(&names);
+        let (key_c, public_c) = es256_keypair();
+        b.register_verifying_key("node1.ri-c.example", public_c);
+        let at = |name| header_at(&request_with_headers(&a), name);
+        let value = |name| format!("/headers/{}/value", at(name));
+        let replace = |path: &str| serde_json::json!({"op":"replace","path":path,"value":"v"});
+        let add = |list: &str, value| serde_json::json!({"op":"add","path":format!("/{list}/-"),"value":value});
+        let element = |path: &str, value| serde_json::json!({"iePath":path,"ieValueLocation":"BODY","value":value});
+        let index = serde_json::json!({"encBlockIndex":0});
+        let ri = (RI_A, &key_a);
+        for (what, (node, key), operation, wanted) in [
+            (
+                "another operator",
+                ("node1.ri-c.example", &key_c),
+                replace(&value("X-A")),
+                Signer,
+            ),
+            ("another IE", ri, replace(&value("X-B")), Policy),
+            (
+                "another IE, own side",
+                (RI_B, &key_b),
+                replace(&value("X-B")),
+                Policy,
+            ),
+            (
+                "the name of a header",
+                ri,
+                replace(&format!("/headers/{}/header", at("X-A"))),
+                Bad,
+            ),
+            ("the request line", ri, replace("/requestLine/path"), Policy),
+            (
+                "the metadata",
+                ri,
+                replace("/metaData/authorizedIpxId"),
+                Policy,
+            ),
+            (
+                "an encrypted value",
+                ri,
+                replace("/payload/0/value"),
+                Policy,
+            ),
+            ("a missing element", ri, replace("/headers/99/value"), Bad),
+            (
+                "a credential",
+                ri,
+                add(
+                    "headers",
+                    serde_json::json!({"header":"Authorization","value":"x"}),
+                ),
+                Policy,
+            ),
+            (
+                "a second header",
+                ri,
+                add("headers", serde_json::json!({"header":"x-a","value":"x"})),
+                Bad,
+            ),
+            (
+                "a reference",
+                ri,
+                add("payload", element("/new", index.clone())),
+                Bad,
+            ),
+            (
+                "a reference inside",
+                ri,
+                add(
+                    "payload",
+                    element("/new", serde_json::json!([{ "a": index }])),
+                ),
+                Bad,
+            ),
+            (
+                "a header in the payload",
+                ri,
+                add(
+                    "payload",
+                    serde_json::json!({"iePath":"X-A","ieValueLocation":"HEADER","value":"v"}),
+                ),
+                Bad,
+            ),
+            (
+                "a cover",
+                ri,
+                add("payload", element("/nssai", serde_json::json!({}))),
+                Bad,
+            ),
+            (
+                "a move",
+                ri,
+                serde_json::json!({"op":"move","from":"/headers/0","path":format!("/headers/{}", at("X-A"))}),
+                Bad,
+            ),
+        ] {
+            let mut msg = request_with_headers(&a);
+            modify(&mut msg, key, [node; 2], vec![operation]);
+            let err = unprotect_message(&b, &msg).unwrap_err();
+            assert_eq!(err.error_type, wanted, "{what}: {err}");
+            assert_eq!(
+                err.failed_modifications.is_empty(),
+                what == "a credential",
+                "{what}"
+            );
+        }
+
+        // An element that is not there can be added in the clear, in a request.
+        let mut msg = request_with_headers(&a);
+        let new = add("payload", element("/new", 5.into()));
+        modify(&mut msg, &key_a, [RI_A; 2], vec![new.clone()]);
+        let body = unprotect_message(&b, &msg).unwrap().body.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["new"],
+            5
+        );
+
+        // Too many changes, and another operation of the API.
+        let mut msg = request_with_headers(&a);
+        modify(
+            &mut msg,
+            &key_a,
+            [RI_A; 2],
+            vec![replace(&value("X-A")); MAX_OPERATIONS + 1],
+        );
+        assert_eq!(unprotect_message(&b, &msg).unwrap_err().error_type, Bad);
+        for (method, url) in [
+            ("PUT", REGISTRATIONS.to_string()),
+            ("POST", format!("{REGISTRATIONS}/more")),
+        ] {
+            let headers = [("X-A".to_string(), "1".to_string())];
+            let mut msg = protect_message(&a, method, &url, &headers, None).unwrap();
+            modify(
+                &mut msg,
+                &key_a,
+                [RI_A; 2],
+                vec![replace("/headers/0/value")],
+            );
+            assert_eq!(unprotect_message(&b, &msg).unwrap_err().error_type, Policy);
+        }
+
+        // Nobody is authorized: an entry without a change is still only a signature.
+        let changed = vec![replace(&value("X-A"))];
+        a.own_side = None;
+        for (node, key) in [(RI_A, &key_a), (RI_B, &key_b)] {
+            let mut msg = request_with_headers(&a);
+            modify(&mut msg, key, [node; 2], changed.clone());
+            assert_eq!(unprotect_message(&b, &msg).unwrap_err().error_type, Signer);
+            let mut msg = request_with_headers(&a);
+            modify(&mut msg, key, [node; 2], vec![]);
+            unprotect_message(&b, &msg).unwrap();
+        }
+        let unchanged = serde_json::json!({ "identity": RI_A, "operations": null, "tag": "t" });
+        let read: ModificationsBlockPayload = serde_json::from_value(unchanged).unwrap();
+        assert!(read.operations.is_empty());
     }
 
     #[test]
@@ -2851,9 +3162,6 @@ mod tests {
         )
         .unwrap();
         let err = unprotect_message(&receiver, &msg).unwrap_err();
-        // The modificationsBlock JWS now uses the *asymmetric* key, so the
-        // chain check passes; the wrong symmetric session key is caught at
-        // the JWE AEAD step instead.
         assert_eq!(err.error_type, N32fErrorType::IntegrityCheckFailed);
     }
 
@@ -2871,7 +3179,7 @@ mod tests {
         )
         .unwrap();
         let err = unprotect_message(&receiver, &msg).unwrap_err();
-        assert_eq!(err.error_type, N32fErrorType::UnavailablePrinsContext);
+        assert_eq!(err.error_type, N32fErrorType::ContextNotFound);
     }
 
     /// An ID and a method of the peer are logged only in the form they must have.
@@ -2976,21 +3284,19 @@ mod tests {
         let nas = serde_json::json!("application/vnd.3gpp.5gnas");
         let ngap = serde_json::json!("application/vnd.3gpp.ngap");
         let index = |i: usize| serde_json::json!({ "encBlockIndex": i });
-        let other = serde_json::json!([{ "n2": { "contentId": "two" } }]);
-        let (one, a) = (serde_json::json!("one"), serde_json::json!(1));
         assert_eq!(
             got,
             [
-                ("/a", "BODY", &a),
-                ("/n1/contentId", "BODY", &one),
+                ("/a", "BODY", &index(0)),
+                ("/n1/contentId", "BODY", &index(1)),
                 ("/n1/contenttype", "MULTIPART_BINARY", &nas),
-                ("/n1/data", "MULTIPART_BINARY", &index(0)),
-                ("/other", "BODY", &other),
+                ("/n1/data", "MULTIPART_BINARY", &index(4)),
+                ("/other", "BODY", &index(2)),
                 ("/other/0/n2/contenttype", "MULTIPART_BINARY", &ngap),
-                ("/other/0/n2/data", "MULTIPART_BINARY", &index(1)),
-                ("/z/contentId", "BODY", &one),
+                ("/other/0/n2/data", "MULTIPART_BINARY", &index(5)),
+                ("/z/contentId", "BODY", &index(3)),
                 ("/z/contenttype", "MULTIPART_BINARY", &nas),
-                ("/z/data", "MULTIPART_BINARY", &index(2)),
+                ("/z/data", "MULTIPART_BINARY", &index(6)),
             ]
         );
 
@@ -3339,71 +3645,141 @@ mod tests {
         assert_eq!(rec.body.unwrap(), raw);
     }
 
-    /// **Issue #99, criterion 4.** `N32fErrorInfo` must match TS 29.573 §6.1.5.4:
-    /// `failedModificationList` is an array of `FailedModificationInfo` OBJECTS,
-    /// `errorDetailsList` an array of `N32fErrorDetail` objects, and
-    /// `n32fContextId` is carried.
-    ///
-    /// Both lists were `Vec<String>` before, so a conformant peer SEPP could not
-    /// deserialise the report at all -- and this is emitted precisely when the N32
-    /// link is already failing, so the malformed shape destroyed diagnosability at
-    /// the worst possible moment.
+    /// #2948: every value of Table 6.1.5.3.7-1 is read and written as it is there, and
+    /// one that the table does not have is kept.
     #[test]
-    fn n32f_error_info_round_trips_the_spec_shape() {
-        let err = N32fUnprotectError {
-            error_type: N32fErrorType::IntegrityCheckFailed,
-            message_id: Some("msg-7".into()),
-            detail: "aad mismatch".into(),
-            failed_modifications: vec!["ipx-a.example.com".into(), "ipx-b.example.com".into()],
-        };
-        let info = err.to_error_info(Some("ctx-42"));
-        let json = serde_json::to_value(&info).expect("serialise");
-
-        // camelCase members, per the yaml.
-        assert_eq!(json["n32fMessageId"], "msg-7");
-        assert_eq!(json["n32fContextId"], "ctx-42");
-
-        // failedModificationList: OBJECTS, not strings.
-        let mods = json["failedModificationList"].as_array().expect("array");
-        assert_eq!(mods.len(), 2);
-        assert!(
-            mods[0].is_object(),
-            "FailedModificationInfo must be an object, got {}",
-            mods[0]
-        );
-        assert_eq!(mods[0]["ipxId"], "ipx-a.example.com");
-        assert!(
-            mods[0].get("n32fErrorType").is_some(),
-            "each entry carries its own n32fErrorType"
-        );
-
-        // errorDetailsList: objects with msgReconstructFailReason.
-        let details = json["errorDetailsList"].as_array().expect("array");
-        assert_eq!(details.len(), 1);
-        assert!(details[0].is_object(), "N32fErrorDetail must be an object");
-        assert_eq!(details[0]["msgReconstructFailReason"], "aad mismatch");
-        assert!(
-            details[0].get("attribute").is_none(),
-            "attribute is omitted, not fabricated, when the failing attribute is unknown"
-        );
-
-        // Round trip: a peer's deserialise of our bytes yields the same value.
-        let back: N32fErrorInfo = serde_json::from_value(json).expect("deserialise");
-        assert_eq!(back, info);
+    fn every_error_type_round_trips() {
+        for (text, known) in [
+            ("INTEGRITY_CHECK_FAILED", true),
+            ("INTEGRITY_CHECK_ON_MODIFICATIONS_FAILED", true),
+            ("MODIFICATIONS_INSTRUCTIONS_FAILED", true),
+            ("DECIPHERING_FAILED", true),
+            ("MESSAGE_RECONSTRUCTION_FAILED", true),
+            ("CONTEXT_NOT_FOUND", true),
+            ("INTEGRITY_KEY_EXPIRED", true),
+            ("ENCRYPTION_KEY_EXPIRED", true),
+            ("POLICY_MISMATCH", true),
+            ("NETWORK_MAINTENANCE", true),
+            ("INSUFFICIENT_RESOURCES", true),
+            ("NO_CONNECTION_DUE_TO_CONTRACT", true),
+            ("IDLE_N32F_CONNECTION", true),
+            ("SWITCHING_TO_ANOTHER_RI", true),
+            ("NO_CONNECTION_DUE_TO_CONNECTIVITY", true),
+            ("OF_A_LATER_RELEASE", false),
+            ("imsi-001010000000001", false),
+        ] {
+            let read: N32fErrorType = serde_json::from_value(text.into()).unwrap();
+            assert_eq!(!matches!(read, N32fErrorType::Other(_)), known, "{text}");
+            assert_eq!(serde_json::to_value(&read).unwrap(), text);
+            let logged = logged_value(&read);
+            assert_eq!(logged == text, !text.contains('-'), "{logged}");
+        }
+        for text in [
+            "INVALID_JSON_POINTER",
+            "INVALID_INDEX_TO_ENCRYPTED_BLOCK",
+            "INVALID_HTTP_HEADER",
+        ] {
+            let read: FailureReason = serde_json::from_value(text.into()).unwrap();
+            assert!(!matches!(read, FailureReason::Other(_)), "{text}");
+            assert_eq!(serde_json::to_value(&read).unwrap(), text);
+        }
     }
 
+    /// #2948: `errorDetailsList` is in the report of a failed reconstruction only, with
+    /// the attribute and the reason, both mandatory (TS 29.573 Table 6.1.5.2.13-1).
     #[test]
-    fn error_info_serialization_is_spec_shaped() {
-        let err = N32fUnprotectError {
-            error_type: N32fErrorType::DecipheringFailed,
-            message_id: Some("abc123".to_string()),
-            detail: "tag mismatch".to_string(),
-            failed_modifications: vec![],
+    fn the_report_of_a_failed_reconstruction_names_the_attribute() {
+        let (sender, receiver) = ctx_pair();
+        let element = |path: &str, location: &str, value| serde_json::json!([{ "iePath": path, "ieValueLocation": location, "value": value }]);
+        let index = |i| serde_json::json!({ "encBlockIndex": i });
+        let header = |name: &str, i| HttpHeader {
+            header: name.to_string(),
+            value: EncodedHttpHeaderValue::Encrypted { enc_block_index: i },
         };
-        let info = err.to_error_info(Some("ctx-under-test"));
-        let json = serde_json::to_value(&info).unwrap();
-        assert_eq!(json["n32fMessageId"], "abc123");
-        assert_eq!(json["n32fErrorType"], "DECIPHERING_FAILED");
+        let none = || serde_json::json!([]);
+        for (payload, headers, wanted) in [
+            (
+                element("a", "BODY", index(0)),
+                vec![],
+                ("a", "INVALID_JSON_POINTER"),
+            ),
+            (
+                element("/a/b", "MULTIPART_BINARY", index(0)),
+                vec![],
+                ("/a/b", "INVALID_JSON_POINTER"),
+            ),
+            (
+                element("/a/b", "BODY", index(9)),
+                vec![],
+                ("/a/b", "INVALID_INDEX_TO_ENCRYPTED_BLOCK"),
+            ),
+            (
+                none(),
+                vec![header("X-A", 9)],
+                ("X-A", "INVALID_INDEX_TO_ENCRYPTED_BLOCK"),
+            ),
+            (
+                none(),
+                vec![header("X A", 0)],
+                ("X A", "INVALID_HTTP_HEADER"),
+            ),
+            (
+                none(),
+                vec![header(":path", 0)],
+                (":path", "INVALID_HTTP_HEADER"),
+            ),
+        ] {
+            let encrypted = vec![serde_json::json!("v")];
+            let msg = with_encrypted(&sender, "application/json", payload, headers, encrypted);
+            let error = unprotect_message(&receiver, &msg).unwrap_err();
+            assert!(
+                !error.detail.contains(wanted.0) || wanted.0 == "a",
+                "{error}"
+            );
+            let report =
+                serde_json::to_value(error.to_error_info(Some("00ab00ab00ab00ab"))).unwrap();
+            let mut report = report.as_object().unwrap().clone();
+            assert!(report.remove("n32fMessageId").unwrap().is_string());
+            let expected = serde_json::json!({
+                "n32fErrorType": "MESSAGE_RECONSTRUCTION_FAILED",
+                "n32fContextId": "00ab00ab00ab00ab",
+                "errorDetailsList": [{ "attribute": wanted.0, "msgReconstructFailReason": wanted.1 }],
+            });
+            assert_eq!(serde_json::Value::from(report), expected);
+        }
+    }
+
+    /// The report of another failure has no `errorDetailsList`, and each entry of
+    /// `failedModificationList` has one of the two types of Table 6.1.5.2.12-1.
+    #[test]
+    fn the_report_of_a_refused_modification_names_the_intermediary() {
+        for (error_type, wanted) in [
+            (
+                N32fErrorType::IntegrityCheckOnModificationsFailed,
+                "INTEGRITY_CHECK_ON_MODIFICATIONS_FAILED",
+            ),
+            (
+                N32fErrorType::PolicyMismatch,
+                "MODIFICATIONS_INSTRUCTIONS_FAILED",
+            ),
+        ] {
+            let mut err = N32fUnprotectError::new(error_type, Some("7".into()), "a text");
+            err.failed_modifications = vec!["ri-a.example.com".into()];
+            let info = err.to_error_info(None);
+            let json = serde_json::to_value(&info).unwrap();
+            let list =
+                serde_json::json!([{ "ipxId": "ri-a.example.com", "n32fErrorType": wanted }]);
+            assert_eq!(json["failedModificationList"], list);
+            assert!(json.get("errorDetailsList").is_none(), "{json}");
+            assert_eq!(serde_json::from_value::<N32fErrorInfo>(json).unwrap(), info);
+        }
+        // An older peer SEPP leaves `attribute` out.
+        let old = serde_json::json!({
+            "n32fMessageId": "7",
+            "n32fErrorType": "UNAVAILABLE_PRINS_CONTEXT",
+            "errorDetailsList": [{ "msgReconstructFailReason": "a text" }],
+        });
+        assert!(serde_json::from_value::<N32fErrorInfo>(old).is_ok());
     }
 
     /// Cross-stack: two SEPP contexts with MIRRORED roles (initiator/parallel
@@ -3473,7 +3849,10 @@ mod tests {
         assert!(aad_str.contains("\"authority\""));
         assert!(aad_str.contains("\"path\":\"/nnrf-disc/v1/nf-instances\""));
         assert!(aad_str.contains("\"protocolVersion\":\"2\""));
-        assert!(aad_str.contains("\"queryFragment\":\"target-nf-type=AMF&limit=10\""));
+        let query = r#"target-nf-type={"encBlockIndex":0}&limit={"encBlockIndex":1}"#;
+        let line = clear_part(&msg).request_line.unwrap();
+        assert_eq!(line.query_fragment.as_deref(), Some(query));
+        assert!(aad_str.contains("\"pathQueryProtectInd\":[\"URI_PARAM\"]"));
         assert!(!aad_str.contains("\"url\""));
         assert!(!aad_str.contains("HTTP/2"));
 
@@ -3500,21 +3879,11 @@ mod tests {
     // sepp-04: HttpPayload RFC 6901 leaf pointers + IeLocation enum
     // ------------------------------------------------------------------
 
-    /// A nested body protects to leaf pointers `/a/supi` (encrypted ref) and
-    /// `/x` (cleartext), and unprotects byte-identically.
+    /// A nested body protects to the leaf pointers `/a/supi` and `/x`, and
+    /// unprotects byte-identically.
     #[test]
     fn nested_body_flattens_to_leaf_pointers_and_roundtrips() {
-        let (mut sender, receiver) = ctx_pair();
-        // Designate the nested `/a/supi` IE for encryption on this service.
-        sender.profiles = vec![DataTypeProfile {
-            id: "myapi-profile".to_string(),
-            service_name: "myapi".to_string(),
-            encrypt_ies: vec![IeDescriptor {
-                location: "BODY".to_string(),
-                path: "/a/supi".to_string(),
-            }],
-        }];
-
+        let (sender, receiver) = ctx_pair();
         let body = serde_json::json!({ "a": { "supi": "imsi-1" }, "x": 1 });
         let body_bytes = serde_json::to_vec(&body).unwrap();
         let msg = protect_message(&sender, "POST", "/myapi/v1/r", &[], Some(&body_bytes)).unwrap();
@@ -3535,7 +3904,7 @@ mod tests {
             .iter()
             .find(|e| e.ie_path == "/x")
             .expect("/x leaf present");
-        assert_eq!(clear.value, serde_json::json!(1));
+        assert!(clear.value.get("encBlockIndex").is_some());
         let aad_str = String::from_utf8(aad).unwrap();
         assert!(!aad_str.contains("imsi-1"), "SUPI must not be in cleartext");
 
@@ -3582,18 +3951,9 @@ mod tests {
             Some(&sender.kid),
         )
         .unwrap();
-        let signing_key = sender.local_signing_key.clone().unwrap();
-        let mods_payload = ModificationsBlockPayload {
-            identity: sender.local_fqdn.clone(),
-            operations: vec![],
-            tag: jwe.tag.clone(),
-        };
-        let mods_bytes = serde_json::to_vec(&mods_payload).unwrap();
-        let jws =
-            jose::jws_sign_es256(&signing_key, &mods_bytes, Some(&sender.local_fqdn)).unwrap();
         let msg = N32fReformattedMessage {
             reformatted_data: jwe,
-            modifications_block: vec![jws],
+            modifications_block: Vec::new(),
         };
 
         let err = unprotect_message(&receiver, &msg).unwrap_err();
@@ -3619,16 +3979,6 @@ mod tests {
 
         let mut bad = serde_json::Value::Null;
         assert!(set_at_json_pointer(&mut bad, "no-slash", serde_json::json!(1)).is_err());
-    }
-
-    #[test]
-    fn test_extract_service_name() {
-        assert_eq!(extract_service_name("/nudm-sdm/v1/supi"), "nudm-sdm");
-        assert_eq!(
-            extract_service_name("/nausf-auth/v1/ue-authentications"),
-            "nausf-auth"
-        );
-        assert_eq!(extract_service_name(""), "");
     }
 
     // ------------------------------------------------------------------
@@ -3761,21 +4111,9 @@ mod tests {
             Some(&sender.kid),
         )
         .unwrap();
-        let signing_key = sender.local_signing_key.clone().unwrap();
-        let mods_payload = ModificationsBlockPayload {
-            identity: sender.local_fqdn.clone(),
-            operations: vec![],
-            tag: jwe.tag.clone(),
-        };
-        let jws = jose::jws_sign_es256(
-            &signing_key,
-            &serde_json::to_vec(&mods_payload).unwrap(),
-            Some(&sender.local_fqdn),
-        )
-        .unwrap();
         let msg = N32fReformattedMessage {
             reformatted_data: jwe,
-            modifications_block: vec![jws],
+            modifications_block: Vec::new(),
         };
         let rec = unprotect_message(&receiver, &msg).unwrap();
         assert_eq!(
@@ -3815,7 +4153,6 @@ mod tests {
     #[test]
     fn modifications_entries_bind_to_jwe_tag_not_chain() {
         let (sender, mut receiver) = ctx_pair();
-        receiver.modification_policy.allowed_paths = vec!["/nssai/sst".to_string()];
         let (ipx_sk, ipx_vk) = es256_keypair();
         let ipx_id = "ipx-bind.example.com";
         receiver.register_verifying_key(ipx_id, ipx_vk);
@@ -3831,15 +4168,13 @@ mod tests {
         .unwrap();
         let patch = ModificationsBlockPayload {
             identity: ipx_id.to_string(),
-            operations: vec![serde_json::json!({"op":"replace","path":"/nssai/sst","value":5})],
+            operations: vec![],
             tag: msg.reformatted_data.tag.clone(),
         };
         let jws = jose::jws_sign_es256(&ipx_sk, &serde_json::to_vec(&patch).unwrap(), Some(ipx_id))
             .unwrap();
         msg.modifications_block.push(jws);
-        let rec = unprotect_message(&receiver, &msg).unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&rec.body.unwrap()).unwrap();
-        assert_eq!(body["nssai"]["sst"], 5);
+        unprotect_message(&receiver, &msg).unwrap();
 
         // An entry carrying a WRONG tag is rejected.
         let mut msg2 = protect_message(

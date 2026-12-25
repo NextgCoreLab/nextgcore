@@ -22,6 +22,7 @@ NextGCore ships a Docker-based observability stack (Prometheus, Grafana, Jaeger)
 | `nextgcore-udmd` | the shared SBI, NRF-client and process families, and the UDM families (below) | 9090, or `UDM_METRICS_PORT` |
 | `nextgcore-udrd` | the shared SBI, NRF-client and process families, and the UDR families (below) | 9090, or `UDR_METRICS_PORT` |
 | `nextgcore-bsfd` | the shared SBI, NRF-client and process families, and the BSF families (below) | 9090, or `BSF_METRICS_PORT` |
+| `nextgcore-seppd` | the shared SBI and process families (it is no NRF client), and `sepp_n32_peer_established` for each peer SEPP | 9090, or `SEPP_METRICS_PORT` |
 | `nextgcore-nssfd` | the shared SBI, NRF-client and process families, and the NSSF families (below) | 9090, or `NSSF_METRICS_PORT` |
 | `nextgcore-udmd` (NES) | NES energy gauges, only with `--features nes`: served on the UDM endpoint above, and on their own listener only when NES `metrics_port` differs from `UDM_METRICS_PORT` | NES `metrics_port` (default 9090) |
 | `nextgcore-nsacfd` | slice-SLA observe gauges, only with `--features sla-observe` | its `metrics_port` when > 0 |
@@ -52,7 +53,6 @@ The other NF daemons serve **no** Prometheus metrics over HTTP:
 | `nextgcore-pcrfd` | none | Same. |
 | `nextgcore-pind` | none | Same. |
 | `nextgcore-scpd` | none | Same. |
-| `nextgcore-seppd` | none | Same. |
 | `nextgcore-sgwcd` | none | Same. |
 | `nextgcore-easdfd`, `nextgcore-nefd`, `nextgcore-tsctsf`, `nextgcore-ucmfd` | none | Same. |
 
