@@ -776,6 +776,13 @@ pub enum PositioningDlKind {
         slpp_pdu: Vec<u8>,
         lcs_correlation_id: Option<String>,
     },
+    /// Location services message → UE (N1, DL NAS Transport with payload container type
+    /// "Location services message container"), with the LCS correlation id of the LMF as
+    /// the routing information (TS 24.501 §5.4.5.3.2 case k, #3328).
+    LcsToUe {
+        message: Vec<u8>,
+        lcs_correlation_id: String,
+    },
     /// UPDP message (e.g. MANAGE UE POLICY COMMAND, TS 24.501 Annex D) → UE
     /// (N1, DL NAS Transport with payload container type "UE policy
     /// container" 0x05, TS 24.501 §9.11.3.40). Wave-6 E5: the PCF pushes it
