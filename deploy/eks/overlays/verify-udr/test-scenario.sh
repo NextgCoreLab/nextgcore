@@ -52,6 +52,32 @@ case "$*" in
   "${curl} -o /dev/null ${policy}") ;;
   "${curl} -o /dev/null -w %{http_code} -X PUT -H content-type: application/json -d "*" ${policy}")
     fault refused && printf 403 || { while [[ "$1" != -d ]]; do shift; done; echo "$2" >"${STUB}/policy"; printf 201; } ;;
+  "${curl} -o /dev/null -w %{http_code} -X PATCH -H content-type: application/json-patch+json -d "*" ${policy}")
+    while [[ "$1" != -d ]]; do shift; done
+    python3 - "${STUB}/policy" "$2" "${FAULT}" <<'PY'
+import copy, fcntl, json, sys
+path, items, fault = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3].split()
+with open(path, 'r+') as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    old = json.load(f)
+    doc, status = copy.deepcopy(old), 204
+    for item in items:
+        keys = item['path'][1:].split('/')
+        at = doc
+        for k in keys[:-1]:
+            at = at[k]
+        if len(keys) > 1 and 'top-level' in fault:
+            status = 400
+        elif item['op'] == 'remove' and keys[-1] not in at:
+            status = 204 if 'silent' in fault else 400
+        elif not (keys[-1] == 'm7' and 'loses' in fault):
+            at[keys[-1]] = item['value']
+    f.seek(0)
+    f.truncate()
+    json.dump(doc if status == 204 or 'in-part' in fault else old, f)
+print(status, end='')
+PY
+    ;;
   "get deployment udr -o json")
     [[ "${VOLUME}" == claim ]] && cat "${UDR_JSON}" \
       || sed 's/"persistentVolumeClaim": {[^}]*}/"emptyDir": {}/' "${UDR_JSON}" ;;
@@ -83,9 +109,10 @@ fails() { # FAULT CASES TEXT: with FAULT, on a claim, CASES fail and no other; T
   if [[ "$(sed -nE 's/^FAIL ([a-z]+): .*/\1/p' "${T}/fault-$1/log" | xargs)" == "$2" ]] \
     && grep -qF -- "$3" "${T}/fault-$1/log"; then ok "$1: fails${2:+ $2}"; else nok "$1"; cat "${T}/fault-$1/log"; fi
 }
-passes claim all claim '2 case(s), 0 skipped'
+passes claim all claim '3 case(s), 0 skipped'
 sed 's/^/# /' "${T}/claim/log"
-passes emptydir all emptyDir '1 case(s), 1 skipped'
+passes emptydir all emptyDir '2 case(s), 1 skipped'
+passes patch-alone patch claim '1 case(s), 0 skipped'
 passes container-alone container claim '1 case(s), 0 skipped'
 passes pod-alone pod claim '1 case(s), 0 skipped'
 run memory-emptydir all emptyDir memory && nok "an emptyDir that keeps nothing" || ok "an emptyDir that keeps nothing fails"
@@ -93,6 +120,10 @@ while IFS='|' read -r f c text; do fails "${f}" "${c}" "${text}"; done <<'FAULTS
 memory|container pod|registration=lost policy=lost
 memory registers-again|container pod|registration=amf-2 policy=lost
 pod-only|pod|registration=lost policy=lost
+loses|patch|nested=204 refused=400 lost=7 m1=100 m2=2
+top-level|patch|nested=400 refused=400 lost=none m1=1 m2=2
+silent|patch|refused=204 lost=none m1=100 m2=200
+in-part|patch|refused=400 lost=none m1=100 m2=200
 still-runs|container|restarts=0->0
 same-pod|pod|replaced=no
 refused||the policy data was not stored: 403
