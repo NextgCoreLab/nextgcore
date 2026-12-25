@@ -95,3 +95,9 @@ am-policy before gone=204 told=nothing
 am-policy now create=201 rfsp=2 pras=none triggers=none
 am-policy now gold=204 rfsp=7 pras=11 triggers=PRA_CH
 am-policy now gone=204 rfsp=2 pras=null triggers=null
+policy-array before both=400 updates=0+0
+policy-array before deleted=400 updates=0+0
+policy-array before earlier=204 updates=0+0
+policy-array now both=204 updates=1+1
+policy-array now deleted=204 updates=2+1
+policy-array now earlier=204 updates=2+2
