@@ -67,6 +67,7 @@ pub mod transport_delay;
 pub mod tsn_bridge;
 mod unapplied_ie;
 pub mod upf_sm;
+pub mod workers;
 
 #[cfg(test)]
 mod property_tests;

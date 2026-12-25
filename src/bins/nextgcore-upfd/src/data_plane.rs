@@ -15,8 +15,6 @@ use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use tokio::io::unix::AsyncFd;
-use tokio::io::Interest;
 use tokio::net::UdpSocket as TokioUdpSocket;
 use tokio::sync::mpsc;
 
@@ -3959,11 +3957,9 @@ impl DataPlaneSession {
     /// the QFIs)`. A packet is marked with the first QER's QFI, so the others are
     /// not applied: a CP-function misconfiguration worth a WARN.
     pub fn pdrs_with_several_qfis(&self) -> Vec<(u16, Vec<u8>)> {
+        let pdrs = self.pdrs.read().unwrap();
         let qers = self.qers.read().unwrap();
-        self.pdrs
-            .read()
-            .unwrap()
-            .iter()
+        pdrs.iter()
             .filter_map(|p| {
                 let mut qfis: Vec<u8> = p
                     .qer_ids
@@ -4242,6 +4238,12 @@ pub struct DataPlane {
     pub default_dscp: u8,
     /// The downlink packets waiting under BUFF FARs.
     pub dl_buffers: DlBuffers,
+    /// `--workers`: how many tasks forward packets (#2766).
+    pub workers: usize,
+    /// How long a PFCP message waits for the packets the workers have.
+    pub(crate) settle_limit: std::time::Duration,
+    /// The running workers. For the lock order see [`crate::workers`].
+    pub(crate) running: RwLock<Vec<crate::workers::Worker>>,
 }
 
 /// Data plane statistics
@@ -4326,11 +4328,13 @@ pub enum DropReason {
     BufferLimit,
     /// A DL packet buffered for longer than `--dl-buffer-max-age-secs` (#2751).
     BufferExpired,
+    /// The queue of the packet's forwarding worker is full (#2766).
+    QueueFull,
 }
 
 impl DropReason {
     /// Number of reasons (the length of [`DropReason::ALL`]).
-    pub const COUNT: usize = 20;
+    pub const COUNT: usize = 21;
 
     /// Every reason, in `as usize` order.
     pub const ALL: [DropReason; DropReason::COUNT] = [
@@ -4354,6 +4358,7 @@ impl DropReason {
         DropReason::UnmatchedErrorIndication,
         DropReason::BufferLimit,
         DropReason::BufferExpired,
+        DropReason::QueueFull,
     ];
 
     /// The `reason` label in the stats line and on `/metrics`.
@@ -4379,6 +4384,7 @@ impl DropReason {
             DropReason::UnmatchedErrorIndication => "unmatched_error_indication",
             DropReason::BufferLimit => "buffer_limit",
             DropReason::BufferExpired => "buffer_expired",
+            DropReason::QueueFull => "queue_full",
         }
     }
 }
@@ -4692,6 +4698,9 @@ impl DataPlane {
             error_indication_holdoff: std::time::Duration::ZERO,
             default_dscp: 0,
             dl_buffers: DlBuffers::default(),
+            workers: 1,
+            settle_limit: crate::workers::SETTLE_LIMIT,
+            running: RwLock::default(),
         }
     }
 
@@ -4967,8 +4976,8 @@ impl DataPlane {
         Ok(())
     }
 
-    /// Run the data plane forwarding loops
-    pub async fn run(&self) -> io::Result<()> {
+    /// Forward between N3 and the TUN device until the shutdown is requested.
+    pub async fn run(self: &Arc<Self>) -> io::Result<()> {
         let tun = self.tun.as_ref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "TUN device not initialized")
         })?;
@@ -4978,174 +4987,8 @@ impl DataPlane {
     /// [`Self::run`] with N6 on `tun_fd` (#2208): the TUN device's in the binary; a
     /// non-blocking datagram socket's in an in-process test, which then reads the
     /// uplink IP packets and writes the downlink ones.
-    pub async fn run_on(&self, tun_fd: RawFd) -> io::Result<()> {
-        let gtpu = self.gtpu_socket.as_ref().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotConnected, "GTP-U socket not initialized")
-        })?;
-
-        // Clone for the tasks
-        let gtpu_clone = gtpu.clone();
-        let shutdown = self.shutdown.clone();
-        let stats = &self.stats;
-
-        // Create channels for packet forwarding
-        let (ul_tx, mut ul_rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>(1000);
-        let (dl_tx, mut dl_rx) = mpsc::channel::<Vec<u8>>(1000);
-
-        // Spawn GTP-U receive task (uplink: gNB -> UPF -> TUN)
-        let gtpu_recv = gtpu_clone.clone();
-        let ul_tx_clone = ul_tx.clone();
-        let shutdown_ul = shutdown.clone();
-
-        let mut gtpu_recv_task = tokio::spawn(async move {
-            let mut buf = vec![0u8; MAX_PACKET_SIZE];
-            log::info!("GTP-U receive task started");
-            loop {
-                if shutdown_ul.load(Ordering::Relaxed) {
-                    break;
-                }
-
-                match gtpu_recv.recv_from(&mut buf).await {
-                    Ok((len, from)) => {
-                        if len > 0 {
-                            log::trace!("GTP-U received {len} bytes from {from}");
-                            let _ = ul_tx_clone.send((buf[..len].to_vec(), from)).await;
-                        }
-                    }
-                    Err(e) => {
-                        if e.kind() != io::ErrorKind::WouldBlock {
-                            log::error!("GTP-U recv error: {e}");
-                        }
-                    }
-                }
-            }
-        });
-
-        // #918: the IPv6 GTP-U socket feeds the same uplink queue.
-        let mut gtpu6_recv_task = self.gtpu_socket6.clone().map(|sock6| {
-            let ul_tx6 = ul_tx.clone();
-            let shutdown6 = shutdown.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; MAX_PACKET_SIZE];
-                log::info!("IPv6 GTP-U receive task started");
-                while !shutdown6.load(Ordering::Relaxed) {
-                    match sock6.recv_from(&mut buf).await {
-                        Ok((len, from)) if len > 0 => {
-                            let _ = ul_tx6.send((buf[..len].to_vec(), from)).await;
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            if e.kind() != io::ErrorKind::WouldBlock {
-                                log::error!("IPv6 GTP-U recv error: {e}");
-                            }
-                        }
-                    }
-                }
-            })
-        });
-
-        // Spawn TUN read task (downlink: TUN -> UPF -> gNB). It waits until the TUN has
-        // a packet (#2766): the sleep between two polls added about 1 ms to a downlink
-        // packet and woke an idle UPF all the time.
-        let shutdown_dl = shutdown.clone();
-        let dl_tx_clone = dl_tx.clone();
-        let tun = AsyncFd::with_interest(tun_fd, Interest::READABLE)?;
-
-        let mut tun_read_task = tokio::spawn(async move {
-            let mut buf = vec![0u8; MAX_PACKET_SIZE];
-            while !shutdown_dl.load(Ordering::Relaxed) {
-                let mut ready = match tun.readable().await {
-                    Ok(ready) => ready,
-                    // The runtime is shutting down.
-                    Err(e) => {
-                        log::error!("TUN wait error: {e}");
-                        break;
-                    }
-                };
-                let read = ready.try_io(|tun| {
-                    // SAFETY: `buf` is writable for the length given.
-                    let n =
-                        unsafe { libc::read(*tun.get_ref(), buf.as_mut_ptr().cast(), buf.len()) };
-                    usize::try_from(n).map_err(|_| io::Error::last_os_error())
-                });
-                match read {
-                    // Read empty: wait for the next packet.
-                    Err(_) => {}
-                    Ok(Ok(0)) => ready.clear_ready(),
-                    Ok(Ok(n)) => {
-                        let _ = dl_tx_clone.send(buf[..n].to_vec()).await;
-                    }
-                    Ok(Err(e)) => {
-                        log::error!("TUN read error: {e}");
-                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                    }
-                }
-            }
-        });
-
-        // Process uplink packets (GTP-U -> TUN)
-        let gtpu_send = gtpu_clone.clone();
-        let shutdown_proc_ul = shutdown.clone();
-
-        // #581: ONE interval, created outside the loop. The loop used to arm a fresh
-        // `sleep(30 s)` on every iteration, so any packet inside 30 s restarted it: the
-        // stats line was printed only after 30 s of silence, and a UPF carrying traffic
-        // never logged its counters (the last line seen was the idle `UL=0, DL=0`).
-        let mut stats_tick = tokio::time::interval_at(
-            tokio::time::Instant::now() + STATS_LOG_INTERVAL,
-            STATS_LOG_INTERVAL,
-        );
-        stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-        // An idle UPF receives nothing that would show it a requested shutdown.
-        let mut shutdown_check = tokio::time::interval(tokio::time::Duration::from_secs(1));
-
-        // #3142: a receive task that ends while the UPF runs ends the forwarding in its
-        // direction, so it ends this function with an error.
-        let ended = loop {
-            if shutdown_proc_ul.load(Ordering::Relaxed) {
-                break None;
-            }
-
-            tokio::select! {
-                r = &mut gtpu_recv_task => break Some(("GTP-U receive", r)),
-                r = async { gtpu6_recv_task.as_mut().expect("the branch's condition").await },
-                    if gtpu6_recv_task.is_some() => break Some(("IPv6 GTP-U receive", r)),
-                r = &mut tun_read_task => break Some(("TUN read", r)),
-
-                // Handle uplink packets from GTP-U
-                Some((pkt, from)) = ul_rx.recv() => {
-                    self.handle_uplink_packet(&pkt, from, tun_fd).await;
-                }
-
-                // Handle downlink packets from TUN
-                Some(pkt) = dl_rx.recv() => {
-                    self.handle_downlink_packet(&pkt, &gtpu_send).await;
-                }
-
-                _ = shutdown_check.tick() => {}
-
-                // Periodic stats logging
-                _ = stats_tick.tick() => {
-                    log::info!("Data plane stats: {}", stats.summary());
-                }
-            }
-        };
-
-        // Cleanup
-        gtpu_recv_task.abort();
-        if let Some(t) = gtpu6_recv_task {
-            t.abort();
-        }
-        tun_read_task.abort();
-
-        match ended {
-            Some((task, result)) if !shutdown_proc_ul.load(Ordering::Relaxed) => {
-                let why = result.map_or_else(|e| e.to_string(), |()| "it returned".into());
-                Err(io::Error::other(format!("the {task} task ended: {why}")))
-            }
-            _ => Ok(()),
-        }
+    pub async fn run_on(self: &Arc<Self>, tun_fd: RawFd) -> io::Result<()> {
+        self.forward(tun_fd).await
     }
 
     /// #2744: a peer has no context for a TEID this UPF sends to (TS 29.281 §7.3.1).
@@ -13567,29 +13410,6 @@ mod tests {
         assert_eq!(rig.dp.flush_buffered_dl(RIG_SEID).await, 1);
         assert!(rig.gnb_received(2000).await);
         assert_eq!(rig.dp.stats.dropped_packets.load(Ordering::Relaxed), 0);
-    }
-
-    /// **#2766**. A downlink packet that arrives at an idle data plane is forwarded, so
-    /// is one after it, and a requested shutdown ends the task though nothing arrives.
-    #[tokio::test]
-    async fn the_tun_is_read_when_it_has_a_packet_2766() {
-        let rig = drop_rig().await;
-        let (n6_r, mut n6_w) = n6_pipe();
-        let run = rig.dp.run_on(n6_r.as_raw_fd());
-        let test = async {
-            for _ in 0..2 {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                std::io::Write::write_all(&mut n6_w, &rig.dl_to(rig.ue_ip)).unwrap();
-                assert!(rig.gnb_received(2000).await);
-            }
-            rig.dp.shutdown.store(true, Ordering::SeqCst);
-        };
-        let both = async { tokio::join!(run, test).0 };
-        tokio::time::timeout(std::time::Duration::from_secs(10), both)
-            .await
-            .expect("ends after the shutdown")
-            .unwrap();
-        assert_eq!(rig.dp.stats.dl_packets.load(Ordering::Relaxed), 2);
     }
 
     /// **#2766**. What a full receive buffer makes the kernel drop is counted.

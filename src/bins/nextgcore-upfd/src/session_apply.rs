@@ -610,6 +610,20 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
 
             let gnb_socket = gnb_addr.map(|addr| SocketAddr::new(IpAddr::V4(addr), GTPU_PORT));
 
+            // Whether it changes where packets go or what counts them.
+            let moves_packets = dl_teid.is_some()
+                || gnb_addr.is_some()
+                || !(removed_pdr_ids.is_empty()
+                    && created_pdrs.is_empty()
+                    && updated_pdrs.is_empty()
+                    && refiltered_pdrs.is_empty()
+                    && removed_far_ids.is_empty()
+                    && created_fars.is_empty()
+                    && updated_fars.is_empty()
+                    && removed_urr_ids.is_empty()
+                    && created_urrs.is_empty()
+                    && updated_urrs.is_empty());
+
             // SNDEM (#2761): the tunnel each such FAR sends to now and its marking, read
             // before anything below moves it.
             let end_marker_fars: Vec<(u32, (u32, SocketAddr), Option<u8>)> = data_plane
@@ -1023,6 +1037,12 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 }
             }
 
+            // No packet goes by the old tunnel, or is counted by the old URRs, after this
+            // (#2766).
+            if moves_packets {
+                data_plane.settled().await;
+            }
+
             if let Some(session) = data_plane.sessions.find_by_seid(upf_seid) {
                 // #2744: an Error Indication is matched against the tunnels as they are now.
                 data_plane.sessions.index_remote_tunnels(&session);
@@ -1059,6 +1079,8 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
         } => {
             log::info!("PFCP Session Deleted: UPF_SEID={upf_seid:#x}");
             data_plane.remove_session_from_pfcp(upf_seid);
+            // Its final usage report has every packet that was forwarded (#2766).
+            data_plane.settled().await;
         }
 
         PfcpSessionEvent::PeerFailure { peer, upf_seids } => {
@@ -1071,6 +1093,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
             for seid in upf_seids {
                 data_plane.remove_session_from_pfcp(seid);
             }
+            data_plane.settled().await;
         }
     }
 }

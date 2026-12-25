@@ -139,6 +139,12 @@ struct Args {
     #[arg(long)]
     max_sessions: Option<usize>,
 
+    /// How many tasks forward packets (#2766) [default: 1]. The packets of one tunnel, and
+    /// the downlink packets of one UE, stay on one of them. `UPF_WORKERS` is read when the
+    /// flag is not given.
+    #[arg(long)]
+    workers: Option<usize>,
+
     /// Disable data plane (TUN device) - useful for control plane testing
     #[arg(long, default_value = "false")]
     no_dataplane: bool,
@@ -327,6 +333,23 @@ fn max_sessions_setting(
     }
 }
 
+/// The number of forwarding workers (#2766): `--workers`, else `UPF_WORKERS` (a wrapper
+/// that execs a fixed command line can set it), else 1. A value
+/// outside 1 to 64 is an error.
+fn workers_setting(flag: Option<usize>, env: Option<String>) -> Result<usize, String> {
+    let value = match (flag, env.as_deref().map(str::trim)) {
+        (Some(n), _) => n.to_string(),
+        (None, None | Some("")) => return Ok(1),
+        (None, Some(v)) => v.to_string(),
+    };
+    match value.parse() {
+        Ok(n @ 1..=64) => Ok(n),
+        _ => Err(format!(
+            "--workers / UPF_WORKERS {value:?}: a number from 1 to 64 is needed"
+        )),
+    }
+}
+
 /// Global shutdown flag
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -389,6 +412,9 @@ fn render_metrics() -> String {
     let buffered = METRICS_SOURCES
         .get()
         .map_or(0, |src| src.data_plane.dl_buffers.bytes());
+    let (queued, queue_limit) = METRICS_SOURCES
+        .get()
+        .map_or((0, 0), |src| src.data_plane.queued_bytes());
     // #1455: the per-session families, only when `--session-metrics` asks for them.
     let per_session = match (session_metrics::mode(), METRICS_SOURCES.get()) {
         (session_metrics::Mode::Off, _) | (_, None) => String::new(),
@@ -430,6 +456,12 @@ fn render_metrics() -> String {
          # HELP upf_dataplane_dl_buffered_bytes Memory held by downlink packets waiting under BUFF, over all sessions\n\
          # TYPE upf_dataplane_dl_buffered_bytes gauge\n\
          upf_dataplane_dl_buffered_bytes {buffered}\n\
+         # HELP upf_dataplane_queued_bytes Memory held by packets waiting for a forwarding worker\n\
+         # TYPE upf_dataplane_queued_bytes gauge\n\
+         upf_dataplane_queued_bytes {queued}\n\
+         # HELP upf_dataplane_queue_limit_bytes The most upf_dataplane_queued_bytes can be; packets beyond the limit of their queue are dropped as queue_full\n\
+         # TYPE upf_dataplane_queue_limit_bytes gauge\n\
+         upf_dataplane_queue_limit_bytes {queue_limit}\n\
          # HELP upf_up 1 when the UPF runtime is serving\n\
          # TYPE upf_up gauge\n\
          upf_up 1\n"
@@ -590,6 +622,8 @@ async fn main() -> Result<()> {
     data_plane.error_indication_holdoff =
         std::time::Duration::from_secs(args.error_indication_holdoff_secs);
     data_plane.default_dscp = args.default_dscp;
+    data_plane.workers = workers_setting(args.workers, std::env::var("UPF_WORKERS").ok())
+        .map_err(|e| anyhow::anyhow!(e))?;
     data_plane.dl_buffers.set_limits(dl_buffer::Limits {
         max_bytes: usize::try_from(args.dl_buffer_max_bytes).unwrap_or(usize::MAX),
         max_age: std::time::Duration::from_secs(args.dl_buffer_max_age_secs),
@@ -1149,6 +1183,21 @@ mod tests {
         );
     }
 
+    /// **#2766**: the flag, else the environment, else the default; no other number.
+    #[test]
+    fn the_workers_come_from_the_flag_then_the_environment_2766() {
+        let env = |v: &str| Some(v.to_string());
+        assert_eq!(workers_setting(Some(2), env("7")), Ok(2));
+        assert_eq!(workers_setting(None, env(" 7 ")), Ok(7));
+        for unset in [None, env("")] {
+            assert_eq!(workers_setting(None, unset), Ok(1));
+        }
+        assert!(workers_setting(Some(0), None).is_err());
+        for bad in ["0", "65", "-1", "four"] {
+            assert!(workers_setting(None, env(bad)).is_err(), "{bad}");
+        }
+    }
+
     /// nextgsim#476: the ceiling comes from `--max-sessions`, else `UPF_MAX_SESSIONS`,
     /// else 1024; the flag wins over the environment.
     #[test]
@@ -1323,6 +1372,12 @@ mod tests {
         let body = render_metrics();
         assert!(
             body.contains("\nupf_dataplane_dl_buffered_bytes 260\n"),
+            "{body}"
+        );
+        // #2766: no worker runs here.
+        assert!(
+            body.contains("\nupf_dataplane_queued_bytes 0\n")
+                && body.contains("\nupf_dataplane_queue_limit_bytes 0\n"),
             "{body}"
         );
         assert!(
