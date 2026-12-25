@@ -62,6 +62,7 @@ pub mod timer;
 /// #1639: the operator setting `pcf.policy.udr_required`.
 pub mod udr_required;
 pub mod ue_policy; // Rel-16: URSP rule provisioning (TS 23.503)
+pub mod ue_rules;
 pub mod vplmn_qos; // #1541: VPLMN-QoS-Control (TS 29.512 feature 49)
 
 // Re-export the WSB-1/H2 strict-peer surface (PcfBinding body builder and

@@ -25,6 +25,8 @@ for nf in 'udm', 'udr', 'pcf', 'ue':
     assert d['metadata']['namespace'] == 'nextg-demo' and d['spec']['replicas'] == 1
     assert d['spec']['template']['metadata']['labels']['app.kubernetes.io/name'] == nf
     assert [c['name'] for c in d['spec']['template']['spec']['containers']] == [nf]
+(d,) = [d for d in docs if d['kind'] == 'StatefulSet' and d['metadata']['name'] == 'mongodb']
+assert d['spec']['template']['metadata']['labels']['app.kubernetes.io/name'] == 'mongodb'
 # What the stub gives scenario.sh is what the cluster has.
 for name, key in ('nextgcore-configs', 'udm.yaml'), ('nextgsim-configs', 'ue.yaml'):
     (d,) = [d for d in docs if d['kind'] == 'ConfigMap' and d['metadata']['name'] == name]
@@ -83,6 +85,29 @@ if line == 'get pods -l app.kubernetes.io/name=udr -o name':
     sys.exit()
 if args[0] == 'logs':
     sys.exit()
+# The subscriber of the first UE, and the SDM subscriptions: ID -> what is monitored.
+kept = os.path.join(STUB, 'kept.json')
+state = json.load(open(kept)) if os.path.exists(kept) else {'ambr': 1, 'consent': {}, 'subs': {}, 'made': 0}
+def keep(): json.dump(state, open(kept, 'w'))
+def tell(data): # one that is notified is gone
+    if FAULT != 'silent-udm': state['subs'] = {i: d for i, d in state['subs'].items() if d != data and FAULT != 'tells-all'}
+if line == "get pod -l app.kubernetes.io/name=mongodb -o jsonpath={.items[0].metadata.name}":
+    print('mongodb-1', end=''); sys.exit()
+if line.startswith('exec mongodb-1 -- mongosh --quiet nextgcore --eval '):
+    script = args[-1]
+    assert "who = {imsi: '999700000000001'}" in script, script
+    if FAULT == 'no-database': print('MongoServerError'); sys.exit()
+    if '$inc' in script:
+        assert "{$inc: {'slice.0.session.0.ambr.downlink.value': " in script, script
+        state['ambr'] += -1 if ': -1}' in script else 1
+        tell('sm-data?dnn=internet')
+    elif '$set' in script:
+        state['consent'] = {'ANALYTICS': 'CONSENT_NOT_GIVEN' if 'NOT_GIVEN' in script else 'CONSENT_GIVEN'}
+        tell('uc-data?uc-purpose=ANALYTICS')
+    else:
+        assert '{$unset: {user_consent: 1}}' in script, script
+        state['consent'] = {}
+    keep(); print('changed 1'); sys.exit()
 head = 'exec deploy/pcf -c pcf -- curl -s --http2-prior-knowledge --max-time 40 -w'.split() + ['\\n%{http_code}']
 assert args[:len(head)] == head, args
 args = args[len(head):]
@@ -99,6 +124,25 @@ if path == f'/nudm-sdm/v2/{supi}/ue-context-in-amf-data':
     answer(200, {'amfInfo': [amf]})
 if path == f'/nudm-sdm/v2/{supi}/id-translation-result':
     answer(200, {'supi': supi} if FAULT == 'no-gpsi' else {'supi': supi, 'gpsi': 'msisdn-49'})
+if path.startswith(f'/nudm-sdm/v2/{supi}/sm-data'):
+    if path.endswith('?dnn=verify-other') and FAULT != 'all-sm-data': answer(404)
+    answer(200, [] if FAULT == 'no-sm-data' else [{'singleNssai': {'sst': 1}, 'dnnConfigurations': {'internet': {}}}])
+if path == f'/nudm-sdm/v2/{supi}/uc-data?uc-purpose=ANALYTICS':
+    if not state['consent'] or FAULT == 'no-uc-data': answer(404, {'cause': 'DATA_NOT_FOUND'})
+    answer(200, {'userConsentPerPurposeList': {'ANALYTICS': 'CONSENT_GIVEN'} if FAULT == 'keeps-consent' else state['consent']})
+if path.startswith(f'/nudm-sdm/v2/{supi}/sdm-subscriptions'):
+    if args[1] == 'POST':
+        body = json.loads(args[args.index('-d') + 1])
+        (uri,) = body['monitoredResourceUris']
+        assert body['callbackReference'].startswith('http://pcf:7777/verify/') and body['nfInstanceId'], body
+        if FAULT == 'no-watch': answer(501, {'cause': 'x'})
+        state['made'] += 1
+        state['subs'][f"w-{state['made']}"] = uri.removeprefix(f'/nudm-sdm/v2/{supi}/')
+        keep(); answer(201, {'subscriptionId': f"w-{state['made']}"})
+    held = path.split('/')[5] in state['subs']
+    if args[1] == 'DELETE': state['subs'].pop(path.split('/')[5], None); keep()
+    else: assert args[1] == 'PATCH' and args[-2] == '{}', args
+    answer(204 if held else 404)
 parts = path.split('/')
 if parts[1] == 'nudm-uecm':
     assert path == f'/nudm-uecm/v1/{supi}/registrations/smf-registrations/15' and args[:2] == ['--max-time', '3'], args
@@ -143,7 +187,7 @@ chmod +x "${T}/bin/date" "${T}/bin/kubectl"
 run() { # NAME CASE [FAULT]
   mkdir -p "${T}/$1/stub"
   echo 1000 >"${T}/$1/stub/clock"
-  PATH="${T}/bin:${PATH}" STUB="${T}/$1/stub" FAULT="${3:-}" NAMESPACE=nextg-demo VERIFY_CASE="$2" VERIFY_POLL=0 \
+  PATH="${T}/bin:${PATH}" STUB="${T}/$1/stub" FAULT="${3:-}" NAMESPACE=nextg-demo VERIFY_CASE="$2" VERIFY_POLL=0 VERIFY_SETTLE=0 \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
 fails() { # FAULT CASES TEXT: with FAULT, CASES fail and no other; TEXT is what was seen
@@ -151,7 +195,7 @@ fails() { # FAULT CASES TEXT: with FAULT, CASES fail and no other; TEXT is what 
   if [[ "$(sed -nE 's/^FAIL ([a-z]+): .*/\1/p' "${T}/fault-$1/log" | xargs)" == "$2" ]] \
     && grep -qF -- "$3" "${T}/fault-$1/log"; then ok "$1: fails${2:+ $2}"; else nok "$1"; cat "${T}/fault-$1/log"; fi
 }
-run good all && grep -qxF '[scenario] PASS: 7 case(s)' "${T}/good/log" && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
+run good all && grep -qxF '[scenario] PASS: 9 case(s)' "${T}/good/log" && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
 sed 's/^/# /' "${T}/good/log"
 [[ ! -e "${T}/good/stub/udr-down" ]] && ok "the UDR runs again" || nok "the UDR runs again"
 for f in udm.yaml ue.yaml; do
@@ -170,7 +214,12 @@ keys = [d['udm']['hnet'][0].pop('key') for d in (wrong, right, was)]
 assert all(len(bytes.fromhex(k)) == 32 for k in keys[:2]) and keys[0] != keys[1]
 assert was == wrong == right and was['udm']['hnet'][0] == {'id': 1, 'scheme': 1}
 PY
-for c in context events gpsi silent auth outage key; do
+python3 - "${T}/good/stub/kept.json" <<'PY' && ok "the subscriber is as before" || nok "the subscriber is as before"
+import json, sys
+kept = json.load(open(sys.argv[1]))
+assert (kept['ambr'], kept['consent'], kept['subs']) == (1, {}, {}), kept
+PY
+for c in context events gpsi silent auth smdata consent outage key; do
   run "alone-${c}" "${c}" && grep -qxF '[scenario] PASS: 1 case(s)' "${T}/alone-${c}/log" && ok "${c} alone" \
     || { nok "${c} alone"; cat "${T}/alone-${c}/log"; }
 done
@@ -188,6 +237,14 @@ waits|silent|registered=000 deregistered=000
 no-id|auth|made=201,201 without an ID
 any-id|auth|by the other ID=204
 all-networks|auth|removed=204,404
+no-sm-data|smdata|the first UE has no sm-data
+all-sm-data|smdata|not subscribed: 200
+no-watch|smdata consent|no subscription
+no-database|smdata consent|the database is not changed: MongoServerError
+silent-udm|smdata consent|this DNN: not notified; another: not notified
+tells-all|smdata consent|another purpose: notified
+no-uc-data|consent|given: notified, 404
+keeps-consent|consent|revoked: notified, 200 CONSENT_GIVEN
 outage-404|outage|without a UDR: 404
 udr-stays-down|outage|the UDR did not start again
 no-key|key|udm.yaml or ue.yaml has not the lines to change

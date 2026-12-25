@@ -10,15 +10,17 @@
 //! from the YAML config.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use uuid::Uuid;
 
 use crate::data_network::DataNetwork;
+use crate::dns_buffer::{HeldMessages, DEFAULT_BUFFER_WAIT};
 use crate::dns_report::DEFAULT_REPORT_WAIT;
-use crate::dns_rules::{Handling, RuleSet};
+use crate::dns_rules::base_patterns::BasePatterns;
+use crate::dns_rules::{Act, Handling, Refused, RuleSet};
 use crate::metrics;
 
 /// One static FQDN → EAS mapping entry. An `fqdn` starting with `*.`
@@ -275,6 +277,8 @@ pub struct EasdfDnsContext {
     /// makes the per-session handling rules #114 added unreachable over the one
     /// transport a resolver actually speaks.
     pub ue_addresses: Vec<IpAddr>,
+    /// The IPv6 prefixes of the session (#3052). The UE chooses the rest of its address.
+    pub ue_prefixes: Vec<UeSource>,
     /// The data network the UE addresses belong to (#3051).
     pub network: DataNetwork,
     /// #1865: the verified NF Instance ID of the SMF that created this context
@@ -284,6 +288,11 @@ pub struct EasdfDnsContext {
     /// #3326: the rules of a `DnsContextCreateData` (TS 29.556). Such a context has no
     /// `supi`, `pdu_session_id` and `handling_rules`.
     pub rules: Option<Arc<RuleSet>>,
+    /// #3330: the messages that wait for the SMF.
+    pub held: Arc<HeldMessages>,
+    /// The one-time rules of the request, for [`EasdfContext::dns_context_replace_body`].
+    /// None in a stored context.
+    pub one_time: Vec<(String, Act)>,
 }
 
 impl EasdfDnsContext {
@@ -296,9 +305,12 @@ impl EasdfDnsContext {
             handling_rules: Vec::new(),
             notify_uri: None,
             ue_addresses: Vec::new(),
+            ue_prefixes: Vec::new(),
             network: DataNetwork::default(),
             owner: None,
             rules: None,
+            held: HeldMessages::new(None),
+            one_time: Vec::new(),
         }
     }
 
@@ -340,8 +352,16 @@ impl EasdfDnsContext {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
         self.ue_addresses = parse_ue_addresses(body);
+        let prefix = body.get("ueIpv6Prefix").and_then(|v| v.as_str());
+        self.ue_prefixes = prefix.and_then(UeSource::of_prefix).into_iter().collect();
         self.network = DataNetwork::from_context_body(body);
         self
+    }
+
+    /// The sources whose queries belong to this context.
+    fn sources(&self) -> Vec<UeSource> {
+        let addresses = self.ue_addresses.iter().copied().map(UeSource::Address);
+        addresses.chain(self.ue_prefixes.iter().copied()).collect()
     }
 }
 
@@ -354,11 +374,7 @@ impl EasdfDnsContext {
 /// still a working context for the SBI shim, and refusing it would turn a
 /// cosmetic SMF bug into a session-establishment failure.
 ///
-/// An IPv6 *prefix* (`ueIpv6Prefix`, e.g. `2001:db8::/64`) is deliberately NOT
-/// accepted. Matching a source address against a prefix is a different operation
-/// from an exact-address lookup, and implementing it as "take the network address
-/// and hope the UE uses ::1" would answer for one address out of 2^64. Stated
-/// here rather than silently dropped; the UDP plane's ceilings say the same.
+/// `ueIpv6Prefix` is read by [`UeSource::of_prefix`].
 fn parse_ue_addresses(body: &serde_json::Value) -> Vec<IpAddr> {
     let mut out = Vec::new();
     let mut push = |raw: &str| {
@@ -395,13 +411,44 @@ fn parse_ue_addresses(body: &serde_json::Value) -> Vec<IpAddr> {
             _ => {}
         }
     }
-    if let Some(prefix) = body.get("ueIpv6Prefix").and_then(|v| v.as_str()) {
-        log::warn!(
-            "DNS context carries ueIpv6Prefix '{prefix}'; prefix matching is not \
-             implemented, so UDP queries from that session fall back to the static EAS map"
-        );
-    }
     out
+}
+
+/// The source of a UE's DNS queries: the key by which a query finds its context. Only
+/// addresses and /64 prefixes are keys, so that a query needs two lookups however many
+/// contexts there are (#3052).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UeSource {
+    Address(IpAddr),
+    /// The first 64 bits.
+    Prefix64(u64),
+}
+
+impl UeSource {
+    /// The IPv6 prefix of a PDU session, a /64 (TS 23.501 §5.8.2.2.3); a /128 is an address.
+    /// None, with a warning, for one of another length or that cannot be read. The
+    /// unspecified prefix says that it is not known yet.
+    pub fn of_prefix(prefix: &str) -> Option<Self> {
+        let read = prefix.split_once('/').and_then(|(address, len)| {
+            Some((address.parse::<Ipv6Addr>().ok()?, len.parse::<u8>().ok()?))
+        });
+        match read {
+            Some((address, 64 | 128)) if address.is_unspecified() => None,
+            Some((address, 128)) => Some(Self::Address(address.into())),
+            Some((address, 64)) => Some(Self::Prefix64(first_64_bits(address))),
+            _ => {
+                log::warn!(
+                    "A DNS context has a ueIpv6Prefix that is no /64: queries from it are \
+                     answered as without a context"
+                );
+                None
+            }
+        }
+    }
+}
+
+fn first_64_bits(address: Ipv6Addr) -> u64 {
+    (address.to_bits() >> 64) as u64
 }
 
 /// EASDF context errors.
@@ -460,6 +507,9 @@ pub struct EasdfContext {
     /// the fallback a query falls through to when no session context rule and no
     /// static EAS-map entry matched.
     baseline_patterns: RwLock<HashMap<String, BaselinePattern>>,
+    /// #3331: the baseline DNS patterns of TS 29.556, which only the DNS rules that refer to
+    /// them use.
+    base_patterns: BasePatterns,
     /// UE IP → the DNS contexts that claim it (#276, #3051), the index the UDP plane resolves
     /// through.
     ///
@@ -468,12 +518,13 @@ pub struct EasdfContext {
     /// for a persisted index to disagree with. It exists because a UDP query
     /// carries no context id and a linear scan of the context map per query would
     /// put the cost of every DNS answer on the number of live sessions.
-    ue_ip_index: RwLock<HashMap<IpAddr, Vec<Claim>>>,
+    ue_ip_index: RwLock<HashMap<UeSource, Vec<Claim>>>,
     /// The ID and owner of contexts removed because their UE address was taken over
     /// (#3049), oldest first, at most `max_dns_contexts`.
     taken_over: Mutex<VecDeque<(String, Option<String>)>>,
     /// How long a DNS answer waits for the report to the SMF (#3048).
     report_wait: Duration,
+    buffer_wait: Duration,
     /// The `easdfInfoList` of the NF profile: the DNS listeners (#3054, #3059).
     info_list: Option<serde_json::Value>,
     /// The addresses a UE reaches the DNS listeners at, with their data network (#3326).
@@ -492,9 +543,11 @@ impl EasdfContext {
             miss_behavior: DnsMissBehavior::default(),
             max_dns_contexts: 0,
             baseline_patterns: RwLock::new(HashMap::new()),
+            base_patterns: BasePatterns::default(),
             ue_ip_index: RwLock::new(HashMap::new()),
             taken_over: Mutex::default(),
             report_wait: DEFAULT_REPORT_WAIT,
+            buffer_wait: DEFAULT_BUFFER_WAIT,
             info_list: None,
             dns_addresses: Vec::new(),
             dns_security: Vec::new(),
@@ -521,6 +574,7 @@ impl EasdfContext {
         if let Ok(mut patterns) = self.baseline_patterns.write() {
             patterns.clear();
         }
+        self.base_patterns.clear();
         if let Ok(mut index) = self.ue_ip_index.write() {
             index.clear();
         }
@@ -530,6 +584,7 @@ impl EasdfContext {
         self.eas_map.clear();
         self.miss_behavior = DnsMissBehavior::default();
         self.report_wait = DEFAULT_REPORT_WAIT;
+        self.buffer_wait = DEFAULT_BUFFER_WAIT;
         self.initialized.store(false, Ordering::SeqCst);
     }
 
@@ -545,6 +600,15 @@ impl EasdfContext {
 
     pub fn report_wait(&self) -> Duration {
         self.report_wait
+    }
+
+    /// `easdf.dns.buffer_wait_ms`: how long a DNS message waits for the SMF at most.
+    pub fn buffer_wait(&self) -> Duration {
+        self.buffer_wait
+    }
+
+    pub fn set_buffer_wait(&mut self, wait: Duration) {
+        self.buffer_wait = wait;
     }
 
     pub fn set_report_wait(&mut self, wait: Duration) {
@@ -711,7 +775,8 @@ impl EasdfContext {
             let Ok(index) = self.ue_ip_index.read() else {
                 return;
             };
-            let claims = newer.ue_addresses.iter().filter_map(|a| index.get(a));
+            let sources = newer.sources();
+            let claims = sources.iter().filter_map(|a| index.get(a));
             claims
                 .flatten()
                 .filter(|claim| claim.id != newer.id && claim.network == newer.network)
@@ -727,7 +792,8 @@ impl EasdfContext {
             let Some(old) = contexts.remove(&id) else {
                 continue; // it had two of the addresses
             };
-            self.ue_ip_index_update(&id, &old.ue_addresses, None);
+            old.held.end();
+            self.ue_ip_index_update(&id, &old.sources(), None);
             metrics::CONTEXTS_REMOVED.inc(&["taken_over"]);
             log::warn!(
                 "DNS context {id} removed: its UE address now belongs to {}, so its DELETE was \
@@ -800,7 +866,7 @@ impl EasdfContext {
     ///
     /// An address can have claims of several contexts: of other data networks, or of another
     /// SMF (#3051). [`Self::context_for_source`] decides which one a query belongs to.
-    fn ue_ip_index_update(&self, id: &str, old: &[IpAddr], new: Option<&EasdfDnsContext>) {
+    fn ue_ip_index_update(&self, id: &str, old: &[UeSource], new: Option<&EasdfDnsContext>) {
         let Ok(mut index) = self.ue_ip_index.write() else {
             return;
         };
@@ -812,8 +878,8 @@ impl EasdfContext {
                 }
             }
         }
-        for addr in new.iter().flat_map(|ctx| &ctx.ue_addresses) {
-            index.entry(*addr).or_default().push(Claim {
+        for addr in new.iter().flat_map(|ctx| ctx.sources()) {
+            index.entry(addr).or_default().push(Claim {
                 id: id.to_string(),
                 network: new.map(|c| c.network.clone()).unwrap_or_default(),
             });
@@ -826,15 +892,20 @@ impl EasdfContext {
         let Ok(index) = self.ue_ip_index.read() else {
             return SourceMatch::Unknown;
         };
-        let mut fitting = index
-            .get(&source)
-            .into_iter()
-            .flatten()
-            .filter(|claim| listener.serves(&claim.network));
-        match (fitting.next(), fitting.next()) {
-            (None, _) => SourceMatch::Unknown,
-            (Some(claim), None) => SourceMatch::One(claim.id.clone()),
-            (Some(_), Some(_)) => SourceMatch::Ambiguous,
+        let fitting = |key: UeSource| {
+            let claims = index.get(&key).into_iter().flatten();
+            let mut claims = claims.filter(|claim| listener.serves(&claim.network));
+            match (claims.next(), claims.next()) {
+                (None, _) => SourceMatch::Unknown,
+                (Some(claim), None) => SourceMatch::One(claim.id.clone()),
+                (Some(_), Some(_)) => SourceMatch::Ambiguous,
+            }
+        };
+        match (fitting(UeSource::Address(source)), source) {
+            (SourceMatch::Unknown, IpAddr::V6(v6)) => {
+                fitting(UeSource::Prefix64(first_64_bits(v6)))
+            }
+            (exact, _) => exact,
         }
     }
 
@@ -882,29 +953,40 @@ impl EasdfContext {
 
     /// Replace an existing DNS context (Neasdf_DNSContext Update). Returns
     /// false when the ID is unknown; the stored ID is preserved.
-    pub fn dns_context_replace(&self, id: &str, ctx: EasdfDnsContext) -> bool {
+    pub fn dns_context_replace(&self, id: &str, ctx: EasdfDnsContext) -> Result<bool, Refused> {
         self.dns_context_replace_body(id, None, ctx)
     }
 
     /// [`Self::dns_context_replace`], but with `body` only when the context still has that
     /// one: a PATCH changes the body it has read.
+    ///
+    /// The DNS messages that wait are told what `ctx` says of them (#3330). Refused, and
+    /// nothing is changed, when a one-time rule is for none of them.
     pub fn dns_context_replace_body(
         &self,
         id: &str,
         body: Option<&str>,
         mut ctx: EasdfDnsContext,
-    ) -> bool {
+    ) -> Result<bool, Refused> {
         let Ok(mut contexts) = self.dns_contexts.write() else {
-            return false;
+            return Ok(false);
         };
         let Some(before) = contexts.get(id) else {
-            return false;
+            return Ok(false);
         };
         if body.is_some_and(|body| body != before.raw) {
-            return false;
+            return Ok(false);
         }
         if let (Some(new), Some(old)) = (&ctx.rules, &before.rules) {
             new.keep_reported(old);
+            let one_time = std::mem::take(&mut ctx.one_time);
+            let told = before.held.update(new.clone(), &one_time);
+            told.map_err(crate::dns_rules::incorrect)?;
+            ctx.held = before.held.clone();
+        } else if !ctx.one_time.is_empty() {
+            return Err(crate::dns_rules::incorrect("no DNS message waits"));
+        } else {
+            before.held.end();
         }
         ctx.id = id.to_string();
         // #1865: a replace never rebinds the context; its creator still owns it.
@@ -912,10 +994,10 @@ impl EasdfContext {
         self.remove_taken_over(&mut contexts, &ctx);
         // #276: the old claims go with the old body, or a reassigned address keeps
         // resolving through the session that no longer holds it.
-        let old = contexts.get(id).map(|c| c.ue_addresses.clone());
+        let old = contexts.get(id).map(EasdfDnsContext::sources);
         self.ue_ip_index_update(id, &old.unwrap_or_default(), Some(&ctx));
         contexts.insert(id.to_string(), ctx);
-        true
+        Ok(true)
     }
 
     /// Remove a DNS context by ID.
@@ -924,7 +1006,8 @@ impl EasdfContext {
             let mut contexts = self.dns_contexts.write().ok()?;
             contexts.remove(id)?
         };
-        self.ue_ip_index_update(id, &removed.ue_addresses, None);
+        removed.held.end();
+        self.ue_ip_index_update(id, &removed.sources(), None);
         Some(removed)
     }
 
@@ -936,6 +1019,11 @@ impl EasdfContext {
     /// Number of stored DNS contexts (NRF `/load` gauge source).
     pub fn dns_context_count(&self) -> usize {
         self.dns_contexts.read().map(|c| c.len()).unwrap_or(0)
+    }
+
+    /// The baseline DNS patterns of TS 29.556. At most as many as DNS contexts are stored.
+    pub fn base_patterns(&self) -> &BasePatterns {
+        &self.base_patterns
     }
 
     // ---- #114: Neasdf_BaselineDNSPattern -------------------------------------
@@ -1152,14 +1240,14 @@ mod tests {
         context.dns_context_insert(original).expect("insert");
 
         let replacement = EasdfDnsContext::new("imsi-b", 9, r#"{"v":2}"#);
-        assert!(context.dns_context_replace(&id, replacement));
+        assert_eq!(context.dns_context_replace(&id, replacement), Ok(true));
         let stored = context.dns_context_find(&id).expect("still there");
         assert_eq!(stored.id, id, "stored ID must be preserved on replace");
         assert_eq!(stored.supi, "imsi-b");
         assert_eq!(stored.pdu_session_id, 9);
 
         assert!(
-            !context.dns_context_replace("absent", dns_ctx("imsi-c")),
+            context.dns_context_replace("absent", dns_ctx("imsi-c")) == Ok(false),
             "replacing an unknown ID must fail"
         );
         assert_eq!(context.dns_context_count(), 1);
@@ -1402,15 +1490,74 @@ mod tests {
             "a malformed entry is skipped and a duplicate is not stored twice"
         );
 
-        // An IPv6 PREFIX is deliberately not accepted: matching a source address
-        // against a prefix is a different operation, and taking the network
-        // address would answer for one address out of 2^64.
-        assert!(parse_ue_addresses(&serde_json::json!({
-            "ueIpv6Prefix": "2001:db8::/64"
-        }))
-        .is_empty());
-
         assert!(parse_ue_addresses(&serde_json::json!({"supi": "imsi-1"})).is_empty());
+    }
+
+    /// #3052: a UE has a /64 and chooses the rest of the address.
+    #[test]
+    fn every_address_of_the_prefix_finds_the_context_3052() {
+        let context = ctx_with_map(8);
+        let new = |body: serde_json::Value| {
+            EasdfDnsContext::new("imsi-1", 5, body.to_string()).with_parsed(&body)
+        };
+        let id = |source: &str| id_for(&context, source.parse().unwrap());
+        let home = new(serde_json::json!({"ueIpv6Prefix": "2001:db8:0:1::/64"}));
+        let home_id = home.id.clone();
+        context.dns_context_insert(home).unwrap();
+        for inside in [
+            "2001:db8:0:1::",
+            "2001:db8:0:1::1",
+            "2001:db8:0:1:ffff:ffff:ffff:ffff",
+        ] {
+            assert_eq!(id(inside), Some(home_id.clone()), "{inside}");
+        }
+        for outside in ["2001:db8::1", "2001:db8:0:2::1", "10.45.0.2"] {
+            assert_eq!(id(outside), None, "{outside}");
+        }
+
+        // The exact address of another session goes before the prefix.
+        let exact = new(serde_json::json!({"ueIpv6Address": "2001:db8:0:1::7"}));
+        let exact_id = exact.id.clone();
+        context.dns_context_insert(exact).unwrap();
+        assert_eq!(id("2001:db8:0:1::7"), Some(exact_id));
+        assert_eq!(id("2001:db8:0:1::8"), Some(home_id.clone()));
+
+        // A new prefix, a session that takes it over, and the end.
+        let moved = new(serde_json::json!({"ueIpv6Prefix": "2001:db8:0:2::/64"}));
+        assert!(context.dns_context_replace(&home_id, moved).unwrap());
+        assert_eq!(id("2001:db8:0:1::8"), None);
+        assert_eq!(id("2001:db8:0:2::8"), Some(home_id.clone()));
+        let next = new(serde_json::json!({"ueIpv6Prefix": "2001:db8:0:2::/64"}));
+        let next_id = next.id.clone();
+        context.dns_context_insert(next).unwrap();
+        assert_eq!(id("2001:db8:0:2::8"), Some(next_id.clone()));
+        assert!(context.dns_context_find(&home_id).is_none(), "taken over");
+        context.dns_context_remove(&next_id);
+        assert_eq!(id("2001:db8:0:2::8"), None);
+        assert_eq!(context.ue_ip_index_len(), 1, "the exact address");
+    }
+
+    #[test]
+    fn only_a_64_or_an_address_is_a_source_3052() {
+        let address = |a: &str| Some(UeSource::Address(a.parse().unwrap()));
+        let prefix = Some(UeSource::Prefix64(0x2001_0db8_0000_0001));
+        assert_eq!(UeSource::of_prefix("2001:db8:0:1::/64"), prefix);
+        assert_eq!(UeSource::of_prefix("2001:db8:0:1::9/64"), prefix);
+        assert_eq!(
+            UeSource::of_prefix("2001:db8::9/128"),
+            address("2001:db8::9")
+        );
+        for none in [
+            "::/64",
+            "::/0",
+            "2001:db8::/48",
+            "2001:db8::/65",
+            "2001:db8::",
+            "10.0.0.0/64",
+            "",
+        ] {
+            assert_eq!(UeSource::of_prefix(none), None, "{none}");
+        }
     }
 
     /// The index is what the UDP plane resolves through, so an entry that
@@ -1431,7 +1578,7 @@ mod tests {
 
         // An update that MOVES the UE address must release the old claim.
         let moved = ctx_for_ue(&["10.45.0.9"], "*.edge.example.com", "10.60.0.201");
-        assert!(context.dns_context_replace(&id, moved));
+        assert_eq!(context.dns_context_replace(&id, moved), Ok(true));
         assert_eq!(
             id_for(&context, "10.45.0.2".parse().expect("v4")),
             None,
@@ -1490,7 +1637,10 @@ mod tests {
         assert_eq!(id_for(&context, addr), Some(live_id.clone()));
 
         // An update to an address of another SMF's context removes nothing.
-        assert!(context.dns_context_replace(&live_id, owned("smf-a", "10.45.0.3")));
+        assert_eq!(
+            context.dns_context_replace(&live_id, owned("smf-a", "10.45.0.3")),
+            Ok(true)
+        );
         assert!(context.dns_context_find(&other_id).is_some());
 
         // An update to an address of an own context removes that one.
@@ -1498,7 +1648,10 @@ mod tests {
         let second = owned("smf-a", "10.45.0.4");
         let second_id = second.id.clone();
         context.dns_context_insert(second).expect("insert");
-        assert!(context.dns_context_replace(&live_id, owned("smf-a", "10.45.0.4")));
+        assert_eq!(
+            context.dns_context_replace(&live_id, owned("smf-a", "10.45.0.4")),
+            Ok(true)
+        );
         assert!(context.dns_context_find(&second_id).is_none());
         assert_eq!(context.dns_context_count(), 1);
     }

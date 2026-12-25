@@ -7,6 +7,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
+pub mod handover;
+pub mod registration;
+
 /// PIN Element type (TS 23.542 5.2)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PinElementType {
@@ -248,7 +251,7 @@ impl PinElementRegistration {
 }
 
 /// What the server did to a PIN on its own account (TS 23.542 §8.5.3.2.3, §8.5.13.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PinEvent {
     Deleted,
     /// Its time is over, but it is valid until `validity_end` (epoch seconds) and
@@ -256,9 +259,16 @@ pub enum PinEvent {
     Deactivated {
         validity_end: u64,
     },
+    /// Another element is the PEMC or the PEGC now, on request (§8.5.10).
+    RoleChanged {
+        role: PinElementRole,
+        element_id: String,
+        address: Option<String>,
+        port: Option<u16>,
+    },
 }
 
-/// A notification to the PEMCs of a PIN.
+/// A notification to the PEMCs of a PIN, or to all its members.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinNotice {
     pub pin_id: String,
@@ -376,6 +386,12 @@ pub enum PinContextError {
     /// The PIN is deactivated: no element joins it, and its services are not
     /// accessible (TS 23.542 §8.5.13.1).
     PinNotActive,
+    /// The element does not have the role that another one is to take (#3368).
+    NotInRole,
+    /// No element can take the role, or the proposed one cannot.
+    NoSuccessor,
+    /// The element that was asked does not take the role.
+    RoleRefused,
     /// The requested resource (PIN or element) was not found.
     NotFound,
 }
@@ -392,6 +408,9 @@ impl PinContextError {
             PinContextError::MaxElementsReached => "MAX_ELEMENTS_REACHED",
             PinContextError::ElementNotAllowed => "ELEMENT_NOT_ALLOWED",
             PinContextError::PinNotActive => "PIN_NOT_ACTIVE",
+            PinContextError::NotInRole => "NOT_IN_ROLE",
+            PinContextError::NoSuccessor => "NO_SUCCESSOR",
+            PinContextError::RoleRefused => "ROLE_REFUSED",
             PinContextError::NotFound => "NOT_FOUND",
         }
     }
@@ -420,6 +439,12 @@ impl PinContextError {
                  allows may add an element"
             }
             PinContextError::PinNotActive => "The PIN is deactivated",
+            PinContextError::NotInRole => "The predecessor does not have this role now",
+            PinContextError::NoSuccessor => {
+                "The proposed element is no available member of the PIN that can take the \
+                 role, or no member can"
+            }
+            PinContextError::RoleRefused => "The element did not accept the role",
             PinContextError::NotFound => "The requested resource was not found",
         }
     }
@@ -982,6 +1007,15 @@ impl PinContext {
             .ok_or(PinContextError::NotFound)?;
         log::info!("PIN deleted: {pin_id}");
         Ok(pin)
+    }
+
+    /// Whether `caller` is the owner or a PEMC of a PIN.
+    pub fn manages_a_pin(&self, caller: &str) -> bool {
+        let (Ok(pins), Ok(elements)) = (self.pin_networks.read(), self.elements.read()) else {
+            return false;
+        };
+        pins.values()
+            .any(|pin| caller_is_owner_or_pemc(pin, caller, &elements))
     }
 
     /// Get a PIN by ID
@@ -2220,6 +2254,31 @@ mod tests {
         assert_eq!(primary(), Some(second));
         let third = add(&ctx, &pin, PinElementType::ManagementEntity, OWNER);
         assert_eq!(primary(), Some(third));
+    }
+
+    /// #3368: a plain element sent no heartbeat to the server before it became the PEMC.
+    #[test]
+    fn a_new_pemc_is_not_silent_at_once_3368() {
+        let ctx = context(3600, 30);
+        let pin = new_pin(&ctx, "Home");
+        let first = add(&ctx, &pin, PinElementType::ManagementEntity, OWNER);
+        let next = add(&ctx, &pin, PinElementType::Element, OWNER);
+        let mut elements = ctx.elements.write().unwrap();
+        let element = elements.get_mut(&next).unwrap();
+        element.last_heartbeat = 0;
+        element.capabilities = vec!["PEMC".into()];
+        drop(elements);
+        let change = handover::RoleChange {
+            requester: first.clone(),
+            role: PinElementRole::Pemc,
+            predecessor: first,
+            successor: Some(next.clone()),
+            additional_pemcs: vec![],
+        };
+        ctx.role_hand_over(&pin, &change, &next, Some(OWNER))
+            .unwrap();
+        assert_eq!(ctx.reap(now_epoch_secs()), ReapStats::default());
+        assert_eq!(ctx.pin_find(&pin).unwrap().primary_pemc_id, Some(next));
     }
 
     #[test]

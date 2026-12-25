@@ -135,6 +135,19 @@ pub fn build_lpp_dl_nas(lpp_pdu: &[u8], lcs_correlation_id: Option<&str>) -> Opt
     Some(nas)
 }
 
+/// Build a DL NAS Transport carrying an LMF's location services message (TS 24.501
+/// §5.4.5.3.2 case k, #3328) with `lcs_correlation_id` as its routing information. `None`
+/// if either does not fit: without the routing information the UE would take the message
+/// as one of the AMF.
+pub fn build_lcs_dl_nas(message: &[u8], lcs_correlation_id: &str) -> Option<Vec<u8>> {
+    let container_type = crate::gmm_handler::payload_container_type::LOCATION_SERVICES;
+    let mut nas =
+        crate::gmm_build::build_dl_nas_transport(None, container_type, message, None, None)?;
+    let without = nas.len();
+    append_additional_information(&mut nas, lcs_correlation_id);
+    (nas.len() > without).then_some(nas)
+}
+
 /// NAS payload container type "SLPP message container" (TS 24.501 k00
 /// §9.11.3.40, value `1100`, #557).
 pub const PAYLOAD_CONTAINER_TYPE_SLPP: u8 = 0x0C;

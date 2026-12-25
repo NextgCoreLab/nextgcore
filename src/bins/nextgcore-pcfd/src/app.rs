@@ -394,6 +394,11 @@ pub async fn run() -> Result<()> {
     let udr_required = crate::udr_required::from_config_root(&demo_config_root(&args.config)?)
         .map_err(|e| anyhow::anyhow!("configuration file {}: {e}", args.config))?;
     crate::udr_required::set(udr_required);
+    // #2848.
+    let five_qis = crate::ue_rules::from_config_root(&demo_config_root(&args.config)?)
+        .map_err(|e| anyhow::anyhow!("configuration file {}: {e}", args.config))?;
+    log::info!("pcf.policy.ue_requested_5qis = {five_qis:?}: what a UE may ask for");
+    crate::ue_rules::set(five_qis);
     // #2855: `pcf.policy.home_plmns`, which tells how a SUPI splits into its PLMN.
     let home_plmns = crate::home_plmn::from_config_root(&demo_config_root(&args.config)?)
         .map_err(|e| anyhow::anyhow!("configuration file {}: {e}", args.config))?;
@@ -3673,6 +3678,8 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
                     "NON_3GPP_ACCESS" => Some(crate::context::AccessType::NonThreeGppAccess),
                     _ => None,
                 });
+            sess.rat_type = crate::af_events::rat_type(&policy_data);
+            sess.serving_network = crate::af_events::serving_network(&policy_data);
             // #310: the reported subscribed session-AMBR, which the `SE_AMBR_CH` arm
             // bounds its authorisation by. Before #310 this field was written only by
             // `npcf_handler::pcf_npcf_smpolicycontrol_handle_create`, a dead C port
@@ -4564,9 +4571,6 @@ pub async fn handle_sm_policy_update_notify(
 
             // #2221: TS 29.512 §4.2.4.24, the SMF reporting QoS monitoring results.
             // They go on to the AFs whose policy they are for (TS 29.514 §4.2.5.14).
-            // An update that reports nothing else is answered with an empty
-            // decision: the reports change no policy, and the SMF applies the
-            // answer as a delta (§4.2.6.1).
             if triggers.iter().any(|t| t == "QOS_MONITORING") {
                 let reports: Vec<serde_json::Value> = update_data
                     .get("qosMonReports")
@@ -4579,16 +4583,10 @@ pub async fn handle_sm_policy_update_notify(
                      notification(s)",
                     reports.len()
                 );
-                let only_reports = triggers.iter().all(|t| t == "QOS_MONITORING")
-                    && update_data.as_object().is_some_and(|o| {
-                        o.keys()
-                            .all(|k| k == "repPolicyCtrlReqTriggers" || k == "qosMonReports")
-                    });
-                if only_reports {
-                    return SbiResponse::with_status(200)
-                        .with_json_body(&serde_json::json!({}))
-                        .unwrap_or_else(|_| SbiResponse::with_status(200));
-                }
+            }
+            // #2875: TS 29.512 §4.2.4.20, a guaranteed rate that is not kept, or is again.
+            if triggers.iter().any(|t| t == "QOS_NOTIF") {
+                crate::af_events::qos_notified(sess.id, update_data.get("qncReports"));
             }
 
             // TS 29.513 §6: the BSF binding advertises this session's UE IP, so a
@@ -4711,6 +4709,9 @@ pub async fn handle_sm_policy_update_notify(
                 }
             }
 
+            // #2876: and the AFs that want to know.
+            crate::af_events::access_reported(&sess, &update_data);
+
             // #2315 review R2: the SMF's PCC rule reports (TS 29.512 §4.2.4.15,
             // `SmPolicyUpdateContextData.ruleReports`), as smfd sends them. Before, this
             // read a `repPccRuleStatusList` map no TS 29.512 data type has, so every
@@ -4725,90 +4726,56 @@ pub async fn handle_sm_policy_update_notify(
                 );
                 // #2845: the resources the AFs asked for are allocated.
                 crate::af_events::allocation_reported(sess.id, &triggers, &reports);
-                // An Update that only reports is answered with an empty decision, as
-                // for QOS_MONITORING above.
-                const REPORTS: [&str; 2] = ["SUCC_RES_ALLO", "QOS_MONITORING"];
-                const MEMBERS: [&str; 3] =
-                    ["repPolicyCtrlReqTriggers", "ruleReports", "qosMonReports"];
-                if triggers.iter().any(|t| t == REPORTS[0])
-                    && triggers.iter().all(|t| REPORTS.contains(&t.as_str()))
-                    && update_data
-                        .as_object()
-                        .is_some_and(|o| o.keys().all(|k| MEMBERS.contains(&k.as_str())))
-                {
-                    return SbiResponse::with_status(200)
-                        .with_json_body(&serde_json::json!({}))
-                        .unwrap_or_else(|_| SbiResponse::with_status(200));
-                }
+            }
+
+            // An update that only reports is answered with an empty decision: it changes
+            // no policy, and the SMF applies the answer as a delta (§4.2.6.1).
+            const REPORTS: [&str; 3] = ["SUCC_RES_ALLO", "QOS_MONITORING", "QOS_NOTIF"];
+            const MEMBERS: [&str; 4] = [
+                "repPolicyCtrlReqTriggers",
+                "ruleReports",
+                "qosMonReports",
+                "qncReports",
+            ];
+            let mut members = update_data.as_object().into_iter().flatten();
+            if !triggers.is_empty()
+                && triggers.iter().all(|t| REPORTS.contains(&t.as_str()))
+                && members.all(|(k, _)| MEMBERS.contains(&k.as_str()))
+            {
+                return SbiResponse::with_status(200)
+                    .with_json_body(&serde_json::json!({}))
+                    .unwrap_or_else(|_| SbiResponse::with_status(200));
             }
 
             // Build updated policy decision based on triggers
             let mut pcc_rules = serde_json::Map::new();
             let mut qos_decs = serde_json::Map::new();
-            let mut chg_decs = serde_json::Map::new();
-            let mut tc_decs = serde_json::Map::new();
+            let chg_decs = serde_json::Map::new();
+            let tc_decs = serde_json::Map::new();
 
-            // If UE requested resource modification, generate new PCC rules
-            if let Some(ue_req) = update_data.get("ueInitResReq") {
-                let req_5qi = ue_req
-                    .get("reqQos")
-                    .and_then(|q| q.get("5qi"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(9);
-                let req_gbr_ul = ue_req
-                    .get("reqQos")
-                    .and_then(|q| q.get("gbrUl"))
-                    .and_then(|v| v.as_str());
-                let req_gbr_dl = ue_req
-                    .get("reqQos")
-                    .and_then(|q| q.get("gbrDl"))
-                    .and_then(|v| v.as_str());
-
-                let rule_id = format!("PccRule-ue-{}", sess.sm_policy_id);
-                let qos_ref = format!("QosDec-ue-{}", sess.sm_policy_id);
-                let chg_ref = format!("ChgDec-ue-{}", sess.sm_policy_id);
-                let tc_ref = format!("TcDec-ue-{}", sess.sm_policy_id);
-
-                chg_decs.insert(
-                    chg_ref.clone(),
-                    serde_json::json!({
-                        "chgId": chg_ref,
-                        "ratingGroup": 1,
-                        "meteringMethod": "VOLUME",
-                        "offline": true,
-                        "online": false,
-                    }),
-                );
-                tc_decs.insert(
-                    tc_ref.clone(),
-                    serde_json::json!({ "tcId": tc_ref, "flowStatus": "ENABLED" }),
-                );
-
-                pcc_rules.insert(
-                    rule_id.clone(),
-                    serde_json::json!({
-                        "pccRuleId": rule_id,
-                        "precedence": 100,
-                        "refQosData": [&qos_ref],
-                        "refChgData": [&chg_ref],
-                        "refTcData": [&tc_ref],
-                    }),
-                );
-
-                let mut qos_dec = serde_json::json!({
-                    // TS 29.512 Table 5.6.2.8-1: mandatory qosId (== map key).
-                    "qosId": qos_ref,
-                    "5qi": req_5qi,
+            // #2848: what the UE asks for (TS 29.512 §4.2.4.17).
+            if let Some(request) = update_data.get("ueInitResReq").filter(|r| !r.is_null()) {
+                let authorized = ctx.read().ok().and_then(|context| {
+                    context.sess_modify(sess.id, |s| crate::ue_rules::authorize(s, request))
                 });
-                if let Some(gbr_ul) = req_gbr_ul {
-                    qos_dec["gbrUl"] = serde_json::json!(gbr_ul);
+                match authorized {
+                    Some(Ok([rule, qos])) => {
+                        log::info!(
+                            "[sm_policy_id={sm_policy_id}] PCC rule {} of the UE",
+                            rule.0
+                        );
+                        pcc_rules.extend([rule]);
+                        qos_decs.extend([qos]);
+                    }
+                    Some(Err(refusal)) => {
+                        log::warn!(
+                            "[sm_policy_id={sm_policy_id}] the QoS the UE asks for is refused: \
+                             {refusal:?}"
+                        );
+                        return refusal.response();
+                    }
+                    None => {}
                 }
-                if let Some(gbr_dl) = req_gbr_dl {
-                    qos_dec["gbrDl"] = serde_json::json!(gbr_dl);
-                }
-                qos_decs.insert(qos_ref, qos_dec);
-
-                log::info!("Generated PCC rule for UE-initiated resource request: 5QI={req_5qi}");
             }
 
             // ---- SE_AMBR_CH: re-authorise the session AMBR (#310) ----
@@ -5121,9 +5088,10 @@ fn vplmn_qos_ch_sess_rules(sess: &PcfSess) -> serde_json::Value {
 
 // Policy Authorization handlers
 
-/// Parse a TS 29.514 MediaSubComponent (`fNum`, `fDescs`) from JSON.
+/// Parse a TS 29.514 MediaSubComponent from JSON.
 fn parse_media_sub_component(v: &serde_json::Value) -> Option<MediaSubComponent> {
     let obj = v.as_object()?;
+    let text = |member: &str| obj.get(member).and_then(|x| x.as_str());
     let f_num = obj.get("fNum").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
     let f_descs = obj
         .get("fDescs")
@@ -5136,7 +5104,12 @@ fn parse_media_sub_component(v: &serde_json::Value) -> Option<MediaSubComponent>
         .unwrap_or_default();
     Some(MediaSubComponent {
         f_num,
-        flow_usage: FlowUsage::default(),
+        flow_usage: text("flowUsage")
+            .map(FlowUsage::from_wire)
+            .unwrap_or_default(),
+        f_status: text("fStatus").map(FlowStatus::from_wire),
+        mar_bw_ul: text("marBwUl").map(str::to_string),
+        mar_bw_dl: text("marBwDl").map(str::to_string),
         f_descs,
     })
 }
@@ -5577,7 +5550,16 @@ pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
             "Location",
             format!("/npcf-policyauthorization/v1/app-sessions/{app_session_id}"),
         )
-        .with_json_body(&app_session_context(&app, bound_sess.as_ref()))
+        .with_json_body(&{
+            let mut context = app_session_context(&app, bound_sess.as_ref());
+            if let Some(met) = bound_sess
+                .as_ref()
+                .and_then(|sess| crate::af_events::already_met(&app, sess))
+            {
+                context["evsNotif"] = met;
+            }
+            context
+        })
         .unwrap_or_else(|_| SbiResponse::with_status(201))
 }
 
@@ -5635,6 +5617,7 @@ fn refuse_events_subsc(body: &serde_json::Value) -> Option<SbiResponse> {
                     .iter()
                     .all(|e| e.get("event").and_then(|v| v.as_str()).is_some())
         });
+    crate::af_events::log_not_reported(body);
     (!events_ok).then(|| {
         send_bad_request(
             "EventsSubscReqData.events must carry at least one entry with an `event`",
@@ -5665,7 +5648,7 @@ fn change_af_rules(
 ) -> AfRuleChange {
     use crate::af_service_info::Touched;
     let derive = crate::af_service_info::components_to_derive(info, touched);
-    let new_rules = media_components_to_pcc(&parse_asc_req_data(&derive), sess, app.id);
+    let mut new_rules = media_components_to_pcc(&parse_asc_req_data(&derive), sess, app.id);
     // #2269: a component's rule may be under the pre-#2263 key, from a snapshot written
     // before the upgrade: it is replaced by the per-app-session one, here and at the
     // SMF, or the SMF would hold both.
@@ -5678,12 +5661,22 @@ fn change_af_rules(
     };
     let mut before: Vec<String> = match touched {
         Touched::All => app.pcc_rule_ids.clone(),
-        Touched::These(these) => these.iter().flat_map(|n| named(*n)).collect(),
+        Touched::These(these) => {
+            let named: Vec<String> = these.iter().flat_map(|n| named(*n)).collect();
+            let own = app.pcc_rule_ids.iter();
+            let own = own.filter(|id| named.iter().any(|n| n == npcf_handler::af_rule_base_id(id)));
+            own.cloned().chain(named.iter().cloned()).collect()
+        }
     };
     before.extend(new_rules.iter().map(|r| r.pcc_rule_id.clone()));
     let (mut removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut sess.af_pcc_rules)
         .into_iter()
         .partition(|r| before.contains(&r.pcc_rule_id));
+    for rule in &mut new_rules {
+        // What the SMF was told of it, for the case that it is to be withdrawn.
+        let old = removed.iter().find(|r| r.pcc_rule_id == rule.pcc_rule_id);
+        rule.qos_data.qnc = old.and_then(|r| r.qos_data.qnc);
+    }
     removed.retain(|r| !new_rules.iter().any(|n| n.pcc_rule_id == r.pcc_rule_id));
     let installed = new_rules.len();
     for rule in &removed {
@@ -5739,9 +5732,10 @@ fn patch_app_session(
             npcf_handler::af_pcc_rule_id(psi, app_id, n),
             npcf_handler::legacy_af_pcc_rule_id(psi, n),
         ];
-        sess.af_pcc_rules
-            .iter()
-            .any(|r| ids.contains(&r.pcc_rule_id))
+        sess.af_pcc_rules.iter().any(|r| {
+            ids.iter()
+                .any(|id| id == npcf_handler::af_rule_base_id(&r.pcc_rule_id))
+        })
     })?;
     // #321: a PATCH carrying TSC containers reaches the SMF.
     let tsc = TSC_MEMBERS.iter().any(|m| req_root.get(m).is_some());
@@ -5756,8 +5750,13 @@ fn patch_app_session(
     let media = patched.touched != Touched::These(Default::default());
     let rules = change_af_rules(app, sess, &patched.info, &patched.touched);
     app.service_info = Some(patched.info);
+    let mut context = app_session_context(app, Some(sess));
+    let subscribes = req_root.get("evSubsc").is_some_and(|s| s.is_object());
+    if let Some(met) = crate::af_events::already_met(app, sess).filter(|_| subscribes) {
+        context["evsNotif"] = met;
+    }
     Ok(AppPatch {
-        context: app_session_context(app, Some(sess)),
+        context,
         rules,
         media,
         tsc,
@@ -5803,12 +5802,14 @@ fn af_qos_mon_for(
 }
 
 /// Bring what app session `app`'s events subscription asks of the SMF in line with it:
-/// its QoS monitoring policy, and the report of its resources (#2845). Returns
+/// its QoS monitoring policy, the report of its resources (#2845), and the notification
+/// when a guaranteed rate is not kept (#2875). Returns
 /// whether the SMF has to be told.
 fn refresh_af_subscription(app: &crate::context::PcfApp, sess: &mut PcfSess) -> bool {
     let wanted = app.subscribed_to(crate::af_events::SUCCESS);
     let ask = sess.af_outcomes.want(&app.pcc_rule_ids, wanted);
-    refresh_af_qos_mon(app, sess) || ask
+    let qnc = crate::af_events::refresh_qnc(app, sess);
+    refresh_af_qos_mon(app, sess) || ask || qnc
 }
 
 /// #2221: bring app session `app`'s QoS monitoring policy on its PDU session in line
@@ -5957,6 +5958,16 @@ pub async fn handle_events_subscription_put(
     let Some((had, qos_mon_changed)) = set_events_subsc(app.id, Some(body.clone())) else {
         return gone();
     };
+    // The answer "may contain the notification of the already met events"
+    // (EventsSubscPutData).
+    let met = ctx.read().ok().and_then(|context| {
+        let app = context.app_find_by_id(app.id)?;
+        crate::af_events::already_met(&app, &context.sess_find_by_id(app.sess_id)?)
+    });
+    let mut body = body;
+    if let (Some(body), Some(serde_json::Value::Object(met))) = (body.as_object_mut(), met) {
+        body.extend(met);
+    }
     let created = !had;
     if qos_mon_changed {
         pcf_sbi_send_af_smpolicycontrol_update_notify(app.sess_id);
@@ -6817,7 +6828,11 @@ mod tests {
 
     // ----- Handler-level tests (validation, panic regression, routing) -----
 
-    fn make_request(method: &str, uri: &str, body: Option<serde_json::Value>) -> SbiRequest {
+    pub(super) fn make_request(
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> SbiRequest {
         // Every method mapped explicitly: this used to fold PUT and PATCH into
         // POST, so a test asking for one was silently routed as the other (#88).
         let req = match method {
@@ -15294,7 +15309,7 @@ mod tests {
 
     /// #1541: an SM policy create for a seeded subscriber with `suppFeat` and, if
     /// given, `vplmnQos`; answers (status, body, smPolicyId).
-    async fn sm_create_1541(
+    pub(super) async fn sm_create_1541(
         supi: &str,
         supp_feat: &str,
         vplmn_qos: Option<serde_json::Value>,
@@ -15481,17 +15496,12 @@ mod tests {
     /// the rule reports of an Npcf_SMPolicyControl_Update are read as smfd sends
     /// them, and a rule the SMF does not enforce is logged at WARN with why.
     ///
-    /// It also checks two things about the rules this PCF sends:
-    /// - the create answer's rules are recorded as sent, so a report can be checked
-    ///   against them;
-    /// - a UE-requested rule (`ueInitResReq`) that is reported failed is left out of
-    ///   the answer to the same request, along with the decisions only it refers to
-    ///   ([`crate::rule_status`]).
+    /// The create answer's rules are recorded as sent, so a report can be checked
+    /// against them.
     ///
     /// REVERT-VERIFIED: with the handler reading `repPccRuleStatusList` again, the
     /// WARN is not logged; with the create not recording its rules, "the create
-    /// answer's rule is on record as sent" fails; with the update answer not holding
-    /// rules back, the repeated request's answer carries `pccRules`.
+    /// answer's rule is on record as sent" fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context / NRF URI
     async fn an_update_s_rule_reports_are_read_2315() {
@@ -15558,23 +15568,6 @@ mod tests {
             failed(&default).is_some(),
             "the create answer's rule is on record as sent"
         );
-
-        // A UE-requested rule, reported failed, is not answered again to the same
-        // request, nor are the decisions only it refers to.
-        let ue_req = serde_json::json!({
-            "repPolicyCtrlReqTriggers": ["RES_MO_RE"],
-            "ueInitResReq": { "ruleOp": "CREATE_PCC_RULE", "reqQos": { "5qi": 9 } },
-        });
-        let ue_rule = format!("PccRule-ue-{id}");
-        let first = update(ue_req.clone()).await;
-        assert!(
-            first["pccRules"].get(&ue_rule).is_some(),
-            "control: {first}"
-        );
-        update(reported(&ue_rule)).await;
-        let again = update(ue_req).await;
-        assert!(again.get("pccRules").is_none(), "{again}");
-        assert!(again.get("qosDecs").is_none(), "{again}");
     }
 
     /// #2315 (rule status): the session's default PCC rule, whether the latest
@@ -16071,6 +16064,7 @@ mod tests {
                     f_num: 1,
                     flow_usage: FlowUsage::NoInfo,
                     f_descs: vec!["permit out ip from 192.0.2.1 to assigned".to_string()],
+                    ..Default::default()
                 }],
                 ..Default::default()
             }],
@@ -18198,6 +18192,47 @@ mod tests_am_policy_changes {
 /// shipped config of this daemon must parse with its typed structs.
 #[cfg(test)]
 mod shipped_config_tests {
+    /// Every documented `pcf.policy` setting is accepted, on its own and with the others, by
+    /// each reader that start-up calls; and there is no undocumented one.
+    #[test]
+    fn every_documented_policy_setting_is_accepted_2848() {
+        let doc = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../docs-book/src/configuration/pcf.md");
+        let doc = std::fs::read_to_string(doc).unwrap();
+        let documented: Vec<&str> = doc
+            .lines()
+            .filter_map(|l| l.strip_prefix("| `pcf.policy.")?.split('`').next())
+            .collect();
+        let mut known = crate::session_ambr_cap::POLICY_KEYS.to_vec();
+        let mut listed = documented.clone();
+        known.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(listed, known);
+        let value = |key: &str| match key {
+            "session_ambr_cap" => "none",
+            "emergency_dnns" => "[sos, emergency]",
+            "udr_required" => "true",
+            "ue_requested_5qis" => "[1, 2]",
+            "home_plmns" => "[{ mcc: \"001\", mnc: \"01\" }]",
+            other => panic!("give {other} a value here"),
+        };
+        let settings = documented.iter().map(|k| format!("{k}: {}", value(k)));
+        let mut configs: Vec<String> = settings.collect();
+        configs.push(configs.join(", "));
+        for settings in configs {
+            let yaml = format!("pcf: {{ policy: {{ {settings} }} }}");
+            let root = serde_yaml::from_str(&yaml).unwrap();
+            let read = [
+                crate::session_ambr_cap::from_config_root(&root).err(),
+                crate::emergency_dnn::from_config_root(&root).err(),
+                crate::udr_required::from_config_root(&root).err(),
+                crate::ue_rules::from_config_root(&root).err(),
+                crate::home_plmn::from_config_root(&root).err(),
+            ];
+            assert_eq!(read, [None, None, None, None, None], "{yaml}");
+        }
+    }
+
     /// #1402: every shipped config states a `pcf.policy.session_ambr_cap` pcfd
     /// accepts, and it is the default `subscribed`.
     fn assert_cap_ok(what: &str, text: &str) {
@@ -18837,3 +18872,7 @@ mod qos_mon_app_tests;
 #[cfg(test)]
 #[path = "af_session_tests.rs"]
 mod af_session_tests;
+
+#[cfg(test)]
+#[path = "ue_rules_tests.rs"]
+mod ue_rules_tests;

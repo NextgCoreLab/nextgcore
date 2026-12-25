@@ -13,6 +13,14 @@
 #   scope       #2883 #2885 #2892  The answer has the NF set, the slice and the offset asked
 #                             for. A period from the past into the future gets 400.
 #   immediate   #2884         With immRep the answer to the subscription has the load.
+#   status      #2889         The NWDAF tells the NRF that it is undiscoverable; its next
+#                             heartbeat makes it registered again. The analytics of the NWDAF
+#                             itself have a share of time for both.
+#   consent     #2893         Without the consent of the first UE its location is refused with
+#                             403. With it, the location is served after the UE registered
+#                             again. When it is taken back, 403 within a minute, and with a
+#                             new consent the history is empty: 204. Up to 10 minutes: an
+#                             answer without a consent is used for a minute.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. The requests are sent in the pod of the NWDAF.
@@ -20,11 +28,14 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="statistics prediction thresholds reporting scope immediate"
+CASES="statistics prediction thresholds reporting scope immediate status consent"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 BASE=http://127.0.0.1:7777
+# --nf-instance-id in nwdaf.yaml
+NWDAF_ID=6b1d7e3c-0000-4000-8000-00000000fdaf
 SUBSCRIPTIONS=/nnwdaf-eventssubscription/v1/subscriptions
+SUPI=imsi-999700000000001
 say() { printf '[scenario] %s\n' "$*"; }
 die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
 [[ "${CASE}" == all || " ${CASES} " == *" ${CASE} "* ]] || die "no case '${CASE}': all ${CASES}"
@@ -149,6 +160,80 @@ print(status, reports, sub["subscriptionId"])' 2>/dev/null)"
   [[ "${got% *}" == "201 [True]" ]] || wrong+="; the subscription gave '${got% *}', want 201 with one report of the load"
   [[ -z "${id}" ]] || send -X DELETE "${BASE}${SUBSCRIPTIONS}/${id}" >/dev/null
   seen="the answer has the load of the AMF"
+}
+
+status() {
+  local got="" want="statusRegistered,statusUndiscoverable"
+  # Again when a heartbeat came in the same second, or the NWDAF was not registered yet.
+  for _ in $(seq 10); do
+    "${K[@]}" exec deploy/nwdaf -c nwdaf -- curl -sS --max-time 20 --http2 -o /dev/null -X PATCH \
+      --cacert /etc/nextgcore/certs/ca.crt --cert /etc/nextgcore/certs/nwdaf.crt \
+      --key /etc/nextgcore/certs/nwdaf.key -H 'content-type: application/json-patch+json' --data-raw \
+      '[{"op":"replace","path":"/nfStatus","value":"UNDISCOVERABLE"},{"op":"add","path":"/load","value":1}]' \
+      "https://nrf:7777/nnrf-nfm/v1/nf-instances/${NWDAF_ID}" </dev/null 2>>"${S}/curl.err"
+    sleep "${POLL_SECONDS:-3}"
+    got="$(send -G "${BASE}/nnwdaf-analyticsinfo/v1/analytics" --data-urlencode event-id=NF_LOAD \
+      --data-urlencode "event-filter={\"nfInstanceIds\":[\"${NWDAF_ID}\"]}" | tee "${S}/status.txt" | python3 -c '
+import json, sys
+body, status = sys.stdin.read().rstrip("\n").rsplit("\n", 1)
+shares = json.loads(body)["nfLoadLevelInfos"][0]["nfStatus"] if status == "200" else {}
+print(",".join(sorted(shares)) if sum(shares.values()) <= 100 else "more than 100 %")' 2>/dev/null)"
+    [[ "${got}" != "${want}" ]] || break
+  done
+  [[ "${got}" == "${want}" ]] || wrong+="; the status is '${got}', want ${want}"
+  seen="a share of time registered and one undiscoverable"
+}
+
+# location: of the first UE, "<status> <the cells or the cause>".
+location() {
+  send -G "${BASE}/nnwdaf-analyticsinfo/v1/analytics" --data-urlencode event-id=UE_MOBILITY \
+    --data-urlencode "tgt-ue={\"supis\":[\"${SUPI}\"]}" | tee "${S}/location.txt" | python3 -c '
+import json, sys
+body, status = sys.stdin.read().rstrip("\n").rsplit("\n", 1)
+d = json.loads(body) if body.strip() else {}
+cells = {i["loc"]["nrLocation"]["ncgi"]["nrCellId"] for m in d.get("ueMobs", []) for i in m["locInfos"]}
+print(status, d.get("cause") or ",".join(sorted(cells)) or "-")' 2>/dev/null
+}
+# location_is WANT: location, once it is WANT, for two minutes at most.
+location_is() {
+  local got="" end=$(($(date +%s) + ${WAIT_SECONDS:-120}))
+  while :; do
+    got="$(location)"
+    # shellcheck disable=SC2053  # WANT is a pattern
+    [[ "${got}" != $1 && "$(date +%s)" -lt "${end}" ]] || break
+    sleep "${POLL_SECONDS:-5}"
+  done
+  printf '%s' "${got}"
+}
+record() { # UPDATE: of the first UE in the database
+  local pod
+  pod="$("${K[@]}" get pod -l app.kubernetes.io/name=mongodb -o jsonpath='{.items[0].metadata.name}')"
+  "${K[@]}" exec "${pod:-none}" -- mongosh --quiet nextgcore --eval \
+    "print('matched ' + db.subscribers.updateOne({imsi: '${SUPI#imsi-}'}, $1).matchedCount)" </dev/null >"${S}/record.txt" 2>&1
+  grep -q '^matched 1$' "${S}/record.txt"
+}
+
+consent() {
+  local got refused="403 USER_CONSENT_NOT_GRANTED"
+  record '{$unset: {user_consent: 1}}' || { wrong+="; the database is not changed: $(tail -1 "${S}/record.txt")"; return; }
+  got="$(location_is "${refused}")"
+  [[ "${got}" == "${refused}" ]] || wrong+="; without a consent '${got}', want ${refused}"
+  record "{\$set: {user_consent: {ANALYTICS: 'CONSENT_GIVEN'}}}" || wrong+="; the consent is not in the database"
+  got="$(location_is '20*')"
+  [[ "${got}" == 20* ]] || wrong+="; with a consent '${got}', want 204 until the UE is seen"
+  "${K[@]}" rollout restart deployment/ue >/dev/null && "${K[@]}" rollout status deployment/ue --timeout=180s >/dev/null \
+    || wrong+="; the UE did not start again"
+  got="$(location_is '200 0*')"
+  [[ "${got}" == "200 0"* ]] || wrong+="; the UE registered with a consent, and its location is '${got}', want 200 and a cell"
+  sleep "${SETTLE_SECONDS:-10}" # until the UDR tells the UDM of changes
+  record "{\$set: {user_consent: {ANALYTICS: 'CONSENT_NOT_GIVEN'}}}" || wrong+="; the consent is not taken back"
+  got="$(location_is "${refused}")"
+  [[ "${got}" == "${refused}" ]] || wrong+="; after the consent was taken back '${got}', want ${refused}"
+  record "{\$set: {user_consent: {ANALYTICS: 'CONSENT_GIVEN'}}}" || wrong+="; the consent is not given again"
+  got="$(location_is '20*')"
+  [[ "${got}" == "204 -" ]] || wrong+="; given again '${got}', want 204: the history is gone"
+  record '{$unset: {user_consent: 1}}' || wrong+="; the consent is not removed"
+  seen="the location with the consent only, and no history after it was taken back"
 }
 
 "${K[@]}" rollout status deployment/nwdaf --timeout=180s >/dev/null || die "nwdaf did not become ready"

@@ -39,6 +39,9 @@ pub mod onnx_export; // issue #109: export the active model as an ONNX artefact
                      // the `onnx-model` feature.
 pub mod model_store; // nextgsim#468: versioned, content-addressed model artefacts
 pub mod onnx_model; // issue #26: zero-dep ONNX LinearRegressor subset backend
+/// The location of a UE is stored only with the consent of its user (#2893).
+#[cfg(feature = "amf-mobility")]
+pub mod user_consent;
 
 #[cfg(test)]
 mod first_report_tests;
@@ -59,6 +62,8 @@ pub mod model_refit;
 /// nextgsim#468: the AnLF model client (demo d441e-model-retrain).
 #[cfg(feature = "demo-d441e-model-retrain")]
 pub mod model_retrain;
+#[cfg(test)]
+mod nf_status_tests;
 /// nextgsim#465: USER_DATA_CONGESTION from RAN cell reports.
 #[cfg(feature = "demo-d441a-congestion-loop")]
 pub mod ran_congestion;
@@ -301,6 +306,12 @@ fn oauth2_callback_exemptions_from(
         route(amf_mobility::CALLBACK_SEGMENT),
         |cb| amf_mobility::holds_callback_token(cb.token),
     ));
+    #[cfg(feature = "amf-mobility")]
+    list.push(OAuth2CallbackExemption::new(
+        "POST",
+        route(user_consent::CALLBACK_SEGMENT),
+        |cb| user_consent::holds_callback_token(cb.token),
+    ));
     #[cfg(feature = "demo-d441a-congestion-loop")]
     list.push(OAuth2CallbackExemption::new(
         "POST",
@@ -521,6 +532,10 @@ async fn main() -> Result<()> {
             .to_string();
 
     nwdaf_context_init(nf_instance_id.clone(), args.max_subscriptions);
+    // #2893: a malformed value fails start-up.
+    #[cfg(feature = "amf-mobility")]
+    let consent_required =
+        user_consent::required_from_root(&config_root).map_err(|e| anyhow::anyhow!("{e}"))?;
     // #1428: bound the per-SUPI UE mobility history (least recently reported
     // evicted). A malformed value fails start-up.
     #[cfg(feature = "amf-mobility")]
@@ -847,6 +862,12 @@ async fn main() -> Result<()> {
     #[cfg(feature = "amf-mobility")]
     {
         if amf_mobility_plan.serves() {
+            if consent_required {
+                let ctx = nwdaf_self();
+                let gate = user_consent::require(&ctx, &args.nrf_uri, &sbi_base);
+                user_consent::spawn_refresh(ctx, gate);
+                log::info!("ue-mobility: only UEs whose user agreed (nwdaf.user_consent.required)");
+            }
             amf_mobility::spawn_subscriber(
                 args.nrf_uri.clone(),
                 sbi_base.clone(),
@@ -916,6 +937,9 @@ async fn main() -> Result<()> {
     if let Some(server) = &fl_server {
         server.shutdown().await;
     }
+
+    // #2895: the NRF does not notify an NWDAF that is gone.
+    nrf_collector::unsubscribe_nf_status(&nwdaf_self()).await;
 
     // #235: NFDeregister (TS 29.510 5.2.2.2.3) BEFORE the listener goes
     // away, so the NRF stops handing this profile to consumers instead of
@@ -1093,6 +1117,15 @@ async fn nwdaf_sbi_request_handler_with(
             match method {
                 "POST" => amf_mobility::handle_location_notify(&nwdaf_self(), token, &request),
                 _ => send_method_not_allowed(method, "amf-location-notify/{token}"),
+            }
+        }
+
+        // #2893: Nudm_SDM_Notification of a change of the user consent.
+        #[cfg(feature = "amf-mobility")]
+        ["nnwdaf-callback", "v1", segment, token] if *segment == user_consent::CALLBACK_SEGMENT => {
+            match method {
+                "POST" => user_consent::handle_change(&nwdaf_self(), token, &request),
+                _ => send_method_not_allowed(method, "sdm-notify/{token}"),
             }
         }
 
@@ -3258,7 +3291,10 @@ mod callback_oauth2_1421_tests {
         #[allow(unused_mut)]
         let mut want = vec!["POST /nnwdaf-callback/v1/nf-status-notify/{token}"];
         #[cfg(feature = "amf-mobility")]
-        want.push("POST /nnwdaf-callback/v1/amf-location-notify/{token}");
+        {
+            want.push("POST /nnwdaf-callback/v1/amf-location-notify/{token}");
+            want.push("POST /nnwdaf-callback/v1/sdm-notify/{token}");
+        }
         #[cfg(feature = "demo-d441a-congestion-loop")]
         want.push("POST /nnwdaf-callback/v1/amf-ues-in-area-notify/{token}");
         #[cfg(feature = "demo-d441e-model-retrain")]

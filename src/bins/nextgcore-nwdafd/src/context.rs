@@ -1152,6 +1152,9 @@ pub struct NwdafContext {
     /// change of the ML-provision subscriptions, with only the outer lock held.
     #[cfg(feature = "hfl")]
     fl_server: std::sync::OnceLock<std::sync::Arc<crate::fl::server::Server>>,
+    /// #2893: set when the analytics of a UE need the consent of its user.
+    #[cfg(feature = "amf-mobility")]
+    consent_gate: std::sync::OnceLock<Arc<crate::user_consent::ConsentGate>>,
     /// Next internal ID generator
     next_id: AtomicUsize,
     /// Maximum subscriptions
@@ -1202,6 +1205,8 @@ impl NwdafContext {
             model_store: Mutex::new(crate::model_store::ModelStore::new()),
             #[cfg(feature = "hfl")]
             fl_server: std::sync::OnceLock::new(),
+            #[cfg(feature = "amf-mobility")]
+            consent_gate: std::sync::OnceLock::new(),
             next_id: AtomicUsize::new(1),
             max_subscriptions: 0,
             initialized: AtomicBool::new(false),
@@ -1214,6 +1219,17 @@ impl NwdafContext {
             #[cfg(feature = "sensing")]
             sensing_ingested_total: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(feature = "amf-mobility")]
+    pub(crate) fn set_consent_gate(&self, gate: Arc<crate::user_consent::ConsentGate>) {
+        let _ = self.consent_gate.set(gate);
+    }
+
+    /// `None` when no consent is required.
+    #[cfg(feature = "amf-mobility")]
+    pub(crate) fn consent_gate(&self) -> Option<Arc<crate::user_consent::ConsentGate>> {
+        self.consent_gate.get().cloned()
     }
 
     pub fn init(&mut self, max_subscriptions: usize) {
@@ -1498,6 +1514,13 @@ impl NwdafContext {
         if let Ok(mut slot) = self.nrf_collector_config.write() {
             *slot = Some(config);
         }
+    }
+
+    /// Stop the collector: it does not subscribe again. What it had is returned (#2895).
+    pub fn disarm_nrf_collector(&self) -> Option<(NrfCollectorConfig, NrfStatusSubscription)> {
+        let config = self.nrf_collector_config.write().ok()?.take();
+        let subscription = self.nrf_status_subscription.write().ok()?.take();
+        config.zip(subscription)
     }
 
     pub fn is_initialized(&self) -> bool {

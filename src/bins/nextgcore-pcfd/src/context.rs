@@ -613,6 +613,9 @@ pub struct PcfSess {
     /// ([`crate::rule_status`]). `#[serde(default)]` for older snapshots.
     #[serde(default)]
     pub rule_status: crate::rule_status::RuleStatus,
+    /// #2848: the PCC rules the UE asked for. `#[serde(default)]` for older snapshots.
+    #[serde(default)]
+    pub ue_rules: crate::ue_rules::UeRules,
     /// #2854: what the SMF has yet to confirm removing. `#[serde(default)]` for older
     /// snapshots.
     #[serde(default)]
@@ -647,6 +650,11 @@ pub struct PcfSess {
     /// loads as `None` rather than failing the whole record.
     #[serde(default)]
     pub access_type: Option<AccessType>,
+    /// #2876: the `ratType` and the `servingNetwork` last seen, as the SMF gave them.
+    #[serde(default)]
+    pub rat_type: Option<String>,
+    #[serde(default)]
+    pub serving_network: Option<serde_json::Value>,
     /// The UDR's `SmPolicyDnnData` for this session's S-NSSAI and DNN, as last read
     /// over Nudr_DataRepository (TS 29.519 §5.2).
     ///
@@ -792,6 +800,7 @@ impl PcfSess {
             af_qos_mon: Vec::new(),
             qos_mon_provisioned: false,
             rule_status: Default::default(),
+            ue_rules: Default::default(),
             sm_removals: Default::default(),
             af_outcomes: Default::default(),
             sm_notify_order: Default::default(),
@@ -799,6 +808,8 @@ impl PcfSess {
             policy_triggers: Vec::new(),
             sm_packet_delay_failure_report: false,
             access_type: None,
+            rat_type: None,
+            serving_network: None,
             policy_dnn_data: None,
             tsc_containers: Default::default(),
             origination_ms: None,

@@ -1,0 +1,19 @@
+# What the steps of tls.sh must see, in their order.
+#
+# STEP      the step, also the name of its case
+# SERVED    the certificate that a new connection gets, by its serial number
+# METRIC    the certificate whose end nextgcore_sbi_certificate_not_after_seconds has
+# GOOD, OTHER, NEW    the answer to a client: 200, or 000 if TLS refuses it. `good` and
+#           `other` are of the first client CA, `new` is of the second one
+#
+# STEP     SERVED METRIC GOOD OTHER NEW
+start      1      1      200  200   000
+# server.crt is the new one, server.key still the old one.
+half       1      1      200  200   000
+renewed    2      2      200  200   000
+# `other` is on the revocation list, then half of the list is there: the NF keeps the one it had.
+revoked    2      2      200  000   000
+half-list  2      2      200  000   000
+# Both client CAs, then the second one alone.
+both-cas   2      2      200  000   200
+new-ca     2      2      000  000   200

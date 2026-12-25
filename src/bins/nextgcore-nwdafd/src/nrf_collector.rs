@@ -247,6 +247,36 @@ pub async fn subscribe_nf_status(ctx: &Arc<RwLock<NwdafContext>>) {
     }
 }
 
+/// How long the shutdown waits for the NRF to delete the subscription (#2895).
+const UNSUBSCRIBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Delete the subscription at the NRF and stop the collector: NFStatusUnSubscribe, TS 29.510
+/// §5.2.2.7 (#2895). When it fails, the subscription ends with its validity time.
+pub async fn unsubscribe_nf_status(ctx: &Arc<RwLock<NwdafContext>>) {
+    let held = ctx.read().ok().and_then(|g| g.disarm_nrf_collector());
+    let Some((config, subscription)) = held else {
+        return;
+    };
+    let base = parse_notify_uri(&config.nrf_uri).map(|(_, _, base)| base);
+    let client = crate::notification_dispatcher::nrf_client(&config.nrf_uri);
+    let (Some(base), Some(client)) = (base, client) else {
+        return;
+    };
+    let path = format!(
+        "{}/nnrf-nfm/v1/subscriptions/{}",
+        base.trim_end_matches('/'),
+        subscription.subscription_id
+    );
+    match tokio::time::timeout(UNSUBSCRIBE_TIMEOUT, client.delete(&path)).await {
+        Ok(Ok(answer)) if (200..300).contains(&answer.status) => {
+            log::info!("NRF NFStatusUnSubscribe done")
+        }
+        Ok(Ok(answer)) => log::warn!("NRF NFStatusUnSubscribe: status {}", answer.status),
+        Ok(Err(e)) => log::warn!("NRF NFStatusUnSubscribe failed: {e}"),
+        Err(_) => log::warn!("NRF NFStatusUnSubscribe: no answer in time"),
+    }
+}
+
 /// The NF instances the NRF notified of while their profiles are read (#2894).
 #[derive(Debug, Default)]
 pub struct NrfReads(std::sync::Mutex<(u32, HashSet<String>)>);
@@ -405,6 +435,8 @@ struct ParsedNfStatusNotification {
     /// The effective new `/load` from `profileChanges` (add/replace), and
     /// whether a `/load` remove was seen.
     load_change: Option<LoadChange>,
+    /// The new `/nfStatus` from `profileChanges` (#2889).
+    status_change: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -558,9 +590,14 @@ fn parse_notification_data(
     // Walk profileChanges for `/load` items (TS 29.510 ChangeItem: op, path,
     // newValue). Later items win. A malformed newValue on /load fails closed.
     let mut load_change = None;
+    let mut status_change = None;
     if let Some(changes) = profile_changes {
         for item in changes {
             let path = item.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if path == "/nfStatus" {
+                let status = item.get("newValue").and_then(Value::as_str);
+                status_change = status.map(String::from).or(status_change);
+            }
             if path != "/load" {
                 continue;
             }
@@ -586,6 +623,7 @@ fn parse_notification_data(
         nf_instance_id,
         profile,
         load_change,
+        status_change,
     })
 }
 
@@ -611,6 +649,10 @@ fn ingest_notification(ctx: &NwdafContext, parsed: &ParsedNfStatusNotification) 
     // Update the cached profile metadata from nfProfile when present.
     if let Some(meta) = &parsed.profile {
         engine.upsert_nf_meta(id, meta.clone());
+    } else if let (Some(status), Some(meta)) = (&parsed.status_change, engine.nf_meta(id)) {
+        let mut updated = meta.clone();
+        updated.nf_status = status.clone();
+        engine.upsert_nf_meta(id, updated);
     }
 
     // Determine the effective new load: profileChanges `/load` wins over the

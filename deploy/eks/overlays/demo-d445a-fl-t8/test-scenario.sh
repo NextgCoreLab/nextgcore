@@ -188,6 +188,8 @@ sys.exit(not yaml.safe_load(open(sys.argv[1]))["nef"].get("sbi", {}).get("oauth2
             *"-X DELETE"*) code=404; [[ "${WRONG}" != delete ]] || code=204 ;;
             *garbage*) code=401; [[ "${WRONG}" != verify ]] || code=201 ;;
             *token-nnef-ueid*) code=403; [[ "${WRONG}" != scope ]] || code=201 ;;
+            *ROAMING_STATUS*) code=500 more='{"cause":"EVENT_UNSUPPORTED"}'; [[ "${WRONG}" != unserved ]] || code=400 ;;
+            *'supportedFeatures\":\"1\"'*) code=400 more='{"cause":"EVENT_FEATURE_MISMATCH"}'; [[ "${WRONG}" != mismatch ]] || code=201 ;;
             *token-nnef-eventexposure*) name=""
               if ! python3 "${work}/nef-has.py" "${S}/nef-now.yaml" af_policy "${AF2}"; then name=AF
               elif [[ "$*" != */d445a-gates/* ]]; then name=scsAsId
@@ -197,7 +199,7 @@ sys.exit(not yaml.safe_load(open(sys.argv[1]))["nef"].get("sbi", {}).get("oauth2
                 code=403; [[ "${WRONG}" == unnamed ]] || echo "create refused: ${name} not covered by nef.af_policy" >>"${S}/nef.log"
               else code=201 more="$(sed -nE 's/^data = "(.*)"$/\1/p' <<<"${text}" | sed 's/\\"/"/g')"
               python3 "${work}/nef-has.py" "${S}/nef-now.yaml" cell_location_afs "${AF2}" || more="${more//CGI_ECGI/TA_RA}"
-              [[ "${WRONG}" == features ]] || more="${more/C0000800/40000000}"
+              [[ "${WRONG}" == features ]] || more="${more/C0000804/40000004}"
               [[ "${WRONG}" != accuracy ]] || more="${more//CGI_ECGI/TA_RA}"
               [[ "${more}" != *'"maximumNumberOfReports":1}'* ]] || id=s-once
               [[ "${more}" == *'"maximumNumberOfReports"'* || "${WRONG}" == endless ]] || code=400; fi ;;
@@ -209,14 +211,14 @@ sys.exit(not yaml.safe_load(open(sys.argv[1]))["nef"].get("sbi", {}).get("oauth2
     d445a_location "${S}"; cmp "${S}/nef-now.yaml" "${S}/nef-on.yaml" || gate FAIL "the config is not put back" )
 }
 WRONG=none; location >"${work}/rows"
-[[ "$(grep -c '^PASS' "${work}/rows")" == 20 && "$(wc -l <"${work}/rows" | tr -d ' ')" == 20 ]] \
+[[ "$(grep -c '^PASS' "${work}/rows")" == 21 && "$(wc -l <"${work}/rows" | tr -d ' ')" == 21 ]] \
   && ok "the monitoring checks pass on right answers" || not_ok "the monitoring checks: $(cat "${work}/rows")"
 for WRONG in verify:1 scope:1 cell:1 ennb1:1 ta:2 delete:1 accuracy:1 silent:4 once:1 endless:1 \
-    unread:1 anyread:1 unlisted:1 anylist:1 features:1 \
+    unread:1 anyread:1 unlisted:1 anylist:1 features:1 unserved:1 mismatch:1 \
     AF:1 scsAsId:1 event:1 subscriber:2 unnamed:5 leak:1 \
     open:3 anyscope:3 refused:3 foreign:1; do
   fails="${WRONG#*:}" WRONG="${WRONG%:*}"; location >"${work}/rows"
-  [[ "$(grep -c '^FAIL' "${work}/rows")" == "${fails}" && "$(wc -l <"${work}/rows" | tr -d ' ')" == 20 ]] \
+  [[ "$(grep -c '^FAIL' "${work}/rows")" == "${fails}" && "$(wc -l <"${work}/rows" | tr -d ' ')" == 21 ]] \
     && ok "a wrong answer (${WRONG}) fails its row" || not_ok "${WRONG}: $(cat "${work}/rows")"
 done
 # d445a_qos with nefd's answers from here; WRONG names one that is not right.

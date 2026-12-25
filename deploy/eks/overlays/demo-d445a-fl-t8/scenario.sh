@@ -748,8 +748,9 @@ PY
   local has
   report cell CGI_ECGI '' '"accuracy": ?"CGI_ECGI"' 'cellId trackingAreaId' 'nrLocation userLocation'
   local first="${at}"
-  # Of the features offered (32, 31 and 12) the NEF has one, enNB1 (nextgcore#3020).
-  report cell-ennb1 CGI_ECGI ',"supportedFeatures":"C0000800"' '"supportedFeatures": ?"40000000"' 'userLocation nrLocation' 'cellId'
+  # Of the features offered (32, 31, 12 and 3) the NEF has two, enNB1 and
+  # Location_notification (nextgcore#3020), and the event needs the second (nextgcore#3021).
+  report cell-ennb1 CGI_ECGI ',"supportedFeatures":"C0000804"' '"supportedFeatures": ?"40000004"' 'userLocation nrLocation' 'cellId'
   [[ -z "${at}" ]] || monitoring "${own}" DELETE "${at}" >/dev/null
   report ta TA_RA '' '"accuracy": ?"TA_RA"' 'trackingAreaId' 'cellId nrCellId nrLocation'
   [[ -z "${at}" ]] || monitoring "${own}" DELETE "${at}" >/dev/null
@@ -762,6 +763,14 @@ PY
   r="$(status "$(monitoring "${own}" POST "${subs}" "${body/,\"maximumNumberOfReports\":100/}")")"
   if [[ "${r}" == 400 ]]; then gate PASS "monitoring request without an end: 400"
   else gate FAIL "monitoring request without an end: ${r}, want 400"; fi
+  # An event the NEF does not serve, and one whose feature the AF leaves out (nextgcore#3021).
+  why=""
+  r="$(monitoring "${own}" POST "${subs}" "${body/LOCATION_REPORTING/ROAMING_STATUS}")"
+  { [[ "$(status "${r}")" == 500 ]] && grep -q EVENT_UNSUPPORTED <<<"${r}"; } || why+=" an unserved event $(status "${r}");"
+  r="$(monitoring "${own}" POST "${subs}" "$(wanted TA_RA none ',"supportedFeatures":"1"')")"
+  { [[ "$(status "${r}")" == 400 ]] && grep -q EVENT_FEATURE_MISMATCH <<<"${r}"; } || why+=" a missing feature $(status "${r}");"
+  if [[ -z "${why}" ]]; then gate PASS "an unserved event: 500, a missing feature: 400"
+  else gate FAIL "monitoring event answers:${why}"; fi
   # Its AF reads it, alone and in the list; without the AF's token it is not there (nextgcore#3022).
   why=""
   r="$(monitoring "${own}" GET "${first:-/none}")"

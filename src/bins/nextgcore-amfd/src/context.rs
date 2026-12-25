@@ -776,6 +776,13 @@ pub enum PositioningDlKind {
         slpp_pdu: Vec<u8>,
         lcs_correlation_id: Option<String>,
     },
+    /// Location services message → UE (N1, DL NAS Transport with payload container type
+    /// "Location services message container"), with the LCS correlation id of the LMF as
+    /// the routing information (TS 24.501 §5.4.5.3.2 case k, #3328).
+    LcsToUe {
+        message: Vec<u8>,
+        lcs_correlation_id: String,
+    },
     /// UPDP message (e.g. MANAGE UE POLICY COMMAND, TS 24.501 Annex D) → UE
     /// (N1, DL NAS Transport with payload container type "UE policy
     /// container" 0x05, TS 24.501 §9.11.3.40). Wave-6 E5: the PCF pushes it
@@ -5351,6 +5358,8 @@ pub struct AmfUe {
     /// with access identity 1, 2 or 11-15 use exactly these, i.e. a "UE configured for
     /// high priority access". Rewritten by every INITIAL UE MESSAGE.
     pub priority_access_cause: bool,
+    /// The same for the cause `emergency` (#3281).
+    pub emergency_access_cause: bool,
     /// #1222: the UDM's AM data marks the subscriber for MPS (`mpsPriority`) or MCX
     /// (`mcsPriority`) (TS 29.503 §6.1.6.2.4).
     pub priority_subscription: bool,
@@ -5507,6 +5516,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("unauthenticated_emergency", &self.unauthenticated_emergency);
         d.field("redcap_indication", &self.redcap_indication);
         d.field("priority_access_cause", &self.priority_access_cause);
+        d.field("emergency_access_cause", &self.emergency_access_cause);
         d.field("priority_subscription", &self.priority_subscription);
         d.field("snpn_nid", &self.snpn_nid);
         d.field("cag_id", &self.cag_id);
@@ -6095,6 +6105,7 @@ impl AmfUe {
             unauthenticated_emergency: false,
             redcap_indication: false,
             priority_access_cause: false,
+            emergency_access_cause: false,
             priority_subscription: false,
             snpn_nid: None,
             cag_id: None,

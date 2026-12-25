@@ -42,6 +42,7 @@
 pub mod binding; // Binding and Routing Binding Indications (TS 29.500 §6.12, #2385)
 pub mod callback_auth; // callback routes authenticated by their own token, not a bearer (#1421)
 pub mod cca_x5c; // The CCA's x5c chain and its NF-Instance-ID binding (issue #393)
+pub mod cert_reload; // a listener uses renewed TLS files without a restart (#2929)
 pub mod constants;
 pub mod context;
 pub mod datetime; // TS 29.571 DateTime <-> epoch seconds (issue #94)
@@ -70,6 +71,7 @@ pub mod peer_cert; // NF identity from a verified TLS peer certificate (issue #1
 #[cfg(feature = "6g-extensions")]
 pub mod pubsub;
 pub mod resource_scope; // resource/operation-level OAuth2 scopes, both ends (#1811)
+pub mod revocation; // certificate revocation lists for TLS peers (#2928)
 pub mod scp;
 pub mod security;
 pub mod sweep; // one bounded per-peer sweep for refresh/renew/release passes (#2186)
@@ -78,6 +80,7 @@ pub mod throttle; // less traffic to a producer that answers 503 or 429 (#2922)
 pub mod tls;
 pub mod types; // Event-driven pub-sub (B6.1)
 pub mod uri_encode; // Percent-encoding for URI queries and form bodies (issue #101)
+pub mod user_consent; // the user consent at the UDM, read and followed (#2893, #2906)
 
 pub mod client;
 pub mod client_cache; // at most so many clients, the least used one dropped (#2921)

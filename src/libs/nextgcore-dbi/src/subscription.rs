@@ -572,6 +572,19 @@ pub(crate) fn parse_subscription_document(document: &Document) -> NextgcoreSubsc
         _ => None,
     };
 
+    // #3355: what is not clearly a consent is none.
+    if let Ok(consent) = document.get_document(NEXTGCORE_USER_CONSENT_STRING) {
+        let of_purpose = |(purpose, given): (&String, &mongodb::bson::Bson)| {
+            let given = if given.as_str() == Some("CONSENT_GIVEN") {
+                "CONSENT_GIVEN"
+            } else {
+                "CONSENT_NOT_GIVEN"
+            };
+            (purpose.clone(), given.to_string())
+        };
+        subscription_data.user_consent = consent.iter().map(of_purpose).collect();
+    }
+
     // Parse slice array
     parse_subscribed_slices(document, &mut subscription_data);
 

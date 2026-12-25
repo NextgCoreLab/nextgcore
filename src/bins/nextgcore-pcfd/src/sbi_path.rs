@@ -519,6 +519,13 @@ pub(crate) fn record_rule_reports(sm_policy_id: &str, reports: &[RuleReport], wh
     let failed = ctx.sess_modify(id, |sess| {
         let failed = crate::af_events::newly_failed(&sess.rule_status, reports);
         sess.rule_status.record(reports);
+        // #2848: the UE did not get what it asked for.
+        let inactive = reports.iter().filter(|r| r.rule_status == "INACTIVE");
+        let inactive = inactive
+            .flat_map(|r| r.pcc_rule_ids.clone())
+            .collect::<Vec<_>>();
+        let of_ue = sess.ue_rules.forget(&inactive);
+        sess.rule_status.forget(&of_ue);
         failed
     });
     drop(ctx);
