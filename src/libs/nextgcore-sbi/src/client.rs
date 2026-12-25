@@ -1503,9 +1503,9 @@ impl SbiClient {
             }
             None if self.retry.max_attempts <= 1 => {
                 // Fast path: a single attempt, no retry loop, no request clone.
-                self.send_following_redirects(request, moved_to).await
+                Box::pin(self.send_following_redirects(request, moved_to)).await
             }
-            None => self.send_with_retry(request, moved_to).await,
+            None => Box::pin(self.send_with_retry(request, moved_to)).await,
         }
     }
 
@@ -1975,20 +1975,18 @@ impl SbiClient {
     ) -> SbiResult<SbiResponse> {
         if let Some(scps) = &self.config.scps {
             let origin = target.map_or_else(|| self.config.base_uri(), ConnectTarget::base_uri);
-            // Boxed: only an NF behind an SCP pays for it.
+            // Boxed, as below.
             return Box::pin(self.send_through(scps, request, &origin, deadline)).await;
         }
-        match target {
+        let (pooled, connection) = match target {
             None => {
                 let (slot, connection) = self.get_connection(deadline).await?;
-                self.exchange(request, Some((self, slot)), connection, deadline)
-                    .await
+                (Some((self, slot)), connection)
             }
-            Some(t) => {
-                let connection = self.before(deadline, self.connect_to(t)).await?;
-                self.exchange(request, None, connection, deadline).await
-            }
-        }
+            Some(t) => (None, self.before(deadline, self.connect_to(t)).await?),
+        };
+        // Boxed: every request of an NF carries this future, often deep in its own stack.
+        Box::pin(self.exchange(request, pooled, connection, deadline)).await
     }
 
     /// [`Self::send_once`] to the producer at `origin` through an SCP. The next one is
