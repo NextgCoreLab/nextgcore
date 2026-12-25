@@ -19,7 +19,8 @@ cat >"${T}/bin/kubectl" <<'STUB'
 #!/usr/bin/env python3
 """kubectl of the self-test. STUB_BREAK: rollout, or how the DCCF is wrong: off (coordination
 off), accepts (201 whatever the source), shares (by event only), alone (never shares), leaks
-(no DELETE at the AMF), old-name (of the context service), old-list (of the consumers)."""
+(no DELETE at the AMF), old-name (of the context service), old-list (of the consumers),
+joins (shares requests for one report), ignores (takes formatInstruct)."""
 import json, os, sys
 STATE, BREAK = os.environ['STUB_STATE'], os.environ['STUB_BREAK']
 state = json.load(open(STATE)) if os.path.exists(STATE) else {
@@ -62,8 +63,12 @@ if BREAK != 'accepts':
         answer(501)
     if 'targetNfId' in body:
         answer(400)
+    if 'formatInstruct' in body and BREAK != 'ignores':
+        answer(501)
 state['made'] += 1
 key = {'shares': 'one', 'alone': str(state['made'])}.get(BREAK) or body['dataSub'].get('amfDataSub', {}).get('supi', '')
+if 'maxReports' in body['dataSub'].get('amfDataSub', {}).get('options', {}) and BREAK not in ('shares', 'joins'):
+    key += f'-{state["made"]}'
 state['log'].append('[DCCF] ' + ('reusing' if key in state['subs'].values() else 'created') + ' producer subscription on amf for {"LOCATION_REPORT"}')
 state['subs'][str(state['made'])] = key
 answer(201, f'/ndccf-datamanagement/v1/subscriptions/{state["made"]}')
@@ -74,8 +79,8 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" \
     OUT="${T}/$1" POLL_SECONDS=0 "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 3 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
-for c in registered collect refused; do
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 4 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+for c in registered collect refused ends; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -85,9 +90,11 @@ while read -r fault cases; do
   [[ "$(sed -n 's/^FAIL \([a-z]*\):.*/\1/p' "${T}/bad-${fault}/log" | xargs)" == "${cases}" ]] \
     && ok "${fault} fails ${cases}" || { nok "${fault} fails ${cases}"; cat "${T}/bad-${fault}/log"; }
 done <<'FAULTS'
-off registered collect refused
-accepts refused
-shares collect
+off registered collect refused ends
+accepts refused ends
+shares collect ends
+joins ends
+ignores ends
 alone collect
 leaks collect
 old-name registered

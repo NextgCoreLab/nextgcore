@@ -509,6 +509,7 @@ async fn main() -> Result<()> {
         Some(coordination) => {
             coordination::enable_coordination(coordination);
             tokio::spawn(coordination::sweep_profiles_forever());
+            tokio::spawn(end_windows_forever());
         }
         None => log::warn!(
             "coordination is off (--coordination, DCCF_COORDINATION, dccf.coordination): this \
@@ -804,28 +805,51 @@ fn bad_request(detail: &str, cause: &str) -> SbiResponse {
     nextgcore_sbi::server::send_bad_request(detail, Some(cause))
 }
 
-/// Parse and validate a subscribe/update body.
+/// Parse and validate a subscribe body, or an update body of the subscription `stored`.
 ///
 /// The error is boxed: `SbiResponse` is ~300 bytes, and a `Result` whose `Err`
 /// dwarfs its `Ok` makes every caller pay for the failure path
 /// (`clippy::result_large_err`). Same shape as eesd's `parse_json_body`.
 #[allow(clippy::result_large_err)]
-fn parse_subsc(req: &SbiRequest) -> Result<data_mgmt::DataManagementSubsc, Box<SbiResponse>> {
+fn parse_subsc(
+    req: &SbiRequest,
+    stored: Option<&data_mgmt::DataManagementSubsc>,
+) -> Result<data_mgmt::DataManagementSubsc, Box<SbiResponse>> {
     let Some(body) = req.http.content.as_deref().filter(|b| !b.trim().is_empty()) else {
         return Err(Box::new(bad_request(
             "A request body is required (NnwdafDataManagementSubsc)",
             "MANDATORY_IE_MISSING",
         )));
     };
-    let sub: data_mgmt::DataManagementSubsc = serde_json::from_str(body).map_err(|e| {
+    let unparseable = |e: serde_json::Error| {
         Box::new(bad_request(
             &format!("Unparseable NnwdafDataManagementSubsc: {e}"),
             "INVALID_MSG_FORMAT",
         ))
-    })?;
+    };
+    let raw: serde_json::Value = serde_json::from_str(body).map_err(unparseable)?;
+    let unsupported = data_mgmt::unsupported_attribute(&raw);
+    let sub: data_mgmt::DataManagementSubsc = serde_json::from_value(raw).map_err(unparseable)?;
     sub.validate()
         .map_err(|e| Box::new(bad_request(e.detail(), "MANDATORY_IE_MISSING")))?;
-    Ok(sub)
+    // #2905: a 201 would tell the consumer that these are done.
+    if let Some(name) = unsupported {
+        let why = format!("{name} is not supported by this DCCF");
+        return Err(Box::new(coordination::Refusal::Unsupported(why).response()));
+    }
+    match sub.check_window(epoch_now(), stored) {
+        Ok(()) => Ok(sub),
+        Err(data_mgmt::WindowError::Past) => {
+            let why = "timePeriod is in the past, and this DCCF has no source of old data";
+            Err(Box::new(
+                coordination::Refusal::Unsupported(why.to_string()).response(),
+            ))
+        }
+        Err(data_mgmt::WindowError::Incorrect) => Err(Box::new(bad_request(
+            "timePeriod needs a startTime and a later stopTime",
+            "OPTIONAL_IE_INCORRECT",
+        ))),
+    }
 }
 
 /// `POST /ndccf-datamanagement/v1/subscriptions` — subscribe (#112).
@@ -844,7 +868,7 @@ async fn handle_dm_subscribe(req: &SbiRequest) -> SbiResponse {
             Ok(owner) => owner,
             Err(refused) => return *refused,
         };
-    let sub = match parse_subsc(req) {
+    let sub = match parse_subsc(req, None) {
         Ok(s) => s,
         Err(resp) => return *resp,
     };
@@ -884,6 +908,10 @@ async fn handle_dm_subscribe(req: &SbiRequest) -> SbiResponse {
         sub_id: Some(sub_id.clone()),
     };
 
+    // The time window can end from here on, also before the claim is made. A claim
+    // that no subscription uses is then released.
+    let _claim = UnusedClaim::of(&sub_id, &scope);
+
     // TS 23.288 §5A.2: collect once, share to many. A subscription that no data can
     // come for is not kept (#2899): the consumer could not tell it from a source
     // with nothing to say.
@@ -894,6 +922,14 @@ async fn handle_dm_subscribe(req: &SbiRequest) -> SbiResponse {
     }
 
     rollback.disarm();
+    if !dccf_context_has_subscription(&sub_id) {
+        return nextgcore_sbi::server::send_error(
+            500,
+            "Internal Server Error",
+            "The subscription ended while the producer was asked",
+            Some("UNSPECIFIED_NF_FAILURE"),
+        );
+    }
     SbiResponse::created()
         .with_header("Location", format!("{DM_SUBSCRIPTIONS_PATH}/{sub_id}"))
         .with_json_body(&sub)
@@ -954,7 +990,7 @@ async fn handle_dm_update(sub_id: &str, req: &SbiRequest) -> SbiResponse {
     ) {
         return refused;
     }
-    let sub = match parse_subsc(req) {
+    let sub = match parse_subsc(req, Some(&existing.resource)) {
         Ok(s) => s,
         Err(resp) => return *resp,
     };
@@ -1143,7 +1179,7 @@ async fn handle_dm_notify(token: &str, req: &SbiRequest) -> SbiResponse {
         raw.len()
     );
 
-    let Some(targets) = dccf_context_fanout_for_token(token, &notif_scope) else {
+    let Some(targets) = dccf_context_fanout_for_token(token, &notif_scope, epoch_now()) else {
         return send_not_found(
             "no producer subscription holds this callback",
             Some("SUBSCRIPTION_NOT_FOUND"),
@@ -1155,43 +1191,81 @@ async fn handle_dm_notify(token: &str, req: &SbiRequest) -> SbiResponse {
         None => body,
     };
     for (sub_id, notify_uri, notif_corr_id) in targets {
-        let Some((host, port)) = parse_host_port(&notify_uri) else {
-            log::warn!(
-                "[DCCF] subscriber {sub_id} has unparseable notificURI: {notify_uri}",
-                notify_uri = nextgcore_sbi::log_redact::redact_last_segment(&notify_uri)
-            );
-            continue;
-        };
-        let path = notify_uri
-            .trim_start_matches("https://")
-            .trim_start_matches("http://");
-        let path_owned = path
-            .find('/')
-            .map(|i| path[i..].to_string())
-            .unwrap_or_else(|| "/".to_string());
         let notif = data_mgmt::DataManagementNotif::with_data(
             notif_corr_id,
             timestamp.clone(),
             body.clone(),
         );
-        let client = SbiClient::for_peer(&host, port);
-        tokio::spawn(async move {
-            match client.post_json(&path_owned, &notif).await {
-                // The consumer no longer has the subscription (TS 29.500 §6.2.3: a
-                // 404 to a notification should end it, SUBSCRIPTION_NOT_FOUND, and
-                // may for any other 404), so neither does this DCCF.
-                Ok(resp) if resp.status == 404 => {
-                    log::info!("[DCCF] consumer of {sub_id} answered 404; subscription removed");
-                    remove_consumer_subscription(&sub_id).await;
-                }
-                Ok(resp) => {
-                    log::debug!("[DCCF] fanout POST {sub_id} -> status={}", resp.status)
-                }
-                Err(e) => log::warn!("[DCCF] fanout POST {sub_id} failed: {e}"),
-            }
-        });
+        send_to_consumer(sub_id, &notify_uri, notif);
     }
     SbiResponse::no_content()
+}
+
+/// POST `notif` to the consumer of `sub_id`, on a task of its own.
+fn send_to_consumer(sub_id: String, notify_uri: &str, notif: data_mgmt::DataManagementNotif) {
+    let Some((host, port)) = parse_host_port(notify_uri) else {
+        log::warn!(
+            "[DCCF] subscriber {sub_id} has unparseable notificURI: {}",
+            nextgcore_sbi::log_redact::redact_last_segment(notify_uri)
+        );
+        return;
+    };
+    let path = notify_uri
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let path_owned = path
+        .find('/')
+        .map(|i| path[i..].to_string())
+        .unwrap_or_else(|| "/".to_string());
+    let client = SbiClient::for_peer(&host, port);
+    tokio::spawn(async move {
+        match client.post_json(&path_owned, &notif).await {
+            // The consumer no longer has the subscription (TS 29.500 §6.2.3: a
+            // 404 to a notification should end it, SUBSCRIPTION_NOT_FOUND, and
+            // may for any other 404), so neither does this DCCF.
+            Ok(resp) if resp.status == 404 => {
+                log::info!("[DCCF] consumer of {sub_id} answered 404; subscription removed");
+                remove_consumer_subscription(&sub_id).await;
+            }
+            Ok(resp) => {
+                log::debug!("[DCCF] fanout POST {sub_id} -> status={}", resp.status)
+            }
+            Err(e) => log::warn!("[DCCF] fanout POST {sub_id} failed: {e}"),
+        }
+    });
+}
+
+/// How often the subscriptions are looked at for the end of their time window. No data of
+/// after the end is sent in between.
+const WINDOW_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+
+async fn end_windows_forever() {
+    loop {
+        tokio::time::sleep(WINDOW_SWEEP_INTERVAL).await;
+        end_windows(epoch_now());
+    }
+}
+
+/// End the subscriptions whose time window is over at `now` (#2905): the consumer gets a
+/// termination notification, and a producer subscription without a consumer is deleted.
+fn end_windows(now: i64) {
+    for sub in context::dccf_context_take_ended(now) {
+        log::info!("[DCCF] the time window of {} is over", sub.id);
+        let notif = data_mgmt::DataManagementNotif::termination(
+            sub.notif_corr_id,
+            rfc3339_now(),
+            "The time window of the subscription is over",
+        );
+        send_to_consumer(sub.id.clone(), &sub.notify_uri, notif);
+        // A task for each: a producer that does not answer delays no other one.
+        for orphaned in dccf_context_release_producer_subs(&sub.id) {
+            if let Some(uri) = orphaned.resource_uri {
+                spawn_detached(
+                    async move { coordination::delete_producer_subscription(&uri).await },
+                );
+            }
+        }
+    }
 }
 
 /// Current time as an RFC 3339 UTC timestamp, for `notifTimestamp`.
@@ -1201,11 +1275,15 @@ async fn handle_dm_notify(token: &str, req: &SbiRequest) -> SbiResponse {
 /// formats a pre-epoch instant wrongly, or omits the `Z`, produces a `DateTime`
 /// a conformant consumer rejects).
 fn rfc3339_now() -> String {
-    let secs = std::time::SystemTime::now()
+    nextgcore_sbi::datetime::epoch_to_rfc3339_signed(epoch_now())
+}
+
+/// Seconds of the epoch.
+fn epoch_now() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    nextgcore_sbi::datetime::epoch_to_rfc3339_signed(secs)
+        .unwrap_or(0)
 }
 
 /// Parse host and port from a URI string
@@ -2952,10 +3030,10 @@ mod data_management_tests {
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            // The consumer unsubscribes while the create is in flight.
+            // The subscription goes while the create is in flight: no 201 for it.
             let id = context::dccf_context_subscription_ids()[0].clone();
             assert!(remove_consumer_subscription(&id).await);
-            assert_eq!(task.await.expect("joined").status, 201);
+            assert_eq!(task.await.expect("joined").status, 500);
             let mut deleted = false;
             for _ in 0..100 {
                 deleted = seen
@@ -3165,6 +3243,45 @@ mod data_management_tests {
             assert!(profiles::registered_nfs().is_empty());
             assert_eq!(dccf_request_handler(delete()).await.status, 404);
         });
+    }
+
+    /// TS 23.288 §6.2.6.3.6: the NF instance of a profile is the one that registers it,
+    /// at the register and at an update. A set is no instance.
+    #[test]
+    fn a_collection_profile_is_of_the_nf_that_registers_it() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        init();
+        futures_lite_block_on(async {
+            let body = |holder: &str, id: &str| {
+                serde_json::json!({
+                    holder: id,
+                    "anaSub": {"eventSubscriptions": [{"event": "NF_LOAD"}]}
+                })
+                .to_string()
+            };
+            let register = |holder: &str, id: &str| {
+                let post = SbiRequest::post(profiles::PROFILES_PATH)
+                    .with_body(body(holder, id), "application/json");
+                dccf_request_handler(with_1909(post, Some(OWNER_1909), None))
+            };
+            let other = "0b1d2f3a-0000-4000-8000-00000000beef";
+            for holder in ["nwdafId", "adrfId"] {
+                assert_eq!(register(holder, other).await.status, 403, "{holder}");
+            }
+            assert!(profiles::registered_nfs().is_empty());
+            assert_eq!(register("nwdafSetId", "set1").await.status, 201);
+
+            // The same UUID in capitals is the same instance.
+            let created = register("nwdafId", &OWNER_1909.to_uppercase()).await;
+            assert_eq!(created.status, 201);
+            let uri = created.http.get_header("location").expect("Location");
+            let put =
+                SbiRequest::put(uri.clone()).with_body(body("nwdafId", other), "application/json");
+            let put = with_1909(put, Some(OWNER_1909), None);
+            assert_eq!(dccf_request_handler(put).await.status, 403);
+            assert!(!profiles::registered_nfs().contains(other));
+        });
+        profiles::clear();
     }
 }
 
