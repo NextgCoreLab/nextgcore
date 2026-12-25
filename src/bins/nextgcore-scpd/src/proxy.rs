@@ -22,7 +22,7 @@
 //! and the SCP-consumed `3gpp-Sbi-Target-apiRoot` / `3gpp-Sbi-Discovery-*` /
 //! `3gpp-Sbi-Routing-Binding` headers are stripped before forwarding.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,7 +40,8 @@ use crate::cache::BoundedCache;
 use crate::circuit_breaker::CircuitBreaker;
 use crate::consumer_identity::{identify, Consumer, Policy, Refusal};
 use crate::sbi_path::{
-    parse_search_result, rank_nf_service_endpoints, DiscoveryCache, EndpointSelectionError,
+    discovery_cache_key, parse_search_result, rank_nf_service_endpoints, DiscoveryCache,
+    EndpointSelectionError, NfInstanceCandidate, SelectedEndpoint,
 };
 
 /// Default upstream connect timeout (bounded per TS 29.500 §6.11 guidance).
@@ -438,32 +439,22 @@ fn parse_max_forward_hops(value: &str) -> Option<(u32, Option<String>)> {
     Some((count, nodetype))
 }
 
-/// Map a received `3gpp-Sbi-Discovery-<x>` header name to its nnrf-disc query
-/// parameter name `<x>` (TS 29.500 §6.10.3.2 ↔ TS 29.510 §6.2.3.2.3). Returns
-/// `None` for non-discovery headers and for the factors handled out-of-band
-/// (`target-nf-type` / `requester-nf-type` are added explicitly; `hnrf-uri`
-/// selects the queried NRF and is not an nnrf-disc parameter). The generic
-/// prefix-strip covers every other factor (guami, tai, snssais, dnn,
-/// target/requester-plmn-list, requester-features, target-nf-instance-id,
-/// requester-nf-instance-id, service-names, target-nf-set-id, nsi, …).
-fn nnrf_disc_param_from_discovery_header(name: &str) -> Option<String> {
-    let prefix = discovery_header::PREFIX;
-    let is_disc = name
-        .get(..prefix.len())
-        .is_some_and(|p| p.eq_ignore_ascii_case(prefix));
-    if !is_disc {
-        return None;
-    }
-    let param = name[prefix.len()..].to_ascii_lowercase();
-    if param.is_empty()
-        || matches!(
-            param.as_str(),
-            "target-nf-type" | "requester-nf-type" | "hnrf-uri"
-        )
-    {
-        return None;
-    }
-    Some(param)
+/// `<x>` of a `3gpp-Sbi-Discovery-<x>` header name, in lower case: the name of the
+/// nnrf-disc query parameter it stands for (TS 29.500 §6.10.3.2, TS 29.510
+/// §6.2.3.2.3). `None` for any other header.
+fn discovery_factor(header: &str) -> Option<String> {
+    let prefix = header.get(..discovery_header::PREFIX.len())?;
+    let factor = &header[prefix.len()..];
+    (prefix.eq_ignore_ascii_case(discovery_header::PREFIX) && !factor.is_empty())
+        .then(|| factor.to_ascii_lowercase())
+}
+
+/// Every discovery factor of a request, by nnrf-disc parameter name.
+fn discovery_factors(http: &SbiHttpMessage) -> BTreeMap<String, String> {
+    http.headers
+        .iter()
+        .filter_map(|(name, value)| Some((discovery_factor(name)?, value.trim().to_string())))
+        .collect()
 }
 
 /// Build a `3gpp-Sbi-Producer-Id` value in the TS 29.500 §5.2.3.2.8 ABNF form
@@ -527,6 +518,23 @@ struct DiscoveredProducer {
     nf_instance_id: String,
     nf_set_id: Option<String>,
     nf_group_id: Option<String>,
+}
+
+impl From<SelectedEndpoint<'_>> for DiscoveredProducer {
+    fn from(selected: SelectedEndpoint<'_>) -> Self {
+        let service = selected.service;
+        Self {
+            target: ApiRoot {
+                scheme: service.scheme,
+                host: service.host.clone(),
+                port: service.port,
+                prefix: service.prefix.clone(),
+            },
+            nf_instance_id: selected.candidate.nf_instance_id.clone(),
+            nf_set_id: selected.candidate.nf_set_ids.first().cloned(),
+            nf_group_id: selected.candidate.nf_group_id.clone(),
+        }
+    }
 }
 
 /// The producer delegated discovery selected, plus the ordered alternates the SCP
@@ -878,28 +886,6 @@ fn endpoint_selection_error_response(
             "NF_DISCOVERY_FAILURE",
         ),
     }
-}
-
-/// Build the discovery-cache discriminator from the routing-relevant
-/// 3gpp-Sbi-Discovery-* factors (TS 29.500 §6.10.3.2 / §6.10.3.4 NOTE 2):
-/// S-NSSAI, DNN, GUAMI, TAI, target-PLMN-list and target-NF-instance-id.
-/// Requests differing in any of these must not share a cached producer set, so
-/// their values (empty when absent) are folded into the cache key. The unit
-/// separator (0x1F) cannot appear in an HTTP header value, so it is an
-/// unambiguous field delimiter.
-fn discovery_cache_discriminator(http: &SbiHttpMessage) -> String {
-    [
-        discovery_header::SNSSAIS,
-        discovery_header::DNN,
-        discovery_header::GUAMI,
-        discovery_header::TAI,
-        discovery_header::TARGET_PLMN_LIST,
-        discovery_header::TARGET_NF_INSTANCE_ID,
-    ]
-    .iter()
-    .map(|h| http.get_header(h).map(String::as_str).unwrap_or(""))
-    .collect::<Vec<_>>()
-    .join("\u{1f}")
 }
 
 /// Map a delegated OAuth2 access-token acquisition failure to the mandated
@@ -1554,90 +1540,53 @@ impl ScpProxy {
     /// so a forward that never reached the selected one can fail over instead of
     /// discarding a candidate set the SCP already holds.
     async fn discover(&self, request: &SbiRequest) -> Result<DiscoveryOutcome, SbiResponse> {
-        let target_nf_type = request
-            .http
-            .get_header(discovery_header::TARGET_NF_TYPE)
-            .cloned()
-            .ok_or_else(|| {
-                problem_response(
+        let factors = discovery_factors(&request.http);
+        for factor in ["target-nf-type", "requester-nf-type"] {
+            if factors.get(factor).is_none_or(|value| value.is_empty()) {
+                return Err(problem_response(
                     400,
                     "Bad Request",
-                    "3gpp-Sbi-Discovery-target-nf-type header is required for delegated discovery",
+                    &format!(
+                        "{}{factor} header is required for delegated discovery",
+                        discovery_header::PREFIX
+                    ),
                     "MANDATORY_IE_MISSING",
-                )
-            })?;
-        let requester_nf_type = request
-            .http
-            .get_header(discovery_header::REQUESTER_NF_TYPE)
-            .cloned()
-            .ok_or_else(|| {
-                problem_response(
-                    400,
-                    "Bad Request",
-                    "3gpp-Sbi-Discovery-requester-nf-type header is required for delegated discovery",
-                    "MANDATORY_IE_MISSING",
-                )
-            })?;
+                ));
+            }
+        }
 
-        // scpd-08: serve un-expired SearchResults from the per-instance cache,
-        // keyed on (target-nf-type, service-names, discriminator) without
-        // re-querying the NRF. The discriminator folds in every routing-relevant
-        // Discovery-* factor (TS 29.500 §6.10.3.2 / §6.10.3.4 NOTE 2) so a
-        // different slice / DNN / area / pinned instance never reuses another
-        // request's cached producer set.
-        let service_key = request
-            .http
-            .get_header(discovery_header::SERVICE_NAMES)
-            .cloned()
-            .unwrap_or_default();
-        let cache_discriminator = discovery_cache_discriminator(&request.http);
+        // Every factor is in the key, those that name the requester included: the
+        // NRF applies the access lists of the producers to them (TS 29.500
+        // §6.10.3.4 NOTE 2, TS 29.510 §5.3.2.2.2).
+        let cache_key = discovery_cache_key(&factors);
 
-        // scpd-#207: the endpoint is selected by matching the requested service
-        // name AND the API major version in the URI, and taken from the matching
-        // `NFService` (TS 29.510 §6.2.6.2) — not from `nfServices[0]`.
+        // The endpoint is the one of the service and API version in the request URI
+        // (TS 29.510 §6.2.6.2).
         let (requested_service, requested_version) = requested_service_and_version(request);
-        if let Some(cached) =
-            self.discovery_cache
-                .get(&target_nf_type, &service_key, &cache_discriminator)
-        {
-            if let Ok(ranked) = rank_nf_service_endpoints(
-                &cached,
+        let select = |candidates: &[NfInstanceCandidate]| {
+            rank_nf_service_endpoints(
+                candidates,
                 requested_service.as_deref(),
                 requested_version.as_deref(),
-            ) {
-                // scpd-#209: the cached set supplies alternates too, so a producer
-                // that restarted since the SearchResult was cached is exactly the
-                // case failover exists for.
-                //
-                // scpd-#208: nf_set_id / nf_group_id come off the CANDIDATE, so
-                // this arm and the fresh-query arm below build an identical
-                // DiscoveredProducer. They used to differ — the fresh path read
-                // them from the raw SearchResult and this one had nothing to read,
-                // so it hardcoded None and the consumer's Producer-Id silently
-                // lost its `nfset=` on every cache hit.
-                let mut producers = ranked.into_iter().map(|selected| DiscoveredProducer {
-                    target: ApiRoot {
-                        scheme: selected.scheme,
-                        host: selected.candidate.host.clone(),
-                        port: selected.port,
-                        prefix: selected.prefix,
-                    },
-                    nf_instance_id: selected.candidate.nf_instance_id.clone(),
-                    nf_set_id: selected.candidate.nf_set_id.clone(),
-                    nf_group_id: selected.candidate.nf_group_id.clone(),
-                });
-                if let Some(primary) = producers.next() {
-                    return Ok(DiscoveryOutcome {
-                        primary,
-                        alternates: producers.collect(),
-                    });
-                }
-            }
-            // A cached set that cannot serve THIS request falls through to a
-            // fresh NRF query rather than erroring from stale data: the cache TTL
-            // is the SearchResult's `validityPeriod` (up to an hour), and a
-            // producer offering the requested service/version may have registered
-            // since. The error, if any, is then raised against current data.
+            )
+            .and_then(|ranked| {
+                let mut producers = ranked.into_iter().map(DiscoveredProducer::from);
+                Ok(DiscoveryOutcome {
+                    primary: producers
+                        .next()
+                        .ok_or(EndpointSelectionError::NoCandidate)?,
+                    alternates: producers.collect(),
+                })
+            })
+        };
+        // A cached set that cannot serve THIS request goes on to a new query: a
+        // producer with the requested service or version may have registered since.
+        if let Some(outcome) = self
+            .discovery_cache
+            .get(&cache_key)
+            .and_then(|cached| select(&cached).ok())
+        {
+            return Ok(outcome);
         }
 
         let nrf_uri = self.config.nrf_uri.as_deref().ok_or_else(|| {
@@ -1657,15 +1606,11 @@ impl ScpProxy {
             )
         })?;
 
-        let mut disc = SbiRequest::get(format!("{}/nnrf-disc/v1/nf-instances", nrf.prefix))
-            .with_param("target-nf-type", target_nf_type.clone())
-            .with_param("requester-nf-type", requester_nf_type);
-        // scpd-06: forward every other 3gpp-Sbi-Discovery-* factor the consumer
-        // conveyed as its corresponding nnrf-disc query parameter
-        // (TS 29.500 §6.10.3.2 ↔ TS 29.510 §6.2.3.2.3).
-        for (name, value) in &request.http.headers {
-            if let Some(param) = nnrf_disc_param_from_discovery_header(name) {
-                disc = disc.with_param(param, value.clone());
+        let mut disc = SbiRequest::get(format!("{}/nnrf-disc/v1/nf-instances", nrf.prefix));
+        for (name, value) in factors {
+            // `hnrf-uri` names an NRF; it is no nnrf-disc parameter.
+            if name != "hnrf-uri" {
+                disc = disc.with_param(name, value);
             }
         }
 
@@ -1705,62 +1650,16 @@ impl ScpProxy {
                 .get("validityPeriod")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(3600);
-            self.discovery_cache.put(
-                &target_nf_type,
-                &service_key,
-                &cache_discriminator,
-                candidates.clone(),
-                Duration::from_secs(validity),
-            );
+            self.discovery_cache
+                .put(cache_key, candidates.clone(), Duration::from_secs(validity));
         }
 
-        // scpd-#209: the whole ranked set, not just the head. Every entry is
-        // resolved here so the failover path holds no reference back into the
-        // SearchResult.
-        let ranked = rank_nf_service_endpoints(
-            &candidates,
-            requested_service.as_deref(),
-            requested_version.as_deref(),
-        )
-        .map_err(|e| {
+        select(&candidates).map_err(|e| {
             endpoint_selection_error_response(
                 e,
                 requested_service.as_deref(),
                 requested_version.as_deref(),
             )
-        })?;
-
-        let mut producers = ranked.into_iter().map(|selected| {
-            // Build the producer ApiRoot from the NF profile fields parsed out of
-            // the SearchResult: scheme, port and prefix come from the MATCHED
-            // `nfServices` entry (scpd-#207); host is ipv4→fqdn→ipv6(bracketed).
-            // `client_for` already honours the scheme field, so
-            // an `https` producer is now contacted over TLS automatically.
-            DiscoveredProducer {
-                target: ApiRoot {
-                    scheme: selected.scheme,
-                    host: selected.candidate.host.clone(),
-                    port: selected.port,
-                    prefix: selected.prefix,
-                },
-                nf_instance_id: selected.candidate.nf_instance_id.clone(),
-                // scpd-02/scpd-12/#208: each producer's own set id / group id,
-                // parsed onto the candidate so a CACHE HIT reports the same
-                // identifiers as the miss that populated it.
-                nf_set_id: selected.candidate.nf_set_id.clone(),
-                nf_group_id: selected.candidate.nf_group_id.clone(),
-            }
-        });
-        let primary = producers.next().ok_or_else(|| {
-            endpoint_selection_error_response(
-                EndpointSelectionError::NoCandidate,
-                requested_service.as_deref(),
-                requested_version.as_deref(),
-            )
-        })?;
-        Ok(DiscoveryOutcome {
-            primary,
-            alternates: producers.collect(),
         })
     }
 
@@ -3792,17 +3691,10 @@ mod tests {
         });
         let body = serde_json::to_vec(&https_ipv6_result).unwrap();
         let candidates = parse_search_result(&body);
-        let selected =
-            crate::sbi_path::select_nf_service_endpoint(&candidates, Some("nudm-sdm"), Some("v1"))
-                .expect("candidate selected");
+        let selected = rank_nf_service_endpoints(&candidates, Some("nudm-sdm"), Some("v1"))
+            .expect("candidate selected")[0];
 
-        // Simulate what discover() now does.
-        let target = ApiRoot {
-            scheme: selected.scheme,
-            host: selected.candidate.host.clone(),
-            port: selected.port,
-            prefix: selected.prefix.clone(),
-        };
+        let target = DiscoveredProducer::from(selected).target;
 
         assert_eq!(target.scheme, UriScheme::Https);
         assert_eq!(target.host, "[2001:db8::cafe]");
@@ -3835,16 +3727,10 @@ mod tests {
         });
         let body = serde_json::to_vec(&http_ipv4_result).unwrap();
         let candidates = parse_search_result(&body);
-        let selected =
-            crate::sbi_path::select_nf_service_endpoint(&candidates, Some("nudm-uecm"), Some("v1"))
-                .expect("candidate selected");
+        let selected = rank_nf_service_endpoints(&candidates, Some("nudm-uecm"), Some("v1"))
+            .expect("candidate selected")[0];
 
-        let target = ApiRoot {
-            scheme: selected.scheme,
-            host: selected.candidate.host.clone(),
-            port: selected.port,
-            prefix: selected.prefix.clone(),
-        };
+        let target = DiscoveredProducer::from(selected).target;
 
         assert_eq!(target.scheme, UriScheme::Http);
         assert_eq!(target.host, "10.0.0.1");
@@ -6380,26 +6266,96 @@ mod tests {
 
     /// scpd-06 unit: discovery-header → nnrf-disc param mapping.
     #[test]
-    fn test_nnrf_disc_param_mapping_unit() {
-        assert_eq!(
-            nnrf_disc_param_from_discovery_header("3gpp-Sbi-Discovery-guami").as_deref(),
-            Some("guami")
+    fn test_discovery_factor_unit() {
+        for (header, factor) in [
+            ("3gpp-Sbi-Discovery-guami", Some("guami")),
+            (
+                "3GPP-SBI-DISCOVERY-Target-Plmn-List",
+                Some("target-plmn-list"),
+            ),
+            ("3gpp-sbi-discovery-target-nf-type", Some("target-nf-type")),
+            ("3gpp-Sbi-Discovery-", None),
+            ("3gpp-Sbi-Discovery", None),
+            ("content-type", None),
+        ] {
+            assert_eq!(discovery_factor(header).as_deref(), factor, "{header}");
+        }
+    }
+
+    /// #3061: two consumers that differ only in who they are, or in any other
+    /// factor, never share an answer of the NRF.
+    #[tokio::test]
+    async fn a_cached_discovery_result_serves_only_the_same_query_3061() {
+        let nrf_listener = reserve_port();
+        let nrf_port = nrf_listener.port();
+        let (listener, addr) = nrf_listener.into_parts();
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let nrf = nextgcore_sbi::server::SbiServer::on_listener(
+            nextgcore_sbi::server::SbiServerConfig::new(addr),
+            listener,
         );
-        // case-insensitive prefix, lowercased param
-        assert_eq!(
-            nnrf_disc_param_from_discovery_header("3GPP-SBI-DISCOVERY-Target-Plmn-List").as_deref(),
-            Some("target-plmn-list")
-        );
-        // out-of-band / non-disc factors are skipped
-        assert_eq!(
-            nnrf_disc_param_from_discovery_header("3gpp-Sbi-Discovery-target-nf-type"),
-            None
-        );
-        assert_eq!(
-            nnrf_disc_param_from_discovery_header("3gpp-Sbi-Discovery-hnrf-uri"),
-            None
-        );
-        assert_eq!(nnrf_disc_param_from_discovery_header("content-type"), None);
+        let seen = queries.clone();
+        nrf.start(move |request: SbiRequest| {
+            // The NRF answers with an instance named after the query.
+            let mut params: Vec<_> = request.http.params.clone().into_iter().collect();
+            params.sort();
+            let name = format!("{params:?}");
+            seen.lock().unwrap().push(name.clone());
+            async move {
+                SbiResponse::ok().with_body(
+                    serde_json::json!({"validityPeriod": 3600, "nfInstances": [{
+                        "nfInstanceId": name, "nfType": "UDM", "nfStatus": "REGISTERED",
+                        "ipv4Addresses": ["127.0.0.1"]
+                    }]})
+                    .to_string(),
+                    "application/json",
+                )
+            }
+        })
+        .await
+        .expect("nrf start");
+        let proxy = proxy_with_nrf(format!("http://127.0.0.1:{nrf_port}"));
+
+        let variants: &[&[(&str, &str)]] = &[
+            &[],
+            &[("requester-nf-type", "SMF")],
+            &[("requester-nf-instance-id", "amf-1")],
+            &[("requester-nf-instance-id", "amf-2")],
+            &[("requester-plmn-list", r#"[{"mcc":"001","mnc":"01"}]"#)],
+            &[("target-nf-set-id", "set1.udmset.5gc.mnc001.mcc001")],
+            &[("supi", "imsi-001010000000001")],
+            &[("supi", "imsi-001010000000002")],
+        ];
+        for round in 0..2 {
+            for variant in variants {
+                let mut request = SbiRequest::get("/nudm-sdm/v2/x")
+                    .with_header(discovery_header::TARGET_NF_TYPE, "UDM")
+                    .with_header(discovery_header::REQUESTER_NF_TYPE, "AMF");
+                for (factor, value) in *variant {
+                    request.http.set_header(
+                        format!("{}{factor}", discovery_header::PREFIX),
+                        value.to_string(),
+                    );
+                }
+                let outcome = match proxy.discover(&request).await {
+                    Ok(outcome) => outcome,
+                    Err(response) => panic!("status {}", response.status),
+                };
+                for (factor, value) in *variant {
+                    assert!(
+                        outcome
+                            .primary
+                            .nf_instance_id
+                            .contains(&format!("{:?}", (factor, value))),
+                        "round {round}: {factor} got the answer to another query: {}",
+                        outcome.primary.nf_instance_id
+                    );
+                }
+            }
+            // The second round is served from the cache, each query its own.
+            assert_eq!(queries.lock().unwrap().len(), variants.len());
+        }
+        nrf.stop().await.expect("nrf stop");
     }
 
     // ------------------------------------------------------------------

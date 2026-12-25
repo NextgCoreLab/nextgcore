@@ -3225,6 +3225,7 @@ dependencies = [
  "nextgcore-sbi",
  "p256",
  "proptest",
+ "rand 0.9.2",
  "rcgen",
  "serde",
  "serde_json",

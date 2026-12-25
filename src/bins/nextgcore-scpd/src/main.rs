@@ -30,9 +30,8 @@ pub use proxy::{
     forwardable_request_headers, relayable_response_headers, ApiRoot, ScpProxy, ScpProxyConfig,
 };
 pub use sbi_path::{
-    discovery_cache, headers, parse_search_result, scp_sbi_close, scp_sbi_is_running, scp_sbi_open,
-    select_nf_instance, select_nf_instance_round_robin, DiscoveryCache, NfInstanceCandidate,
-    SbiServerConfig,
+    headers, parse_search_result, scp_sbi_close, scp_sbi_is_running, scp_sbi_open, DiscoveryCache,
+    NfInstanceCandidate, SbiServerConfig,
 };
 pub use scp_sm::{ScpSmContext, ScpState};
 pub use timer::{timer_manager, ScpTimerManager};
