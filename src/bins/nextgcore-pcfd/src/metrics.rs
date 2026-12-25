@@ -124,6 +124,7 @@ pub fn render_prometheus() -> String {
     render_pcf_families(&mut out, &census());
     // #1877: the BSF deregistration reconciler.
     crate::bsf_reconcile::render(&mut out);
+    crate::bsf_bindings::render(&mut out);
     out
 }
 

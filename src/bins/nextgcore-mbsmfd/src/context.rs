@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use nextgcore_pfcp::mbs::MulticastTransport;
 
-use crate::n4mb::EstablishOutcome;
+use crate::n4mb::{EstablishOutcome, MediaSource};
 use crate::service_info::Refusal;
 use crate::subscription::{Family, SubEntry, SubscriptionStore};
 
@@ -60,6 +60,9 @@ pub enum MbsSessionState {
 pub enum N4mbSessionState {
     EstablishmentPending,
     Established,
+    /// The MB-UPF lost it with its PFCP association; [`crate::n4mb_restore`] is to
+    /// establish it again with the same addresses.
+    Lost,
     ReleasePending,
 }
 
@@ -78,6 +81,10 @@ pub struct N4mbSession {
     /// The low layer SSM and C-TEID the MB-UPF allocated for N3mb and N19mb
     /// (`llSsm` and `cTeid` of a ContextUpdate).
     pub transport: Option<MulticastTransport>,
+    /// How the media reaches the MB-UPF.
+    pub source: MediaSource,
+    /// The PFCP association it was established in, and ends with.
+    pub association: u32,
 }
 
 /// MBS group membership entry
@@ -1340,14 +1347,15 @@ impl MbSmfContext {
     }
 
     /// Mark a session's N4mb context `ReleasePending` and return the remote SEID to
-    /// address the Session Deletion Request to (#76).
+    /// address the Session Deletion Request to (#76), with the PFCP association the
+    /// session belongs to.
     ///
     /// Two steps rather than one because the deletion is an `await` and the context
     /// is behind a `std` lock: the state transition happens under the lock, the wire
     /// exchange outside it, and the local removal only after the response. The
     /// remote SEID is what the request must be addressed to (TS 29.244 §7.5.4) —
     /// the LOCAL seid would address a session the UP does not know.
-    pub fn session_mark_release_pending(&self, id: u64) -> Option<u64> {
+    pub fn session_mark_release_pending(&self, id: u64) -> Option<(u64, u32)> {
         let mut session_list = self.session_list.write().ok()?;
         let session = session_list.get_mut(&id)?;
         let n4mb = session.n4mb_session.as_mut()?;
@@ -1355,7 +1363,7 @@ impl MbSmfContext {
         // A session whose establishment never completed has no UP-allocated SEID,
         // so there is nothing on the UP to delete. `None` says so, distinctly from
         // "no N4mb context at all".
-        (n4mb.remote_seid != 0).then_some(n4mb.remote_seid)
+        (n4mb.remote_seid != 0).then_some((n4mb.remote_seid, n4mb.association))
     }
 
     pub fn session_remove_all(&self) {
@@ -1420,7 +1428,7 @@ impl MbSmfContext {
 
     /// Give session `id` a new N4mb session whose establishment is pending. Returns
     /// its local SEID, or `None` when there is no such MBS session.
-    pub fn session_begin_n4mb(&self, id: u64) -> Option<u64> {
+    pub fn session_begin_n4mb(&self, id: u64, source: MediaSource) -> Option<u64> {
         let local_seid = self.alloc_n4mb_seid();
         self.session_modify(id, |s| {
             s.n4mb_session = Some(N4mbSession {
@@ -1429,16 +1437,49 @@ impl MbSmfContext {
                 state: N4mbSessionState::EstablishmentPending,
                 ingress: None,
                 transport: None,
+                source,
+                association: 0,
             });
         })
         .map(|_| local_seid)
+    }
+
+    /// Mark the N4mb sessions as lost that were established in a PFCP association
+    /// before `first_live`. Returns the IDs of the MBS sessions whose N4mb session is
+    /// lost, those marked earlier included.
+    pub fn sessions_lose_n4mb(&self, first_live: u32) -> Vec<u64> {
+        let Ok(mut list) = self.session_list.write() else {
+            return Vec::new();
+        };
+        let mut lost = Vec::new();
+        for (id, session) in list.iter_mut() {
+            let Some(n4mb) = session.n4mb_session.as_mut() else {
+                continue;
+            };
+            if n4mb.state == N4mbSessionState::Established && n4mb.association < first_live {
+                n4mb.state = N4mbSessionState::Lost;
+            }
+            if n4mb.state == N4mbSessionState::Lost {
+                lost.push(*id);
+            }
+        }
+        lost
+    }
+
+    /// Whether the N4mb session of the MBS session `tmgi` is lost at the moment.
+    pub fn n4mb_is_lost(&self, tmgi: &Tmgi) -> bool {
+        self.session_find_by_tmgi(tmgi)
+            .and_then(|s| s.n4mb_session)
+            .is_some_and(|n| n.state == N4mbSessionState::Lost)
     }
 
     /// Give session `id` an established N4mb session with a low layer SSM, as an
     /// MB-UPF would have.
     #[cfg(test)]
     pub fn seed_n4mb(&self, id: u64) -> MbsSession {
-        let seid = self.session_begin_n4mb(id).expect("the session");
+        let seid = self
+            .session_begin_n4mb(id, MediaSource::Tunnel)
+            .expect("the session");
         self.session_n4mb_established(
             id,
             seid,
@@ -1452,13 +1493,15 @@ impl MbSmfContext {
                         source: [10, 0, 0, 7].into(),
                     },
                 }),
+                association: 1,
             },
         )
         .expect("a pending N4mb session")
     }
 
-    /// Store what the MB-UPF allocated for the pending N4mb session `local_seid` of
-    /// session `id`. `None` when the MBS session was released in the meantime.
+    /// Store what the MB-UPF allocated for the pending or lost N4mb session
+    /// `local_seid` of session `id`. `None` when the MBS session was released in the
+    /// meantime.
     pub fn session_n4mb_established(
         &self,
         id: u64,
@@ -1467,11 +1510,16 @@ impl MbSmfContext {
     ) -> Option<MbsSession> {
         let (stored, session) = self.session_modify(id, |s| {
             let n4mb = s.n4mb_session.as_mut().filter(|n| {
-                n.local_seid == local_seid && n.state == N4mbSessionState::EstablishmentPending
+                n.local_seid == local_seid
+                    && matches!(
+                        n.state,
+                        N4mbSessionState::EstablishmentPending | N4mbSessionState::Lost
+                    )
             })?;
             n4mb.remote_seid = outcome.remote_seid;
             n4mb.ingress = outcome.ingress;
             n4mb.transport = outcome.transport;
+            n4mb.association = outcome.association;
             n4mb.state = N4mbSessionState::Established;
             Some(())
         })?;
@@ -2842,7 +2890,7 @@ mod tests {
             assert_eq!(n4mb.transport, seeded.transport);
         }
 
-        assert_eq!(ctx.session_mark_release_pending(id), Some(0x9999));
+        assert_eq!(ctx.session_mark_release_pending(id), Some((0x9999, 1)));
         assert!(ctx.session_clear_n4mb(id));
         assert!(!ctx.session_clear_n4mb(id), "nothing is left to clear");
         assert!(!ctx.session_context_terminate(&make_tmgi(0x77)));
@@ -2859,18 +2907,20 @@ mod tests {
             .session_add(tmgi.clone(), MbsSessionType::Multicast)
             .unwrap()
             .id;
-        let seid = ctx.session_begin_n4mb(id).unwrap();
+        let begin = || ctx.session_begin_n4mb(id, MediaSource::Tunnel);
+        let seid = begin().unwrap();
         assert!(ctx.session_context_start(&tmgi).is_none());
         assert_eq!(ctx.session_mark_release_pending(id), None, "no UP SEID yet");
         let outcome = EstablishOutcome {
             remote_seid: 7,
             ingress: None,
             transport: None,
+            association: 1,
         };
         assert!(ctx.session_n4mb_established(id, seid, &outcome).is_none());
         ctx.session_remove(id);
         assert!(ctx.session_n4mb_established(id, seid, &outcome).is_none());
-        assert_eq!(ctx.session_begin_n4mb(id), None);
+        assert_eq!(begin(), None);
     }
 
     /// #76 criterion 7: a second create for a TMGI already in use is refused rather

@@ -12,9 +12,11 @@
 //! the pre-fix legacy body (the permanent regression guard against the
 //! lenient-mock trap that hid this defect).
 
+use nextgcore_pcfd::bsf_bindings::{
+    build_pcf_binding_body, pcf_register_bsf_binding, pcf_update_bsf_binding, UeAddresses,
+};
 use nextgcore_pcfd::sbi_path::{
-    build_pcf_binding_body, build_pcf_binding_body_with, pcf_deregister_bsf_binding,
-    pcf_register_bsf_binding, pcf_self_info_set, pcf_update_bsf_binding, PcfSelfInfo,
+    pcf_deregister_bsf_binding, pcf_self_info, pcf_self_info_set, PcfSelfInfo,
 };
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use std::sync::Once;
@@ -37,13 +39,27 @@ fn init_peers() {
 
 /// pcfd's production PcfBinding body (real builder, real self identity).
 fn production_body(supi: &str, ipv4: &str) -> serde_json::Value {
-    build_pcf_binding_body(supi, "internet", 1, Some(0x010203), Some(ipv4))
+    build_pcf_binding_body(
+        pcf_self_info(),
+        supi,
+        "internet",
+        1,
+        Some(0x010203),
+        &UeAddresses::from_ipv4(ipv4),
+    )
 }
 
 /// The pre-WSB-1 legacy body shape (no pcfFqdn/pcfIpEndPoints/pcfId),
 /// produced by the same production builder with no self identity.
 fn legacy_body(supi: &str, ipv4: &str) -> serde_json::Value {
-    build_pcf_binding_body_with(None, supi, "internet", 1, Some(0x010203), Some(ipv4))
+    build_pcf_binding_body(
+        None,
+        supi,
+        "internet",
+        1,
+        Some(0x010203),
+        &UeAddresses::from_ipv4(ipv4),
+    )
 }
 
 /// A conformant TS 29.571 `MbsSessionId` OBJECT (anyOf tmgi / ssm).
@@ -291,7 +307,6 @@ async fn pcfd_client_registers_binding_with_real_bsfd_over_http() {
         // Register through pcfd's real client fn -> real bsfd validation.
         let binding_id = pcf_register_bsf_binding(&body)
             .await
-            .expect("bsf register ok")
             .expect("real bsfd must 201-accept the production binding");
         assert!(!binding_id.is_empty());
 
@@ -376,17 +391,13 @@ async fn pcfd_updates_binding_ip_at_real_bsfd_over_http() {
         let body = production_body("imsi-001010000000789", "10.45.0.89");
         let binding_id = pcf_register_bsf_binding(&body)
             .await
-            .expect("bsf register ok")
             .expect("real bsfd must 201-accept the production binding");
 
         // The UE re-IPs: PATCH the binding at the real BSF.
         let patch = serde_json::json!({ "ipv4Addr": "10.45.0.99" });
-        assert!(
-            pcf_update_bsf_binding(&binding_id, &patch)
-                .await
-                .expect("bsf update ok"),
-            "real bsfd must accept the Nbsf_Management_Update"
-        );
+        pcf_update_bsf_binding(&binding_id, &patch)
+            .await
+            .expect("real bsfd must accept the Nbsf_Management_Update");
 
         // ...and the stored binding now carries the new address, read back through
         // bsfd's DISCOVERY query.
@@ -432,7 +443,7 @@ async fn pcfd_updates_binding_ip_at_real_bsfd_over_http() {
 /// UE's address changes — not merely have a client function that could.
 ///
 /// Written because revert-verification exposed the gap: deleting the
-/// `pcf_sess_update_bsf_binding` call from `handle_sm_policy_update_notify` left
+/// `bsf_bindings::request` call from `handle_sm_policy_update_notify` left
 /// every test green, since the strict-peer test above calls the client directly.
 /// That is the recorded "a tested helper leaves the wiring untested" lesson, so
 /// this drives the REAL SM-policy create and update handlers and then reads the

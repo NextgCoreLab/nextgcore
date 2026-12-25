@@ -214,7 +214,7 @@ where
         log::debug!(
             "{} {} refused 400: malformed path (HTTP/3)",
             parts.method,
-            crate::log_redact::redact_callback_tokens(parts.uri.path())
+            crate::log_redact::redact_uri(parts.uri.path())
         );
         return send_sbi_response(&mut stream, crate::server::malformed_path_response(&defect))
             .await;
@@ -252,7 +252,7 @@ where
             // against the default cap.
             // #940: the path may carry a callback token, so it is logged redacted,
             // as on the HTTP/2 server.
-            let logged_uri = crate::log_redact::redact_callback_tokens(parts.uri.path());
+            let logged_uri = crate::log_redact::redact_uri(parts.uri.path());
             log::warn!(
                 "cid={correlation_id} method={} path={logged_uri} \
                  reason=MAX_JSON_SIZE_EXCEEDED: body exceeds {max_body}-byte limit (HTTP/3)",

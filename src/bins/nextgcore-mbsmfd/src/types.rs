@@ -190,6 +190,29 @@ pub struct TunnelAddress {
     pub port_number: u16,
 }
 
+impl From<(std::net::IpAddr, u16)> for TunnelAddress {
+    fn from((addr, port_number): (std::net::IpAddr, u16)) -> Self {
+        let IpAddr {
+            ipv4_addr,
+            ipv6_addr,
+        } = addr.into();
+        Self {
+            ipv4_addr,
+            ipv6_addr,
+            port_number,
+        }
+    }
+}
+
+impl From<nextgcore_pfcp::mbs::SsmAddress> for Ssm {
+    fn from(ssm: nextgcore_pfcp::mbs::SsmAddress) -> Self {
+        Self {
+            source_ip_addr: ssm.source.into(),
+            dest_ip_addr: ssm.group.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtMbsSession {

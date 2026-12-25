@@ -166,7 +166,8 @@ After a BSF restart, a consumer must:
 
 1. **re-register its bindings.** A `GET /pcfBindings?ipv4Addr=…` for a session registered before the restart
    returns **204** (no match), which is the same answer as "never registered" — deliberately, because it is
-   the truth. The PCF or SMF that owns the binding is the only party that can restore it.
+   the truth. The PCF or SMF that owns the binding is the only party that can restore it. Our PCF does: it
+   notices the loss within about 30 s and registers the bindings of its sessions again (#3158).
 2. **re-subscribe.** A `POST /nbsf-management/v1/subscriptions` from before the restart is gone, and no
    notification will be delivered for it. `DELETE` on its `{subId}` answers 404.
 
