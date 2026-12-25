@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The run of verify-mbsmf, called by k8s/demo-check.sh with NAMESPACE, VERIFY_CASE and OUT set.
 # In the pod verify-mbsmf, peer.pl starts the MB-SMF of the image and is everything around it: the
-# NRF, the AMF, an AF and an SMF. VERIFY_CASE is one of these cases, or `all`, in this order:
+# NRF, the AMF, an AF, an SMF and an MB-UPF. VERIFY_CASE is one of these cases, or `all`, in this order:
 #
 #   qos-flows          #3110  The AMF gets the QoS flows that the AF asked for, with their rates.
 #   bad-service-info   #3110  Service information or an area that cannot be used is refused. The
@@ -16,11 +16,12 @@
 #                             again, and once more when the AMF answers 503. Not for a lost gNB.
 #   transport-request  #3119  A gNB asks for the transport of the session: a failure transfer with
 #                             its ID, or 400 when the TMGI is of another session.
-#   n4mb               #2759  The MB-SMF's own N4mb messages at a real UPF, which has no data plane
-#                             here. That it forwards such a session is a case of verify-upf.
-#                             VERIFY_N4MB_EXPECT says what must be seen, and without it the case
-#                             fails: `accepted` for an MB-SMF from before #3108, `refused` for one
-#                             from after it, since the UPF does not serve MBS (#3252).
+#   n4mb               #3108  A real UPF, without a data plane here, does not serve MBS (#3252): the
+#                             create fails, the log says why, and nothing is left at either.
+#   no-mb-upf          #3107  Without MB_UPF_ADDR a create names no tunnel, and it is warned of.
+#   ingress            #3108  A stand-in MB-UPF: the create sets up one N4mb session and names the
+#                             tunnel of the MB-UPF. Refused, ignored or not answered: an error,
+#                             and nothing is left.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.
@@ -32,16 +33,14 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-EXPECT="${VERIFY_N4MB_EXPECT:-}"
 CASES="qos-flows bad-service-info own-events immediate-report one-time expiry session-restart"
-CASES+=" transport-request n4mb"
+CASES+=" transport-request n4mb no-mb-upf ingress"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 say() { printf '[scenario] %s\n' "$*"; }
 die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
 [[ "${CASE}" == all || " ${CASES} " == *" ${CASE} "* ]] || die "no case '${CASE}': all ${CASES}"
-[[ "${EXPECT}" =~ ^(accepted|refused)?$ ]] || die "VERIFY_N4MB_EXPECT is '${EXPECT}': accepted or refused"
 mkdir -p "${S}" || die "cannot write ${S}"
 in_pod() { "${K[@]}" exec deploy/verify-mbsmf -c "$1" -- "${@:2}" </dev/null; }
 
@@ -52,7 +51,7 @@ echo $! >/tmp/upf.pid'
 # shellcheck disable=SC2016  # expanded in the pod
 UPF_OFF='kill "$(cat /tmp/upf.pid)"; cat /tmp/upf.log'
 
-# judge CASE KEY: `wrong` is empty if $S/CASE.txt has the lines of KEY in cases.txt and no others.
+# judge CASE: `wrong` is empty if $S/CASE.txt has the lines of CASE in cases.txt and no others.
 judge() {
   local want line n=0
   wrong=""
@@ -61,7 +60,7 @@ judge() {
     n=$((n + 1))
     IFS= read -r line <&3 || line="no line ${n}"
     [[ "${line}" =~ ^${want}$ ]] || wrong+="; got '${line}', want '${want}'"
-  done < <(sed -n "s/^$2 //p" "${here}/cases.txt")
+  done < <(sed -n "s/^$1 //p" "${here}/cases.txt")
   while IFS= read -r line <&3; do wrong+="; got '${line}' too"; done
   exec 3<&-
   ((n > 0)) || wrong="; nothing about it in cases.txt"
@@ -72,18 +71,13 @@ judge() {
 failed=""
 for c in ${CASES}; do
   [[ "${CASE}" == all || "${CASE}" == "${c}" ]] || continue
-  key="${c}"
-  if [[ "${c}" == n4mb ]]; then
-    key="n4mb-${EXPECT}"
-    in_pod upf sh -c "${UPF_ON}" 2>"${S}/upf.err"
-  fi
+  [[ "${c}" != n4mb ]] || in_pod upf sh -c "${UPF_ON}" 2>"${S}/upf.err"
   in_pod mbsmf perl /verify/peer.pl "${c}" dir=/tmp/verify-mbsmf >"${S}/${c}.txt" 2>"${S}/${c}.err"
   rc=$?
   in_pod mbsmf cat /tmp/verify-mbsmf/mbsmf.log >"${S}/${c}.mbsmf.log" 2>/dev/null
   [[ "${c}" != n4mb ]] || in_pod upf sh -c "${UPF_OFF}" >"${S}/upf.log" 2>&1
-  judge "${c}" "${key}"
+  judge "${c}"
   ((rc == 0)) || wrong+="; peer.pl ended with ${rc}"
-  [[ "${key}" != n4mb- ]] || wrong="; VERIFY_N4MB_EXPECT is not set (accepted or refused), seen: $(xargs <"${S}/${c}.txt")"
   if [[ -z "${wrong}" ]]; then
     v="PASS ${c}: $(paste -sd '|' "${S}/${c}.txt" | sed 's/|/ | /g')"
   else

@@ -24,7 +24,15 @@ session-restart restarted=204 updates=2 nodes=000001/000001 kind=MBS_SES_REQ/MBS
 # transport-request (#3119): the transfer has the TMGI of the request and a transport cause.
 transport-request answer=200 kinds=BC_TRA_FAIL nodes=000001 transfer=0000f11031190120
 transport-request other_tmgi=400
-# n4mb (#2759), an MB-SMF from before #3108: the UPF has one session between START and TERMINATE.
-n4mb-accepted create=201 start=200 established=1 upf=0,1,0 terminate=204
-# n4mb, an MB-SMF from after it: the UPF does not serve MBS (#3252), and nothing is left.
-n4mb-refused create=5[0-9][0-9]/[A-Z_]+ sessions=0 upf=0,0 again=5[0-9][0-9] named=yes
+# n4mb (#3108): the UPF has no MB-UPF function (#3252).
+n4mb create=500/UNSPECIFIED_NF_FAILURE sessions=0 upf=0,0 again=500 named=yes
+# no-mb-upf (#3107): one warning at the start and one at the create.
+no-mb-upf create=201 tunnel=none start=200 ll_ssm=none c_teid=none warned=1,1
+# ingress (#3107, #3108): the TMGI, a low layer SSM asked for (01), a tunnel to choose (05) for each
+# of two flows, their QFIs, and FSSM; then a broadcast session, dropped until it has gNBs (#3118).
+ingress create=201 tunnel=192\.0\.2\.7:40007 establishments=1
+ingress session=0131080100f110 flags=01 tunnels=05,05 qfis=01,02 actions=0008,0008
+ingress start=200 ll_ssm=192\.0\.2\.7/232\.1\.2\.3 c_teid=16909060
+ingress release=204 deletions=1
+ingress refused=500/UNSPECIFIED_NF_FAILURE ignored=500/UNSPECIFIED_NF_FAILURE undeleted=500/UNSPECIFIED_NF_FAILURE silent=504/TARGET_NF_NOT_REACHABLE deletions=0,1,1,0 sessions=0
+ingress again=201 action=0100 sessions=1

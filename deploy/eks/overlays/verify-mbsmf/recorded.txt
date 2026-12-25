@@ -1,9 +1,9 @@
 # What peer.pl said about a real MB-SMF on loopback: CASE, `now` or `before` the fixes, and the
-# line. `now` is nextgcore 005047f16 and `before` is 2bc7885bc, which does not know the option that
-# the case expiry starts it with, and ends.
-# n4mb: the MB-SMF is real and the UPF is not. A small PFCP responder took its session for `now` and
-# refused it with cause 73 for `before`; both MB-SMFs gave the same. The UPF of the image has not
-# been seen in this case yet.
+# line. `now` is the MB-SMF of #3108. `before` is nextgcore 2bc7885bc, which does not know the option
+# that the case expiry starts it with, and ends; for n4mb, no-mb-upf and ingress it is 005047f16.
+# n4mb: the MB-SMF is real and the UPF is not. A small PFCP responder accepted the session without
+# an answer to the MBS IEs, and in a second run refused it with cause 73 and PDR 1; `now` was the
+# same. The UPF of the image has not been seen in this case yet.
 qos-flows now create=201 contexts=1
 qos-flows now area=000001 kind=MBS_SES_REQ transfer=0000010129001904028000021c00404c4b400000202dc6c00000010000071c00
 qos-flows before create=201 contexts=1
@@ -34,5 +34,19 @@ transport-request now answer=200 kinds=BC_TRA_FAIL nodes=000001 transfer=0000f11
 transport-request now other_tmgi=400
 transport-request before answer=204 kinds=none nodes=none transfer=none
 transport-request before other_tmgi=204
-n4mb now create=201 start=200 established=1 upf=0,1,0 terminate=204
-n4mb before create=201 start=200 established=0 upf=0,0,0 terminate=204
+n4mb now create=500/UNSPECIFIED_NF_FAILURE sessions=0 upf=0,0 again=500 named=yes
+n4mb before create=201/none sessions=1 upf=0,0 again=400 named=no
+no-mb-upf now create=201 tunnel=none start=200 ll_ssm=none c_teid=none warned=1,1
+no-mb-upf before create=201 tunnel=127.0.0.1:2152 start=200 ll_ssm=127.0.0.7/239.1.103.43 c_teid=197787649 warned=0,0
+ingress now create=201 tunnel=192.0.2.7:40007 establishments=1
+ingress now session=0131080100f110 flags=01 tunnels=05,05 qfis=01,02 actions=0008,0008
+ingress now start=200 ll_ssm=192.0.2.7/232.1.2.3 c_teid=16909060
+ingress now release=204 deletions=1
+ingress now refused=500/UNSPECIFIED_NF_FAILURE ignored=500/UNSPECIFIED_NF_FAILURE undeleted=500/UNSPECIFIED_NF_FAILURE silent=504/TARGET_NF_NOT_REACHABLE deletions=0,1,1,0 sessions=0
+ingress now again=201 action=0100 sessions=1
+ingress before create=201 tunnel=127.0.0.1:2152 establishments=0
+ingress before session=none flags=none tunnels=none qfis=none actions=none
+ingress before start=200 ll_ssm=127.0.0.1/239.1.98.227 c_teid=197787649
+ingress before release=204 deletions=0
+ingress before refused=201/none ignored=400/CREATION_FAILED undeleted=400/CREATION_FAILED silent=400/CREATION_FAILED deletions=0,0,0,0 sessions=1
+ingress before again=400 action=0200 sessions=1

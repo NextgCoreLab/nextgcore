@@ -1,6 +1,6 @@
 #!/usr/bin/perl
-# Everything around one MB-SMF, for verify-mbsmf: the NRF, the AMF, an AF and an SMF, on the
-# loopback of one pod. It starts the MB-SMF of the image itself, for each case. Core Perl only
+# Everything around one MB-SMF, for verify-mbsmf: the NRF, the AMF, an AF, an SMF and an MB-UPF, on
+# the loopback of one pod. It starts the MB-SMF of the image itself, for each case. Core Perl only
 # (perl-base), so it runs in the stock MB-SMF image, without a privilege.
 #
 #   peer.pl CASE [KEY=VALUE...]     CASE is the name of a sub case_* below
@@ -166,7 +166,7 @@ sub message { my ($stream, $body, @headers) = @_;
     return frame(1, 4, $stream, block(@headers)) . join '', map { frame(0, 0, $stream, $_) } ($body =~ /(.{1,16000})/gs);
 }
 
-my (%listener, %connection); # by file number
+my (%listener, %connection, %datagram); # by file number
 my %role; # NAME => { port, answer => sub (REQUEST) -> [STATUS, BODY, HEADERS...] or undef, no answer }
 my @seen; # the requests of the MB-SMF: { role, at, method, path, json, part }
 sub seen { my ($role, $path, $since) = @_;
@@ -301,9 +301,10 @@ sub run { # SECS UNTIL: wait SECS, or until UNTIL is true
         my $left = $end - now;
         return 0 if $left <= 0;
         my $bits = '';
-        vec($bits, $_, 1) = 1 for keys %listener, keys %connection;
+        vec($bits, $_, 1) = 1 for keys %listener, keys %connection, keys %datagram;
         next unless select($bits, undef, undef, $left < 0.1 ? $left : 0.1) > 0;
         for my $fd (keys %connection) { on_tcp($connection{$fd}) if $connection{$fd} && vec $bits, $fd, 1 }
+        for my $fd (keys %datagram) { on_pfcp($datagram{$fd}) if vec $bits, $fd, 1 }
         for my $fd (keys %listener) {
             next unless vec $bits, $fd, 1;
             my $s = $listener{$fd}{socket}->accept or next;
@@ -402,6 +403,63 @@ sub seconds { my ($t) = @_; # RFC 3339, in UTC
     return (365 * $y + int($y / 4) - int($y / 100) + int($y / 400) + int((153 * $m + 2) / 5) + $d - 719469) * 86400 + $4 * 3600 + $5 * 60 + $6;
 }
 sub rfc3339 { return POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime $_[0]) }
+
+sub sessions { return scalar @{ ask('GET', $SESSIONS)->{json}{mbsSessions} || [] } }
+sub tunnel { my ($r) = @_; # that the consumer is to send the media to
+    my $t = ($r->{json}{mbsSession}{ingressTunAddr} || [])->[0] or return 'none';
+    return "$t->{ipv4Addr}:$t->{portNumber}";
+}
+sub started { my ($service) = @_; # what an SMF is told at START
+    my $r = ask('POST', "$SESSIONS/contexts/update", { nfcInstanceId => $SMF, mbsSessionId => { tmgi => tmgi($service) }, requestedAction => 'START' });
+    my $ssm = $r->{json}{llSsm};
+    return (start => $r->{status}, ll_ssm => $ssm ? "$ssm->{sourceIpAddr}{ipv4Addr}/$ssm->{destIpAddr}{ipv4Addr}" : 'none', c_teid => $r->{json}{cTeid} // 'none');
+}
+
+# --- a stand-in MB-UPF: PFCP (TS 29.244) ----------------------------------------------------------
+my %mb_upf = (does => 'serve', deletes => 1); # serve, refuse, ignore (the MBS IEs) or silent
+my @pfcp; # the requests of the MB-SMF: [type, IEs], one that is sent again once
+sub pfcp { my ($type) = @_; return map { $_->[1] } grep { $_->[0] == $type } @pfcp }
+sub ie { my ($type, @value) = @_; my $v = join '', @value; return pack('nn', $type, length $v) . $v }
+sub find { # IES TYPE...: the values of the IEs at this path
+    my ($ies, $type, @path) = (shift // '', @_);
+    my @found;
+    while (length $ies >= 4) {
+        my ($t, $length) = unpack 'nn', $ies;
+        push @found, substr $ies, 4, $length if $t == $type;
+        substr $ies, 0, 4 + $length, '';
+    }
+    return @path ? map { find($_, @path) } @found : @found;
+}
+sub mb_upf { # its port
+    my $s = IO::Socket::INET->new(LocalAddr => '127.0.0.1', Proto => 'udp') || stop("no PFCP socket: $!");
+    $datagram{ fileno $s } = $s;
+    return $s->sockport;
+}
+my %seq;
+sub on_pfcp {
+    my ($s) = @_;
+    my $from = recv($s, my $in, 65535, 0) // return;
+    my ($flags, $type) = unpack 'CC', $in;
+    my ($seq, $ies) = unpack 'a4a*', substr $in, $flags & 1 ? 12 : 4;
+    push @pfcp, [$type, $ies] unless $seq{$seq}++;
+    my $address = pack 'C4', 127, 0, 0, 1;
+    my ($node, $recovery, $ok) = (ie(60, "\0", $address), ie(96, pack 'N', 1), ie(19, "\1"));
+    my ($seid, $out);
+    if ($type == 1) { $out = $recovery }
+    elsif ($type == 5) { $out = $node . $ok . $recovery }
+    elsif ($type == 54 && $mb_upf{deletes}) { $seid = "\0" x 8; $out = $ok }
+    elsif ($type == 50 && $mb_upf{does} ne 'silent') {
+        $seid = substr +(find($ies, 57))[0], 1, 8;
+        $out = $node . ($mb_upf{does} eq 'refuse' ? ie(19, chr 73) . ie(114, "\0", pack 'n', 1) : $ok . ie(57, "\2", pack('NN', 0, 7), $address));
+        if ($mb_upf{does} eq 'serve') { # 192.0.2.7:40007, and 192.0.2.7 to 232.1.2.3 with a C-TEID
+            $out .= ie(8, ie(56, $_), ie(308, pack 'CnC4', 1, 40007, 192, 0, 2, 7)) for find($ies, 1, 56);
+            $out .= ie(303, ie(306, pack 'CNC5C5', 0, 16909060, 4, 232, 1, 2, 3, 4, 192, 0, 2, 7)) if grep { 1 & ord } find($ies, 300, 307);
+        }
+    }
+    return unless defined $out;
+    $out = ($seid // '') . $seq . $out;
+    send $s, pack('CCn', defined $seid ? 0x21 : 0x20, $type + 1, length $out) . $out, 0, $from;
+}
 
 # A broadcast session that the AMF has a context of, and the URI for its notifications.
 my $AREA = tac('000001');
@@ -516,8 +574,8 @@ sub case_transport_request {
     show(other_tmgi => $asks->('ffffff')->{status});
 }
 
-# The N4mb messages of the MB-SMF at a real UPF. Before #3108 the UPF takes them; after it a UPF
-# without an MB-UPF function (#3252) makes the create fail.
+# A real UPF, which has no MB-UPF function (#3252): it refuses the N4mb session, or it ignores the
+# MBS IEs and accepts. Either way the create fails, and nothing is left at either.
 sub case_n4mb {
     my ($at, $port) = split /:/, $arg{upf};
     start(MB_UPF_ADDR => $at, UPF_PFCP_PORT => $port);
@@ -525,19 +583,42 @@ sub case_n4mb {
     run(20, sub { $upf->() ne 'none' }) || stop('the UPF does not run');
     my $before = $upf->();
     my $r = create('275901', 'MULTICAST');
-    my $act = sub { return ask('POST', "$SESSIONS/contexts/update", { nfcInstanceId => $SMF, mbsSessionId => { tmgi => tmgi('275901') }, requestedAction => $_[0] })->{status} };
-    my $sessions = sub { scalar @{ ask('GET', $SESSIONS)->{json}{mbsSessions} || [] } };
-    if ($r->{status} ne '201') {
-        show(create => said($r), sessions => $sessions->(), upf => "$before," . $upf->(), again => create('275901', 'MULTICAST')->{status},
-            named => logged(qr/MBS support/) ? 'yes' : 'no');
-        return;
-    }
-    my $start = $act->('START');
-    run(10, sub { logged(qr/\[N4mb\] session \d+ (established|establishment failed)/) });
-    my $during = $upf->();
-    my $end = $act->('TERMINATE');
+    my $left = sessions();
     run(10, sub { $upf->() eq $before });
-    show(create => 201, start => $start, established => logged(qr/\[N4mb\] session \d+ established/), upf => "$before,$during," . $upf->(), terminate => $end);
+    show(create => said($r), sessions => $left, upf => "$before," . $upf->(), again => create('275901', 'MULTICAST')->{status},
+        named => logged(qr/MBS support/) ? 'yes' : 'no');
+}
+
+# What the MB-SMF says without an MB-UPF: no address, and a warning at the start and at the create.
+sub case_no_mb_upf {
+    start();
+    my $r = create('310701', 'MULTICAST', ingressTunAddrReq => \'true');
+    show(create => $r->{status}, tunnel => tunnel($r), started('310701'),
+        warned => logged(qr/MB_UPF_ADDR is not set/) . ',' . logged(qr/no MB-UPF is configured/));
+}
+
+# The N4mb session of a create at a stand-in MB-UPF: what is asked for, what is passed on, and
+# that nothing is left of a create that the MB-UPF does not serve.
+sub case_ingress {
+    start(MB_UPF_ADDR => '127.0.0.1', UPF_PFCP_PORT => mb_upf());
+    my $r = create('310801', 'MULTICAST', ingressTunAddrReq => \'true', mbsServInfo => { mbsMediaComps => { flow(1, 2, @GBR), flow(2, 7) } });
+    my @asked = pfcp(50);
+    show(create => $r->{status}, tunnel => tunnel($r), establishments => scalar @asked);
+    my $all = sub { join(',', map { unpack 'H*', $_ } find($asked[-1], @_)) || 'none' };
+    show(session => $all->(300, 305), flags => $all->(300, 307), tunnels => $all->(1, 2, 308), qfis => $all->(7, 124), actions => $all->(3, 44));
+    show(started('310801'));
+    show(release => ask('DELETE', $r->{headers}{location} // '/none')->{status}, deletions => scalar(() = pfcp(54)));
+
+    my (@failed, @deletions);
+    for (['refuse', 1], ['ignore', 1], ['ignore', 0], ['silent', 1]) {
+        my $before = () = pfcp(54);
+        @mb_upf{qw(does deletes)} = @$_;
+        push @failed, said(create('310802', 'BROADCAST'));
+        push @deletions, (() = pfcp(54)) - $before;
+    }
+    show(refused => $failed[0], ignored => $failed[1], undeleted => $failed[2], silent => $failed[3], deletions => join(',', @deletions), sessions => sessions());
+    @mb_upf{qw(does deletes)} = ('serve', 1);
+    show(again => create('310802', 'BROADCAST')->{status}, action => unpack('H*', join '', find((pfcp(50))[-1], 3, 44)), sessions => sessions());
 }
 
 sub case_self_test {

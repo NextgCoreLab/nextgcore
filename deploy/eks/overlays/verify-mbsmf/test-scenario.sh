@@ -62,7 +62,7 @@ STUB
 chmod +x "${T}/bin/kubectl"
 run() { # DIR CASE [FAULT]: its output in $T/DIR/log
   mkdir -p "${T}/$1"
-  PATH="${T}/bin:${PATH}" RECORDED="${RECORDED:-${here}/recorded.txt}" VERIFY_N4MB_EXPECT="${EXPECT-accepted}" FAULT="${3:-}" NAMESPACE=t VERIFY_CASE="$2" OUT="${T}/$1" \
+  PATH="${T}/bin:${PATH}" RECORDED="${here}/recorded.txt" FAULT="${3:-}" NAMESPACE=t VERIFY_CASE="$2" OUT="${T}/$1" \
     "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
 fails() { # NAME CASE FAULT: the case fails and no other
@@ -74,11 +74,11 @@ fails() { # NAME CASE FAULT: the case fails and no other
 }
 want="$(wc -w <<<"${CASES}" | xargs)"
 run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == "${want}" ]] && ok "a good run passes" || { nok "a good run"; cat "${T}/good/log"; }
-[[ "$(sed 's/ .*//; s/^n4mb-.*/n4mb/' "${here}/cases.txt" | grep -v '^#' | uniq | xargs)" == "${CASES}" ]] && ok "cases.txt has each case" || nok "cases.txt has each case"
+[[ "$(sed 's/ .*//' "${here}/cases.txt" | grep -v '^#' | uniq | xargs)" == "${CASES}" ]] && ok "cases.txt has each case" || nok "cases.txt has each case"
 for c in ${CASES}; do
   run "alone-${c}" "${c}" && [[ "$(grep -c '^PASS ' "${T}/alone-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
   fails "before-${c}" "${c}" "old=${c}"
-  lines="$(grep -cE "^${c}(-accepted)? " "${here}/cases.txt")"
+  lines="$(grep -c "^${c} " "${here}/cases.txt")"
   for ((i = 1; i <= lines; i++)); do fails "line-${i}-${c}" "${c}" "line=${c}:${i}"; done
   fails "cut-${c}" "${c}" "cut=${c}:${lines}"
 done
@@ -92,21 +92,6 @@ run restarted one-time restarted && nok "a restarted container" || {
 }
 run gone one-time gone && nok "no pod" || ok "a pod that does not start fails the run"
 run nothing nothing && nok "an unknown case passed" || { grep -qF "no case 'nothing'" "${T}/nothing/log" && ok "an unknown case" || nok "an unknown case"; }
-
-# n4mb with an MB-SMF that lets the create fail. No such MB-SMF has run yet: the answer is written here.
-export RECORDED="${T}/refused.txt"
-echo 'n4mb now create=504/PEER_NOT_RESPONDING sessions=0 upf=0,0 again=504 named=yes' >"${RECORDED}"
-EXPECT=refused run refused n4mb && ok "n4mb refused" || { nok "n4mb refused"; cat "${T}/refused/log"; }
-for f in sessions=0:sessions=1 upf=0,0:upf=0,1 named=yes:named=no create=504:create=201; do
-  sed -i.bak "s/${f%%:*}/${f#*:}/" "${RECORDED}"
-  EXPECT=refused fails "refused-${f#*:}" n4mb ""
-  mv "${RECORDED}.bak" "${RECORDED}"
-done
-unset RECORDED
-EXPECT=refused fails accepted-not-refused n4mb ""
-EXPECT="" fails unset n4mb ""
-grep -q 'VERIFY_N4MB_EXPECT is not set' "${T}/unset/log" && ok "it says what is not set" || nok "it says what is not set"
-EXPECT=maybe run maybe n4mb && nok "VERIFY_N4MB_EXPECT=maybe" || ok "VERIFY_N4MB_EXPECT=maybe is refused"
 
 # --- 3. the render -----------------------------------------------------------------------------
 "${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
