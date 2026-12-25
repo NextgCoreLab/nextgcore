@@ -55,7 +55,7 @@ data:
     nkef_enabled: false
     isac_enabled: false
     agent_enabled: false
-    as_security_enabled: false
+    as_security_enabled: true
     sim_position: { x: 0, y: 0, z: 0 }
     handover_neighbours:
       - nci: 0x000000020
@@ -104,7 +104,7 @@ data:
     nkef_enabled: false
     isac_enabled: false
     agent_enabled: false
-    as_security_enabled: false
+    as_security_enabled: true
     sim_position: { x: 120, y: 0, z: 0 }
     handover_neighbours:
       - nci: 0x000000010
@@ -181,4 +181,4 @@ data:
     isac_enabled: false
     federated_learning_enabled: false
     semantic_comm_enabled: false
-    as_security_enabled: false
+    as_security_enabled: true
