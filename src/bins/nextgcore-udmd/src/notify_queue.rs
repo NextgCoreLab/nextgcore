@@ -439,6 +439,7 @@ mod tests {
         wait_until("a first try", || !seen.lock().unwrap().is_empty()).await;
         *stored.lock().unwrap() = uri.clone();
         assert_eq!(told.await, Ok(false), "it has the session again");
+        assert_eq!(seen.lock().unwrap().len(), 1);
         std::env::remove_var("UDR_SBI_ADDR");
         std::env::remove_var("UDR_SBI_PORT");
         udr.stop().await.expect("stop");

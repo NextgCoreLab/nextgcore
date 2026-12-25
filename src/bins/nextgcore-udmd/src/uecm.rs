@@ -1129,12 +1129,12 @@ async fn tell_old_smf(
     let (Some(old), Some(new_smf)) = (of(prior), of(new)) else {
         return;
     };
-    let callback = nf_of(prior, "deregCallbackUri").filter(|uri| !uri.is_empty());
-    let Some(callback) =
-        callback.filter(|_| !nextgcore_sbi::owner_binding::same_nf_instance_id(&old, &new_smf))
-    else {
+    let Some(callback) = nf_of(prior, "deregCallbackUri") else {
         return;
     };
+    if nextgcore_sbi::owner_binding::same_nf_instance_id(&old, &new_smf) {
+        return;
+    }
     if consumer_gate::in_one_smf_set(prior, new).await {
         return;
     }
