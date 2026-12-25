@@ -262,6 +262,12 @@ struct Lists {
     domains: Option<bool>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many [`Access`] this thread has made.
+    pub(crate) static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether a consumer may use a producer and its services.
 pub struct Access<'a> {
     nf_type: &'a str,
@@ -281,6 +287,8 @@ impl<'a> Access<'a> {
     }
 
     fn known_to(nrf: &Networks, profile: &Value, nf_type: &'a str, consumer: &'a Consumer) -> Self {
+        #[cfg(test)]
+        BUILT.with(|n| n.set(n.get() + 1));
         let held = |key: Option<String>, of: &Networks| key.is_some_and(|k| of.contains(&k));
         let (plmns, snpns) = (entries(profile, "plmnList"), entries(profile, "snpnList"));
         let same_plmn = if plmns.is_empty() && snpns.is_empty() {

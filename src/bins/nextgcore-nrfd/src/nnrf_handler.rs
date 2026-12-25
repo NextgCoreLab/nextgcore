@@ -2621,9 +2621,12 @@ fn profile_matches<'a>(
     // authorized to discover). With service-names, the profile must offer at
     // least one requested service the requester may access (NOTE 5, #2570).
     // Without, the query asks about the NF instance: the profile's list decides.
-    // It is made only for a profile that has passed the checks above.
-    let access = Access::new(doc, &query.requester_nf_type, &query.consumer);
+    // The access is made only for a profile that has passed the checks above and has one.
     let names: Vec<&str> = query.service_names.iter().map(String::as_str).collect();
+    if !names.is_empty() && !services_of(doc).into_iter().any(|s| is_named(s, &names)) {
+        return None;
+    }
+    let access = Access::new(doc, &query.requester_nf_type, &query.consumer);
     if !visible_to(doc, &names, &access) {
         return None;
     }
@@ -2773,6 +2776,38 @@ mod tests {
     }
 
     use super::*;
+
+    /// #2709: the `allowedXXX` lists are looked at only in a profile that the cheap checks
+    /// leave, not in every registered one.
+    #[test]
+    fn a_search_reads_the_lists_of_candidates_only() {
+        let query = DiscoveryQuery {
+            target_nf_type: "SMF".into(),
+            requester_nf_type: "AMF".into(),
+            service_names: vec!["nsmf-pdusession".into()],
+            ..Default::default()
+        };
+        let profile = |n: usize, nf_type: &str, service: &str| {
+            serde_json::json!({
+                "nfInstanceId": n.to_string(), "nfType": nf_type,
+                "allowedNfDomains": [".*"], "allowedNfTypes": ["AMF"],
+                "nfServices": [{"serviceInstanceId": "s", "serviceName": service}],
+            })
+        };
+        let built = || crate::access::BUILT.with(|n| n.get());
+        let before = built();
+        for n in 0..1000 {
+            let other_type = profile(n, "UDM", "nsmf-pdusession");
+            assert!(!matches(&other_type, "REGISTERED", &query));
+        }
+        let suspended = profile(0, "SMF", "nsmf-pdusession");
+        assert!(!matches(&suspended, "SUSPENDED", &query));
+        let other_service = profile(0, "SMF", "nsmf-event-exposure");
+        assert!(!matches(&other_service, "REGISTERED", &query));
+        assert_eq!(built() - before, 0);
+        matches(&suspended, "REGISTERED", &query);
+        assert_eq!(built() - before, 1);
+    }
 
     /// Whether a profile matches the query.
     fn matches(doc: &serde_json::Value, status: &str, query: &DiscoveryQuery) -> bool {

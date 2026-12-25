@@ -74,10 +74,25 @@ fn stored_searches_are_bounded() {
         searches.store(Some(owner), &matches, 0..1, HOUR, at)
     };
     assert_eq!(store("large", MAX_BYTES_PER_CONSUMER, now), None);
-    let half = MAX_BYTES_PER_CONSUMER / 2;
-    let stored = (0..20).filter(|n| store(&n.to_string(), half, now).is_some());
-    assert_eq!(stored.count(), MAX_BYTES / MAX_BYTES_PER_CONSUMER * 2 - 1);
-    assert!(read(&other, "other"), "still there");
+    let half = MAX_BYTES_PER_CONSUMER / 2 - 100;
+    let consumers: Vec<String> = (0..12).map(|n| n.to_string()).collect();
+    let stored: Vec<String> = (61..)
+        .zip(&consumers)
+        .map(|(n, owner)| store(owner, half, now + Duration::from_secs(n)).expect("stored"))
+        .collect();
+    let at = now + Duration::from_secs(90);
+    let read = |id: &str, by: &str| searches.read(id, Part::Complete, Some(by), at).is_some();
+    let kept: Vec<bool> = stored
+        .iter()
+        .zip(&consumers)
+        .map(|(id, by)| read(id, by))
+        .collect();
+    assert_eq!(
+        kept,
+        [[false; 4].as_slice(), &[true; 8]].concat(),
+        "the oldest go"
+    );
+    assert!(!read(&other, "other"), "it was the oldest of all");
     assert!(
         store("late", half, now + HOUR * 2).is_some(),
         "ended ones go"
@@ -120,6 +135,6 @@ fn one_consumer_cannot_fill_the_store() {
 fn the_number_of_stored_searches_is_bounded() {
     let (searches, now) = (Searches::default(), Instant::now());
     let store = |n: usize| searches.store(Some(&n.to_string()), &[], 0..0, HOUR, now);
-    assert!((0..MAX_SEARCHES).all(|n| store(n).is_some()));
-    assert_eq!(store(MAX_SEARCHES), None);
+    assert!((0..=MAX_SEARCHES).all(|n| store(n).is_some()));
+    assert_eq!(searches.by_id.lock().unwrap().len(), MAX_SEARCHES);
 }

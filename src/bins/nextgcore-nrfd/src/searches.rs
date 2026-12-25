@@ -8,15 +8,15 @@ use std::ops::Range;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-/// The bytes of all stored results together. A result for which there is no room is not
-/// stored: the answer then has `numNfInstComplete` and no `searchId`. Our value.
+/// The bytes of all stored results together; the oldest go to make room. Our value.
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 /// How many results are stored for one consumer, and their bytes together; the next takes
-/// the place of its oldest ones. The consumers without a proven identity count as one. Our
-/// values.
+/// the place of its oldest ones. A single result over the bytes is not stored: the answer
+/// then has `numNfInstComplete` and no `searchId`. The consumers without a proven identity
+/// count as one. Our values.
 const MAX_SEARCHES_PER_CONSUMER: usize = 16;
 const MAX_BYTES_PER_CONSUMER: usize = 8 * 1024 * 1024;
-/// How many are stored in all. Our value.
+/// How many are stored in all; the oldest go too. Our value.
 const MAX_SEARCHES: usize = 1024;
 
 struct Search {
@@ -53,7 +53,7 @@ pub fn searches() -> &'static Searches {
 
 impl Searches {
     /// Store the result of a search, of which the answer has `answered`, for `lifetime`.
-    /// Returns its `searchId`, or `None` when there is no room for it.
+    /// Returns its `searchId`, or `None` when it is too large to be stored.
     pub fn store(
         &self,
         owner: Option<&str>,
@@ -75,28 +75,36 @@ impl Searches {
 
         let mut by_id = self.by_id.lock().unwrap_or_else(|e| e.into_inner());
         by_id.retain(|_, s| s.ends > now);
-        let mut held: usize = by_id.values().map(|s| s.bytes).sum();
-        let mut own: Vec<(Instant, usize, String)> = by_id
+        let mut oldest: Vec<(Instant, String, usize, bool)> = by_id
             .iter()
-            .filter(|(_, s)| s.owner.as_deref() == owner)
-            .map(|(id, s)| (s.stored, s.bytes, id.clone()))
+            .map(|(id, s)| (s.stored, id.clone(), s.bytes, s.owner.as_deref() == owner))
             .collect();
-        own.sort_unstable();
-        let (mut left, mut own_bytes) = (own.len(), own.iter().map(|s| s.1).sum::<usize>());
-        let mut replaced = own.iter();
-        while left >= MAX_SEARCHES_PER_CONSUMER || own_bytes + bytes > MAX_BYTES_PER_CONSUMER {
-            let (_, freed, _) = replaced.next()?;
-            left -= 1;
-            own_bytes -= freed;
-            held -= freed;
-        }
-        let kept = replaced.len();
-        let replaced = &own[..own.len() - kept];
-        if by_id.len() - replaced.len() >= MAX_SEARCHES || held + bytes > MAX_BYTES {
-            return None;
-        }
-        for (_, _, id) in replaced {
-            by_id.remove(id);
+        oldest.sort_unstable();
+        let count = |own_only: bool| {
+            let counted = oldest.iter().filter(|(_, _, _, own)| *own || !own_only);
+            counted.fold((0, 0), |(n, held), s| (n + 1, held + s.2))
+        };
+        let ((mut own, mut own_bytes), (mut all, mut all_bytes)) = (count(true), count(false));
+        // The consumer's own oldest results make room first, so that it takes the place of
+        // another only when the whole store is full.
+        for own_only in [true, false] {
+            for (_, id, freed, is_own) in &oldest {
+                let full = if own_only {
+                    own >= MAX_SEARCHES_PER_CONSUMER || own_bytes + bytes > MAX_BYTES_PER_CONSUMER
+                } else {
+                    all >= MAX_SEARCHES || all_bytes + bytes > MAX_BYTES
+                };
+                if !full {
+                    break;
+                }
+                if (own_only && !is_own) || by_id.remove(id).is_none() {
+                    continue;
+                }
+                (all, all_bytes) = (all - 1, all_bytes - freed);
+                if *is_own {
+                    (own, own_bytes) = (own - 1, own_bytes - freed);
+                }
+            }
         }
         let id = uuid::Uuid::new_v4().to_string();
         let search = Search {
