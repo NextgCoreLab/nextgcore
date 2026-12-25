@@ -10341,6 +10341,9 @@ impl NgapServer {
     /// to the one its new N2 connection was given. A UE coming back from CM-IDLE
     /// arrives under a fresh id (#518, #609).
     fn rekey_ue_sessions(&mut self, old_id: u64, new_id: u64) {
+        if old_id != new_id {
+            self.note_moved_ue(old_id, new_id);
+        }
         self.sbi_offload.rekey_ue(old_id, new_id);
         // #2370 review m5: the emergency context, and with it which session is the
         // emergency PDU session, follows the UE. Left under the old ID, a UE back from
@@ -10915,7 +10918,6 @@ impl NgapServer {
                 .retain(|(ue, _), _| *ue != held_id);
             self.ul_request_types.retain(|(ue, _), _| *ue != held_id);
             self.ul_named_slices.retain(|(ue, _), _| *ue != held_id);
-            self.note_moved_ue(held_id, amf_ue_ngap_id);
             log::info!(
                 "UE {held_id} is UE {amf_ue_ngap_id} now: a message on its new connection \
                  passed the integrity check (TS 24.501 §4.4.4.3)"
@@ -28902,6 +28904,7 @@ mod tests {
     mod context_transfer_tests;
     /// #3386, #2827, #2828: requests that wait for the UE.
     mod deferred_location_tests;
+    mod deregistration_tests;
     /// #2816: EAP-AKA' between the UE and the AUSF.
     mod eap_authentication_tests;
     /// Handler-level tests asserting what amfd SENDS (#760, ...), in their own file.

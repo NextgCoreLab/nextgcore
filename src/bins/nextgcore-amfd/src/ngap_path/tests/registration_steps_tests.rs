@@ -679,10 +679,8 @@ async fn a_late_completion_is_undone() {
         assert_eq!(rig.sent(), vec![], "{how}: no REGISTRATION ACCEPT");
         assert_eq!(rig.server.ue_auth_state.len(), 0, "{how}");
         assert!(rig.server.completions.is_empty(), "{how}");
-        // A deregistration purges at once, and the answer that comes later again.
-        let purges = if how == "deregistration" { 2 } else { 1 };
-        let mut expected = vec![END_AM_POLICY, UNSUBSCRIBE];
-        expected.resize(2 + purges, PURGE);
+        // The answer of the UDM comes after the end, and is what there is to purge.
+        let expected = [END_AM_POLICY, UNSUBSCRIBE, PURGE];
         assert_eq!(ended(&seen, expected.len()).await, expected, "{how}");
         assert!(
             !crate::nsac::is_admitted(SUPI, "3GPP_ACCESS", &crate::nsac::tests::snssai(1)),
