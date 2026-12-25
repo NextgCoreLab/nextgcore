@@ -1804,6 +1804,11 @@ impl DataPlaneUrr {
     /// full (total, UL or DL), else a provisioned time quota elapsed since the first
     /// packet after its grant.
     fn quota_reached(&self) -> Option<UrrReportReason> {
+        self.quota_reached_in(&self.meter.lock().unwrap())
+    }
+
+    /// [`Self::quota_reached`] for a caller that holds the meter lock.
+    fn quota_reached_in(&self, meter: &TimeMeter) -> Option<UrrReportReason> {
         let vol =
             |q: Option<u64>, used: &AtomicU64| q.is_some_and(|q| used.load(Ordering::Relaxed) >= q);
         if vol(self.volume_quota_total(), &self.quota_used_total)
@@ -1812,13 +1817,19 @@ impl DataPlaneUrr {
         {
             return Some(UrrReportReason::VolumeQuota);
         }
-        let time = self.time_quota_secs().is_some_and(|q| {
-            let m = self.meter.lock().unwrap();
-            m.measured(std::time::Instant::now())
-                .saturating_sub(m.quota_anchor)
+        self.time_quota_reached(meter)
+            .then_some(UrrReportReason::TimeQuota)
+    }
+
+    /// Whether the time measured since the time quota was granted has reached it
+    /// (#820).
+    fn time_quota_reached(&self, meter: &TimeMeter) -> bool {
+        self.time_quota_secs().is_some_and(|q| {
+            meter
+                .measured(std::time::Instant::now())
+                .saturating_sub(meter.quota_anchor)
                 >= std::time::Duration::from_secs(q as u64)
-        });
-        time.then_some(UrrReportReason::TimeQuota)
+        })
     }
 
     /// Install this URR's quota limits (TS 29.244 §8.2.40, §8.2.41), replacing
@@ -1842,6 +1853,7 @@ impl DataPlaneUrr {
         time_quota_secs: Option<u32>,
     ) {
         let vol = |v: Option<u64>| v.unwrap_or(NO_VOLUME_THRESHOLD);
+        let mut meter = self.meter.lock().unwrap();
         self.volume_quota_total_raw
             .store(vol(volume_total), Ordering::Relaxed);
         self.volume_quota_ul_raw
@@ -1850,7 +1862,8 @@ impl DataPlaneUrr {
             .store(vol(volume_dl), Ordering::Relaxed);
         self.time_quota_secs_raw
             .store(time_quota_secs.unwrap_or(NO_TIME_QUOTA), Ordering::Relaxed);
-        self.rebase_quota_to_ongoing();
+        self.rebase_volume_quota_to_ongoing(&meter);
+        meter.quota_anchor = meter.report_anchor;
         self.quota_exhausted.store(false, Ordering::Relaxed);
     }
 
@@ -1867,6 +1880,7 @@ impl DataPlaneUrr {
         time_quota_secs: Option<u32>,
     ) {
         let volume_ie = volume_total.is_some() || volume_ul.is_some() || volume_dl.is_some();
+        let mut meter = self.meter.lock().unwrap();
         if volume_ie {
             // A present Volume Quota IE replaces the IE AS A WHOLE (§8.2.50): its
             // flags say which of total/UL/DL it carries, and an unflagged one is no
@@ -1878,11 +1892,11 @@ impl DataPlaneUrr {
                 .store(vol(volume_ul), Ordering::Relaxed);
             self.volume_quota_dl_raw
                 .store(vol(volume_dl), Ordering::Relaxed);
-            self.rebase_volume_quota_to_ongoing();
+            self.rebase_volume_quota_to_ongoing(&meter);
         }
         if let Some(t) = time_quota_secs {
             self.time_quota_secs_raw.store(t, Ordering::Relaxed);
-            self.rebase_time_quota_to_ongoing();
+            meter.quota_anchor = meter.report_anchor;
         }
         if !volume_ie && time_quota_secs.is_none() {
             return;
@@ -1893,7 +1907,7 @@ impl DataPlaneUrr {
         // re-grants an exhausted volume quota (or the reverse). A quota the re-base
         // itself leaves reached is not latched here: the next packet finds it and
         // reports the exhaustion.
-        if self.quota_reached().is_none() {
+        if self.quota_reached_in(&meter).is_none() {
             self.quota_exhausted.store(false, Ordering::Relaxed);
             return;
         }
@@ -1914,14 +1928,10 @@ impl DataPlaneUrr {
     /// ... against the new ... quota ... i.e. ... discard any remaining quota"): the old
     /// remaining allowance is dropped, but what was measured since the last report
     /// still counts. Re-basing to zero let that usage pass free.
-    fn rebase_quota_to_ongoing(&self) {
-        self.rebase_volume_quota_to_ongoing();
-        self.rebase_time_quota_to_ongoing();
-    }
-
-    fn rebase_volume_quota_to_ongoing(&self) {
-        // #902: under the meter lock, which `record` holds for its counter updates.
-        let _meter = self.meter.lock().unwrap();
+    ///
+    /// The caller holds the meter lock (#902), as `record` does for its counter updates,
+    /// and sets the time quota's anchor to the last report in the same way.
+    fn rebase_volume_quota_to_ongoing(&self, _meter: &TimeMeter) {
         for (dst, src) in [
             (&self.quota_used_total, &self.acc_total_bytes),
             (&self.quota_used_ul, &self.acc_ul_bytes),
@@ -1931,15 +1941,8 @@ impl DataPlaneUrr {
         }
     }
 
-    fn rebase_time_quota_to_ongoing(&self) {
-        let mut m = self.meter.lock().unwrap();
-        m.quota_anchor = m.report_anchor;
-    }
-
     /// The same for a newly received volume threshold.
-    fn rebase_volume_threshold_to_ongoing(&self) {
-        // #902: under the meter lock, which `record` holds for its counter updates.
-        let _meter = self.meter.lock().unwrap();
+    fn rebase_volume_threshold_to_ongoing(&self, _meter: &TimeMeter) {
         for (dst, src) in [
             (&self.thr_used_total, &self.acc_total_bytes),
             (&self.thr_used_ul, &self.acc_ul_bytes),
@@ -1947,13 +1950,6 @@ impl DataPlaneUrr {
         ] {
             dst.store(src.load(Ordering::Acquire), Ordering::Relaxed);
         }
-    }
-
-    /// The same for a newly received time threshold: measured from the start of the
-    /// ongoing measurement (the last report).
-    fn rebase_time_threshold_to_ongoing(&self) {
-        let mut m = self.meter.lock().unwrap();
-        m.thr_anchor = m.report_anchor;
     }
 
     fn volume(slot: &AtomicU64) -> Option<u64> {
@@ -1987,6 +1983,7 @@ impl DataPlaneUrr {
     ) {
         let vol = |v: Option<u64>| v.unwrap_or(NO_VOLUME_THRESHOLD);
         let sec = |v: Option<u32>| v.unwrap_or(NO_TIME_THRESHOLD);
+        let mut meter = self.meter.lock().unwrap();
         let changed = [
             self.volume_threshold_total_raw
                 .swap(vol(volume_total), Ordering::Relaxed)
@@ -2002,14 +1999,14 @@ impl DataPlaneUrr {
         // #842 review: a NEW volume threshold counts the ongoing measurement
         // (§5.2.2.3.1); an unchanged one keeps counting where it was.
         if changed {
-            self.rebase_volume_threshold_to_ongoing();
+            self.rebase_volume_threshold_to_ongoing(&meter);
         }
         if self
             .time_threshold_secs_raw
             .swap(sec(time_threshold_secs), Ordering::Relaxed)
             != sec(time_threshold_secs)
         {
-            self.rebase_time_threshold_to_ongoing();
+            meter.thr_anchor = meter.report_anchor;
         }
         let previous = self
             .measurement_period_secs_raw
@@ -2066,6 +2063,7 @@ impl DataPlaneUrr {
         measurement_period_secs: Option<u32>,
     ) {
         let mut volume_changed = false;
+        let mut meter = self.meter.lock().unwrap();
         if volume_total.is_some() || volume_ul.is_some() || volume_dl.is_some() {
             // A present Volume Threshold IE replaces the IE as a whole (§8.2.13).
             for (slot, v) in [
@@ -2078,11 +2076,11 @@ impl DataPlaneUrr {
             }
         }
         if volume_changed {
-            self.rebase_volume_threshold_to_ongoing();
+            self.rebase_volume_threshold_to_ongoing(&meter);
         }
         if let Some(t) = time_threshold_secs {
             if self.time_threshold_secs_raw.swap(t, Ordering::Relaxed) != t {
-                self.rebase_time_threshold_to_ongoing();
+                meter.thr_anchor = meter.report_anchor;
             }
         }
         if let Some(p) = measurement_period_secs {
@@ -2173,9 +2171,14 @@ impl DataPlaneUrr {
         // #902: every counter of this packet is updated under the meter lock (already
         // taken per packet for the time measurement), so a quota/threshold re-base --
         // which copies the ongoing counts under the same lock -- can never overwrite a
-        // concurrent packet's add. Released before any limit is evaluated: those
-        // evaluations take the lock themselves.
+        // concurrent packet's add. #2766: the limits are checked and the latches set
+        // under it too. Uplink and downlink run at the same time: of two packets that
+        // reach a quota together one reports it, and neither latches a quota that an
+        // Update URR has replaced meanwhile.
         let mut meter = self.meter.lock().unwrap();
+        if self.quota_exhausted.load(Ordering::Relaxed) {
+            return UrrOutcome::QuotaAlreadyExhausted;
+        }
         self.acc_total_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.acc_total_pkts.fetch_add(1, Ordering::Relaxed);
         // #842 review: the quota and the thresholds are measured on their OWN counters,
@@ -2196,11 +2199,6 @@ impl DataPlaneUrr {
         };
 
         let mut outcome = UrrOutcome::Continue;
-        // A quota already found exhausted stays exhausted until it is re-provisioned,
-        // so later packets are dropped WITHOUT re-reporting (the latch is what makes
-        // the report once-per-transition rather than once-per-packet).
-        let already_exhausted = self.quota_exhausted.load(Ordering::Relaxed);
-
         let (directional, dir_threshold, dir_quota) = if is_uplink {
             // AcqRel (#771): pairs with `take_usage`'s Acquire swap, so a harvest that
             // takes this packet also sees the total-counter add sequenced before it,
@@ -2223,7 +2221,6 @@ impl DataPlaneUrr {
         };
 
         meter.on_packet(std::time::Instant::now());
-        drop(meter);
 
         // Track first packet time. Before the early returns below, so the time of the
         // first packet is recorded even for a session whose very first packet crosses
@@ -2240,15 +2237,8 @@ impl DataPlaneUrr {
         let volume_quota_hit = dir_quota.is_some_and(|q| directional >= q)
             || self.volume_quota_total().is_some_and(|q| total >= q);
         // ---- Time quota (§8.2.41): MEASURED time since the grant (#820) ----
-        let time_quota_hit = self.time_quota_used().is_some_and(|(used, q)| used >= q);
+        let time_quota_hit = self.time_quota_reached(&meter);
 
-        if already_exhausted {
-            // Latched by an earlier packet: dropped, not re-reported. Checked BEFORE
-            // re-evaluating the limits so a quota that was re-provisioned to nothing
-            // still does not silently resume -- only `set_quotas`/`reset_counters` may
-            // clear the latch.
-            return UrrOutcome::QuotaAlreadyExhausted;
-        }
         if volume_quota_hit || time_quota_hit {
             self.quota_exhausted.store(true, Ordering::Relaxed);
             // The exhaustion is itself reportable, so the 10-second harvest picks it up
@@ -2275,7 +2265,7 @@ impl DataPlaneUrr {
         }
 
         // Check time threshold
-        if self.time_threshold_crossed() {
+        if self.time_threshold_crossed(&meter) {
             self.time_threshold_hit.store(true, Ordering::Relaxed);
             self.threshold_exceeded.store(true, Ordering::Relaxed);
             outcome = UrrOutcome::ThresholdExceeded;
@@ -2301,9 +2291,8 @@ impl DataPlaneUrr {
     /// races the swap can have its bytes in one report and its count in the next;
     /// both are still counted exactly once.
     ///
-    /// The flag and timestamps are reset BEFORE the counters are taken: a threshold
-    /// crossed by a packet recorded after the swap re-sets `threshold_exceeded` and
-    /// is reported next time, instead of being cleared by this reset.
+    /// The flags are reset under the lock the counters are taken under, and a packet sets
+    /// them under it too (#2766): a flag that is up belongs to usage not yet taken.
     pub fn take_usage(&self) -> UrrUsage {
         self.take_usage_for(false)
     }
@@ -2328,10 +2317,6 @@ impl DataPlaneUrr {
     }
 
     fn take_report_for(&self, threshold_report: bool) -> (UrrUsage, ReportTimes) {
-        self.threshold_exceeded.store(false, Ordering::SeqCst);
-        self.time_threshold_hit.store(false, Ordering::SeqCst);
-        *self.first_pkt_time.write().unwrap() = None;
-        *self.last_report_time.write().unwrap() = Some(std::time::Instant::now());
         // #1902: the counters are taken under the meter lock, which `record` holds for
         // every counter add of a packet. Taken lock-free, one after another, a packet
         // recorded between the byte and the packet swaps put its bytes in this report
@@ -2340,6 +2325,10 @@ impl DataPlaneUrr {
         // usage report"). One critical section also makes the volume and the time IEs
         // below the same instant.
         let mut m = self.meter.lock().unwrap();
+        self.threshold_exceeded.store(false, Ordering::SeqCst);
+        self.time_threshold_hit.store(false, Ordering::SeqCst);
+        *self.first_pkt_time.write().unwrap() = None;
+        *self.last_report_time.write().unwrap() = Some(std::time::Instant::now());
         let ul_bytes = self.acc_ul_bytes.swap(0, Ordering::AcqRel);
         let dl_bytes = self.acc_dl_bytes.swap(0, Ordering::AcqRel);
         #[cfg(test)]
@@ -2422,31 +2411,15 @@ impl DataPlaneUrr {
         }
     }
 
-    /// Why this URR must report now, or `None` (#821): a crossed threshold or quota
-    /// (the flag `record()` raises), else an elapsed Measurement Period with usage
-    /// counted (PERIO).
-    /// `(measured time since the time quota was granted, the quota)`, if one is
-    /// provisioned (#820).
-    fn time_quota_used(&self) -> Option<(std::time::Duration, std::time::Duration)> {
-        let q = std::time::Duration::from_secs(self.time_quota_secs()? as u64);
-        let m = self.meter.lock().unwrap();
-        Some((
-            m.measured(std::time::Instant::now())
-                .saturating_sub(m.quota_anchor),
-            q,
-        ))
-    }
-
     /// Whether the measured time since the time threshold was (re-)applied has
     /// reached it (#820).
-    fn time_threshold_crossed(&self) -> bool {
-        let Some(t) = self.time_threshold_secs() else {
-            return false;
-        };
-        let m = self.meter.lock().unwrap();
-        m.measured(std::time::Instant::now())
-            .saturating_sub(m.thr_anchor)
-            >= std::time::Duration::from_secs(t as u64)
+    fn time_threshold_crossed(&self, meter: &TimeMeter) -> bool {
+        self.time_threshold_secs().is_some_and(|t| {
+            meter
+                .measured(std::time::Instant::now())
+                .saturating_sub(meter.thr_anchor)
+                >= std::time::Duration::from_secs(t as u64)
+        })
     }
 
     /// Evaluate the TIME limits now, without waiting for a packet (#820): measured time
@@ -2456,7 +2429,8 @@ impl DataPlaneUrr {
     /// and its time quota was enforced only when its next packet arrived. Run on every
     /// harvest tick (1 s).
     fn evaluate_time_limits(&self) {
-        if !self.is_quota_exhausted() && self.time_quota_used().is_some_and(|(used, q)| used >= q) {
+        let meter = self.meter.lock().unwrap();
+        if !self.is_quota_exhausted() && self.time_quota_reached(&meter) {
             self.quota_exhausted.store(true, Ordering::Relaxed);
             self.threshold_exceeded.store(true, Ordering::Relaxed);
             log::info!(
@@ -2465,7 +2439,7 @@ impl DataPlaneUrr {
                 self.urr_id
             );
         }
-        if self.time_threshold_crossed() {
+        if self.time_threshold_crossed(&meter) {
             self.time_threshold_hit.store(true, Ordering::Relaxed);
             self.threshold_exceeded.store(true, Ordering::Relaxed);
         }
@@ -2513,6 +2487,8 @@ impl DataPlaneUrr {
         m.accumulated += by;
     }
 
+    /// Why this URR must report now, or `None` (#821): a crossed threshold or quota
+    /// (the flag `record()` raises), else an elapsed Measurement Period (PERIO).
     pub fn report_due(&self) -> Option<UrrReportReason> {
         self.evaluate_time_limits();
         // #80: an exhausted quota is reported as a QUOTA report, not as a threshold
@@ -10507,6 +10483,56 @@ mod tests {
         assert_eq!(next.start, lost.start);
         assert_eq!(next.duration.map(|d| d.as_secs()), Some(7));
         assert_eq!(next.first_pkt, lost.first_pkt);
+    }
+
+    /// **#2766**. Uplink and downlink reach a quota together: one packet reports it, and
+    /// nothing is counted after it. A threshold taken by a report is not reported again.
+    #[test]
+    fn a_quota_two_directions_reach_together_is_reported_once_2766() {
+        for _ in 0..300 {
+            let urr = DataPlaneUrr::new(1);
+            urr.set_quotas(Some(1000), None, None, None);
+            let start = std::sync::Barrier::new(4);
+            let reported: usize = std::thread::scope(|s| {
+                let packets = |uplink| {
+                    start.wait();
+                    (0..20)
+                        .filter(|_| urr.record(100, uplink).needs_report())
+                        .count()
+                };
+                let threads = [true, false, true, false].map(|up| s.spawn(move || packets(up)));
+                threads.into_iter().map(|t| t.join().unwrap()).sum()
+            });
+            assert_eq!((reported, urr.usage().total_bytes()), (1, 1000));
+        }
+
+        // Each threshold report has the usage that crossed the threshold.
+        let urr = DataPlaneUrr::new(1);
+        urr.set_reporting(Some(1000), None, None, None, None);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let senders = [true, false].map(|up| {
+                let urr = &urr;
+                s.spawn(move || {
+                    for _ in 0..200_000 {
+                        urr.record(100, up);
+                    }
+                })
+            });
+            let reports = s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    if urr.claim_report().is_some() {
+                        let bytes = urr.take_usage_for_threshold().total_bytes();
+                        assert!(bytes >= 1000, "a report of {bytes} bytes");
+                    }
+                }
+            });
+            for sender in senders {
+                sender.join().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+            reports.join().unwrap();
+        });
     }
 
     /// #902, deterministically: a re-base waits for a packet that is mid-record. The
