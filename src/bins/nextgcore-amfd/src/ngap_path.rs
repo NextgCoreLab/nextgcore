@@ -37,6 +37,7 @@ use crate::sbi_path::{split_authority, AusfAuthentication, SessionSmf};
 use crate::timer::{AmfTimerConfigs, AmfTimerId};
 use eap_authentication::EapExchange;
 use nextgcore_ngap_gen::generated as ngap_gen;
+use nextgcore_sbi::message_priority::with_priority;
 use registration_steps::{
     create_ue_policy_at_pcf, Identified, RegistrationProcedure, RunningCompletion, RunningStep,
     StepKind, StepResult, TransferredContext, UePolicyJob, MAX_REGISTRATION_STEPS,
@@ -2075,6 +2076,8 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
     // What this request presented in clear.
     u.suci = c.suci.clone();
     u.registration_type = c.registration_type;
+    u.priority_access_cause = c.priority_access_cause;
+    u.emergency_access_cause = c.emergency_access_cause;
     u.nas_message_type = c.nas_message_type;
     u.ue_security_capability = c.ue_security_capability.clone();
     u.ue_network_capability = c.ue_network_capability.clone();
@@ -2170,6 +2173,19 @@ impl UeNasContext {
     fn is_emergency(&self) -> bool {
         self.amf_ue.registration_type == crate::gmm_build::registration_type::EMERGENCY
             || self.emergency_service_request.is_some()
+    }
+
+    /// The SBI Message Priority of the requests of this UE's procedures (TS 29.500 §6.8.4,
+    /// #3281), `None` for an ordinary UE.
+    fn sbi_priority(&self) -> Option<u8> {
+        let emergency = self.is_emergency()
+            || self.procedure.fallback
+            || self.amf_ue.emergency_access_cause
+            || self.amf_ue.unauthenticated_emergency;
+        crate::sbi_path::higher_priority(
+            crate::sbi_path::priority_message_priority(&self.amf_ue),
+            emergency.then(crate::sbi_path::emergency_message_priority),
+        )
     }
 
     /// CM-IDLE: the N1 connection was released (set at UE Context Release
@@ -3265,6 +3281,41 @@ fn is_emergency_request_type(request_type: Option<u8>) -> bool {
 }
 /// The spacing of the re-selection attempts within the window.
 const ESTABLISHMENT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Record the RRC Establishment Cause of the connection `ue` is on
+/// ([`NgapServer::note_establishment_cause`]).
+fn set_establishment_cause(ue: &mut AmfUe, rrc_establishment_cause: u8) {
+    use crate::ngap_types::RrcEstablishmentCause as C;
+    ue.priority_access_cause = [
+        C::HighPriorityAccess as u8,
+        C::MpsPriorityAccess as u8,
+        C::McsPriorityAccess as u8,
+    ]
+    .contains(&rrc_establishment_cause);
+    ue.emergency_access_cause = rrc_establishment_cause == C::Emergency as u8;
+}
+
+/// The SBI Message Priority of the exchanges for a PDU session: that of its UE, or of
+/// emergency calls when the session is on the emergency DNN.
+///
+/// Takes the locks of the UE store and of the context, one after the other.
+fn session_sbi_priority(
+    ues: &crate::ue_store::UeStore<UeNasContext>,
+    emergency_dnn: &str,
+    (ue, psi): crate::sbi_offload::SbiKey,
+) -> Option<u8> {
+    let of_ue = ues.with_mut(ue, |s| s.sbi_priority()).flatten();
+    let ctx = crate::context::amf_self();
+    let on_emergency_dnn = ctx
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .sess_find_by_psi(ue, psi)
+        .is_some_and(|s| s.dnn.as_deref() == Some(emergency_dnn));
+    crate::sbi_path::higher_priority(
+        of_ue,
+        on_emergency_dnn.then(crate::sbi_path::emergency_message_priority),
+    )
+}
+
 /// At most this many establishments wait at once. Beyond it, one is answered
 /// at once (5GMM #90), as before the window existed.
 const MAX_PENDING_ESTABLISHMENTS: usize = 1024;
@@ -3489,6 +3540,13 @@ impl NgapServer {
             let ctx = handle.read().unwrap_or_else(|e| e.into_inner());
             (ctx.ue_store(), ctx.t3512_value)
         };
+        let emergency = crate::emergency::EmergencyHandler::new();
+        let sbi_offload = {
+            let ues = Arc::clone(&ue_auth_state);
+            let emergency_dnn = emergency.emergency_dnn().to_string();
+            crate::sbi_offload::SbiOffload::new(MAX_OFFLOADED_SBI)
+                .prioritised_by(move |key| session_sbi_priority(&ues, &emergency_dnn, key))
+        };
 
         Ok(Self {
             transport,
@@ -3537,7 +3595,7 @@ impl NgapServer {
             ho_preparation_wait: handover_smf_wait_from_env("AMF_HANDOVER_PREPARATION_SMF_WAIT_MS"),
             ho_command_wait: handover_smf_wait_from_env("AMF_HANDOVER_COMMAND_SMF_WAIT_MS"),
             eps_ho_in_flight: HashMap::new(),
-            emergency: crate::emergency::EmergencyHandler::new(),
+            emergency,
             ngap_overload_declared: false,
             up_active: std::collections::HashSet::new(),
             last_session_sweep: std::time::Instant::now(),
@@ -3572,7 +3630,7 @@ impl NgapServer {
             next_smf_join: 1,
             #[cfg(test)]
             last_eps_prepared_ebis: None,
-            sbi_offload: crate::sbi_offload::SbiOffload::new(MAX_OFFLOADED_SBI),
+            sbi_offload,
             registration_offload: crate::sbi_offload::SbiOffload::new(MAX_REGISTRATION_STEPS),
             registration_steps: HashMap::new(),
             next_registration_step: 1,
@@ -5063,6 +5121,7 @@ impl NgapServer {
                 Some(ConnectionEnd::Deregistered) => {
                     smf_work.extend(sm_contexts.into_iter().map(|(psi, sm_ref, smf)| {
                         NgResetSmfCall::Release {
+                            priority: self.sbi_offload.priority_for((amf_ue_ngap_id, psi)),
                             amf_ue_ngap_id,
                             psi,
                             sm_ref,
@@ -5428,7 +5487,7 @@ impl NgapServer {
         // protected (TS 24.501 §4.4.6), so its message type is inside the security
         // header, not at octet 3; recognised here before the plain dispatch.
         if let Some(plain_sr) = initial_service_request_plain(&nas) {
-            let handled = self
+            return self
                 .handle_idle_service_request(
                     association_id,
                     amf_ue_ngap_id,
@@ -5437,9 +5496,6 @@ impl NgapServer {
                     &plain_sr,
                 )
                 .await;
-            // #1222: the UE's context is now on this connection's id.
-            self.note_establishment_cause(amf_ue_ngap_id, initial_ue.rrc_establishment_cause);
-            return handled;
         }
 
         // #1691: a DEREGISTRATION REQUEST from 5GMM-IDLE (TS 24.501 §5.5.2.2.1) is an
@@ -5447,7 +5503,6 @@ impl NgapServer {
         // context (§4.4.6). Before, it reached the plain dispatch below, which read a MAC
         // octet as its message type and dropped it, so the UE stayed REGISTERED here.
         if let Some(plain) = initial_protected_deregistration_request(&nas).map(<[u8]>::to_vec) {
-            self.note_establishment_cause(amf_ue_ngap_id, initial_ue.rrc_establishment_cause);
             return self
                 .handle_idle_deregistration_request(
                     association_id,
@@ -5637,18 +5692,11 @@ impl NgapServer {
     /// configured for high priority access (§4.5.2). Each connection rewrites the flag:
     /// the cause describes this access attempt.
     ///
-    /// TS 23.502 §4.3.2.2.1 step 3 and TS 29.500 §6.8.4 then have the AMF mark the
-    /// UE's CreateSMContext with a Message Priority header.
+    /// TS 23.502 §4.3.2.2.1 step 3 and TS 29.500 §6.8.4 then have the AMF give the
+    /// requests of the UE's procedures a Message Priority ([`UeNasContext::sbi_priority`]).
     fn note_establishment_cause(&mut self, amf_ue_ngap_id: u64, rrc_establishment_cause: u8) {
-        use crate::ngap_types::RrcEstablishmentCause as C;
-        let priority = [
-            C::HighPriorityAccess as u8,
-            C::MpsPriorityAccess as u8,
-            C::McsPriorityAccess as u8,
-        ]
-        .contains(&rrc_establishment_cause);
         self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
-            state.amf_ue.priority_access_cause = priority;
+            set_establishment_cause(&mut state.amf_ue, rrc_establishment_cause);
         });
     }
 
@@ -10271,16 +10319,19 @@ impl NgapServer {
         if !self.ue_policy_creates.insert(amf_ue_ngap_id) {
             return UePolicyCreate::Skipped("UE policy association being created");
         }
-        self.registration_offload
-            .spawn(create_ue_policy_at_pcf(UePolicyJob {
-                ue: amf_ue_ngap_id,
-                supi,
-                held_at,
-                serving: (serving_mcc, serving_mnc),
-                guami: (guami_mcc, guami_mnc),
-                amf_id_hex,
-                container: ue_policy_container,
-            }));
+        let job = UePolicyJob {
+            ue: amf_ue_ngap_id,
+            supi,
+            held_at,
+            serving: (serving_mcc, serving_mnc),
+            guami: (guami_mcc, guami_mnc),
+            amf_id_hex,
+            container: ue_policy_container,
+        };
+        self.registration_offload.spawn(with_priority(
+            state.sbi_priority(),
+            create_ue_policy_at_pcf(job),
+        ));
         UePolicyCreate::Attempted
     }
 
@@ -10415,6 +10466,7 @@ impl NgapServer {
         state.left_cm_idle = false;
         state.cm_idle = false;
         state.mobile_reachable_expired = false;
+        set_establishment_cause(&mut state.amf_ue, initial_ue.rrc_establishment_cause);
         // #1703 review (e): where the UE is now, so the DEREGISTERED and
         // LOSS_OF_CONNECTIVITY reports carry this connection's location.
         state.amf_ue.nr_tai = crate::context::Tai5gs {
@@ -11047,10 +11099,15 @@ impl NgapServer {
             "Service Request from CM-IDLE (initial UE {amf_ue_ngap_id}): service_type={}",
             service_request_service_type(plain).unwrap_or(0)
         );
-        let resolved = service_request_s_tmsi(plain).and_then(|s_tmsi| {
-            self.ue_auth_state
-                .find_matching(|st| st.is_registered_with(s_tmsi) && st.check_proves_the_ue())
-        });
+        let resolved = service_request_s_tmsi(plain)
+            .and_then(|s_tmsi| {
+                self.ue_auth_state
+                    .find_matching(|st| st.is_registered_with(s_tmsi) && st.check_proves_the_ue())
+            })
+            .map(|(old_id, mut state)| {
+                set_establishment_cause(&mut state.amf_ue, initial_ue.rrc_establishment_cause);
+                (old_id, state)
+            });
         let Some((old_id, mut state)) = resolved else {
             return self
                 .reject_idle_service_request(
@@ -13305,7 +13362,11 @@ impl NgapServer {
         // Purge the AMF registration at UDM
         if let Some(state) = self.ue_auth_state.get(amf_ue_ngap_id) {
             if let Some(supi) = state.amf_ue.supi.clone() {
-                self.spawn_udm_purge(supi, registered_uecm_guami(&state.amf_ue));
+                self.spawn_udm_purge(
+                    supi,
+                    registered_uecm_guami(&state.amf_ue),
+                    state.sbi_priority(),
+                );
             }
         }
 
@@ -13378,8 +13439,9 @@ impl NgapServer {
         if state.policy_association_id.is_some() || state.ue_policy_association_id.is_some() {
             crate::test_support::assert_pcf_env_lock_held();
         }
+        let priority = state.sbi_priority();
         if let Some(pol_asso_id) = state.policy_association_id {
-            tokio::spawn(async move {
+            tokio::spawn(with_priority(priority, async move {
                 let (pcf_host, pcf_port) = match crate::sbi_path::resolve_nf_endpoint_async(
                     crate::sbi_path::SbiServiceType::NpcfAmPolicyControl,
                 )
@@ -13400,10 +13462,10 @@ impl NgapServer {
                 {
                     log::warn!("Npcf_AMPolicyControl_Delete({pol_asso_id}) failed: {e}");
                 }
-            });
+            }));
         }
         if let Some(pol_asso_id) = state.ue_policy_association_id {
-            tokio::spawn(async move {
+            tokio::spawn(with_priority(priority, async move {
                 let (pcf_host, pcf_port) = match crate::sbi_path::resolve_nf_endpoint_async(
                     crate::sbi_path::SbiServiceType::NpcfAmPolicyControl,
                 )
@@ -13424,7 +13486,7 @@ impl NgapServer {
                 {
                     log::warn!("Npcf_UEPolicyControl_Delete({pol_asso_id}) failed: {e}");
                 }
-            });
+            }));
         }
     }
 
@@ -16427,6 +16489,12 @@ impl NgapServer {
         let dnn = p.dnn_override.clone();
         let generation = p.generation;
         let pinned_smf = p.smf.clone();
+        // The session is not in the context yet, so its DNN says nothing.
+        let priority = crate::sbi_path::higher_priority(
+            state.sbi_priority(),
+            is_emergency_request_type(p.request_type)
+                .then(crate::sbi_path::emergency_message_priority),
+        );
         log::info!(
             "UE {amf_ue_ngap_id}: CreateSMContext for PDU session establishment PSI={psi} on \
              S-NSSAI {}, off the NGAP task (#796, #922)",
@@ -16438,44 +16506,46 @@ impl NgapServer {
         // the supervision, and a CreateSMContext that does complete late is
         // released rather than lost. The SBI client's own timeout bounds it.
         self.sbi_offload
-            .spawn_keyed((amf_ue_ngap_id, psi), move || async move {
-                // #2058: the emergency session's own SMF (where its instance is now,
-                // #2309), else a selection.
-                let smf = match pinned_smf {
-                    Some(smf) => {
-                        let d = smf.dial().await;
-                        (d.host, d.port)
-                    }
-                    None => crate::sbi_path::resolve_nf_endpoint_async(
-                        crate::sbi_path::SbiServiceType::NsmfPdusession,
-                    )
-                    .await
-                    .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777)),
-                };
-                let result = crate::sbi_path::call_smf_create_sm_context(
-                    &smf.0,
-                    smf.1,
-                    psi,
-                    sst,
-                    sd,
-                    dnn.as_deref(),
-                    &sm_pdu,
-                    redcap_indication,
-                    &identity,
-                )
-                .await;
-                Some(crate::sbi_offload::SbiOutcome::Establishment(
-                    EstablishmentAttempt {
-                        amf_ue_ngap_id,
+            .spawn_keyed((amf_ue_ngap_id, psi), move || {
+                with_priority(priority, async move {
+                    // #2058: the emergency session's own SMF (where its instance is now,
+                    // #2309), else a selection.
+                    let smf = match pinned_smf {
+                        Some(smf) => {
+                            let d = smf.dial().await;
+                            (d.host, d.port)
+                        }
+                        None => crate::sbi_path::resolve_nf_endpoint_async(
+                            crate::sbi_path::SbiServiceType::NsmfPdusession,
+                        )
+                        .await
+                        .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777)),
+                    };
+                    let result = crate::sbi_path::call_smf_create_sm_context(
+                        &smf.0,
+                        smf.1,
                         psi,
-                        generation,
                         sst,
                         sd,
-                        dnn,
-                        smf,
-                        result,
-                    },
-                ))
+                        dnn.as_deref(),
+                        &sm_pdu,
+                        redcap_indication,
+                        &identity,
+                    )
+                    .await;
+                    Some(crate::sbi_offload::SbiOutcome::Establishment(
+                        EstablishmentAttempt {
+                            amf_ue_ngap_id,
+                            psi,
+                            generation,
+                            sst,
+                            sd,
+                            dnn,
+                            smf,
+                            result,
+                        },
+                    ))
+                })
             });
     }
 
@@ -18600,12 +18670,13 @@ impl NgapServer {
                 superseded.then_some(key)
             }
             NgResetSmfCall::Release {
+                priority,
                 amf_ue_ngap_id,
                 psi,
                 sm_ref,
                 smf,
             } => {
-                self.sbi_offload.spawn(async move {
+                self.sbi_offload.spawn(with_priority(priority, async move {
                     let smf_dialled = smf.dial().await;
                     match crate::sbi_path::call_smf_release_sm_context(&smf_dialled, &sm_ref).await
                     {
@@ -18618,7 +18689,7 @@ impl NgapServer {
                         ),
                     }
                     None
-                });
+                }));
                 None
             }
         }
@@ -19681,12 +19752,13 @@ impl NgapServer {
             return false;
         };
         self.terminate_policy_associations(amf_ue_ngap_id);
+        let priority = state.sbi_priority();
         if let Some(subscription) = state.sdm_subscription_id {
             let udm = state.sdm_subscription_udm.or_else(|| self.pinned_udm());
             let supi = supi.clone();
             // As many at once as purges, together with them.
             let permits = Arc::clone(&self.udm_purge_permits);
-            tokio::spawn(async move {
+            tokio::spawn(with_priority(priority, async move {
                 let _permit = permits.acquire_owned().await;
                 let (host, port) = udm_or_selected(udm).await;
                 if let Err(e) =
@@ -19695,11 +19767,11 @@ impl NgapServer {
                 {
                     log::warn!("[{supi}] Nudm_SDM_Unsubscribe({subscription}) failed: {e}");
                 }
-            });
+            }));
         }
         if last {
             self.count_out_at_nsacf(amf_ue_ngap_id);
-            self.spawn_udm_purge(supi, registered_uecm_guami(&state.amf_ue));
+            self.spawn_udm_purge(supi, registered_uecm_guami(&state.amf_ue), priority);
         }
         true
     }
@@ -19711,15 +19783,20 @@ impl NgapServer {
     /// longer than the UE's T3510 (15 s, TS 24.501 §10.2). It is not left out, although the
     /// new registration replaces the old one at the UDM: the new one can still fail before
     /// that, and the old one would then stay.
-    fn spawn_udm_purge(&mut self, supi: String, guami: crate::context::UecmGuami) {
-        self.spawn_udm_update(supi, guami, None);
+    fn spawn_udm_purge(
+        &mut self,
+        supi: String,
+        guami: crate::context::UecmGuami,
+        priority: Option<u8>,
+    ) {
+        self.spawn_udm_update(supi, guami, None, priority);
     }
 
     /// Make the registration of `supi` at the UDM again, with the callback `token` it had.
     /// It is tried again after a failure ([`crate::sbi_path::peer_update_retry_wait`]), until
     /// a new registration or a purge waits for it: that one replaces it.
     fn spawn_udm_restore(&mut self, supi: String, guami: crate::context::UecmGuami, token: String) {
-        self.spawn_udm_update(supi, guami, Some(token));
+        self.spawn_udm_update(supi, guami, Some(token), None);
     }
 
     /// A purge, or a restore when there is a `token`. Those of one subscriber follow each
@@ -19729,6 +19806,7 @@ impl NgapServer {
         supi: String,
         guami: crate::context::UecmGuami,
         token: Option<String>,
+        priority: Option<u8>,
     ) {
         let (running, done) = tokio::sync::watch::channel(());
         let earlier = self.udm_purges.remove(&supi);
@@ -19749,7 +19827,7 @@ impl NgapServer {
         let udm = self.pinned_udm();
         let permits = Arc::clone(&self.udm_purge_permits);
         let awaited_permits = Arc::clone(&self.awaited_udm_purge_permits);
-        tokio::spawn(async move {
+        tokio::spawn(with_priority(priority, async move {
             // Dropped when this task ends, however it ends, which is what `done` reports.
             let _running = running;
             if let Some(earlier) = earlier {
@@ -19775,7 +19853,7 @@ impl NgapServer {
             {
                 log::warn!("[{supi}] UDM purge for a registration that ended failed: {e}");
             }
-        });
+        }));
     }
 
     /// The purge of `supi` that has not ended, if there is one, to wait for with
@@ -28564,6 +28642,8 @@ enum NgResetSmfCall {
     /// Release for a UE whose network-initiated de-registration the reset aborted
     /// (TS 24.501 §5.5.2.3.5 b)).
     Release {
+        /// Its SBI Message Priority, taken while the UE is still known.
+        priority: Option<u8>,
         amf_ue_ngap_id: u64,
         psi: u8,
         sm_ref: String,
@@ -28809,6 +28889,8 @@ mod tests {
     /// #2797: the SBI calls of a registration, off the NGAP task.
     mod registration_steps_tests;
     mod reject_path_tests;
+    /// #3281: the SBI Message Priority of the requests of a UE's procedures.
+    mod sbi_priority_tests;
     /// #2793, #2794, #2815: the slices of a registration and of its PDU sessions.
     mod slice_selection_tests;
     mod transfer_verification_tests;

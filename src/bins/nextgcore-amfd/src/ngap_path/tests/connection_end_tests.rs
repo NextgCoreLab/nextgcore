@@ -66,7 +66,7 @@ pub(super) async fn end(server: &mut NgapServer, how: &str, id: u64, ran: u32) {
     }
 }
 
-fn retransmitting(timer: NasProcTimer) -> Option<NasRetx> {
+pub(super) fn retransmitting(timer: NasProcTimer) -> Option<NasRetx> {
     Some(NasRetx {
         timer,
         deadline: Instant::now() + Duration::from_secs(60),
