@@ -960,10 +960,36 @@ pub fn build_authentication_request(amf_ue: &AmfUe) -> Vec<u8> {
     nextgcore_msg::build_5gmm_message(&msg).to_vec()
 }
 
+/// Build the AUTHENTICATION REQUEST with an EAP-Request of the AUSF, as it is, in the EAP
+/// message IE, the ngKSI and the ABBA (TS 24.501 §5.4.1.2.4.2, §8.2.1). RAND and AUTN are
+/// for 5G-AKA only.
+pub fn build_eap_authentication_request(amf_ue: &AmfUe, eap_request: &[u8]) -> Vec<u8> {
+    let msg = nextgcore_msg::FiveGmmMessage::AuthenticationRequest(
+        nextgcore_msg::AuthenticationRequest {
+            ngksi: nextgcore_types::KeySetIdentifier::new(amf_ue.nas_tsc, amf_ue.nas_ksi),
+            abba: nextgcore_types::Abba::new(amf_ue.abba[..amf_ue.abba_len as usize].to_vec()),
+            rand: None,
+            autn: None,
+            eap_message: Some(nextgcore_types::EapMessage::new(eap_request.to_vec())),
+        },
+    );
+    nextgcore_msg::build_5gmm_message(&msg).to_vec()
+}
+
+/// Build the AUTHENTICATION REJECT with the EAP-Failure of the AUSF (TS 24.501
+/// §5.4.1.2.2.10).
+pub fn build_eap_authentication_reject(eap_failure: &[u8]) -> Vec<u8> {
+    let msg =
+        nextgcore_msg::FiveGmmMessage::AuthenticationReject(nextgcore_msg::AuthenticationReject {
+            eap_message: Some(nextgcore_types::EapMessage::new(eap_failure.to_vec())),
+        });
+    nextgcore_msg::build_5gmm_message(&msg).to_vec()
+}
+
 /// Build Authentication Reject message (TS 24.501 Section 8.2.4).
 ///
-/// nas-06 Phase 1: encoded via nextgcore-nas. amfd never carries the optional EAP
-/// message IE, so the output is the bare plain header — byte-identical to the
+/// nas-06 Phase 1: encoded via nextgcore-nas. Without the optional EAP
+/// message IE the output is the bare plain header — byte-identical to the
 /// prior hand-rolled output. Locked by `drift_authentication_reject_through_nextgcore_nas`
 /// + `golden_authentication_reject`.
 pub fn build_authentication_reject() -> Vec<u8> {
@@ -981,6 +1007,15 @@ pub fn build_authentication_reject() -> Vec<u8> {
 /// Replays the UE security capability exactly as received in the
 /// Registration Request (anti-bidding-down, TS 33.501 Section 6.7.2).
 pub fn build_security_mode_command(amf_ue: &AmfUe) -> Option<Vec<u8>> {
+    build_security_mode_command_after(amf_ue, None)
+}
+
+/// [`build_security_mode_command`] after an EAP authentication: with its `eap_success` and
+/// the ABBA (TS 24.501 §5.4.2.2, §8.2.25).
+pub fn build_security_mode_command_after(
+    amf_ue: &AmfUe,
+    eap_success: Option<&[u8]>,
+) -> Option<Vec<u8>> {
     // nas-06 Phase 2 (Tier B, LIVE registration/security-mode path): encoded via
     // nextgcore-nas. Byte-identical to the prior hand-rolled output:
     //   - Selected NAS security algorithms (9.11.3.34: bits 8-5 ciphering, 4-1 integrity)
@@ -989,7 +1024,7 @@ pub fn build_security_mode_command(amf_ue: &AmfUe) -> Option<Vec<u8>> {
     //     are present — replicating amfd's exact `eea != 0 || eia != 0` conditional.
     //   - IMEISV request (type-1 TV, IEI 0xE, value 1 -> 0xE1)
     //   - Additional 5G security information (TLV, IEI 0x36, "retransmission requested")
-    // ABBA is intentionally not carried (matches the prior encoder). Locked by
+    // ABBA goes with an EAP-Success only. Locked by
     // `drift_security_mode_command_through_nextgcore_nas` + `golden_security_mode_command`
     // (the golden covers BOTH the 2- and 4-octet UE-sec-cap branches).
     let cap = &amf_ue.ue_security_capability;
@@ -1012,8 +1047,10 @@ pub fn build_security_mode_command(amf_ue: &AmfUe) -> Option<Vec<u8>> {
             // TS 24.501 §9.11.3.12 Table 9.11.3.12.1: bit 2 = RINMR (0x02),
             // bit 1 = HDP (0x01, kept clear: amfd never requests horizontal K'AMF derivation).
             additional_5g_security_information: Some(nextgcore_msg::ADDITIONAL_5G_SECURITY_RINMR),
-            eap_message: None,
-            abba: None,
+            eap_message: eap_success.map(|e| nextgcore_types::EapMessage::new(e.to_vec())),
+            abba: eap_success.map(|_| {
+                nextgcore_types::Abba::new(amf_ue.abba[..amf_ue.abba_len as usize].to_vec())
+            }),
             replayed_s1_ue_security_capabilities: None,
         });
     Some(nextgcore_msg::build_5gmm_message(&msg).to_vec())

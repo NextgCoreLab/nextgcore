@@ -33,8 +33,9 @@ use crate::nas_security;
 use crate::ngap_asn1;
 use crate::ngap_handler::{self, time_to_wait, NgapHandlerResult};
 use crate::ngap_sm::NgapFsm;
-use crate::sbi_path::{split_authority, SessionSmf};
+use crate::sbi_path::{split_authority, AusfAuthentication, SessionSmf};
 use crate::timer::{AmfTimerConfigs, AmfTimerId};
+use eap_authentication::EapExchange;
 use nextgcore_ngap_gen::generated as ngap_gen;
 use registration_steps::{
     create_ue_policy_at_pcf, Identified, RegistrationProcedure, RunningCompletion, RunningStep,
@@ -370,6 +371,8 @@ const UE_TIMER_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 /// Non-3GPP access uses 0x02; both match the stored `AmfUe::access_type`.
 const ACCESS_TYPE_3GPP: u8 = 0x01;
 
+/// #2816: EAP-AKA', between the UE and the AUSF.
+mod eap_authentication;
 /// #1796: Broadcast Session Setup / Release toward NG-RAN for Namf_MBSBroadcast.
 mod mbs_broadcast;
 /// #2797: the SBI calls of a registration, off the NGAP task.
@@ -936,8 +939,8 @@ impl NasProcTimer {
 /// therefore never SELECTED, only accepted as input.
 ///
 /// Returns `ue_ksi + 1` modulo the 0..=6 range, which is the smallest change that is
-/// guaranteed distinct. Distinctness is the whole requirement: the spec asks for "a
-/// value different from any in use", and the UE holds at most one 5G context.
+/// guaranteed distinct. A UE that has another context with that value answers with cause
+/// #71; the refused value is then `ue_ksi` of the next call.
 fn select_ngksi(ue_ksi: u8) -> u8 {
     const NO_KEY_AVAILABLE: u8 = 7;
     if ue_ksi >= NO_KEY_AVAILABLE {
@@ -946,6 +949,9 @@ fn select_ngksi(ue_ksi: u8) -> u8 {
     }
     (ue_ksi + 1) % NO_KEY_AVAILABLE
 }
+
+/// 5GMM cause #71 (TS 24.501 §9.11.3.2).
+const NGKSI_ALREADY_IN_USE: u8 = 71;
 
 /// What the AMF found checking a REGISTRATION REQUEST from 5GMM-IDLE
 /// ([`NgapServer::open_idle_registration_request`]).
@@ -6412,7 +6418,7 @@ impl NgapServer {
                 fallback: false,
                 started: Some(Instant::now()),
                 request: nas.to_vec(),
-                step: None,
+                ..Default::default()
             };
         });
 
@@ -6608,6 +6614,7 @@ impl NgapServer {
                 };
                 state.suci = suci.clone();
                 state.amf_ue.suci = Some(suci.clone());
+                state.procedure.by_suci = true;
                 if let Some(plmn) = req.plmn {
                     state.amf_ue.home_plmn_id = plmn;
                 }
@@ -7332,7 +7339,8 @@ impl NgapServer {
         true
     }
 
-    /// Start (or restart, on SQN resync) 5G-AKA via AUSF
+    /// Start (or restart, on SQN resync) the authentication via the AUSF, which chooses
+    /// 5G-AKA or EAP-AKA'
     /// (TS 23.502 Section 4.2.2.2.2 step 9 / TS 33.501 Section 6.1.3.2)
     fn start_authentication(&mut self, amf_ue_ngap_id: u64, resync: Option<([u8; 16], [u8; 14])>) {
         // #1774: the record stays in the store while the AUSF answers. An SBI callback
@@ -7348,6 +7356,8 @@ impl NgapServer {
         }) else {
             return;
         };
+        self.ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| s.procedure.eap = None);
 
         self.begin_step(
             amf_ue_ngap_id,
@@ -7371,18 +7381,13 @@ impl NgapServer {
         association_id: u64,
         amf_ue_ngap_id: u64,
         ran_ue_ngap_id: u32,
-        answer: crate::sbi_path::SbiResult<crate::sbi_path::AusfAuthResponse>,
+        answer: crate::sbi_path::SbiResult<crate::sbi_path::AusfAuthentication>,
     ) -> Result<()> {
         let Some(mut state) = self.ue_auth_state.remove(amf_ue_ngap_id) else {
             return Ok(());
         };
         match answer {
-            Ok(auth_resp) => {
-                state.auth_ctx_id = auth_resp.auth_ctx_id;
-                state.amf_ue.rand = auth_resp.rand;
-                state.autn = auth_resp.autn;
-                state.amf_ue.autn = auth_resp.autn.to_vec();
-                state.amf_ue.hxres_star = auth_resp.hxres_star;
+            Ok(authentication) => {
                 // Initial ABBA (TS 33.501 Annex A.7.1)
                 state.amf_ue.abba = [0x00, 0x00];
                 state.amf_ue.abba_len = 2;
@@ -7398,7 +7403,24 @@ impl NgapServer {
                 state.amf_ue.nas_tsc = 0;
                 state.amf_ue.nas_ksi = select_ngksi(state.amf_ue.nas_ue_ksi);
 
-                let auth_request = gmm_build::build_authentication_request(&state.amf_ue);
+                let auth_request = match authentication {
+                    AusfAuthentication::Aka(vector) => {
+                        state.auth_ctx_id = vector.auth_ctx_id;
+                        state.amf_ue.rand = vector.rand;
+                        state.autn = vector.autn;
+                        state.amf_ue.autn = vector.autn.to_vec();
+                        state.amf_ue.hxres_star = vector.hxres_star;
+                        gmm_build::build_authentication_request(&state.amf_ue)
+                    }
+                    AusfAuthentication::Eap(session) => {
+                        let request = gmm_build::build_eap_authentication_request(
+                            &state.amf_ue,
+                            &session.request,
+                        );
+                        state.procedure.eap = Some(EapExchange::new(session));
+                        request
+                    }
+                };
                 // amfd-07: keep the reporting GmmState in step with the live
                 // procedure stage (the authoritative state is imperative here).
                 state.gmm_fsm.transition_to_authentication();
@@ -7701,21 +7723,16 @@ impl NgapServer {
         ran_ue_ngap_id: u32,
         nas: &[u8],
     ) -> Result<()> {
-        // Authentication response parameter (IEI 0x2D, TLV, RES* 16 bytes)
-        let mut res_star: Option<[u8; 16]> = None;
-        let mut pos = 3;
-        while pos + 1 < nas.len() {
-            if nas[pos] == 0x2D {
-                let len = nas[pos + 1] as usize;
-                if len == 16 && pos + 2 + 16 <= nas.len() {
-                    let mut rs = [0u8; 16];
-                    rs.copy_from_slice(&nas[pos + 2..pos + 18]);
-                    res_star = Some(rs);
-                }
-                break;
-            }
-            pos += 1;
+        if self.eap_runs(amf_ue_ngap_id) {
+            self.handle_eap_response(amf_ue_ngap_id, nas);
+            return Ok(());
         }
+        // An EAP message answers nothing in 5G-AKA. Authentication response parameter: RES*,
+        // 16 octets.
+        let res_star = eap_authentication::authentication_response(nas)
+            .filter(|r| r.eap_message.is_none())
+            .and_then(|r| r.authentication_response_parameter)
+            .and_then(|p| <[u8; 16]>::try_from(p.res).ok());
 
         let Some(rs) = res_star else {
             log::error!("Authentication Response without RES*");
@@ -7793,7 +7810,7 @@ impl NgapServer {
         Ok(())
     }
 
-    /// Go on with the AUSF's confirmation of RES*: derive the keys and send the SECURITY
+    /// Go on with the AUSF's result of the authentication: derive the keys and send the SECURITY
     /// MODE COMMAND, or refuse the procedure.
     async fn apply_authentication_result(
         &mut self,
@@ -7809,7 +7826,7 @@ impl NgapServer {
         let confirm = match confirmed {
             Ok(c) => c,
             Err(e) => {
-                log::error!("AUSF 5G-AKA confirmation failed: {e}");
+                log::error!("The AUSF gave no result of the authentication: {e}");
                 return self
                     .authentication_not_performed(
                         association_id,
@@ -7824,7 +7841,10 @@ impl NgapServer {
 
         if !confirm.success {
             log::error!("AUSF reports AUTHENTICATION_FAILURE: Authentication Reject");
-            let auth_reject = gmm_build::build_authentication_reject();
+            let auth_reject = match confirm.eap_message {
+                Some(failure) => gmm_build::build_eap_authentication_reject(&failure),
+                None => gmm_build::build_authentication_reject(),
+            };
             self.ue_auth_state.insert(amf_ue_ngap_id, state);
             self.reject_and_release(
                 association_id,
@@ -8045,7 +8065,10 @@ impl NgapServer {
         // Security Mode Command: plain inner built by gmm_build (replaying the
         // UE's actual capabilities), wrapped integrity-protected with the new
         // 5G NAS security context (TS 24.501 Section 5.4.2.2)
-        let Some(smc_plain) = gmm_build::build_security_mode_command(&state.amf_ue) else {
+        let Some(smc_plain) = gmm_build::build_security_mode_command_after(
+            &state.amf_ue,
+            confirm.eap_message.as_deref(),
+        ) else {
             self.ue_auth_state.insert(amf_ue_ngap_id, state);
             return Ok(());
         };
@@ -8095,6 +8118,14 @@ impl NgapServer {
     ) -> Result<()> {
         let cause = nas.get(3).copied().unwrap_or(0);
         log::warn!("Authentication Failure from UE {amf_ue_ngap_id}: 5GMM cause #{cause}");
+        // In EAP-AKA' the UE says in its EAP-Response what it does not accept. Only the ngKSI
+        // is the AMF's (TS 24.501 §5.4.1.2.4.5 a)).
+        if self.eap_runs(amf_ue_ngap_id)
+            && !(cause == NGKSI_ALREADY_IN_USE && self.eap_request_outstanding(amf_ue_ngap_id))
+        {
+            log::warn!("UE {amf_ue_ngap_id}: not a failure of the EAP authentication: discarded");
+            return Ok(());
+        }
         // #1334: TS 28.552 AMF.AuthFail, "on receipt of AUTHENTICATION FAILURE".
         crate::metrics::observe_ue_authentication_failure();
 
@@ -8124,6 +8155,10 @@ impl NgapServer {
                 })
             ) {
                 state.retx = None;
+            }
+            if cause == NGKSI_ALREADY_IN_USE {
+                // The next request gets another one (`select_ngksi`).
+                state.amf_ue.nas_ue_ksi = state.amf_ue.nas_ksi;
             }
             (state.auth_failure_count, state.amf_ue.rand)
         }) {
@@ -8163,7 +8198,7 @@ impl NgapServer {
                 };
                 self.start_authentication(amf_ue_ngap_id, Some((rand, auts)));
             }
-            20 | 26 | 71 => {
+            20 | 26 | NGKSI_ALREADY_IN_USE => {
                 // MAC failure / non-5G auth unacceptable / ngKSI in use:
                 // one fresh authentication attempt
                 self.start_authentication(amf_ue_ngap_id, None);
@@ -8256,6 +8291,7 @@ impl NgapServer {
                     self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
                         // The UE is now authenticated by this SUCI, not by a 5G-GUTI.
                         state.drop_claim();
+                        state.procedure.by_suci = true;
                         state.suci = suci.clone();
                         state.amf_ue.suci = Some(suci);
                         state.amf_ue.home_plmn_id = plmn;
@@ -26024,70 +26060,6 @@ fn select_allowed_nssai(subscribed: &[SNssai], plmn_default: &[SNssai]) -> Vec<S
     }
 }
 
-/// amfd-05: build a NAS Authentication Request that relays an AUSF EAP-Request
-/// to the UE (EAP-AKA', TS 33.501 §6.1.3.1; TS 24.501 §5.4.1.2.4 / §9.11.2.2).
-///
-/// The AMF is a transparent EAP passthrough: it copies the `eap_payload` bytes
-/// returned by the AUSF (`Nausf_UEAuthentication`, TS 29.509 §6.1.3) verbatim
-/// into the EAP message IE (IEI 0x78, type 6 TLV-E) of an Authentication Request,
-/// alongside the ngKSI and ABBA. No RAND/AUTN are present (those belong to the
-/// 5G-AKA path). Encoded via nextgcore-nas so the wire image is conformant.
-///
-/// This is the additive, self-contained core of amfd-05. Driving the EAP
-/// round-trips needs the AUSF `eap-session` SBI plumbing in `sbi_path.rs`
-/// (out of this change's scope) — see the module status note.
-///
-/// FLAGGED: not yet called by the live authentication path. The branch that
-/// selects EAP-AKA' (on AUSF `authType == "EAP_AKA_PRIME"`) and loops
-/// `eapPayload` to/from the AUSF `eap-session` lives in `sbi_path.rs`, which is
-/// out of scope for this amfd-only change; wiring is E2E-deferred.
-#[allow(dead_code)]
-fn build_eap_authentication_request(tsc: u8, ksi: u8, abba: &[u8], eap_payload: &[u8]) -> Vec<u8> {
-    use nextgcore_nas::common::types::{Abba, EapMessage, KeySetIdentifier};
-    use nextgcore_nas::fiveg::message::{
-        build_5gmm_message, AuthenticationRequest, FiveGmmMessage,
-    };
-
-    let msg = FiveGmmMessage::AuthenticationRequest(AuthenticationRequest {
-        ngksi: KeySetIdentifier::new(tsc, ksi),
-        abba: Abba::new(abba.to_vec()),
-        rand: None,
-        autn: None,
-        eap_message: Some(EapMessage::new(eap_payload.to_vec())),
-    });
-    build_5gmm_message(&msg).to_vec()
-}
-
-/// amfd-05: extract the EAP-Response payload from a UE Authentication Response
-/// so the AMF can relay it back to the AUSF unchanged (transparent passthrough).
-///
-/// The plain NAS message is `EPD | SHT | msg-type | ...IEs`; the EAP message IE
-/// (IEI 0x78, TS 24.501 §9.11.2.2) carries a 2-octet length followed by the EAP
-/// packet. Returns the raw EAP packet, or `None` when no EAP message IE is
-/// present (e.g. a 5G-AKA Authentication Response carrying RES* under IEI 0x2D).
-///
-/// FLAGGED: paired with [`build_eap_authentication_request`]; not yet called by
-/// the live path (the relay loop to the AUSF lives in `sbi_path.rs`).
-#[allow(dead_code)]
-fn parse_eap_message_from_authentication_response(nas: &[u8]) -> Option<Vec<u8>> {
-    // Skip EPD, SHT, message-type.
-    let mut pos = 3;
-    while pos < nas.len() {
-        if nas[pos] == 0x78 {
-            // IEI(1) + length(2) + EAP packet.
-            let len = ((*nas.get(pos + 1)? as usize) << 8) | (*nas.get(pos + 2)? as usize);
-            let start = pos + 3;
-            let end = start.checked_add(len)?;
-            if end <= nas.len() {
-                return Some(nas[start..end].to_vec());
-            }
-            return None;
-        }
-        pos += 1;
-    }
-    None
-}
-
 /// SNPN allowed-NID list for this AMF (Rel-17, TS 23.501 §5.30).
 ///
 /// Read from `AMF_SNPN_ALLOWED_NIDS` as a comma-separated list of 11-hex-char
@@ -28135,6 +28107,8 @@ mod tests {
     /// What becomes of a UE's record when its NG connection ends, and how many records of
     /// UEs that have not authenticated are held.
     mod connection_end_tests;
+    /// #2816: EAP-AKA' between the UE and the AUSF.
+    mod eap_authentication_tests;
     /// Handler-level tests asserting what amfd SENDS (#760, ...), in their own file.
     mod handler_tests;
     /// #2380: the 5G-IA0 emergency registration's uplink NAS COUNT, and no 5G-IA0 once
@@ -29984,58 +29958,6 @@ mod tests {
             on.amf_ue.use_nextgcore_nas_security,
             "canary ON must yield a nextgcore-security AmfUe"
         );
-    }
-
-    // amfd-05 — EAP-AKA' transparent passthrough: AUSF eapPayload -> NAS
-    // Authentication Request EAP message IE (0x78) + ABBA, and the reverse.
-    #[test]
-    fn amfd05_eap_authentication_request_carries_eap_ie_and_abba() {
-        let abba = [0x00u8, 0x00];
-        let eap = [0x01u8, 0x02, 0x05, 0x10, 0xaa, 0xbb]; // opaque AUSF EAP-Request
-        let req = build_eap_authentication_request(0, 0, &abba, &eap);
-
-        // 5GMM plain header + Authentication Request message type.
-        assert_eq!(req[0], 0x7e, "5GMM EPD");
-        assert_eq!(req[1], 0x00, "plain security header");
-        assert_eq!(
-            req[2],
-            gmm_build::message_type::AUTHENTICATION_REQUEST,
-            "message type 0x56"
-        );
-        // ngKSI, then ABBA as LV (len=2, [00,00]).
-        assert_eq!(req[4], 0x02, "ABBA length");
-        assert_eq!(&req[5..7], &abba, "ABBA value carried");
-        // EAP message IE: IEI 0x78, 2-octet length, then the verbatim payload.
-        let iei = req
-            .iter()
-            .position(|&b| b == 0x78)
-            .expect("EAP message IEI 0x78");
-        let len = ((req[iei + 1] as usize) << 8) | (req[iei + 2] as usize);
-        assert_eq!(len, eap.len(), "EAP length octets");
-        assert_eq!(
-            &req[iei + 3..iei + 3 + len],
-            &eap,
-            "EAP payload relayed verbatim"
-        );
-
-        // Reverse direction: parse the EAP-Response back out of an Auth Response.
-        let mut resp = vec![
-            0x7e,
-            0x00,
-            gmm_build::message_type::AUTHENTICATION_RESPONSE,
-            0x78,
-            (eap.len() >> 8) as u8,
-            (eap.len() & 0xff) as u8,
-        ];
-        resp.extend_from_slice(&eap);
-        assert_eq!(
-            parse_eap_message_from_authentication_response(&resp).as_deref(),
-            Some(&eap[..]),
-            "EAP-Response recovered for relay to AUSF"
-        );
-        // A 5G-AKA Authentication Response (RES* under IEI 0x2D, no EAP) -> None.
-        let aka = vec![0x7e, 0x00, 0x57, 0x2d, 0x10];
-        assert!(parse_eap_message_from_authentication_response(&aka).is_none());
     }
 
     // amfd-07 — the reporting GmmState tracks the live procedure stage at each

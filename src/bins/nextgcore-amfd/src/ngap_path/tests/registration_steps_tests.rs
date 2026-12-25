@@ -100,6 +100,18 @@ fn count(seen: &Seen, method: &str) -> usize {
     seen.iter().filter(|r| r.starts_with(method)).count()
 }
 
+/// Wait until the UDM has the UECM registration of a completion. One that ends before its
+/// step has started makes no call.
+async fn udm_is_asked(seen: &Seen) {
+    for _ in 0..500 {
+        if count(seen, "PUT ") == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no UECM registration within 5 s");
+}
+
 /// The 5GMM causes of the REGISTRATION REJECTs sent to `id`.
 fn rejects(sent: &[Sent], id: u64) -> Vec<u8> {
     sent.iter()
@@ -455,6 +467,7 @@ async fn a_registration_cut_off_keeps_the_earlier_one() {
         .ue_auth_state
         .insert(id, registered_before(id, ran, port));
     complete(&mut rig, id, ran).await;
+    udm_is_asked(&seen).await;
     end(&mut rig.server, "association loss", id, ran).await;
     apply_until(&mut rig.server, SOON, no_step).await;
 
@@ -570,6 +583,7 @@ async fn completions_of_one_subscriber_follow_each_other() {
     let (first, second) = ((29_060_000u64, 2_906_000u32), (29_060_001, 2_906_001));
     secured(&mut rig, first.0, first.1, SUPI);
     complete(&mut rig, first.0, first.1).await;
+    udm_is_asked(&seen).await;
     secured(&mut rig, second.0, second.1, SUPI);
     complete(&mut rig, second.0, second.1).await;
     let waits = rig.server.ue_auth_state.get(second.0).expect("second");
@@ -658,12 +672,7 @@ async fn a_late_completion_is_undone() {
         let (id, ran) = (29_040_000 + u64::from(n), 2_904_000 + n);
         secured(&mut rig, id, ran, SUPI);
         complete(&mut rig, id, ran).await;
-        for _ in 0..100 {
-            if count(&seen, "PUT ") == 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        udm_is_asked(&seen).await;
         finish(&mut rig, how, id, ran).await;
         rig.sent();
         apply_until(&mut rig.server, SOON, no_step).await;
