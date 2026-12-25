@@ -468,15 +468,14 @@
 
     <!-- MBS Flow -->
     <h3 class="group-heading">9. Multicast/Broadcast Session (TS 23.247)</h3>
-    <p class="wf-desc">TMGI-based group session creation, UE join/leave, N4mb PFCP setup with UPF for multicast delivery.</p>
+    <p class="wf-desc">TMGI-based group session creation, UE join/leave, N4mb PFCP setup with the MB-UPF for multicast delivery.</p>
     <div class="workflow-diagram">
       <div class="workflow-step"><span class="wf-actor">AF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">POST /nmbsmf-mbssession/v1/mbs-sessions (type: MULTICAST, tmgi, service_area, qos: QCI=7)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">MBSMF</span></div>
+      <div class="workflow-step"><span class="wf-actor">MBSMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">N4mb: PFCP Session Establishment (a PDR, FAR and QER for each QoS flow); the MB-UPF allocates the ingress tunnel and the low layer SSM</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">MB-UPF</span></div>
       <div class="workflow-step"><span class="wf-actor">MBSMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Session created: id=mbs-001, TMGI=09f107fffe, state=CREATED</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Ready</span></div>
       <div class="workflow-step"><span class="wf-actor">UE-1</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">POST /mbs-sessions/mbs-001/members (supi=imsi-999700000000001) → JOINED (member_count: 1)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">MBSMF</span></div>
       <div class="workflow-step"><span class="wf-actor">UE-2</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">POST /mbs-sessions/mbs-001/members (supi=imsi-999700000000002) → JOINED (member_count: 2)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">MBSMF</span></div>
-      <div class="workflow-step"><span class="wf-actor">AF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">POST /mbs-sessions/mbs-001/activate → MBSMF establishes N4mb PFCP session with UPF</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">MBSMF</span></div>
-      <div class="workflow-step"><span class="wf-actor">MBSMF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">N4mb: PFCP Session Establish (multicast PDR, FAR with DL-TEID for each gNB, mcast group IP)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">UPF</span></div>
-      <div class="workflow-step"><span class="wf-actor">UPF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Multicast forwarding active: DL data → replicated to all member gNBs via GTP-U tunnels</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">gNBs → UEs</span></div>
+      <div class="workflow-step"><span class="wf-actor">MB-UPF</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">DL data → low layer SSM → gNBs (needs an MB-UPF; the NextGCore UPF is none yet)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">gNBs → UEs</span></div>
     </div>
 
     <!-- URSP Delivery Flow -->

@@ -747,7 +747,8 @@ PY
   local has
   report cell CGI_ECGI '' '"accuracy": ?"CGI_ECGI"' 'cellId trackingAreaId' 'nrLocation userLocation'
   local first="${at}"
-  report cell-ennb1 CGI_ECGI ',"supportedFeatures":"40000000"' '"supportedFeatures": ?"40000000"' 'userLocation nrLocation' 'cellId'
+  # Of the features offered (32, 31 and 12) the NEF has one, enNB1 (nextgcore#3020).
+  report cell-ennb1 CGI_ECGI ',"supportedFeatures":"C0000800"' '"supportedFeatures": ?"40000000"' 'userLocation nrLocation' 'cellId'
   [[ -z "${at}" ]] || monitoring "${own}" DELETE "${at}" >/dev/null
   report ta TA_RA '' '"accuracy": ?"TA_RA"' 'trackingAreaId' 'cellId nrCellId nrLocation'
   [[ -z "${at}" ]] || monitoring "${own}" DELETE "${at}" >/dev/null
@@ -760,6 +761,18 @@ PY
   r="$(status "$(monitoring "${own}" POST "${subs}" "${body/,\"maximumNumberOfReports\":100/}")")"
   if [[ "${r}" == 400 ]]; then gate PASS "monitoring request without an end: 400"
   else gate FAIL "monitoring request without an end: ${r}, want 400"; fi
+  # Its AF reads it, alone and in the list; without the AF's token it is not there (nextgcore#3022).
+  why=""
+  r="$(monitoring "${own}" GET "${first:-/none}")"
+  { [[ "$(status "${r}")" == 200 ]] && grep -qE '"accuracy": ?"CGI_ECGI"' <<<"${r}"; } || why+=" with the token $(status "${r}");"
+  r="$(monitoring "${own}" GET "${subs}")"
+  { [[ "$(status "${r}")" == 200 && -n "${first}" ]] && grep -q "/${first##*/}\"" <<<"${r}"; } || why+=" not in the AF's list, $(status "${r}");"
+  r="$(monitoring - GET "${first:-/none}")"
+  [[ "$(status "${r}")" == 404 ]] || why+=" without a token $(status "${r}"), want 404;"
+  r="$(monitoring - GET "${subs}")"
+  ! grep -q "/${first##*/}\"" <<<"${r}" || why+=" in the list without a token;"
+  if [[ -z "${why}" ]]; then gate PASS "GET of the subscription and of the list: only with its AF's token"
+  else gate FAIL "GET of the subscription:${why}"; fi
   # The subscription is the token's: nobody else's to delete.
   r="$(status "$(monitoring - DELETE "${first:-/none}")") $(status "$(monitoring "${own}" DELETE "${first:-/none}")")"
   if [[ "${r}" == "404 204" ]]; then gate PASS "DELETE of the subscription: 404 without its AF's token, 204 with it"

@@ -576,6 +576,7 @@ mod tests {
             truth: TruthStore::default(),
             target_enu: None,
             watches: Vec::new(),
+            areas: None,
         }
     }
 

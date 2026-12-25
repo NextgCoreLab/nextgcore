@@ -1,0 +1,19 @@
+# What each case of verify-pcf must print, line by line, as extended regular expressions.
+changed-rules first=001-01/1:internet commands=1 complete=204
+changed-rules changed=001-01/1:ims commands=1 complete=204
+changed-rules unchanged=nothing commands=0 complete=none
+changed-rules removed=001-01/2:none commands=1 complete=204
+updates delivered=1 complete=204
+updates new_amf=200/UE_POLICY commands=0
+updates reported=200/UE_POLICY commands=1 told=0
+updates ending=200/UE_POLICY told=1 commands=0
+updates terminate=/callback/2/terminate cause=UE_SUBSCRIPTION
+updates delete=204 told=0
+no-answer commands=5 different=1
+ue-away tries=again
+ue-away back=delivered complete=204
+udr-down down=0
+udr-down up=001-01/1:ims
+failed-page page=204 more=0
+failed-page connected=204 more=1 complete=204
+failed-page later=204 more=0
