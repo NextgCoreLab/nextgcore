@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 use crate::dns_limits::receive_pause;
@@ -23,7 +23,7 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 pub const DEFAULT_MAX_CONNECTIONS_PER_SOURCE: usize = 8;
 
 /// How long a client may take for a complete query, and to take an answer.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `message` with its length in front.
 pub fn framed(message: &[u8]) -> io::Result<Vec<u8>> {
@@ -35,6 +35,19 @@ pub fn framed(message: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 pub async fn serve(listener: TcpListener, config: Arc<DnsUdpConfig>) {
+    accept_loop(listener, config.clone(), move |stream, from| {
+        let config = config.clone();
+        async move { serve_connection(stream, from, &config, IDLE_TIMEOUT).await }
+    })
+    .await
+}
+
+/// Give each connection within the limits to `connection`, on a task of its own.
+pub async fn accept_loop<F, Fut>(listener: TcpListener, config: Arc<DnsUdpConfig>, connection: F)
+where
+    F: Fn(TcpStream, SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = io::Result<()>> + Send + 'static,
+{
     let mut failures = 0u32;
     loop {
         let (stream, from) = match listener.accept().await {
@@ -53,10 +66,10 @@ pub async fn serve(listener: TcpListener, config: Arc<DnsUdpConfig>) {
             metrics::REFUSED_QUERIES.inc(&["connection_limit"]);
             continue;
         };
-        let config = config.clone();
+        let served = connection(stream, from);
         tokio::spawn(async move {
             let _place = place;
-            if let Err(e) = serve_connection(stream, from, &config, IDLE_TIMEOUT).await {
+            if let Err(e) = served.await {
                 log::debug!("EASDF DNS/TCP connection ended: {e}");
             }
         });
@@ -64,7 +77,7 @@ pub async fn serve(listener: TcpListener, config: Arc<DnsUdpConfig>) {
 }
 
 /// Answer the queries on `stream` until it ends.
-async fn serve_connection<S>(
+pub async fn serve_connection<S>(
     mut stream: S,
     from: SocketAddr,
     config: &DnsUdpConfig,
@@ -101,7 +114,7 @@ async fn read_query<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Vec<u8>>
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::context::{
         easdf_context_final, easdf_context_init, easdf_self, lock_globals, DnsMissBehavior,
@@ -110,9 +123,9 @@ mod tests {
     use crate::data_network::DataNetwork;
     use crate::dns_limits::{QueryLimits, SourcePolicy};
     use crate::dns_wire::{parse_message, qtype, rcode, HEADER_LEN};
-    use tokio::net::{TcpStream, UdpSocket};
+    use tokio::net::UdpSocket;
 
-    fn config() -> DnsUdpConfig {
+    pub fn config() -> DnsUdpConfig {
         DnsUdpConfig {
             bind: ([127, 0, 0, 1], 0).into(),
             network: DataNetwork::default(),
@@ -125,7 +138,7 @@ mod tests {
         }
     }
 
-    fn install(addresses: Vec<String>, miss: DnsMissBehavior) {
+    pub fn install(addresses: Vec<String>, miss: DnsMissBehavior) {
         easdf_context_final();
         easdf_context_init(8);
         let entry = EasMapEntry {
@@ -136,7 +149,7 @@ mod tests {
         ctx.write().unwrap().set_dns_config(vec![entry], miss);
     }
 
-    fn query(id: u16, name: &str) -> Vec<u8> {
+    pub fn query(id: u16, name: &str) -> Vec<u8> {
         let mut out = id.to_be_bytes().to_vec();
         out.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
         for label in name.split('.') {
@@ -148,7 +161,10 @@ mod tests {
         out
     }
 
-    async fn ask(stream: &mut TcpStream, query: &[u8]) -> io::Result<Vec<u8>> {
+    pub async fn ask<S>(stream: &mut S, query: &[u8]) -> io::Result<Vec<u8>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         stream.write_all(&framed(query)?).await?;
         read_query(stream).await
     }

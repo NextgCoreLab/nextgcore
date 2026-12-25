@@ -20,7 +20,8 @@ cat >"${T}/bin/kubectl" <<'STUB'
 #!/usr/bin/env python3
 """kubectl of the self-test. STUB_BREAK: rollout, or how the LMF is wrong: no-cell-id (no
 position without measurements), lenient (ASSURED does not count), pages (sends LPP whatever
-the request says), leftover (a failed periodic request stays), takes-all (any transfer)."""
+the request says), leftover (a failed periodic request stays), takes-all (any transfer),
+accepts (what it does not have)."""
 import json, os, sys
 STATE, BREAK = os.environ['STUB_STATE'], os.environ['STUB_BREAK']
 assert sys.argv[1:3] == ['-n', 't'], sys.argv
@@ -34,8 +35,16 @@ def answer(status, cause=None, body=None):
     print(json.dumps(body or ({'cause': cause} if cause else None)) if body or cause else '')
     print(status)
     sys.exit()
-operation = args[-1].removeprefix('http://127.0.0.1:7777/nlmf-loc/v1/')
+url = args[-1].removeprefix('http://127.0.0.1:7777/')
 b = json.loads(args[args.index('--data-raw') + 1])
+if url in ('nlmf-loc/v1/configure-up', 'nlmf-loc/v1/up-subscriptions',
+           'nlmf-dataexposure/v1/subscriptions'):
+    if BREAK == 'accepts':
+        answer(201)
+    if url.endswith('up-subscriptions'):
+        answer(501, 'UNSUPPORTED_EVENT_TYPE')
+    answer(501, body={'status': 501})
+operation = url.removeprefix('nlmf-loc/v1/')
 if operation == 'cancel-location':
     if os.path.exists(STATE):
         answer(204)
@@ -70,8 +79,8 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 3 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
-for c in cell periodic transfer; do
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 4 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+for c in cell periodic transfer refused; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -86,6 +95,7 @@ lenient cell
 pages cell
 leftover periodic
 takes-all transfer
+accepts refused
 FAULTS
 
 "${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"

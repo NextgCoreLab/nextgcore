@@ -2255,6 +2255,41 @@ async fn pcfd_s_af_notify_is_enforced_and_removed_at_upfd_2315() {
     wait_until(|| !dropped(other)).await;
     assert!(!dropped(blocked) && !dropped(af) && !dropped(other));
 
+    // #2665: a rule on the uplink takes that server's packets at the session's own F-TEID,
+    // and PDR 1 the others, also where the rule comes after PDR 1's creation.
+    let (teid, _) = lookup_upf_ul_endpoint(&reference).expect("the uplink F-TEID");
+    let ul_qers = |server: [u8; 4]| {
+        let mut pkt = [0u8; 28];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&28u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&b.ue_ip);
+        pkt[16..20].copy_from_slice(&server);
+        pkt[20..22].copy_from_slice(&40000u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&5004u16.to_be_bytes());
+        let tuple = PacketTuple::from_ipv4_packet(&pkt).expect("an IPv4 packet");
+        session
+            .match_tunnel_pdr(teid, Some(&tuple), Some(b.qfi))
+            .map(|m| m.qer_ids.to_vec())
+            .expect("a PDR")
+    };
+    let ul_dropped = |server| {
+        session
+            .check_qer_gates(&ul_qers(server), true, 28)
+            .is_some()
+    };
+    assert_eq!(ul_qers(blocked), [1], "PDR 1's before");
+    let mut closed = disabled("permit out ip from 192.0.2.2 to assigned");
+    closed["smPolicyDecision"]["pccRules"]["closed"]["flowInfos"][0]["flowDirection"] =
+        serde_json::json!("BIDIRECTIONAL");
+    notify(closed).await;
+    wait_until(|| ul_dropped(blocked)).await;
+    assert!(dropped(blocked) && !ul_dropped(other) && !dropped(other));
+    notify(serde_json::json!({ "smPolicyDecision": { "pccRules": { "closed": null } } })).await;
+    wait_until(|| !ul_dropped(blocked)).await;
+    assert_eq!(ul_qers(blocked), [1]);
+
     // The AF drops it: pcfd's removal notification nulls the rule.
     let removed = pcf_sess.af_pcc_rules.remove(0);
     pcf_sess.sm_removals.add_rule(&removed);

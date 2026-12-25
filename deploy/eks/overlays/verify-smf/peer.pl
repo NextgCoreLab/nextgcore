@@ -352,6 +352,7 @@ sub rules { # the state of a session after a request's IEs
     for my $p (map { ies($_) } @{ $ie->{1} || [] }) {
         my $pdi = ies($p->{2}[0]);
         $s->{ue} = inet_ntoa(substr $pdi->{93}[0], 1, 4) if $pdi->{93} && length $pdi->{93}[0] >= 5;
+        $s->{f_teid}{ unpack 'n', $p->{56}[0] } = unpack 'H*', $pdi->{21}[0] if $pdi->{21};
         $s->{pdr}{ unpack 'n', $p->{56}[0] } = $p->{109} ? [map { unpack 'N', $_ } @{ $p->{109} }] : [];
     }
     delete $s->{pdr}{ unpack 'n', ies($_)->{56}[0] } for @{ $ie->{15} || [] };
@@ -407,14 +408,15 @@ sub on_pfcp {
     my $answer = $u->{answered}{$p} = pfcp($type + 1, $to, $seq, $body);
     $u->{socket}->send($answer, 0, $from) unless $u->{mute}{$type};
 }
-sub created { # a Created PDR for each F-TEID the SMF asks for
+sub created { # a Created PDR for each F-TEID the SMF asks for, the same for one CHOOSE ID
     my ($u, $ie) = @_;
-    my $out = '';
+    my ($out, %chosen) = '';
     for my $p (map { ies($_) } @{ $ie->{1} || [] }) {
         my $fteid = ies($p->{2}[0])->{21} or next;
         my ($flags, $teid) = unpack 'CN', $fteid->[0];
-        next unless $flags & 4 || !$teid;
-        $out .= ie(8, ie(56, $p->{56}[0]), ie(21, pack('CN', 1, ++$next_teid), $u->{node}));
+        next unless $flags & 4 || !$teid; # with CH there is no TEID
+        my $new = $flags & 8 ? $chosen{ substr $fteid->[0], 1, 1 } //= ++$next_teid : ++$next_teid;
+        $out .= ie(8, ie(56, $p->{56}[0]), ie(21, pack('CN', 1, $new), $u->{node}));
     }
     return $out;
 }
@@ -903,6 +905,29 @@ sub case_pcc_gate {
     $decide->('DISABLED', 'DOWNLINK');
     $decide->('ENABLED', 'DOWNLINK');
     $decide->('DISABLED', 'BIDIRECTIONAL');
+}
+
+# Rules for what a UE sends to one address: one from the start, one later.
+sub case_uplink_rule {
+    my $rule = sub { my ($id, $precedence, $address, $direction) = @_;
+        return pccRules => { $id => { pccRuleId => $id, precedence => $precedence, refQosData => ["q$id"],
+                flowInfos => [{ flowDescription => "permit out ip from $address to assigned", flowDirection => $direction }] } },
+            qosDecs => { "q$id" => { qosId => "q$id", '5qi' => 9, maxbrUl => '2 Mbps', arp => { priorityLevel => 8, preemptCap => 'NOT_PREEMPT', preemptVuln => 'PREEMPTABLE' } } };
+    };
+    $pcf_decision = { %$pcf_decision, $rule->('p1', 20, '192.0.2.1', 'BIDIRECTIONAL') };
+    start();
+    my $s = session(1, 5);
+    my $n4 = $s->{n4};
+    my $at = sub { my ($p) = @_; return !$n4->{pdr}{$p} ? 'none' : join '-', ($n4->{f_teid}{$p} // 'none'), map { "$_:$n4->{qer}{$_}{mbr}" } @{ $n4->{pdr}{$p} } };
+    show(create => outcome($s->{made}), session => $n4->{f_teid}{1}, uplink => $at->(1024));
+    # The UPF gave the session one F-TEID, which the gNB has.
+    my $n3 = unpack 'H*', pack('CN', 1, $next_teid) . inet_aton('127.0.0.1');
+    my $r = pcf_decides($s, { $rule->('p2', 30, '192.0.2.2', 'UPLINK') });
+    run(1);
+    show(notify => $r->{status}, uplink => $at->(1025) =~ s/^$n3/n3/r);
+    $r = pcf_decides($s, { pccRules => { p1 => undef } });
+    run(1);
+    show(removed => $r->{status}, uplink => join ',', grep { $_ >= 1024 } sort { $a <=> $b } keys %{ $n4->{pdr} });
 }
 
 sub case_iupf_unanswered {

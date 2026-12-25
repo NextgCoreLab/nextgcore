@@ -45,6 +45,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::client::SbiClientConfig;
 use crate::error::{SbiError, SbiResult};
+use crate::revocation::Revocation;
 use crate::security::{SbiProfile, TlsPaths};
 use crate::types::UriScheme;
 
@@ -142,15 +143,10 @@ impl NrfClientTls {
         if let Some(e) = &self.error {
             return Err(SbiError::TlsError(e.clone()));
         }
-        let config = match (&self.client_cert, &self.client_key) {
-            (Some(c), Some(k)) => crate::tls::build_client_config_mtls(
-                crate::tls::load_certs(c)?,
-                crate::tls::load_private_key(k)?,
-                Some(&self.ca_cert),
-                false,
-            )?,
-            _ => crate::tls::build_client_config(Some(&self.ca_cert), false)?,
-        };
+        let pair = self.client_cert.as_deref().zip(self.client_key.as_deref());
+        let crls = Revocation::from_env().load()?;
+        let ca = Some(self.ca_cert.as_str());
+        let config = crate::tls::client_config_from_files(pair, ca, false, &crls)?;
         Ok(TlsConnector::from(Arc::new(config)))
     }
 }

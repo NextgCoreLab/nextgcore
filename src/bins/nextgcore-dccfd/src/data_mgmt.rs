@@ -1,146 +1,201 @@
-//! `Ndccf_DataManagement` wire types and subscription scoping (issue #112).
+//! `Ndccf_DataManagement` (TS 29.574 §5.1): the two kinds of subscription, their
+//! notifications, and what a subscription covers (#112, #3279).
 //!
-//! # Which schema is authoritative
-//!
-//! TS 29.574 defines `Ndccf_DataManagement`, and its OpenAPI file is **not
-//! vendored** in this tree. The service's data model is the same as
-//! `Nnwdaf_DataManagement`, whose file **is** vendored
-//! (`TS29520_Nnwdaf_DataManagement.yaml`), so every member name, requirement and
-//! `oneOf` below was read out of that file. Where a member's type comes from a
-//! yaml that is *also* absent (`DataSubscription` from TS 29.575,
-//! `FormattingInstruction` / `ProcessingInstruction` / `NotifSummaryReport` from
-//! TS 29.574) it is carried as passthrough [`serde_json::Value`] — the
-//! established convention in this repo for a cross-spec leaf, because modelling
-//! a schema nobody can check against invents a contract.
-//!
-//! # What was wrong before
-//!
-//! The subscribe handler read the callback URI from `"notifyUri"`. The required
-//! member is `notificURI` (yaml `required: [notifCorrId, notificURI]`), so a
-//! conformant consumer's URI was never captured, the stored URI stayed empty,
-//! and the empty-URI filter in the fan-out dropped that consumer from every
-//! notification. It subscribed successfully and was never told anything.
-//!
-//! `notifCorrId` was never parsed, stored or echoed anywhere in the crate, so
-//! even a delivered notification could not be correlated by the consumer.
+//! The names are those of `TS29574_Ndccf_DataManagement.yaml` (Rel-20, not vendored in
+//! this tree). An analytics and a data subscription differ in the names of their
+//! attributes and notifications only, so one type serves both.
 
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 
-/// `NnwdafDataManagementSubsc` (`TS29520_Nnwdaf_DataManagement.yaml`) — the
-/// subscribe request body, the `201` echo, and the `PUT` update body.
-///
-/// `required: [notifCorrId, notificURI]` and `oneOf: [anaSub | dataSub]`, both
-/// enforced by [`Self::validate`] — serde cannot express either (it accepts an
-/// empty string for a required `String`, and has no `oneOf`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct DataManagementSubsc {
-    /// Notification correlation identifier (REQUIRED). Echoed on every
-    /// notification so the consumer can tie it back to this subscription.
-    ///
-    /// `serde(default)` although the yaml marks it required: without it an absent
-    /// member is a *parse* error, which the handler can only report as
-    /// `INVALID_MSG_FORMAT`. TS 29.500 wants `MANDATORY_IE_MISSING` for a missing
-    /// mandatory IE, and that distinction is what tells a consumer whether its
-    /// JSON is malformed or merely incomplete. So absence deserialises to an
-    /// empty string and [`Self::validate`] names the member.
-    #[serde(default)]
-    pub notif_corr_id: String,
-    /// Consumer callback URI (REQUIRED).
-    ///
-    /// `notificURI` in the yaml — note the spelling: `notific`, not `notif`, and
-    /// `URI` uppercase. `rename_all = "camelCase"` would produce `notificUri`,
-    /// so this needs the explicit rename. That single character is the defect
-    /// this type exists to fix.
-    #[serde(rename = "notificURI", default)]
-    pub notific_uri: String,
-    /// Analytics subscription (`NnwdafEventsSubscription`) — one of the two
-    /// `oneOf` branches. Passthrough: the events are read out of it by
-    /// [`SubscriptionScope::from_subsc`].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ana_sub: Option<serde_json::Value>,
-    /// Data subscription (`DataSubscription`, TS 29.575 — yaml not vendored) —
-    /// the other `oneOf` branch. Passthrough.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data_sub: Option<serde_json::Value>,
-    /// ADRF instance the collected data should be stored in.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub adrf_id: Option<String>,
-    /// ADRF set, as an alternative to `adrfId`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub adrf_set_id: Option<String>,
-    /// Target NF instance the data is collected about.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target_nf_id: Option<String>,
-    /// Target NF set, as an alternative to `targetNfId`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target_nf_set_id: Option<String>,
-    /// Formatting instruction (TS 29.574; passthrough).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub format_instruct: Option<serde_json::Value>,
-    /// Processing instruction (TS 29.574; passthrough).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub proc_instruct: Option<serde_json::Value>,
-    /// Time window the data is requested for (passthrough).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub time_period: Option<serde_json::Value>,
-    /// Data-collection purposes, when user consent applies (passthrough).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data_collect_purposes: Option<serde_json::Value>,
-    /// The consumer has already checked user consent.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub checked_consent_ind: Option<bool>,
-    /// Supported features.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supp_feat: Option<String>,
+/// The collection a subscription is in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Collection {
+    /// `NdccfAnalyticsSubscription`, collected from an NWDAF.
+    #[default]
+    Analytics,
+    /// `NdccfDataSubscription`, collected from another NF.
+    Data,
 }
 
-/// Why a subscribe/update body was rejected. Each variant maps to a distinct
-/// `ProblemDetails` detail, because "invalid request" tells a consumer nothing
-/// about which member to fix.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SubscValidationError {
-    /// `notifCorrId` absent or empty.
-    MissingNotifCorrId,
-    /// `notificURI` absent or empty.
-    MissingNotificUri,
-    /// Neither `anaSub` nor `dataSub` was supplied.
-    NeitherAnaSubNorDataSub,
-    /// Both were supplied — `oneOf` means exactly one.
-    BothAnaSubAndDataSub,
-}
-
-impl SubscValidationError {
-    /// The `detail` for the `400` ProblemDetails.
-    pub fn detail(&self) -> &'static str {
+impl Collection {
+    pub fn segment(self) -> &'static str {
         match self {
-            Self::MissingNotifCorrId => {
-                "Missing mandatory IE notifCorrId (TS29520_Nnwdaf_DataManagement.yaml \
-                 NnwdafDataManagementSubsc required: [notifCorrId, notificURI])"
-            }
-            Self::MissingNotificUri => {
-                "Missing mandatory IE notificURI (TS29520_Nnwdaf_DataManagement.yaml \
-                 NnwdafDataManagementSubsc required: [notifCorrId, notificURI]). Note the \
-                 spelling: notificURI, not notifyUri"
-            }
-            Self::NeitherAnaSubNorDataSub => {
-                "Exactly one of anaSub / dataSub must be present \
-                 (NnwdafDataManagementSubsc oneOf); neither was supplied"
-            }
-            Self::BothAnaSubAndDataSub => {
-                "Exactly one of anaSub / dataSub must be present \
-                 (NnwdafDataManagementSubsc oneOf); both were supplied"
-            }
+            Self::Analytics => "analytics-subscriptions",
+            Self::Data => "data-subscriptions",
+        }
+    }
+
+    /// The resource path of the collection.
+    pub fn path(self) -> String {
+        format!("/ndccf-datamanagement/v1/{}", self.segment())
+    }
+
+    /// The names of the mandatory attributes: subscription, URI, correlation ID.
+    pub fn names(self) -> [&'static str; 3] {
+        match self {
+            Self::Analytics => ["anaSub", "anaNotifUri", "anaNotifCorrId"],
+            Self::Data => ["dataSub", "dataNotifUri", "dataNotifCorrId"],
         }
     }
 }
 
+/// The feature TerminationCause (TS 29.574 Table 5.1.8-1), the only one this DCCF has.
+const TERMINATION_CAUSE: u32 = 4;
+
+/// The attributes both kinds of subscription have and this DCCF keeps.
+const COMMON_ATTRIBUTES: &[&str] = &[
+    "targetNfId",
+    "targetNfSetId",
+    "timePeriod",
+    "dataCollectPurposes",
+    "checkedConsentInd",
+];
+
+/// Attributes that ask for something this DCCF does not do (#2905). `ardfSetId` is how
+/// TS 29.574 spells it.
+const NOT_SUPPORTED: &[&str] = &[
+    "formatInstruct",
+    "procInstructs",
+    "notifEndpoints",
+    "adrfId",
+    "ardfSetId",
+    "adrfSetId",
+    "storeHandl",
+];
+
+/// Why a subscription is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubscError {
+    /// This mandatory attribute is absent or empty.
+    Missing(&'static str),
+    /// This mandatory attribute has the wrong type.
+    Incorrect(&'static str),
+    /// This optional attribute cannot be used, and why.
+    OptionalIncorrect(&'static str),
+    /// This attribute asks for something the DCCF does not do.
+    NotSupported(&'static str),
+    /// The notification flag asks for muting.
+    Muting,
+}
+
+/// A subscription of either kind.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DataManagementSubsc {
+    pub collection: Collection,
+    /// `anaSub` or `dataSub`.
+    pub spec: Value,
+    /// `anaNotifUri` or `dataNotifUri`.
+    pub notif_uri: String,
+    /// `anaNotifCorrId` or `dataNotifCorrId`, sent back in each notification.
+    pub notif_corr_id: String,
+    /// The NF instance the data is collected from.
+    pub target_nf_id: Option<String>,
+    /// Its set, as an alternative.
+    pub target_nf_set_id: Option<String>,
+    /// The time window the data is asked for (`TimeWindow`, TS 29.122).
+    pub time_period: Option<Value>,
+    /// The other attributes that are kept, as they came.
+    pub others: Map<String, Value>,
+    /// `suppFeat` of the request.
+    pub supp_feat: Option<String>,
+}
+
 impl DataManagementSubsc {
-    /// `timePeriod` (`TimeWindow`, TS 29.122) in seconds of the epoch: from, until.
+    /// Read the body of a create or an update in `collection`.
+    pub fn parse(collection: Collection, body: &Value) -> Result<Self, SubscError> {
+        let given = |name: &str| body.get(name).filter(|v| !v.is_null());
+        let [spec_name, uri_name, corr_name] = collection.names();
+        let mandatory_text = |name: &'static str| match given(name) {
+            None => Err(SubscError::Missing(name)),
+            Some(Value::String(text)) if text.trim().is_empty() => Err(SubscError::Missing(name)),
+            Some(Value::String(text)) => Ok(text.clone()),
+            Some(_) => Err(SubscError::Incorrect(name)),
+        };
+        let optional_text = |name: &'static str| match given(name) {
+            None => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text.clone())),
+            Some(_) => Err(SubscError::OptionalIncorrect(name)),
+        };
+        let spec = given(spec_name).ok_or(SubscError::Missing(spec_name))?;
+        if !spec.is_object() {
+            return Err(SubscError::Incorrect(spec_name));
+        }
+        let sub = Self {
+            collection,
+            spec: spec.clone(),
+            notif_uri: mandatory_text(uri_name)?,
+            notif_corr_id: mandatory_text(corr_name)?,
+            target_nf_id: optional_text("targetNfId")?,
+            target_nf_set_id: optional_text("targetNfSetId")?,
+            time_period: given("timePeriod").cloned(),
+            others: COMMON_ATTRIBUTES
+                .iter()
+                .filter_map(|name| Some((name.to_string(), given(name)?.clone())))
+                .collect(),
+            supp_feat: optional_text("suppFeat")?,
+        };
+        if sub.target_nf_id.is_some() && sub.target_nf_set_id.is_some() {
+            return Err(SubscError::OptionalIncorrect("targetNfSetId"));
+        }
+        if let Some(name) = NOT_SUPPORTED.iter().find(|name| given(name).is_some()) {
+            return Err(SubscError::NotSupported(name));
+        }
+        if given("storeInd").is_some_and(|v| *v != false) {
+            return Err(SubscError::NotSupported("storeInd"));
+        }
+        if asks_for_muting(spec) {
+            return Err(SubscError::Muting);
+        }
+        Ok(sub)
+    }
+
+    /// The representation of the resource, with the features both sides have.
+    pub fn to_json(&self) -> Value {
+        let [spec_name, uri_name, corr_name] = self.collection.names();
+        let mut body = self.others.clone();
+        body.insert(spec_name.to_string(), self.spec.clone());
+        body.insert(uri_name.to_string(), json!(self.notif_uri));
+        body.insert(corr_name.to_string(), json!(self.notif_corr_id));
+        if self.supp_feat.is_some() {
+            let common = if self.has_termination_cause() {
+                "8"
+            } else {
+                "0"
+            };
+            body.insert("suppFeat".to_string(), json!(common));
+        }
+        Value::Object(body)
+    }
+
+    /// Bring the `reports` of the source's answer to the consumer (#3320): into `answer`, the
+    /// representation it gets, or as a notification with the data that is returned. The
+    /// subscription of an AMF has no attribute for reports.
+    pub fn add_reports(&self, answer: &mut Value, reports: Value) -> Option<Value> {
+        if reports.is_null() {
+            return None;
+        }
+        match data_specification(self).ok()?.0 {
+            DataSource::Nwdaf => answer["anaSub"]["eventNotifications"] = reports,
+            DataSource::Smf => answer["dataSub"]["smfDataSub"]["eventNotifs"] = reports,
+            DataSource::Amf => {
+                return Some(DataSource::Amf.notification(json!({ "reportList": reports })))
+            }
+        }
+        None
+    }
+
+    fn has_termination_cause(&self) -> bool {
+        self.supp_feat
+            .as_deref()
+            .is_some_and(|f| nextgcore_sbi::service_list::has_feature(f, TERMINATION_CAUSE))
+    }
+
+    /// `timePeriod` in seconds of the epoch: from, until.
     pub fn time_window(&self) -> Result<Option<(i64, i64)>, WindowError> {
-        let Some(period) = self.time_period.as_ref().filter(|p| !p.is_null()) else {
+        let Some(period) = self.time_period.as_ref() else {
             return Ok(None);
         };
         let at = |name: &str| {
@@ -173,92 +228,47 @@ impl DataManagementSubsc {
         !matches!(self.time_window(), Ok(Some((start, stop))) if now < start || now >= stop)
     }
 
-    /// Enforce the yaml's `required` and `oneOf` constraints.
-    ///
-    /// Empty strings count as absent. serde deserialises `{"notifCorrId": ""}`
-    /// into a present-but-empty `String`, and an empty callback URI is exactly
-    /// the state that made the old code silently un-notifiable — so accepting it
-    /// would reproduce the defect through a different door.
-    pub fn validate(&self) -> Result<(), SubscValidationError> {
-        if self.notif_corr_id.trim().is_empty() {
-            return Err(SubscValidationError::MissingNotifCorrId);
+    /// The notification that brings `data` ([`DataSource::notification`]), made at `time`.
+    pub fn notification(&self, time: &str, data: Value) -> Value {
+        match self.collection {
+            Collection::Analytics => json!({
+                "anaNotifCorrId": self.notif_corr_id, "timeStamp": time, "anaNotifications": data
+            }),
+            Collection::Data => json!({
+                "dataNotifCorrId": self.notif_corr_id, "timeStamp": time, "dataNotif": data
+            }),
         }
-        if self.notific_uri.trim().is_empty() {
-            return Err(SubscValidationError::MissingNotificUri);
+    }
+
+    /// The last notification of a subscription that the DCCF ends (TS 23.288 §8.2.4). Only
+    /// a data notification has a cause.
+    pub fn termination(&self, time: &str) -> Value {
+        let [_, _, corr_name] = self.collection.names();
+        let mut body = json!({"timeStamp": time, "terminationReq": true});
+        body[corr_name] = json!(self.notif_corr_id);
+        if self.collection == Collection::Data && self.has_termination_cause() {
+            body["termCause"] = json!("OTHER");
         }
-        match (self.ana_sub.is_some(), self.data_sub.is_some()) {
-            (false, false) => Err(SubscValidationError::NeitherAnaSubNorDataSub),
-            (true, true) => Err(SubscValidationError::BothAnaSubAndDataSub),
-            _ => Ok(()),
-        }
+        body
     }
 }
 
-/// `NnwdafDataManagementNotif` (`TS29520_Nnwdaf_DataManagement.yaml`) — the
-/// notification body delivered to a consumer's `notificURI`.
-///
-/// `required: [notifCorrId, notifTimestamp]`, `oneOf: [dataNotification |
-/// dataReports | fetchInstruct]`. The previous code sent `{"data": "<string>"}`,
-/// which satisfies none of that: no correlation id, no timestamp, and the
-/// producer's body stringified inside a member the schema does not define.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct DataManagementNotif {
-    /// The subscription's `notifCorrId`, echoed (REQUIRED).
-    pub notif_corr_id: String,
-    /// RFC 3339 timestamp of this notification (REQUIRED).
-    pub notif_timestamp: String,
-    /// The collected data (`DataNotification`, TS 29.575; passthrough). This is
-    /// the `oneOf` branch the DCCF uses when forwarding producer data.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data_notification: Option<serde_json::Value>,
-    /// Summary reports of processed notifications (passthrough).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data_reports: Option<serde_json::Value>,
-    /// Instruction to fetch the data from elsewhere (passthrough).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fetch_instruct: Option<serde_json::Value>,
-    /// Says that the subscription has ended at the DCCF.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub termination_req: Option<String>,
-}
-
-impl DataManagementNotif {
-    /// A notification carrying forwarded producer data, which is the only
-    /// `oneOf` branch this DCCF produces.
-    pub fn with_data(
-        notif_corr_id: impl Into<String>,
-        notif_timestamp: impl Into<String>,
-        data: serde_json::Value,
-    ) -> Self {
-        Self {
-            notif_corr_id: notif_corr_id.into(),
-            notif_timestamp: notif_timestamp.into(),
-            data_notification: Some(data),
-            data_reports: None,
-            fetch_instruct: None,
-            termination_req: None,
-        }
-    }
-
-    /// The last notification of a subscription that the DCCF ends (TS 23.288 §8.2.4).
-    pub fn termination(
-        notif_corr_id: impl Into<String>,
-        notif_timestamp: impl Into<String>,
-        why: &str,
-    ) -> Self {
-        Self {
-            data_notification: None,
-            termination_req: Some(why.to_string()),
-            ..Self::with_data(notif_corr_id, notif_timestamp, serde_json::Value::Null)
-        }
-    }
+/// Whether the notification flag of `spec` is another than `ACTIVATE`. Each source has it
+/// at a place of its own (`evtReq`, `options`, or the subscription itself).
+fn asks_for_muting(spec: &Value) -> bool {
+    [Some(spec), spec.get("evtReq"), spec.get("options")]
+        .into_iter()
+        .chain(["amfDataSub", "smfDataSub"].map(|name| spec.get(name)))
+        .chain([spec.pointer("/amfDataSub/options")])
+        .flatten()
+        .filter_map(|holder| holder.get("notifFlag"))
+        .any(|flag| !flag.is_null() && flag != "ACTIVATE")
 }
 
 /// The NF a subscription's data is collected from, with the names its event
 /// exposure service uses (#2900). `anaSub` is an NWDAF subscription; `dataSub`
-/// names its source by its one member (`DataSubscription`, TS 29.575).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// names its source by its one attribute (`DataSubscription`, TS 29.575).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DataSource {
     /// `Nnwdaf_EventsSubscription` (TS 29.520).
     Nwdaf,
@@ -319,11 +329,11 @@ impl DataSource {
     /// specification `spec`, with the DCCF's callback and correlation id.
     pub fn subscribe_body(
         self,
-        mut spec: serde_json::Value,
+        mut spec: Value,
         notify_uri: &str,
         corr_id: &str,
         dccf_id: &str,
-    ) -> serde_json::Value {
+    ) -> Value {
         match self {
             Self::Nwdaf => {
                 spec["notificationURI"] = notify_uri.into();
@@ -334,7 +344,7 @@ impl DataSource {
                 spec["eventNotifyUri"] = notify_uri.into();
                 spec["notifyCorrelationId"] = corr_id.into();
                 spec["nfId"] = dccf_id.into();
-                serde_json::json!({ "subscription": spec })
+                json!({ "subscription": spec })
             }
             Self::Smf => {
                 spec["notifUri"] = notify_uri.into();
@@ -345,13 +355,28 @@ impl DataSource {
         }
     }
 
+    /// The reports in this source's answer to the subscribe request, `Null` without any.
+    pub fn reports_in(self, answer: &Value) -> Value {
+        let name = match self {
+            Self::Nwdaf => "eventNotifications",
+            Self::Amf => "reportList",
+            Self::Smf => "eventNotifs",
+        };
+        let reports = answer
+            .get(name)
+            .filter(|r| r.as_array().is_some_and(|r| !r.is_empty()));
+        reports.cloned().unwrap_or_default()
+    }
+
     /// A notification of this source as the consumer gets it: a
-    /// `DataNotification` (TS 29.575) for NF events, the analytics as they came.
-    pub fn notification(self, body: serde_json::Value) -> serde_json::Value {
+    /// `DataNotification` (TS 29.575) for NF events, the list of the
+    /// `NnwdafEventsSubscriptionNotification`s for analytics.
+    pub fn notification(self, body: Value) -> Value {
         match self {
-            Self::Nwdaf => body,
-            Self::Amf => serde_json::json!({ "amfEventNotifs": [body] }),
-            Self::Smf => serde_json::json!({ "smfEventNotifs": [body] }),
+            Self::Nwdaf if body.is_array() => body,
+            Self::Nwdaf => json!([body]),
+            Self::Amf => json!({ "amfEventNotifs": [body] }),
+            Self::Smf => json!({ "smfEventNotifs": [body] }),
         }
     }
 }
@@ -360,35 +385,32 @@ impl DataSource {
 /// reports, after one, or at a time (#3280). A consumer that joined it later would get
 /// fewer reports than it asked for, or none. The attributes are looked for at any depth,
 /// as an AMF event has its own.
-pub fn ends_by_itself(spec: &serde_json::Value) -> bool {
+pub fn ends_by_itself(spec: &Value) -> bool {
     const ENDS: &[&str] = &["maxReportNbr", "maxReports", "monDur", "expiry"];
     const METHODS: &[&str] = &["trigger", "notifMethod"];
-    match spec {
-        serde_json::Value::Object(map) => map.iter().any(|(name, value)| {
-            (ENDS.contains(&name.as_str()) && !value.is_null())
-                || (METHODS.contains(&name.as_str()) && value == "ONE_TIME")
-                || ends_by_itself(value)
-        }),
-        serde_json::Value::Array(items) => items.iter().any(ends_by_itself),
-        _ => false,
-    }
+    has_attribute(spec, &|name, value| {
+        (ENDS.contains(&name) && !value.is_null())
+            || (METHODS.contains(&name) && value == "ONE_TIME")
+    })
 }
 
-/// Attributes of a subscription that ask for something this DCCF does not do (#2905).
-const NOT_SUPPORTED: &[&str] = &[
-    "formatInstruct",
-    "procInstruct",
-    "multiProcInstructs",
-    "notifEndpoints",
-    "adrfId",
-    "adrfSetId",
-    "storeHandl",
-];
+/// Whether `spec` asks the source for a report at once (#3320). The source gives it with its
+/// answer to the subscribe request, so a consumer that joined later would get none.
+pub fn wants_report_at_once(spec: &Value) -> bool {
+    has_attribute(spec, &|name, value| {
+        ["immRep", "ImmeRep", "immediateFlag"].contains(&name) && value == true
+    })
+}
 
-/// The first attribute of `body` that this DCCF cannot act on.
-pub fn unsupported_attribute(body: &serde_json::Value) -> Option<&'static str> {
-    let given = |name: &str| body.get(name).is_some_and(|v| !v.is_null());
-    NOT_SUPPORTED.iter().copied().find(|name| given(name))
+/// Whether `spec` has, at any depth, an attribute for which `is` holds.
+fn has_attribute(spec: &Value, is: &dyn Fn(&str, &Value) -> bool) -> bool {
+    match spec {
+        Value::Object(map) => map
+            .iter()
+            .any(|(name, value)| is(name, value) || has_attribute(value, is)),
+        Value::Array(items) => items.iter().any(|item| has_attribute(item, is)),
+        _ => false,
+    }
 }
 
 /// How far `timePeriod` may start in the past: the way of the request, and clocks.
@@ -403,49 +425,56 @@ pub enum WindowError {
     Past,
 }
 
+/// Why no source is asked for a subscription.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceError {
+    /// The DCCF does not collect from the NF this attribute stands for.
+    NotSupported(String),
+    /// `dataSub` does not name one source.
+    Unclear,
+}
+
 /// The data source of `sub` and what is asked of it, without the attributes that
 /// belong to the consumer. The error says why no source can serve it.
-pub fn data_specification(
-    sub: &DataManagementSubsc,
-) -> Result<(DataSource, serde_json::Value), String> {
-    let (source, spec) = match (&sub.ana_sub, &sub.data_sub) {
-        (Some(ana), _) => (DataSource::Nwdaf, ana),
-        (None, Some(data)) => match (data.get("amfDataSub"), data.get("smfDataSub")) {
-            (Some(amf), None) => (DataSource::Amf, amf),
-            (None, Some(smf)) => (DataSource::Smf, smf),
-            _ => {
-                return Err(
-                    "dataSub must have amfDataSub or smfDataSub; this DCCF collects from no \
-                     other source"
-                        .to_string(),
-                )
+pub fn data_specification(sub: &DataManagementSubsc) -> Result<(DataSource, Value), SourceError> {
+    let (source, spec) = match sub.collection {
+        Collection::Analytics => (DataSource::Nwdaf, &sub.spec),
+        Collection::Data => {
+            let given = sub.spec.as_object().into_iter().flatten();
+            let mut named = given.filter(|(_, v)| !v.is_null());
+            let (Some((name, spec)), None) = (named.next(), named.next()) else {
+                return Err(SourceError::Unclear);
+            };
+            match name.as_str() {
+                "amfDataSub" => (DataSource::Amf, spec),
+                "smfDataSub" => (DataSource::Smf, spec),
+                _ => return Err(SourceError::NotSupported(name.clone())),
             }
-        },
-        (None, None) => return Err("neither anaSub nor dataSub".to_string()),
+        }
     };
-    let serde_json::Value::Object(mut spec) = spec.clone() else {
-        return Err("the subscription for the data source is not an object".to_string());
+    let Value::Object(mut spec) = spec.clone() else {
+        return Err(SourceError::Unclear);
     };
     spec.retain(|key, _| !source.consumer_attributes().contains(&key.as_str()));
-    Ok((source, serde_json::Value::Object(spec)))
+    Ok((source, Value::Object(spec)))
 }
 
 /// `value` as text that does not depend on the order of its attributes.
-fn canonical(value: &serde_json::Value) -> String {
-    fn write(value: &serde_json::Value, out: &mut String) {
+fn canonical(value: &Value) -> String {
+    fn write(value: &Value, out: &mut String) {
         match value {
-            serde_json::Value::Object(map) => {
+            Value::Object(map) => {
                 let sorted: std::collections::BTreeMap<_, _> = map.iter().collect();
                 out.push('{');
                 for (key, val) in sorted {
-                    out.push_str(&serde_json::Value::from(key.as_str()).to_string());
+                    out.push_str(&Value::from(key.as_str()).to_string());
                     out.push(':');
                     write(val, out);
                     out.push(',');
                 }
                 out.push('}');
             }
-            serde_json::Value::Array(items) => {
+            Value::Array(items) => {
                 out.push('[');
                 for item in items {
                     write(item, out);
@@ -462,16 +491,16 @@ fn canonical(value: &serde_json::Value) -> String {
 }
 
 /// The canonical form of an analytics subscription's data specification.
-pub fn analytics_specification(ana_sub: &serde_json::Value) -> String {
+pub fn analytics_specification(ana_sub: &Value) -> String {
     specification_key(&DataManagementSubsc {
-        ana_sub: Some(ana_sub.clone()),
+        spec: ana_sub.clone(),
         ..Default::default()
     })
     .map(|(_, key)| key)
     .unwrap_or_default()
 }
 
-fn specification_key(sub: &DataManagementSubsc) -> Result<(DataSource, String), String> {
+fn specification_key(sub: &DataManagementSubsc) -> Result<(DataSource, String), SourceError> {
     let (source, spec) = data_specification(sub)?;
     Ok((
         source,
@@ -486,7 +515,7 @@ fn specification_key(sub: &DataManagementSubsc) -> Result<(DataSource, String), 
 /// non-empty URI, so a consumer that populated the non-standard `notifyUri`
 /// received every other such consumer's collected data — no keying on event or
 /// target at all.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionScope {
     /// Event identifiers this subscription covers. Empty means the scope could
     /// not be determined — see [`Self::matches`] for what that implies.
@@ -502,7 +531,8 @@ pub struct SubscriptionScope {
     /// share a producer subscription (TS 23.288 §5A.2). It names UEs, so it is
     /// never logged. Empty for a notification.
     pub spec: String,
-    /// Set for a request that ends by itself ([`ends_by_itself`]): no other request has
+    /// Set for a request that ends by itself ([`ends_by_itself`]) or wants a report at once
+    /// ([`wants_report_at_once`]): no other request has
     /// this scope, so its producer subscription is its own (#3280).
     pub own: Option<String>,
 }
@@ -510,30 +540,14 @@ pub struct SubscriptionScope {
 impl SubscriptionScope {
     /// Derive the scope from a subscription.
     ///
-    /// For `anaSub` the extraction is **exact**: `NnwdafEventsSubscription` is
-    /// vendored, so `eventSubscriptions[].event` is read directly.
-    ///
-    /// For `dataSub`, whose members are the event subscriptions of the source NFs,
-    /// it is a documented **heuristic**: every string under a key named `event`, `eventId` or `type`, at any
-    /// depth, is collected. That is deliberately conservative in the direction
-    /// that matters: an over-broad *extraction* can only ever make a
-    /// subscription's scope larger than intended for its own notifications,
-    /// whereas guessing wrong in the other direction would resurrect the
-    /// unkeyed fan-out this replaces.
+    /// The events of an analytics subscription are at one place. Those of a data
+    /// subscription are looked for by name at any depth, since each source has its own
+    /// form. That can only make the scope larger for the subscription's own data.
     pub fn from_subsc(sub: &DataManagementSubsc) -> Self {
         let mut events = BTreeSet::new();
-        if let Some(ana) = &sub.ana_sub {
-            // Exact: the vendored NnwdafEventsSubscription shape.
-            if let Some(list) = ana.get("eventSubscriptions").and_then(|v| v.as_array()) {
-                for entry in list {
-                    if let Some(ev) = entry.get("event").and_then(|e| e.as_str()) {
-                        events.insert(ev.to_string());
-                    }
-                }
-            }
-        }
-        if let Some(data) = &sub.data_sub {
-            collect_event_strings(data, &mut events);
+        match sub.collection {
+            Collection::Analytics => events_in(&sub.spec, "eventSubscriptions", &mut events),
+            Collection::Data => collect_event_strings(&sub.spec, &mut events),
         }
         let (source, spec) = specification_key(sub)
             .map(|(source, spec)| (Some(source), spec))
@@ -553,18 +567,15 @@ impl SubscriptionScope {
     /// Derive the scope of an inbound **producer notification**, so it can be
     /// matched against subscriptions.
     ///
-    /// Reads `eventNotifications[].event` (the vendored
-    /// `NnwdafEventsSubscriptionNotification` shape) and then applies the same
-    /// key-name sweep, so an event-exposure notification from another producer
-    /// family is still scoped rather than treated as unkeyed.
-    pub fn from_notification(body: &serde_json::Value) -> Self {
+    /// Reads `eventNotifications[].event` of each entry of an NWDAF's list, and looks for
+    /// the names at any depth in a notification of another form.
+    pub fn from_notification(body: &Value) -> Self {
         let mut events = BTreeSet::new();
-        if let Some(list) = body.get("eventNotifications").and_then(|v| v.as_array()) {
-            for entry in list {
-                if let Some(ev) = entry.get("event").and_then(|e| e.as_str()) {
-                    events.insert(ev.to_string());
-                }
-            }
+        let entries = body
+            .as_array()
+            .map_or(std::slice::from_ref(body), Vec::as_slice);
+        for entry in entries {
+            events_in(entry, "eventNotifications", &mut events);
         }
         if events.is_empty() {
             collect_event_strings(body, &mut events);
@@ -611,16 +622,26 @@ impl SubscriptionScope {
     }
 }
 
+/// The `event` of each entry of the list `name` of `body`.
+fn events_in(body: &Value, name: &str, out: &mut BTreeSet<String>) {
+    let list = body.get(name).and_then(Value::as_array);
+    for entry in list.into_iter().flatten() {
+        if let Some(event) = entry.get("event").and_then(Value::as_str) {
+            out.insert(event.to_string());
+        }
+    }
+}
+
 /// Recursively collect every string value under a key named `event`, `eventId`
 /// or `type`. Bounded by [`MAX_SCOPE_DEPTH`] so a deeply nested (or
 /// adversarially nested) body cannot recurse without limit.
-fn collect_event_strings(value: &serde_json::Value, out: &mut BTreeSet<String>) {
-    fn walk(value: &serde_json::Value, out: &mut BTreeSet<String>, depth: usize) {
+fn collect_event_strings(value: &Value, out: &mut BTreeSet<String>) {
+    fn walk(value: &Value, out: &mut BTreeSet<String>, depth: usize) {
         if depth > MAX_SCOPE_DEPTH {
             return;
         }
         match value {
-            serde_json::Value::Object(map) => {
+            Value::Object(map) => {
                 for (key, val) in map {
                     if matches!(key.as_str(), "event" | "eventId" | "type") {
                         if let Some(s) = val.as_str() {
@@ -630,7 +651,7 @@ fn collect_event_strings(value: &serde_json::Value, out: &mut BTreeSet<String>) 
                     walk(val, out, depth + 1);
                 }
             }
-            serde_json::Value::Array(items) => {
+            Value::Array(items) => {
                 for item in items {
                     walk(item, out, depth + 1);
                 }
@@ -650,135 +671,106 @@ const MAX_SCOPE_DEPTH: usize = 16;
 mod tests {
     use super::*;
 
-    fn valid() -> DataManagementSubsc {
-        DataManagementSubsc {
-            notif_corr_id: "corr-1".into(),
-            notific_uri: "http://consumer/cb".into(),
-            ana_sub: Some(serde_json::json!({
-                "eventSubscriptions": [{"event": "SERVICE_EXPERIENCE"}]
-            })),
-            ..Default::default()
+    fn parsed(collection: Collection, body: Value) -> DataManagementSubsc {
+        DataManagementSubsc::parse(collection, &body).expect("parses")
+    }
+
+    fn analytics() -> Value {
+        json!({
+            "anaNotifCorrId": "corr-1", "anaNotifUri": "http://consumer/cb",
+            "anaSub": {"eventSubscriptions": [{"event": "SERVICE_EXPERIENCE"}, {"event": "NF_LOAD"}]}
+        })
+    }
+
+    fn data() -> Value {
+        json!({
+            "dataNotifCorrId": "corr-1", "dataNotifUri": "http://consumer/cb",
+            "dataSub": {"amfDataSub": {"eventList": [{"type": "LOCATION_REPORT"}]}}
+        })
+    }
+
+    /// #3279: each kind has its own attribute names, and is given back with them.
+    #[test]
+    fn each_kind_of_subscription_has_its_own_names_3279() {
+        for (collection, body, other) in [
+            (Collection::Analytics, analytics(), data()),
+            (Collection::Data, data(), analytics()),
+        ] {
+            let sub = parsed(collection, body.clone());
+            assert_eq!(sub.notif_uri, "http://consumer/cb");
+            assert_eq!(sub.notif_corr_id, "corr-1");
+            assert_eq!(sub.to_json(), body);
+            for name in collection.names() {
+                let refused = |value: Option<Value>| {
+                    let mut body = body.clone();
+                    match value {
+                        Some(value) => body[name] = value,
+                        None => drop(body.as_object_mut().unwrap().remove(name)),
+                    }
+                    DataManagementSubsc::parse(collection, &body).unwrap_err()
+                };
+                assert_eq!(refused(None), SubscError::Missing(name));
+                assert_eq!(refused(Some(Value::Null)), SubscError::Missing(name));
+                assert_eq!(refused(Some(json!(5))), SubscError::Incorrect(name));
+            }
+            let [_, uri_name, corr_name] = collection.names();
+            for name in [uri_name, corr_name] {
+                let mut body = body.clone();
+                body[name] = json!("  ");
+                let refused = DataManagementSubsc::parse(collection, &body);
+                assert_eq!(refused, Err(SubscError::Missing(name)));
+            }
+            assert!(DataManagementSubsc::parse(collection, &other).is_err());
         }
-    }
-
-    /// The member spelling is the anchor defect: `notificURI`, not `notifyUri`
-    /// and not the `notificUri` that `rename_all = "camelCase"` would produce.
-    ///
-    /// Asserted on the serialized TEXT and by deserialising a hand-written
-    /// spec-shaped body: a round trip of our own struct passes even when every
-    /// member name is wrong, because both directions use the same wrong name.
-    #[test]
-    fn the_callback_member_is_spelled_notific_uri() {
-        let json = serde_json::to_string(&valid()).expect("json");
-        assert!(
-            json.contains(r#""notificURI":"http://consumer/cb""#),
-            "expected the yaml spelling, got {json}"
-        );
-        assert!(
-            !json.contains("notifyUri") && !json.contains("notificUri"),
-            "neither the old bespoke key nor the camelCase default may appear: {json}"
-        );
-
-        // A body copied out of the yaml parses.
-        let parsed: DataManagementSubsc = serde_json::from_str(
-            r#"{"notifCorrId":"c1","notificURI":"http://x/cb",
-                "anaSub":{"eventSubscriptions":[{"event":"NF_LOAD"}]}}"#,
-        )
-        .expect("parses");
-        assert_eq!(parsed.notific_uri, "http://x/cb");
-        assert_eq!(parsed.notif_corr_id, "c1");
-
-        // The OLD key is NOT honoured by the type: a body using `notifyUri`
-        // leaves `notificURI` absent, so validation refuses it rather than
-        // silently accepting an un-notifiable subscription.
-        let old: DataManagementSubsc = serde_json::from_str(
-            r#"{"notifCorrId":"c1","notifyUri":"http://x/cb",
-                "anaSub":{"eventSubscriptions":[{"event":"NF_LOAD"}]}}"#,
-        )
-        .expect("unknown members are ignored");
-        assert!(old.notific_uri.is_empty());
-        assert_eq!(old.validate(), Err(SubscValidationError::MissingNotificUri));
-    }
-
-    /// Every `required` / `oneOf` violation is a distinct error, so the 400 can
-    /// say which member to fix.
-    #[test]
-    fn validation_covers_required_and_one_of() {
-        assert!(valid().validate().is_ok());
-
-        let mut s = valid();
-        s.notif_corr_id = String::new();
-        assert_eq!(s.validate(), Err(SubscValidationError::MissingNotifCorrId));
-        // Whitespace is not a value.
-        let mut s = valid();
-        s.notif_corr_id = "   ".into();
-        assert_eq!(s.validate(), Err(SubscValidationError::MissingNotifCorrId));
-
-        let mut s = valid();
-        s.notific_uri = String::new();
-        assert_eq!(s.validate(), Err(SubscValidationError::MissingNotificUri));
-
-        let mut s = valid();
-        s.ana_sub = None;
+        // The names of Nnwdaf_DataManagement.
+        let old = json!({
+            "notifCorrId": "c", "notificURI": "http://x/cb", "anaSub": analytics()["anaSub"]
+        });
         assert_eq!(
-            s.validate(),
-            Err(SubscValidationError::NeitherAnaSubNorDataSub)
+            DataManagementSubsc::parse(Collection::Analytics, &old),
+            Err(SubscError::Missing("anaNotifUri"))
         );
+    }
 
-        let mut s = valid();
-        s.data_sub = Some(serde_json::json!({"dataSpec": {}}));
+    /// #3279: only the features both sides have are given back.
+    #[test]
+    fn the_features_are_negotiated_3279() {
+        for (asked, common) in [("8", "8"), ("1FF", "8"), ("7", "0"), ("0", "0")] {
+            let mut body = data();
+            body["suppFeat"] = json!(asked);
+            let sub = parsed(Collection::Data, body);
+            assert_eq!(sub.to_json()["suppFeat"], common, "{asked}");
+        }
         assert_eq!(
-            s.validate(),
-            Err(SubscValidationError::BothAnaSubAndDataSub),
-            "oneOf means exactly one, not at least one"
+            parsed(Collection::Data, data()).to_json().get("suppFeat"),
+            None
         );
-
-        // Each detail names its own member.
-        assert!(SubscValidationError::MissingNotificUri
-            .detail()
-            .contains("notificURI"));
-        assert!(SubscValidationError::MissingNotifCorrId
-            .detail()
-            .contains("notifCorrId"));
     }
 
-    /// `anaSub` events are read exactly, from the vendored schema's shape.
     #[test]
-    fn scope_from_ana_sub_is_exact() {
-        let sub = DataManagementSubsc {
-            ana_sub: Some(serde_json::json!({
-                "eventSubscriptions": [
-                    {"event": "SERVICE_EXPERIENCE"},
-                    {"event": "NF_LOAD"}
-                ],
-                "notificationURI": "http://nwdaf/cb"
-            })),
-            ..valid()
-        };
-        let scope = SubscriptionScope::from_subsc(&sub);
-        assert_eq!(scope.events.len(), 2);
-        assert!(scope.events.contains("SERVICE_EXPERIENCE"));
-        assert!(scope.events.contains("NF_LOAD"));
-        assert_eq!(scope.target, None);
-    }
-
-    /// `dataSub` is swept heuristically, and the target is picked up from either
-    /// `targetNfId` or `targetNfSetId`.
-    #[test]
-    fn scope_from_data_sub_sweeps_nested_event_keys() {
-        let sub = DataManagementSubsc {
-            notif_corr_id: "c".into(),
-            notific_uri: "http://x".into(),
-            ana_sub: None,
-            data_sub: Some(serde_json::json!({
-                "dataSpec": {"nwdafEventsSub": {"eventSubscriptions": [{"event": "UE_MOBILITY"}]}}
-            })),
-            target_nf_set_id: Some("set-1".into()),
-            ..Default::default()
-        };
-        let scope = SubscriptionScope::from_subsc(&sub);
-        assert!(scope.events.contains("UE_MOBILITY"));
+    fn the_target_is_an_instance_or_a_set_3279() {
+        let mut body = data();
+        body["targetNfSetId"] = json!("set-1");
+        let scope = SubscriptionScope::from_subsc(&parsed(Collection::Data, body.clone()));
         assert_eq!(scope.target.as_deref(), Some("set-1"));
+        body["targetNfId"] = json!("nf-1");
+        assert_eq!(
+            DataManagementSubsc::parse(Collection::Data, &body),
+            Err(SubscError::OptionalIncorrect("targetNfSetId"))
+        );
+    }
+
+    #[test]
+    fn the_events_of_a_subscription_are_its_scope() {
+        let events = |collection, body| {
+            let scope = SubscriptionScope::from_subsc(&parsed(collection, body));
+            scope.events.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(
+            events(Collection::Analytics, analytics()),
+            ["NF_LOAD", "SERVICE_EXPERIENCE"]
+        );
+        assert_eq!(events(Collection::Data, data()), ["LOCATION_REPORT"]);
     }
 
     /// The keying rules: intersect on events, and an unknown scope matches
@@ -848,39 +840,63 @@ mod tests {
         assert!(unscoped.matches(&scoped));
     }
 
-    /// The producer-notification scope is read from the vendored notification
-    /// shape.
+    /// TS 29.520: an NWDAF sends a list of notifications.
     #[test]
     fn scope_from_a_producer_notification() {
-        let body = serde_json::json!({
-            "subscriptionId": "prod-sub-1",
-            "eventNotifications": [{"event": "NF_LOAD", "timeStamp": "2026-01-01T00:00:00Z"}]
-        });
-        let scope = SubscriptionScope::from_notification(&body);
-        assert!(scope.events.contains("NF_LOAD"));
+        let one = |event: &str| {
+            json!({
+                "subscriptionId": "prod-sub-1",
+                "eventNotifications": [{"event": event, "type": "x"}]
+            })
+        };
+        let events = |body: Value| {
+            let scope = SubscriptionScope::from_notification(&body);
+            scope.events.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(events(one("NF_LOAD")), ["NF_LOAD"]);
+        assert_eq!(
+            events(json!([one("NF_LOAD"), one("UE_MOBILITY")])),
+            ["NF_LOAD", "UE_MOBILITY"]
+        );
+        assert_eq!(
+            events(json!({"reportList": [{"type": "LOCATION_REPORT"}]})),
+            ["LOCATION_REPORT"]
+        );
     }
 
-    /// The notification body uses the yaml member names, carries both required
-    /// members, and exactly one `oneOf` branch.
+    /// #3279: the notifications of TS 29.574 Tables 5.1.6.2.4-1 and 5.1.6.2.5-1.
     #[test]
-    fn notification_uses_the_yaml_member_names() {
-        let notif = DataManagementNotif::with_data(
-            "corr-1",
-            "2026-01-01T00:00:00Z",
-            serde_json::json!({"eventNotifications": []}),
+    fn each_kind_has_its_own_notification_3279() {
+        const TIME: &str = "2026-01-01T00:00:00Z";
+        let notification = json!({"subscriptionId": "s", "eventNotifications": []});
+        let sub = parsed(Collection::Analytics, analytics());
+        let want = json!({
+            "anaNotifCorrId": "corr-1", "timeStamp": TIME, "anaNotifications": [notification]
+        });
+        for sent in [notification.clone(), json!([notification])] {
+            let data = DataSource::Nwdaf.notification(sent);
+            assert_eq!(sub.notification(TIME, data), want);
+        }
+        assert_eq!(
+            sub.termination(TIME),
+            json!({"anaNotifCorrId": "corr-1", "timeStamp": TIME, "terminationReq": true})
         );
-        let json = serde_json::to_string(&notif).expect("json");
-        assert!(json.contains(r#""notifCorrId":"corr-1""#), "got {json}");
-        assert!(json.contains(r#""notifTimestamp""#), "got {json}");
-        assert!(json.contains(r#""dataNotification""#), "got {json}");
-        // The old bespoke envelope must be gone.
-        assert!(!json.contains(r#""data":"#), "got {json}");
-        // Only one oneOf branch is present.
-        assert!(!json.contains("dataReports"), "got {json}");
-        assert!(!json.contains("fetchInstruct"), "got {json}");
-        // And it round-trips.
-        let parsed: DataManagementNotif = serde_json::from_str(&json).expect("parses");
-        assert_eq!(parsed, notif);
+
+        let report = json!({"reportList": []});
+        let mut sub = parsed(Collection::Data, data());
+        assert_eq!(
+            sub.notification(TIME, DataSource::Amf.notification(report.clone())),
+            json!({
+                "dataNotifCorrId": "corr-1", "timeStamp": TIME,
+                "dataNotif": {"amfEventNotifs": [report]}
+            })
+        );
+        let mut ended =
+            json!({"dataNotifCorrId": "corr-1", "timeStamp": TIME, "terminationReq": true});
+        assert_eq!(sub.termination(TIME), ended);
+        sub.supp_feat = Some("8".to_string());
+        ended["termCause"] = json!("OTHER");
+        assert_eq!(sub.termination(TIME), ended, "with the feature only");
     }
 
     /// The scope sweep terminates on a deeply nested body rather than recursing
@@ -888,9 +904,9 @@ mod tests {
     #[test]
     fn the_scope_sweep_is_depth_bounded() {
         // Nest well past the ceiling.
-        let mut body = serde_json::json!({"event": "DEEP"});
+        let mut body = json!({"event": "DEEP"});
         for _ in 0..(MAX_SCOPE_DEPTH * 3) {
-            body = serde_json::json!({"nested": body});
+            body = json!({"nested": body});
         }
         let mut out = BTreeSet::new();
         collect_event_strings(&body, &mut out);
@@ -902,7 +918,7 @@ mod tests {
 
         // ...while a shallow event is still found.
         let mut out = BTreeSet::new();
-        collect_event_strings(&serde_json::json!({"a": {"event": "SHALLOW"}}), &mut out);
+        collect_event_strings(&json!({"a": {"event": "SHALLOW"}}), &mut out);
         assert!(out.contains("SHALLOW"));
     }
 }

@@ -330,15 +330,17 @@ type TokenedPeerKey = (
 /// like `global_context().get_client`'s. Only discovered (NRF or configured)
 /// authorities may be passed in, never one a peer supplied (review M2).
 static TOKENED_PEER_CLIENTS: std::sync::LazyLock<
-    std::sync::Mutex<
-        std::collections::HashMap<TokenedPeerKey, Arc<nextgcore_sbi::client::SbiClient>>,
-    >,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    std::sync::Mutex<nextgcore_sbi::client_cache::ClientCache<TokenedPeerKey>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(nextgcore_sbi::client_cache::ClientCache::new(
+        TOKENED_PEER_CLIENTS_MAX,
+    ))
+});
 
-/// The most clients [`TOKENED_PEER_CLIENTS`] holds (#1669 review M2). Past it,
-/// a client for a new peer is built uncached: it is used for its call and then
-/// dropped with its connections, so a long-running SMF that has seen many
-/// discovered peers (pod churn) still holds a bounded number of sockets.
+/// The most clients [`TOKENED_PEER_CLIENTS`] holds (#1669 review M2). Past it, the
+/// least recently used one makes room for a new peer's (#2921), so a long-running
+/// SMF that has seen many discovered peers (pod churn) holds a bounded number of
+/// sockets and still reuses its connections.
 const TOKENED_PEER_CLIENTS_MAX: usize = 64;
 
 /// #1669 review M2: tests that depend on what [`TOKENED_PEER_CLIENTS`] holds take
@@ -374,14 +376,11 @@ pub(crate) fn tokened_peer_client(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if let Some(client) = clients.get(&key) {
-        return Some(Arc::clone(client));
+        return Some(client);
     }
     let client =
         Arc::new(nextgcore_sbi::client::SbiClient::new(config).with_oauth2(oauth2, target));
-    if clients.len() < TOKENED_PEER_CLIENTS_MAX {
-        clients.insert(key, Arc::clone(&client));
-    }
-    Some(client)
+    Some(clients.insert(key, client))
 }
 
 /// Attach the process-wide OAuth2 client (when enforcement is on) so the
@@ -3631,8 +3630,8 @@ async fn pfcp_session_establish(
 }
 
 /// [`pfcp_session_establish`] with the PCF's PCC rules the UPF is to enforce on the
-/// default QoS flow (#2315, [`pcc_sdf::plan`]): their QERs and DL PDRs go in the
-/// same request.
+/// default QoS flow (#2315, [`pcc_sdf::plan`]): their QERs and PDRs go in the same
+/// request.
 async fn pfcp_session_establish_with(
     smf_n4_seid: u64,
     ue_ip: [u8; 4],
@@ -3724,10 +3723,11 @@ async fn pfcp_session_establish_with(
         );
     }
     // PDRs bind to the XR QER when present, otherwise the Session-AMBR QER.
+    let flow = qos.sdf_flow();
     let pcc_sdf::FlowRefs {
         qer_id: flow_qer_id,
         qfi: flow_qfi,
-    } = qos.sdf_flow();
+    } = flow;
     // #2315: each enforced PCC rule's QER, its MBR, marking the flow's QFI.
     for qer in pcc_sdf::create_qers(sdf, flow_qfi) {
         builder.add_tlv(pfcp_ie::CREATE_QER, &n4_build::build_create_qer(&qer));
@@ -3752,6 +3752,15 @@ async fn pfcp_session_establish_with(
         urr_params.time_quota,
     );
 
+    // #2665: PDR 1 and the PCC rules' uplink PDRs share the F-TEID the UPF chooses
+    // (TS 29.244 §5.5.3), which without such a PDR is chosen for PDR 1 alone.
+    let uplink = pcc_sdf::Uplink {
+        f_teid: pcc_sdf::FTeid::Choose(pcc_sdf::UPLINK_CHOOSE_ID),
+        // #2208: N9 when an I-UPF will precede this PSA; omitted otherwise.
+        source_interface_type: iupf::will_insert(dnn).then_some(iupf::INTERFACE_TYPE_N9),
+    };
+    let shared_f_teid = sdf.iter().any(|r| !r.ul_pdr_ids.is_empty());
+
     // Create PDR 1 (Uplink): UE -> UPF -> DN
     let ul_pdr = PdrParams {
         pdr_id: 1,
@@ -3759,6 +3768,7 @@ async fn pfcp_session_establish_with(
         precedence: n4_build::MATCH_ALL_PDR_PRECEDENCE,
         source_interface: 0, // Access
         f_teid: Some(n4_build::CHOOSE_F_TEID),
+        f_teid_choose: shared_f_teid.then_some(pcc_sdf::UPLINK_CHOOSE_ID),
         ue_ip_address: Some((Some(ue_ip), None, true)), // source
         outer_header_removal: Some(0),                  // GTP-U/UDP/IPv4
         far_id: Some(1),
@@ -3767,9 +3777,7 @@ async fn pfcp_session_establish_with(
         // #80: bound to the URR, which is what makes the UPF measure this PDR's traffic
         // against it. A URR created and referenced by nothing measures nothing.
         urr_ids: vec![SESSION_URR_ID],
-        // #2208: N9 when an I-UPF will precede this PSA; omitted otherwise, so a
-        // session without one is on the wire as before.
-        source_interface_type: iupf::will_insert(dnn).then_some(iupf::INTERFACE_TYPE_N9),
+        source_interface_type: uplink.source_interface_type,
         ..Default::default()
     };
     let ul_pdr_bytes = n4_build::build_create_pdr(&ul_pdr);
@@ -3813,9 +3821,18 @@ async fn pfcp_session_establish_with(
     let dl_far_bytes = n4_build::build_create_far(&dl_far);
     builder.add_tlv(pfcp_ie::CREATE_FAR, &dl_far_bytes);
 
-    // #2315: each enforced PCC rule's DL PDRs, at its precedence, ahead of PDR 2
-    // (#2314), toward FAR 2 through its QER and the flow's.
-    for pdr in pcc_sdf::create_pdrs(sdf, ue_ip, flow_qer_id, SESSION_URR_ID) {
+    // #2315: each enforced PCC rule's PDRs, at its precedence, ahead of PDRs 1 and 2
+    // (#2314), through its QER and the flow's.
+    for pdr in pcc_sdf::create_dl_pdrs(sdf, ue_ip, flow, SESSION_URR_ID)
+        .into_iter()
+        .chain(pcc_sdf::create_ul_pdrs(
+            sdf,
+            ue_ip,
+            flow,
+            SESSION_URR_ID,
+            uplink,
+        ))
+    {
         builder.add_tlv(pfcp_ie::CREATE_PDR, &n4_build::build_create_pdr(&pdr));
     }
 
@@ -6826,6 +6843,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 arp: decision.def_arp.as_ref(),
                 ambr_ul_bps: decision.sess_ambr_ul_bps,
                 ambr_dl_bps: decision.sess_ambr_dl_bps,
+                uplink: true,
             },
             &sm_context_ref,
         );
@@ -14976,6 +14994,21 @@ const RULE_REPORT_WAIT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_secs(1)
 };
 
+/// Where the uplink packets of an SM context come in at its PSA (#2665): the F-TEID of
+/// PDR 1, which behind an I-UPF is not the one the NG-RAN has. `None` when it is not
+/// recorded (a session restored from an older snapshot).
+fn psa_uplink(sm_context_ref: &str) -> Option<pcc_sdf::Uplink> {
+    let ((teid, addr), source_interface_type) = match iupf::leg_of(smf_n4_seid_for(sm_context_ref))
+    {
+        Some(leg) => (leg.psa_ul, Some(iupf::INTERFACE_TYPE_N9)),
+        None => (lookup_upf_ul_endpoint(sm_context_ref)?, None),
+    };
+    Some(pcc_sdf::Uplink {
+        f_teid: pcc_sdf::FTeid::Known(teid, addr),
+        source_interface_type,
+    })
+}
+
 /// #2315, the second slice: the PCC rules of `dec`, a PCF decision merged onto what
 /// `binding` enforces, put to the UPF of `upf_seid` against those it enforces
 /// (`binding.pcc_sdf`), in one Session Modification ([`pcc_sdf::update`]).
@@ -14988,11 +15021,13 @@ async fn apply_pcc_sdf(
     if !pcc_sdf::enabled() {
         return PccSdfOutcome::default();
     }
+    let uplink = psa_uplink(sm_context_ref);
     let default_flow = pcc_sdf::DefaultFlow {
         five_qi: dec.def_five_qi,
         arp: dec.def_arp.as_ref(),
         ambr_ul_bps: dec.sess_ambr_ul_bps,
         ambr_dl_bps: dec.sess_ambr_dl_bps,
+        uplink: uplink.is_some(),
     };
     let first = pcc_sdf::plan(&dec.pcc_decisions, &default_flow, sm_context_ref);
     // R2 m6 (TS 29.512 §4.2.4.15): a rule held before whose decision this SMF does
@@ -15072,7 +15107,7 @@ async fn apply_pcc_sdf(
             ..not_enforced
         });
     }
-    let params = update.modification(binding.ue_ip, flow, SESSION_URR_ID);
+    let params = update.modification(binding.ue_ip, flow, SESSION_URR_ID, uplink);
     // #2508: each line names the UPF's SEID as upfd does, so a check ties this
     // modification's upfd `Installed N QERs for SEID=…` to it, and not the
     // establishment's.
@@ -20742,8 +20777,8 @@ mod tests {
     }
 
     /// #1669 review M2: the tokened-client cache stops growing at
-    /// [`TOKENED_PEER_CLIENTS_MAX`]. A client for one more peer is still returned,
-    /// tokened, but not cached; a cached peer is still served from the cache.
+    /// [`TOKENED_PEER_CLIENTS_MAX`]. A client for one more peer is cached in place of
+    /// the least recently used one (#2921); one in use is still served from the cache.
     #[tokio::test]
     async fn the_tokened_client_cache_is_capped_1648() {
         let _cache = TOKENED_PEER_CLIENTS_TEST_LOCK.lock().await;
@@ -20772,13 +20807,17 @@ mod tests {
                         nextgcore_sbi::types::NfType::Udm,
                     );
                 }
-                let past = tokened_peer_client(
-                    nextgcore_sbi::security::sbi_peer_client_config("127.0.0.1", port + 1),
-                    nextgcore_sbi::types::NfType::Udm,
-                );
+                let past = || {
+                    tokened_peer_client(
+                        nextgcore_sbi::security::sbi_peer_client_config("127.0.0.1", port + 1),
+                        nextgcore_sbi::types::NfType::Udm,
+                    )
+                    .expect("enforcement on")
+                };
+                let past_first = past();
                 assert!(
-                    past.is_some(),
-                    "a peer past the cap still gets a tokened client"
+                    Arc::ptr_eq(&past_first, &past()),
+                    "a peer past the cap is cached too"
                 );
                 assert_eq!(
                     held(),
@@ -38229,6 +38268,9 @@ mod tests {
                 mbr_ul_bps: 1_000_000,
                 mbr_dl_bps: 10_000_000,
                 dl_closed: false,
+                ul_pdr_ids: Vec::new(),
+                ul_flows: Vec::new(),
+                ul_closed: false,
                 partly: None,
             }]
         );
@@ -38440,6 +38482,9 @@ mod tests {
                 mbr_ul_bps: 1_000_000,
                 mbr_dl_bps: mbr_dl,
                 dl_closed: false,
+                ul_pdr_ids: Vec::new(),
+                ul_flows: Vec::new(),
+                ul_closed: false,
                 partly: None,
             };
         assert_eq!(
@@ -39891,6 +39936,9 @@ mod tests {
             mbr_ul_bps: 1_000_000,
             mbr_dl_bps: 10_000_000,
             dl_closed: false,
+            ul_pdr_ids: Vec::new(),
+            ul_flows: Vec::new(),
+            ul_closed: false,
             partly: None,
         }];
         let rejected = |what: &str, c: u8| {

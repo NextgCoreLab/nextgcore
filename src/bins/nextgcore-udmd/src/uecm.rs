@@ -195,9 +195,38 @@ pub fn validate_amf_non_3gpp_registration(body: &Value) -> Result<(), ProblemDet
 /// Validate an AMF access registration for `access`.
 pub fn validate_amf_registration(body: &Value, access: UecmAccess) -> Result<(), ProblemDetails> {
     match access {
-        UecmAccess::ThreeGpp => validate_amf_3gpp_registration(body),
-        UecmAccess::Non3Gpp => validate_amf_non_3gpp_registration(body),
+        UecmAccess::ThreeGpp => validate_amf_3gpp_registration(body)?,
+        UecmAccess::Non3Gpp => validate_amf_non_3gpp_registration(body)?,
     }
+    for ind in REQUEST_ONLY_INDS {
+        if body.get(ind).is_some_and(|v| !v.is_boolean()) {
+            return Err(ProblemDetails {
+                status: 400,
+                cause: "OPTIONAL_IE_INCORRECT".to_string(),
+                detail: format!("{ind} is not a boolean"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// What an AMF registration says of the UE's registration only: "Not applicable for Nudr
+/// and Nudm_UECM GET operation" (TS 29.503 §6.2.6.2.2), so it is not stored.
+const REQUEST_ONLY_INDS: [&str; 3] = [
+    "initialRegistrationInd",
+    "emergencyRegistrationInd",
+    "drFlag",
+];
+
+/// Validate the mandatory `guami` of an `Amf3GppAccessRegistrationModification` or
+/// `AmfNon3GppAccessRegistrationModification` (TS 29.503 §6.2.6.2.7, §6.2.6.2.8).
+fn validate_amf_modification(body: &Value) -> Result<(), ProblemDetails> {
+    let guami = require_obj(body, "guami", "guami")?;
+    require_str(guami, "amfId", "guami.amfId")?;
+    let plmn = require_obj(guami, "plmnId", "guami.plmnId")?;
+    require_str(plmn, "mcc", "guami.plmnId.mcc")?;
+    require_str(plmn, "mnc", "guami.plmnId.mnc")?;
+    Ok(())
 }
 
 /// Validate the mandatory IEs of an `SmsfRegistration` (TS 29.503 §6.2.6.2.9):
@@ -291,7 +320,13 @@ impl UdrClient {
             #[cfg(test)]
             UdrClient::Mock(m) if m.get_status == Some(0) => Err("no answer".to_string()),
             #[cfg(test)]
-            UdrClient::Mock(m) => Ok(m.context_get(supi, resource)),
+            UdrClient::Mock(m) => {
+                let answer = m.context_get(supi, resource);
+                if !m.get_delay.is_zero() {
+                    tokio::time::sleep(m.get_delay).await;
+                }
+                Ok(answer)
+            }
         }
     }
 
@@ -339,9 +374,16 @@ impl UdrClient {
     }
 
     /// Tell the AMF `amf_id` that it does not serve `supi` over
-    /// `access` any more.
-    fn tell_old_amf(&self, supi: &str, access: UecmAccess, amf_id: &str, callback_uri: &str) {
-        let body = build_dereg_notification_body(access);
+    /// `access` any more; `initial` as for [`build_dereg_notification_body`].
+    fn tell_old_amf(
+        &self,
+        supi: &str,
+        access: UecmAccess,
+        initial: bool,
+        amf_id: &str,
+        callback_uri: &str,
+    ) {
+        let body = build_dereg_notification_body(access, initial);
         match self {
             UdrClient::Live => {
                 crate::notify_queue::send(crate::notify_queue::Notification {
@@ -556,12 +598,24 @@ pub(crate) async fn nf_registration(
 /// `accessType` (WSB-4), so it must be present on the wire, and it must name the
 /// access whose registration was actually superseded: a 3GPP-access value on a
 /// non-3GPP re-registration makes the old AMF tear down a 3GPP registration
-/// that is still live (#84). The old AMF's registration was superseded by a
-/// fresh UE initial registration in the new AMF over that access. Exposed so
-/// peer NF crates (amfd) can drive the exact wire body through their real
-/// handler in strict-peer tests.
-pub fn build_dereg_notification_body(access: UecmAccess) -> Value {
-    json!({ "deregReason": "UE_INITIAL_REGISTRATION", "accessType": access.access_type() })
+/// that is still live (#84). Exposed so peer NF crates (amfd) can drive the exact
+/// wire body through their real handler in strict-peer tests.
+///
+/// `initial`: the UE made an initial registration at the new AMF
+/// (`initialRegistrationInd`), so the old one releases the PDU sessions (TS 23.502
+/// §4.2.2.2.2 step 14d). After a mobility registration it must not end those that the new
+/// AMF goes on with (#2771).
+///
+/// A registration over non-3GPP access has no such indication (TS 29.503 §6.2.6.2.3). The
+/// reason is then always `UE_INITIAL_REGISTRATION`, on purpose: without it nothing tells the
+/// old AMF to release its sessions of this access.
+pub fn build_dereg_notification_body(access: UecmAccess, initial: bool) -> Value {
+    let reason = if initial || access == UecmAccess::Non3Gpp {
+        "UE_INITIAL_REGISTRATION"
+    } else {
+        "UE_REGISTRATION_AREA_CHANGE"
+    };
+    json!({ "deregReason": reason, "accessType": access.access_type() })
 }
 
 /// udmd-02: notify the old AMF if the serving AMF changed; suppress when the new
@@ -584,7 +638,8 @@ fn notify_old_amf_if_changed(
         // Suppression rule (TS 29.503 §5.3.2.2.2): same serving AMF, no notify.
         return;
     }
-    client.tell_old_amf(supi, access, old_id, old_uri);
+    let initial = new["initialRegistrationInd"] == true;
+    client.tell_old_amf(supi, access, initial, old_id, old_uri);
 }
 
 /// Map a UDR write response: `None` when the UDR stored it (2xx), else the
@@ -649,15 +704,41 @@ fn udr_write_outcome(
     }
 }
 
-/// Compare two GUAMI objects for equality (udmd-05).
+/// Whether the GUAMI `sent` in a modification is the `stored` one. What is missing or
+/// malformed never matches.
 ///
-/// Considers amfId + plmnId.mcc + plmnId.mnc. Missing fields never match.
-fn guami_matches(a: &Value, b: &Value) -> bool {
-    a.get("amfId").and_then(|x| x.as_str()) == b.get("amfId").and_then(|x| x.as_str())
-        && a.pointer("/plmnId/mcc").and_then(|x| x.as_str())
-            == b.pointer("/plmnId/mcc").and_then(|x| x.as_str())
-        && a.pointer("/plmnId/mnc").and_then(|x| x.as_str())
-            == b.pointer("/plmnId/mnc").and_then(|x| x.as_str())
+/// With `pointer` the whole GUAMI, as for a purge (TS 29.503 §5.3.2.4.2 step 2a): another
+/// AMF of the same set may serve the UE now. Otherwise up to the AMF Set ID (§6.2.6.2.7).
+fn guami_matches(stored: &Value, sent: &Value, pointer: bool) -> bool {
+    let of = |guami: &Value| {
+        let plmn = &guami["plmnId"];
+        // AMF Region ID (8 bits), AMF Set ID (10), AMF Pointer (6): TS 23.003 §2.10.1.
+        let amf_id = u32::from_str_radix(guami["amfId"].as_str()?, 16).ok()?;
+        Some((
+            plmn["mcc"].as_str()?.to_string(),
+            plmn["mnc"].as_str()?.to_string(),
+            if pointer { amf_id } else { amf_id >> 6 },
+        ))
+    };
+    of(stored).is_some_and(|stored| of(sent) == Some(stored))
+}
+
+/// One operation at a time on the AMF registrations of a UE, so that a purge cannot delete a
+/// registration that arrives between its look at the GUAMI and its delete (#2774), and of
+/// two registrations each sees the other. UEs share a lock now and then.
+///
+/// It holds within this UDM: Nudr has no conditional delete of the resource.
+async fn amf_registration_lock(supi: &str) -> tokio::sync::MutexGuard<'static, ()> {
+    use std::hash::{BuildHasher, RandomState};
+    static LOCKS: std::sync::LazyLock<(RandomState, Vec<tokio::sync::Mutex<()>>)> =
+        std::sync::LazyLock::new(|| {
+            let locks = (0..256).map(|_| tokio::sync::Mutex::new(()));
+            (RandomState::new(), locks.collect())
+        });
+    let (hasher, locks) = &*LOCKS;
+    locks[hasher.hash_one(supi) as usize % locks.len()]
+        .lock()
+        .await
 }
 
 /// Process an AMF access registration PUT for `access`
@@ -684,6 +765,7 @@ pub async fn process_amf_registration(
         return problem.into_response();
     }
 
+    let _one_at_a_time = amf_registration_lock(supi).await;
     // udmd-02: read the prior registration before overwriting.
     let prior = match read_prior_amf_registration(supi, client, access).await {
         Ok(prior) => prior,
@@ -693,10 +775,16 @@ pub async fn process_amf_registration(
     let is_update = prior.is_some();
 
     // udmd-01: persist the validated registration to UDR.
+    let mut stored = body.clone();
+    if let Some(stored) = stored.as_object_mut() {
+        stored.retain(|member, _| !REQUEST_ONLY_INDS.contains(&member.as_str()));
+    }
     if let Some(resp) = udr_write_outcome(
         supi,
         "AMF context PUT",
-        client.context_put(supi, access.amf_resource(), body).await,
+        client
+            .context_put(supi, access.amf_resource(), &stored)
+            .await,
     ) {
         return resp;
     }
@@ -827,7 +915,8 @@ pub async fn process_amf_registration_get(
 /// §5.3.2.4.2 `UpdateAmfRegistration` / `UpdateNon3GppRegistration`).
 ///
 /// Validates that the GUAMI in the PATCH body matches the stored registration
-/// (ownership check, TS 29.503 §5.3.2.4); applies the update to UDR on match.
+/// (ownership check, TS 29.503 §5.3.2.4); applies the update to UDR on match. Without a
+/// GUAMI it is refused: the sender may not be the serving AMF any more (#2774).
 /// A `purgeFlag` of `true` is a **deregistration**, not a field update: TS 29.503
 /// §5.3.2.4.2 defines it as the AMF telling the UDM the UE's context is gone, so
 /// leaving the registration in place after acknowledging it (as this handler did
@@ -839,6 +928,15 @@ pub async fn process_amf_registration_update(
     client: &UdrClient,
     access: UecmAccess,
 ) -> SbiResponse {
+    if let Err(problem) = validate_amf_modification(body) {
+        log::warn!(
+            "[{supi}] {} modification rejected: {}",
+            access.amf_resource(),
+            problem.detail
+        );
+        return problem.into_response();
+    }
+    let _one_at_a_time = amf_registration_lock(supi).await;
     // Read the stored registration.
     let stored = match read_context_resource(supi, client, access.amf_resource()).await {
         Ok(Some(v)) => v,
@@ -853,41 +951,38 @@ pub async fn process_amf_registration_update(
         Err(resp) => return resp,
     };
 
-    // GUAMI ownership check (TS 29.503 §5.3.2.4).
-    //
-    // Checked only when the PATCH carries a GUAMI. The IE is required by the
-    // `Amf3GppAccessRegistrationModification` schema, but the repo's own AMF
-    // sends a bare `{"purgeFlag": true}` on deregistration, and refusing that
-    // would turn a working deregistration into a 400 — so an absent GUAMI is
-    // accepted and only a *disagreeing* one is refused.
-    if let (Some(stored_guami), Some(req_guami)) = (stored.get("guami"), body.get("guami")) {
-        if !guami_matches(stored_guami, req_guami) {
-            log::warn!("[{supi}] PATCH rejected: GUAMI mismatch");
-            return ProblemDetails {
-                status: 403,
-                cause: "INVALID_GUAMI".to_string(),
-                detail: "GUAMI in PATCH body does not match stored registration".to_string(),
-            }
-            .into_response();
+    // Another AMF has registered since (TS 29.503 §5.3.2.4.2 step 2b).
+    let purge = body.get("purgeFlag").and_then(|v| v.as_bool()) == Some(true);
+    if !guami_matches(&stored["guami"], &body["guami"], purge) {
+        log::warn!("[{supi}] PATCH rejected: GUAMI mismatch");
+        return ProblemDetails {
+            status: 403,
+            cause: "INVALID_GUAMI".to_string(),
+            detail: "GUAMI in PATCH body does not match stored registration".to_string(),
         }
+        .into_response();
     }
 
     // purgeFlag == true is a deregistration (TS 29.503 §5.3.2.4.2), so the
     // resource is removed rather than patched.
-    if body.get("purgeFlag").and_then(|v| v.as_bool()) == Some(true) {
+    if purge {
         log::info!(
             "[{supi}] UECM PATCH carries purgeFlag -> deregistering {}",
             access.amf_resource()
         );
-        return process_amf_deregistration(supi, client, access).await;
+        return deregister_amf(supi, client, access).await;
     }
 
-    // Apply the PATCH to UDR.
+    // Apply the PATCH to UDR, without the GUAMI, which says who asks.
+    let mut patch = body.clone();
+    if let Some(patch) = patch.as_object_mut() {
+        patch.remove("guami");
+    }
     if let Some(err_resp) = udr_write_outcome(
         supi,
         "AMF context PATCH",
         client
-            .context_patch(supi, access.amf_resource(), body)
+            .context_patch(supi, access.amf_resource(), &patch)
             .await,
     ) {
         return err_resp;
@@ -1030,6 +1125,12 @@ pub async fn process_amf_deregistration(
     client: &UdrClient,
     access: UecmAccess,
 ) -> SbiResponse {
+    let _one_at_a_time = amf_registration_lock(supi).await;
+    deregister_amf(supi, client, access).await
+}
+
+/// [`process_amf_deregistration`], under [`amf_registration_lock`].
+async fn deregister_amf(supi: &str, client: &UdrClient, access: UecmAccess) -> SbiResponse {
     let left = leaving_nf(supi, client, access.amf_resource(), "amfInstanceId").await;
     let left = left.or_else(|| {
         nf_of(
@@ -1432,6 +1533,8 @@ pub struct MockUdr {
     /// consulting `stored` — the UDR-fault case a read handler must not confuse
     /// with "no such registration".
     get_status: Option<u16>,
+    /// How long every `context_get` takes.
+    get_delay: std::time::Duration,
     calls: std::sync::Mutex<Vec<UdrCall>>,
 }
 
@@ -1445,6 +1548,7 @@ impl MockUdr {
             delete_status: 204,
             dereg_status: 204,
             get_status: None,
+            get_delay: std::time::Duration::ZERO,
             calls: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -1799,7 +1903,7 @@ mod tests {
             let reg = process_ip_sm_gw_registration(&supi, &ipsmgw, &client).await;
             assert_eq!(reg.status, 201, "{:?}", reg.http.content);
 
-            let purge = json!({ "purgeFlag": true });
+            let purge = json!({ "guami": valid_amf_body()["guami"], "purgeFlag": true });
             let answers = [
                 (
                     "AMF dereg",
@@ -2268,6 +2372,207 @@ mod tests {
         assert_eq!(resp.status, 404);
     }
 
+    /// A registration by AMF `n`, whose GUAMI has the AMF ID `amf_id`.
+    fn registration_of(n: u8, amf_id: &str) -> Value {
+        let mut body = valid_amf_body();
+        body["amfInstanceId"] = json!(format!("amf-{n}"));
+        body["deregCallbackUri"] = json!(format!("http://amf-{n}.example.org:7777/dereg"));
+        body["guami"]["amfId"] = json!(amf_id);
+        body
+    }
+
+    /// #2771 (TS 29.503 §6.2.6.2.2, §6.2.6.3.3): the reason that the old AMF is told is the
+    /// one of the UE's registration at the new one. The indications are not stored.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn the_old_amf_is_told_how_the_ue_registered_2771() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::context::udm_context_init(1024, 4096);
+        let supi = "imsi-001010000027711";
+        let (area, initial) = ("UE_REGISTRATION_AREA_CHANGE", "UE_INITIAL_REGISTRATION");
+        for (n, (access, ind, reason)) in [
+            (UecmAccess::ThreeGpp, Some(true), initial),
+            (UecmAccess::ThreeGpp, Some(false), area),
+            (UecmAccess::ThreeGpp, None, area),
+            (UecmAccess::Non3Gpp, None, initial),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resource = access.amf_resource();
+            let mut old = registration_of(1, "cafe00");
+            let mut new = registration_of(2, "cafe40");
+            for body in [&mut old, &mut new] {
+                body["imsVoPs"] = json!("HOMOGENEOUS_SUPPORT");
+            }
+            let mock = Arc::new(MockUdr::new().with_stored(resource, old));
+            let client = UdrClient::Mock(mock.clone());
+            let stored = new.clone();
+            if let Some(ind) = ind {
+                new["initialRegistrationInd"] = json!(ind);
+                new["emergencyRegistrationInd"] = json!(ind);
+                new["drFlag"] = json!(false);
+            }
+            for _ in 0..2 {
+                let resp = process_amf_registration(supi, &new, &client, access).await;
+                assert_eq!(resp.status, 200, "case {n}");
+            }
+            let told: Vec<_> = mock
+                .calls()
+                .into_iter()
+                .filter_map(|c| match c {
+                    UdrCall::DeregNotify { callback_uri, body } => Some((callback_uri, body)),
+                    _ => None,
+                })
+                .collect();
+            let body = json!({ "deregReason": reason, "accessType": access.access_type() });
+            let to = "http://amf-1.example.org:7777/dereg".to_string();
+            assert_eq!(told, [(to, body)], "case {n}: once, not by the same AMF");
+            assert_eq!(mock.stored_doc(resource), Some(stored), "case {n}");
+        }
+
+        let mock = Arc::new(MockUdr::new());
+        let client = UdrClient::Mock(mock.clone());
+        let mut body = registration_of(1, "cafe00");
+        body["initialRegistrationInd"] = json!("true");
+        let resp = process_amf_registration(supi, &body, &client, UecmAccess::ThreeGpp).await;
+        assert_eq!(resp.status, 400);
+        let cause = problem_cause(&resp);
+        assert_eq!(cause.as_deref(), Some("OPTIONAL_IE_INCORRECT"));
+        assert!(mock.calls().is_empty());
+    }
+
+    /// #2774 (TS 29.503 §5.3.2.4.2): only the AMF that is registered purges. Without its
+    /// whole GUAMI a purge is refused.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn only_the_registered_amf_purges_2774() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::context::udm_context_init(1024, 4096);
+        let supi = "imsi-001010000027741";
+        for access in [UecmAccess::ThreeGpp, UecmAccess::Non3Gpp] {
+            let resource = access.amf_resource();
+            let mock = Arc::new(MockUdr::new());
+            let client = UdrClient::Mock(mock.clone());
+            // The UE changes from AMF 1 to AMF 2 of the same set.
+            let mut new = registration_of(2, "CAFE41");
+            for mut body in [registration_of(1, "cafe40"), new.clone()] {
+                body["imsVoPs"] = json!("HOMOGENEOUS_SUPPORT");
+                let resp = process_amf_registration(supi, &body, &client, access).await;
+                assert!(resp.is_success());
+                new = body;
+            }
+            let send = async |guami: Value, more: Value| {
+                let mut body = more;
+                body["guami"] = guami;
+                let resp = process_amf_registration_update(supi, &body, &client, access).await;
+                (resp.status, problem_cause(&resp).unwrap_or_default())
+            };
+            let purge = || json!({ "purgeFlag": true });
+            let guami = new["guami"].clone();
+            let missing = (400, "MANDATORY_IE_MISSING".to_string());
+            for path in ["/amfId", "/plmnId", "/plmnId/mcc", "/plmnId/mnc"] {
+                let mut partial = guami.clone();
+                let (parent, member) = path.rsplit_once('/').expect("a path");
+                let parent = partial.pointer_mut(parent).expect("the parent");
+                parent.as_object_mut().expect("object").remove(member);
+                assert_eq!(send(partial, purge()).await, missing, "{path}");
+            }
+            assert_eq!(send(Value::Null, purge()).await, missing);
+            assert_eq!(send(Value::Null, json!({})).await, missing);
+            let other = |path: &str, value: &str| {
+                let mut other = guami.clone();
+                *other.pointer_mut(path).expect("member") = json!(value);
+                other
+            };
+            let invalid = (403, "INVALID_GUAMI".to_string());
+            for (path, value) in [
+                ("/amfId", "cafe40"),
+                ("/amfId", "cafe81"),
+                ("/amfId", "no-hex"),
+                ("/plmnId/mcc", "002"),
+                ("/plmnId/mnc", "02"),
+            ] {
+                let answer = send(other(path, value), purge()).await;
+                assert_eq!(answer, invalid, "{path} {value}");
+            }
+            // A modification may come from the AMF set, and does not change the GUAMI.
+            let pei = json!({ "pei": "imeisv-1234567890123456" });
+            let done = (204, String::new());
+            assert_eq!(send(other("/amfId", "cafe40"), pei.clone()).await, done);
+            let answer = send(other("/amfId", "cafe81"), pei.clone()).await;
+            assert_eq!(answer, invalid);
+            let patches: Vec<_> = mock
+                .calls()
+                .into_iter()
+                .filter_map(|c| match c {
+                    UdrCall::CtxPatch { body, .. } => Some(body),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(patches, [pei]);
+            assert_eq!(mock.stored_doc(resource), Some(new), "AMF 2 is registered");
+
+            // The digits of the AMF ID are hexadecimal, in either case.
+            assert_eq!(send(other("/amfId", "cafe41"), purge()).await, done);
+            assert_eq!(mock.stored_doc(resource), None);
+            let gone = (404, "CONTEXT_NOT_FOUND".to_string());
+            assert_eq!(send(guami, purge()).await, gone, "a repeated purge");
+        }
+
+        // A stored record without a GUAMI is nobody's.
+        let mut stored = valid_amf_body();
+        stored.as_object_mut().expect("object").remove("guami");
+        let client = UdrClient::Mock(Arc::new(MockUdr::with_prior(stored)));
+        let purge = json!({ "guami": valid_amf_body()["guami"], "purgeFlag": true });
+        let access = UecmAccess::ThreeGpp;
+        let resp = process_amf_registration_update(supi, &purge, &client, access).await;
+        assert_eq!(resp.status, 403);
+    }
+
+    /// #2774: a registration that arrives while a purge of the old AMF runs is not deleted
+    /// by it, whichever of the two comes first.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_purge_does_not_delete_a_registration_that_arrives_2774() {
+        use std::time::Duration;
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::context::udm_context_init(1024, 4096);
+        let access = UecmAccess::ThreeGpp;
+        let (old, new) = (registration_of(1, "cafe40"), registration_of(2, "cafe80"));
+        let purge = json!({ "guami": old["guami"], "purgeFlag": true });
+        for (supi, purge_first, statuses) in [
+            ("imsi-001010000027742", true, (204, 201)),
+            ("imsi-001010000027743", false, (403, 200)),
+        ] {
+            let mut mock = MockUdr::with_prior(old.clone());
+            mock.get_delay = Duration::from_millis(100);
+            let mock = Arc::new(mock);
+            let client = UdrClient::Mock(mock.clone());
+            let wait = |later| Duration::from_millis(if later { 50 } else { 0 });
+            let (purged, registered) = tokio::join!(
+                async {
+                    tokio::time::sleep(wait(!purge_first)).await;
+                    process_amf_registration_update(supi, &purge, &client, access).await
+                },
+                async {
+                    tokio::time::sleep(wait(purge_first)).await;
+                    process_amf_registration(supi, &new, &client, access).await
+                },
+            );
+            assert_eq!((purged.status, registered.status), statuses);
+            assert_eq!(mock.stored_doc(access.amf_resource()), Some(new.clone()));
+            let cached = cached_prior_amf_registration(supi, access).expect("cached");
+            assert_eq!(cached["amfInstanceId"], "amf-2");
+        }
+    }
+
     // ----- udmd-06 ---------------------------------------------------------
 
     #[tokio::test]
@@ -2358,6 +2663,7 @@ mod tests {
         // (TS 29.503 §5.3.2.2: resource exists → 200 OK, not 201 Created).
         let mut body_b = valid_amf_body();
         body_b["amfInstanceId"] = json!("amf-b-0002");
+        body_b["initialRegistrationInd"] = json!(true);
         body_b["deregCallbackUri"] =
             json!("http://amf-b.example.org:7777/namf-callback/v1/imsi-x/dereg-notify");
         let resp = process_amf_registration(supi, &body_b, &client, UecmAccess::ThreeGpp).await;
@@ -2434,6 +2740,7 @@ mod tests {
         // AMF-B registers over the stored AMF-A -> udmd emits a dereg notify.
         let mut body_b = valid_amf_body();
         body_b["amfInstanceId"] = json!("amf-b-0002");
+        body_b["initialRegistrationInd"] = json!(true);
         body_b["deregCallbackUri"] =
             json!("http://amf-b.example.org:7777/namf-callback/v1/imsi-x/dereg-notify");
         let _ = process_amf_registration(supi, &body_b, &client, UecmAccess::ThreeGpp).await;
@@ -2694,7 +3001,7 @@ mod tests {
         });
         assert_eq!(
             from_amfd_struct,
-            build_dereg_notification_body(UecmAccess::ThreeGpp),
+            build_dereg_notification_body(UecmAccess::ThreeGpp, true),
             "amfd's DeregistrationData wire form must be field/value-identical to \
              udmd's emitted body (TS 29.503 §5.3.2.3.2 cross-decode pin)"
         );
@@ -2706,18 +3013,21 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         nextgcore_amfd::test_support::init_context();
         let ue_id = seed_amf_ue(supi, 60_103);
-        let path = format!("/namf-callback/v1/{supi}/dereg-notify/tok-{supi}");
-        let req = SbiRequest::post(path)
-            .with_json_body(&build_dereg_notification_body(UecmAccess::ThreeGpp))
-            .expect("json");
-        let resp = nextgcore_amfd::namf_request_handler(req).await;
-        assert_eq!(resp.status, 204, "amfd decodes udmd's body -> 204");
-        let queued = drain_network_deregs_for(ue_id);
-        assert_eq!(queued.len(), 1, "one deregistration enqueued");
-        assert!(
-            queued[0].local,
-            "UE_INITIAL_REGISTRATION decodes to a local deregistration (amfd #602)"
-        );
+        // #2771: and neither reason of an AMF change has the UE signalled.
+        for initial in [true, false] {
+            let path = format!("/namf-callback/v1/{supi}/dereg-notify/tok-{supi}");
+            let req = SbiRequest::post(path)
+                .with_json_body(&build_dereg_notification_body(
+                    UecmAccess::ThreeGpp,
+                    initial,
+                ))
+                .expect("json");
+            let resp = nextgcore_amfd::namf_request_handler(req).await;
+            assert_eq!(resp.status, 204, "amfd decodes udmd's body -> 204");
+            let queued = drain_network_deregs_for(ue_id);
+            assert_eq!(queued.len(), 1, "one deregistration enqueued");
+            assert!(queued[0].local, "initial {initial}: local (amfd #602)");
+        }
     }
 
     /// Decoder-discrimination pin: a non-initial reason amfd recognises
@@ -3875,10 +4185,9 @@ mod tests {
         let mock = Arc::new(MockUdr::with_prior(valid_amf_body()));
         let client = UdrClient::Mock(mock.clone());
 
-        // Exactly what nextgcore's AMF sends: a bare purge, no GUAMI.
         let resp = process_amf_registration_update(
             supi,
-            &json!({ "purgeFlag": true }),
+            &json!({ "guami": valid_amf_body()["guami"], "purgeFlag": true }),
             &client,
             UecmAccess::ThreeGpp,
         )

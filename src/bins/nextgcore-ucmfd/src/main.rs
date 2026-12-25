@@ -60,7 +60,7 @@ use nextgcore_sbi::types::NfType;
 use racs_id::RacsId;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -82,6 +82,9 @@ const NOTIFY_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// loses at most this much of the most recent changes; IDs are never reissued
 /// (see `Ucmf::reserve_ids`).
 const STATE_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The pause after a write of the state file that failed (#3131).
+const STATE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const NOTIFY_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 // ---------------------------------------------------------------------------
@@ -118,6 +121,17 @@ struct UcmfSection {
     limits: Option<LimitsYaml>,
     /// Nucmf_Provisioning policy (#1939).
     provisioning: Option<ProvisioningYaml>,
+    /// UE types that use manufacturer-assigned IDs (#3132).
+    manufacturer_assigned: Option<ManufacturerAssignedYaml>,
+}
+
+/// `ucmf.manufacturer_assigned` (TS 23.501 §5.4.4.1a).
+#[derive(Debug, Default, Deserialize)]
+struct ManufacturerAssignedYaml {
+    /// Type allocation codes, 8 digits each.
+    tacs: Option<Vec<String>>,
+    /// What the AMFs are told: `tacs` (default) or `ids`.
+    notify: Option<String>,
 }
 
 /// `ucmf.provisioning` (#1939). Both members optional; absent means no
@@ -198,6 +212,8 @@ struct Settings {
     require_oauth2: bool,
     limits: context::Limits,
     provisioning: context::ProvisioningPolicy,
+    manufacturer_tacs: BTreeSet<String>,
+    switch_form: context::SwitchForm,
 }
 
 fn parse_version_id(s: &str) -> Result<u8> {
@@ -235,7 +251,20 @@ fn settle(args: &Args, yaml: Option<&str>) -> Result<Settings> {
         .as_deref()
         .or(section.mode.as_deref())
         .unwrap_or("B");
+    let man = section.manufacturer_assigned.unwrap_or_default();
+    let manufacturer_tacs: BTreeSet<String> = man.tacs.unwrap_or_default().into_iter().collect();
+    if let Some(bad) = manufacturer_tacs.iter().find(|t| !context::is_tac(t)) {
+        anyhow::bail!("ucmf.manufacturer_assigned.tacs: a TAC is 8 digits, got '{bad}'");
+    }
     Ok(Settings {
+        manufacturer_tacs,
+        switch_form: match man.notify.as_deref() {
+            None | Some("tacs") => context::SwitchForm::Tacs,
+            Some("ids") => context::SwitchForm::Ids,
+            Some(other) => anyhow::bail!(
+                "ucmf.manufacturer_assigned.notify must be tacs or ids, got '{other}'"
+            ),
+        },
         nrf_uri: section
             .nrf
             .and_then(|n| n.uri)
@@ -478,6 +507,11 @@ async fn main() -> Result<()> {
     if settings.purge_outdated_ids {
         startup_notes.extend(ucmf.purge_outdated_plmn_ids(Utc::now()));
     }
+    startup_notes.extend(ucmf.set_manufacturer_tacs(
+        settings.manufacturer_tacs,
+        settings.switch_form,
+        Utc::now(),
+    ));
     // #786: with a state file, changes are written behind, by the flusher below,
     // instead of each one rewriting the whole snapshot under the state lock.
     if settings.state_file.is_some() {
@@ -487,10 +521,15 @@ async fn main() -> Result<()> {
     if let Some(ucmf) = UCMF.get() {
         let ucmf = ucmf.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(STATE_FLUSH_INTERVAL);
             loop {
-                tick.tick().await;
-                flush_state(&ucmf).await;
+                // After a failed write a longer pause: each one copies all of the state.
+                let written = flush_state(&ucmf).await;
+                let pause = if written {
+                    STATE_FLUSH_INTERVAL
+                } else {
+                    STATE_RETRY_INTERVAL
+                };
+                tokio::time::sleep(pause).await;
             }
         });
     }
@@ -634,7 +673,9 @@ async fn main() -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("Failed to stop SBI server: {e}"));
     if let Some(ucmf) = UCMF.get() {
-        flush_state(ucmf).await;
+        if !flush_state(ucmf).await {
+            log::error!("The last changes of the UCMF state are not in the state file");
+        }
     }
     stopped?;
     log::info!("UCMF shutdown complete");
@@ -734,14 +775,22 @@ fn split_uri(uri: &str) -> Option<(String, u16, String)> {
 /// Write the pending snapshot, if any (#786). The snapshot is taken under the
 /// state lock; the file is written after the lock is released, on a blocking
 /// thread, so requests are not held up by the disk.
-async fn flush_state(ucmf: &Arc<RwLock<Ucmf>>) {
+///
+/// `false` when the write failed. The state is then pending again (#3131), or a later
+/// restart would not have changes whose consumers got a success answer.
+async fn flush_state(ucmf: &Arc<RwLock<Ucmf>>) -> bool {
     let pending = write_state(ucmf).take_pending_write();
-    if let Some((persister, generation, source)) = pending {
-        // Serialised and written off the state lock (#843 review). A failed write
-        // is logged by the persister; the next reservation retries it.
-        let _ = tokio::task::spawn_blocking(move || persister.write(generation, &source.to_json()))
-            .await;
+    let Some((persister, generation, source)) = pending else {
+        return true;
+    };
+    // Serialised and written off the state lock (#843 review). The persister logs a
+    // failure.
+    let write = move || persister.write(generation, &source.to_json());
+    let written = matches!(tokio::task::spawn_blocking(write).await, Ok(Ok(())));
+    if !written {
+        write_state(ucmf).write_failed(generation);
     }
+    written
 }
 
 /// Deliver a notification to every subscriber, without blocking the caller.
@@ -845,7 +894,7 @@ fn handle(
             ),
         },
         [UECM_API, "v1", "subscriptions"] => match method {
-            "POST" => (subscribe(&mut write_state(ucmf), request, now), Vec::new()),
+            "POST" => subscribe(&mut write_state(ucmf), request, now),
             _ => (send_method_not_allowed(method, "subscriptions"), Vec::new()),
         },
         [UECM_API, "v1", "subscriptions", id] => match method {
@@ -1194,6 +1243,16 @@ fn assign(
             ),
             Vec::new(),
         ),
+        // #3132. TS 29.673 has no cause for it.
+        Err(AssignError::ManufacturerAssigned) => (
+            send_error(
+                403,
+                "Forbidden",
+                "UEs of this type use manufacturer-assigned UE Radio Capability IDs",
+                None,
+            ),
+            Vec::new(),
+        ),
         // #843 review: no ID is handed out that the state file does not cover.
         Err(AssignError::StateNotPersisted) => (
             send_error(
@@ -1208,40 +1267,60 @@ fn assign(
 }
 
 /// TS 29.673 §5.2.2.4 Subscribe: `POST /subscriptions`.
-fn subscribe(u: &mut Ucmf, request: &SbiRequest, now: DateTime<Utc>) -> SbiResponse {
+fn subscribe(
+    u: &mut Ucmf,
+    request: &SbiRequest,
+    now: DateTime<Utc>,
+) -> (SbiResponse, Vec<Notification>) {
+    match create_subscription(u, request, now) {
+        // #3132: the subscriber has no list of UE types yet.
+        Ok((response, uri)) => {
+            let note = u.manufacturer_tacs_for(&uri);
+            (response, note.into_iter().collect())
+        }
+        Err(refused) => (*refused, Vec::new()),
+    }
+}
+
+/// The answer and the notification URI of a new subscription, or the refusal.
+fn create_subscription(
+    u: &mut Ucmf,
+    request: &SbiRequest,
+    now: DateTime<Utc>,
+) -> Result<(SbiResponse, String), Box<SbiResponse>> {
     let Some(json) = request_json(request) else {
-        return send_bad_request("CreateSubscription is required", Some("INVALID_MSG_FORMAT"));
+        return Err(Box::new(send_bad_request(
+            "CreateSubscription is required",
+            Some("INVALID_MSG_FORMAT"),
+        )));
     };
     let Some(uri) = json.get("ucmfNotificationUri").and_then(Value::as_str) else {
-        return send_bad_request(
+        return Err(Box::new(send_bad_request(
             "ucmfNotificationUri is required",
             Some("MANDATORY_IE_MISSING"),
-        );
+        )));
     };
     if split_uri(uri).is_none() || !(uri.starts_with("http://") || uri.starts_with("https://")) {
-        return send_bad_request(
+        return Err(Box::new(send_bad_request(
             "ucmfNotificationUri is not an http(s) URI",
             Some("INVALID_MSG_FORMAT"),
-        );
+        )));
     }
     let suggested = match json.get("suggestedExpires").and_then(Value::as_str) {
         None => None,
         Some(s) => match DateTime::parse_from_rfc3339(s) {
             Ok(t) => Some(t.with_timezone(&Utc)),
             Err(_) => {
-                return send_bad_request(
+                return Err(Box::new(send_bad_request(
                     "suggestedExpires is not a DateTime",
                     Some("INVALID_MSG_FORMAT"),
-                )
+                )))
             }
         },
     };
     let nf_id = json.get("nfId").and_then(Value::as_str).map(str::to_string);
     // #1862: bound to the identity this process verified, not the claimed nfId.
-    let owner = match owner_binding::owner_for_new_resource(request, "Subscribe") {
-        Ok(owner) => owner,
-        Err(refused) => return *refused,
-    };
+    let owner = owner_binding::owner_for_new_resource(request, "Subscribe")?;
     let sub = match u.subscribe_owned(nf_id, uri.to_string(), suggested, now, owner) {
         Ok(sub) => sub,
         // TS 29.500 Table 5.2.7.2-1: INSUFFICIENT_RESOURCES is a 500 (#786).
@@ -1273,7 +1352,8 @@ fn subscribe(u: &mut Ucmf, request: &SbiRequest, now: DateTime<Utc>) -> SbiRespo
                     "SYSTEM_FAILURE",
                 ),
             };
-            return send_error(500, "Internal Server Error", detail, Some(cause));
+            let refused = send_error(500, "Internal Server Error", detail, Some(cause));
+            return Err(Box::new(refused));
         }
     };
     let mut body = json!({ "dicEntryId": u.highest_entry_id() });
@@ -1281,13 +1361,14 @@ fn subscribe(u: &mut Ucmf, request: &SbiRequest, now: DateTime<Utc>) -> SbiRespo
         body["confirmedExpires"] = json!(e.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     }
     body["supportedFeatures"] = json!(UECM_SUPPORTED_FEATURES);
-    SbiResponse::created()
+    let response = SbiResponse::created()
         .with_header(
             "Location",
             format!("{}/{UECM_API}/v1/subscriptions/{}", api_root(), sub.id),
         )
         .with_json_body(&body)
-        .unwrap_or_else(|e| send_internal_error(&format!("encoding CreatedSubscription: {e}")))
+        .unwrap_or_else(|e| send_internal_error(&format!("encoding CreatedSubscription: {e}")));
+    Ok((response, sub.notification_uri))
 }
 
 /// TS 29.673 §5.2.2.5 Unsubscribe, by the consumer that subscribed only
@@ -3312,6 +3393,103 @@ mod tests {
             "/nucmf-provisioning/v1/provisionings/1?x=1"
         ));
         assert!(!is_provisioning_path("/nucmf-uecm/v1/dic-entries"));
+    }
+
+    #[test]
+    fn the_switched_ue_types_are_settled_from_yaml_3132() {
+        let args = Args::parse_from(["nextgcore-ucmfd"]);
+        let man = |m: &str| {
+            settle(
+                &args,
+                Some(&format!("ucmf:\n  manufacturer_assigned: {m}\n")),
+            )
+        };
+        let s = man("{tacs: [\"35123456\", \"35999999\"]}").unwrap();
+        assert_eq!(s.manufacturer_tacs.len(), 2);
+        assert_eq!(s.switch_form, context::SwitchForm::Tacs);
+        let s = man("{tacs: [\"35123456\"], notify: ids}").unwrap();
+        assert_eq!(s.switch_form, context::SwitchForm::Ids);
+        assert!(man("{tacs: [\"3512345\"]}").is_err());
+        assert!(man("{notify: both}").is_err());
+        assert!(settle(&args, None).unwrap().manufacturer_tacs.is_empty());
+    }
+
+    /// #3132: an Assign for a switched UE type is refused, and an AMF that subscribes
+    /// later gets the UE types.
+    #[test]
+    fn a_switched_ue_type_is_refused_and_told_to_a_new_subscriber() {
+        let u = ucmf();
+        let subscribe = |uri: &str| {
+            with_json(
+                req("POST", "/nucmf-uecm/v1/subscriptions"),
+                json!({ "ucmfNotificationUri": uri }),
+            )
+        };
+        let (r, notes) = handle(&u, &subscribe("http://amf1/n"), now());
+        assert_eq!((r.status, notes.len()), (201, 0));
+        write_state(&u).set_manufacturer_tacs(
+            BTreeSet::from(["35123456".to_string()]),
+            context::SwitchForm::Tacs,
+            now(),
+        );
+        let (r, notes) = handle(&u, &assign_request("35123456", &[1]), now());
+        assert_eq!((r.status, notes.len()), (403, 0));
+        assert_eq!(read_state(&u).entry_count(), 0);
+        let (r, _) = handle(&u, &assign_request("35999999", &[1]), now());
+        assert_eq!(r.status, 201);
+        let (r, notes) = handle(&u, &subscribe("http://amf2/n"), now());
+        assert_eq!((r.status, notes.len()), (201, 1));
+        assert_eq!(notes[0].uris, ["http://amf2/n"]);
+        assert_eq!(
+            notes[0].body["manAssOpRequestlist"],
+            json!({ "typeAllocationCode": ["35123456"] })
+        );
+    }
+
+    /// #3131: a write that failed is repeated by the next flush, with no other change
+    /// of the state. One that a newer write has overtaken is not.
+    #[tokio::test]
+    async fn a_failed_state_write_is_repeated_by_the_next_flush() {
+        let dir = std::env::temp_dir().join(format!("ucmf-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ucmf.json");
+        let mut u = Ucmf::new(5, ModeOfOperation::B);
+        u.attach_store(Some(path.clone())).unwrap();
+        u.set_write_behind(true);
+        u.assign("35123456", capability(1), now()).unwrap();
+        let u = Arc::new(RwLock::new(u));
+        assert!(flush_state(&u).await);
+        // This one is within the reservation, so only the flusher writes it.
+        write_state(&u)
+            .assign("35123456", capability(2), now())
+            .unwrap();
+        // The state directory becomes a file: no write succeeds, not even root's.
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, b"not a directory").unwrap();
+        assert!(!flush_state(&u).await);
+        assert!(!flush_state(&u).await, "still pending");
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(flush_state(&u).await);
+        let mut back = Ucmf::new(5, ModeOfOperation::B);
+        assert_eq!(back.attach_store(Some(path)), Ok(true));
+        assert_eq!(back.entry_count(), 2);
+        assert!(write_state(&u).take_pending_write().is_none());
+        write_state(&u).write_failed(0);
+        assert!(
+            write_state(&u).take_pending_write().is_none(),
+            "a newer state is on disk"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn capability(octet: u8) -> context::Capabilities {
+        context::Capabilities {
+            cap_5gs: Some(vec![octet]),
+            ..Default::default()
+        }
     }
 
     #[test]

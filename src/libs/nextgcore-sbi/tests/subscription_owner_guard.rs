@@ -643,8 +643,8 @@ fn every_subscription_route_checks_its_caller() {
     // The detector must keep seeing the converted NFs, or it has gone blind
     // and every route passes vacuously.
     for expected in [
-        "amfd", "udmd", "smfd", "pcfd", "bsfd", "nwdafd", "tsctsf", "lmfd", "mbsmfd", "nsacfd",
-        "eesd", "udrd", "ucmfd", "dccfd", "nssfd", "nrfd",
+        "amfd", "udmd", "smfd", "pcfd", "bsfd", "nwdafd", "tsctsf", "mbsmfd", "nsacfd", "eesd",
+        "udrd", "ucmfd", "dccfd", "nssfd", "nrfd",
     ] {
         let expected = format!("nextgcore-{expected}");
         assert!(

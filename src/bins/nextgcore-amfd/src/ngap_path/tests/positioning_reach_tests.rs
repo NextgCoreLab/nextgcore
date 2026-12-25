@@ -317,7 +317,7 @@ async fn an_n1_class_without_a_relay_is_refused_2830() {
                 bytes::Bytes::from_static(&[0x01]),
             ))
     };
-    for class in ["SMS", "LCS", "5GMM", "UPP-CM"] {
+    for class in ["SMS", "5GMM", "UPP-CM"] {
         for psi in [None, Some(5)] {
             let mut body = serde_json::json!({
                 "n1MessageContainer": {
@@ -1957,5 +1957,211 @@ async fn a_declared_nfid_cannot_take_over_an_anonymous_correlation() {
     assert_eq!(bound.and_then(|r| r.lmf_id), None, "still nobody's");
     server.process_positioning_downlinks().await;
     let _ = take_sent_ngap(&mut server);
+    server.forget_ue(ue);
+}
+
+/// An LMF's N1N2MessageTransfer of a location services message, as LMF A, with these
+/// members besides.
+fn lcs_transfer(
+    supi: &str,
+    message: &[u8],
+    members: serde_json::Value,
+) -> nextgcore_sbi::SbiRequest {
+    let mut body = serde_json::json!({
+        "n1MessageContainer": {
+            "n1MessageClass": "LCS",
+            "n1MessageContent": { "contentId": "lcs-message" },
+            "nfId": LMF_A_2256,
+        },
+    });
+    for (member, value) in members.as_object().expect("members") {
+        body[member] = value.clone();
+    }
+    let part = nextgcore_sbi::message::SbiPart::with_content(
+        "lcs-message",
+        "application/vnd.3gpp.5gnas",
+        bytes::Bytes::copy_from_slice(message),
+    );
+    let path = format!("/namf-comm/v1/ue-contexts/{supi}/n1-n2-messages");
+    let mut req = nextgcore_sbi::SbiRequest::post(path)
+        .with_json_body(&body)
+        .expect("json")
+        .with_part(part);
+    req.oauth2_subject = Some(LMF_A_2256.to_string());
+    req
+}
+
+/// The plain NAS messages the server sent to `ue`, which has NEA0.
+fn plain_nas_sent(server: &mut NgapServer, ue: u64) -> Vec<Vec<u8>> {
+    let sent = take_sent_ngap(server).into_iter();
+    sent.filter_map(|(_, pdu)| match decode_sent(&pdu) {
+        Sent::DownlinkNas {
+            amf_ue_ngap_id,
+            nas_pdu,
+        } if amf_ue_ngap_id == ue => Some(nas_pdu[7..].to_vec()),
+        _ => None,
+    })
+    .collect()
+}
+
+/// #3328 (TS 24.501 §5.4.5.3.2 case k, §5.4.5.2.3 g): a location services message of an LMF
+/// reaches the UE in a container of type 7 with the LMF's correlation as routing
+/// information, and the UE's message with that information reaches this LMF as class "LCS".
+/// One that names no LMF, or an LMF that does not take the class, is dropped: no other LMF
+/// gets it and the UE gets no answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn location_services_messages_are_relayed_3328() {
+    let _q = crate::test_support::POSITIONING_DL_LOCK.lock().await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran, supi) = (7_332_801u64, 131, "imsi-001010033280001");
+    live_ue(&mut server, ue, ran, supi);
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    let (sink_a, port_a, mut rx_a) = super::start_lmf_callback_sink().await;
+    let (sink_b, port_b, mut rx_b) = super::start_lmf_callback_sink().await;
+    // A subscribes to "LCS", B to "LPP" only, and B's transfer is the last.
+    let mut of_a = lpp_subscription_as(supi, LMF_A_2256, port_a);
+    let body = of_a.http.content.take().expect("a body");
+    of_a.http.content = Some(body.replace("LPP", "LCS"));
+    for req in [of_a, lpp_subscription_as(supi, LMF_B_2256, port_b)] {
+        let resp = crate::namf_server::test_namf_request_handler(req).await;
+        assert_eq!(resp.status, 201, "{}", json_of(&resp));
+    }
+    let down = [0x01u8, 0x02, 0x03];
+    let members = serde_json::json!({"lcsCorrelationId": "lcs-a"});
+    let req = lcs_transfer(supi, &down, members);
+    let resp = crate::namf_server::test_namf_request_handler(req).await;
+    assert_eq!(resp.status, 200, "{}", cause_of(&resp));
+    assert_eq!(json_of(&resp)["cause"], "N1_N2_TRANSFER_INITIATED");
+    server.process_positioning_downlinks().await;
+    let mut want = vec![0x7E, 0x00, 0x68, 0x07, 0x00, 0x03, 0x01, 0x02, 0x03];
+    want.extend_from_slice(&[0x24, 5]);
+    want.extend_from_slice(b"lcs-a");
+    assert_eq!(plain_nas_sent(&mut server, ue), [want]);
+    let resp =
+        crate::namf_server::test_namf_request_handler(lpp_transfer_as(supi, LMF_B_2256, "lpp-b"))
+            .await;
+    assert_eq!(resp.status, 200, "{}", cause_of(&resp));
+    // A consumer that gives no NF instance ID: nobody to look for at the NRF.
+    let mut req = lcs_transfer(
+        supi,
+        &down,
+        serde_json::json!({
+            "lcsCorrelationId": "anon",
+            "n1MessageContainer": {
+                "n1MessageClass": "LCS", "n1MessageContent": {"contentId": "lcs-message"},
+            },
+        }),
+    );
+    req.oauth2_subject = None;
+    let resp = crate::namf_server::namf_request_handler(req).await;
+    assert_eq!(resp.status, 200, "{}", cause_of(&resp));
+    server.process_positioning_downlinks().await;
+    let _ = take_sent_ngap(&mut server);
+
+    // B's correlation, the one of nobody, one this AMF never sent, and none at all.
+    let routings: [Option<&[u8]>; 5] = [
+        Some(b"lpp-b"),
+        Some(b"anon"),
+        Some(b"unknown"),
+        None,
+        Some(b"lcs-a"),
+    ];
+    for (count, routing) in (0u8..).zip(routings) {
+        let mut inner = vec![0x7E, 0x00, 0x67, 0x07, 0x00, 0x02, 0xE0, count];
+        if let Some(routing) = routing {
+            inner.extend_from_slice(&[0x24, routing.len() as u8]);
+            inner.extend_from_slice(routing);
+        }
+        let ul = ue_protect(&inner, count);
+        server
+            .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(ue, ran, &ul))
+            .await
+            .expect("handled");
+    }
+    let (json, n1) = next_notify(&mut rx_a).await;
+    assert_eq!(n1, [0xE0, 4], "only the last names A");
+    assert_eq!(json["n1MessageContainer"]["n1MessageClass"], "LCS");
+    assert_eq!(json["lcsCorrelationId"], "lcs-a");
+    // B's message is looked for at the NRF first, off this task.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    server.process_positioning_downlinks().await;
+    assert_eq!(plain_nas_sent(&mut server, ue), Vec::<Vec<u8>>::new());
+    assert!(rx_a.try_recv().is_err());
+    assert!(rx_b.try_recv().is_err());
+    sink_a.stop().await.expect("stop");
+    sink_b.stop().await.expect("stop");
+    server.forget_ue(ue);
+}
+
+/// #3328: an idle UE is paged for a location services message. One without routing
+/// information of the LMF, with an information that does not fit, or without its message is
+/// refused, and nothing goes to the UE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_location_services_message_needs_its_routing_information_3328() {
+    let _q = crate::test_support::POSITIONING_DL_LOCK.lock().await;
+    let _paging_map = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran, supi) = (7_332_802u64, 132, "imsi-001010033280002");
+    live_ue(&mut server, ue, ran, supi);
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    let other = serde_json::json!({
+        "n1MessageClass": "LCS", "n1MessageContent": {"contentId": "none"}, "nfId": LMF_A_2256
+    });
+    for (members, cause) in [
+        (serde_json::json!({}), "MANDATORY_IE_MISSING"),
+        (
+            serde_json::json!({"lcsCorrelationId": ""}),
+            "MANDATORY_IE_INCORRECT",
+        ),
+        (
+            serde_json::json!({"lcsCorrelationId": "x".repeat(256)}),
+            "MANDATORY_IE_INCORRECT",
+        ),
+        (
+            serde_json::json!({"lcsCorrelationId": "c", "n1MessageContainer": other}),
+            "MANDATORY_IE_INCORRECT",
+        ),
+    ] {
+        let req = lcs_transfer(supi, &[1], members.clone());
+        let resp = crate::namf_server::test_namf_request_handler(req).await;
+        assert_eq!(
+            (resp.status, cause_of(&resp).as_str()),
+            (400, cause),
+            "{members}"
+        );
+    }
+    server.process_positioning_downlinks().await;
+    assert_eq!(plain_nas_sent(&mut server, ue), Vec::<Vec<u8>>::new());
+
+    let longest = "x".repeat(255);
+    let members = serde_json::json!({"lcsCorrelationId": &longest});
+    let req = lcs_transfer(supi, &[1], members);
+    let resp = crate::namf_server::test_namf_request_handler(req).await;
+    assert_eq!(resp.status, 200, "{}", cause_of(&resp));
+    server.process_positioning_downlinks().await;
+    let sent = plain_nas_sent(&mut server, ue);
+    assert!(sent[0].ends_with(longest.as_bytes()), "255 octets fit");
+    server.forget_ue(ue);
+
+    let (ue, ran, supi) = (7_332_803u64, 133, "imsi-001010033280003");
+    idle_ue(&mut server, ue, ran, supi);
+    let members = serde_json::json!({"lcsCorrelationId": "lcs-a"});
+    let req = lcs_transfer(supi, &[1], members);
+    let resp = crate::namf_server::test_namf_request_handler(req).await;
+    assert_eq!(resp.status, 202, "{}", cause_of(&resp));
+    assert_eq!(cause_of(&resp), "ATTEMPTING_TO_REACH_UE");
+    server.process_positioning_downlinks().await;
+    assert_eq!(plain_nas_sent(&mut server, ue), Vec::<Vec<u8>>::new());
+    // The Service Request brings the UE back.
+    server.ue_auth_state.with_mut(ue, |s| s.cm_idle = false);
+    {
+        let ctx = crate::context::amf_self();
+        let context = ctx.read().expect("ctx");
+        assert!(context.paging_find(ue).is_some(), "paged");
+        context.paging_remove(ue);
+    }
+    server.process_positioning_downlinks().await;
+    assert_eq!(plain_nas_sent(&mut server, ue).len(), 1, "then sent");
     server.forget_ue(ue);
 }

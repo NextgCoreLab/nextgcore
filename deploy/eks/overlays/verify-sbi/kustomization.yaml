@@ -1,0 +1,26 @@
+# verify-sbi: what every NF does through the shared SBI library, seen from outside. Not a
+# demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-sbi                     every case
+#   VERIFY_CASE=heartbeat k8s/demo-check.sh verify-sbi     one of them (scenario.sh)
+#
+#   nf.yaml            sbi-verify: a BSF and an NRF of its own in one pod, both stock images
+#   nrf-config.yaml    the configuration of that NRF
+#   seen.py            the answers of the NRF as one line
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# No Service, no port, no privilege, no host path and no node change, so EKS, kind and
+# OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - nf.yaml
+configMapGenerator:
+  - name: verify-sbi-nrf
+    files:
+      - nrf.yaml=nrf-config.yaml
+generatorOptions:
+  disableNameSuffixHash: true

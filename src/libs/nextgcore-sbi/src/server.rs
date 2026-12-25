@@ -6,6 +6,7 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,13 +20,14 @@ use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
-use tokio_rustls::TlsAcceptor;
 
 pub use crate::callback_auth::OAuth2CallbackExemption;
+use crate::cert_reload::ServedTls;
 use crate::conn_limits::{Activity, Admitted, ConnectionLimits, ConnectionTable};
 use crate::error::{SbiError, SbiResult};
 use crate::message::{SbiHttpMessage, SbiRequest, SbiResponse, TlsExporterSecret};
 use crate::overload::OverloadReporter;
+use crate::revocation::Revocation;
 use crate::tls;
 use crate::types::{NfType, UriScheme};
 
@@ -134,6 +136,9 @@ pub struct SbiServerConfig {
     /// certificate is verified against `verify_client_cacert`, which may then be
     /// unset. Empty by default. Not together with `verify_client_optional`.
     pub client_trust_anchors: Vec<tls::ClientTrustAnchor>,
+    /// With `verify_client`: the revocation lists the client certificates are
+    /// checked with (#2928). Defaults to the environment's setting for the SBI.
+    pub revocation: Revocation,
     /// Require a valid OAuth2 bearer token on incoming requests (default false).
     /// When true, verification keys come from `oauth2_jwks` (static) or
     /// `oauth2_jwks_uri` (fetched live); with neither configured the server
@@ -228,6 +233,10 @@ pub struct SbiServerConfig {
     /// #2911: how long a peer may hold a connection that does nothing, and how
     /// many connections it may hold. Defaults to the environment's values.
     pub connection_limits: ConnectionLimits,
+    /// #2929: how often the listener looks whether its TLS files changed; `None`
+    /// is never. Defaults to the environment's value
+    /// ([`TLS_RELOAD_INTERVAL_ENV`](crate::cert_reload::TLS_RELOAD_INTERVAL_ENV)).
+    pub tls_reload_interval: Option<Duration>,
 }
 
 impl Default for SbiServerConfig {
@@ -242,6 +251,7 @@ impl Default for SbiServerConfig {
             verify_client_cacert: None,
             verify_client_optional: false,
             client_trust_anchors: Vec::new(),
+            revocation: Revocation::from_env(),
             require_oauth2: false,
             oauth2_jwks: None,
             oauth2_jwks_uri: None,
@@ -259,6 +269,7 @@ impl Default for SbiServerConfig {
             server_nf_id: None,
             overload_reporter: None,
             connection_limits: ConnectionLimits::default(),
+            tls_reload_interval: crate::cert_reload::reload_interval_from_env(),
         }
     }
 }
@@ -278,6 +289,79 @@ impl SbiServerConfig {
             .parse()
             .map_err(|e| SbiError::InvalidUri(format!("Invalid address: {e}")))?;
         Ok(Self::new(addr))
+    }
+
+    /// The files [`Self::build_tls_config`] reads.
+    pub(crate) fn tls_files(&self) -> Vec<PathBuf> {
+        let mut files = vec![&self.cert, &self.private_key];
+        if self.verify_client {
+            files.push(&self.verify_client_cacert);
+            files.extend(self.client_trust_anchors.iter().map(|a| &a.ca_path));
+        }
+        let mut files: Vec<PathBuf> = files.into_iter().flatten().map(PathBuf::from).collect();
+        if self.verify_client {
+            files.extend(self.revocation.files());
+        }
+        files
+    }
+
+    /// The TLS configuration made of the files as they are now, and when its
+    /// certificate ends, in seconds since the epoch, if it can be read. With
+    /// `replaces`, one of these is in use already.
+    pub(crate) fn build_tls_config(
+        &self,
+        replaces: bool,
+    ) -> SbiResult<(Arc<rustls::ServerConfig>, Option<u64>)> {
+        let cert_path = self
+            .cert
+            .as_ref()
+            .ok_or_else(|| SbiError::TlsError("TLS certificate path not configured".into()))?;
+        let key_path = self
+            .private_key
+            .as_ref()
+            .ok_or_else(|| SbiError::TlsError("TLS private key path not configured".into()))?;
+
+        let certs = tls::load_certs(cert_path)?;
+        let not_after = certs
+            .first()
+            .and_then(|leaf| crate::peer_cert::not_after_from_der(leaf.as_ref()));
+        let key = tls::load_private_key(key_path)?;
+
+        let anchors = &self.client_trust_anchors;
+        let mut server_config = if self.verify_client {
+            let crls = if replaces {
+                self.revocation.load_all()?
+            } else {
+                self.revocation.load()?
+            };
+            let ca_path = self.verify_client_cacert.as_deref();
+            if anchors.is_empty() {
+                let ca_path = ca_path.ok_or_else(|| {
+                    SbiError::TlsError(
+                        "Client CA certificate required for mTLS but not configured".into(),
+                    )
+                })?;
+                tls::build_server_config_client_auth_with_pqc(
+                    certs,
+                    key,
+                    ca_path,
+                    self.verify_client_optional,
+                    &crls,
+                    &tls::PqcTlsConfig::default(),
+                )?
+            } else if self.verify_client_optional {
+                return Err(SbiError::TlsError(
+                    "client_trust_anchors need a required client certificate".into(),
+                ));
+            } else {
+                tls::build_server_config_mtls_anchored(certs, key, ca_path, anchors, &crls)?
+            }
+        } else {
+            tls::build_server_config(certs, key)?
+        };
+
+        server_config.alpn_protocols = vec![b"h2".to_vec()];
+        Ok((Arc::new(server_config), not_after))
     }
 
     /// Set the interface name
@@ -1082,7 +1166,13 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
             // NF handler becomes a 500 application/problem+json instead of
             // tearing down the whole HTTP/2 connection task (which would drop
             // every other multiplexed request on the same connection).
-            let sbi_response = match catch_handler_panic(handler.handle(sbi_request)).await {
+            // #2923: the requests it sends inherit this request's priority.
+            let priority = crate::message_priority::stated_priority(&sbi_request.http);
+            let handled = crate::message_priority::with_priority(
+                priority,
+                catch_handler_panic(handler.handle(sbi_request)),
+            );
+            let sbi_response = match handled.await {
                 Ok(response) => response,
                 Err(()) => {
                     let body = serde_json::json!({
@@ -1748,50 +1838,6 @@ impl SbiServer {
         &self.config
     }
 
-    /// Build a TLS acceptor from the server config
-    fn build_tls_acceptor(&self) -> SbiResult<TlsAcceptor> {
-        let cert_path = self
-            .config
-            .cert
-            .as_ref()
-            .ok_or_else(|| SbiError::TlsError("TLS certificate path not configured".into()))?;
-        let key_path = self
-            .config
-            .private_key
-            .as_ref()
-            .ok_or_else(|| SbiError::TlsError("TLS private key path not configured".into()))?;
-
-        let certs = tls::load_certs(cert_path)?;
-        let key = tls::load_private_key(key_path)?;
-
-        let anchors = &self.config.client_trust_anchors;
-        let mut server_config = if self.config.verify_client && !anchors.is_empty() {
-            if self.config.verify_client_optional {
-                return Err(SbiError::TlsError(
-                    "client_trust_anchors need a required client certificate".into(),
-                ));
-            }
-            let common = self.config.verify_client_cacert.as_deref();
-            tls::build_server_config_mtls_anchored(certs, key, common, anchors)?
-        } else if self.config.verify_client {
-            let ca_path = self.config.verify_client_cacert.as_ref().ok_or_else(|| {
-                SbiError::TlsError(
-                    "Client CA certificate required for mTLS but not configured".into(),
-                )
-            })?;
-            if self.config.verify_client_optional {
-                tls::build_server_config_optional_client_auth(certs, key, ca_path)?
-            } else {
-                tls::build_server_config_mtls(certs, key, ca_path)?
-            }
-        } else {
-            tls::build_server_config(certs, key)?
-        };
-
-        server_config.alpn_protocols = vec![b"h2".to_vec()];
-        Ok(TlsAcceptor::from(Arc::new(server_config)))
-    }
-
     /// Start the server with a request handler
     pub async fn start<H: SbiRequestHandler>(&self, handler: H) -> SbiResult<()> {
         let mut state = self.state.lock().await;
@@ -1825,17 +1871,17 @@ impl SbiServer {
             .local_addr()
             .map_or_else(|_| self.config.addr.to_string(), |a| a.to_string());
 
-        let tls_acceptor = if self.config.scheme == UriScheme::Https {
-            Some(self.build_tls_acceptor()?)
-        } else {
-            None
-        };
-
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
         // #65: graceful-shutdown plumbing. `graceful_tx` tells live connections to
         // send GOAWAY and drain; `drain_tx` is cloned into each connection task
         // purely so that `stop()` can await the last clone being dropped.
         let (graceful_tx, graceful_rx) = watch::channel(false);
+        let served_tls = if self.config.scheme == UriScheme::Https {
+            let stopped = graceful_rx.clone();
+            Some(ServedTls::start(&self.config, &local_addr, stopped)?)
+        } else {
+            None
+        };
         let (drain_tx, drain_rx) = mpsc::channel::<()>(1);
         *state = ServerState::Running(RunningState {
             accept_shutdown: shutdown_tx,
@@ -1893,8 +1939,8 @@ impl SbiServer {
                                 let mut conn_graceful = graceful_rx.clone();
                                 let conn_drain = drain_tx.clone();
 
-                                if let Some(ref acceptor) = tls_acceptor {
-                                    let acceptor = acceptor.clone();
+                                if let Some(ref served) = served_tls {
+                                    let acceptor = served.acceptor();
                                     tokio::spawn(async move {
                                         // #2911: a handshake ends with `stop()`, and
                                         // by itself when the peer does not go on.

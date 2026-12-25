@@ -9,6 +9,8 @@
 #   periodic  #3088          A periodic request for a UE that no AMF has is answered 504, and
 #                            nothing of it is left to cancel.
 #   transfer  #3086          A transferred request that cannot go on here is refused.
+#   refused   #3094, #3095   What the LMF does not have is 501: a user plane connection, its
+#                            status, and data for AI/ML positioning.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. The requests are sent in the pod of the LMF.
@@ -16,7 +18,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="cell periodic transfer"
+CASES="cell periodic transfer refused"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 CALLBACK=http://127.0.0.1:9/gmlc
@@ -25,11 +27,11 @@ die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
 [[ "${CASE}" == all || " ${CASES} " == *" ${CASE} "* ]] || die "no case '${CASE}': all ${CASES}"
 mkdir -p "${S}" || die "cannot write ${S}"
 
-# ask OPERATION BODY: "<status> <cause, or method and uncertainty of the position>".
+# ask OPERATION BODY [SERVICE]: "<status> <cause, or method and uncertainty of the position>".
 ask() {
   "${K[@]}" exec deploy/lmf -c lmf -- curl -sS --max-time 60 --http2-prior-knowledge \
     -w '\n%{http_code}\n' -X POST -H 'content-type: application/json' --data-raw "$2" \
-    "http://127.0.0.1:7777/nlmf-loc/v1/$1" </dev/null 2>>"${S}/curl.err" \
+    "http://127.0.0.1:7777/${3:-nlmf-loc}/v1/$1" </dev/null 2>>"${S}/curl.err" \
     | tee -a "${S}/answers.txt" | python3 -c '
 import json, sys
 body, status = sys.stdin.read().rstrip("\n").rsplit("\n", 1)
@@ -70,6 +72,15 @@ transfer() {
   want "$(ask location-context-transfer "${context},\"ldrType\":\"PERIODIC\"}")" \
     "400 MANDATORY_IE_MISSING" "a periodic one without its period"
   seen="an area request 403, a periodic one without its period 400"
+}
+
+refused() {
+  local up='{"upNotifyCallBackUri":"http://127.0.0.1:9/up","notifCorrelationId":"n","supi":"imsi-999700000003094"}'
+  want "$(ask configure-up "${up}")" "501 " "configure-up"
+  want "$(ask up-subscriptions "${up}")" "501 UNSUPPORTED_EVENT_TYPE" "up-subscriptions"
+  want "$(ask subscriptions '{"notificationUri":"http://127.0.0.1:9/x","notifyCorrelationId":"c","aoi":{"praId":"1"}}' nlmf-dataexposure)" \
+    "501 " "a data exposure subscription"
+  seen="user plane connection, its status and data exposure 501"
 }
 
 "${K[@]}" rollout status deployment/lmf --timeout=180s >/dev/null || die "lmf did not become ready"

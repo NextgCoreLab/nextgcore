@@ -220,10 +220,31 @@ async fn assigning_ucmf() -> (
     ucmf_answering(|_| Some(NEW_ID.to_vec())).await
 }
 
+/// A stand-in UCMF that refuses every Assign with 403.
+async fn ucmf_refusing() -> (
+    nextgcore_sbi::server::SbiServer,
+    u16,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    ucmf_answering_or(|_| None, 403).await
+}
+
 /// A stand-in UCMF whose `n`th Assign (from 0) is answered with `answer(n)`'s
 /// ID, or 500 for `None`. Records the TACs it was asked for.
 async fn ucmf_answering(
     answer: fn(usize) -> Option<Vec<u8>>,
+) -> (
+    nextgcore_sbi::server::SbiServer,
+    u16,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    ucmf_answering_or(answer, 500).await
+}
+
+/// [`ucmf_answering`], with the status for `None`.
+async fn ucmf_answering_or(
+    answer: fn(usize) -> Option<Vec<u8>>,
+    failure: u16,
 ) -> (
     nextgcore_sbi::server::SbiServer,
     u16,
@@ -258,7 +279,7 @@ async fn ucmf_answering(
                     seen.len() - 1
                 };
                 let Some(id) = answer(n) else {
-                    return SResp::with_status(500);
+                    return SResp::with_status(failure);
                 };
                 let body = serde_json::json!({
                     "plmnAssiUeRadioCapId": crate::racs::to_nucmf(&id),
@@ -301,7 +322,7 @@ fn carries_the_new_id(nas: &[u8]) -> bool {
 
 /// Run the NGAP task's part: notice the retirement, settle the Assigns, apply.
 async fn reassign(server: &mut NgapServer) {
-    server.process_racs_reassignments();
+    server.process_racs_reassignments().await;
     server.sbi_offload.settle().await;
     server.process_sbi_outcomes().await;
 }
@@ -342,30 +363,145 @@ async fn a_new_version_id_reassigns_the_id_by_a_configuration_update() {
     server.forget_ue(ue);
 }
 
-/// #748, second trigger. A UCMF deletes by TAC. The ID the UE holds is not in
-/// the AMF's cache, so only the UE's PEI ties it to the TAC: it is retired, and
-/// the UE re-assigned.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_deletion_by_tac_reassigns_a_ue_held_id() {
-    let _racs = crate::racs::tests::guard();
-    let (_ucmf, port, assigns) = assigning_ucmf().await;
-    let _env = UcmfEnvGuard::acquire(port).await;
-    let mut server = capturing_ngap_server().await;
-    let (ue, ran) = (7_748_002u64, 52);
-    racs_ue_holding_id(&mut server, ue, ran, false);
+/// A UE RADIO CAPABILITY INFO INDICATION with a new capability.
+fn info_indication(ue: u64, ran: u32) -> Vec<u8> {
+    use g::UERadioCapabilityInfoIndicationProtocolIEs_EntryValue as Ie;
+    use nextgcore_ngap_gen::generated as g;
+    let ies = [
+        (
+            g::ID_AMF_UE_NGAP_ID,
+            Ie::Id_AMF_UE_NGAP_ID(g::AMF_UE_NGAP_ID(ue)),
+        ),
+        (
+            g::ID_RAN_UE_NGAP_ID,
+            Ie::Id_RAN_UE_NGAP_ID(g::RAN_UE_NGAP_ID(ran)),
+        ),
+        (
+            g::ID_UE_RADIO_CAPABILITY,
+            Ie::Id_UERadioCapability(g::UERadioCapability(vec![0x07, 0x39])),
+        ),
+    ]
+    .map(
+        |(id, value)| g::UERadioCapabilityInfoIndicationProtocolIEs_Entry {
+            id: g::ProtocolIE_ID(id),
+            criticality: g::Criticality(g::Criticality::REJECT),
+            value,
+        },
+    );
+    let indication = g::UERadioCapabilityInfoIndication {
+        protocol_i_es: g::UERadioCapabilityInfoIndicationProtocolIEs(ies.into()),
+    };
+    nextgcore_ngap_gen::encode(&g::NGAP_PDU::InitiatingMessage(g::InitiatingMessage {
+        procedure_code: g::ProcedureCode(g::ID_UE_RADIO_CAPABILITY_INFO_INDICATION),
+        criticality: g::Criticality(g::Criticality::IGNORE),
+        value: g::InitiatingMessageValue::Id_UERadioCapabilityInfoIndication(indication),
+    }))
+    .expect("encodes")
+}
 
+/// Whether a protected CUC carries the deletion indication (IEI A-, value 1).
+fn requests_the_deletion(nas: &[u8]) -> bool {
+    nas.last() == Some(&0xA1)
+}
+
+/// A notice that switches the UE type of [`PEI`] to manufacturer-assigned IDs.
+fn switch_the_type() {
     crate::racs::apply_notification(&serde_json::json!({
         "eventType": "DELETION_OF_PLMN_ASSIGNED_IDS",
         "dicEntryId": 1,
         "manAssOpRequestlist": { "typeAllocationCode": ["35693803"] },
     }));
+}
+
+/// #3344 (second trigger of #748). The UCMF deletes by TAC. The ID that the UE holds
+/// is not in the AMF's cache, so only its PEI ties it to the TAC. The connected UE is
+/// requested to delete its ID, the idle one at its next registration, and neither
+/// that nor a later capability indication asks the UCMF for an ID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_of_a_switched_type_is_requested_to_delete_its_id_3344() {
+    let _racs = crate::racs::tests::guard();
+    let (_ucmf, port, assigns) = assigning_ucmf().await;
+    let _env = UcmfEnvGuard::acquire(port).await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran, idle) = (7_748_002u64, 52, 7_748_005u64);
+    racs_ue_holding_id(&mut server, ue, ran, false);
+    racs_ue_holding_id(&mut server, idle, 55, true);
+
+    switch_the_type();
+    assert_eq!(server.racs_ies_for(ue).0, None, "not given to the NG-RAN");
     reassign(&mut server).await;
 
-    assert!(crate::racs::is_retired(&ID), "the UE-held ID is retired");
+    let cucs = configuration_update_commands(take_sent_ngap(&mut server));
+    assert_eq!(cucs.len(), 1, "the idle UE is not paged for it");
+    assert!(requests_the_deletion(&cucs[0]), "{:02x?}", cucs[0]);
+    assert_eq!(slot(&server, ue).0, Some(NasProcTimer::T3555));
+    let mut amf_ue = server.ue_auth_state.get(idle).expect("UE held").amf_ue;
+    assert_eq!(
+        crate::racs::nas_ies_for(&mut amf_ue, crate::racs::NasMessage::RegistrationAccept),
+        vec![0xE1]
+    );
+
+    let indication = info_indication(ue, ran);
+    server
+        .handle_ue_radio_capability_info_indication(ASSOC, &indication)
+        .await
+        .expect("handled");
+    assert!(assigns.lock().expect("assigns").is_empty(), "no Assign");
+    server.forget_ue(ue);
+    server.forget_ue(idle);
+}
+
+/// #3344: the UCMF names the ID and not the type, and refuses the Assign (403). It is
+/// asked once, and the UE is requested to delete its ID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_assign_is_not_repeated_3344() {
+    let _racs = crate::racs::tests::guard();
+    let (_ucmf, port, assigns) = ucmf_refusing().await;
+    let _env = UcmfEnvGuard::acquire(port).await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_748_006u64, 56);
+    racs_ue_holding_id(&mut server, ue, ran, false);
+
+    crate::racs::apply_notification(&serde_json::json!({
+        "eventType": "DELETION_OF_PLMN_ASSIGNED_IDS",
+        "dicEntryId": 1,
+        "manAssOpRequestlist": { "plmnAssiUeRadioCapId": [crate::racs::to_nucmf(&ID)] },
+    }));
+    reassign(&mut server).await;
+
+    assert_eq!(assigns.lock().expect("assigns").len(), 1);
+    assert!(server.racs_assigns.is_empty(), "nothing waits for a retry");
+    let cucs = configuration_update_commands(take_sent_ngap(&mut server));
+    assert_eq!(cucs.len(), 1);
+    assert!(requests_the_deletion(&cucs[0]), "{:02x?}", cucs[0]);
+    server.forget_ue(ue);
+}
+
+/// #3344: the type is switched while an Assign for it runs. Its answer is not used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_id_that_comes_after_the_switch_is_not_used_3344() {
+    let _racs = crate::racs::tests::guard();
+    let (_ucmf, port, assigns) = assigning_ucmf().await;
+    let _env = UcmfEnvGuard::acquire(port).await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_748_007u64, 57);
+    racs_ue_holding_id(&mut server, ue, ran, false);
+
+    crate::racs::apply_notification(&serde_json::json!({
+        "eventType": "NEW_VERSION_ID_OF_PLMN_ASSIGNED_IDs",
+        "versionId": 6,
+    }));
+    server.process_racs_reassignments().await;
+    server.sbi_offload.settle().await;
+    switch_the_type();
+    server.process_sbi_outcomes().await;
+
     assert_eq!(assigns.lock().expect("assigns").len(), 1);
     let cucs = configuration_update_commands(take_sent_ngap(&mut server));
     assert_eq!(cucs.len(), 1);
-    assert!(carries_the_new_id(&cucs[0]), "{:02x?}", cucs[0]);
+    assert!(requests_the_deletion(&cucs[0]), "{:02x?}", cucs[0]);
+    let s = server.ue_auth_state.get(ue).expect("UE held");
+    assert_eq!(s.amf_ue.ue_radio_capability_id, None);
     server.forget_ue(ue);
 }
 
@@ -445,10 +581,10 @@ async fn ues_of_one_model_share_one_assign_and_a_second_notice_adds_none() {
     });
 
     crate::racs::apply_notification(&new_version);
-    server.process_racs_reassignments();
+    server.process_racs_reassignments().await;
     // The UCMF says it again before the Assign has come back.
     crate::racs::apply_notification(&new_version);
-    server.process_racs_reassignments();
+    server.process_racs_reassignments().await;
     server.sbi_offload.settle().await;
     server.process_sbi_outcomes().await;
 
@@ -534,7 +670,7 @@ async fn an_answer_for_a_capability_the_ue_no_longer_has_is_not_applied() {
         "eventType": "NEW_VERSION_ID_OF_PLMN_ASSIGNED_IDs",
         "versionId": 6,
     }));
-    server.process_racs_reassignments();
+    server.process_racs_reassignments().await;
     // The capability changes before the answer is applied.
     server
         .ue_auth_state
