@@ -227,7 +227,7 @@ async fn a_store_that_goes_down_answers_a_read_in_time() {
         })
         .await;
     let port = udrd.port();
-    let sbi = SbiClient::new(SbiClientConfig::new("127.0.0.1", port));
+    let sbi = SbiClient::new(SbiClientConfig::new("127.0.0.1", port)).without_overload_shedding();
     let supi = format!("imsi-{imsi}");
 
     let (status, k) = get_auth(&sbi, &supi).await;
@@ -299,7 +299,8 @@ async fn a_store_that_comes_up_later_is_used_2964() {
                 .env("UDR_METRICS_PORT", "0");
         })
         .await;
-    let sbi = SbiClient::new(SbiClientConfig::new("127.0.0.1", udrd.port()));
+    let sbi =
+        SbiClient::new(SbiClientConfig::new("127.0.0.1", udrd.port())).without_overload_shedding();
     let imsi = "001010000002964";
     let supi = format!("imsi-{imsi}");
     assert_eq!(get_auth(&sbi, &supi).await.0, 503, "the store is not open");

@@ -55,6 +55,7 @@ pub mod http3; // HTTP/3 SBI transport prototype (issue #15, non-normative)
 pub mod json_patch; // RFC 6902 JSON Patch engine (shared from nssfd, issue #96)
 pub mod log_redact; // callback tokens never reach a log line (#940)
 pub mod message;
+pub mod message_priority; // SBI Message Priority: inherited by caused requests, first in overload (#2923)
 pub mod multipart;
 pub mod nes; // NES idle/sleep state machine (issue #22, non-normative)
 pub mod nf_addressing; // the NF host in ipv4Addresses / ipv6Addresses / fqdn by type (#1324)
@@ -73,6 +74,7 @@ pub mod scp;
 pub mod security;
 pub mod sweep; // one bounded per-peer sweep for refresh/renew/release passes (#2186)
 pub mod test_support; // Shared test helpers (NOT cfg(test): other crates' tests use it)
+pub mod throttle; // less traffic to a producer that answers 503 or 429 (#2922)
 pub mod tls;
 pub mod types; // Event-driven pub-sub (B6.1)
 pub mod uri_encode; // Percent-encoding for URI queries and form bodies (issue #101)
