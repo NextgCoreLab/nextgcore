@@ -139,8 +139,9 @@ What the other demos use on the core side is not a learned model:
 
 ```text
 GET  /healthz                                          -> {"status":"ok"}
-POST /ndccf-datamanagement/v1/subscriptions            -> create subscription (notificURI, notifCorrId)
-GET|PUT|DELETE  …/subscriptions/{id}                   -> lookup / update / delete
+POST /ndccf-datamanagement/v1/analytics-subscriptions  -> subscribe to analytics (anaSub, anaNotifUri, anaNotifCorrId)
+POST /ndccf-datamanagement/v1/data-subscriptions       -> subscribe to data (dataSub, dataNotifUri, dataNotifCorrId)
+PUT|DELETE  …/{analytics,data}-subscriptions/{id}      -> update / delete
 POST /ndccf-datamanagement/v1/notify/dccf-data-notify/{token} -> producer data, fanned out by scope
 POST /ndccf-contextmanagement/v1/data-collection-profiles -> register what an NWDAF or ADRF holds
 PUT|DELETE  …/data-collection-profiles/{id}            -> update / deregister
@@ -150,9 +151,9 @@ The data flow on the `notify` route (#112, #1518):
 
 1. With the off-by-default `--coordination` switch (`DCCF_COORDINATION`, `dccf.coordination`), a consumer subscribe makes the DCCF subscribe once at the data source, with a tokenized notification URI pointing back at itself, and later consumers with an equal data specification reuse it (`coordination.rs`). A subscription no source accepts is refused. Without the switch the DCCF registers no service and answers 501.
 2. A producer POSTs to `/ndccf-datamanagement/v1/notify/dccf-data-notify/{token}`. A token that no producer subscription holds is 404 and nothing is sent, so a DCCF without coordination answers every notify this way.
-3. `dccf_context_fanout_for_token` (`context.rs`) returns that producer subscription's consumers whose scope matches the notification. The handler POSTs each one an `NnwdafDataManagementNotif` carrying its own `notifCorrId` (fire-and-forget `tokio::spawn`), then returns 204. A consumer that answers 404 loses its subscription.
+3. `dccf_context_fanout_for_token` (`context.rs`) returns that producer subscription's consumers whose scope matches the notification. The handler POSTs each one an `NdccfAnalyticsSubscriptionNotification` or an `NdccfDataSubscriptionNotification` carrying its own correlation ID (fire-and-forget `tokio::spawn`), then returns 204. A consumer that answers 404 loses its subscription.
 
-State lives in a process-wide `DccfContext` (`context.rs`): the subscription map (callback, `notifCorrId`, scope, owner), the producer subscriptions, and the collection profiles with their owners (`profiles.rs`). It is entirely in-memory and lost on restart.
+State lives in a process-wide `DccfContext` (`context.rs`): the subscription map (callback, correlation ID, scope, owner), the producer subscriptions, and the collection profiles with their owners (`profiles.rs`). It is entirely in-memory and lost on restart.
 
 **The load-bearing honesty point:** nothing in this repository consumes DCCF. A grep for the `Ndccf` service paths finds no client-side caller outside `nextgcore-dccfd` itself (the only other hits are the SBI type registry and a metrics service-name table in `nextgcore-metrics`). NWDAF's own load collector subscribes to the **NRF** directly (`nrf_collector.rs`), not through DCCF. So DCCF is a correct-looking broker with no in-repo producers or consumers — it is validated only by its own unit and OAuth2 strict-peer tests.
 

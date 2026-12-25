@@ -1,0 +1,117 @@
+# The NF that verify-sbi watches, and the NRF it registers with. Both listen on the pod's
+# loopback only: scenario.sh runs curl in the pod. No other NF knows them.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sbi-verify
+  labels:
+    app.kubernetes.io/name: sbi-verify
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sbi-verify
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sbi-verify
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      # The certificates are group fsGroup, mode 0440, as in the base manifests.
+      securityContext:
+        fsGroup: 999
+      containers:
+        - name: nrf
+          image: nextgcore-rust/nrf:latest
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "/verify/nrf.yaml", "--sbi-addr", "127.0.0.1"]
+          env:
+            # The ID in nrf.crt, as for the BSF below. No other NF sees this second NRF.
+            - name: NEXTGCORE_NRF_INSTANCE_ID
+              value: "6b1d7e3c-0000-4000-8000-0000000000f0"
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/nf-healthcheck"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: config
+              mountPath: /verify
+              readOnly: true
+            - name: tls-nrf
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+        - name: bsf
+          image: nextgcore-rust/bsf:latest
+          imagePullPolicy: IfNotPresent
+          args: ["--sbi-addr", "127.0.0.1", "--sbi-port", "7778", "--nrf-uri", "https://127.0.0.1:7777"]
+          env:
+            - name: NEXTGCORE_BSF_INSTANCE_ID
+              value: "6b1d7e3c-0000-4000-8000-000000000b0f"
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/bsf.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/bsf.key
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: NF_HEALTH_PORT
+              value: "7778"
+            # The NRF has the default, 9090, of the pod's loopback.
+            - name: BSF_METRICS_PORT
+              value: "9091"
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/nf-healthcheck"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: tls-bsf
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+      volumes:
+        - name: tls-nrf
+          secret:
+            secretName: nf-tls-nrf
+            defaultMode: 0440
+        - name: tls-bsf
+          secret:
+            secretName: nf-tls-bsf
+            defaultMode: 0440
+        - name: config
+          configMap:
+            name: verify-sbi-nrf

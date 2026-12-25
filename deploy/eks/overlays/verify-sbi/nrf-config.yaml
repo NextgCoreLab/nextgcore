@@ -1,0 +1,17 @@
+# The NRF of verify-sbi: whatever an NF proposes, it gets a heart-beat time of 2 s, and is
+# SUSPENDED when it sends nothing for 4 s.
+nrf:
+  heartBeatTimer: 2
+  heartBeatTimerMax: 2
+  sbi:
+    server:
+      - address: 127.0.0.1
+        port: 7777
+        # It accepts a registration only with a client certificate.
+        tls:
+          enabled: true
+          cert: /etc/nextgcore/certs/nrf.crt
+          key: /etc/nextgcore/certs/nrf.key
+          ca: /etc/nextgcore/certs/ca.crt
+          client_auth: optional
+          min_version: "1.2"

@@ -481,7 +481,8 @@ fn an_update_sends_the_pcf_the_difference() {
 fn a_deletion_ends_the_session_at_the_pcf_first() {
     run(|net| async move {
         let (path, _) = net.created().await;
-        net.refuse(503, "NF_CONGESTION");
+        // Not a 503: its Retry-After would keep the next request away from this PCF.
+        net.refuse(500, "SYSTEM_FAILURE");
         assert_eq!(send(AF, "DELETE", &path, None).await.status, 503);
         assert_eq!(send(AF, "GET", &path, None).await.status, 200, "kept");
         net.take();

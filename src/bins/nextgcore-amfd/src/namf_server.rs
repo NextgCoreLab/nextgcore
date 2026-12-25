@@ -724,6 +724,58 @@ pub(crate) fn find_ue_by_context_id(ue_context_id: &str) -> Option<AmfUe> {
     }
 }
 
+/// Whether `ue_context_id` is a PEI (TS 29.571 `Pei`), as the SMF names a UE without an
+/// authenticated SUPI (#2730).
+fn is_pei(ue_context_id: &str) -> bool {
+    ["imei-", "imeisv-"]
+        .iter()
+        .any(|prefix| ue_context_id.starts_with(prefix))
+}
+
+/// `ue_context_id` for a log line: not a PEI.
+fn shown(ue_context_id: &str) -> &str {
+    if is_pei(ue_context_id) {
+        "a UE without a SUPI"
+    } else {
+        ue_context_id
+    }
+}
+
+/// The unauthenticated emergency UEs whose PEI is `pei` and that have PDU session `psi`, the
+/// newest first, with that session. Anyone can claim a PEI, so there can be more than one,
+/// and an authenticated UE is never among them.
+fn emergency_sessions_of_pei(pei: &str, psi: u8) -> Vec<(AmfUe, crate::context::AmfSess)> {
+    let ctx = amf_self();
+    let Ok(guard) = ctx.read() else {
+        return Vec::new();
+    };
+    let store = guard.ue_store();
+    let ids = store.unauthenticated_emergency_ids();
+    ids.into_iter()
+        .rev()
+        .filter_map(|id| store.get(id))
+        .map(|state| state.amf_ue)
+        .filter(|ue| ue.unauthenticated_emergency && ue.pei.as_deref() == Some(pei))
+        .filter_map(|ue| Some((guard.sess_find_by_psi(ue.id, psi)?, ue)))
+        .map(|(sess, ue)| (ue, sess))
+        .collect()
+}
+
+/// The UE of a request that is about the PDU session its body names: by the ueContextId, or
+/// for a PEI the UE that has the session.
+fn find_ue_of_session_request(ue_context_id: &str, request: &SbiRequest) -> Option<AmfUe> {
+    if !is_pei(ue_context_id) {
+        return find_ue_by_context_id(ue_context_id);
+    }
+    let body = parse_json_body(request)?;
+    let psi = body
+        .get("pduSessionId")
+        .or_else(|| body.pointer("/n2InfoContainer/smInfo/pduSessionId"))?
+        .as_u64()?;
+    let sessions = emergency_sessions_of_pei(ue_context_id, u8::try_from(psi).ok()?);
+    sessions.into_iter().next().map(|(ue, _)| ue)
+}
+
 /// CM-IDLE as the NGAP layer knows it: the N1 signalling connection was released
 /// and mobile-reachable supervision runs until the UE comes back (TS 24.501
 /// §5.3.7) -- the record the paging procedure (#512) acts on.
@@ -1034,13 +1086,15 @@ fn handle_sm_context_status_callback(
     token: Option<&str>,
     request: &SbiRequest,
 ) -> SbiResponse {
-    let admitted = match token {
-        Some(token) => holds_sm_context_status_token(supi, psi, token),
-        None => serves_tokenless_session(supi, psi),
+    let ue = match token {
+        Some(token) => ue_of_sm_context_status_token(supi, psi, token),
+        None => serves_tokenless_session(supi, psi)
+            .then(|| find_ue_by_context_id(supi))
+            .flatten(),
     };
-    if !admitted {
+    let Some(ue) = ue else {
         return unknown_callback_token(supi, "SM context status");
-    }
+    };
     let state = parse_json_body(request)
         .and_then(|b| {
             b.pointer("/statusInfo/resourceStatus")
@@ -1048,23 +1102,27 @@ fn handle_sm_context_status_callback(
                 .map(str::to_string)
         })
         .unwrap_or_default();
-    log::info!("[{supi}] SM context status for PSI {psi}: {state}");
+    log::info!("[{}] SM context status for PSI {psi}: {state}", shown(supi));
     // #2385: an SMF that took the context over (TS 29.502 §5.2.2.5.1, "UPDATED" with
     // "CHANGED_ANCHOR_SMF") may "carry an updated binding indication in the HTTP
     // headers"; the session's later exchanges are routed by it (TS 29.500 §6.12.1).
     if let (Some(binding), Ok(psi)) = (request.http.binding(), psi.parse::<u8>()) {
         if state != "RELEASED" {
             crate::sbi_path::note_sm_context_binding(crate::sbi_path::SmContextBinding {
-                of: crate::sbi_path::BindingOf::Session {
-                    supi: supi.to_string(),
-                    psi,
+                of: if is_pei(supi) {
+                    crate::sbi_path::BindingOf::EmergencySession { ue: ue.id, psi }
+                } else {
+                    crate::sbi_path::BindingOf::Session {
+                        supi: supi.to_string(),
+                        psi,
+                    }
                 },
                 binding: binding.clone(),
             });
         }
     }
     if state == "RELEASED" {
-        if let (Ok(psi), Some(ue)) = (psi.parse::<u8>(), find_ue_by_context_id(supi)) {
+        if let Ok(psi) = psi.parse::<u8>() {
             if let Ok(guard) = amf_self().read() {
                 if let Some(sess) = guard.sess_find_by_psi(ue.id, psi) {
                     guard.sess_remove(sess.id);
@@ -1281,26 +1339,32 @@ fn holds_callback_token(
 /// session `psi` of the UE `supi` (its key and the session's nonce), compared in
 /// constant time. `false` for a session this AMF does not hold.
 fn holds_sm_context_status_token(supi: &str, psi: &str, token: &str) -> bool {
-    let Ok(psi) = psi.parse::<u8>() else {
-        return false;
+    ue_of_sm_context_status_token(supi, psi, token).is_some()
+}
+
+/// The UE that [`holds_sm_context_status_token`]. For a PEI (#2730) the token decides which
+/// of the UEs that claim it is meant.
+fn ue_of_sm_context_status_token(ue_id: &str, psi: &str, token: &str) -> Option<AmfUe> {
+    let psi = psi.parse::<u8>().ok()?;
+    let sessions = if is_pei(ue_id) {
+        emergency_sessions_of_pei(ue_id, psi)
+    } else {
+        let ue = find_ue_by_context_id(ue_id)?;
+        let sess = amf_self().read().ok()?.sess_find_by_psi(ue.id, psi)?;
+        vec![(ue, sess)]
     };
-    let Some(ue) = find_ue_by_context_id(supi) else {
-        return false;
+    let held = |(ue, sess): &(AmfUe, crate::context::AmfSess)| {
+        ue.sm_context_status_key
+            .as_deref()
+            .zip(sess.sm_context_status_nonce.as_deref())
+            .is_some_and(|(key, nonce)| {
+                nextgcore_sbi::callback_auth::token_eq(
+                    &crate::sbi_path::sm_context_status_token(key, psi, nonce),
+                    token,
+                )
+            })
     };
-    let Some(key) = ue.sm_context_status_key.as_deref() else {
-        return false;
-    };
-    let nonce = amf_self()
-        .read()
-        .ok()
-        .and_then(|guard| guard.sess_find_by_psi(ue.id, psi))
-        .and_then(|sess| sess.sm_context_status_nonce);
-    nonce.is_some_and(|nonce| {
-        nextgcore_sbi::callback_auth::token_eq(
-            &crate::sbi_path::sm_context_status_token(key, psi, &nonce),
-            token,
-        )
-    })
+    sessions.into_iter().find(held).map(|(ue, _)| ue)
 }
 
 /// #1518: whether the token-less callback URI of before #1518 is still served for
@@ -1333,7 +1397,8 @@ fn serves_tokenless_session(supi: &str, psi: &str) -> bool {
 /// #1518: 404 for a notification to a callback URI whose token this AMF does not
 /// hold for the UE. It names no resource of this AMF.
 fn unknown_callback_token(supi: &str, what: &str) -> SbiResponse {
-    log::warn!("[{supi}] {what} notification on a callback token the UE does not hold; refused");
+    let ue = shown(supi);
+    log::warn!("[{ue}] {what} notification on a callback token the UE does not hold; refused");
     send_error(
         404,
         "Not Found",
@@ -6384,9 +6449,10 @@ pub fn handle_n1_n2_message_transfer_request(
     ue_context_id: &str,
     request: &SbiRequest,
 ) -> SbiResponse {
-    let Some(ue) = find_ue_by_context_id(ue_context_id) else {
+    let Some(ue) = find_ue_of_session_request(ue_context_id, request) else {
         return context_not_found(ue_context_id);
     };
+    let shown_ue = shown(ue_context_id);
     let Some(body) = parse_json_body(request) else {
         return malformed_body();
     };
@@ -6417,7 +6483,7 @@ pub fn handle_n1_n2_message_transfer_request(
         .filter(|&len| len > crate::gmm_build::MAX_PAYLOAD_CONTAINER_LEN)
     {
         log::warn!(
-            "[{ue_context_id}] N1N2MessageTransfer refused: an N1 of {len} bytes is longer \
+            "[{shown_ue}] N1N2MessageTransfer refused: an N1 of {len} bytes is longer \
              than a payload container can carry"
         );
         return send_error(
@@ -6456,7 +6522,7 @@ pub fn handle_n1_n2_message_transfer_request(
             None => return mandatory_ie_missing("n1MessageContainer.n1MessageClass"),
             Some(class) => {
                 log::warn!(
-                    "[{ue_context_id}] N1N2MessageTransfer refused: no relay for \
+                    "[{shown_ue}] N1N2MessageTransfer refused: no relay for \
                      n1MessageClass '{class}'"
                 );
                 return send_error(
@@ -6652,7 +6718,7 @@ pub fn handle_n1_n2_message_transfer_request(
         Err(namf_handler::NamfHandlerError::MissingField(f)) => mandatory_ie_missing(&f),
         Err(namf_handler::NamfHandlerError::PagingOngoing) => {
             log::info!(
-                "[{ue_context_id}] N1N2 transfer for PSI {psi} refused: the UE is already being \
+                "[{shown_ue}] N1N2 transfer for PSI {psi} refused: the UE is already being \
                  paged (409 HIGHER_PRIORITY_REQUEST_ONGOING, retry after {}s)",
                 namf_handler::PAGING_ONGOING_RETRY_AFTER_S
             );
@@ -7147,9 +7213,10 @@ pub(crate) fn release_all_ebis_on_deregistration(supi: &str) -> usize {
 /// out. Doing it the other way round would fail an assignment that the release in
 /// the same request had just made possible.
 fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
-    let Some(ue) = find_ue_by_context_id(ue_context_id) else {
+    let Some(ue) = find_ue_of_session_request(ue_context_id, request) else {
         return context_not_found(ue_context_id);
     };
+    let shown_ue = shown(ue_context_id);
     let Some(body) = parse_json_body(request) else {
         return malformed_body();
     };
@@ -7302,7 +7369,7 @@ fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
     }
 
     log::info!(
-        "[{ue_context_id}] EBI assignment psi={pdu_session_id}: assigned {:?}, failed {}, \
+        "[{shown_ue}] EBI assignment psi={pdu_session_id}: assigned {:?}, failed {}, \
          released {:?}, modified {:?} ({} of {} EBIs now held)",
         assigned_now.iter().map(|a| a.ebi).collect::<Vec<_>>(),
         failed.len(),

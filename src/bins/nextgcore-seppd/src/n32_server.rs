@@ -1812,7 +1812,9 @@ impl N32fForwardPolicy {
                     )
                 },
             ))
-            .without_redirects())
+            .without_redirects()
+            // As in `n32_client_with`.
+            .without_overload_shedding())
     }
 
     /// The production admission rule for one target (#1870), shared by the
@@ -2182,7 +2184,10 @@ fn n32_client_with(
             config.ca_cert = Some(ca);
         }
     }
-    Ok(nextgcore_sbi::client::SbiClient::new(config))
+    // The requests behind it are many consumers' to many producers: a 503 of one
+    // producer must not hold back the others. The consumer abates itself (TS 29.500
+    // §6.4), as it gets the answer.
+    Ok(nextgcore_sbi::client::SbiClient::new(config).without_overload_shedding())
 }
 
 async fn post_json(
@@ -4318,6 +4323,41 @@ mod tests {
             .expect("dev dials anything");
         assert_eq!(dev.config().scheme, nextgcore_sbi::types::UriScheme::Http);
         assert_eq!(dev.config().client_cert, None);
+    }
+
+    /// #2922: the SEPP forwards every consumer's request, also to a producer or peer
+    /// SEPP that answered 503 with a `Retry-After`: that answer is for the consumer it
+    /// goes to, and others behind the same address may be served.
+    #[tokio::test]
+    async fn a_503_holds_back_no_forwarded_request_2922() {
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = served.clone();
+        let (server, addr) = nextgcore_sbi::test_support::sbi_server_on_free_port(move |_req| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async {
+                nextgcore_sbi::message::SbiResponse::with_status(503)
+                    .with_header("Retry-After", "5")
+            }
+        })
+        .await;
+        let api_root = format!("http://127.0.0.1:{}", addr.port());
+        let to_producer = N32fForwardPolicy::new(SbiProfile::Dev, Vec::new(), Vec::new())
+            .client_for(&api_root)
+            .expect("dev dials anything");
+        let to_peer = n32_client_with(&api_root, None, None).expect("a client");
+        for client in [to_producer, to_peer] {
+            for _ in 0..20 {
+                let answer = client.get("/nudm-sdm/v2/x").await.expect("forwarded");
+                assert_eq!(answer.status, 503);
+            }
+        }
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 40);
+        assert!(!production_policy(&[])
+            .client_for(&format!("https://udm.{HOME}"))
+            .expect("admitted")
+            .overload_registry()
+            .sheds());
+        server.stop().await.expect("stop");
     }
 
     /// #1870: hop-by-hop fields, the ones `Connection` names, the N32 hop's
