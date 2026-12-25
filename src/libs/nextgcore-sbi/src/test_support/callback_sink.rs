@@ -6,7 +6,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 /// A consumer on loopback that takes every notification.
 pub struct CallbackSink {
-    uri: String,
+    callback_uri: String,
     types: UnboundedReceiver<String>,
     _server: SbiServer,
 }
@@ -21,9 +21,9 @@ impl CallbackSink {
             async { SbiResponse::with_status(204) }
         };
         let (_server, addr) = super::sbi_server_on_free_port(handler).await;
-        let uri = format!("http://127.0.0.1:{}/cb", addr.port());
+        let callback_uri = format!("http://127.0.0.1:{}/cb", addr.port());
         Self {
-            uri,
+            callback_uri,
             types,
             _server,
         }
@@ -31,7 +31,7 @@ impl CallbackSink {
 
     /// The callback URI to give to the NF.
     pub fn uri(&self) -> String {
-        self.uri.clone()
+        self.callback_uri.clone()
     }
 
     /// The `3gpp-Sbi-Callback` of the next notification, empty when it has none.
