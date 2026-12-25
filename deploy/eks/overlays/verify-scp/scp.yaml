@@ -33,6 +33,8 @@ spec:
             - "7790"
             - "--nrf-uri"
             - "http://127.0.0.1:7777"
+            - "--plmn-id"
+            - "001:01"
           env:
             - name: NEXTGCORE_SBI_PROFILE
               value: "dev"
@@ -56,6 +58,40 @@ spec:
             limits:
               cpu: 200m
               memory: 128Mi
+        # An SCP that has the first one as its next hop.
+        - name: scp-2
+          image: nextgcore-rust/scp:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--config"
+            - "/verify/scp-2.yaml"
+          env:
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: NF_HEALTH_PORT
+              value: "7791"
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/nf-healthcheck"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: profiles
+              mountPath: /verify
+              readOnly: true
         # The NRF of the SCP.
         - name: nrf
           image: nextgcore-rust/nrf:latest

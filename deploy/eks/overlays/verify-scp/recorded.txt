@@ -120,3 +120,51 @@ server: SCP-scp.5gc.local
 content-length: 236
 
 {"type":"about:blank","title":"Gateway Timeout","status":504,"detail":"SCP could not reach any of 1 producer(s); last was http://127.0.0.1:8 (HTTP/2 connection error: Connection refused (os error 61))","cause":"TARGET_NF_NOT_REACHABLE"}
+== next
+HTTP/2 200
+content-type: application/3gppHal+json
+3gpp-sbi-target-apiroot: http://127.0.0.1:7801
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306101; nfservinst=nnrf-nfm
+content-length: 85
+
+{"_links":{"item":[],"self":{"href":"/nnrf-nfm/v1/nf-instances"}},"totalItemCount":0}
+== abroad
+HTTP/2 200
+content-type: application/3gppHal+json
+content-length: 85
+
+{"_links":{"item":[],"self":{"href":"/nnrf-nfm/v1/nf-instances"}},"totalItemCount":0}
+== abroad-no-sepp
+HTTP/2 504
+server: SCP-scp.5gc.local
+content-type: application/problem+json
+content-length: 249
+
+{"type":"about:blank","title":"Gateway Timeout","status":504,"detail":"SCP could not reach any of 1 producer(s); last was http://127.0.0.1:7801 (HTTP/2 connection error: in another PLMN, and the SCP knows no SEPP)","cause":"TARGET_NF_NOT_REACHABLE"}
+== notify-5gmm
+HTTP/2 200
+content-type: application/3gppHal+json
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306108
+cache-control: max-age=60
+etag: "7351f702ddff0d57"
+3gpp-sbi-target-apiroot: http://127.0.0.1:7801
+content-length: 530
+
+{"_links":{"authorize":{"href":"http://127.0.0.1:7801/oauth2/token"},"discover":{"href":"http://127.0.0.1:7801/nnrf-disc/v1/nf-instances"},"manage":{"href":"http://127.0.0.1:7801/nnrf-nfm/v1/nf-instances"},"retrieve-key":{"href":"http://127.0.0.1:7801/oauth2/retrieve-key"},"self":{"href":"http://127.0.0.1:7801/bootstrapping"},"subscribe":{"href":"http://127.0.0.1:7801/nnrf-nfm/v1/subscriptions"}},"nrfInstanceId":"ba842024-8465-4c6a-961c-25f9aeb23b4d","oauth2Required":{"nnrf-disc":false,"nnrf-nfm":false},"status":"OPERATIVE"}
+== notify-lpp
+HTTP/2 200
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306108
+cache-control: max-age=60
+3gpp-sbi-target-apiroot: http://127.0.0.1:7802
+etag: "b209daac50901e67"
+content-type: application/3gppHal+json
+content-length: 530
+
+{"_links":{"authorize":{"href":"http://127.0.0.1:7802/oauth2/token"},"discover":{"href":"http://127.0.0.1:7802/nnrf-disc/v1/nf-instances"},"manage":{"href":"http://127.0.0.1:7802/nnrf-nfm/v1/nf-instances"},"retrieve-key":{"href":"http://127.0.0.1:7802/oauth2/retrieve-key"},"self":{"href":"http://127.0.0.1:7802/bootstrapping"},"subscribe":{"href":"http://127.0.0.1:7802/nnrf-nfm/v1/subscriptions"}},"nrfInstanceId":"67dd2d75-0baf-46e1-b5c4-84ed74f40312","oauth2Required":{"nnrf-disc":false,"nnrf-nfm":false},"status":"OPERATIVE"}
+== notify-none
+HTTP/2 400
+server: SCP-scp.5gc.local
+content-type: application/problem+json
+content-length: 167
+
+{"type":"about:blank","title":"Bad Request","status":400,"detail":"No NF has a default notification subscription for this notification","cause":"NF_DISCOVERY_FAILURE"}

@@ -10,6 +10,13 @@
 #            its NF set
 #            down, down-bound, down-disc: with 3gpp-Sbi-Target-apiRoot of an address where
 #            nothing listens; alone, with that binding, with the discovery headers
+#            next: as disc, to the second SCP, which has no NRF
+#            abroad: the second SCP, with 3gpp-Sbi-Target-apiRoot of a name in PLMN 002-02
+#            abroad-pinned: the first one, which has no SEPP, with that header of
+#            producer-7801 and discovery headers that ask for PLMN 002-02
+#            notify-CLASS: a notification to the default subscription for N1 messages of
+#            that class. GET, as the callback URIs are resources of the producers that
+#            can only be read
 #   as       the NF type of the consumer, in the discovery headers and User-Agent
 #   token    own: an access token in Authorization. -: none, and the request does not say
 #            which NF instance sends it, so that the SCP can request none
@@ -35,3 +42,9 @@ bound            binding   1      bound   UDM   own    GET     200 - member-2 - 
 down-bound       binding   1      down-bound UDM own   GET     200 - member-2 - 7802
 down-disc        binding   1      down-disc  UDM own   GET     200 - member-2 - 7802
 down             binding   1      down    -     own    GET     504 TARGET_NF_NOT_REACHABLE - - -
+next             next      1      next    AMF   own    GET     200 - for-amf - 7801
+abroad           plmn      1      abroad  -     own    GET     200 - - - -
+abroad-no-sepp   plmn      1      abroad-pinned  -  own  GET    504 TARGET_NF_NOT_REACHABLE - - -
+notify-5gmm      notify    1      notify-5GMM  AMF  -  GET     200 - notified - 7801
+notify-lpp       notify    1      notify-LPP   AMF  -  GET     200 - notified - 7802
+notify-none      notify    1      notify-SMS   AMF  -  GET     400 NF_DISCOVERY_FAILURE - - -

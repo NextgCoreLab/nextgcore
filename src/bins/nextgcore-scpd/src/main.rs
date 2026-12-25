@@ -4,13 +4,17 @@
 //! - Acting as a proxy between NF consumers and producers
 //! - Performing NF discovery delegation
 //! - Routing requests to target NFs
-//! - Handling inter-PLMN communication via SEPP
+//! - Sending requests for another PLMN to the SEPP
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use nextgcore_sbi::security::SbiProfile;
+
+use crate::next_hop::{NextHopScpYaml, NextHops, Plmn};
 
 mod access_token;
 mod binding;
@@ -21,6 +25,9 @@ mod consumer_identity;
 mod context;
 mod event;
 mod location;
+mod next_hop;
+#[cfg(test)]
+mod next_hop_tests;
 mod proxy;
 mod sbi_path;
 mod sbi_response;
@@ -125,11 +132,22 @@ struct Args {
     #[arg(long)]
     scp_fqdn: Option<String>,
 
-    /// Treat the next hop on forwarded requests as another SCP: convey the
-    /// selected producer apiRoot in `3gpp-Sbi-Target-apiRoot` instead of
-    /// stripping it (TS 29.500 §6.10.2.5).
-    #[arg(long)]
-    next_hop_scp: bool,
+    /// The PLMN of this SCP as `<mcc>:<mnc>`, once for each (falls back to
+    /// SCP_PLMN_IDS, separated by commas, then `scp.plmn_ids`, then the PLMN in the
+    /// SCP's FQDN). A target in another PLMN is reached through the SEPP.
+    #[arg(long = "plmn-id", value_name = "MCC:MNC", value_delimiter = ',')]
+    plmn_ids: Vec<String>,
+
+    /// The apiRoot of the SEPP (falls back to SCP_SEPP_URI, then `scp.sepp_uri`).
+    /// Without it, a request for another PLMN is answered with 504.
+    #[arg(long, value_name = "URI")]
+    sepp_uri: Option<String>,
+
+    /// The apiRoot of another SCP through which every target is reached that no other
+    /// next hop has (falls back to SCP_NEXT_HOP_SCP). It takes the place of all of
+    /// `scp.next_hop_scps`, which can also give targets to an SCP.
+    #[arg(long, value_name = "URI")]
+    next_hop_scp: Option<String>,
 }
 
 /// Global shutdown flag
@@ -146,7 +164,7 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// settings made it.
 fn sbi_listener_config(
     config: nextgcore_sbi::server::SbiServerConfig,
-    profile: nextgcore_sbi::security::SbiProfile,
+    profile: SbiProfile,
     policy: &nextgcore_sbi::security::SbiSecurityPolicy,
 ) -> nextgcore_sbi::SbiResult<nextgcore_sbi::server::SbiServerConfig> {
     let policy = nextgcore_sbi::security::SbiSecurityPolicy {
@@ -200,12 +218,10 @@ async fn main() -> Result<()> {
     scp_sm.init();
     log::info!("SCP state machine initialized");
 
-    // Parse configuration (if the file exists). Following the 5GC-NF
-    // convention (nssfd/amfd), a malformed file is non-fatal: warn and fall
-    // back to defaults rather than take the proxy down. Unlike hssd/pcrfd
-    // (#58), the SCP config carries no PLMN-routing identity, so degrading to
-    // defaults is safe.
-    let scp_yaml = load_config(&args.config);
+    // Parse configuration (if the file exists). As in hssd/pcrfd (#58), a file that
+    // cannot be used stops the start: it says which targets are in another PLMN, and
+    // without it the SCP would connect to them directly.
+    let scp_yaml = load_config(&args.config)?;
 
     // Resolve every config-driven setting with CLI > env > file > default
     // precedence (config::resolve). CLI flags that participate are `Option`
@@ -261,6 +277,23 @@ async fn main() -> Result<()> {
         );
     }
 
+    let sbi_profile = SbiProfile::resolve();
+    let next_hops = next_hops(
+        &args,
+        |name| std::env::var(name).ok(),
+        &scp_yaml,
+        sbi_profile,
+        &own_fqdn,
+    )?;
+    log::info!("SCP next hops: {}", next_hops.describe());
+    if !next_hops.knows_own_plmn() {
+        log::warn!(
+            "The PLMN of this SCP is not known (--plmn-id / SCP_PLMN_IDS / scp.plmn_ids): it \
+             cannot tell a target in another PLMN and will connect to it directly, not \
+             through a SEPP (TS 29.500 §6.1.4.3.3)"
+        );
+    }
+
     let connect_timeout = Duration::from_secs(config::resolve(
         args.connect_timeout,
         env_u64("SCP_CONNECT_TIMEOUT"),
@@ -298,7 +331,6 @@ async fn main() -> Result<()> {
     let own_tls = args.tls || tls_cfg.and_then(|t| t.enabled).unwrap_or(false);
     // #1795: the listener serves TLS under its own setting or the production
     // SBI profile, and the lifecycle state says what it serves.
-    let sbi_profile = nextgcore_sbi::security::SbiProfile::resolve();
     let tls_enabled = own_tls || sbi_profile.is_production();
     let tls_cert = args
         .tls_cert
@@ -373,7 +405,7 @@ async fn main() -> Result<()> {
         request_timeout,
         nf_instance_id,
         own_fqdn,
-        next_hop_scp: args.next_hop_scp,
+        next_hops,
         max_cache_entries,
         cache_ttl,
         max_producer_attempts,
@@ -474,30 +506,57 @@ fn resolve_identity(source: Option<String>, default: String) -> (String, bool) {
     }
 }
 
+/// The next hops, each setting from the command line, else from the environment, else
+/// from the file. One that cannot be used is a start-up error.
+fn next_hops(
+    args: &Args,
+    env: impl Fn(&str) -> Option<String>,
+    yaml: &config::ScpYaml,
+    profile: SbiProfile,
+    own_fqdn: &str,
+) -> Result<NextHops> {
+    let env = |name: &str| env(name).filter(|value| !value.trim().is_empty());
+    let parse = |ids: Vec<&str>| ids.into_iter().map(Plmn::parse).collect();
+    let plmns: Result<Vec<Plmn>, String> = match env("SCP_PLMN_IDS") {
+        _ if !args.plmn_ids.is_empty() => parse(args.plmn_ids.iter().map(String::as_str).collect()),
+        Some(ids) => parse(ids.split(',').collect()),
+        None => yaml.plmn_ids().map(Option::unwrap_or_default),
+    };
+    let sepp = args
+        .sepp_uri
+        .clone()
+        .or_else(|| env("SCP_SEPP_URI"))
+        .or_else(|| yaml.section().sepp_uri.clone());
+    let scps = match args
+        .next_hop_scp
+        .clone()
+        .or_else(|| env("SCP_NEXT_HOP_SCP"))
+    {
+        Some(uri) => vec![NextHopScpYaml {
+            uri,
+            ..NextHopScpYaml::default()
+        }],
+        None => yaml.section().next_hop_scps.clone().unwrap_or_default(),
+    };
+    plmns
+        .and_then(|plmns| NextHops::new(profile, plmns, own_fqdn, sepp.as_deref(), &scps))
+        .map_err(|e| anyhow::anyhow!(e))
+}
+
 /// Load and parse the SCP config file, if present. A missing file is silent
-/// (the built-in defaults are a working dev configuration); a present-but-
-/// malformed file warns and yields an empty config (5GC-NF lenient convention).
-fn load_config(path: &str) -> config::ScpYaml {
+/// (the built-in defaults are a working dev configuration). One that is there and
+/// cannot be read or parsed is an error.
+fn load_config(path: &str) -> Result<config::ScpYaml> {
     if !std::path::Path::new(path).exists() {
         log::debug!("Configuration file not found: {path}");
-        return config::ScpYaml::default();
+        return Ok(config::ScpYaml::default());
     }
-    match std::fs::read_to_string(path) {
-        Ok(content) => match config::parse(&content) {
-            Ok(cfg) => {
-                log::info!("Loaded configuration from {path}");
-                cfg
-            }
-            Err(e) => {
-                log::warn!("Ignoring malformed configuration file {path}: {e}");
-                config::ScpYaml::default()
-            }
-        },
-        Err(e) => {
-            log::warn!("Failed to read configuration file {path}: {e}");
-            config::ScpYaml::default()
-        }
-    }
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read the configuration file {path}"))?;
+    let config = config::parse(&content)
+        .with_context(|| format!("the configuration file {path} is malformed"))?;
+    log::info!("Loaded configuration from {path}");
+    Ok(config)
 }
 
 /// Initialize logging based on command line arguments
@@ -594,6 +653,93 @@ mod consumer_identity_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(more: &[&str]) -> Args {
+        let all = std::iter::once(&"nextgcore-scpd").chain(more);
+        Args::try_parse_from(all).expect("arguments")
+    }
+
+    /// #3069: without an address the option means nothing.
+    #[test]
+    fn the_next_hop_scp_needs_an_address_3069() {
+        assert!(Args::try_parse_from(["nextgcore-scpd", "--next-hop-scp"]).is_err());
+        let given = args(&["--next-hop-scp", "https://scp2"]);
+        assert_eq!(given.next_hop_scp.as_deref(), Some("https://scp2"));
+    }
+
+    /// #3068, #3069: command line, then environment, then file, then the own FQDN.
+    #[test]
+    fn the_next_hops_come_from_the_first_source_that_has_them_3068_3069() {
+        let yaml = config::parse(
+            r#"
+scp:
+  plmn_ids: [{ mcc: "003", mnc: "03" }]
+  sepp_uri: https://sepp3
+  next_hop_scps: [{ uri: "https://scp3", domains: [three.org] }]
+"#,
+        )
+        .expect("valid yaml");
+        let env = |name: &str| match name {
+            "SCP_PLMN_IDS" => Some("002:02,002:022".to_string()),
+            "SCP_SEPP_URI" => Some("https://sepp2".to_string()),
+            "SCP_NEXT_HOP_SCP" => Some("https://scp2".to_string()),
+            _ => None,
+        };
+        let line = [
+            "--plmn-id",
+            "001:01",
+            "--sepp-uri",
+            "https://sepp1",
+            "--next-hop-scp",
+            "https://scp1",
+        ];
+        let own = "scp.5gc.mnc004.mcc004.3gppnetwork.org";
+        let hops = |line: &[&str], env: &dyn Fn(&str) -> Option<String>, yaml| {
+            next_hops(&args(line), env, yaml, SbiProfile::Production, own).map(|h| h.describe())
+        };
+        let none = |_: &str| None;
+        let no_file = config::ScpYaml::default();
+        let empty = |_: &str| Some(String::new());
+        for (seen, want) in [
+            (
+                hops(&line, &env, &yaml),
+                "own PLMN mnc001.mcc001; SEPP https://sepp1:443; next hop SCP https://scp1:443 \
+                 for all other targets",
+            ),
+            (
+                hops(&[], &env, &yaml),
+                "own PLMN mnc002.mcc002, mnc022.mcc002; SEPP https://sepp2:443; next hop SCP \
+                 https://scp2:443 for all other targets",
+            ),
+            (
+                hops(&[], &empty, &yaml),
+                "own PLMN mnc003.mcc003; SEPP https://sepp3:443; next hop SCP https://scp3:443 \
+                 for three.org",
+            ),
+            (
+                hops(&[], &none, &no_file),
+                "own PLMN mnc004.mcc004; SEPP none",
+            ),
+        ] {
+            assert_eq!(seen.expect("next hops"), want);
+        }
+        let bad = hops(&["--plmn-id", "1:1"], &none, &yaml).expect_err("no PLMN");
+        assert!(bad.to_string().contains("PLMN ID"), "{bad}");
+    }
+
+    /// #3068: a file that says which targets are in another PLMN is not left out.
+    #[test]
+    fn a_malformed_configuration_file_is_a_startup_error_3068() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scp.yaml");
+        let load = || load_config(path.to_str().unwrap());
+        assert!(load().expect("no file").scp.is_none());
+        std::fs::write(&path, "scp:\n  sepp_uri: https://sepp\n").unwrap();
+        assert!(load().expect("a file").section().sepp_uri.is_some());
+        std::fs::write(&path, "scp:\n  plmn_ids: 999\n").unwrap();
+        let error = load().expect_err("malformed");
+        assert!(error.to_string().contains("scp.yaml"), "{error}");
+    }
 
     /// No setting is no anchors; a set file must hold certificates, else the
     /// start-up fails naming the setting.

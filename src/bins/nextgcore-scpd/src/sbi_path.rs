@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use nextgcore_sbi::types::UriScheme;
 
+use crate::next_hop::Plmn;
+use crate::proxy::{split_absolute_uri, ApiRoot};
+
 /// SBI server configuration
 #[derive(Debug, Clone)]
 pub struct SbiServerConfig {
@@ -161,6 +164,51 @@ pub struct NfInstanceCandidate {
     /// The NF group id of whichever info object the profile has, surfaced as
     /// `3gpp-Sbi-Target-Nf-Group-Id`.
     pub nf_group_id: Option<String>,
+    /// `plmnList`.
+    pub plmns: Vec<Plmn>,
+    /// `defaultNotificationSubscriptions` of the NF and of its services.
+    pub default_subscriptions: Vec<DefaultSubscription>,
+}
+
+/// A default notification subscription (TS 29.510 §6.1.6.2.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultSubscription {
+    notification_type: String,
+    /// `n1MessageClass` or `n2InformationClass`, as the type has one.
+    message_class: Option<String>,
+    /// `versions`. Empty when there are none, which matches any version.
+    versions: Vec<String>,
+    of_a_service: bool,
+    callback: Callback,
+    /// `interPlmnCallbackUri`, for a sender in another PLMN.
+    inter_plmn_callback: Option<Callback>,
+}
+
+/// A callback URI: the authority with the priority and capacity of its owner, and the
+/// path with the query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Callback {
+    endpoint: NfServiceEndpoint,
+    path: String,
+}
+
+/// The default subscription that a notification is for (TS 29.500 §6.10.3.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WantedSubscription {
+    pub notification_type: String,
+    /// The N1 message class or N2 information class, for the types that have one.
+    pub message_class: Option<String>,
+    /// The API major version of the notification, e.g. `v1`.
+    pub version: String,
+}
+
+/// The attribute and the discovery factor with the class of a notification type.
+pub fn class_of_notification_type(kind: &str) -> Option<(&'static str, &'static str)> {
+    match kind {
+        "N1_MESSAGES" => Some(("n1MessageClass", "n1-msg-class")),
+        "N2_INFORMATION" => Some(("n2InformationClass", "n2-info-class")),
+        _ => None,
+    }
 }
 
 /// Why no producer endpoint could be selected for a requested service and API
@@ -178,6 +226,8 @@ pub enum EndpointSelectionError {
     /// The requested `serviceName` is registered, but no candidate declares the
     /// requested API major version for it.
     UnsupportedApiVersion,
+    /// No NF has a default subscription for the notification.
+    NoDefaultSubscription,
 }
 
 /// A selected service instance and the NF instance it belongs to.
@@ -185,6 +235,8 @@ pub enum EndpointSelectionError {
 pub struct SelectedEndpoint<'a> {
     pub candidate: &'a NfInstanceCandidate,
     pub service: &'a NfServiceEndpoint,
+    /// The path of the callback URI, when this is a default subscription.
+    pub callback_path: Option<&'a str>,
 }
 
 impl SelectedEndpoint<'_> {
@@ -241,6 +293,49 @@ pub fn rank_nf_service_endpoints<'a>(
     Ok(rank(matching, |total| rand::random_range(0..total)))
 }
 
+/// The callback URIs for a notification to a default subscription, in the order in which
+/// the SCP tries them, which is that of [`rank_nf_service_endpoints`].
+///
+/// In an NF where services have a subscription of the type, those of the NF itself are not
+/// used (TS 29.510 Table 6.1.6.2.2-1 NOTE 10). `is_foreign` says that an NF is in another
+/// PLMN.
+pub fn rank_default_subscriptions<'a>(
+    candidates: &'a [NfInstanceCandidate],
+    wanted: &WantedSubscription,
+    is_foreign: impl Fn(&NfInstanceCandidate) -> bool,
+) -> Result<Vec<SelectedEndpoint<'a>>, EndpointSelectionError> {
+    let mut found = Vec::new();
+    for candidate in candidates {
+        let of_type = || {
+            candidate
+                .default_subscriptions
+                .iter()
+                .filter(|s| s.notification_type == wanted.notification_type)
+        };
+        let of_services = of_type().any(|s| s.of_a_service);
+        let foreign = is_foreign(candidate);
+        found.extend(
+            of_type()
+                .filter(|s| s.of_a_service == of_services)
+                .filter(|s| s.message_class == wanted.message_class)
+                .filter(|s| s.versions.is_empty() || s.versions.contains(&wanted.version))
+                .map(|s| {
+                    let inter_plmn = s.inter_plmn_callback.as_ref().filter(|_| foreign);
+                    let callback = inter_plmn.unwrap_or(&s.callback);
+                    SelectedEndpoint {
+                        candidate,
+                        service: &callback.endpoint,
+                        callback_path: Some(&callback.path),
+                    }
+                }),
+        );
+    }
+    if found.is_empty() {
+        return Err(EndpointSelectionError::NoDefaultSubscription);
+    }
+    Ok(rank(found, |total| rand::random_range(0..total)))
+}
+
 /// Order `endpoints` by priority and, within one, by weight. `draw(n)` gives a
 /// number below `n`.
 fn rank<'a>(
@@ -294,7 +389,11 @@ fn match_endpoints<'a>(
             candidate
                 .services
                 .iter()
-                .map(move |service| SelectedEndpoint { candidate, service })
+                .map(move |service| SelectedEndpoint {
+                    candidate,
+                    service,
+                    callback_path: None,
+                })
         })
         .filter(|e| service_name_matches(e.service, service_name))
         .peekable();
@@ -462,13 +561,20 @@ fn candidate_from_profile(profile: &serde_json::Value) -> NfInstanceCandidate {
     } else {
         registered
             .iter()
-            .filter(|service| {
-                text(service, "nfServiceStatus").is_none_or(|status| status == "REGISTERED")
-            })
+            .filter(|service| is_registered(service))
             .filter_map(|service| endpoint_of(profile, service))
             .collect()
     };
-    if services.is_empty() {
+    let of_services = registered
+        .iter()
+        .filter(|service| is_registered(service))
+        .flat_map(|service| default_subscriptions_of(profile, service));
+    let default_subscriptions: Vec<DefaultSubscription> =
+        default_subscriptions_of(profile, &serde_json::Value::Null)
+            .into_iter()
+            .chain(of_services)
+            .collect();
+    if services.is_empty() && default_subscriptions.is_empty() {
         log::debug!("NF {nf_instance_id} has no registered service with an address");
     }
     NfInstanceCandidate {
@@ -477,7 +583,75 @@ fn candidate_from_profile(profile: &serde_json::Value) -> NfInstanceCandidate {
         services,
         nf_set_ids: texts(profile, "nfSetIdList"),
         nf_group_id: nf_group_id_from_profile(profile),
+        plmns: profile
+            .get("plmnList")
+            .map(Plmn::list_of)
+            .unwrap_or_default(),
+        default_subscriptions,
     }
+}
+
+fn is_registered(service: &serde_json::Value) -> bool {
+    text(service, "nfServiceStatus").is_none_or(|status| status == "REGISTERED")
+}
+
+/// A number of the service, else of the NF.
+fn number_of(profile: &serde_json::Value, service: &serde_json::Value, name: &str) -> Option<u16> {
+    [service, profile]
+        .iter()
+        .find_map(|v| v.get(name).and_then(|v| v.as_u64()))
+        .map(|n| n.min(u64::from(u16::MAX)) as u16)
+}
+
+/// The default subscriptions of one service, or of the NF itself if that is `Null`. One
+/// without a usable callback URI, or without the class that its type must have, is left
+/// out.
+fn default_subscriptions_of(
+    profile: &serde_json::Value,
+    service: &serde_json::Value,
+) -> Vec<DefaultSubscription> {
+    let owner = if service.is_null() { profile } else { service };
+    let callback = |uri: &str| {
+        let (root, path) = split_absolute_uri(uri)?;
+        let root = ApiRoot::parse(&root).ok()?;
+        Some(Callback {
+            endpoint: NfServiceEndpoint {
+                service_name: None,
+                service_instance_id: text(service, "serviceInstanceId").map(str::to_string),
+                service_set_ids: texts(service, "nfServiceSetIdList"),
+                versions: Vec::new(),
+                scheme: root.scheme,
+                host: root.host,
+                port: root.port,
+                prefix: String::new(),
+                priority: number_of(profile, service, "priority").unwrap_or(50),
+                capacity: number_of(profile, service, "capacity").unwrap_or(100),
+                load: number_of(profile, service, "load").unwrap_or(0),
+            },
+            path,
+        })
+    };
+    owner
+        .get("defaultNotificationSubscriptions")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|subscription| {
+            let notification_type = text(subscription, "notificationType")?;
+            let message_class = match class_of_notification_type(notification_type) {
+                Some((attribute, _)) => Some(text(subscription, attribute)?.to_string()),
+                None => None,
+            };
+            Some(DefaultSubscription {
+                notification_type: notification_type.to_string(),
+                message_class,
+                versions: texts(subscription, "versions"),
+                of_a_service: !service.is_null(),
+                callback: callback(text(subscription, "callbackUri")?)?,
+                inter_plmn_callback: text(subscription, "interPlmnCallbackUri").and_then(callback),
+            })
+        })
+        .collect()
 }
 
 /// The endpoint of one service (`Null` for a profile without a service list).
@@ -491,12 +665,6 @@ fn endpoint_of(
         _ => UriScheme::Http,
     };
     let end_point = tcp_end_point(service);
-    let number = |name: &str| {
-        [service, profile]
-            .iter()
-            .find_map(|v| v.get(name).and_then(|v| v.as_u64()))
-            .map(|n| n.min(u64::from(u16::MAX)) as u16)
-    };
     Some(NfServiceEndpoint {
         service_name: text(service, "serviceName").map(str::to_string),
         service_instance_id: text(service, "serviceInstanceId").map(str::to_string),
@@ -515,9 +683,9 @@ fn endpoint_of(
                 UriScheme::Http => 80,
             }),
         prefix: text(service, "apiPrefix").unwrap_or_default().to_string(),
-        priority: number("priority").unwrap_or(50),
-        capacity: number("capacity").unwrap_or(100),
-        load: number("load").unwrap_or(0),
+        priority: number_of(profile, service, "priority").unwrap_or(50),
+        capacity: number_of(profile, service, "capacity").unwrap_or(100),
+        load: number_of(profile, service, "load").unwrap_or(0),
     })
 }
 
