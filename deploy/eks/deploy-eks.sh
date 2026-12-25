@@ -73,7 +73,8 @@ REPO_PREFIX="${REPO_PREFIX:-nextg}"
 # with no error. A fresh install resolves auto to false. true/false force it.
 ENABLE_DATAPLANE="${ENABLE_DATAPLANE:-auto}"
 DRY_RUN="${DRY_RUN:-false}"
-# Swap MongoDB's gp3 PVC for an emptyDir. Needed on clusters without the EBS
+# Swap MongoDB's gp3 PVC, and that of the UDR's state file (#2965), for an
+# emptyDir. Needed on clusters without the EBS
 # CSI driver, where the PVC would stay Pending and stall every NF behind its
 # wait-for-mongodb initContainer. Data does not survive a pod restart; the
 # mongodb-init Job re-seeds subscribers each deploy, so for an E2E run the DB
@@ -223,7 +224,7 @@ if [[ "${DRY_RUN}" != "true" ]]; then
   core NF tag    : ${CORE_TAG}
   gnb/ue tag     : ${SIM_TAG}$([[ "${UE_TAG}" != "${SIM_TAG}" ]] && echo " (ue: ${UE_TAG})")
   data plane     : ${ENABLE_DATAPLANE}${DATAPLANE_NOTE}
-  mongo storage  : $([[ "${EPHEMERAL_STORAGE}" == "true" ]] && echo "emptyDir (EPHEMERAL - data lost on restart)" || echo "gp3 PVC")${STORAGE_NOTE}
+  mongo and UDR  : $([[ "${EPHEMERAL_STORAGE}" == "true" ]] && echo "emptyDir (EPHEMERAL - data lost on restart)" || echo "gp3 PVC")${STORAGE_NOTE}
   AMF UE store   : ${AMF_UE_CONTEXT_STORE}
   UDM state file : ${UDM_DURABLE_STATE}${UDM_STATE_NOTE}
 
@@ -437,11 +438,11 @@ PY
 mv "${RENDERED}.tmp" "${RENDERED}"
 fi
 
-# Swap MongoDB's PVC for an emptyDir. Done post-render rather than in
+# Swap the PVCs of MongoDB and of the UDR's state file for an emptyDir. Done post-render rather than in
 # kustomization.yaml so the default (a real gp3 volume) stays correct and the
 # opt-out is a single explicit env var, matching the UPF data-plane swap below.
 if [[ "${EPHEMERAL_STORAGE}" == "true" ]]; then
-  warn "EPHEMERAL_STORAGE: MongoDB will use an emptyDir. Data is LOST on pod restart."
+  warn "EPHEMERAL_STORAGE: MongoDB and the UDR's state file will use an emptyDir. Data is LOST when the pod is replaced."
   warn "use this only when the cluster has no EBS CSI driver (PVC would stay Pending)."
   python3 - "${RENDERED}" <<'PY' > "${RENDERED}.tmp" || die "mongodb storage swap failed"
 import sys, yaml
@@ -459,6 +460,13 @@ for d in yaml.safe_load_all(open(sys.argv[1])):
         vols.append({'name': 'mongodb-data', 'emptyDir': {}})
         pod['volumes'] = vols
         swapped = True
+    # #2965: the UDR's state file, kept over a restart of the container only.
+    if d.get('kind') == 'PersistentVolumeClaim' and d['metadata']['name'] == 'udr-state':
+        continue
+    if d.get('kind') == 'Deployment' and d['metadata']['name'] == 'udr':
+        for v in d['spec']['template']['spec'].get('volumes', []):
+            if v.pop('persistentVolumeClaim', None):
+                v['emptyDir'] = {}
     out.append(d)
 if not swapped:
     sys.exit('mongodb StatefulSet not found in rendered manifests')
