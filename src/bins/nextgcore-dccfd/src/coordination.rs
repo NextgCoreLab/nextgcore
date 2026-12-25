@@ -89,6 +89,16 @@ pub fn enable_coordination(config: CoordinationConfig) {
     log::info!("[DCCF] producer-subscription coordination ENABLED (TS 23.288 §5A.2)");
 }
 
+/// Coordinate nothing more: the shutdown has begun.
+pub fn disable() {
+    COORDINATION_ENABLED.store(false, Ordering::SeqCst);
+}
+
+/// The apiRoot producers send to, while coordination is on.
+pub fn own_api_root() -> Option<String> {
+    config().map(|c| c.own_api_root)
+}
+
 /// Whether coordination is enabled.
 pub fn coordination_enabled() -> bool {
     COORDINATION_ENABLED.load(Ordering::SeqCst)

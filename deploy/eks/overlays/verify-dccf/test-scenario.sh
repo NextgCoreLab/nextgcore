@@ -21,7 +21,8 @@ cat >"${T}/bin/kubectl" <<'STUB'
 off), accepts (201 whatever the source), shares (by event only), alone (never shares), leaks
 (no DELETE at the AMF), old-name (of the context service), old-list (of the consumers),
 joins (shares requests for one report), ignores (takes formatInstruct), before (the API of
-before #3279), mixes (one collection for both)."""
+before #3279), mixes (one collection for both),
+leaves (its subscriptions when it stops)."""
 import json, os, sys
 STATE, BREAK = os.environ['STUB_STATE'], os.environ['STUB_BREAK']
 state = json.load(open(STATE)) if os.path.exists(STATE) else {
@@ -34,7 +35,15 @@ args = sys.argv[3:]
 if args[0] == 'rollout':
     end(BREAK == 'rollout')
 if args[0] == 'logs':
-    print('\n'.join(state['log']))
+    print('\n'.join(state['before'] if '--previous' in args else state['log']))
+    end()
+if args[-3:] == ['sh', '-c', 'kill -TERM 1']:
+    state['before'] = state['log'] + ['DCCF shutting down']
+    if BREAK != 'leaves':
+        state['before'] += [f'[DCCF] deleted producer subscription http://amf:7777/namf-evts/v1/subscriptions/{key} -> status=204'
+                            for key in sorted(set(state['subs'].values()))]
+    state['before'].append('DCCF shutdown complete')
+    state['log'], state['subs'] = ['DCCF registered with NRF successfully (id=d)'], {}
     end()
 assert args[:6] == ['exec', 'deploy/dccf', '-c', 'dccf', '--', 'curl'], args
 url = args[-1]
@@ -92,8 +101,8 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" \
     OUT="${T}/$1" POLL_SECONDS=0 "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 5 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
-for c in registered collect refused ends api; do
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 6 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+for c in registered collect refused ends api shutdown; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -103,10 +112,11 @@ while read -r fault cases; do
   [[ "$(sed -n 's/^FAIL \([a-z]*\):.*/\1/p' "${T}/bad-${fault}/log" | xargs)" == "${cases}" ]] \
     && ok "${fault} fails ${cases}" || { nok "${fault} fails ${cases}"; cat "${T}/bad-${fault}/log"; }
 done <<'FAULTS'
-off registered collect refused ends api
-before collect refused ends api
+off registered collect refused ends api shutdown
+before collect refused ends api shutdown
 mixes api
 accepts refused ends
+leaves shutdown
 shares collect ends
 joins ends
 ignores ends
