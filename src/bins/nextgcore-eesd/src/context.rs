@@ -192,6 +192,8 @@ pub enum UpdateError {
     /// The resulting EEC registration is not the caller's to make
     /// (`ees.eec_policy`) → 403.
     EecNotAuthorized,
+    /// #3043: no registered EAS serves an AC profile of the result → 404.
+    NoMatchingEas(String),
     /// Internal lock/serialization failure → 500.
     Internal,
 }
@@ -1225,7 +1227,7 @@ impl EesContext {
         &self,
         registration_id: &str,
         patch: &serde_json::Value,
-        may_register: impl FnOnce(&EecRegistration) -> bool,
+        check: impl FnOnce(&mut EecRegistration) -> Result<(), UpdateError>,
     ) -> Result<EecRegistration, UpdateError> {
         let mut eecs = self
             .eec_registrations
@@ -1244,9 +1246,7 @@ impl EesContext {
         if updated.validate().is_err() {
             return Err(UpdateError::Invalid);
         }
-        if !may_register(&updated) {
-            return Err(UpdateError::EecNotAuthorized);
-        }
+        check(&mut updated)?;
         crate::eec_context::keep_id(&mut updated, stored);
         updated.registration_id = Some(registration_id.to_string());
         eecs.insert(registration_id.to_string(), updated.clone());
@@ -3283,7 +3283,7 @@ mod tests {
         // PATCH merge.
         let patch = serde_json::json!({"ueId": "gpsi-3"});
         assert_eq!(
-            ctx.eec_modify(&reg_id, &patch, |_| true)
+            ctx.eec_modify(&reg_id, &patch, |_| Ok(()))
                 .unwrap()
                 .ue_id
                 .as_deref(),
