@@ -1543,7 +1543,16 @@ fn unprotect_common(
                 }
             }
         };
-        headers.insert(h.header.clone(), value);
+        // Twice one header is one with both values, as over HTTP (RFC 9110 §5.3).
+        let known = headers
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case(&h.header));
+        match known {
+            Some((_, held)) => *held = format!("{held}, {value}"),
+            None => {
+                headers.insert(h.header.clone(), value);
+            }
+        }
     }
 
     if body_raw.is_some() && content_type(&headers).is_some_and(is_json) {

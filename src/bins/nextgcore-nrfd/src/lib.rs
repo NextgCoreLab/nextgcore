@@ -18,6 +18,7 @@ pub mod nnrf_build;
 pub mod nnrf_handler;
 pub mod notify;
 pub mod nrf_sm;
+pub mod other_plmns;
 pub mod sbi_path;
 pub mod searches;
 pub mod selection;
