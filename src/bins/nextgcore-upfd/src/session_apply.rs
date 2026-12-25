@@ -708,19 +708,18 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                                 .filter_map(|u| u.pdi.as_ref().map(|pdi| (u.pdr_id, Some(pdi)))),
                         ),
                 );
+                // The TEIDs this message can leave without a PDR, looked at below, once
+                // its PDRs are as it wants them.
+                let mut teids_before: Vec<u32> = Vec::new();
+                if !removed_pdr_ids.is_empty() || !created_pdrs.is_empty() {
+                    teids_before.push(session.ul_teid);
+                    teids_before.extend(session.pdr_teids.read().unwrap().values());
+                }
                 if !removed_pdr_ids.is_empty() {
                     let mut tunnels = session.pdr_teids.write().unwrap();
                     let tunnels = Arc::make_mut(&mut tunnels);
                     for id in &removed_pdr_ids {
-                        // #2197 review M1: a removed PDR's own F-TEID stops routing
-                        // to the session once no PDR of it detects on that TEID
-                        // (TS 29.244 §5.5.3), so a stale N9 TEID is no longer
-                        // matched (a G-PDU on it is an unknown TEID, §7.3.1).
-                        if let Some(teid) = tunnels.remove(id) {
-                            if teid != session.ul_teid && !tunnels.values().any(|t| *t == teid) {
-                                data_plane.sessions.unbind_ul_teid(teid, upf_seid);
-                            }
-                        }
+                        tunnels.remove(id);
                         apply_transport_delay(data_plane, upf_seid, *id, None);
                     }
                 }
@@ -898,6 +897,10 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                         }
                     }
                 }
+
+                data_plane
+                    .sessions
+                    .release_unused_teids(&session, &teids_before);
 
                 // TS 29.244 §5.2.1A.3: a bidirectional SDF filter this message
                 // redefined, in each other PDR of the session that names it.
@@ -1236,6 +1239,80 @@ mod tests {
             urrs: Vec::new(),
             bars: Vec::new(),
         }
+    }
+
+    /// **#3267.** Of the PDRs on one TEID the one with the lowest precedence value takes a
+    /// packet (TS 29.244 §5.2.1), whether the establishment or a modification created it.
+    /// The TEID routes to the session until its last PDR on it is removed.
+    #[tokio::test]
+    async fn precedence_decides_between_old_and_new_uplink_pdrs_3267() {
+        let dp = DataPlane::new(Arc::new(AtomicBool::new(false)));
+        let seid = 0x2877;
+        let mut established = i_upf_established(seid);
+        let PfcpSessionEvent::SessionEstablished { pdrs, .. } = &mut established else {
+            unreachable!()
+        };
+        pdrs[0].precedence = 100;
+        let mut f_teid = pdrs[1].pdi.local_f_teid.clone().unwrap();
+        f_teid.teid = 0x1450a;
+        pdrs[0].pdi.local_f_teid = Some(f_teid);
+        let first = pdrs[0].clone();
+        handle_pfcp_session_event(&dp, established).await;
+        let modify = |removed: &[u16], created: &[(u16, u32)]| PfcpSessionEvent::SessionModified {
+            upf_seid: seid,
+            dl_teid: None,
+            gnb_addr: None,
+            removed_pdr_ids: removed.to_vec(),
+            removed_far_ids: Vec::new(),
+            removed_qer_ids: Vec::new(),
+            removed_urr_ids: Vec::new(),
+            created_pdrs: created
+                .iter()
+                .map(|&(pdr_id, precedence)| {
+                    let mut pdr = first.clone();
+                    (pdr.pdr_id, pdr.precedence) = (pdr_id, precedence);
+                    pdr
+                })
+                .collect(),
+            created_fars: Vec::new(),
+            created_qers: Vec::new(),
+            created_urrs: Vec::new(),
+            updated_pdrs: Vec::new(),
+            updated_fars: Vec::new(),
+            updated_qers: Vec::new(),
+            updated_urrs: Vec::new(),
+            updated_bars: Vec::new(),
+            drop_buffered: false,
+            refiltered_pdrs: Vec::new(),
+        };
+        let taker = || {
+            let session = dp.sessions.find_by_ul_teid(0x1450a)?;
+            let m = session.match_tunnel_pdr(0x1450a, None, None)?;
+            Some(m.pdr_id)
+        };
+        assert_eq!(taker(), Some(1));
+        let (before, after) = (99, 101);
+        for (removed, created, expected) in [
+            (vec![], vec![(3, after)], Some(1)),
+            (vec![], vec![(4, before)], Some(4)),
+            (vec![4], vec![], Some(1)),
+            // The establishment's own PDR goes, the later one stays.
+            (vec![1], vec![], Some(3)),
+            (vec![3], vec![], None),
+        ] {
+            handle_pfcp_session_event(&dp, modify(&removed, &created)).await;
+            assert_eq!(taker(), expected, "after -{removed:?} +{created:?}");
+        }
+        assert!(
+            dp.sessions.find_by_ul_teid(0x1450a).is_none(),
+            "no PDR detects on it"
+        );
+        let session = dp.sessions.find_by_seid(seid).unwrap();
+        let n9 = session.match_tunnel_pdr(0x1450b, None, None).unwrap();
+        assert_eq!(n9.pdr_id, 2, "the N9 tunnel has its own PDR");
+        // The TEID can be another PDR's again.
+        handle_pfcp_session_event(&dp, modify(&[], &[(5, before)])).await;
+        assert_eq!(taker(), Some(5));
     }
 
     /// **#1450.** The data plane installs an I-UPF session with no UE address,

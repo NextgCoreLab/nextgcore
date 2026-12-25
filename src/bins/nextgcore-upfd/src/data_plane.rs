@@ -3055,12 +3055,29 @@ impl SessionManager {
         self.extra_ul_teids.write().unwrap().insert(teid, seid);
     }
 
-    /// #2197 review M1: stop routing `teid` to `seid` (a removed PDR's F-TEID),
-    /// unless it routes to another session.
-    pub fn unbind_ul_teid(&self, teid: u32, seid: u64) {
+    /// Stop routing to `session` each of `teids` that none of its PDRs detects on any
+    /// more (TS 29.244 §5.5.3): a G-PDU on it is then one on an unknown TEID (TS 29.281
+    /// §7.3.1), and the TEID can be another session's. #3267: the session's `ul_teid`
+    /// too. Called after a modification that removed or created PDRs.
+    pub fn release_unused_teids(&self, session: &DataPlaneSession, teids: &[u32]) {
+        // The lock order of `move_pdr_teid`, whose caller holds the PDRs.
+        let pdrs = session.pdrs.read().unwrap();
+        let mut ul_map = self.ul_teid_map.write().unwrap();
         let mut extra = self.extra_ul_teids.write().unwrap();
-        if extra.get(&teid) == Some(&seid) {
-            extra.remove(&teid);
+        let tunnels = session.pdr_teids.read().unwrap();
+        for teid in teids {
+            if session.detects_on(&pdrs, &tunnels, *teid) {
+                continue;
+            }
+            if extra.get(teid) == Some(&session.upf_seid) {
+                extra.remove(teid);
+            }
+            if ul_map
+                .get(teid)
+                .is_some_and(|s| s.upf_seid == session.upf_seid)
+            {
+                ul_map.remove(teid);
+            }
         }
     }
 
@@ -3133,11 +3150,7 @@ impl SessionManager {
                 extra.remove(&old);
             }
         }
-        let ul_teid_used = pdrs
-            .iter()
-            .any(|p| p.source_interface == SRC_INTF_ACCESS && !tunnels.contains_key(&p.pdr_id))
-            || tunnels.values().any(|v| *v == session.ul_teid);
-        if !ul_teid_used
+        if !session.detects_on(pdrs, tunnels, session.ul_teid)
             && ul_map
                 .get(&session.ul_teid)
                 .is_some_and(|s| s.upf_seid == seid)
@@ -3647,38 +3660,30 @@ impl DataPlaneSession {
         packet: Option<&PacketTuple>,
         pkt_qfi: Option<u8>,
     ) -> Option<(Option<u32>, Arc<[u32]>, Vec<u32>, Option<u8>)> {
-        self.match_pdr_where(source_interface, packet, pkt_qfi, |_| true)
+        self.find_pdr(Some(source_interface), packet, pkt_qfi, |_| true)
+            .map(|m| (m.far_id, m.qer_ids, m.urr_ids, m.outer_header_removal))
     }
 
-    /// #583: the uplink match for a G-PDU received on `teid`.
+    /// Whether one of the session's PDRs, `pdrs` with the F-TEIDs of their own `tunnels`,
+    /// detects on `teid`. An Access PDR without one detects on the session's `ul_teid`.
+    fn detects_on(&self, pdrs: &[DataPlanePdr], tunnels: &HashMap<u16, u32>, teid: u32) -> bool {
+        tunnels.values().any(|t| *t == teid)
+            || (teid == self.ul_teid
+                && pdrs.iter().any(|p| {
+                    p.source_interface == SRC_INTF_ACCESS && !tunnels.contains_key(&p.pdr_id)
+                }))
+    }
+
+    /// The PDR a G-PDU received on `teid` matches: of the PDRs that detect on this TEID the
+    /// one with the highest precedence (TS 29.244 §5.2.1), whether the establishment or a
+    /// modification created it (#3267).
     ///
-    /// A PDR detecting on its own F-TEID (TS 29.244 §5.2.1: the Local F-TEID is part of
-    /// the PDI) matches only that tunnel's packets, and is tried first; an establishment
-    /// PDR (no recorded F-TEID) is tried after, exactly as before. So a forwarding tunnel's
-    /// packets cannot be taken by the session's own uplink PDR, nor the reverse.
-    pub fn match_uplink_pdr(
-        &self,
-        teid: u32,
-        packet: Option<&PacketTuple>,
-        pkt_qfi: Option<u8>,
-    ) -> Option<(Option<u32>, Arc<[u32]>, Vec<u32>, Option<u8>)> {
-        let tunnels = self.pdr_teids.read().unwrap().clone();
-        self.match_pdr_where(SRC_INTF_ACCESS, packet, pkt_qfi, |p| {
-            tunnels.get(&p.pdr_id) == Some(&teid)
-        })
-        .or_else(|| {
-            self.match_pdr_where(SRC_INTF_ACCESS, packet, pkt_qfi, |p| {
-                !tunnels.contains_key(&p.pdr_id)
-            })
-        })
-    }
-
-    /// #1450: the PDR a G-PDU received on `teid` matches, with its id and source
-    /// interface. A PDR detecting on its own F-TEID (TS 29.244 §5.2.1) matches
-    /// only that tunnel's packets and is tried first, whatever its Source
-    /// Interface: an I-UPF's downlink PDR (Source Interface Core) detects on the
-    /// F-TEID of its N9 tunnel from the PSA. An establishment uplink PDR (no
-    /// recorded F-TEID) is tried after, as [`Self::match_uplink_pdr`] does.
+    /// A PDR with an F-TEID of its own detects on that TEID only, with Source Interface
+    /// Access, or Core on an I-UPF's N9 tunnel from the PSA (#1450). An Access PDR
+    /// without one detects on the session's `ul_teid`, and on a TEID that is no
+    /// tunnel of the session (a session found by its UE address). It never takes a
+    /// packet of a tunnel that is another PDR's: a G-PDU on an I-UPF's N9 F-TEID that
+    /// misses its Core PDR is dropped, not reflected to the PSA (#2197).
     pub fn match_tunnel_pdr(
         &self,
         teid: u32,
@@ -3686,23 +3691,14 @@ impl DataPlaneSession {
         pkt_qfi: Option<u8>,
     ) -> Option<TunnelMatch> {
         let tunnels = self.pdr_teids.read().unwrap().clone();
-        self.find_pdr(None, packet, pkt_qfi, |p| {
-            tunnels.get(&p.pdr_id) == Some(&teid)
-                && (p.source_interface == SRC_INTF_ACCESS || p.source_interface == SRC_INTF_CORE)
-        })
-        .or_else(|| {
-            // #2197 review M1: the establishment uplink PDRs detect on the
-            // session's uplink TEID only, never on a tunnel a PDR of its own
-            // holds: a G-PDU on an I-UPF's N9 F-TEID that misses its Core PDR
-            // (no DL PDR for its QFI) is dropped, not taken as the UE's uplink
-            // and reflected to the PSA. A packet on no TEID of the session (one
-            // found by its UE address) matches them as before.
-            if teid != self.ul_teid && tunnels.values().any(|t| *t == teid) {
-                return None;
+        let on_session_teid = teid == self.ul_teid || !tunnels.values().any(|t| *t == teid);
+        self.find_pdr(None, packet, pkt_qfi, |p| match tunnels.get(&p.pdr_id) {
+            Some(own) => {
+                *own == teid
+                    && (p.source_interface == SRC_INTF_ACCESS
+                        || p.source_interface == SRC_INTF_CORE)
             }
-            self.find_pdr(Some(SRC_INTF_ACCESS), packet, pkt_qfi, |p| {
-                !tunnels.contains_key(&p.pdr_id)
-            })
+            None => on_session_teid && p.source_interface == SRC_INTF_ACCESS,
         })
     }
 
@@ -3715,17 +3711,6 @@ impl DataPlaneSession {
     /// The QFI of the QoS flow a matched downlink packet belongs to.
     fn dl_qfi(&self, m: &TunnelMatch) -> Option<u8> {
         self.qer_marking(&m.qer_ids).qfi.or(self.qfi)
-    }
-
-    fn match_pdr_where(
-        &self,
-        source_interface: u8,
-        packet: Option<&PacketTuple>,
-        pkt_qfi: Option<u8>,
-        eligible: impl Fn(&DataPlanePdr) -> bool,
-    ) -> Option<(Option<u32>, Arc<[u32]>, Vec<u32>, Option<u8>)> {
-        self.find_pdr(Some(source_interface), packet, pkt_qfi, eligible)
-            .map(|m| (m.far_id, m.qer_ids, m.urr_ids, m.outer_header_removal))
     }
 
     fn find_pdr(
