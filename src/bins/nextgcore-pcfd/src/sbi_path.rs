@@ -3403,13 +3403,7 @@ mod tests {
         assert_eq!(taken([bsf("a", 1, 3), bsf("b", 2, 1)]), Some(2));
     }
 
-    /// #2237 (R45 on #2233): the resource-URI expectation's checks run in every
-    /// order, not only after a sibling published the PCF identity: with none,
-    /// the bare path; with one, `http://` + host + port + path, the FQDN when
-    /// there is one; and a TLS listener (an `https` apiRoot) is refused.
-    ///
-    /// REVERT-VERIFIED: with the helper's scheme check accepting `https`
-    /// ("the apiRoot of .."), the https case does not panic and this fails.
+    /// #2862: the reason of a failed read or write is logged, and its URI names the UE.
     #[test]
     fn a_ue_policy_read_or_write_that_fails_does_not_name_the_ue_2862() {
         let uri = "/nudr-dr/v2/policy-data/ues/imsi-001010000002862/ue-policy-set";
@@ -3418,6 +3412,13 @@ mod tests {
         assert!(why.contains("transport") && !why.contains("imsi"), "{why}");
     }
 
+    /// #2237 (R45 on #2233): the resource-URI expectation's checks run in every
+    /// order, not only after a sibling published the PCF identity: with none,
+    /// the bare path; with one, `http://` + host + port + path, the FQDN when
+    /// there is one; and a TLS listener (an `https` apiRoot) is refused.
+    ///
+    /// REVERT-VERIFIED: with the helper's scheme check accepting `https`
+    /// ("the apiRoot of .."), the https case does not panic and this fails.
     #[test]
     fn the_resource_uri_expectation_checks_both_branches_2237() {
         let path = "/npcf-smpolicycontrol/v1/sm-policies/7";

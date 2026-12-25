@@ -31,7 +31,7 @@ use crate::pcf_sm::PcfSmContext;
 use crate::sbi_path::*;
 use crate::sm_policy_build::{build_sm_policy_decision, format_bitrate, parse_bitrate};
 use crate::timer::timer_manager;
-use crate::{am_policy, npcf_handler, nudr_handler, sbi_path, ue_policy};
+use crate::{am_policy, npcf_handler, nudr_handler, policy_data_change, sbi_path, ue_policy};
 
 /// NextGCore PCF - Policy Control Function
 #[derive(Parser, Debug)]
@@ -4161,9 +4161,9 @@ fn take_terminated_app_session(app_session_id: &str) -> bool {
 }
 
 /// `Nudr_DM_Notification` sink for policy-data changes (#299, TS 23.502 §4.16.11,
-/// TS 29.519 §5.2): the UDR POSTs a `PolicyDataChangeNotification` here when a
-/// subscriber's provisioned policy data changes, and every affected live SM policy
-/// association is re-authorised toward its SMF.
+/// TS 29.519 §5.3.2): the UDR POSTs an array of `PolicyDataChangeNotification` here when
+/// the provisioned policy data of subscribers changes, and every affected live SM policy
+/// association is re-authorised toward its SMF. All UEs of the array are served (#2966).
 ///
 /// Before this, an operator editing a subscriber's policy data reached a **live**
 /// session through no path at all: the SMF sees the UDM's subscription notification and
@@ -4172,7 +4172,7 @@ fn take_terminated_app_session(app_session_id: &str) -> bool {
 /// The edit took effect when the UE re-established.
 ///
 /// **Selection is by SUPI; evaluation is per session, scoped to its own S-NSSAI and
-/// DNN.** The notification names only `ueId` and the changed resource, and a UE can hold
+/// DNN.** The document in the notification is of the whole UE, and a UE can hold
 /// PDU sessions on several slices — so re-authorising every session of that SUPI from an
 /// unscoped read would apply one slice's policy data to another slice's session, which
 /// is the defect #293's Decision 2 records for the SMF's own re-read.
@@ -4196,43 +4196,14 @@ pub async fn handle_policy_data_change_notify(request: &SbiRequest) -> SbiRespon
         Ok(v) => v,
         Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
     };
-    // `ueId` is the correlator; without it there is nothing to look up. Answered 400
-    // rather than 204 because silently accepting it would make a malformed notification
-    // indistinguishable from one that changed nothing.
-    let Some(ue_id) = body.get("ueId").and_then(|v| v.as_str()) else {
-        return send_bad_request(
-            "PolicyDataChangeNotification.ueId is required",
-            Some("MANDATORY_IE_MISSING"),
-        );
+    let ues = match policy_data_change::changed_ues(&body) {
+        Ok(ues) => ues,
+        Err((cause, detail)) => return send_bad_request(&detail, Some(cause)),
     };
-    let report_id = body.get("reportId").and_then(|v| v.as_str()).unwrap_or("");
-
-    // Associations of this SUPI, resolved before any await: the guard must not be
-    // held across one (the crate's lock rule), and the re-reads below are async.
-    let (sessions, ue_am): (Vec<crate::context::PcfSess>, Option<PcfUeAm>) = {
-        let ctx = pcf_self();
-        let Ok(guard) = ctx.read() else {
-            return SbiResponse::with_status(204);
-        };
-        let sessions = match guard.ue_sm_find_by_supi(ue_id) {
-            Some(ue_sm) => ue_sm
-                .sess_ids
-                .iter()
-                .filter_map(|id| guard.sess_find_by_id(*id))
-                .collect(),
-            None => Vec::new(),
-        };
-        (sessions, guard.ue_am_find_by_supi(ue_id))
-    };
-    // #1261: the UE's AM and UE policy associations are re-evaluated too. TS 29.513
-    // §5.1.2.2 step 1 and §5.6.2.2.2 step 1 both name "the subscriber policy data of
-    // a UE is changed" as the trigger; before, only the SM sessions were.
-    let ue_policies = ue_policy::ue_policy_find_by_supi(ue_id);
-    if sessions.is_empty() && ue_am.is_none() && ue_policies.is_empty() {
-        log::debug!(
-            "Policy-data change for {ue_id} ({report_id}): no live policy association, \
-             nothing to re-evaluate"
-        );
+    let told = ues.len();
+    let affected: Vec<_> = ues.into_iter().filter_map(PoliciesOfUe::find).collect();
+    if affected.is_empty() {
+        log::debug!("Policy-data change for {told} UE(s): no live policy association");
         return SbiResponse::with_status(204);
     }
 
@@ -4245,38 +4216,98 @@ pub async fn handle_policy_data_change_notify(request: &SbiRequest) -> SbiRespon
         Ok(Some(ep)) => ep,
         Ok(None) => {
             log::warn!(
-                "Policy-data change for {ue_id} ({report_id}): no UDR discoverable, so the \
-                 new decision cannot be read. {} live SM association(s), {} AM and {} UE \
-                 policy association(s) keep the policy they were authorised with.",
-                sessions.len(),
-                usize::from(ue_am.is_some()),
-                ue_policies.len()
+                "Policy-data change: no UDR discoverable, so the new decisions cannot be read. \
+                 {} UE(s) keep the policies they were authorised with.",
+                affected.len()
             );
             return SbiResponse::with_status(204);
         }
         Err(e) => {
-            log::warn!("Policy-data change for {ue_id}: UDR discovery failed: {e}");
+            log::warn!("Policy-data change: UDR discovery failed: {e}");
             return SbiResponse::with_status(204);
         }
     };
 
-    let reauthorised = reauthorise_sm_sessions(&udr, ue_id, sessions).await;
-    let am_notified = match ue_am {
-        Some(ue_am) => reevaluate_am_policy(&udr, ue_am).await,
-        None => false,
-    };
-    let mut ue_pushed = 0usize;
-    for assoc in ue_policies {
-        if reevaluate_ue_policy(&udr, assoc).await {
-            ue_pushed += 1;
+    // Some at a time, so that a UDR that does not answer holds up the answer for a few
+    // reads and not for those of every UE.
+    let mut affected = affected.into_iter();
+    let mut running = tokio::task::JoinSet::new();
+    loop {
+        while running.len() < REEVALUATED_AT_ONCE {
+            let Some(ue) = affected.next() else { break };
+            let udr = udr.clone();
+            running.spawn(async move { ue.reevaluate(&udr).await });
+        }
+        if running.join_next().await.is_none() {
+            break;
         }
     }
-    log::info!(
-        "Policy-data change for {ue_id} ({report_id}): re-authorised {reauthorised} SM policy \
-         association(s); AM policy notified: {am_notified}; UE policy re-delivered to \
-         {ue_pushed} association(s)"
-    );
     SbiResponse::with_status(204)
+}
+
+/// How many UEs of one notification are re-evaluated at the same time.
+const REEVALUATED_AT_ONCE: usize = 16;
+
+/// The live policy associations of a UE whose policy data changed.
+struct PoliciesOfUe {
+    ue_id: String,
+    sessions: Vec<crate::context::PcfSess>,
+    ue_am: Option<PcfUeAm>,
+    ue_policies: Vec<ue_policy::UePolicyAssociation>,
+}
+
+impl PoliciesOfUe {
+    /// `None` when the UE has none.
+    ///
+    /// Resolved before any await: the guard must not be held across one (the crate's lock
+    /// rule), and the re-reads are async.
+    fn find(ue_id: String) -> Option<Self> {
+        let (sessions, ue_am) = {
+            let ctx = pcf_self();
+            let guard = ctx.read().ok()?;
+            let sessions: Vec<_> = match guard.ue_sm_find_by_supi(&ue_id) {
+                Some(ue_sm) => ue_sm
+                    .sess_ids
+                    .iter()
+                    .filter_map(|id| guard.sess_find_by_id(*id))
+                    .collect(),
+                None => Vec::new(),
+            };
+            (sessions, guard.ue_am_find_by_supi(&ue_id))
+        };
+        // #1261: the UE's AM and UE policy associations are re-evaluated too. TS 29.513
+        // §5.1.2.2 step 1 and §5.6.2.2.2 step 1 both name "the subscriber policy data of
+        // a UE is changed" as the trigger; before, only the SM sessions were.
+        let ue_policies = ue_policy::ue_policy_find_by_supi(&ue_id);
+        if sessions.is_empty() && ue_am.is_none() && ue_policies.is_empty() {
+            return None;
+        }
+        Some(Self {
+            ue_id,
+            sessions,
+            ue_am,
+            ue_policies,
+        })
+    }
+
+    async fn reevaluate(self, udr: &sbi_path::DiscoveredEndpoint) {
+        let sm = reauthorise_sm_sessions(udr, &self.ue_id, self.sessions).await;
+        let am = match self.ue_am {
+            Some(ue_am) => reevaluate_am_policy(udr, ue_am).await,
+            None => false,
+        };
+        let mut ue_pushed = 0usize;
+        for assoc in self.ue_policies {
+            if reevaluate_ue_policy(udr, assoc).await {
+                ue_pushed += 1;
+            }
+        }
+        log::debug!("Policy-data change is that of {}", self.ue_id);
+        log::info!(
+            "Policy-data change of a UE: re-authorised {sm} SM policy association(s); AM policy \
+             notified: {am}; UE policy re-delivered to {ue_pushed} association(s)"
+        );
+    }
 }
 
 /// Re-read each session's SmPolicyDnnData, scoped to its own slice and DNN, and
@@ -8854,6 +8885,60 @@ mod tests {
              that is every session of every UE per UDR write"
         );
 
+        peers.udr.stop().await.ok();
+        peers.smf.stop().await.ok();
+    }
+
+    /// #2966 (TS 29.519 §5.3.2): the body is an array, and every UE in it is served, also one
+    /// whose document was deleted and that is named in `delResources` alone. A body with an
+    /// entry that cannot be read is refused whole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global NRF URI / PCF context
+    async fn a_policy_data_notification_for_three_ues_reaches_the_sessions_of_all_2966() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::test_support::init_context();
+        let on = std::collections::HashMap::from([(
+            "\"sst\":1".to_string(),
+            sm_policy_body(1, "internet", true, false),
+        )]);
+        let peers = start_policy_data_peers(on).await;
+        let off = serde_json::json!({ "dnn": "internet", "online": false, "offline": false });
+        let ues = ["imsi-0010100000296601", "imsi-0010100000296602"]
+            .into_iter()
+            .chain(["imsi-0010100000296603", "imsi-0010100000296604"]);
+        for (psi, ue) in (1..).zip(ues.clone()) {
+            seed_sm_policy_session(ue, psi, 1, "internet", peers.smf_port, Some(off.clone()));
+        }
+        let ues: Vec<&str> = ues.collect();
+        let told = |body: serde_json::Value| async move {
+            let path = crate::policy_data_sub::test_notify_path();
+            let answer = pcf_sbi_request_handler(make_request("POST", &path, Some(body))).await;
+            answer.status
+        };
+        let changed = |ue: &str| serde_json::json!({ "ueId": ue, "smPolicyData": {} });
+        let deleted = format!("/nudr-dr/v2/policy-data/ues/{}/sm-data/u", ues[2]);
+
+        let unread = serde_json::json!([changed(ues[0]), { "smPolicyData": {} }]);
+        assert_eq!(told(unread).await, 400);
+        assert!(distinct_notifications(&peers).is_empty());
+        let body = serde_json::json!([
+            changed(ues[0]),
+            changed("imsi-0010100000296699"),
+            changed(ues[1]),
+            { "delResources": [deleted] },
+        ]);
+        assert_eq!(told(body).await, 204);
+        await_notifications(&peers, 3).await;
+        let mut to: Vec<_> = drain_notifications(&peers, 4)
+            .await
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        to.sort();
+        let path = |psi: u8| format!("/nsmf-callback/v1/sm-policy-notify/{psi}/update");
+        assert_eq!(to, [path(1), path(2), path(3)], "and not the fourth UE");
         peers.udr.stop().await.ok();
         peers.smf.stop().await.ok();
     }

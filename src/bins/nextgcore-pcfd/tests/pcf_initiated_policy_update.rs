@@ -222,10 +222,7 @@ async fn notify_policy_data_change() {
     // subscription a running PCF holds (#1518), and its rules are pcfd's unit tests.
     let resp = nextgcore_pcfd::handle_policy_data_change_notify(&post(
         nextgcore_pcfd::sbi_path::POLICY_DATA_NOTIFY_PATH,
-        serde_json::json!({
-            "ueId": SUPI,
-            "reportId": format!("/nudr-dr/v2/policy-data/ues/{SUPI}/ue-policy-set"),
-        }),
+        serde_json::json!([{ "ueId": SUPI, "uePolicySet": {} }]),
     ))
     .await;
     assert_eq!(resp.status, 204);
