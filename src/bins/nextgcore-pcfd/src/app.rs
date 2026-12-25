@@ -2269,13 +2269,18 @@ fn resume_ue_policy_deliveries() {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         for (id, generation) in interrupted {
-            // Answered, updated or deleted meanwhile.
-            let Some(assoc) = ue_policy::ue_policy_find(&id).filter(|a| {
-                a.delivery_generation == generation
-                    && a.delivery_state == ue_policy::DeliveryState::Pending
-            }) else {
+            // Updated or deleted meanwhile.
+            let Some(assoc) =
+                ue_policy::ue_policy_find(&id).filter(|a| a.delivery_generation == generation)
+            else {
                 continue;
             };
+            if assoc.delivery_state != ue_policy::DeliveryState::Pending {
+                if assoc.store_pending {
+                    crate::ue_policy_sections::spawn_store(&id);
+                }
+                continue;
+            }
             // It names the callback URI of the process before. A UE that is still away
             // gets a new one.
             unsubscribe_ue_return(&assoc);
@@ -2311,7 +2316,6 @@ fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Va
         return;
     };
     let pti = ue_policy::alloc_pti();
-    let upsc: u16 = 1; // first (only) UE policy section of this association
 
     // Synchronous baseline: the association immediately carries its PTI and a
     // non-empty rule set (the static default). Item E3 may override the rule
@@ -2323,9 +2327,9 @@ fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Va
     let Some(started) = ue_policy::ue_policy_set_delivery(
         pol_asso_id,
         pti,
-        upsc,
+        1,
         Some((mcc.clone(), mnc.clone())),
-        default_rules.clone(),
+        default_rules,
     ) else {
         return;
     };
@@ -2370,18 +2374,18 @@ fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Va
             );
             tokio::time::sleep(delay).await;
         };
-        let rules = ue_policy::resolve_ursp_rules(udr_doc.as_ref());
+        let policy = crate::ue_policy_sections::resolve(&supi, udr_doc.as_ref(), &mcc, &mnc);
         // E3: provision the resolved rules into the per-SUPI UE-policy context
         // (the mapping target; E6 reads it to correlate the COMPLETE/REJECT).
-        ue_policy::provision_context_ursp(&supi, rules.clone());
+        ue_policy::provision_context_ursp(&supi, policy.rules.clone());
         // Re-record the resolved rules (no-op if the association was deleted
         // meanwhile). It starts the delivery generation this task sends for.
-        let Some(generation) = ue_policy::ue_policy_set_delivery(
+        let Some(generation) = ue_policy::ue_policy_start_delivery(
             &id,
             pti,
-            upsc,
+            policy.first_upsc(),
             Some((mcc.clone(), mnc.clone())),
-            rules.clone(),
+            policy.clone(),
         ) else {
             return;
         };
@@ -2391,10 +2395,9 @@ fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Va
             supi,
             generation,
             pti,
-            upsc,
             mcc,
             mnc,
-            rules,
+            policy,
         })
         .await;
     });
@@ -2408,13 +2411,12 @@ struct DeliveryJob {
     supi: String,
     generation: u64,
     pti: u8,
-    upsc: u16,
     mcc: String,
     mnc: String,
-    rules: Vec<ue_policy::UrspRule>,
+    policy: ue_policy::Policy,
 }
 
-/// Encode `rules` as a MANAGE UE POLICY COMMAND (what the UE does not have yet, and
+/// Encode the policy as a MANAGE UE POLICY COMMAND (what the UE does not have yet, and
 /// what it has to delete, #2840), subscribe to the AMF's UPDP notifications, and transfer it over
 /// Namf N1N2 with T3501 running (TS 29.513 §5.6.1.2 steps 12-15). Shared by the
 /// consumer-driven delivery above and the PCF-initiated one (#1261).
@@ -2424,10 +2426,9 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
         supi,
         generation,
         pti,
-        upsc,
         mcc,
         mnc,
-        rules,
+        policy,
     } = job;
     // #1261 review: a newer delivery (a re-evaluation, an update) may have started
     // while this one read the UDR. Its command is the one to send.
@@ -2436,15 +2437,7 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
         return;
     }
     let held = ue_policy::ue_policy_held_sections(&id, &mcc, &mnc);
-    let built = ue_policy::build_manage_ue_policy_delta(
-        pti,
-        upsc,
-        &mcc,
-        &mnc,
-        &rules,
-        ue_policy::MAX_UE_POLICY_PART_CONTENTS,
-        &held,
-    );
+    let built = ue_policy::build_policy_delta(pti, &mcc, &mnc, &policy, &held);
     let (pdu, command) = match built {
         Ok(Some(v)) => v,
         // The UE has every section with these contents, so the delta is empty and
@@ -2458,6 +2451,8 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
                 held.keys().collect::<Vec<_>>()
             );
             ue_policy::ue_policy_update_delivery_state(&id, ue_policy::DeliveryState::Delivered);
+            // #2862: the UDR may have been down for all of the last delivery's tries.
+            crate::ue_policy_sections::spawn_store_if_behind(&id);
             return;
         }
         Err(e) => {
@@ -3060,7 +3055,12 @@ pub async fn handle_ue_policy_n1_notify(pol_asso_id: &str, request: &SbiRequest)
     // provisioned set visible — which means the association's rules and the context
     // store disagree, and the UE now holds a section the PCF cannot describe.
     if let ue_policy::UePolicyResultOutcome::Delivered(upsc) = &outcome {
-        if let Some(supi) = ue_policy::ue_policy_find(pol_asso_id).map(|a| a.supi) {
+        crate::ue_policy_sections::spawn_store(pol_asso_id);
+        // Provisioned sections (#2862) are sent as they are: there are no rules.
+        if let Some(supi) = ue_policy::ue_policy_find(pol_asso_id)
+            .filter(|a| a.sections.is_empty())
+            .map(|a| a.supi)
+        {
             let installed_rules = ue_policy::context_ursp_for(&supi);
             if installed_rules.is_empty() {
                 log::warn!(
@@ -3217,6 +3217,9 @@ pub async fn handle_ue_policy_update(pol_asso_id: &str, request: &SbiRequest) ->
             Ok(container) => {
                 let outcome = ue_policy::apply_ue_policy_ul_container(pol_asso_id, &container);
                 log::info!("[{pol_asso_id}] UE policy update: uePolDelResult -> {outcome:?}");
+                if matches!(outcome, ue_policy::UePolicyResultOutcome::Delivered(_)) {
+                    crate::ue_policy_sections::spawn_store(pol_asso_id);
+                }
                 delivery_outcome = Some(format!("{outcome:?}"));
             }
             Err(e) => {
@@ -4548,30 +4551,29 @@ async fn reevaluate_ue_policy(
             return false;
         }
     };
-    let rules = ue_policy::resolve_ursp_rules(doc.as_ref());
-    if rules == assoc.rules {
-        log::debug!("[{id}] UE policy re-evaluation: unchanged");
-        return false;
-    }
-    log::info!("[{id}] UE policy re-evaluation: the URSP changed; delivering it to the UE");
     // The PLMN the association's section was built for (TS 24.501 D.6.2). None
     // means the AMF named no serving PLMN, so there is no section to replace.
     let Some((mcc, mnc)) = assoc.plmn.clone() else {
         log::warn!("[{id}] UE policy re-evaluation: no serving PLMN known; not delivering");
         return false;
     };
-    let upsc = assoc.upsc.max(1);
+    let policy = crate::ue_policy_sections::resolve(&supi, doc.as_ref(), &mcc, &mnc);
+    if policy.rules == assoc.rules && policy.sections == assoc.sections {
+        log::debug!("[{id}] UE policy re-evaluation: unchanged");
+        return false;
+    }
+    log::info!("[{id}] UE policy re-evaluation: the URSP changed; delivering it to the UE");
     // A fresh PTI: a new UE policy delivery procedure (TS 24.501 D.1.2).
     let pti = ue_policy::alloc_pti();
-    ue_policy::provision_context_ursp(&supi, rules.clone());
+    ue_policy::provision_context_ursp(&supi, policy.rules.clone());
     // A new delivery generation: the T3501 loop of the delivery this replaces
     // stops at its next expiry instead of retransmitting the old URSP.
-    let Some(generation) = ue_policy::ue_policy_set_delivery(
+    let Some(generation) = ue_policy::ue_policy_start_delivery(
         &id,
         pti,
-        upsc,
+        policy.first_upsc(),
         Some((mcc.clone(), mnc.clone())),
-        rules.clone(),
+        policy.clone(),
     ) else {
         return false;
     };
@@ -4580,10 +4582,9 @@ async fn reevaluate_ue_policy(
         supi,
         generation,
         pti,
-        upsc,
         mcc,
         mnc,
-        rules,
+        policy,
     }));
     true
 }

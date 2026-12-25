@@ -255,6 +255,23 @@ fn encode_plmn_bcd(plmn: &PlmnId) -> NasResult<[u8; 3]> {
     ])
 }
 
+/// A UPSI on its own (§D.1.1): the PLMN of Figure D.6.2.3 and the UPSC of Figure
+/// D.6.2.5. TS 29.519 names the sections in the UDR by it.
+pub fn encode_upsi(plmn: &PlmnId, upsc: u16) -> NasResult<[u8; 5]> {
+    let [a, b, c] = encode_plmn_bcd(plmn)?;
+    let [d, e] = upsc.to_be_bytes();
+    Ok([a, b, c, d, e])
+}
+
+/// The inverse of [`encode_upsi`].
+pub fn decode_upsi(upsi: &[u8]) -> NasResult<(PlmnId, u16)> {
+    let mut r = Reader::new(upsi);
+    let plmn = decode_plmn_bcd(r.take(3)?)?;
+    let upsc = r.u16()?;
+    r.finish("UPSI")?;
+    Ok((plmn, upsc))
+}
+
 /// Strict inverse of [`encode_plmn_bcd`]: non-BCD digits are rejected.
 fn decode_plmn_bcd(b: &[u8]) -> NasResult<PlmnId> {
     debug_assert_eq!(b.len(), 3);
@@ -1141,16 +1158,23 @@ impl Instruction {
         Ok(())
     }
 
+    /// The instruction for section `upsc` with the contents `contents`, the inverse of
+    /// [`Self::section_contents`].
+    pub fn from_section_contents(upsc: u16, contents: &[u8]) -> NasResult<Self> {
+        let mut r = Reader::new(contents);
+        let mut parts = Vec::new();
+        while r.remaining() > 0 {
+            parts.push(UePolicyPart::decode_one(&mut r)?);
+        }
+        r.finish("instruction")?;
+        Ok(Self { upsc, parts })
+    }
+
     fn decode_one(r: &mut Reader) -> NasResult<Self> {
         let instr_len = usize::from(r.u16()?);
         let mut instr = Reader::new(r.take(instr_len)?);
         let upsc = instr.u16()?;
-        let mut parts = Vec::new();
-        while instr.remaining() > 0 {
-            parts.push(UePolicyPart::decode_one(&mut instr)?);
-        }
-        instr.finish("instruction")?;
-        Ok(Self { upsc, parts })
+        Self::from_section_contents(upsc, instr.take(instr.remaining())?)
     }
 }
 
@@ -2076,6 +2100,33 @@ mod tests {
             os_ids: vec![[0u8; 16]; 16],
         };
         assert!(too_many.encode().is_err());
+    }
+
+    #[test]
+    fn a_upsi_and_section_contents_roundtrip_2862() {
+        let upsi = encode_upsi(&plmn_001_01(), 0x0102).unwrap();
+        assert_eq!(upsi, [0x00, 0xF1, 0x10, 0x01, 0x02]);
+        let (plmn, upsc) = decode_upsi(&upsi).unwrap();
+        assert_eq!((plmn.mcc, plmn.mnc_len, upsc), ([0, 0, 1], 2, 0x0102));
+        for bad in [
+            &upsi[..4],
+            &[0x00, 0xF1, 0x10, 0, 1, 2],
+            &[0xAA, 0xF1, 0x10, 0, 1],
+        ] {
+            assert!(decode_upsi(bad).is_err(), "{bad:?}");
+        }
+
+        let section = Instruction {
+            upsc: 7,
+            parts: vec![UePolicyPart::ursp(&[catch_all_rule()]).unwrap()],
+        };
+        let contents = section.section_contents().unwrap();
+        assert_eq!(
+            Instruction::from_section_contents(7, &contents).unwrap(),
+            section
+        );
+        let cut = &contents[..contents.len() - 1];
+        assert!(Instruction::from_section_contents(7, cut).is_err());
     }
 
     #[test]

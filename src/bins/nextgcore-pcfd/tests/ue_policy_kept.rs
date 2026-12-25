@@ -1,11 +1,16 @@
 //! #2863: the UE policy associations are there again after the PCF process was
 //! killed and started anew. The real pcfd runs on a state file, against one peer that
 //! plays the NRF, the UDR and the AMF.
+//!
+//! #2862: what the UE has confirmed is stored in its UePolicySet, and the sections an
+//! operator provisions there are delivered.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use nextgcore_nas::fiveg::ue_policy as nas_updp;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
@@ -22,6 +27,12 @@ struct Seen {
     port: u16,
     /// The UePolicySet of the subscriber; `None`: 404.
     document: Option<Value>,
+    /// The changes of it: method, content type, body.
+    changes: Vec<(String, String, Value)>,
+    /// How often it was read.
+    reads: usize,
+    /// How many changes the UDR refuses with a 503.
+    refuses: usize,
     /// The MANAGE UE POLICY COMMANDs, decoded.
     commands: Vec<nas_updp::ManageUePolicyCommand>,
     /// The callback URIs the PCF gave: UE policy answers, the UE's return, and policy
@@ -58,6 +69,19 @@ fn profile(nf: &str, service: &str, port: u16) -> Value {
     })
 }
 
+/// A merge patch without removals, which the PCF sends none of.
+fn merge(document: &mut Value, patch: &Value) {
+    match (document.as_object_mut(), patch) {
+        (Some(members), Value::Object(changed)) => {
+            for (name, value) in changed {
+                assert!(!value.is_null(), "{name} is not nullable");
+                merge(members.entry(name).or_insert(Value::Null), value);
+            }
+        }
+        _ => *document = patch.clone(),
+    }
+}
+
 fn answer(peer: &Peer, req: &SbiRequest) -> SbiResponse {
     let mut seen = peer.lock().unwrap();
     let path = req.header.uri.split('?').next().unwrap_or("").to_string();
@@ -89,10 +113,31 @@ fn answer(peer: &Peer, req: &SbiRequest) -> SbiResponse {
             json_answer(201, body).with_header("Location", format!("{SUBS}/1"))
         }
         (_, p) if p.starts_with(SUBS) => SbiResponse::with_status(204),
-        ("GET", p) if p.starts_with(UES) && p.ends_with("/ue-policy-set") => match &seen.document {
-            Some(doc) => json_answer(200, doc.clone()),
-            None => SbiResponse::with_status(404),
-        },
+        ("GET", p) if p.starts_with(UES) && p.ends_with("/ue-policy-set") => {
+            seen.reads += 1;
+            match &seen.document {
+                Some(doc) => json_answer(200, doc.clone()),
+                None => SbiResponse::with_status(404),
+            }
+        }
+        ("PUT" | "PATCH", p) if p.starts_with(UES) && p.ends_with("/ue-policy-set") => {
+            if seen.refuses > 0 {
+                seen.refuses -= 1;
+                return SbiResponse::with_status(503);
+            }
+            let method = req.header.method.clone();
+            let kind = req.http.get_header("content-type").cloned();
+            if method == "PUT" {
+                seen.document = Some(body.clone());
+            } else {
+                merge(
+                    seen.document.as_mut().expect("a PATCH is for a document"),
+                    &body,
+                );
+            }
+            seen.changes.push((method, kind.unwrap_or_default(), body));
+            SbiResponse::with_status(204)
+        }
         ("POST", p) if p.ends_with("/n1-n2-messages/subscriptions") => {
             seen.n1_uri = uri_of("n1NotifyCallbackUri");
             json_answer(201, json!({"n1n2NotifySubscriptionId": "1"}))
@@ -131,7 +176,17 @@ async fn start_peer() -> (Peer, SbiServer) {
     let state = peer.clone();
     let (server, addr) = nextgcore_sbi::test_support::sbi_server_on_free_port(move |req| {
         let answered = answer(&state, &req);
-        async move { answered }
+        // The PCF hears of a change it makes itself, and before it has the answer.
+        let path = req.header.uri.clone();
+        let told = (path.starts_with(UES) && req.header.method != "GET" && answered.status == 204)
+            .then(|| state.lock().unwrap().data_uri.clone());
+        async move {
+            if let Some(uri) = told {
+                let ue = path[UES.len()..].split('/').next().unwrap_or_default();
+                send(&uri, "POST", &json!({ "ueId": ue })).await;
+            }
+            answered
+        }
     })
     .await;
     peer.lock().unwrap().port = addr.port();
@@ -165,6 +220,7 @@ async fn start_pcf(peer: &Peer, state: &Path) -> NfProcess {
                 .arg(state)
                 .env("NEXTGCORE_SBI_PROFILE", "dev")
                 .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
+                .env("PCF_T3501_SECS", "1")
                 .env("PCF_METRICS_PORT", "0");
         })
         .await;
@@ -199,8 +255,30 @@ async fn send(uri: &str, method: &str, body: &Value) -> SbiResponse {
 /// The UE's MANAGE UE POLICY COMPLETE for `pti`, as amfd sends it. A URI the process
 /// before gave is used at the port of this one: in a deployment the address stays.
 async fn ue_accepts(uri: &str, nf: &NfProcess, pti: u8) -> u16 {
-    let path = uri.splitn(4, '/').nth(3).expect("a path");
     let pdu = nas_updp::ManageUePolicyComplete { pti }.encode().unwrap();
+    ue_answers(uri, nf, pdu).await
+}
+
+/// The UE's MANAGE UE POLICY COMMAND REJECT, for section `upsc`.
+async fn ue_refuses(uri: &str, nf: &NfProcess, pti: u8, upsc: u16) -> u16 {
+    let result = nas_updp::UePolicySectionManagementResult {
+        subresults: vec![nas_updp::UePolicySectionManagementSubresult {
+            plmn_id: nextgcore_nas::common::types::PlmnId::new([0, 0, 1], [0, 1, 0], 2),
+            results: vec![nas_updp::UePolicyResult {
+                upsc,
+                failed_instruction_order: 1,
+                cause: nas_updp::UE_POLICY_CAUSE_PROTOCOL_ERROR_UNSPECIFIED,
+            }],
+        }],
+    };
+    let pdu = nas_updp::ManageUePolicyCommandReject { pti, result }
+        .encode()
+        .unwrap();
+    ue_answers(uri, nf, pdu).await
+}
+
+async fn ue_answers(uri: &str, nf: &NfProcess, pdu: Vec<u8>) -> u16 {
+    let path = uri.splitn(4, '/').nth(3).expect("a path");
     let req = nextgcore_amfd::namf_server::build_n1_message_notify_request(
         &format!("/{path}"),
         Some("1"),
@@ -257,15 +335,32 @@ fn commands(n: usize) -> impl Fn(&Seen) -> bool {
 
 /// A UE policy association for `supi`: its path.
 async fn registers(nf: &NfProcess, supi: &str) -> String {
-    let created = send(
-        &urls(nf, "/npcf-ue-policy-control/v1/policies"),
-        "POST",
-        &json!({
-            "notificationUri": "http://127.0.0.1:9/callback", "supi": supi, "suppFeat": "0",
-            "guami": {"plmnId": {"mcc": "001", "mnc": "01"}, "amfId": "020040"},
-        }),
-    )
-    .await;
+    registers_with(nf, supi, &[]).await
+}
+
+/// The same for a UE that reports the sections `upscs`.
+async fn registers_with(nf: &NfProcess, supi: &str, upscs: &[u16]) -> String {
+    let mut request = json!({
+        "notificationUri": "http://127.0.0.1:9/callback", "supi": supi, "suppFeat": "0",
+        "guami": {"plmnId": {"mcc": "001", "mnc": "01"}, "amfId": "020040"},
+    });
+    if !upscs.is_empty() {
+        let sublist = nas_updp::UpsiSublist {
+            plmn_id: nextgcore_nas::common::types::PlmnId::new([0, 0, 1], [0, 1, 0], 2),
+            upscs: upscs.to_vec(),
+        };
+        let indication = nas_updp::UeStateIndication {
+            pti: 0,
+            upsi_list: nas_updp::UpsiList {
+                sublists: vec![sublist],
+            },
+            classmark: Default::default(),
+            os_ids: Vec::new(),
+        };
+        request["uePolReq"] = BASE64.encode(indication.encode().unwrap()).into();
+    }
+    let policies = urls(nf, "/npcf-ue-policy-control/v1/policies");
+    let created = send(&policies, "POST", &request).await;
     assert_eq!(created.status, 201, "{:?}", created.http.content);
     created
         .http
@@ -402,6 +497,318 @@ async fn an_interrupted_delivery_starts_again_2863() {
         let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0, "the file holds callback tokens: {mode:o}");
     }
+    drop(nf);
+    server.stop().await.ok();
+    let _ = std::fs::remove_dir_all(state.parent().unwrap());
+}
+
+/// The UPSI of section `upsc` of 001-01, as the UDR names it.
+fn upsi(upsc: u16) -> String {
+    let plmn = nextgcore_nas::common::types::PlmnId::new([0, 0, 1], [0, 1, 0], 2);
+    BASE64.encode(nas_updp::encode_upsi(&plmn, upsc).unwrap())
+}
+
+/// The contents of section `i` of command `n`, as the UDR has them.
+fn contents(peer: &Peer, n: usize, i: usize) -> String {
+    let seen = peer.lock().unwrap();
+    let section = &seen.commands[n].list.sublists[0].instructions[i];
+    BASE64.encode(section.section_contents().unwrap())
+}
+
+/// An operator's section `upsc`, which is no URSP: its contents, and as a member of
+/// `uePolicySections`.
+fn operators_section(upsc: u16) -> (nas_updp::Instruction, String, Value) {
+    let part = nas_updp::UePolicyPart {
+        part_type: nas_updp::UePolicyPartType::Andsp,
+        contents: vec![1, 2, 3],
+    };
+    let instruction = nas_updp::Instruction {
+        upsc,
+        parts: vec![part],
+    };
+    let info = BASE64.encode(instruction.section_contents().unwrap());
+    let member = json!({"upsi": upsi(upsc), "uePolicySectionInfo": info});
+    (instruction, info, member)
+}
+
+/// The operator changes the document, and the UDR tells the PCF.
+async fn provisions(
+    peer: &Peer,
+    supi: &str,
+    change: impl FnOnce(&mut serde_json::Map<String, Value>),
+) {
+    let data_uri = {
+        let mut seen = peer.lock().unwrap();
+        change(seen.document.as_mut().unwrap().as_object_mut().unwrap());
+        seen.data_uri.clone()
+    };
+    send(&data_uri, "POST", &json!({"ueId": supi})).await;
+}
+
+/// Each delivery the UE confirms is stored: a PUT when there is no document, a PATCH
+/// when there is one. A refusal is not stored, and the PCF does not take its own sections for an operator's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_delivered_sections_are_stored_2862() {
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    let (peer, server) = start_peer().await;
+    let state = state_file("stored");
+    let supi = "imsi-001010000028621";
+    let nf = start_pcf(&peer, &state).await;
+    let uri = |peer: &Peer| peer.lock().unwrap().n1_uri.clone();
+    let changes = |n: usize| move |s: &Seen| s.changes.len() >= n;
+
+    // No document: the static default, which the UE refuses, then accepts.
+    let association = registers(&nf, supi).await;
+    eventually(&peer, "the default policy", commands(1)).await;
+    ue_refuses(&uri(&peer), &nf, pti(&peer, 0), 1).await;
+    let update = json!({"triggers": ["UE_POLICY"]});
+    let path = urls(&nf, &format!("{association}/update"));
+    assert_eq!(send(&path, "POST", &update).await.status, 200);
+    eventually(&peer, "the default policy again", commands(2)).await;
+    assert!(
+        peer.lock().unwrap().changes.is_empty(),
+        "nothing after a reject"
+    );
+    // The UDR does not take it at first.
+    peer.lock().unwrap().refuses = 1;
+    ue_accepts(&uri(&peer), &nf, pti(&peer, 1)).await;
+    eventually(&peer, "the first document", changes(1)).await;
+    let default = json!({
+        "uePolicySections": {upsi(1): {"upsi": upsi(1), "uePolicySectionInfo": contents(&peer, 1, 0)}},
+        "upsis": [upsi(1)],
+    });
+    {
+        let seen = peer.lock().unwrap();
+        assert_eq!(seen.changes[0].0, "PUT");
+        assert_eq!(seen.document, Some(default.clone()));
+    }
+
+    // The PCF has been told of its own change, which is no news for the UE.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(peer.lock().unwrap().commands.len(), 2, "not its own change");
+
+    // An operator's rules.
+    provisions(&peer, supi, |d| {
+        d.insert("urspRules".into(), rules_for("video")["urspRules"].clone());
+    })
+    .await;
+    eventually(&peer, "the operator's rules", commands(3)).await;
+    assert_eq!(
+        sections(&peer, 2, "video"),
+        [(1, true)],
+        "not its own change"
+    );
+    ue_accepts(&uri(&peer), &nf, pti(&peer, 2)).await;
+    eventually(&peer, "the second document", changes(2)).await;
+    let video = json!({upsi(1): {"upsi": upsi(1), "uePolicySectionInfo": contents(&peer, 2, 0)}});
+    {
+        let seen = peer.lock().unwrap();
+        let (method, kind, body) = &seen.changes[1];
+        assert_eq!(
+            (method.as_str(), kind.as_str()),
+            ("PATCH", "application/merge-patch+json")
+        );
+        assert_eq!(
+            *body,
+            json!({"uePolicySections": video, "upsis": [upsi(1)]})
+        );
+    }
+
+    // The PCF has started anew, and the operator takes the rules back: what is left in
+    // the document are the PCF's own sections, and the default applies again.
+    drop(nf);
+    let nf = start_pcf(&peer, &state).await;
+    provisions(&peer, supi, |d| {
+        d.remove("urspRules");
+    })
+    .await;
+    eventually(&peer, "the default again", commands(4)).await;
+    assert_eq!(contents(&peer, 3, 0), contents(&peer, 1, 0));
+    ue_accepts(&uri(&peer), &nf, pti(&peer, 3)).await;
+    eventually(&peer, "the document of the default", |s| {
+        s.document == Some(default.clone())
+    })
+    .await;
+    drop(nf);
+    server.stop().await.ok();
+    let _ = std::fs::remove_dir_all(state.parent().unwrap());
+}
+
+/// A document with both: the UE gets the rules, and the sections stay the operator's,
+/// one with the code of a delivered section too. They are delivered when the rules go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sections_beside_rules_stay_the_operators_2862() {
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    let (peer, server) = start_peer().await;
+    let state = state_file("both");
+    let nf = start_pcf(&peer, &state).await;
+    let theirs = json!({upsi(1): operators_section(1).2, upsi(7): operators_section(7).2});
+    let mut document = rules_for("video");
+    document["uePolicySections"] = theirs.clone();
+    peer.lock().unwrap().document = Some(document);
+    let supi = "imsi-001010000028623";
+    registers(&nf, supi).await;
+    eventually(&peer, "the rules", commands(1)).await;
+    assert_eq!(sections(&peer, 0, "video"), [(1, true)]);
+    let uri = peer.lock().unwrap().n1_uri.clone();
+    ue_accepts(&uri, &nf, pti(&peer, 0)).await;
+    eventually(&peer, "the list of the UPSIs", |s| !s.changes.is_empty()).await;
+    {
+        let seen = peer.lock().unwrap();
+        let (method, _, body) = &seen.changes[0];
+        assert_eq!(method, "PATCH");
+        assert_eq!(*body, json!({"upsis": [upsi(1), upsi(7)]}));
+        assert_eq!(seen.document.as_ref().unwrap()["uePolicySections"], theirs);
+    }
+
+    provisions(&peer, supi, |d| {
+        d.remove("urspRules");
+    })
+    .await;
+    eventually(&peer, "the operator's sections", commands(2)).await;
+    assert_eq!(sections(&peer, 1, "video"), [(1, false), (7, false)]);
+    let info = operators_section(1).1;
+    assert_eq!(
+        (contents(&peer, 1, 0), contents(&peer, 1, 1)),
+        (info.clone(), info)
+    );
+    let uri = peer.lock().unwrap().n1_uri.clone();
+    ue_accepts(&uri, &nf, pti(&peer, 1)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    {
+        let seen = peer.lock().unwrap();
+        assert_eq!(seen.changes.len(), 1);
+        assert_eq!(seen.document.as_ref().unwrap()["uePolicySections"], theirs);
+    }
+    drop(nf);
+    server.stop().await.ok();
+    let _ = std::fs::remove_dir_all(state.parent().unwrap());
+}
+
+/// The UDR took none of the tries to store. The UE registers again and there is nothing
+/// to send it, but the UDR gets what the UE has; once it has that, it is left in peace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_udr_that_is_behind_catches_up_2862() {
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    let (peer, server) = start_peer().await;
+    let state = state_file("behind");
+    let supi = "imsi-001010000028624";
+    let nf = start_pcf(&peer, &state).await;
+    let association = registers(&nf, supi).await;
+    eventually(&peer, "the default policy", commands(1)).await;
+    let many = usize::MAX;
+    peer.lock().unwrap().refuses = many;
+    let uri = peer.lock().unwrap().n1_uri.clone();
+    ue_accepts(&uri, &nf, pti(&peer, 0)).await;
+    eventually(&peer, "a try", |s| s.refuses < many).await;
+    // The PCF ends without an association, so without a try that is left.
+    let gone = send(&urls(&nf, &association), "DELETE", &json!({})).await;
+    assert_eq!(gone.status, 204);
+    drop(nf);
+    let nf = start_pcf(&peer, &state).await;
+    {
+        let mut seen = peer.lock().unwrap();
+        seen.refuses = 0;
+        assert!(seen.changes.is_empty());
+    }
+
+    let association = registers_with(&nf, supi, &[1]).await;
+    eventually(&peer, "the document", |s| !s.changes.is_empty()).await;
+    {
+        let seen = peer.lock().unwrap();
+        assert_eq!(seen.commands.len(), 1, "the UE has the policy");
+        assert_eq!(seen.changes[0].0, "PUT");
+        assert_eq!(seen.document.as_ref().unwrap()["upsis"], json!([upsi(1)]));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let reads = peer.lock().unwrap().reads;
+    send(&urls(&nf, &association), "DELETE", &json!({})).await;
+    registers_with(&nf, supi, &[1]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    {
+        let seen = peer.lock().unwrap();
+        assert_eq!((seen.commands.len(), seen.changes.len()), (1, 1));
+        assert_eq!(seen.reads, reads + 1, "for the delivery only");
+    }
+    drop(nf);
+    server.stop().await.ok();
+    let _ = std::fs::remove_dir_all(state.parent().unwrap());
+}
+
+/// The sections of an operator are delivered as they are, and stay as they are. Those
+/// that are not well formed are not delivered, nor written over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provisioned_sections_are_delivered_2862() {
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    let (peer, server) = start_peer().await;
+    let state = state_file("provisioned");
+    let nf = start_pcf(&peer, &state).await;
+    let (instruction, info, member) = operators_section(7);
+    let foreign = "AvhRAAE="; // 208-15, UPSC 1
+    let document = json!({
+        "subscCats": ["gold"],
+        "uePolicySections": {
+            upsi(7): member,
+            foreign: {"upsi": foreign, "uePolicySectionInfo": info},
+        },
+    });
+    peer.lock().unwrap().document = Some(document.clone());
+    let supi = "imsi-001010000028622";
+    registers(&nf, supi).await;
+    eventually(&peer, "the operator's section", commands(1)).await;
+    {
+        let seen = peer.lock().unwrap();
+        let sublists = &seen.commands[0].list.sublists;
+        assert_eq!(
+            (sublists.len(), &sublists[0].instructions),
+            (1, &vec![instruction])
+        );
+    }
+    // The operator changes the section, and the UE answers before the PCF hears of it.
+    let mut document = document;
+    document["uePolicySections"][upsi(7)]["uePolicySectionInfo"] = json!("AAQCAQIE");
+    peer.lock().unwrap().document = Some(document.clone());
+    let uri = peer.lock().unwrap().n1_uri.clone();
+    ue_accepts(&uri, &nf, pti(&peer, 0)).await;
+    eventually(&peer, "the list of the UPSIs", |s| s.changes.len() == 1).await;
+    {
+        let seen = peer.lock().unwrap();
+        let (method, _, body) = &seen.changes[0];
+        assert_eq!(method, "PATCH");
+        let listed: std::collections::BTreeSet<_> = body["upsis"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u.as_str().unwrap())
+            .collect();
+        assert_eq!(listed, [upsi(7).as_str(), foreign].into());
+        assert!(
+            body.get("uePolicySections").is_none(),
+            "they are the operator's"
+        );
+        let after = seen.document.as_ref().unwrap();
+        assert_eq!(after["uePolicySections"], document["uePolicySections"]);
+    }
+
+    eventually(&peer, "the section as it is now", commands(2)).await;
+    assert_eq!(contents(&peer, 1, 0), "AAQCAQIE");
+
+    // Half of a section: the default is delivered, and the document left alone.
+    let cut = BASE64.encode(&BASE64.decode(&info).unwrap()[..3]);
+    let bad = json!({"uePolicySections": {upsi(7): {"upsi": upsi(7), "uePolicySectionInfo": cut}}});
+    peer.lock().unwrap().document = Some(bad.clone());
+    let data_uri = peer.lock().unwrap().data_uri.clone();
+    send(&data_uri, "POST", &json!({"ueId": supi})).await;
+    eventually(&peer, "the default", commands(3)).await;
+    assert_eq!(
+        sections(&peer, 2, "internet"),
+        [(1, true), (7, false)],
+        "in place of section 7"
+    );
+    let uri = peer.lock().unwrap().n1_uri.clone();
+    ue_accepts(&uri, &nf, pti(&peer, 2)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(peer.lock().unwrap().document, Some(bad));
     drop(nf);
     server.stop().await.ok();
     let _ = std::fs::remove_dir_all(state.parent().unwrap());

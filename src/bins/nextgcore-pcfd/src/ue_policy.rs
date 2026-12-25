@@ -356,6 +356,13 @@ pub struct UePolicyAssociation {
     /// #1937: the verified identity of the AMF that created the association
     /// (`nextgcore_sbi::owner_binding`); only it may read, update or delete it.
     pub owner: Option<String>,
+    /// The sections of the policy, when an operator has provisioned them in the UDR as
+    /// they are (#2862); `rules` is empty then.
+    #[serde(default)]
+    pub sections: Vec<PolicySection>,
+    /// The UE has confirmed sections that the UDR was not told of yet (#2862).
+    #[serde(default)]
+    pub store_pending: bool,
     /// #1992: when a restored association without an owner is removed.
     #[serde(default)]
     pub ownerless_until: Option<i64>,
@@ -564,6 +571,8 @@ pub fn ue_policy_add(supi: &str, notification_uri: &str, supp_feat: &str) -> UeP
         connectivity_subscription_id: None,
         delivery_generation: 0,
         owner: None,
+        sections: Vec::new(),
+        store_pending: false,
         ownerless_until: None,
         callback_tokens: UePolicyCallbackTokens::mint(),
     };
@@ -595,13 +604,7 @@ pub fn ue_policy_remove(pol_asso_id: &str) -> bool {
     removed
 }
 
-/// Record the delivery parameters (PTI, UPSC, PLMN, rules) chosen for an
-/// association, leaving `delivery_state = Pending`, and start a new delivery
-/// generation, which it returns. No-op (`None`) if the association was already
-/// deleted (cancel-on-delete).
-///
-/// A command parked for a CM-IDLE UE belongs to the delivery this one replaces,
-/// so it is dropped (#1261 review): a later wake-up must not send it.
+/// [`ue_policy_start_delivery`] for a policy made of URSP rules.
 pub fn ue_policy_set_delivery(
     pol_asso_id: &str,
     pti: u8,
@@ -609,13 +612,31 @@ pub fn ue_policy_set_delivery(
     plmn: Option<(String, String)>,
     rules: Vec<UrspRule>,
 ) -> Option<u64> {
+    ue_policy_start_delivery(pol_asso_id, pti, upsc, plmn, Policy::of_rules(rules))
+}
+
+/// Record the delivery parameters (PTI, UPSC, PLMN, policy) chosen for an
+/// association, leaving `delivery_state = Pending`, and start a new delivery
+/// generation, which it returns. No-op (`None`) if the association was already
+/// deleted (cancel-on-delete).
+///
+/// A command parked for a CM-IDLE UE belongs to the delivery this one replaces,
+/// so it is dropped (#1261 review): a later wake-up must not send it.
+pub fn ue_policy_start_delivery(
+    pol_asso_id: &str,
+    pti: u8,
+    upsc: u16,
+    plmn: Option<(String, String)>,
+    policy: Policy,
+) -> Option<u64> {
     let generation = {
         let mut m = ue_policy_store().lock().ok()?;
         let a = m.get_mut(pol_asso_id)?;
         a.pti = pti;
         a.upsc = upsc;
         a.plmn = plmn;
-        a.rules = rules;
+        a.rules = policy.rules;
+        a.sections = policy.sections;
         a.delivery_state = DeliveryState::Pending;
         a.command = Vec::new();
         a.delivery_generation += 1;
@@ -684,11 +705,25 @@ pub fn ue_policy_mark_delivered(pol_asso_id: &str, upsc: u16) {
         if let Some(a) = m.get_mut(pol_asso_id) {
             a.delivery_state = DeliveryState::Delivered;
             a.installed_upsc = Some(upsc);
+            a.store_pending = true;
             changed();
         }
     }
     record_command_result(pol_asso_id, &[]);
     ue_policy_drop_parked_delivery(pol_asso_id);
+}
+
+/// The UDR has the sections that delivery `generation` brought to the UE (#2862).
+pub(crate) fn ue_policy_set_stored(pol_asso_id: &str, generation: u64) {
+    if let Ok(mut m) = ue_policy_store().lock() {
+        if let Some(a) = m
+            .get_mut(pol_asso_id)
+            .filter(|a| a.delivery_generation == generation)
+        {
+            a.store_pending = false;
+            changed();
+        }
+    }
 }
 
 // --- Wave-6 E4: URSP delivery command builder (TS 24.501 Annex D / 24.526) ---
@@ -1357,6 +1392,36 @@ impl TryFrom<String> for SectionContent {
     }
 }
 
+/// A section of a UE policy, ready to be sent.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PolicySection {
+    pub upsc: u16,
+    pub content: SectionContent,
+}
+
+/// The policy to deliver to a UE: the URSP rules this PCF makes sections of, or the
+/// sections an operator has provisioned (#2862). One of the two is empty.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Policy {
+    pub rules: Vec<UrspRule>,
+    pub sections: Vec<PolicySection>,
+}
+
+impl Policy {
+    /// A policy of these rules.
+    pub fn of_rules(rules: Vec<UrspRule>) -> Self {
+        Self {
+            rules,
+            sections: Vec::new(),
+        }
+    }
+
+    /// The code of its first section. Sections made of rules are numbered from 1.
+    pub fn first_upsc(&self) -> u16 {
+        self.sections.first().map_or(1, |s| s.upsc)
+    }
+}
+
 /// What a command does to one section (#2840): writes `content`, or deletes the
 /// section (`None`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1412,6 +1477,23 @@ pub fn ue_policy_held_sections(
             let reported = assoc.reported_upsis.contains(upsi);
             (upsi.2, content.clone().filter(|_| reported))
         })
+        .collect()
+}
+
+/// The sections of PLMN `mcc`-`mnc` that `supi`'s UE has, by the last command it
+/// confirmed and what it reported; `None`: the contents are not known.
+pub(crate) fn sections_at_ue(
+    supi: &str,
+    mcc: &str,
+    mnc: &str,
+) -> std::collections::BTreeMap<u16, Option<SectionContent>> {
+    let records = section_records().lock().unwrap_or_else(|e| e.into_inner());
+    records
+        .get(supi)
+        .into_iter()
+        .flatten()
+        .filter(|((m, n, _), _)| m == mcc && n == mnc)
+        .map(|(upsi, content)| (upsi.2, content.clone()))
         .collect()
 }
 
@@ -1844,6 +1926,41 @@ pub fn build_manage_ue_policy_delta(
     max_part_contents: usize,
     held: &std::collections::BTreeMap<u16, Option<SectionContent>>,
 ) -> Result<Option<(Vec<u8>, Vec<SectionChange>)>, String> {
+    let sections = sections_of_rules(first_upsc, rules, max_part_contents)?;
+    build_delta(pti, mcc, mnc, sections, held)
+}
+
+/// [`build_manage_ue_policy_delta`] for a [`Policy`], whatever it is made of.
+pub fn build_policy_delta(
+    pti: u8,
+    mcc: &str,
+    mnc: &str,
+    policy: &Policy,
+    held: &std::collections::BTreeMap<u16, Option<SectionContent>>,
+) -> Result<Option<(Vec<u8>, Vec<SectionChange>)>, String> {
+    let sections = if policy.sections.is_empty() {
+        sections_of_rules(
+            policy.first_upsc(),
+            &policy.rules,
+            MAX_UE_POLICY_PART_CONTENTS,
+        )?
+    } else {
+        policy
+            .sections
+            .iter()
+            .map(|s| nas_updp::Instruction::from_section_contents(s.upsc, &s.content.0))
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    build_delta(pti, mcc, mnc, sections, held)
+}
+
+/// The sections that hold `rules`, each with a code from `first_upsc` upward.
+fn sections_of_rules(
+    first_upsc: u16,
+    rules: &[UrspRule],
+    max_part_contents: usize,
+) -> Result<Vec<nas_updp::Instruction>, String> {
     if rules.is_empty() {
         return Err("no URSP rules to deliver".into());
     }
@@ -1885,10 +2002,7 @@ pub fn build_manage_ue_policy_delta(
         groups.push(current);
     }
 
-    let plmn_id = parse_plmn(mcc, mnc)?;
-    let mut instructions = Vec::with_capacity(groups.len());
-    let mut changes = Vec::with_capacity(groups.len());
-    let mut policy = Vec::with_capacity(groups.len());
+    let mut sections = Vec::with_capacity(groups.len());
     for (i, group) in groups.iter().enumerate() {
         // A distinct UPSC per section, which is what makes them separately
         // installable, separately confirmable and separately deletable (D.2.1.3).
@@ -1900,12 +2014,29 @@ pub fn build_manage_ue_policy_delta(
         let upsc = first_upsc
             .checked_add(u16::try_from(i).map_err(|_| "too many UE policy sections")?)
             .ok_or("UE policy section codes would wrap past 65535")?;
-        policy.push(upsc);
         let part = nas_updp::UePolicyPart::ursp(group).map_err(|e| e.to_string())?;
-        let instruction = nas_updp::Instruction {
+        sections.push(nas_updp::Instruction {
             upsc,
             parts: vec![part],
-        };
+        });
+    }
+    Ok(sections)
+}
+
+/// The command that brings a UE with the sections `held` to `sections`.
+fn build_delta(
+    pti: u8,
+    mcc: &str,
+    mnc: &str,
+    sections: Vec<nas_updp::Instruction>,
+    held: &std::collections::BTreeMap<u16, Option<SectionContent>>,
+) -> Result<Option<(Vec<u8>, Vec<SectionChange>)>, String> {
+    let plmn_id = parse_plmn(mcc, mnc)?;
+    let policy: Vec<u16> = sections.iter().map(|s| s.upsc).collect();
+    let mut instructions = Vec::with_capacity(sections.len());
+    let mut changes = Vec::with_capacity(sections.len());
+    for instruction in sections {
+        let upsc = instruction.upsc;
         let content = Some(SectionContent(
             instruction.section_contents().map_err(|e| e.to_string())?,
         ));
@@ -1961,7 +2092,10 @@ pub fn build_manage_ue_policy_command(
 
 /// Parse an MCC/MNC decimal string pair into a NAS [`PlmnId`] (MCC is always 3
 /// digits; MNC is 2 or 3 digits, TS 23.003 §2.2).
-fn parse_plmn(mcc: &str, mnc: &str) -> Result<nextgcore_nas::common::types::PlmnId, String> {
+pub(crate) fn parse_plmn(
+    mcc: &str,
+    mnc: &str,
+) -> Result<nextgcore_nas::common::types::PlmnId, String> {
     fn digits<const N: usize>(s: &str, label: &str) -> Result<[u8; N], String> {
         let ds: Vec<u8> = s
             .chars()

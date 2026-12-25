@@ -2725,7 +2725,7 @@ pub async fn pcf_udr_get_ue_policy_set_from(
     let resp = client
         .get(&path)
         .await
-        .map_err(|e| UdrError::NoAnswer(format!("nudr-dr ue-policy-set GET failed: {e}")))?;
+        .map_err(|e| no_ue_policy_answer("GET", &e))?;
     match resp.status {
         200 => {
             let body = resp.http.content.ok_or("empty ue-policy-set body")?;
@@ -2734,10 +2734,65 @@ pub async fn pcf_udr_get_ue_policy_set_from(
             Ok(Some(json))
         }
         404 => {
-            log::warn!("nudr-dr returned 404 for ue-policy-set SUPI {supi}; using static defaults");
+            log::info!("nudr-dr has no ue-policy-set for this UE");
             Ok(None)
         }
         other => Err(UdrError::Status(other)),
+    }
+}
+
+/// Logged by the callers, so with the kind of the error only: its text can have the URI,
+/// which has the SUPI.
+fn no_ue_policy_answer(what: &str, error: &nextgcore_sbi::error::SbiError) -> UdrError {
+    let kind = nextgcore_sbi::log_redact::SendFailure::of(error);
+    UdrError::NoAnswer(format!("nudr-dr ue-policy-set {what} failed: {kind}"))
+}
+
+/// How [`pcf_udr_change_ue_policy_set`] changes a document.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DocumentChange {
+    /// The document is to be this one.
+    Put(serde_json::Value),
+    /// A merge patch of it (RFC 7396).
+    Patch(serde_json::Value),
+}
+
+/// Change the UePolicySet of `supi` in the UDR (#2862, TS 29.519 §5.2.4.3): `change` is
+/// given the document, `None` when there is none, and answers what to do, `None` for
+/// nothing. `Ok` without a UDR too: there is nothing to keep then.
+pub async fn pcf_udr_change_ue_policy_set(
+    supi: &str,
+    change: impl FnOnce(Option<&serde_json::Value>) -> Option<DocumentChange>,
+) -> Result<(), UdrError> {
+    let late = |_| UdrError::NoAnswer("the UDR gave no answer in time".to_string());
+    let Some(ep) = Box::pin(discover_create_udr()).await? else {
+        return Ok(());
+    };
+    let read = pcf_udr_get_ue_policy_set_from(&ep, supi);
+    let document = tokio::time::timeout(UDR_CREATE_READ_TIMEOUT, read)
+        .await
+        .map_err(late)??;
+    let path = format!(
+        "/nudr-dr/v2/policy-data/ues/{}/ue-policy-set",
+        percent_encode(supi),
+    );
+    let request = match change(document.as_ref()) {
+        None => return Ok(()),
+        Some(DocumentChange::Put(document)) => nextgcore_sbi::message::SbiRequest::put(&path)
+            .with_body(document.to_string(), "application/json"),
+        Some(DocumentChange::Patch(patch)) => nextgcore_sbi::message::SbiRequest::patch(&path)
+            .with_body(patch.to_string(), "application/merge-patch+json"),
+    };
+    let client = client_for(&ep, NfType::Udr);
+    let answer = tokio::time::timeout(UDR_CREATE_READ_TIMEOUT, client.send_request(request))
+        .await
+        .map_err(late)?
+        .map_err(|e| no_ue_policy_answer("change", &e))?;
+    match answer.status {
+        200..=299 => Ok(()),
+        other => Err(UdrError::Other(format!(
+            "the UDR answered the change of the ue-policy-set {other}"
+        ))),
     }
 }
 
@@ -3377,6 +3432,14 @@ mod tests {
     ///
     /// REVERT-VERIFIED: with the helper's scheme check accepting `https`
     /// ("the apiRoot of .."), the https case does not panic and this fails.
+    #[test]
+    fn a_ue_policy_read_or_write_that_fails_does_not_name_the_ue_2862() {
+        let uri = "/nudr-dr/v2/policy-data/ues/imsi-001010000002862/ue-policy-set";
+        let error = nextgcore_sbi::error::SbiError::ClientError(uri.to_string());
+        let why = no_ue_policy_answer("change", &error).to_string();
+        assert!(why.contains("transport") && !why.contains("imsi"), "{why}");
+    }
+
     #[test]
     fn the_resource_uri_expectation_checks_both_branches_2237() {
         let path = "/npcf-smpolicycontrol/v1/sm-policies/7";

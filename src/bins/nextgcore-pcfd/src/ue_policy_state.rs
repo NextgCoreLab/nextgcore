@@ -22,6 +22,7 @@ use crate::ue_policy::{
     provision_context_ursp, section_records, ue_policy_remove, ue_policy_store, DeliveryState,
     SectionContent, UePolicyAssociation, NEXT_PTI,
 };
+use crate::ue_policy_sections::{stored, StoredSections};
 
 /// The version of the document. A new member needs no new one.
 const VERSION: u64 = 1;
@@ -37,8 +38,8 @@ fn store() -> &'static RwLock<StateStore> {
     STORE.get_or_init(|| RwLock::new(StateStore::disabled()))
 }
 
-/// The deliveries that were not over when the process ended: `(polAssoId, delivery
-/// generation)`.
+/// The deliveries that were not over when the process ended, or whose result the UDR was
+/// not told of: `(polAssoId, delivery generation)`.
 fn interrupted() -> &'static Mutex<Vec<(String, u64)>> {
     static LIST: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
     &LIST
@@ -52,6 +53,13 @@ struct HeldSection {
     mnc: String,
     upsc: u16,
     content: Option<SectionContent>,
+}
+
+/// The sections in a UePolicySet that this PCF has written.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Stored {
+    supi: String,
+    documents: Vec<StoredSections>,
 }
 
 /// Note a change that [`save`] has to write.
@@ -103,10 +111,21 @@ fn snapshot() -> serde_json::Value {
         })
         .collect();
     sections.sort_by(|a, b| (&a.supi, a.upsc).cmp(&(&b.supi, b.upsc)));
+    let mut stored: Vec<Stored> = stored()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(supi, documents)| Stored {
+            supi: supi.clone(),
+            documents: documents.clone(),
+        })
+        .collect();
+    stored.sort_by(|a, b| a.supi.cmp(&b.supi));
     serde_json::json!({
         "version": VERSION,
         "associations": associations,
         "sections": sections,
+        "stored": stored,
         "nextPti": NEXT_PTI.load(Ordering::SeqCst),
     })
 }
@@ -178,6 +197,13 @@ fn take_over(doc: &serde_json::Value, path: &Path, lapse: bool) -> Result<usize,
         }
     }
 
+    for s in records::<Stored>(doc, "stored") {
+        stored()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(s.supi, s.documents);
+    }
+
     let now = crate::context::unix_now_secs();
     let mut restored = 0;
     for mut assoc in records::<UePolicyAssociation>(doc, "associations") {
@@ -189,7 +215,7 @@ fn take_over(doc: &serde_json::Value, path: &Path, lapse: bool) -> Result<usize,
         if let Some(until) = assoc.ownerless_until {
             NEXT_LAPSE.fetch_min(until, Ordering::SeqCst);
         }
-        if assoc.delivery_state == DeliveryState::Pending {
+        if assoc.delivery_state == DeliveryState::Pending || assoc.store_pending {
             interrupted()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -205,8 +231,8 @@ fn take_over(doc: &serde_json::Value, path: &Path, lapse: bool) -> Result<usize,
     Ok(restored)
 }
 
-/// The deliveries the restart interrupted, which are to be started again. Each is
-/// returned once.
+/// The deliveries the restart interrupted, which are to be started again or whose result
+/// is to be stored. Each is returned once.
 pub(crate) fn take_interrupted() -> Vec<(String, u64)> {
     std::mem::take(&mut *interrupted().lock().unwrap_or_else(|e| e.into_inner()))
 }
