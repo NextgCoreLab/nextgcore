@@ -15,6 +15,7 @@ use nextgcore_nrfd::cca_time::{check_cca_times, CcaTimeFault, CCA_MAX_LIFETIME_S
 use nextgcore_nrfd::nnrf_handler::{
     canonical_nf_instance_id, same_nf_instance_id, with_services_as, ConsumerInstance,
 };
+use nextgcore_nrfd::other_plmns::{OtherPlmns, TokenRequest};
 use nextgcore_nrfd::searches::{searches, Part};
 use nextgcore_nrfd::selection::served_slices;
 use nextgcore_nrfd::token_refusal_log::{InstanceIdProof, RefusedRequest, TokenRefusalLog};
@@ -482,24 +483,42 @@ impl NrfServerTls {
 /// the NRF never needed the value before, so it does not refuse to start for it, and an
 /// unknown PLMN only makes the access rule stricter.
 fn serving_plmns(serving: &serde_yaml::Value) -> access::Networks {
-    use nextgcore_core::plmn::{config_digits, PlmnPart};
     let entries = serving.as_sequence().into_iter().flatten().enumerate();
     let read = |(n, entry): (usize, &serde_yaml::Value)| {
-        let digits = |part: PlmnPart| {
-            let value = entry.get("plmn_id").and_then(|id| id.get(part.key()));
-            let field = format!("nrf.serving[{n}].plmn_id.{}", part.key());
-            config_digits(&field, part, value.unwrap_or(&serde_yaml::Value::Null))
-        };
-        let plmn = digits(PlmnPart::Mcc).and_then(|mcc| Ok((mcc, digits(PlmnPart::Mnc)?)));
-        match plmn {
-            Ok((mcc, mnc)) => access::plmn_key(&serde_json::json!({"mcc": mcc, "mnc": mnc})),
-            Err(why) => {
-                log::warn!("{why}; the NRF goes on without this PLMN");
-                None
-            }
-        }
+        let plmn = configured_plmn(&format!("nrf.serving[{n}]"), entry.get("plmn_id"));
+        plmn.map_err(|why| log::warn!("{why}; the NRF goes on without this PLMN"))
+            .ok()
     };
     entries.filter_map(read).collect()
+}
+
+/// The `plmn_id` of the entry `at`, as [`access::Networks`] has it.
+fn configured_plmn(at: &str, plmn_id: Option<&serde_yaml::Value>) -> Result<String, String> {
+    use nextgcore_core::plmn::{config_digits, PlmnPart};
+    let digits = |part: PlmnPart| {
+        let value = plmn_id.and_then(|id| id.get(part.key()));
+        let field = format!("{at}.plmn_id.{}", part.key());
+        config_digits(&field, part, value.unwrap_or(&serde_yaml::Value::Null))
+            .map_err(|why| why.to_string())
+    };
+    let plmn = serde_json::json!({"mcc": digits(PlmnPart::Mcc)?, "mnc": digits(PlmnPart::Mnc)?});
+    access::plmn_key(&plmn).ok_or_else(|| format!("{at}.plmn_id is empty"))
+}
+
+/// `nrf.sepp_uri` and `nrf.other_nrf`. A setting that cannot be used fails the start.
+fn other_plmns(
+    nrf: Option<&NrfSection>,
+    own: &access::Networks,
+    profile: nextgcore_sbi::security::SbiProfile,
+) -> Result<OtherPlmns, String> {
+    let entries = nrf.and_then(|nrf| nrf.other_nrf.as_deref());
+    let mut nrfs = Vec::new();
+    for (n, entry) in entries.unwrap_or_default().iter().enumerate() {
+        let plmn = configured_plmn(&format!("nrf.other_nrf[{n}]"), Some(&entry.plmn_id))?;
+        nrfs.push((plmn, entry.uri.clone()));
+    }
+    let sepp = nrf.and_then(|nrf| nrf.sepp_uri.as_deref());
+    OtherPlmns::new(profile, own.clone(), sepp, nrfs)
 }
 
 /// The config file, parsed (#1313 review). `None` when there is no file; a file
@@ -574,6 +593,10 @@ struct NrfSection {
     /// The PLMNs of this NRF: `[{plmn_id: {mcc, mnc}}]`. An NF that registers neither
     /// `plmnList` nor `snpnList` is of these (TS 29.510 Table 6.1.6.2.2-1).
     serving: Option<serde_yaml::Value>,
+    /// The apiRoot of the SEPP, by which the NRFs of other PLMNs are reached.
+    sepp_uri: Option<String>,
+    /// The NRFs of other PLMNs, for access tokens of their producers.
+    other_nrf: Option<Vec<OtherNrfYaml>>,
     /// nrfd-03: NRF-preconfigured heartbeat default (seconds) used when the NF
     /// proposes none or proposes an out-of-range value.
     #[serde(rename = "heartBeatTimer")]
@@ -589,6 +612,14 @@ struct NrfSection {
     /// behaviour before #1719), with a startup warning. Present, even empty:
     /// NFRegister and NFUpdate refuse any set not listed for the registrant.
     nf_set_allowlist: Option<Vec<NfSetAllowYaml>>,
+}
+
+/// One `nrf.other_nrf` entry.
+#[derive(Debug, Clone, Deserialize)]
+struct OtherNrfYaml {
+    plmn_id: serde_yaml::Value,
+    /// The apiRoot of the NRF of that PLMN.
+    uri: String,
 }
 
 /// #1719: one `nrf.nf_set_allowlist` entry. The NF Set ID itself names the PLMN
@@ -738,6 +769,8 @@ struct NrfPolicy {
     /// #1719: `nrf.nf_set_allowlist`. `None` accepts every registrant's
     /// `nfSetIdList` as sent.
     nf_set_allowlist: Option<Vec<NfSetAllowYaml>>,
+    /// The PLMNs of this NRF, and the way to the NRFs of others.
+    other_plmns: OtherPlmns,
 }
 
 impl Default for NrfPolicy {
@@ -782,6 +815,7 @@ impl Default for NrfPolicy {
             cca_trust_anchors: Vec::new(),
             // #1719: existing deployments keep working; startup warns.
             nf_set_allowlist: None,
+            other_plmns: OtherPlmns::default(),
         }
     }
 }
@@ -2080,6 +2114,12 @@ async fn main() -> Result<()> {
         &policy,
         server_tls.as_ref(),
     )?;
+    policy.other_plmns = other_plmns(
+        nrf_section,
+        access::nrf_plmns(),
+        nextgcore_sbi::security::SbiProfile::resolve(),
+    )
+    .map_err(anyhow::Error::msg)?;
     policy.require_subscriber_identity = verification || policy.trust_forwarded_client_cert;
     // #1979: with XFCC `Cert=` parsed, a declared terminator's forwarded
     // registrants carry NF types too, so the rule follows it as well. A
@@ -4469,17 +4509,13 @@ struct TokenGrant {
     audience: Option<Vec<String>>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn authorize_access_token_for(
+/// The parameters of a token request against the consumer's profile, which is returned as
+/// JSON (TS 33.501 §13.4.1.1.2).
+fn verify_token_consumer(
     consumer: &NfProfile,
     req_nf_type: &str,
-    target_nf_type: &str,
-    requested_scopes: &[String],
-    producers: &[NfProfile],
-    acceptors: &[NfProfile],
     claims: &Claims,
-    instance_proven: bool,
-) -> Result<TokenGrant, (&'static str, String)> {
+) -> Result<serde_json::Value, (&'static str, String)> {
     // (1) The asserted nfType must match the registered consumer profile.
     if !req_nf_type.eq_ignore_ascii_case(&consumer.nf_type) {
         return Err((
@@ -4504,6 +4540,237 @@ fn authorize_access_token_for(
             ),
         ));
     }
+    Ok(profile)
+}
+
+/// Where the producers of a token request are (`targetPlmn`, `targetSnpn`).
+#[derive(Debug, PartialEq, Eq)]
+enum TargetNetwork {
+    /// The request does not say.
+    Any,
+    /// A PLMN of this NRF.
+    OwnPlmn(String),
+    /// Another one: its NRF issues the token (TS 33.501 §13.4.1.2).
+    OtherPlmn(String),
+    Snpn(String),
+}
+
+impl TargetNetwork {
+    fn of(
+        req: &TokenRequestParams,
+        own: &access::Networks,
+    ) -> Result<Self, (&'static str, String)> {
+        let malformed = |name: &str| ("invalid_request", format!("{name} cannot be read"));
+        match (&req.target_plmn, &req.target_snpn) {
+            (None, None) => Ok(Self::Any),
+            (Some(_), Some(_)) => Err((
+                "invalid_request",
+                "a request for a producer has either targetPlmn or targetSnpn".to_string(),
+            )),
+            (Some(plmn), None) => {
+                let key = access::plmn_key(plmn).filter(|key| is_plmn(key));
+                let key = key.ok_or_else(|| malformed("targetPlmn"))?;
+                Ok(if own.contains(&key) {
+                    Self::OwnPlmn(key)
+                } else {
+                    Self::OtherPlmn(key)
+                })
+            }
+            (None, Some(snpn)) => {
+                let key = access::snpn_key(snpn).ok_or_else(|| malformed("targetSnpn"))?;
+                Ok(Self::Snpn(key))
+            }
+        }
+    }
+
+    /// Whether the producer is in this network.
+    fn has(&self, producer: &NfProfile, own: &access::Networks) -> bool {
+        let networks = || access::networks_of(&producer.attributes, own).unwrap_or_default();
+        match self {
+            Self::Any => true,
+            Self::OwnPlmn(plmn) | Self::OtherPlmn(plmn) => networks().0.contains(plmn),
+            Self::Snpn(snpn) => networks().1.contains(snpn),
+        }
+    }
+
+    /// `producerPlmnId` of the token: the PLMN the request names, or, for a consumer of
+    /// another PLMN that names none, the one of this NRF.
+    fn plmn(&self, consumer: &NfProfile, own: &access::Networks) -> Option<serde_json::Value> {
+        let of_other = || {
+            let plmns = consumer.plmns();
+            !plmns.is_empty()
+                && !own.is_empty()
+                && (plmns.iter().filter_map(access::plmn_key)).all(|p| !own.contains(&p))
+        };
+        match self {
+            Self::OwnPlmn(plmn) => plmn_of_key(plmn),
+            Self::Any if own.len() == 1 && of_other() => own.first().and_then(|p| plmn_of_key(p)),
+            _ => None,
+        }
+    }
+}
+
+/// The setting with the PLMNs of this NRF, for the log.
+const SERVING: &str = "nrf.serving, the PLMNs of this NRF";
+
+/// Whether a PLMN as [`access::Networks`] has it is of 3 and 2 or 3 digits.
+fn is_plmn(key: &str) -> bool {
+    let digits =
+        |s: &str, of: &[usize]| of.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    key.split_once('-')
+        .is_some_and(|(mcc, mnc)| digits(mcc, &[3]) && digits(mnc, &[2, 3]))
+}
+
+/// The `PlmnId` of a PLMN as [`access::Networks`] has it.
+fn plmn_of_key(key: &str) -> Option<serde_json::Value> {
+    let (mcc, mnc) = key.split_once('-')?;
+    Some(serde_json::json!({"mcc": mcc, "mnc": mnc}))
+}
+
+/// `plmn` with the members of a `PlmnId` alone.
+fn plmn_id(plmn: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"mcc": plmn["mcc"], "mnc": plmn["mnc"]})
+}
+
+/// The consumer of a token request that the NRF of another PLMN sends, by the SEPPs: "the
+/// two NRFs are implicitly authenticated via N32 mutual authentication of SEPPs", and that
+/// NRF "has authenticated the NF Service Consumer" (TS 33.501 §13.4.1.2.2). `None` for any
+/// other request.
+///
+/// Such a request comes over the certificate of the SEPP of this PLMN itself, which has
+/// checked `3gpp-Sbi-Originating-Network-Id` against the SEPP that sent it (§5.9.3.2). The
+/// consumer is of that PLMN, and nothing registered here. `requesterPlmn` is checked against
+/// it like the one of any consumer, by `verify_token_consumer`.
+fn consumer_of_other_plmn(
+    request: &SbiRequest,
+    policy: &NrfPolicy,
+    req: &TokenRequestParams,
+    target: &TargetNetwork,
+    missing_setting: &mut Option<&'static str>,
+) -> Result<Option<NfProfile>, (&'static str, String)> {
+    use nextgcore_sbi::constants::custom_header::ORIGINATING_NETWORK_ID;
+    let own = policy.other_plmns.own();
+    let cert = CallerCertificate::of(request, policy).filter(|c| c.direct && c.is_of("SEPP"));
+    let Some(cert) = cert else {
+        return Ok(None);
+    };
+    if !matches!(Sender::of(request, Some(&cert)), Sender::Relayed { .. }) {
+        return Ok(None);
+    }
+    // `<MCC>-<MNC>[-<NID>][; src: ...]` (TS 29.500 §5.2.3.2.15). An SNPN is not served.
+    let network = request.http.get_header(ORIGINATING_NETWORK_ID);
+    let network = network.and_then(|v| v.split(';').next()).map(str::trim);
+    let Some(plmn) = network.filter(|n| is_plmn(n)) else {
+        return Ok(None);
+    };
+    if own.is_empty() {
+        *missing_setting = Some(SERVING);
+        return Ok(None);
+    }
+    if own.contains(plmn) {
+        return Ok(None);
+    }
+    let invalid = |why: &str| Err(("invalid_request", why.to_string()));
+    if matches!(target, TargetNetwork::OtherPlmn(_)) {
+        return invalid("targetPlmn is not a PLMN of this NRF");
+    }
+    if uuid::Uuid::parse_str(&req.nf_instance_id).is_err() || !is_ts29510_nf_type(&req.nf_type) {
+        return invalid("nfInstanceId or nfType is not valid");
+    }
+    let is_here = nf_manager().get(&req.nf_instance_id).is_some()
+        || [cert.id.as_str(), nrf_instance_id()]
+            .iter()
+            .any(|id| same_nf_instance_id(id, &req.nf_instance_id));
+    if is_here {
+        return Err((
+            "invalid_client",
+            "nfInstanceId is the one of an NF of this PLMN".to_string(),
+        ));
+    }
+    let profile = NfProfile::from_json(&serde_json::json!({
+        "nfInstanceId": canonical_nf_instance_id(&req.nf_instance_id),
+        "nfType": req.nf_type,
+        "nfStatus": "REGISTERED",
+        "plmnList": [plmn_of_key(plmn)],
+    }));
+    profile
+        .map(Some)
+        .map_err(|e| ("invalid_request", format!("the consumer: {e:?}")))
+}
+
+/// The request to the NRF of `plmn` for `consumer`, which this NRF has verified. "The vNRF
+/// shall forward the parameters it obtained from the NF Service Consumer" (TS 33.501
+/// §13.4.1.2.2). The client credentials assertion was for this NRF and stays here.
+fn ask_other_nrf(
+    others: &OtherPlmns,
+    plmn: &str,
+    consumer: &NfProfile,
+    subject: Option<&str>,
+    req: &TokenRequestParams,
+    missing_setting: &mut Option<&'static str>,
+) -> Result<TokenAnswer, (&'static str, String)> {
+    if others.own().is_empty() {
+        *missing_setting = Some(SERVING);
+        return Err((
+            "invalid_request",
+            "this NRF does not know its own PLMN, so none can be the targetPlmn".to_string(),
+        ));
+    }
+    let named = req.claims.plmns.first().and_then(access::plmn_key);
+    let held = || consumer.plmns().first().and_then(access::plmn_key);
+    let own = || {
+        Some(others.own())
+            .filter(|own| own.len() == 1)?
+            .first()
+            .cloned()
+    };
+    let Some(requester) = named.or_else(held).or_else(own) else {
+        return Err((
+            "invalid_request",
+            "requesterPlmn is needed for a producer in another PLMN".to_string(),
+        ));
+    };
+    let plmn_text = |key: &str| plmn_of_key(key).unwrap_or_default().to_string();
+    let subject = subject.unwrap_or(&consumer.nf_instance_id);
+    let mut form = vec![
+        ("grant_type".to_string(), req.grant_type.clone()),
+        ("nfInstanceId".to_string(), subject.to_string()),
+        ("nfType".to_string(), req.nf_type.clone()),
+        ("scope".to_string(), req.scope.clone()),
+        ("requesterPlmn".to_string(), plmn_text(&requester)),
+        ("targetPlmn".to_string(), plmn_text(plmn)),
+    ];
+    let targets = [
+        ("targetNfType", &req.target_nf_type),
+        ("targetNfInstanceId", &req.target_nf_instance_id),
+    ];
+    let targets = targets.into_iter().filter(|(_, value)| !value.is_empty());
+    form.extend(targets.map(|(name, value)| (name.to_string(), value.clone())));
+    form.extend(req.others.iter().cloned());
+    match others.token_request(plmn, &requester, &form) {
+        Some(request) => Ok(TokenAnswer::AskOther(Box::new(request))),
+        None => {
+            *missing_setting = Some("nrf.sepp_uri, or nrf.other_nrf for the targetPlmn");
+            Err((
+                "invalid_request",
+                format!("targetPlmn {plmn} is another PLMN, and this NRF has no way to its NRF"),
+            ))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn authorize_access_token_for(
+    consumer: &NfProfile,
+    req_nf_type: &str,
+    target_nf_type: &str,
+    requested_scopes: &[String],
+    producers: &[NfProfile],
+    acceptors: &[NfProfile],
+    claims: &Claims,
+    instance_proven: bool,
+) -> Result<TokenGrant, (&'static str, String)> {
+    let profile = verify_token_consumer(consumer, req_nf_type, claims)?;
 
     // (2) No registered producer of the target type at all: nothing authorizes
     //     the scope, so fail closed (issue #1391, TS 33.501 §13.4.1.1.2 step 2).
@@ -6197,7 +6464,23 @@ struct TokenRequestParams {
     /// `requesterSnssaiList` and `requesterFqdn`.
     claims: Claims,
     cca: String,
+    /// `targetPlmn` and `targetSnpn`; JSON null when it cannot be read.
+    target_plmn: Option<serde_json::Value>,
+    target_snpn: Option<serde_json::Value>,
+    /// The members that are for the NRF of the producer only, as they came: `target*` and
+    /// `requesterSnssaiList`.
+    others: Vec<(String, String)>,
 }
+
+/// The members that go on to the NRF of another PLMN as they are.
+const FORWARDED_AS_THEY_ARE: [&str; 6] = [
+    "requesterSnssaiList",
+    "targetSnssaiList",
+    "targetNsiList",
+    "targetNfSetId",
+    "targetNfServiceSetId",
+    "sourceNfInstanceId",
+];
 
 /// Parses an Nnrf_AccessToken request body from JSON or, failing that,
 /// `application/x-www-form-urlencoded`. nrfd-09: every form key AND value is
@@ -6216,7 +6499,25 @@ fn parse_token_request(body: &str) -> TokenRequestParams {
                 .unwrap_or("")
                 .to_string()
         };
+        let text = |v: &serde_json::Value| match v.as_str() {
+            Some(text) => text.to_string(),
+            None => v.to_string(),
+        };
+        let mut others = Vec::new();
+        for name in FORWARDED_AS_THEY_ARE {
+            match parsed.get(name) {
+                // In a form each NSI ID is a member of its own.
+                Some(serde_json::Value::Array(all)) if all.iter().all(|v| v.is_string()) => {
+                    others.extend(all.iter().map(|v| (name.to_string(), text(v))));
+                }
+                Some(value) if !value.is_null() => others.push((name.to_string(), text(value))),
+                _ => {}
+            }
+        }
         TokenRequestParams {
+            target_plmn: parsed.get("targetPlmn").cloned(),
+            target_snpn: parsed.get("targetSnpn").cloned(),
+            others,
             grant_type: s("grant_type"),
             nf_instance_id: s("nfInstanceId"),
             nf_type: s("nfType"),
@@ -6252,7 +6553,16 @@ fn parse_token_request(body: &str) -> TokenRequestParams {
                 // `encode_form_value` emits it that way when minting this body.
                 let key = nextgcore_sbi::uri_encode::decode_form_value(key);
                 let value = nextgcore_sbi::uri_encode::decode_form_value(value);
+                if FORWARDED_AS_THEY_ARE.contains(&key.as_str()) {
+                    p.others.push((key.clone(), value.clone()));
+                }
                 match key.as_str() {
+                    "targetPlmn" => {
+                        p.target_plmn = Some(serde_json::from_str(&value).unwrap_or_default());
+                    }
+                    "targetSnpn" => {
+                        p.target_snpn = Some(serde_json::from_str(&value).unwrap_or_default());
+                    }
                     "grant_type" => p.grant_type = value,
                     "nfInstanceId" => p.nf_instance_id = value,
                     "nfType" => p.nf_type = value,
@@ -6405,7 +6715,28 @@ async fn handle_access_token_request_with_policy(
     if let Some(line) = refusal {
         log::warn!("{line}");
     }
-    response
+    match response {
+        TokenAnswer::Of(response) => *response,
+        TokenAnswer::AskOther(request) => request.send().await,
+    }
+}
+
+/// The answer to an access token request.
+#[derive(Debug)]
+enum TokenAnswer {
+    Of(Box<SbiResponse>),
+    /// The NRF of the PLMN of the producer gives it.
+    AskOther(Box<TokenRequest>),
+}
+
+#[cfg(test)]
+impl TokenAnswer {
+    fn of_this_nrf(self) -> SbiResponse {
+        match self {
+            Self::Of(response) => *response,
+            Self::AskOther(request) => panic!("another NRF is asked: {request:?}"),
+        }
+    }
 }
 
 /// The process's limiter for the refusal lines (#2620).
@@ -6421,14 +6752,17 @@ fn answer_access_token_request(
     policy: &NrfPolicy,
     refusals: &TokenRefusalLog,
     now: Instant,
-) -> (SbiResponse, Option<String>) {
+) -> (TokenAnswer, Option<String>) {
     log::info!("OAuth2 Access Token Request");
 
     let body = match &request.http.content {
         Some(content) => content,
         None => {
             return (
-                send_bad_request("Missing request body", Some("MISSING_BODY")),
+                TokenAnswer::Of(Box::new(send_bad_request(
+                    "Missing request body",
+                    Some("MISSING_BODY"),
+                ))),
                 None,
             )
         }
@@ -6438,7 +6772,8 @@ fn answer_access_token_request(
     // conditional targetNfInstanceId and optional requester PLMN/S-NSSAI lists.
     let req = parse_token_request(body);
     let mut proof = InstanceIdProof::Claimed;
-    match grant_access_token(request, policy, &req, &mut proof) {
+    let mut missing_setting = None;
+    match grant_access_token(request, policy, &req, &mut proof, &mut missing_setting) {
         Ok(response) => (response, None),
         Err((error, description)) => {
             let line = refusals.note(
@@ -6453,10 +6788,14 @@ fn answer_access_token_request(
                     assertion_fault: (error == "invalid_client")
                         .then(|| cca_time_fault(policy, &req.cca))
                         .flatten(),
+                    missing_setting,
                 },
                 now,
             );
-            (token_error(error, &description), line)
+            (
+                TokenAnswer::Of(Box::new(token_error(error, &description))),
+                line,
+            )
         }
     }
 }
@@ -6480,7 +6819,8 @@ fn grant_access_token(
     policy: &NrfPolicy,
     req: &TokenRequestParams,
     proof: &mut InstanceIdProof,
-) -> Result<SbiResponse, (&'static str, String)> {
+    missing_setting: &mut Option<&'static str>,
+) -> Result<TokenAnswer, (&'static str, String)> {
     let nf_instance_id = req.nf_instance_id.as_str();
     let nf_type = req.nf_type.as_str();
     let mut target_nf_type = req.target_nf_type.clone();
@@ -6542,7 +6882,13 @@ fn grant_access_token(
     // unforgeable evidence proved — a certificate identity from a trusted TLS
     // terminator, or a CCA whose ES256 signature verified against a key this NRF
     // trusts for that issuer. Every binding or signature failure is fail-closed.
-    let authentication = authenticate_token_client(policy, request, nf_instance_id, &req.cca, now)?;
+    let target = TargetNetwork::of(req, policy.other_plmns.own())?;
+    let consumer_of_other = consumer_of_other_plmn(request, policy, req, &target, missing_setting)?;
+    // The NRF of its PLMN has authenticated that one.
+    let authentication = match consumer_of_other {
+        Some(_) => ClientAuthentication::default(),
+        None => authenticate_token_client(policy, request, nf_instance_id, &req.cca, now)?,
+    };
     if authentication.is_authenticated() {
         *proof = if authentication.via_transport {
             InstanceIdProof::Certificate
@@ -6554,19 +6900,31 @@ fn grant_access_token(
     // nrfd-05 + I2: enforce the client-authentication policy against what was
     // actually proven. `require_client_auth` defaults ON, so an unauthenticated
     // request is rejected unless an operator explicitly opted out.
-    enforce_client_authentication(
-        policy,
-        authentication.is_authenticated(),
-        authentication.via_transport,
-    )?;
+    if consumer_of_other.is_none() {
+        enforce_client_authentication(
+            policy,
+            authentication.is_authenticated(),
+            authentication.via_transport,
+        )?;
+    }
 
     // Verify that the requesting NF is registered: an unknown client is an
     // invalid_client error (RFC 6749 §5.2; TS 29.510 carries it in a 400
     // AccessTokenErr rather than a bare 401). The one exception is a token for
     // this NRF's own APIs (#1667): see `unregistered_nrf_api_consumer`.
     let manager = nf_manager();
-    let consumer = match manager.get(nf_instance_id) {
+    let registered_consumer = match consumer_of_other {
+        Some(consumer) => Some(consumer),
+        None => manager.get(nf_instance_id),
+    };
+    let consumer = match registered_consumer {
         Some(consumer) => consumer,
+        None if matches!(target, TargetNetwork::OtherPlmn(_)) => {
+            return Err((
+                "invalid_client",
+                format!("NF instance {nf_instance_id} is not registered with this NRF"),
+            ));
+        }
         None => match unregistered_nrf_api_consumer(
             request,
             policy,
@@ -6596,6 +6954,19 @@ fn grant_access_token(
         },
     };
 
+    if let TargetNetwork::OtherPlmn(plmn) = &target {
+        verify_token_consumer(&consumer, nf_type, &req.claims)?;
+        let subject = authentication.identity.as_deref();
+        return ask_other_nrf(
+            &policy.other_plmns,
+            plmn,
+            &consumer,
+            subject,
+            req,
+            missing_setting,
+        );
+    }
+
     // nrfd-04/-07: resolve the producer set. With targetNfInstanceId, pin the
     // single producer instance and derive its nfType (filling an absent
     // targetNfType); otherwise take all registered producers of the type.
@@ -6610,6 +6981,7 @@ fn grant_access_token(
     // #1828: every registered producer, whatever its status: the set a
     // type-targeted token's resource scopes are checked against.
     let mut registered: Vec<NfProfile> = manager.list();
+    let own_plmns = policy.other_plmns.own();
     let operative = |p: &NfProfile| {
         ["REGISTERED", "UNDISCOVERABLE", "CANARY_RELEASE"]
             .iter()
@@ -6627,6 +6999,7 @@ fn grant_access_token(
             registered.push(own);
         }
     }
+    registered.retain(|p| target.has(p, own_plmns));
     let all: Vec<NfProfile> = registered
         .iter()
         .filter(|p| operative(p))
@@ -6734,6 +7107,13 @@ fn grant_access_token(
         now,
         now + expires_in,
     );
+    // The PLMN that the consumer asks for is one of its own: `verify_token_consumer`.
+    if let Some(plmn) = req.claims.plmns.first() {
+        claims_json["consumerPlmnId"] = plmn_id(plmn);
+    }
+    if let Some(plmn) = target.plmn(&consumer, own_plmns) {
+        claims_json["producerPlmnId"] = plmn;
+    }
     // A token for one instance has that instance as its audience already.
     if let (None, Some(ids)) = (&target_instance, grant.audience) {
         claims_json["aud"] = serde_json::json!(ids);
@@ -6768,11 +7148,12 @@ fn grant_access_token(
 
     // Cache-Control: no-store and Pragma: no-cache are mandatory on the
     // token response (TS29510_Nnrf_AccessToken.yaml response headers).
-    Ok(SbiResponse::with_status(200)
+    let response = SbiResponse::with_status(200)
         .with_header("Cache-Control", "no-store")
         .with_header("Pragma", "no-cache")
         .with_json_body(&response)
-        .unwrap_or_else(|_| SbiResponse::with_status(200)))
+        .unwrap_or_else(|_| SbiResponse::with_status(200));
+    Ok(TokenAnswer::Of(Box::new(response)))
 }
 
 /// Initialize logging based on command line arguments
@@ -6954,6 +7335,9 @@ mod discovery_access_tests;
 
 #[cfg(test)]
 mod via_tests;
+
+#[cfg(test)]
+mod other_plmn_token_tests;
 
 #[cfg(test)]
 mod standard_oauth2_uri_tests;
@@ -8116,6 +8500,7 @@ mod tests {
                 &TokenRefusalLog::default(),
                 Instant::now(),
             );
+            let response = response.of_this_nrf();
             let body: serde_json::Value =
                 serde_json::from_str(response.http.content.as_deref().unwrap()).unwrap();
             assert_eq!(
@@ -18083,7 +18468,7 @@ mod token_refusal_log_tests_2620 {
                 &TokenRefusalLog::default(),
                 Instant::now(),
             );
-            (response, line.expect("a refusal is logged"))
+            (response.of_this_nrf(), line.expect("a refusal is logged"))
         }
     }
 

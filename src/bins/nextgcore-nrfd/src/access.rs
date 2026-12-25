@@ -40,7 +40,7 @@ pub fn plmn_key(plmn: &Value) -> Option<String> {
 }
 
 /// A `PlmnIdNid` as [`Networks`] has it. Its NID is hexadecimal, in either case.
-fn snpn_key(snpn: &Value) -> Option<String> {
+pub fn snpn_key(snpn: &Value) -> Option<String> {
     let nid = snpn.get("nid").and_then(Value::as_str)?;
     Some(format!("{}-{}", plmn_key(snpn)?, nid.to_ascii_lowercase()))
 }
@@ -149,7 +149,7 @@ pub struct Consumer {
 
 /// The PLMNs and SNPNs of a profile. One with neither list is of the PLMN of the NRF
 /// (TS 29.510 Table 6.1.6.2.2-1, `plmnList`); `None` when that is not known either.
-fn networks_of(profile: &Value, nrf: &Networks) -> Option<(Networks, Networks)> {
+pub fn networks_of(profile: &Value, nrf: &Networks) -> Option<(Networks, Networks)> {
     let (plmns, snpns) = (entries(profile, "plmnList"), entries(profile, "snpnList"));
     if plmns.is_empty() && snpns.is_empty() {
         return (!nrf.is_empty()).then(|| (nrf.clone(), Networks::new()));

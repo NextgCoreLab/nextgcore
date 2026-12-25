@@ -492,6 +492,10 @@ fn token(claims: Value) -> Vec<(String, String)> {
 fn foreign_to_b() -> Vec<(Vec<(String, String)>, &'static str)> {
     let mut two_names = header(ORIGINATING, "002-02");
     two_names.extend(header("3GPP-SBI-ORIGINATING-NETWORK-ID", "001-01"));
+    let twice = |one: &str, other: &str| {
+        let both = [header(ORIGINATING, one), header(ORIGINATING, other)].concat();
+        (both, "ORIGINATING_NETWORK_ID_MISMATCH")
+    };
     vec![
         (
             token(json!({"consumerPlmnId": {"mcc": "001", "mnc": "01"}})),
@@ -519,6 +523,17 @@ fn foreign_to_b() -> Vec<(Vec<(String, String)>, &'static str)> {
             "ORIGINATING_NETWORK_ID_MISMATCH",
         ),
         (two_names, "ORIGINATING_NETWORK_ID_MISMATCH"),
+        twice("001-01", "002-02"),
+        twice("002-02", "001-01"),
+        twice("002-02", "002-02"),
+        (
+            header(ORIGINATING, "002-02, 001-01"),
+            "ORIGINATING_NETWORK_ID_MISMATCH",
+        ),
+        (
+            header(ORIGINATING, "002-02-00000000001"),
+            "ORIGINATING_NETWORK_ID_MISMATCH",
+        ),
     ]
 }
 
@@ -2038,6 +2053,14 @@ async fn a_prins_message_is_of_a_plmn_of_its_sepp() {
         assert_eq!(home.hits(), sent + 1);
         assert!(home.originating().unwrap().starts_with("002-02"));
     }
+    // A has two PLMN IDs: none is added.
+    let a = home.peer(&[A]);
+    let ctx = a.establish_prins(A).await;
+    assert_eq!(a.send_prins(&ctx, &home.target).await.0, 200);
+    assert_eq!(home.originating(), None);
+    let of_b = header(ORIGINATING, "002-02");
+    let (status, body) = a.send_prins_with(&ctx, &home.target, &of_b).await;
+    assert_eq!(status, 403, "{body}");
 }
 
 /// The sending SEPP: an NF's request leaves with a serving PLMN of this SEPP as
