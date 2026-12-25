@@ -1365,6 +1365,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         def_arp: None,
                         pcc_sdf_flow: None,
                         pcc_sdf_unconfirmed: Default::default(),
+                        usage: Default::default(),
                         sm_context_status_uri: sess.sm_context_status_uri.clone(),
                         serving_amf: None,
                         serving_amf_writer: 0,

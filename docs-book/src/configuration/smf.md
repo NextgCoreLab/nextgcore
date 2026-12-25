@@ -354,9 +354,21 @@ itself be restarting).
   same sessions and is not notified here; that is `Npcf_SMPolicyControl_Delete`
   on the release path, which this does not drive.
 
+## Usage monitoring
+
+The PCF can limit how much a subscriber uses (#3157, TS 29.512 §4.2.6.5.3, feature UMC). It gives thresholds (`umDecs`) for the whole session or for the traffic of PCC rules (`refUmData`), in volume, in time or both.
+
+- The UPF gets a URR for each limit, beside the session's own one. A rule with a limit has PDRs of its own.
+- At a threshold the SMF reports the usage to the PCF (`US_RE`, `accuUsageReports`). The answer has the next threshold; without one, the monitoring of that limit ends. How the PCF stops traffic when nothing is left is described for the [PCF](pcf.md).
+- The SMF also reports what was used when a limit ends, when the PCF asks for it (`lastReqUsageData`), and at the end of the session, in the delete of the SM policy. That delete waits for the last report of the UPF, at most 10 seconds.
+- A report that the PCF cannot take is sent again, after 1 second first and then less often, at least once a minute. What was used in the meantime is added. The state file has it too, so it is not lost when smfd restarts. A report that the PCF refuses (4xx, except 429) is dropped, with a warning.
+- When the answer of the PCF is lost, the report is sent again, and the PCF may count it twice: the reports of TS 29.512 have no identity.
+- Limits of PCC rules need `smf.policy.pcc_sdf_enforcement`; without it only the limit of the session counts.
+- Not supported: `monitoringTime` and the thresholds for after it (a warning is logged), sessions that came from EPS, and the dedicated bearers of a session that moved to EPS.
+
 ## P-CSCF restoration (#1398)
 
-The SMF offers `suppFeat` `"100"` on the SM policy create: PCSCF-Restoration-Enhancement, TS 29.512 Table 5.8-1 feature 9, and no other optional feature. When the PCF's UpdateNotify carries `smPolicyDecision.pcscfRestIndication: true` (TS 29.512 §4.2.3.18), the SMF answers 204 and then releases the PDU session for reactivation. The release is the same one a UPF restart triggers:
+The SMF offers `suppFeat` `"110"` on the SM policy create: usage monitoring control (UMC) and PCSCF-Restoration-Enhancement, TS 29.512 Table 5.8-1 features 5 and 9. With `smf.qos_monitoring.pcc` it also offers QosMonitoring and PacketDelayFailureReport. When the PCF's UpdateNotify carries `smPolicyDecision.pcscfRestIndication: true` (TS 29.512 §4.2.3.18), the SMF answers 204 and then releases the PDU session for reactivation. The release is the same one a UPF restart triggers:
 - the SM policy association is terminated;
 - the N4 session is deleted;
 - the PDU SESSION RELEASE COMMAND with 5GSM cause #39 "reactivation requested" goes out with the N2 Release Command, under T3592.

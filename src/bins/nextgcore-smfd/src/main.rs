@@ -91,6 +91,7 @@ mod ue_reachability; // #1707: UE unreachable after paging (TS 23.502 §4.2.3.3 
 mod ue_request; // #2740: the QoS a UE asks for
 mod up_path; // #994: PFCP Node Report, user plane path failure and recovery
 mod up_security; // #2666: the User Plane Security Enforcement information
+mod usage_mon; // #3157: usage monitoring control
 
 use context::{smf_context_final, smf_context_init, smf_self};
 use sm_policy_association::SmPolicyAssociation;
@@ -1740,6 +1741,7 @@ async fn main() -> Result<()> {
     up_path::rearm_restored_holds();
     resume_interrupted_releases();
     revalidation::restored();
+    usage_mon::restored();
 
     // PFCP receive/dispatch loop: responses complete pending transactions;
     // node-level requests (heartbeat, association release) are answered by
@@ -2143,64 +2145,9 @@ async fn handle_pfcp_session_report_from(
         qos_mon::on_session_report(seid, payload).await;
     }
 
-    let mut offset = 0;
-    while offset + 4 <= payload.len() {
-        let ie_type = u16::from_be_bytes([payload[offset], payload[offset + 1]]);
-        let ie_len = u16::from_be_bytes([payload[offset + 2], payload[offset + 3]]) as usize;
-        let ie_start = offset + 4;
-        let ie_end = ie_start + ie_len;
-        if ie_end > payload.len() {
-            break;
-        }
-
-        // IE type 78 = Usage Report within Session Report Request (TS 29.244)
-        if ie_type == 78 {
-            let ur = &payload[ie_start..ie_end];
-            let mut ur_off = 0;
-            let mut urr_id: u32 = 0;
-            let mut vol_ul: u64 = 0;
-            let mut vol_dl: u64 = 0;
-            while ur_off + 4 <= ur.len() {
-                let t = u16::from_be_bytes([ur[ur_off], ur[ur_off + 1]]);
-                let l = u16::from_be_bytes([ur[ur_off + 2], ur[ur_off + 3]]) as usize;
-                let s = ur_off + 4;
-                let e = s + l;
-                if e > ur.len() {
-                    break;
-                }
-                match t {
-                    // URR ID (IE type 81)
-                    81 if l >= 4 => {
-                        urr_id = u32::from_be_bytes(ur[s..s + 4].try_into().unwrap_or([0u8; 4]));
-                    }
-                    // Volume Measurement (IE type 42): flags(1) + total(8) + ul(8) + dl(8)
-                    42 if l >= 1 => {
-                        let flags = ur[s];
-                        let mut v = s + 1;
-                        if flags & 0x01 != 0 && v + 8 <= e {
-                            v += 8;
-                        } // skip total
-                        if flags & 0x02 != 0 && v + 8 <= e {
-                            vol_ul =
-                                u64::from_be_bytes(ur[v..v + 8].try_into().unwrap_or([0u8; 8]));
-                            v += 8;
-                        }
-                        if flags & 0x04 != 0 && v + 8 <= e {
-                            vol_dl =
-                                u64::from_be_bytes(ur[v..v + 8].try_into().unwrap_or([0u8; 8]));
-                        }
-                    }
-                    _ => {}
-                }
-                ur_off = e;
-            }
-            log::info!(
-                "PFCP Usage Report: SEID={seid:#x}, URR ID={urr_id}, \
-                 UL={vol_ul} bytes, DL={vol_dl} bytes"
-            );
-        }
-
-        offset = ie_end;
+    // Usage Report (USAR, bit 0x02), #3157.
+    if report_type & 0x02 != 0 {
+        usage_mon::on_session_report(seid, payload);
     }
 
     // Build Session Report Response (type 57) with Cause = Request Accepted
@@ -3632,6 +3579,7 @@ fn session_urr_params() -> n4_build::UrrParams {
         // UPF's periodic reporter with no interval and no report would ever fire — which
         // is the defect #80's criterion 6 is about, on the sending side.
         measurement_period: Some(measurement_period),
+        inactivity_detection_time: None,
         // Not provisioned: the UPF neither parses nor enforces Quota Validity Time
         // (§8.2.113), so sending it would claim an enforcement that does not exist.
         quota_validity_time: None,
@@ -7329,6 +7277,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     def_arp: decision.def_arp.clone(),
                     pcc_sdf_flow: Some(session_qos.sdf_flow()),
                     pcc_sdf_unconfirmed: Default::default(),
+                    usage: Default::default(),
                     sm_context_status_uri: sm_context_status_uri.clone(),
                     serving_amf: None,
                     serving_amf_writer: 0,
@@ -7364,6 +7313,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         context.persist();
     }
     revalidation::decided(&sm_context_ref, None);
+    // #3157: before the AMF's answer, so nothing the UE sends goes uncounted.
+    usage_mon::apply_locked(&sm_context_ref).await;
     // #2208: the PCF's QoS monitoring policy for the session, installed at the PSA
     // once the user plane is active (`qos_mon::on_user_plane_active`). Anything a
     // previous holder of the reference left is dropped first.
@@ -8302,6 +8253,7 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
 
     if let Some(ref enforced) = enforced {
         session_modification::store_decision(sm_context_ref, &decision, &mut pcc_sdf, enforced);
+        usage_mon::apply(sm_context_ref).await;
     }
     let after = enforced
         .as_ref()
@@ -8785,7 +8737,7 @@ async fn recover_upf_ul_endpoint(sm_context_ref: &str) -> Option<(u32, [u8; 4])>
         far_id: Some(1),
         qer_id: Some(1),
         qfi: Some(binding.qfi),
-        urr_ids: vec![SESSION_URR_ID],
+        urr_ids: usage_mon::urrs_of_pdr(&binding.usage, 1),
         ..Default::default()
     };
     log::warn!(
@@ -10207,6 +10159,7 @@ fn take_sm_policy(sm_context_ref: &str) -> Option<SmPolicyAssociation> {
     let taken = ctx.policy_bindings.write().ok().and_then(|mut b| {
         let b = b.get_mut(sm_context_ref)?;
         let association = b.sm_policy();
+        usage_mon::session_ends(b);
         b.sm_policy_id = None;
         b.sm_policy_uri = None;
         association
@@ -10223,10 +10176,9 @@ fn take_sm_policy(sm_context_ref: &str) -> Option<SmPolicyAssociation> {
 /// a 404 means the association is already gone. A transport error, a 5xx, or an
 /// overload answer (429, or 503 with Retry-After; #874) is tried again once.
 ///
-/// The body is an empty SmPolicyDeleteData. Every attribute is optional, and the
-/// ones that would describe this release (`ranNasRelCauses`, §4.2.5.4) belong to
-/// the RAN-NAS-Cause feature, which this SMF does not negotiate (its `suppFeat`
-/// offers only PCSCF-Restoration-Enhancement); sending them unnegotiated is not
+/// The body has what was used and not reported yet (#3157). Every attribute is optional,
+/// and the ones that would describe this release (`ranNasRelCauses`, §4.2.5.4) belong to
+/// the RAN-NAS-Cause feature, which this SMF does not negotiate; sending them unnegotiated is not
 /// allowed.
 async fn delete_sm_policy(association: SmPolicyAssociation) {
     let pol_id = &association.sm_policy_id;
@@ -10288,7 +10240,7 @@ async fn delete_sm_policy(association: SmPolicyAssociation) {
 /// 5GSM timer tick for a T3592 exhaustion, which owns every T3591/T3592 and the
 /// shutdown check, so N sessions times a blackholed PCF stalled all of them. The
 /// handle is for tests; production drops it.
-fn spawn_sm_policy_delete(association: SmPolicyAssociation) -> tokio::task::JoinHandle<()> {
+fn spawn_sm_policy_delete(mut association: SmPolicyAssociation) -> tokio::task::JoinHandle<()> {
     // #874: bounded, and tracked, so a graceful shutdown drains what is in flight.
     // The guard moves into the task, so the count drops however the task ends:
     // finished, aborted, or dropped unpolled with its runtime.
@@ -10302,6 +10254,7 @@ fn spawn_sm_policy_delete(association: SmPolicyAssociation) -> tokio::task::Join
     let running = Running;
     let task = tokio::spawn(async move {
         let _running = running;
+        usage_mon::last_usage(&mut association).await;
         let Ok(_permit) = sm_policy_delete_permits().clone().acquire_owned().await else {
             return;
         };
@@ -10460,11 +10413,11 @@ pub(crate) fn take_sm_context(sm_context_ref: &str) -> Option<Option<context::Po
     let _take = SM_CONTEXT_TAKE.lock().unwrap_or_else(|e| e.into_inner());
     let handle = smf_self();
     let ctx = handle.read().ok()?;
-    let binding = ctx
-        .policy_bindings
-        .write()
-        .ok()
-        .and_then(|mut b| b.remove(sm_context_ref));
+    let binding = ctx.policy_bindings.write().ok().and_then(|mut b| {
+        let mut binding = b.remove(sm_context_ref)?;
+        usage_mon::session_ends(&mut binding);
+        Some(binding)
+    });
     let sess = ctx
         .sess_find_by_sm_context_ref(sm_context_ref)
         .filter(|s| s.sm_context_ref.as_deref() == Some(sm_context_ref));
@@ -15138,6 +15091,7 @@ async fn handle_sm_policy_notify(sm_context_ref: &str, request: &SbiRequest) -> 
     // as the SDM arm already does: left stale, an EPS move carried the AMBR from
     // establishment.
     session_modification::store_decision(sm_context_ref, &dec, &mut pcc_sdf, &binding);
+    usage_mon::apply(sm_context_ref).await;
 
     // #1385: the UE and the NG-RAN learn the change too (TS 23.502 §4.3.3.2 step 3b).
     signal_policy_change(sm_context_ref, &binding);
@@ -15470,7 +15424,13 @@ async fn apply_pcc_sdf(
             ..not_enforced
         });
     }
-    let params = update.modification(binding.ue_ip, flow, SESSION_URR_ID, uplink);
+    let mut params = update.modification(binding.ue_ip, flow, SESSION_URR_ID, uplink);
+    usage_mon::count_in_new_pdrs(
+        &mut params.create_pdrs,
+        &binding.usage,
+        &dec.pcc_decisions,
+        &update.rules,
+    );
     // #2508: each line names the UPF's SEID as upfd does, so a check ties this
     // modification's upfd `Installed N QERs for SEID=…` to it, and not the
     // establishment's.
@@ -16050,6 +16010,7 @@ mod tests {
     mod subscription;
     mod ue_qos_request;
     pub(crate) mod up_security;
+    mod usage_monitoring;
 
     /// #691 follow-up: smfd's hand-read flags, used before its logger exists.
     #[test]
@@ -21722,6 +21683,7 @@ mod tests {
                         def_arp: None,
                         pcc_sdf_flow: None,
                         pcc_sdf_unconfirmed: Default::default(),
+                        usage: Default::default(),
                         // No AMF callback URI: nothing to notify, and no
                         // N1N2MessageTransfer is attempted.
                         sm_context_status_uri: None,

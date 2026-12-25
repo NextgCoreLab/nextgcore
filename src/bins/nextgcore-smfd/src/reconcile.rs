@@ -925,6 +925,8 @@ mod tests {
                     nf_instance_id: Some("pcf-1".into()),
                     nf_set_ids: vec!["set1.pcfset.5gc.mnc001.mcc001".into()],
                 },
+                usage: [("lim".to_string(), Default::default())].into(),
+                usage_of: None,
             }),
             Cleanup::UecmDeregister {
                 supi: "imsi-1".into(),

@@ -1,0 +1,1011 @@
+//! Usage monitoring control, the SMF's part (#3157, TS 29.512 §4.2.6.5.3, §4.2.4.10,
+//! §4.2.5.3, feature UMC).
+//!
+//! The PCF gives limits in `umDecs` and names one in the session rule (`refUmData`: the
+//! whole session) or in PCC rules (their traffic). For each limit in use with a threshold
+//! the UPF gets a URR of its own beside the session's ([`crate::SESSION_URR_ID`]), named by
+//! the PDRs of the session or of the rules ([`Plan`]). What the URRs measured is collected
+//! per limit ([`UsageMonitoring::pending`]) until the PCF has taken it:
+//! - at a threshold, and for the rest when a limit ends or the PCF asks (`lastReqUsageData`),
+//!   in an Npcf_SMPolicyControl_Update with `US_RE` ([`spawn_report`]). One that the PCF
+//!   could not take is sent again until it does or the session ends. Its answer has the next
+//!   thresholds; a limit without one is no longer monitored (§4.2.4.10.1);
+//! - at the end of the session in the Npcf_SMPolicyControl_Delete, which waits for the
+//!   last report of the UPF ([`last_usage`]).
+//!
+//! The reports are told apart by URR ID and UR-SEQN (TS 29.244 §5.2.2.3), so one sent again
+//! is counted once. No URR ID is used twice in a session.
+//!
+//! Not supported: `monitoringTime` with its thresholds for after it (the UPF of this core has
+//! no Monitoring Time), which is logged; a session moved from EPS; the dedicated bearers of a
+//! session moved to EPS. An update whose answer is lost is sent again and may be counted
+//! twice by the PCF, since TS 29.512 gives a report no identity.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::context::{smf_self, PolicyBinding};
+use crate::n4_build::{
+    modify_flags, pfcp_ie, reporting_trigger, PdrParams, SessionModificationParams, UrrParams,
+};
+use crate::pcc_sdf::{self, SdfRule};
+use crate::policy::{self, PccDecisions};
+use crate::sm_policy_association::SmPolicyAssociation;
+use crate::SESSION_URR_ID;
+
+/// The URR IDs of the limits are above this.
+const URR_ID_BASE: u32 = 0x100;
+/// How many ended URRs are remembered, for a report sent again after their end.
+const ENDED_KEPT: usize = 8;
+/// How many reports of one URR are remembered.
+const REPORTS_KEPT: usize = 16;
+/// The wait before a report is sent again, doubled up to [`LONGEST_WAIT`].
+const FIRST_WAIT: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
+/// How long the delete of an SM policy waits for the last report of the UPF.
+const LAST_REPORT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 10 });
+/// How long the usage of an ended session is kept for that delete.
+const ENDED_SESSION_KEPT: Duration = Duration::from_secs(120);
+
+/// Used volume in bytes and time in seconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Usage {
+    pub total: u64,
+    pub uplink: u64,
+    pub downlink: u64,
+    pub time: u64,
+}
+
+impl Usage {
+    fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn with(&self, other: &Usage, f: impl Fn(u64, u64) -> u64) -> Self {
+        Self {
+            total: f(self.total, other.total),
+            uplink: f(self.uplink, other.uplink),
+            downlink: f(self.downlink, other.downlink),
+            time: f(self.time, other.time),
+        }
+    }
+}
+
+/// Usage by limit (`umId`).
+pub type UsageByLimit = BTreeMap<String, Usage>;
+
+/// `accuUsageReports` of `usage` (TS 29.512 §5.6.2.18).
+pub fn accumulated(usage: &UsageByLimit) -> Vec<Value> {
+    let report = |(id, u): (&String, &Usage)| {
+        let mut report = json!({ "refUmIds": id });
+        if (u.total, u.uplink, u.downlink) != (0, 0, 0) {
+            report["volUsage"] = json!(u.total);
+            report["volUsageUplink"] = json!(u.uplink);
+            report["volUsageDownlink"] = json!(u.downlink);
+        }
+        if u.time > 0 {
+            report["timeUsage"] = json!(u.time);
+        }
+        report
+    };
+    usage.iter().map(report).collect()
+}
+
+/// The thresholds of a limit; `volume` is total, uplink, downlink.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Thresholds {
+    pub volume: Option<(Option<u64>, Option<u64>, Option<u64>)>,
+    pub time: Option<u32>,
+    /// `inactivityTime`: the time without a packet after which time is not counted.
+    pub inactivity: Option<u32>,
+}
+
+/// The members of `UsageMonitoringData` a report uses up.
+const THRESHOLDS: [&str; 4] = [
+    "volumeThreshold",
+    "volumeThresholdUplink",
+    "volumeThresholdDownlink",
+    "timeThreshold",
+];
+
+impl Thresholds {
+    /// Those of a `UsageMonitoringData`; `None` when it has none, and nothing is monitored.
+    fn of(data: &Value) -> Option<Self> {
+        let volume = |member| data.get(member).and_then(Value::as_u64);
+        let seconds = |member| {
+            let s = data.get(member).and_then(Value::as_u64)?;
+            Some(u32::try_from(s).unwrap_or(u32::MAX))
+        };
+        let volumes = THRESHOLDS[..3].iter().map(|m| volume(*m));
+        let volumes: Vec<Option<u64>> = volumes.collect();
+        let time = seconds(THRESHOLDS[3]);
+        let any = volumes.iter().any(Option::is_some);
+        (any || time.is_some()).then(|| Self {
+            volume: any.then(|| (volumes[0], volumes[1], volumes[2])),
+            time,
+            inactivity: time.and_then(|_| seconds("inactivityTime")),
+        })
+    }
+
+    /// What an Update URR cannot change, since an IE left out changes nothing.
+    fn kind(&self) -> (bool, bool, Option<u32>) {
+        (self.volume.is_some(), self.time.is_some(), self.inactivity)
+    }
+}
+
+/// A URR of a limit at the UPF.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Urr {
+    pub id: u32,
+    pub um_id: String,
+    pub thresholds: Thresholds,
+    /// The UPF removed it.
+    pub ended: bool,
+    /// The UR-SEQNs of its last reports.
+    pub reports: Vec<u32>,
+}
+
+impl Urr {
+    fn params(&self) -> UrrParams {
+        let t = &self.thresholds;
+        let trigger = |on: bool, bit| if on { bit } else { 0 };
+        UrrParams {
+            urr_id: self.id,
+            measurement_method: (t.time.is_some(), t.volume.is_some(), false),
+            reporting_triggers: trigger(t.volume.is_some(), reporting_trigger::VOLTH)
+                | trigger(t.time.is_some(), reporting_trigger::TIMTH),
+            volume_threshold: t.volume,
+            time_threshold: t.time,
+            inactivity_detection_time: t.inactivity,
+            ..Default::default()
+        }
+    }
+}
+
+/// Usage monitoring of one session. Part of its policy binding, and of the durable state.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UsageMonitoring {
+    /// The SMF's N4 SEID of the session, 0 until a limit was in use.
+    pub smf_seid: u64,
+    pub urrs: Vec<Urr>,
+    pub last_urr_id: u32,
+    /// The URRs of the limits that each PDR names.
+    pub pdrs: BTreeMap<u16, BTreeSet<u32>>,
+    /// URRs that a modification that timed out may have created; `pdrs` is then not sure.
+    pub unconfirmed: BTreeSet<u32>,
+    pub unsure: bool,
+    /// Measured, and not taken by the PCF yet.
+    pub pending: UsageByLimit,
+}
+
+impl UsageMonitoring {
+    fn live(&self) -> impl Iterator<Item = &Urr> {
+        self.urrs.iter().filter(|u| !u.ended)
+    }
+
+    fn live_id(&self, um_id: &str) -> Option<u32> {
+        self.live().find(|u| u.um_id == um_id).map(|u| u.id)
+    }
+
+    /// Count a report of the UPF; not one of another URR, and none twice.
+    fn count(&mut self, report: &UsageReport) {
+        let Some(urr) = self.urrs.iter_mut().find(|u| u.id == report.urr_id) else {
+            return;
+        };
+        let Some(seqn) = report.seqn else {
+            log::warn!(
+                "Usage Report of URR {} without a UR-SEQN: not counted",
+                urr.id
+            );
+            return;
+        };
+        if urr.reports.contains(&seqn) {
+            log::info!(
+                "Usage Report {seqn} of URR {} came again: counted once",
+                urr.id
+            );
+            return;
+        }
+        if urr.reports.len() == REPORTS_KEPT {
+            urr.reports.remove(0);
+        }
+        urr.reports.push(seqn);
+        if !report.usage.is_zero() {
+            let pending = self.pending.entry(urr.um_id.clone()).or_default();
+            *pending = pending.with(&report.usage, u64::saturating_add);
+        }
+    }
+
+    fn count_all(&mut self, reports: &[UsageReport]) {
+        reports.iter().for_each(|r| self.count(r));
+    }
+
+    /// The PCF has `sent`, or will not take it.
+    fn settled(&mut self, sent: &UsageByLimit) {
+        for (id, usage) in sent {
+            if let Some(pending) = self.pending.get_mut(id) {
+                *pending = pending.with(usage, u64::saturating_sub);
+            }
+        }
+        self.pending.retain(|_, u| !u.is_zero());
+    }
+
+    /// The UPF has done `plan`.
+    fn done(&mut self, plan: &Plan) {
+        for urr in &mut self.urrs {
+            urr.ended |= plan.remove.contains(&urr.id);
+            if let Some(new) = plan.update.iter().find(|u| u.id == urr.id) {
+                urr.thresholds = new.thresholds;
+            }
+        }
+        self.urrs.extend(plan.create.iter().cloned());
+        let ended = self.urrs.iter().filter(|u| u.ended).count();
+        let mut forget = ended.saturating_sub(ENDED_KEPT);
+        self.urrs.retain(|u| {
+            let keep = !u.ended || forget == 0;
+            forget -= usize::from(!keep);
+            keep
+        });
+        self.pdrs = plan.pdrs.clone();
+        self.unconfirmed.clear();
+        self.unsure = false;
+    }
+}
+
+/// What the UPF is to change so that it counts for the limits in use.
+#[derive(Debug, Default, PartialEq)]
+struct Plan {
+    create: Vec<Urr>,
+    update: Vec<Urr>,
+    remove: Vec<u32>,
+    query: Vec<u32>,
+    /// The URRs of the limits for each PDR of the session once done, and the PDRs to change.
+    pdrs: BTreeMap<u16, BTreeSet<u32>>,
+    changed_pdrs: Vec<u16>,
+}
+
+impl Plan {
+    fn is_empty(&self) -> bool {
+        self.create.is_empty()
+            && self.update.is_empty()
+            && self.remove.is_empty()
+            && self.query.is_empty()
+            && self.changed_pdrs.is_empty()
+    }
+
+    fn modification(&self) -> SessionModificationParams {
+        let thresholds = modify_flags::URR_VOLUME_THRESH | modify_flags::URR_TIME_THRESH;
+        SessionModificationParams {
+            create_urrs: self.create.iter().map(Urr::params).collect(),
+            update_urrs: (self.update.iter())
+                .map(|u| (u.params(), thresholds))
+                .collect(),
+            remove_urr_ids: self.remove.clone(),
+            query_urr_ids: self.query.clone(),
+            update_pdr_urrs: (self.changed_pdrs.iter())
+                .map(|pdr| {
+                    let limits = self.pdrs.get(pdr).into_iter().flatten().copied();
+                    let urrs = std::iter::once(SESSION_URR_ID).chain(limits);
+                    (*pdr, urrs.collect())
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+}
+
+/// The limits that the traffic of each PDR counts for: PDRs 1 and 2 are the default flow,
+/// the others are of `rules`, the PCC rules at the UPF.
+fn limits_of_pdrs(decisions: &PccDecisions, rules: &[SdfRule]) -> BTreeMap<u16, BTreeSet<String>> {
+    let session = decisions.session_um_id();
+    let excluded = excluded_rules(decisions);
+    let of_rule = |id: &str| rule_limit(decisions, id).map(str::to_string);
+    let session_unless = |out: bool| session.filter(|_| !out).map(str::to_string);
+    // A rule without PDRs of its own is the default flow ([`needs_pdrs`]).
+    let default: Vec<&str> = (decisions.pcc_rules.keys())
+        .map(String::as_str)
+        .filter(|id| pcc_sdf::enabled() && !rules.iter().any(|r| r.rule_id == **id))
+        .collect();
+    let default_out = default.iter().any(|id| excluded.contains(id));
+    let default: BTreeSet<String> = (default.iter())
+        .filter_map(|id| of_rule(id))
+        .chain(session_unless(default_out))
+        .collect();
+    let mut pdrs = BTreeMap::from([(1, default.clone()), (2, default)]);
+    for rule in rules {
+        let limits: BTreeSet<String> = of_rule(&rule.rule_id)
+            .into_iter()
+            .chain(session_unless(excluded.contains(rule.rule_id.as_str())))
+            .collect();
+        for pdr in rule.dl_pdr_ids.iter().chain(&rule.ul_pdr_ids) {
+            pdrs.insert(*pdr, limits.clone());
+        }
+    }
+    pdrs
+}
+
+/// The limit that PCC rule `id` names (`refUmData`, of which there is one at most).
+fn rule_limit<'a>(decisions: &'a PccDecisions, id: &str) -> Option<&'a str> {
+    let refs = decisions.pcc_rules.get(id)?.get("refUmData")?;
+    refs.as_array()?.first()?.as_str()
+}
+
+/// The PCC rules whose traffic does not count for the session's limit.
+fn excluded_rules(decisions: &PccDecisions) -> BTreeSet<&str> {
+    let limit = decisions.session_um_id();
+    let data = limit.and_then(|id| decisions.um_decs.get(id));
+    let rules = data.and_then(|d| d.get("exUsagePccRuleIds"));
+    let rules = rules.and_then(Value::as_array);
+    rules
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+/// Whether PCC rule `id` needs PDRs of its own to be counted right.
+pub(crate) fn needs_pdrs(decisions: &PccDecisions, id: &str) -> bool {
+    rule_limit(decisions, id).is_some_and(|um| decisions.um_decs.contains_key(um))
+        || excluded_rules(decisions).contains(id)
+}
+
+fn plan(now: &UsageMonitoring, decisions: &PccDecisions, rules: &[SdfRule]) -> Plan {
+    let limits = limits_of_pdrs(decisions, rules);
+    let in_use: BTreeSet<&String> = limits.values().flatten().collect();
+    let mut plan = Plan::default();
+    let mut last = now.last_urr_id.max(URR_ID_BASE);
+    let mut ids: BTreeMap<&str, u32> = BTreeMap::new();
+    for um_id in in_use {
+        let data = decisions.um_decs.get(um_id.as_str());
+        let Some(thresholds) = data.and_then(Thresholds::of) else {
+            continue;
+        };
+        let urr = now.live().find(|u| u.um_id == *um_id);
+        match urr.filter(|u| u.thresholds.kind() == thresholds.kind()) {
+            Some(urr) => {
+                ids.insert(um_id, urr.id);
+                if urr.thresholds != thresholds {
+                    plan.update.push(Urr {
+                        thresholds,
+                        ..urr.clone()
+                    });
+                }
+            }
+            None => {
+                last += 1;
+                ids.insert(um_id, last);
+                plan.create.push(Urr {
+                    id: last,
+                    um_id: um_id.clone(),
+                    thresholds,
+                    ended: false,
+                    reports: Vec::new(),
+                });
+            }
+        }
+    }
+    let kept: BTreeSet<u32> = ids.values().copied().collect();
+    let gone = now.live().map(|u| u.id).filter(|id| !kept.contains(id));
+    plan.remove = gone.chain(now.unconfirmed.iter().copied()).collect();
+    let asked = decisions.asked_usage();
+    plan.query = (now.live())
+        .filter(|u| kept.contains(&u.id) && asked.includes(&u.um_id))
+        .map(|u| u.id)
+        .collect();
+    for (pdr, limits) in &limits {
+        let urrs = limits.iter().filter_map(|l| ids.get(l.as_str()).copied());
+        plan.pdrs.insert(*pdr, urrs.collect());
+    }
+    let named = |pdrs: &BTreeMap<u16, BTreeSet<u32>>, pdr: &u16| pdrs.get(pdr).cloned();
+    plan.changed_pdrs = (plan.pdrs.iter())
+        .filter(|(pdr, urrs)| now.unsure || named(&now.pdrs, pdr).unwrap_or_default() != **urrs)
+        .map(|(pdr, _)| *pdr)
+        .collect();
+    plan
+}
+
+/// Bring the URRs at the UPF in line with the decisions and the PCC rules that session `r`
+/// holds. The caller has the session's policy lock ([`crate::policy_apply_locks`]).
+pub(crate) async fn apply(r: &str) {
+    let Some(binding) = crate::lookup_policy_binding(r) else {
+        return;
+    };
+    let plan = plan(&binding.usage, &binding.pcc_decisions, &binding.pcc_sdf);
+    if plan.is_empty() {
+        return;
+    }
+    let Some(upf_seid) = crate::lookup_upf_seid(r) else {
+        return;
+    };
+    if binding.pcc_sdf_flow.is_none() {
+        log::warn!(
+            "Usage monitoring on ref={r} is not done: the session is from EPS, or from an \
+             older state file"
+        );
+        return;
+    }
+    for urr in &plan.create {
+        let data = binding.pcc_decisions.um_decs.get(&urr.um_id);
+        if data.is_some_and(|d| d.get("monitoringTime").is_some()) {
+            log::warn!(
+                "Usage monitoring {} on ref={r}: monitoringTime is not supported, its \
+                 thresholds hold after that time too",
+                urr.um_id
+            );
+        }
+    }
+    let smf_seid = crate::smf_n4_seid_for(r);
+    // Before the UPF can report on one of them.
+    change(r, |b| {
+        b.usage.smf_seid = smf_seid;
+        b.usage.last_urr_id = (plan.create.iter())
+            .map(|u| u.id)
+            .fold(b.usage.last_urr_id, u32::max);
+    });
+    match crate::pfcp_modify_with(smf_seid, upf_seid, &plan.modification()).await {
+        Ok(body) => {
+            log::info!(
+                "Usage monitoring on ref={r} (SEID={upf_seid:#x}): URRs created {:?}, updated \
+                 {:?}, removed {:?}, queried {:?}",
+                ids(&plan.create),
+                ids(&plan.update),
+                plan.remove,
+                plan.query
+            );
+            let reports = usage_reports(&body, pfcp_ie::USAGE_REPORT_SMR);
+            let settle = |u: &mut UsageMonitoring| {
+                u.count_all(&reports);
+                u.done(&plan);
+            };
+            if !change(r, |b| {
+                settle(&mut b.usage);
+                b.pcc_decisions.last_req_usage_data = None;
+            }) {
+                // Released in the meantime.
+                with_ended(smf_seid, |e| settle(&mut e.usage));
+            }
+            spawn_report(smf_seid);
+        }
+        Err(e) => {
+            log::warn!(
+                "Usage monitoring on ref={r} (SEID={upf_seid:#x}) not changed, tried again with \
+                 the next policy change: {e}"
+            );
+            if pcc_sdf::classify_pfcp_failure(&e).0 == "timeout" {
+                change(r, |b| {
+                    b.usage.unconfirmed.extend(ids(&plan.create));
+                    b.usage.unsure = true;
+                });
+            }
+        }
+    }
+}
+
+fn ids(urrs: &[Urr]) -> Vec<u32> {
+    urrs.iter().map(|u| u.id).collect()
+}
+
+/// [`apply`], with the policy lock taken here.
+pub(crate) async fn apply_locked(r: &str) {
+    let _applying = crate::SmContextLock::acquire(crate::policy_apply_locks(), r).await;
+    apply(r).await;
+}
+
+/// New PDRs of the PCC rules `rules` name the URRs at the UPF from the start, so that nothing
+/// goes uncounted until [`apply`].
+pub(crate) fn count_in_new_pdrs(
+    pdrs: &mut [PdrParams],
+    now: &UsageMonitoring,
+    decisions: &PccDecisions,
+    rules: &[SdfRule],
+) {
+    if now.live().next().is_none() {
+        return;
+    }
+    let limits = limits_of_pdrs(decisions, rules);
+    for pdr in pdrs {
+        let limits = limits.get(&pdr.pdr_id).into_iter().flatten();
+        pdr.urr_ids.extend(limits.filter_map(|l| now.live_id(l)));
+    }
+}
+
+/// The URRs of PDR `pdr`, for one that is created again.
+pub(crate) fn urrs_of_pdr(now: &UsageMonitoring, pdr: u16) -> Vec<u32> {
+    let limits = now.pdrs.get(&pdr).into_iter().flatten().copied();
+    std::iter::once(SESSION_URR_ID).chain(limits).collect()
+}
+
+/// Change the binding of session `r` and persist it; `false` without one.
+fn change(r: &str, f: impl FnOnce(&mut PolicyBinding)) -> bool {
+    let ctx = smf_self();
+    let Ok(ctx) = ctx.read() else {
+        return false;
+    };
+    let found = ctx
+        .policy_bindings
+        .write()
+        .ok()
+        .and_then(|mut b| b.get_mut(r).map(f))
+        .is_some();
+    if found {
+        ctx.persist();
+    }
+    found
+}
+
+/// The usage of a session that ended, until its SM policy is deleted.
+struct Ended {
+    usage: UsageMonitoring,
+    /// Nothing more comes from the UPF.
+    complete: bool,
+    since: Instant,
+}
+
+fn ended() -> std::sync::MutexGuard<'static, HashMap<u64, Ended>> {
+    static MAP: std::sync::OnceLock<Mutex<HashMap<u64, Ended>>> = std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn with_ended<T>(smf_seid: u64, f: impl FnOnce(&mut Ended) -> T) -> Option<T> {
+    ended().get_mut(&smf_seid).map(f)
+}
+
+/// The SM policy of `binding`, or `binding` itself, is taken out of the context: what was
+/// used goes with the policy's delete ([`last_usage`]). Called with the bindings locked, so
+/// a report finds the usage at one place or the other.
+pub(crate) fn session_ends(binding: &mut PolicyBinding) {
+    let smf_seid = binding.usage.smf_seid;
+    if smf_seid == 0 || binding.sm_policy_id.is_none() {
+        return;
+    }
+    let usage = std::mem::take(&mut binding.usage);
+    // The association names it by this.
+    binding.usage.smf_seid = smf_seid;
+    let complete = usage.live().next().is_none();
+    let mut ended = ended();
+    ended.retain(|_, e| e.since.elapsed() < ENDED_SESSION_KEPT);
+    ended.insert(
+        smf_seid,
+        Ended {
+            usage,
+            complete,
+            since: Instant::now(),
+        },
+    );
+}
+
+/// Change the usage of the session `smf_seid` wherever it is.
+fn with_usage(smf_seid: u64, f: impl FnOnce(&mut UsageMonitoring)) {
+    if smf_seid == 0 {
+        return;
+    }
+    let ctx = smf_self();
+    let Ok(ctx) = ctx.read() else {
+        return;
+    };
+    {
+        let Ok(mut bindings) = ctx.policy_bindings.write() else {
+            return;
+        };
+        let holds =
+            |b: &&mut PolicyBinding| b.usage.smf_seid == smf_seid && b.sm_policy_id.is_some();
+        match bindings.values_mut().find(holds) {
+            Some(b) => f(&mut b.usage),
+            None => {
+                with_ended(smf_seid, |e| f(&mut e.usage));
+                return;
+            }
+        }
+    }
+    ctx.persist();
+}
+
+/// The Usage Reports of a Session Report Request.
+pub(crate) fn on_session_report(smf_seid: u64, payload: &[u8]) {
+    let reports = usage_reports(payload, pfcp_ie::USAGE_REPORT_SRR);
+    for r in &reports {
+        log::info!(
+            "PFCP Usage Report: SEID={smf_seid:#x}, URR ID={}, UL={} bytes, DL={} bytes, {} s",
+            r.urr_id,
+            r.usage.uplink,
+            r.usage.downlink,
+            r.usage.time
+        );
+    }
+    if reports.iter().any(|r| r.urr_id != SESSION_URR_ID) {
+        with_usage(smf_seid, |u| u.count_all(&reports));
+        spawn_report(smf_seid);
+    }
+}
+
+/// The UPF deleted the session: the last usage of its URRs is in `answer`.
+pub(crate) fn on_session_deleted(smf_seid: u64, answer: &[u8]) {
+    let reports = usage_reports(answer, pfcp_ie::USAGE_REPORT_SDR);
+    with_usage(smf_seid, |u| {
+        u.count_all(&reports);
+        u.urrs.iter_mut().for_each(|urr| urr.ended = true);
+        u.pdrs.clear();
+    });
+    with_ended(smf_seid, |e| e.complete = true);
+    spawn_report(smf_seid);
+}
+
+/// The usage that the delete of an SM policy has to give the PCF: after the last report of
+/// the UPF and the answer to an update under way, for which it waits a limited time.
+pub(crate) async fn last_usage(association: &mut SmPolicyAssociation) {
+    let Some(smf_seid) = association.usage_of.take() else {
+        return;
+    };
+    let until = Instant::now() + LAST_REPORT_WAIT;
+    loop {
+        let Some(complete) = with_ended(smf_seid, |e| e.complete) else {
+            return;
+        };
+        if complete && !is_posting(smf_seid) {
+            break;
+        }
+        if Instant::now() >= until {
+            log::warn!(
+                "SM policy {}: deleted without the last usage of SEID {smf_seid:#x}, which \
+                 the UPF did not report in time",
+                association.sm_policy_id
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if let Some(e) = ended().remove(&smf_seid) {
+        association.usage = e.usage.pending;
+    }
+}
+
+/// The one task that reports for a session.
+#[derive(Default)]
+struct Reporting {
+    /// There is more since it last looked.
+    again: bool,
+    /// An update is under way.
+    posting: bool,
+}
+
+fn reporting() -> std::sync::MutexGuard<'static, HashMap<u64, Reporting>> {
+    static MAP: std::sync::OnceLock<Mutex<HashMap<u64, Reporting>>> = std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn is_posting(smf_seid: u64) -> bool {
+    reporting().get(&smf_seid).is_some_and(|r| r.posting)
+}
+
+fn set_posting(smf_seid: u64, posting: bool) {
+    if let Some(r) = reporting().get_mut(&smf_seid) {
+        r.posting = posting;
+    }
+}
+
+/// What is to be reported now for the session `smf_seid`, if it goes on.
+struct Next {
+    r: String,
+    association: SmPolicyAssociation,
+    usage: UsageByLimit,
+    /// The limits as they were when they were used.
+    limits: serde_json::Map<String, Value>,
+}
+
+fn next(smf_seid: u64) -> Option<Next> {
+    let ctx = smf_self();
+    let ctx = ctx.read().ok()?;
+    let bindings = ctx.policy_bindings.read().ok()?;
+    let (r, b) = bindings
+        .iter()
+        .find(|(_, b)| b.usage.smf_seid == smf_seid && !b.usage.pending.is_empty())?;
+    Some(Next {
+        r: r.clone(),
+        association: b.sm_policy()?,
+        usage: b.usage.pending.clone(),
+        limits: b.pcc_decisions.um_decs.clone(),
+    })
+}
+
+/// Report what is pending for the session `smf_seid` to the PCF, off the caller's path.
+pub(crate) fn spawn_report(smf_seid: u64) {
+    if next(smf_seid).is_none() {
+        return;
+    }
+    let mut all = reporting();
+    if let Some(running) = all.get_mut(&smf_seid) {
+        running.again = true;
+        return;
+    }
+    all.insert(smf_seid, Reporting::default());
+    drop(all);
+    tokio::spawn(async move {
+        report(smf_seid).await;
+    });
+}
+
+async fn report(smf_seid: u64) {
+    let mut wait = FIRST_WAIT;
+    loop {
+        if let Some(r) = reporting().get_mut(&smf_seid) {
+            *r = Reporting {
+                again: false,
+                posting: true,
+            };
+        }
+        let Some(next) = next(smf_seid) else {
+            let mut all = reporting();
+            if all.get(&smf_seid).is_some_and(|r| r.again) {
+                continue;
+            }
+            all.remove(&smf_seid);
+            return;
+        };
+        let (r, policy_id) = (&next.r, &next.association.sm_policy_id);
+        let body = json!({
+            "repPolicyCtrlReqTriggers": ["US_RE"],
+            "accuUsageReports": accumulated(&next.usage),
+        });
+        let limits: Vec<&String> = next.usage.keys().collect();
+        match policy::post_sm_policy_update(&next.association, &body).await {
+            Ok(answer) => {
+                with_usage(smf_seid, |u| u.settled(&next.usage));
+                set_posting(smf_seid, false);
+                log::info!(
+                    "ref={r}: usage of {limits:?} reported to the PCF (smPolicyId={policy_id})"
+                );
+                used_up(&next, &answer).await;
+                crate::apply_pcf_update_answer(r, answer, "usage report").await;
+                apply_locked(r).await;
+                wait = FIRST_WAIT;
+            }
+            Err(policy::PolicyError::Rejected { status, detail })
+                if status < 500 && status != 429 =>
+            {
+                with_usage(smf_seid, |u| u.settled(&next.usage));
+                set_posting(smf_seid, false);
+                log::warn!(
+                    "ref={r}: the PCF refused the usage of {limits:?}, which is dropped \
+                     (smPolicyId={policy_id}): {status} {detail}"
+                );
+            }
+            Err(e) => {
+                set_posting(smf_seid, false);
+                log::warn!(
+                    "ref={r}: usage of {limits:?} not reported to the PCF \
+                     (smPolicyId={policy_id}), sent again in {wait:?}: {e}"
+                );
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(LONGEST_WAIT);
+            }
+        }
+    }
+}
+
+/// The thresholds of reported limits hold no longer (TS 29.512 §4.2.4.10.1: the answer gives
+/// new ones to go on); not those that the PCF changed since. The new ones are held at once, so
+/// that no limit is lost when the rest of the answer cannot be applied.
+async fn used_up(reported: &Next, answer: &Value) {
+    let r = reported.r.as_str();
+    let _applying = crate::SmContextLock::acquire(crate::policy_apply_locks(), r).await;
+    change(r, |b| {
+        for id in reported.usage.keys() {
+            let held = b.pcc_decisions.um_decs.get_mut(id);
+            let Some(held) = held.filter(|d| Some(&**d) == reported.limits.get(id)) else {
+                continue;
+            };
+            if let Some(held) = held.as_object_mut() {
+                held.retain(|member, _| !THRESHOLDS.contains(&member.as_str()));
+            }
+        }
+        if let Some(new) = answer.get("umDecs") {
+            b.pcc_decisions.apply(&json!({ "umDecs": new }));
+        }
+    });
+}
+
+/// At the start: report what the PCF had not taken before.
+pub(crate) fn restored() {
+    let ctx = smf_self();
+    let seids: Vec<u64> = ctx
+        .read()
+        .ok()
+        .and_then(|ctx| {
+            let bindings = ctx.policy_bindings.read().ok()?;
+            let pending = bindings.values().filter(|b| !b.usage.pending.is_empty());
+            Some(pending.map(|b| b.usage.smf_seid).collect())
+        })
+        .unwrap_or_default();
+    seids.into_iter().for_each(spawn_report);
+}
+
+/// A Usage Report of the UPF (TS 29.244 Tables 7.5.5.2-1, 7.5.7.2-1 and 7.5.8.3-1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct UsageReport {
+    pub urr_id: u32,
+    pub seqn: Option<u32>,
+    pub usage: Usage,
+}
+
+/// The Usage Reports in the message `body`, which are IEs of type `ie_type` there. One
+/// without a URR ID is left out.
+pub(crate) fn usage_reports(body: &[u8], ie_type: u16) -> Vec<UsageReport> {
+    let number = |ie: &[u8], t| {
+        let value = crate::pfcp_path::find_ie(ie, t)?;
+        Some(u32::from_be_bytes(value.get(..4)?.try_into().ok()?))
+    };
+    let mut out = Vec::new();
+    for ie in crate::qos_mon::ies(body, ie_type) {
+        let Some(urr_id) = number(&ie, pfcp_ie::URR_ID) else {
+            log::warn!("Usage Report without a URR ID: ignored");
+            continue;
+        };
+        let volume = crate::pfcp_path::find_ie(&ie, pfcp_ie::VOLUME_MEASUREMENT);
+        let mut usage = volume.map(volume_measurement).unwrap_or_default();
+        usage.time = number(&ie, pfcp_ie::DURATION_MEASUREMENT).map_or(0, u64::from);
+        out.push(UsageReport {
+            urr_id,
+            seqn: number(&ie, pfcp_ie::UR_SEQN),
+            usage,
+        });
+    }
+    out
+}
+
+/// Volume Measurement (TS 29.244 §8.2.40): the volumes its flags name, in bytes. A total
+/// that is not there is the sum.
+fn volume_measurement(value: &[u8]) -> Usage {
+    let Some((flags, mut rest)) = value.split_first() else {
+        return Usage::default();
+    };
+    let mut volume = |bit: u8| {
+        if flags & bit == 0 || rest.len() < 8 {
+            return None;
+        }
+        let (v, after) = rest.split_at(8);
+        rest = after;
+        Some(u64::from_be_bytes(v.try_into().ok()?))
+    };
+    let (total, uplink, downlink) = (volume(1), volume(2), volume(4));
+    let (uplink, downlink) = (uplink.unwrap_or(0), downlink.unwrap_or(0));
+    Usage {
+        total: total.unwrap_or_else(|| uplink.saturating_add(downlink)),
+        uplink,
+        downlink,
+        time: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decisions(data: Value) -> PccDecisions {
+        let mut held = PccDecisions::default();
+        held.apply(&json!({
+            "sessRules": { "s": { "sessRuleId": "s", "refUmData": "m" } },
+            "umDecs": { "m": data },
+        }));
+        held
+    }
+
+    fn urrs(plan: &Plan) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u16>) {
+        let changed = plan.changed_pdrs.clone();
+        (
+            ids(&plan.create),
+            ids(&plan.update),
+            plan.remove.clone(),
+            changed,
+        )
+    }
+
+    /// A URR that may be there after a timeout is removed, and its ID is not used again; the
+    /// PDRs are all written again. A limit with another kind of threshold gets a new URR.
+    #[test]
+    fn a_modification_that_timed_out_is_put_right_3157() {
+        let mut now = UsageMonitoring::default();
+        let volume = decisions(json!({ "umId": "m", "volumeThreshold": 10 }));
+        let first = plan(&now, &volume, &[]);
+        assert_eq!(urrs(&first), (vec![0x101], vec![], vec![], vec![1, 2]));
+        now.last_urr_id = 0x101;
+        now.unconfirmed.insert(0x101);
+        now.unsure = true;
+        let second = plan(&now, &volume, &[]);
+        assert_eq!(
+            urrs(&second),
+            (vec![0x102], vec![], vec![0x101], vec![1, 2])
+        );
+        // Without a limit now, the PDRs that may name that URR are written, too.
+        let none = plan(&now, &PccDecisions::default(), &[]);
+        assert_eq!(urrs(&none), (vec![], vec![], vec![0x101], vec![1, 2]));
+        now.last_urr_id = 0x102;
+        now.done(&second);
+        assert!(plan(&now, &volume, &[]).is_empty());
+
+        let more = decisions(json!({ "umId": "m", "volumeThreshold": 20 }));
+        assert_eq!(
+            urrs(&plan(&now, &more, &[])),
+            (vec![], vec![0x102], vec![], vec![])
+        );
+        let time = decisions(json!({ "umId": "m", "timeThreshold": 20, "inactivityTime": 5 }));
+        let third = plan(&now, &time, &[]);
+        assert_eq!(urrs(&third), (vec![0x103], vec![], vec![0x102], vec![1, 2]));
+        let params = third.create[0].params();
+        assert_eq!(params.measurement_method, (true, false, false));
+        assert_eq!(params.reporting_triggers, reporting_trigger::TIMTH);
+        assert_eq!(params.inactivity_detection_time, Some(5));
+    }
+
+    /// A PDR that is created names the URR of its limit at once.
+    #[test]
+    fn a_new_pdr_names_the_urr_of_its_limit_3157() {
+        let mut now = UsageMonitoring::default();
+        let held = decisions(json!({ "umId": "m", "volumeThreshold": 10 }));
+        now.done(&plan(&now, &held, &[]));
+        let mut pdrs = [PdrParams {
+            pdr_id: 1,
+            urr_ids: vec![SESSION_URR_ID],
+            ..Default::default()
+        }];
+        count_in_new_pdrs(&mut pdrs, &now, &held, &[]);
+        assert_eq!(pdrs[0].urr_ids, [SESSION_URR_ID, 0x101]);
+    }
+
+    /// The last URRs that ended are remembered, for a report that comes late; not all.
+    #[test]
+    fn ended_urrs_are_forgotten_after_a_while_3157() {
+        let mut now = UsageMonitoring::default();
+        let on = decisions(json!({ "umId": "m", "volumeThreshold": 10 }));
+        let off = PccDecisions::default();
+        for _ in 0..20 {
+            for held in [&on, &off] {
+                let next = plan(&now, held, &[]);
+                now.last_urr_id = next
+                    .create
+                    .iter()
+                    .map(|u| u.id)
+                    .fold(now.last_urr_id, u32::max);
+                now.done(&next);
+            }
+        }
+        let kept: Vec<u32> = ids(&now.urrs);
+        assert_eq!(kept, (0x10D..=0x114).collect::<Vec<_>>());
+        let late = |urr_id| UsageReport {
+            urr_id,
+            seqn: Some(0),
+            usage: Usage {
+                time: 3,
+                ..Default::default()
+            },
+        };
+        now.count_all(&[late(0x114), late(0x101), late(0x114)]);
+        assert_eq!(now.pending["m"].time, 3);
+    }
+
+    /// The members of a Volume Measurement are there as its flags say.
+    #[test]
+    fn a_volume_measurement_is_read_by_its_flags_3157() {
+        let read = |flags: u8, volumes: &[u64]| {
+            let octets = volumes.iter().flat_map(|v| v.to_be_bytes());
+            let value: Vec<u8> = std::iter::once(flags).chain(octets).collect();
+            let u = volume_measurement(&value);
+            (u.total, u.uplink, u.downlink)
+        };
+        assert_eq!(read(7, &[9, 4, 5]), (9, 4, 5));
+        assert_eq!(read(6, &[4, 5]), (9, 4, 5));
+        assert_eq!(read(4, &[5]), (5, 0, 5));
+        assert_eq!(read(7, &[9]), (9, 0, 0), "cut short");
+        assert_eq!(volume_measurement(&[]), Usage::default());
+    }
+}

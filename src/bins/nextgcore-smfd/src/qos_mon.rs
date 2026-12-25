@@ -1416,7 +1416,7 @@ pub fn reports_in(payload: &[u8]) -> Vec<(u8, QosMonitoringReport)> {
 }
 
 /// The values of every top-level IE of `ie_type` in `data`.
-fn ies(data: &[u8], ie_type: u16) -> Vec<Vec<u8>> {
+pub(crate) fn ies(data: &[u8], ie_type: u16) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut at = 0;
     while at + 4 <= data.len() {

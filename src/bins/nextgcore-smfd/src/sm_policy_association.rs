@@ -31,6 +31,12 @@ pub struct SmPolicyAssociation {
     pub sm_policy_uri: Option<String>,
     #[serde(default)]
     pub pcf: PcfIdentity,
+    /// The usage its delete reports (#3157, TS 29.512 §4.2.5.3).
+    #[serde(default)]
+    pub usage: crate::usage_mon::UsageByLimit,
+    /// The session (by the SMF's N4 SEID) whose last usage the delete waits for.
+    #[serde(skip)]
+    pub usage_of: Option<u64>,
 }
 
 /// The absolute URI of a created association: `location` as the PCF gave it, a relative
@@ -70,6 +76,7 @@ impl SmPolicyAssociation {
             sm_policy_id: decision.sm_policy_id.clone(),
             sm_policy_uri: decision.sm_policy_uri.clone(),
             pcf: pcf.clone(),
+            ..Default::default()
         })
     }
 
@@ -202,6 +209,7 @@ impl SmPolicyAssociation {
             sm_policy_id: id.to_string(),
             sm_policy_uri: Some(resource_uri(None, id, (&pcf.host, pcf.port))),
             pcf: pcf.identity(),
+            ..Default::default()
         }
     }
 }
