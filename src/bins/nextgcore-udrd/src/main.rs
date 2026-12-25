@@ -2970,7 +2970,6 @@ async fn handle_policy_data(parts: &[&str], method: &str, request: &SbiRequest) 
 fn policy_ue_resource<'a>(supi: &'a str, resource: &str) -> Option<PolicyResource<'a>> {
     match resource {
         "am-data" => Some(PolicyResource::Am(supi)),
-        "sm-data" => Some(PolicyResource::Sm(supi)),
         "ue-policy-set" => Some(PolicyResource::UePolicySet(supi)),
         _ => None,
     }
@@ -3004,14 +3003,13 @@ fn policy_doc_put(supi: &str, resource: &str, doc: serde_json::Value) -> bool {
     let ds = nextgcore_udrd::data_store::store();
     match resource {
         "am-data" => ds.policy_am_put(supi, doc),
-        "sm-data" => ds.policy_sm_put(supi, doc),
         "ue-policy-set" => ds.policy_ue_put(supi, doc),
         _ => false,
     }
 }
 
-/// PUT a provisioned per-UE policy document (`am-data`, `sm-data`,
-/// `ue-policy-set`).
+/// PUT a provisioned per-UE policy document (`am-data`, `ue-policy-set`; for `sm-data` see
+/// [`sm_policy_put`]).
 fn policy_put(supi: &str, resource: &str, request: &SbiRequest) -> SbiResponse {
     let body = match parse_json_body(request) {
         Ok(v) => v,
@@ -3037,27 +3035,18 @@ fn policy_put(supi: &str, resource: &str, request: &SbiRequest) -> SbiResponse {
 }
 
 /// PATCH a provisioned per-UE policy document (TS 29.519 §5.2: `am-data` :143,
-/// `sm-data` :333, `ue-policy-set` :484 — all `405` before #87).
+/// `ue-policy-set` :484 — `405` before #87; for `sm-data` see [`sm_policy_patch`]).
 ///
 /// An absent document starts empty rather than 404ing: PATCH is how a PCF
 /// provisions a delta, and refusing the first one would mean a document could
 /// only ever be created by a full PUT the consumer may not have.
-async fn policy_patch(supi: &str, resource: &str, request: &SbiRequest) -> SbiResponse {
+fn policy_patch(supi: &str, resource: &str, request: &SbiRequest) -> SbiResponse {
     let at = match resource {
         "am-data" => DocRef::PolicyAm(supi),
-        "sm-data" => DocRef::PolicySm(supi),
         "ue-policy-set" => DocRef::PolicyUe(supi),
         _ => return send_not_found("Unknown policy-data resource", None),
     };
-    // The policy of a subscriber that was never PUT is made of the subscription, and
-    // a PATCH changes that: from an empty document, one slice would be left of all.
-    let mut start = serde_json::json!({});
-    if resource == "sm-data" && policy_doc_get(supi, resource).is_none() {
-        start = match derived_sm_policy(supi).await {
-            Ok(derived) => derived,
-            Err(refused) => return *refused,
-        };
-    }
+    let start = serde_json::json!({});
     let _in_order = change_in_order();
     let done = match patch_stored(at, request, Absent::StartFrom(start), NO_REPORT) {
         Ok(done) => done,
@@ -3173,7 +3162,7 @@ async fn handle_policy_ue_data(parts: &[&str], method: &str, request: &SbiReques
                 SbiResponse::with_status(200).with_body(body.to_string(), "application/json")
             }
             "PUT" => policy_put(supi, "am-data", request),
-            "PATCH" => policy_patch(supi, "am-data", request).await,
+            "PATCH" => policy_patch(supi, "am-data", request),
             _ => send_method_not_allowed(method, "policy-data/ues/am-data"),
         },
         "sm-data" if !tail.is_empty() => {
@@ -3201,6 +3190,7 @@ async fn handle_policy_ue_data(parts: &[&str], method: &str, request: &SbiReques
                         Err(refused) => return *refused,
                     },
                 };
+                let stored = with_usage_mon(supi, stored);
                 match filter_sm_policy_data(&stored, snssai.as_ref(), dnn.as_deref()) {
                     Some(doc) => {
                         let doc = apply_fields_param(doc, request);
@@ -3212,8 +3202,8 @@ async fn handle_policy_ue_data(parts: &[&str], method: &str, request: &SbiReques
                     ),
                 }
             }
-            "PUT" => policy_put(supi, "sm-data", request),
-            "PATCH" => policy_patch(supi, "sm-data", request).await,
+            "PUT" => sm_policy_put(supi, request),
+            "PATCH" => sm_policy_patch(supi, request).await,
             _ => send_method_not_allowed(method, "policy-data/ues/sm-data"),
         },
         "ue-policy-set" => match method {
@@ -3269,7 +3259,7 @@ async fn handle_policy_ue_data(parts: &[&str], method: &str, request: &SbiReques
                 }
             }
             "PUT" => policy_put(supi, "ue-policy-set", request),
-            "PATCH" => policy_patch(supi, "ue-policy-set", request).await,
+            "PATCH" => policy_patch(supi, "ue-policy-set", request),
             _ => send_method_not_allowed(method, "policy-data/ues/ue-policy-set"),
         },
         _ => send_not_found(&format!("Unknown policy resource: {resource}"), None),
@@ -3277,8 +3267,7 @@ async fn handle_policy_ue_data(parts: &[&str], method: &str, request: &SbiReques
 }
 
 /// `/policy-data/ues/{ueId}/sm-data/{usageMonId}` — the UsageMonData document
-/// (TS 29.519 §5.2). Keyed `{supi}\u{1f}{usageMonId}` so one UE's monitoring
-/// documents are independent of another's.
+/// (TS 29.519 §5.2.6), which is also the entry of `umData` in the UE's SmPolicyData.
 fn handle_policy_usage_mon(
     supi: &str,
     usage_mon_id: &str,
@@ -3286,11 +3275,10 @@ fn handle_policy_usage_mon(
     request: &SbiRequest,
 ) -> SbiResponse {
     let ds = nextgcore_udrd::data_store::store();
-    let key = format!("{supi}\u{1f}{usage_mon_id}");
     let resource = PolicyResource::UsageMon(supi, usage_mon_id);
     let path = resource.path();
     match method {
-        "GET" => match ds.doc_get("policy-usage-mon", &key) {
+        "GET" => match ds.usage_mon(supi).remove(usage_mon_id) {
             Some(doc) => {
                 SbiResponse::with_status(200).with_body(doc.to_string(), "application/json")
             }
@@ -3298,35 +3286,179 @@ fn handle_policy_usage_mon(
         },
         "PUT" => {
             let body = match parse_json_body(request) {
-                Ok(v) if v.is_object() => v,
-                Ok(_) => {
-                    return send_bad_request(
-                        "Body must be a JSON object",
-                        Some("INVALID_MSG_FORMAT"),
-                    )
-                }
+                Ok(v) => v,
                 Err(resp) => return *resp,
             };
+            if let Err(refused) = check_usage_mon(usage_mon_id, &body) {
+                return *refused;
+            }
             let _in_order = change_in_order();
-            let created = ds.doc_put("policy-usage-mon", &key, body.clone());
+            let existed = ds.usage_mon_set(supi, usage_mon_id, Some(body.clone()));
             notify_policy_change(supi, resource, Some(&body));
-            if created {
+            if existed {
+                SbiResponse::with_status(204)
+            } else {
                 SbiResponse::with_status(201)
                     .with_header("Location", path)
                     .with_body(body.to_string(), "application/json")
-            } else {
-                SbiResponse::with_status(204)
             }
         }
         "DELETE" => {
             let _in_order = change_in_order();
-            if ds.doc_remove("policy-usage-mon", &key).is_some() {
+            if ds.usage_mon_set(supi, usage_mon_id, None) {
                 notify_policy_change(supi, resource, None);
             }
             SbiResponse::with_status(204)
         }
         _ => send_method_not_allowed(method, "policy-data/ues/sm-data/{usageMonId}"),
     }
+}
+
+/// A UsageMonData is an object with the `limitId` it is stored for (TS 29.519 §5.2.6.2).
+fn check_usage_mon(id: &str, doc: &serde_json::Value) -> Result<(), Box<SbiResponse>> {
+    if !doc.is_object() {
+        let detail = "UsageMonData must be a JSON object";
+        return Err(Box::new(send_bad_request(
+            detail,
+            Some("INVALID_MSG_FORMAT"),
+        )));
+    }
+    match doc.get("limitId") {
+        Some(limit) if limit.as_str() == Some(id) => Ok(()),
+        None => Err(Box::new(send_bad_request(
+            "limitId is required",
+            Some("MANDATORY_IE_MISSING"),
+        ))),
+        Some(_) => Err(Box::new(send_bad_request(
+            "limitId is not the identifier of the resource",
+            Some("MANDATORY_IE_INCORRECT"),
+        ))),
+    }
+}
+
+/// `doc`, an SM policy document of `supi`, with the UE's usage monitoring data.
+fn with_usage_mon(supi: &str, mut doc: serde_json::Value) -> serde_json::Value {
+    let usage = nextgcore_udrd::data_store::store().usage_mon(supi);
+    if let Some(members) = doc.as_object_mut() {
+        members.remove("umData");
+        if !usage.is_empty() {
+            members.insert("umData".to_string(), usage.into());
+        }
+    }
+    doc
+}
+
+/// Take the usage monitoring data out of an SM policy document that is to be stored.
+/// `None` when it has none.
+fn take_usage_mon(
+    doc: &mut serde_json::Value,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, Box<SbiResponse>> {
+    let of_doc = doc.as_object_mut().and_then(|d| d.remove("umData"));
+    let usage = match of_doc {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::Object(usage)) => usage,
+        Some(_) => {
+            let detail = "umData must be a JSON object";
+            return Err(Box::new(send_bad_request(
+                detail,
+                Some("INVALID_MSG_FORMAT"),
+            )));
+        }
+    };
+    for (id, one) in &usage {
+        check_usage_mon(id, one)?;
+    }
+    Ok(Some(usage))
+}
+
+/// Make `usage` the usage monitoring data of the UE. Whether that changed any.
+fn store_usage_mon(supi: &str, usage: serde_json::Map<String, serde_json::Value>) -> bool {
+    let ds = nextgcore_udrd::data_store::store();
+    let before = ds.usage_mon(supi);
+    for id in before.keys().filter(|id| !usage.contains_key(*id)) {
+        ds.usage_mon_set(supi, id, None);
+    }
+    let changed = before != usage;
+    for (id, doc) in usage {
+        if before.get(&id) != Some(&doc) {
+            ds.usage_mon_set(supi, &id, Some(doc));
+        }
+    }
+    changed
+}
+
+/// PUT the SM policy document of a UE. Without `umData` it leaves the usage monitoring data
+/// as it is: that is what the UE has used, and not a part of what is provisioned.
+fn sm_policy_put(supi: &str, request: &SbiRequest) -> SbiResponse {
+    let mut body = match parse_json_body(request) {
+        Ok(v) if v.is_object() => v,
+        Ok(_) => return send_bad_request("Body must be a JSON object", Some("INVALID_MSG_FORMAT")),
+        Err(resp) => return *resp,
+    };
+    let usage = match take_usage_mon(&mut body) {
+        Ok(usage) => usage,
+        Err(refused) => return *refused,
+    };
+    let _in_order = change_in_order();
+    let ds = nextgcore_udrd::data_store::store();
+    // Before the document is replaced, which may have some of an earlier release.
+    store_usage_mon(supi, usage.unwrap_or_else(|| ds.usage_mon(supi)));
+    let created = ds.policy_sm_put(supi, body.clone());
+    let at = PolicyResource::Sm(supi);
+    let path = at.path();
+    let body = with_usage_mon(supi, body);
+    notify_policy_change(supi, at, Some(&body));
+    if created {
+        SbiResponse::with_status(201)
+            .with_header("Location", path)
+            .with_body(body.to_string(), "application/json")
+    } else {
+        SbiResponse::with_status(204)
+    }
+}
+
+/// PATCH the SM policy document of a UE (TS 29.519 §5.2.5.3.2). A change of an entry of
+/// `umData` is one of its resource (NOTE 3).
+async fn sm_policy_patch(supi: &str, request: &SbiRequest) -> SbiResponse {
+    // The policy of a subscriber that was never PUT is made of the subscription, and
+    // a PATCH changes that: from an empty document, one slice would be left of all.
+    let mut start = serde_json::json!({});
+    if policy_doc_get(supi, "sm-data").is_none() {
+        start = match derived_sm_policy(supi).await {
+            Ok(derived) => derived,
+            Err(refused) => return *refused,
+        };
+    }
+    let body = match parse_json_body(request) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let _in_order = change_in_order();
+    let ds = nextgcore_udrd::data_store::store();
+    let usage = ds.usage_mon(supi);
+    let mut patched_usage = None;
+    let done: Result<_, Box<SbiResponse>> = ds.update(DocRef::PolicySm(supi), |stored| {
+        let mut doc = stored.unwrap_or(&start).clone();
+        if let Some(members) = doc.as_object_mut() {
+            members.remove("umData");
+            if !usage.is_empty() {
+                members.insert("umData".to_string(), usage.clone().into());
+            }
+        }
+        let mut patched = patch::apply(&doc, &body, NO_REPORT).map_err(patch_refused)?;
+        patched_usage = take_usage_mon(&mut patched.doc)?;
+        Ok(patched.doc)
+    });
+    let (doc, changed) = match done {
+        Ok(done) => done,
+        Err(refused) => return *refused,
+    };
+    let usage_changed = store_usage_mon(supi, patched_usage.unwrap_or_default());
+    if changed || usage_changed {
+        let doc = with_usage_mon(supi, doc);
+        notify_policy_change(supi, PolicyResource::Sm(supi), Some(&doc));
+    }
+    SbiResponse::with_status(204)
 }
 
 /// `/policy-data/subs-to-notify[/{subsId}]` — TS 29.519 §5.2 (:1077, :1250).
@@ -5736,6 +5868,7 @@ fn parse_nrf_host_port(uri: &str) -> Option<(String, u16)> {
 #[cfg(test)]
 mod tests {
     mod policy_data_notify;
+    mod usage_mon;
 
     use super::*;
 

@@ -134,6 +134,8 @@ pub const NEXTGCORE_IPV4_STRING: &str = "ipv4";
 pub const NEXTGCORE_IPV6_STRING: &str = "ipv6";
 pub const NEXTGCORE_IPV4_FRAMED_ROUTES_STRING: &str = "ipv4_framed_routes";
 pub const NEXTGCORE_IPV6_FRAMED_ROUTES_STRING: &str = "ipv6_framed_routes";
+/// The usage monitoring key of a PCC rule.
+pub const NEXTGCORE_MONITORING_KEY_STRING: &str = "monitoring_key";
 pub const NEXTGCORE_PCC_RULE_STRING: &str = "pcc_rule";
 pub const NEXTGCORE_MBR_STRING: &str = "mbr";
 pub const NEXTGCORE_GBR_STRING: &str = "gbr";
@@ -299,6 +301,9 @@ pub struct NextgcorePccRule {
     pub id: Option<String>,
     pub name: Option<String>,
     pub precedence: i32,
+    /// Its traffic counts for the usage limit of this key.
+    #[serde(default)]
+    pub monitoring_key: Option<String>,
     pub qos: NextgcoreQos,
     pub flow: Vec<NextgcoreFlow>,
     pub num_of_flow: usize,
@@ -309,6 +314,7 @@ impl NextgcorePccRule {
     pub fn clear(&mut self) {
         self.id = None;
         self.name = None;
+        self.monitoring_key = None;
         self.flow.clear();
         self.num_of_flow = 0;
     }

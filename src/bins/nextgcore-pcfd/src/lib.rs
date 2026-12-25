@@ -69,6 +69,8 @@ pub mod ue_policy; // Rel-16: URSP rule provisioning (TS 23.503)
 pub mod ue_policy_sections; // #2862: the UE policy sections in the UDR's UePolicySet
 pub mod ue_policy_state; // #2863: the UE policy associations over a restart
 pub mod ue_rules;
+pub mod usage_allowance; // #2873: what a usage limit allows, and what an SMF reports
+pub mod usage_mon; // #2873: usage monitoring control (TS 29.512 feature 5)
 pub mod vplmn_qos; // #1541: VPLMN-QoS-Control (TS 29.512 feature 49)
 
 // Re-export the WSB-1/H2 strict-peer surface (PcfBinding body builder and

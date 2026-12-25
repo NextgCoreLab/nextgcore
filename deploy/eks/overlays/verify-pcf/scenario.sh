@@ -41,6 +41,9 @@
 #   policy-array    #2966         One notification of the UDR with changes of two subscribers reaches
 #                                 both; one with a deletion alone reaches its subscriber. The body of
 #                                 an older UDR is still taken.
+#   usage-limit     #2873         Two PDU sessions share the usage limit of a subscriber. What the SMF
+#                                 reports is taken off in the UDR and gives the next threshold. When
+#                                 the rest of one session uses the limit up, the other is stopped.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.
@@ -49,7 +52,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="changed-rules updates no-answer ue-away udr-down failed-page registers-again consumers ue-qos af-events pc-events bsf-binding policy-kept am-policy policy-array"
+CASES="changed-rules updates no-answer ue-away udr-down failed-page registers-again consumers ue-qos af-events pc-events bsf-binding policy-kept am-policy policy-array usage-limit"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -933,7 +933,7 @@ pub(crate) fn build_sm_policy_notification(
     if let Some(map) = qos_decs.as_object_mut() {
         map.extend(af_qos_decs);
     }
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "resourceUri": pcf_resource_uri(&format!("/npcf-smpolicycontrol/v1/sm-policies/{}", sess.sm_policy_id)),
         "smPolicyDecision": {
             "sessRules": parts.sess_rules,
@@ -943,6 +943,9 @@ pub(crate) fn build_sm_policy_notification(
             "traffContDecs": parts.traff_cont_decs,
         },
     });
+    let decision = &mut body["smPolicyDecision"];
+    let notify = crate::usage_mon::Statement::Notify;
+    sess.usage.state_in(decision, sess, notify);
     Some((body, sd, arp))
 }
 
@@ -2619,9 +2622,9 @@ pub async fn pcf_udr_get_sm_policy_data(
     }
 }
 
-/// GET the `SmPolicyDnnData` for `(supi, snssai, dnn)` from an ALREADY DISCOVERED UDR.
+/// GET the `SmPolicyData` for `(supi, snssai, dnn)` from an ALREADY DISCOVERED UDR.
 ///
-/// Separate from [`pcf_udr_sm_policy_dnn_data`] on two counts that matter to #299:
+/// Separate from [`pcf_udr_sm_policy`] on two counts that matter to #299:
 ///
 /// - it does not re-discover per call, so re-authorising a UE with several PDU sessions
 ///   is one NRF round trip rather than one per session;
@@ -2629,36 +2632,86 @@ pub async fn pcf_udr_get_sm_policy_data(
 ///   **"the read failed"** (`Err`). Collapsing those is what made the first draft of the
 ///   notification handler erase a session's stored policy data whenever the UDR was
 ///   briefly unreachable, and send a re-authorisation carrying the local default.
-pub async fn pcf_udr_sm_policy_dnn_data_from(
+pub async fn pcf_udr_sm_policy_from(
     ep: &DiscoveredEndpoint,
     supi: &str,
     sst: u8,
     sd: Option<u32>,
     dnn: &str,
 ) -> Result<Option<serde_json::Value>, UdrError> {
-    let client = client_for(ep, NfType::Udr);
     let snssai = match sd {
         Some(sd) => format!("{{\"sst\":{sst},\"sd\":\"{sd:06x}\"}}"),
         None => format!("{{\"sst\":{sst}}}"),
     };
-    let path = format!(
-        "/nudr-dr/v2/policy-data/ues/{}/sm-data?snssai={}&dnn={}",
-        percent_encode(supi),
+    let query = format!(
+        "?snssai={}&dnn={}",
         percent_encode(&snssai),
-        percent_encode(dnn),
+        percent_encode(dnn)
     );
-    let resp = client
-        .get(&path)
-        .await
-        .map_err(|e| UdrError::NoAnswer(format!("nudr-dr GET failed: {e}")))?;
+    udr_get_sm_data(ep, supi, &query).await
+}
+
+/// GET `sm-data` of `supi`, or with `below` what is under it or its query. `Ok(None)` is a 404.
+async fn udr_get_sm_data(
+    ep: &DiscoveredEndpoint,
+    supi: &str,
+    below: &str,
+) -> Result<Option<serde_json::Value>, UdrError> {
+    let path = sm_data_path(supi) + below;
+    let resp = client_for(ep, NfType::Udr).get(&path).await;
+    let resp = resp.map_err(|e| no_sm_data_answer("read", &e))?;
     match resp.status {
         200 => {
             let body = resp.http.content.ok_or("empty nudr-dr body")?;
-            let json: serde_json::Value =
+            let json =
                 serde_json::from_str(&body).map_err(|e| format!("invalid nudr-dr body: {e}"))?;
-            Ok(extract_sm_policy_dnn_data(&json, dnn))
+            Ok(Some(json))
         }
         404 => Ok(None),
+        other => Err(UdrError::Status(other)),
+    }
+}
+
+fn sm_data_path(supi: &str) -> String {
+    let ue = percent_encode(supi);
+    format!("/nudr-dr/v2/policy-data/ues/{ue}/sm-data")
+}
+
+/// With the kind of the error only: its text can have the URI, which has the SUPI.
+fn no_sm_data_answer(what: &str, error: &nextgcore_sbi::error::SbiError) -> UdrError {
+    let kind = nextgcore_sbi::log_redact::SendFailure::of(error);
+    UdrError::NoAnswer(format!("nudr-dr {what} failed: {kind}"))
+}
+
+/// GET the UsageMonData of the limit `id` (#2873, TS 29.519 §5.2.6).
+pub async fn pcf_udr_get_usage_mon(
+    ep: &DiscoveredEndpoint,
+    supi: &str,
+    id: &str,
+) -> Result<Option<serde_json::Value>, UdrError> {
+    let below = format!("/{}", percent_encode(id));
+    let read = udr_get_sm_data(ep, supi, &below);
+    let answer = tokio::time::timeout(UDR_CREATE_READ_TIMEOUT, read).await;
+    answer.map_err(|_| UdrError::NoAnswer("the UDR gave no answer in time".to_string()))?
+}
+
+/// PUT the UsageMonData of the limit `id`.
+pub async fn pcf_udr_put_usage_mon(
+    ep: &DiscoveredEndpoint,
+    supi: &str,
+    id: &str,
+    doc: &serde_json::Value,
+) -> Result<(), UdrError> {
+    let path = format!("{}/{}", sm_data_path(supi), percent_encode(id));
+    let request = nextgcore_sbi::message::SbiRequest::put(&path)
+        .with_body(doc.to_string(), "application/json");
+    let client = client_for(ep, NfType::Udr);
+    let answer = tokio::time::timeout(UDR_CREATE_READ_TIMEOUT, client.send_request(request))
+        .await
+        .map_err(|_| UdrError::NoAnswer("the UDR gave no answer in time".to_string()))?
+        .map_err(|e| no_sm_data_answer("write", &e))?;
+    match answer.status {
+        200..=299 => Ok(()),
         other => Err(UdrError::Status(other)),
     }
 }
@@ -2680,21 +2733,19 @@ pub fn extract_sm_policy_dnn_data(
     None
 }
 
-/// Live-path bounded Nudr_DataRepository GET of the UE's SM PolicyData (TS 29.519),
-/// returning the SmPolicyDnnData object for `dnn` when provisioned. `Ok(None)`
+/// Live-path bounded Nudr_DataRepository GET of the UE's SM PolicyData (TS 29.519), as far as it
+/// is for `dnn`. `Ok(None)`
 /// when nothing is provisioned or no UDR is deployed (the caller falls back to
 /// local defaults); `Err` when the discovered UDR answered a 5xx (#1597) or gave
 /// no answer (#1613) (`bounded_udr_read`).
-pub async fn pcf_udr_sm_policy_dnn_data(
+pub async fn pcf_udr_sm_policy(
     supi: &str,
     sst: u8,
     sd: Option<u32>,
     dnn: &str,
 ) -> Result<Option<serde_json::Value>, UdrError> {
-    bounded_udr_read(
-        |ep| async move { pcf_udr_sm_policy_dnn_data_from(&ep, supi, sst, sd, dnn).await },
-    )
-    .await
+    bounded_udr_read(|ep| async move { pcf_udr_sm_policy_from(&ep, supi, sst, sd, dnn).await })
+        .await
 }
 
 /// Discover a UDR and GET the UE PolicySet for `supi`
@@ -2712,7 +2763,7 @@ pub async fn pcf_udr_get_ue_policy_set(supi: &str) -> Result<Option<serde_json::
 
 /// [`pcf_udr_get_ue_policy_set`] against an already discovered UDR (#1261), so a
 /// re-evaluation tells "not provisioned" (`Ok(None)`, a 404) from "the read failed"
-/// (`Err`), as [`pcf_udr_sm_policy_dnn_data_from`] does.
+/// (`Err`), as [`pcf_udr_sm_policy_from`] does.
 pub async fn pcf_udr_get_ue_policy_set_from(
     ep: &DiscoveredEndpoint,
     supi: &str,

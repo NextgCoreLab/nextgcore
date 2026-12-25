@@ -164,6 +164,8 @@ pub struct Prepared {
     retried: BTreeMap<String, FailedRule>,
     /// The changes of AF rules it states (#2845).
     changes: BTreeMap<String, u64>,
+    /// The usage monitoring it states (#2873).
+    usage: Option<crate::usage_mon::SessionUsage>,
 }
 
 /// Complete `body` for `sess` just before it is sent: the removals still due, and not
@@ -181,6 +183,7 @@ pub(crate) fn finish(sess: &mut PcfSess, mut body: Value) -> Prepared {
         removals,
         retried,
         changes: BTreeMap::new(),
+        usage: None,
     }
 }
 
@@ -198,6 +201,9 @@ pub fn prepare_af_rules(sess: &mut PcfSess) -> Prepared {
 pub fn confirm(sess: &mut PcfSess, prepared: &Prepared) {
     sess.sm_removals.confirm(&prepared.removals);
     sess.af_outcomes.settle(&prepared.changes);
+    if let Some(usage) = &prepared.usage {
+        sess.usage.confirm(usage);
+    }
 }
 
 /// `prepared` was not answered 2xx: a refused rule it sent again is still refused as
@@ -219,7 +225,8 @@ fn change<T>(sess_id: u64, f: impl FnOnce(&mut PcfSess) -> T) -> Option<T> {
 fn prepare(sess_id: u64, kind: SmNotify) -> Option<Prepared> {
     match kind {
         SmNotify::Decision => {
-            let (body, sd, arp) = sbi_path::build_sm_policy_notification(&session(sess_id)?)?;
+            let sess = session(sess_id)?;
+            let (body, sd, arp) = sbi_path::build_sm_policy_notification(&sess)?;
             // What the SMF is about to hold is what a later re-evaluation falls back
             // to. Stored at send, not on the SMF's 2xx: delivery is at-least-once and
             // retried (TS 29.500 §6.10), so a notify whose answer was lost may well
@@ -230,7 +237,10 @@ fn prepare(sess_id: u64, kind: SmNotify) -> Option<Prepared> {
                 // #2384 review m8: and the AF rules with the ARP the notify sends them.
                 stored.af_pcc_rules =
                     crate::npcf_handler::af_rules_with_default_arp(&stored.af_pcc_rules, arp).0;
-                finish(stored, body)
+                Prepared {
+                    usage: Some(sess.usage),
+                    ..finish(stored, body)
+                }
             })
         }
         SmNotify::AfRules => change(sess_id, prepare_af_rules),
@@ -241,6 +251,7 @@ fn prepare(sess_id: u64, kind: SmNotify) -> Option<Prepared> {
                 removals: SmRemovals::default(),
                 retried: BTreeMap::new(),
                 changes: BTreeMap::new(),
+                usage: None,
             })
         }
     }
@@ -320,6 +331,9 @@ async fn attempt(
                     forget_removals(stored);
                 }
                 let lost = stored.af_outcomes.settle(&prepared.changes);
+                if prepared.usage.is_some() {
+                    stored.usage.give_up();
+                }
                 not_taken(stored, prepared);
                 lost
             });
@@ -382,6 +396,11 @@ async fn repeat_removals(sess_id: u64) {
             REMOVAL_RETRY.rounds
         );
     }
+}
+
+/// Send the SMF the decision once more, which an undelivered notify left due (#2873).
+pub(crate) async fn repeat_decision(sess_id: u64) {
+    attempt(sess_id, SmNotify::Decision, "usage limit", &mut None).await;
 }
 
 /// [`deliver`] in a task of its own. False when nothing can be sent: no such session,
