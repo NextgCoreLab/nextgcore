@@ -392,8 +392,8 @@ roaming_quotas:
     let quota: SliceQuotaYaml = serde_yaml::from_str(yaml).unwrap();
     let slice = SNssai::new(32, None);
     with_nsacf_context(|c| {
-        let id = c.quota_add(slice.clone(), 1000, u64::MAX).unwrap().id;
-        c.quota_set_roaming(id, quota.roaming().unwrap());
+        c.quota_add(slice.clone(), 1000, u64::MAX).unwrap();
+        c.configure_roaming(&slice, quota.roaming().unwrap());
     });
     let ask = |mnc: &'static str, quota_type: &'static str| {
         let mut body = quota_update_request(32);
@@ -429,6 +429,103 @@ roaming_quotas:
     let unknown = ask("01", "NUM_OF_UES").await;
     assert_eq!(unknown, (400, json!("MANDATORY_IE_INCORRECT")));
     server.stop().await.unwrap();
+}
+
+/// A quota that is made at runtime for one SD, and is there again after a restart, has no
+/// roaming quotas of its own: those configured for the SST still apply. Those configured for
+/// the SD, also none, come first.
+#[tokio::test]
+async fn a_quota_made_at_runtime_keeps_the_roaming_quotas_3002() {
+    let (server, port, _guard) = start_nsacf_server().await;
+    let client = SbiClient::with_host_port("127.0.0.1", port);
+    let of = |max| RoamingQuota {
+        plmn: PlmnId {
+            mcc: "262".into(),
+            mnc: "01".into(),
+        },
+        max_ues: Some(max),
+        max_pdu_sessions: None,
+    };
+    let configure = |c: &NsacfContext| {
+        let sds = [None, Some(1), Some(2)];
+        for (sd, quotas) in sds.into_iter().zip([vec![of(100)], vec![of(7)], vec![]]) {
+            let slice = SNssai::new(33, sd);
+            c.configure_roaming(&slice, quotas);
+            c.quota_add(slice, 1000, 1000).unwrap();
+        }
+    };
+    let asked = |c: &NsacfContext, sd| {
+        let (slice, quota) = c.roaming_quota(&SNssai::new(33, sd), &of(0).plmn).unwrap();
+        (slice.sd, quota.and_then(|q| q.max_ues))
+    };
+    let expected = [
+        (None, (None, Some(100))),
+        (Some(1), (Some(1), Some(7))),
+        (Some(2), (Some(2), None)),
+        (Some(3), (None, Some(100))),
+    ];
+    let path = std::env::temp_dir().join(format!("nsacf-3002-{}.json", uuid::Uuid::new_v4()));
+    with_nsacf_context(|c| {
+        c.set_state_file(Some(path.clone()));
+        configure(c);
+    });
+    let update = json!({ "snssai": { "sst": 33, "sd": "000003" }, "maxUesNumber": 50 });
+    let to = "/nnsacf-nsac/v1/slices/local-configs/update";
+    assert_eq!(client.post_json(to, &update).await.unwrap().status, 204);
+    with_nsacf_context(|c| {
+        let own = c.quota_find_by_snssai(&SNssai::new(33, Some(3))).unwrap();
+        assert_eq!((own.s_nssai.sd, own.max_ues), (Some(3), 50));
+        for (sd, wanted) in expected {
+            assert_eq!(asked(c, sd), wanted, "{sd:?}");
+        }
+        c.save_state();
+        c.set_state_file(None);
+    });
+
+    let mut restarted = NsacfContext::new();
+    restarted.init(64);
+    restarted.set_state_file(Some(path.clone()));
+    assert!(restarted.load_state());
+    configure(&restarted);
+    let own = restarted.quota_find_by_snssai(&SNssai::new(33, Some(3)));
+    assert_eq!(own.unwrap().max_ues, 50);
+    for (sd, wanted) in expected {
+        assert_eq!(asked(&restarted, sd), wanted, "{sd:?} after a restart");
+    }
+    let none = restarted.roaming_quota(&SNssai::new(34, None), &of(0).plmn);
+    assert!(none.is_none(), "no quota for the slice");
+    let _ = std::fs::remove_file(&path);
+    server.stop().await.unwrap();
+}
+
+/// A state file that cannot be written is tried again every second, and logged when that
+/// begins and when it ends.
+#[test]
+fn a_state_file_that_fails_is_logged_once_3006() {
+    let (ctx, _, _) = context(1);
+    let mut levels = Vec::new();
+    for ok in [true, false, false, false, true, true, false] {
+        let written = if ok { Ok(()) } else { Err("full".to_string()) };
+        levels.push(ctx.state_write_message(written).map(|(level, _)| level));
+    }
+    let (begin, end) = (Some(log::Level::Error), Some(log::Level::Info));
+    assert_eq!(levels, [None, begin, None, None, end, None, begin]);
+
+    // And as `save_state` does it.
+    let dir = std::env::temp_dir().join(format!("nsacf-3006-{}", uuid::Uuid::new_v4()));
+    let (ctx, _, _) = context(1);
+    ctx.set_state_file(Some(dir.join("gone").join("state.json")));
+    std::fs::write(&dir, "not a directory").unwrap();
+    ctx.save_state();
+    ctx.save_state();
+    let again = ctx.state_write_message(Err(String::new()));
+    assert!(again.is_none(), "it is logged already");
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir_all(dir.join("gone")).unwrap();
+    ctx.save_state();
+    let after = ctx.state_write_message(Ok(()));
+    assert!(after.is_none(), "the end is logged already");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

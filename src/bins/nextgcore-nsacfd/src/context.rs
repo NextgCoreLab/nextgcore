@@ -170,11 +170,11 @@ impl AccessSet {
         }
     }
 
-    /// Remove every access in `other` from `self`.
     pub fn insert_all(&mut self, other: AccessSet) {
         other.iter().for_each(|access| self.insert(access));
     }
 
+    /// Remove every access in `other` from `self`.
     pub fn remove_all(&mut self, other: AccessSet) {
         self.three_gpp &= !other.three_gpp;
         self.non_3gpp &= !other.non_3gpp;
@@ -349,7 +349,7 @@ struct EacSubscription {
     failing_since: u64,
 }
 
-/// The quota for the UEs and sessions of this slice in one visited PLMN (#3002).
+/// The quota for the UEs and sessions of a slice in one visited PLMN (#3002).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoamingQuota {
     pub plmn: PlmnId,
@@ -379,8 +379,6 @@ pub struct SliceQuota {
     /// The access types that admission control applies to (#3004). Another one is
     /// neither counted nor limited.
     pub access_types: AccessSet,
-    /// The quotas of the visited PLMNs, from the configuration.
-    pub roaming: Vec<RoamingQuota>,
     /// The registered UEs, by SUPI.
     pub(crate) ues: Members<UeEntries>,
     /// The established PDU sessions, by key (`{supi}:{pduSessionId}`).
@@ -401,7 +399,6 @@ impl SliceQuota {
             max_pdu_3gpp: None,
             max_pdu_n3gpp: None,
             access_types: AccessSet::all(),
-            roaming: Vec::new(),
             ues: Members::default(),
             pdu_sessions: Members::default(),
             eac_active: false,
@@ -758,6 +755,9 @@ pub struct NsacfContext {
     quota_list: RwLock<HashMap<u64, SliceQuota>>,
     /// S-NSSAI -> quota ID hash
     snssai_hash: RwLock<HashMap<(u8, Option<u32>), u64>>,
+    /// The quotas of the visited PLMNs, by the S-NSSAI of the configuration (#3002). Not in
+    /// [`SliceQuota`]: a quota can be made at runtime or restored, and has none of these.
+    roaming: RwLock<HashMap<(u8, Option<u32>), Vec<RoamingQuota>>>,
     /// SliceEventExposure subscriptions by subscriptionId
     subscriptions: RwLock<HashMap<String, SacSubscription>>,
     /// EAC implicit subscriptions, by the nfId of the AMF (TS 29.536 §5.2.2.3.2)
@@ -774,6 +774,8 @@ pub struct NsacfContext {
     /// `save_state` REFUSES to write, so an unreadable file is never replaced by
     /// the empty quota set that failing to read it produced.
     state_unreadable: std::sync::atomic::AtomicBool,
+    /// The state file was not written the last time, and why is logged.
+    state_write_fails: std::sync::atomic::AtomicBool,
     /// Tells the state writer, if there is one, that something changed (#3006).
     state_writer: std::sync::OnceLock<Arc<Notify>>,
     /// Context initialized flag
@@ -785,6 +787,7 @@ impl NsacfContext {
         Self {
             quota_list: RwLock::new(HashMap::new()),
             snssai_hash: RwLock::new(HashMap::new()),
+            roaming: RwLock::new(HashMap::new()),
             subscriptions: RwLock::new(HashMap::new()),
             eac_subscriptions: RwLock::new(HashMap::new()),
             next_quota_id: AtomicUsize::new(1),
@@ -792,6 +795,7 @@ impl NsacfContext {
             eac_threshold_percent: RwLock::new(80),
             state_file: RwLock::new(None),
             state_unreadable: std::sync::atomic::AtomicBool::new(false),
+            state_write_fails: std::sync::atomic::AtomicBool::new(false),
             state_writer: std::sync::OnceLock::new(),
             initialized: AtomicBool::new(false),
         }
@@ -815,6 +819,9 @@ impl NsacfContext {
         }
         if let Ok(mut snssai_hash) = self.snssai_hash.write() {
             snssai_hash.clear();
+        }
+        if let Ok(mut roaming) = self.roaming.write() {
+            roaming.clear();
         }
         if let Ok(mut subs) = self.subscriptions.write() {
             subs.clear();
@@ -1068,26 +1075,29 @@ impl NsacfContext {
             .unwrap_or_default()
     }
 
-    /// Set the quotas of the visited PLMNs of the slice (#3002).
-    pub fn quota_set_roaming(&self, id: u64, roaming: Vec<RoamingQuota>) {
-        let mut quotas = self.quota_list.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(quota) = quotas.get_mut(&id) {
-            quota.roaming = roaming;
-        }
+    /// Set the quotas of the visited PLMNs that the configuration has for `s_nssai`, also when
+    /// there are none (#3002).
+    pub fn configure_roaming(&self, s_nssai: &SNssai, quotas: Vec<RoamingQuota>) {
+        let mut roaming = self.roaming.write().unwrap_or_else(|e| e.into_inner());
+        roaming.insert((s_nssai.sst, s_nssai.sd), quotas);
     }
 
-    /// The S-NSSAI of the quota that `s_nssai` falls under, and what `plmn` has of it.
-    /// `None` when admission control does not apply to the slice.
+    /// The configured S-NSSAI that `s_nssai` falls under, and what `plmn` has of it: the one
+    /// with its SD, else the one for the whole SST. `None` when admission control does not
+    /// apply to the slice.
     pub fn roaming_quota(
         &self,
         s_nssai: &SNssai,
         plmn: &PlmnId,
     ) -> Option<(SNssai, Option<RoamingQuota>)> {
-        let id = self.quota_id_for(s_nssai)?;
-        let quotas = self.quota_list.read().ok()?;
-        let quota = quotas.get(&id)?;
-        let roaming = quota.roaming.iter().find(|r| r.plmn == *plmn).cloned();
-        Some((quota.s_nssai.clone(), roaming))
+        self.quota_id_for(s_nssai)?;
+        let configured = self.roaming.read().unwrap_or_else(|e| e.into_inner());
+        let of = |sd| Some((sd, configured.get(&(s_nssai.sst, sd))?));
+        let Some((sd, quotas)) = of(s_nssai.sd).or_else(|| of(None)) else {
+            return Some((s_nssai.clone(), None));
+        };
+        let quota = quotas.iter().find(|r| r.plmn == *plmn).cloned();
+        Some((SNssai::new(s_nssai.sst, sd), quota))
     }
 
     /// Remove a quota by ID, returning true if it existed.
@@ -1654,12 +1664,12 @@ impl NsacfContext {
             .state_unreadable
             .load(std::sync::atomic::Ordering::Relaxed)
         {
-            log::error!(
-                "NSACF refusing to persist to {}: its previous contents could not be read, \
-                 and overwriting them with the current (empty) state would make the loss \
+            self.log_state_write(Err(format!(
+                "refusing to write {}: its previous contents could not be read, and \
+                 overwriting them with the current (empty) state would make the loss \
                  permanent. Move the file aside to start fresh.",
                 path.display()
-            );
+            )));
             return;
         }
         // Copied first, so that no admission waits for the serialisation.
@@ -1726,12 +1736,42 @@ impl NsacfContext {
             "nextQuotaId": self.next_quota_id.load(Ordering::SeqCst),
             "quotas": quotas,
         });
-        if let Err(e) = nextgcore_core::state_store::write_snapshot_numbered(&path, seq, &state) {
-            log::warn!("Failed to persist NSACF state: {e}");
+        let written = nextgcore_core::state_store::write_snapshot_numbered(&path, seq, &state);
+        let failed = written.is_err();
+        self.log_state_write(written.map(drop).map_err(|e| e.to_string()));
+        if failed {
             // Try again.
             if let Some(writer) = self.state_writer.get() {
                 writer.notify_one();
             }
+        }
+    }
+
+    fn log_state_write(&self, written: Result<(), String>) {
+        if let Some((level, message)) = self.state_write_message(written) {
+            log::log!(level, "{message}");
+        }
+    }
+
+    /// What to log after a write of the state file, which is tried every second: only that it
+    /// begins to fail, and that it works again.
+    pub(crate) fn state_write_message(
+        &self,
+        written: Result<(), String>,
+    ) -> Option<(log::Level, String)> {
+        let failed_before = self
+            .state_write_fails
+            .swap(written.is_err(), Ordering::SeqCst);
+        match written {
+            Err(e) if !failed_before => Some((
+                log::Level::Error,
+                format!("The NSACF state is not written, a restart loses the changes: {e}"),
+            )),
+            Ok(()) if failed_before => Some((
+                log::Level::Info,
+                "The NSACF state is written again".to_string(),
+            )),
+            _ => None,
         }
     }
 

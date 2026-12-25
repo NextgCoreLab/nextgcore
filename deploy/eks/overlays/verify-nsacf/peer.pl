@@ -461,16 +461,21 @@ sub case_smf_change {
     show(old => $by->('old', '+g'), new => $by->('new', '+g'), new_leaves => $by->('new', '-g'), then => pdu(2, '+g'));
 }
 
-sub roaming { my ($mnc, $type) = @_;
-    my $r = ask('POST', '/nnsacf-nsac/v1/slices/roaming-quotas/query', { snssai => { sst => 1 }, plmnId => { mcc => \'"262"', mnc => \$mnc }, quotaType => $type });
+sub roaming { my ($mnc, $type, @sd) = @_;
+    my $r = ask('POST', '/nnsacf-nsac/v1/slices/roaming-quotas/query', { snssai => { sst => 1, @sd }, plmnId => { mcc => \'"262"', mnc => \$mnc }, quotaType => $type });
     return $r->{json}{cause} // $r->{status} if $r->{status} ne '200';
     return join '/', map { $r->{json}{$_} // 'none' } qw(maxUesNumber maxPdusNumber);
 }
 
 sub case_roaming {
-    begin('sst: 1, max_ues: 1000, roaming_quotas: [{mcc: "262", mnc: "01", max_ues: 100, max_pdu_sessions: 200}, {mcc: "262", mnc: "02", max_ues: 5}]');
+    my $quota = 'sst: 1, max_ues: 1000, roaming_quotas: [{mcc: "262", mnc: "01", max_ues: 100, max_pdu_sessions: 200}, {mcc: "262", mnc: "02", max_ues: 5}]';
+    my @sd = (sd => \'"00000c"');
+    begin($quota);
     show(ues => roaming('"01"', 'MAX_UE_NUM'), pdus => roaming('"01"', 'MAX_PDU_NUM'), both => roaming('"01"', 'BOTH'));
     show(few => roaming('"02"', 'BOTH'), no_plmn => roaming('"03"', 'BOTH'));
+    show(limit_of_an_sd => limit(snssai => { sst => 1, @sd }, maxUesNumber => 50), roaming => roaming('"01"', 'BOTH', @sd));
+    again($quota);
+    show(restarted => roaming('"01"', 'BOTH', @sd));
 }
 
 sub case_self_test {

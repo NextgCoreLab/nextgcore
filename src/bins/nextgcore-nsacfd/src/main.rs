@@ -453,8 +453,8 @@ async fn main() -> Result<()> {
                     let limits = q.access_limits()?;
                     let roaming = q.roaming()?;
                     let added = with_nsacf_context(|c| {
+                        c.configure_roaming(&s_nssai, roaming);
                         c.quota_add_with_limits(s_nssai.clone(), max_ues, max_pdu, limits)
-                            .map(|quota| c.quota_set_roaming(quota.id, roaming))
                             .is_some()
                     })
                     .unwrap_or(false);
@@ -5031,7 +5031,6 @@ nsacf:
         let client = SbiClient::with_host_port("127.0.0.1", port);
         create_quota(&client, 63, 100, 100).await;
         with_nsacf_context(|c| {
-            let id = c.quota_find_by_snssai(&SNssai::new(63, None)).unwrap().id;
             let quota = RoamingQuota {
                 plmn: PlmnId {
                     mcc: "262".into(),
@@ -5040,7 +5039,7 @@ nsacf:
                 max_ues: Some(7),
                 max_pdu_sessions: Some(9),
             };
-            c.quota_set_roaming(id, vec![quota]);
+            c.configure_roaming(&SNssai::new(63, None), vec![quota]);
         });
 
         let resp = client

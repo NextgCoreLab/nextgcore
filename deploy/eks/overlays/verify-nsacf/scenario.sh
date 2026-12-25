@@ -19,7 +19,8 @@
 #                       refused.
 #   smf-change   #3441  A PDU session set up again at another SMF stays counted when the old SMF
 #                       releases it, and is not when only the new one does.
-#   roaming      #3002  A visited PLMN is told its own quota, and never the limit of the slice.
+#   roaming      #3002  A visited PLMN is told its own quota, and never the limit of the slice,
+#                       also after a new limit for one SD at runtime, and a restart.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.

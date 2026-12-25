@@ -25,3 +25,5 @@ smf-change new_leaves=ok then=ok ends=ok
 smf-change old=ok new=ok new_leaves=ok then=ok
 roaming ues=100/none pdus=none/200 both=100/200
 roaming few=5/none no_plmn=QUOTA_NOT_FOUND
+roaming limit_of_an_sd=204 roaming=100/200
+roaming restarted=100/200
