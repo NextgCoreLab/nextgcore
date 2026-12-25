@@ -330,7 +330,14 @@ async fn each_authentication_can_be_resynchronised_2799() {
     the_challenge(&mut rig, "first");
     uplink(&mut rig.server, id, ran, &resync).await;
     the_challenge(&mut rig, "first, resynchronised");
+    // The AUTHENTICATION REQUEST is answered, and the AUSF is asked: no failure is due.
+    rig.server.steps_run_free = true;
     uplink(&mut rig.server, id, ran, &Aka.response()).await;
+    assert!(rig.server.step_runs(id), "precondition");
+    uplink(&mut rig.server, id, ran, &authentication_failure(20)).await;
+    assert!(rig.server.step_runs(id), "the AUSF is still asked");
+    rig.server.steps_run_free = false;
+    rig.server.settle_steps().await;
     assert_eq!(
         kind(&answers(&mut rig).0[0]),
         message_type::SECURITY_MODE_COMMAND

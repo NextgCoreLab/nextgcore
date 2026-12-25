@@ -8512,9 +8512,7 @@ impl NgapServer {
         // It answers the AUTHENTICATION REQUEST, or nothing.
         let outstanding = self
             .ue_auth_state
-            .with_mut(amf_ue_ngap_id, |s| {
-                s.procedure.authentication.is_some() && s.procedure.step.is_none()
-            })
+            .with_mut(amf_ue_ngap_id, |s| s.procedure.authentication.is_some())
             .unwrap_or(false);
         if !outstanding {
             log::warn!("UE {amf_ue_ngap_id}: AUTHENTICATION FAILURE discarded, none is due");
