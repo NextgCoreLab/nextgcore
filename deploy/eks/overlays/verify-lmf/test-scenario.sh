@@ -21,14 +21,66 @@ cat >"${T}/bin/kubectl" <<'STUB'
 """kubectl of the self-test. STUB_BREAK: rollout, or how the LMF is wrong: no-cell-id (no
 position without measurements), lenient (ASSURED does not count), pages (sends LPP whatever
 the request says), leftover (a failed periodic request stays), takes-all (any transfer),
-accepts (what it does not have)."""
+accepts (what it does not have). For `event`: stays-connected (the gNB does not release the UE),
+no-deferred (the AMF refuses), silent (the UE reports nothing), goes-on (it reports after the
+cancellation), untold (it does not hear of that)."""
 import json, os, sys
 STATE, BREAK = os.environ['STUB_STATE'], os.environ['STUB_BREAK']
 assert sys.argv[1:3] == ['-n', 't'], sys.argv
 args = sys.argv[3:]
 if args[0] == 'rollout':
     sys.exit(BREAK == 'rollout')
+def there(name):
+    return os.path.exists(f'{STATE}.{name}')
+def note(name, text=''):
+    with open(f'{STATE}.{name}', 'a') as f:
+        f.write(text)
+CANCELLED = ' INFO nextgsim_ue: LCS: the network cancelled a location request'
 if args[0] == 'logs':
+    # The UE's log has a line of an earlier run. The LMF's has one more report at each look.
+    if args[1] == 'deploy/ue':
+        print(CANCELLED + ('\n' + CANCELLED if there('cancelled') and BREAK != 'untold' else ''))
+    elif there('asked'):
+        if BREAK != 'silent' and (BREAK == 'goes-on' or not there('cancelled')):
+            note('reports', 'x')
+        reference = open(f'{STATE}.asked').read()
+        for _ in open(f'{STATE}.reports').read() if there('reports') else '':
+            print(f' INFO lmfd: LDR [{reference}]: BEING_INSIDE_AREA_EVENT')
+    sys.exit()
+if args[1:6] == ['deploy/ue', '-c', 'ue', '--', 'sh']:
+    print('nr-cli')
+    sys.exit()
+if args[1:3] == ['-i', 'deploy/gnb']:
+    sys.exit(sys.stdin.read() != 'nr-cli\n')
+if args[1:6] == ['deploy/gnb', '-c', 'gnb', '--', '/tmp/nr-cli']:
+    if args[6:] == ['--dump']:
+        print('gnb-1')
+    elif args[6:] == ['gnb-1', '--exec', 'ue-list']:
+        print('- ue_id: 7\n  amf_ngap_id: 1')
+    else:
+        assert args[6:] == ['gnb-1', '--exec', 'ue-release 7'], args
+        if BREAK != 'stays-connected':
+            note('idle')
+    sys.exit()
+if args[1:6] == ['deploy/amf', '-c', 'amf', '--', 'curl']:
+    operation = args[-1].removeprefix('http://127.0.0.1:7777/namf-loc/v1/imsi-999700000000001/')
+    b = json.loads(args[args.index('--data-raw') + 1])
+    if operation == 'provide-loc-info':
+        print('{"currentLoc":false} 200' if there('idle') else '{"currentLoc":true,"ratType":"NR"} 200', end='')
+    elif operation == 'provide-pos-info':
+        assert b['lcsLocation'] == 'DEFERRED_LOCATION' and b['ldrType'] == 'BEING_INSIDE_AREA'
+        info = b['areaEventInfo']
+        assert info['areaDefinition'][0]['tai']['tac'] == '000001' and info['minimumInterval'] == 5
+        if BREAK == 'no-deferred':
+            print('{"cause":"UNSPECIFIED"} 403', end='')
+        else:
+            note('asked', b['ldrReference'])
+            print(' 204', end='')
+    else:
+        assert operation == 'cancel-pos-info' and b['supi'] == 'imsi-999700000000001'
+        assert not there('asked') or b['ldrReference'] == open(f'{STATE}.asked').read()
+        note('cancelled')
+        print(' 204', end='')
     sys.exit()
 assert args[:6] == ['exec', 'deploy/lmf', '-c', 'lmf', '--', 'curl'], args
 def answer(status, cause=None, body=None):
@@ -73,14 +125,21 @@ if b.get('locationQoS', {}).get('lcsQosClass') == 'ASSURED' and BREAK != 'lenien
 answer(200, body={'locationEstimate': {'shape': 'POINT_UNCERTAINTY_CIRCLE', 'uncertainty': 800.0},
                   'positioningDataList': [{'method': 'CELLID'}]})
 STUB
-chmod +x "${T}/bin/kubectl"
+# A clock that goes 10 s further at each look, so that nothing waits.
+cat >"${T}/bin/date" <<'STUB'
+#!/usr/bin/env bash
+[[ "$*" == +%s ]] || exit 1
+printf x >>"${STUB_STATE}.clock"
+echo $((1700000000 + 10 * $(wc -c <"${STUB_STATE}.clock")))
+STUB
+chmod +x "${T}/bin/kubectl" "${T}/bin/date"
 run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   mkdir -p "${T}/$1"
-  PATH="${T}/bin:${PATH}" STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" \
+  PATH="${T}/bin:${PATH}" STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_POLL=0 VERIFY_CASE="$2" \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 4 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
-for c in cell periodic transfer refused; do
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 5 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+for c in cell periodic transfer refused event; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -96,6 +155,11 @@ pages cell
 leftover periodic
 takes-all transfer
 accepts refused
+stays-connected event
+no-deferred event
+silent event
+goes-on event
+untold event
 FAULTS
 
 "${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
