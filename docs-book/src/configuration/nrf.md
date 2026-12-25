@@ -91,6 +91,10 @@ The three files must exist at startup, or nrfd exits naming the missing one. `--
 
 `GET /bootstrapping` names the first two. Both token URIs authenticate the client in the same way.
 
+A request is checked against the registered profile of its consumer (TS 33.501 §13.4.1.1.2). A PLMN or SNPN the profile does not have is refused with `invalid_request`. Of `requesterSnssaiList` the S-NSSAIs of the profile count; with none left the answer is `unauthorized_client`.
+
+`aud` is the target NF type when every registered producer of the type that offers the service allows it to the consumer. When only some do, or the token has a resource-level scope, it is the list of their instance IDs. A consumer that uses such a token at another producer gets a 403 with `invalid_token`; NFs of nextgcore then ask for a new token once.
+
 `retrieve-key` takes the `issuer` of the token (its `iss`) and its `headerParameters`, of which `kid` must be there and `alg` is compared when it is. The answer is `rawPubKey`: the DER SubjectPublicKeyInfo of the key in base64, as RFC 7250 has a raw public key. TS 29.510 does not name the encoding, so this is our reading of it. An issuer that is not this NRF is answered 404 `UNKNOWN_ISSUER`, a key it does not have 400 `KEY_IDENTIFICATION_FAIL`.
 
 ## NF profile limits
