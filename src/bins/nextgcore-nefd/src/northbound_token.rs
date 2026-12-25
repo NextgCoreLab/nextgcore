@@ -97,7 +97,7 @@ pub(crate) async fn presented_subject(
         Some(keys) => {
             let claims = keys.authorize_aud(header, None).await;
             // A token naming nobody is no identity, and not "no token" either.
-            match bearer_decision(claims, header, Some("NEF"), Some(SCOPE)) {
+            match bearer_decision(request, claims, Some("NEF"), Some(SCOPE)) {
                 Ok(sub) if sub.trim().is_empty() => {
                     Err(BearerRefusal::InvalidToken("no subject".to_string()))
                 }

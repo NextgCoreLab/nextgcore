@@ -465,7 +465,7 @@ pub async fn verify_token(
     };
     let header = request.http.get_header("authorization").map(|s| s.as_str());
     let claims = jwks.authorize_aud(header, None).await;
-    nextgcore_sbi::server::bearer_decision(claims, header, Some("NWDAF"), Some(SERVICE_NAME))
+    nextgcore_sbi::server::bearer_decision(request, claims, Some("NWDAF"), Some(SERVICE_NAME))
 }
 
 /// What [`ingest_report`] decided, for the caller (the route) to act on.
