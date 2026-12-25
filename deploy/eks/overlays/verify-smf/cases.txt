@@ -62,6 +62,10 @@ pcc-gate status=DISABLED direction=BIDIRECTIONAL notify=204 answer=none gates=51
 uplink-rule create=201/EST-ACCEPT session=0d01 uplink=0d01-512:2/100-1:50/100
 uplink-rule notify=204 uplink=n3-513:2/100-1:50/100
 uplink-rule removed=204 uplink=1025
+# qos-flow (#2665): a GBR rule has a flow, QFI 1, at the UPF and the UE. The gNB does not take the next, QFI 2.
+qos-flow notify=204 downlink=512:3/4-769:3/4 uplink=512:3/4-769:3/4 ue=7a001101000e21310910c0000214ffffffff140179001a0120450101010203060001030306000204030600030503060004
+qos-flow gnb=200 complete=204
+qos-flow notify=204 uplink=513:3/4-770:3/4 refused=200 then=none first=512:3/4-769:3/4 ue=7a000402000140790003024000 pcf=INACTIVE:RES_ALLO_FAIL:p2
 # iupf-unanswered (#3229): the answer to an establishment at the I-UPF is lost.
 iupf-unanswered create=201/EST-ACCEPT after=[0-9]+ n3=psa iupf=2 gauges=1/1/0
 iupf-unanswered iupf=1 psa=2 gauges=0/0/0

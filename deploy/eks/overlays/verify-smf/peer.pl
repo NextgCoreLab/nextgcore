@@ -930,6 +930,39 @@ sub case_uplink_rule {
     show(removed => $r->{status}, uplink => join ',', grep { $_ >= 1024 } sort { $a <=> $b } keys %{ $n4->{pdr} });
 }
 
+# A rule with a guaranteed bit rate, on a QoS flow of its own. The gNB and the UE take it, then
+# another one that the gNB has no resources for.
+sub case_qos_flow {
+    start();
+    my $s = session(1, 5);
+    my ($n4, $since) = ($s->{n4}, 0);
+    my $decide = sub { my ($id, $precedence, $five_qi) = @_;
+        $since = now;
+        return pcf_decides($s, { pccRules => { $id => { pccRuleId => $id, precedence => $precedence, refQosData => ["q$id"],
+                flowInfos => [{ flowDescription => "permit out ip from 192.0.2.$precedence to assigned", flowDirection => 'BIDIRECTIONAL' }] } },
+            qosDecs => { "q$id" => { qosId => "q$id", '5qi' => $five_qi, gbrUl => '1 Mbps', gbrDl => '2 Mbps', maxbrUl => '3 Mbps', maxbrDl => '4 Mbps',
+                arp => { priorityLevel => 3, preemptCap => 'NOT_PREEMPT', preemptVuln => 'PREEMPTABLE' } } } })->{status};
+    };
+    my $at = sub { my ($p) = @_; return !$n4->{pdr}{$p} ? 'none' : join '-', map { "$_:$n4->{qer}{$_}{mbr}" } @{ $n4->{pdr}{$p} } };
+    # The QoS rules and flow descriptions behind the Session-AMBR of the last command.
+    my $told = sub { my ($n) = @_;
+        run(5, sub { to_ue(1, $since) >= $n });
+        my @commands = to_ue(1, $since);
+        return @commands < $n ? 'none' : unpack 'H*', substr n1_of($commands[$n - 1]) // '', 12;
+    };
+    my $r = $decide->('p1', 20, 1);
+    show(notify => $r, downlink => $at->(512), uplink => $at->(1024), ue => $told->(1));
+    show(gnb => ran_sends($s->{ref}, 'PDU_RES_MOD_RSP', "\0")->{status}, complete => ue_sends($s->{ref}, 5, 0, 0xCC)->{status});
+    $r = $decide->('p2', 30, 2);
+    my $up = $at->(1025);
+    $told->(1);
+    my $refused = ran_sends($s->{ref}, 'PDU_RES_MOD_RSP', pack 'H*', '04000816');
+    my $ue = $told->(2);
+    run(5, sub { seen('pcf', qr{/update$}, $since) });
+    my @reports = map { map { "$_->{ruleStatus}:$_->{failureCode}:" . join '/', @{ $_->{pccRuleIds} } } @{ $_->{json}{ruleReports} || [] } } seen('pcf', qr{/update$}, $since);
+    show(notify => $r, uplink => $up, refused => $refused->{status}, then => $at->(1025), first => $at->(1024), ue => $ue, pcf => join(',', @reports) || 'none');
+}
+
 sub case_iupf_unanswered {
     upf('iupf', '127.0.0.2');
     start("  intermediate_upf:\n    pfcp: 127.0.0.1:$upf{iupf}{port}\n");

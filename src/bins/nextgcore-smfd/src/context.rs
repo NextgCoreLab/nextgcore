@@ -1126,6 +1126,8 @@ pub struct HandoverInfo {
     /// #475: whether the target NG-RAN's DL N3 endpoint (`gnb_n3_teid`/`gnb_n3_ip`) was
     /// learned from the PREPARED update's HandoverRequestAcknowledgeTransfer.
     pub target_dl_known: bool,
+    /// #2665: the QoS flows that message accepts.
+    pub accepted_qfis: Vec<u8>,
     /// #475: the PDR this handover created for the N3 uplink at step 6, removed again on
     /// CANCELLED.
     pub n3_ul_pdr_id: Option<u16>,
@@ -1810,6 +1812,10 @@ pub struct PolicyBinding {
     /// #2315 review R2 m7: the SDF PDR and QER IDs a Session Modification that timed
     /// out was to create, which the next one removes. Empty in an older snapshot.
     pub pcc_sdf_unconfirmed: crate::pcc_sdf::Unconfirmed,
+    /// #2665: the QoS flows of `pcc_sdf` besides the default one, and what the UE and the
+    /// NG-RAN have not confirmed of them. Empty in an older snapshot.
+    pub qos_flows: Vec<crate::qos_flow::QosFlow>,
+    pub qos_unsynced: crate::qos_flow::Unsynced,
     /// SM context status URI provided by the AMF (TS 29.502)
     pub sm_context_status_uri: Option<String>,
     /// #1860: the verified NF Instance ID of the serving AMF, the one consumer
@@ -2116,6 +2122,8 @@ impl PolicyBinding {
             pcc_decisions: crate::policy::PccDecisions::default(),
             // #2315: written before it existed, when the UPF enforced none.
             pcc_sdf: Vec::new(),
+            qos_flows: Vec::new(),
+            qos_unsynced: Default::default(),
             def_arp: None,
             pcc_sdf_flow: None,
             pcc_sdf_unconfirmed: Default::default(),

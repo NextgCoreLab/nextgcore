@@ -1512,6 +1512,8 @@ pub struct PdrParams {
     pub ue_ip_address: Option<(Option<[u8; 4]>, Option<[u8; 16]>, bool)>,
     pub sdf_filters: Vec<String>,
     pub qfi: Option<u8>,
+    /// Further QFIs the PDI matches (TS 29.244 Table 7.5.2.2-2: several IEs may exist).
+    pub extra_qfis: Vec<u8>,
     pub network_instance: Option<String>,
     /// #982: ask the UP function to CHOOSE an IPv4 F-TEID with this CHOOSE ID (TS 29.244
     /// §8.2.3, §5.5.3), instead of `f_teid`. PDRs sharing the CHOOSE ID share the F-TEID.
@@ -1561,8 +1563,8 @@ pub fn build_create_pdr(params: &PdrParams) -> Vec<u8> {
     }
 
     // QFI
-    if let Some(qfi) = params.qfi {
-        pdi_builder.add_qfi(qfi);
+    for qfi in params.qfi.iter().chain(&params.extra_qfis) {
+        pdi_builder.add_qfi(*qfi);
     }
 
     // Network Instance

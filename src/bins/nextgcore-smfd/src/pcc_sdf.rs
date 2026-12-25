@@ -9,26 +9,27 @@
 //! This is the first slice, behind `smf.policy.pcc_sdf_enforcement` (on by default
 //! since #2507): the rules of the PCF's create answer, put in
 //! the PFCP Session Establishment. A rule is enforced when:
-//! - it is bound to the session's default QoS flow (TS 23.503 §6.1.3.2.4): its QoS
-//!   decision carries `defQosFlowIndication: true` (TS 29.512 §4.2.6.2.10), or the
-//!   authorized default 5QI and ARP and none of QNC, Priority Level, Averaging Window
-//!   and Maximum Data Burst Volume. Any other rule needs a QoS flow of its own, which
-//!   this SMF does not set up: WARN, not enforced;
-//! - it has an MBR (`maxbrUl`, `maxbrDl`), or stands before a rule that is enforced,
-//!   whose PDRs would take its packets otherwise.
+//! - it is bound to a QoS flow besides the default one ([`crate::qos_flow`], #2665);
+//! - it is bound to the default flow and has an MBR (`maxbrUl`, `maxbrDl`), or stands
+//!   before a rule that is enforced, whose PDRs would take its packets otherwise.
+//!
+//! A rule whose QoS decision is not held or names no flow is not: WARN.
 //!
 //! A gate that `flowStatus` closes (DISABLED, ENABLED-UPLINK, ENABLED-DOWNLINK) needs
 //! neither: the rule's QER has that gate closed and the UPF drops the packets (#2877,
-//! TS 29.512 §4.2.6.2.2). When the other direction needs a QoS flow of its own, the
+//! TS 29.512 §4.2.6.2.2). When the other direction can be bound to no QoS flow, the
 //! rule is reported INACTIVE (`NO_QOS_FLOW_BOUND`), and its closed gate is still held.
 //!
 //! What it gets: for each flow description a PDR at the rule's precedence in each
 //! direction `flowDirection` names (both for BIDIRECTIONAL, UNSPECIFIED or none), the
 //! description as received (TS 29.244 §5.2.1A.2A), through the rule's own QER (its MBR
-//! and gates) and the flow's QER (the Session-AMBR), counted by the session's URR:
+//! and gates) and the flow's QER (the Session-AMBR, or a GBR flow's MFBR), counted by the
+//! session's URR:
 //! - downlink: Source Interface Core, toward FAR 2;
 //! - uplink (#2665): Source Interface Access on the F-TEID of PDR 1 ([`Uplink`]), with
-//!   its QFI, toward FAR 1.
+//!   its QFI, toward FAR 1. On a flow of its own the PDR takes the default flow's QFI too:
+//!   a packet of the rule has its gate and MBR also when the UE has yet to apply, or does
+//!   not get, the QoS rule.
 //!
 //! One PDR per description: upfd reads every SDF Filter of a PDI since #2419, but a PDR
 //! of its own keeps each description's replacement or refusal to that PDR. A rule that
@@ -64,9 +65,9 @@
 //! AMF's answer does not wait on the PCF.
 //!
 //! A rule this SMF does not enforce ([`plan`]'s `not_enforced`, each with a TS 29.512
-//! `FailureCode`: `NO_QOS_FLOW_BOUND` for one that needs a QoS flow of its own,
-//! `MISS_FLOW_INFO`, `UNKNOWN_REF_ID`, `INCOR_FLOW_INFO`, `RES_LIM` past 16 rules,
-//! `NF_MAL` otherwise) is reported too (#2315 review R2 m6, §4.2.4.15), at the
+//! `FailureCode`: `NO_QOS_FLOW_BOUND` for one that can be bound to no QoS flow,
+//! `UNSUCC_QOS_VAL` for a GBR one without a guaranteed bit rate, `MISS_FLOW_INFO`,
+//! `UNKNOWN_REF_ID`, `INCOR_FLOW_INFO`, `RES_LIM` past 16 rules, `NF_MAL` otherwise) is reported too (#2315 review R2 m6, §4.2.4.15), at the
 //! establishment and on every decision after it: a new one `INACTIVE` and not held; a
 //! rule held before whose new decision is not enforced is kept as it was and reported
 //! `ACTIVE` when that is still enforced, else ("can no longer be enforced") `INACTIVE`
@@ -80,9 +81,6 @@
 //! Not in these slices:
 //! - the uplink of a session whose uplink F-TEID is not known (restored from an old
 //!   snapshot): WARN, and with a closed uplink gate the rule is reported `INACTIVE`;
-//! - rules that need a dedicated QoS flow (another 5QI or ARP, QNC/Priority
-//!   Level/Averaging Window/MDBV): QoS flow set-up over N1 and N2. Today WARNed, not
-//!   enforced;
 //! - a session rebuilt at another UPF, or moved from EPS, gets no SDF rule (on a UPF
 //!   restart, this SMF releases the affected sessions).
 
@@ -93,6 +91,7 @@ use serde_json::{Map, Value};
 
 use crate::n4_build::{PdrParams, QerParams, SessionModificationParams};
 use crate::policy::{parse_bitrate, Arp, PccDecisions};
+use crate::qos_flow::{self, FlowRates, QosFlow, UeFilter, UeRule};
 
 /// Set at start-up from the configuration ([`set_enabled`]).
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -206,6 +205,7 @@ pub(crate) const MAX_FLOWS_PER_RULE: usize = 8;
 /// The session's default QoS flow as the PCF authorized it (`authDefQos`), and its
 /// Session-AMBR.
 pub(crate) struct DefaultFlow<'a> {
+    pub qfi: u8,
     pub five_qi: u8,
     pub arp: Option<&'a Arp>,
     pub ambr_ul_bps: u64,
@@ -260,6 +260,19 @@ pub struct SdfRule {
     /// The TS 29.512 `FailureCode` of a rule enforced only in part, as reported.
     #[serde(default)]
     pub partly: Option<String>,
+    /// The QoS flow it is bound to (#2665); `None` for the default one.
+    #[serde(default)]
+    pub flow: Option<FlowRefs>,
+    /// The QoS rule the UE has for it.
+    #[serde(default)]
+    pub ue: Option<UeRule>,
+}
+
+impl SdfRule {
+    /// The QER and QFI of its flow, on a session with the default flow `default`.
+    fn on(&self, default: FlowRefs) -> FlowRefs {
+        self.flow.unwrap_or(default)
+    }
 }
 
 /// The INFO line for `rule` at the UPF: `verb` is `Requesting` (before the PFCP
@@ -276,7 +289,7 @@ pub(crate) fn rule_line(
     let seid = upf_seid.map_or_else(String::new, |s| format!(" (SEID={s:#x})"));
     format!(
         "{verb} PCF PCC rule {} on ref={sm_context_ref}{seid}: DL SDF PDRs {:?} at \
-         precedence {}, QER {} MBR UL/DL={}/{} bps{}{}{}",
+         precedence {}, QER {} MBR UL/DL={}/{} bps{}{}{}{}",
         rule.rule_id,
         rule.dl_pdr_ids,
         rule.precedence,
@@ -297,7 +310,9 @@ pub(crate) fn rule_line(
             ", uplink gate closed"
         } else {
             ""
-        }
+        },
+        rule.flow
+            .map_or_else(String::new, |f| format!(", QFI {}", f.qfi))
     )
 }
 
@@ -314,10 +329,13 @@ pub(crate) struct NotEnforcedRule {
     pub failure_code: &'static str,
 }
 
-/// What [`plan`] gives: the rules the UPF is to enforce, and those it is not.
-#[derive(Debug, Default, PartialEq)]
+/// What [`plan`] gives: the rules the UPF is to enforce, their QoS flows besides the
+/// default one, and the rules it is not to enforce.
+#[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Plan {
     pub rules: Vec<SdfRule>,
+    pub flows: Vec<QosFlow>,
+    pub default_qfi: u8,
     pub not_enforced: Vec<NotEnforcedRule>,
 }
 
@@ -331,9 +349,9 @@ impl Plan {
     }
 }
 
-/// The PCC rules of `decisions` the UPF is to enforce on the default flow, in
-/// rule-id order, their PDR and QER IDs allocated, and those it is not, each logged
-/// with why. A rule with nothing for the UPF beyond what the default flow has (no MBR,
+/// The PCC rules of `decisions` the UPF is to enforce, in rule-id order, their PDR and QER
+/// IDs allocated, with their QoS flows, and those it is not, each logged with why. A rule
+/// of the default flow with nothing for the UPF beyond what the default flow has (no MBR,
 /// or a match-all within the Session-AMBR) is neither: the default flow enforces it. If
 /// it names flows and an enforced rule comes after it in precedence, it gets its PDRs
 /// all the same: that rule's PDRs must not take its packets (TS 23.501 §5.7.1.9).
@@ -376,6 +394,7 @@ pub(crate) fn plan(decisions: &PccDecisions, flow: &DefaultFlow, sm_context_ref:
         .max();
     judged.retain(|(_, e, needed)| *needed || last.is_some_and(|last| e.precedence <= last));
     let mut out: Vec<SdfRule> = Vec::new();
+    let mut flows: Vec<QosFlow> = Vec::new();
     let (mut next_dl, mut next_ul) = (SDF_ID_BASE, SDF_UL_PDR_BASE);
     for (id, enforced, needed) in judged {
         if out.len() == MAX_RULES {
@@ -396,6 +415,7 @@ pub(crate) fn plan(decisions: &PccDecisions, flow: &DefaultFlow, sm_context_ref:
             dl_closed,
             ul_closed,
             partly,
+            own,
         } = enforced;
         if let Some(other) = out.iter().find(|r| r.precedence == precedence) {
             log::warn!(
@@ -403,6 +423,56 @@ pub(crate) fn plan(decisions: &PccDecisions, flow: &DefaultFlow, sm_context_ref:
                  their order at the UPF is undefined (TS 23.501 §5.7.1.9)",
                 other.rule_id
             );
+        }
+        let (mut on, mut ue) = (None, None);
+        if let Some(OwnFlow {
+            binding,
+            rates,
+            ue_filters,
+        }) = own
+        {
+            let i = match flows.iter().position(|f| f.binding == binding) {
+                Some(i) => {
+                    if let (Some(all), Some(more)) = (flows[i].rates.as_mut(), rates) {
+                        all.add(more);
+                    }
+                    i
+                }
+                None => {
+                    flows.push(QosFlow {
+                        // Until `assign`: any that no other flow of this plan has.
+                        qfi: flows.len() as u8 + 1,
+                        binding,
+                        rates,
+                    });
+                    flows.len() - 1
+                }
+            };
+            on = Some(flows[i].refs());
+            let held = |r: &SdfRule| r.ue.as_ref().map_or(0, |u| u.filters.len());
+            let in_use: usize = out.iter().map(held).sum();
+            ue = ue_filters
+                .and_then(|filters| {
+                    if in_use + filters.len() > qos_flow::MAX_UE_FILTERS {
+                        return Err("the UE has no packet filters left".to_string());
+                    }
+                    match out
+                        .iter()
+                        .find(|r| r.ue.is_some() && r.precedence == precedence)
+                    {
+                        Some(o) => Err(format!("it has the precedence of {}", o.rule_id)),
+                        None => Ok(UeRule { qri: 0, filters }),
+                    }
+                })
+                .map_err(|why| {
+                    if !ul_flows.is_empty() {
+                        log::warn!(
+                            "PCC rule {id} on ref={sm_context_ref}: no QoS rule for the UE, \
+                             its uplink stays on the default flow: {why}"
+                        );
+                    }
+                })
+                .ok();
         }
         let (dl_end, ul_end) = (
             next_dl + dl_flows.len() as u16,
@@ -421,11 +491,17 @@ pub(crate) fn plan(decisions: &PccDecisions, flow: &DefaultFlow, sm_context_ref:
             ul_flows,
             ul_closed,
             partly: partly.map(str::to_string),
+            flow: on,
+            ue,
         });
         (next_dl, next_ul) = (dl_end, ul_end);
     }
+    let none = Unconfirmed::default();
+    qos_flow::assign(&mut out, &mut flows, &[], &[], &none, flow.qfi);
     Plan {
         rules: out,
+        flows,
+        default_qfi: flow.qfi,
         not_enforced,
     }
 }
@@ -445,6 +521,7 @@ pub(crate) fn partly_enforced(rules: &[SdfRule], installed: &[SdfRule]) -> Vec<N
                 "RES_LIM" => "RES_LIM",
                 "INCOR_FLOW_INFO" => "INCOR_FLOW_INFO",
                 "NO_QOS_FLOW_BOUND" => "NO_QOS_FLOW_BOUND",
+                "UNSUCC_QOS_VAL" => "UNSUCC_QOS_VAL",
                 "UNKNOWN_REF_ID" => "UNKNOWN_REF_ID",
                 _ => "NF_MAL",
             };
@@ -490,7 +567,7 @@ pub(crate) fn not_enforced_reports(
 }
 
 /// The Create (or Update) QERs of `rules`: each rule's MBR and gates, packets marked
-/// with `qfi`.
+/// with the QFI of its flow, `qfi` on the default one.
 pub(crate) fn create_qers(rules: &[SdfRule], qfi: u8) -> Vec<QerParams> {
     rules
         .iter()
@@ -499,13 +576,14 @@ pub(crate) fn create_qers(rules: &[SdfRule], qfi: u8) -> Vec<QerParams> {
             gate_status: (u8::from(r.dl_closed), u8::from(r.ul_closed)),
             mbr: Some((r.mbr_ul_bps, r.mbr_dl_bps)),
             gbr: None,
-            qfi: Some(qfi),
+            qfi: Some(r.flow.map_or(qfi, |f| f.qfi)),
         })
         .collect()
 }
 
 /// A PDR of `rule` for one of its flow descriptions, through its QER and the flow's,
-/// counted by `urr_id`.
+/// counted by `urr_id`. Its own QER is first: the Session-AMBR's, which flows share, has
+/// the default flow's QFI, and the UPF marks with the first one.
 fn sdf_pdr(rule: &SdfRule, pdr_id: u16, flow: &str, flow_qer_id: u32, urr_id: u32) -> PdrParams {
     PdrParams {
         pdr_id,
@@ -536,14 +614,14 @@ pub(crate) fn create_dl_pdrs(
                     source_interface: 1, // Core
                     ue_ip_address: Some((Some(ue_ip), None, false)),
                     far_id: Some(2),
-                    ..sdf_pdr(r, *pdr_id, desc, flow.qer_id, urr_id)
+                    ..sdf_pdr(r, *pdr_id, desc, r.on(flow).qer_id, urr_id)
                 })
         })
         .collect()
 }
 
 /// The Create UL PDRs of `rules` (#2665): one per flow description, as PDR 1 is (the
-/// F-TEID, the QFI, the UE's `ue_ip`, toward FAR 1).
+/// F-TEID, the flow's QFI, the UE's `ue_ip`, toward FAR 1).
 pub(crate) fn create_ul_pdrs(
     rules: &[SdfRule],
     ue_ip: [u8; 4],
@@ -570,9 +648,10 @@ pub(crate) fn create_ul_pdrs(
                     source_interface_type: uplink.source_interface_type,
                     ue_ip_address: Some((Some(ue_ip), None, true)),
                     outer_header_removal: Some(0),
-                    qfi: Some(flow.qfi),
+                    qfi: Some(r.on(flow).qfi),
+                    extra_qfis: r.flow.map(|_| flow.qfi).into_iter().collect(),
                     far_id: Some(1),
-                    ..sdf_pdr(r, *pdr_id, desc, flow.qer_id, urr_id)
+                    ..sdf_pdr(r, *pdr_id, desc, r.on(flow).qer_id, urr_id)
                 })
         })
         .collect()
@@ -611,6 +690,11 @@ pub(crate) struct SdfUpdate {
     pub remove_qer_ids: Vec<u32>,
     /// The ids of the rules gone.
     pub removed: Vec<String>,
+    /// The QoS flows besides the default one once the UPF accepted the change (#2665).
+    pub flows: Vec<QosFlow>,
+    /// Those whose QER is created, and those whose QER is updated.
+    pub create_flow_qers: Vec<QosFlow>,
+    pub update_flow_qers: Vec<QosFlow>,
 }
 
 impl SdfUpdate {
@@ -622,6 +706,8 @@ impl SdfUpdate {
             && self.create_ul_pdrs.is_empty()
             && self.remove_pdr_ids.is_empty()
             && self.remove_qer_ids.is_empty()
+            && self.create_flow_qers.is_empty()
+            && self.update_flow_qers.is_empty()
     }
 
     /// The Session Modification that makes the change, with the PDRs of the
@@ -639,11 +725,16 @@ impl SdfUpdate {
             let ul = create_ul_pdrs(&self.create_ul_pdrs, ue_ip, flow, urr_id, uplink);
             pdrs.extend(ul);
         }
+        let with_flows = |flows: &[QosFlow], rules: &[SdfRule]| -> Vec<QerParams> {
+            let mut qers: Vec<QerParams> = flows.iter().filter_map(QosFlow::qer).collect();
+            qers.extend(create_qers(rules, flow.qfi));
+            qers
+        };
         SessionModificationParams {
             create_pdrs: pdrs,
             remove_pdr_ids: self.remove_pdr_ids.clone(),
-            create_qers: create_qers(&self.create_qers, flow.qfi),
-            update_qers: create_qers(&self.update_qers, flow.qfi),
+            create_qers: with_flows(&self.create_flow_qers, &self.create_qers),
+            update_qers: with_flows(&self.update_flow_qers, &self.update_qers),
             remove_qer_ids: self.remove_qer_ids.clone(),
             ..Default::default()
         }
@@ -806,6 +897,7 @@ impl Unconfirmed {
             .iter()
             .copied()
             .chain(update.create_qers.iter().map(|r| r.qer_id))
+            .chain(update.create_flow_qers.iter().map(|f| f.refs().qer_id))
             .collect();
         Self {
             pdr_ids: pdr_ids.into_iter().collect(),
@@ -816,13 +908,14 @@ impl Unconfirmed {
 
 /// The rules of `planned` ([`plan`] for a new decision) against those `installed` at
 /// the UPF, matched by PCC rule id:
-/// - a rule installed keeps its QER; an Update QER when its MBR or gate changed;
-/// - it keeps its PDRs of a direction while its precedence and that direction's flow
-///   descriptions are the same; otherwise they are removed and new ones created (one
+/// - a rule installed keeps its QER; an Update QER when its MBR, gate or QoS flow changed;
+/// - it keeps its PDRs of a direction while its precedence, its QoS flow and that
+///   direction's flow descriptions are the same; otherwise they are removed and new ones created (one
 ///   Update PDR could not change their number);
 /// - a rule not installed gets a QER and PDRs;
 /// - a rule installed and not planned has its PDRs and QER removed;
-/// - the `unconfirmed` IDs (R2 m7) are removed.
+/// - the `unconfirmed` IDs (R2 m7) are removed;
+/// - the QoS flows are matched by [`qos_flow::assign`], and a GBR one has a QER.
 ///
 /// A new PDR or QER takes the lowest ID from its base ([`SDF_ID_BASE`],
 /// [`SDF_UL_PDR_BASE`]) no rule installed holds and no `unconfirmed` one is, so a Create
@@ -830,10 +923,24 @@ impl Unconfirmed {
 /// base + 2 x [`MAX_RULES`] x [`MAX_FLOWS_PER_RULE`] however many notifies a session
 /// sees. With nothing installed the IDs are [`plan`]'s own.
 pub(crate) fn update(
-    installed: &[SdfRule],
+    (installed, installed_flows): (&[SdfRule], &[QosFlow]),
     unconfirmed: &Unconfirmed,
-    planned: Vec<SdfRule>,
+    plan: Plan,
 ) -> SdfUpdate {
+    let Plan {
+        rules: mut planned,
+        mut flows,
+        default_qfi,
+        ..
+    } = plan;
+    qos_flow::assign(
+        &mut planned,
+        &mut flows,
+        installed,
+        installed_flows,
+        unconfirmed,
+        default_qfi,
+    );
     let mut pdrs_taken: BTreeSet<u16> = installed
         .iter()
         .flat_map(|r| r.dl_pdr_ids.iter().chain(&r.ul_pdr_ids).copied())
@@ -851,7 +958,7 @@ pub(crate) fn update(
             Some(o) => o.qer_id,
             None => take_lowest(&mut qers_taken, u32::from(SDF_ID_BASE)),
         };
-        let same_place = old.filter(|o| o.precedence == rule.precedence);
+        let same_place = old.filter(|o| (o.precedence, o.flow) == (rule.precedence, rule.flow));
         match same_place.filter(|o| o.dl_flows == rule.dl_flows) {
             Some(o) => rule.dl_pdr_ids = o.dl_pdr_ids.clone(),
             None => {
@@ -886,7 +993,10 @@ pub(crate) fn update(
         if !kept_ul {
             out.create_ul_pdrs.push(rule.clone());
         }
-        let qer = |r: &SdfRule| (r.mbr_ul_bps, r.mbr_dl_bps, r.dl_closed, r.ul_closed);
+        let qer = |r: &SdfRule| {
+            let gates = (r.dl_closed, r.ul_closed);
+            (r.mbr_ul_bps, r.mbr_dl_bps, gates, r.flow.map(|f| f.qfi))
+        };
         match old {
             None => out.create_qers.push(rule.clone()),
             Some(o) if qer(o) != qer(&rule) => out.update_qers.push(rule.clone()),
@@ -903,6 +1013,20 @@ pub(crate) fn update(
         out.remove_qer_ids.push(gone.qer_id);
         out.removed.push(gone.rule_id.clone());
     }
+    let of = |flows: &[QosFlow], qfi: u8| flows.iter().find(|f| f.qfi == qfi).cloned();
+    for f in flows.iter().filter(|f| f.rates.is_some()) {
+        match of(installed_flows, f.qfi).filter(|i| i.rates.is_some()) {
+            None => out.create_flow_qers.push(f.clone()),
+            Some(i) if i.rates != f.rates => out.update_flow_qers.push(f.clone()),
+            Some(_) => {}
+        }
+    }
+    for gone in installed_flows.iter().filter(|i| i.rates.is_some()) {
+        if of(&flows, gone.qfi).is_none_or(|f| f.rates.is_none()) {
+            out.remove_qer_ids.push(gone.refs().qer_id);
+        }
+    }
+    out.flows = flows;
     out.remove_pdr_ids.extend(&unconfirmed.pdr_ids);
     out.remove_qer_ids.extend(&unconfirmed.qer_ids);
     out
@@ -910,7 +1034,7 @@ pub(crate) fn update(
 
 /// The lowest ID from `base` that `taken` does not hold, then held. `taken` is
 /// finite, so the search ends.
-fn take_lowest<T: Ord + Copy + std::ops::AddAssign + From<u8>>(
+pub(crate) fn take_lowest<T: Ord + Copy + std::ops::AddAssign + From<u8>>(
     taken: &mut BTreeSet<T>,
     base: T,
 ) -> T {
@@ -934,6 +1058,18 @@ struct Enforced {
     ul_closed: bool,
     /// The `FailureCode` of what of it is not enforced ([`SdfRule::partly`]).
     partly: Option<&'static str>,
+    /// The QoS flow it needs besides the default one.
+    own: Option<OwnFlow>,
+}
+
+/// What a rule brings to a QoS flow besides the default one.
+#[derive(Debug, PartialEq)]
+struct OwnFlow {
+    binding: qos_flow::Binding,
+    /// Its bit rates, on a GBR flow.
+    rates: Option<FlowRates>,
+    /// The packet filters of its QoS rule, or why the UE gets none.
+    ue_filters: Result<Vec<UeFilter>, String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1089,26 +1225,39 @@ fn judge(
     let qos = qos_id
         .and_then(|q| decisions.qos_decs.get(q))
         .and_then(Value::as_object);
-    // The packets of a closed gate are dropped, whatever QoS flow the rule needs.
+    let rate = |member: &str| {
+        qos.and_then(|q| q.get(member))
+            .and_then(Value::as_str)
+            .and_then(parse_bitrate)
+    };
+    let guaranteed = (rate("gbrUl").unwrap_or(0), rate("gbrDl").unwrap_or(0));
+    // The packets of a closed gate are dropped: they need no QoS flow.
     let mut unbound = None;
+    let mut binding = None;
     if (has_ul && !ul_closed) || (has_dl && !dl_closed) {
-        unbound = match (qos_id, qos) {
-            (None, _) => Some((
+        let bound = match (qos_id, qos) {
+            (None, _) => Err((
                 "NO_QOS_FLOW_BOUND",
                 "no QoS decision (refQosData)".to_string(),
             )),
-            (Some(id), None) => Some((
+            (Some(id), None) => Err((
                 "UNKNOWN_REF_ID",
                 format!("its QoS decision {id} is not held"),
             )),
-            (_, Some(qos)) => binds_to_default_flow(qos, flow).err().map(|why| {
-                (
-                    "NO_QOS_FLOW_BOUND",
-                    format!("needs a dedicated QoS flow: {why}"),
-                )
-            }),
+            (_, Some(qos)) => qos_flow::bind(rule_id, rule, qos, flow),
         };
+        match bound {
+            Ok(Some(b)) if qos_flow::is_gbr(b.five_qi) == Some(true) && guaranteed == (0, 0) => {
+                let why = format!("no guaranteed bit rate for the GBR 5QI {}", b.five_qi);
+                unbound = Some(("UNSUCC_QOS_VAL", why));
+            }
+            Ok(b) => binding = b,
+            Err(why) => unbound = Some(why),
+        }
     }
+    let gbr = binding
+        .as_ref()
+        .is_some_and(|b| qos_flow::is_gbr(b.five_qi) == Some(true));
     if let Some((code, why)) = &unbound {
         if !((has_ul && ul_closed) || (has_dl && dl_closed)) {
             return NotEnforced(code, why.clone());
@@ -1118,34 +1267,58 @@ fn judge(
              ({code}): {why}"
         );
     }
-    let rate = |member: &str| {
-        qos.and_then(|q| q.get(member))
-            .and_then(Value::as_str)
-            .and_then(parse_bitrate)
-    };
-    let of = |name, closed, mbr, ambr| Direction {
+    let of = |name, closed, mbr: Option<u64>, guaranteed: u64, ambr| Direction {
         name,
         closed,
-        mbr,
+        // A GBR flow is not under the Session-AMBR; its maximum is at least its guarantee.
+        mbr: match gbr {
+            true => Some(mbr.unwrap_or(0).max(guaranteed)),
+            false => mbr,
+        },
         ambr,
         flows: Vec::new(),
         match_all: false,
         left_out: None,
     };
-    let mut ul = of("uplink", ul_closed, rate("maxbrUl"), flow.ambr_ul_bps);
-    let mut dl = of("downlink", dl_closed, rate("maxbrDl"), flow.ambr_dl_bps);
+    let mut ul = of(
+        "uplink",
+        ul_closed,
+        rate("maxbrUl"),
+        guaranteed.0,
+        flow.ambr_ul_bps,
+    );
+    let mut dl = of(
+        "downlink",
+        dl_closed,
+        rate("maxbrDl"),
+        guaranteed.1,
+        flow.ambr_dl_bps,
+    );
     let Some(infos) = infos else {
-        return if ul.closed || dl.closed || ul.mbr.is_some() || dl.mbr.is_some() {
+        return if ul.closed
+            || dl.closed
+            || ul.mbr.is_some()
+            || dl.mbr.is_some()
+            || binding.is_some()
+        {
             NotEnforced("MISS_FLOW_INFO", "no flow information (flowInfos)".into())
         } else {
             Nothing("no MBR, and no flow information".into(), None)
         };
     };
+    let mut for_ue = Vec::new();
     for info in infos {
         let Some(desc) = info.get("flowDescription").and_then(Value::as_str) else {
             continue;
         };
         let (uplink, downlink) = direction(info);
+        let filter = UeFilter {
+            flow: desc.to_string(),
+            uplink,
+            downlink,
+        };
+        let usage = info.get("packetFilterUsage").and_then(Value::as_bool);
+        for_ue.push((filter, usage));
         for (applies, d) in [(uplink, &mut ul), (downlink, &mut dl)] {
             if applies {
                 d.add(desc, rule_id, sm_context_ref);
@@ -1182,8 +1355,22 @@ fn judge(
             "no flow description it can enforce".into(),
         );
     }
+    // Only what the UPF enforces: not a description it cannot, nor an uplink that has no PDR.
+    for_ue.retain(|(f, _)| {
+        (!f.uplink || ul.flows.contains(&f.flow)) && (!f.downlink || dl.flows.contains(&f.flow))
+    });
+    let own = binding.map(|binding| OwnFlow {
+        rates: gbr.then(|| FlowRates {
+            gfbr_ul: guaranteed.0,
+            gfbr_dl: guaranteed.1,
+            mfbr_ul: ul.rate(),
+            mfbr_dl: dl.rate(),
+        }),
+        ue_filters: qos_flow::ue_filters(for_ue, precedence),
+        binding,
+    });
     let (needed, is_default) = (
-        ul.needed() || dl.needed(),
+        own.is_some() || ul.needed() || dl.needed(),
         [&ul, &dl]
             .iter()
             .all(|d| d.flows.is_empty() || d.is_default(d.rate())),
@@ -1196,6 +1383,7 @@ fn judge(
         dl_flows: dl.flows,
         ul_flows: ul.flows,
         partly,
+        own,
     };
     if needed {
         Enforce(enforced)
@@ -1204,44 +1392,6 @@ fn judge(
     } else {
         Nothing("no MBR".into(), Some(enforced))
     }
-}
-
-/// TS 23.503 §6.1.3.2.4: a PCC rule is bound to the QoS flow of the default QoS rule
-/// when its QoS decision says so (`defQosFlowIndication`, TS 29.512 §4.2.6.2.10), or
-/// when its binding parameters are the authorized default 5QI and ARP and it carries
-/// none of the optional ones (QNC, Priority Level, Averaging Window, MDBV), for
-/// which the default flow has no value of its own.
-fn binds_to_default_flow(qos: &Map<String, Value>, flow: &DefaultFlow) -> Result<(), String> {
-    if qos.get("defQosFlowIndication").and_then(Value::as_bool) == Some(true) {
-        return Ok(());
-    }
-    let five_qi = qos.get("5qi").and_then(Value::as_u64);
-    if five_qi != Some(u64::from(flow.five_qi)) {
-        return Err(format!(
-            "5QI {five_qi:?}, the default flow's {}",
-            flow.five_qi
-        ));
-    }
-    // TS 29.571 §5.5.4.1: an ARP is its three members; one missing is no ARP to
-    // compare, and neither is an authorized default ARP the PCF did not give.
-    let Some(default_arp) = flow.arp else {
-        return Err("the authorized default ARP (authDefQos.arp) is not known".into());
-    };
-    let arp = match qos.get("arp").filter(|a| !a.is_null()) {
-        None => return Err("no ARP".into()),
-        Some(a) => serde_json::from_value::<Arp>(a.clone())
-            .map_err(|_| format!("ARP {a} is not an ARP"))?,
-    };
-    if &arp != default_arp {
-        return Err(format!("ARP {arp:?}, the default flow's {default_arp:?}"));
-    }
-    if let Some(p) = ["qnc", "priorityLevel", "averWindow", "maxDataBurstVol"]
-        .into_iter()
-        .find(|p| qos.get(*p).is_some_and(|v| !v.is_null()))
-    {
-        return Err(format!("{p} given"));
-    }
-    Ok(())
 }
 
 /// A filter every packet of the session matches: any protocol, address and port.
@@ -1257,6 +1407,20 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// [`update`] with rules of the default flow only.
+    fn update_rules(
+        installed: &[SdfRule],
+        unconfirmed: &Unconfirmed,
+        rules: Vec<SdfRule>,
+    ) -> SdfUpdate {
+        let plan = Plan {
+            rules,
+            default_qfi: 5,
+            ..Default::default()
+        };
+        update((installed, &[]), unconfirmed, plan)
+    }
+
     fn arp() -> Arp {
         Arp {
             priority_level: 8,
@@ -1269,6 +1433,7 @@ mod tests {
     fn with_flow<T>(f: impl FnOnce(&DefaultFlow) -> T) -> T {
         let arp = arp();
         f(&DefaultFlow {
+            qfi: 5,
             five_qi: 9,
             arp: Some(&arp),
             ambr_ul_bps: 30_000_000,
@@ -1321,35 +1486,49 @@ mod tests {
             dl_closed: false,
             ul_closed: false,
             partly: None,
+            own: None,
         })
     }
 
-    /// TS 23.503 §6.1.3.2.4: the default 5QI and ARP bind; another 5QI, another ARP,
-    /// or an ARP missing (pcfd's AF QoS decision today) do not; any of QNC, Priority
-    /// Level, Averaging Window or MDBV does not; `defQosFlowIndication` binds whatever
-    /// the rest says (TS 29.512 §4.2.6.2.10).
+    /// TS 23.503 §6.1.3.2.4: the default 5QI and ARP bind to the default flow, and so does
+    /// `defQosFlowIndication` whatever the rest says (TS 29.512 §4.2.6.2.10). Other binding
+    /// parameters need a flow of its own (#2665), and without a 5QI and an ARP there is none.
     #[test]
-    fn a_rule_binds_to_the_default_flow_by_5qi_and_arp_or_the_indication_2315() {
+    fn a_rule_binds_to_a_flow_by_its_parameters_or_the_indication_2315() {
         let dl = [(AF, "DOWNLINK")];
         assert_eq!(verdict(json!({}), &dl), enforced(&[AF], &[]));
-        for (qos, why) in [
-            (json!({ "5qi": 7 }), "5QI Some(7)"),
-            (
-                json!({ "arp": { "priorityLevel": 9 } }),
-                "ARP Arp { priority_level: 9",
-            ),
-            (json!({ "arp": null }), "no ARP"),
-            (json!({ "arp": { "preemptCap": null } }), "is not an ARP"),
-            (json!({ "priorityLevel": 20 }), "priorityLevel given"),
-            (json!({ "averWindow": 2000 }), "averWindow given"),
-            (json!({ "maxDataBurstVol": 1000 }), "maxDataBurstVol given"),
-            (json!({ "qnc": true }), "qnc given"),
+        assert_eq!(verdict(json!({ "qnc": false }), &dl), enforced(&[AF], &[]));
+        for qos in [
+            json!({ "5qi": 7 }),
+            json!({ "arp": { "priorityLevel": 9 } }),
+            json!({ "priorityLevel": 20 }),
+            json!({ "averWindow": 2000 }),
+            json!({ "maxDataBurstVol": 1000 }),
+            json!({ "qnc": true }),
         ] {
             match verdict(qos.clone(), &dl) {
-                Verdict::NotEnforced(_, w) => assert!(
-                    w.starts_with("needs a dedicated QoS flow") && w.contains(why),
-                    "{qos}: {w}"
-                ),
+                Verdict::Enforce(e) => assert!(e.own.is_some(), "{qos}: {e:?}"),
+                v => panic!("{qos}: {v:?}"),
+            }
+        }
+        for (qos, why) in [
+            (json!({ "arp": null }), "no ARP"),
+            (json!({ "arp": { "preemptCap": null } }), "is not an ARP"),
+            (json!({ "arp": { "priorityLevel": 16 } }), "is not an ARP"),
+            (json!({ "5qi": null }), "no 5QI"),
+            (json!({ "5qi": 300 }), "5qi is out of range"),
+            (json!({ "5qi": 130 }), "is not a standardised one"),
+            (
+                json!({ "priorityLevel": 128 }),
+                "priorityLevel is out of range",
+            ),
+            (json!({ "averWindow": 0 }), "averWindow is out of range"),
+            (json!({ "maxDataBurstVol": "x" }), "is not a number"),
+        ] {
+            match verdict(qos.clone(), &dl) {
+                Verdict::NotEnforced("NO_QOS_FLOW_BOUND", w) => {
+                    assert!(w.contains(why), "{qos}: {w}")
+                }
                 v => panic!("{qos}: {v:?}"),
             }
         }
@@ -1362,35 +1541,29 @@ mod tests {
         );
     }
 
-    /// With no authorized default ARP known (none in `authDefQos`, or not all three
-    /// members), no rule binds by 5QI and ARP, even one whose ARP is as partial:
-    /// only `defQosFlowIndication` binds it.
+    /// With no authorized default ARP known, only `defQosFlowIndication` binds a rule to
+    /// the default flow: one with its 5QI and an ARP gets a flow of its own.
     #[test]
     fn without_the_default_arp_only_the_indication_binds_2315() {
-        let d = decisions(&[(
-            "A",
-            101,
-            &[(AF, "DOWNLINK")],
-            json!({ "arp": { "priorityLevel": 8, "preemptCap": null, "preemptVuln": null } }),
-        )]);
+        let mut d = decisions(&[("A", 101, &[(AF, "DOWNLINK")], json!({}))]);
         let flow = DefaultFlow {
+            qfi: 5,
             five_qi: 9,
             arp: None,
             ambr_ul_bps: 30_000_000,
             ambr_dl_bps: 70_000_000,
             uplink: true,
         };
-        let rule = d.pcc_rules["A"].as_object().unwrap();
-        assert!(matches!(
-            judge("A", "ref", rule, &d, &flow),
-            Verdict::NotEnforced(_, w) if w.contains("authorized default ARP")
-        ));
-        let mut d = d.clone();
+        let own = |d: &PccDecisions| {
+            let rule = d.pcc_rules["A"].as_object().unwrap();
+            match judge("A", "ref", rule, d, &flow) {
+                Verdict::Enforce(e) => e.own.is_some(),
+                v => panic!("{v:?}"),
+            }
+        };
+        assert!(own(&d));
         d.apply(&json!({ "qosDecs": { "q-A": { "defQosFlowIndication": true } } }));
-        assert!(matches!(
-            judge("A", "ref", rule, &d, &flow),
-            Verdict::Enforce(_)
-        ));
+        assert!(!own(&d));
     }
 
     /// The direction of each flow decides its PDRs (TS 29.244 §5.2.1A.2A NOTE 1, #2665):
@@ -1518,6 +1691,7 @@ mod tests {
             }));
             with_flow(|f| {
                 let f = DefaultFlow {
+                    qfi: 5,
                     uplink: false,
                     five_qi: f.five_qi,
                     arp: f.arp,
@@ -1585,7 +1759,7 @@ mod tests {
         assert_eq!(got("REMOVED", &both, json!({})), Some(Err("NF_MAL")));
         // A closed gate needs no MBR and no QoS flow, and takes a match-all rule too.
         let all = [(ALL, "BIDIRECTIONAL")];
-        for qos in [json!({ "maxbrDl": null }), json!({ "5qi": 1 })] {
+        for qos in [json!({ "maxbrDl": null }), json!({ "5qi": 130 })] {
             for flows in [&both, &all] {
                 assert_eq!(
                     got("DISABLED", flows, qos.clone()),
@@ -1599,13 +1773,13 @@ mod tests {
             got("ENABLED-DOWNLINK", &all, fast),
             Some(Ok(((true, false), (1, 1), None)))
         );
-        // The open direction of a rule that needs a QoS flow of its own is reported.
+        // The open direction of a rule that can be bound to no QoS flow is reported.
         for (status, gates, flows) in [
             ("ENABLED-DOWNLINK", (true, false), (1, 0)),
             ("ENABLED-UPLINK", (false, true), (0, 1)),
         ] {
             assert_eq!(
-                got(status, &both, json!({ "5qi": 1 })),
+                got(status, &both, json!({ "5qi": 130 })),
                 Some(Ok((gates, flows, Some("NO_QOS_FLOW_BOUND")))),
                 "{status}"
             );
@@ -1635,7 +1809,7 @@ mod tests {
             (closed(false, true), closed(true, false), (0, 1)),
             (closed(true, false), closed(false, false), (0, 0)),
         ] {
-            let u = update(&[from], &Unconfirmed::default(), vec![to]);
+            let u = update_rules(&[from], &Unconfirmed::default(), vec![to]);
             assert_eq!(create_qers(&u.update_qers, 5)[0].gate_status, gate);
             assert!(u.create_dl_pdrs.is_empty() && u.create_ul_pdrs.is_empty());
             assert!(u.remove_pdr_ids.is_empty());
@@ -1676,7 +1850,7 @@ mod tests {
     /// The plan: the rules in rule-id order, PDR IDs from 0x200 one per flow, a QER
     /// each from 0x200, MBR UL the Session-AMBR's when the rule gives none; rules not
     /// enforced take no ID; past 16 rules, none more. Each rule not enforced is
-    /// listed with its failure code (#2315 review R2 m6): C needs a dedicated QoS flow
+    /// listed with its failure code (#2315 review R2 m6): C can be bound to no QoS flow
     /// (NO_QOS_FLOW_BOUND), r16-r19 are past 16 (RES_LIM).
     ///
     /// REVERT-VERIFIED (m6): without `refuse` in the NotEnforced arm, or in the
@@ -1687,7 +1861,7 @@ mod tests {
         let d = decisions(&[
             ("B", 102, &[(b, "DOWNLINK")], json!({ "maxbrUl": "2 Mbps" })),
             ("A", 101, &[(AF, "DOWNLINK"), (b, "DOWNLINK")], json!({})),
-            ("C", 103, &[(AF, "DOWNLINK")], json!({ "5qi": 7 })),
+            ("C", 103, &[(AF, "DOWNLINK")], json!({ "5qi": 130 })),
         ]);
         let plan_ = with_flow(|f| plan(&d, f, "ref"));
         assert_eq!(
@@ -1714,6 +1888,8 @@ mod tests {
                     ul_flows: Vec::new(),
                     ul_closed: false,
                     partly: None,
+                    flow: None,
+                    ue: None,
                 },
                 SdfRule {
                     rule_id: "B".into(),
@@ -1728,6 +1904,8 @@ mod tests {
                     ul_flows: Vec::new(),
                     ul_closed: false,
                     partly: None,
+                    flow: None,
+                    ue: None,
                 },
             ]
         );
@@ -1752,11 +1930,39 @@ mod tests {
         assert_eq!(planned.last().unwrap().qer_id, 0x20f);
     }
 
+    /// #2665: the UE has 16 packet filters for a session and no two QoS rules with one
+    /// precedence. A rule past that has its flow, without a QoS rule for the UE.
+    #[test]
+    fn the_ue_gets_the_qos_rules_it_can_hold_2665() {
+        let on_own = || json!({ "5qi": 7 });
+        let hosts: Vec<String> = (1..=8)
+            .map(|n| format!("permit out ip from 192.0.2.{n} to assigned"))
+            .collect();
+        let eight: Vec<(&str, &str)> = hosts
+            .iter()
+            .map(|f| (f.as_str(), "BIDIRECTIONAL"))
+            .collect();
+        let d = decisions(&[
+            ("A", 101, &eight, on_own()),
+            ("B", 102, &eight, on_own()),
+            ("C", 101, &[(AF, "BIDIRECTIONAL")], on_own()),
+            ("D", 103, &eight[..7], on_own()),
+        ]);
+        let planned = with_flow(|f| plan(&d, f, "ref"));
+        assert_eq!(planned.flows.len(), 1);
+        assert!(planned.not_enforced.is_empty());
+        let filters = |r: &SdfRule| r.ue.as_ref().map(|u| u.filters.len());
+        let ue: Vec<_> = planned.rules.iter().map(filters).collect();
+        assert_eq!(ue, [Some(8), None, None, Some(7)]);
+        let on = planned.flows[0].refs();
+        assert!(planned.rules.iter().all(|r| r.flow == Some(on)));
+    }
+
     /// #2315 review R2 m6 (TS 29.512 §4.2.4.15, FailureCode in §5.6.3.9): each rule
     /// not enforced, with the code it is reported with: no flow information
     /// MISS_FLOW_INFO, a QoS decision not held UNKNOWN_REF_ID, traffic not enabled
-    /// NF_MAL, an unreadable flow description INCOR_FLOW_INFO, another 5QI NO_QOS_FLOW_BOUND. A
-    /// rule the default flow enforces (no MBR) is not listed. The reports:
+    /// NF_MAL, an unreadable flow description INCOR_FLOW_INFO, a 5QI that is no standardised
+    /// one NO_QOS_FLOW_BOUND, a GBR one without a guaranteed rate UNSUCC_QOS_VAL. A rule the default flow enforces (no MBR) is not listed. The reports:
     /// one per status and code.
     ///
     /// REVERT-VERIFIED: with every `NotEnforced` arm giving NF_MAL, the code
@@ -1764,12 +1970,13 @@ mod tests {
     #[test]
     fn each_rule_not_enforced_is_listed_with_its_failure_code_2315() {
         let mut d = decisions(&[
-            ("A", 101, &[(AF, "DOWNLINK")], json!({ "5qi": 7 })),
+            ("A", 101, &[(AF, "DOWNLINK")], json!({ "5qi": 130 })),
             ("B", 102, &[("permit in", "UPLINK")], json!({})),
             ("C", 103, &[(AF, "DOWNLINK")], json!({})),
             ("D", 104, &[(AF, "DOWNLINK")], json!({})),
             ("E", 105, &[], json!({})),
             ("F", 106, &[(AF, "DOWNLINK")], json!({ "maxbrDl": null })),
+            ("G", 107, &[(AF, "DOWNLINK")], json!({ "5qi": 1 })),
         ]);
         d.apply(&json!({
             "pccRules": {
@@ -1793,6 +2000,7 @@ mod tests {
                 ("C", "UNKNOWN_REF_ID"),
                 ("D", "NF_MAL"),
                 ("E", "MISS_FLOW_INFO"),
+                ("G", "UNSUCC_QOS_VAL"),
             ]
         );
         let n = |id: &str, code: &'static str| NotEnforcedRule {
@@ -1840,6 +2048,8 @@ mod tests {
             ul_flows: vec![AF.into()],
             ul_closed: true,
             partly: None,
+            flow: None,
+            ue: None,
         };
         let qers = create_qers(std::slice::from_ref(&rule), 5);
         assert_eq!(
@@ -1941,6 +2151,8 @@ mod tests {
             ul_flows: Vec::new(),
             ul_closed: false,
             partly: None,
+            flow: None,
+            ue: None,
         }
     }
 
@@ -1953,7 +2165,7 @@ mod tests {
             ("A", 101, &[(AF, "DOWNLINK"), (B, "DOWNLINK")], json!({})),
         ]);
         let planned = with_flow(|f| plan(&d, f, "ref")).rules;
-        let u = update(&[], &Unconfirmed::default(), planned.clone());
+        let u = update_rules(&[], &Unconfirmed::default(), planned.clone());
         assert_eq!(u.rules, planned);
         assert_eq!(u.create_qers, planned);
         assert_eq!(u.create_dl_pdrs, planned);
@@ -1975,7 +2187,7 @@ mod tests {
             rule("A", 101, &[AF], (1, 10), &[0x200], 0x200),
             rule("B", 102, &[B, C], (1, 20), &[0x201, 0x202], 0x201),
         ];
-        let u = update(&installed, &Unconfirmed::default(), planned);
+        let u = update_rules(&installed, &Unconfirmed::default(), planned);
         assert!(u.is_empty(), "{u:?}");
         assert_eq!(u.rules, installed);
     }
@@ -1999,7 +2211,7 @@ mod tests {
             rule("C", 110, &[C], (1, 30), &[], 0),
             rule("E", 105, &[AF], (2, 50), &[], 0),
         ];
-        let u = update(&installed, &Unconfirmed::default(), planned);
+        let u = update_rules(&installed, &Unconfirmed::default(), planned);
         let after = vec![
             rule("A", 101, &[AF], (1, 5), &[0x200], 0x200),
             rule("B", 102, &[B, C], (1, 20), &[0x205, 0x206], 0x201),
@@ -2028,7 +2240,7 @@ mod tests {
         };
         let installed = [both(101, &[AF], &[0x400])];
         let none = Unconfirmed::default();
-        let u = update(&installed, &none, vec![both(101, &[AF, B], &[])]);
+        let u = update_rules(&installed, &none, vec![both(101, &[AF, B], &[])]);
         assert_eq!(u.rules, [both(101, &[AF, B], &[0x401, 0x402])]);
         assert!(u.create_dl_pdrs.is_empty() && u.create_qers.is_empty());
         assert_eq!(u.remove_pdr_ids, vec![0x400]);
@@ -2044,15 +2256,15 @@ mod tests {
         let f_teid = Some((0x77, Some([10, 0, 0, 9]), None));
         assert_eq!(got, [(0x401, f_teid), (0x402, f_teid)]);
 
-        let u = update(&installed, &none, vec![both(90, &[AF], &[])]);
+        let u = update_rules(&installed, &none, vec![both(90, &[AF], &[])]);
         assert_eq!(u.remove_pdr_ids, vec![0x200, 0x400]);
         assert_eq!((u.create_dl_pdrs.len(), u.create_ul_pdrs.len()), (1, 1));
         assert_eq!(
-            update(&installed, &none, vec![]).remove_pdr_ids,
+            update_rules(&installed, &none, vec![]).remove_pdr_ids,
             [0x200, 0x400]
         );
         // A rule from before #2665 gets its uplink PDRs with the next decision.
-        let u = update(&[both(101, &[], &[])], &none, vec![both(101, &[AF], &[])]);
+        let u = update_rules(&[both(101, &[], &[])], &none, vec![both(101, &[AF], &[])]);
         assert_eq!(u.create_ul_pdrs[0].ul_pdr_ids, vec![0x400]);
         assert!(u.remove_pdr_ids.is_empty() && u.create_dl_pdrs.is_empty());
     }
@@ -2075,7 +2287,7 @@ mod tests {
             rule("E", 105, &[AF], (2, 50), &[], 0),
             rule("F", 106, &[C], (1, 60), &[], 0),
         ];
-        let u = update(&installed, &Unconfirmed::default(), planned);
+        let u = update_rules(&installed, &Unconfirmed::default(), planned);
         let changed: Vec<&str> = u.changed().iter().map(|r| r.rule_id.as_str()).collect();
         assert_eq!(changed, ["A", "B", "C"]);
         let created: Vec<&str> = u.create_qers.iter().map(|r| r.rule_id.as_str()).collect();
@@ -2176,7 +2388,7 @@ mod tests {
         let mut installed = vec![rule("A", 101, &[AF], (1, 10), &[0x200], 0x200)];
         for n in 0..1000 {
             let id = format!("R{}", n % 2);
-            let u = update(
+            let u = update_rules(
                 &installed,
                 &Unconfirmed::default(),
                 vec![rule(&id, 101, &[AF], (1, 10), &[], 0)],
@@ -2188,7 +2400,7 @@ mod tests {
             );
             installed = u.rules;
         }
-        let u = update(&installed, &Unconfirmed::default(), Vec::new());
+        let u = update_rules(&installed, &Unconfirmed::default(), Vec::new());
         assert_eq!(u.rules, Vec::new());
         assert_eq!(u.removed.len(), 1);
     }
@@ -2206,7 +2418,7 @@ mod tests {
             pdr_ids: vec![0x201],
             qer_ids: vec![0x201],
         };
-        let u = update(
+        let u = update_rules(
             &installed,
             &unconfirmed,
             vec![
@@ -2233,13 +2445,13 @@ mod tests {
                 qer_ids: vec![0x201, 0x202],
             }
         );
-        let nothing = update(
+        let nothing = update_rules(
             &installed,
             &Unconfirmed::default(),
             vec![installed[0].clone()],
         );
         assert!(nothing.is_empty());
-        let only_cleanup = update(&installed, &unconfirmed, vec![installed[0].clone()]);
+        let only_cleanup = update_rules(&installed, &unconfirmed, vec![installed[0].clone()]);
         assert!(
             !only_cleanup.is_empty(),
             "the removal alone is a modification"
@@ -2254,7 +2466,7 @@ mod tests {
             rule("A", 101, &[AF], (1, 10), &[0x200], 0x200),
             rule("D", 104, &[B], (1, 40), &[0x201], 0x201),
         ];
-        let u = update(
+        let u = update_rules(
             &installed,
             &Unconfirmed::default(),
             vec![
@@ -2302,7 +2514,7 @@ mod tests {
             rule("A", 101, &[AF], (1, 10), &[0x200], 0x200),
             rule("D", 104, &[B], (1, 40), &[0x201], 0x201),
         ];
-        let u = update(
+        let u = update_rules(
             &installed,
             &Unconfirmed::default(),
             vec![
@@ -2331,7 +2543,7 @@ mod tests {
         // m3: the rules held as before are those reported, not D.
         assert_eq!(u.failed_rule_ids(), vec!["E".to_string(), "A".to_string()]);
         // A rule removed alone: nothing to report.
-        let only_removed = update(&installed[..1], &Unconfirmed::default(), Vec::new());
+        let only_removed = update_rules(&installed[..1], &Unconfirmed::default(), Vec::new());
         assert_eq!(only_removed.removed, vec!["A".to_string()]);
         assert!(only_removed.on_failure("ref-1", 0x10, &res_lim).is_empty());
         assert!(only_removed.failed_rule_ids().is_empty());

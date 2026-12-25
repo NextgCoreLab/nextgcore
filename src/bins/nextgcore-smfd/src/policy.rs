@@ -2234,6 +2234,50 @@ pub fn build_establishment_accept(
     sd: Option<u32>,
     dnn: &str,
     cause_5gsm: Option<u8>,
+    dns_servers: &[std::net::Ipv4Addr],
+    mtu: Option<u16>,
+    mapped_eps_bearer_id: Option<u8>,
+) -> Vec<u8> {
+    build_establishment_accept_with(
+        psi,
+        pti,
+        selected_pdu_session_type,
+        selected_ssc_mode,
+        qfi,
+        five_qi,
+        ambr_dl_bps,
+        ambr_ul_bps,
+        ue_ip,
+        ipv6_iid,
+        sst,
+        sd,
+        dnn,
+        cause_5gsm,
+        dns_servers,
+        mtu,
+        mapped_eps_bearer_id,
+        Default::default(),
+    )
+}
+
+/// [`build_establishment_accept`] with the QoS rules and flow descriptions `own` of the
+/// flows besides the default one (#2665).
+#[allow(clippy::too_many_arguments)]
+pub fn build_establishment_accept_with(
+    psi: u8,
+    pti: u8,
+    selected_pdu_session_type: u8,
+    selected_ssc_mode: u8,
+    qfi: u8,
+    five_qi: u8,
+    ambr_dl_bps: u64,
+    ambr_ul_bps: u64,
+    ue_ip: [u8; 4],
+    ipv6_iid: [u8; 8],
+    sst: u8,
+    sd: Option<u32>,
+    dnn: &str,
+    cause_5gsm: Option<u8>,
     // `dns_servers`: DNS servers for the ePCO IE (TS 24.501 §6.6.1); empty omits
     // the IE. `mtu`: IPv4 link MTU for the same IE; `None` omits it.
     dns_servers: &[std::net::Ipv4Addr],
@@ -2243,6 +2287,7 @@ pub fn build_establishment_accept(
     // `None` omits the Mapped EPS bearer contexts IE, which is the whole
     // behaviour of an interworking-disabled deployment.
     mapped_eps_bearer_id: Option<u8>,
+    own: crate::qos_flow::AuthorizedQos,
 ) -> Vec<u8> {
     use crate::gsm_build::{
         encode_qos_flow_descriptions, encode_qos_rules, pf_component_type, pf_direction,
@@ -2281,7 +2326,9 @@ pub fn build_establishment_accept(
         segregation: false,
         qfi: qfi & 0x3F,
     };
-    let qos_rules = encode_qos_rules(&[default_rule]);
+    let mut rules = vec![default_rule];
+    rules.extend(own.rules);
+    let qos_rules = encode_qos_rules(&rules);
     msg.extend_from_slice(&(qos_rules.len() as u16).to_be_bytes());
     msg.extend_from_slice(&qos_rules);
 
@@ -2343,6 +2390,7 @@ pub fn build_establishment_accept(
     // non-default mapping of delay-critical GBR / XR 5QIs, e.g. 5QI 82 → QFI
     // 18). For the default non-GBR flow QFI == 5QI and the IE is omitted
     // (matches the byte-stable legacy accept). smfd-04.
+    let mut descriptions = own.descriptions;
     if qfi != five_qi {
         let desc = QosFlowDescription {
             identifier: qfi & 0x3F,
@@ -2353,7 +2401,10 @@ pub fn build_establishment_accept(
                 data: vec![five_qi],
             }],
         };
-        let qos_desc_bytes = encode_qos_flow_descriptions(&[desc]);
+        descriptions.insert(0, desc);
+    }
+    if !descriptions.is_empty() {
+        let qos_desc_bytes = encode_qos_flow_descriptions(&descriptions);
         msg.push(0x79);
         msg.extend_from_slice(&(qos_desc_bytes.len() as u16).to_be_bytes());
         msg.extend_from_slice(&qos_desc_bytes);
@@ -2637,12 +2688,35 @@ pub fn build_modification_command_for_flow(
     qfi: u8,
     flow: Option<ModifiedFlowQos>,
 ) -> Vec<u8> {
+    let own = Default::default();
+    build_modification_command_with(psi, pti, ambr_dl_bps, ambr_ul_bps, qfi, flow, own)
+}
+
+/// [`build_modification_command_for_flow`] with the changes `own` to the QoS rules and flow
+/// descriptions of the flows besides the default one (#2665).
+pub fn build_modification_command_with(
+    psi: u8,
+    pti: u8,
+    ambr_dl_bps: u64,
+    ambr_ul_bps: u64,
+    qfi: u8,
+    flow: Option<ModifiedFlowQos>,
+    own: crate::qos_flow::AuthorizedQos,
+) -> Vec<u8> {
+    use crate::gsm_build::{
+        encode_bitrate, encode_qos_flow_descriptions, encode_qos_rules, qos_flow_description_code,
+        qos_flow_param_id, QosFlowDescription, QosFlowParam,
+    };
     let mut msg = build_modification_command(psi, pti, ambr_dl_bps, ambr_ul_bps);
+    if !own.rules.is_empty() {
+        // TLV-E, before the flow descriptions (Table 8.3.9.1.1).
+        let rules = encode_qos_rules(&own.rules);
+        msg.push(0x7A);
+        msg.extend_from_slice(&(rules.len() as u16).to_be_bytes());
+        msg.extend_from_slice(&rules);
+    }
+    let mut descriptions = own.descriptions;
     if let Some(flow) = flow {
-        use crate::gsm_build::{
-            encode_bitrate, encode_qos_flow_descriptions, qos_flow_description_code,
-            qos_flow_param_id, QosFlowDescription, QosFlowParam,
-        };
         let mut params = vec![QosFlowParam {
             identifier: qos_flow_param_id::FIVE_QI,
             data: vec![flow.five_qi],
@@ -2660,12 +2734,16 @@ pub fn build_modification_command_for_flow(
                 });
             }
         }
-        let descriptions = encode_qos_flow_descriptions(&[QosFlowDescription {
+        let default = QosFlowDescription {
             identifier: qfi,
             code: qos_flow_description_code::CREATE_NEW_QOS_FLOW_DESCRIPTION,
             e_bit: true,
             params,
-        }]);
+        };
+        descriptions.insert(0, default);
+    }
+    if !descriptions.is_empty() {
+        let descriptions = encode_qos_flow_descriptions(&descriptions);
         // TLV-E (§9.11.4.12): IEI, a 2-octet length, the descriptions.
         msg.push(0x79);
         msg.extend_from_slice(&(descriptions.len() as u16).to_be_bytes());

@@ -93,6 +93,12 @@ uplink-rule now removed=204 uplink=1025
 uplink-rule before create=201/EST-ACCEPT session=05 uplink=none
 uplink-rule before notify=204 uplink=none
 uplink-rule before removed=204 uplink=
+qos-flow now notify=204 downlink=512:3/4-769:3/4 uplink=512:3/4-769:3/4 ue=7a001101000e21310910c0000214ffffffff140179001a0120450101010203060001030306000204030600030503060004
+qos-flow now gnb=200 complete=204
+qos-flow now notify=204 uplink=513:3/4-770:3/4 refused=200 then=none first=512:3/4-769:3/4 ue=7a000402000140790003024000 pcf=INACTIVE:RES_ALLO_FAIL:p2
+qos-flow before notify=200 downlink=none uplink=none ue=none
+qos-flow before gnb=200 complete=200
+qos-flow before notify=200 uplink=none refused=200 then=none first=none ue=none pcf=none
 iupf-unanswered now create=201/EST-ACCEPT after=12 n3=psa iupf=2 gauges=1/1/0
 iupf-unanswered now iupf=1 psa=2 gauges=0/0/0
 iupf-unanswered now next=201/EST-ACCEPT n3=iupf iupf=2
