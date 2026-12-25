@@ -650,6 +650,11 @@ pub struct PcfSess {
     /// loads as `None` rather than failing the whole record.
     #[serde(default)]
     pub access_type: Option<AccessType>,
+    /// #2876: the `ratType` and the `servingNetwork` last seen, as the SMF gave them.
+    #[serde(default)]
+    pub rat_type: Option<String>,
+    #[serde(default)]
+    pub serving_network: Option<serde_json::Value>,
     /// The UDR's `SmPolicyDnnData` for this session's S-NSSAI and DNN, as last read
     /// over Nudr_DataRepository (TS 29.519 §5.2).
     ///
@@ -803,6 +808,8 @@ impl PcfSess {
             policy_triggers: Vec::new(),
             sm_packet_delay_failure_report: false,
             access_type: None,
+            rat_type: None,
+            serving_network: None,
             policy_dnn_data: None,
             tsc_containers: Default::default(),
             origination_ms: None,

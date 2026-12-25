@@ -150,6 +150,7 @@ pub(crate) fn authorize(
                 gbr_ul: None,
                 gbr_dl: None,
                 arp: Some(authorised_default_arp(sess)),
+                qnc: None,
             },
             flow_status: FlowStatus::Enabled,
         },

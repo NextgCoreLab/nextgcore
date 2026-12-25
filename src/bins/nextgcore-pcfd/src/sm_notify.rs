@@ -148,6 +148,7 @@ impl SmRemovals {
         for (rule, qos) in &self.rules {
             decision["pccRules"][rule] = Value::Null;
             decision["qosDecs"][qos] = Value::Null;
+            decision["traffContDecs"][crate::npcf_handler::af_tc_id(rule)] = Value::Null;
         }
         for qm in &self.qos_mon {
             decision["qosMonDecs"][qm] = Value::Null;
