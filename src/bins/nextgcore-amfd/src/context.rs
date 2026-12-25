@@ -876,6 +876,31 @@ pub struct PendingNetworkDereg {
     /// value to keep this container decoupled from `gmm_build::GmmCause`. The
     /// UDM-triggered path passes `None` per TS 23.502 §4.2.2.3.3.
     pub gmm_cause: Option<u8>,
+    /// The UE moved to another AMF with its context: nothing is deregistered, and only what
+    /// this names is ended. The rest of the item is not used then.
+    pub moved: Option<MovedAway>,
+}
+
+/// What a UE context transfer to another AMF left open (TS 29.518 §5.2.2.2.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MovingAway {
+    /// The PDU sessions the other AMF was given.
+    pub sessions: Vec<u8>,
+    /// The UDM has another serving AMF: when it said so. The context is kept for the
+    /// other AMF's RegistrationStatusUpdate, for a limited time.
+    pub other_amf_registered: Option<std::time::Instant>,
+}
+
+/// The UE is registered at another AMF, which has its context (TS 29.518 §5.2.2.2.2.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MovedAway {
+    /// The PDU sessions that go on there. Every other one is released.
+    pub taken_over: Vec<u8>,
+    /// The PDU sessions with another I-SMF or V-SMF, or none, there: only the SM context at
+    /// the one this AMF used is released.
+    pub smf_changed: Vec<u8>,
+    /// The other AMF does not go on with the policy associations.
+    pub end_policies: bool,
 }
 
 /// Which RAT the `ratSelector` IE selected (TS 29.518, `RatSelector` at
@@ -5116,6 +5141,8 @@ pub struct AmfUe {
     /// now serves them; NOT_TRANSFERRED keeps them and clears this list
     /// (TS 29.518 §5.2.2.2.1.1, §5.2.2.2.2).
     pub handed_over_event_subscriptions: Vec<String>,
+    /// Another AMF was given this context and has not said yet whether the UE is there.
+    pub moving_away: Option<MovingAway>,
     /// Set on a context another AMF prepared here over Namf_Communication, and what it
     /// takes to undo that. `None` for every UE that registered here.
     pub prepared_by_peer: Option<PreparedByPeer>,
@@ -5382,6 +5409,7 @@ impl std::fmt::Debug for AmfUe {
             "handed_over_event_subscriptions",
             &self.handed_over_event_subscriptions,
         );
+        d.field("moving_away", &self.moving_away);
         d.field("prepared_by_peer", &self.prepared_by_peer);
         d.field("guami_index", &self.guami_index);
         d.field("gnb_ostream_id", &self.gnb_ostream_id);
@@ -5952,6 +5980,7 @@ impl AmfUe {
             mapped_eps_guti: None,
             amf_ue_context_transfer_state: UeContextTransferState::Initial,
             handed_over_event_subscriptions: Vec::new(),
+            moving_away: None,
             prepared_by_peer: None,
             guami_index: None,
             gnb_ostream_id: 0,

@@ -2984,9 +2984,26 @@ pub async fn call_smf_release_sm_context_for(
     cause: &str,
 ) -> SbiResult<()> {
     log::info!("Calling SMF SM Context Release: ref={sm_context_ref}, cause={cause}");
+    release_sm_context(smf, sm_context_ref, serde_json::json!({ "cause": cause })).await
+}
 
-    let body = serde_json::json!({ "cause": cause });
+/// Release the SM context at the I-SMF or V-SMF that another one replaces, or that is not
+/// needed any more, and nothing beyond it (TS 29.502 §5.2.2.4.1): the PDU session goes on.
+pub async fn call_smf_release_replaced_sm_context(
+    smf: &DialledSmf,
+    sm_context_ref: &str,
+) -> SbiResult<()> {
+    log::info!("Calling SMF SM Context Release: ref={sm_context_ref}, this SMF only");
+    // Which of the two it is, the AMF does not record: each applies to its own kind.
+    let body = serde_json::json!({ "vsmfReleaseOnly": true, "ismfReleaseOnly": true });
+    release_sm_context(smf, sm_context_ref, body).await
+}
 
+async fn release_sm_context(
+    smf: &DialledSmf,
+    sm_context_ref: &str,
+    body: serde_json::Value,
+) -> SbiResult<()> {
     let path = smf.path(sm_context_ref, "release");
     let response = send_sm_context_request(
         smf,
@@ -3897,12 +3914,13 @@ pub async fn call_amf_ue_context_transfer(
 /// `transferred` false sends `NOT_TRANSFERRED`, which tells the old AMF to KEEP
 /// the context — the correct outcome when registration at this AMF failed after
 /// the fetch, and the reason this takes a flag rather than always reporting
-/// success.
+/// success. `to_release` is the PDU sessions that do not go on here.
 pub async fn call_amf_registration_status_update(
     peer_host: &str,
     peer_port: u16,
     guti: &crate::context::Guti5gs,
     transferred: bool,
+    to_release: &[u8],
 ) -> SbiResult<()> {
     let ue_context_id = guti.to_context_id();
     let status = if transferred {
@@ -3914,6 +3932,16 @@ pub async fn call_amf_registration_status_update(
         "Calling RegistrationStatusUpdate on peer AMF {peer_host}:{peer_port} for \
          {ue_context_id} (transferStatus={status})"
     );
+
+    let mut body = serde_json::json!({ "transferStatus": status });
+    if transferred {
+        // This AMF creates its own policy associations at every registration, so the old
+        // ones are not used any more, whichever PCF holds them.
+        body["pcfReselectedInd"] = serde_json::json!(true);
+        if !to_release.is_empty() {
+            body["toReleaseSessionList"] = serde_json::json!(to_release);
+        }
+    }
 
     // #1820: its own, short request timeout, so an update queued behind one to an
     // unreachable old AMF waits [`REGISTRATION_STATUS_UPDATE_TIMEOUT`], not the
@@ -3934,7 +3962,7 @@ pub async fn call_amf_registration_status_update(
     let response = client
         .post_json(
             &format!("/namf-comm/v1/ue-contexts/{ue_context_id}/transfer-update"),
-            &serde_json::json!({ "transferStatus": status }),
+            &body,
         )
         .await
         .map_err(|e| {
@@ -9377,7 +9405,7 @@ mod body_cap_tests {
             &len,
             MAX_AMF_RESPONSE_BODY,
             || async {
-                s(call_amf_registration_status_update("127.0.0.1", port, &guti, true).await)
+                s(call_amf_registration_status_update("127.0.0.1", port, &guti, true, &[]).await)
             },
         )
         .await;

@@ -1112,7 +1112,7 @@ async fn a_transferred_context_is_handed_back_unless_its_subscriber_authenticate
                 rig.server
                     .ue_auth_state
                     .with_mut(id, |s| s.authenticated_as(&supi_of(900_026)));
-                rig.server.commit_context_transfer(id);
+                rig.server.commit_context_transfer(id, Vec::new());
             }
             _ => {
                 let mut ue = UeNasContext::new(id, 55, ASSOC, false);
