@@ -600,6 +600,16 @@ pub struct EventSubscription {
     /// empty = no filter (G2-1).
     #[serde(default)]
     pub nf_types: Vec<String>,
+    /// `nfSetIds`; empty = no filter (#2892).
+    #[serde(default)]
+    pub nf_set_ids: Vec<String>,
+    /// `tgtUe` as received. It limits nothing here: what would is refused (#2892).
+    #[serde(default)]
+    pub tgt_ue: Option<serde_json::Value>,
+    /// `extraReportReq` as received; its analytics target period is taken anew for each
+    /// report (#2885).
+    #[serde(default)]
+    pub extra_report_req: Option<serde_json::Value>,
 }
 
 impl EventSubscription {
@@ -616,6 +626,9 @@ impl EventSubscription {
             snssais: Vec::new(),
             nf_instance_ids: Vec::new(),
             nf_types: Vec::new(),
+            nf_set_ids: Vec::new(),
+            tgt_ue: None,
+            extra_report_req: None,
         }
     }
 
@@ -682,6 +695,16 @@ pub struct SNssai {
     /// Slice Differentiator (SD) - optional 24-bit value
     #[serde(default)]
     pub sd: Option<u32>,
+}
+
+impl SNssai {
+    /// TS 29.571 `Snssai`: `sd` is six hexadecimal digits, and left out without one.
+    pub fn to_wire(&self) -> serde_json::Value {
+        match self.sd {
+            Some(sd) => serde_json::json!({ "sst": self.sst, "sd": format!("{sd:06x}") }),
+            None => serde_json::json!({ "sst": self.sst }),
+        }
+    }
 }
 
 impl Default for SNssai {
@@ -3023,6 +3046,9 @@ mod tests {
                     }],
                     nf_instance_ids: vec!["amf-1".to_string()],
                     nf_types: vec!["AMF".to_string()],
+                    nf_set_ids: vec!["set1.amfset".to_string()],
+                    tgt_ue: Some(serde_json::json!({"anyUe": true})),
+                    extra_report_req: Some(serde_json::json!({"offsetPeriod": -60})),
                 },
                 EventSubscription::periodic(AnalyticsId::SliceLoadLevel),
             ],
