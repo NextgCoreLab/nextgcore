@@ -1249,7 +1249,11 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
                         modes.len()
                     );
                     let body = serde_json::json!({ "eacModeList": modes });
-                    tokio::spawn(deliver_notification(uri.clone(), body));
+                    tokio::spawn(deliver_notification(
+                        nextgcore_sbi::callback::Callback::NNSACF_EAC,
+                        uri.clone(),
+                        body,
+                    ));
                 }
             }
         }
@@ -2565,7 +2569,11 @@ fn split_uri(uri: &str) -> Option<(String, u16, String)> {
 }
 
 /// POST one notification body to a subscriber with bounded timeouts.
-async fn deliver_notification(notification_uri: String, body: serde_json::Value) {
+async fn deliver_notification(
+    callback: nextgcore_sbi::callback::Callback,
+    notification_uri: String,
+    body: serde_json::Value,
+) {
     let Some((host, port, path)) = split_uri(&notification_uri) else {
         log::warn!(
             "Invalid notificationUri '{notification_uri}'",
@@ -2581,7 +2589,7 @@ async fn deliver_notification(notification_uri: String, body: serde_json::Value)
     // Slice-event-exposure notifications are consumed by AMFs; attach an
     // NRF-issued token when OAuth2 enforcement is on (no-op otherwise).
     let client = attach_oauth2(client, NfType::Amf);
-    match client.post_json(&path, &body).await {
+    match client.notify_json(callback, &path, &body).await {
         Ok(resp) if resp.status == 204 || resp.is_success() => {
             log::debug!(
                 "Notification delivered to {notification_uri}",
@@ -2639,7 +2647,11 @@ fn spawn_eac_notifications(eac: EacTransition) {
     // Bare EacNotification (TS 29.536 §6.1.6.2.4): { eacModeList: map(EACMode) }.
     let body = serde_json::json!({ "eacModeList": eac_mode_list });
     for uri in uris {
-        tokio::spawn(deliver_notification(uri, body.clone()));
+        tokio::spawn(deliver_notification(
+            nextgcore_sbi::callback::Callback::NNSACF_EAC,
+            uri,
+            body.clone(),
+        ));
     }
 }
 
@@ -2709,7 +2721,11 @@ fn spawn_reports(due: context::DueReports) {
     if let Some(ref cid) = due.notify_correlation_id {
         body["notifyCorrelationId"] = serde_json::json!(cid);
     }
-    tokio::spawn(deliver_notification(due.notification_uri.clone(), body));
+    tokio::spawn(deliver_notification(
+        nextgcore_sbi::callback::Callback::NNSACF_SLICE_EVENT,
+        due.notification_uri.clone(),
+        body,
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -3995,7 +4011,14 @@ nsacf:
             .start(move |req: SbiRequest| {
                 let tx = tx.clone();
                 async move {
-                    let _ = tx.send(req.http.content.unwrap_or_default());
+                    let body = req.http.content.clone().unwrap_or_default();
+                    let kind = if body.contains("eacModeList") {
+                        "Nnsacf_NSAC_eacNotification"
+                    } else {
+                        "Nnsacf_SliceEventExposure_eventReport"
+                    };
+                    nextgcore_sbi::test_support::assert_callback(&req, Some(kind));
+                    let _ = tx.send(body);
                     SbiResponse::with_status(204)
                 }
             })
@@ -4188,7 +4211,14 @@ nsacf:
             .start(move |req: SbiRequest| {
                 let tx = tx.clone();
                 async move {
-                    let _ = tx.send(req.http.content.unwrap_or_default());
+                    let body = req.http.content.clone().unwrap_or_default();
+                    let kind = if body.contains("eacModeList") {
+                        "Nnsacf_NSAC_eacNotification"
+                    } else {
+                        "Nnsacf_SliceEventExposure_eventReport"
+                    };
+                    nextgcore_sbi::test_support::assert_callback(&req, Some(kind));
+                    let _ = tx.send(body);
                     SbiResponse::with_status(204)
                 }
             })

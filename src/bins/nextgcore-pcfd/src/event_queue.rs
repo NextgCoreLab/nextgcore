@@ -91,6 +91,14 @@ async fn send(subscription_id: String) {
             return;
         };
         // The notifUri is the full callback target, so no suffix is appended.
-        crate::sbi_path::deliver_notification(&uri, &[], "", &body, "PcEvent").await;
+        crate::sbi_path::deliver_notification(
+            nextgcore_sbi::callback::Callback::NPCF_EVENT_EXPOSURE,
+            &uri,
+            &[],
+            "",
+            &body,
+            "PcEvent",
+        )
+        .await;
     }
 }

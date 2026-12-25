@@ -47,6 +47,10 @@ async fn stand_in(
     let server = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
     server
         .start(move |req: SbiRequest| {
+            if req.header.uri.starts_with("/event/") {
+                let wanted = Some("Namf_Location_onUELocationNotification");
+                nextgcore_sbi::test_support::assert_callback(&req, wanted);
+            }
             let body = req.http.content.as_deref().unwrap_or("null");
             let body = serde_json::from_str(body).expect("JSON");
             let _ = tx.send((req.header.uri.clone(), body));

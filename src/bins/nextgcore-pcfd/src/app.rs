@@ -11469,6 +11469,12 @@ mod tests {
                     .as_deref()
                     .and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok())
                     .unwrap_or(serde_json::Value::Null);
+                let kind = if req.header.uri.ends_with("/terminate") {
+                    "Npcf_PolicyAuthorization_terminationRequest"
+                } else {
+                    "Npcf_PolicyAuthorization_eventNotification"
+                };
+                nextgcore_sbi::test_support::assert_callback(&req, Some(kind));
                 sink.lock()
                     .expect("sink")
                     .push((req.header.uri.clone(), body));
@@ -11614,6 +11620,7 @@ mod tests {
         }
 
         let delivered = sbi_path::send_notification_reliably(
+            nextgcore_sbi::callback::Callback::NPCF_AM_POLICY_UPDATE,
             &format!("http://127.0.0.1:{primary_port}/cb"),
             &[format!("http://127.0.0.1:{alt_port}/cb")],
             "/update",
@@ -11655,6 +11662,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let delivered = sbi_path::send_notification_reliably(
+            nextgcore_sbi::callback::Callback::NPCF_AM_POLICY_UPDATE,
             &format!("http://127.0.0.1:{rej_port}/cb"),
             &[],
             "/update",
@@ -12058,6 +12066,12 @@ mod tests {
                     .as_deref()
                     .and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok())
                     .unwrap_or(serde_json::Value::Null);
+                let kind = if req.header.uri.ends_with("/terminate") {
+                    "Npcf_PolicyAuthorization_terminationRequest"
+                } else {
+                    "Npcf_PolicyAuthorization_eventNotification"
+                };
+                nextgcore_sbi::test_support::assert_callback(&req, Some(kind));
                 sink.lock()
                     .expect("sink")
                     .push((req.header.uri.clone(), body));
@@ -12337,6 +12351,12 @@ mod tests {
                     .as_deref()
                     .and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok())
                     .unwrap_or(serde_json::Value::Null);
+                let kind = if req.header.uri.ends_with("/terminate") {
+                    "Npcf_PolicyAuthorization_terminationRequest"
+                } else {
+                    "Npcf_PolicyAuthorization_eventNotification"
+                };
+                nextgcore_sbi::test_support::assert_callback(&req, Some(kind));
                 sink.lock()
                     .expect("sink")
                     .push((req.header.uri.clone(), body));
@@ -12550,6 +12570,12 @@ mod tests {
                     .as_deref()
                     .and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok())
                     .unwrap_or(serde_json::Value::Null);
+                let kind = if req.header.uri.ends_with("/terminate") {
+                    "Npcf_PolicyAuthorization_terminationRequest"
+                } else {
+                    "Npcf_PolicyAuthorization_eventNotification"
+                };
+                nextgcore_sbi::test_support::assert_callback(&req, Some(kind));
                 sink.lock()
                     .expect("sink")
                     .push((req.header.uri.clone(), body));
@@ -12680,6 +12706,12 @@ mod tests {
                     .as_deref()
                     .and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok())
                     .unwrap_or(serde_json::Value::Null);
+                let kind = if req.header.uri.ends_with("/terminate") {
+                    "Npcf_PolicyAuthorization_terminationRequest"
+                } else {
+                    "Npcf_PolicyAuthorization_eventNotification"
+                };
+                nextgcore_sbi::test_support::assert_callback(&req, Some(kind));
                 sink.lock()
                     .expect("sink")
                     .push((req.header.uri.clone(), body));
@@ -13640,6 +13672,10 @@ mod tests {
         let handler = move |req: SbiRequest| {
             let sink = std::sync::Arc::clone(&sink);
             async move {
+                nextgcore_sbi::test_support::assert_callback(
+                    &req,
+                    Some("Npcf_EventExposure_PcEventNotification"),
+                );
                 if let Some(body) = req.http.content.as_deref() {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
                         sink.lock().unwrap_or_else(|e| e.into_inner()).push(v);

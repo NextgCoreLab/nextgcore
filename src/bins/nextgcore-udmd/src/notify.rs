@@ -259,6 +259,7 @@ pub async fn notify_ue_context_change(supi: &str, event: UeContextEvent) -> Told
         };
         let body = build_modification_notification(supi, event);
         told.sdm.push(crate::notify_queue::send(Notification {
+            kind: nextgcore_sbi::callback::Callback::NUDM_SDM,
             supi: supi.to_string(),
             callback: callback.to_string(),
             body,
@@ -310,6 +311,7 @@ pub async fn notify_ue_context_change(supi: &str, event: UeContextEvent) -> Told
         };
         let body = build_monitoring_report(ue, &reference_ids, event, &timestamp);
         told.ee.push(crate::notify_queue::send(Notification {
+            kind: nextgcore_sbi::callback::Callback::NUDM_EE,
             supi: supi.to_string(),
             callback: sub.callback_reference.clone(),
             body,
@@ -381,6 +383,12 @@ mod tests {
                 async move {
                     if let Some(body) = req.http.content.as_deref() {
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+                            let kind = if v.get("notifyItems").is_some() {
+                                "Nudm_SDM_Notification; apiversion=2"
+                            } else {
+                                "Nudm_EE_eventOccurrenceNotification"
+                            };
+                            nextgcore_sbi::test_support::assert_callback(&req, Some(kind));
                             sink.lock().expect("sink").push(v);
                         }
                     }

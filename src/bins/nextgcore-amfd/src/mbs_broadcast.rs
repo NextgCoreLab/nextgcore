@@ -2181,23 +2181,31 @@ pub async fn send_notify(n: &BroadcastNotify) -> Option<u16> {
         "ContextStatusNotify for broadcast MBS context {}",
         n.context_ref
     );
-    post_callback(&n.callback_uri, &n.body, &n.parts, &what).await
+    post_callback(
+        nextgcore_sbi::callback::Callback::NAMF_MBS_BROADCAST_CONTEXT_STATUS,
+        &n.callback_uri,
+        &n.body,
+        &n.parts,
+        &what,
+    )
+    .await
 }
 
 /// POST `body` with its binary `parts` to a callback URI of the MB-SMF.
 pub(crate) async fn post_callback(
+    callback: nextgcore_sbi::callback::Callback,
     callback_uri: &str,
     body: &Value,
     parts: &[(String, Vec<u8>)],
     what: &str,
 ) -> Option<u16> {
-    use nextgcore_sbi::message::{SbiPart, SbiRequest};
+    use nextgcore_sbi::message::SbiPart;
     let redacted = nextgcore_sbi::log_redact::redact_last_segment(callback_uri);
     let Some((host, port, path)) = crate::namf_server::parse_http_uri(callback_uri) else {
         log::warn!("{what}: invalid notifyUri {redacted}");
         return None;
     };
-    let mut request = match SbiRequest::post(&path).with_json_body(body) {
+    let mut request = match callback.request(&path).with_json_body(body) {
         Ok(r) => r,
         Err(e) => {
             log::warn!("{what}: body build failed: {e}");

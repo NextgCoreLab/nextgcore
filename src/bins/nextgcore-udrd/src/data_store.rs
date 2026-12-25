@@ -43,6 +43,19 @@ pub enum SubKind {
 }
 
 impl SubKind {
+    /// What a notification to a subscriber of this kind is.
+    pub fn callback(self) -> nextgcore_sbi::callback::Callback {
+        use nextgcore_sbi::callback::Callback;
+        match self {
+            Self::SubscriptionData => Callback::NUDR_SUBSCRIPTION_DATA,
+            Self::ExposureData => Callback::NUDR_EXPOSURE_DATA,
+            Self::AppInfluence => Callback::NUDR_TRAFFIC_INFLUENCE_DATA,
+            Self::AppData => Callback::NUDR_APPLICATION_DATA,
+            Self::PolicyData => Callback::NUDR_POLICY_DATA,
+            Self::GroupIdMap => Callback::NUDR_GROUP_ID_MAP,
+        }
+    }
+
     /// Stable string tag used in the on-disk snapshot.
     fn as_tag(self) -> &'static str {
         match self {
@@ -1610,7 +1623,11 @@ pub fn sub_expired(s: &StoredSub, now_epoch: i64) -> bool {
 
 /// POST `payload` to `notify_uri` and wait for the answer, bounded by 2 s to connect
 /// and 3 s for the request. The status on an answer; an error when there was none.
-pub async fn deliver_notification(notify_uri: &str, payload: &Value) -> Result<u16, String> {
+pub async fn deliver_notification(
+    callback: nextgcore_sbi::callback::Callback,
+    notify_uri: &str,
+    payload: &Value,
+) -> Result<u16, String> {
     let logged = || nextgcore_sbi::log_redact::redact_last_segment(notify_uri);
     let (host, port, path) =
         parse_notify_uri(notify_uri).ok_or_else(|| format!("invalid notify URI {}", logged()))?;
@@ -1619,7 +1636,7 @@ pub async fn deliver_notification(notify_uri: &str, payload: &Value) -> Result<u
             .with_connect_timeout(Duration::from_secs(2))
             .with_request_timeout(Duration::from_secs(3)),
     );
-    let result = client.post_json(&path, payload).await;
+    let result = client.notify_json(callback, &path, payload).await;
     client.close().await;
     result
         .map(|resp| resp.status)
@@ -1826,6 +1843,28 @@ pub fn notify_application_data_change(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// #3445: the callback of TS 29.504, 29.505 or 29.519 for each kind.
+    #[test]
+    fn a_notification_names_its_type_3445() {
+        for (kind, name) in [
+            (SubKind::SubscriptionData, "onDataChange"),
+            (SubKind::ExposureData, "exposureDataChangeNotification"),
+            (
+                SubKind::AppInfluence,
+                "trafficInfluenceDataChangeNotification",
+            ),
+            (SubKind::AppData, "applicationDataChangeNotif"),
+            (SubKind::PolicyData, "policyDataChangeNotification"),
+        ] {
+            let wanted = format!("Nudr_DataRepository_{name}; apiversion=2");
+            assert_eq!(kind.callback().header_value(), wanted);
+        }
+        assert_eq!(
+            SubKind::GroupIdMap.callback().header_value(),
+            "Nudr_GroupIDmap_onGroupIdMapChange"
+        );
+    }
 
     #[test]
     fn test_merge_patch_rfc7396() {

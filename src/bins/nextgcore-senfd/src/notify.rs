@@ -26,7 +26,6 @@
 
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::constants::content_type::APPLICATION_JSON;
-use nextgcore_sbi::message::SbiRequest;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -272,8 +271,9 @@ pub fn sbi_transport() -> Transport {
             let (host, port) = crate::subscription::notification_authority(&uri)
                 .ok_or_else(|| "the notification URI is unusable".to_string())?;
             let port = port.unwrap_or(if uri.starts_with("https://") { 443 } else { 80 });
-            let request =
-                SbiRequest::post(uri_path(&uri)).with_body(body.to_string(), APPLICATION_JSON);
+            let request = nextgcore_sbi::callback::Callback::NSENF_SENSING
+                .request(uri_path(&uri))
+                .with_body(body.to_string(), APPLICATION_JSON);
             let client = SbiClient::new(
                 nextgcore_sbi::security::sbi_peer_client_config(&host, port)
                     .with_connect_timeout(TIMEOUT)

@@ -1765,7 +1765,11 @@ pub async fn report_tick(
         let budget = m.notify_budget;
         set.spawn(async move {
             let c = crate::notification_dispatcher::notify_client(&host, port);
-            let post = c.post_json(&path, &body);
+            let post = c.notify_json(
+                nextgcore_sbi::callback::Callback::NNWDAF_ML_MODEL_MONITOR,
+                &path,
+                &body,
+            );
             let outcome = match tokio::time::timeout(budget, post).await {
                 Ok(Ok(r)) => Ok(r.status),
                 Ok(Err(e)) => Err(e.to_string()),

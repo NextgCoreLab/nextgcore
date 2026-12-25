@@ -65,6 +65,7 @@ impl Bed {
         let notified: Arc<Mutex<Vec<Value>>> = Arc::default();
         let sink = notified.clone();
         let (gmlc, gmlc_port) = serve(move |req| {
+            nextgcore_sbi::test_support::assert_callback(&req, Some("Nlmf_Location_EventNotify"));
             let body = req.http.content.unwrap_or_default();
             sink.lock()
                 .unwrap()
