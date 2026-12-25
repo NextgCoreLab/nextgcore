@@ -220,8 +220,13 @@ async fn call_as(nf: &str, mut req: SbiRequest, body: Option<Value>) -> SbiRespo
     dccf_request_handler(req).await
 }
 
+/// Subscribe in the collection the body is for.
 async fn subscribe(body: Value) -> SbiResponse {
-    call(SbiRequest::post(DM_SUBSCRIPTIONS_PATH), Some(body)).await
+    let collection = match body.get("dataSub") {
+        Some(_) => Collection::Data,
+        None => Collection::Analytics,
+    };
+    call(SbiRequest::post(collection.path()), Some(body)).await
 }
 
 /// Subscribe with success; the resource of the subscription.
@@ -238,7 +243,7 @@ fn cause(resp: &SbiResponse) -> Option<String> {
 
 fn request(corr: &str, ana_sub: Value) -> Value {
     json!({
-        "notifCorrId": corr, "notificURI": format!("http://127.0.0.1:9/{corr}"),
+        "anaNotifCorrId": corr, "anaNotifUri": format!("http://127.0.0.1:9/{corr}"),
         "targetNfId": "nwdaf-1", "anaSub": ana_sub,
     })
 }
@@ -387,7 +392,7 @@ fn consumers_of_different_ues_do_not_get_each_others_data() {
         let (server_b, uri_b, got_b) = consumer().await;
         for (corr, supi, uri) in [("a", "imsi-1", &uri_a), ("b", "imsi-2", &uri_b)] {
             let mut body = request(corr, mobility_of(supi));
-            body["notificURI"] = json!(uri);
+            body["anaNotifUri"] = json!(uri);
             subscribed(body).await;
         }
         let sent = network.subscribed();
@@ -403,8 +408,8 @@ fn consumers_of_different_ues_do_not_get_each_others_data() {
         assert!(got_b.lock().unwrap().is_empty(), "not the data of b's UE");
         let got = got_a.lock().unwrap().clone();
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0]["notifCorrId"], "a");
-        assert_eq!(got[0]["dataNotification"], analytics);
+        assert_eq!(got[0]["anaNotifCorrId"], "a");
+        assert_eq!(got[0]["anaNotifications"], json!([analytics]));
         server_a.stop().await.ok();
         server_b.stop().await.ok();
     });
@@ -444,7 +449,7 @@ fn data_of_an_amf_is_collected_in_its_own_form() {
     with_network(&[("amf-1", "AMF")], |network| async move {
         let (server, uri, got) = consumer().await;
         subscribed(json!({
-            "notifCorrId": "a", "notificURI": uri, "targetNfId": "amf-1",
+            "dataNotifCorrId": "a", "dataNotifUri": uri, "targetNfId": "amf-1",
             "dataSub": {"amfDataSub": {
                 "eventList": [{"type": "LOCATION_REPORT"}], "supi": "imsi-1",
                 "eventNotifyUri": "http://consumer/direct", "notifyCorrelationId": "x",
@@ -471,10 +476,10 @@ fn data_of_an_amf_is_collected_in_its_own_form() {
         assert_eq!(notify(&sent["eventNotifyUri"], report.clone()).await, 204);
         assert!(eventually(|| !got.lock().unwrap().is_empty()).await);
         let got = got.lock().unwrap().clone();
-        assert_eq!(
-            got[0]["dataNotification"],
-            json!({"amfEventNotifs": [report]})
-        );
+        assert_eq!(got[0]["dataNotif"], json!({"amfEventNotifs": [report]}));
+        assert_eq!(got[0]["dataNotifCorrId"], "a");
+        assert!(got[0]["timeStamp"].is_string());
+        assert_eq!(got[0].as_object().unwrap().len(), 3);
         server.stop().await.ok();
     });
 }
@@ -486,7 +491,7 @@ fn data_of_an_smf_is_collected_in_its_own_form() {
     with_network(&[("smf-1", "SMF")], |network| async move {
         let (server, uri, got) = consumer().await;
         subscribed(json!({
-            "notifCorrId": "a", "notificURI": uri, "targetNfId": "smf-1",
+            "dataNotifCorrId": "a", "dataNotifUri": uri, "targetNfId": "smf-1",
             "dataSub": {"smfDataSub": {
                 "eventSubs": [{"event": "PDU_SES_EST"}], "anyUeInd": true,
                 "notifUri": "http://consumer/direct", "notifId": "x",
@@ -506,10 +511,7 @@ fn data_of_an_smf_is_collected_in_its_own_form() {
         assert_eq!(notify(&sent["notifUri"], report.clone()).await, 204);
         assert!(eventually(|| !got.lock().unwrap().is_empty()).await);
         let got = got.lock().unwrap().clone();
-        assert_eq!(
-            got[0]["dataNotification"],
-            json!({"smfEventNotifs": [report]})
-        );
+        assert_eq!(got[0]["dataNotif"], json!({"smfEventNotifs": [report]}));
         server.stop().await.ok();
     });
 }
@@ -518,17 +520,25 @@ fn data_of_an_smf_is_collected_in_its_own_form() {
 #[test]
 fn an_unsupported_source_is_refused() {
     with_network(&[("udm-1", "UDM")], |network| async move {
-        for data in [
-            json!({"udmDataSub": {}}),
-            json!({}),
-            json!({"amfDataSub": 1}),
+        for (data, status) in [
+            (json!({"udmDataSub": {}}), 501),
+            (json!({}), 400),
+            (json!({"amfDataSub": 1}), 400),
+            (json!({"amfDataSub": {}}), 400),
+            (json!({"amfDataSub": {}, "smfDataSub": {}}), 400),
         ] {
             let resp = subscribe(json!({
-                "notifCorrId": "a", "notificURI": "http://c/cb", "targetNfId": "udm-1",
+                "dataNotifCorrId": "a", "dataNotifUri": "http://c/cb", "targetNfId": "udm-1",
                 "dataSub": data
             }))
             .await;
-            assert_eq!(resp.status, 501, "{data}");
+            assert_eq!(resp.status, status, "{data}");
+            if status == 400 {
+                assert_eq!(
+                    cause(&resp).as_deref(),
+                    Some("SUBSCRIPTION_CANNOT_BE_SERVED")
+                );
+            }
         }
         assert_eq!(dccf_context_subscription_count(), 0);
         assert!(network.state().seen.is_empty());
@@ -593,7 +603,10 @@ fn a_subscription_no_source_serves_is_refused() {
             ] {
                 let resp = subscribe(to(target)).await;
                 assert_eq!(resp.status, 400, "{why}");
-                assert_eq!(cause(&resp).as_deref(), Some("OPTIONAL_IE_INCORRECT"));
+                assert_eq!(
+                    cause(&resp).as_deref(),
+                    Some("SUBSCRIPTION_CANNOT_BE_SERVED")
+                );
             }
             assert!(network.state().seen.is_empty());
             network.state().answer = Answer::Refuse;
@@ -635,14 +648,20 @@ fn a_source_that_is_not_named_is_found_at_the_nrf() {
         body["anaSub"] = mobility_of("imsi-2");
         let resp = subscribe(body.clone()).await;
         assert_eq!(resp.status, 400);
-        assert_eq!(cause(&resp).as_deref(), Some("MANDATORY_IE_MISSING"));
+        assert_eq!(
+            cause(&resp).as_deref(),
+            Some("SUBSCRIPTION_CANNOT_BE_SERVED")
+        );
         body["targetNfSetId"] = json!("set1.nwdafset.5gc.mnc001.mcc001");
         subscribed(body.clone()).await;
 
         body.as_object_mut().unwrap().remove("targetNfSetId");
         network.state().nfs.clear();
         let resp = subscribe(body).await;
-        assert_eq!(cause(&resp).as_deref(), Some("OPTIONAL_IE_INCORRECT"));
+        assert_eq!(
+            cause(&resp).as_deref(),
+            Some("SUBSCRIPTION_CANNOT_BE_SERVED")
+        );
     });
 }
 
@@ -768,9 +787,8 @@ fn an_update_moves_the_producer_subscription() {
 
         network.state().answer = Answer::Refuse;
         assert_eq!(put(request("c", mobility_of("imsi-3"))).await.status, 502);
-        let get = call(SbiRequest::get(resource.clone()), None).await;
-        let stored: Value = serde_json::from_str(get.http.content.as_deref().unwrap()).unwrap();
-        assert_eq!(stored["notifCorrId"], "b", "as before");
+        let stored = dccf_context_get_subscription(resource.rsplit('/').next().unwrap());
+        assert_eq!(stored.unwrap().resource.notif_corr_id, "b", "as before");
         assert_eq!(dccf_context_producer_sub_count(), 1);
         assert_eq!(network.deleted().len(), 1, "its data still comes");
         let live = &network.subscribed()[1]["notificationURI"];
@@ -839,14 +857,14 @@ fn requests_with_an_end_do_not_share_a_producer_subscription_3280() {
             spec["evtReq"] = evt_req;
             for (n, corr) in ["first", "second"].into_iter().enumerate() {
                 let mut body = request(corr, spec.clone());
-                body["notificURI"] = json!(uri);
+                body["anaNotifUri"] = json!(uri);
                 subscribed(body).await;
                 let sent = network.subscribed();
                 assert_eq!(sent.len(), n + 1, "one for each request");
                 let report = json!({"eventNotifications": [{"event": "UE_MOBILITY"}]});
                 assert_eq!(notify(&sent[n]["notificationURI"], report).await, 204);
                 assert!(eventually(|| got.lock().unwrap().len() == n + 1).await);
-                assert_eq!(got.lock().unwrap()[n]["notifCorrId"], corr);
+                assert_eq!(got.lock().unwrap()[n]["anaNotifCorrId"], corr);
             }
             server.stop().await.ok();
         });
@@ -887,11 +905,11 @@ fn attributes_without_effect_are_refused_2905() {
         let resource = subscribed(request("a", mobility_of("imsi-1"))).await;
         for name in [
             "formatInstruct",
-            "procInstruct",
-            "multiProcInstructs",
+            "procInstructs",
             "notifEndpoints",
             "adrfId",
-            "adrfSetId",
+            "ardfSetId",
+            "storeInd",
             "storeHandl",
         ] {
             let mut body = request("b", mobility_of("imsi-2"));
@@ -993,8 +1011,9 @@ fn a_window_that_ends_during_the_create_leaves_no_producer_subscription() {
 #[test]
 fn a_claim_without_its_subscription_is_released() {
     with_network(&[("nwdaf-1", "NWDAF")], |network| async move {
-        let sub: data_mgmt::DataManagementSubsc =
-            serde_json::from_value(request("a", mobility_of("imsi-1"))).unwrap();
+        let body = request("a", mobility_of("imsi-1"));
+        let sub =
+            data_mgmt::DataManagementSubsc::parse(data_mgmt::Collection::Analytics, &body).unwrap();
         let scope = coordination::resolve_scope(&sub).await.unwrap();
         let claim = UnusedClaim::of("gone", &scope);
         coordination::ensure_producer_subscription("gone", &scope, &sub)
@@ -1015,7 +1034,7 @@ fn a_subscription_ends_with_its_time_window_2905() {
         let (server, uri, got) = consumer().await;
         let ask = |corr: &str, supi: &str, period: Value| {
             let mut body = request(corr, mobility_of(supi));
-            body["notificURI"] = json!(uri);
+            body["anaNotifUri"] = json!(uri);
             body["timePeriod"] = period;
             body
         };
@@ -1036,7 +1055,7 @@ fn a_subscription_ends_with_its_time_window_2905() {
             let got = got.lock().unwrap();
             let mut all: Vec<_> = got
                 .iter()
-                .map(|n| n["notifCorrId"].as_str().unwrap().to_string())
+                .map(|n| n["anaNotifCorrId"].as_str().unwrap().to_string())
                 .collect();
             all.sort();
             all
@@ -1051,8 +1070,8 @@ fn a_subscription_ends_with_its_time_window_2905() {
         end_windows(epoch_now() + 200);
         assert!(eventually(|| corr_ids() == ["ending", "later"]).await);
         for told in got.lock().unwrap().iter() {
-            assert!(told["terminationReq"].is_string());
-            assert!(told.get("dataNotification").is_none());
+            assert_eq!(told["terminationReq"], true);
+            assert!(told.get("anaNotifications").is_none());
         }
         assert!(eventually(|| network.deleted().len() == 1).await);
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1065,4 +1084,103 @@ fn a_subscription_ends_with_its_time_window_2905() {
         assert!(exists(&staying));
         server.stop().await.ok();
     });
+}
+
+/// #3279: both collections with their own names, for create, update and delete. A
+/// subscription is in its own collection only, and is not read back (TS 29.574
+/// Table 5.1.3.1-1).
+#[test]
+fn both_collections_are_managed_by_their_own_names_3279() {
+    with_network(
+        &[("nwdaf-1", "NWDAF"), ("amf-1", "AMF")],
+        |network| async move {
+            let data = |supi: &str| {
+                json!({
+                    "dataNotifCorrId": "c", "dataNotifUri": "http://127.0.0.1:9/cb",
+                    "suppFeat": "F", "dataSub": {"amfDataSub": {
+                        "eventList": [{"type": "LOCATION_REPORT"}], "supi": supi
+                    }}
+                })
+            };
+            let ana = |supi: &str| request("c", mobility_of(supi));
+            let bodies = [
+                (Collection::Analytics, ana("imsi-1"), ana("imsi-2")),
+                (Collection::Data, data("imsi-1"), data("imsi-2")),
+            ];
+            for (n, (collection, first, second)) in bodies.into_iter().enumerate() {
+                let resource = subscribed(first).await;
+                let id = resource
+                    .strip_prefix(&format!("{}/", collection.path()))
+                    .expect("in its own collection");
+                let other = match collection {
+                    Collection::Analytics => Collection::Data,
+                    Collection::Data => Collection::Analytics,
+                };
+                let elsewhere = format!("{}/{id}", other.path());
+                let get = call(SbiRequest::get(&resource), None).await;
+                assert_eq!(get.status, 405);
+                let delete = call(SbiRequest::delete(&elsewhere), None).await;
+                assert_eq!(delete.status, 404);
+                let put = call(SbiRequest::put(&elsewhere), Some(second.clone())).await;
+                assert_eq!(put.status, 404);
+
+                let put = call(SbiRequest::put(&resource), Some(second.clone())).await;
+                assert_eq!(put.status, 200);
+                let updated: Value =
+                    serde_json::from_str(put.http.content.as_deref().unwrap()).unwrap();
+                let mut want = second;
+                if collection == Collection::Data {
+                    want["suppFeat"] = json!("8");
+                }
+                assert_eq!(updated, want);
+                let deleted = |n: usize| network.deleted().len() == n;
+                assert!(eventually(|| deleted(2 * n + 1)).await);
+                let delete = call(SbiRequest::delete(&resource), None).await;
+                assert_eq!(delete.status, 204);
+                assert!(deleted(2 * n + 2));
+            }
+            // The paths of before.
+            let old = "/ndccf-datamanagement/v1/subscriptions";
+            let post = call(SbiRequest::post(old), Some(ana("imsi-1"))).await;
+            assert_eq!(post.status, 404);
+            let transfer = "/ndccf-datamanagement/v1/transfer-data-sub";
+            let post = call(SbiRequest::post(transfer), Some(json!({}))).await;
+            assert_eq!(post.status, 501);
+        },
+    );
+}
+
+/// #3279: this DCCF stores no notifications, so it refuses to mute them (TS 29.574
+/// clause 4.2.2.2.4), wherever the source has the flag.
+#[test]
+fn muting_is_refused_3279() {
+    with_network(
+        &[("nwdaf-1", "NWDAF"), ("amf-1", "AMF"), ("smf-1", "SMF")],
+        |network| async move {
+            let data = |sub: Value| json!({"dataNotifCorrId": "c", "dataNotifUri": "http://c/cb", "dataSub": sub});
+            let bodies = |flag: &str| {
+                let mut ana = mobility_of("imsi-1");
+                ana["evtReq"] = json!({"notifFlag": flag});
+                [
+                    request("c", ana),
+                    data(json!({"amfDataSub": {
+                        "eventList": [{"type": "LOCATION_REPORT"}],
+                        "options": {"trigger": "CONTINUOUS", "notifFlag": flag}
+                    }})),
+                    data(json!({"smfDataSub": {
+                        "eventSubs": [{"event": "PDU_SES_EST"}], "notifFlag": flag
+                    }})),
+                ]
+            };
+            for body in bodies("DEACTIVATE") {
+                let resp = subscribe(body).await;
+                assert_eq!(resp.status, 403);
+                assert_eq!(cause(&resp).as_deref(), Some("MUTING_INSTR_NOT_ACCEPTED"));
+            }
+            assert!(network.subscribed().is_empty());
+            for body in bodies("ACTIVATE") {
+                subscribed(body).await;
+            }
+        },
+    );
 }
