@@ -33,10 +33,50 @@ pub struct SessionYaml {
 
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SnssaiYaml {
+pub(crate) struct SnssaiYaml {
     sst: u8,
     /// Six hex digits. Without it the entry is for every SD of the SST.
     sd: Option<String>,
+}
+
+/// SST, and the SD unless the entry is for every one of the SST.
+pub(crate) type Slice = (u8, Option<String>);
+
+impl SnssaiYaml {
+    pub(crate) fn check(&self) -> Result<Slice, String> {
+        let bad = |sd: &str| sd.len() != 6 || !sd.bytes().all(|b| b.is_ascii_hexdigit());
+        if self.sd.as_deref().is_some_and(bad) {
+            return Err("the SD must have six hex digits".to_string());
+        }
+        Ok((self.sst, self.sd.clone()))
+    }
+}
+
+/// How closely an entry for `dnn` and `slice` names a session, `None` when it is not for it.
+pub(crate) fn rank(
+    dnn: &Option<String>,
+    slice: &Option<Slice>,
+    want_dnn: &str,
+    want_slice: Option<(u8, Option<&str>)>,
+) -> Option<u8> {
+    let by_dnn = match dnn {
+        Some(d) if same_dnn(d, want_dnn) => 2,
+        Some(_) => return None,
+        None => 0,
+    };
+    let by_slice = match (slice, want_slice) {
+        (None, _) => 0,
+        (Some((sst, sd)), Some((want_sst, want_sd)))
+            if *sst == want_sst
+                && sd
+                    .as_deref()
+                    .is_none_or(|sd| want_sd.is_some_and(|want| want.eq_ignore_ascii_case(sd))) =>
+        {
+            1
+        }
+        (Some(_), _) => return None,
+    };
+    Some(by_dnn + by_slice)
 }
 
 /// A checked entry.
@@ -46,7 +86,7 @@ pub struct PoolConfig {
     prefix: u8,
     gateway: Ipv4Addr,
     dnn: Option<String>,
-    slice: Option<(u8, Option<String>)>,
+    slice: Option<Slice>,
 }
 
 impl std::fmt::Display for PoolConfig {
@@ -120,13 +160,7 @@ fn parse_entry(entry: &SessionYaml) -> Result<Option<PoolConfig>, String> {
         return Err("the DNN is empty".to_string());
     }
     let slice = match &entry.s_nssai {
-        Some(s) => {
-            let bad = |sd: &str| sd.len() != 6 || !sd.bytes().all(|b| b.is_ascii_hexdigit());
-            if s.sd.as_deref().is_some_and(bad) {
-                return Err("the SD must have six hex digits".to_string());
-            }
-            Some((s.sst, s.sd.clone()))
-        }
+        Some(s) => Some(s.check()?),
         None => None,
     };
     Ok(Some(PoolConfig {
@@ -144,26 +178,8 @@ impl PoolConfig {
         (self.net.to_bits() ^ other.net.to_bits()) >> (32 - u32::from(shorter)) == 0
     }
 
-    /// How closely this entry names the session, `None` when it is not for it.
     fn rank(&self, dnn: &str, slice: Option<(u8, Option<&str>)>) -> Option<u8> {
-        let by_dnn = match &self.dnn {
-            Some(d) if same_dnn(d, dnn) => 2,
-            Some(_) => return None,
-            None => 0,
-        };
-        let by_slice = match (&self.slice, slice) {
-            (None, _) => 0,
-            (Some((sst, sd)), Some((want_sst, want_sd)))
-                if *sst == want_sst
-                    && sd.as_deref().is_none_or(|sd| {
-                        want_sd.is_some_and(|want| want.eq_ignore_ascii_case(sd))
-                    }) =>
-            {
-                1
-            }
-            (Some(_), _) => return None,
-        };
-        Some(by_dnn + by_slice)
+        rank(&self.dnn, &self.slice, dnn, slice)
     }
 }
 

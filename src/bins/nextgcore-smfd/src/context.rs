@@ -823,15 +823,6 @@ pub struct SessionAmbr {
     pub downlink: u64,
 }
 
-/// Security Indication configuration
-#[derive(Debug, Clone, Default)]
-pub struct SecurityIndication {
-    pub integrity_protection_indication: Option<String>,
-    pub confidentiality_protection_indication: Option<String>,
-    pub maximum_integrity_protected_data_rate_uplink: Option<String>,
-    pub maximum_integrity_protected_data_rate_downlink: Option<String>,
-}
-
 /// Flow direction
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FlowDirection {
@@ -1745,6 +1736,9 @@ pub struct PolicyBinding {
     /// Kept so a re-activation (`upCnxState: ACTIVATING`, TS 29.502 §5.2.2.3.2.2)
     /// can rebuild the same PDUSessionResourceSetupRequestTransfer (#518).
     pub arp_priority_level: u8,
+    /// #2666: the user plane security the NG-RAN is told, decided at the establishment.
+    /// `None` when there is no policy, and in an older snapshot.
+    pub up_security: Option<crate::up_security::Enforcement>,
     /// Authorized session AMBR (bps)
     pub ambr_ul_bps: u64,
     pub ambr_dl_bps: u64,
@@ -2056,6 +2050,7 @@ impl PolicyBinding {
             // TS 23.501 §5.7.2.2's lowest ordinary priority: what an absent value
             // in an older snapshot most plausibly was.
             arp_priority_level: 8,
+            up_security: None,
             ambr_ul_bps: 0,
             ambr_dl_bps: 0,
             // #2313: written before it existed, when no PCC rule was held anyway.
@@ -2251,8 +2246,8 @@ pub struct SmfContext {
     pub p_cscf6_index: usize,
     /// MTU to advertise in PCO
     pub mtu: u16,
-    /// Security indication configuration
-    pub security_indication: SecurityIndication,
+    /// #2666: `smf.up_security`, checked.
+    pub up_security: Vec<crate::up_security::LocalPolicy>,
 
     // Lists
     /// SMF UE list (by pool ID)
@@ -2488,7 +2483,7 @@ impl SmfContext {
             p_cscf_index: 0,
             p_cscf6_index: 0,
             mtu: 0,
-            security_indication: SecurityIndication::default(),
+            up_security: Vec::new(),
             smf_ue_list: RwLock::new(HashMap::new()),
             sess_list: RwLock::new(HashMap::new()),
             bearer_list: RwLock::new(HashMap::new()),

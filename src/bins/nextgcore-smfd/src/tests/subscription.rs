@@ -15,7 +15,7 @@ pub(super) fn any_dnn() -> serde_json::Value {
     serde_json::json!(slices)
 }
 
-fn configured(dnn: &str, config: serde_json::Value) -> (u16, String) {
+pub(super) fn configured(dnn: &str, config: serde_json::Value) -> (u16, String) {
     let data = serde_json::json!([{
         "singleNssai": { "sst": 1, "sd": "010203" },
         "dnnConfigurations": { dnn: config },
@@ -32,11 +32,11 @@ fn with_bar(bar: &str) -> (u16, String) {
     (200, data.to_string())
 }
 
-type Answer = std::sync::Arc<std::sync::Mutex<(u16, String)>>;
-type Calls = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+pub(super) type Answer = std::sync::Arc<std::sync::Mutex<(u16, String)>>;
+pub(super) type Calls = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
 
 /// A UDM whose sm-data answer the test sets, and its port. The leg is on.
-async fn udm_answering() -> (nextgcore_sbi::server::SbiServer, u16, Answer, Calls) {
+pub(super) async fn udm_answering() -> (nextgcore_sbi::server::SbiServer, u16, Answer, Calls) {
     let answer: Answer = Default::default();
     let calls: Calls = Default::default();
     let (now, seen) = (answer.clone(), calls.clone());
@@ -59,7 +59,7 @@ async fn udm_answering() -> (nextgcore_sbi::server::SbiServer, u16, Answer, Call
     (srv, addr.port(), answer, calls)
 }
 
-fn udm_at(port: Option<u16>) {
+pub(super) fn udm_at(port: Option<u16>) {
     match port {
         Some(port) => {
             std::env::set_var("UDM_SBI_ADDR", "127.0.0.1");
@@ -73,7 +73,7 @@ fn udm_at(port: Option<u16>) {
 }
 
 /// The status, the application error and the 5GSM cause of a create's answer.
-fn outcome(resp: &SbiResponse) -> (u16, String, Option<u8>) {
+pub(super) fn outcome(resp: &SbiResponse) -> (u16, String, Option<u8>) {
     let body: serde_json::Value = resp
         .http
         .content

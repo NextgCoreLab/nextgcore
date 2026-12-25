@@ -49,6 +49,8 @@ pub mod gsm_cause {
     pub const REACTIVATION_REQUESTED: u8 = 39;
     pub const PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED: u8 = 50;
     pub const PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED: u8 = 51;
+    /// #82 Maximum data rate per UE for user-plane integrity protection is too low.
+    pub const INTEGRITY_PROTECTION_DATA_RATE_TOO_LOW: u8 = 82;
     /// #69 Insufficient resources for specific slice (TS 24.501 §9.11.4.2).
     /// Used when the NSACF declines a PDU-session admission for the S-NSSAI
     /// (slice PDU-session quota exhausted: NSACF 403, or 200 acuFailureList):
@@ -2116,6 +2118,24 @@ pub fn parse_establishment_request(buf: &[u8]) -> Option<EstablishmentRequest> {
         }
     }
     Some(req)
+}
+
+/// The Integrity protection maximum data rate (UL, DL) of a PDU SESSION MODIFICATION
+/// REQUEST (TS 24.501 §8.3.7, IEI 13).
+pub fn modification_integrity_rate(buf: &[u8]) -> Option<(u8, u8)> {
+    let mut ies = buf.get(4..)?;
+    // It has only these before it.
+    loop {
+        let len = match *ies.first()? {
+            0x13 => return Some((*ies.get(1)?, *ies.get(2)?)),
+            0x28 => 2 + usize::from(*ies.get(1)?),
+            0x59 => 2,
+            0x55 => 3,
+            iei if iei >> 4 == 0xB => 1,
+            _ => return None,
+        };
+        ies = ies.get(len..)?;
+    }
 }
 
 /// Encode a Session-AMBR component (unit + 2-octet value, TS 24.501

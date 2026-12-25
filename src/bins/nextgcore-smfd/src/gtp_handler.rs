@@ -1608,6 +1608,23 @@ async fn create_session(
     let apn = req.apn.clone().unwrap_or_default();
     let context = crate::context::smf_self();
 
+    // #2666, TS 23.501 §5.10.3: no PDN connection in EPS when integrity protection is
+    // required, as this PGW-C does not know whether the UE, eNB and MME support it.
+    let policy = crate::up_security::configured(&apn, None);
+    if policy.is_some_and(|p| p.up_integr == crate::up_security::Protection::Required) {
+        log::warn!(
+            "S5/S8 Create Session Request from {peer}, APN '{apn}' refused: its user plane \
+             integrity protection is required"
+        );
+        let response = crate::gtp_build::build_error_message(
+            gtp2_message_type::CREATE_SESSION_RESPONSE,
+            0,
+            Gtp2Cause::ServiceDenied,
+        );
+        server.send_response_public(peer, &response).await;
+        return;
+    }
+
     // The PDN Address. Allocated HERE, by the anchor, which is the whole point.
     let given = context.read().map_or(Err(NoAddress::Exhausted), |ctx| {
         ctx.ipv4_pool.allocate_for(&apn, None)
@@ -3065,6 +3082,36 @@ mod tests {
             resp.get_ie(Gtp2IeType::ApnRestriction as u8, 0).is_some(),
             "TS 29.274 Table 7.2.2-1 makes APN-Restriction present for E-UTRAN"
         );
+        server.close();
+    }
+
+    /// #2666, TS 23.501 §5.10.3: no PDN connection where the configured policy requires
+    /// integrity protection; another APN is served.
+    #[tokio::test]
+    async fn a_pdn_connection_that_needs_integrity_protection_is_refused_2666() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _seeded = crate::context::SeededState::track();
+        let _upf = crate::pfcp_path::stand_in::associated_upf().await;
+        crate::context::smf_context_init(64, 256, 512);
+        let server = crate::gtp_path::S5S8Server::open("127.0.0.1:0".parse().unwrap(), 3)
+            .await
+            .expect("bind");
+        let sgw = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for (seq, dnn, cause) in [(0x78, "internet", 89), (0x79, "ims", 16)] {
+            let _configured = crate::tests::up_security::Configured::new(&format!(
+                "[{{dnn: {dnn}, integrity: required, confidentiality: required}}]"
+            ));
+            let request = s5c_csr(seq, 0x0A0A_0A0B, [0; 4]);
+            sgw.send_to(&request, server.local_addr()).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let answer =
+                tokio::time::timeout(std::time::Duration::from_secs(3), sgw.recv_from(&mut buf));
+            let (len, _) = answer.await.expect("an answer").unwrap();
+            let mut bytes = bytes::Bytes::copy_from_slice(&buf[..len]);
+            let resp = nextgcore_gtp::v2::Gtp2Message::decode(&mut bytes).unwrap();
+            let got = resp.get_ie(Gtp2IeType::Cause as u8, 0).unwrap().value[0];
+            assert_eq!(got, cause, "{dnn} is protected");
+        }
         server.close();
     }
 

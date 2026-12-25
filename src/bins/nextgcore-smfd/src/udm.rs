@@ -126,6 +126,8 @@ pub struct SubscribedSmData {
     /// The SSC modes of the subscription, the default included: bit 0 is mode 1. 0 when
     /// it states none.
     pub ssc_modes: u8,
+    /// The User Plane Security Policy (#2666).
+    pub up_security: Option<crate::up_security::UpSecurity>,
 }
 
 impl SubscribedSmData {
@@ -238,6 +240,8 @@ pub enum SmDataError {
     PduTypeNotSubscribed { ipv6_only: bool },
     /// The SSC mode is not subscribed; `allowed` is what the UE may ask for.
     SscNotSubscribed { allowed: u8 },
+    /// Integrity protection is required (#2666) and the UE has none on NR.
+    IntegrityRateTooLow,
 }
 
 /// Whether `odbPacketServices` in an `sm-data` body bars the session (#2973, TS 29.571
@@ -355,6 +359,12 @@ pub fn parse_sm_data(
         .chain(default_ssc_mode)
         .fold(0, |modes, mode| modes | 1 << (mode - 1));
 
+    // Not left out when it cannot be read: the session would run without it.
+    let up_security = match &config["upSecurity"] {
+        serde_json::Value::Null => None,
+        v => Some(serde::Deserialize::deserialize(v).map_err(|_| SmDataError::Unavailable)?),
+    };
+
     let ambr = &config["sessionAmbr"];
     let qos = &config["5gQosProfile"];
     Ok(SubscribedSmData {
@@ -369,6 +379,7 @@ pub fn parse_sm_data(
         pdu_session_types,
         default_ssc_mode,
         ssc_modes,
+        up_security,
     })
 }
 

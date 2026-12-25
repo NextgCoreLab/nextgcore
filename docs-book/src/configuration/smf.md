@@ -390,6 +390,34 @@ smf:
 - The UPF needs the same subnets: its TUN address, routes and NAT (see [UPF](./upf.md)).
 - After a change of the subnets, a session restored from the state file keeps its address until it ends, also when that is in no pool any more. The log has their number at the start.
 
+## User plane security (`smf.up_security`)
+
+Whether the NG-RAN must, should or must not protect the integrity and the confidentiality of a session's user plane (#2666, TS 23.501 §5.10.3). The policy of the subscription (`upSecurity` in the UDM's `sm-data`) comes first; the entries of this list are for a subscription without one. With neither, the NG-RAN is told nothing and follows its own configuration.
+
+| Key | Meaning |
+|-----|---------|
+| `integrity` | `required`, `preferred` or `not_needed`. |
+| `confidentiality` | The same values. |
+| `dnn`, `s_nssai` | The sessions the entry is for, as in `smf.session`. The entry that names a session most closely is used. |
+
+```yaml
+smf:
+  up_security:
+    - integrity: preferred
+      confidentiality: required
+    - dnn: ims
+      s_nssai: { sst: 1 }
+      integrity: required
+      confidentiality: required
+```
+
+- The policy is decided at the establishment and stays for the life of the session. It goes to the NG-RAN with each setup of the user plane, a handover included.
+- When integrity protection is required and the UE has none on NR, the create is refused 403 `INTEGRITY_PROTECTED_MDR_NOT_ACCEPTABLE` with 5GSM cause #82.
+- When the NG-RAN cannot do what is required, the session is released. When it cannot do what is preferred, that is logged at info level.
+- A session whose integrity protection is required gets no EPS bearer identity and does not move to EPS. A PDN connection on S5/S8 is refused ("Service denied") when the entry for its APN requires integrity protection; entries with an `s_nssai` do not count there.
+- An emergency session is not refused or released for this: "required" is "preferred" for it, and an unauthenticated UE gets "not needed".
+- An unknown key or value, a missing one, and two entries for the same DNN and slice stop the start with an error that names the entry.
+
 ## Parsed-but-inert YAML sections
 
 The example file follows an Open5GS-style layout, but the typed deserializer reads only some of it (unknown keys are silently dropped). The following sections in the shipped example currently have **no effect** on `nextgcore-smfd`:

@@ -205,6 +205,36 @@ fn qos_parameters(b: &mut Bits, f: &QosFlowSetup) {
     }
 }
 
+/// `SecurityIndication` (§9.3.1.27): extension `0`; presence
+/// maximumIntegrityProtectedDataRate-UL and iE-Extensions, both when integrity protection is
+/// required or preferred; each indication an extension `0` and an index of a three-value
+/// root; the UL rate an extension `0` and one bit; then the extensions: count-1 in two
+/// aligned octets and id 151 (ignore), the DL rate.
+fn security_indication(b: &mut Bits, e: crate::up_security::Enforcement) {
+    use crate::up_security::Protection as P;
+    let index = |p| match p {
+        P::Required => 0,
+        P::Preferred => 1,
+        P::NotNeeded => 2,
+    };
+    let rates = e.full_rate();
+    b.bit(false).bit(rates.is_some()).bit(rates.is_some());
+    b.bit(false).field(index(e.policy.up_integr), 2);
+    b.bit(false).field(index(e.policy.up_confid), 2);
+    if let Some((ul, dl)) = rates {
+        b.bit(false).bit(ul);
+        b.octets(&[0x00, 0x00]);
+        field(
+            b,
+            151,
+            1,
+            &encoding(|b| {
+                b.bit(false).bit(dl);
+            }),
+        );
+    }
+}
+
 /// `PDUSessionResourceSetupRequestTransfer` (§9.3.4.1), in the order smfd
 /// sends its IEs:
 ///
@@ -217,6 +247,7 @@ fn qos_parameters(b: &mut Bits, f: &QosFlowSetup) {
 ///   `0` and no index, padded -> `00`;
 /// - id 134 PDUSessionType (reject): ipv4 is extension `0` + index `000` of a
 ///   five-value root -> `00`;
+/// - id 138 SecurityIndication (reject), when there is a policy: [`security_indication`];
 /// - id 136 QosFlowSetupRequestList (reject): count-1 in six bits; per item,
 ///   extension `0`, presence e-RAB-ID, iE-Extensions `0`, the QFI, the
 ///   QosFlowLevelQosParameters, then E-RAB-ID `INTEGER (0..15, ...)` as
@@ -241,6 +272,9 @@ pub(crate) fn setup_request_octets(r: &SetupRequest) -> Vec<u8> {
         ies.push((127, 0, vec![0x00]));
     }
     ies.push((134, 0, vec![0x00]));
+    if let Some(e) = r.security {
+        ies.push((138, 0, encoding(|b| security_indication(b, e))));
+    }
     ies.push((
         136,
         0,

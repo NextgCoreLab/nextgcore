@@ -81,7 +81,8 @@ mod timer;
 mod transport_marking; // #2757: the DSCP of a QoS flow, from its 5QI and ARP (TS 29.244 §5.4.13)
 mod udm; // #79: Nudm_UECM_Registration + Nudm_SDM_Get sm-data
 mod ue_reachability; // #1707: UE unreachable after paging (TS 23.502 §4.2.3.3 steps 3a, 3c)
-mod up_path; // #994: PFCP Node Report, user plane path failure and recovery
+mod up_path;
+mod up_security; // #2666: the User Plane Security Enforcement information // #994: PFCP Node Report, user plane path failure and recovery
 
 use context::{smf_context_final, smf_context_init, smf_self};
 use smf_sm::SmfFsm;
@@ -866,6 +867,8 @@ struct SmfSection {
     mtu: Option<u16>,
     /// #2669: the UE address pools.
     session: Option<Vec<address_pools::SessionYaml>>,
+    /// #2666: the user plane security per DNN and S-NSSAI, for a subscription without one.
+    up_security: Option<Vec<up_security::UpSecurityYaml>>,
     /// #619: PCC rules this PGW-C activates locally as dedicated EPS bearers.
     pcc_rules: Option<Vec<eps_bearer::LocalPccRule>>,
     /// #1502: N6 delay measurement provisioned at the UPFs (TS 29.244 §5.33.8.2).
@@ -936,6 +939,8 @@ struct SmfConfig {
     mtu: Option<u16>,
     /// #2669: `smf.session`, checked. Empty: one pool for all, 10.45.0.0/16.
     pools: Vec<address_pools::PoolConfig>,
+    /// `smf.up_security`.
+    up_security: Vec<up_security::LocalPolicy>,
     /// S5/S8 GTP-C bind address, from `smf.gtpc.server[0]` (#52). `None` leaves the
     /// PGW-C role unbound, which is what every deployment before #52 had.
     gtpc_addr: Option<String>,
@@ -970,6 +975,7 @@ impl Default for SmfConfig {
             nrf_uri: None,
             dns_servers: Vec::new(),
             mtu: None,
+            up_security: Vec::new(),
             pools: Vec::new(),
             gtpc_addr: None,
             gtpc_port: 2123,
@@ -1060,6 +1066,8 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
         // #2669: a subnet that cannot be used fails startup.
         config.pools = address_pools::parse(&smf.session.unwrap_or_default())
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.session {e}"))?;
+        config.up_security = up_security::parse(smf.up_security.unwrap_or_default())
+            .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.up_security {e}"))?;
         // #1538: a non-GBR rule's MBR/GBR is dropped here, with one WARN per rule.
         config.pcc_rules = eps_bearer::checked_pcc_rules(smf.pcc_rules.unwrap_or_default());
         // #1502: an invalid block fails startup rather than leaving the measurement
@@ -1365,6 +1373,7 @@ async fn main() -> Result<()> {
     );
     // Before the state is restored: its addresses go back into these pools.
     if let Ok(mut ctx) = smf_self().write() {
+        ctx.up_security = config.up_security.clone();
         ctx.ipv4_pool = address_pools::Ipv4Pools::new(&config.pools);
         log::info!("UE address pools: {}", ctx.ipv4_pool);
     }
@@ -4472,12 +4481,14 @@ fn build_setup_request_transfer(
     flows: Vec<n2_transfer::QosFlowSetup>,
     ambr_dl_bps: u64,
     ambr_ul_bps: u64,
+    security: Option<up_security::Enforcement>,
 ) -> Result<Vec<u8>, n2_transfer::TransferError> {
     n2_transfer::setup_request_transfer(&n2_transfer::SetupRequest {
         ambr: session_ambr_for(&flows, ambr_dl_bps, ambr_ul_bps),
         ul_tunnel: (upf_teid, upf_addr),
         data_forwarding_not_possible: false,
         direct_forwarding_path_availability: false,
+        security,
         flows,
     })
 }
@@ -5042,6 +5053,11 @@ fn subscription_refusal(
         E::PduTypeNotSubscribed { ipv6_only: false } => {
             (403, "PDUTYPE_DENIED", gsm::UNKNOWN_PDU_SESSION_TYPE)
         }
+        E::IntegrityRateTooLow => (
+            403,
+            "INTEGRITY_PROTECTED_MDR_NOT_ACCEPTABLE",
+            gsm::INTEGRITY_PROTECTION_DATA_RATE_TOO_LOW,
+        ),
         E::SscNotSubscribed { allowed } => {
             return sm_context_create_ssc_error("SSC_DENIED", psi, pti, allowed)
         }
@@ -5982,6 +5998,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // The N1 container arrives either as a multipart 5gnas binary part
     // (resolved via its RefToBinaryData contentId) or, from a legacy peer, as
     // a base64 string. `resolve_binary_ref` accepts both.
+    // #2666: the UE's maximum data rate for integrity protection.
+    let integrity_max_rate;
     let (pti, requested_type, requested_ssc) =
         match resolve_binary_ref(request, &req_body["n1SmMsg"]) {
             Some(n1_bytes) => match policy::parse_establishment_request(&n1_bytes) {
@@ -6001,6 +6019,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                         req.requested_ssc_mode,
                         req.integrity_max_rate
                     );
+                    integrity_max_rate = req.integrity_max_rate;
                     if req.pti == PTI_RESERVED {
                         // TS 24.501 §7.3.1 d): ignored, so nothing for the UE.
                         return eps_to_5gs::sm_context_error(
@@ -6449,15 +6468,31 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             udm::fetch_sm_data(&supi, &dnn, sst, snssai_sd.as_deref(), serving).await
         }
     };
+    // #2666, TS 23.501 §5.10.3: the subscribed policy, else the configured one.
+    let up_security = |subscribed: Option<up_security::UpSecurity>| {
+        let own = || up_security::configured(&dnn, Some((sst, snssai_sd.as_deref())));
+        let policy = match emergency {
+            true => up_security::UpSecurity::emergency(
+                own(),
+                req_body["unauthenticatedSupi"].as_bool() == Some(true),
+            ),
+            false => subscribed.or_else(own),
+        };
+        policy
+            .map(|p| up_security::Enforcement::new(p, Some(integrity_max_rate)))
+            .transpose()
+            .map_err(|()| udm::SmDataError::IntegrityRateTooLow)
+    };
     let checked = checked.and_then(|subscribed| {
+        let security = up_security(subscribed.as_ref().and_then(|s| s.up_security))?;
         let Some(sub) = &subscribed else {
-            return Ok((subscribed, selected_ssc));
+            return Ok((subscribed, selected_ssc, security));
         };
         sub.check_ipv4()?;
         let ssc = sub.select_ssc_mode(requested_ssc, ALLOWED_SSC_MODE_BITMAP)?;
-        Ok((subscribed, ssc))
+        Ok((subscribed, ssc, security))
     });
-    let (subscribed, selected_ssc) = match checked {
+    let (subscribed, selected_ssc, up_security) = match checked {
         Ok(checked) => checked,
         Err(why) => {
             log::warn!(
@@ -6951,13 +6986,18 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     //
     // The AMF's authority is its `smContextStatusUri` callback root, the only
     // address this SMF has for it.
-    let mapped_eps_bearer_id = eps_iwk::request_ebi(
-        sm_context_status_uri.as_deref(),
-        &supi,
-        pdu_session_id,
-        decision.arp_priority_level,
-    )
-    .await;
+    let mapped_eps_bearer_id = match up_security::integrity_required(up_security) {
+        true => None,
+        false => {
+            eps_iwk::request_ebi(
+                sm_context_status_uri.as_deref(),
+                &supi,
+                pdu_session_id,
+                decision.arp_priority_level,
+            )
+            .await
+        }
+    };
 
     // ---- #78: fill in the registered session, so Retrieve answers with the real
     // session rather than with whatever `sm_context_add` defaulted to ----
@@ -7096,6 +7136,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     qfi,
                     five_qi: decision.def_five_qi,
                     arp_priority_level: decision.arp_priority_level,
+                    up_security,
                     ambr_ul_bps: decision.sess_ambr_ul_bps,
                     ambr_dl_bps: decision.sess_ambr_dl_bps,
                     // #2313: the create answer's rules, onto which notifies merge
@@ -7221,6 +7262,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         ),
         decision.sess_ambr_dl_bps,
         decision.sess_ambr_ul_bps,
+        up_security,
     ) {
         Ok(bytes) if !n2_setup_fails_for_test() => bytes,
         result => {
@@ -7937,6 +7979,9 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
             .unwrap_or(1)
     });
     let pti = hdr.pti;
+    if let Some(rate) = policy::modification_integrity_rate(n1_sm_msg) {
+        up_security::note_max_rate(sm_context_ref, rate);
+    }
     log::info!(
         "SM Context Update (UE modification): PSI={psi}, PTI={pti}, msg=0x{:02x}",
         hdr.message_type
@@ -8166,6 +8211,7 @@ fn activation_response(sm_context_ref: &str) -> SbiResponse {
         session_setup_flows(sm_context_ref, &binding),
         binding.ambr_dl_bps,
         binding.ambr_ul_bps,
+        binding.up_security,
     ) {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -8289,6 +8335,7 @@ fn handover_preparing_response(sm_context_ref: &str, required: Option<&[u8]>) ->
         ul_tunnel: (upf_teid, upf_addr),
         data_forwarding_not_possible: !direct && !indirect,
         direct_forwarding_path_availability: direct,
+        security: binding.up_security,
         flows,
     }) {
         Ok(bytes) => bytes,
@@ -9106,6 +9153,24 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                 qfi
             );
 
+            // #2666: a protection that is required and not performed.
+            let ran = n2_transfer::ran_security(n2_sm_info_type, &n2_bytes);
+            let refused =
+                |f: &n2_transfer::SecurityFailure| up_security::not_fulfilled(sm_context_ref, *f);
+            if ran.not_performed.iter().any(refused) {
+                // The NG-RAN has the resources: the state stays, so its release tells it.
+                return eps_to_5gs::sm_context_update_error_with(
+                    403,
+                    "N2_SM_ERROR",
+                    "a required user plane protection is not performed",
+                    match activating {
+                        true => serde_json::json!({ "upCnxState": "DEACTIVATED" }),
+                        false => serde_json::json!({}),
+                    },
+                    None,
+                );
+            }
+
             let Some(upf_seid) = lookup_upf_seid(sm_context_ref) else {
                 // No N4 session exists for this context — fabricating a SEID
                 // would target an unrelated session
@@ -9185,7 +9250,8 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                     );
                 }
                 use nextgcore_sbi::constants::content_type;
-                match n2_transfer::path_switch_request_acknowledge_transfer(ul) {
+                let security = up_security::after_path_switch(sm_context_ref, ran.policy);
+                match n2_transfer::path_switch_request_acknowledge_transfer(ul, security) {
                     Ok(bytes) => {
                         response_body["n2SmInfoType"] = serde_json::json!("PATH_SWITCH_REQ_ACK");
                         response_body["n2SmInfo"] = serde_json::json!({ "contentId": "n2SmInfo" });
@@ -9226,6 +9292,10 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
             // Handover Preparation Unsuccessful Transfer the HANDOVER COMMAND's release
             // list carries.
             let alloc_fail = resolve_binary_ref(request, &req_body["n2SmInfo"]).unwrap_or_default();
+            // #2666, TS 23.502 §4.9.1.3.2 step 11a. First, as the answer ends the preparation.
+            if let Some(f) = n2_transfer::security_failure(n2_sm_info_type, &alloc_fail) {
+                up_security::not_fulfilled(sm_context_ref, f);
+            }
             handover_allocation_failed_response(sm_context_ref, &alloc_fail)
         }
         "PDU_RES_SETUP_FAIL" | "PATH_SWITCH_SETUP_FAIL" => {
@@ -9243,6 +9313,11 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
             // it a failed activation stayed ACTIVATING: its release carried an N2 for
             // resources the gNB never set up, and buffered downlink data never paged.
             mark_up_cnx_state(sm_context_ref, context::UpCnxState::Deactivated);
+            // #2666: "In this case the SMF releases the PDU Session" (TS 23.501 §5.10.3).
+            let transfer = resolve_binary_ref(request, &req_body["n2SmInfo"]).unwrap_or_default();
+            if let Some(f) = n2_transfer::security_failure(n2_sm_info_type, &transfer) {
+                up_security::not_fulfilled(sm_context_ref, f);
+            }
             let response_body = serde_json::json!({ "upCnxState": "DEACTIVATED" });
             SbiResponse::with_status(200).with_body(response_body.to_string(), "application/json")
         }
@@ -9354,7 +9429,16 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                  ref={sm_context_ref}: prepared, DL tunnel still on the source gNB"
             );
             match resolve_binary_ref(request, &req_body["n2SmInfo"]) {
-                Some(transfer) => eps_to_5gs::handle_prepared(sm_context_ref, &transfer).await,
+                Some(transfer) => {
+                    let ran = n2_transfer::ran_security(n2_sm_info_type, &transfer);
+                    let refused = |f: &n2_transfer::SecurityFailure| {
+                        up_security::not_fulfilled(sm_context_ref, *f)
+                    };
+                    if ran.not_performed.iter().any(refused) {
+                        return handover_allocation_failed_response(sm_context_ref, &[]);
+                    }
+                    eps_to_5gs::handle_prepared(sm_context_ref, &transfer).await
+                }
                 None => {
                     let response_body = serde_json::json!({ "hoState": "PREPARED" });
                     SbiResponse::with_status(200)
@@ -11592,6 +11676,7 @@ fn paging_n1n2_body(
         flows,
         binding.ambr_dl_bps,
         binding.ambr_ul_bps,
+        binding.up_security,
     ) {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -13543,11 +13628,14 @@ async fn handle_sm_context_retrieve(sm_context_ref: &str) -> SbiResponse {
             // #117: the EBI the AMF assigned this session, when interworking is on.
             // Read from the policy binding, which is where the create path recorded
             // it; `None` reproduces #78's output exactly.
-            let eps_bearer_id = context
-                .policy_bindings
-                .read()
-                .ok()
-                .and_then(|b| b.get(sm_context_ref).and_then(|p| p.mapped_eps_bearer_id));
+            let eps_bearer_id = context.policy_bindings.read().ok().and_then(|b| {
+                let binding = b.get(sm_context_ref)?;
+                // #2666: it stays in 5GS.
+                if up_security::integrity_required(binding.up_security) {
+                    return None;
+                }
+                binding.mapped_eps_bearer_id
+            });
             let up_cnx_state = match sess.up_cnx_state {
                 context::UpCnxState::Activated => "ACTIVATED",
                 context::UpCnxState::Activating => "ACTIVATING",
@@ -15515,6 +15603,7 @@ mod tests {
     mod session_modification;
     mod session_release;
     mod subscription;
+    pub(crate) mod up_security;
 
     /// #691 follow-up: smfd's hand-read flags, used before its logger exists.
     #[test]
@@ -19253,9 +19342,15 @@ mod tests {
 
     #[test]
     fn setup_request_transfer_matches_gnb_wire_bytes() {
-        let bytes =
-            build_setup_request_transfer(0x0001_0001, [10, 45, 0, 1], default_flow(1, 9, 8), 0, 0)
-                .unwrap();
+        let bytes = build_setup_request_transfer(
+            0x0001_0001,
+            [10, 45, 0, 1],
+            default_flow(1, 9, 8),
+            0,
+            0,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             bytes,
             GNB_EXPECTED_SETUP_REQUEST.to_vec(),
@@ -19265,9 +19360,15 @@ mod tests {
 
     #[test]
     fn setup_request_transfer_self_roundtrips() {
-        let bytes =
-            build_setup_request_transfer(0x0001_0001, [10, 45, 0, 1], default_flow(1, 9, 8), 0, 0)
-                .unwrap();
+        let bytes = build_setup_request_transfer(
+            0x0001_0001,
+            [10, 45, 0, 1],
+            default_flow(1, 9, 8),
+            0,
+            0,
+            None,
+        )
+        .unwrap();
         let t = n2_transfer::test_view::setup_request(&bytes);
         assert_eq!(t.ul.teid, 0x0001_0001);
         assert_eq!(t.ul.ipv4(), Some([10, 45, 0, 1]));
@@ -19524,9 +19625,15 @@ mod tests {
             None,
             None,
         );
-        let n2 =
-            build_setup_request_transfer(0x0001_0001, [10, 45, 0, 1], default_flow(1, 9, 8), 0, 0)
-                .unwrap();
+        let n2 = build_setup_request_transfer(
+            0x0001_0001,
+            [10, 45, 0, 1],
+            default_flow(1, 9, 8),
+            0,
+            0,
+            None,
+        )
+        .unwrap();
 
         let resp = sbi_response_with_n1_n2(
             201,
@@ -21126,6 +21233,7 @@ mod tests {
                         qfi: 1,
                         five_qi: 9,
                         arp_priority_level: 8,
+                        up_security: None,
                         ambr_ul_bps: 100_000_000,
                         ambr_dl_bps: 100_000_000,
                         pcc_decisions: policy::PccDecisions::default(),
@@ -33086,6 +33194,7 @@ mod tests {
                 ul_tunnel: ul,
                 data_forwarding_not_possible: false,
                 direct_forwarding_path_availability: direct,
+                security: None,
                 flows: vec![n2_transfer::QosFlowSetup {
                     qos_monitoring: None,
                     qfi: 1,
@@ -33964,6 +34073,10 @@ mod tests {
             b.arp_priority_level = 8;
             b.ambr_dl_bps = 200_000_000;
             b.ambr_ul_bps = 100_000_000;
+            // #2666: a page's transfer has the policy as well.
+            let up = serde_json::json!({ "upIntegr": "PREFERRED", "upConfid": "REQUIRED" });
+            let up = serde_json::from_value(up).expect("a policy");
+            b.up_security = crate::up_security::Enforcement::new(up, Some((0xFF, 0x00))).ok();
             context
                 .policy_bindings
                 .write()
@@ -34056,6 +34169,7 @@ mod tests {
         let t = n2_transfer::test_view::setup_request(&part.data);
         assert_eq!(t.ul.teid, 0x1162_0001);
         assert_eq!(t.ul.ipv4(), Some([10, 45, 0, 7]));
+        assert_eq!(t.security, Some((1, 0, Some(1), Some(0))));
         assert_eq!(t.qfis(), vec![5, 7], "every flow the session holds (#992)");
         assert_eq!(
             t.ambr,
@@ -44315,10 +44429,10 @@ mod path_switch_ack_tests {
     fn the_path_switch_acknowledge_transfer_carries_the_recorded_uplink_endpoint() {
         use nextgcore_ngap_gen::generated as g;
         // The shape the handler builds when establishment recorded an endpoint.
-        let bytes = n2_transfer::path_switch_request_acknowledge_transfer(Some((
-            0x0001_0001,
-            [10, 45, 0, 1],
-        )))
+        let bytes = n2_transfer::path_switch_request_acknowledge_transfer(
+            Some((0x0001_0001, [10, 45, 0, 1])),
+            None,
+        )
         .expect("the handler must be able to encode this");
         assert!(!bytes.is_empty(), "the n2SmInfo part must be non-empty");
 
@@ -44343,7 +44457,8 @@ mod path_switch_ack_tests {
     #[test]
     fn an_acknowledge_without_a_recorded_endpoint_is_still_a_valid_transfer() {
         use nextgcore_ngap_gen::generated as g;
-        let bytes = n2_transfer::path_switch_request_acknowledge_transfer(None).expect("encode");
+        let bytes =
+            n2_transfer::path_switch_request_acknowledge_transfer(None, None).expect("encode");
         assert!(
             !bytes.is_empty(),
             "even the no-change form has a preamble, so the n2SmInfo part is non-empty"
@@ -44438,6 +44553,7 @@ mod path_switch_ack_tests {
                 default_flow(1, 9, 8),
                 200_000_000,
                 100_000_000,
+                None,
             )
             .unwrap(),
         );
@@ -44739,8 +44855,15 @@ mod path_switch_ack_tests {
             .expect("n2SmInfo part");
         assert_eq!(
             n2.data.as_ref(),
-            build_setup_request_transfer(0x0005_0007, [10, 45, 0, 9], default_flow(5, 7, 3), 0, 0)
-                .unwrap()
+            build_setup_request_transfer(
+                0x0005_0007,
+                [10, 45, 0, 9],
+                default_flow(5, 7, 3),
+                0,
+                0,
+                None
+            )
+            .unwrap()
         );
         let t = n2_transfer::test_view::setup_request(&n2.data);
         assert_eq!(t.ul.teid, 0x0005_0007);

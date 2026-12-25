@@ -14,8 +14,8 @@ const BEFORE: (u64, u64, u8) = (30_000_000, 70_000_000, 6);
 
 /// A session with an active user plane and [`BEFORE`] as its QoS, a UPF and an AMF. The
 /// test holds `PROCESS_STATE_TEST_LOCK`.
-struct Rig {
-    r: String,
+pub(super) struct Rig {
+    pub(super) r: String,
     upf: StandInUpf,
     posts: Posts,
     _amf: nextgcore_sbi::server::SbiServer,
@@ -23,7 +23,7 @@ struct Rig {
 }
 
 impl Rig {
-    async fn new(psi: u8) -> Self {
+    pub(super) async fn new(psi: u8) -> Self {
         let _seeded = crate::context::SeededState::track();
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         smf_context_init(64, 256, 512);
@@ -48,7 +48,7 @@ impl Rig {
         (resp.status, serde_json::from_str(body).unwrap())
     }
 
-    async fn ran_sends(&self, kind: &str, transfer: &[u8]) -> (u16, serde_json::Value) {
+    pub(super) async fn ran_sends(&self, kind: &str, transfer: &[u8]) -> (u16, serde_json::Value) {
         use base64::Engine as _;
         let n2 = base64::engine::general_purpose::STANDARD.encode(transfer);
         self.update(serde_json::json!({ "n2SmInfoType": kind, "n2SmInfo": n2 }))
@@ -98,7 +98,7 @@ impl Drop for Rig {
     }
 }
 
-fn part(resp: &SbiResponse, id: &str) -> Option<Vec<u8>> {
+pub(super) fn part(resp: &SbiResponse, id: &str) -> Option<Vec<u8>> {
     let mut parts = resp.http.parts.iter();
     parts
         .find(|p| p.content_id.as_deref() == Some(id))
