@@ -2,6 +2,7 @@
 //!
 //! Port of src/nssf/context.c - NSSF context with NSI list and Home list
 
+use crate::availability::{self, Area, Entry};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -183,13 +184,13 @@ impl NssfHome {
 /// NSSAI Availability info stored per NF
 ///
 /// `doc` is the canonical TS 29.531 `NssaiAvailabilityInfo` JSON document as
-/// last PUT/PATCHed by the consumer (AMF); the flattened lists are derived
-/// from it for fast lookup.
+/// last PUT/PATCHed by the consumer (AMF); the entries and the flattened list
+/// are derived from it for fast lookup.
 #[derive(Debug, Clone)]
 pub struct NssaiAvailabilityInfo {
     pub nf_id: String,
     pub supported_snssai_list: Vec<SNssai>,
-    pub tai_list: Vec<Tai>,
+    pub entries: Vec<Entry>,
     pub doc: serde_json::Value,
 }
 
@@ -199,8 +200,11 @@ pub struct NssfSubscription {
     pub subscription_id: String,
     /// Callback URI for NssfEventNotification POSTs (mandatory)
     pub nf_nssai_availability_uri: String,
-    /// TAIs of interest (mandatory, may be empty array per schema)
-    pub tai_list: Vec<Tai>,
+    /// The areas of `taiList` and `taiRangeList`; empty for all of them.
+    pub area: Area,
+    /// Whether the consumer has the ONSSAI feature (TS 29.531 §6.2.8): only then may the
+    /// answers and notifications hold `taiList` and `taiRangeList`.
+    pub onssai: bool,
     /// Subscribed event (mandatory), e.g. SNSSAI_STATUS_CHANGE_REPORT
     pub event: String,
     /// NSSF-assigned expiry, RFC 3339 UTC (TS 29.531 Table 6.2.6.2.9-1).
@@ -270,9 +274,10 @@ impl NssfSubscription {
         let mut v = serde_json::json!({
             "subscriptionId": self.subscription_id,
             "nfNssaiAvailabilityUri": self.nf_nssai_availability_uri,
-            "taiList": self.tai_list.iter().map(tai_to_json).collect::<Vec<_>>(),
             "event": self.event,
+            "onssai": self.onssai,
         });
+        self.area.put_into(&mut v);
         let obj = v.as_object_mut().expect("object");
         if let Some(ref e) = self.expiry {
             obj.insert("expiry".into(), serde_json::json!(e));
@@ -294,16 +299,12 @@ impl NssfSubscription {
         let subscription_id = v.get("subscriptionId")?.as_str()?.to_string();
         let nf_nssai_availability_uri = v.get("nfNssaiAvailabilityUri")?.as_str()?.to_string();
         let event = v.get("event")?.as_str()?.to_string();
-        let tai_list = v
-            .get("taiList")
-            .and_then(|a| a.as_array())
-            .map(|arr| arr.iter().filter_map(tai_from_json).collect())
-            .unwrap_or_default();
         let str_at = |k: &str| v.get(k).and_then(|x| x.as_str()).map(|s| s.to_string());
         Some(NssfSubscription {
             subscription_id,
             nf_nssai_availability_uri,
-            tai_list,
+            area: Area::from_json(v).0,
+            onssai: v.get("onssai").and_then(|x| x.as_bool()).unwrap_or(false),
             event,
             expiry: str_at("expiry"),
             accepted_events: Vec::new(),
@@ -357,59 +358,19 @@ pub fn tai_to_json(t: &Tai) -> serde_json::Value {
     })
 }
 
-fn tai_eq(a: &Tai, b: &Tai) -> bool {
-    a.plmn_id.mcc == b.plmn_id.mcc && a.plmn_id.mnc == b.plmn_id.mnc && a.tac == b.tac
-}
-
-/// Decompose a TS 29.531 NssaiAvailabilityInfo doc into per-entry
-/// (TAIs, supported S-NSSAIs) tuples. Each `supportedNssaiAvailabilityData`
-/// entry contributes its mandatory `tai` plus any optional `taiList` members.
-pub fn availability_entries(doc: &serde_json::Value) -> Vec<(Vec<Tai>, Vec<SNssai>)> {
-    let mut result = Vec::new();
-    let Some(entries) = doc
-        .get("supportedNssaiAvailabilityData")
-        .and_then(|v| v.as_array())
-    else {
-        return result;
-    };
-    for entry in entries {
-        let mut tais = Vec::new();
-        if let Some(tai) = entry.get("tai").and_then(tai_from_json) {
-            tais.push(tai);
-        }
-        if let Some(extra) = entry.get("taiList").and_then(|v| v.as_array()) {
-            tais.extend(extra.iter().filter_map(tai_from_json));
-        }
-        let snssais: Vec<SNssai> = entry
-            .get("supportedSnssaiList")
-            .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().filter_map(snssai_from_json).collect())
-            .unwrap_or_default();
-        result.push((tais, snssais));
-    }
-    result
-}
-
-/// Build a derived NssaiAvailabilityInfo (flattened lists) from a stored doc.
+/// Build a derived NssaiAvailabilityInfo from a stored doc.
 pub fn availability_info_from_doc(nf_id: &str, doc: serde_json::Value) -> NssaiAvailabilityInfo {
+    let entries = availability::entries(&doc);
     let mut supported = Vec::new();
-    let mut tais = Vec::new();
-    for (entry_tais, entry_snssais) in availability_entries(&doc) {
-        for t in entry_tais {
-            if !tais.iter().any(|x| tai_eq(x, &t)) {
-                tais.push(t);
-            }
-        }
-        for s in entry_snssais {
-            if !supported.contains(&s) {
-                supported.push(s);
-            }
+    for s in entries.iter().flat_map(|e| &e.snssais) {
+        if !supported.contains(s) {
+            supported.push(s.clone());
         }
     }
     NssaiAvailabilityInfo {
         nf_id: nf_id.to_string(),
         supported_snssai_list: supported,
-        tai_list: tais,
+        entries,
         doc,
     }
 }
@@ -783,13 +744,19 @@ impl NssfContext {
 
     // NSSAI Availability management (B24.4)
 
-    pub fn set_nssai_availability(&self, nf_id: &str, info: NssaiAvailabilityInfo) {
-        {
-            if let Ok(mut avail) = self.nssai_availability.write() {
-                avail.insert(nf_id.to_string(), info);
-            }
-        }
+    /// Stores the document of `nf_id` and returns the one it replaces.
+    pub fn set_nssai_availability(
+        &self,
+        nf_id: &str,
+        info: NssaiAvailabilityInfo,
+    ) -> Option<NssaiAvailabilityInfo> {
+        let old = self
+            .nssai_availability
+            .write()
+            .ok()
+            .and_then(|mut avail| avail.insert(nf_id.to_string(), info));
         self.persist();
+        old
     }
 
     pub fn get_nssai_availability(&self, nf_id: &str) -> Option<NssaiAvailabilityInfo> {
@@ -797,15 +764,14 @@ impl NssfContext {
         avail.get(nf_id).cloned()
     }
 
-    pub fn remove_nssai_availability(&self, nf_id: &str) -> bool {
-        let removed = {
-            if let Ok(mut avail) = self.nssai_availability.write() {
-                avail.remove(nf_id).is_some()
-            } else {
-                false
-            }
-        };
-        if removed {
+    /// Removes the document of `nf_id` and returns it.
+    pub fn remove_nssai_availability(&self, nf_id: &str) -> Option<NssaiAvailabilityInfo> {
+        let removed = self
+            .nssai_availability
+            .write()
+            .ok()
+            .and_then(|mut avail| avail.remove(nf_id));
+        if removed.is_some() {
             self.persist();
         }
         removed
@@ -894,9 +860,9 @@ impl NssfContext {
         self.subscriptions.read().map(|s| s.len()).unwrap_or(0)
     }
 
-    /// Subscriptions whose TAI list intersects `affected_tais`
-    /// (a subscription with an empty TAI list matches everything).
-    pub fn subscriptions_matching(&self, affected_tais: &[Tai]) -> Vec<NssfSubscription> {
+    /// Subscriptions whose area overlaps `changed`
+    /// (a subscription that names no area matches everything).
+    pub fn subscriptions_matching(&self, changed: &Area) -> Vec<NssfSubscription> {
         // #94: an EXPIRED subscription never matches. Before this the filter
         // looked only at `tai_list`, so a subscription kept receiving
         // notifications for as long as the process lived, however long ago its
@@ -908,12 +874,7 @@ impl NssfContext {
             .map(|subs| {
                 subs.values()
                     .filter(|s| !s.is_expired_at(now))
-                    .filter(|s| {
-                        s.tai_list.is_empty()
-                            || s.tai_list
-                                .iter()
-                                .any(|st| affected_tais.iter().any(|at| tai_eq(st, at)))
-                    })
+                    .filter(|s| s.area.is_empty() || s.area.overlaps(changed))
                     .cloned()
                     .collect()
             })
@@ -1072,19 +1033,29 @@ impl NssfContext {
         }
     }
 
-    /// Per-PLMN S-NSSAI restrictions for a given TAI
-    /// (TS 29.531 §5.3.2.2 / §6.2.6.2.4). Returns an empty `Vec` when no
-    /// restrictions are configured. The `_tai` parameter is accepted for
-    /// future per-TA scoping; the current implementation uses the global
-    /// per-PLMN map (TAI-scoped restrictions are not yet config-driven).
-    pub fn restricted_snssais_for_tai(&self, _tai: &Tai) -> Vec<(PlmnId, Vec<SNssai>)> {
-        self.per_plmn_snssai_restrictions
+    /// The S-NSSAI restrictions of every home PLMN (TS 29.531 §6.2.6.2.5). They are
+    /// configured for the whole serving PLMN, so they hold in each tracking area.
+    pub fn plmn_snssai_restrictions(&self) -> Vec<(PlmnId, Vec<SNssai>)> {
+        let mut all: Vec<(PlmnId, Vec<SNssai>)> = self
+            .per_plmn_snssai_restrictions
             .read()
             .map(|m| {
                 m.iter()
                     .map(|((mcc, mnc), snssais)| (PlmnId::new(mcc, mnc), snssais.clone()))
                     .collect()
             })
+            .unwrap_or_default();
+        all.sort_by(|(a, _), (b, _)| (&a.mcc, &a.mnc).cmp(&(&b.mcc, &b.mnc)));
+        all
+    }
+
+    /// The S-NSSAIs of the serving PLMN that are closed for UEs of `home`
+    /// (TS 23.501 §5.15.8).
+    pub fn restricted_snssais_for_home(&self, home: &PlmnId) -> Vec<SNssai> {
+        self.per_plmn_snssai_restrictions
+            .read()
+            .ok()
+            .and_then(|m| m.get(&(home.mcc.clone(), home.mnc.clone())).cloned())
             .unwrap_or_default()
     }
 
@@ -1097,12 +1068,10 @@ impl NssfContext {
         let mut result: Vec<SNssai> = Vec::new();
         if let Ok(avail) = self.nssai_availability.read() {
             for info in avail.values() {
-                for (entry_tais, entry_snssais) in availability_entries(&info.doc) {
-                    if entry_tais.iter().any(|t| tai_eq(t, tai)) {
-                        for snssai in entry_snssais {
-                            if !result.contains(&snssai) {
-                                result.push(snssai);
-                            }
+                for entry in info.entries.iter().filter(|e| e.area.contains(tai)) {
+                    for snssai in &entry.snssais {
+                        if !result.contains(snssai) {
+                            result.push(snssai.clone());
                         }
                     }
                 }
@@ -1350,7 +1319,8 @@ mod tests {
         let sub = NssfSubscription {
             subscription_id: "sub-1909".to_string(),
             nf_nssai_availability_uri: "http://127.0.0.1:9/cb".to_string(),
-            tai_list: Vec::new(),
+            area: Area::default(),
+            onssai: false,
             event: "SNSSAI_STATUS_CHANGE_REPORT".to_string(),
             expiry: None,
             accepted_events: Vec::new(),
@@ -1383,7 +1353,8 @@ mod tests {
         let sub = NssfSubscription {
             subscription_id: "sub-1".to_string(),
             nf_nssai_availability_uri: "http://127.0.0.1:9999/cb".to_string(),
-            tai_list: vec![tai.clone()],
+            area: Area::of(std::slice::from_ref(&tai)),
+            onssai: false,
             event: "SNSSAI_STATUS_CHANGE_REPORT".to_string(),
             expiry: None,
             accepted_events: Vec::new(),
@@ -1397,14 +1368,15 @@ mod tests {
 
         // Matching: same TAI matches, different TAC does not
         assert_eq!(
-            ctx.subscriptions_matching(std::slice::from_ref(&tai)).len(),
+            ctx.subscriptions_matching(&Area::of(std::slice::from_ref(&tai)))
+                .len(),
             1
         );
         let other = Tai {
             plmn_id: PlmnId::new("999", "70"),
             tac: 999,
         };
-        assert!(ctx.subscriptions_matching(&[other]).is_empty());
+        assert!(ctx.subscriptions_matching(&Area::of(&[other])).is_empty());
 
         assert!(ctx.subscription_remove("sub-1"));
         assert!(!ctx.subscription_remove("sub-1"));
@@ -1438,13 +1410,23 @@ mod tests {
             }]
         });
 
+        // #2988: 000200-0002ff besides the one area.
+        let with_range = serde_json::json!({
+            "taiList": [tai_to_json(&tai)],
+            "taiRangeList": [{
+                "plmnId": {"mcc": "999", "mnc": "70"},
+                "tacRangeList": [{"pattern": "^0002[0-9a-fA-F]{2}$"}, {"pattern": "^00030(1|3)$"}]
+            }]
+        });
+
         // First lifetime: subscribe + set availability, then drop the context.
         {
             let ctx = NssfContext::with_state_path(&path);
             ctx.subscription_add(NssfSubscription {
                 subscription_id: "sub-restart".to_string(),
                 nf_nssai_availability_uri: "http://amf:9999/cb".to_string(),
-                tai_list: vec![tai.clone()],
+                area: Area::from_json(&with_range).0,
+                onssai: true,
                 event: "SNSSAI_STATUS_CHANGE_REPORT".to_string(),
                 expiry: Some("2030-01-01T00:00:00Z".to_string()),
                 accepted_events: Vec::new(),
@@ -1469,12 +1451,16 @@ mod tests {
             assert_eq!(sub.event, "SNSSAI_STATUS_CHANGE_REPORT");
             assert_eq!(sub.expiry.as_deref(), Some("2030-01-01T00:00:00Z"));
             assert_eq!(sub.amf_id.as_deref(), Some("amf-1"));
-            assert_eq!(sub.tai_list.len(), 1);
-            assert_eq!(sub.tai_list[0].tac, 200);
-            assert_eq!(sub.tai_list[0].plmn_id.mcc, "999");
+            assert!(sub.onssai);
+            assert!(sub.area.contains(&tai));
+            for (tac, inside) in [(0x1ff, false), (0x2ff, true), (0x301, true), (0x302, false)] {
+                let other = Tai { tac, ..tai.clone() };
+                assert_eq!(sub.area.contains(&other), inside, "{tac:06x}");
+            }
             // TAI matching still works after restore.
             assert_eq!(
-                ctx.subscriptions_matching(std::slice::from_ref(&tai)).len(),
+                ctx.subscriptions_matching(&Area::of(std::slice::from_ref(&tai)))
+                    .len(),
                 1
             );
             // Availability data was retained and is reconstructible.
@@ -1498,7 +1484,8 @@ mod tests {
             ctx.subscription_add(NssfSubscription {
                 subscription_id: "sub-x".to_string(),
                 nf_nssai_availability_uri: "http://amf:1/cb".to_string(),
-                tai_list: vec![],
+                area: Area::default(),
+                onssai: false,
                 event: "SNSSAI_STATUS_CHANGE_REPORT".to_string(),
                 expiry: None,
                 accepted_events: Vec::new(),
@@ -1526,7 +1513,8 @@ mod tests {
         ctx.subscription_add(NssfSubscription {
             subscription_id: "s".to_string(),
             nf_nssai_availability_uri: "http://a/cb".to_string(),
-            tai_list: vec![],
+            area: Area::default(),
+            onssai: false,
             event: "E".to_string(),
             expiry: None,
             accepted_events: Vec::new(),
@@ -1552,8 +1540,7 @@ mod tests {
                 }
             ]
         });
-        let entries = availability_entries(&doc);
-        assert_eq!(entries.len(), 2);
+        assert_eq!(availability::entries(&doc).len(), 2);
 
         // get_supported_snssai_for_tai must NOT flatten across TAs
         let mut ctx = NssfContext::new();

@@ -18,6 +18,22 @@ spec:
       port: 9090
       targetPort: 9090
 ---
+# udrd's state file (#2965), on the default StorageClass as MongoDB's claim.
+# ReadWriteOnce: one node mounts it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: udr-state
+  namespace: nextg-system
+  labels:
+    app.kubernetes.io/name: udr
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -27,7 +43,12 @@ metadata:
     app.kubernetes.io/name: udr
     app.kubernetes.io/part-of: nextgcore
 spec:
+  # One udrd writes the state file, and the old pod is gone before the new one
+  # mounts the claim (#2965). Do not scale this Deployment.
   replicas: 1
+  strategy:
+    type: Recreate
+    rollingUpdate: null
   selector:
     matchLabels:
       app.kubernetes.io/name: udr
@@ -135,6 +156,11 @@ spec:
                   fieldPath: status.podIP
             - name: RUST_BACKTRACE
               value: "1"
+            # #2965: AMF and SMF registrations, policy, application and exposure
+            # data and the change subscriptions survive a restart. Without it udrd
+            # keeps them in memory only, and warns at start.
+            - name: NEXTGCORE_UDR_STATE_FILE
+              value: /var/lib/nextgcore/udr-state.json
           resources:
             requests:
               cpu: 50m
@@ -153,6 +179,9 @@ spec:
               readOnly: true
             - name: logs
               mountPath: /var/log/nextgcore
+            # Writable by the image's non-root user through the pod's fsGroup.
+            - name: udr-state
+              mountPath: /var/lib/nextgcore
           # 503 while it waits for MongoDB (#2964). On the metrics port: the kubelet
           # speaks HTTP/1.1, the SBI listener HTTP/2 only.
           readinessProbe:
@@ -180,3 +209,6 @@ spec:
           emptyDir: {}
         - name: logs
           emptyDir: {}
+        - name: udr-state
+          persistentVolumeClaim:
+            claimName: udr-state

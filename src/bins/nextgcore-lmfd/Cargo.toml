@@ -37,6 +37,8 @@ ctrlc.workspace = true
 # #2099: `owner_binding::seed_nf_type_for_test`, the NRF stand-in for the
 # verified-NF-type rule. Dev-only.
 nextgcore-sbi = { workspace = true, features = ["test-support"] }
+# #3096: the capturing logger, to assert that no log line names a subscriber.
+nextgcore-core = { workspace = true, features = ["test-log"] }
 proptest.workspace = true
 p256 = { workspace = true, features = ["ecdsa"] }
 base64.workspace = true

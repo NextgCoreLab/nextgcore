@@ -1,0 +1,9 @@
+# The configuration of the UDR of ausf-verify: no NRF. It reads the subscriber from the database
+# of the demo base (DB_URI) and keeps the authentication results in its memory.
+udr:
+  sbi:
+    server:
+      - address: 127.0.0.1
+        port: 7779
+    oauth2:
+      require: false

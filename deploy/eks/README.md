@@ -91,7 +91,7 @@ platform's hooks.
 
 | Platform | Registry default | MongoDB default | Namespace |
 |---|---|---|---|
-| `eks` | the account's ECR (needs the aws CLI and credentials) | gp3 PVC (`EPHEMERAL_STORAGE=auto`) | created, Pod Security label |
+| `eks` | the account's ECR (needs the aws CLI and credentials) | gp3 PVCs (`EPHEMERAL_STORAGE=auto`) | created, Pod Security label |
 | `kind` | `localhost:5002` (no aws) | emptyDir (`EPHEMERAL_STORAGE=true`) | created, Pod Security label |
 | `openshift` | the cluster's internal registry, `REPO_PREFIX` the project | emptyDir (`EPHEMERAL_STORAGE=true`) | the project (`OPENSHIFT_PROJECT`), given: never created, labelled or deleted |
 
@@ -692,6 +692,26 @@ amfd reaches the new pod because it follows the SMF's `nfInstanceId`, which
 `NEXTGCORE_SMF_INSTANCE_ID` pins, to the pod's new IP. It does not keep dialling
 the IP where the session was created.
 
+## UDR state file
+
+udrd keeps the AMF and SMF registrations, policy, application and exposure data
+and the change subscriptions in `NEXTGCORE_UDR_STATE_FILE`
+(`/var/lib/nextgcore/udr-state.json`), and reads them back at start (#2965).
+Without them it answers 404 for every registered UE until that UE registers
+again, and data provisioned over the API is gone. The subscriber records are in
+MongoDB either way.
+
+`k8s/manifests/udr.yaml` mounts the PersistentVolumeClaim `udr-state`
+(ReadWriteOnce, 1Gi) there, on `gp3` in these profiles. It follows MongoDB's
+storage: with `EPHEMERAL_STORAGE=true`, the default on kind and OpenShift, it is an
+`emptyDir`. That survives a restart of the container, not of the pod.
+
+One udrd writes the file: one replica, strategy `Recreate`. Do not scale the
+Deployment. What the section below says about `kubectl delete pod` and
+`ReadWriteOncePod` holds here too. The first deploy with this replaces the udr
+pod, which starts with no state once more. To run without it, take the variable
+out in an overlay; udrd then warns at start.
+
 ## UDM durable state (optional, off by default)
 
 By default udmd keeps its SDM subscriptions, its am-data subscriptions at the UDR
@@ -754,10 +774,11 @@ yourself if the state should go. `auto` refuses a udm Deployment that a hand
 `kubectl patch` gave the env or a `udm-state` volume this script did not render.
 Remove the patch, or set the mode explicitly.
 
-CI renders all of this offline (`deploy/check_udm_state_volume.py`): the base and
+CI renders all of this offline (`deploy/check_nf_state_volume.py`): the base and
 the default profiles carry no state volume, mount or env, and each mode carries
 all three, for `k8s/`, the 5g and 6g profiles, and the Helm chart
-(`udm.durableState`, see `deploy/helm/nextgcore/README.md`).
+(`udm.durableState`, see `deploy/helm/nextgcore/README.md`). The same script checks
+the UDR's file, which is on in all of them.
 
 ## Known limitations
 

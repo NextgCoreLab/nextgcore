@@ -267,6 +267,13 @@ pub struct RegistrationSliceInfo {
     pub default_configured_ind: bool,
     /// mappingOfNssai: (servingSnssai, homeSnssai)
     pub mapping_of_nssai: Vec<(SNssai, SNssai)>,
+    /// `subscribedNsSrgList` of each subscribed S-NSSAI that has one (TS 23.501 §5.15.12).
+    pub nssrg: Vec<(SNssai, Vec<String>)>,
+    /// `ueSupNssrgInd`: the UE knows the groups itself.
+    pub ue_supports_nssrg: bool,
+    /// `suppressNssrgInd`: the UDM wants a UE that does not know them to have all of its
+    /// subscribed S-NSSAIs in the Configured NSSAI.
+    pub suppress_nssrg: bool,
     /// `allowedNssaiCurrentAccess.accessType` from the request, i.e. the access
     /// the UE is currently on (TS 29.531 `SliceInfoForRegistration`).
     ///
@@ -298,6 +305,8 @@ pub struct RegistrationContextSnapshot {
     /// answer to "supported in the serving PLMN"; `per_nf_support` is not (see
     /// the `configuredNssai` derivation below).
     pub plmn_snssai_restriction: Option<Vec<SNssai>>,
+    /// S-NSSAIs of this PLMN that are closed for the home PLMN of the UE.
+    pub restricted_for_home: Vec<SNssai>,
 }
 
 /// Result of registration-scenario slice authorization
@@ -335,6 +344,11 @@ pub struct RegistrationSelection {
 ///   by what individual AMFs happen to have reported as available.
 /// - requested-but-unsubscribed -> rejectedNssaiInPlmn;
 ///   subscribed-but-unavailable-in-TA -> rejectedNssaiInTa.
+/// - an S-NSSAI that is closed for the home PLMN of the UE is rejected in the PLMN and is
+///   not configured (TS 23.501 §5.15.8, #2993). The operator closes it in the whole PLMN.
+/// - with NSSRG information the allowed S-NSSAIs have a group in common, the ones the UE
+///   named first going first (TS 23.501 §5.15.12.1, #2989). One that does not fit is in no
+///   rejected list: it can be had alone, and the UE learns from the Configured NSSAI.
 /// - If the requesting AMF (nf-id) reported availability that cannot serve
 ///   the allowed NSSAI while other AMFs can, targetAmfSet/candidateAmfList
 ///   are populated for AMF re-selection.
@@ -403,13 +417,45 @@ pub fn nssf_nsselection_handle_registration(
         .map(|(s, _)| s.clone())
         .collect();
 
-    // One pass of the two authorization filters over a candidate set:
+    // The groups of an S-NSSAI, by either of its two spellings; `None` when it has none.
+    let groups_of = |s: &SNssai| -> Option<&Vec<String>> {
+        let find = |s: &SNssai| info.nssrg.iter().find(|(n, _)| n == s).map(|(_, g)| g);
+        mapped(s).and_then(|home| find(&home)).or_else(|| find(s))
+    };
+    // TS 23.501 §5.15.12.1: with NSSRG information "the Allowed NSSAI for the UE can only
+    // include S-NSSAIs which share a common NSSRG". A subscribed S-NSSAI without a group
+    // next to others that have one is against the same clause and shares none.
+    let with_common_group = |candidates: Vec<SNssai>| -> Vec<SNssai> {
+        if info.nssrg.is_empty() {
+            return candidates;
+        }
+        let mut common: Option<Vec<String>> = None;
+        candidates
+            .into_iter()
+            .filter(|s| {
+                let Some(groups) = groups_of(s) else {
+                    return false;
+                };
+                let shared: Vec<String> = match &common {
+                    None => groups.clone(),
+                    Some(c) => c.iter().filter(|g| groups.contains(g)).cloned().collect(),
+                };
+                let fits = !shared.is_empty();
+                if fits {
+                    common = Some(shared);
+                }
+                fits
+            })
+            .collect()
+    };
+
+    // One pass of the authorization filters over a candidate set:
     // (allowed, rejected in the PLMN = not subscribed, rejected in the TA).
     let permit = |candidates: &[SNssai]| -> (Vec<SNssai>, Vec<SNssai>, Vec<SNssai>) {
         let mut allowed: Vec<SNssai> = Vec::new();
         let mut rejected_in_plmn: Vec<SNssai> = Vec::new();
         for c in candidates {
-            if is_subscribed(c) {
+            if is_subscribed(c) && !snapshot.restricted_for_home.contains(c) {
                 if !allowed.contains(c) {
                     allowed.push(c.clone());
                 }
@@ -425,7 +471,7 @@ pub fn nssf_nsselection_handle_registration(
             allowed = in_ta;
             rejected_in_ta = out_of_ta;
         }
-        (allowed, rejected_in_plmn, rejected_in_ta)
+        (with_common_group(allowed), rejected_in_plmn, rejected_in_ta)
     };
 
     // Candidate set: the Requested NSSAI, or the default-marked Subscribed
@@ -480,7 +526,27 @@ pub fn nssf_nsselection_handle_registration(
     // (TS 24.501 Annex C.1), so that consequence outlives the report that caused
     // it. It is also what made a passing nssfd suite order-dependent: a sibling
     // test's availability document decided this member.
+    //
+    // #2989: a UE that does not know the groups gets only "the S-NSSAIs sharing all the
+    // NSSRG values of the default S-NSSAI(s)" (TS 23.501 §5.15.12.2), unless the UDM says
+    // otherwise.
+    let required_groups: Vec<&String> = if info.ue_supports_nssrg || info.suppress_nssrg {
+        Vec::new()
+    } else {
+        default_marked
+            .iter()
+            .filter_map(groups_of)
+            .flatten()
+            .collect()
+    };
     for s in &subscribed {
+        let fits_default = default_marked.contains(s)
+            || required_groups
+                .iter()
+                .all(|g| groups_of(s).is_some_and(|groups| groups.contains(g)));
+        if !fits_default || snapshot.restricted_for_home.contains(s) {
+            continue;
+        }
         let applicable_in_plmn = match &snapshot.plmn_snssai_restriction {
             Some(configured) => configured.contains(s),
             None => true,

@@ -107,7 +107,7 @@ check "an ECR REGISTRY: aws checks the credentials, the prompt keeps that regist
 # PLATFORM (lib/platform.sh): kind's defaults, eks the default.
 run "${T}/bin" PLATFORM=kind STUB_AWS_FAIL=1
 check "PLATFORM=kind: aws never runs; the prompt shows kind, localhost:5002 and an emptyDir" \
-  '[[ ${rc} == 0 && ! -s ${T}/aws.log ]] && grep -q "platform       : kind$" "${T}/out" && grep -q "registry       : localhost:5002/nextg$" "${T}/out" && grep -q "mongo storage  : emptyDir" "${T}/out" && grep -qx "aborted." "${T}/out"'
+  '[[ ${rc} == 0 && ! -s ${T}/aws.log ]] && grep -q "platform       : kind$" "${T}/out" && grep -q "registry       : localhost:5002/nextg$" "${T}/out" && grep -q "mongo and UDR  : emptyDir" "${T}/out" && grep -qx "aborted." "${T}/out"'
 run "${T}/bin" PLATFORM=kind REGISTRY=210987654321.dkr.ecr.eu-west-1.amazonaws.com
 check "PLATFORM=kind with an ECR REGISTRY: aws checks the credentials" \
   '[[ ${rc} == 0 ]] && grep -q "^sts get-caller-identity" "${T}/aws.log" && grep -q "registry       : 210987654321.dkr.ecr.eu-west-1.amazonaws.com/nextg$" "${T}/out"'
