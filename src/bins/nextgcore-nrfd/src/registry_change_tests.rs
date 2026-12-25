@@ -77,6 +77,55 @@ async fn an_update_never_brings_a_deregistered_nf_back() {
     assert_eq!(patch(id, json!([])).await.status, 404);
 }
 
+/// #2707: discovery, profile retrieval and a subscription each take the consumer's
+/// features, and the NRF names its own.
+#[tokio::test]
+async fn the_service_map_feature_is_taken_from_the_request() {
+    let id = "27070000-0000-4000-8000-000000000001";
+    let service = json!({"serviceInstanceId": "s", "serviceName": "svc-2707"});
+    register(id, json!({"nfServiceList": {"s": service}})).await;
+    let discovered = |features: &'static str| async move {
+        let mut request = SbiRequest::get("/nnrf-disc/v1/nf-instances");
+        for (name, value) in [
+            ("target-nf-type", "AF"),
+            ("requester-nf-type", "NEF"),
+            ("service-names", "svc-2707"),
+            ("requester-features", features),
+        ] {
+            request.http.set_param(name, value);
+        }
+        let body: Value = handle_nf_discover(&request)
+            .await
+            .json_body()
+            .expect("JSON");
+        assert_eq!(body["nrfSupportedFeatures"], "20");
+        body["nfInstances"][0].clone()
+    };
+    let retrieved = |features: &'static str| async move {
+        let mut request = SbiRequest::get(format!("/nnrf-nfm/v1/nf-instances/{id}"));
+        request.http.set_param("requester-features", features);
+        let answer = handle_nf_profile_retrieval(id, &request).await;
+        answer.json_body::<Value>().expect("JSON")
+    };
+    // The feature has another number in each service: 6 and 1.
+    for (profile, as_map) in [
+        (discovered("20").await, true),
+        (discovered("1").await, false),
+        (discovered("").await, false),
+        (retrieved("1").await, true),
+        (retrieved("20").await, false),
+    ] {
+        if as_map {
+            assert_eq!(profile["nfServiceList"], json!({"s": service}));
+            assert!(profile.get("nfServices").is_none());
+        } else {
+            assert_eq!(profile["nfServices"], json!([service]));
+            assert!(profile.get("nfServiceList").is_none());
+        }
+    }
+    assert_eq!(deregister(id).await, 204);
+}
+
 /// #2712: silence, a heartbeat, silence for good. One event for each step, in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_steps_of_a_silent_nf_are_told_in_order() {
@@ -103,6 +152,7 @@ async fn the_steps_of_a_silent_nf_are_told_in_order() {
         subscr_cond: Some(nextgcore_nrfd::nnrf_handler::SubscrCond::nf_instance_id(id)),
         validity_duration: 3600,
         req_notif_events: None,
+        service_map: false,
         notif_condition: None,
         owner: None,
     });
@@ -221,6 +271,7 @@ fn a_shipped_profile_shows_the_nf_to_the_nwdaf_and_opens_no_service() {
         subscr_cond: None,
         validity_duration: 3600,
         req_notif_events: None,
+        service_map: false,
         notif_condition: None,
         owner: None,
     };

@@ -711,10 +711,12 @@ pub fn parse_search_result(body: &[u8]) -> Vec<NfInstanceCandidate> {
                 .unwrap_or_else(|| "127.0.0.1".to_string());
 
             // Service-level fields: scheme, port, and apiPrefix come from
-            // nfServices[0].  Port is taken from the first ipEndPoints entry
+            // the first service.  Port is taken from the first ipEndPoints entry
             // whose transport is TCP (case-insensitive); falls back to [0].
-            let service_array = inst.get("nfServices").and_then(|v| v.as_array());
-            let first_service = service_array.and_then(|s| s.first());
+            // The services come as a map when the consumer's requester-features, which
+            // the SCP passes on, have "Service-Map" (TS 29.510 Table 6.2.6.2.3-1 NOTE 10).
+            let registered = nextgcore_sbi::service_list::services_of(inst);
+            let first_service = registered.first().copied();
 
             let scheme = service_scheme(first_service);
             let prefix = service_prefix(first_service);
@@ -722,23 +724,20 @@ pub fn parse_search_result(body: &[u8]) -> Vec<NfInstanceCandidate> {
 
             // Every registered service, with ITS OWN endpoint, so the SCP can
             // address the requested one (TS 29.510 §6.2.6.2).
-            let services: Vec<NfServiceEndpoint> = service_array
-                .map(|arr| {
-                    arr.iter()
-                        .map(|svc| NfServiceEndpoint {
-                            service_name: svc
-                                .get("serviceName")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            versions: service_versions(svc),
-                            scheme: service_scheme(Some(svc)),
-                            port: service_port(Some(svc)),
-                            prefix: service_prefix(Some(svc)),
-                        })
-                        .collect()
+            let services: Vec<NfServiceEndpoint> = registered
+                .iter()
+                .map(|svc| NfServiceEndpoint {
+                    service_name: svc
+                        .get("serviceName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    versions: service_versions(svc),
+                    scheme: service_scheme(Some(svc)),
+                    port: service_port(Some(svc)),
+                    prefix: service_prefix(Some(svc)),
                 })
-                .unwrap_or_default();
+                .collect();
 
             let priority = inst.get("priority").and_then(|v| v.as_u64()).unwrap_or(50) as u16;
             let capacity = inst.get("capacity").and_then(|v| v.as_u64()).unwrap_or(100) as u16;
@@ -1418,6 +1417,34 @@ mod tests {
         // The profile-level fallback fields still mirror nfServices[0].
         assert_eq!(candidates[0].port, 8080);
         assert_eq!(candidates[0].prefix, "/uecm");
+    }
+
+    /// #2707: the NRF answers with the map `nfServiceList` alone when the consumer's
+    /// requester-features have "Service-Map". Each service keeps its own endpoint.
+    #[test]
+    fn a_service_map_gives_the_same_endpoints_as_the_array() {
+        let array = multi_service_udm();
+        let mut map: serde_json::Value = serde_json::from_slice(&array).expect("JSON");
+        let profile = &mut map["nfInstances"][0];
+        let mut services = profile["nfServices"].as_array().expect("array").clone();
+        for (i, service) in services.iter_mut().enumerate() {
+            service["serviceInstanceId"] = serde_json::json!(format!("s{i}"));
+        }
+        nextgcore_sbi::service_list::set_services(profile, services, true);
+        assert!(profile.get("nfServices").is_none());
+        let candidates = parse_search_result(map.to_string().as_bytes());
+        for (name, scheme, port, prefix) in [
+            ("nudm-uecm", UriScheme::Http, 8080, "/uecm"),
+            ("nudm-sdm", UriScheme::Https, 8443, "/sdm"),
+        ] {
+            let chosen =
+                select_nf_service_endpoint(&candidates, Some(name), Some("v1")).expect("selected");
+            assert_eq!(
+                (chosen.scheme, chosen.port, chosen.prefix.as_str()),
+                (scheme, port, prefix),
+                "{name}"
+            );
+        }
     }
 
     /// scpd-#207 acceptance: with a two-service producer on differing ports and

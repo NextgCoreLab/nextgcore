@@ -6,10 +6,12 @@ use crate::nnrf_build::{Notification, NotificationEventType};
 use crate::nnrf_handler::{
     same_nf_set_id, NfProfile, SubscrCond, SubscrCondKind, SubscriptionData,
 };
+use crate::selection::{covers, listed_slices, plmn_eq};
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::message::SbiRequest;
 use nextgcore_sbi::oauth::OAuth2Client;
 use nextgcore_sbi::security::{sbi_client_config_for_profile, SbiProfile};
+use nextgcore_sbi::service_list::services_of;
 use nextgcore_sbi::types::{NfType, UriScheme};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -540,16 +542,10 @@ fn subscr_cond_matches(cond: &SubscrCond, nf: &NfProfile) -> bool {
         // NetworkSliceCond: snssaiList is mandatory; nsiList, when present, is
         // an additional constraint rather than an alternative.
         SubscrCondKind::NetworkSlice => {
-            let snssai_ok = match (
-                cond.obj_list_at("snssaiList"),
-                doc.get("sNssais").and_then(|v| v.as_array()),
-            ) {
-                (Some(wanted), Some(held)) => {
-                    wanted.iter().any(|w| held.iter().any(|h| snssai_eq(w, h)))
-                }
-                _ => false,
-            };
-            if !snssai_ok {
+            if !cond
+                .obj_list_at("snssaiList")
+                .is_some_and(|wanted| lists_a_slice(doc, wanted))
+            {
                 return false;
             }
             match cond.str_list_at("nsiList") {
@@ -594,19 +590,15 @@ fn subscr_cond_matches(cond: &SubscrCond, nf: &NfProfile) -> bool {
         // additional constraint.
         SubscrCondKind::NfServiceSet => {
             let service_set_ok = cond.str_at("nfServiceSetId").is_some_and(|want| {
-                doc.get("nfServices")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|services| {
-                        services.iter().any(|s| {
-                            s.get("nfServiceSetIdList")
-                                .and_then(|v| v.as_array())
-                                .is_some_and(|ids| {
-                                    ids.iter()
-                                        .filter_map(|id| id.as_str())
-                                        .any(|id| same_nf_set_id(id, want))
-                                })
+                services_of(doc).into_iter().any(|s| {
+                    s.get("nfServiceSetIdList")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|ids| {
+                            ids.iter()
+                                .filter_map(|id| id.as_str())
+                                .any(|id| same_nf_set_id(id, want))
                         })
-                    })
+                })
             });
             if !service_set_ok {
                 return false;
@@ -669,15 +661,8 @@ fn subscr_cond_matches(cond: &SubscrCond, nf: &NfProfile) -> bool {
                 }
             }
             if let Some(wanted) = cond.obj_list_at("snssaiList") {
-                if !wanted.is_empty() {
-                    let held = doc
-                        .get("sNssais")
-                        .and_then(|v| v.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    if !wanted.iter().any(|w| held.iter().any(|h| snssai_eq(w, h))) {
-                        return false;
-                    }
+                if !wanted.is_empty() && !lists_a_slice(doc, wanted) {
+                    return false;
                 }
             }
             serving_area_matches(cond, info)
@@ -687,15 +672,8 @@ fn subscr_cond_matches(cond: &SubscrCond, nf: &NfProfile) -> bool {
         // time, so only snssaiList and the serving area reach here.
         SubscrCondKind::Nef => {
             if let Some(wanted) = cond.obj_list_at("snssaiList") {
-                if !wanted.is_empty() {
-                    let held = doc
-                        .get("sNssais")
-                        .and_then(|v| v.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    if !wanted.iter().any(|w| held.iter().any(|h| snssai_eq(w, h))) {
-                        return false;
-                    }
+                if !wanted.is_empty() && !lists_a_slice(doc, wanted) {
+                    return false;
                 }
             }
             serving_area_matches(cond, info)
@@ -728,6 +706,12 @@ fn subscr_cond_matches(cond: &SubscrCond, nf: &NfProfile) -> bool {
             serving_area_matches(cond, info)
         }
     }
+}
+
+/// Whether the profile lists one of the slices `wanted`, in any PLMN.
+fn lists_a_slice(doc: &serde_json::Value, wanted: &[serde_json::Value]) -> bool {
+    listed_slices(doc, &[])
+        .is_some_and(|held| wanted.iter().any(|w| held.iter().any(|h| covers(h, w))))
 }
 
 /// `taiList` / `taiRangeList` narrowing against an `*Info` container's own
@@ -826,23 +810,6 @@ fn profile_nf_set_ids(doc: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// PLMN equality on the significant members (TS 29.571 `PlmnId`: mcc + mnc).
-///
-/// Compared member-by-member rather than by whole-value equality so an
-/// insignificant difference — a `nid` on one side, a differing key order, an
-/// explicit `null` — cannot make two identical PLMNs compare unequal.
-fn plmn_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-    let member = |v: &serde_json::Value, k: &str| {
-        v.get(k)
-            .and_then(|x| x.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_default()
-    };
-    !member(a, "mcc").is_empty()
-        && member(a, "mcc") == member(b, "mcc")
-        && member(a, "mnc") == member(b, "mnc")
-}
-
 /// GUAMI equality (TS 29.571 `Guami`: plmnId + amfId).
 /// #2035: the `amfInfo.guamiList` entries of an NF profile document. The
 /// `backupInfoAmfFailure` / `backupInfoAmfRemoval` lists are other members and
@@ -862,23 +829,6 @@ fn guami_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
         (Some(pa), Some(pb)) => {
             plmn_eq(pa, pb) && !amf_id(a).is_empty() && amf_id(a).eq_ignore_ascii_case(amf_id(b))
         }
-        _ => false,
-    }
-}
-
-/// S-NSSAI equality (TS 29.571 `Snssai`: sst + optional sd).
-///
-/// An absent `sd` and an `sd` of `"ffffff"` both mean "no slice differentiator"
-/// per TS 23.003, so they compare equal — otherwise a conformant subscriber
-/// spelling the default explicitly would never match a profile that omits it.
-fn snssai_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-    let sst = |v: &serde_json::Value| v.get("sst").and_then(|x| x.as_u64());
-    let sd = |v: &serde_json::Value| match v.get("sd").and_then(|x| x.as_str()) {
-        Some(s) if !s.eq_ignore_ascii_case("ffffff") => Some(s.to_ascii_lowercase()),
-        _ => None,
-    };
-    match (sst(a), sst(b)) {
-        (Some(x), Some(y)) => x == y && sd(a) == sd(b),
         _ => false,
     }
 }
@@ -1029,6 +979,7 @@ pub fn client_notify_cb(status: i32, response_status: Option<u16>) -> ClientNoti
 mod tests {
     use super::*;
     use crate::nnrf_handler::{PlmnId, SubscrCond};
+    use crate::selection::snssai_eq;
 
     fn create_test_profile() -> NfProfile {
         NfProfile {
@@ -1055,6 +1006,7 @@ mod tests {
             subscr_cond: nf_type_cond.map(SubscrCond::nf_type),
             validity_duration: 3600,
             req_notif_events: None,
+            service_map: false,
             notif_condition: None,
             owner: None,
         }
@@ -1080,6 +1032,7 @@ mod tests {
             subscr_cond: Some(cond(raw)),
             validity_duration: 3600,
             req_notif_events: None,
+            service_map: false,
             notif_condition: None,
             owner: None,
         }

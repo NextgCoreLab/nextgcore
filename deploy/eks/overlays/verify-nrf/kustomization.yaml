@@ -1,0 +1,29 @@
+# verify-nrf: what the NRF answers to NF discovery, for profiles that no NF of the demo base
+# registers. Not a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-nrf                     every case
+#   VERIFY_CASE=slices k8s/demo-check.sh verify-nrf     one of them (scenario.sh)
+#
+#   nrf.yaml           nrf-verify, a second NRF of the stock image, whose registry is
+#                      profiles.json. No NF uses it, and it uses none
+#   profiles.json      the NF profiles, in the form of the NRF's state file
+#   cases.txt          the requests and the answers
+#   seen.py            an answer in the last column of cases.txt
+#   scenario.sh        the run; see its header
+#   recorded.tsv       answers of a real NRF, for test-scenario.sh
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# No Service, no port, no privilege, no host path and no node change, so EKS, kind and
+# OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - nrf.yaml
+configMapGenerator:
+  - name: verify-nrf-profiles
+    files:
+      - profiles.json
+generatorOptions:
+  disableNameSuffixHash: true

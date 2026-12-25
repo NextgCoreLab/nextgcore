@@ -1,0 +1,69 @@
+# The NRF that verify-nrf asks. Its registry is profiles.json, loaded as its state file, so
+# the profiles need no NF, no certificate and no heartbeat (heartBeatTimer: 86400). It
+# listens on the pod's loopback only: scenario.sh runs curl in the pod.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nrf-verify
+  labels:
+    app.kubernetes.io/name: nrf-verify
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nrf-verify
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nrf-verify
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      containers:
+        - name: nrf
+          image: nextgcore-rust/nrf:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          # A copy, as the NRF writes its state file.
+          args:
+            - >-
+              cp /verify/profiles.json /state/nrf.json &&
+              exec nf-binary --sbi-addr 127.0.0.1
+              --state-file /state/nrf.json
+          env:
+            - name: NEXTGCORE_NRF_INSTANCE_ID
+              value: "6b1d7e3c-0000-4000-8000-0000000270f0"
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/nf-healthcheck"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: profiles
+              mountPath: /verify
+              readOnly: true
+            - name: state
+              mountPath: /state
+      volumes:
+        - name: profiles
+          configMap:
+            name: verify-nrf-profiles
+        - name: state
+          emptyDir: {}

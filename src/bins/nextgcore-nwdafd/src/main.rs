@@ -2542,6 +2542,7 @@ mod g21_strict_peer_tests {
             subscr_cond: None, // all NFs
             validity_duration: 3600,
             req_notif_events: None,
+            service_map: false,
             notif_condition: None,
             owner: None,
         });
@@ -3474,6 +3475,7 @@ mod callback_oauth2_1421_tests {
             subscr_cond: None,
             validity_duration: 3600,
             req_notif_events: None,
+            service_map: false,
             notif_condition: None,
             owner: None,
         }

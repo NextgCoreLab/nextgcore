@@ -27,6 +27,7 @@ fn subscription(id: &str, nf_type: Option<&str>, cond: Option<SubscrCond>) -> Su
         subscr_cond: cond,
         validity_duration: 3600,
         req_notif_events: None,
+        service_map: false,
         notif_condition: None,
         owner: None,
     }
@@ -90,15 +91,19 @@ fn the_authorization_attributes_are_not_sent() {
     let amf = subscription("s", Some("AMF"), None);
     let lists = json!({
         "allowedNfTypes": ["AMF"], "allowedPlmns": [{"mcc": "001", "mnc": "01"}],
-        "nfServices": [{"serviceName": "nsmf-pdusession", "priority": 1,
+        "nfServices": [{"serviceInstanceId": "0", "serviceName": "nsmf-pdusession",
+                        "priority": 1,
                         "allowedNfTypes": ["AMF"], "allowedNssais": [{"sst": 1}],
                         "allowedOperationsPerNfType": {"AMF": ["a"]}}],
-        "nfServiceList": {"1": {"serviceName": "nsmf-pdusession", "allowedNfTypes": ["AMF"]}},
+        "nfServiceList": {"1": {"serviceInstanceId": "1", "serviceName": "nsmf-pdusession",
+                                "allowedNfTypes": ["AMF"]}},
     });
     let listed = profile(lists);
     let body = told(None, Some(&listed), &amf);
     assert!(!body.to_string().contains("allowed"), "{body}");
-    assert_eq!(body["nfProfile"]["nfServices"][0]["priority"], 1);
+    let services = body["nfProfile"]["nfServices"].as_array().expect("array");
+    assert_eq!(services.len(), 2);
+    assert!(services.iter().any(|s| s["priority"] == 1), "{body}");
     // A change of these alone is not told, as the AMF may still see the NF.
     let wider = profile(json!({
         "allowedNfTypes": ["AMF", "PCF"], "nfServiceList": {"1": {"serviceName": "nsmf-pdusession"}}
@@ -107,6 +112,52 @@ fn the_authorization_attributes_are_not_sent() {
         "allowedNfTypes": ["AMF"], "nfServiceList": {"1": {"serviceName": "nsmf-pdusession"}}
     }));
     assert_eq!(told(Some(&narrow), Some(&wider), &amf), Value::Null);
+}
+
+/// #2707, TS 29.510 Table 6.1.6.2.16-1 NOTE 6.
+#[test]
+fn a_subscriber_gets_the_services_in_the_form_it_supports() {
+    let with = |port: u16| {
+        let service = json!({"serviceInstanceId": "s", "serviceName": "a", "port": port});
+        profile(json!({"nfServices": null, "nfServiceList": {"s": service}}))
+    };
+    let (old, new) = (with(1), with(2));
+    let array = subscription("s", Some("AMF"), None);
+    let mut map = array.clone();
+    map.service_map = true;
+    let as_array = told(Some(&old), Some(&new), &array)["nfProfile"].take();
+    assert_eq!(as_array["nfServices"][0]["port"], 2);
+    assert!(as_array.get("nfServiceList").is_none());
+    let as_map = told(Some(&old), Some(&new), &map)["nfProfile"].take();
+    assert_eq!(as_map["nfServiceList"]["s"]["port"], 2);
+    assert!(as_map.get("nfServices").is_none());
+
+    // The attributes to monitor are those of the form the subscriber gets.
+    for (subscriber, path, is_told) in [
+        (&array, "/nfServices", true),
+        (&array, "/nfServiceList", false),
+        (&map, "/nfServices", false),
+        (&map, "/nfServiceList/s/port", true),
+    ] {
+        let mut subscriber = subscriber.clone();
+        subscriber.notif_condition = Some(NotifCondition {
+            monitored_attributes: Some(vec![path.to_string()]),
+            unmonitored_attributes: None,
+        });
+        let body = told(Some(&old), Some(&new), &subscriber);
+        assert_eq!(
+            !body.is_null(),
+            is_told,
+            "{path} {}",
+            subscriber.service_map
+        );
+    }
+
+    let by_name = json!({"serviceName": "a"});
+    let mut by_name = subscription("s", Some("AMF"), SubscrCond::from_json(&by_name));
+    assert_eq!(told(None, Some(&new), &by_name)["event"], "NF_REGISTERED");
+    by_name.subscr_cond = SubscrCond::from_json(&json!({"serviceName": "b"}));
+    assert_eq!(told(None, Some(&new), &by_name), Value::Null);
 }
 
 #[test]

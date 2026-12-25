@@ -4,13 +4,15 @@
 use crate::metrics::observe_dropped_notifications;
 use crate::nnrf_build::{ConditionEvent, Notification, NotificationEventType, StatusEvent};
 use crate::nnrf_handler::{
-    nf_manager, visible_to, without_authorization_attributes, NfProfile, SubscriptionData,
+    nf_manager, visible_to, with_services_as, without_authorization_attributes, NfProfile,
+    SubscriptionData,
 };
 use crate::sbi_path::{
     send_status_notification, subscription_accepts_event, subscription_accepts_profile_changes,
     subscription_matches, NotifySendResult,
 };
 use serde_json::{json, Value};
+use std::cell::OnceCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -44,13 +46,13 @@ const WAITS: [Duration; 2] = [Duration::from_millis(500), Duration::from_secs(1)
 /// registry is held for the change, which keeps the events in order.
 pub fn status_changed(before: Option<&NfProfile>, after: Option<&NfProfile>, server_uri: &str) {
     let change = ProfileChange::new(before, after);
-    // The subscribers told of the same event get the same text.
-    let mut written: Vec<((NotificationEventType, Option<ConditionEvent>), _)> = Vec::new();
+    // The subscribers told of the same event in the same form get the same text.
+    let mut written: Vec<((NotificationEventType, Option<ConditionEvent>, bool), _)> = Vec::new();
     for subscription in nf_manager().list_subscriptions() {
         let Some(event) = change.event_for(&subscription) else {
             continue;
         };
-        let kind = (event.event, event.condition_event);
+        let kind = (event.event, event.condition_event, subscription.service_map);
         let notification = match written.iter().find(|(k, _)| *k == kind) {
             Some((_, notification)) => Arc::clone(notification),
             None => {
@@ -76,27 +78,35 @@ pub fn status_changed(before: Option<&NfProfile>, after: Option<&NfProfile>, ser
 struct ProfileChange<'a> {
     before: Option<Side<'a>>,
     after: Option<Side<'a>>,
-    /// The locations that differ, of the profiles as consumers read them.
-    changed: Vec<String>,
+    /// The locations that differ, of the profiles as consumers read them: with the
+    /// services as an array, and as a map.
+    changed: [OnceCell<Vec<String>>; 2],
 }
 
 /// The profile on one side of a change.
 struct Side<'a> {
     profile: &'a NfProfile,
     document: Value,
-    /// Without the authorization attributes.
-    readable: Arc<Value>,
+    /// Without the authorization attributes: with the services as an array, and as a
+    /// map (TS 29.510 Table 6.1.6.2.16-1 NOTE 6).
+    readable: [OnceCell<Arc<Value>>; 2],
 }
 
 impl<'a> Side<'a> {
     fn new(profile: &'a NfProfile) -> Self {
-        let document = profile.to_json();
-        let readable = Arc::new(without_authorization_attributes(&document));
         Self {
             profile,
-            document,
-            readable,
+            document: profile.to_json(),
+            readable: Default::default(),
         }
+    }
+
+    /// The profile as a subscriber gets it, its services as a map if `as_map`.
+    fn readable(&self, as_map: bool) -> &Arc<Value> {
+        self.readable[usize::from(as_map)].get_or_init(|| {
+            let document = with_services_as(&self.document, as_map);
+            Arc::new(without_authorization_attributes(&document))
+        })
     }
 
     /// Whether the subscription covers the NF and its subscriber may see it. The rule
@@ -118,7 +128,7 @@ impl<'a> Side<'a> {
             "ipv4Addresses",
             "ipv6Addresses",
         ] {
-            if let Some(value) = self.readable.get(name) {
+            if let Some(value) = self.document.get(name) {
                 identity[name] = value.clone();
             }
         }
@@ -142,26 +152,34 @@ pub fn subscriber_may_see(subscription: &SubscriptionData, profile: &Value) -> b
 
 impl<'a> ProfileChange<'a> {
     fn new(before: Option<&'a NfProfile>, after: Option<&'a NfProfile>) -> Self {
-        let (before, after) = (before.map(Side::new), after.map(Side::new));
-        let mut changed = Vec::new();
-        if let (Some(b), Some(a)) = (&before, &after) {
-            changed_locations(&b.readable, &a.readable, String::new(), &mut changed);
-        }
         Self {
-            before,
-            after,
-            changed,
+            before: before.map(Side::new),
+            after: after.map(Side::new),
+            changed: Default::default(),
         }
+    }
+
+    /// The locations that differ, with the services as a map if `as_map`.
+    fn changed(&self, as_map: bool) -> &[String] {
+        self.changed[usize::from(as_map)].get_or_init(|| {
+            let mut changed = Vec::new();
+            if let (Some(b), Some(a)) = (&self.before, &self.after) {
+                let (b, a) = (b.readable(as_map), a.readable(as_map));
+                changed_locations(b, a, String::new(), &mut changed);
+            }
+            changed
+        })
     }
 
     /// What `subscription` is told, if anything.
     fn event_for(&self, subscription: &SubscriptionData) -> Option<StatusEvent> {
         let seen = |side: &Option<Side<'_>>| side.as_ref().is_some_and(|s| s.seen_by(subscription));
+        let as_map = subscription.service_map;
         let (event, condition_event, nf_profile) = match (&self.before, &self.after) {
             (None, Some(after)) if seen(&self.after) => (
                 NotificationEventType::NfRegistered,
                 None,
-                Some(Arc::clone(&after.readable)),
+                Some(Arc::clone(after.readable(as_map))),
             ),
             (Some(_), None) if seen(&self.before) => {
                 (NotificationEventType::NfDeregistered, None, None)
@@ -169,15 +187,18 @@ impl<'a> ProfileChange<'a> {
             (Some(before), Some(after)) => {
                 let (condition_event, profile) = match (seen(&self.before), seen(&self.after)) {
                     (true, true)
-                        if !self.changed.is_empty()
+                        if !self.changed(as_map).is_empty()
                             && subscription_accepts_profile_changes(
                                 subscription,
-                                &self.changed,
+                                self.changed(as_map),
                             ) =>
                     {
-                        (None, Arc::clone(&after.readable))
+                        (None, Arc::clone(after.readable(as_map)))
                     }
-                    (false, true) => (Some(ConditionEvent::NfAdded), Arc::clone(&after.readable)),
+                    (false, true) => (
+                        Some(ConditionEvent::NfAdded),
+                        Arc::clone(after.readable(as_map)),
+                    ),
                     (true, false) => (Some(ConditionEvent::NfRemoved), before.identity()),
                     _ => return None,
                 };

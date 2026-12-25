@@ -6,7 +6,12 @@ use crate::json_limits::{
     json_bytes, json_depth, MAX_PATCH_OPERATIONS, MAX_PROFILE_BYTES, MAX_PROFILE_DEPTH,
 };
 use crate::nf_sm::{nrf_nf_fsm_fini, nrf_nf_fsm_init, NfSmContext, NfState};
+use crate::selection::{
+    keep_only_slices, plmn_eq, range_lists, served_slices, serves_dnn, service_serves, snssai_eq,
+    subscriber_infos, GPSI_RANGES, SUPI_RANGES,
+};
 use crate::timer::deadline_after;
+use nextgcore_sbi::service_list::{self, services_of, set_services};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -134,63 +139,55 @@ impl NfProfile {
             })
             .unwrap_or_default();
 
-        let nf_services = doc
-            .get("nfServices")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|s| {
-                        Some(NfService {
-                            service_instance_id: s.get("serviceInstanceId")?.as_str()?.to_string(),
-                            service_name: s.get("serviceName")?.as_str()?.to_string(),
-                            versions: s
-                                .get("versions")
-                                .and_then(|v| v.as_array())
-                                .map(|vs| {
-                                    vs.iter()
-                                        .filter_map(|v| {
-                                            v.get("apiVersionInUri")
-                                                .and_then(|u| u.as_str())
-                                                .or_else(|| v.as_str())
-                                                .map(|s| s.to_string())
-                                        })
-                                        .collect()
+        let nf_services = services_of(doc)
+            .into_iter()
+            .filter_map(|s| {
+                Some(NfService {
+                    service_instance_id: s.get("serviceInstanceId")?.as_str()?.to_string(),
+                    service_name: s.get("serviceName")?.as_str()?.to_string(),
+                    versions: s
+                        .get("versions")
+                        .and_then(|v| v.as_array())
+                        .map(|vs| {
+                            vs.iter()
+                                .filter_map(|v| {
+                                    v.get("apiVersionInUri")
+                                        .and_then(|u| u.as_str())
+                                        .or_else(|| v.as_str())
+                                        .map(|s| s.to_string())
                                 })
-                                .unwrap_or_default(),
-                            scheme: s
-                                .get("scheme")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("http")
-                                .to_string(),
-                            fqdn: s.get("fqdn").and_then(|v| v.as_str()).map(String::from),
-                            ip_endpoints: s
-                                .get("ipEndPoints")
-                                .and_then(|v| v.as_array())
-                                .map(|eps| {
-                                    eps.iter()
-                                        .map(|ep| IpEndpoint {
-                                            ipv4_address: ep
-                                                .get("ipv4Address")
-                                                .and_then(|v| v.as_str())
-                                                .map(String::from),
-                                            ipv6_address: ep
-                                                .get("ipv6Address")
-                                                .and_then(|v| v.as_str())
-                                                .map(String::from),
-                                            port: ep
-                                                .get("port")
-                                                .and_then(|v| v.as_u64())
-                                                .unwrap_or(0)
-                                                as u16,
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default(),
+                                .collect()
                         })
-                    })
-                    .collect()
+                        .unwrap_or_default(),
+                    scheme: s
+                        .get("scheme")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("http")
+                        .to_string(),
+                    fqdn: s.get("fqdn").and_then(|v| v.as_str()).map(String::from),
+                    ip_endpoints: s
+                        .get("ipEndPoints")
+                        .and_then(|v| v.as_array())
+                        .map(|eps| {
+                            eps.iter()
+                                .map(|ep| IpEndpoint {
+                                    ipv4_address: ep
+                                        .get("ipv4Address")
+                                        .and_then(|v| v.as_str())
+                                        .map(String::from),
+                                    ipv6_address: ep
+                                        .get("ipv6Address")
+                                        .and_then(|v| v.as_str())
+                                        .map(String::from),
+                                    port: ep.get("port").and_then(|v| v.as_u64()).unwrap_or(0)
+                                        as u16,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                })
             })
-            .unwrap_or_default();
+            .collect();
 
         // #1633: one registry key per NF instance, however the UUID is cased.
         let nf_instance_id = canonical_nf_instance_id(&str_at("nfInstanceId").unwrap_or_default());
@@ -354,16 +351,11 @@ impl NfProfile {
         &'a self,
         service_name: &'a str,
     ) -> impl Iterator<Item = &'a serde_json::Value> {
-        self.attributes
-            .get("nfServices")
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-            .filter(move |s| {
-                s.get("serviceName")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(service_name))
-            })
+        services_of(&self.attributes).into_iter().filter(move |s| {
+            s.get("serviceName")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(service_name))
+        })
     }
 
     /// #1811: does this producer authorize a consumer to be granted `scope`, a
@@ -466,17 +458,32 @@ pub fn visible_to(
     if service_names.is_empty() {
         return effective_allows(profile, &serde_json::Value::Null, consumer_nf_type);
     }
-    profile
-        .get("nfServices")
-        .and_then(|v| v.as_array())
-        .is_some_and(|services| {
-            services.iter().any(|s| {
-                s.get("serviceName")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|name| service_names.iter().any(|q| q.eq_ignore_ascii_case(name)))
-                    && effective_allows(profile, s, consumer_nf_type)
-            })
-        })
+    services_of(profile)
+        .into_iter()
+        .any(|s| is_named(s, service_names) && effective_allows(profile, s, consumer_nf_type))
+}
+
+/// Whether `service` is one of `names`; without names, any is.
+fn is_named(service: &serde_json::Value, names: &[&str]) -> bool {
+    let name = service.get("serviceName").and_then(|v| v.as_str());
+    names.is_empty() || name.is_some_and(|n| names.iter().any(|q| q.eq_ignore_ascii_case(n)))
+}
+
+/// The profile with its services as the map `nfServiceList` or as the array `nfServices`
+/// (TS 29.510 Table 6.1.6.2.2-1 NOTE 15). It is kept as the NF registered it, as the
+/// NF's patches name the places of that form.
+pub fn with_services_as(profile: &serde_json::Value, as_map: bool) -> serde_json::Value {
+    let other = if as_map {
+        service_list::ARRAY
+    } else {
+        service_list::MAP
+    };
+    let mut answer = profile.clone();
+    if profile.get(other).is_some() {
+        let services = services_of(profile).into_iter().cloned().collect();
+        set_services(&mut answer, services, as_map);
+    }
+    answer
 }
 
 /// The profile as a consumer may read it: without the authorization attributes, that
@@ -619,6 +626,9 @@ pub struct SubscriptionData {
     /// to. Never echoed on the wire: `reqNfInstanceId` is the consumer's claim,
     /// this is what the NRF verified.
     pub owner: Option<String>,
+    /// Whether the subscriber's `requesterFeatures` have "Service-Map" (TS 29.510 Table
+    /// 6.1.9-1): it then gets the services of a profile as the map `nfServiceList`.
+    pub service_map: bool,
 }
 
 /// `NotifCondition` (TS 29.510 §5.2.2.5.2 / `NotifCondition` schema): the list
@@ -1541,6 +1551,9 @@ fn subscription_to_json(sub: &SubscriptionData) -> serde_json::Value {
     if let Some(ref owner) = sub.owner {
         map.insert("owner".into(), owner.clone().into());
     }
+    if sub.service_map {
+        map.insert("serviceMap".into(), true.into());
+    }
     obj
 }
 
@@ -1591,6 +1604,7 @@ fn subscription_from_json(v: &serde_json::Value) -> Option<SubscriptionData> {
         req_notif_events,
         notif_condition,
         owner: str_at("owner"),
+        service_map: v.get("serviceMap").and_then(|x| x.as_bool()) == Some(true),
     })
 }
 
@@ -2185,13 +2199,9 @@ pub struct DiscoveryQuery {
     /// ml-analytics-info-list (JSON array of MlAnalyticsInfo, TS 29.510
     /// Table 6.2.3.2.3.1-1): the NWDAF must support at least one item (#1570).
     pub ml_analytics_info_list: Vec<serde_json::Value>,
-}
-
-/// Two S-NSSAIs match when sst is equal and sd is equal (an absent sd only
-/// matches an absent sd, per TS 29.571 Snssai).
-fn snssai_matches(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-    a.get("sst").and_then(|v| v.as_u64()) == b.get("sst").and_then(|v| v.as_u64())
-        && a.get("sd").and_then(|v| v.as_str()) == b.get("sd").and_then(|v| v.as_str())
+    /// Whether requester-features have "Service-Map" (TS 29.510 Table 6.2.9-1): the
+    /// answer then has the services as the map `nfServiceList`.
+    pub service_map: bool,
 }
 
 /// Two TS 29.571 `Tai`s match when plmnId, tac (hex, case-insensitive) and nid
@@ -2207,7 +2217,7 @@ fn tai_matches(a: &serde_json::Value, b: &serde_json::Value) -> bool {
             .and_then(|v| v.as_str())
             .map(str::to_ascii_lowercase)
     };
-    matches!((a.get("plmnId"), b.get("plmnId")), (Some(pa), Some(pb)) if plmn_matches(pa, pb))
+    matches!((a.get("plmnId"), b.get("plmnId")), (Some(pa), Some(pb)) if plmn_eq(pa, pb))
         && tac(a).is_some()
         && tac(a) == tac(b)
         && nid(a) == nid(b)
@@ -2248,7 +2258,7 @@ fn ml_analytics_info_supported(have: &serde_json::Value, want: &serde_json::Valu
         let h = have.get(key);
         match key.as_str() {
             "mlAnalyticsIds" => h.is_none_or(|h| any_common(h, w, json_eq)),
-            "snssaiList" => h.is_none_or(|h| any_common(h, w, snssai_matches)),
+            "snssaiList" => h.is_none_or(|h| any_common(h, w, snssai_eq)),
             "trackingAreaList" => h.is_none_or(|h| any_common(h, w, tai_matches)),
             "mlModelInterInfo" | "vflInterInfo" => h.is_some_and(|h| {
                 // MlModelInterInfo: { vendorList: array(VendorId) }.
@@ -2328,11 +2338,6 @@ fn ml_analytics_list_matches(doc: &serde_json::Value, wanted: &[serde_json::Valu
         .any(|w| have.iter().any(|h| ml_analytics_info_supported(h, w)))
 }
 
-fn plmn_matches(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-    a.get("mcc").and_then(|v| v.as_str()) == b.get("mcc").and_then(|v| v.as_str())
-        && a.get("mnc").and_then(|v| v.as_str()) == b.get("mnc").and_then(|v| v.as_str())
-}
-
 /// The digit run that identifies a subscriber, with the scheme prefix removed:
 /// `imsi-001010000000001` -> `001010000000001`, `msisdn-14155550100` ->
 /// `14155550100`. Returns `None` when no leading digit run is present (e.g. a
@@ -2371,36 +2376,31 @@ fn identity_in_range(digits: &str, range: &serde_json::Value) -> Option<bool> {
 /// Longest `SupiRange`/`IdentityRange` `pattern` this NRF compiles (#1879).
 /// TS 29.510 sets no limit; real patterns are a PLMN prefix and a digit class.
 const MAX_RANGE_PATTERN_LEN: usize = 512;
-/// Most `pattern` ranges one profile may declare across its
-/// supiRanges/gpsiRanges (R32 on #1957 M1): enforced at NFRegister/NFUpdate
+/// Most `pattern` ranges one profile may declare across all its SUPI and GPSI
+/// ranges (R32 on #1957 M1): enforced at NFRegister/NFUpdate
 /// (400), and a profile restored over it is excluded at discovery rather than
 /// compiled. Real profiles declare a handful.
 pub const MAX_RANGE_PATTERNS_PER_PROFILE: usize = 64;
 
-/// The identity-info containers whose ranges carry patterns.
-const RANGE_INFOS: &[&str] = &["udmInfo", "udrInfo", "ausfInfo"];
-
-/// Every `pattern` string a profile declares in its supiRanges/gpsiRanges, as
-/// (JSON pointer, pattern).
+/// Every `pattern` a profile declares in its SUPI and GPSI ranges, as (JSON pointer,
+/// pattern).
 fn profile_range_patterns(profile: &serde_json::Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for info in RANGE_INFOS {
-        for key in ["supiRanges", "gpsiRanges"] {
-            let Some(ranges) = profile
-                .get(*info)
-                .and_then(|i| i.get(key))
-                .and_then(|v| v.as_array())
-            else {
-                continue;
-            };
-            for (k, r) in ranges.iter().enumerate() {
-                if let Some(p) = r.get("pattern").and_then(|v| v.as_str()) {
-                    out.push((format!("/{info}/{key}/{k}/pattern"), p.to_string()));
-                }
+    for (at, ranges) in range_lists(profile) {
+        for (k, r) in ranges.iter().enumerate() {
+            if let Some(p) = r.get("pattern").and_then(|v| v.as_str()) {
+                out.push((format!("{at}/{k}/pattern"), p.to_string()));
             }
         }
     }
     out
+}
+
+/// Whether the profile declares more patterns than [`MAX_RANGE_PATTERNS_PER_PROFILE`].
+fn too_many_range_patterns(profile: &serde_json::Value) -> bool {
+    let lists = range_lists(profile);
+    let ranges = lists.iter().flat_map(|(_, ranges)| ranges.iter());
+    ranges.filter(|r| r.get("pattern").is_some()).count() > MAX_RANGE_PATTERNS_PER_PROFILE
 }
 
 /// Why a profile's range patterns are refused at NFRegister/NFUpdate (R32 on
@@ -2503,17 +2503,9 @@ fn identity_in_pattern(id: &str, range: &serde_json::Value) -> Option<bool> {
     Some(range_pattern(pattern).is_some_and(|re| re.is_match(id.as_bytes())))
 }
 
-/// The identity-bearing info container for a UDM/UDR/AUSF profile, whichever is
-/// present (TS 29.510 §6.1.6.2.x UdmInfo/UdrInfo/AusfInfo all carry groupId,
-/// supiRanges, gpsiRanges and routingIndicators).
-fn nf_info_for_type(doc: &serde_json::Value) -> Option<&serde_json::Value> {
-    ["udmInfo", "udrInfo", "ausfInfo"]
-        .iter()
-        .find_map(|key| doc.get(key))
-}
-
 /// Applies the identity-selection filters (`supi`, `gpsi`, `routing-indicator`,
-/// `group-id-list`) to one candidate profile.
+/// `group-id-list`) to `info`, one entry of a candidate's subscriber data. All that the
+/// query asks for must hold for the same entry.
 ///
 /// Follows the same absence rule `profile_matches` documents for sNssais and
 /// plmnList: **a profile that declares no ranges is not disqualified**. A
@@ -2522,20 +2514,15 @@ fn nf_info_for_type(doc: &serde_json::Value) -> Option<&serde_json::Value> {
 /// rather than a refinement. A profile that DOES declare ranges but none
 /// covering the request is excluded -- that is the whole point of the filter.
 fn identity_matches(info: &serde_json::Value, query: &DiscoveryQuery) -> bool {
-    let ranges_allow = |id: &Option<String>, key: &str| -> bool {
+    let ranges_allow = |id: &Option<String>, names: [&str; 2]| -> bool {
         let Some(id) = id else { return true }; // filter not requested
-        let Some(ranges) = info.get(key).and_then(|v| v.as_array()) else {
-            return true; // declares no ranges => serves any
-        };
+        let ranges: Vec<&serde_json::Value> = names
+            .iter()
+            .filter_map(|name| info.get(*name)?.as_array())
+            .flatten()
+            .collect();
         if ranges.is_empty() {
-            return true;
-        }
-        // R32 on #1957: a profile over the per-profile pattern cap (one
-        // restored from before the cap) is excluded rather than compiled.
-        if ranges.iter().filter(|r| r.get("pattern").is_some()).count()
-            > MAX_RANGE_PATTERNS_PER_PROFILE
-        {
-            return false;
+            return true; // declares no ranges => serves any
         }
         // #1879: a `pattern` range matches the whole identity string; a
         // `start`/`end` range compares its digit run, and does not apply to an
@@ -2556,10 +2543,10 @@ fn identity_matches(info: &serde_json::Value, query: &DiscoveryQuery) -> bool {
         !saw_evaluatable
     };
 
-    if !ranges_allow(&query.supi, "supiRanges") {
+    if !ranges_allow(&query.supi, SUPI_RANGES) {
         return false;
     }
-    if !ranges_allow(&query.gpsi, "gpsiRanges") {
+    if !ranges_allow(&query.gpsi, GPSI_RANGES) {
         return false;
     }
 
@@ -2583,42 +2570,6 @@ fn identity_matches(info: &serde_json::Value, query: &DiscoveryQuery) -> bool {
     }
 
     true
-}
-
-/// Collects every DNN advertised in the NF-type-specific info containers
-/// (smfInfo.sNssaiSmfInfoList[].dnnSmfInfoList[].dnn,
-/// upfInfo.sNssaiUpfInfoList[].dnnUpfInfoList[].dnn, bsfInfo.dnnList[]).
-fn advertised_dnns(doc: &serde_json::Value) -> Vec<String> {
-    let mut dnns = Vec::new();
-    let lists = [
-        ("smfInfo", "sNssaiSmfInfoList", "dnnSmfInfoList"),
-        ("upfInfo", "sNssaiUpfInfoList", "dnnUpfInfoList"),
-    ];
-    for (info, snssai_list, dnn_list) in lists {
-        if let Some(entries) = doc
-            .get(info)
-            .and_then(|v| v.get(snssai_list))
-            .and_then(|v| v.as_array())
-        {
-            for entry in entries {
-                if let Some(dnn_infos) = entry.get(dnn_list).and_then(|v| v.as_array()) {
-                    for dnn_info in dnn_infos {
-                        if let Some(dnn) = dnn_info.get("dnn").and_then(|v| v.as_str()) {
-                            dnns.push(dnn.to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(bsf_dnns) = doc
-        .get("bsfInfo")
-        .and_then(|v| v.get("dnnList"))
-        .and_then(|v| v.as_array())
-    {
-        dnns.extend(bsf_dnns.iter().filter_map(|v| v.as_str().map(String::from)));
-    }
-    dnns
 }
 
 /// Evaluates one full NFProfile document against the discovery query.
@@ -2679,17 +2630,10 @@ fn profile_matches(doc: &serde_json::Value, status: &str, query: &DiscoveryQuery
         return false;
     }
 
-    // snssais: when the profile advertises slices, at least one must match.
-    if !query.snssais.is_empty() {
-        if let Some(profile_snssais) = doc.get("sNssais").and_then(|v| v.as_array()) {
-            if !profile_snssais.is_empty()
-                && !profile_snssais
-                    .iter()
-                    .any(|p| query.snssais.iter().any(|q| snssai_matches(p, q)))
-            {
-                return false;
-            }
-        }
+    // snssais: a profile that lists slices must serve one of those asked for.
+    let slices = served_slices(doc, &query.snssais, &query.target_plmn_list);
+    if slices.as_ref().is_some_and(Vec::is_empty) {
+        return false;
     }
 
     // target-plmn-list: when the profile advertises PLMNs, one must match.
@@ -2698,19 +2642,16 @@ fn profile_matches(doc: &serde_json::Value, status: &str, query: &DiscoveryQuery
             if !profile_plmns.is_empty()
                 && !profile_plmns
                     .iter()
-                    .any(|p| query.target_plmn_list.iter().any(|q| plmn_matches(p, q)))
+                    .any(|p| query.target_plmn_list.iter().any(|q| plmn_eq(p, q)))
             {
                 return false;
             }
         }
     }
 
-    // dnn: when the profile advertises DNNs (SMF/UPF/BSF info), the requested
-    // DNN must be among them. `*` is TS 29.571's `WildcardDnn`, which TS 29.510's
-    // `DnnSmfInfoItem.dnn` accepts and which serves every DNN (#475).
+    // dnn: a profile that lists DNNs must serve it, in a slice asked for if any is.
     if let Some(ref dnn) = query.dnn {
-        let dnns = advertised_dnns(doc);
-        if !dnns.is_empty() && !dnns.iter().any(|d| d == dnn || d == "*") {
+        if !serves_dnn(doc, dnn, slices.as_deref()) {
             return false;
         }
     }
@@ -2722,27 +2663,56 @@ fn profile_matches(doc: &serde_json::Value, status: &str, query: &DiscoveryQuery
         return false;
     }
 
-    // Identity selection (supi / gpsi / routing-indicator / group-id-list):
-    // route the subscriber to the UDM/UDR/AUSF instance that actually serves it
-    // (TS 29.510 §5.3.2.2.2). Only these three NF types carry the identity
-    // containers, so a profile without one is unaffected.
-    if let Some(info) = nf_info_for_type(doc) {
-        if !identity_matches(info, query) {
-            return false;
-        }
+    // Identity selection (supi / gpsi / routing-indicator / group-id-list): one entry of
+    // the subscriber data must cover the subscriber (TS 29.510 Table 6.2.3.2.3.1-1). A
+    // profile without such data serves any.
+    let infos = subscriber_infos(doc);
+    if !infos.is_empty() && !infos.iter().any(|info| identity_matches(info, query)) {
+        return false;
+    }
+    // R32 on #1957: a profile over the pattern cap (one restored from before the cap) is
+    // excluded rather than compiled.
+    if (query.supi.is_some() || query.gpsi.is_some()) && too_many_range_patterns(doc) {
+        return false;
     }
 
     true
 }
 
+/// The profile as the answer to `query` has it, or `None` when it does not match.
+///
+/// Of its services, those stay that the query names (all, without names), that allow the
+/// requester (TS 33.501 §13.3.1.3) and that serve a slice asked for.
+pub(crate) fn discovery_answer(
+    doc: &serde_json::Value,
+    status: &str,
+    query: &DiscoveryQuery,
+) -> Option<serde_json::Value> {
+    if !profile_matches(doc, status, query) {
+        return None;
+    }
+    let names: Vec<&str> = query.service_names.iter().map(String::as_str).collect();
+    let mut services = services_of(doc);
+    services.retain(|s| is_named(s, &names) && effective_allows(doc, s, &query.requester_nf_type));
+    let offered = services.len();
+    services.retain(|s| service_serves(s, &query.snssais, &query.target_plmn_list));
+    if offered > 0 && services.is_empty() {
+        return None;
+    }
+    let mut services: Vec<serde_json::Value> = services.into_iter().cloned().collect();
+    for service in &mut services {
+        keep_only_slices(service, &query.snssais);
+    }
+    let mut answer = doc.clone();
+    set_services(&mut answer, services, query.service_map);
+    keep_only_slices(&mut answer, &query.snssais);
+    Some(without_authorization_attributes(&answer))
+}
+
 /// Runs discovery over all registered profiles and returns the matching full
-/// NFProfile documents. When `service-names` is present, the returned
-/// profiles' nfServices arrays are trimmed to the requested services
-/// (TS 29.510 §5.3.2.2.2: the NRF may omit services the consumer did not ask
-/// for). Empty result => 200 with empty SearchResult, NOT 404: the
-/// SearchResult schema (TS 29.510 Table 6.2.6.2.2) requires `nfInstances` but
-/// permits an empty array, and the reference NRF (Open5GS nnrf-handler.c)
-/// returns 200 OK with an empty list when nothing matches.
+/// NFProfile documents, as `discovery_answer` gives them. No match is a 200 with an
+/// empty SearchResult, not a 404: the schema (TS 29.510 Table 6.2.6.2.2-1) requires
+/// `nfInstances` but permits an empty array.
 pub fn discover_profiles(query: &DiscoveryQuery) -> Vec<serde_json::Value> {
     // Copy the profile list out of the manager (no lock is held while we
     // evaluate filters — the documented lock-order rule).
@@ -2750,29 +2720,7 @@ pub fn discover_profiles(query: &DiscoveryQuery) -> Vec<serde_json::Value> {
 
     let mut matches: Vec<serde_json::Value> = profiles
         .iter()
-        .filter_map(|profile| {
-            let doc = profile.to_json();
-            if !profile_matches(&doc, &profile.nf_status, query) {
-                return None;
-            }
-            let mut doc = without_authorization_attributes(&doc);
-            if !query.service_names.is_empty() {
-                if let Some(services) = doc.get_mut("nfServices").and_then(|v| v.as_array_mut()) {
-                    services.retain(|s| {
-                        s.get("serviceName")
-                            .and_then(|v| v.as_str())
-                            .map(|name| {
-                                query
-                                    .service_names
-                                    .iter()
-                                    .any(|q| q.eq_ignore_ascii_case(name))
-                            })
-                            .unwrap_or(false)
-                    });
-                }
-            }
-            Some(doc)
-        })
+        .filter_map(|profile| discovery_answer(&profile.to_json(), &profile.nf_status, query))
         .collect();
 
     if let Some(limit) = query.limit {
@@ -3058,6 +3006,7 @@ mod tests {
             subscr_cond: Some(SubscrCond::nf_type("SMF")),
             validity_duration: 3600,
             req_notif_events: None,
+            service_map: false,
             notif_condition: None,
             owner: None,
         };
@@ -3402,6 +3351,7 @@ mod tests {
             subscr_cond: None,
             validity_duration: 3600,
             req_notif_events: None,
+            service_map: false,
             notif_condition: None,
             owner: None,
         };
@@ -3995,30 +3945,33 @@ mod tests {
                 .collect()
         };
         let cap = MAX_RANGE_PATTERNS_PER_PROFILE;
-        let profile = |n| serde_json::json!({ "udmInfo": { "supiRanges": ranges(n) } });
+        let profile =
+            |n| serde_json::json!({ "nfType": "UDM", "udmInfo": { "supiRanges": ranges(n) } });
         assert_eq!(range_pattern_violation(&profile(cap)), None);
         let (at, why) = range_pattern_violation(&profile(cap + 1)).unwrap();
         assert_eq!(at, format!("/udmInfo/supiRanges/{cap}/pattern"));
         assert!(why.contains(&(cap + 1).to_string()), "{why}");
-        let long = serde_json::json!({ "ausfInfo": { "gpsiRanges": [
+        let long = serde_json::json!({ "nfType": "AUSF", "ausfInfo": { "gpsiRanges": [
             { "pattern": "a".repeat(MAX_RANGE_PATTERN_LEN + 1) }
         ]}});
         assert_eq!(
             range_pattern_violation(&long).map(|v| v.0).as_deref(),
             Some("/ausfInfo/gpsiRanges/0/pattern")
         );
-        // At discovery, a restored over-cap list excludes the candidate even
+        // At discovery, a restored profile over the cap is no candidate, even
         // though its first pattern would match.
-        let restored = serde_json::json!({ "supiRanges": ranges(cap + 1) });
         let query = DiscoveryQuery {
+            target_nf_type: "UDM".into(),
             supi: Some("imsi-0123".into()),
             ..Default::default()
         };
-        assert!(!identity_matches(&restored, &query));
-        assert!(identity_matches(
-            &serde_json::json!({ "supiRanges": ranges(cap) }),
-            &query
-        ));
+        assert!(!profile_matches(&profile(cap + 1), "REGISTERED", &query));
+        assert!(profile_matches(&profile(cap), "REGISTERED", &query));
+        // The entries of the map count together.
+        let split = serde_json::json!({ "nfType": "UDM", "udmInfoList": {
+            "a": { "supiRanges": ranges(cap) }, "b": { "supiRanges": ranges(1) }
+        }});
+        assert!(!profile_matches(&split, "REGISTERED", &query));
     }
 
     #[test]
@@ -4227,6 +4180,7 @@ mod tests {
                 subscr_cond: Some(SubscrCond::nf_type("SMF")),
                 validity_duration: 3600,
                 req_notif_events: None,
+                service_map: false,
                 notif_condition: None,
                 owner: Some("amf-1-cert".to_string()),
             }));

@@ -41,6 +41,7 @@ fn subscription(uri: String) -> SubscriptionData {
         subscr_cond: None,
         validity_duration: 3600,
         req_notif_events: None,
+        service_map: false,
         notif_condition: None,
         owner: None,
     }

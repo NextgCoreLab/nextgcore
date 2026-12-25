@@ -1,0 +1,409 @@
+//! Which profiles a discovery finds, and what of them it answers.
+
+use super::*;
+use crate::nnrf_handler::{discovery_answer, range_pattern_violation, NfProfile};
+use crate::DiscoveryQuery;
+
+fn query(nf_type: &str) -> DiscoveryQuery {
+    DiscoveryQuery {
+        target_nf_type: nf_type.to_string(),
+        requester_nf_type: "AMF".to_string(),
+        ..Default::default()
+    }
+}
+
+fn nf(nf_type: &str, extra: Value) -> Value {
+    let mut profile = json!({"nfInstanceId": "1", "nfType": nf_type, "nfStatus": "REGISTERED"});
+    crate::nnrf_handler::json_merge_patch(&mut profile, &extra);
+    profile
+}
+
+fn answer(profile: &Value, query: &DiscoveryQuery) -> Option<Value> {
+    discovery_answer(profile, "REGISTERED", query)
+}
+
+fn found(profile: &Value, query: &DiscoveryQuery) -> bool {
+    answer(profile, query).is_some()
+}
+
+/// The service instances in an answer, sorted.
+fn ids(answer: Option<Value>) -> Vec<String> {
+    let answer = answer.expect("found");
+    let services = nextgcore_sbi::service_list::services_of(&answer);
+    let id = |s: &&Value| s["serviceInstanceId"].as_str().map(str::to_string);
+    let mut ids: Vec<String> = services.iter().filter_map(id).collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn service(id: &str, name: &str, extra: Value) -> Value {
+    let mut service = json!({"serviceInstanceId": id, "serviceName": name});
+    crate::nnrf_handler::json_merge_patch(&mut service, &extra);
+    service
+}
+
+// #2707 --------------------------------------------------------------------
+
+#[test]
+fn a_profile_with_only_the_service_map_is_found_and_authorised() {
+    let service = service("s1", "nsmf-pdusession", json!({"allowedNfTypes": ["AMF"]}));
+    let profile = nf("SMF", json!({"nfServiceList": {"s1": service}}));
+    let mut named = query("SMF");
+    named.service_names = vec!["nsmf-pdusession".to_string()];
+    assert_eq!(ids(answer(&profile, &named)), ["s1"]);
+    named.requester_nf_type = "PCF".to_string();
+    assert!(!found(&profile, &named));
+
+    let parsed = NfProfile::from_json(&profile).expect("valid");
+    assert_eq!(parsed.service_names(), ["nsmf-pdusession"]);
+    let scope = |nf_type: &str| parsed.authorizes_scope(nf_type, "c", "nsmf-pdusession");
+    assert_eq!(scope("AMF"), (true, true));
+    assert_eq!(scope("PCF"), (true, false));
+}
+
+#[test]
+fn the_services_come_in_the_form_the_consumer_supports() {
+    let s = service("s1", "a", json!({}));
+    for registered in [
+        json!({"nfServices": [s]}),
+        json!({"nfServiceList": {"s1": s}}),
+    ] {
+        let profile = nf("SMF", registered);
+        let mut query = query("SMF");
+        let array = answer(&profile, &query).expect("found");
+        assert_eq!(array["nfServices"], json!([s]));
+        assert!(array.get("nfServiceList").is_none());
+        query.service_map = true;
+        let map = answer(&profile, &query).expect("found");
+        assert_eq!(map["nfServiceList"], json!({"s1": s}));
+        assert!(map.get("nfServices").is_none());
+    }
+}
+
+// #2714 --------------------------------------------------------------------
+
+#[test]
+fn only_services_the_requester_may_use_are_answered() {
+    let services = json!([
+        service("a1", "a", json!({"allowedNfTypes": ["AMF"]})),
+        service("a2", "a", json!({"allowedNfTypes": ["NEF"]})),
+        service("b1", "b", json!({"allowedNfTypes": ["NEF"]})),
+        service("c1", "c", json!({})),
+    ]);
+    let listed = nf(
+        "SMF",
+        json!({"allowedNfTypes": ["AMF", "NEF"], "nfServices": services}),
+    );
+    let mut asked = query("SMF");
+    assert_eq!(ids(answer(&listed, &asked)), ["a1", "c1"]);
+    asked.service_names = vec!["a".to_string(), "b".to_string()];
+    assert_eq!(ids(answer(&listed, &asked)), ["a1"]);
+    asked.service_names = vec!["b".to_string()];
+    assert!(!found(&listed, &asked));
+
+    // An NF whose services are all closed to the requester is still found by itself.
+    let closed = json!({"nfServices": [service("b1", "b", json!({"allowedNfTypes": ["NEF"]}))]});
+    let alone = answer(&nf("SMF", closed), &query("SMF")).expect("found");
+    assert!(alone.get("nfServices").is_none(), "{alone}");
+
+    let open = json!({"nfServices": [
+        service("a", "a", json!({})), service("b", "b", json!({}))
+    ]});
+    assert_eq!(ids(answer(&nf("SMF", open), &query("SMF"))), ["a", "b"]);
+}
+
+// #2708 --------------------------------------------------------------------
+
+fn slices(mut query: DiscoveryQuery, snssais: Value) -> DiscoveryQuery {
+    query.snssais = snssais.as_array().expect("a list").clone();
+    query
+}
+
+#[test]
+fn the_slices_of_a_profile_are_matched_per_plmn() {
+    let home = json!({"mcc": "001", "mnc": "01"});
+    let other = json!({"mcc": "002", "mnc": "02"});
+    let profile = nf(
+        "SMF",
+        json!({
+            "sNssais": [{"sst": 9}],
+            "perPlmnSnssaiList": [
+                {"plmnId": home, "sNssaiList": [{"sst": 1}, {"sst": 2}]},
+                {"plmnId": other, "sNssaiList": [{"sst": 3}]},
+                {"plmnId": home, "nid": "00000000001", "sNssaiList": [{"sst": 4}]},
+            ],
+        }),
+    );
+    let asks = |sst: u64| slices(query("SMF"), json!([{"sst": sst}]));
+    assert!(found(&profile, &asks(1)) && found(&profile, &asks(3)));
+    assert!(
+        !found(&profile, &asks(9)),
+        "perPlmnSnssaiList overrides sNssais"
+    );
+    let at_home = |sst: u64| {
+        let mut query = asks(sst);
+        query.target_plmn_list = vec![home.clone()];
+        query
+    };
+    assert!(found(&profile, &at_home(1)));
+    assert!(!found(&profile, &at_home(3)), "of the other PLMN");
+    assert!(!found(&profile, &at_home(4)), "of the SNPN");
+
+    let answered = answer(&profile, &asks(1)).expect("found");
+    assert_eq!(
+        answered["perPlmnSnssaiList"],
+        json!([{"plmnId": home, "sNssaiList": [{"sst": 1}]}])
+    );
+    assert!(answered.get("sNssais").is_none(), "{answered}");
+}
+
+#[test]
+fn an_answer_has_only_the_slices_asked_for() {
+    let info = json!({"sNssaiSmfInfoList": [
+        {"sNssai": {"sst": 1}, "dnnSmfInfoList": [{"dnn": "a"}]},
+        {"sNssai": {"sst": 2}, "dnnSmfInfoList": [{"dnn": "a"}]},
+    ]});
+    let profile = nf(
+        "SMF",
+        json!({
+            "sNssais": [{"sst": 1}, {"sst": 2, "sd": "00000A"}, {"sst": 3}],
+            "smfInfo": info,
+            "nfServices": [
+                service("all", "a", json!({})),
+                service("first", "a", json!({"sNssais": [{"sst": 1}]})),
+                service("third", "a", json!({"sNssais": [{"sst": 3}, {"sst": 1}]})),
+            ],
+        }),
+    );
+    let asked = json!([{"sst": 2, "sd": "00000a"}, {"sst": 3}, {"sst": 7}]);
+    let answered = answer(&profile, &slices(query("SMF"), asked)).expect("found");
+    assert_eq!(
+        answered["sNssais"],
+        json!([{"sst": 2, "sd": "00000a"}, {"sst": 3}])
+    );
+    assert_eq!(answered["smfInfo"], info, "stays whole");
+    assert_eq!(answered["nfServices"][1]["sNssais"], json!([{"sst": 3}]));
+    assert_eq!(ids(Some(answered)), ["all", "third"]);
+
+    // Only the service lists slices.
+    let by_service = nf(
+        "SMF",
+        json!({"nfServices": [service("s", "a", json!({"sNssais": [{"sst": 1}]}))]}),
+    );
+    assert!(found(
+        &by_service,
+        &slices(query("SMF"), json!([{"sst": 1}]))
+    ));
+    assert!(!found(
+        &by_service,
+        &slices(query("SMF"), json!([{"sst": 2}]))
+    ));
+    // A profile without any list serves every slice.
+    let any = nf("SMF", json!({}));
+    assert_eq!(
+        answer(&any, &slices(query("SMF"), json!([{"sst": 2}]))),
+        Some(any)
+    );
+}
+
+#[test]
+fn an_sd_range_or_wildcard_covers_an_s_nssai() {
+    let range = json!({"sst": 1, "sd": "000010",
+                       "sdRanges": [{"start": "000010", "end": "00001F"}]});
+    let wildcard = json!({"sst": 1, "sd": "000010", "wildcardSd": true});
+    let s = |sst: u64, sd: &str| json!({"sst": sst, "sd": sd});
+    assert!(covers(&range, &s(1, "00001a")));
+    assert!(!covers(&range, &s(1, "000020")) && !covers(&range, &s(2, "00001a")));
+    assert!(!covers(&range, &json!({"sst": 1})));
+    assert!(covers(&wildcard, &s(1, "ABCDEF")) && !covers(&wildcard, &s(2, "ABCDEF")));
+    assert!(covers(&json!({"sst": 1}), &s(1, "FFFFFF")), "no SD");
+    assert!(!covers(&json!({}), &json!({})));
+
+    let profile = nf("SMF", json!({"sNssais": [range]}));
+    let answered = answer(&profile, &slices(query("SMF"), json!([s(1, "00001a")])));
+    assert_eq!(answered.expect("found")["sNssais"], json!([s(1, "00001a")]));
+}
+
+// #2717 --------------------------------------------------------------------
+
+#[test]
+fn a_dnn_must_be_served_in_the_slice_asked_for() {
+    let item = |sst: u64, dnns: &[&str]| {
+        let dnns: Vec<Value> = dnns.iter().map(|d| json!({"dnn": d})).collect();
+        json!({"sNssai": {"sst": sst}, "dnnSmfInfoList": dnns})
+    };
+    let info =
+        json!({"sNssaiSmfInfoList": [item(1, &["internet", "ims"]), item(2, &["internet"])]});
+    let wild = json!({"sNssaiSmfInfoList": [item(2, &["*"])]});
+    let asks = |dnn: Option<&str>, sst: Option<u64>| {
+        let mut query = query("SMF");
+        query.dnn = dnn.map(String::from);
+        query.snssais = sst.map(|sst| json!({"sst": sst})).into_iter().collect();
+        query
+    };
+    for extra in [
+        json!({"smfInfo": info}),
+        json!({"smfInfoList": {"k": info}}),
+    ] {
+        let smf = nf("SMF", extra);
+        for (dnn, sst, want) in [
+            (Some("ims"), Some(1), true),
+            (Some("ims"), Some(2), false),
+            (Some("internet"), Some(2), true),
+            (Some("internet"), Some(3), false),
+            (Some("ims"), None, true),
+            (Some("other"), None, false),
+            (None, Some(2), true),
+        ] {
+            assert_eq!(found(&smf, &asks(dnn, sst)), want, "{dnn:?} {sst:?} {smf}");
+        }
+    }
+    let both = nf("SMF", json!({"smfInfo": info, "smfInfoList": {"k": wild}}));
+    assert!(found(&both, &asks(Some("ims"), Some(2))));
+    assert!(found(&nf("SMF", json!({})), &asks(Some("ims"), Some(2))));
+
+    // The profile's own slices count too: this SMF has not slice 1.
+    let narrowed = nf("SMF", json!({"sNssais": [{"sst": 2}], "smfInfo": info}));
+    let mut either = asks(Some("ims"), None);
+    either.snssais = vec![json!({"sst": 1}), json!({"sst": 2})];
+    assert!(!found(&narrowed, &either));
+
+    // An entry that names the DNN list of another one.
+    let shared = json!({"smfInfo": {"sNssaiSmfInfoList": [
+        {"sNssai": {"sst": 1}, "dnnSmfInfoList": [{"dnn": "ims"}], "dnnSmfInfoListId": 5},
+        {"sNssai": {"sst": 2}, "dnnSmfInfoListId": 5},
+    ]}});
+    let shared = nf("SMF", shared);
+    assert!(found(&shared, &asks(Some("ims"), Some(2))));
+    assert!(!found(&shared, &asks(Some("internet"), Some(2))));
+    // The list may be in another entry of the map, before or after.
+    let shared = json!({"smfInfoList": {
+        "a": {"sNssaiSmfInfoList": [{"sNssai": {"sst": 1}, "dnnSmfInfoListId": 5}]},
+        "b": {"sNssaiSmfInfoList": [
+            {"sNssai": {"sst": 2}, "dnnSmfInfoList": [{"dnn": "ims"}], "dnnSmfInfoListId": 5},
+            {"sNssai": {"sst": 3}, "dnnSmfInfoList": [{"dnn": "iot"}], "dnnSmfInfoListId": 6},
+            {"sNssai": {"sst": 4}, "dnnSmfInfoListId": 6},
+        ]},
+    }});
+    let shared = nf("SMF", shared);
+    assert!(found(&shared, &asks(Some("ims"), Some(1))));
+    assert!(!found(&shared, &asks(Some("iot"), Some(1))));
+    assert!(found(&shared, &asks(Some("iot"), Some(4))));
+    assert!(!found(&shared, &asks(Some("ims"), Some(4))));
+
+    let upf = json!({"sNssaiUpfInfoList": [
+        {"sNssai": {"sst": 1}, "dnnUpfInfoList": [{"dnn": "ims"}]},
+    ]});
+    let upf = nf("UPF", json!({"upfInfoList": {"k": upf}}));
+    let mut query = asks(Some("ims"), Some(1));
+    query.target_nf_type = "UPF".to_string();
+    assert!(found(&upf, &query));
+    query.dnn = Some("internet".to_string());
+    assert!(!found(&upf, &query));
+}
+
+#[test]
+fn the_dnn_list_of_a_bsf_or_pcf_counts_in_each_form() {
+    for (nf_type, name) in [("BSF", "bsfInfo"), ("PCF", "pcfInfo")] {
+        let info = json!({"dnnList": ["ims"]});
+        for extra in [
+            json!({name: info}),
+            json!({format!("{name}List"): {"k": info}}),
+        ] {
+            let profile = nf(nf_type, extra);
+            let mut query = query(nf_type);
+            query.dnn = Some("ims".to_string());
+            assert!(found(&profile, &query), "{profile}");
+            query.dnn = Some("internet".to_string());
+            assert!(!found(&profile, &query), "{profile}");
+        }
+        let mut query = query(nf_type);
+        query.dnn = Some("ims".to_string());
+        assert!(found(&nf(nf_type, json!({name: {"groupId": "1"}})), &query));
+    }
+}
+
+// #2710 --------------------------------------------------------------------
+
+#[test]
+fn the_subscriber_data_is_read_for_each_nf_type_and_in_each_form() {
+    let range = |start: &str, end: &str| json!([{"start": start, "end": end}]);
+    for (nf_type, name, supi, gpsi) in [
+        ("UDM", "udmInfo", "supiRanges", "gpsiRanges"),
+        ("PCF", "pcfInfo", "supiRanges", "gpsiRanges"),
+        ("BSF", "bsfInfo", "supiRanges", "gpsiRanges"),
+        ("CHF", "chfInfo", "supiRangeList", "gpsiRangeList"),
+    ] {
+        let info = json!({
+            supi: range("001010000000000", "001010000000999"),
+            gpsi: range("14155550100", "14155550199"),
+            "groupId": "g1",
+        });
+        for extra in [
+            json!({name: info}),
+            json!({format!("{name}List"): {"k": info}}),
+        ] {
+            let profile = nf(nf_type, extra);
+            let asks = |supi: Option<&str>, gpsi: Option<&str>, groups: &[&str]| {
+                let mut query = query(nf_type);
+                query.supi = supi.map(String::from);
+                query.gpsi = gpsi.map(String::from);
+                query.group_id_list = groups.iter().map(|g| g.to_string()).collect();
+                found(&profile, &query)
+            };
+            assert!(asks(Some("imsi-001010000000005"), None, &[]), "{profile}");
+            assert!(!asks(Some("imsi-001010000001005"), None, &[]), "{profile}");
+            assert!(asks(None, Some("msisdn-14155550150"), &[]), "{profile}");
+            assert!(!asks(None, Some("msisdn-14155550200"), &[]), "{profile}");
+            assert!(asks(None, None, &["g0", "g1"]), "{profile}");
+            assert!(!asks(None, None, &["g2"]), "{profile}");
+        }
+        let mut query = query(nf_type);
+        query.supi = Some("imsi-001010000001005".to_string());
+        assert!(found(&nf(nf_type, json!({name: {}})), &query), "no ranges");
+        assert!(found(&nf(nf_type, json!({})), &query), "no data");
+    }
+}
+
+#[test]
+fn one_entry_must_cover_all_that_is_asked_for() {
+    let entry = |supi: &str, group: &str| json!({"supiRanges": [{"start": supi, "end": supi}], "groupId": group});
+    let profile = nf(
+        "UDM",
+        json!({"udmInfoList": {"a": entry("1", "g1"), "b": entry("2", "g2")}}),
+    );
+    let mut query = query("UDM");
+    query.supi = Some("imsi-1".to_string());
+    query.group_id_list = vec!["g1".to_string()];
+    assert!(found(&profile, &query));
+    query.group_id_list = vec!["g2".to_string()];
+    assert!(!found(&profile, &query));
+}
+
+#[test]
+fn the_pattern_limit_holds_over_all_entries() {
+    let ranges = |n: usize| json!(vec![json!({"pattern": "^imsi-0"}); n]);
+    let with = |b: usize| {
+        nf(
+            "CHF",
+            json!({"chfInfoList": {
+                "a/b": {"supiRangeList": ranges(40)},
+                "c": {"gpsiRangeList": ranges(b)},
+            }}),
+        )
+    };
+    assert_eq!(range_pattern_violation(&with(24)), None);
+    let (at, _) = range_pattern_violation(&with(25)).expect("65 patterns");
+    assert_eq!(at, "/chfInfoList/c/gpsiRangeList/24/pattern");
+    let mut query = query("CHF");
+    query.supi = Some("imsi-1".to_string());
+    assert!(!found(&with(25), &query), "restored from before the limit");
+    let long = nf(
+        "CHF",
+        json!({"chfInfoList": {"a/b": {"supiRangeList": [
+            {"pattern": "0".repeat(1000)}
+        ]}}}),
+    );
+    let (at, _) = range_pattern_violation(&long).expect("a long pattern");
+    assert_eq!(at, "/chfInfoList/a~1b/supiRangeList/0/pattern");
+}
