@@ -349,29 +349,9 @@ pub fn amf_endpoint_from_search_result(result: &Value) -> Option<(String, u16)> 
                 s.iter()
                     .find(|s| s.get("serviceName").and_then(Value::as_str) == Some("namf-evts"))
             });
-        if let Some(ep) = service
-            .and_then(|s| s.get("ipEndPoints"))
-            .and_then(Value::as_array)
-            .and_then(|eps| eps.first())
-        {
-            let host = ep
-                .get("ipv4Address")
-                .and_then(Value::as_str)
-                .or_else(|| service.and_then(|s| s.get("fqdn")).and_then(Value::as_str))
-                .or_else(|| inst.get("fqdn").and_then(Value::as_str));
-            let port = ep.get("port").and_then(Value::as_u64).unwrap_or(80);
-            if let (Some(host), Ok(port)) = (host, u16::try_from(port)) {
-                return Some((host.to_string(), port));
-            }
-        }
-        let host = inst
-            .get("ipv4Addresses")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-            .or_else(|| inst.get("fqdn").and_then(Value::as_str));
-        if let Some(host) = host {
-            return Some((host.to_string(), 80));
+        if let Some(host) = nextgcore_sbi::nf_addressing::service_host(inst, service) {
+            let port = nextgcore_sbi::nf_addressing::service_port(service).unwrap_or(80);
+            return Some((host, port));
         }
     }
     None
