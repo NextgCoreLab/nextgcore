@@ -3775,7 +3775,7 @@ pub fn decode_error_indication_asn1(data: &[u8]) -> Option<ErrorIndicationReceiv
 /// A generated [`ngap_gen::Cause`] as the `(group, value)` pair TS 29.518's
 /// `NgApCause` carries, with the group indices of `ngap_handler::cause_group`.
 /// `None` for a choice extension, which has no group.
-fn cause_pair(cause: &ngap_gen::Cause) -> Option<(u8, i64)> {
+pub(crate) fn cause_pair(cause: &ngap_gen::Cause) -> Option<(u8, i64)> {
     use crate::ngap_handler::cause_group;
     Some(match cause {
         ngap_gen::Cause::RadioNetwork(v) => (cause_group::RADIO_NETWORK, i64::from(v.0)),
