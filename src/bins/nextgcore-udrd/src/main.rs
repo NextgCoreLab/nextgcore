@@ -1210,6 +1210,9 @@ async fn handle_subscription_data(
     if parts.get(4).copied() == Some("lcs-privacy-data") && parts.len() == 5 {
         return handle_lcs_privacy_data(supi_or_suci, method).await;
     }
+    if parts.get(4).copied() == Some("uc-data") && parts.len() == 5 {
+        return handle_uc_data(supi_or_suci, method, request).await;
+    }
 
     // Convert SUCI to IMSI if needed
     // SUCI format: suci-{type}-{mcc}-{mnc}-{routing}-{scheme}-{msin}
@@ -1328,6 +1331,44 @@ async fn handle_lcs_privacy_data(ue_id: &str, method: &str) -> SbiResponse {
         },
         Err(e) => store_read_failure(ue_id, "lcs-privacy-data", &e),
     }
+}
+
+/// The `UcSubscriptionData` (TS 29.503 §6.1.6.2.85) of a subscriber, `{}` when no consent
+/// is provisioned.
+fn build_uc_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serde_json::Value {
+    if data.user_consent.is_empty() {
+        return serde_json::json!({});
+    }
+    serde_json::json!({ "userConsentPerPurposeList": data.user_consent })
+}
+
+/// `GET /subscription-data/{ueId}/uc-data` (TS 29.505 §5.2.51), provisioned in the
+/// subscriber record as `user_consent` (#3355); with `uc-purpose` the consent for this
+/// purpose. DATA_NOT_FOUND when there is none.
+async fn handle_uc_data(ue_id: &str, method: &str, request: &SbiRequest) -> SbiResponse {
+    if method != "GET" {
+        return send_method_not_allowed(method, "uc-data");
+    }
+    let purpose = request.http.params.get("uc-purpose");
+    if purpose.is_some_and(String::is_empty) {
+        return send_bad_request(
+            "uc-purpose names no purpose",
+            Some("OPTIONAL_QUERY_PARAM_INCORRECT"),
+        );
+    }
+    let data =
+        nextgcore_dbi::subscription::nextgcore_dbi_subscription_data_async(ue_id.to_string());
+    let mut data = match data.await {
+        Ok(data) => data,
+        Err(e) => return store_read_failure(ue_id, "uc-data", &e),
+    };
+    if let Some(purpose) = purpose {
+        data.user_consent.retain(|of, _| of == purpose);
+    }
+    if data.user_consent.is_empty() {
+        return send_not_found("No user consent data for this UE", Some("DATA_NOT_FOUND"));
+    }
+    SbiResponse::with_status(200).with_body(build_uc_data(&data).to_string(), "application/json")
 }
 
 /// `GET /subscription-data/{ueId}/identity-data` — TS 29.505 §5.2.19.
@@ -3835,6 +3876,7 @@ fn provisioned_data_set(
         "am-data" => Some(build_am_data(data)),
         "smf-selection-subscription-data" => Some(build_smf_selection_data(data)),
         "sm-data" => Some(build_sm_data(data)),
+        "uc-data" => Some(build_uc_data(data)),
         _ => None,
     }
 }
@@ -11078,6 +11120,107 @@ udr:
             .expect("GET");
         assert_eq!(resp.status, 404);
         assert_eq!(json_of(&resp)["cause"], "DATA_NOT_FOUND");
+        udr.stop().await.expect("stop");
+    }
+
+    /// #3355 (TS 29.505 §5.2.51, §5.4.2.6): the consent of the subscriber record, whole and
+    /// for one purpose. What is not clearly given is not given. The first consent, a
+    /// revocation and the removal are told to who watches it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_user_consent_is_served_and_its_revocation_told_3355() {
+        use nextgcore_dbi::mongodb::bson::{doc, Bson};
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (udr, client, _l, _p, _rx) = start_udr_and_listener().await;
+        let _dbi = DbiTestStore::enable().await;
+        let (supi, imsi) = ("imsi-001019900033551", "001019900033551");
+        let provision = |consent: Option<Bson>| {
+            let mut record = ambr_document(imsi, 1, 2);
+            if let Some(consent) = consent {
+                record.insert("user_consent", consent);
+            }
+            nextgcore_dbi::test_store::provision_subscriber_document(supi, record);
+        };
+        let path = format!("/nudr-dr/v2/subscription-data/{supi}/uc-data");
+        let get = |query: &str| {
+            let (client, path) = (&client, format!("{path}{query}"));
+            async move {
+                let resp = client.get(&path).await.expect("GET");
+                (resp.status, json_of(&resp))
+            }
+        };
+        provision(None);
+        let (udm, port, mut rx) = status_listener(204).await;
+        let body = json!({
+            "callbackReference": format!("http://127.0.0.1:{port}/uc"),
+            "monitoredResourceUris": [&path],
+        });
+        let subscriptions = "/nudr-dr/v2/subscription-data/subs-to-notify";
+        let resp = client.post_json(subscriptions, &body).await.expect("POST");
+        assert_eq!(resp.status, 201);
+        let id = json_of(&resp)["subscriptionId"].clone();
+        let mut told = async || {
+            am_data_watch_pass().await;
+            let told = drain(&mut rx);
+            assert!(told.len() < 2, "one notification for a change");
+            told.first().map(|n| {
+                assert_eq!(n["notifyItems"][0]["resourceId"], path);
+                n["notifyItems"][0]["changes"].clone()
+            })
+        };
+        assert_eq!(told().await, None);
+
+        // No consent, or a field that is no list of consents.
+        for none in [
+            None,
+            Some(Bson::Null),
+            Some(doc! {}.into()),
+            Some("yes".into()),
+        ] {
+            provision(none);
+            let (status, body) = get("").await;
+            assert_eq!((status, &body["cause"]), (404, &json!("DATA_NOT_FOUND")));
+        }
+        assert_eq!(told().await, None);
+
+        provision(Some(
+            doc! {"ANALYTICS": "CONSENT_GIVEN", "MODEL_TRAINING": "CONSENT_NOT_GIVEN",
+            "ENERGY": "yes", "NW_CAP_EXPOSURE": true}
+            .into(),
+        ));
+        let (yes, no) = ("CONSENT_GIVEN", "CONSENT_NOT_GIVEN");
+        let given = json!({"ANALYTICS": yes, "MODEL_TRAINING": no, "ENERGY": no,
+            "NW_CAP_EXPOSURE": no});
+        let list = "userConsentPerPurposeList";
+        assert_eq!(get("").await, (200, json!({ list: given })));
+        let analytics = get("?uc-purpose=ANALYTICS").await;
+        assert_eq!(analytics, (200, json!({ list: {"ANALYTICS": yes} })));
+        for (query, status, cause) in [
+            ("?uc-purpose=EDGEAPP_UE_LOCATION", 404, "DATA_NOT_FOUND"),
+            ("?uc-purpose=", 400, "OPTIONAL_QUERY_PARAM_INCORRECT"),
+        ] {
+            let (got, body) = get(query).await;
+            assert_eq!((got, &body["cause"]), (status, &json!(cause)));
+        }
+        let resp = client.delete(&path).await.expect("DELETE");
+        assert_eq!(resp.status, 405);
+        let list = format!("/{list}");
+        let added = json!([{"op": "ADD", "path": list, "newValue": given}]);
+        assert_eq!(told().await, Some(added));
+        assert_eq!(told().await, None, "told once");
+
+        provision(Some(doc! {"ANALYTICS": "CONSENT_NOT_GIVEN"}.into()));
+        let revoked = json!({"ANALYTICS": no});
+        let change = json!([{"op": "REPLACE", "path": list, "newValue": revoked,
+            "origValue": given}]);
+        assert_eq!(told().await, Some(change));
+        provision(None);
+        let removed = json!([{"op": "REMOVE", "path": list, "origValue": revoked}]);
+        assert_eq!(told().await, Some(removed));
+
+        let path = format!("{subscriptions}/{}", id.as_str().expect("id"));
+        assert_eq!(client.delete(&path).await.expect("DELETE").status, 204);
+        am_data_watch_pass().await;
+        udm.stop().await.expect("stop");
         udr.stop().await.expect("stop");
     }
 
