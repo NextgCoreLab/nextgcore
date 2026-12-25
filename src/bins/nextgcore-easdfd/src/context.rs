@@ -13,7 +13,10 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use uuid::Uuid;
+
+use crate::dns_report::DEFAULT_REPORT_WAIT;
 
 /// One static FQDN → EAS mapping entry. An `fqdn` starting with `*.`
 /// matches any subdomain of the remainder (e.g. `*.edge.example.com`
@@ -418,6 +421,8 @@ pub struct EasdfContext {
     /// carries no context id and a linear scan of the context map per query would
     /// put the cost of every DNS answer on the number of live sessions.
     ue_ip_index: RwLock<HashMap<IpAddr, String>>,
+    /// How long a DNS answer waits for the report to the SMF (#3048).
+    report_wait: Duration,
     /// Context initialized flag
     initialized: AtomicBool,
 }
@@ -432,6 +437,7 @@ impl EasdfContext {
             baseline_patterns: RwLock::new(HashMap::new()),
             baseline_pattern_owners: RwLock::new(HashMap::new()),
             ue_ip_index: RwLock::new(HashMap::new()),
+            report_wait: DEFAULT_REPORT_WAIT,
             initialized: AtomicBool::new(false),
         }
     }
@@ -463,6 +469,7 @@ impl EasdfContext {
         }
         self.eas_map.clear();
         self.miss_behavior = DnsMissBehavior::default();
+        self.report_wait = DEFAULT_REPORT_WAIT;
         self.initialized.store(false, Ordering::SeqCst);
     }
 
@@ -474,6 +481,14 @@ impl EasdfContext {
     pub fn set_dns_config(&mut self, eas_map: Vec<EasMapEntry>, miss_behavior: DnsMissBehavior) {
         self.eas_map = eas_map;
         self.miss_behavior = miss_behavior;
+    }
+
+    pub fn report_wait(&self) -> Duration {
+        self.report_wait
+    }
+
+    pub fn set_report_wait(&mut self, wait: Duration) {
+        self.report_wait = wait;
     }
 
     /// Whether a name nobody serves here is forwarded (the `RA` bit of an answer).

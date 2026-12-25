@@ -52,9 +52,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod context;
+mod dns_report;
 #[cfg(feature = "dns-udp")]
 mod dns_udp;
 mod dns_wire;
+mod metrics;
 
 pub use context::*;
 
@@ -161,6 +163,8 @@ struct DnsYaml {
     /// "forward" (report `upstream` on a miss) or "nxdomain" (default).
     miss_action: Option<String>,
     upstream: Option<String>,
+    /// How long a DNS answer waits for the report to the SMF (#3048).
+    report_wait_ms: Option<u64>,
     /// DNS/UDP listener overrides (#276). Present only with the `dns-udp`
     /// feature; on a default build these keys are simply ignored, since the
     /// config structs do not deny unknown fields.
@@ -298,6 +302,12 @@ async fn main() -> Result<()> {
         let ctx = easdf_self();
         if let Ok(mut context) = ctx.write() {
             context.set_dns_config(eas_map, miss_behavior);
+            if let Some(ms) = section
+                .and_then(|s| s.dns.as_ref())
+                .and_then(|d| d.report_wait_ms)
+            {
+                context.set_report_wait(Duration::from_millis(ms));
+            }
         };
     }
 
@@ -378,6 +388,15 @@ async fn main() -> Result<()> {
         .start(easdf_sbi_request_handler)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to start SBI server: {e}"))?;
+
+    // #1334: the Prometheus endpoint, on NEXTGCORE_METRICS_BIND (loopback by default)
+    // and EASDF_METRICS_PORT (9090).
+    let _metrics = nextgcore_metrics::nf::serve_nf_metrics(
+        "EASDF",
+        "EASDF_METRICS_PORT",
+        Arc::new(metrics::render_prometheus),
+    )
+    .await;
 
     // Register with NRF as nfType EASDF advertising neasdf-dnscontext
     // (registration failure is non-fatal, mirroring nwdafd/nefd).
@@ -781,10 +800,9 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
     };
 
     // TS 23.548 §6.2.3.2.2 DNS message reporting: a matching rule that asked for
-    // a report gets one, sent to the callback the SMF supplied on create. Awaited
-    // rather than spawned so the report is on the wire before the DNS answer goes
-    // back -- an SMF that must install a UL-CL for the resolved EAS should not
-    // learn of it after the UE already has the address.
+    // a report gets one, sent to the callback the SMF supplied on create. The answer
+    // waits for it, for a short time (#3048): an SMF that must install a UL-CL for the
+    // resolved EAS should not learn of it after the UE already has the address.
     if report {
         if let Some(id) = &ctx_id {
             let uri = ctx.read().ok().and_then(|c| c.dns_context_notify_uri(id));
@@ -849,8 +867,7 @@ fn report_action(outcome: &ResolveOutcome) -> &'static str {
 /// the same convention as the rest of this crate's northbound bodies; the shape
 /// is asserted by `a_reporting_rule_emits_a_dns_message_report`.
 ///
-/// A failed report is logged and swallowed: the DNS answer to the UE must not be
-/// held hostage to the SMF's reachability, and the EASDF has no retry queue.
+/// The answer waits for it at most `easdf.dns.report_wait_ms`; see [`dns_report`].
 async fn send_dns_message_report(
     notify_uri: &str,
     ctx_id: &str,
@@ -864,26 +881,16 @@ async fn send_dns_message_report(
         "action": action,
         "easIpAddresses": addresses,
     });
+    let wait = easdf_self()
+        .read()
+        .map(|c| c.report_wait())
+        .unwrap_or_default();
+    dns_report::send(notify_uri, body, wait).await;
+}
 
-    let Some((host, port, path)) = split_uri(notify_uri) else {
-        log::warn!(
-            "DNS context {ctx_id}: unparseable notification URI {notify_uri}",
-            notify_uri = nextgcore_sbi::log_redact::redact_last_segment(notify_uri)
-        );
-        return;
-    };
-    let client = SbiClient::for_peer(&host, port);
-    match client.post_json(&path, &body).await {
-        Ok(resp) => log::info!(
-            "DNS message report for {fqdn} (context {ctx_id}) -> {notify_uri} status={}",
-            resp.status,
-            notify_uri = nextgcore_sbi::log_redact::redact_last_segment(notify_uri)
-        ),
-        Err(e) => log::warn!(
-            "DNS message report to {notify_uri} failed: {e}",
-            notify_uri = nextgcore_sbi::log_redact::redact_last_segment(notify_uri)
-        ),
-    }
+/// The client of a report: it follows the SBI security profile (#1666).
+fn report_client(host: &str, port: u16) -> SbiClient {
+    SbiClient::for_peer(host, port)
 }
 
 /// Split `scheme://host:port/path` into `(host, port, path)`.
@@ -1950,6 +1957,50 @@ easdf:
         );
     }
 
+    /// #3048: an SMF that takes the connection and never answers does not hold back the
+    /// answer: it comes after `report_wait_ms`. After three such reports the answers do
+    /// not wait for that SMF at all.
+    ///
+    /// REVERT-VERIFIED: with the report awaited to its end, the first query takes the 5 s
+    /// of the report's own limit.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_hanging_smf_does_not_hold_back_the_answer_3048() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _g = lock_globals();
+        reset_context(DnsMissBehavior::NxDomain);
+        if let Ok(mut c) = easdf_self().write() {
+            c.set_report_wait(Duration::from_millis(100));
+        }
+        // Connections stay in the backlog: accepted by the kernel, never answered.
+        let smf = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let body = serde_json::json!({
+            "supi": "imsi-001010000000001",
+            "pduSessionId": 5,
+            "notificationUri": format!("http://{}/report/t", smf.local_addr().unwrap()),
+            "dnsHandlingRules": [{"domainNames": ["*.edge.example.com"], "reportInd": true}],
+        });
+        let created = easdf_sbi_request_handler(create_request(body)).await;
+        let created: serde_json::Value =
+            serde_json::from_str(created.http.content.as_deref().unwrap()).unwrap();
+        let mut query = SbiRequest::get("/neasdf-dnscontext/v1/dns-queries");
+        query.http.set_param("fqdn", "app.edge.example.com");
+        query
+            .http
+            .set_param("dns-context-id", created["dnsContextId"].as_str().unwrap());
+
+        let waits = |outcome| metrics::REPORT_WAITS.get(&[outcome]);
+        let (late, skipped) = (waits("late"), waits("skipped"));
+        for _ in 0..4 {
+            let started = std::time::Instant::now();
+            assert_eq!(easdf_sbi_request_handler(query.clone()).await.status, 200);
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+        assert_eq!(waits("late") - late, 3);
+        assert_eq!(waits("skipped") - skipped, 1);
+        easdf_context_final();
+    }
+
     /// #3046: a DNS server address that cannot be used is refused when the rule is
     /// created or updated, and nothing is stored.
     ///
@@ -2192,7 +2243,7 @@ easdf:
         query.http.set_param("dns-context-id", &ctx_id);
         assert_eq!(easdf_sbi_request_handler(query).await.status, 200);
 
-        // The report is awaited inside the handler, so it is already delivered.
+        // The handler waits for the report, so it is already delivered.
         let reports = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(reports.len(), 1, "exactly one report, got {reports:?}");
         assert_eq!(reports[0]["fqdn"], "vr.edge4.example.com");

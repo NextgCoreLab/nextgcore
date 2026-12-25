@@ -1,0 +1,36 @@
+//! The EASDF's Prometheus exposition: the families every NF shares
+//! (`nextgcore_metrics::nf`), then the EASDF's own.
+
+use nextgcore_metrics::nf::CounterFamily;
+
+/// DNS message reports by result.
+pub static REPORTS: CounterFamily = CounterFamily::new(
+    "easdf_dns_reports_total",
+    "DNS message reports to an SMF, by result: delivered (2xx), refused (another status), \
+     failed (no answer), dropped (too many were being sent)",
+    &["result"],
+);
+
+/// How a DNS answer waited for its report.
+pub static REPORT_WAITS: CounterFamily = CounterFamily::new(
+    "easdf_dns_report_waits_total",
+    "DNS answers that wait for the report to the SMF, by outcome: in_time, failed, late (the \
+     answer went out first), skipped (no wait after repeated failures of that SMF)",
+    &["outcome"],
+);
+
+fn render_easdf_families(out: &mut String) {
+    REPORTS.render(out);
+    REPORT_WAITS.render(out);
+}
+
+/// The whole EASDF `/metrics` body.
+pub fn render_prometheus() -> String {
+    let mut out = nextgcore_metrics::nf::render_common(&nextgcore_metrics::nf::NfIdentity {
+        nf: "easdf",
+        version: env!("CARGO_PKG_VERSION"),
+        nrf_client: true,
+    });
+    render_easdf_families(&mut out);
+    out
+}
