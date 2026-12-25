@@ -20,6 +20,9 @@
 #                            and the UE's own one on N6.
 #   rule-ies          #2756  A rule with an IE that the UPF does not apply is refused by name,
 #                            and changes nothing.
+#   pdr-order         #3267  Uplink PDRs added to a session and removed: the one with the highest
+#                            precedence takes the packet, not the last one added. When the last
+#                            one is gone, the TEID is unknown.
 #   zero-quota        #2758  A Time Quota of 0 stops the traffic and is reported, a new one
 #                            lets it go on.
 #   n4mb              #2759  A session with no UE address, as an MB-SMF sets it up, forwards.
@@ -64,7 +67,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ies zero-quota n4mb"
+CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ies pdr-order zero-quota n4mb"
 CASES+=" report-refused dl-buffer ddn-lost idle-latency two-smfs report-burst path-failure restart"
 NAMED="throughput" # not in `all`
 K=(kubectl -n "${NAMESPACE}")
@@ -152,6 +155,8 @@ case_path-switch() { as_told path-switch "ping=yes old=GGGE new=GGG third=GGG ma
 case_dscp() { as_told dscp "ping=yes n3=8 updated=10 n6=10 n9=18 teids=101,101"; }
 # 73: Rule creation/modification Failure. The Failed Rule IDs are PDR 2 and FAR 2.
 case_rule-ies() { as_told rule-ies "create=73 rule=000002 sessions=0 ping=yes update=73 far=0100000002 after=yes"; }
+# The added PDRs drop until the last-but-one step, so `no` means that one of them took the packet.
+case_pdr-order() { as_told pdr-order "ping=yes behind=yes before=no removed=yes rest=no forwards=yes none=no unknown=1"; }
 # TIMQU is the second bit of the second octet.
 case_zero-quota() { as_told zero-quota "ping=yes stopped=yes trigger=000200 after=yes"; }
 case_n4mb() { as_told n4mb "sent=3 got=3 errors=0"; }

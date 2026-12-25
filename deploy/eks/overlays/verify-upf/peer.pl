@@ -211,7 +211,7 @@ sub update_far { # ID ACTION PARAMETERS, the last two only if given
     return ie(10, ie(108, pack 'N', $id), defined $action ? ie(44, pack 'CC', $action, 0) : (),
         defined $parameters ? ie(11, $parameters) : ());
 }
-my ($FORW, $BUFF) = (0x02, 0x0C); # the second with NOCP
+my ($DROP, $FORW, $BUFF) = (0x01, 0x02, 0x0C); # the last with NOCP
 my $CHOOSE = ie(21, "\x05");
 my $next_seid = 0x1000;
 
@@ -467,6 +467,35 @@ sub case_rule_ies {
     my $change = modify($s, update_far(2, undef, ie(38, "\0\0\1a")));
     show(create => cause($r), rule => $failed->($r), sessions => $sessions, ping => $ping,
         update => cause($change), far => $failed->($change), after => reach($s));
+}
+
+# Uplink PDRs that come and go on the tunnel of PDR 1, with a FAR that drops, or later forwards:
+# which one takes the packet?
+sub case_pdr_order {
+    associate();
+    my $s = session(ue => '10.45.0.7');
+    my $add = sub { # ID PRECEDENCE
+        my $pdi = ie(20, "\0") . ie(21, fteid($s->{teid}, $s->{address})) . ie(93, "\x02", inet_aton $s->{ue});
+        return pdr($_[0], $_[1], $pdi, 3, ie(95, "\0"));
+    };
+    my $remove = sub { change($s, ie(15, ie(56, pack 'n', $_[0]))) };
+    my $passes = sub { ping($s) ? 'yes' : 'no' };
+    my $ping = reach($s);
+    change($s, $add->(4, 200), far(3, $DROP));
+    my $behind = $passes->();
+    change($s, $add->(5, 50));
+    my $before = $passes->();
+    $remove->(5);
+    my $removed = $passes->();
+    $remove->(1);
+    my $rest = $passes->();
+    change($s, update_far(3, $FORW, ie(42, "\1")));
+    my $forwards = $passes->();
+    my $unknown = dropped('unknown_teid');
+    $remove->(4);
+    my $none = $passes->();
+    show(ping => $ping, behind => $behind, before => $before, removed => $removed, rest => $rest,
+        forwards => $forwards, none => $none, unknown => grown($unknown, dropped('unknown_teid')));
 }
 
 sub case_zero_quota {

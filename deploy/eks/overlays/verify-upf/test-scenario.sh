@@ -229,6 +229,7 @@ case "$*" in
   *"peer.pl path-switch verify-upf") tell path-switch "ping=yes old=GGGE new=GGG third=GGG markers=1" ;;
   *"peer.pl dscp verify-upf") tell dscp "ping=yes n3=8 updated=10 n6=10 n9=18 teids=101,101" ;;
   *"peer.pl rule-ies verify-upf") tell rule-ies "create=73 rule=000002 sessions=0 ping=yes update=73 far=0100000002 after=yes" ;;
+  *"peer.pl pdr-order verify-upf") tell pdr-order "ping=yes behind=yes before=no removed=yes rest=no forwards=yes none=no unknown=1" ;;
   *"peer.pl zero-quota verify-upf") tell zero-quota "ping=yes stopped=yes trigger=000200 after=yes" ;;
   *"peer.pl n4mb verify-upf") tell n4mb "sent=3 got=3 errors=0" ;;
   *"peer.pl report-refused verify-upf") tell report-refused "first=332 second=664 deleted=65 refused=2 unknown=1" ;;
@@ -281,7 +282,7 @@ run() { # NAME CASE [FAULT]
   PATH="${T}/bin:${PATH}" STUB="${T}/$1/stub" FAULT="${3:-}" NAMESPACE=nextg-demo VERIFY_CASE="$2" VERIFY_POLL=0 \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ies zero-quota n4mb"
+CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ies pdr-order zero-quota n4mb"
 CASES+=" report-refused dl-buffer ddn-lost idle-latency two-smfs report-burst path-failure restart"
 all="$(wc -w <<<"${CASES}" | xargs)"
 f=0
@@ -334,6 +335,11 @@ dscp dscp|teids=101,101|teids=101,none
 rule-ies rule-ies|create=73 rule=000002 sessions=0|create=1 rule=none sessions=1
 rule-ies rule-ies|update=73 far=0100000002|update=1 far=none
 rule-ies rule-ies|after=yes|after=no
+pdr-order pdr-order|behind=yes|behind=no
+pdr-order pdr-order|before=no|before=yes
+pdr-order pdr-order|removed=yes|removed=no
+pdr-order pdr-order|forwards=yes|forwards=no
+pdr-order pdr-order|none=no unknown=1|none=no unknown=0
 zero-quota zero-quota|stopped=yes|stopped=no
 zero-quota zero-quota|trigger=000200|trigger=none
 zero-quota zero-quota|after=yes|after=no
