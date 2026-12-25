@@ -5,9 +5,9 @@ use super::super::super::ue_context_takeover::MAX_HELD_MESSAGES;
 use super::super::super::ue_context_writer::UeContextWriter;
 use super::*;
 use nextgcore_dbi::fake_mongo::FakeMongo;
-use nextgcore_dbi::mongodb::bson::{doc, to_bson, Bson, Document};
+use nextgcore_dbi::mongodb::bson::{doc, from_bson, to_bson, Bson, Document};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -16,7 +16,7 @@ const HERE: &str = "00000000-0000-4000-8000-000000003164";
 
 /// What a MongoDB does with the commands of the AMF.
 #[derive(Default)]
-struct Documents(Mutex<BTreeMap<String, Document>>);
+struct Documents(Mutex<BTreeMap<String, Document>>, AtomicI64);
 
 fn at<'a>(document: &'a Document, path: &str) -> Option<&'a Bson> {
     match path.split_once('.') {
@@ -33,7 +33,10 @@ fn matches(document: &Document, query: &Document) -> bool {
                 .iter()
                 .any(|q| matches(document, q.as_document().expect("a query")));
         }
-        let held = at(document, path);
+        let held = at(document, path).filter(|h| **h != Bson::Null);
+        if *wanted == Bson::Null {
+            return held.is_none();
+        }
         let Some(condition) = wanted.as_document() else {
             let number = |b: &Bson| b.as_i64().or(b.as_i32().map(i64::from));
             return held.is_some_and(|h| {
@@ -42,11 +45,19 @@ fn matches(document: &Document, query: &Document) -> bool {
         };
         let (operator, value) = condition.iter().next().expect("an operator");
         match operator.as_str() {
+            "$ne" if *value == Bson::Null => held.is_some(),
             "$ne" => held != Some(value),
-            "$lt" => held.and_then(Bson::as_i64) < value.as_i64() && held.is_some(),
+            "$lt" => held
+                .and_then(Bson::as_i64)
+                .is_some_and(|h| h < value.as_i64().unwrap()),
             other => panic!("operator {other}"),
         }
     })
+}
+
+fn a_run_number(command: &Document) -> Option<Document> {
+    let asks = command.contains_key("findAndModify");
+    asks.then(|| doc! { "ok": 1, "value": { "_id": "runs", "last": 1_i64 } })
 }
 
 impl Documents {
@@ -62,8 +73,10 @@ impl Documents {
         Arc::new(documents)
     }
 
+    /// The document of `supi` that is no tombstone.
     fn get(&self, supi: &str) -> Option<Document> {
-        self.0.lock().unwrap().get(supi).cloned()
+        let held = self.0.lock().unwrap().get(supi).cloned();
+        held.filter(|d| d.contains_key("record"))
     }
 
     fn owner(&self, supi: &str) -> Option<String> {
@@ -71,6 +84,10 @@ impl Documents {
     }
 
     fn run(&self, command: &Document) -> Option<Document> {
+        if command.contains_key("findAndModify") {
+            let last = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+            return Some(doc! { "ok": 1, "value": { "_id": "runs", "last": last } });
+        }
         let mut documents = self.0.lock().unwrap();
         let first = |of: &str| {
             let all = command.get_array(of).ok()?;
@@ -99,15 +116,20 @@ impl Documents {
         let id = query.get_str("_id").unwrap().to_string();
         match documents.get_mut(&id) {
             Some(held) if matches(held, query) => {
-                match new.get_document("$set") {
-                    Ok(set) => {
-                        let owner = set.get_str("amf_instance_id").unwrap();
-                        held.insert("amf_instance_id", owner);
-                        held.get_document_mut("record")
-                            .unwrap()
-                            .insert("amf_instance_id", owner);
+                if let Ok(set) = new.get_document("$set") {
+                    for (path, value) in set {
+                        match path.strip_prefix("record.") {
+                            Some(field) => held
+                                .get_document_mut("record")
+                                .unwrap()
+                                .insert(field, value),
+                            None => held.insert(path, value),
+                        };
                     }
-                    Err(_) => *held = new.clone(),
+                } else if let Ok(add) = new.get_document("$inc") {
+                    held.extend(add.clone());
+                } else {
+                    *held = new.clone();
                 }
                 Some(doc! { "ok": 1, "n": 1, "nModified": 1 })
             }
@@ -146,12 +168,12 @@ fn service_reject_9(sent: &(u64, u16, Vec<u8>)) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_startup_goes_on_when_the_store_stops_answering_3164() {
     let (_, original, _) = a_record(0x3164_0001, "imsi-001010000316401").await;
-    for stops_at in ["ping", "createIndexes", "find"] {
+    for stops_at in ["ping", "createIndexes", "findAndModify", "find"] {
         let store = FakeMongo::start(move |command| {
             if command.contains_key(stops_at) {
                 std::thread::sleep(Duration::from_secs(60));
             }
-            None
+            a_run_number(command)
         });
         if stops_at == "ping" {
             store.be_silent(true);
@@ -179,7 +201,7 @@ async fn the_startup_goes_on_when_the_store_stops_answering_3164() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ue_of_the_set_gets_an_answer_from_a_hanging_store_3164() {
     let (_, original, mut peer) = a_record(0x3164_0002, "imsi-001010000316402").await;
-    let store = FakeMongo::start(|_| None);
+    let store = FakeMongo::start(a_run_number);
     let uri = store.uri(LIMITS);
     let backend = tokio::task::spawn_blocking(move || MongoBackend::connect(&uri).unwrap());
     peer.attach_ue_context_store(Arc::new(backend.await.unwrap()));
@@ -217,7 +239,7 @@ async fn a_claim_without_an_answer_is_read_again_3164() {
     let documents = Documents::with(&rec);
     let (held, does) = (Arc::clone(&documents), Arc::clone(&done));
     let store = FakeMongo::start(move |command| {
-        let claims = command.contains_key("update");
+        let claims = command.contains_key("updates");
         if claims && !does.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_secs(60));
         }
@@ -244,6 +266,7 @@ async fn a_claim_without_an_answer_is_read_again_3164() {
     claim(instance).await.unwrap().expect_err("not known");
     assert_eq!(documents.owner(supi).as_deref(), Some(HERE));
     // It is done later.
+    done.store(true, Ordering::SeqCst);
     let late = Documents::with(&StoredUeContext {
         amf_instance_id: instance.to_string(),
         ..rec
@@ -267,28 +290,33 @@ async fn a_write_done_late_does_not_replace_a_newer_one_3164() {
     let uri = store.uri(LIMITS);
     let (one, two) = (rec.clone(), rec.clone());
     tokio::task::spawn_blocking(move || {
-        let backend = MongoBackend::connect(&uri).unwrap();
+        let backend = long_connected(&uri);
         for (n, mut rec) in [one, two].into_iter().enumerate() {
             rec.security.dl_count = 100 * (n as u32 + 1);
             assert_eq!(backend.put(&rec), Ok(Written::Stored));
             backend.delete(&rec.supi, "another").unwrap();
         }
-        // The same process deletes what it wrote, and a new one replaces it.
-        assert_eq!(
-            MongoBackend::connect(&uri).unwrap().put(&rec),
-            Ok(Written::Stored)
-        );
+        // The next process of this AMF replaces it, and the one before, if it still runs,
+        // changes nothing after that.
+        let next = MongoBackend::connect(&uri).unwrap();
+        rec.security.dl_count = 300;
+        assert_eq!(next.put(&rec), Ok(Written::Stored));
+        rec.security.dl_count = 200;
         assert_eq!(backend.put(&rec), Ok(Written::Stored));
         backend.delete(&rec.supi, HERE).unwrap();
+        let loaded = next.load(HERE).unwrap();
+        assert_eq!(loaded[0].security.dl_count, 300);
+        next.delete(&rec.supi, HERE).unwrap();
     })
     .await
     .unwrap();
     assert!(documents.get(supi).is_none());
+    documents.0.lock().unwrap().clear();
 
     let writes: Vec<_> = store
         .commands()
         .into_iter()
-        .filter(|c| c.contains_key("update") || c.contains_key("delete"))
+        .filter(|c| c.contains_key("updates") || c.contains_key("deletes"))
         .collect();
     let count = || {
         let record = documents.get(supi).unwrap();
@@ -377,4 +405,241 @@ async fn the_write_queue_has_one_operation_per_ue_3164() {
         assert_eq!(stored.security.dl_count, 499);
     }
     assert!(gate.inner.get(&of(9)).is_none());
+}
+
+/// A MongoDB that does not answer the writes for `supi` that it `holds_back`, and does them
+/// later.
+#[derive(Default)]
+struct Slow {
+    supi: &'static str,
+    documents: Documents,
+    holds_back: AtomicBool,
+    late: Mutex<Vec<Document>>,
+}
+
+/// Whether `command` writes the document of `supi`.
+fn names(command: &Document, supi: &str) -> bool {
+    ["updates", "deletes"].iter().any(|writes| {
+        let first = command.get_array(writes).ok().and_then(|w| w.first());
+        let query = first.and_then(Bson::as_document);
+        query.is_some_and(|w| at(w, "q._id") == Some(&Bson::from(supi)))
+    })
+}
+
+impl Slow {
+    fn start(supi: &'static str) -> (Arc<Self>, FakeMongo) {
+        let slow = Arc::new(Self {
+            supi,
+            ..Self::default()
+        });
+        let of = Arc::clone(&slow);
+        let store = FakeMongo::start(move |command| {
+            if names(command, of.supi) && of.holds_back.load(Ordering::SeqCst) {
+                of.late.lock().unwrap().push(command.clone());
+                std::thread::sleep(Duration::from_secs(5));
+                return None;
+            }
+            of.documents.run(command)
+        });
+        (slow, store)
+    }
+
+    fn holds_back(&self, writes: bool) {
+        self.holds_back.store(writes, Ordering::SeqCst);
+    }
+
+    /// Do the writes that got no answer, now.
+    fn catches_up(&self) {
+        let late = std::mem::take(&mut *self.late.lock().unwrap());
+        assert!(!late.is_empty());
+        for write in &late {
+            self.documents.run(write);
+        }
+    }
+}
+
+/// An AMF that connected some time ago.
+fn long_connected(uri: &str) -> MongoBackend {
+    let mut backend = MongoBackend::connect(uri).unwrap();
+    backend.runs_for_long();
+    backend
+}
+
+const THERE: &str = "00000000-0000-4000-8000-000000003165";
+
+/// A write gets no answer, the UE deregisters, and then the store does the write: the UE does
+/// not come back, whoever stored or deleted it meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_write_does_not_bring_a_deleted_ue_back_3164() {
+    let supi = "imsi-001010000316406";
+    let (mut rec, _, _) = a_record(0x3164_0006, supi).await;
+    rec.amf_instance_id = HERE.to_string();
+    let mut theirs = rec.clone();
+    theirs.amf_instance_id = THERE.to_string();
+    let s_tmsi = (rec.guti.amf_set_id, rec.guti.amf_pointer, rec.guti.tmsi);
+    tokio::task::spawn_blocking(move || {
+        for stored_before in [false, true] {
+            for next in ["", "restarted", "ours", "theirs", "theirs, deleted"] {
+                let what = format!("{next}, stored before: {stored_before}");
+                let (slow, store) = Slow::start(supi);
+                let uri = store.uri(LIMITS);
+                let (mut here, there) = (long_connected(&uri), long_connected(&uri));
+                if stored_before {
+                    assert_eq!(here.put(&rec), Ok(Written::Stored));
+                }
+                slow.holds_back(true);
+                assert!(here.put(&rec).is_err());
+                slow.holds_back(false);
+                if next == "restarted" {
+                    here = MongoBackend::connect(&uri).unwrap();
+                }
+                here.delete(supi, HERE).unwrap();
+                assert_eq!(here.owner(supi), Ok(None), "{what}");
+                if next == "ours" {
+                    assert_eq!(here.put(&rec), Ok(Written::Stored));
+                }
+                if next.starts_with("theirs") {
+                    assert_eq!(there.put(&theirs), Ok(Written::Stored));
+                }
+                if next.ends_with("deleted") {
+                    there.delete(supi, THERE).unwrap();
+                }
+                slow.catches_up();
+
+                let owner = match next {
+                    "ours" => Some(HERE.to_string()),
+                    "theirs" => Some(THERE.to_string()),
+                    _ => None,
+                };
+                assert_eq!(there.owner(supi), Ok(owner), "{what}");
+                let ours = next == "ours";
+                let restored = here.load(HERE).unwrap().len();
+                assert_eq!(restored, usize::from(ours), "{what}");
+                let taken = there.take_over(s_tmsi, THERE).unwrap();
+                assert_eq!(taken.is_some(), ours, "{what}");
+                assert_eq!(there.put(&theirs), Ok(Written::Stored), "{what}");
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// The same with a UE that another AMF of the set took over from the one with the late write,
+/// and with a claim that is done late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_write_after_a_takeover_changes_nothing_3164() {
+    let supi = "imsi-001010000316407";
+    let (mut rec, _, _) = a_record(0x3164_0007, supi).await;
+    rec.amf_instance_id = HERE.to_string();
+    let s_tmsi = (rec.guti.amf_set_id, rec.guti.amf_pointer, rec.guti.tmsi);
+    tokio::task::spawn_blocking(move || {
+        let (slow, store) = Slow::start(supi);
+        let uri = store.uri(LIMITS);
+        let (here, there) = (long_connected(&uri), long_connected(&uri));
+        assert_eq!(here.put(&rec), Ok(Written::Stored));
+        slow.holds_back(true);
+        assert!(here.put(&rec).is_err());
+        slow.holds_back(false);
+        assert!(there.take_over(s_tmsi, THERE).unwrap().is_some());
+        there.delete(supi, THERE).unwrap();
+        slow.catches_up();
+        assert_eq!(there.owner(supi), Ok(None), "the write of the AMF before");
+
+        assert_eq!(here.put(&rec), Ok(Written::Stored));
+        slow.holds_back(true);
+        assert!(there.take_over(s_tmsi, THERE).is_err());
+        slow.holds_back(false);
+        for of in there.take_unsure() {
+            there.delete(&of, THERE).unwrap();
+        }
+        slow.catches_up();
+        let owner = here.owner(supi).unwrap();
+        assert_eq!(owner.as_deref(), Some(HERE), "a claim given up");
+        assert_eq!(here.put(&rec), Ok(Written::Stored));
+        // Without a late write nothing stays.
+        slow.documents.0.lock().unwrap().clear();
+        let calm = long_connected(&uri);
+        assert_eq!(calm.put(&rec), Ok(Written::Stored));
+        calm.delete(supi, HERE).unwrap();
+        assert!(slow.documents.0.lock().unwrap().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+/// However a deregistration ends, the AMF deletes the record so that a write that is done after
+/// that does not bring the UE back, not here after a restart nor at another AMF of the set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_end_of_a_registration_leaves_a_late_write_3164() {
+    let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let ends = [
+        ("implicit", "imsi-001010000316411"),
+        ("T3522", "imsi-001010000316412"),
+        ("local", "imsi-001010000316413"),
+    ];
+    for (id, (end, supi)) in (0x3164_0011_u32..).zip(ends) {
+        let (slow, store) = Slow::start(supi);
+        let uri = store.uri(LIMITS);
+        let connect = || {
+            let uri = uri.clone();
+            tokio::task::spawn_blocking(move || Arc::new(long_connected(&uri)))
+        };
+        let mut server = restoring_server().await;
+        server.attach_ue_context_store(connect().await.unwrap());
+        let ue = u64::from(id);
+        seed_registered_ue(&mut server, ue, id, supi, "ref-3164", 9, false);
+        slow.holds_back(true);
+        store_now(&mut server).await;
+        slow.holds_back(false);
+        let write = slow.late.lock().unwrap()[0].clone();
+        let write = write.get_array("updates").unwrap()[0].as_document();
+        let record = at(write.unwrap(), "u.record").unwrap().clone();
+        let record: StoredUeContext = from_bson(record).unwrap();
+        let instance = server.amf_instance();
+
+        let now = Instant::now();
+        match end {
+            "implicit" => {
+                server.ue_auth_state.with_mut(ue, |s| {
+                    s.reachability = Some(Reachability {
+                        phase: ReachabilityPhase::ImplicitDeregistration,
+                        deadline: now,
+                    });
+                });
+                server.process_reachability_timers().await.unwrap();
+                settle_offloaded_sbi(&mut server).await;
+            }
+            "T3522" => {
+                let (retries, _) = NasProcTimer::T3522.config(&server.timer_configs);
+                server.ue_auth_state.with_mut(ue, |s| {
+                    s.retx = Some(NasRetx {
+                        timer: NasProcTimer::T3522,
+                        deadline: now,
+                        retries,
+                        ngap_pdu: Vec::new(),
+                        nas: RetxNas::Plain,
+                    });
+                });
+                let _ = server.process_nas_timers().await;
+            }
+            _ => server.local_deregistration(ue).await.unwrap(),
+        }
+        assert!(!server.ue_auth_state.contains(ue), "{end}");
+        store_now(&mut server).await;
+        slow.catches_up();
+        assert!(slow.documents.get(supi).is_none(), "{end}");
+        let other = connect().await.unwrap();
+        let stored = tokio::task::spawn_blocking(move || {
+            let restored = other.load(&instance).unwrap();
+            assert!(!restored.iter().any(|r| r.supi == supi));
+            other.put(&StoredUeContext {
+                amf_instance_id: THERE.to_string(),
+                ..record
+            })
+        });
+        assert_eq!(stored.await.unwrap(), Ok(Written::Stored), "{end}");
+    }
 }

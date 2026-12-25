@@ -19,6 +19,7 @@ type Answer = dyn Fn(&Document) -> Option<Document> + Send + Sync;
 struct State {
     silent: AtomicBool,
     dead: AtomicBool,
+    gone: AtomicBool,
     delay_ms: AtomicU64,
     connections: AtomicUsize,
     commands: Mutex<Vec<Document>>,
@@ -67,6 +68,11 @@ impl FakeMongo {
         self.state.dead.store(true, Ordering::SeqCst);
     }
 
+    /// End every connection at its next message, and each new one at once.
+    pub fn go(&self, gone: bool) {
+        self.state.gone.store(gone, Ordering::SeqCst);
+    }
+
     /// Do each command from now on at once, and answer it after `delay`.
     pub fn answer_after(&self, delay: Duration) {
         let delay = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
@@ -89,6 +95,9 @@ fn serve(mut stream: TcpStream, state: &State, answer: &Answer) -> Option<()> {
     loop {
         let mut header = [0; 16];
         stream.read_exact(&mut header).ok()?;
+        if state.gone.load(Ordering::SeqCst) {
+            return None;
+        }
         let int = |at: usize| i32::from_le_bytes(header[at..at + 4].try_into().expect("4 octets"));
         let (length, id, opcode) = (int(0), int(4), int(12));
         let mut body = vec![0; usize::try_from(length).ok()?.checked_sub(16)?];

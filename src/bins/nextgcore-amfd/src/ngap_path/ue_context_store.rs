@@ -83,13 +83,13 @@ use crate::context::{
     AssignedEbi, Bitrate, GmmCapability, Guti5gs, NrCgi, PlmnId, PolicyAssociation, SNssai, Tai5gs,
     UeNetworkCapability, UeSecurityCapability,
 };
-use nextgcore_dbi::mongodb::bson::{doc, from_bson, to_bson, Document};
+use nextgcore_dbi::mongodb::bson::{doc, from_bson, to_bson, Bson, DateTime, Document};
 use nextgcore_dbi::mongodb::options::ReplaceOptions;
 use nextgcore_dbi::{Collection, DbiError, Store};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The environment variable naming the MongoDB the UE contexts are stored in, e.g.
 /// `mongodb://mongo/nextgcore`. Unset (or empty): no storage, today's behaviour.
@@ -110,6 +110,13 @@ pub const DL_COUNT_RESTORE_MARGIN: u32 = 127;
 /// How long the store's server selection may take at startup, unless the URI's
 /// `serverSelectionTimeoutMS` says otherwise.
 pub const SERVER_SELECTION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The collection that numbers the AMF processes, see [`MongoBackend`].
+const RUNS: &str = "amf_ue_context_runs";
+
+/// How long after its time limit a write may still be done by the server. The kernel gives up
+/// sending what a closed connection has left before that.
+const MAX_LATE: Duration = Duration::from_secs(15 * 60);
 
 /// How long the shutdown waits for the final flush to reach the store.
 pub const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
@@ -326,15 +333,42 @@ fn holds(rec: &StoredUeContext, (set, pointer, tmsi): STmsi) -> bool {
 /// with the writer's instance id beside the record so a restart loads only its own.
 ///
 /// Each call ends in time (`nextgcore_dbi::store`). A write without an answer may still be
-/// done later, after newer ones. So each document has the `run` of the AMF process that
-/// wrote it and the `seq` of that write, and a write or delete changes only what another
-/// run wrote, or this one before (#3164).
+/// done later, after newer ones (#3164). So each document has the `run` of the AMF process
+/// that wrote it, a number that grows with each start, and the `seq` of that write. A write or
+/// delete changes only what an earlier run wrote, or this one before.
+///
+/// Such a write could also bring back a UE that was deleted meanwhile. For [`MAX_LATE`] after a
+/// failed write, after the UE came from another AMF of the set, and after the start (the writes
+/// of the process before), deleting a UE therefore leaves a tombstone, a document without
+/// `record`, with which the late write collides. Any AMF of the set replaces the tombstone when
+/// it stores the UE, by its exact `run` and `seq`. Otherwise the server removes it after
+/// [`MAX_LATE`].
 pub struct MongoBackend {
     collection: Collection,
-    run: String,
+    run: i64,
     seq: AtomicI64,
+    started: Instant,
+    late: std::sync::Mutex<Late>,
     /// See [`UeContextBackend::take_unsure`].
     unsure: std::sync::Mutex<HashSet<String>>,
+}
+
+/// The SUPIs for which a write may still be done late, and since when.
+#[derive(Default)]
+struct Late {
+    since: HashMap<String, Instant>,
+    /// The size at which the old ones are taken out.
+    full: usize,
+}
+
+impl Late {
+    fn add(&mut self, supi: &str) {
+        if self.since.len() >= self.full {
+            self.since.retain(|_, since| since.elapsed() < MAX_LATE);
+            self.full = 1024.max(2 * self.since.len());
+        }
+        self.since.insert(supi.to_string(), Instant::now());
+    }
 }
 
 impl MongoBackend {
@@ -360,10 +394,16 @@ impl MongoBackend {
                 log::warn!("UE context store index not created: {e}");
             }
         }
+        if let Err(e) = collection.expire("deleted_at", MAX_LATE) {
+            log::warn!("UE context store index not created: {e}");
+        }
+        let run = store.collection(RUNS).next_number("runs", "last");
         Ok(Self {
             collection,
-            run: uuid::Uuid::new_v4().to_string(),
+            run: run.map_err(|e| e.to_string())?,
             seq: AtomicI64::new(0),
+            started: Instant::now(),
+            late: Default::default(),
             unsure: Default::default(),
         })
     }
@@ -379,10 +419,68 @@ impl MongoBackend {
     fn next_write(&self) -> (i64, Document) {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let before = doc! { "$or": [
-            { "run": { "$ne": &self.run } },
-            { "seq": { "$lt": seq } },
+            // As an AMF without run numbers wrote it.
+            { "run": null },
+            { "run": { "$lt": self.run } },
+            { "run": self.run, "seq": { "$lt": seq } },
         ] };
         (seq, before)
+    }
+
+    /// [`MAX_LATE`] after the start is over.
+    #[cfg(test)]
+    pub(super) fn runs_for_long(&mut self) {
+        self.started = Instant::now().checked_sub(MAX_LATE).expect("uptime");
+    }
+
+    /// Note that a write for `supi`, of this AMF or another, may be done later.
+    fn note_late(&self, supi: &str) {
+        self.late
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add(supi);
+    }
+
+    fn may_be_late(&self, supi: &str) -> bool {
+        let late = self.late.lock().unwrap_or_else(|e| e.into_inner());
+        let since = late.since.get(supi).unwrap_or(&self.started);
+        since.elapsed() < MAX_LATE
+    }
+
+    /// Put `document` in the place of this instance's own older one, of none, or of the
+    /// tombstone of another instance. Else give what is there.
+    fn replace(
+        &self,
+        supi: &str,
+        instance: &str,
+        mut document: Document,
+    ) -> Result<Option<Document>, DbiError> {
+        let (seq, before) = self.next_write();
+        document
+            .extend(doc! { "_id": supi, "amf_instance_id": instance, "run": self.run, "seq": seq });
+        // Matched on the owner too: a document of another instance does not match, and
+        // the upsert then collides with its `_id`, which is how a lost UE shows.
+        let mut own = doc! { "_id": supi, "amf_instance_id": instance };
+        own.extend(before);
+        let upsert = ReplaceOptions::builder().upsert(true).build();
+        match self.collection.replace_one(own, document.clone(), upsert) {
+            Ok(_) => return Ok(None),
+            Err(e) if is_duplicate_key(&e) => {}
+            Err(e) => return Err(e),
+        }
+        let held = self.collection.find_one(doc! { "_id": supi }, None)?;
+        let changed = || DbiError::ParseError("the record changed meanwhile".to_string());
+        let held = held.ok_or_else(changed)?;
+        if held.contains_key("record") || held.get_str("amf_instance_id") == Ok(instance) {
+            return Ok(Some(held));
+        }
+        self.note_late(supi);
+        let replaced = self
+            .collection
+            .replace_one(exactly(&held), document, None)?;
+        (replaced.matched_count == 1)
+            .then_some(None)
+            .ok_or_else(changed)
     }
 }
 
@@ -408,15 +506,18 @@ impl UeContextBackend for MongoBackend {
             .get_str("amf_instance_id")
             .unwrap_or_default()
             .to_string();
+        let (seq, _) = self.next_write();
         let mut rec: StoredUeContext = doc
             .get("record")
             .cloned()
             .ok_or_else(|| "stored UE context without a record".to_string())
             .and_then(|r| from_bson(r).map_err(|e| e.to_string()))?;
         let claimed = self.collection.update_one(
-            doc! { "_id": &rec.supi, "amf_instance_id": &from },
+            exactly(&doc),
             doc! { "$set": {
                 "amf_instance_id": to_instance,
+                "run": self.run,
+                "seq": seq,
                 "record.amf_instance_id": to_instance,
             } },
             None,
@@ -424,66 +525,65 @@ impl UeContextBackend for MongoBackend {
         let ours = match claimed {
             Ok(result) => result.modified_count == 1,
             // Whether it was done, the record says.
-            Err(DbiError::Timeout(_)) => match self.owner(&rec.supi) {
-                Ok(Some(owner)) if owner == to_instance => true,
-                Ok(Some(owner)) if owner != from => false,
-                Ok(None) => false,
-                still => {
-                    let mut unsure = self.unsure.lock().unwrap_or_else(|e| e.into_inner());
-                    unsure.insert(rec.supi);
-                    return Err(match still {
-                        Err(e) => e,
-                        Ok(_) => "the claim got no answer and is not done yet".to_string(),
-                    });
+            Err(e) => {
+                self.note_late(&rec.supi);
+                match self.owner(&rec.supi) {
+                    Ok(Some(owner)) if owner == to_instance => true,
+                    Ok(Some(owner)) if owner != from => false,
+                    Ok(None) => false,
+                    still => {
+                        let mut unsure = self.unsure.lock().unwrap_or_else(|e| e.into_inner());
+                        unsure.insert(rec.supi);
+                        return Err(match still {
+                            Err(e) => e,
+                            Ok(_) => format!("the claim is not done yet: {e}"),
+                        });
+                    }
                 }
-            },
-            Err(e) => return Err(e.to_string()),
+            }
         };
         if !ours {
             return Ok(None);
         }
+        self.note_late(&rec.supi);
         rec.amf_instance_id = to_instance.to_string();
         Ok(Some(rec))
     }
 
     fn put(&self, rec: &StoredUeContext) -> Result<Written, String> {
         let record = to_bson(rec).map_err(|e| e.to_string())?;
-        let (seq, before) = self.next_write();
-        // Matched on the owner too: a record of another instance does not match, and
-        // the upsert then collides with its `_id`, which is how a lost UE shows.
-        let mut filter = doc! { "_id": &rec.supi, "amf_instance_id": &rec.amf_instance_id };
-        filter.extend(before);
-        let upsert = ReplaceOptions::builder().upsert(true).build();
-        let written = self.collection.replace_one(
-            filter,
-            doc! {
-                "_id": &rec.supi,
-                "amf_instance_id": &rec.amf_instance_id,
-                "run": &self.run,
-                "seq": seq,
-                "record": record,
-            },
-            upsert,
-        );
-        match written {
-            Ok(_) => Ok(Written::Stored),
-            Err(e) if is_duplicate_key(&e) => match self.owner(&rec.supi)? {
-                // A newer write of this process is there.
-                Some(owner) if owner == rec.amf_instance_id => Ok(Written::Stored),
-                Some(_) => Ok(Written::Lost),
-                None => Err("the record was deleted meanwhile".to_string()),
-            },
-            Err(e) => Err(e.to_string()),
+        match self.replace(&rec.supi, &rec.amf_instance_id, doc! { "record": record }) {
+            Ok(None) => Ok(Written::Stored),
+            // A newer write of this AMF is there.
+            Ok(Some(held)) if held.get_str("amf_instance_id") == Ok(&rec.amf_instance_id) => {
+                Ok(Written::Stored)
+            }
+            Ok(Some(_)) => Ok(Written::Lost),
+            Err(e) => {
+                self.note_late(&rec.supi);
+                Err(e.to_string())
+            }
         }
     }
 
     fn delete(&self, supi: &str, amf_instance_id: &str) -> Result<(), String> {
-        let mut filter = doc! { "_id": supi, "amf_instance_id": amf_instance_id };
-        filter.extend(self.next_write().1);
-        self.collection
-            .delete_one(filter)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        let done = if self.may_be_late(supi) {
+            let tombstone = doc! { "deleted_at": DateTime::now() };
+            match self.replace(supi, amf_instance_id, tombstone) {
+                Ok(Some(held)) if held.get_str("amf_instance_id") != Ok(amf_instance_id) => {
+                    // Another AMF has the UE. A late claim of this one no longer matches.
+                    let claimed = doc! { "$inc": { "claims": 1 } };
+                    let other = self.collection.update_one(exactly(&held), claimed, None);
+                    other.map(drop)
+                }
+                done => done.map(drop),
+            }
+        } else {
+            let mut filter = doc! { "_id": supi, "amf_instance_id": amf_instance_id };
+            filter.extend(self.next_write().1);
+            self.collection.delete_one(filter).map(drop)
+        };
+        done.map_err(|e| e.to_string())
     }
 
     fn owner(&self, supi: &str) -> Result<Option<String>, String> {
@@ -491,13 +591,15 @@ impl UeContextBackend for MongoBackend {
             .collection
             .find_one(doc! { "_id": supi }, None)
             .map_err(|e| e.to_string())?
+            // Not the owner of a tombstone.
+            .filter(|d| d.contains_key("record"))
             .and_then(|d| d.get_str("amf_instance_id").ok().map(str::to_string)))
     }
 
     fn load(&self, amf_instance_id: &str) -> Result<Vec<StoredUeContext>, String> {
         let found = self
             .collection
-            .find(doc! { "amf_instance_id": amf_instance_id })
+            .find(doc! { "amf_instance_id": amf_instance_id, "record": { "$ne": null } })
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for doc in found {
@@ -514,6 +616,20 @@ impl UeContextBackend for MongoBackend {
     fn take_unsure(&self) -> HashSet<String> {
         std::mem::take(&mut *self.unsure.lock().unwrap_or_else(|e| e.into_inner()))
     }
+}
+
+/// The condition that a document is still `held`, whoever wrote it.
+fn exactly(held: &Document) -> Document {
+    let same = |field: &str| {
+        (
+            field.to_string(),
+            held.get(field).cloned().unwrap_or(Bson::Null),
+        )
+    };
+    ["_id", "amf_instance_id", "run", "seq", "claims"]
+        .map(same)
+        .into_iter()
+        .collect()
 }
 
 /// Whether `e` is MongoDB's duplicate key error (11000).

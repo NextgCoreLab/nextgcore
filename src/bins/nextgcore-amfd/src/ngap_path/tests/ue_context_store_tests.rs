@@ -1912,6 +1912,28 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
     );
     backend.delete(&rec.supi, PEER).expect("delete");
     assert!(backend.load(PEER).expect("load").is_empty());
+    // What is done late does not bring the UE back, not from the process before either.
+    assert_eq!(restarted.put(&changed), Ok(Written::Stored), "deleted here");
+    restarted
+        .delete(&rec.supi, &rec.amf_instance_id)
+        .expect("delete");
+    for late in [&restarted, &backend] {
+        late.next_write_is_late();
+        late.put(&rec).expect("a tombstone is there");
+        assert_eq!(late.owner(&rec.supi), Ok(None));
+    }
+    assert!(backend.take_over(s_tmsi, PEER).expect("lookup").is_none());
+    let (mut theirs, mut long) = (
+        changed.clone(),
+        MongoBackend::connect(&uri).expect("connects"),
+    );
+    theirs.amf_instance_id = PEER.to_string();
+    long.runs_for_long();
+    assert_eq!(long.put(&theirs), Ok(Written::Stored), "another AMF");
+    assert_eq!(restarted.put(&changed), Ok(Written::Lost));
+    long.delete(&rec.supi, PEER).expect("delete");
+    assert_eq!(long.owner(&rec.supi), Ok(None));
+    assert_eq!(restarted.put(&changed), Ok(Written::Stored), "back again");
 }
 
 /// Only a 5G-GUTI of a served GUAMI can bring its UE back to this AMF: a record whose

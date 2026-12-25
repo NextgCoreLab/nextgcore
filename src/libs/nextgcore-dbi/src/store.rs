@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use mongodb::bson::{doc, Document};
 use mongodb::options::{
-    ClientOptions, ConnectionString, EstimatedDocumentCountOptions, FindOneOptions, FindOptions,
-    ReplaceOptions, UpdateOptions,
+    ClientOptions, ConnectionString, EstimatedDocumentCountOptions, FindOneAndUpdateOptions,
+    FindOneOptions, FindOptions, IndexOptions, ReplaceOptions, ReturnDocument, UpdateOptions,
 };
 use mongodb::results::{DeleteResult, InsertOneResult, UpdateResult};
 use mongodb::IndexModel;
@@ -286,12 +286,36 @@ impl Collection {
         self.call(|c| async move { c.replace_one(filter, replacement, options).await })
     }
 
+    /// Add one to the number `field` of the document `id`, which is made if needed, and give
+    /// the new number. No two calls get the same.
+    pub fn next_number(&self, id: &str, field: &str) -> DbiResult<i64> {
+        let options = FindOneAndUpdateOptions::builder()
+            .upsert(true)
+            .return_document(ReturnDocument::After)
+            .build();
+        let (id, add) = (doc! { "_id": id }, doc! { "$inc": { field: 1_i64 } });
+        let found = self.call(|c| async move { c.find_one_and_update(id, add, options).await })?;
+        found
+            .and_then(|d| d.get_i64(field).ok())
+            .ok_or_else(|| DbiError::ParseError(format!("no number {field}")))
+    }
+
     pub fn delete_one(&self, filter: Document) -> DbiResult<DeleteResult> {
         self.call(|c| async move { c.delete_one(filter, None).await })
     }
 
     pub fn create_index(&self, keys: Document) -> DbiResult<()> {
-        let index = IndexModel::builder().keys(keys).build();
+        self.index(IndexModel::builder().keys(keys).build())
+    }
+
+    /// Have the server remove each document `after` the date in its `field`.
+    pub fn expire(&self, field: &str, after: Duration) -> DbiResult<()> {
+        let options = IndexOptions::builder().expire_after(after).build();
+        let index = IndexModel::builder().keys(doc! { field: 1 });
+        self.index(index.options(options).build())
+    }
+
+    fn index(&self, index: IndexModel) -> DbiResult<()> {
         self.call(|c| async move { c.create_index(index, None).await.map(|_| ()) })
     }
 }
@@ -497,6 +521,32 @@ mod tests {
         while server.connections() > 4 {
             assert!(Instant::now() < until, "{} open", server.connections());
             std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// The server is gone, not only silent: the driver itself waits for one and gives up. That
+    /// works on a thread without a tokio runtime, as the UE context writer of the AMF is one,
+    /// and the call after it finds the server again.
+    #[test]
+    fn a_plain_thread_waits_for_a_server_that_is_gone_2930() {
+        let server = FakeMongo::start(|_| None);
+        let uri = server.uri("serverSelectionTimeoutMS=300&socketTimeoutMS=3000");
+        let store = Store::connect(&uri).unwrap();
+        let c = store.collection("c");
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        server.go(true);
+        for n in 0..3 {
+            let started = Instant::now();
+            let gone = c.delete_one(doc! {}).unwrap_err();
+            // The first may still have a connection.
+            let selection = gone.to_string().contains("Server selection timeout");
+            assert!(selection || n == 0, "{gone}");
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+        server.go(false);
+        let until = Instant::now() + Duration::from_secs(15);
+        while c.delete_one(doc! {}).is_err() {
+            assert!(Instant::now() < until, "the server is back");
         }
     }
 }
