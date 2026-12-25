@@ -474,10 +474,12 @@ fn sbi_endpoint(config: &SmfConfig) -> nextgcore_core::sockaddr::SbiEndpoint {
 }
 
 /// #1322: the callback base URI: `SMF_SBI_ADVERTISE_URI` when set (an empty or
-/// wildcard one is refused), else `http://<advertised host>:<port>`. `Err` when
-/// there is nothing reachable to advertise: the SMF must not start.
+/// wildcard one is refused), else the advertised host and port, with the scheme that the
+/// listener serves (#3097). `Err` when there is nothing reachable to advertise: the SMF
+/// must not start.
 fn smf_advertise_uri(
     env_uri: Option<String>,
+    scheme: nextgcore_sbi::types::UriScheme,
     sbi: &nextgcore_core::sockaddr::SbiEndpoint,
 ) -> std::result::Result<String, String> {
     if let Some(uri) = env_uri.map(|u| u.trim().trim_end_matches('/').to_string()) {
@@ -494,10 +496,7 @@ fn smf_advertise_uri(
              SMF hands a peer would be unreachable"
         )
     })?;
-    Ok(format!(
-        "http://{}",
-        nextgcore_sbi::uri_encode::uri_authority(host, sbi.port)
-    ))
+    Ok(nextgcore_sbi::uri_encode::uri_base(scheme, host, sbi.port))
 }
 
 /// Base URI for callbacks (e.g. `http://10.0.0.5:7777`).
@@ -1313,6 +1312,49 @@ async fn main() -> Result<()> {
         global_context().set_nrf_uri(uri).await;
     }
 
+    let sbi_addr: SocketAddr =
+        nextgcore_core::sockaddr::parse_listen_addr(&config.sbi_addr, config.sbi_port)
+            .context("Invalid SBI address")?;
+    // #1308: loopback by default; say which setting opens it to remote peers.
+    nextgcore_core::sockaddr::warn_if_loopback_listener(
+        "SBI",
+        &sbi_addr,
+        "smf.sbi.server[0].address in the config file",
+    );
+    let mut sbi_server_config = NextgcoreSbiServerConfig::new(sbi_addr);
+    // Issue #63: resolve the SBI security profile, PRODUCTION by default. The
+    // production profile requires OAuth2, so the outbound token client is
+    // installed too -- a producer that demands tokens must also present them.
+    let sbi_profile = nextgcore_sbi::security::SbiProfile::resolve();
+    if sbi_profile.is_production() || oauth2_required(&config_path) {
+        sbi_server_config = apply_oauth2_enforcement(sbi_server_config).await;
+    }
+    let nrf_uri = nextgcore_sbi::context::global_context()
+        .get_nrf_uri()
+        .await
+        .unwrap_or_default();
+    sbi_server_config = nextgcore_sbi::security::apply_sbi_security_profile(
+        sbi_server_config,
+        sbi_profile,
+        nextgcore_sbi::types::NfType::Smf,
+        &nrf_uri,
+    )?;
+    // #273: perform the producer half of TS 29.500 §6.4. The heartbeat worker
+    // registered below publishes this SMF's session load to the process reporter
+    // on every tick, and this makes each Nsmf response carry the resulting
+    // `3gpp-Sbi-Oci` once that load crosses the overload threshold — so an AMF
+    // creating PDU sessions backs off before `smf_ue_add` starts refusing them
+    // outright (§6.4.3.2).
+    //
+    // NOTE: this is the SMF-instance-wide metric. Per-S-NSSAI/DNN overload
+    // reporting (§6.4.3.4.5.2.2) is optional for an SMF and is not done here; see
+    // specs/decide-oci-shedding-default-and-producer-metric-source.md.
+    sbi_server_config = sbi_server_config.with_self_overload_reporting();
+    sbi_server_config = with_callback_exemptions(sbi_server_config);
+    // #1791: the NFProfile advertises the scheme this listener serves.
+    let sbi_scheme = sbi_server_config.scheme;
+    let sbi_server = SbiServer::new(sbi_server_config);
+
     // #1322: the SBI host peers are told: NEXTGCORE_SBI_ADVERTISE, else
     // smf.sbi.server[0].advertise, else the bind when it is not a wildcard.
     let sbi = sbi_endpoint(&config);
@@ -1320,9 +1362,13 @@ async fn main() -> Result<()> {
     // AMF/UDM/EASDF callbacks): SMF_SBI_ADVERTISE_URI, else the advertised host.
     // With a wildcard bind and nothing to advertise, the SMF refuses to start
     // rather than hand peers 0.0.0.0 (or a loopback URI they cannot reach).
-    let advertise_uri = smf_advertise_uri(std::env::var("SMF_SBI_ADVERTISE_URI").ok(), &sbi)
-        .map_err(|why| anyhow::anyhow!(why))?;
-    log::info!("SBI advertise URI for callbacks: {advertise_uri}");
+    let advertise_uri = smf_advertise_uri(
+        std::env::var("SMF_SBI_ADVERTISE_URI").ok(),
+        sbi_scheme,
+        &sbi,
+    )
+    .map_err(|why| anyhow::anyhow!(why))?;
+    log::info!("Callback base: {advertise_uri}");
     let _ = SELF_SBI_URI.set(advertise_uri.clone());
 
     // ---- #114: EASDF DNS-context leg (TS 23.501 §5.6.7), OFF by default ----
@@ -1473,49 +1519,6 @@ async fn main() -> Result<()> {
     log::info!("SMF state machine initialized");
 
     // Start SBI HTTP/2 server
-    let sbi_addr: SocketAddr =
-        nextgcore_core::sockaddr::parse_listen_addr(&config.sbi_addr, config.sbi_port)
-            .context("Invalid SBI address")?;
-    // #1308: loopback by default; say which setting opens it to remote peers.
-    nextgcore_core::sockaddr::warn_if_loopback_listener(
-        "SBI",
-        &sbi_addr,
-        "smf.sbi.server[0].address in the config file",
-    );
-    let mut sbi_server_config = NextgcoreSbiServerConfig::new(sbi_addr);
-    // Issue #63: resolve the SBI security profile, PRODUCTION by default. The
-    // production profile requires OAuth2, so the outbound token client is
-    // installed too -- a producer that demands tokens must also present them.
-    let sbi_profile = nextgcore_sbi::security::SbiProfile::resolve();
-    if sbi_profile.is_production() || oauth2_required(&config_path) {
-        sbi_server_config = apply_oauth2_enforcement(sbi_server_config).await;
-    }
-    let nrf_uri = nextgcore_sbi::context::global_context()
-        .get_nrf_uri()
-        .await
-        .unwrap_or_default();
-    sbi_server_config = nextgcore_sbi::security::apply_sbi_security_profile(
-        sbi_server_config,
-        sbi_profile,
-        nextgcore_sbi::types::NfType::Smf,
-        &nrf_uri,
-    )?;
-    // #273: perform the producer half of TS 29.500 §6.4. The heartbeat worker
-    // registered below publishes this SMF's session load to the process reporter
-    // on every tick, and this makes each Nsmf response carry the resulting
-    // `3gpp-Sbi-Oci` once that load crosses the overload threshold — so an AMF
-    // creating PDU sessions backs off before `smf_ue_add` starts refusing them
-    // outright (§6.4.3.2).
-    //
-    // NOTE: this is the SMF-instance-wide metric. Per-S-NSSAI/DNN overload
-    // reporting (§6.4.3.4.5.2.2) is optional for an SMF and is not done here; see
-    // specs/decide-oci-shedding-default-and-producer-metric-source.md.
-    sbi_server_config = sbi_server_config.with_self_overload_reporting();
-    sbi_server_config = with_callback_exemptions(sbi_server_config);
-    // #1791: the NFProfile advertises the scheme this listener serves.
-    let sbi_scheme = sbi_server_config.scheme;
-    let sbi_server = SbiServer::new(sbi_server_config);
-
     sbi_server
         .start(smf_sbi_request_handler)
         .await
@@ -45396,6 +45399,7 @@ mod shipped_config_tests {
 mod tests_advertise_uri_1322 {
     use super::{smf_advertise_uri, SmfConfig};
     use nextgcore_core::sockaddr::SbiEndpoint;
+    use nextgcore_sbi::types::UriScheme::{Http, Https};
 
     fn ep(host: &str, advertise: Option<&str>) -> SbiEndpoint {
         SbiEndpoint {
@@ -45408,20 +45412,25 @@ mod tests_advertise_uri_1322 {
     #[test]
     fn the_callback_base_is_the_advertised_host_never_a_wildcard() {
         assert_eq!(
-            smf_advertise_uri(None, &ep("0.0.0.0", Some("10.0.0.4"))).unwrap(),
+            smf_advertise_uri(None, Http, &ep("0.0.0.0", Some("10.0.0.4"))).unwrap(),
             "http://10.0.0.4:7777"
         );
         assert_eq!(
-            smf_advertise_uri(None, &ep("fd00::4", Some("fd00::4"))).unwrap(),
+            smf_advertise_uri(None, Http, &ep("fd00::4", Some("fd00::4"))).unwrap(),
             "http://[fd00::4]:7777"
         );
+        assert_eq!(
+            smf_advertise_uri(None, Https, &ep("10.0.0.4", Some("10.0.0.4"))).unwrap(),
+            "https://10.0.0.4:7777"
+        );
         for wildcard in ["0.0.0.0", "::"] {
-            let e = smf_advertise_uri(None, &ep(wildcard, None)).unwrap_err();
+            let e = smf_advertise_uri(None, Http, &ep(wildcard, None)).unwrap_err();
             assert!(e.starts_with("refusing to start"), "{e}");
         }
         assert_eq!(
             smf_advertise_uri(
                 Some("http://smf.example:7777/".into()),
+                Https,
                 &ep("0.0.0.0", None)
             )
             .unwrap(),
@@ -45430,7 +45439,8 @@ mod tests_advertise_uri_1322 {
         );
         for bad in ["http://0.0.0.0:7777", "http://[::]:7777", "http://", ""] {
             assert!(
-                smf_advertise_uri(Some(bad.into()), &ep("10.0.0.4", Some("10.0.0.4"))).is_err(),
+                smf_advertise_uri(Some(bad.into()), Http, &ep("10.0.0.4", Some("10.0.0.4")))
+                    .is_err(),
                 "{bad}"
             );
         }
