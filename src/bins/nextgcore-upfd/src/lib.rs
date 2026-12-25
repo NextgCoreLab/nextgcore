@@ -52,6 +52,7 @@ pub mod n4_build;
 pub mod n4_handler;
 pub mod n6_delay;
 pub mod nat_exclude;
+pub mod owed_reports;
 pub mod path_qos;
 pub mod per_cp;
 pub mod pfcp_dup;

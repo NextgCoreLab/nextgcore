@@ -144,92 +144,13 @@ pub fn start(
     pfcp_server.set_applied_events(applied_events);
 
     // Data plane → PFCP report channel (Downlink Data Reports on first
-    // buffered packet, Error Indication Reports from GTP-U)
-    let (report_tx, mut report_rx) = tokio::sync::mpsc::channel::<data_plane::UpfReportEvent>(100);
+    // buffered packet, usage and monitoring reports)
+    let (report_tx, report_rx) = tokio::sync::mpsc::channel::<data_plane::UpfReportEvent>(100);
     data_plane.set_report_channel(report_tx);
     let pfcp_for_reports = pfcp_server.clone();
+    let dp_for_reports = data_plane.clone();
     runtime.spawn_watched("report", async move {
-        while let Some(event) = report_rx.recv().await {
-            match event {
-                data_plane::UpfReportEvent::DownlinkDataReport {
-                    upf_seid,
-                    smf_seid,
-                    pdr_id,
-                    flow,
-                } => {
-                    if let Err(e) = pfcp_for_reports
-                        .send_downlink_data_report(upf_seid, smf_seid, pdr_id, flow)
-                        .await
-                    {
-                        log::error!("Failed to send Downlink Data Report: {e}");
-                    }
-                }
-                data_plane::UpfReportEvent::ErrorIndicationReport {
-                    upf_seid,
-                    smf_seid,
-                    remote_teid,
-                    peer,
-                } => {
-                    if let Err(e) = pfcp_for_reports
-                        .send_error_indication_report(upf_seid, smf_seid, remote_teid, peer)
-                        .await
-                    {
-                        log::error!("Failed to send Error Indication Report: {e}");
-                    }
-                }
-                // #80: a quota exhausted on the forwarding path. Reported IMMEDIATELY
-                // rather than waiting for the 10-second harvest, because TS 29.244
-                // §5.2.2.2.2 has the UP function report when the quota is exhausted --
-                // and for online charging the moment a subscriber is cut off is the one
-                // moment the CP function needs promptly. The harvest still reports it as
-                // a backstop if this event is dropped (the URR's `threshold_exceeded` is
-                // also set), so the report cannot be lost, only duplicated -- and a
-                // duplicate carries its own UR-SEQN, which is what §8.2.60 exists for.
-                // #935: N3 path failure/recovery -> PFCP Node Report (§7.4.5.1).
-                // #1389: GTP-U path QoS -> PFCP Node Report with GPQR (§5.24.5.2).
-                data_plane::UpfReportEvent::PathQosReport { cp, reports } => {
-                    if let Err(e) = pfcp_for_reports
-                        .send_gtpu_path_qos_report(&cp, &reports)
-                        .await
-                    {
-                        log::warn!("GTP-U path QoS report was NOT sent: {e}");
-                    }
-                }
-                // #1389 part 2: N6 delay -> PFCP Node Report with N6DR (§5.33.8.3).
-                data_plane::UpfReportEvent::N6DelayReport { cp, reports } => {
-                    if let Err(e) = pfcp_for_reports.send_n6_delay_report(&cp, &reports).await {
-                        log::warn!("N6 delay measurement report was NOT sent: {e}");
-                    }
-                }
-                // #1389 part 3: per QoS flow QoS monitoring -> PFCP Session Report
-                // with SESR (§5.24.4.3).
-                data_plane::UpfReportEvent::QosMonitoringReport { upf_seid, reports } => {
-                    if let Err(e) = pfcp_for_reports
-                        .send_qos_monitoring_report(upf_seid, &reports)
-                        .await
-                    {
-                        log::warn!("QoS monitoring report was NOT sent: {e}");
-                    }
-                }
-                data_plane::UpfReportEvent::PathReport { failure, peers } => {
-                    if let Err(e) = pfcp_for_reports.send_node_report(failure, &peers).await {
-                        log::warn!("User-plane path report for {peers:?} was NOT sent: {e}");
-                    }
-                }
-                data_plane::UpfReportEvent::QuotaExhausted {
-                    upf_seid,
-                    smf_seid,
-                    urr_id,
-                } => {
-                    if let Err(e) = pfcp_for_reports
-                        .send_quota_exhausted_report(upf_seid, smf_seid, urr_id)
-                        .await
-                    {
-                        log::error!("Failed to send quota-exhausted Usage Report: {e}");
-                    }
-                }
-            }
-        }
+        run_reports(&dp_for_reports, report_rx, &pfcp_for_reports).await;
         Ok::<(), std::io::Error>(())
     });
 
@@ -384,6 +305,102 @@ pub fn start(
         .handles
         .extend([heartbeat_handle, path_mgmt_handle].map(|h| h.abort_handle()));
     runtime
+}
+
+/// Send the CP functions what the data plane reports: the events of `queue` until it
+/// closes, and the path and tunnel states they are owed (#3242).
+pub(crate) async fn run_reports(
+    data_plane: &DataPlane,
+    mut queue: tokio::sync::mpsc::Receiver<data_plane::UpfReportEvent>,
+    pfcp: &PfcpServer,
+) {
+    loop {
+        // Neither side waits for the other to run empty: one of the ready ones is taken.
+        let event = tokio::select! {
+            event = queue.recv() => match event {
+                Some(event) => event,
+                None => return,
+            },
+            event = data_plane.next_owed_report() => event,
+        };
+        send_report(pfcp, event).await;
+    }
+}
+
+async fn send_report(pfcp: &PfcpServer, event: data_plane::UpfReportEvent) {
+    match event {
+        data_plane::UpfReportEvent::DownlinkDataReport {
+            upf_seid,
+            smf_seid,
+            pdr_id,
+            flow,
+        } => {
+            if let Err(e) = pfcp
+                .send_downlink_data_report(upf_seid, smf_seid, pdr_id, flow)
+                .await
+            {
+                log::error!("Failed to send Downlink Data Report: {e}");
+            }
+        }
+        data_plane::UpfReportEvent::ErrorIndicationReport {
+            upf_seid,
+            smf_seid,
+            remote_teid,
+            peer,
+        } => {
+            if let Err(e) = pfcp
+                .send_error_indication_report(upf_seid, smf_seid, remote_teid, peer)
+                .await
+            {
+                log::error!("Failed to send Error Indication Report: {e}");
+            }
+        }
+        // #80: a quota exhausted on the forwarding path. Reported IMMEDIATELY
+        // rather than waiting for the 10-second harvest, because TS 29.244
+        // §5.2.2.2.2 has the UP function report when the quota is exhausted --
+        // and for online charging the moment a subscriber is cut off is the one
+        // moment the CP function needs promptly. The harvest still reports it as
+        // a backstop if this event is dropped (the URR's `threshold_exceeded` is
+        // also set), so the report cannot be lost, only duplicated -- and a
+        // duplicate carries its own UR-SEQN, which is what §8.2.60 exists for.
+        // #935: N3 path failure/recovery -> PFCP Node Report (§7.4.5.1).
+        // #1389: GTP-U path QoS -> PFCP Node Report with GPQR (§5.24.5.2).
+        data_plane::UpfReportEvent::PathQosReport { cp, reports } => {
+            if let Err(e) = pfcp.send_gtpu_path_qos_report(&cp, &reports).await {
+                log::warn!("GTP-U path QoS report was NOT sent: {e}");
+            }
+        }
+        // #1389 part 2: N6 delay -> PFCP Node Report with N6DR (§5.33.8.3).
+        data_plane::UpfReportEvent::N6DelayReport { cp, reports } => {
+            if let Err(e) = pfcp.send_n6_delay_report(&cp, &reports).await {
+                log::warn!("N6 delay measurement report was NOT sent: {e}");
+            }
+        }
+        // #1389 part 3: per QoS flow QoS monitoring -> PFCP Session Report
+        // with SESR (§5.24.4.3).
+        data_plane::UpfReportEvent::QosMonitoringReport { upf_seid, reports } => {
+            if let Err(e) = pfcp.send_qos_monitoring_report(upf_seid, &reports).await {
+                log::warn!("QoS monitoring report was NOT sent: {e}");
+            }
+        }
+        data_plane::UpfReportEvent::PathReport { failure, peers } => {
+            if let Err(e) = pfcp.send_node_report(failure, &peers).await {
+                log::warn!("User-plane path report for {peers:?} was NOT sent: {e}");
+            }
+        }
+        data_plane::UpfReportEvent::QuotaExhausted {
+            upf_seid,
+            smf_seid,
+            urr_id,
+        } => {
+            if let Err(e) = pfcp
+                .send_quota_exhausted_report(upf_seid, smf_seid, urr_id)
+                .await
+            {
+                log::error!("Failed to send quota-exhausted Usage Report: {e}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

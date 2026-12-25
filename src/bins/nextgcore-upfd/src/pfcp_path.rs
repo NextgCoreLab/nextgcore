@@ -856,6 +856,10 @@ fn note_refusal(what: std::fmt::Arguments<'_>) {
 /// #1389 part 2: N6 Delay Measurement Report IEs per Node Report Request.
 pub const N6_REPORTS_PER_NODE_REPORT: usize = 16;
 
+/// User plane paths named in one Node Report (#3242): with IPv6 peers it still fits an
+/// Ethernet frame.
+pub const PATHS_PER_NODE_REPORT: usize = 64;
+
 /// What the CP function of the current association has been told about the N3/N9
 /// user-plane paths (#1513).
 ///
@@ -5866,10 +5870,11 @@ impl PfcpServer {
                     .collect()
             };
             recovered.sort();
-            for (failure, peers) in [(true, &failed), (false, &recovered)] {
-                if peers.is_empty() {
-                    continue;
-                }
+            let of = |failure, paths| {
+                let reports = <[IpAddr]>::chunks(paths, PATHS_PER_NODE_REPORT);
+                reports.map(move |peers| (failure, peers))
+            };
+            for (failure, peers) in of(true, &failed).chain(of(false, &recovered)) {
                 if let Err(e) = self
                     .send_path_report(&association, failure, peers, true)
                     .await
@@ -16265,6 +16270,95 @@ mod tests {
                 .is_err(),
             "a accepted the first one"
         );
+    }
+
+    /// #3242: a re-report round names every failed path, in as many Node Reports as it
+    /// takes. This is what follows a path report that was refused or could not be sent.
+    #[tokio::test]
+    async fn a_re_report_of_many_paths_is_several_reports_3242() {
+        let (server, smf, upf, _rx) = spawn_test_server().await;
+        let dp = Arc::new(crate::data_plane::DataPlane::new(Arc::new(
+            AtomicBool::new(false),
+        )));
+        server.set_data_plane(dp.clone());
+        associate(&smf, upf, SMF_NODE, 1, None).await;
+        let max = PATHS_PER_NODE_REPORT as u8;
+        let gnbs: Vec<IpAddr> = (0..max + 10).map(|n| [10, 1, 2, n].into()).collect();
+        for gnb in &gnbs {
+            let mut table = dp.path_table.write().unwrap();
+            table.set_path_state_for_test((*gnb, 2152).into(), true);
+        }
+        server.send_node_report(true, &gnbs[..1]).await.unwrap();
+        let (seq, ..) = next_path_report(&smf).await;
+        answer_node_report(&smf, upf, seq, PfcpCause::RequestRejected as u8).await;
+        settled(&server).await;
+        resend_now(&server).await;
+        let (_, failure, mut named) = next_path_report(&smf).await;
+        assert_eq!((failure, named.len()), (true, PATHS_PER_NODE_REPORT));
+        named.extend(next_path_report(&smf).await.2);
+        assert_eq!(named, gnbs);
+    }
+
+    /// **#3242** (TS 23.527 §5.3.2.1, §5.4.1). A path that failed, one that recovered and
+    /// a tunnel its peer does not have are reported although the report queue was full
+    /// when they were found.
+    #[tokio::test]
+    async fn path_and_tunnel_states_outlast_a_full_report_queue_3242() {
+        use crate::data_plane::UpfReportEvent;
+        let t = two_cps("127.0.0.1").await;
+        let peer = |last: u8| SocketAddr::from(([10, 1, 2, last], 2152));
+        let (tx, rx) = mpsc::channel(1);
+        t.dp.set_report_channel(tx);
+        let other = || UpfReportEvent::QuotaExhausted {
+            upf_seid: 0xDEAD,
+            smf_seid: 0,
+            urr_id: 1,
+        };
+        assert!(t.dp.send_report_event(other()));
+        assert!(!t.dp.send_report_event(other()), "the queue is full");
+
+        // The path to 9 fails, the one to 8 recovers, and 7 lost the tunnel x sends to.
+        t.dp.on_paths_failed(&[peer(9), peer(8)], 3);
+        let echo = {
+            let mut table = t.dp.path_table.write().unwrap();
+            table.set_path_state_for_test(peer(9), true);
+            table.set_path_state_for_test(peer(8), true);
+            let (to_send, _) = table.tick();
+            to_send.iter().find(|(p, _)| *p == peer(8)).unwrap().1
+        };
+        let answer = crate::data_plane::build_gtpu_echo_response(Some(echo));
+        t.dp.handle_uplink_packet(&answer, peer(8), -1).await;
+        let session = t.dp.sessions.find_by_seid(t.x).unwrap();
+        for far in session.fars.write().unwrap().values_mut() {
+            (far.ohc_teid, far.ohc_addr) = (Some(0x3242), Some(peer(7).ip()));
+        }
+        t.dp.sessions.index_remote_tunnels(&session);
+        let lost = crate::data_plane::build_gtpu_error_indication(0x3242, peer(7).ip());
+        for _ in 0..3 {
+            t.dp.handle_uplink_packet(&lost, peer(7), -1).await;
+        }
+
+        let (dp, server) = (t.dp.clone(), t.server.clone());
+        let task = tokio::spawn(async move {
+            crate::runtime::run_reports(&dp, rx, &server).await;
+        });
+        let (_, failure, peers) = next_path_report(&t.a).await;
+        assert_eq!((failure, peers), (true, vec![peer(9).ip()]));
+        let (_, failure, peers) = next_path_report(&t.a).await;
+        assert_eq!((failure, peers), (false, vec![peer(8).ip()]));
+        let report = recv_report(&t.a).await;
+        let (header, body) = ParsedPfcpHeader::parse(&report).unwrap();
+        assert_eq!(header.msg_type, pfcp_type::SESSION_REPORT_REQUEST);
+        let ies = ParsedIe::parse_all(body);
+        assert!(
+            ParsedIe::find_ie(&ies, 99).is_some(),
+            "Error Indication Report"
+        );
+        let mut buf = [0u8; 64];
+        let more = std::time::Duration::from_millis(300);
+        let more = tokio::time::timeout(more, t.a.recv_from(&mut buf)).await;
+        assert!(more.is_err(), "one report for the three Error Indications");
+        task.abort();
     }
 
     /// #2760, #1389: what one CP function provisioned for GTP-U path QoS monitoring is

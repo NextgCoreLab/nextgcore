@@ -4168,6 +4168,32 @@ pub enum UpfReportEvent {
     },
 }
 
+impl UpfReportEvent {
+    /// The kinds of reports, as [`REPORTS_WITHOUT_ROOM_METRIC`] names them.
+    const KINDS: [&'static str; 7] = [
+        "downlink_data",
+        "error_indication",
+        "path",
+        "quota",
+        "qos_monitoring",
+        "path_qos",
+        "n6_delay",
+    ];
+
+    /// Its place in [`Self::KINDS`].
+    fn kind(&self) -> usize {
+        match self {
+            Self::DownlinkDataReport { .. } => 0,
+            Self::ErrorIndicationReport { .. } => 1,
+            Self::PathReport { .. } => 2,
+            Self::QuotaExhausted { .. } => 3,
+            Self::QosMonitoringReport { .. } => 4,
+            Self::PathQosReport { .. } => 5,
+            Self::N6DelayReport { .. } => 6,
+        }
+    }
+}
+
 /// Data plane runtime context
 pub struct DataPlane {
     /// TUN device
@@ -4195,6 +4221,8 @@ pub struct DataPlane {
     pub stats: DataPlaneStats,
     /// Channel toward the PFCP layer for Session Report triggers
     pub report_tx: RwLock<Option<mpsc::Sender<UpfReportEvent>>>,
+    /// The paths and tunnels a CP function must still be told about (#3242).
+    owed_reports: crate::owed_reports::OwedReports,
     /// The IPv4 address GTP-U peers send to: the bound one, or the advertised one
     /// when the socket is bound to 0.0.0.0. It is the GTP-U Peer Address of Error
     /// Indications and the address of the F-TEIDs this UPF chooses (#2742).
@@ -4257,6 +4285,8 @@ pub struct DataPlaneStats {
     /// was not delivered (send failure, or abandoned after N1). See
     /// [`DataPlane::restore_urr_usage`].
     pub urr_reports_restored: AtomicU64,
+    /// Report events that found no room, by kind (#3242).
+    reports_without_room: [AtomicU64; UpfReportEvent::KINDS.len()],
     /// #1345: `dropped_packets` broken out by [`DropReason`], indexed by
     /// `reason as usize`. Every drop increments exactly one of these AND
     /// `dropped_packets`, so they always sum to the total.
@@ -4547,6 +4577,14 @@ impl DataPlaneStats {
                 self.drops(reason)
             ));
         }
+        let name = REPORTS_WITHOUT_ROOM_METRIC;
+        out.push_str(&format!(
+            "# HELP {name} Reports to the CP function that found no room to wait in the UPF, by kind; downlink_data ones are raised again, and quota ones left to the periodic check\n# TYPE {name} counter\n"
+        ));
+        for (kind, n) in UpfReportEvent::KINDS.iter().zip(&self.reports_without_room) {
+            let n = n.load(Ordering::Relaxed);
+            out.push_str(&format!("{name}{{report=\"{kind}\"}} {n}\n"));
+        }
         out
     }
 }
@@ -4562,6 +4600,7 @@ impl Default for DataPlaneStats {
             spoofed_packets: AtomicU64::new(0),
             oversize_packets: AtomicU64::new(0),
             urr_reports_restored: AtomicU64::new(0),
+            reports_without_room: Default::default(),
             drops_by_reason: std::array::from_fn(|_| AtomicU64::new(0)),
             drop_last_logged_ms: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             epoch: std::time::Instant::now(),
@@ -4604,6 +4643,9 @@ fn drop_log_lines(
 
 /// The labelled Prometheus family of [`DataPlaneStats::drops`] (#1345).
 pub const DROPS_BY_REASON_METRIC: &str = "upf_dataplane_dropped_packets_by_reason_total";
+
+/// The labelled Prometheus family of the report events that found no room (#3242).
+const REPORTS_WITHOUT_ROOM_METRIC: &str = "upf_dataplane_reports_without_room_total";
 
 impl DataPlane {
     /// #2287, tests: delay the runtime's apply of each session event by `d`.
@@ -4658,6 +4700,7 @@ impl DataPlane {
             shutdown,
             stats: DataPlaneStats::default(),
             report_tx: RwLock::new(None),
+            owed_reports: Default::default(),
             local_gtpu_addr: RwLock::new(Ipv4Addr::UNSPECIFIED),
             local_gtpu_addr6: RwLock::new(None),
             path_table: RwLock::new(GtpuPathTable::default()),
@@ -4755,25 +4798,70 @@ impl DataPlane {
     }
 
     /// Raise a report event toward the PFCP layer (best effort): whether it was queued.
+    /// Path and Error Indication Reports do not go this way: see
+    /// [`Self::next_owed_report`].
     pub(crate) fn send_report_event(&self, event: UpfReportEvent) -> bool {
+        let kind = event.kind();
         let tx = self.report_tx.read().unwrap().clone();
         let Some(tx) = tx else {
             log::debug!("No report channel attached; dropping report event");
             return false;
         };
-        // A Downlink Data Report that finds no room is raised again (#2749), the other
+        // A Downlink Data Report that finds no room is raised again (#2749), most other
         // reports are not: downlink data for many idle UEs leaves them half the queue.
         if matches!(event, UpfReportEvent::DownlinkDataReport { .. })
             && tx.capacity() <= tx.max_capacity() / 2
         {
             log::debug!("The report queue is half full: a Downlink Data Report waits");
+            self.stats.reports_without_room[kind].fetch_add(1, Ordering::Relaxed);
             return false;
         }
         if let Err(e) = tx.try_send(event) {
             log::warn!("Failed to queue UPF report event: {e}");
+            self.stats.reports_without_room[kind].fetch_add(1, Ordering::Relaxed);
             return false;
         }
         true
+    }
+
+    /// The paths to `peers` failed or recovered: the CP functions are told (#935), also
+    /// when the report queue is full (#3242). Not to be called with `path_table` held:
+    /// [`Self::take_owed_report`] locks it after the owed reports.
+    fn raise_paths(&self, failure: bool, peers: &[IpAddr]) {
+        let refused = self.owed_reports.raise_paths(peers, failure);
+        self.stats.reports_without_room[2].fetch_add(refused, Ordering::Relaxed);
+    }
+
+    /// The next Path or Error Indication Report a CP function is owed (#3242), if any.
+    /// A tunnel its session no longer sends to needs none.
+    pub(crate) fn take_owed_report(&self) -> Option<UpfReportEvent> {
+        let states = || self.path_table.read().unwrap().path_states();
+        if let Some((failure, peers)) = self.owed_reports.take_paths(states) {
+            return Some(UpfReportEvent::PathReport { failure, peers });
+        }
+        loop {
+            let (upf_seid, remote_teid, peer) = self.owed_reports.take_tunnel()?;
+            let session = self.sessions.find_by_remote_tunnel(peer, remote_teid);
+            if let Some(session) = session.filter(|s| s.upf_seid == upf_seid) {
+                return Some(UpfReportEvent::ErrorIndicationReport {
+                    upf_seid,
+                    smf_seid: session.smf_seid,
+                    remote_teid,
+                    peer: Some(peer),
+                });
+            }
+        }
+    }
+
+    /// Wait for the next Path or Error Indication Report a CP function is owed. Dropped
+    /// before it is ready, it has taken nothing.
+    pub async fn next_owed_report(&self) -> UpfReportEvent {
+        loop {
+            if let Some(report) = self.take_owed_report() {
+                return report;
+            }
+            self.owed_reports.raised().await;
+        }
     }
 
     /// Initialize the data plane
@@ -5113,12 +5201,10 @@ impl DataPlane {
             "GTP-U Error Indication from {from}: SEID {:#x} TEID 0x{teid:x}",
             session.upf_seid
         );
-        self.send_report_event(UpfReportEvent::ErrorIndicationReport {
-            upf_seid: session.upf_seid,
-            smf_seid: session.smf_seid,
-            remote_teid: teid,
-            peer: Some(peer),
-        });
+        let tunnel = (session.upf_seid, teid, peer);
+        if !self.owed_reports.raise_tunnel(tunnel) {
+            self.stats.reports_without_room[1].fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Handle uplink packet (from gNB via GTP-U, to TUN)
@@ -5185,10 +5271,7 @@ impl DataPlane {
                     ),
                     EchoResponse::Answered { recovered: true } => {
                         log::warn!("GTP-U path to {from} RECOVERED");
-                        self.send_report_event(UpfReportEvent::PathReport {
-                            failure: false,
-                            peers: vec![from.ip()],
-                        });
+                        self.raise_paths(false, &[from.ip()]);
                     }
                     EchoResponse::Answered { recovered: false } => {}
                 }
@@ -6416,7 +6499,7 @@ impl DataPlane {
 
     /// Newly FAILED N3 paths: log them with the sessions they carry, and report them
     /// to the CP function in one Node Report (#935, TS 29.244 §7.4.5.1).
-    fn on_paths_failed(&self, failed: &[SocketAddr], miss_threshold: u32) {
+    pub(crate) fn on_paths_failed(&self, failed: &[SocketAddr], miss_threshold: u32) {
         for peer in failed {
             log::warn!(
                 "GTP-U path to {peer} declared failed after {miss_threshold} missed responses"
@@ -6437,14 +6520,9 @@ impl DataPlane {
                 );
             }
         }
-        // #935 (TS 29.244 §7.4.5.1): tell the CP function, in ONE Node Report for
-        // every path that failed in this round.
-        if !failed.is_empty() {
-            self.send_report_event(UpfReportEvent::PathReport {
-                failure: true,
-                peers: failed.iter().map(|p| p.ip()).collect(),
-            });
-        }
+        // #935 (TS 29.244 §7.4.5.1): tell the CP function.
+        let failed: Vec<IpAddr> = failed.iter().map(|p| p.ip()).collect();
+        self.raise_paths(true, &failed);
     }
 
     /// #1389: an Echo Response that answers one of the QoS-monitoring probes
@@ -10689,8 +10767,6 @@ mod tests {
     #[tokio::test]
     async fn an_error_indication_from_an_ipv6_gnb_is_reported_with_its_ipv6_address() {
         let dp = DataPlane::new(Arc::new(AtomicBool::new(false)));
-        let (tx, mut rx) = mpsc::channel(4);
-        dp.set_report_channel(tx);
         let gnb: SocketAddr = "[2001:db8::5]:2152".parse().unwrap();
         dp.add_session_from_pfcp(
             0x985,
@@ -10711,8 +10787,8 @@ mod tests {
         ei[2..4].copy_from_slice(&total.to_be_bytes());
 
         dp.handle_uplink_packet(&ei, gnb, -1).await;
-        match rx.try_recv() {
-            Ok(UpfReportEvent::ErrorIndicationReport {
+        match dp.take_owed_report() {
+            Some(UpfReportEvent::ErrorIndicationReport {
                 upf_seid,
                 remote_teid,
                 peer,
@@ -10736,8 +10812,6 @@ mod tests {
     #[tokio::test]
     async fn an_error_indication_is_matched_by_teid_and_peer_address_2744() {
         let dp = DataPlane::new(Arc::new(AtomicBool::new(false)));
-        let (tx, mut rx) = mpsc::channel(8);
-        dp.set_report_channel(tx);
         let peer = |last: u8| SocketAddr::from(([198, 51, 100, last], GTPU_PORT));
         let ue = |last: u8| Ipv4Addr::new(10, 45, 27, last);
         const TEID: u32 = 1;
@@ -10762,11 +10836,11 @@ mod tests {
             dp.sessions.index_remote_tunnels(&session);
         }
         // Give the data plane an Error Indication: the SEID it reports, if any.
-        let mut reported = |about: u32, named: SocketAddr, from: SocketAddr| {
+        let reported = |about: u32, named: SocketAddr, from: SocketAddr| {
             let ei = build_gtpu_error_indication(about, named.ip());
             dp.handle_error_indication(ei.get(12..), from);
-            match rx.try_recv() {
-                Ok(UpfReportEvent::ErrorIndicationReport {
+            match dp.take_owed_report() {
+                Some(UpfReportEvent::ErrorIndicationReport {
                     upf_seid,
                     remote_teid,
                     peer,
@@ -10775,7 +10849,7 @@ mod tests {
                     assert_eq!((remote_teid, peer), (about, Some(named.ip())));
                     Some(upf_seid)
                 }
-                Err(_) => None,
+                None => None,
                 other => panic!("unexpected event {other:?}"),
             }
         };
@@ -12224,13 +12298,11 @@ mod tests {
     #[tokio::test]
     async fn path_failure_and_recovery_raise_node_reports() {
         let dp = DataPlane::new(Arc::new(AtomicBool::new(false)));
-        let (tx, mut rx) = mpsc::channel(8);
-        dp.set_report_channel(tx);
         let gnb: SocketAddr = "127.0.0.1:2152".parse().unwrap();
 
         dp.on_paths_failed(&[gnb], 3);
-        match rx.try_recv() {
-            Ok(UpfReportEvent::PathReport {
+        match dp.take_owed_report() {
+            Some(UpfReportEvent::PathReport {
                 failure: true,
                 peers,
             }) => {
@@ -12250,8 +12322,8 @@ mod tests {
         };
         dp.handle_uplink_packet(&build_gtpu_echo_response(Some(seq)), gnb, -1)
             .await;
-        match rx.try_recv() {
-            Ok(UpfReportEvent::PathReport {
+        match dp.take_owed_report() {
+            Some(UpfReportEvent::PathReport {
                 failure: false,
                 peers,
             }) => {
@@ -13666,7 +13738,7 @@ mod tests {
     }
 
     /// **#2749**. A Downlink Data Report that finds the queue half full waits for its
-    /// back-off, and an Error Indication Report still finds room.
+    /// back-off, and a quota report still finds room. What found none is counted (#3242).
     #[tokio::test]
     async fn a_downlink_report_without_room_is_raised_again_2749() {
         let rig = drop_rig().await;
@@ -13678,22 +13750,22 @@ mod tests {
         }
         rig.dl(&rig.dl_to(rig.ue_ip)).await;
         rig.dl(&rig.voice()).await;
-        assert!(rig
-            .dp
-            .send_report_event(UpfReportEvent::ErrorIndicationReport {
-                upf_seid: RIG_SEID,
-                smf_seid: 1,
-                remote_teid: 1,
-                peer: None,
-            }));
+        assert!(rig.dp.send_report_event(UpfReportEvent::QuotaExhausted {
+            upf_seid: RIG_SEID,
+            smf_seid: 1,
+            urr_id: 1,
+        }));
         let mut flow_of_next = || match rx.try_recv() {
             Ok(UpfReportEvent::DownlinkDataReport { flow, .. }) => Some(flow),
             Ok(_) => Some((0, None)),
             Err(_) => None,
         };
         assert_eq!(flow_of_next().unwrap().0, 2);
-        assert_eq!(flow_of_next().unwrap().0, 0, "the Error Indication Report");
+        assert_eq!(flow_of_next().unwrap().0, 0, "the quota report");
         assert_eq!(flow_of_next(), None);
+        let text = rig.dp.stats.render_prometheus();
+        let series = "upf_dataplane_reports_without_room_total{report=\"downlink_data\"} 1\n";
+        assert!(text.contains(series), "{text}");
 
         let later = std::time::Instant::now() + std::time::Duration::from_secs(2);
         rig.dp.repeat_lost_downlink_reports(later);
