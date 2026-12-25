@@ -8110,10 +8110,11 @@ mod tests {
         );
 
         // purgeFlag on the update PATCH deregisters (the shape amfd sends).
+        let guami = amf_reg_body("amf-n3", "VIRTUAL")["guami"].clone();
         let resp = client
             .patch_json(
                 &reg("amf-non-3gpp-access"),
-                &serde_json::json!({ "purgeFlag": true }),
+                &serde_json::json!({ "guami": guami, "purgeFlag": true }),
             )
             .await
             .expect("purge PATCH");

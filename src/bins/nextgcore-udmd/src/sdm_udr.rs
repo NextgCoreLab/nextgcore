@@ -3914,7 +3914,9 @@ mod tests {
 
     async fn purge_amf(base: &str, supi: &str, access: &str) {
         let path = format!("/nudm-uecm/v1/{supi}/registrations/{access}");
-        let (status, _) = on_udm(base, "PATCH", &path, json!({"purgeFlag": true})).await;
+        let guami = json!({"plmnId": {"mcc": "001", "mnc": "01"}, "amfId": "cafe00"});
+        let purge = json!({"guami": guami, "purgeFlag": true});
+        let (status, _) = on_udm(base, "PATCH", &path, purge).await;
         assert_eq!(status, 204);
     }
 
