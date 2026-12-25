@@ -19,6 +19,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
 
+use crate::conn_limits::ConnectionLimits;
 use crate::constants::custom_header;
 use crate::error::{SbiError, SbiResult};
 use crate::message::{SbiRequest, SbiResponse, TlsExporterSecret};
@@ -136,17 +137,17 @@ impl RetryPolicy {
 /// `Some` is used only when following a 307/308 redirect to a different
 /// authority (sbi-04), where a fresh, non-pooled connection is made.
 #[derive(Debug, Clone)]
-struct ConnectTarget {
-    scheme: UriScheme,
-    host: String,
-    port: u16,
+pub(crate) struct ConnectTarget {
+    pub(crate) scheme: UriScheme,
+    pub(crate) host: String,
+    pub(crate) port: u16,
 }
 
 impl ConnectTarget {
     /// `scheme://host:port` — the key overload state is recorded against, and
     /// the same spelling [`SbiClientConfig::base_uri`] produces for the primary,
     /// so an alternate and a primary naming the same producer share one entry.
-    fn base_uri(&self) -> String {
+    pub(crate) fn base_uri(&self) -> String {
         format!(
             "{}://{}",
             self.scheme,
@@ -234,11 +235,22 @@ pub struct SbiClientConfig {
     /// the responses received on it ([`SbiResponse::tls_exporter_secret`]).
     /// Default `false`. Only the N32-c client of a SEPP needs it.
     pub tls_exporter_secret: bool,
+    /// #2926: how long the peer may be silent before it is sent a PING. Defaults
+    /// to the environment's value
+    /// ([`PING_INTERVAL_ENV`](crate::conn_limits::PING_INTERVAL_ENV)). Set with
+    /// [`SbiClientConfig::with_ping`], which keeps to TS 29.500 §5.2.6.
+    pub(crate) ping_interval: Duration,
+    /// How long the peer has to answer a PING. A connection that fails it is
+    /// closed, and the next request opens another one.
+    pub(crate) ping_timeout: Duration,
 }
 
 impl Default for SbiClientConfig {
     fn default() -> Self {
+        let limits = ConnectionLimits::default();
         Self {
+            ping_interval: limits.ping_interval,
+            ping_timeout: limits.ping_timeout,
             scheme: UriScheme::Http,
             host: "localhost".to_string(),
             port: 80,
@@ -292,6 +304,15 @@ impl SbiClientConfig {
     /// Set request timeout
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
+        self
+    }
+
+    /// Send the peer a PING after `interval` of silence, at least 60 s (TS 29.500
+    /// §5.2.6), and close the connection if it does not answer within `timeout`.
+    pub fn with_ping(mut self, interval: Duration, timeout: Duration) -> Self {
+        let limits = ConnectionLimits::default().with_ping_interval(interval);
+        self.ping_interval = limits.ping_interval;
+        self.ping_timeout = timeout;
         self
     }
 
@@ -557,6 +578,9 @@ impl SbiClient {
     /// never contacted: a redirect to it fails the request, an alternate is
     /// skipped. Applies after the built-in rule that `https` never redirects to
     /// `http`.
+    ///
+    /// Without a policy, a redirect to another origin is followed only to a producer
+    /// known from discovery (#2925); any other goes back to the caller.
     pub fn with_target_policy(mut self, policy: SbiTargetPolicy) -> Self {
         self.target_policy = Some(policy);
         self
@@ -870,36 +894,45 @@ impl SbiClient {
 
             let io = TokioIo::new(tls_stream);
 
-            let (sender, conn) =
-                hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io)
-                    .await
-                    .map_err(|e| SbiError::ConnectionError(e.to_string()))?;
-
-            let peer = addr.clone();
-            tokio::spawn(async move {
-                if let Err(e) = conn.await {
-                    crate::conn_end::log_conn_end("SBI client HTTP/2 TLS", &peer, &e);
-                }
-            });
-
+            let sender = self.http2(io, "SBI client HTTP/2 TLS", addr).await?;
             Ok(ConnectionState::new(sender, exporter_secret))
         } else {
             let io = TokioIo::new(stream);
 
-            let (sender, conn) =
-                hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io)
-                    .await
-                    .map_err(|e| SbiError::ConnectionError(e.to_string()))?;
-
-            let peer = addr.clone();
-            tokio::spawn(async move {
-                if let Err(e) = conn.await {
-                    crate::conn_end::log_conn_end("SBI client HTTP/2", &peer, &e);
-                }
-            });
-
+            let sender = self.http2(io, "SBI client HTTP/2", addr).await?;
             Ok(ConnectionState::new(sender, None))
         }
+    }
+
+    /// Start HTTP/2 on `io`, a connection to `peer`.
+    ///
+    /// #2926: an idle connection is tested with PINGs too (TS 29.500 §5.2.6). A
+    /// peer that vanished without closing it is noticed then, and not by a request
+    /// that waits for its time-out.
+    async fn http2<I>(
+        &self,
+        io: I,
+        what: &'static str,
+        peer: String,
+    ) -> SbiResult<SendRequest<Full<Bytes>>>
+    where
+        I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    {
+        let executor = hyper_util::rt::TokioExecutor::new();
+        let (sender, conn) = hyper::client::conn::http2::Builder::new(executor)
+            .timer(hyper_util::rt::TokioTimer::new())
+            .keep_alive_interval(self.config.ping_interval)
+            .keep_alive_timeout(self.config.ping_timeout)
+            .keep_alive_while_idle(true)
+            .handshake(io)
+            .await
+            .map_err(|e| SbiError::ConnectionError(e.to_string()))?;
+        tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                crate::conn_end::log_conn_end(what, &peer, &e);
+            }
+        });
+        Ok(sender)
     }
 
     /// Get or create a connection from the pool.
@@ -1208,23 +1241,35 @@ impl SbiClient {
             }
         }
 
-        let target_key = match &reselected {
+        let mut target_key = match &reselected {
             Some(alt) => alt.base_uri(),
             None => primary.clone(),
         };
         // The endpoint this attempt actually dials, kept for #435's eviction below
         // (`reselected` moves into `dispatch`).
-        let (target_host, target_port) = match &reselected {
+        let (mut target_host, mut target_port) = match &reselected {
             Some(alt) => (alt.host.clone(), alt.port),
             None => (self.config.host.clone(), self.config.port),
         };
 
-        let counted = throttled.then(|| producer_key(&request, &target_host, target_port));
+        let mut counted = throttled.then(|| producer_key(&request, &target_host, target_port));
 
         // Kept for a #664 failover resend; cloned only when a failover is
         // possible at all (a primary attempt, not an overload reselection).
         let failover_copy = reselected.is_none().then(|| request.clone());
-        let mut result = self.dispatch(request, reselected, &target_key).await;
+        let mut moved_to = None;
+        let mut result = self
+            .dispatch(request, reselected, &target_key, &mut moved_to)
+            .await;
+        // #2925: after a redirect the outcome is that of the producer it led to.
+        if let Some(to) = moved_to.filter(|to| !self.same_origin(to)) {
+            counted = counted.map(|key| {
+                let service = key.rsplit_once(' ').map_or("other", |(_, service)| service);
+                format!("{}:{} {service}", to.host, to.port)
+            });
+            target_key = to.base_uri();
+            (target_host, target_port) = (to.host, to.port);
+        }
         if let Some(key) = counted {
             let outcome = match &result {
                 Ok(response) => Some(Outcome::of(response)),
@@ -1278,7 +1323,7 @@ impl SbiClient {
                             if !request.header.uri.starts_with("http") {
                                 request.header.uri = format!("{alt_key}{}", request.header.uri);
                             }
-                            result = self.dispatch(request, Some(alt), &alt_key).await;
+                            result = self.dispatch(request, Some(alt), &alt_key, &mut None).await;
                             match &result {
                                 Ok(_) => ctx.clear_endpoint_failure(&alt_host, alt_port),
                                 Err(
@@ -1394,11 +1439,13 @@ impl SbiClient {
     }
 
     /// Send via the retry/redirect stack, optionally against a reselected target.
+    /// `moved_to` is where a redirect led the last attempt, if one did.
     async fn dispatch(
         &self,
         request: SbiRequest,
         reselected: Option<ConnectTarget>,
         target_key: &str,
+        moved_to: &mut Option<ConnectTarget>,
     ) -> SbiResult<SbiResponse> {
         let mut request = request;
         // Echo a previously learned binding indication back to this producer
@@ -1426,9 +1473,9 @@ impl SbiClient {
             }
             None if self.retry.max_attempts <= 1 => {
                 // Fast path: a single attempt, no retry loop, no request clone.
-                self.send_following_redirects(request).await
+                self.send_following_redirects(request, moved_to).await
             }
-            None => self.send_with_retry(request).await,
+            None => self.send_with_retry(request, moved_to).await,
         }
     }
 
@@ -1611,13 +1658,20 @@ impl SbiClient {
     /// full redirect-following send on a retryable failure (connection error,
     /// timeout, 429/503) until the attempt budget is spent, with backoff
     /// honouring `Retry-After` when present.
-    async fn send_with_retry(&self, request: SbiRequest) -> SbiResult<SbiResponse> {
+    async fn send_with_retry(
+        &self,
+        request: SbiRequest,
+        moved_to: &mut Option<ConnectTarget>,
+    ) -> SbiResult<SbiResponse> {
         let max_attempts = self.retry.max_attempts.max(1);
         let mut attempt: u32 = 0;
         loop {
             attempt += 1;
             let last = attempt >= max_attempts;
-            match self.send_following_redirects(request.clone()).await {
+            match self
+                .send_following_redirects(request.clone(), moved_to)
+                .await
+            {
                 Ok(resp) => {
                     if !last && is_retryable_status(resp.status) {
                         if let Some(delay) = self.retry_delay(Some(&resp)) {
@@ -1664,7 +1718,16 @@ impl SbiClient {
     /// (honouring `3gpp-Sbi-Target-apiRoot`), preserving method + body, bounded
     /// by [`MAX_REDIRECTS`]. A normal (non-redirect) response takes a single
     /// `send_once` call against the pooled connection — identical to before.
-    async fn send_following_redirects(&self, mut request: SbiRequest) -> SbiResult<SbiResponse> {
+    ///
+    /// #2925: with no [`SbiTargetPolicy`], a redirect to another origin is followed to a
+    /// producer that [`crate::redirect::admit`] knows, and later requests about the same
+    /// resource go there at once (TS 29.500 §6.5.3.3 step 5).
+    async fn send_following_redirects(
+        &self,
+        mut request: SbiRequest,
+        moved_to: &mut Option<ConnectTarget>,
+    ) -> SbiResult<SbiResponse> {
+        use crate::redirect::{admit, moved_resources};
         self.prepare_request(&mut request).await?;
 
         // First attempt uses the pooled connection (target = None).
@@ -1673,29 +1736,97 @@ impl SbiClient {
         // #2920: one deadline for the wait for a connection, the answer and any
         // redirect that is followed.
         let deadline = self.request_deadline();
+
+        let root = self.config.base_uri();
+        let own_rule = self.follow_redirects && self.target_policy.is_none();
+        let asked_uri = request.header.uri.clone();
+        // The producer the last redirect led to, by this client's own rule.
+        let mut led_to: Option<crate::redirect::Producer> = None;
+        // The request as it is without what is known of the resource's new place.
+        let mut unmoved: Option<SbiRequest> = None;
+        // The new place's answer that the resource is not there, while the old one is asked.
+        let mut not_there: Option<(SbiResponse, ConnectTarget)> = None;
+        if let Some((uri, moved)) = own_rule
+            .then(|| moved_resources().find(&root, &request))
+            .flatten()
+        {
+            unmoved = Some(request.clone());
+            request.header.uri = uri;
+            target = Some(moved.target);
+        }
         loop {
-            let response = self.send_once(&request, target.as_ref(), deadline).await?;
+            moved_to.clone_from(&target);
+            let response = match self.send_once(&request, target.as_ref(), deadline).await {
+                Ok(response) => response,
+                Err(e) => {
+                    // The new place is no better than the old one.
+                    if own_rule && target.is_some() {
+                        moved_resources().forget(&root, &asked_uri);
+                    }
+                    match unmoved.take().filter(|_| e.is_undelivered()) {
+                        Some(original) => {
+                            request = original;
+                            target = None;
+                            continue;
+                        }
+                        None => {
+                            // The old place is out of service: the answer that there is stands.
+                            return match not_there.take().filter(|_| e.is_undelivered()) {
+                                Some((answer, from)) => {
+                                    *moved_to = Some(from);
+                                    Ok(answer)
+                                }
+                                None => Err(e),
+                            };
+                        }
+                    }
+                }
+            };
+
+            // Not at the place remembered. The resource can be at the old one, as one
+            // entry can cover several, and nothing was carried out.
+            if matches!(response.status, 404 | 410) {
+                if let Some(original) = unmoved.take() {
+                    moved_resources().forget(&root, &asked_uri);
+                    not_there = target.take().map(|from| (response, from));
+                    request = original;
+                    continue;
+                }
+            }
 
             // sbi-04: follow a 307/308 redirect when a budget remains.
             if self.follow_redirects && matches!(response.status, 307 | 308) {
                 match next_redirect(&response)? {
                     Some((new_uri, new_target)) => {
-                        // #1915, safe by default: with no caller policy only a
-                        // same-origin redirect is followed. A cross-origin one
-                        // goes back to the caller unfollowed, as with
-                        // `without_redirects`, so the request and its
-                        // Authorization never reach an origin nobody admitted
-                        // (credentials never cross origins, as in curl and
-                        // browsers). A caller that wants cross-origin redirects
-                        // (TS 29.500 §6.10.9) opts in with `with_target_policy`.
-                        if self.target_policy.is_none() && !self.same_origin(&new_target) {
-                            log::debug!(
-                                "not following a cross-origin {} redirect to {}: no target \
-                                 policy admits other origins",
-                                response.status,
-                                new_target.base_uri()
-                            );
-                            return Ok(response);
+                        // #1915: the request and its Authorization never reach an
+                        // origin nobody admitted. A caller's policy decides, or this
+                        // client's own rule (#2925); without either the redirect goes
+                        // back to the caller unfollowed.
+                        let mut producer = None;
+                        if own_rule && !self.same_origin(&new_target) {
+                            let admitted = tokio::time::timeout_at(
+                                deadline,
+                                Box::pin(admit(
+                                    &crate::context::global_context(),
+                                    &request,
+                                    &response,
+                                    &new_target,
+                                    self.target_nf_type,
+                                )),
+                            )
+                            .await
+                            .unwrap_or(Err("the search for the producer took too long"));
+                            match admitted {
+                                Ok(found) => producer = Some(found),
+                                Err(reason) => {
+                                    log::info!(
+                                        "not following a {} redirect to {}: {reason}",
+                                        response.status,
+                                        new_target.base_uri()
+                                    );
+                                    return Ok(response);
+                                }
+                            }
                         }
                         // #1915: the redirect target is checked before anything
                         // is sent there. Refused, it is never dialled, so the
@@ -1724,6 +1855,8 @@ impl SbiClient {
                         request.header.uri = new_uri;
                         request.http.params.clear();
                         target = Some(new_target);
+                        led_to = producer;
+                        unmoved = None;
                         continue;
                     }
                     // 307/308 without a usable Location: nothing to follow —
@@ -1732,6 +1865,29 @@ impl SbiClient {
                 }
             }
 
+            if own_rule && response.status == 201 {
+                // What had this ID before is no more, wherever it was.
+                let at_root = led_to.is_none() && unmoved.is_none();
+                moved_resources().forget_former(&root, &asked_uri, &response, at_root);
+            }
+            if let (true, Some(target)) = (own_rule, &target) {
+                let gone = matches!(response.status, 404 | 410)
+                    || ((200..300).contains(&response.status)
+                        && crate::redirect::ends_resource(&request));
+                match led_to {
+                    Some(producer) if !gone => moved_resources().learn(
+                        &root,
+                        &asked_uri,
+                        &request.header.uri,
+                        target,
+                        producer,
+                        &response,
+                    ),
+                    // Still where it was known to be.
+                    None if unmoved.is_some() && !gone => {}
+                    _ => moved_resources().forget(&root, &asked_uri),
+                }
+            }
             return Ok(response);
         }
     }
@@ -2180,7 +2336,7 @@ fn refusing_instance(request: &SbiRequest, response: &SbiResponse) -> String {
 /// #2031: the NF instance ID a (lowercased) header value names: the `nfinst`
 /// parameter of a `3gpp-Sbi-Producer-Id`-style value (`nfinst=<id>; nfset=...`),
 /// or the value itself when it carries no parameters.
-fn nf_instance_of(value: &str) -> Option<String> {
+pub(crate) fn nf_instance_of(value: &str) -> Option<String> {
     let id = if value.contains('=') {
         value.split(';').find_map(|p| {
             let (k, v) = p.split_once('=')?;
@@ -2278,7 +2434,7 @@ fn next_redirect(response: &SbiResponse) -> SbiResult<Option<(String, ConnectTar
 /// (`[::1]` with no port takes the default); and the host goes through
 /// [`canonical_host`], so `127.1`, `0x7f.1` and `2130706433` all become
 /// `127.0.0.1`.
-fn parse_connect_target(uri: &str) -> SbiResult<ConnectTarget> {
+pub(crate) fn parse_connect_target(uri: &str) -> SbiResult<ConnectTarget> {
     // #2576: the origin only; a redirect to a callback carries its token.
     let invalid = |why: &str| {
         let origin = crate::log_redact::target_origin(uri);
@@ -2340,7 +2496,7 @@ fn parse_connect_target(uri: &str) -> SbiResult<ConnectTarget> {
 /// resolver dials all of those as the same address. #1932: so is an
 /// IPv4-mapped IPv6 address (`::ffff:127.0.0.1`, RFC 4291 §2.5.5.2), which is
 /// unmapped to its IPv4 address.
-fn canonical_host(host: &str) -> String {
+pub(crate) fn canonical_host(host: &str) -> String {
     let host = host
         .trim_start_matches('[')
         .trim_end_matches(']')
@@ -2699,6 +2855,115 @@ mod tests {
         assert_eq!(unlimited.config().max_response_body, None);
         assert!(unlimited.get("/nx-test/v1/big").await.is_ok());
         server.stop().await.expect("stop");
+    }
+
+    /// #2926: a relay in front of `to`. `silent` makes the connections that are
+    /// open vanish: they stay open and carry nothing more. Counts connections.
+    async fn relay(to: std::net::SocketAddr) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (opened, silent) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (count, up_to) = (opened.clone(), silent.clone());
+        tokio::spawn(async move {
+            while let Ok((mut near, _)) = listener.accept().await {
+                let number = count.fetch_add(1, Ordering::SeqCst) + 1;
+                let up_to = up_to.clone();
+                tokio::spawn(async move {
+                    let mut far = TcpStream::connect(to).await.unwrap();
+                    let vanished = async {
+                        while up_to.load(Ordering::SeqCst) < number {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                        () = vanished => std::future::pending().await,
+                    }
+                });
+            }
+        });
+        (port, opened, silent)
+    }
+
+    /// #2926: an idle connection whose peer vanished leaves the pool before the
+    /// next request, which uses a new one. One with a peer that answers stays.
+    #[tokio::test]
+    async fn an_idle_connection_is_tested_and_a_dead_one_is_dropped_2926() {
+        let (_server, addr) =
+            crate::test_support::sbi_server_on_free_port(|_req: SbiRequest| async {
+                SbiResponse::with_status(204)
+            })
+            .await;
+        let (port, opened, silent) = relay(addr).await;
+        let mut config = SbiClientConfig::new("127.0.0.1", port).with_pool_size(1);
+        config.ping_interval = Duration::from_millis(50);
+        config.ping_timeout = Duration::from_secs(2);
+        let client = SbiClient::new(config);
+        assert_eq!(client.get("/nx-test/v1/a").await.unwrap().status, 204);
+        // Many PINGs that are answered.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(client.get("/nx-test/v1/b").await.unwrap().status, 204);
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+
+        silent.store(1, Ordering::SeqCst);
+        let usable = || async { client.pool[0].lock().await.usable().is_some() };
+        for _ in 0..500 {
+            if !usable().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!usable().await, "the dead connection is still in the pool");
+        assert_eq!(client.get("/nx-test/v1/c").await.unwrap().status, 204);
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+    }
+
+    /// TS 29.500 §5.2.6: "A PING frame shall not be sent more often than every
+    /// 60 s on each path."
+    #[test]
+    fn a_ping_is_not_sent_more_often_than_every_minute_2926() {
+        let set = |secs| {
+            let config = SbiClientConfig::new("127.0.0.1", 1)
+                .with_ping(Duration::from_secs(secs), Duration::from_secs(3));
+            (
+                config.ping_interval.as_secs(),
+                config.ping_timeout.as_secs(),
+            )
+        };
+        assert_eq!(set(0), (60, 3));
+        assert_eq!(set(59), (60, 3));
+        assert_eq!(set(61), (61, 3));
+        assert!(SbiClientConfig::default().ping_interval >= Duration::from_secs(60));
+    }
+
+    /// #2933: the clients that NFs build with `sbi_peer_client_config`.
+    #[tokio::test]
+    async fn a_peer_answer_is_bounded_without_further_settings_2933() {
+        use crate::context::PEER_MAX_RESPONSE_BODY as LIMIT;
+        let (_server, addr) =
+            crate::test_support::sbi_server_on_free_port(|req: SbiRequest| async move {
+                let size = LIMIT + usize::from(req.header.uri.ends_with("/over"));
+                let mut answer = SbiResponse::with_status(200);
+                answer.http.content = Some("x".repeat(size));
+                answer
+            })
+            .await;
+        let config = || {
+            let dev = crate::security::SbiProfile::Dev;
+            crate::security::sbi_client_config_for_profile("127.0.0.1", addr.port(), dev)
+        };
+        let client = SbiClient::new(config());
+        let most = client.get("/nx-test/v1/most").await.unwrap();
+        assert_eq!(most.http.content.map(|c| c.len()), Some(LIMIT));
+        let err = client.get("/nx-test/v1/over").await.unwrap_err();
+        assert!(matches!(err, SbiError::InvalidResponse(_)), "{err:?}");
+        let larger = SbiClient::new(config().with_max_response_body(LIMIT + 1));
+        let over = larger.get("/nx-test/v1/over").await.unwrap();
+        assert_eq!(over.http.content.map(|c| c.len()), Some(LIMIT + 1));
+        // The production profile has the same limit.
+        let production = crate::security::SbiProfile::Production;
+        let config = crate::security::sbi_client_config_for_profile("peer", 443, production);
+        assert_eq!(config.max_response_body, Some(LIMIT));
     }
 
     /// A body streamed in chunks with no size hint, so hyper sends no

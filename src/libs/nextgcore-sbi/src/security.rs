@@ -465,8 +465,10 @@ pub fn apply_sbi_security_policy(
 ///
 /// Under [`SbiProfile::Production`] this returns an `https` config presenting
 /// this NF's client certificate and verifying the peer against the configured CA.
-/// Under [`SbiProfile::Dev`] it is exactly `SbiClientConfig::new`, so the
-/// cleartext path is byte-identical.
+/// Under [`SbiProfile::Dev`] it is cleartext, as `SbiClientConfig::new`.
+///
+/// #2933: an answer is read up to [`crate::context::PEER_MAX_RESPONSE_BODY`]; a
+/// caller that needs more sets `with_max_response_body`.
 ///
 /// **Scheme comes from the profile, not from a discovered URI.** In a uniformly
 /// production deployment every peer is `https`; in a uniformly dev one every peer
@@ -478,7 +480,8 @@ pub fn sbi_client_config_for_profile(
     port: u16,
     profile: SbiProfile,
 ) -> crate::client::SbiClientConfig {
-    let config = crate::client::SbiClientConfig::new(host, port);
+    let config = crate::client::SbiClientConfig::new(host, port)
+        .with_max_response_body(crate::context::PEER_MAX_RESPONSE_BODY);
     if profile == SbiProfile::Dev {
         return config;
     }

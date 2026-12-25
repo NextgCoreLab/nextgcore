@@ -427,6 +427,24 @@ impl std::fmt::Display for SendFailure {
 mod tests {
     use super::*;
 
+    /// Segments and query keys are compared in lower case, so an entry with a capital
+    /// letter would match nothing and its token or identity would be logged.
+    #[test]
+    fn every_name_to_match_is_in_lower_case() {
+        let lists: [&[&str]; 7] = [
+            &CALLBACK_TOKEN_SEGMENTS,
+            &IDENTITY_PREFIXES,
+            &HEX_IDENTITY_PREFIXES,
+            &UE_FIRST_SERVICES,
+            &UE_COLLECTIONS,
+            &RESOURCES_BESIDE_A_UE,
+            &UE_QUERY_KEYS,
+        ];
+        for name in lists.into_iter().flatten() {
+            assert_eq!(*name, name.to_ascii_lowercase());
+        }
+    }
+
     /// #3168: a table of paths and queries, what is hidden and what stays.
     #[test]
     fn identities_are_hidden_and_names_are_kept_3168() {

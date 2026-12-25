@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
-use crate::client::SbiClient;
+use crate::client::{canonical_host, SbiClient};
 use crate::client_cache::ClientCache;
 use crate::message::{PlmnId, SNssai};
 use crate::selection::{order_instances, Among, DEFAULT_CAPACITY, DEFAULT_PRIORITY};
@@ -210,6 +210,23 @@ impl NfInstance {
         Some((self.host_of(Some(svc))?.clone(), svc.port))
     }
 
+    /// Whether this instance serves `service` at `host:port`, `host` in the spelling of
+    /// [`canonical_host`] (#2925).
+    fn serves_at(&self, service: SbiServiceType, host: &str, port: u16) -> bool {
+        self.services
+            .iter()
+            .filter(|s| s.service_type == service && s.port == port)
+            .any(|s| {
+                s.ip_addresses
+                    .iter()
+                    .chain(&self.ipv4_addresses)
+                    .chain(&self.ipv6_addresses)
+                    .chain(&s.fqdn)
+                    .chain(&self.fqdn)
+                    .any(|h| canonical_host(h) == host)
+            })
+    }
+
     /// Every `(host, port)` this instance can be reached at, for any service.
     fn endpoints(&self) -> impl Iterator<Item = (&str, u16)> + '_ {
         self.services.iter().flat_map(move |svc| {
@@ -362,10 +379,12 @@ pub struct SbiContext {
     rediscovery: std::sync::RwLock<Option<RediscoveryHook>>,
 }
 
-/// #1681: the largest answer a client from [`SbiContext::get_client`] or
-/// [`SbiContext::get_tokened_client`] reads from a peer that is not the NRF: the
-/// NRF discovery bound amfd uses (#1674). A larger body is refused, announced or
-/// streamed, so a faulty or compromised peer cannot make the NF buffer it.
+/// #1681: the largest answer a client reads from a peer that is not the NRF, for
+/// a configuration from [`crate::security::sbi_peer_client_config`] whose caller
+/// sets no other limit, those of [`SbiContext::get_client`] and
+/// [`SbiContext::get_tokened_client`] among them. It is the NRF discovery bound
+/// amfd uses (#1674). A larger body is refused, announced or streamed, so a
+/// faulty or compromised peer cannot make the NF buffer it.
 pub const PEER_MAX_RESPONSE_BODY: usize = 4 * 1024 * 1024;
 
 impl SbiContext {
@@ -761,6 +780,21 @@ impl SbiContext {
         self.in_order(found, Some(service_type), among)
     }
 
+    /// The known instances that serve `service` at `host:port` (#2925).
+    pub(crate) async fn producers_at(
+        &self,
+        service: SbiServiceType,
+        host: &str,
+        port: u16,
+    ) -> Vec<NfInstance> {
+        let instances = self.nf_instances.read().await;
+        instances
+            .values()
+            .filter(|c| !c.is_expired() && c.instance.serves_at(service, host, port))
+            .map(|c| c.instance.clone())
+            .collect()
+    }
+
     /// The client configuration for dialling `host:port`.
     ///
     /// Issue #63: these caches hand out clients for dialling PEER NFs, so they
@@ -775,15 +809,10 @@ impl SbiContext {
                     crate::nrf_tls::nrf_scheme(scheme, crate::security::SbiProfile::resolve())
                 })
         });
-        let mut config = match nrf_scheme {
+        match nrf_scheme {
             Some(scheme) => crate::nrf_tls::nrf_client_config(scheme, host, port),
             None => crate::security::sbi_peer_client_config(host, port),
-        };
-        // #1681: a shared client never buffers an unbounded answer.
-        config
-            .max_response_body
-            .get_or_insert(PEER_MAX_RESPONSE_BODY);
-        config
+        }
     }
 
     /// Get or create a client for the given endpoint.

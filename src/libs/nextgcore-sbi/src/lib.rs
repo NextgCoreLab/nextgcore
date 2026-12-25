@@ -71,6 +71,7 @@ pub mod owner_binding; // a resource is managed by the consumer that created it 
 pub mod peer_cert; // NF identity from a verified TLS peer certificate (issue #186)
 #[cfg(feature = "6g-extensions")]
 pub mod pubsub;
+mod redirect; // redirects to a known producer are followed (#2925)
 pub mod resource_scope; // resource/operation-level OAuth2 scopes, both ends (#1811)
 pub mod revocation; // certificate revocation lists for TLS peers (#2928)
 pub mod scp;

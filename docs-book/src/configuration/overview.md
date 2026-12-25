@@ -99,8 +99,8 @@ the table does not give it a meaning, is logged and the default is used.
 |---|---|---|
 | `NEXTGCORE_SBI_HANDSHAKE_TIMEOUT_SECS` | `10` | Time a peer has for the TLS handshake, and after it for the HTTP/2 preface; then the connection is dropped |
 | `NEXTGCORE_SBI_REQUEST_BODY_TIMEOUT_SECS` | `30` | Time a peer has to send a whole request body (at most 1 MiB); then the request is answered 408. The time the NF then takes to handle the request does not count |
-| `NEXTGCORE_SBI_PING_INTERVAL_SECS` | `60` | A peer that has been silent this long is sent a PING. Less than 60 becomes 60: TS 29.500 §5.2.6 allows no more than one every 60 s |
-| `NEXTGCORE_SBI_PING_TIMEOUT_SECS` | `20` | Time the peer has to answer that PING; then the connection is dropped |
+| `NEXTGCORE_SBI_PING_INTERVAL_SECS` | `60` | A peer that has been silent this long is sent a PING, by the listener and by the client. Less than 60 becomes 60: TS 29.500 §5.2.6 allows no more than one every 60 s |
+| `NEXTGCORE_SBI_PING_TIMEOUT_SECS` | `20` | Time the peer has to answer that PING; then the connection is dropped, and a client opens another one for its next request |
 | `NEXTGCORE_SBI_IDLE_TIMEOUT_SECS` | `600` | A connection without a request for this long is closed with a GOAWAY; `0`: never |
 | `NEXTGCORE_SBI_MAX_CONNECTIONS` | `4096` | Most connections one listener holds. All listeners of the process together hold no more than half of the file descriptors that were free when the first one started (Linux) |
 | `NEXTGCORE_SBI_MAX_CONNECTIONS_PER_PEER` | half of the limit in force | Most connections one listener holds from one IP address, so that one peer cannot take them all. An SCP, a service mesh or a NAT brings many NFs from one address: raise it there if `nextgcore_sbi_connections_refused_total{reason="peer"}` grows. `0` means the default |
@@ -116,6 +116,14 @@ which the shipped manifests use, still succeeds then, because the system complet
 before the NF closes it.
 That also means that such a probe does not show whether the NF still serves: set an alarm on
 `nextgcore_sbi_connections_refused_total`.
+
+### Redirects between NFs
+
+An NF follows a `307` or `308` answer to another host when a producer it knows from discovery serves the
+same API there. A client that uses `https` never follows one to `http`, and an access token goes along
+only when it is for that producer. Later requests about the same resource go to the new place at once,
+until that place answers `404` or `410` or cannot be reached. Any other redirect, one from the NRF
+included as a rule, is not followed, and the procedure fails; the log names the host and the reason.
 
 ### Renewed certificates
 
