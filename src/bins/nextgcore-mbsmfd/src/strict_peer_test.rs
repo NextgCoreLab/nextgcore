@@ -128,7 +128,7 @@ fn session_c_teid(svc: [u8; 3]) -> Option<u32> {
 
 /// Whether something receives the stored session.
 fn session_receiving(svc: [u8; 3]) -> bool {
-    stored(svc).is_some_and(|s| s.state == crate::context::MbsSessionState::Active)
+    stored(svc).is_some_and(|s| !s.consumers.is_empty() || !s.ran_nodes.is_empty())
 }
 
 /// Build a spec-shaped `ContextUpdateReqData` JSON body (field names typed
@@ -335,6 +335,6 @@ async fn mbs_context_update_strict_peer_release_204() {
 
     assert!(
         !session_receiving(SVC),
-        "suspended by the MBS_DIS_REL_REQ of its last node"
+        "released by the MBS_DIS_REL_REQ of its last node"
     );
 }

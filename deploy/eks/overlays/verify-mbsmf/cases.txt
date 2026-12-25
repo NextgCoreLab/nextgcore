@@ -44,3 +44,15 @@ mb-upf-restart start=200 ll_ssm=192\.0\.2\.7/232\.1\.2\.3 c_teid=16909060 new=20
 # deletion-retry (#3122): the first deletion is not answered, the second is.
 deletion-retry release=204 sessions=0 deletions=1
 deletion-retry deletions=2
+# ran-tunnels (#3118): MBSU (0010) and the header creation with the TEID and the address of the first
+# gNB; then the second one's, nothing else changes; then DROP (0100), and both are gone.
+ran-tunnels setup=204 changes=1 action=0010 added=0100010203040a000009 removed=none
+ran-tunnels transport=200/BC_TRA_RSP changes=2 action=none added=0100050607080a000008 removed=none
+ran-tunnels refused=200/BC_TRA_FAIL
+ran-tunnels lost=204 changes=4 action=0100 added=none removed=0002,0001
+# session-change (#3109): DROP (0100) and FSSM (0008); 8000 (1f40) kbit/s downlink; 9 Mbit/s refused.
+session-change activity=INACTIVE status=204 changes=1 action=0100 added=none removed=none
+session-change activity=ACTIVE status=204 changes=2 action=0008 added=none removed=none
+session-change rate=8 status=204 flows=QOS_INFO:1-2-3000000/8000000 mbr=00000000000000001f40
+session-change rate=9 status=500 flows=QOS_INFO:1-2-3000000/8000000
+session-change area=204 updates=1 at_amf=000002 kind=MBS_SES_REQ

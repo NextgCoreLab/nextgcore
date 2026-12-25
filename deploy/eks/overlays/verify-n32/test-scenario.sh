@@ -245,7 +245,7 @@ judge() {
 total="$(grep -vE '^(#|$)' "${here}/cases.txt" | awk '$2 !~ /^(prins|recovery-.*)$/' | wc -l | tr -d ' ')"
 run good all && grep -qxF "[scenario] PASS: ${total} requests" "${T}/good/log" \
   && grep -qxF '[scenario] PASS: 8 requests' "${T}/good/log" && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
-[[ "$(grep -cE '^\[scenario\] case [a-z-]+: PASS$' "${T}/good/log")" == 11 ]] && ok "eleven cases" || nok "eleven cases"
+[[ "$(grep -cE '^\[scenario\] case [a-z-]+: PASS$' "${T}/good/log")" == 13 ]] && ok "thirteen cases" || nok "thirteen cases"
 grep -qxF '[scenario] PASS: tls recovery-tls prins recovery-prins' "${T}/good/log" && ok "four runs" || nok "four runs"
 stopped="$(sed -nE 's/^(scale|delete|get) (deployment.|secret )?(sepp-home|pods).*/\1/p' "${T}/good/stub/all/calls" | xargs)"
 [[ "${stopped}" == "scale delete get scale delete get scale delete get" ]] && ok "new pods for each run" || nok "between the runs: ${stopped}"
@@ -277,6 +277,10 @@ for c in direct other-cert wrong-ca multipart.after; do lacks "${c}" Authorizati
 lacks post "${VIA}"
 lacks token-plmn "${ORIGIN}"
 has origin-plmn "${ORIGIN}: 002-02"
+for c in scp-named scp-plmn; do lacks "${c}" 3gpp-Sbi-Target-apiRoot; done
+has scp-named '3gpp-Sbi-Scp-apiRoot: https://udm.5gc.mnc070.mcc999.3gppnetwork.org:7444'
+has scp-plmn '3gpp-Sbi-Discovery-target-plmn-list: [{"mcc":"999","mnc":"70"}]'
+has telescopic '3gpp-Sbi-Target-apiRoot: https://nrf--5gc--mnc070--mcc999--3gppnetwork--org--p7443.sepp.5gc.mnc001.mcc001.3gppnetwork.org'
 lacks origin-plmn Authorization
 claims="$(sed -n 's/^Authorization: Bearer [^.]*\.\([^.]*\)\..*/\1/p' "${A}/token-plmn.args" \
   | python3 -c 'import base64, json, sys; t = sys.stdin.read().strip(); print(json.loads(base64.urlsafe_b64decode(t + "=" * (-len(t) % 4)))["consumerPlmnId"])')"

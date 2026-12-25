@@ -16,6 +16,7 @@ mod client_pool;
 mod context;
 mod event;
 mod handshake_sm;
+mod indirect;
 mod intermediary;
 mod jose;
 mod n32_server;
@@ -245,6 +246,21 @@ struct Args {
     /// `host:port` entry names its own port.
     #[arg(long = "n32f-target-port")]
     n32f_target_port: Vec<u16>,
+
+    /// The apiRoot of an SCP of this PLMN, for requests of a peer SEPP that name no
+    /// target NF, or have 3gpp-Sbi-Discovery or 3gpp-Sbi-Routing-Binding headers for an
+    /// SCP to select another one (TS 29.500 §6.10.12.3.4). Repeatable, the preferred one
+    /// first; the next one is used when one cannot be reached. Must be https under the
+    /// `production` SBI profile. Not read from the configuration file.
+    #[arg(long = "scp")]
+    scp: Vec<String>,
+
+    /// Write telescopic FQDNs, `<label>.<sender>`, for the names of other PLMNs into
+    /// discovery answers and the URIs in the body of requests that come over N32-f (TS
+    /// 33.501 §13.1.1.1), for NFs that do not use 3gpp-Sbi-Target-apiRoot. Needs --sender,
+    /// and a server certificate for `*.<sender>`. Not read from the configuration file.
+    #[arg(long = "telescopic-fqdn", requires = "sender")]
+    telescopic_fqdn: bool,
 
     /// The most N32-c messages (handshakes, error reports, terminations) taken per
     /// second, as <per peer SEPP>:<all peers together>, with 0 for no limit. Twice as
@@ -695,6 +711,7 @@ async fn main() -> Result<()> {
         if let Ok(mut context) = sepp_self().write() {
             context.peer_policy = policy;
             context.originating_plmn = args.originating_plmn.clone();
+            context.telescopic_port = args.telescopic_fqdn.then_some(args.sbi_port);
         };
     }
 
@@ -800,7 +817,9 @@ async fn main() -> Result<()> {
         home_domains,
         args.n32f_target_allow.clone(),
     )
-    .with_allowed_ports(args.n32f_target_port.clone());
+    .with_allowed_ports(args.n32f_target_port.clone())
+    .with_scps(&args.scp)
+    .map_err(|e| anyhow::anyhow!(e))?;
     forward_policy
         .check_files()
         .map_err(|e| anyhow::anyhow!(e))?;

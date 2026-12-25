@@ -2,6 +2,7 @@
 # line. `now` is the MB-SMF of #3108. `before` is nextgcore 2bc7885bc, which does not know the option
 # that the case expiry starts it with, and ends; for n4mb, no-mb-upf and ingress it is 005047f16.
 # For mb-upf-restart and deletion-retry `now` is the MB-SMF of #3113 and `before` is efbc539b4.
+# For ran-tunnels and session-change `now` is the MB-SMF of #3118 and `before` is that of #3113.
 # n4mb: the MB-SMF is real and the UPF is not. A small PFCP responder accepted the session without
 # an answer to the MBS IEs, and in a second run refused it with cause 73 and PDR 1; `now` was the
 # same. The UPF of the image has not been seen in this case yet.
@@ -61,3 +62,21 @@ deletion-retry now release=204 sessions=0 deletions=1
 deletion-retry now deletions=2
 deletion-retry before release=204 sessions=0 deletions=1
 deletion-retry before deletions=1
+ran-tunnels now setup=204 changes=1 action=0010 added=0100010203040a000009 removed=none
+ran-tunnels now transport=200/BC_TRA_RSP changes=2 action=none added=0100050607080a000008 removed=none
+ran-tunnels now refused=200/BC_TRA_FAIL
+ran-tunnels now lost=204 changes=4 action=0100 added=none removed=0002,0001
+ran-tunnels before setup=204 changes=0 action=none added=none removed=none
+ran-tunnels before transport=200/BC_TRA_FAIL changes=0 action=none added=none removed=none
+ran-tunnels before refused=200/BC_TRA_FAIL
+ran-tunnels before lost=204 changes=0 action=none added=none removed=none
+session-change now activity=INACTIVE status=204 changes=1 action=0100 added=none removed=none
+session-change now activity=ACTIVE status=204 changes=2 action=0008 added=none removed=none
+session-change now rate=8 status=204 flows=QOS_INFO:1-2-3000000/8000000 mbr=00000000000000001f40
+session-change now rate=9 status=500 flows=QOS_INFO:1-2-3000000/8000000
+session-change now area=204 updates=1 at_amf=000002 kind=MBS_SES_REQ
+session-change before activity=INACTIVE status=204 changes=0 action=none added=none removed=none
+session-change before activity=ACTIVE status=204 changes=0 action=none added=none removed=none
+session-change before rate=8 status=204 flows=QOS_INFO:1-2-3000000/8000000 mbr=none
+session-change before rate=9 status=204 flows=QOS_INFO:1-2-3000000/9000000
+session-change before area=204 updates=0 at_amf=none kind=none

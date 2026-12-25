@@ -429,12 +429,9 @@ fn deregistration_request() -> Vec<u8> {
     nas
 }
 
-/// A port nothing listens on: bound and dropped.
+/// A port nothing listens on, and that no other test can be given.
 pub(super) fn dead_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("port")
-        .port()
+    nextgcore_sbi::test_support::refused_port()
 }
 
 fn wrong_authentication_response() -> Vec<u8> {

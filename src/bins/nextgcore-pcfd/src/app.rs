@@ -537,6 +537,11 @@ pub async fn run() -> Result<()> {
         // and the store would then refuse every later write to protect the file.
         let restored = guard.set_state_file(std::path::PathBuf::from(&path))?;
         log::info!("PCF durable state: {path} ({restored} record(s) restored)");
+        let ue_policies = crate::ue_policy_state::restore(
+            std::path::Path::new(&path),
+            nextgcore_sbi::owner_binding::identity_required(),
+        )?;
+        log::info!("PCF durable state: {ue_policies} UE policy association(s) restored");
         // Release the context lock first: the notifier takes its own read guard,
         // and `std::sync::RwLock` is not reentrant.
         drop(guard);
@@ -816,6 +821,8 @@ pub async fn run() -> Result<()> {
                         load.clamp(0, 100) as u8
                     },
                 );
+                // #2863: they need the NRF, to find the UDR and the AMF.
+                resume_ue_policy_deliveries();
             },
         )
         .await;
@@ -1126,6 +1133,7 @@ pub async fn pcf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
     let _lapsed = pcf_self().read().map_or(0, |context| {
         context.sweep_lapsed_ownerless(crate::context::unix_now_secs())
     });
+    crate::ue_policy_state::sweep_lapsed(crate::context::unix_now_secs());
     // nextgsim#798: a geofence cap goes with its last app session, this way too.
     #[cfg(feature = "demo-d442f-geofence-policy")]
     if _lapsed > 0 {
@@ -1291,6 +1299,8 @@ pub async fn pcf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
     if let Some((policy, op)) = policy_op {
         crate::metrics::observe(policy, op, response.status);
     }
+    // #2863: what the peer is told has been written.
+    crate::ue_policy_state::save();
     response
 }
 
@@ -2230,6 +2240,63 @@ fn spawn_ue_policy_redelivery(pol_asso_id: &str, supi: &str, data: &serde_json::
     spawn_ue_policy_delivery(pol_asso_id, supi, data);
 }
 
+/// Start the deliveries again that a restart interrupted (#2863): the command that was
+/// on its way, or waiting for the UE's return, was in memory only. The UE may have
+/// executed it; a command for the same sections changes nothing then.
+///
+/// One after the other, so that many of them do not reach the UDR and the AMF at once.
+fn resume_ue_policy_deliveries() {
+    const PACE: Duration = Duration::from_millis(20);
+    const UDR_WAIT: Duration = Duration::from_secs(30);
+    let interrupted = crate::ue_policy_state::take_interrupted();
+    if interrupted.is_empty() || !ue_policy::delivery_enabled() {
+        return;
+    }
+    log::info!(
+        "UE policy: {} delivery(ies) were not over at the restart; starting them again",
+        interrupted.len()
+    );
+    tokio::spawn(async move {
+        // After a restart of the whole core the UDR may register later than the PCF.
+        // Without one, the policy would be the static default.
+        let deadline = tokio::time::Instant::now() + UDR_WAIT;
+        while tokio::time::Instant::now() < deadline
+            && !matches!(
+                sbi_path::pcf_discover_endpoint("UDR", "nudr-dr").await,
+                Ok(Some(_))
+            )
+        {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        for (id, generation) in interrupted {
+            // Updated or deleted meanwhile.
+            let Some(assoc) =
+                ue_policy::ue_policy_find(&id).filter(|a| a.delivery_generation == generation)
+            else {
+                continue;
+            };
+            if assoc.delivery_state != ue_policy::DeliveryState::Pending {
+                if assoc.store_pending {
+                    crate::ue_policy_sections::spawn_store(&id);
+                }
+                continue;
+            }
+            // It names the callback URI of the process before. A UE that is still away
+            // gets a new one.
+            unsubscribe_ue_return(&assoc);
+            ue_policy::ue_policy_clear_connectivity_subscription_id(&id);
+            let request = match &assoc.guami {
+                Some(g) => {
+                    serde_json::json!({"guami": {"plmnId": {"mcc": g.mcc, "mnc": g.mnc}}})
+                }
+                None => serde_json::json!({}),
+            };
+            spawn_ue_policy_delivery(&id, &assoc.supi, &request);
+            tokio::time::sleep(PACE).await;
+        }
+    });
+}
+
 fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Value) {
     // #2855: the sections are the home network's, wherever the UE is. An
     // association keeps the PLMN it has: its sections are at the UE under it.
@@ -2249,7 +2316,6 @@ fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Va
         return;
     };
     let pti = ue_policy::alloc_pti();
-    let upsc: u16 = 1; // first (only) UE policy section of this association
 
     // Synchronous baseline: the association immediately carries its PTI and a
     // non-empty rule set (the static default). Item E3 may override the rule
@@ -2261,9 +2327,9 @@ fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Va
     let Some(started) = ue_policy::ue_policy_set_delivery(
         pol_asso_id,
         pti,
-        upsc,
+        1,
         Some((mcc.clone(), mnc.clone())),
-        default_rules.clone(),
+        default_rules,
     ) else {
         return;
     };
@@ -2308,18 +2374,18 @@ fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Va
             );
             tokio::time::sleep(delay).await;
         };
-        let rules = ue_policy::resolve_ursp_rules(udr_doc.as_ref());
+        let policy = crate::ue_policy_sections::resolve(&supi, udr_doc.as_ref(), &mcc, &mnc);
         // E3: provision the resolved rules into the per-SUPI UE-policy context
         // (the mapping target; E6 reads it to correlate the COMPLETE/REJECT).
-        ue_policy::provision_context_ursp(&supi, rules.clone());
+        ue_policy::provision_context_ursp(&supi, policy.rules.clone());
         // Re-record the resolved rules (no-op if the association was deleted
         // meanwhile). It starts the delivery generation this task sends for.
-        let Some(generation) = ue_policy::ue_policy_set_delivery(
+        let Some(generation) = ue_policy::ue_policy_start_delivery(
             &id,
             pti,
-            upsc,
+            policy.first_upsc(),
             Some((mcc.clone(), mnc.clone())),
-            rules.clone(),
+            policy.clone(),
         ) else {
             return;
         };
@@ -2329,10 +2395,9 @@ fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Va
             supi,
             generation,
             pti,
-            upsc,
             mcc,
             mnc,
-            rules,
+            policy,
         })
         .await;
     });
@@ -2346,13 +2411,12 @@ struct DeliveryJob {
     supi: String,
     generation: u64,
     pti: u8,
-    upsc: u16,
     mcc: String,
     mnc: String,
-    rules: Vec<ue_policy::UrspRule>,
+    policy: ue_policy::Policy,
 }
 
-/// Encode `rules` as a MANAGE UE POLICY COMMAND (what the UE does not have yet, and
+/// Encode the policy as a MANAGE UE POLICY COMMAND (what the UE does not have yet, and
 /// what it has to delete, #2840), subscribe to the AMF's UPDP notifications, and transfer it over
 /// Namf N1N2 with T3501 running (TS 29.513 §5.6.1.2 steps 12-15). Shared by the
 /// consumer-driven delivery above and the PCF-initiated one (#1261).
@@ -2362,10 +2426,9 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
         supi,
         generation,
         pti,
-        upsc,
         mcc,
         mnc,
-        rules,
+        policy,
     } = job;
     // #1261 review: a newer delivery (a re-evaluation, an update) may have started
     // while this one read the UDR. Its command is the one to send.
@@ -2374,15 +2437,7 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
         return;
     }
     let held = ue_policy::ue_policy_held_sections(&id, &mcc, &mnc);
-    let built = ue_policy::build_manage_ue_policy_delta(
-        pti,
-        upsc,
-        &mcc,
-        &mnc,
-        &rules,
-        ue_policy::MAX_UE_POLICY_PART_CONTENTS,
-        &held,
-    );
+    let built = ue_policy::build_policy_delta(pti, &mcc, &mnc, &policy, &held);
     let (pdu, command) = match built {
         Ok(Some(v)) => v,
         // The UE has every section with these contents, so the delta is empty and
@@ -2396,6 +2451,8 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
                 held.keys().collect::<Vec<_>>()
             );
             ue_policy::ue_policy_update_delivery_state(&id, ue_policy::DeliveryState::Delivered);
+            // #2862: the UDR may have been down for all of the last delivery's tries.
+            crate::ue_policy_sections::spawn_store_if_behind(&id);
             return;
         }
         Err(e) => {
@@ -2434,6 +2491,8 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
     }
 
     ue_policy::ue_policy_set_in_flight(&id, &supi, &pdu);
+    // #2863: the UE's answer is matched to the command after a restart too.
+    crate::ue_policy_state::save();
     match sbi_path::pcf_deliver_ue_policy(&id, &supi, &pdu).await {
         Ok(()) => {
             // 200/202 only means the AMF accepted the downlink — the
@@ -2717,6 +2776,42 @@ pub async fn handle_ue_policy_get(pol_asso_id: &str, request: &SbiRequest) -> Sb
     }
 }
 
+/// End the CM-state subscription the reachability retry of `assoc` armed at the
+/// serving AMF, if any (#92). Left there, the AMF reports to a PCF that has no use for
+/// it until the subscription expires.
+fn unsubscribe_ue_return(assoc: &ue_policy::UePolicyAssociation) {
+    let Some(sub_id) = assoc.connectivity_subscription_id.clone() else {
+        return;
+    };
+    let id = assoc.pol_asso_id.clone();
+    let supi = assoc.supi.clone();
+    let guami = assoc.guami.clone();
+    let serving_nf_id = assoc.serving_nf_id.clone();
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        match sbi_path::pcf_unsubscribe_amf_connectivity_state(
+            &supi,
+            &sub_id,
+            guami.as_ref(),
+            serving_nf_id.as_deref(),
+        )
+        .await
+        {
+            Ok(true) => log::info!(
+                "[{id}] UE policy: CONNECTIVITY_STATE_REPORT unsubscribed (sub={sub_id})"
+            ),
+            Ok(false) => log::debug!(
+                "[{id}] UE policy: no AMF reachable to unsubscribe CM-state (sub={sub_id})"
+            ),
+            Err(e) => {
+                log::warn!("[{id}] UE policy: CONNECTIVITY_STATE_REPORT unsubscribe failed ({e})")
+            }
+        }
+    });
+}
+
 pub async fn handle_ue_policy_delete(pol_asso_id: &str, request: &SbiRequest) -> SbiResponse {
     // Wave-6 E6: capture the UE-policy N1N2 subscription (if any) BEFORE
     // removing the association so the delete leg can unsubscribe at the AMF
@@ -2746,12 +2841,10 @@ pub async fn handle_ue_policy_delete(pol_asso_id: &str, request: &SbiRequest) ->
             //
             // Both unsubscribes need the serving AMF, and the store can no longer
             // supply it, so the captured values are threaded through.
-            let guami = a.guami.clone();
-            let serving_nf_id = a.serving_nf_id.clone();
-            if let Some(sub_id) = a.n1n2_subscription_id {
+            if let Some(sub_id) = a.n1n2_subscription_id.clone() {
                 let supi = a.supi.clone();
-                let guami = guami.clone();
-                let serving_nf_id = serving_nf_id.clone();
+                let guami = a.guami.clone();
+                let serving_nf_id = a.serving_nf_id.clone();
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn(async move {
                         match sbi_path::pcf_unsubscribe_ue_policy_notify(
@@ -2775,37 +2868,7 @@ pub async fn handle_ue_policy_delete(pol_asso_id: &str, request: &SbiRequest) ->
                     });
                 }
             }
-            // #92: and the CM-state subscription the reachability retry armed, if any.
-            // Leaving it would have the AMF pushing CONNECTIVITY_STATE_REPORTs at a PCF
-            // with nothing to do with them until the subscription expires.
-            if let Some(sub_id) = a.connectivity_subscription_id {
-                let supi = a.supi.clone();
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        match sbi_path::pcf_unsubscribe_amf_connectivity_state(
-                            &supi,
-                            &sub_id,
-                            guami.as_ref(),
-                            serving_nf_id.as_deref(),
-                        )
-                        .await
-                        {
-                            Ok(true) => log::info!(
-                                "[{supi}] UE policy: CONNECTIVITY_STATE_REPORT unsubscribed \
-                                 (sub={sub_id})"
-                            ),
-                            Ok(false) => log::debug!(
-                                "[{supi}] UE policy: no AMF reachable to unsubscribe CM-state \
-                                 (sub={sub_id})"
-                            ),
-                            Err(e) => log::warn!(
-                                "[{supi}] UE policy: CONNECTIVITY_STATE_REPORT unsubscribe \
-                                 failed ({e})"
-                            ),
-                        }
-                    });
-                }
-            }
+            unsubscribe_ue_return(&a);
         }
         SbiResponse::with_status(204)
     } else {
@@ -2820,8 +2883,8 @@ pub async fn handle_ue_policy_delete(pol_asso_id: &str, request: &SbiRequest) ->
 /// exactly, acted on only with that association's current token for that callback,
 /// whatever admitted the request (a bearer, the exemption, or a listener without
 /// OAuth2). Anything else is 404 and changes nothing, the token-less
-/// `notify/{polAssoId}/{segment}` of before #1518 included: UE-policy associations
-/// live in memory only, so no association holding that URI survives a restart.
+/// `notify/{polAssoId}/{segment}` of before #1518 included: no association that is
+/// kept over a restart (#2863) was made without tokens.
 async fn route_ue_policy_callback(parts: &[&str], request: &SbiRequest) -> SbiResponse {
     if let [_, _, _, pol_asso_id, segment, token] = parts {
         if let Some(callback) = ue_policy::UePolicyCallback::from_segment(segment) {
@@ -2992,7 +3055,12 @@ pub async fn handle_ue_policy_n1_notify(pol_asso_id: &str, request: &SbiRequest)
     // provisioned set visible — which means the association's rules and the context
     // store disagree, and the UE now holds a section the PCF cannot describe.
     if let ue_policy::UePolicyResultOutcome::Delivered(upsc) = &outcome {
-        if let Some(supi) = ue_policy::ue_policy_find(pol_asso_id).map(|a| a.supi) {
+        crate::ue_policy_sections::spawn_store(pol_asso_id);
+        // Provisioned sections (#2862) are sent as they are: there are no rules.
+        if let Some(supi) = ue_policy::ue_policy_find(pol_asso_id)
+            .filter(|a| a.sections.is_empty())
+            .map(|a| a.supi)
+        {
             let installed_rules = ue_policy::context_ursp_for(&supi);
             if installed_rules.is_empty() {
                 log::warn!(
@@ -3149,6 +3217,9 @@ pub async fn handle_ue_policy_update(pol_asso_id: &str, request: &SbiRequest) ->
             Ok(container) => {
                 let outcome = ue_policy::apply_ue_policy_ul_container(pol_asso_id, &container);
                 log::info!("[{pol_asso_id}] UE policy update: uePolDelResult -> {outcome:?}");
+                if matches!(outcome, ue_policy::UePolicyResultOutcome::Delivered(_)) {
+                    crate::ue_policy_sections::spawn_store(pol_asso_id);
+                }
                 delivery_outcome = Some(format!("{outcome:?}"));
             }
             Err(e) => {
@@ -4480,30 +4551,29 @@ async fn reevaluate_ue_policy(
             return false;
         }
     };
-    let rules = ue_policy::resolve_ursp_rules(doc.as_ref());
-    if rules == assoc.rules {
-        log::debug!("[{id}] UE policy re-evaluation: unchanged");
-        return false;
-    }
-    log::info!("[{id}] UE policy re-evaluation: the URSP changed; delivering it to the UE");
     // The PLMN the association's section was built for (TS 24.501 D.6.2). None
     // means the AMF named no serving PLMN, so there is no section to replace.
     let Some((mcc, mnc)) = assoc.plmn.clone() else {
         log::warn!("[{id}] UE policy re-evaluation: no serving PLMN known; not delivering");
         return false;
     };
-    let upsc = assoc.upsc.max(1);
+    let policy = crate::ue_policy_sections::resolve(&supi, doc.as_ref(), &mcc, &mnc);
+    if policy.rules == assoc.rules && policy.sections == assoc.sections {
+        log::debug!("[{id}] UE policy re-evaluation: unchanged");
+        return false;
+    }
+    log::info!("[{id}] UE policy re-evaluation: the URSP changed; delivering it to the UE");
     // A fresh PTI: a new UE policy delivery procedure (TS 24.501 D.1.2).
     let pti = ue_policy::alloc_pti();
-    ue_policy::provision_context_ursp(&supi, rules.clone());
+    ue_policy::provision_context_ursp(&supi, policy.rules.clone());
     // A new delivery generation: the T3501 loop of the delivery this replaces
     // stops at its next expiry instead of retransmitting the old URSP.
-    let Some(generation) = ue_policy::ue_policy_set_delivery(
+    let Some(generation) = ue_policy::ue_policy_start_delivery(
         &id,
         pti,
-        upsc,
+        policy.first_upsc(),
         Some((mcc.clone(), mnc.clone())),
-        rules.clone(),
+        policy.clone(),
     ) else {
         return false;
     };
@@ -4512,10 +4582,9 @@ async fn reevaluate_ue_policy(
         supi,
         generation,
         pti,
-        upsc,
         mcc,
         mnc,
-        rules,
+        policy,
     }));
     true
 }

@@ -1125,6 +1125,8 @@ impl SessionModificationRequest {
 pub struct SessionModificationResponse {
     pub cause: PfcpCause,
     pub offending_ie: Option<u16>,
+    /// The rule a "Rule creation/modification Failure" is about.
+    pub failed_rule: Option<FailedRuleId>,
     pub created_pdrs: Vec<CreatedPdr>,
     /// TSC Management Information (IE 200, TS 29.244 §7.5.5.3), #321. What the UP
     /// function actually applied, reported back on the same transaction.
@@ -1136,6 +1138,7 @@ impl SessionModificationResponse {
         Self {
             cause,
             offending_ie: None,
+            failed_rule: None,
             created_pdrs: Vec::new(),
             tsc_management_info: Vec::new(),
         }
@@ -1148,6 +1151,12 @@ impl SessionModificationResponse {
             let header = IeHeader::new(IeType::OffendingIe as u16, 2);
             header.encode(buf);
             buf.put_u16(ie_type);
+        }
+
+        if let Some(rule) = &self.failed_rule {
+            let mut rule_buf = BytesMut::new();
+            rule.encode(&mut rule_buf);
+            encode_bytes_ie(buf, IeType::FailedRuleId, &rule_buf);
         }
 
         for cpdr in &self.created_pdrs {
@@ -1175,6 +1184,7 @@ impl SessionModificationResponse {
         // Cause is a Mandatory IE (TS 29.244 §7.5.5).
         let mut cause: Option<PfcpCause> = None;
         let mut offending_ie = None;
+        let mut failed_rule = None;
         let mut created_pdrs = Vec::new();
         let mut tsc_management_info = Vec::new();
 
@@ -1192,6 +1202,10 @@ impl SessionModificationResponse {
                         offending_ie = Some(data.get_u16());
                     }
                 }
+                t if t == IeType::FailedRuleId as u16 => {
+                    let mut data = ie.data;
+                    failed_rule = Some(FailedRuleId::decode(&mut data)?);
+                }
                 t if t == IeType::CreatedPdr as u16 => {
                     let mut data = ie.data;
                     created_pdrs.push(CreatedPdr::decode(&mut data)?);
@@ -1208,6 +1222,7 @@ impl SessionModificationResponse {
         Ok(Self {
             cause,
             offending_ie,
+            failed_rule,
             created_pdrs,
             tsc_management_info,
         })

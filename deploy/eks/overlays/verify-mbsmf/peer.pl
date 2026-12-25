@@ -416,9 +416,10 @@ sub started { my ($service) = @_; # what an SMF is told at START
 }
 
 # --- a stand-in MB-UPF: PFCP (TS 29.244) ----------------------------------------------------------
-# What it does is serve, refuse, ignore (the MBS IEs) or silent. It `started` at that time, and has
+# What it does is serve, refuse, ignore (the MBS IEs) or silent; `changes` is the cause that it
+# answers to a Session Modification. It `started` at that time, and has
 # an association or not.
-my %mb_upf = (does => 'serve', deletes => 1, started => 1000, associated => 0);
+my %mb_upf = (does => 'serve', deletes => 1, changes => 1, started => 1000, associated => 0);
 my @pfcp; # the requests of the MB-SMF: [type, IEs], one that is sent again once
 sub pfcp { my ($type) = @_; return map { $_->[1] } grep { $_->[0] == $type } @pfcp }
 sub ie { my ($type, @value) = @_; my $v = join '', @value; return pack('nn', $type, length $v) . $v }
@@ -450,6 +451,7 @@ sub on_pfcp {
     if ($type == 1) { $out = $recovery }
     elsif ($type == 5) { $mb_upf{associated} = 1; $out = $node . $ok . $recovery }
     elsif ($type == 54 && $mb_upf{deletes}) { $seid = "\0" x 8; $out = $ok }
+    elsif ($type == 52) { $seid = "\0" x 8; $out = ie(19, chr $mb_upf{changes}) }
     elsif ($type == 50 && $mb_upf{does} ne 'silent') {
         $seid = substr +(find($ies, 57))[0], 1, 8;
         $out = $node . (!$mb_upf{associated} ? ie(19, chr 72) : $mb_upf{does} eq 'refuse' ? ie(19, chr 73) . ie(114, "\0", pack 'n', 1) : $ok . ie(57, "\2", pack('NN', 0, 7), $address));
@@ -637,6 +639,60 @@ sub case_mb_upf_restart {
     show(associations => scalar(() = pfcp(5)), establishments => scalar @asked, flags => $again->(300, 307),
         transport => $again->(300, 306), tunnel => $again->(1, 2, 308));
     show(started('311301'), new => create('311302', 'MULTICAST')->{status});
+}
+
+# What the last Session Modification changes in the first FAR.
+sub changed {
+    my @asked = pfcp(52);
+    my ($far) = find($asked[-1], 10);
+    my $all = sub { join(',', map { unpack 'H*', $_ } find($far, @_)) || 'none' };
+    return (changes => scalar @asked, action => $all->(44), added => $all->(302, 84), removed => $all->(304, 309));
+}
+
+# The tunnels of gNBs: one comes with the answer to the setup, one with a transport request. A gNB
+# that is lost is taken out.
+sub case_ran_tunnels {
+    start(MB_UPF_ADDR => '127.0.0.1', UPF_PFCP_PORT => mb_upf());
+    my $uri = broadcast('311801');
+    my $says = sub { my ($kind, $gnb, $transfer) = @_;
+        return ask('POST', $uri, { mbsSessionId => { tmgi => tmgi('311801') }, n2MbsSmInfoList => [{ ngapIeType => $kind,
+            ngapData => { contentId => 'n2-7' }, ranId => node($gnb) }] }, 'n2-7' => pack 'H*', $transfer) };
+    # MBSSessionSetupOrModResponseTransfer (TS 38.413): a GTP tunnel at 10.0.0.9.
+    my $status = $says->('MBS_SES_RSP', '000001', '400f800a00000901020304')->{status};
+    run(10, sub { pfcp(52) >= 1 });
+    show(setup => $status, changed());
+    my $asks = sub { my ($gnb, $teid) = @_;
+        my $r = $says->('BC_TRA_REQ', $gnb, "0000f110311801007c0a000008$teid");
+        return join('/', $r->{status}, map { $_->{ngapIeType} } @{ $r->{json}{n2MbsSmInfoList} || [] }) };
+    show(transport => $asks->('000002', '05060708'), changed());
+    $mb_upf{changes} = 75;
+    show(refused => $asks->('000003', '090a0b0c'));
+    $mb_upf{changes} = 1;
+    my $before = () = pfcp(52);
+    $status = ask('POST', $uri, { mbsSessionId => { tmgi => tmgi('311801') }, operationEvents => [{ opEventType => 'NG_RAN_EVENT',
+        ngranFailureEventList => [map { { ngranId => node($_), ngranFailureIndication => 'NG_RAN_NOT_REACHABLE' } } qw(000001 000002)] }] })->{status};
+    run(10, sub { pfcp(52) > $before });
+    show(lost => $status, changed());
+}
+
+# A session that its AF changes: at the MB-UPF, or not at all, and at the AMF.
+sub case_session_change {
+    start(MB_UPF_ADDR => '127.0.0.1', UPF_PFCP_PORT => mb_upf());
+    my $s = created('310901', 'MULTICAST', mbsServInfo => { mbsMediaComps => { flow(1, 2, @GBR) } });
+    for (qw(INACTIVE ACTIVE)) { show(activity => $_, status => change($s, '/activityStatus' => $_), changed()) }
+    my $rate = sub { my $status = change($s, '/mbsServInfo/mbsMediaComps/1/mbsQoSReq/maxBitRate' => $_[0]);
+        my $r = subscribe('contexts', '310901', 'now', { eventType => 'QOS_INFO', immediateReportInd => \'true' });
+        return (status => $status, flows => join ',', map { report($_) } @{ $r->{json}{reportList} || [] }) };
+    show(rate => '8', $rate->('8 Mbps'), mbr => join(',', map { unpack 'H*', $_ } find((pfcp(52))[-1], 14, 26)) || 'none');
+    $mb_upf{changes} = 75;
+    show(rate => '9', $rate->('9 Mbps'));
+    $mb_upf{changes} = 1;
+
+    $s = created('310902', 'BROADCAST', mbsServiceArea => $AREA);
+    my $status = change($s, '/mbsServiceArea' => tac('000002'));
+    run(10, sub { seen('amf', qr{/update$}) });
+    my @u = seen('amf', qr{/update$});
+    show(area => $status, updates => scalar @u, at_amf => $u[0]{json}{mbsServiceArea}{taiList}[0]{tac}, kind => $u[0]{json}{n2MbsSmInfo}{ngapIeType});
 }
 
 # A Session Deletion that is not answered goes out again, until it is.

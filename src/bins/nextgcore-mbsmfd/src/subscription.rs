@@ -12,7 +12,7 @@
 //! document and derives them again. A subscription ends at its expiry time, with
 //! its session, or when the subscriber deletes it.
 
-use crate::context::{unix_to_rfc3339, MbsSession};
+use crate::context::{unix_to_rfc3339, MbsSession, SecurityContext};
 use crate::service_info::{self, Refusal};
 use crate::types::{MbsSessionId, Ssm, TunnelAddress};
 use nextgcore_pfcp::mbs::MulticastTransport;
@@ -203,6 +203,9 @@ pub struct ContextStatusEventReport {
     pub mbs_service_area: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multicast_trans_add_info: Option<MulticastTransportAddressChangeInfo>,
+    /// Holds the MBS keys: not logged, and sent to the subscribed SMFs only.
+    #[serde(default, skip_serializing_if = "SecurityContext::is_none")]
+    pub mbs_security_context: SecurityContext,
 }
 
 /// TS 29.532 `MulticastTransportAddressChangeInfo`.
@@ -223,6 +226,7 @@ impl ContextStatusEventReport {
             status_info: None,
             mbs_service_area: None,
             multicast_trans_add_info: None,
+            mbs_security_context: SecurityContext::default(),
         }
     }
 
@@ -263,6 +267,13 @@ impl ContextStatusEventReport {
                 }
                 report.mbs_service_area = Some(session.service_area.clone()?);
             }
+            "SECURITY_INFO" => {
+                if before.is_some_and(|b| b.security_context == session.security_context) {
+                    return None;
+                }
+                session.security_context.0.as_ref()?;
+                report.mbs_security_context = session.security_context.clone();
+            }
             _ => return None,
         }
         Some(report)
@@ -292,13 +303,21 @@ pub enum Family {
     ContextStatus,
 }
 
+/// The event that is reported to an SMF only.
+pub const SECURITY_INFO: &str = "SECURITY_INFO";
+
 /// The ContextStatus events that report a change of the session.
-pub const CHANGE_EVENTS: [&str; 3] = ["QOS_INFO", "STATUS_INFO", "SERVICE_AREA_INFO"];
+pub const CHANGE_EVENTS: [&str; 4] = [
+    "QOS_INFO",
+    "STATUS_INFO",
+    "SERVICE_AREA_INFO",
+    SECURITY_INFO,
+];
 
 impl Family {
-    /// Whether this MB-SMF ever reports `event`. Another one is left out of the
-    /// accepted list (TS 29.532 §5.3.2.9.2).
-    fn reports(self, event: &str) -> bool {
+    /// Whether this MB-SMF ever reports `event` to such a subscriber. Another one is left
+    /// out of the accepted list (TS 29.532 §5.3.2.9.2).
+    fn reports(self, event: &str, to_smf: bool) -> bool {
         match self {
             Self::Status => {
                 matches!(
@@ -307,8 +326,9 @@ impl Family {
                 )
             }
             Self::ContextStatus => {
-                matches!(event, "SESSION_RELEASE" | "MULT_TRANS_ADD_CHANGE")
-                    || CHANGE_EVENTS.contains(&event)
+                let known = matches!(event, "SESSION_RELEASE" | "MULT_TRANS_ADD_CHANGE")
+                    || CHANGE_EVENTS.contains(&event);
+                known && (to_smf || event != SECURITY_INFO)
             }
         }
     }
@@ -348,6 +368,17 @@ pub struct SubEntry {
     /// only one that may modify or unsubscribe (TS 33.501 §13.4.1). `None`
     /// when it subscribed with no verified identity (`dev` profile).
     pub owner: Option<String>,
+    /// Whether the consumer is an SMF, by its verified NF type.
+    pub to_smf: bool,
+}
+
+/// Who subscribes.
+#[derive(Debug, Clone, Default)]
+pub struct Subscriber {
+    /// See [`SubEntry::owner`].
+    pub owner: Option<String>,
+    /// See [`SubEntry::to_smf`].
+    pub is_smf: bool,
 }
 
 fn refuse(cause: &'static str, detail: impl Into<String>) -> Refusal {
@@ -363,7 +394,7 @@ impl SubEntry {
     pub fn from_document(
         family: Family,
         document: &serde_json::Value,
-        owner: Option<String>,
+        from: Subscriber,
         now: u64,
         max_secs: u64,
     ) -> Result<Self, Refusal> {
@@ -411,7 +442,10 @@ impl SubEntry {
                     "subscription needs an eventList",
                 ));
             }
-            list.retain(|e| e["eventType"].as_str().is_some_and(|t| family.reports(t)));
+            list.retain(|e| {
+                let event = e["eventType"].as_str();
+                event.is_some_and(|t| family.reports(t, from.is_smf))
+            });
             events.extend(list.iter().map(|e| WaitingEvent {
                 event_type: e["eventType"].as_str().unwrap_or_default().to_string(),
                 one_time: e["reportingMode"] == "ONE_TIME",
@@ -435,7 +469,8 @@ impl SubEntry {
             expires_at,
             mbs_session_id,
             document,
-            owner,
+            owner: from.owner,
+            to_smf: from.is_smf,
         })
     }
 
@@ -522,11 +557,13 @@ impl SubscriptionStore {
     /// return the document as accepted. `None`: no such subscription.
     ///
     /// The MBS session is not one of the attributes a consumer may change
-    /// (TS 29.532 §5.3.2.6.3, §5.3.2.9.3).
+    /// (TS 29.532 §5.3.2.6.3, §5.3.2.9.3). `from_smf`: whether the request is shown to come
+    /// from an SMF. The subscriber stays one once it was.
     pub fn patch(
         &mut self,
         id: &str,
         patch: &serde_json::Value,
+        from_smf: bool,
         now: u64,
         max_secs: u64,
     ) -> Option<Result<serde_json::Value, Refusal>> {
@@ -546,18 +583,19 @@ impl SubscriptionStore {
             )));
         }
         let same_events = document.get("eventList") == entry.document.get("eventList");
-        let owner = entry.owner.clone();
+        let from = Subscriber {
+            owner: entry.owner.clone(),
+            is_smf: entry.to_smf || from_smf,
+        };
         Some(
-            SubEntry::from_document(entry.family, &document, owner, now, max_secs).map(
-                |mut new| {
-                    // What was reported once stays so, unless the events are set anew.
-                    if same_events {
-                        new.events = std::mem::take(&mut entry.events);
-                    }
-                    *entry = new;
-                    entry.document.clone()
-                },
-            ),
+            SubEntry::from_document(entry.family, &document, from, now, max_secs).map(|mut new| {
+                // What was reported once stays so, unless the events are set anew.
+                if same_events {
+                    new.events = std::mem::take(&mut entry.events);
+                }
+                *entry = new;
+                entry.document.clone()
+            }),
         )
     }
 
@@ -694,7 +732,13 @@ mod tests {
     }
 
     fn entry_of(document: &serde_json::Value) -> Result<SubEntry, Refusal> {
-        SubEntry::from_document(Family::ContextStatus, document, None, NOW, 3600)
+        SubEntry::from_document(
+            Family::ContextStatus,
+            document,
+            Subscriber::default(),
+            NOW,
+            3600,
+        )
     }
 
     fn entry(service: &str, corr: &str) -> SubEntry {
@@ -737,7 +781,13 @@ mod tests {
         let id = store.add(entry("010203", "c1"));
         let set = |path: &str, value: serde_json::Value| serde_json::json!([{ "op": "add", "path": path, "value": value }]);
         let doc = store
-            .patch(&id, &set("/notifyCorrelationId", "c2".into()), NOW, 3600)
+            .patch(
+                &id,
+                &set("/notifyCorrelationId", "c2".into()),
+                false,
+                NOW,
+                3600,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(doc["notifyCorrelationId"], "c2");
@@ -766,13 +816,17 @@ mod tests {
                 "no target",
             ),
         ] {
-            assert!(store.patch(&id, &bad, NOW, 3600).unwrap().is_err(), "{why}");
+            assert!(
+                store.patch(&id, &bad, false, NOW, 3600).unwrap().is_err(),
+                "{why}"
+            );
             assert_eq!(store.get(&id).unwrap().document, doc, "{why}");
         }
         assert!(store
             .patch(
                 "nonexistent",
                 &set("/notifyCorrelationId", "c".into()),
+                false,
                 NOW,
                 3600
             )
@@ -882,7 +936,7 @@ mod tests {
 
         let mut patch = |path: &str, value: serde_json::Value| {
             let ops = serde_json::json!([{ "op": "add", "path": path, "value": value }]);
-            store.patch(&id, &ops, NOW, 3600).unwrap().unwrap();
+            store.patch(&id, &ops, false, NOW, 3600).unwrap().unwrap();
             reports(&mut store, "QOS_INFO")
         };
         assert_eq!(patch("/notifyUri", "http://b/cb".into()), 0);
