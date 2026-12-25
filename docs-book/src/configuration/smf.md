@@ -350,11 +350,17 @@ The UE then re-establishes the session and selects a P-CSCF again. TS 23.380 als
 The example file follows an Open5GS-style layout, but the typed deserializer reads only `smf.sbi`, `smf.gtpc`, `smf.dns` and `smf.mtu` (unknown keys are silently dropped). The following sections in the shipped example currently have **no effect** on `nextgcore-smfd`:
 
 - `logger` — logging is controlled by `env_logger` (`RUST_LOG`, default `info`), not this section.
-- `global.max.ue` / `global.max.peer` — not read; context limits use the hard-coded defaults above.
+- `global.max.peer` — not read.
 - `smf.pfcp` — PFCP addressing comes from the `SMF_PFCP_*` / `UPF_PFCP_*` environment variables.
 - `smf.gtpu`, `smf.metrics` — not deserialized (the metrics port is `SMF_METRICS_PORT`).
 - `smf.session` (UE IP subnets/gateways) — not deserialized.
 - `smf.tls` — not read. The file comment says `TLS_ENABLED`/`SBI_SCHEME` enable TLS, but no code reads those variables; the SMF's SBI security follows `NEXTGCORE_SBI_PROFILE` (see [Configuration Overview](./overview.md)).
+
+## Limits (#3258)
+
+`global.max.ue` is the number of UEs that can have a session at the same time: 1024 when it is not set or 0. The SMF holds four times as many sessions and eight times as many bearers. A UE no longer counts when its last session has ended.
+
+At a limit a new session is refused with `500 INSUFFICIENT_RESOURCES` and 5GSM cause #26. The SMF logs an error that names `global.max.ue`, and `smf_limit_refusals_total{limit="ue"|"session"}` counts it. Sessions restored from the state file do not count.
 
 ## Subscribed default DNN (#204)
 

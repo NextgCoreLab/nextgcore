@@ -125,6 +125,7 @@ Counted at the Nsmf_PDUSession_CreateSMContext answer (TS 29.502 §5.2.2.2), mod
 | `smf_session_abandoned_total` | counter | | establishments whose caller (the AMF's request) went away before the answer, e.g. a stream reset or timeout (#1874). Not in the request/success/failure counts, which count answers. The establishment still runs to completion on its own task, or to its rollback |
 | `smf_session_abandoned_released_total` | counter | | of those, the ones that had established a session: released (N4 session, SM policy, address, NSACF, UECM, SDM, EASDF) because the AMF never received its `smContextRef` |
 | `smf_session_failure_cause_total` | counter | `cause`: the 5GSM cause of the PDU SESSION ESTABLISHMENT REJECT (0..255, TS 24.501 §9.11.4.2), or `none` when the answer carries no N1 reject | refusals by cause |
+| `smf_limit_refusals_total` | counter | `limit` (`ue`, `session`) | sessions refused because the SMF holds as many as `global.max.ue` allows |
 
 ### SMF release-cleanup reconciler (`src/bins/nextgcore-smfd/src/reconcile.rs`, #1875)
 

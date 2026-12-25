@@ -12,8 +12,8 @@
 //!
 //! * `SmfSess` is the indexed session store — by id, N4 SEID, TEID, UE address, APN and PSI.
 //!   A GTPv2-C message carries a TEID and nothing else, so this is the only model a wire
-//!   message can resolve. Produced by `sess_add_by_apn` here (EPS, #52) and by
-//!   `sess_add_by_psi` via `main.rs`'s `register_sm_context` (5GC, #78).
+//!   message can resolve. Produced by `pdn_connection_add` here (EPS, #52) and by
+//!   `sm_context_add` via `main.rs`'s `register_sm_context` (5GC, #78).
 //! * `context::PolicyBinding` is the 5GC **policy-association** model, keyed by
 //!   `smContextRef`: the PCF `smPolicyId`, the EASDF DNS context, the UDM subscription, the
 //!   `GsmFsm`. None of those legs exists on S5/S8, so nothing here touches it.
@@ -1628,7 +1628,7 @@ async fn create_session(
         "S5/S8 Create Session Request from {peer}: APN '{apn}', allocated PDN address {ue_ipv4}"
     );
 
-    // The UE and the session. `sess_add_by_apn` is the EPS entry into the session model
+    // The UE and the session. `pdn_connection_add` is the EPS entry into the session model
     // — it sets `epc = true` and takes the APN and RAT type — and had no production
     // caller before #52, because nothing terminated S5/S8 to call it.
     //
@@ -1637,20 +1637,14 @@ async fn create_session(
     // spawned task) and would hold the whole SMF context for the duration of an N4
     // round trip, blocking every 5G session on this daemon behind one LTE one.
     let created = match context.read() {
-        Ok(ctx) => ctx
-            .ue_find_by_imsi(&req.imsi)
-            .or_else(|| ctx.ue_add_by_imsi(&req.imsi))
-            .and_then(|ue| {
-                ctx.sess_add_by_apn(ue.id, &apn, req.rat_type)
-                    .map(|sess| (ue, sess))
-            }),
+        Ok(ctx) => ctx.pdn_connection_add(&req.imsi, &apn, req.rat_type),
         Err(_) => None,
     };
     let Some((mut smf_ue, mut sess)) = created else {
         release_and_reject(
             server,
             &context,
-            ue_ipv4,
+            (ue_ipv4, None),
             peer,
             sequence_number,
             Gtp2Cause::NoResourcesAvailable,
@@ -1706,7 +1700,15 @@ async fn create_session(
             log::warn!(
                 "S5/S8 Create Session Request from {peer} rejected by the handler: {cause:?}"
             );
-            release_and_reject(server, &context, ue_ipv4, peer, sequence_number, cause).await;
+            release_and_reject(
+                server,
+                &context,
+                (ue_ipv4, Some(sess.id)),
+                peer,
+                sequence_number,
+                cause,
+            )
+            .await;
             return;
         }
         CreateSessionResult::Accepted => {}
@@ -1739,7 +1741,7 @@ async fn create_session(
             release_and_reject(
                 server,
                 &context,
-                ue_ipv4,
+                (ue_ipv4, Some(sess.id)),
                 peer,
                 sequence_number,
                 Gtp2Cause::RemotePeerNotResponding,
@@ -1787,7 +1789,7 @@ async fn create_session(
                 release_and_reject(
                     server,
                     &context,
-                    ue_ipv4,
+                    (ue_ipv4, Some(sess.id)),
                     peer,
                     sequence_number,
                     Gtp2Cause::RemotePeerNotResponding,
@@ -1803,7 +1805,7 @@ async fn create_session(
 
     // STORE what this exchange settled (#223).
     //
-    // `sess_add_by_apn` returns a CLONE — `context.rs` inserts into `sess_list` and hands
+    // `pdn_connection_add` returns a CLONE — `context.rs` inserts into `sess_list` and hands
     // back a copy — so every field set above (the SGW's control TEID, the PDN address, the
     // session type, the AMBR) had been landing on a throwaway. The response on the wire was
     // right and the SMF's own state did not know what it had sent: the stored session carried
@@ -2596,19 +2598,26 @@ fn new_bearer_request(
     })
 }
 
-/// Release the allocated address and answer with a cause.
+/// Release the allocated address and the session's record, and answer with a cause.
+///
+/// #3258: nothing else would end the session, and it would count for the
+/// limits. The record has no address yet, so [`crate::context::SmfContext::sess_remove`]
+/// frees none.
 ///
 /// The address is returned to the pool on every failure path: leaking one per refused
 /// request exhausts a /16 silently, and the UE never received it.
 async fn release_and_reject(
     server: &crate::gtp_path::S5S8Server,
     context: &std::sync::Arc<crate::context::HealingRwLock<crate::context::SmfContext>>,
-    ue_ipv4: std::net::Ipv4Addr,
+    (ue_ipv4, sess_id): (std::net::Ipv4Addr, Option<u64>),
     peer: std::net::SocketAddr,
     sequence_number: u32,
     cause: Gtp2Cause,
 ) {
     if let Ok(ctx) = context.read() {
+        if let Some(id) = sess_id {
+            ctx.sess_remove(id);
+        }
         ctx.ipv4_pool.release(ue_ipv4);
     }
     let response =
@@ -3049,6 +3058,49 @@ mod tests {
     // ================================================================
     // #223: the EPS procedures, and the session model they act on
     // ================================================================
+
+    /// #3258: a Create Session Request that the PGW-U does not fulfil leaves neither a
+    /// session nor a UE behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_pdn_connection_leaves_no_record_3258() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _n4 = crate::pfcp_path::N4_TEST_LOCK.lock().await;
+        crate::pfcp_path::clear_global_upf_for_test();
+        crate::context::smf_context_init(64, 256, 512);
+        let server = crate::gtp_path::S5S8Server::open("127.0.0.1:0".parse().unwrap(), 3)
+            .await
+            .expect("bind");
+        let sgw = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let records = || {
+            let ctx = crate::context::smf_self();
+            let ctx = ctx.read().unwrap();
+            (
+                ctx.ue_count(),
+                ctx.sess_count(),
+                ctx.ipv4_pool.active_count(),
+            )
+        };
+        let before = records();
+        let mut csr = s5c_csr(0x32, 0x3258_0001, [10, 99, 99, 99]);
+        // An IMSI of this test alone (see `establish_over_the_wire`).
+        let imsi = csr
+            .windows(8)
+            .position(|w| w == [0x09, 0x91, 0x07, 0x00, 0x00, 0x00, 0x00, 0x01])
+            .expect("the fixture's IMSI");
+        csr[imsi + 7] = 0x32;
+        sgw.send_to(&csr, server.local_addr()).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let wait = std::time::Duration::from_secs(20);
+        let (len, _) = tokio::time::timeout(wait, sgw.recv_from(&mut buf))
+            .await
+            .expect("an answer")
+            .unwrap();
+        let mut bytes = bytes::Bytes::copy_from_slice(&buf[..len]);
+        let resp = nextgcore_gtp::v2::Gtp2Message::decode(&mut bytes).expect("decode");
+        let cause = resp.get_ie(Gtp2IeType::Cause as u8, 0).unwrap().value[0];
+        assert_eq!(cause, Gtp2Cause::RemotePeerNotResponding as u8);
+        assert_eq!(records(), before);
+    }
 
     /// Establish a session over the real wire and return `(server, sgw_socket, session)`.
     ///

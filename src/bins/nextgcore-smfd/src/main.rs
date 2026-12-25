@@ -889,11 +889,29 @@ fn pcc_sdf_enforcement_default() -> bool {
     true
 }
 
+/// `global.max.ue` (#3258).
+#[derive(Debug, Default, Deserialize)]
+struct GlobalYaml {
+    max: Option<MaxYaml>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MaxYaml {
+    ue: Option<usize>,
+}
+
 /// Root YAML document
 #[derive(Debug, Default, Deserialize)]
 struct SmfYaml {
     smf: Option<SmfSection>,
+    global: Option<GlobalYaml>,
 }
+
+/// UEs with a session held at once without `global.max.ue`, and the sessions and bearers
+/// per UE that the other two limits follow with.
+const DEFAULT_MAX_UE: usize = 1024;
+const SESSIONS_PER_UE: usize = 4;
+const BEARERS_PER_UE: usize = 8;
 
 /// Resolved, flat configuration used at runtime
 struct SmfConfig {
@@ -938,9 +956,9 @@ impl Default for SmfConfig {
             sbi_addr: nextgcore_core::sockaddr::DEFAULT_LISTEN_HOST.to_string(),
             sbi_port: 7777,
             sbi_advertise: None,
-            max_ue: 1024,
-            max_sess: 4096,
-            max_bearer: 8192,
+            max_ue: DEFAULT_MAX_UE,
+            max_sess: DEFAULT_MAX_UE * SESSIONS_PER_UE,
+            max_bearer: DEFAULT_MAX_UE * BEARERS_PER_UE,
             nrf_uri: None,
             dns_servers: Vec::new(),
             mtu: None,
@@ -982,6 +1000,16 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
         Ok(v) => v,
         Err(e) => anyhow::bail!("SMF config '{path}' does not parse: {e}"),
     };
+
+    match yaml.global.and_then(|g| g.max).and_then(|m| m.ue) {
+        Some(0) => log::warn!("global.max.ue 0 is taken as not set"),
+        Some(ue) => {
+            config.max_ue = ue;
+            config.max_sess = ue.saturating_mul(SESSIONS_PER_UE);
+            config.max_bearer = ue.saturating_mul(BEARERS_PER_UE);
+        }
+        None => {}
+    }
 
     if let Some(smf) = yaml.smf {
         if let Some(sbi) = smf.sbi {
@@ -6048,7 +6076,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         // been created successfully.
         //
         // The ref is read back OUT of the session rather than computed here even
-        // though both would use the same counter: `sess_add_by_psi` mints
+        // though both would use the same counter: `sm_context_add` mints
         // `sm_context_ref` from `sess_index` itself, so computing it separately
         // would consume the counter twice and leave the handler's ref one behind the
         // session's -- a denormalised pair that disagrees with itself, which is the
@@ -6893,7 +6921,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     .await;
 
     // ---- #78: fill in the registered session, so Retrieve answers with the real
-    // session rather than with whatever `sess_add_by_psi` defaulted to ----
+    // session rather than with whatever `sm_context_add` defaulted to ----
     //
     // Done here, after the PFCP establishment settled, because `upCnxState` is only
     // ACTIVATED once the user plane exists. An earlier update would advertise an
@@ -13163,7 +13191,7 @@ async fn release_context(sm_context_ref: &str, replaced_by: Option<Option<&str>>
 /// Register an SM context and return `(smContextRef, session id)` (#78).
 ///
 /// The reference is read back OUT of the session rather than computed alongside it.
-/// `sess_add_by_psi` mints `sm_context_ref` from the context's `sess_index`, and the
+/// `sm_context_add` mints `sm_context_ref` from the context's `sess_index`, and the
 /// create handler used to compute its reference from `next_sess_index()` — the
 /// **same** counter. Doing both consumes it twice and leaves the handler's reference
 /// one behind the session's, so the value handed to the AMF resolves to nothing, or
@@ -13180,10 +13208,7 @@ fn register_sm_context(
     supi: &str,
     psi: u8,
 ) -> Option<(String, u64)> {
-    let ue = context
-        .ue_find_by_supi(supi)
-        .or_else(|| context.ue_add_by_supi(supi))?;
-    let sess = context.sess_add_by_psi(ue.id, psi)?;
+    let sess = context.sm_context_add(supi, psi)?;
     let reference = sess.sm_context_ref.clone()?;
     Some((reference, sess.id))
 }
@@ -15437,6 +15462,7 @@ mod tests {
     mod establishment_outcome;
     mod event_options;
     mod event_targets;
+    mod limits;
     mod pcc_rules;
     mod session_release;
     mod subscription;

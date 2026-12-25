@@ -3362,47 +3362,91 @@ impl SmfContext {
     // UE Management
     // ========================================================================
 
-    /// Add a new UE by SUPI
-    pub fn ue_add_by_supi(&self, supi: &str) -> Option<SmfUe> {
-        let mut smf_ue_list = self.smf_ue_list.write().ok()?;
-        let mut supi_hash = self.supi_hash.write().ok()?;
-
-        if smf_ue_list.len() >= self.max_num_of_ue {
-            log::error!("Maximum number of UEs [{}] reached", self.max_num_of_ue);
-            return None;
+    /// Whether `held` records fill `max`; then the refusal is counted and logged.
+    fn at_limit(held: usize, max: usize, kind: crate::session_metrics::Limit) -> bool {
+        if held < max {
+            return false;
         }
+        crate::session_metrics::observe_limit(kind);
+        log::error!(
+            "All {max} {} contexts are in use (the limits follow from global.max.ue)",
+            kind.name()
+        );
+        true
+    }
 
+    /// The UE of `supi`, added when there is none. No limit.
+    fn supi_ue_id(
+        &self,
+        ues: &mut HashMap<u64, SmfUe>,
+        supi_hash: &mut HashMap<String, u64>,
+        supi: &str,
+    ) -> u64 {
+        if let Some(id) = supi_hash.get(supi) {
+            return *id;
+        }
         let id = self.next_ue_id.fetch_add(1, Ordering::SeqCst) as u64;
         let mut ue = SmfUe::new(id);
         ue.supi = Some(supi.to_string());
-
         supi_hash.insert(supi.to_string(), id);
-        smf_ue_list.insert(id, ue.clone());
-
-        log::info!("[Added] SMF UE by SUPI [{supi}] (id={id})");
-        Some(ue)
+        ues.insert(id, ue);
+        log::debug!("SMF UE added (id={id})");
+        id
     }
 
-    /// Add a new UE by IMSI
-    pub fn ue_add_by_imsi(&self, imsi: &[u8]) -> Option<SmfUe> {
-        let mut smf_ue_list = self.smf_ue_list.write().ok()?;
-        let mut imsi_hash = self.imsi_hash.write().ok()?;
-
-        if smf_ue_list.len() >= self.max_num_of_ue {
-            log::error!("Maximum number of UEs [{}] reached", self.max_num_of_ue);
-            return None;
+    /// The UE of `imsi`, added when there is none. No limit.
+    fn imsi_ue_id(
+        &self,
+        ues: &mut HashMap<u64, SmfUe>,
+        imsi_hash: &mut HashMap<Vec<u8>, u64>,
+        imsi: &[u8],
+    ) -> u64 {
+        if let Some(id) = imsi_hash.get(imsi) {
+            return *id;
         }
-
         let id = self.next_ue_id.fetch_add(1, Ordering::SeqCst) as u64;
         let mut ue = SmfUe::new(id);
         ue.imsi = imsi.to_vec();
         ue.imsi_bcd = Self::buffer_to_bcd(imsi);
-
         imsi_hash.insert(imsi.to_vec(), id);
-        smf_ue_list.insert(id, ue.clone());
+        ues.insert(id, ue);
+        log::debug!("SMF UE added (id={id})");
+        id
+    }
 
-        log::info!("[Added] SMF UE by IMSI [{}] (id={})", ue.imsi_bcd, id);
-        Some(ue)
+    /// Set the limit of UEs; the one of before.
+    #[cfg(test)]
+    pub(crate) fn set_max_ue_for_test(&mut self, ues: usize) -> usize {
+        std::mem::replace(&mut self.max_num_of_ue, ues)
+    }
+
+    /// Whether there is room for one more session, and for its UE if that is new.
+    fn has_room(&self, sessions: usize, ues: usize, new_ue: bool) -> bool {
+        use crate::session_metrics::Limit;
+        if Self::at_limit(sessions, self.max_num_of_sess, Limit::Session) {
+            return false;
+        }
+        !new_ue || !Self::at_limit(ues, self.max_num_of_ue, Limit::Ue)
+    }
+
+    /// A UE without a session. Tests only: [`Self::sm_context_add`] and
+    /// [`Self::pdn_connection_add`] add a UE with its first session.
+    #[cfg(test)]
+    pub fn ue_add_by_supi(&self, supi: &str) -> Option<SmfUe> {
+        let mut smf_ue_list = self.smf_ue_list.write().ok()?;
+        let mut supi_hash = self.supi_hash.write().ok()?;
+        self.has_room(0, smf_ue_list.len(), true).then_some(())?;
+        let id = self.supi_ue_id(&mut smf_ue_list, &mut supi_hash, supi);
+        smf_ue_list.get(&id).cloned()
+    }
+
+    #[cfg(test)]
+    pub fn ue_add_by_imsi(&self, imsi: &[u8]) -> Option<SmfUe> {
+        let mut smf_ue_list = self.smf_ue_list.write().ok()?;
+        let mut imsi_hash = self.imsi_hash.write().ok()?;
+        self.has_room(0, smf_ue_list.len(), true).then_some(())?;
+        let id = self.imsi_ue_id(&mut smf_ue_list, &mut imsi_hash, imsi);
+        smf_ue_list.get(&id).cloned()
     }
 
     /// Convert binary buffer to BCD string
@@ -3422,27 +3466,21 @@ impl SmfContext {
     }
 
     /// Remove a UE by ID
+    #[cfg(test)]
     pub fn ue_remove(&self, id: u64) -> Option<SmfUe> {
-        // First, remove all sessions for this UE (must be done before acquiring UE locks)
+        let ue = self.ue_find_by_id(id)?;
+        // The record goes with the last session. A UE without one is removed here.
         self.sess_remove_all_for_ue(id);
-
-        // Now remove the UE itself
         let mut smf_ue_list = self.smf_ue_list.write().ok()?;
         let mut supi_hash = self.supi_hash.write().ok()?;
         let mut imsi_hash = self.imsi_hash.write().ok()?;
-
-        if let Some(ue) = smf_ue_list.remove(&id) {
-            if let Some(ref supi) = ue.supi {
+        if smf_ue_list.remove(&id).is_some() {
+            if let Some(supi) = &ue.supi {
                 supi_hash.remove(supi);
             }
-            if !ue.imsi.is_empty() {
-                imsi_hash.remove(&ue.imsi);
-            }
-
-            log::info!("[Removed] SMF UE (id={id})");
-            return Some(ue);
+            imsi_hash.remove(&ue.imsi);
         }
-        None
+        Some(ue)
     }
 
     /// Remove all UEs
@@ -3557,82 +3595,96 @@ impl SmfContext {
     // Session Management
     // ========================================================================
 
-    /// Add a new session by PSI (5GC)
-    pub fn sess_add_by_psi(&self, smf_ue_id: u64, psi: u8) -> Option<SmfSess> {
+    /// Add the session of a new SM context, and its UE if this is its first session.
+    ///
+    /// Both under one set of locks: a UE's record goes with its last session, so a UE
+    /// found first could be gone before its session is added. `None` at a limit; then
+    /// nothing is added.
+    pub fn sm_context_add(&self, supi: &str, psi: u8) -> Option<SmfSess> {
         let mut sess_list = self.sess_list.write().ok()?;
         let mut smf_n4_seid_hash = self.smf_n4_seid_hash.write().ok()?;
         let mut s5c_teid_hash = self.s5c_teid_hash.write().ok()?;
         let mut smf_ue_list = self.smf_ue_list.write().ok()?;
+        let mut supi_hash = self.supi_hash.write().ok()?;
 
-        if sess_list.len() >= self.max_num_of_sess {
-            log::error!(
-                "Maximum number of sessions [{}] reached",
-                self.max_num_of_sess
-            );
-            return None;
-        }
-
-        let id = self.next_sess_id.fetch_add(1, Ordering::SeqCst) as u64;
-        let index = self.sess_index.fetch_add(1, Ordering::SeqCst) as u32;
-        let n4_seid = self.next_n4_seid_with_teid(&s5c_teid_hash);
-
-        let mut sess = SmfSess::new(id, index, smf_ue_id);
+        let new_ue = !supi_hash.contains_key(supi);
+        self.has_room(sess_list.len(), smf_ue_list.len(), new_ue)
+            .then_some(())?;
+        let ue_id = self.supi_ue_id(&mut smf_ue_list, &mut supi_hash, supi);
+        let mut sess = self.new_session(&s5c_teid_hash, ue_id);
         sess.psi = psi;
-        sess.smf_n4_seid = n4_seid;
-        sess.smf_n4_teid = n4_seid as u32;
-        sess.sm_context_ref = Some(mint_sm_context_ref(index));
-        sess.charging.id = index;
+        sess.sm_context_ref = Some(mint_sm_context_ref(sess.index));
 
-        smf_n4_seid_hash.insert(n4_seid, id);
-        s5c_teid_hash.insert(sess.smf_n4_teid, id);
-        sess_list.insert(id, sess.clone());
-
-        // Add session ID to UE
-        if let Some(ue) = smf_ue_list.get_mut(&smf_ue_id) {
-            ue.sess_ids.push(id);
-        }
-
-        log::debug!("[ue_id={smf_ue_id}, psi={psi}] SMF session added (id={id}, seid={n4_seid})");
+        smf_n4_seid_hash.insert(sess.smf_n4_seid, sess.id);
+        s5c_teid_hash.insert(sess.smf_n4_teid, sess.id);
+        let ue = smf_ue_list.get_mut(&ue_id)?;
+        ue.sess_ids.push(sess.id);
+        sess_list.insert(sess.id, sess.clone());
+        log::debug!("[psi={psi}] SMF session added (id={})", sess.id);
         Some(sess)
     }
 
-    /// Add a new session by APN (EPC)
-    pub fn sess_add_by_apn(&self, smf_ue_id: u64, apn: &str, rat_type: u8) -> Option<SmfSess> {
+    /// The same for a PDN connection on S5/S8.
+    pub fn pdn_connection_add(
+        &self,
+        imsi: &[u8],
+        apn: &str,
+        rat_type: u8,
+    ) -> Option<(SmfUe, SmfSess)> {
         let mut sess_list = self.sess_list.write().ok()?;
         let mut smf_n4_seid_hash = self.smf_n4_seid_hash.write().ok()?;
         let mut s5c_teid_hash = self.s5c_teid_hash.write().ok()?;
         let mut smf_ue_list = self.smf_ue_list.write().ok()?;
+        let mut imsi_hash = self.imsi_hash.write().ok()?;
 
-        if sess_list.len() >= self.max_num_of_sess {
-            log::error!(
-                "Maximum number of sessions [{}] reached",
-                self.max_num_of_sess
-            );
-            return None;
-        }
-
-        let id = self.next_sess_id.fetch_add(1, Ordering::SeqCst) as u64;
-        let index = self.sess_index.fetch_add(1, Ordering::SeqCst) as u32;
-        let n4_seid = self.next_n4_seid_with_teid(&s5c_teid_hash);
-
-        let mut sess = SmfSess::new(id, index, smf_ue_id);
+        let new_ue = !imsi_hash.contains_key(imsi);
+        self.has_room(sess_list.len(), smf_ue_list.len(), new_ue)
+            .then_some(())?;
+        let ue_id = self.imsi_ue_id(&mut smf_ue_list, &mut imsi_hash, imsi);
+        let mut sess = self.new_session(&s5c_teid_hash, ue_id);
         sess.epc = true;
         sess.session_name = Some(apn.to_string());
         sess.gtp_rat_type = rat_type;
-        sess.smf_n4_seid = n4_seid;
-        sess.smf_n4_teid = n4_seid as u32;
+
+        smf_n4_seid_hash.insert(sess.smf_n4_seid, sess.id);
+        s5c_teid_hash.insert(sess.smf_n4_teid, sess.id);
+        let ue = smf_ue_list.get_mut(&ue_id)?;
+        ue.sess_ids.push(sess.id);
+        let ue = ue.clone();
+        sess_list.insert(sess.id, sess.clone());
+        log::debug!("[apn={apn}] SMF session added (id={})", sess.id);
+        Some((ue, sess))
+    }
+
+    /// A session's record with identifiers of its own.
+    fn new_session(&self, s5c_teid_hash: &HashMap<u32, u64>, ue_id: u64) -> SmfSess {
+        let id = self.next_sess_id.fetch_add(1, Ordering::SeqCst) as u64;
+        let index = self.sess_index.fetch_add(1, Ordering::SeqCst) as u32;
+        let mut sess = SmfSess::new(id, index, ue_id);
+        sess.smf_n4_seid = self.next_n4_seid_with_teid(s5c_teid_hash);
+        sess.smf_n4_teid = sess.smf_n4_seid as u32;
         sess.charging.id = index;
+        sess
+    }
 
-        smf_n4_seid_hash.insert(n4_seid, id);
-        s5c_teid_hash.insert(sess.smf_n4_teid, id);
-        sess_list.insert(id, sess.clone());
+    /// Add a session to the UE `smf_ue_id`. Tests only, see [`Self::sm_context_add`].
+    #[cfg(test)]
+    pub fn sess_add_by_psi(&self, smf_ue_id: u64, psi: u8) -> Option<SmfSess> {
+        let supi = self.ue_find_by_id(smf_ue_id)?.supi?;
+        self.sm_context_add(&supi, psi)
+    }
 
-        // Add session ID to UE
-        if let Some(ue) = smf_ue_list.get_mut(&smf_ue_id) {
-            ue.sess_ids.push(id);
+    /// Add a PDN connection to the UE `smf_ue_id`, which may be one with a SUPI. Tests
+    /// only, see [`Self::pdn_connection_add`].
+    #[cfg(test)]
+    pub fn sess_add_by_apn(&self, smf_ue_id: u64, apn: &str, rat_type: u8) -> Option<SmfSess> {
+        let mut ue = self.ue_find_by_id(smf_ue_id)?;
+        if ue.imsi.is_empty() {
+            ue.imsi = ue.supi.as_ref()?.as_bytes().to_vec();
+            self.imsi_hash.write().ok()?.insert(ue.imsi.clone(), ue.id);
+            self.ue_update(&ue);
         }
-
-        log::debug!("[ue_id={smf_ue_id}, apn={apn}] SMF session added (id={id}, seid={n4_seid})");
+        let (_, sess) = self.pdn_connection_add(&ue.imsi, apn, rat_type)?;
         Some(sess)
     }
 
@@ -3655,6 +3707,8 @@ impl SmfContext {
             let mut ipv6_hash = self.ipv6_hash.write().ok()?;
             let mut n1n2message_hash = self.n1n2message_hash.write().ok()?;
             let mut smf_ue_list = self.smf_ue_list.write().ok()?;
+            let mut supi_hash = self.supi_hash.write().ok()?;
+            let mut imsi_hash = self.imsi_hash.write().ok()?;
 
             match sess_list.remove(&id) {
                 Some(sess) => {
@@ -3676,8 +3730,18 @@ impl SmfContext {
                     }
 
                     // Remove session ID from UE
-                    if let Some(ue) = smf_ue_list.get_mut(&sess.smf_ue_id) {
+                    let last = smf_ue_list.get_mut(&sess.smf_ue_id).is_some_and(|ue| {
                         ue.sess_ids.retain(|&sid| sid != id);
+                        ue.sess_ids.is_empty()
+                    });
+                    // #3258: the UE's record goes with its last session.
+                    if last {
+                        if let Some(ue) = smf_ue_list.remove(&sess.smf_ue_id) {
+                            if let Some(supi) = &ue.supi {
+                                supi_hash.remove(supi);
+                            }
+                            imsi_hash.remove(&ue.imsi);
+                        }
                     }
 
                     log::info!("[Removed] SMF session (id={}, psi={})", id, sess.psi);
@@ -3695,6 +3759,7 @@ impl SmfContext {
     }
 
     /// Remove all sessions for a UE
+    #[cfg(test)]
     fn sess_remove_all_for_ue(&self, smf_ue_id: u64) {
         let sess_ids: Vec<u64> = {
             if let Ok(sess_list) = self.sess_list.read() {
@@ -5582,6 +5647,75 @@ mod tests {
         // An EPC session's SEID is past the inherited one restored for ref 7.
         let epc = ctx.sess_add_by_apn(ue.id, "internet", 6).expect("epc");
         assert!(epc.smf_n4_seid > 0x40, "EPC SEID {:#x}", epc.smf_n4_seid);
+    }
+
+    /// #3258: the limits count the UEs that have a session, and a full SMF adds nothing.
+    #[tokio::test]
+    async fn a_place_is_free_again_after_the_ues_last_session_3258() {
+        use crate::session_metrics::value;
+        let _state = PROCESS_STATE_TEST_LOCK.lock().await;
+        let mut ctx = SmfContext::new();
+        ctx.init(2, 3, 8);
+        let refused = |limit| value(&format!("smf_limit_refusals_total{{limit=\"{limit}\"}}"));
+        let before = (refused("ue"), refused("session"));
+        let add = |n: u8, psi| ctx.sm_context_add(&format!("imsi-00101000032580{n}"), psi);
+
+        let first = add(1, 5).expect("the first UE");
+        let second = add(2, 5).expect("the second UE");
+        assert!(add(3, 5).is_none(), "a third UE");
+        let more = add(1, 6).expect("the first UE's second session");
+        assert_eq!(more.smf_ue_id, first.smf_ue_id);
+        assert!(add(2, 6).is_none(), "a fourth session");
+        assert_eq!(
+            (refused("ue"), refused("session")),
+            (before.0 + 1.0, before.1 + 1.0)
+        );
+
+        ctx.sess_remove(first.id);
+        assert!(add(3, 5).is_none(), "the first UE has a session left");
+        ctx.sess_remove(more.id);
+        assert!(ctx.ue_find_by_id(first.smf_ue_id).is_none());
+        assert!(ctx.ue_find_by_supi("imsi-001010000325801").is_none());
+        let third = add(3, 5).expect("the place of the first UE");
+        ctx.sess_remove(second.id);
+        ctx.sess_remove(third.id);
+        assert_eq!(ctx.sess_count(), 0);
+
+        // The same for a PDN connection, known by its IMSI.
+        for n in 0..5 {
+            let pdn = |apn| ctx.pdn_connection_add(&[n; 8], apn, 6);
+            let (ue, first) = pdn("internet").expect("a UE and its session");
+            let (same, second) = pdn("ims").expect("a second session");
+            assert_eq!(same.id, ue.id);
+            ctx.sess_remove(first.id);
+            assert!(ctx.ue_find_by_imsi(&[n; 8]).is_some());
+            ctx.sess_remove(second.id);
+            assert!(ctx.ue_find_by_imsi(&[n; 8]).is_none());
+        }
+    }
+
+    /// #3258: creates and releases for one UE at the same time leave neither a session
+    /// without its UE nor a UE without a session.
+    #[test]
+    fn a_ue_is_there_as_long_as_it_has_a_session_3258() {
+        let mut ctx = SmfContext::new();
+        ctx.init(2, 100, 100);
+        std::thread::scope(|scope| {
+            for psi in 1..=4 {
+                let ctx = &ctx;
+                scope.spawn(move || {
+                    for _ in 0..500 {
+                        let sess = ctx.sm_context_add("imsi-001010000032581", psi).unwrap();
+                        let ue = ctx.ue_find_by_id(sess.smf_ue_id).expect("its UE");
+                        assert!(ue.sess_ids.contains(&sess.id));
+                        ctx.sess_remove(sess.id);
+                    }
+                });
+            }
+        });
+        assert_eq!(ctx.sess_count(), 0);
+        assert!(ctx.smf_ue_list.read().unwrap().is_empty());
+        assert!(ctx.supi_hash.read().unwrap().is_empty());
     }
 
     /// #718 review n3: EPC sessions are not in the snapshot, so after a crash with
