@@ -21,6 +21,7 @@ impl Drop for Policy {
 impl Policy {
     /// The SM policy of a subscriber with these limits, and an operator who lets UEs ask for
     /// the 5QIs 1 and 9.
+    #[allow(clippy::await_holding_lock)] // the process-global PCF context is one test's at a time
     async fn new(supi: &str, limits: Value) -> Self {
         let _guard = crate::test_support::CONTEXT_GUARD
             .lock()
