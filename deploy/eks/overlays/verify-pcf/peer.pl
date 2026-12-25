@@ -505,7 +505,7 @@ sub case_registers_again {
 }
 
 sub case_ue_qos {
-    start("  policy:\n    ue_requested_5qis: [1]\n");
+    start("  policy:\n    ue_requested_5qis: [1]\n    home_plmns: [{ mcc: \"001\", mnc: \"01\" }]\n");
     my $r = ask('POST', '/npcf-smpolicycontrol/v1/sm-policies', { supi => 'imsi-001010000002848', pduSessionId => 5, dnn => 'internet',
         pduSessionType => 'IPV4', sliceInfo => { sst => 1 }, notificationUri => at('amf') . '/callback', ipv4Address => \'"10.45.0.9"',
         servingNetwork => { mcc => \'"001"', mnc => \'"01"' }, suppFeat => \'"0"' });

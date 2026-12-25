@@ -18147,6 +18147,47 @@ mod tests_am_policy_changes {
 /// shipped config of this daemon must parse with its typed structs.
 #[cfg(test)]
 mod shipped_config_tests {
+    /// Every documented `pcf.policy` setting is accepted, on its own and with the others, by
+    /// each reader that start-up calls; and there is no undocumented one.
+    #[test]
+    fn every_documented_policy_setting_is_accepted_2848() {
+        let doc = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../docs-book/src/configuration/pcf.md");
+        let doc = std::fs::read_to_string(doc).unwrap();
+        let documented: Vec<&str> = doc
+            .lines()
+            .filter_map(|l| l.strip_prefix("| `pcf.policy.")?.split('`').next())
+            .collect();
+        let mut known = crate::session_ambr_cap::POLICY_KEYS.to_vec();
+        let mut listed = documented.clone();
+        known.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(listed, known);
+        let value = |key: &str| match key {
+            "session_ambr_cap" => "none",
+            "emergency_dnns" => "[sos, emergency]",
+            "udr_required" => "true",
+            "ue_requested_5qis" => "[1, 2]",
+            "home_plmns" => "[{ mcc: \"001\", mnc: \"01\" }]",
+            other => panic!("give {other} a value here"),
+        };
+        let settings = documented.iter().map(|k| format!("{k}: {}", value(k)));
+        let mut configs: Vec<String> = settings.collect();
+        configs.push(configs.join(", "));
+        for settings in configs {
+            let yaml = format!("pcf: {{ policy: {{ {settings} }} }}");
+            let root = serde_yaml::from_str(&yaml).unwrap();
+            let read = [
+                crate::session_ambr_cap::from_config_root(&root).err(),
+                crate::emergency_dnn::from_config_root(&root).err(),
+                crate::udr_required::from_config_root(&root).err(),
+                crate::ue_rules::from_config_root(&root).err(),
+                crate::home_plmn::from_config_root(&root).err(),
+            ];
+            assert_eq!(read, [None, None, None, None, None], "{yaml}");
+        }
+    }
+
     /// #1402: every shipped config states a `pcf.policy.session_ambr_cap` pcfd
     /// accepts, and it is the default `subscribed`.
     fn assert_cap_ok(what: &str, text: &str) {
