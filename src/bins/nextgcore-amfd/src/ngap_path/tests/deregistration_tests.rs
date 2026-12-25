@@ -109,6 +109,13 @@ async fn every_deregistration_ends_the_registration_2807() {
             At::Connected
         };
         let x = registered_everywhere(&mut rig, 2807 + n, at, port);
+        {
+            let pool = crate::context::amf_self();
+            let pool = pool.read().unwrap_or_else(|e| e.into_inner());
+            let mut entry = pool.ran_ue_add(ASSOC, u64::from(x.ran)).expect("an entry");
+            (entry.amf_ue_ngap_id, entry.amf_ue_id) = (x.id, x.id);
+            assert!(pool.ran_ue_update(&entry));
+        }
         let subscription = format!("sub-2807-{n}");
         let events = ["REGISTRATION_STATE_REPORT", "LOSS_OF_CONNECTIVITY"];
         let (_sink, mut reports) = event_sink_for(&subscription, X, &events).await;
@@ -148,6 +155,12 @@ async fn every_deregistration_ends_the_registration_2807() {
             _ => end(&mut rig.server, how, x.id, x.ran).await,
         }
         assert!(!rig.server.ue_auth_state.contains(x.id), "{how}");
+        if how == "implicit" {
+            // The other ways leave it to the release of the connection.
+            let pool = crate::context::amf_self();
+            let pool = pool.read().unwrap_or_else(|e| e.into_inner());
+            assert!(pool.ran_ue_find_by_amf_ue_ngap_id(x.id).is_none(), "{how}");
+        }
         assert_eq!(ended(&seen, 6).await, everything(), "{how}");
         let counted = crate::nsac::tests::decreases(&rig.counted, n as usize + 1).await;
         assert_eq!(counted, vec![1; n as usize + 1], "{how}");
