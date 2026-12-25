@@ -70,6 +70,7 @@ async fn the_session_that_another_smf_has_is_released_2777() {
             let mut bindings = ctx.policy_bindings.write().unwrap();
             bindings.get_mut(&reference).unwrap().mapped_eps_bearer_id = Some(5);
         }
+        eps_iwk::set_for_test(true);
         let ebis = sent(&posts, "/assign-ebi").len();
         let transfers = sent(&posts, "/n1-n2-messages").len();
         upf.clear_seen();
@@ -104,6 +105,7 @@ async fn the_session_that_another_smf_has_is_released_2777() {
             "{why}: the registration is the other SMF's"
         );
         // The AMF may have given the EBI to the new session.
+        eps_iwk::set_for_test(false);
         let ebis = sent(&posts, "/assign-ebi").len() - ebis;
         assert_eq!(ebis, deregistered, "{why}");
         // Again: there is no such session.
