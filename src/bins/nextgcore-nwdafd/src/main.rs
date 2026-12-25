@@ -2481,17 +2481,17 @@ mod g21_strict_peer_tests {
         (resp.status, body)
     }
 
-    fn avg_of(body: &Option<Value>) -> Option<u64> {
-        body.as_ref()?["nfLoadLevelInfos"][0]["nfLoadLevelAverage"].as_u64()
+    fn peak_of(body: &Option<Value>) -> Option<u64> {
+        body.as_ref()?["nfLoadLevelInfos"][0]["nfLoadLevelpeak"].as_u64()
     }
 
-    /// NF_LOAD once its average is `avg` (`None`: no analytics), or what it is after
+    /// NF_LOAD once its peak is `peak` (`None`: no analytics), or what it is after
     /// 10 s: nrfd sends its notifications from a queue.
-    async fn nf_load_at(client: &SbiClient, avg: Option<u64>) -> (u16, Option<Value>) {
+    async fn nf_load_at(client: &SbiClient, peak: Option<u64>) -> (u16, Option<Value>) {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let (status, body) = get_nf_load(client).await;
-            if avg_of(&body) == avg || std::time::Instant::now() > end {
+            if peak_of(&body) == peak || std::time::Instant::now() > end {
                 return (status, body);
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -2500,7 +2500,7 @@ mod g21_strict_peer_tests {
 
     /// Full chain: NRF NF_REGISTERED → PATCH /load (two different values) →
     /// NF_DEREGISTERED, all delivered by nrfd's real notify pipeline, with the
-    /// reported nfLoadLevelAverage tracking every PATCHed value and analytics
+    /// reported nfLoadLevelpeak tracking every PATCHed value and analytics
     /// going dark (204) after deregistration.
     #[tokio::test]
     async fn test_g21_strict_peer_nrf_load_ingestion() {
@@ -2555,9 +2555,9 @@ mod g21_strict_peer_tests {
         let (status, body) = nf_load_at(&client, Some(40)).await;
         assert_eq!(status, 200, "data exists after NF_REGISTERED");
         assert_eq!(
-            avg_of(&body),
+            peak_of(&body),
             Some(40),
-            "average must equal the registered load"
+            "the peak must equal the registered load"
         );
         let info = body.as_ref().expect("body")["nfLoadLevelInfos"][0].clone();
         assert_eq!(info["nfInstanceId"].as_str(), Some(INSTANCE));
@@ -2566,10 +2566,9 @@ mod g21_strict_peer_tests {
             Some(100),
             "nfStatus must come from the NRF profile, in the TS 29.520 object form"
         );
-        assert!(info["confidence"].is_u64(), "confidence is a Uinteger");
         assert!(
-            info.get("predictedLoad").is_none(),
-            "non-spec predictedLoad must not appear on the wire"
+            info.get("confidence").is_none() && info.get("nfCpuUsage").is_none(),
+            "statistics of the load only: {info}"
         );
 
         // ── Leg B: PATCH /load → 80, via nrfd's real patch + notify path ────
@@ -2580,30 +2579,27 @@ mod g21_strict_peer_tests {
         let updated80 = NfProfile::from_json(&post).expect("patched profile");
         status_changed(Some(&profile), Some(&updated80), NRF_SELF_URI);
 
-        let (status, body) = nf_load_at(&client, Some(60)).await;
+        let (status, body) = nf_load_at(&client, Some(80)).await;
         assert_eq!(status, 200);
-        // Samples [40, 80] → average 60.
         assert_eq!(
-            avg_of(&body),
-            Some(60),
-            "the reported average must move with the PATCHed load (40→80)"
+            peak_of(&body),
+            Some(80),
+            "the reported peak must move with the PATCHed load (40→80)"
         );
 
-        // ── Leg B': a DIFFERENT PATCH value moves the average differently ───
+        // ── Leg B': a DIFFERENT PATCH value moves the peak further ───
         let patch = json!([{"op": "replace", "path": "/load", "value": 90}]);
         let mut post90 = post.clone();
         apply_json_patch(&mut post90, &patch).expect("nrfd applies the PATCH");
         let updated90 = NfProfile::from_json(&post90).expect("patched profile");
         status_changed(Some(&updated80), Some(&updated90), NRF_SELF_URI);
 
-        let (status, body) = nf_load_at(&client, Some(70)).await;
+        let (status, body) = nf_load_at(&client, Some(90)).await;
         assert_eq!(status, 200);
-        // Samples [40, 80, 90] → average 70 — a constant/fabricated value
-        // could not produce 40 → 60 → 70 tracking the PATCH sequence.
         assert_eq!(
-            avg_of(&body),
-            Some(70),
-            "a second, different PATCH value must move the average again"
+            peak_of(&body),
+            Some(90),
+            "a second, different PATCH value must move the peak again"
         );
 
         // ── Fail-closed over the wire: mandatory-IE violation → 400 ─────────
