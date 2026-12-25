@@ -5212,6 +5212,9 @@ pub struct AmfUe {
     pub hxres_star: [u8; NEXTGCORE_MAX_RES_LEN],
     /// Key for AMF
     pub kamf: [u8; NEXTGCORE_SHA256_DIGEST_SIZE],
+    /// The K_AMF that `kgnb` and `nh` are of, while it is not `kamf` any more
+    /// ([`Self::replace_kamf`]).
+    pub as_kamf: Option<[u8; NEXTGCORE_SHA256_DIGEST_SIZE]>,
     /// Auth result
     pub auth_result: AuthResult,
     /// Integrity key
@@ -5442,6 +5445,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("abba_len", &self.abba_len);
         d.field("hxres_star", &"<redacted>");
         d.field("kamf", &"<redacted>");
+        d.field("as_kamf", &self.as_kamf.as_ref().map(|_| "<redacted>"));
         d.field("auth_result", &self.auth_result);
         d.field("knas_int", &"<redacted>");
         d.field("knas_enc", &"<redacted>");
@@ -5631,6 +5635,7 @@ impl AmfUe {
         self.knas_enc.zeroize();
         self.kgnb.zeroize();
         self.nh.zeroize();
+        self.as_kamf.zeroize();
         // The authentication challenge and expected-response material. Not keys, but
         // retaining them beside cleared keys still leaves something to verify against.
         self.rand.zeroize();
@@ -5920,8 +5925,32 @@ impl AmfUe {
     /// who logged KgNB — can reproduce, which is precisely the forward security
     /// the NH chain exists to provide.
     pub fn init_next_hop_chain(&mut self) {
+        use zeroize::Zeroize;
         self.nh = nextgcore_crypt::kdf::nextgcore_kdf_nh_gnb(&self.kamf, &self.kgnb);
         self.nhcc = 1;
+        self.as_kamf.zeroize();
+    }
+
+    /// A new authentication gave `kamf`. The AS keys at the gNB and the UE are of the K_AMF
+    /// of before until the gNB gets a new one, and so is the {NH, NCC} chain (TS 33.501
+    /// §6.9.4.4).
+    pub fn replace_kamf(&mut self, kamf: [u8; NEXTGCORE_SHA256_DIGEST_SIZE]) {
+        let before = std::mem::replace(&mut self.kamf, kamf);
+        let of_as_keys = self.as_kamf.unwrap_or(before);
+        self.as_kamf = (of_as_keys != kamf).then_some(of_as_keys);
+    }
+
+    /// The gNB took `kgnb`, derived from `kamf`: the {NH, NCC} chain starts from it.
+    pub fn take_as_key(
+        &mut self,
+        kamf: &[u8; NEXTGCORE_SHA256_DIGEST_SIZE],
+        kgnb: &[u8; NEXTGCORE_SHA256_DIGEST_SIZE],
+    ) {
+        self.kgnb = *kgnb;
+        self.nh = nextgcore_crypt::kdf::nextgcore_kdf_nh_gnb(kamf, kgnb);
+        self.nhcc = 1;
+        // Another authentication can have replaced K_AMF since the key was sent.
+        self.as_kamf = (*kamf != self.kamf).then_some(*kamf);
     }
 
     /// Advance the {NH, NCC} chain one step and return the pair to convey to the
@@ -5941,13 +5970,15 @@ impl AmfUe {
     pub fn next_hop_preview(&self) -> (u8, [u8; NEXTGCORE_SHA256_DIGEST_SIZE]) {
         (
             self.nhcc.wrapping_add(1) & 0x07,
-            nextgcore_crypt::kdf::nextgcore_kdf_nh_gnb(&self.kamf, &self.nh),
+            nextgcore_crypt::kdf::nextgcore_kdf_nh_gnb(
+                self.as_kamf.as_ref().unwrap_or(&self.kamf),
+                &self.nh,
+            ),
         )
     }
 
     pub fn advance_next_hop(&mut self) -> (u8, [u8; NEXTGCORE_SHA256_DIGEST_SIZE]) {
-        self.nh = nextgcore_crypt::kdf::nextgcore_kdf_nh_gnb(&self.kamf, &self.nh);
-        self.nhcc = self.nhcc.wrapping_add(1) & 0x07;
+        (self.nhcc, self.nh) = self.next_hop_preview();
         (self.nhcc, self.nh)
     }
 
@@ -6011,6 +6042,7 @@ impl AmfUe {
             abba_len: 0,
             hxres_star: [0u8; NEXTGCORE_MAX_RES_LEN],
             kamf: [0u8; NEXTGCORE_SHA256_DIGEST_SIZE],
+            as_kamf: None,
             auth_result: AuthResult::default(),
             knas_int: [0u8; NEXTGCORE_SHA256_DIGEST_SIZE / 2],
             knas_enc: [0u8; NEXTGCORE_SHA256_DIGEST_SIZE / 2],

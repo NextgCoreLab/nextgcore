@@ -20,6 +20,7 @@
 //! decoder did with every extension -- so a gNB sending a later release's
 //! extensions is still understood.
 
+use crate::up_security::{Enforcement, Protection, UpSecurity};
 use nextgcore_ngap_gen::generated as g;
 
 /// A transfer that could not be built or parsed.
@@ -262,7 +263,64 @@ pub(crate) struct SetupRequest {
     pub ul_tunnel: (u32, [u8; 4]),
     pub data_forwarding_not_possible: bool,
     pub direct_forwarding_path_availability: bool,
+    /// #2666: the Security Indication; without it the NG-RAN decides on its own.
+    pub security: Option<Enforcement>,
     pub flows: Vec<QosFlowSetup>,
+}
+
+/// `SecurityIndication` (TS 38.413 §9.3.1.27). The maximum rates go with an integrity
+/// protection that is required or preferred: the uplink in a member, the downlink in the
+/// extension 151.
+fn security_indication(e: Enforcement) -> g::SecurityIndication {
+    use g::{
+        ConfidentialityProtectionIndication as Confidentiality,
+        IntegrityProtectionIndication as Integrity, MaximumIntegrityProtectedDataRate as Rate,
+    };
+    let rate = |full| {
+        Rate(match full {
+            true => Rate::MAXIMUM_UE_RATE,
+            false => Rate::BITRATE64KBS,
+        })
+    };
+    let rates = e.full_rate();
+    g::SecurityIndication {
+        integrity_protection_indication: Integrity(match e.policy.up_integr {
+            Protection::Required => Integrity::REQUIRED,
+            Protection::Preferred => Integrity::PREFERRED,
+            Protection::NotNeeded => Integrity::NOT_NEEDED,
+        }),
+        confidentiality_protection_indication: Confidentiality(match e.policy.up_confid {
+            Protection::Required => Confidentiality::REQUIRED,
+            Protection::Preferred => Confidentiality::PREFERRED,
+            Protection::NotNeeded => Confidentiality::NOT_NEEDED,
+        }),
+        maximum_integrity_protected_data_rate_ul: rates.map(|(ul, _)| rate(ul)),
+        ie_extensions: rates.map(|(_, dl)| {
+            g::SecurityIndicationIE_Extensions(vec![g::SecurityIndicationIE_Extensions_Entry {
+                id: g::ProtocolExtensionID(g::ID_MAXIMUM_INTEGRITY_PROTECTED_DATA_RATE_DL),
+                criticality: g::Criticality(g::Criticality::IGNORE),
+                extension_value:
+                    g::SecurityIndicationIE_Extensions_EntryExtensionValue::Id_MaximumIntegrityProtectedDataRate_DL(
+                        rate(dl),
+                    ),
+            }])
+        }),
+    }
+}
+
+/// The policy in a `SecurityIndication`; `None` for a value of a later release.
+fn policy_of(s: &g::SecurityIndication) -> Option<UpSecurity> {
+    let protection = |value| match value {
+        g::IntegrityProtectionIndication::REQUIRED => Some(Protection::Required),
+        g::IntegrityProtectionIndication::PREFERRED => Some(Protection::Preferred),
+        g::IntegrityProtectionIndication::NOT_NEEDED => Some(Protection::NotNeeded),
+        _ => None,
+    };
+    Some(UpSecurity {
+        up_integr: protection(s.integrity_protection_indication.0)?,
+        // The same values (§9.3.1.27).
+        up_confid: protection(s.confidentiality_protection_indication.0)?,
+    })
 }
 
 fn ambr((dl, ul): (u64, u64)) -> g::PDUSessionAggregateMaximumBitRate {
@@ -397,6 +455,13 @@ pub(crate) fn setup_request_transfer(request: &SetupRequest) -> Result<Vec<u8>, 
         reject(),
         Ie::Id_PDUSessionType(g::PDUSessionType(g::PDUSessionType::IPV4)),
     ));
+    if let Some(e) = request.security {
+        ies.push(entry(
+            g::ID_SECURITY_INDICATION,
+            reject(),
+            Ie::Id_SecurityIndication(security_indication(e)),
+        ));
+    }
     ies.push(entry(
         g::ID_QOS_FLOW_SETUP_REQUEST_LIST,
         reject(),
@@ -649,12 +714,13 @@ pub(crate) fn release_command_transfer_with(cause: SmfCause) -> Result<Vec<u8>, 
 /// pins the difference.
 pub(crate) fn path_switch_request_acknowledge_transfer(
     ul_tunnel: Option<(u32, [u8; 4])>,
+    security: Option<Enforcement>,
 ) -> Result<Vec<u8>, TransferError> {
     encode(
         "PathSwitchRequestAcknowledgeTransfer",
         &g::PathSwitchRequestAcknowledgeTransfer {
             ul_ngu_up_tnl_information: ul_tunnel.map(gtp_tunnel),
-            security_indication: None,
+            security_indication: security.map(security_indication),
             ie_extensions: None,
         },
     )
@@ -813,6 +879,97 @@ pub(crate) fn parse_path_switch_request_transfer(
         .map(|f| f.qos_flow_identifier.0)
         .collect();
     endpoint(WHAT, t.dl_ngu_up_tnl_information, qfis)
+}
+
+/// Why the NG-RAN does without a user plane protection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SecurityFailure {
+    Integrity,
+    Confidentiality,
+    /// The UE's maximum data rate for integrity protection is too low.
+    UeRate,
+}
+
+/// The security failure a transfer with a cause names, for `PDU_RES_SETUP_FAIL`,
+/// `PATH_SWITCH_SETUP_FAIL` and `HANDOVER_RES_ALLOC_FAIL`. `None` for any other cause and
+/// for a transfer that does not decode.
+pub(crate) fn security_failure(n2_sm_info_type: &str, bytes: &[u8]) -> Option<SecurityFailure> {
+    let cause = match n2_sm_info_type {
+        "PDU_RES_SETUP_FAIL" => {
+            decode::<g::PDUSessionResourceSetupUnsuccessfulTransfer>(n2_sm_info_type, bytes)
+                .map(|t| t.cause)
+        }
+        "PATH_SWITCH_SETUP_FAIL" => {
+            decode::<g::PathSwitchRequestSetupFailedTransfer>(n2_sm_info_type, bytes)
+                .map(|t| t.cause)
+        }
+        _ => decode::<g::HandoverResourceAllocationUnsuccessfulTransfer>(n2_sm_info_type, bytes)
+            .map(|t| t.cause),
+    };
+    use g::CauseRadioNetwork as Radio;
+    match cause.ok()? {
+        g::Cause::RadioNetwork(Radio(Radio::UP_INTEGRITY_PROTECTION_NOT_POSSIBLE)) => {
+            Some(SecurityFailure::Integrity)
+        }
+        g::Cause::RadioNetwork(Radio(Radio::UP_CONFIDENTIALITY_PROTECTION_NOT_POSSIBLE)) => {
+            Some(SecurityFailure::Confidentiality)
+        }
+        g::Cause::RadioNetwork(Radio(Radio::UE_MAX_INTEGRITY_PROTECTED_DATA_RATE_REASON)) => {
+            Some(SecurityFailure::UeRate)
+        }
+        _ => None,
+    }
+}
+
+/// What the NG-RAN says of the user plane security in a transfer it accepts a session with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RanSecurity {
+    /// The policy a target NG-RAN got from the source, in a path switch.
+    pub policy: Option<UpSecurity>,
+    /// The protections its Security Result (TS 38.413 §9.3.1.59) says are not performed.
+    pub not_performed: Vec<SecurityFailure>,
+}
+
+/// For `PDU_RES_SETUP_RSP`, `PATH_SWITCH_REQ` and `HANDOVER_REQ_ACK`.
+pub(crate) fn ran_security(n2_sm_info_type: &str, bytes: &[u8]) -> RanSecurity {
+    let (result, policy) = match n2_sm_info_type {
+        "PDU_RES_SETUP_RSP" => (
+            decode::<g::PDUSessionResourceSetupResponseTransfer>(n2_sm_info_type, bytes)
+                .ok()
+                .and_then(|t| t.security_result),
+            None,
+        ),
+        "PATH_SWITCH_REQ" => {
+            let security = decode::<g::PathSwitchRequestTransfer>(n2_sm_info_type, bytes)
+                .ok()
+                .and_then(|t| t.user_plane_security_information);
+            let policy = security
+                .as_ref()
+                .and_then(|s| policy_of(&s.security_indication));
+            (security.map(|s| s.security_result), policy)
+        }
+        _ => (
+            decode::<g::HandoverRequestAcknowledgeTransfer>(n2_sm_info_type, bytes)
+                .ok()
+                .and_then(|t| t.security_result),
+            None,
+        ),
+    };
+    let mut not_performed = Vec::new();
+    if let Some(r) = result {
+        if r.integrity_protection_result.0 == g::IntegrityProtectionResult::NOT_PERFORMED {
+            not_performed.push(SecurityFailure::Integrity);
+        }
+        if r.confidentiality_protection_result.0
+            == g::ConfidentialityProtectionResult::NOT_PERFORMED
+        {
+            not_performed.push(SecurityFailure::Confidentiality);
+        }
+    }
+    RanSecurity {
+        policy,
+        not_performed,
+    }
 }
 
 /// `PDUSessionResourceNotifyReleasedTransfer` (TS 38.413 §9.3.4.13): why the

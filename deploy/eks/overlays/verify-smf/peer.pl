@@ -1,0 +1,1005 @@
+#!/usr/bin/perl
+# Everything around one SMF, for verify-smf: the AMF with its UEs and gNB, the PCF, the UDM, an
+# event consumer and two UPFs, on the loopback of one pod. It starts the SMF of the image itself,
+# with the settings of each case, and can kill it. Core Perl only (perl-base), so it runs in the
+# stock SMF image, without a privilege.
+#
+#   peer.pl CASE [KEY=VALUE...]     CASE is the name of a sub case_* below
+#
+#   smf=PATH           the SMF (/usr/local/bin/nf-binary)
+#   dir=PATH           for its configuration, log and state file (/tmp/verify-smf)
+#   state=PATH         the state file of the case state-file (DIR/smf-state.json)
+#   sessions=N,N       how many sessions that case measures with (1000,10000)
+#   sbi=, pfcp=, metrics=PORT       of the SMF (7777, 8805, 9090)
+#
+# It tells what it saw, `key=value` pairs on lines that are printed at once, and judges nothing:
+# scenario.sh does. Exit 1 if the SMF does not start or refuses what it must accept.
+use strict;
+use warnings;
+use IO::Socket::INET;
+use POSIX ();
+
+$| = 1;
+$SIG{PIPE} = 'IGNORE';
+my ($case, @rest) = @ARGV;
+die "usage: $0 CASE [KEY=VALUE...]\n" unless defined $case;
+my %arg = (smf => '/usr/local/bin/nf-binary', dir => '/tmp/verify-smf', sessions => '1000,10000',
+    sbi => 7777, pfcp => 8805, metrics => 9090,
+    map { split /=/, $_, 2 } @rest);
+$arg{state} //= "$arg{dir}/smf-state.json";
+
+# perl-base has no Time::HiRes, so on Linux it is a system call.
+my $clock_gettime = { 'Linux x86_64' => 228, 'Linux aarch64' => 113 }->{ join ' ', (POSIX::uname())[0, 4] };
+require Time::HiRes unless $clock_gettime;
+sub now() { # seconds, as a fraction
+    return Time::HiRes::time() unless $clock_gettime;
+    my $t = "\0" x 16;
+    syscall $clock_gettime, 0, $t;
+    my ($secs, $nanos) = unpack 'qq', $t;
+    return $secs + $nanos / 1e9;
+}
+
+my $smf; # its process ID
+sub show { my @f; while (my ($k, $v) = splice @_, 0, 2) { push @f, "$k=" . ($v // 'none') } print "@f\n" }
+sub stop { print "error=", join('_', split ' ', $_[0]), "\n"; exit 1 }
+END { my $rc = $?; if ($smf) { kill KILL => $smf; waitpid $smf, 0 } $? = $rc }
+
+# --- JSON (RFC 8259), what the SMF sends ----------------------------------------------------------
+sub json {
+    my ($text) = @_;
+    my $v = eval { local $_ = $text // ''; pos = 0; value() };
+    return $v;
+}
+sub string {
+    /\G"((?:[^"\\]|\\.)*)"/gc or die 'no string';
+    my $s = $1;
+    $s =~ s{\\(u(....)|.)}{ defined $2 ? chr hex $2 : { n => "\n", t => "\t", r => "\r", b => "\b", f => "\f" }->{$1} // $1 }ge;
+    return $s;
+}
+sub value {
+    /\G\s+/gc;
+    if (/\G\{\s*/gc) {
+        my %o;
+        until (/\G\s*\}/gc) { my $k = string(); /\G\s*:/gc or die; $o{$k} = value(); /\G\s*,\s*/gc }
+        return \%o;
+    }
+    if (/\G\[\s*/gc) {
+        my @a;
+        until (/\G\s*\]/gc) { push @a, value(); /\G\s*,\s*/gc }
+        return \@a;
+    }
+    return string() if /\G(?=")/gc;
+    return $1 if /\G(-?\d[\d.eE+-]*)/gc;
+    return { true => 1, false => 0, null => undef }->{$1} if /\G(true|false|null)/gc;
+    die 'no JSON';
+}
+sub text { # a Perl value as JSON; \N makes a number or a literal of a string
+    my ($v) = @_;
+    return '{' . join(',', map { text($_) . ':' . text($v->{$_}) } sort keys %$v) . '}' if ref $v eq 'HASH';
+    return '[' . join(',', map { text($_) } @$v) . ']' if ref $v eq 'ARRAY';
+    return $$v if ref $v;
+    return $v =~ /^-?\d{1,9}$/ ? $v : "\"$v\"";
+}
+
+# --- HTTP/2 (RFC 9113) with HPACK (RFC 7541), over cleartext with prior knowledge -----------------
+my @STATIC = map { [split /=/, $_, 2] } split ' ', ':authority= :method=GET :method=POST :path=/ '
+    . ':path=/index.html :scheme=http :scheme=https :status=200 :status=204 :status=206 :status=304 '
+    . ':status=400 :status=404 :status=500 accept-charset= accept-encoding=gzip,deflate accept-language= '
+    . 'accept-ranges= accept= access-control-allow-origin= age= allow= authorization= cache-control= '
+    . 'content-disposition= content-encoding= content-language= content-length= content-location= '
+    . 'content-range= content-type= cookie= date= etag= expect= expires= from= host= if-match= '
+    . 'if-modified-since= if-none-match= if-range= if-unmodified-since= last-modified= link= location= '
+    . 'max-forwards= proxy-authenticate= proxy-authorization= range= referer= refresh= retry-after= '
+    . 'server= set-cookie= strict-transport-security= transfer-encoding= user-agent= vary= via= '
+    . 'www-authenticate=';
+# The Huffman code is canonical: the length of each symbol's code says it all.
+my %HUFFMAN;
+{
+    my $lengths = 'mw|||||||x~||~||||||||~|||||||||fjjlmfhkjjhkhfffeeefffffffghofljmfgggggggggggggggggggggghghmsmnfoefefefffeggfffefgfeefgggggoknm|tvttvvvwvwwwwwxwxxvwxwwwwuvwvwwxvutvvwwuwvvxuvwwuuvuwvwwtvvvwvvwzztsvwvyzzz{{zxysuz{{z{xuuzz|{{{txtuvuuwvvyyxxzwz{zz{{{{{|{{{{{z';
+    my ($code, $length) = (0, 0);
+    for my $s (sort { substr($lengths, $a, 1) cmp substr($lengths, $b, 1) || $a <=> $b } 0 .. 255) {
+        my $l = ord(substr $lengths, $s, 1) - 96;
+        $code <<= $l - $length;
+        $length = $l;
+        $HUFFMAN{ sprintf "%0${l}b", $code++ } = chr $s;
+    }
+}
+sub integer { # DATA PREFIX: the integer at the front of $$data, which it takes off
+    my ($data, $prefix) = @_;
+    my $max = 2**$prefix - 1;
+    my $n = $max & ord substr $$data, 0, 1, '';
+    return $n if $n < $max;
+    for (my $shift = 0; ; $shift += 7) {
+        my $b = ord substr $$data, 0, 1, '';
+        $n += ($b & 127) << $shift;
+        return $n unless $b & 128;
+    }
+}
+sub literal {
+    my ($data) = @_;
+    my $huffman = 128 & ord $$data;
+    my $s = substr $$data, 0, integer($data, 7), '';
+    return $s unless $huffman;
+    my ($out, $code) = ('', '');
+    for (split //, unpack 'B*', $s) {
+        $code .= $_;
+        if (defined $HUFFMAN{$code}) { $out .= $HUFFMAN{$code}; $code = '' }
+    }
+    return $out;
+}
+sub headers { # CONNECTION BLOCK -> { name => value }
+    my ($c, $block) = @_;
+    my ($table, %h) = $c->{table} //= [];
+    while (length $block) {
+        my $b = ord $block;
+        if ($b & 128) {
+            my $n = integer(\$block, 7);
+            my $f = $n <= 61 ? $STATIC[$n - 1] : $table->[$n - 62];
+            $h{ $f->[0] } = $f->[1];
+        }
+        elsif (($b & 0xE0) == 0x20) { integer(\$block, 5) }
+        else {
+            my $keep = $b & 64;
+            my $n = integer(\$block, $keep ? 6 : 4);
+            my $name = !$n ? literal(\$block) : ($n <= 61 ? $STATIC[$n - 1] : $table->[$n - 62])->[0];
+            my $value = literal(\$block);
+            $h{$name} = $value;
+            next unless $keep;
+            unshift @$table, [$name, $value];
+            my $size = 0;
+            for my $i (0 .. $#$table) {
+                $size += 32 + length($table->[$i][0]) + length $table->[$i][1];
+                if ($size > 4096) { $#$table = $i - 1; last }
+            }
+        }
+    }
+    return \%h;
+}
+sub block { # headers, as literals
+    my $b = '';
+    while (my ($k, $v) = splice @_, 0, 2) {
+        $b .= "\0" . chr(length $k) . $k . (length $v < 127 ? chr length $v : "\x7F" . chr(128 | (length($v) - 127) & 127) . chr((length($v) - 127) >> 7)) . $v;
+    }
+    return $b;
+}
+sub frame { my ($type, $flags, $stream, $data) = @_; return substr(pack('N', length $data), 1) . pack('CCN', $type, $flags, $stream) . $data }
+# No more frames than 16384 octets, and windows that never close.
+my $OPEN = frame(4, 0, 0, pack 'nN', 4, 0x7FFFFFFF) . frame(8, 0, 0, pack 'N', 0x7FFF0000);
+sub message { my ($stream, $body, @headers) = @_;
+    return frame(1, 4, $stream, block(@headers)) . join '', map { frame(0, 0, $stream, $_) } ($body =~ /(.{1,16000})/gs);
+}
+
+my (%listener, %connection, %upf_of); # by file number
+my %role; # NAME => { port, answer => sub (REQUEST) -> [STATUS, BODY, HEADERS...] or undef, no answer }
+my @seen; # the requests of the SMF: { role, at, method, path, json, part }
+sub seen { my ($role, $path, $since) = @_;
+    return grep { $_->{role} eq $role && $_->{at} >= ($since // 0) && $_->{path} =~ $path } @seen;
+}
+
+sub role {
+    my ($name, $answer) = @_;
+    if (!$role{$name}) {
+        my $s = IO::Socket::INET->new(LocalAddr => '127.0.0.1', Listen => 256, Proto => 'tcp') || stop("no listener: $!");
+        $role{$name} = { name => $name, port => $s->sockport, socket => $s };
+        $listener{ fileno $s } = $role{$name};
+    }
+    $role{$name}{answer} = $answer;
+}
+sub at { return "http://127.0.0.1:$role{$_[0]}{port}" }
+
+sub parts { # HEADERS BODY -> the JSON, and { Content-ID => data }
+    my ($h, $body) = @_;
+    my ($type) = $h->{'content-type'} // '';
+    return (json($body), {}) unless $type =~ /^multipart.*boundary="?([^";]+)/i;
+    my ($json, %part);
+    for (split /(?:^|\r\n)--\Q$1\E(?:--)?(?:\r\n|$)/, $body) {
+        my ($head, $data) = split /\r\n\r\n/, $_, 2;
+        next unless defined $data;
+        if ($head =~ /^content-id:\s*<?([^\s>]+)/im) { $part{$1} = $data }
+        $json //= json($data) if $head =~ /^content-type:\s*application\/(?:\S+\+)?json/im;
+    }
+    return ($json, \%part);
+}
+
+sub respond { my ($c, $stream, $status, $body, @headers) = @_;
+    return unless $connection{ fileno $c->{socket} // -1 }; # the SMF has given up
+    $body = defined $body ? ref $body ? text($body) : $body : '';
+    push @headers, 'content-type', 'application/json' if length $body;
+    syswrite $c->{socket}, message($stream, $body, ':status', $status, @headers) . frame(0, 1, $stream, '');
+}
+
+sub complete { # a request of the SMF, or the answer to one of ours
+    my ($c, $stream) = @_;
+    my $s = delete $c->{stream}{$stream};
+    my ($json, $part) = parts($s->{headers}, $s->{body});
+    if ($c->{call}) {
+        @{ $c->{call} }{qw(status json part headers done)} = ($s->{headers}{':status'}, $json, $part, $s->{headers}, now);
+        return hang_up($c);
+    }
+    my $r = { role => $c->{role}{name}, at => now, method => $s->{headers}{':method'},
+        path => $s->{headers}{':path'}, json => $json, part => $part, c => $c, stream => $stream };
+    push @seen, $r;
+    my $answer = $c->{role}{answer}->($r);
+    respond($c, $stream, @$answer) if $answer;
+}
+
+sub hang_up { my ($c) = @_; delete $connection{ fileno $c->{socket} }; close $c->{socket} }
+
+sub on_tcp {
+    my ($c) = @_;
+    my $n = sysread $c->{socket}, $c->{in}, 65536, length $c->{in};
+    if (!$n) {
+        $c->{call}{done} //= now if $c->{call};
+        return hang_up($c);
+    }
+    if ($c->{role} && !$c->{greeted}) {
+        return if length $c->{in} < 24;
+        substr $c->{in}, 0, 24, '';
+        $c->{greeted} = 1;
+        syswrite $c->{socket}, $OPEN;
+    }
+    while (length $c->{in} >= 9) {
+        my ($high, $low, $type, $flags, $stream) = unpack 'CnCCN', $c->{in};
+        my $length = $high << 16 | $low;
+        last if length $c->{in} < 9 + $length;
+        my $data = substr $c->{in}, 9, $length;
+        substr $c->{in}, 0, 9 + $length, '';
+        if ($type == 4 && !($flags & 1)) { syswrite $c->{socket}, frame(4, 1, 0, '') }
+        elsif ($type == 6 && !($flags & 1)) { syswrite $c->{socket}, frame(6, 1, 0, $data) }
+        elsif ($type == 3) { delete $c->{stream}{$stream} }
+        elsif ($type == 0 || $type == 1 || $type == 9) {
+            my $s = $c->{stream}{$stream} //= { body => '', block => '' };
+            if ($type != 9 && $flags & 8) { my $pad = ord substr $data, 0, 1, ''; substr $data, -$pad, $pad, '' if $pad }
+            substr $data, 0, 5, '' if $type == 1 && $flags & 0x20;
+            if ($type) {
+                $s->{block} .= $data;
+                $s->{end} = $flags & 1 if $type == 1;
+                next unless $flags & 4;
+                $s->{headers} = { %{ $s->{headers} || {} }, %{ headers($c, $s->{block}) } };
+                $s->{block} = '';
+            }
+            else { $s->{body} .= $data; $s->{end} = $flags & 1 }
+            if ($s->{end}) { complete($c, $stream); return unless $connection{ fileno $c->{socket} // -1 } }
+        }
+    }
+}
+
+my ($SBI, $METRICS) = @arg{qw(sbi metrics)};
+sub call { # METHOD PATH BODY PARTS -> the call; `answer` waits for it
+    my ($method, $path, $body, %part) = @_;
+    $path = $1 if $path =~ m{^http://[^/]+(/.*)};
+    my $type = 'application/json';
+    $body = defined $body ? text($body) : '';
+    if (%part) {
+        $type = 'multipart/related; boundary=verify';
+        $body = join "\r\n", '--verify', 'Content-Type: application/json', '', $body,
+            (map { my $kind = $_ eq 'n1SmMsg' ? '5gnas' : 'ngap';
+                ('--verify', "Content-Type: application/vnd.3gpp.$kind", "Content-Id: $_", '', $part{$_}) } sort keys %part),
+            "--verify--\r\n";
+    }
+    my $call = { at => now };
+    my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $SBI, Proto => 'tcp') or return { %$call, done => now };
+    my $c = $connection{ fileno $s } = { socket => $s, in => '', call => $call };
+    my $out = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" . $OPEN . message(1, $body, ':method', $method, ':scheme', 'http',
+        ':path', $path, ':authority', "127.0.0.1:$SBI", length $body ? ('content-type', $type, 'content-length', length $body) : ());
+    syswrite $s, $out . frame(0, 1, 1, '');
+    return $call;
+}
+sub answer { my ($call, $secs) = @_; run($secs // 30, sub { $call->{done} }); $call->{status} //= 'none'; return $call }
+sub ask { return answer(call(@_)) }
+
+sub metric { my ($series) = @_; # its value, or none
+    my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $METRICS, Timeout => 3) or return 'none';
+    print $s "GET /metrics HTTP/1.0\r\nHost: smf\r\n\r\n";
+    local $/;
+    my $text = <$s> // '';
+    return $text =~ /^\Q$series\E (\S+)$/m ? $1 : 'none';
+}
+
+# --- PFCP (TS 29.244): the UPFs -------------------------------------------------------------------
+sub ie { my ($t, @v) = @_; my $v = join '', @v; return pack('nn', $t, length $v) . $v }
+sub ies { # -> { type => [value, ...] }
+    my ($d) = @_;
+    my ($at, %ie) = 0;
+    while ($at + 4 <= length $d) {
+        my ($t, $l) = unpack "x${at}nn", $d;
+        push @{ $ie{$t} }, substr $d, $at + 4, $l;
+        $at += 4 + $l;
+    }
+    return \%ie;
+}
+sub pfcp {
+    my ($type, $seid, $n, $body) = @_;
+    my $rest = (defined $seid ? pack 'Q>', $seid : '') . pack('N', $n << 8) . $body;
+    return pack('CCn', defined $seid ? 0x21 : 0x20, $type, length $rest) . $rest;
+}
+# A UPF: `deaf` drops every request, `drop` those of its types, and `mute` handles those of its
+# types without an answer. {session}{UP SEID} = { cp, ue, qer => {ID => {gate, mbr}}, far => {ID => {action, peer}} }.
+my %upf;
+my ($next_seid, $next_teid, $next_seq) = (0x5000, 0x100, 1);
+sub upf { my ($name, $address) = @_;
+    my $s = IO::Socket::INET->new(LocalAddr => '127.0.0.1', Proto => 'udp') || stop("no socket: $!");
+    $upf{$name} = { socket => $s, port => $s->sockport, node => inet_aton($address), mute => {}, session => {},
+        started => pack('N', now + 2208988800), log => [] };
+    $upf_of{ fileno $s } = $upf{$name};
+}
+sub rules { # the state of a session after a request's IEs
+    my ($s, $ie) = @_;
+    for my $q (map { ies($_) } @{ $ie->{7} || [] }, @{ $ie->{14} || [] }) {
+        my $to = $s->{qer}{ unpack 'N', $q->{109}[0] } //= {};
+        $to->{gate} = unpack 'C', $q->{25}[0] if $q->{25};
+        $to->{mbr} = join '/', map { hex(unpack 'H*', $_) / 1000 } unpack 'a5a5', $q->{26}[0] if $q->{26};
+    }
+    for my $f (map { ies($_) } @{ $ie->{3} || [] }, @{ $ie->{10} || [] }) {
+        my $to = $s->{far}{ unpack 'N', $f->{108}[0] } //= {};
+        $to->{action} = unpack 'C', $f->{44}[0] if $f->{44};
+        for (map { ies($_) } @{ $f->{4} || [] }, @{ $f->{11} || [] }) {
+            $to->{peer} = join ':', unpack('x2N', $_->{84}[0]), inet_ntoa(substr $_->{84}[0], 6, 4) if $_->{84} && length $_->{84}[0] >= 10;
+        }
+    }
+    for my $p (map { ies($_) } @{ $ie->{1} || [] }) {
+        my $pdi = ies($p->{2}[0]);
+        $s->{ue} = inet_ntoa(substr $pdi->{93}[0], 1, 4) if $pdi->{93} && length $pdi->{93}[0] >= 5;
+        $s->{pdr}{ unpack 'n', $p->{56}[0] } = $p->{109} ? [map { unpack 'N', $_ } @{ $p->{109} }] : [];
+    }
+    delete $s->{pdr}{ unpack 'n', ies($_)->{56}[0] } for @{ $ie->{15} || [] };
+}
+sub on_pfcp {
+    my ($u) = @_;
+    my $from = recv $u->{socket}, my $p, 65535, 0;
+    return unless defined $from && length $p >= 8;
+    my ($flags, $type) = unpack 'CC', $p;
+    my $at = $flags & 1 ? 12 : 4;
+    my $seid = $flags & 1 ? unpack 'x4Q>', $p : 0;
+    my $seq = unpack("x${at}N", $p) >> 8;
+    my $ie = ies(substr $p, $at + 4);
+    $u->{smf} = $from;
+    if ($type == 57) { $u->{reported} = unpack 'C', $ie->{19}[0]; return }
+    return if $u->{deaf} || $u->{drop}{$type};
+    # A request sent again gets the answer of before.
+    if (my $before = $u->{answered}{$p}) {
+        $u->{socket}->send($before, 0, $from) unless $u->{mute}{$type};
+        return;
+    }
+    push @{ $u->{log} }, { at => now, type => $type, seid => $seid, ie => $ie } unless $type == 1;
+    my ($cause, $to, $body) = (1, undef, '');
+    my $node = ie(60, "\0", $u->{node});
+    my $s = $u->{session}{$seid};
+    if ($type == 1) { $body = ie(96, $u->{started}) }
+    elsif ($type == 5) {
+        # Sessions of before are kept if the SMF asks for that (Session Retention Information).
+        $u->{session} = {} unless $ie->{183};
+        $body = $node . ie(19, "\1") . ie(96, $u->{started}) . ie(43, $u->{features} // "\x10\0\0\0\0\0") . ($ie->{183} ? ie(184, "\1") : '');
+        $u->{associated} = 1;
+    }
+    elsif (!$u->{associated}) { ($to, $body) = ($type >= 50 ? 0 : undef, ie(19, "\x48")) }
+    elsif ($type == 9) { $u->{session} = {}; $body = $node . ie(19, "\1") }
+    elsif ($type == 50) {
+        my $up = ++$next_seid;
+        $to = unpack 'xQ>', $ie->{57}[0];
+        # One that has the CP F-SEID of another replaces it, as in upfd.
+        delete $u->{session}{ $u->{by_cp}{$to} } if $u->{by_cp}{$to};
+        $u->{by_cp}{$to} = $up;
+        $u->{session}{$up} = $s = { cp => $to, up => $up };
+        rules($s, $ie);
+        $body = $node . ie(19, "\1") . ie(57, pack('CQ>', 2, $up), $u->{node}) . created($u, $ie);
+    }
+    elsif ($type == 52 || $type == 54) {
+        ($to, $cause) = $s ? ($s->{cp}, 1) : (0, 65);
+        $cause = $u->{refuse} if $s && $u->{refuse};
+        if ($cause == 1 && $type == 52) { rules($s, $ie) }
+        elsif ($cause == 1) { delete $u->{session}{$seid} }
+        $body = ie(19, pack 'C', $cause) . ($cause == 1 ? created($u, $ie) : '');
+    }
+    else { return }
+    my $answer = $u->{answered}{$p} = pfcp($type + 1, $to, $seq, $body);
+    $u->{socket}->send($answer, 0, $from) unless $u->{mute}{$type};
+}
+sub created { # a Created PDR for each F-TEID the SMF asks for
+    my ($u, $ie) = @_;
+    my $out = '';
+    for my $p (map { ies($_) } @{ $ie->{1} || [] }) {
+        my $fteid = ies($p->{2}[0])->{21} or next;
+        my ($flags, $teid) = unpack 'CN', $fteid->[0];
+        next unless $flags & 4 || !$teid;
+        $out .= ie(8, ie(56, $p->{56}[0]), ie(21, pack('CN', 1, ++$next_teid), $u->{node}));
+    }
+    return $out;
+}
+sub restart_upf { my ($u) = @_; @$u{qw(session by_cp answered associated started)} = ({}, {}, {}, 0, pack 'N', now + 2208988800) }
+sub got { my ($u, $type, $since) = @_; return grep { $_->{type} == $type && $_->{at} >= ($since // 0) } @{ $upf{$u}{log} } }
+sub downlink_data { # the UPF has a packet for a UE without a tunnel
+    my ($u, $s) = @_;
+    $u->{socket}->send(pfcp(56, $s->{cp}, $next_seq++, ie(39, "\1") . ie(83, ie(56, pack 'n', 2))), 0, $u->{smf});
+}
+
+# --- the loop -------------------------------------------------------------------------------------
+sub run { # SECS UNTIL: wait SECS, or until UNTIL is true
+    my ($secs, $until) = @_;
+    my $end = now + $secs;
+    while (1) {
+        return 1 if $until && $until->();
+        my $left = $end - now;
+        return 0 if $left <= 0;
+        my $bits = '';
+        vec($bits, $_, 1) = 1 for keys %listener, keys %connection, keys %upf_of;
+        next unless select($bits, undef, undef, $left < 0.1 ? $left : 0.1) > 0;
+        for my $fd (keys %upf_of) { on_pfcp($upf_of{$fd}) if vec $bits, $fd, 1 }
+        for my $fd (keys %connection) { on_tcp($connection{$fd}) if $connection{$fd} && vec $bits, $fd, 1 }
+        for my $fd (keys %listener) {
+            next unless vec $bits, $fd, 1;
+            my $s = $listener{$fd}{socket}->accept or next;
+            $connection{ fileno $s } = { socket => $s, in => '', role => $listener{$fd} };
+        }
+    }
+}
+
+# --- the SMF --------------------------------------------------------------------------------------
+my %env;
+sub start { # YAML under `smf:`, ENVIRONMENT, more arguments in $env{ARGS}
+    my ($yaml, %more) = @_;
+    mkdir $arg{dir};
+    %env = (
+        NEXTGCORE_SBI_PROFILE => 'dev', RUST_LOG => 'info', OTEL_EXPORTER_OTLP_ENDPOINT => 'http://127.0.0.1:1',
+        SMF_PFCP_ADDR => '127.0.0.1', SMF_PFCP_PORT => $arg{pfcp}, SMF_METRICS_PORT => $METRICS, NEXTGCORE_METRICS_BIND => '127.0.0.1',
+        UPF_PFCP_ADDR => "127.0.0.1:$upf{psa}{port}", PCF_URI => at('pcf'), ARGS => [], %more);
+    open my $f, '>', "$arg{dir}/smf.yaml" or stop("$arg{dir}: $!");
+    print $f "smf:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: $SBI\n", $yaml // '';
+    close $f;
+    launch();
+}
+sub launch {
+    stop("an SMF is running on port $SBI") if listening();
+    my $since = now;
+    $smf = fork // stop("fork: $!");
+    if (!$smf) {
+        my %e = %env;
+        my $more = delete $e{ARGS};
+        delete $ENV{$_} for grep { /^(SMF|UPF|UDM|PCF|NRF|NEXTGCORE|RUST|OTEL)/ } keys %ENV;
+        @ENV{ keys %e } = values %e;
+        open STDOUT, '>>', "$arg{dir}/smf.log";
+        open STDERR, '>&', \*STDOUT;
+        exec { $arg{smf} } $arg{smf}, '-c', "$arg{dir}/smf.yaml", @$more or POSIX::_exit(127);
+    }
+    run(30, sub { waitpid($smf, POSIX::WNOHANG()) == 0 or stop('the SMF ended'); got('psa', 5, $since) && listening() })
+        || stop('the SMF did not start');
+    run(1);
+}
+sub listening { my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $SBI) or return 0; return 1 }
+sub kill_smf { kill KILL => $smf; waitpid $smf, 0; $smf = undef }
+
+# --- the UEs, their AMF and their gNB --------------------------------------------------------------
+my ($MODIFY, $STATUS, $RELEASE) = map { my $end = $_; sub { "/nsmf-pdusession/v1/sm-contexts/$_[0]/$end" } } qw(modify status release);
+sub imsi { return sprintf 'imsi-00101%010d', $_[0] }
+sub n1 { my ($psi, $pti, $type, @more) = @_; return pack 'C*', 0x2E, $psi, $pti, $type, @more }
+# 5GSM messages (TS 24.501 table 9.7.2), and the causes that come right behind the type.
+my %NAS = (0xC1 => 'EST-REQUEST', 0xC2 => 'EST-ACCEPT', 0xC3 => 'EST-REJECT', 0xC9 => 'MOD-REQUEST', 0xCA => 'MOD-REJECT',
+    0xCB => 'MOD-COMMAND', 0xD1 => 'REL-REQUEST', 0xD2 => 'REL-REJECT', 0xD3 => 'REL-COMMAND', 0xD6 => 'STATUS');
+sub nas { # what a 5GSM message is: MOD-COMMAND, or EST-REJECT-27
+    my ($m) = @_;
+    return 'none' unless defined $m && length $m >= 4;
+    my ($type, $cause) = unpack 'x3CC', $m;
+    my $name = $NAS{$type} // sprintf '%02X', $type;
+    return $name =~ /REJECT|STATUS|REL-COMMAND/ ? "$name-$cause" : $name;
+}
+my $cookie = 0;
+sub create { # UE PSI KEY=>VALUE..., -> the call
+    my ($ue, $psi, %more) = @_;
+    my $plmn = { mcc => \'"001"', mnc => \'"01"' };
+    my $n1 = delete $more{n1} // n1($psi, 1, 0xC1, 0xFF, 0xFF, 0x91);
+    my $amf = delete $more{amf} // 'amf';
+    return call('POST', '/nsmf-pdusession/v1/sm-contexts', {
+        supi => imsi($ue), pduSessionId => $psi, dnn => 'internet', sNssai => { sst => 1 }, requestType => 'INITIAL_REQUEST',
+        servingNfId => '6b1d7e3c-0000-4000-8000-000000002666', anType => '3GPP_ACCESS', ratType => 'NR',
+        guami => { plmnId => $plmn, amfId => \'"010041"' }, servingNetwork => $plmn,
+        smContextStatusUri => at($amf) . "/namf-callback/v1/status/$ue-$psi-" . ++$cookie, n1SmMsg => { contentId => 'n1SmMsg' },
+        n2SmInfoType => 'PDU_RES_SETUP_REQ', %more,
+    }, n1SmMsg => $n1);
+}
+sub outcome { my ($call) = @_; return "$call->{status}/" . nas($call->{part}{n1SmMsg}) }
+sub reference { my ($call) = @_; return ($call->{headers}{location} // '') =~ m{([^/]+)$} ? $1 : undef }
+sub update { my ($r, $body, %part) = @_;
+    $body->{$_} = { contentId => $_ } for keys %part;
+    return call('POST', $MODIFY->($r), $body, %part);
+}
+sub ue_sends { my ($r, @n1) = @_; return answer(update($r, {}, n1SmMsg => n1(@n1))) }
+sub ran_sends { my ($r, $kind, $transfer) = @_; return answer(update($r, { n2SmInfoType => $kind }, n2SmInfo => $transfer)) }
+# A PDU Session Resource Setup Response Transfer: the gNB takes QFI 1 on this TEID.
+sub setup_response { return pack 'H*', sprintf '0003e07f000001%08x0001', $_[0] }
+sub session { # a session with its user plane, which must work
+    my ($ue, $psi, %more) = @_;
+    my $made = answer(create($ue, $psi, %more));
+    stop("no session for UE $ue: " . outcome($made)) unless $made->{status} eq '201';
+    my $s = { ue => $ue, psi => $psi, dnn => $more{dnn} // 'internet', ref => reference($made), made => $made };
+    my $up = ran_sends($s->{ref}, 'PDU_RES_SETUP_RSP', setup_response(0x20000 + $ue));
+    stop("no user plane for UE $ue: $up->{status}") unless $up->{status} =~ /^2/;
+    ($s->{n4}) = sort { $b->{up} <=> $a->{up} } values %{ $upf{psa}{session} };
+    return $s;
+}
+sub to_ue { my ($ue, $since) = @_; return seen('amf', qr{/\Q@{[imsi($ue)]}\E/n1-n2-messages$}, $since) }
+sub n1_of { my ($r) = @_; return (grep { defined && length >= 4 && ord == 0x2E } values %{ $r->{part} })[0] }
+
+my ($pcf_decision, $policies) = ({}, 0);
+sub decision { my ($up, $down) = @_;
+    return { sessRules => { s1 => { sessRuleId => 's1', authSessAmbr => { uplink => "$up Mbps", downlink => "$down Mbps" },
+        authDefQos => { '5qi' => 9, arp => { priorityLevel => 8, preemptCap => 'NOT_PREEMPT', preemptVuln => 'PREEMPTABLE' } } } } };
+}
+my %policy; # the notification URI for each UE and PDU session
+sub pcf {
+    my ($r) = @_;
+    if ($r->{path} =~ m{/sm-policies$}) {
+        my $id = ++$policies;
+        $policy{"$r->{json}{supi} $r->{json}{pduSessionId}"} = { id => $id, uri => $r->{json}{notificationUri} };
+        return [201, $pcf_decision, 'location', at('pcf') . "/npcf-smpolicycontrol/v1/sm-policies/$id"];
+    }
+    return $r->{path} =~ m{/delete$} ? [204] : [200, {}];
+}
+sub policy_of { my ($s) = @_; return $policy{ imsi($s->{ue}) . " $s->{psi}" } }
+sub pcf_notifies { my ($s, $op, $body) = @_; return ask('POST', policy_of($s)->{uri} . "/$op", $body) }
+sub pcf_decides { my ($s, $decision) = @_;
+    return pcf_notifies($s, 'update', { resourceUri => 'http://pcf/sm-policies/' . policy_of($s)->{id}, smPolicyDecision => $decision });
+}
+
+upf('psa', '127.0.0.1');
+my %idle; # the UEs without a connection: what may be skipped is not sent to them
+role(amf => sub { my ($r) = @_;
+    return [204] unless $r->{path} =~ m{/imsi-0*(\d+)/n1-n2-messages$};
+    my $skip = $r->{json}{skipInd} && grep { imsi($_) =~ /$1$/ } keys %idle;
+    return [200, { cause => $skip ? 'N1_MSG_NOT_TRANSFERRED' : 'N1_N2_TRANSFER_INITIATED' }];
+});
+role(pcf => \&pcf);
+$pcf_decision = decision(50, 100);
+
+# --- the cases --------------------------------------------------------------------------------------
+my $N4_GAUGES = sub { join '/', map { metric($_) } qw(smf_n4_deletions_unconfirmed smf_n4_establishments_unanswered smf_ipv4_pool_held_addresses) };
+sub there { my ($s) = @_; return ask('POST', "/nsmf-pdusession/v1/sm-contexts/$s->{ref}/retrieve", {})->{status} }
+# The same for an SMF that is started again. Before #3261 Retrieve did not find its sessions.
+sub lives { my ($s) = @_; return answer(update($s->{ref}, { upCnxState => 'DEACTIVATED' }))->{status} }
+sub at_upf { my ($name) = @_; return scalar keys %{ $upf{ $name // 'psa' }{session} } }
+sub release { my ($s) = @_; return ask('POST', $RELEASE->($s->{ref}), { cause => 'REL_DUE_TO_UE' }) }
+
+# The UPF hears nothing while a UE leaves, and later goes on with its sessions.
+sub case_upf_away {
+    start();
+    my ($stays, $leaves) = (session(1, 5), session(2, 5));
+    $upf{psa}{deaf} = 1;
+    my $r = release($leaves);
+    run(30, sub { $N4_GAUGES->() eq '1/0/1' });
+    show(release => $r->{status}, gauges => $N4_GAUGES->());
+    $upf{psa}{deaf} = 0;
+    run(60, sub { $N4_GAUGES->() eq '0/0/0' });
+    my $next = session(3, 5);
+    show(gauges => $N4_GAUGES->(), deleted => ($upf{psa}{session}{ $leaves->{n4}{up} } ? 'no' : 'yes'), other => there($stays));
+}
+
+# A UPF that sets a session up and whose answer is lost. Then it is heard again, or the SMF is
+# killed first, or the UPF is the one that starts again.
+sub case_silent_upf {
+    unlink $arg{state};
+    start('', ARGS => ['--state-file', $arg{state}]);
+    my $stays = session(1, 5);
+    for my $then (qw(heard smf-killed upf-restarted)) {
+        $upf{psa}{mute}{50} = 1;
+        my $made = answer(create(2, 5), 60);
+        my ($gauges, $held) = ($N4_GAUGES->(), at_upf());
+        kill_smf() if $then eq 'smf-killed';
+        restart_upf($upf{psa}) if $then eq 'upf-restarted';
+        $upf{psa}{mute} = {};
+        launch() if $then eq 'smf-killed';
+        run(60, sub { at_upf() == ($then eq 'upf-restarted' ? 0 : 1) && $N4_GAUGES->() eq '0/0/0' });
+        show(then => $then, create => outcome($made), gauges => $gauges, held => $held, after => $N4_GAUGES->(),
+            upf => at_upf(), other => lives($stays));
+        my $again = answer(create(2, 5));
+        show(again => outcome($again));
+        release({ ref => reference($again) });
+    }
+}
+
+sub case_stray_complete {
+    start();
+    my $s = session(1, 5);
+    my $r = ue_sends($s->{ref}, 5, 77, 0xD4);
+    show(answer => $r->{status}, n1 => nas($r->{part}{n1SmMsg}), session => there($s), upf => at_upf());
+}
+
+sub case_pcf_ends {
+    start();
+    my ($connected, $idle) = (session(1, 5), session(2, 5));
+    answer(update($idle->{ref}, { upCnxState => 'DEACTIVATED' }));
+    $idle{2} = 1;
+    for ([connected => $connected], [idle => $idle]) {
+        my ($name, $s) = @$_;
+        my $since = now;
+        my $r = pcf_notifies($s, 'terminate', { resourceUri => 'http://pcf/x', cause => 'UNSPECIFIED' });
+        run(3);
+        my ($m) = to_ue($s->{ue}, $since);
+        if ($m && $name eq 'connected') {
+            ran_sends($s->{ref}, 'PDU_RES_REL_RSP', "\0");
+            ue_sends($s->{ref}, 5, 0, 0xD4);
+            run(2);
+        }
+        show(ue => $name, terminate => $r->{status}, after => sprintf('%.1f', $r->{done} - $r->{at}), n1 => nas($m && n1_of($m)),
+            n2 => ($m && grep { /n2/i } keys %{ $m->{part} }) ? 'yes' : 'no', session => there($s), upf => at_upf(),
+            told => join(',', map { $_->{json}{statusInfo}{resourceStatus} } seen('amf', qr{/status/$s->{ue}-}, $since)));
+    }
+}
+
+sub case_second_create {
+    role(amf2 => $role{amf}{answer});
+    start();
+    my $old = session(1, 5);
+    my $since = now;
+    my $new = session(1, 5, amf => 'amf2');
+    run(2);
+    show(first => there($old), second => there($new), upf => at_upf(),
+        old_amf => join(',', map { $_->{json}{statusInfo}{resourceStatus} } seen('amf', qr{/status/}, $since)),
+        new_amf => scalar(seen('amf2', qr{/status/}, $since)), pcf => scalar(seen('pcf', qr{/delete$}, $since)));
+    # The PCF does not answer the older one; an emergency session does not wait for it.
+    my $hold = 1;
+    my @held;
+    role(pcf => sub { if ($hold && $_[0]{path} =~ /sm-policies$/) { push @held, $_[0]; return } pcf(@_) });
+    my $older = create(2, 6, requestType => 'INITIAL_EMERGENCY_REQUEST', dnn => 'sos');
+    run(1);
+    $hold = 0;
+    my $emergency = answer(create(2, 6, requestType => 'INITIAL_EMERGENCY_REQUEST', dnn => 'sos'), 20);
+    respond($_->{c}, $_->{stream}, @{ pcf($_) }) for @held;
+    answer($older);
+    run(2);
+    show(emergency => outcome($emergency), after => sprintf('%.1f', $emergency->{done} - $emergency->{at}), older => outcome($older), upf => at_upf());
+}
+
+sub subscribe { my ($name, $body, $role) = @_;
+    return ask('POST', '/nsmf-event-exposure/v1/subscriptions', { notifId => $name, notifUri => at($role // 'consumer') . "/$name",
+        eventSubs => [{ event => 'PDU_SES_EST' }, { event => 'PDU_SES_REL' }], %$body });
+}
+sub heard { my ($name, $what, $since) = @_;
+    return join ',', map { my $n = $_; map { $what->($_) } @{ $n->{json}{eventNotifs} } } seen('consumer', qr{^/$name$}, $since);
+}
+my $true = \'true';
+
+sub case_event_targets {
+    role(consumer => sub { [204] });
+    start();
+    my %slice = (sst => 1, sd => '0000a1');
+    my %target = (all => { anyUeInd => $true }, gpsi => { gpsi => 'msisdn-27182' }, dnn => { anyUeInd => $true, dnn => 'ims' },
+        slice => { anyUeInd => $true, snssai => \%slice });
+    show(map { $_ => subscribe($_, $target{$_})->{status} } sort keys %target);
+    show(none => subscribe('none', {})->{status}, group => subscribe('group', { groupId => '0a0b0c0d-001-01-01' })->{status});
+    my @s = (session(1, 5), session(1, 6, dnn => 'ims', sNssai => \%slice), session(2, 7, sNssai => \%slice, gpsi => 'msisdn-27182'));
+    release($_) for @s;
+    run(3);
+    show(map { $_ => heard($_, sub { substr($_[0]{event}, 8) . "-$_[0]{pduSeId}" }) } sort keys %target);
+    show(gpsi => heard('gpsi', sub { $_[0]{gpsi} // 'none' }), supi => (grep { defined $_->{supi} } map { @{ $_->{json}{eventNotifs} } } seen('consumer', qr{^/gpsi$})) ? 'yes' : 'no');
+}
+
+sub case_events {
+    role(consumer => sub { [204] });
+    role(silent => sub { undef });
+    start();
+    my $took = sub { my $s = answer(create(@_)); return sprintf '%.1f', $s->{done} - $s->{at} };
+    my $before = $took->(1, 5);
+    subscribe("silent$_", { anyUeInd => $true }, 'silent') for 1 .. 3;
+    subscribe('all', { anyUeInd => $true });
+    my $since = now;
+    my $with = $took->(2, 5);
+    my $s = session(3, 5);
+    release($s);
+    run(3);
+    show(create => $before, create_with_silent_consumer => $with, heard => heard('all', sub { substr($_[0]{event}, 8) . "-$_[0]{supi}" =~ s/imsi-0010*1?0*//r }, $since));
+    my $once = subscribe('once', { anyUeInd => $true, notifMethod => 'ONE_TIME' });
+    my $first = subscribe('now', { anyUeInd => $true, ImmeRep => $true });
+    my $expires = POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime(now + 5));
+    my $short = subscribe('short', { anyUeInd => $true, expiry => $expires });
+    run(1);
+    my $at_once = heard('now', sub { $_[0]{event} . "-$_[0]{pduSeId}" });
+    $at_once = join ',', map { $_->{event} } @{ $first->{json}{eventNotifs} } if $at_once eq '' && ref $first->{json}{eventNotifs};
+    session(4, 5);
+    session(5, 5);
+    run(6);
+    my $n = () = heard('short', sub { $_[0]{event} }) =~ /PDU/g;
+    session(6, 5);
+    run(2);
+    my $m = () = heard('short', sub { $_[0]{event} }) =~ /PDU/g;
+    show(once => scalar(seen('consumer', qr{^/once$})), once_after => ask('GET', $once->{headers}{location})->{status}, at_once => $at_once,
+        before_expiry => $n, after_expiry => $m - $n, short_after => ask('GET', $short->{headers}{location})->{status});
+}
+
+sub udm { # %$sm: the subscribed DNNs of slice 1; undef is no answer
+    my ($sm, $more) = @_;
+    return sub {
+        my ($r) = @_;
+        return $r->{method} eq 'DELETE' ? [204] : [201, {}, 'location', at('udm') . "$r->{path}/1"] unless $r->{path} =~ /sm-data/ && $r->{method} eq 'GET';
+        return $$sm unless ref $$sm eq 'HASH';
+        return [200, [{ singleNssai => { sst => 1 }, %{ $more // {} }, dnnConfigurations => $$sm }]];
+    };
+}
+sub dnn { my ($type, $up, $down) = @_;
+    return { pduSessionTypes => { defaultSessionType => $type }, sscModes => { defaultSscMode => 'SSC_MODE_1' },
+        sessionAmbr => { uplink => "$up Mbps", downlink => "$down Mbps" }, '5gQosProfile' => { '5qi' => 9, arp => { priorityLevel => 8, preemptCap => 'NOT_PREEMPT', preemptVuln => 'PREEMPTABLE' } } };
+}
+sub with_udm { return (SMF_UDM => 1, UDM_SBI_ADDR => '127.0.0.1', UDM_SBI_PORT => $role{udm}{port}) }
+sub sdm_changes { # the UDM tells that the subscription of a UE has changed
+    my ($s) = @_;
+    my ($r) = grep { $_->{method} eq 'POST' && $_->{json}{monitoredResourceUris}[0] =~ /dnn=$s->{dnn}\b/ } seen('udm', qr{/\Q@{[imsi($s->{ue})]}\E/sdm-subscriptions$});
+    return ask('POST', $r->{json}{callbackReference}, { notifyItems => [{ resourceId => $r->{json}{monitoredResourceUris}[0],
+        changes => [{ op => 'REPLACE', path => '/', newValue => {} }] }] });
+}
+
+sub case_subscription {
+    my $subscribed = { internet => dnn('IPV4', 30, 60), six => dnn('IPV6', 30, 60) };
+    my $sm = $subscribed;
+    role(udm => udm(\$sm));
+    start('', with_udm());
+    my $s = session(1, 5);
+    my ($p) = seen('pcf', qr{/sm-policies$});
+    show(subscribed => outcome($s->{made}), ambr => join('/', map { $p->{json}{subsSessAmbr}{$_} =~ s/ //r } qw(uplink downlink)));
+    show(dnn => outcome(answer(create(2, 5, dnn => 'other'))), type => outcome(answer(create(3, 5, dnn => 'six'))));
+    $sm = undef;
+    my $silent = answer(create(4, 5));
+    $sm = $subscribed;
+    my $again = answer(create(4, 5));
+    show(silent => outcome($silent), again => outcome($again));
+    $sm = [500, { status => 500 }];
+    my $told = sdm_changes($s);
+    run(3);
+    show(notified => $told->{status}, session => there($s), upf => at_upf());
+    my ($put, $delete) = map { my $m = $_; scalar grep { $_->{method} eq $m } seen('udm', qr{/smf-registrations/}) } qw(PUT DELETE);
+    show(sessions => at_upf(), registrations => $put - $delete);
+}
+
+sub case_admission {
+    my $free = { map { $_ => dnn('IPV4', 30, 60) } qw(internet ims other) };
+    my ($sm, $more) = ($free, {});
+    role(udm => sub { udm(\$sm, $more)->(@_) });
+    start("  session:\n    - {subnet: 10.45.0.0/16, gateway: 10.45.0.1, dnn: internet}\n    - {subnet: 10.46.0.0/16, gateway: 10.46.0.1, dnn: ims}\n", with_udm());
+    my ($a, $b) = (session(1, 5), session(1, 6, dnn => 'ims'));
+    show(internet => $a->{n4}{ue}, ims => $b->{n4}{ue}, other => outcome(answer(create(1, 7, dnn => 'other'))));
+    $more = { odbPacketServices => 'ALL_PACKET_SERVICES' };
+    my $since = now;
+    my $told = sdm_changes($a);
+    sdm_changes($b);
+    run(3);
+    my @commands = sort map { nas(n1_of($_)) } to_ue(1, $since);
+    for ($a, $b) { ran_sends($_->{ref}, 'PDU_RES_REL_RSP', "\0"); ue_sends($_->{ref}, $_->{psi}, 0, 0xD4) }
+    run(2);
+    show(barred => $told->{status}, commands => join(',', @commands), upf => at_upf(), create => outcome(answer(create(1, 8))));
+    $more = {};
+    show(unbarred => outcome(answer(create(1, 8))));
+}
+
+# The Security Indication (IE 138) of a PDU Session Resource Setup Request Transfer.
+sub indication { my ($transfer) = @_;
+    return 'none' unless defined $transfer;
+    return $transfer =~ /\0\x8A\0(.)/s ? unpack 'H*', substr $transfer, $+[0], ord $1 : 'absent';
+}
+sub case_up_security {
+    start("  up_security:\n    - {dnn: ims, integrity: required, confidentiality: required}\n");
+    my $s = session(1, 5, dnn => 'ims');
+    show(create => indication($s->{made}{part}{n2SmInfo}), other_dnn => indication(session(2, 5)->{made}{part}{n2SmInfo}),
+        no_integrity => outcome(answer(create(3, 5, dnn => 'ims', n1 => n1(5, 1, 0xC1, 1, 1, 0x91)))));
+    answer(update($s->{ref}, { upCnxState => 'DEACTIVATED' }));
+    my $r = answer(update($s->{ref}, { upCnxState => 'ACTIVATING' }));
+    show(service_request => indication($r->{part}{n2SmInfo}));
+    # The gNB: "UP integrity protection not possible" (radioNetwork 37).
+    my $since = now;
+    $r = ran_sends($s->{ref}, 'PDU_RES_SETUP_FAIL', "\x01\x28");
+    run(3);
+    show(refused => $r->{status}, n1 => join(',', nas($r->{part}{n1SmMsg}), map { nas(n1_of($_)) } to_ue(1, $since)));
+}
+
+sub case_modification {
+    start();
+    # The AMF names the N2 information it expects for the one, and not for the other.
+    my %asked = (named => { n2SmInfoType => 'PDU_RES_MOD_REQ' }, unnamed => {});
+    my %s = (named => session(1, 5), unnamed => session(2, 5));
+    my ($since, %r) = now;
+    $r{$_} = answer(update($s{$_}{ref}, $asked{$_}, n1SmMsg => n1(5, 9, 0xC9))) for sort keys %s;
+    run(20, sub { to_ue(1, $since) && to_ue(2, $since) });
+    my (%again, %done);
+    ($again{$_}) = to_ue($s{$_}{ue}, $since) for keys %s;
+    $done{$_} = ue_sends($s{$_}{ref}, 5, 9, 0xCC)->{status} for sort keys %s;
+    run(18);
+    for (sort keys %s) {
+        my $m = $again{$_};
+        show(n2_type => $_, command => nas($r{$_}{part}{n1SmMsg}), again_after => $m ? sprintf('%.0f', $m->{at} - $r{$_}{done}) : 'never',
+            same => $m && n1_of($m) eq ($r{$_}{part}{n1SmMsg} // '') ? 'yes' : 'no', n2 => $m && keys %{ $m->{part} } == 2 ? 'yes' : 'no',
+            complete => $done{$_}, sent => scalar(my @all = to_ue($s{$_}{ue}, $since)));
+    }
+    my $s = $s{named};
+    release($s{unnamed});
+    my $command = ue_sends($s->{ref}, 5, 10, 0xD1);
+    my $ignored = ue_sends($s->{ref}, 5, 11, 0xC9);
+    my $end = ue_sends($s->{ref}, 5, 10, 0xD4);
+    ran_sends($s->{ref}, 'PDU_RES_REL_RSP', "\0");
+    run(2);
+    show(release => nas($command->{part}{n1SmMsg}), modification => $ignored->{status} . '/' . nas($ignored->{part}{n1SmMsg}), complete => $end->{status},
+        session => there($s), upf => at_upf());
+}
+
+sub case_failed_activation {
+    start();
+    my $s = session(1, 5);
+    answer(update($s->{ref}, { upCnxState => 'DEACTIVATED' }));
+    answer(update($s->{ref}, { upCnxState => 'ACTIVATING' }));
+    $upf{psa}{drop}{52} = 1;
+    my $r = answer(update($s->{ref}, { n2SmInfoType => 'PDU_RES_SETUP_RSP' }, n2SmInfo => setup_response(0x30001)), 60);
+    my $since = now;
+    $upf{psa}{drop} = {};
+    run(60, sub { got('psa', 5, $since) }); # the SMF has given the association up
+    run(1);
+    show(failed => $r->{status}, state => $r->{json}{upCnxState});
+    $since = now;
+    downlink_data($upf{psa}, $s->{n4});
+    run(5, sub { $upf{psa}{reported} && to_ue(1, $since) });
+    show(report => $upf{psa}{reported}, paged => scalar(to_ue(1, $since)));
+    answer(update($s->{ref}, { upCnxState => 'ACTIVATING' }));
+    $r = ran_sends($s->{ref}, 'PDU_RES_SETUP_RSP', setup_response(0x30002));
+    show(next => $r->{status}, state => $r->{json}{upCnxState}, tunnel => $s->{n4}{far}{2}{peer});
+}
+
+sub case_ran_refusal {
+    start();
+    my $s = session(1, 5);
+    my $qer = sub { join ',', map { $_->{mbr} } grep { $_->{mbr} } map { $s->{n4}{qer}{$_} } sort keys %{ $s->{n4}{qer} } };
+    my ($before, $since) = ($qer->(), now);
+    pcf_decides($s, decision(10, 20));
+    run(3, sub { to_ue(1, $since) });
+    my $during = $qer->();
+    my $r = ran_sends($s->{ref}, 'PDU_RES_MOD_FAIL', "\0\0");
+    run(20);
+    show(before => $before, during => $during, refused => $r->{status}, after => $qer->(), commands => scalar(to_ue(1, $since)));
+}
+
+# A rule on the default flow for what comes from one address, with its gate closed and open.
+sub case_pcc_gate {
+    start();
+    my $s = session(1, 5);
+    my $gates = sub { my ($n4) = $s->{n4}; join ',', map { my $p = $_; map { "$p-" . ($n4->{qer}{$_}{gate} // 'none') } @{ $n4->{pdr}{$p} } } grep { $_ > 2 } sort { $a <=> $b } keys %{ $n4->{pdr} } };
+    my $decide = sub { my ($status, $direction, $since) = (@_, now);
+        my $r = pcf_decides($s, { pccRules => { p1 => { pccRuleId => 'p1', precedence => 20, refTcData => ['t1'], refQosData => ['q1'],
+                flowInfos => [{ flowDescription => 'permit out ip from 192.0.2.1 to assigned', flowDirection => $direction }] } },
+            traffContDecs => { t1 => { tcId => 't1', flowStatus => $status } },
+            qosDecs => { q1 => { qosId => 'q1', '5qi' => 9, maxbrDl => '5 Mbps', maxbrUl => '5 Mbps', arp => { priorityLevel => 8, preemptCap => 'NOT_PREEMPT', preemptVuln => 'PREEMPTABLE' } } },
+            policyCtrlReqTriggers => ['SUCC_RES_ALLO'], lastReqRuleData => [{ refPccRuleIds => ['p1'], reqData => ['SUCC_RES_ALLO'] }] });
+        run(3);
+        my @told = map { my $j = $_->{json}; join '+', @{ $j->{repPolicyCtrlReqTriggers} || [] }, map { "$_->{ruleStatus}:" . ($_->{failureCode} // '') . ':' . join('/', @{ $_->{pccRuleIds} }) } @{ $j->{ruleReports} || [] } } seen('pcf', qr{/update$}, $since);
+        my @answered = ref $r->{json} eq 'ARRAY' ? map { map { "$_->{ruleStatus}:" . ($_->{failureCode} // '') } @{ $_->{ruleReports} || [] } } @{ $r->{json} } : ();
+        show(status => $status, direction => $direction, notify => $r->{status}, answer => join(',', @answered) || 'none', gates => $gates->(), pcf => join(',', @told) || 'none');
+    };
+    $decide->('DISABLED', 'DOWNLINK');
+    $decide->('ENABLED', 'DOWNLINK');
+    $decide->('DISABLED', 'BIDIRECTIONAL');
+}
+
+sub case_iupf_unanswered {
+    upf('iupf', '127.0.0.2');
+    start("  intermediate_upf:\n    pfcp: 127.0.0.1:$upf{iupf}{port}\n");
+    run(10, sub { $upf{iupf}{associated} });
+    # With a session that stays, the SMF asks the I-UPF to keep its sessions when it is back.
+    my $stays = session(9, 5);
+    $upf{iupf}{mute}{50} = 1;
+    my $s = answer(create(1, 5), 60);
+    show(create => outcome($s), after => sprintf('%.0f', $s->{done} - $s->{at}), n3 => gnb_sends_to($s), iupf => at_upf('iupf'), gauges => $N4_GAUGES->());
+    $upf{iupf}{mute} = {};
+    run(60, sub { at_upf('iupf') == 1 && $N4_GAUGES->() eq '0/0/0' });
+    show(iupf => at_upf('iupf'), psa => at_upf(), gauges => $N4_GAUGES->());
+    my $next = answer(create(2, 5));
+    show(next => outcome($next), n3 => gnb_sends_to($next), iupf => at_upf('iupf'));
+}
+sub gnb_sends_to { my ($call) = @_; # the UPF that the setup request names
+    my $transfer = $call->{part}{n2SmInfo} // '';
+    return $transfer =~ /\x7F\0\0([\1\2])/ ? { 1 => 'psa', 2 => 'iupf' }->{ ord $1 } : 'none';
+}
+
+sub case_limits {
+    start("global:\n  max:\n    ue: 2\n");
+    my $refused = sub { metric('smf_limit_refusals_total{limit="ue"}') };
+    # More than the 1024 that an SMF took in its life before #3258.
+    my %outcome;
+    for my $ue (1 .. 1100) {
+        my $made = answer(create($ue, 5));
+        ++$outcome{ outcome($made) };
+        release({ ref => reference($made) }) if $made->{status} eq '201';
+    }
+    show(one_by_one => join(',', map { "$outcome{$_}x$_" } sort keys %outcome), refused => $refused->(), upf => at_upf());
+    my ($first, $second) = (session(1, 5), session(2, 5));
+    show(third => outcome(answer(create(3, 5))), refused => $refused->(), upf => at_upf());
+    release($first);
+    run(5, sub { at_upf() == 1 });
+    show(after_release => outcome(answer(create(3, 5))), refused => $refused->(), other => there($second));
+}
+
+# A UPF of an earlier release has a shorter UP Function Features IE.
+sub case_older_upf {
+    $upf{psa}{features} = "\x10\0";
+    start();
+    my $made = answer(create(1, 5));
+    my ($n4) = got('psa', 50);
+    my @asked = $n4 ? map { ies(ies($_)->{2}[0])->{21} || () } @{ $n4->{ie}{1} } : ();
+    show(associations => scalar(got('psa', 5)), create => outcome($made), f_teid => join(',', map { unpack 'H*', $_->[0] } @asked) || 'none');
+}
+
+sub case_state_file {
+    my $limit = "global:\n  max:\n    ue: 4000\n"; # 16,000 sessions
+    my $ue = 0; # so many sessions, four of each UE
+    my $one_more = sub { ++$ue; return create(1 + int($ue / 4), 5 + $ue % 4) };
+    my $many = sub { # N of them, 20 at a time or all at once -> the times
+        my ($n, $at_once) = @_;
+        my (@open, @took);
+        my $last = $ue + $n;
+        while ($ue < $last || @open) {
+            push @open, $one_more->() while $ue < $last && @open < $at_once;
+            run(60, sub { grep { $_->{done} } @open });
+            for (grep { $_->{done} } @open) { stop('a create failed: ' . outcome($_)) unless ($_->{status} // '') eq '201'; push @took, $_->{done} - $_->{at} }
+            @open = grep { !$_->{done} } @open;
+        }
+        return sort { $a <=> $b } @took;
+    };
+    my @sessions = split /,/, $arg{sessions};
+    my $with = sub { # so many sessions, then 100 creates at once -> the times
+        my ($sessions) = @_;
+        $many->($sessions - $ue, 20) if $sessions > $ue;
+        return $many->(100, 100);
+    };
+    my $writes = sub { map { metric("smf_state_write_duration_seconds_$_") } qw(sum count) };
+    # The control: the same without a state file. This process answers for the PCF, the AMF and
+    # the UPF and has its part in each time.
+    start($limit);
+    my %without = map { $_ => ($with->($_))[94] } @sessions;
+    kill_smf();
+    restart_upf($upf{psa});
+    $upf{psa}{log} = [];
+    $ue = 0;
+    sleep 60 if $sessions[-1] > 5000; # the ports of closed connections are free again
+    unlink $arg{state};
+    start($limit, ARGS => ['--state-file', $arg{state}]);
+    for my $sessions (@sessions) {
+        $many->($sessions - $ue, 20) if $sessions > $ue;
+        my ($sum, $count) = $writes->();
+        my @took = $with->($sessions);
+        my ($sum2, $count2) = $writes->();
+        show(sessions => $sessions, creates => scalar(@took), control => $without{$sessions} < 0.5 ? 'valid' : 'too-slow',
+            p95_without => sprintf('%.3f', $without{$sessions}), p95 => sprintf('%.3f', $took[94]), median => sprintf('%.3f', $took[49]),
+            write => $count2 ne 'none' && $count2 > $count ? sprintf('%.3f', ($sum2 - $sum) / ($count2 - $count)) : 'none', failures => metric('smf_state_write_failures_total'));
+    }
+    my $s = session(5001, 5);
+    my $made = answer(create(5002, 5));
+    kill_smf();
+    my $held = at_upf();
+    launch();
+    my $r = ran_sends(reference($made), 'PDU_RES_SETUP_RSP', setup_response(0x40001));
+    show(after_kill => $r->{status}, retrieve => there({ ref => reference($made) }), upf => at_upf() == $held ? 'same' : 'fewer');
+    # An Xn handover to the gNB 127.0.0.3. The new peer is written within a second or so.
+    $r = ran_sends($s->{ref}, 'PATH_SWITCH_REQ', pack 'H*', '001f7f000003000500010002');
+    my ($n4) = $s->{n4};
+    run(3);
+    kill_smf();
+    open my $f, '<', $arg{state} or stop("no state file: $!");
+    my $state = do { local $/; <$f> };
+    show(path_switch => $r->{status}, tunnel => $n4->{far}{2}{peer}, state_file => $state =~ /\b127\.0\.0\.3\b/ ? 'new' : 'old');
+}
+
+# The stand-ins against each other, without an SMF, for test-scenario.sh.
+sub case_self_test {
+    my %c;
+    my $first = headers(\%c, pack 'H*', '828684418cf1e3c2e5f23a6ba0ab90f4ff'); # RFC 7541 C.4.1, C.4.2
+    my $second = headers(\%c, pack 'H*', '828684be5886a8eb10649cbf');
+    show(huffman => $first->{':authority'}, table => "$second->{':authority'},$second->{'cache-control'}");
+    my $j = json('{"a": [1, {"b": "x\\u002dy\\"z"}], "c": true, "d": null}');
+    show(json => "$j->{a}[1]{b},$j->{c}," . (defined $j->{d} ? 'set' : 'null'), text => text({ b => [1, 'x'], a => \'true' }));
+    role(self => sub { my ($r) = @_; [201, { got => $r->{json}{dnn}, n1 => unpack 'H*', $r->{part}{n1SmMsg} }, 'location', 'x' x 200] });
+    $SBI = $role{self}{port};
+    my $a = answer(create(7, 5, dnn => 'y' x 40000), 5);
+    show(status => $a->{status}, body => length $a->{json}{got}, n1 => $a->{json}{n1}, header => length $a->{headers}{location}, path => (seen('self', qr/./))[0]{path});
+    my $n4 = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $upf{psa}{port}, Proto => 'udp');
+    my $exchange = sub { $n4->send(pfcp(@_)); run(0.3); recv $n4, my $p, 65535, 0; return (unpack('xC', $p), ies(substr $p, unpack('C', $p) & 1 ? 16 : 8)) };
+    my ($type, $ie) = $exchange->(5, undef, 1, ie(60, "\0" . inet_aton('127.0.0.1')) . ie(96, 'time'));
+    show(type => $type, cause => unpack 'C', $ie->{19}[0]);
+    my $rules = ie(1, ie(56, pack 'n', 1), ie(2, ie(21, "\0" x 5), ie(93, "\2", inet_aton('10.45.0.9')))) . ie(7, ie(109, pack 'N', 1), ie(25, "\0"), ie(26, pack 'H*', '000000c35000000186a0'));
+    ($type, $ie) = $exchange->(50, 0, 2, ie(57, pack('CQ>', 2, 77), inet_aton('127.0.0.1')) . $rules);
+    my ($n4s) = values %{ $upf{psa}{session} };
+    show(type => $type, fteid => length ies($ie->{8}[0])->{21}[0], ue => $n4s->{ue}, mbr => $n4s->{qer}{1}{mbr}, cp => $n4s->{cp});
+}
+
+my $run = main->can("case_" . $case =~ tr/-/_/r) or die "no case $case\n";
+$run->();

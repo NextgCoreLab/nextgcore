@@ -7,7 +7,7 @@
 #![allow(unused_imports)]
 #![allow(unused_variables)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// Write back the fields of a working copy that the caller changed (#2291). For each
@@ -136,7 +136,7 @@ impl<T: ?Sized> HealingRwLock<T> {
     }
 }
 
-use crate::session_extensions::Ipv4Pool;
+use crate::address_pools::Ipv4Pools;
 
 // ============================================================================
 // Constants
@@ -823,15 +823,6 @@ pub struct SessionAmbr {
     pub downlink: u64,
 }
 
-/// Security Indication configuration
-#[derive(Debug, Clone, Default)]
-pub struct SecurityIndication {
-    pub integrity_protection_indication: Option<String>,
-    pub confidentiality_protection_indication: Option<String>,
-    pub maximum_integrity_protected_data_rate_uplink: Option<String>,
-    pub maximum_integrity_protected_data_rate_downlink: Option<String>,
-}
-
 /// Flow direction
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FlowDirection {
@@ -1291,6 +1282,9 @@ pub struct SmfSess {
     pub data_change_subscription: DataChangeSubscription,
     /// UP Connection State
     pub up_cnx_state: UpCnxState,
+    /// `up_cnx_state` is from a snapshot, which can be a second behind the UPF, and
+    /// nothing has set it since.
+    pub up_cnx_restored: bool,
     /// Serving PLMN ID
     pub serving_plmn_id: PlmnId,
     /// Home PLMN ID
@@ -1433,6 +1427,7 @@ impl SmfSess {
             policy_association: PolicyAssociation::default(),
             data_change_subscription: DataChangeSubscription::default(),
             up_cnx_state: UpCnxState::default(),
+            up_cnx_restored: false,
             serving_plmn_id: PlmnId::default(),
             home_plmn_id: PlmnId::default(),
             e_tai: EpsTai::default(),
@@ -1491,6 +1486,27 @@ impl SmfSess {
     /// Check if this is a home-routed roaming session in H-SMF
     pub fn is_home_routed_roaming_in_hsmf(&self) -> bool {
         self.vsmf_pdu_session_uri.is_some()
+    }
+
+    /// Take over what the policy binding says about the session.
+    fn describe(&mut self, b: &PolicyBinding) {
+        self.session_name = Some(b.dnn.clone());
+        self.full_dnn = Some(b.dnn.clone());
+        self.pti = b.pti;
+        self.ue_session_type = b.pdu_session_type;
+        self.ue_ssc_mode = b.ssc_mode;
+        self.s_nssai = SNssai {
+            sst: b.sst,
+            sd: b
+                .sd
+                .as_deref()
+                .and_then(|s| u32::from_str_radix(s, 16).ok()),
+        };
+        self.sm_context_status_uri = b.sm_context_status_uri.clone();
+        self.session_ambr = SessionAmbr {
+            uplink: b.ambr_ul_bps,
+            downlink: b.ambr_dl_bps,
+        };
     }
 
     /// Set IPv4 address
@@ -1745,6 +1761,9 @@ pub struct PolicyBinding {
     /// Kept so a re-activation (`upCnxState: ACTIVATING`, TS 29.502 §5.2.2.3.2.2)
     /// can rebuild the same PDUSessionResourceSetupRequestTransfer (#518).
     pub arp_priority_level: u8,
+    /// #2666: the user plane security the NG-RAN is told, decided at the establishment.
+    /// `None` when there is no policy, and in an older snapshot.
+    pub up_security: Option<crate::up_security::Enforcement>,
     /// Authorized session AMBR (bps)
     pub ambr_ul_bps: u64,
     pub ambr_dl_bps: u64,
@@ -2056,6 +2075,7 @@ impl PolicyBinding {
             // TS 23.501 §5.7.2.2's lowest ordinary priority: what an absent value
             // in an older snapshot most plausibly was.
             arp_priority_level: 8,
+            up_security: None,
             ambr_ul_bps: 0,
             ambr_dl_bps: 0,
             // #2313: written before it existed, when no PCC rule was held anyway.
@@ -2091,6 +2111,78 @@ impl PolicyBinding {
             ue_unreachable: None,
         }
     }
+}
+
+/// The durable state, as written to the state file ([`SmfContext::set_state_file`]).
+///
+/// `BTreeMap`, not `HashMap`: a `HashMap` iterates in a different order on every process,
+/// so the file would change wholesale on each write and a diff would never show which
+/// record changed.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Snapshot {
+    version: u64,
+    pfcp_sessions: BTreeMap<String, u64>,
+    policy_bindings: BTreeMap<String, PolicyBinding>,
+    ipv4_allocations: Vec<Ipv4Addr>,
+    #[serde(rename = "cpN4Seids")]
+    cp_n4_seids: BTreeMap<String, u64>,
+    far_peers: BTreeMap<String, BTreeMap<u32, FarPeer>>,
+    session_upfs: BTreeMap<String, String>,
+    iupf_legs: BTreeMap<String, crate::iupf::IupfLeg>,
+    upf_ul_endpoints: BTreeMap<String, UplinkEndpoint>,
+    failed_up_paths: BTreeMap<String, u64>,
+    boot_epoch: u64,
+    /// #1875: the release-side cleanups still owed a peer, so a restart does not forget
+    /// them.
+    pending_cleanups: Vec<crate::reconcile::Cleanup>,
+    /// #2658: the N4 sessions a UPF may still have, and the addresses held for them. The
+    /// process's records, so the global context's.
+    #[serde(rename = "pendingN4Deletions")]
+    pending_n4_deletions: Vec<crate::n4_release::Pending>,
+}
+
+/// A UPF's N3 uplink F-TEID.
+#[derive(serde::Serialize)]
+struct UplinkEndpoint {
+    teid: u32,
+    addr: Ipv4Addr,
+}
+
+/// A snapshot and where it goes, so that it is written without the context.
+struct StateToWrite {
+    started: std::time::Instant,
+    number: u64,
+    doc: Snapshot,
+    store: Arc<nextgcore_core::state_store::StateStore>,
+    /// The number of the last one written.
+    last_written: Arc<std::sync::Mutex<u64>>,
+}
+
+impl StateToWrite {
+    /// Write it, unless a newer one has been (#1150 review m2).
+    fn write(self) -> Result<(), nextgcore_core::state_store::StateStoreError> {
+        let mut last = self.last_written.lock().unwrap_or_else(|e| e.into_inner());
+        if *last > self.number {
+            return Ok(());
+        }
+        let result = self.store.persist_compact(&self.doc);
+        if result.is_ok() {
+            *last = self.number;
+        }
+        crate::state_writer::observe(self.started.elapsed(), result.is_err());
+        result
+    }
+}
+
+/// Write the global context's state: the snapshot under its read lock, the write without.
+pub(crate) fn write_global_state() -> Result<(), String> {
+    let handle = smf_self();
+    let state = handle
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .state_to_write();
+    state.map_or(Ok(()), |s| s.write().map_err(|e| e.to_string()))
 }
 
 /// How long a [`SmfContext::persist_soon`] waits, gathering changes, before it writes.
@@ -2179,8 +2271,8 @@ pub struct SmfContext {
     pub p_cscf6_index: usize,
     /// MTU to advertise in PCO
     pub mtu: u16,
-    /// Security indication configuration
-    pub security_indication: SecurityIndication,
+    /// #2666: `smf.up_security`, checked.
+    pub up_security: Vec<crate::up_security::LocalPolicy>,
 
     // Lists
     /// SMF UE list (by pool ID)
@@ -2247,7 +2339,7 @@ pub struct SmfContext {
     max_num_of_bearer: usize,
 
     /// Bitmap-based IPv4 address pool (10.45.0.0/16)
-    pub ipv4_pool: Ipv4Pool,
+    pub ipv4_pool: Ipv4Pools,
 
     /// Counter for allocating GTPv1 TEIDs on the Gn interface
     pub gn_teid_counter: AtomicU32,
@@ -2320,8 +2412,11 @@ pub struct SmfContext {
     pub persist_pending: std::sync::atomic::AtomicBool,
     /// Snapshot writes this context made: the coalescing's observable (#1075).
     pub persist_writes: std::sync::atomic::AtomicU64,
-    /// Serialises taking a snapshot with writing it (#1150 review m2).
-    persist_lock: std::sync::Mutex<()>,
+    /// The number of the last snapshot written, locked during a write, so an older one is
+    /// not written over a newer one (#1150 review m2).
+    last_written: Arc<std::sync::Mutex<u64>>,
+    /// The number of the last snapshot taken.
+    snapshots: std::sync::atomic::AtomicU64,
     /// Whether this is the process-global context, the one a scheduled write flushes.
     /// A context of its own (a test's) persists at once instead.
     is_global: bool,
@@ -2348,7 +2443,7 @@ pub struct SmfContext {
     /// `StateStore` rather than the `read_snapshot`/`write_snapshot` free
     /// functions: it enforces "never overwrite a snapshot you could not read"
     /// internally, and a new adopter has no reason to take that on manually.
-    state: nextgcore_core::state_store::StateStore,
+    state: Arc<nextgcore_core::state_store::StateStore>,
 }
 
 /// A session the SMF restored but cannot actually serve, because the record that
@@ -2413,7 +2508,7 @@ impl SmfContext {
             p_cscf_index: 0,
             p_cscf6_index: 0,
             mtu: 0,
-            security_indication: SecurityIndication::default(),
+            up_security: Vec::new(),
             smf_ue_list: RwLock::new(HashMap::new()),
             sess_list: RwLock::new(HashMap::new()),
             bearer_list: RwLock::new(HashMap::new()),
@@ -2438,7 +2533,7 @@ impl SmfContext {
             max_num_of_ue: 0,
             max_num_of_sess: 0,
             max_num_of_bearer: 0,
-            ipv4_pool: Ipv4Pool::default_pool(),
+            ipv4_pool: Ipv4Pools::default(),
             gn_teid_counter: AtomicU32::new(1),
             gn_addr: std::env::var("SMF_GN_ADDR")
                 .ok()
@@ -2454,12 +2549,13 @@ impl SmfContext {
             iupf_legs: RwLock::new(HashMap::new()),
             persist_pending: std::sync::atomic::AtomicBool::new(false),
             persist_writes: std::sync::atomic::AtomicU64::new(0),
-            persist_lock: std::sync::Mutex::new(()),
+            last_written: Arc::default(),
+            snapshots: std::sync::atomic::AtomicU64::new(0),
             is_global: false,
             unrestorable_sessions: RwLock::new(Vec::new()),
             reactivate_at_boot: RwLock::new(Vec::new()),
             policy_bindings: RwLock::new(HashMap::new()),
-            state: nextgcore_core::state_store::StateStore::disabled(),
+            state: Arc::default(),
         }
     }
 
@@ -2495,7 +2591,10 @@ impl SmfContext {
         // write an empty snapshot over a good one and lose every live session and
         // its address. Disabling first is the only ordering that cannot lose data
         // regardless of what runs next.
-        self.state = nextgcore_core::state_store::StateStore::disabled();
+        // #3232: what the writer thread was asked for and has not taken yet is written
+        // here, for the last time.
+        self.persist_now();
+        self.state = Arc::default();
         self.ue_remove_all();
         self.initialized.store(false, Ordering::SeqCst);
         log::info!("SMF context finalized");
@@ -2533,20 +2632,22 @@ impl SmfContext {
     /// Disarm the state file again (a test that armed one on the global context).
     #[cfg(test)]
     pub(crate) fn clear_state_file_for_test(&mut self) {
-        self.state = nextgcore_core::state_store::StateStore::disabled();
+        self.state = Arc::default();
     }
 
     pub fn set_state_file(&mut self, path: std::path::PathBuf) -> Result<usize, SmfStateError> {
         use nextgcore_core::state_store::{Loaded, StateStore};
-        self.state = StateStore::new(Some(path.clone()));
-        let restored = match self.state.load()? {
+        let mut store = StateStore::new(Some(path.clone()));
+        let loaded = store.load();
+        self.state = Arc::new(store);
+        let restored = match loaded? {
             Loaded::Snapshot(doc) => {
                 let restored = self.restore_from(&doc, &path);
                 if restored.is_err() {
                     // The store is not poisoned (the load itself succeeded), so a
                     // caller that logged and carried on could otherwise overwrite a
                     // snapshot this build cannot fully read. Disable instead.
-                    self.state = StateStore::disabled();
+                    self.state = Arc::default();
                     return restored;
                 }
                 let previous = doc.get("bootEpoch").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -2560,7 +2661,7 @@ impl SmfContext {
         };
         // Written now, not at the first mutation: a crash before any would
         // otherwise let the next incarnation reuse this one's epoch.
-        self.persist();
+        self.persist_now();
         restored
     }
 
@@ -2605,7 +2706,7 @@ impl SmfContext {
     /// That is acceptable: every mutation persists immediately after its guards
     /// drop, so the next write reconciles any skew -- and the alternative risks
     /// wedging the NF, which no amount of snapshot precision is worth.
-    fn snapshot(&self) -> serde_json::Value {
+    fn snapshot(&self) -> Snapshot {
         // Each of these acquires and releases before the next begins.
         // #1178: a poisoned map is read through the poison. Its contents are what the
         // panicking writer left, which is the state the SMF runs on; the empty default
@@ -2688,58 +2789,46 @@ impl SmfContext {
                 })
                 .collect()
         };
-        let upf_ul_endpoints: std::collections::BTreeMap<String, serde_json::Value> =
+        let upf_ul_endpoints: std::collections::BTreeMap<String, UplinkEndpoint> =
             read_through(&self.upf_ul_endpoints, "upf_ul_endpoints")
                 .iter()
                 .filter(|(r, _)| pfcp_sessions.contains_key(*r))
                 .map(|(r, (teid, addr))| {
                     (
                         r.clone(),
-                        serde_json::json!({
-                            "teid": teid,
-                            "addr": Ipv4Addr::from(*addr).to_string(),
-                        }),
+                        UplinkEndpoint {
+                            teid: *teid,
+                            addr: Ipv4Addr::from(*addr),
+                        },
                     )
                 })
                 .collect();
-        // Ascending already (see `Ipv4Pool::allocated_addrs`), and as strings so
+        // Ascending already (see `Ipv4Pools::allocated_addrs`), and as strings so
         // the file is readable by an operator diagnosing a double assignment.
-        let ipv4_allocations: Vec<String> = self
-            .ipv4_pool
-            .allocated_addrs()
-            .into_iter()
-            .map(|a| a.to_string())
-            .collect();
+        let ipv4_allocations = self.ipv4_pool.allocated_addrs();
 
-        // BTreeMap, not HashMap: a HashMap iterates in a different order on every
-        // process, so the file would churn wholesale on each write and a diff
-        // would never show which record actually changed.
-        serde_json::json!({
-            "version": Self::SNAPSHOT_VERSION,
-            "pfcpSessions": pfcp_sessions,
-            "policyBindings": policy_bindings,
-            "ipv4Allocations": ipv4_allocations,
-            "cpN4Seids": cp_n4_seids,
-            "farPeers": far_peers,
-            "sessionUpfs": session_upfs,
-            "iupfLegs": iupf_legs,
-            "upfUlEndpoints": upf_ul_endpoints,
-            "failedUpPaths": read_through(&self.failed_up_paths, "failed_up_paths")
+        Snapshot {
+            version: Self::SNAPSHOT_VERSION,
+            pfcp_sessions,
+            policy_bindings,
+            ipv4_allocations,
+            cp_n4_seids,
+            far_peers,
+            session_upfs,
+            iupf_legs,
+            upf_ul_endpoints,
+            failed_up_paths: read_through(&self.failed_up_paths, "failed_up_paths")
                 .iter()
                 .map(|(k, v)| (k.clone(), *v))
-                .collect::<std::collections::BTreeMap<_, _>>(),
-            "bootEpoch": self.boot_epoch.load(Ordering::SeqCst),
-            // #1875: the release-side cleanups still owed a peer, so a restart does
-            // not forget them.
-            "pendingCleanups": crate::reconcile::snapshot(),
-            // #2658: the N4 sessions a UPF may still have, and the addresses held for them.
-            // The process's records, so the global context's.
-            "pendingN4Deletions": if self.is_global {
+                .collect(),
+            boot_epoch: self.boot_epoch.load(Ordering::SeqCst),
+            pending_cleanups: crate::reconcile::snapshot(),
+            pending_n4_deletions: if self.is_global {
                 crate::n4_release::snapshot()
             } else {
                 Vec::new()
             },
-        })
+        }
     }
 
     /// Restore the three durable concerns.
@@ -2929,10 +3018,11 @@ impl SmfContext {
 
         // #994: absent before it existed; then nothing is known about the restored
         // sessions' GTP-U peers until their next modification, as before.
-        let far_peers: HashMap<String, std::collections::BTreeMap<u32, FarPeer>> = doc
+        let far_peers: Option<HashMap<String, std::collections::BTreeMap<u32, FarPeer>>> = doc
             .get("farPeers")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        self.restore_sessions(&policy_bindings, far_peers.as_ref());
+        let far_peers = far_peers.unwrap_or_default();
         let far_peers: Vec<(u64, std::collections::BTreeMap<u32, FarPeer>)> = far_peers
             .into_iter()
             .filter(|(r, _)| pfcp_sessions.contains_key(r))
@@ -3076,14 +3166,7 @@ impl SmfContext {
         if let Ok(mut map) = self.upf_ul_endpoints.write() {
             map.extend(upf_ul_endpoints);
         }
-        let mut n_addrs = 0usize;
-        for addr in &ipv4_allocations {
-            if self.ipv4_pool.reserve(*addr) {
-                n_addrs += 1;
-            }
-        }
-
-        // #2658: absent before it existed. After the addresses are back in the pool.
+        // #2658: absent before it existed.
         let pending_n4: Vec<crate::n4_release::Pending> = doc
             .get("pendingN4Deletions")
             .and_then(|v| v.as_array())
@@ -3102,6 +3185,27 @@ impl SmfContext {
                 .values()
                 .map(|b| b.ue_ip)
                 .collect();
+        // The addresses go back into their pools before the records hold them.
+        let mut n_addrs = 0usize;
+        let mut outside = Vec::new();
+        for addr in &ipv4_allocations {
+            let used = || {
+                bound.contains(&addr.octets())
+                    || pending_n4.iter().any(|p| p.address == Some(*addr))
+            };
+            if self.ipv4_pool.reserve(*addr) {
+                n_addrs += 1;
+            } else if used() && self.ipv4_pool.keep_outside(*addr) {
+                outside.push(*addr);
+            }
+        }
+        if let (Some(first), Some(last)) = (outside.first(), outside.last()) {
+            log::warn!(
+                "{} restored session(s) have an address outside the configured subnets \
+                 ({first} to {last}); each keeps it until it ends",
+                outside.len()
+            );
+        }
         if self.is_global {
             let in_use = |a: Ipv4Addr| bound.contains(&a.octets());
             crate::n4_release::restore(pending_n4, &self.ipv4_pool, in_use);
@@ -3193,28 +3297,22 @@ impl SmfContext {
 
     /// Whether `smf_seid` is a 5G session's, the kind the snapshot carries.
     ///
-    /// #1075: answered from the SEID itself, not from clones of `pfcp_sessions` and
-    /// `cp_n4_seids`. A SEID minted by [`derive_cp_n4_seid`] (at or above
-    /// [`FIVE_G_CP_SEID_BASE`]) names its reference directly; only the SEIDs a
-    /// session inherited (a version-1 snapshot's, an EPS→5GS handover's EPC one) are
-    /// looked up, among the inherited ones alone.
+    /// Told from the SEID, without a scan of the sessions for each change (#1075): from
+    /// [`FIVE_G_CP_SEID_BASE`] on they are [`derive_cp_n4_seid`]'s, but for those of the
+    /// I-UPF legs, whose peers are not in the snapshot. The reference itself cannot be
+    /// told, as the SEID has only its index (#3237); for a session that is gone this costs
+    /// one write. Below are the SEIDs a session inherited (a version-1 snapshot's, an
+    /// EPS→5GS handover's EPC one), looked up among the inherited ones alone.
     fn is_durable_session_seid(&self, smf_seid: u64) -> bool {
+        if smf_seid >= FIVE_G_CP_SEID_BASE {
+            return !crate::iupf::is_leg_seid(smf_seid);
+        }
         let Ok(sessions) = self.pfcp_sessions.read() else {
             return false;
         };
         let Ok(inherited) = self.cp_n4_seids.read() else {
             return false;
         };
-        if smf_seid >= FIVE_G_CP_SEID_BASE {
-            let reference = (smf_seid & (FIVE_G_CP_SEID_BASE - 1)).to_string();
-            if sessions.contains_key(&reference)
-                && inherited
-                    .get(&reference)
-                    .is_none_or(|&seid| seid == smf_seid)
-            {
-                return true;
-            }
-        }
         inherited
             .iter()
             .any(|(r, &seid)| seid == smf_seid && sessions.contains_key(r))
@@ -3254,12 +3352,16 @@ impl SmfContext {
     }
 
     /// Write the snapshot if a [`Self::persist_soon`] is pending.
-    pub fn flush_pending_persist(&self) {
-        if self
-            .persist_pending
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
+    fn flush_pending_persist(&self) {
+        if self.persist_pending.swap(false, Ordering::AcqRel) {
             self.persist();
+        }
+    }
+
+    /// The same at shutdown, before returning: nothing may be left to a later task.
+    pub fn flush_pending_persist_now(&self) {
+        if self.persist_pending.swap(false, Ordering::AcqRel) {
+            self.persist_now();
         }
     }
 
@@ -3278,18 +3380,43 @@ impl SmfContext {
         if !self.state.is_enabled() {
             return;
         }
-        // #1150 review m2: the snapshot and its write under one lock, so a coalesced
-        // write racing a synchronous one cannot rename an older snapshot over a
-        // newer one (they share the store's temp file).
-        let _writing = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.persist_writes
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let doc = self.snapshot();
-        if let Err(e) = self.state.persist(&doc) {
-            // The session exists in memory but not on disk: the request was
-            // answered and will not survive a restart.
+        // #3232: the global context's is written by a thread of its own, and an async
+        // caller waits for it in `state_writer::written`. Without a runtime (the boot, a
+        // test) nobody could wait: it is written here.
+        let deferred = self.is_global
+            && tokio::runtime::Handle::try_current().is_ok()
+            && crate::state_writer::request();
+        if !deferred {
+            self.persist_now();
+        }
+    }
+
+    /// Write the snapshot before returning, on the calling thread: the boot, the shutdown
+    /// and a context of a test's own.
+    pub(crate) fn persist_now(&self) {
+        if let Err(e) = self.state_to_write().map_or(Ok(()), StateToWrite::write) {
             log::error!("SMF state was NOT persisted: {e}");
         }
+    }
+
+    /// The snapshot, to be written once the caller has released this context. `None`
+    /// without a state file.
+    fn state_to_write(&self) -> Option<StateToWrite> {
+        if !self.state.is_enabled() {
+            return None;
+        }
+        let started = std::time::Instant::now();
+        // Numbered before it is taken, so it has every change that asked for a write
+        // before a snapshot of a lower number was taken.
+        let number = self.snapshots.fetch_add(1, Ordering::SeqCst) + 1;
+        self.persist_writes.fetch_add(1, Ordering::Relaxed);
+        Some(StateToWrite {
+            started,
+            number,
+            doc: self.snapshot(),
+            store: self.state.clone(),
+            last_written: self.last_written.clone(),
+        })
     }
 
     /// Clear the poison of every context map a panic left poisoned (#1178 follow-up),
@@ -3362,47 +3489,91 @@ impl SmfContext {
     // UE Management
     // ========================================================================
 
-    /// Add a new UE by SUPI
-    pub fn ue_add_by_supi(&self, supi: &str) -> Option<SmfUe> {
-        let mut smf_ue_list = self.smf_ue_list.write().ok()?;
-        let mut supi_hash = self.supi_hash.write().ok()?;
-
-        if smf_ue_list.len() >= self.max_num_of_ue {
-            log::error!("Maximum number of UEs [{}] reached", self.max_num_of_ue);
-            return None;
+    /// Whether `held` records fill `max`; then the refusal is counted and logged.
+    fn at_limit(held: usize, max: usize, kind: crate::session_metrics::Limit) -> bool {
+        if held < max {
+            return false;
         }
+        crate::session_metrics::observe_limit(kind);
+        log::error!(
+            "All {max} {} contexts are in use (the limits follow from global.max.ue)",
+            kind.name()
+        );
+        true
+    }
 
+    /// The UE of `supi`, added when there is none. No limit.
+    fn supi_ue_id(
+        &self,
+        ues: &mut HashMap<u64, SmfUe>,
+        supi_hash: &mut HashMap<String, u64>,
+        supi: &str,
+    ) -> u64 {
+        if let Some(id) = supi_hash.get(supi) {
+            return *id;
+        }
         let id = self.next_ue_id.fetch_add(1, Ordering::SeqCst) as u64;
         let mut ue = SmfUe::new(id);
         ue.supi = Some(supi.to_string());
-
         supi_hash.insert(supi.to_string(), id);
-        smf_ue_list.insert(id, ue.clone());
-
-        log::info!("[Added] SMF UE by SUPI [{supi}] (id={id})");
-        Some(ue)
+        ues.insert(id, ue);
+        log::debug!("SMF UE added (id={id})");
+        id
     }
 
-    /// Add a new UE by IMSI
-    pub fn ue_add_by_imsi(&self, imsi: &[u8]) -> Option<SmfUe> {
-        let mut smf_ue_list = self.smf_ue_list.write().ok()?;
-        let mut imsi_hash = self.imsi_hash.write().ok()?;
-
-        if smf_ue_list.len() >= self.max_num_of_ue {
-            log::error!("Maximum number of UEs [{}] reached", self.max_num_of_ue);
-            return None;
+    /// The UE of `imsi`, added when there is none. No limit.
+    fn imsi_ue_id(
+        &self,
+        ues: &mut HashMap<u64, SmfUe>,
+        imsi_hash: &mut HashMap<Vec<u8>, u64>,
+        imsi: &[u8],
+    ) -> u64 {
+        if let Some(id) = imsi_hash.get(imsi) {
+            return *id;
         }
-
         let id = self.next_ue_id.fetch_add(1, Ordering::SeqCst) as u64;
         let mut ue = SmfUe::new(id);
         ue.imsi = imsi.to_vec();
         ue.imsi_bcd = Self::buffer_to_bcd(imsi);
-
         imsi_hash.insert(imsi.to_vec(), id);
-        smf_ue_list.insert(id, ue.clone());
+        ues.insert(id, ue);
+        log::debug!("SMF UE added (id={id})");
+        id
+    }
 
-        log::info!("[Added] SMF UE by IMSI [{}] (id={})", ue.imsi_bcd, id);
-        Some(ue)
+    /// Set the limit of UEs; the one of before.
+    #[cfg(test)]
+    pub(crate) fn set_max_ue_for_test(&mut self, ues: usize) -> usize {
+        std::mem::replace(&mut self.max_num_of_ue, ues)
+    }
+
+    /// Whether there is room for one more session, and for its UE if that is new.
+    fn has_room(&self, sessions: usize, ues: usize, new_ue: bool) -> bool {
+        use crate::session_metrics::Limit;
+        if Self::at_limit(sessions, self.max_num_of_sess, Limit::Session) {
+            return false;
+        }
+        !new_ue || !Self::at_limit(ues, self.max_num_of_ue, Limit::Ue)
+    }
+
+    /// A UE without a session. Tests only: [`Self::sm_context_add`] and
+    /// [`Self::pdn_connection_add`] add a UE with its first session.
+    #[cfg(test)]
+    pub fn ue_add_by_supi(&self, supi: &str) -> Option<SmfUe> {
+        let mut smf_ue_list = self.smf_ue_list.write().ok()?;
+        let mut supi_hash = self.supi_hash.write().ok()?;
+        self.has_room(0, smf_ue_list.len(), true).then_some(())?;
+        let id = self.supi_ue_id(&mut smf_ue_list, &mut supi_hash, supi);
+        smf_ue_list.get(&id).cloned()
+    }
+
+    #[cfg(test)]
+    pub fn ue_add_by_imsi(&self, imsi: &[u8]) -> Option<SmfUe> {
+        let mut smf_ue_list = self.smf_ue_list.write().ok()?;
+        let mut imsi_hash = self.imsi_hash.write().ok()?;
+        self.has_room(0, smf_ue_list.len(), true).then_some(())?;
+        let id = self.imsi_ue_id(&mut smf_ue_list, &mut imsi_hash, imsi);
+        smf_ue_list.get(&id).cloned()
     }
 
     /// Convert binary buffer to BCD string
@@ -3422,27 +3593,21 @@ impl SmfContext {
     }
 
     /// Remove a UE by ID
+    #[cfg(test)]
     pub fn ue_remove(&self, id: u64) -> Option<SmfUe> {
-        // First, remove all sessions for this UE (must be done before acquiring UE locks)
+        let ue = self.ue_find_by_id(id)?;
+        // The record goes with the last session. A UE without one is removed here.
         self.sess_remove_all_for_ue(id);
-
-        // Now remove the UE itself
         let mut smf_ue_list = self.smf_ue_list.write().ok()?;
         let mut supi_hash = self.supi_hash.write().ok()?;
         let mut imsi_hash = self.imsi_hash.write().ok()?;
-
-        if let Some(ue) = smf_ue_list.remove(&id) {
-            if let Some(ref supi) = ue.supi {
+        if smf_ue_list.remove(&id).is_some() {
+            if let Some(supi) = &ue.supi {
                 supi_hash.remove(supi);
             }
-            if !ue.imsi.is_empty() {
-                imsi_hash.remove(&ue.imsi);
-            }
-
-            log::info!("[Removed] SMF UE (id={id})");
-            return Some(ue);
+            imsi_hash.remove(&ue.imsi);
         }
-        None
+        Some(ue)
     }
 
     /// Remove all UEs
@@ -3557,82 +3722,165 @@ impl SmfContext {
     // Session Management
     // ========================================================================
 
-    /// Add a new session by PSI (5GC)
-    pub fn sess_add_by_psi(&self, smf_ue_id: u64, psi: u8) -> Option<SmfSess> {
+    /// Add the session of a new SM context, and its UE if this is its first session.
+    ///
+    /// Both under one set of locks: a UE's record goes with its last session, so a UE
+    /// found first could be gone before its session is added. `None` at a limit; then
+    /// nothing is added.
+    pub fn sm_context_add(&self, supi: &str, psi: u8) -> Option<SmfSess> {
         let mut sess_list = self.sess_list.write().ok()?;
         let mut smf_n4_seid_hash = self.smf_n4_seid_hash.write().ok()?;
         let mut s5c_teid_hash = self.s5c_teid_hash.write().ok()?;
         let mut smf_ue_list = self.smf_ue_list.write().ok()?;
+        let mut supi_hash = self.supi_hash.write().ok()?;
 
-        if sess_list.len() >= self.max_num_of_sess {
-            log::error!(
-                "Maximum number of sessions [{}] reached",
-                self.max_num_of_sess
-            );
-            return None;
-        }
-
-        let id = self.next_sess_id.fetch_add(1, Ordering::SeqCst) as u64;
-        let index = self.sess_index.fetch_add(1, Ordering::SeqCst) as u32;
-        let n4_seid = self.next_n4_seid_with_teid(&s5c_teid_hash);
-
-        let mut sess = SmfSess::new(id, index, smf_ue_id);
+        let new_ue = !supi_hash.contains_key(supi);
+        self.has_room(sess_list.len(), smf_ue_list.len(), new_ue)
+            .then_some(())?;
+        let ue_id = self.supi_ue_id(&mut smf_ue_list, &mut supi_hash, supi);
+        let mut sess = self.new_session(&s5c_teid_hash, ue_id);
         sess.psi = psi;
-        sess.smf_n4_seid = n4_seid;
-        sess.smf_n4_teid = n4_seid as u32;
-        sess.sm_context_ref = Some(mint_sm_context_ref(index));
-        sess.charging.id = index;
+        sess.sm_context_ref = Some(mint_sm_context_ref(sess.index));
 
-        smf_n4_seid_hash.insert(n4_seid, id);
-        s5c_teid_hash.insert(sess.smf_n4_teid, id);
-        sess_list.insert(id, sess.clone());
-
-        // Add session ID to UE
-        if let Some(ue) = smf_ue_list.get_mut(&smf_ue_id) {
-            ue.sess_ids.push(id);
-        }
-
-        log::debug!("[ue_id={smf_ue_id}, psi={psi}] SMF session added (id={id}, seid={n4_seid})");
+        smf_n4_seid_hash.insert(sess.smf_n4_seid, sess.id);
+        s5c_teid_hash.insert(sess.smf_n4_teid, sess.id);
+        let ue = smf_ue_list.get_mut(&ue_id)?;
+        ue.sess_ids.push(sess.id);
+        sess_list.insert(sess.id, sess.clone());
+        log::debug!("[psi={psi}] SMF session added (id={})", sess.id);
         Some(sess)
     }
 
-    /// Add a new session by APN (EPC)
-    pub fn sess_add_by_apn(&self, smf_ue_id: u64, apn: &str, rat_type: u8) -> Option<SmfSess> {
+    /// The same for a PDN connection on S5/S8.
+    pub fn pdn_connection_add(
+        &self,
+        imsi: &[u8],
+        apn: &str,
+        rat_type: u8,
+    ) -> Option<(SmfUe, SmfSess)> {
         let mut sess_list = self.sess_list.write().ok()?;
         let mut smf_n4_seid_hash = self.smf_n4_seid_hash.write().ok()?;
         let mut s5c_teid_hash = self.s5c_teid_hash.write().ok()?;
         let mut smf_ue_list = self.smf_ue_list.write().ok()?;
+        let mut imsi_hash = self.imsi_hash.write().ok()?;
 
-        if sess_list.len() >= self.max_num_of_sess {
-            log::error!(
-                "Maximum number of sessions [{}] reached",
-                self.max_num_of_sess
-            );
-            return None;
-        }
-
-        let id = self.next_sess_id.fetch_add(1, Ordering::SeqCst) as u64;
-        let index = self.sess_index.fetch_add(1, Ordering::SeqCst) as u32;
-        let n4_seid = self.next_n4_seid_with_teid(&s5c_teid_hash);
-
-        let mut sess = SmfSess::new(id, index, smf_ue_id);
+        let new_ue = !imsi_hash.contains_key(imsi);
+        self.has_room(sess_list.len(), smf_ue_list.len(), new_ue)
+            .then_some(())?;
+        let ue_id = self.imsi_ue_id(&mut smf_ue_list, &mut imsi_hash, imsi);
+        let mut sess = self.new_session(&s5c_teid_hash, ue_id);
         sess.epc = true;
         sess.session_name = Some(apn.to_string());
         sess.gtp_rat_type = rat_type;
-        sess.smf_n4_seid = n4_seid;
-        sess.smf_n4_teid = n4_seid as u32;
+
+        smf_n4_seid_hash.insert(sess.smf_n4_seid, sess.id);
+        s5c_teid_hash.insert(sess.smf_n4_teid, sess.id);
+        let ue = smf_ue_list.get_mut(&ue_id)?;
+        ue.sess_ids.push(sess.id);
+        let ue = ue.clone();
+        sess_list.insert(sess.id, sess.clone());
+        log::debug!("[apn={apn}] SMF session added (id={})", sess.id);
+        Some((ue, sess))
+    }
+
+    /// A session's record with identifiers of its own.
+    fn new_session(&self, s5c_teid_hash: &HashMap<u32, u64>, ue_id: u64) -> SmfSess {
+        let index = self.sess_index.fetch_add(1, Ordering::SeqCst) as u32;
+        self.session_with_index(s5c_teid_hash, ue_id, index)
+    }
+
+    fn session_with_index(
+        &self,
+        s5c_teid_hash: &HashMap<u32, u64>,
+        ue_id: u64,
+        index: u32,
+    ) -> SmfSess {
+        let id = self.next_sess_id.fetch_add(1, Ordering::SeqCst) as u64;
+        let mut sess = SmfSess::new(id, index, ue_id);
+        sess.smf_n4_seid = self.next_n4_seid_with_teid(s5c_teid_hash);
+        sess.smf_n4_teid = sess.smf_n4_seid as u32;
         sess.charging.id = index;
+        sess
+    }
 
-        smf_n4_seid_hash.insert(n4_seid, id);
-        s5c_teid_hash.insert(sess.smf_n4_teid, id);
-        sess_list.insert(id, sess.clone());
-
-        // Add session ID to UE
-        if let Some(ue) = smf_ue_list.get_mut(&smf_ue_id) {
-            ue.sess_ids.push(id);
+    /// The UE and session records of the bindings a snapshot had (#3261), which are not
+    /// in it themselves. They count for the limits, and are kept above them.
+    ///
+    /// The user plane is taken as active when the UPF forwards to a GTP-U peer, or when
+    /// the snapshot is from before it had the peers (`far_peers` is `None`).
+    fn restore_sessions(
+        &self,
+        bindings: &HashMap<String, PolicyBinding>,
+        far_peers: Option<&HashMap<String, std::collections::BTreeMap<u32, FarPeer>>>,
+    ) {
+        let (
+            Ok(mut sess_list),
+            Ok(mut smf_n4_seid_hash),
+            Ok(mut s5c_teid_hash),
+            Ok(mut ipv4_hash),
+            Ok(mut smf_ue_list),
+            Ok(mut supi_hash),
+        ) = (
+            self.sess_list.write(),
+            self.smf_n4_seid_hash.write(),
+            self.s5c_teid_hash.write(),
+            self.ipv4_hash.write(),
+            self.smf_ue_list.write(),
+            self.supi_hash.write(),
+        )
+        else {
+            return;
+        };
+        for (reference, b) in bindings {
+            let Some(index) = sm_context_ref_index(reference) else {
+                continue;
+            };
+            let ue_id = self.supi_ue_id(&mut smf_ue_list, &mut supi_hash, &b.supi);
+            let mut sess = self.session_with_index(&s5c_teid_hash, ue_id, index);
+            sess.psi = b.psi;
+            sess.sm_context_ref = Some(reference.clone());
+            sess.describe(b);
+            sess.establishment_accept_sent = true;
+            let forwards = far_peers.is_none_or(|m| {
+                m.get(reference)
+                    .is_some_and(|fars| fars.values().any(|p| p.forwarding))
+            });
+            if forwards {
+                sess.up_cnx_state = UpCnxState::Activated;
+            }
+            sess.up_cnx_restored = true;
+            if b.ue_ip != [0; 4] {
+                let ip = Ipv4Addr::from(b.ue_ip);
+                sess.set_ipv4_addr(ip);
+                ipv4_hash.insert(u32::from(ip), sess.id);
+            }
+            smf_n4_seid_hash.insert(sess.smf_n4_seid, sess.id);
+            s5c_teid_hash.insert(sess.smf_n4_teid, sess.id);
+            if let Some(ue) = smf_ue_list.get_mut(&ue_id) {
+                ue.sess_ids.push(sess.id);
+            }
+            sess_list.insert(sess.id, sess);
         }
+    }
 
-        log::debug!("[ue_id={smf_ue_id}, apn={apn}] SMF session added (id={id}, seid={n4_seid})");
+    /// Add a session to the UE `smf_ue_id`. Tests only, see [`Self::sm_context_add`].
+    #[cfg(test)]
+    pub fn sess_add_by_psi(&self, smf_ue_id: u64, psi: u8) -> Option<SmfSess> {
+        let supi = self.ue_find_by_id(smf_ue_id)?.supi?;
+        self.sm_context_add(&supi, psi)
+    }
+
+    /// Add a PDN connection to the UE `smf_ue_id`, which may be one with a SUPI. Tests
+    /// only, see [`Self::pdn_connection_add`].
+    #[cfg(test)]
+    pub fn sess_add_by_apn(&self, smf_ue_id: u64, apn: &str, rat_type: u8) -> Option<SmfSess> {
+        let mut ue = self.ue_find_by_id(smf_ue_id)?;
+        if ue.imsi.is_empty() {
+            ue.imsi = ue.supi.as_ref()?.as_bytes().to_vec();
+            self.imsi_hash.write().ok()?.insert(ue.imsi.clone(), ue.id);
+            self.ue_update(&ue);
+        }
+        let (_, sess) = self.pdn_connection_add(&ue.imsi, apn, rat_type)?;
         Some(sess)
     }
 
@@ -3655,6 +3903,8 @@ impl SmfContext {
             let mut ipv6_hash = self.ipv6_hash.write().ok()?;
             let mut n1n2message_hash = self.n1n2message_hash.write().ok()?;
             let mut smf_ue_list = self.smf_ue_list.write().ok()?;
+            let mut supi_hash = self.supi_hash.write().ok()?;
+            let mut imsi_hash = self.imsi_hash.write().ok()?;
 
             match sess_list.remove(&id) {
                 Some(sess) => {
@@ -3676,8 +3926,18 @@ impl SmfContext {
                     }
 
                     // Remove session ID from UE
-                    if let Some(ue) = smf_ue_list.get_mut(&sess.smf_ue_id) {
+                    let last = smf_ue_list.get_mut(&sess.smf_ue_id).is_some_and(|ue| {
                         ue.sess_ids.retain(|&sid| sid != id);
+                        ue.sess_ids.is_empty()
+                    });
+                    // #3258: the UE's record goes with its last session.
+                    if last {
+                        if let Some(ue) = smf_ue_list.remove(&sess.smf_ue_id) {
+                            if let Some(supi) = &ue.supi {
+                                supi_hash.remove(supi);
+                            }
+                            imsi_hash.remove(&ue.imsi);
+                        }
                     }
 
                     log::info!("[Removed] SMF session (id={}, psi={})", id, sess.psi);
@@ -3695,6 +3955,7 @@ impl SmfContext {
     }
 
     /// Remove all sessions for a UE
+    #[cfg(test)]
     fn sess_remove_all_for_ue(&self, smf_ue_id: u64) {
         let sess_ids: Vec<u64> = {
             if let Ok(sess_list) = self.sess_list.read() {
@@ -3857,7 +4118,9 @@ impl SmfContext {
             sess.ipv6_prefix,
             sess.paging_n1n2message_location.clone(),
         );
+        let state = sess.up_cnx_state;
         let r = f(sess);
+        sess.up_cnx_restored &= sess.up_cnx_state == state;
         // The id is the key: `f` cannot move the session to another one.
         sess.id = id;
         if ipv4 != sess.ipv4_addr {
@@ -5584,6 +5847,147 @@ mod tests {
         assert!(epc.smf_n4_seid > 0x40, "EPC SEID {:#x}", epc.smf_n4_seid);
     }
 
+    /// #3258: the limits count the UEs that have a session, and a full SMF adds nothing.
+    #[tokio::test]
+    async fn a_place_is_free_again_after_the_ues_last_session_3258() {
+        use crate::session_metrics::value;
+        let _state = PROCESS_STATE_TEST_LOCK.lock().await;
+        let mut ctx = SmfContext::new();
+        ctx.init(2, 3, 8);
+        let refused = |limit| value(&format!("smf_limit_refusals_total{{limit=\"{limit}\"}}"));
+        let before = (refused("ue"), refused("session"));
+        let add = |n: u8, psi| ctx.sm_context_add(&format!("imsi-00101000032580{n}"), psi);
+
+        let first = add(1, 5).expect("the first UE");
+        let second = add(2, 5).expect("the second UE");
+        assert!(add(3, 5).is_none(), "a third UE");
+        let more = add(1, 6).expect("the first UE's second session");
+        assert_eq!(more.smf_ue_id, first.smf_ue_id);
+        assert!(add(2, 6).is_none(), "a fourth session");
+        assert_eq!(
+            (refused("ue"), refused("session")),
+            (before.0 + 1.0, before.1 + 1.0)
+        );
+
+        ctx.sess_remove(first.id);
+        assert!(add(3, 5).is_none(), "the first UE has a session left");
+        ctx.sess_remove(more.id);
+        assert!(ctx.ue_find_by_id(first.smf_ue_id).is_none());
+        assert!(ctx.ue_find_by_supi("imsi-001010000325801").is_none());
+        let third = add(3, 5).expect("the place of the first UE");
+        ctx.sess_remove(second.id);
+        ctx.sess_remove(third.id);
+        assert_eq!(ctx.sess_count(), 0);
+
+        // The same for a PDN connection, known by its IMSI.
+        for n in 0..5 {
+            let pdn = |apn| ctx.pdn_connection_add(&[n; 8], apn, 6);
+            let (ue, first) = pdn("internet").expect("a UE and its session");
+            let (same, second) = pdn("ims").expect("a second session");
+            assert_eq!(same.id, ue.id);
+            ctx.sess_remove(first.id);
+            assert!(ctx.ue_find_by_imsi(&[n; 8]).is_some());
+            ctx.sess_remove(second.id);
+            assert!(ctx.ue_find_by_imsi(&[n; 8]).is_none());
+        }
+    }
+
+    /// #3258: creates and releases for one UE at the same time leave neither a session
+    /// without its UE nor a UE without a session.
+    #[test]
+    fn a_ue_is_there_as_long_as_it_has_a_session_3258() {
+        let mut ctx = SmfContext::new();
+        ctx.init(2, 100, 100);
+        std::thread::scope(|scope| {
+            for psi in 1..=4 {
+                let ctx = &ctx;
+                scope.spawn(move || {
+                    for _ in 0..500 {
+                        let sess = ctx.sm_context_add("imsi-001010000032581", psi).unwrap();
+                        let ue = ctx.ue_find_by_id(sess.smf_ue_id).expect("its UE");
+                        assert!(ue.sess_ids.contains(&sess.id));
+                        ctx.sess_remove(sess.id);
+                    }
+                });
+            }
+        });
+        assert_eq!(ctx.sess_count(), 0);
+        assert!(ctx.smf_ue_list.read().unwrap().is_empty());
+        assert!(ctx.supi_hash.read().unwrap().is_empty());
+    }
+
+    /// #3261: a restored session has its UE and session records again, whatever the
+    /// limits, and its user plane state is what the UPF was last told.
+    #[test]
+    fn a_restored_session_has_its_records_3261() {
+        let path = temp_state_path("records-3261");
+        let bound = |supi, psi, ip| binding(supi, psi, ip, crate::gsm_sm::GsmState::Initial);
+        let peer = |forwarding| serde_json::json!({ "2": { "ip": "10.0.0.7", "access": true, "forwarding": forwarding } });
+        let mut slice = bound("imsi-001010000032611", 6, [10, 45, 0, 8]);
+        (slice.sst, slice.sd) = (2, Some("0000a1".to_string()));
+        let mut doc = serde_json::json!({
+            "version": SmfContext::SNAPSHOT_VERSION,
+            "pfcpSessions": { "7-aa": 0x17u64, "8-bb": 0x18u64, "9-cc": 0x19u64 },
+            "policyBindings": {
+                "7-aa": bound("imsi-001010000032611", 5, [10, 45, 0, 7]),
+                "8-bb": slice,
+                "9-cc": bound("imsi-001010000032612", 5, [10, 45, 0, 9]),
+            },
+            "ipv4Allocations": ["10.45.0.7", "10.45.0.8", "10.45.0.9"],
+            "farPeers": { "7-aa": peer(true), "8-bb": peer(false) },
+        });
+        let restore = |doc: &serde_json::Value| {
+            std::fs::write(&path, serde_json::to_string(doc).unwrap()).unwrap();
+            let mut ctx = SmfContext::new();
+            ctx.init(1, 1, 1);
+            ctx.set_state_file(path.clone()).unwrap();
+            ctx
+        };
+        let ctx = restore(&doc);
+        let sess = |r: &str| ctx.sess_find_by_sm_context_ref(r).expect(r);
+        let states = ["7-aa", "8-bb", "9-cc"].map(|r| sess(r).up_cnx_state);
+        let (up, down) = (UpCnxState::Activated, UpCnxState::Deactivated);
+        assert_eq!(states, [up, down, down]);
+
+        let s = sess("8-bb");
+        assert_eq!(s.session_name.as_deref(), Some("internet"));
+        assert_eq!((s.s_nssai.sst, s.s_nssai.sd), (2, Some(0xa1)));
+        assert_eq!(
+            (s.psi, s.pti, s.ue_session_type, s.ue_ssc_mode),
+            (6, 3, 1, 1)
+        );
+        assert_eq!(s.ipv4_addr, Some(Ipv4Addr::new(10, 45, 0, 8)));
+        assert_eq!(s.session_ambr.downlink, 200_000_000);
+        assert_eq!(
+            s.sm_context_status_uri.as_deref(),
+            Some("http://amf/status")
+        );
+        assert_eq!(s.smf_ue_id, sess("7-aa").smf_ue_id, "one UE for both");
+        let by_ip = ctx.sess_find_by_ipv4(Ipv4Addr::new(10, 45, 0, 8));
+        assert_eq!(by_ip.map(|s| s.id), Some(s.id));
+
+        // They count, and their places and addresses become free.
+        assert_eq!(ctx.sess_count(), 3);
+        assert!(ctx.sm_context_add("imsi-001010000032613", 5).is_none());
+        let ue = s.smf_ue_id;
+        ctx.sess_remove(sess("7-aa").id);
+        assert!(ctx.ue_find_by_id(ue).is_some(), "it has a session left");
+        ctx.sess_remove(s.id);
+        assert!(ctx.ue_find_by_id(ue).is_none());
+        ctx.sess_remove(sess("9-cc").id);
+        assert!(ctx.smf_ue_list.read().unwrap().is_empty());
+        assert!(ctx.ipv4_pool.reserve(Ipv4Addr::new(10, 45, 0, 8)));
+        let new = ctx.sm_context_add("imsi-001010000032613", 5).expect("free");
+        assert!(new.index > 9, "not a restored reference");
+
+        // A file from before it had the peers does not say who is idle.
+        doc.as_object_mut().unwrap().remove("farPeers");
+        let old = restore(&doc);
+        let _ = std::fs::remove_file(&path);
+        let s = old.sess_find_by_sm_context_ref("9-cc").expect("restored");
+        assert_eq!((s.up_cnx_state, s.up_cnx_restored), (up, true));
+    }
+
     /// #718 review n3: EPC sessions are not in the snapshot, so after a crash with
     /// durable state the PGW-U can still hold the previous incarnation's. Each boot
     /// takes a new epoch, written at once, and its EPC SEIDs start inside it, so
@@ -5988,53 +6392,53 @@ mod tests {
             build_create_far, build_session_modification_request, FarParams, PfcpMessageBuilder,
             SessionModificationParams,
         };
-        let path = temp_state_path("far-edits");
-        let accepted = [0u8, 19, 0, 1, 1];
-        let seid = derive_cp_n4_seid("10281");
-        {
-            let ctx = ctx_with_state(&path);
-            ctx.pfcp_sessions
-                .write()
+        // A reference of before #1860, and one as the SMF mints it (#3237).
+        for reference in ["10281".to_string(), mint_sm_context_ref(10282)] {
+            let path = temp_state_path("far-edits");
+            let accepted = [0u8, 19, 0, 1, 1];
+            let seid = derive_cp_n4_seid(&reference);
+            {
+                let ctx = ctx_with_state(&path);
+                ctx.pfcp_sessions.write().unwrap().insert(reference, 0x1028);
+                let far = build_create_far(&FarParams {
+                    far_id: 2,
+                    apply_action: crate::n4_build::apply_action::FORW,
+                    destination_interface: Some(0),
+                    outer_header_creation: Some((0x0100, 0x77, Some([10, 0, 0, 5]), None)),
+                    network_instance: None,
+                });
+                let mut est = PfcpMessageBuilder::new();
+                est.add_tlv(crate::n4_build::pfcp_ie::CREATE_FAR, &far);
+                assert!(ctx.note_far_edits(seid, 50, &est.build(), &accepted));
+                // A handover to the gNB at 10.0.0.6.
+                let moved = build_session_modification_request(&SessionModificationParams {
+                    update_fars_activate: vec![(
+                        2,
+                        0,
+                        Some((0x0100, 0x78, Some([10, 0, 0, 6]), None)),
+                        false,
+                    )],
+                    ..Default::default()
+                });
+                assert!(ctx.note_far_edits(seid, 52, &moved, &accepted));
+                assert!(
+                    !ctx.note_far_edits(seid, 52, &moved, &accepted),
+                    "no change"
+                );
+                // No explicit persist: the edits wrote the snapshot themselves.
+            }
+            let restored = ctx_with_state(&path);
+            let peer = restored
+                .far_peers
+                .read()
                 .unwrap()
-                .insert("10281".to_string(), 0x1028);
-            let far = build_create_far(&FarParams {
-                far_id: 2,
-                apply_action: crate::n4_build::apply_action::FORW,
-                destination_interface: Some(0),
-                outer_header_creation: Some((0x0100, 0x77, Some([10, 0, 0, 5]), None)),
-                network_instance: None,
-            });
-            let mut est = PfcpMessageBuilder::new();
-            est.add_tlv(crate::n4_build::pfcp_ie::CREATE_FAR, &far);
-            assert!(ctx.note_far_edits(seid, 50, &est.build(), &accepted));
-            // A handover to the gNB at 10.0.0.6.
-            let moved = build_session_modification_request(&SessionModificationParams {
-                update_fars_activate: vec![(
-                    2,
-                    0,
-                    Some((0x0100, 0x78, Some([10, 0, 0, 6]), None)),
-                    false,
-                )],
-                ..Default::default()
-            });
-            assert!(ctx.note_far_edits(seid, 52, &moved, &accepted));
-            assert!(
-                !ctx.note_far_edits(seid, 52, &moved, &accepted),
-                "no change"
-            );
-            // No explicit persist: the edits wrote the snapshot themselves.
+                .get(&seid)
+                .and_then(|f| f.get(&2))
+                .copied();
+            assert_eq!(peer.map(|p| p.ip), Some("10.0.0.6".parse().unwrap()));
+            drop(restored);
+            let _ = std::fs::remove_file(&path);
         }
-        let restored = ctx_with_state(&path);
-        let peer = restored
-            .far_peers
-            .read()
-            .unwrap()
-            .get(&seid)
-            .and_then(|f| f.get(&2))
-            .copied();
-        assert_eq!(peer.map(|p| p.ip), Some("10.0.0.6".parse().unwrap()));
-        drop(restored);
-        let _ = std::fs::remove_file(&path);
 
         // The failed paths go into the snapshot and come back.
         let path = temp_state_path("failed-paths");
@@ -6296,6 +6700,47 @@ mod tests {
         };
         assert!(written);
         assert!(!ctx.cp_n4_seids.is_poisoned());
+    }
+
+    /// #2669: a restart with other subnets. A session keeps its address, in a pool or not,
+    /// and the snapshot has it again; an address no session has is not kept.
+    #[test]
+    fn a_session_keeps_its_address_when_the_subnets_change_2669() {
+        let path = temp_state_path("subnets");
+        let lost: Ipv4Addr;
+        let addr = {
+            let ctx = ctx_with_state(&path);
+            let addr = ctx.ipv4_pool.allocate().unwrap();
+            lost = ctx.ipv4_pool.allocate().unwrap();
+            ctx.policy_bindings.write().unwrap().insert(
+                "ref-1".to_string(),
+                binding(
+                    "imsi-001010000026690",
+                    5,
+                    addr.octets(),
+                    crate::gsm_sm::GsmState::Operational,
+                ),
+            );
+            ctx.persist();
+            addr
+        };
+        for _ in 0..2 {
+            let entries = serde_yaml::from_str::<Vec<crate::address_pools::SessionYaml>>(
+                "[{subnet: 10.60.0.0/16}]",
+            );
+            let mut ctx = SmfContext::new();
+            ctx.init(100, 200, 400);
+            let entries = crate::address_pools::parse(&entries.unwrap()).unwrap();
+            ctx.ipv4_pool = Ipv4Pools::new(&entries);
+            ctx.set_state_file(path.clone()).unwrap();
+            assert_eq!(ctx.ipv4_pool.active_count(), 1);
+            let held = ctx.ipv4_pool.allocated_addrs();
+            assert!(held.contains(&addr) && !held.contains(&lost));
+            assert_eq!(ctx.ipv4_pool.allocate(), Some("10.60.0.2".parse().unwrap()));
+            assert!(ctx.ipv4_pool.release("10.60.0.2".parse().unwrap()));
+            ctx.persist();
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     /// The whole point of #191: a session created before a restart, and the

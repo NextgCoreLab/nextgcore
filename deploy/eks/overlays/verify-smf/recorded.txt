@@ -1,0 +1,105 @@
+# What peer.pl said about a real SMF on loopback: CASE, `now` or `before` the fixes, and the line.
+# `before` is nextgcore 5b48d12ea. state-file ran with 20 and 40 sessions, written here as 1000 and
+# 10000: it is for the self-test and no measurement.
+upf-away now release=204 gauges=1/0/1
+upf-away now gauges=0/0/0 deleted=yes other=200
+upf-away before release=204 gauges=none/none/none
+upf-away before gauges=none/none/none deleted=no other=200
+silent-upf now then=heard create=504/EST-REJECT-26 gauges=1/1/1 held=2 after=0/0/0 upf=1 other=200
+silent-upf now again=201/EST-ACCEPT
+silent-upf now then=smf-killed create=504/EST-REJECT-26 gauges=1/1/1 held=2 after=0/0/0 upf=1 other=200
+silent-upf now again=201/EST-ACCEPT
+silent-upf now then=upf-restarted create=504/EST-REJECT-26 gauges=1/1/1 held=2 after=0/0/0 upf=0 other=504
+silent-upf now again=201/EST-ACCEPT
+silent-upf before then=heard create=504/EST-REJECT-26 gauges=none/none/none held=2 after=none/none/none upf=2 other=200
+silent-upf before again=201/EST-ACCEPT
+silent-upf before then=smf-killed create=504/EST-REJECT-26 gauges=none/none/none held=3 after=none/none/none upf=3 other=200
+silent-upf before again=201/EST-ACCEPT
+silent-upf before then=upf-restarted create=504/EST-REJECT-26 gauges=none/none/none held=3 after=none/none/none upf=0 other=504
+silent-upf before again=201/EST-ACCEPT
+stray-complete now answer=200 n1=STATUS-47 session=200 upf=1
+stray-complete before answer=204 n1=none session=404 upf=1
+pcf-ends now ue=connected terminate=204 after=0.0 n1=REL-COMMAND-36 n2=yes session=404 upf=1 told=RELEASED
+pcf-ends now ue=idle terminate=204 after=0.0 n1=REL-COMMAND-36 n2=no session=404 upf=0 told=RELEASED
+pcf-ends before ue=connected terminate=204 after=0.0 n1=none n2=no session=404 upf=1 told=RELEASED
+pcf-ends before ue=idle terminate=204 after=0.0 n1=none n2=no session=404 upf=0 told=RELEASED
+second-create now first=404 second=200 upf=1 old_amf=RELEASED new_amf=0 pcf=1
+second-create now emergency=201/EST-ACCEPT after=2.0 older=504/EST-REJECT-38 upf=2
+second-create before first=200 second=200 upf=2 old_amf= new_amf=0 pcf=0
+second-create before emergency=201/EST-ACCEPT after=0.0 older=201/EST-ACCEPT upf=4
+event-targets now all=201 dnn=201 gpsi=201 slice=201
+event-targets now none=400 group=400
+event-targets now all=EST-5,EST-6,EST-7,REL-5,REL-6,REL-7 dnn=EST-6,REL-6 gpsi=EST-7,REL-7 slice=EST-6,EST-7,REL-6,REL-7
+event-targets now gpsi=msisdn-27182,msisdn-27182 supi=no
+event-targets before all=201 dnn=201 gpsi=201 slice=201
+event-targets before none=201 group=201
+event-targets before all=EST-5,EST-6,EST-7,REL-5,REL-6,REL-7 dnn=EST-5,EST-6,EST-7,REL-5,REL-6,REL-7 gpsi=EST-5,EST-6,EST-7,REL-5,REL-6,REL-7 slice=EST-5,EST-6,EST-7,REL-5,REL-6,REL-7
+event-targets before gpsi=none,none,none,none,none,none supi=yes
+events now create=0.0 create_with_silent_consumer=0.0 heard=EST-2,EST-3,REL-3
+events now once=1 once_after=404 at_once=PDU_SES_EST-5,PDU_SES_EST-5 before_expiry=2 after_expiry=0 short_after=404
+events before create=0.0 create_with_silent_consumer=9.0 heard=EST-2,EST-3,REL-3
+events before once=3 once_after=200 at_once= before_expiry=2 after_expiry=1 short_after=200
+subscription now subscribed=201/EST-ACCEPT ambr=30Mbps/60Mbps
+subscription now dnn=403/EST-REJECT-27 type=403/EST-REJECT-51
+subscription now silent=500/EST-REJECT-38 again=201/EST-ACCEPT
+subscription now notified=204 session=200 upf=2
+subscription now sessions=2 registrations=2
+subscription before subscribed=201/EST-ACCEPT ambr=30Mbps/60Mbps
+subscription before dnn=201/EST-ACCEPT type=201/EST-ACCEPT
+subscription before silent=201/EST-ACCEPT again=201/EST-ACCEPT
+subscription before notified=204 session=200 upf=5
+subscription before sessions=5 registrations=5
+admission now internet=10.45.0.2 ims=10.46.0.2 other=403/EST-REJECT-27
+admission now barred=204 commands=REL-COMMAND-8,REL-COMMAND-8 upf=0 create=403/EST-REJECT-8
+admission now unbarred=201/EST-ACCEPT
+admission before internet=10.45.0.2 ims=10.45.0.3 other=201/EST-ACCEPT
+admission before barred=204 commands= upf=3 create=201/EST-ACCEPT
+admission before unbarred=201/EST-ACCEPT
+up-security now create=602000000097400140 other_dnn=absent no_integrity=403/EST-REJECT-82
+up-security now service_request=602000000097400140
+up-security now refused=200 n1=none,REL-COMMAND-36
+up-security before create=absent other_dnn=absent no_integrity=201/EST-ACCEPT
+up-security before service_request=absent
+up-security before refused=200 n1=none
+modification now n2_type=named command=MOD-COMMAND again_after=16 same=yes n2=yes complete=204 sent=1
+modification now n2_type=unnamed command=MOD-COMMAND again_after=16 same=yes n2=yes complete=204 sent=1
+modification now release=REL-COMMAND-31 modification=204/none complete=204 session=404 upf=0
+modification before n2_type=named command=MOD-COMMAND again_after=never same=no n2=no complete=204 sent=0
+modification before n2_type=unnamed command=MOD-COMMAND again_after=16 same=yes n2=no complete=204 sent=1
+modification before release=REL-COMMAND-31 modification=200/MOD-COMMAND complete=204 session=404 upf=0
+failed-activation now failed=504 state=DEACTIVATED
+failed-activation now report=1 paged=1
+failed-activation now next=200 state=ACTIVATED tunnel=196610:127.0.0.1
+failed-activation before failed=504 state=DEACTIVATED
+failed-activation before report=1 paged=0
+failed-activation before next=200 state=ACTIVATED tunnel=196610:127.0.0.1
+ran-refusal now before=50/100 during=10/20 refused=200 after=50/100 commands=1
+ran-refusal before before=50/100 during=10/20 refused=200 after=10/20 commands=2
+pcc-gate now status=DISABLED direction=DOWNLINK notify=204 answer=none gates=512-1,512-0 pcf=SUCC_RES_ALLO+ACTIVE::p1
+pcc-gate now status=ENABLED direction=DOWNLINK notify=204 answer=none gates=512-0,512-0 pcf=SUCC_RES_ALLO+ACTIVE::p1
+pcc-gate now status=DISABLED direction=BIDIRECTIONAL notify=200 answer=INACTIVE:NF_MAL gates=512-1,512-0 pcf=none
+pcc-gate before status=DISABLED direction=DOWNLINK notify=200 answer=INACTIVE:NF_MAL gates= pcf=none
+pcc-gate before status=ENABLED direction=DOWNLINK notify=204 answer=none gates=512-0,512-0 pcf=none
+pcc-gate before status=DISABLED direction=BIDIRECTIONAL notify=200 answer=ACTIVE:NF_MAL gates=512-0,512-0 pcf=none
+iupf-unanswered now create=201/EST-ACCEPT after=12 n3=psa iupf=2 gauges=1/1/0
+iupf-unanswered now iupf=1 psa=2 gauges=0/0/0
+iupf-unanswered now next=201/EST-ACCEPT n3=iupf iupf=2
+iupf-unanswered before create=201/EST-ACCEPT after=12 n3=psa iupf=2 gauges=none/none/none
+iupf-unanswered before iupf=2 psa=2 gauges=none/none/none
+iupf-unanswered before next=201/EST-ACCEPT n3=iupf iupf=3
+limits now one_by_one=1100x201/EST-ACCEPT refused=0 upf=0
+limits now third=500/EST-REJECT-26 refused=1 upf=2
+limits now after_release=201/EST-ACCEPT refused=1 other=200
+limits before one_by_one=1024x201/EST-ACCEPT,76x500/EST-REJECT-26 refused=none upf=0
+limits before third=201/EST-ACCEPT refused=none upf=3
+limits before after_release=201/EST-ACCEPT refused=none other=200
+older-upf now associations=1 create=201/EST-ACCEPT f_teid=05
+older-upf before associations=2 create=504/EST-REJECT-26 f_teid=none
+state-file now sessions=1000 creates=100 control=valid p95_without=0.042 p95=0.166 median=0.147 write=0.010 failures=0
+state-file now sessions=10000 creates=100 control=valid p95_without=0.041 p95=0.111 median=0.094 write=0.014 failures=0
+state-file now after_kill=200 retrieve=200 upf=same
+state-file now path_switch=200 tunnel=327681:127.0.0.3 state_file=new
+state-file before sessions=1000 creates=100 control=valid p95_without=0.040 p95=3.552 median=2.389 write=none failures=none
+state-file before sessions=10000 creates=100 control=valid p95_without=0.039 p95=5.776 median=3.827 write=none failures=none
+state-file before after_kill=200 retrieve=404 upf=same
+state-file before path_switch=200 tunnel=327681:127.0.0.3 state_file=old

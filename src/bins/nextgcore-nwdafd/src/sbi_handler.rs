@@ -106,7 +106,7 @@ fn request_query_params(request: &SbiRequest) -> HashMap<String, String> {
 }
 
 /// Parse an S-NSSAI JSON object (`{ "sst": <int>, "sd": <hex-string|int> }`).
-fn parse_snssai(v: &serde_json::Value) -> Option<SNssai> {
+pub(crate) fn parse_snssai(v: &serde_json::Value) -> Option<SNssai> {
     let sst = v.get("sst").and_then(|x| x.as_u64())? as u8;
     let sd = v.get("sd").and_then(|x| {
         x.as_u64().or_else(|| {
@@ -149,19 +149,32 @@ fn event_subscription_json(e: &EventSubscription) -> serde_json::Value {
     if !e.snssais.is_empty() {
         obj.insert(
             "snssais".to_string(),
-            serde_json::json!(e
-                .snssais
-                .iter()
-                .map(|s| serde_json::json!({ "sst": s.sst, "sd": s.sd }))
-                .collect::<Vec<_>>()),
+            serde_json::json!(e.snssais.iter().map(SNssai::to_wire).collect::<Vec<_>>()),
         );
+    }
+    for (name, values) in [
+        ("nfInstanceIds", &e.nf_instance_ids),
+        ("nfTypes", &e.nf_types),
+        ("nfSetIds", &e.nf_set_ids),
+    ] {
+        if !values.is_empty() {
+            obj.insert(name.to_string(), serde_json::json!(values));
+        }
+    }
+    for (name, value) in [
+        ("tgtUe", &e.tgt_ue),
+        ("extraReportReq", &e.extra_report_req),
+    ] {
+        if let Some(value) = value {
+            obj.insert(name.to_string(), value.clone());
+        }
     }
     serde_json::Value::Object(obj)
 }
 
 /// The string members of a JSON array property, or empty when the property is
 /// absent, null or not an array of strings.
-fn json_string_array(v: &serde_json::Value, key: &str) -> Vec<String> {
+pub(crate) fn json_string_array(v: &serde_json::Value, key: &str) -> Vec<String> {
     v.get(key)
         .and_then(|x| x.as_array())
         .map(|arr| {
@@ -184,20 +197,17 @@ fn parse_event_filter(raw: Option<&String>) -> Result<EventInfoFilter, String> {
     };
     let v: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| format!("event-filter is not valid EventFilter JSON: {e}"))?;
-    // `nfSetIds` is an alternative to `nfInstanceIds` in TS 29.520 §4.3.2.2.2
-    // that this NWDAF does not resolve (it has no NF-Set membership view), so a
-    // query naming only NF Sets is not narrowed by it. Said out loud rather than
-    // dropped silently — a caller cannot otherwise tell a honoured filter from an
-    // ignored one.
-    if !json_string_array(&v, "nfSetIds").is_empty() {
-        log::warn!(
-            "event-filter.nfSetIds is not honoured by this NWDAF: NF-Set membership is not \
-             tracked, so the query is not narrowed to those sets (TS 29.520 §4.3.2.2.2)"
-        );
-    }
     Ok(EventInfoFilter {
         nf_instance_ids: json_string_array(&v, "nfInstanceIds"),
         nf_types: json_string_array(&v, "nfTypes"),
+        nf_set_ids: json_string_array(&v, "nfSetIds"),
+        snssais: match v.get("snssais").and_then(|x| x.as_array()) {
+            Some(a) => a
+                .iter()
+                .map(|s| parse_snssai(s).ok_or("event-filter.snssais has a wrong S-NSSAI"))
+                .collect::<Result<_, _>>()?,
+            None => Vec::new(),
+        },
         period: None,
     })
 }
@@ -299,9 +309,9 @@ fn parse_target_ue(raw: Option<&String>) -> Result<Option<TargetUeInfo>, String>
 /// Never straddles the present — see [`parse_analytics_target_period`] — so
 /// [`is_statistics`](Self::is_statistics) is a total classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AnalyticsTargetPeriod {
-    start: chrono::DateTime<chrono::Utc>,
-    end: chrono::DateTime<chrono::Utc>,
+pub(crate) struct AnalyticsTargetPeriod {
+    pub(crate) start: chrono::DateTime<chrono::Utc>,
+    pub(crate) end: chrono::DateTime<chrono::Utc>,
 }
 
 impl AnalyticsTargetPeriod {
@@ -320,7 +330,7 @@ impl AnalyticsTargetPeriod {
     }
 
     /// The same period for the analytics engine.
-    fn for_engine(&self, now: chrono::DateTime<chrono::Utc>) -> TargetPeriod {
+    pub(crate) fn for_engine(&self, now: chrono::DateTime<chrono::Utc>) -> TargetPeriod {
         if self.is_statistics(now) {
             TargetPeriod::Statistics(self.observation_window())
         } else {
@@ -458,6 +468,68 @@ fn parse_analytics_target_period(
     };
 
     Ok(Some(AnalyticsTargetPeriod { start, end }))
+}
+
+/// The target period of a subscribed event at `now` (#2885), by the rules of the query.
+fn subscribed_period(
+    extra_report_req: Option<&serde_json::Value>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<AnalyticsTargetPeriod>, (String, &'static str)> {
+    let raw = extra_report_req.map(|v| v.to_string());
+    parse_analytics_target_period(raw.as_ref(), now).map_err(|(detail, cause)| {
+        let cause = match cause {
+            "INVALID_QUERY_PARAM" => "OPTIONAL_IE_INCORRECT",
+            other => other,
+        };
+        (detail.replace("ana-req", "extraReportReq"), cause)
+    })
+}
+
+/// The target period of the report of `e` at `now`. A period that was in the future when
+/// it was subscribed to and has begun is reported from `now` on.
+pub(crate) fn reported_period(
+    e: &EventSubscription,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<AnalyticsTargetPeriod> {
+    let extra = e.extra_report_req.as_ref();
+    match subscribed_period(extra, now) {
+        Ok(period) => period,
+        Err(_) => {
+            let end = extra?.get("endTs")?.as_str()?;
+            let end = chrono::DateTime::parse_from_rfc3339(end).ok()?;
+            Some(AnalyticsTargetPeriod {
+                start: now,
+                end: end.with_timezone(&chrono::Utc),
+            })
+        }
+    }
+}
+
+/// Refuse a subscription to statistics over a period of which nothing is known
+/// (TS 29.520 §4.2.2.2.2).
+fn refuse_without_data(context: &NwdafContext, sub: &AnalyticsSubscription) -> Option<SbiResponse> {
+    let now = chrono::Utc::now();
+    let engine = context.lock_engine();
+    let lacks_data = |e: &EventSubscription| {
+        let given = e.extra_report_req.as_ref();
+        let fixed = given.is_some_and(|v| v.get("endTs").is_some() || v.get("startTs").is_some());
+        let period = reported_period(e, now).map(|p| p.for_engine(now));
+        let filter = EventInfoFilter::from_event_subscription(e, period);
+        fixed
+            && matches!(period, Some(TargetPeriod::Statistics(_)))
+            && compute_event_infos(&engine, e.event, &filter)
+                .as_array()
+                .is_none_or(|a| a.is_empty())
+    };
+    let mut supported = sub.events.iter().filter(|e| e.event.is_supported());
+    supported.any(lacks_data).then(|| {
+        send_error(
+            500,
+            "Internal Server Error",
+            "no data was collected inside the requested analytics target period",
+            Some("UNAVAILABLE_DATA"),
+        )
+    })
 }
 
 /// Handle Nnwdaf_AnalyticsInfo query against an explicit context
@@ -726,10 +798,7 @@ async fn analytics_info_answer(
     //    every AMF/SMF instead would relabel a whole-network figure as that UE's.
     //  * NOTE 5 — "If a list of the NF Instance IDs ... is provided ... the target
     //    UE(s) of the Analytics Reporting need be ignored". So a UE-scoped tgt-ue
-    //    accompanied by event-filter.nfInstanceIds IS served. `nfSetIds` does not
-    //    trigger this exception: it is not resolved to instances (see
-    //    `parse_event_filter`), and serving every instance for an unresolved set
-    //    would be broader than the consumer asked for.
+    //    accompanied by event-filter.nfInstanceIds or nfSetIds IS served.
     //
     // `anyUe`, and an absent tgt-ue, impose no restriction. §4.3.2.2.2 says a
     // NF_LOAD consumer *shall* provide tgt-ue, but that mandate is conditional on
@@ -740,6 +809,7 @@ async fn analytics_info_answer(
         .as_ref()
         .is_some_and(TargetUeInfo::names_specific_ues)
         && filter.nf_instance_ids.is_empty()
+        && filter.nf_set_ids.is_empty()
     {
         log::info!(
             "AnalyticsInfo {}: tgt-ue names specific UEs but this NWDAF holds no \
@@ -1435,6 +1505,31 @@ pub(crate) fn parse_events_subscription(
         };
         let nf_instance_ids = string_array("nfInstanceIds");
         let nf_types = string_array("nfTypes");
+        let nf_set_ids = string_array("nfSetIds");
+
+        // #2892: the NFs that serve a UE are not known here. When the NFs are named the
+        // UE is not needed (TS 23.288 §6.5.1), else the event cannot be served.
+        let tgt_ue = es.get("tgtUe").filter(|v| !v.is_null()).cloned();
+        let raw_ue = tgt_ue.as_ref().map(|v| v.to_string());
+        let target = parse_target_ue(raw_ue.as_ref())
+            .map_err(|detail| (detail.replace("tgt-ue", "tgtUe"), "OPTIONAL_IE_INCORRECT"))?;
+        if event == AnalyticsId::NfLoad
+            && target.is_some_and(|t| t.names_specific_ues())
+            && nf_instance_ids.is_empty()
+            && nf_set_ids.is_empty()
+        {
+            log::info!(
+                "NF_LOAD is subscribed to for the NFs that serve a UE, which are not known; \
+                 reporting it in failEventReports"
+            );
+            unknown_events.push(event.as_str().to_string());
+            continue;
+        }
+
+        let extra_report_req = es.get("extraReportReq").filter(|v| !v.is_null()).cloned();
+        if event.is_supported() {
+            subscribed_period(extra_report_req.as_ref(), chrono::Utc::now())?;
+        }
 
         events.push(EventSubscription {
             event,
@@ -1446,6 +1541,9 @@ pub(crate) fn parse_events_subscription(
             snssais,
             nf_instance_ids,
             nf_types,
+            nf_set_ids,
+            tgt_ue,
+            extra_report_req,
         });
     }
 
@@ -1493,7 +1591,7 @@ pub(crate) fn parse_events_subscription(
 /// `FailureEventInfo { event, failureCode }` (both mandatory per the yaml)
 /// per event this NWDAF cannot serve. Empty when every event is serviceable.
 ///
-/// Three distinct reasons land here, all `UNAVAILABLE_DATA`:
+/// These reasons land here, all `UNAVAILABLE_DATA`:
 ///
 /// - a **recognised** event with no collector in this build (not in
 ///   [`SUPPORTED_EVENTS`]);
@@ -1503,7 +1601,8 @@ pub(crate) fn parse_events_subscription(
 ///   consumer requesting a newer analytics type keeps the events it is entitled
 ///   to. The token is echoed back verbatim, since that is what the consumer
 ///   asked for and `FailureEventInfo.event` is a free-form-capable `NwdafEvent`;
-/// - NF_LOAD with a threshold on a value that is not collected (#2888).
+/// - NF_LOAD with a threshold on a value that is not collected (#2888), or for the NFs
+///   that serve a UE (#2892).
 fn fail_event_reports(sub: &AnalyticsSubscription) -> Vec<serde_json::Value> {
     sub.events
         .iter()
@@ -1592,7 +1691,7 @@ pub async fn handle_subscription_create(request: &SbiRequest, required: bool) ->
 }
 
 /// [`handle_subscription_create`] on a given context.
-fn handle_subscription_create_with_ctx(
+pub(crate) fn handle_subscription_create_with_ctx(
     context: &NwdafContext,
     request: &SbiRequest,
     required: bool,
@@ -1611,6 +1710,9 @@ fn handle_subscription_create_with_ctx(
         Err((detail, cause)) => return send_bad_request(&detail, Some(cause)),
     };
     subscription.owner = owner;
+    if let Some(refused) = refuse_without_data(context, &subscription) {
+        return refused;
+    }
     let echo = events_subscription_echo(&subscription);
 
     match context.add_subscription(subscription) {
@@ -1651,6 +1753,9 @@ pub async fn handle_subscription_update(
 
     let ctx = nwdaf_self();
     let updated = if let Ok(context) = ctx.read() {
+        if let Some(refused) = refuse_without_data(&context, &subscription) {
+            return refused;
+        }
         context.update_subscription(subscription)
     } else {
         false

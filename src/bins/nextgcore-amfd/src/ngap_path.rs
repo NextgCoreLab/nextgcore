@@ -372,6 +372,8 @@ const UE_TIMER_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 /// Non-3GPP access uses 0x02; both match the stored `AmfUe::access_type`.
 const ACCESS_TYPE_3GPP: u8 = 0x01;
 
+/// The AS key after a new authentication on a live connection.
+mod as_rekeying;
 /// The PDU sessions of a UE that moves between AMFs.
 mod context_transfer;
 /// #2816: EAP-AKA', between the UE and the AUSF.
@@ -1642,6 +1644,8 @@ pub struct UeNasContext {
     /// initial NAS message is the one. Like `secure_exchange`, it belongs to the
     /// connection: cleared on a new connection and at release, and not persisted.
     smc_complete_ul_count: Option<u32>,
+    /// #2810: the AS key the gNB has to get after a new authentication on this connection.
+    as_rekeying: as_rekeying::AsRekeying,
     /// #2397: the identity the most recent IDENTITY REQUEST asked for (the 5GS mobile
     /// identity type, SUCI or IMEISV). An IDENTITY RESPONSE is processed only while
     /// T3570 supervises that request and only for that identity (TS 24.501 §5.4.3.4:
@@ -1760,7 +1764,8 @@ impl ReauthRollback {
 /// which an authentication replaces before it succeeds.
 fn take_nas_security_context(to: &mut AmfUe, from: &AmfUe) {
     to.security_context_available = from.security_context_available;
-    to.kamf = from.kamf;
+    // The AS keys stay what they are, and of the K_AMF they are of.
+    to.replace_kamf(from.kamf);
     to.knas_int = from.knas_int;
     to.knas_enc = from.knas_enc;
     to.selected_int_algorithm = from.selected_int_algorithm;
@@ -2023,6 +2028,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
         location_evaluated,
         secure_exchange,
         smc_complete_ul_count,
+        as_rekeying,
         emergency_service_request,
         ..
     } = copy;
@@ -2050,6 +2056,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
     live.location_evaluated = location_evaluated;
     live.secure_exchange = secure_exchange;
     live.smc_complete_ul_count = smc_complete_ul_count;
+    live.as_rekeying = as_rekeying;
     live.emergency_service_request = emergency_service_request;
     live.reauth_rollback = None;
     live.pending_idle_move = None;
@@ -2086,6 +2093,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
     u.abba = c.abba;
     u.abba_len = c.abba_len;
     u.kamf = c.kamf;
+    u.as_kamf = c.as_kamf;
     u.auth_result = c.auth_result;
     u.knas_int = c.knas_int;
     u.knas_enc = c.knas_enc;
@@ -2274,6 +2282,7 @@ impl UeNasContext {
             location_evaluated: None,
             secure_exchange: false,
             smc_complete_ul_count: None,
+            as_rekeying: Default::default(),
             identity_requested: None,
             reauth_rollback: None,
             emergency_service_request: None,
@@ -2646,6 +2655,8 @@ pub struct NgapServer {
     /// answers before it continues with the sessions that answered (#964 review).
     /// `AMF_HANDOVER_PREPARATION_SMF_WAIT_MS`, default 1000.
     ho_preparation_wait: Duration,
+    /// UEs whose gNB gets a new AS key when a running procedure has ended (#2810).
+    waiting_as_keys: std::collections::BTreeSet<u64>,
     /// The same supervision for the PREPARED answers to a target's Acknowledge. Like the
     /// PREPARING wait, it runs before the source has its HANDOVER COMMAND, so the two
     /// together count against the source's TNGRELOCprep (TS 38.413 §8.4.1.2; #978 review
@@ -3522,6 +3533,7 @@ impl NgapServer {
             ho_generation: 0,
             handover_target_release_psis: HashMap::new(),
             handover_cancelled_psis: HashMap::new(),
+            waiting_as_keys: Default::default(),
             ho_preparation_wait: handover_smf_wait_from_env("AMF_HANDOVER_PREPARATION_SMF_WAIT_MS"),
             ho_command_wait: handover_smf_wait_from_env("AMF_HANDOVER_COMMAND_SMF_WAIT_MS"),
             eps_ho_in_flight: HashMap::new(),
@@ -3747,6 +3759,7 @@ impl NgapServer {
         // Send the UE Context Modifications the Nudm_SDM notify handler queued for
         // a changed subscribed UE-AMBR (#1776, TS 23.502 §4.5.1). Dormant when none.
         self.process_ue_ambr_modifications().await;
+        self.process_waiting_as_keys().await;
     }
 
     /// Wait for N2 for up to [`SCTP_RECV_TIMEOUT`], ended early by an off-task SBI
@@ -5220,6 +5233,43 @@ impl NgapServer {
             upd.supported_ta_list.as_ref().map_or(0, |l| l.len())
         );
 
+        // #2689: the association belongs to no gNB whose NG Setup succeeded on it. An
+        // additional association names its gNB here (TS 38.412 §7), but this AMF serves a gNB
+        // on one association, so the update is refused and nothing of it is kept.
+        let set_up = {
+            let mut sessions = self.sessions.write().await;
+            match sessions.get_mut(&association_id) {
+                Some(session) if session.gnb.state.ng_setup_success => true,
+                Some(session) => {
+                    // A refused NG Setup says more about why the association ends (#3141).
+                    if !matches!(session.setup_tried, NgSetupTried::Refused(..)) {
+                        session.setup_tried = NgSetupTried::Additional(upd.global_ran_node_id);
+                    }
+                    false
+                }
+                None => false,
+            }
+        };
+        if !set_up {
+            log::warn!(
+                "RAN Configuration Update on association {association_id}, which has no NG Setup: \
+                 an additional association of a gNB is not supported; sending RAN CONFIGURATION \
+                 UPDATE FAILURE"
+            );
+            if let Some(failure) =
+                crate::ngap_asn1::build_ran_configuration_update_failure_generated(
+                    crate::ngap_types::Cause::Protocol(
+                        crate::ngap_types::CauseProtocol::MessageNotCompatibleWithReceiverState,
+                    ),
+                    None,
+                    &notify,
+                )
+            {
+                self.send_to_association(association_id, &failure).await?;
+            }
+            return Ok(());
+        }
+
         // TS 38.413 §8.7.2: the update carries the gNB's *new* configuration, and
         // the AMF "shall overwrite" the corresponding stored values. Acknowledging
         // without storing was the subtler half of an earlier bug: NG-C looked
@@ -5228,12 +5278,6 @@ impl NgapServer {
         {
             let mut sessions = self.sessions.write().await;
             if let Some(session) = sessions.get_mut(&association_id) {
-                // A refused NG Setup says more about why the association ends (#3141).
-                if !session.gnb.state.ng_setup_success
-                    && !matches!(session.setup_tried, NgSetupTried::Refused(..))
-                {
-                    session.setup_tried = NgSetupTried::Additional(upd.global_ran_node_id);
-                }
                 match upd.supported_ta_list {
                     Some(converted) => {
                         log::info!(
@@ -5258,11 +5302,6 @@ impl NgapServer {
                         session.gnb.gnb_id
                     );
                 }
-            } else {
-                log::warn!(
-                    "RAN Configuration Update from unknown association {association_id}; \
-                     acknowledging but storing nothing"
-                );
             }
         }
         match crate::ngap_asn1::build_ran_configuration_update_acknowledge_generated(&notify) {
@@ -7404,7 +7443,7 @@ impl NgapServer {
         }
 
         log::info!(
-            "[{supi}] UE context transferred from the old AMF at {peer_host}:{peer_port}: \
+            "[UE {amf_ue_ngap_id}] context transferred from the old AMF at {peer_host}:{peer_port}: \
              {} PDU session(s) reported. It is committed, the old AMF told and the sessions \
              and event subscriptions taken over, once the UE is registered here (TS 23.502 \
              §4.2.2.2.2 step 10)",
@@ -7827,7 +7866,10 @@ impl NgapServer {
 
         // §10.2.2.3.1's "implementation defined way". The OS CSPRNG, via the same source
         // `generate_random_tmsi` uses.
-        state.amf_ue.kamf = crate::context::generate_local_kamf();
+        state
+            .amf_ue
+            .replace_kamf(crate::context::generate_local_kamf());
+        state.as_rekeying.new_kamf();
         let knas_int = nextgcore_crypt::kdf::nextgcore_kdf_nas_5gs(
             0x02, // N-NAS-int-alg (TS 33.501 Annex A.8)
             state.amf_ue.selected_int_algorithm,
@@ -8158,7 +8200,8 @@ impl NgapServer {
             &state.amf_ue.abba[..abba_len],
             &confirm.kseaf,
         );
-        state.amf_ue.kamf = kamf;
+        state.amf_ue.replace_kamf(kamf);
+        state.as_rekeying.new_kamf();
 
         // Select NAS algorithms from the UE's replayed capabilities and the
         // AMF-supported set (configured order; default NIA2/NEA2 preference)
@@ -8595,6 +8638,7 @@ impl NgapServer {
                 {
                     return Ok(());
                 }
+                self.as_key_after_security_mode(amf_ue_ngap_id).await;
                 return self
                     .resume_emergency_service_request(
                         association_id,
@@ -8796,6 +8840,7 @@ impl NgapServer {
         }) else {
             return Ok(());
         };
+        self.as_key_after_security_mode(amf_ue_ngap_id).await;
         // #1731: the UE is authenticated and the NAS security context is in use. A context
         // the old AMF transferred for another subscriber goes back now. The UE's own is
         // committed with its registration (`apply_completion`).
@@ -10536,6 +10581,7 @@ impl NgapServer {
         state.initial_context_setup_response_received = false;
         // #2390: no SECURITY MODE COMPLETE on this connection yet.
         state.smc_complete_ul_count = None;
+        state.as_rekeying = Default::default();
         state.amf_ue.nr_tai = crate::context::Tai5gs {
             plmn_id: initial_ue.plmn_id.clone(),
             tac: initial_ue.tac,
@@ -15178,10 +15224,12 @@ impl NgapServer {
         let pdu = crate::ngap_asn1::build_ue_context_modification_request_asn1(
             amf_ue_ngap_id,
             state.ran_ue_ngap_id,
-            ue_ambr,
+            &crate::ngap_asn1::UeContextChange::UeAmbr(ue_ambr.0, ue_ambr.1),
         )
         .ok_or_else(|| anyhow::anyhow!("the UE Context Modification Request did not encode"))?;
         self.send_to_association(state.association_id, &pdu).await?;
+        self.ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| s.as_rekeying.modification_sent());
         log::info!(
             "UE {amf_ue_ngap_id}: UE Context Modification Request sent with UE-AMBR \
              DL {} / UL {} bps (TS 38.413 §8.3.4)",
@@ -15222,6 +15270,9 @@ impl NgapServer {
                         log::warn!("Failed to send ErrorIndication: {e}");
                     }
                 }
+                if let Some(id) = amf_ue_ngap_id {
+                    self.as_key_answered(association_id, id, cause.is_none());
+                }
                 let held = amf_ue_ngap_id
                     .and_then(|id| self.ue_auth_state.get(id))
                     .map(|s| (s.amf_ue.ue_ambr.downlink, s.amf_ue.ue_ambr.uplink));
@@ -15246,6 +15297,9 @@ impl NgapServer {
                      reject ({diagnostics:?}); unsuccessfully terminated (TS 38.413 \
                      §10.3.4.2), handled locally"
                 );
+                if let Some(id) = crate::ngap_asn1::extract_amf_ue_ngap_id(data) {
+                    self.as_key_answered(association_id, id, false);
+                }
                 Ok(())
             }
             Undecodable => {
@@ -21744,6 +21798,7 @@ impl NgapServer {
             }
             state.association_id = association_id;
             state.ran_ue_ngap_id = notify.ran_ue_ngap_id;
+            state.as_rekeying.gnb_changed();
             // #738 review: the UE has ARRIVED on the target, so it is CM-CONNECTED
             // whatever happened to the source leg meanwhile. A source Release Complete
             // that came BEFORE this Notify (a source-raised release mid-execution) was
@@ -21978,6 +22033,7 @@ impl NgapServer {
         // separate target record has served its purpose. Leaving it would keep the
         // relay pointing at the (now serving) gNB after the procedure ended.
         self.handover_target_assoc.remove(&notify.amf_ue_ngap_id);
+        self.waiting_as_keys.insert(notify.amf_ue_ngap_id);
         self.handover_pending_target.remove(&notify.amf_ue_ngap_id);
         Ok(HandoverCompletion {
             sessions_relayed,
@@ -23646,10 +23702,12 @@ impl NgapServer {
                     state.seed_location_baseline();
                     state.ran_ue_ngap_id = req.ran_ue_ngap_id;
                     state.association_id = association_id;
+                    state.as_rekeying.gnb_changed();
                     if let Some(uli) = &req.user_location_info {
                         apply_user_location(&mut state.amf_ue, uli);
                     }
                 });
+                self.waiting_as_keys.insert(amf_ue_ngap_id);
                 // nextgsim#466: an Xn handover produces no HandoverNotify, so this is
                 // the only point at which the AMF becomes aware the UE moved, and
                 // TS 29.518 Table 6.2.6.3.3-1 makes that the LOCATION_REPORT trigger
@@ -24037,6 +24095,7 @@ impl NgapServer {
                 // #2370 review R2 M1: the secure exchange is the connection's.
                 state.secure_exchange = false;
                 state.smc_complete_ul_count = None;
+                state.as_rekeying = Default::default();
                 // #1442: a recommendation from an earlier release is stale; the
                 // Release Complete answering the command below brings the new one.
                 state.amf_ue.recommended_paging.clear();
@@ -28493,6 +28552,7 @@ fn end_ng_connection(
     // (#2390).
     state.secure_exchange = false;
     state.smc_complete_ul_count = None;
+    state.as_rekeying = Default::default();
     state.procedure = RegistrationProcedure::default();
     // #885: the release is a lower layer failure to the NAS procedure running on the
     // connection. Its retransmission would go out under a RAN UE NGAP ID the gNB may have
@@ -28515,6 +28575,8 @@ fn end_ng_connection(
 
 #[cfg(test)]
 mod tests {
+    /// #2810: the AS key after a new authentication on a live connection.
+    mod as_rekeying_tests;
     mod association_loss_tests;
     /// An authentication is of the subscriber whose record it runs on.
     mod authenticated_supi_tests;
@@ -37555,6 +37617,9 @@ mod tests {
         let mut server = test_ngap_server().await;
         let assoc = 9101u64;
         seed_gnb_session(&server, assoc).await;
+        if let Some(session) = server.sessions.write().await.get_mut(&assoc) {
+            session.gnb.state.ng_setup_success = true;
+        }
 
         let update = crate::ngap_types::RanConfigurationUpdate {
             ran_node_name: Some("gnb-renamed".to_string()),
@@ -37591,6 +37656,9 @@ mod tests {
         let mut server = test_ngap_server().await;
         let assoc = 9102u64;
         seed_gnb_session(&server, assoc).await;
+        if let Some(session) = server.sessions.write().await.get_mut(&assoc) {
+            session.gnb.state.ng_setup_success = true;
+        }
 
         let update = crate::ngap_types::RanConfigurationUpdate {
             ran_node_name: Some("renamed-only".to_string()),

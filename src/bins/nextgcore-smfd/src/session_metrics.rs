@@ -68,6 +68,31 @@ pub fn observe_establishment(response: &SbiResponse) {
     FAILURE_CAUSES[slot].fetch_add(1, Ordering::Relaxed);
 }
 
+/// What a full table holds (#3258).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    Ue,
+    Session,
+}
+
+impl Limit {
+    const ALL: [Self; 2] = [Self::Ue, Self::Session];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ue => "ue",
+            Self::Session => "session",
+        }
+    }
+}
+
+static AT_LIMIT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A UE or session was refused because the SMF holds as many as it may.
+pub fn observe_limit(kind: Limit) {
+    AT_LIMIT[kind as usize].fetch_add(1, Ordering::Relaxed);
+}
+
 /// #1874: an establishment dropped by its caller before it was answered.
 pub fn observe_abandoned() {
     ABANDONED.fetch_add(1, Ordering::Relaxed);
@@ -116,6 +141,20 @@ pub fn render(out: &mut String) {
         "Abandoned establishments that had established their session, released because the AMF never received its smContextRef (#1874)",
         get(&ABANDONED_RELEASED),
     );
+    write_header(
+        out,
+        "smf_limit_refusals_total",
+        "counter",
+        "Sessions refused because the SMF holds as many UEs or sessions as global.max.ue allows",
+    );
+    for kind in Limit::ALL {
+        let _ = writeln!(
+            out,
+            "smf_limit_refusals_total{{limit=\"{}\"}} {}",
+            kind.name(),
+            get(&AT_LIMIT[kind as usize])
+        );
+    }
     write_header(
         out,
         "smf_session_failure_cause_total",

@@ -101,16 +101,21 @@ pub async fn spawn(
 }
 
 async fn bind(address: SocketAddr) -> std::io::Result<(UdpSocket, TcpListener)> {
-    let mut attempts = 0;
-    loop {
-        let socket = UdpSocket::bind(address).await?;
-        match TcpListener::bind(socket.local_addr()?).await {
-            Ok(listener) => return Ok((socket, listener)),
-            // The free UDP port that the system chose can be in use for TCP.
-            Err(_) if address.port() == 0 && attempts < 10 => attempts += 1,
-            Err(e) => return Err(e),
+    let mut bound = bind_once(address).await;
+    // The free UDP port that the system chose can be in use for TCP.
+    for _ in 0..10 {
+        if bound.is_ok() || address.port() != 0 {
+            break;
         }
+        bound = bind_once(address).await;
     }
+    bound
+}
+
+async fn bind_once(address: SocketAddr) -> std::io::Result<(UdpSocket, TcpListener)> {
+    let socket = UdpSocket::bind(address).await?;
+    let listener = TcpListener::bind(socket.local_addr()?).await?;
+    Ok((socket, listener))
 }
 
 async fn serve(socket: Arc<UdpSocket>, config: Arc<DnsUdpConfig>) {
