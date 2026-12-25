@@ -4554,7 +4554,7 @@ fn authorize_access_token_for(
         // consumers the producer's allowedOperationsPerNf* name.
         let decisions: Vec<(bool, bool)> = eligible
             .iter()
-            .map(|(p, access)| p.authorizes_scope_for(access, instance, service))
+            .map(|(p, access)| p.allows_scope(access, instance, service))
             .collect();
         any_offered |= decisions.iter().any(|(offered, _)| *offered);
         if !decisions.iter().any(|(_, permitted)| *permitted) {
@@ -4562,7 +4562,7 @@ fn authorize_access_token_for(
         }
         let answers: Vec<(bool, bool)> = acceptors
             .iter()
-            .map(|(p, access)| p.authorizes_scope_for(access, instance, service))
+            .map(|(p, access)| p.allows_scope(access, instance, service))
             .collect();
         let refused_by = |(offered, permitted): &(bool, bool)| *offered && !*permitted;
         // #1828: TS 29.510 Table 6.1.6.2.3-1 NOTE 11 is per producer. A resource scope is

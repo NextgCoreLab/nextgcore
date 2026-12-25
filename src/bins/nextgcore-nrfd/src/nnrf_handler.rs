@@ -329,7 +329,7 @@ impl NfProfile {
     /// type passes the service's effective `allowedXXX` lists
     /// ([`Access`], the rule discovery uses too), for at least one
     /// registered NFService of that name. `access` is the consumer's to this profile.
-    pub fn authorizes_service(&self, access: &Access<'_>, service_name: &str) -> (bool, bool) {
+    pub fn allows_service(&self, access: &Access<'_>, service_name: &str) -> (bool, bool) {
         let offered = self
             .nf_services
             .iter()
@@ -366,7 +366,7 @@ impl NfProfile {
     ///
     /// The scope's service is the part before the first `:` (TS 29.500 §6.7.3),
     /// and the consumer must first pass that service's `allowedXXX` lists
-    /// ([`Self::authorizes_service`]). Then TS 29.510 Table 6.1.6.2.3-1 NOTE 11
+    /// ([`Self::allows_service`]). Then TS 29.510 Table 6.1.6.2.3-1 NOTE 11
     /// decides, per NFService of that name:
     /// - neither `allowedOperationsPerNfType` nor `allowedOperationsPerNfInstance`
     ///   registered: "the NRF should grant access tokens for the service-level
@@ -379,8 +379,8 @@ impl NfProfile {
     ///   instance not listed in these IEs is disallowed to access the NF service
     ///   instance".
     ///
-    /// Returns `(offered, permitted)` like [`Self::authorizes_service`].
-    pub fn authorizes_scope_for(
+    /// Returns `(offered, permitted)` like [`Self::allows_service`].
+    pub fn allows_scope(
         &self,
         access: &Access<'_>,
         consumer: ConsumerInstance<'_>,
@@ -388,7 +388,7 @@ impl NfProfile {
     ) -> (bool, bool) {
         let service_name = scope.split(':').next().unwrap_or(scope);
         let resource_level = service_name.len() != scope.len();
-        let (offered, permitted) = self.authorizes_service(access, service_name);
+        let (offered, permitted) = self.allows_service(access, service_name);
         if !permitted {
             return (offered, false);
         }
@@ -405,18 +405,34 @@ impl NfProfile {
                 return (true, true);
             }
         }
-        // `authorizes_service` found the service in the parsed list; with no
+        // `allows_service` found the service in the parsed list; with no
         // registered document to read the maps from, only the service-level
         // scope is grantable (NOTE 11's default).
         (true, !matched && !resource_level)
     }
 
-    /// [`Self::authorizes_scope_for`] for a proven instance of which only the type is known.
-    #[cfg(test)]
-    pub(crate) fn authorizes_scope(&self, nf_type: &str, id: &str, scope: &str) -> (bool, bool) {
+    /// [`Self::allows_service`] for a consumer of which only the NF type is known.
+    pub fn authorizes_service(&self, nf_type: &str, service_name: &str) -> (bool, bool) {
         let consumer = Consumer::default();
         let access = Access::new(&self.attributes, nf_type, &consumer);
-        self.authorizes_scope_for(&access, ConsumerInstance::Proven(id), scope)
+        self.allows_service(&access, service_name)
+    }
+
+    /// [`Self::allows_scope`] for a proven instance of which only the NF type is known.
+    pub fn authorizes_scope(&self, nf_type: &str, id: &str, scope: &str) -> (bool, bool) {
+        self.authorizes_scope_for(nf_type, ConsumerInstance::Proven(id), scope)
+    }
+
+    /// [`Self::allows_scope`] for an instance of which only the NF type is known.
+    pub fn authorizes_scope_for(
+        &self,
+        nf_type: &str,
+        instance: ConsumerInstance<'_>,
+        scope: &str,
+    ) -> (bool, bool) {
+        let consumer = Consumer::default();
+        let access = Access::new(&self.attributes, nf_type, &consumer);
+        self.allows_scope(&access, instance, scope)
     }
 }
 
@@ -498,7 +514,7 @@ pub enum ConsumerInstance<'a> {
 
 /// TS 29.510 Table 6.1.6.2.3-1 NOTE 11 for one registered NFService document:
 /// whether `scope` may be granted to the consumer (#1811). See
-/// [`NfProfile::authorizes_scope_for`].
+/// [`NfProfile::allows_scope`].
 fn service_operation_allows(
     service: &serde_json::Value,
     consumer_nf_type: &str,
@@ -3242,7 +3258,7 @@ mod tests {
         let both = |doc: &serde_json::Value, requester: &str, name: &str| {
             let token = NfProfile::from_json(doc).expect("profile");
             (
-                token.authorizes_service(
+                token.allows_service(
                     &Access::new(&token.attributes, requester, &Consumer::default()),
                     name,
                 ),

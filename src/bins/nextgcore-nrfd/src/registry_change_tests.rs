@@ -251,7 +251,7 @@ async fn discovery_shows_no_authorization_attribute() {
         let answer = {
             let consumer = Default::default();
             let access = Access::new(&stored.attributes, nf_type, &consumer);
-            stored.authorizes_service(&access, "naf-eventexposure")
+            stored.allows_service(&access, "naf-eventexposure")
         };
         assert_eq!(answer, (true, allowed), "{nf_type}");
     }
@@ -289,7 +289,7 @@ fn a_shipped_profile_shows_the_nf_to_the_nwdaf_and_opens_no_service() {
     let access = Access::new(&profile.attributes, "NWDAF", &consumer);
     for service in services {
         assert_eq!(
-            profile.authorizes_service(&access, &service),
+            profile.allows_service(&access, &service),
             (true, false),
             "{service}"
         );
