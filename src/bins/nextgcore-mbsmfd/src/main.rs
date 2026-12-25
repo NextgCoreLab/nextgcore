@@ -27,6 +27,7 @@ mod context;
 mod lane; // #1854: one ContextCreate/ContextDelete at a time per (AMF, TMGI)
 mod n2_mbs_transfer; // #417: the N2 MBS SM transfers, on the generated NGAP codec
 mod n4mb;
+mod n4mb_restore; // #3113: a failed or restarted MB-UPF
 mod namf_client;
 mod reconcile; // #1817: ContextDeletes that outlived their retry budget
 mod service_info;
@@ -36,6 +37,8 @@ mod types;
 // G1-3: strict-peer round-trip integration test (conformant AMF-side client
 // harness vs the live mbsmfd ContextUpdate handler). In-crate because mbsmfd
 // is bin-only; request construction stays independent of `crate::types`.
+#[cfg(test)]
+mod n4mb_restore_test;
 #[cfg(test)]
 mod n4mb_session_test;
 #[cfg(test)]
@@ -580,7 +583,13 @@ async fn mbsmf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
         ["nmbsmf-mbssession", "v1", "mbs-sessions", session_id] => match method {
             "GET" => handle_mbs_session_get(session_id).await,
             "PATCH" => handle_mbs_session_update(session_id, &request).await,
-            "DELETE" => handle_mbs_session_release(session_id, &request).await,
+            // On its own task, as the create: half a release would keep the session.
+            "DELETE" => {
+                let (id, request) = (session_id.to_string(), request.clone());
+                spawn_detached(async move { handle_mbs_session_release(&id, &request).await })
+                    .await
+                    .unwrap_or_else(|_| send_internal_error("The MBS session release failed"))
+            }
             _ => send_method_not_allowed(method, "mbs-sessions/{id}"),
         },
         // #1796: the AMF's Namf_MBSBroadcast ContextStatusNotify to the notifyUri
@@ -990,19 +999,11 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
                     // #3107: the tunnel the MB-UPF assigned, the only place that takes
                     // the media in. Absent when there is none: no MB-UPF, or the media
                     // comes by the SSM.
-                    ingress_tun_addr: session.n4mb_session.as_ref().and_then(|n| n.ingress).map(
-                        |(addr, port_number)| {
-                            let types::IpAddr {
-                                ipv4_addr,
-                                ipv6_addr,
-                            } = addr.into();
-                            vec![types::TunnelAddress {
-                                ipv4_addr,
-                                ipv6_addr,
-                                port_number,
-                            }]
-                        },
-                    ),
+                    ingress_tun_addr: session
+                        .n4mb_session
+                        .as_ref()
+                        .and_then(|n| n.ingress)
+                        .map(|ingress| vec![ingress.into()]),
                     // The write-only members are echoed so a consumer can confirm
                     // what the MB-SMF stored rather than assume it.
                     ssm: req.mbs_session.ssm.clone(),
@@ -1690,7 +1691,8 @@ async fn handle_mbs_session_release(session_id: &str, request: &SbiRequest) -> S
             let identity = session.identity();
             // For Broadcast sessions: emit BROADCAST_DELIVERY_STATUS/TERMINATED to Status subs.
             if matches!(session.session_type, MbsSessionType::Broadcast) {
-                emit_status_notify(&identity);
+                let report = subscription::MbsSessionEventReport::terminated(context::now_unix());
+                send_status_report(&identity, report);
             }
             // Emit SESSION_RELEASE to the ContextStatus subscribers of this session.
             emit_ctx_status_notify("SESSION_RELEASE", &identity);
@@ -1782,15 +1784,53 @@ async fn n4mb_node() -> Result<Option<Arc<n4mb::N4mbPfcpNode>>, n4mb::N4mbError>
     };
     let node = N4MB_NODE
         .get_or_try_init(|| async {
-            n4mb::N4mbPfcpNode::new(
+            let node = n4mb::N4mbPfcpNode::new(
                 "0.0.0.0:0".parse().expect("valid bind addr"),
                 SocketAddr::from((upf, configured_upf_pfcp_port())),
                 configured_cp_addr(),
             )
-            .await
+            .await?;
+            tokio::spawn(n4mb_restore::supervise(
+                node.clone(),
+                n4mb_restore::HEARTBEAT_INTERVAL,
+            ));
+            Ok::<_, n4mb::N4mbError>(node)
         })
         .await?;
     Ok(Some(node.clone()))
+}
+
+/// The N4mb session `local_seid` that `session` needs now, its media coming by `source`.
+pub(crate) fn n4mb_params(
+    session: &MbsSession,
+    local_seid: u64,
+    source: n4mb::MediaSource,
+) -> n4mb::N4mbEstablishParams {
+    let (plmn, service_id) = ngap_session_id_from(&session.tmgi);
+    let mut tmgi = [0; 6];
+    tmgi[..3].copy_from_slice(&service_id);
+    tmgi[3..].copy_from_slice(&plmn);
+    n4mb::N4mbEstablishParams {
+        local_seid,
+        cp_addr: configured_cp_addr(),
+        session_id: nextgcore_pfcp::mbs::MbsSessionIdentifier {
+            tmgi: Some(tmgi),
+            ssm: session.ssm.as_ref().and_then(types::Ssm::addresses),
+        },
+        source,
+        // The N2 container of a broadcast session names no low layer SSM, so the
+        // NG-RAN takes it by unicast (see `setup_or_mod_request_transfer`).
+        multicast_transport: session.session_type == MbsSessionType::Multicast,
+        flows: session
+            .qos_flows
+            .iter()
+            .map(|f| {
+                let descriptions = service_info::flow_descriptions(session.serv_info.as_ref(), f);
+                (*f, descriptions)
+            })
+            .collect(),
+        restores: None,
+    }
 }
 
 /// Establish the N4mb session of the new MBS session `session` (TS 23.247 §7.1.1.2,
@@ -1815,33 +1855,10 @@ async fn establish_n4mb(
     let local_seid = ctx
         .read()
         .ok()
-        .and_then(|c| c.session_begin_n4mb(session.id))
+        .and_then(|c| c.session_begin_n4mb(session.id, source))
         .ok_or_else(gone)?;
 
-    let (plmn, service_id) = ngap_session_id_from(&session.tmgi);
-    let mut tmgi = [0; 6];
-    tmgi[..3].copy_from_slice(&service_id);
-    tmgi[3..].copy_from_slice(&plmn);
-    let params = n4mb::N4mbEstablishParams {
-        local_seid,
-        cp_addr: configured_cp_addr(),
-        session_id: nextgcore_pfcp::mbs::MbsSessionIdentifier {
-            tmgi: Some(tmgi),
-            ssm: session.ssm.as_ref().and_then(types::Ssm::addresses),
-        },
-        source,
-        // The N2 container of a broadcast session names no low layer SSM, so the
-        // NG-RAN takes it by unicast (see `setup_or_mod_request_transfer`).
-        multicast_transport: session.session_type == MbsSessionType::Multicast,
-        flows: session
-            .qos_flows
-            .iter()
-            .map(|f| {
-                let descriptions = service_info::flow_descriptions(session.serv_info.as_ref(), f);
-                (*f, descriptions)
-            })
-            .collect(),
-    };
+    let params = n4mb_params(session, local_seid, source);
     let outcome = node.establish_session(&params).await?;
     let stored = ctx
         .read()
@@ -1849,7 +1866,8 @@ async fn establish_n4mb(
         .and_then(|c| c.session_n4mb_established(session.id, local_seid, &outcome));
     let Some(stored) = stored else {
         // Released while the MB-UPF was answering: that release had no SEID to use.
-        node.discard_session(outcome.remote_seid).await;
+        node.discard_session(outcome.remote_seid, outcome.association)
+            .await;
         return Err(gone());
     };
     log::info!(
@@ -1944,18 +1962,16 @@ async fn apply_n4mb_reports() -> Vec<u64> {
 /// deletion, and only then clear. Clearing first discards the remote SEID the request
 /// has to be addressed to, so nothing could be deleted even in principle.
 ///
-/// Returns whether the deletion was **acknowledged**. A timeout or a refusal still
-/// clears the local context: the session is going away from this MB-SMF either way,
-/// and keeping a context whose UPF counterpart may or may not exist would leave the
-/// two sides disagreeing with no path back. The leak is named in the log so it is
-/// diagnosable rather than silent.
+/// Returns whether the deletion was **acknowledged**. After a timeout or a refusal the
+/// MBS session is released all the same; the node keeps the SEID and sends the deletion
+/// again ([`n4mb::N4mbPfcpNode::retry_deletions`]).
 async fn release_n4mb_transport(session_id: u64) -> bool {
     let ctx = mbsmf_self();
-    let remote_seid = match ctx.read() {
+    let on_mb_upf = match ctx.read() {
         Ok(c) => c.session_mark_release_pending(session_id),
         Err(_) => None,
     };
-    let Some(remote_seid) = remote_seid else {
+    let Some((remote_seid, association)) = on_mb_upf else {
         // No N4mb context, or one whose establishment never completed: there is
         // nothing on the MB-UPF to delete. Clearing is still right.
         let cleared = ctx
@@ -1972,23 +1988,16 @@ async fn release_n4mb_transport(session_id: u64) -> bool {
     };
 
     let acknowledged = match n4mb_node().await {
-        Ok(Some(node)) => match node.release_session(remote_seid).await {
-            Ok(()) => {
+        Ok(Some(node)) => {
+            let deleted = node.discard_session(remote_seid, association).await;
+            if deleted {
                 log::info!(
                     "[N4mb] session {session_id} released on the MB-UPF \
                      (remote_seid=0x{remote_seid:016x})"
                 );
-                true
             }
-            Err(e) => {
-                log::warn!(
-                    "[N4mb] Session Deletion for session {session_id} \
-                     (remote_seid=0x{remote_seid:016x}) failed: {e}. The MB-UPF may retain \
-                     the session; local state is cleared regardless."
-                );
-                false
-            }
-        },
+            deleted
+        }
         _ => {
             log::warn!(
                 "[N4mb] no PFCP node: session {session_id} \
@@ -2200,6 +2209,11 @@ async fn handle_mbs_session_context_update(request: &SbiRequest) -> SbiResponse 
         return handle_context_update_amf(request, &req, &tmgi).await;
     }
 
+    // The MB-UPF lost the session: its addresses lead nowhere until it is restored.
+    if ctx.read().is_ok_and(|c| c.n4mb_is_lost(&tmgi)) {
+        return n4mb_refused(&n4mb::N4mbError::Timeout);
+    }
+
     // --- SMF multicast Start: answer the cTeid + llSsm of the session.
     //
     // #295: register this consumer FIRST. Registering after the start would leave a
@@ -2246,10 +2260,7 @@ async fn handle_mbs_session_context_update(request: &SbiRequest) -> SbiResponse 
     );
 
     let rsp = types::ContextUpdateRspData {
-        ll_ssm: transport.map(|t| types::Ssm {
-            source_ip_addr: t.ssm.source.into(),
-            dest_ip_addr: t.ssm.group.into(),
-        }),
+        ll_ssm: transport.map(|t| t.ssm.into()),
         c_teid: transport.map(|t| t.c_teid),
         n2_mbs_sm_info: None,
     };
@@ -2388,13 +2399,17 @@ fn amf_shared_delivery_setup(tmgi: &Tmgi, ran_node_key: Option<&str>) -> SbiResp
             tmgi.mbs_service_id
         ),
     }
-    let started = ctx.read().ok().and_then(|c| c.session_context_start(tmgi));
+    let started = ctx
+        .read()
+        .ok()
+        .filter(|c| !c.n4mb_is_lost(tmgi))
+        .and_then(|c| c.session_context_start(tmgi));
     let ngap_tmgi = ngap_session_id_from(tmgi);
 
     let session = match started {
         Some(session) => session,
         None => {
-            // The session is gone or still being created: a real Unsuccessful
+            // The session is gone, still being created or lost by the MB-UPF: a real Unsuccessful
             // Transfer with a real Cause. [G1-2 step 5]
             return match n2_mbs_transfer::setup_unsuccessful_transfer(ngap_tmgi) {
                 Ok(bytes) => {
@@ -3209,31 +3224,22 @@ fn refuse_unnamed_session(session: Option<&types::MbsSessionId>) -> Option<SbiRe
     }
 }
 
-/// Fan out a Status notification for a broadcast session delivery termination.
-/// Fires BROADCAST_DELIVERY_STATUS / TERMINATED to the Status subscribers of `session`.
-/// Called only when a Broadcast session is released. [mbsmfd-05]
-fn emit_status_notify(session: &types::MbsSessionId) {
+/// Send `report` to the Status subscribers (NEF, MBSF or AF) of `session` that wait for
+/// its event (TS 29.532 §5.3.2.8). [mbsmfd-05]
+pub(crate) fn send_status_report(
+    session: &types::MbsSessionId,
+    report: subscription::MbsSessionEventReport,
+) {
     let ctx = mbsmf_self();
     let subs = ctx
         .read()
         .ok()
-        .map(|c| {
-            c.subs_to_notify(
-                subscription::Family::Status,
-                "BROADCAST_DELIVERY_STATUS",
-                session,
-            )
-        })
+        .map(|c| c.subs_to_notify(subscription::Family::Status, &report.event_type, session))
         .unwrap_or_default();
-    let ts = crate::context::unix_to_rfc3339(crate::context::now_unix());
     for sub in subs {
         let body = subscription::StatusNotifyReqData {
             event_list: subscription::MbsSessionEventReportList {
-                event_report_list: vec![subscription::MbsSessionEventReport {
-                    event_type: "BROADCAST_DELIVERY_STATUS".to_string(),
-                    time_stamp: Some(ts.clone()),
-                    broadcast_del_status: Some("TERMINATED".to_string()),
-                }],
+                event_report_list: vec![report.clone()],
                 notify_correlation_id: sub.notify_correlation_id.clone(),
             },
         };
@@ -3264,7 +3270,10 @@ fn emit_context_changes(before: &MbsSession, after: &MbsSession) {
     }
 }
 
-fn send_ctx_report(session: &types::MbsSessionId, report: subscription::ContextStatusEventReport) {
+pub(crate) fn send_ctx_report(
+    session: &types::MbsSessionId,
+    report: subscription::ContextStatusEventReport,
+) {
     let subs = mbsmf_self()
         .read()
         .map(|c| {
