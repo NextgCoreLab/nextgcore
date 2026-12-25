@@ -15,7 +15,8 @@
 #   3. capture gnb (gnb-west), gnb-east and amf since the restart, with kubelet
 #      timestamps, and score the episode with nextgsim's
 #      scripts/demo/d441d_score.py (the same scorer as the compose job).
-# Each seed also checks the two gNBs logged the same `RLS: seeded log-normal
+# Each seed also checks that upfd sent one End Marker for each handover and no other
+# (nextgcore#2761). Each seed also checks the two gNBs logged the same `RLS: seeded log-normal
 # shadowing on:` line with this seed, and gnb-west's banner for the mode. In onnx
 # each seed also needs a `NWDAF: model verified` line from each gNB, and holds
 # every such line to the sha256 of the model this overlay ships (model/, its
@@ -99,6 +100,17 @@ for k in ("resourceVersion", "uid", "creationTimestamp", "managedFields"):
     cm["metadata"].pop(k, None)
 json.dump(cm, open(dst, "w"))
 PY
+}
+
+# d441d_end_markers AMF_LOG UPF_LOG: smfd asks for an End Marker where the downlink
+# tunnel changes, so upfd sent one for each handover, and none when the PDU session
+# got its first tunnel (nextgcore#2761, TS 23.502 4.9.1.3.3).
+d441d_end_markers() {
+    local handovers markers
+    handovers="$(grep -cE 'HandoverNotify from association [0-9]+ \(amf_ue_ngap_id=' "$1")"
+    markers="$(grep -c 'Sent GTP-U End Marker TEID=' "$2")"
+    (( handovers > 0 && markers == handovers )) \
+        || { fail "[upf] ${markers} End Marker(s) for ${handovers} handover(s)"; return 1; }
 }
 
 # d441d_shadowing_agrees WEST_LOG EAST_LOG SEED: both gNBs logged the same
@@ -360,6 +372,7 @@ for seed in "${SEEDS[@]}"; do
     logs_since "$(pod_of gnb)" gnb "${since}" "${S}/gnb-west.log"
     logs_since "$(pod_of gnb-east)" gnb "${since}" "${S}/gnb-east.log"
     logs_since "$(pod_of amf)" amf "${since}" "${S}/amf.log"
+    logs_since "$(pod_of upf)" upf "${since}" "${S}/upf.log"
     logs_since "${UE}" ue "${since}" "${S}/ue.log"
     for f in gnb-west gnb-east amf; do
         [[ -s "${S}/${f}.log" ]] || fail "seed ${seed}: [${f}] captured log is empty"
@@ -369,6 +382,7 @@ for seed in "${SEEDS[@]}"; do
     [[ "${VARIANT}" == runtime-switch ]] || cli_west "${OUT}/metrics/gnb.prom" demo metrics
 
     d441d_shadowing_agrees "${S}/gnb-west.log" "${S}/gnb-east.log" "${seed}" || true
+    d441d_end_markers "${S}/amf.log" "${S}/upf.log" || true
     if [[ "${DEMO_MODE}" == off ]]; then
         grep -q 'demo=d441d-predictive-ho active=false ' "${S}/demo-show.txt" \
             || fail "[gnb-west] demo show is not disabled: $(cat "${S}/demo-show.txt")"

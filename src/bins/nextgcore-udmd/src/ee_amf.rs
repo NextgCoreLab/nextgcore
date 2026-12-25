@@ -1735,6 +1735,7 @@ mod tests {
         // Awaited notifications: whatever the UDM sent is recorded on return.
         let resp = process_amf_deregistration(supi, &client, UecmAccess::ThreeGpp).await;
         assert_eq!(resp.status, 204);
+        crate::notify_queue::wait_idle(supi).await;
         assert_eq!(
             udm_raised(&nef_seen),
             0,
@@ -1795,6 +1796,7 @@ mod tests {
 
         let resp = process_amf_deregistration(supi, &client, UecmAccess::ThreeGpp).await;
         assert_eq!(resp.status, 204);
+        crate::notify_queue::wait_idle(supi).await;
         assert_eq!(udm_raised(&nef_seen), 1, "the fallback reports the loss");
         drop(silent);
         clear(supi);
@@ -3249,6 +3251,7 @@ mod tests {
         );
         let resp = process_amf_deregistration(supi, &client, UecmAccess::ThreeGpp).await;
         assert_eq!(resp.status, 204);
+        crate::notify_queue::wait_idle(supi).await;
         assert_eq!(udm_raised(&nef_seen), 1, "the fallback reports the loss");
 
         // A new AMF that refuses: back at amf-9449 first, then to the refuser.
@@ -3263,6 +3266,7 @@ mod tests {
         );
         let resp = process_amf_deregistration(supi, &client, UecmAccess::ThreeGpp).await;
         assert_eq!(resp.status, 204);
+        crate::notify_queue::wait_idle(supi).await;
         assert_eq!(udm_raised(&nef_seen), 2);
         clear(supi);
     }
@@ -3462,6 +3466,7 @@ mod tests {
 
         let resp = process_amf_deregistration(supi, &client, UecmAccess::ThreeGpp).await;
         assert_eq!(resp.status, 204);
+        crate::notify_queue::wait_idle(supi).await;
         let got = bodies(&nef_seen);
         assert_eq!(got.len(), 1, "{got:?}");
         let report = &got[0]["reportList"][0];

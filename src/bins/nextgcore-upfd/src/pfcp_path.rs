@@ -481,7 +481,7 @@ struct HeldReport {
     smf_addr: SocketAddr,
     payload: Vec<u8>,
     what: String,
-    usage: Vec<crate::data_plane::UrrReportEntry>,
+    content: ReportContent,
 }
 
 /// The upper bounds of [`ApplyWaitStats`]' histogram buckets, in seconds.
@@ -630,16 +630,21 @@ pub enum PfcpSessionEvent {
     },
     /// The control-plane peer restarted (Recovery Time Stamp changed) or the
     /// association was released: all sessions belonging to it are stale and
-    /// must be removed (TS 23.527 4.2).
-    PeerFailure { peer: SocketAddr },
+    /// must be removed (TS 23.527 4.2). `upf_seids` names them; the sessions of the
+    /// other CP functions stay (#2760).
+    PeerFailure {
+        peer: SocketAddr,
+        upf_seids: Vec<u64>,
+    },
 }
 
 // ============================================================================
 // Async PFCP Server
 // ============================================================================
 
-/// State of the PFCP association with a control-plane peer (TS 29.244 6.2.6)
-#[derive(Debug, Clone)]
+/// State of the PFCP association with one CP function (TS 29.244 §5.8.1, §6.2.6). A UP
+/// function may have one with each of several CP functions (#2760).
+#[derive(Debug)]
 pub struct PfcpAssociation {
     pub peer_addr: SocketAddr,
     /// The CP function's Node ID IE value, the identifier of the association
@@ -658,6 +663,38 @@ pub struct PfcpAssociation {
     /// not one UDP 4-tuple, so an SMF that sends requests from another port, or from
     /// the address its Node ID names, is still this association.
     pub addrs: Vec<IpAddr>,
+    /// Outstanding heartbeats, and how many rounds in a row went unanswered (TS
+    /// 23.007 §19A). Without this the heartbeat was fire-and-forget, so a silently
+    /// dead SMF/SGW-C was never detected: the association and every session stayed in
+    /// place indefinitely while traffic blackholed.
+    heartbeat: std::sync::Mutex<HeartbeatState>,
+    /// #1513: what this CP function has been told about the user-plane paths.
+    path_ledger: std::sync::Mutex<PathReportLedger>,
+}
+
+/// How many CP functions may be associated at once. An allowlisted host writes its
+/// Node ID itself, so the number is bounded (#2760).
+const MAX_ASSOCIATIONS: usize = 64;
+
+/// The association of the CP function that sent a message from `src` (#2760): the one
+/// of the Node ID `named` in it, when that CP function has one -- `None` when `src` is
+/// not its host, so naming another CP function gives nothing. Otherwise the only
+/// association `src` is a host of, or, when CP functions share the host, the one set
+/// up from that very port.
+fn sender_association<'a>(
+    associations: &'a [Arc<PfcpAssociation>],
+    src: SocketAddr,
+    named: Option<&[u8]>,
+) -> Option<&'a Arc<PfcpAssociation>> {
+    if let Some(a) = named.and_then(|id| associations.iter().find(|a| a.node_id == id)) {
+        return a.owns(src.ip()).then_some(a);
+    }
+    let mut owners = associations.iter().filter(|a| a.owns(src.ip()));
+    let first = owners.next()?;
+    if owners.next().is_none() {
+        return Some(first);
+    }
+    associations.iter().find(|a| a.peer_addr == src)
 }
 
 impl PfcpAssociation {
@@ -749,6 +786,19 @@ pub const PFCP_T1_DURATION: std::time::Duration = std::time::Duration::from_secs
 /// request is abandoned and the peer is treated as unresponsive.
 pub const PFCP_N1_MAX_RETRANSMIT: u32 = 3;
 
+/// What a Session Report Request carries that must not be lost with it.
+#[derive(Debug, Clone, Default)]
+pub struct ReportContent {
+    /// The usage this request carries, TAKEN from its URRs by the harvest (#771).
+    /// Handed back to the data plane if the request is abandoned after N1, so a
+    /// report the CP function never acknowledged does not take its usage with it
+    /// (#780 review m2). Empty for requests that carry no harvested usage.
+    pub usage: Vec<crate::data_plane::UrrReportEntry>,
+    /// The flow whose buffered downlink packets it reports: reported again when it is
+    /// not delivered (#2749).
+    pub downlink: Option<crate::dl_buffer::Flow>,
+}
+
 /// A request message awaiting a response, tracked for T1/N1 retransmission
 /// (TS 29.244 §7.2.2.3). Keyed by PFCP sequence number.
 #[derive(Debug, Clone)]
@@ -763,17 +813,29 @@ pub struct PendingReport {
     pub attempts: u32,
     /// When the current (re)transmission was sent.
     pub last_sent: std::time::Instant,
-    /// The usage this request carries, TAKEN from its URRs by the harvest (#771).
-    /// Handed back to the data plane if the request is abandoned after N1, so a
-    /// report the CP function never acknowledged does not take its usage with it
-    /// (#780 review m2). Empty for requests that carry no harvested usage.
-    pub usage: Vec<crate::data_plane::UrrReportEntry>,
+    pub content: ReportContent,
 }
 
-/// PFCP messages refused because they did not come from the associated CP function
-/// (rejected requests and dropped responses). Rendered as
+/// PFCP messages refused because they did not come from an associated CP function, or
+/// came from another one than the session's or the report's (rejected requests and
+/// dropped responses). Rendered as
 /// `upf_pfcp_unauthorized_messages_total`.
 pub static PFCP_UNAUTHORIZED: AtomicU64 = AtomicU64::new(0);
+
+/// Session Report Requests the CP function answered with a cause other than success
+/// (#2763). Rendered as `upf_pfcp_session_reports_refused_total`.
+pub static SESSION_REPORTS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Sessions deleted because the CP function does not know them (#2763, cause 65).
+/// Rendered as `upf_pfcp_unknown_sessions_deleted_total`.
+pub static UNKNOWN_SESSIONS_DELETED: AtomicU64 = AtomicU64::new(0);
+
+/// How long after its establishment a session may be unknown to the CP function, which
+/// learns the UP F-SEID from an answer it may still be asking for: the time a request is
+/// retransmitted (T1 for the first transmission and each of the N1 others).
+const ESTABLISHMENT_SETTLED: std::time::Duration = std::time::Duration::from_secs(
+    PFCP_T1_DURATION.as_secs() * (PFCP_N1_MAX_RETRANSMIT as u64 + 1),
+);
 
 /// Rate limit for the refusal log lines (#968 review): the counter above counts every
 /// refused datagram; the log speaks once per interval so a flood is not a log flood.
@@ -793,6 +855,10 @@ fn note_refusal(what: std::fmt::Arguments<'_>) {
 
 /// #1389 part 2: N6 Delay Measurement Report IEs per Node Report Request.
 pub const N6_REPORTS_PER_NODE_REPORT: usize = 16;
+
+/// User plane paths named in one Node Report (#3242): with IPv6 peers it still fits an
+/// Ethernet frame.
+pub const PATHS_PER_NODE_REPORT: usize = 64;
 
 /// What the CP function of the current association has been told about the N3/N9
 /// user-plane paths (#1513).
@@ -1032,16 +1098,17 @@ pub struct PfcpServer {
     /// site that forgot it would leave a stale number until the next write, which is
     /// a wrong gauge, not a wrong forwarding decision.
     session_count: Arc<AtomicUsize>,
-    /// Current PFCP association (None until Association Setup succeeds)
-    association: tokio::sync::RwLock<Option<PfcpAssociation>>,
-    /// Synchronously-readable projection of whether [`Self::association`] is `Some`
-    /// (#380), for the Prometheus render — a plain `Fn() -> String` that cannot take
-    /// the `tokio` guard. Same shape and same reason as `session_count` above.
+    /// The PFCP associations, one for each CP function, by Node ID (#2760, TS 29.244
+    /// §5.8.1). Lock order: this before [`Self::sessions`].
+    associations: tokio::sync::RwLock<Vec<Arc<PfcpAssociation>>>,
+    /// How many [`Self::associations`] there are, readable without the `tokio` guard
+    /// (#380), for the Prometheus render, a plain `Fn() -> String`. Same shape and same
+    /// reason as `session_count` above.
     ///
-    /// Maintained by [`Self::publish_associated`], called inside every write scope that
-    /// changes the association and always ASSIGNING `is_some()` rather than toggling, so
-    /// it cannot report a state the association never held.
-    associated: Arc<AtomicBool>,
+    /// Maintained by [`Self::publish_associations`], called inside every write scope
+    /// that changes the associations and always ASSIGNING their number, so it cannot
+    /// report a state that never was.
+    association_count: Arc<AtomicUsize>,
     /// Data plane handle for pulling final URR counters on session deletion
     data_plane: std::sync::RwLock<Option<Arc<crate::data_plane::DataPlane>>>,
     /// #1389: per GTP-U path QoS monitoring is enabled by the operator
@@ -1058,8 +1125,6 @@ pub struct PfcpServer {
     /// for T1/N1 retransmission (TS 29.244 §7.2.2.3). Currently used for
     /// Session Report Requests (Downlink Data / Error Indication Reports).
     pending_reports: tokio::sync::Mutex<HashMap<u32, PendingReport>>,
-    /// #1513: what the CP function has been told about the user-plane paths.
-    path_ledger: std::sync::Mutex<PathReportLedger>,
     /// #1531 review M-1: held while a path report is numbered and sent, and while a
     /// re-report round reads the path table and sends. Path reports therefore leave
     /// in the order their state was read, so a transition the round did not see is
@@ -1076,13 +1141,6 @@ pub struct PfcpServer {
     /// How a held Setup's re-resolution resolves: [`PeerAllowlist::resolve_hosts`],
     /// or a test's stand-in for a slow resolver.
     resolver: std::sync::RwLock<fn(&PeerAllowlist)>,
-    /// Heartbeat state: outstanding request sequence numbers and how many
-    /// heartbeat rounds in a row went unanswered (TS 23.007 §19A).
-    ///
-    /// Without this the heartbeat was fire-and-forget, so a silently dead
-    /// SMF/SGW-C was never detected: the association and every session stayed
-    /// in place indefinitely while traffic blackholed.
-    heartbeat: tokio::sync::Mutex<HeartbeatState>,
     /// The CP-function hosts an Association Setup is accepted from (security, #968).
     /// Fail closed: empty refuses every Setup.
     allowed_peers: std::sync::RwLock<PeerAllowlist>,
@@ -1158,6 +1216,35 @@ fn first_unappliable_pdr<'a>(
         log::warn!("PDR {pdr_id} from {from}: {e}; the request is refused");
         Some(crate::n4_build::FailedRule::Pdr(pdr_id))
     })
+}
+
+/// #2759: the first Create PDR of an establishment that no packet can be found for.
+///
+/// The data plane finds a packet's session by the UE's address (from N6) or by the
+/// F-TEID it arrived on (from N3 and N9), and the UE IP Address is optional in a PDI
+/// (TS 29.244 Table 7.5.2.2-2). Without a UE address in the request, a PDR therefore
+/// needs a local F-TEID; an Access PDR may leave it to another Access PDR, whose
+/// tunnel is the session's uplink.
+fn undetectable_pdr(pdrs: &[crate::n4_build::ParsedCreatePdr]) -> Option<u16> {
+    let ue_named = pdrs.iter().any(|p| {
+        pdi_ue_ipv6(&p.pdi).is_some()
+            || p.pdi
+                .ue_ip_address
+                .as_ref()
+                .is_some_and(|ip| ip.ipv4.is_some())
+    });
+    if ue_named {
+        return None;
+    }
+    let access = |p: &crate::n4_build::ParsedCreatePdr| {
+        p.pdi.source_interface == crate::data_plane::SRC_INTF_ACCESS
+    };
+    let uplink_tunnel = pdrs
+        .iter()
+        .any(|p| access(p) && p.pdi.local_f_teid.is_some());
+    pdrs.iter()
+        .find(|p| p.pdi.local_f_teid.is_none() && !(access(p) && uplink_tunnel))
+        .map(|p| p.pdr_id)
 }
 
 /// #2395: whether the PDR `(PDR ID, FAR ID, QER IDs, URR IDs)` (the IDs a Create
@@ -1340,6 +1427,9 @@ pub struct PfcpSessionInfo {
     /// #2424: the Node ID IE value of the Session Establishment Request: with
     /// the CP F-SEID, which CP function's session this is.
     pub cp_node_id: Vec<u8>,
+    /// #2760: the Node ID of the association the session was established in. Only that
+    /// CP function may modify or delete it, and it ends with that association.
+    pub owner: crate::per_cp::CpNodeId,
     pub ue_ipv4: Option<Ipv4Addr>,
     /// #2396: the UE's IPv6 prefix (TS 29.244 §8.2.62).
     pub ue_ipv6: Option<crate::data_plane::UeIpv6Prefix>,
@@ -1375,6 +1465,8 @@ pub struct PfcpSessionInfo {
     /// writes, so it is the one where "the UPF's own state" means something. The
     /// parallel-store defect is filed as its own issue rather than fixed here.
     pub tsn_bridge: Option<crate::context::TsnBridge>,
+    /// When the session was established (#2763: `ESTABLISHMENT_SETTLED`).
+    pub established_at: std::time::Instant,
 }
 
 /// The UE IPv4 address an Update PDR's PDI moves the session to (#1682): the one it
@@ -1421,7 +1513,8 @@ fn establishment_conflicts(
         let same_cp_f_seid = other.smf_seid == new.smf_seid
             && other.cp_f_seid_ipv4 == new.cp_f_seid_ipv4
             && other.cp_f_seid_ipv6 == new.cp_f_seid_ipv6
-            && other.cp_node_id == new.cp_node_id;
+            && other.cp_node_id == new.cp_node_id
+            && other.owner == new.owner;
         if same_cp_f_seid {
             stale.push(other.upf_seid);
             continue;
@@ -1652,18 +1745,16 @@ impl PfcpServer {
             send_stall_for_test: std::sync::Mutex::new(None),
             sessions: tokio::sync::RwLock::new(HashMap::new()),
             session_count: Arc::new(AtomicUsize::new(0)),
-            association: tokio::sync::RwLock::new(None),
-            associated: Arc::new(AtomicBool::new(false)),
+            associations: tokio::sync::RwLock::new(Vec::new()),
+            association_count: Arc::new(AtomicUsize::new(0)),
             data_plane: std::sync::RwLock::new(None),
             gpqm: AtomicBool::new(false),
             un6dm: AtomicBool::new(false),
             qfqm: AtomicBool::new(false),
             pending_reports: tokio::sync::Mutex::new(HashMap::new()),
-            path_ledger: std::sync::Mutex::new(PathReportLedger::default()),
             path_send: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             resend_hold: std::sync::Mutex::new(None),
-            heartbeat: tokio::sync::Mutex::new(HeartbeatState::default()),
             allowed_peers: std::sync::RwLock::new(PeerAllowlist::default()),
             admission: std::sync::Mutex::new(PendingAdmission::default()),
             rejudging: AtomicBool::new(false),
@@ -1798,112 +1889,168 @@ impl PfcpServer {
             .unwrap_or_default()
     }
 
-    /// Whether a PFCP association with a CP function is currently up
+    /// Whether a PFCP association with any CP function is currently up
     pub async fn is_associated(&self) -> bool {
-        self.association.read().await.is_some()
+        !self.associations.read().await.is_empty()
+    }
+
+    /// The associations as they are now.
+    async fn associations(&self) -> Vec<Arc<PfcpAssociation>> {
+        self.associations.read().await.clone()
+    }
+
+    /// [`sender_association`] of the present associations.
+    async fn association_of(
+        &self,
+        src: SocketAddr,
+        named: Option<&[u8]>,
+    ) -> Option<Arc<PfcpAssociation>> {
+        sender_association(&self.associations.read().await, src, named).cloned()
+    }
+
+    /// Whether the session `upf_seid` is another CP function's than the one at `src`:
+    /// it was not established in an association of that host (#2760). A SEID this UPF
+    /// does not hold is nobody's.
+    async fn is_anothers_session(&self, src: SocketAddr, upf_seid: u64) -> bool {
+        let associations = self.associations.read().await;
+        let sessions = self.sessions.read().await;
+        sessions.get(&upf_seid).is_some_and(|s| {
+            !associations
+                .iter()
+                .any(|a| a.node_id == s.owner && a.owns(src.ip()))
+        })
+    }
+
+    /// Whether the report `seq` waits for the answer of another CP function than the one
+    /// at `src` (#2760). A CP function answers from the host the report went to, or from
+    /// another host of its association: the one of the reported session, or the one a
+    /// Node Report went to. A report that no longer waits is nobody's.
+    async fn is_anothers_report(&self, src: SocketAddr, seq: u32) -> bool {
+        let report = {
+            let pending = self.pending_reports.lock().await;
+            pending.get(&seq).map(|p| (p.dest, p.upf_seid))
+        };
+        let Some((dest, upf_seid)) = report else {
+            return false;
+        };
+        if same_host(dest.ip(), src.ip()) {
+            return false;
+        }
+        let associations = self.associations.read().await;
+        let sessions = self.sessions.read().await;
+        let owner = sessions.get(&upf_seid).map(|s| &s.owner);
+        !associations.iter().any(|a| {
+            a.owns(src.ip()) && owner.map_or(a.peer_addr == dest, |owner| a.node_id == *owner)
+        })
     }
 
     /// Republish the sync-readable association gauge from the guard's own value (#380).
     ///
     /// Takes the guard so it can only be called from inside a critical section that
-    /// already holds the association — a projection computed outside the lock could
-    /// publish a state the association no longer has.
-    fn publish_associated(&self, association: &Option<PfcpAssociation>) {
-        self.associated
-            .store(association.is_some(), Ordering::Relaxed);
+    /// already holds the associations: a projection computed outside the lock could
+    /// publish a state that is no longer true.
+    fn publish_associations(&self, associations: &[Arc<PfcpAssociation>]) {
+        self.association_count
+            .store(associations.len(), Ordering::Relaxed);
     }
 
-    /// A read handle on the live association state, for the Prometheus render (#380).
+    /// A read handle on the live number of associations, for the Prometheus render
+    /// (#380).
     ///
     /// Handed out rather than read through the server, matching
-    /// [`Self::session_count_handle`]: this server owns the association, and the render
-    /// owning a *copy* of the state would be the two-stores-one-path shape #325
+    /// [`Self::session_count_handle`]: this server owns the associations, and the
+    /// render owning a *copy* of the state would be the two-stores-one-path shape #325
     /// rejected.
-    pub fn associated_handle(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.associated)
+    pub fn association_count_handle(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.association_count)
     }
 
-    /// Handle a peer restart or association teardown: drop the association,
-    /// clear all sessions, and tell the data plane to flush its state.
+    /// End the association `gone`: its CP function restarted, released it or fell
+    /// silent. Its sessions and what it provisioned go with it, here and in the data
+    /// plane.
     ///
-    /// Only the peer that currently HOLDS the association may tear it down.
-    /// An association is scoped to one CP/UP function pair (TS 29.244 6.2.6),
-    /// Association Release is scoped to the requesting peer's own association
-    /// (7.4.4.2), and stale-session cleanup is scoped to the failed peer's
-    /// sessions (TS 23.527 4.2). Without this guard a departing SMF's Release
-    /// wiped the association a NEWLY started SMF had just set up -- every
-    /// following Session Establishment was rejected with cause 72, which is
-    /// exactly what a rolling restart produces once two SMF pods overlap.
-    async fn declare_peer_failure(&self, peer: SocketAddr, reason: &str) {
-        match self.association.read().await.as_ref() {
-            Some(a) if a.owns(peer.ip()) => {}
-            Some(a) => {
+    /// Nothing of another CP function is touched: an association is scoped to one CP/UP
+    /// function pair (TS 29.244 §5.8.1), and stale-session cleanup to the failed peer's
+    /// sessions (TS 23.527 4.2). An association that has been replaced meanwhile (a
+    /// Setup crossing a heartbeat timeout) is not `gone` any more, and nothing happens.
+    async fn end_association(&self, gone: &Arc<PfcpAssociation>, reason: &str) {
+        let peer = gone.peer_addr;
+        let upf_seids = {
+            let mut associations = self.associations.write().await;
+            let before = associations.len();
+            associations.retain(|a| !Arc::ptr_eq(a, gone));
+            if associations.len() == before {
                 log::warn!(
-                    "ignoring PFCP peer failure from {peer} ({reason}): the association \
-                     belongs to {} -- not clearing it",
-                    a.peer_addr
+                    "ignoring PFCP peer failure of {peer} ({reason}): its association has \
+                     been replaced or released"
                 );
                 return;
             }
-            None => {
-                log::warn!(
-                    "ignoring PFCP peer failure from {peer} ({reason}): no association is up"
-                );
-                return;
+            self.publish_associations(&associations);
+            if let Some(dp) = self.data_plane.read().unwrap().as_ref() {
+                // #1389: its GTP-U path QoS monitoring and N6 delay measurement.
+                dp.path_qos.lock().unwrap().remove(&gone.node_id);
+                dp.n6_delay.lock().unwrap().remove(&gone.node_id);
             }
-        }
-        log::warn!("PFCP peer {peer} failure ({reason}): clearing association and sessions");
-        {
-            let mut association = self.association.write().await;
-            *association = None;
-            self.publish_associated(&association);
-        }
-        self.clear_path_qos_control();
-        self.clear_n6_delay_control();
-        // #1513: the CP function's sessions are gone, and with them what it was told.
-        *self.path_ledger.lock().unwrap() = PathReportLedger::default();
+            // Taken while the associations are locked: an establishment is only
+            // committed in an association that is still there.
+            self.take_sessions_of(&gone.node_id).await
+        };
+        log::warn!("PFCP peer {peer} failure ({reason}): its association is cleared");
         // #1851: and the responses it was given -- a restarted peer's requests are new.
+        self.forget_replies(gone);
+        self.sessions_gone(peer, upf_seids, reason).await;
+    }
+
+    /// Forget the responses kept for the CP function of `association` (#1851).
+    fn forget_replies(&self, association: &PfcpAssociation) {
         self.replies
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.delete_association_sessions(peer, reason).await;
+            .forget(|ip| association.owns(ip));
     }
 
-    /// Delete every PFCP session of the association with `peer`, here and in the
-    /// data plane.
-    ///
-    /// This UPF holds one association at a time, so "the association's sessions" is
-    /// all of them.
-    async fn delete_association_sessions(&self, peer: SocketAddr, reason: &str) {
-        let count = {
-            let mut sessions = self.sessions.write().await;
-            let n = sessions.len();
-            // #1815: the sessions' TEIDs go back with them.
-            for info in sessions.values() {
-                self.release_teids(info.rules.held_teids.iter().copied());
+    /// Take every session established in the association of the Node ID `owner` out of
+    /// the table, and return their UPF SEIDs. Their TEIDs go back (#1815).
+    async fn take_sessions_of(&self, owner: &[u8]) -> Vec<u64> {
+        let mut sessions = self.sessions.write().await;
+        let gone: Vec<u64> = sessions
+            .values()
+            .filter(|s| s.owner == owner)
+            .map(|s| s.upf_seid)
+            .collect();
+        for seid in &gone {
+            if let Some(info) = sessions.remove(seid) {
+                self.release_teids(info.rules.held_teids);
             }
-            sessions.clear();
-            self.publish_session_count(&sessions);
-            n
-        };
-        log::warn!("Cleared {count} PFCP sessions of the association with {peer} ({reason})");
-        // #1451 review m5: every session's QoS monitoring goes with them here,
-        // including one whose data-plane install never happened (the data plane
-        // only removes the sessions it holds).
+        }
+        self.publish_session_count(&sessions);
+        gone
+    }
+
+    /// Tell the data plane that the sessions `upf_seids` of the CP function at `peer`
+    /// are gone.
+    async fn sessions_gone(&self, peer: SocketAddr, upf_seids: Vec<u64>, reason: &str) {
+        log::warn!(
+            "Cleared {} PFCP sessions of the association with {peer} ({reason})",
+            upf_seids.len()
+        );
+        // #1451 review m5: their QoS monitoring goes with them here, including that of
+        // one whose data-plane install never happened (the data plane only removes the
+        // sessions it holds). #1450: and their Transport Delay Reporting.
         if let Some(dp) = self.data_plane.read().unwrap().clone() {
-            dp.with_qos_flow_monitor(|m| m.clear());
-            // #1450: and their Transport Delay Reporting.
-            dp.with_transport_delay(|m| m.clear());
+            dp.with_qos_flow_monitor(|m| upf_seids.iter().for_each(|s| m.remove_session(*s)));
+            dp.with_transport_delay(|m| upf_seids.iter().for_each(|s| m.remove_session(*s)));
         }
         let _ = self
-            .send_session_event(PfcpSessionEvent::PeerFailure { peer })
+            .send_session_event(PfcpSessionEvent::PeerFailure { peer, upf_seids })
             .await;
     }
 
     /// Keep the sessions a PFCP Session Retention Information IE asks for, delete the
     /// rest, and re-address the kept ones to the association's new peer (#718,
-    /// TS 29.244 §6.2.6.2.2).
+    /// TS 29.244 §6.2.6.2.2). Only the sessions of the association of the Node ID
+    /// `owner` are looked at (#2760).
     ///
     /// `entities` empty means keep every session (Table 7.4.4.1-2). Otherwise a
     /// session is kept when its CP F-SEID address is one of the listed CP PFCP
@@ -1915,6 +2062,7 @@ impl PfcpServer {
     /// old address may be dead. Returns how many sessions were kept.
     async fn retain_association_sessions(
         &self,
+        owner: &[u8],
         entities: &[std::net::IpAddr],
         new_peer: SocketAddr,
     ) -> usize {
@@ -1928,22 +2076,24 @@ impl PfcpServer {
         };
         let (kept, dropped) = {
             let mut sessions = self.sessions.write().await;
-            let dropped: Vec<(u64, Option<Ipv4Addr>)> = sessions
-                .values()
-                .filter(|info| !wanted(info))
-                .map(|info| (info.upf_seid, info.ue_ipv4))
-                .collect();
+            let mut kept = 0;
+            let mut dropped: Vec<(u64, Option<Ipv4Addr>)> = Vec::new();
+            for info in sessions.values_mut().filter(|s| s.owner == owner) {
+                if wanted(info) {
+                    info.smf_addr = new_peer;
+                    kept += 1;
+                } else {
+                    dropped.push((info.upf_seid, info.ue_ipv4));
+                }
+            }
             for (seid, _) in &dropped {
                 // #1815: a dropped session's TEIDs go back with it.
                 if let Some(info) = sessions.remove(seid) {
                     self.release_teids(info.rules.held_teids);
                 }
             }
-            for info in sessions.values_mut() {
-                info.smf_addr = new_peer;
-            }
             self.publish_session_count(&sessions);
-            (sessions.len(), dropped)
+            (kept, dropped)
         };
         for (upf_seid, ue_ipv4) in &dropped {
             let event = PfcpSessionEvent::SessionDeleted {
@@ -2029,8 +2179,8 @@ impl PfcpServer {
             header.seid
         );
 
-        // SECURITY (#968): only the ASSOCIATED CP function may drive sessions, release
-        // the association or answer our requests. Only Heartbeat Request and Association
+        // SECURITY (#968): only an ASSOCIATED CP function may drive sessions, release
+        // its association or answer our requests. Only Heartbeat Request and Association
         // Setup Request may come from anyone (TS 29.244 §8.2.1 cause 72), and the Setup
         // handler applies the peer allowlist itself. Before, a Session Modification or
         // Deletion from ANY source was executed on a guessed SEID -- redirecting or
@@ -2086,12 +2236,7 @@ impl PfcpServer {
         }
 
         let src_ip = src_addr.ip();
-        let from_peer = self
-            .association
-            .read()
-            .await
-            .as_ref()
-            .is_some_and(|a| a.owns(src_ip));
+        let from_peer = self.is_peer_host(src_ip).await;
         // A report response is accepted from the host its request went to.
         let answers_our_report = header.msg_type == pfcp_type::SESSION_REPORT_RESPONSE
             && self
@@ -2107,7 +2252,7 @@ impl PfcpServer {
                 t if is_response_type(t) => {
                     // Not ours to accept: dropped and counted.
                     note_refusal(format_args!(
-                        "PFCP response type={t} seq={} from {src_addr}, which is not the \
+                        "PFCP response type={t} seq={} from {src_addr}, which is not an \
                          associated CP function: dropped",
                         header.sequence_number
                     ));
@@ -2117,7 +2262,7 @@ impl PfcpServer {
                     // A request: rejected with "No established PFCP Association" (§5.8.3,
                     // cause 72), never executed, and counted.
                     note_refusal(format_args!(
-                        "PFCP request type={t} from {src_addr}, which is not the associated \
+                        "PFCP request type={t} from {src_addr}, which is not an associated \
                          CP function: rejected (cause 72), not executed"
                     ));
                     let resp_payload =
@@ -2153,26 +2298,27 @@ impl PfcpServer {
             .unwrap_or_else(|e| e.into_inner())
             .begin(src_addr, header.sequence_number, data);
         let result = self.dispatch(&header, payload, data, src_addr).await;
-        // Kept only for the CP function this UPF is associated with -- before the
-        // request (from_peer) or because of it (an accepted Setup). Anyone else got a
-        // refusal that is answered the same way again without state, so caching it
-        // would only let strangers push the CP function's responses out.
-        let keep = from_peer
-            || self
-                .association
-                .read()
-                .await
-                .as_ref()
-                .is_some_and(|a| a.owns(src_ip));
-        let mut replies = self.replies.lock().unwrap_or_else(|e| e.into_inner());
+        // Kept only for a CP function this UPF is associated with -- before the request
+        // (from_peer) or because of it (an accepted Setup). Anyone else got a refusal
+        // that is answered the same way again without state, so caching it would only
+        // let strangers push the CP functions' responses out.
+        let keep = from_peer || self.is_peer_host(src_ip).await;
         if keep && header.msg_type == pfcp_type::ASSOCIATION_SETUP_REQUEST {
             // A Setup that is not a retransmission starts a new association: what
             // the previous one was answered is no answer to the new one's requests,
             // which a restarted CP function numbers from the start again.
-            replies.clear();
+            if let Some(a) = self.association_of(src_addr, None).await {
+                self.forget_replies(&a);
+            }
         }
+        let mut replies = self.replies.lock().unwrap_or_else(|e| e.into_inner());
         replies.finish(keep, std::time::Instant::now());
         result
+    }
+
+    /// Whether `ip` is a host of an associated CP function.
+    async fn is_peer_host(&self, ip: IpAddr) -> bool {
+        self.associations.read().await.iter().any(|a| a.owns(ip))
     }
 
     /// Send `response` to `to`, keeping it for a retransmission of the request it
@@ -2207,6 +2353,44 @@ impl PfcpServer {
         data: &[u8],
         src_addr: SocketAddr,
     ) -> Result<(), String> {
+        // SECURITY (#2760): a session belongs to the CP function whose association it was
+        // established in. To another one it does not exist: the answer is that of an
+        // unknown SEID, and nothing is executed.
+        if matches!(
+            header.msg_type,
+            pfcp_type::SESSION_MODIFICATION_REQUEST | pfcp_type::SESSION_DELETION_REQUEST
+        ) && self.is_anothers_session(src_addr, header.seid).await
+        {
+            note_refusal(format_args!(
+                "PFCP request type={} from {src_addr} for SEID {:#x}, a session of \
+                 another CP function: rejected (cause 65), not executed",
+                header.msg_type, header.seid
+            ));
+            let body = build_failure_response(PfcpCause::SessionContextNotFound, None);
+            let response =
+                self.build_response(header.msg_type + 1, 0, header.sequence_number, &body, true);
+            self.reply(&response, src_addr)
+                .await
+                .map_err(|e| format!("Send error: {e}"))?;
+            return Ok(());
+        }
+        // SECURITY (#2760): so does the answer to a report. The sequence numbers are easy
+        // to guess, and an answer can delete the session (cause 65) or end the
+        // retransmission of what was not delivered. The report keeps waiting.
+        if matches!(
+            header.msg_type,
+            pfcp_type::SESSION_REPORT_RESPONSE | pfcp_type::NODE_REPORT_RESPONSE
+        ) && self
+            .is_anothers_report(src_addr, header.sequence_number)
+            .await
+        {
+            note_refusal(format_args!(
+                "PFCP response type={} seq={} from {src_addr} to a report sent to another \
+                 CP function: dropped",
+                header.msg_type, header.sequence_number
+            ));
+            return Ok(());
+        }
         match header.msg_type {
             pfcp_type::HEARTBEAT_REQUEST => {
                 self.handle_heartbeat_request(header, payload, src_addr)
@@ -2216,9 +2400,11 @@ impl PfcpServer {
                 // Response to a UPF-initiated heartbeat: clear the outstanding
                 // request so silence is distinguishable from liveness, then
                 // check the peer's recovery timestamp for restart detection.
-                self.note_heartbeat_response(header.sequence_number).await;
-                if let Some(rts) = parse_recovery_time_stamp(payload) {
-                    self.check_peer_recovery(src_addr, rts).await;
+                let answering = self
+                    .note_heartbeat_response(header.sequence_number, src_addr)
+                    .await;
+                if let (Some(a), Some(rts)) = (answering, parse_recovery_time_stamp(payload)) {
+                    self.check_peer_recovery(&a, rts).await;
                 }
             }
             pfcp_type::ASSOCIATION_SETUP_REQUEST => {
@@ -2226,7 +2412,7 @@ impl PfcpServer {
                     .await?;
             }
             pfcp_type::ASSOCIATION_RELEASE_REQUEST => {
-                self.handle_association_release_request(header, src_addr)
+                self.handle_association_release_request(header, payload, src_addr)
                     .await?;
             }
             pfcp_type::ASSOCIATION_UPDATE_REQUEST => {
@@ -2262,10 +2448,8 @@ impl PfcpServer {
                 let accepted = cause == PfcpCause::RequestAccepted as u8;
                 let path_report = removed
                     && self
-                        .path_ledger
-                        .lock()
-                        .unwrap()
-                        .answered(header.sequence_number, accepted);
+                        .path_report_answered(header.sequence_number, accepted)
+                        .await;
                 if accepted {
                     log::debug!(
                         "Node Report accepted (seq={}, tracked={removed})",
@@ -2288,12 +2472,12 @@ impl PfcpServer {
                 // Response to a UPF-initiated Session Report Request: clear the
                 // matching pending request so T1/N1 retransmission stops
                 // (TS 29.244 §7.2.2.3).
-                let removed = self
+                let pending = self
                     .pending_reports
                     .lock()
                     .await
-                    .remove(&header.sequence_number)
-                    .is_some();
+                    .remove(&header.sequence_number);
+                let removed = pending.is_some();
                 let ies = ParsedIe::parse_all(payload);
                 let cause = ParsedIe::find_ie(&ies, pfcp_ie::CAUSE)
                     .and_then(|ie| ie.value.first().copied())
@@ -2303,11 +2487,21 @@ impl PfcpServer {
                         "Session Report accepted (seq={}, tracked={removed})",
                         header.sequence_number
                     );
+                    if let Some((flow, report)) =
+                        pending.and_then(|p| Some((p.content.downlink?, p)))
+                    {
+                        if let Some(dp) = self.data_plane.read().unwrap().as_ref() {
+                            dp.dl_buffers.report_delivered(report.upf_seid, flow);
+                        }
+                    }
                 } else {
                     log::warn!(
-                        "Session Report rejected: cause={cause} (seq={})",
+                        "Session Report rejected: cause={cause} (seq={}, tracked={removed})",
                         header.sequence_number
                     );
+                    if let Some(pending) = pending {
+                        self.on_report_refused(pending, cause).await;
+                    }
                 }
             }
             _ => {
@@ -2318,21 +2512,90 @@ impl PfcpServer {
         Ok(())
     }
 
-    /// Compare a peer-reported Recovery Time Stamp against the stored
-    /// association; a change means the peer restarted (TS 29.244 6.2.7.2).
-    /// Only the associated peer's own timestamp is meaningful here: a datagram
-    /// from any other address says nothing about whether THIS association's
-    /// peer restarted.
-    async fn check_peer_recovery(&self, src_addr: SocketAddr, rts: u32) {
-        let restarted = {
-            let assoc = self.association.read().await;
-            match assoc.as_ref() {
-                Some(a) => a.owns(src_addr.ip()) && a.recovery_time_stamp != rts,
-                None => false,
+    /// #2763: the CP function refused a Session Report, so nothing in it was delivered
+    /// (TS 29.244 §6.3.5.2: only the cause "success" delivers it). Its usage goes back to
+    /// the URRs, as after N1. With "Session context not found" the CP function does not
+    /// have the session, and would never delete it: it is deleted here, unless it is so
+    /// new that the CP function may not have its establishment answer yet.
+    async fn on_report_refused(&self, report: PendingReport, cause: u8) {
+        SESSION_REPORTS_REFUSED.fetch_add(1, Ordering::Relaxed);
+        let upf_seid = report.upf_seid;
+        let mut content = report.content;
+        // A cause that finds fault with the message itself (TS 29.244 §8.2.1) would
+        // answer the same report again.
+        if matches!(cause, 66..=69) || cause == PfcpCause::ServiceNotSupported as u8 {
+            content.downlink = None;
+        }
+        {
+            // Under the session table, so a deletion's final report has it (#842).
+            let _sessions = self.sessions.read().await;
+            self.report_not_delivered(upf_seid, &content);
+        }
+        if cause != PfcpCause::SessionContextNotFound as u8 {
+            return;
+        }
+        let deleted = {
+            let mut sessions = self.sessions.write().await;
+            match sessions.get(&upf_seid) {
+                None => return,
+                Some(s) if s.established_at.elapsed() < ESTABLISHMENT_SETTLED => {
+                    log::info!(
+                        "Session {upf_seid:#x} is not known to the CP function yet: kept, it \
+                         was established less than {ESTABLISHMENT_SETTLED:?} ago"
+                    );
+                    return;
+                }
+                Some(_) => {}
             }
+            let deleted = sessions.remove(&upf_seid);
+            self.publish_session_count(&sessions);
+            deleted
         };
-        if restarted {
-            self.declare_peer_failure(src_addr, "recovery time stamp changed")
+        let Some(info) = deleted else { return };
+        self.release_teids(info.rules.held_teids.iter().copied());
+        UNKNOWN_SESSIONS_DELETED.fetch_add(1, Ordering::Relaxed);
+        let unreported: u64 = self
+            .data_plane
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|dp| dp.sessions.find_by_seid(upf_seid))
+            .map_or(0, |s| {
+                let urrs = s.urrs.read().unwrap();
+                urrs.values().map(|u| u.usage().total_bytes()).sum()
+            });
+        log::warn!(
+            "Session {upf_seid:#x} (CP SEID {:#x}) deleted: the CP function does not have it \
+             (cause 65); {unreported}B counted by its URRs were not reported",
+            info.smf_seid
+        );
+        let event = PfcpSessionEvent::SessionDeleted {
+            upf_seid,
+            ue_ipv4: info.ue_ipv4,
+        };
+        let _ = self.send_session_event(event).await;
+    }
+
+    /// What the lost or refused report `content` carried is reported again: its usage
+    /// goes back to the URRs, its downlink data is notified after a back-off (#2749).
+    fn report_not_delivered(&self, upf_seid: u64, content: &ReportContent) {
+        let Some(dp) = self.data_plane.read().unwrap().clone() else {
+            return;
+        };
+        if !content.usage.is_empty() {
+            dp.restore_urr_usage(&content.usage);
+        }
+        if let Some(flow) = content.downlink {
+            dp.dl_buffers
+                .report_lost(upf_seid, flow, std::time::Instant::now());
+        }
+    }
+
+    /// Compare the Recovery Time Stamp the CP function of `association` reported with
+    /// the stored one; a change means the peer restarted (TS 29.244 6.2.7.2).
+    async fn check_peer_recovery(&self, association: &Arc<PfcpAssociation>, rts: u32) {
+        if association.recovery_time_stamp != rts {
+            self.end_association(association, "recovery time stamp changed")
                 .await;
         }
     }
@@ -2347,8 +2610,12 @@ impl PfcpServer {
         log::debug!("Handling Heartbeat Request from {src_addr}");
 
         // Peer restart detection from the Recovery Time Stamp (mandatory IE)
+        // Only the sender's own association: a datagram from any other address says
+        // nothing about whether that association's peer restarted.
         if let Some(rts) = parse_recovery_time_stamp(payload) {
-            self.check_peer_recovery(src_addr, rts).await;
+            if let Some(a) = self.association_of(src_addr, None).await {
+                self.check_peer_recovery(&a, rts).await;
+            }
         } else {
             log::warn!("Heartbeat Request from {src_addr} missing Recovery Time Stamp");
         }
@@ -2514,59 +2781,17 @@ impl PfcpServer {
         // every session of the previous incarnation here with no CP function able to
         // modify or release it, while the new incarnation reused its CP SEIDs.
         //
-        // A request from a DIFFERENT Node ID also replaces the association, because
-        // this UPF holds one at a time. The replaced CP function can no longer
-        // control its sessions, so they are deleted too; retention is defined only
-        // for the same Node ID.
-        let previous = self.association.read().await.clone();
+        // A request from a DIFFERENT Node ID is another CP function's (#2760, §5.8.1):
+        // it gets an association of its own, and the others keep theirs, their
+        // sessions included. Retention is defined only for the same Node ID.
+        //
         // SECURITY (#968): only an allowlisted CP function got this far (fail closed,
-        // above). It may replace or move a LIVE association only if it is one of that
-        // association's hosts, or presents the same Node ID (the same CP function at a
-        // new address, #718). A DIFFERENT CP function waits until the association is
-        // gone (Release or heartbeat timeout), so one listed host cannot evict
-        // another's sessions. Residual risk: the Node ID is written by the sender, so
-        // with a broad allowlist (a pod CIDR, 0.0.0.0/0) any host in range that knows
-        // the SMF's Node ID can still take the association over; list the CP's own
-        // address or headless Service name where possible.
-        if let Some(prev) = previous.as_ref() {
-            if !prev.owns(src_addr.ip()) && prev.node_id != node_id {
-                note_refusal(format_args!(
-                    "PFCP Association Setup Request from {src_addr} with another Node ID \
-                     would replace the live association with {}: rejected (cause 64), \
-                     association and sessions kept",
-                    prev.peer_addr
-                ));
-                return self
-                    .reject_association_setup(header.sequence_number, src_addr)
-                    .await;
-            }
-        }
-        let mut sessions_retained = false;
-        if let Some(prev) = previous {
-            let same_node = prev.node_id == node_id;
-            match (&retention, same_node) {
-                (Some(entities), true) => {
-                    self.retain_association_sessions(entities, src_addr).await;
-                    sessions_retained = true;
-                }
-                _ => {
-                    let reason = if same_node {
-                        "the same Node ID set up a new association without session retention"
-                    } else {
-                        "a different CP function replaced the association"
-                    };
-                    log::warn!(
-                        "Association Setup from {src_addr} replaces the association with {} \
-                         (peer RTS {} -> {rts}): {reason}",
-                        prev.peer_addr,
-                        prev.recovery_time_stamp
-                    );
-                    self.delete_association_sessions(prev.peer_addr, reason)
-                        .await;
-                }
-            }
-        }
-
+        // above). It may move a LIVE association only by presenting its Node ID (the
+        // same CP function at a new address, #718). Residual risk: the Node ID is
+        // written by the sender, so with a broad allowlist (a pod CIDR, 0.0.0.0/0) any
+        // host in range that knows the SMF's Node ID can still take the association
+        // over; list the CP's own address or headless Service name where possible.
+        //
         // Resolved ONCE, here: a CP whose FQDN later resolves to new addresses must
         // re-associate for them to count.
         // A CP function identified by an FQDN may send from any address it resolves to
@@ -2581,36 +2806,84 @@ impl PfcpServer {
                 }
             }
         }
-        {
-            let mut association = self.association.write().await;
-            *association = Some(PfcpAssociation {
-                peer_addr: src_addr,
-                addrs,
-                node_id,
-                recovery_time_stamp: rts,
-            });
-            self.publish_associated(&association);
+        // One UDP endpoint is one PFCP entity: a CP function that comes back there under
+        // another Node ID has replaced the previous one, which can answer no more.
+        let displaced: Vec<_> = self
+            .associations()
+            .await
+            .into_iter()
+            .filter(|a| a.peer_addr == src_addr && a.node_id != node_id)
+            .collect();
+        for old in &displaced {
+            self.end_association(old, "another Node ID associated from its address and port")
+                .await;
         }
-
-        // #1513: a CP function that keeps its sessions is told the current path state
-        // once this response is out (the run loop sends it): a report it refused while
-        // it considered this UPF down, or one it never received, is not lost. Without
-        // retention its sessions are gone, and with them what it was told.
-        {
-            let mut ledger = self.path_ledger.lock().unwrap();
-            if sessions_retained {
+        let new = Arc::new(PfcpAssociation {
+            peer_addr: src_addr,
+            addrs,
+            node_id: node_id.clone(),
+            recovery_time_stamp: rts,
+            heartbeat: Default::default(),
+            path_ledger: Default::default(),
+        });
+        // In place before the previous one's sessions are looked at, so that a heartbeat
+        // timeout of the previous one can no longer take them.
+        let previous = {
+            let mut associations = self.associations.write().await;
+            let at = associations.iter().position(|a| a.node_id == node_id);
+            let previous = match at {
+                Some(i) => Some(std::mem::replace(&mut associations[i], new.clone())),
+                None if associations.len() >= MAX_ASSOCIATIONS => {
+                    drop(associations);
+                    note_refusal(format_args!(
+                        "PFCP Association Setup Request from {src_addr}: {MAX_ASSOCIATIONS} CP \
+                         functions are associated already: rejected (cause 64)"
+                    ));
+                    return self
+                        .reject_association_setup(header.sequence_number, src_addr)
+                        .await;
+                }
+                None => {
+                    associations.push(new.clone());
+                    None
+                }
+            };
+            self.publish_associations(&associations);
+            previous
+        };
+        let mut sessions_retained = false;
+        if let Some(prev) = previous {
+            if let Some(entities) = &retention {
+                self.retain_association_sessions(&node_id, entities, src_addr)
+                    .await;
+                sessions_retained = true;
+                // #1513: a CP function that keeps its sessions is told the current path
+                // state once this response is out (the run loop sends it): a report it
+                // refused while it considered this UPF down, or one it never received,
+                // is not lost. Without retention its sessions are gone, and with them
+                // what it was told.
+                let mut ledger = std::mem::take(&mut *prev.path_ledger.lock().unwrap());
                 ledger.resends = 0;
                 ledger.resend_at = Some(std::time::Instant::now());
+                *new.path_ledger.lock().unwrap() = ledger;
             } else {
-                *ledger = PathReportLedger::default();
+                let reason = "the same Node ID set up a new association without session retention";
+                log::warn!(
+                    "Association Setup from {src_addr} replaces the association with {} \
+                     (peer RTS {} -> {rts}): {reason}",
+                    prev.peer_addr,
+                    prev.recovery_time_stamp
+                );
+                let gone = self.take_sessions_of(&node_id).await;
+                self.sessions_gone(prev.peer_addr, gone, reason).await;
             }
         }
 
         // #1389: a new association replaces the GTP-U path QoS monitoring with
         // what this request provisions (none clears it).
-        self.apply_path_qos_control(payload, true);
+        self.apply_path_qos_control(&node_id, payload, true);
         // #1389 part 2: likewise the N6 delay measurement (§5.33.8.2).
-        self.apply_n6_delay_control(payload, true);
+        self.apply_n6_delay_control(&node_id, payload, true);
 
         let resp_payload = build_association_setup_response(
             &self.local_node_id,
@@ -2660,16 +2933,29 @@ impl PfcpServer {
     }
 
     /// Handle Association Release Request (TS 29.244 7.4.4.2): acknowledge,
-    /// drop the association, and delete all sessions belonging to the peer.
+    /// drop the sender's association, and delete the sessions belonging to it.
     async fn handle_association_release_request(
         &self,
         header: &ParsedPfcpHeader,
+        payload: &[u8],
         src_addr: SocketAddr,
     ) -> Result<(), String> {
         log::info!("Handling Association Release Request from {src_addr}");
 
-        let resp_payload =
-            build_association_release_response(&self.local_node_id, PfcpCause::RequestAccepted);
+        let ies = ParsedIe::parse_all(payload);
+        let named = ParsedIe::find_ie(&ies, pfcp_ie::NODE_ID).map(|ie| ie.value.as_slice());
+        let association = self.association_of(src_addr, named).await;
+        let cause = if association.is_some() {
+            PfcpCause::RequestAccepted
+        } else {
+            note_refusal(format_args!(
+                "PFCP Association Release Request from {src_addr} for the association of \
+                 another CP function: rejected (cause 72)"
+            ));
+            PfcpCause::NoEstablishedPfcpAssociation
+        };
+
+        let resp_payload = build_association_release_response(&self.local_node_id, cause);
         let response = self.build_response(
             pfcp_type::ASSOCIATION_RELEASE_RESPONSE,
             0,
@@ -2681,15 +2967,25 @@ impl PfcpServer {
             .await
             .map_err(|e| format!("Send error: {e}"))?;
 
-        self.declare_peer_failure(src_addr, "association released by peer")
-            .await;
+        if let Some(a) = association {
+            self.end_association(&a, "association released by peer")
+                .await;
+        }
         Ok(())
     }
 
-    /// Send a Heartbeat Request to the associated CP peer (UPF-initiated
-    /// direction, TS 29.244 7.4.2). Returns the peer address if one was sent.
-    pub async fn send_heartbeat_request(&self) -> Option<SocketAddr> {
-        let peer = self.association.read().await.as_ref()?.peer_addr;
+    /// Send a Heartbeat Request to every associated CP function (UPF-initiated
+    /// direction, TS 29.244 7.4.2). Returns to how many one was sent.
+    pub async fn send_heartbeat_requests(&self) -> usize {
+        let mut sent = 0;
+        for association in self.associations().await {
+            sent += usize::from(self.send_heartbeat_request(&association).await);
+        }
+        sent
+    }
+
+    async fn send_heartbeat_request(&self, association: &PfcpAssociation) -> bool {
+        let peer = association.peer_addr;
         let seq = self.alloc_seq();
         // Issue #20 (compute-aware-upf): piggy-back the session-occupancy
         // load metric on the periodic heartbeat as a Load Control
@@ -2719,25 +3015,39 @@ impl PfcpServer {
         match self.send_request(&message, peer).await {
             Ok(_) => {
                 // Track it: an untracked heartbeat can never reveal silence.
-                self.heartbeat.lock().await.outstanding.insert(seq);
+                let mut hb = association.heartbeat.lock().unwrap();
+                hb.outstanding.insert(seq);
                 log::debug!("Sent Heartbeat Request to {peer} (seq={seq})");
-                Some(peer)
+                true
             }
             Err(e) => {
                 log::warn!("Failed to send Heartbeat Request to {peer}: {e}");
-                None
+                false
             }
         }
     }
 
-    /// Clear the outstanding heartbeat for `seq` and reset the miss counter.
+    /// Clear the outstanding heartbeat `seq` that `src` answers and reset its miss
+    /// counter. Returns the association it belongs to.
     ///
-    /// Any heartbeat response resets the counter, not just the matching one: a
-    /// response proves the peer is alive regardless of which round it answers,
+    /// Any heartbeat response of a CP function resets its counter, not just the matching
+    /// one: a response proves the peer is alive regardless of which round it answers,
     /// and an out-of-order or duplicated response must not leave a peer marked
-    /// as missing.
-    async fn note_heartbeat_response(&self, seq: u32) {
-        let mut hb = self.heartbeat.lock().await;
+    /// as missing. It says nothing about another CP function (#2760).
+    async fn note_heartbeat_response(
+        &self,
+        seq: u32,
+        src: SocketAddr,
+    ) -> Option<Arc<PfcpAssociation>> {
+        let associations = self.associations.read().await;
+        let asked = |a: &&Arc<PfcpAssociation>| {
+            a.owns(src.ip()) && a.heartbeat.lock().unwrap().outstanding.contains(&seq)
+        };
+        let association = associations
+            .iter()
+            .find(asked)
+            .or_else(|| sender_association(&associations, src, None))?;
+        let mut hb = association.heartbeat.lock().unwrap();
         hb.outstanding.remove(&seq);
         if hb.consecutive_misses > 0 {
             log::debug!(
@@ -2746,51 +3056,43 @@ impl PfcpServer {
             );
         }
         hb.consecutive_misses = 0;
+        Some(association.clone())
     }
 
-    /// Close one heartbeat round: if nothing was answered, count a miss and
-    /// declare the peer down once [`HEARTBEAT_MAX_MISSES`] rounds have gone
+    /// Close one heartbeat round of every CP function: if it answered nothing, count a
+    /// miss and declare it down once [`HEARTBEAT_MAX_MISSES`] rounds have gone
     /// unanswered (TS 23.007 §19A).
     ///
-    /// Returns the number of consecutive misses after this round, so the caller
+    /// Returns the highest number of consecutive misses after this round, so the caller
     /// and tests can observe the progression rather than only its end state.
     pub async fn close_heartbeat_round(&self) -> u32 {
-        let (misses, had_outstanding) = {
-            let mut hb = self.heartbeat.lock().await;
-            if hb.outstanding.is_empty() {
-                // Everything sent has been answered.
-                hb.consecutive_misses = 0;
-                (0, false)
-            } else {
-                hb.consecutive_misses += 1;
-                // Drop the stale sequence numbers: the next round issues its own,
-                // and keeping them would grow the set without bound.
-                hb.outstanding.clear();
-                (hb.consecutive_misses, true)
-            }
-        };
-
-        if had_outstanding && misses >= HEARTBEAT_MAX_MISSES {
-            let peer = self.association.read().await.as_ref().map(|a| a.peer_addr);
-            if let Some(peer) = peer {
+        let mut highest = 0;
+        for association in self.associations().await {
+            let misses = {
+                let mut hb = association.heartbeat.lock().unwrap();
+                if hb.outstanding.is_empty() {
+                    // Everything sent has been answered.
+                    hb.consecutive_misses = 0;
+                } else {
+                    hb.consecutive_misses += 1;
+                    // Drop the stale sequence numbers: the next round issues its own,
+                    // and keeping them would grow the set without bound.
+                    hb.outstanding.clear();
+                }
+                hb.consecutive_misses
+            };
+            highest = highest.max(misses);
+            if misses >= HEARTBEAT_MAX_MISSES {
                 log::error!(
-                    "PFCP peer {peer} missed {misses} consecutive heartbeat rounds;                      declaring it down (TS 23.007 Section 19A)"
+                    "PFCP peer {} missed {misses} consecutive heartbeat rounds; declaring it \
+                     down (TS 23.007 Section 19A)",
+                    association.peer_addr
                 );
-                self.declare_peer_failure(peer, "heartbeat timeout").await;
-                self.heartbeat.lock().await.consecutive_misses = 0;
+                self.end_association(&association, "heartbeat timeout")
+                    .await;
             }
         }
-        misses
-    }
-
-    /// Current consecutive-miss count (test and diagnostic accessor).
-    pub async fn heartbeat_misses(&self) -> u32 {
-        self.heartbeat.lock().await.consecutive_misses
-    }
-
-    /// Whether any heartbeat is outstanding (test and diagnostic accessor).
-    pub async fn heartbeat_outstanding(&self) -> usize {
-        self.heartbeat.lock().await.outstanding.len()
+        highest
     }
 
     /// Handle Session Establishment Request
@@ -2805,8 +3107,10 @@ impl PfcpServer {
         let ies = ParsedIe::parse_all(payload);
 
         // TS 29.244 6.2.6.2: session messages require an established
-        // PFCP association with the peer
-        if !self.is_associated().await {
+        // PFCP association with the peer. #2760: the sender's own, never that of
+        // another CP function whose Node ID the request names.
+        let named = ParsedIe::find_ie(&ies, pfcp_ie::NODE_ID).map(|ie| ie.value.as_slice());
+        let Some(association) = self.association_of(src_addr, named).await else {
             log::warn!("Session Establishment from {src_addr} without PFCP association");
             let resp_payload =
                 build_failure_response(PfcpCause::NoEstablishedPfcpAssociation, None);
@@ -2816,7 +3120,7 @@ impl PfcpServer {
                 .await
                 .map_err(|e| format!("Send error: {e}"))?;
             return Ok(());
-        }
+        };
 
         // Mandatory IEs per TS 29.244 Table 7.5.2.1-1: Node ID, CP F-SEID,
         // Create PDR, Create FAR
@@ -2962,6 +3266,22 @@ impl PfcpServer {
             return Ok(());
         }
 
+        // #2756: a rule with an IE this UP function does not apply refuses the
+        // establishment, naming the rule (TS 29.244 §6.3.2.3).
+        if let Some((rule, ie)) = crate::unapplied_ie::refused_rule(&ies) {
+            log::warn!(
+                "Session Establishment from {src_addr}: {rule:?} carries {ie}, which this UP \
+                 function does not apply; refused"
+            );
+            let resp_payload = crate::n4_build::build_rule_failure_response(rule);
+            let response =
+                self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
+            self.reply(&response, src_addr)
+                .await
+                .map_err(|e| format!("Send error: {e}"))?;
+            return Ok(());
+        }
+
         // #2394: a Create PDR whose SDF filter this UP function cannot apply refuses
         // the establishment with "Rule creation/modification Failure" and its PDR
         // ID, before anything is allocated: "discard all the received rules and not
@@ -2992,6 +3312,23 @@ impl PfcpServer {
             })
         {
             let resp_payload = crate::n4_build::build_rule_failure_response(rule);
+            let response =
+                self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
+            self.reply(&response, src_addr)
+                .await
+                .map_err(|e| format!("Send error: {e}"))?;
+            return Ok(());
+        }
+
+        // #2759: and so does a Create PDR that no packet could be found for.
+        if let Some(pdr_id) = undetectable_pdr(&create_pdrs) {
+            log::warn!(
+                "Session Establishment from {src_addr}: PDR {pdr_id} names no local F-TEID and \
+                 the session no UE IP address, so no packet can match it; refused"
+            );
+            let resp_payload = crate::n4_build::build_rule_failure_response(
+                crate::n4_build::FailedRule::Pdr(pdr_id),
+            );
             let response =
                 self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
             self.reply(&response, src_addr)
@@ -3334,6 +3671,7 @@ impl PfcpServer {
             cp_f_seid_ipv4,
             cp_f_seid_ipv6,
             cp_node_id,
+            owner: association.node_id.clone(),
             ue_ipv4,
             ue_ipv6,
             ul_teid,
@@ -3364,13 +3702,30 @@ impl PfcpServer {
             // `None` would then both mean "not configured", and the transition
             // #284's criterion 4 asks about would no longer be observable.
             tsn_bridge: None,
+            established_at: std::time::Instant::now(),
         };
 
         // #2424: the session this one replaces (its CP F-SEID), or a UE address a
         // live session holds. Checked and committed under one write lock, so two
         // establishments cannot both take an address or an F-SEID.
+        // #2760: and only in an association that is still there, so that none is left
+        // behind by a heartbeat timeout that took the others.
         let replaced = {
+            let associations = self.associations.read().await;
             let mut sessions = self.sessions.write().await;
+            if !associations.iter().any(|a| Arc::ptr_eq(a, &association)) {
+                drop(sessions);
+                log::warn!("The PFCP association with {src_addr} ended during its establishment");
+                self.release_teids(session_info.rules.held_teids.iter().copied());
+                let resp_payload =
+                    build_failure_response(PfcpCause::NoEstablishedPfcpAssociation, None);
+                let response =
+                    self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
+                self.reply(&response, src_addr)
+                    .await
+                    .map_err(|e| format!("Send error: {e}"))?;
+                return Ok(());
+            }
             match establishment_conflicts(&sessions, &session_info) {
                 Err((holder, ipv4)) => {
                     drop(sessions);
@@ -3810,6 +4165,16 @@ impl PfcpServer {
         } else {
             (Vec::new(), Vec::new(), Vec::new())
         };
+
+        // #2756: a rule with an IE this UP function does not apply refuses the
+        // modification, which then changes nothing (TS 29.244 §6.3.3.3).
+        if let Some((rule, ie)) = crate::unapplied_ie::refused_rule(&ies) {
+            log::warn!(
+                "Session Modification for SEID {upf_seid:#x}: {rule:?} carries {ie}, which this \
+                 UP function does not apply; refused"
+            );
+            note_first_rule_failure(&mut failure, rule);
+        }
 
         // The DL tunnel this session forwards on is whatever the LAST Outer Header
         // Creation on the message names, from a Create or an Update alike. Creates
@@ -5105,7 +5470,7 @@ impl PfcpServer {
                 smf_addr,
                 &payload,
                 "QoS Monitoring Report",
-                Vec::new(),
+                ReportContent::default(),
             )
             .await?;
         }
@@ -5135,7 +5500,7 @@ impl PfcpServer {
     /// Association Setup (`setup`: replaces everything) or Update Request
     /// (§5.33.8.2: per instance). Ignored unless UN6DM is enabled: a UPF that did
     /// not advertise the feature does not act on it.
-    fn apply_n6_delay_control(&self, payload: &[u8], setup: bool) {
+    fn apply_n6_delay_control(&self, cp: &[u8], payload: &[u8], setup: bool) {
         if !self.un6dm() {
             return;
         }
@@ -5143,7 +5508,8 @@ impl PfcpServer {
         let Some(dp) = self.data_plane.read().unwrap().clone() else {
             return;
         };
-        let mut m = dp.n6_delay.lock().unwrap();
+        let mut all = dp.n6_delay.lock().unwrap();
+        let m = all.of(cp);
         if setup {
             use nextgcore_pfcp::qos_monitoring::{N6DelayMeasurementControlInformation, TypedIe};
             let ies: Vec<_> = values
@@ -5164,19 +5530,13 @@ impl PfcpServer {
         }
     }
 
-    /// #1389 part 2: stop N6 delay measurement (the association is gone).
-    fn clear_n6_delay_control(&self) {
-        if let Some(dp) = self.data_plane.read().unwrap().as_ref() {
-            dp.n6_delay.lock().unwrap().clear();
-        }
-    }
-
     /// #1389 part 2: report N6 delay measurements to the CP function in PFCP
     /// Node Report Requests with N6DR (§5.33.8.3, §7.4.5.1), at most
     /// [`N6_REPORTS_PER_NODE_REPORT`] IEs each so a message stays well under the
     /// path MTU, each tracked for T1/N1 retransmission.
     pub async fn send_n6_delay_report(
         &self,
+        cp: &[u8],
         reports: &[nextgcore_pfcp::qos_monitoring::N6DelayMeasurementReport],
     ) -> Result<(), String> {
         if reports.is_empty() {
@@ -5184,7 +5544,7 @@ impl PfcpServer {
         }
         for chunk in reports.chunks(N6_REPORTS_PER_NODE_REPORT) {
             let payload = crate::n4_build::build_n6_delay_node_report(&self.local_node_id, chunk);
-            let peer = self.send_tracked_node_report(&payload).await?;
+            let peer = self.send_tracked_node_report(cp, &payload).await?;
             for r in chunk {
                 let a = r.measurement_endpoint_address;
                 let endpoint = a
@@ -5217,11 +5577,20 @@ impl PfcpServer {
         Ok(())
     }
 
-    /// Send a UPF-initiated Node Report Request with `payload` to the associated
-    /// CP function, tracked for T1/N1 retransmission. Returns the peer.
-    async fn send_tracked_node_report(&self, payload: &[u8]) -> Result<SocketAddr, String> {
-        let Some(peer) = self.association.read().await.as_ref().map(|a| a.peer_addr) else {
-            return Err("no PFCP association: no CP function to report to".to_string());
+    /// Send a UPF-initiated Node Report Request with `payload` to the CP function `cp`
+    /// (its Node ID), tracked for T1/N1 retransmission. Returns the peer.
+    async fn send_tracked_node_report(
+        &self,
+        cp: &[u8],
+        payload: &[u8],
+    ) -> Result<SocketAddr, String> {
+        let associations = self.associations().await;
+        let Some(peer) = associations
+            .iter()
+            .find(|a| a.node_id == cp)
+            .map(|a| a.peer_addr)
+        else {
+            return Err("the PFCP association of the CP function that asked is gone".to_string());
         };
         let seq = self.alloc_seq();
         let message = self.build_response(pfcp_type::NODE_REPORT_REQUEST, 0, seq, payload, false);
@@ -5233,7 +5602,7 @@ impl PfcpServer {
                 upf_seid: 0,
                 attempts: 0,
                 last_sent: std::time::Instant::now(),
-                usage: Vec::new(),
+                content: ReportContent::default(),
             },
         );
         if let Err(e) = self.send_request(&message, peer).await {
@@ -5246,7 +5615,7 @@ impl PfcpServer {
     /// #1389: apply the GTP-U Path QoS Control Information of an Association
     /// Setup or Update Request (§5.24.5.2). Ignored unless GPQM is enabled: a
     /// UPF that did not advertise the feature does not act on it.
-    fn apply_path_qos_control(&self, payload: &[u8], replace_when_absent: bool) {
+    fn apply_path_qos_control(&self, cp: &[u8], payload: &[u8], replace_when_absent: bool) {
         if !self.gpqm() {
             return;
         }
@@ -5255,7 +5624,7 @@ impl PfcpServer {
             return;
         }
         if let Some(dp) = self.data_plane.read().unwrap().as_ref() {
-            dp.path_qos.lock().unwrap().configure(&controls);
+            dp.path_qos.lock().unwrap().of(cp).configure(&controls);
         }
         if !controls.is_empty() {
             log::info!(
@@ -5265,17 +5634,11 @@ impl PfcpServer {
         }
     }
 
-    /// #1389: stop GTP-U path QoS monitoring (the association is gone).
-    fn clear_path_qos_control(&self) {
-        if let Some(dp) = self.data_plane.read().unwrap().as_ref() {
-            dp.path_qos.lock().unwrap().clear();
-        }
-    }
-
     /// #1389: report GTP-U path QoS to the CP function in a PFCP Node Report
     /// Request (§5.24.5.2, §7.4.5.1), tracked for T1/N1 retransmission.
     pub async fn send_gtpu_path_qos_report(
         &self,
+        cp: &[u8],
         reports: &[nextgcore_pfcp::qos_monitoring::GtpUPathQosReport],
     ) -> Result<(), String> {
         if reports.is_empty() {
@@ -5283,7 +5646,7 @@ impl PfcpServer {
         }
         let payload =
             crate::n4_build::build_gtpu_path_qos_node_report(&self.local_node_id, reports);
-        let peer = self.send_tracked_node_report(&payload).await?;
+        let peer = self.send_tracked_node_report(cp, &payload).await?;
         for r in reports {
             log::info!(
                 "GTP-U path QoS report to {peer}: peer {:?}{:?} trigger {:?} avg {} ms",
@@ -5315,10 +5678,8 @@ impl PfcpServer {
         // (#1417 review M1). Only the associated CP function may update it.
         let associated = match &node_id {
             Some(id) => self
-                .association
-                .read()
+                .association_of(src_addr, Some(id))
                 .await
-                .as_ref()
                 .is_some_and(|a| &a.node_id == id),
             None => false,
         };
@@ -5327,13 +5688,13 @@ impl PfcpServer {
             (Some(_), false) => {
                 note_refusal(format_args!(
                     "PFCP Association Update Request from {src_addr} whose Node ID has no \
-                     established association: rejected (cause 72)"
+                     association with it: rejected (cause 72)"
                 ));
                 PfcpCause::NoEstablishedPfcpAssociation
             }
-            (Some(_), true) => {
-                self.apply_path_qos_control(payload, false);
-                self.apply_n6_delay_control(payload, false);
+            (Some(id), true) => {
+                self.apply_path_qos_control(id, payload, false);
+                self.apply_n6_delay_control(id, payload, false);
                 PfcpCause::RequestAccepted
             }
         };
@@ -5452,17 +5813,28 @@ impl PfcpServer {
             .collect()
     }
 
-    /// #1513: when a re-report is due, tell the CP function the current user-plane
+    /// #1513: the Node Report `seq` was answered, `accepted` or not, or abandoned.
+    /// Whether it was a path report (of whichever CP function, #2760).
+    async fn path_report_answered(&self, seq: u32, accepted: bool) -> bool {
+        let associations = self.associations.read().await;
+        associations
+            .iter()
+            .any(|a| a.path_ledger.lock().unwrap().answered(seq, accepted))
+    }
+
+    /// #1513: when a re-report to a CP function is due, tell it the current user-plane
     /// path state, from the data plane's path table: every failed path, and every
     /// path it may hold as failed that has answered since. Nothing is sent when there
     /// is nothing to tell.
     async fn resend_path_state_if_due(&self) {
-        if !self
-            .path_ledger
-            .lock()
-            .unwrap()
-            .start_round(std::time::Instant::now())
-        {
+        let now = std::time::Instant::now();
+        let due: Vec<_> = self
+            .associations()
+            .await
+            .into_iter()
+            .filter(|a| a.path_ledger.lock().unwrap().start_round(now))
+            .collect();
+        if due.is_empty() {
             return;
         }
         let Some(dp) = self.data_plane.read().unwrap().clone() else {
@@ -5486,29 +5858,35 @@ impl PfcpServer {
             .filter(|(_, failed)| **failed)
             .map(|(ip, _)| *ip)
             .collect();
-        let mut recovered: Vec<IpAddr> = {
-            let ledger = self.path_ledger.lock().unwrap();
-            ledger
-                .told_failed
-                .iter()
-                .filter(|ip| states.get(ip) == Some(&false))
-                .copied()
-                .collect()
-        };
         failed.sort();
-        recovered.sort();
-        for (failure, peers) in [(true, failed), (false, recovered)] {
-            if peers.is_empty() {
-                continue;
-            }
-            if let Err(e) = self.send_path_report(failure, &peers, true).await {
-                log::warn!("User-plane path state for {peers:?} was NOT re-reported: {e}");
+        for association in due {
+            let mut recovered: Vec<IpAddr> = {
+                let ledger = association.path_ledger.lock().unwrap();
+                ledger
+                    .told_failed
+                    .iter()
+                    .filter(|ip| states.get(ip) == Some(&false))
+                    .copied()
+                    .collect()
+            };
+            recovered.sort();
+            let of = |failure, paths| {
+                let reports = <[IpAddr]>::chunks(paths, PATHS_PER_NODE_REPORT);
+                reports.map(move |peers| (failure, peers))
+            };
+            for (failure, peers) in of(true, &failed).chain(of(false, &recovered)) {
+                if let Err(e) = self
+                    .send_path_report(&association, failure, peers, true)
+                    .await
+                {
+                    log::warn!("User-plane path state for {peers:?} was NOT re-reported: {e}");
+                }
             }
         }
     }
 
-    /// Report N3/N9 user-plane path FAILURE or RECOVERY for `peers` to the CP
-    /// function in a PFCP Node Report Request (#935, TS 29.244 §7.4.5.1), tracked for
+    /// Report N3/N9 user-plane path FAILURE or RECOVERY for `peers` to every CP
+    /// function (#2760), each in a PFCP Node Report Request (#935, TS 29.244 §7.4.5.1), tracked for
     /// T1/N1 retransmission like a Session Report Request until its Node Report
     /// Response arrives. Without an association there is nobody to report to.
     pub async fn send_node_report(
@@ -5516,30 +5894,44 @@ impl PfcpServer {
         failure: bool,
         peers: &[std::net::IpAddr],
     ) -> Result<(), String> {
+        if peers.is_empty() {
+            return Err("no peers to report".to_string());
+        }
         let _sending = self.path_send.lock().await;
-        self.send_path_report(failure, peers, false).await
+        let associations = self.associations().await;
+        if associations.is_empty() {
+            return Err("no PFCP association: no CP function to report the path to".to_string());
+        }
+        // One that cannot be reached does not keep the report from the others.
+        let mut result = Ok(());
+        for association in &associations {
+            if let Err(e) = self
+                .send_path_report(association, failure, peers, false)
+                .await
+            {
+                result = Err(e);
+            }
+        }
+        result
     }
 
-    /// [`Self::send_node_report`] with `path_send` held; `resend` for a report of a
-    /// re-report round.
+    /// [`Self::send_node_report`] to one CP function, with `path_send` held; `resend`
+    /// for a report of a re-report round.
     async fn send_path_report(
         &self,
+        association: &PfcpAssociation,
         failure: bool,
         peers: &[std::net::IpAddr],
         resend: bool,
     ) -> Result<(), String> {
-        if peers.is_empty() {
-            return Err("no peers to report".to_string());
-        }
-        let Some(peer) = self.association.read().await.as_ref().map(|a| a.peer_addr) else {
-            return Err("no PFCP association: no CP function to report the path to".to_string());
-        };
+        let peer = association.peer_addr;
         let payload =
             crate::n4_build::build_node_report_request(&self.local_node_id, failure, peers);
         let seq = self.alloc_seq();
         let message = self.build_response(pfcp_type::NODE_REPORT_REQUEST, 0, seq, &payload, false);
         // #1513: recorded before it is sent, so its response always finds it.
-        self.path_ledger
+        association
+            .path_ledger
             .lock()
             .unwrap()
             .sent(seq, failure, peers, resend);
@@ -5551,12 +5943,12 @@ impl PfcpServer {
                 upf_seid: 0,
                 attempts: 0,
                 last_sent: std::time::Instant::now(),
-                usage: Vec::new(),
+                content: ReportContent::default(),
             },
         );
         if let Err(e) = self.send_request(&message, peer).await {
             self.pending_reports.lock().await.remove(&seq);
-            self.path_ledger.lock().unwrap().answered(seq, false);
+            association.path_ledger.lock().unwrap().answered(seq, false);
             return Err(format!("Failed to send Node Report Request: {e}"));
         }
         log::info!(
@@ -5568,14 +5960,31 @@ impl PfcpServer {
 
     /// Send a Session Report Request carrying a Downlink Data Report
     /// (TS 29.244 7.5.8.2) when the first DL packet is buffered under a
-    /// BUFF+NOCP FAR.
+    /// BUFF+NOCP FAR. One that is not delivered is raised again (#2749).
     pub async fn send_downlink_data_report(
         &self,
         upf_seid: u64,
         smf_seid: u64,
         pdr_id: u16,
-        qfi: Option<u8>,
+        flow: crate::dl_buffer::Flow,
     ) -> Result<(), String> {
+        let content = ReportContent {
+            usage: Vec::new(),
+            downlink: Some(flow),
+        };
+        self.try_downlink_data_report(upf_seid, smf_seid, pdr_id, content.clone())
+            .await
+            .inspect_err(|_| self.report_not_delivered(upf_seid, &content))
+    }
+
+    async fn try_downlink_data_report(
+        &self,
+        upf_seid: u64,
+        smf_seid: u64,
+        pdr_id: u16,
+        content: ReportContent,
+    ) -> Result<(), String> {
+        let qfi = content.downlink.and_then(|flow| flow.1);
         let smf_addr = {
             let sessions = self.sessions.read().await;
             sessions.get(&upf_seid).map(|s| s.smf_addr)
@@ -5604,7 +6013,7 @@ impl PfcpServer {
             smf_addr,
             &payload,
             "Downlink Data Report",
-            Vec::new(),
+            content,
         )
         .await?;
         log::info!(
@@ -5661,7 +6070,7 @@ impl PfcpServer {
             smf_addr,
             &payload,
             "Error Indication Report",
-            Vec::new(),
+            ReportContent::default(),
         )
         .await?;
         log::info!(
@@ -5831,7 +6240,10 @@ impl PfcpServer {
             smf_addr,
             &payload,
             "Session Report Request (URR)",
-            reports.clone(),
+            ReportContent {
+                usage: reports.clone(),
+                downlink: None,
+            },
         )
         .await?;
 
@@ -5937,7 +6349,10 @@ impl PfcpServer {
             smf_addr,
             &payload,
             "Session Report Request (quota exhausted)",
-            vec![report.clone()],
+            ReportContent {
+                usage: vec![report.clone()],
+                downlink: None,
+            },
         )
         .await
         .inspect_err(|_| {
@@ -5980,7 +6395,7 @@ impl PfcpServer {
         smf_addr: SocketAddr,
         payload: &[u8],
         what: &str,
-        usage: Vec<crate::data_plane::UrrReportEntry>,
+        content: ReportContent,
     ) -> Result<(), String> {
         {
             let mut q = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
@@ -5994,7 +6409,7 @@ impl PfcpServer {
                     smf_addr,
                     payload: payload.to_vec(),
                     what: what.to_string(),
-                    usage,
+                    content,
                 });
                 log::debug!(
                     "{what} for SEID {upf_seid:#x} held behind the response that is waiting \
@@ -6003,7 +6418,7 @@ impl PfcpServer {
                 return Ok(());
             }
         }
-        self.transmit_report(upf_seid, smf_seid, smf_addr, payload, usage, false)
+        self.transmit_report(upf_seid, smf_seid, smf_addr, payload, content, false)
             .await
             .map_err(|e| format!("Failed to send {what}: {e}"))
     }
@@ -6012,7 +6427,9 @@ impl PfcpServer {
     /// stays pending: T1 retransmits it and N1 gives its usage back.
     async fn send_held_report(&self, upf_seid: u64, h: HeldReport) {
         if let Err(e) = self
-            .transmit_report(upf_seid, h.smf_seid, h.smf_addr, &h.payload, h.usage, true)
+            .transmit_report(
+                upf_seid, h.smf_seid, h.smf_addr, &h.payload, h.content, true,
+            )
             .await
         {
             log::warn!(
@@ -6032,7 +6449,7 @@ impl PfcpServer {
         smf_seid: u64,
         smf_addr: SocketAddr,
         payload: &[u8],
-        usage: Vec<crate::data_plane::UrrReportEntry>,
+        content: ReportContent,
         keep_unsent: bool,
     ) -> std::io::Result<()> {
         let seq = self.alloc_seq();
@@ -6055,7 +6472,7 @@ impl PfcpServer {
                     upf_seid,
                     attempts: 0,
                     last_sent: std::time::Instant::now(),
-                    usage,
+                    content,
                 },
             );
         }
@@ -6078,7 +6495,7 @@ impl PfcpServer {
         // Collect work under the lock, then send without holding it.
         let now = std::time::Instant::now();
         let mut to_send: Vec<(u32, Vec<u8>, SocketAddr)> = Vec::new();
-        let mut gave_up: Vec<(u32, u64, Vec<crate::data_plane::UrrReportEntry>)> = Vec::new();
+        let mut gave_up: Vec<(u32, u64, ReportContent)> = Vec::new();
         {
             let mut pending = self.pending_reports.lock().await;
             pending.retain(|&seq, p| {
@@ -6087,7 +6504,7 @@ impl PfcpServer {
                 }
                 if p.attempts >= PFCP_N1_MAX_RETRANSMIT {
                     // N1 exhausted: give up on this request.
-                    gave_up.push((seq, p.upf_seid, std::mem::take(&mut p.usage)));
+                    gave_up.push((seq, p.upf_seid, std::mem::take(&mut p.content)));
                     return false;
                 }
                 p.attempts += 1;
@@ -6104,9 +6521,9 @@ impl PfcpServer {
                 Err(e) => log::error!("Failed to retransmit Session Report (seq={seq}): {e}"),
             }
         }
-        for (seq, upf_seid, usage) in gave_up {
+        for (seq, upf_seid, content) in gave_up {
             // #1513: an abandoned path report was not delivered either.
-            self.path_ledger.lock().unwrap().answered(seq, false);
+            self.path_report_answered(seq, false).await;
             log::error!(
                 "Session Report Request (seq={seq}, SEID=0x{upf_seid:x}) abandoned after {} retransmissions (N1) — peer unresponsive",
                 PFCP_N1_MAX_RETRANSMIT
@@ -6117,12 +6534,7 @@ impl PfcpServer {
             // arrived but whose every response was lost -- is the less likely of the
             // two, and an over-report is visible to the CP function where a dropped one
             // is not.)
-            if !usage.is_empty() {
-                let dp = self.data_plane.read().unwrap().clone();
-                if let Some(dp) = dp {
-                    dp.restore_urr_usage(&usage);
-                }
-            }
+            self.report_not_delivered(upf_seid, &content);
         }
     }
 
@@ -6196,29 +6608,48 @@ impl PfcpServer {
     /// Test hook (#1513): make a scheduled path state re-report due now (avoids
     /// waiting the real T1). Returns whether one was scheduled.
     fn test_path_resend_now(&self) -> bool {
-        let mut ledger = self.path_ledger.lock().unwrap();
-        let scheduled = ledger.resend_at.is_some();
-        if scheduled {
-            ledger.resend_at = Some(std::time::Instant::now());
+        let mut scheduled = false;
+        for a in self.test_associations() {
+            let mut ledger = a.path_ledger.lock().unwrap();
+            if ledger.resend_at.is_some() {
+                ledger.resend_at = Some(std::time::Instant::now());
+                scheduled = true;
+            }
         }
         scheduled
     }
 
-    /// Test hook (#1513): path reports awaiting their response.
-    fn test_path_in_flight(&self) -> usize {
-        self.path_ledger.lock().unwrap().in_flight.len()
+    /// Test hook: the associations, from code that is not async.
+    fn test_associations(&self) -> Vec<Arc<PfcpAssociation>> {
+        loop {
+            if let Ok(a) = self.associations.try_read() {
+                return a.clone();
+            }
+            std::thread::yield_now();
+        }
     }
 
-    /// Test hook (#1513): the peers the CP function may hold as failed.
-    fn test_told_failed(&self) -> Vec<IpAddr> {
-        let mut v: Vec<IpAddr> = self
-            .path_ledger
-            .lock()
-            .unwrap()
-            .told_failed
+    /// Test hook: the only association.
+    fn test_association(&self) -> Arc<PfcpAssociation> {
+        let all = self.test_associations();
+        assert_eq!(all.len(), 1, "one association");
+        all[0].clone()
+    }
+
+    /// Test hook (#1513): path reports awaiting their response.
+    fn test_path_in_flight(&self) -> usize {
+        self.test_associations()
             .iter()
-            .copied()
-            .collect();
+            .map(|a| a.path_ledger.lock().unwrap().in_flight.len())
+            .sum()
+    }
+
+    /// Test hook (#1513): the peers a CP function may hold as failed.
+    fn test_told_failed(&self) -> Vec<IpAddr> {
+        let mut v: Vec<IpAddr> = Vec::new();
+        for a in self.test_associations() {
+            v.extend(a.path_ledger.lock().unwrap().told_failed.iter());
+        }
         v.sort();
         v
     }
@@ -6506,7 +6937,7 @@ mod tests {
         let upf_seid = upf_seid.expect("the response waits for the data plane");
 
         server
-            .send_downlink_data_report(upf_seid, 0x2287_0003, 1, None)
+            .send_downlink_data_report(upf_seid, 0x2287_0003, 1, (2, None))
             .await
             .expect("queued");
         let mut buf = vec![0u8; 4096];
@@ -6627,7 +7058,7 @@ mod tests {
                 smf.local_addr().unwrap(),
                 &[],
                 "Session Report Request (URR)",
-                Vec::new(),
+                ReportContent::default(),
             )
             .await
             .expect("sent");
@@ -6833,7 +7264,7 @@ mod tests {
                 let upf_seid = server.sessions.read().await.keys().copied().next();
                 let upf_seid = upf_seid.expect("the session");
                 server
-                    .send_downlink_data_report(upf_seid, 0x2301_0004, 1, None)
+                    .send_downlink_data_report(upf_seid, 0x2301_0004, 1, (2, None))
                     .await
                     .expect("sent or held");
                 (rx, events_applied)
@@ -7018,7 +7449,7 @@ mod tests {
         let resp = exchange(&smf, addr, &encode_pfcp(5, None, 1, &payload)).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
         assert_eq!(up_features(&resp), vec![0x10, 0x01, 0, 0, 0, 0, 0, 0]);
-        assert!(!dp.path_qos.lock().unwrap().is_active());
+        assert!(!dp.path_qos.lock().unwrap().values().any(|m| m.is_active()));
     }
 
     /// #1417 review M1, §6.2.7.2.2: with no association, an Association Update
@@ -7041,7 +7472,7 @@ mod tests {
             response_cause(&resp),
             PfcpCause::NoEstablishedPfcpAssociation as u8
         );
-        assert!(!dp.path_qos.lock().unwrap().is_active());
+        assert!(!dp.path_qos.lock().unwrap().values().any(|m| m.is_active()));
         assert!(!server.is_associated().await);
     }
 
@@ -7063,7 +7494,7 @@ mod tests {
         let resp = exchange(&smf, addr, &encode_pfcp(5, None, 1, &payload)).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
         assert_eq!(up_features(&resp), vec![0x10, 0x01, 0, 0, 0x04, 0, 0, 0]);
-        assert!(dp.path_qos.lock().unwrap().controls()[0].n3);
+        assert!(dp.path_qos.lock().unwrap().of(&SMF_NODE_IE).controls()[0].n3);
 
         // Association Update with a periodic control on an explicit peer.
         use nextgcore_pfcp::qos_monitoring::{
@@ -7092,7 +7523,8 @@ mod tests {
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
         assert_eq!(up_features(&resp)[4], 0x04, "GPQM");
         {
-            let m = dp.path_qos.lock().unwrap();
+            let mut all = dp.path_qos.lock().unwrap();
+            let m = all.of(&SMF_NODE_IE);
             assert_eq!(m.controls().len(), 1);
             assert_eq!(
                 m.controls()[0].peers,
@@ -7105,7 +7537,7 @@ mod tests {
         bare.add_node_id(&NodeId::Ipv4(Ipv4Addr::new(127, 0, 0, 9)));
         let resp = exchange(&smf, addr, &encode_pfcp(7, None, 3, &bare.build())).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        assert!(dp.path_qos.lock().unwrap().is_active());
+        assert!(dp.path_qos.lock().unwrap().values().any(|m| m.is_active()));
 
         // Node ID is M in the Update (Table 7.4.4.3-1).
         let resp = exchange(&smf, addr, &encode_pfcp(7, None, 4, &[])).await;
@@ -7123,7 +7555,7 @@ mod tests {
             PfcpCause::NoEstablishedPfcpAssociation as u8
         );
         assert_eq!(
-            dp.path_qos.lock().unwrap().controls()[0].peers,
+            dp.path_qos.lock().unwrap().of(&SMF_NODE_IE).controls()[0].peers,
             vec!["10.0.0.9".parse::<IpAddr>().unwrap()],
             "a foreign Update must not replace the provisioning"
         );
@@ -7133,7 +7565,7 @@ mod tests {
         rel.add_node_id(&NodeId::Ipv4(Ipv4Addr::new(127, 0, 0, 9)));
         let resp = exchange(&smf, addr, &encode_pfcp(9, None, 5, &rel.build())).await;
         assert_eq!(resp[1], pfcp_type::ASSOCIATION_RELEASE_RESPONSE);
-        assert!(!dp.path_qos.lock().unwrap().is_active());
+        assert!(!dp.path_qos.lock().unwrap().values().any(|m| m.is_active()));
     }
 
     /// #1389: a GTP-U path QoS report goes out as a Node Report Request with GPQR
@@ -7163,7 +7595,7 @@ mod tests {
             ..Default::default()
         };
         server
-            .send_gtpu_path_qos_report(std::slice::from_ref(&report))
+            .send_gtpu_path_qos_report(&SMF_NODE_IE, std::slice::from_ref(&report))
             .await
             .unwrap();
         let mut buf = vec![0u8; 2048];
@@ -7235,6 +7667,7 @@ mod tests {
         dp.n6_delay
             .lock()
             .unwrap()
+            .of(&SMF_NODE_IE)
             .controls()
             .map(|c| c.id)
             .collect()
@@ -7262,7 +7695,7 @@ mod tests {
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
         assert_eq!(up_features(&resp), vec![0x10, 0x01, 0, 0, 0, 0, 0, 0]);
         assert_eq!(find(&resp, 354), None);
-        assert!(!dp.n6_delay.lock().unwrap().is_active());
+        assert!(!dp.n6_delay.lock().unwrap().values().any(|m| m.is_active()));
         let mut upd = crate::n4_build::PfcpMessageBuilder::new();
         upd.add_node_id(&NodeId::Ipv4(Ipv4Addr::new(127, 0, 0, 9)));
         let mut upd = upd.build();
@@ -7271,7 +7704,7 @@ mod tests {
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
         assert_eq!(up_features(&resp), vec![0x10, 0x01, 0, 0, 0, 0, 0, 0]);
         assert_eq!(find(&resp, 354), None);
-        assert!(!dp.n6_delay.lock().unwrap().is_active());
+        assert!(!dp.n6_delay.lock().unwrap().values().any(|m| m.is_active()));
     }
 
     /// #1389 part 2 (TS 29.244 §5.33.8.1-2, §8.2.25): enabled, the UPF advertises
@@ -7356,7 +7789,7 @@ mod tests {
         node(&mut rel);
         let resp = exchange(&smf, addr, &encode_pfcp(9, None, 8, &rel.build())).await;
         assert_eq!(resp[1], pfcp_type::ASSOCIATION_RELEASE_RESPONSE);
-        assert!(!dp.n6_delay.lock().unwrap().is_active());
+        assert!(!dp.n6_delay.lock().unwrap().values().any(|m| m.is_active()));
     }
 
     /// #1389 part 2, mixed versions: the Association Setup Response of a UPF with
@@ -7407,7 +7840,10 @@ mod tests {
             ..Default::default()
         };
         let reports: Vec<_> = (0..20).map(report).collect();
-        server.send_n6_delay_report(&reports).await.unwrap();
+        server
+            .send_n6_delay_report(&SMF_NODE_IE, &reports)
+            .await
+            .unwrap();
         let mut got = Vec::new();
         let mut buf = vec![0u8; 4096];
         for _ in 0..2 {
@@ -7702,9 +8138,9 @@ mod tests {
         u64,
     ) {
         let (server, smf, addr, mut rx) = spawn_test_server().await;
-        let dp = Arc::new(crate::data_plane::DataPlane::new(Arc::new(
-            AtomicBool::new(false),
-        )));
+        let mut dp = crate::data_plane::DataPlane::new(Arc::new(AtomicBool::new(false)));
+        dp.gtpu_socket = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        let dp = Arc::new(dp);
         server.set_data_plane(dp.clone());
 
         let assoc = build_association_setup_request_payload(Some(1));
@@ -8751,7 +9187,11 @@ mod tests {
 
         // A Session Retention Information naming another CP entity drops it.
         let kept = server
-            .retain_association_sessions(&[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))], addr)
+            .retain_association_sessions(
+                &SMF_NODE_IE,
+                &[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))],
+                addr,
+            )
             .await;
         assert_eq!(kept, 0);
         assert_eq!(
@@ -8768,7 +9208,9 @@ mod tests {
         .await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
         assert_eq!(server.teids.in_use(), 2);
-        server.delete_association_sessions(addr, "#1815 test").await;
+        server
+            .end_association(&server.test_association(), "#1815 test")
+            .await;
         assert_eq!(
             server.teids.in_use(),
             0,
@@ -9343,13 +9785,19 @@ mod tests {
         apply_next(&mut rx, &dp).await;
         assert_eq!(far(2), (0x0C, 0, tunnel(0x0A0A), Some(1)));
         assert_eq!(session.dl_buffer_capacity(Some(1)), 5);
-        session.buffer_dl_packet(vec![0x45; 20], Some(1));
+        dp.dl_buffers.push(
+            session.upf_seid,
+            (2, None),
+            &[0x45; 20],
+            5,
+            std::time::Instant::now(),
+        );
         let resp = exchange(&smf, addr, &modify(action_only(0x02))).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
         apply_next(&mut rx, &dp).await;
         assert_eq!(far(2), (0x02, 0, tunnel(0x0A0A), Some(1)));
         assert!(
-            session.dl_buffer.lock().unwrap().is_empty(),
+            dp.dl_buffers.len(session.upf_seid) == 0,
             "the buffered packet is flushed on the kept tunnel"
         );
 
@@ -13227,12 +13675,13 @@ mod tests {
     #[tokio::test]
     async fn the_sync_association_gauge_follows_the_wire_association() {
         let (server, smf, addr, _rx) = spawn_test_server().await;
-        let gauge = server.associated_handle();
+        let gauge = server.association_count_handle();
 
         // Before Association Setup: honestly zero. A gate polling this fails here rather
         // than passing a UPF that cannot legally carry a session (TS 29.244 §6.2.6.2).
-        assert!(
-            !gauge.load(Ordering::Relaxed),
+        assert_eq!(
+            gauge.load(Ordering::Relaxed),
+            0,
             "a fresh server must not report an association"
         );
 
@@ -13243,12 +13692,13 @@ mod tests {
             PfcpCause::RequestAccepted as u8,
             "the Association Setup this assertion depends on must succeed"
         );
-        assert!(
+        assert_eq!(
             gauge.load(Ordering::Relaxed),
+            1,
             "the gauge must follow a real Association Setup Request"
         );
         // The async authority and its projection must agree.
-        assert_eq!(server.is_associated().await, gauge.load(Ordering::Relaxed));
+        assert!(server.is_associated().await);
 
         // And it must come back DOWN. A gauge that only ever counts up would satisfy the
         // assertion above and still be wrong.
@@ -13268,8 +13718,9 @@ mod tests {
             PfcpCause::RequestAccepted as u8,
             "the Association Release this assertion depends on must succeed"
         );
-        assert!(
-            !gauge.load(Ordering::Relaxed),
+        assert_eq!(
+            gauge.load(Ordering::Relaxed),
+            0,
             "the gauge must clear when the peer releases the association"
         );
     }
@@ -13414,6 +13865,9 @@ mod tests {
     /// Node ID comes from `SMF_PFCP_ADDR`, so it is the same across pod restarts
     /// while the pod IP is not.
     const SMF_NODE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 9);
+
+    /// [`SMF_NODE`] as a Node ID IE value (§8.2.38): type 0, IPv4.
+    const SMF_NODE_IE: [u8; 5] = [0, 127, 0, 0, 9];
 
     /// The CP SEID every incarnation hands its first session: smfd without durable
     /// state derives it from the SM context reference, which restarts at 1 in every
@@ -14078,7 +14532,7 @@ mod tests {
     async fn responses_from_the_wrong_host_are_dropped() {
         let (server, smf, upf_seid, smf_seid) = server_with_session().await;
         server
-            .send_downlink_data_report(upf_seid, smf_seid, 2, Some(9))
+            .send_downlink_data_report(upf_seid, smf_seid, 2, (2, Some(9)))
             .await
             .unwrap();
         let (hdr, _) = {
@@ -14159,7 +14613,7 @@ mod tests {
         let smf_addr = smf.local_addr().unwrap();
         assert_eq!(held(&server).await, vec![(x, FIRST_CP_SEID, smf_addr)]);
         assert_eq!(
-            server.association.read().await.as_ref().unwrap().peer_addr,
+            server.test_association().peer_addr,
             smf_addr,
             "the association is still the real SMF's"
         );
@@ -14207,7 +14661,7 @@ mod tests {
             "fail-closed: judged by the fresh resolution, and refused"
         );
         assert_eq!(
-            server.association.read().await.as_ref().unwrap().peer_addr,
+            server.test_association().peer_addr,
             smf.local_addr().unwrap()
         );
     }
@@ -14387,48 +14841,29 @@ mod tests {
     }
 
     /// #968 round 3: a listed host may move a LIVE association only as the same CP
-    /// function -- same Node ID (the #718 new-pod-IP case) or one of its own hosts. A
-    /// DIFFERENT CP function from another listed host is refused (cause 64) and the
-    /// sessions stay; once the association is released, it may associate.
+    /// function, the same Node ID (the #718 new-pod-IP case). #2760: a DIFFERENT CP
+    /// function gets an association of its own and moves nothing.
     #[tokio::test]
     async fn a_listed_host_moves_a_live_association_only_as_the_same_cp_function() {
         let (server, smf_a, upf, _rx) = spawn_test_server().await;
         server.set_allowed_peers(PeerAllowlist::parse("127.0.0.1, 127.0.0.2, 127.0.0.3").unwrap());
         associate(&smf_a, upf, SMF_NODE, 100, None).await;
         let x = establish(&server, &smf_a, upf, FIRST_CP_SEID).await;
+        let peers = || -> Vec<SocketAddr> {
+            let all = server.test_associations();
+            all.iter().map(|a| a.peer_addr).collect()
+        };
 
         let other_cp = UdpSocket::bind("127.0.0.2:0").await.unwrap();
-        assert_eq!(
-            setup_cause(&other_cp, upf, Ipv4Addr::new(127, 0, 0, 2), 5).await,
-            PfcpCause::RequestRejected as u8,
-            "another CP function cannot evict the live one"
-        );
+        associate(&other_cp, upf, Ipv4Addr::new(127, 0, 0, 2), 5, None).await;
+        let (a, b) = (smf_a.local_addr().unwrap(), other_cp.local_addr().unwrap());
         assert_eq!(held(&server).await.len(), 1, "{x:#x} survives");
-        assert_eq!(
-            server.association.read().await.as_ref().unwrap().peer_addr,
-            smf_a.local_addr().unwrap()
-        );
+        assert_eq!(peers(), vec![a, b]);
 
-        // The same CP function (same Node ID) at a new listed address moves it.
+        // The same CP function (same Node ID) at a new listed address moves its own.
         let moved = UdpSocket::bind("127.0.0.3:0").await.unwrap();
-        assert_eq!(
-            setup_cause(&moved, upf, SMF_NODE, 6).await,
-            PfcpCause::RequestAccepted as u8
-        );
-        assert_eq!(
-            server.association.read().await.as_ref().unwrap().peer_addr,
-            moved.local_addr().unwrap()
-        );
-
-        // Released: now the other CP function may associate.
-        let mut rel = crate::n4_build::PfcpMessageBuilder::new();
-        rel.add_node_id(&NodeId::Ipv4(SMF_NODE));
-        let resp = exchange(&moved, upf, &encode_pfcp(9, None, 7, &rel.build())).await;
-        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        assert_eq!(
-            setup_cause(&other_cp, upf, Ipv4Addr::new(127, 0, 0, 2), 8).await,
-            PfcpCause::RequestAccepted as u8
-        );
+        associate(&moved, upf, SMF_NODE, 6, None).await;
+        assert_eq!(peers(), vec![moved.local_addr().unwrap(), b]);
     }
 
     /// #968 review, MAJOR 3: the association is the CP function's, not one UDP
@@ -14472,7 +14907,7 @@ mod tests {
         b.add_u32(pfcp_ie::RECOVERY_TIME_STAMP, 1);
         let resp = exchange(&smf, upf, &encode_pfcp(5, None, 1, &b.build())).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        let assoc = server.association.read().await.clone().unwrap();
+        let assoc = server.test_association();
         assert!(
             assoc.owns(IpAddr::from([127, 0, 0, 1])),
             "{:?}",
@@ -14535,13 +14970,7 @@ mod tests {
         let assoc = build_association_setup_request_payload(Some(unix as u32));
         let _ = exchange(&smf, addr, &encode_pfcp(5, None, 1, &assoc)).await;
         assert_eq!(
-            server
-                .association
-                .read()
-                .await
-                .as_ref()
-                .unwrap()
-                .recovery_time_stamp,
+            server.test_association().recovery_time_stamp,
             unix as u32,
             "as sent, not normalised"
         );
@@ -14615,13 +15044,13 @@ mod tests {
         for (seid, cp_seid, _) in held(&server).await {
             if seid != z {
                 server
-                    .send_downlink_data_report(seid, cp_seid, 1, None)
+                    .send_downlink_data_report(seid, cp_seid, 1, (2, None))
                     .await
                     .unwrap();
             }
         }
         server
-            .send_downlink_data_report(z, FIRST_CP_SEID, 7, None)
+            .send_downlink_data_report(z, FIRST_CP_SEID, 7, (2, None))
             .await
             .unwrap();
         assert_eq!(
@@ -14667,7 +15096,7 @@ mod tests {
             vec![(x, FIRST_CP_SEID, smf_b.local_addr().unwrap())]
         );
         server
-            .send_downlink_data_report(x, FIRST_CP_SEID, 1, None)
+            .send_downlink_data_report(x, FIRST_CP_SEID, 1, (2, None))
             .await
             .unwrap();
         assert_eq!(first_report(&smf_b).await, (FIRST_CP_SEID, 1));
@@ -15239,8 +15668,9 @@ mod tests {
         let (server, smf, upf, _rx) = spawn_test_server().await;
         associate(&smf, upf, SMF_NODE, 100, None).await;
         // An IPv6 destination from the IPv4 socket: the send fails.
-        server.association.write().await.as_mut().unwrap().peer_addr =
-            "[::1]:8805".parse().unwrap();
+        Arc::get_mut(&mut server.associations.write().await[0])
+            .expect("nothing else holds it")
+            .peer_addr = "[::1]:8805".parse().unwrap();
         assert!(server
             .send_node_report(true, &["10.1.2.7".parse().unwrap()])
             .await
@@ -15269,7 +15699,7 @@ mod tests {
         assert_eq!(server.test_told_failed(), vec![ip]);
 
         for _ in 0..HEARTBEAT_MAX_MISSES {
-            server.send_heartbeat_request().await.expect("sent");
+            assert_eq!(server.send_heartbeat_requests().await, 1);
             server.close_heartbeat_round().await;
         }
         assert!(!server.is_associated().await, "torn down");
@@ -15332,7 +15762,7 @@ mod tests {
         let (server, smf, upf, _rx) = spawn_test_server().await;
         associate(&smf, upf, SMF_NODE, 100, None).await;
         for _ in 0..2 {
-            server.send_heartbeat_request().await.expect("sent");
+            assert_eq!(server.send_heartbeat_requests().await, 1);
             let (seq, bytes) = next_heartbeat_476(&smf).await;
             let payload = crate::n4_build::build_heartbeat_request_with_load(
                 server.recovery_time_stamp,
@@ -15372,9 +15802,9 @@ mod tests {
         );
         let (server, smf, upf, _rx) = spawn_test_server().await;
         associate(&smf, upf, SMF_NODE, 100, None).await;
-        server.send_heartbeat_request().await.expect("sent");
+        assert_eq!(server.send_heartbeat_requests().await, 1);
         let (seq1, first) = next_heartbeat_476(&smf).await;
-        server.send_heartbeat_request().await.expect("sent");
+        assert_eq!(server.send_heartbeat_requests().await, 1);
         let (seq2, second) = next_heartbeat_476(&smf).await;
         assert_ne!(seq1, seq2, "two PFCP requests");
         let (lci1, lci2) = (heartbeat_lci_476(&first), heartbeat_lci_476(&second));
@@ -15440,30 +15870,17 @@ mod tests {
         );
     }
 
-    /// #718 / #968 round 3: retention is defined for the SAME Node ID only, and a
-    /// DIFFERENT CP function cannot replace a live association at all: its Setup is
-    /// refused (cause 64), so it can neither adopt nor delete the previous one's
-    /// sessions.
+    /// #718 / #968 round 3: retention is defined for the SAME Node ID only. A DIFFERENT
+    /// CP function that asks for it can neither adopt nor delete the sessions of the
+    /// first one, which keeps its association (#2760).
     #[tokio::test]
     async fn a_different_cp_function_cannot_retain_the_previous_ones_sessions() {
         let (server, smf_a, upf, _rx) = spawn_test_server().await;
-        let smf_b = UdpSocket::bind("127.0.0.2:0").await.unwrap();
-        server.set_allowed_peers(PeerAllowlist::parse("127.0.0.0/8").unwrap());
+        let smf_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         associate(&smf_a, upf, SMF_NODE, 100, None).await;
         let x = establish(&server, &smf_a, upf, FIRST_CP_SEID).await;
 
-        let resp = exchange(
-            &smf_b,
-            upf,
-            &encode_pfcp(
-                5,
-                None,
-                100,
-                &association_setup(Ipv4Addr::new(127, 0, 0, 10), 100, Some(&[])),
-            ),
-        )
-        .await;
-        assert_eq!(response_cause(&resp), PfcpCause::RequestRejected as u8);
+        let resp = associate(&smf_b, upf, OTHER_NODE, 100, Some(&[])).await;
         assert!(
             !psrei(&resp),
             "nothing was retained for a different Node ID"
@@ -15471,8 +15888,543 @@ mod tests {
         assert_eq!(
             held(&server).await,
             vec![(x, FIRST_CP_SEID, smf_a.local_addr().unwrap())],
-            "and nothing was deleted"
+            "and nothing was deleted or moved"
         );
+    }
+
+    // ── #2760: several CP functions ──
+
+    /// The Node ID of a second CP function.
+    const OTHER_NODE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 10);
+
+    /// Two CP functions, `a` (SMF_NODE) and `b` (OTHER_NODE), each with one session
+    /// under the SAME CP SEID and rule IDs and its own UE address, installed in the
+    /// data plane.
+    struct TwoCps {
+        server: Arc<PfcpServer>,
+        upf: SocketAddr,
+        dp: Arc<crate::data_plane::DataPlane>,
+        rx: mpsc::Receiver<PfcpSessionEvent>,
+        a: UdpSocket,
+        b: UdpSocket,
+        /// The UPF SEIDs of a's and b's session.
+        x: u64,
+        y: u64,
+    }
+
+    /// The Recovery Time Stamp both associate with.
+    const RTS_2760: u32 = 100;
+
+    async fn two_cps(b_host: &str) -> TwoCps {
+        let (server, a, upf, mut rx) = spawn_test_server().await;
+        // The hosts of both, and a's Node ID address.
+        let hosts = "127.0.0.1, 127.0.0.2, 127.0.0.9";
+        server.set_allowed_peers(PeerAllowlist::parse(hosts).unwrap());
+        let b = UdpSocket::bind((b_host, 0)).await.unwrap();
+        let dp = Arc::new(crate::data_plane::DataPlane::new(Arc::new(
+            AtomicBool::new(false),
+        )));
+        server.set_data_plane(dp.clone());
+        let mut seids = Vec::new();
+        for (i, (sock, node)) in [(&a, SMF_NODE), (&b, OTHER_NODE)].into_iter().enumerate() {
+            associate(sock, upf, node, RTS_2760, None).await;
+            let before: Vec<u64> = held(&server).await.iter().map(|s| s.0).collect();
+            let resp = establish_from_2424(
+                sock,
+                upf,
+                2,
+                (node, FIRST_CP_SEID, node),
+                Some(Ipv4Addr::new(10, 45, 27, 60 + i as u8)),
+                None,
+                false,
+            )
+            .await;
+            assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+            apply_next(&mut rx, &dp).await;
+            let new = held(&server).await;
+            seids.push(new.iter().find(|s| !before.contains(&s.0)).unwrap().0);
+        }
+        TwoCps {
+            server,
+            upf,
+            dp,
+            rx,
+            a,
+            b,
+            x: seids[0],
+            y: seids[1],
+        }
+    }
+
+    impl TwoCps {
+        /// Whether a's and b's sessions are there, in the server and the data plane.
+        async fn there(&mut self) -> (bool, bool) {
+            while let Ok(evt) = self.rx.try_recv() {
+                crate::handle_pfcp_session_event(&self.dp, evt).await;
+            }
+            let held = held(&self.server).await;
+            let mut there = Vec::new();
+            for seid in [self.x, self.y] {
+                let in_server = held.iter().any(|s| s.0 == seid);
+                let in_dp = self.dp.sessions.find_by_seid(seid).is_some();
+                assert_eq!(in_server, in_dp, "{seid:#x}: server and data plane agree");
+                there.push(in_dp);
+            }
+            (there[0], there[1])
+        }
+
+        /// Make b's association that of another host, whose address is returned, where
+        /// this one has no second loopback address: the server is then handed b's
+        /// datagrams with that source.
+        async fn move_b_to_another_host(&self) -> SocketAddr {
+            let b_addr: SocketAddr = "192.0.2.10:8805".parse().unwrap();
+            let mut all = self.server.associations.write().await;
+            let b = Arc::get_mut(&mut all[1]).expect("nothing else holds it");
+            (b.peer_addr, b.addrs) = (b_addr, vec![b_addr.ip()]);
+            b_addr
+        }
+
+        /// The cause a Session Deletion Request for `seid` from `sock` gets.
+        async fn delete(&self, sock: &UdpSocket, seid: u64, seq: u32) -> u8 {
+            response_cause(&exchange(sock, self.upf, &encode_pfcp(54, Some(seid), seq, &[])).await)
+        }
+    }
+
+    /// An Association Release Request body from the Node ID `node`.
+    fn release_2760(node: Ipv4Addr) -> Vec<u8> {
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        b.add_node_id(&NodeId::Ipv4(node));
+        b.build()
+    }
+
+    /// #2760 (TS 29.244 §5.8.1, §5.2.1): two CP functions are associated at once, with
+    /// the same CP SEID and rule IDs. One releases its association: its session goes,
+    /// the other's stays and is still served.
+    #[tokio::test]
+    async fn a_released_cp_function_takes_only_its_own_sessions_2760() {
+        let mut t = two_cps("127.0.0.1").await;
+        let gauge = t.server.association_count_handle();
+        assert_eq!(gauge.load(Ordering::Relaxed), 2);
+        assert_eq!(t.there().await, (true, true));
+
+        let release = encode_pfcp(9, None, 3, &release_2760(OTHER_NODE));
+        let resp = exchange(&t.b, t.upf, &release).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        assert_eq!(gauge.load(Ordering::Relaxed), 1);
+        assert_eq!(t.there().await, (true, false));
+        assert_eq!(
+            t.server.test_association().peer_addr,
+            t.a.local_addr().unwrap()
+        );
+        assert_eq!(
+            t.delete(&t.a, t.x, 4).await,
+            PfcpCause::RequestAccepted as u8
+        );
+    }
+
+    /// #2760 (TS 23.527 §4.2): one CP function restarts, seen in the Recovery Time Stamp
+    /// of its Heartbeat Request, then in that of its new Association Setup. Only its
+    /// own sessions go, both times.
+    #[tokio::test]
+    async fn a_restarted_cp_function_takes_only_its_own_sessions_2760() {
+        let mut t = two_cps("127.0.0.1").await;
+        let mut hb = crate::n4_build::PfcpMessageBuilder::new();
+        hb.add_u32(pfcp_ie::RECOVERY_TIME_STAMP, RTS_2760 + 1);
+        let hb = hb.build();
+        let _ = exchange(&t.b, t.upf, &encode_pfcp(1, None, 3, &hb)).await;
+        assert_eq!(t.there().await, (true, false));
+
+        let mut t = two_cps("127.0.0.1").await;
+        associate(&t.b, t.upf, OTHER_NODE, RTS_2760 + 1, None).await;
+        assert_eq!(t.there().await, (true, false));
+        assert_eq!(t.server.test_associations().len(), 2, "b is back");
+    }
+
+    /// #2760 (TS 23.007 §19A): one CP function stops answering heartbeats. It is
+    /// declared down; the one that answers keeps its association and its session.
+    #[tokio::test]
+    async fn a_silent_cp_function_takes_only_its_own_sessions_2760() {
+        let mut t = two_cps("127.0.0.1").await;
+        for round in 1..=HEARTBEAT_MAX_MISSES {
+            assert_eq!(t.server.send_heartbeat_requests().await, 2);
+            let mut buf = [0u8; 256];
+            let (n, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), t.a.recv_from(&mut buf))
+                    .await
+                    .expect("a gets a heartbeat of its own")
+                    .unwrap();
+            let (hdr, _) = ParsedPfcpHeader::parse(&buf[..n]).unwrap();
+            assert_eq!(hdr.msg_type, pfcp_type::HEARTBEAT_REQUEST);
+            let seq = hdr.sequence_number;
+            let mut b = crate::n4_build::PfcpMessageBuilder::new();
+            b.add_u32(pfcp_ie::RECOVERY_TIME_STAMP, RTS_2760);
+            t.a.send_to(&encode_pfcp(2, None, seq, &b.build()), t.upf)
+                .await
+                .unwrap();
+            let first = t.server.test_associations()[0].clone();
+            for _ in 0..200 {
+                if first.heartbeat.lock().unwrap().outstanding.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert_eq!(t.server.close_heartbeat_round().await, round, "b's misses");
+        }
+        assert_eq!(t.there().await, (true, false));
+        assert_eq!(
+            t.server.test_association().peer_addr,
+            t.a.local_addr().unwrap()
+        );
+    }
+
+    /// SECURITY (#2760): an associated CP function reaches nothing of another one. Its
+    /// Session Modification and Deletion for the other's SEID are answered as for an
+    /// unknown SEID (cause 65), and naming the other's Node ID in a Release, an Update
+    /// or a Session Establishment gets cause 72. Everything stays as it was.
+    ///
+    /// The two are on different hosts: CP functions that share one address cannot be
+    /// told apart by their session messages.
+    #[tokio::test]
+    async fn a_cp_function_cannot_touch_the_sessions_of_another_2760() {
+        let mut t = two_cps("127.0.0.2").await;
+        let not_found = PfcpCause::SessionContextNotFound as u8;
+        let no_association = PfcpCause::NoEstablishedPfcpAssociation as u8;
+        assert_eq!(t.delete(&t.b, t.x, 10).await, not_found);
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        b.add_tlv(pfcp_ie::REMOVE_FAR, &{
+            let mut inner = crate::n4_build::PfcpMessageBuilder::new();
+            inner.add_u32(pfcp_ie::FAR_ID, 2);
+            inner.build()
+        });
+        let modify = encode_pfcp(52, Some(t.x), 11, &b.build());
+        let resp = exchange(&t.b, t.upf, &modify).await;
+        assert_eq!(resp[1], pfcp_type::SESSION_MODIFICATION_RESPONSE);
+        assert_eq!(response_cause(&resp), not_found);
+        for (msg_type, seq) in [(9, 12), (7, 13)] {
+            let request = encode_pfcp(msg_type, None, seq, &release_2760(SMF_NODE));
+            let resp = exchange(&t.b, t.upf, &request).await;
+            assert_eq!(resp[1], msg_type + 1);
+            assert_eq!(response_cause(&resp), no_association, "type {msg_type}");
+        }
+        let resp = establish_from_2424(
+            &t.b,
+            t.upf,
+            14,
+            (SMF_NODE, FIRST_CP_SEID, SMF_NODE),
+            Some(Ipv4Addr::new(10, 45, 27, 70)),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(response_cause(&resp), no_association);
+
+        assert_eq!(t.there().await, (true, true));
+        assert_eq!(t.server.test_associations().len(), 2);
+        assert_eq!(
+            t.delete(&t.a, t.x, 15).await,
+            PfcpCause::RequestAccepted as u8
+        );
+    }
+
+    /// SECURITY (#2760): [`a_cp_function_cannot_touch_the_sessions_of_another_2760`]
+    /// where the host has no second loopback address: the server is handed the
+    /// datagrams with b's source address, and what counts is what they changed.
+    #[tokio::test]
+    async fn requests_from_another_cp_functions_host_change_nothing_2760() {
+        let mut t = two_cps("127.0.0.1").await;
+        let b_addr = t.move_b_to_another_host().await;
+        let release = release_2760(SMF_NODE);
+        for request in [
+            encode_pfcp(54, Some(t.x), 10, &[]),
+            encode_pfcp(9, None, 11, &release),
+        ] {
+            // The answer goes to an address nobody has; whether it can be sent is not
+            // the question.
+            let _ = t.server.handle_message(&request, b_addr).await;
+        }
+        assert_eq!(t.there().await, (true, true));
+        assert_eq!(t.server.test_associations().len(), 2);
+        // Its own it can delete.
+        let own = encode_pfcp(54, Some(t.y), 12, &[]);
+        let _ = t.server.handle_message(&own, b_addr).await;
+        assert_eq!(t.there().await, (true, false));
+    }
+
+    /// SECURITY (#2760): the answer to a report counts only from the CP function it was
+    /// sent to. Another one's changes nothing: the session, the waiting report and what
+    /// a was told about the paths stay, whatever the cause. a may answer from another of
+    /// its own addresses.
+    #[tokio::test]
+    async fn another_cp_function_cannot_answer_a_report_2760() {
+        let t = two_cps("127.0.0.1").await;
+        let server = &t.server;
+        let a_addr = t.a.local_addr().unwrap();
+        let a_node_addr = SocketAddr::from((SMF_NODE, 40_000));
+        let accepted = PfcpCause::RequestAccepted as u8;
+        let not_found = PfcpCause::SessionContextNotFound as u8;
+
+        let gnb: SocketAddr = "10.1.2.9:2152".parse().unwrap();
+        fail_path(&t.dp, gnb);
+        server.send_node_report(true, &[gnb.ip()]).await.unwrap();
+        let (node_seq, ..) = next_path_report(&t.a).await;
+        let send = || server.send_downlink_data_report(t.x, FIRST_CP_SEID, 2, (2, Some(9)));
+        send().await.unwrap();
+        let session_seq = || async {
+            let pending = server.pending_reports.lock().await;
+            let mut of_x = pending.iter().filter(|(_, p)| p.upf_seid == t.x);
+            of_x.next().map(|(seq, _)| *seq)
+        };
+        let seq = session_seq().await.expect("the report waits");
+        // Old enough for a's cause 65 to delete it.
+        let settled = std::time::Instant::now() - ESTABLISHMENT_SETTLED;
+        let mut sessions = server.sessions.write().await;
+        sessions.get_mut(&t.x).unwrap().established_at = settled;
+        drop(sessions);
+        let b_addr = t.move_b_to_another_host().await;
+
+        let (session, node) = (
+            pfcp_type::SESSION_REPORT_RESPONSE,
+            pfcp_type::NODE_REPORT_RESPONSE,
+        );
+        let answer = |kind: u8, seq: u32, cause: u8, from: SocketAddr| async move {
+            let mut b = crate::n4_build::PfcpMessageBuilder::new();
+            b.add_u8(pfcp_ie::CAUSE, cause);
+            let seid = (kind == session).then_some(t.x);
+            let message = encode_pfcp(kind, seid, seq, &b.build());
+            server.handle_message(&message, from).await.unwrap();
+        };
+        let node_waits = || async {
+            let pending = server.pending_reports.lock().await.contains_key(&node_seq);
+            let a = server.test_associations()[0].clone();
+            let told = a.path_ledger.lock().unwrap();
+            assert_eq!(told.in_flight.contains_key(&node_seq), pending);
+            pending
+        };
+        let has_x = || async { server.sessions.read().await.contains_key(&t.x) };
+
+        let before = PFCP_UNAUTHORIZED.load(Ordering::Relaxed);
+        for cause in [not_found, accepted] {
+            // Of either type: they share the sequence numbers.
+            for kind in [session, node] {
+                answer(kind, seq, cause, b_addr).await;
+                answer(kind, node_seq, cause, b_addr).await;
+            }
+            assert!(has_x().await, "cause {cause}");
+            assert_eq!(session_seq().await, Some(seq), "cause {cause}");
+            assert!(node_waits().await, "cause {cause}");
+        }
+        assert!(PFCP_UNAUTHORIZED.load(Ordering::Relaxed) >= before + 8);
+
+        answer(node, node_seq, accepted, a_node_addr).await;
+        assert!(!node_waits().await, "a's own answer");
+        answer(session, seq, accepted, a_node_addr).await;
+        assert_eq!(session_seq().await, None, "from its Node ID's address");
+        assert!(has_x().await);
+        send().await.unwrap();
+        let seq = session_seq().await.expect("the next report waits");
+        answer(session, seq, not_found, a_addr).await;
+        assert!(!has_x().await, "a does not have the session");
+    }
+
+    /// #2760: a request for a SEID this UPF does not hold gets cause 65 and is not
+    /// counted as unauthorized: it touches nobody's session.
+    #[tokio::test]
+    async fn an_unknown_seid_is_not_unauthorized_2760() {
+        let t = two_cps("127.0.0.1").await;
+        // Tests that run beside this one raise the same counter, so one request of
+        // many that leaves it alone is enough.
+        let mut left_alone = false;
+        for seq in 100..200 {
+            let before = PFCP_UNAUTHORIZED.load(Ordering::Relaxed);
+            let cause = t.delete(&t.a, 0xDEAD, seq).await;
+            assert_eq!(cause, PfcpCause::SessionContextNotFound as u8);
+            left_alone |= PFCP_UNAUTHORIZED.load(Ordering::Relaxed) == before;
+        }
+        assert!(left_alone);
+    }
+
+    /// #2760, #1513: a path failure is reported to every CP function, and re-reported
+    /// only to the one that refused it.
+    #[tokio::test]
+    async fn a_path_failure_is_reported_to_every_cp_function_2760() {
+        let t = two_cps("127.0.0.1").await;
+        let gnb: SocketAddr = "10.1.2.9:2152".parse().unwrap();
+        fail_path(&t.dp, gnb);
+        t.server.send_node_report(true, &[gnb.ip()]).await.unwrap();
+        let accepted = PfcpCause::RequestAccepted as u8;
+        for (sock, cause) in [(&t.a, accepted), (&t.b, PfcpCause::RequestRejected as u8)] {
+            let (seq, failure, peers) = next_path_report(sock).await;
+            assert_eq!((failure, peers), (true, vec![gnb.ip()]));
+            answer_node_report(sock, t.upf, seq, cause).await;
+        }
+        settled(&t.server).await;
+        resend_now(&t.server).await;
+        let (seq, failure, peers) = next_path_report(&t.b).await;
+        assert_eq!((failure, peers), (true, vec![gnb.ip()]));
+        answer_node_report(&t.b, t.upf, seq, accepted).await;
+        let mut buf = [0u8; 64];
+        let more = std::time::Duration::from_millis(300);
+        assert!(
+            tokio::time::timeout(more, t.a.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "a accepted the first one"
+        );
+    }
+
+    /// #3242: a re-report round names every failed path, in as many Node Reports as it
+    /// takes. This is what follows a path report that was refused or could not be sent.
+    #[tokio::test]
+    async fn a_re_report_of_many_paths_is_several_reports_3242() {
+        let (server, smf, upf, _rx) = spawn_test_server().await;
+        let dp = Arc::new(crate::data_plane::DataPlane::new(Arc::new(
+            AtomicBool::new(false),
+        )));
+        server.set_data_plane(dp.clone());
+        associate(&smf, upf, SMF_NODE, 1, None).await;
+        let max = PATHS_PER_NODE_REPORT as u8;
+        let gnbs: Vec<IpAddr> = (0..max + 10).map(|n| [10, 1, 2, n].into()).collect();
+        for gnb in &gnbs {
+            let mut table = dp.path_table.write().unwrap();
+            table.set_path_state_for_test((*gnb, 2152).into(), true);
+        }
+        server.send_node_report(true, &gnbs[..1]).await.unwrap();
+        let (seq, ..) = next_path_report(&smf).await;
+        answer_node_report(&smf, upf, seq, PfcpCause::RequestRejected as u8).await;
+        settled(&server).await;
+        resend_now(&server).await;
+        let (_, failure, mut named) = next_path_report(&smf).await;
+        assert_eq!((failure, named.len()), (true, PATHS_PER_NODE_REPORT));
+        named.extend(next_path_report(&smf).await.2);
+        assert_eq!(named, gnbs);
+    }
+
+    /// **#3242** (TS 23.527 §5.3.2.1, §5.4.1). A path that failed, one that recovered and
+    /// a tunnel its peer does not have are reported although the report queue was full
+    /// when they were found.
+    #[tokio::test]
+    async fn path_and_tunnel_states_outlast_a_full_report_queue_3242() {
+        use crate::data_plane::UpfReportEvent;
+        let t = two_cps("127.0.0.1").await;
+        let peer = |last: u8| SocketAddr::from(([10, 1, 2, last], 2152));
+        let (tx, rx) = mpsc::channel(1);
+        t.dp.set_report_channel(tx);
+        let other = || UpfReportEvent::QuotaExhausted {
+            upf_seid: 0xDEAD,
+            smf_seid: 0,
+            urr_id: 1,
+        };
+        assert!(t.dp.send_report_event(other()));
+        assert!(!t.dp.send_report_event(other()), "the queue is full");
+
+        // The path to 9 fails, the one to 8 recovers, and 7 lost the tunnel x sends to.
+        t.dp.on_paths_failed(&[peer(9), peer(8)], 3);
+        let echo = {
+            let mut table = t.dp.path_table.write().unwrap();
+            table.set_path_state_for_test(peer(9), true);
+            table.set_path_state_for_test(peer(8), true);
+            let (to_send, _) = table.tick();
+            to_send.iter().find(|(p, _)| *p == peer(8)).unwrap().1
+        };
+        let answer = crate::data_plane::build_gtpu_echo_response(Some(echo));
+        t.dp.handle_uplink_packet(&answer, peer(8), -1).await;
+        let session = t.dp.sessions.find_by_seid(t.x).unwrap();
+        for far in session.fars.write().unwrap().values_mut() {
+            (far.ohc_teid, far.ohc_addr) = (Some(0x3242), Some(peer(7).ip()));
+        }
+        t.dp.sessions.index_remote_tunnels(&session);
+        let lost = crate::data_plane::build_gtpu_error_indication(0x3242, peer(7).ip());
+        for _ in 0..3 {
+            t.dp.handle_uplink_packet(&lost, peer(7), -1).await;
+        }
+
+        let (dp, server) = (t.dp.clone(), t.server.clone());
+        let task = tokio::spawn(async move {
+            crate::runtime::run_reports(&dp, rx, &server).await;
+        });
+        let (_, failure, peers) = next_path_report(&t.a).await;
+        assert_eq!((failure, peers), (true, vec![peer(9).ip()]));
+        let (_, failure, peers) = next_path_report(&t.a).await;
+        assert_eq!((failure, peers), (false, vec![peer(8).ip()]));
+        let report = recv_report(&t.a).await;
+        let (header, body) = ParsedPfcpHeader::parse(&report).unwrap();
+        assert_eq!(header.msg_type, pfcp_type::SESSION_REPORT_REQUEST);
+        let ies = ParsedIe::parse_all(body);
+        assert!(
+            ParsedIe::find_ie(&ies, 99).is_some(),
+            "Error Indication Report"
+        );
+        let mut buf = [0u8; 64];
+        let more = std::time::Duration::from_millis(300);
+        let more = tokio::time::timeout(more, t.a.recv_from(&mut buf)).await;
+        assert!(more.is_err(), "one report for the three Error Indications");
+        task.abort();
+    }
+
+    /// #2760, #1389: what one CP function provisioned for GTP-U path QoS monitoring is
+    /// not cleared by another one's Setup or Release, and its reports go to it alone.
+    #[tokio::test]
+    async fn path_qos_monitoring_is_the_provisioning_cp_functions_2760() {
+        let (server, a, upf, _rx) = spawn_test_server().await;
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        server.set_path_qos_monitoring(true);
+        let dp = Arc::new(crate::data_plane::DataPlane::new(Arc::new(
+            AtomicBool::new(false),
+        )));
+        server.set_data_plane(dp.clone());
+        let mut setup = association_setup(SMF_NODE, 1, None);
+        setup.extend_from_slice(&path_qos_control_ie());
+        let resp = exchange(&a, upf, &encode_pfcp(5, None, 1, &setup)).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        let active = || {
+            let mut all = dp.path_qos.lock().unwrap();
+            all.of(&SMF_NODE_IE).is_active()
+        };
+        associate(&b, upf, OTHER_NODE, 1, None).await;
+        assert!(active(), "after b's Setup");
+        let release = encode_pfcp(9, None, 2, &release_2760(OTHER_NODE));
+        let _ = exchange(&b, upf, &release).await;
+        assert!(active(), "after b's Release");
+        let report = nextgcore_pfcp::qos_monitoring::GtpUPathQosReport::default();
+        assert!(
+            server
+                .send_gtpu_path_qos_report(&[0, 127, 0, 0, 10], std::slice::from_ref(&report))
+                .await
+                .is_err(),
+            "b is gone, and a does not get its report"
+        );
+    }
+
+    /// #2760: a CP function that comes back at the same address and port under another
+    /// Node ID replaces the one that was there; more than [`MAX_ASSOCIATIONS`] are not
+    /// accepted, and a refused one changes nothing.
+    #[tokio::test]
+    async fn an_endpoint_has_one_association_and_their_number_is_bounded_2760() {
+        let (server, smf, upf, _rx) = spawn_test_server().await;
+        associate(&smf, upf, SMF_NODE, 1, None).await;
+        establish(&server, &smf, upf, FIRST_CP_SEID).await;
+        associate(&smf, upf, OTHER_NODE, 2, None).await;
+        assert!(
+            held(&server).await.is_empty(),
+            "the replaced one's sessions"
+        );
+        assert_eq!(server.test_association().node_id, [0, 127, 0, 0, 10]);
+
+        let mut socks = Vec::new();
+        for i in 1..=MAX_ASSOCIATIONS as u8 {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let cause = setup_cause(&sock, upf, Ipv4Addr::new(192, 0, 2, i), 3).await;
+            let wanted = if usize::from(i) < MAX_ASSOCIATIONS {
+                PfcpCause::RequestAccepted
+            } else {
+                PfcpCause::RequestRejected
+            };
+            assert_eq!(cause, wanted as u8, "number {i} beside the first");
+            socks.push(sock);
+        }
+        assert_eq!(server.test_associations().len(), MAX_ASSOCIATIONS);
+        // One that is there may still set up again.
+        associate(&smf, upf, OTHER_NODE, 4, None).await;
     }
 
     #[test]
@@ -15816,22 +16768,32 @@ mod tests {
         let (upf_seid, smf_seid) = (0x77u64, 0x1077u64);
         server
             .test_insert_session(PfcpSessionInfo {
-                upf_seid,
                 smf_seid,
-                smf_addr,
-                cp_f_seid_ipv4: None,
-                cp_f_seid_ipv6: None,
-                cp_node_id: Vec::new(),
-                ue_ipv4: Some(Ipv4Addr::new(10, 45, 0, 7)),
-                ue_ipv6: None,
-                ul_teid: 0x100,
-                dl_teid: 0x200,
-                gnb_addr: Some(Ipv4Addr::new(127, 0, 0, 1)),
-                rules: SessionRuleIds::default(),
-                tsn_bridge: None,
+                ..session_info_2760(upf_seid, smf_addr)
             })
             .await;
         (server, smf, upf_seid, smf_seid)
+    }
+
+    /// A session `upf_seid` as the server holds it, reporting to `smf_addr`.
+    fn session_info_2760(upf_seid: u64, smf_addr: SocketAddr) -> PfcpSessionInfo {
+        PfcpSessionInfo {
+            upf_seid,
+            smf_seid: 0x1077,
+            smf_addr,
+            cp_f_seid_ipv4: None,
+            cp_f_seid_ipv6: None,
+            cp_node_id: Vec::new(),
+            owner: Vec::new(),
+            ue_ipv4: Some(Ipv4Addr::new(10, 45, 0, 7)),
+            ue_ipv6: None,
+            ul_teid: 0x100,
+            dl_teid: 0x200,
+            gnb_addr: Some(Ipv4Addr::new(127, 0, 0, 1)),
+            rules: SessionRuleIds::default(),
+            tsn_bridge: None,
+            established_at: std::time::Instant::now(),
+        }
     }
 
     async fn recv_report(smf: &UdpSocket) -> Vec<u8> {
@@ -15853,7 +16815,7 @@ mod tests {
         let (server, smf, upf_seid, smf_seid) = server_with_session().await;
 
         server
-            .send_downlink_data_report(upf_seid, smf_seid, 2, Some(9))
+            .send_downlink_data_report(upf_seid, smf_seid, 2, (2, Some(9)))
             .await
             .unwrap();
 
@@ -15947,6 +16909,131 @@ mod tests {
         );
     }
 
+    /// #2763: a refused report gives its usage back, so the next one carries it. After
+    /// cause 65 a session the CP function does not have is deleted, but not one that was
+    /// established a moment ago: its answer may not have arrived there yet.
+    #[tokio::test]
+    async fn a_refused_urr_report_is_not_delivered_2763() {
+        let (server, smf, upf_seid, smf_seid) = server_with_session().await;
+        let dp = Arc::new(crate::data_plane::DataPlane::new(Arc::new(
+            std::sync::atomic::AtomicBool::new(false),
+        )));
+        dp.add_session_from_pfcp(
+            upf_seid,
+            smf_seid,
+            std::net::Ipv4Addr::new(10, 45, 27, 63),
+            0x2763,
+            0x2764,
+            "127.0.0.1:2152".parse().unwrap(),
+            Some(5),
+            Some(9),
+        );
+        let urr = Arc::new(crate::data_plane::DataPlaneUrr::new(1));
+        urr.set_reporting(Some(1), None, None, None, None);
+        let session = dp.sessions.find_by_seid(upf_seid).unwrap();
+        session.urrs.write().unwrap().insert(1, Arc::clone(&urr));
+        server.set_data_plane(Arc::clone(&dp));
+
+        // Report what is due, have it answered with `cause`, and return its volume.
+        let report_answered = |cause: PfcpCause| {
+            let (server, smf) = (&server, &smf);
+            async move {
+                let sent = server.send_due_urr_reports(upf_seid, smf_seid).await;
+                assert_eq!(sent, Ok(1));
+                let _ = recv_report(smf).await;
+                let seq = server.test_only_pending_seq().await;
+                let bytes = server.pending_reports.lock().await[&seq].content.usage[0].total_bytes;
+                let mut b = crate::n4_build::PfcpMessageBuilder::new();
+                b.add_u8(pfcp_ie::CAUSE, cause as u8);
+                let kind = pfcp_type::SESSION_REPORT_RESPONSE;
+                let answer = encode_pfcp(kind, Some(0), seq, &b.build());
+                let from = smf.local_addr().unwrap();
+                server.handle_message(&answer, from).await.unwrap();
+                assert_eq!(server.pending_report_count().await, 0);
+                bytes
+            }
+        };
+
+        urr.record(1000, true);
+        let first = report_answered(PfcpCause::PfcpEntityInCongestion).await;
+        assert_eq!((first, urr.usage().ul_bytes), (1000, 1000), "refused: kept");
+        urr.record(10, true);
+        let second = report_answered(PfcpCause::RequestAccepted).await;
+        assert_eq!((second, urr.usage().ul_bytes), (1010, 0), "both, once");
+
+        urr.record(20, true);
+        report_answered(PfcpCause::SessionContextNotFound).await;
+        assert_eq!(server.sessions.read().await.len(), 1, "just established");
+        assert_eq!(urr.usage().ul_bytes, 20);
+
+        let settled = std::time::Instant::now() - ESTABLISHMENT_SETTLED;
+        let mut sessions = server.sessions.write().await;
+        sessions.get_mut(&upf_seid).unwrap().established_at = settled;
+        drop(sessions);
+        urr.record(30, true);
+        let deleted = UNKNOWN_SESSIONS_DELETED.load(Ordering::Relaxed);
+        let last = report_answered(PfcpCause::SessionContextNotFound).await;
+        assert_eq!(last, 50);
+        assert_eq!(
+            server.sessions.read().await.len(),
+            0,
+            "unknown to the CP function"
+        );
+        assert_eq!(
+            UNKNOWN_SESSIONS_DELETED.load(Ordering::Relaxed),
+            deleted + 1
+        );
+    }
+
+    /// **#2749** (TS 29.244 §5.2.3.1). A Downlink Data Report that the CP function
+    /// refuses for the moment, or does not answer, is raised again while its packet is
+    /// buffered; one it accepted, or whose message it finds faulty, is not.
+    #[tokio::test]
+    async fn an_undelivered_downlink_report_is_raised_again_2749() {
+        let (server, smf, upf_seid, smf_seid) = server_with_session().await;
+        let dp = Arc::new(crate::data_plane::DataPlane::new(Arc::new(
+            std::sync::atomic::AtomicBool::new(false),
+        )));
+        server.set_data_plane(Arc::clone(&dp));
+        let flow = (2, Some(9));
+        dp.dl_buffers
+            .push(upf_seid, flow, &[1], 8, std::time::Instant::now());
+        assert!(dp.dl_buffers.claim_report(upf_seid, flow, 2));
+        let due = || {
+            let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            !dp.dl_buffers.claim_lost_reports(later).is_empty()
+        };
+        let send = || server.send_downlink_data_report(upf_seid, smf_seid, 2, flow);
+
+        for (cause, again) in [
+            (PfcpCause::PfcpEntityInCongestion, true),
+            (PfcpCause::SessionContextNotFound, true), // established a moment ago
+            (PfcpCause::MandatoryIeIncorrect, false),
+            (PfcpCause::RequestAccepted, false),
+        ] {
+            send().await.unwrap();
+            let _ = recv_report(&smf).await;
+            let seq = server.test_only_pending_seq().await;
+            let mut b = crate::n4_build::PfcpMessageBuilder::new();
+            b.add_u8(pfcp_ie::CAUSE, cause as u8);
+            let kind = pfcp_type::SESSION_REPORT_RESPONSE;
+            let answer = encode_pfcp(kind, Some(0), seq, &b.build());
+            let from = smf.local_addr().unwrap();
+            server.handle_message(&answer, from).await.unwrap();
+            assert_eq!(due(), again, "{cause:?}");
+        }
+
+        send().await.unwrap();
+        for _ in 0..=PFCP_N1_MAX_RETRANSMIT {
+            assert!(!due(), "still retransmitted");
+            server.test_expire_pending_t1().await;
+            server.retransmit_pending_reports().await;
+        }
+        assert!(due(), "not answered");
+        let gone = server.send_downlink_data_report(0xDEAD, smf_seid, 2, flow);
+        assert!(gone.await.is_err());
+    }
+
     /// With no response, a Session Report Request is retransmitted on each T1
     /// expiry up to N1 times, then abandoned (TS 29.244 §7.2.2.3).
     #[tokio::test]
@@ -15954,7 +17041,7 @@ mod tests {
         let (server, smf, upf_seid, smf_seid) = server_with_session().await;
 
         server
-            .send_downlink_data_report(upf_seid, smf_seid, 2, Some(9))
+            .send_downlink_data_report(upf_seid, smf_seid, 2, (2, Some(9)))
             .await
             .unwrap();
         let _original = recv_report(&smf).await; // attempt 0 (original)
@@ -16002,75 +17089,61 @@ mod tests {
     // ================================================================
 
     /// A heartbeat that is sent but not TRACKED can never reveal peer silence.
-    /// Before this, `send_heartbeat_request` recorded nothing, so a dead CP
-    /// function kept its association and every session indefinitely.
+    /// Before this, sending one recorded nothing, so a dead CP function kept its
+    /// association and every session indefinitely.
     #[tokio::test]
     async fn heartbeat_rounds_count_misses_and_reset_on_any_response() {
-        let (server, _smf, _addr, _rx) = spawn_test_server().await;
-
-        // No association: nothing is outstanding, so no round can miss.
-        assert_eq!(server.heartbeat_outstanding().await, 0);
+        let (server, smf, upf, _rx) = spawn_test_server().await;
+        // No association: no round can miss.
         assert_eq!(server.close_heartbeat_round().await, 0);
 
-        // Simulate three sent-but-unanswered rounds by seeding the outstanding
-        // set directly, which is what send_heartbeat_request now does.
-        for round in 1..=3u32 {
-            server.heartbeat.lock().await.outstanding.insert(round);
+        associate(&smf, upf, SMF_NODE, 100, None).await;
+        let a = server.test_association();
+        let src = smf.local_addr().unwrap();
+        assert_eq!(server.close_heartbeat_round().await, 0, "none was sent");
+        // Two sent-but-unanswered rounds.
+        for round in 1..=2u32 {
+            a.heartbeat.lock().unwrap().outstanding.insert(round);
             let misses = server.close_heartbeat_round().await;
             assert_eq!(misses, round, "round {round} must count as a miss");
         }
-
         // Any response resets the counter, even one answering an older round:
         // a response proves liveness whichever round it belongs to.
-        server.heartbeat.lock().await.outstanding.insert(99);
-        server.note_heartbeat_response(99).await;
-        assert_eq!(
-            server.heartbeat_misses().await,
-            0,
-            "a response clears misses"
-        );
-        assert_eq!(server.heartbeat_outstanding().await, 0);
-    }
-
-    /// An answered round must not count as a miss.
-    #[tokio::test]
-    async fn answered_round_is_not_a_miss() {
-        let (server, _smf, _addr, _rx) = spawn_test_server().await;
-        server.heartbeat.lock().await.outstanding.insert(7);
-        server.note_heartbeat_response(7).await;
-        assert_eq!(
-            server.close_heartbeat_round().await,
-            0,
-            "a round whose response arrived is not a miss"
-        );
+        a.heartbeat.lock().unwrap().outstanding.insert(99);
+        assert!(server.note_heartbeat_response(1, src).await.is_some());
+        assert_eq!(a.heartbeat.lock().unwrap().consecutive_misses, 0);
+        server.note_heartbeat_response(99, src).await;
+        assert!(a.heartbeat.lock().unwrap().outstanding.is_empty());
+        assert_eq!(server.close_heartbeat_round().await, 0, "answered: no miss");
+        assert!(server.is_associated().await);
     }
 
     /// The outstanding set must not grow without bound: each closed round drops
     /// its stale sequence numbers, since the next round issues its own.
     #[tokio::test]
     async fn closing_a_round_drops_stale_outstanding_sequences() {
-        let (server, _smf, _addr, _rx) = spawn_test_server().await;
-        for seq in 1..=5u32 {
-            server.heartbeat.lock().await.outstanding.insert(seq);
-        }
-        assert_eq!(server.heartbeat_outstanding().await, 5);
+        let (server, smf, upf, _rx) = spawn_test_server().await;
+        associate(&smf, upf, SMF_NODE, 100, None).await;
+        let a = server.test_association();
+        a.heartbeat.lock().unwrap().outstanding.extend(1..=5u32);
         server.close_heartbeat_round().await;
-        assert_eq!(
-            server.heartbeat_outstanding().await,
-            0,
+        assert!(
+            a.heartbeat.lock().unwrap().outstanding.is_empty(),
             "stale sequences are cleared, not accumulated"
         );
     }
 
     /// An out-of-order or duplicated response must not leave the peer marked as
-    /// missing, and must not panic on an unknown sequence number.
+    /// missing, and must not panic on an unknown sequence number or sender.
     #[tokio::test]
     async fn unknown_or_duplicate_heartbeat_response_is_harmless() {
-        let (server, _smf, _addr, _rx) = spawn_test_server().await;
-        server.note_heartbeat_response(4242).await;
-        server.note_heartbeat_response(4242).await;
-        assert_eq!(server.heartbeat_misses().await, 0);
-        assert_eq!(server.heartbeat_outstanding().await, 0);
+        let (server, smf, upf, _rx) = spawn_test_server().await;
+        let src = smf.local_addr().unwrap();
+        assert!(server.note_heartbeat_response(4242, src).await.is_none());
+        associate(&smf, upf, SMF_NODE, 100, None).await;
+        server.note_heartbeat_response(4242, src).await;
+        server.note_heartbeat_response(4242, src).await;
+        assert_eq!(server.close_heartbeat_round().await, 0);
     }
 
     /// The miss threshold is what turns silence into a declared failure.
@@ -16444,6 +17517,12 @@ mod tests {
         server.set_data_plane(dp.clone());
         let assoc = build_association_setup_request_payload(Some(100));
         let _ = exchange(&smf, addr, &encode_pfcp(5, None, 1, &assoc)).await;
+        server
+            .test_insert_session(PfcpSessionInfo {
+                owner: SMF_NODE_IE.to_vec(),
+                ..session_info_2760(0x77, smf.local_addr().unwrap())
+            })
+            .await;
         let srr = crate::n4_build::parse_srr(&srr_body(1, &[5])).unwrap();
         server.apply_srrs(0x77, &[], &[srr], &[]);
         assert!(dp.with_qos_flow_monitor(|m| m.is_active()));
@@ -17893,6 +18972,273 @@ mod tests {
         )
         .await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+    }
+
+    /// A socket on GTP-U port 2152 of a free loopback address, `127.59.x.1` where the
+    /// host has them (Linux), else `127.0.0.1`.
+    async fn gtpu_peer_2759() -> (UdpSocket, Ipv4Addr) {
+        let addresses = (1..=254u8).map(|x| Ipv4Addr::new(127, 59, x, 1));
+        for ip in addresses.chain([Ipv4Addr::LOCALHOST]) {
+            if let Ok(s) = UdpSocket::bind((ip, crate::data_plane::GTPU_PORT)).await {
+                return (s, ip);
+            }
+        }
+        panic!("no free loopback address on port 2152");
+    }
+
+    /// **#2759.** The session an MB-SMF establishes over N4mb (the message as
+    /// `nextgcore-mbsmfd`'s `build_establishment_request` builds it): one PDR on
+    /// an F-TEID, Access to Access, with no UE address. It is installed and its
+    /// G-PDUs are sent on. Before, it was answered success, nothing was installed
+    /// and every G-PDU got an Error Indication.
+    #[tokio::test]
+    async fn a_relay_session_without_a_ue_address_forwards_2759() {
+        use nextgcore_pfcp::message::{PfcpMessage, SessionEstablishmentRequest};
+        use nextgcore_pfcp::types as pt;
+        let (server, smf, addr, mut rx, _dp, _seid) = established_session().await;
+        let (peer, peer_ip) = gtpu_peer_2759().await;
+        let mut dp = crate::data_plane::DataPlane::new(Arc::new(AtomicBool::new(false)));
+        let gtpu = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        dp.gtpu_socket = Some(Arc::new(gtpu));
+
+        let mut pdi = pt::Pdi::new(pt::SourceInterface::Access);
+        pdi.local_f_teid = Some(pt::FTeid::new_ipv4(0x2759, [127, 0, 0, 4]));
+        let mut pdr = pt::CreatePdr::new(1, 100, pdi);
+        pdr.far_id = Some(1);
+        let mut far = pt::CreateFar::new(1, pt::ApplyAction::forward());
+        let mut fp = pt::ForwardingParameters::new(pt::DestinationInterface::Access);
+        fp.outer_header_creation = Some(pt::OuterHeaderCreation::new_gtpu_ipv4(
+            0xc7e1d,
+            peer_ip.octets(),
+        ));
+        far.forwarding_parameters = Some(fp);
+        let mut req = SessionEstablishmentRequest::new(
+            pt::NodeId::new_ipv4([127, 0, 0, 9]),
+            pt::FSeid::new_ipv4(0x2759, [127, 0, 0, 9]),
+        );
+        req.create_pdrs.push(pdr);
+        req.create_fars.push(far);
+        let mut body = bytes::BytesMut::new();
+        PfcpMessage::SessionEstablishmentRequest(req).encode_body(&mut body);
+
+        let resp = exchange(&smf, addr, &encode_pfcp(50, Some(0), 30, &body)).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        assert_eq!(server.sessions.read().await.len(), 2);
+        let event = rx.recv().await.expect("SessionEstablished");
+        crate::handle_pfcp_session_event(&dp, event).await;
+        assert!(dp.sessions.find_by_ul_teid(0x2759).is_some(), "installed");
+
+        // One G-PDU with an IPv4 packet to the group.
+        let inner = ipv4_packet_2392(17, [10, 9, 8, 7], 4000, [239, 1, 2, 3], 5000);
+        let mut gpdu = vec![0x30, 0xff];
+        gpdu.extend_from_slice(&(inner.len() as u16).to_be_bytes());
+        gpdu.extend_from_slice(&0x2759u32.to_be_bytes());
+        gpdu.extend_from_slice(&inner);
+        let from = "127.0.0.1:9".parse().unwrap();
+        dp.handle_uplink_packet(&gpdu, from, -1).await;
+        let mut buf = [0u8; 2048];
+        let (n, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), peer.recv_from(&mut buf))
+                .await
+                .expect("the G-PDU is sent on")
+                .unwrap();
+        assert_eq!(buf[1], 0xff, "a G-PDU");
+        assert_eq!(buf[4..8], 0xc7e1du32.to_be_bytes(), "on the FAR's TEID");
+        assert!(buf[..n].ends_with(&inner), "the packet unchanged");
+        assert_eq!(dp.stats.dl_packets.load(Ordering::Relaxed), 1);
+
+        // The relay obeys the PDR's QER: with the downlink gate closed, nothing goes on.
+        let session = dp.sessions.find_by_ul_teid(0x2759).unwrap();
+        let mut qer = crate::data_plane::DataPlaneQer::new(9);
+        qer.dl_gate_open = false;
+        session.qers.write().unwrap().insert(9, qer);
+        session.pdrs.write().unwrap()[0].qer_ids = vec![9].into();
+        dp.handle_uplink_packet(&gpdu, from, -1).await;
+        assert_eq!(dp.stats.dl_packets.load(Ordering::Relaxed), 1, "gated");
+    }
+
+    /// **#2759.** An establishment with no UE address and a PDR with no F-TEID: no
+    /// packet could match the PDR, so it is refused naming it (TS 29.244 §6.3.2.3).
+    #[tokio::test]
+    async fn a_pdr_no_packet_can_be_found_for_is_refused_2759() {
+        let (server, smf, addr, mut rx, _dp, _seid) = established_session().await;
+        let mut pdi = crate::n4_build::PfcpMessageBuilder::new();
+        pdi.add_u8(pfcp_ie::SOURCE_INTERFACE, 1); // Core
+        let mut pdr = crate::n4_build::PfcpMessageBuilder::new();
+        pdr.add_pdr_id(0x24);
+        pdr.add_u32(pfcp_ie::PRECEDENCE, 50);
+        pdr.add_tlv(pfcp_ie::PDI, &pdi.build());
+        pdr.add_u32(pfcp_ie::FAR_ID, 1);
+        let resp = establish_2394(
+            &smf,
+            addr,
+            30,
+            0x2759_0001,
+            &[
+                (pfcp_ie::CREATE_PDR, pdr.build()),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+            ],
+        )
+        .await;
+        assert_eq!(
+            (response_cause(&resp), failed_rule_id(&resp)),
+            (
+                PfcpCause::RuleCreationModificationFailure as u8,
+                Some(crate::n4_build::FailedRule::Pdr(0x24).encode_value())
+            )
+        );
+        assert_eq!(server.sessions.read().await.len(), 1, "no session");
+        assert!(rx.try_recv().is_err(), "nothing for the data plane");
+    }
+
+    /// The rule IE body `rule` with the IE `extra` added, inside its grouped IE
+    /// `inner` if one is named (which is added when `rule` has none).
+    fn with_ie_2756(rule: &[u8], inner: Option<u16>, extra: u16) -> Vec<u8> {
+        let mut b = crate::n4_build::PfcpMessageBuilder::new();
+        let mut done = false;
+        for ie in ParsedIe::parse_all(rule) {
+            let mut value = ie.value.clone();
+            if inner == Some(ie.ie_type) {
+                let mut e = crate::n4_build::PfcpMessageBuilder::new();
+                e.add_tlv(extra, &[1, 2, 3, 4]);
+                value.extend_from_slice(&e.build());
+                done = true;
+            }
+            b.add_tlv(ie.ie_type, &value);
+        }
+        if !done {
+            let mut e = crate::n4_build::PfcpMessageBuilder::new();
+            e.add_tlv(extra, &[1, 2, 3, 4]);
+            match inner {
+                Some(inner) => b.add_tlv(inner, &e.build()),
+                None => b.add_tlv(extra, &[1, 2, 3, 4]),
+            };
+        }
+        b.build()
+    }
+
+    /// **#2756.** Each IE of a Create PDR, FAR or URR that this UP function does
+    /// not apply refuses the establishment with cause 73 naming the rule (TS
+    /// 29.244 §6.3.2.3), and creates nothing. Before, it was passed over: a PDR
+    /// with an Application ID matched all traffic, and the CP function was told
+    /// the rule is applied.
+    #[tokio::test]
+    async fn an_establishment_with_an_unapplied_ie_is_refused_2756() {
+        use crate::n4_build::FailedRule;
+        let (server, smf, addr, mut rx, _dp, _upf_seid) = established_session().await;
+        let rules = |bad: Option<(u16, Option<u16>, u16)>| -> Vec<(u16, Vec<u8>)> {
+            let ue = with_ue_2424(sdf_pdr_2392(0x24, 50, 1, &[], 1), ue_of_teid(0x2756));
+            [
+                (pfcp_ie::CREATE_PDR, ue),
+                (pfcp_ie::CREATE_FAR, far_body(1, 0x02)),
+                (pfcp_ie::CREATE_QER, qer_body(1, 5)),
+                (
+                    pfcp_ie::CREATE_URR,
+                    urr_body(1, Some(1_000_000), None, None),
+                ),
+            ]
+            .into_iter()
+            .map(|(t, body)| match bad {
+                Some((rule, inner, extra)) if rule == t => (t, with_ie_2756(&body, inner, extra)),
+                _ => (t, body),
+            })
+            .collect()
+        };
+        let mut seq = 20;
+        for (create, _, inner, extra, name) in crate::unapplied_ie::refused_for_test() {
+            seq += 1;
+            let failed = match create {
+                pfcp_ie::CREATE_PDR => FailedRule::Pdr(0x24),
+                pfcp_ie::CREATE_FAR => FailedRule::Far(1),
+                _ => FailedRule::Urr(1),
+            };
+            let resp = establish_2394(
+                &smf,
+                addr,
+                seq,
+                0x2756_0000 + u64::from(seq),
+                &rules(Some((create, inner.map(|i| i.0), extra))),
+            )
+            .await;
+            assert_eq!(
+                (response_cause(&resp), failed_rule_id(&resp)),
+                (
+                    PfcpCause::RuleCreationModificationFailure as u8,
+                    Some(failed.encode_value())
+                ),
+                "{name} in IE {create}"
+            );
+            assert_eq!(server.sessions.read().await.len(), 1, "{name}: no session");
+            assert!(rx.try_recv().is_err(), "{name}: nothing for the data plane");
+        }
+        // RAT Type (275) in the PDR is not applied either, but changes no packet.
+        let resp = establish_2394(
+            &smf,
+            addr,
+            seq + 1,
+            0x2756_1000,
+            &rules(Some((pfcp_ie::CREATE_PDR, None, 275))),
+        )
+        .await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+    }
+
+    /// **#2756.** The same for a modification, creating or updating the rule: it
+    /// is refused and changes nothing (TS 29.244 §6.3.3.3).
+    #[tokio::test]
+    async fn a_modification_with_an_unapplied_ie_changes_nothing_2756() {
+        use crate::n4_build::FailedRule;
+        let (server, smf, addr, mut rx, _dp, upf_seid) = established_session().await;
+        let mut held_pdr = crate::n4_build::PfcpMessageBuilder::new();
+        held_pdr.add_pdr_id(1);
+        let held_pdr = held_pdr.build();
+        let mut seq = 20;
+        for (create, update, inner, extra, name) in crate::unapplied_ie::refused_for_test() {
+            let (new, held, new_id, held_id) = match create {
+                pfcp_ie::CREATE_PDR => (
+                    sdf_pdr_2392(0x25, 50, 1, &[], 1),
+                    held_pdr.clone(),
+                    FailedRule::Pdr(0x25),
+                    FailedRule::Pdr(1),
+                ),
+                pfcp_ie::CREATE_FAR => (
+                    far_body(0x25, 0x02),
+                    far_body(1, 0x02),
+                    FailedRule::Far(0x25),
+                    FailedRule::Far(1),
+                ),
+                _ => (
+                    urr_body(0x25, Some(1_000_000), None, None),
+                    urr_body(1, Some(1_000_000), None, None),
+                    FailedRule::Urr(0x25),
+                    FailedRule::Urr(1),
+                ),
+            };
+            for (rule, body, inner, failed) in [
+                (create, new, inner.map(|i| i.0), new_id),
+                (update, held, inner.map(|i| i.1), held_id),
+            ] {
+                seq += 1;
+                let ies = [(rule, with_ie_2756(&body, inner, extra))];
+                let resp = modify_2392(&smf, addr, upf_seid, seq, &ies).await;
+                // Deactivate Predefined Rules, Update Duplicating Parameters and the
+                // like belong to one of the two only; both are refused alike.
+                assert_eq!(
+                    (response_cause(&resp), failed_rule_id(&resp)),
+                    (
+                        PfcpCause::RuleCreationModificationFailure as u8,
+                        Some(failed.encode_value())
+                    ),
+                    "{name} in IE {rule}"
+                );
+                assert!(rx.try_recv().is_err(), "{name}: nothing for the data plane");
+            }
+            let sessions = server.sessions.read().await;
+            let rules = &sessions[&upf_seid].rules;
+            assert!(!rules.pdr_ids.contains(&0x25), "{name}: PDR not created");
+            assert!(!rules.far_ids.contains(&0x25), "{name}: FAR not created");
+            assert!(!rules.urr_ids.contains(&0x25), "{name}: URR not created");
+        }
     }
 
     /// **#2394.** A modification creating, or updating with a new PDI, a PDR whose

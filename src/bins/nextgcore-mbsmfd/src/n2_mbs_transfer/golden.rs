@@ -20,6 +20,7 @@
 
 use super::{NgapTmgi, SharedMulticastTunnel};
 use nextgcore_ngap_gen::generated as g;
+use std::net::IpAddr;
 
 /// `MBS-DistributionSetupResponseTransfer` (§9.3.5.8) as mbsmfd builds it.
 ///
@@ -51,9 +52,9 @@ pub(crate) fn setup_response_octets(
     o.extend_from_slice(&plmn);
     o.extend_from_slice(&service);
     o.extend_from_slice(&[0x03, 0xe0]);
-    o.extend_from_slice(&tunnel.multicast_address);
+    o.extend_from_slice(&v4_octets(tunnel.multicast_address));
     o.extend_from_slice(&[0x0f, 0x80]);
-    o.extend_from_slice(&tunnel.source_address);
+    o.extend_from_slice(&v4_octets(tunnel.source_address));
     o.extend_from_slice(&tunnel.teid.to_be_bytes());
     o.extend_from_slice(&[0x00, qfi << 1, 0x00, 0x00, five_qi, 0x1c, 0x00]);
     o
@@ -209,12 +210,20 @@ pub(crate) struct SetupResponse {
     pub activated: bool,
 }
 
-fn ipv4(address: &g::TransportLayerAddress) -> [u8; 4] {
-    address
+fn ipv4(address: &g::TransportLayerAddress) -> IpAddr {
+    let octets: [u8; 4] = address
         .0
         .as_raw_slice()
         .try_into()
-        .expect("a 32-bit IPv4 address")
+        .expect("a 32-bit IPv4 address");
+    octets.into()
+}
+
+fn v4_octets(address: IpAddr) -> [u8; 4] {
+    match address {
+        IpAddr::V4(a) => a.octets(),
+        IpAddr::V6(a) => panic!("{a} is not an IPv4 address"),
+    }
 }
 
 /// Decode a Setup Response Transfer with the generated codec (strict: no

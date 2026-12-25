@@ -41,6 +41,7 @@
 pub mod arp_nd;
 mod context;
 pub mod data_plane;
+pub mod dl_buffer;
 // nextgsim#476: the d443f-compute-upf demo's LCI source.
 #[cfg(feature = "demo-d443f-compute-upf")]
 pub mod demo_d443f;
@@ -51,7 +52,9 @@ pub mod n4_build;
 pub mod n4_handler;
 pub mod n6_delay;
 pub mod nat_exclude;
+pub mod owed_reports;
 pub mod path_qos;
+pub mod per_cp;
 pub mod pfcp_dup;
 pub mod pfcp_path;
 pub mod pfcp_sm;
@@ -62,7 +65,9 @@ pub mod session_metrics;
 pub mod timer;
 pub mod transport_delay;
 pub mod tsn_bridge;
+mod unapplied_ie;
 pub mod upf_sm;
+pub mod workers;
 
 #[cfg(test)]
 mod property_tests;

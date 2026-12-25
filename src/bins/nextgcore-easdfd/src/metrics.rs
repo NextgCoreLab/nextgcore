@@ -22,8 +22,9 @@ pub static REPORT_WAITS: CounterFamily = CounterFamily::new(
 /// DNS queries that got no service because of a limit or their source.
 pub static REFUSED_QUERIES: CounterFamily = CounterFamily::new(
     "easdf_dns_queries_refused_total",
-    "DNS queries the UDP listener did not serve, by reason: query_limit and per_source_limit \
-     (dropped), forward_limit (SERVFAIL), source (REFUSED)",
+    "DNS queries the listener did not serve, by reason: query_limit and per_source_limit \
+     (dropped), forward_limit (SERVFAIL), source (REFUSED), connection_limit (a TCP connection \
+     that was closed at once)",
     &["reason"],
 );
 

@@ -18,6 +18,7 @@ use std::sync::{Arc, RwLock};
 use tokio::net::UdpSocket as TokioUdpSocket;
 use tokio::sync::mpsc;
 
+use crate::dl_buffer::{DlBuffers, Flow, Pushed};
 use crate::gtp_path::{gtpu_msg_type, parse_gtpu_header};
 
 // ============================================================================
@@ -1423,6 +1424,10 @@ pub const NO_VOLUME_THRESHOLD: u64 = u64::MAX;
 /// duration has no reading that differs from "not provisioned".
 pub const NO_TIME_THRESHOLD: u32 = 0;
 
+/// Sentinel for "no time quota provisioned" (#2758). Not `0`: a quota of zero stops the
+/// traffic (TS 29.244 §5.2.2.3.1). As a quota, `u32::MAX` seconds are 136 years.
+pub const NO_TIME_QUOTA: u32 = u32::MAX;
+
 /// What recording traffic against a URR means for the packet that was just
 /// measured (TS 29.244 §5.2.2, §5.2.2.2.2) — #80.
 ///
@@ -1629,7 +1634,7 @@ pub struct DataPlaneUrr {
     /// means unprovisioned.
     time_threshold_secs_raw: std::sync::atomic::AtomicU32,
     measurement_period_secs_raw: std::sync::atomic::AtomicU32,
-    /// Time QUOTA in seconds (§8.2.41), [`NO_TIME_THRESHOLD`] when unprovisioned.
+    /// Time QUOTA in seconds (§8.2.41), [`NO_TIME_QUOTA`] when unprovisioned.
     time_quota_secs_raw: std::sync::atomic::AtomicU32,
     /// Latched once a quota has been found exhausted (#80).
     ///
@@ -1742,7 +1747,10 @@ impl DataPlaneUrr {
 
     /// The provisioned time quota in seconds, or `None`.
     pub fn time_quota_secs(&self) -> Option<u32> {
-        Self::secs(&self.time_quota_secs_raw)
+        match self.time_quota_secs_raw.load(Ordering::Relaxed) {
+            NO_TIME_QUOTA => None,
+            v => Some(v),
+        }
     }
 
     /// Whether a provisioned quota has been exhausted, i.e. whether matching traffic
@@ -1794,6 +1802,11 @@ impl DataPlaneUrr {
     /// full (total, UL or DL), else a provisioned time quota elapsed since the first
     /// packet after its grant.
     fn quota_reached(&self) -> Option<UrrReportReason> {
+        self.quota_reached_in(&self.meter.lock().unwrap())
+    }
+
+    /// [`Self::quota_reached`] for a caller that holds the meter lock.
+    fn quota_reached_in(&self, meter: &TimeMeter) -> Option<UrrReportReason> {
         let vol =
             |q: Option<u64>, used: &AtomicU64| q.is_some_and(|q| used.load(Ordering::Relaxed) >= q);
         if vol(self.volume_quota_total(), &self.quota_used_total)
@@ -1802,13 +1815,19 @@ impl DataPlaneUrr {
         {
             return Some(UrrReportReason::VolumeQuota);
         }
-        let time = self.time_quota_secs().is_some_and(|q| {
-            let m = self.meter.lock().unwrap();
-            m.measured(std::time::Instant::now())
-                .saturating_sub(m.quota_anchor)
+        self.time_quota_reached(meter)
+            .then_some(UrrReportReason::TimeQuota)
+    }
+
+    /// Whether the time measured since the time quota was granted has reached it
+    /// (#820).
+    fn time_quota_reached(&self, meter: &TimeMeter) -> bool {
+        self.time_quota_secs().is_some_and(|q| {
+            meter
+                .measured(std::time::Instant::now())
+                .saturating_sub(meter.quota_anchor)
                 >= std::time::Duration::from_secs(q as u64)
-        });
-        time.then_some(UrrReportReason::TimeQuota)
+        })
     }
 
     /// Install this URR's quota limits (TS 29.244 §8.2.40, §8.2.41), replacing
@@ -1832,17 +1851,17 @@ impl DataPlaneUrr {
         time_quota_secs: Option<u32>,
     ) {
         let vol = |v: Option<u64>| v.unwrap_or(NO_VOLUME_THRESHOLD);
+        let mut meter = self.meter.lock().unwrap();
         self.volume_quota_total_raw
             .store(vol(volume_total), Ordering::Relaxed);
         self.volume_quota_ul_raw
             .store(vol(volume_ul), Ordering::Relaxed);
         self.volume_quota_dl_raw
             .store(vol(volume_dl), Ordering::Relaxed);
-        self.time_quota_secs_raw.store(
-            time_quota_secs.unwrap_or(NO_TIME_THRESHOLD),
-            Ordering::Relaxed,
-        );
-        self.rebase_quota_to_ongoing();
+        self.time_quota_secs_raw
+            .store(time_quota_secs.unwrap_or(NO_TIME_QUOTA), Ordering::Relaxed);
+        self.rebase_volume_quota_to_ongoing(&meter);
+        meter.quota_anchor = meter.report_anchor;
         self.quota_exhausted.store(false, Ordering::Relaxed);
     }
 
@@ -1859,6 +1878,7 @@ impl DataPlaneUrr {
         time_quota_secs: Option<u32>,
     ) {
         let volume_ie = volume_total.is_some() || volume_ul.is_some() || volume_dl.is_some();
+        let mut meter = self.meter.lock().unwrap();
         if volume_ie {
             // A present Volume Quota IE replaces the IE AS A WHOLE (§8.2.50): its
             // flags say which of total/UL/DL it carries, and an unflagged one is no
@@ -1870,11 +1890,11 @@ impl DataPlaneUrr {
                 .store(vol(volume_ul), Ordering::Relaxed);
             self.volume_quota_dl_raw
                 .store(vol(volume_dl), Ordering::Relaxed);
-            self.rebase_volume_quota_to_ongoing();
+            self.rebase_volume_quota_to_ongoing(&meter);
         }
         if let Some(t) = time_quota_secs {
             self.time_quota_secs_raw.store(t, Ordering::Relaxed);
-            self.rebase_time_quota_to_ongoing();
+            meter.quota_anchor = meter.report_anchor;
         }
         if !volume_ie && time_quota_secs.is_none() {
             return;
@@ -1885,8 +1905,19 @@ impl DataPlaneUrr {
         // re-grants an exhausted volume quota (or the reverse). A quota the re-base
         // itself leaves reached is not latched here: the next packet finds it and
         // reports the exhaustion.
-        if self.quota_reached().is_none() {
+        if self.quota_reached_in(&meter).is_none() {
             self.quota_exhausted.store(false, Ordering::Relaxed);
+            return;
+        }
+        // #2758: a quota of zero also asks for the usage since the last report, which
+        // may not wait for a packet: the traffic may have ended.
+        let zero =
+            [volume_total, volume_ul, volume_dl].contains(&Some(0)) || time_quota_secs == Some(0);
+        if zero
+            && self.acc_total_pkts.load(Ordering::Relaxed) > 0
+            && !self.quota_exhausted.swap(true, Ordering::Relaxed)
+        {
+            self.threshold_exceeded.store(true, Ordering::Relaxed);
         }
     }
 
@@ -1895,14 +1926,10 @@ impl DataPlaneUrr {
     /// ... against the new ... quota ... i.e. ... discard any remaining quota"): the old
     /// remaining allowance is dropped, but what was measured since the last report
     /// still counts. Re-basing to zero let that usage pass free.
-    fn rebase_quota_to_ongoing(&self) {
-        self.rebase_volume_quota_to_ongoing();
-        self.rebase_time_quota_to_ongoing();
-    }
-
-    fn rebase_volume_quota_to_ongoing(&self) {
-        // #902: under the meter lock, which `record` holds for its counter updates.
-        let _meter = self.meter.lock().unwrap();
+    ///
+    /// The caller holds the meter lock (#902), as `record` does for its counter updates,
+    /// and sets the time quota's anchor to the last report in the same way.
+    fn rebase_volume_quota_to_ongoing(&self, _meter: &TimeMeter) {
         for (dst, src) in [
             (&self.quota_used_total, &self.acc_total_bytes),
             (&self.quota_used_ul, &self.acc_ul_bytes),
@@ -1912,15 +1939,8 @@ impl DataPlaneUrr {
         }
     }
 
-    fn rebase_time_quota_to_ongoing(&self) {
-        let mut m = self.meter.lock().unwrap();
-        m.quota_anchor = m.report_anchor;
-    }
-
     /// The same for a newly received volume threshold.
-    fn rebase_volume_threshold_to_ongoing(&self) {
-        // #902: under the meter lock, which `record` holds for its counter updates.
-        let _meter = self.meter.lock().unwrap();
+    fn rebase_volume_threshold_to_ongoing(&self, _meter: &TimeMeter) {
         for (dst, src) in [
             (&self.thr_used_total, &self.acc_total_bytes),
             (&self.thr_used_ul, &self.acc_ul_bytes),
@@ -1928,13 +1948,6 @@ impl DataPlaneUrr {
         ] {
             dst.store(src.load(Ordering::Acquire), Ordering::Relaxed);
         }
-    }
-
-    /// The same for a newly received time threshold: measured from the start of the
-    /// ongoing measurement (the last report).
-    fn rebase_time_threshold_to_ongoing(&self) {
-        let mut m = self.meter.lock().unwrap();
-        m.thr_anchor = m.report_anchor;
     }
 
     fn volume(slot: &AtomicU64) -> Option<u64> {
@@ -1968,6 +1981,7 @@ impl DataPlaneUrr {
     ) {
         let vol = |v: Option<u64>| v.unwrap_or(NO_VOLUME_THRESHOLD);
         let sec = |v: Option<u32>| v.unwrap_or(NO_TIME_THRESHOLD);
+        let mut meter = self.meter.lock().unwrap();
         let changed = [
             self.volume_threshold_total_raw
                 .swap(vol(volume_total), Ordering::Relaxed)
@@ -1983,14 +1997,14 @@ impl DataPlaneUrr {
         // #842 review: a NEW volume threshold counts the ongoing measurement
         // (§5.2.2.3.1); an unchanged one keeps counting where it was.
         if changed {
-            self.rebase_volume_threshold_to_ongoing();
+            self.rebase_volume_threshold_to_ongoing(&meter);
         }
         if self
             .time_threshold_secs_raw
             .swap(sec(time_threshold_secs), Ordering::Relaxed)
             != sec(time_threshold_secs)
         {
-            self.rebase_time_threshold_to_ongoing();
+            meter.thr_anchor = meter.report_anchor;
         }
         let previous = self
             .measurement_period_secs_raw
@@ -2047,6 +2061,7 @@ impl DataPlaneUrr {
         measurement_period_secs: Option<u32>,
     ) {
         let mut volume_changed = false;
+        let mut meter = self.meter.lock().unwrap();
         if volume_total.is_some() || volume_ul.is_some() || volume_dl.is_some() {
             // A present Volume Threshold IE replaces the IE as a whole (§8.2.13).
             for (slot, v) in [
@@ -2059,11 +2074,11 @@ impl DataPlaneUrr {
             }
         }
         if volume_changed {
-            self.rebase_volume_threshold_to_ongoing();
+            self.rebase_volume_threshold_to_ongoing(&meter);
         }
         if let Some(t) = time_threshold_secs {
             if self.time_threshold_secs_raw.swap(t, Ordering::Relaxed) != t {
-                self.rebase_time_threshold_to_ongoing();
+                meter.thr_anchor = meter.report_anchor;
             }
         }
         if let Some(p) = measurement_period_secs {
@@ -2083,7 +2098,7 @@ impl DataPlaneUrr {
             volume_quota_total_raw: AtomicU64::new(NO_VOLUME_THRESHOLD),
             volume_quota_ul_raw: AtomicU64::new(NO_VOLUME_THRESHOLD),
             volume_quota_dl_raw: AtomicU64::new(NO_VOLUME_THRESHOLD),
-            time_quota_secs_raw: std::sync::atomic::AtomicU32::new(NO_TIME_THRESHOLD),
+            time_quota_secs_raw: std::sync::atomic::AtomicU32::new(NO_TIME_QUOTA),
             quota_exhausted: AtomicBool::new(false),
             time_threshold_secs_raw: std::sync::atomic::AtomicU32::new(NO_TIME_THRESHOLD),
             measurement_period_secs_raw: std::sync::atomic::AtomicU32::new(NO_TIME_THRESHOLD),
@@ -2154,9 +2169,14 @@ impl DataPlaneUrr {
         // #902: every counter of this packet is updated under the meter lock (already
         // taken per packet for the time measurement), so a quota/threshold re-base --
         // which copies the ongoing counts under the same lock -- can never overwrite a
-        // concurrent packet's add. Released before any limit is evaluated: those
-        // evaluations take the lock themselves.
+        // concurrent packet's add. #2766: the limits are checked and the latches set
+        // under it too. Uplink and downlink run at the same time: of two packets that
+        // reach a quota together one reports it, and neither latches a quota that an
+        // Update URR has replaced meanwhile.
         let mut meter = self.meter.lock().unwrap();
+        if self.quota_exhausted.load(Ordering::Relaxed) {
+            return UrrOutcome::QuotaAlreadyExhausted;
+        }
         self.acc_total_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.acc_total_pkts.fetch_add(1, Ordering::Relaxed);
         // #842 review: the quota and the thresholds are measured on their OWN counters,
@@ -2177,11 +2197,6 @@ impl DataPlaneUrr {
         };
 
         let mut outcome = UrrOutcome::Continue;
-        // A quota already found exhausted stays exhausted until it is re-provisioned,
-        // so later packets are dropped WITHOUT re-reporting (the latch is what makes
-        // the report once-per-transition rather than once-per-packet).
-        let already_exhausted = self.quota_exhausted.load(Ordering::Relaxed);
-
         let (directional, dir_threshold, dir_quota) = if is_uplink {
             // AcqRel (#771): pairs with `take_usage`'s Acquire swap, so a harvest that
             // takes this packet also sees the total-counter add sequenced before it,
@@ -2204,7 +2219,6 @@ impl DataPlaneUrr {
         };
 
         meter.on_packet(std::time::Instant::now());
-        drop(meter);
 
         // Track first packet time. Before the early returns below, so the time of the
         // first packet is recorded even for a session whose very first packet crosses
@@ -2221,15 +2235,8 @@ impl DataPlaneUrr {
         let volume_quota_hit = dir_quota.is_some_and(|q| directional >= q)
             || self.volume_quota_total().is_some_and(|q| total >= q);
         // ---- Time quota (§8.2.41): MEASURED time since the grant (#820) ----
-        let time_quota_hit = self.time_quota_used().is_some_and(|(used, q)| used >= q);
+        let time_quota_hit = self.time_quota_reached(&meter);
 
-        if already_exhausted {
-            // Latched by an earlier packet: dropped, not re-reported. Checked BEFORE
-            // re-evaluating the limits so a quota that was re-provisioned to nothing
-            // still does not silently resume -- only `set_quotas`/`reset_counters` may
-            // clear the latch.
-            return UrrOutcome::QuotaAlreadyExhausted;
-        }
         if volume_quota_hit || time_quota_hit {
             self.quota_exhausted.store(true, Ordering::Relaxed);
             // The exhaustion is itself reportable, so the 10-second harvest picks it up
@@ -2256,7 +2263,7 @@ impl DataPlaneUrr {
         }
 
         // Check time threshold
-        if self.time_threshold_crossed() {
+        if self.time_threshold_crossed(&meter) {
             self.time_threshold_hit.store(true, Ordering::Relaxed);
             self.threshold_exceeded.store(true, Ordering::Relaxed);
             outcome = UrrOutcome::ThresholdExceeded;
@@ -2282,9 +2289,8 @@ impl DataPlaneUrr {
     /// races the swap can have its bytes in one report and its count in the next;
     /// both are still counted exactly once.
     ///
-    /// The flag and timestamps are reset BEFORE the counters are taken: a threshold
-    /// crossed by a packet recorded after the swap re-sets `threshold_exceeded` and
-    /// is reported next time, instead of being cleared by this reset.
+    /// The flags are reset under the lock the counters are taken under, and a packet sets
+    /// them under it too (#2766): a flag that is up belongs to usage not yet taken.
     pub fn take_usage(&self) -> UrrUsage {
         self.take_usage_for(false)
     }
@@ -2309,10 +2315,6 @@ impl DataPlaneUrr {
     }
 
     fn take_report_for(&self, threshold_report: bool) -> (UrrUsage, ReportTimes) {
-        self.threshold_exceeded.store(false, Ordering::SeqCst);
-        self.time_threshold_hit.store(false, Ordering::SeqCst);
-        *self.first_pkt_time.write().unwrap() = None;
-        *self.last_report_time.write().unwrap() = Some(std::time::Instant::now());
         // #1902: the counters are taken under the meter lock, which `record` holds for
         // every counter add of a packet. Taken lock-free, one after another, a packet
         // recorded between the byte and the packet swaps put its bytes in this report
@@ -2321,6 +2323,10 @@ impl DataPlaneUrr {
         // usage report"). One critical section also makes the volume and the time IEs
         // below the same instant.
         let mut m = self.meter.lock().unwrap();
+        self.threshold_exceeded.store(false, Ordering::SeqCst);
+        self.time_threshold_hit.store(false, Ordering::SeqCst);
+        *self.first_pkt_time.write().unwrap() = None;
+        *self.last_report_time.write().unwrap() = Some(std::time::Instant::now());
         let ul_bytes = self.acc_ul_bytes.swap(0, Ordering::AcqRel);
         let dl_bytes = self.acc_dl_bytes.swap(0, Ordering::AcqRel);
         #[cfg(test)]
@@ -2403,31 +2409,15 @@ impl DataPlaneUrr {
         }
     }
 
-    /// Why this URR must report now, or `None` (#821): a crossed threshold or quota
-    /// (the flag `record()` raises), else an elapsed Measurement Period with usage
-    /// counted (PERIO).
-    /// `(measured time since the time quota was granted, the quota)`, if one is
-    /// provisioned (#820).
-    fn time_quota_used(&self) -> Option<(std::time::Duration, std::time::Duration)> {
-        let q = std::time::Duration::from_secs(self.time_quota_secs()? as u64);
-        let m = self.meter.lock().unwrap();
-        Some((
-            m.measured(std::time::Instant::now())
-                .saturating_sub(m.quota_anchor),
-            q,
-        ))
-    }
-
     /// Whether the measured time since the time threshold was (re-)applied has
     /// reached it (#820).
-    fn time_threshold_crossed(&self) -> bool {
-        let Some(t) = self.time_threshold_secs() else {
-            return false;
-        };
-        let m = self.meter.lock().unwrap();
-        m.measured(std::time::Instant::now())
-            .saturating_sub(m.thr_anchor)
-            >= std::time::Duration::from_secs(t as u64)
+    fn time_threshold_crossed(&self, meter: &TimeMeter) -> bool {
+        self.time_threshold_secs().is_some_and(|t| {
+            meter
+                .measured(std::time::Instant::now())
+                .saturating_sub(meter.thr_anchor)
+                >= std::time::Duration::from_secs(t as u64)
+        })
     }
 
     /// Evaluate the TIME limits now, without waiting for a packet (#820): measured time
@@ -2437,7 +2427,8 @@ impl DataPlaneUrr {
     /// and its time quota was enforced only when its next packet arrived. Run on every
     /// harvest tick (1 s).
     fn evaluate_time_limits(&self) {
-        if !self.is_quota_exhausted() && self.time_quota_used().is_some_and(|(used, q)| used >= q) {
+        let meter = self.meter.lock().unwrap();
+        if !self.is_quota_exhausted() && self.time_quota_reached(&meter) {
             self.quota_exhausted.store(true, Ordering::Relaxed);
             self.threshold_exceeded.store(true, Ordering::Relaxed);
             log::info!(
@@ -2446,7 +2437,7 @@ impl DataPlaneUrr {
                 self.urr_id
             );
         }
-        if self.time_threshold_crossed() {
+        if self.time_threshold_crossed(&meter) {
             self.time_threshold_hit.store(true, Ordering::Relaxed);
             self.threshold_exceeded.store(true, Ordering::Relaxed);
         }
@@ -2494,6 +2485,8 @@ impl DataPlaneUrr {
         m.accumulated += by;
     }
 
+    /// Why this URR must report now, or `None` (#821): a crossed threshold or quota
+    /// (the flag `record()` raises), else an elapsed Measurement Period (PERIO).
     pub fn report_due(&self) -> Option<UrrReportReason> {
         self.evaluate_time_limits();
         // #80: an exhausted quota is reported as a QUOTA report, not as a threshold
@@ -2704,15 +2697,11 @@ pub struct DataPlaneSession {
     pub urrs: RwLock<HashMap<u32, Arc<DataPlaneUrr>>>,
     /// BAR rules (keyed by bar_id)
     pub bars: RwLock<HashMap<u8, DataPlaneBar>>,
-    /// Downlink packets buffered under a BUFF FAR (inner IP packets)
-    pub dl_buffer: std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>,
-    /// Whether a Downlink Data Report was already sent for the current
-    /// buffering episode (reset when the buffer is flushed)
-    pub ddn_sent: AtomicBool,
     /// #583: the local F-TEID each PDR detects on, for PDRs a Session Modification
     /// created with their own F-TEID. A PDR absent here is an establishment PDR, which
     /// detects on the session's `ul_teid` as before.
-    pub pdr_teids: RwLock<HashMap<u16, u32>>,
+    /// Behind an `Arc`, so matching a packet clones a pointer, not the map (#2766).
+    pub pdr_teids: RwLock<Arc<HashMap<u16, u32>>>,
     /// #2208: each PDR's Source Interface Type (IE 160, TS 29.244 §8.2.118),
     /// when its PDI carried one: what tells an NG-RAN preceding peer from a UPF
     /// (an I-UPF) for Transport Delay Reporting.
@@ -2831,9 +2820,7 @@ impl DataPlaneSession {
             qers: RwLock::new(HashMap::new()),
             urrs: RwLock::new(HashMap::new()),
             bars: RwLock::new(HashMap::new()),
-            dl_buffer: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            ddn_sent: AtomicBool::new(false),
-            pdr_teids: RwLock::new(HashMap::new()),
+            pdr_teids: Default::default(),
             pdr_source_types: RwLock::new(HashMap::new()),
             remote_tunnels: Default::default(),
         }
@@ -2852,56 +2839,56 @@ impl DataPlaneSession {
         }
         DEFAULT_DL_BUFFER_PACKETS
     }
+}
 
-    /// Buffer a downlink packet under a BUFF FAR.
-    ///
-    /// Returns (buffered, first_packet): `buffered` is false when the buffer
-    /// is full (the packet is discarded per TS 23.501 5.8.3 drop-on-overflow),
-    /// `first_packet` is true when this packet started a buffering episode
-    /// (the caller should emit a Downlink Data Report if NOCP is set).
-    pub fn buffer_dl_packet(&self, pkt: Vec<u8>, bar_id: Option<u8>) -> (bool, bool) {
-        let cap = self.dl_buffer_capacity(bar_id);
-        let mut buf = self.dl_buffer.lock().unwrap();
-        if buf.len() >= cap {
-            return (false, false);
-        }
-        buf.push_back(pkt);
-        let first = !self.ddn_sent.swap(true, Ordering::SeqCst);
-        (true, first)
-    }
+/// What the rules of a session do with a downlink packet ([`DataPlaneSession::dl_route`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DlRoute {
+    /// Sent on this tunnel.
+    Send { teid: u32, addr: SocketAddr },
+    /// Queued under BUFF.
+    Buffer {
+        far_id: u32,
+        nocp: bool,
+        bar_id: Option<u8>,
+    },
+    /// Forwarded, but there is no N3 endpoint yet.
+    NoEndpoint,
+    /// Discarded.
+    Drop,
+}
 
-    /// Start a new buffering episode (#1629 review): the next buffered downlink
-    /// packet raises a Downlink Data Report again. TS 29.244 §5.2.3.1: "When
-    /// instructed to buffer and notify the CP function about the arrival of a DL
-    /// packet, the UP function shall notify the CP function, when it receives a
-    /// first downlink packet" — so a Session Modification that gives that
-    /// instruction (a FAR set to BUFF with NOCP) makes the next packet a first
-    /// one. Without it, a packet buffered earlier (a create's BUFF FAR before
-    /// the gNB answered, or a late ACTIVATING's BUFF|NOCP while the SMF was not
-    /// paging) used up the episode's only report, and the UE was never paged.
-    /// Packets already buffered stay buffered.
-    pub fn rearm_dl_notification(&self) {
-        self.ddn_sent.store(false, Ordering::SeqCst);
-    }
+/// The packets the kernel dropped at socket `fd`, mostly because its receive buffer was
+/// full (`SO_MEMINFO`, Linux 4.12).
+#[cfg(target_os = "linux")]
+fn socket_drops(fd: RawFd) -> Option<u64> {
+    /// `SK_MEMINFO_DROPS` of linux/sock_diag.h, the last of the nine values.
+    const DROPS: usize = 8;
+    let mut mem = [0u32; DROPS + 1];
+    let mut len = std::mem::size_of_val(&mem) as libc::socklen_t;
+    // SAFETY: `mem` is writable for the `len` bytes given.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_MEMINFO,
+            mem.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    (rc == 0 && len as usize == std::mem::size_of_val(&mem)).then(|| mem[DROPS].into())
+}
 
-    /// Whether the downlink packets already buffered are to be reported now (#1631,
-    /// #1635 review m3): after a [`Self::rearm_dl_notification`], a non-empty buffer
-    /// starts the new episode, so it takes the episode's one report, and a packet
-    /// buffered after it does not report again. Under the buffer lock, which
-    /// [`Self::buffer_dl_packet`] also holds, so the two cannot both report.
-    pub fn claim_dl_backlog_report(&self) -> bool {
-        let buf = self.dl_buffer.lock().unwrap();
-        !buf.is_empty() && !self.ddn_sent.swap(true, Ordering::SeqCst)
-    }
+#[cfg(not(target_os = "linux"))]
+fn socket_drops(_fd: RawFd) -> Option<u64> {
+    None
+}
 
-    /// Drain all buffered downlink packets (used when the FAR switches to
-    /// FORW) and reset the buffering episode state.
-    pub fn drain_dl_buffer(&self) -> Vec<Vec<u8>> {
-        let mut buf = self.dl_buffer.lock().unwrap();
-        let pkts: Vec<Vec<u8>> = buf.drain(..).collect();
-        self.ddn_sent.store(false, Ordering::SeqCst);
-        pkts
-    }
+/// The packets the kernel dropped on their way out through interface `name`; for a TUN,
+/// those its reader left no room for.
+fn interface_tx_drops(name: &str) -> Option<u64> {
+    let path = format!("/sys/class/net/{name}/statistics/tx_dropped");
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 /// Data plane session manager
@@ -2964,8 +2951,9 @@ impl SessionManager {
             seid_map.insert(session.upf_seid, session.clone());
         }
 
-        // Add to UL TEID map
-        {
+        // Add to UL TEID map. #2759: not a session with no uplink F-TEID (0), whose
+        // PDRs detect on tunnels of their own.
+        if session.ul_teid != 0 {
             let mut ul_map = self.ul_teid_map.write().unwrap();
             ul_map.insert(session.ul_teid, session.clone());
         }
@@ -3067,12 +3055,29 @@ impl SessionManager {
         self.extra_ul_teids.write().unwrap().insert(teid, seid);
     }
 
-    /// #2197 review M1: stop routing `teid` to `seid` (a removed PDR's F-TEID),
-    /// unless it routes to another session.
-    pub fn unbind_ul_teid(&self, teid: u32, seid: u64) {
+    /// Stop routing to `session` each of `teids` that none of its PDRs detects on any
+    /// more (TS 29.244 §5.5.3): a G-PDU on it is then one on an unknown TEID (TS 29.281
+    /// §7.3.1), and the TEID can be another session's. #3267: the session's `ul_teid`
+    /// too. Called after a modification that removed or created PDRs.
+    pub fn release_unused_teids(&self, session: &DataPlaneSession, teids: &[u32]) {
+        // The lock order of `move_pdr_teid`, whose caller holds the PDRs.
+        let pdrs = session.pdrs.read().unwrap();
+        let mut ul_map = self.ul_teid_map.write().unwrap();
         let mut extra = self.extra_ul_teids.write().unwrap();
-        if extra.get(&teid) == Some(&seid) {
-            extra.remove(&teid);
+        let tunnels = session.pdr_teids.read().unwrap();
+        for teid in teids {
+            if session.detects_on(&pdrs, &tunnels, *teid) {
+                continue;
+            }
+            if extra.get(teid) == Some(&session.upf_seid) {
+                extra.remove(teid);
+            }
+            if ul_map
+                .get(teid)
+                .is_some_and(|s| s.upf_seid == session.upf_seid)
+            {
+                ul_map.remove(teid);
+            }
         }
     }
 
@@ -3113,6 +3118,7 @@ impl SessionManager {
         let mut ul_map = self.ul_teid_map.write().unwrap();
         let mut extra = self.extra_ul_teids.write().unwrap();
         let mut tunnels = session.pdr_teids.write().unwrap();
+        let tunnels = Arc::make_mut(&mut tunnels);
         let before = tunnels.get(&pdr_id).copied();
         if let Some(t) = teid {
             let other_est = ul_map.get(&t).is_some_and(|s| s.upf_seid != seid);
@@ -3144,11 +3150,7 @@ impl SessionManager {
                 extra.remove(&old);
             }
         }
-        let ul_teid_used = pdrs
-            .iter()
-            .any(|p| p.source_interface == SRC_INTF_ACCESS && !tunnels.contains_key(&p.pdr_id))
-            || tunnels.values().any(|v| *v == session.ul_teid);
-        if !ul_teid_used
+        if !session.detects_on(pdrs, tunnels, session.ul_teid)
             && ul_map
                 .get(&session.ul_teid)
                 .is_some_and(|s| s.upf_seid == seid)
@@ -3658,38 +3660,30 @@ impl DataPlaneSession {
         packet: Option<&PacketTuple>,
         pkt_qfi: Option<u8>,
     ) -> Option<(Option<u32>, Arc<[u32]>, Vec<u32>, Option<u8>)> {
-        self.match_pdr_where(source_interface, packet, pkt_qfi, |_| true)
+        self.find_pdr(Some(source_interface), packet, pkt_qfi, |_| true)
+            .map(|m| (m.far_id, m.qer_ids, m.urr_ids, m.outer_header_removal))
     }
 
-    /// #583: the uplink match for a G-PDU received on `teid`.
+    /// Whether one of the session's PDRs, `pdrs` with the F-TEIDs of their own `tunnels`,
+    /// detects on `teid`. An Access PDR without one detects on the session's `ul_teid`.
+    fn detects_on(&self, pdrs: &[DataPlanePdr], tunnels: &HashMap<u16, u32>, teid: u32) -> bool {
+        tunnels.values().any(|t| *t == teid)
+            || (teid == self.ul_teid
+                && pdrs.iter().any(|p| {
+                    p.source_interface == SRC_INTF_ACCESS && !tunnels.contains_key(&p.pdr_id)
+                }))
+    }
+
+    /// The PDR a G-PDU received on `teid` matches: of the PDRs that detect on this TEID the
+    /// one with the highest precedence (TS 29.244 §5.2.1), whether the establishment or a
+    /// modification created it (#3267).
     ///
-    /// A PDR detecting on its own F-TEID (TS 29.244 §5.2.1: the Local F-TEID is part of
-    /// the PDI) matches only that tunnel's packets, and is tried first; an establishment
-    /// PDR (no recorded F-TEID) is tried after, exactly as before. So a forwarding tunnel's
-    /// packets cannot be taken by the session's own uplink PDR, nor the reverse.
-    pub fn match_uplink_pdr(
-        &self,
-        teid: u32,
-        packet: Option<&PacketTuple>,
-        pkt_qfi: Option<u8>,
-    ) -> Option<(Option<u32>, Arc<[u32]>, Vec<u32>, Option<u8>)> {
-        let tunnels = self.pdr_teids.read().unwrap().clone();
-        self.match_pdr_where(SRC_INTF_ACCESS, packet, pkt_qfi, |p| {
-            tunnels.get(&p.pdr_id) == Some(&teid)
-        })
-        .or_else(|| {
-            self.match_pdr_where(SRC_INTF_ACCESS, packet, pkt_qfi, |p| {
-                !tunnels.contains_key(&p.pdr_id)
-            })
-        })
-    }
-
-    /// #1450: the PDR a G-PDU received on `teid` matches, with its id and source
-    /// interface. A PDR detecting on its own F-TEID (TS 29.244 §5.2.1) matches
-    /// only that tunnel's packets and is tried first, whatever its Source
-    /// Interface: an I-UPF's downlink PDR (Source Interface Core) detects on the
-    /// F-TEID of its N9 tunnel from the PSA. An establishment uplink PDR (no
-    /// recorded F-TEID) is tried after, as [`Self::match_uplink_pdr`] does.
+    /// A PDR with an F-TEID of its own detects on that TEID only, with Source Interface
+    /// Access, or Core on an I-UPF's N9 tunnel from the PSA (#1450). An Access PDR
+    /// without one detects on the session's `ul_teid`, and on a TEID that is no
+    /// tunnel of the session (a session found by its UE address). It never takes a
+    /// packet of a tunnel that is another PDR's: a G-PDU on an I-UPF's N9 F-TEID that
+    /// misses its Core PDR is dropped, not reflected to the PSA (#2197).
     pub fn match_tunnel_pdr(
         &self,
         teid: u32,
@@ -3697,35 +3691,26 @@ impl DataPlaneSession {
         pkt_qfi: Option<u8>,
     ) -> Option<TunnelMatch> {
         let tunnels = self.pdr_teids.read().unwrap().clone();
-        self.find_pdr(None, packet, pkt_qfi, |p| {
-            tunnels.get(&p.pdr_id) == Some(&teid)
-                && (p.source_interface == SRC_INTF_ACCESS || p.source_interface == SRC_INTF_CORE)
-        })
-        .or_else(|| {
-            // #2197 review M1: the establishment uplink PDRs detect on the
-            // session's uplink TEID only, never on a tunnel a PDR of its own
-            // holds: a G-PDU on an I-UPF's N9 F-TEID that misses its Core PDR
-            // (no DL PDR for its QFI) is dropped, not taken as the UE's uplink
-            // and reflected to the PSA. A packet on no TEID of the session (one
-            // found by its UE address) matches them as before.
-            if teid != self.ul_teid && tunnels.values().any(|t| *t == teid) {
-                return None;
+        let on_session_teid = teid == self.ul_teid || !tunnels.values().any(|t| *t == teid);
+        self.find_pdr(None, packet, pkt_qfi, |p| match tunnels.get(&p.pdr_id) {
+            Some(own) => {
+                *own == teid
+                    && (p.source_interface == SRC_INTF_ACCESS
+                        || p.source_interface == SRC_INTF_CORE)
             }
-            self.find_pdr(Some(SRC_INTF_ACCESS), packet, pkt_qfi, |p| {
-                !tunnels.contains_key(&p.pdr_id)
-            })
+            None => on_session_teid && p.source_interface == SRC_INTF_ACCESS,
         })
     }
 
-    fn match_pdr_where(
-        &self,
-        source_interface: u8,
-        packet: Option<&PacketTuple>,
-        pkt_qfi: Option<u8>,
-        eligible: impl Fn(&DataPlanePdr) -> bool,
-    ) -> Option<(Option<u32>, Arc<[u32]>, Vec<u32>, Option<u8>)> {
-        self.find_pdr(Some(source_interface), packet, pkt_qfi, eligible)
-            .map(|m| (m.far_id, m.qer_ids, m.urr_ids, m.outer_header_removal))
+    /// The PDR a downlink packet from the data network matches (TS 29.244 §8.2.24:
+    /// Source Interface Core).
+    fn match_downlink(&self, packet: Option<&PacketTuple>) -> Option<TunnelMatch> {
+        self.find_pdr(Some(SRC_INTF_CORE), packet, None, |_| true)
+    }
+
+    /// The QFI of the QoS flow a matched downlink packet belongs to.
+    fn dl_qfi(&self, m: &TunnelMatch) -> Option<u8> {
+        self.qer_marking(&m.qer_ids).qfi.or(self.qfi)
     }
 
     fn find_pdr(
@@ -3864,6 +3849,33 @@ impl DataPlaneSession {
         }
     }
 
+    /// Where a downlink packet whose PDR has FAR `far_id` goes. Without a FAR, or with
+    /// one that has no Outer Header Creation, it follows the session's tunnel.
+    fn dl_route(&self, far_id: Option<u32>) -> DlRoute {
+        let (teid, addr) = match far_id.map(|id| (id, self.apply_far(id))) {
+            None => (None, None),
+            Some((_, FarDecision::Forward { ohc_teid, ohc_addr })) => (ohc_teid, ohc_addr),
+            Some((_, FarDecision::Drop)) => return DlRoute::Drop,
+            Some((far_id, FarDecision::Buffer { nocp, bar_id })) => {
+                return DlRoute::Buffer {
+                    far_id,
+                    nocp,
+                    bar_id,
+                }
+            }
+        };
+        let addr = addr
+            .map(|ip| SocketAddr::new(ip, GTPU_PORT))
+            .unwrap_or(self.gnb_addr());
+        if addr.ip().is_unspecified() {
+            return DlRoute::NoEndpoint;
+        }
+        DlRoute::Send {
+            teid: teid.unwrap_or(self.dl_teid()),
+            addr,
+        }
+    }
+
     /// Enforce every QER of a PDR (#1672, TS 29.244 §5.4.1 and Table 7.5.2.2-1,
     /// e.g. the session-AMBR QER and a QoS flow's QER). Returns the first QER, in
     /// list order, that stops the packet, or `None` when all let it through.
@@ -3930,11 +3942,9 @@ impl DataPlaneSession {
     /// the QFIs)`. A packet is marked with the first QER's QFI, so the others are
     /// not applied.
     pub fn pdrs_with_several_qfis(&self) -> Vec<(u16, Vec<u8>)> {
+        let pdrs = self.pdrs.read().unwrap();
         let qers = self.qers.read().unwrap();
-        self.pdrs
-            .read()
-            .unwrap()
-            .iter()
+        pdrs.iter()
             .filter_map(|p| {
                 let mut qfis: Vec<u8> = p
                     .qer_ids
@@ -4057,12 +4067,16 @@ pub enum UpfReportEvent {
     /// GTP-U path QoS reports (#1389, TS 29.244 §5.24.5.2) → PFCP Node Report
     /// Request with GPQR and one GTP-U Path QoS Report IE per report.
     PathQosReport {
+        /// The CP function that asked for them (#2760).
+        cp: crate::per_cp::CpNodeId,
         reports: Vec<nextgcore_pfcp::qos_monitoring::GtpUPathQosReport>,
     },
     /// N6 delay measurement reports (#1389 part 2, TS 29.244 §5.33.8.3) → PFCP
     /// Node Report Request with N6DR and one N6 Delay Measurement Report IE per
     /// report.
     N6DelayReport {
+        /// The CP function that asked for them (#2760).
+        cp: crate::per_cp::CpNodeId,
         reports: Vec<nextgcore_pfcp::qos_monitoring::N6DelayMeasurementReport>,
     },
     /// Per QoS flow QoS monitoring reports of one session (#1389 part 3, TS
@@ -4078,7 +4092,7 @@ pub enum UpfReportEvent {
         upf_seid: u64,
         smf_seid: u64,
         pdr_id: u16,
-        qfi: Option<u8>,
+        flow: Flow,
     },
     /// GTP-U Error Indication received for one of our DL tunnels →
     /// Error Indication Report (TS 23.527 / TS 29.244 7.5.8.4)
@@ -4111,6 +4125,32 @@ pub enum UpfReportEvent {
     },
 }
 
+impl UpfReportEvent {
+    /// The kinds of reports, as [`REPORTS_WITHOUT_ROOM_METRIC`] names them.
+    const KINDS: [&'static str; 7] = [
+        "downlink_data",
+        "error_indication",
+        "path",
+        "quota",
+        "qos_monitoring",
+        "path_qos",
+        "n6_delay",
+    ];
+
+    /// Its place in [`Self::KINDS`].
+    fn kind(&self) -> usize {
+        match self {
+            Self::DownlinkDataReport { .. } => 0,
+            Self::ErrorIndicationReport { .. } => 1,
+            Self::PathReport { .. } => 2,
+            Self::QuotaExhausted { .. } => 3,
+            Self::QosMonitoringReport { .. } => 4,
+            Self::PathQosReport { .. } => 5,
+            Self::N6DelayReport { .. } => 6,
+        }
+    }
+}
+
 /// Data plane runtime context
 pub struct DataPlane {
     /// TUN device
@@ -4138,6 +4178,8 @@ pub struct DataPlane {
     pub stats: DataPlaneStats,
     /// Channel toward the PFCP layer for Session Report triggers
     pub report_tx: RwLock<Option<mpsc::Sender<UpfReportEvent>>>,
+    /// The paths and tunnels a CP function must still be told about (#3242).
+    owed_reports: crate::owed_reports::OwedReports,
     /// The IPv4 address GTP-U peers send to: the bound one, or the advertised one
     /// when the socket is bound to 0.0.0.0. It is the GTP-U Peer Address of Error
     /// Indications and the address of the F-TEIDs this UPF chooses (#2742).
@@ -4151,11 +4193,11 @@ pub struct DataPlane {
     /// Per GTP-U path QoS monitoring (#1389, TS 29.244 §5.24.5): inactive until
     /// the SMF provisions GTP-U Path QoS Control Information and the feature is
     /// enabled (`--gtpu-path-qos-monitoring`).
-    pub path_qos: std::sync::Mutex<crate::path_qos::PathQosMonitor>,
+    pub path_qos: std::sync::Mutex<crate::per_cp::PerCp<crate::path_qos::PathQosMonitor>>,
     /// #1389 part 2: N6 delay measurement (TS 29.244 §5.33.8, UN6DM). Inert
     /// unless the SMF provisions N6 Delay Measurement Control Information and
     /// the feature is enabled (`--n6-delay-measurement`).
-    pub n6_delay: std::sync::Mutex<crate::n6_delay::N6DelayMonitor>,
+    pub n6_delay: std::sync::Mutex<crate::per_cp::PerCp<crate::n6_delay::N6DelayMonitor>>,
     /// #1389 part 3: per QoS flow per UE QoS monitoring (TS 29.244 §5.24.4,
     /// QFQM). Inert unless the SMF provisions an SRR with QoS Monitoring per QoS
     /// flow Control Information and the feature is enabled
@@ -4179,6 +4221,14 @@ pub struct DataPlane {
     /// `--default-dscp`: the DSCP of the outer header for a FAR without a Transport
     /// Level Marking (#2757, TS 29.244 §5.4.13).
     pub default_dscp: u8,
+    /// The downlink packets waiting under BUFF FARs.
+    pub dl_buffers: DlBuffers,
+    /// `--workers`: how many tasks forward packets (#2766).
+    pub workers: usize,
+    /// How long a PFCP message waits for the packets the workers have.
+    pub(crate) settle_limit: std::time::Duration,
+    /// The running workers. For the lock order see [`crate::workers`].
+    pub(crate) running: RwLock<Vec<crate::workers::Worker>>,
 }
 
 /// Data plane statistics
@@ -4198,6 +4248,8 @@ pub struct DataPlaneStats {
     /// was not delivered (send failure, or abandoned after N1). See
     /// [`DataPlane::restore_urr_usage`].
     pub urr_reports_restored: AtomicU64,
+    /// Report events that found no room, by kind (#3242).
+    reports_without_room: [AtomicU64; UpfReportEvent::KINDS.len()],
     /// #1345: `dropped_packets` broken out by [`DropReason`], indexed by
     /// `reason as usize`. Every drop increments exactly one of these AND
     /// `dropped_packets`, so they always sum to the total.
@@ -4256,11 +4308,18 @@ pub enum DropReason {
     /// Error Indication for no tunnel this UPF sends to, or not from the peer it names
     /// (#2744, TS 29.281 §7.3.1).
     UnmatchedErrorIndication,
+    /// The oldest buffered DL packet, for a newer one: the buffers of all sessions are
+    /// at `--dl-buffer-max-bytes` (#2751).
+    BufferLimit,
+    /// A DL packet buffered for longer than `--dl-buffer-max-age-secs` (#2751).
+    BufferExpired,
+    /// The queue of the packet's forwarding worker is full (#2766).
+    QueueFull,
 }
 
 impl DropReason {
     /// Number of reasons (the length of [`DropReason::ALL`]).
-    pub const COUNT: usize = 18;
+    pub const COUNT: usize = 21;
 
     /// Every reason, in `as usize` order.
     pub const ALL: [DropReason; DropReason::COUNT] = [
@@ -4282,6 +4341,9 @@ impl DropReason {
         DropReason::SendError,
         DropReason::TunWriteError,
         DropReason::UnmatchedErrorIndication,
+        DropReason::BufferLimit,
+        DropReason::BufferExpired,
+        DropReason::QueueFull,
     ];
 
     /// The `reason` label in the stats line and on `/metrics`.
@@ -4305,6 +4367,9 @@ impl DropReason {
             DropReason::SendError => "send_error",
             DropReason::TunWriteError => "tun_write_error",
             DropReason::UnmatchedErrorIndication => "unmatched_error_indication",
+            DropReason::BufferLimit => "buffer_limit",
+            DropReason::BufferExpired => "buffer_expired",
+            DropReason::QueueFull => "queue_full",
         }
     }
 }
@@ -4479,6 +4544,14 @@ impl DataPlaneStats {
                 self.drops(reason)
             ));
         }
+        let name = REPORTS_WITHOUT_ROOM_METRIC;
+        out.push_str(&format!(
+            "# HELP {name} Reports to the CP function that found no room to wait in the UPF, by kind; downlink_data ones are raised again, and quota ones left to the periodic check\n# TYPE {name} counter\n"
+        ));
+        for (kind, n) in UpfReportEvent::KINDS.iter().zip(&self.reports_without_room) {
+            let n = n.load(Ordering::Relaxed);
+            out.push_str(&format!("{name}{{report=\"{kind}\"}} {n}\n"));
+        }
         out
     }
 }
@@ -4494,6 +4567,7 @@ impl Default for DataPlaneStats {
             spoofed_packets: AtomicU64::new(0),
             oversize_packets: AtomicU64::new(0),
             urr_reports_restored: AtomicU64::new(0),
+            reports_without_room: Default::default(),
             drops_by_reason: std::array::from_fn(|_| AtomicU64::new(0)),
             drop_last_logged_ms: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             epoch: std::time::Instant::now(),
@@ -4536,6 +4610,9 @@ fn drop_log_lines(
 
 /// The labelled Prometheus family of [`DataPlaneStats::drops`] (#1345).
 pub const DROPS_BY_REASON_METRIC: &str = "upf_dataplane_dropped_packets_by_reason_total";
+
+/// The labelled Prometheus family of the report events that found no room (#3242).
+const REPORTS_WITHOUT_ROOM_METRIC: &str = "upf_dataplane_reports_without_room_total";
 
 impl DataPlane {
     /// #2287, tests: delay the runtime's apply of each session event by `d`.
@@ -4590,11 +4667,12 @@ impl DataPlane {
             shutdown,
             stats: DataPlaneStats::default(),
             report_tx: RwLock::new(None),
+            owed_reports: Default::default(),
             local_gtpu_addr: RwLock::new(Ipv4Addr::UNSPECIFIED),
             local_gtpu_addr6: RwLock::new(None),
             path_table: RwLock::new(GtpuPathTable::default()),
-            path_qos: std::sync::Mutex::new(crate::path_qos::PathQosMonitor::default()),
-            n6_delay: std::sync::Mutex::new(crate::n6_delay::N6DelayMonitor::default()),
+            path_qos: std::sync::Mutex::default(),
+            n6_delay: std::sync::Mutex::default(),
             qos_flow: std::sync::Mutex::new(crate::qos_flow_mon::QosFlowMonitor::default()),
             qos_flow_active: AtomicBool::new(false),
             transport_delay: std::sync::Mutex::new(
@@ -4604,6 +4682,10 @@ impl DataPlane {
             started: std::time::Instant::now(),
             error_indication_holdoff: std::time::Duration::ZERO,
             default_dscp: 0,
+            dl_buffers: DlBuffers::default(),
+            workers: 1,
+            settle_limit: crate::workers::SETTLE_LIMIT,
+            running: RwLock::default(),
         }
     }
 
@@ -4654,15 +4736,101 @@ impl DataPlane {
         *self.report_tx.write().unwrap() = Some(tx);
     }
 
-    /// Raise a report event toward the PFCP layer (best effort).
-    pub(crate) fn send_report_event(&self, event: UpfReportEvent) {
-        let tx = self.report_tx.read().unwrap().clone();
-        if let Some(tx) = tx {
-            if let Err(e) = tx.try_send(event) {
-                log::warn!("Failed to queue UPF report event: {e}");
+    /// The packets the kernel dropped before upfd read them, because the GTP-U sockets
+    /// or the TUN had no room left, in Prometheus text format (#2766). A counter the
+    /// system does not have is left out.
+    pub fn render_kernel_drops(&self) -> String {
+        let sockets = [&self.gtpu_socket, &self.gtpu_socket6];
+        let gtpu: Option<u64> = sockets
+            .into_iter()
+            .flatten()
+            .map(|s| socket_drops(s.as_raw_fd()))
+            .sum();
+        let tun = self.tun.as_ref().and_then(|t| interface_tx_drops(t.name()));
+        let mut out = String::new();
+        for (name, what, n) in [
+            (
+                "upf_gtpu_socket_dropped_packets_total",
+                "the GTP-U sockets",
+                gtpu,
+            ),
+            ("upf_tun_dropped_packets_total", "the TUN", tun),
+        ] {
+            if let Some(n) = n {
+                out.push_str(&format!(
+                    "# HELP {name} Packets the kernel dropped at {what} before the UPF read them\n\
+                     # TYPE {name} counter\n\
+                     {name} {n}\n"
+                ));
             }
-        } else {
+        }
+        out
+    }
+
+    /// Raise a report event toward the PFCP layer (best effort): whether it was queued.
+    /// Path and Error Indication Reports do not go this way: see
+    /// [`Self::next_owed_report`].
+    pub(crate) fn send_report_event(&self, event: UpfReportEvent) -> bool {
+        let kind = event.kind();
+        let tx = self.report_tx.read().unwrap().clone();
+        let Some(tx) = tx else {
             log::debug!("No report channel attached; dropping report event");
+            return false;
+        };
+        // A Downlink Data Report that finds no room is raised again (#2749), most other
+        // reports are not: downlink data for many idle UEs leaves them half the queue.
+        if matches!(event, UpfReportEvent::DownlinkDataReport { .. })
+            && tx.capacity() <= tx.max_capacity() / 2
+        {
+            log::debug!("The report queue is half full: a Downlink Data Report waits");
+            self.stats.reports_without_room[kind].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if let Err(e) = tx.try_send(event) {
+            log::warn!("Failed to queue UPF report event: {e}");
+            self.stats.reports_without_room[kind].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    /// The paths to `peers` failed or recovered: the CP functions are told (#935), also
+    /// when the report queue is full (#3242). Not to be called with `path_table` held:
+    /// [`Self::take_owed_report`] locks it after the owed reports.
+    fn raise_paths(&self, failure: bool, peers: &[IpAddr]) {
+        let refused = self.owed_reports.raise_paths(peers, failure);
+        self.stats.reports_without_room[2].fetch_add(refused, Ordering::Relaxed);
+    }
+
+    /// The next Path or Error Indication Report a CP function is owed (#3242), if any.
+    /// A tunnel its session no longer sends to needs none.
+    pub(crate) fn take_owed_report(&self) -> Option<UpfReportEvent> {
+        let states = || self.path_table.read().unwrap().path_states();
+        if let Some((failure, peers)) = self.owed_reports.take_paths(states) {
+            return Some(UpfReportEvent::PathReport { failure, peers });
+        }
+        loop {
+            let (upf_seid, remote_teid, peer) = self.owed_reports.take_tunnel()?;
+            let session = self.sessions.find_by_remote_tunnel(peer, remote_teid);
+            if let Some(session) = session.filter(|s| s.upf_seid == upf_seid) {
+                return Some(UpfReportEvent::ErrorIndicationReport {
+                    upf_seid,
+                    smf_seid: session.smf_seid,
+                    remote_teid,
+                    peer: Some(peer),
+                });
+            }
+        }
+    }
+
+    /// Wait for the next Path or Error Indication Report a CP function is owed. Dropped
+    /// before it is ready, it has taken nothing.
+    pub async fn next_owed_report(&self) -> UpfReportEvent {
+        loop {
+            if let Some(report) = self.take_owed_report() {
+                return report;
+            }
+            self.owed_reports.raised().await;
         }
     }
 
@@ -4747,7 +4915,8 @@ impl DataPlane {
         static WARNED: AtomicBool = AtomicBool::new(false);
         // #1345: a session with no gNB endpoint yet holds `NO_DL_ENDPOINT`; there
         // is no path to probe.
-        in_use.retain(|p| !p.ip().is_unspecified());
+        // #2759: a multicast group (an N4mb session's) is no GTP-U entity that answers.
+        in_use.retain(|p| !p.ip().is_unspecified() && !p.ip().is_multicast());
         if self.gtpu_socket6.is_none() {
             let before = in_use.len();
             in_use.retain(|p| p.is_ipv4());
@@ -4792,8 +4961,8 @@ impl DataPlane {
         Ok(())
     }
 
-    /// Run the data plane forwarding loops
-    pub async fn run(&self) -> io::Result<()> {
+    /// Forward between N3 and the TUN device until the shutdown is requested.
+    pub async fn run(self: &Arc<Self>) -> io::Result<()> {
         let tun = self.tun.as_ref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "TUN device not initialized")
         })?;
@@ -4803,145 +4972,8 @@ impl DataPlane {
     /// [`Self::run`] with N6 on `tun_fd` (#2208): the TUN device's in the binary; a
     /// non-blocking datagram socket's in an in-process test, which then reads the
     /// uplink IP packets and writes the downlink ones.
-    pub async fn run_on(&self, tun_fd: RawFd) -> io::Result<()> {
-        let gtpu = self.gtpu_socket.as_ref().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotConnected, "GTP-U socket not initialized")
-        })?;
-
-        // Clone for the tasks
-        let gtpu_clone = gtpu.clone();
-        let shutdown = self.shutdown.clone();
-        let stats = &self.stats;
-
-        // Create channels for packet forwarding
-        let (ul_tx, mut ul_rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>(1000);
-        let (dl_tx, mut dl_rx) = mpsc::channel::<Vec<u8>>(1000);
-
-        // Spawn GTP-U receive task (uplink: gNB -> UPF -> TUN)
-        let gtpu_recv = gtpu_clone.clone();
-        let ul_tx_clone = ul_tx.clone();
-        let shutdown_ul = shutdown.clone();
-
-        let gtpu_recv_task = tokio::spawn(async move {
-            let mut buf = vec![0u8; MAX_PACKET_SIZE];
-            log::info!("GTP-U receive task started");
-            loop {
-                if shutdown_ul.load(Ordering::Relaxed) {
-                    break;
-                }
-
-                match gtpu_recv.recv_from(&mut buf).await {
-                    Ok((len, from)) => {
-                        if len > 0 {
-                            log::trace!("GTP-U received {len} bytes from {from}");
-                            let _ = ul_tx_clone.send((buf[..len].to_vec(), from)).await;
-                        }
-                    }
-                    Err(e) => {
-                        if e.kind() != io::ErrorKind::WouldBlock {
-                            log::error!("GTP-U recv error: {e}");
-                        }
-                    }
-                }
-            }
-        });
-
-        // #918: the IPv6 GTP-U socket feeds the same uplink queue.
-        let gtpu6_recv_task = self.gtpu_socket6.clone().map(|sock6| {
-            let ul_tx6 = ul_tx.clone();
-            let shutdown6 = shutdown.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; MAX_PACKET_SIZE];
-                log::info!("IPv6 GTP-U receive task started");
-                while !shutdown6.load(Ordering::Relaxed) {
-                    match sock6.recv_from(&mut buf).await {
-                        Ok((len, from)) if len > 0 => {
-                            let _ = ul_tx6.send((buf[..len].to_vec(), from)).await;
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            if e.kind() != io::ErrorKind::WouldBlock {
-                                log::error!("IPv6 GTP-U recv error: {e}");
-                            }
-                        }
-                    }
-                }
-            })
-        });
-
-        // Spawn TUN read task (downlink: TUN -> UPF -> gNB)
-        let shutdown_dl = shutdown.clone();
-        let dl_tx_clone = dl_tx.clone();
-
-        let tun_read_task = tokio::spawn(async move {
-            let mut buf = vec![0u8; MAX_PACKET_SIZE];
-            loop {
-                if shutdown_dl.load(Ordering::Relaxed) {
-                    break;
-                }
-
-                // Use non-blocking read with poll
-                let ret =
-                    unsafe { libc::read(tun_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-
-                if ret > 0 {
-                    let _ = dl_tx_clone.send(buf[..ret as usize].to_vec()).await;
-                } else if ret < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() != io::ErrorKind::WouldBlock {
-                        log::error!("TUN read error: {err}");
-                    }
-                    // Small delay on would-block to prevent busy loop
-                    tokio::time::sleep(tokio::time::Duration::from_micros(100)).await;
-                }
-            }
-        });
-
-        // Process uplink packets (GTP-U -> TUN)
-        let gtpu_send = gtpu_clone.clone();
-        let shutdown_proc_ul = shutdown.clone();
-
-        // #581: ONE interval, created outside the loop. The loop used to arm a fresh
-        // `sleep(30 s)` on every iteration, so any packet inside 30 s restarted it: the
-        // stats line was printed only after 30 s of silence, and a UPF carrying traffic
-        // never logged its counters (the last line seen was the idle `UL=0, DL=0`).
-        let mut stats_tick = tokio::time::interval_at(
-            tokio::time::Instant::now() + STATS_LOG_INTERVAL,
-            STATS_LOG_INTERVAL,
-        );
-        stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-        loop {
-            if shutdown_proc_ul.load(Ordering::Relaxed) {
-                break;
-            }
-
-            tokio::select! {
-                // Handle uplink packets from GTP-U
-                Some((pkt, from)) = ul_rx.recv() => {
-                    self.handle_uplink_packet(&pkt, from, tun_fd).await;
-                }
-
-                // Handle downlink packets from TUN
-                Some(pkt) = dl_rx.recv() => {
-                    self.handle_downlink_packet(&pkt, &gtpu_send).await;
-                }
-
-                // Periodic stats logging
-                _ = stats_tick.tick() => {
-                    log::info!("Data plane stats: {}", stats.summary());
-                }
-            }
-        }
-
-        // Cleanup
-        gtpu_recv_task.abort();
-        if let Some(t) = gtpu6_recv_task {
-            t.abort();
-        }
-        tun_read_task.abort();
-
-        Ok(())
+    pub async fn run_on(self: &Arc<Self>, tun_fd: RawFd) -> io::Result<()> {
+        self.forward(tun_fd).await
     }
 
     /// #2744: a peer has no context for a TEID this UPF sends to (TS 29.281 §7.3.1).
@@ -4973,12 +5005,10 @@ impl DataPlane {
             "GTP-U Error Indication from {from}: SEID {:#x} TEID 0x{teid:x}",
             session.upf_seid
         );
-        self.send_report_event(UpfReportEvent::ErrorIndicationReport {
-            upf_seid: session.upf_seid,
-            smf_seid: session.smf_seid,
-            remote_teid: teid,
-            peer: Some(peer),
-        });
+        let tunnel = (session.upf_seid, teid, peer);
+        if !self.owed_reports.raise_tunnel(tunnel) {
+            self.stats.reports_without_room[1].fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Handle uplink packet (from gNB via GTP-U, to TUN)
@@ -5045,10 +5075,7 @@ impl DataPlane {
                     ),
                     EchoResponse::Answered { recovered: true } => {
                         log::warn!("GTP-U path to {from} RECOVERED");
-                        self.send_report_event(UpfReportEvent::PathReport {
-                            failure: false,
-                            peers: vec![from.ip()],
-                        });
+                        self.raise_paths(false, &[from.ip()]);
                     }
                     EchoResponse::Answered { recovered: false } => {}
                 }
@@ -5156,67 +5183,30 @@ impl DataPlane {
         let matched = session.match_tunnel_pdr(header.teid, pkt_tuple.as_ref(), pkt_qfi);
         // #1450: a PDR with Source Interface Core detecting on an F-TEID of its own is
         // an I-UPF's downlink from the PSA over N9 (TS 23.501 §5.6.4).
-        let downlink = matched
+        let from_core = matched
             .as_ref()
             .is_some_and(|m| m.source_interface == SRC_INTF_CORE);
-
         // #583: a PDR whose FAR forwards back toward the ACCESS side is a GTP-U relay, not
         // an uplink -- the indirect data forwarding tunnel of an EPS→5GS handover (TS 23.502
         // §4.11.1.2.2.3 step 3: *"The v-UPF forwards the data packets to the NG-RAN using
-        // the N3 Tunnel Info for data forwarding, adding the QFI information"*). Its inner
-        // packets are DOWNLINK packets addressed to the UE, so the uplink anti-spoofing
-        // check below does not apply to them and they never reach the TUN.
-        if let Some((fid, qer_ids)) = matched
+        // the N3 Tunnel Info for data forwarding, adding the QFI information"*), or an
+        // MB-SMF's N4mb session. Its inner packets are DOWNLINK packets, so the uplink
+        // anti-spoofing check below does not apply to them and they never reach the TUN.
+        // #2759: its QERs, URRs and FAR apply as to any other downlink; they were
+        // passed over.
+        let relay = matched
             .as_ref()
-            .filter(|m| m.source_interface == SRC_INTF_ACCESS)
-            .and_then(|m| Some((m.far_id?, &m.qer_ids)))
-        {
-            let relay = {
-                let fars = session.fars.read().unwrap();
-                fars.get(&fid).and_then(|f| {
-                    (f.destination_interface == SRC_INTF_ACCESS
-                        && f.apply_action & FAR_ACTION_FORW != 0)
-                        .then_some((f.ohc_teid, f.ohc_addr))
-                })
-            };
-            if let Some((Some(teid), Some(addr))) = relay {
-                let qfi = session.qer_marking(qer_ids).qfi;
-                let out = encapsulate_dl_gpdu(ip_payload, teid, qfi);
-                let to = SocketAddr::new(addr, GTPU_PORT);
-                match self.socket_for(&to) {
-                    Some(sock) => match sock.send_to(&out, to).await {
-                        Ok(_) => {
-                            self.stats.dl_packets.fetch_add(1, Ordering::Relaxed);
-                            self.stats
-                                .dl_bytes
-                                .fetch_add(payload_len, Ordering::Relaxed);
-                            log::trace!(
-                                "Forwarded {payload_len}B from TEID 0x{:x} to {to} TEID \
-                                 0x{teid:x} QFI={qfi:?}",
-                                header.teid
-                            );
-                        }
-                        Err(e) => {
-                            self.stats.record_drop(DropReason::SendError, || {
-                                format!(
-                                    "relay from TEID 0x{:x} to {to} TEID 0x{teid:x}: {e}",
-                                    header.teid
-                                )
-                            });
-                        }
-                    },
-                    None => {
-                        self.stats.record_drop(DropReason::NoGtpuSocket, || {
-                            format!(
-                                "relay from TEID 0x{:x} to {to}: no GTP-U socket for it",
-                                header.teid
-                            )
-                        });
-                    }
-                }
-                return;
-            }
-        }
+            .filter(|_| !from_core)
+            .and_then(|m| m.far_id)
+            .is_some_and(|fid| {
+                session
+                    .fars
+                    .read()
+                    .unwrap()
+                    .get(&fid)
+                    .is_some_and(|f| f.destination_interface == SRC_INTF_ACCESS)
+            });
+        let downlink = from_core || relay;
 
         // --- Uplink anti-spoofing (TS 23.501 §5.6.1): the inner source IP of
         // a G-PDU received on a tunnel MUST equal the UE IP allocated to that
@@ -5307,11 +5297,11 @@ impl DataPlane {
                         return;
                     }
                     FarDecision::Buffer { .. } if downlink => {
-                        // #1450: an I-UPF does not buffer the PSA's downlink.
+                        // #1450: neither an I-UPF nor a relay buffers.
                         self.stats.record_drop(DropReason::NoDlEndpoint, || {
                             format!(
-                                "N9 DL TEID 0x{:x} FAR {fid} buffers: not supported on an \
-                                 I-UPF",
+                                "DL G-PDU TEID 0x{:x} FAR {fid} buffers: not supported on an \
+                                 I-UPF or a relay",
                                 header.teid
                             )
                         });
@@ -5378,7 +5368,7 @@ impl DataPlane {
                 // A downlink FAR with no GTP-U Outer Header Creation has nowhere to go.
                 self.stats.record_drop(DropReason::NoDlEndpoint, || {
                     format!(
-                        "N9 DL TEID 0x{:x} FAR {far_id:?}: no GTP-U Outer Header Creation",
+                        "DL G-PDU TEID 0x{:x} FAR {far_id:?}: no GTP-U Outer Header Creation",
                         header.teid
                     )
                 });
@@ -5416,12 +5406,13 @@ impl DataPlane {
         // when the uplink FAR carries a Transport Level Marking (#2757, TS 29.244
         // §5.4.13); the ECN bits stay (§8.2.12 NOTE) and the IPv4 header checksum is
         // recomputed.
+        let mut marked;
         let ip_payload = if let Some(dscp) = dscp_to_apply {
-            let mut marked = ip_payload.to_vec();
+            marked = ip_payload.to_vec();
             apply_dscp_to_ip_packet(&mut marked, dscp);
-            marked
+            &marked[..]
         } else {
-            ip_payload.to_vec()
+            ip_payload
         };
 
         // Write to TUN device (decapsulated uplink)
@@ -5534,9 +5525,8 @@ impl DataPlane {
         // --- PDR matching (downlink: source_interface = Core, TS 29.244
         // 8.2.24). The CP function (SMF) must signal the standard Core value
         // for the downlink PDR or it will not match here. ---
-        let matched = session.match_pdr_with_packet(SRC_INTF_CORE, dl_pkt_tuple.as_ref(), None);
-        let (far_id, qer_ids, urr_ids) = match matched {
-            Some((far_id, qer_ids, urr_ids, _ohr)) => (far_id, qer_ids, urr_ids),
+        let m = match session.match_downlink(dl_pkt_tuple.as_ref()) {
+            Some(m) => m,
             None => {
                 self.stats.record_drop(DropReason::NoPdrMatch, || {
                     format!(
@@ -5550,7 +5540,7 @@ impl DataPlane {
         };
 
         // Every QER of the PDR gates the packet (#1672); QFI, RQI, PPI.
-        if let Some(qid) = session.check_qer_gates(&qer_ids, false, payload_len) {
+        if let Some(qid) = session.check_qer_gates(&m.qer_ids, false, payload_len) {
             self.stats.record_drop(DropReason::QerGate, || {
                 format!(
                     "DL SEID 0x{:x} QER {qid}: {}",
@@ -5560,62 +5550,64 @@ impl DataPlane {
             });
             return;
         }
+        match session.dl_route(m.far_id) {
+            DlRoute::Send { teid, addr } => {
+                self.send_downlink(&session, pkt, gtpu, (teid, addr), &m)
+                    .await;
+            }
+            DlRoute::Drop => self.drop_downlink(&session, DropReason::FarDrop, m.far_id, pkt),
+            // #1345: a forwarding FAR with no Outer Header Creation follows the
+            // session's tunnel, and before the N2 response there is none (an
+            // establishment without a gNB F-TEID). Dropped and named, before the URR
+            // charges it.
+            DlRoute::NoEndpoint => {
+                self.drop_downlink(&session, DropReason::NoDlEndpoint, m.far_id, pkt)
+            }
+            DlRoute::Buffer { far_id, bar_id, .. } => {
+                let flow = (far_id, session.dl_qfi(&m));
+                self.buffer_downlink(&session, flow, m.pdr_id, bar_id, pkt)
+                    .await;
+            }
+        }
+    }
+
+    /// Count a downlink packet of `session` as dropped for `reason`.
+    fn drop_downlink(
+        &self,
+        session: &DataPlaneSession,
+        reason: DropReason,
+        far_id: Option<u32>,
+        pkt: &[u8],
+    ) {
+        self.stats.record_drop(reason, || {
+            format!(
+                "DL SEID 0x{:x} FAR {far_id:?}: {}",
+                session.upf_seid,
+                describe_tuple(PacketTuple::from_ip_packet(pkt).as_ref())
+            )
+        });
+    }
+
+    /// Send a downlink packet on the tunnel its FAR gave ([`DlRoute::Send`]), marked by
+    /// its PDR's QERs and charged to its PDR's URRs. `false` when it was dropped.
+    async fn send_downlink(
+        &self,
+        session: &DataPlaneSession,
+        pkt: &[u8],
+        gtpu: &TokioUdpSocket,
+        (dl_teid, gnb_addr): (u32, SocketAddr),
+        m: &TunnelMatch,
+    ) -> bool {
+        let urr_ids = &m.urr_ids;
+        let payload_len = pkt.len() as u64;
         // Reflective QoS / paging-policy markings for the PDU Session Container
         // come from the flow's QER (TS 38.415 §5.5.2).
-        let marking = session.qer_marking(&qer_ids);
+        let marking = session.qer_marking(&m.qer_ids);
         // #2757: the FAR's Transport Level Marking, else the configured DSCP.
-        let dscp = session.far_dscp(far_id).unwrap_or(self.default_dscp);
-        let mut qfi_to_apply = marking.qfi;
+        let dscp = session.far_dscp(m.far_id).unwrap_or(self.default_dscp);
+        let qfi_to_apply = marking.qfi.or(session.qfi);
         let rqi_to_apply = marking.rqi;
         let ppi_to_apply = marking.ppi;
-        if qfi_to_apply.is_none() {
-            qfi_to_apply = session.qfi;
-        }
-
-        // Apply FAR — Forward / Drop / Buffer
-        let (dl_teid, gnb_addr) = match far_id {
-            Some(fid) => match session.apply_far(fid) {
-                FarDecision::Forward { ohc_teid, ohc_addr } => {
-                    let teid = ohc_teid.unwrap_or(session.dl_teid());
-                    let addr = ohc_addr
-                        .map(|ip| SocketAddr::new(ip, GTPU_PORT))
-                        .unwrap_or(session.gnb_addr());
-                    (teid, addr)
-                }
-                FarDecision::Drop => {
-                    self.stats.record_drop(DropReason::FarDrop, || {
-                        format!(
-                            "DL SEID 0x{:x} FAR {fid}: {}",
-                            session.upf_seid,
-                            describe_tuple(dl_pkt_tuple.as_ref())
-                        )
-                    });
-                    return;
-                }
-                FarDecision::Buffer { nocp, bar_id } => {
-                    self.buffer_downlink(&session, fid, pkt, nocp, bar_id, qfi_to_apply)
-                        .await;
-                    return;
-                }
-            },
-            None => (session.dl_teid(), session.gnb_addr()),
-        };
-
-        // #1345: a forwarding FAR with no Outer Header Creation follows the session's
-        // tunnel, and before the N2 response there is none (an establishment without
-        // a gNB F-TEID). This used to be a 127.0.0.1 placeholder, so the packet went
-        // to the UPF's own loopback and was counted as forwarded. Dropped and named,
-        // before the URR charges it.
-        if gnb_addr.ip().is_unspecified() {
-            self.stats.record_drop(DropReason::NoDlEndpoint, || {
-                format!(
-                    "DL SEID 0x{:x} FAR {far_id:?}, no gNB endpoint yet: {}",
-                    session.upf_seid,
-                    describe_tuple(dl_pkt_tuple.as_ref())
-                )
-            });
-            return;
-        }
 
         // Record URR usage AND honour its verdict (#80, TS 29.244 §5.2.2.2.2).
         //
@@ -5624,13 +5616,13 @@ impl DataPlane {
         // site whose discarded return value let downlink traffic flow past an exhausted
         // quota.
         if !urr_ids.is_empty() {
-            let (outcome, exhausted_urr) = session.record_urrs(&urr_ids, payload_len, false);
+            let (outcome, exhausted_urr) = session.record_urrs(urr_ids, payload_len, false);
             if !outcome.may_forward() {
                 self.stats.record_drop(DropReason::QuotaExhausted, || {
                     format!(
                         "DL SEID 0x{:x} URR {exhausted_urr:?}: {}",
                         session.upf_seid,
-                        describe_tuple(dl_pkt_tuple.as_ref())
+                        describe_tuple(PacketTuple::from_ip_packet(pkt).as_ref())
                     )
                 });
                 if let (true, Some(urr_id)) = (outcome.needs_report(), exhausted_urr) {
@@ -5640,7 +5632,7 @@ impl DataPlane {
                         urr_id,
                     });
                 }
-                return;
+                return false;
             }
         }
 
@@ -5687,10 +5679,10 @@ impl DataPlane {
                             "DL SEID 0x{:x} to {gnb_addr} TEID 0x{dl_teid:x}, no IPv6 GTP-U \
                              socket (--gtpu-addr6): {}",
                             session.upf_seid,
-                            describe_tuple(dl_pkt_tuple.as_ref())
+                            describe_tuple(PacketTuple::from_ip_packet(pkt).as_ref())
                         )
                     });
-                    return;
+                    return false;
                 }
             }
         } else {
@@ -5714,6 +5706,7 @@ impl DataPlane {
                 log::trace!(
                     "DL forwarded: {payload_len}B to gNB {gnb_addr} TEID=0x{dl_teid:x} QFI={qfi_to_apply:?}"
                 );
+                true
             }
             Err(e) => {
                 self.stats.record_drop(DropReason::SendError, || {
@@ -5722,38 +5715,46 @@ impl DataPlane {
                         session.upf_seid
                     )
                 });
+                false
             }
         }
     }
 
-    /// Queue a downlink packet under a BUFF FAR (TS 29.244 §5.2.3), raising the
-    /// Downlink Data Report on the first packet of an episode when NOCP is set.
+    /// Queue a downlink packet of `flow` under its BUFF FAR (TS 29.244 §5.2.3.1), and
+    /// report it when it is the flow's first and the FAR has NOCP.
     ///
-    /// Called once [`DataPlaneSession::apply_far`] said BUFF. Split out of
+    /// Called once [`DataPlaneSession::dl_route`] said BUFF. Split out of
     /// [`Self::handle_downlink_packet`] so the race #1345 found -- the FAR switching
     /// to FORW between that decision and the enqueue -- is reachable from a test.
     async fn buffer_downlink(
         &self,
-        session: &Arc<DataPlaneSession>,
-        fid: u32,
-        pkt: &[u8],
-        nocp: bool,
+        session: &DataPlaneSession,
+        flow: Flow,
+        pdr_id: u16,
         bar_id: Option<u8>,
-        qfi: Option<u8>,
+        pkt: &[u8],
     ) {
-        // TS 29.244 5.2.3: BUFF — queue the packet instead of
-        // dropping. On the first buffered packet with NOCP set,
-        // notify the CP via a Downlink Data Report.
-        let (buffered, first) = session.buffer_dl_packet(pkt.to_vec(), bar_id);
-        if !buffered {
-            self.stats.record_drop(DropReason::BufferOverflow, || {
-                format!(
-                    "DL SEID 0x{:x} FAR {fid}, buffer full: {}",
-                    session.upf_seid,
-                    describe_tuple(PacketTuple::from_ip_packet(pkt).as_ref())
-                )
-            });
-            return;
+        let seid = session.upf_seid;
+        let far_id = Some(flow.0);
+        let capacity = session.dl_buffer_capacity(bar_id);
+        let now = std::time::Instant::now();
+        match self.dl_buffers.push(seid, flow, pkt, capacity, now) {
+            Pushed::Full => {
+                return self.drop_downlink(session, DropReason::BufferOverflow, far_id, pkt)
+            }
+            Pushed::Buffered { evicted } => {
+                for _ in 0..evicted {
+                    self.stats.record_drop(DropReason::BufferLimit, || {
+                        "the oldest DL packet, for a newer one (--dl-buffer-max-bytes)".into()
+                    });
+                }
+            }
+        }
+        // The session was deleted meanwhile, and its buffer with it: nobody would
+        // empty the one this packet started.
+        if self.sessions.find_by_seid(seid).is_none() {
+            self.dl_buffers.clear(seid);
+            return self.drop_downlink(session, DropReason::NoSession, far_id, pkt);
         }
         // #1345: the BUFF decision above and this enqueue are not atomic
         // with the Session Modification that switches the FAR to FORW and
@@ -5764,151 +5765,126 @@ impl DataPlane {
         // i.e. be lost. Re-read the FAR after enqueueing: the PFCP side
         // writes the FAR before it drains, so either its drain sees this
         // packet or this read sees FORW and flushes it here.
-        if matches!(session.apply_far(fid), FarDecision::Forward { .. }) {
-            self.flush_buffered_dl(session.upf_seid).await;
-            return;
+        match session.apply_far(flow.0) {
+            FarDecision::Buffer { nocp: true, .. } => self.report_downlink(session, flow, pdr_id),
+            FarDecision::Buffer { .. } => {}
+            _ => {
+                self.flush_buffered_dl(seid).await;
+            }
         }
-        if first && nocp {
-            let pdr_id = {
-                let pdrs = session.pdrs.read().unwrap();
-                pdrs.iter()
-                    .find(|p| p.source_interface == SRC_INTF_CORE && p.far_id == Some(fid))
-                    .map(|p| p.pdr_id)
-                    .unwrap_or(0)
-            };
-            self.send_report_event(UpfReportEvent::DownlinkDataReport {
-                upf_seid: session.upf_seid,
-                smf_seid: session.smf_seid,
-                pdr_id,
-                qfi,
-            });
-        }
-        log::trace!(
-            "DL packet buffered for SEID 0x{:x} (first={first})",
-            session.upf_seid
-        );
     }
 
-    /// Raise the Downlink Data Report for packets `session` buffered under FAR
-    /// `far_id` before the SMF instructed it to buffer and notify (#1631): the PDR ID
-    /// and QFI the first such packet would have been reported with.
-    pub fn report_dl_backlog(&self, session: &DataPlaneSession, far_id: u32) {
-        let (pdr_id, qfi) = {
-            let pdrs = session.pdrs.read().unwrap();
-            pdrs.iter()
-                .find(|p| p.source_interface == SRC_INTF_CORE && p.far_id == Some(far_id))
-                .map(|p| (p.pdr_id, session.qer_marking(&p.qer_ids).qfi))
-                .unwrap_or((0, None))
-        };
-        log::info!(
-            "Downlink Data Report for SEID 0x{:x}: packets buffered before the BUFF|NOCP \
-             instruction",
-            session.upf_seid
-        );
-        self.send_report_event(UpfReportEvent::DownlinkDataReport {
+    /// Raise the Downlink Data Report of `flow`, whose FAR says BUFF and NOCP, unless
+    /// this buffering episode has had it.
+    fn report_downlink(&self, session: &DataPlaneSession, flow: Flow, pdr_id: u16) {
+        if self.dl_buffers.claim_report(session.upf_seid, flow, pdr_id) {
+            self.queue_downlink_report(session, flow, pdr_id);
+        }
+    }
+
+    fn queue_downlink_report(&self, session: &DataPlaneSession, flow: Flow, pdr_id: u16) {
+        let queued = self.send_report_event(UpfReportEvent::DownlinkDataReport {
             upf_seid: session.upf_seid,
             smf_seid: session.smf_seid,
             pdr_id,
-            qfi: qfi.or(session.qfi),
+            flow,
         });
+        if !queued {
+            let now = std::time::Instant::now();
+            self.dl_buffers.report_lost(session.upf_seid, flow, now);
+        }
     }
 
-    /// Flush DL packets buffered under a BUFF FAR after the FAR switched to
-    /// FORW (TS 23.502 4.2.3.3 step: tunnel activated). Packets are sent
-    /// through the current DL forwarding state of the session.
-    pub async fn flush_buffered_dl(&self, upf_seid: u64) -> usize {
-        let session = match self.sessions.find_by_seid(upf_seid) {
-            Some(s) => s,
-            None => return 0,
-        };
-        // Only flush when some DL FAR now forwards
-        let forward = {
-            let fars = session.fars.read().unwrap();
-            fars.values().find_map(|f| {
-                if f.destination_interface == SRC_INTF_ACCESS
-                    && f.apply_action & FAR_ACTION_FORW != 0
-                {
-                    Some((f.ohc_teid, f.ohc_addr, f.dscp))
-                } else {
-                    None
-                }
-            })
-        };
-        let (ohc_teid, ohc_addr, dscp) = match forward {
-            Some(v) => v,
-            None => return 0,
-        };
-        let teid = ohc_teid.unwrap_or(session.dl_teid());
-        let addr = ohc_addr
-            .map(|ip| SocketAddr::new(ip, GTPU_PORT))
-            .unwrap_or(session.gnb_addr());
-        // #1345: still no N3 endpoint: keep the packets buffered for the
-        // modification that brings one, rather than flush them to nowhere.
-        if addr.ip().is_unspecified() {
-            return 0;
+    /// Drop the downlink packets buffered for longer than the limit (#2751).
+    pub fn expire_buffered_dl(&self, now: std::time::Instant) {
+        for _ in 0..self.dl_buffers.expire(now) {
+            self.stats.record_drop(DropReason::BufferExpired, || {
+                "a DL packet buffered too long (--dl-buffer-max-age-secs)".into()
+            });
         }
-        let pkts = session.drain_dl_buffer();
-        if pkts.is_empty() {
-            return 0;
-        }
-        let gtpu = match &self.gtpu_socket {
-            Some(s) => s.clone(),
-            None => return 0,
-        };
-        let qfi = session.qfi;
-        // Buffered packets are flushed against the SESSION's QFI rather than a
-        // per-packet PDR/QER match (pre-existing behaviour of this path), so the
-        // markings are taken from the QER that owns that same QFI — same flow,
-        // same reflective-QoS and paging-policy treatment. Without this the
-        // packets that woke the UE would be the only ones stripped of their
-        // markings, which is precisely when a paging policy matters.
-        let (rqi, ppi) = match qfi {
-            Some(q) => session
-                .qers
-                .read()
-                .ok()
-                .and_then(|qers| {
-                    qers.values()
-                        .find(|qer| qer.qfi == Some(q))
-                        .map(|qer| (qer.rqi, qer.ppi))
-                })
-                .unwrap_or((false, None)),
-            None => (false, None),
-        };
-        // #2197, #2757: marked as the FAR's other packets are.
-        let dscp = dscp.unwrap_or(self.default_dscp);
-        let mut sent = 0usize;
-        for pkt in pkts {
-            let len = pkt.len() as u64;
-            let gtpu_pkt = encapsulate_dl_gpdu_marked(&pkt, teid, qfi, rqi, ppi);
-            let Some(sock) = (if addr.is_ipv6() {
-                self.gtpu_socket6.as_ref()
-            } else {
-                Some(&gtpu)
-            }) else {
-                self.stats.record_drop(DropReason::NoGtpuSocket, || {
-                    format!("DL buffer flush, SEID 0x{upf_seid:x} to {addr} TEID 0x{teid:x}")
-                });
+    }
+
+    /// Raise again the Downlink Data Reports that did not reach the CP function and
+    /// whose back-off is over at `now` (#2749), or the UE would never be paged for the
+    /// packets that wait.
+    pub fn repeat_lost_downlink_reports(&self, now: std::time::Instant) {
+        for (upf_seid, flow, pdr_id) in self.dl_buffers.claim_lost_reports(now) {
+            let Some(session) = self.sessions.find_by_seid(upf_seid) else {
                 continue;
             };
-            match send_to_marked(sock, &gtpu_pkt, addr, dscp).await {
-                Ok(_) => {
-                    sent += 1;
-                    session.dl_packets.fetch_add(1, Ordering::Relaxed);
-                    session.dl_bytes.fetch_add(len, Ordering::Relaxed);
-                    self.stats.dl_packets.fetch_add(1, Ordering::Relaxed);
-                    self.stats.dl_bytes.fetch_add(len, Ordering::Relaxed);
-                }
-                Err(e) => {
-                    self.stats.record_drop(DropReason::SendError, || {
-                        format!(
-                            "DL buffer flush, SEID 0x{upf_seid:x} to {addr} TEID 0x{teid:x}: {e}"
-                        )
-                    });
-                }
+            if matches!(
+                session.apply_far(flow.0),
+                FarDecision::Buffer { nocp: true, .. }
+            ) {
+                log::info!("Downlink Data Report for SEID 0x{upf_seid:x} raised again");
+                self.queue_downlink_report(&session, flow, pdr_id);
             }
         }
-        log::info!("Flushed {sent} buffered DL packets for SEID 0x{upf_seid:x} to {addr}");
+    }
+
+    /// Take the buffered downlink packets of a session through its rules as they are
+    /// now (TS 23.502 §4.2.3.3: the tunnel is activated). Each is matched again and
+    /// handled by the FAR of its own PDR, since "Different FARs of a same PFCP session
+    /// may be provisioned with a different Apply Action flags" (TS 29.244 §5.2.3.1): one
+    /// whose FAR still buffers, or has no endpoint yet (#1345), stays, and is reported
+    /// if its FAR asks for that now (#1631); one that forwards
+    /// is sent as any other packet of its PDR, with its QFI and markings and charged to
+    /// its URRs (#2748); one that no rule carries any more is dropped. Returns how many
+    /// were sent.
+    pub async fn flush_buffered_dl(&self, upf_seid: u64) -> usize {
+        let Some(session) = self.sessions.find_by_seid(upf_seid) else {
+            return 0;
+        };
+        let mut sent = 0usize;
+        for (seq, pkt) in self.dl_buffers.peek(upf_seid) {
+            let tuple = PacketTuple::from_ip_packet(&pkt);
+            let m = session.match_downlink(tuple.as_ref());
+            let route = m.as_ref().map(|m| session.dl_route(m.far_id));
+            match (route, &m) {
+                (Some(DlRoute::Buffer { far_id, nocp, .. }), Some(m)) => {
+                    let flow = (far_id, session.dl_qfi(m));
+                    self.dl_buffers.regroup(upf_seid, seq, flow);
+                    if nocp {
+                        self.report_downlink(&session, flow, m.pdr_id);
+                    }
+                    continue;
+                }
+                (Some(DlRoute::NoEndpoint), _) => continue,
+                _ => {}
+            }
+            // Another flush may have taken it since.
+            if !self.dl_buffers.take(upf_seid, seq) {
+                continue;
+            }
+            let far_id = m.as_ref().and_then(|m| m.far_id);
+            let (Some(DlRoute::Send { teid, addr }), Some(m)) = (route, m) else {
+                let reason = match route {
+                    None => DropReason::NoPdrMatch,
+                    Some(_) => DropReason::FarDrop,
+                };
+                self.drop_downlink(&session, reason, far_id, &pkt);
+                continue;
+            };
+            // Its bytes were taken from the rates when it arrived; a gate may have
+            // closed since.
+            if session.check_qer_gates(&m.qer_ids, false, 0).is_some() {
+                self.drop_downlink(&session, DropReason::QerGate, far_id, &pkt);
+                continue;
+            }
+            let Some(gtpu) = &self.gtpu_socket else {
+                self.drop_downlink(&session, DropReason::NoGtpuSocket, far_id, &pkt);
+                continue;
+            };
+            if self
+                .send_downlink(&session, &pkt, gtpu, (teid, addr), &m)
+                .await
+            {
+                sent += 1;
+            }
+        }
+        if sent > 0 {
+            log::info!("Flushed {sent} buffered DL packets for SEID 0x{upf_seid:x}");
+        }
         sent
     }
 
@@ -6146,7 +6122,10 @@ impl DataPlane {
             self.with_transport_delay(|m| m.remove_session(upf_seid));
         }
         self.sessions.forget_ul_teids(upf_seid);
-        if self.sessions.remove_session_by_seid(upf_seid) {
+        let removed = self.sessions.remove_session_by_seid(upf_seid);
+        // After the session is gone: `buffer_downlink` looks for it after its push.
+        self.dl_buffers.clear(upf_seid);
+        if removed {
             log::info!("Removed data plane session: SEID={upf_seid:#x}");
         } else {
             log::warn!("Session not found for SEID {upf_seid:#x} during deletion");
@@ -6324,7 +6303,7 @@ impl DataPlane {
 
     /// Newly FAILED N3 paths: log them with the sessions they carry, and report them
     /// to the CP function in one Node Report (#935, TS 29.244 §7.4.5.1).
-    fn on_paths_failed(&self, failed: &[SocketAddr], miss_threshold: u32) {
+    pub(crate) fn on_paths_failed(&self, failed: &[SocketAddr], miss_threshold: u32) {
         for peer in failed {
             log::warn!(
                 "GTP-U path to {peer} declared failed after {miss_threshold} missed responses"
@@ -6345,14 +6324,9 @@ impl DataPlane {
                 );
             }
         }
-        // #935 (TS 29.244 §7.4.5.1): tell the CP function, in ONE Node Report for
-        // every path that failed in this round.
-        if !failed.is_empty() {
-            self.send_report_event(UpfReportEvent::PathReport {
-                failure: true,
-                peers: failed.iter().map(|p| p.ip()).collect(),
-            });
-        }
+        // #935 (TS 29.244 §7.4.5.1): tell the CP function.
+        let failed: Vec<IpAddr> = failed.iter().map(|p| p.ip()).collect();
+        self.raise_paths(true, &failed);
     }
 
     /// #1389: an Echo Response that answers one of the QoS-monitoring probes
@@ -6363,25 +6337,38 @@ impl DataPlane {
         let now = std::time::Instant::now();
         // One lock and no session-table scan: this runs on the GTP-U receive path
         // (#1417 review M2). Whether the peer is N3 was recorded with the probe.
-        let reports = {
-            let mut m = self.path_qos.lock().unwrap();
+        // The CP functions number their probes apart, so one answer can match a probe
+        // of each (#2760).
+        let mut answered = false;
+        let mut due = Vec::new();
+        for (cp, m) in self.path_qos.lock().unwrap().iter_mut() {
             let Some((rtt, n3)) = m.on_echo_response(from, seq, now) else {
-                return false;
+                continue;
             };
+            answered = true;
             let delay = crate::path_qos::path_delay_ms(rtt);
             log::debug!("GTP-U path QoS probe to {from}: RTT {rtt:?}, path delay {delay} ms");
-            m.on_sample(
-                from.ip().to_canonical(),
-                delay,
-                n3,
-                now,
-                std::time::SystemTime::now(),
-            )
-        };
-        if !reports.is_empty() {
-            self.send_report_event(UpfReportEvent::PathQosReport { reports });
+            let wall = std::time::SystemTime::now();
+            let reports = m.on_sample(from.ip().to_canonical(), delay, n3, now, wall);
+            due.push((cp.clone(), reports));
         }
-        true
+        self.send_path_qos_reports(due);
+        answered
+    }
+
+    /// Hand each CP function's GTP-U path QoS reports to the PFCP layer (#2760).
+    fn send_path_qos_reports(
+        &self,
+        due: Vec<(
+            crate::per_cp::CpNodeId,
+            Vec<nextgcore_pfcp::qos_monitoring::GtpUPathQosReport>,
+        )>,
+    ) {
+        for (cp, reports) in due {
+            if !reports.is_empty() {
+                self.send_report_event(UpfReportEvent::PathQosReport { cp, reports });
+            }
+        }
     }
 
     /// #1389: one round of GTP-U path QoS monitoring. Sends an Echo Request
@@ -6395,17 +6382,18 @@ impl DataPlane {
         let n3_in_use = self.probeable_paths(n3_in_use);
         let now = std::time::Instant::now();
         let probes: Vec<(SocketAddr, u16)> = {
-            let mut m = self.path_qos.lock().unwrap();
-            if !m.is_active() {
+            let mut all = self.path_qos.lock().unwrap();
+            if !all.values().any(|m| m.is_active()) {
                 return;
             }
-            m.targets(&n3_in_use)
-                .into_iter()
-                .map(|peer| {
+            let mut probes = Vec::new();
+            for (_, m) in all.iter_mut() {
+                for peer in m.targets(&n3_in_use) {
                     let n3 = n3_in_use.contains(&peer);
-                    (peer, m.probe_sent(peer, now, n3))
-                })
-                .collect()
+                    probes.push((peer, m.probe_sent(peer, now, n3)));
+                }
+            }
+            probes
         };
         for (peer, seq) in probes {
             let Some(sock) = self.socket_for(&peer) else {
@@ -6415,14 +6403,15 @@ impl DataPlane {
                 log::debug!("GTP-U path QoS probe to {peer} failed: {e}");
             }
         }
-        let reports = self
+        let wall = std::time::SystemTime::now();
+        let due: Vec<_> = self
             .path_qos
             .lock()
             .unwrap()
-            .due_periodic(now, std::time::SystemTime::now());
-        if !reports.is_empty() {
-            self.send_report_event(UpfReportEvent::PathQosReport { reports });
-        }
+            .iter_mut()
+            .map(|(cp, m)| (cp.clone(), m.due_periodic(now, wall)))
+            .collect();
+        self.send_path_qos_reports(due);
     }
 
     /// #1389 part 3: a G-PDU from the NG-RAN on `teid`. Returns whether it is a
@@ -8550,43 +8539,6 @@ mod tests {
     // -- Buffering (BUFF/BAR) tests --
 
     #[test]
-    fn test_dl_buffer_enqueue_and_drain() {
-        let session = make_test_session(vec![]);
-        let (buffered, first) = session.buffer_dl_packet(vec![1, 2, 3], None);
-        assert!(buffered);
-        assert!(first, "first packet must start a buffering episode");
-        let (buffered2, first2) = session.buffer_dl_packet(vec![4, 5, 6], None);
-        assert!(buffered2);
-        assert!(!first2, "subsequent packets must not re-trigger DDN");
-
-        let pkts = session.drain_dl_buffer();
-        assert_eq!(pkts.len(), 2);
-        assert_eq!(pkts[0], vec![1, 2, 3]);
-
-        // After a drain the next buffered packet starts a new episode
-        let (_, first3) = session.buffer_dl_packet(vec![7], None);
-        assert!(first3);
-    }
-
-    #[test]
-    fn test_dl_buffer_overflow_respects_bar_count() {
-        let session = make_test_session(vec![]);
-        session.bars.write().unwrap().insert(
-            1,
-            DataPlaneBar {
-                bar_id: 1,
-                suggested_buffering_packets_count: Some(2),
-                ddn_delay: None,
-            },
-        );
-        assert!(session.buffer_dl_packet(vec![1], Some(1)).0);
-        assert!(session.buffer_dl_packet(vec![2], Some(1)).0);
-        // Third packet exceeds the BAR suggested count → discarded
-        assert!(!session.buffer_dl_packet(vec![3], Some(1)).0);
-        assert_eq!(session.dl_buffer.lock().unwrap().len(), 2);
-    }
-
-    #[test]
     fn test_dl_buffer_default_capacity() {
         let session = make_test_session(vec![]);
         assert_eq!(session.dl_buffer_capacity(None), DEFAULT_DL_BUFFER_PACKETS);
@@ -8898,7 +8850,7 @@ mod tests {
 
         // Both packets queued, nothing dropped, nothing sent yet
         let session = dp.sessions.find_by_seid(0x77).unwrap();
-        assert_eq!(session.dl_buffer.lock().unwrap().len(), 2);
+        assert_eq!(dp.dl_buffers.len(0x77), 2);
         assert_eq!(dp.stats.dl_packets.load(Ordering::Relaxed), 0);
 
         // Exactly one Downlink Data Report event for the episode
@@ -8937,7 +8889,7 @@ mod tests {
             .apply_action = FAR_ACTION_FORW;
         let flushed = dp.flush_buffered_dl(0x77).await;
         assert_eq!(flushed, 2);
-        assert!(session.dl_buffer.lock().unwrap().is_empty());
+        assert!(dp.dl_buffers.len(0x77) == 0);
 
         // Verify the gNB received both G-PDUs with the QFI extension header,
         // marked with the FAR's DSCP.
@@ -9090,7 +9042,7 @@ mod tests {
                 qfis: Vec::new(),
             },
         );
-        session.pdr_teids.write().unwrap().insert(0x55, 0x833);
+        Arc::make_mut(&mut session.pdr_teids.write().unwrap()).insert(0x55, 0x833);
         dp.sessions.bind_ul_teid(0x833, 0x83);
         session.fars.write().unwrap().insert(
             0x50,
@@ -9606,11 +9558,6 @@ mod tests {
     #[test]
     fn an_exhausted_time_quota_gates_and_reports_as_timqu() {
         let urr = DataPlaneUrr::new(1);
-        // Zero seconds: the first packet sets `first_pkt_time` and the elapsed duration
-        // is already >= 0, so the quota is exhausted at once. `NO_TIME_THRESHOLD` is
-        // itself 0, so a zero here means "unprovisioned" -- which is why the SMF refuses
-        // to send one and this test provisions 0 through the setter directly, to reach
-        // the arm without waiting a wall-clock second.
         urr.set_quotas(None, None, None, Some(1));
         // Not yet: no time has passed.
         assert_eq!(urr.record(10, true), UrrOutcome::Continue);
@@ -9622,6 +9569,62 @@ mod tests {
             UrrReportReason::TimeQuota,
             "a time-quota exhaustion is reported as TIMQU, not as a volume trigger"
         );
+    }
+
+    /// #2758 (TS 29.244 §5.2.2.3.1): a time quota of zero stops the traffic, whether it
+    /// comes at establishment, in an update, or after the quota was used up; the usage
+    /// since the last report is reported without another packet; a quota above zero
+    /// resumes the traffic. An absent one is no quota.
+    #[test]
+    fn a_zero_quota_stops_the_traffic_2758() {
+        let urr = DataPlaneUrr::new(1);
+        assert_eq!(urr.time_quota_secs(), None);
+        urr.set_quotas(None, None, None, Some(0));
+        assert_eq!(urr.time_quota_secs(), Some(0));
+        assert_eq!(urr.record(10, true), UrrOutcome::QuotaJustExhausted);
+        assert_eq!(urr.report_reason(), UrrReportReason::TimeQuota);
+
+        type Quotas = (Option<u64>, Option<u64>, Option<u64>, Option<u32>);
+        let zeros: [(Quotas, Quotas, UrrReportReason); 2] = [
+            (
+                (None, None, None, Some(0)),
+                (None, None, None, Some(60)),
+                UrrReportReason::TimeQuota,
+            ),
+            (
+                (None, None, Some(0), None),
+                (Some(1000), None, None, None),
+                UrrReportReason::VolumeQuota,
+            ),
+        ];
+        for (zero, more, reason) in zeros {
+            let update = |q: Quotas| {
+                let urr = DataPlaneUrr::new(1);
+                urr.set_quotas(None, None, None, None);
+                assert_eq!(urr.record(10, true), UrrOutcome::Continue);
+                urr.update_quotas(q.0, q.1, q.2, q.3);
+                urr
+            };
+            let urr = update(zero);
+            assert_eq!(urr.claim_report(), Some(reason), "without a packet");
+            assert_eq!(urr.record(10, true), UrrOutcome::QuotaAlreadyExhausted);
+            // Zero again: still stopped, and nothing more to report.
+            urr.reset_counters();
+            urr.update_quotas(zero.0, zero.1, zero.2, zero.3);
+            assert_eq!(urr.record(10, true), UrrOutcome::QuotaAlreadyExhausted);
+            assert_eq!(urr.claim_report(), None);
+            urr.update_quotas(more.0, more.1, more.2, more.3);
+            assert_eq!(urr.record(10, true), UrrOutcome::Continue);
+        }
+
+        // To zero after exhaustion: before, that lifted the stop.
+        let urr = DataPlaneUrr::new(1);
+        urr.set_quotas(None, None, None, Some(1));
+        assert_eq!(urr.record(10, true), UrrOutcome::Continue);
+        urr.advance_measured(std::time::Duration::from_secs(5));
+        assert_eq!(urr.record(10, true), UrrOutcome::QuotaJustExhausted);
+        urr.update_quotas(None, None, None, Some(0));
+        assert_eq!(urr.record(10, true), UrrOutcome::QuotaAlreadyExhausted);
     }
 
     /// #771: a harvest racing live traffic neither loses nor double-counts usage, and
@@ -10310,6 +10313,56 @@ mod tests {
         assert_eq!(next.first_pkt, lost.first_pkt);
     }
 
+    /// **#2766**. Uplink and downlink reach a quota together: one packet reports it, and
+    /// nothing is counted after it. A threshold taken by a report is not reported again.
+    #[test]
+    fn a_quota_two_directions_reach_together_is_reported_once_2766() {
+        for _ in 0..300 {
+            let urr = DataPlaneUrr::new(1);
+            urr.set_quotas(Some(1000), None, None, None);
+            let start = std::sync::Barrier::new(4);
+            let reported: usize = std::thread::scope(|s| {
+                let packets = |uplink| {
+                    start.wait();
+                    (0..20)
+                        .filter(|_| urr.record(100, uplink).needs_report())
+                        .count()
+                };
+                let threads = [true, false, true, false].map(|up| s.spawn(move || packets(up)));
+                threads.into_iter().map(|t| t.join().unwrap()).sum()
+            });
+            assert_eq!((reported, urr.usage().total_bytes()), (1, 1000));
+        }
+
+        // Each threshold report has the usage that crossed the threshold.
+        let urr = DataPlaneUrr::new(1);
+        urr.set_reporting(Some(1000), None, None, None, None);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let senders = [true, false].map(|up| {
+                let urr = &urr;
+                s.spawn(move || {
+                    for _ in 0..200_000 {
+                        urr.record(100, up);
+                    }
+                })
+            });
+            let reports = s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    if urr.claim_report().is_some() {
+                        let bytes = urr.take_usage_for_threshold().total_bytes();
+                        assert!(bytes >= 1000, "a report of {bytes} bytes");
+                    }
+                }
+            });
+            for sender in senders {
+                sender.join().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+            reports.join().unwrap();
+        });
+    }
+
     /// #902, deterministically: a re-base waits for a packet that is mid-record. The
     /// test plays the recorder -- holding the meter lock between the quota add and the
     /// ongoing add, exactly where `record` holds it -- while a re-grant runs on another
@@ -10568,8 +10621,6 @@ mod tests {
     #[tokio::test]
     async fn an_error_indication_from_an_ipv6_gnb_is_reported_with_its_ipv6_address() {
         let dp = DataPlane::new(Arc::new(AtomicBool::new(false)));
-        let (tx, mut rx) = mpsc::channel(4);
-        dp.set_report_channel(tx);
         let gnb: SocketAddr = "[2001:db8::5]:2152".parse().unwrap();
         dp.add_session_from_pfcp(
             0x985,
@@ -10590,8 +10641,8 @@ mod tests {
         ei[2..4].copy_from_slice(&total.to_be_bytes());
 
         dp.handle_uplink_packet(&ei, gnb, -1).await;
-        match rx.try_recv() {
-            Ok(UpfReportEvent::ErrorIndicationReport {
+        match dp.take_owed_report() {
+            Some(UpfReportEvent::ErrorIndicationReport {
                 upf_seid,
                 remote_teid,
                 peer,
@@ -10615,8 +10666,6 @@ mod tests {
     #[tokio::test]
     async fn an_error_indication_is_matched_by_teid_and_peer_address_2744() {
         let dp = DataPlane::new(Arc::new(AtomicBool::new(false)));
-        let (tx, mut rx) = mpsc::channel(8);
-        dp.set_report_channel(tx);
         let peer = |last: u8| SocketAddr::from(([198, 51, 100, last], GTPU_PORT));
         let ue = |last: u8| Ipv4Addr::new(10, 45, 27, last);
         const TEID: u32 = 1;
@@ -10641,11 +10690,11 @@ mod tests {
             dp.sessions.index_remote_tunnels(&session);
         }
         // Give the data plane an Error Indication: the SEID it reports, if any.
-        let mut reported = |about: u32, named: SocketAddr, from: SocketAddr| {
+        let reported = |about: u32, named: SocketAddr, from: SocketAddr| {
             let ei = build_gtpu_error_indication(about, named.ip());
             dp.handle_error_indication(ei.get(12..), from);
-            match rx.try_recv() {
-                Ok(UpfReportEvent::ErrorIndicationReport {
+            match dp.take_owed_report() {
+                Some(UpfReportEvent::ErrorIndicationReport {
                     upf_seid,
                     remote_teid,
                     peer,
@@ -10654,7 +10703,7 @@ mod tests {
                     assert_eq!((remote_teid, peer), (about, Some(named.ip())));
                     Some(upf_seid)
                 }
-                Err(_) => None,
+                None => None,
                 other => panic!("unexpected event {other:?}"),
             }
         };
@@ -12103,13 +12152,11 @@ mod tests {
     #[tokio::test]
     async fn path_failure_and_recovery_raise_node_reports() {
         let dp = DataPlane::new(Arc::new(AtomicBool::new(false)));
-        let (tx, mut rx) = mpsc::channel(8);
-        dp.set_report_channel(tx);
         let gnb: SocketAddr = "127.0.0.1:2152".parse().unwrap();
 
         dp.on_paths_failed(&[gnb], 3);
-        match rx.try_recv() {
-            Ok(UpfReportEvent::PathReport {
+        match dp.take_owed_report() {
+            Some(UpfReportEvent::PathReport {
                 failure: true,
                 peers,
             }) => {
@@ -12129,8 +12176,8 @@ mod tests {
         };
         dp.handle_uplink_packet(&build_gtpu_echo_response(Some(seq)), gnb, -1)
             .await;
-        match rx.try_recv() {
-            Ok(UpfReportEvent::PathReport {
+        match dp.take_owed_report() {
+            Some(UpfReportEvent::PathReport {
                 failure: false,
                 peers,
             }) => {
@@ -13032,7 +13079,7 @@ mod tests {
         );
         rig.dl(&rig.dl_to(rig.ue_ip)).await; // buffered
         rig.dl(&rig.dl_to(rig.ue_ip)).await; // over the BAR's count of 1
-        assert_eq!(session.dl_buffer.lock().unwrap().len(), 1);
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 1);
         rig.assert_only(DropReason::BufferOverflow, 1);
     }
 
@@ -13281,14 +13328,14 @@ mod tests {
 
         let pkt = rig.dl_to(rig.ue_ip);
         rig.dp
-            .buffer_downlink(&session, 2, &pkt, true, None, Some(9))
+            .buffer_downlink(&session, (2, Some(9)), 2, None, &pkt)
             .await;
 
         assert!(
             rig.gnb_received(2000).await,
             "the late-enqueued packet must be forwarded"
         );
-        assert!(session.dl_buffer.lock().unwrap().is_empty(), "not stranded");
+        assert!(rig.dp.dl_buffers.len(RIG_SEID) == 0, "not stranded");
         assert_eq!(rig.dp.stats.dl_packets.load(Ordering::Relaxed), 1);
         assert_eq!(rig.dp.stats.dropped_packets.load(Ordering::Relaxed), 0);
     }
@@ -13306,7 +13353,7 @@ mod tests {
             .unwrap()
             .apply_action = FAR_ACTION_BUFF;
         rig.dl(&rig.dl_to(rig.ue_ip)).await;
-        assert_eq!(session.dl_buffer.lock().unwrap().len(), 1);
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 1);
         assert!(!rig.gnb_received(200).await);
         assert_eq!(rig.dp.stats.dropped_packets.load(Ordering::Relaxed), 0);
     }
@@ -13326,7 +13373,7 @@ mod tests {
             .unwrap()
             .apply_action = FAR_ACTION_BUFF;
         rig.dl(&rig.dl_to(rig.ue_ip)).await;
-        assert_eq!(session.dl_buffer.lock().unwrap().len(), 1);
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 1);
 
         // FORW, but still no endpoint: nothing flushed, nothing lost.
         session
@@ -13337,7 +13384,7 @@ mod tests {
             .unwrap()
             .apply_action = FAR_ACTION_FORW;
         assert_eq!(rig.dp.flush_buffered_dl(RIG_SEID).await, 0);
-        assert_eq!(session.dl_buffer.lock().unwrap().len(), 1);
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 1);
 
         // The endpoint arrives: the packet goes to the gNB.
         rig.dp
@@ -13350,11 +13397,263 @@ mod tests {
         assert_eq!(rig.dp.stats.dropped_packets.load(Ordering::Relaxed), 0);
     }
 
+    /// **#2766**. What a full receive buffer makes the kernel drop is counted.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn packets_dropped_at_the_gtpu_socket_are_counted_2766() {
+        let rig = drop_rig().await;
+        let to = rig.gtpu.local_addr().unwrap();
+        let drops = || socket_drops(rig.gtpu.as_raw_fd()).expect("SO_MEMINFO");
+        assert_eq!(drops(), 0);
+        // Nobody reads the socket: 64 MB are more than any default buffer.
+        for _ in 0..1000 {
+            let _ = rig.gnb.send_to(&[0; 64_000], to).await;
+        }
+        assert!(drops() > 0);
+        let text = rig.dp.render_kernel_drops();
+        assert!(
+            text.contains("\nupf_gtpu_socket_dropped_packets_total "),
+            "{text}"
+        );
+    }
+
+    impl DropRig {
+        /// A second QoS flow: UDP from port 5060 under PDR 12, FAR 12 (TEID 0x12) and
+        /// a QER with QFI 2, before the PDR of all other downlink packets.
+        fn add_voice_flow(&self) {
+            let session = self.session();
+            let rule = nextgcore_ipfw::compile_rule("permit out 17 from any 5060 to any").unwrap();
+            let mut qer = DataPlaneQer::new(12);
+            qer.set_qfi(2);
+            session.qers.write().unwrap().insert(12, qer);
+            session.pdrs.write().unwrap().insert(
+                0,
+                DataPlanePdr {
+                    pdr_id: 12,
+                    precedence: 1,
+                    source_interface: SRC_INTF_CORE,
+                    far_id: Some(12),
+                    qer_ids: Arc::from([12]),
+                    urr_ids: vec![],
+                    outer_header_removal: None,
+                    sdf_rules: Some(vec![rule]),
+                    qfis: Vec::new(),
+                },
+            );
+            session.fars.write().unwrap().insert(
+                12,
+                DataPlaneFar {
+                    far_id: 12,
+                    apply_action: FAR_ACTION_FORW,
+                    destination_interface: SRC_INTF_ACCESS,
+                    ohc_teid: Some(0x12),
+                    ohc_addr: None,
+                    bar_id: None,
+                    dscp: None,
+                },
+            );
+        }
+        fn set_action(&self, far_id: u32, action: u16) {
+            let session = self.session();
+            let mut fars = session.fars.write().unwrap();
+            fars.get_mut(&far_id).unwrap().apply_action = action;
+        }
+        /// A packet of the flow [`Self::add_voice_flow`] adds.
+        fn voice(&self) -> Vec<u8> {
+            let mut pkt = make_ipv4_udp_packet([8, 8, 8, 8], self.ue_ip.octets(), 5060, 1234);
+            finalize_ipv4(&mut pkt);
+            pkt
+        }
+        /// The TEID and QFI of the next G-PDU at the gNB.
+        async fn gnb_next(&self) -> Option<(u32, Option<u8>)> {
+            let mut buf = [0u8; 2048];
+            let wait = std::time::Duration::from_millis(300);
+            let (n, _) = tokio::time::timeout(wait, self.gnb.recv_from(&mut buf))
+                .await
+                .ok()?
+                .unwrap();
+            let teid = u32::from_be_bytes(buf[4..8].try_into().unwrap());
+            Some((teid, extract_qfi_from_gtp_header(&buf[..n])))
+        }
+    }
+
+    /// **#2748** (TS 29.244 §5.2.3.1). Two flows are buffered under two FARs. Only the
+    /// packets whose own FAR forwards leave, each on its FAR's tunnel with its flow's
+    /// QFI.
+    #[tokio::test]
+    async fn a_flush_sends_each_packet_by_its_own_far_2748() {
+        let rig = drop_rig().await;
+        rig.add_voice_flow();
+        rig.set_action(2, FAR_ACTION_BUFF);
+        rig.set_action(12, FAR_ACTION_BUFF);
+        rig.dl(&rig.dl_to(rig.ue_ip)).await;
+        rig.dl(&rig.voice()).await;
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 2);
+
+        rig.set_action(12, FAR_ACTION_FORW);
+        assert_eq!(rig.dp.flush_buffered_dl(RIG_SEID).await, 1);
+        assert_eq!(rig.gnb_next().await, Some((0x12, Some(2))));
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 1, "FAR 2 still buffers");
+
+        rig.set_action(2, FAR_ACTION_FORW);
+        assert_eq!(rig.dp.flush_buffered_dl(RIG_SEID).await, 1);
+        let (teid, qfi) = rig.gnb_next().await.expect("the other flow's packet");
+        assert_eq!(teid, RIG_DL_TEID);
+        assert_ne!(qfi, Some(2));
+        assert_eq!(rig.gnb_next().await, None);
+        assert_eq!(rig.dp.stats.dropped_packets.load(Ordering::Relaxed), 0);
+    }
+
+    /// **#2750** (TS 29.244 §5.2.3.1). The first packet of each QoS flow of a FAR is
+    /// reported with its PDR and QFI, a repeat is not; a PDR moved to another buffering
+    /// FAR has its packets reported for that one.
+    #[tokio::test]
+    async fn each_flow_is_reported_once_2750() {
+        let rig = drop_rig().await;
+        let (tx, mut rx) = mpsc::channel(16);
+        rig.dp.set_report_channel(tx);
+        let mut reports = || {
+            let mut got = Vec::new();
+            while let Ok(UpfReportEvent::DownlinkDataReport { pdr_id, flow, .. }) = rx.try_recv() {
+                got.push((pdr_id, flow.1));
+            }
+            got
+        };
+        let default_qfi = rig.session().qfi;
+        rig.add_voice_flow();
+        for far_id in [2, 12] {
+            rig.set_action(far_id, FAR_ACTION_BUFF | FAR_ACTION_NOCP);
+        }
+        // Both flows under FAR 2.
+        let voice_far = |far_id| {
+            rig.session().pdrs.write().unwrap()[0].far_id = Some(far_id);
+        };
+        voice_far(2);
+        for _ in 0..2 {
+            rig.dl(&rig.dl_to(rig.ue_ip)).await;
+            rig.dl(&rig.voice()).await;
+        }
+        assert_eq!(reports(), [(2, default_qfi), (12, Some(2))]);
+
+        voice_far(12);
+        assert_eq!(rig.dp.flush_buffered_dl(RIG_SEID).await, 0);
+        assert_eq!(reports(), [(12, Some(2))], "the first packet under FAR 12");
+        rig.dl(&rig.voice()).await;
+        assert!(reports().is_empty());
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 5);
+    }
+
+    /// **#2751**. What the limits over all sessions discard is counted by its reason.
+    #[tokio::test]
+    async fn packets_beyond_the_buffer_limits_are_counted_2751() {
+        let rig = drop_rig().await;
+        rig.set_action(2, FAR_ACTION_BUFF);
+        let pkt = rig.dl_to(rig.ue_ip);
+        let max_age = std::time::Duration::from_secs(5);
+        rig.dp.dl_buffers.set_limits(crate::dl_buffer::Limits {
+            max_bytes: 2 * (pkt.len() + crate::dl_buffer::PACKET_OVERHEAD),
+            max_age,
+        });
+        for _ in 0..3 {
+            rig.dl(&pkt).await;
+        }
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 2);
+        rig.assert_only(DropReason::BufferLimit, 1);
+
+        let now = std::time::Instant::now();
+        rig.dp.expire_buffered_dl(now);
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 2);
+        rig.dp.expire_buffered_dl(now + 2 * max_age);
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 0);
+        assert_eq!(rig.dp.stats.drops(DropReason::BufferExpired), 2);
+    }
+
+    /// **#2749**. A Downlink Data Report that finds the queue half full waits for its
+    /// back-off, and a quota report still finds room. What found none is counted (#3242).
+    #[tokio::test]
+    async fn a_downlink_report_without_room_is_raised_again_2749() {
+        let rig = drop_rig().await;
+        let (tx, mut rx) = mpsc::channel(2);
+        rig.dp.set_report_channel(tx);
+        rig.add_voice_flow();
+        for far_id in [2, 12] {
+            rig.set_action(far_id, FAR_ACTION_BUFF | FAR_ACTION_NOCP);
+        }
+        rig.dl(&rig.dl_to(rig.ue_ip)).await;
+        rig.dl(&rig.voice()).await;
+        assert!(rig.dp.send_report_event(UpfReportEvent::QuotaExhausted {
+            upf_seid: RIG_SEID,
+            smf_seid: 1,
+            urr_id: 1,
+        }));
+        let mut flow_of_next = || match rx.try_recv() {
+            Ok(UpfReportEvent::DownlinkDataReport { flow, .. }) => Some(flow),
+            Ok(_) => Some((0, None)),
+            Err(_) => None,
+        };
+        assert_eq!(flow_of_next().unwrap().0, 2);
+        assert_eq!(flow_of_next().unwrap().0, 0, "the quota report");
+        assert_eq!(flow_of_next(), None);
+        let text = rig.dp.stats.render_prometheus();
+        let series = "upf_dataplane_reports_without_room_total{report=\"downlink_data\"} 1\n";
+        assert!(text.contains(series), "{text}");
+
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        rig.dp.repeat_lost_downlink_reports(later);
+        assert_eq!(flow_of_next(), Some((12, Some(2))));
+        rig.dp.repeat_lost_downlink_reports(later);
+        assert_eq!(flow_of_next(), None);
+    }
+
+    /// **#2748** (TS 29.244 §5.2.2.2.2). A buffered packet is charged when it is
+    /// forwarded, not when it is buffered, and an exhausted quota stops it.
+    #[tokio::test]
+    async fn a_flushed_packet_is_charged_and_stopped_by_the_quota_2748() {
+        let rig = drop_rig().await;
+        let pkt = rig.dl_to(rig.ue_ip);
+        let len = pkt.len() as u64;
+        let urr = provision_quota(&rig.dp, RIG_SEID, 1, len + 1);
+        rig.set_action(2, FAR_ACTION_BUFF);
+        rig.dl(&pkt).await;
+        rig.dl(&pkt).await;
+        assert_eq!(urr.usage().dl_bytes, 0, "nothing forwarded yet");
+
+        rig.set_action(2, FAR_ACTION_FORW);
+        assert_eq!(rig.dp.flush_buffered_dl(RIG_SEID).await, 1);
+        // The packet that crosses the quota is measured too, as on the direct path.
+        assert_eq!(urr.usage().dl_bytes, 2 * len);
+        rig.assert_only(DropReason::QuotaExhausted, 1);
+    }
+
+    /// **#2748**. A buffered packet that no rule carries any more is dropped at the
+    /// flush, and the packets of a deleted session go with it.
+    #[tokio::test]
+    async fn buffered_packets_do_not_outlive_their_rules_2748() {
+        let rig = drop_rig().await;
+        rig.set_action(2, FAR_ACTION_BUFF);
+        rig.dl(&rig.dl_to(rig.ue_ip)).await;
+        rig.set_action(2, FAR_ACTION_DROP);
+        assert_eq!(rig.dp.flush_buffered_dl(RIG_SEID).await, 0);
+        rig.assert_only(DropReason::FarDrop, 1);
+
+        rig.set_action(2, FAR_ACTION_BUFF);
+        rig.dl(&rig.dl_to(rig.ue_ip)).await;
+        let session = rig.session();
+        rig.dp.remove_session_from_pfcp(RIG_SEID);
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 0);
+        // One that was on its way into the buffer.
+        rig.dp
+            .buffer_downlink(&session, (2, None), 2, None, &rig.voice())
+            .await;
+        assert_eq!(rig.dp.dl_buffers.len(RIG_SEID), 0);
+    }
+
     #[test]
     fn a_session_with_no_dl_endpoint_is_not_a_path_to_probe() {
         let dp = DataPlane::new(Arc::new(AtomicBool::new(false)));
         let real: SocketAddr = "10.0.0.9:2152".parse().unwrap();
-        let probed = dp.probeable_paths([NO_DL_ENDPOINT, real].into_iter().collect());
+        let group = "239.1.2.3:2152".parse().unwrap();
+        let probed = dp.probeable_paths([NO_DL_ENDPOINT, group, real].into_iter().collect());
         assert_eq!(probed, [real].into_iter().collect());
     }
 
@@ -13402,6 +13701,7 @@ mod tests {
         dp.path_qos
             .lock()
             .unwrap()
+            .of(b"smf")
             .configure(&[GtpUPathQosControlInformation {
                 gtpu_path_interface_type: Some(GtpUPathInterfaceType {
                     n9: false,
@@ -13454,9 +13754,10 @@ mod tests {
             .await
             .expect("an immediate report")
             .unwrap();
-        let UpfReportEvent::PathQosReport { reports } = ev else {
+        let UpfReportEvent::PathQosReport { cp, reports } = ev else {
             panic!("expected a GTP-U path QoS report");
         };
+        assert_eq!(cp, b"smf", "to the CP function that asked (#2760)");
         assert_eq!(reports.len(), 1);
         let r = &reports[0];
         assert!(r.qos_report_trigger.ire);

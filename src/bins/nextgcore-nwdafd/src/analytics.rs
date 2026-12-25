@@ -94,7 +94,7 @@ const MAX_PREDICTION_STEPS: u64 = 12;
 /// authoritative record of what the NRF last told us about an instance —
 /// `nf_status` feeds the emitted `NfLoadLevelInformation.nfStatus` and
 /// `last_load` is the base value `profileChanges` `/load` deltas apply to.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NfProfileMeta {
     /// NF type from the NRF profile (e.g., "AMF")
     pub nf_type: String,
@@ -102,6 +102,11 @@ pub struct NfProfileMeta {
     pub nf_status: String,
     /// Last known NFProfile.load (0..=100), when the profile carried one
     pub last_load: Option<u8>,
+    /// `nfSetIdList`.
+    pub nf_set_ids: Vec<String>,
+    /// The S-NSSAIs of `sNssais` and `perPlmnSnssaiList`; empty: "the NF can serve any
+    /// S-NSSAI" (TS 29.510 Table 6.1.6.2.2-1).
+    pub snssais: Vec<crate::context::SNssai>,
 }
 
 /// The load of an NF instance over a period, 0.0–1.0.

@@ -223,6 +223,18 @@ pub fn dccf_context_remove_subscription(sub_id: &str) -> bool {
     c.subscriptions.remove(sub_id)
 }
 
+/// Remove the subscriptions whose time window is over at `now`, and return them (#2905).
+pub fn dccf_context_take_ended(now: i64) -> Vec<DccfSubscription> {
+    let mut c = ctx().lock().unwrap();
+    let over = |s: &&DccfSubscription| matches!(s.resource.time_window(), Ok(Some((_, stop))) if stop <= now);
+    let ended: Vec<_> = c.subscription_map.values().filter(over).cloned().collect();
+    for sub in &ended {
+        c.subscription_map.remove(&sub.id);
+        c.subscriptions.remove(&sub.id);
+    }
+    ended
+}
+
 /// Returns true if the subscription exists.
 pub fn dccf_context_has_subscription(sub_id: &str) -> bool {
     ctx().lock().unwrap().subscriptions.contains(sub_id)
@@ -289,7 +301,9 @@ pub fn dccf_context_fanout_notify(body: &str) -> Vec<(String, String)> {
 /// specification (#2898). Keyed on the events and the target alone, a consumer got
 /// the data of the UE another one had asked for. It names UEs: never log it.
 fn scope_key(scope: &SubscriptionScope) -> String {
-    format!("{}|{}", scope.target.as_deref().unwrap_or(""), scope.spec)
+    let own = scope.own.as_deref().unwrap_or("");
+    let target = scope.target.as_deref().unwrap_or("");
+    format!("{own}|{target}|{}", scope.spec)
 }
 
 /// Outcome of claiming a producer subscription for a consumer.
@@ -444,6 +458,7 @@ static CLAIM_SEQ: AtomicU64 = AtomicU64::new(1);
 pub fn dccf_context_fanout_for_token(
     token: &str,
     notif_scope: &SubscriptionScope,
+    now: i64,
 ) -> Option<Vec<(String, String, String)>> {
     let mut c = ctx().lock().unwrap();
     // Every entry is compared, in constant time.
@@ -458,7 +473,10 @@ pub fn dccf_context_fanout_for_token(
         .subscription_map
         .values()
         .filter(|s| {
-            consumers.contains(&s.id) && !s.notify_uri.is_empty() && s.scope.matches(notif_scope)
+            consumers.contains(&s.id)
+                && !s.notify_uri.is_empty()
+                && s.scope.matches(notif_scope)
+                && s.resource.wants_data_of(now)
         })
         .map(|s| (s.id.clone(), s.notify_uri.clone(), s.notif_corr_id.clone()))
         .collect();

@@ -109,6 +109,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod acr;
+mod acr_notify; // #3034, #3035: the ACR management events this EES observes
+#[cfg(test)]
+mod acr_notify_tests;
+mod acr_relocation;
+#[cfg(test)]
+mod acr_relocation_tests;
 mod acrevents;
 mod auth;
 mod capabilities;
@@ -122,6 +128,9 @@ mod ecs_role; // #107: the ECS role (EDGE-4 provisioning, EDGE-6 registration, d
 #[cfg(feature = "demo-d443a-edge-budget")]
 mod edge_budget; // nextgsim#471: demo d443a-edge-budget (QOS_MON consumer, budget ranking)
 mod eec;
+mod eec_context; // #3042: the EEC context of a registration
+#[cfg(test)]
+mod eec_context_tests;
 mod eec_policy; // ees.eec_policy: which consumer registers for which UE
 #[cfg(feature = "demo-d443b-eas-lifecycle")]
 mod instantiation; // nextgsim#472: demo d443b-eas-lifecycle (Act 1, instantiation on a discovery miss)
@@ -134,7 +143,7 @@ mod types;
 
 use acr::{
     ACRUpdateData, AcrContextError, AcrDecReq, AcrDetermReq, AcrInitReq, AcrState, AcrStatus,
-    EELACRReq, EELACRResp,
+    EELACRReq,
 };
 use acrevents::{ACRCompleteEventInfo, ACREventsSubscription, ACRInfoNotification, TargetInfo};
 use context::{
@@ -469,6 +478,11 @@ async fn main() -> Result<()> {
         log::warn!("{warning}");
     }
     eec_policy::set_policies(eec_policies);
+    // What this EES tells its ECS about itself, and what the ECS role adds to the EESs.
+    let profile = ecs_registration::ProfileConfig::from_root(&config_root);
+    ecs_registration::set_profile(profile.map_err(|e| anyhow::anyhow!("{e}"))?);
+    let ecs_config = ecs_role::EcsConfig::from_root(&config_root);
+    ecs_role::set_config(ecs_config.map_err(|e| anyhow::anyhow!("{e}"))?);
     nextgcore_demo::init_from_root(&config_root, &demos::registry())
         .map_err(|e| anyhow::anyhow!("{e} ({e:?})"))?;
     // nextgsim#471: `ees.edge_budget` is validated whenever the feature is built,
@@ -605,12 +619,16 @@ async fn main() -> Result<()> {
     #[cfg(feature = "demo-d443f-compute-upf")]
     let _edn_resolver = compute_upf::spawn_resolver();
     // X3 (nextgsim#472, #476): /metrics while any demo is active, whichever it
-    // is; with every demo off there is no listener.
-    let _metrics = if demos::serves_metrics(nextgcore_demo::installed()) {
+    // is, and with an ECS (#3040); otherwise there is no listener.
+    let ecs = args.ecs_uri.is_some();
+    let _metrics = if ecs || demos::serves_metrics(nextgcore_demo::installed()) {
         nextgcore_metrics::nf::serve_nf_metrics(
             "EES",
             "EES_METRICS_PORT",
-            Arc::new(demos::render_metrics),
+            Arc::new(move || match ecs {
+                true => demos::render_metrics() + &ecs_registration::render_metrics(),
+                false => demos::render_metrics(),
+            }),
         )
         .await
     } else {
@@ -623,20 +641,21 @@ async fn main() -> Result<()> {
     ecs_role::init_from_env();
 
     // #1312: the ECS gets the advertised host, never a wildcard.
-    match sbi.registration_host() {
-        Ok(host) => {
-            ecs_registration::start_ecs_registration(
-                args.ecs_uri.as_deref(),
-                &ees_id,
-                serves_tls,
-                host,
-                sbi_port,
-            )
-            .await
+    let ecs_registration = match sbi.registration_host() {
+        Ok(host) => ecs_registration::start_ecs_registration(
+            args.ecs_uri.as_deref(),
+            &ees_id,
+            serves_tls,
+            host,
+            sbi_port,
+        ),
+        Err(why) => {
+            if args.ecs_uri.is_some() {
+                log::error!("{why} (ECS registration skipped)");
+            }
+            None
         }
-        Err(why) if args.ecs_uri.is_some() => log::error!("{why} (ECS registration skipped)"),
-        Err(_) => {}
-    }
+    };
 
     // eesd-12: drop lapsed EAS/EEC registrations on a periodic schedule.
     spawn_lifecycle_sweep();
@@ -652,6 +671,10 @@ async fn main() -> Result<()> {
     #[cfg(feature = "demo-d443a-edge-budget")]
     if edge_budget::serving() {
         edge_budget::release_subscription(Duration::from_secs(2)).await;
+    }
+    // #3040: no client is directed to this EES any more.
+    if let Some(registration) = ecs_registration {
+        registration.deregister(Duration::from_secs(2)).await;
     }
     // #1529: after the SMF DELETE above, which needed the token.
     nextgcore_sbi::heartbeat::deregister_self().await;
@@ -1163,6 +1186,7 @@ fn spawn_lifecycle_sweep() {
             if let Ok(ctx) = ees_self().read() {
                 ctx.sweep_expired(now);
             }
+            ecs_role::sweep();
         }
     });
 }
@@ -2490,14 +2514,22 @@ async fn handle_acr_initiate(request: &SbiRequest) -> SbiResponse {
     }) {
         return refused;
     }
+    // #3036: before the ACR is recorded, so a refusal leaves nothing behind.
+    if let Err(failed) = acr_relocation::relocate_context(&req, &ues).await {
+        return failed.response();
+    }
     let ctx = ees_self();
     let by = verified_consumer(request);
-    match ctx
+    let initiated = ctx
         .read()
         .map_err(|_| AcrContextError::Internal)
-        .and_then(|c| c.acr_initiate(&req, by.as_deref()))
-    {
-        Ok(_) => SbiResponse::with_status(204),
+        .and_then(|c| c.acr_initiate(&req, by.as_deref()));
+    match initiated {
+        Ok(_) => {
+            // #3035: `easNotifInd`, `prevEasNotifInd`.
+            acr_notify::initiated(&req);
+            SbiResponse::with_status(204)
+        }
         Err(e) => acr_context_error_response(e, "The ACR cannot be recorded"),
     }
 }
@@ -2628,6 +2660,7 @@ async fn handle_eas_info_prov(request: &SbiRequest) -> SbiResponse {
                     Some(cause::RESOURCE_NOT_FOUND),
                 );
             }
+            acr_notify::scenarios_selected(&req, &selected, &Actor::of(request));
             let resp = capabilities::EasInfoProvResp {
                 sel_acr_scenario_list: Some(selected),
                 ..Default::default()
@@ -2660,6 +2693,8 @@ async fn handle_eas_info_prov(request: &SbiRequest) -> SbiResponse {
                 req.eec_id,
                 req.sel_acr_scenarios
             );
+            let selected = req.sel_acr_scenarios.as_deref().unwrap_or_default();
+            acr_notify::scenarios_selected(&req, selected, &Actor::of(request));
             SbiResponse::with_status(204)
         }
     }
@@ -2824,9 +2859,9 @@ async fn handle_act_status_sub_read(subscription_id: &str, request: &SbiRequest)
 /// eesd-07: `Eees_EELManagedACR_Request`
 /// (`POST .../eees-eel-acr/v1/request-eelacr`).
 ///
-/// Parses `EELACRReq` (TS 29.558 §8.8.6.2.2; mandatory: `ueId`, `easCharacs`),
-/// performs Determine + Initiate internally, and returns `EELACRResp` (200)
-/// echoing the application-context store address.
+/// #3037: checked, then refused with 501. In TS 23.558 §8.8.3.6 the EES stores the
+/// application context of the S-EAS and transfers it to the T-EAS it discovers; this
+/// EES has neither, and a 200 would leave the S-EAS waiting for it.
 async fn handle_eel_acr_request(request: &SbiRequest) -> SbiResponse {
     log::info!("EEL ACR Request");
     let value = match parse_json_body(request) {
@@ -2853,31 +2888,10 @@ async fn handle_eel_acr_request(request: &SbiRequest) -> SbiResponse {
     }) {
         return refused;
     }
-    let supp_feat = types::negotiate_supp_feat(req.supp_feat.as_deref());
-    let by = verified_consumer(request);
-    let ctx = ees_self();
-    match ctx
-        .read()
-        .map_err(|_| AcrContextError::Internal)
-        .and_then(|c| c.acr_eel_request(&req.ue_id, by.as_deref()))
-    {
-        Ok(_state) => {
-            let resp = EELACRResp {
-                app_ctxt_store_addr: req.app_ctxt_store_addr.clone(),
-                supp_feat,
-            };
-            SbiResponse::with_status(200)
-                .with_json_body(&resp)
-                .unwrap_or_else(|_| SbiResponse::with_status(200))
-        }
-        Err(e) => acr_context_error_response(
-            e,
-            &format!(
-                "EEL ACR request failed for ueId={}: no T-EAS available",
-                req.ue_id
-            ),
-        ),
-    }
+    not_implemented(
+        "EEL-managed ACR is not implemented: this EES has no store for the application context \
+         and does not transfer it to a T-EAS (TS 23.558 §8.8.3.6)",
+    )
 }
 
 /// eesd-07: `Eees_ACRStatusUpdate_Request`
@@ -3622,6 +3636,14 @@ fn emit_acrevents_acr_complete(req: &AcrDecReq) {
 
 // ---- D7: eees-acrmgntevent handlers (TS 29.558) -----------------------------
 
+/// #3034: the refusal of a subscription to events this EES never observes.
+fn acrmgnt_events_unavailable() -> SbiResponse {
+    not_implemented(
+        "This EES observes the ACR management events ACT_START_STOP and ACR_SELECTION only: it \
+         does not monitor the user plane path or the location of a UE",
+    )
+}
+
 /// Parse + mandatory-IE-validate an `AcrMgntEventsSubscription` body
 /// (TS29558_Eees_ACRManagementEvent.yaml:424-469; REQUIRED: `easId`,
 /// `eventSubscs` minItems 1 each carrying `event`, `notificationDestination`).
@@ -3652,6 +3674,10 @@ fn parse_acrmgnt_subscription(
     }
     // `self` is server-set; ignore any client-provided value.
     sub.self_ = None;
+    // #3034: an event that is never observed is no subscription.
+    if !acr_notify::keep_observed(&mut sub) {
+        return Err(Box::new(acrmgnt_events_unavailable()));
+    }
     // eesd-11: negotiate suppFeat (echoed in the response body).
     sub.supp_feat = types::negotiate_supp_feat(sub.supp_feat.as_deref());
     Ok(sub)
@@ -3791,6 +3817,14 @@ async fn handle_acrmgnt_sub_modify(subscription_id: &str, request: &SbiRequest) 
         Ok(v) => v,
         Err(resp) => return *resp,
     };
+    // #3034: as at create.
+    if let Some(events) = patch.get("eventSubscs").and_then(|v| v.as_array()) {
+        let observed =
+            |e: &serde_json::Value| e["event"].as_str().is_some_and(acr_notify::observed);
+        if !events.is_empty() && !events.iter().any(observed) {
+            return acrmgnt_events_unavailable();
+        }
+    }
     let result = ees_self()
         .read()
         .map_err(|_| UpdateError::Internal)
@@ -4279,7 +4313,7 @@ mod tests {
             (
                 ACRMGNTEVENT_SUBSCRIPTIONS_PATH,
                 auth::SCOPE_ACRMGNTEVENT,
-                r#"{"easId":"eas1.example.com","eventSubscs":[{"event":"UP_PATH_CHG","appGrpId":"grp-1"}],"notificationDestination":"http://eec/SUB"}"#,
+                r#"{"easId":"eas1.example.com","eventSubscs":[{"event":"ACT_START_STOP"}],"notificationDestination":"http://eec/SUB"}"#,
             ),
         ];
         for (collection, scope, body) in families {
@@ -4351,7 +4385,7 @@ mod tests {
             r#"{"eecId":"eec-1865.example.com","ueId":"gpsi-1865","acProfs":[{"acId":"ac1"}]}"#;
         let act = r#"{"easId":"eas1.example.com","notificationUri":"http://eas/cb"}"#;
         let acinfo = r#"{"easId":"eas1.example.com"}"#;
-        let acrmgnt = r#"{"easId":"eas1.example.com","eventSubscs":[{"event":"UP_PATH_CHG","appGrpId":"grp-1"}],"notificationDestination":"http://eec/acr-mgnt/cb"}"#;
+        let acrmgnt = r#"{"easId":"eas1.example.com","eventSubscs":[{"event":"ACT_START_STOP"}],"notificationDestination":"http://eec/acr-mgnt/cb"}"#;
         let acrevents = r#"{"eecId":"e","easIds":["a"],"eventIds":"ACR_COMPLETE","notificationDestination":"http://cb"}"#;
         // The EAS and the EEC the subscriptions are for.
         register_eas_as_2634(&sk, OWNER, "eas1.example.com", r#"{"fqdn":"eas1"}"#);
@@ -4575,6 +4609,7 @@ mod tests {
             "eesProf": {
                 "eesId": "ees-router.example.com",
                 "endPt": { "uri": "http://10.0.0.9:7814" },
+                "eecRegConf": true,
                 "easIds": ["eas-router"],
             },
         });
@@ -4628,14 +4663,17 @@ mod tests {
 
         // Discovery finds it, which is the point of registering at all.
         let discovered = block_on(ees_sbi_request_handler(as_ees(
-            SbiRequest::post("/eecs-targeteesdiscovery/v1/target-ees-discovery")
-                .with_json_body(&serde_json::json!({ "easId": "eas-router" }))
-                .expect("serialize"),
+            SbiRequest::get("/eecs-targeteesdiscovery/v1/ees-profiles")
+                .with_param("ees-id", "ees-source")
+                .with_param("eas-id", "eas-router"),
         )));
         assert_eq!(discovered.status, 200);
         let found: serde_json::Value =
             serde_json::from_str(discovered.http.content.as_deref().expect("body")).expect("json");
-        assert_eq!(found["eesProfiles"][0]["eesId"], "ees-router.example.com");
+        assert_eq!(
+            found["ednCnfgInfo"][0]["eess"][0]["eesId"],
+            "ees-router.example.com"
+        );
 
         ecs_role::set_for_test(false);
         ecs_role::clear_registry_for_test();
@@ -4663,6 +4701,7 @@ mod tests {
             "eesProf": {
                 "eesId": "ees-2050.example.com",
                 "endPt": {"uri": "http://10.0.0.9:7814"},
+                "eecRegConf": true,
                 "easIds": ["eas-2050"],
             },
         });
@@ -4682,19 +4721,16 @@ mod tests {
             r.http.content
         );
         assert_eq!(count(), before, "nothing stored");
-        for (path, b) in [
-            (
-                "/eecs-serviceprovisioning/v1/provisioning-requests",
-                serde_json::json!({"eecId": "e"}),
-            ),
-            (
-                "/eecs-targeteesdiscovery/v1/target-ees-discovery",
-                serde_json::json!({"easId": "x"}),
-            ),
+        for r in [
+            SbiRequest::post("/eecs-serviceprovisioning/v1/request")
+                .with_json_body(&serde_json::json!({"eecId": "e"}))
+                .unwrap(),
+            SbiRequest::get("/eecs-targeteesdiscovery/v1/ees-profiles")
+                .with_param("ees-id", "s")
+                .with_param("eas-id", "x"),
         ] {
-            let r = block_on(ees_sbi_request_handler(
-                SbiRequest::post(path).with_json_body(&b).unwrap(),
-            ));
+            let path = r.header.uri.clone();
+            let r = block_on(ees_sbi_request_handler(r));
             assert_eq!(r.status, 401, "anonymous {path}");
         }
 
@@ -4770,17 +4806,22 @@ mod tests {
         };
         let calls = [
             (
-                "/eecs-targeteesdiscovery/v1/target-ees-discovery",
-                serde_json::json!({"easId": "x"}),
+                SbiRequest::get("/eecs-targeteesdiscovery/v1/ees-profiles")
+                    .with_param("ees-id", "s")
+                    .with_param("eas-id", "x"),
                 ecs_role::SCOPE_TARGET_EES_DISCOVERY,
+                404,
             ),
             (
-                "/eecs-serviceprovisioning/v1/provisioning-requests",
-                serde_json::json!({"eecId": "e"}),
+                SbiRequest::post("/eecs-serviceprovisioning/v1/request")
+                    .with_json_body(&serde_json::json!({"eecId": "e"}))
+                    .unwrap(),
                 ecs_role::SCOPE_SERVICE_PROVISIONING,
+                204,
             ),
         ];
-        for (path, body, scope) in &calls {
+        for (call, scope, served) in &calls {
+            let path = &call.header.uri;
             for types in [&["SCP"][..], &["SEPP"][..], &[][..]] {
                 // #2089: a typeless certificate alone is refused under both
                 // profiles: under production by #2065's shared rule (no
@@ -4789,10 +4830,7 @@ mod tests {
                 // is read once, before the handler runs, so the expectation is
                 // the one for the profile the handler sees.
                 let production = nextgcore_sbi::owner_binding::identity_required();
-                let r = block_on(ees_sbi_request_handler(with_cert(
-                    SbiRequest::post(*path).with_json_body(body).unwrap(),
-                    types,
-                )));
+                let r = block_on(ees_sbi_request_handler(with_cert(call.clone(), types)));
                 let want = if types.is_empty() && production {
                     403
                 } else {
@@ -4800,20 +4838,17 @@ mod tests {
                 };
                 assert_eq!(r.status, want, "{path} with only a {types:?} certificate");
             }
-            // Through the relay with the consumer's token: served.
-            let relayed = with_cert(
-                SbiRequest::post(*path).with_json_body(body).unwrap(),
-                &["SCP"],
-            )
-            .with_header("Authorization", bearer_sub(&sk, "k1", scope, "eec-2050"));
+            // Through the relay with the consumer's token: served (no EES is registered).
+            let relayed = with_cert(call.clone(), &["SCP"])
+                .with_header("Authorization", bearer_sub(&sk, "k1", scope, "eec-2050"));
             assert_eq!(
                 block_on(ees_sbi_request_handler(relayed)).status,
-                200,
+                *served,
                 "{path} relayed with a token"
             );
         }
         let registration = serde_json::json!({
-            "eesProf": {"eesId": "ees-amf-2050", "endPt": {"uri": "http://10.0.0.9:7814"}},
+            "eesProf": {"eesId": "ees-amf-2050", "endPt": {"uri": "http://10.0.0.9:7814"}, "eecRegConf": true},
         });
         let amf = with_cert(
             SbiRequest::post("/eecs-eesregistration/v1/registrations")
@@ -4852,7 +4887,7 @@ mod tests {
         auth::set_auth_jwks(jwks_for(&sk, "k1"));
         let register = |ees: &str, types: &[&str], token: bool| {
             let body = serde_json::json!({
-                "eesProf": {"eesId": ees, "endPt": {"uri": "http://10.0.0.9:7814"}},
+                "eesProf": {"eesId": ees, "endPt": {"uri": "http://10.0.0.9:7814"}, "eecRegConf": true},
             });
             let mut r = SbiRequest::post("/eecs-eesregistration/v1/registrations")
                 .with_json_body(&body)
@@ -4931,7 +4966,7 @@ mod tests {
         const INSTANCE: &str = "22260000-0000-4000-8000-0000000000e1";
         let register = |ees: &str, types: &[&str]| {
             let body = serde_json::json!({
-                "eesProf": {"eesId": ees, "endPt": {"uri": "http://10.0.0.9:7814"}},
+                "eesProf": {"eesId": ees, "endPt": {"uri": "http://10.0.0.9:7814"}, "eecRegConf": true},
             });
             let mut r = SbiRequest::post("/eecs-eesregistration/v1/registrations")
                 .with_json_body(&body)
@@ -4993,14 +5028,14 @@ mod tests {
 
         // #2050: a verified client certificate is the caller's identity, so
         // no token (and no JWKS) is needed.
-        let mut with_cert = SbiRequest::post("/eecs-serviceprovisioning/v1/provisioning-requests")
+        let mut with_cert = SbiRequest::post("/eecs-serviceprovisioning/v1/request")
             .with_json_body(&serde_json::json!({ "eecId": "eec-1" }))
             .expect("serialize");
         with_cert.peer_cert_nf_instance_id = Some("20500000-0000-4000-8000-0000000000e1".into());
         with_cert.peer_cert_nf_types = vec!["EES".into()];
         let resp = block_on(ees_sbi_request_handler(with_cert));
         assert_eq!(
-            resp.status, 200,
+            resp.status, 204,
             "EDGE-4 provisioning must not be gated on an EES service scope"
         );
 
@@ -7129,55 +7164,6 @@ mod tests {
         auth::clear_auth_jwks();
     }
 
-    /// EEL-managed ACR (TS 29.558 §8.8): POST `EELACRReq` with an EAS
-    /// registered → 200 + INITIATED; missing `easCharacs` → 400.
-    #[test]
-    fn test_eel_acr_request_200_and_404() {
-        let _g = auth::GLOBAL_STATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        ees_context_init(512);
-        let sk = signing_key();
-        auth::set_auth_jwks(jwks_for(&sk, "k1"));
-
-        register_eas(&sk, "eel-t-eas.example.com", "AR");
-
-        // Valid EEL-managed ACR → 200; echoes the app-context store address.
-        have_eec("eec-eel-1", "imsi-eel-1", "eel-t-eas.example.com");
-        let body = r#"{
-            "ueId":"imsi-eel-1",
-            "easCharacs":[{"easId":"eel-t-eas.example.com"}],
-            "appCtxtStoreAddr":"https://store.example.com/ctx/eel-1"
-        }"#;
-        let req = SbiRequest::post("/eees-eel-acr/v1/request-eelacr")
-            .with_header("Authorization", bearer(&sk, "k1", "eees-eel-acr"))
-            .with_body(body, "application/json");
-        let resp = block_on(ees_sbi_request_handler(req));
-        assert_eq!(resp.status, 200);
-        let er: EELACRResp = serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        assert_eq!(
-            er.app_ctxt_store_addr.as_deref(),
-            Some("https://store.example.com/ctx/eel-1")
-        );
-
-        // Verify INITIATED state set by the EEL-managed flow (keyed by UE).
-        let state = ees_self()
-            .read()
-            .unwrap()
-            .acr_find(Some("imsi-eel-1"), None)
-            .unwrap();
-        assert_eq!(state.status, Some(acr::AcrStatus::Initiated));
-
-        // Missing easCharacs → 400.
-        let bad = r#"{"ueId":"imsi-eel-1"}"#;
-        let req = SbiRequest::post("/eees-eel-acr/v1/request-eelacr")
-            .with_header("Authorization", bearer(&sk, "k1", "eees-eel-acr"))
-            .with_body(bad, "application/json");
-        assert_eq!(block_on(ees_sbi_request_handler(req)).status, 400);
-
-        auth::clear_auth_jwks();
-    }
-
     /// ACR status update (TS 29.558 §8.9): POST `ACRUpdateData` with `easId` +
     /// `actResultInfo` → 204; missing `easId` → 400; no status attribute → 400.
     #[test]
@@ -7605,7 +7591,7 @@ mod tests {
         // Spec body → 201 + Location (the resource self link).
         let body = concat!(
             r#"{"easId":"eas1.example.com","#,
-            r#""eventSubscs":[{"event":"UP_PATH_CHG","appGrpId":"grp-1"}],"#,
+            r#""eventSubscs":[{"event":"ACT_START_STOP"}],"#,
             r#""notificationDestination":"http://eec/acr-mgnt/cb"}"#
         );
         let req = SbiRequest::post("/eees-acrmgntevent/v1/subscriptions")
@@ -7619,7 +7605,7 @@ mod tests {
         let created: AcrMgntEventsSubscription =
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
         assert_eq!(created.eas_id, "eas1.example.com");
-        assert_eq!(created.event_subscs[0].event, "UP_PATH_CHG");
+        assert_eq!(created.event_subscs[0].event, "ACT_START_STOP");
         assert_eq!(created.self_.as_deref(), Some(loc.as_str()));
 
         // GET collection → 200 array (spec HAS GetACRMngEventSubscrs).
@@ -7651,12 +7637,12 @@ mod tests {
             "http://eec/acr-mgnt/cb-patched"
         );
         assert_eq!(patched.eas_id, "eas1.example.com");
-        assert_eq!(patched.event_subscs[0].event, "UP_PATH_CHG");
+        assert_eq!(patched.event_subscs[0].event, "ACT_START_STOP");
 
         // PUT full-replace → 200 with new eventSubscs.
         let update = concat!(
             r#"{"easId":"eas1.example.com","#,
-            r#""eventSubscs":[{"event":"ACR_MONITORING"}],"#,
+            r#""eventSubscs":[{"event":"ACR_SELECTION"}],"#,
             r#""notificationDestination":"http://eec/acr-mgnt/cb2"}"#
         );
         let req = SbiRequest::put(format!("/eees-acrmgntevent/v1/subscriptions/{id}"))
@@ -7667,7 +7653,7 @@ mod tests {
         let updated: AcrMgntEventsSubscription =
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
         assert_eq!(updated.notification_destination, "http://eec/acr-mgnt/cb2");
-        assert_eq!(updated.event_subscs[0].event, "ACR_MONITORING");
+        assert_eq!(updated.event_subscs[0].event, "ACR_SELECTION");
         assert_eq!(updated.self_.as_deref(), Some(loc.as_str()));
 
         // DELETE → 204; second DELETE → 404.
@@ -8542,14 +8528,14 @@ mod tests {
         // A supported scenario is selected and echoed back.
         let resp = post(
             r#"{"reqType":"ACR_SCENARIO_SELECTION_REQUEST",
-                "selAcrScenarios":["EEL_MANAGED_ACR","SOURCE_EES_EXECUTED"]}"#,
+                "selAcrScenarios":["SOURCE_EAS_DECIDED","SOURCE_EES_EXECUTED"]}"#,
         );
         assert_eq!(resp.status, 200);
         let body: capabilities::EasInfoProvResp =
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
         assert_eq!(
             body.sel_acr_scenario_list.as_deref(),
-            Some(&["EEL_MANAGED_ACR".to_string()][..]),
+            Some(&["SOURCE_EAS_DECIDED".to_string()][..]),
             "the unsupported SOURCE_EES_EXECUTED must be dropped, not echoed"
         );
 
@@ -10904,7 +10890,7 @@ mod tests {
                 ACRMGNTEVENT_SUBSCRIPTIONS_PATH,
                 auth::SCOPE_ACRMGNTEVENT,
                 format!(
-                    r#"{{"easId":"{eas}","eventSubscs":[{{"event":"UP_PATH_CHG","appGrpId":"g"}}],
+                    r#"{{"easId":"{eas}","eventSubscs":[{{"event":"ACT_START_STOP"}}],
                         "notificationDestination":"{cb}/acrmgnt"}}"#
                 ),
             ),

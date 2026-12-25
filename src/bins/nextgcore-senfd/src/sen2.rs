@@ -130,13 +130,17 @@ const VERDICTS: [&str; 3] = ["PASS", "FAIL", "UNKNOWN"];
 /// Whether the SenF wants sensing data at a time (ms since the epoch).
 pub type Wanted = Arc<dyn Fn(i64) -> bool + Send + Sync>;
 
+/// Those of the given SenEs that cover a requested area at a time; `None` when
+/// no area is known. Called with the SEN2 lock held.
+pub type Covering = Arc<dyn Fn(i64, &[SenE]) -> Option<BTreeSet<String>> + Send + Sync>;
+
 /// §3.3: the idle expiry for a session reporting every `period_ms`.
 pub fn idle_expiry_ms(period_ms: u64) -> i64 {
     MIN_IDLE_EXPIRY_MS.max(i64::try_from(period_ms.saturating_mul(3)).unwrap_or(i64::MAX))
 }
 
 /// The keys of `senf.sen2`.
-const CONFIG_KEYS: [&str; 2] = ["sene_ids", "capture_path"];
+const CONFIG_KEYS: [&str; 3] = ["sene_ids", "sene_identities", "capture_path"];
 
 /// `senf.sen2`, checked: a mapping of [`CONFIG_KEYS`] only, so a misspelt key
 /// fails start-up.
@@ -197,7 +201,77 @@ pub fn allow_list_from_root(root: &serde_yaml::Value) -> Result<Option<HashSet<S
     Ok(Some(ids))
 }
 
+/// `senf.sen2.sene_identities`: for each `seneId`, the verified identity that
+/// may use it ([`caller_identities`]). `None` when absent. With it, a `seneId`
+/// it does not name may not set up.
+pub fn identities_from_root(
+    root: &serde_yaml::Value,
+) -> Result<Option<HashMap<String, String>>, String> {
+    const KEY: &str = "senf.sen2.sene_identities";
+    let Some(map) = config(root)?.and_then(|c| c.get("sene_identities")) else {
+        return Ok(None);
+    };
+    let map = map
+        .as_mapping()
+        .ok_or_else(|| format!("{KEY} must be a mapping of seneId to identity"))?;
+    let mut out = HashMap::with_capacity(map.len());
+    for (k, v) in map {
+        let id = k
+            .as_str()
+            .filter(|s| sen2_check::is_sene_id(s))
+            .ok_or_else(|| format!("{KEY}: a key is not a seneId (1-64 of [A-Za-z0-9._-])"))?;
+        let identity = v
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("{KEY}.{id} must be a non-empty string"))?;
+        out.insert(id.to_string(), identity.to_string());
+    }
+    Ok(Some(out))
+}
+
+/// Whether the SenE configuration may start senfd: under the production SBI
+/// profile the identity of every SenE is configured, and a `seneId` allowed by
+/// `sene_ids` always has one once `sene_identities` is given (#3102).
+pub fn check_identities(
+    allowed: Option<&HashSet<String>>,
+    identities: Option<&HashMap<String, String>>,
+    production: bool,
+) -> Result<(), String> {
+    let Some(identities) = identities else {
+        return if production {
+            Err(
+                "senf.sen2.sene_identities is required under the production SBI profile: it maps \
+                 each seneId to the token subject or certificate identity of its gNB"
+                    .into(),
+            )
+        } else {
+            Ok(())
+        };
+    };
+    match allowed.and_then(|a| a.iter().find(|id| !identities.contains_key(*id))) {
+        Some(id) => Err(format!(
+            "senf.sen2.sene_ids allows {id}, which senf.sen2.sene_identities does not name"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The identities of the caller this process verified, the strongest first:
+/// the access token's subject, then the client certificate's NF instance id,
+/// URI SANs and DNS SANs. Empty without a token and a client certificate.
+fn caller_identities(req: &SbiRequest) -> impl Iterator<Item = &str> {
+    req.oauth2_subject
+        .iter()
+        .chain(&req.peer_cert_nf_instance_id)
+        .chain(&req.peer_cert_uri_sans)
+        .chain(&req.peer_cert_dns_sans)
+        .map(String::as_str)
+}
+
 struct Session {
+    /// The verified identity that set the session up; `None` when the caller
+    /// had none (the development profile without tokens).
+    owner: Option<String>,
     /// The SenE as its setup described it: the tracker's view of it.
     sene: SenE,
     /// The last accepted request.
@@ -261,6 +335,9 @@ pub struct Sen2 {
     clock: Clock,
     wanted: Wanted,
     allowed: Option<HashSet<String>>,
+    /// `senf.sen2.sene_identities`.
+    identities: Option<HashMap<String, String>>,
+    covering: Covering,
     state: Mutex<State>,
     refusals: Refusals,
     setups: AtomicU64,
@@ -282,7 +359,7 @@ pub struct Sen2 {
     /// The active set as last decided, for readers outside the SEN2 lock.
     active_set: Arc<ActiveSet>,
     /// Selection changes, by [`Reason`] (in [`Reason::ALL`] order).
-    transitions: [AtomicU64; 5],
+    transitions: [AtomicU64; Reason::ALL.len()],
 }
 
 impl Sen2 {
@@ -296,6 +373,8 @@ impl Sen2 {
             clock,
             wanted,
             allowed,
+            identities: None,
+            covering: Arc::new(|_, _| None),
             state: Mutex::default(),
             refusals: Refusals::new("SEN2", &CAUSES),
             setups: AtomicU64::new(0),
@@ -326,6 +405,19 @@ impl Sen2 {
         self
     }
 
+    /// Which verified identity each `seneId` belongs to
+    /// ([`identities_from_root`]).
+    pub fn with_identities(mut self, identities: Option<HashMap<String, String>>) -> Self {
+        self.identities = identities;
+        self
+    }
+
+    /// Which SenEs cover a requested area, for [`Mode::Coverage`].
+    pub fn with_covering(mut self, covering: Covering) -> Self {
+        self.covering = covering;
+        self
+    }
+
     /// Publish the active set into `set` (`main` shares it with validation,
     /// whose phase it is, nextgsim#469 C5b2c).
     pub fn with_active_set(mut self, set: Arc<ActiveSet>) -> Self {
@@ -352,6 +444,8 @@ impl Sen2 {
             .filter(|s| !s.expired(now))
             .map(|s| s.sene.clone())
             .collect();
+        // Sen2.state → Nsenf's subscriptions, in the order, as `directive` does.
+        let covering = (self.covering)(now, &senes);
         let mut changes = st.selection.set_senes(senes);
         // Sen2.state → Tracking.inner, in the order.
         let targets: Vec<Target> = self
@@ -364,7 +458,10 @@ impl Sen2 {
                 velocity_enu_mps: o.velocity_enu_mps,
             })
             .collect();
-        changes.extend(st.selection.update(t_ms, &targets));
+        changes.extend(
+            st.selection
+                .update_covering(t_ms, &targets, covering.as_ref()),
+        );
         // Sen2.state → the published set (a leaf), so sets publish in the
         // order they were decided.
         self.active_set.set(st.selection.state());
@@ -637,6 +734,34 @@ impl Sen2 {
         });
     }
 
+    /// Step 4, first part: the caller may use `sene_id` (#3102). With
+    /// `sene_identities` it is the identity configured for it; without, a live
+    /// session that a verified identity set up answers that identity only.
+    /// Before the rate, so another caller spends none of the SenE's tokens.
+    fn caller(&self, st: &State, sene_id: &str, req: &SbiRequest) -> Result<(), Refusal> {
+        let owner = match &self.identities {
+            Some(map) => match map.get(sene_id) {
+                Some(identity) => Some(identity),
+                None => {
+                    return Err(Refusal::new(
+                        403,
+                        "SENE_NOT_ALLOWED",
+                        format!("seneId {sene_id} may not set up"),
+                    ))
+                }
+            },
+            None => st.sessions.get(sene_id).and_then(|s| s.owner.as_ref()),
+        };
+        match owner {
+            Some(o) if !caller_identities(req).any(|i| i == o) => Err(Refusal::new(
+                403,
+                "SENE_NOT_ALLOWED",
+                format!("seneId {sene_id} belongs to another caller"),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// Step 4: take a token from `sene_id`'s bucket.
     fn rate(&self, st: &mut State, sene_id: &str, now_ms: i64) -> Result<(), Refusal> {
         if !st.buckets.contains_key(sene_id) && st.buckets.len() >= MAX_BUCKETS {
@@ -696,6 +821,7 @@ impl Sen2 {
         let id = msg.sene_id;
         let mut st = self.state();
         self.expire(&mut st, now);
+        self.caller(&st, id, req)?;
         self.rate(&mut st, id, now)?;
         if self.allowed.as_ref().is_some_and(|a| !a.contains(id)) {
             return Err(Refusal::new(
@@ -753,6 +879,7 @@ impl Sen2 {
                 position_enu_m: msg.position_enu_m,
                 sensing_range_m: msg.sensing_range_m,
             },
+            owner: caller_identities(req).next().map(str::to_string),
             last_ms: now,
             active: false,
             accepted: BTreeSet::new(),
@@ -777,6 +904,7 @@ impl Sen2 {
         let id = msg.sene_id;
         let mut st = self.state();
         self.expire(&mut st, now);
+        self.caller(&st, id, req)?;
         self.rate(&mut st, id, now)?;
         let selected = st.selection.selects(id);
         let s = st.sessions.get_mut(id).ok_or_else(|| {
@@ -2492,5 +2620,179 @@ mod tests {
         let r = rig();
         let _held = r.tracking.inner();
         r.sen2.select();
+    }
+
+    /// #3100, through the SEN2 reports and an Nsenf subscription: two objects
+    /// in one requested area, the second appearing in front of another SenE
+    /// once the first is tracked. By coverage both are tracked and a SenE far
+    /// from the area is idle; by tracked objects (the demos) the second is
+    /// never seen.
+    #[test]
+    fn a_second_object_in_a_requested_area_is_found_3100() {
+        for (mode, objects) in [(Mode::Coverage, 2), (Mode::Dynamic, 1)] {
+            let mut r = rig_mode(None, mode);
+            let n = crate::nsenf::Nsenf::new(
+                crate::authz::tests::authorizer(),
+                Arc::new(|| NOW_MS),
+                crate::notify::Notifier::new(crate::notify::tests::recording(204).0),
+            )
+            .with_sensing(
+                r.tracking.clone(),
+                crate::geo::GeoOrigin {
+                    lat_deg: 50.005,
+                    lon_deg: 10.005,
+                    height_m: 0.0,
+                },
+            );
+            let sub = SbiRequest::post("/nsenf-sensing/v1/subscriptions").with_body(
+                crate::subscription::tests::s_p().to_string(),
+                "application/json",
+            );
+            assert_eq!(n.handle(&sub).unwrap().status, 201);
+            r.sen2 = r
+                .sen2
+                .with_covering(Arc::new(move |now, senes| n.covering(now, senes)));
+            r.want.store(true, Ordering::SeqCst);
+            set_up(&r);
+            set_up_at(&r, "gnb-far", 200.0);
+            set_up_at(&r, "gnb-out", 5_000.0);
+            for seq in 0..40u64 {
+                let now = NOW_MS + 100 * seq as i64;
+                r.now.store(now, Ordering::SeqCst);
+                for id in ["gnb-west", "gnb-far", "gnb-out"] {
+                    let mut v = report(seq, 0);
+                    v["seneId"] = json!(id);
+                    v["tMs"] = json!(now);
+                    // West's object from the start, far's from 2 s.
+                    if id == "gnb-west" || (id == "gnb-far" && seq >= 20) {
+                        // The same offset from each of the two SenEs.
+                        v["detections"] = json!([west_detection_of([-20.0, 30.0, 40.0])]);
+                    }
+                    ok(&r.report(&v));
+                }
+                r.sen2.tick(|| ());
+            }
+            let t = crate::tracking::clock_ms(r.now.load(Ordering::SeqCst));
+            assert_eq!(r.tracking.objects(t).len(), objects, "{mode:?}");
+            let out = poll(&r, "gnb-out", 40);
+            assert_eq!(out["state"], "IDLE", "{mode:?}");
+        }
+    }
+
+    /// `v` on `path` from a caller whose verified token subject is `subject`.
+    fn post_as(r: &Rig, path: &str, v: &Value, subject: Option<&str>) -> SbiResponse {
+        let mut req = SbiRequest::post(path).with_body(v.to_string(), "application/json");
+        req.oauth2_subject = subject.map(String::from);
+        r.sen2.handle(&req).expect("a SEN2 path")
+    }
+
+    /// #3102: a session belongs to the verified identity that set it up.
+    /// Another one, or a caller without any, can neither report nor replace
+    /// it, and spends none of its request rate; the owner can set up again.
+    #[test]
+    fn a_session_answers_the_identity_that_set_it_up_3102() {
+        let r = rig();
+        let setup = fixture("setup-request.json");
+        ok(&post_as(&r, SETUP, &setup, Some("gnb-1")));
+        ok(&post_as(&r, REPORTS, &report(0, 1), Some("gnb-1")));
+        for other in [Some("af-1"), None] {
+            for _ in 0..30 {
+                for (path, v) in [(SETUP, &setup), (REPORTS, &report(1, 1))] {
+                    let resp = post_as(&r, path, v, other);
+                    assert_eq!(refusal(&resp), (403, "SENE_NOT_ALLOWED".into(), None));
+                    let said = json(&resp).to_string();
+                    assert!(!said.contains("gnb-1"), "the owner is not named: {said}");
+                }
+            }
+        }
+        // `seq` 1 was not consumed: the session is the same one.
+        ok(&post_as(&r, REPORTS, &report(1, 1), Some("gnb-1")));
+        assert_eq!(
+            refusal(&post_as(&r, REPORTS, &report(0, 1), Some("gnb-1"))).1,
+            "DUPLICATE_SEQ"
+        );
+        ok(&post_as(&r, SETUP, &setup, Some("gnb-1")));
+        ok(&post_as(&r, REPORTS, &report(0, 1), Some("gnb-1")));
+        // Once it has expired the name is free again.
+        r.advance(MIN_IDLE_EXPIRY_MS);
+        ok(&post_as(&r, SETUP, &setup, Some("gnb-2")));
+    }
+
+    /// #3102: without tokens or client certificates (the development profile)
+    /// a session has no owner, and setup, report and a new setup work.
+    #[test]
+    fn a_session_without_an_identity_works_as_before_3102() {
+        let r = rig();
+        set_up(&r);
+        ok(&r.report(&report(0, 1)));
+        set_up(&r);
+        ok(&post_as(&r, REPORTS, &report(0, 1), Some("gnb-1")));
+    }
+
+    /// #3102: with `sene_identities` a `seneId` is its configured identity's
+    /// alone, by token subject or by client certificate; one it does not name
+    /// may not set up.
+    #[test]
+    fn a_sene_id_is_its_configured_identitys_alone_3102() {
+        let mut r = rig();
+        r.sen2 = r.sen2.with_identities(Some(HashMap::from([(
+            "gnb-west".to_string(),
+            "gnb1.ran.example".to_string(),
+        )])));
+        let setup = fixture("setup-request.json");
+        for other in [Some("af-1"), None] {
+            assert_eq!(refusal(&post_as(&r, SETUP, &setup, other)).0, 403);
+            assert_eq!(refusal(&post_as(&r, REPORTS, &report(0, 0), other)).0, 403);
+        }
+        ok(&post_as(&r, SETUP, &setup, Some("gnb1.ran.example")));
+        // The same identity from its certificate, whatever its token says.
+        let mut req =
+            SbiRequest::post(REPORTS).with_body(report(0, 0).to_string(), "application/json");
+        req.oauth2_subject = Some("some-instance".into());
+        req.peer_cert_dns_sans = vec!["gnb1.ran.example".into()];
+        ok(&r.sen2.handle(&req).unwrap());
+        let mut other = setup.clone();
+        other["seneId"] = json!("gnb-east");
+        assert_eq!(
+            refusal(&post_as(&r, SETUP, &other, Some("gnb1.ran.example"))),
+            (403, "SENE_NOT_ALLOWED".into(), None)
+        );
+    }
+
+    /// `sene_identities` is checked at start-up, and required under the
+    /// production profile.
+    #[test]
+    fn the_sene_identities_are_read_and_checked_3102() {
+        let read = |y: &str| {
+            identities_from_root(
+                &serde_yaml::from_str(&format!("senf: {{sen2: {{{y}}}}}")).unwrap(),
+            )
+        };
+        assert_eq!(read(""), Ok(None));
+        let one = read("sene_identities: {a: id-a}").unwrap();
+        assert_eq!(one, Some(HashMap::from([("a".into(), "id-a".into())])));
+        for bad in [
+            "sene_identities: [a]",
+            "sene_identities: {\"a b\": id}",
+            "sene_identities: {a: \"\"}",
+            "sene_identities: {a: 7}",
+            "sene_identities: {a: }",
+        ] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+        let allowed = |v: &[&str]| Some(v.iter().map(|s| s.to_string()).collect::<HashSet<_>>());
+        let check = |a: Option<HashSet<String>>, i: &Option<HashMap<_, _>>, production| {
+            check_identities(a.as_ref(), i.as_ref(), production)
+        };
+        assert_eq!(check(None, &None, false), Ok(()));
+        assert_eq!(check(allowed(&["a"]), &None, false), Ok(()));
+        assert!(check(allowed(&["a"]), &None, true)
+            .unwrap_err()
+            .contains("sene_identities is required"));
+        for production in [true, false] {
+            assert_eq!(check(None, &one, production), Ok(()));
+            assert_eq!(check(allowed(&["a"]), &one, production), Ok(()));
+            assert!(check(allowed(&["a", "b"]), &one, production).is_err());
+        }
     }
 }

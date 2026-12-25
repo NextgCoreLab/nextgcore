@@ -161,6 +161,19 @@ fn parse(req: &SbiRequest) -> Result<Value, Box<SbiResponse>> {
     Ok(profile)
 }
 
+/// Refuse a profile of another NF instance than the verified consumer `owner`. The
+/// `nwdafId` or `adrfId` is the NF "which registers data collection profile" (TS 23.288
+/// §6.2.6.3.6). A set is not compared: the DCCF collects nothing from a set.
+fn refuse_other_holder(
+    owner: Option<&str>,
+    profile: &StoredProfile,
+    req: &SbiRequest,
+    what: &str,
+) -> Option<SbiResponse> {
+    owner?;
+    refuse_non_owner(Some(profile.nf_instance()?), req, what)
+}
+
 /// `POST /data-collection-profiles`: Ndccf_ContextManagement_Register.
 pub fn handle_register(req: &SbiRequest) -> SbiResponse {
     let owner = match owner_for_new_resource(req, "data collection profile register") {
@@ -172,7 +185,12 @@ pub fn handle_register(req: &SbiRequest) -> SbiResponse {
         Err(refused) => return *refused,
     };
     let id = uuid::Uuid::new_v4().to_string();
-    if !store().insert(&id, StoredProfile::new(owner, profile.clone())) {
+    let stored = StoredProfile::new(owner.clone(), profile.clone());
+    let what = "data collection profile register";
+    if let Some(refused) = refuse_other_holder(owner.as_deref(), &stored, req, what) {
+        return refused;
+    }
+    if !store().insert(&id, stored) {
         log::warn!("[DCCF] no place for another data collection profile");
         return send_error(
             507,
@@ -207,7 +225,12 @@ pub fn handle_update(id: &str, req: &SbiRequest) -> SbiResponse {
         Err(refused) => return *refused,
     };
     if let Some(stored) = store.profiles.get_mut(id) {
-        *stored = StoredProfile::new(stored.owner.take(), profile.clone());
+        let new = StoredProfile::new(stored.owner.clone(), profile.clone());
+        let what = "data collection profile update";
+        if let Some(refused) = refuse_other_holder(new.owner.as_deref(), &new, req, what) {
+            return refused;
+        }
+        *stored = new;
     }
     SbiResponse::ok()
         .with_json_body(&profile)
