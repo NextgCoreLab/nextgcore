@@ -26,7 +26,9 @@ use mongodb::options::{
 use mongodb::results::{DeleteResult, InsertOneResult, UpdateResult};
 use mongodb::IndexModel;
 
-use crate::mongoc::{bound_store_timeouts, DbiError, DbiResult, STORE_DEFAULT_TIMEOUT};
+use crate::mongoc::{
+    bound_store_timeouts, parse_db_uri, uri_error, DbiError, DbiResult, STORE_DEFAULT_TIMEOUT,
+};
 
 /// What a call may take on top of the server selection.
 const CALL_MARGIN: Duration = Duration::from_secs(1);
@@ -93,8 +95,8 @@ fn within<T>(
 
 /// The time limit of a call: `socketTimeoutMS` of the URI, else 1 s more than the server
 /// selection may take, 2 s when the URI sets neither.
-fn call_limit(uri: &str) -> DbiResult<Duration> {
-    let uri = ConnectionString::parse(uri)?;
+pub(crate) fn call_limit(uri: &str) -> DbiResult<Duration> {
+    let uri = ConnectionString::parse(uri).map_err(|e| uri_error(uri, e))?;
     // For MongoDB 0 is "no limit", which a caller here never has.
     let set = uri.socket_timeout.filter(|t| !t.is_zero());
     Ok(set.unwrap_or_else(|| {
@@ -153,13 +155,13 @@ impl Store {
     }
 
     /// As [`Self::connect`], but look for a server for up to `selection` when the URI has no
-    /// `serverSelectionTimeoutMS`.
+    /// `serverSelectionTimeoutMS`. No error holds a part of the URI's credentials.
     pub fn connect_within(uri: &str, selection: Duration) -> DbiResult<Self> {
         if uri.is_empty() {
             return Err(DbiError::NoDbUri);
         }
         let limit = call_limit(uri)?;
-        let mut first = ClientOptions::parse(uri)?;
+        let mut first = parse_db_uri(uri)?;
         let mut options = first.clone();
         bound_store_timeouts(&mut options);
         let selection = *first.server_selection_timeout.get_or_insert(selection);
@@ -287,8 +289,11 @@ impl Collection {
     }
 
     /// Add one to the number `field` of the document `id`, which is made if needed, and give
-    /// the new number. No two calls get the same.
-    pub fn next_number(&self, id: &str, field: &str) -> DbiResult<i64> {
+    /// the new number, which is above `used` too. No two calls get the same.
+    pub fn next_number(&self, id: &str, field: &str, used: i64) -> DbiResult<i64> {
+        let (this, raise) = (doc! { "_id": id }, doc! { "$max": { field: used } });
+        let upsert = UpdateOptions::builder().upsert(true).build();
+        self.update_one(this, raise, upsert)?;
         let options = FindOneAndUpdateOptions::builder()
             .upsert(true)
             .return_document(ReturnDocument::After)

@@ -55,9 +55,14 @@ fn matches(document: &Document, query: &Document) -> bool {
     })
 }
 
+/// The answers a starting AMF needs from a store without documents.
 fn a_run_number(command: &Document) -> Option<Document> {
-    let asks = command.contains_key("findAndModify");
-    asks.then(|| doc! { "ok": 1, "value": { "_id": "runs", "last": 1_i64 } })
+    Documents::default().run(command)
+}
+
+/// Whether `command` raises the counter of the runs.
+fn raises_runs(command: &Document) -> bool {
+    command.get_str("update") == Ok("amf_ue_context_runs")
 }
 
 impl Documents {
@@ -88,6 +93,13 @@ impl Documents {
             let last = self.1.fetch_add(1, Ordering::SeqCst) + 1;
             return Some(doc! { "ok": 1, "value": { "_id": "runs", "last": last } });
         }
+        if raises_runs(command) {
+            let update = command.get_array("updates").unwrap()[0].as_document();
+            let raise = update.unwrap().get_document("u").unwrap();
+            let used = raise.get_document("$max").unwrap().get_i64("last").unwrap();
+            self.1.fetch_max(used, Ordering::SeqCst);
+            return Some(doc! { "ok": 1, "n": 1, "nModified": 1 });
+        }
         let mut documents = self.0.lock().unwrap();
         let first = |of: &str| {
             let all = command.get_array(of).ok()?;
@@ -95,11 +107,15 @@ impl Documents {
         };
         if command.contains_key("find") {
             let filter = command.get_document("filter").unwrap();
-            let found: Vec<Bson> = documents
-                .values()
-                .filter(|d| matches(d, filter))
-                .map(|d| Bson::Document(d.clone()))
-                .collect();
+            let mut found: Vec<Document> = documents.values().cloned().collect();
+            found.retain(|d| matches(d, filter));
+            if let Ok(sort) = command.get_document("sort") {
+                assert_eq!(*sort, doc! { "run": -1 });
+                found.sort_by_key(|d| std::cmp::Reverse(d.get_i64("run").ok()));
+            }
+            if command.contains_key("limit") {
+                found.truncate(1);
+            }
             return Some(doc! { "ok": 1, "cursor": {
             "id": 0_i64, "ns": "nextgcore.amf_ue_contexts", "firstBatch": found } });
         }
@@ -239,7 +255,7 @@ async fn a_claim_without_an_answer_is_read_again_3164() {
     let documents = Documents::with(&rec);
     let (held, does) = (Arc::clone(&documents), Arc::clone(&done));
     let store = FakeMongo::start(move |command| {
-        let claims = command.contains_key("updates");
+        let claims = command.contains_key("updates") && !raises_runs(command);
         if claims && !does.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_secs(60));
         }
@@ -275,6 +291,48 @@ async fn a_claim_without_an_answer_is_read_again_3164() {
     peer.attach_ue_context_store(Arc::clone(&backend) as Arc<dyn UeContextBackend>);
     store_now(&mut peer).await;
     assert!(documents.get(supi).is_none(), "the next AMF can store it");
+}
+
+/// The counter of the runs is lost, the documents are not: the next process still replaces
+/// what the ones before wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_run_counter_does_not_go_back_3164() {
+    let supi = "imsi-001010000316499";
+    let (mut rec, _, _) = a_record(0x3164_0099, supi).await;
+    rec.amf_instance_id = HERE.to_string();
+    let documents = Documents::with(&rec);
+    {
+        let mut held = documents.0.lock().unwrap();
+        let seventh = doc! { "run": 7_i64, "seq": 40_i64 };
+        held.get_mut(supi).unwrap().extend(seventh);
+        // Of another UE, whose run is lower, and one without a number.
+        held.insert("a".into(), doc! { "_id": "a", "run": 3_i64 });
+        held.insert("b".into(), doc! { "_id": "b" });
+    }
+    let does = Arc::clone(&documents);
+    let store = FakeMongo::start(move |command| does.run(command));
+    let uri = store.uri(LIMITS);
+    let connect = move || {
+        let backend = MongoBackend::connect(&uri).unwrap();
+        rec.security.dl_count = 700;
+        assert_eq!(backend.put(&rec), Ok(Written::Stored));
+        let loaded = backend.load(HERE).unwrap();
+        assert_eq!(loaded[0].security.dl_count, 700, "it is stored");
+    };
+    tokio::task::spawn_blocking(connect).await.unwrap();
+    assert_eq!(documents.get(supi).unwrap().get_i64("run"), Ok(8));
+}
+
+/// The error of a store whose URI is malformed goes to the log, and holds no part of the
+/// password.
+#[test]
+fn no_error_of_the_store_holds_its_password_3164() {
+    for uri in ["mongodb://u:pw1/pw2@h", "mongodb://u:12/pw2@h"] {
+        let e = MongoBackend::connect(uri).err().expect("malformed");
+        assert!(!e.contains("pw") && !e.contains("12"), "{e}");
+        let e = nextgcore_dbi::Store::connect(uri).unwrap_err();
+        assert!(matches!(e, nextgcore_dbi::DbiError::InvalidDbUri), "{e:?}");
+    }
 }
 
 /// A write that got no answer is done after newer ones: it changes nothing. So a restart
@@ -317,6 +375,7 @@ async fn a_write_done_late_does_not_replace_a_newer_one_3164() {
         .commands()
         .into_iter()
         .filter(|c| c.contains_key("updates") || c.contains_key("deletes"))
+        .filter(|c| !raises_runs(c))
         .collect();
     let count = || {
         let record = documents.get(supi).unwrap();

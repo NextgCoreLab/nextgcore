@@ -135,12 +135,24 @@ pub fn masked_db_uri(db_uri: &str) -> String {
 /// Parse `db_uri`. The error never holds a part of its credentials
 /// ([`DbiError::InvalidDbUri`]).
 pub fn parse_db_uri(db_uri: &str) -> DbiResult<ClientOptions> {
-    ClientOptions::parse(db_uri).map_err(|e| match *e.kind {
+    let options = ClientOptions::parse(db_uri).map_err(|e| uri_error(db_uri, e))?;
+    // The driver takes `mongodb://u:123/pw@h` for the port 123 of the host `u`. Each error of
+    // the connection would then name a part of the password.
+    let before_options = db_uri.split('?').next().unwrap_or_default();
+    if options.credential.is_none() && before_options.contains('@') {
+        return Err(DbiError::InvalidDbUri);
+    }
+    Ok(options)
+}
+
+/// What a caller gets to see of the driver's error for `db_uri`.
+pub(crate) fn uri_error(db_uri: &str, e: mongodb::error::Error) -> DbiError {
+    match *e.kind {
         mongodb::error::ErrorKind::InvalidArgument { .. } if db_uri.contains('@') => {
             DbiError::InvalidDbUri
         }
         _ => e.into(),
-    })
+    }
 }
 
 /// Connect to `db_uri` and ping it. The global lock is not taken: every read of the
@@ -382,13 +394,17 @@ mod tests {
             ("mongodb://u:pw1?pw2@h/db", "mongodb://***@h/db"),
             ("mongodb://u:pw1://pw2@h/db", "mongodb://***@h/db"),
             ("u:pw1://pw2@h/db", "***@h/db"),
+            ("mongodb://u:12/pw2@h", "mongodb://***@h"),
             (
                 "mongodb://h1,h2/db?tls=true&tlsCertificateKeyFilePassword=pw1",
                 "mongodb://h1,h2/db",
             ),
         ] {
             assert_eq!(masked_db_uri(uri), masked, "{uri}");
-            if let Err(e) = parse_db_uri(uri) {
+            for e in [parse_db_uri(uri).err(), crate::store::call_limit(uri).err()]
+                .into_iter()
+                .flatten()
+            {
                 let text = format!("{e} {e:?}");
                 assert!(!text.contains("pw"), "{uri}: {text}");
                 assert!(e.is_invalid_uri(), "{uri}: {text}");

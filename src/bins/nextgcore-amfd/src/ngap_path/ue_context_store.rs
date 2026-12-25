@@ -84,7 +84,7 @@ use crate::context::{
     UeNetworkCapability, UeSecurityCapability,
 };
 use nextgcore_dbi::mongodb::bson::{doc, from_bson, to_bson, Bson, DateTime, Document};
-use nextgcore_dbi::mongodb::options::ReplaceOptions;
+use nextgcore_dbi::mongodb::options::{FindOneOptions, ReplaceOptions};
 use nextgcore_dbi::{Collection, DbiError, Store};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -334,7 +334,8 @@ fn holds(rec: &StoredUeContext, (set, pointer, tmsi): STmsi) -> bool {
 ///
 /// Each call ends in time (`nextgcore_dbi::store`). A write without an answer may still be
 /// done later, after newer ones (#3164). So each document has the `run` of the AMF process
-/// that wrote it, a number that grows with each start, and the `seq` of that write. A write or
+/// that wrote it, a number that grows with each start and is above that of every document,
+/// and the `seq` of that write. A write or
 /// delete changes only what an earlier run wrote, or this one before.
 ///
 /// Such a write could also bring back a UE that was deleted meanwhile. For `MAX_LATE` after a
@@ -371,6 +372,17 @@ impl Late {
     }
 }
 
+/// The highest `run` in `collection`. The counter of the runs can be lost without it: a
+/// process that started again at 1 could replace nothing.
+fn highest_run(collection: &Collection) -> Result<i64, DbiError> {
+    let highest = FindOneOptions::builder()
+        .sort(doc! { "run": -1 })
+        .projection(doc! { "run": 1 })
+        .build();
+    let found = collection.find_one(doc! { "run": { "$ne": null } }, highest)?;
+    Ok(found.and_then(|d| d.get_i64("run").ok()).unwrap_or(0))
+}
+
 impl MongoBackend {
     /// Connect to `uri`. The database is the URI's (`mongodb://host/<db>`), else
     /// `nextgcore`, the UDR's. Blocking: run it off the async runtime.
@@ -389,6 +401,7 @@ impl MongoBackend {
                 "record.guti.tmsi": 1,
             },
             doc! { "amf_instance_id": 1 },
+            doc! { "run": -1 },
         ] {
             if let Err(e) = collection.create_index(keys) {
                 log::warn!("UE context store index not created: {e}");
@@ -397,7 +410,8 @@ impl MongoBackend {
         if let Err(e) = collection.expire("deleted_at", MAX_LATE) {
             log::warn!("UE context store index not created: {e}");
         }
-        let run = store.collection(RUNS).next_number("runs", "last");
+        let used = highest_run(&collection).map_err(|e| e.to_string())?;
+        let run = store.collection(RUNS).next_number("runs", "last", used);
         Ok(Self {
             collection,
             run: run.map_err(|e| e.to_string())?,

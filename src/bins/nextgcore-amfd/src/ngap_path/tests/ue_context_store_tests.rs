@@ -1934,6 +1934,18 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
     long.delete(&rec.supi, PEER).expect("delete");
     assert_eq!(long.owner(&rec.supi), Ok(None));
     assert_eq!(restarted.put(&changed), Ok(Written::Stored), "back again");
+
+    // The counter of the runs is lost. The next process still replaces the record.
+    let runs = nextgcore_dbi::Store::connect(&uri).expect("connects");
+    let runs = runs.collection("amf_ue_context_runs");
+    let lost = runs.delete_one(nextgcore_dbi::mongodb::bson::doc! { "_id": "runs" });
+    assert_eq!(lost.expect("deleted").deleted_count, 1);
+    let next = MongoBackend::connect(&uri).expect("connects");
+    let mut newer = changed.clone();
+    newer.security.dl_count += 1;
+    assert_eq!(next.put(&newer), Ok(Written::Stored));
+    let held = next.load(&rec.amf_instance_id).expect("load");
+    assert_eq!(held[0].security.dl_count, newer.security.dl_count);
 }
 
 /// Only a 5G-GUTI of a served GUAMI can bring its UE back to this AMF: a record whose
