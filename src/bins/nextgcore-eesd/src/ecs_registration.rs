@@ -22,7 +22,7 @@
 //!
 //! 1. **One POST and then give up.** A transient blip during startup dropped the
 //!    EES from the ECS registry permanently, with one `warn` line. Now retried with
-//!    capped exponential backoff.
+//!    capped exponential backoff for as long as the process runs (#3040).
 //! 2. **The refresh only ever PUT.** A 404 -- exactly what an ECS returns for a
 //!    resource it lost across a restart -- was logged and the loop kept PUTting to a
 //!    resource that no longer existed, forever. Now it re-POSTs and adopts the new
@@ -32,12 +32,14 @@
 //!    never match it. Both are now derived from live state on every POST and every
 //!    refresh.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use nextgcore_sbi::context::global_context;
 use serde::{Deserialize, Serialize};
 
-use crate::types::EndPoint;
+use crate::types::{EndPoint, ServiceArea};
 
 /// API name + version prefix for the ECS-side EES registration service.
 pub const ECS_API_PREFIX: &str = "eecs-eesregistration/v1";
@@ -53,35 +55,88 @@ pub fn ecs_registration_resource_path(registration_id: &str) -> String {
     format!("/{ECS_API_PREFIX}/registrations/{registration_id}")
 }
 
-/// TS 29.558 §8 `EESProfile` (subset) — the EES's own description.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// TS 29.558 §9.1.5.2.3 `EESProfile`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EesProfile {
-    /// EES identifier.
     pub ees_id: String,
-    /// EES service endpoint(s).
     pub end_pt: EndPoint,
-    /// Provider identifier (optional).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prov_id: Option<String>,
-    /// EAS application identifiers this EES serves (optional; populated as EASs
-    /// register).
+    /// The EASs that are registered at the EES, or are expected to be.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eas_ids: Option<Vec<String>>,
+    /// The ECSP that provides the EES.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prov_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub svc_area: Option<ServiceArea>,
+    /// The DNAIs of the EES.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_locs: Option<Vec<String>>,
+    /// The ACR scenarios of the EES. Absent: no service continuity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub svc_cont_supp: Option<Vec<String>>,
+    /// Whether an EEC has to register at the EES to use its services. Mandatory.
+    pub eec_reg_conf: bool,
+    /// Every other member, as received.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
 }
 
-/// TS 29.558 §8 `EESRegistration` (subset) — body of `CreateEESRegistration`.
+/// TS 29.558 §9.1.5.2.2 `EESRegistration`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EesRegistration {
-    /// EES profile (mandatory).
     pub ees_prof: EesProfile,
-    /// Registration expiration time (optional).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exp_time: Option<String>,
-    /// Supported features (optional).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supp_feat: Option<String>,
+}
+
+/// The config key, under the `ees:` block, of what this EES says about itself.
+pub const PROFILE_KEY: &str = "profile";
+
+/// `ees.profile`: the members of the `EESProfile` that the operator decides.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ProfileConfig {
+    /// `eecRegConf`. Default true: this EES acts for a UE only when the EEC of that UE
+    /// is registered here ([`crate::served`]).
+    pub eec_registration_required: bool,
+    pub provider_id: Option<String>,
+    pub dnais: Vec<String>,
+    /// A `ServiceArea`, with the member names of TS 29.558.
+    pub service_area: Option<ServiceArea>,
+}
+
+impl Default for ProfileConfig {
+    fn default() -> Self {
+        Self {
+            eec_registration_required: true,
+            provider_id: None,
+            dnais: Vec::new(),
+            service_area: None,
+        }
+    }
+}
+
+impl ProfileConfig {
+    /// From the config root. Absent or null: the default. Anything malformed fails start-up.
+    pub fn from_root(root: &serde_yaml::Value) -> Result<Self, String> {
+        crate::ecs_role::ees_block(root, PROFILE_KEY).map(Option::unwrap_or_default)
+    }
+}
+
+static PROFILE: RwLock<Option<ProfileConfig>> = RwLock::new(None);
+
+/// Publish `ees.profile`. Called once at start-up.
+pub fn set_profile(profile: ProfileConfig) {
+    *PROFILE.write().unwrap_or_else(|e| e.into_inner()) = Some(profile);
+}
+
+fn profile_config() -> ProfileConfig {
+    let set = PROFILE.read().unwrap_or_else(|e| e.into_inner());
+    set.clone().unwrap_or_default()
 }
 
 /// How long a registration this EES creates is valid for. The refresh loop runs at
@@ -175,14 +230,22 @@ pub fn ees_end_point(tls: bool, sbi_addr: &str, sbi_port: u16) -> EndPoint {
 
 /// Build the `EESRegistration` body the EES POSTs to the ECS.
 ///
+/// The operator's part comes from `ees.profile`.
 /// `easIds` and `expTime` are derived from live state, not left `None` (#107).
 pub fn build_ees_registration(ees_id: &str, end_pt: &EndPoint) -> EesRegistration {
+    let config = profile_config();
+    let scenarios = crate::capabilities::EES_SUPPORTED_ACR_SCENARIOS;
     EesRegistration {
         ees_prof: EesProfile {
             ees_id: ees_id.to_string(),
             end_pt: end_pt.clone(),
-            prov_id: None,
             eas_ids: current_eas_ids(),
+            prov_id: config.provider_id,
+            svc_area: config.service_area,
+            app_locs: Some(config.dnais).filter(|d| !d.is_empty()),
+            svc_cont_supp: Some(scenarios.iter().map(|s| s.to_string()).collect()),
+            eec_reg_conf: config.eec_registration_required,
+            other: serde_json::Map::new(),
         },
         exp_time: expiry_timestamp(),
         supp_feat: None,
@@ -207,48 +270,92 @@ pub(crate) fn parse_host_port(uri: &str) -> Option<(String, u16)> {
     }
 }
 
-/// Start EES self-registration toward the ECS.
+/// Whether the ECS holds a registration of this EES, as far as the last exchange says.
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// `ees_ecs_registered`, for `/metrics`.
+pub fn render_metrics() -> String {
+    format!(
+        "# HELP ees_ecs_registered 1 while the ECS holds the registration of this EES\n\
+         # TYPE ees_ecs_registered gauge\nees_ecs_registered {}\n",
+        u8::from(REGISTERED.load(Ordering::Relaxed))
+    )
+}
+
+/// The registration of this EES at its ECS, kept by a task for the life of the process.
+pub struct EcsRegistration {
+    ecs_uri: String,
+    registration_id: Arc<Mutex<Option<String>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Start EES self-registration toward the ECS (TS 29.558 §6.2.2.2). `None` without
+/// `ecs_uri`, or with one that is no URI.
 ///
-/// When `ecs_uri` is `None`, logs the built request and skips (no live ECS).
-/// When `Some`, POSTs the `EESRegistration` and, on success, spawns a periodic
-/// refresh task (PUT to the returned resource).
-pub async fn start_ecs_registration(
+/// The task registers, tries again for as long as that fails, and then refreshes.
+pub fn start_ecs_registration(
     ecs_uri: Option<&str>,
     ees_id: &str,
     tls: bool,
     sbi_addr: &str,
     sbi_port: u16,
-) {
+) -> Option<EcsRegistration> {
     let Some(ecs_uri) = ecs_uri else {
         log::info!(
             "No --ecs-uri configured; skipping ECS self-registration. \
              Would POST {} with EESRegistration {{ eesId={ees_id} }}",
             ecs_registration_collection_path(),
         );
-        return;
+        return None;
     };
-
-    let end_pt = ees_end_point(tls, sbi_addr, sbi_port);
-    match register_with_backoff(ecs_uri, ees_id, &end_pt).await {
-        Some(registration_id) => {
-            log::info!("EES registered with ECS at {ecs_uri} (registrationId={registration_id})");
-            spawn_refresh(
-                ecs_uri.to_string(),
-                ees_id.to_string(),
-                end_pt,
-                registration_id,
-            );
-        }
-        None => log::warn!(
-            "ECS registration did not succeed after {MAX_REGISTRATION_ATTEMPTS} attempts; \
-             operating without ECS. EAS discovery through the edge layer will not work until \
-             an operator restarts this EES or the refresh loop is given a registration."
-        ),
+    if parse_host_port(ecs_uri).is_none() {
+        log::error!("--ecs-uri is not a URI with a host; this EES does not register at an ECS");
+        return None;
     }
+    let end_pt = ees_end_point(tls, sbi_addr, sbi_port);
+    let registration_id = Arc::new(Mutex::new(None));
+    let task = tokio::spawn(keep_registered(
+        ecs_uri.to_string(),
+        ees_id.to_string(),
+        end_pt,
+        Arc::clone(&registration_id),
+    ));
+    Some(EcsRegistration {
+        ecs_uri: ecs_uri.to_string(),
+        registration_id,
+        task,
+    })
 }
 
-/// Attempts before giving up on the initial registration.
-pub const MAX_REGISTRATION_ATTEMPTS: u32 = 5;
+impl EcsRegistration {
+    /// End the task and remove the registration (TS 29.558 §6.2.2.4), within `budget`.
+    /// What the ECS keeps after a failure ends at its `expTime`.
+    pub async fn deregister(self, budget: Duration) {
+        self.task.abort();
+        let id = self
+            .registration_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        REGISTERED.store(false, Ordering::Relaxed);
+        let (Some(id), Some((host, port))) = (id, parse_host_port(&self.ecs_uri)) else {
+            return;
+        };
+        let path = ecs_registration_resource_path(&id);
+        let delete = async {
+            let client = global_context().get_client(&host, port).await;
+            client.delete(&path).await
+        };
+        match tokio::time::timeout(budget, delete).await {
+            Ok(Ok(r)) if (200..300).contains(&r.status) => {
+                log::info!("EES deregistered from the ECS")
+            }
+            Ok(Ok(r)) => log::warn!("ECS deregistration returned status {}", r.status),
+            Ok(Err(e)) => log::warn!("ECS deregistration failed: {e}"),
+            Err(_) => log::warn!("ECS deregistration: no answer within {budget:?}"),
+        }
+    }
+}
 
 /// The first backoff delay; doubles per attempt up to [`MAX_BACKOFF`].
 pub const BASE_BACKOFF: Duration = Duration::from_millis(500);
@@ -268,33 +375,32 @@ pub fn backoff_for_attempt(attempt: u32) -> Duration {
     scaled.min(MAX_BACKOFF)
 }
 
-/// POST the registration, retrying with capped exponential backoff (#107).
+/// `delay` less up to a fifth, so that EESs that lost the same ECS do not return together.
+fn with_jitter(delay: Duration) -> Duration {
+    delay.mul_f64(rand::random::<f64>().mul_add(-0.2, 1.0))
+}
+
+/// POST the registration until the ECS accepts it (#107, #3040).
 ///
-/// The body is rebuilt on every attempt rather than captured once: `easIds` comes
-/// from the live EAS pool, and an EAS that registered while the ECS was unreachable
-/// must appear in the registration that finally lands.
-async fn register_with_backoff(ecs_uri: &str, ees_id: &str, end_pt: &EndPoint) -> Option<String> {
-    for attempt in 1..=MAX_REGISTRATION_ATTEMPTS {
+/// The body is built anew for every attempt: an EAS that registered while the ECS was
+/// away is in the registration that arrives.
+async fn register_until_accepted(ecs_uri: &str, ees_id: &str, end_pt: &EndPoint) -> String {
+    let mut attempt = 0u32;
+    loop {
+        attempt = attempt.saturating_add(1);
         let registration = build_ees_registration(ees_id, end_pt);
         match register_once(ecs_uri, &registration).await {
-            Ok(Some(id)) => return Some(id),
-            Ok(None) => {
-                // Accepted but unusable: without the id the refresh loop has no
-                // resource to PUT, so this is a failure and not a success.
-                log::warn!(
-                    "ECS registration attempt {attempt} was accepted but returned no \
-                     registrationId; retrying"
-                );
-            }
+            Ok(Some(id)) => return id,
+            // Without the id there is no resource to refresh.
+            Ok(None) => log::warn!(
+                "ECS registration attempt {attempt} was accepted but returned no registrationId"
+            ),
             Err(e) => log::warn!("ECS registration attempt {attempt} failed: {e}"),
         }
-        if attempt < MAX_REGISTRATION_ATTEMPTS {
-            let delay = backoff_for_attempt(attempt);
-            log::debug!("retrying ECS registration in {delay:?}");
-            tokio::time::sleep(delay).await;
-        }
+        let delay = with_jitter(backoff_for_attempt(attempt));
+        log::debug!("retrying ECS registration in {delay:?}");
+        tokio::time::sleep(delay).await;
     }
-    None
 }
 
 /// POST the `EESRegistration` to the ECS once; returns the assigned
@@ -341,32 +447,42 @@ fn extract_registration_id(response: &nextgcore_sbi::message::SbiResponse) -> Op
         })
 }
 
-/// Spawn a periodic refresh task that PUTs the registration to keep it alive, and
-/// **re-creates it when the ECS no longer has it** (#107).
-fn spawn_refresh(ecs_uri: String, ees_id: String, end_pt: EndPoint, registration_id: String) {
-    tokio::spawn(async move {
-        let mut registration_id = registration_id;
-        loop {
-            tokio::time::sleep(REFRESH_INTERVAL).await;
-            match refresh_once(&ecs_uri, &ees_id, &end_pt, &registration_id).await {
-                RefreshOutcome::Refreshed => {
-                    log::debug!("ECS registration refreshed (registrationId={registration_id})")
-                }
-                RefreshOutcome::Recreated(new_id) => {
-                    log::warn!(
-                        "ECS no longer held registration {registration_id} (it restarted, or \
-                         expired us); re-registered as {new_id}"
-                    );
-                    registration_id = new_id;
-                }
-                RefreshOutcome::Failed => {
-                    // Kept in the loop rather than abandoned: the next tick is the
-                    // retry, which is what makes a transient ECS outage survivable.
-                }
-                RefreshOutcome::Fatal => break,
-            }
+/// Register, then refresh, and register again when the ECS no longer has the
+/// registration (#107). Runs until it is aborted.
+async fn keep_registered(
+    ecs_uri: String,
+    ees_id: String,
+    end_pt: EndPoint,
+    shared: Arc<Mutex<Option<String>>>,
+) {
+    let publish = |id: &str| {
+        *shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.to_string());
+    };
+    let mut registration_id = register_until_accepted(&ecs_uri, &ees_id, &end_pt).await;
+    publish(&registration_id);
+    REGISTERED.store(true, Ordering::Relaxed);
+    log::info!("EES registered with its ECS (registrationId={registration_id})");
+    let mut wait = REFRESH_INTERVAL;
+    loop {
+        tokio::time::sleep(wait).await;
+        let outcome = refresh_once(&ecs_uri, &ees_id, &end_pt, &registration_id).await;
+        let failed = outcome == RefreshOutcome::Failed;
+        REGISTERED.store(!failed, Ordering::Relaxed);
+        // The registration outlives several of these.
+        wait = if failed {
+            with_jitter(MAX_BACKOFF)
+        } else {
+            REFRESH_INTERVAL
+        };
+        if let RefreshOutcome::Recreated(new_id) = outcome {
+            log::warn!(
+                "ECS no longer held registration {registration_id} (it restarted, or \
+                 expired us); re-registered as {new_id}"
+            );
+            registration_id = new_id;
+            publish(&registration_id);
         }
-    });
+    }
 }
 
 /// What one refresh tick achieved.
@@ -378,8 +494,6 @@ pub enum RefreshOutcome {
     Recreated(String),
     /// This tick failed; the next one retries.
     Failed,
-    /// Unrecoverable (the ECS URI stopped parsing), so the loop stops.
-    Fatal,
 }
 
 /// One refresh: PUT, and on **any non-2xx** re-POST to re-create the registration.
@@ -402,8 +516,7 @@ pub async fn refresh_once(
     registration_id: &str,
 ) -> RefreshOutcome {
     let Some((host, port)) = parse_host_port(ecs_uri) else {
-        log::error!("ECS URI '{ecs_uri}' stopped parsing; abandoning the refresh loop");
-        return RefreshOutcome::Fatal;
+        return RefreshOutcome::Failed;
     };
     let registration = build_ees_registration(ees_id, end_pt);
     let path = ecs_registration_resource_path(registration_id);
@@ -474,6 +587,82 @@ mod tests {
         assert!(ep.fqdn.is_none() && ep.ipv4_addrs.is_none() && ep.ipv6_addrs.is_none());
     }
 
+    /// #3028: the EES says whether an EEC has to register, and what `ees.profile` adds.
+    #[test]
+    fn the_registration_carries_the_configured_profile() {
+        let _g = crate::context::PROCESS_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let profile = |yaml: &str| ProfileConfig::from_root(&serde_yaml::from_str(yaml).unwrap());
+        let sent = |yaml: &str| {
+            set_profile(profile(yaml).unwrap());
+            let sent = serde_json::to_value(build_ees_registration("ees", &ep())).unwrap();
+            set_profile(ProfileConfig::default());
+            sent["eesProf"].clone()
+        };
+        let plain = sent("ees: {}");
+        assert_eq!(plain["eecRegConf"], true);
+        assert_eq!(
+            plain["svcContSupp"],
+            serde_json::json!(crate::capabilities::EES_SUPPORTED_ACR_SCENARIOS)
+        );
+        for absent in ["provId", "appLocs", "svcArea"] {
+            assert!(plain.get(absent).is_none(), "{absent}");
+        }
+        let full = sent(
+            "ees: {profile: {eec_registration_required: false, provider_id: p, dnais: [d], \
+             service_area: {topServAr: {plmnIds: [{mcc: '001', mnc: '01'}]}}}}",
+        );
+        assert_eq!(full["eecRegConf"], false);
+        assert_eq!(full["provId"], "p");
+        assert_eq!(full["appLocs"], serde_json::json!(["d"]));
+        assert_eq!(full["svcArea"]["topServAr"]["plmnIds"][0]["mcc"], "001");
+        assert!(profile("ees: {profile: {eec_registration: true}}").is_err());
+        assert!(profile("ees: {profile: {dnais: d}}").is_err());
+    }
+
+    /// #3040: an ECS that answers after more attempts than there used to be gets the
+    /// registration, the metric follows, and a clean shutdown removes it.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std test guard held across .await to serialize process-global state
+    async fn the_ees_registers_at_a_late_ecs_and_deregisters() {
+        let _g = crate::context::PROCESS_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ecs = spawn_stub_ecs(6, 204).await;
+        // The delays pass at once; the requests take their real time.
+        tokio::time::pause();
+        let registration = start_ecs_registration(Some(&ecs.uri), "ees1", false, "10.0.0.5", 7814)
+            .expect("started");
+        assert!(render_metrics().ends_with("\nees_ecs_registered 0\n"));
+        let id = Arc::clone(&registration.registration_id);
+        let started = std::time::Instant::now();
+        while id.lock().unwrap().is_none() && started.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(id.lock().unwrap().as_deref(), Some("reg-7"));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(render_metrics().ends_with("\nees_ecs_registered 1\n"));
+        tokio::time::resume();
+        registration.deregister(Duration::from_secs(5)).await;
+        assert!(render_metrics().ends_with("\nees_ecs_registered 0\n"));
+        let seen = ecs.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        ecs.server.stop().await.expect("stop stub ECS");
+        let last = seen.last().expect("requests");
+        assert_eq!(last.0, "DELETE");
+        assert_eq!(last.1, "/eecs-eesregistration/v1/registrations/reg-7");
+        assert!(start_ecs_registration(None, "ees1", false, "10.0.0.5", 7814).is_none());
+    }
+
+    /// The jitter shortens a delay by a fifth at most.
+    #[test]
+    fn the_jitter_stays_in_its_range() {
+        for _ in 0..200 {
+            let delay = with_jitter(MAX_BACKOFF);
+            assert!(delay <= MAX_BACKOFF && delay >= MAX_BACKOFF.mul_f64(0.79));
+        }
+    }
+
     #[test]
     fn test_ecs_registration_paths() {
         assert_eq!(
@@ -527,7 +716,7 @@ mod tests {
         seen: Arc<StdMutex<Vec<(String, String, std::time::Instant, serde_json::Value)>>>,
     }
 
-    use std::sync::{Arc, Mutex as StdMutex};
+    use std::sync::Mutex as StdMutex;
 
     async fn spawn_stub_ecs(fail_posts: usize, put_status: u16) -> StubEcs {
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
@@ -586,13 +775,12 @@ mod tests {
     #[tokio::test]
     async fn the_initial_post_retries_with_increasing_delay() {
         let ecs = spawn_stub_ecs(2, 204).await;
-        let id = register_with_backoff(&ecs.uri, "ees1.example.com", &ep()).await;
+        let id = register_until_accepted(&ecs.uri, "ees1.example.com", &ep()).await;
         let seen = ecs.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         ecs.server.stop().await.expect("stop stub ECS");
 
         assert_eq!(
-            id.as_deref(),
-            Some("reg-3"),
+            id, "reg-3",
             "two failures then an accept must end in a registration, not a give-up"
         );
         let posts: Vec<_> = seen.iter().filter(|(m, ..)| m == "POST").collect();
@@ -605,8 +793,8 @@ mod tests {
         let gap1 = posts[1].2.duration_since(posts[0].2);
         let gap2 = posts[2].2.duration_since(posts[1].2);
         assert!(
-            gap1 >= BASE_BACKOFF,
-            "the first retry waited {gap1:?}, less than the base backoff"
+            gap1 >= BASE_BACKOFF.mul_f64(0.8),
+            "the first retry waited {gap1:?}, less than the base backoff allows"
         );
         assert!(
             gap2 > gap1,

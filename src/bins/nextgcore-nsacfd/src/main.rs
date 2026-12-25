@@ -78,6 +78,44 @@ struct SliceQuotaYaml {
     sd: Option<String>,
     max_ues: Option<u64>,
     max_pdu_sessions: Option<u64>,
+    /// The limits of one access type, below the total (#3004).
+    max_ues_3gpp: Option<u64>,
+    max_ues_n3gpp: Option<u64>,
+    max_pdu_3gpp: Option<u64>,
+    max_pdu_n3gpp: Option<u64>,
+    /// The access types that admission control applies to (#3004, TS 23.501
+    /// §5.15.11.0), as TS 29.571 names them. Absent: both. Strings and not an enum,
+    /// so that a wrong one is an error of its own: see [`Self::access_limits`].
+    access_types: Option<Vec<String>>,
+}
+
+impl SliceQuotaYaml {
+    /// The limits per access type, or why the setting is wrong.
+    fn access_limits(&self) -> Result<AccessLimits> {
+        let access_types = match self.access_types.as_deref() {
+            None => AccessSet::all(),
+            Some([]) => anyhow::bail!("nsacf.slice_quotas: access_types is empty"),
+            Some(names) => {
+                let mut set = AccessSet::empty();
+                for name in names {
+                    set.insert(AccessType::parse(name).with_context(|| {
+                        format!(
+                            "nsacf.slice_quotas: access type {name:?} is not 3GPP_ACCESS or \
+                             NON_3GPP_ACCESS"
+                        )
+                    })?);
+                }
+                set
+            }
+        };
+        Ok(AccessLimits {
+            max_ues_3gpp: self.max_ues_3gpp,
+            max_ues_n3gpp: self.max_ues_n3gpp,
+            max_pdu_3gpp: self.max_pdu_3gpp,
+            max_pdu_n3gpp: self.max_pdu_n3gpp,
+            access_types: Some(access_types),
+        })
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -318,6 +356,11 @@ async fn main() -> Result<()> {
         if let Some(ref path) = args.state_file {
             c.set_state_file(Some(PathBuf::from(path)));
             c.load_state();
+        } else {
+            log::warn!(
+                "No --state-file: the counts of UEs and PDU sessions start at zero after a \
+                 restart, and a full slice then admits its whole quota again"
+            );
         }
     });
 
@@ -354,8 +397,10 @@ async fn main() -> Result<()> {
                     let s_nssai = SNssai::new(q.sst, sd);
                     let max_ues = q.max_ues.unwrap_or(u64::MAX);
                     let max_pdu = q.max_pdu_sessions.unwrap_or(u64::MAX);
+                    let limits = q.access_limits()?;
                     let added = with_nsacf_context(|c| {
-                        c.quota_add(s_nssai.clone(), max_ues, max_pdu).is_some()
+                        c.quota_add_with_limits(s_nssai.clone(), max_ues, max_pdu, limits)
+                            .is_some()
                     })
                     .unwrap_or(false);
                     if added {
@@ -531,6 +576,8 @@ async fn main() -> Result<()> {
     // off by default). No listener unless nsacf.sla.metrics_port opts in.
     #[cfg(feature = "sla-observe")]
     sla_observe::spawn_if_enabled(sla_raw);
+
+    tokio::spawn(run_periodic_reports());
 
     log::info!("NextGCore NSACF ready (instance: {nf_instance_id})");
 
@@ -804,49 +851,53 @@ struct UeACRequestInfo {
     acu_operation_list: Vec<AcuOperationItem>,
 }
 
-impl UeACRequestInfo {
-    /// The access set this request names: `anType` (defaulting to 3GPP when
-    /// absent, per nsacf-05) plus `additionalAnType` when present.
-    ///
-    /// Never empty — an absent `anType` defaults rather than yielding nothing, so
-    /// the `ues` <-> `ue_access` invariant cannot be broken by a sparse request.
-    fn access_set(&self) -> AccessSet {
-        let mut set = AccessSet::single(AccessType::from_an_type(self.an_type.as_deref()));
-        if let Some(additional) = self.additional_an_type.as_deref() {
-            // `from_an_type` defaults an unknown string to 3GPP; for the ADDITIONAL
-            // access that default is wrong -- it would silently claim a 3GPP
-            // registration the consumer never asserted. Only the two spelled
-            // TS 29.571 values are honoured here.
-            match additional {
-                "3GPP_ACCESS" => set.insert(AccessType::ThreeGpp),
-                "NON_3GPP_ACCESS" => set.insert(AccessType::NonThreeGpp),
-                other => log::warn!(
-                    "[{}] ignoring unrecognised additionalAnType {other:?} \
-                     (expected 3GPP_ACCESS or NON_3GPP_ACCESS)",
-                    self.supi
-                ),
-            }
+/// The access types a request names: `anType` (defaulting to 3GPP when absent, per
+/// nsacf-05) plus `additionalAnType` when present. Never empty, so that no entry is
+/// made without an access type.
+fn access_set(an_type: Option<&str>, additional_an_type: Option<&str>) -> AccessSet {
+    let mut set = AccessSet::single(AccessType::from_an_type(an_type));
+    if let Some(additional) = additional_an_type {
+        // `from_an_type` defaults an unknown string to 3GPP; for the ADDITIONAL
+        // access that default is wrong -- it would silently claim a 3GPP
+        // registration the consumer never asserted. Only the two spelled
+        // TS 29.571 values are honoured here.
+        match AccessType::parse(additional) {
+            Some(access) => set.insert(access),
+            None => log::warn!(
+                "ignoring unrecognised additionalAnType {additional:?} \
+                 (expected 3GPP_ACCESS or NON_3GPP_ACCESS)"
+            ),
         }
-        set
+    }
+    set
+}
+
+/// The access types a **DECREASE** should release.
+///
+/// When the request names no access at all — neither `anType` nor
+/// `additionalAnType` — EVERY access is released rather than the 3GPP default.
+/// This is load-bearing for backward compatibility, and it is the one place
+/// where the nsacf-05 accept-and-default rule must NOT simply be reused:
+/// before #95 a DECREASE removed the whole registration entry, so an
+/// access-unaware consumer that omits `anType` would, under a plain default to
+/// 3GPP, leave a UE registered over non-3GPP **forever** — the mirror image of
+/// the premature-removal bug this issue fixes. A consumer that names an access
+/// is stating which one it is deregistering and gets exactly that.
+fn release_set(an_type: Option<&str>, additional_an_type: Option<&str>) -> AccessSet {
+    if an_type.is_none() && additional_an_type.is_none() {
+        AccessSet::all()
+    } else {
+        access_set(an_type, additional_an_type)
+    }
+}
+
+impl UeACRequestInfo {
+    fn access_set(&self) -> AccessSet {
+        access_set(self.an_type.as_deref(), self.additional_an_type.as_deref())
     }
 
-    /// The access set a **DECREASE** should release.
-    ///
-    /// When the request names no access at all — neither `anType` nor
-    /// `additionalAnType` — EVERY access is released rather than the 3GPP default.
-    /// This is load-bearing for backward compatibility, and it is the one place
-    /// where the nsacf-05 accept-and-default rule must NOT simply be reused:
-    /// before #95 a DECREASE removed the whole registration entry, so an
-    /// access-unaware consumer that omits `anType` would, under a plain default to
-    /// 3GPP, leave a UE registered over non-3GPP **forever** — the mirror image of
-    /// the premature-removal bug this issue fixes. A consumer that names an access
-    /// is stating which one it is deregistering and gets exactly that.
     fn release_set(&self) -> AccessSet {
-        if self.an_type.is_none() && self.additional_an_type.is_none() {
-            AccessSet::all()
-        } else {
-            self.access_set()
-        }
+        release_set(self.an_type.as_deref(), self.additional_an_type.as_deref())
     }
 
     /// Whether this request carries any roaming IE, for the log line.
@@ -886,6 +937,9 @@ struct PduACRequestInfo {
     supi: String,
     #[serde(default)]
     an_type: Option<String>,
+    /// The second leg of a multi-access PDU session (#2997).
+    #[serde(default)]
+    additional_an_type: Option<String>,
     pdu_session_id: u64,
     acu_operation_list: Vec<AcuOperationItem>,
 }
@@ -1237,9 +1291,10 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
             );
             match op.update_flag.as_str() {
                 "INCREASE" => {
-                    let (result, eac) =
-                        with_nsacf_context(|c| c.admit_ue(s_nssai, &info.supi, accesses))
-                            .unwrap_or((AdmissionResult::RejectedSliceNotAvailable, None));
+                    let (result, eac) = with_nsacf_context(|c| {
+                        c.admit_ue(s_nssai, &req.nf_id, &info.supi, accesses)
+                    })
+                    .unwrap_or((AdmissionResult::RejectedSliceNotAvailable, None));
                     match result {
                         AdmissionResult::Admitted => {
                             if let Some(eac) = eac {
@@ -1258,10 +1313,23 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
                 "UPDATE" => {
                     // Set the UE's access set to exactly what the request names
                     // (nsacf-06, generalised to a set by #95).
-                    match with_nsacf_context(|c| c.update_ue_access(s_nssai, &info.supi, accesses))
-                        .unwrap_or(UpdateOutcome::NotFound)
+                    match with_nsacf_context(|c| {
+                        c.update_ue_access(s_nssai, &req.nf_id, &info.supi, accesses)
+                    })
+                    .unwrap_or(UpdateOutcome::NotFound)
                     {
-                        UpdateOutcome::Updated => spawn_event_reports(s_nssai),
+                        UpdateOutcome::Updated(eac) => {
+                            if let Some(eac) = eac {
+                                spawn_eac_notifications(eac);
+                            }
+                            spawn_event_reports(s_nssai)
+                        }
+                        UpdateOutcome::Rejected(full) => failures.push(AcFailure::new(
+                            &info.supi,
+                            s_nssai,
+                            rejection_reason(full, false),
+                            None,
+                        )),
                         UpdateOutcome::NotFound => failures.push(AcFailure::new(
                             &info.supi,
                             s_nssai,
@@ -1274,7 +1342,7 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
                 // nsacf-10: clean release / idempotent member-absent → success;
                 // S-NSSAI not NSAC-subject → SLICE_NOT_FOUND failure.
                 _ => match with_nsacf_context(|c| {
-                    c.release_ue(s_nssai, &info.supi, info.release_set())
+                    c.release_ue(s_nssai, &req.nf_id, &info.supi, info.release_set())
                 })
                 .unwrap_or(ReleaseOutcome::SliceNotFound)
                 {
@@ -1356,7 +1424,8 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
     let mut total_ops = 0usize;
     for info in &req.pdu_ac_request_info {
         let session_key = format!("{}:{}", info.supi, info.pdu_session_id);
-        let access = AccessType::from_an_type(info.an_type.as_deref());
+        let (first, second) = (info.an_type.as_deref(), info.additional_an_type.as_deref());
+        let accesses = access_set(first, second);
         for op in &info.acu_operation_list {
             total_ops += 1;
             let s_nssai = &op.snssai.0;
@@ -1367,13 +1436,14 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
                 info.pdu_session_id,
                 s_nssai.sst,
                 s_nssai.sd,
-                access.as_str()
+                access_set_str(accesses)
             );
             match op.update_flag.as_str() {
                 "INCREASE" => {
-                    let result =
-                        with_nsacf_context(|c| c.admit_pdu_session(s_nssai, &session_key, access))
-                            .unwrap_or(AdmissionResult::RejectedSliceNotAvailable);
+                    let result = with_nsacf_context(|c| {
+                        c.admit_pdu_session(s_nssai, &session_key, accesses)
+                    })
+                    .unwrap_or(AdmissionResult::RejectedSliceNotAvailable);
                     match result {
                         AdmissionResult::Admitted => spawn_event_reports(s_nssai),
                         rejected => failures.push(AcFailure::new(
@@ -1385,10 +1455,18 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
                     }
                 }
                 "UPDATE" => {
-                    match with_nsacf_context(|c| c.update_pdu_access(s_nssai, &session_key, access))
-                        .unwrap_or(UpdateOutcome::NotFound)
+                    match with_nsacf_context(|c| {
+                        c.update_pdu_access(s_nssai, &session_key, accesses)
+                    })
+                    .unwrap_or(UpdateOutcome::NotFound)
                     {
-                        UpdateOutcome::Updated => spawn_event_reports(s_nssai),
+                        UpdateOutcome::Updated(_) => spawn_event_reports(s_nssai),
+                        UpdateOutcome::Rejected(full) => failures.push(AcFailure::new(
+                            &info.supi,
+                            s_nssai,
+                            rejection_reason(full, true),
+                            Some(info.pdu_session_id),
+                        )),
                         UpdateOutcome::NotFound => failures.push(AcFailure::new(
                             &info.supi,
                             s_nssai,
@@ -1398,15 +1476,11 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
                     }
                 }
                 // DECREASE (nsacf-10).
-                _ => match with_nsacf_context(|c| c.release_pdu_session(s_nssai, &session_key))
-                    .unwrap_or(ReleaseOutcome::SliceNotFound)
+                _ => match with_nsacf_context(|c| {
+                    c.release_pdu_session(s_nssai, &session_key, release_set(first, second))
+                })
+                .unwrap_or(ReleaseOutcome::SliceNotFound)
                 {
-                    // `AccessReleased` cannot arise here: a PDU session has ONE
-                    // access type (`pdu_access` is still a single `AccessType` per
-                    // session key), so releasing it always removes the session.
-                    // Matched explicitly rather than by `_` so that giving PDU
-                    // sessions a multi-access model later is a compile error here
-                    // instead of a silently-dropped report.
                     ReleaseOutcome::Released(_)
                     | ReleaseOutcome::AccessReleased
                     | ReleaseOutcome::MemberAbsent => spawn_event_reports(s_nssai),
@@ -1493,8 +1567,8 @@ async fn handle_slice_quota_create(request: &SbiRequest) -> SbiResponse {
                     "sNssai": s_nssai.to_json(),
                     "maxUes": max_ues,
                     "maxPduSessions": max_pdu,
-                    "currentUes": 0,
-                    "currentPduSessions": 0,
+                    "currentUes": quota.current_ues(),
+                    "currentPduSessions": quota.current_pdu_sessions(),
                 }))
                 .unwrap_or_else(|_| SbiResponse::with_status(201))
         }
@@ -1646,6 +1720,7 @@ fn parse_access_limits(v: &serde_json::Value) -> AccessLimits {
         max_ues_n3gpp: v.get("maxUesN3gpp").and_then(|x| x.as_u64()),
         max_pdu_3gpp: v.get("maxPdu3gpp").and_then(|x| x.as_u64()),
         max_pdu_n3gpp: v.get("maxPduN3gpp").and_then(|x| x.as_u64()),
+        access_types: None,
     }
 }
 
@@ -1674,6 +1749,7 @@ fn parse_access_limits_or_keep(
         max_pdu_n3gpp: requested
             .max_pdu_n3gpp
             .or_else(|| existing.and_then(|q| q.max_pdu_n3gpp)),
+        access_types: existing.map(|q| q.access_types),
     }
 }
 
@@ -1806,10 +1882,16 @@ async fn handle_local_configs_update(request: &SbiRequest) -> SbiResponse {
     // existing quota keeps the ceilings it has.
     let limits = parse_access_limits_or_keep(&data, existing.as_ref());
 
-    match with_nsacf_context(|c| c.quota_update_or_add(s_nssai.clone(), max_ues, max_pdu, limits))
+    match with_nsacf_context(|c| c.quota_configure(s_nssai.clone(), max_ues, max_pdu, limits))
         .flatten()
     {
-        Some(quota) => {
+        Some((quota, eac)) => {
+            // #3007: a limit moves the EAC mode and the thresholds of the event
+            // subscriptions as a UE does.
+            if let Some(eac) = eac {
+                spawn_eac_notifications(eac);
+            }
+            spawn_event_reports(&s_nssai);
             log::info!(
                 "LocalConfigurations applied: S-NSSAI[SST:{} SD:{:?}] maxUes={} maxPdus={}",
                 quota.s_nssai.sst,
@@ -1957,89 +2039,79 @@ async fn handle_slice_ee_subscribe(request: &SbiRequest) -> SbiResponse {
         }
     };
 
-    // TS 29.536 §6.2.6.2.2 SACEventSubscription: required { event, eventNotifyUri,
-    // nfId }; event is a SACEvent { eventType, eventFilter=array(Snssai) }.
-    let mut missing = Vec::new();
-    let notification_uri = data.get("eventNotifyUri").and_then(|v| v.as_str());
-    if notification_uri.is_none() {
-        missing.push("eventNotifyUri");
-    }
-    if data.get("nfId").and_then(|v| v.as_str()).is_none() {
-        missing.push("nfId");
-    }
-    let event = data.get("event");
-    let event_type = event
-        .and_then(|e| e.get("eventType"))
-        .and_then(|v| v.as_str());
-    if event_type.is_none() {
-        missing.push("event.eventType");
-    }
-    let event_filter = event
-        .and_then(|e| e.get("eventFilter"))
-        .and_then(|v| v.as_array());
-    if event_filter.map(|a| a.is_empty()).unwrap_or(true) {
-        missing.push("event.eventFilter");
-    }
-    if !missing.is_empty() {
-        return problem_details(
-            400,
-            "Bad Request",
-            &format!("Missing mandatory attribute(s): {}", missing.join(", ")),
-            Some("MANDATORY_IE_MISSING"),
-        );
-    }
-
-    if let Some(resp) = invalid_expiry(&data) {
-        return resp;
-    }
-
-    // TS 29.536 §6.2.6.3.3 SACEventType: only the two count events are supported.
-    let event_type = event_type.expect("checked above");
-    if event_type != "NUM_OF_REGD_UES" && event_type != "NUM_OF_ESTD_PDU_SESSIONS" {
-        return problem_details(
-            400,
-            "Bad Request",
-            &format!("Unsupported eventType: {event_type}"),
-            Some("INVALID_MSG_FORMAT"),
-        );
-    }
-
-    let snssais: Vec<SNssai> = event_filter
-        .expect("checked above")
-        .iter()
-        .filter_map(SNssai::from_json)
-        .collect();
-
+    let (event_type, snssais) = match validate_subscription_doc(&data) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
     let subscription_id = uuid::Uuid::new_v4().to_string();
-    let mut sub = build_subscription(&subscription_id, &data, event_type, snssais);
+    let mut sub = build_subscription(&subscription_id, &data, &event_type, snssais);
     sub.owner = owner;
+    let accepted = accepted_document(data, &sub);
     let immediate = sub.immediate_flag;
-    let snssais_for_immediate = sub.snssais.clone();
-    with_nsacf_context(|c| c.subscription_add(sub));
+    if !with_nsacf_context(|c| c.subscription_add(sub)).unwrap_or(false) {
+        log::warn!(
+            "SliceEventExposure subscription refused: {} are held",
+            context::MAX_SUBSCRIPTIONS
+        );
+        return problem_details(
+            500,
+            "Internal Server Error",
+            &format!(
+                "the NSACF holds the maximum of {} subscriptions",
+                context::MAX_SUBSCRIPTIONS
+            ),
+            Some("INSUFFICIENT_RESOURCES"),
+        );
+    }
 
     log::info!("SliceEventExposure subscription created: {subscription_id}");
 
-    // TS 29.536 §5.3.2.2.2: `immediateFlag` asks for one report AT SUBSCRIBE
-    // TIME. Without this a consumer that set the flag learned nothing until the
-    // next admit/release, which for a quiet slice could be never.
-    if immediate {
-        for s in &snssais_for_immediate {
-            emit_reports_for(s, ReportCause::Immediate(&subscription_id));
-        }
-    }
-
-    // 201 CreatedSACEventSubscription { subscription, subscriptionId }: echo the
-    // received SACEventSubscription verbatim (TS 29.536 §6.2.6.2.3).
     SbiResponse::with_status(201)
         .with_header(
             "Location",
             format!("/nnsacf-slice-ee/v1/subscriptions/{subscription_id}"),
         )
-        .with_json_body(&serde_json::json!({
-            "subscription": data,
-            "subscriptionId": subscription_id,
-        }))
+        .with_json_body(&subscription_answer(accepted, &subscription_id, immediate))
         .unwrap_or_else(|_| SbiResponse::with_status(201))
+}
+
+/// `data` as it was accepted: a `notificationPeriod` below the shortest one is
+/// raised to it.
+fn accepted_document(mut data: serde_json::Value, sub: &SacSubscription) -> serde_json::Value {
+    if let Some(period) = sub.notification_period {
+        data["event"]["notificationPeriod"] = serde_json::json!(period);
+    }
+    data
+}
+
+/// The `CreatedSACEventSubscription` (TS 29.536 §6.2.6.2.3) that answers a create
+/// or a modification of the subscription, which is stored already.
+///
+/// With `immediate` it has the current numbers (§5.3.2.2.2, #3000), and nothing is
+/// notified. `report` has room for one item; a subscription for more slices or
+/// access types gets the others in a notification, which counts as one report
+/// together with the answer. Without `immediate` a threshold that is reached
+/// already is notified (§5.3.2.4.1, #2998).
+fn subscription_answer(
+    document: serde_json::Value,
+    subscription_id: &str,
+    immediate: bool,
+) -> serde_json::Value {
+    let mut answer = serde_json::json!({
+        "subscription": document,
+        "subscriptionId": subscription_id,
+    });
+    let now = nextgcore_sbi::datetime::now_epoch_secs();
+    let due = with_nsacf_context(|c| c.reports_after_subscribe(subscription_id, immediate, now))
+        .flatten();
+    if let Some(mut due) = due {
+        if immediate {
+            answer["report"] = report_item(&due, &due.items[0]);
+            due.items.remove(0);
+        }
+        spawn_reports(due);
+    }
+    answer
 }
 
 /// Build a `SacSubscription` from a validated `SACEventSubscription` document.
@@ -2080,7 +2152,8 @@ fn build_subscription(
         notif_threshold: event.and_then(|e| e.get("notifThreshold")).cloned(),
         notification_period: event
             .and_then(|e| e.get("notificationPeriod"))
-            .and_then(|v| v.as_u64()),
+            .and_then(|v| v.as_u64())
+            .map(|period| period.max(context::MIN_NOTIFICATION_PERIOD)),
         immediate_flag: event
             .and_then(|e| e.get("immediateFlag"))
             .and_then(|v| v.as_bool())
@@ -2094,8 +2167,11 @@ fn build_subscription(
             .get("notifyCorrelationId")
             .and_then(|v| v.as_str())
             .map(String::from),
-        over_threshold: false,
-        last_report_at: 0,
+        access_filter: event
+            .and_then(|e| e.get("accessTypeFilter"))
+            .and_then(access_filter),
+        over_threshold: Default::default(),
+        last_report_at: nextgcore_sbi::datetime::now_epoch_secs(),
         // Set by the caller: create binds the subscriber, modify keeps it.
         owner: None,
     }
@@ -2121,6 +2197,55 @@ fn invalid_expiry(data: &serde_json::Value) -> Option<SbiResponse> {
             Some("MANDATORY_IE_INCORRECT"),
         )
     })
+}
+
+/// The access types of an `accessTypeFilter`. `None` when it is not a list of
+/// them, or is empty.
+fn access_filter(filter: &serde_json::Value) -> Option<context::AccessSet> {
+    let mut types = context::AccessSet::empty();
+    for name in filter.as_array()? {
+        types.insert(context::AccessType::parse(name.as_str()?)?);
+    }
+    (types != context::AccessSet::empty()).then_some(types)
+}
+
+/// What a filter or a trigger of `event` asks for that cannot be done, as the
+/// refusal (#2999, #3001). Taken in silence, the consumer would read other
+/// numbers than it asked for.
+fn refuse_event(event: &serde_json::Value) -> Option<SbiResponse> {
+    let incorrect =
+        |detail: &str| problem_details(400, "Bad Request", detail, Some("OPTIONAL_IE_INCORRECT"));
+    if let Some(filter) = event.get("accessTypeFilter") {
+        if access_filter(filter).is_none() {
+            return Some(incorrect(
+                "event.accessTypeFilter is not a list of AccessType",
+            ));
+        }
+    }
+    if event.get("serviceAreaFilter").is_some() {
+        return Some(problem_details(
+            403,
+            "Forbidden",
+            "event.serviceAreaFilter is not supported: this NSACF does not count per service area",
+            Some("UNSPECIFIED"),
+        ));
+    }
+    let periodic = event.get("eventTrigger").and_then(|v| v.as_str()) == Some("PERIODIC");
+    let period = event.get("notificationPeriod");
+    if period.is_some_and(|p| p.as_u64().is_none()) {
+        return Some(incorrect(
+            "event.notificationPeriod is not a number of seconds",
+        ));
+    }
+    if periodic && period.is_none() {
+        return Some(problem_details(
+            400,
+            "Bad Request",
+            "Missing mandatory attribute(s): event.notificationPeriod",
+            Some("MANDATORY_IE_MISSING"),
+        ));
+    }
+    None
 }
 
 fn validate_subscription_doc(
@@ -2170,14 +2295,23 @@ fn validate_subscription_doc(
             Some("INVALID_MSG_FORMAT"),
         )));
     }
-    Ok((
-        event_type.to_string(),
-        event_filter
-            .expect("checked above")
-            .iter()
-            .filter_map(SNssai::from_json)
-            .collect(),
-    ))
+    if let Some(refused) = event.and_then(refuse_event) {
+        return Err(Box::new(refused));
+    }
+    let snssais: Option<Vec<SNssai>> = event_filter
+        .expect("checked above")
+        .iter()
+        .map(SNssai::from_json)
+        .collect();
+    let snssais = snssais.ok_or_else(|| {
+        problem_details(
+            400,
+            "Bad Request",
+            "event.eventFilter has a member that is not an S-NSSAI",
+            Some("MANDATORY_IE_INCORRECT"),
+        )
+    })?;
+    Ok((event_type.to_string(), snssais))
 }
 
 /// `PATCH /nnsacf-slice-ee/v1/subscriptions/{id}` — PartialModifySubscription
@@ -2261,21 +2395,30 @@ async fn handle_slice_ee_modify_partial(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
-    let mut updated = build_subscription(subscription_id, &doc, &event_type, snssais);
-    // A modification is not a new subscription: the report budget already spent
-    // carries over, so a consumer cannot reset `maxReports` by patching.
-    updated.report_count = existing.report_count;
-    updated.over_threshold = existing.over_threshold;
-    updated.last_report_at = existing.last_report_at;
-    updated.owner = existing.owner.clone();
-    with_nsacf_context(|c| c.subscription_add(updated));
+    let updated = build_subscription(subscription_id, &doc, &event_type, snssais);
+    let accepted = accepted_document(doc, &updated);
+    // The numbers were in the answer to the create, if it asked for them.
+    modified(subscription_id, updated, accepted, false)
+}
 
-    log::info!("SliceEventExposure subscription {subscription_id} partially modified");
+/// Store a modified subscription, and answer with it.
+fn modified(
+    subscription_id: &str,
+    updated: SacSubscription,
+    accepted: serde_json::Value,
+    immediate: bool,
+) -> SbiResponse {
+    if !with_nsacf_context(|c| c.subscription_replace(updated)).unwrap_or(false) {
+        return problem_details(
+            404,
+            "Not Found",
+            &format!("Subscription {subscription_id} not found"),
+            Some("SUBSCRIPTION_NOT_FOUND"),
+        );
+    }
+    log::info!("SliceEventExposure subscription {subscription_id} modified");
     SbiResponse::with_status(200)
-        .with_json_body(&serde_json::json!({
-            "subscription": doc,
-            "subscriptionId": subscription_id,
-        }))
+        .with_json_body(&subscription_answer(accepted, subscription_id, immediate))
         .unwrap_or_else(|_| SbiResponse::with_status(200))
 }
 
@@ -2326,20 +2469,10 @@ async fn handle_slice_ee_modify_complete(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
-    let mut updated = build_subscription(subscription_id, &data, &event_type, snssais);
-    updated.report_count = existing.report_count;
-    updated.over_threshold = existing.over_threshold;
-    updated.last_report_at = existing.last_report_at;
-    updated.owner = existing.owner.clone();
-    with_nsacf_context(|c| c.subscription_add(updated));
-
-    log::info!("SliceEventExposure subscription {subscription_id} replaced");
-    SbiResponse::with_status(200)
-        .with_json_body(&serde_json::json!({
-            "subscription": data,
-            "subscriptionId": subscription_id,
-        }))
-        .unwrap_or_else(|_| SbiResponse::with_status(200))
+    let updated = build_subscription(subscription_id, &data, &event_type, snssais);
+    let accepted = accepted_document(data, &updated);
+    let immediate = updated.immediate_flag;
+    modified(subscription_id, updated, accepted, immediate)
 }
 
 /// Rebuild the `SACEventSubscription` document a stored subscription represents,
@@ -2358,6 +2491,9 @@ fn subscription_to_document(sub: &SacSubscription) -> serde_json::Value {
     }
     if let Some(p) = sub.notification_period {
         event["notificationPeriod"] = serde_json::json!(p);
+    }
+    if let Some(types) = sub.access_filter {
+        event["accessTypeFilter"] = types.to_json();
     }
     let mut doc = serde_json::json!({
         "event": event,
@@ -2507,145 +2643,73 @@ fn spawn_eac_notifications(eac: EacTransition) {
     }
 }
 
-/// Fire slice event reports (current counts) to subscribers whose events
-/// include UE/PDU count updates.
-/// Why a report is being considered, so the trigger gate can be bypassed for the
-/// one case the spec says is unconditional.
-#[derive(Debug, Clone, Copy)]
-enum ReportCause<'a> {
-    /// An admission/release changed the slice occupancy: the trigger decides.
-    Occupancy,
-    /// `immediateFlag` at subscribe time (TS 29.536 §5.3.2.2.2): the named
-    /// subscription reports once regardless of its trigger, because the consumer
-    /// asked for the current state rather than for a change.
-    Immediate(&'a str),
-}
-
+/// Send the reports that are due after a change of the counts or limits of
+/// `s_nssai`.
 fn spawn_event_reports(s_nssai: &SNssai) {
-    emit_reports_for(s_nssai, ReportCause::Occupancy);
+    let now = nextgcore_sbi::datetime::now_epoch_secs();
+    let due = with_nsacf_context(|c| c.reports_after_change(s_nssai, now)).unwrap_or_default();
+    due.into_iter().for_each(spawn_reports);
 }
 
-/// Evaluate every matching subscription's trigger and deliver the reports that
-/// are due.
-///
-/// Before #96 this fanned out a report to every matching subscriber on EVERY
-/// admit/release, with no threshold, period, `maxReports` or expiry gating and no
-/// `notifyCorrelationId` echoed — untenable for a consumer at any real scale.
-fn emit_reports_for(s_nssai: &SNssai, cause: ReportCause<'_>) {
-    let snapshot = with_nsacf_context(|c| {
-        (
-            c.subscriptions_matching(s_nssai),
-            c.quota_find_by_snssai(s_nssai),
-        )
+/// Send the periodic reports as they are due, and remove expired subscriptions
+/// (#2999, TS 29.536 §5.3.2.2.2). Never ends.
+async fn run_periodic_reports() {
+    let mut second = tokio::time::interval(Duration::from_secs(1));
+    second.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        second.tick().await;
+        let now = nextgcore_sbi::datetime::now_epoch_secs();
+        let due = with_nsacf_context(|c| c.reports_after_time(now)).unwrap_or_default();
+        due.into_iter().for_each(spawn_reports);
+    }
+}
+
+/// The `SACEventReportItem` (TS 29.536 §6.2.6.2.6) of `status`. Note the spec's
+/// `sliceStautsInfo` typo, emitted verbatim.
+fn report_item(due: &context::DueReports, status: &context::SliceStatus) -> serde_json::Value {
+    let mut item = serde_json::json!({
+        "eventType": due.event_type,
+        "eventState": { "active": due.remaining != Some(0) },
+        "timeStamp": chrono::Utc::now().to_rfc3339(),
+        "eventFilter": status.s_nssai.to_json(),
+        "sliceStautsInfo": {
+            "reachedNumUes": {
+                "numericValNumUes": status.num_ues,
+                "percValueNumUes": status.perc_ues,
+            },
+            "reachedNumPduSess": {
+                "numericValNumPduSess": status.num_pdu,
+                "percValueNumPduSess": status.perc_pdu,
+            },
+        },
     });
-    let Some((subs, Some(quota))) = snapshot else {
+    if let Some(remaining) = due.remaining {
+        item["eventState"]["remainReports"] = serde_json::json!(remaining);
+    }
+    if let Some(access) = status.access {
+        item["accessType"] = serde_json::json!(access.as_str());
+    }
+    item
+}
+
+/// Notify the reports of `due` in one `SACEventReport` (TS 29.536 §6.2.6.2.4).
+fn spawn_reports(due: context::DueReports) {
+    let mut items = due.items.iter().map(|status| report_item(&due, status));
+    let Some(first) = items.next() else {
         return;
     };
-    // SACInfo percentages are the spec's 0..100 integer of current/max.
-    let num_ues = quota.current_ues();
-    let num_pdu = quota.current_pdu_sessions();
-    let perc_ues = (num_ues * 100)
-        .checked_div(quota.max_ues)
-        .unwrap_or(0)
-        .min(100);
-    let perc_pdu = (num_pdu * 100)
-        .checked_div(quota.max_pdu_sessions)
-        .unwrap_or(0)
-        .min(100);
-    let time_stamp = chrono::Utc::now().to_rfc3339();
-    let now = nextgcore_sbi::datetime::now_epoch_secs();
-
-    for sub in subs {
-        // TS 29.536 §6.2.6.3.3 SACEventType: only the two count events report here.
-        let event_type = match sub.events.first() {
-            Some(t) if t == "NUM_OF_REGD_UES" || t == "NUM_OF_ESTD_PDU_SESSIONS" => t.clone(),
-            _ => continue,
-        };
-
-        let over_now = sub.over_threshold_now(
-            num_ues as u32,
-            perc_ues as u32,
-            num_pdu as u32,
-            perc_pdu as u32,
-        );
-
-        let emit = match cause {
-            // An immediate report is for ONE named subscription; every other
-            // matching subscription is untouched by a subscribe.
-            ReportCause::Immediate(id) => {
-                if sub.subscription_id != id {
-                    continue;
-                }
-                true
-            }
-            ReportCause::Occupancy => {
-                match sub.report_decision(
-                    num_ues as u32,
-                    perc_ues as u32,
-                    num_pdu as u32,
-                    perc_pdu as u32,
-                    now,
-                ) {
-                    context::ReportDecision::Emit => true,
-                    context::ReportDecision::Suppress => {
-                        // The edge state still has to be recorded, or a level that
-                        // falls back below the threshold would never re-arm and the
-                        // next crossing would be silent.
-                        with_nsacf_context(|c| {
-                            c.subscription_note_threshold(&sub.subscription_id, over_now)
-                        });
-                        continue;
-                    }
-                    context::ReportDecision::Exhausted => {
-                        log::info!(
-                            "SliceEventExposure subscription {} is spent (maxReports or \
-                             expiry); removing",
-                            sub.subscription_id
-                        );
-                        with_nsacf_context(|c| c.subscription_remove(&sub.subscription_id));
-                        continue;
-                    }
-                }
-            }
-        };
-        if !emit {
-            continue;
-        }
-
-        // TS 29.536 §6.2.6.2.4 SACEventReport { report: SACEventReportItem } with
-        // mandatory eventType/eventState/timeStamp/eventFilter and the SACEventStatus
-        // counts (note the spec's `sliceStautsInfo` typo, emitted verbatim).
-        let mut body = serde_json::json!({
-            "report": {
-                "eventType": event_type,
-                "eventState": { "active": true },
-                "timeStamp": time_stamp.clone(),
-                "eventFilter": quota.s_nssai.to_json(),
-                "sliceStautsInfo": {
-                    "reachedNumUes": {
-                        "numericValNumUes": num_ues,
-                        "percValueNumUes": perc_ues,
-                    },
-                    "reachedNumPduSess": {
-                        "numericValNumPduSess": num_pdu,
-                        "percValueNumPduSess": perc_pdu,
-                    },
-                },
-            }
-        });
-        // Echoed so the consumer can tie the notification to the subscription
-        // that produced it (TS 29.536 §5.3.2.2.2). Absent when the consumer set
-        // none, rather than invented.
-        if let Some(ref cid) = sub.notify_correlation_id {
-            body["notifyCorrelationId"] = serde_json::json!(cid);
-        }
-
-        // Charged and the edge recorded BEFORE the send: delivery is a spawned
-        // task, so waiting for it would let a burst of admits each pass the
-        // maxReports check before any of them incremented the counter.
-        with_nsacf_context(|c| c.subscription_note_report(&sub.subscription_id, over_now, now));
-        tokio::spawn(deliver_notification(sub.notification_uri, body));
+    let mut body = serde_json::json!({ "report": first });
+    let others: Vec<serde_json::Value> = items.collect();
+    if !others.is_empty() {
+        body["additionReports"] = serde_json::Value::Array(others);
     }
+    // Echoed so the consumer can tie the notification to the subscription
+    // that produced it (TS 29.536 §5.3.2.2.2). Absent when the consumer set
+    // none, rather than invented.
+    if let Some(ref cid) = due.notify_correlation_id {
+        body["notifyCorrelationId"] = serde_json::json!(cid);
+    }
+    tokio::spawn(deliver_notification(due.notification_uri.clone(), body));
 }
 
 // ---------------------------------------------------------------------------
@@ -3385,6 +3449,32 @@ nsacf:
         assert_eq!(quotas[1].max_pdu_sessions, Some(200));
     }
 
+    /// #3004: the access types of a slice and the limits of each, from the file. A
+    /// wrong access type is an error, not a slice without a quota.
+    #[test]
+    fn yaml_slice_quota_access_types_3004() {
+        let limits = |more: &str| {
+            let yaml = format!("nsacf:\n  slice_quotas:\n    - sst: 1\n{more}");
+            let parsed: NsacfYaml = serde_yaml::from_str(&yaml).unwrap();
+            parsed.nsacf.unwrap().slice_quotas.unwrap()[0].access_limits()
+        };
+        let both = limits("").unwrap();
+        assert_eq!(both.access_types, Some(AccessSet::all()));
+        assert_eq!(both.max_ues_3gpp, None);
+        let one = limits(
+            "      access_types: [3GPP_ACCESS]\n      max_ues_3gpp: 7\n      max_pdu_n3gpp: 8\n",
+        );
+        let one = one.unwrap();
+        assert_eq!(
+            one.access_types,
+            Some(AccessSet::single(AccessType::ThreeGpp))
+        );
+        assert_eq!((one.max_ues_3gpp, one.max_pdu_n3gpp), (Some(7), Some(8)));
+        for bad in ["[WIFI]", "[]"] {
+            limits(&format!("      access_types: {bad}\n")).unwrap_err();
+        }
+    }
+
     #[test]
     fn test_yaml_oauth2_absent_defaults_off() {
         let yaml = "nsacf:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: 7813\n";
@@ -3475,6 +3565,12 @@ nsacf:
     /// per-access counts live there now that `roaming-quotas` carries the spec's
     /// `QuotaUpdateResponseData`, which has ceilings only).
     async fn create_quota(client: &SbiClient, sst: u8, max_ues: u64, max_pdu: u64) -> String {
+        // The context is one for all tests, and a quota keeps its members (#2996).
+        with_nsacf_context(|c| {
+            if let Some(old) = c.quota_find_by_snssai(&SNssai::new(sst, None)) {
+                c.quota_remove(old.id);
+            }
+        });
         let resp = client
             .post_json(
                 "/nnsacf-nsac/v1/slice-quotas",
@@ -3528,6 +3624,80 @@ nsacf:
                 "acuOperationList": [{ "updateFlag": flag, "snssai": {"sst": sst} }]
             }]
         })
+    }
+
+    /// #2995, #2997, #3003: the requester NF, the second leg of a PDU session and the
+    /// limit of the target access type arrive at the counts, through the SBI.
+    #[tokio::test]
+    async fn the_sbi_counts_per_requester_and_leg_2995_2997_3003() {
+        let (server, port, _ctx_guard) = start_nsacf_server().await;
+        let client = SbiClient::with_host_port("127.0.0.1", port);
+        let quota = create_quota(&client, 195, 10, 10).await;
+
+        for (nf, flag, left) in [
+            ("amf-a", "INCREASE", 1),
+            ("amf-b", "INCREASE", 1),
+            ("amf-a", "DECREASE", 1),
+            ("amf-b", "DECREASE", 0),
+        ] {
+            let mut body = ue_ac_body("imsi-1951", flag, 195);
+            body["nfId"] = json!(nf);
+            let resp = client.post_json("/nnsacf-nsac/v1/slices/ues", &body);
+            assert_eq!(resp.await.expect("response").status, 204);
+            let now = get_quota(&client, &quota).await;
+            assert_eq!(now["currentUes"], left, "{flag} of {nf}");
+        }
+
+        let pdu = |psi: u8, flag: &str, access: &[&str]| {
+            let mut info = json!({"supi": "imsi-1951", "pduSessionId": psi, "anType": access[0],
+                "acuOperationList": [{"updateFlag": flag, "snssai": {"sst": 195}}]});
+            if let Some(second) = access.get(1) {
+                info["additionalAnType"] = json!(second);
+            }
+            let body = json!({"nfId": "smf-1", "pduACRequestInfo": [info]});
+            let client = SbiClient::with_host_port("127.0.0.1", port);
+            async move {
+                client
+                    .post_json("/nnsacf-nsac/v1/slices/pdus", &body)
+                    .await
+                    .expect("response")
+            }
+        };
+        const G: &str = "3GPP_ACCESS";
+        const N: &str = "NON_3GPP_ACCESS";
+        for (flag, access, left) in [
+            ("INCREASE", &[G, N][..], 1),
+            ("DECREASE", &[N], 1),
+            ("DECREASE", &[G], 0),
+        ] {
+            assert_eq!(pdu(1, flag, access).await.status, 204);
+            let now = get_quota(&client, &quota).await;
+            assert_eq!(now["currentPduSessions"], left, "{flag} {access:?}");
+        }
+
+        let mut limit = ac_update_data(195, 10, 10);
+        limit["maxPdu3gpp"] = json!(1);
+        let resp = client.post_json("/nnsacf-nsac/v1/slices/local-configs/update", &limit);
+        assert_eq!(resp.await.expect("response").status, 204);
+        assert_eq!(pdu(1, "INCREASE", &[G]).await.status, 204);
+        assert_eq!(pdu(2, "INCREASE", &[N]).await.status, 204);
+        let mut body = json!({"nfId": "smf-1", "pduACRequestInfo": []});
+        for (psi, access) in [(1, G), (2, G)] {
+            body["pduACRequestInfo"].as_array_mut().unwrap().push(
+                json!({"supi": "imsi-1951", "pduSessionId": psi, "anType": access,
+                "acuOperationList": [{"updateFlag": "UPDATE", "snssai": {"sst": 195}}]}),
+            );
+        }
+        let resp = client.post_json("/nnsacf-nsac/v1/slices/pdus", &body);
+        let resp = resp.await.expect("response");
+        assert_eq!(resp.status, 200, "one of the two is refused");
+        let v: serde_json::Value =
+            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+        let failed = &v["acuFailureList"]["imsi-1951"];
+        assert_eq!(failed.as_array().unwrap().len(), 1);
+        assert_eq!(failed[0]["reason"], "EXCEED_MAX_PDU_NUM_3GPP");
+        assert_eq!(failed[0]["pduSessionId"], 2);
+        server.stop().await.expect("stop");
     }
 
     #[tokio::test]
@@ -3799,11 +3969,12 @@ nsacf:
     /// the two dispatches that happen at SUBSCRIBE time, both of which go through
     /// `tokio::spawn` and so are invisible to a test that only checks the 201:
     ///
-    /// 1. the `immediateFlag` report (TS 29.536 5.3.2.2.2), and
+    /// 1. the report of a threshold that is reached already (TS 29.536
+    ///    §5.3.2.4.1, #2998), and
     /// 2. the immediate EAC notification on a FIRST subscription (5.2.2.2.2).
     ///
-    /// The two negatives are what make the positives mean something: without the
-    /// flag nothing is reported at subscribe time, and a REPEAT EAC subscription
+    /// The two negatives are what make the positives mean something: below the
+    /// threshold nothing is reported at subscribe time, and a REPEAT EAC subscription
     /// from the same `nfId` is not re-notified.
     #[tokio::test]
     async fn subscribe_time_dispatches_actually_arrive_at_the_consumer() {
@@ -3838,25 +4009,19 @@ nsacf:
         // rather than "nothing configured yet").
         create_quota(&client, 96, 10, 100).await;
 
-        // ── 1. immediateFlag: a report must arrive with no admission at all ──
-        //
-        // The trigger is REACHING_THRESHOLD with a threshold of 90%, and occupancy
-        // is 0%, so the trigger gate would SUPPRESS this report. It arrives only
-        // because `immediateFlag` bypasses the gate — which is the whole point of
-        // 5.3.2.2.2 and cannot be observed from the 201 alone.
+        // ── 1. a reached threshold: a report must arrive with no admission at all ──
         let resp = client
             .post_json(
                 "/nnsacf-slice-ee/v1/subscriptions",
                 &json!({
                     "eventNotifyUri": cb,
-                    "nfId": "amf-96-immediate",
-                    "notifyCorrelationId": "corr-96-immediate",
+                    "nfId": "amf-96-reached",
+                    "notifyCorrelationId": "corr-96-reached",
                     "event": {
                         "eventType": "NUM_OF_REGD_UES",
                         "eventFilter": [{"sst": 96}],
-                        "eventTrigger": "REACHING_THRESHOLD",
-                        "notifThreshold": 90,
-                        "immediateFlag": true
+                        "eventTrigger": "THRESHOLD",
+                        "notifThreshold": {"numericValNumUes": 0}
                     }
                 }),
             )
@@ -3864,30 +4029,28 @@ nsacf:
             .expect("response");
         assert_eq!(resp.status, 201);
 
-        let mut immediate_report: Option<serde_json::Value> = None;
+        let mut reached: Option<serde_json::Value> = None;
         for _ in 0..8 {
             let Ok(Some(text)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await
             else {
                 break;
             };
             let v: serde_json::Value = serde_json::from_str(&text).expect("JSON body");
-            if v["notifyCorrelationId"] == "corr-96-immediate" {
-                immediate_report = Some(v);
+            if v["notifyCorrelationId"] == "corr-96-reached" {
+                reached = Some(v);
                 break;
             }
         }
-        let report = immediate_report.expect(
-            "immediateFlag must produce a report AT SUBSCRIBE TIME, with no admission and              despite the trigger gate",
-        );
+        let report = reached.expect("a threshold that is reached is told at subscribe time");
         // The SACEventReport shape (TS 29.536 6.2.6.2.4), so this cannot pass on a
         // bare POST that carries nothing useful.
         assert_eq!(report["report"]["eventFilter"]["sst"], 96);
         assert!(
             report["report"]["sliceStautsInfo"]["reachedNumUes"]["numericValNumUes"].is_number(),
-            "the immediate report carries the CURRENT counts: {report}"
+            "the report carries the CURRENT counts: {report}"
         );
 
-        // ── 2. the negative: no immediateFlag means nothing at subscribe time ──
+        // ── 2. the negative: below the threshold, nothing at subscribe time ──
         let resp = client
             .post_json(
                 "/nnsacf-slice-ee/v1/subscriptions",
@@ -3898,8 +4061,8 @@ nsacf:
                     "event": {
                         "eventType": "NUM_OF_REGD_UES",
                         "eventFilter": [{"sst": 96}],
-                        "eventTrigger": "REACHING_THRESHOLD",
-                        "notifThreshold": 90
+                        "eventTrigger": "THRESHOLD",
+                        "notifThreshold": {"percValueNumUes": 90}
                     }
                 }),
             )
@@ -3913,7 +4076,7 @@ nsacf:
             let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
             assert_ne!(
                 v["notifyCorrelationId"], "corr-96-quiet",
-                "a subscription WITHOUT immediateFlag must not report at subscribe time: {v}"
+                "a subscription below its threshold must not report at subscribe time: {v}"
             );
         }
 
@@ -5231,158 +5394,98 @@ nsacf:
         doc
     }
 
-    /// #96 criteria 5+6+7: the trigger semantics, `maxReports`, expiry and
-    /// `notifyCorrelationId`, decided by the pure `report_decision`.
-    ///
-    /// Pure so the PERIODIC case is observable without sleeping and the threshold
-    /// EDGE is observable without driving admissions — the two properties a
-    /// notification-count test cannot separate.
+    /// The numbers of slice 96 with `ues` of 100.
+    fn status_96(ues: u64) -> context::SliceStatus {
+        context::SliceStatus {
+            s_nssai: SNssai::new(96, None),
+            access: None,
+            num_ues: ues,
+            perc_ues: ues,
+            num_pdu: 0,
+            perc_pdu: 0,
+        }
+    }
+
+    fn subscription_96(event: serde_json::Value, top: serde_json::Value) -> SacSubscription {
+        let doc = subscription_doc("http://127.0.0.1:9/cb", event, top);
+        let (event_type, snssais) = validate_subscription_doc(&doc).expect("valid");
+        build_subscription("sub-96", &doc, &event_type, snssais)
+    }
+
+    /// #96, #2998: a threshold is reported each time it is reached or left, and
+    /// not in between. The numbers are the example of TS 29.536 §5.3.2.4.1.
     #[test]
-    fn report_triggers_gate_emission() {
-        use context::ReportDecision;
-        let base = build_subscription(
-            "sub-96",
-            &subscription_doc("http://127.0.0.1:9/cb", json!({}), json!({})),
-            "NUM_OF_REGD_UES",
-            vec![SNssai::new(96, None)],
-        );
-
-        // THRESHOLD with a 50% UE threshold: below it, silence.
-        let mut th = base.clone();
-        th.event_trigger = Some("THRESHOLD".to_string());
-        th.notif_threshold = Some(json!({"percValueNumUes": 50}));
-        assert_eq!(
-            th.report_decision(1, 10, 0, 0, 1_000),
-            ReportDecision::Suppress,
-            "sub-threshold churn must not notify"
-        );
-        // Crossing it reports ONCE...
-        assert_eq!(th.report_decision(5, 50, 0, 0, 1_000), ReportDecision::Emit);
-        // ...and while it stays over, it does not report again (edge, not level).
-        let mut over = th.clone();
-        over.over_threshold = true;
-        assert_eq!(
-            over.report_decision(6, 60, 0, 0, 1_000),
-            ReportDecision::Suppress,
-            "a sustained over-threshold condition must report once, not per admit"
-        );
-        // Falling back below re-arms, so the NEXT crossing reports again.
-        assert!(!over.over_threshold_now(1, 10, 0, 0));
-
-        // An absolute-count threshold works the same way, and ANY met member
-        // crosses (a consumer that set two must not be silenced).
-        let mut abs = th.clone();
-        abs.notif_threshold = Some(json!({"numericValNumUes": 3, "percValueNumPduSess": 90}));
-        assert!(
-            abs.over_threshold_now(3, 1, 0, 0),
-            "the UE count alone crosses"
-        );
-        assert!(!abs.over_threshold_now(2, 1, 0, 0));
-
-        // A THRESHOLD trigger with NO threshold degenerates to report-each-change
-        // rather than never reporting.
-        let mut nothr = th.clone();
-        nothr.notif_threshold = None;
-        assert_eq!(
-            nothr.report_decision(0, 0, 0, 0, 1_000),
-            ReportDecision::Emit
-        );
-
-        // PERIODIC: paced by notificationPeriod, not by the event.
-        let mut per = base.clone();
-        per.event_trigger = Some("PERIODIC".to_string());
-        per.notification_period = Some(30);
-        per.last_report_at = 1_000;
-        assert_eq!(
-            per.report_decision(99, 99, 0, 0, 1_020),
-            ReportDecision::Suppress,
-            "inside the period, even a big change waits"
-        );
-        assert_eq!(per.report_decision(0, 0, 0, 0, 1_030), ReportDecision::Emit);
-        // A PERIODIC subscription with no period cannot be paced, so it reports.
-        let mut per0 = per.clone();
-        per0.notification_period = None;
-        assert_eq!(
-            per0.report_decision(0, 0, 0, 0, 1_001),
-            ReportDecision::Emit
-        );
-
-        // An unrecognised (forward-compatible) trigger token is edge-triggered,
-        // not rejected: SACEventTrigger is an anyOf.
-        let mut future = th.clone();
-        future.event_trigger = Some("SOME_REL20_TRIGGER".to_string());
-        assert_eq!(
-            future.report_decision(5, 50, 0, 0, 1_000),
-            ReportDecision::Emit
-        );
-
-        // maxReports: spent means REMOVE, not merely "not now".
-        let mut capped = base.clone();
-        capped.max_reports = Some(2);
-        capped.report_count = 2;
-        assert_eq!(
-            capped.report_decision(0, 0, 0, 0, 1_000),
-            ReportDecision::Exhausted
-        );
-        capped.report_count = 1;
-        assert_eq!(
-            capped.report_decision(0, 0, 0, 0, 1_000),
-            ReportDecision::Emit
-        );
-
-        // Expiry: also Exhausted, so the subscription is removed rather than kept.
-        let mut expired = base.clone();
-        expired.expiry = Some(nextgcore_sbi::datetime::epoch_to_rfc3339(500));
-        assert_eq!(
-            expired.report_decision(0, 0, 0, 0, 1_000),
-            ReportDecision::Exhausted
-        );
-        expired.expiry = Some(nextgcore_sbi::datetime::epoch_to_rfc3339(2_000));
-        assert_eq!(
-            expired.report_decision(0, 0, 0, 0, 1_000),
-            ReportDecision::Emit
-        );
-
-        // REGRESSION (RFC 3339 migration 5 of 5): a consumer's `expiry` is stored
-        // VERBATIM by the create path, and the shared parser used to REFUSE any
-        // non-UTC offset. An unparsed expiry skipped the check below, so a
-        // conformant `+02:00` expiry meant the subscription never became Exhausted
-        // and kept reporting past its own deadline. The offset is now applied, so
-        // these three spellings of the same instant agree.
-        //
-        // 1970-01-01T00:16:40Z is epoch 1000, so an expiry of epoch 500 in any zone
-        // must be Exhausted at now=1000.
-        for expiry in [
-            "1970-01-01T00:08:20Z",
-            "1970-01-01T02:08:20+02:00",
-            "1970-01-01T02:08:20+0200",
+    fn a_threshold_is_reported_in_both_directions_2998() {
+        use context::ReportCause::{Change, Subscribed, Tick};
+        for threshold in [
+            json!({"numericValNumUes": 100}),
+            json!({"percValueNumUes": 100}),
+            // ANY met member reaches it: a consumer that set two is not silenced.
+            json!({"numericValNumUes": 100, "percValueNumPduSess": 90}),
         ] {
-            let mut s = base.clone();
-            s.expiry = Some(expiry.to_string());
-            assert_eq!(
-                s.report_decision(0, 0, 0, 0, 1_000),
-                ReportDecision::Exhausted,
-                "an expired subscription is spent whatever zone its expiry uses: {expiry}"
+            let mut sub = subscription_96(
+                json!({"eventTrigger": "THRESHOLD", "notifThreshold": threshold}),
+                json!({}),
             );
+            assert_eq!(sub.due(Subscribed, vec![status_96(100)], 1_000).len(), 1);
+            let told: Vec<u64> = [99, 90, 100, 110]
+                .into_iter()
+                .filter(|n| !sub.due(Change, vec![status_96(*n)], 1_000).is_empty())
+                .collect();
+            assert_eq!(told, [99, 100], "{threshold}");
         }
-        // The complement, so this cannot pass by treating everything as expired.
-        let mut live = base.clone();
-        live.expiry = Some("1970-01-01T02:33:20+02:00".to_string()); // epoch 2000
-        assert_eq!(
-            live.report_decision(0, 0, 0, 0, 1_000),
-            ReportDecision::Emit
+        // Below it at the start there is nothing to tell.
+        let mut sub = subscription_96(
+            json!({"eventTrigger": "SOME_LATER_TRIGGER", "notifThreshold": {"numericValNumUes": 5}}),
+            json!({}),
         );
-        // #856 review: an expiry that cannot be read ends the subscription
-        // (fail closed) rather than making it immortal.
-        for unreadable in ["2026-6-1T00:00:00Z", "2026-02-30T00:00:00Z", "not a date"] {
-            let mut bad = base.clone();
-            bad.expiry = Some(unreadable.to_string());
-            assert_eq!(
-                bad.report_decision(0, 0, 0, 0, 1_000),
-                ReportDecision::Exhausted,
-                "{unreadable}"
-            );
+        assert!(sub.due(Subscribed, vec![status_96(4)], 1_000).is_empty());
+        assert_eq!(sub.due(Change, vec![status_96(5)], 1_000).len(), 1);
+        // Without a threshold each change is reported, and only a change.
+        let mut sub = subscription_96(json!({}), json!({}));
+        assert!(sub.due(Subscribed, vec![status_96(4)], 1_000).is_empty());
+        assert!(sub.due(Tick, vec![status_96(4)], 1_000).is_empty());
+        for _ in 0..2 {
+            assert_eq!(sub.due(Change, vec![status_96(4)], 1_000).len(), 1);
         }
+    }
+
+    /// #2999: PERIODIC is paced by the clock and not by the event.
+    #[test]
+    fn a_periodic_subscription_is_paced_by_the_clock_2999() {
+        use context::ReportCause::{Change, Tick};
+        let mut sub = subscription_96(
+            json!({"eventTrigger": "PERIODIC", "notificationPeriod": 30}),
+            json!({}),
+        );
+        sub.last_report_at = 1_000;
+        assert!(sub.due(Change, vec![status_96(99)], 2_000).is_empty());
+        assert!(sub.due(Tick, vec![status_96(1)], 1_029).is_empty());
+        assert_eq!(sub.due(Tick, vec![status_96(1)], 1_030).len(), 1);
+    }
+
+    /// The expiry of a subscription, whatever zone it is written in. One that
+    /// cannot be read has passed (#856 review), and `maxReports` is a limit.
+    #[test]
+    fn a_subscription_is_over_at_its_expiry_or_its_last_report() {
+        let mut sub = subscription_96(json!({}), json!({"maxReports": 2}));
+        assert!(!sub.is_expired(1_000));
+        for (expiry, over) in [
+            ("1970-01-01T00:08:20Z", true),
+            ("1970-01-01T02:08:20+02:00", true),
+            ("1970-01-01T02:08:20+0200", true),
+            ("1970-01-01T02:33:20+02:00", false),
+            ("2026-6-1T00:00:00Z", true),
+            ("2026-02-30T00:00:00Z", true),
+            ("not a date", true),
+        ] {
+            sub.expiry = Some(expiry.to_string());
+            assert_eq!(sub.is_expired(1_000), over, "{expiry}");
+        }
+        sub.report_count = 1;
+        assert!(!sub.is_spent());
+        sub.report_count = 2;
+        assert!(sub.is_spent());
     }
 
     /// #856 review: a create or modify whose `expiry` is not an RFC 3339
@@ -5611,43 +5714,275 @@ nsacf:
         with_nsacf_context(|c| c.subscription_remove("sub-96c"));
     }
 
-    /// The report counter and edge state are recorded by the store, so
-    /// `maxReports` survives and a sustained condition cannot re-report.
+    /// A context of its own with slice 96 for 100 UEs, `n` of them registered.
+    fn context_96(n: u64) -> NsacfContext {
+        let mut ctx = NsacfContext::new();
+        ctx.init(64);
+        ctx.quota_add(SNssai::new(96, None), 100, 100);
+        (0..n).for_each(|i| admit_96(&ctx, i, context::AccessType::ThreeGpp));
+        ctx
+    }
+
+    fn admit_96(ctx: &NsacfContext, i: u64, access: context::AccessType) {
+        let admitted = ctx.admit_ue(
+            &SNssai::new(96, None),
+            "amf-96",
+            &format!("imsi-96-{i}"),
+            context::AccessSet::single(access),
+        );
+        assert!(matches!(admitted.0, AdmissionResult::Admitted));
+    }
+
+    fn ues_of(due: &[context::DueReports]) -> Vec<u64> {
+        let items = due.iter().flat_map(|d| &d.items);
+        items.map(|i| i.num_ues).collect()
+    }
+
+    /// #2999: periodic reports come without any admission, `maxReports` ends the
+    /// subscription with its last one, and an expired one is removed in silence.
     #[test]
-    fn report_bookkeeping_charges_and_records_the_edge() {
-        nsacf_context_init(64);
-        let doc = subscription_doc("http://127.0.0.1:9/cb", json!({}), json!({"maxReports": 2}));
-        let sub = build_subscription(
-            "sub-96d",
-            &doc,
-            "NUM_OF_REGD_UES",
-            vec![SNssai::new(96, None)],
+    fn time_alone_sends_periodic_reports_and_ends_subscriptions_2999() {
+        let ctx = context_96(3);
+        let mut sub = subscription_96(
+            json!({"eventTrigger": "PERIODIC", "notificationPeriod": 60}),
+            json!({"maxReports": 2}),
         );
-        with_nsacf_context(|c| c.subscription_add(sub));
+        sub.last_report_at = 1_000;
+        assert!(ctx.subscription_add(sub));
+        let mut quiet = subscription_96(json!({}), json!({"expiry": "1970-01-01T00:20:00Z"}));
+        quiet.subscription_id = "quiet".to_string();
+        assert!(ctx.subscription_add(quiet));
 
-        with_nsacf_context(|c| c.subscription_note_report("sub-96d", true, 1_234));
-        let after = with_nsacf_context(|c| c.subscription_get("sub-96d"))
-            .flatten()
-            .expect("there");
-        assert_eq!(after.report_count, 1);
-        assert!(
-            after.over_threshold,
-            "the edge must be recorded with the report"
-        );
-        assert_eq!(after.last_report_at, 1_234);
-
-        // The suppressed path re-arms the edge WITHOUT charging a report.
-        with_nsacf_context(|c| c.subscription_note_threshold("sub-96d", false));
-        let after = with_nsacf_context(|c| c.subscription_get("sub-96d"))
-            .flatten()
-            .expect("there");
-        assert!(!after.over_threshold, "falling below must re-arm the edge");
+        assert!(ctx.reports_after_time(1_059).is_empty());
+        let due = ctx.reports_after_time(1_060);
+        assert_eq!((ues_of(&due), due[0].remaining), (vec![3], Some(1)));
+        assert!(ctx.reports_after_time(1_119).is_empty());
+        assert!(ctx.subscription_get("quiet").is_some());
+        let due = ctx.reports_after_time(1_200);
+        assert_eq!((ues_of(&due), due[0].remaining), (vec![3], Some(0)));
         assert_eq!(
-            after.report_count, 1,
-            "re-arming must not consume a report from the budget"
+            report_item(&due[0], &due[0].items[0])["eventState"]["active"],
+            false
         );
+        assert_eq!(
+            ctx.subscription_count(),
+            0,
+            "one is spent, the other expired"
+        );
+        assert!(ctx.reports_after_time(9_999).is_empty());
+    }
 
-        with_nsacf_context(|c| c.subscription_remove("sub-96d"));
+    /// #2999: the number of subscriptions has a limit.
+    #[test]
+    fn subscriptions_have_a_limit_2999() {
+        let ctx = context_96(0);
+        let mut sub = subscription_96(json!({}), json!({}));
+        for i in 0..context::MAX_SUBSCRIPTIONS {
+            sub.subscription_id = i.to_string();
+            assert!(ctx.subscription_add(sub.clone()));
+        }
+        sub.subscription_id = "one more".to_string();
+        assert!(!ctx.subscription_add(sub));
+        assert!(ctx.subscription_remove("0"));
+    }
+
+    /// #2998: the store keeps the threshold state from the subscription on, over
+    /// releases and a new limit.
+    #[test]
+    fn a_reached_threshold_is_told_at_once_and_after_a_new_limit_2998() {
+        let ctx = context_96(4);
+        let slice = SNssai::new(96, None);
+        let sub = subscription_96(
+            json!({"eventTrigger": "THRESHOLD", "notifThreshold": {"percValueNumUes": 4}}),
+            json!({}),
+        );
+        ctx.subscription_add(sub);
+        let due = ctx.reports_after_subscribe("sub-96", false, 1_000);
+        assert_eq!(ues_of(due.as_slice()), [4]);
+        assert!(ctx.reports_after_change(&slice, 1_000).is_empty());
+        // 4 of 200 is 2 percent.
+        ctx.quota_configure(slice.clone(), 200, 100, Default::default());
+        assert_eq!(ues_of(&ctx.reports_after_change(&slice, 1_000)), [4]);
+        assert!(ctx.reports_after_change(&slice, 1_000).is_empty());
+        // Another slice is not evaluated.
+        ctx.quota_configure(slice.clone(), 100, 100, Default::default());
+        assert!(ctx
+            .reports_after_change(&SNssai::new(97, None), 1_000)
+            .is_empty());
+        assert_eq!(ues_of(&ctx.reports_after_change(&slice, 1_000)), [4]);
+    }
+
+    /// #3001: a filter gets the numbers of its access type, with the type; so does
+    /// each access type of a slice with a limit per access type.
+    #[test]
+    fn reports_are_per_access_type_3001() {
+        use context::AccessType::{NonThreeGpp, ThreeGpp};
+        let ctx = context_96(3);
+        admit_96(&ctx, 7, NonThreeGpp);
+        let slice = SNssai::new(96, None);
+        let numbers = |event: serde_json::Value| -> Vec<(Option<context::AccessType>, u64, u64)> {
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut sub = subscription_96(event, json!({}));
+            sub.subscription_id = id.clone();
+            ctx.subscription_add(sub);
+            let due = ctx
+                .reports_after_subscribe(&id, true, 1_000)
+                .expect("a report");
+            ctx.subscription_remove(&id);
+            due.items
+                .iter()
+                .map(|i| (i.access, i.num_ues, i.perc_ues))
+                .collect()
+        };
+        let only = |access: &str| json!({ "accessTypeFilter": [access] });
+        assert_eq!(numbers(json!({})), [(None, 4, 4)]);
+        assert_eq!(numbers(only("3GPP_ACCESS")), [(Some(ThreeGpp), 3, 3)]);
+        assert_eq!(
+            numbers(only("NON_3GPP_ACCESS")),
+            [(Some(NonThreeGpp), 1, 1)]
+        );
+        // The threshold is compared with the number of the filter.
+        let mut sub = subscription_96(
+            json!({"accessTypeFilter": ["NON_3GPP_ACCESS"], "notifThreshold": {"numericValNumUes": 2}}),
+            json!({}),
+        );
+        sub.event_trigger = Some("THRESHOLD".to_string());
+        ctx.subscription_add(sub);
+        assert!(ctx
+            .reports_after_subscribe("sub-96", false, 1_000)
+            .is_none());
+        admit_96(&ctx, 8, NonThreeGpp);
+        let due = ctx.reports_after_change(&slice, 1_000);
+        assert_eq!(ues_of(&due), [2]);
+        assert_eq!(
+            report_item(&due[0], &due[0].items[0])["accessType"],
+            "NON_3GPP_ACCESS"
+        );
+        // A limit for one access type: the slice is reported per access type.
+        let limits = parse_access_limits_or_keep(&json!({"maxUes3gpp": 6}), None);
+        ctx.quota_configure(slice, 100, 100, limits);
+        let got = numbers(json!({}));
+        assert_eq!(
+            got.iter().map(|n| (n.0, n.1)).collect::<Vec<_>>(),
+            [(Some(ThreeGpp), 3), (Some(NonThreeGpp), 2)]
+        );
+    }
+
+    /// #2999, #3001: what cannot be done is refused, and a period that is too short
+    /// is raised, which the answer shows.
+    #[tokio::test]
+    async fn an_event_that_cannot_be_served_is_refused_3001() {
+        for (event, status, cause) in [
+            (
+                json!({"accessTypeFilter": []}),
+                400,
+                "OPTIONAL_IE_INCORRECT",
+            ),
+            (
+                json!({"accessTypeFilter": ["WIFI"]}),
+                400,
+                "OPTIONAL_IE_INCORRECT",
+            ),
+            (json!({"serviceAreaFilter": ["a1"]}), 403, "UNSPECIFIED"),
+            (
+                json!({"eventTrigger": "PERIODIC"}),
+                400,
+                "MANDATORY_IE_MISSING",
+            ),
+            (
+                json!({"notificationPeriod": "60"}),
+                400,
+                "OPTIONAL_IE_INCORRECT",
+            ),
+            (
+                json!({"eventFilter": [{"sd": "000001"}]}),
+                400,
+                "MANDATORY_IE_INCORRECT",
+            ),
+        ] {
+            let doc = subscription_doc("http://127.0.0.1:9/cb", event.clone(), json!({}));
+            let refused = validate_subscription_doc(&doc).expect_err("refused");
+            assert_eq!(refused.status, status, "{event}");
+            assert!(refused.http.content.unwrap().contains(cause), "{event}");
+        }
+        let _ctx_guard = GLOBAL_CTX_TEST_LOCK.lock().await;
+        nsacf_context_init(64);
+        let doc = subscription_doc(
+            "http://127.0.0.1:9/cb",
+            json!({"eventTrigger": "PERIODIC", "notificationPeriod": 1}),
+            json!({}),
+        );
+        let request = as_nf_1865(SbiRequest::post("/nnsacf-slice-ee/v1/subscriptions"))
+            .with_body(doc.to_string(), "application/json");
+        let created = handle_slice_ee_subscribe(&request).await;
+        let created: serde_json::Value =
+            serde_json::from_str(created.http.content.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            created["subscription"]["event"]["notificationPeriod"],
+            context::MIN_NOTIFICATION_PERIOD
+        );
+        let id = created["subscriptionId"].as_str().unwrap();
+        with_nsacf_context(|c| c.subscription_remove(id));
+    }
+
+    /// #3000: `immediateFlag` puts the numbers into the answer, and nothing is
+    /// notified. With `maxReports` 1 the subscription is over with it. A PUT with the
+    /// flag gets them too, and charges them.
+    #[tokio::test]
+    async fn an_immediate_report_is_in_the_answer_3000() {
+        let _ctx_guard = GLOBAL_CTX_TEST_LOCK.lock().await;
+        nsacf_context_init(64);
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let slice = SNssai::new(230, None);
+        with_nsacf_context(|c| {
+            c.quota_add(slice.clone(), 10, 10);
+            let access = context::AccessSet::single(context::AccessType::ThreeGpp);
+            c.admit_ue(&slice, "amf-98", "imsi-98-1", access);
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let callback = format!("http://{}/cb", listener.local_addr().unwrap());
+        let doc = |max: u32| {
+            let event = json!({"eventFilter": [{"sst": 230}], "immediateFlag": true});
+            subscription_doc(&callback, event, json!({ "maxReports": max }))
+        };
+        let body = |r: &SbiResponse| -> serde_json::Value {
+            serde_json::from_str(r.http.content.as_deref().unwrap()).unwrap()
+        };
+        let post = |doc: serde_json::Value| {
+            as_nf_1865(SbiRequest::post("/nnsacf-slice-ee/v1/subscriptions"))
+                .with_body(doc.to_string(), "application/json")
+        };
+        let stored = |id: &str| with_nsacf_context(|c| c.subscription_get(id)).flatten();
+
+        let once = handle_slice_ee_subscribe(&post(doc(1))).await;
+        assert_eq!(once.status, 201);
+        let once = body(&once);
+        let report = &once["report"];
+        assert_eq!(
+            report["sliceStautsInfo"]["reachedNumUes"]["numericValNumUes"],
+            1
+        );
+        assert_eq!(
+            report["eventState"],
+            json!({"active": false, "remainReports": 0})
+        );
+        assert!(stored(once["subscriptionId"].as_str().unwrap()).is_none());
+
+        let more = body(&handle_slice_ee_subscribe(&post(doc(3))).await);
+        let id = more["subscriptionId"].as_str().unwrap();
+        assert_eq!(more["report"]["eventState"]["remainReports"], 2);
+        let put = as_nf_1865(SbiRequest::put(format!(
+            "/nnsacf-slice-ee/v1/subscriptions/{id}"
+        )))
+        .with_body(doc(3).to_string(), "application/json");
+        let put = handle_slice_ee_modify_complete(id, &put).await;
+        assert_eq!(put.status, 200);
+        assert_eq!(body(&put)["report"]["eventState"]["remainReports"], 1);
+        assert_eq!(stored(id).expect("two of three").report_count, 2);
+
+        let told = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+        assert!(told.is_err(), "nothing is notified");
+        with_nsacf_context(|c| c.subscription_remove(id));
     }
 
     /// #96 criterion 4: the current EAC modes are available for the immediate
@@ -5986,12 +6321,6 @@ mod subscription_owner_tests_1865 {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_subscriber_whose_identities_disagree_stores_nothing_1865() {
         nsacf_context_init(64);
-        let before = with_nsacf_context(|c| {
-            c.subscriptions_matching(&SNssai::new(19, None))
-                .into_iter()
-                .filter(|s| s.notification_uri.ends_with("/mixed-1865"))
-                .count()
-        });
         let mut d = doc("http://127.0.0.1:9/mixed-1865");
         d["event"]["eventFilter"] = json!([{"sst": 19}]);
         let r = nsacf_sbi_request_handler(with_identity(
@@ -6002,13 +6331,11 @@ mod subscription_owner_tests_1865 {
         ))
         .await;
         assert_eq!(r.status, 403);
-        let after = with_nsacf_context(|c| {
-            c.subscriptions_matching(&SNssai::new(19, None))
-                .into_iter()
-                .filter(|s| s.notification_uri.ends_with("/mixed-1865"))
-                .count()
-        });
-        assert_eq!(before, after, "nothing stored for a refused subscribe");
+        let stored = with_nsacf_context(|c| c.subscription_uris()).unwrap_or_default();
+        assert!(
+            !stored.iter().any(|uri| uri.ends_with("/mixed-1865")),
+            "nothing stored for a refused subscribe"
+        );
     }
 }
 

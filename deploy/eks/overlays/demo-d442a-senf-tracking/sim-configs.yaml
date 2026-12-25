@@ -62,7 +62,7 @@ data:
     nkef_enabled: false
     isac_enabled: true
     agent_enabled: false
-    as_security_enabled: false
+    as_security_enabled: true
     sim_position:
       x: 0
       y: 22
@@ -131,7 +131,7 @@ data:
     nkef_enabled: false
     isac_enabled: true
     agent_enabled: false
-    as_security_enabled: false
+    as_security_enabled: true
     sim_position:
       x: 120
       y: -22
@@ -260,4 +260,4 @@ data:
     isac_enabled: false
     federated_learning_enabled: false
     semantic_comm_enabled: false
-    as_security_enabled: false
+    as_security_enabled: true

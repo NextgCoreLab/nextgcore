@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Self-test of demo d441d-predictive-ho's overlay and scenario (nextgsim#467).
-# No cluster, no network. Needs PyYAML and nextgsim checked out beside nextgcore
-# (CI does, for the renders).
+# No cluster, no network. Needs kubectl (kustomize only), PyYAML and nextgsim checked
+# out beside nextgcore (CI does, for the renders).
 #
 #   deploy/eks/overlays/demo-d441d-predictive-ho/test-scenario.sh
 #
@@ -15,7 +15,7 @@
 #      that drifted (two seed lines).
 #   3. the onnx init container (patches/gnb-d441d-onnx.yaml) adds d440b in
 #      verify and the model path in mode onnx only, and refuses a second run.
-#   4. d441d_shadowing_agrees and d441d_banner pass and fail as they must. So
+#   4. d441d_shadowing_agrees, d441d_end_markers and d441d_banner pass and fail as they must. So
 #      does the onnx arm's model pin (nextgcore#2366): d441d_model_pin is the
 #      manifest's sha256, the digest of model/'s .onnx, and refuses a manifest
 #      without one; d441d_model_pinned passes a gNB's log whose every `NWDAF:
@@ -34,6 +34,7 @@
 #      the scorer's table nowhere else. d441d_scorer_ok refuses a missing scorer
 #      and one from before nextgsim#467 PR 1 (no --min-lead-ms), takes
 #      nextgsim's, and runs before the first episode.
+#   8. the UPF logs at info at least, or d441d_end_markers would find no End Marker.
 # `cond && ok ... || not_ok ...` throughout: ok only prints and cannot fail.
 # shellcheck disable=SC2015
 set -euo pipefail
@@ -168,6 +169,20 @@ d441d_shadowing_agrees "${work}/w.log" "${work}/e.log" 5 >/dev/null && not_ok "a
 : > "${work}/none.log"
 d441d_shadowing_agrees "${work}/none.log" "${work}/none.log" 3 >/dev/null && not_ok "no shadowing line passed" || true
 (( fails == before + 3 )) && ok "shadowing: fails on differing lines, another seed, no line" || not_ok "shadowing negatives (${fails})"
+fails=0
+ho='2026-12-24T10:00:00Z [INFO nextgcore_amfd::ngap_handler] HandoverNotify from association 2 (amf_ue_ngap_id=1, ran_ue_ngap_id=1)'
+em='2026-12-24T10:00:00Z [INFO nextgcore_upfd::data_plane] Sent GTP-U End Marker TEID=0x1 to 10.0.0.9:2152'
+printf '%s\n' "${ho}" "${ho/association 2 (*/association 2 rejected: None}" > "${work}/ho.log"
+printf '%s\n' "${em}" > "${work}/em1.log"; printf '%s\n' "${em}" "${em}" > "${work}/em2.log"
+d441d_end_markers "${work}/ho.log" "${work}/em1.log" >/dev/null && (( fails == 0 )) \
+    && ok "End Markers: one for the one handover" || not_ok "End Markers"
+for pair in "ho none" "ho em2" "none none" "none em1"; do
+    d441d_end_markers "${work}/${pair% *}.log" "${work}/${pair#* }.log" >/dev/null && not_ok "End Markers: ${pair} passed" || true
+done
+(( fails == 4 )) && ok "End Markers: fails on none, on two, and without a handover" || not_ok "End Marker negatives (${fails})"
+# shellcheck disable=SC2016 # the literal text of scenario.sh
+[[ "$(grep -c '^    d441d_end_markers "\${S}/amf.log" "\${S}/upf.log"' "${here}/scenario.sh")" == 1 ]] \
+    && ok "End Markers: checked once a seed" || not_ok "the run does not check the End Markers"
 fails=0
 printf '%s\n' '2026-11-18T10:00:00Z  WARN nextgsim_demo: DEMO MODE ACTIVE: d440b-model-verify=verify,d441d-predictive-ho=onnx' > "${work}/b.log"
 d441d_banner "${work}/b.log" onnx >/dev/null && ! d441d_banner "${work}/b.log" lsq >/dev/null \
@@ -353,6 +368,28 @@ above() { sed -n "$(( ${1%%:*} - 1 ))p" "${here}/scenario.sh"; }   # the line be
     && [[ "$(awk -v r="${ret_line}" 'NR > r && !/^[[:space:]]*#/ && /model verified/' "${here}/scenario.sh" | grep -c .)" == 0 ]] \
     && ok "scenario.sh reads the model pin before the first episode and holds each seed's gnb-west.log and gnb-east.log to it, once each, in onnx only" \
     || not_ok "scenario.sh's model pin (the read: ${pin_read:-none}; the check: ${pin_call:-none})"
+
+# --- 8. the UPF's log level ---------------------------------------------------------
+upf_logs_info() {   # RENDER
+    python3 -I - "$1" <<'PY'
+import sys, yaml
+pods = [d["spec"]["template"]["spec"] for d in yaml.safe_load_all(open(sys.argv[1]))
+        if d and d["kind"] in ("Deployment", "StatefulSet", "DaemonSet")]
+upfs = [c for p in pods for c in p["containers"] if c["name"] == "upf"]
+assert upfs, "no container upf"
+for c in upfs:
+    level = next((e.get("value", "") for e in c.get("env", []) if e["name"] == "RUST_LOG"), "info")
+    words = level.split(",")
+    # The level of all modules, and none of upfd's own below it.
+    assert words[0] in ("info", "debug", "trace"), level
+    assert not [w for w in words if w.startswith("nextgcore") and w.split("=")[-1] in ("off", "error", "warn")], level
+    assert "--log-level" not in str(c.get("args", "")) + str(c.get("command", "")), "a log level of its own"
+PY
+}
+kubectl kustomize "${here}" > "${work}/render.yaml"
+sed 's/^\( *value: \)info$/\1warn/' "${work}/render.yaml" > "${work}/quiet.yaml"
+upf_logs_info "${work}/render.yaml" && ! upf_logs_info "${work}/quiet.yaml" 2> /dev/null \
+    && ok "the UPF logs at info, and a level of warn is refused" || not_ok "the UPF's log level"
 
 bash -n "${here}/scenario.sh" && ok "scenario.sh parses" || not_ok "scenario.sh parse"
 echo "1..${n}"

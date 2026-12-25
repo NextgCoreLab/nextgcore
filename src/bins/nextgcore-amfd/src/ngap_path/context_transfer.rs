@@ -1,0 +1,313 @@
+//! The PDU sessions of a UE that moves between AMFs with a mobility registration
+//! (TS 23.502 §4.2.2.2.2 steps 5, 10 and 17), on both sides.
+//!
+//! The new AMF takes the sessions of the transferred context over: it tells each SMF that
+//! it serves the UE now, and puts the session on its own record. The ones it cannot take
+//! over are named to the old AMF, which releases them at their SMFs. The old AMF then drops
+//! the UE without a word to it.
+
+use super::*;
+use crate::context::AssignedEbi;
+use crate::sbi_path::{SbiError, SbiResult};
+
+/// The longest a registration waits for the SMFs to accept the new serving AMF.
+const SMF_WAIT: Duration = Duration::from_secs(3);
+
+/// A PDU session of the transferred context, with the SMF that holds it.
+struct TransferredSession {
+    psi: u8,
+    sm_ref: String,
+    smf: SessionSmf,
+    s_nssai: SNssai,
+    dnn: Option<String>,
+    ebis: Vec<AssignedEbi>,
+}
+
+/// A session whose SMF has this AMF as the serving one.
+struct TakenSession {
+    session: TransferredSession,
+    /// Of the `smContextStatusUri` the SMF was given.
+    nonce: String,
+}
+
+/// What became of the sessions of the transferred context.
+#[derive(Default)]
+pub(super) struct SessionTakeover {
+    /// What the tokens of the status URIs derive from.
+    key: Option<String>,
+    taken: Vec<TakenSession>,
+    /// The old AMF is to release these.
+    refused: Vec<u8>,
+}
+
+/// This AMF, as the SMFs are told of it.
+pub(super) struct ServingAmf {
+    pub(super) instance: String,
+    pub(super) guami: serde_json::Value,
+    pub(super) serving_network: serde_json::Value,
+}
+
+/// The sessions in `ue_context` (TS 29.518 `sessionContextList`), and the PDU session IDs
+/// of those this AMF cannot use: without an SM context or a slice, or on another access.
+fn transferred_sessions(ue_context: &serde_json::Value) -> (Vec<TransferredSession>, Vec<u8>) {
+    let mut sessions: Vec<TransferredSession> = Vec::new();
+    let mut unusable = Vec::new();
+    let listed = ue_context["sessionContextList"].as_array();
+    for context in listed.into_iter().flatten() {
+        // TS 24.007 §11.2.3.1b: 1 to 15.
+        let Some(psi) = context["pduSessionId"]
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|psi| (1..=15).contains(psi))
+        else {
+            log::warn!("a transferred PDU session has no usable ID: ignored");
+            continue;
+        };
+        if sessions.iter().any(|s| s.psi == psi) || unusable.contains(&psi) {
+            continue;
+        }
+        match transferred_session(psi, context) {
+            Some(session) => sessions.push(session),
+            None => unusable.push(psi),
+        }
+    }
+    (sessions, unusable)
+}
+
+fn transferred_session(psi: u8, context: &serde_json::Value) -> Option<TransferredSession> {
+    if context["accessType"]
+        .as_str()
+        .is_some_and(|access| access != "3GPP_ACCESS")
+    {
+        return None;
+    }
+    let text = |name: &str| context[name].as_str().map(str::to_string);
+    let uri = context["smContextRef"].as_str()?;
+    let (sm_ref, smf) = match crate::namf_server::transferred_sm_context_ref(uri) {
+        Some(sm_ref) => (
+            sm_ref,
+            SessionSmf::of_transferred(uri, sm_ref, text("hsmfId"), text("smfBindingInfo"))?,
+        ),
+        // A bare reference names no SMF: the configured one is asked, and refuses a context
+        // it does not hold.
+        None if !uri.is_empty() && !uri.contains('/') => (uri, NgapServer::smf_sbi_target().into()),
+        None => return None,
+    };
+    let s_nssai =
+        crate::slice_selection::snssai_from_json(&context["sNssai"]).filter(|s| s.sst != 0)?;
+    Some(TransferredSession {
+        psi,
+        sm_ref: sm_ref.to_string(),
+        smf,
+        s_nssai,
+        dnn: text("dnn"),
+        ebis: crate::namf_server::allocated_ebis(psi, &context["allocatedEbiList"]),
+    })
+}
+
+/// Tell the SMFs of the sessions in the context the old AMF transferred for `ue` that this
+/// AMF serves the UE now (TS 23.502 §4.2.2.2.2 step 17, TS 29.502 §5.2.2.3.1). `allowed` is
+/// the Allowed NSSAI of the registration.
+///
+/// A session on a slice the UE does not have here ends with the move (step 10), and so does
+/// one whose SMF refuses or does not answer in time. `None` when no context was transferred
+/// for a mobility registration: any other registration ends the sessions (step 14d).
+pub(super) async fn take_over_sessions(
+    ue: &UeNasContext,
+    allowed: &[SNssai],
+    emergency_dnn: &str,
+    amf: &ServingAmf,
+    until: tokio::time::Instant,
+) -> Option<SessionTakeover> {
+    let supi = ue.amf_ue.supi.as_deref()?;
+    let pending = ue
+        .pending_context_transfer
+        .as_ref()
+        .filter(|pending| pending.supi == supi)?;
+    if ue.amf_ue.registration_type != gmm_build::registration_type::MOBILITY_UPDATING {
+        return None;
+    }
+    let (sessions, mut refused) = transferred_sessions(&pending.ue_context);
+    let requested = &ue.amf_ue.requested_nssai;
+    let (sessions, no_slice): (Vec<_>, Vec<_>) = sessions.into_iter().partition(|s| {
+        s.dnn.as_deref() == Some(emergency_dnn)
+            || crate::slice_selection::session_goes_on(
+                &s.s_nssai,
+                // One that names no slice asks for the default ones.
+                if requested.is_empty() {
+                    allowed
+                } else {
+                    requested
+                },
+                allowed,
+            )
+    });
+    refused.extend(no_slice.iter().map(|s| s.psi));
+
+    let key = ue
+        .amf_ue
+        .sm_context_status_key
+        .clone()
+        .unwrap_or_else(crate::sbi_path::new_callback_token);
+    let until = until.min(tokio::time::Instant::now() + SMF_WAIT);
+    let mut updates = tokio::task::JoinSet::new();
+    for session in sessions {
+        let nonce = crate::sbi_path::new_callback_token();
+        let token = crate::sbi_path::sm_context_status_token(&key, session.psi, &nonce);
+        let serving = serde_json::json!({
+            "servingNfId": amf.instance,
+            "guami": amf.guami,
+            "servingNetwork": amf.serving_network,
+            "smContextStatusUri":
+                crate::sbi_path::sm_context_status_uri(supi, session.psi, Some(&token)),
+        });
+        updates.spawn(async move {
+            let answer: SbiResult<()> = tokio::time::timeout_at(until, async {
+                let smf = session.smf.dial().await;
+                crate::sbi_path::call_smf_update_serving_amf(&smf, &session.sm_ref, &serving).await
+            })
+            .await
+            .unwrap_or(Err(SbiError::Timeout));
+            (TakenSession { session, nonce }, answer)
+        });
+    }
+    let mut taken = Vec::new();
+    while let Some(update) = updates.join_next().await {
+        match update {
+            Ok((session, Ok(()))) => taken.push(session),
+            Ok((TakenSession { session, .. }, Err(e))) => {
+                log::warn!(
+                    "PDU session {} is not taken over from the old AMF: its SMF did not accept \
+                     this AMF ({e})",
+                    session.psi
+                );
+                refused.push(session.psi);
+            }
+            Err(e) => log::error!("an SMF update of a context transfer ended: {e}"),
+        }
+    }
+    taken.sort_by_key(|t| t.session.psi);
+    refused.sort_unstable();
+    Some(SessionTakeover {
+        key: Some(key),
+        taken,
+        refused,
+    })
+}
+
+impl NgapServer {
+    /// The registration of the UE goes through: put the sessions that were taken over on its
+    /// record, and tell the old AMF ([`Self::commit_context_transfer`]).
+    pub(super) fn adopt_sessions(&mut self, amf_ue_ngap_id: u64, takeover: SessionTakeover) {
+        let SessionTakeover {
+            key,
+            taken,
+            mut refused,
+        } = takeover;
+        self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            if s.amf_ue.sm_context_status_key.is_none() {
+                s.amf_ue.sm_context_status_key = key;
+            }
+        });
+        let mut adopted = Vec::new();
+        for TakenSession { session, nonce } in taken {
+            let TransferredSession {
+                psi,
+                sm_ref,
+                smf,
+                s_nssai,
+                dnn,
+                ebis,
+            } = session;
+            if !record_amf_session(amf_ue_ngap_id, psi, &sm_ref, s_nssai.sst, s_nssai.sd) {
+                refused.push(psi);
+                continue;
+            }
+            self.sm_context_refs.insert((amf_ue_ngap_id, psi), sm_ref);
+            self.sm_context_smfs.insert((amf_ue_ngap_id, psi), smf);
+            self.sync_session_smf((amf_ue_ngap_id, psi));
+            record_status_nonce(amf_ue_ngap_id, psi, Some(&nonce));
+            {
+                let ctx = crate::context::amf_self();
+                let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(mut sess) = guard.sess_find_by_psi(amf_ue_ngap_id, psi) {
+                    sess.dnn = dnn;
+                    guard.sess_update(&sess);
+                }
+            }
+            self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+                let held = &mut s.amf_ue.assigned_ebis;
+                held.retain(|e| e.pdu_session_id != psi);
+                held.extend(ebis);
+            });
+            adopted.push(psi);
+        }
+        log::info!(
+            "UE {amf_ue_ngap_id}: PDU sessions taken over from the old AMF: {adopted:?}; to be \
+             released: {refused:?} (TS 23.502 §4.2.2.2.2 steps 10, 17)"
+        );
+        self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            s.sessions_moved_in = Some(!refused.is_empty());
+        });
+        self.commit_context_transfer(amf_ue_ngap_id, refused);
+    }
+
+    /// Another AMF has the UE now (TS 29.518 §5.2.2.2.2.1): end what `moved` names at the
+    /// SMFs and the PCF, and drop the UE. Neither the UE nor the UDM is told anything.
+    pub(super) async fn drop_moved_ue(
+        &mut self,
+        amf_ue_ngap_id: u64,
+        moved: crate::context::MovedAway,
+    ) {
+        let Some(state) = self.ue_auth_state.get(amf_ue_ngap_id) else {
+            return;
+        };
+        let held: Vec<(u8, String)> = {
+            let ctx = crate::context::amf_self();
+            let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .sess_list_for_ue(amf_ue_ngap_id)
+                .into_iter()
+                .filter_map(|s| Some((s.psi, s.sm_context_ref?)))
+                .collect()
+        };
+        let mut ended = Vec::new();
+        for (psi, sm_ref) in held {
+            let only = moved.smf_changed.contains(&psi);
+            if !only && moved.taken_over.contains(&psi) {
+                continue;
+            }
+            ended.push(psi);
+            let owner = self.recorded_smf(amf_ue_ngap_id, psi);
+            self.sbi_offload
+                .spawn_keyed_durable((amf_ue_ngap_id, psi), move || async move {
+                    let smf = smf_or_selected(owner).await;
+                    let released = if only {
+                        crate::sbi_path::call_smf_release_replaced_sm_context(&smf, &sm_ref).await
+                    } else {
+                        crate::sbi_path::call_smf_release_sm_context(&smf, &sm_ref).await
+                    };
+                    if let Err(e) = released {
+                        log::warn!("SMF release of PSI {psi} of a UE that moved failed: {e}");
+                    }
+                    None
+                });
+        }
+        log::info!(
+            "UE {amf_ue_ngap_id}: another AMF serves it: its context is removed, PDU sessions \
+             released at their SMFs: {ended:?} (TS 29.518 §5.2.2.2.2.1)"
+        );
+        if !moved.end_policies {
+            // The new AMF goes on with them.
+            self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+                s.policy_association_id = None;
+                s.ue_policy_association_id = None;
+            });
+        }
+        // The UE is registered as before, elsewhere: nobody is told that it is gone.
+        self.end_ue_work(amf_ue_ngap_id);
+        self.remove_ue_record(amf_ue_ngap_id);
+        self.drop_connection_and_entries(amf_ue_ngap_id, &state, true)
+            .await;
+    }
+}

@@ -885,6 +885,29 @@ pub enum BindingRefused {
     Full,
 }
 
+/// TS 29.521 `ParameterCombination` (`paraCom`): for which combination a PCF asks
+/// for the same PCF. A member that is absent is not compared (#3016).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParameterCombination {
+    pub supi: Option<String>,
+    pub dnn: Option<String>,
+    pub snssai: Option<SNssai>,
+}
+
+impl ParameterCombination {
+    fn is_of(&self, sess: &BsfSess) -> bool {
+        (self.supi.is_none() || self.supi == sess.supi)
+            && self.dnn.as_deref().is_none_or(|dnn| {
+                let held = sess.dnn.as_deref();
+                held.is_some_and(|held| held.eq_ignore_ascii_case(dnn))
+            })
+            && self
+                .snssai
+                .as_ref()
+                .is_none_or(|s| (s.sst, s.sd) == (sess.s_nssai.sst, sess.s_nssai.sd))
+    }
+}
+
 pub struct BsfContext {
     /// The PDU session bindings, with the index of their lookup keys
     sess_list: RwLock<SessTable>,
@@ -1008,6 +1031,19 @@ impl BsfContext {
         self.subscription_list.read().map(|m| m.len()).unwrap_or(0)
     }
 
+    /// The PDU session and UE bindings of `supi` that have not expired, in the
+    /// order they were made: what a new subscription is told at once (#3013).
+    pub fn bindings_of(&self, supi: &str, now: i64) -> (Vec<BsfSess>, Vec<PcfUeBinding>) {
+        let sess_list = self.sess_list.read().unwrap_or_else(|e| e.into_inner());
+        let mut sessions: Vec<BsfSess> = sess_list
+            .of_supi(supi)
+            .filter(|s| !s.is_expired(now))
+            .cloned()
+            .collect();
+        sessions.sort_by_key(|s| s.id);
+        (sessions, self.ue_binding_find_matching(Some(supi), None))
+    }
+
     /// Every subscription that wants `event` for `supi` and has not expired.
     ///
     /// Returns clones so the caller can POST notifications without holding the
@@ -1098,13 +1134,59 @@ impl BsfContext {
         ipv6prefix_string: Option<&str>,
         mac_addr48: Option<&str>,
     ) -> Result<BsfSess, BindingRefused> {
+        let sess = Self::sess_of_addresses(ipv4addr_string, ipv6prefix_string, mac_addr48)?;
+        let mut sess_list = self.sess_list.write().unwrap_or_else(|e| e.into_inner());
+        self.sess_insert(&mut sess_list, sess)
+    }
+
+    /// Add `sess`, unless there is a binding for `same_pcf`: that one is returned
+    /// as the error (TS 29.521 §4.2.2.2). The check and the insert are under one
+    /// lock, so of two registrations at the same time one is refused (#3016).
+    pub fn sess_add_same_pcf(
+        &self,
+        sess: BsfSess,
+        same_pcf: Option<&ParameterCombination>,
+        now: i64,
+    ) -> Result<Result<BsfSess, BindingRefused>, Box<BsfSess>> {
+        let mut sess_list = self.sess_list.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(wanted) = same_pcf {
+            let is_same = |held: &&BsfSess| wanted.is_of(held) && !held.is_expired(now);
+            let held = match &wanted.supi {
+                Some(supi) => sess_list.of_supi(supi).find(is_same),
+                None => sess_list.values().find(is_same),
+            };
+            if let Some(held) = held {
+                return Err(Box::new(held.clone()));
+            }
+        }
+        Ok(self.sess_insert(&mut sess_list, sess))
+    }
+
+    /// A binding for these UE addresses that is not in the table yet.
+    pub fn sess_of_addresses(
+        ipv4addr_string: Option<&str>,
+        ipv6prefix_string: Option<&str>,
+        mac_addr48: Option<&str>,
+    ) -> Result<BsfSess, BindingRefused> {
         if ipv4addr_string.is_none() && ipv6prefix_string.is_none() && mac_addr48.is_none() {
             log::error!("At least one of IPv4 address, IPv6 prefix, or MAC address is required");
             return Err(BindingRefused::Address);
         }
+        let mut sess = BsfSess::new(0);
+        if ipv4addr_string.is_some_and(|v| !sess.set_ipv4addr(v))
+            || ipv6prefix_string.is_some_and(|v| !sess.set_ipv6prefix(v))
+            || mac_addr48.is_some_and(|v| !sess.set_mac_addr48(v))
+        {
+            return Err(BindingRefused::Address);
+        }
+        Ok(sess)
+    }
 
-        let mut sess_list = self.sess_list.write().unwrap_or_else(|e| e.into_inner());
-
+    fn sess_insert(
+        &self,
+        sess_list: &mut SessTable,
+        mut sess: BsfSess,
+    ) -> Result<BsfSess, BindingRefused> {
         if sess_list.len() >= self.limits.pdu_session {
             log::error!(
                 "PDU session binding refused: {} are already held",
@@ -1112,21 +1194,9 @@ impl BsfContext {
             );
             return Err(BindingRefused::Full);
         }
-
-        let id = self.next_sess_id.fetch_add(1, Ordering::SeqCst) as u64;
-        let mut sess = BsfSess::new(id);
-
-        if ipv4addr_string.is_some_and(|v| !sess.set_ipv4addr(v))
-            || ipv6prefix_string.is_some_and(|v| !sess.set_ipv6prefix(v))
-            || mac_addr48.is_some_and(|v| !sess.set_mac_addr48(v))
-        {
-            return Err(BindingRefused::Address);
-        }
+        sess.id = self.next_sess_id.fetch_add(1, Ordering::SeqCst) as u64;
         sess_list.put(sess.clone());
-        log::debug!(
-            "BSF session added (id={id}, ipv4={ipv4addr_string:?}, ipv6={ipv6prefix_string:?}, mac={mac_addr48:?})"
-        );
-
+        log::debug!("BSF session added (id={})", sess.id);
         Ok(sess)
     }
 
@@ -1379,33 +1449,6 @@ impl BsfContext {
     /// Get session count
     pub fn sess_count(&self) -> usize {
         self.sess_list.read().map(|l| l.len()).unwrap_or(0)
-    }
-
-    // ------------------------------------------------------------------
-    // bsfd-07: duplicate detection for SamePcf feature
-    // ------------------------------------------------------------------
-
-    /// Find a PDU-session binding with matching dnn + snssai + supi (used by
-    /// the SamePcf duplicate-detection check in `handle_pcf_binding_create`).
-    pub fn sess_find_by_dnn_snssai_supi(
-        &self,
-        dnn: &str,
-        snssai: &SNssai,
-        supi: &str,
-    ) -> Option<BsfSess> {
-        let sess_list = self.sess_list.read().ok()?;
-        for sess in sess_list.of_supi(supi) {
-            if sess
-                .dnn
-                .as_deref()
-                .is_some_and(|d| d.eq_ignore_ascii_case(dnn))
-                && sess.s_nssai.sst == snssai.sst
-                && sess.s_nssai.sd == snssai.sd
-            {
-                return Some(sess.clone());
-            }
-        }
-        None
     }
 
     // ------------------------------------------------------------------
@@ -2859,47 +2902,51 @@ mod tests {
         );
     }
 
-    // bsfd-07: sess_find_by_dnn_snssai_supi
+    /// #3016: the attributes of the combination are compared, and no others. An
+    /// expired binding does not count.
     #[test]
-    fn test_sess_find_by_dnn_snssai_supi() {
+    fn the_same_pcf_check_compares_what_it_is_given_3016() {
         let mut ctx = BsfContext::new();
         ctx.init(100);
-
-        let sess = ctx.sess_add_binding(Some("10.45.3.1"), None, None).unwrap();
-        let mut sess = sess;
-        sess.dnn = Some("internet".to_string());
-        sess.s_nssai = SNssai::new(1, Some(0x010203));
-        sess.supi = Some("imsi-001010000007001".to_string());
-        ctx.sess_update(&sess);
-
-        // Exact match.
-        assert!(ctx
-            .sess_find_by_dnn_snssai_supi(
-                "internet",
-                &SNssai::new(1, Some(0x010203)),
-                "imsi-001010000007001"
-            )
-            .is_some());
-        // DNN case-insensitive.
-        assert!(ctx
-            .sess_find_by_dnn_snssai_supi(
-                "INTERNET",
-                &SNssai::new(1, Some(0x010203)),
-                "imsi-001010000007001"
-            )
-            .is_some());
-        // Different SUPI: no match.
-        assert!(ctx
-            .sess_find_by_dnn_snssai_supi("internet", &SNssai::new(1, Some(0x010203)), "imsi-999")
-            .is_none());
-        // Different DNN: no match.
-        assert!(ctx
-            .sess_find_by_dnn_snssai_supi(
-                "ims",
-                &SNssai::new(1, Some(0x010203)),
-                "imsi-001010000007001"
-            )
-            .is_none());
+        let new = |addr: &str| {
+            let mut sess = BsfContext::sess_of_addresses(Some(addr), None, None).unwrap();
+            sess.dnn = Some("internet".to_string());
+            sess.s_nssai = SNssai::new(1, Some(0x010203));
+            sess.supi = Some("imsi-7001".to_string());
+            sess
+        };
+        let slice = SNssai::new(1, Some(0x010203));
+        let other = SNssai::new(1, None);
+        let held = |supi: Option<&str>, dnn: Option<&str>, snssai: Option<&SNssai>| {
+            let asked = ParameterCombination {
+                supi: supi.map(str::to_string),
+                dnn: dnn.map(str::to_string),
+                snssai: snssai.cloned(),
+            };
+            match ctx.sess_add_same_pcf(new("10.45.3.2"), Some(&asked), 1000) {
+                Ok(added) => {
+                    ctx.sess_remove(added.unwrap().id);
+                    false
+                }
+                Err(held) => held.ipv4addr_string.as_deref() == Some("10.45.3.1"),
+            }
+        };
+        let ue = Some("imsi-7001");
+        assert!(!held(ue, None, None), "an empty table");
+        let mut first = ctx
+            .sess_add_same_pcf(new("10.45.3.1"), None, 1000)
+            .unwrap()
+            .unwrap();
+        assert!(held(ue, None, None));
+        assert!(held(ue, None, Some(&slice)));
+        assert!(held(ue, Some("INTERNET"), Some(&slice)), "case of the DNN");
+        assert!(held(None, Some("internet"), None));
+        assert!(!held(Some("imsi-9"), None, None));
+        assert!(!held(ue, None, Some(&other)));
+        assert!(!held(ue, Some("ims"), Some(&slice)));
+        first.set_expiry("1970-01-01T00:10:00Z");
+        ctx.sess_update(&first);
+        assert!(!held(ue, None, None), "expired");
     }
 
     // bsfd-11: pcf-ue-bindings CRUD

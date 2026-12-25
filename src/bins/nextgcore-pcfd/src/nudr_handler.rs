@@ -107,6 +107,40 @@ pub fn pcf_read_subscription_data(supi: &str) -> Result<SubscriptionData, String
     })
 }
 
+/// A PCC rule of the subscriber store, with the QoS of its own (#2850).
+fn provisioned_rule(r: &nextgcore_dbi::NextgcorePccRule) -> PccRule {
+    // Rates and priorities that are not provisioned are 0 in the store's model.
+    let rate = |bps: u64| (bps > 0).then_some(bps);
+    PccRule {
+        id: r.id.clone().expect("value expected"),
+        precedence: r.precedence as u32,
+        qos_index: r.qos.index,
+        arp: (r.qos.arp.priority_level > 0).then_some(crate::npcf_handler::QosArp {
+            priority_level: r.qos.arp.priority_level,
+            preempt_cap: r.qos.arp.pre_emption_capability != 0,
+            preempt_vuln: r.qos.arp.pre_emption_vulnerability != 0,
+        }),
+        mbr_uplink: rate(r.qos.mbr.uplink),
+        mbr_downlink: rate(r.qos.mbr.downlink),
+        gbr_uplink: rate(r.qos.gbr.uplink),
+        gbr_downlink: rate(r.qos.gbr.downlink),
+        flow_status: crate::npcf_handler::FlowStatus::Enabled,
+        flows: r
+            .flow
+            .iter()
+            .map(|f| FlowDescription {
+                direction: match f.direction {
+                    1 => FlowDirection::Downlink,
+                    2 => FlowDirection::Uplink,
+                    3 => FlowDirection::Bidirectional,
+                    _ => FlowDirection::Bidirectional,
+                },
+                description: f.description.clone().expect("value expected"),
+            })
+            .collect(),
+    }
+}
+
 /// Read a subscriber's session data from the database via nextgcore-dbi, REPORTING
 /// a failure (invalid SUPI, unknown subscriber or DNN, DB down) as `Err` rather
 /// than answering a default.
@@ -130,29 +164,7 @@ pub fn pcf_read_session_data(
             let qos = &sess_data.session.qos;
             let ambr = &sess_data.session.ambr;
 
-            let pcc_rules = sess_data
-                .pcc_rule
-                .iter()
-                .map(|r| PccRule {
-                    id: r.id.clone().expect("value expected"),
-                    precedence: r.precedence as u32,
-                    qos_index: r.qos.index,
-                    flow_status: crate::npcf_handler::FlowStatus::Enabled,
-                    flows: r
-                        .flow
-                        .iter()
-                        .map(|f| FlowDescription {
-                            direction: match f.direction {
-                                1 => FlowDirection::Downlink,
-                                2 => FlowDirection::Uplink,
-                                3 => FlowDirection::Bidirectional,
-                                _ => FlowDirection::Bidirectional,
-                            },
-                            description: f.description.clone().expect("value expected"),
-                        })
-                        .collect(),
-                })
-                .collect();
+            let pcc_rules = sess_data.pcc_rule.iter().map(provisioned_rule).collect();
 
             log::debug!(
                 "[{}] Session data: 5QI={}, ARP={}, AMBR up={} down={}, {} PCC rules",
@@ -237,6 +249,18 @@ pub struct PccRule {
     pub id: String,
     pub precedence: u32,
     pub qos_index: u8,
+    /// Its own ARP. `None`: that of the session (#2850).
+    #[serde(default)]
+    pub arp: Option<crate::npcf_handler::QosArp>,
+    /// The maximum and the guaranteed bit rates in bits per second, if any.
+    #[serde(default)]
+    pub mbr_uplink: Option<u64>,
+    #[serde(default)]
+    pub mbr_downlink: Option<u64>,
+    #[serde(default)]
+    pub gbr_uplink: Option<u64>,
+    #[serde(default)]
+    pub gbr_downlink: Option<u64>,
     pub flow_status: crate::npcf_handler::FlowStatus,
     pub flows: Vec<FlowDescription>,
 }
@@ -260,6 +284,54 @@ pub enum FlowDirection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2850: a provisioned rule reaches the QosData with its own rates and ARP.
+    #[test]
+    fn a_provisioned_rule_keeps_its_rates_and_arp_2850() {
+        let decided = |index: u8, own_arp: u8, mbr: u64, gbr: u64| {
+            let mut stored = nextgcore_dbi::NextgcorePccRule {
+                id: Some("r".to_string()),
+                ..Default::default()
+            };
+            stored.qos.index = index;
+            stored.qos.arp.priority_level = own_arp;
+            stored.qos.arp.pre_emption_capability = 1;
+            (stored.qos.mbr.uplink, stored.qos.mbr.downlink) = (mbr, 2 * mbr);
+            (stored.qos.gbr.uplink, stored.qos.gbr.downlink) = (gbr, 2 * gbr);
+            let data = SessionData {
+                arp_priority_level: 8,
+                arp_preempt_vuln: true,
+                pcc_rules: vec![provisioned_rule(&stored)],
+                ..Default::default()
+            };
+            let decision = crate::sm_policy_build::build_sm_policy_decision("p", &data);
+            decision.qos_decs["QosDec-pcc-r"].clone()
+        };
+        let own = serde_json::json!({
+            "priorityLevel": 2, "preemptCap": "MAY_PREEMPT", "preemptVuln": "NOT_PREEMPTABLE",
+        });
+        let session = serde_json::json!({
+            "priorityLevel": 8, "preemptCap": "NOT_PREEMPT", "preemptVuln": "PREEMPTABLE",
+        });
+        assert_eq!(
+            decided(1, 2, 256_000, 128_000),
+            serde_json::json!({
+                "qosId": "QosDec-pcc-r", "5qi": 1, "arp": own,
+                "maxbrUl": "256 Kbps", "maxbrDl": "512 Kbps",
+                "gbrUl": "128 Kbps", "gbrDl": "256 Kbps",
+            })
+        );
+        // The maximum of a GBR rule is mandatory: without one it is the guaranteed rate.
+        assert_eq!(decided(1, 0, 0, 128_000)["maxbrDl"], "256 Kbps");
+        // A rate limit without a guarantee, and the ARP of the session.
+        assert_eq!(
+            decided(9, 0, 1_000_000, 5),
+            serde_json::json!({
+                "qosId": "QosDec-pcc-r", "5qi": 9, "arp": session,
+                "maxbrUl": "1 Mbps", "maxbrDl": "2 Mbps",
+            })
+        );
+    }
 
     #[test]
     fn test_subscription_data_default() {

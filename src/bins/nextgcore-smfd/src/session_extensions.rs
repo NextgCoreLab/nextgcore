@@ -128,14 +128,16 @@ impl Ipv6PrefixPool {
 
 /// Bitmap-based IPv4 address pool with allocation and release support.
 ///
-/// Manages a subnet (default 10.45.0.0/16) using a bitset where each bit
+/// Manages one subnet ([`crate::address_pools`]) using a bitset where each bit
 /// represents a host address. Supports O(n/64) allocation via word scanning
 /// and O(1) release.
 pub struct Ipv4Pool {
-    /// Base network octets (first 2 octets for /16)
-    base: [u8; 4],
-    /// Total number of host addresses in the pool
+    /// The network address.
+    base: u32,
+    /// Number of addresses in the subnet, the reserved ones too.
     pool_size: u32,
+    /// The host index of the gateway.
+    gateway: u32,
     /// Bitmap: bit i = 1 means host address i is allocated
     bitmap: Mutex<Vec<u64>>,
     /// Number of currently allocated addresses (excludes reserved)
@@ -160,28 +162,40 @@ struct AddrHold {
 }
 
 impl Ipv4Pool {
-    /// Create a new pool for the given /16 subnet.
-    /// Reserves .0.0 (network) and .0.1 (gateway).
-    pub fn new(base_a: u8, base_b: u8) -> Self {
-        let pool_size: u32 = 65536; // /16 = 2^16 addresses
+    /// Create a new pool for the subnet `net`/`prefix` (1 to 30). The network, `gateway`
+    /// and broadcast addresses are reserved.
+    pub fn new(net: Ipv4Addr, prefix: u8, gateway: Ipv4Addr) -> Self {
+        let pool_size: u32 = 1 << (32 - u32::from(prefix));
+        let base = net.to_bits() & !(pool_size - 1);
+        let gateway = gateway.to_bits().wrapping_sub(base);
         let bitmap_words = pool_size.div_ceil(64) as usize;
         let pool = Self {
-            base: [base_a, base_b, 0, 0],
+            base,
             pool_size,
+            gateway,
             bitmap: Mutex::new(vec![0u64; bitmap_words]),
             allocated_count: AtomicU32::new(0),
             stale_releases: std::sync::atomic::AtomicU64::new(0),
             held: Mutex::new(std::collections::HashMap::new()),
         };
-        // Reserve network address (.0.0) and gateway (.0.1)
         pool.mark_allocated(0);
-        pool.mark_allocated(1);
+        pool.mark_allocated(gateway);
+        pool.mark_allocated(pool_size - 1);
         pool
     }
 
     /// Default pool: 10.45.0.0/16
     pub fn default_pool() -> Self {
-        Self::new(10, 45)
+        Self::new(Ipv4Addr::new(10, 45, 0, 0), 16, Ipv4Addr::new(10, 45, 0, 1))
+    }
+
+    /// Whether `addr` is in this pool's subnet.
+    pub fn contains(&self, addr: Ipv4Addr) -> bool {
+        self.host_idx(addr).is_some()
+    }
+
+    fn is_reserved(&self, host_idx: u32) -> bool {
+        host_idx == 0 || host_idx == self.gateway || host_idx == self.pool_size - 1
     }
 
     /// The bitmap, through a poison (#1178 follow-up): the poison is cleared, so every
@@ -220,10 +234,7 @@ impl Ipv4Pool {
                 }
                 *word |= 1u64 << bit;
                 self.allocated_count.fetch_add(1, Ordering::Relaxed);
-                let mut octets = self.base;
-                octets[2] = ((host_idx >> 8) & 0xFF) as u8;
-                octets[3] = (host_idx & 0xFF) as u8;
-                return Some(Ipv4Addr::from(octets));
+                return Some(Ipv4Addr::from_bits(self.base + host_idx));
             }
         }
         None
@@ -235,7 +246,9 @@ impl Ipv4Pool {
     /// #2658: a held address ([`Self::hold`]) is only marked released: it stays
     /// allocated until its last hold ends.
     pub fn release(&self, addr: Ipv4Addr) -> bool {
-        let Some(host_idx) = self.host_idx(addr) else {
+        // A reserved one is never given out, not even when a session had it before the
+        // subnet was configured so.
+        let Some(host_idx) = self.host_idx(addr).filter(|i| !self.is_reserved(*i)) else {
             return false;
         };
         {
@@ -261,11 +274,7 @@ impl Ipv4Pool {
 
     /// The host index of `addr`, when this pool has it.
     fn host_idx(&self, addr: Ipv4Addr) -> Option<u32> {
-        let octets = addr.octets();
-        if octets[..2] != self.base[..2] {
-            return None;
-        }
-        let host_idx = (u32::from(octets[2]) << 8) | u32::from(octets[3]);
+        let host_idx = addr.to_bits().checked_sub(self.base)?;
         (host_idx < self.pool_size).then_some(host_idx)
     }
 
@@ -322,7 +331,7 @@ impl Ipv4Pool {
     }
 
     /// Every host address currently marked allocated, including the reserved
-    /// network (`.0.0`) and gateway (`.0.1`) addresses.
+    /// network, gateway and broadcast addresses.
     ///
     /// Ascending, so the same pool state serialises identically on every write.
     /// A set-ordered result would rewrite the whole snapshot for no change and
@@ -348,10 +357,7 @@ impl Ipv4Pool {
                 if host_idx >= self.pool_size {
                     break;
                 }
-                let mut octets = self.base;
-                octets[2] = ((host_idx >> 8) & 0xFF) as u8;
-                octets[3] = (host_idx & 0xFF) as u8;
-                out.push(Ipv4Addr::from(octets));
+                out.push(Ipv4Addr::from_bits(self.base + host_idx));
             }
         }
         out
@@ -366,14 +372,9 @@ impl Ipv4Pool {
     /// [`allocated_addrs`](Self::allocated_addrs) reports, and `new` already
     /// marked without counting) does not inflate the count.
     pub fn reserve(&self, addr: Ipv4Addr) -> bool {
-        let octets = addr.octets();
-        if octets[0] != self.base[0] || octets[1] != self.base[1] {
+        let Some(host_idx) = self.host_idx(addr) else {
             return false;
-        }
-        let host_idx = ((octets[2] as u32) << 8) | (octets[3] as u32);
-        if host_idx >= self.pool_size {
-            return false;
-        }
+        };
         {
             let mut bm = self.bitmap();
             let word = (host_idx / 64) as usize;
@@ -722,7 +723,7 @@ mod tests {
     /// the session.
     #[test]
     fn a_held_address_is_not_allocated_again_2658() {
-        let pool = Ipv4Pool::new(10, 45);
+        let pool = Ipv4Pool::default_pool();
         let a = pool.allocate().unwrap();
         // The session goes first.
         assert!(pool.hold(a));
@@ -750,7 +751,7 @@ mod tests {
     /// snapshot does not record an empty pool.
     #[test]
     fn a_poisoned_pool_still_reports_its_allocations() {
-        let pool = Ipv4Pool::new(10, 45);
+        let pool = Ipv4Pool::default_pool();
         let addr = pool.allocate().expect("an address");
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = pool.bitmap.lock().unwrap();
@@ -765,7 +766,7 @@ mod tests {
     /// refused every new UE until a restart.
     #[test]
     fn a_poisoned_pool_allocates_without_a_snapshot() {
-        let pool = Ipv4Pool::new(10, 46);
+        let pool = Ipv4Pool::default_pool();
         let first = pool.allocate().expect("an address");
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = pool.bitmap.lock().unwrap();
@@ -784,7 +785,7 @@ mod tests {
     /// it allocates again; left poisoned, `allocate` refused every new UE an address.
     #[test]
     fn a_poisoned_pool_allocates_again_after_the_snapshot() {
-        let pool = Ipv4Pool::new(10, 45);
+        let pool = Ipv4Pool::default_pool();
         let first = pool.allocate().expect("an address");
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = pool.bitmap.lock().unwrap();
@@ -1054,7 +1055,7 @@ mod tests {
         // Create a tiny pool: use base 10.99 (will have 65536 addresses, but we can fill a custom one)
         // Instead, test with default pool and verify allocate returns None after filling
         // For speed, we'll test the logic differently: allocate a lot, release all, allocate again
-        let pool = Ipv4Pool::new(10, 99);
+        let pool = Ipv4Pool::new(Ipv4Addr::new(10, 99, 0, 0), 16, Ipv4Addr::new(10, 99, 0, 1));
         // Allocate 256 addresses (first /24 worth after reserved)
         let mut allocated = Vec::new();
         for _ in 0..254 {

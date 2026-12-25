@@ -4318,6 +4318,35 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
     }
 }
 
+/// The serving network that `event`, an `AuthEvent`, names, and the ID of its resource.
+///
+/// TS 29.503 §5.4.2.3.2: a UE has one `AuthEvent` per serving network. Its ID is made of
+/// the two, so any UDM knows it, also after a restart (#2787). `None` when the name is
+/// not one of a serving network.
+fn auth_event_of<'a>(supi: &str, event: &'a serde_json::Value) -> Option<(&'a str, String)> {
+    let network = event.get("servingNetworkName")?.as_str()?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '-');
+    if !validate_serving_network_name(network) || !network.chars().all(plain) {
+        return None;
+    }
+    let digest = nextgcore_crypt::sha::sha256(format!("{supi}\n{network}").as_bytes());
+    let id = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    Some((network, id))
+}
+
+/// Whether the `AuthEvent` `stored` is of a later authentication than `event`.
+fn is_newer(stored: &serde_json::Value, event: &serde_json::Value) -> bool {
+    let time = |event: &serde_json::Value| {
+        nextgcore_sbi::datetime::rfc3339_to_epoch_signed(event.get("timeStamp")?.as_str()?)
+    };
+    matches!((time(stored), time(event)), (Some(stored), Some(event)) if stored > event)
+}
+
+fn wrong_serving_network() -> SbiResponse {
+    let detail = "AuthEvent.servingNetworkName does not name a serving network";
+    send_problem(400, "MANDATORY_IE_INCORRECT", detail)
+}
+
 pub async fn handle_auth_event(supi: &str, request: &SbiRequest) -> SbiResponse {
     log::info!("Auth Event: SUPI={supi}");
 
@@ -4359,18 +4388,15 @@ pub async fn handle_auth_event(supi: &str, request: &SbiRequest) -> SbiResponse 
 
     log::info!("Auth Event: success={success}");
 
-    // The identifier of the AuthEvent resource this operation creates. Minted
-    // before the context write so the SAME value is both stored and returned in
-    // `Location`: DeleteAuth (TS 29.503 §5.4.2.3.3) addresses the UE by it, and
-    // a value that was only ever put in a header can never be matched again.
-    let event_id = uuid::Uuid::new_v4().to_string();
+    let Some((network, event_id)) = auth_event_of(supi, &auth_event) else {
+        return wrong_serving_network();
+    };
 
     // Record the auth event in the local UE context.
     {
         let ctx = udm_self();
         if let Ok(context) = ctx.read() {
             if let Some(mut ue) = context.ue_find_by_supi(supi) {
-                ue.auth_event_id = Some(event_id.clone());
                 ue.set_auth_event(crate::AuthEvent {
                     nf_instance_id: auth_event
                         .get("nfInstanceId")
@@ -4382,10 +4408,7 @@ pub async fn handle_auth_event(supi: &str, request: &SbiRequest) -> SbiResponse 
                         .and_then(|v| v.as_str())
                         .map(String::from),
                     auth_type: None,
-                    serving_network_name: auth_event
-                        .get("servingNetworkName")
-                        .and_then(|v| v.as_str())
-                        .map(String::from),
+                    serving_network_name: Some(network.to_string()),
                 });
                 context.ue_update(&ue);
             }
@@ -4429,10 +4452,8 @@ pub async fn handle_auth_event(supi: &str, request: &SbiRequest) -> SbiResponse 
 /// `DeleteAuth`: the AUSF revokes the authentication result the UDM stored on
 /// `ConfirmAuth`.
 ///
-/// `authEventId` must be the identifier the UDM handed out in the `ConfirmAuth`
-/// `Location` header. A mismatch is a **404**, not a silent success: the AUSF is
-/// addressing a resource this UDM does not hold, and answering 204 would tell it
-/// an authentication result was revoked while the real one stayed.
+/// `authEventId` must be the one of the SUPI and the `servingNetworkName` in the body
+/// (`auth_event_of`), and the UDR must hold that status: else it is a **404**.
 pub async fn handle_delete_auth(
     supi: &str,
     auth_event_id: &str,
@@ -4477,51 +4498,57 @@ pub async fn handle_delete_auth(
         return send_problem(400, "MANDATORY_IE_MISSING", "AuthEvent.success is missing");
     }
 
-    // Match the addressed resource against the identifier ConfirmAuth issued.
-    let mut stored_id: Option<String> = None;
-    {
-        let ctx = udm_self();
-        if let Ok(context) = ctx.read() {
-            stored_id = context
-                .ue_find_by_supi(supi)
-                .and_then(|ue| ue.auth_event_id.clone());
-        };
-    }
-    if stored_id.as_deref() != Some(auth_event_id) {
-        log::warn!("[{supi}] DeleteAuth for unknown authEventId {auth_event_id} — 404");
-        return send_problem(
+    let Some((network, event_id)) = auth_event_of(supi, &auth_event) else {
+        return wrong_serving_network();
+    };
+    let unknown = || {
+        log::warn!("DeleteAuth for an authEventId that is not known: 404");
+        send_problem(
             404,
             "CONTEXT_NOT_FOUND",
             "No authentication event with this authEventId",
-        );
+        )
+    };
+    if auth_event_id != event_id {
+        return unknown();
     }
 
-    // Drop the local authentication result and the pinned identifier, so a
-    // replayed DeleteAuth for the same id now finds nothing (single-use).
+    // The status is in the UDR (TS 29.505), and gone when the UDR says so, not before: the
+    // AUSF may ask again. A result that came after the one that is revoked stays.
+    let unavailable = |what: &str, why: String| {
+        log::error!("UDR auth-status {what} failed: {why}");
+        nextgcore_sbi::server::send_service_unavailable("UDR persistence failed")
+    };
+    match crate::sbi_path::udm_nudr_dr_query_auth_status(supi, network).await {
+        Ok(r) if r.is_success() => {
+            let stored = r.http.content.as_deref().unwrap_or_default();
+            let stored = serde_json::from_str(stored).unwrap_or_default();
+            if is_newer(&stored, &auth_event) {
+                return unknown();
+            }
+        }
+        Ok(r) if r.status == 404 => return unknown(),
+        Ok(r) => return unavailable("GET", format!("status {}", r.status)),
+        Err(e) => return unavailable("GET", e),
+    }
+    match crate::udm_nudr_dr_send_auth_status_delete(supi, network).await {
+        Ok(r) if r.is_success() => {}
+        Ok(r) if r.status == 404 => return unknown(),
+        Ok(r) => return unavailable("DELETE", format!("status {}", r.status)),
+        Err(e) => return unavailable("DELETE", e),
+    }
     {
         let ctx = udm_self();
         if let Ok(context) = ctx.read() {
-            if let Some(mut ue) = context.ue_find_by_supi(supi) {
+            let held = context.ue_find_by_supi(supi).filter(|ue| {
+                let event = ue.auth_event.as_ref();
+                event.and_then(|e| e.serving_network_name.as_deref()) == Some(network)
+            });
+            if let Some(mut ue) = held {
                 ue.clear_auth_event();
-                ue.auth_event_id = None;
                 context.ue_update(&ue);
             }
         };
-    }
-
-    // The authentication status lives in the UDR (TS 29.505 §6.3.3), so the
-    // revocation has to reach it too. Best-effort, matching the ConfirmAuth
-    // write it undoes: a UDR without the resource must not make the AUSF
-    // believe the local revocation above did not happen.
-    match crate::udm_nudr_dr_send_auth_status_delete(supi).await {
-        Ok(r) if r.is_success() => {
-            log::debug!("[{supi}] Auth status deleted in UDR ({})", r.status);
-        }
-        Ok(r) => log::warn!(
-            "[{supi}] UDR auth-status DELETE returned {} (degraded)",
-            r.status
-        ),
-        Err(e) => log::warn!("[{supi}] UDR auth-status DELETE failed: {e} (degraded)"),
     }
 
     SbiResponse::with_status(204)
@@ -4723,8 +4750,7 @@ mod tests {
 
     /// #1866: the NRF grants an `nudm-ueau` token only to the types listed on the
     /// NFService (TS 29.510 Table 6.1.6.2.3-1), so the profile must carry
-    /// `["AUSF"]` there, and nowhere else narrower than the UDM's default list. The
-    /// profile adds the NWDAF to that list, which no service does (#2699).
+    /// `["AUSF"]` there. #2772: every other service names its own consumers.
     #[test]
     fn the_profile_offers_nudm_ueau_to_the_ausf_only_1866() {
         let profile = build_udm_nf_profile(
@@ -4740,7 +4766,8 @@ mod tests {
             .expect("nudm-ueau registered");
         assert_eq!(ueau["allowedNfTypes"], serde_json::json!(["AUSF"]));
         for s in services.iter().filter(|s| s["serviceName"] != "nudm-ueau") {
-            let consumers = &crate::context::NfProfileConfig::default().allowed_nf_types;
+            let name = s["serviceName"].as_str().unwrap();
+            let consumers = crate::consumer_gate::service_consumers(name);
             assert_eq!(s["allowedNfTypes"], serde_json::json!(consumers), "{s}");
         }
         // The profile-level list must still admit the AUSF, or nothing could
@@ -4775,7 +4802,27 @@ mod tests {
                 "{t}"
             );
         }
-        // Control: the other services are unchanged.
+        // #2772: each consumer gets its services (TS 23.502 Table 5.2.3.1-1), no others.
+        for (nf_type, services) in [
+            ("NEF", &["nudm-sdm", "nudm-uecm", "nudm-ee", "nudm-pp"][..]),
+            ("AMF", &["nudm-sdm", "nudm-uecm", "nudm-pp"]),
+            ("SMF", &["nudm-sdm", "nudm-uecm"]),
+            ("SMSF", &["nudm-sdm", "nudm-uecm"]),
+            ("LMF", &["nudm-sdm"]),
+            ("NWDAF", &["nudm-sdm", "nudm-uecm", "nudm-ee"]),
+            ("HSS", &["nudm-uecm", "nudm-mt"]),
+            ("AUSF", &["nudm-ueau"]),
+            ("UDR", &[]),
+        ] {
+            for (name, ..) in crate::sbi_path::UDM_ADVERTISED_SERVICES {
+                assert_eq!(
+                    nrf_view.authorizes_service(nf_type, name),
+                    (true, services.contains(&name)),
+                    "{nf_type} {name}"
+                );
+            }
+        }
+        assert!(!nrf_view.authorizes_service("PCF", "nudm-sdm").1);
         assert_eq!(nrf_view.authorizes_service("SMF", "nudm-sdm"), (true, true));
         assert_eq!(
             nrf_view.authorizes_service("AMF", "nudm-uecm"),
@@ -8212,12 +8259,16 @@ mod tests {
     // ========================================================================
 
     /// Mock UDR for the UEAU flow: serves authentication-subscription GET,
-    /// answers the SQN PATCH with a caller-controlled status, and counts
-    /// authentication-status writes/deletes.
+    /// answers the SQN PATCH with a caller-controlled status, keeps the authentication
+    /// status of each serving network, and counts its deletes.
     #[derive(Default)]
     struct UeauUdrState {
         patch_status: std::sync::atomic::AtomicU16,
         status_deletes: std::sync::atomic::AtomicUsize,
+        /// By the last path segment (these tests have one subscriber each).
+        statuses: std::sync::Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
+        /// The UDR answers every authentication-status request 503.
+        status_down: std::sync::atomic::AtomicBool,
     }
 
     async fn mock_udr_ueau(state: Arc<UeauUdrState>, request: SbiRequest) -> SbiResponse {
@@ -8225,12 +8276,31 @@ mod tests {
         let uri = request.header.uri.clone();
         let path = uri.split('?').next().unwrap_or(&uri).to_string();
         if path.contains("authentication-status") {
-            if method == "DELETE" {
-                state
-                    .status_deletes
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            use std::sync::atomic::Ordering::SeqCst;
+            if state.status_down.load(SeqCst) {
+                return SbiResponse::with_status(503);
             }
-            return SbiResponse::with_status(204);
+            let network = path.rsplit('/').next().unwrap_or_default();
+            let mut statuses = state.statuses.lock().unwrap();
+            let found = match method.as_str() {
+                "PUT" => {
+                    let event = request.http.content.as_deref().unwrap_or_default();
+                    let event: serde_json::Value = serde_json::from_str(event).unwrap();
+                    let network = event["servingNetworkName"].as_str().unwrap();
+                    statuses.insert(network.to_string(), event.clone());
+                    return SbiResponse::with_status(204);
+                }
+                "DELETE" => {
+                    state.status_deletes.fetch_add(1, SeqCst);
+                    statuses.remove(network).map(|_| None)
+                }
+                _ => statuses.get(network).cloned().map(Some),
+            };
+            return match found {
+                Some(Some(event)) => SbiResponse::ok().with_json_body(&event).unwrap(),
+                Some(None) => SbiResponse::with_status(204),
+                None => SbiResponse::with_status(404),
+            };
         }
         if !path.contains("authentication-subscription") {
             return SbiResponse::with_status(404);
@@ -8249,6 +8319,92 @@ mod tests {
                 "sequenceNumber": { "sqn": "000000000021", "sqnScheme": "NON_TIME_BASED" }
             }))
             .unwrap_or_else(|_| SbiResponse::with_status(500))
+    }
+
+    /// #2787: a UE has one authentication event per serving network. DeleteAuth ends the
+    /// one it names, also at a UDM without a context of the UE, and no later one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn an_authentication_event_is_of_one_serving_network_2787() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const OTHER_SNN: &str = "5G:mnc070.mcc999.3gppnetwork.org";
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let state = Arc::new(UeauUdrState::default());
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let udr = SbiServer::on_listener(NextgcoreSbiServerConfig::new(addr), listener);
+        let of_udr = Arc::clone(&state);
+        udr.start(move |req| mock_udr_ueau(Arc::clone(&of_udr), req))
+            .await
+            .expect("mock UDR starts");
+        std::env::set_var("UDR_SBI_ADDR", "127.0.0.1");
+        std::env::set_var("UDR_SBI_PORT", addr.port().to_string());
+
+        let supi = "imsi-001010000027870";
+        let event = |network: &str, second: u32| {
+            let mut event = auth_event();
+            event["servingNetworkName"] = network.into();
+            event["timeStamp"] = format!("2026-01-01T00:00:{second:02}Z").into();
+            event
+        };
+        let confirm = |event: serde_json::Value| async move {
+            let request = SbiRequest::post("/").with_json_body(&event).unwrap();
+            let answer = handle_auth_event(supi, &request).await;
+            let location = answer.http.headers.get("location");
+            let id = location.map(|l| l.rsplit('/').next().unwrap().to_string());
+            (answer.status, id.unwrap_or_default())
+        };
+        let delete = |id: String, event: serde_json::Value| async move {
+            let request = SbiRequest::put("/").with_json_body(&event).unwrap();
+            handle_delete_auth(supi, &id, &request).await.status
+        };
+        let networks = || state.statuses.lock().unwrap().keys().cloned().collect();
+
+        let (created, id) = confirm(event(TEST_SNN, 1)).await;
+        assert_eq!(created, 201);
+        let (_, other_id) = confirm(event(OTHER_SNN, 1)).await;
+        assert_ne!(id, other_id);
+        assert_eq!(confirm(event(TEST_SNN, 3)).await, (201, id.clone()));
+
+        // The ID of the other network, one nobody has, and an older result.
+        assert_eq!(delete(other_id.clone(), event(TEST_SNN, 3)).await, 404);
+        assert_eq!(delete("none".into(), event(TEST_SNN, 3)).await, 404);
+        assert_eq!(delete(id.clone(), event(TEST_SNN, 1)).await, 404);
+        assert_eq!(state.status_deletes.load(SeqCst), 0);
+        // The UDR is down: the AUSF is to ask again.
+        state.status_down.store(true, SeqCst);
+        assert_eq!(delete(id.clone(), event(TEST_SNN, 3)).await, 503);
+        state.status_down.store(false, SeqCst);
+
+        // A UDM that does not hold the UE.
+        {
+            let ctx = udm_self();
+            let context = ctx.read().unwrap();
+            if let Some(ue) = context.ue_find_by_supi(supi) {
+                context.ue_remove(ue.id);
+            };
+        }
+        assert_eq!(delete(id.clone(), event(TEST_SNN, 3)).await, 204);
+        let left: Vec<String> = networks();
+        assert_eq!(left, [OTHER_SNN]);
+        assert_eq!(delete(id, event(TEST_SNN, 3)).await, 404);
+        assert_eq!(delete(other_id.clone(), event(OTHER_SNN, 1)).await, 204);
+
+        // The name goes into the path of a request to the UDR.
+        for name in [
+            "5G:other",
+            "5G:mnc070.mcc999.3gppnetwork.org:/../../x",
+            "5G:mnc070.mcc999.3gppnetwork.org:1?x",
+        ] {
+            assert_eq!(confirm(event(name, 1)).await.0, 400, "{name}");
+            assert_eq!(delete(other_id.clone(), event(name, 1)).await, 400);
+        }
+        std::env::remove_var("UDR_SBI_ADDR");
+        std::env::remove_var("UDR_SBI_PORT");
     }
 
     /// #2769: with room for two UE contexts, every one of five subscribers gets a
@@ -8922,8 +9078,8 @@ mod tests {
         assert_eq!(profile["heartBeatTimer"], 10);
         assert_eq!(
             profile["allowedNfTypes"],
-            serde_json::json!(["AMF", "SMF", "AUSF", "PCF", "SCP", "UDR", "NWDAF"]),
-            "#2699: the NWDAF gets the UDM's status"
+            serde_json::json!(crate::consumer_gate::profile_consumers()),
+            "with the NWDAF, which gets the UDM's status (#2699)"
         );
 
         // Configured knobs reach the wire.
@@ -8944,16 +9100,15 @@ mod tests {
         assert_eq!(profile["heartBeatTimer"], 42);
         assert_eq!(profile["allowedNfTypes"], serde_json::json!(["NEF"]));
         // #2570: no AUSF at the NF level, so nudm-ueau (AUSF only) is withheld;
-        // left in, the NRF would grant it to the AUSF (NOTE 5). The services
-        // without a list of their own follow the profile's.
+        // left in, the NRF would grant it to the AUSF (NOTE 5). Nor is nudm-mt, which
+        // only the HSS uses.
         let narrowed: Vec<&str> = profile["nfServices"]
             .as_array()
             .expect("nfServices")
             .iter()
             .map(|s| s["serviceName"].as_str().unwrap_or_default())
             .collect();
-        assert!(!narrowed.contains(&"nudm-ueau"), "{narrowed:?}");
-        assert_eq!(narrowed.len(), names.len() - 1);
+        assert_eq!(narrowed, ["nudm-sdm", "nudm-uecm", "nudm-ee", "nudm-pp"]);
 
         // The service table is the ONE source: the typed self-instance built by
         // sbi_path and this JSON profile enumerate the same services in the same

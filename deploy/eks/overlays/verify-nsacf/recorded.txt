@@ -1,0 +1,43 @@
+# What peer.pl printed for a real NSACF, before and after the fixes: CASE before|now LINE.
+amf-change before a=ok b=ok a_leaves=ok
+amf-change before other_ue=ok b_leaves=ok then=ok
+restart before ue=ok session=ok
+restart before ue=ok session=ok whole_sst=ok
+restart before ue=ok session=ok whole_sst=ok
+restart before leaves=ok then=ok
+two-legs before both=ok wifi_ends=ok other=ok last_ends=ok then=ok
+move before limit=204 first=ok second=ok
+move before to_full=ok away=ok then=ok
+one-access before first=ok full=ALL_SLICE_FAILED wifi=ALL_SLICE_FAILED wifi_ends=ok still_full=ALL_SLICE_FAILED
+one-access before session=ok session_full=ALL_SLICE_FAILED session_wifi=ALL_SLICE_FAILED
+one-access before per_access=ok other=ok
+new-limit before at_first=DEACTIVE to_5=204/none to_4=204/none to_100=204/none
+amf-change now a=ok b=ok a_leaves=ok
+amf-change now other_ue=ALL_SLICE_FAILED b_leaves=ok then=ok
+restart now ue=ok session=ok
+restart now ue=ALL_SLICE_FAILED session=ALL_SLICE_FAILED whole_sst=ok
+restart now ue=ALL_SLICE_FAILED session=ALL_SLICE_FAILED whole_sst=ok
+restart now leaves=ok then=ok
+two-legs now both=ok wifi_ends=ok other=ALL_SLICE_FAILED last_ends=ok then=ok
+move now limit=204 first=ok second=ok
+move now to_full=ALL_SLICE_FAILED away=ok then=ok
+one-access now first=ok full=ALL_SLICE_FAILED wifi=ok wifi_ends=ok still_full=ALL_SLICE_FAILED
+one-access now session=ok session_full=ALL_SLICE_FAILED session_wifi=ok
+one-access now per_access=ALL_SLICE_FAILED other=ok
+new-limit now at_first=DEACTIVE to_5=204/ACTIVE to_4=204/none to_100=204/DEACTIVE
+threshold before at_once=none
+threshold before after_2_1_2_3_4=3
+threshold now at_once=3
+threshold now after_2_1_2_3_4=3,2,3
+periodic before two=none then=204 expired=none then=204
+periodic now two=1,1 then=404 expired=1 then=404
+at-once before answer=none notified=1 then=204
+at-once before answer=none put=none left=none notified=1
+at-once now answer=1 notified=none then=404
+at-once now answer=1 put=1 left=3 notified=none
+per-access before at_once_3gpp=none at_once_non_3gpp=none
+per-access before then_3gpp=4 then_non_3gpp=4 type=none
+per-access before service_area=201 cause=none
+per-access now at_once_3gpp=2 at_once_non_3gpp=none
+per-access now then_3gpp=2 then_non_3gpp=2 type=NON_3GPP_ACCESS
+per-access now service_area=403 cause=UNSPECIFIED

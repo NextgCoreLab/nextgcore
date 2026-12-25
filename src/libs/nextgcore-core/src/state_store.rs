@@ -167,6 +167,29 @@ impl StateStore {
         })
     }
 
+    /// [`StateStore::persist`] without indentation and without a `Value` in between, for
+    /// a large state (#3232).
+    pub fn persist_compact(&self, doc: &impl serde::Serialize) -> Result<(), StateStoreError> {
+        let Some(path) = self.path.as_deref() else {
+            return Ok(());
+        };
+        if self.poisoned {
+            return Err(StateStoreError::Poisoned {
+                path: path.to_path_buf(),
+            });
+        }
+        let write = || {
+            let bytes = serde_json::to_vec(doc)?;
+            let lock = path_write_lock(path);
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            write_bytes_atomic_locked(path, &bytes)
+        };
+        write().map_err(|source| StateStoreError::WriteFailed {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
     /// #2151: take the snapshot and write it under one lock (this path's write
     /// lock), so concurrent persists publish in snapshot order: the file last
     /// written holds the newest snapshot. [`StateStore::persist`] of a document
@@ -449,6 +472,13 @@ fn write_atomic(path: &Path, doc: &serde_json::Value) -> std::io::Result<()> {
 
 /// [`write_atomic`], for a caller already holding `path`'s write lock.
 fn write_atomic_locked(path: &Path, doc: &serde_json::Value) -> std::io::Result<()> {
+    let serialized = serde_json::to_vec_pretty(doc)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    write_bytes_atomic_locked(path, &serialized)
+}
+
+/// The write itself, of a serialised document.
+fn write_bytes_atomic_locked(path: &Path, serialized: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -457,9 +487,6 @@ fn write_atomic_locked(path: &Path, doc: &serde_json::Value) -> std::io::Result<
             std::fs::create_dir_all(parent)?;
         }
     }
-    let serialized = serde_json::to_vec_pretty(doc)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
     let file_name = path
         .file_name()
         .ok_or_else(|| std::io::Error::other("state path has no file name"))?
@@ -479,7 +506,7 @@ fn write_atomic_locked(path: &Path, doc: &serde_json::Value) -> std::io::Result<
             use std::os::unix::fs::PermissionsExt;
             f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        f.write_all(&serialized)?;
+        f.write_all(serialized)?;
         f.flush()?;
         f.sync_all()?;
         Ok(())

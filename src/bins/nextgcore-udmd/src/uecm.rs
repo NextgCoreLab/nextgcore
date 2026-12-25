@@ -338,17 +338,24 @@ impl UdrClient {
         }
     }
 
-    async fn send_dereg_notification(
-        &self,
-        callback_uri: &str,
-        body: &Value,
-    ) -> Result<SbiResponse, String> {
+    /// Tell the AMF `amf_id` that it does not serve `supi` over
+    /// `access` any more.
+    fn tell_old_amf(&self, supi: &str, access: UecmAccess, amf_id: &str, callback_uri: &str) {
+        let body = build_dereg_notification_body(access);
         match self {
             UdrClient::Live => {
-                crate::sbi_path::udm_sbi_send_dereg_notification(callback_uri, body).await
+                crate::notify_queue::send(crate::notify_queue::Notification {
+                    supi: supi.to_string(),
+                    callback: callback_uri.to_string(),
+                    body,
+                    what: "Deregistration notification".to_string(),
+                    wanted: crate::notify_queue::Wanted::NotServedBy(amf_id.to_string(), access),
+                });
             }
             #[cfg(test)]
-            UdrClient::Mock(m) => Ok(m.send_dereg_notification(callback_uri, body)),
+            UdrClient::Mock(m) => {
+                m.send_dereg_notification(callback_uri, &body);
+            }
         }
     }
 }
@@ -416,6 +423,22 @@ pub(crate) async fn serving_amf(supi: &str) -> Result<Option<String>, SbiRespons
     let resource = UecmAccess::ThreeGpp.amf_resource();
     let stored = read_context_resource(supi, &UdrClient::Live, resource).await?;
     Ok(stored.and_then(|doc| Some(doc.get("amfInstanceId")?.as_str()?.to_string())))
+}
+
+/// The AMF registered for `supi` over `access`, `None` when there is none. With
+/// `ask_udr` the UDR says so, else this UDM's own record. `Err`: the UDR could not
+/// answer.
+pub(crate) async fn registered_amf(
+    supi: &str,
+    access: UecmAccess,
+    ask_udr: bool,
+) -> Result<Option<String>, SbiResponse> {
+    let registration = if ask_udr {
+        read_prior_amf_registration(supi, &UdrClient::Live, access).await?
+    } else {
+        cached_prior_amf_registration(supi, access)
+    };
+    Ok(registration.and_then(|doc| nf_of(&doc, "amfInstanceId")))
 }
 
 /// Local-cache fallback for the prior AMF registration (amfInstanceId +
@@ -543,7 +566,7 @@ pub fn build_dereg_notification_body(access: UecmAccess) -> Value {
 
 /// udmd-02: notify the old AMF if the serving AMF changed; suppress when the new
 /// amfInstanceId equals the old one.
-async fn notify_old_amf_if_changed(
+fn notify_old_amf_if_changed(
     supi: &str,
     prior: &Value,
     new: &Value,
@@ -561,19 +584,7 @@ async fn notify_old_amf_if_changed(
         // Suppression rule (TS 29.503 §5.3.2.2.2): same serving AMF, no notify.
         return;
     }
-    let dereg = build_dereg_notification_body(access);
-    // The callback URI carries the old AMF's bearer token (#789, #753): logged
-    // with its last segment redacted, never whole.
-    let logged_uri = nextgcore_sbi::log_redact::redact_last_segment(old_uri);
-    match client.send_dereg_notification(old_uri, &dereg).await {
-        Ok(resp) => log::info!(
-            "[{supi}] Deregistration notification to old AMF {logged_uri} -> {}",
-            resp.status
-        ),
-        Err(e) => {
-            log::warn!("[{supi}] Deregistration notification to old AMF {logged_uri} failed: {e}")
-        }
-    }
+    client.tell_old_amf(supi, access, old_id, old_uri);
 }
 
 /// Map a UDR write response: `None` when the UDR stored it (2xx), else the
@@ -690,14 +701,15 @@ pub async fn process_amf_registration(
         return resp;
     }
 
-    // udmd-02: notify the old AMF if the serving AMF changed.
-    let replaced = replaced_nf(prior.as_ref(), body, "amfInstanceId");
-    if let Some(prior) = prior {
-        notify_old_amf_if_changed(supi, &prior, body, client, access).await;
-    }
-
     // Local cache (UDR is the system of record).
     cache_amf_registration(supi, Some(body), access);
+
+    // udmd-02: notify the old AMF if the serving AMF changed. After the cache names the
+    // new one: a notification to the AMF that serves the UE is not sent (#2776).
+    let replaced = replaced_nf(prior.as_ref(), body, "amfInstanceId");
+    if let Some(prior) = prior {
+        notify_old_amf_if_changed(supi, &prior, body, client, access);
+    }
 
     // #2770: the old AMF's subscriptions end with its registration.
     note_registered(supi, body, "amfInstanceId").await;
@@ -714,10 +726,8 @@ pub async fn process_amf_registration(
 
     // #83: the UE's AMF context data set just changed, so SDM subscribers
     // monitoring it get a ModificationNotification and EE subscribers get a
-    // MonitoringReport. Awaited rather than spawned so the notification is
-    // ordered after the UDR write it reports: a subscriber that reacts by reading
-    // the data set must not find the state the notification is about missing.
-    // Delivery failures are logged inside and never fail this operation.
+    // MonitoringReport. Queued here, after the UDR write it reports; the
+    // operation does not wait for the consumers (#2776).
     crate::notify::notify_ue_context_change(
         supi,
         if is_update {
@@ -980,10 +990,8 @@ pub async fn process_smf_registration(
 
     // #83: the UE's SMF context data set just changed, so SDM subscribers
     // monitoring it get a ModificationNotification and EE subscribers get a
-    // MonitoringReport. Awaited rather than spawned so the notification is
-    // ordered after the UDR write it reports: a subscriber that reacts by reading
-    // the data set must not find the state the notification is about missing.
-    // Delivery failures are logged inside and never fail this operation.
+    // MonitoringReport. Queued here, after the UDR write it reports; the
+    // operation does not wait for the consumers (#2776).
     crate::notify::notify_ue_context_change(supi, crate::notify::UeContextEvent::SmfRegistered)
         .await;
 
@@ -1056,10 +1064,8 @@ pub async fn process_amf_deregistration(
 
     // #83: the UE's AMF context data set just changed, so SDM subscribers
     // monitoring it get a ModificationNotification and EE subscribers get a
-    // MonitoringReport. Awaited rather than spawned so the notification is
-    // ordered after the UDR write it reports: a subscriber that reacts by reading
-    // the data set must not find the state the notification is about missing.
-    // Delivery failures are logged inside and never fail this operation.
+    // MonitoringReport. Queued here, after the UDR write it reports; the
+    // operation does not wait for the consumers (#2776).
     crate::notify::notify_ue_context_change(supi, crate::notify::UeContextEvent::AmfDeregistered)
         .await;
 
@@ -1557,36 +1563,12 @@ impl MockUdr {
 
 #[cfg(test)]
 mod tests {
-    /// #789 review: the old AMF's dereg-notify URI carries its bearer token, and
-    /// the notification to that AMF logs the URI with the token redacted. The
-    /// positive half (the line was logged at all) is checked first, so a logger
-    /// that never captured anything cannot pass.
-    ///
-    /// Revert-verified: logging `old_uri` whole fails this test.
+    /// #789 review: the old AMF's dereg-notify URI carries its bearer token. Neither a
+    /// failed send nor a UE context names it. What the queue logs: `notify_queue`'s tests.
     #[tokio::test]
     async fn the_old_amfs_dereg_callback_token_is_not_logged() {
-        nextgcore_core::test_log::init();
-        let supi = "imsi-001010000000789";
         let token = "tok-789-do-not-log";
-        let prior = json!({
-            "amfInstanceId": "amf-old-789",
-            "deregCallbackUri":
-                format!("http://10.0.0.9:7777/namf-callback/v1/{supi}/dereg-notify/{token}"),
-        });
-        let new = json!({ "amfInstanceId": "amf-new-789" });
-        let mock = Arc::new(MockUdr::new());
-        let client = UdrClient::Mock(mock.clone());
-        notify_old_amf_if_changed(supi, &prior, &new, &client, UecmAccess::ThreeGpp).await;
-
-        let lines = nextgcore_core::test_log::captured(supi);
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("Deregistration notification to old AMF")
-                    && l.contains("/dereg-notify/<redacted>")),
-            "{lines:#?}"
-        );
-        assert!(lines.iter().all(|l| !l.contains(token)), "{lines:#?}");
+        let uri = format!("http://10.0.0.9:7777/namf-callback/v1/x/dereg-notify/{token}");
 
         // The shared sender's errors name the URI redacted too.
         let err = crate::sbi_path::udm_sbi_send_callback_notification(
@@ -1598,8 +1580,8 @@ mod tests {
         assert!(!err.contains(token), "{err}");
 
         // And a UE context's Debug never prints either callback URI.
-        let mut ue = crate::context::UdmUe::new(1, supi);
-        ue.dereg_callback_uri = prior["deregCallbackUri"].as_str().map(str::to_string);
+        let mut ue = crate::context::UdmUe::new(1, "imsi-001010000000789");
+        ue.dereg_callback_uri = Some(uri);
         ue.non_3gpp_dereg_callback_uri = ue.dereg_callback_uri.clone();
         let debug = format!("{ue:?}");
         assert!(!debug.contains(token), "{debug}");
@@ -1950,12 +1932,15 @@ mod tests {
         let client = UdrClient::Mock(refusing.clone());
         let access = UecmAccess::ThreeGpp;
         let reg = process_amf_registration(supi, &valid_amf_body(), &client, access).await;
+        crate::notify_queue::wait_idle(supi).await;
         assert_eq!(reg.status, 201, "{:?}", reg.http.content);
         let reg = process_smf_registration(supi, "5", &valid_smf_body(), &client).await;
+        crate::notify_queue::wait_idle(supi).await;
         assert_eq!(reg.status, 201, "{:?}", reg.http.content);
         let before = (posts(&sdm_seen), posts(&ee_seen));
 
         let resp = process_amf_deregistration(supi, &client, access).await;
+        crate::notify_queue::wait_idle(supi).await;
         assert_eq!(resp.status, 500, "{:?}", resp.http.content);
         assert_eq!(
             (posts(&sdm_seen), posts(&ee_seen)),
@@ -1963,6 +1948,7 @@ mod tests {
             "a refused AMF deregistration notifies nobody"
         );
         let resp = process_smf_deregistration(supi, "5", &client).await;
+        crate::notify_queue::wait_idle(supi).await;
         assert_eq!(resp.status, 500, "{:?}", resp.http.content);
         assert_eq!(
             (posts(&sdm_seen), posts(&ee_seen)),
@@ -1978,6 +1964,7 @@ mod tests {
             .unwrap()
             .insert(access.amf_resource().to_string(), doc);
         let resp = process_amf_deregistration(supi, &UdrClient::Mock(ok), access).await;
+        crate::notify_queue::wait_idle(supi).await;
         assert_eq!(resp.status, 204, "{:?}", resp.http.content);
         assert_eq!(
             (posts(&sdm_seen), posts(&ee_seen)),
@@ -2802,6 +2789,43 @@ mod tests {
         );
     }
 
+    /// #2776: no UECM operation waits for a subscriber that never answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_silent_subscriber_holds_up_no_operation_2776() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::context::udm_context_init(1024, 4096);
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let supi = "imsi-001010000027765";
+        // It accepts the connection, and says nothing.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let callback = format!("http://{}/changed", silent.local_addr().unwrap());
+        let sub = crate::context::UdmSdmSubscription::for_supi(supi, None, Some(callback), vec![]);
+        let id = sub.id.clone();
+        assert!(udm_self().read().unwrap().sdm_subscription_insert(sub));
+
+        let client = UdrClient::Mock(Arc::new(MockUdr::new()));
+        let access = UecmAccess::ThreeGpp;
+        let update = json!({ "guami": valid_amf_body()["guami"], "pei": "imei-012345678901237" });
+        let began = std::time::Instant::now();
+        let statuses = [
+            process_amf_registration(supi, &valid_amf_body(), &client, access).await,
+            process_amf_registration_update(supi, &update, &client, access).await,
+            process_smf_registration(supi, "5", &valid_smf_body(), &client).await,
+            process_smf_deregistration(supi, "5", &client).await,
+            process_amf_deregistration(supi, &client, access).await,
+        ]
+        .map(|answer| answer.status);
+        let took = began.elapsed();
+        assert_eq!(statuses, [201, 204, 201, 204, 204]);
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        // The subscriber had all this time to be told: the first one is on its way.
+        assert!(silent.accept().await.is_ok());
+        udm_self().read().unwrap().sdm_subscription_remove(&id);
+    }
+
     /// H3 step 3 (second half) — udmd logs-and-continues: a FAILING dereg
     /// notification to the old AMF must not wedge the new registration
     /// (TS 29.503 §5.3.2.2.2 best-effort). The old-AMF callback is mocked to
@@ -3131,6 +3155,7 @@ mod tests {
         // Registration: reachable for data.
         let resp =
             process_amf_registration(supi, &valid_amf_body(), &client, UecmAccess::ThreeGpp).await;
+        crate::notify_queue::wait_idle(supi).await;
         assert_eq!(resp.status, 201);
         let reach = ("UE_REACHABILITY_FOR_DATA".to_string(), "reach".to_string());
         assert_eq!(
@@ -3149,6 +3174,7 @@ mod tests {
 
         // Deregistration: loss of connectivity.
         let resp = process_amf_deregistration(supi, &client, UecmAccess::ThreeGpp).await;
+        crate::notify_queue::wait_idle(supi).await;
         assert_eq!(resp.status, 204);
         let loc = ("LOSS_OF_CONNECTIVITY".to_string(), "loc".to_string());
         assert_eq!(reported(&loc_seen), vec![loc.clone()]);
@@ -3173,6 +3199,8 @@ mod tests {
         // A PDU session event (the SMF UECM triggers raise PDN_CONNECTIVITY_STATUS)
         // reaches only the PDN subscriber.
         crate::notify::notify_ue_context_change(supi, crate::notify::UeContextEvent::SmfRegistered)
+            .await
+            .delivered()
             .await;
         assert_eq!(
             reported(&pdn_seen),
@@ -3206,6 +3234,7 @@ mod tests {
         );
         let resp =
             process_amf_registration(supi, &valid_amf_body(), &client, UecmAccess::ThreeGpp).await;
+        crate::notify_queue::wait_idle(supi).await;
         assert_eq!(resp.status, 201);
         assert_eq!(
             reported(&loc_seen),

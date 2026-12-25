@@ -83,6 +83,45 @@ pub struct StoredSub {
     pub owner: Option<String>,
 }
 
+/// Where one stored document lives, for [`UdrDataStore::update`].
+#[derive(Debug, Clone, Copy)]
+pub enum DocRef<'a> {
+    /// supi
+    Amf3gpp(&'a str),
+    /// supi, pduSessionId
+    SmfRegistration(&'a str, &'a str),
+    /// supi
+    PolicyAm(&'a str),
+    /// supi
+    PolicySm(&'a str),
+    /// supi
+    PolicyUe(&'a str),
+    /// ueId
+    ExposureAm(&'a str),
+    /// influenceId
+    Influence(&'a str),
+    /// collection, key
+    Doc(&'a str, &'a str),
+}
+
+/// Change the document at `key` while no other request can read or write the map
+/// (#2971). `change` gets the stored document and returns the new one; `Err` stores
+/// nothing. Returns the new document and whether it differs from the stored one.
+fn update_in<K: std::hash::Hash + Eq, E>(
+    map: &RwLock<HashMap<K, Value>>,
+    key: K,
+    change: impl FnOnce(Option<&Value>) -> Result<Value, E>,
+) -> Result<(Value, bool), E> {
+    let mut map = map.write().expect("lock");
+    let stored = map.get(&key);
+    let new = change(stored)?;
+    let changed = stored != Some(&new);
+    if changed {
+        map.insert(key, new.clone());
+    }
+    Ok((new, changed))
+}
+
 /// In-memory UDR data store for non-subscriber-DB resource trees.
 ///
 /// When a `state_path` is configured (via [`UdrDataStore::with_state_path`] /
@@ -404,6 +443,36 @@ impl UdrDataStore {
         if let Some(n) = doc.get("next_sub_id").and_then(Value::as_u64) {
             self.next_sub_id.store(n, Ordering::SeqCst);
         }
+    }
+
+    /// Read, change and write the document at `at` as one step (#2971): a PUT, PATCH
+    /// or DELETE of it comes before or after, never between. `change` runs with the
+    /// lock held, so it must not call this store. `Err` stores
+    /// nothing. Returns the new document and whether it differs from the stored one.
+    pub fn update<E>(
+        &self,
+        at: DocRef<'_>,
+        change: impl FnOnce(Option<&Value>) -> Result<Value, E>,
+    ) -> Result<(Value, bool), E> {
+        let own = str::to_string;
+        let done = match at {
+            DocRef::Amf3gpp(supi) => update_in(&self.amf_3gpp, own(supi), change),
+            DocRef::SmfRegistration(supi, psi) => {
+                update_in(&self.smf_registrations, (own(supi), own(psi)), change)
+            }
+            DocRef::PolicyAm(supi) => update_in(&self.policy_am, own(supi), change),
+            DocRef::PolicySm(supi) => update_in(&self.policy_sm, own(supi), change),
+            DocRef::PolicyUe(supi) => update_in(&self.policy_ue, own(supi), change),
+            DocRef::ExposureAm(ue_id) => update_in(&self.exposure_am, own(ue_id), change),
+            DocRef::Influence(id) => update_in(&self.influence, own(id), change),
+            DocRef::Doc(collection, key) => {
+                update_in(&self.docs, (own(collection), own(key)), change)
+            }
+        }?;
+        if done.1 {
+            self.persist();
+        }
+        Ok(done)
     }
 
     // -- generic resource documents (#87) ----------------------------------
@@ -924,6 +993,29 @@ impl UdrDataStore {
             self.persist();
         }
         updated
+    }
+
+    /// Read, change and write a subscription's body as one step (#2971). `None` when
+    /// there is no such subscription; `change` runs with the lock held.
+    pub fn sub_update<E>(
+        &self,
+        sub_id: &str,
+        change: impl FnOnce(&StoredSub) -> Result<Value, E>,
+    ) -> Option<Result<(), E>> {
+        {
+            let mut map = self.subs.write().expect("lock");
+            let sub = map.get_mut(sub_id)?;
+            let body = match change(sub) {
+                Ok(body) => body,
+                Err(e) => return Some(Err(e)),
+            };
+            if let Some(uri) = body.get("callbackReference").and_then(Value::as_str) {
+                sub.notify_uri = uri.to_string();
+            }
+            sub.body = body;
+        }
+        self.persist();
+        Some(Ok(()))
     }
 
     pub fn sub_remove(&self, sub_id: &str) -> Option<StoredSub> {

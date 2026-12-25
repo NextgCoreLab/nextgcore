@@ -4,6 +4,10 @@
 # The UDR holds the AMF registration of the first UE, and policy data that this run stores.
 # VERIFY_CASE is one of these cases, or `all`, in this order:
 #
+#   patch      #2971 #2972  Twelve PATCH requests at the same time, each adding a member to
+#                     one document, are all there afterwards; a member inside another one is
+#                     changed; a PATCH whose last instruction cannot be applied is refused
+#                     and nothing of it is stored.
 #   container  #2965  Both are there after the container of the UDR was stopped and started
 #                     again.
 #   pod        #2965  Both are there after the pod was replaced, when the state is on a
@@ -18,7 +22,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="container pod"
+CASES="patch container pod"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
@@ -73,6 +77,31 @@ print("claim" if "persistentVolumeClaim" in v else "emptyDir" if "emptyDir" in v
 
 # --- the cases -------------------------------------------------------------------------------
 # Each case_* sets `seen`, and returns 0 if that is what must be seen, 2 if it cannot be asked.
+patch_policy() { # PATCH-ITEMS: prints the status
+  curl_udr -o /dev/null -w '%{http_code}' -X PATCH -H 'content-type: application/json-patch+json' -d "$1" "${UDR}/${POLICY}"
+}
+case_patch() {
+  local i nested refused
+  for i in {1..12}; do
+    patch_policy "[{\"op\":\"add\",\"path\":\"/m${i}\",\"value\":{\"n\":${i}}}]" >"${S}/patch-${i}.txt" &
+  done
+  wait
+  nested="$(patch_policy '[{"op":"replace","path":"/m1/n","value":100}]')"
+  refused="$(patch_policy '[{"op":"replace","path":"/m2/n","value":200},{"op":"remove","path":"/absent"}]')"
+  read_policy patch >/dev/null
+  seen="answers=$(for i in {1..12}; do cat "${S}/patch-${i}.txt"; echo; done | sort | uniq -c | awk '{printf "%s%sx%s", s, $1, $2; s=","}')"
+  seen+=" nested=${nested} refused=${refused} $(python3 - "${S}/patch-policy.json" <<'PY'
+import json, sys
+try:
+    held = json.load(open(sys.argv[1]))
+except ValueError:
+    held = {}
+n = {i: (held.get(f'm{i}') or {}).get('n') for i in range(1, 13)}
+print('lost=' + (','.join(str(i) for i in n if n[i] is None) or 'none'), f'm1={n[1]} m2={n[2]}')
+PY
+)"
+  [[ "${seen}" == "answers=12x204 nested=204 refused=400 lost=none m1=100 m2=2" ]]
+}
 case_container() {
   local was now
   was="$(restarts)"

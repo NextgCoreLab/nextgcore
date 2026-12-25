@@ -181,6 +181,7 @@ fn build_handover_setup_request_transfer(
     bearers: &[context::SmfBearer],
     n3_ul: (u32, [u8; 4]),
     forwarding: eps_iwk::DataForwarding,
+    security: Option<crate::up_security::Enforcement>,
 ) -> Result<Vec<u8>, crate::n2_transfer::TransferError> {
     use crate::n2_transfer::{Arp, QosFlowSetup, SetupRequest};
     let flows = bearers
@@ -209,6 +210,7 @@ fn build_handover_setup_request_transfer(
         ul_tunnel: n3_ul,
         data_forwarding_not_possible: forwarding.not_possible(),
         direct_forwarding_path_availability: forwarding.direct,
+        security,
         flows,
     })
 }
@@ -230,8 +232,8 @@ async fn pfcp_create_n3_uplink(
             pdr_id: N3_UL_PDR_ID,
             // #2314: the default flow's match-all, as PDR 1 is.
             precedence: crate::n4_build::MATCH_ALL_PDR_PRECEDENCE,
-            source_interface: 0,           // Access
-            f_teid: Some((0, None, None)), // CHOOSE: the UPF allocates
+            source_interface: 0, // Access
+            f_teid: Some(crate::n4_build::CHOOSE_F_TEID),
             ue_ip_address: Some((Some(ue_ip), None, true)),
             outer_header_removal: Some(0), // GTP-U/UDP/IPv4
             far_id: Some(1),
@@ -554,8 +556,8 @@ async fn pfcp_create_indirect_forwarding(
             .map(|&ebi| PdrParams {
                 pdr_id: u16::from(FORWARDING_RULE_BASE + ebi),
                 precedence: FORWARDING_PRECEDENCE,
-                source_interface: 0,           // Access: from the source SGW
-                f_teid: Some((0, None, None)), // CHOOSE
+                source_interface: 0, // Access: from the source SGW
+                f_teid: Some(crate::n4_build::CHOOSE_F_TEID),
                 outer_header_removal: Some(0),
                 far_id: Some(FORWARDING_FAR_ID),
                 qer_id: Some(u32::from(FORWARDING_RULE_BASE + ebi)),
@@ -982,11 +984,12 @@ pub(crate) async fn handle_create(body: &serde_json::Value) -> SbiResponse {
 /// whatever await it had reached: a PREPARED dropped mid-modification left the UPF's
 /// new forwarding rules recorded nowhere, and released the handover lock to a
 /// CANCELLED that then had nothing to remove. Spawned, the handler finishes and leaves
-/// the session consistent; only its answer is lost.
+/// the session consistent; only its answer is lost. The changes it makes are on disk
+/// before that answer (#3232).
 async fn detached(
     handler: impl std::future::Future<Output = SbiResponse> + Send + 'static,
 ) -> SbiResponse {
-    match tokio::spawn(handler).await {
+    match tokio::spawn(crate::state_writer::on_disk(handler)).await {
         Ok(response) => response,
         Err(e) => {
             log::error!("EPS→5GS handover handler failed: {e}");
@@ -1207,7 +1210,27 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
         }
     }
 
-    let n2 = match build_handover_setup_request_transfer(&sess, &bearers, n3_ul, forwarding) {
+    // #2666: step 7 has the User Plane Security Policy. A repeated preparation has it from
+    // the first one.
+    let up_security = match existing {
+        Some(_) => crate::up_security::of(&sm_context_ref),
+        None => {
+            crate::up_security::for_moved(
+                supi,
+                sess.session_name.as_deref().unwrap_or_default(),
+                (nsac_sst, nsac_sd.as_deref()),
+                crate::policy::plmn_ref(&nsac_plmn),
+            )
+            .await
+        }
+    };
+    let n2 = match build_handover_setup_request_transfer(
+        &sess,
+        &bearers,
+        n3_ul,
+        forwarding,
+        up_security,
+    ) {
         Ok(bytes) => bytes,
         Err(e) => {
             log::error!("[{supi}] EPS→5GS: PDUSessionResourceSetupRequestTransfer: {e:?}");
@@ -1307,6 +1330,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         qfi: default_bearer.ebi,
                         five_qi: default_bearer.qos.index,
                         arp_priority_level: default_bearer.qos.arp_priority_level,
+                        up_security,
                         ambr_ul_bps: sess.session_ambr.uplink,
                         ambr_dl_bps: sess.session_ambr.downlink,
                         // No SM policy association, so no PCF PCC rule (#2313).
@@ -3072,6 +3096,37 @@ mod tests {
             upf.seen().is_empty(),
             "nothing reserved for a PDN connection that cannot move"
         );
+        s5.close();
+    }
+
+    /// #2666, TS 23.502 §4.11.1.2.2 step 7: the policy is in the N2 SM information of a
+    /// move to 5GS, a repeated preparation included.
+    #[tokio::test]
+    async fn a_pdn_connection_that_moves_to_5gs_gets_the_policy_2666() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _seeded = crate::context::SeededState::track();
+        let _upf = crate::pfcp_path::stand_in::associated_upf().await;
+        crate::context::smf_context_init(64, 256, 512);
+        let (s5, pgw_c, _) = establish_pdn(Some(&pco_with_psi(5))).await;
+        use base64::Engine as _;
+        let body = serde_json::json!({
+            "supi": format!("imsi-{IMSI}"),
+            "hoState": "PREPARING",
+            "ueEpsPdnConnection": base64::engine::general_purpose::STANDARD.encode(pdn_connection(pgw_c)),
+        });
+        let _configured = crate::tests::up_security::Configured::new(
+            "[{integrity: preferred, confidentiality: required}]",
+        );
+        for attempt in 1..=2 {
+            let resp = handle_create(&body).await;
+            assert_eq!(resp.status, 201, "attempt {attempt}");
+            let n2 = &resp.http.parts[0].data;
+            assert_eq!(
+                crate::n2_transfer::test_view::setup_request(n2).security,
+                Some((1, 0, Some(0), Some(0))),
+                "attempt {attempt}: the UE has not told its rate"
+            );
+        }
         s5.close();
     }
 
@@ -4975,6 +5030,7 @@ mod tests {
                 ul_tunnel: n3_ul,
                 data_forwarding_not_possible: forwarding.not_possible(),
                 direct_forwarding_path_availability: forwarding.direct,
+                security: None,
                 flows,
             })
         }
@@ -5010,8 +5066,14 @@ mod tests {
                 for n in 1..=bearers.len() {
                     let n3 = (0x0102_0304, [10, 45, 0, n as u8]);
                     assert_eq!(
-                        build_handover_setup_request_transfer(&sess, &bearers[..n], n3, forwarding)
-                            .unwrap(),
+                        build_handover_setup_request_transfer(
+                            &sess,
+                            &bearers[..n],
+                            n3,
+                            forwarding,
+                            None
+                        )
+                        .unwrap(),
                         expected(&sess, &bearers[..n], n3, forwarding),
                         "AMBR ({dl}, {ul}), forwarding {forwarding:?}, {n} bearers"
                     );

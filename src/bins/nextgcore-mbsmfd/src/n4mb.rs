@@ -13,27 +13,34 @@
 //!     table fed by a background recv/decode loop;
 //!   - drives **T1 / N1** retransmission of each request until a response
 //!     arrives or the retries are exhausted (TS 29.244 §6.4);
-//!   - on a successful Session Establishment Response surfaces the UP-allocated
-//!     SEID + transport address so the caller can mark the session `Established`.
+//!   - on a Session Establishment Response surfaces the SEID, the ingress tunnel and
+//!     the low layer SSM the MB-UPF allocated, or why there is no session. A session
+//!     the caller does not get is deleted on the MB-UPF.
 
-use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use nextgcore_pfcp::header::PfcpHeader;
+use nextgcore_pfcp::mbs::{
+    FailedRuleId, IpMulticastAddressing, LocalIngressTunnel, MbsMulticastParameters,
+    MbsSessionIdentifier, MulticastTransport, N4mbControlInformation, SsmAddress,
+};
 use nextgcore_pfcp::message::{
     build_message, parse_message, AssociationSetupRequest, HeartbeatResponse, PfcpMessage,
     SessionDeletionRequest, SessionEstablishmentRequest, SessionReportResponse,
 };
 use nextgcore_pfcp::types::{
-    ApplyAction, CreateFar, CreatePdr, DestinationInterface, FSeid, FTeid, ForwardingParameters,
+    ApplyAction, Bitrate, CreateFar, CreatePdr, CreateQer, DestinationInterface, FSeid, GateStatus,
     NodeId, OuterHeaderCreation, Pdi, PfcpCause, SourceInterface,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
+
+use crate::service_info::MbsQosFlow;
 
 /// Default T1 retransmission timer (TS 29.244 §6.4) — time to wait for a
 /// response before retransmitting.
@@ -42,6 +49,18 @@ pub const DEFAULT_T1: Duration = Duration::from_secs(3);
 /// before the request is declared failed.
 pub const DEFAULT_N1: u32 = 2;
 
+/// How many given-up establishments a late answer is still matched to.
+const MAX_ABANDONED: usize = 256;
+
+/// How the media of an MBS session reaches the MB-UPF (TS 29.244 §5.34.2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaSource {
+    /// By unicast, in a tunnel the MB-UPF is to assign.
+    Tunnel,
+    /// By multicast: the MB-UPF joins the SSM of the session.
+    Multicast(SsmAddress),
+}
+
 /// Parameters for an N4mb Session Establishment Request (TS 29.244 §7.5.2).
 #[derive(Debug, Clone)]
 pub struct N4mbEstablishParams {
@@ -49,68 +68,108 @@ pub struct N4mbEstablishParams {
     pub local_seid: u64,
     /// MB-SMF (CP function) Node ID / F-SEID IPv4 address.
     pub cp_addr: [u8; 4],
-    /// MB-UPF transport address used in the PDI F-TEID.
-    pub upf_addr: [u8; 4],
-    /// Downlink multicast GTP-U TEID carried in the PDI F-TEID.
-    pub dl_teid: u32,
-    /// Multicast downlink PDR id.
-    pub pdr_id: u16,
-    /// Multicast forwarding FAR id.
-    pub far_id: u32,
-    /// OuterHeaderCreation transport address (the IP multicast group toward
-    /// NG-RAN) for DL GTP-U distribution. [mbsmfd-09]
-    pub mcast_transport_addr: [u8; 4],
-    /// OuterHeaderCreation GTP-U common TEID (C-TEID). [mbsmfd-09]
-    pub c_teid: u32,
+    pub session_id: MbsSessionIdentifier,
+    pub source: MediaSource,
+    /// Whether N3mb and N19mb use multicast transport: the MB-UPF is to allocate a
+    /// low layer SSM with a C-TEID and to forward by it.
+    pub multicast_transport: bool,
+    /// The QoS flows, each with the flow descriptions of its media component.
+    pub flows: Vec<(MbsQosFlow, Vec<String>)>,
 }
 
-/// Build the N4mb Session Establishment Request message via the conformant
-/// `nextgcore-pfcp` encoders (TS 29.244). [mbsmfd-01 + mbsmfd-09]
-///
-/// Structure:
-///   - Node ID (IPv4 of the MB-SMF / CP function)              §7.5.2.1
-///   - CP F-SEID (local SEID + CP IPv4)                        §8.2.37
-///   - Create PDR: PDI Source-Interface=ACCESS, F-TEID (V4=0x01, DL TEID)
-///   - Create FAR: Apply-Action=FORW (octet5=0x02), Forwarding-Parameters
-///     Destination-Interface=ACCESS + OuterHeaderCreation (GTP-U/UDP/IPv4,
-///     multicast transport addr + C-TEID, IE type 84) for DL multicast
-///     distribution toward NG-RAN. [mbsmfd-09]
+/// Precedence of a PDR with an SDF filter, and of one that takes what is left.
+const PRECEDENCE_FILTER: u32 = 100;
+const PRECEDENCE_REST: u32 = 200;
+
+/// Build the N4mb Session Establishment Request (TS 29.244 §5.34.2.2): for each MBS
+/// QoS flow a Create QER with its QFI, a Create FAR, and a Create PDR for each flow
+/// description of its media component (one without a filter when it has none).
 pub fn build_establishment_request(p: &N4mbEstablishParams) -> SessionEstablishmentRequest {
-    let node_id = NodeId::new_ipv4(p.cp_addr);
-    let cp_f_seid = FSeid::new_ipv4(p.local_seid, p.cp_addr);
+    let mut req = SessionEstablishmentRequest::new(
+        NodeId::new_ipv4(p.cp_addr),
+        FSeid::new_ipv4(p.local_seid, p.cp_addr),
+    );
+    req.n4mb_control = Some(N4mbControlInformation {
+        session_id: p.session_id.clone(),
+        area_session_id: None,
+        provide_ll_ssm: p.multicast_transport,
+        join_session_ssm: matches!(p.source, MediaSource::Multicast(_)),
+    });
 
-    // Multicast downlink PDR: ACCESS source interface, F-TEID (V4 flag = 0x01).
-    let mut pdi = Pdi::new(SourceInterface::Access);
-    pdi.local_f_teid = Some(FTeid::new_ipv4(p.dl_teid, p.upf_addr));
-    let mut create_pdr = CreatePdr::new(p.pdr_id, 100, pdi);
-    create_pdr.far_id = Some(p.far_id);
+    let mut pdr_id = 0;
+    for (flow, descriptions) in &p.flows {
+        let rule_id = u32::from(flow.qfi);
 
-    // Multicast forwarding FAR: FORW + Forwarding-Parameters targeting ACCESS
-    // with an OuterHeaderCreation (GTP-U/UDP/IPv4) toward the multicast
-    // transport address / C-TEID for downlink distribution toward NG-RAN.
-    let mut create_far = CreateFar::new(p.far_id, ApplyAction::forward());
-    let mut fp = ForwardingParameters::new(DestinationInterface::Access);
-    fp.outer_header_creation = Some(OuterHeaderCreation::new_gtpu_ipv4(
-        p.c_teid,
-        p.mcast_transport_addr,
-    ));
-    create_far.forwarding_parameters = Some(fp);
+        let filters: Vec<Option<&String>> = if descriptions.is_empty() {
+            vec![None]
+        } else {
+            descriptions.iter().map(Some).collect()
+        };
+        for filter in filters {
+            // N6mb and Nmb9 are the core side of the MB-UPF.
+            let mut pdi = Pdi::new(SourceInterface::Core);
+            pdi.sdf_filter = filter.map(|f| sdf_filter(f));
+            if p.source == MediaSource::Tunnel {
+                pdi.local_ingress_tunnel = Some(LocalIngressTunnel::Choose { ipv6: false });
+            }
+            pdr_id += 1;
+            let precedence = match filter {
+                Some(_) => PRECEDENCE_FILTER,
+                None => PRECEDENCE_REST,
+            };
+            let mut pdr = CreatePdr::new(pdr_id, precedence, pdi);
+            if let MediaSource::Multicast(ssm) = p.source {
+                pdr.ip_multicast = Some(IpMulticastAddressing {
+                    group: ssm.group,
+                    source: Some(ssm.source),
+                });
+            }
+            pdr.far_id = Some(rule_id);
+            pdr.qer_id = Some(rule_id);
+            req.create_pdrs.push(pdr);
+        }
 
-    let mut req = SessionEstablishmentRequest::new(node_id, cp_f_seid);
-    req.create_pdrs.push(create_pdr);
-    req.create_fars.push(create_far);
+        let mut qer = CreateQer::new(rule_id, GateStatus::both_open());
+        if let Some(gbr) = flow.gbr {
+            qer.maximum_bitrate = Some(Bitrate::new(0, gbr.maximum));
+            qer.guaranteed_bitrate = Some(Bitrate::new(0, gbr.guaranteed));
+        }
+        qer.qfi = Some(flow.qfi);
+        qer.insert_dl_mbs_qfi_sn = true;
+        req.create_qers.push(qer);
+
+        // With unicast transport no NG-RAN tunnel is known yet: DROP until one is.
+        req.create_fars.push(if p.multicast_transport {
+            let mut far = CreateFar::new(rule_id, ApplyAction::forward_to_ll_ssm());
+            far.mbs_multicast = Some(MbsMulticastParameters {
+                destination_interface: DestinationInterface::Access,
+                outer_header_creation: OuterHeaderCreation::new_low_layer_ssm(),
+            });
+            far
+        } else {
+            CreateFar::new(rule_id, ApplyAction::drop())
+        });
+    }
     req
 }
 
-/// Outcome of a successful N4mb Session Establishment.
+/// An SDF Filter with a Flow Description only (TS 29.244 §8.2.5).
+fn sdf_filter(description: &str) -> Vec<u8> {
+    let mut v = vec![0x01, 0x00];
+    v.extend_from_slice(&(description.len() as u16).to_be_bytes());
+    v.extend_from_slice(description.as_bytes());
+    v
+}
+
+/// What the MB-UPF allocated for an N4mb session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EstablishOutcome {
     /// UP-allocated remote SEID (from the response UP F-SEID).
     pub remote_seid: u64,
-    /// UP transport address (from the response UP F-SEID), if present.
-    pub transport_addr: Option<Ipv4Addr>,
-    /// UP-allocated DL TEID (from a Created PDR), if the UP chose one.
-    pub up_dl_teid: Option<u32>,
+    /// Where the media is to be sent; present when it was to come in by a tunnel.
+    pub ingress: Option<(IpAddr, u16)>,
+    /// The low layer SSM and C-TEID; present with multicast transport.
+    pub transport: Option<MulticastTransport>,
 }
 
 /// Errors from the N4mb PFCP node.
@@ -121,7 +180,13 @@ pub enum N4mbError {
     /// The MB-UPF rejected the PFCP Association.
     AssociationRejected(PfcpCause),
     /// The MB-UPF rejected the Session Establishment.
-    EstablishmentRejected(PfcpCause),
+    EstablishmentRejected {
+        cause: PfcpCause,
+        rule: Option<FailedRuleId>,
+        offending_ie: Option<u16>,
+    },
+    /// The UPF accepted the Session Establishment without allocating this.
+    Incomplete(&'static str),
     /// No response after N1 retransmissions (T1 each).
     Timeout,
     /// A response of an unexpected type arrived.
@@ -133,9 +198,27 @@ impl std::fmt::Display for N4mbError {
         match self {
             Self::Io(e) => write!(f, "n4mb I/O error: {e}"),
             Self::AssociationRejected(c) => write!(f, "PFCP association rejected: {}", c.name()),
-            Self::EstablishmentRejected(c) => {
-                write!(f, "PFCP session establishment rejected: {}", c.name())
+            Self::EstablishmentRejected {
+                cause,
+                rule,
+                offending_ie,
+            } => {
+                write!(f, "PFCP session establishment rejected: {}", cause.name())?;
+                if let Some(rule) = rule {
+                    write!(f, ", {rule}")?;
+                }
+                if let Some(ie) = offending_ie {
+                    write!(f, ", IE {ie}")?;
+                }
+                if *cause == PfcpCause::RuleCreationModificationFailure {
+                    f.write_str("; this UPF probably has no MBS support")?;
+                }
+                Ok(())
             }
+            Self::Incomplete(what) => write!(
+                f,
+                "PFCP session accepted without {what}; this UPF probably has no MBS support"
+            ),
             Self::Timeout => write!(f, "no PFCP response after N1 retransmissions"),
             Self::UnexpectedResponse => write!(f, "unexpected PFCP response type"),
         }
@@ -175,7 +258,15 @@ pub struct N4mbPfcpNode {
     recovery_time_stamp: u32,
     seq: AtomicU32,
     associated: AtomicBool,
+    /// Held during an Association Setup: a second one would end the sessions set up
+    /// since the first (TS 29.244 §6.2.6.2.2).
+    associating: tokio::sync::Mutex<()>,
+    /// How many associations there have been, so that one is given up only once.
+    associations: AtomicU32,
     pending: Arc<PendingTable>,
+    /// Sequence numbers of the last Session Establishments given up without an
+    /// answer. The session of a late answer is deleted.
+    abandoned: Mutex<VecDeque<u32>>,
     t1: Duration,
     n1: u32,
     /// Session Reports received from the MB-UPF, in arrival order (#76).
@@ -218,7 +309,10 @@ impl N4mbPfcpNode {
             recovery_time_stamp: nextgcore_pfcp::recovery_time::now(),
             seq: AtomicU32::new(1),
             associated: AtomicBool::new(false),
+            associating: tokio::sync::Mutex::new(()),
+            associations: AtomicU32::new(0),
             pending: Arc::new(Mutex::new(HashMap::new())),
+            abandoned: Mutex::new(VecDeque::new()),
             t1,
             n1,
             reports: Arc::new(Mutex::new(Vec::new())),
@@ -264,6 +358,13 @@ impl N4mbPfcpNode {
                                 };
                                 if let Some(tx) = waiter {
                                     let _ = tx.send((header, msg));
+                                } else if let Some(seid) = self.late_session(seq, &msg) {
+                                    log::warn!(
+                                        "[N4mb] the MB-UPF accepted a session after its \
+                                         establishment was given up; deleting it"
+                                    );
+                                    let node = self.clone();
+                                    tokio::spawn(async move { node.discard_session(seid).await });
                                 } else {
                                     log::debug!("[N4mb] unsolicited PFCP seq={seq}, ignoring");
                                 }
@@ -278,6 +379,31 @@ impl N4mbPfcpNode {
                 }
             }
         });
+    }
+
+    /// The UP SEID of a session accepted after its establishment was given up.
+    fn late_session(&self, seq: u32, msg: &PfcpMessage) -> Option<u64> {
+        let PfcpMessage::SessionEstablishmentResponse(r) = msg else {
+            return None;
+        };
+        let mut abandoned = self.abandoned.lock().ok()?;
+        let at = abandoned.iter().position(|s| *s == seq)?;
+        abandoned.remove(at);
+        r.up_f_seid
+            .as_ref()
+            .filter(|_| r.cause.is_success())
+            .map(|f| f.seid)
+    }
+
+    /// Delete a session nobody here holds. Without an answer it stays on the MB-UPF
+    /// until the association ends.
+    pub async fn discard_session(&self, remote_seid: u64) {
+        if let Err(e) = self.release_session(remote_seid).await {
+            log::error!(
+                "[N4mb] the Session Deletion of remote_seid=0x{remote_seid:016x} failed: {e}; \
+                 the MB-UPF keeps the session until the association ends"
+            );
+        }
     }
 
     /// Answer a UP-initiated request, or return `false` when the message is not
@@ -399,6 +525,13 @@ impl N4mbPfcpNode {
                 );
             }
         }
+        if matches!(msg, PfcpMessage::SessionEstablishmentRequest(_)) {
+            let mut abandoned = self.abandoned.lock().expect("abandoned list poisoned");
+            if abandoned.len() == MAX_ABANDONED {
+                abandoned.pop_front();
+            }
+            abandoned.push_back(seq);
+        }
         Err(N4mbError::Timeout)
     }
 
@@ -413,6 +546,10 @@ impl N4mbPfcpNode {
         if self.is_associated() {
             return Ok(());
         }
+        let _one_at_a_time = self.associating.lock().await;
+        if self.is_associated() {
+            return Ok(());
+        }
         let req =
             AssociationSetupRequest::new(NodeId::new_ipv4(self.cp_addr), self.recovery_time_stamp);
         let (_h, resp) = self
@@ -420,6 +557,7 @@ impl N4mbPfcpNode {
             .await?;
         match resp {
             PfcpMessage::AssociationSetupResponse(r) if r.cause.is_success() => {
+                self.associations.fetch_add(1, Ordering::AcqRel);
                 self.associated.store(true, Ordering::Release);
                 log::info!("[N4mb] PFCP association established with {}", self.upf_dest);
                 Ok(())
@@ -431,10 +569,36 @@ impl N4mbPfcpNode {
         }
     }
 
-    /// Establish an N4mb PFCP session for multicast transport. Gated on a
-    /// successful association; on a "Request accepted" response returns the
-    /// UP-allocated SEID + transport address. [mbsmfd-02]
+    /// Establish the N4mb PFCP session of an MBS session, after the association.
+    ///
+    /// An MB-UPF that lost the association (cause 72, after a restart) gets a new one
+    /// and the request once more. A session accepted without what was to be allocated
+    /// is deleted again: a UPF that ignores the MBS IEs accepts it as an ordinary one.
     pub async fn establish_session(
+        &self,
+        params: &N4mbEstablishParams,
+    ) -> Result<EstablishOutcome, N4mbError> {
+        let had_association = self.is_associated();
+        let associations = self.associations.load(Ordering::Acquire);
+        match self.try_establish(params).await {
+            Err(N4mbError::EstablishmentRejected {
+                cause: PfcpCause::NoEstablishedPfcpAssociation,
+                ..
+            }) if had_association => {
+                let one_at_a_time = self.associating.lock().await;
+                // Unless another create has set up a new one in the meantime.
+                if self.associations.load(Ordering::Acquire) == associations {
+                    log::warn!("[N4mb] the MB-UPF has no association with this MB-SMF any more");
+                    self.associated.store(false, Ordering::Release);
+                }
+                drop(one_at_a_time);
+                self.try_establish(params).await
+            }
+            result => result,
+        }
+    }
+
+    async fn try_establish(
         &self,
         params: &N4mbEstablishParams,
     ) -> Result<EstablishOutcome, N4mbError> {
@@ -445,29 +609,44 @@ impl N4mbPfcpNode {
         let (_h, resp) = self
             .transact(PfcpMessage::SessionEstablishmentRequest(req), Some(0))
             .await?;
-
-        match resp {
-            PfcpMessage::SessionEstablishmentResponse(r) if r.cause.is_success() => {
-                let (remote_seid, transport_addr) = match &r.up_f_seid {
-                    Some(fseid) => (fseid.seid, fseid.ipv4_addr.map(Ipv4Addr::from)),
-                    None => (0, None),
-                };
-                let up_dl_teid = r
-                    .created_pdrs
-                    .first()
-                    .and_then(|c| c.local_f_teid.as_ref())
-                    .map(|f| f.teid);
-                Ok(EstablishOutcome {
-                    remote_seid,
-                    transport_addr,
-                    up_dl_teid,
-                })
-            }
-            PfcpMessage::SessionEstablishmentResponse(r) => {
-                Err(N4mbError::EstablishmentRejected(r.cause))
-            }
-            _ => Err(N4mbError::UnexpectedResponse),
+        let PfcpMessage::SessionEstablishmentResponse(r) = resp else {
+            return Err(N4mbError::UnexpectedResponse);
+        };
+        if !r.cause.is_success() {
+            return Err(N4mbError::EstablishmentRejected {
+                cause: r.cause,
+                rule: r.failed_rule,
+                offending_ie: r.offending_ie,
+            });
         }
+        let Some(remote_seid) = r.up_f_seid.as_ref().map(|f| f.seid) else {
+            return Err(N4mbError::Incomplete("a UP F-SEID"));
+        };
+
+        // One tunnel for all flows, returned with each PDR.
+        let ingress = r
+            .created_pdrs
+            .iter()
+            .find_map(|c| match c.local_ingress_tunnel {
+                Some(LocalIngressTunnel::Assigned { addr, port }) => Some((addr, port)),
+                _ => None,
+            });
+        let missing = if params.source == MediaSource::Tunnel && ingress.is_none() {
+            Some("an ingress tunnel")
+        } else if params.multicast_transport && r.n4mb_transport.is_none() {
+            Some("a low layer SSM")
+        } else {
+            None
+        };
+        if let Some(missing) = missing {
+            self.discard_session(remote_seid).await;
+            return Err(N4mbError::Incomplete(missing));
+        }
+        Ok(EstablishOutcome {
+            remote_seid,
+            ingress,
+            transport: r.n4mb_transport,
+        })
     }
 
     /// Release a previously-established N4mb session (TS 29.244 §7.5.4). The
@@ -486,110 +665,422 @@ impl N4mbPfcpNode {
     }
 }
 
+/// A stand-in MB-UPF on a loopback socket.
+#[cfg(test)]
+pub(crate) mod test_upf {
+    use super::*;
+    use nextgcore_pfcp::message::{
+        AssociationSetupResponse, CreatedPdr, SessionDeletionResponse, SessionEstablishmentResponse,
+    };
+
+    /// What it answers a Session Establishment.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Answer {
+        /// Everything the request asks for.
+        Full,
+        /// Accepted, as by a UPF that ignores the MBS IEs.
+        Ordinary,
+        /// The rule refused, as by a UPF that knows it cannot apply the IEs.
+        Refused,
+        /// Nothing.
+        Silent,
+    }
+
+    pub const REMOTE_SEID: u64 = 0xDEAD_BEEF;
+    pub const INGRESS: ([u8; 4], u16) = ([192, 0, 2, 7], 40_007);
+    pub const TRANSPORT: MulticastTransport = MulticastTransport {
+        c_teid: 0x0102_0304,
+        ssm: SsmAddress {
+            group: IpAddr::V4(std::net::Ipv4Addr::new(232, 1, 2, 3)),
+            source: IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 7)),
+        },
+    };
+
+    pub struct TestUpf {
+        pub addr: SocketAddr,
+        received: Arc<Mutex<Vec<(Option<u64>, PfcpMessage)>>>,
+        answer: Arc<Mutex<Answer>>,
+        /// Whether a Session Deletion is answered.
+        pub answers_deletion: Arc<AtomicBool>,
+        /// Sessions answered "no established association" before the next setup.
+        pub forgot_association: Arc<AtomicBool>,
+        /// How long an establishment's answer takes.
+        pub delay: Arc<Mutex<Duration>>,
+    }
+
+    impl TestUpf {
+        pub async fn start(answer: Answer) -> Self {
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let upf = Self {
+                addr: sock.local_addr().unwrap(),
+                received: Default::default(),
+                answer: Arc::new(Mutex::new(answer)),
+                answers_deletion: Arc::new(AtomicBool::new(true)),
+                forgot_association: Default::default(),
+                delay: Default::default(),
+            };
+            let received = upf.received.clone();
+            let answer = upf.answer.clone();
+            let answers_deletion = upf.answers_deletion.clone();
+            let forgot = upf.forgot_association.clone();
+            let delay = upf.delay.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65_535];
+                while let Ok((n, src)) = sock.recv_from(&mut buf).await {
+                    let mut bytes = Bytes::copy_from_slice(&buf[..n]);
+                    let (header, msg) = parse_message(&mut bytes).expect("a PFCP message");
+                    received.lock().unwrap().push((header.seid, msg.clone()));
+                    let answer = *answer.lock().unwrap();
+                    let mut wait = Duration::ZERO;
+                    let (reply, seid) = match msg {
+                        PfcpMessage::AssociationSetupRequest(_) => {
+                            forgot.store(false, Ordering::SeqCst);
+                            let rsp = AssociationSetupResponse::new(
+                                NodeId::new_ipv4([127, 0, 0, 1]),
+                                PfcpCause::RequestAccepted,
+                                42,
+                            );
+                            (PfcpMessage::AssociationSetupResponse(rsp), None)
+                        }
+                        PfcpMessage::SessionEstablishmentRequest(req) => {
+                            wait = *delay.lock().unwrap();
+                            let rsp = if forgot.load(Ordering::SeqCst) {
+                                refusal(PfcpCause::NoEstablishedPfcpAssociation)
+                            } else {
+                                match establishment_answer(answer, &req) {
+                                    Some(rsp) => rsp,
+                                    None => continue,
+                                }
+                            };
+                            (
+                                PfcpMessage::SessionEstablishmentResponse(rsp),
+                                Some(req.cp_f_seid.seid),
+                            )
+                        }
+                        PfcpMessage::SessionDeletionRequest(_)
+                            if answers_deletion.load(Ordering::SeqCst) =>
+                        {
+                            let rsp = SessionDeletionResponse::new(PfcpCause::RequestAccepted);
+                            (PfcpMessage::SessionDeletionResponse(rsp), header.seid)
+                        }
+                        _ => continue,
+                    };
+                    let out = build_message(&reply, header.sequence_number, seid).to_vec();
+                    let sock = sock.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(wait).await;
+                        let _ = sock.send_to(&out, src).await;
+                    });
+                }
+            });
+            upf
+        }
+
+        /// An MB-SMF node toward it, with short timers.
+        pub async fn node(&self) -> Arc<N4mbPfcpNode> {
+            N4mbPfcpNode::with_timers(
+                "127.0.0.1:0".parse().unwrap(),
+                self.addr,
+                [127, 0, 0, 1],
+                Duration::from_millis(300),
+                1,
+            )
+            .await
+            .unwrap()
+        }
+
+        pub fn set_answer(&self, answer: Answer) {
+            *self.answer.lock().unwrap() = answer;
+        }
+
+        /// The Session Establishment Requests received, retransmissions included.
+        pub fn establishments(&self) -> Vec<SessionEstablishmentRequest> {
+            let received = self.received.lock().unwrap();
+            received
+                .iter()
+                .filter_map(|(_, m)| match m {
+                    PfcpMessage::SessionEstablishmentRequest(r) => Some(r.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The SEIDs of the Session Deletion Requests received.
+        pub fn deletions(&self) -> Vec<Option<u64>> {
+            let received = self.received.lock().unwrap();
+            received
+                .iter()
+                .filter(|(_, m)| matches!(m, PfcpMessage::SessionDeletionRequest(_)))
+                .map(|(seid, _)| *seid)
+                .collect()
+        }
+
+        pub fn associations(&self) -> usize {
+            let received = self.received.lock().unwrap();
+            received
+                .iter()
+                .filter(|(_, m)| matches!(m, PfcpMessage::AssociationSetupRequest(_)))
+                .count()
+        }
+    }
+
+    fn refusal(cause: PfcpCause) -> SessionEstablishmentResponse {
+        let mut rsp = SessionEstablishmentResponse::new(cause);
+        rsp.node_id = Some(NodeId::new_ipv4([127, 0, 0, 1]));
+        rsp
+    }
+
+    fn establishment_answer(
+        answer: Answer,
+        req: &SessionEstablishmentRequest,
+    ) -> Option<SessionEstablishmentResponse> {
+        let mut rsp = refusal(PfcpCause::RequestAccepted);
+        match answer {
+            Answer::Silent => return None,
+            Answer::Refused => {
+                rsp.cause = PfcpCause::RuleCreationModificationFailure;
+                rsp.failed_rule = Some(FailedRuleId {
+                    rule_type: 0,
+                    id: 1,
+                });
+                return Some(rsp);
+            }
+            Answer::Ordinary | Answer::Full => {
+                rsp.up_f_seid = Some(FSeid::new_ipv4(REMOTE_SEID, [127, 0, 0, 1]));
+            }
+        }
+        if answer == Answer::Full {
+            for pdr in &req.create_pdrs {
+                if pdr.pdi.local_ingress_tunnel.is_some() {
+                    let mut created = CreatedPdr::new(pdr.pdr_id);
+                    created.local_ingress_tunnel = Some(LocalIngressTunnel::Assigned {
+                        addr: INGRESS.0.into(),
+                        port: INGRESS.1,
+                    });
+                    rsp.created_pdrs.push(created);
+                }
+            }
+            if req.n4mb_control.as_ref().is_some_and(|c| c.provide_ll_ssm) {
+                rsp.n4mb_transport = Some(TRANSPORT);
+            }
+        }
+        Some(rsp)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_upf::{Answer, TestUpf, INGRESS, REMOTE_SEID, TRANSPORT};
     use super::*;
-    use nextgcore_pfcp::message::{AssociationSetupResponse, SessionEstablishmentResponse};
+    use crate::service_info::GbrRates;
 
     fn loopback(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
     }
 
-    /// Minimal MB-UPF responder: echoes the right response type per request,
-    /// preserving the sequence number, on a loopback UDP socket.
-    async fn spawn_fake_upf(remote_seid: u64, transport: [u8; 4]) -> SocketAddr {
-        let sock = UdpSocket::bind(loopback(0)).await.unwrap();
-        let addr = sock.local_addr().unwrap();
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 65_535];
-            loop {
-                let (n, src) = match sock.recv_from(&mut buf).await {
-                    Ok(v) => v,
-                    Err(_) => break,
-                };
-                let mut bytes = Bytes::copy_from_slice(&buf[..n]);
-                let (header, msg) = match parse_message(&mut bytes) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                let seq = header.sequence_number;
-                let (reply, seid) = match msg {
-                    PfcpMessage::AssociationSetupRequest(_) => (
-                        PfcpMessage::AssociationSetupResponse(AssociationSetupResponse::new(
-                            NodeId::new_ipv4(transport),
-                            PfcpCause::RequestAccepted,
-                            42,
-                        )),
-                        None,
-                    ),
-                    PfcpMessage::SessionEstablishmentRequest(_) => {
-                        let mut rsp = SessionEstablishmentResponse::new(PfcpCause::RequestAccepted);
-                        rsp.node_id = Some(NodeId::new_ipv4(transport));
-                        rsp.up_f_seid = Some(FSeid::new_ipv4(remote_seid, transport));
-                        (
-                            PfcpMessage::SessionEstablishmentResponse(rsp),
-                            Some(remote_seid),
-                        )
-                    }
-                    // #76: the fake UP now answers a Session Deletion too, and the
-                    // SEID it arrived on is what the test reads back.
-                    PfcpMessage::SessionDeletionRequest(_) => (
-                        PfcpMessage::SessionDeletionResponse(
-                            nextgcore_pfcp::message::SessionDeletionResponse::new(
-                                PfcpCause::RequestAccepted,
-                            ),
-                        ),
-                        header.seid,
-                    ),
-                    _ => continue,
-                };
-                let out = build_message(&reply, seq, seid).to_vec();
-                let _ = sock.send_to(&out, src).await;
-            }
-        });
-        addr
-    }
-
-    fn params(cp: [u8; 4], upf: [u8; 4]) -> N4mbEstablishParams {
+    fn params(source: MediaSource, multicast_transport: bool) -> N4mbEstablishParams {
         N4mbEstablishParams {
             local_seid: 0x100,
-            cp_addr: cp,
-            upf_addr: upf,
-            dl_teid: 0x0BCA_0001,
-            pdr_id: 1002,
-            far_id: 2002,
-            mcast_transport_addr: [239, 1, 0, 1],
-            c_teid: 0x0BCA_0001,
+            cp_addr: [127, 0, 0, 1],
+            session_id: MbsSessionIdentifier {
+                tmgi: Some([1, 2, 3, 0x00, 0xF1, 0x10]),
+                ssm: None,
+            },
+            source,
+            multicast_transport,
+            flows: vec![(MbsQosFlow::non_gbr(1, 9), vec![])],
         }
     }
 
-    // mbsmfd-02 acceptance: association gating + establishment via a loopback
-    // UPF that returns a crafted SessionEstablishmentResponse.
+    /// The request as the MB-UPF decodes it.
+    fn on_the_wire(p: &N4mbEstablishParams) -> SessionEstablishmentRequest {
+        let msg = PfcpMessage::SessionEstablishmentRequest(build_establishment_request(p));
+        let (header, msg) = parse_message(&mut build_message(&msg, 7, Some(0)).into()).unwrap();
+        assert_eq!(header.seid, Some(0));
+        match msg {
+            PfcpMessage::SessionEstablishmentRequest(r) => r,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// #3108: a multicast session with two QoS flows, its media by unicast: TS 29.244
+    /// §5.34.2.2 IE by IE.
+    #[test]
+    fn a_multicast_session_asks_for_a_tunnel_and_a_low_layer_ssm() {
+        let mut p = params(MediaSource::Tunnel, true);
+        let mut gbr = MbsQosFlow::non_gbr(2, 2);
+        gbr.gbr = Some(GbrRates {
+            guaranteed: 3_000_000,
+            maximum: 5_000_000,
+            averaging_window: None,
+        });
+        let filters = [
+            "permit out 17 from any to 232.0.0.1 5000",
+            "permit out 6 from any to any",
+        ];
+        p.flows
+            .push((gbr, filters.iter().map(|f| f.to_string()).collect()));
+        let req = on_the_wire(&p);
+
+        assert_eq!(req.node_id, NodeId::new_ipv4([127, 0, 0, 1]));
+        assert_eq!(req.cp_f_seid, FSeid::new_ipv4(0x100, [127, 0, 0, 1]));
+        assert_eq!(
+            req.n4mb_control,
+            Some(N4mbControlInformation {
+                session_id: p.session_id.clone(),
+                area_session_id: None,
+                provide_ll_ssm: true,
+                join_session_ssm: false,
+            })
+        );
+
+        let pdrs: Vec<_> = req
+            .create_pdrs
+            .iter()
+            .map(|p| (p.pdr_id, p.precedence, p.far_id, p.qer_id))
+            .collect();
+        assert_eq!(
+            pdrs,
+            [
+                (1, PRECEDENCE_REST, Some(1), Some(1)),
+                (2, PRECEDENCE_FILTER, Some(2), Some(2)),
+                (3, PRECEDENCE_FILTER, Some(2), Some(2)),
+            ]
+        );
+        for pdr in &req.create_pdrs {
+            assert_eq!(pdr.pdi.source_interface, SourceInterface::Core);
+            assert_eq!(
+                pdr.pdi.local_ingress_tunnel,
+                Some(LocalIngressTunnel::Choose { ipv6: false })
+            );
+            assert_eq!(pdr.pdi.local_f_teid, None);
+            assert_eq!(pdr.ip_multicast, None);
+        }
+        assert_eq!(req.create_pdrs[0].pdi.sdf_filter, None);
+        let sdf = req.create_pdrs[1].pdi.sdf_filter.as_ref().unwrap();
+        assert_eq!(sdf[..4], [1, 0, 0, filters[0].len() as u8]);
+        assert_eq!(&sdf[4..], filters[0].as_bytes());
+
+        let qers: Vec<_> = req
+            .create_qers
+            .iter()
+            .map(|q| (q.qer_id, q.qfi, q.insert_dl_mbs_qfi_sn))
+            .collect();
+        assert_eq!(qers, [(1, Some(1), true), (2, Some(2), true)]);
+        assert_eq!(req.create_qers[0].maximum_bitrate, None);
+        assert_eq!(
+            req.create_qers[1].maximum_bitrate,
+            Some(Bitrate::new(0, 5_000_000))
+        );
+        assert_eq!(
+            req.create_qers[1].guaranteed_bitrate,
+            Some(Bitrate::new(0, 3_000_000))
+        );
+
+        assert_eq!(req.create_fars.len(), 2);
+        for far in &req.create_fars {
+            assert_eq!(far.apply_action, ApplyAction::forward_to_ll_ssm());
+            assert_eq!(
+                far.mbs_multicast,
+                Some(MbsMulticastParameters {
+                    destination_interface: DestinationInterface::Access,
+                    outer_header_creation: OuterHeaderCreation::new_low_layer_ssm(),
+                })
+            );
+            assert_eq!(far.forwarding_parameters, None, "no invented address");
+        }
+    }
+
+    /// #3108: a session sent by unicast, its media by multicast.
+    #[test]
+    fn a_unicast_session_joins_its_ssm_and_drops_until_a_tunnel_is_known() {
+        let ssm = SsmAddress {
+            group: [232, 0, 0, 9].into(),
+            source: [198, 51, 100, 1].into(),
+        };
+        let mut p = params(MediaSource::Multicast(ssm), false);
+        p.session_id.ssm = Some(ssm);
+        let req = on_the_wire(&p);
+        let control = req.n4mb_control.unwrap();
+        assert_eq!(control.session_id.ssm, Some(ssm));
+        assert!(control.join_session_ssm && !control.provide_ll_ssm);
+        let [pdr] = &req.create_pdrs[..] else {
+            panic!("one PDR")
+        };
+        assert_eq!(pdr.pdi.local_ingress_tunnel, None);
+        assert_eq!(
+            pdr.ip_multicast,
+            Some(IpMulticastAddressing {
+                group: ssm.group,
+                source: Some(ssm.source),
+            })
+        );
+        assert_eq!(req.create_fars[0].apply_action, ApplyAction::drop());
+        assert_eq!(req.create_fars[0].mbs_multicast, None);
+    }
+
+    /// Establishment drives the association first, once also for two at a time (a
+    /// second Association Setup would end the sessions of the first).
     #[tokio::test]
-    async fn test_node_associates_then_establishes() {
-        let remote_seid = 0xDEAD_BEEF;
-        let transport = [10, 0, 0, 7];
-        let upf = spawn_fake_upf(remote_seid, transport).await;
-
-        let node = N4mbPfcpNode::with_timers(
-            loopback(0),
-            upf,
-            [127, 0, 0, 1],
-            Duration::from_millis(200),
-            2,
-        )
-        .await
-        .unwrap();
-
+    async fn two_establishments_share_one_association() {
+        let upf = TestUpf::start(Answer::Full).await;
+        let node = upf.node().await;
         assert!(!node.is_associated());
-        let outcome = node
-            .establish_session(&params([127, 0, 0, 1], transport))
-            .await
-            .expect("establishment succeeds");
-        // Association gating: establishment drove the association first.
-        assert!(node.is_associated());
-        assert_eq!(outcome.remote_seid, remote_seid);
-        assert_eq!(outcome.transport_addr, Some(Ipv4Addr::from(transport)));
+        let (tunnel, multicast) = (params(MediaSource::Tunnel, true), {
+            let ssm = TRANSPORT.ssm;
+            params(MediaSource::Multicast(ssm), false)
+        });
+        let (a, b) = tokio::join!(
+            node.establish_session(&tunnel),
+            node.establish_session(&multicast)
+        );
+        assert_eq!(
+            a.unwrap(),
+            EstablishOutcome {
+                remote_seid: REMOTE_SEID,
+                ingress: Some((INGRESS.0.into(), INGRESS.1)),
+                transport: Some(TRANSPORT),
+            }
+        );
+        let b = b.unwrap();
+        assert_eq!((b.ingress, b.transport), (None, None));
+        assert_eq!(upf.associations(), 1);
+        assert_eq!(upf.deletions(), []);
+    }
+
+    /// An MB-UPF that restarted has no association: a new one, also for two creates at
+    /// a time, and the requests again.
+    #[tokio::test]
+    async fn a_lost_association_is_set_up_again() {
+        let upf = TestUpf::start(Answer::Full).await;
+        let node = upf.node().await;
+        let p = params(MediaSource::Tunnel, true);
+        node.establish_session(&p).await.unwrap();
+        upf.forgot_association.store(true, Ordering::SeqCst);
+        let (a, b) = tokio::join!(node.establish_session(&p), node.establish_session(&p));
+        assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
+        assert_eq!(upf.associations(), 2);
+        assert_eq!(upf.establishments().len(), 5);
+    }
+
+    /// The MB-UPF answers after the last retransmission: its session is deleted.
+    #[tokio::test]
+    async fn the_session_of_a_late_answer_is_deleted() {
+        let upf = TestUpf::start(Answer::Full).await;
+        let node = upf.node().await;
+        *upf.delay.lock().unwrap() = Duration::from_millis(900);
+        let result = node
+            .establish_session(&params(MediaSource::Tunnel, true))
+            .await;
+        assert!(matches!(result, Err(N4mbError::Timeout)), "{result:?}");
+        assert_eq!(upf.deletions(), []);
+        for _ in 0..50 {
+            if !upf.deletions().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(upf.deletions().first(), Some(&Some(REMOTE_SEID)));
     }
 
     // mbsmfd-02 acceptance: with no responder, the node retransmits T1×(N1+1)
@@ -621,38 +1112,6 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_millis(200));
     }
 
-    // mbsmfd-09 byte-vector: the encoded FAR carries an OuterHeaderCreation IE
-    // (type 84) with the expected C-TEID + IPv4, and round-trips.
-    #[test]
-    fn test_far_outer_header_creation_byte_vector() {
-        let p = params([127, 0, 0, 1], [10, 0, 0, 7]);
-        let req = build_establishment_request(&p);
-
-        let mut body = bytes::BytesMut::new();
-        nextgcore_pfcp::message::PfcpMessage::SessionEstablishmentRequest(req.clone())
-            .encode_body(&mut body);
-
-        // OuterHeaderCreation IE: type 84 = 0x0054, len 10 (desc 2 + teid 4 +
-        // ipv4 4), description GTP-U/UDP/IPv4 = 0x0100 (TS 29.244 Table 8.2.56-1,
-        // octet 5 bit 1).
-        let teid = p.c_teid.to_be_bytes();
-        let needle = [
-            0x00, 0x54, 0x00, 0x0A, 0x01, 0x00, teid[0], teid[1], teid[2], teid[3], 239, 1, 0, 1,
-        ];
-        assert!(
-            body.windows(needle.len()).any(|w| w == needle),
-            "OuterHeaderCreation IE (type 84) with C-TEID + multicast IPv4 present"
-        );
-
-        // Round-trip: the FAR forwarding parameters carry the OHC + Dest=ACCESS.
-        let far = &req.create_fars[0];
-        let fp = far.forwarding_parameters.as_ref().unwrap();
-        assert_eq!(fp.destination_interface, DestinationInterface::Access);
-        let ohc = fp.outer_header_creation.as_ref().unwrap();
-        assert!(ohc.description.gtpu_udp_ipv4);
-        assert_eq!(ohc.teid, Some(p.c_teid));
-        assert_eq!(ohc.ipv4_addr, Some([239, 1, 0, 1]));
-    }
     // ---- #76: UP-initiated requests -----------------------------------------
 
     /// #76 criterion 1: a Heartbeat Request on the N4mb socket is ANSWERED.
@@ -795,7 +1254,7 @@ mod tests {
     /// like a UPF timeout.
     #[tokio::test]
     async fn an_inbound_request_does_not_steal_a_pending_waiter() {
-        let upf_addr = spawn_fake_upf(0x55, [10, 0, 0, 9]).await;
+        let upf_addr = TestUpf::start(Answer::Full).await.addr;
         let node = N4mbPfcpNode::with_timers(
             loopback(0),
             upf_addr,

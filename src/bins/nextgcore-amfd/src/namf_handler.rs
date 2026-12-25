@@ -617,9 +617,16 @@ pub fn dereg_reason_requires_reregistration(reason: DeregistrationReason) -> boo
 /// AMF. A DEREGISTRATION REQUEST that still reached the UE over a live N2 context
 /// would make it deregister from the NEW AMF and register again, which can loop.
 ///
+/// `UE_REGISTRATION_AREA_CHANGE` is the same for a mobility registration: the UE is
+/// registered at the new AMF.
+///
 /// Operator decision (2026-10-21, on #602): local deregistration.
 pub fn dereg_reason_is_local(reason: DeregistrationReason) -> bool {
-    matches!(reason, DeregistrationReason::UeInitialRegistration)
+    matches!(
+        reason,
+        DeregistrationReason::UeInitialRegistration
+            | DeregistrationReason::UeRegistrationAreaChange
+    )
 }
 
 /// Handle a Nudm_UECM DeregistrationNotification (TS 29.503 §5.3.2.3.2).
@@ -667,6 +674,7 @@ pub fn handle_dereg_notify(amf_ue: &AmfUe, data: &DeregistrationData) -> NamfHan
             reregistration_required,
             gmm_cause: None,
             local,
+            moved: None,
         });
     }
     log::info!(

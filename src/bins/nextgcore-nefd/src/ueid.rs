@@ -1111,6 +1111,7 @@ mod tests {
         let off = nextgcore_core::test_log::watch("sub-480-off");
         rt.block_on(crate::forward_notification_to_af(
             "sub-480-off",
+            crate::NorthboundApi::T8MonitoringEvent,
             dest.clone(),
             note.clone(),
         ));
@@ -1124,7 +1125,12 @@ mod tests {
         let st = rt.block_on(state("http://127.0.0.1:1", "http://127.0.0.1:1"));
         let _on = ServingOnThisThread::new(st);
         let on = nextgcore_core::test_log::watch("sub-480-on");
-        rt.block_on(crate::forward_notification_to_af("sub-480-on", dest, note));
+        rt.block_on(crate::forward_notification_to_af(
+            "sub-480-on",
+            crate::NorthboundApi::T8MonitoringEvent,
+            dest,
+            note,
+        ));
         let on = on.records();
         assert_eq!(on.len(), 1, "{on:?}");
         assert!(on[0].starts_with("INFO"), "{on:?}");
