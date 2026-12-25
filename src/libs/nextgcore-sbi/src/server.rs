@@ -854,13 +854,13 @@ fn note_refusal(request: &SbiRequest, reason: nextgcore_metrics::nf::SbiRefusal)
     };
     // Logged redacted (#1018); the service is the first path segment, which the
     // redaction keeps.
-    let path = crate::log_redact::redact_callback_tokens(&request.header.uri);
+    let logged_uri = crate::log_redact::redact_uri(&request.header.uri);
     log::debug!(
-        "cid={} {} {path} refused {status} {}: service={} caller={} peer={}",
+        "cid={} {} {logged_uri} refused {status} {}: service={} caller={} peer={}",
         request.correlation_id,
         request.header.method,
         reason.label(),
-        nextgcore_metrics::nf::sbi_service(&path),
+        nextgcore_metrics::nf::sbi_service(&logged_uri),
         request
             .peer_cert_nf_instance_id
             .as_deref()
@@ -1082,7 +1082,7 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
                     "cid={} {} {} refused 400: malformed path",
                     sbi_request.correlation_id,
                     sbi_request.header.method,
-                    crate::log_redact::redact_callback_tokens(&sbi_request.header.uri)
+                    crate::log_redact::redact_uri(&sbi_request.header.uri)
                 );
                 let resp = malformed_path_response(&defect);
                 return Ok(convert_response_with_identity(
@@ -1128,7 +1128,7 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
                          required",
                         sbi_request.correlation_id,
                         sbi_request.header.method,
-                        crate::log_redact::redact_callback_tokens(&sbi_request.header.uri)
+                        crate::log_redact::redact_uri(&sbi_request.header.uri)
                     );
                 }
                 !exempt
@@ -1470,8 +1470,9 @@ async fn convert_request(
     // Read body under a size cap. multipart/related bodies (N1/N2 binary
     // containers, TS 29.500 §6.1.2.3) are decoded into the JSON root + binary
     // parts before any UTF-8 conversion so binary content survives byte-exact.
-    // #940: the path may carry a callback token; the log lines below show it redacted.
-    let logged_uri = crate::log_redact::redact_callback_tokens(&uri);
+    // #940, #3168: the path may carry a callback token or the identity of a UE; the
+    // log lines below show it redacted.
+    let logged_uri = crate::log_redact::redact_uri(&uri);
     let limited = Limited::new(req.into_body(), max_body_size);
     let declared_length: Option<usize> = http
         .get_header("content-length")
