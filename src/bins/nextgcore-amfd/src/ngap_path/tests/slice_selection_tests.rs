@@ -818,7 +818,8 @@ async fn a_selection_that_fails_or_is_stale_changes_no_slice() {
 
 /// The gNB learns the new Allowed NSSAI also when the update re-activates a user plane: the
 /// ACCEPT goes first, with it, and the setup of the session follows without a NAS message.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// On one thread, where a spawned SMF exchange never runs before the test waits for it.
+#[tokio::test]
 async fn an_update_adds_a_slice_and_reactivates_a_session() {
     let request = update_request(MOBILITY, Some(&[s(1), S2A]), Some(1 << 1), Some(1 << 1));
     let before = Before {
