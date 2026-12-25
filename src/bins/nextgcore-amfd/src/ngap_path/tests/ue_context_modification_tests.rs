@@ -97,7 +97,7 @@ fn queued(ue: u64) -> bool {
 
 /// The gNB's answer to the request: a Response, or a Failure with radio-network
 /// `cause`.
-fn gnb_answer(ue: u64, ran: u32, failure_cause: Option<u8>) -> Vec<u8> {
+pub(super) fn gnb_answer(ue: u64, ran: u32, failure_cause: Option<u8>) -> Vec<u8> {
     let ignore = || g::Criticality(g::Criticality::IGNORE);
     let pdu = match failure_cause {
         None => {
@@ -176,7 +176,7 @@ fn the_request_carries_both_ids_and_the_ue_ambr_1776() {
     let pdu = crate::ngap_asn1::build_ue_context_modification_request_asn1(
         (1u64 << 40) - 1,
         u32::MAX,
-        (10_000_000, 5_000_000),
+        &crate::ngap_asn1::UeContextChange::UeAmbr(10_000_000, 5_000_000),
     )
     .expect("encodes");
     let g::NGAP_PDU::InitiatingMessage(m) = nextgcore_ngap_gen::decode(&pdu).expect("decodes")
@@ -212,7 +212,7 @@ fn the_request_carries_both_ids_and_the_ue_ambr_1776() {
         crate::ngap_asn1::build_ue_context_modification_request_asn1(
             1,
             1,
-            (crate::ngap_asn1::MAX_BIT_RATE + 1, 1)
+            &crate::ngap_asn1::UeContextChange::UeAmbr(crate::ngap_asn1::MAX_BIT_RATE + 1, 1)
         )
         .is_none(),
         "a rate past the root"
