@@ -483,3 +483,77 @@ async fn a_multipart_body_without_a_reference_is_refused_in_prins_mode() {
     }
     assert!(seen.lock().unwrap().is_empty(), "not sent");
 }
+
+/// An NF of this PLMN reaches no NF of this PLMN through its SEPP, whatever network and
+/// `Via` it states, and in no other PLMN as an NF of a third one. A target NF here that
+/// gets a request of the SEPP can rely on what the SEPP states.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_from_inside_does_not_come_back_into_this_plmn() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let ok = |_: &SbiRequest| SbiResponse::with_status(200);
+    let (_peer, peer_root, at_peer) = recorder(ok).await;
+    let (_nrf, nrf_root, at_nrf) = recorder(ok).await;
+    reset_home(&peer_root);
+    let (_sbi, nf) = consumer().await;
+
+    let own = "https://nrf.5gc.mnc070.mcc999.3gppnetwork.org";
+    let own_upper = "https://NRF.5GC.MNC070.MCC999.3GPPNETWORK.ORG";
+    let own_list = r#"[{"mcc":"999","mnc":"70"}]"#;
+    let target = "3gpp-Sbi-Target-apiRoot";
+    // The name for an NF in another PLMN is given for one of this PLMN too.
+    let mapping = nf
+        .send_request(SbiRequest::get(
+            "/nsepp-telescopic/v1/mapping?foreign-fqdn=nrf.5gc.mnc070.mcc999.3gppnetwork.org",
+        ))
+        .await
+        .unwrap();
+    let mapping: serde_json::Value = mapping.json_body().unwrap_or_default();
+    let label = mapping["telescopicLabel"].as_str().expect("a label");
+    let telescopic = format!("https://{label}.{HOME}");
+
+    let ways: [&[(&str, &str)]; 9] = [
+        &[(target, own)],
+        &[(target, own_upper)],
+        &[(target, &nrf_root)],
+        &[(target, &telescopic)],
+        &[],
+        &[("3gpp-Sbi-Scp-apiRoot", own)],
+        &[("3gpp-Sbi-Scp-apiRoot", &nrf_root)],
+        &[("3gpp-Sbi-Discovery-target-plmn-list", own_list)],
+        &[
+            ("3gpp-Sbi-Discovery-target-plmn-list", own_list),
+            ("3gpp-Sbi-Scp-apiRoot", own),
+        ],
+    ];
+    for way in ways {
+        for stated in [None, Some("001-01"), Some("999-70")] {
+            let mut request = SbiRequest::post("/oauth2/token");
+            request.http.set_header(
+                "Via",
+                "2.0 SEPP-sepp.peer.example, 2.0 SEPP-sepp.home.example",
+            );
+            for (name, value) in way {
+                request.http.set_header(*name, *value);
+            }
+            if let Some(network) = stated {
+                request
+                    .http
+                    .set_header("3gpp-Sbi-Originating-Network-Id", network);
+            }
+            let status = nf.send_request(request).await.unwrap().status;
+            assert!([400, 404].contains(&status), "{way:?} {stated:?}: {status}");
+        }
+    }
+    // To the other PLMN: not as an NF of that one.
+    for stated in ["001-01", "002-02", "999-70, 001-01"] {
+        let mut request = SbiRequest::post("/oauth2/token");
+        request.http.set_header(target, REMOTE_NF);
+        request
+            .http
+            .set_header("3gpp-Sbi-Originating-Network-Id", stated);
+        let status = nf.send_request(request).await.unwrap().status;
+        assert_eq!(status, 403, "{stated}");
+    }
+    assert!(at_nrf.lock().unwrap().is_empty());
+    assert!(at_peer.lock().unwrap().is_empty());
+}

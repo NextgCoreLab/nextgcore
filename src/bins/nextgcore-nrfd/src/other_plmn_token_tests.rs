@@ -514,3 +514,124 @@ fn the_settings_are_read() {
         assert!(error.contains(why), "{error}");
     }
 }
+
+/// What a producer allows counts with the PLMN of the visited consumer, its type and the
+/// slices it names.
+#[tokio::test]
+async fn a_consumer_of_another_plmn_gets_what_the_producer_allows_it() {
+    let (sepp, consumer) = (id(6, 1), id(6, 2));
+    let policy = policy(others(None, &[]));
+    let slice = |sst: u8| json!([{"sst": sst}]);
+    let visited = json!([plmn("001-01")]);
+    let own = json!([plmn(OWN)]);
+    // (allowed by the profile, allowed by the service, slices of the request, granted)
+    let cases = [
+        (json!({}), json!({}), Value::Null, true),
+        (
+            json!({"allowedPlmns": visited}),
+            json!({}),
+            Value::Null,
+            true,
+        ),
+        (json!({"allowedPlmns": own}), json!({}), Value::Null, false),
+        (json!({}), json!({"allowedPlmns": own}), Value::Null, false),
+        (
+            json!({"allowedPlmns": visited}),
+            json!({"allowedPlmns": own}),
+            Value::Null,
+            false,
+        ),
+        (
+            json!({"allowedNfTypes": ["AMF"]}),
+            json!({}),
+            Value::Null,
+            true,
+        ),
+        (
+            json!({"allowedNfTypes": ["SMF"]}),
+            json!({}),
+            Value::Null,
+            false,
+        ),
+        (
+            json!({"allowedNssais": slice(1)}),
+            json!({}),
+            slice(1),
+            true,
+        ),
+        (
+            json!({"allowedNssais": slice(1)}),
+            json!({}),
+            slice(2),
+            false,
+        ),
+        (
+            json!({"allowedNssais": slice(1)}),
+            json!({}),
+            Value::Null,
+            false,
+        ),
+    ];
+    for (of_profile, of_service, slices, granted) in cases {
+        let mut nfs = Registered(Vec::new());
+        let producer = id(6, 3);
+        nfs.add(&producer, "AUSF", &[OWN]);
+        let mut profile = nf_manager().get(&producer).unwrap().to_json();
+        json_merge_patch(&mut profile["nfServices"][0], &of_service);
+        json_merge_patch(&mut profile, &of_profile);
+        let profile = NfProfile::from_json(&profile).expect("a profile");
+        nf_manager().register(profile).expect("registered");
+
+        // Pinned, as other tests register producers of the type too.
+        let mut request = ask(
+            (&sepp, "SEPP"),
+            &consumer,
+            json!({"targetNfInstanceId": producer, "requesterSnssaiList": slices}),
+        );
+        request.http.set_header("Via", "2.0 SEPP-sepp.home");
+        request
+            .http
+            .set_header("3gpp-Sbi-Originating-Network-Id", "001-01");
+        let got = answer(&request, &policy).await;
+        assert_eq!(
+            got.is_ok(),
+            granted,
+            "{of_profile} {of_service} {slices}: {got:?}"
+        );
+    }
+}
+
+/// The log names the setting that is missing, and the answer does not.
+#[test]
+fn a_refusal_names_the_missing_setting_in_the_log() {
+    let (amf, sepp, visitor) = (id(7, 1), id(7, 2), id(7, 3));
+    let mut nfs = Registered(Vec::new());
+    nfs.add(&amf, "AMF", &[OWN]);
+    let to_other = ask((&amf, "AMF"), &amf, json!({"targetPlmn": plmn("001-01")}));
+    let mut by_sepp = ask((&sepp, "SEPP"), &visitor, json!({}));
+    by_sepp.http.set_header("Via", "2.0 SEPP-sepp.home");
+    by_sepp
+        .http
+        .set_header("3gpp-Sbi-Originating-Network-Id", "001-01");
+    let unset = NrfPolicy::default;
+    let no_way = || policy(others(None, &[]));
+    for (request, policy, named) in [
+        (&to_other, unset(), Some("not set: nrf.serving")),
+        (
+            &to_other,
+            no_way(),
+            Some("not set: nrf.sepp_uri, or nrf.other_nrf"),
+        ),
+        (&by_sepp, unset(), Some("not set: nrf.serving")),
+        (&by_sepp, no_way(), None),
+    ] {
+        let log = TokenRefusalLog::default();
+        let (response, line) = answer_access_token_request(request, &policy, &log, Instant::now());
+        let body = response.of_this_nrf().http.content.unwrap_or_default();
+        assert!(!body.contains("nrf.s") && !body.contains("nrf.o"), "{body}");
+        match (line, named) {
+            (Some(line), Some(named)) => assert!(line.contains(named), "{line}"),
+            (line, _) => assert!(!line.unwrap_or_default().contains("not set"), "{named:?}"),
+        }
+    }
+}

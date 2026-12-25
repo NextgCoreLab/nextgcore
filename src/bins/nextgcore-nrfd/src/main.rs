@@ -4610,6 +4610,9 @@ impl TargetNetwork {
     }
 }
 
+/// The setting with the PLMNs of this NRF, for the log.
+const SERVING: &str = "nrf.serving, the PLMNs of this NRF";
+
 /// Whether a PLMN as [`access::Networks`] has it is of 3 and 2 or 3 digits.
 fn is_plmn(key: &str) -> bool {
     let digits =
@@ -4643,6 +4646,7 @@ fn consumer_of_other_plmn(
     policy: &NrfPolicy,
     req: &TokenRequestParams,
     target: &TargetNetwork,
+    missing_setting: &mut Option<&'static str>,
 ) -> Result<Option<NfProfile>, (&'static str, String)> {
     use nextgcore_sbi::constants::custom_header::ORIGINATING_NETWORK_ID;
     let own = policy.other_plmns.own();
@@ -4659,7 +4663,11 @@ fn consumer_of_other_plmn(
     let Some(plmn) = network.filter(|n| is_plmn(n)) else {
         return Ok(None);
     };
-    if own.is_empty() || own.contains(plmn) {
+    if own.is_empty() {
+        *missing_setting = Some(SERVING);
+        return Ok(None);
+    }
+    if own.contains(plmn) {
         return Ok(None);
     }
     let invalid = |why: &str| Err(("invalid_request", why.to_string()));
@@ -4699,7 +4707,15 @@ fn ask_other_nrf(
     consumer: &NfProfile,
     subject: Option<&str>,
     req: &TokenRequestParams,
+    missing_setting: &mut Option<&'static str>,
 ) -> Result<TokenAnswer, (&'static str, String)> {
+    if others.own().is_empty() {
+        *missing_setting = Some(SERVING);
+        return Err((
+            "invalid_request",
+            "this NRF does not know its own PLMN, so none can be the targetPlmn".to_string(),
+        ));
+    }
     let named = req.claims.plmns.first().and_then(access::plmn_key);
     let held = || consumer.plmns().first().and_then(access::plmn_key);
     let own = || {
@@ -4733,13 +4749,13 @@ fn ask_other_nrf(
     form.extend(req.others.iter().cloned());
     match others.token_request(plmn, &requester, &form) {
         Some(request) => Ok(TokenAnswer::AskOther(Box::new(request))),
-        None => Err((
-            "invalid_request",
-            format!(
-                "targetPlmn {plmn} is not in nrf.serving of this NRF, and no way to its NRF is \
-                 configured (nrf.sepp_uri, nrf.other_nrf)"
-            ),
-        )),
+        None => {
+            *missing_setting = Some("nrf.sepp_uri, or nrf.other_nrf for the targetPlmn");
+            Err((
+                "invalid_request",
+                format!("targetPlmn {plmn} is another PLMN, and this NRF has no way to its NRF"),
+            ))
+        }
     }
 }
 
@@ -6756,7 +6772,8 @@ fn answer_access_token_request(
     // conditional targetNfInstanceId and optional requester PLMN/S-NSSAI lists.
     let req = parse_token_request(body);
     let mut proof = InstanceIdProof::Claimed;
-    match grant_access_token(request, policy, &req, &mut proof) {
+    let mut missing_setting = None;
+    match grant_access_token(request, policy, &req, &mut proof, &mut missing_setting) {
         Ok(response) => (response, None),
         Err((error, description)) => {
             let line = refusals.note(
@@ -6771,6 +6788,7 @@ fn answer_access_token_request(
                     assertion_fault: (error == "invalid_client")
                         .then(|| cca_time_fault(policy, &req.cca))
                         .flatten(),
+                    missing_setting,
                 },
                 now,
             );
@@ -6801,6 +6819,7 @@ fn grant_access_token(
     policy: &NrfPolicy,
     req: &TokenRequestParams,
     proof: &mut InstanceIdProof,
+    missing_setting: &mut Option<&'static str>,
 ) -> Result<TokenAnswer, (&'static str, String)> {
     let nf_instance_id = req.nf_instance_id.as_str();
     let nf_type = req.nf_type.as_str();
@@ -6864,7 +6883,7 @@ fn grant_access_token(
     // terminator, or a CCA whose ES256 signature verified against a key this NRF
     // trusts for that issuer. Every binding or signature failure is fail-closed.
     let target = TargetNetwork::of(req, policy.other_plmns.own())?;
-    let consumer_of_other = consumer_of_other_plmn(request, policy, req, &target)?;
+    let consumer_of_other = consumer_of_other_plmn(request, policy, req, &target, missing_setting)?;
     // The NRF of its PLMN has authenticated that one.
     let authentication = match consumer_of_other {
         Some(_) => ClientAuthentication::default(),
@@ -6938,7 +6957,14 @@ fn grant_access_token(
     if let TargetNetwork::OtherPlmn(plmn) = &target {
         verify_token_consumer(&consumer, nf_type, &req.claims)?;
         let subject = authentication.identity.as_deref();
-        return ask_other_nrf(&policy.other_plmns, plmn, &consumer, subject, req);
+        return ask_other_nrf(
+            &policy.other_plmns,
+            plmn,
+            &consumer,
+            subject,
+            req,
+            missing_setting,
+        );
     }
 
     // nrfd-04/-07: resolve the producer set. With targetNfInstanceId, pin the
