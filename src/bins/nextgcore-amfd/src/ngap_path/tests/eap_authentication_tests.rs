@@ -23,6 +23,7 @@ use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU16, Ordering};
 
 pub(super) type Requests = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
 
@@ -53,10 +54,16 @@ fn body_of(request: &SbiRequest) -> Value {
 // The stand-in AUSF
 // ---------------------------------------------------------------------------
 
+/// Of each 5G AKA authentication it starts.
+const AKA_LOCATION: &str = "http://127.0.0.1/nausf-auth/v1/ue-authentications/aka-1";
+
 pub(super) struct Ausf {
     /// The URI and the body of each request.
     asked: Requests,
     answers: Arc<std::sync::Mutex<VecDeque<(u16, Value)>>>,
+    /// The URI of each DELETE, which `removal` is the answer to.
+    removed: Arc<std::sync::Mutex<Vec<String>>>,
+    pub(super) removal: Arc<AtomicU16>,
     /// It answers while nobody holds this.
     pub(super) gate: Arc<tokio::sync::Mutex<()>>,
     port: u16,
@@ -71,15 +78,30 @@ impl Ausf {
         let gate = Arc::new(tokio::sync::Mutex::new(()));
         let held = Arc::clone(&gate);
         let (sink, queue) = (Arc::clone(&asked), Arc::clone(&answers));
+        let removed = Arc::<std::sync::Mutex<Vec<String>>>::default();
+        let removal = Arc::new(AtomicU16::new(204));
+        let (removals, status) = (Arc::clone(&removed), Arc::clone(&removal));
         let (server, port) = serve(move |request| {
-            let asked = (request.header.uri.clone(), body_of(&request));
-            sink.lock().expect("sink").push(asked);
-            let answer = queue.lock().expect("queue").pop_front();
+            let answer = if request.header.method == "DELETE" {
+                assert_eq!(request.http.content.as_deref().unwrap_or(""), "");
+                let uri = request.header.uri.clone();
+                removals.lock().expect("removals").push(uri);
+                Some((status.load(Ordering::SeqCst), Value::Null))
+            } else {
+                let asked = (request.header.uri.clone(), body_of(&request));
+                sink.lock().expect("sink").push(asked);
+                queue.lock().expect("queue").pop_front()
+            };
             let gate = Arc::clone(&held);
             async move {
                 let (status, body) = answer.unwrap_or((500, Value::Null));
                 drop(gate.lock().await);
-                SbiResponse::with_status(status).with_body(body.to_string(), "application/json")
+                let answer = SbiResponse::with_status(status);
+                let answer = match body["authType"].as_str() {
+                    Some("5G_AKA") => answer.with_header("Location", AKA_LOCATION),
+                    _ => answer,
+                };
+                answer.with_body(body.to_string(), "application/json")
             }
         })
         .await;
@@ -88,6 +110,8 @@ impl Ausf {
         Self {
             asked,
             answers,
+            removed,
+            removal,
             gate,
             port,
             _server: server,
@@ -100,6 +124,19 @@ impl Ausf {
 
     pub(super) fn asked(&self) -> Vec<(String, Value)> {
         std::mem::take(&mut *self.asked.lock().expect("asked"))
+    }
+
+    /// The authentication results removed since the last call: `n`, or more.
+    pub(super) async fn removed(&self, n: usize) -> Vec<String> {
+        for _ in 0..500 {
+            if self.removed.lock().expect("removed").len() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // A window for one too many.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::mem::take(&mut *self.removed.lock().expect("removed"))
     }
 }
 
@@ -390,6 +427,9 @@ async fn udm(imsi: String) -> (SbiServer, u16, Requests) {
         seen.push((uri.clone(), body.clone()));
         let sqn = [0, 0, 0, 0, seen.len() as u8, 0x20];
         async move {
+            if uri.ends_with("/auth-events") {
+                return SbiResponse::with_status(201).with_header("Location", format!("{uri}/e1"));
+            }
             if !uri.contains("generate-auth-data") {
                 return SbiResponse::with_status(204);
             }
@@ -484,7 +524,30 @@ async fn a_ue_registers_with_the_real_ausf() {
     let s = rig.server.ue_auth_state.get(id).expect("the UE");
     assert!(s.registration_accept_sent, "REGISTRATION ACCEPT");
     assert_eq!(s.amf_ue.supi, Some(format!("imsi-{imsi}")));
-    rig.server.forget_ue(id);
+
+    // The AUSF has the UDM remove the result when the UE has deregistered (#3162).
+    let removals = || {
+        let asked = asked.lock().expect("asked");
+        let removal = |body: &Value| body["authRemovalInd"] == json!(true);
+        asked.iter().filter(|(_, body)| removal(body)).count()
+    };
+    assert_eq!(removals(), 0);
+    let request = protect_uplink(
+        &ue,
+        &super::handler_tests::switch_off_deregistration_request(),
+        security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+        2,
+    );
+    uplink(&mut rig.server, id, ran, &request).await;
+    assert!(!rig.server.ue_auth_state.contains(id));
+    let started = Instant::now();
+    while removals() == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the UDM is told"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// A wrong RES: the AUSF's EAP-Failure in an AUTHENTICATION REJECT, and the UE is released.
