@@ -201,7 +201,7 @@ request() { # NAME TO CERT
       echo path=imsi-001010000000001 >"${S}/$1.sent"
       send "$@" '/nnrf-nfm/v1/nf-instances/imsi-001010000000001?requester-features=1' \
         "${TOKEN[@]}" -H "3gpp-Sbi-Target-apiRoot: https://${NRF}" </dev/null ;;
-    post | direct | other-cert | wrong-ca) subscribe "$@" "${NRF}" ;;
+    post | direct | other-cert | wrong-ca | revoked) subscribe "$@" "${NRF}" ;;
     token-plmn) subscribe "$@" "${NRF}" -H "Authorization: Bearer ${token}" ;;
     telescopic) subscribe "$@" "${label}--p7443.sepp.${VISITED_NET}" ;;
     scp-named) to_scp "$@" -H "3gpp-Sbi-Scp-apiRoot: https://${UDM}" ;;

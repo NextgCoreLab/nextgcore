@@ -27,6 +27,8 @@ pub mod sbi_path;
 pub mod sbi_response;
 pub mod sepp_sm;
 pub mod telescopic;
+#[cfg(test)]
+mod test_dir;
 pub mod timer;
 
 // Re-export specific items to avoid ambiguous glob re-exports

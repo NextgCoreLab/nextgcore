@@ -8,6 +8,11 @@ use std::time::{Duration, Instant};
 /// Run seppd with `flags` under `profile`; `Some(stderr)` if it exited within
 /// the deadline, `None` if it was still running (it started).
 fn run(flags: &[&str], profile: &str) -> Option<(bool, String)> {
+    run_with(flags, profile, &[])
+}
+
+/// [`run`] with more environment.
+fn run_with(flags: &[&str], profile: &str, env: &[(&str, &str)]) -> Option<(bool, String)> {
     let port = nextgcore_sbi::test_support::free_port();
     let mut child = Command::new(env!("CARGO_BIN_EXE_nextgcore-seppd"))
         .args([
@@ -21,6 +26,7 @@ fn run(flags: &[&str], profile: &str) -> Option<(bool, String)> {
         .args(flags)
         .env("NEXTGCORE_SBI_PROFILE", profile)
         .env("SEPP_METRICS_PORT", "0")
+        .envs(env.iter().copied())
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -74,6 +80,29 @@ fn production_seppd_refuses_to_start_with_a_cleartext_peer_1848() {
         stderr.contains("is not https"),
         "the refusal names it: {stderr}"
     );
+}
+
+/// #3340, TS 33.310 §5.2.2.2: no N32 under production without a revocation check.
+#[test]
+fn production_seppd_refuses_to_start_without_revocation_lists_3340() {
+    // Any file: what is in it is not read before the lists are looked for.
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    let env = [
+        ("NEXTGCORE_SBI_TLS_CERT", file),
+        ("NEXTGCORE_SBI_TLS_KEY", file),
+        ("NEXTGCORE_SBI_TLS_CA", file),
+        ("NEXTGCORE_SBI_TLS_CLIENT_CERT", file),
+        ("NEXTGCORE_SBI_TLS_CLIENT_KEY", file),
+    ];
+    for (flags, wanted) in [
+        (&[][..], "Set --n32-crl to a file or a directory"),
+        (&["--n32-crl=/nonexistent/crls"], "/nonexistent/crls"),
+    ] {
+        let (ok, stderr) = run_with(flags, "production", &env)
+            .unwrap_or_else(|| panic!("{flags:?}: seppd started"));
+        assert!(!ok, "{flags:?}: a non-zero exit");
+        assert!(stderr.contains(wanted), "{flags:?}: {stderr}");
+    }
 }
 
 /// TS 33.501 §5.9.3.2: every dialled peer needs its PLMN IDs, and one message

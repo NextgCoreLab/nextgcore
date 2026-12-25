@@ -14,33 +14,16 @@ For SEPP2 (Visited PLMN):
 
 Common:
 - `ca.crt` - CA certificate for verification
+- `ca.crl` - Revocation list of that CA, for `--n32-crl`. seppd does not start under the
+  `production` SBI profile without one
 
 ## Generating Test Certificates
 
-You can generate test certificates using the following commands:
+You can generate test certificates and the revocation list with the script of this
+directory. They are valid for one year.
 
 ```bash
-# Generate CA key and certificate
-openssl genrsa -out ca.key 2048
-openssl req -new -x509 -days 365 -key ca.key -out ca.crt \
-    -subj "/C=US/ST=State/L=City/O=NextGCore/CN=NextGCore CA"
-
-# Generate SEPP1 key and certificate
-openssl genrsa -out sepp1.key 2048
-openssl req -new -key sepp1.key -out sepp1.csr \
-    -subj "/C=US/ST=State/L=City/O=NextGCore/CN=sepp1.localdomain"
-openssl x509 -req -days 365 -in sepp1.csr -CA ca.crt -CAkey ca.key \
-    -CAcreateserial -out sepp1.crt
-
-# Generate SEPP2 key and certificate
-openssl genrsa -out sepp2.key 2048
-openssl req -new -key sepp2.key -out sepp2.csr \
-    -subj "/C=US/ST=State/L=City/O=NextGCore/CN=sepp2.localdomain"
-openssl x509 -req -days 365 -in sepp2.csr -CA ca.crt -CAkey ca.key \
-    -CAcreateserial -out sepp2.crt
-
-# Clean up CSR files
-rm -f sepp1.csr sepp2.csr
+./generate-certs.sh
 ```
 
 ## Production Use
