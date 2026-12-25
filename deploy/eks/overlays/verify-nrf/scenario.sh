@@ -12,6 +12,15 @@
 #   dnn            #2717  The DNN is served in a slice that was asked for.
 #   subscribers    #2710  The ranges of a map entry, of the CHF and of the PCF count, and one
 #                         entry covers all that was asked for.
+#   access         #2709  allowedNssais, allowedPlmns and allowedNfDomains hide an NF from others,
+#                         and from a requester whose value is not known. The producer's own PLMN
+#                         is allowed, the list of a service prevails, and the slices of a
+#                         registered requester count before those it sends.
+#   cut            #2701  An answer cut by `limit` has the number of NFs that matched, and its
+#                         searchId gives them all, without one that fails the filter.
+#   token          #2709  A token for an NF type names the producers that allow the consumer when
+#                         others do not. A slice that its registered profile does not have does not
+#                         count, and a PLMN that it does not have gets no token.
 #
 # cases.txt has the requests of each case and the answers. A case that fails does not stop
 # the others. Each prints PASS or FAIL with what was seen; exit 0 only if all pass.
@@ -21,7 +30,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="service-map allowed-types slices dnn subscribers"
+CASES="service-map allowed-types slices dnn subscribers access cut token"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -37,19 +46,34 @@ import json, sys
 print(next(p["nfInstanceId"] for p in json.load(open(sys.argv[1]))["profiles"]
            if p["nfInstanceName"] == sys.argv[2]))' "${here}/profiles.json" "$1"
 }
-# ask NAME RESOURCE QUERY: the answer into $S/NAME.json.
+# search_id NAME: the searchId in the answer to that request, or `none`.
+search_id() {
+  python3 -c '
+import json, sys
+try:
+    print(json.load(open(sys.argv[1]))["searchId"])
+except (OSError, ValueError, KeyError, TypeError):
+    print("none")' "${S}/$1.json"
+}
+# ask NAME RESOURCE QUERY: the answer into $S/NAME.json. Of an access token only its claims.
 ask() {
-  local path=/nnrf-disc/v1/nf-instances parts part args=()
-  [[ "$2" == disc ]] || path="/nnrf-nfm/v1/nf-instances/$(id "$2")"
+  local path=/nnrf-disc/v1/nf-instances parts part args=() get=-G
+  case "$2" in
+    disc) ;;
+    token) path=/oauth2/token get="" ;;
+    rest:*) path="/nnrf-disc/v1/searches/$(search_id "${2#*:}")/complete" ;;
+    *) path="/nnrf-nfm/v1/nf-instances/$(id "$2")" ;;
+  esac
   if [[ "$3" != - ]]; then
     IFS='&' read -ra parts <<<"$3"
     for part in "${parts[@]}"; do
-      [[ "${part}" != target-nf-instance-id=* ]] || part="target-nf-instance-id=$(id "${part#*=}")"
+      [[ "${part}" != *-nf-instance-id=* && "${part}" != nfInstanceId=* ]] || part="${part%%=*}=$(id "${part#*=}")"
       args+=(--data-urlencode "${part}")
     done
   fi
-  "${K[@]}" exec deploy/nrf-verify -c nrf -- curl -sS --http2-prior-knowledge --max-time 10 -G \
-    ${args[@]+"${args[@]}"} "http://127.0.0.1:7777${path}" >"${S}/$1.json" 2>"${S}/$1.err" </dev/null
+  "${K[@]}" exec deploy/nrf-verify -c nrf -- curl -sS --http2-prior-knowledge --max-time 10 ${get:+"${get}"} \
+    ${args[@]+"${args[@]}"} "http://127.0.0.1:7777${path}" 2>"${S}/$1.err" </dev/null \
+    | sed -E 's/("access_token":")[^".]*\.([^".]*)\.[^"]*/\1-.\2.-/' >"${S}/$1.json"
 }
 
 "${K[@]}" rollout status deployment/nrf-verify --timeout=180s >/dev/null || die "nrf-verify did not become ready"

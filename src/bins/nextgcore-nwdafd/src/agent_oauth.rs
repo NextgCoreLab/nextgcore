@@ -15,9 +15,9 @@
 //! access the NF service instance". The NRF decides; this module only registers the
 //! maps, which narrow what the default grants.
 //!
-//! The NRF grants a service-level scope when any registered NWDAF permits it, and
-//! every NWDAF accepts that token (TS 29.510 §6.3.5.2.4: the audience is the NF
-//! type). So the denial holds only when every NWDAF of the NRF registers the maps.
+//! The NRF grants a service-level scope when any registered NWDAF permits it, with
+//! those that do as the audience (TS 29.510 §6.3.5.2.4). So an AF is denied at each
+//! NWDAF that registers the maps, and gets no token when every NWDAF does.
 
 use std::sync::OnceLock;
 

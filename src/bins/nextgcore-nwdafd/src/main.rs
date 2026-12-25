@@ -2545,6 +2545,7 @@ mod g21_strict_peer_tests {
             service_map: false,
             notif_condition: None,
             owner: None,
+            consumer: Default::default(),
         });
 
         let client = SbiClient::with_host_port("127.0.0.1", port);
@@ -3478,6 +3479,7 @@ mod callback_oauth2_1421_tests {
             service_map: false,
             notif_condition: None,
             owner: None,
+            consumer: Default::default(),
         }
     }
 
