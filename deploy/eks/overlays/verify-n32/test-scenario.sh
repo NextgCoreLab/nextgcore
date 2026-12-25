@@ -200,11 +200,15 @@ if via != '-':
     head['via'] = {'home': f'2.0 SEPP-{HOME}', 'visited': f'2.0 SEPP-{VISITED}', 'both': f'2.0 SEPP-{HOME}, 2.0 SEPP-{VISITED}'}[via]
 if fault in head:
     del head[fault]
+if name == 'rate':
+    print('HTTP/2 200 \r\n\r\n{}\n[curl] status=200 exit=0')
 if status == 'tls':
     print('\n[curl] status=000 exit=' + ('7' if fault == 'absent' else '56'))
     sys.exit(56)
 print(f'HTTP/2 {status} \r\n' + ''.join(f'{k}: {v}\r\n' for k, v in head.items()) + '\r\n' + (json.dumps(answer) if answer else ''), end='')
 print(f'\n[curl] status={status} exit=0')
+if name == 'rate':
+    print('HTTP/2 200 \r\n\r\n{}\n[curl] status=200 exit=0')
 STUB
 # Time passes only in `sleep`, so a timeout is quick to reach.
 printf '#!/usr/bin/env bash\necho $(($(cat "${STUB_DIR}/now") + $1)) >"${STUB_DIR}/now"\n' >"${T}/bin/sleep"
@@ -241,7 +245,7 @@ judge() {
 total="$(grep -vE '^(#|$)' "${here}/cases.txt" | awk '$2 !~ /^(prins|recovery-.*)$/' | wc -l | tr -d ' ')"
 run good all && grep -qxF "[scenario] PASS: ${total} requests" "${T}/good/log" \
   && grep -qxF '[scenario] PASS: 8 requests' "${T}/good/log" && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
-[[ "$(grep -cE '^\[scenario\] case [a-z-]+: PASS$' "${T}/good/log")" == 10 ]] && ok "ten cases" || nok "ten cases"
+[[ "$(grep -cE '^\[scenario\] case [a-z-]+: PASS$' "${T}/good/log")" == 11 ]] && ok "eleven cases" || nok "eleven cases"
 grep -qxF '[scenario] PASS: tls recovery-tls prins recovery-prins' "${T}/good/log" && ok "four runs" || nok "four runs"
 stopped="$(sed -nE 's/^(scale|delete|get) (deployment.|secret )?(sepp-home|pods).*/\1/p' "${T}/good/stub/all/calls" | xargs)"
 [[ "${stopped}" == "scale delete get scale delete get scale delete get" ]] && ok "new pods for each run" || nok "between the runs: ${stopped}"
@@ -280,6 +284,8 @@ claims="$(sed -n 's/^Authorization: Bearer [^.]*\.\([^.]*\)\..*/\1/p' "${A}/toke
 sends() { [[ "$(cat "${A}/$1.body")" == "$2" ]] && ok "the body of $1" || nok "the body of $1: $(cat "${A}/$1.body")"; }
 sends handshake-name '{"sender": "sepp.5gc.mnc001.mcc001.3gppnetwork.org", "supportedSecCapabilityList": ["TLS"], "plmnIdList": [{"mcc": "002", "mnc": "02"}]}'
 sends handshake-plmn '{"sender": "sepp.5gc.mnc002.mcc002.3gppnetwork.org", "supportedSecCapabilityList": ["TLS"], "plmnIdList": [{"mcc": "001", "mnc": "01"}]}'
+sends rate '{"sender": "sepp.5gc.mnc002.mcc002.3gppnetwork.org", "supportedSecCapabilityList": ["TLS"], "plmnIdList": [{"mcc": "002", "mnc": "02"}]}'
+has rate 'https://sepp.5gc.mnc070.mcc999.3gppnetwork.org:7778/n32c-handshake/v1/exchange-capability?n=[1-300]'
 sends redirect-308 '{"nfStatusNotificationUri": "https://amf.5gc.mnc001.mcc001.3gppnetwork.org/verify/redirect-308"}'
 has multipart 'Content-Type: multipart/related; boundary=n32'
 multipart() { python3 - "${A}/$1.body" "$2" <<'PY' && ok "the body of $1" || nok "the body of $1"; }

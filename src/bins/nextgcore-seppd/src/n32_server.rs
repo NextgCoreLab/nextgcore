@@ -17,9 +17,10 @@
 //! `client_cert`/`client_key` are configured — both via the existing
 //! rustls plumbing in nextgcore-sbi.
 
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::constants::custom_header::MAX_RSP_TIME;
 use nextgcore_sbi::error::SbiError;
 use nextgcore_sbi::log_redact::target_origin;
@@ -31,6 +32,7 @@ use nextgcore_sbi::server::{
 };
 use tokio::time::Instant;
 
+use crate::client_pool::{self, Key};
 use crate::context::{
     normalized_sepp_fqdn, sepp_self, PlmnId, SecurityCapability, SeppNode, StoreRefusal,
 };
@@ -184,6 +186,9 @@ const SENDER_SEPP: &str = "3gpp-sbi-sender-sepp";
 
 /// Top-level N32 request router
 async fn n32_request_handler(request: HttpRequest) -> HttpResponse {
+    if let Some(refusal) = crate::rate_limit::over_limit(&request) {
+        return refusal;
+    }
     let method = request.header.method.clone();
     let path = request.header.uri.clone();
     let body = request.http.content.clone().unwrap_or_default();
@@ -1773,16 +1778,19 @@ impl N32fForwardPolicy {
 
     /// Check a peer-supplied target apiRoot and build the client for it, or say
     /// why it is refused.
-    fn client_for(&self, api_root: &str) -> Result<nextgcore_sbi::client::SbiClient, String> {
+    fn client_for(&self, api_root: &str) -> Result<Arc<SbiClient>, String> {
         if !self.profile.is_production() {
             // Dev: the target's own scheme and no TLS material, as before. Not
             // the peer-SEPP material `n32_client` falls back to: that is N32's.
-            return Ok(n32_client_with(api_root, None, None)?.without_redirects());
+            let config = n32_client_config(api_root, None, None)?;
+            return Ok(client_pool::TARGETS.client(Key::new(&config, "dev"), || {
+                n32_client_of(config).without_redirects()
+            }));
         }
         let (https, host, port) = parse_api_root(api_root)?;
         self.check_target(https, &host, port)
             .map_err(|e| format!("target apiRoot {} {e}", target_origin(api_root)))?;
-        let mut config = nextgcore_sbi::client::SbiClientConfig::new(&host, port)
+        let mut config = SbiClientConfig::new(&host, port)
             .with_connect_timeout(N32_CONNECT_TIMEOUT)
             .with_request_timeout(N32_REQUEST_TIMEOUT)
             .with_https();
@@ -1790,12 +1798,22 @@ impl N32fForwardPolicy {
         config.ca_cert = Some(self.tls.ca_cert.clone());
         config.client_cert = self.tls.client_cert.clone();
         config.client_key = self.tls.client_key.clone();
+        // The policy checks more than this target below, so it is part of the key.
+        let rules = format!(
+            "{:?} {:?} {:?}",
+            self.home_domains, self.allowed_targets, self.allowed_ports
+        );
+        let key = Key::new(&config, &rules);
+        Ok(client_pool::TARGETS.client(key, || self.target_client(config)))
+    }
+
+    fn target_client(&self, config: SbiClientConfig) -> SbiClient {
         // A 307/308 goes back to the consumer NF, which sends the request again
         // through its SEPP, and the new target is checked here like the first
         // one. #1915: any other target the client could choose, an alternate
         // among them, is checked against this same policy before it is dialled.
         let policy = self.clone();
-        Ok(nextgcore_sbi::client::SbiClient::new(config)
+        SbiClient::new(config)
             .with_target_policy(std::sync::Arc::new(
                 move |t: &nextgcore_sbi::client::SbiTarget| {
                     // The client hands an IPv6 host unbracketed; admission and the
@@ -1813,8 +1831,8 @@ impl N32fForwardPolicy {
                 },
             ))
             .without_redirects()
-            // As in `n32_client_with`.
-            .without_overload_shedding())
+            // As in `n32_client_of`.
+            .without_overload_shedding()
     }
 
     /// The production admission rule for one target (#1870), shared by the
@@ -2140,7 +2158,36 @@ fn n32_client(
     peer_fqdn: &str,
     api_root: &str,
     tls: Option<&N32TlsConfig>,
-) -> Result<nextgcore_sbi::client::SbiClient, String> {
+) -> Result<SbiClient, String> {
+    peer_client_config(peer_fqdn, api_root, tls).map(n32_client_of)
+}
+
+/// The [`n32_client`] for the N32-f messages to a peer SEPP, kept for the next one
+/// (TS 29.500 §6.1.4.3.4). In TLS mode a redirect is the consumer NF's to follow,
+/// through this SEPP.
+fn n32f_client(
+    peer_fqdn: &str,
+    api_root: &str,
+    tls: Option<&N32TlsConfig>,
+    mode: SecurityCapability,
+) -> Result<Arc<SbiClient>, String> {
+    let config = peer_client_config(peer_fqdn, api_root, tls)?;
+    let key = Key::new(&config, &format!("{mode:?}"));
+    Ok(client_pool::PEERS.client(key, || {
+        let client = n32_client_of(config);
+        if mode == SecurityCapability::Tls {
+            client.without_redirects()
+        } else {
+            client
+        }
+    }))
+}
+
+fn peer_client_config(
+    peer_fqdn: &str,
+    api_root: &str,
+    tls: Option<&N32TlsConfig>,
+) -> Result<SbiClientConfig, String> {
     let installed;
     let tls = match tls {
         Some(t) => Some(t),
@@ -2152,18 +2199,18 @@ fn n32_client(
             installed.as_ref()
         }
     };
-    n32_client_with(api_root, tls, Some(peer_fqdn))
+    n32_client_config(api_root, tls, Some(peer_fqdn))
 }
 
-/// A client for `api_root` presenting exactly `tls` (none when `None`). The
+/// The settings of a client for `api_root` presenting exactly `tls` (none when `None`). The
 /// server certificate is verified as `server_name`, else as the host.
-fn n32_client_with(
+fn n32_client_config(
     api_root: &str,
     tls: Option<&N32TlsConfig>,
     server_name: Option<&str>,
-) -> Result<nextgcore_sbi::client::SbiClient, String> {
+) -> Result<SbiClientConfig, String> {
     let (https, host, port) = parse_api_root(api_root)?;
-    let mut config = nextgcore_sbi::client::SbiClientConfig::new(&host, port)
+    let mut config = SbiClientConfig::new(&host, port)
         .with_connect_timeout(N32_CONNECT_TIMEOUT)
         .with_request_timeout(N32_REQUEST_TIMEOUT);
     config.raw_body = true;
@@ -2184,36 +2231,28 @@ fn n32_client_with(
             config.ca_cert = Some(ca);
         }
     }
-    // The requests behind it are many consumers' to many producers: a 503 of one
-    // producer must not hold back the others. The consumer abates itself (TS 29.500
-    // §6.4), as it gets the answer.
-    Ok(nextgcore_sbi::client::SbiClient::new(config).without_overload_shedding())
+    Ok(config)
 }
 
-async fn post_json(
-    client: &nextgcore_sbi::client::SbiClient,
-    path: &str,
-    body: String,
-) -> Result<(u16, String), String> {
+/// The requests behind it are many consumers' to many producers: a 503 of one
+/// producer must not hold back the others. The consumer abates itself (TS 29.500
+/// §6.4), as it gets the answer.
+fn n32_client_of(config: SbiClientConfig) -> SbiClient {
+    SbiClient::new(config).without_overload_shedding()
+}
+
+async fn post_json(client: &SbiClient, path: &str, body: String) -> Result<(u16, String), String> {
     post_n32(client, path, body)
         .await
         .map_err(|e| format!("N32 request to {path} failed: {e}"))
 }
 
-async fn post_n32(
-    client: &nextgcore_sbi::client::SbiClient,
-    path: &str,
-    body: String,
-) -> Result<(u16, String), SbiError> {
+async fn post_n32(client: &SbiClient, path: &str, body: String) -> Result<(u16, String), SbiError> {
     let response = send_n32(client, path, body).await?;
     Ok((response.status, response.http.content.unwrap_or_default()))
 }
 
-async fn send_n32(
-    client: &nextgcore_sbi::client::SbiClient,
-    path: &str,
-    body: String,
-) -> Result<HttpResponse, SbiError> {
+async fn send_n32(client: &SbiClient, path: &str, body: String) -> Result<HttpResponse, SbiError> {
     let mut request = HttpRequest::post(path);
     request.http.set_content(body);
     request.http.set_header("Content-Type", "application/json");
@@ -2488,6 +2527,9 @@ pub enum ForwardError {
     /// The peer SEPP itself refused it, before it read the request in it: it does
     /// not have the N32-f context.
     NoContext(String),
+    /// The peer SEPP takes no more messages now (429), and has not forwarded this one.
+    /// After so many seconds it may take it, if it said so.
+    OverRate(Option<u32>),
     /// The request was sent, and there is no answer that can be trusted: the
     /// target NF may have processed it.
     OutcomeUnknown(String),
@@ -2525,6 +2567,7 @@ impl std::fmt::Display for ForwardError {
             }
             Self::UnsupportedBody(text) | Self::UnsupportedUri(text) => f.write_str(text),
             Self::TooLarge(bytes) => write!(f, "the N32-f message has {bytes} bytes"),
+            Self::OverRate(_) => f.write_str("the peer SEPP takes no more messages now (429)"),
         }
     }
 }
@@ -2537,6 +2580,14 @@ fn never_sent(error: &SbiError) -> bool {
             error,
             SbiError::TlsError(_) | SbiError::InvalidUri(_) | SbiError::OverloadShed(_)
         )
+}
+
+/// The `Retry-After` of an answer, when it is a number of seconds (RFC 9110 §10.2.3).
+fn retry_after_of(answer: &HttpResponse) -> Option<u32> {
+    answer
+        .http
+        .get_header("Retry-After")
+        .and_then(|value| value.trim().parse().ok())
 }
 
 /// The `cause` in an error answer of a peer SEPP, for a log line or an error
@@ -2648,7 +2699,7 @@ fn target_of(url: &str, headers: &[(String, String)]) -> Result<String, ForwardE
 /// headers stay here.
 async fn forward_in_tls_mode(
     node: &SeppNode,
-    client: &nextgcore_sbi::client::SbiClient,
+    client: &SbiClient,
     method: &str,
     url: &str,
     headers: &[(String, String)],
@@ -2775,10 +2826,14 @@ async fn forward_in_prins_mode(
     if message.len() > DEFAULT_MAX_REQUEST_BODY_SIZE {
         return Err(ForwardError::TooLarge(message.len()));
     }
-    let client = n32_client(&node.receiver, api_root, tls)?;
-    let (status, answer) = post_n32(&client, "/n32f-forward/v1/n32f-process", message)
+    let client = n32f_client(&node.receiver, api_root, tls, SecurityCapability::Prins)?;
+    let answer = send_n32(&client, "/n32f-forward/v1/n32f-process", message)
         .await
         .map_err(|e| ForwardError::of(node, &e))?;
+    if answer.status == 429 {
+        return Err(ForwardError::OverRate(retry_after_of(&answer)));
+    }
+    let (status, answer) = (answer.status, answer.http.content.unwrap_or_default());
     let answer = prins_answer(node, prins_ctx, (id, call), status, &answer);
     if matches!(answer, Err(ForwardError::NoContext(_))) {
         peer_has_no_context(node, api_root, Some(&prins_ctx.kid));
@@ -2855,8 +2910,7 @@ pub async fn forward_via_n32f(
                 })
         }
         SecurityCapability::Tls => {
-            // A redirect is the consumer NF's to follow, through this SEPP.
-            let client = n32_client(&node.receiver, &api_root, tls)?.without_redirects();
+            let client = n32f_client(&node.receiver, &api_root, tls, SecurityCapability::Tls)?;
             let answer = forward_in_tls_mode(&node, &client, method, url, &headers, body).await?;
             if answer.status == 403 {
                 let body = body_of(&answer.http).unwrap_or_default();
@@ -3147,6 +3201,21 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
                 None,
             )
         }
+        Err(ForwardError::OverRate(retry_after)) => {
+            log::debug!(
+                "SBI forward {} {} to peer [{}] refused: the peer SEPP answered 429",
+                logged_method(&method),
+                logged_service(&url),
+                node.receiver
+            );
+            let answer = send_error(
+                429,
+                "Too Many Requests",
+                "The peer SEPP takes no more messages now; the request was not forwarded",
+                Some("NF_CONGESTION_RISK"),
+            );
+            answer.with_header("Retry-After", retry_after.unwrap_or(1).to_string())
+        }
         Err(ForwardError::NotSent(e) | ForwardError::NoContext(e)) => {
             log::error!(
                 "SBI forward {} {} to peer [{}] failed: {e}",
@@ -3201,7 +3270,8 @@ mod tests {
     async fn get(uri: &str) -> HttpResponse {
         let (_server, addr) =
             nextgcore_sbi::test_support::sbi_server_on_free_port(sbi_consumer_handler).await;
-        n32_client_with(&format!("http://{addr}"), None, None)
+        n32_client_config(&format!("http://{addr}"), None, None)
+            .map(n32_client_of)
             .unwrap()
             .send_request(HttpRequest::get(uri))
             .await
@@ -4344,7 +4414,8 @@ mod tests {
         let to_producer = N32fForwardPolicy::new(SbiProfile::Dev, Vec::new(), Vec::new())
             .client_for(&api_root)
             .expect("dev dials anything");
-        let to_peer = n32_client_with(&api_root, None, None).expect("a client");
+        let to_peer =
+            std::sync::Arc::new(n32_client("sepp.b.example", &api_root, None).expect("a client"));
         for client in [to_producer, to_peer] {
             for _ in 0..20 {
                 let answer = client.get("/nudm-sdm/v2/x").await.expect("forwarded");

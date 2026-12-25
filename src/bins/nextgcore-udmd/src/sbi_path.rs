@@ -710,11 +710,13 @@ pub async fn udm_nudr_dr_send_auth_subscription_get(
     udm_sbi_discover_and_send_nudr_dr(udm_ue_id, stream_id, request).await
 }
 
-/// Build and send SQN update PATCH to UDR
+/// Build and send SQN update PATCH to UDR. The UDR refuses it when its SQN is not
+/// `read_hex` any more: then another UDM or request stored one (#2782).
 ///
 /// Builds: PATCH /nudr-dr/v2/subscription-data/{supi}/authentication-data/authentication-subscription
 pub async fn udm_nudr_dr_send_auth_subscription_patch(
     supi: &str,
+    read_hex: &str,
     sqn_hex: &str,
     udm_ue_id: u64,
     stream_id: u64,
@@ -722,11 +724,11 @@ pub async fn udm_nudr_dr_send_auth_subscription_patch(
     let path = format!(
         "/nudr-dr/v2/subscription-data/{supi}/authentication-data/authentication-subscription"
     );
-    let patch_body = serde_json::json!([{
-        "op": "replace",
-        "path": "/sequenceNumber/sqn",
-        "value": sqn_hex
-    }]);
+    let path_of_sqn = "/sequenceNumber/sqn";
+    let patch_body = serde_json::json!([
+        { "op": "test", "path": path_of_sqn, "value": read_hex },
+        { "op": "replace", "path": path_of_sqn, "value": sqn_hex },
+    ]);
     let request = SbiRequest::patch(&path)
         .with_json_body(&patch_body)
         .map_err(|e| format!("Failed to serialize PATCH body: {e}"))?;

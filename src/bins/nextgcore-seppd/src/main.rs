@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod client_pool;
 mod context;
 mod event;
 mod handshake_sm;
@@ -25,6 +26,7 @@ mod peer_link;
 mod peer_policy;
 mod prins;
 mod protection_policy;
+mod rate_limit;
 mod request_uri;
 mod sbi_path;
 mod sbi_response;
@@ -243,6 +245,18 @@ struct Args {
     /// `host:port` entry names its own port.
     #[arg(long = "n32f-target-port")]
     n32f_target_port: Vec<u16>,
+
+    /// The most N32-c messages (handshakes, error reports, terminations) taken per
+    /// second, as <per peer SEPP>:<all peers together>, with 0 for no limit. Twice as
+    /// many may come at once. Above it: 429 with Retry-After (TS 33.501 §5.9.3.2). A peer
+    /// is the SEPP its certificate names, else its address. Not read from the
+    /// configuration file.
+    #[arg(long = "n32c-rate-limit", default_value_t = rate_limit::DEFAULT_N32C)]
+    n32c_rate_limit: rate_limit::Limits,
+
+    /// The same for N32-f messages, which go to the NFs of this PLMN.
+    #[arg(long = "n32f-rate-limit", default_value_t = rate_limit::DEFAULT_N32F)]
+    n32f_rate_limit: rate_limit::Limits,
 }
 
 /// #1848: the SEPP's lab/test flags weaken N32 below what TS 33.501 requires,
@@ -848,12 +862,18 @@ async fn main() -> Result<()> {
     );
 
     // Start the N32 listener (N32-c handshake + N32-f forwarding endpoints)
+    rate_limit::set_limits(args.n32c_rate_limit, args.n32f_rate_limit);
     let mut n32_listener = None;
     if let (Some(n32_addr), Some(n32_port)) = (&args.n32_addr, args.n32_port) {
         let server = n32_server::start_n32_listener(n32_addr, n32_port, n32_tls_opt)
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
-        log::info!("N32 interface listening on {n32_addr}:{n32_port}");
+        log::info!(
+            "N32 interface listening on {n32_addr}:{n32_port}; messages per second and peer \
+             SEPP, and for all: N32-c {}, N32-f {} (0: no limit)",
+            args.n32c_rate_limit,
+            args.n32f_rate_limit
+        );
         n32_listener = Some(server);
     }
 
