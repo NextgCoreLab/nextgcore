@@ -11,7 +11,7 @@ use nextgcore_sbi::binding::{parse_routing_bindings, BindingEntity};
 use nextgcore_sbi::owner_binding::same_nf_instance_id;
 
 use crate::proxy::nf_type_from_str;
-use crate::sbi_path::SelectedEndpoint;
+use crate::sbi_path::{SelectedEndpoint, WantedSubscription};
 
 /// Which of the discovered producers are meant. An empty one accepts all.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -28,7 +28,9 @@ impl Members {
     /// Whether the profile says that the endpoint is one of these. The answer of the
     /// NRF is not enough: one that does not know a query parameter ignores it.
     pub fn include(&self, endpoint: &SelectedEndpoint<'_>) -> bool {
-        let SelectedEndpoint { candidate, service } = endpoint;
+        let SelectedEndpoint {
+            candidate, service, ..
+        } = endpoint;
         let is = |wanted: &Option<String>, test: &dyn Fn(&str) -> bool| {
             wanted.as_deref().is_none_or(test)
         };
@@ -88,6 +90,8 @@ pub struct ProducerQuery {
     /// `nnrf-disc` parameters.
     pub factors: BTreeMap<String, String>,
     pub members: Members,
+    /// For a notification: the default subscription of theirs that it goes to.
+    pub subscription: Option<WantedSubscription>,
 }
 
 /// The discovery factors that say which NF or service instances are wanted. In a query
@@ -134,6 +138,7 @@ pub fn set_query(factors: &BTreeMap<String, String>, nf_set: &str) -> Option<Pro
             nf_set: Some(nf_set.to_string()),
             ..Members::default()
         },
+        subscription: None,
     })
 }
 
@@ -261,7 +266,11 @@ pub fn binding_queries(
                 (None, None, id) => ("target-nf-service-set-id", id.clone().unwrap_or_default()),
             };
             factors.insert(entity.0.to_string(), entity.1);
-            ProducerQuery { factors, members }
+            ProducerQuery {
+                factors,
+                members,
+                subscription: None,
+            }
         })
         .collect()
 }

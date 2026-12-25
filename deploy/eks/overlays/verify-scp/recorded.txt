@@ -120,3 +120,49 @@ server: SCP-scp.5gc.local
 content-length: 236
 
 {"type":"about:blank","title":"Gateway Timeout","status":504,"detail":"SCP could not reach any of 1 producer(s); last was http://127.0.0.1:8 (HTTP/2 connection error: Connection refused (os error 61))","cause":"TARGET_NF_NOT_REACHABLE"}
+== next
+HTTP/2 200
+content-type: application/3gppHal+json
+3gpp-sbi-target-apiroot: http://127.0.0.1:7801
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306101; nfservinst=nnrf-nfm
+content-length: 85
+
+{"_links":{"item":[],"self":{"href":"/nnrf-nfm/v1/nf-instances"}},"totalItemCount":0}
+== abroad
+HTTP/2 200
+content-type: application/3gppHal+json
+content-length: 85
+
+{"_links":{"item":[],"self":{"href":"/nnrf-nfm/v1/nf-instances"}},"totalItemCount":0}
+== abroad-no-sepp
+HTTP/2 504
+server: SCP-scp.5gc.local
+content-type: application/problem+json
+content-length: 249
+
+{"type":"about:blank","title":"Gateway Timeout","status":504,"detail":"SCP could not reach any of 1 producer(s); last was http://127.0.0.1:7801 (HTTP/2 connection error: in another PLMN, and the SCP knows no SEPP)","cause":"TARGET_NF_NOT_REACHABLE"}
+== notify-5gmm
+HTTP/2 201
+location: http://127.0.0.1:7801/nnrf-nfm/v1/subscriptions/4fd6b0f6-411d-466c-b6bc-6f006c9e6282
+content-type: application/json
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306108
+3gpp-sbi-target-apiroot: http://127.0.0.1:7801
+content-length: 215
+
+{"nfStatusNotificationUri":"http://127.0.0.1:9/verify-scp","nrfSupportedFeatures":"1","reqNotifEvents":["NF_REGISTERED"],"subscriptionId":"4fd6b0f6-411d-466c-b6bc-6f006c9e6282","validityTime":"2026-12-26T17:50:42Z"}
+== notify-lpp
+HTTP/2 201
+3gpp-sbi-target-apiroot: http://127.0.0.1:7802
+location: http://127.0.0.1:7802/nnrf-nfm/v1/subscriptions/682f5b1d-efd4-49a8-b821-d0a5453b2f41
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306108
+content-type: application/json
+content-length: 215
+
+{"nfStatusNotificationUri":"http://127.0.0.1:9/verify-scp","nrfSupportedFeatures":"1","reqNotifEvents":["NF_REGISTERED"],"subscriptionId":"682f5b1d-efd4-49a8-b821-d0a5453b2f41","validityTime":"2026-12-26T17:50:42Z"}
+== notify-none
+HTTP/2 400
+content-type: application/problem+json
+server: SCP-scp.5gc.local
+content-length: 167
+
+{"type":"about:blank","title":"Bad Request","status":400,"detail":"No NF has a default notification subscription for this notification","cause":"NF_DISCOVERY_FAILURE"}

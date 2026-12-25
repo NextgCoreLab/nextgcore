@@ -5,7 +5,8 @@
 #   VERIFY_CASE=share k8s/demo-check.sh verify-scp     one of them (scenario.sh)
 #
 #   scp.yaml           one pod: an SCP, the NRF that it asks, whose registry is
-#                      profiles.json, and two more NRFs as the producers. All of them are
+#                      profiles.json, a second SCP in front of the first (scp-2.yaml), and
+#                      two more NRFs as the producers. All of them are
 #                      the stock images. No other NF uses them
 #   profiles.json      the NF profiles of the producers, as the NRF's state file
 #   cases.txt          the requests and the answers
@@ -26,5 +27,6 @@ configMapGenerator:
   - name: verify-scp-profiles
     files:
       - profiles.json
+      - scp-2.yaml
 generatorOptions:
   disableNameSuffixHash: true

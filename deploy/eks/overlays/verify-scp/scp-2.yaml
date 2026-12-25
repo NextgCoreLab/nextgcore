@@ -1,0 +1,14 @@
+# The second SCP of verify-scp. It has no NRF: the first one selects for it. Its SEPP is
+# a producer, which answers for whatever 3gpp-Sbi-Target-apiRoot names.
+scp:
+  sbi:
+    server:
+      - address: 127.0.0.1
+        port: 7791
+  fqdn: scp-2
+  plmn_ids:
+    - { mcc: "001", mnc: "01" }
+  sepp_uri: http://127.0.0.1:7801
+  next_hop_scps:
+    - uri: http://127.0.0.1:7790
+      delegate_discovery: true
