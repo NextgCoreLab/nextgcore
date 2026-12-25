@@ -46,7 +46,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use nextgcore_sbi::client::SbiClient;
+use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::context::SbiContext;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{
@@ -58,6 +58,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod af_notify; // #3024: how an AF is called at its notificationDestination
 mod af_policy; // nef.af_policy: what each AF may monitor
 mod context;
 mod location_accuracy; // #2323: T8 accuracy -> AMF locationFilterList, under nef.cell_location_afs
@@ -68,6 +69,9 @@ mod report_limits; // #3018: monitorExpireTime and maximumNumberOfReports
 #[cfg(test)]
 mod report_limits_tests;
 mod southbound_reconcile; // #1877: failed southbound unsubscribes, retried until delivered
+mod t8_features; // #3020: the T8 features this NEF supports
+#[cfg(test)]
+mod t8_monitoring_tests;
 /// nextgsim#480 (demo d445a-fl-t8): TS 29.522 UE ID retrieval for an AF.
 #[cfg(feature = "demo-d445a-fl-t8")]
 mod ueid;
@@ -548,6 +552,9 @@ async fn main() -> Result<()> {
     let production = nextgcore_sbi::security::SbiProfile::resolve().is_production();
     let af_policies = af_policy::AfPolicies::from_root(&config_root, production)
         .map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
+    // #3024: how AFs are called; a file that cannot be read fails start-up.
+    let af_notify = af_notify::AfNotify::from_root(&config_root, production)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
     // nextgsim#480: UE ID retrieval, decided once here, before the route can be
     // reached and before the NRF registration that advertises it.
     #[cfg(feature = "demo-d445a-fl-t8")]
@@ -643,6 +650,7 @@ async fn main() -> Result<()> {
                 log::warn!("{warning}");
             }
             context.set_af_policies(af_policies.clone());
+            context.set_af_notify(af_notify);
             if context.udm_sdm_uri().is_none() {
                 log::warn!(
                     "no --udm-sdm-uri or --udm-uri configured: AF monitoring requests that target \
@@ -899,9 +907,11 @@ async fn nef_sbi_request_handler(request: SbiRequest) -> SbiResponse {
                 )
                 .await
             }
+            "GET" => handle_monitoring_subscription_read(scs_as_id, None, &request).await,
             _ => send_method_not_allowed(method, "subscriptions"),
         },
         ["3gpp-monitoring-event", "v1", scs_as_id, "subscriptions", sub_id] => match method {
+            "GET" => handle_monitoring_subscription_read(scs_as_id, Some(sub_id), &request).await,
             "DELETE" => handle_monitoring_subscription_delete(scs_as_id, sub_id, &request).await,
             _ => send_method_not_allowed(method, "subscriptions/{subscriptionId}"),
         },
@@ -1304,19 +1314,14 @@ async fn handle_monitoring_subscription_create_inner(
         Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
     };
 
-    // #2636, TS 29.122 §5.2.7: the features common to the AF and this NEF are
-    // what the 201 says, what is stored and what the notifications follow.
-    let features = match location_info::negotiated(&data) {
-        Ok(features) => features,
-        Err(why) => {
-            return send_bad_request(
-                &format!("supportedFeatures {why}"),
-                Some("OPTIONAL_IE_INCORRECT"),
-            )
-        }
-    };
-    if let Some(features) = features {
-        data["supportedFeatures"] = serde_json::json!(format!("{features:x}"));
+    // #2636, #3020, TS 29.122 §5.2.7: the features common to the AF and this NEF,
+    // and only what this NEF does, are what the 201 says, what is stored and what
+    // the notifications follow.
+    if let Err(why) = t8_features::grant_monitoring(&mut data) {
+        return send_bad_request(
+            &format!("supportedFeatures {why}"),
+            Some("OPTIONAL_IE_INCORRECT"),
+        );
     }
 
     // Mandatory IEs per TS 29.122 Table 5.3.2.1.2-1.
@@ -1335,6 +1340,19 @@ async fn handle_monitoring_subscription_create_inner(
             "notificationDestination is not a valid HTTP URI",
             Some("MANDATORY_IE_INCORRECT"),
         );
+    }
+    // #3024, TS 33.501 §12.3: an AF is not called without TLS under `production`.
+    if api == NorthboundApi::T8MonitoringEvent {
+        match nef_self().read() {
+            Ok(c) if c.af_notify().admits(&notification_destination) => {}
+            Ok(_) => {
+                return send_bad_request(
+                    "notificationDestination must be an https URI",
+                    Some("MANDATORY_IE_INCORRECT"),
+                )
+            }
+            Err(_) => return send_internal_error("NEF context lock poisoned"),
+        }
     }
     let monitoring_type = match data.get("monitoringType").and_then(|v| v.as_str()) {
         Some(s) if !s.is_empty() => s.to_string(),
@@ -1465,10 +1483,7 @@ async fn handle_monitoring_subscription_create_inner(
     };
     // The subscription as granted: the accuracy applied is what the AF is told
     // (the 201 body) and what is stored, never the one it asked for.
-    let mut raw = match features {
-        Some(_) => data.to_string(),
-        None => body.clone(),
-    };
+    let mut raw = data.to_string();
     if let Some(mapped) = grant.mapped_to {
         log::info!(
             "monitoring subscription for scsAsId={scs_as_id}: accuracy {} mapped to {mapped} for \
@@ -1648,6 +1663,52 @@ async fn handle_monitoring_subscription_create_inner(
         .with_header("Location", location)
         .with_json_body(&echoed)
         .unwrap_or_else(|_| SbiResponse::with_status(201))
+}
+
+/// GET `/3gpp-monitoring-event/v1/{scsAsId}/subscriptions` and
+/// `.../subscriptions/{subId}` (#3022, TS 29.122 §5.3.3.2.3.1 and §5.3.3.3.3.1): the
+/// caller's own subscriptions as granted. Another AF's is not found, as for DELETE.
+async fn handle_monitoring_subscription_read(
+    scs_as_id: &str,
+    sub_id: Option<&str>,
+    request: &SbiRequest,
+) -> SbiResponse {
+    let caller = match monitoring_caller("monitoring subscription read", request).await {
+        Ok(id) => id,
+        Err(refused) => return refused,
+    };
+    let own = match nef_self().read() {
+        Ok(c) => c.subscriptions_of(caller.as_deref(), scs_as_id),
+        Err(_) => return send_internal_error("NEF context lock poisoned"),
+    };
+    let answer = match sub_id {
+        None => serde_json::Value::Array(own.iter().map(monitoring_view).collect()),
+        Some(id) => match own.iter().find(|s| s.id == id) {
+            Some(sub) => monitoring_view(sub),
+            None => {
+                return send_not_found(
+                    &format!("Subscription {id} not found"),
+                    Some("SUBSCRIPTION_NOT_FOUND"),
+                )
+            }
+        },
+    };
+    SbiResponse::with_status(200)
+        .with_json_body(&answer)
+        .unwrap_or_else(|_| send_internal_error("could not encode the response"))
+}
+
+/// The `MonitoringEventSubscription` of a stored T8 subscription, with its `self`.
+fn monitoring_view(sub: &NefMonitoringSubscription) -> serde_json::Value {
+    let mut view: serde_json::Value =
+        serde_json::from_str(&sub.raw).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(members) = view.as_object_mut() {
+        let location = sub
+            .northbound_api
+            .subscription_location(&sub.scs_as_id, &sub.id);
+        members.insert("self".to_string(), serde_json::json!(location));
+    }
+    view
 }
 
 /// DELETE /3gpp-monitoring-event/v1/{scsAsId}/subscriptions/{subId} —
@@ -1985,6 +2046,9 @@ async fn handle_device_triggering_transaction(
                 }
             }
             let mut new = new;
+            if let Err(why) = t8_features::grant_triggering(&mut new) {
+                return triggering_features_refused(&why);
+            }
             if let Some(o) = new.as_object_mut() {
                 o.remove("self");
                 o.remove("deliveryResult");
@@ -2030,6 +2094,14 @@ async fn handle_device_triggering_transaction(
         }
         _ => send_method_not_allowed(method, "transactions/{transactionId}"),
     }
+}
+
+/// #3020: the 400 for a `supportedFeatures` that is none.
+fn triggering_features_refused(why: &str) -> SbiResponse {
+    send_bad_request(
+        &format!("supportedFeatures {why}"),
+        Some("OPTIONAL_IE_INCORRECT"),
+    )
 }
 
 /// Store a replaced or modified transaction and answer 200 with it.
@@ -2088,7 +2160,7 @@ async fn handle_device_triggering_create(scs_as_id: &str, request: &SbiRequest) 
         Some(c) => c,
         None => return send_bad_request("Missing request body", Some("MANDATORY_IE_MISSING")),
     };
-    let data: serde_json::Value = match serde_json::from_str(body) {
+    let mut data: serde_json::Value = match serde_json::from_str(body) {
         Ok(p) => p,
         Err(e) => {
             return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_MSG_FORMAT"))
@@ -2098,9 +2170,12 @@ async fn handle_device_triggering_create(scs_as_id: &str, request: &SbiRequest) 
     if let Some(r) = device_triggering_body_error(&data) {
         return r;
     }
+    if let Err(why) = t8_features::grant_triggering(&mut data) {
+        return triggering_features_refused(&why);
+    }
 
     let mut txn =
-        NefTriggerTransaction::new(scs_as_id, DEVICE_TRIGGERING_STUB_RESULT, body.clone());
+        NefTriggerTransaction::new(scs_as_id, DEVICE_TRIGGERING_STUB_RESULT, data.to_string());
     txn.owner_id = Some(owner);
     let txn_id = txn.id.clone();
     let ctx = nef_self();
@@ -2271,11 +2346,11 @@ async fn handle_producer_notification(
         }
     }
     let destination = sub.notification_destination.clone();
-    let sub_id = sub.id.clone();
+    let (sub_id, api) = (sub.id.clone(), sub.northbound_api);
     tokio::spawn(async move {
-        forward_notification_to_af(&sub_id, destination.clone(), notification).await;
+        forward_notification_to_af(&sub_id, api, destination.clone(), notification).await;
         if let Some(cancellation) = cancellation {
-            forward_notification_to_af(&sub_id, destination, cancellation).await;
+            forward_notification_to_af(&sub_id, api, destination, cancellation).await;
         }
     });
 
@@ -2872,9 +2947,10 @@ fn remove_and_tell_af(sub_id: &str) {
         );
         return;
     }
-    let (id, destination) = (sub.id.clone(), sub.notification_destination.clone());
+    let (id, api) = (sub.id.clone(), sub.northbound_api);
+    let destination = sub.notification_destination.clone();
     drop(spawn_detached(async move {
-        forward_notification_to_af(&id, destination, notification).await;
+        forward_notification_to_af(&id, api, destination, notification).await;
     }));
 }
 
@@ -3926,6 +4002,7 @@ fn nnef_event_exposure_notif(
 /// (best-effort, bounded timeouts; failures are logged, no retry).
 async fn forward_notification_to_af(
     sub_id: &str,
+    api: NorthboundApi,
     destination: String,
     notification: serde_json::Value,
 ) {
@@ -3936,7 +4013,26 @@ async fn forward_notification_to_af(
         );
         return;
     };
-    let client = bounded_client(&host, port);
+    // #3024: the scheme decides, and an AF is not called with the SBI's credentials.
+    let https = af_notify::is_https(&destination);
+    let config = match api {
+        NorthboundApi::T8MonitoringEvent => {
+            let af_notify = nef_self().read().map(|c| c.af_notify()).unwrap_or_default();
+            if !af_notify.admits(&destination) {
+                log::warn!(
+                    "monitoring notification {sub_id} not sent: its notificationDestination is \
+                     not https"
+                );
+                return;
+            }
+            af_notify.client_config(https, &host, port)
+        }
+        NorthboundApi::NnefEventExposure => {
+            let profile = nextgcore_sbi::security::SbiProfile::resolve();
+            af_notify::nf_client_config(https, &host, port, profile)
+        }
+    };
+    let client = SbiClient::new(bounded(config));
     match client.post_json(&path, &notification).await {
         Ok(response) if response.is_success() => {
             // nextgsim#480: the nefd step of the demo's ordered amfd -> nefd -> AF
@@ -4042,16 +4138,22 @@ fn render_prometheus() -> String {
 /// Build an SBI client with bounded connect/request timeouts (amfd
 /// notification-client parity).
 fn bounded_client(host: &str, port: u16) -> SbiClient {
-    let config = nextgcore_sbi::security::sbi_peer_client_config(host, port)
+    SbiClient::new(bounded(nextgcore_sbi::security::sbi_peer_client_config(
+        host, port,
+    )))
+}
+
+/// `config` with the timeouts of [`bounded_client`].
+fn bounded(config: SbiClientConfig) -> SbiClientConfig {
+    config
         .with_connect_timeout(Duration::from_secs(SOUTHBOUND_CONNECT_TIMEOUT_SECS))
-        .with_request_timeout(Duration::from_secs(SOUTHBOUND_REQUEST_TIMEOUT_SECS));
-    SbiClient::new(config)
+        .with_request_timeout(Duration::from_secs(SOUTHBOUND_REQUEST_TIMEOUT_SECS))
 }
 
 /// [`bounded_client`] for a southbound **service request** to the `target`
 /// producer (#1661): it carries the NRF-issued token when an outbound OAuth2
 /// client is installed (TS 33.501 §13.4.1.1.2, TS 29.500 §6.7.3). Notifications
-/// to an AF use [`bounded_client`] itself: they carry no token.
+/// to an AF ([`af_notify`]) carry no token.
 fn service_client(host: &str, port: u16, target: nextgcore_sbi::types::NfType) -> SbiClient {
     let client = bounded_client(host, port);
     match oauth2_client() {
@@ -4287,6 +4389,7 @@ mod tests {
         // second party touches the shared thing.
         if let Ok(mut c) = nef_self().write() {
             c.set_endpoints(None, None, None, None);
+            c.set_af_notify(Default::default());
             c.set_udm_sdm_uri(None);
             c.set_udr_uri(None);
             c.set_cell_location_afs(Vec::new());
@@ -5660,11 +5763,14 @@ mod tests {
                     for path in [&path, &nnef] {
                         assert_eq!(send("DELETE", path, token).await.status, 404, "{path}");
                         // Not served by this NEF, for the owner either.
-                        for method in ["GET", "PUT", "PATCH"] {
+                        for method in ["PUT", "PATCH"] {
                             assert_eq!(send(method, path, token).await.status, 405);
                         }
                     }
+                    assert_eq!(send("GET", &path, token).await.status, 404);
+                    assert_eq!(send("GET", &nnef, token).await.status, 405);
                 }
+                assert_eq!(send("GET", &path, Some(&own)).await.status, 200);
                 assert!(stored().is_some(), "still the owner's");
                 assert_eq!(send("DELETE", &path, Some(&own)).await.status, 204);
                 assert!(stored().is_none());
@@ -9823,7 +9929,7 @@ mod tests {
         let response = block_on(nef_sbi_request_handler(unknown));
         assert_eq!(response.status, 404);
 
-        let wrong_method = SbiRequest::get("/3gpp-monitoring-event/v1/af1/subscriptions");
+        let wrong_method = SbiRequest::delete("/3gpp-monitoring-event/v1/af1/subscriptions");
         let response = block_on(nef_sbi_request_handler(wrong_method));
         assert_eq!(response.status, 405);
     }
