@@ -1259,12 +1259,13 @@ impl Drop for CreateAbandonGuard {
 
 /// POST of a monitoring subscription, run on its own task (#1877).
 ///
-/// The southbound subscribe at the AMF or UDM is awaited before the local record
-/// is stored, and the SBI server polls a handler inline in the request's stream:
-/// an AF that went away after the producer accepted dropped the create there, and
-/// the producer subscription was recorded nowhere (the #1755 shape). On its own
-/// task the create always reaches its insert, or its rollback; and a 201 the AF
-/// never read is removed, with its producer leg ([`spawn_abandoned_create_removal`]).
+/// The local record is stored before the southbound subscribe at the AMF or UDM is
+/// awaited (#3018), but the producer's reference is known only after it, and the SBI
+/// server polls a handler inline in the request's stream: an AF that went away after
+/// the producer accepted dropped the create there, and the producer subscription was
+/// recorded nowhere (the #1755 shape). On its own task the create always records the
+/// reference, or rolls back; and a 201 the AF never read is removed, with its producer
+/// leg ([`spawn_abandoned_create_removal`]).
 async fn handle_monitoring_subscription_create(
     scs_as_id: &str,
     request: &SbiRequest,
@@ -1516,9 +1517,8 @@ async fn handle_monitoring_subscription_create_inner(
                     // and saying so is far better than silently subscribing to
                     // every UE instead.
                     log::warn!(
-                        "monitoring subscription refused: {} '{}' could not be resolved to a SUPI",
-                        t.member(),
-                        t.value()
+                        "monitoring subscription refused: its {} could not be resolved to a SUPI",
+                        t.member()
                     );
                     return send_not_found(
                         &format!(
