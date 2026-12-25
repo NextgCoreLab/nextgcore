@@ -19,7 +19,7 @@
 //! warning. When a PCF *is* configured, a rejection or transport failure is a
 //! hard failure for the PDU session (no silent fallback).
 
-use crate::sm_policy_association::SmPolicyAssociation;
+use crate::sm_policy_association::{RequestInfo, SmPolicyAssociation};
 use nextgcore_sbi::client::SbiClient;
 use std::time::Duration;
 
@@ -154,6 +154,12 @@ pub struct PccDecisions {
     pub traff_cont_decs: serde_json::Map<String, serde_json::Value>,
     /// `chgDecs`, by charging decision id (a rule's `refChgData`).
     pub chg_decs: serde_json::Map<String, serde_json::Value>,
+    /// `umDecs`, by usage monitoring id (a rule's `refUmData`), #3157.
+    pub um_decs: serde_json::Map<String, serde_json::Value>,
+    /// The session rule in force and its `refUmData`.
+    pub sess_rule: Option<(String, Option<String>)>,
+    /// `lastReqUsageData` until it is asked of the UPF.
+    pub last_req_usage_data: Option<serde_json::Value>,
     /// `policyCtrlReqTriggers`: the triggers in force. A decision that carries the
     /// attribute replaces them (an array, bullet 3).
     pub policy_ctrl_req_triggers: Vec<String>,
@@ -165,6 +171,18 @@ pub struct PccDecisions {
     pub revalidation_time: Option<String>,
 }
 
+/// See [`PccDecisions::asked_usage`].
+pub struct AskedUsage<'a> {
+    all: bool,
+    ids: Vec<&'a str>,
+}
+
+impl AskedUsage<'_> {
+    pub fn includes(&self, um_id: &str) -> bool {
+        self.all || self.ids.contains(&um_id)
+    }
+}
+
 impl PccDecisions {
     /// Merge the members decision `json` carries onto this state (TS 29.512
     /// §4.2.6.1); a member it leaves out leaves its map as it is.
@@ -174,6 +192,7 @@ impl PccDecisions {
             ("qosDecs", &mut self.qos_decs),
             ("traffContDecs", &mut self.traff_cont_decs),
             ("chgDecs", &mut self.chg_decs),
+            ("umDecs", &mut self.um_decs),
         ] {
             match json.get(name) {
                 // Bullet 5: the attribute itself is deleted (`pccRules` and `chgDecs`
@@ -209,12 +228,54 @@ impl PccDecisions {
             Some(serde_json::Value::Array(r)) => self.last_req_rule_data = r.clone(),
             _ => {}
         }
+        if let Some(asked) = json.get("lastReqUsageData") {
+            self.last_req_usage_data = (!asked.is_null()).then(|| asked.clone());
+        }
+        self.apply_session_rule(json);
         if let Some(time) = json.get("revalidationTime") {
             self.revalidation_time = time.as_str().map(str::to_string);
         }
         let mut triggers = self.policy_ctrl_req_triggers.iter();
         if !triggers.any(|t| t == "RE_TIMEOUT") {
             self.revalidation_time = None;
+        }
+    }
+
+    /// Which usage monitoring the session rule names (`refUmData`), merged like the rest.
+    fn apply_session_rule(&mut self, json: &serde_json::Value) {
+        let Some(rules) = json.get("sessRules").and_then(|v| v.as_object()) else {
+            return;
+        };
+        if let Some((held, _)) = &self.sess_rule {
+            if rules.get(held).is_some_and(|r| r.is_null()) {
+                self.sess_rule = None;
+            }
+        }
+        let Some((id, rule)) = rules.iter().find(|(_, r)| !r.is_null()) else {
+            return;
+        };
+        let before = self.sess_rule.take().filter(|(held, _)| held == id);
+        let um_id = match rule.get("refUmData") {
+            Some(um_id) => um_id.as_str().map(str::to_string),
+            None => before.and_then(|(_, um_id)| um_id),
+        };
+        self.sess_rule = Some((id.clone(), um_id));
+    }
+
+    /// The usage monitoring of the whole session.
+    pub fn session_um_id(&self) -> Option<&str> {
+        self.sess_rule.as_ref()?.1.as_deref()
+    }
+
+    /// The usage the PCF asked for (`RequestedUsageData`, TS 29.512 §4.2.6.5.3.3).
+    pub fn asked_usage(&self) -> AskedUsage<'_> {
+        let asked = self.last_req_usage_data.as_ref();
+        let ids = asked.and_then(|a| a.get("refUmIds")?.as_array());
+        AskedUsage {
+            all: asked.and_then(|a| a.get("allUmIds")?.as_bool()) == Some(true),
+            ids: (ids.into_iter().flatten())
+                .filter_map(|id| id.as_str())
+                .collect(),
         }
     }
 
@@ -1675,16 +1736,16 @@ fn pdu_session_type_name(t: u8) -> &'static str {
 }
 
 /// The Npcf_SMPolicyControl features this SMF supports (TS 29.512 §5.8, TS 29.571
-/// §5.2.2 SupportedFeatures) by default: feature 9, PCSCF-Restoration-Enhancement
-/// (#1398). The same string as before #2208, so a default SMF's N7 is unchanged.
-pub const SMF_SM_POLICY_SUPPORTED_FEATURES: &str = "100";
+/// §5.2.2 SupportedFeatures) by default: feature 5, UMC (#3157), and feature 9,
+/// PCSCF-Restoration-Enhancement (#1398).
+pub const SMF_SM_POLICY_SUPPORTED_FEATURES: &str = "110";
 
 /// [`SMF_SM_POLICY_SUPPORTED_FEATURES`] with the PCF's QoS monitoring policy
 /// enabled (#2208, `smf.qos_monitoring.pcc: true`): also feature 24, QosMonitoring
 /// (`qosMonDecs`, `refQosMon` and the QOS_MONITORING report, §4.2.3.25 and
 /// §4.2.4.24), and feature 73, PacketDelayFailureReport (`pdmf`, which requires
 /// QosMonitoring).
-pub const SMF_SM_POLICY_SUPPORTED_FEATURES_QOS_MON: &str = "1000000000000800100";
+pub const SMF_SM_POLICY_SUPPORTED_FEATURES_QOS_MON: &str = "1000000000000800110";
 
 /// The features this SMF offers in an SM policy create.
 pub fn sm_policy_supported_features() -> &'static str {
@@ -1889,10 +1950,40 @@ pub async fn post_sm_policy_update(
     Ok(json)
 }
 
+/// An update with a usage report (#3157, TS 29.512 §4.2.4.10). `info` says afterwards whether
+/// the PCF may have processed it although this fails; then only the same request may be sent
+/// again.
+pub async fn post_usage_report(
+    association: &SmPolicyAssociation,
+    body: &serde_json::Value,
+    info: &mut RequestInfo<'_>,
+) -> Result<serde_json::Value, PolicyError> {
+    let resp = association
+        .post_with("update", body, Some(&mut *info))
+        .await?;
+    if resp.status != 200 {
+        // Those of a proxy that got no answer.
+        info.sent |= matches!(resp.status, 502 | 504);
+        return Err(PolicyError::Rejected {
+            status: resp.status,
+            detail: resp.http.content.clone().unwrap_or_default(),
+        });
+    }
+    let decision = resp.http.content.as_deref().unwrap_or("{}");
+    Ok(serde_json::from_str(decision).unwrap_or_else(|e| {
+        log::warn!("the PCF took a usage report, and its answer cannot be read: {e}");
+        serde_json::json!({})
+    }))
+}
+
 /// Npcf_SMPolicyControl_Delete
 /// (POST /npcf-smpolicycontrol/v1/sm-policies/{id}/delete — TS 29.512 §4.2.5)
 pub async fn sm_policy_delete(association: &SmPolicyAssociation) -> Result<(), PolicyError> {
-    let resp = association.post("delete", &serde_json::json!({})).await?;
+    let mut body = serde_json::json!({});
+    if !association.usage.is_empty() {
+        body["accuUsageReports"] = crate::usage_mon::accumulated(&association.usage).into();
+    }
+    let resp = association.post("delete", &body).await?;
     // #874: TS 29.500 §5.2.7.2 makes 429, and 503 with Retry-After, an overload the
     // consumer may retry; Retry-After (RFC 9110 §10.2.3) is honoured when it is
     // delta-seconds.
@@ -3809,7 +3900,7 @@ mod tests {
             // #1398: the SMF offers PCSCF-Restoration-Enhancement (feature 9), so a
             // PCF can ask it to restore a P-CSCF (TS 29.512 §4.2.3.18).
             // #2208 review M1: byte for byte what it was before, by default.
-            assert_eq!(body["suppFeat"], "100", "body was {body}");
+            assert_eq!(body["suppFeat"], "110", "body was {body}");
 
             // Only one direction stated: nothing is reported, because `Ambr` cannot
             // express half a pair and a defaulted zero would bound the subscriber to
@@ -4222,21 +4313,17 @@ mod tests {
     }
 
     /// TS 29.571 §5.2.2: feature n is bit (n-1) of the hex string, the last
-    /// character holding features 1-4. Pinned against TS 29.512 Table 5.8-1: 9
-    /// PCSCF-Restoration-Enhancement, 24 QosMonitoring, 73 PacketDelayFailureReport.
+    /// character holding features 1-4. Pinned against TS 29.512 Table 5.8-1: 5
+    /// UMC, 9 PCSCF-Restoration-Enhancement, 24 QosMonitoring, 73 PacketDelayFailureReport.
     #[test]
     fn supported_features_are_read_by_bit_2208() {
         let ours = SMF_SM_POLICY_SUPPORTED_FEATURES_QOS_MON;
         let set: Vec<u32> = (1..=80).filter(|n| supports_feature(ours, *n)).collect();
-        assert_eq!(set, vec![9, 24, FEATURE_PACKET_DELAY_FAILURE_REPORT]);
+        assert_eq!(set, vec![5, 9, 24, FEATURE_PACKET_DELAY_FAILURE_REPORT]);
         let default: Vec<u32> = (1..=80)
             .filter(|n| supports_feature(SMF_SM_POLICY_SUPPORTED_FEATURES, *n))
             .collect();
-        assert_eq!(
-            default,
-            vec![9],
-            "the default offers what it did before #2208"
-        );
+        assert_eq!(default, vec![5, 9], "the default offers no QoS monitoring");
         assert_eq!(FEATURE_QOS_MONITORING, 24);
         assert_eq!(FEATURE_PACKET_DELAY_FAILURE_REPORT, 73);
         assert!(supports_feature("1", 1) && !supports_feature("1", 2));

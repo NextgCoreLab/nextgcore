@@ -92,6 +92,7 @@ use serde_json::{Map, Value};
 use crate::n4_build::{PdrParams, QerParams, SessionModificationParams};
 use crate::policy::{parse_bitrate, Arp, PccDecisions};
 use crate::qos_flow::{self, FlowRates, QosFlow, UeFilter, UeRule};
+use crate::usage_mon;
 
 /// Set at start-up from the configuration ([`set_enabled`]).
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -375,6 +376,10 @@ pub(crate) fn plan(decisions: &PccDecisions, flow: &DefaultFlow, sm_context_ref:
         };
         match judge(id, sm_context_ref, rule, decisions, flow) {
             Verdict::Enforce(enforced) => judged.push((id, enforced, true)),
+            // #3157: PDRs of its own, whose usage is counted.
+            Verdict::Nothing(_, Some(enforced)) if usage_mon::needs_pdrs(decisions, id) => {
+                judged.push((id, enforced, true));
+            }
             Verdict::Nothing(why, flows) => {
                 log::debug!("PCC rule {id} on ref={sm_context_ref}: nothing to enforce: {why}");
                 judged.extend(flows.map(|enforced| (id, enforced, false)));

@@ -1822,6 +1822,9 @@ pub struct PolicyBinding {
     /// #2315 review R2 m7: the SDF PDR and QER IDs a Session Modification that timed
     /// out was to create, which the next one removes. Empty in an older snapshot.
     pub pcc_sdf_unconfirmed: crate::pcc_sdf::Unconfirmed,
+    /// #3157: the PCF's usage monitoring at the UPF, and the usage it has not taken yet.
+    /// Empty in an older snapshot.
+    pub usage: crate::usage_mon::UsageMonitoring,
     /// #2665: the QoS flows of `pcc_sdf` besides the default one, and what the UE and the
     /// NG-RAN have not confirmed of them. Empty in an older snapshot.
     pub qos_flows: Vec<crate::qos_flow::QosFlow>,
@@ -2069,6 +2072,8 @@ impl PolicyBinding {
             sm_policy_id,
             sm_policy_uri: self.sm_policy_uri.clone(),
             pcf: self.sm_policy_pcf.clone(),
+            usage: Default::default(),
+            usage_of: (self.usage.smf_seid != 0).then_some(self.usage.smf_seid),
         })
     }
 
@@ -2158,6 +2163,7 @@ impl PolicyBinding {
             def_arp: None,
             pcc_sdf_flow: None,
             pcc_sdf_unconfirmed: Default::default(),
+            usage: Default::default(),
             sm_context_status_uri: None,
             serving_amf: None,
             serving_amf_writer: 0,

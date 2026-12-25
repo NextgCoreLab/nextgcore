@@ -228,6 +228,7 @@ async fn restore(sm_context_ref: &str, before: &DefaultQos) {
         pcc_sdf = apply_pcc_sdf(sm_context_ref, &binding, &decision, seid).await;
     }
     store_decision(sm_context_ref, &decision, &mut pcc_sdf, &binding);
+    crate::usage_mon::apply(sm_context_ref).await;
     if let Some(association) = binding.sm_policy() {
         let mut reports = pcc_sdf::build_rule_reports(&gone, &kept, "RES_ALLO_FAIL");
         reports.extend(pcc_sdf.rule_reports);
@@ -425,6 +426,7 @@ fn spawn_flows_gone(
             .keep_rules_as_before(&policy::PccDecisions::default(), &gone);
         let mut outcome = apply_pcc_sdf(&r, &binding, &decision, seid).await;
         store_decision(&r, &decision, &mut outcome, &binding);
+        crate::usage_mon::apply(&r).await;
         signal_policy_change(&r, &binding);
         if let Some(association) = binding.sm_policy() {
             let mut reports = pcc_sdf::build_rule_reports(&gone, &[], "RES_ALLO_FAIL");

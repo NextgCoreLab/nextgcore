@@ -104,6 +104,15 @@ pub(crate) async fn upf(net: u8) -> Upf {
 /// [`upf`], whose first session gets `first_seid` when one is given.
 async fn upf_from_seid(net: u8, first_seid: Option<u64>) -> Upf {
     let (sock, ip) = bind_2152(net).await;
+    upf_on(sock, ip, first_seid).await
+}
+
+/// [`upf`] with the GTP-U socket `sock` on `ip`.
+pub(crate) async fn upf_on(
+    sock: tokio::net::UdpSocket,
+    ip: std::net::Ipv4Addr,
+    first_seid: Option<u64>,
+) -> Upf {
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut dp = DataPlane::new(shutdown.clone());
     dp.gtpu_socket = Some(Arc::new(sock));
