@@ -362,10 +362,12 @@ pub struct SbiContext {
     rediscovery: std::sync::RwLock<Option<RediscoveryHook>>,
 }
 
-/// #1681: the largest answer a client from [`SbiContext::get_client`] or
-/// [`SbiContext::get_tokened_client`] reads from a peer that is not the NRF: the
-/// NRF discovery bound amfd uses (#1674). A larger body is refused, announced or
-/// streamed, so a faulty or compromised peer cannot make the NF buffer it.
+/// #1681: the largest answer a client reads from a peer that is not the NRF, for
+/// a configuration from [`crate::security::sbi_peer_client_config`] whose caller
+/// sets no other limit, those of [`SbiContext::get_client`] and
+/// [`SbiContext::get_tokened_client`] among them. It is the NRF discovery bound
+/// amfd uses (#1674). A larger body is refused, announced or streamed, so a
+/// faulty or compromised peer cannot make the NF buffer it.
 pub const PEER_MAX_RESPONSE_BODY: usize = 4 * 1024 * 1024;
 
 impl SbiContext {
@@ -775,15 +777,10 @@ impl SbiContext {
                     crate::nrf_tls::nrf_scheme(scheme, crate::security::SbiProfile::resolve())
                 })
         });
-        let mut config = match nrf_scheme {
+        match nrf_scheme {
             Some(scheme) => crate::nrf_tls::nrf_client_config(scheme, host, port),
             None => crate::security::sbi_peer_client_config(host, port),
-        };
-        // #1681: a shared client never buffers an unbounded answer.
-        config
-            .max_response_body
-            .get_or_insert(PEER_MAX_RESPONSE_BODY);
-        config
+        }
     }
 
     /// Get or create a client for the given endpoint.

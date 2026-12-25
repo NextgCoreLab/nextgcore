@@ -19,6 +19,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
 
+use crate::conn_limits::ConnectionLimits;
 use crate::constants::custom_header;
 use crate::error::{SbiError, SbiResult};
 use crate::message::{SbiRequest, SbiResponse, TlsExporterSecret};
@@ -225,11 +226,22 @@ pub struct SbiClientConfig {
     /// the responses received on it ([`SbiResponse::tls_exporter_secret`]).
     /// Default `false`. Only the N32-c client of a SEPP needs it.
     pub tls_exporter_secret: bool,
+    /// #2926: how long the peer may be silent before it is sent a PING. Defaults
+    /// to the environment's value
+    /// ([`PING_INTERVAL_ENV`](crate::conn_limits::PING_INTERVAL_ENV)). Set with
+    /// [`SbiClientConfig::with_ping`], which keeps to TS 29.500 §5.2.6.
+    pub(crate) ping_interval: Duration,
+    /// How long the peer has to answer a PING. A connection that fails it is
+    /// closed, and the next request opens another one.
+    pub(crate) ping_timeout: Duration,
 }
 
 impl Default for SbiClientConfig {
     fn default() -> Self {
+        let limits = ConnectionLimits::default();
         Self {
+            ping_interval: limits.ping_interval,
+            ping_timeout: limits.ping_timeout,
             scheme: UriScheme::Http,
             host: "localhost".to_string(),
             port: 80,
@@ -281,6 +293,15 @@ impl SbiClientConfig {
     /// Set request timeout
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
+        self
+    }
+
+    /// Send the peer a PING after `interval` of silence, at least 60 s (TS 29.500
+    /// §5.2.6), and close the connection if it does not answer within `timeout`.
+    pub fn with_ping(mut self, interval: Duration, timeout: Duration) -> Self {
+        let limits = ConnectionLimits::default().with_ping_interval(interval);
+        self.ping_interval = limits.ping_interval;
+        self.ping_timeout = timeout;
         self
     }
 
@@ -864,36 +885,45 @@ impl SbiClient {
 
             let io = TokioIo::new(tls_stream);
 
-            let (sender, conn) =
-                hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io)
-                    .await
-                    .map_err(|e| SbiError::ConnectionError(e.to_string()))?;
-
-            let peer = addr.clone();
-            tokio::spawn(async move {
-                if let Err(e) = conn.await {
-                    crate::conn_end::log_conn_end("SBI client HTTP/2 TLS", &peer, &e);
-                }
-            });
-
+            let sender = self.http2(io, "SBI client HTTP/2 TLS", addr).await?;
             Ok(ConnectionState::new(sender, exporter_secret))
         } else {
             let io = TokioIo::new(stream);
 
-            let (sender, conn) =
-                hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io)
-                    .await
-                    .map_err(|e| SbiError::ConnectionError(e.to_string()))?;
-
-            let peer = addr.clone();
-            tokio::spawn(async move {
-                if let Err(e) = conn.await {
-                    crate::conn_end::log_conn_end("SBI client HTTP/2", &peer, &e);
-                }
-            });
-
+            let sender = self.http2(io, "SBI client HTTP/2", addr).await?;
             Ok(ConnectionState::new(sender, None))
         }
+    }
+
+    /// Start HTTP/2 on `io`, a connection to `peer`.
+    ///
+    /// #2926: an idle connection is tested with PINGs too (TS 29.500 §5.2.6). A
+    /// peer that vanished without closing it is noticed then, and not by a request
+    /// that waits for its time-out.
+    async fn http2<I>(
+        &self,
+        io: I,
+        what: &'static str,
+        peer: String,
+    ) -> SbiResult<SendRequest<Full<Bytes>>>
+    where
+        I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    {
+        let executor = hyper_util::rt::TokioExecutor::new();
+        let (sender, conn) = hyper::client::conn::http2::Builder::new(executor)
+            .timer(hyper_util::rt::TokioTimer::new())
+            .keep_alive_interval(self.config.ping_interval)
+            .keep_alive_timeout(self.config.ping_timeout)
+            .keep_alive_while_idle(true)
+            .handshake(io)
+            .await
+            .map_err(|e| SbiError::ConnectionError(e.to_string()))?;
+        tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                crate::conn_end::log_conn_end(what, &peer, &e);
+            }
+        });
+        Ok(sender)
     }
 
     /// Get or create a connection from the pool.
@@ -2680,6 +2710,115 @@ mod tests {
         assert_eq!(unlimited.config().max_response_body, None);
         assert!(unlimited.get("/nx-test/v1/big").await.is_ok());
         server.stop().await.expect("stop");
+    }
+
+    /// #2926: a relay in front of `to`. `silent` makes the connections that are
+    /// open vanish: they stay open and carry nothing more. Counts connections.
+    async fn relay(to: std::net::SocketAddr) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (opened, silent) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (count, up_to) = (opened.clone(), silent.clone());
+        tokio::spawn(async move {
+            while let Ok((mut near, _)) = listener.accept().await {
+                let number = count.fetch_add(1, Ordering::SeqCst) + 1;
+                let up_to = up_to.clone();
+                tokio::spawn(async move {
+                    let mut far = TcpStream::connect(to).await.unwrap();
+                    let vanished = async {
+                        while up_to.load(Ordering::SeqCst) < number {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                        () = vanished => std::future::pending().await,
+                    }
+                });
+            }
+        });
+        (port, opened, silent)
+    }
+
+    /// #2926: an idle connection whose peer vanished leaves the pool before the
+    /// next request, which uses a new one. One with a peer that answers stays.
+    #[tokio::test]
+    async fn an_idle_connection_is_tested_and_a_dead_one_is_dropped_2926() {
+        let (_server, addr) =
+            crate::test_support::sbi_server_on_free_port(|_req: SbiRequest| async {
+                SbiResponse::with_status(204)
+            })
+            .await;
+        let (port, opened, silent) = relay(addr).await;
+        let mut config = SbiClientConfig::new("127.0.0.1", port).with_pool_size(1);
+        config.ping_interval = Duration::from_millis(50);
+        config.ping_timeout = Duration::from_secs(2);
+        let client = SbiClient::new(config);
+        assert_eq!(client.get("/nx-test/v1/a").await.unwrap().status, 204);
+        // Many PINGs that are answered.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(client.get("/nx-test/v1/b").await.unwrap().status, 204);
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+
+        silent.store(1, Ordering::SeqCst);
+        let usable = || async { client.pool[0].lock().await.usable().is_some() };
+        for _ in 0..500 {
+            if !usable().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!usable().await, "the dead connection is still in the pool");
+        assert_eq!(client.get("/nx-test/v1/c").await.unwrap().status, 204);
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+    }
+
+    /// TS 29.500 §5.2.6: "A PING frame shall not be sent more often than every
+    /// 60 s on each path."
+    #[test]
+    fn a_ping_is_not_sent_more_often_than_every_minute_2926() {
+        let set = |secs| {
+            let config = SbiClientConfig::new("127.0.0.1", 1)
+                .with_ping(Duration::from_secs(secs), Duration::from_secs(3));
+            (
+                config.ping_interval.as_secs(),
+                config.ping_timeout.as_secs(),
+            )
+        };
+        assert_eq!(set(0), (60, 3));
+        assert_eq!(set(59), (60, 3));
+        assert_eq!(set(61), (61, 3));
+        assert!(SbiClientConfig::default().ping_interval >= Duration::from_secs(60));
+    }
+
+    /// #2933: the clients that NFs build with `sbi_peer_client_config`.
+    #[tokio::test]
+    async fn a_peer_answer_is_bounded_without_further_settings_2933() {
+        use crate::context::PEER_MAX_RESPONSE_BODY as LIMIT;
+        let (_server, addr) =
+            crate::test_support::sbi_server_on_free_port(|req: SbiRequest| async move {
+                let size = LIMIT + usize::from(req.header.uri.ends_with("/over"));
+                let mut answer = SbiResponse::with_status(200);
+                answer.http.content = Some("x".repeat(size));
+                answer
+            })
+            .await;
+        let config = || {
+            let dev = crate::security::SbiProfile::Dev;
+            crate::security::sbi_client_config_for_profile("127.0.0.1", addr.port(), dev)
+        };
+        let client = SbiClient::new(config());
+        let most = client.get("/nx-test/v1/most").await.unwrap();
+        assert_eq!(most.http.content.map(|c| c.len()), Some(LIMIT));
+        let err = client.get("/nx-test/v1/over").await.unwrap_err();
+        assert!(matches!(err, SbiError::InvalidResponse(_)), "{err:?}");
+        let larger = SbiClient::new(config().with_max_response_body(LIMIT + 1));
+        let over = larger.get("/nx-test/v1/over").await.unwrap();
+        assert_eq!(over.http.content.map(|c| c.len()), Some(LIMIT + 1));
+        // The production profile has the same limit.
+        let production = crate::security::SbiProfile::Production;
+        let config = crate::security::sbi_client_config_for_profile("peer", 443, production);
+        assert_eq!(config.max_response_body, Some(LIMIT));
     }
 
     /// A body streamed in chunks with no size hint, so hyper sends no
