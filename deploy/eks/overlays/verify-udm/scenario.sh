@@ -12,8 +12,18 @@
 #                   callback of a subscriber to it does not answer.
 #   auth     #2787  The first UE is authenticated in two invented serving networks. Each result
 #                   is removed by its own ID only, and that of the other network stays.
+#   smdata   #2783  The session AMBR of the first UE is changed in the database: a subscriber to
+#            #2786  the sm-data of its DNN is notified, one to that of another DNN is not. The
+#                   sm-data of a DNN that is not subscribed is 404.
+#   consent  #3355  Without a consent of the first UE its uc-data is 404. A consent given in the
+#                   database is answered for its purpose, and it and its revocation are notified
+#                   to the subscribers to that purpose only.
 #   outage   #3163  Without a UDR the UE context in AMF data is 503, not 404. The UDR is stopped
 #                   for this and started again.
+#   key      #3201  With a wrong home network key in the UDM the first UE, which registers with a
+#                   SUCI of profile A, is rejected with 5GMM cause #90. With the right key it
+#                   registers on its own, without being started again. Up to 15 minutes: after
+#                   the fifth rejection the UE waits for T3502.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass.
@@ -23,7 +33,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="context events gpsi silent auth outage"
+CASES="context events gpsi silent auth smdata consent outage key"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
@@ -125,6 +135,62 @@ case_auth() {
   seen+=" again=$(auth_event auth-again "${id_a}" PUT "${a}")"
   [[ "${seen}" == "made=201,201 by the other ID=404 removed=204,204 again=404" ]]
 }
+# A subscriber to a change is an address that the PCF answers with 404. The UDM ends a
+# subscription that is answered so (TS 29.503 Table 6.1.5.2-3): it is gone once it was notified.
+watch_data() { # NAME DATA: an SDM subscription to DATA, its ID into $S/NAME.id
+  ask "$1" "/nudm-sdm/v2/${SUPI}/sdm-subscriptions" -X POST -H 'content-type: application/json' \
+    -d "{\"nfInstanceId\":\"5a4e8f2c-0000-4000-8000-000000002783\",\"callbackReference\":\"http://pcf:7777/verify/$1\",\"monitoredResourceUris\":[\"/nudm-sdm/v2/${SUPI}/$2\"]}" >/dev/null
+  get "$1" 'd["subscriptionId"]' >"${S}/$1.id"
+  [[ "$(cat "${S}/$1.id")" != none ]]
+}
+watched() { ask "$1-$2" "/nudm-sdm/v2/${SUPI}/sdm-subscriptions/$(cat "${S}/$1.id")" -X "$2" -H 'content-type: application/json' -d '{}'; }
+notified() { [[ "$(watched "$1" PATCH)" == 404 ]]; }
+told() { # NAME: whether the subscriber is notified within 60 s
+  wait_for 60 notified "$1" && printf 'notified' || printf 'not notified'
+}
+kept() { # NAME: whether the subscription is still there, and end it
+  [[ "$(watched "$1" DELETE)" == 204 ]] && printf 'not notified' || printf 'notified'
+}
+record() { # UPDATE: of the first UE in the database, JavaScript with its document in `s`
+  local pod
+  pod="$("${K[@]}" get pod -l app.kubernetes.io/name=mongodb -o jsonpath='{.items[0].metadata.name}')"
+  "${K[@]}" exec "${pod:-none}" -- mongosh --quiet nextgcore --eval "
+    const who = {imsi: '${SUPI#imsi-}'}, s = db.subscribers.findOne(who);
+    print('changed ' + db.subscribers.updateOne(who, $1).modifiedCount);" >"${S}/record.txt" 2>&1
+  grep -q '^changed 1$' "${S}/record.txt"
+}
+AMBR=slice.0.session.0.ambr.downlink.value
+case_smdata() {
+  local dnn rc=0
+  ask smdata "/nudm-sdm/v2/${SUPI}/sm-data" >/dev/null
+  dnn="$(get smdata 'list(d[0]["dnnConfigurations"])[0]')"
+  [[ "${dnn}" != none ]] || { seen="the first UE has no sm-data"; return 1; }
+  watch_data smdata-same "sm-data?dnn=${dnn}" && watch_data smdata-other "sm-data?dnn=verify-other" || { seen="no subscription"; return 1; }
+  record "{\$inc: {'${AMBR}': 1}}" || { seen="the database is not changed: $(tail -1 "${S}/record.txt")"; return 1; }
+  seen="this DNN: $(told smdata-same); another: $(kept smdata-other)"
+  record "{\$inc: {'${AMBR}': -1}}" || { seen+="; the AMBR is not back"; rc=1; }
+  seen+="; not subscribed: $(ask smdata-none "/nudm-sdm/v2/${SUPI}/sm-data?dnn=verify-other")"
+  [[ "${rc}" == 0 && "${seen}" == "this DNN: notified; another: not notified; not subscribed: 404" ]]
+}
+consent() { # NAME: the consent of the first UE for ANALYTICS
+  printf '%s' "$(ask "$1" "/nudm-sdm/v2/${SUPI}/uc-data?uc-purpose=ANALYTICS")"
+  [[ ! -s "${S}/$1.json" ]] || printf ' %s' "$(get "$1" 'd["userConsentPerPurposeList"]["ANALYTICS"]')"
+}
+case_consent() {
+  local rc=0
+  consent consent-before >"${S}/consent.txt"
+  seen="before: $(cut -c1-3 "${S}/consent.txt")"
+  watch_data consent-first 'uc-data?uc-purpose=ANALYTICS' && watch_data consent-other 'uc-data?uc-purpose=ENERGY' || { seen+=" no subscription"; return 1; }
+  record "{\$set: {user_consent: {ANALYTICS: 'CONSENT_GIVEN'}}}" || { seen+=" the database is not changed: $(tail -1 "${S}/record.txt")"; return 1; }
+  seen+="; given: $(told consent-first), $(consent consent-given)"
+  watch_data consent-second 'uc-data?uc-purpose=ANALYTICS' || seen+=" no subscription"
+  sleep "${VERIFY_SETTLE:-10}" # until the UDR has seen this subscription
+  record "{\$set: {user_consent: {ANALYTICS: 'CONSENT_NOT_GIVEN'}}}" || seen+=" not revoked"
+  seen+="; revoked: $(told consent-second), $(consent consent-revoked)"
+  seen+="; another purpose: $(kept consent-other)"
+  record '{$unset: {user_consent: 1}}' || { seen+="; the consent is not removed"; rc=1; }
+  [[ "${rc}" == 0 && "${seen}" == "before: 404; given: notified, 200 CONSENT_GIVEN; revoked: notified, 200 CONSENT_NOT_GIVEN; another purpose: not notified" ]]
+}
 case_outage() {
   local status
   gone() { [[ -z "$("${K[@]}" get pods -l app.kubernetes.io/name=udr -o name)" ]]; }
@@ -138,6 +204,52 @@ case_outage() {
 start_udr() {
   "${K[@]}" scale deployment/udr --replicas=1 >/dev/null && "${K[@]}" rollout status deployment/udr --timeout=180s >/dev/null
 }
+# The home network key pair of profile A in TS 33.501 Annex C.4.3: public test data.
+HN_PRIVATE=c53c22208b61860b06c62e5406a7b330c2b577aa5558981510d128247d38bd1d
+HN_PUBLIC=5a8d38864820197c3394b92613b20b91633cbd897119273bf8e4a6f4eec0a650
+patch_file() { # CONFIGMAP KEY FILE
+  "${K[@]}" patch configmap "$1" --type merge \
+    -p "$(python3 -c 'import json, sys; print(json.dumps({"data": {sys.argv[1]: open(sys.argv[2]).read()}}))' "$2" "$3")" >/dev/null
+}
+roll() { "${K[@]}" rollout restart "deployment/$1" >/dev/null && "${K[@]}" rollout status "deployment/$1" --timeout=180s >/dev/null; }
+udm_with() { patch_file nextgcore-configs udm.yaml "$1" && roll udm; }
+ue_with() { patch_file nextgsim-configs ue.yaml "$1" && roll ue; }
+ue_pod() { "${K[@]}" get pods -l app.kubernetes.io/name=ue -o jsonpath='{range .items[*]}{.metadata.name} {.status.containerStatuses[0].restartCount}{end}'; }
+ue_registered() {
+  local node
+  node="$("${K[@]}" exec deploy/ue -c ue -- nr-cli --dump 2>/dev/null | head -1 | tr -d '\r')"
+  "${K[@]}" exec deploy/ue -c ue -- nr-cli "${node:-none}" --exec status 2>/dev/null | grep -qE '^rm-state: "?RM-REGISTERED"?'
+}
+rejections() { # the causes with which the first UE was rejected
+  "${K[@]}" logs deploy/ue -c ue 2>/dev/null | sed -nE 's/.*Registration Reject: cause .*\(#([0-9]+)\).*/\1/p' | sort -un | xargs
+}
+rejected() { [[ -n "$(rejections)" ]]; }
+case_key() {
+  local cm pod early key='s|^( *key: ).*/curve25519-1\.key$|\1'
+  for cm in nextgcore-configs/udm nextgsim-configs/ue; do
+    "${K[@]}" get configmap "${cm%/*}" -o jsonpath="{.data.${cm#*/}\\.yaml}" >"${S}/${cm#*/}.yaml" || { seen="no ${cm#*/}.yaml"; return 1; }
+  done
+  sed -E "${key}\"${HN_PRIVATE}\"|" "${S}/udm.yaml" >"${S}/udm-right.yaml"
+  sed -E "${key}\"$(printf '42%.0s' {1..32})\"|" "${S}/udm.yaml" >"${S}/udm-wrong.yaml"
+  sed -E -e 's/^protection_scheme: .*/protection_scheme: 1/' -e 's/^home_network_public_key_id: .*/home_network_public_key_id: 1/' \
+    -e "s/^home_network_public_key: .*/home_network_public_key: [$(sed -E 's/(..)/0x\1, /g; s/, $//' <<<"${HN_PUBLIC}")]/" \
+    "${S}/ue.yaml" >"${S}/ue-profile-a.yaml"
+  grep -q "${HN_PRIVATE}" "${S}/udm-right.yaml" && grep -q '^home_network_public_key: \[0x5a, ' "${S}/ue-profile-a.yaml" \
+    || { seen="udm.yaml or ue.yaml has not the lines to change"; return 1; }
+  trap 'key_restore || say "the UDM and the first UE have not their configuration back"' EXIT
+  udm_with "${S}/udm-wrong.yaml" && ue_with "${S}/ue-profile-a.yaml" || { seen="the UDM or the first UE did not start"; return 1; }
+  pod="$(ue_pod)"
+  wait_for 180 rejected
+  ue_registered && early=yes || early=no
+  udm_with "${S}/udm-right.yaml" || { seen="the UDM did not start with the right key"; return 1; }
+  wait_for 900 ue_registered && seen="registered" || seen="not registered"
+  seen="wrong key: registered=${early} causes=$(rejections); right key: ${seen}"
+  [[ "$(ue_pod)" == "${pod}" ]] || seen+=", started again"
+  trap - EXIT
+  key_restore || { seen+="; the UDM and the first UE have not their configuration back"; return 1; }
+  [[ "${seen}" == "wrong key: registered=no causes=90; right key: registered" ]]
+}
+key_restore() { udm_with "${S}/udm.yaml" && ue_with "${S}/ue.yaml"; }
 
 : >"${S}/results.txt"
 failed=""

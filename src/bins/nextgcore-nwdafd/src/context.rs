@@ -1500,6 +1500,13 @@ impl NwdafContext {
         }
     }
 
+    /// Stop the collector: it does not subscribe again. What it had is returned (#2895).
+    pub fn disarm_nrf_collector(&self) -> Option<(NrfCollectorConfig, NrfStatusSubscription)> {
+        let config = self.nrf_collector_config.write().ok()?.take();
+        let subscription = self.nrf_status_subscription.write().ok()?.take();
+        config.zip(subscription)
+    }
+
     pub fn is_initialized(&self) -> bool {
         self.initialized.load(Ordering::SeqCst)
     }

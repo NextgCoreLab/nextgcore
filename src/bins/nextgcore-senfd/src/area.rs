@@ -126,12 +126,42 @@ impl Polygon {
         inside
     }
 
+    /// Whether `p` is inside and not on the boundary.
+    fn strictly_contains(&self, p: (f64, f64)) -> bool {
+        self.contains_point(p) && !self.edges().any(|(a, b)| on_segment(a, b, p))
+    }
+
     /// Whether `self` lies entirely within `outer` (boundaries may touch).
+    ///
+    /// The vertices and the edge crossings alone do not tell it for a concave
+    /// `outer`: an edge over a notch, from boundary to boundary, only touches (#3103).
     pub fn within(&self, outer: &Polygon) -> bool {
         self.points.iter().all(|p| outer.contains_point(*p))
             && !self
                 .edges()
                 .any(|(a, b)| outer.edges().any(|(c, d)| segments_cross(a, b, c, d)))
+            && self.edges().all(|(a, b)| outer.contains_edge(a, b))
+            && !outer.points.iter().any(|p| self.strictly_contains(*p))
+    }
+
+    /// Whether the segment `ab`, which has its ends in `self` and crosses no edge, is
+    /// in `self`. It can only leave at a vertex of `self`, so the middle of each piece
+    /// between these tells it.
+    fn contains_edge(&self, a: (f64, f64), b: (f64, f64)) -> bool {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let mut cuts: Vec<f64> = self
+            .points
+            .iter()
+            .filter(|p| on_segment(a, b, **p))
+            .map(|p| ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (dx * dx + dy * dy))
+            .filter(|t| (0.0..=1.0).contains(t))
+            .chain([0.0, 1.0])
+            .collect();
+        cuts.sort_by(f64::total_cmp);
+        cuts.windows(2).all(|w| {
+            let t = (w[0] + w[1]) / 2.0;
+            self.contains_point((a.0 + t * dx, a.1 + t * dy))
+        })
     }
 
     /// Whether `self` and `other` share any interior or boundary point.
@@ -287,6 +317,59 @@ mod tests {
             Polygon::from_geographic_area(&poly(&[(1.0, 8.0), (9.0, 8.0), (9.0, 9.0), (1.0, 9.0)]))
                 .unwrap();
         assert!(!bridge.within(&u), "the bridge crosses the notch");
+        // #3103: areas with every vertex on the outline of the U.
+        let area = |pts: &[(f64, f64)]| Polygon::from_geographic_area(&poly(pts)).unwrap();
+        for (notch, what) in [
+            (
+                area(&[(3.0, 3.0), (7.0, 3.0), (7.0, 10.0), (3.0, 10.0)]),
+                "the whole notch",
+            ),
+            (
+                area(&[(3.0, 5.0), (7.0, 5.0), (7.0, 8.0), (3.0, 8.0)]),
+                "a part of the notch",
+            ),
+            (
+                area(&[(3.0, 3.0), (7.0, 3.0), (3.0, 10.0)]),
+                "half of the notch",
+            ),
+            (
+                area(&[(0.0, 10.0), (0.0, 0.0), (10.0, 0.0), (10.0, 10.0)]),
+                "the square around the U",
+            ),
+            (
+                area(&[(0.0, 3.0), (10.0, 3.0), (10.0, 10.0), (0.0, 10.0)]),
+                "both arms and the notch",
+            ),
+        ] {
+            assert!(!notch.within(&u), "{what}");
+        }
+        for (part, what) in [
+            (u.clone(), "the U itself"),
+            (square(0.0, 0.0, 3.0), "a corner"),
+            (
+                area(&[(0.0, 0.0), (10.0, 0.0), (10.0, 3.0), (0.0, 3.0)]),
+                "the bar, along the bottom of the notch",
+            ),
+            (
+                area(&[(0.0, 3.0), (3.0, 3.0), (3.0, 10.0), (0.0, 10.0)]),
+                "one arm",
+            ),
+        ] {
+            assert!(part.within(&u), "{what}");
+        }
+        // The arms of this one touch in a point, so the notch is closed.
+        let ring = area(&[
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (5.0, 8.0),
+            (7.0, 3.0),
+            (3.0, 3.0),
+            (5.0, 8.0),
+            (0.0, 10.0),
+        ]);
+        let around = area(&[(2.0, 2.0), (8.0, 2.0), (5.0, 8.0)]);
+        assert!(!around.within(&ring), "around the closed notch");
         // Touching boundaries count as an overlap (a shared edge is shared area).
         let neighbour = square(10.0, 0.0, 5.0);
         assert!(neighbour.overlaps(&outer));

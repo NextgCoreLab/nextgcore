@@ -1292,17 +1292,34 @@ fn subscription_data_sub_covers(s: &StoredSub, ue_id: &str, changed_path: &str) 
     ue_ok && uri_match
 }
 
-/// The TS 29.505 §5.4.2.6 `DataChangeNotify` telling `sub` of `changes` (TS 29.571
-/// `ChangeItem`s) to `resource_id` of `ue_id`.
+/// The TS 29.505 §5.4.2.6 `DataChangeNotify` telling `sub` of what `changed` of `ue_id`:
+/// each resource with its changes (TS 29.571 `ChangeItem`s).
 ///
 /// Only the spec members are emitted: `ueId`, `originalCallbackReference` (only when
 /// the subscription carried a `callbackReference`) and `notifyItems` (udrd-11).
 pub fn data_change_notify(
     sub: &StoredSub,
     ue_id: &str,
-    resource_id: &str,
-    changes: Vec<Value>,
+    changed: Vec<(String, Vec<Value>)>,
 ) -> Value {
+    let items = changed
+        .into_iter()
+        .map(|(resource_id, changes)| notify_item(&resource_id, changes))
+        .collect();
+    let mut payload_map = serde_json::Map::new();
+    payload_map.insert("ueId".to_string(), Value::String(ue_id.to_string()));
+    if let Some(cb) = sub.body.get("callbackReference").and_then(Value::as_str) {
+        payload_map.insert(
+            "originalCallbackReference".to_string(),
+            serde_json::json!([cb]),
+        );
+    }
+    payload_map.insert("notifyItems".to_string(), Value::Array(items));
+    Value::Object(payload_map)
+}
+
+/// The TS 29.571 `NotifyItem` of `changes` to `resource_id`.
+fn notify_item(resource_id: &str, changes: Vec<Value>) -> Value {
     // #1797 / #1812 review: every value goes through `notified_value`, and a change
     // whose path names a key-material member is not told at all, so this path
     // carries no K, OPc or TOPc whatever the resource holds.
@@ -1332,22 +1349,7 @@ pub fn data_change_notify(
             Some(change)
         })
         .collect();
-    let mut payload_map = serde_json::Map::new();
-    payload_map.insert("ueId".to_string(), Value::String(ue_id.to_string()));
-    if let Some(cb) = sub.body.get("callbackReference").and_then(Value::as_str) {
-        payload_map.insert(
-            "originalCallbackReference".to_string(),
-            serde_json::json!([cb]),
-        );
-    }
-    payload_map.insert(
-        "notifyItems".to_string(),
-        serde_json::json!([{
-            "resourceId": resource_id,
-            "changes": changes
-        }]),
-    );
-    Value::Object(payload_map)
+    serde_json::json!({ "resourceId": resource_id, "changes": changes })
 }
 
 /// The TS 29.505 §5.4.2.6 `DataChangeNotify` telling `sub` that `changed_path` of
@@ -1408,18 +1410,38 @@ pub fn notify_subscription_data_change(ue_id: &str, changed_path: &str, new_valu
 }
 
 // ---------------------------------------------------------------------------
-// am-data change detection (#1775)
+// Change detection in provisioned data (#1775, #2783)
 // ---------------------------------------------------------------------------
 
-/// The doc collection holding, per subscription id, the am-data that subscription
-/// was last told of (#1775). Persisted with the rest of the store, so a change
-/// provisioned while the UDR was down is still reported after it restarts.
-pub const AM_DATA_NOTIFIED_COLLECTION: &str = "am-data-notified";
+/// The doc collection holding the data that a subscription was last told of (#1775), by
+/// [`notified_key`]. Persisted with the rest of the store, so a change provisioned while
+/// the UDR was down is still reported after it restarts.
+pub const DATA_NOTIFIED_COLLECTION: &str = "am-data-notified";
 
-/// The UDR resource of `supi`'s access and mobility subscription data (TS 29.505
-/// §5.2.2, `/subscription-data/{ueId}/provisioned-data/am-data`).
-pub fn am_data_path(supi: &str) -> String {
-    format!("/nudr-dr/v2/subscription-data/{supi}/provisioned-data/am-data")
+/// The provisioned data sets whose changes are reported (TS 29.505 §5.2.1).
+pub const WATCHED_DATA_SETS: [&str; 4] = [
+    "am-data",
+    "smf-selection-subscription-data",
+    "sm-data",
+    "uc-data",
+];
+
+/// The key in [`DATA_NOTIFIED_COLLECTION`] of `data_set` for subscription `sub_id`: the id
+/// alone for am-data, which was the only one before #2783.
+pub fn notified_key(sub_id: &str, data_set: &str) -> String {
+    match data_set {
+        "am-data" => sub_id.to_string(),
+        _ => format!("{sub_id}/{data_set}"),
+    }
+}
+
+/// The UDR resource of `data_set` of `supi` (TS 29.505 §5.2.1). The user consent is no
+/// child of `provisioned-data` (§5.2.51.2).
+pub fn provisioned_data_path(supi: &str, data_set: &str) -> String {
+    match data_set {
+        "uc-data" => format!("/nudr-dr/v2/subscription-data/{supi}/uc-data"),
+        _ => format!("/nudr-dr/v2/subscription-data/{supi}/provisioned-data/{data_set}"),
+    }
 }
 
 /// The UE a subscription-data subscription names: its `ueId`, else the
@@ -1441,15 +1463,21 @@ fn subscription_ue(s: &StoredSub) -> Option<String> {
         })
 }
 
-/// Every subscription-data subscription told of a change to its UE's am-data,
+/// The [`WATCHED_DATA_SETS`] of `ue` that subscription `s` is told of.
+pub fn watched_data_sets(s: &StoredSub, ue: &str) -> Vec<&'static str> {
+    let covers = |set: &&str| subscription_data_sub_covers(s, ue, &provisioned_data_path(ue, set));
+    WATCHED_DATA_SETS.into_iter().filter(covers).collect()
+}
+
+/// Every subscription-data subscription told of a change to its UE's provisioned data,
 /// with that UE (#1775). The provisioning watcher reads only these UEs' data.
-pub fn am_data_watchers() -> Vec<(String, StoredSub)> {
+pub fn provisioned_data_watchers() -> Vec<(String, StoredSub)> {
     let mut out: Vec<(String, StoredSub)> = store()
         .subs_matching(SubKind::SubscriptionData, |_| true)
         .into_iter()
         .filter_map(|s| {
             let ue = subscription_ue(&s)?;
-            subscription_data_sub_covers(&s, &ue, &am_data_path(&ue)).then_some((ue, s))
+            (!watched_data_sets(&s, &ue).is_empty()).then_some((ue, s))
         })
         .collect();
     out.sort_by(|a, b| a.1.id.cmp(&b.1.id));
@@ -1461,14 +1489,24 @@ fn pointer_token(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
 }
 
-/// The TS 29.571 `ChangeItem`s that take am-data `old` to `new`, one per top-level
+/// The TS 29.571 `ChangeItem`s that take a data set from `old` to `new`, one per top-level
 /// member that differs (#1775): `ADD` a member `old` lacks, `REMOVE` one `new` lacks,
 /// `REPLACE` one whose value changed. A member's value is carried whole, so an array
 /// such as `gpsis` is always replaced whole (TS 29.503 §5.2.2.5.2, TS 29.501 Annex
 /// E), and `origValue` is carried on `REPLACE` and `REMOVE`: §5.2.2.5.2 requires it
 /// when every element of an array was removed, and it lets the consumer detect that
-/// it holds something else (NOTE 1).
-pub fn am_data_changes(old: &Value, new: &Value) -> Vec<Value> {
+/// it holds something else (NOTE 1). A data set that is an array itself, as sm-data is,
+/// is replaced whole: the empty JSON pointer names all of it (#2783).
+pub fn provisioned_data_changes(old: &Value, new: &Value) -> Vec<Value> {
+    if old.is_array() || new.is_array() {
+        return if old == new {
+            Vec::new()
+        } else {
+            vec![serde_json::json!({
+                "op": "REPLACE", "path": "", "newValue": new, "origValue": old
+            })]
+        };
+    }
     let empty = serde_json::Map::new();
     let old = old.as_object().unwrap_or(&empty);
     let new = new.as_object().unwrap_or(&empty);
@@ -2093,16 +2131,16 @@ mod tests {
         {
             let s = UdrDataStore::with_state_path(&path);
             for i in 0..3 {
-                s.doc_put_deferred(AM_DATA_NOTIFIED_COLLECTION, &i.to_string(), json!({"i": i}));
+                s.doc_put_deferred(DATA_NOTIFIED_COLLECTION, &i.to_string(), json!({"i": i}));
             }
-            assert!(s.doc_remove_deferred(AM_DATA_NOTIFIED_COLLECTION, "0"));
+            assert!(s.doc_remove_deferred(DATA_NOTIFIED_COLLECTION, "0"));
             assert!(!path.exists(), "no snapshot per write");
             s.persist_now();
             assert!(path.exists());
         }
         let s = UdrDataStore::with_state_path(&path);
         assert_eq!(
-            s.doc_list(AM_DATA_NOTIFIED_COLLECTION)
+            s.doc_list(DATA_NOTIFIED_COLLECTION)
                 .into_iter()
                 .map(|(k, _)| k)
                 .collect::<Vec<_>>(),
@@ -2135,7 +2173,14 @@ mod tests {
             "x": {"encPermanentKey": "k-new", "deep": [{"encTopcKey": "t"}]},
             "encOpcKey": "o",
         });
-        let n = data_change_notify(&sub, supi, &am_data_path(supi), am_data_changes(&old, &new));
+        let n = data_change_notify(
+            &sub,
+            supi,
+            vec![(
+                provisioned_data_path(supi, "am-data"),
+                provisioned_data_changes(&old, &new),
+            )],
+        );
         let text = n.to_string();
         for key in KEY_MATERIAL_MEMBERS {
             assert!(!text.contains(key), "no key material: {key} in {text}");
@@ -2148,7 +2193,11 @@ mod tests {
         let auth = format!(
             "/nudr-dr/v2/subscription-data/{supi}/authentication-data/authentication-subscription"
         );
-        let n = data_change_notify(&sub, supi, &auth, am_data_changes(&old, &new));
+        let n = data_change_notify(
+            &sub,
+            supi,
+            vec![(auth, provisioned_data_changes(&old, &new))],
+        );
         let item = &n["notifyItems"][0]["changes"][0];
         assert!(item.get("newValue").is_none() && item.get("origValue").is_none());
     }

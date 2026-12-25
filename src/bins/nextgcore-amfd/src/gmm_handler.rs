@@ -533,6 +533,8 @@ pub mod payload_container_type {
     pub const SOR_TRANSPARENT_CONTAINER: u8 = 0x04;
     pub const UE_POLICY_CONTAINER: u8 = 0x05;
     pub const UE_PARAMETERS_UPDATE: u8 = 0x06;
+    /// "Location services message container" (TS 23.273 §6.3.1).
+    pub const LOCATION_SERVICES: u8 = 0x07;
     /// "SLPP message container" (TS 24.501 k00 §9.11.3.40, #557).
     pub const SLPP: u8 = 0x0c;
     pub const MULTIPLE_PAYLOADS: u8 = 0x0f;
@@ -573,6 +575,10 @@ pub enum UlTransportAction {
     /// container type and content to the LMF. On the SBI that is an
     /// N1MessageNotify with `n1MessageClass` "SLPP".
     ForwardSlppToLmf { slpp: Vec<u8> },
+    /// Location services message container (TS 24.501 §5.4.5.2.3 g, #3328): with routing
+    /// information it goes to that LMF, as an N1MessageNotify of the class "LCS". Without,
+    /// it is for the AMF's own location services application, which this AMF has not.
+    ForwardLcsToLmf { message: Vec<u8> },
     /// UE policy container (TS 24.501 Annex D, e.g. MANAGE UE POLICY COMPLETE /
     /// COMMAND REJECT): forward the uplink UE-policy message to the PCF over
     /// Namf `N1MessageNotify` (Wave-6 E6, TS 29.525 §4.2.2.2 delivery-result
@@ -655,6 +661,9 @@ pub fn handle_ul_nas_transport(
                 slpp: transport.payload_container.clone(),
             })
         }
+        payload_container_type::LOCATION_SERVICES => Ok(UlTransportAction::ForwardLcsToLmf {
+            message: transport.payload_container.clone(),
+        }),
         payload_container_type::UE_POLICY_CONTAINER => {
             // UE policy container (TS 24.501 Annex D): the uplink UE-policy
             // message (MANAGE UE POLICY COMPLETE / COMMAND REJECT / UE STATE

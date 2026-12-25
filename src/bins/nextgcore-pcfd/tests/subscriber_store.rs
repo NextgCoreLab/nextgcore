@@ -232,7 +232,8 @@ async fn start_pcfd(dir: &Scratch, db_uri: &str, one_worker: bool) -> Pcfd {
     })
     .await;
     Pcfd {
-        sbi: SbiClient::new(SbiClientConfig::new("127.0.0.1", nf.port())),
+        sbi: SbiClient::new(SbiClientConfig::new("127.0.0.1", nf.port()))
+            .without_overload_shedding(),
         metrics_port,
         _nf: nf,
     }

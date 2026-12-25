@@ -1619,6 +1619,8 @@ pub(crate) enum BindingOf {
     Context { sm_ref: String, smf: String },
     /// PDU session `psi` of the UE `supi`, as a status notification's URI names it.
     Session { supi: String, psi: u8 },
+    /// PDU session `psi` of the UE `ue` (AMF UE NGAP ID), which has no SUPI (#2730).
+    EmergencySession { ue: u64, psi: u8 },
 }
 
 struct SmContextBindings {
@@ -2028,6 +2030,10 @@ fn build_create_sm_context_request(
     // absent SUPI surfaces as a refused session rather than a phantom subscriber.
     if let Some(supi) = &identity.supi {
         obj.insert("supi".to_string(), serde_json::json!(supi));
+    }
+    // The UE of an emergency session can have no SUPI: its PEI stands for it (TS 23.502
+    // §4.3.2.2.1 step 3, TS 29.518 §6.1.3.2.2), here and in what the SMF sends back (#2730).
+    if let Some(ue) = identity.supi.as_ref().or(identity.pei.as_ref()) {
         // #540: `smContextStatusUri` is mandatory in SmContextCreateData (TS
         // 29.502 §6.1.6.2.2). Without it the SMF had no address for this AMF:
         // status notifications were skipped and -- what #540 found -- a
@@ -2036,7 +2042,7 @@ fn build_create_sm_context_request(
         obj.insert(
             "smContextStatusUri".to_string(),
             serde_json::json!(sm_context_status_uri(
-                supi,
+                ue,
                 pdu_session_id,
                 identity
                     .sm_context_status_key
@@ -4575,6 +4581,8 @@ pub async fn resolve_lmf_by_identification(lmf_identification: &str) -> Option<(
 pub enum LmfDefaultNotification {
     /// `N1_MESSAGES`, `n1MessageClass` "LPP" (TS 29.518 §5.2.2.3.5.3 step 1).
     N1Lpp,
+    /// `N1_MESSAGES`, `n1MessageClass` "LCS" (#3328).
+    N1Lcs,
     /// `N2_INFORMATION`, `n2InformationClass` "NRPPa" (TS 29.518 §5.2.2.3.6.3
     /// step 1).
     N2Nrppa,
@@ -4586,6 +4594,7 @@ impl LmfDefaultNotification {
     fn matches(self, subscription: &serde_json::Value) -> bool {
         let (kind, field, class) = match self {
             Self::N1Lpp => ("N1_MESSAGES", "n1MessageClass", "LPP"),
+            Self::N1Lcs => ("N1_MESSAGES", "n1MessageClass", "LCS"),
             Self::N2Nrppa => ("N2_INFORMATION", "n2InformationClass", "NRPPa"),
         };
         subscription
@@ -4978,7 +4987,8 @@ pub fn advertised_sbi_scheme() -> &'static str {
 }
 
 /// The absolute `smContextStatusUri` the AMF gives the SMF for PDU session
-/// `psi` of `supi` (#540, TS 29.502 §5.2.2.2.1). Routed by `namf_server` at
+/// `psi` of `supi`, or of the PEI of a UE without one (#540, #2730, TS 29.502
+/// §5.2.2.2.1). Routed by `namf_server` at
 /// `POST /namf-callback/v1/{supi}/{psi}/sm-context-status/{token}`, `token` being
 /// [`sm_context_status_token`] of the session (#1518); without one, the token-less
 /// `POST /namf-callback/v1/{supi}/sm-context-status/{psi}` of before #1518.
@@ -5153,6 +5163,11 @@ pub fn ue_policy_notification_uri(supi: &str, token: Option<&str>) -> String {
 
 /// Nudm_UECM_Registration (amf3gpp-access):
 /// PUT /nudm-uecm/v1/{supi}/registrations/amf-3gpp-access (TS 29.503 5.3.2.2.2)
+///
+/// `registration_type` is the 5GS registration type of the UE's registration, `None` when
+/// the UE does not register. For an initial one the UDM tells the old AMF to release the
+/// PDU sessions (TS 23.502 §4.2.2.2.2 step 14d, #2771). An emergency registration is an
+/// initial one too (TS 24.501 §5.5.1.2.2).
 pub async fn call_udm_uecm_registration(
     udm_host: &str,
     udm_port: u16,
@@ -5162,10 +5177,12 @@ pub async fn call_udm_uecm_registration(
     guami_plmn_mcc: &str,
     guami_plmn_mnc: &str,
     amf_id_hex: &str,
+    registration_type: Option<u8>,
 ) -> SbiResult<()> {
+    use crate::gmm_build::registration_type::{EMERGENCY, INITIAL};
     let client = peer_client(nextgcore_sbi::types::NfType::Udm, udm_host, udm_port);
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "amfInstanceId": amf_instance_id,
         // WSB-4: absolute URI (was relative) so udmd can POST the
         // DeregistrationNotification back (TS 29.503 §5.3.2.3.2).
@@ -5176,6 +5193,12 @@ pub async fn call_udm_uecm_registration(
         },
         "ratType": "NR"
     });
+    if matches!(registration_type, Some(INITIAL | EMERGENCY)) {
+        body["initialRegistrationInd"] = true.into();
+    }
+    if registration_type == Some(EMERGENCY) {
+        body["emergencyRegistrationInd"] = true.into();
+    }
 
     let path = format!("/nudm-uecm/v1/{supi}/registrations/amf-3gpp-access");
     let response = client
@@ -7310,6 +7333,7 @@ mod tests {
             "001",
             "01",
             "020040",
+            None,
         )
         .await
         .expect("registered");
@@ -9444,6 +9468,7 @@ mod body_cap_tests {
                 "001",
                 "01",
                 "020040",
+                None,
             )
             .await)
         })

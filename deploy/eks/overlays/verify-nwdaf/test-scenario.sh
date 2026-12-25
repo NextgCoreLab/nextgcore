@@ -23,7 +23,7 @@ the CPU usage), mean (no prediction, so no confidence), oracle (predicts any per
 (drops the threshold without notice), lenient (takes a subscription without a threshold),
 forgetful (has no evtReq in its answer),
 mixed (takes a period over the present), terse (does not show the filters),
-later (has no report in its answer), blind (never has data)."""
+later (has no report in its answer), last (has the last status only), blind (never has data)."""
 import json, os, sys
 STATE, BREAK = os.environ['STUB_STATE'], os.environ['STUB_BREAK']
 asked = int(open(STATE).read()) if os.path.exists(STATE) else 0
@@ -38,6 +38,10 @@ assert args[:6] == ['exec', 'deploy/nwdaf', '-c', 'nwdaf', '--', 'curl'], args
 def answer(status, body=None):
     print(json.dumps(body) if body else '')
     print(status)
+    sys.exit()
+if 'PATCH' in args:
+    assert args[-1] == 'https://nrf:7777/nnrf-nfm/v1/nf-instances/6b1d7e3c-0000-4000-8000-00000000fdaf'
+    assert json.loads(args[args.index('--data-raw') + 1])[0]['value'] == 'UNDISCOVERABLE'
     sys.exit()
 url = next(a for a in args if a.startswith('http://127.0.0.1:7777/'))
 if '/nnwdaf-eventssubscription/' in url:
@@ -64,6 +68,11 @@ if '/nnwdaf-eventssubscription/' in url:
     failed = {} if BREAK == 'silent' else {'failEventReports': [{'event': 'NF_LOAD', 'failureCode': 'UNAVAILABLE_DATA'}]}
     answer(201, {'subscriptionId': 'sub-1', **failed})
 query = dict(a.split('=', 1) for a in args if a.startswith(('event-', 'ana-req')))
+if 'nfInstanceIds' in query['event-filter']:
+    if BREAK == 'blind':
+        answer(204)
+    shares = {'statusUndiscoverable': 100} if BREAK == 'last' else {'statusRegistered': 97, 'statusUndiscoverable': 3}
+    answer(200, {'nfLoadLevelInfos': [{'nfStatus': shares}]})
 assert query['event-id'] == 'NF_LOAD' and json.loads(query['event-filter']) == {'nfTypes': ['AMF']}
 offset = json.loads(query['ana-req'])['offsetPeriod']
 if BREAK == 'blind' or asked < 3 or (offset > 3600 and BREAK != 'oracle'):
@@ -83,8 +92,8 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" \
     OUT="${T}/$1" POLL_SECONDS=0 "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 6 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
-for c in statistics prediction thresholds reporting scope immediate; do
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 7 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+for c in statistics prediction thresholds reporting scope immediate status; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -105,7 +114,8 @@ forgetful reporting
 mixed scope
 terse scope
 later immediate
-blind statistics prediction
+last status
+blind statistics prediction status
 FAULTS
 
 "${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
