@@ -107,6 +107,14 @@ pub enum DocRef<'a> {
     Doc(&'a str, &'a str),
 }
 
+/// The collection of the UsageMonData (TS 29.519 §5.2.6).
+const USAGE_MON: &str = "policy-usage-mon";
+
+/// The UE first, so that one UE's documents are independent of another's.
+fn usage_mon_key(supi: &str, id: &str) -> String {
+    format!("{supi}\u{1f}{id}")
+}
+
 /// Change the document at `key` while no other request can read or write the map
 /// (#2971). `change` gets the stored document and returns the new one; `Err` stores
 /// nothing. Returns the new document and whether it differs from the stored one.
@@ -552,6 +560,53 @@ impl UdrDataStore {
             .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
+    }
+
+    /// The `umData` of a UE's SmPolicyData (TS 29.519 §5.4.2.5): its UsageMonData by limit.
+    ///
+    /// Each is an individual resource, too (§5.2.6), and is stored as that. What an SM
+    /// policy document stored by an earlier release has of its own counts where there is no
+    /// such resource.
+    pub fn usage_mon(&self, supi: &str) -> serde_json::Map<String, Value> {
+        let own = self.policy_sm_get(supi).and_then(|mut d| {
+            let of_doc = d.get_mut("umData")?.take();
+            of_doc.as_object().cloned()
+        });
+        let mut all = own.unwrap_or_default();
+        let prefix = usage_mon_key(supi, "");
+        for ((collection, key), doc) in self.docs.read().expect("lock").iter() {
+            if collection != USAGE_MON {
+                continue;
+            }
+            if let Some(id) = key.strip_prefix(&prefix) {
+                all.insert(id.to_string(), doc.clone());
+            }
+        }
+        all
+    }
+
+    /// Store the UsageMonData `id` of a UE, or remove it. Whether there was one.
+    pub fn usage_mon_set(&self, supi: &str, id: &str, doc: Option<Value>) -> bool {
+        let key = usage_mon_key(supi, id);
+        let own = {
+            let mut map = self.policy_sm.write().expect("lock");
+            let of_doc = map.get_mut(supi).and_then(|d| d.get_mut("umData"));
+            let removed = of_doc
+                .and_then(Value::as_object_mut)
+                .and_then(|m| m.remove(id));
+            removed.is_some()
+        };
+        let stored = match doc {
+            Some(doc) => !self.doc_put(USAGE_MON, &key, doc),
+            None => {
+                let removed = self.doc_remove(USAGE_MON, &key).is_some();
+                if own && !removed {
+                    self.persist();
+                }
+                removed
+            }
+        };
+        stored || own
     }
 
     /// Remove every document in `collection` whose key starts with `prefix`.

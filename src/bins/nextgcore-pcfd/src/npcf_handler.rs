@@ -844,6 +844,7 @@ pub fn with_af_triggers(mut triggers: Vec<String>, sess: &PcfSess) -> Vec<String
         triggers.push("QOS_MONITORING".to_string());
     }
     sess.af_outcomes.add_trigger(&mut triggers);
+    crate::usage_mon::add_trigger(&mut triggers, sess);
     add_mac_trigger(&mut triggers, sess);
     let mut rules = sess.af_pcc_rules.iter();
     if rules.any(|r| r.qos_data.qnc == Some(true)) && !triggers.iter().any(|t| t == "QOS_NOTIF") {

@@ -755,6 +755,7 @@ pub async fn run() -> Result<()> {
     // #1877: BSF binding deregistrations that failed are retried until delivered.
     drop(crate::bsf_reconcile::spawn_reconciler());
     drop(crate::npcf_eventexposure::spawn_timer());
+    drop(crate::usage_mon::spawn());
 
     log::info!("SBI HTTP/2 server listening on {sbi_addr}");
 
@@ -1332,10 +1333,12 @@ const AM_FEATURE_UE_AMBR_AUTHORIZATION: u64 = 1 << 2;
 /// #1541: plus VPLMN-QoS-Control (feature 49), which bounds the decision by the
 /// SMF's `vplmnQos` ([`crate::vplmn_qos`]).
 /// #2221: plus QosMonitoring (feature 24), the `qosMonDecs` / `refQosMon` of
-/// [`crate::qos_mon`]. PacketDelayFailureReport (feature 73) is past 64 bits and
+/// [`crate::qos_mon`]. #2873: plus UMC (feature 5), the `umDecs` / `refUmData` of
+/// [`crate::usage_mon`]. PacketDelayFailureReport (feature 73) is past 64 bits and
 /// negotiated on its own ([`negotiate_sm_features`]).
 const PCF_SM_POLICY_SUPPORTED_FEATURES: u64 = 0x3
     | SM_FEATURE_PCSCF_RESTORATION_ENHANCEMENT
+    | crate::usage_mon::SM_FEATURE_UMC
     | crate::vplmn_qos::SM_FEATURE_VPLMN_QOS_CONTROL
     | crate::qos_mon::SM_FEATURE_QOS_MONITORING;
 /// TS 29.512 Table 5.8-1 feature 9, PCSCF-Restoration-Enhancement: bit 8, since
@@ -3785,7 +3788,7 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
                 );
                 Ok(None)
             } else {
-                sbi_path::pcf_udr_sm_policy_dnn_data(supi, sst, sd, dnn).await
+                Box::pin(crate::usage_mon::read_policy(supi, sst, sd, dnn)).await
             };
             let udr_dnn_data = match udr_read {
                 Ok(doc) => doc,
@@ -3848,6 +3851,14 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
             let mut decision = decision;
             sbi_path::apply_policy_dnn_charging(&mut decision.chg_decs, udr_dnn_data.as_ref());
             npcf_handler::add_mac_trigger(&mut decision.triggers, &sess);
+            crate::usage_mon::add_trigger(&mut decision.triggers, &sess);
+            let mut decision_maps = serde_json::json!({
+                "sessRules": decision.sess_rules,
+                "pccRules": decision.pcc_rules,
+                "qosDecs": decision.qos_decs,
+                "chgDecs": decision.chg_decs,
+                "traffContDecs": decision.traff_cont_decs,
+            });
             if let Ok(ctx) = pcf_self().read() {
                 ctx.sess_modify(sess.id, |stored| {
                     stored.policy_dnn_data = udr_dnn_data.clone();
@@ -3855,14 +3866,36 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
                     stored.authorised_session_data = session_data.clone();
                     // #2221: restated when a QoS monitoring policy adds QOS_MONITORING.
                     stored.policy_triggers = decision.triggers.clone();
-                    // #2315: the rules as the SMF is sent them, for its rule reports.
-                    stored.rule_status.hold(&mut serde_json::json!({
-                        "pccRules": decision.pcc_rules,
-                        "qosDecs": decision.qos_decs,
-                        "chgDecs": decision.chg_decs,
-                        "traffContDecs": decision.traff_cont_decs,
-                    }));
                 });
+            }
+            // #2873: with the session as it is stored now, which has what its limits are for.
+            crate::usage_mon::created(supi, sess.id);
+            if let Ok(ctx) = pcf_self().read() {
+                ctx.sess_modify(sess.id, |stored| {
+                    let whole = crate::usage_mon::Statement::Whole;
+                    let usage = stored.usage.clone();
+                    usage.state_in(&mut decision_maps, stored, whole);
+                    // #2315: the rules as the SMF is sent them, for its rule reports.
+                    let mut rules = decision_maps.clone();
+                    if let Some(rules) = rules.as_object_mut() {
+                        rules.remove("sessRules");
+                    }
+                    stored.rule_status.hold(&mut rules);
+                });
+            }
+            let mut answer = serde_json::json!({
+                "smPolicyId": sess.sm_policy_id,
+                "supi": supi,
+                "pduSessionId": pdu_session_id,
+                "policyCtrlReqTriggers": decision.triggers,
+                // TS 29.512 §5.8: negotiated (consumer ∩ producer) features,
+                // not an echo of the SMF-requested value (pcfd-05).
+                "suppFeat": negotiate_sm_features(
+                    policy_data.get("suppFeat").and_then(|v| v.as_str()),
+                ).0,
+            });
+            if let Some(answer) = answer.as_object_mut() {
+                crate::usage_mon::merge(decision_maps, answer);
             }
 
             SbiResponse::with_status(201)
@@ -3870,22 +3903,7 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
                     "Location",
                     format!("/npcf-smpolicycontrol/v1/sm-policies/{}", sess.sm_policy_id),
                 )
-                .with_json_body(&serde_json::json!({
-                    "smPolicyId": sess.sm_policy_id,
-                    "supi": supi,
-                    "pduSessionId": pdu_session_id,
-                    "sessRules": decision.sess_rules,
-                    "pccRules": decision.pcc_rules,
-                    "qosDecs": decision.qos_decs,
-                    "chgDecs": decision.chg_decs,
-                    "traffContDecs": decision.traff_cont_decs,
-                    "policyCtrlReqTriggers": decision.triggers,
-                    // TS 29.512 §5.8: negotiated (consumer ∩ producer) features,
-                    // not an echo of the SMF-requested value (pcfd-05).
-                    "suppFeat": negotiate_sm_features(
-                        policy_data.get("suppFeat").and_then(|v| v.as_str()),
-                    ).0,
-                }))
+                .with_json_body(&answer)
                 .unwrap_or_else(|_| SbiResponse::with_status(201))
         }
         None => send_bad_request("Failed to create SM policy", Some("CREATION_FAILED")),
@@ -3988,21 +4006,24 @@ pub async fn handle_sm_policy_get(sm_policy_id: &str, request: &SbiRequest) -> S
             if let Some(ref uri) = sess.notification_uri {
                 context_data.insert("notificationUri".to_string(), serde_json::json!(uri));
             }
+            let mut policy = serde_json::json!({
+                "smPolicyId": sess.sm_policy_id,
+                "sessRules": decision.sess_rules,
+                "pccRules": decision.pcc_rules,
+                "qosDecs": decision.qos_decs,
+                "chgDecs": decision.chg_decs,
+                "traffContDecs": decision.traff_cont_decs,
+                // And what its AF sessions need
+                // (`build_af_sm_policy_notification`).
+                "policyCtrlReqTriggers":
+                    npcf_handler::with_af_triggers(decision.triggers, &sess),
+            });
+            let whole = crate::usage_mon::Statement::Whole;
+            sess.usage.state_in(&mut policy, &sess, whole);
             SbiResponse::with_status(200)
                 .with_json_body(&serde_json::json!({
                     "context": serde_json::Value::Object(context_data),
-                    "policy": {
-                        "smPolicyId": sess.sm_policy_id,
-                        "sessRules": decision.sess_rules,
-                        "pccRules": decision.pcc_rules,
-                        "qosDecs": decision.qos_decs,
-                        "chgDecs": decision.chg_decs,
-                        "traffContDecs": decision.traff_cont_decs,
-                        // And what its AF sessions need
-                        // (`build_af_sm_policy_notification`).
-                        "policyCtrlReqTriggers":
-                            npcf_handler::with_af_triggers(decision.triggers, &sess),
-                    },
+                    "policy": policy,
                 }))
                 .unwrap_or_else(|_| SbiResponse::with_status(200))
         }
@@ -4041,6 +4062,12 @@ pub async fn handle_sm_policy_delete(sm_policy_id: &str, request: &SbiRequest) -
             // nothing, and an AF whose Delete races the notification finds no
             // app session (only its tombstone), so it never triggers an SM
             // policy update toward an SMF that is deleting the policy.
+            // #2873: the usage is counted while the session is there.
+            let last_report = Box::pin(crate::usage_mon::last_report(
+                &sess,
+                request.http.content.as_deref(),
+            ));
+            let usage = last_report.await;
             let removed = ctx
                 .read()
                 .ok()
@@ -4051,6 +4078,9 @@ pub async fn handle_sm_policy_delete(sm_policy_id: &str, request: &SbiRequest) -
                     Some("POLICY_NOT_FOUND"),
                 );
             };
+            if let Some(usage) = usage {
+                crate::usage_mon::ended(usage);
+            }
             // Deregister the BSF binding (best-effort), once.
             let binding_id = removed_sess.binding.id.clone().unwrap_or_default();
             sbi_path::pcf_sess_deregister_bsf_binding(binding_id);
@@ -4310,57 +4340,75 @@ impl PoliciesOfUe {
     }
 }
 
-/// Re-read each session's SmPolicyDnnData, scoped to its own slice and DNN, and
-/// re-authorise the sessions whose data changed (#299, TS 29.512 §4.2.3.2).
+/// Re-read each session's SmPolicyData, scoped to its own slice and DNN, and
+/// re-authorise the sessions whose data changed (#299, TS 29.512 §4.2.3.2), or whose usage
+/// limits did (#2873).
 async fn reauthorise_sm_sessions(
     udr: &sbi_path::DiscoveredEndpoint,
     ue_id: &str,
     sessions: Vec<crate::context::PcfSess>,
 ) -> usize {
-    let mut reauthorised = 0usize;
+    if sessions.is_empty() {
+        return 0;
+    }
+    let read = reread_sm_policies(udr, ue_id, sessions);
+    let (mut changed, usage) = crate::usage_mon::reread(ue_id, read).await;
+    changed.extend(usage);
+    // The existing leg (TS 29.512 §4.2.3.2). The SMF's `handle_sm_policy_notify`
+    // consumes it, so nothing is needed on that side.
+    let sent = changed.into_iter();
+    sent.filter(|id| sbi_path::pcf_sbi_send_smpolicycontrol_update_notify(*id))
+        .count()
+}
+
+/// Store the new SmPolicyDnnData of `sessions`. Returns those whose data changed, and an
+/// SmPolicyData that was read, for what is in it for the UE: `None` when a read failed.
+async fn reread_sm_policies(
+    udr: &sbi_path::DiscoveredEndpoint,
+    ue_id: &str,
+    sessions: Vec<crate::context::PcfSess>,
+) -> (std::collections::BTreeSet<u64>, Option<serde_json::Value>) {
+    let mut changed = std::collections::BTreeSet::new();
+    let mut of_ue = Some(serde_json::Value::Null);
     for sess in sessions {
         let dnn = sess.dnn.clone().unwrap_or_else(|| "internet".to_string());
+        let (sst, sd) = (sess.s_nssai.sst, sess.s_nssai.sd);
         // Scoped to THIS session's slice and DNN (see `handle_policy_data_change_notify`).
-        let fresh = match sbi_path::pcf_udr_sm_policy_dnn_data_from(
-            udr,
-            ue_id,
-            sess.s_nssai.sst,
-            sess.s_nssai.sd,
-            &dnn,
-        )
-        .await
-        {
+        let read = sbi_path::pcf_udr_sm_policy_from(udr, ue_id, sst, sd, &dnn);
+        let policy = match read.await {
             Ok(v) => v,
             Err(e) => {
                 // A failed read is NOT "nothing provisioned": treating it as one would
                 // erase what the session holds and re-authorise it with the local
                 // default, i.e. revert the subscriber on a transient error.
                 log::warn!(
-                    "Policy-data change for {ue_id}: re-reading session {} (dnn={dnn}) \
-                     failed: {e}. It keeps the policy it was authorised with.",
+                    "Policy-data change: re-reading session {} (dnn={dnn}) failed: {e}. It \
+                     keeps the policy it was authorised with.",
                     sess.id
                 );
+                of_ue = None;
                 continue;
             }
         };
+        let fresh = policy
+            .as_ref()
+            .and_then(|p| sbi_path::extract_sm_policy_dnn_data(p, &dnn));
+        if let (Some(of_ue), Some(policy)) = (&mut of_ue, policy) {
+            *of_ue = policy;
+        }
         if fresh == sess.policy_dnn_data {
             log::debug!(
-                "Policy-data change for {ue_id}: session {} (dnn={dnn}, sst={}) unchanged",
+                "Policy-data change for {ue_id}: session {} (dnn={dnn}, sst={sst}) unchanged",
                 sess.id,
-                sess.s_nssai.sst
             );
             continue;
         }
         if let Ok(ctx) = pcf_self().read() {
             ctx.sess_modify(sess.id, |stored| stored.policy_dnn_data = fresh);
         }
-        // The existing leg (TS 29.512 §4.2.3.2). The SMF's `handle_sm_policy_notify`
-        // consumes it, so nothing is needed on that side.
-        if sbi_path::pcf_sbi_send_smpolicycontrol_update_notify(sess.id) {
-            reauthorised += 1;
-        }
+        changed.insert(sess.id);
     }
-    reauthorised
+    (changed, of_ue)
 }
 
 /// How long a PCF-initiated re-evaluation waits for one UDR read: the bound the
@@ -4629,6 +4677,13 @@ pub async fn handle_sm_policy_update_notify(
                 sess.psi
             );
 
+            // #2873: TS 29.512 §4.2.4.10, before anything is changed by a request that is
+            // refused.
+            let usage_reports = match crate::usage_allowance::reports(&update_data) {
+                Ok(reports) => reports,
+                Err(why) => return send_bad_request(&why, Some("OPTIONAL_IE_INCORRECT")),
+            };
+
             // #2221: TS 29.512 §4.2.4.24, the SMF reporting QoS monitoring results.
             // They go on to the AFs whose policy they are for (TS 29.514 §4.2.5.14).
             if triggers.iter().any(|t| t == "QOS_MONITORING") {
@@ -4761,10 +4816,23 @@ pub async fn handle_sm_policy_update_notify(
                 crate::af_events::allocation_reported(sess.id, &triggers, &reports);
             }
 
-            // An update that only reports is answered with an empty decision: it changes
+            let mut usage = serde_json::json!({});
+            if !usage_reports.is_empty() {
+                let rules = Box::pin(crate::usage_mon::reported(&sess, usage_reports)).await;
+                usage = serde_json::json!({ "smPolicyDecision": rules });
+                if let Ok(context) = ctx.read() {
+                    context.sess_modify(sess.id, |stored| {
+                        sbi_path::hold_reported_rules(stored, &mut usage)
+                    });
+                }
+                usage = usage["smPolicyDecision"].take();
+            }
+
+            // An update that only reports is answered without any other decision: it changes
             // no policy, and the SMF applies the answer as a delta (§4.2.6.1).
-            const REPORTS: [&str; 3] = ["SUCC_RES_ALLO", "QOS_MONITORING", "QOS_NOTIF"];
-            const MEMBERS: [&str; 4] = [
+            const REPORTS: [&str; 4] = ["SUCC_RES_ALLO", "QOS_MONITORING", "QOS_NOTIF", "US_RE"];
+            const MEMBERS: [&str; 5] = [
+                "accuUsageReports",
                 "repPolicyCtrlReqTriggers",
                 "ruleReports",
                 "qosMonReports",
@@ -4776,7 +4844,7 @@ pub async fn handle_sm_policy_update_notify(
                 && members.all(|(k, _)| MEMBERS.contains(&k.as_str()))
             {
                 return SbiResponse::with_status(200)
-                    .with_json_body(&serde_json::json!({}))
+                    .with_json_body(&usage)
                     .unwrap_or_else(|_| SbiResponse::with_status(200));
             }
 
@@ -5057,6 +5125,7 @@ pub async fn handle_sm_policy_update_notify(
                 answer["smPolicyDecision"].as_object().cloned(),
             ) {
                 b.extend(d);
+                crate::usage_mon::merge(usage, b);
             }
             SbiResponse::with_status(200)
                 .with_json_body(&body)
@@ -18990,3 +19059,7 @@ mod ue_rules_tests;
 #[cfg(test)]
 #[path = "pc_event_tests.rs"]
 mod pc_event_tests;
+
+#[cfg(test)]
+#[path = "usage_mon_tests.rs"]
+mod usage_mon_tests;

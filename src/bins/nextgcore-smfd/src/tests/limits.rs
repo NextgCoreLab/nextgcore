@@ -57,7 +57,7 @@ async fn subscribers_who_left_do_not_count_3258() {
                 assert_eq!(resp.status, 201, "UE {n}");
                 assert_eq!(ues(), before + 1);
                 let r = reference(&resp);
-                let released = release_context(&r, None).await;
+                let released = release_context(&r, Release::Requested).await;
                 assert!(released.status < 300, "{}", released.status);
             }
             1 => {
@@ -92,7 +92,7 @@ async fn subscribers_who_left_do_not_count_3258() {
         String::from_utf8_lossy(c.http.content.as_deref().unwrap_or("").as_bytes()).into_owned();
     assert!(body.contains("INSUFFICIENT_RESOURCES"), "{body}");
     assert_eq!((ues(), refused()), (before + 2, count + 1.0));
-    release_context(&reference(&a), None).await;
+    release_context(&reference(&a), Release::Requested).await;
     assert_eq!(made(2).await.status, 201, "the place of the first");
     side_effects_settled().await;
     srv.stop().await.ok();

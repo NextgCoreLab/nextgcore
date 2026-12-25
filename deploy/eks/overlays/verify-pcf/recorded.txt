@@ -101,3 +101,9 @@ policy-array before earlier=204 updates=0+0
 policy-array now both=204 updates=1+1
 policy-array now deleted=204 updates=2+1
 policy-array now earlier=204 updates=2+2
+usage-limit before first=none second=none
+usage-limit before report=200 next=none saved=none
+usage-limit before delete=204 saved=none other=none
+usage-limit now first=800000000 second=400000000
+usage-limit now report=200 next=200000000 saved=400000000
+usage-limit now delete=204 saved=0 other=DISABLED

@@ -1931,6 +1931,9 @@ pub struct PolicyBinding {
     /// `{ref}/sdm-notify/{token}`. Its own token, not the PCF's: the UDM and the PCF
     /// each hold only their own URI.
     pub sdm_notify_token: Option<nextgcore_sbi::callback_auth::CallbackToken>,
+    /// The token in the Nudm_UECM `deregCallbackUri` (#2777, TS 29.503 §6.2.6.2.7).
+    /// `None`: none was handed out.
+    pub dereg_notify_token: Option<nextgcore_sbi::callback_auth::CallbackToken>,
     /// The network-triggered paging in progress for this session (#1631, TS 23.502
     /// §4.2.3.3 step 3a), from the N1N2MessageTransfer the AMF answered 202
     /// ATTEMPTING_TO_REACH_UE until the user plane is activated, deactivated, or the
@@ -2045,6 +2048,8 @@ pub enum SessionCallback {
     SmPolicyNotify,
     /// Nudm_SDM_Notification (TS 29.503 §5.2.2.5.2).
     SdmNotify,
+    /// Nudm_UECM_DeregistrationNotification (TS 29.503 §5.3.2.3.2), #2777.
+    DeregNotify,
     /// Namf_Communication N1N2TransferFailure notification (TS 29.518 §5.2.2.3.2),
     /// #1631: the `n1n2FailureTxfNotifURI` of a paging transfer.
     N1n2TransferFailure,
@@ -2080,6 +2085,12 @@ impl PolicyBinding {
         let held = match kind {
             SessionCallback::SmPolicyNotify => &self.sm_policy_notify_token,
             SessionCallback::SdmNotify => &self.sdm_notify_token,
+            SessionCallback::DeregNotify => {
+                return presented.is_some_and(|token| {
+                    let held = self.dereg_notify_token.as_ref();
+                    held.is_some_and(|held| held.matches(token))
+                });
+            }
             // #1631: no token-less form was ever handed out.
             // The token-less form is matched by the DNS context, in the handler.
             SessionCallback::EasdfDnsReport => {
@@ -2166,6 +2177,7 @@ impl PolicyBinding {
             callback_tokens: false,
             sm_policy_notify_token: None,
             sdm_notify_token: None,
+            dereg_notify_token: None,
             network_paging: None,
             release_command: None,
             emergency: false,

@@ -273,7 +273,21 @@ done < <(grep -vE '^(#|$)' "${here}/cases.txt" | awk '$2 !~ /^(prins|recovery-.*
 for c in get post direct other-cert wrong-ca token-plmn origin-plmn; do has "${c}" "${NRF}"; done
 for c in redirect-307 redirect-308 multipart; do has "${c}" "${UDM}"; done
 for c in direct other-cert wrong-ca token-plmn origin-plmn multipart.after; do has "${c}" "${VIA}"; done
-for c in direct other-cert wrong-ca multipart.after; do lacks "${c}" Authorization "${ORIGIN}"; done
+for c in direct other-cert wrong-ca multipart.after; do lacks "${c}" "${ORIGIN}"; done
+# The consumer's token: the same one, and signed with the key that the NRF gets.
+own="$(sed -n 's/^Authorization: Bearer //p' "${A}/get.args")"
+[[ "${own}" == eyJ*.*.* ]] && ok "a token" || nok "the token of get"
+for c in post direct register origin-plmn telescopic multipart.after; do has "${c}" "Authorization: Bearer ${own}"; done
+[[ "$(grep -c '^Authorization' "${A}/token-plmn.args")" == 1 ]] && ok "one token in token-plmn" || nok "tokens in token-plmn"
+python3 - "$(cat "${T}/pki/token")" "$(cat "${T}/pki/sepp-home/nrf-token.key")" <<'PY' && ok "the token of pki.sh" || nok "the token of pki.sh"
+import base64, json, sys
+token, key = sys.argv[1:]
+dec = lambda s: base64.urlsafe_b64decode(s + '=' * (-len(s) % 4))
+head, claims, signature = map(dec, token.split('.'))
+assert len(key) == 64 and int(key, 16) and len(signature) == 64
+assert json.loads(claims)['sub'].endswith('06') and json.loads(claims)['iss'].endswith('02')
+PY
+has register PUT
 lacks post "${VIA}"
 lacks token-plmn "${ORIGIN}"
 has origin-plmn "${ORIGIN}: 002-02"
@@ -281,7 +295,6 @@ for c in scp-named scp-plmn; do lacks "${c}" 3gpp-Sbi-Target-apiRoot; done
 has scp-named '3gpp-Sbi-Scp-apiRoot: https://udm.5gc.mnc070.mcc999.3gppnetwork.org:7444'
 has scp-plmn '3gpp-Sbi-Discovery-target-plmn-list: [{"mcc":"999","mnc":"70"}]'
 has telescopic '3gpp-Sbi-Target-apiRoot: https://nrf--5gc--mnc070--mcc999--3gppnetwork--org--p7443.sepp.5gc.mnc001.mcc001.3gppnetwork.org'
-lacks origin-plmn Authorization
 claims="$(sed -n 's/^Authorization: Bearer [^.]*\.\([^.]*\)\..*/\1/p' "${A}/token-plmn.args" \
   | python3 -c 'import base64, json, sys; t = sys.stdin.read().strip(); print(json.loads(base64.urlsafe_b64decode(t + "=" * (-len(t) % 4)))["consumerPlmnId"])')"
 [[ "${claims}" == "{'mcc': '002', 'mnc': '02'}" ]] && ok "the token is of 002-02" || nok "the token: ${claims}"

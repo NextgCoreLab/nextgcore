@@ -50,3 +50,6 @@ am-policy gone=204 rfsp=2 pras=null triggers=null
 policy-array both=204 updates=1\+1
 policy-array deleted=204 updates=2\+1
 policy-array earlier=204 updates=2\+2
+usage-limit first=800000000 second=400000000
+usage-limit report=200 next=200000000 saved=400000000
+usage-limit delete=204 saved=0 other=DISABLED
