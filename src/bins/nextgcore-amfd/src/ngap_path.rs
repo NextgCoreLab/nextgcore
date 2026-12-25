@@ -203,12 +203,12 @@ impl NgapTransport {
         }
     }
 
-    /// What the limits of the SCTP server have turned away; the kernel backend has none.
+    /// What the limits of the SCTP server have turned away.
     fn refusals(&self) -> nextgcore_sctp::Refusals {
         match self {
             Self::Userspace(s) => s.refusals(),
             #[cfg(feature = "kernel-sctp")]
-            Self::Kernel(_) => Default::default(),
+            Self::Kernel(s) => s.refusals(),
         }
     }
 

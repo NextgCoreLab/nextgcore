@@ -248,3 +248,152 @@ fn the_notification_types_are_the_kernels() {
     assert_eq!(SCTP_PEER_ADDR_CHANGE, 0x8002);
     assert_eq!(SCTP_SHUTDOWN_EVENT, 0x8005);
 }
+
+/// A client that connected to `server`, and its association there.
+async fn connect(
+    server: &KernelSctpServer,
+    rx: &mut mpsc::UnboundedReceiver<ServerEvent>,
+) -> (Arc<KernelSctpSocket>, u64) {
+    let addr = server.local_addr();
+    let client = tokio::task::spawn_blocking(move || KernelSctpSocket::client(addr, None))
+        .await
+        .unwrap()
+        .expect("client connect");
+    match next_event(rx).await {
+        ServerEvent::NewAssociation { association_id, .. } => (Arc::new(client), association_id),
+        other => panic!("expected NewAssociation, got {other:?}"),
+    }
+}
+
+async fn listen() -> (KernelSctpServer, mpsc::UnboundedReceiver<ServerEvent>) {
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let mut server = KernelSctpServer::bind(bind, SctpServerConfig::default())
+        .await
+        .expect("bind");
+    let (tx, rx) = mpsc::unbounded_channel();
+    server.set_event_sender(tx);
+    (server, rx)
+}
+
+/// The next `count` messages of `client`; fewer when its association is lost, which the
+/// `bool` says.
+async fn read(client: &Arc<KernelSctpSocket>, count: usize) -> (Vec<Vec<u8>>, bool) {
+    let client = Arc::clone(client);
+    let reading = tokio::task::spawn_blocking(move || {
+        let (mut all, mut buf) = (Vec::new(), vec![0u8; 16_384]);
+        while all.len() < count {
+            match client.recv_msg(&mut buf) {
+                Ok((n, _, flags)) if flags & MSG_NOTIFICATION != 0 => {
+                    let field = |at: usize| u16::from_ne_bytes([buf[at], buf[at + 1]]);
+                    let lost = nextgcore_sctp::kernel::SCTP_COMM_LOST;
+                    if n >= 10 && field(0) == 0x8001 && field(8) == lost {
+                        return (all, true);
+                    }
+                }
+                Ok((0, ..)) | Err(_) => return (all, false),
+                Ok((n, ..)) => all.push(buf[..n].to_vec()),
+            }
+        }
+        (all, false)
+    });
+    timeout(Duration::from_secs(20), reading)
+        .await
+        .expect("the client got them in time")
+        .unwrap()
+}
+
+/// #2675: a peer that keeps its association up and never reads does not hold the others. The
+/// messages for it wait up to a limit, and then its association is aborted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_does_not_read_holds_no_other_2675() {
+    let (mut server, mut rx) = listen().await;
+    let (hung, hung_id) = connect(&server, &mut rx).await;
+    let (good, good_id) = connect(&server, &mut rx).await;
+
+    let mut sent = 0u32;
+    loop {
+        let sending = server.send(hung_id, 0, &[7; 8_000]);
+        let answer = timeout(Duration::from_secs(1), sending).await;
+        if answer.expect("send does not wait").is_err() {
+            break;
+        }
+        sent += 1;
+        assert!(sent < 5_000, "no limit");
+        if sent.is_multiple_of(100) {
+            let started = std::time::Instant::now();
+            server.send(good_id, 1, &sent.to_be_bytes()).await.unwrap();
+            assert_eq!(read(&good, 1).await.0, [sent.to_be_bytes()]);
+            assert!(started.elapsed() < Duration::from_secs(1));
+        }
+    }
+    assert!(sent > 100, "{sent} messages: the other one was asked");
+    match next_event(&mut rx).await {
+        ServerEvent::AssociationClosed {
+            association_id,
+            reason,
+        } => {
+            assert_eq!(association_id, hung_id);
+            assert!(reason.contains("octets waiting"), "{reason}");
+        }
+        other => panic!("expected AssociationClosed, got {other:?}"),
+    }
+    assert_eq!(server.refusals().not_reading, 1);
+    assert_eq!(server.num_associations(), 1);
+    assert!(server.send(hung_id, 0, b"more").await.is_err());
+    let (_, aborted) = read(&hung, usize::MAX).await;
+    assert!(aborted, "an ABORT, not a SHUTDOWN");
+
+    server.send(good_id, 0, b"still here").await.unwrap();
+    assert_eq!(read(&good, 1).await.0, [b"still here"]);
+}
+
+/// #2675: a peer that reads late gets everything, in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_reads_late_loses_nothing_2675() {
+    const MESSAGES: u32 = 1_500;
+    let (mut server, mut rx) = listen().await;
+    let (client, id) = connect(&server, &mut rx).await;
+    for n in 0..MESSAGES {
+        let mut message = vec![0; 1_000];
+        message[..4].copy_from_slice(&n.to_be_bytes());
+        server.send(id, 0, &message).await.expect("send");
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (all, _) = read(&client, MESSAGES as usize).await;
+    let order: Vec<u32> = all
+        .iter()
+        .map(|m| u32::from_be_bytes(m[..4].try_into().unwrap()))
+        .collect();
+    assert_eq!(order, (0..MESSAGES).collect::<Vec<_>>());
+    assert_eq!(server.refusals().not_reading, 0);
+}
+
+/// #2676: a message ends the wait of the server's owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_ends_the_wait_2676() {
+    use nextgcore_sctp::RecvOutcome;
+    let (mut server, mut rx) = listen().await;
+    let (client, _) = connect(&server, &mut rx).await;
+    let long = Duration::from_secs(10);
+    let started = std::time::Instant::now();
+    let connected = server.recv_or_wake(long, std::future::pending()).await;
+    assert_eq!(connected.unwrap(), RecvOutcome::Data, "the association");
+    let nothing = server.recv(Duration::from_millis(50)).await;
+    assert!(!nothing.unwrap(), "each event once");
+
+    let sending = tokio::task::spawn_blocking(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        client.send(b"uplink", NGAP_PPID, 0).expect("client send");
+        client
+    });
+    let received = server.recv_or_wake(long, std::future::pending()).await;
+    assert_eq!(received.unwrap(), RecvOutcome::Data);
+    assert!(started.elapsed() < long / 2, "{:?}", started.elapsed());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ServerEvent::DataReceived { .. })
+    ));
+    let woken = server.recv_or_wake(long, std::future::ready(())).await;
+    assert_eq!(woken.unwrap(), RecvOutcome::Woken);
+    drop(sending.await.unwrap());
+}

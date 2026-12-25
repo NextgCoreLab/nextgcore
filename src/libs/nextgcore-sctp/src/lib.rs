@@ -47,6 +47,9 @@ pub mod kernel_server;
 #[cfg(all(feature = "kernel", feature = "sctp-proto"))]
 pub use kernel_server::{Admission, KernelSctpServer, Refusal};
 
+#[cfg(any(test, all(feature = "kernel", feature = "sctp-proto")))]
+mod outbound;
+
 /// #1142: the answer to an out-of-the-blue packet (RFC 9260 §8.4).
 pub mod ootb;
 
