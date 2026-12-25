@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub mod handover;
+pub mod registration;
 
 /// PIN Element type (TS 23.542 5.2)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

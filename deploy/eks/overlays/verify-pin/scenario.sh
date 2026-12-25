@@ -11,6 +11,7 @@
 #                    activated again with a new expiration time. One without is deleted.
 #   handover  #3368  The PEMC gives its role to a plain element that can take it. One that
 #                    cannot is refused, and so is a UE that does not manage the PIN.
+#   update    #3372  A gateway changes its address and keeps its role; another UE gets 403.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. The requests are sent in the pod of the PIN server.
@@ -18,7 +19,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="join gateway silent expiry handover"
+CASES="join gateway silent expiry handover update"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 WAIT="${VERIFY_WAIT_S:-15}"
@@ -140,6 +141,20 @@ handover() {
   want "${a%% *} $(field successorPineId <<<"${a}")" "200 ${able}" "the hand-over"
   want "$(of_pin "${owner}" "${p}" primaryPemcId)" "${able}" "the primary PEMC after the hand-over"
   seen="a plain element that can manage the PIN is its PEMC on request, others are refused"
+}
+
+update() {
+  local owner="verify-${RUN}-update" p gate a
+  p="$(pin "${owner}" ',"allowedUeIds":["verify-friend"]')"
+  gate="$(element "${owner}" "${p}" GATEWAY | field elementId)"
+  a="$(ask verify-friend PATCH "pins/${p}/elements/${gate}" '{"port":5999}')"
+  want "${a%% *} $(field cause <<<"${a}")" "403 PEMC_REQUIRES_OWNER" "an update by another UE"
+  a="$(ask "${owner}" PATCH "pins/${p}/elements/${gate}" '{"pineAddress":"192.0.2.99","port":5998}')"
+  want "${a%% *}" 200 "the update"
+  a="$(ask "${owner}" GET "pins/${p}/elements/${gate}" '{}')"
+  want "$(field pineAddress <<<"${a}") $(field port <<<"${a}")" "192.0.2.99 5998" "the address after it"
+  want "$(of_pin "${owner}" "${p}" defaultPegcId)" "${gate}" "the default gateway after it"
+  seen="a gateway has its new address and is still the default, another UE cannot change it"
 }
 
 "${K[@]}" rollout status deployment/pin --timeout=180s >/dev/null || die "pin did not become ready"

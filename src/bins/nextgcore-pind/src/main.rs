@@ -73,6 +73,7 @@ fn trust_caller_supi_header() -> bool {
 }
 
 mod context;
+mod element_update;
 mod notify;
 mod role_change;
 
@@ -523,8 +524,10 @@ async fn pin_sbi_request_handler(request: SbiRequest) -> SbiResponse {
             "GET" => handle_element_discover(pin_id, &request).await,
             _ => send_method_not_allowed(method, "pins/{id}/elements"),
         },
-        ["pinapp", "v1", "pins", _pin_id, "elements", element_id] => match method {
+        ["pinapp", "v1", "pins", pin_id, "elements", element_id] => match method {
             "GET" => handle_element_get(element_id, &request).await,
+            // #3372: a new address, port or capability (§8.4.2.2.7).
+            "PATCH" => element_update::handle(pin_id, element_id, &request).await,
             "DELETE" => handle_element_deregister(element_id, &request).await,
             _ => send_method_not_allowed(method, "pins/{id}/elements/{eid}"),
         },
@@ -630,6 +633,31 @@ fn pin_json(pin: &PersonalIotNetwork) -> serde_json::Value {
         "heartbeatTimer": pin.heartbeat_timer,
         "notificationUri": pin.notification_uri,
         "allowedUeIds": pin.allowed_ue_ids,
+    })
+}
+
+/// An element as itself, the owner of its PIN and the PEMCs read it.
+fn element_json(e: &PinElement) -> serde_json::Value {
+    serde_json::json!({
+                    "elementId": e.element_id,
+                    "pinClientId": e.pin_client_id,
+                    "elementType": format!("{:?}", e.element_type),
+                    "role": format!("{:?}", e.role),
+                    "pinId": e.pin_id,
+                    "capabilities": e.capabilities,
+                    "status": format!("{:?}", e.status),
+                    "available": e.is_available(),
+                    "gatewayId": e.gateway_id,
+                    "relayPath": e.relay_path,
+                    "pineAddress": e.pine_address,
+                    "port": e.port,
+                    "macAddress": e.mac_address,
+                    "vendorName": e.vendor_name,
+                    "deviceDescription": e.device_description,
+                    "pemcRank": e.pemc_rank.map(|r| format!("{r:?}")),
+                    "pegcRank": e.pegc_rank.map(|r| format!("{r:?}")),
+                    "heartbeatTimer": e.heartbeat_timer,
+                    "lastHeartbeat": e.last_heartbeat,
     })
 }
 
@@ -1132,27 +1160,7 @@ async fn handle_element_get(element_id: &str, request: &SbiRequest) -> SbiRespon
 
     match elem {
         Some(e) => SbiResponse::with_status(200)
-            .with_json_body(&serde_json::json!({
-                "elementId": e.element_id,
-                "pinClientId": e.pin_client_id,
-                "elementType": format!("{:?}", e.element_type),
-                "role": format!("{:?}", e.role),
-                "pinId": e.pin_id,
-                "capabilities": e.capabilities,
-                "status": format!("{:?}", e.status),
-                "available": e.is_available(),
-                "gatewayId": e.gateway_id,
-                "relayPath": e.relay_path,
-                "pineAddress": e.pine_address,
-                "port": e.port,
-                "macAddress": e.mac_address,
-                "vendorName": e.vendor_name,
-                "deviceDescription": e.device_description,
-                "pemcRank": e.pemc_rank.map(|r| format!("{r:?}")),
-                "pegcRank": e.pegc_rank.map(|r| format!("{r:?}")),
-                "heartbeatTimer": e.heartbeat_timer,
-                "lastHeartbeat": e.last_heartbeat,
-            }))
+            .with_json_body(&element_json(&e))
             .unwrap_or_else(|_| SbiResponse::with_status(200)),
         None => send_not_found(
             &format!("Element {element_id} not found"),
@@ -1345,6 +1353,8 @@ mod tests {
     use nextgcore_sbi::message::SbiRequest;
     use std::sync::Mutex;
 
+    /// #3372
+    mod element_update;
     /// #3368
     mod role_change;
 

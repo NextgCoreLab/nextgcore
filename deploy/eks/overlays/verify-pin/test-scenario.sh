@@ -21,7 +21,8 @@ cat >"${T}/bin/kubectl" <<'STUB'
 each request. STUB_BREAK: rollout, or a fault: open (anybody joins), keeps-gateway (a removed
 one stays the default of other PINs), reaps-all (every silent element is gone), no-takeover,
 deletes-valid (an expired PIN is deleted though valid), never-expires, takes-role (anybody
-changes the PEMC), any-successor (one that cannot manage too), keeps-role (200, no change)."""
+changes the PEMC), any-successor (one that cannot manage too), keeps-role (200, no change), any-update (anybody
+changes an element), new-element (an update registers another element)."""
 import json, os, sys
 BREAK, STATE = os.environ['STUB_BREAK'], os.environ['STUB_STATE']
 assert sys.argv[1:3] == ['-n', 't'], sys.argv
@@ -104,7 +105,7 @@ if len(path) == 3:
         answer(409, {'cause': 'PIN_NOT_ACTIVE'})
     i = new('pe')
     p['e'][i] = {'type': body['elementType'], 'seen': now, 'available': True, 'host': caller,
-                 'can': body['capabilities']}
+                 'can': body['capabilities'], 'pineAddress': body['pineAddress'], 'port': body['port']}
     settle()
     answer(201, {'elementId': i})
 e = p['e'][path[3]]
@@ -112,6 +113,15 @@ if method == 'DELETE':
     del p['e'][path[3]]
     settle()
     answer(204)
+if method == 'PATCH':
+    if caller not in (p['owner'], e['host']) and BREAK != 'any-update':
+        answer(403, {'cause': 'PEMC_REQUIRES_OWNER'})
+    if BREAK == 'new-element':
+        e = p['e'][new('pe')] = p['e'].pop(path[3]) | {'seen': now}
+        p['e'][path[3]] = e | {'type': 'ELEMENT'}
+        p['defaultPegcId'] = list(p['e'])[-2]
+    p['e'][path[3]].update(body)
+    answer(200, e)
 if path[4:] == ['heartbeat']:
     e['seen'] = now
     answer(200, {})
@@ -124,8 +134,8 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" VERIFY_RUN=1 STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 5 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
-for c in join gateway silent expiry handover; do
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 6 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+for c in join gateway silent expiry handover update; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -144,6 +154,8 @@ never-expires expiry
 takes-role handover
 any-successor handover
 keeps-role handover
+any-update update
+new-element update
 FAULTS
 
 "${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
