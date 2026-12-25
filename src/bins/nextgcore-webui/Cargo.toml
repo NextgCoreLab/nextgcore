@@ -34,5 +34,8 @@ tokio-rustls.workspace = true
 rustls-pemfile.workspace = true
 hyper-util.workspace = true
 
+[dev-dependencies]
+nextgcore-dbi = { workspace = true, features = ["test-helpers"] }
+
 [lints]
 workspace = true

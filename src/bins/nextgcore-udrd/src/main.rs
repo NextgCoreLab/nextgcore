@@ -1436,6 +1436,17 @@ fn store_error_is_outage(e: &nextgcore_dbi::DbiError) -> bool {
     )
 }
 
+/// The detail for a failed write: `failed`, but when the store gave no answer in time that
+/// the result is not known (#2930).
+fn store_write_failure<'a>(e: &nextgcore_dbi::DbiError, failed: &'a str) -> &'a str {
+    match e {
+        nextgcore_dbi::DbiError::Timeout(_) => {
+            "The subscriber store did not answer in time; the change may have been stored"
+        }
+        _ => failed,
+    }
+}
+
 /// #1534: `500 SYSTEM_FAILURE` (TS 29.500 Table 5.2.7.2-1) for a store outage. A
 /// 404 would tell the consumer the user does not exist (TS 29.504 Table
 /// 6.1.7.3-1 `USER_NOT_FOUND`), and a UDM / AUSF would reject the UE rather than
@@ -1799,7 +1810,7 @@ async fn handle_auth_data(
                     send_error(
                         500,
                         "Internal Server Error",
-                        "Failed to provision authentication subscription",
+                        store_write_failure(&e, "Failed to provision authentication subscription"),
                         Some("SYSTEM_FAILURE"),
                     )
                 }
@@ -1990,7 +2001,7 @@ async fn handle_auth_data(
                         return send_error(
                             500,
                             "Internal Server Error",
-                            "Failed to store the patched sequence number",
+                            store_write_failure(&e, "Failed to store the patched sequence number"),
                             Some("SYSTEM_FAILURE"),
                         );
                     }
@@ -12865,6 +12876,8 @@ mod tests_store_read_failure_1534 {
         for e in [
             DbiError::NotInitialized,
             DbiError::Retry,
+            DbiError::Timeout(std::time::Duration::from_secs(2)),
+            DbiError::Busy,
             DbiError::NoDbUri,
             DbiError::ParseError("decode".into()),
             DbiError::MongoDb(nextgcore_dbi::mongodb::error::Error::custom(

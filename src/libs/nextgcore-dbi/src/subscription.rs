@@ -8,6 +8,7 @@ use nextgcore_crypt::milenage::milenage_opc;
 use serde::{Deserialize, Serialize};
 
 use crate::mongoc::{get_subscriber_collection, DbiError, DbiResult};
+use crate::store::run_blocking;
 use crate::types::*;
 
 /// Authentication information from database
@@ -447,13 +448,7 @@ pub async fn nextgcore_dbi_provision_auth_info_async(
     supi: String,
     p: NextgcoreDbiAuthProvision,
 ) -> DbiResult<bool> {
-    tokio::task::spawn_blocking(move || nextgcore_dbi_provision_auth_info(&supi, &p))
-        .await
-        .unwrap_or_else(|e| {
-            Err(DbiError::ParseError(format!(
-                "spawn_blocking panicked: {e}"
-            )))
-        })
+    run_blocking(move || nextgcore_dbi_provision_auth_info(&supi, &p)).await
 }
 
 /// Update MME information for a subscriber
@@ -684,31 +679,19 @@ pub(crate) fn parse_subscription_document(document: &Document) -> NextgcoreSubsc
 // stalls every other task on the thread (DANGER-ZONES B1: `nextgcore_mongoc()`
 // reaches 18 modules).
 //
-// These wrappers offload the blocking call to `tokio::task::spawn_blocking`,
+// These wrappers offload the blocking call with `run_blocking`,
 // mirroring `nextgcore_dbi_init_async` in mongoc.rs. They take owned `String` args so
 // the closure is `'static`. Async call sites should prefer these; the sync
 // versions remain for non-async contexts (FSM handlers, tests, EPC paths).
 
 /// Async, non-blocking wrapper for [`nextgcore_dbi_auth_info`].
 pub async fn nextgcore_dbi_auth_info_async(supi: String) -> DbiResult<NextgcoreDbiAuthInfo> {
-    tokio::task::spawn_blocking(move || nextgcore_dbi_auth_info(&supi))
-        .await
-        .unwrap_or_else(|e| {
-            Err(DbiError::ParseError(format!(
-                "spawn_blocking panicked: {e}"
-            )))
-        })
+    run_blocking(move || nextgcore_dbi_auth_info(&supi)).await
 }
 
 /// Async, non-blocking wrapper for [`nextgcore_dbi_update_sqn`].
 pub async fn nextgcore_dbi_update_sqn_async(supi: String, sqn: u64) -> DbiResult<()> {
-    tokio::task::spawn_blocking(move || nextgcore_dbi_update_sqn(&supi, sqn))
-        .await
-        .unwrap_or_else(|e| {
-            Err(DbiError::ParseError(format!(
-                "spawn_blocking panicked: {e}"
-            )))
-        })
+    run_blocking(move || nextgcore_dbi_update_sqn(&supi, sqn)).await
 }
 
 /// Async, non-blocking wrapper for [`nextgcore_dbi_update_sqn_since`].
@@ -717,74 +700,38 @@ pub async fn nextgcore_dbi_update_sqn_since_async(
     read: u64,
     sqn: u64,
 ) -> DbiResult<bool> {
-    tokio::task::spawn_blocking(move || nextgcore_dbi_update_sqn_since(&supi, read, sqn))
-        .await
-        .unwrap_or_else(|e| {
-            Err(DbiError::ParseError(format!(
-                "spawn_blocking panicked: {e}"
-            )))
-        })
+    run_blocking(move || nextgcore_dbi_update_sqn_since(&supi, read, sqn)).await
 }
 
 /// Async, non-blocking wrapper for [`nextgcore_dbi_increment_sqn`].
 pub async fn nextgcore_dbi_increment_sqn_async(supi: String) -> DbiResult<()> {
-    tokio::task::spawn_blocking(move || nextgcore_dbi_increment_sqn(&supi))
-        .await
-        .unwrap_or_else(|e| {
-            Err(DbiError::ParseError(format!(
-                "spawn_blocking panicked: {e}"
-            )))
-        })
+    run_blocking(move || nextgcore_dbi_increment_sqn(&supi)).await
 }
 
 /// Async, non-blocking wrapper for [`nextgcore_dbi_update_imeisv`].
 pub async fn nextgcore_dbi_update_imeisv_async(supi: String, imeisv: String) -> DbiResult<()> {
-    tokio::task::spawn_blocking(move || nextgcore_dbi_update_imeisv(&supi, &imeisv))
-        .await
-        .unwrap_or_else(|e| {
-            Err(DbiError::ParseError(format!(
-                "spawn_blocking panicked: {e}"
-            )))
-        })
+    run_blocking(move || nextgcore_dbi_update_imeisv(&supi, &imeisv)).await
 }
 
 /// Async, non-blocking wrapper for [`nextgcore_dbi_subscription_data`].
 pub async fn nextgcore_dbi_subscription_data_async(
     supi: String,
 ) -> DbiResult<NextgcoreSubscriptionData> {
-    tokio::task::spawn_blocking(move || nextgcore_dbi_subscription_data(&supi))
-        .await
-        .unwrap_or_else(|e| {
-            Err(DbiError::ParseError(format!(
-                "spawn_blocking panicked: {e}"
-            )))
-        })
+    run_blocking(move || nextgcore_dbi_subscription_data(&supi)).await
 }
 
 /// Async, non-blocking wrapper for [`nextgcore_dbi_subscription_data_5g`].
 pub async fn nextgcore_dbi_subscription_data_5g_async(
     supi: String,
 ) -> DbiResult<NextgcoreSubscriptionData> {
-    tokio::task::spawn_blocking(move || nextgcore_dbi_subscription_data_5g(&supi))
-        .await
-        .unwrap_or_else(|e| {
-            Err(DbiError::ParseError(format!(
-                "spawn_blocking panicked: {e}"
-            )))
-        })
+    run_blocking(move || nextgcore_dbi_subscription_data_5g(&supi)).await
 }
 
 /// Async, non-blocking wrapper for [`nextgcore_dbi_policy_subscription`].
 pub async fn nextgcore_dbi_policy_subscription_async(
     supi: String,
 ) -> DbiResult<NextgcoreSubscriptionData> {
-    tokio::task::spawn_blocking(move || nextgcore_dbi_policy_subscription(&supi))
-        .await
-        .unwrap_or_else(|e| {
-            Err(DbiError::ParseError(format!(
-                "spawn_blocking panicked: {e}"
-            )))
-        })
+    run_blocking(move || nextgcore_dbi_policy_subscription(&supi)).await
 }
 
 /// The subscriber document's External Identifiers (nextgsim#480).

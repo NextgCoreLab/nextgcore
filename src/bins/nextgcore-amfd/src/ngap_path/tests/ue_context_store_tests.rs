@@ -15,6 +15,9 @@ use super::super::ue_context_store::{
 use super::*;
 use std::sync::Arc;
 
+mod hang;
+mod mongo;
+
 const SLICE_SD: u32 = 0x00_0686;
 
 /// A registered UE under `id` with a real NAS security context (NIA2/NEA2, keys,
@@ -484,15 +487,15 @@ async fn pre_2309_record(
     store_now(&mut before).await;
     let rec = backend.get(supi).expect("the registered UE is stored");
     crash(&mut before, old_id);
-    let mut doc = mongodb::bson::to_document(&rec).expect("encodes");
+    let mut doc = nextgcore_dbi::mongodb::bson::to_document(&rec).expect("encodes");
     for session in doc.get_array_mut("sessions").expect("sessions") {
-        let mongodb::bson::Bson::Document(session) = session else {
+        let nextgcore_dbi::mongodb::bson::Bson::Document(session) = session else {
             panic!("a session document: {session:?}");
         };
         assert!(session.remove("smf_instance").is_some());
         assert!(session.remove("smf_shared").is_some());
     }
-    mongodb::bson::from_document(doc).expect("a pre-#2309 record decodes")
+    nextgcore_dbi::mongodb::bson::from_document(doc).expect("a pre-#2309 record decodes")
 }
 
 /// #2312: the AMF restores `rec` from its store, as `amf_ngap_open` does, and the UE
@@ -1742,8 +1745,8 @@ async fn a_record_round_trips_through_bson_and_debug_shows_no_keys() {
     store_now(&mut server).await;
     crash(&mut server, 6_860_501);
     let rec = backend.get("imsi-001010000686501").expect("stored");
-    let bson = mongodb::bson::to_bson(&rec).expect("encodes");
-    let back: StoredUeContext = mongodb::bson::from_bson(bson).expect("decodes");
+    let bson = nextgcore_dbi::mongodb::bson::to_bson(&rec).expect("encodes");
+    let back: StoredUeContext = nextgcore_dbi::mongodb::bson::from_bson(bson).expect("decodes");
     assert!(back == rec, "BSON round trip");
     let shown = format!("{rec:?}");
     assert!(
@@ -1753,14 +1756,23 @@ async fn a_record_round_trips_through_bson_and_debug_shows_no_keys() {
 }
 
 /// **#686 across a real MongoDB.** Put, load (by instance) and delete through
-/// [`super::super::ue_context_store::MongoBackend`]. Ignored: needs `NEXTG_TEST_MONGO_URI`,
-/// for example a `mongo:6.0` container on a private bridge.
+/// [`super::super::ue_context_store::MongoBackend`], in the MongoDB at
+/// `NEXTG_TEST_MONGO_URI`, else in a `mongo:6.0` container. Without docker it is skipped,
+/// except where `NEXTGCORE_DOCKER_REQUIRED` is set (CI).
 #[test]
-#[ignore = "needs a MongoDB at NEXTG_TEST_MONGO_URI"]
 fn the_mongodb_backend_stores_loads_and_deletes() {
     use super::super::ue_context_store::MongoBackend;
-    let uri = std::env::var("NEXTG_TEST_MONGO_URI").expect("NEXTG_TEST_MONGO_URI");
-    let backend = MongoBackend::connect(&uri).expect("connects");
+    let container = match std::env::var("NEXTG_TEST_MONGO_URI") {
+        Ok(uri) => mongo::Mongo::at(uri),
+        Err(_) => match mongo::Mongo::start() {
+            Some(container) => container,
+            None => return,
+        },
+    };
+    let uri = container.uri.clone();
+    let backend = (0..60)
+        .find_map(|_| MongoBackend::connect(&uri).ok())
+        .expect("connects");
     let rec = StoredUeContext {
         version: RECORD_VERSION,
         amf_instance_id: "00000000-0000-4000-8000-0000006860aa".to_string(),
@@ -1835,6 +1847,21 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
     let loaded = backend.load(&rec.amf_instance_id).expect("load");
     assert_eq!(loaded.len(), 1);
     assert!(loaded[0] == changed, "the replaced record");
+    // #3164: a write or delete that is done late changes nothing.
+    backend.next_write_is_late();
+    assert_eq!(
+        backend.put(&rec),
+        Ok(Written::Stored),
+        "a newer one is there"
+    );
+    backend.next_write_is_late();
+    backend.delete(&rec.supi, &rec.amf_instance_id).unwrap();
+    let loaded = backend.load(&rec.amf_instance_id).expect("load");
+    assert!(loaded[0] == changed, "the newer record stays");
+    // The next process of this AMF replaces it, whatever its own count.
+    let restarted = MongoBackend::connect(&uri).expect("connects");
+    assert_eq!(restarted.put(&changed), Ok(Written::Stored));
+    assert_eq!(restarted.load(&rec.amf_instance_id).unwrap().len(), 1);
     assert!(backend
         .load("00000000-0000-4000-8000-0000006860bb")
         .expect("load other")
@@ -1885,6 +1912,40 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
     );
     backend.delete(&rec.supi, PEER).expect("delete");
     assert!(backend.load(PEER).expect("load").is_empty());
+    // What is done late does not bring the UE back, not from the process before either.
+    assert_eq!(restarted.put(&changed), Ok(Written::Stored), "deleted here");
+    restarted
+        .delete(&rec.supi, &rec.amf_instance_id)
+        .expect("delete");
+    for late in [&restarted, &backend] {
+        late.next_write_is_late();
+        late.put(&rec).expect("a tombstone is there");
+        assert_eq!(late.owner(&rec.supi), Ok(None));
+    }
+    assert!(backend.take_over(s_tmsi, PEER).expect("lookup").is_none());
+    let (mut theirs, mut long) = (
+        changed.clone(),
+        MongoBackend::connect(&uri).expect("connects"),
+    );
+    theirs.amf_instance_id = PEER.to_string();
+    long.runs_for_long();
+    assert_eq!(long.put(&theirs), Ok(Written::Stored), "another AMF");
+    assert_eq!(restarted.put(&changed), Ok(Written::Lost));
+    long.delete(&rec.supi, PEER).expect("delete");
+    assert_eq!(long.owner(&rec.supi), Ok(None));
+    assert_eq!(restarted.put(&changed), Ok(Written::Stored), "back again");
+
+    // The counter of the runs is lost. The next process still replaces the record.
+    let runs = nextgcore_dbi::Store::connect(&uri).expect("connects");
+    let runs = runs.collection("amf_ue_context_runs");
+    let lost = runs.delete_one(nextgcore_dbi::mongodb::bson::doc! { "_id": "runs" });
+    assert_eq!(lost.expect("deleted").deleted_count, 1);
+    let next = MongoBackend::connect(&uri).expect("connects");
+    let mut newer = changed.clone();
+    newer.security.dl_count += 1;
+    assert_eq!(next.put(&newer), Ok(Written::Stored));
+    let held = next.load(&rec.amf_instance_id).expect("load");
+    assert_eq!(held[0].security.dl_count, newer.security.dl_count);
 }
 
 /// Only a 5G-GUTI of a served GUAMI can bring its UE back to this AMF: a record whose
@@ -3135,10 +3196,10 @@ async fn a_restored_ue_keeps_the_time_its_location_was_acquired() {
     );
     crash(&mut after, corrupt_id);
 
-    let mut legacy = mongodb::bson::to_document(&rec).expect("encodes");
+    let mut legacy = nextgcore_dbi::mongodb::bson::to_document(&rec).expect("encodes");
     assert!(legacy.remove("location_timestamp").is_some());
-    let old: StoredUeContext =
-        mongodb::bson::from_document(legacy).expect("a record without the field decodes");
+    let old: StoredUeContext = nextgcore_dbi::mongodb::bson::from_document(legacy)
+        .expect("a record without the field decodes");
     assert_eq!(old.location_timestamp, 0, "age unknown");
 }
 

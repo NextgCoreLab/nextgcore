@@ -225,23 +225,28 @@ pub fn apply_action_with_previous(
 /// which no test harness in this tree provides.
 pub fn read_current_view() -> Result<HashMap<String, SubscriberView>, String> {
     use nextgcore_dbi::mongodb::bson::doc;
-    use nextgcore_dbi::{mongoc::get_subscriber_collection, nextgcore_dbi_subscription_data};
+    use nextgcore_dbi::{
+        mongoc::get_subscriber_collection, nextgcore_dbi_subscription_data, DbiError,
+    };
 
     let collection = get_subscriber_collection().map_err(|e| e.to_string())?;
     // Only subscribers with a serving MME: one with no MME has nobody to notify, so
     // fetching it would cost a query per poll for a change that can never be sent.
     let cursor = collection
-        .find(doc! { "mme_host": { "$exists": true, "$ne": "" } }, None)
+        .find(doc! { "mme_host": { "$exists": true, "$ne": "" } })
         .map_err(|e| e.to_string())?;
 
     let mut view = HashMap::new();
     for doc in cursor {
         let doc = match doc {
             Ok(d) => d,
-            Err(e) => {
+            Err(DbiError::Bson(e)) => {
                 log::warn!("subscriber watch: skipping unreadable document: {e}");
                 continue;
             }
+            // The rest was not read. Without them in the view, each one would look
+            // deleted and get a Cancel Location.
+            Err(e) => return Err(e.to_string()),
         };
         let Ok(imsi) = doc.get_str("imsi") else {
             continue;
@@ -250,6 +255,9 @@ pub fn read_current_view() -> Result<HashMap<String, SubscriberView>, String> {
         let supi = format!("imsi-{imsi}");
         let fingerprint = match nextgcore_dbi_subscription_data(&supi) {
             Ok(db) => fingerprint_subscription(&db),
+            Err(e @ (DbiError::Timeout(_) | DbiError::Busy | DbiError::MongoDb(_))) => {
+                return Err(e.to_string())
+            }
             Err(e) => {
                 log::warn!("subscriber watch: [{imsi}] subscription unreadable: {e}");
                 continue;
