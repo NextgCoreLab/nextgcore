@@ -538,6 +538,52 @@ impl SliceQuota {
         }
     }
 
+    /// The numbers to report of this slice as `s_nssai` (TS 29.536
+    /// §6.2.6.2.5, #3001): for each access type in `filter`; without one, for each
+    /// access type when admission control is configured per access type, else for
+    /// all together.
+    pub fn statuses(&self, s_nssai: &SNssai, filter: Option<AccessSet>) -> Vec<SliceStatus> {
+        let per_access = self.access_types != AccessSet::all()
+            || [
+                self.max_ues_3gpp,
+                self.max_ues_n3gpp,
+                self.max_pdu_3gpp,
+                self.max_pdu_n3gpp,
+            ]
+            .iter()
+            .any(Option::is_some);
+        // The spec's 0..100 integer of current/max.
+        let percent = |count: u64, max: u64| (count * 100).checked_div(max).unwrap_or(0).min(100);
+        let status = |access: Option<AccessType>| {
+            let (num_ues, num_pdu) = match access {
+                Some(access) => (
+                    self.current_ues_access(access),
+                    self.current_pdu_access(access),
+                ),
+                None => (self.current_ues(), self.current_pdu_sessions()),
+            };
+            let limit = |own: Option<u64>, all: u64| own.map_or(all, |own| own.min(all));
+            let own_ues = access.and_then(|a| self.max_ues_for(a));
+            let own_pdu = access.and_then(|a| self.max_pdu_for(a));
+            SliceStatus {
+                s_nssai: s_nssai.clone(),
+                access,
+                num_ues,
+                perc_ues: percent(num_ues, limit(own_ues, self.max_ues)),
+                num_pdu,
+                perc_pdu: percent(num_pdu, limit(own_pdu, self.max_pdu_sessions)),
+            }
+        };
+        if filter.is_none() && !per_access {
+            return vec![status(None)];
+        }
+        [AccessType::ThreeGpp, AccessType::NonThreeGpp]
+            .into_iter()
+            .filter(|a| self.access_types.contains(*a) && filter.is_none_or(|f| f.contains(*a)))
+            .map(|a| status(Some(a)))
+            .collect()
+    }
+
     /// Get UE utilization percentage
     pub fn ue_utilization(&self) -> f64 {
         if self.max_ues == 0 {
@@ -568,7 +614,7 @@ pub struct SacSubscription {
     /// Subscribed events (mandatory), e.g. NUM_OF_REGISTERED_UES,
     /// NUM_OF_ESTABLISHED_PDU_SESSIONS
     pub events: Vec<String>,
-    /// S-NSSAIs of interest (empty = all slices)
+    /// S-NSSAIs of interest, at least one
     pub snssais: Vec<SNssai>,
     pub expiry: Option<String>,
     /// `event.eventTrigger` — `THRESHOLD` or `PERIODIC` (TS 29.536
@@ -582,8 +628,8 @@ pub struct SacSubscription {
     pub notif_threshold: Option<serde_json::Value>,
     /// `event.notificationPeriod` in seconds, for PERIODIC triggers.
     pub notification_period: Option<u64>,
-    /// `event.immediateFlag` — send one report at subscribe time
-    /// (TS 29.536 §5.3.2.2.2).
+    /// `event.immediateFlag` — put the current numbers into the answer
+    /// (TS 29.536 §5.3.2.2.2, #3000).
     pub immediate_flag: bool,
     /// `maxReports` — the total number of reports this subscription may ever
     /// receive. `None` is unlimited.
@@ -594,17 +640,15 @@ pub struct SacSubscription {
     /// `notifyCorrelationId` — echoed in every notification so the consumer can
     /// correlate it with the subscription that produced it.
     pub notify_correlation_id: Option<String>,
-    /// Whether this subscription was over its threshold at the last evaluation.
-    ///
-    /// This is what makes a THRESHOLD trigger an EDGE rather than a level: a
-    /// report is emitted when the state CHANGES, so sub-threshold churn is silent
-    /// and a sustained over-threshold condition reports once rather than on every
-    /// admit. Not persisted as "true" across a restart would suppress the first
-    /// report after boot; it restores false so the first crossing after a restart
-    /// is reported.
-    pub over_threshold: bool,
-    /// Unix seconds of the last report, for PERIODIC pacing. Not persisted, so a
-    /// restart reports at the next event rather than waiting out the old period.
+    /// `event.accessTypeFilter` (#3001): the access types to report on. `None` is
+    /// all that apply to the slice.
+    pub access_filter: Option<AccessSet>,
+    /// Which of the numbers it watches were at or above the threshold when it was
+    /// last evaluated, by slice and access type. A threshold is reported when that
+    /// changes, in either direction (TS 29.536 §5.3.2.4.1, #2998).
+    pub over_threshold: HashMap<(SNssai, Option<AccessType>), bool>,
+    /// Unix seconds from which the current period of a PERIODIC subscription
+    /// runs: its last report, or its creation (#2999).
     pub last_report_at: u64,
     /// #1865: the verified NF Instance ID of the consumer that subscribed, the
     /// only one that may modify or unsubscribe (TS 33.501 §13.4.1). Never the
@@ -613,117 +657,133 @@ pub struct SacSubscription {
     pub owner: Option<String>,
 }
 
-/// Why a subscription is (or is not) reporting right now.
+/// The most subscriptions held (#2999), so that a consumer cannot grow the set
+/// without limit.
+pub const MAX_SUBSCRIPTIONS: usize = 4096;
+
+/// The shortest `notificationPeriod` in seconds (#2999). A shorter one is raised
+/// to it, which the answer shows.
+pub const MIN_NOTIFICATION_PERIOD: u64 = 5;
+
+/// The numbers of a slice that one report item has: those of one access type, or
+/// of all together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceStatus {
+    pub s_nssai: SNssai,
+    pub access: Option<AccessType>,
+    pub num_ues: u64,
+    pub perc_ues: u64,
+    pub num_pdu: u64,
+    pub perc_pdu: u64,
+}
+
+/// What a subscription is evaluated for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReportDecision {
-    /// Emit a report.
-    Emit,
-    /// Do not emit; the trigger condition is not met.
-    Suppress,
-    /// Do not emit, and the subscription is spent (maxReports reached or expiry
-    /// passed) so the caller should remove it.
-    Exhausted,
+pub enum ReportCause {
+    /// The counts or the limits of a slice changed.
+    Change,
+    /// It was made or modified.
+    Subscribed,
+    /// Time passed.
+    Tick,
+}
+
+/// The reports that are due to one subscription.
+#[derive(Debug, Clone)]
+pub struct DueReports {
+    pub notification_uri: String,
+    pub notify_correlation_id: Option<String>,
+    pub event_type: String,
+    pub items: Vec<SliceStatus>,
+    /// How many more may follow, with `maxReports`. At 0 the subscription is over.
+    pub remaining: Option<u32>,
 }
 
 impl SacSubscription {
-    pub fn matches_snssai(&self, s_nssai: &SNssai) -> bool {
-        self.snssais.is_empty() || self.snssais.contains(s_nssai)
+    /// Whether it has expired. An expiry that cannot be read counts as passed
+    /// (#856 review), so that no subscription lives for ever by mistake.
+    pub fn is_expired(&self, now_secs: u64) -> bool {
+        self.expiry.as_deref().is_some_and(|e| {
+            nextgcore_sbi::datetime::rfc3339_to_epoch(e).is_none_or(|deadline| now_secs >= deadline)
+        })
     }
 
-    /// Whether `perc_ues`/`perc_pdu` (and their absolute counts) are at or above
-    /// this subscription's `notifThreshold`.
-    ///
-    /// A threshold with no member set is NOT a threshold — it reads as "over"
-    /// always, which is the honest reading of "the consumer asked for THRESHOLD
-    /// but gave none": it degenerates to reporting each change rather than
-    /// silently never reporting.
-    pub fn over_threshold_now(
-        &self,
-        num_ues: u32,
-        perc_ues: u32,
-        num_pdu: u32,
-        perc_pdu: u32,
-    ) -> bool {
-        let Some(ref th) = self.notif_threshold else {
-            return true;
-        };
-        let mut any = false;
-        let mut met = false;
-        for (key, actual) in [
-            ("numericValNumUes", num_ues),
-            ("percValueNumUes", perc_ues),
-            ("numericValNumPduSess", num_pdu),
-            ("percValueNumPduSess", perc_pdu),
-        ] {
-            if let Some(limit) = th.get(key).and_then(|v| v.as_u64()) {
-                any = true;
-                // ANY member being met crosses the threshold: the members are
-                // alternative ways to express the same "slice is getting full"
-                // condition, so requiring all of them would silence a
-                // subscription that set two.
-                if u64::from(actual) >= limit {
-                    met = true;
-                }
-            }
-        }
-        if !any {
-            return true;
-        }
-        met
+    /// Whether `maxReports` is used up.
+    pub fn is_spent(&self) -> bool {
+        self.max_reports.is_some_and(|max| self.report_count >= max)
     }
 
-    /// Decide whether to report, given the current occupancy and clock.
+    /// Whether `status` is at or above `notifThreshold`. `None` without a
+    /// threshold.
     ///
-    /// Pure so the trigger semantics are testable without a store, a socket or a
-    /// sleep — the periodic case is otherwise only observable by waiting.
-    pub fn report_decision(
-        &self,
-        num_ues: u32,
-        perc_ues: u32,
-        num_pdu: u32,
-        perc_pdu: u32,
+    /// ANY member being met reaches it: the members are alternative ways to
+    /// express the same "slice is getting full" condition, so requiring all of
+    /// them would silence a subscription that set two.
+    pub fn reaches_threshold(&self, status: &SliceStatus) -> Option<bool> {
+        let threshold = self.notif_threshold.as_ref()?;
+        let limits: Vec<bool> = [
+            ("numericValNumUes", status.num_ues),
+            ("percValueNumUes", status.perc_ues),
+            ("numericValNumPduSess", status.num_pdu),
+            ("percValueNumPduSess", status.perc_pdu),
+        ]
+        .into_iter()
+        .filter_map(|(name, actual)| {
+            let limit = threshold.get(name)?.as_u64()?;
+            Some(actual >= limit)
+        })
+        .collect();
+        (!limits.is_empty()).then(|| limits.contains(&true))
+    }
+
+    /// The items of `statuses` that are due to be reported for `cause`, and the
+    /// threshold state after it. Nothing is charged: see [`Self::charge`].
+    ///
+    /// Pure of any clock or store, so the trigger semantics can be tested alone.
+    pub fn due(
+        &mut self,
+        cause: ReportCause,
+        statuses: Vec<SliceStatus>,
         now_secs: u64,
-    ) -> ReportDecision {
-        // Expiry and maxReports first: a spent subscription is spent whatever the
-        // trigger says, and both mean "remove me" rather than "not now".
-        if let Some(ref e) = self.expiry {
-            // Fail closed (#856 review): an expiry that cannot be read (stored
-            // before create validated it, or restored from older state) ends the
-            // subscription rather than making it immortal.
-            match nextgcore_sbi::datetime::rfc3339_to_epoch(e) {
-                Some(deadline) if now_secs < deadline => {}
-                _ => return ReportDecision::Exhausted,
-            }
+    ) -> Vec<SliceStatus> {
+        if self.event_trigger.as_deref() == Some("PERIODIC") {
+            let period = self
+                .notification_period
+                .unwrap_or(0)
+                .max(MIN_NOTIFICATION_PERIOD);
+            let due = cause == ReportCause::Tick
+                && now_secs.saturating_sub(self.last_report_at) >= period;
+            return if due { statuses } else { Vec::new() };
         }
-        if let Some(max) = self.max_reports {
-            if self.report_count >= max {
-                return ReportDecision::Exhausted;
-            }
-        }
+        // THRESHOLD, an unrecognised (forward-compatible) token, or none:
+        // `SACEventTrigger` is an anyOf over the enum plus a free-form string, so an
+        // unknown token must not be rejected.
+        statuses
+            .into_iter()
+            .filter(|status| {
+                let Some(over) = self.reaches_threshold(status) else {
+                    // It gave no threshold: each change is reported.
+                    return cause == ReportCause::Change;
+                };
+                let number = (status.s_nssai.clone(), status.access);
+                self.over_threshold.insert(number, over).unwrap_or(false) != over
+            })
+            .collect()
+    }
 
-        match self.event_trigger.as_deref() {
-            Some("PERIODIC") => {
-                let period = self.notification_period.unwrap_or(0);
-                // A PERIODIC subscription with no period cannot be paced, so it
-                // reports on each event rather than never.
-                if period == 0 || now_secs.saturating_sub(self.last_report_at) >= period {
-                    ReportDecision::Emit
-                } else {
-                    ReportDecision::Suppress
-                }
-            }
-            // THRESHOLD, an unrecognised (forward-compatible) token, or none:
-            // report on the EDGE. `SACEventTrigger` is an anyOf over the enum
-            // plus a free-form string, so an unknown token must not be rejected;
-            // edge-triggering is the safer default for one.
-            _ => {
-                let now_over = self.over_threshold_now(num_ues, perc_ues, num_pdu, perc_pdu);
-                if now_over && !self.over_threshold {
-                    ReportDecision::Emit
-                } else {
-                    ReportDecision::Suppress
-                }
-            }
+    /// Charge one report, before it is sent: delivery is a task of its own, and a
+    /// burst of admissions would each pass the `maxReports` check meanwhile.
+    fn charge(&mut self, items: Vec<SliceStatus>, now_secs: u64) -> DueReports {
+        self.report_count = self.report_count.saturating_add(1);
+        self.last_report_at = now_secs;
+        DueReports {
+            notification_uri: self.notification_uri.clone(),
+            notify_correlation_id: self.notify_correlation_id.clone(),
+            event_type: self.events.first().cloned().unwrap_or_default(),
+            items,
+            remaining: self
+                .max_reports
+                .map(|max| max.saturating_sub(self.report_count)),
         }
     }
 }
@@ -1351,10 +1411,128 @@ impl NsacfContext {
     // SliceEventExposure subscriptions (TS 29.536)
     // ------------------------------------------------------------------
 
-    pub fn subscription_add(&self, sub: SacSubscription) {
-        if let Ok(mut subs) = self.subscriptions.write() {
-            subs.insert(sub.subscription_id.clone(), sub);
+    /// Store a new subscription. False when [`MAX_SUBSCRIPTIONS`] are held.
+    pub fn subscription_add(&self, sub: SacSubscription) -> bool {
+        let mut subs = self
+            .subscriptions
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if subs.len() >= MAX_SUBSCRIPTIONS {
+            return false;
         }
+        subs.insert(sub.subscription_id.clone(), sub);
+        true
+    }
+
+    /// Put `sub` in the place of the subscription with its ID. The reports it has
+    /// had, its threshold state and its owner stay: a modification is not a new
+    /// subscription, and does not give a new `maxReports`. False when it is gone.
+    pub fn subscription_replace(&self, sub: SacSubscription) -> bool {
+        let mut subs = self
+            .subscriptions
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(held) = subs.get_mut(&sub.subscription_id) else {
+            return false;
+        };
+        *held = SacSubscription {
+            report_count: held.report_count,
+            last_report_at: held.last_report_at,
+            over_threshold: std::mem::take(&mut held.over_threshold),
+            owner: held.owner.take(),
+            ..sub
+        };
+        true
+    }
+
+    /// The numbers of the slices `sub` is for; only of those that share a quota
+    /// with `of`, if given.
+    fn statuses_for(&self, sub: &SacSubscription, of: Option<u64>) -> Vec<SliceStatus> {
+        let quotas = self.quota_list.read().unwrap_or_else(|e| e.into_inner());
+        sub.snssais
+            .iter()
+            .filter_map(|s_nssai| {
+                let id = self.quota_id_for(s_nssai)?;
+                let quota = quotas.get(&id).filter(|_| of.is_none_or(|of| of == id))?;
+                Some(quota.statuses(s_nssai, sub.access_filter))
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// The reports that are due after a change of the slice `s_nssai`.
+    pub fn reports_after_change(&self, s_nssai: &SNssai, now_secs: u64) -> Vec<DueReports> {
+        let Some(quota) = self.quota_id_for(s_nssai) else {
+            return Vec::new();
+        };
+        self.reports(ReportCause::Change, Some(quota), now_secs)
+    }
+
+    /// The periodic reports that are due at `now_secs`. Subscriptions that have
+    /// expired are removed (#2999).
+    pub fn reports_after_time(&self, now_secs: u64) -> Vec<DueReports> {
+        self.reports(ReportCause::Tick, None, now_secs)
+    }
+
+    /// Evaluate every subscription, under one lock from the counts to the
+    /// threshold state, so that of two changes the later one decides the state.
+    /// One that is over goes with its last report.
+    fn reports(&self, cause: ReportCause, of: Option<u64>, now_secs: u64) -> Vec<DueReports> {
+        let mut subs = self
+            .subscriptions
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut all = Vec::new();
+        subs.retain(|id, sub| {
+            if sub.is_expired(now_secs) || sub.is_spent() {
+                log::info!("SliceEventExposure subscription {id} is over; removed");
+                return false;
+            }
+            // The clock matters to a periodic one only: do not count for the others.
+            let periodic = sub.event_trigger.as_deref() == Some("PERIODIC");
+            if periodic != (cause == ReportCause::Tick) {
+                return true;
+            }
+            let statuses = self.statuses_for(sub, of);
+            let items = sub.due(cause, statuses, now_secs);
+            if !items.is_empty() {
+                all.push(sub.charge(items, now_secs));
+            }
+            !sub.is_spent()
+        });
+        all
+    }
+
+    /// Evaluate the subscription `id` that was just made or modified (TS 29.536
+    /// §5.3.2.2.2, §5.3.2.4.1).
+    ///
+    /// With `immediate`, first the report for the answer, with the numbers of
+    /// every slice; otherwise the threshold that is reached already, for a
+    /// notification. Then the subscription goes if it is over.
+    pub fn reports_after_subscribe(
+        &self,
+        id: &str,
+        immediate: bool,
+        now_secs: u64,
+    ) -> Option<DueReports> {
+        let mut subs = self
+            .subscriptions
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let sub = subs.get_mut(id)?;
+        if sub.is_expired(now_secs) || sub.is_spent() {
+            subs.remove(id);
+            return None;
+        }
+        let statuses = self.statuses_for(sub, None);
+        // Also with `immediate`, for the threshold state: the answer says it.
+        let due = sub.due(ReportCause::Subscribed, statuses.clone(), now_secs);
+        let items = if immediate { statuses } else { due };
+        let report = (!items.is_empty()).then(|| sub.charge(items, now_secs));
+        if sub.is_spent() {
+            subs.remove(id);
+        }
+        report
     }
 
     pub fn subscription_remove(&self, id: &str) -> bool {
@@ -1369,49 +1547,15 @@ impl NsacfContext {
         sub
     }
 
+    /// The callbacks of all subscriptions, for tests.
+    #[cfg(test)]
+    pub fn subscription_uris(&self) -> Vec<String> {
+        let subs = self.subscriptions.read().unwrap_or_else(|e| e.into_inner());
+        subs.values().map(|s| s.notification_uri.clone()).collect()
+    }
+
     pub fn subscription_count(&self) -> usize {
         self.subscriptions.read().map(|s| s.len()).unwrap_or(0)
-    }
-
-    /// Record that a report was emitted: charge it against `maxReports`, and
-    /// update the threshold edge and periodic pacing state.
-    ///
-    /// One method rather than three so a caller cannot charge the report and
-    /// forget the edge — which would make a sustained over-threshold condition
-    /// report on every single admit.
-    pub fn subscription_note_report(&self, id: &str, over_threshold: bool, now_secs: u64) {
-        if let Ok(mut subs) = self.subscriptions.write() {
-            if let Some(sub) = subs.get_mut(id) {
-                sub.report_count = sub.report_count.saturating_add(1);
-                sub.over_threshold = over_threshold;
-                sub.last_report_at = now_secs;
-            }
-        }
-    }
-
-    /// Record the current threshold state WITHOUT charging a report.
-    ///
-    /// Needed on the suppressed path: when occupancy falls back below the
-    /// threshold the edge has to re-arm, or the next genuine crossing is silent.
-    pub fn subscription_note_threshold(&self, id: &str, over_threshold: bool) {
-        if let Ok(mut subs) = self.subscriptions.write() {
-            if let Some(sub) = subs.get_mut(id) {
-                sub.over_threshold = over_threshold;
-            }
-        }
-    }
-
-    /// Subscriptions interested in `s_nssai`
-    pub fn subscriptions_matching(&self, s_nssai: &SNssai) -> Vec<SacSubscription> {
-        self.subscriptions
-            .read()
-            .map(|subs| {
-                subs.values()
-                    .filter(|s| s.matches_snssai(s_nssai))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     // ------------------------------------------------------------------
@@ -2462,52 +2606,6 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn test_subscription_store_and_matching() {
-        let mut ctx = NsacfContext::new();
-        ctx.init(64);
-
-        ctx.subscription_add(SacSubscription {
-            subscription_id: "s1".to_string(),
-            notification_uri: "http://127.0.0.1:1/cb".to_string(),
-            events: vec!["NUM_OF_REGISTERED_UES".to_string()],
-            snssais: vec![SNssai::new(1, None)],
-            expiry: None,
-            event_trigger: None,
-            notif_threshold: None,
-            notification_period: None,
-            immediate_flag: false,
-            max_reports: None,
-            report_count: 0,
-            notify_correlation_id: None,
-            over_threshold: false,
-            last_report_at: 0,
-            owner: None,
-        });
-        ctx.subscription_add(SacSubscription {
-            subscription_id: "s2".to_string(),
-            notification_uri: "http://127.0.0.1:1/cb".to_string(),
-            events: vec![],
-            snssais: vec![], // all slices
-            expiry: None,
-            event_trigger: None,
-            notif_threshold: None,
-            notification_period: None,
-            immediate_flag: false,
-            max_reports: None,
-            report_count: 0,
-            notify_correlation_id: None,
-            over_threshold: false,
-            last_report_at: 0,
-            owner: None,
-        });
-
-        assert_eq!(ctx.subscriptions_matching(&SNssai::new(1, None)).len(), 2);
-        assert_eq!(ctx.subscriptions_matching(&SNssai::new(2, None)).len(), 1);
-        assert!(ctx.subscription_remove("s1"));
-        assert!(!ctx.subscription_remove("s1"));
     }
 
     #[test]
