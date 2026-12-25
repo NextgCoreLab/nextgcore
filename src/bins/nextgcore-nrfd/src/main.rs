@@ -4467,6 +4467,34 @@ fn authorize_access_token_for(
         ));
     }
 
+    // #2709: nor may the PLMNs differ, or no S-NSSAI be left that the consumer has. A
+    // profile without slices serves any (TS 29.510 Table 6.1.6.2.2-1, `sNssais`).
+    let profile = consumer.to_json();
+    if !access::is_of_networks(&profile, claims) {
+        return Err((
+            "invalid_request",
+            format!(
+                "the PLMN or SNPN of the request is not one of the registered profile of \
+                 consumer {}",
+                consumer.nf_instance_id
+            ),
+        ));
+    }
+    let mut claims = claims.clone();
+    if let Some(held) = served_slices(&profile, &claims.slices, &[]) {
+        if held.is_empty() {
+            return Err((
+                "unauthorized_client",
+                format!(
+                    "no S-NSSAI of requesterSnssaiList is in the registered profile of \
+                     consumer {}",
+                    consumer.nf_instance_id
+                ),
+            ));
+        }
+        claims.slices = held;
+    }
+
     // (2) No registered producer of the target type at all: nothing authorizes
     //     the scope, so fail closed (issue #1391, TS 33.501 §13.4.1.1.2 step 2).
     //     The consumer retries once the producer has registered; tokens are never
@@ -4489,7 +4517,7 @@ fn authorize_access_token_for(
     };
 
     // #2709: what each producer allows, by the consumer's PLMN, slices and domain too.
-    let known = Consumer::new(Some(&consumer.to_json()), claims);
+    let known = Consumer::new(Some(&profile), &claims);
     fn with_access<'a>(
         producers: &'a [NfProfile],
         nf_type: &'a str,

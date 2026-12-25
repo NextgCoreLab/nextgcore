@@ -284,3 +284,37 @@ fn a_consumer_is_the_same_after_a_restart() {
     let stored = serde_json::to_string(&consumer).unwrap();
     assert_eq!(serde_json::from_str::<Consumer>(&stored).unwrap(), consumer);
 }
+
+/// #2709: a token request names networks of the registered profile only, and a profile
+/// with neither list is of the PLMN of the NRF.
+#[test]
+fn a_token_request_cannot_name_another_network() {
+    let nrf = networks(&["999-70"]);
+    let listed = json!({"plmnList": [plmn("999", "70"), plmn("001", "01")],
+                        "snpnList": [snpn("00000abcdef")]});
+    let says = |plmns: &[Value], snpns: &[Value]| Claims {
+        plmns: plmns.to_vec(),
+        snpns: snpns.to_vec(),
+        ..Default::default()
+    };
+    let (own, second, foreign) = (plmn("999", "70"), plmn("001", "01"), plmn("002", "02"));
+    let of = |nrf: &Networks, profile: &Value, c: Claims| is_of_networks_with(nrf, profile, &c);
+    for (plmns, snpns, holds) in [
+        (vec![], vec![], true),
+        (vec![own.clone(), second.clone()], vec![], true),
+        (vec![own.clone(), foreign.clone()], vec![], false),
+        (vec![json!({"mcc": "999"})], vec![], false),
+        (vec![], vec![snpn("00000ABCDEF")], true),
+        (vec![own.clone()], vec![snpn("00000000001")], false),
+    ] {
+        let case = format!("{plmns:?} {snpns:?}");
+        assert_eq!(of(&nrf, &listed, says(&plmns, &snpns)), holds, "{case}");
+    }
+    let bare = json!({});
+    assert!(of(&nrf, &bare, says(std::slice::from_ref(&own), &[])));
+    assert!(!of(&nrf, &bare, says(&[second], &[])));
+    // Nothing to verify it against.
+    let unknown = Networks::new();
+    assert!(!of(&unknown, &bare, says(&[own], &[])));
+    assert!(of(&unknown, &bare, says(&[], &[])));
+}

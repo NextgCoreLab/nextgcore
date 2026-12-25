@@ -127,6 +127,55 @@ async fn an_allowed_slice_decides_in_discovery_subscription_and_token() {
     gone(&[producer, in_slice, other, silent]);
 }
 
+/// #2709: a token request that names a PLMN or only slices its registered profile does
+/// not have is refused (TS 33.501 §13.4.1.1.2), though the producer allows everyone.
+#[tokio::test]
+async fn a_token_request_beyond_the_registered_profile_is_refused() {
+    let producer = "27090002-0000-4000-8000-000000000001";
+    let consumer = "27090002-0000-4000-8000-00000000000a";
+    let service = json!({"serviceInstanceId": "s", "serviceName": "naf-2709b"});
+    stored(producer, "AF", json!({"nfServices": [service]}));
+    let plmn = |mnc: &str| json!({"mcc": "999", "mnc": mnc});
+    let extra = json!({"plmnList": [plmn("70")], "sNssais": [{"sst": 27}]});
+    stored(consumer, "PCF", extra);
+    let policy = NrfPolicy::default();
+    for (said, refusal) in [
+        (json!({}), None),
+        (json!({"requesterPlmn": plmn("70")}), None),
+        (
+            json!({"requesterPlmn": plmn("71")}),
+            Some("invalid_request"),
+        ),
+        (
+            json!({"requesterPlmnList": [plmn("70"), plmn("71")]}),
+            Some("invalid_request"),
+        ),
+        (
+            json!({"requesterSnssaiList": [{"sst": 27}, {"sst": 28}]}),
+            None,
+        ),
+        (
+            json!({"requesterSnssaiList": [{"sst": 28}]}),
+            Some("unauthorized_client"),
+        ),
+    ] {
+        let mut token = json!({
+            "grant_type": "client_credentials", "nfInstanceId": consumer, "nfType": "PCF",
+            "targetNfInstanceId": producer, "scope": "naf-2709b",
+        });
+        json_merge_patch(&mut token, &said);
+        let request = SbiRequest {
+            peer_cert_nf_instance_id: Some(consumer.to_string()),
+            ..SbiRequest::post("/oauth2/token").with_body(token.to_string(), "application/json")
+        };
+        let answer = handle_access_token_request_with_policy(&request, &policy).await;
+        let body: Value = answer.json_body().expect("JSON");
+        assert_eq!(answer.status, if refusal.is_some() { 400 } else { 200 });
+        assert_eq!(body["error"].as_str(), refusal, "{said}: {body}");
+    }
+    gone(&[producer, consumer]);
+}
+
 /// #2709: an SCP asks for the consumer it names. By its own identity alone nothing is
 /// known of the consumer, and another NF cannot name one.
 #[tokio::test]

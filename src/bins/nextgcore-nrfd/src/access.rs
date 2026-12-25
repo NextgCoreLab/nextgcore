@@ -160,12 +160,33 @@ fn networks_of(profile: &Value, nrf: &Networks) -> Option<(Networks, Networks)> 
     ))
 }
 
+/// Whether a token request names only PLMNs and SNPNs of the consumer's registered profile.
+/// TS 33.501 §13.4.1.1.2, steps 1a.2 and 1b.2: they shall match, and "if the verification
+/// of the parameters in the access token request fails, the access token request is not
+/// further processed". With nothing to verify them against they do not match.
+pub fn is_of_networks(registered: &Value, claims: &Claims) -> bool {
+    is_of_networks_with(nrf_plmns(), registered, claims)
+}
+
+fn is_of_networks_with(nrf: &Networks, registered: &Value, claims: &Claims) -> bool {
+    if claims.plmns.is_empty() && claims.snpns.is_empty() {
+        return true;
+    }
+    let Some((plmns, snpns)) = networks_of(registered, nrf) else {
+        return false;
+    };
+    let held = |key: Option<String>, of: &Networks| key.is_some_and(|k| of.contains(&k));
+    claims.plmns.iter().all(|p| held(plmn_key(p), &plmns))
+        && claims.snpns.iter().all(|s| held(snpn_key(s), &snpns))
+}
+
 impl Consumer {
     /// The consumer by its registered profile, if it has one, and what its request says.
     ///
     /// Of a value the profile has, the request can only choose a part: what it says
     /// beyond is ignored, and with nothing left the value is not known. For what the
-    /// profile does not have, or without a profile, the request counts.
+    /// profile does not have, or without a profile, the request counts. A token request
+    /// is refused before this for a network beyond the profile ([`is_of_networks`]).
     pub fn new(registered: Option<&Value>, claims: &Claims) -> Self {
         Self::known_to(nrf_plmns(), registered, claims)
     }
