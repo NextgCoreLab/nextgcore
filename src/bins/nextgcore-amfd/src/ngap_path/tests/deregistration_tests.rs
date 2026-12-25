@@ -171,7 +171,13 @@ async fn every_deregistration_ends_the_registration_2807() {
 async fn a_deregistration_ends_nothing_of_another_2807() {
     let mut rig = rig().await;
     let _queue = crate::namf_server::dereg_queue_test_lock().lock().await;
-    for (n, whose) in (20u32..).zip(["another AMF", "another record", "nobody"]) {
+    let cases = [
+        "another AMF",
+        "another record",
+        "another record, authentication not completed",
+        "nobody",
+    ];
+    for (n, whose) in (20u32..).zip(cases) {
         let (_nf, port, seen) = peers(&mut rig, "").await;
         let x = registered_everywhere(&mut rig, 2807 + n, At::Connected, port);
         let mut expected = POLICIES_AND_SESSION.to_vec();
@@ -190,6 +196,13 @@ async fn a_deregistration_ends_nothing_of_another_2807() {
                     other.amf_ue.uecm_dereg_token = Some("other".to_string());
                     rig.server.ue_auth_state.insert(x.id + 500, other);
                     expected.push(UNSUBSCRIBE);
+                    if whose != "another record" {
+                        // The result of this record's own authentication, not the subscriber's.
+                        rig.server.ue_auth_state.with_mut(x.id, |s| {
+                            s.authentication_result.as_mut().expect("one").secured = false;
+                        });
+                        expected.push(RESULT);
+                    }
                 }
                 let request = super::handler_tests::switch_off_deregistration_request();
                 uplink(&mut rig.server, x.id, x.ran, &protected(&x, &request, 5)).await;
@@ -318,6 +331,72 @@ async fn a_held_deregistration_follows_its_ue_2806() {
     rig.server.forget_ue(id);
     rig.server.process_network_deregs().await;
     assert!(rig.server.held_deregistrations.is_empty());
+}
+
+/// The request is sent when nothing else runs for the UE, and until then the connection it
+/// came back on is not released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_deregistration_waits_for_other_procedures_2806() {
+    let mut rig = rig().await;
+    let _queue = crate::namf_server::dereg_queue_test_lock().lock().await;
+    let (_nf, port, _) = peers(&mut rig, "").await;
+    let runs = [
+        "handover",
+        "SMF answers",
+        "registration step",
+        "purge",
+        "registration",
+        "setup",
+    ];
+    for (n, what) in (2890u32..).zip(runs) {
+        let x = registered_everywhere(&mut rig, n, At::Connected, port);
+        rig.server.hold_deregistration(x.id, false, None);
+        for running in [true, false] {
+            let server = &mut rig.server;
+            match what {
+                "handover" if running => {
+                    server.handover_pending_target.insert(x.id, ASSOC + 1);
+                }
+                "handover" => {
+                    server.handover_pending_target.remove(&x.id);
+                }
+                "SMF answers" if running => {
+                    let then = JoinThen::ConnectedServiceRequest {
+                        association_id: ASSOC,
+                        ran_ue_ngap_id: x.ran,
+                        sessions: Vec::new(),
+                        accept: ConnectedAccept::default(),
+                    };
+                    server.open_smf_join(x.id, &[5], then);
+                }
+                "SMF answers" => server.smf_joins.clear(),
+                _ => {
+                    server.ue_auth_state.with_mut(x.id, |s| match what {
+                        "registration step" => s.procedure.step = running.then_some(1),
+                        "purge" => s.waits_for_udm_purge = running,
+                        "registration" => s.registered = !running,
+                        _ => {
+                            s.initial_context_setup_request_sent = true;
+                            s.initial_context_setup_response_received = !running;
+                        }
+                    });
+                }
+            }
+            if running {
+                let release = |s: &mut UeNasContext| s.release_after_registration = true;
+                rig.server.ue_auth_state.with_mut(x.id, release);
+                let released = rig
+                    .server
+                    .release_after_registration_update(ASSOC, x.id, x.ran);
+                released.await.expect("nothing to send");
+            }
+            rig.server.process_network_deregs().await;
+            let expected = if running { vec![] } else { vec![REQUEST] };
+            assert_eq!(kinds(&mut rig), (expected, false), "{what}: {running}");
+        }
+        assert!(rig.server.held_deregistrations.is_empty(), "{what}");
+        rig.server.forget_ue(x.id);
+    }
 }
 
 /// 5GMM capability with `octets`, and a UE policy container.
