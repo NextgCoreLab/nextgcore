@@ -54,7 +54,8 @@
 //! - `eees-ueidentifier` (TS 29.558 §5.7) — `fetch`/`get` return an `edgeUeId`
 //!   for a UE this EES serves; an IP-only request is `501` (needs the CN UE-ID
 //!   leg) and an unknown GPSI is `404`.
-//! - `eees-uelocation`, `eees-session-with-qos`, `eees-tie` — `501
+//! - `eees-uelocation` over a NEF (`ees.ue_location`), else 501
+//! - `eees-session-with-qos`, `eees-tie` — `501
 //!   NOT_IMPLEMENTED` with a ProblemDetails naming the missing 5GC leg. 501 and
 //!   not 503, because a retry can never succeed; and refused rather than
 //!   accepted, because a stored session that actuates nothing, or a subscription
@@ -127,6 +128,7 @@ mod ecs_registration;
 mod ecs_role; // #107: the ECS role (EDGE-4 provisioning, EDGE-6 registration, discovery)
 #[cfg(feature = "demo-d443a-edge-budget")]
 mod edge_budget; // nextgsim#471: demo d443a-edge-budget (QOS_MON consumer, budget ranking)
+mod edge_ue_id; // the edgeUeId of eees-ueidentifier and its key
 mod eec;
 mod eec_context; // #3042: the EEC context of a registration
 #[cfg(test)]
@@ -140,6 +142,7 @@ mod relocation;
 mod served; // who may act for a UE or an EAS
 mod services;
 mod types;
+mod ue_location; // #3044: eees-uelocation over the monitoring events of the NEF
 
 use acr::{
     ACRUpdateData, AcrContextError, AcrDecReq, AcrDetermReq, AcrInitReq, AcrState, AcrStatus,
@@ -478,6 +481,12 @@ async fn main() -> Result<()> {
         log::warn!("{warning}");
     }
     eec_policy::set_policies(eec_policies);
+    // The secret of the edgeUeIds (#3041).
+    let key = edge_ue_id::EdgeUeIdKey::from_root(&config_root, production);
+    edge_ue_id::set_key(key.map_err(|e| anyhow::anyhow!("{e}"))?);
+    // The NEF that gives UE locations (#3044).
+    let ue_location = ue_location::Config::from_root(&config_root);
+    ue_location::set_config(ue_location.map_err(|e| anyhow::anyhow!("{e}"))?);
     // What this EES tells its ECS about itself, and what the ECS role adds to the EESs.
     let profile = ecs_registration::ProfileConfig::from_root(&config_root);
     ecs_registration::set_profile(profile.map_err(|e| anyhow::anyhow!("{e}"))?);
@@ -602,6 +611,13 @@ async fn main() -> Result<()> {
         }
     }
 
+    if ue_location::is_configured() {
+        match sbi.registration_host() {
+            Ok(host) => ue_location::start(serves_tls, host, sbi_port),
+            Err(why) => log::error!("{why} (eees-uelocation is refused: the NEF needs it)"),
+        }
+    }
+
     // nextgsim#471: the demo's QOS_MON subscription, only with the demo on. The
     // subscription's notifUri uses the advertised host.
     #[cfg(feature = "demo-d443a-edge-budget")]
@@ -676,7 +692,8 @@ async fn main() -> Result<()> {
     if let Some(registration) = ecs_registration {
         registration.deregister(Duration::from_secs(2)).await;
     }
-    // #1529: after the SMF DELETE above, which needed the token.
+    ue_location::release(Duration::from_secs(2)).await;
+    // #1529: after the DELETEs above, which needed the token.
     nextgcore_sbi::heartbeat::deregister_self().await;
     sbi_server
         .stop()
@@ -704,15 +721,19 @@ fn request_log_uri(uri: &str) -> std::borrow::Cow<'_, str> {
 /// operation; TS 29.500 §6.10.7 NOTE), each authenticated by its own callback
 /// token instead (#1525, over #1519's shared `OAuth2CallbackExemption`).
 ///
-/// Only demo d443a-edge-budget's QOS_MON notify route today, and only while the
-/// demo serves it (feature built AND demo on): with the demo off the route does
+/// The NEF's reports of UE locations, with `ees.ue_location`; and demo
+/// d443a-edge-budget's QOS_MON notify route, only while the demo serves it (feature built AND demo on): with the demo off the route does
 /// not exist and the list is empty, so every route needs a bearer. Its check is
 /// `edge_budget::token_is_current`, so a wrong, stale or missing path token is
 /// still held to the bearer.
 fn oauth2_callback_exemptions() -> Vec<OAuth2CallbackExemption> {
+    let mut exemptions = Vec::new();
+    if ue_location::is_configured() {
+        exemptions.push(ue_location::callback_exemption());
+    }
     #[cfg(feature = "demo-d443a-edge-budget")]
     if edge_budget::serving() {
-        return vec![OAuth2CallbackExemption::new(
+        exemptions.push(OAuth2CallbackExemption::new(
             "POST",
             format!(
                 "/{}/{}/{{token}}",
@@ -720,9 +741,9 @@ fn oauth2_callback_exemptions() -> Vec<OAuth2CallbackExemption> {
                 edge_budget::ROUTE_QOS_MON
             ),
             |cb| edge_budget::token_is_current(cb.token),
-        )];
+        ));
     }
-    Vec::new()
+    exemptions
 }
 
 /// Register [`oauth2_callback_exemptions`] where they take effect: on the
@@ -1075,43 +1096,28 @@ async fn ees_sbi_request_handler(mut request: SbiRequest) -> SbiResponse {
                 _ => send_method_not_allowed(method, op),
             }
         }
-        // eees-uelocation (TS29558_Eees_UELocation.yaml) — 501: no location
-        // source. The subscription paths are routed so a consumer gets a spec
-        // answer instead of a bare 404; creating a subscription that could never
-        // fire would be worse than refusing it.
-        ["eees-uelocation", "v1", "fetch"] => {
+        // eees-uelocation (TS29558_Eees_UELocation.yaml), over the NEF (#3044): 501
+        // without one (`ees.ue_location`).
+        ["eees-uelocation", "v1", rest @ ..] => {
             if let Some(resp) = auth::authorize(&mut request, auth::SCOPE_UELOCATION) {
                 return resp;
             }
-            match method {
-                "POST" => not_implemented(UELOCATION_UNAVAILABLE),
-                _ => send_method_not_allowed(method, "fetch"),
+            match (rest, method) {
+                (["fetch"], "POST") => ue_location::fetch(&request).await,
+                (["subscriptions"], "POST") => ue_location::subscribe(&request).await,
+                ([resource @ ("fetch" | "subscriptions")], _) => {
+                    send_method_not_allowed(method, resource)
+                }
+                (["subscriptions", id], _) => ue_location::subscription(method, id, &request).await,
+                _ => send_not_found(&format!("Resource not found: {path}"), None),
             }
         }
-        ["eees-uelocation", "v1", "subscriptions"] => {
+        // Where the NEF reports a location, admitted on the token in the path.
+        [ue_location::ROUTE_ROOT, token] if ue_location::is_configured() => {
             if let Some(resp) = auth::authorize(&mut request, auth::SCOPE_UELOCATION) {
                 return resp;
             }
-            match method {
-                "POST" => not_implemented(UELOCATION_UNAVAILABLE),
-                _ => send_method_not_allowed(method, "subscriptions"),
-            }
-        }
-        ["eees-uelocation", "v1", "subscriptions", _subscription_id] => {
-            if let Some(resp) = auth::authorize(&mut request, auth::SCOPE_UELOCATION) {
-                return resp;
-            }
-            match method {
-                // No subscription can exist (create is refused above), so 404 is
-                // the truthful answer for any id — with a ProblemDetails saying
-                // why, rather than the router's generic not-found.
-                "GET" | "PUT" | "PATCH" | "DELETE" => send_not_found(
-                    "No UE location subscription exists: creating one is not implemented \
-                     (no UE location source is available to this EES)",
-                    Some(cause::RESOURCE_NOT_FOUND),
-                ),
-                _ => send_method_not_allowed(method, "subscriptions/{subscriptionId}"),
-            }
+            ue_location::on_notify(token, &request)
         }
         // eees-session-with-qos (TS29558_Eees_SessionWithQoS.yaml) — 501: needs
         // the NEF AsSessionWithQoS leg. A 201 here would claim a QoS flow exists.
@@ -1187,6 +1193,7 @@ fn spawn_lifecycle_sweep() {
                 ctx.sweep_expired(now);
             }
             ecs_role::sweep();
+            ue_location::sweep().await;
         }
     });
 }
@@ -1211,6 +1218,9 @@ fn update_error_response(err: UpdateError, resource: &str) -> SbiResponse {
         UpdateError::Incorrect(why) => send_bad_request(&why, Some(cause::MANDATORY_IE_INCORRECT)),
         UpdateError::NotAuthorized => eas_not_authorized(),
         UpdateError::EecNotAuthorized => eec_not_authorized(),
+        UpdateError::NoMatchingEas(detail) => {
+            send_not_found(&detail, Some(cause::RESOURCE_NOT_FOUND))
+        }
         UpdateError::Internal => send_error(
             500,
             "Internal Server Error",
@@ -1987,19 +1997,16 @@ fn apply_ac_profile_matching(
     context: &context::EesContext,
     reg: &mut EecRegistration,
     peer: Option<SocketAddr>,
-) -> Result<(), Box<SbiResponse>> {
+) -> Result<(), UpdateError> {
     // nextgsim#476: the request's source feeds demo d443f's EDN filter only.
     #[cfg(not(feature = "demo-d443f-compute-upf"))]
     let _ = peer;
     let profs = reg.ac_profs.clone().unwrap_or_default();
     let outcome = context.match_ac_profiles(&profs);
     if outcome.none_matched() {
-        return Err(Box::new(send_not_found(
-            &format!(
-                "No matching EAS identified for any of the {} AC profile(s)",
-                outcome.unfulfilled.len()
-            ),
-            Some(cause::RESOURCE_NOT_FOUND),
+        return Err(UpdateError::NoMatchingEas(format!(
+            "No matching EAS identified for any of the {} AC profile(s)",
+            outcome.unfulfilled.len()
         )));
     }
     if !outcome.unfulfilled.is_empty() {
@@ -2026,9 +2033,7 @@ fn apply_ac_profile_matching(
         let candidates = compute_upf::filter(peer, candidates);
         #[cfg(feature = "demo-d443a-edge-budget")]
         if let Some(choice) = edge_budget::select(reg, candidates) {
-            let sel = choice.map_err(|detail| {
-                Box::new(send_not_found(&detail, Some(cause::RESOURCE_NOT_FOUND)))
-            })?;
+            let sel = choice.map_err(UpdateError::NoMatchingEas)?;
             if !sel.unfulfilled.is_empty() {
                 let mut list: Vec<eec::UnfulfilledAcProfile> =
                     reg.unfulfilled().into_iter().cloned().collect();
@@ -2133,6 +2138,17 @@ fn may_register_eec(caller: Option<&str>, reg: &EecRegistration) -> bool {
     refused.is_none()
 }
 
+/// What the EES decides in a registration, however it was made: its end when none is given,
+/// and the features that both sides support.
+fn fill_eec_registration(reg: &mut EecRegistration) {
+    if reg.exp_time.is_none() {
+        reg.exp_time = Some(types::epoch_to_rfc3339(
+            types::now_epoch() + eec::DEFAULT_EEC_REG_LIFETIME_SECS,
+        ));
+    }
+    reg.supp_feat = types::negotiate_supp_feat(reg.supp_feat.as_deref());
+}
+
 fn eec_not_authorized() -> SbiResponse {
     send_error(
         403,
@@ -2178,21 +2194,16 @@ async fn handle_eec_register(request: &SbiRequest) -> SbiResponse {
     }
     // §5.2.2.2 step 1: match the AC profiles before anything is created.
     if let Ok(guard) = ees_self().read() {
-        if let Err(resp) = apply_ac_profile_matching(&guard, &mut reg, request.peer_addr) {
-            return *resp;
+        if let Err(e) = apply_ac_profile_matching(&guard, &mut reg, request.peer_addr) {
+            return update_error_response(e, "EEC registration");
         }
     }
     // §5.2.2.2 step 2: retrieve the EEC context from the source EES. Awaited with
     // no context guard held — `retrieve_relocated_eec_context` takes its own.
     retrieve_relocated_eec_context(&reg).await;
     // eesd-12: mint an expTime when the consumer supplied none.
-    if reg.exp_time.is_none() {
-        reg.exp_time = Some(types::epoch_to_rfc3339(
-            types::now_epoch() + eec::DEFAULT_EEC_REG_LIFETIME_SECS,
-        ));
-    }
-    // eesd-11: negotiate suppFeat.
-    reg.supp_feat = types::negotiate_supp_feat(reg.supp_feat.as_deref());
+    // eesd-11: and negotiate suppFeat.
+    fill_eec_registration(&mut reg);
 
     let ctx = ees_self();
     let stored = ctx
@@ -2308,16 +2319,11 @@ async fn handle_eec_update(registration_id: &str, request: &SbiRequest) -> SbiRe
     // the same partial-fulfilment report goes in the response. Checked BEFORE the
     // store is touched, so a refused update leaves the existing resource intact.
     if let Ok(guard) = ees_self().read() {
-        if let Err(resp) = apply_ac_profile_matching(&guard, &mut reg, request.peer_addr) {
-            return *resp;
+        if let Err(e) = apply_ac_profile_matching(&guard, &mut reg, request.peer_addr) {
+            return update_error_response(e, "EEC registration");
         }
     }
-    if reg.exp_time.is_none() {
-        reg.exp_time = Some(types::epoch_to_rfc3339(
-            types::now_epoch() + eec::DEFAULT_EEC_REG_LIFETIME_SECS,
-        ));
-    }
-    reg.supp_feat = types::negotiate_supp_feat(reg.supp_feat.as_deref());
+    fill_eec_registration(&mut reg);
 
     let ctx = ees_self();
     let result = ctx
@@ -2350,8 +2356,20 @@ async fn handle_eec_modify(registration_id: &str, request: &SbiRequest) -> SbiRe
     let ctx = ees_self();
     let result = ctx.read().map_err(|_| UpdateError::Internal).and_then(|c| {
         let caller = verified_consumer(request);
+        // TS 24.558 §5.2.2.3.2: AC profiles in a PATCH are matched as those in a PUT.
+        let selects = ["acProfs", "easSelReqInd"];
+        let selects = selects.iter().any(|member| patch.get(member).is_some());
         c.eec_modify(registration_id, &patch, |reg| {
-            may_register_eec(caller.as_deref(), reg)
+            if !may_register_eec(caller.as_deref(), reg) {
+                return Err(UpdateError::EecNotAuthorized);
+            }
+            if selects {
+                // The selection for the former profiles.
+                reg.discovered_eas = None;
+                apply_ac_profile_matching(&c, reg, request.peer_addr)?;
+            }
+            fill_eec_registration(reg);
+            Ok(())
         })
     });
     match result {
@@ -2587,13 +2605,6 @@ async fn handle_acr_declare(request: &SbiRequest) -> SbiResponse {
 
 // ---- #106: EES capability-exposure handlers ---------------------------------
 
-/// Detail for the `501` answered by `eees-uelocation`.
-const UELOCATION_UNAVAILABLE: &str = "UE location reporting is not implemented: this EES has no \
-     UE location source. TS 23.558 §8.6.5 obtains it from the 5GC (a NEF \
-     MonitoringEvent LOCATION_REPORTING subscription) or from the EEC, and \
-     neither leg exists in this build. A subscription is refused rather than \
-     accepted, because a subscription that can never notify fails silently.";
-
 /// Detail for the `501` answered by `eees-session-with-qos`.
 const SESSION_WITH_QOS_UNAVAILABLE: &str =
     "Session with QoS is not implemented: establishing one requires the NEF \
@@ -2707,11 +2718,12 @@ async fn handle_eas_info_prov(request: &SbiRequest) -> SbiResponse {
 /// so they share a handler.
 ///
 /// Answers with an `edgeUeId` — an edge-enabler-layer identifier this EES is
-/// entitled to assign — for a UE it serves. Two refusals, deliberately distinct:
+/// entitled to assign — for a UE it serves. The refusals:
 ///
 /// * a request identifying the UE only by `ipAddr` gets `501`: mapping an IP to a
 ///   subscriber needs the core network (Nnef_UEId / the T8 UE-ID API), and no
 ///   such leg exists here;
+/// * without a secret for the identifiers (`ees.edge_ue_id_key_file`) every GPSI gets `501`;
 /// * a GPSI with no client of the caller's EAS gets `404`, registered here or not.
 ///   The caller must have registered the EASes it asks for, else `403`.
 async fn handle_ue_identifier(request: &SbiRequest) -> SbiResponse {
@@ -2752,6 +2764,9 @@ async fn handle_ue_identifier(request: &SbiRequest) -> SbiResponse {
              core-network UE-ID exposure leg (Nnef_UEId, TS 23.558 §8.6.2), which does not exist \
              in this build. Identify the UE by its GPSI (`ueId`) instead.",
         ),
+        Err(capabilities::UeIdError::NoKey) => {
+            not_implemented("This EES has no secret for UE identifiers (ees.edge_ue_id_key_file)")
+        }
         Err(capabilities::UeIdError::UnknownUe) => send_not_found(
             "The UE has no client of the requested EAS at this EES",
             Some(cause::RESOURCE_NOT_FOUND),
@@ -4175,6 +4190,9 @@ mod edge_budget_router_tests;
 mod served_tests;
 
 #[cfg(test)]
+mod ue_location_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -4182,6 +4200,8 @@ mod tests {
     use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 
     pub(super) fn signing_key() -> SigningKey {
+        // Dev, whichever test runs first: the callback URIs in these tests are plain.
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         SigningKey::from_slice(&[9u8; 32]).unwrap()
     }
 
@@ -6758,6 +6778,77 @@ mod tests {
         auth::clear_auth_jwks();
     }
 
+    /// #3043: AC profiles in a PATCH are matched as in a PUT: without an EAS for any of them
+    /// it is refused and nothing changes, else the profile that is not served is reported. A
+    /// removed `expTime` gets the default.
+    #[test]
+    fn a_patch_with_ac_profiles_is_matched_as_a_put_3043() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let eas: types::EasRegistration = serde_json::from_value(serde_json::json!({
+            "easProf": { "easId": "eas-3043.example.com", "endPt": { "fqdn": "eas-3043.example.com" } }
+        }))
+        .unwrap();
+        let eas = ees_self().read().unwrap().eas_register(eas).unwrap();
+
+        let created = post_eec_registration(&sk, r#"{"eecId":"eec-3043.example.com"}"#);
+        assert_eq!(created.status, 201);
+        let uri = created.http.get_header("location").unwrap().clone();
+        let id = uri.rsplit('/').next().unwrap().to_string();
+        let send = |request: SbiRequest, body: &serde_json::Value| {
+            let request = request
+                .with_header("Authorization", bearer(&sk, "k1", "eees-eecregistration"))
+                .with_body(body.to_string(), "application/json");
+            block_on(ees_sbi_request_handler(request))
+        };
+        let stored = || {
+            let reg = ees_self().read().unwrap().eec_find(&id).unwrap();
+            serde_json::to_value(reg).unwrap()
+        };
+        let profile =
+            |ac: &str, eas: &str| serde_json::json!({ "acId": ac, "eass": [{ "easId": eas }] });
+        let ghost = profile("ac-ghost", "nowhere.example.com");
+        let served = profile("ac-3043", "eas-3043.example.com");
+
+        let before = stored();
+        let refused = send(
+            SbiRequest::patch(uri.clone()),
+            &serde_json::json!({ "acProfs": [ghost] }),
+        );
+        assert_eq!(refused.status, 404);
+        assert_eq!(stored(), before);
+
+        let change = serde_json::json!({
+            "acProfs": [served, ghost], "easSelReqInd": true, "expTime": null,
+        });
+        assert_eq!(send(SbiRequest::patch(uri.clone()), &change).status, 200);
+        let mut patched = stored();
+        assert!(patched["expTime"].is_string());
+        assert_eq!(
+            patched["discoveredEas"][0]["eas"]["easId"],
+            "eas-3043.example.com"
+        );
+        let mut whole = change.clone();
+        whole["eecId"] = serde_json::json!("eec-3043.example.com");
+        assert_eq!(send(SbiRequest::put(uri.clone()), &whole).status, 200);
+        let mut put = stored();
+        for registration in [&mut patched, &mut put] {
+            registration["expTime"].take();
+        }
+        assert_eq!(patched, put);
+
+        // Another member leaves the result of the matching as it is.
+        let other = serde_json::json!({ "ueType": "x" });
+        assert_eq!(send(SbiRequest::patch(uri), &other).status, 200);
+        assert_eq!(stored()["discoveredEas"], put["discoveredEas"]);
+        let id = eas.registration_id.unwrap();
+        ees_self().read().unwrap().eas_deregister(&id);
+    }
+
     /// #105 criterion 6, refusal half: TS 24.558 §5.2.2.2 — *"when a matching EAS
     /// is not identified for even one AC profile, the EES shall reject the request
     /// message ... 404 Not Found ... `RESOURCE_NOT_FOUND`"*. And the refusal must
@@ -8610,6 +8701,10 @@ mod tests {
 
         // An EEC registers, carrying the UE's GPSI and the EAS it uses.
         have_eec("eec-ueid-106", "msisdn-491701234567", "eas1.example.com");
+        let dev = |set: bool| {
+            let key = edge_ue_id::EdgeUeIdKey::from_root(&serde_yaml::Value::Null, !set);
+            edge_ue_id::set_key(key.unwrap());
+        };
 
         let fetch = || {
             let req = SbiRequest::post("/eees-ueidentifier/v1/fetch")
@@ -8620,6 +8715,11 @@ mod tests {
                 );
             block_on(ees_sbi_request_handler(req))
         };
+
+        // #3041: no secret, no identifier.
+        dev(false);
+        assert_eq!(fetch().status, 501);
+        dev(true);
 
         let resp = fetch();
         assert_eq!(resp.status, 200);

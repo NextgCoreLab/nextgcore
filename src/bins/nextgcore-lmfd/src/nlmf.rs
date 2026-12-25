@@ -38,16 +38,11 @@ pub mod cause {
     pub const LOCATION_TRANSFER_NOT_SUPPORTED: &str = "LOCATION_TRANSFER_NOT_SUPPORTED";
     pub const INSUFFICIENT_RESOURCES: &str = "INSUFFICIENT_RESOURCES";
     pub const EVENT_REPORT_UNRECOGNIZED: &str = "EVENT_REPORT_UNRECOGNIZED";
-    /// TS 29.572 Table 6.1.7.3-1 (`29572-k00.txt:7672`): **501 Not Implemented** —
-    /// "The request for creation of a subscription is rejected because none of the
-    /// events is supported by the LMF." #103 uses it for the area- and motion-event
-    /// deferred LDRs, which this LMF cannot arm.
+    /// 403: "A request for periodic or triggered location is not supported by the UE."
+    pub const UNSUPPORTED_BY_UE: &str = "UNSUPPORTED_BY_UE";
+    /// TS 29.572 Table 6.1.7.3-1: 501, "none of the events is supported by the LMF".
     pub const UNSUPPORTED_EVENT_TYPE: &str = "UNSUPPORTED_EVENT_TYPE";
     pub const LOCATION_MEASUREMENT_UNKNOWN: &str = "LOCATION_MEASUREMENT_UNKNOWN";
-    /// #104: the cause for a `404` on a UP-location subscription that does not
-    /// exist (TS 29.572 §6.1.4.9). `up-unsubscribe` previously answered `204` for
-    /// any id, so a consumer could not tell a real delete from a no-op.
-    pub const SUBSCRIPTION_NOT_FOUND: &str = "SUBSCRIPTION_NOT_FOUND";
 }
 
 // ---------------------------------------------------------------------------
@@ -130,6 +125,18 @@ pub struct InputData {
     pub area_event_info: Option<AreaEventInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub motion_event_info: Option<MotionEventInfo>,
+    /// The access types on which the UE may report an event (`ReportingAccessType`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reporting_access_types: Option<Vec<String>>,
+    /// Where the UE reports an event: inside these areas, or outside of them
+    /// (`reportingInd`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evt_rpt_allowed_areas: Option<Vec<ReportingArea>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reporting_ind: Option<String>,
+    /// Whether the UE supports the ExtendedFacility IE (TS 24.571 §5.3.1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extended_facility_ind: Option<bool>,
     #[serde(rename = "hgmlcCallBackURI", skip_serializing_if = "Option::is_none")]
     pub hgmlc_call_back_uri: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -383,26 +390,64 @@ pub struct PeriodicEventInfo {
     pub reporting_interval_ms: Option<u32>,
 }
 
-/// `AreaEventInfo` — area-based trigger parameters (TS 29.572).
-/// `areaDefinition` is the M IE (array of GAD area descriptions).
-/// Fidelity limit: area shapes are opaque `serde_json::Value` here;
-/// geometry parsing (TS 23.032 shapes) is E2E-gated (lmfd#0 deferred).
+/// `AreaEventInfo` (TS 29.572 §6.1.6.2.25): the areas whose crossing the UE reports.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AreaEventInfo {
-    pub area_definition: Vec<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub occurrence_info: Option<String>,
+    pub area_definition: Vec<ReportingArea>,
+    #[serde(flatten)]
+    pub reporting: EventReporting,
 }
 
-/// `MotionEventInfo` — motion-based trigger parameters (TS 29.572).
-/// `linearDistance` (metres) is the M IE.
+/// `MotionEventInfo` (TS 29.572 §6.1.6.2.27): the distance in metres after which the
+/// UE reports.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MotionEventInfo {
     pub linear_distance: u32,
+    #[serde(flatten)]
+    pub reporting: EventReporting,
+}
+
+/// The members that `AreaEventInfo` and `MotionEventInfo` share. The times are in
+/// seconds.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EventReporting {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub occurrence_info: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum_interval: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maximum_interval: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampling_interval: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reporting_duration: Option<u32>,
+    /// Whether each report needs a location; `true` when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reporting_location_req: Option<bool>,
+}
+
+/// `ReportingArea` (TS 29.572 §6.1.6.2.26).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportingArea {
+    pub area_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tai: Option<Tai>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ecgi: Option<Ecgi>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ncgi: Option<Ncgi>,
+}
+
+/// `Tai` (TS 29.571): the `tac` has 4 hexadecimal digits in EPS and 6 in 5GS.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Tai {
+    pub plmn_id: PlmnId,
+    pub tac: String,
 }
 
 /// `UeLocationServiceInd` string values (TS 29.572 yaml:2450-2457).
@@ -412,8 +457,8 @@ pub mod ue_location_service_ind {
 }
 
 /// `LdrType` string values (TS 29.572 LdrType, yaml:2356-2367) — the class of
-/// deferred location request. A8 drives the EventNotify scheduler for
-/// `PERIODIC` only; the area/motion triggers need UE-side event detection.
+/// deferred location request. For `PERIODIC` the LMF positions the UE at each interval
+/// (A8); the UE watches for the area and motion events (#3098).
 pub mod ldr_type {
     pub const UE_AVAILABLE: &str = "UE_AVAILABLE";
     pub const PERIODIC: &str = "PERIODIC";
@@ -532,33 +577,6 @@ pub struct LocMeasurements {
 #[serde(rename_all = "camelCase")]
 pub struct LocMeasurementResp {
     pub loc_measurements: Vec<LocMeasurements>,
-}
-
-/// `UpConfig` — POST /configure-up request body (TS 29.572 §6.1.4.7.2).
-/// M: upNotifyCallBackUri, notifCorrelationId + anyOf[supi, gpsi].
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct UpConfig {
-    pub up_notify_call_back_uri: String,
-    pub notif_correlation_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supi: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gpsi: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub amf_reallocation_ind: Option<bool>,
-}
-
-/// `UpSubscription` — POST /up-subscriptions request/response body (TS 29.572 §6.1.4.8.x).
-/// M: upNotifyCallBackUri, notifCorrelationId, supi.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct UpSubscription {
-    pub up_notify_call_back_uri: String,
-    pub notif_correlation_id: String,
-    pub supi: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gpsi: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -914,20 +932,6 @@ mod tests {
     }
 
     #[test]
-    fn test_up_config_parse() {
-        let json = r#"{
-            "upNotifyCallBackUri": "http://af/up-notify",
-            "notifCorrelationId": "notif-99",
-            "supi": "imsi-001010000000077"
-        }"#;
-        let d: UpConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(d.up_notify_call_back_uri, "http://af/up-notify");
-        assert_eq!(d.notif_correlation_id, "notif-99");
-        assert!(d.supi.is_some());
-        assert!(d.gpsi.is_none());
-    }
-
-    #[test]
     fn test_loc_measurement_resp_roundtrip() {
         let resp = LocMeasurementResp {
             loc_measurements: vec![LocMeasurements {
@@ -939,21 +943,6 @@ mod tests {
         assert_eq!(v["locMeasurements"][0]["locInfo"], "info-a");
         let back: LocMeasurementResp = serde_json::from_str(&json).unwrap();
         assert_eq!(resp, back);
-    }
-
-    #[test]
-    fn test_up_subscription_roundtrip() {
-        let sub = UpSubscription {
-            up_notify_call_back_uri: "http://af/up".to_string(),
-            notif_correlation_id: "nc-1".to_string(),
-            supi: "imsi-001010000000055".to_string(),
-            gpsi: None,
-        };
-        let json = serde_json::to_string(&sub).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(v["upNotifyCallBackUri"], "http://af/up");
-        let back: UpSubscription = serde_json::from_str(&json).unwrap();
-        assert_eq!(sub, back);
     }
 
     // -- lmfd#1: InputData LDR fields parse -----------------------------------

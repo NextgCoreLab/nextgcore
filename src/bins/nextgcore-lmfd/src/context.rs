@@ -262,7 +262,21 @@ pub struct LdrContext {
     /// transferred it here (LocationContextTransfer); only it may replace or
     /// cancel it. `None` when made without a verified identity (under `dev`).
     pub owner: Option<String>,
+    /// What the reports of an area or motion event need (#3098); `None` for another
+    /// type.
+    pub event: Option<crate::event_ldr::EventSession>,
 }
+
+/// An LCS Periodic-Triggered Invoke that waits for the UE's answer (#3098).
+#[derive(Debug)]
+struct LcsInvoke {
+    ue_context_id: String,
+    ti: u8,
+    answer: tokio::sync::oneshot::Sender<crate::event_ldr::InvokeAnswer>,
+}
+
+/// What ends the key of a UE's subscription for location services messages (#3098).
+pub const LCS_SUBSCRIPTION_SUFFIX: &str = "|lcs";
 
 /// A stored LDR with the number of the activation that stored it.
 #[derive(Debug)]
@@ -641,40 +655,13 @@ pub struct LmfContext {
     /// tokens their URIs carry (#1518). In memory only, and capped at
     /// [`MAX_AMF_SUBSCRIPTIONS`].
     amf_subscriptions: RwLock<HashMap<String, AmfSubscription>>,
+    /// The invokes that wait for a UE's answer, by their LCS correlation (#3098).
+    lcs_invokes: RwLock<HashMap<String, LcsInvoke>>,
     /// Advertised base URI for our A4 notify callback routes
     /// (e.g. `http://10.0.0.5:7816`), set at startup from the SBI bind args.
     callback_base: RwLock<Option<String>>,
     /// Our NF instance id (servingLMFIdentification, TS 29.518).
     nf_instance_id: RwLock<Option<String>>,
-    /// UP-location subscriptions (`up-subscriptions`, TS 29.572 §6.1.4.8),
-    /// keyed by the LMF-minted `subscriptionId` (#104).
-    ///
-    /// `up-subscribe` used to mint a UUID, echo the body and store NOTHING, and
-    /// `up-unsubscribe` ignored the id and always answered 204 — so a consumer
-    /// deleting a subscription that never existed was told it succeeded, and a
-    /// subscribed consumer's state was unretrievable. Fabricated success in both
-    /// directions.
-    /// #1865: each with the verified NF Instance ID of the consumer that
-    /// created it, the only one that may delete it (`None` under `dev` with no
-    /// verified identity).
-    up_subscriptions: RwLock<HashMap<String, (crate::nlmf::UpSubscription, Option<String>)>>,
-    /// UP-location configurations (`configure-up`, TS 29.572 §6.1.4.7), keyed by
-    /// the UE identity the configuration is for (`supi`, else `gpsi`) — #104.
-    /// Previously validated and discarded.
-    up_configs: RwLock<HashMap<String, crate::nlmf::UpConfig>>,
-    /// `Nlmf_DataExposure` subscriptions (TS 29.572 §5.4), keyed by the
-    /// LMF-minted `subscriptionId` (#104). The whole service was absent before.
-    /// #1865: each with its creator's verified NF Instance ID, as
-    /// [`Self::up_subscriptions`].
-    exposure_subscriptions: RwLock<
-        HashMap<
-            String,
-            (
-                crate::broadcast_exposure::LmfDataExposureSubscription,
-                Option<String>,
-            ),
-        >,
-    >,
     /// NRPPa exchanges awaiting their answer, keyed by `(procedure code,
     /// NRPPATransactionID)` (#807). The uplink notify hands a matching
     /// SUCCESSFUL/UNSUCCESSFUL OUTCOME to the waiter instead of the E-CID path.
@@ -731,9 +718,6 @@ impl LmfContext {
             ue_capabilities: RwLock::new(HashMap::new()),
             capability_exchanges: RwLock::new(HashMap::new()),
             capability_unanswered: RwLock::new(HashMap::new()),
-            up_subscriptions: RwLock::new(HashMap::new()),
-            up_configs: RwLock::new(HashMap::new()),
-            exposure_subscriptions: RwLock::new(HashMap::new()),
             ldr_sessions: RwLock::new(HashMap::new()),
             ldr_next_activation: std::sync::atomic::AtomicU64::new(1),
             ldr_tasks: RwLock::new(HashMap::new()),
@@ -741,6 +725,7 @@ impl LmfContext {
             positioning_txn_index: RwLock::new(HashMap::new()),
             positioning_request_index: RwLock::new(HashMap::new()),
             amf_subscriptions: RwLock::new(HashMap::new()),
+            lcs_invokes: RwLock::new(HashMap::new()),
             callback_base: RwLock::new(None),
             nf_instance_id: RwLock::new(None),
             nrppa_waiters: RwLock::new(HashMap::new()),
@@ -808,140 +793,6 @@ impl LmfContext {
 
     pub fn supported_methods(&self) -> &[PositioningMethod] {
         &self.supported_methods
-    }
-
-    // ---- #104: UP-location subscriptions and configurations ------------------
-
-    /// Store a UP-location subscription, bound to `owner` (#1865), under a
-    /// freshly minted id; returns the id.
-    pub fn up_subscription_insert(
-        &self,
-        sub: crate::nlmf::UpSubscription,
-        owner: Option<String>,
-    ) -> Option<String> {
-        let mut subs = self.up_subscriptions.write().ok()?;
-        let id = uuid::Uuid::new_v4().to_string();
-        subs.insert(id.clone(), (sub, owner));
-        Some(id)
-    }
-
-    /// The stored subscription for `id`, if any.
-    pub fn up_subscription_find(&self, id: &str) -> Option<crate::nlmf::UpSubscription> {
-        self.up_subscriptions
-            .read()
-            .ok()?
-            .get(id)
-            .map(|(s, _)| s.clone())
-    }
-
-    /// #1865: the owner of UP-location subscription `id`: `None` when the id
-    /// is unknown, `Some(None)` when it is ownerless.
-    pub fn up_subscription_owner(&self, id: &str) -> Option<Option<String>> {
-        self.up_subscriptions
-            .read()
-            .ok()?
-            .get(id)
-            .map(|(_, o)| o.clone())
-    }
-
-    /// Remove a UP-location subscription. `None` when the id is unknown, which is
-    /// what lets `up-unsubscribe` answer 404 instead of a fabricated 204.
-    pub fn up_subscription_remove(&self, id: &str) -> Option<crate::nlmf::UpSubscription> {
-        self.up_subscriptions
-            .write()
-            .ok()?
-            .remove(id)
-            .map(|(s, _)| s)
-    }
-
-    pub fn up_subscription_count(&self) -> usize {
-        self.up_subscriptions.read().map(|s| s.len()).unwrap_or(0)
-    }
-
-    /// Record a UP-location configuration for a UE, keyed by `supi` else `gpsi`.
-    /// Returns the key used, so the caller can log what it stored against.
-    pub fn up_config_store(&self, config: crate::nlmf::UpConfig) -> Option<String> {
-        let key = config.supi.clone().or_else(|| config.gpsi.clone())?;
-        self.up_configs.write().ok()?.insert(key.clone(), config);
-        Some(key)
-    }
-
-    /// The stored UP configuration for a UE identity.
-    pub fn up_config_find(&self, ue_id: &str) -> Option<crate::nlmf::UpConfig> {
-        self.up_configs.read().ok()?.get(ue_id).cloned()
-    }
-
-    // ---- #104: Nlmf_DataExposure subscriptions -------------------------------
-
-    /// Store a data-exposure subscription, bound to `owner` (#1865), under a
-    /// freshly minted id.
-    pub fn exposure_subscription_insert(
-        &self,
-        sub: crate::broadcast_exposure::LmfDataExposureSubscription,
-        owner: Option<String>,
-    ) -> Option<String> {
-        let mut subs = self.exposure_subscriptions.write().ok()?;
-        let id = uuid::Uuid::new_v4().to_string();
-        subs.insert(id.clone(), (sub, owner));
-        Some(id)
-    }
-
-    pub fn exposure_subscription_find(
-        &self,
-        id: &str,
-    ) -> Option<crate::broadcast_exposure::LmfDataExposureSubscription> {
-        self.exposure_subscriptions
-            .read()
-            .ok()?
-            .get(id)
-            .map(|(s, _)| s.clone())
-    }
-
-    /// #1865: the owner of data-exposure subscription `id`: `None` when the id
-    /// is unknown, `Some(None)` when it is ownerless.
-    pub fn exposure_subscription_owner(&self, id: &str) -> Option<Option<String>> {
-        self.exposure_subscriptions
-            .read()
-            .ok()?
-            .get(id)
-            .map(|(_, o)| o.clone())
-    }
-
-    /// Replace an existing subscription (the PATCH result). `false` when the id is
-    /// unknown, so a modify cannot create a resource at a consumer-chosen id.
-    pub fn exposure_subscription_replace(
-        &self,
-        id: &str,
-        sub: crate::broadcast_exposure::LmfDataExposureSubscription,
-    ) -> bool {
-        let Ok(mut subs) = self.exposure_subscriptions.write() else {
-            return false;
-        };
-        // The replacement keeps the subscription's owner (#1865).
-        let Some(entry) = subs.get_mut(id) else {
-            return false;
-        };
-        entry.0 = sub;
-        true
-    }
-
-    #[cfg(test)]
-    pub fn exposure_subscription_count(&self) -> usize {
-        self.exposure_subscriptions
-            .read()
-            .map(|s| s.len())
-            .unwrap_or(0)
-    }
-
-    pub fn exposure_subscription_remove(
-        &self,
-        id: &str,
-    ) -> Option<crate::broadcast_exposure::LmfDataExposureSubscription> {
-        self.exposure_subscriptions
-            .write()
-            .ok()?
-            .remove(id)
-            .map(|(s, _)| s)
     }
 
     /// Is a real positioning measurement source wired (#104)?
@@ -1343,6 +1194,99 @@ impl LmfContext {
             if tasks.get(ldr_reference).map(|(a, _)| *a) == Some(activation) {
                 tasks.remove(ldr_reference);
             }
+        }
+    }
+
+    /// End `activation` of an LDR from outside its task, which is aborted. `false` when it
+    /// has ended already, so of two reports that end it only one does (#3098).
+    pub fn ldr_end(&self, ldr_reference: &str, activation: u64) -> bool {
+        let Ok(mut l) = self.ldr_sessions.write() else {
+            return false;
+        };
+        if l.get(ldr_reference).map(|s| s.activation) != Some(activation) {
+            return false;
+        }
+        l.remove(ldr_reference);
+        if let Ok(mut tasks) = self.ldr_tasks.write() {
+            if tasks.get(ldr_reference).map(|(a, _)| *a) == Some(activation) {
+                if let Some((_, task)) = tasks.remove(ldr_reference) {
+                    task.abort();
+                }
+            }
+        }
+        true
+    }
+
+    /// The LDR for whose events the UE `ue_context_id` sends this reference and H-GMLC
+    /// callback URI, and its activation (#3098).
+    pub fn event_ldr_find(
+        &self,
+        ue_context_id: &str,
+        reference: &[u8],
+        hgmlc_uri: &str,
+    ) -> Option<(u64, LdrContext)> {
+        let l = self.ldr_sessions.read().ok()?;
+        let found = l.values().find(|s| {
+            s.ldr.hgmlc_callback_uri.as_deref() == Some(hgmlc_uri)
+                && s.ldr
+                    .event
+                    .as_ref()
+                    .is_some_and(|e| e.ue_context_id == ue_context_id && e.reference == reference)
+        })?;
+        Some((found.activation, found.ldr.clone()))
+    }
+
+    /// Wait for the answer of a UE to an invoke with the LCS correlation `corr` (#3098):
+    /// the transaction identifier to use and where the answer comes. `None` when all 7
+    /// identifiers are in use for this UE.
+    pub fn lcs_invoke_begin(
+        &self,
+        corr: &str,
+        ue_context_id: &str,
+    ) -> Option<(
+        u8,
+        tokio::sync::oneshot::Receiver<crate::event_ldr::InvokeAnswer>,
+    )> {
+        let mut invokes = self.lcs_invokes.write().ok()?;
+        let ti = (0..7).find(|ti| {
+            !invokes
+                .values()
+                .any(|i| i.ti == *ti && i.ue_context_id == ue_context_id)
+        })?;
+        let (answer, rx) = tokio::sync::oneshot::channel();
+        let invoke = LcsInvoke {
+            ue_context_id: ue_context_id.to_string(),
+            ti,
+            answer,
+        };
+        invokes.insert(corr.to_string(), invoke);
+        Some((ti, rx))
+    }
+
+    /// A UE answered the invoke `corr`. `false` when none waits for it.
+    pub fn lcs_invoke_answer(
+        &self,
+        corr: &str,
+        ue_context_id: &str,
+        ti: u8,
+        answer: crate::event_ldr::InvokeAnswer,
+    ) -> bool {
+        let Ok(mut invokes) = self.lcs_invokes.write() else {
+            return false;
+        };
+        let waits = invokes
+            .get(corr)
+            .is_some_and(|i| i.ue_context_id == ue_context_id && i.ti == ti);
+        waits
+            && invokes
+                .remove(corr)
+                .is_some_and(|i| i.answer.send(answer).is_ok())
+    }
+
+    /// The invoke `corr` waits no longer.
+    pub fn lcs_invoke_end(&self, corr: &str) {
+        if let Ok(mut invokes) = self.lcs_invokes.write() {
+            invokes.remove(corr);
         }
     }
 
@@ -2103,7 +2047,8 @@ impl LmfContext {
     ///
     /// At [`MAX_AMF_SUBSCRIPTIONS`] the oldest created entry is evicted (its tokens
     /// stop being admitted) and returned, so the caller can unsubscribe it at its
-    /// AMF. Entries still in flight are never evicted; when every entry is in
+    /// AMF. One that an active event needs goes last (#3098). Entries still in flight are
+    /// never evicted; when every entry is in
     /// flight the start is refused.
     pub fn amf_subscription_begin(
         &self,
@@ -2111,6 +2056,20 @@ impl LmfContext {
         amf: &crate::namf_client::DiscoveredAmf,
         ue_context_id: Option<&str>,
     ) -> Option<(SubscriptionStart, Option<AmfSubscription>)> {
+        // #3098: the reports of an active event come on its UE's LCS subscription.
+        let reporting: std::collections::HashSet<String> = self
+            .ldr_sessions
+            .read()
+            .ok()?
+            .values()
+            .filter_map(|s| Some(s.ldr.event.as_ref()?.ue_context_id.clone()))
+            .collect();
+        let needed = |key: &str, s: &AmfSubscription| {
+            key.ends_with(LCS_SUBSCRIPTION_SUFFIX)
+                && s.ue_context_id
+                    .as_ref()
+                    .is_some_and(|ue| reporting.contains(ue))
+        };
         let mut subs = self.amf_subscriptions.write().ok()?;
         subs.retain(|_, s| !s.is_over());
         let mut replaces = match subs.get(key) {
@@ -2123,7 +2082,7 @@ impl LmfContext {
             let oldest = subs
                 .iter()
                 .filter(|(_, s)| s.subscription_id.is_some())
-                .min_by_key(|(_, s)| s.seq)
+                .min_by_key(|(k, s)| (needed(k, s), s.seq))
                 .map(|(k, _)| k.clone())?;
             if oldest == key {
                 replaces = None;
@@ -3517,6 +3476,7 @@ mod tests {
                     reporting_interval_ms: None,
                 }),
                 owner: None,
+                event: None,
             },
         )
     }
@@ -3585,6 +3545,7 @@ mod tests {
                     reporting_interval_ms: None,
                 }),
                 owner: None,
+                event: None,
             },
         );
         let found = ctx.ldr_find("aa10").unwrap();
@@ -4114,6 +4075,7 @@ mod tests_real_solve {
             supi: Some("imsi-001010000000099".to_string()),
             periodic_event_info: None,
             owner: None,
+            event: None,
         };
         // Register: find should return Some
         super::tests::store(&ctx, ldr);

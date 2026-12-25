@@ -2,6 +2,7 @@
 //!
 //! Port of src/pcf/context.c - PCF context with UE AM/SM lists, session list, and hash tables
 
+use nextgcore_sbi::datetime::now_epoch_secs as now_secs;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -613,6 +614,9 @@ pub struct PcfSess {
     /// ([`crate::rule_status`]). `#[serde(default)]` for older snapshots.
     #[serde(default)]
     pub rule_status: crate::rule_status::RuleStatus,
+    /// #2848: the PCC rules the UE asked for. `#[serde(default)]` for older snapshots.
+    #[serde(default)]
+    pub ue_rules: crate::ue_rules::UeRules,
     /// #2854: what the SMF has yet to confirm removing. `#[serde(default)]` for older
     /// snapshots.
     #[serde(default)]
@@ -647,6 +651,11 @@ pub struct PcfSess {
     /// loads as `None` rather than failing the whole record.
     #[serde(default)]
     pub access_type: Option<AccessType>,
+    /// #2876: the `ratType` and the `servingNetwork` last seen, as the SMF gave them.
+    #[serde(default)]
+    pub rat_type: Option<String>,
+    #[serde(default)]
+    pub serving_network: Option<serde_json::Value>,
     /// The UDR's `SmPolicyDnnData` for this session's S-NSSAI and DNN, as last read
     /// over Nudr_DataRepository (TS 29.519 §5.2).
     ///
@@ -792,6 +801,7 @@ impl PcfSess {
             af_qos_mon: Vec::new(),
             qos_mon_provisioned: false,
             rule_status: Default::default(),
+            ue_rules: Default::default(),
             sm_removals: Default::default(),
             af_outcomes: Default::default(),
             sm_notify_order: Default::default(),
@@ -799,6 +809,8 @@ impl PcfSess {
             policy_triggers: Vec::new(),
             sm_packet_delay_failure_report: false,
             access_type: None,
+            rat_type: None,
+            serving_network: None,
             policy_dnn_data: None,
             tsc_containers: Default::default(),
             origination_ms: None,
@@ -1490,7 +1502,15 @@ pub struct PcEventSubscription {
     /// `filterDnns` — when non-empty, only events for these DNNs are reported.
     #[serde(default)]
     pub filter_dnns: Vec<String>,
-    /// `groupId` — reported alongside, never used to widen scope.
+    /// `filterSnssais`: when non-empty, only events for these slices are reported (#2865).
+    #[serde(default)]
+    pub filter_snssais: Vec<SNssai>,
+    /// `snssaiDnns`: when non-empty, only events for these slices, each with its DNNs
+    /// (any without) (#2865).
+    #[serde(default)]
+    pub snssai_dnns: Vec<(SNssai, Vec<String>)>,
+    /// `groupId`. This PCF knows no groups, so it is refused (#2865). One in a state file of
+    /// an older build stays, and nothing is reported for it.
     #[serde(default)]
     pub group_id: Option<String>,
     /// `eventsRepInfo.maxReportNbr`. `None` means unlimited.
@@ -1500,6 +1520,17 @@ pub struct PcEventSubscription {
     /// `maxReportNbr` can be enforced across a restart rather than reset by it.
     #[serde(default)]
     pub report_count: u32,
+    /// `eventsRepInfo.monDur`: the end of the subscription, in seconds since 1970 (#2866).
+    #[serde(default)]
+    pub expiry: Option<u64>,
+    /// `repPeriod` of a PERIODIC subscription, in seconds, and when the last period began.
+    #[serde(default)]
+    pub period: Option<u64>,
+    #[serde(default)]
+    pub period_start: u64,
+    /// `sampRatio`: the percentage of the UEs that is reported.
+    #[serde(default)]
+    pub sampling: Option<u8>,
     /// The received document, echoed verbatim on GET.
     pub raw: serde_json::Value,
     /// #1865: the verified NF Instance ID of the consumer that subscribed
@@ -1529,29 +1560,79 @@ impl PcEventSubscription {
             .collect()
     }
 
-    /// Whether this subscription asked for `event` and may still report.
+    /// Whether `event` is to be reported when it happens.
     pub fn wants(&self, event: &str) -> bool {
-        if !self.event_subs.iter().any(|e| e == event) {
-            return false;
-        }
-        match self.max_report_nbr {
-            Some(max) => self.report_count < max,
-            None => true,
-        }
+        self.period.is_none() && self.event_subs.iter().any(|e| e == event)
     }
 
-    /// Whether `dnn` passes `filterDnns`. An absent filter matches everything;
-    /// an event carrying no DNN passes only when no DNN filter was set, since
-    /// "unknown" must not be treated as "matches".
-    pub fn dnn_matches(&self, dnn: Option<&str>) -> bool {
-        if self.filter_dnns.is_empty() {
-            return true;
-        }
-        match dnn {
-            Some(d) => self.filter_dnns.iter().any(|f| f == d),
-            None => false,
-        }
+    /// Whether the subscription ceased to exist: `monDur` or `maxReportNbr` is reached.
+    pub fn over(&self, now: u64) -> bool {
+        self.expiry.is_some_and(|at| at <= now)
+            || self
+                .max_report_nbr
+                .is_some_and(|max| self.report_count >= max)
     }
+
+    /// Whether an event about `subject` passes the filters. What the event does not have
+    /// passes no filter: "unknown" must not be treated as "matches".
+    pub fn admits(&self, subject: &EventSubject) -> bool {
+        let dnn_in = |dnns: &[String]| {
+            let dnn = subject.dnn.as_deref();
+            dnn.is_some_and(|dnn| dnns.iter().any(|f| same_dnn(f, dnn)))
+        };
+        let slice = subject.s_nssai.as_ref();
+        let slice_is = |f: &SNssai| slice.is_some_and(|s| same_slice(f, s));
+        self.group_id.is_none()
+            && (self.filter_dnns.is_empty() || dnn_in(&self.filter_dnns))
+            && (self.filter_snssais.is_empty() || self.filter_snssais.iter().any(slice_is))
+            && (self.snssai_dnns.is_empty()
+                || (self.snssai_dnns.iter())
+                    .any(|(s, dnns)| slice_is(s) && (dnns.is_empty() || dnn_in(dnns))))
+            && self.samples(subject.supi.as_deref())
+    }
+
+    /// Whether the UE is in the random subset that `sampRatio` asks for. It stays the same
+    /// for the life of the subscription.
+    fn samples(&self, supi: Option<&str>) -> bool {
+        use std::hash::{Hash, Hasher};
+        let Some(percent) = self.sampling else {
+            return true;
+        };
+        let Some(supi) = supi else {
+            return false;
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (&self.subscription_id, supi).hash(&mut hasher);
+        hasher.finish() % 100 < u64::from(percent)
+    }
+}
+
+/// Which UE and PDU session a policy control event is about, as far as it is known.
+#[derive(Debug, Clone, Default)]
+pub struct EventSubject {
+    pub supi: Option<String>,
+    pub dnn: Option<String>,
+    pub s_nssai: Option<SNssai>,
+}
+
+/// A filter with the Network Identifier only is for each Operator Identifier (TS 29.523
+/// Table 5.6.2.2-1). DNNs are not case sensitive (TS 23.003 §9.1).
+fn same_dnn(filter: &str, dnn: &str) -> bool {
+    let network = |d: &str| {
+        let lower = d.to_ascii_lowercase();
+        lower.split(".mnc").next().unwrap_or_default().to_string()
+    };
+    if filter.to_ascii_lowercase().contains(".mnc") && dnn.to_ascii_lowercase().contains(".mnc") {
+        filter.eq_ignore_ascii_case(dnn)
+    } else {
+        network(filter) == network(dnn)
+    }
+}
+
+/// SD FFFFFF is "no SD" (TS 23.003 §28.4.2).
+fn same_slice(a: &SNssai, b: &SNssai) -> bool {
+    let sd = |s: &SNssai| s.sd.filter(|sd| *sd != 0xFF_FFFF);
+    a.sst == b.sst && sd(a) == sd(b)
 }
 
 /// PCF Context - main context structure for PCF
@@ -1836,19 +1917,9 @@ impl PcfContext {
 
     // ── Npcf_EventExposure subscriptions (TS 29.523) ─────────────────────────
 
-    /// Create an Individual Policy Control Events Subscription. Returns `None`
-    /// only when a lock is poisoned.
-    pub fn event_sub_add(
-        &self,
-        notif_uri: &str,
-        notif_id: &str,
-        event_subs: Vec<String>,
-        filter_dnns: Vec<String>,
-        group_id: Option<String>,
-        max_report_nbr: Option<u32>,
-        raw: serde_json::Value,
-        owner: Option<String>,
-    ) -> Option<PcEventSubscription> {
+    /// Create an Individual Policy Control Events Subscription from `sub`, whose ids are
+    /// assigned here.
+    pub fn event_sub_add(&self, sub: PcEventSubscription) -> PcEventSubscription {
         let sub = {
             let mut list = write_through_poison(&self.event_sub_list);
             let mut hash = write_through_poison(&self.event_sub_id_hash);
@@ -1858,27 +1929,22 @@ impl PcfContext {
                 // Opaque to the consumer and unguessable, so one AF cannot walk
                 // another's subscription resources by incrementing an integer.
                 subscription_id: Uuid::new_v4().to_string(),
-                notif_uri: notif_uri.to_string(),
-                notif_id: notif_id.to_string(),
-                event_subs,
-                filter_dnns,
-                group_id,
-                max_report_nbr,
-                report_count: 0,
-                raw,
-                owner,
+                ..sub
             };
             hash.insert(sub.subscription_id.clone(), id);
             list.insert(id, sub.clone());
             sub
         };
         self.persist();
-        Some(sub)
+        sub
     }
 
+    /// The subscription, unless it is over.
     pub fn event_sub_find_by_subscription_id(&self, sub_id: &str) -> Option<PcEventSubscription> {
+        // `event_sub_list` before its index, as everywhere.
+        let list = read_through_poison(&self.event_sub_list);
         let id = *read_through_poison(&self.event_sub_id_hash).get(sub_id)?;
-        read_through_poison(&self.event_sub_list).get(&id).cloned()
+        list.get(&id).filter(|s| !s.over(now_secs())).cloned()
     }
 
     /// Replace a subscription in place (PUT). The `subscription_id` and pool id
@@ -1912,43 +1978,99 @@ impl PcfContext {
         Some(sub)
     }
 
-    /// Every subscription that asked for `event`, has not exhausted
-    /// `maxReportNbr`, and whose `filterDnns` admits `dnn`.
-    ///
-    /// Returns clones so the caller can send notifications without holding a
-    /// lock across an await — the notify path is async and the guard is not
-    /// `Send`-safe to hold across it.
-    pub fn event_subs_wanting(&self, event: &str, dnn: Option<&str>) -> Vec<PcEventSubscription> {
+    /// The subscriptions to which `event` about `subject` is to be reported.
+    pub fn event_subs_wanting(
+        &self,
+        event: &str,
+        subject: &EventSubject,
+    ) -> Vec<PcEventSubscription> {
+        self.event_subs_where(|s| s.wants(event) && s.admits(subject))
+    }
+
+    /// The subscriptions that are not over and that `pred` accepts, ordered by id.
+    fn event_subs_where(
+        &self,
+        pred: impl Fn(&PcEventSubscription) -> bool,
+    ) -> Vec<PcEventSubscription> {
         // Through the poison (#344): giving up here returns "nobody subscribed",
         // which drops every notification for the life of the process.
         let list = read_through_poison(&self.event_sub_list);
-        let mut out: Vec<PcEventSubscription> = list
-            .values()
-            .filter(|s| s.wants(event) && s.dnn_matches(dnn))
-            .cloned()
-            .collect();
-        // Stable order so a multi-subscription notification fan-out is
-        // deterministic in tests rather than HashMap-iteration order.
+        let now = now_secs();
+        let live = list.values().filter(|s| !s.over(now) && pred(s));
+        let mut out: Vec<PcEventSubscription> = live.cloned().collect();
         out.sort_by_key(|s| s.id);
         out
     }
 
-    /// Charge one report against `maxReportNbr`. Separate from the send so the
-    /// counter moves only for a notification actually dispatched.
-    pub fn event_sub_count_report(&self, id: u64) {
-        let counted = {
+    /// Count one report of this subscription, before it is sent: `false` when it may send
+    /// none any more. With its last report the subscription ceases to exist (TS 29.523 Table
+    /// 5.6.2.4-1, `maxReportNbr`).
+    pub fn event_sub_claim_report(&self, id: u64) -> bool {
+        let claimed = {
             let mut list = write_through_poison(&self.event_sub_list);
-            match list.get_mut(&id) {
-                Some(sub) => {
-                    sub.report_count = sub.report_count.saturating_add(1);
-                    true
-                }
-                None => false,
+            let now = now_secs();
+            let Some(sub) = list.get_mut(&id).filter(|s| !s.over(now)) else {
+                return false;
+            };
+            sub.report_count = sub.report_count.saturating_add(1);
+            if sub.over(now) {
+                let sub_id = sub.subscription_id.clone();
+                write_through_poison(&self.event_sub_id_hash).remove(&sub_id);
+                list.remove(&id);
             }
+            true
         };
-        if counted {
-            self.persist();
+        self.persist();
+        claimed
+    }
+
+    /// Remove the subscriptions that are over: how many.
+    pub fn event_subs_sweep(&self) -> usize {
+        let now = now_secs();
+        if !read_through_poison(&self.event_sub_list)
+            .values()
+            .any(|s| s.over(now))
+        {
+            return 0;
         }
+        let gone = {
+            let mut list = write_through_poison(&self.event_sub_list);
+            let mut hash = write_through_poison(&self.event_sub_id_hash);
+            let before = list.len();
+            list.retain(|_, s| !s.over(now));
+            hash.retain(|_, id| list.contains_key(id));
+            before - list.len()
+        };
+        self.persist();
+        gone
+    }
+
+    /// The PERIODIC subscriptions whose period ended. The next one starts now.
+    pub fn event_subs_periodic_due(&self) -> Vec<PcEventSubscription> {
+        let now = now_secs();
+        let due = self.event_subs_where(|s| {
+            s.period
+                .is_some_and(|p| s.period_start.saturating_add(p) <= now)
+        });
+        if !due.is_empty() {
+            let mut list = write_through_poison(&self.event_sub_list);
+            for sub in &due {
+                if let Some(sub) = list.get_mut(&sub.id) {
+                    sub.period_start = now;
+                }
+            }
+        }
+        due
+    }
+
+    /// Every AM policy association, ordered by id.
+    pub fn ue_am_all(&self) -> Vec<PcfUeAm> {
+        let mut all: Vec<PcfUeAm> = read_through_poison(&self.ue_am_list)
+            .values()
+            .cloned()
+            .collect();
+        all.sort_by_key(|a| a.id);
+        all
     }
 
     pub fn event_sub_count(&self) -> usize {
@@ -5051,19 +5173,16 @@ mod tests {
 
         let sub_id = {
             let ctx = ctx_with_state(&path);
-            let sub = ctx
-                .event_sub_add(
-                    "http://127.0.0.1:9/cb",
-                    "n-restart",
-                    vec!["PLMN_CH".to_string(), "AC_TY_CH".to_string()],
-                    vec!["internet".to_string()],
-                    Some("group-1".to_string()),
-                    Some(3),
-                    serde_json::json!({"notifId": "n-restart", "vendorExtra": 42}),
-                    Some("aaaaaaaa-1865-4000-8000-0000000000cc".to_string()),
-                )
-                .expect("subscription added");
-            ctx.event_sub_count_report(sub.id);
+            let stored = serde_json::json!({
+                "id": 0, "subscription_id": "", "notif_uri": "http://127.0.0.1:9/cb",
+                "notif_id": "n-restart", "event_subs": ["PLMN_CH", "AC_TY_CH"],
+                "filter_dnns": ["internet"], "max_report_nbr": 3,
+                "raw": { "notifId": "n-restart", "vendorExtra": 42 },
+                "owner": "aaaaaaaa-1865-4000-8000-0000000000cc",
+            });
+            // As an older build wrote it: without the members of #2865 and #2866.
+            let sub = ctx.event_sub_add(serde_json::from_value(stored).expect("read"));
+            assert!(ctx.event_sub_claim_report(sub.id));
             sub.subscription_id
         };
 
@@ -5076,7 +5195,6 @@ mod tests {
         assert_eq!(sub.notif_uri, "http://127.0.0.1:9/cb");
         assert_eq!(sub.event_subs, vec!["PLMN_CH", "AC_TY_CH"]);
         assert_eq!(sub.filter_dnns, vec!["internet"]);
-        assert_eq!(sub.group_id.as_deref(), Some("group-1"));
         assert_eq!(sub.max_report_nbr, Some(3));
         assert_eq!(
             sub.report_count, 1,
@@ -5091,12 +5209,17 @@ mod tests {
         );
 
         // The subscription is still selectable by the matching rules.
-        assert_eq!(
-            restored
-                .event_subs_wanting("PLMN_CH", Some("internet"))
-                .len(),
-            1
-        );
+        let internet = EventSubject {
+            dnn: Some("internet".into()),
+            ..Default::default()
+        };
+        assert_eq!(restored.event_subs_wanting("PLMN_CH", &internet).len(), 1);
+        // One for a group, which an older build took, is about nobody.
+        let group = PcEventSubscription {
+            group_id: Some("group-1".into()),
+            ..sub
+        };
+        assert!(!group.admits(&internet));
 
         // A deleted subscription is NOT resurrected by a restart.
         restored

@@ -136,13 +136,17 @@ impl NgapServer {
     {
         let step = self.next_registration_step;
         let now = Instant::now();
-        let Some((started, limit)) = self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+        let Some((started, limit, priority)) = self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
             s.procedure.step = Some(step);
             let limit = match s.procedure.fallback {
                 true => FALLBACK_LIMIT,
                 false => REGISTRATION_LIMIT,
             };
-            (*s.procedure.started.get_or_insert(now), limit)
+            (
+                *s.procedure.started.get_or_insert(now),
+                limit,
+                s.sbi_priority(),
+            )
         }) else {
             return;
         };
@@ -161,7 +165,7 @@ impl NgapServer {
                 Some(SbiOutcome::Registration(Box::new(StepAnswer {
                     step,
                     ue,
-                    result: work(deadline).await,
+                    result: with_priority(priority, work(deadline)).await,
                 })))
             });
     }
@@ -557,7 +561,6 @@ async fn make_completion_calls(
         log::error!("[{supi}] {what} failed: {e}");
         gmm_cause_from_sbi_error(&e)
     };
-    let (serving_mcc, serving_mnc) = plmn_mcc_mnc_strings(&ue.amf_ue.nr_tai.plmn_id);
     let (guami_plmn, own_amf_id) = own_guami(&ue.amf_ue);
     let guami = uecm_guami(&guami_plmn, &own_amf_id);
     let served = guami.clone();
@@ -599,14 +602,39 @@ async fn make_completion_calls(
     )
     .await
     .map_err(|e| failed("Nudm_SDM_Get", e))?;
-    within(until, subscribe_to_udm_sdm(ue, &udm.0, udm.1, &supi))
-        .await
-        .map_err(|e| failed("Nudm_SDM_Subscribe", e))?;
+    // The subscription can be what makes the UE a priority one (TS 29.500 §6.8.4).
+    ue.amf_ue.priority_subscription = am_data.priority_subscription;
+    let priority = ue.sbi_priority();
+    with_priority(
+        priority,
+        within(until, subscribe_to_udm_sdm(ue, &udm.0, udm.1, &supi)),
+    )
+    .await
+    .map_err(|e| failed("Nudm_SDM_Subscribe", e))?;
     done.sdm = ue.sdm_subscription_id.clone().map(|id| SdmSubscription {
         id,
         udm,
         token: ue.amf_ue.sdm_notify_token.clone(),
     });
+
+    with_priority(
+        priority,
+        complete_with_subscription(done, ue, am_data, emergency_dnn, &served, until),
+    )
+    .await
+}
+
+/// The rest of [`make_completion_calls`], with what the UDM has for the subscriber.
+async fn complete_with_subscription(
+    done: &mut Completed,
+    ue: &mut UeNasContext,
+    am_data: crate::sbi_path::AmDataResponse,
+    emergency_dnn: &str,
+    served: &crate::context::UecmGuami,
+    until: tokio::time::Instant,
+) -> std::result::Result<Admission, GmmCause> {
+    let supi = done.supi.clone();
+    let (serving_mcc, serving_mnc) = plmn_mcc_mnc_strings(&ue.amf_ue.nr_tai.plmn_id);
 
     // 3) Npcf_AMPolicyControl_Create
     #[cfg(test)]
@@ -626,7 +654,10 @@ async fn make_completion_calls(
         ),
     )
     .await
-    .map_err(|e| failed("Npcf_AMPolicyControl_Create", e))?;
+    .map_err(|e| {
+        log::error!("[{supi}] Npcf_AMPolicyControl_Create failed: {e}");
+        gmm_cause_from_sbi_error(&e)
+    })?;
     done.am_policy = Some(AmPolicyAssociation { id, pcf, token });
     // The UE policy association is created after the Registration Accept
     // ([`NgapServer::create_ue_policy_association`], #91).
@@ -1226,7 +1257,7 @@ impl NgapServer {
                 });
             }
             (UecmRegistration::Yes { guami, .. } | UecmRegistration::Unsure { guami }, None) => {
-                self.spawn_udm_purge(supi, guami);
+                self.spawn_udm_purge(supi, guami, None);
             }
             (UecmRegistration::Unsure { .. }, Some((id, s))) => {
                 let held = s.amf_ue.uecm_dereg_token.clone();

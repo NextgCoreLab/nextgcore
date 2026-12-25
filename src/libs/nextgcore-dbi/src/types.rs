@@ -94,6 +94,9 @@ pub const NEXTGCORE_CHARGING_CHARACTERISTICS_STRING: &str = "charging_characteri
 /// #2260: the subscriber's Ranging and Sidelink Positioning privacy profile, a
 /// TS 29.503 `RangingSlPrivacyData` document (or its JSON text).
 pub const NEXTGCORE_RANGING_SL_PRIVACY_STRING: &str = "ranging_sl_privacy";
+/// #3355: the subscriber's consent, a document with a TS 29.503 `UserConsent` per
+/// `UcPurpose`.
+pub const NEXTGCORE_USER_CONSENT_STRING: &str = "user_consent";
 /// Dynamically allocated PDN-GW identity, per APN (nextgcore #56).
 pub const NEXTGCORE_PGW_ID_STRING: &str = "pgw_id";
 pub const NEXTGCORE_DOWNLINK_STRING: &str = "downlink";
@@ -351,6 +354,9 @@ pub struct NextgcoreSubscriptionData {
     /// `RangingSlPrivacyData`, TS 23.586 §4.3.4) as provisioned, as JSON text.
     /// `None` when none is provisioned.
     pub ranging_sl_privacy: Option<String>,
+    /// #3355: the user consent by purpose (TS 29.503 `UcSubscriptionData`), each
+    /// `CONSENT_GIVEN` or `CONSENT_NOT_GIVEN`. Empty when none is provisioned.
+    pub user_consent: std::collections::BTreeMap<String, String>,
 }
 
 impl NextgcoreSubscriptionData {

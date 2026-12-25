@@ -42,11 +42,11 @@
 //! #1310) on the port the NF's `<NF>_METRICS_PORT` names (9090 by default), the model
 //! `smfd`, `upfd` and `sgwud` already use.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The `/metrics` port an NF uses when its `<NF>_METRICS_PORT` is unset: the port every
@@ -825,8 +825,46 @@ pub fn sbi_connection_refusals(reason: SbiConnectionRefusal) -> u64 {
     SBI_CONNECTIONS_REFUSED[reason as usize].load(Ordering::Relaxed)
 }
 
+/// Listener address to the end of validity of its certificate.
+static SBI_CERTIFICATE_NOT_AFTER: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+fn sbi_certificates() -> MutexGuard<'static, BTreeMap<String, u64>> {
+    SBI_CERTIFICATE_NOT_AFTER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The SBI listener on `listener` serves a certificate that is valid until
+/// `not_after`, in seconds since the epoch.
+pub fn set_sbi_certificate_not_after(listener: &str, not_after: u64) {
+    sbi_certificates().insert(listener.to_string(), not_after);
+}
+
+/// The SBI listener on `listener` serves no certificate any more.
+pub fn clear_sbi_certificate_not_after(listener: &str) {
+    sbi_certificates().remove(listener);
+}
+
+/// What [`set_sbi_certificate_not_after`] set for `listener`.
+pub fn sbi_certificate_not_after(listener: &str) -> Option<u64> {
+    sbi_certificates().get(listener).copied()
+}
+
 /// Render the SBI connection and request families.
 pub fn render_sbi(out: &mut String) {
+    let certificates = sbi_certificates().clone();
+    if !certificates.is_empty() {
+        write_header(
+            out,
+            "nextgcore_sbi_certificate_not_after_seconds",
+            "gauge",
+            "End of validity of the certificate an SBI listener serves, in seconds since the epoch",
+        );
+    }
+    for (listener, v) in &certificates {
+        let l = labels(&[("listener", listener)]);
+        let _ = writeln!(out, "nextgcore_sbi_certificate_not_after_seconds{l} {v}");
+    }
     write_header(
         out,
         "nextgcore_sbi_connections",

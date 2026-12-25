@@ -58,6 +58,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod af_delivery;
 mod af_notify; // #3024: how an AF is called at its notificationDestination
 mod af_policy; // nef.af_policy: what each AF may monitor
 mod af_qos; // #3025: AF sessions with QoS (TS 29.122 AsSessionWithQoS)
@@ -1344,6 +1345,7 @@ async fn handle_monitoring_subscription_create_inner(
         Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
     };
 
+    let offered = data.clone();
     // #2636, #3020, TS 29.122 §5.2.7: the features common to the AF and this NEF,
     // and only what this NEF does, are what the 201 says, what is stored and what
     // the notifications follow.
@@ -1388,12 +1390,20 @@ async fn handle_monitoring_subscription_create_inner(
         Some(s) if !s.is_empty() => s.to_string(),
         _ => return send_bad_request("monitoringType is mandatory", Some("MANDATORY_IE_MISSING")),
     };
+    // #3021, TS 29.122 §4.4.2.2.1. The enumeration is open, so a type that this NEF does
+    // not know is one that it does not serve.
     if !SUPPORTED_MONITORING_TYPES.contains(&monitoring_type.as_str()) {
+        return send_error(
+            500,
+            "Internal Server Error",
+            &format!("this NEF serves the monitoring types {SUPPORTED_MONITORING_TYPES:?}"),
+            Some("EVENT_UNSUPPORTED"),
+        );
+    }
+    if !t8_features::has_event_feature(&offered, &monitoring_type).unwrap_or_default() {
         return send_bad_request(
-            &format!(
-                "unsupported monitoringType '{monitoring_type}' (supported: {SUPPORTED_MONITORING_TYPES:?})"
-            ),
-            Some("MANDATORY_IE_INCORRECT"),
+            &format!("supportedFeatures has not the feature of {monitoring_type}"),
+            Some("EVENT_FEATURE_MISMATCH"),
         );
     }
 
@@ -1799,6 +1809,7 @@ async fn handle_monitoring_subscription_delete(
         if let Ok(c) = ctx.read() {
             c.subscription_remove(sub_id);
         };
+        af_delivery::forget(sub_id);
     }
     if let Some(southbound) = sub.southbound.clone() {
         let producer_uri = match southbound.producer {
@@ -2378,12 +2389,10 @@ async fn handle_producer_notification(
     }
     let destination = sub.notification_destination.clone();
     let (sub_id, api) = (sub.id.clone(), sub.northbound_api);
-    tokio::spawn(async move {
-        forward_notification_to_af(&sub_id, api, destination.clone(), notification).await;
-        if let Some(cancellation) = cancellation {
-            forward_notification_to_af(&sub_id, api, destination, cancellation).await;
-        }
-    });
+    af_delivery::send(&sub_id, api, destination.clone(), notification);
+    if let Some(cancellation) = cancellation {
+        af_delivery::send(&sub_id, api, destination, cancellation);
+    }
 
     SbiResponse::no_content()
 }
@@ -2980,9 +2989,7 @@ fn remove_and_tell_af(sub_id: &str) {
     }
     let (id, api) = (sub.id.clone(), sub.northbound_api);
     let destination = sub.notification_destination.clone();
-    drop(spawn_detached(async move {
-        forward_notification_to_af(&id, api, destination, notification).await;
-    }));
+    af_delivery::send(&id, api, destination, notification);
 }
 
 /// #2133: the MonitoringNotification that tells the AF its subscription is
@@ -4029,20 +4036,21 @@ fn nnef_event_exposure_notif(
     serde_json::json!({ "notifId": sub.scs_as_id, "eventNotifs": notifs })
 }
 
-/// POST a MonitoringNotification to the AF's notificationDestination
-/// (best-effort, bounded timeouts; failures are logged, no retry).
+/// POST a notification to the AF's notificationDestination, once and with bounded
+/// timeouts. [`af_delivery`] repeats it.
 async fn forward_notification_to_af(
     sub_id: &str,
     api: NorthboundApi,
     destination: String,
     notification: serde_json::Value,
-) {
+) -> af_delivery::Attempt {
+    use af_delivery::Attempt;
     let Some((host, port, path)) = parse_http_uri(&destination) else {
         log::warn!(
             "invalid notificationDestination '{destination}'; notification dropped",
             destination = nextgcore_sbi::log_redact::redact_last_segment(&destination)
         );
-        return;
+        return Attempt::Refused;
     };
     // #3024: the scheme decides, and an AF is not called with the SBI's credentials.
     let https = af_notify::is_https(&destination);
@@ -4054,7 +4062,7 @@ async fn forward_notification_to_af(
                     "monitoring notification {sub_id} not sent: its notificationDestination is \
                      not https"
                 );
-                return;
+                return Attempt::Refused;
             }
             af_notify.client_config(https, &host, port)
         }
@@ -4078,12 +4086,13 @@ async fn forward_notification_to_af(
                     response.status,
                     destination = nextgcore_sbi::log_redact::redact_last_segment(&destination)
                 );
-                return;
+                return Attempt::Delivered;
             }
             log::debug!(
                 "monitoring notification {sub_id} delivered to {destination}",
                 destination = nextgcore_sbi::log_redact::redact_last_segment(&destination)
             );
+            Attempt::Delivered
         }
         Ok(response) => {
             log::warn!(
@@ -4091,12 +4100,15 @@ async fn forward_notification_to_af(
                 response.status,
                 destination = nextgcore_sbi::log_redact::redact_last_segment(&destination)
             );
+            let retry_after = response.http.get_header("retry-after");
+            Attempt::of(response.status, retry_after.map(String::as_str))
         }
         Err(e) => {
             log::warn!(
                 "monitoring notification to {destination} failed: {e}",
                 destination = nextgcore_sbi::log_redact::redact_last_segment(&destination)
             );
+            Attempt::Failed(None)
         }
     }
 }
@@ -4161,6 +4173,7 @@ fn render_prometheus() -> String {
         nrf_client: true,
     });
     DROPPED_PRODUCER_REPORTS.render(&mut out);
+    af_delivery::GIVEN_UP.render(&mut out);
     southbound_reconcile::render(&mut out);
     ueid::render_metrics(&mut out);
     out
@@ -5222,22 +5235,59 @@ mod tests {
         assert_eq!(response.status, 400, "missing monitoringType must be 400");
     }
 
+    /// #3021, TS 29.122 §4.4.2.2.1: an event that this NEF does not serve is a 500, and
+    /// one whose feature the AF leaves out of its `supportedFeatures` a 400.
     #[test]
-    fn monitoring_create_unsupported_monitoring_type_returns_400() {
-        let request = monitoring_request(serde_json::json!({
-            "monitoringType": "AVAILABILITY_AFTER_DDN_FAILURE",
-            "monitorExpireTime": "2099-01-01T00:00:00Z",
-            "notificationDestination": "http://af.example.com/cb",
-        }));
-        let response = block_on(handle_monitoring_subscription_create(
-            "af1",
-            &request,
-            NorthboundApi::T8MonitoringEvent,
-        ));
-        assert_eq!(response.status, 400);
-        let body: serde_json::Value =
-            serde_json::from_str(response.http.content.as_deref().unwrap()).unwrap();
-        assert_eq!(body["cause"], "MANDATORY_IE_INCORRECT");
+    fn monitoring_create_tells_an_unserved_event_from_a_missing_feature_3021() {
+        let refusal = |monitoring_type: &str, features: Option<&str>| {
+            let mut body = serde_json::json!({
+                "monitoringType": monitoring_type,
+                "monitorExpireTime": "2099-01-01T00:00:00Z",
+                "notificationDestination": "http://af.example.com/cb",
+                "supi": "no/identity",
+            });
+            if let Some(features) = features {
+                body["supportedFeatures"] = serde_json::json!(features);
+            }
+            let response = block_on(handle_monitoring_subscription_create(
+                "af1",
+                &monitoring_request(body),
+                NorthboundApi::T8MonitoringEvent,
+            ));
+            let body: serde_json::Value =
+                serde_json::from_str(response.http.content.as_deref().unwrap()).unwrap();
+            (response.status, body["cause"].as_str().unwrap().to_string())
+        };
+        for unserved in ["ROAMING_STATUS", "NUM_OF_REGD_UES", "SOMETHING_NEW"] {
+            for features in [None, Some("10"), Some("FFFFFFFFFFFF")] {
+                let (status, cause) = refusal(unserved, features);
+                assert_eq!((status, cause.as_str()), (500, "EVENT_UNSUPPORTED"));
+            }
+        }
+        for (event, others) in [
+            ("LOSS_OF_CONNECTIVITY", "FFFFFFFE"),
+            ("UE_REACHABILITY", "FFFFFFFD"),
+            ("LOCATION_REPORTING", "FFFDFFFB"),
+            ("LOCATION_REPORTING", "0"),
+        ] {
+            let (status, cause) = refusal(event, Some(others));
+            assert_eq!(
+                (status, cause.as_str()),
+                (400, "EVENT_FEATURE_MISMATCH"),
+                "{event} {others}"
+            );
+        }
+        // These get past it, to the check of the identity.
+        for (event, features) in [
+            ("LOSS_OF_CONNECTIVITY", Some("1")),
+            ("UE_REACHABILITY", Some("2")),
+            ("LOCATION_REPORTING", Some("4")),
+            ("LOCATION_REPORTING", Some("20000")),
+            ("LOCATION_REPORTING", None),
+        ] {
+            let (status, cause) = refusal(event, features);
+            assert_eq!((status, cause.as_str()), (400, "MANDATORY_IE_INCORRECT"));
+        }
     }
 
     #[test]
@@ -6005,7 +6055,7 @@ mod tests {
                 body["supportedFeatures"] = features;
                 nef_sbi_request_handler(monitoring_request(body))
             };
-            for (offered, common) in [("C0000004", "40000004"), ("80000000", "0")] {
+            for (offered, common) in [("C0000004", "40000004"), ("80000004", "4")] {
                 let created = create(serde_json::json!(offered)).await;
                 assert_eq!(created.status, 201);
                 assert_eq!(json_of_2637(&created)["supportedFeatures"], common);
@@ -6016,7 +6066,7 @@ mod tests {
                     .subscription_find(&id)
                     .unwrap()
                     .raw;
-                assert_eq!(location_info::en_nb1(&raw), common != "0", "{raw}");
+                assert_eq!(location_info::en_nb1(&raw), common != "4", "{raw}");
             }
             let before = requests_2102(&seen, "POST").len();
             assert_eq!(create(serde_json::json!("xyz")).await.status, 400);

@@ -1132,8 +1132,7 @@ async fn route_nudm_sdm(
             | "lcs-bca-data"
             | "v2x-data"
             | "prose-data"
-            | "mbs-data"
-            | "uc-data",
+            | "mbs-data",
             "",
             "GET",
         ) => handle_get_sdm_data_set(supi, resource, request).await,
@@ -1141,6 +1140,7 @@ async fn route_nudm_sdm(
         // `/subscription-data/{ueId}/lcs-privacy-data`), not under
         // provisioned-data.
         ("lcs-privacy-data", "", "GET") => handle_get_lcs_privacy_data(supi).await,
+        ("uc-data", "", "GET") => handle_get_uc_data(supi, request).await,
         _ => unmatched(sdm_allowed_methods(parts), method, uri),
     }
 }
@@ -2437,6 +2437,45 @@ pub async fn handle_get_lcs_privacy_data(ue_id: &str) -> SbiResponse {
         Err(e) => {
             log::warn!("[{ue_id}] UDR lcs-privacy-data query failed: {e}");
             nextgcore_sbi::server::send_service_unavailable("UDR unavailable")
+        }
+    }
+}
+
+/// `GET /nudm-sdm/v2/{supi}/uc-data` (TS 29.503 §5.2.2.2.24, #3355), relayed with its
+/// `uc-purpose` to the UDR's `subscription-data/{ueId}/uc-data` (TS 29.505 §5.2.51).
+pub async fn handle_get_uc_data(supi: &str, consumer_request: &SbiRequest) -> SbiResponse {
+    let mut request = SbiRequest::get(crate::sdm_udr::udr_data_path(supi, "uc-data"));
+    if let Some(purpose) = consumer_request.http.params.get("uc-purpose") {
+        if purpose.is_empty() {
+            return send_bad_request(
+                "uc-purpose names no purpose",
+                Some("OPTIONAL_QUERY_PARAM_INCORRECT"),
+            );
+        }
+        request = request.with_param("uc-purpose", purpose);
+    }
+    let unavailable = || nextgcore_sbi::server::send_service_unavailable("UDR unavailable");
+    match crate::sbi_path::udm_sbi_discover_and_send_nudr_dr(0, 0, request).await {
+        Ok(resp) if resp.status == 200 => match resp.http.content {
+            Some(body) => SbiResponse::with_status(200).with_body(body, "application/json"),
+            None => unavailable(),
+        },
+        Ok(resp) if resp.status == 404 => {
+            let problem = resp.http.content.as_deref().unwrap_or_default();
+            let problem = serde_json::from_str::<serde_json::Value>(problem).unwrap_or_default();
+            let cause = match problem["cause"].as_str() {
+                Some("USER_NOT_FOUND") => "USER_NOT_FOUND",
+                _ => "DATA_NOT_FOUND",
+            };
+            nextgcore_sbi::server::send_not_found("no user consent data for this UE", Some(cause))
+        }
+        Ok(resp) => {
+            log::warn!("The UDR answered {} for the user consent", resp.status);
+            unavailable()
+        }
+        Err(e) => {
+            log::warn!("The user consent could not be read from the UDR: {e}");
+            unavailable()
         }
     }
 }
@@ -8110,10 +8149,11 @@ mod tests {
         );
 
         // purgeFlag on the update PATCH deregisters (the shape amfd sends).
+        let guami = amf_reg_body("amf-n3", "VIRTUAL")["guami"].clone();
         let resp = client
             .patch_json(
                 &reg("amf-non-3gpp-access"),
-                &serde_json::json!({ "purgeFlag": true }),
+                &serde_json::json!({ "guami": guami, "purgeFlag": true }),
             )
             .await
             .expect("purge PATCH");

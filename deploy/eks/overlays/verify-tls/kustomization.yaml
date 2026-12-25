@@ -1,0 +1,28 @@
+# verify-tls: an NF whose certificates change while it runs, checked on a running pod: a
+# renewed certificate, half of one, a revoked client, and a new client CA. Not a demo, so
+# no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-tls                      every case
+#   VERIFY_CASE=revoked k8s/demo-check.sh verify-tls     one of them (cases.txt)
+#
+#   nf.yaml            one pod: an NRF, and beside it a container with curl and openssl
+#                      that changes the NRF's files and connects to it
+#   tls.sh             the certificates and the steps of the run, in that pod
+#   cases.txt          what each step must see
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# The certificates are made in the pod and never leave it. No Service, no privilege, no
+# host path and no node change, so EKS, kind and OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - nf.yaml
+configMapGenerator:
+  - name: verify-tls-script
+    files:
+      - tls.sh
+generatorOptions:
+  disableNameSuffixHash: true

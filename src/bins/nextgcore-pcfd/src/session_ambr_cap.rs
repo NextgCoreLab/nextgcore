@@ -79,6 +79,17 @@ pub fn set(cap: SessionAmbrCap) {
     SESSION_AMBR_CAP.store(cap.to_u8(), Ordering::Relaxed);
 }
 
+/// The keys of `pcf.policy`. Each has a reader: this module, `emergency_dnn`,
+/// `udr_required`, `ue_rules` and `home_plmn`. A key that is missing here stops the PCF at
+/// start-up, however well it is read and documented.
+pub(crate) const POLICY_KEYS: [&str; 5] = [
+    "session_ambr_cap",
+    "emergency_dnns",
+    "udr_required",
+    "ue_requested_5qis",
+    "home_plmns",
+];
+
 /// The setting a config root states: `pcf.policy.session_ambr_cap`, the default
 /// when absent. A value other than `subscribed` or `none`, a `pcf.policy` that is
 /// not a mapping, or an unknown key in it is an error, and start-up fails on it: a
@@ -95,16 +106,11 @@ pub fn from_config_root(root: &serde_yaml::Value) -> Result<SessionAmbrCap, Stri
         return Err("pcf.policy must be a mapping".to_string());
     };
     for key in map.keys() {
-        match key.as_str() {
-            // #1621 review B1: read by `crate::emergency_dnn`; #1639: by
-            // `crate::udr_required`.
-            Some("session_ambr_cap") | Some("emergency_dnns") | Some("udr_required") => {}
-            other => {
-                return Err(format!(
-                    "pcf.policy: unknown key {other:?} (known: session_ambr_cap, \
-                     emergency_dnns, udr_required)"
-                ))
-            }
+        if !key.as_str().is_some_and(|k| POLICY_KEYS.contains(&k)) {
+            return Err(format!(
+                "pcf.policy: unknown key {key:?} (known: {})",
+                POLICY_KEYS.join(", ")
+            ));
         }
     }
     match map.get("session_ambr_cap") {

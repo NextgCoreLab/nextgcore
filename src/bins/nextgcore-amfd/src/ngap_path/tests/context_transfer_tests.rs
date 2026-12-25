@@ -356,10 +356,17 @@ async fn no_session_is_taken_over_without_a_mobility_registration_or_a_list() {
     .await;
     assert!(moved.sessions.is_empty());
     assert!(bodies(&moved.calls, "/modify").is_empty());
+    // #2771: which the old AMF learns from the UDM.
+    let registered = bodies(&moved.calls, "/registrations/amf-3gpp-access");
+    assert_eq!(registered.len(), 1, "{registered:?}");
+    assert_eq!(registered[0]["initialRegistrationInd"], true);
     assert_eq!(moved.status()["transferStatus"], "TRANSFERRED");
 
     let moved = move_in(28_210_006, MOBILITY, |_| Value::Null).await;
     assert!(moved.sessions.is_empty());
+    let registered = bodies(&moved.calls, "/registrations/amf-3gpp-access");
+    assert_eq!(registered.len(), 1, "{registered:?}");
+    assert_eq!(registered[0].get("initialRegistrationInd"), None);
     assert_eq!(moved.status().get("toReleaseSessionList"), None);
 }
 

@@ -220,6 +220,20 @@ async fn start_stub_consumer() -> (
     (addr, seen, server)
 }
 
+/// What the consumer got: reports are sent after the answer (#2868), so this waits for the
+/// first one, up to a second, and then for a second one that must not come.
+async fn settled(seen: &Mutex<Vec<serde_json::Value>>) -> Vec<serde_json::Value> {
+    let got = || seen.lock().expect("sink lock").clone();
+    for _ in 0..100 {
+        if !got().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    got()
+}
+
 /// Subscribe to both UE-policy delivery events through pcfd's REAL router, and
 /// return the created resource's URI so the test can remove it again.
 async fn subscribe_to_delivery_events(addr: std::net::SocketAddr, notif_id: &str) -> String {
@@ -278,7 +292,7 @@ async fn a_delivered_ue_policy_reports_success_to_a_real_subscriber() {
     let resp = pcf_sbi_request_handler(amfd_notify_request(&id, &complete)).await;
     assert_eq!(resp.status, 204);
 
-    let recorded = seen.lock().expect("sink lock").clone();
+    let recorded = settled(&seen).await;
     let ours: Vec<&serde_json::Value> = recorded
         .iter()
         .filter(|v| v["notifId"] == "notif-e2e-success")
@@ -345,7 +359,7 @@ async fn a_rejected_ue_policy_reports_unsuccess_to_a_real_subscriber() {
     let resp = pcf_sbi_request_handler(amfd_notify_request(&id, &reject)).await;
     assert_eq!(resp.status, 204);
 
-    let recorded = seen.lock().expect("sink lock").clone();
+    let recorded = settled(&seen).await;
     let ours: Vec<&serde_json::Value> = recorded
         .iter()
         .filter(|v| v["notifId"] == "notif-e2e-unsuccess")
@@ -389,7 +403,7 @@ async fn a_non_terminal_outcome_reports_nothing() {
     let resp = pcf_sbi_request_handler(amfd_notify_request(&id, &stale)).await;
     assert_eq!(resp.status, 204);
 
-    let recorded = seen.lock().expect("sink lock").clone();
+    let recorded = settled(&seen).await;
     let ours: Vec<&serde_json::Value> = recorded
         .iter()
         .filter(|v| v["notifId"] == "notif-e2e-none")

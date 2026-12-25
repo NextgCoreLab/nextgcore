@@ -304,11 +304,12 @@ sub run { # SECS UNTIL: wait SECS, or until UNTIL is true
 }
 
 # --- the PCF --------------------------------------------------------------------------------------
-sub start {
+sub start { # [YAML]: more of the PCF's configuration
+    my $more = $_[0] // '';
     stop("something listens on port $SBI") if listening();
     mkdir $arg{dir};
     open my $f, '>', "$arg{dir}/pcf.yaml" or stop("$arg{dir}: $!");
-    print $f "pcf:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: $SBI\n    client:\n      nrf:\n        - uri: ", at('nrf'), "\n";
+    print $f "pcf:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: $SBI\n    client:\n      nrf:\n        - uri: ", at('nrf'), "\n$more";
     close $f;
     unlink "$arg{dir}/pcf.log";
     $pcf = fork // stop("fork: $!");
@@ -344,6 +345,8 @@ my $rfsp = 1; # of the AM data in the UDR
 role(udr => sub { my ($r) = @_;
     return [201, $r->{json}, 'location', at('udr') . '/nudr-dr/v2/policy-data/subs-to-notify/1'] if $r->{method} eq 'POST';
     return [200, { rfspIndex => $rfsp }] if $r->{path} =~ m{/provisioned-data/am-data};
+    return [200, { smPolicySnssaiData => { '01' => { snssai => { sst => 1 }, smPolicyDnnData => {
+        internet => { dnn => 'internet', gbrUl => '3 Mbps', gbrDl => '3 Mbps' } } } } }] if $r->{path} =~ m{/policy-data/ues/[^/]+/sm-data};
     return [404, { status => 404, cause => 'DATA_NOT_FOUND' }] unless $r->{path} =~ m{/ue-policy-set};
     return [500] unless defined $dnn;
     return [200, { urspRules => [{ precedence => 10, trafficDescriptor => { dnn => $dnn }, routeSelectionDescriptors => [
@@ -364,6 +367,7 @@ role(amf => sub { my ($r) = @_;
     if ($r->{path} =~ m{^/namf-evts}) { $uri{connected} = $r->{json}{subscription}{eventNotifyUri}; return [$amf{subscribe}, { subscriptionId => 'evt' }] }
     return [204]; # a notification of the PCF
 });
+role($_ => sub { return [204] }) for 'smf', 'af';
 sub notified { return scalar(() = seen('amf', qr{^/callback})) }
 
 # --- the UE policy container (TS 24.501 Annex D) ----------------------------------------------------
@@ -499,6 +503,105 @@ sub case_registers_again {
     run(1);
     show(change => $told, new => join('+', map { $_->{json}{rfsp} // 'none' } seen('amf', qr{^/callback/new})) || 'none',
         old => scalar(() = seen('amf', qr{^/callback/old})));
+}
+
+my $HOME = { mcc => \'"001"', mnc => \'"01"' };
+sub sm_policy { # of a PDU session with the address 10.45.0.9
+    my $r = ask('POST', '/npcf-smpolicycontrol/v1/sm-policies', { supi => 'imsi-001010000002848', pduSessionId => 5, dnn => 'internet',
+        pduSessionType => 'IPV4', sliceInfo => { sst => 1 }, notificationUri => at('smf') . '/callback', ipv4Address => \'"10.45.0.9"',
+        servingNetwork => $HOME, suppFeat => \'"0"' });
+    return $r->{headers}{location} // stop("no association: $r->{status}");
+}
+
+sub case_af_events {
+    start();
+    my $at = sm_policy();
+    my $flow = sub { return ["permit out 17 from 192.0.2.$_[0] to assigned"] };
+    my $r = ask('POST', '/npcf-policyauthorization/v1/app-sessions', { ascReqData => { notifUri => at('af') . '/af', suppFeat => \'"0"',
+        ueIpv4 => \'"10.45.0.9"', evSubsc => { events => [map { { event => $_ } } 'QOS_NOTIF', 'PLMN_CHG', 'ACCESS_TYPE_CHANGE'] },
+        medComponents => { 1 => { medCompN => 1, medType => 'AUDIO', fStatus => 'DISABLED', marBwUl => '128 Kbps', marBwDl => '128 Kbps',
+            medSubComps => { 1 => { fNum => 1, fDescs => $flow->(1) }, 2 => { fNum => 2, fDescs => $flow->(2), flowUsage => 'RTCP' } } } } } });
+    my $met = $r->{json}{evsNotif};
+    show(subscribe => $r->{status}, plmn => $met ? "$met->{plmnId}{mcc}-$met->{plmnId}{mnc}" : 'none');
+    run(5, sub { seen('smf', qr{/update$}) });
+    my ($notify) = seen('smf', qr{/update$});
+    my $decision = $notify ? $notify->{json}{smPolicyDecision} : {};
+    my %gate = map { my $id = $_;
+        my $rule = $decision->{pccRules}{$id};
+        map { my ($n) = $_->{flowDescription} =~ /192\.0\.2\.(\d)/;
+            my $tc = $decision->{traffContDecs}{ $rule->{refTcData}[0] // '' };
+            my $qos = $decision->{qosDecs}{ $rule->{refQosData}[0] };
+            ($n => { id => $id, status => $tc ? $tc->{flowStatus} : 'none', qnc => $qos->{qnc} ? 1 : 0 }) } @{ $rule->{flowInfos} };
+    } keys %{ $decision->{pccRules} || {} };
+    show(media => $gate{1}{status}, rtcp => $gate{2}{status}, qnc => $gate{1}{qnc});
+    my $event = sub { my ($member, $update) = @_;
+        my $n = () = seen('af', qr/./);
+        my $status = ask('POST', "$at/update", $update)->{status};
+        run(2, sub { my $now = () = seen('af', qr/./); $now > $n });
+        my $told = (seen('af', qr/./))[$n];
+        my $value = $told ? $told->{json}{$member} : undef;
+        return ($status, $told ? "$told->{json}{evNotifs}[0]{event}/" . (ref $value ? $value->[0]{notifType} : $value) : 'none');
+    };
+    my ($status, $told) = $event->('qncReports', { repPolicyCtrlReqTriggers => ['QOS_NOTIF'],
+        qncReports => [{ refPccRuleIds => [$gate{1}{id}], notifType => 'NOT_GUARANTEED' }] });
+    show(lost => $status, event => $told);
+    ($status, $told) = $event->('accessType', { repPolicyCtrlReqTriggers => ['AC_TY_CH'], accessType => 'NON_3GPP_ACCESS' });
+    show(wifi => $status, event => $told);
+    my $subscription = (seen('af', qr/./))[-1];
+    show(names => $subscription ? $subscription->{json}{evSubsUri} =~ m{^http://[^/]+/npcf-policyauthorization/} ? 'uri' : 'path' : 'none');
+}
+
+sub case_pc_events {
+    start();
+    my $at = sm_policy();
+    my $access = sub { ask('POST', "$at/update", { repPolicyCtrlReqTriggers => ['AC_TY_CH'], accessType => $_[0] }) };
+    $access->('3GPP_ACCESS');
+    my $subscribe = sub { my ($id, $info, %more) = @_;
+        return ask('POST', '/npcf-eventexposure/v1/subscriptions', { notifUri => at('af') . '/af', notifId => $id, eventSubs => ['AC_TY_CH'],
+            eventsRepInfo => $info, %more });
+    };
+    my $answer = sub { my $r = $subscribe->(@_); return $r->{status} . ($r->{json}{cause} ? "/$r->{json}{cause}" : '') };
+    my $time = sub { return POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime(now + $_[0])) };
+    show(past => $answer->('past', { monDur => $time->(-60) }), group => $answer->('group', {}, groupId => \'"00000001-001-01-01"'));
+    my $first = $subscribe->('first', { immRep => \'true' }, suppFeat => \'"1ff"')->{json};
+    show(features => $first->{suppFeat}, first => ($first->{eventNotifs} || [{}])->[0]{accType});
+    my $once = $subscribe->('once', { notifMethod => 'ONE_TIME' })->{headers}{location};
+    my $soon = $subscribe->('soon', { monDur => $time->(6) }, filterSnssais => [{ sst => 2 }])->{headers}{location};
+    my $there = sub { return defined $_[0] ? ask('GET', $_[0])->{status} : 'none' };
+    show(before => $there->($soon));
+    $access->($_) for 'NON_3GPP_ACCESS', '3GPP_ACCESS';
+    run(2);
+    my %told; $told{ $_->{json}{notifId} // '' }++ for seen('af', qr/./);
+    show(first => $told{first} // 0, once => $told{once} // 0, other_slice => $told{soon} // 0);
+    show(once => $there->($once));
+    run(6);
+    show(after => $there->($soon));
+    role(silent => sub { return });
+    $subscribe->("silent-$_", {}, notifUri => at('silent') . '/x') for 1, 2;
+    my $since = now;
+    my $status = $access->('NON_3GPP_ACCESS')->{status};
+    show(silent_consumers => $status, waits => now() - $since < 2 ? 0 : 1);
+}
+
+sub case_ue_qos {
+    start("  policy:\n    ue_requested_5qis: [1]\n    home_plmns: [{ mcc: \"001\", mnc: \"01\" }]\n");
+    my $at = sm_policy();
+    my $asks = sub { my ($op, $five_qi, $rate, %more) = @_;
+        my $r = ask('POST', "$at/update", { repPolicyCtrlReqTriggers => ['RES_MO_RE'], ueInitResReq => { ruleOp => $op, precedence => 90,
+            packFiltInfo => [{ packFiltCont => 'permit out 17 from 192.0.2.1 5004 to assigned', flowDirection => 'UPLINK' }],
+            reqQos => { '5qi' => $five_qi, gbrUl => $rate, gbrDl => $rate }, %more } });
+        my $rules = $r->{json}{pccRules} || {};
+        my ($id) = keys %$rules;
+        my ($qos) = values %{ $r->{json}{qosDecs} || {} };
+        return ($r->{status} . ($r->{json}{cause} ? "/$r->{json}{cause}" : ''), $id, $rules->{ $id // '' }, $qos);
+    };
+    my ($status, $id, $rule, $qos) = $asks->('CREATE_PCC_RULE', 1, '1 Mbps');
+    show(create => $status, qos => $qos ? "$qos->{'5qi'}/" . ($qos->{gbrUl} // 'none') =~ s/ //r : 'none', filters => scalar @{ $rule->{flowInfos} || [] });
+    ($status, my $second) = $asks->('CREATE_PCC_RULE', 1, '1 Mbps');
+    show(second => $status, another => ($second // '') ne ($id // '') ? 1 : 0);
+    show(rate => ($asks->('CREATE_PCC_RULE', 1, '2 Mbps'))[0], other_5qi => ($asks->('CREATE_PCC_RULE', 5, '1 Mbps'))[0]);
+    ($status, my $gone, $rule) = $asks->('DELETE_PCC_RULE', 1, '1 Mbps', pccRuleId => $id);
+    show(delete => $status, gone => ($gone // '') eq ($id // '') && !defined $rule ? 1 : 0);
 }
 
 sub case_consumers {

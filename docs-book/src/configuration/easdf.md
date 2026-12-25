@@ -3,7 +3,8 @@
 The EASDF (Edge Application Server Discovery Function, `nextgcore-easdfd`) performs DNS handling
 for Edge Computing per TS 23.501 §6.2.31 and TS 23.548 §6.2.3.2. It registers with the NRF as
 `nfType: EASDF` and serves two services — `neasdf-dnscontext` (the per-PDU-session DNS context an
-SMF creates, TS 29.556) and `neasdf-baselinednspattern` (the EASDF-wide fallback patterns) — plus
+SMF creates, TS 29.556) and `neasdf-baselinednspattern` (templates and DNS servers for the rules of many sessions, and the EASDF-wide
+fallback patterns) — plus
 edge DNS resolution over two transports:
 
 - **over SBI**: `GET /neasdf-dnscontext/v1/dns-queries?fqdn=<name>[&dns-context-id=<id>]`, always
@@ -19,14 +20,31 @@ edge DNS resolution over two transports:
 - **Rules:** the rule with the lowest `precedence` value whose templates fit is applied. A message that no rule fits is handled as without rules, see [How a query is resolved](#how-a-query-is-resolved).
 - **Templates:** `fqdnPatternList` (`regex`, or a `stringMatchingRule` with every operator), and for responses also `easIpv4AddrRanges` and `easIpv6PrefixRanges`. An answer from the EAS map or a baseline pattern counts as a response.
 - **Actions:** `REPORT` (also `reportingOnceInd` and its reset), `FORWARD`, `RESPOND` and `DISCARD`. The servers of a `FORWARD` are asked one after the other and share 2 s. `REPORT` alone changes nothing for the UE.
-- **Refused with 501:** `BUFFER` and one-time rules (`dnsMsgId`), `SEND_ANOTHER_DNS_QUERY`, `ecsOptionInfo`, references to baseline DNS patterns, and `dnsServerSrcAddrList`.
-- **Limits:** 128 rules, 1024 FQDN patterns, 32 of them with a `regex`.
+- **Held for the SMF:** `BUFFER`, with one-time rules (`dnsMsgId`) to end it. See [below](#dns-messages-that-wait-for-the-smf-3330).
+- **Refused with 501:** `SEND_ANOTHER_DNS_QUERY`, `REPORT` in a one-time rule, and `dnsServerSrcAddrList`.
+- **Client subnet (ECS, RFC 7871):** `ecsOption` of a `FORWARD` goes into the query to the DNS server, and the response report has the one of the response. See [below](#the-client-subnet-of-a-forwarded-query-3329).
+- **Baseline DNS patterns:** templates, DNS servers and `ecsOption` can be references to a [pattern](#baseline-dns-patterns-of-ts-29556-3331).
+- **Limits:** 128 rules, 64 templates in a rule, 1024 FQDN patterns, 32 of them with a `regex`.
 - **Answer to the create:** `easdfIpv4Addr` and `easdfIpv6Addr`, the address of the DNS listener for the session's data network. A listener on a wildcard address has none: set `advertise_addresses`, else the answer has no address and there is a warning. With DNS over TLS also `dnsSecurityInfo`.
 - **Report:** `DnsContextNotification` to `notifyUri`. `dnsRuleId` is in it only when it is a number, as the type there is Uint32. An SMF that answers `404 DNS_CONTEXT_NOT_FOUND` has the context removed.
 
 The body of earlier releases, with `supi`, `pduSessionId` and `dnsHandlingRules`, is still accepted
-and answered as before. smfd sends it. The member `supi` tells the two apart. The baseline DNS
-patterns have a body of their own and not that of TS 29.556.
+and answered as before. smfd sends it. The member `supi` tells the two apart.
+
+## Baseline DNS patterns of TS 29.556 (#3331)
+
+`PUT`, `PATCH` and `DELETE` of
+`/neasdf-baselinednspattern/v1/base-dns-patterns/{smfId}/{smfImplementationSegmentPaths}`, with the
+bodies of `TS29556_Neasdf_BaselineDNSPattern.yaml` V19.4.0.
+
+- **The SMF chooses the URI.** `smfId` is `smfInstanceId=…`, `smfSetId=…` or `setId=…`. A verified SMF can use no other `smfInstanceId` than its own, and only the SMF that created a pattern can change or delete it, also when `smfId` is an SMF set.
+- **A pattern answers no query by itself.** The DNS rules of a context refer to its templates (`baseDnsQueryMdtList`, `baseDnsRspMdtList`) and to its DNS servers and ECS option (`baseDnsAitId`), by the URI with or without the API root.
+- **A change applies at once** to all rules that refer to the pattern. After a delete its templates match nothing, and a `FORWARD` that used its servers goes to the configured upstream.
+- **Refused with 400:** a reference to a pattern, template or AIT that is not there, with the causes `BASELINE_DNS_PATTERN_UNKNOWN`, `BASELINE_DNS_MDT_UNKNOWN` and `BASELINE_DNS_AIT_UNKNOWN`.
+- **Limits:** as many patterns as DNS contexts, and 128 templates and AITs in a pattern.
+
+The resource `…/baseline-dns-patterns` with `domainNames` and `easIpAddresses` is the one of earlier
+releases. It is kept for one more release. Its patterns answer every query that no rule fits.
 
 ## Off by default, twice over
 
@@ -84,6 +102,7 @@ easdf:
 | `easdf.dns.upstream` | *(none)* | Upstream DNS server for a name that no rule, map entry or pattern matched. Reported as `FORWARD` to SBI callers, and **dialled** by the UDP plane. A rule or pattern with its own `forwardTo` goes to that server instead. |
 | `easdf.dns.advertise_addresses[]` | *(none)* | The IP addresses at which the UEs reach a DNS listener that is bound to a wildcard address. For the answer to an SMF and the NRF profile. |
 | `easdf.dns.report_wait_ms` | `300` | How long a DNS answer waits for the report to the SMF. `0`: not at all. |
+| `easdf.dns.buffer_wait_ms` | `2000` | How long a DNS message that a rule holds (`BUFFER`) waits for the SMF. |
 | `easdf.dns.smf_lost_grace_s` | `300` | How long an SMF is unknown to the NRF before its DNS contexts are removed. |
 | `easdf.dns.udp_address` | `127.0.0.1` (loopback, #1308) | Bind address of the listener, UDP and TCP. `dns-udp` only; overrides `--dns-udp-addr`. |
 | `easdf.dns.udp_port` | `53` | Port of the listener, UDP and TCP. `dns-udp` only; overrides `--dns-udp-port`. |
@@ -184,10 +203,10 @@ The same precedence over SBI and over DNS, most specific first:
 
 1. **The querying session's own DNS handling rules**, when the query can be attributed to a session.
 2. **The static `eas_map`.**
-3. **The baseline DNS patterns** (`neasdf-baselinednspattern`).
+3. **The baseline DNS patterns of earlier releases** (`…/baseline-dns-patterns`).
 4. **The configured miss behaviour** — forward to `upstream`, or NXDOMAIN / `404 FQDN_NOT_FOUND`.
 
-Of several baseline patterns that match, a full name comes before a wildcard, and a longer wildcard
+Of several of these patterns that match, a full name comes before a wildcard, and a longer wildcard
 before a shorter one. Of equal ones the oldest answers. A pattern that only asks for a report is
 passed over. `PUT …/baseline-dns-patterns/{patternId}` replaces a pattern in one step: a query gets
 the old or the new answer, and the pattern keeps its age. Only the NF that created it may do so.
@@ -238,10 +257,10 @@ A query above `max_queries` or `max_queries_per_source` is dropped without an an
 A TCP connection above `max_tcp_connections` or `max_tcp_connections_per_source` is closed at once.
 An open one ends after 10 s without a complete query, and at a query longer than 4096 bytes.
 
-**Not implemented:** `ueIpv6Prefix`. Matching a source address against a prefix is a different
-operation from an exact lookup, and treating the network address as the UE's would answer for one
-address out of 2^64. A context carrying only a prefix logs a warning and its sessions fall through
-to the static map over UDP.
+A session with an IPv6 prefix (`ueIpv6Prefix`, a /64) is found by every address in it (#3052). A
+context for an exact address in that prefix comes first. A prefix of another length than /64 or /128
+is not matched: there is a warning, and its queries are answered as without a context. smfd does not
+send a prefix yet.
 
 ## What the DNS listener answers
 
@@ -250,7 +269,7 @@ to the static map over UDP.
 | `A` / `AAAA` | edge-served, matching family | `NOERROR` + records, `AA` set, TTL 30s |
 | `A` / `AAAA` | edge-served, no address of that family | `NOERROR`, no records (NODATA) — **not** NXDOMAIN |
 | any other type (`MX`, `SVCB`, …) | edge-served | `NOERROR`, no records (NODATA) |
-| any | miss with `upstream` configured, or a rule with its own server | that server's reply, relayed **verbatim** |
+| any | miss with `upstream` configured, or a rule with its own server | that server's reply, relayed; only its client subnet option may change |
 | any | miss, no upstream | `NXDOMAIN` |
 | any | the server cannot be reached or used | `SERVFAIL` — never NXDOMAIN |
 | any | a rule with `DISCARD` | no reply |
@@ -277,6 +296,28 @@ An answer repeats the question as it was spelled. Names are compared without reg
 The TTL on an EASDF-authored answer is **30 seconds**, deliberately short: an EAS address is a
 steering decision the SMF may re-take on the next DNS message report, so a long-cached answer would
 keep a UE pointed at an EAS the network has moved away from.
+
+## The client subnet of a forwarded query (#3329)
+
+The EDNS Client Subnet option (RFC 7871) tells a DNS server where the client is.
+
+- **The query:** the option of the UE is always removed. The one of the DNS rule is put in, with no more address bits than its `sourcePrefixLength`. For a UE without EDNS an OPT record is added that asks for at most 512 octets.
+- **The response:** the UE gets back the option that it sent, if it fits, or none. A UE without EDNS gets no OPT record. When the option changes, records behind the OPT record are left out.
+- **Over SBI** the caller forwards the query: `ecsOption` is in the answer to `dns-queries`.
+
+A query with two OPT records, or with options that cannot be read, is answered `FORMERR` when it would be forwarded.
+
+## DNS messages that wait for the SMF (#3330)
+
+A rule with the action `BUFFER` holds a query or a response, and with `REPORT` the report has its `dnsMsgId`. The wait ends when the SMF
+
+- adds a **one-time rule** with that `dnsMsgId` and `FORWARD`, `RESPOND` (for a query) or `DISCARD`, in a PATCH or PUT of the context. The rule is not stored. If no message with that id waits, the request is refused with 400 and changes nothing;
+- **changes the rules** so that another action applies to the message;
+- deletes the context: the message is discarded.
+
+Two limits keep an SMF that hangs from stopping the DNS of its subscribers. After `buffer_wait_ms`, counted for a query and its response together, and above 32 waiting messages in one context, a message goes on as without the rule. The UE can then have the address before the user plane is ready. The metric `easdf_dns_held_messages_total` counts how the waits end.
+
+A held query keeps its place in the limits on queries in progress.
 
 ## DNS message reporting
 

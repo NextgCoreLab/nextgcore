@@ -504,7 +504,15 @@ impl Shared {
                 self.drop_item(&item, "its callback failed or asked to be left alone");
                 continue;
             }
-            let delivery = self.deliver(item).await;
+            // In a task of its own: a delivery that panics must not take this one with it, or
+            // the queue would stay without a task that serves it.
+            let shared = self.clone();
+            let delivery = tokio::spawn(async move { shared.deliver(item).await }).await;
+            let delivery = delivery.unwrap_or_else(|e| {
+                log::error!("EES notifier: a delivery ended early ({e}); dropped");
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+                Delivery::Failed
+            });
             self.delivered(&uri, &delivery);
         }
     }
@@ -620,6 +628,8 @@ impl Shared {
             kind,
             meta,
         } = item;
+        #[cfg(test)]
+        assert_ne!(kind, tests::PANICS, "a delivery that panics");
         let config = &self.config;
         let dest = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri);
 
@@ -714,7 +724,7 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
 /// Split an absolute callback URI into `(scheme, host, port, path)` for the
 /// [`SbiClient`]. Defaults the port per scheme (80/443) and the path to `/`.
 /// Returns `None` for a relative or non-http(s) URI (dropped fail-open).
-fn parse_callback_uri(uri: &str) -> Option<(UriScheme, String, u16, String)> {
+pub(crate) fn parse_callback_uri(uri: &str) -> Option<(UriScheme, String, u16, String)> {
     let (scheme, rest) = if let Some(r) = uri.strip_prefix("https://") {
         (UriScheme::Https, r)
     } else if let Some(r) = uri.strip_prefix("http://") {
@@ -1465,6 +1475,36 @@ mod tests {
         assert!(n.dropped_count() > 12);
         let _ = live.stop().await;
     }
+
+    /// A delivery that panics costs its notification only: the next one for the callback is
+    /// delivered, and the queue ends as always.
+    ///
+    /// REVERT-VERIFIED: with the delivery in the task of the queue, the queue never gets empty.
+    #[tokio::test]
+    async fn a_delivery_that_panics_does_not_stop_its_queue() {
+        let reservation = reserve_port();
+        let uri = format!("http://127.0.0.1:{}/cb", reservation.port());
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accept: Responder = Arc::new(|_| (204, None));
+        let server = start_receiver(reservation, counter.clone(), Arc::default(), accept).await;
+        let n = SbiNotifier::spawn(SbiNotifierConfig {
+            fail_fast_window: Duration::ZERO,
+            ..Default::default()
+        });
+        n.enqueue(QueuedNotification {
+            kind: PANICS,
+            ..acr_item(&uri, 0)
+        });
+        n.enqueue(acr_item(&uri, 1));
+        let idle = || n.shared.queues().by_callback.is_empty();
+        assert!(wait_until(idle, Duration::from_secs(5)).await);
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        assert_eq!((n.shared.queues().waiting, n.dropped_count()), (0, 1));
+        let _ = server.stop().await;
+    }
+
+    /// The kind of a notification whose delivery panics.
+    pub(super) const PANICS: &str = "Panics";
 
     /// Nothing is left behind for a callback once its queue is empty.
     #[tokio::test]

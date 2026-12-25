@@ -257,12 +257,13 @@ pub enum FlowStatus {
 }
 
 impl FlowStatus {
-    /// Parse the TS 29.514 `fStatus` enum string.
+    /// Parse the TS 29.514 `fStatus` enum string. The two with an underscore are what
+    /// this PCF wrote into its state file before #2843.
     pub fn from_wire(s: &str) -> Self {
         match s {
             "DISABLED" => FlowStatus::Disabled,
-            "ENABLED_UPLINK" => FlowStatus::EnabledUplink,
-            "ENABLED_DOWNLINK" => FlowStatus::EnabledDownlink,
+            "ENABLED-UPLINK" | "ENABLED_UPLINK" => FlowStatus::EnabledUplink,
+            "ENABLED-DOWNLINK" | "ENABLED_DOWNLINK" => FlowStatus::EnabledDownlink,
             "REMOVED" => FlowStatus::Removed,
             _ => FlowStatus::Enabled,
         }
@@ -273,8 +274,8 @@ impl FlowStatus {
         match self {
             FlowStatus::Enabled => "ENABLED",
             FlowStatus::Disabled => "DISABLED",
-            FlowStatus::EnabledUplink => "ENABLED_UPLINK",
-            FlowStatus::EnabledDownlink => "ENABLED_DOWNLINK",
+            FlowStatus::EnabledUplink => "ENABLED-UPLINK",
+            FlowStatus::EnabledDownlink => "ENABLED-DOWNLINK",
             FlowStatus::Removed => "REMOVED",
         }
     }
@@ -310,6 +311,10 @@ impl<'de> serde::Deserialize<'de> for FlowStatus {
 #[derive(Debug, Clone, Default)]
 pub struct MediaSubComponent {
     pub f_num: u32,
+    /// Its own gate; that of the media component when absent.
+    pub f_status: Option<FlowStatus>,
+    pub mar_bw_ul: Option<String>,
+    pub mar_bw_dl: Option<String>,
     pub flow_usage: FlowUsage,
     pub f_descs: Vec<String>,
 }
@@ -321,6 +326,17 @@ pub enum FlowUsage {
     NoInfo,
     Rtcp,
     Af,
+}
+
+impl FlowUsage {
+    /// Parse the TS 29.514 `flowUsage` enum string.
+    pub fn from_wire(s: &str) -> Self {
+        match s {
+            "RTCP" => FlowUsage::Rtcp,
+            "AF_SIGNALLING" => FlowUsage::Af,
+            _ => FlowUsage::NoInfo,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -365,6 +381,10 @@ pub struct QosData {
     /// written before it was kept.
     #[serde(default)]
     pub arp: Option<QosArp>,
+    /// #2875: whether the NG-RAN is to tell when it cannot keep the guaranteed rate;
+    /// `None` when that was never asked for.
+    #[serde(default)]
+    pub qnc: Option<bool>,
 }
 
 impl QosData {
@@ -388,6 +408,9 @@ impl QosData {
         }
         if let Some(ref v) = self.gbr_dl {
             obj.insert("gbrDl".to_string(), serde_json::Value::String(v.clone()));
+        }
+        if let Some(qnc) = self.qnc {
+            obj.insert("qnc".to_string(), serde_json::json!(qnc));
         }
         if let Some(arp) = self.arp {
             obj.insert(
@@ -418,7 +441,8 @@ pub struct AfPccRule {
 
 impl AfPccRule {
     /// Serialise to the TS 29.512 PccRule JSON object. `refQosData` points at
-    /// the companion QosData (keyed by its `qosId`).
+    /// the companion QosData (keyed by its `qosId`). The gate is not in it
+    /// ([`af_pcc_rules_to_decision`]).
     pub fn to_json(&self) -> serde_json::Value {
         let flows: Vec<serde_json::Value> = self
             .flow_infos
@@ -436,9 +460,13 @@ impl AfPccRule {
             "precedence": self.precedence,
             "flowInfos": flows,
             "refQosData": [self.qos_data.qos_id.clone()],
-            "flowStatus": self.flow_status.as_wire(),
         })
     }
+}
+
+/// The `tcId` of the traffic control decision of AF rule `pcc_rule_id`.
+pub fn af_tc_id(pcc_rule_id: &str) -> String {
+    format!("TcData-{pcc_rule_id}")
 }
 
 /// Map an IPFilterRule action to a PCC `flowDirection` (TS 29.512). "permit
@@ -467,6 +495,62 @@ pub fn af_pcc_rule_id(psi: u8, app_id: u64, med_comp_n: u32) -> String {
     format!("PccRule-af-{psi}-{app_id}-{med_comp_n}")
 }
 
+/// The media component AF rule `pcc_rule_id` is for.
+pub fn med_comp_n_of(pcc_rule_id: &str) -> Option<u32> {
+    let id = af_rule_base_id(pcc_rule_id).strip_prefix("PccRule-af-")?;
+    id.rsplit('-').next()?.parse().ok()
+}
+
+/// `pcc_rule_id` without what tells the rules of one media component apart (#2843).
+pub fn af_rule_base_id(pcc_rule_id: &str) -> &str {
+    pcc_rule_id.split('.').next().unwrap_or(pcc_rule_id)
+}
+
+/// #2843: the flows of `mc` with one gate, and whether they are all RTCP. The first are
+/// those with the gate of the component itself.
+///
+/// A subcomponent's own `fStatus` goes before that of the component, and RTCP is always
+/// enabled in both directions (TS 29.514 §4.2.2.3).
+fn gates(mc: &MediaComponent) -> Vec<(FlowStatus, bool, Vec<(usize, &MediaSubComponent)>)> {
+    let mut gates = vec![(mc.f_status, false, Vec::new())];
+    for (i, sc) in mc.med_sub_comps.iter().enumerate() {
+        let status = match sc.flow_usage {
+            FlowUsage::Rtcp => FlowStatus::Enabled,
+            _ => sc.f_status.unwrap_or(mc.f_status),
+        };
+        match gates.iter_mut().find(|g| g.0 == status) {
+            Some(gate) => gate.2.push((i, sc)),
+            None => gates.push((status, false, vec![(i, sc)])),
+        }
+    }
+    if gates.len() > 1 {
+        gates.retain(|g| !g.2.is_empty());
+    }
+    for (_, rtcp, flows) in &mut gates {
+        *rtcp = !flows.is_empty() && flows.iter().all(|(_, s)| s.flow_usage == FlowUsage::Rtcp);
+    }
+    gates
+}
+
+/// The maximum rate of the RTCP flows `flows` of `mc` in one direction (TS 29.513
+/// §7.3.3): their own, or the sum of `rsBw` and `rrBw`, or 5 % of the media's.
+fn rtcp_rate(
+    mc: &MediaComponent,
+    flows: &[(usize, &MediaSubComponent)],
+    own: fn(&MediaSubComponent) -> &Option<String>,
+    media: &Option<String>,
+) -> Option<String> {
+    use crate::sm_policy_build::{format_bitrate, parse_bitrate};
+    let bps = |rate: &Option<String>| rate.as_deref().and_then(parse_bitrate);
+    let own: Vec<u64> = flows.iter().filter_map(|(_, s)| bps(own(s))).collect();
+    let rate = match (bps(&mc.rs_bw), bps(&mc.rr_bw)) {
+        _ if !own.is_empty() => own.into_iter().fold(0, u64::saturating_add),
+        (Some(rs), Some(rr)) => rs.saturating_add(rr),
+        (rs, rr) => (bps(media)? / 20).max(rs.or(rr).unwrap_or(0)),
+    };
+    Some(format_bitrate(rate))
+}
+
 /// #2269: the id an AF PCC rule for media component `med_comp_n` had before
 /// #2263 keyed rules by app session: `PccRule-af-<psi>-<medCompN>`. A session
 /// restored from a snapshot written before the upgrade can still hold one.
@@ -491,7 +575,8 @@ pub fn is_legacy_af_pcc_rule_id(id: &str) -> bool {
 /// component the flowDescriptions become flowInfos, `medType`/`marBw{Ul,Dl}`
 /// and the resolved 5QI become a QosData (with `gbr` for GBR 5QIs), and
 /// `fStatus` becomes the rule flow status. PCC rule ids are stable per
-/// (session, app session, medCompN) so a modify replaces the same rule.
+/// (session, app session, medCompN) so a modify replaces the same rule. Flows with a
+/// gate other than the component's get a rule of their own, `<id>.<gate>` (#2843).
 ///
 /// #2221 (R47 M1): the app session (`app_id`, its [`crate::context::PcfApp::id`])
 /// is part of the key. Every AF numbers its media components from 1, so keyed by
@@ -505,53 +590,64 @@ pub fn media_components_to_pcc(req: &AscReqData, sess: &PcfSess, app_id: u64) ->
     let arp = authorised_default_arp(sess);
 
     for mc in &req.med_components {
-        let rule_key = format!("af-{}-{app_id}-{}", sess.psi, mc.med_comp_n);
-        let pcc_rule_id = af_pcc_rule_id(sess.psi, app_id, mc.med_comp_n);
-        let qos_id = format!("QosData-{rule_key}");
-
-        // flowDescriptions from every media sub-component → flowInfos.
-        let mut flow_infos = Vec::new();
-        for (sc_idx, sc) in mc.med_sub_comps.iter().enumerate() {
-            for (fd_idx, fd) in sc.f_descs.iter().enumerate() {
-                flow_infos.push(FlowInfo {
-                    flow_description: fd.clone(),
-                    flow_direction: flow_direction_from_desc(fd).to_string(),
-                    pack_filt_id: format!("pf-{rule_key}-{sc_idx}-{fd_idx}"),
-                });
-            }
-        }
-
         let five_qi = five_qi_for_component(mc);
         let gbr = is_gbr_5qi(five_qi);
-        let qos_data = QosData {
-            qos_id,
-            five_qi,
-            maxbr_ul: mc.mar_bw_ul.clone(),
-            maxbr_dl: mc.mar_bw_dl.clone(),
+        for (flow_status, rtcp, flows) in gates(mc) {
+            let mut rule_key = format!("af-{}-{app_id}-{}", sess.psi, mc.med_comp_n);
+            let mut pcc_rule_id = af_pcc_rule_id(sess.psi, app_id, mc.med_comp_n);
+            if flow_status != mc.f_status {
+                let gate = format!(".{}", flow_status.as_wire());
+                rule_key += &gate;
+                pcc_rule_id += &gate;
+            }
+
+            // flowDescriptions from every media sub-component → flowInfos.
+            let mut flow_infos = Vec::new();
+            for (sc_idx, sc) in &flows {
+                for (fd_idx, fd) in sc.f_descs.iter().enumerate() {
+                    flow_infos.push(FlowInfo {
+                        flow_description: fd.clone(),
+                        flow_direction: flow_direction_from_desc(fd).to_string(),
+                        pack_filt_id: format!("pf-{rule_key}-{sc_idx}-{fd_idx}"),
+                    });
+                }
+            }
+
+            let (maxbr_ul, maxbr_dl) = if rtcp {
+                (
+                    rtcp_rate(mc, &flows, |s| &s.mar_bw_ul, &mc.mar_bw_ul),
+                    rtcp_rate(mc, &flows, |s| &s.mar_bw_dl, &mc.mar_bw_dl),
+                )
+            } else {
+                (mc.mar_bw_ul.clone(), mc.mar_bw_dl.clone())
+            };
             // GBR resources carry a guaranteed bit rate; use the AF maximum
             // requested bandwidth as the guarantee when no separate min is given.
-            gbr_ul: if gbr {
-                mc.mir_bw_ul.clone().or_else(|| mc.mar_bw_ul.clone())
-            } else {
-                None
-            },
-            gbr_dl: if gbr {
-                mc.mir_bw_dl.clone().or_else(|| mc.mar_bw_dl.clone())
-            } else {
-                None
-            },
-            arp: Some(arp),
-        };
+            let guaranteed = |min: &Option<String>, max: &Option<String>| {
+                let min = min.clone().filter(|_| !rtcp);
+                min.or_else(|| max.clone()).filter(|_| gbr)
+            };
+            let qos_data = QosData {
+                qos_id: format!("QosData-{rule_key}"),
+                five_qi,
+                gbr_ul: guaranteed(&mc.mir_bw_ul, &maxbr_ul),
+                gbr_dl: guaranteed(&mc.mir_bw_dl, &maxbr_dl),
+                maxbr_ul,
+                maxbr_dl,
+                arp: Some(arp),
+                qnc: None,
+            };
 
-        rules.push(AfPccRule {
-            pcc_rule_id,
-            // AF-installed dynamic rules take precedence over smfd's default
-            // match-all PDRs (`n4_build::MATCH_ALL_PDR_PRECEDENCE`, u32::MAX, #2314).
-            precedence: 100 + mc.med_comp_n,
-            flow_infos,
-            qos_data,
-            flow_status: mc.f_status,
-        });
+            rules.push(AfPccRule {
+                pcc_rule_id,
+                // AF-installed dynamic rules take precedence over smfd's default
+                // match-all PDRs (`n4_build::MATCH_ALL_PDR_PRECEDENCE`, u32::MAX, #2314).
+                precedence: 100 + mc.med_comp_n,
+                flow_infos,
+                qos_data,
+                flow_status,
+            });
+        }
     }
 
     rules
@@ -630,19 +726,20 @@ pub fn af_rules_with_default_arp(
     (rules, changed)
 }
 
-/// Assemble the (`pccRules`, `qosDecs`) decision maps from a set of AF PCC
-/// rules (TS 29.512 §5.6.2.4 SmPolicyDecision fragments).
-pub fn af_pcc_rules_to_decision(rules: &[AfPccRule]) -> (serde_json::Value, serde_json::Value) {
-    let mut pcc_map = serde_json::Map::new();
-    let mut qos_map = serde_json::Map::new();
+/// The `pccRules`, `qosDecs` and `traffContDecs` of a decision with these AF PCC rules
+/// (TS 29.512 §5.6.2.4). The gate of a rule is the `flowStatus` of the traffic control
+/// decision it refers to; the PccRule type has none (#2843).
+pub fn af_pcc_rules_to_decision(rules: &[AfPccRule]) -> [serde_json::Value; 3] {
+    let mut maps = [(); 3].map(|()| serde_json::json!({}));
     for rule in rules {
-        pcc_map.insert(rule.pcc_rule_id.clone(), rule.to_json());
-        qos_map.insert(rule.qos_data.qos_id.clone(), rule.qos_data.to_json());
+        let tc_id = af_tc_id(&rule.pcc_rule_id);
+        let status = rule.flow_status.as_wire();
+        maps[0][&rule.pcc_rule_id] = rule.to_json();
+        maps[0][&rule.pcc_rule_id]["refTcData"] = serde_json::json!([tc_id]);
+        maps[1][&rule.qos_data.qos_id] = rule.qos_data.to_json();
+        maps[2][&tc_id] = serde_json::json!({ "tcId": tc_id, "flowStatus": status });
     }
-    (
-        serde_json::Value::Object(pcc_map),
-        serde_json::Value::Object(qos_map),
-    )
+    maps
 }
 
 /// Build the SmPolicyNotification body that pushes the AF-derived PCC rules
@@ -663,7 +760,7 @@ pub fn af_pcc_rules_to_decision(rules: &[AfPccRule]) -> (serde_json::Value, serd
 /// (QoS monitoring disabled), so a withdrawn policy is withdrawn at the SMF; a
 /// session that never had one is notified exactly as before.
 pub fn build_af_sm_policy_notification(sess: &PcfSess) -> serde_json::Value {
-    let (mut pcc_rules, mut qos_decs) = af_pcc_rules_to_decision(&sess.af_pcc_rules);
+    let [mut pcc_rules, mut qos_decs, tc_decs] = af_pcc_rules_to_decision(&sess.af_pcc_rules);
     let mut decision = serde_json::Map::new();
     // #2842: the SMF merges an entry into the one it holds (TS 29.512 §4.2.6.1), so a
     // rate the AF withdrew is withdrawn by name (`BitRateRm` is nullable).
@@ -701,15 +798,21 @@ pub fn build_af_sm_policy_notification(sess: &PcfSess) -> serde_json::Value {
             decision.insert("qosMonDecs".to_string(), serde_json::Value::Object(decs));
         }
     }
-    if sess.qos_mon_provisioned || sess.af_outcomes.trigger_provisioned() {
+    let qnc = sess.af_pcc_rules.iter().any(|r| r.qos_data.qnc.is_some());
+    if sess.qos_mon_provisioned || sess.af_outcomes.trigger_provisioned() || qnc {
         decision.insert(
             "policyCtrlReqTriggers".to_string(),
             serde_json::json!(with_af_triggers(sess.policy_triggers.clone(), sess)),
         );
     }
-    // #2269: TS 29.512 gives both maps minProperties 1, so an empty one is left out
+    // #2269: TS 29.512 gives the maps minProperties 1, so an empty one is left out
     // rather than sent as `{}`.
-    for (map, entries) in [("pccRules", pcc_rules), ("qosDecs", qos_decs)] {
+    let maps = [
+        ("pccRules", pcc_rules),
+        ("qosDecs", qos_decs),
+        ("traffContDecs", tc_decs),
+    ];
+    for (map, entries) in maps {
         if entries.as_object().is_some_and(|e| !e.is_empty()) {
             decision.insert(map.to_string(), entries);
         }
@@ -723,7 +826,8 @@ pub fn build_af_sm_policy_notification(sess: &PcfSess) -> serde_json::Value {
 
 /// `triggers`, the SM policy's own `policyCtrlReqTriggers`, with those its AF sessions
 /// need: QOS_MONITORING while a QoS monitoring policy is held (#2221), SUCC_RES_ALLO
-/// while an AF wants to know of its resources (#2845). A decision carrying the list
+/// while an AF wants to know of its resources (#2845), QOS_NOTIF while one wants to know
+/// whether its guaranteed rate is kept (#2875). A decision carrying the list
 /// replaces the SMF's (TS 29.512 §4.2.6.2.1), so it is always whole.
 pub fn with_af_triggers(mut triggers: Vec<String>, sess: &PcfSess) -> Vec<String> {
     triggers.retain(|t| t != "QOS_MONITORING");
@@ -731,6 +835,10 @@ pub fn with_af_triggers(mut triggers: Vec<String>, sess: &PcfSess) -> Vec<String
         triggers.push("QOS_MONITORING".to_string());
     }
     sess.af_outcomes.add_trigger(&mut triggers);
+    let mut rules = sess.af_pcc_rules.iter();
+    if rules.any(|r| r.qos_data.qnc == Some(true)) && !triggers.iter().any(|t| t == "QOS_NOTIF") {
+        triggers.push("QOS_NOTIF".to_string());
+    }
     triggers
 }
 
@@ -800,6 +908,7 @@ mod tests {
                     f_num: 1,
                     flow_usage: FlowUsage::NoInfo,
                     f_descs: vec!["permit out ip from 192.0.2.1 to assigned".to_string()],
+                    ..Default::default()
                 }],
                 ..Default::default()
             }],
@@ -906,6 +1015,7 @@ mod tests {
                         "permit out ip from 10.45.0.77 to any".to_string(),
                         "permit in ip from any to 10.45.0.77".to_string(),
                     ],
+                    ..Default::default()
                 }],
                 ..Default::default()
             }],
@@ -947,7 +1057,6 @@ mod tests {
         let pjson = rule.to_json();
         assert_eq!(pjson["pccRuleId"], "PccRule-af-5-7-1");
         assert_eq!(pjson["refQosData"][0], qos.qos_id);
-        assert_eq!(pjson["flowStatus"], "ENABLED");
     }
 
     /// pcfd-02: a non-numeric qosReference falls back to the media-type default
@@ -969,6 +1078,7 @@ mod tests {
                     f_num: 1,
                     flow_usage: FlowUsage::NoInfo,
                     f_descs: vec!["permit out ip from any to assigned".to_string()],
+                    ..Default::default()
                 }],
                 ..Default::default()
             }],
@@ -1001,6 +1111,7 @@ mod tests {
                     f_num: 1,
                     flow_usage: FlowUsage::NoInfo,
                     f_descs: vec!["permit out ip from any to assigned".to_string()],
+                    ..Default::default()
                 }],
                 ..Default::default()
             }],

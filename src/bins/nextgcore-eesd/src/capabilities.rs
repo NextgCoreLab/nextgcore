@@ -8,7 +8,7 @@
 //! |---|---|---|
 //! | EAS Information Provisioning | `eees-easinfoprov/v1` | **served locally** |
 //! | UE Identifier | `eees-ueidentifier/v1` | served where the EES owns the answer, `501` where the CN is required |
-//! | UE Location | `eees-uelocation/v1` | `501` — no location source in this build |
+//! | UE Location | `eees-uelocation/v1` | [`crate::ue_location`], over the monitoring events of a NEF; `501` without one |
 //! | Session with QoS | `eees-session-with-qos/v1` | `501` — no NEF `AsSessionWithQoS` leg |
 //! | Traffic Influence (EAS) | `eees-tie/v1` | `501` — no NEF/PCF-AF traffic-influence leg |
 //!
@@ -19,18 +19,15 @@
 //! tell a missing route from a mistyped one. A `501 NOT_IMPLEMENTED` with a
 //! ProblemDetails naming the missing dependency says the true thing.
 //!
-//! **501, not 503.** 503 invites a retry, and for these three a retry can never
+//! **501, not 503.** 503 invites a retry, and for these a retry can never
 //! succeed: the capability is structurally absent from the build, not
 //! temporarily unavailable. TS 29.500 §5.2.7.2 gives `NOT_IMPLEMENTED` for
-//! exactly this. If a NEF leg is added later, the honest answer changes to a
-//! 2xx (or to 503 when a *configured* NEF is unreachable), and the tests here
-//! are what will need inverting.
+//! exactly this.
 //!
 //! **Why not accept and store instead.** Answering 201 to
 //! `CreateIndSessionWithQoS` while actuating no QoS anywhere would be
-//! fabricated success — the caller would believe a QoS flow exists. The same
-//! argument rules out creating `eees-uelocation` subscriptions: a subscription
-//! that can never fire is worse than a refusal, because the failure is silent.
+//! fabricated success — the caller would believe a QoS flow exists. A subscription that can
+//! never fire is as bad, because the failure is silent.
 //! That is the same trap #106 itself reports for AppClientInformation, whose
 //! notification is implemented in this change.
 
@@ -231,38 +228,6 @@ pub struct UeIdInfo {
     pub supp_feat: Option<String>,
 }
 
-/// Derive the EDGE UE identifier for `(gpsi, eas_id)`.
-///
-/// The EDGE UE ID is an edge-enabler-layer identifier, so the EES is entitled to
-/// assign it — unlike `afSpecUeId`, which would have to come from the CN.
-///
-/// Requirements this satisfies, and why each matters:
-///
-/// * **Stable** — a repeat request returns the same value, so an EAS can use it
-///   as a key. A random UUID per call would be useless for that.
-/// * **Per-EAS** — the same UE is a different `edgeUeId` to a different EAS, so
-///   two EASes cannot correlate their users by comparing identifiers.
-/// * **Opaque** — the GPSI is not recoverable from it by an EAS, which is the
-///   point of not just handing out the MSISDN.
-///
-/// SHA-256 over a domain-separated input, truncated to 32 hex characters.
-/// Truncation is fine here: this is an identifier, not a MAC — an attacker
-/// gains nothing from a collision they cannot steer, and 128 bits leaves no
-/// accidental ones.
-pub fn edge_ue_id(gpsi: &str, eas_id: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    // Domain separation, and a length-prefixed join so ("ab","c") and ("a","bc")
-    // cannot hash to the same value.
-    hasher.update(b"nextgcore/eesd/edge-ue-id/v1\x00");
-    hasher.update((gpsi.len() as u64).to_be_bytes());
-    hasher.update(gpsi.as_bytes());
-    hasher.update((eas_id.len() as u64).to_be_bytes());
-    hasher.update(eas_id.as_bytes());
-    let digest = hasher.finalize();
-    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// Resolve the EDGE UE identifiers for a `UserInfo` request.
 ///
 /// `Ok(UeIdInfo)` for each requested EAS of `caller` that has the UE as a client
@@ -277,6 +242,7 @@ pub fn resolve_ue_ids(req: &UserInfo, caller: &Actor) -> Result<UeIdInfo, UeIdEr
         // IP-to-UE binding of its own, and guessing one would be an invention.
         return Err(UeIdError::CoreNetworkRequired);
     };
+    let key = crate::edge_ue_id::key().ok_or(UeIdError::NoKey)?;
     let ctx = ees_self();
     let mut eas_ids = req.for_eas();
     match ctx.read() {
@@ -292,7 +258,7 @@ pub fn resolve_ue_ids(req: &UserInfo, caller: &Actor) -> Result<UeIdInfo, UeIdEr
         ue_ids: eas_ids
             .into_iter()
             .map(|eas_id| UeId {
-                edge_ue_id: Some(edge_ue_id(gpsi, &eas_id)),
+                edge_ue_id: Some(key.id(gpsi, &eas_id)),
                 af_spec_ue_id: None,
                 eas_id: Some(eas_id),
             })
@@ -306,6 +272,8 @@ pub fn resolve_ue_ids(req: &UserInfo, caller: &Actor) -> Result<UeIdInfo, UeIdEr
 pub enum UeIdError {
     /// The request identified the UE only by IP address, which needs the CN.
     CoreNetworkRequired,
+    /// There is no secret for the identifiers (#3041).
+    NoKey,
     /// The GPSI is of no client of the caller's EASes.
     UnknownUe,
 }
@@ -349,37 +317,6 @@ pub fn instantiated_eas(sel_eas_ids: Option<&[String]>) -> Option<InstantiatedEa
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The EDGE UE ID is stable for the same pair, differs per EAS, and does not
-    /// leak the GPSI. Each property is asserted separately because they fail
-    /// independently: a random id breaks stability, a GPSI-only hash breaks
-    /// per-EAS separation, and a plain echo breaks opacity.
-    #[test]
-    fn edge_ue_id_is_stable_per_eas_and_opaque() {
-        let a = edge_ue_id("msisdn-491701234567", "eas1.example.com");
-        assert_eq!(
-            a,
-            edge_ue_id("msisdn-491701234567", "eas1.example.com"),
-            "the same (UE, EAS) pair must always give the same identifier"
-        );
-        assert_ne!(
-            a,
-            edge_ue_id("msisdn-491701234567", "eas2.example.com"),
-            "two EASes must not be able to correlate a UE by identifier"
-        );
-        assert_ne!(
-            a,
-            edge_ue_id("msisdn-491709999999", "eas1.example.com"),
-            "two UEs must not share an identifier at one EAS"
-        );
-        assert!(
-            !a.contains("491701234567"),
-            "the GPSI must not be recoverable from the identifier: {a}"
-        );
-        assert_eq!(a.len(), 32, "128 bits as hex");
-        // The length-prefixed hash input: these two must not collide.
-        assert_ne!(edge_ue_id("ab", "c"), edge_ue_id("a", "bc"));
-    }
 
     /// `UserInfo` must carry at least one UE identifier (the schema's `anyOf`).
     #[test]

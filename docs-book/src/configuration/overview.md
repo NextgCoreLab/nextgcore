@@ -104,6 +104,9 @@ the table does not give it a meaning, is logged and the default is used.
 | `NEXTGCORE_SBI_IDLE_TIMEOUT_SECS` | `600` | A connection without a request for this long is closed with a GOAWAY; `0`: never |
 | `NEXTGCORE_SBI_MAX_CONNECTIONS` | `4096` | Most connections one listener holds. All listeners of the process together hold no more than half of the file descriptors that were free when the first one started (Linux) |
 | `NEXTGCORE_SBI_MAX_CONNECTIONS_PER_PEER` | half of the limit in force | Most connections one listener holds from one IP address, so that one peer cannot take them all. An SCP, a service mesh or a NAT brings many NFs from one address: raise it there if `nextgcore_sbi_connections_refused_total{reason="peer"}` grows. `0` means the default |
+| `NEXTGCORE_SBI_TLS_RELOAD_SECS` | `60` | How often a listener looks whether its certificate, key, client CA or revocation list files changed, see [below](#renewed-certificates). `0`: never, new files need a restart |
+| `NEXTGCORE_SBI_TLS_CRL` | not set | Revocation lists that the certificates of peers are checked with, see [below](#revoked-certificates): a file, or a directory of them. Not set: no check |
+| `NEXTGCORE_SBI_TLS_CRL_POLICY` | `strict` | `strict`: a peer that cannot be checked is refused. `lenient`: it is accepted. Any other value is `strict`, with a WARN |
 | `NEXTGCORE_SBI_OAUTH2_STANDARD_PATHS` | not set | Where an NF asks the NRF for access tokens. Not set: at `/oauth2/token` (TS 29.510 §6.3); if the NRF answers `404` there, at `/nnrf-oauth2/v1/access-token`, which nextgcore's NRF had before, and only there for the next 10 minutes. No other answer moves the request. `true`: only `/oauth2/token`. `false`: only the old URI. Any other value is not used, with a WARN. The NRF's token keys are read at `/nnrf-oauth2/v1/jwks` in every case. |
 | `NEXTGCORE_SBI_KEY_MAX_AGE_SECS` | `3600` | How old the NRF's token keys may get **while the NRF cannot be reached**; normally they are fetched again every 5 minutes, and a fetch that succeeds replaces them at once. The cost: a key the NRF withdraws while an NF cannot reach it is accepted by that NF until this age. `0` is the strict setting: no key is ever used past those 5 minutes, so an NRF outage of 5 minutes stops every NF that checks tokens. It does not mean "no limit" |
 
@@ -121,6 +124,35 @@ same API there. A client that uses `https` never follows one to `http`, and an a
 only when it is for that producer. Later requests about the same resource go to the new place at once,
 until that place answers `404` or `410` or cannot be reached. Any other redirect, one from the NRF
 included as a rule, is not followed, and the procedure fails; the log names the host and the reason.
+
+### Renewed certificates
+
+An NF uses renewed certificate files without a restart. An SBI listener, the N32 listener of the SEPP
+included, reads its certificate, key and client CA files again when one of them changed, and uses them
+for the connections that come after; open connections go on. To dial a peer, an NF reads its files for
+each new connection anyway. Files that make no working pair (one is not written yet, or the key belongs
+to another certificate) are logged as an error, and the listener goes on with what it had until they
+change again. To change a CA, first give every NF a file with the old and the new CA.
+`nextgcore_sbi_certificate_not_after_seconds` is the end of validity of the certificate in use: an alarm
+on it finds a renewal that did not arrive. In Kubernetes mount the Secret as a directory: a file mounted
+with `subPath` is never updated.
+
+### Revoked certificates
+
+With `NEXTGCORE_SBI_TLS_CRL` an NF checks the certificate of each peer, client or server, the NRF
+included, against certificate revocation lists (TS 33.310 §6.1a, §10.5). It is a file with one or more
+lists in PEM or one in DER, or a directory of such files (names that start with a dot are left out). Every
+CA below the root that issues certificates of peers needs a list there. The NF does not fetch lists, and
+there is no OCSP: something else renews the files, and the NF uses a changed one without a restart.
+
+A certificate that a list names is always refused. With the default policy `strict` a peer is refused
+too when it cannot be checked: its CA has no list there, or the list is past its `nextUpdate`. So renew
+the lists in time, or the NF loses all its peers. A listener does not start without a list that it can
+read. With `lenient` such peers are accepted, and a missing list is a WARN. A listener that has lists
+keeps them when a file cannot be read any more. The check is made when a connection opens: an open one
+of a revoked peer goes on until it closes.
+
+The SEPP has its own setting for N32, [`--n32-crl`](sepp.md).
 
 ### Durable state snapshots
 

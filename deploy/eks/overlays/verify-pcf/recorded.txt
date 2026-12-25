@@ -41,3 +41,35 @@ registers-again now delete_old=204
 registers-again now change=204 new=7 old=0
 consumers before policy_authorization=AF+NEF
 consumers now policy_authorization=AF+NEF+TSCTSF+PCF
+ue-qos before create=200 qos=1/1Mbps filters=0
+ue-qos before second=200 another=0
+ue-qos before rate=200 other_5qi=200
+ue-qos before delete=200 gone=0
+ue-qos now create=200 qos=1/1Mbps filters=1
+ue-qos now second=200 another=1
+ue-qos now rate=403/POLICY_CONTEXT_DENIED other_5qi=403/POLICY_CONTEXT_DENIED
+ue-qos now delete=200 gone=1
+af-events before subscribe=201 plmn=none
+af-events before media=none rtcp=none qnc=0
+af-events before lost=200 event=none
+af-events before wifi=200 event=none
+af-events before names=none
+af-events now subscribe=201 plmn=001-01
+af-events now media=DISABLED rtcp=ENABLED qnc=1
+af-events now lost=200 event=QOS_NOTIF/NOT_GUARANTEED
+af-events now wifi=200 event=ACCESS_TYPE_CHANGE/NON_3GPP_ACCESS
+af-events now names=uri
+pc-events before past=201 group=201
+pc-events before features=1ff first=none
+pc-events before before=200
+pc-events before first=2 once=2 other_slice=2
+pc-events before once=200
+pc-events before after=200
+pc-events before silent_consumers=200 waits=1
+pc-events now past=400/OPTIONAL_IE_INCORRECT group=400/OPTIONAL_IE_INCORRECT
+pc-events now features=100 first=3GPP_ACCESS
+pc-events now before=200
+pc-events now first=2 once=1 other_slice=0
+pc-events now once=404
+pc-events now after=404
+pc-events now silent_consumers=200 waits=0

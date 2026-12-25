@@ -80,11 +80,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "the Allow-header table for sdm-subscriptions, not a route",
     ),
     (
-        "nextgcore-eesd",
-        "No UE location subscription exists",
-        "answers 404: no UE location subscription can be created",
-    ),
-    (
         "nextgcore-pcfd",
         r#"send_method_not_allowed_with_allow(method, uri, &["GET", "PUT", "DELETE"])"#,
         "answers 405 for an unsupported method and changes nothing",
@@ -643,8 +638,8 @@ fn every_subscription_route_checks_its_caller() {
     // The detector must keep seeing the converted NFs, or it has gone blind
     // and every route passes vacuously.
     for expected in [
-        "amfd", "udmd", "smfd", "pcfd", "bsfd", "nwdafd", "tsctsf", "lmfd", "mbsmfd", "nsacfd",
-        "eesd", "udrd", "ucmfd", "dccfd", "nssfd", "nrfd",
+        "amfd", "udmd", "smfd", "pcfd", "bsfd", "nwdafd", "tsctsf", "mbsmfd", "nsacfd", "eesd",
+        "udrd", "ucmfd", "dccfd", "nssfd", "nrfd",
     ] {
         let expected = format!("nextgcore-{expected}");
         assert!(

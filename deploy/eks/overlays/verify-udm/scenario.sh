@@ -12,6 +12,12 @@
 #                   callback of a subscriber to it does not answer.
 #   auth     #2787  The first UE is authenticated in two invented serving networks. Each result
 #                   is removed by its own ID only, and that of the other network stays.
+#   smdata   #2783  The session AMBR of the first UE is changed in the database: a subscriber to
+#            #2786  the sm-data of its DNN is notified, one to that of another DNN is not. The
+#                   sm-data of a DNN that is not subscribed is 404.
+#   consent  #3355  Without a consent of the first UE its uc-data is 404. A consent given in the
+#                   database is answered for its purpose, and it and its revocation are notified
+#                   to the subscribers to that purpose only.
 #   outage   #3163  Without a UDR the UE context in AMF data is 503, not 404. The UDR is stopped
 #                   for this and started again.
 #   key      #3201  With a wrong home network key in the UDM the first UE, which registers with a
@@ -27,7 +33,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="context events gpsi silent auth outage key"
+CASES="context events gpsi silent auth smdata consent outage key"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
@@ -128,6 +134,62 @@ case_auth() {
   seen+=" removed=$(auth_event auth-end-a "${id_a}" PUT "${a}"),$(auth_event auth-end-b "${id_b}" PUT "${b}")"
   seen+=" again=$(auth_event auth-again "${id_a}" PUT "${a}")"
   [[ "${seen}" == "made=201,201 by the other ID=404 removed=204,204 again=404" ]]
+}
+# A subscriber to a change is an address that the PCF answers with 404. The UDM ends a
+# subscription that is answered so (TS 29.503 Table 6.1.5.2-3): it is gone once it was notified.
+watch_data() { # NAME DATA: an SDM subscription to DATA, its ID into $S/NAME.id
+  ask "$1" "/nudm-sdm/v2/${SUPI}/sdm-subscriptions" -X POST -H 'content-type: application/json' \
+    -d "{\"nfInstanceId\":\"5a4e8f2c-0000-4000-8000-000000002783\",\"callbackReference\":\"http://pcf:7777/verify/$1\",\"monitoredResourceUris\":[\"/nudm-sdm/v2/${SUPI}/$2\"]}" >/dev/null
+  get "$1" 'd["subscriptionId"]' >"${S}/$1.id"
+  [[ "$(cat "${S}/$1.id")" != none ]]
+}
+watched() { ask "$1-$2" "/nudm-sdm/v2/${SUPI}/sdm-subscriptions/$(cat "${S}/$1.id")" -X "$2" -H 'content-type: application/json' -d '{}'; }
+notified() { [[ "$(watched "$1" PATCH)" == 404 ]]; }
+told() { # NAME: whether the subscriber is notified within 60 s
+  wait_for 60 notified "$1" && printf 'notified' || printf 'not notified'
+}
+kept() { # NAME: whether the subscription is still there, and end it
+  [[ "$(watched "$1" DELETE)" == 204 ]] && printf 'not notified' || printf 'notified'
+}
+record() { # UPDATE: of the first UE in the database, JavaScript with its document in `s`
+  local pod
+  pod="$("${K[@]}" get pod -l app.kubernetes.io/name=mongodb -o jsonpath='{.items[0].metadata.name}')"
+  "${K[@]}" exec "${pod:-none}" -- mongosh --quiet nextgcore --eval "
+    const who = {imsi: '${SUPI#imsi-}'}, s = db.subscribers.findOne(who);
+    print('changed ' + db.subscribers.updateOne(who, $1).modifiedCount);" >"${S}/record.txt" 2>&1
+  grep -q '^changed 1$' "${S}/record.txt"
+}
+AMBR=slice.0.session.0.ambr.downlink.value
+case_smdata() {
+  local dnn rc=0
+  ask smdata "/nudm-sdm/v2/${SUPI}/sm-data" >/dev/null
+  dnn="$(get smdata 'list(d[0]["dnnConfigurations"])[0]')"
+  [[ "${dnn}" != none ]] || { seen="the first UE has no sm-data"; return 1; }
+  watch_data smdata-same "sm-data?dnn=${dnn}" && watch_data smdata-other "sm-data?dnn=verify-other" || { seen="no subscription"; return 1; }
+  record "{\$inc: {'${AMBR}': 1}}" || { seen="the database is not changed: $(tail -1 "${S}/record.txt")"; return 1; }
+  seen="this DNN: $(told smdata-same); another: $(kept smdata-other)"
+  record "{\$inc: {'${AMBR}': -1}}" || { seen+="; the AMBR is not back"; rc=1; }
+  seen+="; not subscribed: $(ask smdata-none "/nudm-sdm/v2/${SUPI}/sm-data?dnn=verify-other")"
+  [[ "${rc}" == 0 && "${seen}" == "this DNN: notified; another: not notified; not subscribed: 404" ]]
+}
+consent() { # NAME: the consent of the first UE for ANALYTICS
+  printf '%s' "$(ask "$1" "/nudm-sdm/v2/${SUPI}/uc-data?uc-purpose=ANALYTICS")"
+  [[ ! -s "${S}/$1.json" ]] || printf ' %s' "$(get "$1" 'd["userConsentPerPurposeList"]["ANALYTICS"]')"
+}
+case_consent() {
+  local rc=0
+  consent consent-before >"${S}/consent.txt"
+  seen="before: $(cut -c1-3 "${S}/consent.txt")"
+  watch_data consent-first 'uc-data?uc-purpose=ANALYTICS' && watch_data consent-other 'uc-data?uc-purpose=ENERGY' || { seen+=" no subscription"; return 1; }
+  record "{\$set: {user_consent: {ANALYTICS: 'CONSENT_GIVEN'}}}" || { seen+=" the database is not changed: $(tail -1 "${S}/record.txt")"; return 1; }
+  seen+="; given: $(told consent-first), $(consent consent-given)"
+  watch_data consent-second 'uc-data?uc-purpose=ANALYTICS' || seen+=" no subscription"
+  sleep "${VERIFY_SETTLE:-10}" # until the UDR has seen this subscription
+  record "{\$set: {user_consent: {ANALYTICS: 'CONSENT_NOT_GIVEN'}}}" || seen+=" not revoked"
+  seen+="; revoked: $(told consent-second), $(consent consent-revoked)"
+  seen+="; another purpose: $(kept consent-other)"
+  record '{$unset: {user_consent: 1}}' || { seen+="; the consent is not removed"; rc=1; }
+  [[ "${rc}" == 0 && "${seen}" == "before: 404; given: notified, 200 CONSENT_GIVEN; revoked: notified, 200 CONSENT_NOT_GIVEN; another purpose: not notified" ]]
 }
 case_outage() {
   local status

@@ -72,8 +72,11 @@ fn trust_caller_supi_header() -> bool {
     TRUST_CALLER_SUPI_HEADER.load(Ordering::Relaxed)
 }
 
+mod application_server;
 mod context;
+mod element_update;
 mod notify;
+mod role_change;
 
 pub use context::*;
 
@@ -169,6 +172,11 @@ struct Args {
     /// 0 keeps it until it is deregistered or its PIN is deleted.
     #[arg(long, default_value = "0")]
     element_removal_secs: u64,
+
+    /// #3373: an identity (the `sub` of its access token) that may register as an
+    /// application server (TS 23.542 §8.8). Can be repeated; none by default.
+    #[arg(long, value_name = "ID")]
+    application_server: Vec<String>,
 }
 
 fn init_logging(level: &str) {
@@ -257,6 +265,8 @@ async fn main() -> Result<()> {
             );
         };
     }
+
+    application_server::init(args.application_server.iter().cloned());
 
     // PIND-10: caller-identity trust policy. #1849: the forgeable header
     // source is lab-only and does not run under production.
@@ -511,14 +521,26 @@ async fn pin_sbi_request_handler(request: SbiRequest) -> SbiResponse {
             "DELETE" => handle_pin_delete(pin_id, &request).await,
             _ => send_method_not_allowed(method, "pins/{id}"),
         },
+        // #3368: another element becomes the PEMC or the PEGC (§8.5.10).
+        ["pinapp", "v1", "pins", pin_id, "configuration"] => match method {
+            "POST" => role_change::handle(pin_id, &request).await,
+            _ => send_method_not_allowed(method, "pins/{id}/configuration"),
+        },
+        // #3373: the application servers of the elements (§8.8).
+        ["pinapp", "v1", "application-servers"] => application_server::collection(method, &request),
+        ["pinapp", "v1", "application-servers", id] => {
+            application_server::registration(method, id, &request)
+        }
         // PIN Element Management (PIN-6)
         ["pinapp", "v1", "pins", pin_id, "elements"] => match method {
             "POST" => handle_element_register(pin_id, &request).await,
             "GET" => handle_element_discover(pin_id, &request).await,
             _ => send_method_not_allowed(method, "pins/{id}/elements"),
         },
-        ["pinapp", "v1", "pins", _pin_id, "elements", element_id] => match method {
+        ["pinapp", "v1", "pins", pin_id, "elements", element_id] => match method {
             "GET" => handle_element_get(element_id, &request).await,
+            // #3372: a new address, port or capability (§8.4.2.2.7).
+            "PATCH" => element_update::handle(pin_id, element_id, &request).await,
             "DELETE" => handle_element_deregister(element_id, &request).await,
             _ => send_method_not_allowed(method, "pins/{id}/elements/{eid}"),
         },
@@ -539,6 +561,20 @@ async fn pin_sbi_request_handler(request: SbiRequest) -> SbiResponse {
         },
         _ => send_not_found(&format!("Resource not found: {path}"), None),
     }
+}
+
+/// The query parameter `name`: from `http.params`, where the server puts them decoded, or from
+/// the path of a request that did not come through it.
+fn uri_param(request: &SbiRequest, name: &str) -> Option<String> {
+    if let Some(value) = request.http.get_param(name) {
+        return Some(value.clone());
+    }
+    let (_, query) = request.header.uri.split_once('?')?;
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| nextgcore_sbi::uri_encode::decode_query_value(value))
 }
 
 /// The longest list of allowed UEs, and the longest name, of a PIN profile.
@@ -624,6 +660,31 @@ fn pin_json(pin: &PersonalIotNetwork) -> serde_json::Value {
         "heartbeatTimer": pin.heartbeat_timer,
         "notificationUri": pin.notification_uri,
         "allowedUeIds": pin.allowed_ue_ids,
+    })
+}
+
+/// An element as itself, the owner of its PIN and the PEMCs read it.
+fn element_json(e: &PinElement) -> serde_json::Value {
+    serde_json::json!({
+                    "elementId": e.element_id,
+                    "pinClientId": e.pin_client_id,
+                    "elementType": format!("{:?}", e.element_type),
+                    "role": format!("{:?}", e.role),
+                    "pinId": e.pin_id,
+                    "capabilities": e.capabilities,
+                    "status": format!("{:?}", e.status),
+                    "available": e.is_available(),
+                    "gatewayId": e.gateway_id,
+                    "relayPath": e.relay_path,
+                    "pineAddress": e.pine_address,
+                    "port": e.port,
+                    "macAddress": e.mac_address,
+                    "vendorName": e.vendor_name,
+                    "deviceDescription": e.device_description,
+                    "pemcRank": e.pemc_rank.map(|r| format!("{r:?}")),
+                    "pegcRank": e.pegc_rank.map(|r| format!("{r:?}")),
+                    "heartbeatTimer": e.heartbeat_timer,
+                    "lastHeartbeat": e.last_heartbeat,
     })
 }
 
@@ -1067,16 +1128,12 @@ async fn handle_element_discover(pin_id: &str, request: &SbiRequest) -> SbiRespo
         }
         Err(_) => return send_not_found(&format!("PIN {pin_id} not found"), Some("PIN_NOT_FOUND")),
     }
-    let uri = &request.header.uri;
-    let capability = uri
-        .split("capability=")
-        .nth(1)
-        .map(|s| s.split('&').next().unwrap_or(s));
+    let capability = uri_param(request, "capability");
 
     let ctx = pin_self();
     let elements: Vec<serde_json::Value> = if let Ok(context) = ctx.read() {
         context
-            .element_discover(pin_id, capability)
+            .element_discover(pin_id, capability.as_deref())
             .iter()
             .map(|e| {
                 serde_json::json!({
@@ -1126,27 +1183,7 @@ async fn handle_element_get(element_id: &str, request: &SbiRequest) -> SbiRespon
 
     match elem {
         Some(e) => SbiResponse::with_status(200)
-            .with_json_body(&serde_json::json!({
-                "elementId": e.element_id,
-                "pinClientId": e.pin_client_id,
-                "elementType": format!("{:?}", e.element_type),
-                "role": format!("{:?}", e.role),
-                "pinId": e.pin_id,
-                "capabilities": e.capabilities,
-                "status": format!("{:?}", e.status),
-                "available": e.is_available(),
-                "gatewayId": e.gateway_id,
-                "relayPath": e.relay_path,
-                "pineAddress": e.pine_address,
-                "port": e.port,
-                "macAddress": e.mac_address,
-                "vendorName": e.vendor_name,
-                "deviceDescription": e.device_description,
-                "pemcRank": e.pemc_rank.map(|r| format!("{r:?}")),
-                "pegcRank": e.pegc_rank.map(|r| format!("{r:?}")),
-                "heartbeatTimer": e.heartbeat_timer,
-                "lastHeartbeat": e.last_heartbeat,
-            }))
+            .with_json_body(&element_json(&e))
             .unwrap_or_else(|_| SbiResponse::with_status(200)),
         None => send_not_found(
             &format!("Element {element_id} not found"),
@@ -1338,6 +1375,13 @@ mod tests {
     use super::*;
     use nextgcore_sbi::message::SbiRequest;
     use std::sync::Mutex;
+
+    /// #3373
+    mod application_server;
+    /// #3372
+    mod element_update;
+    /// #3368
+    mod role_change;
 
     /// A precomputed, UNSIGNED JWT (`header.payload.sig`) whose payload decodes
     /// to `AccessTokenClaims { sub: "imsi-token-owner-001", .. }`: a header no
@@ -2172,6 +2216,8 @@ mod tests {
             let lab = Self {
                 _globals: lock_globals(),
             };
+            // A gateway that another test left serves every PIN of its owner.
+            pin_context_final();
             pin_context_init(1024, 86_400, 30);
             TRUST_CALLER_SUPI_HEADER.store(true, Ordering::Relaxed);
             lab

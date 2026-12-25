@@ -26,6 +26,7 @@ pub mod context;
 /// #1621 review B1: the operator setting `pcf.policy.emergency_dnns`.
 pub mod emergency_dnn;
 pub mod event;
+pub mod event_queue; // #2868: reports of policy control events, sent by a task per subscription
 /// nextgsim#798: the geofence Session-AMBR policy (demo-only).
 #[cfg(feature = "demo-d442f-geofence-policy")]
 pub mod geofence_policy;
@@ -62,6 +63,7 @@ pub mod timer;
 /// #1639: the operator setting `pcf.policy.udr_required`.
 pub mod udr_required;
 pub mod ue_policy; // Rel-16: URSP rule provisioning (TS 23.503)
+pub mod ue_rules;
 pub mod vplmn_qos; // #1541: VPLMN-QoS-Control (TS 29.512 feature 49)
 
 // Re-export the WSB-1/H2 strict-peer surface (PcfBinding body builder and
