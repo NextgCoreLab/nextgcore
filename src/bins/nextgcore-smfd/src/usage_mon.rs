@@ -18,8 +18,12 @@
 //!
 //! Not supported: `monitoringTime` with its thresholds for after it (the UPF of this core has
 //! no Monitoring Time), which is logged; a session moved from EPS; the dedicated bearers of a
-//! session moved to EPS. An update whose answer is lost is sent again and may be counted
-//! twice by the PCF, since TS 29.512 gives a report no identity.
+//! session moved to EPS.
+//!
+//! When the PCF refused an update, the next one has its usage and what came since. When there
+//! was no answer, the PCF may have counted it: then the same one is sent again with the same
+//! idempotency key (TS 29.500 §5.2.8). A PCF that does not look at the key counts it twice, as
+//! does any PCF when the session ends before the answer.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
@@ -33,7 +37,7 @@ use crate::n4_build::{
 };
 use crate::pcc_sdf::{self, SdfRule};
 use crate::policy::{self, PccDecisions};
-use crate::sm_policy_association::SmPolicyAssociation;
+use crate::sm_policy_association::{RequestInfo, SmPolicyAssociation};
 use crate::SESSION_URR_ID;
 
 /// The URR IDs of the limits are above this.
@@ -183,6 +187,16 @@ pub struct UsageMonitoring {
     pub unsure: bool,
     /// Measured, and not taken by the PCF yet.
     pub pending: UsageByLimit,
+    /// The part of `pending` in an update that got no answer.
+    pub unanswered: Option<Unanswered>,
+}
+
+/// An update that the PCF may have processed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Unanswered {
+    pub idempotency_key: String,
+    pub usage: UsageByLimit,
 }
 
 impl UsageMonitoring {
@@ -235,6 +249,7 @@ impl UsageMonitoring {
             }
         }
         self.pending.retain(|_, u| !u.is_zero());
+        self.unanswered = None;
     }
 
     /// The UPF has done `plan`.
@@ -699,6 +714,9 @@ struct Next {
     r: String,
     association: SmPolicyAssociation,
     usage: UsageByLimit,
+    idempotency_key: String,
+    /// It was sent before.
+    again: bool,
     /// The limits as they were when they were used.
     limits: serde_json::Map<String, Value>,
 }
@@ -710,10 +728,18 @@ fn next(smf_seid: u64) -> Option<Next> {
     let (r, b) = bindings
         .iter()
         .find(|(_, b)| b.usage.smf_seid == smf_seid && !b.usage.pending.is_empty())?;
+    let sent = b.usage.unanswered.clone();
+    let again = sent.is_some();
+    let report = sent.unwrap_or_else(|| Unanswered {
+        idempotency_key: uuid::Uuid::new_v4().to_string(),
+        usage: b.usage.pending.clone(),
+    });
     Some(Next {
         r: r.clone(),
         association: b.sm_policy()?,
-        usage: b.usage.pending.clone(),
+        usage: report.usage,
+        idempotency_key: report.idempotency_key,
+        again,
         limits: b.pcc_decisions.um_decs.clone(),
     })
 }
@@ -758,7 +784,13 @@ async fn report(smf_seid: u64) {
             "accuUsageReports": accumulated(&next.usage),
         });
         let limits: Vec<&String> = next.usage.keys().collect();
-        match policy::post_sm_policy_update(&next.association, &body).await {
+        let mut info = RequestInfo {
+            idempotency_key: &next.idempotency_key,
+            sent: next.again,
+        };
+        let answer = policy::post_usage_report(&next.association, &body, &mut info).await;
+        let sent = info.sent;
+        match answer {
             Ok(answer) => {
                 with_usage(smf_seid, |u| u.settled(&next.usage));
                 set_posting(smf_seid, false);
@@ -781,6 +813,14 @@ async fn report(smf_seid: u64) {
                 );
             }
             Err(e) => {
+                if sent && !next.again {
+                    with_usage(smf_seid, |u| {
+                        u.unanswered = Some(Unanswered {
+                            idempotency_key: next.idempotency_key.clone(),
+                            usage: next.usage.clone(),
+                        });
+                    });
+                }
                 set_posting(smf_seid, false);
                 log::warn!(
                     "ref={r}: usage of {limits:?} not reported to the PCF \

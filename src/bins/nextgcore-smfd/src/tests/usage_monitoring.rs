@@ -22,6 +22,8 @@ struct Pcf {
     taken: Vec<Value>,
     refused: usize,
     deletes: Vec<Value>,
+    /// Of each update, its `3gpp-Sbi-Request-Info` and body.
+    updates: Vec<(String, Value)>,
     /// How long an update takes, in ms.
     slow: u64,
 }
@@ -41,6 +43,11 @@ impl Pcf {
             self.deletes.push(body);
             return SbiResponse::with_status(204);
         }
+        let info = req
+            .http
+            .get_header(nextgcore_sbi::constants::custom_header::REQUEST_INFO)
+            .cloned();
+        self.updates.push((info.unwrap_or_default(), body.clone()));
         let (status, answer) = match self.answers.is_empty() {
             true => (200, json!({})),
             false => self.answers.remove(0),
@@ -337,6 +344,50 @@ async fn usage_is_kept_while_the_pcf_is_down_3157() {
     let last = net.release().await;
     let taken = pcf.lock().unwrap().octets("month");
     assert_eq!(taken + octets_of(&last, "month"), 8000);
+}
+
+/// An update without an answer may have been processed: it is sent again as it was, with its
+/// idempotency key, until there is an answer to it, also when one of the repeats is refused.
+/// What was used in the meantime comes in the next one, which has another key; so has one
+/// after a refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_without_an_answer_is_repeated_as_it_was_3157() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let net = Net::new(15, session_limit(50_000)).await;
+    let answers = [503, 504, 503, 502];
+    net.pcf().answers = answers.map(|status| (status, json!({}))).to_vec();
+    net.pcf().answers.push((200, next_threshold(50_000)));
+    net.pcf().slow = 100;
+    let seid = smf_n4_seid_for(&net.reference);
+    usage_mon::on_session_report(seid, &usage_report(0x101, Some(0), 500));
+    net.until("the update without an answer", |p| p.updates.len() == 2)
+        .await;
+    until("it is remembered", || {
+        net.binding().usage.unanswered.is_some()
+    })
+    .await;
+    usage_mon::on_session_report(seid, &usage_report(0x101, Some(1), 70));
+    net.until("all updates", |p| p.updates.len() == 6).await;
+    let updates = net.pcf().updates.clone();
+    let key = |n: usize| updates[n].0.replace("retrans=true; ", "");
+    assert!(key(0).starts_with("idempotency-key="), "{updates:?}");
+    let repeated = |n: usize| updates[n].0.starts_with("retrans=true; ");
+    assert_eq!(
+        (0..6).map(repeated).collect::<Vec<_>>(),
+        [false, false, true, true, true, false]
+    );
+    assert!(updates[2..5].iter().all(|u| u.1 == updates[1].1));
+    assert!((2..5).all(|n| key(n) == key(1)));
+    assert!(key(0) != key(1) && key(1) != key(5));
+    assert_eq!(octets_of(&updates[1].1, "month"), 500);
+    assert_eq!(octets_of(&updates[5].1, "month"), 70);
+    until("nothing is left", || {
+        let usage = net.binding().usage;
+        usage.pending.is_empty() && usage.unanswered.is_none()
+    })
+    .await;
+    assert!(net.release().await["accuUsageReports"].is_null());
 }
 
 /// The PCF refuses a report for good: it is dropped, and not sent again without end.

@@ -361,8 +361,8 @@ The PCF can limit how much a subscriber uses (#3157, TS 29.512 §4.2.6.5.3, feat
 - The UPF gets a URR for each limit, beside the session's own one. A rule with a limit has PDRs of its own.
 - At a threshold the SMF reports the usage to the PCF (`US_RE`, `accuUsageReports`). The answer has the next threshold; without one, the monitoring of that limit ends. How the PCF stops traffic when nothing is left is described for the [PCF](pcf.md).
 - The SMF also reports what was used when a limit ends, when the PCF asks for it (`lastReqUsageData`), and at the end of the session, in the delete of the SM policy. That delete waits for the last report of the UPF, at most 10 seconds.
-- A report that the PCF cannot take is sent again, after 1 second first and then less often, at least once a minute. What was used in the meantime is added. The state file has it too, so it is not lost when smfd restarts. A report that the PCF refuses (4xx, except 429) is dropped, with a warning.
-- When the answer of the PCF is lost, the report is sent again, and the PCF may count it twice: the reports of TS 29.512 have no identity.
+- A report that the PCF cannot take is sent again, after 1 second first and then less often, at least once a minute. What was used in the meantime is added, unless the PCF gave no answer at all: then it may have counted the report, and the same one is sent again with its idempotency key (TS 29.500 §5.2.8). The state file has it too, so it is not lost when smfd restarts. A report that the PCF refuses (4xx, except 429) is dropped, with a warning.
+- Usage can count twice when an answer of the PCF is lost: if the PCF does not support idempotency keys (the PCF of this core does), or if the session ends before the answer to the repeated report.
 - Limits of PCC rules need `smf.policy.pcc_sdf_enforcement`; without it only the limit of the session counts.
 - Not supported: `monitoringTime` and the thresholds for after it (a warning is logged), sessions that came from EPS, and the dedicated bearers of a session that moved to EPS.
 

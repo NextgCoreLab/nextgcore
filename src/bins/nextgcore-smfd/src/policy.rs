@@ -19,7 +19,7 @@
 //! warning. When a PCF *is* configured, a rejection or transport failure is a
 //! hard failure for the PDU session (no silent fallback).
 
-use crate::sm_policy_association::SmPolicyAssociation;
+use crate::sm_policy_association::{RequestInfo, SmPolicyAssociation};
 use nextgcore_sbi::client::SbiClient;
 use std::time::Duration;
 
@@ -1948,6 +1948,32 @@ pub async fn post_sm_policy_update(
         .and_then(|c| serde_json::from_str(c).ok())
         .ok_or_else(|| PolicyError::Transport("empty/invalid SmPolicyDecision body".into()))?;
     Ok(json)
+}
+
+/// An update with a usage report (#3157, TS 29.512 §4.2.4.10). `info` says afterwards whether
+/// the PCF may have processed it although this fails; then only the same request may be sent
+/// again.
+pub async fn post_usage_report(
+    association: &SmPolicyAssociation,
+    body: &serde_json::Value,
+    info: &mut RequestInfo<'_>,
+) -> Result<serde_json::Value, PolicyError> {
+    let resp = association
+        .post_with("update", body, Some(&mut *info))
+        .await?;
+    if resp.status != 200 {
+        // Those of a proxy that got no answer.
+        info.sent |= matches!(resp.status, 502 | 504);
+        return Err(PolicyError::Rejected {
+            status: resp.status,
+            detail: resp.http.content.clone().unwrap_or_default(),
+        });
+    }
+    let decision = resp.http.content.as_deref().unwrap_or("{}");
+    Ok(serde_json::from_str(decision).unwrap_or_else(|e| {
+        log::warn!("the PCF took a usage report, and its answer cannot be read: {e}");
+        serde_json::json!({})
+    }))
 }
 
 /// Npcf_SMPolicyControl_Delete
