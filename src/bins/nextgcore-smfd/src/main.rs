@@ -75,6 +75,7 @@ mod qos_notification; // #3156: the NG-RAN cannot keep the QoS of a flow, or can
 mod reconcile; // #1875: parked release-side cleanups, retried until delivered
 mod restoration; // #193: restoration signalling for resources the UPF no longer holds
 mod revalidation; // #2727: the time by which the PCF wants to be asked again
+mod serving_smf_change; // #2777: another SMF has the PDU session (TS 29.503 §5.3.2.3.2)
 mod session_extensions; // #199-#201: IPv6 dual-stack, SSC modes, Ethernet PDU
 mod session_metrics; // #1368: PDU session establishment counters (TS 28.552 §5.3.1)
 mod session_modification;
@@ -2904,6 +2905,19 @@ fn sdm_notify_uri(
     )
 }
 
+/// The Nudm_UECM `deregCallbackUri` of the session at `sm_context_ref` (#2777):
+/// `{apiRoot}/nsmf-callback/v1/{smContextRef}/dereg-notify/{token}`.
+fn dereg_notify_uri(
+    sm_context_ref: &str,
+    token: &nextgcore_sbi::callback_auth::CallbackToken,
+) -> String {
+    format!(
+        "{}/nsmf-callback/v1/{sm_context_ref}/dereg-notify/{}",
+        self_sbi_uri(),
+        token.as_str()
+    )
+}
+
 /// The `SmPolicyContextData.notificationUri` of the session at `sm_context_ref`
 /// (#1518): `{apiRoot}/nsmf-callback/v1/{smContextRef}/sm-policy-notify/{token}`.
 /// The PCF appends `/update` or `/terminate` (TS 29.512 §4.2.3.2, §4.2.3.3).
@@ -2990,7 +3004,9 @@ fn callback_not_admitted(sm_context_ref: &str, kind: context::SessionCallback) -
 ///   with, and admits any verified PCF (`policy::pcf_may_notify_for`);
 /// - `{ref}/sdm-notify/{token}` needs a UDM: a UDM may keep its SDM subscriptions in
 ///   the UDR (`context-data/sdm-subscriptions`, TS 29.505), which other Nudr_DR
-///   consumers can read.
+///   consumers can read;
+/// - `{ref}/dereg-notify/{token}` needs a UDM too: the registration is in the UDR
+///   (`context-data/smf-registrations`).
 ///
 /// Without a verified certificate (plaintext, server-only TLS) they stay on the
 /// bearer.
@@ -3053,6 +3069,12 @@ fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2CallbackExem
         route(
             "/nsmf-callback/v1/{var}/sdm-notify/{token}".to_string(),
             SessionCallback::SdmNotify,
+            "UDM",
+        ),
+        // Nudm_UECM_DeregistrationNotification (TS 29.503 §5.3.2.3.2), #2777.
+        route(
+            "/nsmf-callback/v1/{var}/dereg-notify/{token}".to_string(),
+            SessionCallback::DeregNotify,
             "UDM",
         ),
         // Namf_EventExposure Notify, REACHABILITY_REPORT (TS 29.518 §5.3.2.4.1), #1707.
@@ -3119,6 +3141,9 @@ fn tokened_callback<'a>(
         ["nsmf-callback", _, r, "sdm-notify", token] => {
             Some((*r, context::SessionCallback::SdmNotify, *token, None))
         }
+        ["nsmf-callback", _, r, "dereg-notify", token] => {
+            Some((*r, context::SessionCallback::DeregNotify, *token, None))
+        }
         ["nsmf-callback", _, r, "easdf-dns-report", token] => {
             Some((*r, context::SessionCallback::EasdfDnsReport, *token, None))
         }
@@ -3144,6 +3169,7 @@ fn is_tokened_callback_keyword(segment: &str) -> bool {
         segment,
         "sm-policy-notify"
             | "sdm-notify"
+            | "dereg-notify"
             | "n1-n2-failure"
             | "easdf-dns-report"
             | "ue-reachability"
@@ -3213,9 +3239,17 @@ async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
             return send_not_found("Unknown endpoint", None);
         };
         if !session_admits_callback(sm_context_ref, kind, Some(token)) {
+            if kind == context::SessionCallback::DeregNotify
+                && serving_smf_change::being_created(sm_context_ref, token)
+            {
+                return serving_smf_change::not_yet();
+            }
             return callback_not_admitted(sm_context_ref, kind);
         }
         return match (kind, op) {
+            (context::SessionCallback::DeregNotify, _) => {
+                serving_smf_change::handle_dereg_notification(sm_context_ref, &request)
+            }
             (context::SessionCallback::SmPolicyNotify, Some("terminate")) => {
                 handle_sm_policy_terminate(sm_context_ref, &request)
             }
@@ -5556,7 +5590,7 @@ impl SessionCreate {
                         send_n2_release_transfer(amf_uri, &binding.supi, binding.psi, &n2).await;
                     }
                 }
-                release_context(&reference, Some(successor.as_deref())).await;
+                release_context(&reference, Release::Replaced(successor.as_deref())).await;
             });
             if let Err(e) = released.await {
                 log::error!("the release of a replaced SM context failed: {e}");
@@ -6578,6 +6612,9 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             );
         }
     }
+    let dereg_notify_token = nextgcore_sbi::callback_auth::CallbackToken::mint();
+    let _being_created =
+        serving_smf_change::BeingCreated::new(&sm_context_ref, dereg_notify_token.clone());
     let registered = udm::register_as_serving_smf(
         &supi,
         pdu_session_id,
@@ -6588,6 +6625,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             .as_ref()
             .map(|(mcc, mnc)| (mcc.as_str(), mnc.as_str())),
         eps_interworking,
+        Some(&dereg_notify_uri(&sm_context_ref, &dereg_notify_token)),
     )
     .await;
     // #2731: "The SMF checks the validity of the UE request" against the subscription. An
@@ -7309,6 +7347,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     callback_tokens: true,
                     sm_policy_notify_token: Some(sm_policy_notify_token.clone()),
                     sdm_notify_token: Some(sdm_notify_token.clone()),
+                    dereg_notify_token: Some(dereg_notify_token.clone()),
                     network_paging: None,
                     release_command: None,
                     emergency: is_emergency_request(&req_body),
@@ -13519,13 +13558,26 @@ async fn handle_sm_context_release(
         );
     }
 
-    release_context(sm_context_ref, None).await
+    release_context(sm_context_ref, Release::Requested).await
 }
 
-/// Release an SM context everywhere. `replaced_by` is the `smContextStatusUri` of the
-/// create that replaces it, if one does (#2729): the old AMF callback is then told only
-/// if it is another one, since the new session is under the same URI otherwise.
-async fn release_context(sm_context_ref: &str, replaced_by: Option<Option<&str>>) -> SbiResponse {
+/// Why an SM context ends, and so whom [`release_context`] tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Release<'a> {
+    /// The AMF asked for it, or the network ends it.
+    Requested,
+    /// The create with this `smContextStatusUri` replaces it (#2729). The old AMF callback
+    /// is told only if it is another one, since the new session is under the same URI
+    /// otherwise.
+    Replaced(Option<&'a str>),
+    /// Another SMF has the PDU session now, and with it the registration at the UDM
+    /// (#2777). `by_epdg`: the new one was established via an ePDG, and the AMF, which
+    /// does not know of it, is told.
+    MovedAway { by_epdg: bool },
+}
+
+/// Release an SM context everywhere.
+async fn release_context(sm_context_ref: &str, why: Release<'_>) -> SbiResponse {
     // #912 review B1/M1: take the whole context first, with no await, so a T3592
     // abandon or a RELEASE COMPLETE racing this release finds nothing to take and
     // cannot free the address a second time. What the N4 deletion needs is read
@@ -13595,9 +13647,10 @@ async fn release_context(sm_context_ref: &str, replaced_by: Option<Option<&str>>
     let status_uri = binding
         .as_ref()
         .and_then(|b| b.sm_context_status_uri.clone());
-    match replaced_by {
-        Some(new_uri) if new_uri == status_uri.as_deref() => {}
-        Some(_) => {
+    match why {
+        Release::MovedAway { by_epdg: false } => {}
+        Release::Replaced(new_uri) if new_uri == status_uri.as_deref() => {}
+        Release::Replaced(_) | Release::MovedAway { by_epdg: true } => {
             send_sm_context_status_notification(
                 status_uri.as_deref(),
                 "RELEASED",
@@ -13605,7 +13658,9 @@ async fn release_context(sm_context_ref: &str, replaced_by: Option<Option<&str>>
             )
             .await
         }
-        None => send_sm_context_status_notification(status_uri.as_deref(), "RELEASED", None).await,
+        Release::Requested => {
+            send_sm_context_status_notification(status_uri.as_deref(), "RELEASED", None).await
+        }
     }
 
     // Step 12: SM Policy Association Termination, in its own task with the bounded
@@ -13620,11 +13675,21 @@ async fn release_context(sm_context_ref: &str, replaced_by: Option<Option<&str>>
     // Not gated by the fan-out bound: the AMF is waiting for this 204 (#912 review n1).
     if let Some(binding) = &binding {
         let entry = _in_flight.as_ref().map(|f| &f.entry);
+        let moved = matches!(why, Release::MovedAway { .. });
+        if let Some(entry) = entry.filter(|_| moved) {
+            // The registration is the other SMF's.
+            entry.supersede();
+        }
         tokio::join!(
             release_nsac_admission(binding, entry),
             release_udm_cleanup(binding, entry),
         );
-        release_side_effects(sm_context_ref, binding, true).await;
+        let mut binding = binding.clone();
+        if moved {
+            // The AMF may have given this EBI to the new session of the same ID.
+            binding.mapped_eps_bearer_id = None;
+        }
+        release_side_effects(sm_context_ref, &binding, true).await;
     }
 
     SbiResponse::with_status(204)
@@ -15979,6 +16044,7 @@ mod tests {
     mod qos_flows;
     mod qos_notification;
     mod restored;
+    mod serving_smf_change;
     mod session_modification;
     mod session_release;
     mod subscription;
@@ -20984,6 +21050,7 @@ mod tests {
             Some("010203"),
             Some(("001", "01")),
             udm::EpsInterworkingInd::None,
+            None,
         )
         .await;
     }
@@ -21330,6 +21397,7 @@ mod tests {
                     Some("010203"),
                     Some(("001", "01")),
                     udm::EpsInterworkingInd::None,
+                    None,
                 )
                 .await;
                 assert_eq!(
@@ -21684,6 +21752,7 @@ mod tests {
                         sdm_notify_token: Some(test_callback_token(&format!(
                             "sdm-{sm_context_ref}"
                         ))),
+                        dereg_notify_token: None,
                         network_paging: None,
                         release_command: None,
                         emergency: false,
@@ -21723,6 +21792,7 @@ mod tests {
                 "POST /nsmf-callback/v1/{var}/sm-policy-notify/{token}/update",
                 "POST /nsmf-callback/v1/{var}/sm-policy-notify/{token}/terminate",
                 "POST /nsmf-callback/v1/{var}/sdm-notify/{token}",
+                "POST /nsmf-callback/v1/{var}/dereg-notify/{token}",
                 "POST /nsmf-callback/v1/{var}/ue-reachability/{token}",
                 "POST /nsmf-callback/v1/{var}/easdf-dns-report/{token}",
                 "POST /nsmf-callback/v1/{var}/n1-n2-failure/{token}",

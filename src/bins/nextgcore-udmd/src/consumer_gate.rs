@@ -209,6 +209,26 @@ async fn in_the_set_of(
         .any(|a| of_registered.iter().any(|b| same_nf_set(a, b)))
 }
 
+/// Whether the SMFs of the registrations `old` and `new` are in one SMF set. A registration
+/// that does not name its set is looked up at the NRF.
+pub(crate) async fn in_one_smf_set(old: &serde_json::Value, new: &serde_json::Value) -> bool {
+    let sets = async |doc: &serde_json::Value| match doc["smfSetId"].as_str() {
+        Some(set) => vec![set.to_string()],
+        None => {
+            let id = doc["smfInstanceId"].as_str().unwrap_or_default();
+            Box::pin(crate::sbi_path::nf_sets_at_nrf(NfType::Smf, id)).await
+        }
+    };
+    let of_new = sets(new).await;
+    if of_new.is_empty() {
+        return false;
+    }
+    let of_old = sets(old).await;
+    of_new
+        .iter()
+        .any(|a| of_old.iter().any(|b| same_nf_set(a, b)))
+}
+
 /// Whether two NF Set IDs are the same one: without case, and with the former spelling of an
 /// AMF Set, `set<Set>.region<Region>` (TS 23.003 §28.12).
 fn same_nf_set(a: &str, b: &str) -> bool {

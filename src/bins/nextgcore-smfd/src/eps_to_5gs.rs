@@ -1386,6 +1386,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         callback_tokens: true,
                         sm_policy_notify_token: None,
                         sdm_notify_token: None,
+                        dereg_notify_token: None,
                         network_paging: None,
                         release_command: None,
                         emergency: false,
@@ -2017,6 +2018,7 @@ async fn handle_completed_inner(
                 b.sd.as_deref(),
                 None,
                 crate::udm::EpsInterworkingInd::from_body(&serde_json::json!({})),
+                None,
             )
             .await;
         }

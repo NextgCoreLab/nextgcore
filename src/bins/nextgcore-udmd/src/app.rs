@@ -8753,6 +8753,150 @@ mod tests {
         nrf
     }
 
+    /// #2777, TS 29.503 §5.3.2.2.4 step 2b: the SMF that had the PDU session is told,
+    /// unless the new one is the same or one of its SMF set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn the_smf_that_had_the_pdu_session_is_told_2777() {
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let (udr_server, _store) = start_mock_udr_context_data().await;
+        const OLD: &str = "27770000-0000-4000-8000-00000000000a";
+        const SAME_SET: &str = "27770000-0000-4000-8000-00000000000b";
+        const OTHER_SET: &str = "27770000-0000-4000-8000-00000000000c";
+        const UNLISTED: &str = "27770000-0000-4000-8000-00000000000d";
+        let set = "set1.smfset.5gc.mnc001.mcc001";
+        let other_set = "set2.smfset.5gc.mnc001.mcc001";
+        let in_set = |set: &str| serde_json::json!({"nfSetIdList": [set]});
+        let nrf = nrf_with_profiles(vec![
+            (OLD, in_set(set)),
+            (SAME_SET, in_set(set)),
+            (OTHER_SET, in_set(other_set)),
+        ])
+        .await;
+        let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = told.clone();
+        let (smf, addr) =
+            nextgcore_sbi::test_support::sbi_server_on_free_port(move |req: SbiRequest| {
+                let body = req.http.content.as_deref().unwrap_or("null");
+                let body: serde_json::Value = serde_json::from_str(body).expect("json");
+                sink.lock().unwrap().push((req.header.uri.clone(), body));
+                async { SbiResponse::with_status(204) }
+            })
+            .await;
+
+        let supi = "imsi-001010000002778";
+        let registration = |id: &str, members: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "smfInstanceId": id, "pduSessionId": 5, "singleNssai": {"sst": 1},
+                "dnn": "internet", "plmnId": {"mcc": "001", "mnc": "01"},
+                "deregCallbackUri": format!("http://{addr}/{id}"),
+            });
+            for (name, value) in members.as_object().expect("members") {
+                body[name] = value.clone();
+            }
+            body
+        };
+        let put = async |psi: u8, body: &serde_json::Value| {
+            let resource = format!("smf-registrations/{psi}");
+            let request = uecm_request(("PUT", &resource, body), supi, None, None);
+            let status = Box::pin(udm_sbi_request_handler(request)).await.status;
+            crate::notify_queue::wait_idle(supi).await;
+            status
+        };
+        let none = || serde_json::json!({});
+        let duplicate = Some("DUPLICATE_PDU_SESSION");
+        let upper = OLD.to_uppercase();
+        for (old, new, members, reason) in [
+            (none(), OTHER_SET, none(), duplicate),
+            (none(), UNLISTED, none(), duplicate),
+            (none(), SAME_SET, none(), None),
+            (none(), OLD, none(), None),
+            (none(), upper.as_str(), none(), None),
+            // The registrations say more than the NRF.
+            (none(), UNLISTED, serde_json::json!({"smfSetId": set}), None),
+            (
+                none(),
+                SAME_SET,
+                serde_json::json!({"smfSetId": other_set}),
+                duplicate,
+            ),
+            (
+                serde_json::json!({"smfSetId": other_set}),
+                OTHER_SET,
+                none(),
+                None,
+            ),
+            // The other reasons (§5.3.2.3.2).
+            (
+                none(),
+                OTHER_SET,
+                serde_json::json!({"registrationReason": "SMF_CONTEXT_TRANSFERRED"}),
+                Some("SMF_CONTEXT_TRANSFERRED"),
+            ),
+            (
+                none(),
+                OTHER_SET,
+                serde_json::json!({"epdgInd": true}),
+                Some("DUPLICATE_PDU_SESSION_EPDG"),
+            ),
+            (
+                none(),
+                OTHER_SET,
+                serde_json::json!({"epdgInd": false}),
+                duplicate,
+            ),
+            // No callback to tell it at.
+            (
+                serde_json::json!({"deregCallbackUri": null}),
+                OTHER_SET,
+                none(),
+                None,
+            ),
+            (
+                serde_json::json!({"deregCallbackUri": ""}),
+                OTHER_SET,
+                none(),
+                None,
+            ),
+        ] {
+            let case = format!("{old} {new} {members}");
+            let old = registration(OLD, old);
+            put(5, &old).await;
+            told.lock().unwrap().clear();
+            assert_eq!(put(5, &registration(new, members)).await, 200, "{case}");
+            let told = told.lock().unwrap().clone();
+            let expected: Vec<_> = reason
+                .map(|reason| {
+                    let body = serde_json::json!({
+                        "deregReason": reason, "newSmfInstanceId": new, "pduSessionId": 5,
+                    });
+                    (format!("/{OLD}"), body)
+                })
+                .into_iter()
+                .collect();
+            assert_eq!(told, expected, "{case}");
+        }
+        // Another PDU session is another registration.
+        assert_eq!(put(6, &registration(OTHER_SET, none())).await, 201);
+        assert_eq!(put(7, &registration(OLD, none())).await, 201);
+        assert!(told.lock().unwrap().is_empty());
+        // What the UDR did not store changes nothing for the old SMF.
+        let invalid = serde_json::json!({"smfInstanceId": OTHER_SET});
+        assert_eq!(put(7, &invalid).await, 400);
+        assert!(told.lock().unwrap().is_empty());
+        nextgcore_sbi::context::global_context()
+            .clear_nrf_uri()
+            .await;
+        nrf.stop().await.expect("stop nrf");
+        smf.stop().await.expect("stop smf");
+        udr_server.stop().await.expect("stop udr");
+    }
+
     /// A registration is changed and ended by the NF it names, or by one of its NF set.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
