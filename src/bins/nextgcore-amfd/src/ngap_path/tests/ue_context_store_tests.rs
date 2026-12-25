@@ -58,6 +58,12 @@ fn seed_registered_ue(
     ue.amf_ue.policy_association.notify_token = Some(format!("amp-{supi}"));
     ue.amf_ue.ue_policy_association.notify_token = Some(format!("uep-{supi}"));
     ue.sdm_subscription_id = Some(format!("sdm-{id}"));
+    ue.authentication_result = Some(Box::new(AuthenticationResult {
+        ausf: ("127.0.0.1".to_string(), 9),
+        auth_ctx_id: format!("auth-{id}"),
+        eap: true,
+        secured: true,
+    }));
     ue.amf_ue.sdm_notify_token = Some(format!("sdmtok-{id}"));
     ue.amf_ue.am_data = Some(serde_json::json!({
         "subscribedUeAmbr": { "uplink": "1 Mbps", "downlink": "2 Mbps" },
@@ -1797,6 +1803,7 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
         callback_tokens: false,
         sdm_subscription_id: None,
         sdm_subscription_udm: None,
+        authentication_result: None,
         sdm_notify_token: None,
         am_data: None,
         policy_association: Default::default(),
@@ -2470,6 +2477,8 @@ async fn a_refused_takeover_sdm_subscription_keeps_the_old_token_1748() {
         "the refused subscription's token is not the UE's"
     );
     assert_eq!(ue.sdm_subscription_id, original.sdm_subscription_id);
+    assert!(ue.authentication_result.is_some());
+    assert_eq!(ue.authentication_result, original.authentication_result);
     crash(&mut peer, id);
 }
 

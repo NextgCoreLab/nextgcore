@@ -35,6 +35,7 @@ use crate::ngap_handler::{self, time_to_wait, NgapHandlerResult};
 use crate::ngap_sm::NgapFsm;
 use crate::sbi_path::{split_authority, AusfAuthentication, SessionSmf};
 use crate::timer::{AmfTimerConfigs, AmfTimerId};
+use authentication_result::AuthenticationResult;
 use eap_authentication::EapExchange;
 use nextgcore_ngap_gen::generated as ngap_gen;
 use nextgcore_sbi::message_priority::with_priority;
@@ -375,6 +376,8 @@ const ACCESS_TYPE_3GPP: u8 = 0x01;
 
 /// The AS key after a new authentication on a live connection.
 mod as_rekeying;
+/// The authentication result that the UDM holds.
+mod authentication_result;
 /// The PDU sessions of a UE that moves between AMFs.
 mod context_transfer;
 /// #2816: EAP-AKA', between the UE and the AUSF.
@@ -1541,6 +1544,8 @@ pub struct UeNasContext {
     /// is ended when a new subscription replaces it. `None` when not recorded (a context
     /// restored from a record written before): the UDM selected now is taken to hold it.
     sdm_subscription_udm: Option<(String, u16)>,
+    /// The last authentication that succeeded, until its result is removed at the AUSF.
+    authentication_result: Option<Box<AuthenticationResult>>,
     /// PCF AM policy association ID (from Npcf_AMPolicyControl_Create)
     policy_association_id: Option<String>,
     /// PCF UE Policy Association ID (from Npcf_UEPolicyControl_Create,
@@ -1809,6 +1814,7 @@ fn put_back_reauthentication(
     }
     // The procedure.
     live.procedure = RegistrationProcedure::default();
+    live.authentication_result = kept.authentication_result;
     live.autn = kept.autn;
     live.retx = kept.retx;
     live.gmm_fsm = kept.gmm_fsm;
@@ -1895,6 +1901,7 @@ impl std::fmt::Debug for UeNasContext {
         d.field("cm_idle", &self.cm_idle);
         d.field("sdm_subscription_id", &self.sdm_subscription_id);
         d.field("sdm_subscription_udm", &self.sdm_subscription_udm);
+        d.field("authentication_result", &self.authentication_result);
         d.field("policy_association_id", &self.policy_association_id);
         d.field("ue_policy_association_id", &self.ue_policy_association_id);
         d.field("gmm_fsm", &self.gmm_fsm);
@@ -2020,6 +2027,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
         pei_requested,
         identity_requested,
         procedure,
+        authentication_result,
         retx,
         reachability,
         mobile_reachable_expired,
@@ -2048,6 +2056,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
     live.pei_requested = pei_requested;
     live.identity_requested = identity_requested;
     live.procedure = procedure;
+    live.authentication_result = authentication_result;
     live.retx = retx;
     live.reachability = reachability;
     live.mobile_reachable_expired = mobile_reachable_expired;
@@ -2281,6 +2290,7 @@ impl UeNasContext {
             mobile_reachable_expired: false,
             sdm_subscription_id: None,
             sdm_subscription_udm: None,
+            authentication_result: None,
             policy_association_id: None,
             ue_policy_association_id: None,
             gmm_fsm: GmmFsm::new(amf_ue_ngap_id),
@@ -5139,6 +5149,7 @@ impl NgapServer {
                 .with_mut(amf_ue_ngap_id, |s| s.is_provisional())
                 .unwrap_or(false)
             {
+                self.remove_unsecured_authentication_result(amf_ue_ngap_id);
                 self.ue_auth_state.remove(amf_ue_ngap_id);
                 self.emergency.release_emergency(amf_ue_ngap_id);
                 self.handover_target_assoc.remove(&amf_ue_ngap_id);
@@ -8295,7 +8306,14 @@ impl NgapServer {
                     .await;
             }
         };
-        state.procedure.authentication = None;
+        state.authentication_result = state.procedure.authentication.take().map(|running| {
+            Box::new(AuthenticationResult {
+                ausf: running.ausf,
+                auth_ctx_id: running.auth_ctx_id,
+                eap: confirm.eap_message.is_some(),
+                secured: false,
+            })
+        });
         state.identify_by_suci = false;
         crate::metrics::observe_authentication_success();
         // The UE is genuine. Its initial registration ends the 5GMM context it had here
@@ -10997,6 +11015,7 @@ impl NgapServer {
         ran_ue_ngap_id: u32,
         service_request: bool,
     ) -> Result<bool> {
+        self.authentication_is_secured(amf_ue_ngap_id);
         let Some((old_id, supi, initial)) = self
             .ue_auth_state
             .with_mut(amf_ue_ngap_id, |s| {
@@ -11095,6 +11114,7 @@ impl NgapServer {
         else {
             return false;
         };
+        self.remove_unsecured_authentication_result(amf_ue_ngap_id);
         self.ue_auth_state.remove(amf_ue_ngap_id);
         self.emergency.release_emergency(amf_ue_ngap_id);
         self.remember_contextless_ue_id(state.association_id, amf_ue_ngap_id, state.ran_ue_ngap_id);
@@ -13322,6 +13342,7 @@ impl NgapServer {
             authenticated,
         } = *rollback;
         self.emergency.put_back(amf_ue_ngap_id, emergency);
+        self.remove_unsecured_authentication_result(amf_ue_ngap_id);
         let started = self
             .ue_auth_state
             .with_mut(amf_ue_ngap_id, |s| {
@@ -13393,6 +13414,7 @@ impl NgapServer {
         // step 5: Nsmf_PDUSession_ReleaseSMContext)
         self.release_all_pdu_sessions(amf_ue_ngap_id).await;
 
+        self.remove_authentication_result(amf_ue_ngap_id);
         // Purge the AMF registration at UDM
         if let Some(state) = self.ue_auth_state.get(amf_ue_ngap_id) {
             if let Some(supi) = state.amf_ue.supi.clone() {
@@ -19284,6 +19306,7 @@ impl NgapServer {
         // a deregistration aborted by a release or an NG Reset (TS 24.501 §5.5.2.3.5 b),
         // §5.5.2.3.6), stops its paging. Before the record goes.
         self.stop_paging_on_deregistration(amf_ue_ngap_id);
+        self.remove_unsecured_authentication_result(amf_ue_ngap_id);
         self.remove_ue_record(amf_ue_ngap_id);
         self.clear_up_active_for_ue(amf_ue_ngap_id);
         // #756: the UE's per-session state goes with it. AMF UE NGAP IDs are never
@@ -19825,6 +19848,7 @@ impl NgapServer {
         }
         if last {
             self.count_out_at_nsacf(amf_ue_ngap_id);
+            self.remove_authentication_result(amf_ue_ngap_id);
             self.spawn_udm_purge(supi, registered_uecm_guami(&state.amf_ue), priority);
         }
         true
@@ -28923,6 +28947,7 @@ mod tests {
     mod association_loss_tests;
     /// An authentication is of the subscriber whose record it runs on.
     mod authenticated_supi_tests;
+    mod authentication_result_tests;
     /// What becomes of a UE's record when its NG connection ends, and how many records of
     /// UEs that have not authenticated are held.
     mod connection_end_tests;
