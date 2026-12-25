@@ -41,3 +41,11 @@ registers-again now delete_old=204
 registers-again now change=204 new=7 old=0
 consumers before policy_authorization=AF+NEF
 consumers now policy_authorization=AF+NEF+TSCTSF+PCF
+ue-qos before create=200 qos=1/1Mbps filters=0
+ue-qos before second=200 another=0
+ue-qos before rate=200 other_5qi=200
+ue-qos before delete=200 gone=0
+ue-qos now create=200 qos=1/1Mbps filters=1
+ue-qos now second=200 another=1
+ue-qos now rate=403/POLICY_CONTEXT_DENIED other_5qi=403/POLICY_CONTEXT_DENIED
+ue-qos now delete=200 gone=1

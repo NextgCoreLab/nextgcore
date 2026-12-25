@@ -67,6 +67,14 @@ pub struct FailedRule {
 }
 
 impl RuleStatus {
+    /// These rules are not to be sent again.
+    pub(crate) fn forget(&mut self, ids: &[String]) {
+        for id in ids {
+            self.sent.remove(id);
+            self.failed.remove(id);
+        }
+    }
+
     /// Record the SMF's `reports`. A rule this PCF holds no record of sending (one
     /// it never sent, or from a snapshot written before #2315) is not recorded:
     /// there is nothing to hold it against, and the state stays bounded by the rules

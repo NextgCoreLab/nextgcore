@@ -304,11 +304,12 @@ sub run { # SECS UNTIL: wait SECS, or until UNTIL is true
 }
 
 # --- the PCF --------------------------------------------------------------------------------------
-sub start {
+sub start { # [YAML]: more of the PCF's configuration
+    my $more = $_[0] // '';
     stop("something listens on port $SBI") if listening();
     mkdir $arg{dir};
     open my $f, '>', "$arg{dir}/pcf.yaml" or stop("$arg{dir}: $!");
-    print $f "pcf:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: $SBI\n    client:\n      nrf:\n        - uri: ", at('nrf'), "\n";
+    print $f "pcf:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: $SBI\n    client:\n      nrf:\n        - uri: ", at('nrf'), "\n$more";
     close $f;
     unlink "$arg{dir}/pcf.log";
     $pcf = fork // stop("fork: $!");
@@ -344,6 +345,8 @@ my $rfsp = 1; # of the AM data in the UDR
 role(udr => sub { my ($r) = @_;
     return [201, $r->{json}, 'location', at('udr') . '/nudr-dr/v2/policy-data/subs-to-notify/1'] if $r->{method} eq 'POST';
     return [200, { rfspIndex => $rfsp }] if $r->{path} =~ m{/provisioned-data/am-data};
+    return [200, { smPolicySnssaiData => { '01' => { snssai => { sst => 1 }, smPolicyDnnData => {
+        internet => { dnn => 'internet', gbrUl => '3 Mbps', gbrDl => '3 Mbps' } } } } }] if $r->{path} =~ m{/policy-data/ues/[^/]+/sm-data};
     return [404, { status => 404, cause => 'DATA_NOT_FOUND' }] unless $r->{path} =~ m{/ue-policy-set};
     return [500] unless defined $dnn;
     return [200, { urspRules => [{ precedence => 10, trafficDescriptor => { dnn => $dnn }, routeSelectionDescriptors => [
@@ -499,6 +502,30 @@ sub case_registers_again {
     run(1);
     show(change => $told, new => join('+', map { $_->{json}{rfsp} // 'none' } seen('amf', qr{^/callback/new})) || 'none',
         old => scalar(() = seen('amf', qr{^/callback/old})));
+}
+
+sub case_ue_qos {
+    start("  policy:\n    ue_requested_5qis: [1]\n    home_plmns: [{ mcc: \"001\", mnc: \"01\" }]\n");
+    my $r = ask('POST', '/npcf-smpolicycontrol/v1/sm-policies', { supi => 'imsi-001010000002848', pduSessionId => 5, dnn => 'internet',
+        pduSessionType => 'IPV4', sliceInfo => { sst => 1 }, notificationUri => at('amf') . '/callback', ipv4Address => \'"10.45.0.9"',
+        servingNetwork => { mcc => \'"001"', mnc => \'"01"' }, suppFeat => \'"0"' });
+    my $at = $r->{headers}{location} // stop("no association: $r->{status}");
+    my $asks = sub { my ($op, $five_qi, $rate, %more) = @_;
+        my $r = ask('POST', "$at/update", { repPolicyCtrlReqTriggers => ['RES_MO_RE'], ueInitResReq => { ruleOp => $op, precedence => 90,
+            packFiltInfo => [{ packFiltCont => 'permit out 17 from 192.0.2.1 5004 to assigned', flowDirection => 'UPLINK' }],
+            reqQos => { '5qi' => $five_qi, gbrUl => $rate, gbrDl => $rate }, %more } });
+        my $rules = $r->{json}{pccRules} || {};
+        my ($id) = keys %$rules;
+        my ($qos) = values %{ $r->{json}{qosDecs} || {} };
+        return ($r->{status} . ($r->{json}{cause} ? "/$r->{json}{cause}" : ''), $id, $rules->{ $id // '' }, $qos);
+    };
+    my ($status, $id, $rule, $qos) = $asks->('CREATE_PCC_RULE', 1, '1 Mbps');
+    show(create => $status, qos => $qos ? "$qos->{'5qi'}/" . ($qos->{gbrUl} // 'none') =~ s/ //r : 'none', filters => scalar @{ $rule->{flowInfos} || [] });
+    ($status, my $second) = $asks->('CREATE_PCC_RULE', 1, '1 Mbps');
+    show(second => $status, another => ($second // '') ne ($id // '') ? 1 : 0);
+    show(rate => ($asks->('CREATE_PCC_RULE', 1, '2 Mbps'))[0], other_5qi => ($asks->('CREATE_PCC_RULE', 5, '1 Mbps'))[0]);
+    ($status, my $gone, $rule) = $asks->('DELETE_PCC_RULE', 1, '1 Mbps', pccRuleId => $id);
+    show(delete => $status, gone => ($gone // '') eq ($id // '') && !defined $rule ? 1 : 0);
 }
 
 sub case_consumers {
