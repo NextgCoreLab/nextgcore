@@ -522,6 +522,8 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         1,
         TIMER,
     ),
+    // #2638: one task per subscription, whose notifications all go to its AF.
+    ("nextgcore-nefd/src/af_delivery.rs", "drain", 1, ONE_PEER),
     (
         "nextgcore-nefd/src/southbound_reconcile.rs",
         "spawn_reconciler",

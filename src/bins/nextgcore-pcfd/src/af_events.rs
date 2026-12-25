@@ -297,7 +297,9 @@ fn notification(app: &PcfApp, event: &str, rules: &[(String, bool)]) -> Option<V
 
 fn subscription_uri(app: &PcfApp) -> String {
     let id = &app.app_session_id;
-    format!("/npcf-policyauthorization/v1/app-sessions/{id}/events-subscription")
+    crate::sbi_path::pcf_resource_uri(&format!(
+        "/npcf-policyauthorization/v1/app-sessions/{id}/events-subscription"
+    ))
 }
 
 /// A log line for each event of `subsc` that this PCF does not report: the AF is not told

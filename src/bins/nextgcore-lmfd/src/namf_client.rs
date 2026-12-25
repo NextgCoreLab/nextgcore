@@ -75,6 +75,15 @@ impl DiscoveredAmf {
         format!("{}:{}|{}", self.host, self.port, ue_context_id)
     }
 
+    /// The key of a UE's subscription for location services messages (#3098).
+    pub fn lcs_subscription_key(&self, ue_context_id: &str) -> String {
+        format!(
+            "{}{}",
+            self.subscription_key(ue_context_id),
+            crate::context::LCS_SUBSCRIPTION_SUFFIX
+        )
+    }
+
     /// Cache key for this AMF's non-UE NRPPa subscription.
     pub fn non_ue_subscription_key(&self) -> String {
         format!("{}:{}|non-ue-nrppa", self.host, self.port)
@@ -185,6 +194,9 @@ pub enum N1Class {
     /// yet (TS29518_Namf_Communication.yaml:4511-4523), and the enum is
     /// `anyOf [enum, string]`, so the class is spelled "SLPP" (#557).
     Slpp,
+    /// Location services messages (TS 24.571), class "LCS", payload container type 7
+    /// (#3098).
+    Lcs,
 }
 
 impl N1Class {
@@ -193,6 +205,7 @@ impl N1Class {
         match self {
             Self::Lpp => "LPP",
             Self::Slpp => crate::slpp::N1_MESSAGE_CLASS_SLPP,
+            Self::Lcs => N1_MESSAGE_CLASS_LCS,
         }
     }
 
@@ -200,9 +213,13 @@ impl N1Class {
         match self {
             Self::Lpp => LPP_CONTENT_ID,
             Self::Slpp => SLPP_CONTENT_ID,
+            Self::Lcs => "lcs-req",
         }
     }
 }
+
+/// The `n1MessageClass` of location services messages (TS 29.518 §6.1.6.3.9).
+pub const N1_MESSAGE_CLASS_LCS: &str = "LCS";
 
 /// Content-Id of the SLPP binary part of an N1N2MessageTransfer (#557).
 pub const SLPP_CONTENT_ID: &str = "slpp-req";
@@ -318,6 +335,25 @@ pub fn build_n1n2_subscription_request(
         "/namf-comm/v1/ue-contexts/{ue_context_id}/n1-n2-messages/subscriptions"
     ))
     .with_body(json, "application/json")
+}
+
+/// Build the N1N2MessageSubscribe request for the location services messages of a UE
+/// (#3098). A subscription has one N1 message class, so this is one of its own.
+pub fn build_lcs_subscription_request(
+    ue_context_id: &str,
+    callback_base: &str,
+    n1_token: &CallbackToken,
+) -> SbiRequest {
+    let base = callback_base.trim_end_matches('/');
+    let path = notify_path(crate::context::NotifyKind::N1, n1_token.as_str());
+    let body = serde_json::json!({
+        "n1MessageClass": N1_MESSAGE_CLASS_LCS,
+        "n1NotifyCallbackUri": format!("{base}{path}"),
+    });
+    SbiRequest::post(format!(
+        "/namf-comm/v1/ue-contexts/{ue_context_id}/n1-n2-messages/subscriptions"
+    ))
+    .with_body(body.to_string(), "application/json")
 }
 
 // ---------------------------------------------------------------------------
@@ -450,6 +486,33 @@ pub(crate) fn client_for(amf: &DiscoveredAmf) -> SbiClient {
 /// 504, never a fabricated fix.
 pub async fn ensure_n1n2_subscription(amf: &DiscoveredAmf, ue_context_id: &str) {
     let key = amf.subscription_key(ue_context_id);
+    subscribe_for_ue(amf, ue_context_id, key, |base, start, n1_token| {
+        build_n1n2_subscription_request(ue_context_id, base, n1_token, &start.n2_token)
+    })
+    .await;
+}
+
+/// [`ensure_n1n2_subscription`] for the UE's location services messages (#3098).
+/// Returns whether `amf` holds one.
+pub async fn ensure_lcs_subscription(amf: &DiscoveredAmf, ue_context_id: &str) -> bool {
+    let key = amf.lcs_subscription_key(ue_context_id);
+    subscribe_for_ue(amf, ue_context_id, key.clone(), |base, _, n1_token| {
+        build_lcs_subscription_request(ue_context_id, base, n1_token)
+    })
+    .await;
+    lmf_self()
+        .read()
+        .is_ok_and(|c| c.amf_subscription_get(&key).is_some())
+}
+
+/// Make the subscription `key` for a UE with the request that `build` gives for the
+/// callback base and the tokens.
+async fn subscribe_for_ue(
+    amf: &DiscoveredAmf,
+    ue_context_id: &str,
+    key: String,
+    build: impl FnOnce(&str, &crate::context::SubscriptionStart, &CallbackToken) -> SbiRequest,
+) {
     let Some(base) = lmf_self().read().ok().and_then(|c| c.callback_base()) else {
         log::warn!("A2: no callback base configured; skipping N1N2 subscription");
         return;
@@ -467,7 +530,7 @@ pub async fn ensure_n1n2_subscription(amf: &DiscoveredAmf, ue_context_id: &str) 
     let Some(n1_token) = start.n1_token.clone() else {
         return;
     };
-    let request = build_n1n2_subscription_request(ue_context_id, &base, &n1_token, &start.n2_token);
+    let request = build(&base, &start, &n1_token);
     // From here every exit, an await cancelled included, commits or abandons.
     let in_flight = InFlightCreate {
         key,
@@ -541,6 +604,7 @@ async fn create_n1n2_subscription(
 pub fn forget_n1n2_subscription(amf: &DiscoveredAmf, ue_context_id: &str) {
     if let Ok(c) = lmf_self().read() {
         c.amf_subscription_forget(&amf.subscription_key(ue_context_id));
+        c.amf_subscription_forget(&amf.lcs_subscription_key(ue_context_id));
     }
 }
 

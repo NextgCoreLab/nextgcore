@@ -744,6 +744,7 @@ pub async fn run() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to start SBI server: {e}"))?;
     // #1877: BSF binding deregistrations that failed are retried until delivered.
     drop(crate::bsf_reconcile::spawn_reconciler());
+    drop(crate::npcf_eventexposure::spawn_timer());
 
     log::info!("SBI HTTP/2 server listening on {sbi_addr}");
 
@@ -1340,7 +1341,7 @@ const UE_POLICY_FEATURE_UE_POL_ASS_CH: u64 = 1 << 29;
 /// result (TS 29.571 §5.2.2). A missing, empty, or unparseable consumer value
 /// negotiates to "0" (no optional features) — never an error, so a consumer
 /// that omits `suppFeat` still gets a conformant, working feature set.
-fn negotiate_features(consumer_hex: Option<&str>, supported: u64) -> String {
+pub(crate) fn negotiate_features(consumer_hex: Option<&str>, supported: u64) -> String {
     format!("{:x}", negotiated_feature_bits(consumer_hex, supported))
 }
 
@@ -2084,15 +2085,9 @@ pub async fn handle_am_policy_update(pol_asso_id: &str, request: &SbiRequest) ->
     // subscriptions without a filterDnns match, which is the honest reading of
     // "this event has no DNN" rather than treating it as matching every DNN.
     if let Some((mcc, mnc)) = plmn_changed {
-        sbi_path::pcf_report_pc_event(
-            "PLMN_CH",
-            None,
-            serde_json::json!({
-                "supi": updated.supi,
-                "plmnId": {"mcc": mcc, "mnc": mnc},
-            }),
-        )
-        .await;
+        log::debug!("AM Policy {pol_asso_id}: the serving PLMN is now {mcc}/{mnc}");
+        let (subject, extra) = crate::npcf_eventexposure::serving_plmn_of(&updated);
+        sbi_path::pcf_report_pc_event("PLMN_CH", &subject, extra);
     }
 
     // The 200 response schema is PolicyUpdate, not PolicyAssociation: it carries
@@ -3042,11 +3037,15 @@ pub async fn handle_ue_policy_n1_notify(pol_asso_id: &str, request: &SbiRequest)
         if let ue_policy::UePolicyResultOutcome::Rejected(ref cause) = outcome {
             log::info!("[{pol_asso_id}] UE policy delivery rejected by UE: {cause}");
         }
-        let extra = match supi {
+        let extra = match &supi {
             Some(supi) => serde_json::json!({"supi": supi}),
             None => serde_json::json!({}),
         };
-        sbi_path::pcf_report_pc_event(event, None, extra).await;
+        let subject = crate::context::EventSubject {
+            supi,
+            ..Default::default()
+        };
+        sbi_path::pcf_report_pc_event(event, &subject, extra);
     }
 
     // Consumer callbacks acknowledge with 204 No Content (TS 29.518 §5.2.2.4).
@@ -4667,44 +4666,21 @@ pub async fn handle_sm_policy_update_notify(
                             })
                         })
                         .unwrap_or_else(|| sess.clone());
-                    if previously_known {
-                        let rat_type = update_data
-                            .get("ratType")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        let mut extra = serde_json::json!({
-                            "accType": match new_access {
-                                crate::context::AccessType::ThreeGppAccess => "3GPP_ACCESS",
-                                crate::context::AccessType::NonThreeGppAccess => "NON_3GPP_ACCESS",
-                            },
-                        });
-                        // Carried through verbatim only when the SMF sent them —
-                        // `PcEventNotification` members this PCF does not hold stay
-                        // absent rather than being invented.
-                        if let Some(obj) = extra.as_object_mut() {
-                            if let Some(rat) = rat_type {
-                                obj.insert("ratType".to_string(), serde_json::json!(rat));
-                            }
-                            for member in ["addAccessInfo", "relAccessInfo"] {
-                                if let Some(v) = update_data.get(member) {
-                                    obj.insert(member.to_string(), v.clone());
-                                }
-                            }
-                            if let Some(ref dnn) = latest.dnn {
-                                obj.insert(
-                                    "pduSessionInfo".to_string(),
-                                    serde_json::json!({
-                                        "dnn": dnn,
-                                        "snssai": {
-                                            "sst": latest.s_nssai.sst,
-                                            "sd": latest.s_nssai.sd,
-                                        },
-                                    }),
-                                );
+                    if let Some((subject, mut extra)) =
+                        crate::npcf_eventexposure::access_type_of(&latest)
+                            .filter(|_| previously_known)
+                    {
+                        // Carried through verbatim only when the SMF sent them: the RAT
+                        // type held is the one of the access before.
+                        if let Some(members) = extra.as_object_mut() {
+                            members.remove("ratType");
+                        }
+                        for member in ["ratType", "addAccessInfo", "relAccessInfo"] {
+                            if let Some(v) = update_data.get(member) {
+                                extra[member] = v.clone();
                             }
                         }
-                        sbi_path::pcf_report_pc_event("AC_TY_CH", latest.dnn.as_deref(), extra)
-                            .await;
+                        sbi_path::pcf_report_pc_event("AC_TY_CH", &subject, extra);
                     }
                 }
             }
@@ -11862,7 +11838,9 @@ mod tests {
         assert_eq!(body["termCause"], "PDU_SESSION_TERMINATION");
         assert_eq!(
             body["resUri"],
-            format!("/npcf-policyauthorization/v1/app-sessions/{app_session_id}")
+            sbi_path::pcf_resource_uri(&format!(
+                "/npcf-policyauthorization/v1/app-sessions/{app_session_id}"
+            ))
         );
         assert!(
             crate::sbi_path::BSF_DEREGISTRATIONS_FOR_TEST
@@ -12376,7 +12354,9 @@ mod tests {
         assert_eq!(body["termCause"], "PDU_SESSION_TERMINATION", "{body}");
         assert_eq!(
             body["resUri"],
-            format!("/npcf-policyauthorization/v1/app-sessions/{app_session_id}"),
+            sbi_path::pcf_resource_uri(&format!(
+                "/npcf-policyauthorization/v1/app-sessions/{app_session_id}"
+            )),
             "{body}"
         );
 
@@ -14117,7 +14097,7 @@ mod tests {
             !crate::context::pcf_self()
                 .read()
                 .unwrap()
-                .event_subs_wanting("PLMN_CH", None)
+                .event_subs_wanting("PLMN_CH", &Default::default())
                 .iter()
                 .any(|s| s.notif_uri == "http://127.0.0.1:9/mixed"),
             "nothing stored"
@@ -14518,69 +14498,6 @@ mod tests {
         );
 
         consumer.stop().await.expect("stop stub consumer");
-    }
-
-    /// `filterDnns` scopes the feed, and `maxReportNbr` bounds it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
-    async fn event_subscription_filters_by_dnn_and_honours_max_report_nbr() {
-        let ctx = crate::context::pcf_self();
-        let _guard = crate::test_support::CONTEXT_GUARD
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        crate::test_support::init_context();
-
-        let context = ctx.read().expect("ctx");
-        let sub = context
-            .event_sub_add(
-                "http://127.0.0.1:9/cb",
-                "n-filter",
-                vec!["AC_TY_CH".to_string()],
-                vec!["internet".to_string()],
-                None,
-                Some(1),
-                serde_json::json!({}),
-                None,
-            )
-            .expect("subscription added");
-
-        // The PCF context is process-global and `pcf_context_init` does not reset
-        // it, so sibling tests' subscriptions are visible here. Asserted on
-        // whether THIS subscription is selected rather than on a total count,
-        // which would be a count of the whole suite's leftovers.
-        let selects = |event: &str, dnn: Option<&str>| {
-            context
-                .event_subs_wanting(event, dnn)
-                .iter()
-                .any(|s| s.id == sub.id)
-        };
-
-        // DNN filter: the named DNN matches, another does not, and an event with
-        // NO DNN does not match a DNN-filtered subscription.
-        assert!(
-            selects("AC_TY_CH", Some("internet")),
-            "the filtered DNN must match"
-        );
-        assert!(
-            !selects("AC_TY_CH", Some("ims")),
-            "a different DNN must not match"
-        );
-        assert!(
-            !selects("AC_TY_CH", None),
-            "an event with no DNN must not match a filterDnns subscription"
-        );
-        // A different event is not wanted at all.
-        assert!(
-            !selects("PLMN_CH", Some("internet")),
-            "an event this subscription did not ask for must not match"
-        );
-
-        // maxReportNbr = 1: after one charged report the subscription stops matching.
-        context.event_sub_count_report(sub.id);
-        assert!(
-            !selects("AC_TY_CH", Some("internet")),
-            "maxReportNbr must bound the feed"
-        );
     }
 
     /// #90 criterion 3 (plus the double-registration defect the issue did not
@@ -18876,3 +18793,7 @@ mod af_session_tests;
 #[cfg(test)]
 #[path = "ue_rules_tests.rs"]
 mod ue_rules_tests;
+
+#[cfg(test)]
+#[path = "pc_event_tests.rs"]
+mod pc_event_tests;

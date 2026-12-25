@@ -54,7 +54,8 @@
 //! - `eees-ueidentifier` (TS 29.558 §5.7) — `fetch`/`get` return an `edgeUeId`
 //!   for a UE this EES serves; an IP-only request is `501` (needs the CN UE-ID
 //!   leg) and an unknown GPSI is `404`.
-//! - `eees-uelocation`, `eees-session-with-qos`, `eees-tie` — `501
+//! - `eees-uelocation` over a NEF (`ees.ue_location`), else 501
+//! - `eees-session-with-qos`, `eees-tie` — `501
 //!   NOT_IMPLEMENTED` with a ProblemDetails naming the missing 5GC leg. 501 and
 //!   not 503, because a retry can never succeed; and refused rather than
 //!   accepted, because a stored session that actuates nothing, or a subscription
@@ -141,6 +142,7 @@ mod relocation;
 mod served; // who may act for a UE or an EAS
 mod services;
 mod types;
+mod ue_location; // #3044: eees-uelocation over the monitoring events of the NEF
 
 use acr::{
     ACRUpdateData, AcrContextError, AcrDecReq, AcrDetermReq, AcrInitReq, AcrState, AcrStatus,
@@ -482,6 +484,9 @@ async fn main() -> Result<()> {
     // The secret of the edgeUeIds (#3041).
     let key = edge_ue_id::EdgeUeIdKey::from_root(&config_root, production);
     edge_ue_id::set_key(key.map_err(|e| anyhow::anyhow!("{e}"))?);
+    // The NEF that gives UE locations (#3044).
+    let ue_location = ue_location::Config::from_root(&config_root);
+    ue_location::set_config(ue_location.map_err(|e| anyhow::anyhow!("{e}"))?);
     // What this EES tells its ECS about itself, and what the ECS role adds to the EESs.
     let profile = ecs_registration::ProfileConfig::from_root(&config_root);
     ecs_registration::set_profile(profile.map_err(|e| anyhow::anyhow!("{e}"))?);
@@ -606,6 +611,13 @@ async fn main() -> Result<()> {
         }
     }
 
+    if ue_location::is_configured() {
+        match sbi.registration_host() {
+            Ok(host) => ue_location::start(serves_tls, host, sbi_port),
+            Err(why) => log::error!("{why} (eees-uelocation is refused: the NEF needs it)"),
+        }
+    }
+
     // nextgsim#471: the demo's QOS_MON subscription, only with the demo on. The
     // subscription's notifUri uses the advertised host.
     #[cfg(feature = "demo-d443a-edge-budget")]
@@ -680,7 +692,8 @@ async fn main() -> Result<()> {
     if let Some(registration) = ecs_registration {
         registration.deregister(Duration::from_secs(2)).await;
     }
-    // #1529: after the SMF DELETE above, which needed the token.
+    ue_location::release(Duration::from_secs(2)).await;
+    // #1529: after the DELETEs above, which needed the token.
     nextgcore_sbi::heartbeat::deregister_self().await;
     sbi_server
         .stop()
@@ -708,15 +721,19 @@ fn request_log_uri(uri: &str) -> std::borrow::Cow<'_, str> {
 /// operation; TS 29.500 §6.10.7 NOTE), each authenticated by its own callback
 /// token instead (#1525, over #1519's shared `OAuth2CallbackExemption`).
 ///
-/// Only demo d443a-edge-budget's QOS_MON notify route today, and only while the
-/// demo serves it (feature built AND demo on): with the demo off the route does
+/// The NEF's reports of UE locations, with `ees.ue_location`; and demo
+/// d443a-edge-budget's QOS_MON notify route, only while the demo serves it (feature built AND demo on): with the demo off the route does
 /// not exist and the list is empty, so every route needs a bearer. Its check is
 /// `edge_budget::token_is_current`, so a wrong, stale or missing path token is
 /// still held to the bearer.
 fn oauth2_callback_exemptions() -> Vec<OAuth2CallbackExemption> {
+    let mut exemptions = Vec::new();
+    if ue_location::is_configured() {
+        exemptions.push(ue_location::callback_exemption());
+    }
     #[cfg(feature = "demo-d443a-edge-budget")]
     if edge_budget::serving() {
-        return vec![OAuth2CallbackExemption::new(
+        exemptions.push(OAuth2CallbackExemption::new(
             "POST",
             format!(
                 "/{}/{}/{{token}}",
@@ -724,9 +741,9 @@ fn oauth2_callback_exemptions() -> Vec<OAuth2CallbackExemption> {
                 edge_budget::ROUTE_QOS_MON
             ),
             |cb| edge_budget::token_is_current(cb.token),
-        )];
+        ));
     }
-    Vec::new()
+    exemptions
 }
 
 /// Register [`oauth2_callback_exemptions`] where they take effect: on the
@@ -1079,43 +1096,28 @@ async fn ees_sbi_request_handler(mut request: SbiRequest) -> SbiResponse {
                 _ => send_method_not_allowed(method, op),
             }
         }
-        // eees-uelocation (TS29558_Eees_UELocation.yaml) — 501: no location
-        // source. The subscription paths are routed so a consumer gets a spec
-        // answer instead of a bare 404; creating a subscription that could never
-        // fire would be worse than refusing it.
-        ["eees-uelocation", "v1", "fetch"] => {
+        // eees-uelocation (TS29558_Eees_UELocation.yaml), over the NEF (#3044): 501
+        // without one (`ees.ue_location`).
+        ["eees-uelocation", "v1", rest @ ..] => {
             if let Some(resp) = auth::authorize(&mut request, auth::SCOPE_UELOCATION) {
                 return resp;
             }
-            match method {
-                "POST" => not_implemented(UELOCATION_UNAVAILABLE),
-                _ => send_method_not_allowed(method, "fetch"),
+            match (rest, method) {
+                (["fetch"], "POST") => ue_location::fetch(&request).await,
+                (["subscriptions"], "POST") => ue_location::subscribe(&request).await,
+                ([resource @ ("fetch" | "subscriptions")], _) => {
+                    send_method_not_allowed(method, resource)
+                }
+                (["subscriptions", id], _) => ue_location::subscription(method, id, &request).await,
+                _ => send_not_found(&format!("Resource not found: {path}"), None),
             }
         }
-        ["eees-uelocation", "v1", "subscriptions"] => {
+        // Where the NEF reports a location, admitted on the token in the path.
+        [ue_location::ROUTE_ROOT, token] if ue_location::is_configured() => {
             if let Some(resp) = auth::authorize(&mut request, auth::SCOPE_UELOCATION) {
                 return resp;
             }
-            match method {
-                "POST" => not_implemented(UELOCATION_UNAVAILABLE),
-                _ => send_method_not_allowed(method, "subscriptions"),
-            }
-        }
-        ["eees-uelocation", "v1", "subscriptions", _subscription_id] => {
-            if let Some(resp) = auth::authorize(&mut request, auth::SCOPE_UELOCATION) {
-                return resp;
-            }
-            match method {
-                // No subscription can exist (create is refused above), so 404 is
-                // the truthful answer for any id — with a ProblemDetails saying
-                // why, rather than the router's generic not-found.
-                "GET" | "PUT" | "PATCH" | "DELETE" => send_not_found(
-                    "No UE location subscription exists: creating one is not implemented \
-                     (no UE location source is available to this EES)",
-                    Some(cause::RESOURCE_NOT_FOUND),
-                ),
-                _ => send_method_not_allowed(method, "subscriptions/{subscriptionId}"),
-            }
+            ue_location::on_notify(token, &request)
         }
         // eees-session-with-qos (TS29558_Eees_SessionWithQoS.yaml) — 501: needs
         // the NEF AsSessionWithQoS leg. A 201 here would claim a QoS flow exists.
@@ -1191,6 +1193,7 @@ fn spawn_lifecycle_sweep() {
                 ctx.sweep_expired(now);
             }
             ecs_role::sweep();
+            ue_location::sweep().await;
         }
     });
 }
@@ -2601,13 +2604,6 @@ async fn handle_acr_declare(request: &SbiRequest) -> SbiResponse {
 }
 
 // ---- #106: EES capability-exposure handlers ---------------------------------
-
-/// Detail for the `501` answered by `eees-uelocation`.
-const UELOCATION_UNAVAILABLE: &str = "UE location reporting is not implemented: this EES has no \
-     UE location source. TS 23.558 §8.6.5 obtains it from the 5GC (a NEF \
-     MonitoringEvent LOCATION_REPORTING subscription) or from the EEC, and \
-     neither leg exists in this build. A subscription is refused rather than \
-     accepted, because a subscription that can never notify fails silently.";
 
 /// Detail for the `501` answered by `eees-session-with-qos`.
 const SESSION_WITH_QOS_UNAVAILABLE: &str =
@@ -4192,6 +4188,9 @@ mod edge_budget_router_tests;
 
 #[cfg(test)]
 mod served_tests;
+
+#[cfg(test)]
+mod ue_location_tests;
 
 #[cfg(test)]
 mod tests {

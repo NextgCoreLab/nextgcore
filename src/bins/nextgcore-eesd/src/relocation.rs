@@ -436,7 +436,7 @@ async fn bearer_for(peer: &PeerEes, scheme: UriScheme) -> Result<Option<String>,
 /// scheme the peer's `api_root` has: the scheme follows the profile, as for every peer
 /// client (configuration/overview.md, mixed deployments are not supported).
 /// Under `dev` the scheme is the one of `api_root`.
-fn pull_client_config(scheme: UriScheme, host: &str, port: u16) -> SbiClientConfig {
+pub(crate) fn pull_client_config(scheme: UriScheme, host: &str, port: u16) -> SbiClientConfig {
     pull_client_config_for(SbiProfile::resolve(), scheme, host, port)
 }
 
@@ -459,7 +459,7 @@ fn pull_client_config_for(
 /// The trailing path is kept as the `apiRoot` prefix (TS 29.558 §7.5 allows a
 /// deployment-specific prefix ahead of the service name), with any trailing `/`
 /// removed so the joined URI never doubles the separator.
-fn parse_api_root(uri: &str) -> Option<(UriScheme, String, u16, String)> {
+pub(crate) fn parse_api_root(uri: &str) -> Option<(UriScheme, String, u16, String)> {
     let (scheme, rest) = if let Some(r) = uri.strip_prefix("https://") {
         (UriScheme::Https, r)
     } else if let Some(r) = uri.strip_prefix("http://") {

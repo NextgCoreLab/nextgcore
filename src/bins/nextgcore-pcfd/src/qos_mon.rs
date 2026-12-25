@@ -212,9 +212,9 @@ pub fn af_reports(reports: &[Value], rule_ids: &[String], pdfr: bool) -> Vec<Val
 /// ([`af_reports`]) for app session `app_session_id`.
 pub fn af_notification(app_session_id: &str, reports: &[Value]) -> Value {
     serde_json::json!({
-        "evSubsUri": format!(
+        "evSubsUri": crate::sbi_path::pcf_resource_uri(&format!(
             "/npcf-policyauthorization/v1/app-sessions/{app_session_id}/events-subscription"
-        ),
+        )),
         "evNotifs": [{ "event": "QOS_MONITORING" }],
         "qosMonReports": reports,
     })
