@@ -19,6 +19,14 @@
 //!    instance the NRF lists as an AUSF; under production a certificate without
 //!    NF types, or a relay's, alone is refused. Anything else is refused `403`
 //!    before any data is read.
+//!
+//! Nudm_UECM has one gate per registration ([`registration_refusal`]): each kind is
+//! written by the NF type it is about, and names the NF that writes it
+//! ([`not_the_registering_nf`]). The reads keep the consumers of the whole service.
+
+use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::owner_binding;
+use nextgcore_sbi::types::NfType;
 
 /// TS 29.503 §5.4.2.2.2, §5.4.2.3.2, §5.4.2.3.3: every Nudm_UEAU operation this
 /// UDM serves (GenerateAuthData, ConfirmAuth, DeleteAuth) is consumed by the
@@ -62,6 +70,72 @@ pub fn profile_consumers() -> Vec<String> {
         }
     }
     all.into_iter().map(str::to_string).collect()
+}
+
+/// The 403 for a caller that is no verified `nf_type`, which alone writes the registration
+/// `what` (TS 23.502 Table 5.2.3.1-1), or `None` to go on. The rule is
+/// [`owner_binding::nf_type_refusal`]'s, but for a caller of another PLMN: the NRF here
+/// has no profile of it, so its inter-PLMN token decides. An HSS is of this PLMN.
+pub async fn registration_refusal(
+    request: &SbiRequest,
+    nf_type: NfType,
+    what: &str,
+) -> Option<SbiResponse> {
+    if nf_type != NfType::Hss && is_of_another_plmn(request) {
+        return None;
+    }
+    owner_binding::nf_type_refusal(request, nf_type, what).await
+}
+
+/// Whether the home SEPP relays `request` for an NF of another PLMN: the verified token has
+/// `consumerPlmnId` and `producerPlmnId`, and they differ (TS 33.501 §13.4.1.2, TS 29.510
+/// `AccessTokenClaims`). The NRF gave it to a consumer of this service.
+fn is_of_another_plmn(request: &SbiRequest) -> bool {
+    let types = &request.peer_cert_nf_types;
+    let by_sepp = !types.is_empty() && types.iter().all(|t| t.eq_ignore_ascii_case("SEPP"));
+    let verified = request.oauth2_subject.as_deref();
+    if !by_sepp || verified.is_none_or(|sub| sub.trim().is_empty()) {
+        return false;
+    }
+    let claims = || {
+        let token = request.http.get_header("Authorization")?;
+        let token = token.split_once(' ')?.1.trim();
+        let (_, claims, _) = nextgcore_sbi::oauth::decode_jwt_parts(token).ok()?;
+        serde_json::from_slice::<serde_json::Value>(&claims).ok()
+    };
+    let Some(claims) = claims() else {
+        return false;
+    };
+    let plmn = |claim: &str| {
+        let part = |name: &str| claims[claim][name].as_str().filter(|v| !v.is_empty());
+        Some((part("mcc")?, part("mnc")?))
+    };
+    let (consumer, producer) = (plmn("consumerPlmnId"), plmn("producerPlmnId"));
+    consumer.is_some() && producer.is_some() && consumer != producer
+}
+
+/// The 403 when `member` of the registration `body` names another NF instance than the
+/// verified caller, or `None` to go on. A body without it is for its validation. A caller
+/// without an identity gets here under the dev profile only.
+pub fn not_the_registering_nf(
+    request: &SbiRequest,
+    body: &serde_json::Value,
+    member: &str,
+    what: &str,
+) -> Option<SbiResponse> {
+    let caller = match owner_binding::owner_for_new_resource(request, what) {
+        Ok(caller) => caller?,
+        Err(refused) => return Some(*refused),
+    };
+    let named = body.get(member)?.as_str()?;
+    if owner_binding::same_nf_instance_id(named, &caller) {
+        return None;
+    }
+    log::debug!("{what} refused: {member} {named} is not the requester ({caller})");
+    Some(nextgcore_sbi::server::send_forbidden(
+        &format!("{what}: {member} is not the NF instance of the requester"),
+        None,
+    ))
 }
 
 #[cfg(test)]

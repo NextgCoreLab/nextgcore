@@ -1002,6 +1002,35 @@ fn uecm_allowed_methods(parts: &[&str]) -> Option<&'static [&'static str]> {
     }
 }
 
+/// The NF type that `method` on the `nudm-uecm` resource at `parts` is for, and what it
+/// does; `None` for a read and for what is not supported. A registration is its NF's (TS
+/// 23.502 Table 5.2.3.1-1); the HSS ends one of an AMF (TS 29.503 §5.3.2.4) and registers
+/// the IP-SM-GW.
+fn uecm_writer(
+    parts: &[&str],
+    method: &str,
+) -> Option<(nextgcore_sbi::types::NfType, &'static str)> {
+    use nextgcore_sbi::types::NfType;
+    if method == "GET" || !uecm_allowed_methods(parts)?.contains(&method) {
+        return None;
+    }
+    let sub = parts.get(4).copied()?;
+    match (sub, parts.get(5).copied()) {
+        ("amf-3gpp-access" | "amf-non-3gpp-access", Some("dereg-amf")) => {
+            Some((NfType::Hss, "AMF deregistration by the HSS"))
+        }
+        ("amf-3gpp-access" | "amf-non-3gpp-access", None | Some("")) => {
+            Some((NfType::Amf, "AMF registration"))
+        }
+        ("smf-registrations", _) => Some((NfType::Smf, "SMF registration")),
+        ("smsf-3gpp-access" | "smsf-non-3gpp-access", _) => {
+            Some((NfType::Smsf, "SMSF registration"))
+        }
+        ("ip-sm-gw", _) => Some((NfType::Hss, "IP-SM-GW registration")),
+        _ => None,
+    }
+}
+
 /// UE Context Management Service (nudm-uecm, TS 29.503 §5.3).
 async fn route_nudm_uecm(
     parts: &[&str],
@@ -1898,6 +1927,14 @@ async fn route_uecm_registrations(
     let sub = parts.get(4).copied().unwrap_or("");
     let tail = parts.get(5).copied().unwrap_or("");
 
+    // Before the body or the UDR is read, so a refusal has no effect.
+    if let Some((nf_type, what)) = uecm_writer(parts, method) {
+        let refused = crate::consumer_gate::registration_refusal(request, nf_type, what).await;
+        if let Some(refused) = refused {
+            return refused;
+        }
+    }
+
     // amf-3gpp-access / amf-non-3gpp-access (+ the dereg-amf custom operation).
     if let Some(access) = UecmAccess::from_amf_resource(sub) {
         // POST .../{amf-resource}/dereg-amf — TS 29.503 §5.3.2.4.2 DeregAMF.
@@ -1967,6 +2004,15 @@ pub async fn handle_amf_registration(
         Err(resp) => return *resp,
     };
 
+    if let Some(refused) = crate::consumer_gate::not_the_registering_nf(
+        request,
+        &reg_data,
+        "amfInstanceId",
+        "AMF registration",
+    ) {
+        return refused;
+    }
+
     // udmd-03 (validate) -> udmd-01 (persist to UDR) -> udmd-02 (notify old AMF).
     crate::uecm::process_amf_registration(supi, &reg_data, &crate::uecm::UdrClient::Live, access)
         .await
@@ -2034,6 +2080,15 @@ pub async fn handle_smsf_registration(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
+
+    if let Some(refused) = crate::consumer_gate::not_the_registering_nf(
+        request,
+        &reg_data,
+        "smsfInstanceId",
+        "SMSF registration",
+    ) {
+        return refused;
+    }
     crate::uecm::process_smsf_registration(supi, &reg_data, &crate::uecm::UdrClient::Live, access)
         .await
 }
@@ -2108,6 +2163,15 @@ pub async fn handle_smf_registration(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
+
+    if let Some(refused) = crate::consumer_gate::not_the_registering_nf(
+        request,
+        &reg_data,
+        "smfInstanceId",
+        "SMF registration",
+    ) {
+        return refused;
+    }
 
     // udmd-03 (validate) -> udmd-01 (persist to UDR).
     crate::uecm::process_smf_registration(
@@ -8321,6 +8385,193 @@ mod tests {
         assert_eq!(resp.status, 404, "purgeFlag deregistered the UE");
 
         udm_server.stop().await.expect("stop udm");
+        udr_server.stop().await.expect("stop udr");
+    }
+
+    /// A request to `reg` of `supi` from a caller with this certificate (instance, NF type)
+    /// and this verified token subject.
+    fn uecm_request(
+        (method, resource, body): (&str, &str, &serde_json::Value),
+        supi: &str,
+        cert: Option<(&str, &str)>,
+        token: Option<&str>,
+    ) -> SbiRequest {
+        let uri = format!("/nudm-uecm/v1/{supi}/registrations/{resource}");
+        let mut r = SbiRequest {
+            header: nextgcore_sbi::message::SbiHeader::with_method_uri(method, uri),
+            ..SbiRequest::default()
+        };
+        if !body.is_null() {
+            r.http.set_content(body.to_string());
+        }
+        if let Some((id, nf_type)) = cert {
+            r.peer_cert_nf_instance_id = Some(id.to_string());
+            r.peer_cert_nf_types = vec![nf_type.to_string()];
+        }
+        r.oauth2_subject = token.map(str::to_string);
+        r
+    }
+
+    /// TS 23.502 Table 5.2.3.1-1: a registration is written by the NF it is about, under
+    /// its own instance ID. Any other caller gets 403 and changes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_registration_is_written_by_its_own_nf_2775() {
+        use nextgcore_sbi::{owner_binding::seed_nf_type_for_test, types::NfType};
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        std::env::remove_var("UDM_NOTIFY_DISABLE");
+        let (udr_server, store) = start_mock_udr_context_data().await;
+        const OWN: &str = "27750000-0000-4000-8000-00000000000a";
+        const OTHER: &str = "27750000-0000-4000-8000-00000000000b";
+        let supi = "imsi-001010000002775";
+
+        let amf = amf_reg_body(OWN, "NR");
+        let purge = serde_json::json!({"guami": amf["guami"], "purgeFlag": true});
+        let withdrawn = serde_json::json!({"deregReason": "SUBSCRIPTION_WITHDRAWN"});
+        let plmn = serde_json::json!({"mcc": "001", "mnc": "01"});
+        let smf = serde_json::json!({
+            "smfInstanceId": OWN, "pduSessionId": 5, "singleNssai": {"sst": 1},
+            "dnn": "internet", "plmnId": plmn,
+        });
+        let smsf = serde_json::json!({"smsfInstanceId": OWN, "plmnId": plmn});
+        let gateway = serde_json::json!({"ipsmgwFqdn": "ipsmgw.example.org"});
+        let none = serde_json::Value::Null;
+        // In an order in which each one succeeds.
+        let writes = [
+            (NfType::Amf, ("PUT", "amf-3gpp-access", &amf)),
+            (NfType::Amf, ("PATCH", "amf-3gpp-access", &purge)),
+            (NfType::Amf, ("PUT", "amf-3gpp-access", &amf)),
+            (
+                NfType::Hss,
+                ("POST", "amf-3gpp-access/dereg-amf", &withdrawn),
+            ),
+            (NfType::Amf, ("PUT", "amf-non-3gpp-access", &amf)),
+            (NfType::Smf, ("PUT", "smf-registrations/5", &smf)),
+            (NfType::Smf, ("DELETE", "smf-registrations/5", &none)),
+            (NfType::Smsf, ("PUT", "smsf-3gpp-access", &smsf)),
+            (NfType::Smsf, ("DELETE", "smsf-3gpp-access", &none)),
+            (NfType::Smsf, ("PUT", "smsf-non-3gpp-access", &smsf)),
+            (NfType::Hss, ("PUT", "ip-sm-gw", &gateway)),
+            (NfType::Hss, ("DELETE", "ip-sm-gw", &none)),
+        ];
+        let types = [
+            NfType::Amf,
+            NfType::Smf,
+            NfType::Smsf,
+            NfType::Hss,
+            NfType::Pcf,
+        ];
+        // An instance of each type that is known by its token only.
+        let tokened = |t: NfType| format!("27750000-0000-4000-8000-{:012}", t as u32 + 100);
+        for t in types {
+            seed_nf_type_for_test(&tokened(t), t);
+        }
+        let stored = || store.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (writer, write) in writes {
+            let before = stored();
+            let what = format!("{} {}", write.0, write.1);
+            for other in types.into_iter().filter(|t| *t != writer) {
+                let by_cert = uecm_request(write, supi, Some((OWN, other.to_str())), None);
+                let by_token = uecm_request(write, supi, None, Some(&tokened(other)));
+                let by_scp = uecm_request(write, supi, Some((OTHER, "SCP")), Some(&tokened(other)));
+                for request in [by_cert, by_token, by_scp] {
+                    let resp = udm_sbi_request_handler(request).await;
+                    assert_eq!(resp.status, 403, "{other:?} {what}");
+                }
+            }
+            if write.0 == "PUT" && writer != NfType::Hss {
+                let another = uecm_request(write, supi, Some((OTHER, writer.to_str())), None);
+                assert_eq!(udm_sbi_request_handler(another).await.status, 403, "{what}");
+                let another = uecm_request(write, supi, None, Some(&tokened(writer)));
+                assert_eq!(udm_sbi_request_handler(another).await.status, 403, "{what}");
+            }
+            assert_eq!(stored(), before, "{what}: nothing changed");
+            // UUIDs are compared without case.
+            let own = OWN.to_uppercase();
+            let resp = udm_sbi_request_handler(uecm_request(
+                write,
+                supi,
+                Some((&own, writer.to_str())),
+                None,
+            ))
+            .await;
+            assert!(resp.is_success(), "{writer:?} {what}: {}", resp.status);
+            assert_ne!(stored(), before, "{what}");
+        }
+
+        // A token through the SCP names the NF. No instance ID is for the validation.
+        let mut by_token = amf.clone();
+        by_token["amfInstanceId"] = tokened(NfType::Amf).into();
+        let put = |body| ("PUT", "amf-3gpp-access", body);
+        let scp = Some((OTHER, "SCP"));
+        let request = uecm_request(put(&by_token), supi, scp, Some(&tokened(NfType::Amf)));
+        assert_eq!(udm_sbi_request_handler(request).await.status, 201);
+        let mut unnamed = amf.clone();
+        unnamed["amfInstanceId"] = none.clone();
+        let request = uecm_request(put(&unnamed), supi, scp, Some(&tokened(NfType::Amf)));
+        assert_eq!(udm_sbi_request_handler(request).await.status, 400);
+        // The reads are for more consumers, and an unknown method is no write.
+        let read = ("GET", "amf-3gpp-access", &none);
+        let request = uecm_request(read, supi, Some((OWN, "NEF")), None);
+        assert_eq!(udm_sbi_request_handler(request).await.status, 200);
+        let request = uecm_request(("DELETE", read.1, &none), supi, Some((OWN, "NEF")), None);
+        assert_eq!(udm_sbi_request_handler(request).await.status, 405);
+        udr_server.stop().await.expect("stop udr");
+    }
+
+    /// The SEPP relays the registration of an AMF of another PLMN, which the NRF here does
+    /// not list: its inter-PLMN token counts, for its own instance ID.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn an_amf_of_another_plmn_registers_through_the_sepp_2775() {
+        use base64::Engine;
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let (udr_server, _store) = start_mock_udr_context_data().await;
+        const AMF: &str = "27750000-0000-4000-8000-00000000000c";
+        const SEPP: &str = "27750000-0000-4000-8000-00000000000d";
+        let supi = "imsi-001010000002776";
+        let plmn = |mnc: &str| serde_json::json!({"mcc": "001", "mnc": mnc});
+        let inter = serde_json::json!({"consumerPlmnId": plmn("02"), "producerPlmnId": plmn("01")});
+        let same = serde_json::json!({"consumerPlmnId": plmn("01"), "producerPlmnId": plmn("01")});
+        let half = serde_json::json!({"consumerPlmnId": plmn("02")});
+        let (own, other) = (amf_reg_body(AMF, "NR"), amf_reg_body(SEPP, "NR"));
+        let withdrawn = serde_json::json!({"deregReason": "SUBSCRIPTION_WITHDRAWN"});
+        let put = |body| ("PUT", "amf-3gpp-access", body);
+        let dereg = ("POST", "amf-3gpp-access/dereg-amf", &withdrawn);
+        for (relay, claims, write, status) in [
+            ("SEPP", &inter, put(&own), 201),
+            ("SEPP", &inter, put(&other), 403),
+            ("SEPP", &same, put(&own), 403),
+            ("SEPP", &half, put(&own), 403),
+            ("SCP", &inter, put(&own), 403),
+            ("SMF", &inter, put(&own), 403),
+            ("SEPP", &inter, dereg, 403),
+        ] {
+            let mut request = uecm_request(write, supi, Some((SEPP, relay)), Some(AMF));
+            let part = |v: &serde_json::Value| {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+            };
+            let token = format!(
+                "{}.{}.c2ln",
+                part(&serde_json::json!({"alg": "ES256"})),
+                part(claims)
+            );
+            request
+                .http
+                .set_header("Authorization", format!("Bearer {token}"));
+            let resp = udm_sbi_request_handler(request).await;
+            assert_eq!(resp.status, status, "{relay} {claims} {write:?}");
+        }
         udr_server.stop().await.expect("stop udr");
     }
 
