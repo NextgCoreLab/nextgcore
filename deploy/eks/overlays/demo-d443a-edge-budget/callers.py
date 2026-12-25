@@ -37,7 +37,7 @@ S_EAS, T_EAS = '10.60.0.99', '10.60.0.98'
 OTHER_EAS, OTHER_AT = 'eas-local', '10.60.0.11'   # an EAS of the demo, not theirs
 CALLBACK = 'http://127.0.0.1:9/callers'
 MORE_SERVICES = ['eees-eel-acr', 'eees-appclientinformation', 'eees-acrevents',
-                 'eees-ueidentifier', 'eees-acr-param']
+                 'eees-ueidentifier', 'eees-acr-param', 'eees-acrmgntevent']
 
 
 def at(ip):
@@ -70,6 +70,10 @@ def events(eec_id, ue=UE):
             'notificationDestination': CALLBACK}
 
 
+def management(*names):
+    return {'easId': EAS, 'eventSubscs': [{'event': e} for e in names], 'notificationDestination': CALLBACK}
+
+
 def params(eec_id):
     return {'requestorId': EAS, 'eecId': eec_id, 'acId': 'ac-probe', 'sAsEndPoint': at(S_EAS),
             'tAsEndPoint': at(T_EAS), 'acrParams': {}}
@@ -81,6 +85,7 @@ def info(eas_id):
 
 EASREG, EECREG = ('eees-easregistration', 'registrations'), ('eees-eecregistration', 'registrations')
 RELOC, EVENTS = 'eees-appctxtreloc', ('eees-acrevents', 'subscriptions')
+MANAGEMENT = ('eees-acrmgntevent', 'subscriptions')
 INFO, UEID = ('eees-appclientinformation', 'subscriptions'), ('eees-ueidentifier', 'fetch')
 # (what, who, method, (service, resource), body, status, text the answer has).
 # {eas} in a resource: the provider's first registration. The refusals come first,
@@ -102,7 +107,7 @@ STEPS = [
     ('an EEC without a ueId, by a consumer without an entry', 'provider', 'POST', EECREG, eec('eec-other'), 201, ''),
     # Nobody has a client yet: the EAS serves no UE.
     ('UE identifier of a UE that is no client of the EAS', 'provider', 'POST', UEID, {'ueId': UE, 'easIds': [EAS]}, 404, ''),
-    ('the EEC of the listed UE', 'client', 'POST', EECREG, eec(EEC, UE), 201, ''),
+    ('the EEC of the listed UE', 'client', 'POST', EECREG, eec(EEC, UE), 201, 'eecCntxId'),
     ('an eecId that another consumer holds', 'provider', 'POST', EECREG, eec(EEC), 403, ''),
     # The ACR operations.
     ('Determine, naming the EEC of another consumer', 'provider', 'POST', (RELOC, 'determine'), determine(EEC), 403, ''),
@@ -117,8 +122,13 @@ STEPS = [
     ('Declare by the S-EAS of the UE', 'provider', 'POST', (RELOC, 'declare'), declare(), 204, ''),
     ('Determine by the S-EAS of the UE', 'provider', 'POST', (RELOC, 'determine'), determine(EAS), 204, ''),
     ('ACR parameters by the S-EAS of the UE', 'provider', 'POST', ('eees-acr-param', 'send-acrparamsinfo'), params(EEC), 204, ''),
+    # No store and no transfer of the application context (nextgcore#3037).
     ('an EEL-managed ACR by an EAS that serves the UE', 'provider', 'POST', ('eees-eel-acr', 'request-eelacr'),
-     {'ueId': UE, 'easCharacs': [{'easId': EAS}]}, 200, ''),
+     {'ueId': UE, 'easCharacs': [{'easId': EAS}]}, 501, ''),
+    # Only the ACR management events that the EES observes (nextgcore#3034).
+    ('ACR management event that needs the core network', 'provider', 'POST', MANAGEMENT, management('UP_PATH_CHG'), 501, ''),
+    ('ACR management events, one of them observed', 'provider', 'POST', MANAGEMENT,
+     management('ACT_START_STOP', 'UP_PATH_CHG'), 201, '3GPP_UP_PATH_CHANGE_MON_NOT_AVAILABLE'),
     # The client subscriptions.
     ('AC information for the EAS of another consumer', 'client', 'POST', INFO, info(EAS), 403, 'REGISTRATION_REQUIRED'),
     ('AC information for an EAS of the demo', 'provider', 'POST', INFO, info(OTHER_EAS), 403, 'REGISTRATION_REQUIRED'),
@@ -281,10 +291,11 @@ def self_test():
             assert not run(Stand({i: answer}), quiet), (step[0], answer)
     assert not run(Stand(nrf='403'), quiet)
     # Every service refuses something and admits something, and has a token to ask for.
+    # 501 comes after the check of the caller; the management events have no such check.
     services = {s[3][0] for s in STEPS}
     for service in services:
         got = {s[5] for s in STEPS if s[3][0] == service}
-        assert 403 in got and got & {200, 201, 204}, service
+        assert (403 in got or service == MANAGEMENT[0]) and got & {200, 201, 204, 501}, service
     docs = [d for d in yaml.safe_load_all(open(os.path.join(HERE, 'ees.yaml'))) if d]
     cm = next(d for d in docs if d['metadata']['name'] == 'ees-config')
     before = yaml.safe_load(cm['data']['ees.yaml'])

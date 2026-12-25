@@ -1123,6 +1123,8 @@ pub struct NwdafContext {
     event_levels: RwLock<HashMap<String, f64>>,
     /// #2896: counts the load samples, so that thresholds are looked at after each.
     load_samples: AtomicU64,
+    /// #2894: which NFs the NRF notified of while their profiles are read.
+    pub(crate) nrf_reads: crate::nrf_collector::NrfReads,
     /// Data sources (nf_instance_id -> source)
     /// The analytics engine (G2-1): sample store + computation, shared by the
     /// Nnwdaf_AnalyticsInfo handler, the notification dispatcher and the NRF
@@ -1192,6 +1194,7 @@ impl NwdafContext {
             ml_prov_subscriptions: RwLock::new(HashMap::new()),
             event_levels: RwLock::new(HashMap::new()),
             load_samples: AtomicU64::new(0),
+            nrf_reads: Default::default(),
             engine: Mutex::new(AnalyticsEngine::new()),
             nrf_status_subscription: RwLock::new(None),
             nrf_collector_config: RwLock::new(None),

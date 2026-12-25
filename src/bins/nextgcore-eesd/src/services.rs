@@ -429,7 +429,7 @@ pub struct AcrMgntEventReport {
     pub ue_id: Option<serde_json::Value>,
     /// Selected ACR scenarios (`SelectedACRScenarios`, yaml:576-580, minItems 1;
     /// passthrough).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "selACRScen", skip_serializing_if = "Option::is_none")]
     pub sel_acr_scen: Option<Vec<serde_json::Value>>,
     /// EAS-in-bundle information (`EasInBundleInfo`, yaml:581-586, minItems 1;
     /// passthrough).

@@ -40,6 +40,8 @@ pub mod onnx_export; // issue #109: export the active model as an ONNX artefact
 pub mod model_store; // nextgsim#468: versioned, content-addressed model artefacts
 pub mod onnx_model; // issue #26: zero-dep ONNX LinearRegressor subset backend
 
+#[cfg(test)]
+mod first_report_tests;
 /// nextgsim#482: horizontal federated learning config and NF profile (demo
 /// d445e-nwdaf-hfl).
 #[cfg(feature = "hfl")]

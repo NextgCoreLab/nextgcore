@@ -82,6 +82,7 @@
 
 use crate::message::{SbiRequest, SbiResponse};
 use crate::security::SbiProfile;
+use crate::server::BearerRefusal;
 
 /// Certificate NF types that identify a relay rather than the consumer.
 pub const RELAY_NF_TYPES: &[&str] = &["SCP", "SEPP"];
@@ -294,6 +295,41 @@ pub fn verified_consumer_id_with(
         (Some(c), _) => Ok(Some(c.trim().to_string())),
         (None, Some(t)) => Ok(Some(t.trim().to_string())),
         (None, None) => Ok(None),
+    }
+}
+
+/// Whether the verified access token of `sub` may be used on the connection `request` came
+/// by (#2912). TS 33.501 §13.4.1.1.2: the producer "checks that the NF Instance ID in the
+/// subject claim within the access token matches the NF Instance ID in the subjectAltName
+/// in the NF Service Consumer's TLS client certificate".
+///
+/// The certificate's identity is read as in [`verified_consumer_id`]: a relay's is not the
+/// consumer's, and nor, under `production`, is one that names no NF type. The token alone
+/// decides then, as without a certificate.
+pub fn check_token_holder(request: &SbiRequest, sub: &str) -> Result<(), BearerRefusal> {
+    check_token_holder_with(request, sub, identity_required())
+}
+
+/// [`check_token_holder`] with an explicit `required` (the rule for an untyped certificate).
+pub fn check_token_holder_with(
+    request: &SbiRequest,
+    sub: &str,
+    required: bool,
+) -> Result<(), BearerRefusal> {
+    let types = &request.peer_cert_nf_types;
+    let holder = request
+        .peer_cert_nf_instance_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .filter(|_| !is_relay_certificate(types))
+        .filter(|_| !(required && types.is_empty()));
+    match holder {
+        Some(holder) if !same_nf_instance_id(holder, sub) => Err(BearerRefusal::InvalidToken(
+            "the access token was issued to another NF instance than the one the client \
+             certificate names"
+                .to_string(),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -756,6 +792,55 @@ mod tests {
     // ---- #2099: verified_nf_type ----
 
     use crate::types::NfType;
+
+    /// #2912: who may use a token, by the certificate of the connection.
+    #[test]
+    fn a_token_is_for_the_nf_the_certificate_names_2912() {
+        const HOLDER: &str = "6b1d7e3c-0000-4000-8000-000000000AF0";
+        const OTHER: &str = "6b1d7e3c-0000-4000-8000-0000000005f0";
+        let production = true;
+        for (cert, types, sub, required, passes) in [
+            // The consumer's own certificate; IDs are compared without case.
+            (Some(HOLDER), &["AMF"][..], HOLDER, production, true),
+            (
+                Some(HOLDER),
+                &["AMF"],
+                &HOLDER.to_lowercase(),
+                production,
+                true,
+            ),
+            (Some(HOLDER), &["AMF"], OTHER, production, false),
+            (Some(HOLDER), &["AMF"], OTHER, false, false),
+            (Some(HOLDER), &["AMF"], "", production, false),
+            // A relay's; one that names a consumer type too is not a relay's.
+            (Some(HOLDER), &["SCP"], OTHER, production, true),
+            (Some(HOLDER), &["sepp", "SCP"], OTHER, production, true),
+            (Some(HOLDER), &["SCP", "PCF"], OTHER, production, false),
+            // No NF type: no identity under production (#2065).
+            (Some(HOLDER), &[], OTHER, production, true),
+            (Some(HOLDER), &[], OTHER, false, false),
+            // No certificate, or one that names no NF instance.
+            (None, &[], OTHER, production, true),
+            (Some(" "), &["AMF"], OTHER, production, true),
+        ] {
+            let mut request = SbiRequest::get("/nudm-sdm/v2/imsi-1/am-data");
+            request.peer_cert_nf_instance_id = cert.map(str::to_string);
+            request.peer_cert_nf_types = types.iter().map(|t| t.to_string()).collect();
+            let checked = check_token_holder_with(&request, sub, required);
+            assert_eq!(
+                checked.is_ok(),
+                passes,
+                "{cert:?} {types:?} {sub} {required}"
+            );
+            if let Err(refusal) = checked {
+                let answer = refusal.into_response();
+                let challenge = answer.http.get_header("WWW-Authenticate").cloned();
+                assert_eq!(answer.status, 401);
+                assert!(challenge.is_some_and(|c| c.contains("error=\"invalid_token\"")));
+                assert!(!answer.http.content.unwrap_or_default().contains(HOLDER));
+            }
+        }
+    }
 
     /// #2237: an instance seeded as one NF type is listed as that type and as
     /// no other (an NF instance has one `nfType`, TS 29.510), with no NRF

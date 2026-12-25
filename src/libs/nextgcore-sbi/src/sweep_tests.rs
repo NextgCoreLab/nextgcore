@@ -729,6 +729,13 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         1,
         LOCAL,
     ),
+    // #3242: waits until the data plane has a report to give; sends nothing itself.
+    (
+        "nextgcore-upfd/src/data_plane.rs",
+        "next_owed_report",
+        1,
+        LOCAL,
+    ),
     // nextgsim#469 C3b2: senfd's Notify queue has one lane per subscription,
     // and a lane's sender only ever POSTs to that subscription's AF; a dead AF
     // holds back its own lane only, each POST bounded by a 2 s timeout.

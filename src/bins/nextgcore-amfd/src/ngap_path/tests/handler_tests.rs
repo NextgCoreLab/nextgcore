@@ -1474,17 +1474,17 @@ fn ue_ready_for_sessions(server: &mut NgapServer, ue: u64, ran: u32) {
 }
 
 /// Run the establishment supervision until no attempt is in flight and every
-/// outcome has been applied (the attempts run off the NGAP task, #796 M1).
+/// outcome has been applied (the attempts run off the NGAP task, #796 M1). An
+/// exchange that was spawned and has not run yet is waited for too.
 pub(super) async fn settle_establishments(server: &mut NgapServer) {
     for _ in 0..500 {
         server.process_pending_establishments().await;
+        server.sbi_offload.settle().await;
         server.process_sbi_outcomes().await;
         let attempting = server.pending_establishments.values().any(|p| p.in_flight);
-        if !attempting && server.sbi_offload.in_flight() == 0 {
-            server.process_sbi_outcomes().await;
+        if !attempting && server.sbi_offload.is_settled() {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the establishment attempts did not settle");
 }
@@ -2507,7 +2507,7 @@ async fn a_ue_that_went_idle_is_dropped_from_the_window() {
     server.process_pending_establishments().await;
 
     assert!(server.pending_establishments.is_empty());
-    assert_eq!(server.sbi_offload.in_flight(), 0);
+    assert!(server.sbi_offload.is_settled());
     assert!(take_sent_ngap(&mut server).is_empty());
     server.forget_ue(ue);
 }
