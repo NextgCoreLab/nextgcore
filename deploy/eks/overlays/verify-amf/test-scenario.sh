@@ -45,7 +45,7 @@ cat >"${T}/bin/kubectl" <<'STUB'
 shift 2
 log() { echo "[2026-12-24T16:21:08.366Z INFO  nextgcore_amfd::ngap_path] $*" >>"${STUB}/amf.log"; }
 fault() { [[ " ${FAULT} " == *" $1 "* ]]; }
-session() { log "UE 2: CreateSMContext for PDU session establishment PSI=$1 on S-NSSAI $2, off the NGAP task (#796, #922)"; }
+session() { log "UE $([[ -e "${STUB}/emergency-session" ]] && echo 3 || echo 2): CreateSMContext for PDU session establishment PSI=$1 on S-NSSAI $2, off the NGAP task (#796, #922)"; }
 register() { log "UE $1: Allowed NSSAI [$2], rejected for the PLMN [$3], for the registration area [$4]"; }
 case "$*" in
   "rollout status deployment/"*) ;;
@@ -90,8 +90,17 @@ for k, v in json.loads(sys.argv[2])["data"].items(): open(sys.argv[1] + "/" + k,
     if fault forwarded; then session 2 3; elif ! fault dropped; then
       log "UE 2: 5GSM message for PSI=2 not forwarded : its S-NSSAI is not in the Allowed NSSAI; 5GMM #90 (TS 24.501 §5.4.5.3.1 e))"
     fi ;;
+  "rollout restart deployment/ue-slice") touch "${STUB}/emergency-session" ;;
+  "exec deploy/ue-slice -c ue -- nr-cli --dump") echo ue-999700000000003 ;;
+  "exec deploy/ue-slice -c ue -- nr-cli ue-999700000000003 --exec deregister remove-sim") fault usim-stays || touch "${STUB}/no-usim" ;;
+  "exec deploy/ue-slice -c ue -- nr-cli ue-999700000000003 --exec emergency-register")
+    echo 'Initiating emergency registration'
+    fault no-pei && exit
+    log "EMERGENCY registration from UE 3 continuing UNAUTHENTICATED: it has no SUPI"
+    fault no-create || session 5 1
+    fault no-emergency-address || rm "${STUB}/no-usim" ;;
   "exec deploy/ue-slice -c ue -- ip -4 -o addr show uesimtun0")
-    fault no-address || echo '5: uesimtun0    inet 10.45.0.3/32 scope global uesimtun0' ;;
+    fault no-address || [[ -e "${STUB}/no-usim" ]] || echo '5: uesimtun0    inet 10.45.0.3/32 scope global uesimtun0' ;;
   "get pods -l app.kubernetes.io/name in (amf,nssf,ue-slice) -o jsonpath="*)
     fault restarted && printf 'amf=0 nssf=0 ue=1 ' || printf 'amf=0 amf=0 nssf=0 ue=0 ' ;;
   *) echo "unexpected: kubectl $*" >&2; exit 1 ;;
@@ -111,7 +120,7 @@ fails() { # FAULT CASES TEXT: with FAULT, CASES fail and no other, and TEXT is w
   if [[ "$(sed -nE 's/^FAIL ([a-z]+): .*/\1/p' "${T}/${d}/log" | xargs)" == "$2" ]] && grep -qF -- "$3" "${T}/${d}/log" \
     && cmp -s "${T}/amf.yaml" "${T}/${d}/stub/amf.yaml"; then ok "$1: only $2 fails"; else nok "$1"; cat "${T}/${d}/log"; fi
 }
-run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == 6 ]] && grep -qxF '[scenario] PASS: 6 case(s)' "${T}/good/log" \
+run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == 7 ]] && grep -qxF '[scenario] PASS: 7 case(s)' "${T}/good/log" \
   && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
 sed 's/^/# /' "${T}/good/log"
 cmp "${T}/amf.yaml" "${T}/good/stub/amf.yaml" && ok "the AMF gets its configuration back" || nok "the AMF's configuration"
@@ -122,15 +131,18 @@ was, amf = load('amf.yaml'), load('good/scenario/amf-two-slices.yaml')
 assert amf['amf']['plmn_support'][0]['s_nssai'] == [{'sst': 1}, {'sst': 2, 'sd': 10}]
 amf['amf']['plmn_support'] = was['amf']['plmn_support']
 assert amf == was
-was, ue = load('ue.yaml'), load('good/stub/ue.yaml')
+was, ue = load('ue.yaml'), load('good/scenario/ue-slice.yaml')
 assert ue['supi']['value'] == '999700000000003'
 assert [s['s_nssai'] for s in ue['sessions']] == [{'sst': 2, 'sd': [0, 0, 10]}, {'sst': 3, 'sd': None}]
 assert [s['sst'] for s in ue['configured_nssai']['slices']] == [2, 3, 9]
 assert all(set(s) == set(was['sessions'][0]) for s in ue['sessions'])
 assert set(ue) == set(was) and all(ue[k] == was[k] for k in was if k not in ('supi', 'sessions', 'configured_nssai'))
+sos = load('good/stub/ue.yaml')
+assert sos.pop('sessions') == [{'type': 'Ipv4', 's_nssai': None, 'apn': None, 'is_emergency': True}]
+assert sos == {k: v for k, v in ue.items() if k != 'sessions'}
 PY
 run in-plmn all in-plmn && ok "SST 3 may be rejected for the PLMN" || { nok "SST 3 for the PLMN"; cat "${T}/in-plmn/log"; }
-for c in allowed nssf session refused transfer moved; do
+for c in allowed nssf session refused transfer moved emergency; do
   run "alone-${c}" "${c}" && [[ "$(grep '^PASS ' "${T}/alone-${c}/log" | cut -d: -f1)" == "PASS ${c}" ]] \
     && ok "${c} alone" || { nok "${c} alone"; cat "${T}/alone-${c}/log"; }
 done
@@ -143,7 +155,7 @@ asked-early|nssf|selections=1->1
 not-asked|nssf|selections=none->none
 no-answer|nssf|unanswered=1
 first-slice|session|slices=1 address=
-no-address|session|address=none
+no-address|session emergency|address=none
 dropped|refused|sent back=0
 forwarded|session refused|slices=2/00000a 3
 echoed|allowed|allowed=[2/00000a, 3, 9] plmn=[]
@@ -154,6 +166,10 @@ no-session|transfer moved|not enough values to unpack
 any-time|moved|before a transfer=True after it=True
 kept|moved|session 1 released=no
 stays|moved|released=yes
+usim-stays|emergency|the session outlived the USIM: 10.45.0.3/32
+no-pei|emergency|registered by PEI:  session at the SMF: no
+no-create|emergency|registered by PEI: yes session at the SMF: no
+no-emergency-address|emergency|session at the SMF: yes address=none
 FAULTS
 for f in 'two-slices|has not the one slice SST 1' 'no-seed|the subscriber of ue-slice: MongoServerError' \
   'restarted|containers restarted, or are not there: amf=0 nssf=0 ue=1'; do

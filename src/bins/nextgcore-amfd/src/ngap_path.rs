@@ -6954,6 +6954,25 @@ impl NgapServer {
                 self.request_suci(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
                     .await?;
             }
+            // TS 24.501 §5.5.1.2.2 f): a UE without a 5G-GUTI and a SUCI, such as one without a
+            // USIM, names itself by its PEI, for emergency services only (#2803).
+            t if req.registration_type == crate::gmm_build::registration_type::EMERGENCY
+                && (t == mobile_identity_type::IMEI || t == mobile_identity_type::IMEISV) =>
+            {
+                state.reauth_rollback = state.reauth_rollback.or(kept);
+                if req.redcap_indication {
+                    state.amf_ue.redcap_indication = true;
+                    state.amf_ue.cap_ue_ambr_for_redcap();
+                }
+                self.register_emergency_ue_by_pei(
+                    association_id,
+                    amf_ue_ngap_id,
+                    ran_ue_ngap_id,
+                    state,
+                    req.pei,
+                )
+                .await?;
+            }
             other => {
                 log::error!("Unsupported mobile identity type {other} in Registration Request");
                 // The registration is refused, so `state` is deliberately DROPPED rather than
@@ -6968,6 +6987,56 @@ impl NgapServer {
         }
 
         Ok(())
+    }
+
+    /// An emergency registration of a UE that names only its PEI (#2803). There is no
+    /// subscriber to authenticate, so when the policy permits it the registration goes on as
+    /// one that could not be authenticated (TS 23.502 §4.2.2.2.2 step 8, TS 33.501 §10.2.2.2).
+    /// Otherwise it is rejected with 5GMM #5 "PEI not accepted" (TS 24.501 §5.5.1.2.6).
+    async fn register_emergency_ue_by_pei(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        mut state: UeNasContext,
+        pei: Option<(String, String)>,
+    ) -> Result<()> {
+        let refusal = if !self.emergency.policy().allow_unauthenticated {
+            Some((
+                GmmCause::PeiNotAccepted,
+                "amf.emergency.allow_unauthenticated is false",
+            ))
+        } else if pei.is_none() {
+            Some((
+                GmmCause::InvalidMandatoryInformation,
+                "it is not an IMEI or IMEISV",
+            ))
+        } else if state.amf_ue.supi.is_some() {
+            // The connection is a subscriber's, and nothing shows that the request is theirs.
+            // On a connection of its own the UE gets a record of its own.
+            Some((
+                GmmCause::ProtocolErrorUnspecified,
+                "the NG connection is of another UE",
+            ))
+        } else {
+            None
+        };
+        if let Some((cause, why)) = refusal {
+            log::warn!("EMERGENCY registration by PEI from UE {amf_ue_ngap_id} rejected: {why}");
+            return self
+                .refuse_authentication(association_id, amf_ue_ngap_id, ran_ue_ngap_id, state, cause)
+                .await;
+        }
+        (state.amf_ue.pei, state.amf_ue.imeisv) = pei.unzip();
+        state.suci.clear();
+        state.amf_ue.suci = None;
+        self.continue_unauthenticated_emergency_registration(
+            association_id,
+            amf_ue_ngap_id,
+            ran_ue_ngap_id,
+            state,
+        )
+        .await
     }
 
     /// Ask the UE, whose 5G-GUTI does not identify it, for its SUCI.
@@ -7817,8 +7886,8 @@ impl NgapServer {
         mut state: UeNasContext,
     ) -> Result<()> {
         log::warn!(
-            "EMERGENCY registration from UE {amf_ue_ngap_id} continuing UNAUTHENTICATED: no \
-             authentication vector could be obtained, and this deployment permits \
+            "EMERGENCY registration from UE {amf_ue_ngap_id} continuing UNAUTHENTICATED: it has \
+             no SUPI or no authentication vector could be obtained, and this deployment permits \
              unauthenticated emergency service (TS 33.501 §10.2.2.2). NIA0/NEA0 forced; no UDM \
              update; emergency DNN '{}' only.",
             self.emergency.emergency_dnn()
@@ -8558,7 +8627,7 @@ impl NgapServer {
             t if t == mobile_identity_type::IMEISV || t == mobile_identity_type::IMEI => {
                 match decode_pei(content) {
                     Some((pei, digits)) => {
-                        log::info!("Identity Response: PEI {pei}");
+                        log::info!("Identity Response: PEI of UE {amf_ue_ngap_id} received");
                         self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
                             state.amf_ue.pei = Some(pei);
                             state.amf_ue.imeisv = Some(digits);
@@ -8812,7 +8881,7 @@ impl NgapServer {
                         if content[0] & 0x07 == mobile_identity_type::IMEISV {
                             match decode_pei(content) {
                                 Some((pei, digits)) => {
-                                    log::info!("IMEISV from Security Mode Complete: {digits}");
+                                    log::info!("IMEISV received in the Security Mode Complete");
                                     state.amf_ue.imeisv = Some(digits);
                                     state.amf_ue.pei = Some(pei);
                                 }
@@ -19080,6 +19149,10 @@ impl NgapServer {
                     .map(|(id, _)| (id, *psi))
                     .filter(|key| self.sm_context_smfs.contains_key(key))
                     .collect(),
+                crate::sbi_path::BindingOf::EmergencySession { ue, psi } => Some((*ue, *psi))
+                    .filter(|key| self.sm_context_smfs.contains_key(key))
+                    .into_iter()
+                    .collect(),
             };
             for key in keys {
                 if let Some(smf) = self.sm_context_smfs.get_mut(&key) {
@@ -26269,6 +26342,8 @@ struct ParsedRegistrationRequest {
     identity_type: u8,
     suci: Option<String>,
     guti: Option<Guti5gs>,
+    /// The IMEI or IMEISV that identifies the UE, as [`decode_pei`] gives it (#2803).
+    pei: Option<(String, String)>,
     plmn: Option<PlmnId>,
     sec_cap: Option<UeSecurityCapability>,
     requested_nssai: Vec<SNssai>,
@@ -27246,6 +27321,9 @@ fn parse_registration_request_pdu(nas: &[u8]) -> Option<ParsedRegistrationReques
         }
         t if t == mobile_identity_type::GUTI => {
             req.guti = crate::gmm_handler::parse_guti(identity);
+        }
+        t if t == mobile_identity_type::IMEI || t == mobile_identity_type::IMEISV => {
+            req.pei = decode_pei(identity);
         }
         _ => {}
     }
@@ -28588,6 +28666,7 @@ mod tests {
     /// #2816: EAP-AKA' between the UE and the AUSF.
     mod eap_authentication_tests;
     /// Handler-level tests asserting what amfd SENDS (#760, ...), in their own file.
+    mod emergency_pei_tests;
     mod handler_tests;
     /// #2380: the 5G-IA0 emergency registration's uplink NAS COUNT, and no 5G-IA0 once
     /// authenticated.
