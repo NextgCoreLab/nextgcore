@@ -380,6 +380,13 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         1,
         ONE_PEER,
     ),
+    // #2893: every question goes to the UDM, and the round ends when it fails.
+    (
+        "nextgcore-nwdafd/src/user_consent.rs",
+        "spawn_refresh",
+        1,
+        ONE_PEER,
+    ),
     ("nextgcore-smfd/src/main.rs", "gsm_expiry_permits", 1, LOCAL),
     // #2225: the queued leg deletions all go to the one configured I-UPF.
     (
