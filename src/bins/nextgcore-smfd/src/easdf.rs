@@ -295,7 +295,12 @@ async fn discover_easdf(nrf_uri: &str) -> Option<(String, u16)> {
         return None;
     }
     let result: serde_json::Value = serde_json::from_str(resp.http.content.as_deref()?).ok()?;
-    let instances = result.get("nfInstances")?.as_array()?;
+    // #2919: a fixed order, as the DNS context is found again by discovering anew.
+    let instances = nextgcore_sbi::selection::order_profiles(
+        result.get("nfInstances")?.as_array()?,
+        "neasdf-dnscontext",
+        nextgcore_sbi::selection::Among::Fixed,
+    );
     for instance in instances {
         if let Some(endpoint) = dnscontext_endpoint(instance) {
             return Some(endpoint);

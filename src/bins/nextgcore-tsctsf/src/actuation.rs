@@ -455,7 +455,14 @@ pub async fn resolve_pcf_endpoint() -> Option<PcfEndpoint> {
         return None;
     }
     let body: serde_json::Value = serde_json::from_str(resp.http.content.as_deref()?).ok()?;
-    let inst = body.get("nfInstances")?.as_array()?.first()?;
+    // #2919: a fixed order, as the app session is found again by discovering anew.
+    let inst = nextgcore_sbi::selection::order_profiles(
+        body.get("nfInstances")?.as_array()?,
+        "npcf-policyauthorization",
+        nextgcore_sbi::selection::Among::Fixed,
+    )
+    .into_iter()
+    .next()?;
     // #1324: the policyauthorization endpoint's address (IPv4 or IPv6), else the
     // PCF's (IPv4, IPv6, FQDN).
     let host = nextgcore_sbi::nf_addressing::service_host(

@@ -34,25 +34,7 @@ pub fn service_endpoint(inst: &Value, service: &str) -> Option<(String, u16)> {
         .and_then(Value::as_array)?
         .iter()
         .find(|s| s.get("serviceName").and_then(Value::as_str) == Some(service))?;
-    let ep = service
-        .get("ipEndPoints")
-        .and_then(Value::as_array)
-        .and_then(|e| e.first());
-    let host = ep
-        .and_then(|e| e.get("ipv4Address"))
-        .and_then(Value::as_str)
-        .or_else(|| service.get("fqdn").and_then(Value::as_str))
-        .or_else(|| {
-            inst.get("ipv4Addresses")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(Value::as_str)
-        })
-        .or_else(|| inst.get("fqdn").and_then(Value::as_str))?;
-    let port = ep
-        .and_then(|e| e.get("port"))
-        .and_then(Value::as_u64)
-        .and_then(|p| u16::try_from(p).ok())
-        .unwrap_or(80);
-    Some((host.to_string(), port))
+    let host = nextgcore_sbi::nf_addressing::service_host(inst, Some(service))?;
+    let port = nextgcore_sbi::nf_addressing::service_port(Some(service)).unwrap_or(80);
+    Some((host, port))
 }

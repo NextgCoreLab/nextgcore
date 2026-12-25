@@ -27,6 +27,7 @@ use crate::error::SbiResult;
 use crate::message::SbiResponse;
 use crate::nf_addressing::{service_host, service_port};
 use crate::oauth::OAuth2Client;
+use crate::selection::{order_profiles, Among};
 use crate::service_list::services_of;
 use crate::types::NfType;
 use crate::uri_encode::{decode_query_value, encode_query_value};
@@ -403,17 +404,12 @@ impl UserConsents {
         }
         let found: Value = serde_json::from_str(found.http.content.as_deref().unwrap_or_default())
             .map_err(|e| format!("discovery: {e}"))?;
-        let udms: Vec<Endpoint> = found
-            .get("nfInstances")
-            .and_then(Value::as_array)
+        let udms = found["nfInstances"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let udm = order_profiles(udms, "nudm-sdm", Among::ByCapacity)
             .into_iter()
-            .flatten()
-            .filter_map(sdm_endpoint)
-            .collect();
-        let udm = udms
-            .iter()
-            .find(|(host, port)| !sbi.endpoint_held_down(host, *port))
-            .or(udms.first())
+            .find_map(sdm_endpoint)
             .ok_or("the NRF knows no UDM with nudm-sdm")?;
         *self.cached_udm() = Some((udm.clone(), Instant::now() + search_result_validity(&found)));
         Ok(udm.clone())

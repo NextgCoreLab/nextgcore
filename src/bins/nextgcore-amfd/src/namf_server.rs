@@ -1185,7 +1185,7 @@ fn handle_ue_policy_notify_callback(
             // and the AMF's own deregistration cross): there is nothing to forget, so it
             // stays a 204, as since #92.
             match forget_policy_association(supi, &resource_uri, PolicyKind::Ue) {
-                Ok(id) => spawn_policy_delete(id, PolicyKind::Ue),
+                Ok((id, pcf)) => spawn_policy_delete(id, pcf, PolicyKind::Ue),
                 Err(TerminateRefusal::UnknownUe) => log::debug!(
                     "[{supi}] UE policy terminate notification for a UE this AMF no longer \
                      holds; nothing to clear"
@@ -1474,7 +1474,7 @@ fn handle_am_policy_notify_callback(
         body["cause"].as_str().unwrap_or("-")
     );
     match forget_policy_association(supi, resource_uri, PolicyKind::Am) {
-        Ok(id) => spawn_policy_delete(id, PolicyKind::Am),
+        Ok((id, pcf)) => spawn_policy_delete(id, pcf, PolicyKind::Am),
         Err(refusal) => return refusal.response(supi),
     }
     SbiResponse::no_content()
@@ -1514,14 +1514,14 @@ impl TerminateRefusal {
 }
 
 /// Forget the `kind` association the TerminationNotification's `resource_uri` names, if
-/// the UE `supi` holds it; its id, for the Delete. The id is the URI's last segment
+/// the UE `supi` holds it; its id and the PCF recorded with it, for the Delete. The id is the URI's last segment
 /// (`.../policies/{polAssoId}`). The AMF deletes it at its own PCF, never at a URI the
 /// notification supplied.
 fn forget_policy_association(
     supi: &str,
     resource_uri: &str,
     kind: PolicyKind,
-) -> Result<String, TerminateRefusal> {
+) -> Result<(String, Option<(String, u16)>), TerminateRefusal> {
     let id = resource_uri
         .trim_end_matches('/')
         .rsplit('/')
@@ -1535,25 +1535,31 @@ fn forget_policy_association(
     let forgot = guard
         .ue_store()
         .with_mut(ue.id, |state| match kind {
-            PolicyKind::Am => state.forget_am_policy_association(&id),
-            PolicyKind::Ue => state.forget_ue_policy_association(&id),
+            PolicyKind::Am => {
+                let pcf = state.amf_ue.policy_association.pcf.clone();
+                state.forget_am_policy_association(&id).then_some(pcf)
+            }
+            PolicyKind::Ue => {
+                let pcf = state.amf_ue.ue_policy_association.pcf.clone();
+                state.forget_ue_policy_association(&id).then_some(pcf)
+            }
         })
-        .unwrap_or(false);
-    if !forgot {
+        .flatten();
+    if forgot.is_none() {
         log::warn!(
             "[{supi}] {kind:?} policy termination for {resource_uri}, which this UE does not \
              hold; nothing deleted"
         );
     }
-    if forgot {
-        Ok(id)
-    } else {
-        Err(TerminateRefusal::NotHeld)
+    match forgot {
+        Some(pcf) => Ok((id, pcf)),
+        None => Err(TerminateRefusal::NotHeld),
     }
 }
 
-/// The Delete a termination request asks for (#1247), off the request's task.
-fn spawn_policy_delete(pol_asso_id: String, kind: PolicyKind) {
+/// The Delete a termination request asks for (#1247), off the request's task, at the
+/// PCF recorded with the association (#2919).
+fn spawn_policy_delete(pol_asso_id: String, pcf: Option<(String, u16)>, kind: PolicyKind) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -1561,11 +1567,7 @@ fn spawn_policy_delete(pol_asso_id: String, kind: PolicyKind) {
     #[cfg(test)]
     crate::test_support::assert_pcf_env_lock_held();
     handle.spawn(async move {
-        let (host, port) = match crate::sbi_path::resolve_nf_endpoint_async(
-            crate::sbi_path::SbiServiceType::NpcfAmPolicyControl,
-        )
-        .await
-        {
+        let (host, port) = match crate::sbi_path::policy_pcf(pcf).await {
             Ok(ep) => ep,
             Err(e) => {
                 log::warn!("{kind:?} policy association {pol_asso_id} not deleted: {e}");

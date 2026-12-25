@@ -2690,7 +2690,12 @@ fn udm_service_endpoint_from_search_result(
     json: &serde_json::Value,
     service: &str,
 ) -> Option<(String, u16)> {
-    for instance in json.get("nfInstances")?.as_array()? {
+    let instances = nextgcore_sbi::selection::order_profiles(
+        json.get("nfInstances")?.as_array()?,
+        service,
+        nextgcore_sbi::selection::Among::ByCapacity,
+    );
+    for instance in instances {
         let services = instance.get("nfServices").and_then(|v| v.as_array());
         for svc in services.into_iter().flatten() {
             if svc.get("serviceName").and_then(|v| v.as_str()) != Some(service) {
@@ -20393,6 +20398,27 @@ mod tests {
         );
     }
 
+    /// #2919: of two UDMs the one of the lower priority value is taken, wherever the
+    /// NRF lists it.
+    #[test]
+    fn the_udm_of_the_lowest_priority_value_is_taken_2919() {
+        let udm = |host: &str, priority: u16| {
+            serde_json::json!({
+                "nfInstanceId": host, "nfType": "UDM", "priority": priority,
+                "nfServices": [{ "serviceName": "nudm-sdm",
+                                 "ipEndPoints": [{ "ipv4Address": host, "port": 80 }] }]
+            })
+        };
+        let (main, standby) = (udm("192.0.2.1", 1), udm("192.0.2.2", 5));
+        for listed in [[&main, &standby], [&standby, &main]] {
+            let result = serde_json::json!({ "nfInstances": listed });
+            assert_eq!(
+                udm_service_endpoint_from_search_result(&result, "nudm-sdm"),
+                Some(("192.0.2.1".to_string(), 80))
+            );
+        }
+    }
+
     /// **Issue #204.** A `nudm-sdm` endpoint is taken from the NRF `SearchResult`,
     /// preferring the service's own `ipEndPoints` over the instance address.
     #[test]
@@ -21880,6 +21906,8 @@ mod tests {
             "nfType": "PCF",
             "nfStatus": "REGISTERED",
             "nfSetIdList": sets,
+            // The SMF takes A.
+            "priority": u16::from(id != PCF_A_1518),
             "ipv4Addresses": ["127.0.0.1"],
             "nfServices": [{
                 "serviceInstanceId": "1",
