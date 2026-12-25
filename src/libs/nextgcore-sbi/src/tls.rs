@@ -1073,9 +1073,13 @@ mod pqc_tls_tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let ca_path = dir.join("ca.pem");
         std::fs::write(&ca_path, cert.cert.pem()).expect("write ca");
-        let client_config =
-            build_client_config_with_pqc(Some(ca_path.to_str().expect("ca path")), false, pqc)
-                .expect("client config");
+        let client_config = build_client_config_with_pqc(
+            Some(ca_path.to_str().expect("ca path")),
+            false,
+            &Crls::none(),
+            pqc,
+        )
+        .expect("client config");
         let _ = std::fs::remove_dir_all(&dir);
 
         let server_name = ServerName::try_from("localhost").unwrap();
@@ -1167,6 +1171,7 @@ mod pqc_tls_tests {
             vec![CertificateDer::from(server_cert.cert.der().to_vec())],
             PrivateKeyDer::try_from(server_cert.key_pair.serialize_der()).unwrap(),
             client_ca.to_str().expect("client ca path"),
+            &Crls::none(),
             &pqc,
         )
         .expect("mtls server config");
@@ -1175,6 +1180,7 @@ mod pqc_tls_tests {
             PrivateKeyDer::try_from(client_cert.key_pair.serialize_der()).unwrap(),
             Some(server_ca.to_str().expect("server ca path")),
             false,
+            &Crls::none(),
             &pqc,
         )
         .expect("mtls client config");
