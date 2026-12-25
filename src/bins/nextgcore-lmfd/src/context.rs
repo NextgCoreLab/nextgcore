@@ -262,7 +262,21 @@ pub struct LdrContext {
     /// transferred it here (LocationContextTransfer); only it may replace or
     /// cancel it. `None` when made without a verified identity (under `dev`).
     pub owner: Option<String>,
+    /// What the reports of an area or motion event need (#3098); `None` for another
+    /// type.
+    pub event: Option<crate::event_ldr::EventSession>,
 }
+
+/// An LCS Periodic-Triggered Invoke that waits for the UE's answer (#3098).
+#[derive(Debug)]
+struct LcsInvoke {
+    ue_context_id: String,
+    ti: u8,
+    answer: tokio::sync::oneshot::Sender<crate::event_ldr::InvokeAnswer>,
+}
+
+/// What ends the key of a UE's subscription for location services messages (#3098).
+pub const LCS_SUBSCRIPTION_SUFFIX: &str = "|lcs";
 
 /// A stored LDR with the number of the activation that stored it.
 #[derive(Debug)]
@@ -641,6 +655,8 @@ pub struct LmfContext {
     /// tokens their URIs carry (#1518). In memory only, and capped at
     /// [`MAX_AMF_SUBSCRIPTIONS`].
     amf_subscriptions: RwLock<HashMap<String, AmfSubscription>>,
+    /// The invokes that wait for a UE's answer, by their LCS correlation (#3098).
+    lcs_invokes: RwLock<HashMap<String, LcsInvoke>>,
     /// Advertised base URI for our A4 notify callback routes
     /// (e.g. `http://10.0.0.5:7816`), set at startup from the SBI bind args.
     callback_base: RwLock<Option<String>>,
@@ -709,6 +725,7 @@ impl LmfContext {
             positioning_txn_index: RwLock::new(HashMap::new()),
             positioning_request_index: RwLock::new(HashMap::new()),
             amf_subscriptions: RwLock::new(HashMap::new()),
+            lcs_invokes: RwLock::new(HashMap::new()),
             callback_base: RwLock::new(None),
             nf_instance_id: RwLock::new(None),
             nrppa_waiters: RwLock::new(HashMap::new()),
@@ -1177,6 +1194,99 @@ impl LmfContext {
             if tasks.get(ldr_reference).map(|(a, _)| *a) == Some(activation) {
                 tasks.remove(ldr_reference);
             }
+        }
+    }
+
+    /// End `activation` of an LDR from outside its task, which is aborted. `false` when it
+    /// has ended already, so of two reports that end it only one does (#3098).
+    pub fn ldr_end(&self, ldr_reference: &str, activation: u64) -> bool {
+        let Ok(mut l) = self.ldr_sessions.write() else {
+            return false;
+        };
+        if l.get(ldr_reference).map(|s| s.activation) != Some(activation) {
+            return false;
+        }
+        l.remove(ldr_reference);
+        if let Ok(mut tasks) = self.ldr_tasks.write() {
+            if tasks.get(ldr_reference).map(|(a, _)| *a) == Some(activation) {
+                if let Some((_, task)) = tasks.remove(ldr_reference) {
+                    task.abort();
+                }
+            }
+        }
+        true
+    }
+
+    /// The LDR for whose events the UE `ue_context_id` sends this reference and H-GMLC
+    /// callback URI, and its activation (#3098).
+    pub fn event_ldr_find(
+        &self,
+        ue_context_id: &str,
+        reference: &[u8],
+        hgmlc_uri: &str,
+    ) -> Option<(u64, LdrContext)> {
+        let l = self.ldr_sessions.read().ok()?;
+        let found = l.values().find(|s| {
+            s.ldr.hgmlc_callback_uri.as_deref() == Some(hgmlc_uri)
+                && s.ldr
+                    .event
+                    .as_ref()
+                    .is_some_and(|e| e.ue_context_id == ue_context_id && e.reference == reference)
+        })?;
+        Some((found.activation, found.ldr.clone()))
+    }
+
+    /// Wait for the answer of a UE to an invoke with the LCS correlation `corr` (#3098):
+    /// the transaction identifier to use and where the answer comes. `None` when all 7
+    /// identifiers are in use for this UE.
+    pub fn lcs_invoke_begin(
+        &self,
+        corr: &str,
+        ue_context_id: &str,
+    ) -> Option<(
+        u8,
+        tokio::sync::oneshot::Receiver<crate::event_ldr::InvokeAnswer>,
+    )> {
+        let mut invokes = self.lcs_invokes.write().ok()?;
+        let ti = (0..7).find(|ti| {
+            !invokes
+                .values()
+                .any(|i| i.ti == *ti && i.ue_context_id == ue_context_id)
+        })?;
+        let (answer, rx) = tokio::sync::oneshot::channel();
+        let invoke = LcsInvoke {
+            ue_context_id: ue_context_id.to_string(),
+            ti,
+            answer,
+        };
+        invokes.insert(corr.to_string(), invoke);
+        Some((ti, rx))
+    }
+
+    /// A UE answered the invoke `corr`. `false` when none waits for it.
+    pub fn lcs_invoke_answer(
+        &self,
+        corr: &str,
+        ue_context_id: &str,
+        ti: u8,
+        answer: crate::event_ldr::InvokeAnswer,
+    ) -> bool {
+        let Ok(mut invokes) = self.lcs_invokes.write() else {
+            return false;
+        };
+        let waits = invokes
+            .get(corr)
+            .is_some_and(|i| i.ue_context_id == ue_context_id && i.ti == ti);
+        waits
+            && invokes
+                .remove(corr)
+                .is_some_and(|i| i.answer.send(answer).is_ok())
+    }
+
+    /// The invoke `corr` waits no longer.
+    pub fn lcs_invoke_end(&self, corr: &str) {
+        if let Ok(mut invokes) = self.lcs_invokes.write() {
+            invokes.remove(corr);
         }
     }
 
@@ -1937,7 +2047,8 @@ impl LmfContext {
     ///
     /// At [`MAX_AMF_SUBSCRIPTIONS`] the oldest created entry is evicted (its tokens
     /// stop being admitted) and returned, so the caller can unsubscribe it at its
-    /// AMF. Entries still in flight are never evicted; when every entry is in
+    /// AMF. One that an active event needs goes last (#3098). Entries still in flight are
+    /// never evicted; when every entry is in
     /// flight the start is refused.
     pub fn amf_subscription_begin(
         &self,
@@ -1945,6 +2056,20 @@ impl LmfContext {
         amf: &crate::namf_client::DiscoveredAmf,
         ue_context_id: Option<&str>,
     ) -> Option<(SubscriptionStart, Option<AmfSubscription>)> {
+        // #3098: the reports of an active event come on its UE's LCS subscription.
+        let reporting: std::collections::HashSet<String> = self
+            .ldr_sessions
+            .read()
+            .ok()?
+            .values()
+            .filter_map(|s| Some(s.ldr.event.as_ref()?.ue_context_id.clone()))
+            .collect();
+        let needed = |key: &str, s: &AmfSubscription| {
+            key.ends_with(LCS_SUBSCRIPTION_SUFFIX)
+                && s.ue_context_id
+                    .as_ref()
+                    .is_some_and(|ue| reporting.contains(ue))
+        };
         let mut subs = self.amf_subscriptions.write().ok()?;
         subs.retain(|_, s| !s.is_over());
         let mut replaces = match subs.get(key) {
@@ -1957,7 +2082,7 @@ impl LmfContext {
             let oldest = subs
                 .iter()
                 .filter(|(_, s)| s.subscription_id.is_some())
-                .min_by_key(|(_, s)| s.seq)
+                .min_by_key(|(k, s)| (needed(k, s), s.seq))
                 .map(|(k, _)| k.clone())?;
             if oldest == key {
                 replaces = None;
@@ -3351,6 +3476,7 @@ mod tests {
                     reporting_interval_ms: None,
                 }),
                 owner: None,
+                event: None,
             },
         )
     }
@@ -3419,6 +3545,7 @@ mod tests {
                     reporting_interval_ms: None,
                 }),
                 owner: None,
+                event: None,
             },
         );
         let found = ctx.ldr_find("aa10").unwrap();
@@ -3948,6 +4075,7 @@ mod tests_real_solve {
             supi: Some("imsi-001010000000099".to_string()),
             periodic_event_info: None,
             owner: None,
+            event: None,
         };
         // Register: find should return Some
         super::tests::store(&ctx, ldr);
