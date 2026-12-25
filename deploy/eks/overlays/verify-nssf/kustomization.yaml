@@ -1,0 +1,29 @@
+# verify-nssf: what the NSSF answers and notifies for availability documents, home PLMNs and
+# slice groups that no AMF of the demo base sends. Not a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-nssf                     every case
+#   VERIFY_CASE=groups k8s/demo-check.sh verify-nssf     one of them (scenario.sh)
+#
+#   nssf-verify.yaml   nssf-verify, a second NSSF of the stock image. No NF uses it, and it
+#                      uses none
+#   nssf.yaml          its configuration
+#   cases.txt          the requests and the answers
+#   seen.py            an answer in the last column of cases.txt
+#   scenario.sh        the run; see its header
+#   recorded.tsv       answers of a real NSSF, for test-scenario.sh
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# No Service, no port, no privilege, no host path and no node change, so EKS, kind and
+# OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - nssf-verify.yaml
+configMapGenerator:
+  - name: verify-nssf-config
+    files:
+      - nssf.yaml
+generatorOptions:
+  disableNameSuffixHash: true

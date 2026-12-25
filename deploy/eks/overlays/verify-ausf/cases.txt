@@ -1,0 +1,36 @@
+# The requests of verify-ausf and what must be answered, given ausf.yaml.
+#
+#   name     of the request
+#   case     the VERIFY_CASE that sends it
+#   method   POST: an authentication (TS 29.509 §6.1.3.2.3.1). PUT: its confirmation
+#            (§6.1.3.3.3.2). DELETE: of the authentication (§6.1.3.3.3.1). HELD: the result that
+#            the UDR has for the serving network (TS 29.505 §5.2.2), once it is the answer
+#   network  POST: the 3gpp-Sbi-Originating-Network-Id header, - for none
+#   snn      the network of the serving network name, MNC and MCC with 3 digits: mnc070.mcc999
+#   answer   the status, then the cause, the authResult, `challenge`, or what the UDR has
+#
+# A PUT or a DELETE is for the authentication that the last POST started. The subscriber is
+# imsi-001010123456789 of the demo base, whose UEs use another one. The RES* of a PUT is wrong,
+# so the result is a failure and no key is made.
+#
+# name  case  method  network  snn  answer
+own  network  POST  999-70  mnc070.mcc999  201 challenge
+own-three-digits  network  POST  999-070  mnc070.mcc999  201 challenge
+own-by-sepp  network  POST  999-70;src:SEPP-sepp.example.org  mnc070.mcc999  201 challenge
+other-plmn  network  POST  001-01  mnc070.mcc999  403 SERVING_NETWORK_NOT_AUTHORIZED
+other-mnc  network  POST  999-700  mnc070.mcc999  403 SERVING_NETWORK_NOT_AUTHORIZED
+snpn  network  POST  999-70-000007ed9d5  mnc070.mcc999  403 SERVING_NETWORK_NOT_AUTHORIZED
+no-network  network  POST  99970  mnc070.mcc999  403 SERVING_NETWORK_NOT_AUTHORIZED
+two-networks  network  POST  999-70,001-01  mnc070.mcc999  403 SERVING_NETWORK_NOT_AUTHORIZED
+silent-listed  network  POST  -  mnc070.mcc999  201 challenge
+silent-other  network  POST  -  mnc001.mcc001  403 SERVING_NETWORK_NOT_AUTHORIZED
+told-other  network  POST  001-01  mnc001.mcc001  201 challenge
+result-start  result  POST  999-70  mnc070.mcc999  201 challenge
+result-wrong  result  PUT  -  mnc070.mcc999  200 AUTHENTICATION_FAILURE
+result-held  result  HELD  -  mnc070.mcc999  200 success=false 5G_AKA
+removal-start  removal  POST  001-01  mnc001.mcc001  201 challenge
+removal-wrong  removal  PUT  -  mnc001.mcc001  200 AUTHENTICATION_FAILURE
+removal-held  removal  HELD  -  mnc001.mcc001  200 success=false 5G_AKA
+removal-delete  removal  DELETE  -  mnc001.mcc001  204
+removal-gone  removal  HELD  -  mnc001.mcc001  404 DATA_NOT_FOUND
+removal-again  removal  DELETE  -  mnc001.mcc001  404 CONTEXT_NOT_FOUND

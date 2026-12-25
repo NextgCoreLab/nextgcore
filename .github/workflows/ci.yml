@@ -16,6 +16,11 @@ on:
   # covered. See specs/cross-repo-e2e-gating.md (#349).
   schedule:
     - cron: "0 4 * * *"
+    # LIGHT-CI: for the time of many merges a day, a pull request and a push run only Check,
+    # Clippy, Format and Test (and the deployment jobs when their files change). This run has every other
+    # job that needs no Docker image. Reverting the commit that added this line brings
+    # them back to every pull request.
+    - cron: "30 1,7,10,13,16,19,22 * * *"
   workflow_dispatch:
     inputs:
       nextgsim_ref:
@@ -53,6 +58,27 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  changes:
+    # LIGHT-CI: whether a pull request changes a file that the deployment jobs read. They run
+    # unless the answer is `false`, so also when this job fails.
+    name: Changed files
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      deploy: ${{ steps.files.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge commit and its parents.
+          fetch-depth: 2
+      - id: files
+        run: |
+          set -euo pipefail
+          files="$(git diff --name-only HEAD^1 HEAD)"
+          deploy=false
+          if grep -qE '^(\.github|configs|deploy|docker|k8s)/' <<<"$files"; then deploy=true; fi
+          echo "deploy=$deploy" | tee -a "$GITHUB_OUTPUT"
+
   check:
     name: Check
     runs-on: ubuntu-latest
@@ -438,7 +464,8 @@ jobs:
     # at the first red run, which is the one to read.
     runs-on: ubuntu-latest
     needs: test
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # LIGHT-CI, was: if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '0 4 * * *' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 150
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -512,6 +539,7 @@ jobs:
 
   research-features:
     name: 6G / research features
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     # No other job enables the cargo features that gate the 6G and research
     # code, so the default test and clippy runs never see it. The Check job's
     # `--all-features` build only compiles it and does not deny warnings. That
@@ -604,7 +632,8 @@ jobs:
           --features demo-d440a-ai-paging,demo-d440c-nwdaf-paging
           --test demo_config
       - name: cargo test (per crate and feature)
-        if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        # LIGHT-CI, was: if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event.schedule == '0 4 * * *' || github.event_name == 'workflow_dispatch' }}
         run: |
           set -eu
           cd src
@@ -644,6 +673,7 @@ jobs:
 
   rustdoc:
     name: Rustdoc
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     # #2448: nothing ran rustdoc, and 31 of the 53 crates had stopped
     # documenting (212 errors): links from public docs to private items,
     # intra-doc links to names not in scope, spec-quote brackets such as `[45]`
@@ -677,6 +707,7 @@ jobs:
     # #2168: the book is built from docs-book/ at publish time (pages.yml), so a
     # PR that breaks it is caught here, with the same pinned mdBook.
     name: Book
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -700,6 +731,8 @@ jobs:
     # 0, so it cannot catch the chart's refusal of amf.replicas > 1. The render
     # is checked with `helm template`, both ways.
     name: Helm chart
+    needs: changes # LIGHT-CI
+    if: ${{ !cancelled() && github.event_name != 'push' && (github.event_name != 'pull_request' || needs.changes.outputs.deploy != 'false') }} # LIGHT-CI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -812,21 +845,26 @@ jobs:
           python3 deploy/check_mongosh_home.py --self-test
           helm template t deploy/helm/nextgcore --set global.siteId=ci > "$RUNNER_TEMP/mongosh-home.yaml"
           python3 deploy/check_mongosh_home.py "$RUNNER_TEMP/mongosh-home.yaml"
-      - name: udm durable state volume only when enabled (#1885)
+      - name: "udm and udr state files on a volume (#1885, #2965)"
         # udmd's state file (#1836): the default chart is memory-only; on,
         # it mounts a claim (or an emptyDir) and sets NEXTGCORE_UDM_STATE_FILE
-        # in the mount, one replica, one writer. The self-test first: a check
+        # in the mount, one replica, one writer. udrd's is on by default, on a
+        # claim, or on an emptyDir as MongoDB. The self-test first: a check
         # that silently stopped matching would pass every render.
         run: |
           set -euo pipefail
-          python3 deploy/check_udm_state_volume.py --self-test
+          python3 deploy/check_nf_state_volume.py --self-test
           r="$RUNNER_TEMP/udm-state"; mkdir -p "$r"
           h() { helm template t deploy/helm/nextgcore --set global.siteId=ci "$@"; }
           h > "$r/off.yaml"
           h --set udm.durableState.enabled=true > "$r/pvc.yaml"
           h --set udm.durableState.enabled=true --set udm.durableState.type=emptyDir > "$r/emptydir.yaml"
-          python3 deploy/check_udm_state_volume.py --off "$r/off.yaml" \
+          python3 deploy/check_nf_state_volume.py --off "$r/off.yaml" \
             --on "pvc:$r/pvc.yaml" --on "emptydir:$r/emptydir.yaml"
+          h --set mongodb.persistence.enabled=false > "$r/udr-emptydir.yaml"
+          h --set udr.durableState.enabled=false > "$r/udr-off.yaml"
+          python3 deploy/check_nf_state_volume.py --nf udr --on "pvc:$r/off.yaml" \
+            --on "emptydir:$r/udr-emptydir.yaml" --off "$r/udr-off.yaml"
           # Two writers on one file are refused at render time.
           refuse() {
             local want="$1"; shift
@@ -838,6 +876,9 @@ jobs:
           refuse 'udm.durableState.enabled with udm.replicas > 1' --set udm.replicas=2
           refuse 'accessMode must be ReadWriteOnce' \
             --set udm.durableState.persistence.accessMode=ReadWriteMany
+          refuse 'udr.durableState.enabled with udr.replicas > 1' --set udr.replicas=2
+          refuse 'udr.durableState.persistence.accessMode must be ReadWriteOnce' \
+            --set udr.durableState.persistence.accessMode=ReadWriteMany
       - name: UPF wrapper sets forwarding through /proc/sys (#2529)
         # The image has no sysctl: wrapper.sh writes /proc/sys, reads it back
         # and refuses to start the UPF on a mismatch. Run on the k8s manifest
@@ -853,6 +894,7 @@ jobs:
     # rule or dashboard queries must appear in an NF's exposition code, and the
     # rule and scrape files must pass promtool.
     name: Observability series
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -892,6 +934,7 @@ jobs:
     # `excluded` list, with a reason) fails here, on the PR that adds it, rather
     # than shipping a release without it.
     name: Release image list
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -920,6 +963,8 @@ jobs:
     # Two checkouts side by side: the 5g profile renders ../nextgsim/k8s and the
     # epc profile nextgsim/config, as deploy-eks.sh expects the repos laid out.
     name: Manifests render
+    needs: changes # LIGHT-CI
+    if: ${{ !cancelled() && github.event_name != 'push' && (github.event_name != 'pull_request' || needs.changes.outputs.deploy != 'false') }} # LIGHT-CI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1085,16 +1130,17 @@ jobs:
               || { printf '%s\n' "$out" | tail -5; echo "::error::PROFILE=$1 refused $2 for another reason"; exit 1; }
             echo "PROFILE=$1 refuses SMF_INSTANCE_ID=$2"
           done
-      - name: udm durable state components (#1885)
+      - name: "udm durable state components, udr state file (#1885, #2965)"
         # udmd's state file (#1836) on k8s/: the base is memory-only, and each
         # component adds the volume, the mount and NEXTGCORE_UDM_STATE_FILE
         # (pvc: one Recreate replica, a ReadWriteOnce claim). Rendered over
         # k8s/ from a throwaway overlay, and through deploy-eks.sh DRY_RUN
-        # (UDM_DURABLE_STATE) for the 5g and 6g profiles. No cluster.
+        # (UDM_DURABLE_STATE) for the 5g and 6g profiles. udrd's file is in the
+        # base, on a claim; EPHEMERAL_STORAGE=true makes it an emptyDir. No cluster.
         working-directory: nextgcore
         run: |
           set -euo pipefail
-          python3 deploy/check_udm_state_volume.py --self-test
+          python3 deploy/check_nf_state_volume.py --self-test
           (cd deploy/eks/lib && python3 -m unittest -v test_live_modes)
           r="$RUNNER_TEMP/udm-state"; mkdir -p "$r"
           args=()
@@ -1116,9 +1162,17 @@ jobs:
               else args+=(--on "$m:$r/eks-$p-$m.yaml"); fi
             done
           done
-          python3 deploy/check_udm_state_volume.py "${args[@]}"
-          # The EKS claim is gp3, the class the CloudFormation template installs.
-          python3 -c 'import sys, yaml; c = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d and d["kind"] == "PersistentVolumeClaim" and d["metadata"]["name"] == "udm-state"]; assert c and c[0]["spec"].get("storageClassName") == "gp3", c' "$r/eks-5g-pvc.yaml"
+          args+=(--nf udr --on "pvc:$r/base.yaml")
+          for p in 5g 6g; do
+            f=rendered.dryrun.yaml; [ "$p" = 5g ] || f="rendered.dryrun.$p.yaml"
+            args+=(--on "pvc:$r/eks-$p-false.yaml")
+            (cd deploy/eks && DRY_RUN=true PROFILE="$p" EPHEMERAL_STORAGE=true ./deploy-eks.sh > /dev/null)
+            mv "deploy/eks/$f" "$r/eks-$p-ephemeral.yaml"
+            args+=(--on "emptydir:$r/eks-$p-ephemeral.yaml")
+          done
+          python3 deploy/check_nf_state_volume.py "${args[@]}"
+          # The EKS claims are gp3, the class the CloudFormation template installs.
+          python3 -c 'import sys, yaml; c = {d["metadata"]["name"]: d["spec"].get("storageClassName") for d in yaml.safe_load_all(open(sys.argv[1])) if d and d["kind"] == "PersistentVolumeClaim"}; assert c == {"udm-state": "gp3", "udr-state": "gp3"}, c' "$r/eks-5g-pvc.yaml"
       - name: EKS Service patches keep the base ports
         # The 5g profile's Service patches restate whole port lists, so a
         # port they change would differ silently from the base on EKS (#1100
@@ -1501,6 +1555,7 @@ jobs:
 
   fuzz-build:
     name: Fuzz targets build
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     # #587: `src/fuzz` is its own workspace (the cargo-fuzz layout), so neither
     # `cargo check --workspace` nor `cargo fmt --all` above reaches it, and it had
     # stopped compiling unnoticed. This keeps every target (NGAP/S1AP/NRPPa/LPP
@@ -1540,7 +1595,8 @@ jobs:
     # (netns, veth, netem) and a TUN for the data plane, hence sudo.
     runs-on: ubuntu-latest
     needs: check
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # LIGHT-CI, was: if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '0 4 * * *' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1580,7 +1636,8 @@ jobs:
     # docker/iupf-delay-e2e/run.sh's header.
     runs-on: ubuntu-latest
     needs: check
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # LIGHT-CI, was: if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '0 4 * * *' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 60
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-iupf-delay
@@ -1644,7 +1701,8 @@ jobs:
     # Nightly OR on demand. A disjunction, not a replacement: the dispatch path
     # is unchanged. Both E2E jobs declare `needs: docker-build`, so gating this
     # one job gates all three. See specs/cross-repo-e2e-gating.md (#349).
-    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    # LIGHT-CI, was: if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event.schedule == '0 4 * * *' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     # About twice the slowest healthy run (61 min): with swap headroom a
     # memory squeeze slows the build instead of killing it, and this turns a
@@ -3457,7 +3515,8 @@ jobs:
     # the netem leg.
     runs-on: ubuntu-latest
     needs: check
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # LIGHT-CI, was: if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '0 4 * * *' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -3505,7 +3564,8 @@ jobs:
     name: Demo d441e-model-retrain (MTLF/AnLF provisioning and retrain)
     runs-on: ubuntu-latest
     needs: check
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # LIGHT-CI, was: if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '0 4 * * *' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 120
     env:
       D441E_NWDAF_IMAGE: nextgcore-demo/nwdaf-d441e:ci

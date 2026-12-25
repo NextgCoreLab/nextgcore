@@ -1,0 +1,18 @@
+# verify-dccf: what a consumer of the DCCF gets, with the base core's AMF as the data
+# source. Not a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-dccf                     every case
+#   VERIFY_CASE=collect k8s/demo-check.sh verify-dccf    one of them (scenario.sh)
+#
+#   dccf.yaml          dccfd of the stock image, with coordination on
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# No Service, no published port, no privilege, no host path and no node change, so EKS,
+# kind and OpenShift run the same render. The AMF reaches the DCCF at its pod address.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - dccf.yaml
