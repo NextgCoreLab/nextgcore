@@ -42,6 +42,10 @@
 #                      #3156  The PCF hears when the gNB cannot keep the rate, and when it can again.
 #   ue-qos             #2740  A UE that asks for a QoS rule gets it once the PCF agrees, and a reject
 #                             when it does not or when the request is malformed.
+#   policy-access      #2721  The PCF gets the PLMN, access, location, GPSI, PEI and AMF of the UE with
+#                      #2722  the create, and hears of a new cell, PLMN and AMF when it asked for
+#                      #2727  that. It is asked for its policy before the revalidation time, also when
+#                             the SMF was killed meanwhile.
 #   iupf-unanswered    #3229  The answer of the I-UPF is lost: the session goes through the PSA, and
 #                             the I-UPF keeps no session of it.
 #   limits             #3258  global.max.ue is 2: 1100 UEs one after the other get a session, and a
@@ -68,7 +72,7 @@ set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
 CASES="upf-away silent-upf stray-complete pcf-ends second-create no-supi event-targets events subscription"
-CASES+=" admission up-security modification failed-activation ran-refusal pcc-gate uplink-rule qos-flow ue-qos iupf-unanswered"
+CASES+=" admission up-security modification failed-activation ran-refusal pcc-gate uplink-rule qos-flow ue-qos policy-access iupf-unanswered"
 CASES+=" limits older-upf two-pcfs state-file"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"

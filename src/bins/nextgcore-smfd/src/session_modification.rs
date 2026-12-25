@@ -445,4 +445,7 @@ pub(crate) fn store_decision(
     });
     // Issue #191.
     ctx.persist();
+    drop(ctx);
+    let before = enforced.pcc_decisions.revalidation_time.as_deref();
+    crate::revalidation::decided(sm_context_ref, before);
 }

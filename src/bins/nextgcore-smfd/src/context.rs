@@ -1796,6 +1796,11 @@ pub struct PolicyBinding {
     /// decision by decision (TS 29.512 §4.2.6.1), so the next delta is merged onto
     /// them. Empty for a session with no PCF, and in a snapshot written before.
     pub pcc_decisions: crate::policy::PccDecisions,
+    /// #2727: what the AMF said last of the UE's access. Empty in an older snapshot.
+    pub access: crate::ue_access::UeAccess,
+    /// #2727: the running timer for `pcc_decisions.revalidation_time`, 0 for none.
+    #[serde(skip)]
+    pub revalidation_timer: u64,
     /// #2315: the PCF's PCC rules the UPF enforces on this session, as it accepted
     /// them. Empty with `smf.policy.pcc_sdf_enforcement` off, and in an older snapshot.
     pub pcc_sdf: Vec<crate::pcc_sdf::SdfRule>,
@@ -2158,6 +2163,8 @@ impl PolicyBinding {
             easdf_report_token: None,
             sm_policy_pcf: crate::policy::PcfIdentity::default(),
             ue_unreachable: None,
+            access: Default::default(),
+            revalidation_timer: 0,
         }
     }
 }

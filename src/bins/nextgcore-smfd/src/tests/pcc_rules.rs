@@ -13,7 +13,7 @@ pub(super) struct Rig {
     pub(super) reference: String,
     upf: Arc<Mutex<Vec<Vec<u8>>>>,
     updates: Arc<Mutex<Vec<Value>>>,
-    /// What the PCF answers to the next requests of the UE, in order.
+    /// What the PCF answers to the next requests of the UE and for revalidation, in order.
     answers: Arc<Mutex<Vec<(u16, Value)>>>,
     pub(super) pcf: nextgcore_sbi::server::SbiServer,
     tasks: [tokio::task::JoinHandle<()>; 2],
@@ -65,9 +65,12 @@ impl Rig {
             let mut seen = sink.lock().unwrap();
             seen.push(serde_json::from_str(body).unwrap());
             let status = if seen.len() <= busy { 503 } else { 200 };
-            let of_ue = seen.last().is_some_and(|u| u["ueInitResReq"].is_object());
+            let asks = seen.last().is_some_and(|u| {
+                let revalidation = json!(["RE_TIMEOUT"]);
+                u["ueInitResReq"].is_object() || u["repPolicyCtrlReqTriggers"] == revalidation
+            });
             let mut next = next.lock().unwrap();
-            let (status, body) = match of_ue && !next.is_empty() {
+            let (status, body) = match asks && status == 200 && !next.is_empty() {
                 true => next.remove(0),
                 false => (status, json!({})),
             };
@@ -93,7 +96,7 @@ impl Rig {
         }
     }
 
-    /// The PCF answers a request of the UE with this.
+    /// The PCF answers a request of the UE, or for revalidation, with this.
     pub(super) fn answer(&self, status: u16, body: Value) {
         self.answers.lock().unwrap().push((status, body));
     }
