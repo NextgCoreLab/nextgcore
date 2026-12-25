@@ -45,7 +45,7 @@ fn transport_request(service_id: [u8; 3], host: u8, teid: u8) -> Vec<u8> {
     [&head[..], &[10, 0, 0, host, 0, 0, 0, teid]].concat()
 }
 
-fn tunnel(host: u8, teid: u8) -> OuterHeaderCreation {
+pub(crate) fn tunnel(host: u8, teid: u8) -> OuterHeaderCreation {
     OuterHeaderCreation::new_gtpu_ipv4(teid.into(), [10, 0, 0, host])
 }
 
@@ -200,7 +200,7 @@ async fn set_activity(session: &str, status: &str) {
 
 /// The tunnels that the first FAR sends to, and its last Apply Action, after what the
 /// MB-UPF was asked last to establish and all the modifications since.
-fn at_mb_upf(upf: &TestUpf) -> (Vec<OuterHeaderCreation>, ApplyAction) {
+pub(crate) fn at_mb_upf(upf: &TestUpf) -> (Vec<OuterHeaderCreation>, ApplyAction) {
     let established = upf.establishments();
     let far = &established.last().expect("an establishment").create_fars[0];
     let mut action = far.apply_action;
@@ -218,7 +218,7 @@ fn at_mb_upf(upf: &TestUpf) -> (Vec<OuterHeaderCreation>, ApplyAction) {
     (peers.collect(), action)
 }
 
-async fn has_tunnels(upf: &TestUpf, expected: &[OuterHeaderCreation]) {
+pub(crate) async fn has_tunnels(upf: &TestUpf, expected: &[OuterHeaderCreation]) {
     let there = || {
         let (tunnels, _) = at_mb_upf(upf);
         tunnels.len() == expected.len() && expected.iter().all(|t| tunnels.contains(t))

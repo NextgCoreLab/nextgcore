@@ -136,8 +136,8 @@ async fn restore(node: &N4mbPfcpNode, id: u64) -> Result<(), N4mbError> {
     Ok(())
 }
 
-/// Establish the session of `params`. When the MB-UPF refuses it with the tunnels of the
-/// NG-RAN nodes, it is established without: [`n4mb_apply::apply`] then finds the tunnel at
+/// Establish the session of `params`. When the MB-UPF refuses it with its unicast
+/// tunnels, it is established without: [`n4mb_apply::apply`] then finds the tunnel at
 /// fault.
 async fn establish(
     node: &N4mbPfcpNode,
@@ -152,7 +152,7 @@ async fn establish(
         }
         result => return result,
     };
-    log::warn!("[N4mb] a session is refused with its NG-RAN tunnels, now without: {refused}");
+    log::warn!("[N4mb] a session is refused with its unicast tunnels, now without: {refused}");
     params.forwarding.tunnels.clear();
     node.establish_session(params).await
 }
