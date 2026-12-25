@@ -35,3 +35,9 @@ udr-down now up=001-01/1:ims
 failed-page now page=204 more=0
 failed-page now connected=204 more=1 complete=204
 failed-page now later=204 more=0
+registers-again before delete_old=204
+registers-again before change=204 new=none old=0
+registers-again now delete_old=204
+registers-again now change=204 new=7 old=0
+consumers before policy_authorization=AF+NEF
+consumers now policy_authorization=AF+NEF+TSCTSF+PCF

@@ -12,3 +12,11 @@ one-access first=ok full=ALL_SLICE_FAILED wifi=ok wifi_ends=ok still_full=ALL_SL
 one-access session=ok session_full=ALL_SLICE_FAILED session_wifi=ok
 one-access per_access=ALL_SLICE_FAILED other=ok
 new-limit at_first=DEACTIVE to_5=204/ACTIVE to_4=204/none to_100=204/DEACTIVE
+threshold at_once=3
+threshold after_2_1_2_3_4=3,2,3
+periodic two=1,1 then=404 expired=1 then=404
+at-once answer=1 notified=none then=404
+at-once answer=1 put=1 left=3 notified=none
+per-access at_once_3gpp=2 at_once_non_3gpp=none
+per-access then_3gpp=2 then_non_3gpp=2 type=NON_3GPP_ACCESS
+per-access service_area=403 cause=UNSPECIFIED

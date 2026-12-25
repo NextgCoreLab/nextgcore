@@ -1,0 +1,18 @@
+# verify-ecs: how an EES registers at an ECS, and what the ECS tells EECs and EESs. Not a
+# demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-ecs                       every case
+#   VERIFY_CASE=target k8s/demo-check.sh verify-ecs    one of them (scenario.sh)
+#
+#   ecs.yaml           two eesd of the stock image, one in the ECS role
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# No Service, no published port, no privilege, no host path and no node change, so EKS,
+# kind and OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - ecs.yaml

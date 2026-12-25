@@ -14,13 +14,6 @@ use nextgcore_sbi::server::{send_bad_request, send_error, send_not_found};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-/// Monitoring duration used when `evtReq.monDur` is absent (issue #108).
-///
-/// Keeps the pre-#108 window so a consumer that sends no `evtReq` sees unchanged
-/// behaviour — except that its subscription now terminates with a `termCause`
-/// instead of vanishing.
-const DEFAULT_MONITORING_DURATION_SECS: u64 = 3600;
-
 /// Validity of an `AnalyticsData` report when the consumer requested no
 /// analytics target period, and the span of a target period the consumer bounded
 /// on only one side (issue #171).
@@ -140,10 +133,18 @@ fn event_subscription_json(e: &EventSubscription) -> serde_json::Value {
         );
     }
     if let Some(rp) = e.rep_period_secs {
-        obj.insert(
-            "extraReportReq".to_string(),
-            serde_json::json!({ "repPeriod": rp }),
-        );
+        obj.insert("repetitionPeriod".to_string(), serde_json::json!(rp));
+    }
+    let thresholds = e.load_level_thresholds();
+    if e.event == AnalyticsId::NfLoad && !thresholds.is_empty() {
+        let levels: Vec<_> = thresholds
+            .iter()
+            .map(|t| serde_json::json!({ "nfLoadLevel": t }))
+            .collect();
+        obj.insert("nfLoadLvlThds".to_string(), serde_json::json!(levels));
+    }
+    if let Some(dir) = &e.matching_dir {
+        obj.insert("matchingDir".to_string(), serde_json::json!(dir));
     }
     if !e.snssais.is_empty() {
         obj.insert(
@@ -1285,7 +1286,7 @@ fn isac_sensing_summary_with_ctx(ctx: &Arc<RwLock<NwdafContext>>) -> SbiResponse
 /// `AnalyticsSubscription` keyed by `subscription_id`. On a validation failure
 /// returns a tiny `(detail, cause)` pair the caller turns into a 400 (keeps the
 /// Err variant small — clippy::result_large_err).
-fn parse_events_subscription(
+pub(crate) fn parse_events_subscription(
     request: &SbiRequest,
     subscription_id: String,
 ) -> Result<AnalyticsSubscription, (String, &'static str)> {
@@ -1351,15 +1352,19 @@ fn parse_events_subscription(
             }
         };
 
-        let notification_method = es
-            .get("notificationMethod")
-            .and_then(|v| v.as_str())
-            .and_then(NotificationMethod::from_wire);
-
-        let rep_period_secs = es
-            .get("extraReportReq")
-            .and_then(|v| v.get("repPeriod"))
-            .and_then(|v| v.as_u64());
+        let notification_method = match es.get("notificationMethod") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => match v.as_str().and_then(NotificationMethod::from_wire) {
+                Some(method) => Some(method),
+                None => {
+                    return Err((
+                        "notificationMethod is not known".to_string(),
+                        "OPTIONAL_IE_INCORRECT",
+                    ))
+                }
+            },
+        };
+        let rep_period_secs = crate::reporting::parse_period(es, "repetitionPeriod")?;
 
         // TS 29.520 EventSubscription threshold source depends on the event:
         //  - SLICE_LOAD_LEVEL / NSI_LOAD_LEVEL use the scalar `loadLevelThreshold`.
@@ -1450,39 +1455,13 @@ fn parse_events_subscription(
         .map(String::from)
         .unwrap_or_else(|| format!("corr-{}", uuid::Uuid::new_v4()));
 
-    // Issue #108: duration comes from `evtReq` → TS 29.523 `ReportingInformation`,
-    // NOT a bespoke top-level `expiryTime`. The TS 29.520 subscription resource
-    // has no `expiryTime` member at all (yaml:414-433), so the old key was
-    // non-spec: a conformant consumer could not set it, and every subscription
-    // silently died after the 3600 s default with no termCause.
-    let evt_req = data.get("evtReq");
-    // `monDur` is an absolute DateTime in TS 29.523; `monDurOrDuration` styles
-    // vary by release, so accept either an RFC-3339 instant or a duration in
-    // seconds and fall back to the previous 3600 s window when neither is given.
-    let mon_dur_secs = evt_req
-        .and_then(|r| r.get("monDur"))
-        .and_then(|v| {
-            v.as_u64().or_else(|| {
-                v.as_str().and_then(|ts| {
-                    chrono::DateTime::parse_from_rfc3339(ts)
-                        .ok()
-                        .map(|dt| dt.timestamp().max(0) as u64)
-                        .map(|abs| abs.saturating_sub(now_secs()))
-                })
-            })
-        })
-        .unwrap_or(DEFAULT_MONITORING_DURATION_SECS);
-    let max_report_nbr = evt_req
-        .and_then(|r| r.get("maxReportNbr"))
-        .and_then(|v| v.as_u64());
-    let expiry_seconds = mon_dur_secs;
+    // Issue #108: the duration and the number of reports come from `evtReq` (TS 29.523
+    // `ReportingInformation`); #2881, #2882: so do a method and a period that go before
+    // those of the events.
+    let evt_req = data.get("evtReq").unwrap_or(&serde_json::Value::Null);
+    let max_report_nbr = evt_req.get("maxReportNbr").and_then(|v| v.as_u64());
+    let (evt_req, expiry) = crate::reporting::parse_evt_req(evt_req)?;
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("value expected")
-        .as_secs();
-
-    let rep_period = events.first().and_then(|e| e.rep_period_secs).or(Some(60));
     let first_snssai = events.first().and_then(|e| e.snssais.first()).cloned();
     let tgt_supi = data
         .get("eventSubscriptions")
@@ -1493,14 +1472,12 @@ fn parse_events_subscription(
         .and_then(|v| v.as_str())
         .map(String::from);
 
-    let mut subscription = AnalyticsSubscription::new_with_events(
-        subscription_id,
-        events,
-        notification_uri,
-        now + expiry_seconds,
-    );
+    let mut subscription =
+        AnalyticsSubscription::new_with_events(subscription_id, events, notification_uri, expiry);
     subscription.notification_correlation_id = notif_corr_id;
-    subscription.repetition_period_secs = rep_period;
+    subscription.repetition_period_secs = None;
+    subscription.evt_req = evt_req;
+    crate::reporting::check_methods(&subscription)?;
     subscription.unknown_events = unknown_events;
     subscription.max_report_nbr = max_report_nbr;
     if let Some(supi) = tgt_supi {
@@ -1553,7 +1530,7 @@ fn fail_event_reports(sub: &AnalyticsSubscription) -> Vec<serde_json::Value> {
 /// allows every subscribed event to appear in `failEventReports`) — but each
 /// unsupported event is declared failed via `failEventReports[]` with
 /// `UNAVAILABLE_DATA`, and the dispatcher never notifies it.
-fn events_subscription_echo(sub: &AnalyticsSubscription) -> serde_json::Value {
+pub(crate) fn events_subscription_echo(sub: &AnalyticsSubscription) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
     obj.insert(
         "subscriptionId".to_string(),
@@ -1575,6 +1552,9 @@ fn events_subscription_echo(sub: &AnalyticsSubscription) -> serde_json::Value {
             .map(event_subscription_json)
             .collect::<Vec<_>>()),
     );
+    if let Some(evt_req) = sub.evt_req_json() {
+        obj.insert("evtReq".to_string(), evt_req);
+    }
     // failEventReports has minItems 1 in the yaml: omit entirely when empty.
     let failed = fail_event_reports(sub);
     if !failed.is_empty() {
@@ -2225,7 +2205,7 @@ mod tests {
         ctx.init(1);
         let events = as_consumer(
             &SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions").with_body(
-                r#"{"eventSubscriptions":[{"event":"NF_LOAD"}],"notificationURI":"http://c/n"}"#,
+                r#"{"eventSubscriptions":[{"event":"NF_LOAD","nfLoadLvlThds":[{"nfLoadLevel":80}]}],"notificationURI":"http://c/n"}"#,
                 "application/json",
             ),
         );
@@ -2264,7 +2244,7 @@ mod tests {
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
         let body = |uri: &str| {
             json!({
-                "eventSubscriptions": [{ "event": "NF_LOAD" }],
+                "eventSubscriptions": [{ "event": "NF_LOAD", "nfLoadLvlThds": [{ "nfLoadLevel": 80 }] }],
                 "notificationURI": uri,
             })
         };
@@ -2401,7 +2381,7 @@ mod tests {
         let events = mismatch(
             SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions")
                 .with_json_body(&json!({
-                    "eventSubscriptions": [{ "event": "NF_LOAD" }],
+                    "eventSubscriptions": [{ "event": "NF_LOAD", "nfLoadLvlThds": [{ "nfLoadLevel": 80 }] }],
                     "notificationURI": "http://mixed-1865.example/cb",
                 }))
                 .unwrap(),
@@ -3499,9 +3479,11 @@ mod tests {
         );
 
         // Record a dispatch, then it is reported as an RFC-3339 instant.
-        ctx.read()
-            .unwrap()
-            .update_subscription_last_notification(&sub_id);
+        {
+            let guard = ctx.read().unwrap();
+            let sub = guard.get_subscription(&sub_id).unwrap();
+            guard.note_delivery(&sub, &[0], now_secs());
+        }
         let resp = handle_nwdaf_context_query_with_ctx(
             &ctx,
             &SbiRequest::get(context_uri(&ids, Some(&pending))),
@@ -3696,7 +3678,7 @@ mod tests {
             .with_json_body(&json!({
                 "notificationURI": "http://amf.example.org/notify",
                 "expiryTime": 1,
-                "eventSubscriptions": [{ "event": "NF_LOAD" }]
+                "eventSubscriptions": [{ "event": "NF_LOAD", "nfLoadLvlThds": [{ "nfLoadLevel": 80 }] }]
             }))
             .expect("valid JSON body");
         assert_eq!(handle_subscription_create(&req).await.status, 201);
@@ -3708,21 +3690,21 @@ mod tests {
             .into_iter()
             .next()
             .expect("subscription stored");
-        assert!(
-            stored.expiry > now_secs() + 1000,
-            "the non-spec expiryTime must be ignored, not applied (expiry={}, now={})",
+        assert_eq!(
             stored.expiry,
-            now_secs()
+            u64::MAX,
+            "no evtReq.monDur is no time limit, and the non-spec expiryTime is ignored"
         );
         assert_eq!(stored.max_report_nbr, None, "no evtReq → unlimited reports");
 
-        // evtReq.maxReportNbr and a monDur duration ARE honoured.
+        // evtReq.maxReportNbr and monDur ARE honoured.
         nwdaf_context_init("nwdaf-test2".to_string(), 1024);
+        let until = rfc3339_from_unix(now_secs() + 120).unwrap();
         let req = SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions")
             .with_json_body(&json!({
                 "notificationURI": "http://amf.example.org/notify",
-                "evtReq": { "maxReportNbr": 5, "monDur": 120 },
-                "eventSubscriptions": [{ "event": "NF_LOAD" }]
+                "evtReq": { "maxReportNbr": 5, "monDur": until },
+                "eventSubscriptions": [{ "event": "NF_LOAD", "nfLoadLvlThds": [{ "nfLoadLevel": 80 }] }]
             }))
             .expect("valid JSON body");
         assert_eq!(handle_subscription_create(&req).await.status, 201);
@@ -3752,7 +3734,7 @@ mod tests {
             .with_json_body(&json!({
                 "notificationURI": "http://amf.example.org/notify",
                 "eventSubscriptions": [
-                    { "event": "NF_LOAD" },
+                    { "event": "NF_LOAD", "nfLoadLvlThds": [{ "nfLoadLevel": 80 }] },
                     { "event": "SOME_REL20_ANALYTIC" }
                 ]
             }))
@@ -3844,7 +3826,7 @@ mod tests {
             .with_json_body(&json!({
                 "notificationURI": "http://amf.example.org/notify",
                 "eventSubscriptions": [
-                    { "event": "NF_LOAD" },
+                    { "event": "NF_LOAD", "nfLoadLvlThds": [{ "nfLoadLevel": 80 }] },
                     { "event": "UE_MOBILITY" }
                 ]
             }))
@@ -3881,7 +3863,7 @@ mod tests {
         let req = SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions")
             .with_json_body(&json!({
                 "notificationURI": "http://amf.example.org/notify",
-                "eventSubscriptions": [ { "event": "NF_LOAD" } ]
+                "eventSubscriptions": [ { "event": "NF_LOAD", "nfLoadLvlThds": [{ "nfLoadLevel": 80 }] } ]
             }))
             .expect("valid JSON body");
         let resp = handle_subscription_create(&req).await;
@@ -3927,7 +3909,7 @@ mod tests {
         let create = SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions")
             .with_json_body(&json!({
                 "notificationURI": "http://amf.example.org/notify",
-                "eventSubscriptions": [ { "event": "NF_LOAD" } ]
+                "eventSubscriptions": [ { "event": "NF_LOAD", "nfLoadLvlThds": [{ "nfLoadLevel": 80 }] } ]
             }))
             .expect("valid JSON body");
         let create_resp = handle_subscription_create(&create).await;
@@ -3943,7 +3925,7 @@ mod tests {
         .with_json_body(&json!({
             "notificationURI": "http://amf.example.org/notify",
             "eventSubscriptions": [
-                { "event": "NF_LOAD" },
+                { "event": "NF_LOAD", "nfLoadLvlThds": [{ "nfLoadLevel": 80 }] },
                 { "event": "DN_PERFORMANCE" }
             ]
         }))
@@ -3983,6 +3965,7 @@ mod tests {
                 "notificationURI": "http://amf.example.org/notify",
                 "eventSubscriptions": [{
                     "event": "NF_LOAD",
+                    "nfLoadLvlThds": [{ "nfLoadLevel": 80 }],
                     "nfInstanceIds": ["amf-1", "amf-2"],
                     "nfTypes": ["AMF"]
                 }]
@@ -4022,7 +4005,7 @@ mod tests {
                     {
                         "event": "NF_LOAD",
                         "notificationMethod": "PERIODIC",
-                        "extraReportReq": { "repPeriod": 120 }
+                        "repetitionPeriod": 120
                     }
                 ]
             }))
@@ -4114,7 +4097,7 @@ mod tests {
     async fn test_subscription_create_missing_notification_uri_400() {
         let req = SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions")
             .with_json_body(&json!({
-                "eventSubscriptions": [ { "event": "NF_LOAD" } ]
+                "eventSubscriptions": [ { "event": "NF_LOAD", "nfLoadLvlThds": [{ "nfLoadLevel": 80 }] } ]
             }))
             .expect("valid JSON body");
         let resp = handle_subscription_create(&req).await;
@@ -4388,7 +4371,7 @@ mod tests {
         let create = SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions")
             .with_json_body(&json!({
                 "notificationURI": "http://amf.example.org/notify",
-                "eventSubscriptions": [ { "event": "NF_LOAD" } ]
+                "eventSubscriptions": [ { "event": "NF_LOAD", "nfLoadLvlThds": [{ "nfLoadLevel": 80 }] } ]
             }))
             .expect("valid JSON body");
         let create_resp = handle_subscription_create(&create).await;
@@ -4434,7 +4417,7 @@ mod tests {
         let put_missing = SbiRequest::put("/nnwdaf-eventssubscription/v1/subscriptions/nope")
             .with_json_body(&json!({
                 "notificationURI": "http://x/y",
-                "eventSubscriptions": [ { "event": "NF_LOAD" } ]
+                "eventSubscriptions": [ { "event": "NF_LOAD", "nfLoadLvlThds": [{ "nfLoadLevel": 80 }] } ]
             }))
             .expect("valid JSON body");
         assert_eq!(

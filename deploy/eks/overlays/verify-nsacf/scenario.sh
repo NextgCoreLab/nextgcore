@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The run of verify-nsacf, called by k8s/demo-check.sh with NAMESPACE, VERIFY_CASE and OUT set.
 # In the pod verify-nsacf, peer.pl starts the NSACF of the image and is everything around it: the
-# NRF, two AMFs and an SMF. VERIFY_CASE is one of these cases, or `all`, in this order:
+# NRF, two AMFs, an SMF and an NWDAF. VERIFY_CASE is one of these cases, or `all`, in this order:
 #
 #   amf-change   #2995  A UE that moved to another AMF stays counted when the old AMF takes it out.
 #   restart      #2996  A slice that is full is full after a restart, and after a second one. The
@@ -11,6 +11,12 @@
 #   one-access   #3004  A slice that is limited for 3GPP access only takes others without counting
 #                       them; a limit for one access type can be set in the YAML.
 #   new-limit    #3007  A new limit changes the EAC mode at once, and the AMF is told.
+#   threshold    #2998  A threshold that is reached at the subscription is told at once, and then each
+#                       time the count falls below it or reaches it again.
+#   periodic     #2999  Periodic reports come while no UE does, until maxReports or the expiry.
+#   at-once      #3000  With immediateFlag the count is in the answer, and nothing is notified.
+#   per-access   #3001  A subscription for one access type gets its count. One for a service area is
+#                       refused.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.
@@ -19,7 +25,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="amf-change restart two-legs move one-access new-limit"
+CASES="amf-change restart two-legs move one-access new-limit threshold periodic at-once per-access"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

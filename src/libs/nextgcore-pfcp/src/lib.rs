@@ -28,6 +28,7 @@
 pub mod error;
 pub mod header;
 pub mod ie;
+pub mod mbs;
 pub mod message;
 pub mod peer_policy;
 pub mod qos_monitoring;

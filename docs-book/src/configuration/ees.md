@@ -29,13 +29,21 @@ The docker deployment does its real configuration on the command line: `command:
 
 ## YAML parameters
 
-The file is read for `logger.level`, `ees.sbi.server[0]`, `ees.peer_ees`, `ees.eas_policy`, `ees.eec_policy` and the `demo:` block (with the keys of a demo the build includes). Everything else, such as capacity, the ECS and NRF URIs or the OAuth2 keys, is a command-line flag below.
+The file is read for `logger.level`, `ees.sbi.server[0]`, `ees.peer_ees`, `ees.eas_policy`, `ees.eec_policy`, `ees.profile`, `ees.ecs` and the `demo:` block (with the keys of a demo the build includes). Everything else, such as capacity, the ECS and NRF URIs or the OAuth2 keys, is a command-line flag below.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `ees.peer_ees` | list | empty | The EESs this EES exchanges EEC contexts with; see EEC context relocation below. |
 | `ees.eas_policy` | list | not set | Which consumer may register which EAS, and at which addresses; see EAS policy below. Not set: the `production` SBI profile refuses every EAS registration, `dev` admits them all. |
 | `ees.eec_policy` | list | not set | Which consumer may register an EEC for which UE; see EEC policy below. Not set: the `production` SBI profile refuses every EEC registration with a `ueId`, `dev` admits them all. |
+| `ees.profile.eec_registration_required` | bool | `true` | `eecRegConf` of the `EESProfile` that this EES registers at its ECS: whether an EEC has to register here to use the edge services. |
+| `ees.profile.provider_id` | string | not set | `provId`: the ECSP that provides this EES. |
+| `ees.profile.dnais` | list | empty | `appLocs`: the DNAIs of this EES. |
+| `ees.profile.service_area` | `ServiceArea` | not set | `svcArea`, with the member names of TS 29.558 (`topServAr`, `geoServAr`). The ECS does not send a UE outside this area here. |
+| `ees.ecs.data_networks` | list | empty | ECS role only. The connection of each edge data network, for the `ednConInfo` that an EEC gets: `dnn`, optional `snssai` (`sst`, `sd`), and `ees_ids`, the EESs in it. One entry can be without `ees_ids` and is for all other EESs. |
+| `ees.ecs.max_registrations` | integer | `1024` | ECS role only. The most EES registrations; one consumer gets at most half. More are answered 507. |
+
+An unknown key in `ees.profile` or `ees.ecs` fails start-up.
 
 ### Parsed-but-inert / decorative YAML fields
 
@@ -117,7 +125,7 @@ From the clap `Args` struct in `src/bins/nextgcore-eesd/src/main.rs`:
   - The list is read at start-up only. Registrations are held in memory, so after a restart with another list every EEC registers again under it.
   - The `ueId` of a discovery request or discovery subscription is not checked: the EES decides nothing by it. EEC contexts from a peer EES rest on `ees.peer_ees`.
 - **OAuth2 is fail-closed and per-operation** (eesd-08, `auth.rs`): every `eees-*` route runs `require_oauth2` *before* method dispatch. No JWKS configured, or a missing/invalid/expired bearer → 401; a valid token whose space-delimited `scope` lacks the per-API scope (the scope string equals the apiName, e.g. `eees-easregistration`) → 403 `INSUFFICIENT_SCOPE`. The shipped docker-compose command passes no `--oauth2-jwks-file`, so in that deployment every protected EES operation answers 401; `main.rs` logs a startup warning to that effect.
-- **ECS, not NRF**: with `--ecs-uri` set, the EES POSTs an `EESRegistration` to `{ecsApiRoot}/eecs-eesregistration/v1/registrations` and, on 200/201, spawns a refresh task that PUTs the resource every 60 s; without `--ecs-uri` the daemon runs standalone. As of #107 the initial POST is **retried with capped exponential backoff** (5 attempts, 500 ms doubling to a 30 s cap) instead of being abandoned after one failure, the refresh **re-POSTs** on any non-2xx instead of looping on a resource the ECS no longer has, and the body carries live `easIds` and an `expTime` instead of `null` — see *Restoring a lost registration* below.
+- **ECS, not NRF**: with `--ecs-uri` set, the EES POSTs an `EESRegistration` to `{ecsApiRoot}/eecs-eesregistration/v1/registrations` and, on 200/201, spawns a refresh task that PUTs the resource every 60 s; without `--ecs-uri` the daemon runs standalone. The initial POST is **retried for as long as the process runs** (500 ms, doubled up to 30 s, less a random part of up to a fifth; #3040), the refresh **re-POSTs** on any non-2xx instead of looping on a resource the ECS no longer has, and the body carries live `easIds` and an `expTime` instead of `null` — see *Restoring a lost registration* below. At a clean shutdown the EES removes its registration. With `--ecs-uri` the EES serves `/metrics` (`EES_METRICS_PORT`) with `ees_ecs_registered`, 1 while the ECS holds the registration.
 
 ## Restoring a lost registration, and the ECS role (#107)
 
@@ -131,7 +139,7 @@ Three things were silently brittle before #107, and one thing was missing entire
 
 | was | now |
 |---|---|
-| one POST, then `warn!("will operate without ECS")` forever — a transient blip during startup dropped the EES from the registry permanently | retried up to `MAX_REGISTRATION_ATTEMPTS` (5) with backoff `500 ms → 1 s → 2 s → 4 s`, capped at 30 s. The body is **rebuilt each attempt**, so an EAS that registered while the ECS was unreachable appears in the registration that finally lands |
+| one POST, then `warn!("will operate without ECS")` forever — a transient blip during startup dropped the EES from the registry permanently | retried until the ECS accepts it (#3040), with delays from 500 ms up to 30 s. The body is **rebuilt each attempt**, so an EAS that registered while the ECS was unreachable appears in the registration that finally lands |
 | the refresh only ever PUT; a 404 — what an ECS returns for a resource lost across a restart — was logged and the loop kept PUTting forever | any **non-2xx** re-POSTs and adopts the new `registrationId`. Not only 404: a 410 or a schema-version 400 leave the EES in the identical state, and re-creating is idempotent from this side, so the narrower check would buy nothing and loop forever on those |
 | `easIds: null` and `expTime: null`, so the ECS's view of this EES was wrong even on the happy path and target-EES selection could never match it | both derived from live state on every POST **and** every refresh. `expTime` is 10 minutes out and the refresh runs every 60 s, so a live EES is never expired while one that stopped refreshing is |
 
@@ -141,9 +149,9 @@ Three things were silently brittle before #107, and one thing was missing entire
 
 | API | Path | What it does |
 |---|---|---|
-| `Eecs_EESRegistration` | `POST/PUT/GET/DELETE /eecs-eesregistration/v1/registrations[/{registrationId}]` | EDGE-6. Mints the `registrationId` server-side and returns it in `Location`. **404 for an id it does not hold**, which is what makes the client's re-POST recovery reachable. |
-| `Eecs_ServiceProvisioning` | `POST /eecs-serviceprovisioning/v1/provisioning-requests` | EDGE-4. Returns the registered EES endpoints an EEC needs. `eecId` is mandatory. An ECS with no EES answers **200 with an empty list**, not 404 — "none available yet" and "not served here" are different states. |
-| `Eecs_TargetEESDiscovery` | `POST /eecs-targeteesdiscovery/v1/target-ees-discovery` | Matches `easId` (directly, or via an AC profile's `easIds`) against the registered `eesProf.easIds`. An unfiltered query returns every EES: "which EESs exist" is a legitimate discovery. |
+| `Eecs_EESRegistration` | `POST/PUT/PATCH/GET/DELETE /eecs-eesregistration/v1/registrations[/{registrationId}]` | EDGE-6 (TS 29.558 §6.2). Mints the `registrationId` server-side and returns it in `Location`. **404 for an id it does not hold**, which is what makes the client's re-POST recovery reachable. `eesId`, `endPt` and `eecRegConf` are mandatory; all members of the profile are kept. A registration ends at its `expTime`, 10 minutes when the EES proposes none (#3029). A new registration of the same `eesId` by the same consumer replaces the old one. |
+| `Eecs_ServiceProvisioning` | `POST /eecs-serviceprovisioning/v1/request` | EDGE-4 (TS 24.558 §7.2.2.2). An `ECSServProvResp` with the EESs of each edge data network, or **204** when none fits (#3026). The EASs and ACR scenarios of `acProfs` choose the EESs, and the PLMN, TAI or cell of the UE in `connInfo` and `locInf` against the service area of the EES. `/subscriptions` is not offered and answers 404. |
+| `Eecs_TargetEESDiscovery` | `GET /eecs-targeteesdiscovery/v1/ees-profiles` | TS 29.558 §9.2. The other EESs with the EAS `eas-id`, never the source `ees-id`; both are mandatory. `target-dnai`, `ue-location` and `ac-svc-cont-supp` narrow the answer. None: 404 (#3027). |
 
 | Variable | Default | Effect |
 |---|---|---|

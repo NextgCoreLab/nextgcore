@@ -28,8 +28,8 @@ pub const NEXTGCORE_NAS_MAX_NUM_OF_QOS_FLOW_DESCRIPTION: usize = 8;
 
 /// Integrity protection maximum data rate values
 pub mod integrity_protection_rate {
-    pub const NULL: u8 = 0;
-    pub const RATE_64KBPS: u8 = 1;
+    pub const RATE_64KBPS: u8 = 0;
+    pub const NULL: u8 = 1;
     pub const FULL: u8 = 0xff;
 }
 
@@ -1187,8 +1187,8 @@ mod tests {
 
     #[test]
     fn test_integrity_protection_rate_constants() {
-        assert_eq!(integrity_protection_rate::NULL, 0);
-        assert_eq!(integrity_protection_rate::RATE_64KBPS, 1);
+        assert_eq!(integrity_protection_rate::NULL, 1);
+        assert_eq!(integrity_protection_rate::RATE_64KBPS, 0);
         assert_eq!(integrity_protection_rate::FULL, 0xff);
     }
 

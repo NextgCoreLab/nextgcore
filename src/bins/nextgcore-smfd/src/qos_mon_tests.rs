@@ -87,6 +87,7 @@ fn the_setup_request_transfer_carries_id_181_when_monitored() {
         ul_tunnel: (0x11, [10, 0, 0, 1]),
         data_forwarding_not_possible: false,
         direct_forwarding_path_availability: false,
+        security: None,
         flows: vec![flow(m)],
     };
     let both = n2_transfer::setup_request_transfer(&req(Some(QosMonitoringRequest::Both))).unwrap();

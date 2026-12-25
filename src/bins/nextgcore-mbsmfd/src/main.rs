@@ -14,7 +14,7 @@ use nextgcore_sbi::context::global_context;
 use nextgcore_sbi::message::{SbiPart, SbiRequest, SbiResponse};
 use nextgcore_sbi::owner_binding;
 use nextgcore_sbi::server::{
-    send_bad_request, send_method_not_allowed, send_not_found, SbiServer,
+    send_bad_request, send_internal_error, send_method_not_allowed, send_not_found, SbiServer,
     SbiServerConfig as NextgcoreSbiServerConfig,
 };
 use std::net::SocketAddr;
@@ -36,6 +36,8 @@ mod types;
 // G1-3: strict-peer round-trip integration test (conformant AMF-side client
 // harness vs the live mbsmfd ContextUpdate handler). In-crate because mbsmfd
 // is bin-only; request construction stays independent of `crate::types`.
+#[cfg(test)]
+mod n4mb_session_test;
 #[cfg(test)]
 mod strict_peer_test;
 // The notifications of an MBS session, read at the consumer's own server.
@@ -166,16 +168,28 @@ tokio::task_local! {
 
 /// #1758: spawn `fut` on its own task, so dropping the caller (a consumer request
 /// whose client went away) does not drop it. Under test the task-local OAuth2
-/// client is carried into the task, as the caller would have seen it.
+/// client, N4mb node and context are carried into the task, as the caller would have
+/// seen them.
 pub(crate) fn spawn_detached<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
 {
     #[cfg(test)]
-    if let Ok(oauth2) = TEST_OAUTH2_CLIENT.try_with(Arc::clone) {
-        return tokio::spawn(TEST_OAUTH2_CLIENT.scope(oauth2, fut));
-    }
+    let fut = {
+        let mut fut: std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send>> =
+            Box::pin(fut);
+        if let Ok(oauth2) = TEST_OAUTH2_CLIENT.try_with(Arc::clone) {
+            fut = Box::pin(TEST_OAUTH2_CLIENT.scope(oauth2, fut));
+        }
+        if let Ok(node) = TEST_N4MB_NODE.try_with(Arc::clone) {
+            fut = Box::pin(TEST_N4MB_NODE.scope(node, fut));
+        }
+        if let Ok(context) = context::TEST_CONTEXT.try_with(Arc::clone) {
+            fut = Box::pin(context::TEST_CONTEXT.scope(context, fut));
+        }
+        fut
+    };
     tokio::spawn(fut)
 }
 
@@ -308,6 +322,16 @@ async fn main() -> Result<()> {
         std::env::var("MBSMF_PLMN_MNC").ok().as_deref(),
     )
     .map_err(|e| anyhow::anyhow!(e))?;
+    // An MB-UPF that is named but cannot be read is a start-up error, not "none".
+    match mb_upf_from(std::env::var("MB_UPF_ADDR").ok().as_deref())
+        .map_err(|e| anyhow::anyhow!(e))?
+    {
+        Some(addr) => log::info!("MB-UPF: {addr}, port {}", configured_upf_pfcp_port()),
+        None => log::warn!(
+            "MB_UPF_ADDR is not set: MBS sessions are signalling only, no MB-UPF carries \
+             their media"
+        ),
+    }
     // G32/G43: Initialize OpenTelemetry tracing (Jaeger/OTLP exporter)
     let _otel = nextgcore_metrics::otel::init_otel(
         nextgcore_metrics::otel::OtelConfig::new(env!("CARGO_PKG_NAME")).with_endpoint(
@@ -510,7 +534,14 @@ async fn mbsmf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
     match parts.as_slice() {
         // MBS Session Management (Nmbsmf_MBSSession)
         ["nmbsmf-mbssession", "v1", "mbs-sessions"] => match method {
-            "POST" => handle_mbs_session_create(&request).await,
+            // On its own task: a consumer that goes away during the N4mb exchange
+            // leaves no half-made session, here or on the MB-UPF.
+            "POST" => {
+                let request = request.clone();
+                spawn_detached(async move { handle_mbs_session_create(&request).await })
+                    .await
+                    .unwrap_or_else(|_| send_internal_error("The MBS session create failed"))
+            }
             "GET" => handle_mbs_session_list().await,
             _ => send_method_not_allowed(method, "mbs-sessions"),
         },
@@ -565,17 +596,8 @@ async fn mbsmf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
             _ => send_method_not_allowed(method, "tmgi"),
         },
         // --- Non-spec debug routes (mbsmfd-10): only when MBSMF_DEBUG_ROUTES is
-        // set. The N4mb activation that `/activate` used to drive is now folded
-        // into the ContextUpdate Start path; group membership is internal
-        // MBS-session-context state, not an SBI sub-resource.
-        ["nmbsmf-mbssession", "v1", "mbs-sessions", session_id, "activate"]
-            if debug_routes_enabled() =>
-        {
-            match method {
-                "POST" => handle_mbs_session_activate(session_id, &request).await,
-                _ => send_method_not_allowed(method, "mbs-sessions/{id}/activate"),
-            }
-        }
+        // set. Group membership is internal MBS-session-context state, not an SBI
+        // sub-resource.
         ["nmbsmf-mbssession", "v1", "mbs-sessions", session_id, "members"]
             if debug_routes_enabled() =>
         {
@@ -600,14 +622,13 @@ async fn mbsmf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
     }
 }
 
-/// Whether the non-spec debug routes (`/activate`, `/members*`) are exposed.
+/// Whether the non-spec debug routes (`/members*`) are exposed.
 /// Off by default so the SBI surface is exactly the TS 29.532 resource set;
 /// enabled by setting `MBSMF_DEBUG_ROUTES` (any non-empty value). [mbsmfd-10]
 ///
 /// #1944 (R32 on #2057): never under the `production` SBI profile. The routes
-/// add any SUPI to a session and establish N4mb towards a `upfAddr` the body
-/// names, which no TS 29.532 operation lets a consumer do; the variable is
-/// ignored there (and [`warn_ignored_debug_routes`] says so at startup).
+/// add any SUPI to a session, which no TS 29.532 operation lets a consumer do;
+/// the variable is ignored there (and [`warn_ignored_debug_routes`] says so at startup).
 fn debug_routes_enabled() -> bool {
     debug_routes_allowed(
         std::env::var("MBSMF_DEBUG_ROUTES").ok().as_deref(),
@@ -626,7 +647,7 @@ fn warn_ignored_debug_routes(profile: nextgcore_sbi::security::SbiProfile) {
     let set = std::env::var("MBSMF_DEBUG_ROUTES").is_ok_and(|v| !v.is_empty());
     if set && profile.is_production() {
         log::warn!(
-            "MBSMF_DEBUG_ROUTES is set but ignored: the debug routes (/activate, /members) are \
+            "MBSMF_DEBUG_ROUTES is set but ignored: the debug routes (/members) are \
              never served under the production SBI profile (#1944)"
         );
     }
@@ -721,6 +742,27 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
         Some(area) => service_info::check_service_area(area),
         None => Ok(()),
     };
+    // Where the media comes from (TS 29.571 `ingressTunAddrReq`, TS 29.244
+    // §5.34.2.2): a tunnel when the consumer asks for one, else the SSM it named.
+    // With neither nothing could reach the MB-UPF, so it gets a tunnel too.
+    let ssm = req
+        .mbs_session
+        .mbs_session_id
+        .as_ref()
+        .and_then(|id| id.ssm.as_ref())
+        .or(req.mbs_session.ssm.as_ref());
+    let source = match ssm.map(types::Ssm::addresses) {
+        Some(None) => {
+            return send_bad_request(
+                "The ssm is not a multicast group with a source address",
+                Some("OPTIONAL_IE_INCORRECT"),
+            )
+        }
+        Some(Some(ssm)) if req.mbs_session.ingress_tun_addr_req != Some(true) => {
+            n4mb::MediaSource::Multicast(ssm)
+        }
+        _ => n4mb::MediaSource::Tunnel,
+    };
     let ctx = mbsmf_self();
     let subscription = match &req.mbs_session.mbs_session_subsc {
         Some(document) => subscription::SubEntry::from_document(
@@ -753,12 +795,15 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
         .mbs_session_id
         .as_ref()
         .and_then(|id| id.tmgi.as_ref());
+    // Whether the TMGI is taken from the pool for this create, and goes back if it fails.
+    let mut tmgi_is_new = spec_tmgi.is_none();
     let tmgi = match spec_tmgi {
         Some(t) => {
             let tmgi = context_tmgi_from(Some(t));
             // #1863: a TMGI this MB-SMF allocated to another consumer cannot
             // name this consumer's session.
             let allocation = ctx.read().ok().and_then(|c| c.tmgi_allocation(&tmgi));
+            tmgi_is_new = allocation.is_none();
             if let Some(allocated_to) = allocation {
                 if !may_manage(allocated_to.as_deref(), request) {
                     return tmgi_refused(
@@ -825,12 +870,6 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
             // #76: remember the SSM the consumer identified this session with, so an
             // SSM-identified ContextUpdate can resolve it. `MbsSessionId` is
             // `anyOf(tmgi, ssm)`, and the SSM form used to be unresolvable at all.
-            let ssm = req
-                .mbs_session
-                .mbs_session_id
-                .as_ref()
-                .and_then(|id| id.ssm.as_ref())
-                .or(req.mbs_session.ssm.as_ref());
             let stored = ctx.read().ok().and_then(|c| {
                 c.session_modify(session.id, |s| {
                     s.ssm = ssm.cloned();
@@ -846,6 +885,24 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
             if let Some(((), updated)) = stored {
                 session = updated;
             }
+
+            // #3108: the N4mb session comes with the MBS session, before the AMF or the
+            // consumer hears of it; without one there is no MBS session either.
+            session = match establish_n4mb(&session, source).await {
+                Ok(established) => established,
+                Err(e) => {
+                    log::error!("[N4mb] session {} establishment failed: {e}", session.id);
+                    if let Ok(context) = ctx.read() {
+                        let removed = context.session_remove(session.id).is_some();
+                        if removed && tmgi_is_new {
+                            let _ = context.tmgi_deallocate(std::slice::from_ref(&tmgi), |o| {
+                                may_manage(o, request)
+                            });
+                        }
+                    }
+                    return n4mb_refused(&e);
+                }
+            };
 
             // The subscription of the create (TS 29.571 `mbsSessionSubsc`).
             let subscription = subscription.and_then(|entry| {
@@ -930,18 +987,22 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
                         MbsSessionType::Broadcast => types::MbsServiceType::Broadcast,
                         MbsSessionType::Multicast => types::MbsServiceType::Multicast,
                     }),
-                    // #76: a structured TS 29.571 `TunnelAddress` ARRAY, not the hex
-                    // TEID string this used to emit. `ingressTunAddr` is readOnly and
-                    // `minItems: 1`, and it is the one member a consumer needs in
-                    // order to send traffic anywhere.
-                    ingress_tun_addr: Some(vec![types::TunnelAddress {
-                        // The MB-SMF's own transport address and the GTP-U port
-                        // (TS 29.281): where the content provider sends ingress
-                        // traffic for this session.
-                        ipv4_addr: Some(std::net::Ipv4Addr::from(configured_cp_addr()).to_string()),
-                        ipv6_addr: None,
-                        port_number: 2152,
-                    }]),
+                    // #3107: the tunnel the MB-UPF assigned, the only place that takes
+                    // the media in. Absent when there is none: no MB-UPF, or the media
+                    // comes by the SSM.
+                    ingress_tun_addr: session.n4mb_session.as_ref().and_then(|n| n.ingress).map(
+                        |(addr, port_number)| {
+                            let types::IpAddr {
+                                ipv4_addr,
+                                ipv6_addr,
+                            } = addr.into();
+                            vec![types::TunnelAddress {
+                                ipv4_addr,
+                                ipv6_addr,
+                                port_number,
+                            }]
+                        },
+                    ),
                     // The write-only members are echoed so a consumer can confirm
                     // what the MB-SMF stored rather than assume it.
                     ssm: req.mbs_session.ssm.clone(),
@@ -994,7 +1055,6 @@ async fn handle_mbs_session_list() -> SbiResponse {
                     "mbsSessionType": format!("{:?}", s.session_type).to_uppercase(),
                     "mbsSessionStatus": format!("{:?}", s.state).to_uppercase(),
                     "joinedUeCount": s.joined_ue_count,
-                    "gtpTeid": format!("{:#010x}", s.gtp_teid),
                     "n4mbEstablished": has_n4mb,
                 })
             })
@@ -1029,10 +1089,8 @@ async fn handle_mbs_session_get(session_id: &str) -> SbiResponse {
                 serde_json::json!({
                     "localSeid": n.local_seid,
                     "remoteSeid": n.remote_seid,
-                    "upfAddr": n.upf_addr.to_string(),
                     "state": format!("{:?}", n.state),
-                    "dlTeid": format!("{:#010x}", n.dl_teid),
-                    "gnbEndpoints": n.gnb_teids.len(),
+                    "cTeid": n.transport.map(|t| t.c_teid),
                 })
             });
 
@@ -1042,7 +1100,6 @@ async fn handle_mbs_session_get(session_id: &str) -> SbiResponse {
                     "mbsSessionType": format!("{:?}", session.session_type).to_uppercase(),
                     "mbsSessionStatus": format!("{:?}", session.state).to_uppercase(),
                     "joinedUeCount": session.joined_ue_count,
-                    "gtpTeid": format!("{:#010x}", session.gtp_teid),
                     "n4mbSession": n4mb_info,
                     "groupMembers": session.group_members.len(),
                 }))
@@ -1649,90 +1706,16 @@ async fn handle_mbs_session_release(session_id: &str, request: &SbiRequest) -> S
     }
 }
 
-/// Handle MBS Session Activate (debug route) - establish N4mb PFCP with the
-/// MB-UPF (TS 23.247 7.3). [mbsmfd-10] The production trigger for this is the
-/// ContextUpdate Start path; this debug alias reuses the same establishment
-/// drive ([`drive_n4mb_establishment`]).
-async fn handle_mbs_session_activate(session_id: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("MBS Session Activate (N4mb, debug): {session_id}");
-
-    let pool_id = match parse_session_id(session_id) {
-        Some(id) => id,
-        None => return send_bad_request("Invalid session ID", Some("INVALID_SESSION_ID")),
-    };
-    // #1944: only the session's creator, before the N4mb establishment.
-    if let Some(refused) = refuse_debug_route_non_owner(pool_id, request, "MBS Session Activate") {
-        return refused;
+/// The MB-UPF `MB_UPF_ADDR` names, an IPv4 address. `None` when it is unset or empty:
+/// this MB-SMF then has no MB-UPF and does the signalling only.
+fn mb_upf_from(value: Option<&str>) -> Result<Option<std::net::Ipv4Addr>, String> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(None),
+        Some(v) => v
+            .parse()
+            .map(Some)
+            .map_err(|_| format!("MB_UPF_ADDR '{v}' is not an IPv4 address")),
     }
-
-    // Parse UPF address from request body (defaults to the configured MB-UPF).
-    let upf_addr: std::net::Ipv4Addr = if let Some(body) = &request.http.content {
-        let data: serde_json::Value = match serde_json::from_str(body) {
-            Ok(p) => p,
-            Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
-        };
-        data.get("upfAddr")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(configured_mb_upf_ip)
-    } else {
-        configured_mb_upf_ip()
-    };
-
-    let ctx = mbsmf_self();
-    let session = if let Ok(context) = ctx.read() {
-        context.session_activate_n4mb(pool_id, upf_addr)
-    } else {
-        None
-    };
-
-    match session {
-        Some(session) => {
-            let Some(n4mb) = session.n4mb_session.as_ref() else {
-                log::error!("MBS Session {session_id} has no N4mb session after activation");
-                return send_bad_request(
-                    "N4mb session not initialized",
-                    Some("N4MB_SESSION_MISSING"),
-                );
-            };
-            let local_seid = n4mb.local_seid;
-            let dl_teid = n4mb.dl_teid;
-
-            // Drive a real PFCP establishment (assoc-gated, response-processed,
-            // T1/N1) through the persistent node. [mbsmfd-02]
-            tokio::spawn(drive_n4mb_establishment(pool_id, session.clone()));
-
-            SbiResponse::with_status(200)
-                .with_json_body(&serde_json::json!({
-                    "mbsSessionId": session_id,
-                    "mbsSessionStatus": "ACTIVE",
-                    "n4mbSession": {
-                        "localSeid": local_seid,
-                        "upfAddr": upf_addr.to_string(),
-                        "dlTeid": format!("{dl_teid:#010x}"),
-                        "state": "ESTABLISHMENT_PENDING",
-                    },
-                }))
-                .unwrap_or_else(|_| SbiResponse::with_status(200))
-        }
-        None => send_not_found(
-            &format!("MBS Session {session_id} not found"),
-            Some("SESSION_NOT_FOUND"),
-        ),
-    }
-}
-
-/// Configured MB-UPF PFCP endpoint (env `MB_UPF_ADDR` / `UPF_PFCP_PORT`).
-fn configured_mb_upf() -> SocketAddr {
-    SocketAddr::from((configured_mb_upf_ip(), configured_upf_pfcp_port()))
-}
-
-/// Configured MB-UPF IPv4 address (env `MB_UPF_ADDR`, default 127.0.0.7).
-fn configured_mb_upf_ip() -> std::net::Ipv4Addr {
-    std::env::var("MB_UPF_ADDR")
-        .ok()
-        .and_then(|a| a.parse().ok())
-        .unwrap_or(std::net::Ipv4Addr::new(127, 0, 0, 7))
 }
 
 /// Configured MB-UPF PFCP port (env `UPF_PFCP_PORT`, default 8805).
@@ -1780,63 +1763,121 @@ fn default_plmn() -> PlmnId {
 static N4MB_NODE: tokio::sync::OnceCell<Arc<n4mb::N4mbPfcpNode>> =
     tokio::sync::OnceCell::const_new();
 
-/// Get (or lazily bind) the persistent N4mb PFCP node.
-async fn n4mb_node() -> Option<Arc<n4mb::N4mbPfcpNode>> {
-    N4MB_NODE
+#[cfg(test)]
+tokio::task_local! {
+    /// The N4mb node of a test, in the place of the process-wide one.
+    static TEST_N4MB_NODE: Arc<n4mb::N4mbPfcpNode>;
+}
+
+/// Get (or lazily bind) the persistent N4mb PFCP node. `Ok(None)` when no MB-UPF is
+/// configured.
+async fn n4mb_node() -> Result<Option<Arc<n4mb::N4mbPfcpNode>>, n4mb::N4mbError> {
+    #[cfg(test)]
+    if let Ok(node) = TEST_N4MB_NODE.try_with(Arc::clone) {
+        return Ok(Some(node));
+    }
+    // Checked at start-up.
+    let Ok(Some(upf)) = mb_upf_from(std::env::var("MB_UPF_ADDR").ok().as_deref()) else {
+        return Ok(None);
+    };
+    let node = N4MB_NODE
         .get_or_try_init(|| async {
             n4mb::N4mbPfcpNode::new(
                 "0.0.0.0:0".parse().expect("valid bind addr"),
-                configured_mb_upf(),
+                SocketAddr::from((upf, configured_upf_pfcp_port())),
                 configured_cp_addr(),
             )
             .await
         })
-        .await
-        .map_err(|e| log::warn!("[N4mb] failed to bind PFCP node: {e}"))
-        .ok()
-        .cloned()
+        .await?;
+    Ok(Some(node.clone()))
 }
 
-/// Drive a real N4mb PFCP establishment for `session` through the persistent
-/// node: association-gated, response-processed, with T1/N1 retransmission. On a
-/// successful establishment the stored session transitions to `Established`.
-/// [mbsmfd-02/03]
-async fn drive_n4mb_establishment(pool_id: u64, session: MbsSession) {
-    let Some(n4mb) = session.n4mb_session.as_ref() else {
-        return;
+/// Establish the N4mb session of the new MBS session `session` (TS 23.247 §7.1.1.2,
+/// TS 29.244 §5.34.2.2) and store what the MB-UPF allocated. Without an MB-UPF the
+/// session is returned as it is.
+///
+/// On `Err` nothing is left on the MB-UPF; the MBS session is the caller's to remove.
+async fn establish_n4mb(
+    session: &MbsSession,
+    source: n4mb::MediaSource,
+) -> Result<MbsSession, n4mb::N4mbError> {
+    let Some(node) = n4mb_node().await? else {
+        log::warn!(
+            "MBS session {}: no MB-UPF is configured (MB_UPF_ADDR), the session is \
+             signalling only",
+            session.id
+        );
+        return Ok(session.clone());
     };
-    let upf_addr = n4mb.upf_addr;
+    let gone = || n4mb::N4mbError::Io(std::io::Error::other("the MBS session was released"));
+    let ctx = mbsmf_self();
+    let local_seid = ctx
+        .read()
+        .ok()
+        .and_then(|c| c.session_begin_n4mb(session.id))
+        .ok_or_else(gone)?;
+
+    let (plmn, service_id) = ngap_session_id_from(&session.tmgi);
+    let mut tmgi = [0; 6];
+    tmgi[..3].copy_from_slice(&service_id);
+    tmgi[3..].copy_from_slice(&plmn);
     let params = n4mb::N4mbEstablishParams {
-        local_seid: n4mb.local_seid,
+        local_seid,
         cp_addr: configured_cp_addr(),
-        upf_addr: upf_addr.octets(),
-        dl_teid: n4mb.dl_teid,
-        pdr_id: n4mb.mcast_pdr_id,
-        far_id: n4mb.mcast_far_id,
-        // OuterHeaderCreation toward the multicast group (mbsmfd-09).
-        mcast_transport_addr: n4mb.ll_ssm_dst.unwrap_or(upf_addr).octets(),
-        c_teid: n4mb.dl_teid,
+        session_id: nextgcore_pfcp::mbs::MbsSessionIdentifier {
+            tmgi: Some(tmgi),
+            ssm: session.ssm.as_ref().and_then(types::Ssm::addresses),
+        },
+        source,
+        // The N2 container of a broadcast session names no low layer SSM, so the
+        // NG-RAN takes it by unicast (see `setup_or_mod_request_transfer`).
+        multicast_transport: session.session_type == MbsSessionType::Multicast,
+        flows: session
+            .qos_flows
+            .iter()
+            .map(|f| {
+                let descriptions = service_info::flow_descriptions(session.serv_info.as_ref(), f);
+                (*f, descriptions)
+            })
+            .collect(),
     };
-
-    let Some(node) = n4mb_node().await else {
-        return;
+    let outcome = node.establish_session(&params).await?;
+    let stored = ctx
+        .read()
+        .ok()
+        .and_then(|c| c.session_n4mb_established(session.id, local_seid, &outcome));
+    let Some(stored) = stored else {
+        // Released while the MB-UPF was answering: that release had no SEID to use.
+        node.discard_session(outcome.remote_seid).await;
+        return Err(gone());
     };
+    log::info!(
+        "[N4mb] session {} established (remote_seid=0x{:016x}, ingress={:?})",
+        session.id,
+        outcome.remote_seid,
+        outcome.ingress
+    );
+    Ok(stored)
+}
 
-    match node.establish_session(&params).await {
-        Ok(outcome) => {
-            let transport = outcome.transport_addr.unwrap_or(upf_addr);
-            let dl_teid = outcome.up_dl_teid.unwrap_or(params.dl_teid);
-            let ctx = mbsmf_self();
-            if let Ok(c) = ctx.read() {
-                c.apply_n4mb_response(pool_id, outcome.remote_seid, dl_teid, transport);
-            }
-            log::info!(
-                "[N4mb] session {pool_id} established (remote_seid={})",
-                outcome.remote_seid
-            );
-        }
-        Err(e) => log::warn!("[N4mb] session {pool_id} establishment failed: {e}"),
-    }
+/// The answer to a create whose N4mb session could not be established (TS 29.500
+/// Table 5.2.7.2-1; TS 29.532 has no cause for it).
+fn n4mb_refused(error: &n4mb::N4mbError) -> SbiResponse {
+    let (status, title, cause) = match error {
+        n4mb::N4mbError::Timeout => (504, "Gateway Timeout", "TARGET_NF_NOT_REACHABLE"),
+        n4mb::N4mbError::EstablishmentRejected {
+            cause: nextgcore_pfcp::types::PfcpCause::NoResourcesAvailable,
+            ..
+        } => (500, "Internal Server Error", "INSUFFICIENT_RESOURCES"),
+        _ => (500, "Internal Server Error", "UNSPECIFIED_NF_FAILURE"),
+    };
+    nextgcore_sbi::server::send_error(
+        status,
+        title,
+        "The MB-UPF did not set up the MBS session",
+        Some(cause),
+    )
 }
 
 /// Apply queued N4mb Session Reports to the session state (#76).
@@ -1849,7 +1890,7 @@ async fn drive_n4mb_establishment(pool_id: u64, session: MbsSession) {
 /// Returns the ids of the sessions whose state actually changed, so a caller — and a
 /// test — can tell a reactivation from a report about an already-active session.
 async fn apply_n4mb_reports() -> Vec<u64> {
-    let Some(node) = n4mb_node().await else {
+    let Ok(Some(node)) = n4mb_node().await else {
         return Vec::new();
     };
     let reports = node.take_reports();
@@ -1898,14 +1939,10 @@ async fn apply_n4mb_reports() -> Vec<u64> {
 ///
 /// TS 29.244 §7.5.4 / TS 23.247 §7.1.1.4: releasing an MBS session tears down the
 /// associated MB-UPF resources, and that requires a PFCP Session Deletion Request.
-/// `release_session` existed and had **no callers at all** — `grep` found only its
-/// definition — so both the DELETE and the TERMINATE paths mutated local state and
-/// left the UPF session behind. Every released MBS session leaked one.
 ///
 /// Order matters and is the criterion: mark `ReleasePending`, send and await the
-/// deletion, and only then clear. Clearing first (which
-/// `session_context_terminate` used to do) discards the remote SEID the request has
-/// to be addressed to, so nothing could be deleted even in principle.
+/// deletion, and only then clear. Clearing first discards the remote SEID the request
+/// has to be addressed to, so nothing could be deleted even in principle.
 ///
 /// Returns whether the deletion was **acknowledged**. A timeout or a refusal still
 /// clears the local context: the session is going away from this MB-SMF either way,
@@ -1935,7 +1972,7 @@ async fn release_n4mb_transport(session_id: u64) -> bool {
     };
 
     let acknowledged = match n4mb_node().await {
-        Some(node) => match node.release_session(remote_seid).await {
+        Ok(Some(node)) => match node.release_session(remote_seid).await {
             Ok(()) => {
                 log::info!(
                     "[N4mb] session {session_id} released on the MB-UPF \
@@ -1952,7 +1989,7 @@ async fn release_n4mb_transport(session_id: u64) -> bool {
                 false
             }
         },
-        None => {
+        _ => {
             log::warn!(
                 "[N4mb] no PFCP node: session {session_id} \
                  (remote_seid=0x{remote_seid:016x}) is released locally only and LEAKS on the \
@@ -2105,8 +2142,8 @@ async fn handle_mbs_session_context_update(request: &SbiRequest) -> SbiResponse 
 
     let ctx = mbsmf_self();
 
-    // --- Terminate / leave: deregister this consumer, and release the N4mb
-    // multicast transport only when it was the LAST one (#295, TS 23.247
+    // --- Terminate / leave: deregister this consumer, and suspend the session only
+    // when it was the LAST one (#295, TS 23.247
     // §7.2.1.3/§7.2.1.4).
     //
     // A multicast MBS session is a SHARED distribution session established once and
@@ -2149,17 +2186,6 @@ async fn handle_mbs_session_context_update(request: &SbiRequest) -> SbiResponse 
             }
             context::ConsumerTerminate::LastConsumer => {}
         }
-        // #76: `session_context_terminate` now only marks the N4mb context
-        // ReleasePending -- it used to zero it, discarding the remote SEID before
-        // anything could send a Session Deletion. The wire release happens here and
-        // clears the context afterwards.
-        if let Some(id) = ctx
-            .read()
-            .ok()
-            .and_then(|c| c.session_find_by_tmgi(&tmgi).map(|s| s.id))
-        {
-            release_n4mb_transport(id).await;
-        }
         log::info!(
             "ContextUpdate Terminate (TMGI {:02x?})",
             tmgi.mbs_service_id
@@ -2174,12 +2200,11 @@ async fn handle_mbs_session_context_update(request: &SbiRequest) -> SbiResponse 
         return handle_context_update_amf(request, &req, &tmgi).await;
     }
 
-    // --- SMF multicast Start: allocate cTeid + llSsm, drive N4mb establishment.
+    // --- SMF multicast Start: answer the cTeid + llSsm of the session.
     //
-    // #295: register this consumer FIRST, so the transport the establishment below
-    // brings up is already accounted for. Registering after would leave a window in
-    // which a second consumer's TERMINATE saw an empty set and released a transport
-    // this START had just asked for.
+    // #295: register this consumer FIRST. Registering after the start would leave a
+    // window in which a second consumer's TERMINATE saw an empty set and suspended a
+    // session this START had just activated.
     //
     // Only this leg registers. The AMF leg's `nfcInstanceId` is the AMF's, and an AMF
     // relaying N2 for shared delivery is not what pins the MB-UPF session — counting it
@@ -2202,11 +2227,7 @@ async fn handle_mbs_session_context_update(request: &SbiRequest) -> SbiResponse 
         );
     }
 
-    let upf_addr = configured_mb_upf_ip();
-    let started = ctx
-        .read()
-        .ok()
-        .and_then(|c| c.session_context_start(&tmgi, upf_addr));
+    let started = ctx.read().ok().and_then(|c| c.session_context_start(&tmgi));
     let session = match started {
         Some(s) => s,
         None => {
@@ -2216,34 +2237,20 @@ async fn handle_mbs_session_context_update(request: &SbiRequest) -> SbiResponse 
             )
         }
     };
-    let Some(n4mb) = session.n4mb_session.as_ref() else {
-        return send_bad_request("N4mb session not initialized", Some("N4MB_SESSION_MISSING"));
-    };
-    let c_teid = n4mb.dl_teid;
-    let ll_ssm = types::Ssm {
-        source_ip_addr: types::IpAddr {
-            ipv4_addr: n4mb.ll_ssm_src.map(|a| a.to_string()),
-            ipv6_addr: None,
-        },
-        dest_ip_addr: types::IpAddr {
-            ipv4_addr: n4mb.ll_ssm_dst.map(|a| a.to_string()),
-            ipv6_addr: None,
-        },
-    };
-    let pool_id = session.id;
-
+    // Both are there "if multicast transport is used over N19mb" (TS 29.532
+    // §6.2.6.2.6): when the MB-UPF allocated them.
+    let transport = session.n4mb_session.as_ref().and_then(|n| n.transport);
     log::info!(
-        "ContextUpdate Start (TMGI {:02x?}): cTeid={c_teid:#010x}, llSsm dst={:?}",
-        tmgi.mbs_service_id,
-        n4mb.ll_ssm_dst
+        "ContextUpdate Start (TMGI {:02x?}): {transport:?}",
+        tmgi.mbs_service_id
     );
 
-    // Drive the real N4mb establishment in the background. [mbsmfd-02]
-    tokio::spawn(drive_n4mb_establishment(pool_id, session.clone()));
-
     let rsp = types::ContextUpdateRspData {
-        ll_ssm: Some(ll_ssm),
-        c_teid: Some(c_teid),
+        ll_ssm: transport.map(|t| types::Ssm {
+            source_ip_addr: t.ssm.source.into(),
+            dest_ip_addr: t.ssm.group.into(),
+        }),
+        c_teid: transport.map(|t| t.c_teid),
         n2_mbs_sm_info: None,
     };
     SbiResponse::with_status(200)
@@ -2381,25 +2388,18 @@ fn amf_shared_delivery_setup(tmgi: &Tmgi, ran_node_key: Option<&str>) -> SbiResp
             tmgi.mbs_service_id
         ),
     }
-    let upf_addr = configured_mb_upf_ip();
-    let started = ctx
-        .read()
-        .ok()
-        .and_then(|c| c.session_context_start(tmgi, upf_addr));
+    let started = ctx.read().ok().and_then(|c| c.session_context_start(tmgi));
     let ngap_tmgi = ngap_session_id_from(tmgi);
 
-    let (session, n4mb) = match started
-        .as_ref()
-        .and_then(|s| s.n4mb_session.as_ref().map(|n| (s, n)))
-    {
-        Some(pair) => pair,
+    let session = match started {
+        Some(session) => session,
         None => {
-            // N4mb/establishment failure: a real Unsuccessful Transfer with a
-            // real Cause instead of the old silent JSON 200. [G1-2 step 5]
+            // The session is gone or still being created: a real Unsuccessful
+            // Transfer with a real Cause. [G1-2 step 5]
             return match n2_mbs_transfer::setup_unsuccessful_transfer(ngap_tmgi) {
                 Ok(bytes) => {
                     log::warn!(
-                        "ContextUpdate AMF setup failed for TMGI {:02x?}: N4mb start unavailable",
+                        "ContextUpdate AMF setup failed for TMGI {:02x?}: the session cannot be started",
                         tmgi.mbs_service_id
                     );
                     context_update_n2_response(types::NgapIeType::MbsDisSetupFail, bytes)
@@ -2412,24 +2412,23 @@ fn amf_shared_delivery_setup(tmgi: &Tmgi, ran_node_key: Option<&str>) -> SbiResp
         }
     };
 
-    // Shared NG-U Multicast TNL Information (TS 38.413 §9.3.2.16) from the
-    // session's real N4mb transport: llSsm dst/src + the common GTP TEID.
-    let tunnel = n2_mbs_transfer::SharedMulticastTunnel {
-        multicast_address: n4mb.ll_ssm_dst.unwrap_or(upf_addr).octets(),
-        source_address: n4mb.ll_ssm_src.unwrap_or(upf_addr).octets(),
-        teid: n4mb.dl_teid,
-    };
+    // Shared NG-U Multicast TNL Information (TS 38.413 §9.3.2.16): the low layer SSM
+    // and the common GTP TEID the MB-UPF allocated. Optional, absent without one.
+    let tunnel = session
+        .n4mb_session
+        .as_ref()
+        .and_then(|n| n.transport)
+        .map(|t| n2_mbs_transfer::SharedMulticastTunnel {
+            multicast_address: t.ssm.group,
+            source_address: t.ssm.source,
+            teid: t.c_teid,
+        });
     match n2_mbs_transfer::setup_response_transfer(ngap_tmgi, tunnel, &session.qos_flows) {
         Ok(bytes) => {
             log::info!(
-                "ContextUpdate AMF setup (TMGI {:02x?}): cTeid={:#010x}, llSsm dst={:?}",
-                tmgi.mbs_service_id,
-                n4mb.dl_teid,
-                n4mb.ll_ssm_dst
+                "ContextUpdate AMF setup (TMGI {:02x?}): {tunnel:?}",
+                tmgi.mbs_service_id
             );
-            // Drive the real N4mb establishment in the background, exactly
-            // like the SMF Start path. [mbsmfd-02]
-            tokio::spawn(drive_n4mb_establishment(session.id, session.clone()));
             context_update_n2_response(types::NgapIeType::MbsDisSetupRsp, bytes)
         }
         Err(e) => {
@@ -2553,17 +2552,9 @@ async fn handle_context_update_amf(
                 }
                 context::ConsumerTerminate::LastConsumer => {}
             }
-            // #76: same as the SMF terminate leg above -- the wire release, then the
-            // local clear.
-            if let Some(id) = ctx
-                .read()
-                .ok()
-                .and_then(|c| c.session_find_by_tmgi(tmgi).map(|s| s.id))
-            {
-                release_n4mb_transport(id).await;
-            }
             log::info!(
-                "ContextUpdate AMF release (TMGI {:02x?}): last holder gone, shared                  transport released",
+                "ContextUpdate AMF release (TMGI {:02x?}): last holder gone, \
+                 session suspended",
                 tmgi.mbs_service_id
             );
             SbiResponse::with_status(204)
@@ -2764,7 +2755,7 @@ async fn handle_tmgi_deallocate(request: &SbiRequest) -> SbiResponse {
     SbiResponse::with_status(204)
 }
 
-/// #1944: the caller check of the debug routes (`/activate`, `/members*`,
+/// #1944: the caller check of the debug routes (`/members*`,
 /// [`debug_routes_enabled`]): only the consumer that created the session
 /// (`nextgcore_sbi::owner_binding`: its verified NF instance ID, the
 /// certificate's when direct, the token `sub` behind an SCP) may activate it
@@ -3617,42 +3608,6 @@ mod tests {
         assert_eq!(parse_session_id("invalid"), None);
     }
 
-    /// Locate a byte subsequence (used to assert specific IE windows on the
-    /// encoded N4mb establishment packet).
-    fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-        haystack.windows(needle.len()).position(|w| w == needle)
-    }
-
-    // ---- mbsmfd-01: N4mb PFCP establishment encoded via nextgcore-pfcp ----
-
-    /// Encode an N4mb establishment packet via the shared [`n4mb`] builder.
-    fn encode_establishment(
-        cp_addr: [u8; 4],
-        upf_addr: [u8; 4],
-        local_seid: u64,
-        dl_teid: u32,
-        pdr_id: u16,
-        far_id: u32,
-    ) -> Vec<u8> {
-        let params = n4mb::N4mbEstablishParams {
-            local_seid,
-            cp_addr,
-            upf_addr,
-            dl_teid,
-            pdr_id,
-            far_id,
-            mcast_transport_addr: [239, 1, 0, 1],
-            c_teid: dl_teid,
-        };
-        let req = n4mb::build_establishment_request(&params);
-        nextgcore_pfcp::message::build_message(
-            &nextgcore_pfcp::message::PfcpMessage::SessionEstablishmentRequest(req),
-            7,
-            Some(0),
-        )
-        .to_vec()
-    }
-
     /// #392: the registered NFProfile advertises both Nmbsmf services, each at its
     /// own full version, and the typed self instance advertises the SAME surface.
     ///
@@ -3718,97 +3673,6 @@ mod tests {
         assert_eq!(from_instance.len(), MBSMF_SERVICES.len());
     }
 
-    #[test]
-    fn test_n4mb_establishment_byte_vector() {
-        let cp_addr = [127, 0, 0, 1];
-        let upf_addr = [10, 0, 0, 7];
-        let pkt = encode_establishment(cp_addr, upf_addr, 0x100, 0x0BCA_0001, 1002, 2002);
-
-        // PFCP header: version=1 + S(seid) flag => 0x21, msg type 50.
-        assert_eq!(pkt[0], 0x21, "version/SEID flag byte");
-        assert_eq!(pkt[1], 50, "Session Establishment Request type");
-
-        // Node ID IE (type 60 = 0x003C), len 5, node-id-type 0 (IPv4) — the
-        // mandatory IE the old hand-rolled encoder omitted entirely.
-        assert!(
-            find_subsequence(&pkt, &[0x00, 0x3C, 0x00, 0x05, 0x00]).is_some(),
-            "Node ID IE (type 60, IPv4) present"
-        );
-
-        // F-TEID IE (type 21 = 0x0015), len 9, flags octet == 0x01 (V4) — the
-        // old encoder wrongly set 0x02 (V6).
-        assert!(
-            find_subsequence(&pkt, &[0x00, 0x15, 0x00, 0x09, 0x01]).is_some(),
-            "F-TEID IE V4 flag octet == 0x01"
-        );
-
-        // Apply-Action IE (type 44 = 0x002C), len 2, octet5 == 0x02 (FORW),
-        // octet6 == 0x00 — the old encoder put 0x02 in octet6 instead.
-        assert!(
-            find_subsequence(&pkt, &[0x00, 0x2C, 0x00, 0x02, 0x02, 0x00]).is_some(),
-            "Apply-Action FORW in octet 5 == 0x02"
-        );
-    }
-
-    #[test]
-    fn test_n4mb_establishment_roundtrip_decode() {
-        use nextgcore_pfcp::message::{parse_message, PfcpMessage};
-        use nextgcore_pfcp::types::NodeIdType;
-
-        let cp_addr = [127, 0, 0, 1];
-        let upf_addr = [10, 0, 0, 7];
-        let local_seid = 0x0000_0000_0000_0100u64;
-        let dl_teid = 0x0BCA_0001u32;
-        let pdr_id = 1002u16;
-        let far_id = 2002u32;
-
-        let pkt = encode_establishment(cp_addr, upf_addr, local_seid, dl_teid, pdr_id, far_id);
-
-        let mut buf = bytes::Bytes::copy_from_slice(&pkt);
-        let (header, msg) = parse_message(&mut buf).expect("decode N4mb establishment");
-        assert!(header.seid_presence);
-        assert_eq!(header.seid, Some(0));
-
-        let req = match msg {
-            PfcpMessage::SessionEstablishmentRequest(r) => r,
-            other => panic!("expected SessionEstablishmentRequest, got {other:?}"),
-        };
-
-        // Node ID round-trips as the CP IPv4 address.
-        assert_eq!(req.node_id.node_id_type, NodeIdType::Ipv4);
-        assert_eq!(req.node_id.ipv4_addr, Some(cp_addr));
-
-        // CP F-SEID carries the local SEID.
-        assert!(req.cp_f_seid.ipv4);
-        assert_eq!(req.cp_f_seid.seid, local_seid);
-
-        // PDR/PDI F-TEID round-trips the multicast DL TEID + V4 flag.
-        assert_eq!(req.create_pdrs.len(), 1);
-        let pdr = &req.create_pdrs[0];
-        assert_eq!(pdr.pdr_id, pdr_id);
-        assert_eq!(pdr.far_id, Some(far_id));
-        let fteid = pdr.pdi.local_f_teid.as_ref().expect("F-TEID present");
-        assert!(fteid.ipv4);
-        assert!(!fteid.ipv6);
-        assert_eq!(fteid.teid, dl_teid);
-        assert_eq!(fteid.ipv4_addr, Some(upf_addr));
-
-        // FAR round-trips Apply-Action FORW + Destination=ACCESS for DL
-        // multicast distribution toward NG-RAN (mbsmfd-09).
-        assert_eq!(req.create_fars.len(), 1);
-        let far = &req.create_fars[0];
-        assert_eq!(far.far_id, far_id);
-        assert!(far.apply_action.forw);
-        let fp = far
-            .forwarding_parameters
-            .as_ref()
-            .expect("forwarding parameters present");
-        assert_eq!(
-            fp.destination_interface,
-            nextgcore_pfcp::types::DestinationInterface::Access
-        );
-    }
-
     // ---- mbsmfd-07: resolve a created session by its TMGI ----
 
     #[test]
@@ -3856,9 +3720,10 @@ mod tests {
         };
         let ctx = mbsmf_self();
         let guard = ctx.read().unwrap();
-        guard
+        let session = guard
             .session_add(tmgi, MbsSessionType::Multicast)
             .expect("session added");
+        guard.seed_n4mb(session.id);
         hex::encode(svc_id)
     }
 
@@ -4050,7 +3915,7 @@ mod tests {
             assert_eq!(consumers(), vec![SMF_A.to_string()], "{who}");
         }
         assert!(
-            stored_session(svc_id).n4mb_session.is_some(),
+            stored_session(svc_id).state == MbsSessionState::Active,
             "the transport is up"
         );
         // smf-a through the SCP, with its own token: its Terminate is served.
@@ -4064,11 +3929,8 @@ mod tests {
     /// leaves it up, the second releases it, and a repeated TERMINATE cannot release a
     /// transport another consumer still holds.
     ///
-    /// `n4mb_session.is_some()` is the assertion that no Session Deletion was sent:
-    /// `release_n4mb_transport` is the only path that sends one, and it clears the
-    /// context whether or not the MB-UPF answered (which is how the existing AMF-release
-    /// test observes a release). So a context that is still present is a release that
-    /// did not happen.
+    /// Released is `Suspended`: the N4mb session itself lives until the MBS session is
+    /// released (#3108).
     #[tokio::test]
     async fn two_consumers_share_a_transport_and_only_the_last_terminate_releases_it() {
         let svc_id = [0xC2, 0x95, 0x01];
@@ -4089,7 +3951,10 @@ mod tests {
             "both consumers hold the shared transport, got {:?}",
             session.consumers
         );
-        assert!(session.n4mb_session.is_some(), "the transport is up");
+        assert!(
+            session.state == MbsSessionState::Active,
+            "the transport is up"
+        );
 
         // --- first TERMINATE: 204, and the transport stays up ---
         let rsp = post_ctx_update(
@@ -4102,7 +3967,7 @@ mod tests {
         assert_eq!(rsp.status, 204, "a consumer's departure is a 204");
         let session = stored_session(svc_id);
         assert!(
-            session.n4mb_session.is_some(),
+            session.state == MbsSessionState::Active,
             "the MB-UPF session must survive one consumer leaving: the others are still \
              receiving on it (TS 23.247 §7.2.1.4)"
         );
@@ -4127,7 +3992,7 @@ mod tests {
         .await;
         assert_eq!(rsp.status, 204);
         assert!(
-            stored_session(svc_id).n4mb_session.is_some(),
+            stored_session(svc_id).state == MbsSessionState::Active,
             "a repeated TERMINATE must not double-decrement and release a transport \
              smf-b still holds"
         );
@@ -4143,7 +4008,7 @@ mod tests {
         assert_eq!(rsp.status, 204);
         let session = stored_session(svc_id);
         assert!(
-            session.n4mb_session.is_none(),
+            session.state == MbsSessionState::Suspended,
             "the last consumer's departure releases the shared transport"
         );
         assert!(
@@ -4231,10 +4096,7 @@ mod tests {
     /// `MBS_DIS_REL_REQ` answers 204 with the transport UP, a repeated one from the same
     /// node changes nothing, and the second releases it.
     ///
-    /// `n4mb_session.is_some()` is the assertion that no Session Deletion was sent, as
-    /// in #295's test: `release_n4mb_transport` is the only path that sends one and it
-    /// clears the context either way, so a context still present is a release that did
-    /// not happen.
+    /// Released is `Suspended`, as in #295's test.
     #[tokio::test]
     async fn two_ran_nodes_share_delivery_and_only_the_last_release_tears_it_down() {
         let svc_id = [0xC3, 0x01, 0x01];
@@ -4255,7 +4117,10 @@ mod tests {
             "both RAN nodes receive this session's shared delivery, got {:?}",
             session.ran_nodes
         );
-        assert!(session.n4mb_session.is_some(), "the transport is up");
+        assert!(
+            session.state == MbsSessionState::Active,
+            "the transport is up"
+        );
 
         // --- the first RAN node releases: 204, and delivery continues ---
         let rsp = amf_leg(
@@ -4269,7 +4134,7 @@ mod tests {
         );
         let session = stored_session_plmn(svc_id, "208", "93");
         assert!(
-            session.n4mb_session.is_some(),
+            session.state == MbsSessionState::Active,
             "the MB-UPF session must survive one RAN node's release: the others are still \
              receiving on it (TS 23.247 §7.2.2.4 releases delivery toward ONE node)"
         );
@@ -4288,9 +4153,7 @@ mod tests {
         .await;
         assert_eq!(rsp.status, 204);
         assert!(
-            stored_session_plmn(svc_id, "208", "93")
-                .n4mb_session
-                .is_some(),
+            stored_session_plmn(svc_id, "208", "93").state == MbsSessionState::Active,
             "a repeated release must not double-decrement and tear down delivery gNB \
              000002 is still receiving"
         );
@@ -4304,7 +4167,7 @@ mod tests {
         assert_eq!(rsp.status, 204);
         let session = stored_session_plmn(svc_id, "208", "93");
         assert!(
-            session.n4mb_session.is_none(),
+            session.state == MbsSessionState::Suspended,
             "the last RAN node's release tears the shared transport down"
         );
         assert!(session.ran_nodes.is_empty(), "and leaves no node behind");
@@ -4347,9 +4210,7 @@ mod tests {
         .await;
         assert_eq!(rsp.status, 204);
         assert!(
-            stored_session_plmn(svc_id, "208", "93")
-                .n4mb_session
-                .is_none(),
+            stored_session_plmn(svc_id, "208", "93").state == MbsSessionState::Suspended,
             "one node, one release, transport gone"
         );
     }
@@ -4396,9 +4257,7 @@ mod tests {
         .await;
         assert_eq!(rsp.status, 204);
         assert!(
-            stored_session_plmn(svc_id, "208", "93")
-                .n4mb_session
-                .is_some(),
+            stored_session_plmn(svc_id, "208", "93").state == MbsSessionState::Active,
             "the last RAN node leaving must not delete the MB-UPF session an SMF consumer \
              is still using"
         );
@@ -4412,9 +4271,7 @@ mod tests {
         .await;
         assert_eq!(rsp.status, 204);
         assert!(
-            stored_session_plmn(svc_id, "208", "93")
-                .n4mb_session
-                .is_none(),
+            stored_session_plmn(svc_id, "208", "93").state == MbsSessionState::Suspended,
             "and once neither holds it, it goes"
         );
 
@@ -4446,9 +4303,7 @@ mod tests {
         .await;
         assert_eq!(rsp.status, 204);
         assert!(
-            stored_session_plmn(svc_id, "208", "93")
-                .n4mb_session
-                .is_some(),
+            stored_session_plmn(svc_id, "208", "93").state == MbsSessionState::Active,
             "the last SMF consumer leaving must not stop delivery a RAN node is still \
              receiving: #295's set alone would have released here"
         );
@@ -4460,9 +4315,7 @@ mod tests {
         .await;
         assert_eq!(rsp.status, 204);
         assert!(
-            stored_session_plmn(svc_id, "208", "93")
-                .n4mb_session
-                .is_none(),
+            stored_session_plmn(svc_id, "208", "93").state == MbsSessionState::Suspended,
             "and the RAN node's release is then the last holder's"
         );
     }
@@ -4488,7 +4341,7 @@ mod tests {
             "an untracked RAN node is not in the set: keying it on nothing would make \
              every such node the SAME holder"
         );
-        assert!(session.n4mb_session.is_some());
+        assert!(session.state == MbsSessionState::Active);
 
         let rel_no_ran_node = format!(
             r#"{{"nfcInstanceId":"amf-x","mbsSessionId":{{"tmgi":{{"mbsServiceId":"{svc}","plmnId":{{"mcc":"208","mnc":"93"}}}}}},"n2MbsSmInfo":{{"ngapIeType":"MBS_DIS_REL_REQ","ngapData":{{"contentId":"n2SmInfo"}}}}}}"#
@@ -4496,9 +4349,7 @@ mod tests {
         let rsp = amf_leg(rel_no_ran_node, rel_container_208_93(svc_id)).await;
         assert_eq!(rsp.status, 204);
         assert!(
-            stored_session_plmn(svc_id, "208", "93")
-                .n4mb_session
-                .is_none(),
+            stored_session_plmn(svc_id, "208", "93").state == MbsSessionState::Suspended,
             "with nothing tracked there is nothing to keep it up, which is the pre-#301 \
              behaviour"
         );
@@ -4542,7 +4393,7 @@ mod tests {
         .await;
         assert_eq!(rsp.status, 204);
         assert!(
-            stored_session(svc_id).n4mb_session.is_none(),
+            stored_session(svc_id).state == MbsSessionState::Suspended,
             "a consumer that STARTed three times still holds the transport once"
         );
 
@@ -4575,7 +4426,7 @@ mod tests {
         .await;
         assert_eq!(rsp.status, 204);
         assert!(
-            stored_session(anon_id).n4mb_session.is_none(),
+            stored_session(anon_id).state == MbsSessionState::Suspended,
             "with no trackable consumer the first TERMINATE releases, as before #295"
         );
     }
@@ -4584,7 +4435,7 @@ mod tests {
     #[tokio::test]
     async fn test_router_context_update_terminate_and_unknown() {
         let svc = seed_global_session([0xC0, 0x02, 0x02]);
-        // First Start so there is an N4mb context to release.
+        // First Start so there is a consumer to leave.
         let start = format!(
             r#"{{"nfcInstanceId":"smf-x","mbsSessionId":{{"tmgi":{{"mbsServiceId":"{svc}","plmnId":{{"mcc":"001","mnc":"01"}}}}}},"requestedAction":"START"}}"#
         );
@@ -4780,10 +4631,13 @@ mod tests {
             .unwrap()
             .session_find_by_tmgi(&tmgi)
             .expect("session");
-        let n4mb = session.n4mb_session.as_ref().expect("n4mb allocated");
-        assert_eq!(tnl.teid, n4mb.dl_teid);
-        assert_eq!(tnl.multicast_address, n4mb.ll_ssm_dst.unwrap().octets());
-        assert_eq!(tnl.source_address, n4mb.ll_ssm_src.unwrap().octets());
+        let transport = session
+            .n4mb_session
+            .and_then(|n| n.transport)
+            .expect("the MB-UPF's transport");
+        assert_eq!(tnl.teid, transport.c_teid);
+        assert_eq!(tnl.multicast_address, transport.ssm.group);
+        assert_eq!(tnl.source_address, transport.ssm.source);
         // One QoS flow derived from the session model (QFI 1 / 5QI 9 default).
         assert_eq!(decoded.qfis, vec![1]);
         // The whole part is the hand-derived §9.3.5.8 octets for these values.
@@ -4969,7 +4823,7 @@ mod tests {
         .await;
         assert_eq!(rsp.status, 204, "release → 204 (nothing to return)");
 
-        // The stored session's shared transport is gone.
+        // Nothing receives the stored session any more.
         let ctx = mbsmf_self();
         let tmgi = Tmgi {
             mbs_service_id: [0xC1, 0x02, 0x02],
@@ -4984,8 +4838,8 @@ mod tests {
             .session_find_by_tmgi(&tmgi)
             .expect("session still exists");
         assert!(
-            session.n4mb_session.is_none(),
-            "shared transport released by MBS_DIS_REL_REQ"
+            session.state == MbsSessionState::Suspended,
+            "suspended by the MBS_DIS_REL_REQ of its last node"
         );
     }
 
@@ -5301,16 +5155,13 @@ mod tests {
             .expect("response body is not JSON")
     }
 
-    /// #76 criterion 6: a missing mandatory `serviceType` is REFUSED, and the create
-    /// response carries a structured `ingressTunAddr`.
+    /// #76 criterion 6: a missing mandatory `serviceType` is REFUSED. #3107: without an
+    /// MB-UPF the create response names no ingress tunnel.
     ///
     /// `serviceType` used to be defaulted (`_ => Multicast`), so a request omitting a
     /// mandatory IE succeeded and silently became a multicast session.
-    /// `ingressTunAddr` used to be `format!("{:#010x}", gtp_teid)` — a hex TEID
-    /// string where TS 29.571 declares an ARRAY of `TunnelAddress`, i.e. the one
-    /// member a consumer needs in order to send traffic anywhere was unparseable.
     #[tokio::test]
-    async fn create_refuses_a_missing_service_type_and_answers_a_structured_ingress_address() {
+    async fn create_refuses_a_missing_service_type_and_names_no_tunnel_without_an_mb_upf() {
         mbsmf_context_init(256);
 
         let resp = post_create(serde_json::json!({ "mbsSession": {} })).await;
@@ -5326,23 +5177,9 @@ mod tests {
         .await;
         assert_eq!(resp.status, 201);
         let body = rsp_json(&resp);
-        let addrs = body["mbsSession"]["ingressTunAddr"]
-            .as_array()
-            .expect("ingressTunAddr is an ARRAY of TunnelAddress, minItems 1");
-        assert_eq!(addrs.len(), 1);
-        assert!(
-            addrs[0]["ipv4Addr"].as_str().is_some(),
-            "TunnelAddress is anyOf[ipv4Addr, ipv6Addr], got {}",
-            addrs[0]
-        );
-        assert!(
-            addrs[0]["portNumber"].as_u64().is_some(),
-            "portNumber is REQUIRED in TunnelAddress, got {}",
-            addrs[0]
-        );
-        assert!(
-            !addrs[0].is_string(),
-            "the hex-TEID-string form is what this replaces"
+        assert_eq!(
+            body["mbsSession"]["ingressTunAddr"],
+            serde_json::json!(null)
         );
     }
 
@@ -6148,7 +5985,7 @@ mod tmgi_session_owner_tests_1863 {
             .is_none());
     }
 
-    /// #1944: the debug routes (`/activate`, `/members*`) are the session
+    /// #1944: the debug routes (`/members*`) are the session
     /// creator's only. Another NF and an anonymous caller get 403, and the
     /// membership is unchanged; the creator joins and removes a UE. The
     /// handlers are called directly: the routes need `MBSMF_DEBUG_ROUTES`,
@@ -6156,10 +5993,9 @@ mod tmgi_session_owner_tests_1863 {
     ///
     /// REVERT-VERIFIED: without the check in `handle_member_join`, NEF-B's join
     /// is 201; without it in `handle_member_leave`, NEF-B's leave removes
-    /// NEF-A's UE (204); without it in `handle_mbs_session_activate`, NEF-B's
-    /// activate is not refused 403.
+    /// NEF-A's UE (204).
     #[tokio::test]
-    async fn debug_route_members_and_activate_are_the_creators_only_1944() {
+    async fn debug_route_members_are_the_creators_only_1944() {
         mbsmf_context_init(256);
         let tmgi = allocate(NEF_A, 1).await.remove(0);
         let rsp = mbsmf_sbi_request_handler(as_nf(
@@ -6224,14 +6060,6 @@ mod tmgi_session_owner_tests_1863 {
         let rsp = handle_member_leave(&id, "imsi-001010000019440", &leave(NEF_B)).await;
         assert_eq!(rsp.status, 403, "{:?}", rsp.http.content);
         assert_eq!(members(), 1, "NEF-B cannot remove NEF-A's UE");
-        let activate = as_nf(
-            SbiRequest::post(format!("/nmbsmf-mbssession/v1/mbs-sessions/{id}/activate")),
-            NEF_B,
-        );
-        assert_eq!(
-            handle_mbs_session_activate(&id, &activate).await.status,
-            403
-        );
         let rsp = handle_member_leave(&id, "imsi-001010000019440", &leave(NEF_A)).await;
         assert_eq!(rsp.status, 204, "{:?}", rsp.http.content);
         assert_eq!(members(), 0);

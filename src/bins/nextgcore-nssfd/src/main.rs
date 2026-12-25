@@ -30,6 +30,9 @@ mod availability;
 mod availability_tests;
 mod context;
 mod event;
+mod home_nssf;
+#[cfg(test)]
+mod home_nssf_tests;
 mod metrics;
 mod nnrf_handler;
 mod nnssf_build;
@@ -292,6 +295,39 @@ struct NssfSection {
     /// Per-home-PLMN S-NSSAI restrictions emitted as `restrictedSnssaiList`
     /// (TS 29.531 §6.2.6.2.5). Absent => no restrictions (default-allow).
     snssai_restrictions: Option<Vec<SnssaiRestrictionYaml>>,
+    /// Where the NSSFs of home PLMNs are (TS 23.502 §4.3.2.2.3.3 step 2). A home PLMN
+    /// that is not here is looked up in the NRF.
+    home_nssf: Option<Vec<HomeNssfYaml>>,
+}
+
+/// One NSSF of a home PLMN: `nssf.home_nssf[]`. Those of the same PLMN are tried in order.
+#[derive(Debug, Default, Deserialize)]
+struct HomeNssfYaml {
+    home_plmn: PlmnYaml,
+    uri: String,
+}
+
+/// Resolve `nssf.home_nssf`. An entry that cannot be used fails the start.
+fn home_nssfs_from_yaml(
+    list: &[HomeNssfYaml],
+) -> Result<Vec<(context::PlmnId, (String, u16))>, String> {
+    let resolve = |(i, entry): (usize, &HomeNssfYaml)| {
+        let at = format!("nssf.home_nssf[{i}]");
+        let plmn = home_plmn_from_yaml(&at, &entry.home_plmn)?;
+        let address = home_nssf::configured_address(&entry.uri)
+            .ok_or_else(|| format!("{at}.uri is not http(s)://host[:port]"))?;
+        Ok((plmn, address))
+    };
+    list.iter().enumerate().map(resolve).collect()
+}
+
+/// The `home_plmn` of the entry `at`: digits, written as strings (#2115).
+fn home_plmn_from_yaml(at: &str, plmn: &PlmnYaml) -> Result<context::PlmnId, String> {
+    use nextgcore_core::plmn::{config_digits, PlmnPart};
+    let field = |part: PlmnPart| format!("{at}.home_plmn.{}", part.key());
+    let mcc = config_digits(&field(PlmnPart::Mcc), PlmnPart::Mcc, &plmn.mcc)?;
+    let mnc = config_digits(&field(PlmnPart::Mnc), PlmnPart::Mnc, &plmn.mnc)?;
+    Ok(context::PlmnId::new(&mcc, &mnc))
 }
 
 /// Per-home-PLMN S-NSSAI restriction: `nssf.snssai_restrictions[]`
@@ -330,16 +366,11 @@ struct PlmnYaml {
 fn snssai_restrictions_from_yaml(
     list: &[SnssaiRestrictionYaml],
 ) -> Result<Vec<(context::PlmnId, Vec<context::SNssai>)>, String> {
-    use nextgcore_core::plmn::{config_digits, PlmnPart};
     list.iter()
         .enumerate()
         .map(|(i, r)| {
-            let field =
-                |part: PlmnPart| format!("nssf.snssai_restrictions[{i}].home_plmn.{}", part.key());
-            let mcc = config_digits(&field(PlmnPart::Mcc), PlmnPart::Mcc, &r.home_plmn.mcc)?;
-            let mnc = config_digits(&field(PlmnPart::Mnc), PlmnPart::Mnc, &r.home_plmn.mnc)?;
             Ok((
-                context::PlmnId::new(&mcc, &mnc),
+                home_plmn_from_yaml(&format!("nssf.snssai_restrictions[{i}]"), &r.home_plmn)?,
                 r.restricted.iter().map(snssai_from_yaml).collect(),
             ))
         })
@@ -514,6 +545,15 @@ async fn main() -> Result<()> {
                             log::info!(
                                 "per-home-PLMN S-NSSAI restrictions configured: {installed} PLMN(s)"
                             );
+                        }
+                        // #2982: the NSSFs of home PLMNs.
+                        if let Some(list) = nssf.home_nssf {
+                            let nssfs = home_nssfs_from_yaml(&list)
+                                .map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
+                            log::info!("home NSSFs configured: {}", nssfs.len());
+                            if let Ok(ctx) = nssf_self().read() {
+                                ctx.set_home_nssfs(nssfs);
+                            }
                         }
                         // #93: VPLMN->HPLMN S-NSSAI mapping for the
                         // pdn-connection scenario (TS 29.531 §5.2.2.2.5).
@@ -762,11 +802,6 @@ async fn main() -> Result<()> {
             .await;
         }
         Err(e) => log::warn!("NRF registration not attempted (will operate without NRF): {e}"),
-    }
-
-    // Discover H-NSSF instances from NRF
-    if let Err(e) = discover_nf_from_nrf("NSSF", "nnssf-nsselection").await {
-        log::warn!("H-NSSF discovery failed (will retry on demand): {e}");
     }
 
     log::info!("NextGCore NSSF ready");
@@ -1391,6 +1426,7 @@ mod refusal {
     pub const RESTRICTED_FOR_HOME_PLMN: &str = "restricted_for_home_plmn";
     pub const UNAVAILABLE_IN_TA: &str = "unavailable_in_ta";
     pub const NO_NSI_FOR_SNSSAI: &str = "no_nsi_for_snssai";
+    pub const REFUSED_BY_HOME_NSSF: &str = "refused_by_home_nssf";
     pub const NO_SNSSAI_MAPPING: &str = "no_snssai_mapping";
 }
 
@@ -2265,9 +2301,8 @@ async fn handle_ns_selection_pdu_session(
     // Both checks answer 403 SNSSAI_NOT_SUPPORTED (§5.2.2.2.3 step 2b) rather
     // than a 200 with the member withheld. Step 2a names the NRF of the selected
     // slice instance as what the 200 carries, so withholding `allowedNssaiList`
-    // while still returning `nsiInformation` leaves the refusal invisible: the
-    // in-tree consumer of this response, `nssf_nnssf_nsselection_handle_get_from_hnssf`,
-    // reads `nrfId` / `nsiId` and never looks at the allowed list.
+    // while still returning `nsiInformation` leaves the refusal invisible: a
+    // consumer such as `home_nssf::query` never looks at the allowed list.
     //
     // Snapshot the availability data into OWNED values and drop the read-lock
     // BEFORE the async subscription read (DANGER-ZONES B1).
@@ -2331,95 +2366,79 @@ async fn handle_ns_selection_pdu_session(
     }
 
     // Call the real NS selection handler
-    let result = nnssf_handler::nssf_nnssf_nsselection_handle_get_from_amf_or_vnssf(0, &param);
-
-    match result {
-        nnssf_handler::NsSelectionResult::Success(info) => {
-            let mut allowed_item = serde_json::json!({
-                "allowedSnssai": context::snssai_to_json(&snssai)
-            });
-            if let Some(ref hs) = param.home_snssai {
-                allowed_item["mappedHomeSnssai"] = context::snssai_to_json(hs);
-            }
-            // nssfd-04: the allowed S-NSSAI echoes the requested S-NSSAI only,
-            // never the full NSI catalogue.
-            let mut response = serde_json::json!({
-                "supportedFeatures": "1",
-                "allowedNssaiList": [{
-                    "allowedSnssaiList": [allowed_item],
-                    // SliceInfoForPDUSession carries no accessType, so this is
-                    // the documented default rather than a derived value; see
-                    // DEFAULT_ACCESS_TYPE.
-                    "accessType": DEFAULT_ACCESS_TYPE
-                }]
-            });
-
-            // nsiInformation is the spec response attribute for the PDU
-            // session scenario; nsiInformationList is kept for back-compat.
-            if let Some(nsi_info) = info.nsi_information {
-                response["nsiInformation"] = serde_json::json!({
-                    "nrfId": nsi_info.nrf_id,
-                    "nsiId": nsi_info.nsi_id
-                });
-                response["nsiInformationList"] = serde_json::json!([{
-                    "nrfId": nsi_info.nrf_id,
-                    "nsiId": nsi_info.nsi_id
-                }]);
-            }
-
-            SbiResponse::with_status(200)
-                .with_json_body(&response)
-                .unwrap_or_else(|_| SbiResponse::with_status(200))
-        }
-        nnssf_handler::NsSelectionResult::NeedHnssf(home_id) => {
-            // Query H-NSSF via SBI client
-            log::info!("NS Selection requires H-NSSF query (home_id={home_id})");
-
-            match send_hnssf_query(home_id, &param).await {
-                Ok(nsi_info) => SbiResponse::with_status(200)
-                    .with_json_body(&serde_json::json!({
-                        "nsiInformation": {
-                            "nrfId": nsi_info.nrf_id,
-                            "nsiId": nsi_info.nsi_id
-                        },
-                        "nsiInformationList": [{
-                            "nrfId": nsi_info.nrf_id,
-                            "nsiId": nsi_info.nsi_id
-                        }],
-                        "supportedFeatures": "1"
-                    }))
-                    .unwrap_or_else(|_| SbiResponse::with_status(200)),
-                Err(e) => {
-                    log::warn!("H-NSSF query failed: {e}");
-                    problem_details(
-                        500,
-                        "Internal Server Error",
-                        &format!("H-NSSF query failed: {e}"),
-                        Some("H_NSSF_UNAVAILABLE"),
-                    )
+    let nsi_information =
+        match nnssf_handler::nssf_nnssf_nsselection_handle_get_from_amf_or_vnssf(0, &param) {
+            nnssf_handler::NsSelectionResult::Success(info) => info.nsi_information,
+            nnssf_handler::NsSelectionResult::NeedHnssf(plmn, home) => {
+                match home_nssf::query(&param, &plmn, &home).await {
+                    Ok(info) => Some(info),
+                    Err(home_nssf::HomeNssfError::SnssaiNotSupported) => {
+                        return snssai_not_supported(
+                            refusal::REFUSED_BY_HOME_NSSF,
+                            "The home PLMN has no slice instance for the home S-NSSAI",
+                        )
+                    }
+                    Err(home_nssf::HomeNssfError::Failed(e)) => {
+                        log::warn!("No slice information of the home PLMN: {e}");
+                        return problem_details(
+                            504,
+                            "Gateway Timeout",
+                            &format!("No slice information of the home PLMN: {e}"),
+                            Some("TARGET_NF_NOT_REACHABLE"),
+                        );
+                    }
                 }
             }
-        }
-        nnssf_handler::NsSelectionResult::Error(status, msg) => {
-            log::warn!("NS Selection error: {status} - {msg}");
-            // The handler's only 403 is "no NSI for this S-NSSAI" -- step 2b of
-            // §5.2.2.2.3 -- so it is counted with the other refusals.
-            if status == 403 {
-                return snssai_not_supported(refusal::NO_NSI_FOR_SNSSAI, &msg);
+            nnssf_handler::NsSelectionResult::Error(status, msg) => {
+                log::warn!("NS Selection error: {status} - {msg}");
+                // The handler's only 403 is "no NSI for this S-NSSAI" -- step 2b of
+                // §5.2.2.2.3 -- so it is counted with the other refusals.
+                if status == 403 {
+                    return snssai_not_supported(refusal::NO_NSI_FOR_SNSSAI, &msg);
+                }
+                let title = match status {
+                    400 => "Bad Request",
+                    403 => "Forbidden",
+                    404 => "Not Found",
+                    _ => "Error",
+                };
+                let cause = match status {
+                    403 => Some("SNSSAI_NOT_SUPPORTED"),
+                    _ => None,
+                };
+                return problem_details(status, title, &msg, cause);
             }
-            let title = match status {
-                400 => "Bad Request",
-                403 => "Forbidden",
-                404 => "Not Found",
-                _ => "Error",
-            };
-            let cause = match status {
-                403 => Some("SNSSAI_NOT_SUPPORTED"),
-                _ => None,
-            };
-            problem_details(status, title, &msg, cause)
-        }
+        };
+
+    let mut allowed_item = serde_json::json!({
+        "allowedSnssai": context::snssai_to_json(&snssai)
+    });
+    if let Some(ref hs) = param.home_snssai {
+        allowed_item["mappedHomeSnssai"] = context::snssai_to_json(hs);
     }
+    // nssfd-04: the allowed S-NSSAI echoes the requested S-NSSAI only,
+    // never the full NSI catalogue.
+    let mut response = serde_json::json!({
+        "supportedFeatures": "1",
+        "allowedNssaiList": [{
+            "allowedSnssaiList": [allowed_item],
+            // SliceInfoForPDUSession carries no accessType, so this is
+            // the documented default rather than a derived value; see
+            // DEFAULT_ACCESS_TYPE.
+            "accessType": DEFAULT_ACCESS_TYPE
+        }]
+    });
+
+    // nsiInformation is the spec response attribute for the PDU
+    // session scenario; nsiInformationList is kept for back-compat.
+    if let Some(nsi_info) = nsi_information {
+        response["nsiInformation"] = serde_json::json!(nsi_info);
+        response["nsiInformationList"] = serde_json::json!([nsi_info]);
+    }
+
+    SbiResponse::with_status(200)
+        .with_json_body(&response)
+        .unwrap_or_else(|_| SbiResponse::with_status(200))
 }
 
 // ---------------------------------------------------------------------------
@@ -3340,137 +3359,9 @@ async fn handle_subscription_patch(subscription_id: &str, request: &SbiRequest) 
 }
 
 // ---------------------------------------------------------------------------
-// H-NSSF / NRF interaction
+// NRF interaction
 // ---------------------------------------------------------------------------
 
-/// Build the H-NSSF `Nnssf_NSSelection` GET path for a home-routed query.
-///
-/// Extracted from [`send_hnssf_query`] so the emitted `roamingIndication` is
-/// assertable without a network: the value on the wire is what TS 29.531
-/// §6.1.6.3.3 constrains, and it was previously the non-normative `HOME_ROUTED`
-/// with no test able to see it (#93).
-fn build_hnssf_query_path(param: &nnssf_handler::NsSelectionParam) -> String {
-    // #1660: every value is percent-encoded (RFC 3986 query component). The JSON
-    // slice-info value carries `{`, `"` and `:`, which no URI may hold raw, so
-    // before this the client refused the URI ("invalid uri character") and the
-    // query never left the process.
-    use nextgcore_sbi::uri_encode::encode_query_value;
-    let mut query_parts = vec![format!(
-        "nf-type={}",
-        encode_query_value(param.nf_type.as_deref().unwrap_or("AMF"))
-    )];
-    if let Some(ref nf_id) = param.nf_id {
-        query_parts.push(format!("nf-id={}", encode_query_value(nf_id)));
-    }
-    if let Some(ref snssai) = param.slice_info_for_pdu_session.snssai {
-        // TS 29.531 §6.1.6.3.3: the normative token. This emitted the
-        // non-normative `HOME_ROUTED`, which a strict H-NSSF would reject as
-        // outside the RoamingIndication enumeration (#93).
-        let mut si = serde_json::json!({
-            "sNssai": {"sst": snssai.sst},
-            "roamingIndication": ROAMING_HOME_ROUTED
-        });
-        if let Some(sd) = snssai.sd {
-            si["sNssai"]["sd"] = serde_json::json!(format!("{:06x}", sd));
-        }
-        query_parts.push(format!(
-            "slice-info-request-for-pdu-session={}",
-            encode_query_value(&si.to_string())
-        ));
-    }
-    format!(
-        "/nnssf-nsselection/v2/network-slice-information?{}",
-        query_parts.join("&")
-    )
-}
-
-/// Query H-NSSF for home network slice info (B24.2)
-async fn send_hnssf_query(
-    home_id: u64,
-    param: &nnssf_handler::NsSelectionParam,
-) -> Result<nnssf_handler::NsiInformation, String> {
-    let sbi_ctx = nextgcore_sbi::context::global_context();
-
-    // Find NSSF instances for H-NSSF query
-    let nssf_instances = sbi_ctx
-        .find_nf_instances_by_service(nextgcore_sbi::types::SbiServiceType::NnssfNsselection)
-        .await;
-
-    let nssf_instance = nssf_instances
-        .first()
-        .ok_or_else(|| "No H-NSSF instance available for nnssf-nsselection service".to_string())?;
-
-    let nssf_service = nssf_instance
-        .find_service(nextgcore_sbi::types::SbiServiceType::NnssfNsselection)
-        .ok_or("H-NSSF instance has no nnssf-nsselection service")?;
-
-    let host = nssf_service
-        .fqdn
-        .as_deref()
-        .or(nssf_instance.fqdn.as_deref())
-        .or(nssf_service.ip_addresses.first().map(|s| s.as_str()))
-        .or(nssf_instance.ipv4_addresses.first().map(|s| s.as_str()))
-        .or(nssf_instance.ipv6_addresses.first().map(|s| s.as_str()))
-        .ok_or("No H-NSSF endpoint address available")?;
-    let port = nssf_service.port;
-
-    // #1660: the H-NSSF is an NSSF producer like any other: the query carries the
-    // NRF-issued token scoped to NSSF, or an OAuth2-required H-NSSF answers 401.
-    let client = peer_client(host, port, NfType::Nssf).await;
-
-    let path = build_hnssf_query_path(param);
-
-    log::debug!("Sending H-NSSF query: GET {path}");
-
-    let response = client
-        .get(&path)
-        .await
-        .map_err(|e| format!("H-NSSF request failed: {e}"))?;
-
-    if response.status != 200 {
-        return Err(format!("H-NSSF returned status {}", response.status));
-    }
-
-    let body = response.http.content.ok_or("Empty H-NSSF response body")?;
-    let json: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("Invalid H-NSSF response JSON: {e}"))?;
-
-    // Extract NSI information from response (spec attribute first, then the
-    // legacy list form)
-    let nsi_info = json
-        .get("nsiInformation")
-        .or_else(|| {
-            json.get("nsiInformationList")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first())
-        })
-        .ok_or("No nsiInformation in H-NSSF response")?;
-
-    let nrf_id = nsi_info
-        .get("nrfId")
-        .and_then(|v| v.as_str())
-        .ok_or("No nrfId in H-NSSF response")?;
-    let nsi_id = nsi_info
-        .get("nsiId")
-        .and_then(|v| v.as_str())
-        .ok_or("No nsiId in H-NSSF response")?;
-
-    // Store in home context
-    let ctx = nssf_self();
-    if let Ok(context) = ctx.read() {
-        if let Some(mut home) = context.home_find_by_id(home_id) {
-            home.set_nrf_info(nrf_id, nsi_id);
-            context.home_update(&home);
-        }
-    }
-
-    Ok(nnssf_handler::NsiInformation {
-        nrf_id: nrf_id.to_string(),
-        nsi_id: nsi_id.to_string(),
-    })
-}
-
-/// Parse host and port from a URI string
 fn parse_host_port(uri: &str) -> Option<(String, u16)> {
     let without_scheme = uri
         .strip_prefix("https://")
@@ -3651,112 +3542,6 @@ async fn register_with_nrf(
             response.status
         )),
     }
-}
-
-/// Discover NF services from NRF (B24.3)
-async fn discover_nf_from_nrf(target_nf_type: &str, service_name: &str) -> Result<(), String> {
-    let sbi_ctx = nextgcore_sbi::context::global_context();
-
-    let nrf_uri = sbi_ctx.get_nrf_uri().await;
-    let nrf_uri = match nrf_uri {
-        Some(uri) => uri,
-        None => return Ok(()),
-    };
-
-    let (nrf_host, nrf_port) = parse_host_port(&nrf_uri).ok_or("Invalid NRF URI")?;
-
-    let client = sbi_ctx.get_client(&nrf_host, nrf_port).await;
-
-    let path = format!(
-        "/nnrf-disc/v1/nf-instances?target-nf-type={target_nf_type}&requester-nf-type=NSSF&service-names={service_name}"
-    );
-
-    let response = client
-        .get(&path)
-        .await
-        .map_err(|e| format!("NRF discovery failed: {e}"))?;
-
-    if response.status != 200 {
-        return Err(format!("NRF discovery returned status {}", response.status));
-    }
-
-    let body = response
-        .http
-        .content
-        .ok_or("Empty NRF discovery response")?;
-    let json: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("Invalid NRF discovery response: {e}"))?;
-
-    // #235: the SearchResult's validityPeriod bounds how long these profiles may
-    // be selected; without it a cached peer was chosen for the process lifetime.
-    let validity = nextgcore_sbi::context::search_result_validity(&json);
-
-    // #664: the answer REPLACES the cached profiles of the target type.
-    let mut fresh: Vec<nextgcore_sbi::context::NfInstance> = Vec::new();
-    if let Some(nf_instances) = json.get("nfInstances").and_then(|v| v.as_array()) {
-        for nf_json in nf_instances {
-            let nf_id = nf_json
-                .get("nfInstanceId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            let nf_type_str = nf_json.get("nfType").and_then(|v| v.as_str()).unwrap_or("");
-
-            let nf_type = match nf_type_str {
-                "NSSF" => nextgcore_sbi::types::NfType::Nssf,
-                "NRF" => nextgcore_sbi::types::NfType::Nrf,
-                "AMF" => nextgcore_sbi::types::NfType::Amf,
-                _ => continue,
-            };
-
-            let mut instance = nextgcore_sbi::context::NfInstance::new(nf_id, nf_type);
-
-            // #1324: IPv4, IPv6 and FQDN alike.
-            nextgcore_sbi::nf_addressing::read_instance_addresses(&mut instance, nf_json);
-
-            if let Some(services) = nf_json.get("nfServices").and_then(|v| v.as_array()) {
-                for svc_json in services {
-                    let svc_name = svc_json
-                        .get("serviceName")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    if let Some(svc_type) =
-                        nextgcore_sbi::types::SbiServiceType::from_name(svc_name)
-                    {
-                        let mut svc = nextgcore_sbi::context::NfService::new(svc_name, svc_type);
-                        nextgcore_sbi::nf_addressing::read_service_addresses(&mut svc, svc_json);
-                        instance.add_service(svc);
-                    }
-                }
-            }
-
-            log::info!(
-                "Discovered {nf_type_str} instance: {nf_id} (valid for {}s)",
-                validity.as_secs()
-            );
-            fresh.push(instance);
-        }
-    }
-    match nextgcore_sbi::types::NfType::from_name(target_nf_type) {
-        Some(target) => {
-            let (mine, other): (Vec<_>, Vec<_>) =
-                fresh.into_iter().partition(|i| i.nf_type == target);
-            sbi_ctx.replace_nf_instances(target, mine, validity).await;
-            for instance in other {
-                sbi_ctx
-                    .add_nf_instance_with_validity(instance, validity)
-                    .await;
-            }
-        }
-        None => {
-            for instance in fresh {
-                sbi_ctx
-                    .add_nf_instance_with_validity(instance, validity)
-                    .await;
-            }
-        }
-    }
-
-    Ok(())
 }
 
 /// Initialize logging based on command line arguments
@@ -5848,7 +5633,7 @@ nssf:
     /// Pins the value on the wire, which is what TS 29.531 §6.1.6.3.3
     /// constrains. Before #93 this emitted `HOME_ROUTED`, and no test could see
     /// it because the string was built inline inside the async send path — the
-    /// reason `build_hnssf_query_path` was extracted.
+    /// reason `home_nssf::query_path` is a function of its own.
     #[test]
     fn outbound_hnssf_query_emits_the_normative_roaming_token() {
         let mut param = nnssf_handler::NsSelectionParam {
@@ -5857,9 +5642,8 @@ nssf:
             ..Default::default()
         };
         param.slice_info_for_pdu_session.presence = true;
-        param.slice_info_for_pdu_session.snssai = Some(context::SNssai::new(1, Some(0x0000AB)));
 
-        let wire = build_hnssf_query_path(&param);
+        let wire = home_nssf::query_path(&param, &context::SNssai::new(1, Some(0x0000AB)));
         // #1660: the URI is percent-encoded, as the H-NSSF's server decodes it.
         let path = nextgcore_sbi::uri_encode::decode_query_value(&wire);
         assert!(
@@ -5883,53 +5667,42 @@ nssf:
         );
     }
 
-    /// #1660: an H-NSSF stand-in on `port` for [`send_hnssf_query`]'s tests, found
-    /// the way the query finds it: an NSSF instance with an `nnssf-nsselection`
-    /// service in the SBI context. Any other NSSF instance is removed first, so
-    /// the query cannot pick a sibling's.
-    async fn hnssf_instance_1660(id: &str, port: u16) {
-        use nextgcore_sbi::context::{NfInstance, NfService};
-        use nextgcore_sbi::types::SbiServiceType;
-        let sbi_ctx = nextgcore_sbi::context::global_context();
-        for inst in sbi_ctx.find_nf_instances_by_type(NfType::Nssf).await {
-            sbi_ctx.remove_nf_instance(&inst.id).await;
-        }
-        let mut instance = NfInstance::new(id, NfType::Nssf);
-        instance.ipv4_addresses.push("127.0.0.1".to_string());
-        let mut svc = NfService::new("nnssf-nsselection", SbiServiceType::NnssfNsselection);
-        svc.port = port;
-        instance.add_service(svc);
-        sbi_ctx
-            .add_nf_instance_with_validity(instance, Duration::from_secs(3600))
-            .await;
-    }
-
-    /// #1660: a home-routed NSSelection that needs the H-NSSF: one home entry, and
-    /// the parameters that name it.
-    fn hnssf_home_1660(sst: u8) -> (u64, nnssf_handler::NsSelectionParam) {
-        let home_id = with_nssf_context(|c| {
-            c.home_add(
-                &context::PlmnId::new("001", "01"),
-                &context::SNssai::new(sst, None),
-            )
-            .expect("home added")
-            .id
+    /// #1660: an H-NSSF stand-in on `port`, configured for the home PLMN 001-01, and the
+    /// parameters of a home-routed NSSelection for a slice of that PLMN.
+    fn hnssf_1660(sst: u8, port: u16) -> nnssf_handler::NsSelectionParam {
+        let plmn = context::PlmnId::new("001", "01");
+        with_nssf_context(|c| {
+            c.set_home_nssfs(vec![(plmn.clone(), ("127.0.0.1".to_string(), port))])
         })
         .expect("context available");
-        let mut param = nnssf_handler::NsSelectionParam {
+        nnssf_handler::NsSelectionParam {
             nf_id: Some("vnssf-1660".to_string()),
             nf_type: Some("NSSF".to_string()),
+            home_plmn_id: Some(plmn),
+            home_snssai: Some(context::SNssai::new(sst, None)),
             ..Default::default()
-        };
-        param.slice_info_for_pdu_session.presence = true;
-        param.slice_info_for_pdu_session.snssai = Some(context::SNssai::new(sst, None));
-        (home_id, param)
+        }
     }
 
-    fn home_nrf_1660(home_id: u64) -> Option<String> {
-        with_nssf_context(|c| c.home_find_by_id(home_id))
+    async fn ask_1660(
+        param: &nnssf_handler::NsSelectionParam,
+    ) -> Result<home_nssf::NsiInformation, home_nssf::HomeNssfError> {
+        let (plmn, snssai) = (param.home_plmn_id.as_ref(), param.home_snssai.as_ref());
+        home_nssf::query(param, plmn.expect("plmn"), snssai.expect("snssai")).await
+    }
+
+    fn home_nrf_1660(param: &nnssf_handler::NsSelectionParam) -> Option<String> {
+        let (plmn, snssai) = (param.home_plmn_id.as_ref()?, param.home_snssai.as_ref()?);
+        with_nssf_context(|c| c.home_answer(plmn, snssai))
             .flatten()
-            .and_then(|home| home.nrf_id)
+            .map(|info| info.nrf_id)
+    }
+
+    fn failure_1660<T: std::fmt::Debug>(outcome: Result<T, home_nssf::HomeNssfError>) -> String {
+        match outcome {
+            Err(home_nssf::HomeNssfError::Failed(e)) => e,
+            other => panic!("the query must fail: {other:?}"),
+        }
     }
 
     /// #1660, TS 33.501 §13.4.1.1.2 and TS 29.500 §6.7.3: the H-NSSF NSSelection
@@ -5939,8 +5712,8 @@ nssf:
     /// request is one that passed it. The same query with no outbound OAuth2 client
     /// is refused 401 and stores nothing, which shows that the gate is live.
     ///
-    /// REVERT-VERIFIED: with `send_hnssf_query` back on the token-less
-    /// `get_client`, the tokened query fails "H-NSSF returned status 401" here.
+    /// REVERT-VERIFIED: with `home_nssf::query` back on the token-less
+    /// `get_client`, the tokened query fails "the home NSSF answered 401" here.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)] // std test guard held across .await to serialize process-global state
     async fn the_hnssf_query_passes_an_oauth2_required_hnssf_1660() {
@@ -5960,32 +5733,27 @@ nssf:
                 .expect("json")
         })
         .await;
-        hnssf_instance_1660("hnssf-1660", hnssf_port).await;
-        let (home_id, param) = hnssf_home_1660(16);
+        let param = hnssf_1660(16, hnssf_port);
 
-        let bare = send_hnssf_query(home_id, &param).await;
-        let bare_stored = home_nrf_1660(home_id);
+        let bare = ask_1660(&param).await;
+        let bare_stored = home_nrf_1660(&param);
         *OAUTH2_CLIENT_TEST_OVERRIDE
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(stand_in::oauth2_client_for(nrf_port, NfType::Nssf));
-        let tokened = send_hnssf_query(home_id, &param).await;
+        let tokened = ask_1660(&param).await;
         *OAUTH2_CLIENT_TEST_OVERRIDE
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        let tokened_stored = home_nrf_1660(home_id);
-        nextgcore_sbi::context::global_context()
-            .remove_nf_instance("hnssf-1660")
-            .await;
-        with_nssf_context(|c| c.home_remove_all());
+        let tokened_stored = home_nrf_1660(&param);
         hnssf.stop().await.expect("stop");
 
-        let bare_err = bare.expect_err("a bare query is refused");
+        let bare_err = failure_1660(bare);
         assert!(bare_err.contains("401"), "the gate's 401: {bare_err}");
         assert_eq!(bare_stored, None, "a refused query stores nothing");
         let nsi = tokened.expect("the tokened query is served");
         assert_eq!(nsi.nrf_id, "http://nrf-home-1660:7777");
-        assert_eq!(nsi.nsi_id, "nsi-home-1660");
+        assert_eq!(nsi.nsi_id.as_deref(), Some("nsi-home-1660"));
         assert_eq!(
             tokened_stored.as_deref(),
             Some("http://nrf-home-1660:7777"),
@@ -6008,8 +5776,8 @@ nssf:
     /// percent-encoded slice-info value and answers from its own NSI for the
     /// S-NSSAI. Without the token the listener refuses with 401.
     ///
-    /// REVERT-VERIFIED: with `send_hnssf_query` back on `get_client`, the tokened
-    /// query fails "H-NSSF returned status 401"; with the slice-info value sent
+    /// REVERT-VERIFIED: with `home_nssf::query` back on `get_client`, the tokened
+    /// query fails "the home NSSF answered 401"; with the slice-info value sent
     /// unencoded, the query fails "invalid uri character" before it is sent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)] // std test guard held across .await to serialize process-global state
@@ -6023,29 +5791,22 @@ nssf:
             start_nssf_server_oauth2(stand_in::jwks_for(&sk, stand_in::TEST_NRF_KID)).await;
         with_nssf_context(|c| c.nsi_add("http://nrf-home-1660b:7777", 18, None))
             .expect("context available");
-        hnssf_instance_1660("hnssf-1660-real", hnssf_port).await;
-        let (home_id, param) = hnssf_home_1660(18);
+        let param = hnssf_1660(18, hnssf_port);
 
-        let bare = send_hnssf_query(home_id, &param).await;
+        let bare = ask_1660(&param).await;
         *OAUTH2_CLIENT_TEST_OVERRIDE
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(stand_in::oauth2_client_for(nrf_port, NfType::Nssf));
-        let tokened = send_hnssf_query(home_id, &param).await;
+        let tokened = ask_1660(&param).await;
         *OAUTH2_CLIENT_TEST_OVERRIDE
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        let stored = home_nrf_1660(home_id);
-        nextgcore_sbi::context::global_context()
-            .remove_nf_instance("hnssf-1660-real")
-            .await;
-        with_nssf_context(|c| {
-            c.nsi_remove_all();
-            c.home_remove_all();
-        });
+        let stored = home_nrf_1660(&param);
+        with_nssf_context(|c| c.nsi_remove_all());
         hnssf.stop().await.expect("stop");
 
-        let bare_err = bare.expect_err("a bare query is refused");
+        let bare_err = failure_1660(bare);
         assert!(bare_err.contains("401"), "the gate's 401: {bare_err}");
         let nsi = tokened.expect("the real H-NSSF serves the tokened query");
         assert_eq!(nsi.nrf_id, "http://nrf-home-1660b:7777");
@@ -6057,7 +5818,7 @@ nssf:
     /// bare. The caller gets the token error rather than a 401, the H-NSSF serves
     /// nothing, and the home entry learns no NRF.
     ///
-    /// REVERT-VERIFIED: with `send_hnssf_query` back on `get_client`, the error is
+    /// REVERT-VERIFIED: with `home_nssf::query` back on `get_client`, the error is
     /// the H-NSSF's 401 instead ("the token error").
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)] // std test guard held across .await to serialize process-global state
@@ -6068,27 +5829,22 @@ nssf:
         let sk = nextgcore_sbi::oauth::generate_es256_key();
         let (hnssf, hnssf_port, seen) =
             stand_in::oauth2_producer(&sk, NfType::Nssf, |_| SbiResponse::with_status(200)).await;
-        hnssf_instance_1660("hnssf-1660-notoken", hnssf_port).await;
-        let (home_id, param) = hnssf_home_1660(17);
+        let param = hnssf_1660(17, hnssf_port);
         // Port 1 on loopback: nothing listens, so the token request fails.
         *OAUTH2_CLIENT_TEST_OVERRIDE
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(stand_in::oauth2_client_for(1, NfType::Nssf));
 
-        let outcome = send_hnssf_query(home_id, &param).await;
+        let outcome = ask_1660(&param).await;
 
         *OAUTH2_CLIENT_TEST_OVERRIDE
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        let stored = home_nrf_1660(home_id);
-        nextgcore_sbi::context::global_context()
-            .remove_nf_instance("hnssf-1660-notoken")
-            .await;
-        with_nssf_context(|c| c.home_remove_all());
+        let stored = home_nrf_1660(&param);
         hnssf.stop().await.expect("stop");
 
-        let err = outcome.expect_err("no token: the query must not be sent");
+        let err = failure_1660(outcome);
         assert!(
             err.contains("access token"),
             "the token error, not a 401: {err}"
@@ -7316,7 +7072,7 @@ mod tests_allowed_nssai_derivation {
         .await;
         let body = body_of(&resp);
         // Without the check this is the H-NSSF path: 200 with the home NRF, or
-        // 500 H_NSSF_UNAVAILABLE when the query fails. Neither is 403.
+        // 504 TARGET_NF_NOT_REACHABLE when the query fails. Neither is 403.
         assert_eq!(resp.status, 403, "{body}");
         assert_eq!(body["cause"], "SNSSAI_NOT_SUPPORTED", "{body}");
 
@@ -7402,10 +7158,8 @@ mod tests_allowed_nssai_derivation {
             c.nsi_add("http://nrf-serving-6:7777", 6, Some(0x060606));
             // A cached H-NSSF answer, so the confirmed request is answered from
             // it rather than by a query to the home network.
-            let mut home = c.home_add(&home_plmn, &home_snssai).expect("home added");
-            home.nrf_id = Some("http://nrf-home-7:7777".to_string());
-            home.nsi_id = Some("nsi-home-7".to_string());
-            assert!(c.home_update(&home));
+            let answer = home_nssf::NsiInformation::own("http://nrf-home-7:7777", "nsi-home-7");
+            c.keep_home_answer(&home_plmn, &home_snssai, answer);
         })
         .expect("context available");
 
@@ -7445,10 +7199,7 @@ mod tests_allowed_nssai_derivation {
         assert_eq!(resp.status, 403, "{body}");
         assert_eq!(body["cause"], "SNSSAI_NOT_SUPPORTED", "{body}");
 
-        with_nssf_context(|c| {
-            c.nsi_remove_all();
-            c.home_remove_all();
-        });
+        with_nssf_context(|c| c.nsi_remove_all());
     }
 
     /// An S-NSSAI nobody reports as available in the consumer's TAI is refused,

@@ -2,7 +2,7 @@
 //!
 //! Port of src/nssf/nssf-sm.c - Main NSSF state machine implementation
 
-use crate::context::{get_nsi_load, nssf_self};
+use crate::context::get_nsi_load;
 use crate::event::{NssfEvent, NssfEventId, NssfTimerId};
 use crate::sbi_response::{send_error_response, send_gateway_timeout_response};
 
@@ -256,9 +256,6 @@ impl NssfSmContext {
             "nnrf-disc" => {
                 self.handle_nnrf_disc_response(event, &resource_components);
             }
-            "nnssf-nsselection" => {
-                self.handle_nnssf_nsselection_response(event, &resource_components);
-            }
             _ => {
                 log::error!("Invalid API name [{service_name}]");
             }
@@ -302,38 +299,6 @@ impl NssfSmContext {
             }
             _ => {
                 log::error!("Invalid resource name [{:?}]", resource_components.first());
-            }
-        }
-    }
-
-    fn handle_nnssf_nsselection_response(
-        &mut self,
-        event: &mut NssfEvent,
-        _resource_components: &[String],
-    ) {
-        // Handle response from H-NSSF
-        if let Some(home_id) = event.home_id {
-            let ctx = nssf_self();
-            let home_info = {
-                if let Ok(context) = ctx.read() {
-                    context.home_find_by_id(home_id).map(|home| {
-                        (
-                            home.plmn_id.mcc.clone(),
-                            home.plmn_id.mnc.clone(),
-                            home.s_nssai.sst,
-                        )
-                    })
-                } else {
-                    None
-                }
-            };
-
-            if let Some((mcc, mnc, sst)) = home_info {
-                log::debug!("NS selection response for home (plmn={mcc}{mnc}, sst={sst})");
-                // Note: nssf_nnrf_nsselection_handle_get_from_hnssf handles H-NSSF response
-                // This is invoked when V-NSSF receives slice info from H-NSSF
-            } else {
-                log::error!("Home Network Context has already been removed");
             }
         }
     }

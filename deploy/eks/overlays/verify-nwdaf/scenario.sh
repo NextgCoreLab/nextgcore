@@ -8,6 +8,8 @@
 #                             ahead is further than the NWDAF has seen: 204.
 #   thresholds  #2888         A threshold on the CPU usage, which is not collected, is
 #                             reported as failed in the answer to the subscription.
+#   reporting   #2880 to #2882  A subscription without a method and a threshold gets 400. The
+#                             answer to one with a method, a period and an end has them.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. The requests are sent in the pod of the NWDAF.
@@ -15,7 +17,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="statistics prediction thresholds"
+CASES="statistics prediction thresholds reporting"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 BASE=http://127.0.0.1:7777
@@ -85,6 +87,28 @@ print(status, failed, sub["subscriptionId"])' 2>/dev/null)"
   [[ "${got% *}" == "201 NF_LOAD" ]] || wrong+="; the subscription gave '${got% *}', want 201 with NF_LOAD failed"
   [[ -z "${id}" ]] || send -X DELETE "${BASE}${SUBSCRIPTIONS}/${id}" >/dev/null
   seen="NF_LOAD is reported as failed"
+}
+
+# subscribe EVENT EVT_REQ: the status, and evtReq of the answer or the cause.
+subscribe() {
+  send -X POST -H 'content-type: application/json' "${BASE}${SUBSCRIPTIONS}" --data-raw \
+    "{\"notificationURI\":\"http://127.0.0.1:9/n\",\"eventSubscriptions\":[$1],\"evtReq\":$2}" \
+    | python3 -c '
+import json, sys
+body, status = sys.stdin.read().rstrip("\n").rsplit("\n", 1)
+sub = json.loads(body)
+print(status, sub.get("cause") or json.dumps(sub.get("evtReq"), sort_keys=True), sub.get("subscriptionId", "-"))' 2>/dev/null
+}
+
+reporting() {
+  local got id req='{"monDur": "2050-01-01T00:00:00Z", "notifMethod": "PERIODIC", "repPeriod": 2}'
+  got="$(subscribe '{"event":"NF_LOAD"}' '{}')"
+  [[ "${got% *}" == "400 MANDATORY_IE_MISSING" ]] || wrong+="; no threshold and no method gave '${got% *}', want 400"
+  got="$(subscribe '{"event":"NF_LOAD"}' "${req}")"
+  id="${got##* }"
+  [[ "${got% *}" == "201 ${req}" ]] || wrong+="; a period of 2 s gave '${got% *}', want 201 with the same evtReq"
+  [[ -z "${id}" || "${id}" == - ]] || send -X DELETE "${BASE}${SUBSCRIPTIONS}/${id}" >/dev/null
+  seen="a threshold is asked for, and evtReq is in the answer"
 }
 
 "${K[@]}" rollout status deployment/nwdaf --timeout=180s >/dev/null || die "nwdaf did not become ready"
