@@ -73,6 +73,21 @@ pub struct IpAddr {
     pub ipv6_addr: Option<String>,
 }
 
+impl From<std::net::IpAddr> for IpAddr {
+    fn from(addr: std::net::IpAddr) -> Self {
+        match addr {
+            std::net::IpAddr::V4(a) => Self {
+                ipv4_addr: Some(a.to_string()),
+                ipv6_addr: None,
+            },
+            std::net::IpAddr::V6(a) => Self {
+                ipv4_addr: None,
+                ipv6_addr: Some(a.to_string()),
+            },
+        }
+    }
+}
+
 impl IpAddr {
     fn same_as(&self, other: &Self) -> bool {
         fn same(a: &Option<String>, b: &Option<String>) -> bool {
@@ -95,6 +110,20 @@ pub struct Ssm {
 }
 
 impl Ssm {
+    /// The addresses, when they are a multicast group and a source of one family.
+    pub fn addresses(&self) -> Option<nextgcore_pfcp::mbs::SsmAddress> {
+        use std::net::{IpAddr as Ip, Ipv4Addr, Ipv6Addr};
+        let parsed = |a: &IpAddr| match (&a.ipv4_addr, &a.ipv6_addr) {
+            (Some(v4), None) => v4.parse::<Ipv4Addr>().ok().map(Ip::from),
+            (None, Some(v6)) => v6.parse::<Ipv6Addr>().ok().map(Ip::from),
+            _ => None,
+        };
+        let group = parsed(&self.dest_ip_addr)?;
+        let source = parsed(&self.source_ip_addr)?;
+        (group.is_multicast() && !source.is_multicast() && group.is_ipv4() == source.is_ipv4())
+            .then_some(nextgcore_pfcp::mbs::SsmAddress { group, source })
+    }
+
     /// Equality of the addresses: an IPv6 address has several textual forms.
     pub fn same_as(&self, other: &Self) -> bool {
         self.source_ip_addr.same_as(&other.source_ip_addr)

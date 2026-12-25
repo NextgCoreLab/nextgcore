@@ -19,8 +19,8 @@ fn tmgi() -> impl Strategy<Value = NgapTmgi> {
 fn tunnel() -> impl Strategy<Value = SharedMulticastTunnel> {
     (any::<[u8; 4]>(), any::<[u8; 4]>(), any::<u32>()).prop_map(
         |(multicast_address, source_address, teid)| SharedMulticastTunnel {
-            multicast_address,
-            source_address,
+            multicast_address: multicast_address.into(),
+            source_address: source_address.into(),
             teid,
         },
     )
@@ -36,7 +36,7 @@ proptest! {
         qfi in 0u8..=MAX_QFI,
         five_qi in any::<u8>(),
     ) {
-        let bytes = setup_response_transfer(t, tunnel, &[MbsQosFlow::non_gbr(qfi, five_qi)]).unwrap();
+        let bytes = setup_response_transfer(t, Some(tunnel), &[MbsQosFlow::non_gbr(qfi, five_qi)]).unwrap();
         prop_assert_eq!(&bytes, &setup_response_octets(t, tunnel, qfi, five_qi));
         // And the strict generated decode reads them back.
         prop_assert_eq!(
@@ -148,16 +148,48 @@ fn the_golden_requests_parse() {
     );
 }
 
+/// #3108: without a shared multicast tunnel the optional IE is left out, and an IPv6
+/// one has 128-bit addresses.
+#[test]
+fn a_setup_response_has_the_tunnel_the_session_has() {
+    let id = ([0x02, 0xF8, 0x39], [0xC1, 0x02, 0x02]);
+    let flows = [MbsQosFlow::non_gbr(1, 9)];
+    let none = setup_response_transfer(id, None, &flows).unwrap();
+    let decoded = decode_setup_response(&none).unwrap();
+    assert_eq!(
+        (decoded.tmgi, decoded.tunnel, decoded.qfis),
+        (id, None, vec![1])
+    );
+
+    let v6: std::net::IpAddr = "ff3e::1".parse().unwrap();
+    let tunnel = SharedMulticastTunnel {
+        multicast_address: v6,
+        source_address: [10, 0, 0, 1].into(),
+        teid: 1,
+    };
+    let bytes = setup_response_transfer(id, Some(tunnel), &flows).unwrap();
+    let t =
+        nextgcore_ngap_gen::decode_contained::<g::MBS_DistributionSetupResponseTransfer>(&bytes)
+            .unwrap()
+            .shared_ngu_multicast_tnl_information
+            .unwrap();
+    let std::net::IpAddr::V6(v6) = v6 else {
+        unreachable!()
+    };
+    assert_eq!(t.ip_multicast_address.0.as_raw_slice(), &v6.octets()[..]);
+    assert_eq!(t.ip_source_address.0.as_raw_slice(), &[10, 0, 0, 1][..]);
+}
+
 #[test]
 fn a_qfi_past_63_is_refused_as_before() {
     let tunnel = SharedMulticastTunnel {
-        multicast_address: [232, 0, 0, 1],
-        source_address: [10, 0, 0, 1],
+        multicast_address: [232, 0, 0, 1].into(),
+        source_address: [10, 0, 0, 1].into(),
         teid: 1,
     };
     assert!(setup_response_transfer(
         (Default::default(), Default::default()),
-        tunnel,
+        Some(tunnel),
         &[MbsQosFlow::non_gbr(64, 9)]
     )
     .is_err());
@@ -186,14 +218,14 @@ fn every_flow_of_the_session_is_in_both_transfers_3110() {
         MbsQosFlow::non_gbr(2, 7),
     ];
     let tunnel = SharedMulticastTunnel {
-        multicast_address: [232, 0, 0, 1],
-        source_address: [10, 0, 0, 1],
+        multicast_address: [232, 0, 0, 1].into(),
+        source_address: [10, 0, 0, 1].into(),
         teid: 1,
     };
     let id = (Default::default(), Default::default());
     let response =
         nextgcore_ngap_gen::decode_contained::<g::MBS_DistributionSetupResponseTransfer>(
-            &setup_response_transfer(id, tunnel, &flows).unwrap(),
+            &setup_response_transfer(id, Some(tunnel), &flows).unwrap(),
         )
         .unwrap()
         .mbs_qo_s_flows_to_be_setup_list;
