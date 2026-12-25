@@ -40,6 +40,8 @@ spec:
             - "--nrf-uri"
             - "https://nrf.nextg-system.svc.cluster.local:7777"
             - "--trust-caller-supi-header"
+            - "--application-server"
+            - "verify-as"
             - "--default-heartbeat-secs"
             - "6"
             - "--reaper-interval-secs"

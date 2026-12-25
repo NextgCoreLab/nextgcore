@@ -18,6 +18,8 @@
 #   registers-again #2841         A UE registers again and the AMF deletes the old AM policy
 #                                 association: a change of the data still reaches the new one.
 #   consumers       #2871         A TSCTSF and a PCF may use the policy authorization service.
+#   ue-qos          #2848         A UE asks for QoS: each request gets a rule of its own with its packet
+#                                 filter, within the 5QIs and rates it may have, and is deleted again.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.
@@ -26,7 +28,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="changed-rules updates no-answer ue-away udr-down failed-page registers-again consumers"
+CASES="changed-rules updates no-answer ue-away udr-down failed-page registers-again consumers ue-qos"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

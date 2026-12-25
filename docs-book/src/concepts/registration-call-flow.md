@@ -247,10 +247,12 @@ UE            gNB           AMF(amfd)        AUSF(ausfd)      UDM(udmd)     UDR(
     1. **`Nudm_UECM_Registration`** — `call_udm_uecm_registration`
        (`sbi_path.rs`) PUTs
        `/nudm-uecm/v1/{supi}/registrations/amf-3gpp-access`, registering an
-       absolute `deregCallbackUri`. UDM `process_amf_registration` (`uecm.rs`)
+       absolute `deregCallbackUri`, with `initialRegistrationInd` for an initial
+       registration. UDM `process_amf_registration` (`uecm.rs`)
        validates mandatory IEs, reads the prior registration, persists to UDR
-       (`amf_context_put`), notifies the old AMF if the serving AMF changed, and
-       answers 201 (create) or 200 (update).
+       (`amf_context_put`), notifies the old AMF if the serving AMF changed
+       (`UE_INITIAL_REGISTRATION`, or `UE_REGISTRATION_AREA_CHANGE` after a mobility
+       registration), and answers 201 (create) or 200 (update).
     2. **`Nudm_SDM_Get` (am-data) + `Nudm_SDM_Subscribe`** —
        `call_udm_sdm_get_am_data` / `call_udm_sdm_subscribe`. UDM
        `handle_get_am_data` (`app.rs`) queries UDR am-data and, when a steering

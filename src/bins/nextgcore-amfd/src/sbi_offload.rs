@@ -52,6 +52,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use nextgcore_sbi::message_priority::with_priority;
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinHandle;
 
@@ -112,6 +113,8 @@ pub(crate) type BoxedWork = Pin<Box<dyn Future<Output = Option<SbiOutcome>> + Se
 /// Keyed work is built only when it is its turn, so a superseded exchange is
 /// never even constructed, let alone sent.
 type Job = Box<dyn FnOnce() -> BoxedWork + Send>;
+/// The SBI Message Priority of the work for a key, `None` for ordinary work.
+type PriorityOf = Box<dyn Fn(SbiKey) -> Option<u8> + Send + Sync>;
 /// Keyed work that may re-queue itself (see [`SbiOffload::spawn_keyed_requeueable`]).
 pub(crate) type RequeueableJob = Box<dyn FnOnce(Requeuer) -> BoxedWork + Send>;
 
@@ -264,6 +267,7 @@ pub(crate) struct SbiOffload {
     rx: mpsc::UnboundedReceiver<Report>,
     permits: Arc<Semaphore>,
     max_in_flight: usize,
+    priority_of: Option<PriorityOf>,
     keys: HashMap<SbiKey, KeyQueue>,
     next_job: u64,
     /// Outcomes drained while settling, handed out by `try_recv` first.
@@ -329,6 +333,7 @@ impl SbiOffload {
             rx,
             permits: Arc::new(Semaphore::new(max_in_flight)),
             max_in_flight,
+            priority_of: None,
             keys: HashMap::new(),
             next_job: 1,
             ready: VecDeque::new(),
@@ -340,6 +345,21 @@ impl SbiOffload {
             #[cfg(test)]
             spawned_tasks: Arc::default(),
         }
+    }
+
+    /// Give the requests of keyed work the SBI Message Priority that `of` has for its key
+    /// when the work is submitted (#3281): a UE may be gone when its release is sent.
+    pub(crate) fn prioritised_by(
+        mut self,
+        of: impl Fn(SbiKey) -> Option<u8> + Send + Sync + 'static,
+    ) -> Self {
+        self.priority_of = Some(Box::new(of));
+        self
+    }
+
+    /// The SBI Message Priority of work for `key` submitted now.
+    pub(crate) fn priority_for(&self, key: SbiKey) -> Option<u8> {
+        self.priority_of.as_ref().and_then(|of| of(key))
     }
 
     /// Run `fut` on its own task, UNORDERED with respect to everything else. Its
@@ -431,6 +451,12 @@ impl SbiOffload {
     }
 
     fn enqueue(&mut self, key: SbiKey, job: Job, kind: Kind) {
+        let job: Job = match self.priority_for(key) {
+            Some(priority) => {
+                Box::new(move || Box::pin(with_priority(Some(priority), job())) as BoxedWork)
+            }
+            None => job,
+        };
         let queue = self.keys.entry(key).or_default();
         queue.queued.push_back((job, kind));
         if queue.running.is_none() {

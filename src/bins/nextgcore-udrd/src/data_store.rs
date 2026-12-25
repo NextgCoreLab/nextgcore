@@ -1419,7 +1419,12 @@ pub fn notify_subscription_data_change(ue_id: &str, changed_path: &str, new_valu
 pub const DATA_NOTIFIED_COLLECTION: &str = "am-data-notified";
 
 /// The provisioned data sets whose changes are reported (TS 29.505 §5.2.1).
-pub const WATCHED_DATA_SETS: [&str; 3] = ["am-data", "smf-selection-subscription-data", "sm-data"];
+pub const WATCHED_DATA_SETS: [&str; 4] = [
+    "am-data",
+    "smf-selection-subscription-data",
+    "sm-data",
+    "uc-data",
+];
 
 /// The key in [`DATA_NOTIFIED_COLLECTION`] of `data_set` for subscription `sub_id`: the id
 /// alone for am-data, which was the only one before #2783.
@@ -1430,9 +1435,13 @@ pub fn notified_key(sub_id: &str, data_set: &str) -> String {
     }
 }
 
-/// The UDR resource of `data_set` of `supi` (TS 29.505 §5.2.1).
+/// The UDR resource of `data_set` of `supi` (TS 29.505 §5.2.1). The user consent is no
+/// child of `provisioned-data` (§5.2.51.2).
 pub fn provisioned_data_path(supi: &str, data_set: &str) -> String {
-    format!("/nudr-dr/v2/subscription-data/{supi}/provisioned-data/{data_set}")
+    match data_set {
+        "uc-data" => format!("/nudr-dr/v2/subscription-data/{supi}/uc-data"),
+        _ => format!("/nudr-dr/v2/subscription-data/{supi}/provisioned-data/{data_set}"),
+    }
 }
 
 /// The UE a subscription-data subscription names: its `ueId`, else the
