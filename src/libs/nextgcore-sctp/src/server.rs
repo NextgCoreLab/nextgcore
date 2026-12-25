@@ -239,6 +239,9 @@ pub struct Refusals {
     /// Associations ended because the data received filled its store and none of it could be
     /// read before more arrived.
     pub out_of_room: u64,
+    /// Associations of the kernel backend ended because the peer did not take what it was
+    /// sent (#2675).
+    pub not_reading: u64,
 }
 
 /// The longest UDP datagram.
@@ -376,6 +379,7 @@ impl SctpServer {
             handshakes: self.endpoint.num_refused(),
             inits: self.init_limiter.dropped,
             out_of_room: self.out_of_room,
+            not_reading: 0,
         }
     }
 

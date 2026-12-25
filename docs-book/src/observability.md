@@ -103,6 +103,7 @@ Recorded by the shared SBI server and NRF heartbeat worker (`nextgcore-sbi`), so
 | `amf_sctp_inits_dropped_total` | counter | | SCTP INITs not answered because their source address sent more than 64 per second (`userspace` backend only) |
 | `amf_takeover_messages_not_held_total` | counter | | Initial UE Messages processed without the UE context store, because too many were waiting for its answer (at most 8 for each 5G-S-TMSI) |
 | `amf_sctp_associations_out_of_room_total` | counter | | SCTP associations ended because the received data filled its store and none of it could be read (`userspace` backend only) |
+| `amf_sctp_associations_not_reading_total` | counter | | SCTP associations aborted because the gNB did not take what the AMF sent (`kernel` backend only, #2675) |
 | `amf_ng_setup_timeouts_total` | counter | `setup` (`none`: no NG SETUP REQUEST came, `refused`: each got NG SETUP FAILURE, `additional`: an additional association of a gNB, not supported) | SCTP associations ended because NG Setup did not succeed within `amf.ngap.setup_timeout_ms` (#3141) |
 | `amf_ng_reset_ue_idled` | counter | | registered UEs an NG Reset moved to CM-IDLE (#754) |
 | `amf_ngap_ue_associated_refused` | counter | | UE-associated NGAP messages refused for a UE the sender does not serve (#739) |

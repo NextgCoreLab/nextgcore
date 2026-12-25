@@ -15,7 +15,8 @@
 //! One-to-one SOCK_STREAM + `accept`: each gNB association is its own accepted
 //! socket. The listener and every accepted socket are set non-blocking and
 //! driven by tokio's [`AsyncFd`] readiness; an accept loop spawns one read loop
-//! per association. Inbound data is delivered as [`ServerEvent::DataReceived`];
+//! per association, with the messages its peer does not take yet (`outbound`, #2675).
+//! Inbound data is delivered as [`ServerEvent::DataReceived`];
 //! SCTP shutdown / comm-lost notifications and EOF become
 //! [`ServerEvent::AssociationClosed`].
 //!
@@ -39,14 +40,15 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::io::unix::AsyncFd;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
 use crate::kernel::{
     KernelSctpSocket, SCTP_ASSOC_CHANGE, SCTP_CANT_STR_ASSOC, SCTP_COMM_LOST, SCTP_RESTART,
     SCTP_SHUTDOWN_COMP, SCTP_SHUTDOWN_EVENT,
 };
-use crate::server::{SctpServerConfig, ServerError, ServerEvent};
+use crate::outbound::{Outbound, Wire};
+use crate::server::{RecvOutcome, Refusals, SctpServerConfig, ServerError, ServerEvent};
 use crate::{ReceivedMessage, SctpError, MSG_EOR, MSG_NOTIFICATION, NEXTGCORE_MAX_SDU_LEN};
 
 type Result<T> = std::result::Result<T, ServerError>;
@@ -74,12 +76,53 @@ impl AsRawFd for FdRef {
     }
 }
 
-/// Per-association state shared between its read loop and the `send` path.
+/// The socket of an association. `afd` goes first, so it never tracks a closed descriptor.
+struct Socket {
+    afd: AsyncFd<FdRef>,
+    sock: KernelSctpSocket,
+    ppid: u32,
+}
+
+impl Wire for Socket {
+    fn send_now(&self, stream_id: u16, data: &[u8]) -> io::Result<()> {
+        match self.sock.send(data, self.ppid, stream_id) {
+            Ok(_) => Ok(()),
+            Err(SctpError::SendFailed(e)) => Err(e),
+            Err(other) => Err(io::Error::other(other.to_string())),
+        }
+    }
+
+    async fn send(&self, stream_id: u16, data: &[u8]) -> io::Result<()> {
+        loop {
+            let mut ready = self.afd.writable().await?;
+            // An error of `try_io` itself: no room yet, and the readiness is cleared.
+            if let Ok(done) = ready.try_io(|_| self.send_now(stream_id, data)) {
+                return done;
+            }
+        }
+    }
+}
+
+/// An association, shared between its task and the `send` path.
+#[derive(Clone)]
 struct Assoc {
-    sock: Arc<KernelSctpSocket>,
-    afd: Arc<AsyncFd<FdRef>>,
-    #[allow(dead_code)]
-    remote: SocketAddr,
+    socket: Arc<Socket>,
+    outbound: Arc<Outbound>,
+}
+
+/// Where the tasks put their events, and what ends the wait of the server's owner when they
+/// do (#2676).
+#[derive(Clone)]
+struct Events {
+    tx: mpsc::UnboundedSender<ServerEvent>,
+    queued: Arc<Notify>,
+}
+
+impl Events {
+    fn send(&self, event: ServerEvent) {
+        let _ = self.tx.send(event);
+        self.queued.notify_one();
+    }
 }
 
 /// Why [`Admission`] refused an association.
@@ -144,6 +187,8 @@ pub struct KernelSctpServer {
     accept_task: Option<JoinHandle<()>>,
     running: bool,
     admission: Option<Arc<Admission>>,
+    queued: Arc<Notify>,
+    not_reading: Arc<AtomicU64>,
 }
 
 impl KernelSctpServer {
@@ -168,6 +213,8 @@ impl KernelSctpServer {
             accept_task: None,
             running: true,
             admission: None,
+            queued: Arc::default(),
+            not_reading: Arc::default(),
         })
     }
 
@@ -179,6 +226,14 @@ impl KernelSctpServer {
     /// Number of live associations.
     pub fn num_associations(&self) -> usize {
         self.associations.lock().unwrap().len()
+    }
+
+    /// What was turned away so far. The kernel itself limits handshakes and what it receives.
+    pub fn refusals(&self) -> Refusals {
+        Refusals {
+            not_reading: self.not_reading.load(Ordering::Relaxed),
+            ..Default::default()
+        }
     }
 
     /// Accept only what `admission` allows (#1071). Call before
@@ -194,82 +249,74 @@ impl KernelSctpServer {
         let listener = Arc::clone(&self.listener);
         let associations = Arc::clone(&self.associations);
         let next_id = Arc::clone(&self.next_id);
-        let recv_cap = (self.config.max_message_size as usize).max(NEXTGCORE_MAX_SDU_LEN);
-        let ppid = self.config.ppid;
+        let serving = Serving {
+            events: Events {
+                tx,
+                queued: Arc::clone(&self.queued),
+            },
+            associations,
+            not_reading: Arc::clone(&self.not_reading),
+            recv_cap: (self.config.max_message_size as usize).max(NEXTGCORE_MAX_SDU_LEN),
+            ppid: self.config.ppid,
+        };
         let admission = self.admission.clone();
 
-        let handle = tokio::spawn(async move {
-            accept_loop(
-                listener,
-                associations,
-                next_id,
-                tx,
-                recv_cap,
-                ppid,
-                admission,
-            )
-            .await;
-        });
+        let handle = tokio::spawn(accept_loop(listener, next_id, serving, admission));
         self.accept_task = Some(handle);
     }
 
-    /// Mirror of [`crate::server::SctpServer::recv`].
-    ///
-    /// The kernel backend is fully task-driven (the accept/read loops push
-    /// events straight into the channel installed by [`Self::set_event_sender`]),
-    /// so this just paces the caller's poll loop for `recv_timeout` and reports
-    /// no synchronous delivery. Returning `Ok(false)` is correct because the AMF
-    /// path drains the event channel independently each poll cycle.
+    /// Mirror of [`crate::server::SctpServer::recv`]: whether an event was queued within
+    /// `recv_timeout`.
     pub async fn recv(&mut self, recv_timeout: Duration) -> Result<bool> {
-        tokio::time::sleep(recv_timeout).await;
-        Ok(false)
+        let outcome = self.recv_or_wake(recv_timeout, std::future::pending());
+        Ok(outcome.await? == RecvOutcome::Data)
     }
 
-    /// Mirror of [`crate::server::SctpServer::recv_or_wake`] (#981): the pacing sleep
-    /// ends early when `wake` completes. Nothing is read here, so nothing can be lost.
+    /// Mirror of [`crate::server::SctpServer::recv_or_wake`] (#981).
+    ///
+    /// The tasks put their events straight into the channel of [`Self::set_event_sender`].
+    /// This waits for one of them (#2676), at most for `recv_timeout`; it ends early when
+    /// `wake` completes. Nothing is read here, so nothing can be lost.
     pub async fn recv_or_wake(
         &mut self,
         recv_timeout: Duration,
         wake: impl std::future::Future<Output = ()>,
-    ) -> Result<crate::server::RecvOutcome> {
+    ) -> Result<RecvOutcome> {
         tokio::select! {
-            () = tokio::time::sleep(recv_timeout) => Ok(crate::server::RecvOutcome::Timeout),
-            () = wake => Ok(crate::server::RecvOutcome::Woken),
+            biased;
+            () = self.queued.notified() => Ok(RecvOutcome::Data),
+            () = wake => Ok(RecvOutcome::Woken),
+            () = tokio::time::sleep(recv_timeout) => Ok(RecvOutcome::Timeout),
         }
     }
 
     /// Send `data` to `association_id` on `stream_id` with the configured PPID
     /// ([`SctpServerConfig::ppid`]; NGAP 60 by default, S1AP 18 for S1-MME).
+    ///
+    /// Does not wait for the peer (#2675). What its socket has no room for waits, and a peer
+    /// that lets too much wait, or takes nothing for too long, has its association aborted.
     pub async fn send(&mut self, association_id: u64, stream_id: u16, data: &[u8]) -> Result<()> {
-        let (sock, afd) = {
-            let guard = self.associations.lock().unwrap();
-            match guard.get(&association_id) {
-                Some(a) => (Arc::clone(&a.sock), Arc::clone(&a.afd)),
-                None => return Err(ServerError::AssociationNotFound(association_id)),
-            }
-        };
-        let ppid = self.config.ppid;
-
-        loop {
-            let mut ready = afd.writable().await.map_err(ServerError::Io)?;
-            let attempt = ready.try_io(|_| match sock.send(data, ppid, stream_id) {
-                Ok(n) => Ok(n),
-                Err(SctpError::SendFailed(e)) => Err(e),
-                Err(other) => Err(io::Error::other(other.to_string())),
-            });
-            match attempt {
-                Ok(Ok(_)) => return Ok(()),
-                Ok(Err(e)) => return Err(ServerError::SendError(e.to_string())),
-                Err(_would_block) => continue, // readiness cleared; await writable again
-            }
-        }
+        let assoc = self
+            .associations
+            .lock()
+            .unwrap()
+            .get(&association_id)
+            .cloned();
+        let assoc = assoc.ok_or(ServerError::AssociationNotFound(association_id))?;
+        let sent = assoc.outbound.send(&*assoc.socket, stream_id, data);
+        sent.map_err(|e| ServerError::SendError(e.to_string()))
     }
 
     /// The negotiated number of outbound streams of `association_id`; `None` for an
     /// unknown association or when the kernel cannot report it (#813).
     pub fn outbound_streams(&self, association_id: u64) -> Option<u16> {
-        let sock = Arc::clone(&self.associations.lock().unwrap().get(&association_id)?.sock);
-        match sock.negotiated_streams() {
+        let assoc = self
+            .associations
+            .lock()
+            .unwrap()
+            .get(&association_id)?
+            .clone();
+        match assoc.socket.sock.negotiated_streams() {
             Ok((_, outbound)) => Some(outbound),
             Err(e) => {
                 log::warn!(
@@ -283,14 +330,14 @@ impl KernelSctpServer {
     /// Close one association (graceful SCTP SHUTDOWN). Its read loop reports it
     /// closed once the shutdown completes; an unknown id is a no-op.
     pub fn close_association(&mut self, association_id: u64) -> Result<()> {
-        let sock = self
+        let assoc = self
             .associations
             .lock()
             .unwrap()
             .get(&association_id)
-            .map(|a| Arc::clone(&a.sock));
-        if let Some(sock) = sock {
-            sock.shutdown().map_err(sctp_to_server_err)?;
+            .cloned();
+        if let Some(assoc) = assoc {
+            assoc.socket.sock.shutdown().map_err(sctp_to_server_err)?;
             log::info!("Kernel-SCTP: association {association_id} shut down");
         }
         Ok(())
@@ -319,15 +366,22 @@ impl Drop for KernelSctpServer {
     }
 }
 
+/// What the tasks of the associations share.
+#[derive(Clone)]
+struct Serving {
+    events: Events,
+    associations: Arc<Mutex<HashMap<u64, Assoc>>>,
+    not_reading: Arc<AtomicU64>,
+    recv_cap: usize,
+    ppid: u32,
+}
+
 /// Accept loop: register the listener with the reactor and, on each readiness,
 /// drain pending associations, spawning a read loop per accepted socket.
 async fn accept_loop(
     listener: Arc<KernelSctpSocket>,
-    associations: Arc<Mutex<HashMap<u64, Assoc>>>,
     next_id: Arc<AtomicU64>,
-    tx: mpsc::UnboundedSender<ServerEvent>,
-    recv_cap: usize,
-    ppid: u32,
+    serving: Serving,
     admission: Option<Arc<Admission>>,
 ) {
     let afd = match AsyncFd::new(FdRef(listener.as_raw_fd())) {
@@ -356,7 +410,7 @@ async fn accept_loop(
         match accepted {
             Ok(Ok((sock, remote))) => {
                 if let Some(adm) = admission.as_deref() {
-                    let live = associations.lock().unwrap().len();
+                    let live = serving.associations.lock().unwrap().len();
                     if let Some(refusal) = adm.check(remote.ip(), live) {
                         // Closed with SO_LINGER 0 right here: an SCTP ABORT, and the
                         // association never reaches the application.
@@ -371,33 +425,27 @@ async fn accept_loop(
                 if let Err(e) = sock.set_nonblocking(true) {
                     log::warn!("Kernel-SCTP: failed to set accepted socket non-blocking: {e}");
                 }
-                let sock = Arc::new(sock);
-                let sub_afd = match AsyncFd::new(FdRef(sock.as_raw_fd())) {
-                    Ok(a) => Arc::new(a),
+                let afd = match AsyncFd::new(FdRef(sock.as_raw_fd())) {
+                    Ok(afd) => afd,
                     Err(e) => {
                         log::error!("Kernel-SCTP: failed to register accepted fd: {e}");
                         continue;
                     }
                 };
                 let id = next_id.fetch_add(1, Ordering::Relaxed);
-                associations.lock().unwrap().insert(
-                    id,
-                    Assoc {
-                        sock: Arc::clone(&sock),
-                        afd: Arc::clone(&sub_afd),
-                        remote,
-                    },
-                );
-                let _ = tx.send(ServerEvent::NewAssociation {
+                let ppid = serving.ppid;
+                let assoc = Assoc {
+                    socket: Arc::new(Socket { afd, sock, ppid }),
+                    outbound: Arc::default(),
+                };
+                let mut all = serving.associations.lock().unwrap();
+                all.insert(id, assoc.clone());
+                drop(all);
+                serving.events.send(ServerEvent::NewAssociation {
                     association_id: id,
                     remote_addr: remote,
                 });
-
-                let read_tx = tx.clone();
-                let read_assocs = Arc::clone(&associations);
-                tokio::spawn(async move {
-                    read_loop(id, sock, sub_afd, read_tx, read_assocs, recv_cap, ppid).await;
-                });
+                tokio::spawn(serve(id, assoc, serving.clone()));
             }
             Ok(Err(e)) => {
                 log::warn!("Kernel-SCTP accept error: {e}");
@@ -407,16 +455,39 @@ async fn accept_loop(
     }
 }
 
-/// Per-association read loop: deliver data, translate close notifications/EOF.
-async fn read_loop(
-    id: u64,
-    sock: Arc<KernelSctpSocket>,
-    afd: Arc<AsyncFd<FdRef>>,
-    tx: mpsc::UnboundedSender<ServerEvent>,
-    associations: Arc<Mutex<HashMap<u64, Assoc>>>,
-    recv_cap: usize,
-    ppid: u32,
-) {
+/// Read from and send to one association until it ends, and report that.
+async fn serve(id: u64, assoc: Assoc, serving: Serving) {
+    let reason = tokio::select! {
+        reason = read_loop(id, &assoc.socket, &serving) => reason,
+        reason = assoc.outbound.run(&*assoc.socket) => {
+            serving.not_reading.fetch_add(1, Ordering::Relaxed);
+            log::warn!("Kernel-SCTP: association {id} is aborted: {reason}");
+            // A SHUTDOWN waits until the peer has taken everything (RFC 9260 §9.2).
+            if let Err(e) = assoc.socket.sock.set_abort_on_close() {
+                log::warn!("Kernel-SCTP: SO_LINGER on association {id}: {e}");
+            }
+            reason
+        }
+    };
+    serving.associations.lock().unwrap().remove(&id);
+    // The last one here: the socket closes.
+    drop(assoc);
+    serving.events.send(ServerEvent::AssociationClosed {
+        association_id: id,
+        reason,
+    });
+}
+
+/// Per-association read loop: deliver data until a close notification, EOF or an error, and
+/// say which.
+async fn read_loop(id: u64, socket: &Socket, serving: &Serving) -> String {
+    let Serving {
+        events,
+        recv_cap,
+        ppid,
+        ..
+    } = serving;
+    let recv_cap = *recv_cap;
     // A message larger than the receive buffer arrives in pieces: every piece but
     // the last has MSG_EOR clear (RFC 6458 §8.1.20 / §5.3.4). They are gathered
     // here, under the FIRST piece's stream and PPID, and delivered as one message
@@ -424,16 +495,13 @@ async fn read_loop(
     let reassembly_cap = reassembly_limit(recv_cap);
     let mut partial: Option<(Vec<u8>, crate::NextgcoreSctpInfo)> = None;
     loop {
-        let mut ready = match afd.readable().await {
+        let mut ready = match socket.afd.readable().await {
             Ok(g) => g,
-            Err(e) => {
-                emit_closed(&tx, &associations, id, &format!("readiness error: {e}"));
-                return;
-            }
+            Err(e) => return format!("readiness error: {e}"),
         };
 
         let mut buf = vec![0u8; recv_cap];
-        let io_res = ready.try_io(|_| match sock.recv_msg(&mut buf) {
+        let io_res = ready.try_io(|_| match socket.sock.recv_msg(&mut buf) {
             Ok(t) => Ok(t),
             Err(SctpError::ReceiveFailed(e)) => Err(e),
             Err(other) => Err(io::Error::other(other.to_string())),
@@ -442,18 +510,16 @@ async fn read_loop(
         match io_res {
             Ok(Ok((0, _info, _flags))) => {
                 // SOCK_STREAM EOF: peer performed an orderly shutdown.
-                emit_closed(&tx, &associations, id, "peer shutdown (EOF)");
-                return;
+                return "peer shutdown (EOF)".to_string();
             }
             Ok(Ok((n, info, flags))) => {
                 if flags & MSG_NOTIFICATION != 0 {
                     if is_close_notification(&buf[..n]) {
-                        emit_closed(&tx, &associations, id, "SCTP association down");
-                        return;
+                        return "SCTP association down".to_string();
                     }
                     if is_restart_notification(&buf[..n]) {
                         log::warn!("Kernel-SCTP: association {id} restarted by its peer");
-                        let _ = tx.send(ServerEvent::AssociationRestarted { association_id: id });
+                        events.send(ServerEvent::AssociationRestarted { association_id: id });
                     }
                     // Other non-terminal notifications (e.g. COMM_UP): nothing to deliver.
                     continue;
@@ -468,13 +534,9 @@ async fn read_loop(
                 };
                 if flags & MSG_EOR == 0 {
                     if data.len() > reassembly_cap {
-                        emit_closed(
-                            &tx,
-                            &associations,
-                            id,
-                            &format!("message exceeds the {reassembly_cap}-octet reassembly limit"),
+                        return format!(
+                            "message exceeds the {reassembly_cap}-octet reassembly limit"
                         );
-                        return;
                     }
                     // More of this message to come.
                     partial = Some((data, info));
@@ -482,8 +544,8 @@ async fn read_loop(
                 }
                 // An inbound PPID of 0 means the peer did not stamp one; fall
                 // back to the association's configured application protocol.
-                let ppid = if info.ppid == 0 { ppid } else { info.ppid };
-                let _ = tx.send(ServerEvent::DataReceived {
+                let ppid = if info.ppid == 0 { *ppid } else { info.ppid };
+                events.send(ServerEvent::DataReceived {
                     association_id: id,
                     message: ReceivedMessage {
                         stream_id: info.stream_no,
@@ -492,10 +554,7 @@ async fn read_loop(
                     },
                 });
             }
-            Ok(Err(e)) => {
-                emit_closed(&tx, &associations, id, &format!("recv error: {e}"));
-                return;
-            }
+            Ok(Err(e)) => return format!("recv error: {e}"),
             Err(_would_block) => { /* readiness cleared; await again */ }
         }
     }
@@ -506,20 +565,6 @@ async fn read_loop(
 /// S1AP PDU, while still a hard stop for a peer that never sends MSG_EOR.
 fn reassembly_limit(recv_cap: usize) -> usize {
     recv_cap.saturating_mul(16).max(1 << 20)
-}
-
-/// Emit an `AssociationClosed` event and drop the association from the registry.
-fn emit_closed(
-    tx: &mpsc::UnboundedSender<ServerEvent>,
-    associations: &Arc<Mutex<HashMap<u64, Assoc>>>,
-    id: u64,
-    reason: &str,
-) {
-    associations.lock().unwrap().remove(&id);
-    let _ = tx.send(ServerEvent::AssociationClosed {
-        association_id: id,
-        reason: reason.to_string(),
-    });
 }
 
 /// Decide whether an SCTP event notification means the association is gone.

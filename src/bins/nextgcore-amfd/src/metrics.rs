@@ -780,12 +780,14 @@ pub(crate) fn count_takeover_not_held() -> u64 {
     TAKEOVER_NOT_HELD.fetch_add(1, Ordering::Relaxed)
 }
 static OUT_OF_ROOM: AtomicU64 = AtomicU64::new(0);
+static NOT_READING: AtomicU64 = AtomicU64::new(0);
 
 /// Publish what the limits of the SCTP server have turned away so far (#2674).
 pub fn set_sctp_refusals(n: nextgcore_sctp::Refusals) {
     REFUSED_HANDSHAKES.store(n.handshakes, Ordering::Relaxed);
     DROPPED_INITS.store(n.inits, Ordering::Relaxed);
     OUT_OF_ROOM.store(n.out_of_room, Ordering::Relaxed);
+    NOT_READING.store(n.not_reading, Ordering::Relaxed);
 }
 
 static NG_SETUP_NONE: AtomicU64 = AtomicU64::new(0);
@@ -1007,6 +1009,13 @@ pub fn render_amf_families(out: &mut String, census: &AmfCensus) {
         "counter",
         "SCTP associations ended because their unread data had no room left and could not be read",
         OUT_OF_ROOM.load(Ordering::Relaxed) as i64,
+    );
+    write_metric(
+        out,
+        "amf_sctp_associations_not_reading_total",
+        "counter",
+        "SCTP associations aborted because the gNB did not take what the AMF sent",
+        NOT_READING.load(Ordering::Relaxed) as i64,
     );
 
     write_metric(

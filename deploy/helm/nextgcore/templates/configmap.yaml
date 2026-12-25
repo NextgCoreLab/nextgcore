@@ -1,3 +1,4 @@
+{{- include "nextgcore.checkDb" . -}}
 {{/*
 Per-NF configuration, mirroring k8s/manifests/configmap.yaml.
 
@@ -211,7 +212,11 @@ data:
             - uri: {{ include "nextgcore.nrfUri" . }}
 
   udr.yaml: |
+    {{- if not .Values.mongodb.uriSecret.name }}
     db_uri: {{ include "nextgcore.dbUri" . }}
+    {{- else }}
+    # The URI of the database is in the environment (DB_URI), from mongodb.uriSecret.
+    {{- end }}
     logger:
       file:
         path: /var/log/nextgcore/udr.log
@@ -230,7 +235,11 @@ data:
             - uri: {{ include "nextgcore.nrfUri" . }}
 
   pcf.yaml: |
+    {{- if not .Values.mongodb.uriSecret.name }}
     db_uri: {{ include "nextgcore.dbUri" . }}
+    {{- else }}
+    # The URI of the database is in the environment (DB_URI), from mongodb.uriSecret.
+    {{- end }}
     logger:
       file:
         path: /var/log/nextgcore/pcf.log

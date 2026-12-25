@@ -103,8 +103,17 @@ mongodb:
     repository: mongo
     tag: "6.0"
   database: nextgcore
-  # Set to reuse an existing MongoDB instead of the in-chart StatefulSet.
+  # To use an existing MongoDB instead of the in-chart StatefulSet, set enabled=false
+  # and one of the next two.
+  # A URI without credentials: it is written to a ConfigMap and to pod specs, and the
+  # chart refuses to render one with a user or a password.
   externalUri: ""
+  # A Secret of yours in the namespace of the release that holds the URI, with its
+  # user and password: the UDR, the PCF, the AMF's UE context store, the seed Job and
+  # the exporter read it from there. After a change of the Secret restart the pods.
+  uriSecret:
+    name: ""
+    key: uri
   persistence:
     enabled: true
     size: 1Gi
@@ -122,8 +131,9 @@ mongodb:
   # #1369: the MongoDB exporter (mongodb_up, for the MongoDbDown rule). ClusterIP
   # only. Its URI is read from a Secret, never from values: by default the
   # chart's own Secret with the in-chart URI (this MongoDB has no credentials).
-  # With mongodb.externalUri, name a Secret of yours in uriSecret (it may hold
-  # credentials); the chart refuses to render otherwise.
+  # With mongodb.uriSecret that Secret, unless the exporter has a user of its own:
+  # then name its Secret in uriSecret. With mongodb.externalUri it needs uriSecret;
+  # the chart refuses to render otherwise.
   exporter:
     enabled: true
     image:
@@ -248,8 +258,12 @@ amf:
   # UDR's subscriber keys already need.
   ueContextStore:
     enabled: false
-    # Empty: the chart's MongoDB (the same URI the UDR uses).
+    # Both empty: the MongoDB the UDR uses. dbUri takes no credentials; a URI with a
+    # user and a password goes into a Secret of yours, named in uriSecret.
     dbUri: ""
+    uriSecret:
+      name: ""
+      key: uri
 
 # SMF - Session Management Function
 smf:

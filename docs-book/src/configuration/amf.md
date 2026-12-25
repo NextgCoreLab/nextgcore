@@ -163,6 +163,8 @@ Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker build
 
   The `userspace` backend stores at most 512 KiB of received data for one association, its own bookkeeping of 256 bytes for each DATA chunk included. The window it advertises closes before that, so a gNB that follows RFC 9260 waits and loses nothing. If the store is full and nothing in it can be read, because a message is longer than that or never ends, the association is ended with an ABORT ("Out of Resource") and counted in `amf_sctp_associations_out_of_room_total`. INITs from one address are answered up to 64 per second, after a burst of 256; `amf_sctp_inits_dropped_total` counts the others. These limits cannot be configured.
 
+  With the `kernel` backend a gNB that keeps its association up but does not read holds nobody else (#2675). What its socket has no room for waits in the AMF. When more than 4 MiB wait, or when the gNB takes nothing for 30 s, its association is aborted, handled as lost, and counted in `amf_sctp_associations_not_reading_total`. These limits cannot be configured either.
+
 ## Network Slice Admission Control (#1876)
 
 With an NSACF configured or discoverable, a registering UE is counted in on each Allowed S-NSSAI with Nnsacf_NSAC_NumOfUEsUpdate INCREASE, and counted out again with DECREASE (TS 23.502 §4.2.11.2). Before #1876 the AMF only ever sent the INCREASE.

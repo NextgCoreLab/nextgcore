@@ -456,7 +456,11 @@ pub async fn run() -> Result<()> {
     // Session-AMBR from the subscription). A store that is configured but cannot be
     // reached is fatal, as in hssd (#478): a PCF that silently answers the default
     // for every subscriber looks healthy and is wrong for all of them.
-    match resolve_db_uri(args.db_uri.as_deref(), &args.config) {
+    match resolve_db_uri(
+        args.db_uri.as_deref(),
+        &args.config,
+        std::env::var("DB_URI").ok(),
+    ) {
         Some(db_uri) => {
             let stopping = {
                 let shutdown = shutdown.clone();
@@ -475,7 +479,7 @@ pub async fn run() -> Result<()> {
             }
         }
         None => log::warn!(
-            "No subscriber store configured (--db-uri or a top-level db_uri in {}): every SM \
+            "No subscriber store configured (--db-uri, a top-level db_uri in {} or DB_URI): every SM \
              policy is authorised the local default (5QI 9, Session-AMBR 100/100 Mbps), and an \
              AM policy without a UDR ueAmbr carries none",
             args.config
@@ -972,22 +976,24 @@ fn bounded_db_uri(db_uri: &str) -> String {
 
 /// The subscriber-store URI (#1457): `--db-uri` wins over the config file's top-level
 /// `db_uri` (the key every shipped pcf.yaml -- docker, k8s, Helm, EKS -- sets), the
-/// same CLI-over-YAML precedence as hssd. `None` when neither names one, or when the
-/// config is absent; a config that does not parse fails startup later, on its own.
-fn resolve_db_uri(cli: Option<&str>, config_path: &str) -> Option<String> {
-    if let Some(uri) = cli.map(str::trim).filter(|u| !u.is_empty()) {
-        return Some(uri.to_string());
-    }
+/// same CLI-over-YAML precedence as hssd. With neither, `env` (`DB_URI`), as in udrd: a
+/// URI with a password comes from a Secret this way, not from the config file (#3159).
+/// `None` when nothing names one; a config that does not parse fails startup later, on
+/// its own.
+fn resolve_db_uri(cli: Option<&str>, config_path: &str, env: Option<String>) -> Option<String> {
     #[derive(Deserialize)]
     struct TopLevel {
         db_uri: Option<String>,
     }
-    let content = std::fs::read_to_string(config_path).ok()?;
-    serde_yaml::from_str::<TopLevel>(&content)
-        .ok()?
-        .db_uri
-        .map(|u| u.trim().to_string())
-        .filter(|u| !u.is_empty())
+    let yaml = || {
+        let content = std::fs::read_to_string(config_path).ok()?;
+        serde_yaml::from_str::<TopLevel>(&content).ok()?.db_uri
+    };
+    let named = |uri: String| Some(uri.trim().to_string()).filter(|u| !u.is_empty());
+    cli.map(str::to_string)
+        .and_then(named)
+        .or_else(|| yaml().and_then(named))
+        .or_else(|| env.and_then(named))
 }
 
 /// Open nextgcore-dbi's subscriber collection (#1457), retrying only the "server not
@@ -18503,21 +18509,42 @@ mod db_uri_tests_1457 {
     fn the_flag_beats_the_yaml_and_blank_is_unset() {
         let path = config("both", "db_uri: mongodb://yaml/nextgcore\npcf: {}\n");
         assert_eq!(
-            resolve_db_uri(Some("mongodb://cli/nextgcore"), &path).as_deref(),
+            resolve_db_uri(Some("mongodb://cli/nextgcore"), &path, None).as_deref(),
             Some("mongodb://cli/nextgcore")
         );
         assert_eq!(
-            resolve_db_uri(Some("  "), &path).as_deref(),
+            resolve_db_uri(Some("  "), &path, None).as_deref(),
             Some("mongodb://yaml/nextgcore"),
             "a blank flag falls through to the YAML"
         );
         assert_eq!(
-            resolve_db_uri(None, &path).as_deref(),
+            resolve_db_uri(None, &path, None).as_deref(),
             Some("mongodb://yaml/nextgcore")
         );
         let blank = config("blank", "db_uri: \"\"\npcf: {}\n");
-        assert_eq!(resolve_db_uri(None, &blank), None);
-        assert_eq!(resolve_db_uri(None, "/nonexistent/pcf.yaml"), None);
+        assert_eq!(resolve_db_uri(None, &blank, None), None);
+        assert_eq!(resolve_db_uri(None, "/nonexistent/pcf.yaml", None), None);
+    }
+
+    /// #3159: `DB_URI` names the store when neither the flag nor the file does.
+    #[test]
+    fn the_environment_names_the_store_last_3159() {
+        let env = || Some(" mongodb://env/nextgcore\n".to_string());
+        let yaml = config("env-yaml", "db_uri: mongodb://yaml/nextgcore\npcf: {}\n");
+        let none = config("env-none", "pcf: {}\n");
+        assert_eq!(
+            resolve_db_uri(None, &none, env()).as_deref(),
+            Some("mongodb://env/nextgcore")
+        );
+        assert_eq!(
+            resolve_db_uri(None, &yaml, env()).as_deref(),
+            Some("mongodb://yaml/nextgcore")
+        );
+        assert_eq!(
+            resolve_db_uri(Some("mongodb://cli/nextgcore"), &none, env()).as_deref(),
+            Some("mongodb://cli/nextgcore")
+        );
+        assert_eq!(resolve_db_uri(None, &none, Some(" ".into())), None);
     }
 
     /// Every shipped pcf.yaml names its store, so every deployment opens it.
@@ -18526,7 +18553,7 @@ mod db_uri_tests_1457 {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let docker = root.join("docker/rust/configs/5gc/pcf.yaml");
         assert!(
-            resolve_db_uri(None, docker.to_str().unwrap()).is_some(),
+            resolve_db_uri(None, docker.to_str().unwrap(), None).is_some(),
             "docker pcf.yaml"
         );
         let cm: serde_yaml::Value = serde_yaml::from_str(
@@ -18537,10 +18564,10 @@ mod db_uri_tests_1457 {
             "k8s",
             cm["data"]["pcf.yaml"].as_str().expect("k8s pcf.yaml"),
         );
-        assert!(resolve_db_uri(None, &k8s).is_some(), "k8s pcf.yaml");
+        assert!(resolve_db_uri(None, &k8s, None).is_some(), "k8s pcf.yaml");
         if let Some(text) = nextgcore_core::helm_render::helm_rendered_config(&root, "pcf.yaml") {
             let helm = config("helm", &text);
-            assert!(resolve_db_uri(None, &helm).is_some(), "Helm pcf.yaml");
+            assert!(resolve_db_uri(None, &helm, None).is_some(), "Helm pcf.yaml");
         }
     }
 }

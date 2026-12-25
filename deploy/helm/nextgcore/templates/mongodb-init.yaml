@@ -86,7 +86,7 @@ spec:
         {{- include "nextgcore.labels" . | nindent 8 }}
     spec:
       restartPolicy: OnFailure
-      {{- if .Values.mongodb.enabled }}
+      {{- if eq (include "nextgcore.inChartMongo" .) "true" }}
       initContainers:
         {{- include "nextgcore.waitForMongo" . | nindent 8 }}
       {{- end }}
@@ -95,13 +95,21 @@ spec:
           image: {{ .Values.mongodb.image.repository }}:{{ .Values.mongodb.image.tag }}
           command:
             - mongosh
+            {{- if .Values.mongodb.uriSecret.name }}
+            # The kubelet fills it in from the environment, so the pod spec does not hold it.
+            - $(MONGODB_URI)
+            {{- else }}
             - {{ include "nextgcore.dbUri" . }}
+            {{- end }}
             - /scripts/mongo-init.js
           # #2526: mongosh writes $HOME/.mongodb; the image's HOME (/data/db) is
           # not writable for a UID the image does not own. /tmp is, for any UID.
           env:
             - name: HOME
               value: /tmp
+            {{- if .Values.mongodb.uriSecret.name }}
+            {{- include "nextgcore.dbUriFromSecret" (dict "name" "MONGODB_URI" "secret" .Values.mongodb.uriSecret) | nindent 12 }}
+            {{- end }}
           volumeMounts:
             - name: init-scripts
               mountPath: /scripts

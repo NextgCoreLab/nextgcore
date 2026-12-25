@@ -621,9 +621,10 @@ fn failing_after(now: Instant, buffer: u32, retransmissions: usize) -> [Associat
 /// for longer than the failure detection takes.
 #[test]
 fn a_reader_that_pauses_loses_nothing() {
-    for network in [PERFECT, BAD] {
+    // BAD can lose six attempts in a row, but not the more than 10 probes of the pause.
+    for (network, limit) in [(PERFECT, 5), (BAD, 10)] {
         for (n, len) in [(20_000, 20), (400, 5000)] {
-            let mut pair = failing_after(Instant::now(), BUFFER, 5);
+            let mut pair = failing_after(Instant::now(), BUFFER, limit);
             let pause = Duration::from_secs(60);
             let took = transfer(network, LIMIT, &mut pair, &numbered(n, len), true, pause);
             println!("{network:?} {n} x {len}: {took:?}");
