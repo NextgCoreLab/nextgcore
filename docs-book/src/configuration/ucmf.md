@@ -11,6 +11,10 @@ The UCMF registers with the NRF as `nfType: UCMF` with two services, `nucmf-ueca
 
 > **Honesty note:** UCMF behavior is validated by this project's own unit tests and the AMF-side RACS tests, not by third-party certification. Known gaps, stated in the source: deleting a provisioning notifies the deletion of the PLMN-assigned IDs it took with it, but TS 29.673 has no event for deleted manufacturer-assigned IDs, so those are not notified; `racsParamEps` / `racsParam5Gs` are taken as hexadecimal octet strings because the TS 29.122 OpenAPI gives them no format.
 
+**Provisioned capabilities.** `racsParam5Gs` holds a `UE-CapabilityRAT-ContainerList` of TS 38.331 and `racsParamEps` one of TS 36.331 (TS 29.122 §5.16.2.1.4). The UCMF puts the list into the UE Radio Capability that the RAN uses, and derives the other format and the paging parts. Octets that are no such list are reported as `OTHER_REASON` for their RACS ID. A `GET` returns what the consumer sent.
+
+**Changing a provisioning.** A `PATCH` changes only the RACS IDs that it names. A `PUT` keeps the entry of a RACS ID whose configuration stays the same. Such an entry keeps its Dictionary Entry ID and its PLMN-assigned ID. A RACS ID that fails keeps its old entry. When a `PATCH` removes the last RACS ID, the answer is `200` with an empty `racsConfigs`, and the resource stays until its creator deletes it.
+
 ## Example configuration
 
 From `docker/rust/configs/5gc/ucmf.yaml` (mounted by `docker-compose.yml`, which runs the daemon with `--sbi-addr 172.23.0.39 --sbi-port 7777 --nrf-uri https://172.23.0.10:7777`):

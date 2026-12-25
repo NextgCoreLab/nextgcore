@@ -1,4 +1,5 @@
 # The configuration of nssf-verify: two slices, and SST 2 closed for the home PLMN 001-01.
+# It is the home NSSF of 001-02 as well, where SST 5 is a slice at another NRF.
 # No NRF, so it registers nowhere. scenario.sh has no token, hence `require: false`; the
 # listener is on loopback.
 nssf:
@@ -14,6 +15,11 @@ nssf:
           s_nssai: { sst: 1 }
         - uri: http://127.0.0.1:7777
           s_nssai: { sst: 2 }
+        - uri: http://nrf.home:7777
+          s_nssai: { sst: 5 }
   snssai_restrictions:
     - home_plmn: { mcc: "001", mnc: "01" }
       restricted: [ { sst: 2 } ]
+  home_nssf:
+    - home_plmn: { mcc: "001", mnc: "02" }
+      uri: http://127.0.0.1:7777

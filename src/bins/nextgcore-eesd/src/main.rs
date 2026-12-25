@@ -469,6 +469,11 @@ async fn main() -> Result<()> {
         log::warn!("{warning}");
     }
     eec_policy::set_policies(eec_policies);
+    // What this EES tells its ECS about itself, and what the ECS role adds to the EESs.
+    let profile = ecs_registration::ProfileConfig::from_root(&config_root);
+    ecs_registration::set_profile(profile.map_err(|e| anyhow::anyhow!("{e}"))?);
+    let ecs_config = ecs_role::EcsConfig::from_root(&config_root);
+    ecs_role::set_config(ecs_config.map_err(|e| anyhow::anyhow!("{e}"))?);
     nextgcore_demo::init_from_root(&config_root, &demos::registry())
         .map_err(|e| anyhow::anyhow!("{e} ({e:?})"))?;
     // nextgsim#471: `ees.edge_budget` is validated whenever the feature is built,
@@ -605,12 +610,16 @@ async fn main() -> Result<()> {
     #[cfg(feature = "demo-d443f-compute-upf")]
     let _edn_resolver = compute_upf::spawn_resolver();
     // X3 (nextgsim#472, #476): /metrics while any demo is active, whichever it
-    // is; with every demo off there is no listener.
-    let _metrics = if demos::serves_metrics(nextgcore_demo::installed()) {
+    // is, and with an ECS (#3040); otherwise there is no listener.
+    let ecs = args.ecs_uri.is_some();
+    let _metrics = if ecs || demos::serves_metrics(nextgcore_demo::installed()) {
         nextgcore_metrics::nf::serve_nf_metrics(
             "EES",
             "EES_METRICS_PORT",
-            Arc::new(demos::render_metrics),
+            Arc::new(move || match ecs {
+                true => demos::render_metrics() + &ecs_registration::render_metrics(),
+                false => demos::render_metrics(),
+            }),
         )
         .await
     } else {
@@ -623,20 +632,21 @@ async fn main() -> Result<()> {
     ecs_role::init_from_env();
 
     // #1312: the ECS gets the advertised host, never a wildcard.
-    match sbi.registration_host() {
-        Ok(host) => {
-            ecs_registration::start_ecs_registration(
-                args.ecs_uri.as_deref(),
-                &ees_id,
-                serves_tls,
-                host,
-                sbi_port,
-            )
-            .await
+    let ecs_registration = match sbi.registration_host() {
+        Ok(host) => ecs_registration::start_ecs_registration(
+            args.ecs_uri.as_deref(),
+            &ees_id,
+            serves_tls,
+            host,
+            sbi_port,
+        ),
+        Err(why) => {
+            if args.ecs_uri.is_some() {
+                log::error!("{why} (ECS registration skipped)");
+            }
+            None
         }
-        Err(why) if args.ecs_uri.is_some() => log::error!("{why} (ECS registration skipped)"),
-        Err(_) => {}
-    }
+    };
 
     // eesd-12: drop lapsed EAS/EEC registrations on a periodic schedule.
     spawn_lifecycle_sweep();
@@ -652,6 +662,10 @@ async fn main() -> Result<()> {
     #[cfg(feature = "demo-d443a-edge-budget")]
     if edge_budget::serving() {
         edge_budget::release_subscription(Duration::from_secs(2)).await;
+    }
+    // #3040: no client is directed to this EES any more.
+    if let Some(registration) = ecs_registration {
+        registration.deregister(Duration::from_secs(2)).await;
     }
     // #1529: after the SMF DELETE above, which needed the token.
     nextgcore_sbi::heartbeat::deregister_self().await;
@@ -1163,6 +1177,7 @@ fn spawn_lifecycle_sweep() {
             if let Ok(ctx) = ees_self().read() {
                 ctx.sweep_expired(now);
             }
+            ecs_role::sweep();
         }
     });
 }
@@ -4575,6 +4590,7 @@ mod tests {
             "eesProf": {
                 "eesId": "ees-router.example.com",
                 "endPt": { "uri": "http://10.0.0.9:7814" },
+                "eecRegConf": true,
                 "easIds": ["eas-router"],
             },
         });
@@ -4628,14 +4644,17 @@ mod tests {
 
         // Discovery finds it, which is the point of registering at all.
         let discovered = block_on(ees_sbi_request_handler(as_ees(
-            SbiRequest::post("/eecs-targeteesdiscovery/v1/target-ees-discovery")
-                .with_json_body(&serde_json::json!({ "easId": "eas-router" }))
-                .expect("serialize"),
+            SbiRequest::get("/eecs-targeteesdiscovery/v1/ees-profiles")
+                .with_param("ees-id", "ees-source")
+                .with_param("eas-id", "eas-router"),
         )));
         assert_eq!(discovered.status, 200);
         let found: serde_json::Value =
             serde_json::from_str(discovered.http.content.as_deref().expect("body")).expect("json");
-        assert_eq!(found["eesProfiles"][0]["eesId"], "ees-router.example.com");
+        assert_eq!(
+            found["ednCnfgInfo"][0]["eess"][0]["eesId"],
+            "ees-router.example.com"
+        );
 
         ecs_role::set_for_test(false);
         ecs_role::clear_registry_for_test();
@@ -4663,6 +4682,7 @@ mod tests {
             "eesProf": {
                 "eesId": "ees-2050.example.com",
                 "endPt": {"uri": "http://10.0.0.9:7814"},
+                "eecRegConf": true,
                 "easIds": ["eas-2050"],
             },
         });
@@ -4682,19 +4702,16 @@ mod tests {
             r.http.content
         );
         assert_eq!(count(), before, "nothing stored");
-        for (path, b) in [
-            (
-                "/eecs-serviceprovisioning/v1/provisioning-requests",
-                serde_json::json!({"eecId": "e"}),
-            ),
-            (
-                "/eecs-targeteesdiscovery/v1/target-ees-discovery",
-                serde_json::json!({"easId": "x"}),
-            ),
+        for r in [
+            SbiRequest::post("/eecs-serviceprovisioning/v1/request")
+                .with_json_body(&serde_json::json!({"eecId": "e"}))
+                .unwrap(),
+            SbiRequest::get("/eecs-targeteesdiscovery/v1/ees-profiles")
+                .with_param("ees-id", "s")
+                .with_param("eas-id", "x"),
         ] {
-            let r = block_on(ees_sbi_request_handler(
-                SbiRequest::post(path).with_json_body(&b).unwrap(),
-            ));
+            let path = r.header.uri.clone();
+            let r = block_on(ees_sbi_request_handler(r));
             assert_eq!(r.status, 401, "anonymous {path}");
         }
 
@@ -4770,17 +4787,22 @@ mod tests {
         };
         let calls = [
             (
-                "/eecs-targeteesdiscovery/v1/target-ees-discovery",
-                serde_json::json!({"easId": "x"}),
+                SbiRequest::get("/eecs-targeteesdiscovery/v1/ees-profiles")
+                    .with_param("ees-id", "s")
+                    .with_param("eas-id", "x"),
                 ecs_role::SCOPE_TARGET_EES_DISCOVERY,
+                404,
             ),
             (
-                "/eecs-serviceprovisioning/v1/provisioning-requests",
-                serde_json::json!({"eecId": "e"}),
+                SbiRequest::post("/eecs-serviceprovisioning/v1/request")
+                    .with_json_body(&serde_json::json!({"eecId": "e"}))
+                    .unwrap(),
                 ecs_role::SCOPE_SERVICE_PROVISIONING,
+                204,
             ),
         ];
-        for (path, body, scope) in &calls {
+        for (call, scope, served) in &calls {
+            let path = &call.header.uri;
             for types in [&["SCP"][..], &["SEPP"][..], &[][..]] {
                 // #2089: a typeless certificate alone is refused under both
                 // profiles: under production by #2065's shared rule (no
@@ -4789,10 +4811,7 @@ mod tests {
                 // is read once, before the handler runs, so the expectation is
                 // the one for the profile the handler sees.
                 let production = nextgcore_sbi::owner_binding::identity_required();
-                let r = block_on(ees_sbi_request_handler(with_cert(
-                    SbiRequest::post(*path).with_json_body(body).unwrap(),
-                    types,
-                )));
+                let r = block_on(ees_sbi_request_handler(with_cert(call.clone(), types)));
                 let want = if types.is_empty() && production {
                     403
                 } else {
@@ -4800,20 +4819,17 @@ mod tests {
                 };
                 assert_eq!(r.status, want, "{path} with only a {types:?} certificate");
             }
-            // Through the relay with the consumer's token: served.
-            let relayed = with_cert(
-                SbiRequest::post(*path).with_json_body(body).unwrap(),
-                &["SCP"],
-            )
-            .with_header("Authorization", bearer_sub(&sk, "k1", scope, "eec-2050"));
+            // Through the relay with the consumer's token: served (no EES is registered).
+            let relayed = with_cert(call.clone(), &["SCP"])
+                .with_header("Authorization", bearer_sub(&sk, "k1", scope, "eec-2050"));
             assert_eq!(
                 block_on(ees_sbi_request_handler(relayed)).status,
-                200,
+                *served,
                 "{path} relayed with a token"
             );
         }
         let registration = serde_json::json!({
-            "eesProf": {"eesId": "ees-amf-2050", "endPt": {"uri": "http://10.0.0.9:7814"}},
+            "eesProf": {"eesId": "ees-amf-2050", "endPt": {"uri": "http://10.0.0.9:7814"}, "eecRegConf": true},
         });
         let amf = with_cert(
             SbiRequest::post("/eecs-eesregistration/v1/registrations")
@@ -4852,7 +4868,7 @@ mod tests {
         auth::set_auth_jwks(jwks_for(&sk, "k1"));
         let register = |ees: &str, types: &[&str], token: bool| {
             let body = serde_json::json!({
-                "eesProf": {"eesId": ees, "endPt": {"uri": "http://10.0.0.9:7814"}},
+                "eesProf": {"eesId": ees, "endPt": {"uri": "http://10.0.0.9:7814"}, "eecRegConf": true},
             });
             let mut r = SbiRequest::post("/eecs-eesregistration/v1/registrations")
                 .with_json_body(&body)
@@ -4931,7 +4947,7 @@ mod tests {
         const INSTANCE: &str = "22260000-0000-4000-8000-0000000000e1";
         let register = |ees: &str, types: &[&str]| {
             let body = serde_json::json!({
-                "eesProf": {"eesId": ees, "endPt": {"uri": "http://10.0.0.9:7814"}},
+                "eesProf": {"eesId": ees, "endPt": {"uri": "http://10.0.0.9:7814"}, "eecRegConf": true},
             });
             let mut r = SbiRequest::post("/eecs-eesregistration/v1/registrations")
                 .with_json_body(&body)
@@ -4993,14 +5009,14 @@ mod tests {
 
         // #2050: a verified client certificate is the caller's identity, so
         // no token (and no JWKS) is needed.
-        let mut with_cert = SbiRequest::post("/eecs-serviceprovisioning/v1/provisioning-requests")
+        let mut with_cert = SbiRequest::post("/eecs-serviceprovisioning/v1/request")
             .with_json_body(&serde_json::json!({ "eecId": "eec-1" }))
             .expect("serialize");
         with_cert.peer_cert_nf_instance_id = Some("20500000-0000-4000-8000-0000000000e1".into());
         with_cert.peer_cert_nf_types = vec!["EES".into()];
         let resp = block_on(ees_sbi_request_handler(with_cert));
         assert_eq!(
-            resp.status, 200,
+            resp.status, 204,
             "EDGE-4 provisioning must not be gated on an EES service scope"
         );
 

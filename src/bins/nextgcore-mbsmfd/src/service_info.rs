@@ -305,6 +305,19 @@ pub fn qos_flows(info: &Value, current: &[MbsQosFlow]) -> Result<Vec<MbsQosFlow>
     Ok(flows)
 }
 
+/// The `mbsFlowDescs` (IPFilterRules) of the media component `flow` carries.
+pub fn flow_descriptions(info: Option<&Value>, flow: &MbsQosFlow) -> Vec<String> {
+    let component = flow.component.map(|n| n.to_string());
+    info.and_then(|i| i.get("mbsMediaComps")?.get(component?)?.get("mbsFlowDescs"))
+        .and_then(Value::as_array)
+        .map(|all| {
+            all.iter()
+                .filter_map(|d| d.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// TS 29.532 `QosInfo` for the change from `old` to `new`: the flows to add or
 /// modify, and the QFIs to release. `None` when nothing changed.
 pub fn qos_info(old: &[MbsQosFlow], new: &[MbsQosFlow]) -> Option<Value> {

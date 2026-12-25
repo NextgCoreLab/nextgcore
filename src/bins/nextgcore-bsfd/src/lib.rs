@@ -867,6 +867,102 @@ fn parse_pcf_ip_endpoints(v: &serde_json::Value) -> Vec<context::PcfIpEndpoint> 
         .unwrap_or_default()
 }
 
+/// TS 29.510 `IpEndPoint` array of `endpoints`.
+fn ip_end_points(endpoints: &[context::PcfIpEndpoint]) -> serde_json::Value {
+    endpoints
+        .iter()
+        .map(|ep| {
+            let mut e = serde_json::Map::new();
+            if let Some(ref a) = ep.addr {
+                e.insert("ipv4Address".to_string(), serde_json::json!(a));
+            }
+            if let Some(ref a6) = ep.addr6 {
+                e.insert("ipv6Address".to_string(), serde_json::json!(a6));
+            }
+            if ep.is_port {
+                e.insert("port".to_string(), serde_json::json!(ep.port));
+            }
+            serde_json::Value::Object(e)
+        })
+        .collect()
+}
+
+/// The S-NSSAI `snssai` with its `sst`, already read.
+fn binding_snssai(snssai: &serde_json::Value, sst: u64) -> context::SNssai {
+    let sd = snssai["sd"]
+        .as_str()
+        .and_then(|s| u32::from_str_radix(s, 16).ok());
+    context::SNssai::new(sst as u8, sd)
+}
+
+/// #3016: a `paraCom`. The error is the member that has no valid value.
+fn parameter_combination(
+    asked: &serde_json::Value,
+) -> Result<context::ParameterCombination, &'static str> {
+    let text = |name: &'static str| match asked.get(name) {
+        None => Ok(None),
+        Some(v) => v.as_str().map(|v| Some(v.to_string())).ok_or(name),
+    };
+    let snssai = match asked.get("snssai") {
+        None => None,
+        Some(v) => {
+            let sst = v["sst"].as_u64().filter(|sst| *sst <= 255);
+            Some(binding_snssai(v, sst.ok_or("snssai")?))
+        }
+    };
+    if !asked.is_object() {
+        return Err("not an object");
+    }
+    Ok(context::ParameterCombination {
+        supi: text("supi")?,
+        dnn: text("dnn")?,
+        snssai,
+    })
+}
+
+/// The 403 of the SamePcf feature (TS 29.521 §4.2.2.2): another PCF, that of
+/// `held`, has the combination.
+fn same_pcf_refusal(held: &context::BsfSess) -> SbiResponse {
+    let mut ext = serde_json::json!({
+        "status": 403,
+        "cause": "EXISTING_BINDING_INFO_FOUND",
+    });
+    // BindingResp (the ExtProblemDetails extension) defines
+    // pcfSmFqdn / pcfSmIpEndPoints: the Npcf_SMPolicyControl
+    // endpoint, NOT the PolicyAuthorization address. Emitting
+    // pcf_fqdn here advertised the wrong service and routed
+    // SamePcf recovery to the wrong node. Fall back to the
+    // PolicyAuthorization address only when no SM address was
+    // registered, and say so rather than substituting silently.
+    let sm_fqdn = held.pcf_sm_fqdn.as_ref().or_else(|| {
+        if held.pcf_fqdn.is_some() {
+            log::warn!(
+                "SamePcf 403: no pcfSmFqdn registered for this binding; \
+                 falling back to pcfFqdn, which may not host \
+                 Npcf_SMPolicyControl"
+            );
+        }
+        held.pcf_fqdn.as_ref()
+    });
+    if let Some(fqdn) = sm_fqdn {
+        ext["pcfSmFqdn"] = serde_json::json!(fqdn);
+    }
+    let sm_eps = if !held.pcf_sm_ip.is_empty() {
+        &held.pcf_sm_ip
+    } else {
+        &held.pcf_ip
+    };
+    if !sm_eps.is_empty() {
+        ext["pcfSmIpEndPoints"] = ip_end_points(sm_eps);
+    }
+    // TS 29.521 declares this 403 as application/problem+json with
+    // ExtProblemDetails. with_json_body hardcodes application/json
+    // (message.rs:553), and with_problem cannot be used because
+    // ExtProblemDetails is allOf [ProblemDetails, BindingResp] -- it
+    // carries members the typed ProblemDetails has no room for.
+    SbiResponse::with_status(403).with_body(ext.to_string(), "application/problem+json")
+}
+
 async fn handle_pcf_binding_create(request: &SbiRequest) -> SbiResponse {
     log::info!("PCF Binding Create");
 
@@ -973,120 +1069,61 @@ async fn handle_pcf_binding_create(request: &SbiRequest) -> SbiResponse {
     }
 
     // bsfd-07: SamePcf duplicate detection.
-    // Only fires when the SamePcf feature was negotiated AND paraCom is present.
-    if negotiated_features & SAME_PCF_BIT != 0 && binding_data.get("paraCom").is_some() {
-        if let Some(supi_val) = binding_data.get("supi").and_then(|v| v.as_str()) {
-            let check_sd = binding_data
-                .get("snssai")
-                .and_then(|s| s.get("sd"))
-                .and_then(|v| v.as_str())
-                .and_then(|s| u32::from_str_radix(s, 16).ok());
-            let check_snssai = context::SNssai::new(sst as u8, check_sd);
-            let dup = {
-                let ctx = bsf_self();
-                ctx.read()
-                    .ok()
-                    .and_then(|g| g.sess_find_by_dnn_snssai_supi(dnn, &check_snssai, supi_val))
-            };
-            if let Some(dup) = dup {
-                let mut ext = serde_json::Map::new();
-                ext.insert("status".to_string(), serde_json::json!(403));
-                ext.insert(
-                    "cause".to_string(),
-                    serde_json::json!("EXISTING_BINDING_INFO_FOUND"),
-                );
-                // BindingResp (the ExtProblemDetails extension) defines
-                // pcfSmFqdn / pcfSmIpEndPoints: the Npcf_SMPolicyControl
-                // endpoint, NOT the PolicyAuthorization address. Emitting
-                // dup.pcf_fqdn here advertised the wrong service and routed
-                // SamePcf recovery to the wrong node. Fall back to the
-                // PolicyAuthorization address only when no SM address was
-                // registered, and say so rather than substituting silently.
-                let sm_fqdn = dup.pcf_sm_fqdn.as_ref().or_else(|| {
-                    if dup.pcf_fqdn.is_some() {
-                        log::warn!(
-                            "SamePcf 403: no pcfSmFqdn registered for this binding; \
-                             falling back to pcfFqdn, which may not host \
-                             Npcf_SMPolicyControl"
-                        );
-                    }
-                    dup.pcf_fqdn.as_ref()
-                });
-                if let Some(fqdn) = sm_fqdn {
-                    ext.insert(
-                        "pcfSmFqdn".to_string(),
-                        serde_json::Value::String(fqdn.clone()),
-                    );
+    // Only when the SamePcf feature was negotiated AND paraCom is present.
+    let snssai = binding_snssai(&binding_data["snssai"], sst);
+    let supi = binding_data.get("supi").and_then(|v| v.as_str());
+    let same_pcf = match binding_data.get("paraCom") {
+        Some(asked) if negotiated_features & SAME_PCF_BIT != 0 => {
+            match parameter_combination(asked) {
+                // It names nothing to compare: the binding's own values.
+                Ok(context::ParameterCombination {
+                    supi: None,
+                    dnn: None,
+                    snssai: None,
+                }) => supi.map(|supi| context::ParameterCombination {
+                    supi: Some(supi.to_string()),
+                    dnn: Some(dnn.to_string()),
+                    snssai: Some(snssai.clone()),
+                }),
+                Ok(asked) => Some(asked),
+                Err(member) => {
+                    return send_bad_request(
+                        &format!("Invalid paraCom: {member}"),
+                        Some("OPTIONAL_IE_INCORRECT"),
+                    )
                 }
-                let sm_eps = if !dup.pcf_sm_ip.is_empty() {
-                    &dup.pcf_sm_ip
-                } else {
-                    &dup.pcf_ip
-                };
-                if !sm_eps.is_empty() {
-                    let eps: Vec<serde_json::Value> = sm_eps
-                        .iter()
-                        .map(|ep| {
-                            let mut e = serde_json::Map::new();
-                            if let Some(ref a) = ep.addr {
-                                e.insert(
-                                    "ipv4Address".to_string(),
-                                    serde_json::Value::String(a.clone()),
-                                );
-                            }
-                            if let Some(ref a6) = ep.addr6 {
-                                e.insert(
-                                    "ipv6Address".to_string(),
-                                    serde_json::Value::String(a6.clone()),
-                                );
-                            }
-                            if ep.is_port {
-                                e.insert(
-                                    "port".to_string(),
-                                    serde_json::Value::Number(ep.port.into()),
-                                );
-                            }
-                            serde_json::Value::Object(e)
-                        })
-                        .collect();
-                    ext.insert(
-                        "pcfSmIpEndPoints".to_string(),
-                        serde_json::Value::Array(eps),
-                    );
-                }
-                // TS 29.521 declares this 403 as application/problem+json with
-                // ExtProblemDetails. with_json_body hardcodes application/json
-                // (message.rs:553), and with_problem cannot be used because
-                // ExtProblemDetails is allOf [ProblemDetails, BindingResp] -- it
-                // carries members the typed ProblemDetails has no room for.
-                return SbiResponse::with_status(403).with_body(
-                    serde_json::Value::Object(ext).to_string(),
-                    "application/problem+json",
-                );
             }
         }
-    }
+        _ => None,
+    };
 
-    // Add session to context
+    // Add session to context. It has what `paraCom` is compared with from the
+    // start, so that a registration at the same time finds it (#3016).
     let ctx = bsf_self();
-    let sess = ctx
-        .read()
-        .map_err(|_| context::BindingRefused::Full)
-        .and_then(|context| context.sess_add_binding(ipv4addr, ipv6prefix, mac_addr48));
+    let sess = context::BsfContext::sess_of_addresses(ipv4addr, ipv6prefix, mac_addr48).and_then(
+        |mut sess| {
+            sess.dnn = Some(dnn.to_string());
+            sess.s_nssai = snssai;
+            sess.supi = supi.map(str::to_string);
+            // For the answer to such a registration.
+            sess.pcf_fqdn = pcf_fqdn.map(str::to_string);
+            sess.pcf_ip = parse_pcf_ip_endpoints(&binding_data["pcfIpEndPoints"]);
+            sess.pcf_sm_fqdn = binding_data["pcfSmFqdn"].as_str().map(str::to_string);
+            sess.pcf_sm_ip = parse_pcf_ip_endpoints(&binding_data["pcfSmIpEndPoints"]);
+            let now = nextgcore_sbi::datetime::now_epoch_secs() as i64;
+            let context = ctx.read().map_err(|_| context::BindingRefused::Full)?;
+            Ok(context.sess_add_same_pcf(sess, same_pcf.as_ref(), now))
+        },
+    );
+    let sess = match sess {
+        Ok(Err(held)) => return same_pcf_refusal(&held),
+        Ok(Ok(sess)) => sess,
+        Err(why) => Err(why),
+    };
 
     match sess {
         Ok(mut sess) => {
             sess.owner = owner;
-            sess.dnn = Some(dnn.to_string());
-            let sd = binding_data
-                .get("snssai")
-                .and_then(|s| s.get("sd"))
-                .and_then(|v| v.as_str())
-                .and_then(|s| u32::from_str_radix(s, 16).ok());
-            sess.s_nssai = context::SNssai::new(sst as u8, sd);
-            if let Some(supi) = binding_data.get("supi").and_then(|v| v.as_str()) {
-                sess.supi = Some(supi.to_string());
-            }
             if let Some(gpsi) = binding_data.get("gpsi").and_then(|v| v.as_str()) {
                 sess.gpsi = Some(gpsi.to_string());
             }
@@ -1096,22 +1133,6 @@ async fn handle_pcf_binding_create(request: &SbiRequest) -> SbiResponse {
             // bsfd-06: store the negotiated suppFeat for this session.
             sess.management_features = negotiated_features;
 
-            if let Some(v) = pcf_fqdn {
-                sess.pcf_fqdn = Some(v.to_string());
-            }
-            if let Some(endpoints) = binding_data.get("pcfIpEndPoints") {
-                sess.pcf_ip = parse_pcf_ip_endpoints(endpoints);
-            }
-            // The SM-PCF address is a DISTINCT PcfBinding member from the
-            // PolicyAuthorization one above (TS 29.521 :1101-1108) and is what the
-            // SamePcf 403 must advertise. It was never parsed, so that 403
-            // relabelled the PolicyAuthorization address as the SM one.
-            if let Some(v) = binding_data.get("pcfSmFqdn").and_then(|v| v.as_str()) {
-                sess.pcf_sm_fqdn = Some(v.to_string());
-            }
-            if let Some(endpoints) = binding_data.get("pcfSmIpEndPoints") {
-                sess.pcf_sm_ip = parse_pcf_ip_endpoints(endpoints);
-            }
             // Framed routes (PcfBinding.ipv4FrameRouteList / ipv6FrameRouteList,
             // :1126-1134). Only the PATCH path parsed these, yet discovery
             // matching depends on them (context ipv4_in_frame_routes /
@@ -1230,6 +1251,63 @@ fn refuse_clean_up_callback(uri: &str) -> Option<SbiResponse> {
     ))
 }
 
+/// The end points of a PCF, and its `pcfId`, `pcfSetId` and `bindLevel`, as far as
+/// they are held.
+fn insert_pcf(
+    info: &mut serde_json::Map<String, serde_json::Value>,
+    endpoints: &[context::PcfIpEndpoint],
+    identity: [&Option<String>; 3],
+) {
+    if !endpoints.is_empty() {
+        info.insert("pcfIpEndPoints".to_string(), ip_end_points(endpoints));
+    }
+    for (name, value) in ["pcfId", "pcfSetId", "bindLevel"].iter().zip(identity) {
+        if let Some(value) = value {
+            info.insert((*name).to_string(), serde_json::json!(value));
+        }
+    }
+}
+
+/// #3013: the body of the answer that makes or replaces `sub`
+/// (`BsfSubscriptionResp`): the subscription, and as `eventNotifs` the bindings
+/// it asks about that the BSF has already (TS 29.521 §4.2.6.2).
+///
+/// Read after the subscription is stored: a binding that is made meanwhile may
+/// be told twice, here and in a notification, but never not at all.
+fn subscription_answer(sub: &context::BsfSubscription) -> serde_json::Value {
+    let now = nextgcore_sbi::datetime::now_epoch_secs();
+    let (sessions, ues) = match context::bsf_self().read() {
+        Ok(c) => c.bindings_of(&sub.supi, now as i64),
+        Err(_) => Default::default(),
+    };
+    let sessions = sessions.iter().map(|s| {
+        (
+            "PCF_PDU_SESSION_BINDING_REGISTRATION",
+            pdu_session_event_info(s),
+        )
+    });
+    let ues = ues
+        .iter()
+        .map(|b| ("PCF_UE_BINDING_REGISTRATION", ue_binding_event_info(b)));
+    let events: Vec<serde_json::Value> = sessions
+        .chain(ues)
+        .filter(|(event, _)| sub.wants(event, Some(&sub.supi), now))
+        .map(|(event, mut info)| {
+            info["event"] = serde_json::json!(event);
+            info
+        })
+        .collect();
+    let mut answer = sub.raw.clone();
+    if let Some(answer) = answer.as_object_mut() {
+        // Not what the consumer may have sent under that name.
+        answer.remove("eventNotifs");
+        if !events.is_empty() {
+            answer.insert("eventNotifs".to_string(), serde_json::Value::Array(events));
+        }
+    }
+    answer
+}
+
 /// The `PcfForPduSessionInfo`-shaped members describing the binding an event is
 /// about (TS 29.521 `BsfEventNotification.pcfForPduSessInfos`).
 ///
@@ -1251,9 +1329,24 @@ fn pdu_session_event_info(sess: &context::BsfSess) -> serde_json::Value {
     if let Some(ref fqdn) = sess.pcf_fqdn {
         info.insert("pcfFqdn".to_string(), serde_json::json!(fqdn));
     }
-    if let Some(ref id) = sess.pcf_id {
-        info.insert("pcfId".to_string(), serde_json::json!(id));
+    // #3015: which UE address the event is about, and where the PCF is.
+    if let Some(ref addr) = sess.ipv4addr_string {
+        info.insert("ipv4Addr".to_string(), serde_json::json!(addr));
     }
+    if let Some(ref domain) = sess.ip_domain {
+        info.insert("ipDomain".to_string(), serde_json::json!(domain));
+    }
+    if let Some(ref prefix) = sess.ipv6prefix_string {
+        info.insert("ipv6Prefixes".to_string(), serde_json::json!([prefix]));
+    }
+    if let Some(ref mac) = sess.mac_addr48 {
+        info.insert("macAddrs".to_string(), serde_json::json!([mac]));
+    }
+    insert_pcf(
+        &mut info,
+        &sess.pcf_ip,
+        [&sess.pcf_id, &sess.pcf_set_id, &sess.bind_level],
+    );
     serde_json::json!({ "pcfForPduSessInfos": [serde_json::Value::Object(info)] })
 }
 
@@ -1264,9 +1357,11 @@ fn ue_binding_event_info(binding: &context::PcfUeBinding) -> serde_json::Value {
     if let Some(ref fqdn) = binding.pcf_fqdn {
         info.insert("pcfFqdn".to_string(), serde_json::json!(fqdn));
     }
-    if let Some(ref id) = binding.pcf_id {
-        info.insert("pcfId".to_string(), serde_json::json!(id));
-    }
+    insert_pcf(
+        &mut info,
+        &binding.pcf_ip,
+        [&binding.pcf_id, &binding.pcf_set_id, &binding.bind_level],
+    );
     serde_json::json!({ "pcfForUeInfo": serde_json::Value::Object(info) })
 }
 
@@ -1441,9 +1536,11 @@ async fn handle_bsf_subscription_create(request: &SbiRequest) -> SbiResponse {
         Ok(s) => context::BsfSubscription { owner, ..s },
         Err(resp) => return *resp,
     };
-    let raw = sub.raw.clone();
     let ctx = context::bsf_self();
-    let stored = ctx.read().map(|c| c.subscription_add(sub)).unwrap_or(false);
+    let stored = ctx
+        .read()
+        .map(|c| c.subscription_add(sub.clone()))
+        .unwrap_or(false);
     if !stored {
         // #2084: bounded, so a consumer cannot grow the set without limit.
         log::warn!(
@@ -1462,7 +1559,7 @@ async fn handle_bsf_subscription_create(request: &SbiRequest) -> SbiResponse {
     }
     log::info!("Nbsf_Management subscription created: {sub_id}");
     SbiResponse::with_status(201)
-        .with_json_body(&raw)
+        .with_json_body(&subscription_answer(&sub))
         .unwrap_or_else(|_| SbiResponse::with_status(201))
         .with_header(
             "Location",
@@ -1507,14 +1604,13 @@ async fn handle_bsf_subscription_replace(sub_id: &str, request: &SbiRequest) -> 
         },
         Err(resp) => return *resp,
     };
-    let raw = sub.raw.clone();
     if let Ok(c) = ctx.read() {
         // A replacement of a held subscription is never refused by the bound.
-        let _ = c.subscription_add(sub);
+        let _ = c.subscription_add(sub.clone());
     }
     log::info!("Nbsf_Management subscription {sub_id} replaced");
     SbiResponse::with_status(200)
-        .with_json_body(&raw)
+        .with_json_body(&subscription_answer(&sub))
         .unwrap_or_else(|_| SbiResponse::with_status(200))
 }
 
@@ -4915,6 +5011,173 @@ mod tests {
         assert_eq!(
             resp.status, 204,
             "GET /pcfBindings DOES define 204; this must not be normalised away"
+        );
+    }
+
+    /// #3013, #3015: a subscription is answered with the bindings that are there,
+    /// with everything the BSF holds of them, and so is its replacement.
+    #[tokio::test]
+    async fn a_subscription_is_told_what_is_there_already_3013() {
+        let (_srv, client) = start_bsf().await;
+        let supi = "imsi-001010000003013";
+        let events = [
+            "PCF_PDU_SESSION_BINDING_REGISTRATION",
+            "PCF_UE_BINDING_REGISTRATION",
+        ];
+        let mut doc = bsf_sub_doc("http://127.0.0.1:9/notify", supi, &events);
+        doc["eventNotifs"] = json!("not from the consumer");
+        let subscribe = async || {
+            let resp = client
+                .post_json("/nbsf-management/v1/subscriptions", &doc)
+                .await
+                .expect("POST subscription");
+            assert_eq!(resp.status, 201);
+            let answer: serde_json::Value =
+                serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+            (resp.http.get_header("Location").cloned().unwrap(), answer)
+        };
+        let (at, nothing_yet) = subscribe().await;
+        assert_eq!(nothing_yet.get("eventNotifs"), None);
+        assert_eq!(nothing_yet["supi"], supi);
+
+        let pcf = json!({
+            "supi": supi,
+            "pcfIpEndPoints": [{"ipv4Address": "10.0.0.13", "port": 7777}],
+            "pcfId": "30130000-0000-4000-8000-000000000001",
+            "pcfSetId": "set1.pcfset.5gc.mnc001.mcc001",
+            "bindLevel": "NF_SET",
+        });
+        let mut session = pcf.clone();
+        for (name, value) in [
+            ("dnn", json!("internet")),
+            ("snssai", json!({"sst": 1, "sd": "010203"})),
+            ("ipv4Addr", json!("10.45.30.13")),
+            ("ipDomain", json!("site-1")),
+            ("ipv6Prefix", json!("2001:db8:3013::/64")),
+            ("macAddr48", json!("00-11-22-33-30-13")),
+        ] {
+            session[name] = value;
+        }
+        let mut ue = pcf.clone();
+        ue["pcfForUeIpEndPoints"] = pcf["pcfIpEndPoints"].clone();
+        ue.as_object_mut().unwrap().remove("pcfIpEndPoints");
+        for (path, body) in [("pcfBindings", &session), ("pcf-ue-bindings", &ue)] {
+            let resp = client
+                .post_json(&format!("/nbsf-management/v1/{path}"), body)
+                .await
+                .expect("POST binding");
+            assert_eq!(resp.status, 201, "{path}: {:?}", resp.http.content);
+        }
+
+        let mut pcf_info = pcf.clone();
+        pcf_info.as_object_mut().unwrap().remove("supi");
+        let mut session_info = pcf_info.clone();
+        for (name, value) in [
+            ("dnn", json!("internet")),
+            ("snssai", json!({"sst": 1, "sd": "010203"})),
+            ("ipv4Addr", json!("10.45.30.13")),
+            ("ipDomain", json!("site-1")),
+            ("ipv6Prefixes", json!(["2001:db8:3013::/64"])),
+            ("macAddrs", json!(["00-11-22-33-30-13"])),
+        ] {
+            session_info[name] = value;
+        }
+        let want = json!([
+            { "event": events[0], "pcfForPduSessInfos": [session_info] },
+            { "event": events[1], "pcfForUeInfo": pcf_info },
+        ]);
+        let (_, answer) = subscribe().await;
+        assert_eq!(answer["eventNotifs"], want);
+        assert_eq!(answer["notifCorreId"], doc["notifCorreId"]);
+
+        // The first one, replaced: only what it asks for now.
+        let mut one = doc.clone();
+        one["events"] = json!([events[1]]);
+        let resp = client.put_json(&at, &one).await.expect("PUT subscription");
+        assert_eq!(resp.status, 200);
+        let answer: serde_json::Value =
+            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+        assert_eq!(answer["eventNotifs"], json!([want[1]]));
+    }
+
+    /// #3016: `paraCom` says what is compared, whatever the binding itself has.
+    #[tokio::test]
+    async fn the_values_in_para_com_are_compared_3016() {
+        let (_srv, client) = start_bsf().await;
+        let supi = "imsi-001010000003016";
+        let register = async |n: u8, dnn: &str, para_com: serde_json::Value| {
+            let body = json!({
+                "supi": supi,
+                "ipv4Addr": format!("10.45.30.{n}"),
+                "dnn": dnn,
+                "snssai": {"sst": 1},
+                "pcfSmFqdn": format!("pcf{n}.example.com"),
+                "pcfFqdn": format!("pcf{n}.example.com"),
+                "suppFeat": "4",
+                "paraCom": para_com,
+            });
+            let resp = client
+                .post_json("/nbsf-management/v1/pcfBindings", &body)
+                .await
+                .expect("POST binding");
+            let body: serde_json::Value =
+                serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+            (resp.status, body)
+        };
+        assert_eq!(
+            register(160, "internet", json!({"supi": supi})).await.0,
+            201
+        );
+        // Another DNN: the same PCF is wanted for the UE, so that does not matter.
+        let (status, body) = register(161, "ims", json!({"supi": supi})).await;
+        assert_eq!(status, 403);
+        assert_eq!(body["pcfSmFqdn"], "pcf160.example.com");
+        let slice = json!({"supi": supi, "snssai": {"sst": 1}});
+        assert_eq!(register(162, "ims", slice).await.0, 403);
+        let all = json!({"supi": supi, "snssai": {"sst": 1}, "dnn": "ims"});
+        assert_eq!(register(163, "ims", all).await.0, 201);
+        for wrong in [json!({"supi": 7}), json!({"snssai": {}}), json!([])] {
+            let (status, body) = register(164, "ims", wrong.clone()).await;
+            assert_eq!(
+                (status, &body["cause"]),
+                (400, &json!("OPTIONAL_IE_INCORRECT")),
+                "{wrong}"
+            );
+        }
+    }
+
+    /// #3016: of many registrations at the same time one is taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_of_many_registrations_at_the_same_time_3016() {
+        let (_srv, client) = start_bsf().await;
+        let client = Arc::new(client);
+        let mut all = tokio::task::JoinSet::new();
+        for n in 1..=24u8 {
+            let client = Arc::clone(&client);
+            all.spawn(async move {
+                let body = json!({
+                    "supi": "imsi-001010000013016",
+                    "ipv4Addr": format!("10.45.31.{n}"),
+                    "dnn": "internet",
+                    "snssai": {"sst": 1},
+                    "pcfFqdn": "pcf.example.com",
+                    "suppFeat": "4",
+                    "paraCom": {"supi": "imsi-001010000013016"},
+                });
+                let path = "/nbsf-management/v1/pcfBindings";
+                client.post_json(path, &body).await.expect("POST").status
+            });
+        }
+        let answers = all.join_all().await;
+        assert_eq!(
+            answers.iter().filter(|s| **s == 201).count(),
+            1,
+            "{answers:?}"
+        );
+        assert_eq!(
+            answers.iter().filter(|s| **s == 403).count(),
+            23,
+            "{answers:?}"
         );
     }
 

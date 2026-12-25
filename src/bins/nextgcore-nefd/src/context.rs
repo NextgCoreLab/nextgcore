@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
+use crate::af_notify::AfNotify;
 use crate::af_policy::AfPolicies;
 
 /// Southbound 5GC event producer a northbound monitoring subscription was
@@ -317,6 +318,15 @@ impl NefMonitoringSubscription {
             (None, _) => self.scs_as_id == scs_as_id,
         }
     }
+
+    /// Whether this is a T8 resource under `{scsAsId}` that the caller may read
+    /// (#3022): its own, and one it has been told of.
+    pub fn is_t8_of(&self, caller_id: Option<&str>, scs_as_id: &str) -> bool {
+        self.northbound_api == crate::NorthboundApi::T8MonitoringEvent
+            && self.scs_as_id == scs_as_id
+            && !self.establishing
+            && self.is_owned_by(caller_id, scs_as_id)
+    }
 }
 
 /// #2260: one "Individual UE ID Mapping Information Provisioning" (TS 29.522
@@ -458,6 +468,8 @@ pub struct NefContext {
     cell_location_afs: Vec<String>,
     /// `nef.af_policy`: what each AF may monitor. Nothing until it is set.
     af_policies: Arc<AfPolicies>,
+    /// `nef.af_notify`: how an AF is called (#3024).
+    af_notify: Arc<AfNotify>,
     /// Maximum stored monitoring subscriptions.
     max_subscriptions: usize,
     /// Maximum stored device triggering transactions.
@@ -490,6 +502,7 @@ impl NefContext {
             nf_instance_id: None,
             cell_location_afs: Vec::new(),
             af_policies: Default::default(),
+            af_notify: Default::default(),
             max_subscriptions: 0,
             max_transactions: 0,
             initialized: AtomicBool::new(false),
@@ -567,6 +580,16 @@ impl NefContext {
     /// What each AF may monitor.
     pub(crate) fn af_policies(&self) -> Arc<AfPolicies> {
         self.af_policies.clone()
+    }
+
+    /// Set `nef.af_notify` (startup, and tests).
+    pub(crate) fn set_af_notify(&mut self, af_notify: AfNotify) {
+        self.af_notify = Arc::new(af_notify);
+    }
+
+    /// How an AF is called at its `notificationDestination`.
+    pub(crate) fn af_notify(&self) -> Arc<AfNotify> {
+        self.af_notify.clone()
     }
 
     /// #2260: point UE ID mapping provisioning at a UDR (`--udr-uri`).
@@ -815,6 +838,27 @@ impl NefContext {
     pub fn subscription_find(&self, id: &str) -> Option<NefMonitoringSubscription> {
         let subs = self.subscriptions.read().ok()?;
         subs.get(id).cloned()
+    }
+
+    /// The T8 monitoring subscriptions of an AF (#3022), in the order of their ids: those
+    /// [`NefMonitoringSubscription::is_t8_of`] it.
+    pub fn subscriptions_of(
+        &self,
+        caller_id: Option<&str>,
+        scs_as_id: &str,
+    ) -> Vec<NefMonitoringSubscription> {
+        let mut own: Vec<_> = self
+            .subscriptions
+            .read()
+            .map(|subs| {
+                subs.values()
+                    .filter(|s| s.is_t8_of(caller_id, scs_as_id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        own.sort_by(|a, b| a.id.cmp(&b.id));
+        own
     }
 
     /// Remove a monitoring subscription by NEF subscription ID.

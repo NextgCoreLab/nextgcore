@@ -29,10 +29,11 @@
 //!   took with it (`DELETION_OF_PLMN_ASSIGNED_IDS`). TS 29.673 has no event type
 //!   for deleted manufacturer-assigned IDs, so their deletion is not notified
 //!   (see `Ucmf::delete_provisioning`).
-//! - `racsParamEps` / `racsParam5Gs` (TS 29.122 `RacsConfiguration`) are taken
-//!   as hexadecimal octet strings. The TS 29.122 OpenAPI
+//! - `racsParamEps` / `racsParam5Gs` (TS 29.122 `RacsConfiguration`) carry a
+//!   `UE-CapabilityRAT-ContainerList` (TS 29.122 §5.16.2.1.4), taken as a
+//!   hexadecimal octet string. The TS 29.122 OpenAPI
 //!   (`TS29122_RacsParameterProvisioning.yaml`) types them as plain `string`
-//!   with no format, so the encoding is still this UCMF's choice.
+//!   with no format, so the string form is still this UCMF's choice.
 
 mod context;
 use nextgcore_sbi::owner_binding; // #1862, on the shared #1865 helper
@@ -1420,16 +1421,7 @@ fn get_provisioning(u: &Ucmf, id: &str, request: &SbiRequest) -> SbiResponse {
     }
 }
 
-type ProvisioningOutcome = Option<
-    Result<
-        (
-            context::Provisioning,
-            Vec<(String, &'static str)>,
-            Vec<Notification>,
-        ),
-        Vec<(String, &'static str)>,
-    >,
->;
+type ProvisioningOutcome = Option<context::UpdateOutcome>;
 
 fn provisioning_update_response(
     id: &str,
@@ -1756,6 +1748,7 @@ fn delete_provisioning(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rac::tests::{nr_cap, nr_list};
     use base64::Engine;
 
     /// #570: the AMF's Nucmf_UECapabilityManagement consumer (`nextgcore_amfd::racs`)
@@ -1987,7 +1980,7 @@ mod tests {
         );
         assert_eq!(handle(&u, &create, now()).0.status, 201);
         assert_eq!(
-            handle(&u, &assign_request("35123456", &[0x0a, 0x0b]), now())
+            handle(&u, &assign_request("35123456", &nr_cap("0a0b")), now())
                 .0
                 .status,
             201,
@@ -2217,7 +2210,7 @@ mod tests {
         let resolves_0a0b = |u: &RwLock<Ucmf>| {
             read_state(u)
                 .provisioning(&id)
-                .is_some_and(|p| p.configs[MAN]["racsParam5Gs"] == "0a0b")
+                .is_some_and(|p| p.configs[MAN]["racsParam5Gs"] == nr_list("0a0b"))
         };
         assert!(resolves_0a0b(&u));
 
@@ -2254,7 +2247,7 @@ mod tests {
         );
         assert_eq!(r.status, 200, "the creator replaces it: {:?}", body(&r));
         let (r, _) = handle(&u, &as_nf_1862(req("GET", doc), Some(NEF_A_1916)), now());
-        assert_eq!(body(&r)["racsConfigs"][MAN]["racsParam5Gs"], "0c");
+        assert_eq!(body(&r)["racsConfigs"][MAN]["racsParam5Gs"], nr_list("0c"));
         let (r, _) = handle(&u, &as_nf_1862(req("DELETE", doc), Some(NEF_A_1916)), now());
         assert_eq!(r.status, 204, "and deletes it");
     }
@@ -2373,7 +2366,7 @@ mod tests {
     const MAN: &str = "000007ed900000000abc";
 
     fn provisioning_body(nr_hex: &str) -> Value {
-        json!({"racsConfigs": {MAN: {"imeiTacs": ["35123456"], "racsParam5Gs": nr_hex}}})
+        json!({"racsConfigs": {MAN: {"imeiTacs": ["35123456"], "racsParam5Gs": nr_list(nr_hex)}}})
     }
 
     #[test]
@@ -2390,7 +2383,10 @@ mod tests {
             .get_header("Location")
             .unwrap()
             .ends_with("/nucmf-provisioning/v1/provisionings/1"));
-        assert_eq!(body(&r)["racsConfigs"][MAN]["racsParam5Gs"], "0a0b");
+        assert_eq!(
+            body(&r)["racsConfigs"][MAN]["racsParam5Gs"],
+            nr_list("0a0b")
+        );
 
         // The provisioned manufacturer-assigned ID now resolves.
         let mut q = req("GET", "/nucmf-uecm/v1/dic-entries");
@@ -2419,11 +2415,20 @@ mod tests {
         assert_eq!(r.status, 200);
         let patch = with_json(
             req("PATCH", "/nucmf-provisioning/v1/provisionings/1"),
-            json!({"racsConfigs": {MAN: {"racsParam5Gs": "ff"}}}),
+            json!({"racsConfigs": {MAN: {"racsParam5Gs": nr_list("ff")}}}),
         );
         let (r, _) = handle(&u, &patch, now());
         assert_eq!(r.status, 200);
-        assert_eq!(body(&r)["racsConfigs"][MAN]["racsParam5Gs"], "ff");
+        assert_eq!(body(&r)["racsConfigs"][MAN]["racsParam5Gs"], nr_list("ff"));
+        // Removing the last RACS ID is answered 200 with none left, and the
+        // resource stays for its creator (#3130).
+        let remove = with_json(
+            req("PATCH", "/nucmf-provisioning/v1/provisionings/1"),
+            json!({"racsConfigs": {MAN: null}}),
+        );
+        let (r, _) = handle(&u, &remove, now());
+        assert_eq!((r.status, body(&r)), (200, json!({"racsConfigs": {}})));
+        assert_eq!(handle(&u, &q, now()).0.status, 404);
         let put = with_json(
             req("PUT", "/nucmf-provisioning/v1/provisionings/1"),
             provisioning_body("0c"),
@@ -2532,7 +2537,10 @@ mod tests {
             &req("GET", "/nucmf-provisioning/v1/provisionings/1"),
             now(),
         );
-        assert_eq!(body(&r)["racsConfigs"][MAN]["racsParam5Gs"], "0a0b");
+        assert_eq!(
+            body(&r)["racsConfigs"][MAN]["racsParam5Gs"],
+            nr_list("0a0b")
+        );
         assert_still_serving(&u);
     }
 
@@ -2624,7 +2632,10 @@ mod tests {
         assert_eq!(r.status, 500);
         let r = send(SbiRequest::get("/nucmf-provisioning/v1/provisionings/1")).await;
         assert_eq!(r.status, 200);
-        assert_eq!(json_of(&r)["racsConfigs"][MAN]["racsParam5Gs"], "0a0b");
+        assert_eq!(
+            json_of(&r)["racsConfigs"][MAN]["racsParam5Gs"],
+            nr_list("0a0b")
+        );
         // Nucmf_UECapabilityManagement too: the provisioned entry by its ID.
         let r = send(SbiRequest::get("/nucmf-uecm/v1/dic-entries/1")).await;
         assert_eq!(r.status, 200, "{:?}", json_of(&r));
@@ -2972,7 +2983,7 @@ mod tests {
             &as_nf_1862(
                 with_json(
                     req("POST", "/nucmf-provisioning/v1/provisionings"),
-                    json!({"racsConfigs": {other: {"imeiTacs": ["35123457"], "racsParam5Gs": "0c"}}}),
+                    json!({"racsConfigs": {other: {"imeiTacs": ["35123457"], "racsParam5Gs": nr_list("0c")}}}),
                 ),
                 Some(NEF_B_1916),
             ),
@@ -2986,7 +2997,7 @@ mod tests {
             with_json(req("PUT", &doc), provisioning_body("0d")),
             with_json(
                 req("PATCH", &doc),
-                json!({"racsConfigs": {MAN: {"imeiTacs": ["35123458"], "racsParam5Gs": "0e"}}}),
+                json!({"racsConfigs": {MAN: {"imeiTacs": ["35123458"], "racsParam5Gs": nr_list("0e")}}}),
             ),
         ] {
             let method = r.header.method.clone();

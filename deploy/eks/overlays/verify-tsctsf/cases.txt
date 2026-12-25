@@ -1,0 +1,18 @@
+# What each case of verify-tsctsf must print, line by line, as extended regular expressions.
+refused no_target=400 then=kept
+refused domain=400 then=24
+refused budget=400 then=900
+refused no_flows=400 then=2
+refused periodicity=400 then=500
+updates create=POST:new flows=permit_out_ip_from_192.0.2.1_to_10.45.0.7,permit_in_ip_from_10.45.0.7_to_192.0.2.1
+updates update=200 pcf=PATCH:asc-1 qos=qos-2 second_flow=removed
+updates refused=403 cause=REQUESTED_SERVICE_NOT_AUTHORIZED pcf=PATCH:asc-1 then=qos-2
+updates unknown=200 pcf=PATCH:asc-1,POST:new then=qos-4
+ue-moves create=POST:new
+ue-moves grandmaster=200 pcf=PATCH:asc-1
+ue-moves moves=200 pcf=POST:new,POST:asc-1/delete
+ue-moves delete=204 pcf=POST:asc-2/delete
+no-target create=none
+no-target update=200 pcf=none
+silent update=200 answer=at_once
+silent told=1000 in_time=yes

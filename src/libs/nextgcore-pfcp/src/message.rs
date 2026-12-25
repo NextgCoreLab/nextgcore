@@ -4,7 +4,10 @@
 
 use crate::error::{PfcpError, PfcpResult};
 use crate::header::{PfcpHeader, PfcpMessageType};
-use crate::ie::{encode_u16_ie, encode_u32_ie, encode_u8_ie, IeHeader, IeType, RawIe};
+use crate::ie::{
+    encode_bytes_ie, encode_u16_ie, encode_u32_ie, encode_u8_ie, IeHeader, IeType, RawIe,
+};
+use crate::mbs::{FailedRuleId, LocalIngressTunnel, MulticastTransport, N4mbControlInformation};
 use crate::types::{
     ApplicationIdsPfds, CpFunctionFeatures, CreateBar, CreateBridgeInfoForTsc, CreateFar,
     CreatePdr, CreateQer, CreateUrr, CreatedBridgeInfoForTsc, DownlinkDataReport, FSeid, FqCsid,
@@ -411,6 +414,9 @@ pub struct SessionEstablishmentRequest {
     /// the session is for TSC and the SMF wants the UP function to allocate a port
     /// number and report its 5GS User Plane Node ID.
     pub create_bridge_info: Option<CreateBridgeInfoForTsc>,
+    /// MBS Session N4mb Control Information (IE 300): the MBS session an MB-SMF
+    /// establishes this PFCP session for.
+    pub n4mb_control: Option<N4mbControlInformation>,
 }
 
 impl SessionEstablishmentRequest {
@@ -424,6 +430,7 @@ impl SessionEstablishmentRequest {
             create_urrs: Vec::new(),
             create_bar: None,
             create_bridge_info: None,
+            n4mb_control: None,
         }
     }
 
@@ -498,6 +505,12 @@ impl SessionEstablishmentRequest {
             header.encode(buf);
             buf.put_slice(&bridge_buf);
         }
+
+        if let Some(mbs) = &self.n4mb_control {
+            let mut mbs_buf = BytesMut::new();
+            mbs.encode(&mut mbs_buf);
+            encode_bytes_ie(buf, IeType::MbsSessionN4mbControlInformation, &mbs_buf);
+        }
     }
 
     pub fn decode(buf: &mut Bytes) -> PfcpResult<Self> {
@@ -509,6 +522,7 @@ impl SessionEstablishmentRequest {
         let mut create_urrs = Vec::new();
         let mut create_bar = None;
         let mut create_bridge_info = None;
+        let mut n4mb_control = None;
 
         while buf.remaining() >= IeHeader::LEN {
             let ie = RawIe::decode(buf)?;
@@ -544,6 +558,10 @@ impl SessionEstablishmentRequest {
                 t if t == IeType::CreateBridgeInfoForTsc as u16 => {
                     create_bridge_info = Some(CreateBridgeInfoForTsc::decode(&ie.data)?);
                 }
+                t if t == IeType::MbsSessionN4mbControlInformation as u16 => {
+                    let mut data = ie.data;
+                    n4mb_control = Some(N4mbControlInformation::decode(&mut data)?);
+                }
                 _ => {}
             }
         }
@@ -562,6 +580,7 @@ impl SessionEstablishmentRequest {
             create_urrs,
             create_bar,
             create_bridge_info,
+            n4mb_control,
         })
     }
 }
@@ -579,6 +598,13 @@ pub struct SessionEstablishmentResponse {
     /// function's answer to a `create_bridge_info` on the request: the allocated
     /// port number and the 5GS User Plane Node ID.
     pub created_bridge_info: Option<CreatedBridgeInfoForTsc>,
+    /// Offending IE (IE 40): the type of the IE a refusal is about.
+    pub offending_ie: Option<u16>,
+    /// Failed Rule ID (IE 114): the rule a refusal is about.
+    pub failed_rule: Option<FailedRuleId>,
+    /// The Multicast Transport Information of the MBS Session N4mb Information
+    /// (IE 303): the low layer SSM and C-TEID the MB-UPF allocated.
+    pub n4mb_transport: Option<MulticastTransport>,
 }
 
 impl SessionEstablishmentResponse {
@@ -589,6 +615,9 @@ impl SessionEstablishmentResponse {
             up_f_seid: None,
             created_pdrs: Vec::new(),
             created_bridge_info: None,
+            offending_ie: None,
+            failed_rule: None,
+            n4mb_transport: None,
         }
     }
 
@@ -604,6 +633,10 @@ impl SessionEstablishmentResponse {
 
         // Cause
         encode_u8_ie(buf, IeType::Cause, self.cause as u8);
+
+        if let Some(ie_type) = self.offending_ie {
+            encode_u16_ie(buf, IeType::OffendingIe, ie_type);
+        }
 
         // UP F-SEID (optional)
         if let Some(fseid) = &self.up_f_seid {
@@ -634,6 +667,24 @@ impl SessionEstablishmentResponse {
             header.encode(buf);
             buf.put_slice(&bridge_buf);
         }
+
+        if let Some(rule) = &self.failed_rule {
+            let mut rule_buf = BytesMut::new();
+            rule.encode(&mut rule_buf);
+            encode_bytes_ie(buf, IeType::FailedRuleId, &rule_buf);
+        }
+
+        if let Some(transport) = &self.n4mb_transport {
+            let mut transport_buf = BytesMut::new();
+            transport.encode(&mut transport_buf);
+            let mut info_buf = BytesMut::new();
+            encode_bytes_ie(
+                &mut info_buf,
+                IeType::MulticastTransportInformation,
+                &transport_buf,
+            );
+            encode_bytes_ie(buf, IeType::MbsSessionN4mbInformation, &info_buf);
+        }
     }
 
     pub fn decode(buf: &mut Bytes) -> PfcpResult<Self> {
@@ -643,6 +694,9 @@ impl SessionEstablishmentResponse {
         let mut up_f_seid = None;
         let mut created_pdrs = Vec::new();
         let mut created_bridge_info = None;
+        let mut offending_ie = None;
+        let mut failed_rule = None;
+        let mut n4mb_transport = None;
 
         while buf.remaining() >= IeHeader::LEN {
             let ie = RawIe::decode(buf)?;
@@ -668,6 +722,25 @@ impl SessionEstablishmentResponse {
                     let mut data = ie.data;
                     created_bridge_info = Some(CreatedBridgeInfoForTsc::decode(&mut data)?);
                 }
+                t if t == IeType::OffendingIe as u16 => {
+                    if ie.data.len() >= 2 {
+                        let mut data = ie.data;
+                        offending_ie = Some(data.get_u16());
+                    }
+                }
+                t if t == IeType::FailedRuleId as u16 => {
+                    let mut data = ie.data;
+                    failed_rule = Some(FailedRuleId::decode(&mut data)?);
+                }
+                t if t == IeType::MbsSessionN4mbInformation as u16 => {
+                    let mut info = ie.data;
+                    while info.remaining() >= IeHeader::LEN {
+                        let mut inner = RawIe::decode(&mut info)?;
+                        if inner.ie_type == IeType::MulticastTransportInformation as u16 {
+                            n4mb_transport = Some(MulticastTransport::decode(&mut inner.data)?);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -689,6 +762,9 @@ impl SessionEstablishmentResponse {
             up_f_seid,
             created_pdrs,
             created_bridge_info,
+            offending_ie,
+            failed_rule,
+            n4mb_transport,
         })
     }
 }
@@ -1143,6 +1219,8 @@ impl SessionModificationResponse {
 pub struct CreatedPdr {
     pub pdr_id: u16,
     pub local_f_teid: Option<crate::types::FTeid>,
+    /// N4mb: the ingress tunnel the MB-UPF assigned for the PDR.
+    pub local_ingress_tunnel: Option<LocalIngressTunnel>,
 }
 
 impl CreatedPdr {
@@ -1150,6 +1228,7 @@ impl CreatedPdr {
         Self {
             pdr_id,
             local_f_teid: None,
+            local_ingress_tunnel: None,
         }
     }
 
@@ -1165,11 +1244,18 @@ impl CreatedPdr {
             header.encode(buf);
             buf.put_slice(&fteid_buf);
         }
+
+        if let Some(tunnel) = &self.local_ingress_tunnel {
+            let mut tunnel_buf = BytesMut::new();
+            tunnel.encode(&mut tunnel_buf);
+            encode_bytes_ie(buf, IeType::LocalIngressTunnel, &tunnel_buf);
+        }
     }
 
     pub fn decode(buf: &mut Bytes) -> PfcpResult<Self> {
         let mut pdr_id = 0u16;
         let mut local_f_teid = None;
+        let mut local_ingress_tunnel = None;
 
         while buf.remaining() >= IeHeader::LEN {
             let ie = RawIe::decode(buf)?;
@@ -1184,6 +1270,10 @@ impl CreatedPdr {
                     let mut data = ie.data;
                     local_f_teid = Some(crate::types::FTeid::decode(&mut data)?);
                 }
+                t if t == IeType::LocalIngressTunnel as u16 => {
+                    let mut data = ie.data;
+                    local_ingress_tunnel = Some(LocalIngressTunnel::decode(&mut data)?);
+                }
                 _ => {}
             }
         }
@@ -1191,6 +1281,7 @@ impl CreatedPdr {
         Ok(Self {
             pdr_id,
             local_f_teid,
+            local_ingress_tunnel,
         })
     }
 }

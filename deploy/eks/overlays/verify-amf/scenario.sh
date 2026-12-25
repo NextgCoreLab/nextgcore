@@ -14,6 +14,11 @@
 #   session   #2793  The session of ue-slice is on SST 2 with SD 00000A, and the UE has its
 #                    address.
 #   refused   #2793  The session on SST 3 is sent back to the UE, and no SMF is asked for it.
+#   transfer  #2819  The context of the first UE, asked for as another AMF does, names its session
+#                    with the slice and the DNN, its AMBR and its security capability.
+#   moved     #2820  Told that the first UE moved, the AMF does nothing before it has transferred
+#                    the context. After that it drops the UE and releases the named session at the
+#                    SMF.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. At the end no container may have restarted, and the AMF gets its
@@ -24,7 +29,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="allowed nssf session refused"
+CASES="allowed nssf session refused transfer moved"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
@@ -46,6 +51,12 @@ selections() { # the slice selections the NSSF answered with 200, or `none`
   "${K[@]}" exec deploy/amf -c amf -- curl -sf --max-time 5 http://nssf:9090/metrics 2>/dev/null \
     | awk '$1 == "nssf_selections_total{result=\"success\"}" {v = $2} END {print (v == "" ? "none" : v)}'
 }
+as_other_amf() { # OPERATION BODY: the answer to another AMF that asks for the first UE
+  "${K[@]}" exec deploy/amf -c amf -- curl -s --http2-prior-knowledge --max-time 10 \
+    -H 'Content-Type: application/json' --data "$2" \
+    "http://127.0.0.1:7777/namf-comm/v1/ue-contexts/imsi-999700000000001/$1" 2>/dev/null
+}
+transfer() { as_other_amf transfer '{"reason": "MOBI_REG_UE_VALIDATED", "accessType": "3GPP_ACCESS"}'; }
 patch_file() { # CONFIGMAP KEY FILE
   "${K[@]}" patch configmap "$1" --type merge \
     -p "$(python3 -c 'import json, sys; print(json.dumps({"data": {sys.argv[1]: open(sys.argv[2]).read()}}))' "$2" "$3")" >/dev/null
@@ -141,6 +152,34 @@ case_refused() {
   back="$(grep -cE "UE ${ue}: 5GSM message for PSI=[0-9]+ not forwarded .*its S-NSSAI is not in the Allowed NSSAI" "${S}/amf.log")"
   seen="sent back=${back} slices=$(sessions)"
   ((back >= 1)) && [[ " $(sessions) " != *" 3 "* ]]
+}
+
+case_transfer() {
+  transfer >"${S}/transfer.json"
+  seen="$(python3 - "${S}/transfer.json" 2>&1 <<'PY' | tail -1
+import base64, json, sys
+ue = json.load(open(sys.argv[1]))["ueContext"]
+session, = ue["sessionContextList"]
+capability = base64.b64decode(ue["mmContextList"][0]["ueSecurityCapability"], validate=True)
+print(f"sst={session['sNssai']['sst']} dnn={session['dnn']} capability={capability[:2].hex()}",
+      f"ambr={'yes' if ue['subUeAmbr']['uplink'].endswith(' bps') else 'no'}")
+PY
+)"
+  [[ "${seen}" == "sst=1 dnn=internet capability=2e04 ambr=yes" ]]
+}
+case_moved() {
+  local psi early late released
+  local update='"transferStatus": "TRANSFERRED", "pcfReselectedInd": true'
+  complete() { python3 -c 'import json, sys; print(json.load(sys.stdin)["regStatusTransferComplete"])' 2>/dev/null; }
+  # A context that case transfer left open is taken back first.
+  as_other_amf transfer-update '{"transferStatus": "NOT_TRANSFERRED"}' >/dev/null
+  early="$(as_other_amf transfer-update "{${update}}" | complete)"
+  psi="$(transfer | python3 -c 'import json, sys; print(json.load(sys.stdin)["ueContext"]["sessionContextList"][0]["pduSessionId"])' 2>/dev/null)"
+  late="$(as_other_amf transfer-update "{${update}, \"toReleaseSessionList\": [${psi:-0}]}" | complete)"
+  gone() { logged "another AMF serves it: its context is removed, PDU sessions released at their SMFs: \\[${psi}\\]"; }
+  wait_for 60 gone && released=yes || released=no
+  seen="before a transfer=${early:-none} after it=${late:-none} session ${psi:-none} released=${released}"
+  [[ -n "${psi}" && "${early}" == False && "${late}" == True && "${released}" == yes ]] && [[ "$(transfer)" == *CONTEXT_NOT_FOUND* ]]
 }
 
 : >"${S}/results.txt"

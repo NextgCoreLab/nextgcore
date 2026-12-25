@@ -1,0 +1,10 @@
+# What each case of verify-bsf must print, line by line, as extended regular expressions.
+known nothing_there=none
+known both_there=session,ue
+known replaced=ue
+event told=session\[bindLevel\+dnn\+ipv4Addr\+ipv6Prefixes\+pcfIpEndPoints\+pcfSetId\+snssai\]
+event told=ue\[bindLevel\+pcfIpEndPoints\+pcfSetId\]
+same-pcf first=201
+same-pcf other_dnn=403 cause=EXISTING_BINDING_INFO_FOUND pcf=pcf1.example.com
+same-pcf per_dnn=201
+same-pcf at_once=40 taken=1 refused=39
