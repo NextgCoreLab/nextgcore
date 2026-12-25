@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::revocation::Revocation;
 use nextgcore_sbi::security::{set_sbi_profile_override, SbiProfile};
 use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
 use nextgcore_sbi::test_support::{free_port, sbi_server_on_free_port_with};
@@ -91,15 +92,48 @@ impl Pki {
         );
         if !Path::new(&cert).exists() {
             let pair = rcgen::KeyPair::generate().unwrap();
+            let number = serial(names);
             let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-            let issued = rcgen::CertificateParams::new(names)
-                .unwrap()
-                .signed_by(&pair, &self.ca, &self.ca_key)
-                .unwrap();
+            let mut params = rcgen::CertificateParams::new(names).unwrap();
+            params.serial_number = Some(number);
+            let issued = params.signed_by(&pair, &self.ca, &self.ca_key).unwrap();
             std::fs::write(&key, pair.serialize_pem()).unwrap();
             std::fs::write(&cert, issued.pem()).unwrap();
         }
         (cert, key)
+    }
+}
+
+/// The serial number of the certificate with these names.
+fn serial(names: &[&str]) -> rcgen::SerialNumber {
+    let names = names.join("+");
+    rcgen::SerialNumber::from_slice(&names.as_bytes()[..names.len().min(20)])
+}
+
+impl Pki {
+    /// The revocation list of this CA, naming the certificate with `names`.
+    fn revoke(&self, names: &[&str]) -> Revocation {
+        let list = rcgen::CertificateRevocationListParams {
+            this_update: rcgen::date_time_ymd(2020, 1, 1),
+            next_update: rcgen::date_time_ymd(2090, 1, 1),
+            crl_number: rcgen::SerialNumber::from(1),
+            issuing_distribution_point: None,
+            revoked_certs: vec![rcgen::RevokedCertParams {
+                serial_number: serial(names),
+                revocation_time: rcgen::date_time_ymd(2020, 1, 1),
+                reason_code: None,
+                invalidity_date: None,
+            }],
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        }
+        .signed_by(&self.ca, &self.ca_key)
+        .unwrap();
+        let path = self.path("ca.crl");
+        std::fs::write(&path, list.pem().unwrap()).unwrap();
+        Revocation {
+            path: Some(path),
+            lenient: false,
+        }
     }
 }
 
@@ -2856,5 +2890,69 @@ async fn a_log_line_has_no_part_of_a_request_in_tls_mode() {
     for watch in &watches {
         let found = own_lines(watch);
         assert!(found.is_empty(), "{found:#?}");
+    }
+}
+
+/// TS 33.310 §5.2.2.2 on the listener: a peer SEPP whose certificate is revoked,
+/// or of a CA without a list, is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_with_a_revoked_certificate_is_refused() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (common, ca_a, ca_b) = (Pki::new(), Pki::new(), Pki::new());
+    let (cert, key) = common.issue(&["localhost", HOME]);
+    reset_home(SbiProfile::Production, false);
+    set_peer_cas(&[(A, &ca_a), (B, &ca_b)]);
+    // The second certificate of A replaced the first.
+    let revocation = ca_a.revoke(&[A]);
+    let tls = N32TlsConfig {
+        cert: Some(cert),
+        key: Some(key),
+        revocation,
+        ..Default::default()
+    };
+    let (port, _n32) = listen(Some(&tls)).await;
+    for (issuer, names, sender, wanted) in [
+        (&ca_a, &[A][..], A, None),
+        (&ca_b, &[B][..], B, None),
+        (&ca_a, &[A, "new.a.example"][..], A, Some(200)),
+    ] {
+        let got = Peer::of(issuer, names, port, &common)
+            .try_negotiate(sender)
+            .await;
+        assert_eq!(got, wanted, "{names:?}");
+    }
+}
+
+/// The same when dialling.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dialled_peer_with_a_revoked_certificate_is_refused() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (pki, other) = (Pki::new(), Pki::new());
+    let (client_cert, client_key) = pki.issue(&[HOME]);
+    let (cert, key) = pki.issue(&["localhost", B]);
+    let (_server, addr) = sbi_server_on_free_port_with(
+        |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+        move |_req: SbiRequest| async move {
+            let answer = json!({ "sender": B, "selectedSecCapability": "TLS" });
+            SbiResponse::ok().with_json_body(&answer).unwrap()
+        },
+    )
+    .await;
+    let root = format!("https://localhost:{}", addr.port());
+    for (revocation, accepted) in [
+        (pki.revoke(&["localhost", B]), false),
+        (other.revoke(&[B]), false),
+        (Revocation::off(), true),
+    ] {
+        reset_home(SbiProfile::Production, false);
+        let tls = N32TlsConfig {
+            client_cert: Some(client_cert.clone()),
+            client_key: Some(client_key.clone()),
+            ca_cert: Some(pki.path("ca.crt")),
+            revocation: revocation.clone(),
+            ..Default::default()
+        };
+        let outcome = initiate_n32c_handshake(B, &root, Some(&tls)).await;
+        assert_eq!(outcome.is_ok(), accepted, "{revocation:?}: {outcome:?}");
     }
 }

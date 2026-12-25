@@ -57,7 +57,7 @@ impl ServedTls {
         // Read before the configuration is built: a file that changes between the
         // two then differs at the next look.
         let seen = Contents::read(config);
-        let (tls, not_after) = config.build_tls_config()?;
+        let (tls, not_after) = config.build_tls_config(false)?;
         let served = Self {
             config: config.clone(),
             listener: listener.to_string(),
@@ -131,7 +131,7 @@ impl ServedTls {
         if now == seen {
             return seen;
         }
-        match self.config.build_tls_config() {
+        match self.config.build_tls_config(true) {
             Ok((tls, not_after)) => {
                 *self.current.write().unwrap_or_else(PoisonError::into_inner) = tls;
                 self.publish(not_after);

@@ -1,14 +1,22 @@
-//! The TLS files of a listener change while it runs (#2929).
+//! The TLS files of a listener change while it runs (#2929), and certificate
+//! revocation lists on both sides of a connection (#2928).
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::revocation::Revocation;
 use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
-use rcgen::{BasicConstraints, Certificate, CertificateParams, DnType, IsCa, KeyPair};
+use rcgen::{
+    date_time_ymd, BasicConstraints, Certificate, CertificateParams, CertificateRevocationList,
+    CertificateRevocationListParams, DnType, IsCa, KeyIdMethod, KeyPair, RevokedCertParams,
+    SerialNumber,
+};
 use tokio_rustls::TlsConnector;
+use x509_cert::der::Decode;
 
 /// How often the servers of these tests look at their files.
 const LOOK: Duration = Duration::from_millis(50);
@@ -34,9 +42,34 @@ impl Ca {
     fn issue(&self, year: i32) -> (String, String) {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
-        params.not_after = rcgen::date_time_ymd(year, 1, 1);
+        params.not_after = date_time_ymd(year, 1, 1);
         let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
         (cert.pem(), key.serialize_pem())
+    }
+
+    /// The list of this CA that names `revoked` and is replaced in `next_year`.
+    fn list(&self, revoked: &[&(String, String)], next_year: i32) -> CertificateRevocationList {
+        let revoked_certs = revoked.iter().map(|(cert, _)| {
+            let cert = x509_cert::Certificate::from_der(&der(cert)).unwrap();
+            RevokedCertParams {
+                serial_number: SerialNumber::from_slice(
+                    cert.tbs_certificate.serial_number.as_bytes(),
+                ),
+                revocation_time: date_time_ymd(2020, 1, 1),
+                reason_code: None,
+                invalidity_date: None,
+            }
+        });
+        CertificateRevocationListParams {
+            this_update: date_time_ymd(2020, 1, 1),
+            next_update: date_time_ymd(next_year, 1, 1),
+            crl_number: SerialNumber::from(1),
+            issuing_distribution_point: None,
+            revoked_certs: revoked_certs.collect(),
+            key_identifier_method: KeyIdMethod::Sha256,
+        }
+        .signed_by(&self.cert, &self.key)
+        .unwrap()
     }
 }
 
@@ -126,16 +159,25 @@ fn der(pem: &str) -> Vec<u8> {
         .to_vec()
 }
 
-/// Wait until the server on `port` shows the certificate `pem`.
-async fn wait_for(port: u16, pem: &str) {
-    let want = Some(der(pem));
+/// Wait until `state` gives `want`.
+async fn becomes<T: PartialEq + std::fmt::Debug, F: Future<Output = T>>(
+    state: impl Fn() -> F,
+    want: T,
+) {
+    let mut last = state().await;
     for _ in 0..200 {
-        if shown(port).await == want {
+        if last == want {
             return;
         }
         tokio::time::sleep(LOOK).await;
+        last = state().await;
     }
-    panic!("the renewed certificate is not served");
+    assert_eq!(last, want);
+}
+
+/// Wait until the server on `port` shows the certificate `pem`.
+async fn wait_for(port: u16, pem: &str) {
+    becomes(|| shown(port), Some(der(pem))).await;
 }
 
 fn end_of_validity(port: u16) -> Option<u64> {
@@ -177,13 +219,7 @@ async fn a_renewed_pair_is_served_and_open_connections_go_on() {
     assert!(answers(&files.client(port, None)).await);
 
     server.stop().await.unwrap();
-    for _ in 0..200 {
-        if end_of_validity(port).is_none() {
-            return;
-        }
-        tokio::time::sleep(LOOK).await;
-    }
-    panic!("a stopped listener still has a certificate in the metrics");
+    becomes(|| async { end_of_validity(port) }, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -203,13 +239,13 @@ async fn a_changed_client_ca_is_used() {
     // A rollover: first both CAs, then the new one alone.
     let both = old_ca.cert.pem() + &new_ca.cert.pem();
     files.write("client-ca.crt", &both);
-    tokio::time::sleep(MANY_LOOKS).await;
-    assert!(answers(&files.client(port, Some("old"))).await);
-    assert!(answers(&files.client(port, Some("new"))).await);
+    let served = || async {
+        let old = answers(&files.client(port, Some("old"))).await;
+        (old, answers(&files.client(port, Some("new"))).await)
+    };
+    becomes(served, (true, true)).await;
     files.write("client-ca.crt", &new_ca.cert.pem());
-    tokio::time::sleep(MANY_LOOKS).await;
-    assert!(!answers(&files.client(port, Some("old"))).await);
-    assert!(answers(&files.client(port, Some("new"))).await);
+    becomes(served, (false, true)).await;
     assert!(answers(&open).await);
     server.stop().await.unwrap();
 }
@@ -258,5 +294,174 @@ async fn without_an_interval_the_files_are_read_once() {
     files.write_pair("server", &ca.issue(2050));
     tokio::time::sleep(MANY_LOOKS).await;
     assert_eq!(shown(port).await, Some(der(&old.0)));
+    server.stop().await.unwrap();
+}
+
+/// One CA for the server and its clients `good` and `revoked`.
+struct Revoking {
+    files: Files,
+    ca: Ca,
+    server: (String, String),
+    revoked: (String, String),
+}
+
+impl Revoking {
+    fn new() -> Self {
+        let (files, ca) = (Files::new(), Ca::new("ca"));
+        files.write("ca.crt", &ca.cert.pem());
+        files.write("client-ca.crt", &ca.cert.pem());
+        let (server, revoked) = (ca.issue(2040), ca.issue(2040));
+        files.write_pair("server", &server);
+        files.write_pair("good", &ca.issue(2040));
+        files.write_pair("revoked", &revoked);
+        Self {
+            files,
+            ca,
+            server,
+            revoked,
+        }
+    }
+
+    fn setting(&self, name: &str, lenient: bool) -> Revocation {
+        Revocation {
+            path: Some(self.files.path(name)),
+            lenient,
+        }
+    }
+
+    fn server_config(&self, crl: &str, lenient: bool) -> SbiServerConfig {
+        let mut config = self.files.server_config();
+        config.revocation = self.setting(crl, lenient);
+        config
+    }
+
+    /// Whether the clients `good` and `revoked` are served.
+    async fn served(&self, port: u16) -> (bool, bool) {
+        let good = answers(&self.files.client(port, Some("good"))).await;
+        let revoked = answers(&self.files.client(port, Some("revoked"))).await;
+        (good, revoked)
+    }
+
+    /// Whether a client that checks with the list `crl` takes the server.
+    async fn dials(&self, port: u16, crl: &str, lenient: bool) -> bool {
+        let mut config = self.files.client(port, Some("good")).config().clone();
+        config.revocation = self.setting(crl, lenient);
+        answers(&SbiClient::new(config)).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_client_is_refused_as_soon_as_the_list_names_it() {
+    let r = Revoking::new();
+    let list = |revoked: &[&_]| r.ca.list(revoked, 2090).pem().unwrap();
+    r.files.write("ca.crl", &list(&[]));
+    let (server, port) = serve(r.server_config("ca.crl", false)).await;
+    assert_eq!(r.served(port).await, (true, true));
+
+    r.files.write("ca.crl", &list(&[&r.revoked]));
+    becomes(|| r.served(port), (true, false)).await;
+    server.stop().await.unwrap();
+}
+
+/// A list that is gone or broken does not take away the one in use, in lenient
+/// mode either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_keeps_the_list_it_has() {
+    for lenient in [false, true] {
+        let r = Revoking::new();
+        let list = r.ca.list(&[&r.revoked], 2090).pem().unwrap();
+        r.files.write("ca.crl", &list);
+        let (server, port) = serve(r.server_config("ca.crl", lenient)).await;
+        r.files.write("ca.crl", &list[..list.len() / 2]);
+        tokio::time::sleep(MANY_LOOKS).await;
+        assert_eq!(r.served(port).await, (true, false));
+        std::fs::remove_file(r.files.path("ca.crl")).unwrap();
+        tokio::time::sleep(MANY_LOOKS).await;
+        assert_eq!(r.served(port).await, (true, false));
+        server.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_server_is_refused() {
+    let r = Revoking::new();
+    let (server, port) = serve(r.files.server_config()).await;
+    r.files
+        .write("ca.crl", &r.ca.list(&[&r.revoked], 2090).pem().unwrap());
+    assert!(r.dials(port, "ca.crl", false).await);
+    r.files
+        .write("ca.crl", &r.ca.list(&[&r.server], 2090).pem().unwrap());
+    for lenient in [false, true] {
+        assert!(!r.dials(port, "ca.crl", lenient).await);
+    }
+    server.stop().await.unwrap();
+}
+
+/// What the policy decides: a list past its `nextUpdate`, one of another CA, or
+/// none at all. A certificate that an old list names stays revoked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_cannot_be_made_follows_the_policy() {
+    let r = Revoking::new();
+    let old = r.ca.list(&[&r.revoked], 2021);
+    r.files.write("old.crl", &old.pem().unwrap());
+    let other = Ca::new("other").list(&[], 2090);
+    r.files.write("other.crl", &other.pem().unwrap());
+
+    for (crl, revoked_served) in [("old.crl", false), ("other.crl", true)] {
+        let (strict, port) = serve(r.server_config(crl, false)).await;
+        assert_eq!(r.served(port).await, (false, false), "{crl}");
+        strict.stop().await.unwrap();
+        let (lenient, port) = serve(r.server_config(crl, true)).await;
+        assert_eq!(r.served(port).await, (true, revoked_served), "{crl}");
+        assert!(!r.dials(port, crl, false).await, "{crl}");
+        assert!(r.dials(port, crl, true).await, "{crl}");
+        lenient.stop().await.unwrap();
+    }
+
+    let config = r.server_config("missing.crl", false);
+    let handler = |_request: SbiRequest| async { SbiResponse::with_status(204) };
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let server = SbiServer::on_listener(config, listener);
+    let refused = server.start(handler).await.unwrap_err();
+    assert!(refused.to_string().contains("missing.crl"), "{refused}");
+    let (lenient, port) = serve(r.server_config("missing.crl", true)).await;
+    assert_eq!(r.served(port).await, (true, true));
+    assert!(!r.dials(port, "missing.crl", false).await);
+    assert!(r.dials(port, "missing.crl", true).await);
+    // The list arrives later.
+    let list = r.ca.list(&[&r.revoked], 2090);
+    r.files.write("missing.crl", &list.pem().unwrap());
+    becomes(|| r.served(port), (true, false)).await;
+    lenient.stop().await.unwrap();
+}
+
+/// A directory with the list of each CA, one PEM and one DER.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_holds_the_lists_of_several_cas() {
+    let r = Revoking::new();
+    let second = Ca::new("second");
+    let both = r.ca.cert.pem() + &second.cert.pem();
+    r.files.write("client-ca.crt", &both);
+    let (good, revoked) = (second.issue(2040), second.issue(2040));
+    r.files.write_pair("good2", &good);
+    r.files.write_pair("revoked2", &revoked);
+    std::fs::create_dir(r.files.path("crls")).unwrap();
+    r.files.write("crls/.half-written", "not a list");
+    r.files
+        .write("crls/a.crl", &r.ca.list(&[&r.revoked], 2090).pem().unwrap());
+    let (server, port) = serve(r.server_config("crls", false)).await;
+    // No list of the second CA yet.
+    let second_served = || async {
+        let good = answers(&r.files.client(port, Some("good2"))).await;
+        let revoked = answers(&r.files.client(port, Some("revoked2"))).await;
+        (good, revoked)
+    };
+    assert_eq!(r.served(port).await, (true, false));
+    assert_eq!(second_served().await, (false, false));
+
+    let list = second.list(&[&revoked], 2090);
+    std::fs::write(r.files.path("crls/b.crl"), list.der()).unwrap();
+    becomes(second_served, (true, false)).await;
+    assert_eq!(r.served(port).await, (true, false));
     server.stop().await.unwrap();
 }

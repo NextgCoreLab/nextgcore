@@ -24,6 +24,7 @@ use crate::error::{SbiError, SbiResult};
 use crate::message::{SbiRequest, SbiResponse, TlsExporterSecret};
 use crate::oauth::OAuth2Client;
 use crate::overload::{OverloadRegistry, SendDecision, ShedPolicy};
+use crate::revocation::{Crls, Revocation};
 use crate::tls;
 use crate::types::{NfType, UriScheme};
 
@@ -185,6 +186,9 @@ pub struct SbiClientConfig {
     pub insecure_skip_verify: bool,
     /// CA certificate path
     pub ca_cert: Option<String>,
+    /// The revocation lists the server certificate is checked with (#2928).
+    /// Defaults to the environment's setting for the SBI.
+    pub revocation: Revocation,
     /// Client certificate path
     pub client_cert: Option<String>,
     /// Client private key path
@@ -234,6 +238,7 @@ impl Default for SbiClientConfig {
             request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT),
             insecure_skip_verify: false,
             ca_cert: None,
+            revocation: Revocation::from_env(),
             client_cert: None,
             client_key: None,
             pool_size: DEFAULT_POOL_SIZE,
@@ -720,24 +725,19 @@ impl SbiClient {
         if let Some(e) = &self.config.tls_config_error {
             return Err(SbiError::TlsError(e.clone()));
         }
-        let client_config = if let (Some(cert_path), Some(key_path)) =
-            (&self.config.client_cert, &self.config.client_key)
-        {
-            // mTLS: client certificate authentication
-            let certs = tls::load_certs(cert_path)?;
-            let key = tls::load_private_key(key_path)?;
-            tls::build_client_config_mtls(
-                certs,
-                key,
-                self.config.ca_cert.as_deref(),
-                self.config.insecure_skip_verify,
-            )?
+        let skip = self.config.insecure_skip_verify;
+        let crls = if skip {
+            Crls::none()
         } else {
-            tls::build_client_config(
-                self.config.ca_cert.as_deref(),
-                self.config.insecure_skip_verify,
-            )?
+            self.config.revocation.load()?
         };
+        let pair = self
+            .config
+            .client_cert
+            .as_deref()
+            .zip(self.config.client_key.as_deref());
+        let client_config =
+            tls::client_config_from_files(pair, self.config.ca_cert.as_deref(), skip, &crls)?;
 
         Ok(TlsConnector::from(Arc::new(client_config)))
     }

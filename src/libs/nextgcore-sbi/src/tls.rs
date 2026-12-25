@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustls::client::danger::HandshakeSignatureValid;
+use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::WebPkiClientVerifier;
@@ -25,6 +26,7 @@ use rustls::{
 };
 
 use crate::error::{SbiError, SbiResult};
+use crate::revocation::{check_revocation, Crls};
 
 // ============================================================================
 // Post-Quantum Cryptography (PQC) Support
@@ -256,51 +258,29 @@ pub fn build_server_config_with_pqc(
     Ok(config)
 }
 
-/// Build a server-side TLS config with mutual TLS (client certificate verification).
-pub fn build_server_config_mtls(
-    certs: Vec<CertificateDer<'static>>,
-    key: PrivateKeyDer<'static>,
-    client_ca_path: &str,
-) -> SbiResult<ServerConfig> {
-    build_server_config_mtls_with_pqc(certs, key, client_ca_path, &PqcTlsConfig::default())
-}
-
 /// Build a server-side TLS config with mTLS and PQC support.
 pub fn build_server_config_mtls_with_pqc(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
     client_ca_path: &str,
+    crls: &Crls,
     pqc_config: &PqcTlsConfig,
 ) -> SbiResult<ServerConfig> {
-    build_server_config_client_auth_with_pqc(certs, key, client_ca_path, false, pqc_config)
-}
-
-/// Build a server-side TLS config that **requests** a client certificate but
-/// does not require one (#1617): a client that presents none still completes
-/// the handshake, and one that presents a certificate must chain to
-/// `client_ca_path` or the handshake fails. The handler then sees a verified
-/// peer identity or none, never an unverified one.
-pub fn build_server_config_optional_client_auth(
-    certs: Vec<CertificateDer<'static>>,
-    key: PrivateKeyDer<'static>,
-    client_ca_path: &str,
-) -> SbiResult<ServerConfig> {
-    build_server_config_client_auth_with_pqc(
-        certs,
-        key,
-        client_ca_path,
-        true,
-        &PqcTlsConfig::default(),
-    )
+    build_server_config_client_auth_with_pqc(certs, key, client_ca_path, false, crls, pqc_config)
 }
 
 /// Build a server-side TLS config verifying client certificates against
-/// `client_ca_path`: required, or (`optional`) requested but not required.
+/// `client_ca_path` and `crls`: required, or (`optional`) requested but not
+/// required (#1617). In that case a client that presents none still completes
+/// the handshake, and one that presents a certificate must pass the check or the
+/// handshake fails. The handler then sees a verified peer identity or none,
+/// never an unverified one.
 pub fn build_server_config_client_auth_with_pqc(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
     client_ca_path: &str,
     optional: bool,
+    crls: &Crls,
     pqc_config: &PqcTlsConfig,
 ) -> SbiResult<ServerConfig> {
     let root_store = load_root_store(client_ca_path)?;
@@ -313,6 +293,7 @@ pub fn build_server_config_client_auth_with_pqc(
         Arc::new(root_store),
         select_provider(pqc_config),
     );
+    let builder = check_revocation!(builder, crls);
     // `allow_unauthenticated` only admits a client that sends NO certificate;
     // a presented one is still verified against the roots (rustls
     // WebPkiClientVerifier::verify_client_cert).
@@ -368,6 +349,7 @@ pub fn build_server_config_mtls_anchored(
     key: PrivateKeyDer<'static>,
     common_ca_path: Option<&str>,
     anchors: &[ClientTrustAnchor],
+    crls: &Crls,
 ) -> SbiResult<ServerConfig> {
     let config = ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
@@ -375,6 +357,7 @@ pub fn build_server_config_mtls_anchored(
         .with_client_cert_verifier(Arc::new(AnchoredClientVerifier::new(
             common_ca_path,
             anchors,
+            crls,
         )?))
         .with_single_cert(certs, key)
         .map_err(|e| SbiError::TlsError(format!("Failed to build mTLS server config: {e}")))?;
@@ -441,16 +424,21 @@ impl AnchoredClientVerifier {
         }
     }
 
-    fn new(common_ca_path: Option<&str>, anchors: &[ClientTrustAnchor]) -> SbiResult<Self> {
+    fn new(
+        common_ca_path: Option<&str>,
+        anchors: &[ClientTrustAnchor],
+        crls: &Crls,
+    ) -> SbiResult<Self> {
         let provider = provider();
         let mut root_hints: Vec<DistinguishedName> = Vec::new();
         let mut load = |path: &str| -> SbiResult<Arc<dyn ClientCertVerifier>> {
-            let verifier = WebPkiClientVerifier::builder_with_provider(
+            let builder = WebPkiClientVerifier::builder_with_provider(
                 Arc::new(load_root_store(path)?),
                 provider.clone(),
-            )
-            .build()
-            .map_err(|e| SbiError::TlsError(format!("Failed to build client verifier: {e}")))?;
+            );
+            let verifier = check_revocation!(builder, crls)
+                .build()
+                .map_err(|e| SbiError::TlsError(format!("Failed to build client verifier: {e}")))?;
             for subject in verifier.root_hint_subjects() {
                 if !root_hints.iter().any(|h| h.as_ref() == subject.as_ref()) {
                     root_hints.push(subject.clone());
@@ -562,37 +550,71 @@ impl ClientCertVerifier for AnchoredClientVerifier {
     }
 }
 
-/// Build a client-side TLS config (server auth only, no client cert).
+/// The check of a server certificate against the CA bundle in `ca_path`, or the
+/// public web roots without one, and against `crls`.
+fn server_verifier(
+    ca_path: Option<&str>,
+    crls: &Crls,
+    pqc_config: &PqcTlsConfig,
+) -> SbiResult<Arc<WebPkiServerVerifier>> {
+    let roots = match ca_path {
+        Some(ca) => load_root_store(ca)?,
+        None => webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect(),
+    };
+    let builder =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), select_provider(pqc_config));
+    check_revocation!(builder, crls)
+        .build()
+        .map_err(|e| SbiError::TlsError(format!("Failed to build server verifier: {e}")))
+}
+
+/// The client-side TLS config of an NF: `pair` is its certificate and key file,
+/// `ca_path` and `crls` are what the server is checked with.
+pub(crate) fn client_config_from_files(
+    pair: Option<(&str, &str)>,
+    ca_path: Option<&str>,
+    insecure_skip_verify: bool,
+    crls: &Crls,
+) -> SbiResult<ClientConfig> {
+    let pqc = PqcTlsConfig::default();
+    match pair {
+        Some((cert, key)) => build_client_config_mtls_with_pqc(
+            load_certs(cert)?,
+            load_private_key(key)?,
+            ca_path,
+            insecure_skip_verify,
+            crls,
+            &pqc,
+        ),
+        None => build_client_config_with_pqc(ca_path, insecure_skip_verify, crls, &pqc),
+    }
+}
+
+/// Build a client-side TLS config (server auth only, no client cert, no check
+/// for revocation).
 pub fn build_client_config(
     ca_path: Option<&str>,
     insecure_skip_verify: bool,
 ) -> SbiResult<ClientConfig> {
-    build_client_config_with_pqc(ca_path, insecure_skip_verify, &PqcTlsConfig::default())
+    build_client_config_with_pqc(
+        ca_path,
+        insecure_skip_verify,
+        &Crls::none(),
+        &PqcTlsConfig::default(),
+    )
 }
 
 /// Build a client-side TLS config with PQC support (server auth only, no client cert).
 pub fn build_client_config_with_pqc(
     ca_path: Option<&str>,
     insecure_skip_verify: bool,
+    crls: &Crls,
     pqc_config: &PqcTlsConfig,
 ) -> SbiResult<ClientConfig> {
-    let mut root_store = RootCertStore::empty();
-
-    if let Some(ca) = ca_path {
-        let ca_certs = load_certs(ca)?;
-        for cert in ca_certs {
-            root_store
-                .add(cert)
-                .map_err(|e| SbiError::TlsError(format!("Failed to add CA cert: {e}")))?;
-        }
-    } else {
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    }
-
     let mut config = ClientConfig::builder_with_provider(select_provider(pqc_config))
         .with_safe_default_protocol_versions()
         .map_err(|e| SbiError::TlsError(format!("Failed to set protocol versions: {e}")))?
-        .with_root_certificates(root_store)
+        .with_webpki_verifier(server_verifier(ca_path, crls, pqc_config)?)
         .with_no_client_auth();
 
     config.alpn_protocols = vec![b"h2".to_vec()];
@@ -615,47 +637,19 @@ pub fn build_client_config_with_pqc(
     Ok(config)
 }
 
-/// Build a client-side TLS config with client certificate (mTLS).
-pub fn build_client_config_mtls(
-    certs: Vec<CertificateDer<'static>>,
-    key: PrivateKeyDer<'static>,
-    ca_path: Option<&str>,
-    insecure_skip_verify: bool,
-) -> SbiResult<ClientConfig> {
-    build_client_config_mtls_with_pqc(
-        certs,
-        key,
-        ca_path,
-        insecure_skip_verify,
-        &PqcTlsConfig::default(),
-    )
-}
-
 /// Build a client-side TLS config with mTLS and PQC support.
 pub fn build_client_config_mtls_with_pqc(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
     ca_path: Option<&str>,
     insecure_skip_verify: bool,
+    crls: &Crls,
     pqc_config: &PqcTlsConfig,
 ) -> SbiResult<ClientConfig> {
-    let mut root_store = RootCertStore::empty();
-
-    if let Some(ca) = ca_path {
-        let ca_certs = load_certs(ca)?;
-        for cert in ca_certs {
-            root_store
-                .add(cert)
-                .map_err(|e| SbiError::TlsError(format!("Failed to add CA cert: {e}")))?;
-        }
-    } else {
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    }
-
     let mut config = ClientConfig::builder_with_provider(select_provider(pqc_config))
         .with_safe_default_protocol_versions()
         .map_err(|e| SbiError::TlsError(format!("Failed to set protocol versions: {e}")))?
-        .with_root_certificates(root_store)
+        .with_webpki_verifier(server_verifier(ca_path, crls, pqc_config)?)
         .with_client_auth_cert(certs, key)
         .map_err(|e| SbiError::TlsError(format!("Failed to set client cert: {e}")))?;
 
@@ -891,7 +885,9 @@ mod tests {
             names: vec!["sepp.a.example".to_string()],
             ca_path: ca.cloned(),
         };
-        let build = |anchors: &[ClientTrustAnchor]| AnchoredClientVerifier::new(Some(&b), anchors);
+        let build = |anchors: &[ClientTrustAnchor]| {
+            AnchoredClientVerifier::new(Some(&b), anchors, &Crls::none())
+        };
 
         let same = build(&[anchor(Some(&a)), anchor(Some(&a))]).unwrap();
         assert_eq!(same.verifiers.len(), 2, "the common one and one for a.crt");

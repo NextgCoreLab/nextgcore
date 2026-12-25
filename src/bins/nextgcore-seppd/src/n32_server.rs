@@ -24,6 +24,7 @@ use nextgcore_sbi::constants::custom_header::MAX_RSP_TIME;
 use nextgcore_sbi::error::SbiError;
 use nextgcore_sbi::log_redact::target_origin;
 use nextgcore_sbi::message::{SbiRequest as HttpRequest, SbiResponse as HttpResponse};
+use nextgcore_sbi::revocation::Revocation;
 use nextgcore_sbi::security::{SbiProfile, TlsPaths};
 use nextgcore_sbi::server::{
     send_error, SbiServer, SbiServerConfig, DEFAULT_MAX_REQUEST_BODY_SIZE,
@@ -91,6 +92,10 @@ pub struct N32TlsConfig {
     /// N32-c is a mutually-authenticated TLS connection); this escape hatch
     /// is for constrained lab setups only.
     pub allow_insecure_no_mtls: bool,
+    /// The revocation lists the certificates of peer SEPPs are checked with, in
+    /// both directions (TS 33.310 §5.2.2.2). The lists of the SBI
+    /// (`NEXTGCORE_SBI_TLS_CRL`) are not used: a peer has a CA of its operator.
+    pub revocation: Revocation,
 }
 
 impl N32TlsConfig {
@@ -120,6 +125,7 @@ pub async fn start_n32_listener(
     if let Some(tls_cfg) = tls {
         if let (Some(key), Some(cert)) = (&tls_cfg.key, &tls_cfg.cert) {
             config = config.with_tls(key.clone(), cert.clone());
+            config.revocation = tls_cfg.revocation.clone();
             // N32-c MUST be mutually-authenticated TLS (TS 33.501). mTLS is
             // ON by default whenever TLS is configured; it is only skipped
             // when explicitly opted out, and even then we warn loudly.
@@ -2161,6 +2167,7 @@ fn n32_client_with(
     config.raw_body = true;
     if https {
         config = config.with_https();
+        config.revocation = tls.map(|t| t.revocation.clone()).unwrap_or_default();
         if let Some(name) = server_name {
             config = config.with_tls_server_name(normalized_sepp_fqdn(name));
         }
@@ -4633,6 +4640,7 @@ mod sbi_profile_tests_1795 {
             client_key: None,
             ca_cert: None,
             allow_insecure_no_mtls: false,
+            revocation: Default::default(),
         }
     }
 
