@@ -207,11 +207,16 @@ where
     coordination::set_coordination_for_test(None);
 }
 
-async fn call(mut req: SbiRequest, body: Option<Value>) -> SbiResponse {
+async fn call(req: SbiRequest, body: Option<Value>) -> SbiResponse {
+    call_as(CONSUMER, req, body).await
+}
+
+/// A request whose verified consumer is `nf`.
+async fn call_as(nf: &str, mut req: SbiRequest, body: Option<Value>) -> SbiResponse {
     if let Some(body) = body {
         req = req.with_body(body.to_string(), "application/json");
     }
-    req.oauth2_subject = Some(CONSUMER.to_string());
+    req.oauth2_subject = Some(nf.to_string());
     dccf_request_handler(req).await
 }
 
@@ -648,7 +653,8 @@ fn a_registered_collection_profile_names_the_source() {
     let nfs = &[("nwdaf-1", "NWDAF"), ("nwdaf-2", "NWDAF")];
     with_network(nfs, |network| async move {
         let profile = |supi: &str| json!({"nwdafId": "nwdaf-2", "anaSub": mobility_of(supi)});
-        let resp = call(
+        let resp = call_as(
+            "nwdaf-2",
             SbiRequest::post(profiles::PROFILES_PATH),
             Some(profile("imsi-1")),
         )
@@ -669,7 +675,8 @@ fn a_registered_collection_profile_names_the_source() {
         assert_eq!(network.subscribed().len(), 1);
         assert_eq!(subscribe(unnamed("imsi-2")).await.status, 400);
 
-        let put = call(SbiRequest::put(resource), Some(profile("imsi-2"))).await;
+        let put = SbiRequest::put(resource);
+        let put = call_as("nwdaf-2", put, Some(profile("imsi-2"))).await;
         assert_eq!(put.status, 200);
         subscribed(unnamed("imsi-2")).await;
         assert_eq!(subscribe(unnamed("imsi-1")).await.status, 400);
@@ -728,8 +735,8 @@ fn the_profiles_of_a_departed_nf_are_dropped() {
     with_network(nfs, |network| async move {
         for nf in ["nwdaf-1", "nwdaf-2"] {
             let body = json!({"nwdafId": nf, "anaSub": mobility_of("imsi-1")});
-            let resp = call(SbiRequest::post(profiles::PROFILES_PATH), Some(body)).await;
-            assert_eq!(resp.status, 201);
+            let post = SbiRequest::post(profiles::PROFILES_PATH);
+            assert_eq!(call_as(nf, post, Some(body)).await.status, 201);
         }
         coordination::sweep_profiles().await;
         assert_eq!(profiles::registered_nfs().len(), 2);

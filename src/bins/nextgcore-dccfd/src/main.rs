@@ -3227,6 +3227,45 @@ mod data_management_tests {
             assert_eq!(dccf_request_handler(delete()).await.status, 404);
         });
     }
+
+    /// TS 23.288 §6.2.6.3.6: the NF instance of a profile is the one that registers it,
+    /// at the register and at an update. A set is no instance.
+    #[test]
+    fn a_collection_profile_is_of_the_nf_that_registers_it() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        init();
+        futures_lite_block_on(async {
+            let body = |holder: &str, id: &str| {
+                serde_json::json!({
+                    holder: id,
+                    "anaSub": {"eventSubscriptions": [{"event": "NF_LOAD"}]}
+                })
+                .to_string()
+            };
+            let register = |holder: &str, id: &str| {
+                let post = SbiRequest::post(profiles::PROFILES_PATH)
+                    .with_body(body(holder, id), "application/json");
+                dccf_request_handler(with_1909(post, Some(OWNER_1909), None))
+            };
+            let other = "0b1d2f3a-0000-4000-8000-00000000beef";
+            for holder in ["nwdafId", "adrfId"] {
+                assert_eq!(register(holder, other).await.status, 403, "{holder}");
+            }
+            assert!(profiles::registered_nfs().is_empty());
+            assert_eq!(register("nwdafSetId", "set1").await.status, 201);
+
+            // The same UUID in capitals is the same instance.
+            let created = register("nwdafId", &OWNER_1909.to_uppercase()).await;
+            assert_eq!(created.status, 201);
+            let uri = created.http.get_header("location").expect("Location");
+            let put =
+                SbiRequest::put(uri.clone()).with_body(body("nwdafId", other), "application/json");
+            let put = with_1909(put, Some(OWNER_1909), None);
+            assert_eq!(dccf_request_handler(put).await.status, 403);
+            assert!(!profiles::registered_nfs().contains(other));
+        });
+        profiles::clear();
+    }
 }
 
 #[cfg(test)]
