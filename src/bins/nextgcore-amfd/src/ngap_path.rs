@@ -6476,6 +6476,25 @@ impl NgapServer {
     ) -> Result<()> {
         // #1334: every Registration Request reaches this handler once.
         crate::metrics::observe_registration_request(nas);
+        self.process_registration_request(
+            association_id,
+            amf_ue_ngap_id,
+            ran_ue_ngap_id,
+            nas,
+            integrity_protected,
+        )
+        .await
+    }
+
+    /// [`Self::handle_registration_request_nas`], also for a request that was counted already.
+    async fn process_registration_request(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        nas: &[u8],
+        integrity_protected: bool,
+    ) -> Result<()> {
         let Some(req) = parse_registration_request_pdu(nas) else {
             log::error!("Malformed Registration Request: rejecting (#96)");
             let reject =
@@ -8237,6 +8256,7 @@ impl NgapServer {
             }
         };
         state.procedure.authentication = None;
+        state.identify_by_suci = false;
         crate::metrics::observe_authentication_success();
         // The UE is genuine. Its initial registration ends the 5GMM context it had here
         // (TS 24.501 §5.5.1.2.8 f)), so there is none to put back. After any other request

@@ -204,6 +204,7 @@ async fn a_ue_with_the_5g_guti_of_another_registers_with_its_suci_3218() {
                     let s = rig.server.ue_auth_state.get(id).expect("Y");
                     assert_eq!(s.amf_ue.supi.as_ref(), Some(&y), "{what}");
                     assert_eq!(s.amf_ue.ue_security_capability.ia, 0xF0, "{what}");
+                    assert!(!s.identify_by_suci, "{what}: its next 5G-GUTI counts");
                     rig.server.forget_ue(id);
                 } else {
                     fail_by_suci(&mut rig, id, ran, failure, &what).await;

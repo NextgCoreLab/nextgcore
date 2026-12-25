@@ -160,7 +160,7 @@ impl NgapServer {
         self.emergency.release_emergency(amf_ue_ngap_id);
         self.ue_auth_state
             .insert(amf_ue_ngap_id, copy.unidentified());
-        Box::pin(self.handle_registration_request_nas(
+        Box::pin(self.process_registration_request(
             association_id,
             amf_ue_ngap_id,
             ran_ue_ngap_id,
