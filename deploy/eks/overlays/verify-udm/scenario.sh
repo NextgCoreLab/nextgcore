@@ -12,6 +12,13 @@
 #                   callback of a subscriber to it does not answer.
 #   auth     #2787  The first UE is authenticated in two invented serving networks. Each result
 #                   is removed by its own ID only, and that of the other network stays.
+#   access   #3202  The first UE gets a vector at a CAG cell only with a CAG that its record allows
+#                   in this PLMN; not for Disaster Roaming, which is not configured, and not
+#                   for NSWO, which the UDM does not have.
+#   sqn      #2782  10 vectors of the first UE asked for at the same time move the SQN in the
+#                   database by 10 steps.
+#   purge    #2774  A purge of the AMF registration of the first UE without a GUAMI, and one with
+#                   that of another AMF, are refused; the registration stays.
 #   smdata   #2783  The session AMBR of the first UE is changed in the database: a subscriber to
 #            #2786  the sm-data of its DNN is notified, one to that of another DNN is not. The
 #                   sm-data of a DNN that is not subscribed is 404.
@@ -33,7 +40,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="context events gpsi silent auth smdata consent outage key"
+CASES="context events gpsi silent auth access sqn purge smdata consent outage key"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
@@ -158,6 +165,57 @@ record() { # UPDATE: of the first UE in the database, JavaScript with its docume
     const who = {imsi: '${SUPI#imsi-}'}, s = db.subscribers.findOne(who);
     print('changed ' + db.subscribers.updateOne(who, $1).modifiedCount);" >"${S}/record.txt" 2>&1
   grep -q '^changed 1$' "${S}/record.txt"
+}
+vector() { # NAME [MEMBERS]: a vector of the first UE is asked for; the status and the cause.
+  # The keys in the answer are not kept.
+  "${K[@]}" exec deploy/pcf -c pcf -- curl -s --http2-prior-knowledge --max-time 40 -w '\n%{http_code}' -X POST \
+    -H 'content-type: application/json' \
+    -d "{\"servingNetworkName\":\"5G:mnc070.mcc999.3gppnetwork.org\",\"ausfInstanceId\":\"5a4e8f2c-0000-4000-8000-000000003202\"${2:-}}" \
+    "${UDM}/nudm-ueau/v1/${SUPI}/security-information/generate-auth-data" </dev/null 2>/dev/null | python3 -c '
+import json, sys
+body, _, status = sys.stdin.read().rpartition("\n")
+try:
+    cause = json.loads(body).get("cause", "")
+except ValueError:
+    cause = ""
+print(" ".join(filter(None, [status, cause])), end="")' >"${S}/$1.txt"
+  cat "${S}/$1.txt"
+}
+case_access() {
+  local rc=0 at=',"cellCagInfo":["0000000A"]'
+  seen="not subscribed: $(vector access-none "${at}")"
+  record "{\$set: {cag_infos: {'999-70': {allowedCagList: ['0000000A']}}}}" || { seen+=" the database is not changed: $(tail -1 "${S}/record.txt")"; return 1; }
+  seen+="; subscribed: $(vector access-allowed "${at}"); another CAG: $(vector access-other ',"cellCagInfo":["0000000B"]')"
+  record '{$unset: {cag_infos: 1}}' || { seen+="; the CAG is not removed"; rc=1; }
+  seen+="; disaster: $(vector access-disaster ',"disasterRoamingInd":true'); NSWO: $(vector access-nswo ',"nswoInd":true')"
+  [[ "${rc}" == 0 && "${seen}" == "not subscribed: 403 AUTHENTICATION_REJECTED; subscribed: 200; another CAG: 403 AUTHENTICATION_REJECTED; disaster: 403 AUTHENTICATION_REJECTED; NSWO: 501 UNSUPPORTED_AUTHENTICATION_METHOD" ]]
+}
+steps() { # the SQN of the first UE in the database, in steps of 32
+  local pod
+  pod="$("${K[@]}" get pod -l app.kubernetes.io/name=mongodb -o jsonpath='{.items[0].metadata.name}')"
+  "${K[@]}" exec "${pod:-none}" -- mongosh --quiet nextgcore --eval "
+    const who = {imsi: '${SUPI#imsi-}'};
+    print('steps ' + Math.floor(Number(db.subscribers.findOne(who).security.sqn) / 32));" 2>/dev/null \
+    | sed -nE 's/^steps ([0-9]+)$/\1/p'
+}
+case_sqn() {
+  local before after i n=0
+  before="$(steps)"
+  for i in {1..10}; do vector "sqn-${i}" >/dev/null & done
+  wait
+  after="$(steps)"
+  [[ -n "${before}" && -n "${after}" ]] || { seen="no SQN in the database"; return 1; }
+  for i in {1..10}; do [[ "$(cat "${S}/sqn-${i}.txt")" != 200 ]] || n=$((n + 1)); done
+  seen="${n} vectors, $((after - before)) steps"
+  [[ "${seen}" == "10 vectors, 10 steps" ]]
+}
+case_purge() {
+  local at="/nudm-uecm/v1/${SUPI}/registrations/amf-3gpp-access"
+  purge() { printf '%s %s' "$(ask "$1" "${at}" -X PATCH -H 'content-type: application/merge-patch+json' -d "{\"purgeFlag\":true$2}")" "$(get "$1" 'd["cause"]')"; }
+  seen="no GUAMI: $(purge purge-none '')"
+  seen+="; another: $(purge purge-other ',"guami":{"plmnId":{"mcc":"999","mnc":"70"},"amfId":"fffffe"}')"
+  seen+="; registration: $(ask purge-after "${CONTEXT}")"
+  [[ "${seen}" == "no GUAMI: 400 MANDATORY_IE_MISSING; another: 403 INVALID_GUAMI; registration: 200" ]]
 }
 AMBR=slice.0.session.0.ambr.downlink.value
 case_smdata() {

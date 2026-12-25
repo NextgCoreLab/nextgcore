@@ -208,6 +208,11 @@ pub struct SbiClientConfig {
     /// as text if it is UTF-8, and `multipart/related` is not taken apart into
     /// `http.parts`. Default `false`.
     pub raw_body: bool,
+    /// Send the last `3gpp-Sbi-Binding` of the target as `3gpp-Sbi-Routing-Binding`
+    /// with the next request (TS 29.500 §6.12.2). Default `true`. A proxy sets `false`:
+    /// that binding is of a resource of another consumer, and a request to the target
+    /// NF has none (§6.12.1, #3080).
+    pub sends_learned_binding: bool,
     /// Name the server certificate of `host` is verified against (and sent as
     /// SNI) instead of `host` itself; `None` (the default) uses `host`. For a
     /// server dialled by an address its certificate does not name, e.g. the
@@ -247,6 +252,7 @@ impl Default for SbiClientConfig {
             pool_size: DEFAULT_POOL_SIZE,
             max_response_body: None,
             raw_body: false,
+            sends_learned_binding: true,
             tls_server_name: None,
             tls_config_error: None,
             nrf_oauth2: false,
@@ -1465,6 +1471,9 @@ impl SbiClient {
 
     /// A binding indication previously learned from this producer.
     fn learned_binding(&self, target_key: &str) -> Option<String> {
+        if !self.config.sends_learned_binding {
+            return None;
+        }
         self.bindings.lock().ok()?.get(target_key).cloned()
     }
 
@@ -2026,6 +2035,16 @@ impl SbiClient {
                         sbi_response.http.binary_content = Some(body_bytes.clone());
                     }
                 }
+            }
+            if crate::json_limits::body_nests_too_deeply(&sbi_response.http) {
+                // A file is left to the caller, which reads its bytes.
+                if sbi_response.http.binary_content.is_none() {
+                    return Err(SbiError::InvalidResponse(format!(
+                        "the JSON body has more than {} levels",
+                        crate::json_limits::MAX_JSON_DEPTH
+                    )));
+                }
+                sbi_response.http.content = None;
             }
         }
 

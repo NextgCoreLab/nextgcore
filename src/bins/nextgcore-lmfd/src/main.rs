@@ -29,6 +29,8 @@ mod broadcast; // #104: Nlmf_Broadcast
 mod codec_glue;
 mod context;
 mod dl_prs_assistance; // #911: NR DL-PRS assistance data for Multi-RTT and DL-TDOA
+mod event_ldr; // #3098: deferred location for area and motion events
+mod lcs_ss; // #3098: the location services messages of TS 24.080
 #[cfg(test)]
 mod lpp_equivalence_tests;
 // #515: the pre-migration LPP code, kept as the equivalence oracle.
@@ -1778,34 +1780,46 @@ fn spawn_n1_answers(
     class: namf_client::N1Class,
     pdus: Vec<Vec<u8>>,
 ) {
-    tokio::spawn(async move {
-        // R45 m1 on #2254: the UE's serving AMF, the one its subscription is on.
-        let serving = lmf_self().read().ok().and_then(|c| c.amf_for_ue(&ue));
-        let amf = match serving {
+    tokio::spawn(send_n1_answers(ue, corr, class, pdus));
+}
+
+/// Send `pdus` to the UE `ue` one after the other.
+async fn send_n1_answers(
+    ue: String,
+    corr: Option<String>,
+    class: namf_client::N1Class,
+    pdus: Vec<Vec<u8>>,
+) {
+    // R45 m1 on #2254: the UE's serving AMF, the one its subscription is on.
+    let serving = lmf_self().read().ok().and_then(|c| c.amf_for_ue(&ue));
+    let amf = match serving {
+        Some(amf) => amf,
+        None => match namf_client::discover_amf(None).await {
             Some(amf) => amf,
-            None => match namf_client::discover_amf(None).await {
-                Some(amf) => amf,
-                None => {
-                    log::warn!("{} answer: no AMF discoverable", class.as_str());
-                    return;
-                }
-            },
-        };
-        let lmf_id = lmf_self()
-            .read()
-            .ok()
-            .and_then(|c| c.nf_instance_id())
-            .unwrap_or_else(|| "nextgcore-lmf".to_string());
-        let corr =
-            corr.unwrap_or_else(|| format!("{}-answer-{ue}", class.as_str().to_ascii_lowercase()));
-        for pdu in pdus {
-            let outcome =
-                namf_client::send_n1_transfer(&amf, &ue, &corr, &lmf_id, class, pdu).await;
-            if outcome != namf_client::TransferOutcome::Initiated {
-                log::warn!("{} answer not delivered: {outcome:?}", class.as_str());
+            None => {
+                log::warn!("{} answer: no AMF discoverable", class.as_str());
+                return;
             }
+        },
+    };
+    let lmf_id = own_lmf_id();
+    let corr =
+        corr.unwrap_or_else(|| format!("{}-answer-{ue}", class.as_str().to_ascii_lowercase()));
+    for pdu in pdus {
+        let outcome = namf_client::send_n1_transfer(&amf, &ue, &corr, &lmf_id, class, pdu).await;
+        if outcome != namf_client::TransferOutcome::Initiated {
+            log::warn!("{} answer not delivered: {outcome:?}", class.as_str());
         }
-    });
+    }
+}
+
+/// The LMF identification for the AMF.
+fn own_lmf_id() -> String {
+    lmf_self()
+        .read()
+        .ok()
+        .and_then(|c| c.nf_instance_id())
+        .unwrap_or_else(|| "nextgcore-lmf".to_string())
 }
 
 /// NRPPa through the serving AMF (#807): UE-associated over N1N2MessageTransfer,
@@ -2186,45 +2200,22 @@ async fn handle_determine_location_with(request: &SbiRequest, production: bool) 
     //
     // #3088: it is stored now, so that a cancel finds it, and dropped again
     // unless the answer below is a success: an error means nothing was activated.
+    //
+    // #3098: the UE watches for an area or motion event. It is told what to watch for
+    // below, and the LDR is active only when it has accepted that.
+    let plan = match input.ldr_type.as_deref() {
+        Some(ldr_type) if event_ldr::is_ue_event(ldr_type) => {
+            match event_ldr::plan(&input, ldr_type) {
+                Ok(plan) => Some(plan),
+                Err(refused) => return *refused,
+            }
+        }
+        _ => None,
+    };
     let mut pending = None;
     if let (Some(ldr_type), Some(ldr_ref)) =
         (input.ldr_type.as_deref(), input.ldr_reference.as_deref())
     {
-        // #103 criterion 6: an area- or motion-event LDR is REFUSED rather than
-        // registered and answered 200.
-        //
-        // It used to be registered and answered 200 while nothing ever armed it in
-        // the UE and nothing ever reported it — "the worst failure mode for a
-        // location service, because the AMF/GMLC believe the request succeeded",
-        // which is #103's own description of the defect. Arming it needs UE-side
-        // event detection over LPP that does not exist here, and the alternative to
-        // building it is to say so.
-        //
-        // 501 with `UNSUPPORTED_EVENT_TYPE` is the spec's own answer for exactly
-        // this: TS 29.572 Table 6.1.7.3-1 defines it as "the request for creation of
-        // a subscription is rejected because none of the events is supported by the
-        // LMF". Not a 400 (the request is well-formed) and not a 403 (nothing is
-        // forbidden) — the LMF has not implemented it.
-        if matches!(
-            ldr_type,
-            nlmf::ldr_type::ENTERING_INTO_AREA
-                | nlmf::ldr_type::LEAVING_FROM_AREA
-                | nlmf::ldr_type::BEING_INSIDE_AREA
-                | nlmf::ldr_type::MOTION
-        ) {
-            log::warn!(
-                "deferred LDR [{ldr_ref}] of type {ldr_type} refused: this LMF cannot arm \
-                 area- or motion-event triggers (no UE-side event detection), so accepting it \
-                 would promise reports that never arrive"
-            );
-            return problem(
-                501,
-                nlmf::cause::UNSUPPORTED_EVENT_TYPE,
-                &format!(
-                    "ldrType {ldr_type} requires UE-side event detection that this LMF does not                      implement; PERIODIC deferred location is supported"
-                ),
-            );
-        }
         let periodic = input.periodic_event_info.as_ref().map(periodic_reporting);
         // TS 29.572 Table 6.1.6.2.2-1: both "shall be present" for PERIODIC.
         // Without them no report could ever be sent.
@@ -2256,6 +2247,7 @@ async fn handle_determine_location_with(request: &SbiRequest, production: bool) 
                 supi: input.supi.clone(),
                 periodic_event_info: periodic,
                 owner,
+                event: plan.as_ref().map(|p| p.session.clone()),
             },
             request,
             "DetermineLocation",
@@ -2266,14 +2258,43 @@ async fn handle_determine_location_with(request: &SbiRequest, production: bool) 
         }
     }
 
-    let response = locate_now(&input).await;
-    // A8: the area- and motion-event types no longer reach here at all — #103
-    // refuses them above — so what has no reports is `UE_AVAILABLE`: the AMF
-    // reports UE reachability (TS 23.273), not the LMF.
+    let response = match plan {
+        Some(plan) => {
+            let started = std::time::Instant::now();
+            // On an error `pending` is dropped, and the LDR with it.
+            if let Err(refused) = event_ldr::activate(&input, &plan).await {
+                return *refused;
+            }
+            first_location(&input, started).await
+        }
+        None => locate_now(&input).await,
+    };
+    // `UE_AVAILABLE` has no reports: the AMF reports UE reachability (TS 23.273), not
+    // the LMF.
     if let Some(ldr) = pending.filter(|_| (200..=299).contains(&response.status)) {
         ldr.start_reporting(report_request(&input));
     }
     response
+}
+
+/// The answer to an activation that the UE accepted (#3098): 200 with "any location
+/// obtained" (TS 23.273 §6.3.1 step 18), else 204, because a `LocationDataExt` cannot be
+/// without a `locationEstimate`. Both waits, from `started`, are within the hard cap of
+/// one positioning.
+async fn first_location(input: &nlmf::InputData, started: std::time::Instant) -> SbiResponse {
+    let left = wait_budget(input).saturating_sub(started.elapsed());
+    let response = if left.as_secs() > 0 {
+        let request = nlmf::InputData {
+            max_resp_time: u32::try_from(left.as_secs()).ok(),
+            ..input.clone()
+        };
+        Some(locate_now(&request).await)
+    } else {
+        position_from_store(input).map(|(fix, age)| encode_location_response(input, &fix, age))
+    };
+    response
+        .filter(|r| r.status == 200)
+        .unwrap_or_else(SbiResponse::no_content)
 }
 
 /// The answer to a DetermineLocation for `input`: this UE's position, measured
@@ -2634,6 +2655,9 @@ impl PendingLdr {
         let ldr = &self.ldr;
         let started = lmf_self().read().is_ok_and(|c| {
             c.ldr_activate(activation, |number| {
+                if ldr.event.is_some() {
+                    return event_ldr::spawn_expiry(ldr, number);
+                }
                 let params = ldr.periodic_event_info?;
                 let task = tokio::spawn(run_periodic_ldr(
                     number,
@@ -2788,6 +2812,20 @@ fn build_periodic_event_notify(
     fix: Option<&LocationEstimate>,
     is_final: bool,
 ) -> nlmf::EventNotifyDataExt {
+    let termination = is_final.then_some(nlmf::termination_cause::NORMAL_TERMINATION);
+    let event = nlmf::reported_event_type::PERIODIC_EVENT;
+    build_event_notify(ldr_reference, event, request, fix, termination)
+}
+
+/// The `EventNotifyDataExt` for a report of `event`, one of
+/// [`nlmf::reported_event_type`]. See [`build_periodic_event_notify`].
+fn build_event_notify(
+    ldr_reference: &str,
+    event: &str,
+    request: &nlmf::InputData,
+    fix: Option<&LocationEstimate>,
+    termination: Option<&str>,
+) -> nlmf::EventNotifyDataExt {
     let fix = fix.filter(|est| !is_assured(request) || accuracy_is_met(request, est));
     let serving_lmf_identification = lmf_self().read().ok().and_then(|c| c.nf_instance_id());
     let location_estimate = fix.map(|est| estimate_shape(request, est));
@@ -2803,7 +2841,7 @@ fn build_periodic_event_notify(
     });
     nlmf::EventNotifyDataExt {
         event_notify_data: nlmf::EventNotifyData {
-            reported_event_type: nlmf::reported_event_type::PERIODIC_EVENT.to_string(),
+            reported_event_type: event.to_string(),
             ldr_reference: ldr_reference.to_string(),
             supi: request.supi.clone(),
             gpsi: request.gpsi.clone(),
@@ -2814,8 +2852,7 @@ fn build_periodic_event_notify(
             timestamp_of_location_estimate: None,
             positioning_data_list,
             serving_lmf_identification,
-            termination_cause: is_final
-                .then(|| nlmf::termination_cause::NORMAL_TERMINATION.to_string()),
+            termination_cause: termination.map(str::to_string),
         },
         add_event_notify_datas: None,
     }
@@ -3324,6 +3361,7 @@ async fn handle_location_context_transfer(request: &SbiRequest) -> SbiResponse {
             supi: data.supi.clone(),
             periodic_event_info: Some(periodic),
             owner,
+            event: None,
         },
         request,
         "LocationContextTransfer",
@@ -3906,6 +3944,14 @@ async fn handle_n1_message_notify(
         == Some(slpp::N1_MESSAGE_CLASS_SLPP)
     {
         return handle_slpp_uplink(owner, lcs_correlation_id, lpp_bytes).await;
+    }
+    // #3098: the UE's answer to an invoke, or its report of an event.
+    if notification
+        .pointer("/n1MessageContainer/n1MessageClass")
+        .and_then(serde_json::Value::as_str)
+        == Some(namf_client::N1_MESSAGE_CLASS_LCS)
+    {
+        return event_ldr::handle_uplink(owner, lcs_correlation_id, &lpp_bytes);
     }
 
     // #3091: the acknowledgement comes first, and is sent for a repeated message
@@ -5846,6 +5892,7 @@ mod tests {
             supi: None,
             periodic_event_info: None,
             owner: Some(PEER_2157.to_string()),
+            event: None,
         };
         lmf_self()
             .read()
@@ -7260,62 +7307,7 @@ lmf:
         assert_ne!(ecid, tdoa);
     }
 
-    /// #103 criterion 6: an area- or motion-event LDR is refused with a
-    /// spec-compliant error, not accepted and never reported.
-    #[tokio::test]
-    async fn area_and_motion_ldrs_are_refused_with_unsupported_event_type() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-        lmf_context_init(1024);
-        {
-            let ctx = lmf_self();
-            let guard = ctx.read().expect("context");
-            guard.clear_cell_registry_for_test();
-            // Coordinates present, so a refusal cannot be mistaken for criterion 2's.
-            guard.set_cell_coord(
-                "ldr-cell",
-                crate::positioning::TrpCoord::new(37.5, 126.9, 0.0),
-            );
-        }
-
-        for ldr_type in [
-            nlmf::ldr_type::ENTERING_INTO_AREA,
-            nlmf::ldr_type::LEAVING_FROM_AREA,
-            nlmf::ldr_type::BEING_INSIDE_AREA,
-            nlmf::ldr_type::MOTION,
-        ] {
-            let body = format!(
-                r#"{{"supi":"imsi-001010000000103","ldrType":"{ldr_type}","ldrReference":"ldr-1"}}"#
-            );
-            let req = SbiRequest::post("/nlmf-loc/v1/determine-location")
-                .with_body(body, "application/json");
-            let resp = handle_determine_location(&req).await;
-            assert_eq!(
-                resp.status, 501,
-                "{ldr_type} must be 501 Not Implemented (TS 29.572 UNSUPPORTED_EVENT_TYPE), not \
-                 a 200 promising reports that never arrive"
-            );
-            let detail = resp.http.content.clone().unwrap_or_default();
-            assert!(
-                detail.contains("UNSUPPORTED_EVENT_TYPE"),
-                "{ldr_type}: got {detail}"
-            );
-            // And it must NOT have been registered: a refused request that left a
-            // context behind would be cancellable and reportable, which is the
-            // half-accepted state this replaces.
-            assert!(
-                lmf_self()
-                    .read()
-                    .expect("context")
-                    .ldr_find("ldr-1")
-                    .is_none(),
-                "{ldr_type} was refused, so no LDR context may remain"
-            );
-        }
-    }
-
-    /// The interlock: a PERIODIC LDR is still accepted. Without this, "refuse the
-    /// unarmed types" could be satisfied by refusing every deferred LDR, which would
-    /// break the one deferred flow that genuinely works.
+    /// #103: a PERIODIC LDR is accepted.
     #[tokio::test]
     async fn a_periodic_ldr_is_still_accepted() {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
@@ -9306,7 +9298,7 @@ mod positioning_chain_strict_peer {
     /// amfd's PUBLIC context API — so amfd's `try_positioning_relay` accepts the
     /// LPP downlink (needs a live RAN-UE association). Clears any leftover
     /// downlinks first (the queue is process-global and never auto-reset).
-    fn seed_amf_connected_ue(supi: &str) {
+    pub(crate) fn seed_amf_connected_ue(supi: &str) {
         nextgcore_amfd::test_support::init_context();
         let ctx = amf_self();
         let g = ctx.read().expect("amf ctx");
@@ -9326,7 +9318,7 @@ mod positioning_chain_strict_peer {
     /// Record that `supi` has reported its LPP capabilities, with nothing this LMF
     /// can request in them (class `Unknown`), so `initiate_positioning` does not
     /// open a Capability Transfer (#906) and selects as it did before #906.
-    fn seed_capabilities_reported(supi: &str) {
+    pub(crate) fn seed_capabilities_reported(supi: &str) {
         let caps = codec_glue::decode_lpp_provide_capabilities(
             &crate::lpp_equivalence_tests::unhex("92030840"),
         )
@@ -9389,7 +9381,7 @@ mod positioning_chain_strict_peer {
 
     /// Prime lmfd's own identity + notify-callback base so `initiate_positioning`
     /// registers an A3 subscription and stamps `servingLMFIdentification`.
-    fn prime_lmf_self() {
+    pub(crate) fn prime_lmf_self() {
         let ctx = lmf_self();
         let g = ctx.read().expect("lmf ctx");
         g.set_callback_base("http://127.0.0.1:7816");

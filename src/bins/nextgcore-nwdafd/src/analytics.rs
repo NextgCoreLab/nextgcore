@@ -257,6 +257,12 @@ impl UeBound {
         self.order.insert(stamp, supi.to_string());
     }
 
+    fn forget(&mut self, supi: &str) {
+        if let Some(stamp) = self.stamp.remove(supi) {
+            self.order.remove(&stamp);
+        }
+    }
+
     /// The SUPI reported least recently, removed from the bound's books.
     fn pop_oldest(&mut self) -> Option<String> {
         let (_, supi) = self.order.pop_first()?;
@@ -517,6 +523,14 @@ impl AnalyticsEngine {
         buf.push((cell_id, timestamp));
         *self.cell_refs.entry(cell_id).or_default() += 1;
         if let Some(cell) = dropped {
+            self.release_cell(cell);
+        }
+    }
+
+    /// Delete the mobility history of `supi` (#2893).
+    pub fn forget_ue(&mut self, supi: &str) {
+        self.ue_bound.forget(supi);
+        for (cell, _) in self.ue_cells.remove(supi).unwrap_or_default() {
             self.release_cell(cell);
         }
     }

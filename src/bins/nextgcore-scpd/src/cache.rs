@@ -1,9 +1,8 @@
 //! Bounded, TTL'd cache for SCP proxy state (scpd-#102, TS 33.522 §4.2.3.3).
 //!
 //! The SCP's forwarding path accumulates per-peer state — pooled HTTP/2
-//! clients, learnt `3gpp-Sbi-Binding` stickiness, per-endpoint circuit
-//! breakers. Binding values and the discovery discriminator are
-//! peer/header-influenced, so an unbounded map is a slow-memory-growth /
+//! clients, per-endpoint circuit breakers. The addresses come from request
+//! headers, so an unbounded map is a slow-memory-growth /
 //! resource-exhaustion concern under sustained or adversarial traffic.
 //!
 //! [`BoundedCache`] caps the entry count and expires entries by age:
@@ -16,8 +15,7 @@
 //!   `insert` on that key.
 //!
 //! Eviction is approximate-LRU (oldest insertion first). A full LRU is not
-//! worth the per-`get` recency bookkeeping for connection pools and
-//! stickiness maps.
+//! worth the per-`get` recency bookkeeping for connection pools.
 
 use std::collections::HashMap;
 use std::hash::Hash;

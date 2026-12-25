@@ -5358,6 +5358,8 @@ pub struct AmfUe {
     /// with access identity 1, 2 or 11-15 use exactly these, i.e. a "UE configured for
     /// high priority access". Rewritten by every INITIAL UE MESSAGE.
     pub priority_access_cause: bool,
+    /// The same for the cause `emergency` (#3281).
+    pub emergency_access_cause: bool,
     /// #1222: the UDM's AM data marks the subscriber for MPS (`mpsPriority`) or MCX
     /// (`mcsPriority`) (TS 29.503 §6.1.6.2.4).
     pub priority_subscription: bool,
@@ -5514,6 +5516,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("unauthenticated_emergency", &self.unauthenticated_emergency);
         d.field("redcap_indication", &self.redcap_indication);
         d.field("priority_access_cause", &self.priority_access_cause);
+        d.field("emergency_access_cause", &self.emergency_access_cause);
         d.field("priority_subscription", &self.priority_subscription);
         d.field("snpn_nid", &self.snpn_nid);
         d.field("cag_id", &self.cag_id);
@@ -6102,6 +6105,7 @@ impl AmfUe {
             unauthenticated_emergency: false,
             redcap_indication: false,
             priority_access_cause: false,
+            emergency_access_cause: false,
             priority_subscription: false,
             snpn_nid: None,
             cag_id: None,

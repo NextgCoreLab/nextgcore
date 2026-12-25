@@ -88,6 +88,8 @@ pub enum ParseError {
     NameTooLong,
     /// A name label was not valid UTF-8. Legal DNS, unusable as an FQDN string.
     NonUtf8Label,
+    /// A second OPT record (RFC 6891 §6.1.1).
+    SecondOpt,
 }
 
 impl ParseError {
@@ -318,7 +320,7 @@ fn read_name_as_sent(buf: &[u8], pos: &mut usize) -> Result<(String, Vec<u8>), P
 }
 
 /// Skip an RR's RDATA and return `(rr_type, class, ttl, rdata)`.
-fn read_rr<'a>(
+pub fn read_rr<'a>(
     buf: &'a [u8],
     pos: &mut usize,
 ) -> Result<(String, u16, u16, u32, &'a [u8]), ParseError> {

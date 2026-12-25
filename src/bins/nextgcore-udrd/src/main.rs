@@ -1850,6 +1850,7 @@ async fn handle_auth_data(
             // patch leaves the stored value as it was.
             let mut report: Vec<serde_json::Value> = Vec::new();
             let mut new_sqn = None;
+            let mut read_sqn = None;
             for (idx, patch) in arr.iter().enumerate() {
                 let path = patch.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 if path != "/sequenceNumber/sqn" {
@@ -1863,12 +1864,17 @@ async fn handle_auth_data(
                     continue;
                 }
                 let op = patch.get("op").and_then(|v| v.as_str()).unwrap_or("");
-                if !matches!(op, "replace" | "add") {
+                let supported = match op {
+                    "replace" | "add" => true,
+                    "test" => new_sqn.is_none(),
+                    _ => false,
+                };
+                if !supported {
                     report.push(serde_json::json!({
                         "path": path,
                         "reason": format!(
-                            "unsupported op; this UDR only replaces the SQN \
-                             (failed operation index= {idx})"
+                            "unsupported op; this UDR only replaces the SQN, and tests it \
+                             before that (failed operation index= {idx})"
                         ),
                     }));
                     continue;
@@ -1886,6 +1892,19 @@ async fn handle_auth_data(
                 // Reject rather than coerce: the SQN is 48 bits (TS 33.102), so
                 // a non-hex or oversized value is a client error, not a 0.
                 match u64::from_str_radix(sqn_hex, 16) {
+                    // #2782: the condition under which the consumer wants the others. It
+                    // holds for the SQN that a GET shows, which has no IND.
+                    Ok(v) if v <= 0xFFFF_FFFF_FFFF && op == "test" => {
+                        if read_sqn.replace(v).is_some_and(|earlier| earlier != v) {
+                            report.push(serde_json::json!({
+                                "path": path,
+                                "reason": format!(
+                                    "the SQN cannot have two values \
+                                     (failed operation index= {idx})"
+                                ),
+                            }));
+                        }
+                    }
                     Ok(v) if v <= 0xFFFF_FFFF_FFFF => new_sqn = Some(v),
                     Ok(_) => {
                         report.push(serde_json::json!({
@@ -1908,6 +1927,9 @@ async fn handle_auth_data(
                 }
             }
 
+            if report.is_empty() && new_sqn.is_none() {
+                return send_bad_request("the patch only tests", Some("INVALID_MSG_FORMAT"));
+            }
             if !report.is_empty() {
                 log::warn!(
                     "[{supi}] PATCH authentication-subscription: {} of {} items failed",
@@ -1925,13 +1947,27 @@ async fn handle_auth_data(
                 }
             }
             if let Some(sqn) = new_sqn {
-                match nextgcore_dbi::subscription::nextgcore_dbi_update_sqn_async(
-                    supi.to_string(),
-                    sqn,
-                )
-                .await
-                {
-                    Ok(()) => log::info!("[{supi}] PATCH stored the SQN"),
+                use nextgcore_dbi::subscription as db;
+                let stored = match read_sqn {
+                    Some(read) => {
+                        db::nextgcore_dbi_update_sqn_since_async(supi.to_string(), read, sqn).await
+                    }
+                    None => db::nextgcore_dbi_update_sqn_async(supi.to_string(), sqn)
+                        .await
+                        .map(|()| true),
+                };
+                match stored {
+                    Ok(true) => log::info!("[{supi}] PATCH stored the SQN"),
+                    Ok(false) => {
+                        return SbiResponse::with_status(400).with_body(
+                            serde_json::json!({ "report": [{
+                                "path": "/sequenceNumber/sqn",
+                                "reason": "the SQN has another value (failed operation index= 0)",
+                            }]})
+                            .to_string(),
+                            "application/json",
+                        );
+                    }
                     // A storage failure is ours, not the consumer's: surface it
                     // as 5xx immediately rather than as a PatchResult item.
                     Err(nextgcore_dbi::DbiError::NotInitialized) => {
@@ -5074,6 +5110,21 @@ fn build_am_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serd
             );
         }
         am.insert("nssai".to_string(), serde_json::Value::Object(nssai));
+    }
+    // #3202: TS 29.503 `CagData`.
+    if !data.cag_infos.is_empty() {
+        let infos = data.cag_infos.iter().map(|(plmn, cag)| {
+            let mut info = serde_json::json!({ "allowedCagList": cag.allowed });
+            if let Some(only) = cag.only {
+                info["cagOnlyIndicator"] = only.into();
+            }
+            (plmn.clone(), info)
+        });
+        let infos: serde_json::Map<_, _> = infos.collect();
+        am.insert(
+            "cagData".to_string(),
+            serde_json::json!({ "cagInfos": infos }),
+        );
     }
     serde_json::Value::Object(am)
 }
@@ -8900,6 +8951,63 @@ udr:
         let report = patch_expecting(&client, &negotiated, json!([good, foreign]), 200).await;
         assert_eq!(report["report"][0]["path"], "/encPermanentKey");
         assert_eq!(stored(), Some(0x60));
+    }
+
+    /// #2782: a `test` of the SQN before its replacement: the new one is stored only when the
+    /// stored one is still what the GET showed, without its IND.
+    #[tokio::test]
+    async fn an_sqn_is_replaced_only_if_it_is_the_tested_one_2782() {
+        let _store = DbiTestStore::enable().await;
+        let (_udr, client) = start_udr().await;
+        let supi = "imsi-999990000027821";
+        // SEQ 2, IND 3: a GET shows 0x40.
+        let path = wsb6_provision(&client, supi, 0x43).await;
+        let sqn = |op: &str, v: &str| json!({"op": op, "path": "/sequenceNumber/sqn", "value": v});
+        let next = sqn("replace", "000000000060");
+        let stored = || nextgcore_dbi::test_store::stored_sqn(supi);
+
+        for refused in [
+            json!([sqn("test", "000000000020"), next]),
+            json!([sqn("test", "000000000060"), next]),
+            json!([next, sqn("test", "000000000040")]),
+            json!([
+                sqn("test", "000000000060"),
+                sqn("test", "000000000040"),
+                next
+            ]),
+            json!([sqn("test", "000000000040")]),
+            json!([sqn("test", "xyz"), next]),
+        ] {
+            patch_expecting(&client, &path, refused.clone(), 400).await;
+            assert_eq!(stored(), Some(0x43), "{refused}");
+        }
+        let good = json!([sqn("test", "000000000040"), next]);
+        patch_expecting(&client, &path, good.clone(), 204).await;
+        assert_eq!(stored(), Some(0x60));
+        patch_expecting(&client, &path, good, 400).await;
+        assert_eq!(stored(), Some(0x60), "the second one read the old SQN");
+    }
+
+    /// #3202: the Closed Access Groups of the record are the `cagData` of the am-data.
+    #[test]
+    fn the_am_data_has_the_closed_access_groups_3202() {
+        use nextgcore_dbi::types::{NextgcoreCagInfo, NextgcoreSubscriptionData};
+        let mut data = NextgcoreSubscriptionData::new();
+        assert!(build_am_data(&data).get("cagData").is_none());
+        let info = |only| NextgcoreCagInfo {
+            allowed: vec!["0000000A".to_string()],
+            only,
+        };
+        data.cag_infos = [("001-01", info(None)), ("302-720", info(Some(true)))]
+            .map(|(plmn, i)| (plmn.to_string(), i))
+            .into();
+        assert_eq!(
+            build_am_data(&data)["cagData"],
+            json!({ "cagInfos": {
+                "001-01": { "allowedCagList": ["0000000A"] },
+                "302-720": { "allowedCagList": ["0000000A"], "cagOnlyIndicator": true },
+            }})
+        );
     }
 
     /// #2972: the members of a data change subscription are checked however the patch

@@ -1466,7 +1466,7 @@ async fn creating_smf_on(
 
 /// A connected, registered UE whose UE context is up at the gNB, so a session
 /// setup is sent as soon as the SMF answers.
-fn ue_ready_for_sessions(server: &mut NgapServer, ue: u64, ran: u32) {
+pub(super) fn ue_ready_for_sessions(server: &mut NgapServer, ue: u64, ran: u32) {
     secured_registered_ue(server, ue, ran);
     server.ue_auth_state.with_mut(ue, |s| {
         s.initial_context_setup_response_received = true;
@@ -5174,7 +5174,7 @@ impl Drop for ServeFixtureGuami {
 /// The CM-IDLE UE the two tests below resume: the #609 fixture with a K_AMF, an
 /// Allowed NSSAI and security capabilities, so an Initial Context Setup encodes,
 /// and the previous connection's UE context recorded as established.
-fn idle_ue_for_update(old_id: u64, tmsi: u32) -> UeNasContext {
+pub(super) fn idle_ue_for_update(old_id: u64, tmsi: u32) -> UeNasContext {
     let mut ue = super::idle_ue_with_security(old_id, tmsi);
     // As its registration left it: the previous connection's Initial Context
     // Setup was sent and answered. The resume must not inherit that.
@@ -6585,7 +6585,11 @@ async fn a_second_downlink_data_transfer_while_paging_gets_409_with_retry_after(
 
 /// A protected UL NAS TRANSPORT carrying `sm` for PSI `sm[1]`, with the Request type
 /// value `request_type` (TS 24.501 §8.2.10, §9.11.3.47).
-fn ul_nas_transport_with_request_type(sm: &[u8], request_type: u8, count: u8) -> Vec<u8> {
+pub(super) fn ul_nas_transport_with_request_type(
+    sm: &[u8],
+    request_type: u8,
+    count: u8,
+) -> Vec<u8> {
     let mut inner = vec![0x7E, 0x00, 0x67, 0x01];
     inner.extend_from_slice(&(sm.len() as u16).to_be_bytes());
     inner.extend_from_slice(sm);
@@ -6689,7 +6693,10 @@ async fn the_create_carries_the_request_type_and_a_priority_ues_message_priority
     assert_eq!(
         *seen.lock().expect("seen"),
         vec![
-            (Some("INITIAL_EMERGENCY_REQUEST".to_string()), None),
+            (
+                Some("INITIAL_EMERGENCY_REQUEST".to_string()),
+                Some(crate::sbi_path::DEFAULT_EMERGENCY_MESSAGE_PRIORITY.to_string())
+            ),
             (
                 Some("INITIAL_REQUEST".to_string()),
                 Some(crate::sbi_path::DEFAULT_PRIORITY_MESSAGE_PRIORITY.to_string())
@@ -6757,7 +6764,7 @@ async fn the_establishment_cause_marks_a_high_priority_access_ue() {
 /// [`super::guti_registration_request`] names for `tmsi`, switch-off or not, integrity
 /// protected under `ue`'s context for uplink NAS COUNT `count` (security header type
 /// 1, §4.4.6), as a UE in 5GMM-IDLE sends it in an Initial UE Message.
-fn protected_idle_deregistration(
+pub(super) fn protected_idle_deregistration(
     ue: &crate::context::AmfUe,
     tmsi: u32,
     switch_off: bool,

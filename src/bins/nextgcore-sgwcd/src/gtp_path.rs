@@ -6800,11 +6800,8 @@ mod tests {
         sgwu.report_downlink_data(sess.sgwc_sxa_seid, pdr_id, 0x9D)
             .await;
         let _ddn = recv_s11(&sock).await.expect("the DDN");
-        *crate::sxa_response::AFTER_DDN_SENT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        // The send path is done once its log line is behind it; give it the same
-        // bounded wait the other tests use, then look.
+        // The DDN can arrive here before the send path comes to the hook, so the hook stays
+        // until the acknowledge that it makes is seen.
         let mut settled = None;
         for _ in 0..200 {
             let u = ctx.ue_find_by_id(ue_id).expect("ue");
@@ -6814,6 +6811,9 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        *crate::sxa_response::AFTER_DDN_SENT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let u = settled.expect("the acknowledge cleared the outstanding DDN");
         assert!(
             u.ddn_delay_remaining().is_some(),

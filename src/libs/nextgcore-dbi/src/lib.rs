@@ -44,7 +44,8 @@ pub use subscription::{
     nextgcore_dbi_subscription_data, nextgcore_dbi_subscription_data_5g_async,
     nextgcore_dbi_subscription_data_async, nextgcore_dbi_update_imeisv,
     nextgcore_dbi_update_imeisv_async, nextgcore_dbi_update_mme, nextgcore_dbi_update_sqn,
-    nextgcore_dbi_update_sqn_async, NextgcoreDbiAuthInfo,
+    nextgcore_dbi_update_sqn_async, nextgcore_dbi_update_sqn_since,
+    nextgcore_dbi_update_sqn_since_async, NextgcoreDbiAuthInfo,
 };
 pub use tsdb::{
     DataPoint, MetricStats, NetworkMetricsCollector, TimeSeries, Timestamp, TsDbClient, TsDbError,

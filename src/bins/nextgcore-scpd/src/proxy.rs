@@ -10,10 +10,9 @@
 //!   consumer sets `3gpp-Sbi-Discovery-*` headers; the SCP queries the NRF
 //!   (`nnrf-disc`), parses the SearchResult, selects a producer, forwards,
 //!   and returns `3gpp-Sbi-Producer-Id` to the consumer.
-//! - **Binding stickiness** (TS 29.500 §6.12): a `3gpp-Sbi-Binding` header on
-//!   a producer response is cached; a later request carrying the same value
-//!   in `3gpp-Sbi-Routing-Binding` is routed to the same producer without a
-//!   new discovery.
+//! - **Routing by a binding** (TS 29.500 §6.12): the SCP asks the NRF for the
+//!   producers that a `3gpp-Sbi-Routing-Binding` names, when the request has no
+//!   target or its target is not reachable.
 //! - **Oci/Lci** (`3gpp-Sbi-Oci`, `3gpp-Sbi-Lci`) and all other end-to-end
 //!   headers are propagated untouched in both directions.
 //!
@@ -37,6 +36,7 @@ use nextgcore_sbi::types::{NfType, UriScheme};
 use nextgcore_sbi::SbiError;
 
 use crate::access_token::consumer_token_serves;
+use crate::binding::{binding_queries, set_query, Members, ProducerQuery, MAX_QUERIES};
 use crate::cache::BoundedCache;
 use crate::circuit_breaker::{Admission, CircuitBreaker};
 use crate::consumer_identity::{identify, Consumer, Policy, Refusal};
@@ -130,10 +130,10 @@ pub struct ScpProxyConfig {
     /// `3gpp-Sbi-Target-apiRoot` instead of being stripped (TS 29.500
     /// §6.10.2.5, scpd-10). Defaults to `false` (next hop is the producer).
     pub next_hop_scp: bool,
-    /// Hard ceiling on entries in each proxy cache (client pools, binding
-    /// stickiness, discovery cache, circuit breakers) — scpd-#102.
+    /// Hard ceiling on entries in each proxy cache (client pools, discovery cache,
+    /// circuit breakers) — scpd-#102.
     pub max_cache_entries: usize,
-    /// Lifetime of a client / binding / circuit-breaker cache entry. The
+    /// Lifetime of a client / circuit-breaker cache entry. The
     /// discovery cache keeps its own per-entry `validityPeriod` TTL.
     pub cache_ttl: Duration,
     /// Consecutive failures before a producer's circuit trips Open.
@@ -248,8 +248,7 @@ impl ApiRoot {
         })
     }
 
-    /// Canonical `scheme://host:port[/prefix]` form (used as client-cache and
-    /// binding-cache value).
+    /// Canonical `scheme://host:port[/prefix]` form.
     pub fn to_uri(&self) -> String {
         format!("{}{}", self.authority_key(), self.prefix)
     }
@@ -265,17 +264,6 @@ impl ApiRoot {
             nextgcore_sbi::uri_encode::uri_authority(&self.host, self.port)
         )
     }
-}
-
-/// Normalize a `3gpp-Sbi-Binding` / `3gpp-Sbi-Routing-Binding` value for use
-/// as a cache key: lowercase with all whitespace removed, so
-/// `bl=nf-instance; nfinst=X` and `BL=NF-INSTANCE;NFINST=X` match.
-fn normalize_binding(value: &str) -> String {
-    value
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_ascii_lowercase()
 }
 
 /// The access token to request for the consumer (TS 33.501 §13.4.1.3.2). It takes
@@ -509,66 +497,15 @@ fn discovery_factors(http: &SbiHttpMessage) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Build a `3gpp-Sbi-Producer-Id` value in the TS 29.500 §5.2.3.2.8 ABNF form
-/// `nfinst=<uuid>[; nfset=<set-id>]`. Returns `None` for an empty instance id.
-fn build_producer_id(nf_instance_id: &str, nf_set_id: Option<&str>) -> Option<String> {
-    if nf_instance_id.is_empty() {
-        return None;
-    }
-    let mut value = format!("nfinst={nf_instance_id}");
-    if let Some(set) = nf_set_id.filter(|s| !s.is_empty()) {
-        value.push_str("; nfset=");
-        value.push_str(set);
-    }
-    Some(value)
-}
-
-/// A `3gpp-Sbi-Binding` / `3gpp-Sbi-Routing-Binding` value decomposed into its
-/// binding level and entity identifiers (TS 29.500 §5.2.3.2.5/§5.2.3.2.6).
-/// Only the members the SCP keys stickiness on are retained.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct ParsedBinding {
-    /// Binding level: `nf-instance` / `nf-set` / `nf-service-set` (lowercased).
-    bl: Option<String>,
-    nfinst: Option<String>,
-    nfset: Option<String>,
-    nfservinst: Option<String>,
-    nfserviceset: Option<String>,
-}
-
-impl ParsedBinding {
-    fn parse(value: &str) -> Self {
-        let mut b = Self::default();
-        for token in value.split(';') {
-            if let Some((k, v)) = token.split_once('=') {
-                let val = v.trim().to_string();
-                match k.trim().to_ascii_lowercase().as_str() {
-                    "bl" => b.bl = Some(val.to_ascii_lowercase()),
-                    "nfinst" => b.nfinst = Some(val),
-                    "nfset" => b.nfset = Some(val),
-                    "nfservinst" => b.nfservinst = Some(val),
-                    "nfserviceset" => b.nfserviceset = Some(val),
-                    _ => {}
-                }
-            }
-        }
-        b
-    }
-
-    /// True when this binding selects at the NF-set level, so the SCP may
-    /// reselect any registered member of the set.
-    fn is_set_level(&self) -> bool {
-        self.bl.as_deref() == Some("nf-set")
-    }
-}
-
-/// A producer selected by Model D delegated discovery, with the identifiers the
-/// SCP surfaces to the consumer.
+/// A producer found by discovery, with the identifiers the SCP surfaces to the
+/// consumer.
 #[derive(Debug, Clone)]
 struct DiscoveredProducer {
     target: ApiRoot,
     nf_instance_id: String,
-    nf_set_id: Option<String>,
+    service_instance_id: Option<String>,
+    nf_set_ids: Vec<String>,
+    service_set_id: Option<String>,
     nf_group_id: Option<String>,
 }
 
@@ -583,22 +520,33 @@ impl From<SelectedEndpoint<'_>> for DiscoveredProducer {
                 prefix: service.prefix.clone(),
             },
             nf_instance_id: selected.candidate.nf_instance_id.clone(),
-            nf_set_id: selected.candidate.nf_set_ids.first().cloned(),
+            service_instance_id: service.service_instance_id.clone(),
+            nf_set_ids: selected.candidate.nf_set_ids.clone(),
+            service_set_id: service.service_set_ids.first().cloned(),
             nf_group_id: selected.candidate.nf_group_id.clone(),
         }
     }
 }
 
-/// The producer delegated discovery selected, plus the ordered alternates the SCP
-/// may fail over to (scpd-#209, TS 29.500 §6.10.8.2).
-///
-/// Before this, the remainder of the `SearchResult` was parsed and then thrown
-/// away, so a single restarting producer failed requests a registered, healthy
-/// sibling could have served: with N replicas behind the NRF, availability was
-/// that of one replica rather than of the set.
-struct DiscoveryOutcome {
-    primary: DiscoveredProducer,
-    alternates: Vec<DiscoveredProducer>,
+impl DiscoveredProducer {
+    /// The value of `3gpp-Sbi-Producer-Id` (TS 29.500 §5.2.3.2.8). `None` without an
+    /// NF instance ID, which it must have.
+    fn producer_id(&self) -> Option<String> {
+        if self.nf_instance_id.is_empty() {
+            return None;
+        }
+        let mut value = format!("nfinst={}", self.nf_instance_id);
+        for (name, id) in [
+            ("nfservinst", self.service_instance_id.as_deref()),
+            ("nfset", self.nf_set_ids.first().map(String::as_str)),
+            ("nfserviceset", self.service_set_id.as_deref()),
+        ] {
+            if let Some(id) = id.filter(|id| !id.is_empty()) {
+                value.push_str(&format!("; {name}={id}"));
+            }
+        }
+        Some(value)
+    }
 }
 
 /// What the SCP decided about the target, carried into the response relay because
@@ -609,8 +557,7 @@ struct RelayContext<'a> {
     producer_id: Option<&'a str>,
     /// The producer's NF group id for `3gpp-Sbi-Target-Nf-Group-Id`.
     group_id: Option<&'a str>,
-    /// True when the **SCP** chose the producer (Model D, or a sticky binding
-    /// resolved from its own cache) rather than the consumer naming it in
+    /// True when the **SCP** chose the producer rather than the consumer naming it in
     /// `3gpp-Sbi-Target-apiRoot`.
     ///
     /// This is the §6.10.4 trigger: after retargeting, the consumer does not know
@@ -769,7 +716,7 @@ fn problem_response(status: u16, title: &str, detail: &str, cause: &str) -> SbiR
     SbiResponse::with_status(status).with_problem(&problem)
 }
 
-/// Map an upstream client error to the proxy error response:
+/// The answer when a producer may have got the request but gave no response:
 /// timeout → 504 Gateway Timeout, anything else → 502 Bad Gateway.
 ///
 /// **`TARGET_NF_NOT_REACHABLE` is for the producer only** (scpd-#211). A failure
@@ -869,6 +816,21 @@ fn nrf_unreachable_response(nrf: &str, err: &SbiError) -> SbiResponse {
         "Gateway Timeout",
         &format!("SCP could not reach the NRF at {nrf} for delegated discovery: {err}"),
         "NRF_NOT_REACHABLE",
+    )
+}
+
+/// The queries for the producers that the `3gpp-Sbi-Routing-Binding` of a request names,
+/// none without one.
+fn queries_of_binding(request: &SbiRequest) -> Vec<ProducerQuery> {
+    let Some(binding) = request.http.routing_binding() else {
+        return Vec::new();
+    };
+    let (service, _) = requested_service_and_version(request);
+    binding_queries(
+        binding,
+        &discovery_factors(&request.http),
+        service.as_deref(),
+        request.http.get_header("User-Agent").map(String::as_str),
     )
 }
 
@@ -1025,11 +987,11 @@ enum RouteDecision {
     },
     /// Model C: `3gpp-Sbi-Target-apiRoot` was present.
     TargetApiRoot(ApiRoot),
-    /// §6.12 stickiness: `3gpp-Sbi-Routing-Binding` matched a cached binding.
-    StickyBinding(ApiRoot),
+    /// `3gpp-Sbi-Routing-Binding` names the producers (§6.12).
+    Binding,
     /// Model D: delegated discovery is required.
     Discover,
-    /// Neither Target-apiRoot, usable Routing-Binding, nor Discovery headers.
+    /// Neither Target-apiRoot, a Routing-Binding with an entity, nor Discovery headers.
     Reject,
 }
 
@@ -1040,14 +1002,6 @@ pub struct ScpProxy {
     /// discovery. None of them attaches an access token by itself. Bounded and
     /// TTL'd (scpd-#102) so idle producer connections are reclaimed.
     clients: BoundedCache<String, Arc<SbiClient>>,
-    /// Binding stickiness cache: normalized `3gpp-Sbi-Binding` value →
-    /// producer apiRoot it was returned from (TS 29.500 §6.12). Peer-influenced,
-    /// so bounded and TTL'd (scpd-#102).
-    bindings: BoundedCache<String, ApiRoot>,
-    /// NF-set stickiness cache (scpd-11): lowercased `nfset` id → a learnt
-    /// member apiRoot, so an `nf-set` Routing-Binding can reselect another set
-    /// member when the originally-bound instance is gone (TS 29.500 §5.2.3.2.6).
-    set_bindings: BoundedCache<String, ApiRoot>,
     /// Per-endpoint circuit breakers keyed by target authority
     /// `scheme://host:port` (scpd-#102). An Open circuit short-circuits
     /// `forward` to 503 so a flapping/down producer cannot amplify latency.
@@ -1078,8 +1032,6 @@ impl ScpProxy {
         let ttl = config.cache_ttl;
         Self {
             clients: BoundedCache::new(max, ttl),
-            bindings: BoundedCache::new(max, ttl),
-            set_bindings: BoundedCache::new(max, ttl),
             circuit_breakers: BoundedCache::new(max, ttl),
             discovery_cache: DiscoveryCache::with_max_entries(max),
             oauth2,
@@ -1092,8 +1044,6 @@ impl ScpProxy {
     /// without waiting for the next `insert` on that key.
     pub fn purge_expired_caches(&self) {
         self.clients.purge_expired();
-        self.bindings.purge_expired();
-        self.set_bindings.purge_expired();
         self.circuit_breakers.purge_expired();
         self.discovery_cache.purge_expired();
     }
@@ -1241,55 +1191,10 @@ impl ScpProxy {
         self.append_request_via(headers);
     }
 
-    /// Look up a producer apiRoot previously learnt from a
-    /// `3gpp-Sbi-Binding` response header.
-    pub fn binding_lookup(&self, routing_binding: &str) -> Option<ApiRoot> {
-        self.bindings.get(&normalize_binding(routing_binding))
-    }
-
-    /// Record a `3gpp-Sbi-Binding` value from a producer response so later
-    /// requests carrying it in `3gpp-Sbi-Routing-Binding` stick to the same
-    /// producer. When the binding names an `nfset`, the target is also indexed
-    /// at the set level (scpd-11) so an `nf-set` Routing-Binding can reselect a
-    /// set member after the originally-bound instance is gone.
-    pub fn binding_store(&self, binding: &str, target: &ApiRoot) {
-        self.bindings
-            .insert(normalize_binding(binding), target.clone());
-        if let Some(set) = ParsedBinding::parse(binding).nfset {
-            self.set_bindings
-                .insert(set.to_ascii_lowercase(), target.clone());
-        }
-    }
-
-    /// Resolve a `3gpp-Sbi-Routing-Binding` to a cached producer, first by exact
-    /// (normalized) match, then — for an `nf-set` binding — by reselecting a
-    /// learnt member of the named set (scpd-11, TS 29.500 §5.2.3.2.6).
-    fn binding_lookup_setaware(&self, routing_binding: &str) -> Option<ApiRoot> {
-        if let Some(target) = self.binding_lookup(routing_binding) {
-            return Some(target);
-        }
-        let parsed = ParsedBinding::parse(routing_binding);
-        if parsed.is_set_level() {
-            if let Some(set) = parsed.nfset {
-                return self.set_bindings.get(&set.to_ascii_lowercase());
-            }
-        }
-        None
-    }
-
-    /// Get or create a pooled HTTP/2 client for a target authority.
+    /// Get or create a pooled HTTP/2 client for a target authority. It attaches no
+    /// access token: the caller sets the consumer's.
     fn client_for(&self, target: &ApiRoot) -> Arc<SbiClient> {
-        self.pooled_client(target.authority_key(), target)
-    }
-
-    /// The client for a Model D forward, in a pool of its own as a client keeps
-    /// state between requests (the bindings it learnt from responses). It attaches
-    /// no access token: the caller sets the consumer's.
-    fn client_for_delegated(&self, target: &ApiRoot) -> Arc<SbiClient> {
-        self.pooled_client(format!("delegated|{}", target.authority_key()), target)
-    }
-
-    fn pooled_client(&self, key: String, target: &ApiRoot) -> Arc<SbiClient> {
+        let key = target.authority_key();
         if let Some(client) = self.clients.get(&key) {
             return client;
         }
@@ -1324,6 +1229,7 @@ impl ScpProxy {
             .with_request_timeout(self.config.request_timeout);
         // The consumer gets the body as the producer sent it.
         config.raw_body = true;
+        config.sends_learned_binding = false;
         if !self.config.sbi_profile.is_production() {
             config.scheme = target.scheme;
             return config;
@@ -1442,7 +1348,7 @@ impl ScpProxy {
 
     /// Decide how to route an incoming request (TS 29.500 §6.10.2):
     /// a `3gpp-Sbi-Callback` notification first; then Target-apiRoot; otherwise a
-    /// Routing-Binding that matches a cached Binding; otherwise delegated
+    /// Routing-Binding that names a binding entity; otherwise delegated
     /// discovery when Discovery headers are present; otherwise the request is
     /// malformed.
     ///
@@ -1490,17 +1396,9 @@ impl ScpProxy {
             };
         }
 
-        if let Some(routing_binding) = request.http.routing_binding() {
-            if let Some(target) = self.binding_lookup_setaware(routing_binding) {
-                return RouteDecision::StickyBinding(target);
-            }
-        }
-
-        let has_discovery = request.http.headers.keys().any(|k| {
-            k.get(..discovery_header::PREFIX.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(discovery_header::PREFIX))
-        });
-        if has_discovery {
+        if !queries_of_binding(request).is_empty() {
+            RouteDecision::Binding
+        } else if !discovery_factors(&request.http).is_empty() {
             RouteDecision::Discover
         } else {
             RouteDecision::Reject
@@ -1599,11 +1497,14 @@ impl ScpProxy {
     /// and select a producer. The requester identity comes from
     /// `3gpp-Sbi-Discovery-requester-nf-type` (NOT User-Agent).
     ///
-    /// Returns the selected producer **and the ordered alternates** (scpd-#209),
-    /// so a forward that never reached the selected one can fail over instead of
-    /// discarding a candidate set the SCP already holds.
-    async fn discover(&self, request: &SbiRequest) -> Result<DiscoveryOutcome, SbiResponse> {
-        let factors = discovery_factors(&request.http);
+    /// Returns the producers that `query` means, in the order in which to try them.
+    /// There is at least one.
+    async fn discover(
+        &self,
+        request: &SbiRequest,
+        query: &ProducerQuery,
+    ) -> Result<Vec<DiscoveredProducer>, SbiResponse> {
+        let ProducerQuery { factors, members } = query;
         for factor in ["target-nf-type", "requester-nf-type"] {
             if factors.get(factor).is_none_or(|value| value.is_empty()) {
                 return Err(problem_response(
@@ -1621,7 +1522,7 @@ impl ScpProxy {
         // Every factor is in the key, those that name the requester included: the
         // NRF applies the access lists of the producers to them (TS 29.500
         // §6.10.3.4 NOTE 2, TS 29.510 §5.3.2.2.2).
-        let cache_key = discovery_cache_key(&factors);
+        let cache_key = discovery_cache_key(factors);
 
         // The endpoint is the one of the service and API version in the request URI
         // (TS 29.510 §6.2.6.2).
@@ -1632,24 +1533,23 @@ impl ScpProxy {
                 requested_service.as_deref(),
                 requested_version.as_deref(),
             )
-            .and_then(|ranked| {
-                let mut producers = ranked.into_iter().map(DiscoveredProducer::from);
-                Ok(DiscoveryOutcome {
-                    primary: producers
-                        .next()
-                        .ok_or(EndpointSelectionError::NoCandidate)?,
-                    alternates: producers.collect(),
-                })
+            .and_then(|mut ranked| {
+                ranked.retain(|endpoint| members.include(endpoint));
+                ranked.sort_by_key(|endpoint| !members.prefer(endpoint));
+                if ranked.is_empty() {
+                    return Err(EndpointSelectionError::NoCandidate);
+                }
+                Ok(ranked.into_iter().map(DiscoveredProducer::from).collect())
             })
         };
         // A cached set that cannot serve THIS request goes on to a new query: a
         // producer with the requested service or version may have registered since.
-        if let Some(outcome) = self
+        if let Some(producers) = self
             .discovery_cache
             .get(&cache_key)
             .and_then(|cached| select(&cached).ok())
         {
-            return Ok(outcome);
+            return Ok(producers);
         }
 
         let nrf_uri = self.config.nrf_uri.as_deref().ok_or_else(|| {
@@ -1726,61 +1626,6 @@ impl ScpProxy {
         })
     }
 
-    /// Forward a request to the selected producer and relay its response.
-    ///
-    /// Success and error (4xx/5xx) producer responses are both relayed
-    /// verbatim — status, end-to-end headers, and body — so upstream
-    /// ProblemDetails bodies reach the consumer unmodified. Only transport
-    /// failures synthesize a 502/504 at the SCP.
-    ///
-    /// With a `grant` the SCP requests the access token for the producer (TS 33.501
-    /// §13.4.1.3.2). Without one an `Authorization` header goes on as received.
-    async fn forward(
-        &self,
-        request: &SbiRequest,
-        target: &ApiRoot,
-        relay: RelayContext<'_>,
-        grant: Option<TokenGrant>,
-    ) -> SbiResponse {
-        // #1868: a pinned target (Model C Target-apiRoot, a callback URI, a learnt
-        // binding) is the consumer's or producer's choice, so naming an `http`
-        // one under production is a bad request, refused before anything is
-        // dialled. Its bearer, if any, never leaves the SCP.
-        if self.refuses_cleartext(target) {
-            log::warn!(
-                "SCP: refusing to forward to cleartext target {} under the production \
-                 SBI profile",
-                target.to_uri()
-            );
-            return self.stamp_server(cleartext_target_response(&target.to_uri()));
-        }
-        match self.forward_once(request, target, relay, grant).await {
-            ForwardOutcome::Answered(response) | ForwardOutcome::Final(response) => response,
-            // A single pinned target has no alternates, so "undeliverable" is the
-            // final answer here and keeps its pre-#209 mapping exactly.
-            ForwardOutcome::Undeliverable(u) => self.stamp_server(self.undeliverable_response(&u)),
-        }
-    }
-
-    /// The single-target error response for an undelivered forward: the
-    /// pre-scpd-#209 mapping, unchanged — `503` when our own circuit breaker shed
-    /// the request, otherwise the `502`/`504` `TARGET_NF_NOT_REACHABLE` of
-    /// [`upstream_error_response`].
-    fn undeliverable_response(&self, u: &Undeliverable) -> SbiResponse {
-        match &u.error {
-            Some(err) => upstream_error_response(&u.target, err),
-            None => problem_response(
-                503,
-                "Service Unavailable",
-                &format!(
-                    "SCP circuit breaker is open for {} (recent failures)",
-                    u.target
-                ),
-                "TARGET_NF_NOT_REACHABLE",
-            ),
-        }
-    }
-
     /// Tell the consumer where the producer is that the SCP chose (TS 29.500
     /// §6.10.4), so that its next request about the resource gets there.
     ///
@@ -1826,8 +1671,13 @@ impl ScpProxy {
     }
 
     /// Forward to exactly **one** producer, reporting whether the request was
-    /// delivered (scpd-#209). See [`ForwardOutcome`]; callers with alternates use
-    /// [`Self::forward_with_reselection`], callers without use [`Self::forward`].
+    /// delivered (scpd-#209). See [`ForwardOutcome`] and
+    /// [`Self::forward_to_first_reachable`].
+    ///
+    /// Success and error responses of the producer are both relayed as they are:
+    /// status, end-to-end headers and body. With a `grant` the SCP requests the access
+    /// token for the producer (TS 33.501 §13.4.1.3.2). Without one an `Authorization`
+    /// header goes on as received.
     async fn forward_once(
         &self,
         request: &SbiRequest,
@@ -1847,7 +1697,7 @@ impl ScpProxy {
         // #1868: under production a discovered producer advertising `http` is not
         // a usable endpoint. Reported undeliverable (nothing was sent), so Model D
         // reselection moves on to an `https` candidate instead of leaking the
-        // delegated token in cleartext. Pinned targets were refused in `forward`.
+        // delegated token in cleartext. A target the consumer named was refused before.
         if self.refuses_cleartext(target) {
             log::warn!(
                 "SCP: skipping cleartext producer {} under the production SBI profile",
@@ -1903,11 +1753,7 @@ impl ScpProxy {
             );
         }
 
-        let client = if grant.is_some() {
-            self.client_for_delegated(target)
-        } else {
-            self.client_for(target)
-        };
+        let client = self.client_for(target);
 
         // The consumer's CCA authenticates it to the NRF's token endpoint; it is
         // not a producer-facing credential and must not travel onward
@@ -2006,12 +1852,6 @@ impl ScpProxy {
         // scpd-#102: record the forward outcome against the circuit breaker.
         permit.record(!shows_overload(&upstream));
 
-        // §6.12: learn the producer's Binding for later Routing-Binding
-        // stickiness, and still relay the header to the consumer.
-        if let Some(binding) = upstream.http.binding() {
-            self.binding_store(binding, target);
-        }
-
         let mut relayed = SbiResponse::with_status(upstream.status);
         relayed.http.headers = relayable_response_headers(&upstream.http.headers);
         relayed.http.content = upstream.http.content.clone();
@@ -2068,86 +1908,143 @@ impl ScpProxy {
         ForwardOutcome::Answered(relayed)
     }
 
-    /// Forward a Model D request, failing over to the next-best discovered
-    /// producer when one provably never received it (scpd-#209,
-    /// TS 29.500 §6.10.8.2).
+    /// Send the request to the first producer that can be reached, and relay its answer
+    /// (scpd-#209, #3062, TS 29.500 §6.10.8.2).
     ///
-    /// Bounded by `max_producer_attempts`, and the bound is **logged** when it
-    /// truncates the list: silently trying 3 of 9 candidates and then reporting
-    /// "no producer was reachable" would overstate what the SCP actually did.
-    async fn forward_with_reselection(
+    /// `named` is the target that the consumer named, if it did. The producers that the
+    /// `queries` find follow, one query after the other. A producer is only left for the
+    /// next one when the request provably never got to it. `max_producer_attempts`
+    /// bounds the number of producers, the named one included, and [`MAX_QUERIES`] the
+    /// number of queries, those that find nothing included.
+    async fn forward_to_first_reachable(
         &self,
         request: &SbiRequest,
-        outcome: DiscoveryOutcome,
+        named: Option<ApiRoot>,
+        queries: Vec<ProducerQuery>,
         grant: Option<TokenGrant>,
     ) -> SbiResponse {
         let max_attempts = self.config.max_producer_attempts.max(1);
-        let total_candidates = 1 + outcome.alternates.len();
-        let producers = std::iter::once(outcome.primary).chain(outcome.alternates);
-
-        let mut attempted = 0usize;
+        let mut tried: Vec<ApiRoot> = Vec::new();
         let mut last_undeliverable: Option<Undeliverable> = None;
         let mut any_transport_failure = false;
+        let mut discovery_error: Option<SbiResponse> = None;
 
-        for producer in producers {
-            if attempted >= max_attempts {
-                break;
-            }
-            attempted += 1;
-            let producer_id =
-                build_producer_id(&producer.nf_instance_id, producer.nf_set_id.as_deref());
-            if attempted > 1 {
-                log::debug!(
-                    "SCP Model D reselection: attempt {attempted}/{max_attempts} -> {} \
-                     (producer {})",
-                    producer.target.to_uri(),
-                    producer.nf_instance_id
+        if let Some(target) = named {
+            // #1868: a target that is not `https` is a bad request under production,
+            // refused before anything is dialled. Its bearer never leaves the SCP.
+            if self.refuses_cleartext(&target) {
+                log::warn!(
+                    "SCP: refusing to forward to cleartext target {} under the production \
+                     SBI profile",
+                    target.to_uri()
                 );
+                return self.stamp_server(cleartext_target_response(&target.to_uri()));
             }
+            // The consumer named the target, so there is nothing to tell it.
+            let relay = RelayContext::default();
             match self
-                .forward_once(
-                    request,
-                    &producer.target,
-                    RelayContext {
-                        producer_id: producer_id.as_deref(),
-                        group_id: producer.nf_group_id.as_deref(),
-                        retargeted: true,
-                    },
-                    grant.clone(),
-                )
+                .forward_once(request, &target, relay, grant.clone())
                 .await
             {
                 ForwardOutcome::Answered(response) | ForwardOutcome::Final(response) => {
                     return response
                 }
                 ForwardOutcome::Undeliverable(u) => {
-                    any_transport_failure |= u.error.is_some();
+                    any_transport_failure = u.error.is_some();
                     last_undeliverable = Some(u);
                 }
             }
+            tried.push(target);
         }
 
-        let untried = total_candidates.saturating_sub(attempted);
-        if untried > 0 {
-            log::warn!(
-                "SCP Model D: gave up after {attempted} producer(s); {untried} discovered \
-                 candidate(s) left untried because max_producer_attempts is {max_attempts}"
-            );
+        let mut queries = std::collections::VecDeque::from(queries);
+        let mut asked = 0;
+        'queries: while let Some(query) = queries.pop_front() {
+            if tried.len() >= max_attempts {
+                break;
+            }
+            if asked == MAX_QUERIES {
+                log::warn!(
+                    "SCP: gave up after {MAX_QUERIES} NRF queries for one request, others \
+                     are left out"
+                );
+                break;
+            }
+            asked += 1;
+            let producers = match self.discover(request, &query).await {
+                Ok(producers) => producers,
+                Err(response) => {
+                    // The next query would not fare better at an NRF that is out of
+                    // order. One that found nothing can still know another entity.
+                    let nrf_failed = response.status >= 500;
+                    discovery_error.get_or_insert(response);
+                    if nrf_failed {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            // A consumer that names the NF instance lets the SCP find its NF set
+            // (§6.10.5.1 NOTE 4).
+            if query.factors.contains_key("target-nf-instance-id")
+                && query.members == Members::default()
+            {
+                queries.extend(
+                    producers
+                        .iter()
+                        .flat_map(|producer| &producer.nf_set_ids)
+                        .filter_map(|set| set_query(&query.factors, set))
+                        .take(MAX_QUERIES),
+                );
+            }
+            for producer in producers {
+                if tried.contains(&producer.target) {
+                    continue;
+                }
+                if tried.len() >= max_attempts {
+                    log::warn!(
+                        "SCP: gave up after {max_attempts} producer(s), others are untried \
+                         because max_producer_attempts is {max_attempts}"
+                    );
+                    break 'queries;
+                }
+                log::debug!(
+                    "SCP: {} {} -> {} (producer {}, attempt {})",
+                    request.header.method,
+                    nextgcore_sbi::log_redact::redact_callback_tokens(&request.header.uri),
+                    producer.target.to_uri(),
+                    producer.nf_instance_id,
+                    tried.len() + 1
+                );
+                let producer_id = producer.producer_id();
+                let relay = RelayContext {
+                    producer_id: producer_id.as_deref(),
+                    group_id: producer.nf_group_id.as_deref(),
+                    retargeted: true,
+                };
+                match self
+                    .forward_once(request, &producer.target, relay, grant.clone())
+                    .await
+                {
+                    ForwardOutcome::Answered(response) | ForwardOutcome::Final(response) => {
+                        return response
+                    }
+                    ForwardOutcome::Undeliverable(u) => {
+                        any_transport_failure |= u.error.is_some();
+                        last_undeliverable = Some(u);
+                    }
+                }
+                tried.push(producer.target);
+            }
         }
 
-        match last_undeliverable {
-            // At least one producer was actually unreachable on the wire. The SCP
-            // owns selection in Model D, so exhausting the whole candidate set
-            // means its upstream is not answering — 504, per TS 29.500 §6.10.8.2,
-            // rather than the 502 a single refused connection used to give. Model C
-            // keeps 502: there the CONSUMER pinned the target, so the failure is
-            // that one hop and not an exhausted set.
-            Some(u) if any_transport_failure => self.stamp_server(problem_response(
+        self.stamp_server(match last_undeliverable {
+            Some(u) if any_transport_failure => problem_response(
                 504,
                 "Gateway Timeout",
                 &format!(
-                    "SCP could not reach any of {attempted} discovered producer(s); \
-                     last was {} ({})",
+                    "SCP could not reach any of {} producer(s); last was {} ({})",
+                    tried.len(),
                     u.target,
                     u.error
                         .as_ref()
@@ -2155,21 +2052,24 @@ impl ScpProxy {
                         .unwrap_or_else(|| "circuit open".to_string())
                 ),
                 "TARGET_NF_NOT_REACHABLE",
-            )),
-            // Every candidate was shed by its own circuit breaker, so nothing was
-            // ever put on the wire. That is load shedding, not unreachability, and
-            // 503 says "retry shortly" — which is exactly right, since the breakers
-            // will half-open.
-            Some(u) => self.stamp_server(self.undeliverable_response(&u)),
-            // Unreachable in practice: `attempted` is at least 1 and every arm
-            // either returns or sets `last_undeliverable`.
-            None => self.stamp_server(problem_response(
-                502,
-                "Bad Gateway",
-                "SCP selected no producer to forward to",
+            ),
+            // Every producer was shed by its circuit breaker, so nothing was sent. That
+            // is load shedding, not unreachability: 503 says "retry shortly".
+            Some(u) => problem_response(
+                503,
+                "Service Unavailable",
+                &format!(
+                    "SCP circuit breaker is open for {} (recent failures)",
+                    u.target
+                ),
                 "TARGET_NF_NOT_REACHABLE",
-            )),
-        }
+            ),
+            // No producer was found. Without an error there was no query, which no
+            // route does.
+            None => discovery_error.unwrap_or_else(|| {
+                endpoint_selection_error_response(EndpointSelectionError::NoCandidate, None, None)
+            }),
+        })
     }
 
     /// Handle one inbound SBI request end-to-end (the server handler entry
@@ -2189,8 +2089,7 @@ impl ScpProxy {
             // `3gpp-Sbi-Callback` itself is deliberately **not** added to
             // `is_scp_consumed`: it identifies the message as a notification to the
             // receiver, so stripping it would remove information the SCP merely
-            // read. Nor is this retargeting — the producer was given the callback
-            // URI by the consumer, so `RelayContext::default()` is right.
+            // read.
             RouteDecision::Callback {
                 target,
                 forward_uri,
@@ -2206,90 +2105,42 @@ impl ScpProxy {
                     nextgcore_sbi::log_redact::redact_callback_tokens(&request.header.uri),
                     target.to_uri()
                 );
-                self.forward(&request, &target, RelayContext::default(), None)
+                self.forward_to_first_reachable(&request, Some(target), Vec::new(), None)
                     .await
             }
-            RouteDecision::TargetApiRoot(target) => {
-                log::debug!(
-                    "SCP Model C: {} {} -> {}",
-                    request.header.method,
-                    nextgcore_sbi::log_redact::redact_callback_tokens(&request.header.uri),
-                    target.to_uri()
-                );
-                // Model C: the consumer named the target, so nothing is
-                // retargeted and no response fix-up is owed.
-                let grant = match self.token_grant(&request) {
-                    Ok(grant) => grant,
-                    Err(refusal) => return self.stamp_server(identity_refusal_response(&refusal)),
-                };
-                self.forward(&request, &target, RelayContext::default(), grant)
-                    .await
-            }
-            RouteDecision::StickyBinding(target) => {
-                let grant = match self.token_grant(&request) {
-                    Ok(grant) => grant,
-                    Err(refusal) => return self.stamp_server(identity_refusal_response(&refusal)),
-                };
-                // scpd-12: a sticky / set-level reselection still reports the
-                // (re)selected producer to the consumer. The bound instance id
-                // is carried in the consumer's Routing-Binding `nfinst=`.
-                let producer_id = request
-                    .http
-                    .routing_binding()
-                    .and_then(|b| ParsedBinding::parse(b).nfinst)
-                    .map(|inst| format!("nfinst={inst}"));
-                log::debug!(
-                    "SCP binding stickiness: {} {} -> {}",
-                    request.header.method,
-                    nextgcore_sbi::log_redact::redact_callback_tokens(&request.header.uri),
-                    target.to_uri()
-                );
-                self.forward(
-                    &request,
-                    &target,
-                    RelayContext {
-                        producer_id: producer_id.as_deref(),
-                        group_id: None,
-                        // The SCP resolved this from its own binding cache, so the
-                        // consumer does not know the apiRoot either.
-                        retargeted: true,
-                    },
-                    grant,
-                )
-                .await
-            }
-            RouteDecision::Discover => {
+            decision @ (RouteDecision::TargetApiRoot(_)
+            | RouteDecision::Binding
+            | RouteDecision::Discover) => {
                 // Who sent the request is settled first: a refused consumer costs
                 // no NRF request and learns nothing about the producers.
                 let grant = match self.token_grant(&request) {
                     Ok(grant) => grant,
                     Err(refusal) => return self.stamp_server(identity_refusal_response(&refusal)),
                 };
-                match self.discover(&request).await {
-                    Ok(outcome) => {
-                        log::debug!(
-                            "SCP Model D: {} {} -> {} (producer {}, {} alternate(s))",
-                            request.header.method,
-                            nextgcore_sbi::log_redact::redact_callback_tokens(&request.header.uri),
-                            outcome.primary.target.to_uri(),
-                            outcome.primary.nf_instance_id,
-                            outcome.alternates.len()
-                        );
-                        // scpd-#209: fails over to the next-best discovered producer
-                        // when a forward provably never arrived.
-                        self.forward_with_reselection(&request, outcome, grant)
-                            .await
-                    }
-                    // scpd-03: SCP-originated discovery errors carry our `Server`.
-                    Err(error_response) => self.stamp_server(error_response),
+                let named = match decision {
+                    RouteDecision::TargetApiRoot(target) => Some(target),
+                    _ => None,
+                };
+                // A binding names every producer with the context of the resource, so
+                // no other one is asked when these are gone. Without a binding, the
+                // discovery headers select (§6.10.8.2).
+                let mut queries = queries_of_binding(&request);
+                let factors = discovery_factors(&request.http);
+                if queries.is_empty() && !factors.is_empty() {
+                    queries.push(ProducerQuery {
+                        factors,
+                        members: Members::default(),
+                    });
                 }
+                self.forward_to_first_reachable(&request, named, queries, grant)
+                    .await
             }
             // scpd-03: SCP-originated routing rejection carries our `Server`.
             RouteDecision::Reject => self.stamp_server(problem_response(
                 400,
                 "Bad Request",
-                "Request carries neither a valid 3gpp-Sbi-Target-apiRoot, a known \
-                 3gpp-Sbi-Routing-Binding, nor 3gpp-Sbi-Discovery-* headers",
+                "Request carries neither a valid 3gpp-Sbi-Target-apiRoot, a \
+                 3gpp-Sbi-Routing-Binding with a binding entity, nor 3gpp-Sbi-Discovery-* headers",
                 "MANDATORY_IE_MISSING",
             )),
         }
@@ -2535,24 +2386,6 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_binding_and_cache() {
-        assert_eq!(
-            normalize_binding("BL=NF-Instance; NFINST=54804518"),
-            "bl=nf-instance;nfinst=54804518"
-        );
-
-        let proxy = ScpProxy::new(dev_config());
-        let target = ApiRoot::parse("http://smf1:7778").unwrap();
-        proxy.binding_store("bl=nf-instance; nfinst=54804518", &target);
-        // Lookup with different casing/whitespace still hits.
-        let hit = proxy
-            .binding_lookup("BL=nf-instance;NFINST=54804518")
-            .unwrap();
-        assert_eq!(hit, target);
-        assert!(proxy.binding_lookup("bl=nf-set;nfset=other").is_none());
-    }
-
-    #[test]
     fn test_route_decision_priority() {
         let proxy = ScpProxy::new(dev_config());
 
@@ -2567,18 +2400,17 @@ mod tests {
         req.http.set_header(discovery_header::TARGET_NF_TYPE, "UDM");
         assert_eq!(proxy.route(&req), RouteDecision::Discover);
 
-        // Unknown Routing-Binding with no discovery headers -> Reject.
+        // A Routing-Binding that names no entity is as good as none.
         let mut req = SbiRequest::get("/nudm-sdm/v1/x");
-        req.http
-            .set_routing_binding("bl=nf-instance; nfinst=unknown");
+        req.http.set_routing_binding("bl=nf-instance");
         assert_eq!(proxy.route(&req), RouteDecision::Reject);
+        req.http.set_header(discovery_header::TARGET_NF_TYPE, "UDM");
+        assert_eq!(proxy.route(&req), RouteDecision::Discover);
 
-        // Known Routing-Binding -> StickyBinding.
-        let target = ApiRoot::parse("http://udm2:7777").unwrap();
-        proxy.binding_store("bl=nf-instance; nfinst=known", &target);
-        let mut req = SbiRequest::get("/nudm-sdm/v1/x");
-        req.http.set_routing_binding("bl=nf-instance; nfinst=known");
-        assert!(matches!(proxy.route(&req), RouteDecision::StickyBinding(t) if t == target));
+        // A Routing-Binding goes before the discovery headers.
+        req.http
+            .set_routing_binding("bl=nf-instance; nfinst=udm-instance-1");
+        assert_eq!(proxy.route(&req), RouteDecision::Binding);
 
         // Nothing at all -> Reject.
         let req = SbiRequest::get("/nudm-sdm/v1/x");
@@ -2704,7 +2536,7 @@ mod tests {
                 });
                 SbiResponse::ok()
                     .with_body(echoed.to_string(), "application/json")
-                    .with_header("3gpp-Sbi-Binding", "bl=nf-instance; nfinst=producer-1")
+                    .with_header("3gpp-Sbi-Binding", "bl=nf-instance; nfinst=udm-instance-1")
                     .with_header("3gpp-Sbi-Oci", "producer-oci")
                     .with_header("3gpp-Sbi-Lci", "producer-lci")
             })
@@ -2745,11 +2577,12 @@ mod tests {
     }
 
     fn fast_client(port: u16) -> SbiClient {
-        SbiClient::new(
-            SbiClientConfig::new("127.0.0.1", port)
-                .with_connect_timeout(Duration::from_secs(2))
-                .with_request_timeout(Duration::from_secs(5)),
-        )
+        let mut config = SbiClientConfig::new("127.0.0.1", port)
+            .with_connect_timeout(Duration::from_secs(2))
+            .with_request_timeout(Duration::from_secs(5));
+        // Each test says itself which binding it sends.
+        config.sends_learned_binding = false;
+        SbiClient::new(config)
     }
 
     #[tokio::test]
@@ -2800,7 +2633,7 @@ mod tests {
         // The producer's Binding header is relayed to the consumer.
         assert_eq!(
             response.http.binding().map(String::as_str),
-            Some("bl=nf-instance; nfinst=producer-1")
+            Some("bl=nf-instance; nfinst=udm-instance-1")
         );
         // Model C adds no Producer-Id.
         assert!(response.http.producer_id().is_none());
@@ -2874,7 +2707,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_model_d_discovery_forwarding_and_binding_stickiness() {
+    async fn test_model_d_discovery_forwarding_and_routing_binding() {
         let producer_listener = reserve_port();
         let producer_port = producer_listener.port();
         let nrf_listener = reserve_port();
@@ -2914,7 +2747,7 @@ mod tests {
         // `nfinst=<id>` form (not the bare instance id), gated on a 2xx.
         assert_eq!(
             response.http.producer_id().map(String::as_str),
-            Some("nfinst=udm-instance-1")
+            Some("nfinst=udm-instance-1; nfservinst=nudm-uecm-1")
         );
         let echoed: serde_json::Value = response.json_body().unwrap();
         assert_eq!(echoed["body"], r#"{"amf":"reg"}"#);
@@ -2923,17 +2756,22 @@ mod tests {
         // Producer announced its Binding; SCP relays it.
         let binding = response.http.binding().cloned().expect("binding relayed");
 
-        // --- §6.12 stickiness: Routing-Binding routes without rediscovery ---
-        let sticky = SbiRequest::get("/nudm-uecm/v1/registrations/1")
-            .with_header("3gpp-Sbi-Routing-Binding", binding);
-        let response = client.send_request(sticky).await.expect("sticky roundtrip");
+        // --- §6.12: a Routing-Binding finds the same producer, and the NRF is asked
+        // once for it ---
+        let sticky = || {
+            SbiRequest::get("/nudm-uecm/v1/registrations/1")
+                .with_header("3gpp-Sbi-Routing-Binding", binding.clone())
+                .with_header("User-Agent", "AMF-7")
+        };
+        let response = client.send_request(sticky()).await.expect("bound request");
+        assert_eq!(response.status, 200);
+        let response = client.send_request(sticky()).await.expect("bound request");
         assert_eq!(response.status, 200);
         let echoed: serde_json::Value = response.json_body().unwrap();
         assert_eq!(echoed["uri"], "/nudm-uecm/v1/registrations/1");
         // Routing-Binding was consumed by the SCP, not forwarded.
         assert_eq!(echoed["sawRoutingBinding"], false);
-        // No new NRF discovery happened.
-        assert_eq!(nrf_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(nrf_hits.load(Ordering::SeqCst), 2);
 
         scp.stop().await.expect("scp stop");
         nrf.stop().await.expect("nrf stop");
@@ -2985,7 +2823,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_unreachable_target_is_502_problem() {
+    async fn an_unreachable_target_is_504_3062() {
         // Port 1 on localhost refuses connections immediately.
         let proxy = ScpProxy::new(ScpProxyConfig {
             connect_timeout: Duration::from_millis(500),
@@ -2995,7 +2833,7 @@ mod tests {
         let mut req = SbiRequest::get("/nudm-sdm/v1/x");
         req.http.set_target_apiroot("http://127.0.0.1:1");
         let response = proxy.handle(req).await;
-        assert_eq!(response.status, 502);
+        assert_eq!(response.status, 504);
         let problem: ProblemDetails = response.json_body().unwrap();
         assert_eq!(problem.cause.as_deref(), Some("TARGET_NF_NOT_REACHABLE"));
     }
@@ -3217,26 +3055,6 @@ mod tests {
 
         erroring.stop().await.expect("erroring nrf stop");
         empty.stop().await.expect("empty nrf stop");
-    }
-
-    /// scpd-#211 acceptance: `TARGET_NF_NOT_REACHABLE` is reserved for the
-    /// **producer**. The Model C path (no NRF involved at all) must still report
-    /// it, so the reservation is a narrowing rather than a removal.
-    #[tokio::test]
-    async fn test_target_nf_not_reachable_is_still_used_for_the_producer() {
-        let proxy = ScpProxy::new(ScpProxyConfig {
-            connect_timeout: Duration::from_millis(500),
-            request_timeout: Duration::from_millis(500),
-            ..dev_config()
-        });
-        let mut req = SbiRequest::get("/nudm-sdm/v1/x");
-        req.http.set_target_apiroot("http://127.0.0.1:1");
-        let response = proxy.handle(req).await;
-        let problem: ProblemDetails = response.json_body().unwrap();
-        assert_eq!(
-            (response.status, problem.cause.as_deref()),
-            (502, Some("TARGET_NF_NOT_REACHABLE"))
-        );
     }
 
     // ------------------------------------------------------------------
@@ -5420,16 +5238,14 @@ mod tests {
             }
         );
 
-        // Callback beats a KNOWN Routing-Binding, which would otherwise win.
-        let bound = ApiRoot::parse("http://udm2:7777").unwrap();
-        proxy.binding_store("bl=nf-instance; nfinst=cb-known", &bound);
+        // Callback beats a Routing-Binding, which would otherwise win.
         let mut req = SbiRequest::get("http://amf:8080/namf-comm/v1/x");
         req.http.set_header(custom_header::CALLBACK, "Notify");
         req.http
             .set_routing_binding("bl=nf-instance; nfinst=cb-known");
         assert!(matches!(
             proxy.route(&req),
-            RouteDecision::Callback { target, .. } if target != bound
+            RouteDecision::Callback { target, .. } if target.host == "amf"
         ));
 
         // Callback naming no destination falls THROUGH rather than rejecting, so a
@@ -5599,7 +5415,7 @@ mod tests {
     // ------------------------------------------------------------------
     // scpd-03/04/05/06/07/08/09/10/11/12: relaying obligations, loop
     // protection, ck-stripping, full discovery factors, token retry,
-    // discovery cache, apiPrefix, next-hop-SCP, set-aware stickiness,
+    // discovery cache, apiPrefix, next-hop-SCP,
     // producer-id / group-id.
     // ------------------------------------------------------------------
 
@@ -6444,45 +6260,10 @@ mod tests {
         producer.stop().await.expect("producer stop");
     }
 
-    /// scpd-11: an `nf-set` Routing-Binding reselects another learnt set member
-    /// when the originally-bound instance is gone; an `nf-instance` binding to
-    /// an unknown instance does not fall through to a set.
-    #[test]
-    fn test_set_aware_binding_reselection() {
-        let proxy = ScpProxy::new(dev_config());
-        let member = ApiRoot::parse("http://smf-setmember:7778").unwrap();
-        let pinned = ApiRoot::parse("http://smf-pinned:7778").unwrap();
-
-        // Learn a set member (via a producer Binding) and a pinned instance.
-        proxy.binding_store("bl=nf-set; nfset=setA.smfset.5gc; nfinst=i-orig", &member);
-        proxy.binding_store("bl=nf-instance; nfinst=i-pinned", &pinned);
-
-        // Exact instance binding still pins to the exact instance.
-        let mut pin_req = SbiRequest::get("/nsmf-pdusession/v1/x");
-        pin_req
-            .http
-            .set_routing_binding("bl=nf-instance; nfinst=i-pinned");
-        assert!(matches!(proxy.route(&pin_req), RouteDecision::StickyBinding(t) if t == pinned));
-
-        // Set-level binding naming a now-gone instance reselects a set member.
-        let mut set_req = SbiRequest::get("/nsmf-pdusession/v1/x");
-        set_req
-            .http
-            .set_routing_binding("bl=nf-set; nfset=setA.smfset.5gc; nfinst=i-gone");
-        assert!(matches!(proxy.route(&set_req), RouteDecision::StickyBinding(t) if t == member));
-
-        // An nf-instance binding to an unknown instance does NOT match a set.
-        let mut unknown = SbiRequest::get("/nsmf-pdusession/v1/x");
-        unknown
-            .http
-            .set_routing_binding("bl=nf-instance; nfinst=i-unknown");
-        assert_eq!(proxy.route(&unknown), RouteDecision::Reject);
-    }
-
-    /// scpd-12: a sticky (non-delegated) reselection still reports the bound
-    /// producer to the consumer via `3gpp-Sbi-Producer-Id` in `nfinst=` form.
+    /// scpd-12: a request that the SCP routes by a binding tells the consumer which
+    /// producer served it.
     #[tokio::test]
-    async fn test_sticky_reselection_reports_producer_id() {
+    async fn a_bound_request_reports_the_producer_id() {
         let producer_listener = reserve_port();
         let producer_port = producer_listener.port();
         let nrf_listener = reserve_port();
@@ -6503,7 +6284,7 @@ mod tests {
         .await;
         let client = fast_client(scp_port);
 
-        // Model D to learn the producer's Binding (bl=nf-instance; nfinst=producer-1).
+        // Model D to learn the producer's Binding (bl=nf-instance; nfinst=udm-instance-1).
         let model_d = SbiRequest::post("/nudm-uecm/v1/registrations")
             .with_header("3gpp-Sbi-Discovery-target-nf-type", "UDM")
             .with_header("3gpp-Sbi-Discovery-requester-nf-type", "AMF")
@@ -6514,12 +6295,13 @@ mod tests {
 
         // Sticky request: the response carries the bound producer id in nfinst= form.
         let sticky = SbiRequest::get("/nudm-uecm/v1/registrations/1")
-            .with_header("3gpp-Sbi-Routing-Binding", binding);
+            .with_header("3gpp-Sbi-Routing-Binding", binding)
+            .with_header("User-Agent", "AMF-7");
         let resp = client.send_request(sticky).await.expect("sticky");
         assert_eq!(resp.status, 200);
         assert_eq!(
             resp.http.producer_id().map(String::as_str),
-            Some("nfinst=producer-1")
+            Some("nfinst=udm-instance-1; nfservinst=nudm-uecm-1")
         );
 
         scp.stop().await.expect("scp stop");
@@ -6669,18 +6451,600 @@ mod tests {
         assert_eq!(parse_max_forward_hops("notanumber"), None);
     }
 
-    /// scpd-02 unit: Producer-Id ABNF builder.
-    #[test]
-    fn test_build_producer_id_unit() {
-        assert_eq!(
-            build_producer_id("uuid-1", None).as_deref(),
-            Some("nfinst=uuid-1")
+    // ------------------------------------------------------------------
+    // #3062 to #3065, #3080: bindings and reselection (TS 29.500 §6.12.1, §6.10.8.2)
+    // ------------------------------------------------------------------
+
+    const SET_S: &str = "set1.udmset.5gc.mnc001.mcc001";
+    /// Port 1 on loopback refuses connections at once.
+    const DEAD: u16 = 1;
+
+    /// A UDM profile with one `nudm-uecm` service at `port`.
+    fn udm(id: &str, port: u16, nf_set: Option<&str>) -> serde_json::Value {
+        let mut profile = serde_json::json!({
+            "nfInstanceId": id, "nfType": "UDM", "nfStatus": "REGISTERED",
+            "ipv4Addresses": ["127.0.0.1"],
+            "nfServices": [{
+                "serviceInstanceId": "uecm", "serviceName": "nudm-uecm", "scheme": "http",
+                "nfServiceStatus": "REGISTERED",
+                "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.0.0"}],
+                "ipEndPoints": [{"ipv4Address": "127.0.0.1", "port": port}]
+            }]
+        });
+        if let Some(set) = nf_set {
+            profile["nfSetIdList"] = serde_json::json!([set]);
+        }
+        profile
+    }
+
+    /// An SCP between UDMs, with an NRF that knows them.
+    struct Network {
+        proxy: ScpProxy,
+        nrf: nextgcore_sbi::server::SbiServer,
+        producers: Vec<nextgcore_sbi::server::SbiServer>,
+        /// Who got a request, in order, and the `3gpp-Sbi-Routing-Binding` in it.
+        served: Arc<Mutex<Vec<(String, Option<String>)>>>,
+        /// The queries that the NRF got.
+        queries: Arc<Mutex<Vec<HashMap<String, String>>>>,
+        ports: Vec<u16>,
+    }
+
+    impl Network {
+        /// `names` are the UDMs that run. Each answers with the binding `binding`.
+        /// `profiles` gives the registry, from their ports. The NRF finds an NF by its
+        /// instance or its set ID and, like nrfd, by no NF service set ID.
+        async fn start(
+            names: &[&str],
+            binding: Option<&'static str>,
+            profiles: impl Fn(&[u16]) -> Vec<serde_json::Value>,
+        ) -> Self {
+            let served = Arc::new(Mutex::new(Vec::new()));
+            let (mut producers, mut ports) = (Vec::new(), Vec::new());
+            for name in names {
+                let (listener, addr) = reserve_port().into_parts();
+                let server = nextgcore_sbi::server::SbiServer::on_listener(
+                    nextgcore_sbi::server::SbiServerConfig::new(addr),
+                    listener,
+                );
+                let (name, served) = (name.to_string(), served.clone());
+                server
+                    .start(move |request: SbiRequest| {
+                        served
+                            .lock()
+                            .unwrap()
+                            .push((name.clone(), request.http.routing_binding().cloned()));
+                        let mut response = SbiResponse::with_status(201);
+                        if let Some(binding) = binding {
+                            response.http.set_header(custom_header::BINDING, binding);
+                        }
+                        async move { response }
+                    })
+                    .await
+                    .expect("producer start");
+                producers.push(server);
+                ports.push(addr.port());
+            }
+
+            let registry = profiles(&ports);
+            let queries = Arc::new(Mutex::new(Vec::new()));
+            let (listener, addr) = reserve_port().into_parts();
+            let nrf = nextgcore_sbi::server::SbiServer::on_listener(
+                nextgcore_sbi::server::SbiServerConfig::new(addr),
+                listener,
+            );
+            let asked = queries.clone();
+            nrf.start(move |request: SbiRequest| {
+                let params = request.http.params.clone();
+                let wanted = |param: &str, has: &dyn Fn(&str) -> bool| {
+                    params.get(param).is_none_or(|value| has(value))
+                };
+                let found: Vec<_> = registry
+                    .iter()
+                    .filter(|p| {
+                        wanted("target-nf-instance-id", &|id| p["nfInstanceId"] == id)
+                            && wanted("target-nf-set-id", &|set| p["nfSetIdList"][0] == set)
+                    })
+                    .cloned()
+                    .collect();
+                let response = if request.header.uri == "/oauth2/token" {
+                    serde_json::json!({"access_token": "t", "token_type": "Bearer", "expires_in": 60})
+                } else {
+                    asked.lock().unwrap().push(params.clone());
+                    serde_json::json!({"validityPeriod": 60, "nfInstances": found})
+                };
+                async move {
+                    SbiResponse::ok().with_body(response.to_string(), "application/json")
+                }
+            })
+            .await
+            .expect("nrf start");
+            Self {
+                proxy: proxy_with_nrf(format!("http://{addr}")),
+                nrf,
+                producers,
+                served,
+                queries,
+                ports,
+            }
+        }
+
+        /// Send a request with `headers`, on behalf of an AMF. The status, the cause,
+        /// and the UDMs that got it.
+        async fn send(&self, headers: &[(&str, &str)]) -> (u16, Option<String>, Vec<String>) {
+            let (response, served) = self.exchange(headers).await;
+            let cause = response
+                .json_body::<ProblemDetails>()
+                .ok()
+                .and_then(|problem| problem.cause);
+            (response.status, cause, served)
+        }
+
+        async fn exchange(&self, headers: &[(&str, &str)]) -> (SbiResponse, Vec<String>) {
+            let before = self.served.lock().unwrap().len();
+            let mut request =
+                SbiRequest::get("/nudm-uecm/v1/registrations/1").with_header("User-Agent", "AMF-7");
+            for (name, value) in headers {
+                request.http.set_header(*name, *value);
+            }
+            let response = self.proxy.handle(request).await;
+            let served = self.served.lock().unwrap()[before..]
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect();
+            (response, served)
+        }
+
+        async fn stop(self) {
+            self.nrf.stop().await.expect("nrf stop");
+            for producer in self.producers {
+                producer.stop().await.expect("producer stop");
+            }
+        }
+    }
+
+    /// The discovery headers of an AMF that looks for a UDM.
+    const DISCOVERY: [(&str, &str); 3] = [
+        (discovery_header::TARGET_NF_TYPE, "UDM"),
+        (discovery_header::REQUESTER_NF_TYPE, "AMF"),
+        // Not under test here, and it keeps the SCP from asking for one.
+        ("Authorization", "Bearer opaque"),
+    ];
+
+    /// #3063: an SCP that never saw the binding finds the producer it names, by the
+    /// value of the Binding as well as by the Routing Binding made from it.
+    #[tokio::test]
+    async fn a_new_scp_routes_by_a_binding_3063() {
+        let network = Network::start(&["a", "b"], None, |ports| {
+            vec![udm("a", ports[0], None), udm("b", ports[1], None)]
+        })
+        .await;
+        for binding in [
+            "bl=nf-instance; nfinst=b",
+            "BL=nf-instance;NFINST=b",
+            "bl=nf-instance; nfinst=b; recoverytime= \"Tue, 04 Feb 2020 08:49:37 GMT\"",
+        ] {
+            let bound = (custom_header::ROUTING_BINDING, binding);
+            for _ in 0..3 {
+                let (status, _, served) = network.send(&[bound]).await;
+                assert_eq!((status, served), (201, vec!["b".to_string()]), "{binding}");
+            }
+        }
+        // One query, made for the consumer. The other answers came from the cache.
+        let queries = network.queries.lock().unwrap().clone();
+        assert_eq!(queries.len(), 1);
+        for (name, value) in [
+            ("target-nf-type", "UDM"),
+            ("requester-nf-type", "AMF"),
+            ("service-names", "nudm-uecm"),
+            ("target-nf-instance-id", "b"),
+        ] {
+            assert_eq!(queries[0].get(name).map(String::as_str), Some(value));
+        }
+        network.stop().await;
+    }
+
+    /// #3063, #3065: the bound instance is down, so another member of its set serves,
+    /// and the consumer is told which.
+    #[tokio::test]
+    async fn another_member_of_the_set_takes_over_and_is_named_3065() {
+        let network = Network::start(&["other", "b"], None, |ports| {
+            vec![
+                udm("a", DEAD, Some(SET_S)),
+                udm("other", ports[0], None),
+                udm("b", ports[1], Some(SET_S)),
+            ]
+        })
+        .await;
+        for level in ["nf-instance", "nf-set"] {
+            let binding = format!("bl={level}; nfinst=a; nfset={SET_S}");
+            let (response, served) = network
+                .exchange(&[(custom_header::ROUTING_BINDING, &binding)])
+                .await;
+            assert_eq!((response.status, served), (201, vec!["b".to_string()]));
+            assert_eq!(
+                response.http.producer_id().cloned(),
+                Some(format!("nfinst=b; nfservinst=uecm; nfset={SET_S}")),
+                "{level}"
+            );
+            assert_eq!(
+                response.http.target_apiroot().cloned(),
+                Some(format!("http://127.0.0.1:{}", network.ports[1]))
+            );
+        }
+        network.stop().await;
+    }
+
+    /// #3063: of an NF service set, a member serves, and then one of the equivalent set
+    /// of another NF instance before the others of the NF set.
+    #[tokio::test]
+    async fn an_equivalent_service_set_goes_before_the_rest_of_the_nf_set_3063() {
+        let service_set =
+            |set: &str, nf: &str| format!("{set}.snnudm-uecm.nfi{nf}.5gc.mnc001.mcc001");
+        let with_set = |mut profile: serde_json::Value, set: String| {
+            profile["nfServices"][0]["nfServiceSetIdList"] = serde_json::json!([set]);
+            profile
+        };
+        let network = Network::start(&["b", "c", "d"], None, |ports| {
+            vec![
+                with_set(udm("a", DEAD, Some(SET_S)), service_set("setx", "a")),
+                with_set(udm("b", ports[0], Some(SET_S)), service_set("sety", "b")),
+                with_set(udm("c", ports[1], Some(SET_S)), service_set("setx", "c")),
+                with_set(udm("d", ports[2], Some(SET_S)), service_set("sety", "d")),
+            ]
+        })
+        .await;
+        // The NRF knows no service sets, and the SCP does not take its word for it.
+        let direct = format!(
+            "bl=nfservice-set; nfserviceset={}",
+            service_set("sety", "b")
         );
+        let equivalent = format!(
+            "bl=nfservice-set; nfserviceset={}; nfset={SET_S}",
+            service_set("setx", "a")
+        );
+        for _ in 0..5 {
+            for (binding, name) in [(&direct, "b"), (&equivalent, "c")] {
+                let (_, _, served) = network
+                    .send(&[(custom_header::ROUTING_BINDING, binding)])
+                    .await;
+                assert_eq!(served, [name], "{binding}");
+            }
+        }
+        let unknown = "bl=nfservice-set; nfserviceset=setz";
+        let (status, _, served) = network
+            .send(&[(custom_header::ROUTING_BINDING, unknown)])
+            .await;
+        assert_eq!((status, served.len()), (404, 0));
+        network.stop().await;
+    }
+
+    /// #3063: no producer without the context gets a bound request, also when the
+    /// discovery headers would find one.
+    #[tokio::test]
+    async fn a_bound_request_goes_to_no_other_producer_3063() {
+        let network = Network::start(&["a"], None, |ports| {
+            vec![udm("a", ports[0], None), udm("gone", DEAD, None)]
+        })
+        .await;
+        for (nf, status, cause) in [
+            ("unknown", 404, "NF_DISCOVERY_FAILURE"),
+            ("gone", 504, "TARGET_NF_NOT_REACHABLE"),
+        ] {
+            let binding = format!("bl=nf-instance; nfinst={nf}");
+            let mut headers = DISCOVERY.to_vec();
+            headers.push((custom_header::ROUTING_BINDING, &binding));
+            let expected = (status, Some(cause.to_string()), Vec::new());
+            assert_eq!(network.send(&headers).await, expected, "{nf}");
+        }
+        network.stop().await;
+    }
+
+    /// #3063: a usual binding gets a query for each of its entities. A long list, and an
+    /// NF in many sets, get no more than the limit.
+    #[tokio::test]
+    async fn the_nrf_queries_of_one_request_are_bounded_3063() {
+        let network = Network::start(&["last"], None, |ports| {
+            let mut in_many_sets = udm("many", DEAD, None);
+            in_many_sets["nfSetIdList"] = (0..300)
+                .map(|i| format!("many{i}"))
+                .collect::<Vec<_>>()
+                .into();
+            vec![udm("last", ports[0], Some(SET_S)), in_many_sets]
+        })
+        .await;
+        let asked = || network.queries.lock().unwrap().len();
+
+        // Only the last of six entities is known.
+        let all = format!(
+            "bl=nfservice-instance; nfservinst=x; nfinst=i1; nfserviceset=s1; backupnf=i2; \
+             backupamfinst=i3; nfset={SET_S}"
+        );
+        let bound = [(custom_header::ROUTING_BINDING, all.as_str())];
+        let (status, _, served) = network.send(&bound).await;
+        assert_eq!((status, served), (201, vec!["last".to_string()]));
+        let usual = asked();
+        assert!((5..=6).contains(&usual), "{usual}");
+
+        let long = (0..300)
+            .map(|i| format!("bl=nf-set; nfset=made-up{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (status, cause, _) = network
+            .send(&[(custom_header::ROUTING_BINDING, &long)])
+            .await;
         assert_eq!(
-            build_producer_id("uuid-1", Some("setX")).as_deref(),
+            (status, cause.as_deref()),
+            (404, Some("NF_DISCOVERY_FAILURE"))
+        );
+        assert_eq!(asked(), usual + MAX_QUERIES);
+
+        let mut headers = DISCOVERY.to_vec();
+        headers.push(("3gpp-Sbi-Discovery-target-nf-instance-id", "many"));
+        assert_eq!(network.send(&headers).await.0, 504);
+        assert_eq!(asked(), usual + 2 * MAX_QUERIES);
+        network.stop().await;
+    }
+
+    /// #3063: without an NRF the SCP cannot tell who has the context.
+    #[tokio::test]
+    async fn a_binding_needs_an_nrf_3063() {
+        for (nrf_uri, status, cause) in [
+            (None, 503, "NRF_NOT_AVAILABLE"),
+            (Some("http://127.0.0.1:1"), 504, "NRF_NOT_REACHABLE"),
+        ] {
+            let proxy = ScpProxy::new(ScpProxyConfig {
+                nrf_uri: nrf_uri.map(str::to_string),
+                ..dev_config()
+            });
+            let request = SbiRequest::get("/nudm-uecm/v1/registrations/1").with_header(
+                custom_header::ROUTING_BINDING,
+                "bl=nf-set; nfset=a; nfinst=b",
+            );
+            let response = proxy.handle(request).await;
+            let problem: ProblemDetails = response.json_body().unwrap();
+            assert_eq!(
+                (response.status, problem.cause.as_deref()),
+                (status, Some(cause))
+            );
+        }
+    }
+
+    /// #3064: a producer outside of a set does not get the requests for the set by
+    /// answering with a binding to it.
+    #[tokio::test]
+    async fn a_producer_cannot_claim_a_set_3064() {
+        let claim = "bl=nf-set; nfset=set1.udmset.5gc.mnc001.mcc001";
+        let network = Network::start(&["outside", "member"], Some(claim), |ports| {
+            vec![
+                udm("outside", ports[0], None),
+                udm("member", ports[1], Some(SET_S)),
+            ]
+        })
+        .await;
+        let outside = format!("http://127.0.0.1:{}", network.ports[0]);
+        for _ in 0..3 {
+            let (_, _, served) = network
+                .send(&[(custom_header::TARGET_APIROOT, &outside)])
+                .await;
+            assert_eq!(served, ["outside"]);
+            let (_, _, served) = network
+                .send(&[(custom_header::ROUTING_BINDING, claim)])
+                .await;
+            assert_eq!(served, ["member"]);
+        }
+        network.stop().await;
+    }
+
+    /// #3062: the target is down. Another producer is found by the binding, else by the
+    /// discovery headers, else by the set of the instance that they name. The consumer
+    /// is told where it is.
+    #[tokio::test]
+    async fn an_unreachable_target_is_replaced_3062() {
+        let network = Network::start(&["other", "b"], None, |ports| {
+            vec![
+                udm("a", DEAD, Some(SET_S)),
+                udm("b", ports[1], Some(SET_S)),
+                {
+                    let mut last = udm("other", ports[0], None);
+                    last["priority"] = 65_535.into();
+                    last
+                },
+            ]
+        })
+        .await;
+        let dead = format!("http://127.0.0.1:{DEAD}");
+        let binding = format!("bl=nf-instance; nfinst=a; nfset={SET_S}");
+        let instance = format!("{}target-nf-instance-id", discovery_header::PREFIX);
+        let by_instance = [&DISCOVERY[..], &[(instance.as_str(), "a")]].concat();
+        for (name, headers) in [
+            (
+                "binding",
+                vec![(custom_header::ROUTING_BINDING, binding.as_str())],
+            ),
+            ("discovery", DISCOVERY.to_vec()),
+            ("instance", by_instance.clone()),
+        ] {
+            let mut headers = headers;
+            headers.push((custom_header::TARGET_APIROOT, &dead));
+            let (response, served) = network.exchange(&headers).await;
+            assert_eq!(
+                (response.status, served),
+                (201, vec!["b".to_string()]),
+                "{name}"
+            );
+            assert_eq!(
+                response.http.target_apiroot().cloned(),
+                Some(format!("http://127.0.0.1:{}", network.ports[1])),
+                "{name}"
+            );
+            assert!(
+                response.http.producer_id().unwrap().contains("nfinst=b;"),
+                "{name}"
+            );
+        }
+        // The set of the named instance also serves the first request of Model D.
+        let (_, _, served) = network.send(&by_instance).await;
+        assert_eq!(served, ["b"]);
+
+        // Neither a binding nor discovery headers: nobody else is asked.
+        let queries = network.queries.lock().unwrap().len();
+        let (status, cause, served) = network
+            .send(&[(custom_header::TARGET_APIROOT, &dead)])
+            .await;
+        assert_eq!(status, 504);
+        assert_eq!(cause.as_deref(), Some("TARGET_NF_NOT_REACHABLE"));
+        assert!(served.is_empty());
+        assert_eq!(network.queries.lock().unwrap().len(), queries);
+        network.stop().await;
+    }
+
+    /// #3062: a target that is reachable is used, whatever else the request says, and
+    /// its answer is final.
+    #[tokio::test]
+    async fn a_reachable_target_is_not_replaced_3062() {
+        let network = Network::start(&["a", "b"], None, |ports| {
+            vec![udm("a", ports[0], None), udm("b", ports[1], None)]
+        })
+        .await;
+        let target = format!("http://127.0.0.1:{}", network.ports[0]);
+        let (response, served) = network
+            .exchange(&[
+                (custom_header::TARGET_APIROOT, &target),
+                (custom_header::ROUTING_BINDING, "bl=nf-instance; nfinst=b"),
+            ])
+            .await;
+        assert_eq!((response.status, served), (201, vec!["a".to_string()]));
+        // Model C: the consumer knows where its request went.
+        assert_eq!(response.http.producer_id(), None);
+        assert!(network.queries.lock().unwrap().is_empty());
+        network.stop().await;
+    }
+
+    /// #3062: a request that the target may have got is not sent to another one.
+    #[tokio::test]
+    async fn a_request_that_may_have_arrived_is_not_repeated_3062() {
+        let network = Network::start(&["b"], None, |ports| {
+            vec![udm("a", DEAD, Some(SET_S)), udm("b", ports[0], Some(SET_S))]
+        })
+        .await;
+        let hits = Arc::new(AtomicU64::new(0));
+        let listener = reserve_port();
+        let slow = format!("http://127.0.0.1:{}", listener.port());
+        let wait = Duration::from_secs(3);
+        let server = start_counting_status_producer(listener, 200, &[], wait, hits.clone()).await;
+        let binding = format!("bl=nf-set; nfset={SET_S}");
+        let (status, _, served) = network
+            .send(&[
+                (custom_header::TARGET_APIROOT, &slow),
+                (custom_header::ROUTING_BINDING, &binding),
+            ])
+            .await;
+        assert_eq!((status, served.len()), (504, 0));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.stop().await.expect("producer stop");
+        network.stop().await;
+    }
+
+    /// #3062: the target counts as one of `max_producer_attempts`, and a circuit that
+    /// is open is no attempt on the wire.
+    #[tokio::test]
+    async fn the_attempts_are_bounded_with_a_target_3062() {
+        let mut network = Network::start(&["b"], None, |ports| {
+            vec![udm("a", 2, Some(SET_S)), udm("b", ports[0], None)]
+        })
+        .await;
+        let dead = format!("http://127.0.0.1:{DEAD}");
+        let binding = format!("bl=nf-set; nfset={SET_S}; nfinst=b");
+        let headers = [
+            (custom_header::TARGET_APIROOT, dead.as_str()),
+            (custom_header::ROUTING_BINDING, binding.as_str()),
+        ];
+        // The target, the set member at port 2, then the instance.
+        network.proxy.config.max_producer_attempts = 2;
+        assert_eq!(network.send(&headers).await.0, 504);
+        network.proxy.config.max_producer_attempts = 3;
+        assert_eq!(network.send(&headers).await.2, ["b"]);
+
+        // Every circuit is open: 503.
+        for port in [DEAD, 2, network.ports[0]] {
+            let breaker = network
+                .proxy
+                .circuit_breaker_for(&format!("http://127.0.0.1:{port}"));
+            let mut breaker = breaker.lock().unwrap();
+            for _ in 0..5 {
+                breaker.record(Admission::Normal, false);
+            }
+        }
+        let (status, _, served) = network.send(&headers).await;
+        assert_eq!((status, served.len()), (503, 0));
+        network.stop().await;
+    }
+
+    /// #3062: a notification goes to its callback URI or nowhere.
+    #[tokio::test]
+    async fn a_notification_is_not_sent_to_another_nf_3062() {
+        let network =
+            Network::start(&["b"], None, |ports| vec![udm("b", ports[0], Some(SET_S))]).await;
+        let binding = format!("bl=nf-set; nfset={SET_S}");
+        let (status, _, served) = network
+            .send(&[
+                (custom_header::CALLBACK, "Nudm_Notify"),
+                (custom_header::TARGET_APIROOT, "http://127.0.0.1:1"),
+                (custom_header::ROUTING_BINDING, &binding),
+            ])
+            .await;
+        assert_eq!((status, served.len()), (504, 0));
+        network.stop().await;
+    }
+
+    /// #3080: the target NF gets no Routing Binding, neither the consumer's nor one
+    /// from an earlier answer to another consumer.
+    #[tokio::test]
+    async fn the_producer_gets_no_routing_binding_3080() {
+        let network = Network::start(&["a"], Some("bl=nf-instance; nfinst=a"), |ports| {
+            vec![udm("a", ports[0], None)]
+        })
+        .await;
+        let target = format!("http://127.0.0.1:{}", network.ports[0]);
+        for headers in [
+            vec![(custom_header::TARGET_APIROOT, target.as_str())],
+            vec![(custom_header::TARGET_APIROOT, target.as_str())],
+            vec![(custom_header::ROUTING_BINDING, "bl=nf-instance; nfinst=a")],
+            DISCOVERY.to_vec(),
+        ] {
+            assert_eq!(network.send(&headers).await.0, 201);
+        }
+        let served = network.served.lock().unwrap().clone();
+        assert_eq!(served, vec![("a".to_string(), None); 4]);
+        network.stop().await;
+    }
+
+    /// #3065: `3gpp-Sbi-Producer-Id` has every identifier of the profile, in the order
+    /// of the ABNF.
+    #[test]
+    fn the_producer_id_is_made_from_the_profile_3065() {
+        let mut producer = DiscoveredProducer {
+            target: ApiRoot::parse("http://udm:7777").unwrap(),
+            nf_instance_id: "uuid-1".to_string(),
+            service_instance_id: None,
+            nf_set_ids: Vec::new(),
+            service_set_id: None,
+            nf_group_id: None,
+        };
+        assert_eq!(producer.producer_id().as_deref(), Some("nfinst=uuid-1"));
+        producer.nf_set_ids = vec!["setX".to_string(), "setY".to_string()];
+        assert_eq!(
+            producer.producer_id().as_deref(),
             Some("nfinst=uuid-1; nfset=setX")
         );
-        assert_eq!(build_producer_id("", Some("setX")), None);
+        producer.service_instance_id = Some("sdm-1".to_string());
+        producer.service_set_id = Some("setS".to_string());
+        assert_eq!(
+            producer.producer_id().as_deref(),
+            Some("nfinst=uuid-1; nfservinst=sdm-1; nfset=setX; nfserviceset=setS")
+        );
+        producer.nf_instance_id.clear();
+        assert_eq!(producer.producer_id(), None);
     }
 
     /// scpd-06 unit: discovery-header → nnrf-disc param mapping.
@@ -6756,18 +7120,21 @@ mod tests {
                         value.to_string(),
                     );
                 }
-                let outcome = match proxy.discover(&request).await {
-                    Ok(outcome) => outcome,
+                let query = ProducerQuery {
+                    factors: discovery_factors(&request.http),
+                    members: Members::default(),
+                };
+                let producers = match proxy.discover(&request, &query).await {
+                    Ok(producers) => producers,
                     Err(response) => panic!("status {}", response.status),
                 };
                 for (factor, value) in *variant {
                     assert!(
-                        outcome
-                            .primary
+                        producers[0]
                             .nf_instance_id
                             .contains(&format!("{:?}", (factor, value))),
                         "round {round}: {factor} got the answer to another query: {}",
-                        outcome.primary.nf_instance_id
+                        producers[0].nf_instance_id
                     );
                 }
             }
@@ -6816,7 +7183,7 @@ mod tests {
         });
 
         // Superstring peer identity: not a loop, so it forwards and fails to
-        // reach the (refused) port 1 -> 502, NOT 400 MSG_LOOP_DETECTED.
+        // reach the (refused) port 1 -> 504, NOT 400 MSG_LOOP_DETECTED.
         let mut req = SbiRequest::get("/nudm-sdm/v1/x");
         req.http.set_header("Via", "2.0 SCP-scp.5gc.local2");
         req.http.set_target_apiroot("http://127.0.0.1:1");
@@ -6845,30 +7212,24 @@ mod tests {
             cache_ttl: Duration::ZERO,
             ..dev_config()
         });
-        let target = ApiRoot::parse("http://smf1:7778").unwrap();
-        proxy.binding_store("bl=nf-instance; nfinst=x", &target);
-        assert_eq!(proxy.bindings.len(), 1, "entry present until purged");
+        proxy.circuit_breaker_for("http://smf1:7778");
+        assert_eq!(proxy.circuit_breakers.len(), 1, "present until purged");
         proxy.purge_expired_caches();
-        assert_eq!(proxy.bindings.len(), 0, "purge reclaims the expired entry");
+        assert_eq!(proxy.circuit_breakers.len(), 0, "purge reclaims it");
     }
 
-    /// scpd-#102: the proxy caches are bounded — inserting past the ceiling
-    /// evicts the oldest entry rather than growing without limit.
+    /// scpd-#102: the proxy caches are bounded: inserting past the ceiling evicts the
+    /// oldest entry rather than growing without limit.
     #[test]
-    fn test_binding_cache_is_bounded() {
+    fn the_proxy_caches_are_bounded_102() {
         let proxy = ScpProxy::new(ScpProxyConfig {
             max_cache_entries: 2,
             ..dev_config()
         });
-        let t = ApiRoot::parse("http://smf:7778").unwrap();
-        proxy.binding_store("bl=nf-instance; nfinst=a", &t);
-        proxy.binding_store("bl=nf-instance; nfinst=b", &t);
-        proxy.binding_store("bl=nf-instance; nfinst=c", &t);
-        assert_eq!(
-            proxy.bindings.len(),
-            2,
-            "the binding cache honours its bound"
-        );
+        for port in 1..=3 {
+            proxy.circuit_breaker_for(&format!("http://smf:{port}"));
+        }
+        assert_eq!(proxy.circuit_breakers.len(), 2);
     }
 
     /// A producer that answers with `status` and these headers, and counts the
@@ -6946,7 +7307,7 @@ mod tests {
                 format!("http://127.0.0.1:{port}"),
             );
             let status = proxy.handle(request).await.status;
-            assert_eq!(status, if attempt <= 5 { 502 } else { 503 }, "{attempt}");
+            assert_eq!(status, if attempt <= 5 { 504 } else { 503 }, "{attempt}");
         }
     }
 
@@ -7213,20 +7574,37 @@ mod tests {
             request_timeout: Duration::from_millis(500),
             ..production_config()
         });
-        let candidate = |uri: &str, id: &str| DiscoveredProducer {
-            target: ApiRoot::parse(uri).unwrap(),
-            nf_instance_id: id.to_string(),
-            nf_set_id: None,
-            nf_group_id: None,
+        // Nothing listens on port 1: the attempt is observable as the last undeliverable
+        // target, which is how the test sees the walk moved on.
+        let candidate = |id: &str, priority: u16, scheme: &str, port: u16| {
+            serde_json::json!({
+                "nfInstanceId": id, "nfType": "UDM", "nfStatus": "REGISTERED",
+                "ipv4Addresses": ["127.0.0.1"], "fqdn": "127.0.0.1", "priority": priority,
+                "nfServices": [{
+                    "serviceInstanceId": "uecm", "serviceName": "nudm-uecm", "scheme": scheme,
+                    "nfServiceStatus": "REGISTERED",
+                    "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.0.0"}],
+                    "ipEndPoints": [{"ipv4Address": "127.0.0.1", "port": port}]
+                }]
+            })
         };
-        let outcome = DiscoveryOutcome {
-            primary: candidate(&format!("http://{addr}"), "udm-cleartext"),
-            // Nothing listens on port 1: the attempt is observable as the last
-            // undeliverable target, which is how the test sees the walk moved on.
-            alternates: vec![candidate("https://127.0.0.1:1", "udm-tls")],
+        let found = serde_json::json!({"nfInstances": [
+            candidate("udm-cleartext", 1, "http", addr.port()),
+            candidate("udm-tls", 2, "https", 1),
+        ]});
+        let request = model_d_uecm_request();
+        let factors = discovery_factors(&request.http);
+        proxy.discovery_cache.put(
+            discovery_cache_key(&factors),
+            parse_search_result(found.to_string().as_bytes()),
+            Duration::from_secs(60),
+        );
+        let query = ProducerQuery {
+            factors,
+            members: Members::default(),
         };
         let response = proxy
-            .forward_with_reselection(&model_d_uecm_request(), outcome, None)
+            .forward_to_first_reachable(&request, None, vec![query], None)
             .await;
 
         assert_eq!(
@@ -7257,17 +7635,13 @@ mod tests {
             ..production_config()
         });
         let target = ApiRoot::parse("https://udm.5gc.example:8443").unwrap();
-        for client in [
-            proxy.client_for(&target),
-            proxy.client_for_delegated(&target),
-        ] {
-            let config = client.config();
-            assert_eq!(config.scheme, UriScheme::Https);
-            assert_eq!(config.ca_cert.as_deref(), Some("/tls/ca/ca.crt"));
-            assert_eq!(config.client_cert.as_deref(), Some("/tls/scp/client.crt"));
-            assert_eq!(config.client_key.as_deref(), Some("/tls/scp/client.key"));
-            assert!(!config.insecure_skip_verify);
-        }
+        let client = proxy.client_for(&target);
+        let config = client.config();
+        assert_eq!(config.scheme, UriScheme::Https);
+        assert_eq!(config.ca_cert.as_deref(), Some("/tls/ca/ca.crt"));
+        assert_eq!(config.client_cert.as_deref(), Some("/tls/scp/client.crt"));
+        assert_eq!(config.client_key.as_deref(), Some("/tls/scp/client.key"));
+        assert!(!config.insecure_skip_verify);
 
         let dev = ScpProxy::new(dev_config());
         let config = dev

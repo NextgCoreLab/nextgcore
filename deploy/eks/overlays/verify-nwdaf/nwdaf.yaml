@@ -1,5 +1,18 @@
-# The NWDAF that verify-nwdaf asks. Its settings are the command line's: there is no config
-# file. scenario.sh runs curl in the pod.
+# The NWDAF that verify-nwdaf asks. scenario.sh runs curl in the pod.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nwdaf-config
+  labels:
+    app.kubernetes.io/part-of: nextgcore
+data:
+  nwdaf.yaml: |
+    nwdaf:
+      amf_mobility:
+        enabled: true
+      user_consent:
+        required: true
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -33,6 +46,8 @@ spec:
           image: nextgcore-rust/nwdaf:latest
           imagePullPolicy: IfNotPresent
           args:
+            - "-c"
+            - "/etc/nextgcore/nwdaf.yaml"
             - "--sbi-addr"
             - "0.0.0.0"
             - "--sbi-port"
@@ -83,8 +98,15 @@ spec:
             - name: nf-tls
               mountPath: /etc/nextgcore/certs
               readOnly: true
+            - name: config
+              mountPath: /etc/nextgcore/nwdaf.yaml
+              subPath: nwdaf.yaml
+              readOnly: true
       volumes:
         - name: nf-tls
           secret:
             secretName: nf-tls-nwdaf
             defaultMode: 0440
+        - name: config
+          configMap:
+            name: nwdaf-config

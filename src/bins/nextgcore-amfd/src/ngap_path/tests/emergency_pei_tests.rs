@@ -246,7 +246,8 @@ async fn a_phone_without_a_usim_gets_its_emergency_session_2803_2730() {
     assert_eq!(post(&uri, json!({})).await, not_found);
 
     let released = json!({"statusInfo": {"resourceStatus": "RELEASED"}});
-    let forged = format!("{}0", &paths[1][..paths[1].len() - 1]);
+    let (start, last) = paths[1].split_at(paths[1].len() - 1);
+    let forged = format!("{start}{}", if last == "0" { 1 } else { 0 });
     let other = paths[1].replace(imei, "imeisv-3123456789012345");
     for (uri, status) in [(&forged, 404), (&other, 404), (&paths[1], 204)] {
         assert_eq!(post(uri, released.clone()).await.0, status, "{uri}");

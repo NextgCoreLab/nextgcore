@@ -1,7 +1,8 @@
 //! What the PIN server tells the PEMCs of a PIN on its own account (#3136,
-//! TS 23.542 §8.5.3.2.3): that it deleted the PIN, or set it inactive.
+//! TS 23.542 §8.5.3.2.3): that it deleted the PIN, or set it inactive. All members are told
+//! that another element has the role of PEMC or PEGC, which is asked before (#3368).
 
-use crate::context::{PinEvent, PinNotice};
+use crate::context::{PinElementRole, PinEvent, PinNotice};
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::log_redact::target_origin;
 use nextgcore_sbi::security::TlsPaths;
@@ -110,11 +111,23 @@ pub fn dispatch(notices: Vec<PinNotice>) {
 
 fn body(notice: &PinNotice) -> serde_json::Value {
     let mut body = serde_json::json!({"pinId": notice.pin_id});
-    match notice.event {
+    match &notice.event {
         PinEvent::Deleted => body["event"] = "PIN_DELETED".into(),
         PinEvent::Deactivated { validity_end } => {
             body["event"] = "PIN_DEACTIVATED".into();
-            body["validityEndTime"] = validity_end.into();
+            body["validityEndTime"] = (*validity_end).into();
+        }
+        PinEvent::RoleChanged {
+            role,
+            element_id,
+            address,
+            port,
+        } => {
+            let pegc = *role == PinElementRole::Pegc;
+            body["event"] = if pegc { "PEGC_CHANGED" } else { "PEMC_CHANGED" }.into();
+            body["elementId"] = element_id.as_str().into();
+            body["pineAddress"] = address.as_deref().into();
+            body["port"] = (*port).into();
         }
     }
     body
@@ -133,6 +146,30 @@ fn client_config(target: &Target) -> SbiClientConfig {
             Some(TlsPaths::from_env().ca_cert).filter(|path| std::path::Path::new(path).is_file());
     }
     config
+}
+
+/// Ask the element at `uri` with a PIN management request whether it takes a role: only
+/// `{"response": "ACCEPT"}` is a yes (TS 23.542 Table 8.5.10.3.5-1).
+pub async fn ask(uri: &str, pin_id: &str, request: &serde_json::Value) -> bool {
+    let Some(target) = parse(uri) else {
+        return false;
+    };
+    let client = SbiClient::new(client_config(&target));
+    let answer = match client.post_json(&target.path, request).await {
+        Ok(answer) if answer.is_success() => answer.http.content,
+        Ok(answer) => Some(format!("status {}", answer.status)),
+        Err(e) => Some(e.to_string()),
+    };
+    let answer = answer.unwrap_or_default();
+    let accepted = serde_json::from_str::<serde_json::Value>(&answer)
+        .is_ok_and(|answer| answer["response"] == "ACCEPT");
+    if !accepted {
+        log::info!(
+            "PIN {pin_id}: the element at {} does not take the role",
+            target_origin(uri)
+        );
+    }
+    accepted
 }
 
 /// Whether a PEMC acknowledged the notice. It is tried again after each pause.

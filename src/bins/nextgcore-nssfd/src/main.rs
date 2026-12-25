@@ -1350,6 +1350,7 @@ fn parse_registration_slice_info(v: &serde_json::Value) -> nnssf_handler::Regist
     let flag = |key: &str| v.get(key).and_then(|x| x.as_bool()).unwrap_or(false);
     info.ue_supports_nssrg = flag("ueSupNssrgInd");
     info.suppress_nssrg = flag("suppressNssrgInd");
+    info.nsag_supported = flag("nsagSupported");
     info.default_configured_ind = v
         .get("defaultConfiguredSnssaiInd")
         .and_then(|x| x.as_bool())
@@ -1709,6 +1710,16 @@ fn select_for_registration(
         response["configuredNssai"] = serde_json::json!(configured);
     }
 
+    // #2990: TS 29.531 §5.2.2.2.2 and §5.2.2.2.4, for a UE that supports them.
+    if let Some(tai) = tai.filter(|_| info.nsag_supported) {
+        let configured: Vec<context::SNssai> =
+            sel.configured.iter().map(|(s, _)| s.clone()).collect();
+        let infos = availability::nsag_infos(&all_availability_entries(), tai, &configured);
+        if !infos.is_empty() {
+            response["nsagInfos"] = serde_json::json!(infos);
+        }
+    }
+
     if !sel.rejected_in_plmn.is_empty() {
         response["rejectedNssaiInPlmn"] = serde_json::json!(sel
             .rejected_in_plmn
@@ -1899,6 +1910,7 @@ fn handle_ns_selection_ue_cu(
     let mut ue_cu_body = serde_json::json!({ "supportedFeatures": "1" });
     for field in [
         "configuredNssai",
+        "nsagInfos",
         "rejectedNssaiInPlmn",
         "rejectedNssaiInTa",
         "targetAmfSet",
@@ -3078,13 +3090,19 @@ fn subscription_from_json(
     })
 }
 
-/// What a subscription is told: the current status of every area it names, from the
-/// documents of all AMFs (TS 29.531 Table 6.2.6.2.10-1).
-fn authorized_data_for(sub: &context::NssfSubscription) -> Vec<serde_json::Value> {
+/// The entries of the documents of all AMFs, in the same order each time.
+fn all_availability_entries() -> Vec<availability::Entry> {
     let mut infos =
         with_nssf_context(|context| context.all_nssai_availability()).unwrap_or_default();
     infos.sort_by(|a, b| a.nf_id.cmp(&b.nf_id));
-    let entries: Vec<&availability::Entry> = infos.iter().flat_map(|i| &i.entries).collect();
+    infos.into_iter().flat_map(|i| i.entries).collect()
+}
+
+/// What a subscription is told: the current status of every area it names, from the
+/// documents of all AMFs (TS 29.531 Table 6.2.6.2.10-1).
+fn authorized_data_for(sub: &context::NssfSubscription) -> Vec<serde_json::Value> {
+    let entries = all_availability_entries();
+    let entries: Vec<&availability::Entry> = entries.iter().collect();
     authorized_data(&entries, &sub.area, sub.onssai)
 }
 
@@ -3099,8 +3117,9 @@ fn spawn_availability_notifications(changed: &availability::Area, changed_by: &s
 
     for sub in subs {
         // Don't notify the AMF whose own update caused the change; it gets
-        // the AuthorizedNssaiAvailabilityInfo in the direct response.
-        if sub.amf_id.as_deref() == Some(changed_by) {
+        // the AuthorizedNssaiAvailabilityInfo in the direct response. `amfId` is optional
+        // and is what the consumer says, so it counts only without a verified creator (#2992).
+        if sub.owner.as_deref().or(sub.amf_id.as_deref()) == Some(changed_by) {
             continue;
         }
 

@@ -34,6 +34,8 @@ The file is read for `logger.level`, `ees.sbi.server[0]`, `ees.peer_ees`, `ees.e
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `ees.peer_ees` | list | empty | The EESs this EES exchanges EEC contexts with; see EEC context relocation below. |
+| `ees.ue_location.nef_uri` | string | unset | The NEF that gives the locations of UEs (`eees-uelocation`, #3044). Without it the API answers **501**. |
+| `ees.ue_location.scs_as_id` | string | `ees` | The `{scsAsId}` of this EES at that NEF. |
 | `ees.eas_policy` | list | not set | Which consumer may register which EAS, and at which addresses; see EAS policy below. Not set: the `production` SBI profile refuses every EAS registration, `dev` admits them all. |
 | `ees.eec_policy` | list | not set | Which consumer may register an EEC for which UE; see EEC policy below. Not set: the `production` SBI profile refuses every EEC registration with a `ueId`, `dev` admits them all. |
 | `ees.profile.eec_registration_required` | bool | `true` | `eecRegConf` of the `EESProfile` that this EES registers at its ECS: whether an EEC has to register here to use the edge services. |
@@ -131,6 +133,13 @@ From the clap `Args` struct in `src/bins/nextgcore-eesd/src/main.rs`:
   - With a list, also an empty one, a consumer without a verified identity cannot name a UE in any profile.
   - The list is read at start-up only. Registrations are held in memory, so after a restart with another list every EEC registers again under it.
   - The `ueId` of a discovery request or discovery subscription is not checked: the EES decides nothing by it. EEC contexts from a peer EES rest on `ees.peer_ees`.
+- **UE locations (`eees-uelocation`, TS 29.558 §5.3, #3044).** The EES asks the NEF of `ees.ue_location` as an AF, over the monitoring event `LOCATION_REPORTING` (TS 29.122 §5.3).
+  - An EAS gets the location of a UE that it serves here, and of no other: the caller has registered the EAS, and an EEC of the UE names it, or an ACR or EEC context ties the two. Else **403**. `ueId` is a GPSI (`msisdn-…` or `extid-…`) or the `edgeUeId` that this EES gave the EAS.
+  - `POST /fetch` answers with the current location, at most 5 s later. **403** and **404** are those of the NEF; when no location comes, **503**.
+  - A subscription reports the first location and each new place to `notificationDestination`. It ends at `expTime`, at `eventReq.monDur`, after `eventReq.maxReportNbr` reports, or when the EAS does not serve the UE any more. PUT and PATCH change everything but the EAS and the UE. The one at the NEF is renewed every 5 minutes.
+  - Not served: groups and `notifMethod` `PERIODIC` (**501**). `locQos`, test notifications, WebSockets and `UserConsentRevocation` are left out of the answer.
+  - The NEF decides what this EES may see and checks the user consent, if it is needed. Under `production` it needs an entry for this EES in `nef.af_policy` (its AF `nfInstanceId`, the `scsAsId`, `LOCATION_REPORTING` and the UEs), one in `nef.cell_location_afs` for the cell, and `nef.af_notify` with the CA of this EES. With `--nrf-uri` the EES shows it a token of the NRF.
+  - EAS discovery does not use the location yet.
 - **UE identifiers (`eees-ueidentifier`, TS 29.558 §5.7).** The `edgeUeId` stands for the UE at one EAS: the same for each request, and another one for another EAS. It is an HMAC-SHA-256 of the GPSI and the `easId` with a secret of the deployment, so the phone number cannot be found from it without the secret. `ees.edge_ue_id_key_file` is the path of a file with at least 32 random bytes; white space at its end does not count:
   ```sh
   openssl rand -hex 32 > /etc/nextgcore/edge-ue-id.key   # readable by the EES only

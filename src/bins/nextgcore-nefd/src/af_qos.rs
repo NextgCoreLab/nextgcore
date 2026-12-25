@@ -1000,6 +1000,7 @@ async fn delete(session: QosSession) -> SbiResponse {
         return failure.response();
     }
     remove(&session.id);
+    crate::af_delivery::forget(&session.id);
     log::info!("AS session with QoS deleted: id={}", session.id);
     SbiResponse::with_status(204)
 }
@@ -1027,7 +1028,7 @@ pub(crate) async fn end_uncovered() {
         if let Some(pcf) = session.pcf.clone() {
             delete_leftover(pcf).await;
         }
-        notify_af(&session, json!([{ "event": TERMINATION }])).await;
+        notify_af(&session, json!([{ "event": TERMINATION }]));
     }
 }
 
@@ -1077,7 +1078,7 @@ pub(crate) fn from_pcf(id: &str, token: &str, kind: &str, request: &SbiRequest) 
             let Some(pcf) = session.pcf.clone() else {
                 return;
             };
-            notify_af(&session, json!([{ "event": TERMINATION }])).await;
+            notify_af(&session, json!([{ "event": TERMINATION }]));
             // TS 29.514 §4.2.5.3: the NF service consumer then deletes it at the PCF.
             delete_leftover(pcf).await;
         }));
@@ -1085,9 +1086,7 @@ pub(crate) fn from_pcf(id: &str, token: &str, kind: &str, request: &SbiRequest) 
     }
     let reports = event_reports(&session.data, &body);
     if !reports.is_empty() {
-        drop(crate::spawn_detached(async move {
-            notify_af(&session, json!(reports)).await;
-        }));
+        notify_af(&session, json!(reports));
     }
     SbiResponse::with_status(204)
 }
@@ -1135,19 +1134,18 @@ fn event_reports(data: &Value, body: &Value) -> Vec<Value> {
 }
 
 /// Send the AF a TS 29.122 `UserPlaneNotificationData`.
-async fn notify_af(session: &QosSession, reports: Value) {
+fn notify_af(session: &QosSession, reports: Value) {
     let destination = session.data["notificationDestination"]
         .as_str()
         .unwrap_or_default()
         .to_string();
     let body = json!({ "transaction": session.location(), "eventReports": reports });
-    crate::forward_notification_to_af(
+    crate::af_delivery::send(
         &session.id,
         NorthboundApi::T8MonitoringEvent,
         destination,
         body,
-    )
-    .await;
+    );
 }
 
 #[cfg(test)]

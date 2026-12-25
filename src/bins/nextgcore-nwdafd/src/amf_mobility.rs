@@ -531,8 +531,34 @@ pub fn spawn_subscriber(nrf_uri: String, sbi_base: String, nf_id: String) {
     ));
 }
 
-/// One `LOCATION_REPORT` as ingested: `(supi, cell id, UserLocation, unix s)`.
-type LocationSample = (String, u64, Value, u64);
+/// One `LOCATION_REPORT` with an NR cell.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocationSample {
+    pub supi: String,
+    pub cell: u64,
+    /// The TS 29.571 `UserLocation`.
+    pub loc: Value,
+    /// Unix seconds.
+    pub ts: u64,
+}
+
+impl LocationSample {
+    /// Put it into the history.
+    pub fn ingest(self, engine: &mut AnalyticsEngine) {
+        let Self {
+            supi,
+            cell,
+            loc,
+            ts,
+        } = self;
+        line(
+            demo_active(),
+            &format!("ue-mobility ingest supi={supi} cell={}", describe(&loc)),
+        );
+        engine.ingest_ue_location(&supi, cell, loc, ts);
+        INGESTED.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// The `LOCATION_REPORT`s of an `AmfEventNotification` that carry a SUPI and an
 /// NR cell. Other report types and reports without an `nrLocation` are skipped:
@@ -556,7 +582,12 @@ pub fn location_samples(notification: &Value, now: u64) -> Vec<LocationSample> {
                 .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
                 .and_then(|t| u64::try_from(t.timestamp()).ok())
                 .unwrap_or(now);
-            Some((supi.to_string(), cell, loc.clone(), ts))
+            Some(LocationSample {
+                supi: supi.to_string(),
+                cell,
+                loc: loc.clone(),
+                ts,
+            })
         })
         .collect()
 }
@@ -590,7 +621,8 @@ pub fn holds_callback_token(token: &str) -> bool {
 /// - not serving UE_MOBILITY, or a token this process did not hand out: 404,
 ///   nothing ingested;
 /// - a body that is not JSON or has no `reportList`: 400;
-/// - otherwise 204, every `LOCATION_REPORT` with an NR cell ingested.
+/// - otherwise 204, every `LOCATION_REPORT` with an NR cell ingested, if consent is required
+///   ([`crate::user_consent`]) only those of users who agreed.
 pub fn handle_location_notify(
     ctx: &Arc<RwLock<NwdafContext>>,
     token: &str,
@@ -622,16 +654,16 @@ pub fn handle_location_notify(
     };
     let now = unix_now();
     let samples = location_samples(&body, now);
-    let demo = demo_active();
-    if let Ok(guard) = ctx.read() {
+    let gate = ctx.read().ok().and_then(|guard| guard.consent_gate());
+    if let Some(gate) = gate {
+        // #2893: only with the consent of the user.
+        for sample in samples {
+            gate.take(ctx, sample);
+        }
+    } else if let Ok(guard) = ctx.read() {
         let mut engine = guard.lock_engine();
-        for (supi, cell, loc, ts) in samples {
-            line(
-                demo,
-                &format!("ue-mobility ingest supi={supi} cell={}", describe(&loc)),
-            );
-            engine.ingest_ue_location(&supi, cell, loc, ts);
-            INGESTED.fetch_add(1, Ordering::Relaxed);
+        for sample in samples {
+            sample.ingest(&mut engine);
         }
     }
     SbiResponse::with_status(204)

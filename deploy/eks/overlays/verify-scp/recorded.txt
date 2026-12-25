@@ -2,31 +2,31 @@
 # Of `share` the first answer of each producer.
 == query-amf
 HTTP/2 200
-content-type: application/3gppHal+json
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306101; nfservinst=nnrf-nfm
 3gpp-sbi-target-apiroot: http://127.0.0.1:7801
-3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306101
+content-type: application/3gppHal+json
 content-length: 85
 
 {"_links":{"item":[],"self":{"href":"/nnrf-nfm/v1/nf-instances"}},"totalItemCount":0}
 == query-smf
 HTTP/2 200
-content-type: application/3gppHal+json
-3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306102
 3gpp-sbi-target-apiroot: http://127.0.0.1:7802
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306102; nfservinst=nnrf-nfm
+content-type: application/3gppHal+json
 content-length: 85
 
 {"_links":{"item":[],"self":{"href":"/nnrf-nfm/v1/nf-instances"}},"totalItemCount":0}
 == query-again
 HTTP/2 200
-3gpp-sbi-target-apiroot: http://127.0.0.1:7801
-3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306101
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306101; nfservinst=nnrf-nfm
 content-type: application/3gppHal+json
+3gpp-sbi-target-apiroot: http://127.0.0.1:7801
 content-length: 85
 
 {"_links":{"item":[],"self":{"href":"/nnrf-nfm/v1/nf-instances"}},"totalItemCount":0}
 == address
 HTTP/2 200
-3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306103
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306103; nfservinst=nnrf-nfm
 content-type: application/3gppHal+json
 3gpp-sbi-target-apiroot: http://127.0.0.1:7802
 content-length: 85
@@ -34,52 +34,52 @@ content-length: 85
 {"_links":{"item":[],"self":{"href":"/nnrf-nfm/v1/nf-instances"}},"totalItemCount":0}
 == share
 HTTP/2 200
-3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306104
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306104; nfservinst=nnrf-nfm
+content-type: application/3gppHal+json
 3gpp-sbi-target-apiroot: http://127.0.0.1:7801
-content-type: application/3gppHal+json
 content-length: 85
 
 {"_links":{"item":[],"self":{"href":"/nnrf-nfm/v1/nf-instances"}},"totalItemCount":0}
 == share
 HTTP/2 200
-3gpp-sbi-target-apiroot: http://127.0.0.1:7802
-3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306105
 content-type: application/3gppHal+json
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306105; nfservinst=nnrf-nfm
+3gpp-sbi-target-apiroot: http://127.0.0.1:7802
 content-length: 85
 
 {"_links":{"item":[],"self":{"href":"/nnrf-nfm/v1/nf-instances"}},"totalItemCount":0}
 == location-create
 HTTP/2 201
-location: http://127.0.0.1:7801/nnrf-nfm/v1/subscriptions/fc64d20e-364b-4858-a9ae-4de6a3029e58
 3gpp-sbi-target-apiroot: http://127.0.0.1:7801
+location: http://127.0.0.1:7801/nnrf-nfm/v1/subscriptions/cfaf30ec-415e-4935-b976-e65c9fd021eb
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306101; nfservinst=nnrf-nfm
 content-type: application/json
-3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306101
 content-length: 215
 
-{"nfStatusNotificationUri":"http://127.0.0.1:9/verify-scp","nrfSupportedFeatures":"1","reqNotifEvents":["NF_REGISTERED"],"subscriptionId":"fc64d20e-364b-4858-a9ae-4de6a3029e58","validityTime":"2026-12-26T05:01:36Z"}
+{"nfStatusNotificationUri":"http://127.0.0.1:9/verify-scp","nrfSupportedFeatures":"1","reqNotifEvents":["NF_REGISTERED"],"subscriptionId":"cfaf30ec-415e-4935-b976-e65c9fd021eb","validityTime":"2026-12-26T05:21:18Z"}
 == location-delete
 HTTP/2 204
-3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306101
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306101; nfservinst=nnrf-nfm
 3gpp-sbi-target-apiroot: http://127.0.0.1:7801
 == token-own
 HTTP/2 200
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306101; nfservinst=nnrf-nfm
 content-type: application/3gppHal+json
-3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306101
 3gpp-sbi-target-apiroot: http://127.0.0.1:7801
 content-length: 85
 
 {"_links":{"item":[],"self":{"href":"/nnrf-nfm/v1/nf-instances"}},"totalItemCount":0}
 == token-none
 HTTP/2 400
-server: SCP-scp.5gc.local
 content-type: application/problem+json
+server: SCP-scp.5gc.local
 content-length: 361
 
 {"type":"about:blank","title":"Bad Request","status":400,"detail":"SCP cannot request an access token for the consumer: 3gpp-Sbi-Discovery-requester-nf-instance-id is missing or invalid","cause":"MISSING_ACCESS_TOKEN_INFO","invalidParams":[{"param":"3gpp-Sbi-Discovery-requester-nf-instance-id","reason":"required to request an access token for the consumer"}]}
 == token-disc
 HTTP/2 400
-server: SCP-scp.5gc.local
 content-type: application/problem+json
+server: SCP-scp.5gc.local
 content-length: 361
 
 {"type":"about:blank","title":"Bad Request","status":400,"detail":"SCP cannot request an access token for the consumer: 3gpp-Sbi-Discovery-requester-nf-instance-id is missing or invalid","cause":"MISSING_ACCESS_TOKEN_INFO","invalidParams":[{"param":"3gpp-Sbi-Discovery-requester-nf-instance-id","reason":"required to request an access token for the consumer"}]}
@@ -89,3 +89,34 @@ content-type: application/3gppHal+json
 content-length: 85
 
 {"_links":{"item":[],"self":{"href":"/nnrf-nfm/v1/nf-instances"}},"totalItemCount":0}
+== bound
+HTTP/2 200
+content-type: application/3gppHal+json
+3gpp-sbi-target-apiroot: http://127.0.0.1:7802
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306107; nfservinst=nnrf-nfm; nfset=set1.nrfset.5gc.mnc001.mcc001
+content-length: 85
+
+{"_links":{"item":[],"self":{"href":"/nnrf-nfm/v1/nf-instances"}},"totalItemCount":0}
+== down-bound
+HTTP/2 200
+content-type: application/3gppHal+json
+3gpp-sbi-target-apiroot: http://127.0.0.1:7802
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306107; nfservinst=nnrf-nfm; nfset=set1.nrfset.5gc.mnc001.mcc001
+content-length: 85
+
+{"_links":{"item":[],"self":{"href":"/nnrf-nfm/v1/nf-instances"}},"totalItemCount":0}
+== down-disc
+HTTP/2 200
+content-type: application/3gppHal+json
+3gpp-sbi-target-apiroot: http://127.0.0.1:7802
+3gpp-sbi-producer-id: nfinst=6b1d7e3c-0000-4000-8000-000000306107; nfservinst=nnrf-nfm; nfset=set1.nrfset.5gc.mnc001.mcc001
+content-length: 85
+
+{"_links":{"item":[],"self":{"href":"/nnrf-nfm/v1/nf-instances"}},"totalItemCount":0}
+== down
+HTTP/2 504
+content-type: application/problem+json
+server: SCP-scp.5gc.local
+content-length: 236
+
+{"type":"about:blank","title":"Gateway Timeout","status":504,"detail":"SCP could not reach any of 1 producer(s); last was http://127.0.0.1:8 (HTTP/2 connection error: Connection refused (os error 61))","cause":"TARGET_NF_NOT_REACHABLE"}

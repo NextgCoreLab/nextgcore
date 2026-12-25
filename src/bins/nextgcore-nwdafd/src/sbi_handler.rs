@@ -763,7 +763,7 @@ async fn analytics_info_answer(
     }
     #[cfg(feature = "amf-mobility")]
     if analytics_id == AnalyticsId::UeMobility {
-        return ue_mobility_response(ctx, target_ue.as_ref(), target_period, now);
+        return ue_mobility_response(ctx, target_ue.as_ref(), target_period, now).await;
     }
     // nextgsim#465: USER_DATA_CONGESTION from RAN cell reports.
     #[cfg(feature = "demo-d441a-congestion-loop")]
@@ -923,7 +923,7 @@ async fn analytics_info_answer(
 /// A past (or absent) `ana-req` period is statistics over the observed history,
 /// a future one a prediction (NOTE 7 on `AnalyticsData`).
 #[cfg(feature = "amf-mobility")]
-fn ue_mobility_response(
+async fn ue_mobility_response(
     ctx: &Arc<RwLock<NwdafContext>>,
     target_ue: Option<&TargetUeInfo>,
     target_period: Option<AnalyticsTargetPeriod>,
@@ -953,8 +953,23 @@ fn ue_mobility_response(
         },
         None => Ask::Statistics(None),
     };
+    // #2893: a UE whose user did not agree is skipped, as long as there is another one
+    // (TS 29.520 §4.3.2.2.2 NOTE 15).
+    let gate = ctx.read().ok().and_then(|guard| guard.consent_gate());
+    let agreed = match gate {
+        None => target.supis.clone(),
+        Some(gate) => gate.granted(&target.supis).await,
+    };
+    if agreed.is_empty() {
+        return send_error(
+            403,
+            "Forbidden",
+            "the user consent is not granted",
+            Some("USER_CONSENT_NOT_GRANTED"),
+        );
+    }
     let infos = match ctx.read() {
-        Ok(guard) => ue_mobility_infos(&guard.lock_engine(), &target.supis, ask),
+        Ok(guard) => ue_mobility_infos(&guard.lock_engine(), &agreed, ask),
         Err(e) => {
             log::error!("ue_mobility_response: failed to read context: {e}");
             return nextgcore_sbi::server::send_internal_error("context unavailable");

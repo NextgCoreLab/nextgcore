@@ -46,6 +46,22 @@ pub(crate) fn body_too_large_response(max_body: usize) -> SbiResponse {
     SbiResponse::with_status(413).with_body(body, "application/problem+json")
 }
 
+/// The answer to a request whose JSON body nests deeper than
+/// [`MAX_JSON_DEPTH`](crate::json_limits::MAX_JSON_DEPTH) levels.
+pub(crate) fn body_too_deep_response() -> SbiResponse {
+    let body = serde_json::json!({
+        "title": "Bad Request",
+        "status": 400,
+        "detail": format!(
+            "the JSON body has more than {} levels",
+            crate::json_limits::MAX_JSON_DEPTH
+        ),
+        "cause": "INVALID_MSG_FORMAT",
+    })
+    .to_string();
+    SbiResponse::with_status(400).with_body(body, "application/problem+json")
+}
+
 /// The answer to a request whose body did not arrive within `limit` (#2911): 408,
 /// which TS 29.500 Table 5.2.7.1-1 lists for every method and Table 5.2.7.2-1 has
 /// no cause for.
@@ -1018,6 +1034,13 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
                         overload_reporter.as_ref(),
                     ));
                 }
+                Err(ConvertRequestError::BodyTooDeep) => {
+                    return Ok(convert_response_with_identity(
+                        body_too_deep_response(),
+                        server_identity.as_ref(),
+                        overload_reporter.as_ref(),
+                    ));
+                }
                 Err(ConvertRequestError::BodyTooSlow) => {
                     return Ok(convert_response_with_identity(
                         body_too_slow_response(body_timeout),
@@ -1258,6 +1281,8 @@ enum ConvertRequestError {
     BodyReadFailed,
     /// The body did not arrive in time (#2911).
     BodyTooSlow,
+    /// The JSON body nests too deeply.
+    BodyTooDeep,
 }
 
 /// HTTP/2 server-side resource limits applied to every accepted connection
@@ -1502,6 +1527,13 @@ async fn convert_request(
                         }
                     },
                     None => http.set_content(String::from_utf8_lossy(&bytes).to_string()),
+                }
+                if crate::json_limits::body_nests_too_deeply(&http) {
+                    log::warn!(
+                        "cid={correlation_id} method={method} path={logged_uri}: the JSON body \
+                         nests too deeply; the request is not dispatched"
+                    );
+                    return Err(ConvertRequestError::BodyTooDeep);
                 }
             }
         }
@@ -3154,6 +3186,62 @@ mod tests {
         assert_eq!(ok.status, 200);
 
         server.stop().await.expect("value expected");
+    }
+
+    /// A JSON body is handed over up to 64 levels, request or answer, alone or in
+    /// `multipart/related`, whatever its content type. With `raw_body` it is passed on.
+    #[tokio::test]
+    async fn a_deeply_nested_body_is_refused() {
+        use crate::client::{SbiClient, SbiClientConfig};
+
+        let nested = |levels: usize| format!("{}{}", "[".repeat(levels), "]".repeat(levels));
+        let multipart = |root: &str, part: &str| {
+            format!(
+                "--b\r\nContent-Type: application/json\r\n\r\n{root}\r\n--b\r\n\
+                 Content-Id: p\r\nContent-Type: application/json\r\n\r\n{part}\r\n--b--\r\n"
+            )
+        };
+        const MULTIPART: &str = "multipart/related; boundary=b";
+        for raw in [false, true] {
+            let mut config = SbiServerConfig::default();
+            config.raw_body = raw;
+            let (server, port) = start_test_server(config, |req: SbiRequest| async move {
+                match req.header.uri.strip_prefix("/answer/") {
+                    Some(levels) => {
+                        let levels = levels.parse().unwrap();
+                        let body = format!("{}{}", "[".repeat(levels), "]".repeat(levels));
+                        SbiResponse::ok().with_body(body, "application/json")
+                    }
+                    None => SbiResponse::with_status(204),
+                }
+            })
+            .await;
+            let mut config = SbiClientConfig::new("127.0.0.1", port);
+            config.raw_body = raw;
+            let client = SbiClient::new(config);
+            for (body, content_type, taken) in [
+                (nested(64), "application/json", true),
+                (nested(65), "application/json", false),
+                (nested(100_000), "application/json", false),
+                (nested(65), "text/plain", false),
+                (nested(65), "application/octet-stream", false),
+                (multipart(&nested(64), &nested(64)), MULTIPART, true),
+                (multipart(&nested(65), "1"), MULTIPART, false),
+                (multipart("1", &nested(65)), MULTIPART, false),
+            ] {
+                let request = SbiRequest::post("/x").with_body(&body, content_type);
+                let answer = client.send_request(request).await.expect("an answer");
+                let status = if taken || raw { 204 } else { 400 };
+                assert_eq!(answer.status, status, "{content_type} raw={raw}");
+                if status == 400 {
+                    let problem = answer.http.content.unwrap_or_default();
+                    assert!(problem.contains("INVALID_MSG_FORMAT"), "{problem}");
+                }
+            }
+            assert!(client.get("/answer/64").await.is_ok());
+            assert_eq!(client.get("/answer/65").await.is_ok(), raw);
+            server.stop().await.expect("stop");
+        }
     }
 
     /// With `raw_body` a handler and a caller get the bytes of a body as they

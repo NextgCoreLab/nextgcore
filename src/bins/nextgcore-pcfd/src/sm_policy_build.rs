@@ -95,13 +95,13 @@ pub fn build_sm_policy_decision(
         chg_id
     };
     // Closure: traffic-control decision per rule (TS 29.512 §5.6.2.10)
-    let mut add_tc_dec = |rule_key: &str, enabled: bool| -> String {
+    let mut add_tc_dec = |rule_key: &str, status: npcf_handler::FlowStatus| -> String {
         let tc_id = format!("TcDec-{rule_key}");
         tc_map.insert(
             tc_id.clone(),
             serde_json::json!({
                 "tcId": tc_id,
-                "flowStatus": if enabled { "ENABLED" } else { "DISABLED" },
+                "flowStatus": status.as_wire(),
             }),
         );
         tc_id
@@ -128,12 +128,12 @@ pub fn build_sm_policy_decision(
             })
             .collect();
 
-        let enabled = !matches!(
-            rule.flow_status,
-            npcf_handler::FlowStatus::Disabled | npcf_handler::FlowStatus::Removed
-        );
+        let status = match rule.flow_status {
+            npcf_handler::FlowStatus::Removed => npcf_handler::FlowStatus::Disabled,
+            status => status,
+        };
         let chg_id = add_chg_dec(&rule.id, (i + 1) as u32);
-        let tc_id = add_tc_dec(&rule.id, enabled);
+        let tc_id = add_tc_dec(&rule.id, status);
 
         pcc_map.insert(
             rule.id.clone(),
@@ -158,7 +158,7 @@ pub fn build_sm_policy_decision(
         let rule_key = format!("default-{sm_policy_id}");
         let rule_id = format!("PccRule-{rule_key}");
         let chg_id = add_chg_dec(&rule_key, 1);
-        let tc_id = add_tc_dec(&rule_key, true);
+        let tc_id = add_tc_dec(&rule_key, npcf_handler::FlowStatus::Enabled);
         pcc_map.insert(
             rule_id.clone(),
             serde_json::json!({
@@ -237,6 +237,7 @@ fn rule_qos_data(
             preempt_cap: session.arp_preempt_cap,
             preempt_vuln: session.arp_preempt_vuln,
         })),
+        qnc: None,
     }
 }
 

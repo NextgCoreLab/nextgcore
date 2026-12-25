@@ -17,8 +17,15 @@
 //! rejected. `PcEvent` is an `anyOf` over the enum plus a free-form string, so
 //! an unknown token is forward-compatibility with a later release, and
 //! rejecting it would make this PCF fail against a conformant future consumer.
+//!
+//! # Filters and reporting options
+//!
+//! `filterDnns`, `filterSnssais` and `snssaiDnns` are applied (#2865), and of
+//! `eventsRepInfo` `immRep`, `notifMethod`, `repPeriod`, `maxReportNbr`, `monDur` and
+//! `sampRatio` (#2866). A subscription with a filter or an option that is not served is
+//! refused: without it the consumer would get reports it did not ask for.
 
-use crate::context::{pcf_self, PcEventSubscription};
+use crate::context::{pcf_self, EventSubject, PcEventSubscription, PcfSess, PcfUeAm, SNssai};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::owner_binding;
 use nextgcore_sbi::server::{send_bad_request, send_method_not_allowed_with_allow, send_not_found};
@@ -36,26 +43,160 @@ const SUBSCRIPTIONS_BASE: &str = "/npcf-eventexposure/v1/subscriptions";
 // `now_epoch_secs` under a different name, including the same `unwrap_or(0)` for a
 // pre-epoch clock.
 pub use nextgcore_sbi::datetime::epoch_to_rfc3339;
-use nextgcore_sbi::datetime::now_epoch_secs as now_secs;
+use nextgcore_sbi::datetime::{now_epoch_secs as now_secs, rfc3339_to_epoch};
 
-/// The parsed, validated members of a `PcEventExposureSubsc`.
+/// The events that have a current value, which `immRep` and PERIODIC report.
+const EVENTS_WITH_A_VALUE: [&str; 2] = ["AC_TY_CH", "PLMN_CH"];
+
+/// TS 29.523 Table 5.8-1 feature 9, ERIR: the immediate report is in the answer.
+const FEATURE_ERIR: u64 = 1 << 8;
+
+/// A `PcEventExposureSubsc` that this PCF serves.
 struct ParsedSubsc {
-    notif_uri: String,
-    notif_id: String,
-    event_subs: Vec<String>,
-    filter_dnns: Vec<String>,
-    group_id: Option<String>,
-    max_report_nbr: Option<u32>,
-    raw: serde_json::Value,
+    /// Without ids and owner.
+    sub: PcEventSubscription,
+    /// `immRep`.
+    immediate: bool,
+    /// Feature ERIR is agreed.
+    in_the_answer: bool,
 }
 
-/// Validate a `PcEventExposureSubsc` body.
-///
-/// Enforces exactly the schema's three required members plus the `minItems: 1`
-/// on `eventSubs`, then the serviceability rule. Everything else is optional and
-/// is carried through verbatim.
-fn parse_subsc(body: &str) -> Result<ParsedSubsc, Box<SbiResponse>> {
-    let doc: serde_json::Value = serde_json::from_str(body).map_err(|e| {
+type Refusal = Box<SbiResponse>;
+
+fn refuse(detail: &str) -> Refusal {
+    Box::new(send_bad_request(detail, Some("OPTIONAL_IE_INCORRECT")))
+}
+
+/// The array `name`, each item read by `read`; empty when it is absent. One that cannot be
+/// read is refused: ignored, the filter would let everything pass.
+fn list<T>(
+    of: &serde_json::Value,
+    name: &str,
+    read: impl Fn(&serde_json::Value) -> Option<T>,
+) -> Result<Vec<T>, Refusal> {
+    let Some(value) = of.get(name) else {
+        return Ok(Vec::new());
+    };
+    let items = value.as_array().filter(|a| !a.is_empty());
+    items
+        .and_then(|a| a.iter().map(read).collect())
+        .ok_or_else(|| refuse(&format!("{name} cannot be read, or is empty (TS 29.523)")))
+}
+
+fn read_dnn(v: &serde_json::Value) -> Option<String> {
+    v.as_str().filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// An `Snssai` (TS 29.571 §5.4.4.2).
+fn read_snssai(v: &serde_json::Value) -> Option<SNssai> {
+    let sst = u8::try_from(v.get("sst")?.as_u64()?).ok()?;
+    let sd = match v.get("sd") {
+        None => None,
+        Some(sd) => {
+            let hex = sd.as_str().filter(|s| s.len() == 6)?;
+            let hex = hex.bytes().all(|b| b.is_ascii_hexdigit()).then_some(hex)?;
+            Some(u32::from_str_radix(hex, 16).ok()?)
+        }
+    };
+    Some(SNssai { sst, sd })
+}
+
+/// The filters and reporting options of `doc`, put in `sub`. Returns `immRep`.
+fn read_options(doc: &serde_json::Value, sub: &mut PcEventSubscription) -> Result<bool, Refusal> {
+    for (name, why) in [
+        ("groupId", "this PCF does not know the groups of a UE"),
+        (
+            "filterServices",
+            "ExtendedSessionInformation is not supported",
+        ),
+        ("appIds", "AppDetection is not supported"),
+        ("tws", "SignallingInfo is not supported"),
+    ] {
+        if doc.get(name).is_some() {
+            return Err(refuse(&format!("{name}: {why}")));
+        }
+    }
+    sub.filter_dnns = list(doc, "filterDnns", read_dnn)?;
+    sub.filter_snssais = list(doc, "filterSnssais", read_snssai)?;
+    sub.snssai_dnns = list(doc, "snssaiDnns", |v| {
+        let dnns = list(v, "dnns", read_dnn).ok()?;
+        Some((read_snssai(v.get("snssai")?)?, dnns))
+    })?;
+
+    let none = serde_json::json!({});
+    let info = doc.get("eventsRepInfo").unwrap_or(&none);
+    if !info.is_object() {
+        return Err(refuse("eventsRepInfo is not an object"));
+    }
+    for name in ["grpRepTime", "partitionCriteria"] {
+        if info.get(name).is_some() {
+            return Err(refuse(&format!("eventsRepInfo.{name} is not supported")));
+        }
+    }
+    if info.get("notifFlag").is_some_and(|f| f != "ACTIVATE") {
+        return Err(refuse("eventsRepInfo.notifFlag: EneNA is not supported"));
+    }
+    // A number of at least 1.
+    let number = |name: &str| match info.get(name) {
+        None => Ok(None),
+        Some(v) => match v.as_u64().filter(|n| *n > 0) {
+            Some(n) => Ok(Some(n)),
+            None => Err(refuse(&format!(
+                "eventsRepInfo.{name} is not a number above 0"
+            ))),
+        },
+    };
+    // A number that does not fit is no limit that is ever reached.
+    sub.max_report_nbr = number("maxReportNbr")?.and_then(|n| u32::try_from(n).ok());
+    sub.sampling = match number("sampRatio")? {
+        None => None,
+        Some(n @ 1..=100) => Some(n as u8),
+        Some(_) => return Err(refuse("eventsRepInfo.sampRatio is above 100")),
+    };
+    let period = number("repPeriod")?;
+    sub.period = None;
+    match info.get("notifMethod").map(|m| m.as_str()) {
+        None | Some(Some("ON_EVENT_DETECTION")) => {}
+        Some(Some("ONE_TIME")) => sub.max_report_nbr = Some(1),
+        Some(Some("PERIODIC")) => {
+            let Some(period) = period else {
+                return Err(refuse("eventsRepInfo.repPeriod is needed for PERIODIC"));
+            };
+            let wanted = PcEventSubscription::serviceable_events(&sub.event_subs);
+            if !(wanted.iter()).all(|e| EVENTS_WITH_A_VALUE.contains(&e.as_str())) {
+                return Err(refuse(&format!(
+                    "PERIODIC is supported for {} only",
+                    EVENTS_WITH_A_VALUE.join(" and ")
+                )));
+            }
+            sub.period = Some(period);
+            sub.period_start = now_secs();
+        }
+        Some(_) => return Err(refuse("eventsRepInfo.notifMethod is not supported")),
+    }
+    sub.expiry = match info.get("monDur") {
+        None => None,
+        Some(v) => {
+            let time = v.as_str().and_then(rfc3339_to_epoch);
+            let time = time.ok_or_else(|| refuse("eventsRepInfo.monDur is not a DateTime"))?;
+            if time <= now_secs() {
+                return Err(refuse("eventsRepInfo.monDur has passed"));
+            }
+            Some(time)
+        }
+    };
+    match info.get("immRep") {
+        None => Ok(false),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| refuse("eventsRepInfo.immRep is not a boolean")),
+    }
+}
+
+/// Validate a `PcEventExposureSubsc` body: the three required members, `minItems: 1` on
+/// `eventSubs`, the serviceability rule, and the filters and options (`read_options`).
+fn parse_subsc(body: &str) -> Result<ParsedSubsc, Refusal> {
+    let mut doc: serde_json::Value = serde_json::from_str(body).map_err(|e| {
         Box::new(send_bad_request(
             &format!("Invalid JSON: {e}"),
             Some("INVALID_JSON"),
@@ -144,37 +285,203 @@ fn parse_subsc(body: &str) -> Result<ParsedSubsc, Box<SbiResponse>> {
         )));
     }
 
-    let filter_dnns = doc
-        .get("filterDnns")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|d| d.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let group_id = doc
-        .get("groupId")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-
-    // maxReportNbr is a TS 29.571 Uinteger; a value that does not fit u32 is
-    // treated as unlimited rather than rejected, since the intent ("do not stop")
-    // is unambiguous and refusing a large integer would be pedantic.
-    let max_report_nbr = doc
-        .pointer("/eventsRepInfo/maxReportNbr")
-        .and_then(|v| v.as_u64())
-        .and_then(|n| u32::try_from(n).ok());
-
-    Ok(ParsedSubsc {
+    // What is agreed, not what the consumer offered (TS 29.500 §6.6.2).
+    let mut in_the_answer = false;
+    if let Some(offered) = doc.get("suppFeat") {
+        let agreed = crate::app::negotiate_features(offered.as_str(), FEATURE_ERIR);
+        in_the_answer = agreed != "0";
+        doc["suppFeat"] = agreed.into();
+    }
+    if let Some(members) = doc.as_object_mut() {
+        // Only in an answer of the PCF.
+        members.remove("eventNotifs");
+    }
+    let mut sub = PcEventSubscription {
+        id: 0,
+        subscription_id: String::new(),
         notif_uri,
         notif_id,
         event_subs,
-        filter_dnns,
-        group_id,
-        max_report_nbr,
-        raw: doc,
+        filter_dnns: Vec::new(),
+        filter_snssais: Vec::new(),
+        snssai_dnns: Vec::new(),
+        group_id: None,
+        max_report_nbr: None,
+        report_count: 0,
+        expiry: None,
+        period: None,
+        period_start: 0,
+        sampling: None,
+        raw: serde_json::Value::Null,
+        owner: None,
+    };
+    let immediate = read_options(&doc, &mut sub)?;
+    sub.raw = doc;
+    Ok(ParsedSubsc {
+        sub,
+        immediate,
+        in_the_answer,
+    })
+}
+
+/// The first report of a subscription with `immRep` (TS 29.523 §4.2.2.2): the current values.
+/// In the answer, which is returned, when ERIR is agreed, else in a notification of its own.
+/// Nothing is sent when there are none.
+fn answer_with_first_report(
+    sub: &PcEventSubscription,
+    immediate: bool,
+    in_the_answer: bool,
+) -> serde_json::Value {
+    let mut answer = sub.raw.clone();
+    let values = if immediate {
+        current_values(sub)
+    } else {
+        Vec::new()
+    };
+    if values.is_empty() {
+        return answer;
+    }
+    if in_the_answer {
+        let claimed = pcf_self()
+            .read()
+            .is_ok_and(|context| context.event_sub_claim_report(sub.id));
+        if claimed {
+            answer["eventNotifs"] = values.into();
+        }
+    } else {
+        crate::event_queue::report(sub, values);
+    }
+    answer
+}
+
+/// The current values of the events of `sub`, for the UEs and sessions that it is about.
+fn current_values(sub: &PcEventSubscription) -> Vec<serde_json::Value> {
+    let (sessions, associations) = {
+        let ctx = pcf_self();
+        let Ok(context) = ctx.read() else {
+            return Vec::new();
+        };
+        let asked = |event: &str| sub.event_subs.iter().any(|e| e == event);
+        let sessions = match asked("AC_TY_CH") {
+            true => context.sess_find_all(|s| s.access_type.is_some()),
+            false => Vec::new(),
+        };
+        let associations = match asked("PLMN_CH") {
+            true => context.ue_am_all(),
+            false => Vec::new(),
+        };
+        (sessions, associations)
+    };
+    let access = sessions.iter().filter_map(access_type_of);
+    let plmns = associations.iter().map(serving_plmn_of);
+    let plmns = plmns.filter(|(_, extra)| extra["plmnId"]["mcc"] != "");
+    (access.map(|v| ("AC_TY_CH", v)))
+        .chain(plmns.map(|v| ("PLMN_CH", v)))
+        .filter(|(_, (subject, _))| sub.admits(subject))
+        .map(|(event, (_, extra))| event_notification(event, extra))
+        .collect()
+}
+
+/// The access type of a session: who it is about, and the members of a
+/// `PcEventNotification`. `None` when it is not known.
+pub(crate) fn access_type_of(sess: &PcfSess) -> Option<(EventSubject, serde_json::Value)> {
+    let access = match sess.access_type? {
+        crate::context::AccessType::ThreeGppAccess => "3GPP_ACCESS",
+        crate::context::AccessType::NonThreeGppAccess => "NON_3GPP_ACCESS",
+    };
+    let ue = pcf_self()
+        .read()
+        .ok()
+        .and_then(|context| context.ue_sm_find_by_id(sess.pcf_ue_sm_id));
+    let mut extra = serde_json::json!({ "accType": access });
+    let mut put = |name: &str, value: Option<serde_json::Value>| {
+        if let Some(value) = value {
+            extra[name] = value;
+        }
+    };
+    put("ratType", sess.rat_type.clone().map(Into::into));
+    put("supi", ue.as_ref().map(|ue| ue.supi.clone().into()));
+    put(
+        "gpsi",
+        ue.as_ref().and_then(|ue| ue.gpsi.clone()).map(Into::into),
+    );
+    if let Some(dnn) = &sess.dnn {
+        let mut snssai = serde_json::json!({ "sst": sess.s_nssai.sst });
+        if let Some(sd) = sess.s_nssai.sd {
+            snssai["sd"] = format!("{sd:06X}").into();
+        }
+        let mut info = serde_json::json!({ "dnn": dnn, "snssai": snssai });
+        if let Some(ip) = &sess.ipv4addr_string {
+            info["ueIpv4"] = ip.clone().into();
+        }
+        if let Some(prefix) = &sess.ipv6prefix_string {
+            info["ueIpv6"] = prefix.clone().into();
+        }
+        put("pduSessionInfo", Some(info));
+    }
+    let subject = EventSubject {
+        supi: ue.map(|ue| ue.supi),
+        dnn: sess.full_dnn.clone().or_else(|| sess.dnn.clone()),
+        s_nssai: Some(sess.s_nssai.clone()),
+    };
+    Some((subject, extra))
+}
+
+/// The serving PLMN of an AM policy association, which has no PDU session.
+pub(crate) fn serving_plmn_of(ue: &PcfUeAm) -> (EventSubject, serde_json::Value) {
+    let plmn = &ue.guami.plmn_id;
+    let mut extra = serde_json::json!({
+        "supi": ue.supi,
+        "plmnId": { "mcc": plmn.mcc, "mnc": plmn.mnc },
+    });
+    if let Some(gpsi) = &ue.gpsi {
+        extra["gpsi"] = gpsi.clone().into();
+    }
+    let subject = EventSubject {
+        supi: Some(ue.supi.clone()),
+        ..Default::default()
+    };
+    (subject, extra)
+}
+
+/// End the subscriptions that are over, and send the PERIODIC reports that are due.
+pub(crate) fn run_timer_once() {
+    let ctx = pcf_self();
+    let due = match ctx.read() {
+        Ok(context) => {
+            let gone = context.event_subs_sweep();
+            if gone > 0 {
+                log::info!("Npcf_EventExposure: {gone} subscription(s) ended");
+            }
+            context.event_subs_periodic_due()
+        }
+        Err(_) => return,
+    };
+    for sub in due {
+        // A consumer that is slower than its period misses one; what it gets is current.
+        if crate::event_queue::is_sending(&sub.subscription_id) {
+            log::debug!(
+                "PcEvent subscription {}: a period skipped",
+                sub.subscription_id
+            );
+            continue;
+        }
+        let values = current_values(&sub);
+        if !values.is_empty() {
+            crate::event_queue::report(&sub, values);
+        }
+    }
+}
+
+/// `run_timer_once` each second, the unit of `repPeriod`.
+pub fn spawn_timer() -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async {
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(1));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            timer.tick().await;
+            run_timer_once();
+        }
     })
 }
 
@@ -199,18 +506,11 @@ pub async fn handle_create(request: &SbiRequest) -> SbiResponse {
     let Ok(context) = ctx.read() else {
         return SbiResponse::with_status(500);
     };
-    let Some(sub) = context.event_sub_add(
-        &parsed.notif_uri,
-        &parsed.notif_id,
-        parsed.event_subs,
-        parsed.filter_dnns,
-        parsed.group_id,
-        parsed.max_report_nbr,
-        parsed.raw.clone(),
+    let sub = context.event_sub_add(PcEventSubscription {
         owner,
-    ) else {
-        return SbiResponse::with_status(500);
-    };
+        ..parsed.sub
+    });
+    drop(context);
 
     log::info!(
         "Npcf_EventExposure subscription created (id={}, notifId={}, events={:?})",
@@ -219,13 +519,10 @@ pub async fn handle_create(request: &SbiRequest) -> SbiResponse {
         sub.event_subs
     );
 
-    // The created representation is what was received. `eventNotifs` is NOT
-    // added: it would be an immediate report, and all four reportable events are
-    // change/outcome events with no current-state form to report at create time,
-    // so emitting one would mean inventing an event that did not happen.
+    let answer = answer_with_first_report(&sub, parsed.immediate, parsed.in_the_answer);
     let location = format!("{SUBSCRIPTIONS_BASE}/{}", sub.subscription_id);
     SbiResponse::with_status(201)
-        .with_json_body(&sub.raw)
+        .with_json_body(&answer)
         .unwrap_or_else(|_| SbiResponse::with_status(201))
         .with_header("Location", &location)
 }
@@ -260,9 +557,8 @@ pub async fn handle_get(sub_id: &str, request: &SbiRequest) -> SbiResponse {
 /// replacement of the subscription, answering 200 with the updated resource.
 ///
 /// The pool id and `subscriptionId` are preserved so the resource URI stays
-/// valid; `reportCount` is preserved too, because a PUT modifies the
-/// subscription rather than starting a new one, so a consumer cannot reset its
-/// own `maxReportNbr` budget by re-PUTting the same document.
+/// valid; so is the number of reports sent, unless the limit changes, because a PUT
+/// modifies the subscription rather than starting a new one.
 pub async fn handle_update(sub_id: &str, request: &SbiRequest) -> SbiResponse {
     let ctx = pcf_self();
     let existing = ctx
@@ -294,16 +590,14 @@ pub async fn handle_update(sub_id: &str, request: &SbiRequest) -> SbiResponse {
     let updated = PcEventSubscription {
         id: existing.id,
         subscription_id: existing.subscription_id.clone(),
-        notif_uri: parsed.notif_uri,
-        notif_id: parsed.notif_id,
-        event_subs: parsed.event_subs,
-        filter_dnns: parsed.filter_dnns,
-        group_id: parsed.group_id,
-        max_report_nbr: parsed.max_report_nbr,
-        report_count: existing.report_count,
-        raw: parsed.raw.clone(),
+        // The same limit still counts from the first report; another one starts anew.
+        report_count: match parsed.sub.max_report_nbr == existing.max_report_nbr {
+            true => existing.report_count,
+            false => 0,
+        },
         // A replacement keeps its creator: a PUT is not a transfer.
         owner: existing.owner.clone(),
+        ..parsed.sub
     };
 
     let Ok(context) = ctx.read() else {
@@ -312,14 +606,16 @@ pub async fn handle_update(sub_id: &str, request: &SbiRequest) -> SbiResponse {
     if !context.event_sub_update(&updated) {
         return SbiResponse::with_status(500);
     }
+    drop(context);
 
     log::info!(
         "Npcf_EventExposure subscription {} updated (events={:?})",
         updated.subscription_id,
         updated.event_subs
     );
+    let answer = answer_with_first_report(&updated, parsed.immediate, parsed.in_the_answer);
     SbiResponse::with_status(200)
-        .with_json_body(&updated.raw)
+        .with_json_body(&answer)
         .unwrap_or_else(|_| SbiResponse::with_status(500))
 }
 
@@ -339,6 +635,7 @@ pub async fn handle_delete(sub_id: &str, request: &SbiRequest) -> SbiResponse {
     let removed = ctx.read().ok().and_then(|c| c.event_sub_remove(sub_id));
     match removed {
         Some(sub) => {
+            crate::event_queue::forget(sub_id);
             log::info!(
                 "Npcf_EventExposure subscription {} deleted",
                 sub.subscription_id
@@ -378,17 +675,12 @@ pub async fn route(parts: &[&str], method: &str, uri: &str, request: &SbiRequest
     }
 }
 
-/// Build a `PcEventExposureNotif` for one event (TS 29.523 §5.6.2.2).
+/// Build a `PcEventNotification` (TS 29.523 §5.6.2.8).
 ///
-/// `extra` carries the event-specific members of `PcEventNotification` — for
-/// example `accType`/`ratType` for `AC_TY_CH`, or `plmnId` for `PLMN_CH`. Only
-/// `event` and `timeStamp` are mandatory, and nothing is invented: a member the
-/// caller does not hold is simply absent.
-pub fn build_notification(
-    notif_id: &str,
-    event: &str,
-    extra: serde_json::Value,
-) -> serde_json::Value {
+/// `extra` carries the event-specific members — for example `accType`/`ratType` for
+/// `AC_TY_CH`, or `plmnId` for `PLMN_CH`. Only `event` and `timeStamp` are mandatory, and
+/// nothing is invented: a member the caller does not hold is simply absent.
+pub fn event_notification(event: &str, extra: serde_json::Value) -> serde_json::Value {
     let mut notif = serde_json::json!({
         "event": event,
         "timeStamp": epoch_to_rfc3339(now_secs()),
@@ -398,10 +690,7 @@ pub fn build_notification(
             obj.insert(k.clone(), v.clone());
         }
     }
-    serde_json::json!({
-        "notifId": notif_id,
-        "eventNotifs": [notif],
-    })
+    notif
 }
 
 #[cfg(test)]
@@ -417,25 +706,23 @@ mod tests {
     }
 
     #[test]
-    fn build_notification_carries_only_what_it_is_given() {
-        let n = build_notification("nid-1", "PLMN_CH", serde_json::json!({}));
-        assert_eq!(n["notifId"], "nid-1");
-        assert_eq!(n["eventNotifs"][0]["event"], "PLMN_CH");
-        assert!(n["eventNotifs"][0]["timeStamp"].is_string());
+    fn event_notification_carries_only_what_it_is_given() {
+        let n = event_notification("PLMN_CH", serde_json::json!({}));
+        assert_eq!(n["event"], "PLMN_CH");
+        assert!(n["timeStamp"].is_string());
         // Nothing fabricated: only the two mandatory members are present.
-        let obj = n["eventNotifs"][0].as_object().expect("object");
+        let obj = n.as_object().expect("object");
         assert_eq!(
             obj.len(),
             2,
             "an absent member must be omitted, never placeheld: {obj:?}"
         );
 
-        let n = build_notification(
-            "nid-2",
+        let n = event_notification(
             "AC_TY_CH",
             serde_json::json!({"accType": "NON_3GPP_ACCESS"}),
         );
-        assert_eq!(n["eventNotifs"][0]["accType"], "NON_3GPP_ACCESS");
+        assert_eq!(n["accType"], "NON_3GPP_ACCESS");
     }
 
     #[test]

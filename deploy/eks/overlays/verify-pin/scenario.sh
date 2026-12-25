@@ -9,6 +9,11 @@
 #                    over. A plain element without a heartbeat stays as it is.
 #   expiry    #3136  At its expiration time a PIN that is still valid is not active. It is
 #                    activated again with a new expiration time. One without is deleted.
+#   handover  #3368  The PEMC gives its role to a plain element that can take it. One that
+#                    cannot is refused, and so is a UE that does not manage the PIN.
+#   update    #3372  A gateway changes its address and keeps its role; another UE gets 403.
+#   server    #3373  An application server registers, and the owner of a PIN finds it by its
+#                    service. Another identity is refused, and it is gone at its time.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. The requests are sent in the pod of the PIN server.
@@ -16,7 +21,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="join gateway silent expiry"
+CASES="join gateway silent expiry handover update server"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 WAIT="${VERIFY_WAIT_S:-15}"
@@ -47,9 +52,9 @@ print("-" if v is None else str(v).lower() if isinstance(v, bool) else v)' "$1" 
 }
 want() { [[ "$1" == "$2" ]] || wrong+="; $3 gave '$1', want '$2'"; }
 pin() { ask "$1" POST pins "{\"ueId\":\"$1\",\"securityCredentials\":\"verify\"$2}" | field pinId; }
-# element CALLER PIN TYPE
+# element CALLER PIN TYPE [CAPABILITY]
 element() {
-  ask "$1" POST "pins/$2/elements" "{\"elementType\":\"$3\",\"ueIdentifier\":\"$1\",\"securityCredentials\":\"verify\",\"pineAddress\":\"192.0.2.7\",\"port\":7000}"
+  ask "$1" POST "pins/$2/elements" "{\"elementType\":\"$3\",\"ueIdentifier\":\"$1\",\"securityCredentials\":\"verify\",\"capabilities\":[\"${4:-}\"],\"pineAddress\":\"192.0.2.7\",\"port\":7000}"
 }
 of_pin() { ask "$1" GET "pins/$2" '{}' | field "$3"; }
 
@@ -117,6 +122,68 @@ expiry() {
   want "${a%% *} $(field active <<<"${a}")" "200 true" "the activation"
   (($(field expirationTime <<<"${a}") > at)) || wrong+="; the activated PIN has no new time"
   seen="a valid PIN is not active after its time and is activated again, another one is deleted"
+}
+
+handover() {
+  local owner="verify-${RUN}-handover" p first able plain a
+  p="$(pin "${owner}" ',"allowedUeIds":["verify-friend"]')"
+  first="$(element "${owner}" "${p}" MANAGEMENT | field elementId)"
+  able="$(element verify-friend "${p}" ELEMENT PEMC | field elementId)"
+  plain="$(element "${owner}" "${p}" ELEMENT | field elementId)"
+  # give CALLER REQUESTER SUCCESSOR
+  give() {
+    ask "$1" POST "pins/${p}/configuration" "{\"requesterPineId\":\"$2\",\"authorizationType\":\"PEMC_ROLE_CHANGE\",\"predecessorPineId\":\"${first}\",\"successorPineId\":\"$3\"}"
+  }
+  a="$(give verify-friend "${able}" "${able}")"
+  want "${a%% *}" 403 "a UE that takes the role itself"
+  a="$(give "${owner}" "${first}" "${plain}")"
+  want "${a%% *} $(field cause <<<"${a}")" "409 NO_SUCCESSOR" "an element that cannot manage"
+  want "$(of_pin "${owner}" "${p}" primaryPemcId)" "${first}" "the primary PEMC after the refusals"
+  a="$(give "${owner}" "${first}" "${able}")"
+  want "${a%% *} $(field successorPineId <<<"${a}")" "200 ${able}" "the hand-over"
+  want "$(of_pin "${owner}" "${p}" primaryPemcId)" "${able}" "the primary PEMC after the hand-over"
+  seen="a plain element that can manage the PIN is its PEMC on request, others are refused"
+}
+
+update() {
+  local owner="verify-${RUN}-update" p gate a
+  p="$(pin "${owner}" ',"allowedUeIds":["verify-friend"]')"
+  gate="$(element "${owner}" "${p}" GATEWAY | field elementId)"
+  a="$(ask verify-friend PATCH "pins/${p}/elements/${gate}" '{"port":5999}')"
+  want "${a%% *} $(field cause <<<"${a}")" "403 PEMC_REQUIRES_OWNER" "an update by another UE"
+  a="$(ask "${owner}" PATCH "pins/${p}/elements/${gate}" '{"pineAddress":"192.0.2.99","port":5998}')"
+  want "${a%% *}" 200 "the update"
+  a="$(ask "${owner}" GET "pins/${p}/elements/${gate}" '{}')"
+  want "$(field pineAddress <<<"${a}") $(field port <<<"${a}")" "192.0.2.99 5998" "the address after it"
+  want "$(of_pin "${owner}" "${p}" defaultPegcId)" "${gate}" "the default gateway after it"
+  seen="a gateway has its new address and is still the default, another UE cannot change it"
+}
+
+server() {
+  local owner="verify-${RUN}-server" service="verify-${RUN}" a at i
+  pin "${owner}" '' >/dev/null
+  # offer CALLER: register the service
+  offer() {
+    ask "$1" POST application-servers "{\"asId\":\"$1\",\"serviceId\":\"${service}\",\"connectivityInfo\":\"192.0.2.20\",\"expirationTime\":${at}}"
+  }
+  at=$(($("${K[@]}" exec deploy/pin -c pin -- date +%s </dev/null) + 8))
+  a="$(offer "${owner}")"
+  want "${a%% *} $(field cause <<<"${a}")" "403 AS_NOT_ALLOWED" "a server that is not named"
+  a="$(offer verify-as)"
+  want "${a%% *}" 201 "the registration"
+  a="$(ask verify-stranger GET "application-servers?service-id=${service}" '{}')"
+  want "${a%% *}" 403 "a discovery by a UE without a PIN"
+  a="$(ask "${owner}" GET "application-servers?service-id=${service}" '{}')"
+  want "${a%% *} $(grep -o '192\.0\.2\.20' <<<"${a}")" "200 192.0.2.20" "the discovery"
+  a="$(ask "${owner}" GET "application-servers?service-id=${service}-other" '{}')"
+  want "${a%% *}" 404 "the discovery of another service"
+  for ((i = 0; i < WAIT; i++)); do
+    a="$(ask "${owner}" GET "application-servers?service-id=${service}" '{}')"
+    [[ "${a%% *}" == 200 ]] || break
+    sleep 1
+  done
+  want "${a%% *}" 404 "the discovery after its time"
+  seen="a named server registers and is found by its service until its time ends"
 }
 
 "${K[@]}" rollout status deployment/pin --timeout=180s >/dev/null || die "pin did not become ready"
