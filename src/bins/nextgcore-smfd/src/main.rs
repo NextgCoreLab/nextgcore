@@ -2231,10 +2231,12 @@ const SMF_SERVICES: &[(nextgcore_sbi::types::SbiServiceType, &[&str])] = &[
     // `nfServices[].serviceName`, so no consumer could find it. The DCCF selects
     // an event-exposure producer by matching `serviceName` against
     // `eventexposure`/`evts` (`dccfd/src/coordination.rs`), so an unadvertised
-    // `nsmf-event-exposure` made this SMF invisible to data collection.
+    // `nsmf-event-exposure` made this SMF invisible to data collection. The UDM is a
+    // consumer too (TS 29.508 Table 4.2.1-1), and looks up here that a caller which
+    // registers a session is an SMF.
     (
         nextgcore_sbi::types::SbiServiceType::NsmfEventExposure,
-        &["NWDAF", "DCCF", "NEF", "PCF", "AF", "SCP"],
+        &["NWDAF", "DCCF", "NEF", "PCF", "AF", "UDM", "SCP"],
     ),
 ];
 
@@ -19330,6 +19332,8 @@ mod tests {
             .collect();
         assert!(nf_level.contains(&"AMF"), "{nf_level:?}");
         assert!(nf_level.contains(&"DCCF"), "{nf_level:?}");
+        // The UDM finds the SMF that registers a session (#2775).
+        assert!(nf_level.contains(&"UDM"), "{nf_level:?}");
     }
 
     /// #392: the typed self instance and the registered profile advertise the SAME

@@ -276,6 +276,8 @@ async fn an_ipv6_session_is_found_by_its_prefix_2869() {
     let by_v4 = found("ipv4Addr", "10.28.69.2").await;
     assert_eq!(by_v4, found("ipv6Prefix", "2001:db8:2869:2::/64").await);
 
+    // The BSF can have the binding a moment before the PCF knows its ID.
+    assert!(soon(|| binding_of(&dual).is_some()).await);
     // The IPv4 address is released: the binding stays, with the prefix.
     update(&dual, json!({"relIpv4Address": "10.28.69.2"})).await;
     let held = binding_of(&dual);
