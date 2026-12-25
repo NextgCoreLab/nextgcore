@@ -74,7 +74,9 @@ async fn every_request_before_the_store_is_open_is_a_503_2964() {
     let store = down_port();
     let db_uri = format!("db_uri: mongodb://127.0.0.1:{}/nextgcore\n", store.port());
     let (nrf, asked, udrd) = udrd_with("udrd-1534", db_uri).await;
-    let sbi = SbiClient::new(SbiClientConfig::new("127.0.0.1", udrd.port()));
+    // Every request is to reach the UDR, also after its first 503 (#2922).
+    let sbi =
+        SbiClient::new(SbiClientConfig::new("127.0.0.1", udrd.port())).without_overload_shedding();
     let supi = "imsi-001010000001534";
     for path in [
         format!(
