@@ -2830,7 +2830,6 @@ pub fn build_release_command(psi: u8, pti: u8, cause_5gsm: u8) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    /// #1188, TS 24.501 §6.4.1.4.1: when the reject carries a Back-off timer.
     /// Only a request that was not sent counts as "not counted at the NSACF".
     #[test]
     fn an_admission_an_scp_did_not_deliver_may_be_counted_2931() {
@@ -2850,6 +2849,7 @@ mod tests {
         }
     }
 
+    /// #1188, TS 24.501 §6.4.1.4.1: when the reject carries a Back-off timer.
     #[test]
     fn the_back_off_timer_is_left_out_where_the_spec_forbids_it() {
         let hpa = RejectTo {
