@@ -32,8 +32,10 @@
 #                             the UE, and the next Service Request restores the session.
 #   ran-refusal        #2663  The gNB refuses a modification: the UPF gets the QoS of before, and
 #                             the UE's command is not sent again.
-#   pcc-gate           #2877  A PCC rule with a closed downlink gate is closed at the UPF, and
+#   pcc-gate           #2877  A PCC rule with closed gates is closed at the UPF, and
 #                      #3155  opened again. The PCF hears of each rule that it asked about.
+#   uplink-rule        #2665  A PCC rule for what the UE sends has an uplink PDR, on the F-TEID of
+#                             the session, from the start or by a later decision.
 #   iupf-unanswered    #3229  The answer of the I-UPF is lost: the session goes through the PSA, and
 #                             the I-UPF keeps no session of it.
 #   limits             #3258  global.max.ue is 2: 1100 UEs one after the other get a session, and a
@@ -60,8 +62,8 @@ set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
 CASES="upf-away silent-upf stray-complete pcf-ends second-create no-supi event-targets events subscription"
-CASES+=" admission up-security modification failed-activation ran-refusal pcc-gate iupf-unanswered limits older-upf"
-CASES+=" two-pcfs state-file"
+CASES+=" admission up-security modification failed-activation ran-refusal pcc-gate uplink-rule iupf-unanswered limits"
+CASES+=" older-upf two-pcfs state-file"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

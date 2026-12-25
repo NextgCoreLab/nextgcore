@@ -1,4 +1,4 @@
-//! PCC rules with a closed gate (#2877), and the report that the resources of a rule
+//! PCC rules with a closed gate (#2877) and with an uplink (#2665), and the report that the resources of a rule
 //! are allocated (#3155).
 
 use super::*;
@@ -180,10 +180,11 @@ async fn the_gate_of_a_rule_follows_the_pcf_2877() {
     rig.pcf.stop().await.ok();
 }
 
-/// #2877: the uplink gate cannot be closed yet. The rule is reported once, its downlink
-/// is dropped, and it is still held.
+/// #2877: a session with no recorded uplink F-TEID (from an older snapshot) cannot have
+/// its uplink gate closed. The rule is reported once, its downlink is dropped, and it is
+/// still held.
 #[tokio::test]
-async fn a_closed_uplink_gate_is_reported_and_the_downlink_closed_2877() {
+async fn a_closed_uplink_gate_is_reported_without_the_uplink_f_teid_2877() {
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
     let rig = Rig::new(42, 0).await;
@@ -203,6 +204,141 @@ async fn a_closed_uplink_gate_is_reported_and_the_downlink_closed_2877() {
     assert_eq!(gates(&n4, n4_build::pfcp_ie::CREATE_QER), [(0x201, 0)]);
     assert_eq!(rig.binding().pcc_sdf.len(), 2);
     rig.pcf.stop().await.ok();
+}
+
+/// The PDI and the (FAR IDs, QER IDs) of the Create PDR of `pdr_id` in `body`, if any.
+fn created_pdr(body: &[u8], pdr_id: u16) -> Option<(Vec<(u16, Vec<u8>)>, Vec<u32>, Vec<u32>)> {
+    use n4_build::pfcp_ie::{CREATE_PDR, FAR_ID, PDI, PDR_ID, QER_ID};
+    let ies = flat_ies(body)
+        .into_iter()
+        .filter(|(t, _)| *t == CREATE_PDR)
+        .map(|(_, v)| flat_ies(&v))
+        .find(|ies| ies.contains(&(PDR_ID, pdr_id.to_be_bytes().to_vec())))?;
+    let ids = |ie: u16| -> Vec<u32> {
+        ies.iter()
+            .filter(|(t, _)| *t == ie)
+            .map(|(_, v)| u32::from_be_bytes(v[..4].try_into().unwrap()))
+            .collect()
+    };
+    let pdi = ies.iter().find(|(t, _)| *t == PDI).expect("PDI");
+    Some((flat_ies(&pdi.1), ids(FAR_ID), ids(QER_ID)))
+}
+
+/// #2665, #2877, over the UpdateNotify path: a rule with an uplink part gets a UL PDR on the
+/// session's own uplink F-TEID, and a closed uplink gate closes it at the rule's QER, with no
+/// report. Behind an I-UPF the F-TEID is the PSA's, not the one the NG-RAN has. The uplink
+/// PDR goes with the rule.
+#[tokio::test]
+async fn the_uplink_of_a_rule_is_enforced_2665() {
+    use n4_build::pfcp_ie::{
+        CREATE_QER, F_TEID, QFI, REMOVE_PDR, SDF_FILTER, SOURCE_INTERFACE, TGPP_INTERFACE_TYPE,
+        UPDATE_QER,
+    };
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let rig = Rig::new(45, 0).await;
+    let n3 = (0x2665_u32, [10, 0, 0, 1]);
+    {
+        let ctx = smf_self();
+        let ctx = ctx.read().unwrap();
+        let mut endpoints = ctx.upf_ul_endpoints.write().unwrap();
+        endpoints.insert(rig.reference.clone(), n3);
+    }
+    let f_teid =
+        |(teid, addr): (u32, [u8; 4])| [&[0x01][..], &teid.to_be_bytes()[..], &addr[..]].concat();
+    let member = |pdi: &[(u16, Vec<u8>)], ie: u16| {
+        let found = pdi.iter().find(|(t, _)| *t == ie);
+        found.map(|(_, v)| v.clone())
+    };
+
+    let (code, _, n4) = rig
+        .notify(rule("A", 101, VIDEO, "BIDIRECTIONAL", "DISABLED"))
+        .await;
+    assert_eq!((code, gates(&n4, CREATE_QER)), (204, vec![(0x200, 5)]));
+    assert!(created_pdr(&n4, 0x200).is_some(), "the DL PDR");
+    let (pdi, fars, qers) = created_pdr(&n4, 0x400).expect("the UL PDR");
+    assert_eq!((fars, qers), (vec![1], vec![0x200, 1]));
+    assert_eq!(member(&pdi, SOURCE_INTERFACE), Some(vec![0]));
+    assert_eq!(member(&pdi, F_TEID), Some(f_teid(n3)));
+    assert_eq!(member(&pdi, QFI), Some(vec![rig.binding().qfi]));
+    assert_eq!(member(&pdi, TGPP_INTERFACE_TYPE), None);
+    let filter = member(&pdi, SDF_FILTER).expect("SDF Filter");
+    assert_eq!(&filter[4..], VIDEO.as_bytes());
+
+    let status = |s: &str| json!({ "traffContDecs": { "t-A": { "flowStatus": s } } });
+    let (code, _, n4) = rig.notify(status("ENABLED-DOWNLINK")).await;
+    assert_eq!((code, gates(&n4, UPDATE_QER)), (204, vec![(0x200, 4)]));
+    assert!(created_pdr(&n4, 0x400).is_none(), "the PDR stays");
+
+    let psa_ul = (0x7777_u32, [10, 9, 0, 1]);
+    let smf_seid = smf_n4_seid_for(&rig.reference);
+    let leg = iupf::IupfLeg {
+        smf_seid: iupf::leg_seid(smf_seid),
+        upf_seid: 9,
+        n3,
+        n9: (0x99, [10, 9, 0, 2]),
+        psa_ul,
+        dl_tunnel: None,
+        idle_action: None,
+    };
+    {
+        let ctx = smf_self();
+        let ctx = ctx.read().unwrap();
+        ctx.iupf_legs.write().unwrap().insert(smf_seid, leg);
+    }
+    let (code, _, n4) = rig
+        .notify(rule("B", 102, VIDEO, "UPLINK", "DISABLED"))
+        .await;
+    {
+        let ctx = smf_self();
+        let ctx = ctx.read().unwrap();
+        ctx.iupf_legs.write().unwrap().remove(&smf_seid);
+    }
+    assert_eq!((code, gates(&n4, CREATE_QER)), (204, vec![(0x201, 4)]));
+    let (pdi, ..) = created_pdr(&n4, 0x401).expect("the UL PDR");
+    assert_eq!(member(&pdi, F_TEID), Some(f_teid(psa_ul)));
+    assert_eq!(member(&pdi, TGPP_INTERFACE_TYPE), Some(vec![15]));
+
+    let (code, _, n4) = rig.notify(json!({ "pccRules": { "A": null } })).await;
+    assert_eq!(code, 204);
+    assert_eq!(removed_ids_2315(&n4, REMOVE_PDR), [0x200, 0x400]);
+    rig.pcf.stop().await.ok();
+}
+
+/// #2665: the create answer's uplink PDRs share the F-TEID the UPF chooses with PDR 1, by a
+/// CHOOSE ID (TS 29.244 §5.5.3, §8.2.3: V4, CH, CHID). Without one PDR 1 asks alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_establishment_shares_the_uplink_f_teid_2665() {
+    use n4_build::pfcp_ie::F_TEID;
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let _sdf = pcc_sdf::EnforcementForTest::on();
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    for (direction, supi, psi, choose) in [
+        ("BIDIRECTIONAL", "imsi-001010000026651", 6, vec![0x0d, 1]),
+        ("DOWNLINK", "imsi-001010000026652", 7, vec![0x05]),
+    ] {
+        let mut answer = pcfd_session_2315(5).0;
+        policy::merge_patch(
+            &mut answer,
+            &rule("A", 101, VIDEO, direction, "ENABLED-DOWNLINK"),
+        );
+        let (body, reference) = established_with_2315(answer, supi, psi).await;
+        let f_teid = |id: u16| {
+            let (pdi, ..) = created_pdr(&body, id)?;
+            pdi.into_iter().find(|(t, _)| *t == F_TEID).map(|(_, v)| v)
+        };
+        assert_eq!(f_teid(1), Some(choose.clone()), "{direction}");
+        assert_eq!(
+            f_teid(0x400),
+            (direction != "DOWNLINK").then_some(choose),
+            "{direction}"
+        );
+        cancel_gsm_timer_for_test(&reference);
+        forget_seeded_session(&reference);
+    }
 }
 
 /// #2663: the NG-RAN refuses a new default 5QI. A rule that is on the default flow only

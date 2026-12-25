@@ -83,10 +83,16 @@ ran-refusal now before=50/100 during=10/20 refused=200 after=50/100 commands=1
 ran-refusal before before=50/100 during=10/20 refused=200 after=10/20 commands=2
 pcc-gate now status=DISABLED direction=DOWNLINK notify=204 answer=none gates=512-1,512-0 pcf=SUCC_RES_ALLO+ACTIVE::p1
 pcc-gate now status=ENABLED direction=DOWNLINK notify=204 answer=none gates=512-0,512-0 pcf=SUCC_RES_ALLO+ACTIVE::p1
-pcc-gate now status=DISABLED direction=BIDIRECTIONAL notify=200 answer=INACTIVE:NF_MAL gates=512-1,512-0 pcf=none
-pcc-gate before status=DISABLED direction=DOWNLINK notify=200 answer=INACTIVE:NF_MAL gates= pcf=none
-pcc-gate before status=ENABLED direction=DOWNLINK notify=204 answer=none gates=512-0,512-0 pcf=none
-pcc-gate before status=DISABLED direction=BIDIRECTIONAL notify=200 answer=ACTIVE:NF_MAL gates=512-0,512-0 pcf=none
+pcc-gate now status=DISABLED direction=BIDIRECTIONAL notify=204 answer=none gates=512-5,512-0,1024-5,1024-0 pcf=SUCC_RES_ALLO+ACTIVE::p1
+pcc-gate before status=DISABLED direction=DOWNLINK notify=204 answer=none gates=512-1,512-0 pcf=SUCC_RES_ALLO+ACTIVE::p1
+pcc-gate before status=ENABLED direction=DOWNLINK notify=204 answer=none gates=512-0,512-0 pcf=SUCC_RES_ALLO+ACTIVE::p1
+pcc-gate before status=DISABLED direction=BIDIRECTIONAL notify=200 answer=INACTIVE:NF_MAL gates=512-1,512-0 pcf=none
+uplink-rule now create=201/EST-ACCEPT session=0d01 uplink=0d01-512:2/100-1:50/100
+uplink-rule now notify=204 uplink=n3-513:2/100-1:50/100
+uplink-rule now removed=204 uplink=1025
+uplink-rule before create=201/EST-ACCEPT session=05 uplink=none
+uplink-rule before notify=204 uplink=none
+uplink-rule before removed=204 uplink=
 iupf-unanswered now create=201/EST-ACCEPT after=12 n3=psa iupf=2 gauges=1/1/0
 iupf-unanswered now iupf=1 psa=2 gauges=0/0/0
 iupf-unanswered now next=201/EST-ACCEPT n3=iupf iupf=2
