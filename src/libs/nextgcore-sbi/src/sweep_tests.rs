@@ -461,18 +461,6 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         ONE_PEER,
     ),
     (
-        "nextgcore-eesd/src/ecs_registration.rs",
-        "refresh_once",
-        1,
-        ONE_PEER,
-    ),
-    (
-        "nextgcore-eesd/src/ecs_registration.rs",
-        "spawn_refresh",
-        1,
-        TIMER,
-    ),
-    (
         "nextgcore-eesd/src/main.rs",
         "spawn_lifecycle_sweep",
         1,

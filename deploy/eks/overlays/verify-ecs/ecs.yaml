@@ -1,0 +1,143 @@
+# The ECS and the EES of verify-ecs, in one pod and on its loopback only. Both follow the
+# production profile: the ECS knows a caller by its client certificate. The EES has the one
+# certificate of nf-identities.txt whose NF type is EES.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ecs-verify-config
+data:
+  ecs.yaml: |
+    ees:
+      ecs:
+        data_networks:
+          - dnn: edge
+            snssai: {sst: 1, sd: "000001"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ecs
+  labels:
+    app.kubernetes.io/name: ecs
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ecs
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ecs
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      # The name in the ECS's certificate.
+      hostAliases:
+        - ip: 127.0.0.1
+          hostnames: [ees]
+      # #1617: the nf-tls files are group fsGroup, mode 0440, so the NF reads its key as
+      # the image's non-root user.
+      securityContext:
+        fsGroup: 999
+      containers:
+        - name: ecs
+          image: nextgcore-rust/ees:latest
+          imagePullPolicy: IfNotPresent
+          # Later than the five attempts that an EES made before #3040.
+          command: ["sh", "-c", "sleep 20; exec nf-binary \"$@\"", "ecs"]
+          args: ["-c", "/etc/verify/ecs.yaml", "--sbi-addr", "127.0.0.1", "--sbi-port", "7831"]
+          env:
+            - name: ECS_ROLE
+              value: "1"
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "production"
+            - name: NEXTGCORE_SBI_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_SBI_TLS_CERT
+              value: /etc/nextgcore/certs/ees.crt
+            - name: NEXTGCORE_SBI_TLS_KEY
+              value: /etc/nextgcore/certs/ees.key
+            - name: NEXTGCORE_SBI_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/ees.crt
+            - name: NEXTGCORE_SBI_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/ees.key
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: ecs-tls
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+            - name: config
+              mountPath: /etc/verify
+              readOnly: true
+        - name: ees
+          image: nextgcore-rust/ees:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-c"
+            - "/nonexistent"
+            - "--sbi-addr"
+            - "127.0.0.1"
+            - "--sbi-port"
+            - "7832"
+            - "--ees-id"
+            - "ees-verify"
+            - "--ecs-uri"
+            - "https://ees:7831"
+          env:
+            - name: EES_METRICS_PORT
+              value: "7833"
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "production"
+            - name: NEXTGCORE_SBI_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_SBI_TLS_CERT
+              value: /etc/nextgcore/certs/ees-standin.crt
+            - name: NEXTGCORE_SBI_TLS_KEY
+              value: /etc/nextgcore/certs/ees-standin.key
+            - name: NEXTGCORE_SBI_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/ees-standin.crt
+            - name: NEXTGCORE_SBI_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/ees-standin.key
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: ees-tls
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: ecs-verify-config
+        - name: ecs-tls
+          secret:
+            secretName: nf-tls-ees
+            defaultMode: 0440
+        - name: ees-tls
+          secret:
+            secretName: nf-tls-ees-standin
+            defaultMode: 0440
