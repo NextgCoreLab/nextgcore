@@ -2087,7 +2087,7 @@ pub async fn handle_am_policy_update(pol_asso_id: &str, request: &SbiRequest) ->
     if let Some((mcc, mnc)) = plmn_changed {
         log::debug!("AM Policy {pol_asso_id}: the serving PLMN is now {mcc}/{mnc}");
         let (subject, extra) = crate::npcf_eventexposure::serving_plmn_of(&updated);
-        sbi_path::pcf_report_pc_event("PLMN_CH", &subject, extra).await;
+        sbi_path::pcf_report_pc_event("PLMN_CH", &subject, extra);
     }
 
     // The 200 response schema is PolicyUpdate, not PolicyAssociation: it carries
@@ -3045,7 +3045,7 @@ pub async fn handle_ue_policy_n1_notify(pol_asso_id: &str, request: &SbiRequest)
             supi,
             ..Default::default()
         };
-        sbi_path::pcf_report_pc_event(event, &subject, extra).await;
+        sbi_path::pcf_report_pc_event(event, &subject, extra);
     }
 
     // Consumer callbacks acknowledge with 204 No Content (TS 29.518 §5.2.2.4).
@@ -4680,7 +4680,7 @@ pub async fn handle_sm_policy_update_notify(
                                 extra[member] = v.clone();
                             }
                         }
-                        sbi_path::pcf_report_pc_event("AC_TY_CH", &subject, extra).await;
+                        sbi_path::pcf_report_pc_event("AC_TY_CH", &subject, extra);
                     }
                 }
             }
@@ -11838,7 +11838,9 @@ mod tests {
         assert_eq!(body["termCause"], "PDU_SESSION_TERMINATION");
         assert_eq!(
             body["resUri"],
-            format!("/npcf-policyauthorization/v1/app-sessions/{app_session_id}")
+            sbi_path::pcf_resource_uri(&format!(
+                "/npcf-policyauthorization/v1/app-sessions/{app_session_id}"
+            ))
         );
         assert!(
             crate::sbi_path::BSF_DEREGISTRATIONS_FOR_TEST
@@ -12352,7 +12354,9 @@ mod tests {
         assert_eq!(body["termCause"], "PDU_SESSION_TERMINATION", "{body}");
         assert_eq!(
             body["resUri"],
-            format!("/npcf-policyauthorization/v1/app-sessions/{app_session_id}"),
+            sbi_path::pcf_resource_uri(&format!(
+                "/npcf-policyauthorization/v1/app-sessions/{app_session_id}"
+            )),
             "{body}"
         );
 

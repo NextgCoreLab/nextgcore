@@ -547,6 +547,8 @@ sub case_af_events {
     show(lost => $status, event => $told);
     ($status, $told) = $event->('accessType', { repPolicyCtrlReqTriggers => ['AC_TY_CH'], accessType => 'NON_3GPP_ACCESS' });
     show(wifi => $status, event => $told);
+    my $subscription = (seen('af', qr/./))[-1];
+    show(names => $subscription ? $subscription->{json}{evSubsUri} =~ m{^http://[^/]+/npcf-policyauthorization/} ? 'uri' : 'path' : 'none');
 }
 
 sub case_pc_events {
@@ -574,6 +576,11 @@ sub case_pc_events {
     show(once => $there->($once));
     run(6);
     show(after => $there->($soon));
+    role(silent => sub { return });
+    $subscribe->("silent-$_", {}, notifUri => at('silent') . '/x') for 1, 2;
+    my $since = now;
+    my $status = $access->('NON_3GPP_ACCESS')->{status};
+    show(silent_consumers => $status, waits => now() - $since < 2 ? 0 : 1);
 }
 
 sub case_ue_qos {

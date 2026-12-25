@@ -28,9 +28,11 @@ af-events subscribe=201 plmn=001-01
 af-events media=DISABLED rtcp=ENABLED qnc=1
 af-events lost=200 event=QOS_NOTIF/NOT_GUARANTEED
 af-events wifi=200 event=ACCESS_TYPE_CHANGE/NON_3GPP_ACCESS
+af-events names=uri
 pc-events past=400/OPTIONAL_IE_INCORRECT group=400/OPTIONAL_IE_INCORRECT
 pc-events features=100 first=3GPP_ACCESS
 pc-events before=200
 pc-events first=2 once=1 other_slice=0
 pc-events once=404
 pc-events after=404
+pc-events silent_consumers=200 waits=0

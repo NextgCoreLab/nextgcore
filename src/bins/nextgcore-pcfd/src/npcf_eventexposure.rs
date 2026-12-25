@@ -349,8 +349,7 @@ fn answer_with_first_report(
             answer["eventNotifs"] = values.into();
         }
     } else {
-        let sub = sub.clone();
-        tokio::spawn(async move { crate::sbi_path::send_pc_event_report(&sub, values).await });
+        crate::event_queue::report(sub, values);
     }
     answer
 }
@@ -461,7 +460,7 @@ pub(crate) fn run_timer_once() {
     for sub in due {
         let values = current_values(&sub);
         if !values.is_empty() {
-            tokio::spawn(async move { crate::sbi_path::send_pc_event_report(&sub, values).await });
+            crate::event_queue::report(&sub, values);
         }
     }
 }
@@ -628,6 +627,7 @@ pub async fn handle_delete(sub_id: &str, request: &SbiRequest) -> SbiResponse {
     let removed = ctx.read().ok().and_then(|c| c.event_sub_remove(sub_id));
     match removed {
         Some(sub) => {
+            crate::event_queue::forget(sub_id);
             log::info!(
                 "Npcf_EventExposure subscription {} deleted",
                 sub.subscription_id

@@ -23,9 +23,11 @@
 #   af-events       #2843, #2875, #2876  The gate an AF closes is closed in what the SMF gets, not for
 #                                 RTCP. The AF learns of a rate that is not kept, of the serving
 #                                 network and of the access type.
+#                   #2872         The notification has the complete URI of the subscription.
 #   pc-events       #2865, #2866  A consumer of policy control events gets the current value at once,
 #                                 one report when it asks for one, none for another slice, and none
 #                                 after the end it set. What the PCF does not serve is refused.
+#                   #2868         Consumers that do not answer do not delay the answer to the SMF.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.

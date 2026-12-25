@@ -188,7 +188,7 @@ async fn a_filter_lets_only_its_sessions_through_2865() {
     ] {
         rig.subscribe(id, &["PLMN_CH"], filter).await;
     }
-    sbi_path::pcf_report_pc_event("PLMN_CH", &ue, json!({ "supi": A })).await;
+    sbi_path::pcf_report_pc_event("PLMN_CH", &ue, json!({ "supi": A }));
     assert_eq!(rig.heard("plmn", 1).await.len(), 1);
     assert_eq!(rig.heard("plmn-slice", 0).await.len(), 0);
     rig.server.stop().await.ok();
@@ -337,15 +337,24 @@ async fn a_subscription_ends_2866() {
     };
     let ue = Default::default();
     let event = || sbi_path::pcf_report_pc_event("PLMN_CH", &ue, json!({ "supi": A }));
-    tokio::join!(event(), event());
+    std::thread::scope(|s| {
+        let runtime = tokio::runtime::Handle::current();
+        for _ in 0..2 {
+            let runtime = runtime.clone();
+            s.spawn(move || {
+                let _entered = runtime.enter();
+                event()
+            });
+        }
+    });
     assert_eq!(there().await, [404, 404, 200]);
-    event().await;
+    event();
     for (id, n) in [("once", 1), ("twice", 2), ("soon", 3)] {
         assert_eq!(rig.heard(id, n).await.len(), n, "{id}");
     }
     tokio::time::sleep(Duration::from_millis(2100)).await;
     assert_eq!(there().await, [404, 404, 404]);
-    event().await;
+    event();
     assert_eq!(rig.heard("soon", 3).await.len(), 3);
     let held = || pcf_self().read().unwrap().event_sub_count();
     let before = held();
@@ -413,4 +422,86 @@ fn a_sample_is_a_part_of_the_ues_2866() {
     assert_eq!(some, sample("a", 25));
     assert_ne!(some, sample("b", 25));
     assert_eq!(sample("a", 100).len(), 1000);
+}
+
+/// #2868: two consumers that never answer delay neither the answer to the SMF nor the reports
+/// of others, and what waits for one is bounded and sent in the order of the events.
+/// #2867: the report has the form of TS 29.523, with and without an SD.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)]
+async fn a_dead_consumer_delays_nobody_2868() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rig = Rig::new().await;
+    // It accepts connections and says nothing.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = format!("http://{}/events", silent.local_addr().unwrap());
+    let mut uris = Vec::new();
+    for id in ["dead-1", "dead-2"] {
+        let more = json!({ "notifUri": dead, "filterDnns": ["dead-2868"] });
+        uris.push(rig.subscribe(id, &["AC_TY_CH"], more).await.1);
+    }
+    let filter = json!({ "filterDnns": ["dead-2868"] });
+    rig.subscribe("alive", &["AC_TY_CH"], filter).await;
+    let id = session(A, 5, "dead-2868", json!({ "sst": 5 })).await;
+    let start = std::time::Instant::now();
+    for access in ["NON_3GPP_ACCESS", "3GPP_ACCESS", "NON_3GPP_ACCESS"] {
+        moves_to(&id, access).await;
+    }
+    let heard = rig.heard("alive", 3).await;
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    let notifs: Vec<_> = heard.iter().map(|n| &n["eventNotifs"][0]).collect();
+    let access: Vec<_> = notifs
+        .iter()
+        .map(|n| n["accType"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        access,
+        ["NON_3GPP_ACCESS", "3GPP_ACCESS", "NON_3GPP_ACCESS"]
+    );
+    assert_eq!(notifs[0]["supi"], A);
+    let info = json!({ "dnn": "dead-2868", "snssai": { "sst": 5 }, "ueIpv4": "10.65.0.5" });
+    assert_eq!(notifs[0]["pduSessionInfo"], info);
+
+    let dead = uris[0].rsplit('/').next().unwrap();
+    let sub = pcf_self()
+        .read()
+        .unwrap()
+        .event_sub_find_by_subscription_id(dead)
+        .unwrap();
+    for _ in 0..400 {
+        assert!(crate::event_queue::report(&sub, vec![json!({})]));
+    }
+    assert_eq!(crate::event_queue::waiting(dead), 256);
+    // What a consumer gave up is not sent any more.
+    assert_eq!(call("DELETE", &uris[0], Value::Null).await.0, 204);
+    assert_eq!(crate::event_queue::waiting(dead), 0);
+    call("DELETE", &uris[1], Value::Null).await;
+    rig.server.stop().await.ok();
+}
+
+/// #2872: a notification to an AF names the resource by its complete URI.
+#[test]
+fn an_af_notification_has_a_complete_uri_2872() {
+    let _ = sbi_path::pcf_self_info_set(sbi_path::PcfSelfInfo {
+        sbi_addr: "127.0.0.1".into(),
+        sbi_port: 7777,
+        fqdn: None,
+        nf_instance_id: "11111111-1877-4000-8000-0000000000f1".into(),
+    });
+    let sessions = "/npcf-policyauthorization/v1/app-sessions";
+    let uri = crate::qos_mon::af_notification("a-1", &[])["evSubsUri"].clone();
+    let root = uri
+        .as_str()
+        .unwrap()
+        .strip_suffix(&format!("{sessions}/a-1/events-subscription"));
+    let root = root.unwrap_or_else(|| panic!("{uri}"));
+    assert!(root.starts_with("http") && root.contains("://"), "{uri}");
+    let session = sbi_path::pcf_resource_uri(&format!("{sessions}/a-1"));
+    assert_eq!(session, format!("{root}{sessions}/a-1"));
 }

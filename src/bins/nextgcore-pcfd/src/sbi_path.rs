@@ -317,56 +317,25 @@ pub async fn pcf_sbi_open(config: Option<SbiServerConfig>) -> Result<(), String>
 /// nothing is invented for members it does not. `subject` is matched against the filters
 /// of each subscription.
 ///
-/// Returns how many subscriptions were notified. Best-effort per subscriber, in
-/// the same spirit as the other notify paths here: a consumer that is down must
-/// not fail the policy operation that produced the event.
-pub async fn pcf_report_pc_event(
+/// Returns for how many subscriptions there is a report. It is only queued here: the policy
+/// operation that produced the event does not wait for a consumer (#2868).
+pub fn pcf_report_pc_event(
     event: &str,
     subject: &crate::context::EventSubject,
     extra: serde_json::Value,
 ) -> usize {
-    // Collected (and cloned) before any await: the context guard is a std
-    // RwLock guard and must not be held across an await point.
     let subs = match crate::context::pcf_self().read() {
         Ok(context) => context.event_subs_wanting(event, subject),
         Err(_) => return 0,
     };
-    let mut delivered = 0usize;
-    for sub in subs {
-        let notif = crate::npcf_eventexposure::event_notification(event, extra.clone());
-        if send_pc_event_report(&sub, vec![notif]).await {
-            delivered += 1;
-        }
-    }
-    log::debug!("PcEvent {event} reported to {delivered} subscription(s)");
-    delivered
+    let notif = crate::npcf_eventexposure::event_notification(event, extra);
+    let queued = subs
+        .iter()
+        .filter(|sub| crate::event_queue::report(sub, vec![notif.clone()]))
+        .count();
+    log::debug!("PcEvent {event}: a report for {queued} subscription(s)");
+    queued
 }
-
-/// Send `sub` one report with these `PcEventNotification`s, if it may have one more.
-///
-/// Counted before it is sent, so a consumer whose endpoint is down cannot make this PCF
-/// exceed `maxReportNbr`, nor can two events at once.
-pub async fn send_pc_event_report(
-    sub: &crate::context::PcEventSubscription,
-    notifs: Vec<serde_json::Value>,
-) -> bool {
-    let claimed = crate::context::pcf_self()
-        .read()
-        .is_ok_and(|context| context.event_sub_claim_report(sub.id));
-    if !claimed {
-        return false;
-    }
-    let mut delivered = true;
-    for some in notifs.chunks(MAX_EVENTS_IN_A_NOTIFICATION) {
-        let body = serde_json::json!({ "notifId": sub.notif_id, "eventNotifs": some });
-        // The notifUri is the full callback target, so no suffix is appended.
-        delivered &= deliver_notification(&sub.notif_uri, &[], "", &body, "PcEvent").await;
-    }
-    delivered
-}
-
-/// The current values of many sessions are sent in more than one message.
-const MAX_EVENTS_IN_A_NOTIFICATION: usize = 500;
 
 /// Register this PCF with the NRF, once, using the single profile builder.
 ///
@@ -659,7 +628,7 @@ pub(crate) fn notify_backoff(attempt: u32) -> std::time::Duration {
 /// A 4xx is NOT retried: the consumer understood the request and rejected it, so
 /// resending the same bytes cannot help — only transport failures and 5xx are
 /// worth another attempt (TS 29.500 §6.10).
-async fn deliver_notification(
+pub(crate) async fn deliver_notification(
     notification_uri: &str,
     alternates: &[String],
     suffix: &str,
@@ -1523,7 +1492,9 @@ pub fn pcf_sbi_send_policyauthorization_terminate_notify_for(app: &crate::contex
     };
     let app_session_id = &app.app_session_id;
     let body = serde_json::json!({
-        "resUri": format!("/npcf-policyauthorization/v1/app-sessions/{app_session_id}"),
+        "resUri": pcf_resource_uri(&format!(
+            "/npcf-policyauthorization/v1/app-sessions/{app_session_id}"
+        )),
         "termCause": "PDU_SESSION_TERMINATION",
     });
     spawn_notification(uri, "/terminate", body, "AF terminate")
