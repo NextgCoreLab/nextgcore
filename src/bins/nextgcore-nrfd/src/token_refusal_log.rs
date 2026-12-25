@@ -62,6 +62,8 @@ pub struct RefusedRequest<'a> {
     /// The check that the times of its client credentials assertion failed, in
     /// fixed words that quote nothing of the assertion.
     pub assertion_fault: Option<&'static str>,
+    /// The setting of this NRF without which it cannot serve the request.
+    pub missing_setting: Option<&'static str>,
 }
 
 /// `value` quoted, in printable ASCII, at most `max` characters between the quotes.
@@ -106,6 +108,9 @@ impl RefusedRequest<'_> {
         let _ = write!(line, ", scope {}", quoted(self.scope, MAX_SCOPE));
         if let Some(fault) = self.assertion_fault {
             let _ = write!(line, "; its assertion: {fault}");
+        }
+        if let Some(setting) = self.missing_setting {
+            let _ = write!(line, "; not set: {setting}");
         }
         line
     }
@@ -203,6 +208,7 @@ mod tests {
             target_nf_instance_id: "",
             scope: "nnwdaf-analyticsinfo",
             assertion_fault: None,
+            missing_setting: None,
         }
     }
 
