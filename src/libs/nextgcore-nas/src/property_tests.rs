@@ -196,13 +196,19 @@ mod tests {
                 // a per-field test misses is one flag's mask overlapping the other's or the
                 // value's.
                 emergency_registered in prop::bool::ANY,
+                disaster_roaming_as_normal in prop::bool::ANY,
                 value in prop::sample::select(vec![
                     RegistrationResultValue::ThreeGppAccess,
                     RegistrationResultValue::Non3gppAccess,
                     RegistrationResultValue::ThreeGppAndNon3gppAccess,
                 ]),
             ) {
-                let result = RegistrationResult { sms_allowed, emergency_registered, value };
+                let result = RegistrationResult {
+                    sms_allowed,
+                    emergency_registered,
+                    disaster_roaming_as_normal,
+                    value,
+                };
 
                 let mut buf = BytesMut::new();
                 result.encode(&mut buf);
@@ -214,6 +220,7 @@ mod tests {
                 // round-trip perfectly and still be wrong on the wire.
                 prop_assert_eq!(buf[0], 1, "length octet");
                 let expected = (if emergency_registered { 0x20u8 } else { 0 })
+                    | (if disaster_roaming_as_normal { 0x40 } else { 0 })
                     | (if sms_allowed { 0x08 } else { 0 })
                     | (value as u8 & 0x07);
                 prop_assert_eq!(buf[1], expected);
@@ -221,9 +228,7 @@ mod tests {
                 let mut bytes = buf.freeze();
                 let decoded = RegistrationResult::decode(&mut bytes).unwrap();
 
-                prop_assert_eq!(decoded.sms_allowed, result.sms_allowed);
-                prop_assert_eq!(decoded.emergency_registered, result.emergency_registered);
-                prop_assert_eq!(decoded.value, result.value);
+                prop_assert_eq!(decoded, result);
             }
 
             // Feature: nextgcore-rust-conversion, Property 11: Protocol Message Round-Trip

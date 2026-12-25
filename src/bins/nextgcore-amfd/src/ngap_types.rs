@@ -596,7 +596,7 @@ impl TimeToWait {
 }
 
 /// User Location Information
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserLocationInformation {
     /// NR (New Radio) user location
     Nr {
@@ -608,6 +608,9 @@ pub enum UserLocationInformation {
         tai_plmn: [u8; 3],
         /// TAI: TAC (3 bytes)
         tai_tac: [u8; 3],
+        /// The NID of the selected SNPN, eleven hexadecimal digits: with the PLMN identity
+        /// of the TAI it names the network (§8.6.1.2). `None` in the cell of a PLMN.
+        nid: Option<String>,
     },
 }
 

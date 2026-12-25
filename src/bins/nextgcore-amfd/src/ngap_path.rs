@@ -391,6 +391,7 @@ mod mbs_broadcast;
 pub(crate) mod registration_steps;
 mod running_authentication;
 pub(crate) mod sdm_subscription;
+mod serving_network;
 /// #686: UE contexts survive an AMF restart.
 pub mod ue_context_store;
 /// #686 PR 2: an AMF of the AMF Set takes over a UE whose AMF failed.
@@ -1872,9 +1873,8 @@ fn put_back_reauthentication(
         &mut u.amf_ue_context_transfer_state,
         &mut k.amf_ue_context_transfer_state,
     );
-    std::mem::swap(&mut u.snpn_nid, &mut k.snpn_nid);
+    std::mem::swap(&mut u.disaster_roaming, &mut k.disaster_roaming);
     std::mem::swap(&mut u.uav_auth, &mut k.uav_auth);
-    std::mem::swap(&mut u.redcap_indication, &mut k.redcap_indication);
     std::mem::swap(&mut u.ue_ambr, &mut k.ue_ambr);
     started
 }
@@ -2087,6 +2087,9 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
     u.gnb_ostream_id = c.gnb_ostream_id;
     u.nr_tai = c.nr_tai.clone();
     u.nr_cgi = c.nr_cgi.clone();
+    u.snpn_nid = c.snpn_nid.clone();
+    u.redcap_indication |= c.redcap_indication;
+    u.cap_ue_ambr_for_redcap();
     u.ue_location_timestamp = c.ue_location_timestamp;
     u.ran_ue_id = c.ran_ue_id;
     u.ran_ue_holding_id = c.ran_ue_holding_id;
@@ -2094,6 +2097,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
     // What this request presented in clear.
     u.suci = c.suci.clone();
     u.registration_type = c.registration_type;
+    u.disaster_roaming = c.disaster_roaming;
     u.priority_access_cause = c.priority_access_cause;
     u.emergency_access_cause = c.emergency_access_cause;
     u.nas_message_type = c.nas_message_type;
@@ -2822,6 +2826,8 @@ pub struct NgapServer {
     /// #922 part 2: NGAP steps waiting for several sessions' SMF answers, by join
     /// id. See [`SmfJoin`].
     smf_joins: HashMap<u64, SmfJoin>,
+    /// The SNPNs served, by NID ([`serving_network::served_nids`]).
+    served_nids: Vec<String>,
     /// UEs whose context moved to another connection while work for them could be under way:
     /// the old id, the new one and when ([`NgapServer::ue_id_now`]).
     moved_ues: HashMap<u64, (u64, Instant)>,
@@ -3659,6 +3665,7 @@ impl NgapServer {
             held_positioning: Vec::new(),
             supersede_barrier_max: SUPERSEDE_RELEASE_BARRIER,
             smf_joins: HashMap::new(),
+            served_nids: serving_network::served_nids(),
             moved_ues: HashMap::new(),
             next_smf_join: 1,
             #[cfg(test)]
@@ -5508,11 +5515,9 @@ impl NgapServer {
         };
 
         log::info!(
-            "Initial UE Message: ran_ue_ngap_id={}, nas_pdu_len={}, tac={}, nci=0x{:x}",
+            "Initial UE Message: ran_ue_ngap_id={}, nas_pdu_len={}",
             initial_ue.ran_ue_ngap_id,
-            initial_ue.nas_pdu.len(),
-            initial_ue.tac,
-            initial_ue.nr_cell_identity
+            initial_ue.nas_pdu.len()
         );
 
         // Allocate AMF-UE-NGAP-ID for this UE
@@ -5617,45 +5622,7 @@ impl NgapServer {
                         association_id,
                         crate::context::nas_security_canary(),
                     );
-                    state.amf_ue.nr_tai = crate::context::Tai5gs {
-                        plmn_id: initial_ue.plmn_id.clone(),
-                        tac: initial_ue.tac,
-                    };
-                    // #406, the THIRD instance of the class: store the cell identity too.
-                    //
-                    // `decode_initial_ue_message_asn1` decodes `nr_cell_identity` off the
-                    // InitialUEMessage's own `UserLocationInformation`
-                    // (`ngap_asn1.rs:357-368`); before this it was LOGGED at `:1602-1607` and
-                    // then dropped, so `amf_ue.nr_cgi` had exactly one production writer
-                    // (`handle_handover_notify`) and an `ncgiList` Area of Interest could not
-                    // resolve for a UE that had never handed over — #400 recorded that as a
-                    // ceiling and #407 wrote a test pinning it.
-                    //
-                    // Worth doing because `ncgi` is not optional in what the AMF reports:
-                    // TS 29.571 §5.4.4.9's `NrLocation` makes both `tai` and `ncgi` `M`
-                    // (`29571-k00.txt:4674`, `:4689`), so without this half of a mandatory pair
-                    // was a default for every UE that had only ever registered.
-                    //
-                    // `initial_ue.plmn_id` is decoded from `nr_cgi_plmn` (`ngap_asn1.rs:364`),
-                    // so it is exactly the right source for `nr_cgi.plmn_id` — that IS the
-                    // NR-CGI's PLMN.
-                    //
-                    // NOTE a PRE-EXISTING inexactness this write inherits rather than
-                    // introduces: the `nr_tai` assignment immediately above uses the SAME
-                    // value, so the registration path stores the NR-CGI's PLMN as the TAI's
-                    // too. The IE carries them separately (`UserLocationInformation::Nr` has
-                    // both `nr_cgi_plmn` and `tai_plmn`) and they can differ in a shared-RAN
-                    // deployment, but `InitialUeMessageData` keeps only one and discards
-                    // `tai_plmn` (`ngap_asn1.rs:357-368`). Not widened here: that is a
-                    // different change, nothing in this tree distinguishes the two, and the
-                    // three sites that go through `apply_user_location` do read them
-                    // separately and get it right.
-                    state.amf_ue.nr_cgi = crate::context::NrCgi {
-                        plmn_id: initial_ue.plmn_id.clone(),
-                        cell_id: initial_ue.nr_cell_identity,
-                    };
-                    // nextgsim#488: the InitialUEMessage's ULI was acquired now.
-                    state.amf_ue.stamp_location_now();
+                    serving_network::apply_initial_ue_message(&mut state.amf_ue, &initial_ue);
                     state.amf_ue.access_type = 1; // 3GPP access
                     state.protected_registration_request = as_sent;
                     self.ue_auth_state.insert(amf_ue_ngap_id, state);
@@ -6557,6 +6524,21 @@ impl NgapServer {
             return Ok(());
         };
 
+        // An unknown element that must be understood (§7.5.1 b)). What follows it was not read,
+        // so the request is not acted on.
+        if let Some(iei) = req.not_comprehended {
+            log::warn!(
+                "Registration Request with the unknown element 0x{iei:02X}, which is to be \
+                 understood: rejected (#96, TS 24.501 §7.5.1). A UE that sends the private \
+                 elements 0xA6, 0xA7 or 0xA9 of earlier versions gets here"
+            );
+            let reject =
+                gmm_build::build_registration_reject(GmmCause::InvalidMandatoryInformation);
+            self.reject_registration(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject)
+                .await?;
+            return Ok(());
+        }
+
         // TS 24.501 §5.5.1.2.8 e), §5.5.1.3.8 e): the same request again, while the AMF works on it, is
         // ignored. A different one replaces it.
         let repeated = self
@@ -6605,6 +6587,19 @@ impl NgapServer {
             }
         }
 
+        if self
+            .refuse_unserved_network(
+                association_id,
+                amf_ue_ngap_id,
+                ran_ue_ngap_id,
+                req.registration_type,
+                integrity_protected,
+            )
+            .await?
+        {
+            return Ok(());
+        }
+
         // #759: the session IEs of a mobility or periodic update, recorded on the
         // UE's context so whichever path sends the Accept finds them. Recorded only
         // once the request has passed the §4.4.6 and congestion gates, and always
@@ -6627,6 +6622,7 @@ impl NgapServer {
             .flatten();
         self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
             s.registration_session_ies = session_ies;
+            s.amf_ue.disaster_roaming = req.disaster_roaming;
             s.slices_reselected = None;
             s.registration_follow_on = req.follow_on_request;
             s.procedure = RegistrationProcedure {
@@ -6650,17 +6646,17 @@ impl NgapServer {
             req.suci
         );
 
-        // MINT (Rel-18, TS 23.761 §4.2): a UE may register more than one
-        // subscription (multi-SUPI). Each distinct registration arrives with
-        // its own RAN/AMF UE NGAP ID and is handled as a separate AMF UE
-        // context with its own 5G-GUTI — the second SUPI is NOT rejected. The
-        // disaster-roaming indication, when present, marks the registration for
-        // minimization-of-service-interruption handling.
+        // TS 23.501 §5.40. Served as an ordinary registration, by the same checks.
         if req.disaster_roaming {
+            let ue = self.ue_auth_state.get(amf_ue_ngap_id);
+            let plmn = ue
+                .and_then(|s| serving_network::plmn_with_disaster(&req, &s.amf_ue.nr_tai.plmn_id))
+                .map_or("not known".to_string(), |p| {
+                    format!("{}-{}", p.mcc(), p.mnc())
+                });
             log::info!(
-                "MINT disaster-roaming indication present (amf_ue_ngap_id={amf_ue_ngap_id}, \
-                 suci={:?}); accepting as a distinct multi-SUPI registration",
-                req.suci
+                "MINT disaster-roaming indication present (amf_ue_ngap_id={amf_ue_ngap_id}), \
+                 PLMN with the disaster condition: {plmn}"
             );
         }
 
@@ -6768,6 +6764,7 @@ impl NgapServer {
         // Computed here, before anything moves a field out of `req` (the security
         // capability below is not `Copy`): this predicate reads three of them.
         let guti_mapped_from_eps = req.guti_is_mapped_from_eps();
+        let of_another_snpn = req.guti_is_of_another_snpn(&state.amf_ue);
         if req.s1_mode {
             log::info!(
                 "UE claims S1 mode (EPC NAS) support: the Registration Accept will carry \
@@ -6820,43 +6817,6 @@ impl NgapServer {
                     state.amf_ue.home_plmn_id = plmn;
                 }
 
-                // SNPN access authorization (Rel-17, TS 23.501 §5.30 / TS 24.501).
-                // When the UE advertised an SNPN NID, validate it against the
-                // AMF's configured allowed-NID list. A non-allowed NID is
-                // rejected with the SNPN-specific 5GMM cause (#75, permanently
-                // not authorized for this SNPN). An allowed NID drives the
-                // SNPN auth context; an onboarding SUCI drives onboarding.
-                if let Some(ref nid) = req.snpn_nid {
-                    let allowed_nids = snpn_allowed_nids();
-                    if !state.amf_ue.validate_nid(nid, &allowed_nids) {
-                        log::warn!(
-                            "SNPN registration rejected: NID={nid} not in allowed list {allowed_nids:?}"
-                        );
-                        let reject = gmm_build::build_registration_reject(
-                            GmmCause::PermanentlyNotAuthorized,
-                        );
-                        self.reject_and_release(
-                            association_id,
-                            amf_ue_ngap_id,
-                            ran_ue_ngap_id,
-                            &reject,
-                            1,
-                        )
-                        .await?;
-                        return Ok(());
-                    }
-                    if is_snpn_onboarding_suci(&suci) {
-                        // Onboarding SUCI (TS 23.003): provision initial
-                        // credentials via the SNPN onboarding flow.
-                        let creds = crate::context::SnpnSubscriptionCredentials::default();
-                        state.amf_ue.handle_snpn_onboarding(nid, creds);
-                        log::info!("SNPN onboarding registration accepted for NID={nid}");
-                    } else {
-                        state.amf_ue.start_snpn_auth(nid);
-                        log::info!("SNPN registration authorized for NID={nid}");
-                    }
-                }
-
                 // UAV flight authorization (Rel-18, TS 23.256). When the UE
                 // registered as an aerial UE, create and grant a UAV
                 // authorization context with the AMF's configured geofence so
@@ -6868,22 +6828,13 @@ impl NgapServer {
                     authorize_uav(&mut state.amf_ue, caa_id, &suci);
                 }
 
-                // RedCap (Rel-17, TS 38.101): a reduced-capability UE gets a
-                // capped UE-AMBR, and the indication is propagated to the SMF on
-                // the N11 SM Context Create so the session-AMBR is reduced too.
-                if req.redcap_indication {
-                    state.amf_ue.redcap_indication = true;
-                    state.amf_ue.cap_ue_ambr_for_redcap();
-                    log::info!("UE indicates RedCap (Reduced Capability) device");
-                }
-
                 // PERSIST before handing off (#361). `ue_auth_state.get` returns a CLONE --
                 // deliberately, so no lock is held across an `.await` (see `ue_store`'s module
                 // docs) -- and this handler is the one place that mutated the clone and never
                 // wrote it back. Everything assigned above was therefore DISCARDED at the end
                 // of this function: the registration type, the SUCI, the UE security
-                // capability, the S1-mode capability, the UE policy container, the SNPN and
-                // UAV contexts, the RedCap indication and the capped UE-AMBR.
+                // capability, the S1-mode capability, the UE policy container and the UAV
+                // context.
                 //
                 // `start_authentication` opens by TAKING the record out of the store, so it
                 // read the pre-registration context every time. That is why #361's own premise
@@ -7017,7 +6968,8 @@ impl NgapServer {
                 // (TS 23.003 §2.10.2.2.2) and matching it against this AMF's GUAMIs or
                 // against a peer AMF would resolve a native context that never existed.
                 // Its handling is the N26 leg (#62), above.
-                let identified = if guti_mapped_from_eps {
+                // Nor one that another SNPN assigned: SNPNs can share a PLMN ID and AMF IDs.
+                let identified = if guti_mapped_from_eps || of_another_snpn {
                     Identified::No
                 } else {
                     self.identify_by_guti(amf_ue_ngap_id, nas, req.registration_type)
@@ -7043,10 +6995,6 @@ impl NgapServer {
                 && (t == mobile_identity_type::IMEI || t == mobile_identity_type::IMEISV) =>
             {
                 state.reauth_rollback = state.reauth_rollback.or(kept);
-                if req.redcap_indication {
-                    state.amf_ue.redcap_indication = true;
-                    state.amf_ue.cap_ue_ambr_for_redcap();
-                }
                 self.register_emergency_ue_by_pei(
                     association_id,
                     amf_ue_ngap_id,
@@ -10474,15 +10422,7 @@ impl NgapServer {
         set_establishment_cause(&mut state.amf_ue, initial_ue.rrc_establishment_cause);
         // #1703 review (e): where the UE is now, so the DEREGISTERED and
         // LOSS_OF_CONNECTIVITY reports carry this connection's location.
-        state.amf_ue.nr_tai = crate::context::Tai5gs {
-            plmn_id: initial_ue.plmn_id.clone(),
-            tac: initial_ue.tac,
-        };
-        state.amf_ue.nr_cgi = crate::context::NrCgi {
-            plmn_id: initial_ue.plmn_id.clone(),
-            cell_id: initial_ue.nr_cell_identity,
-        };
-        state.amf_ue.stamp_location_now();
+        serving_network::apply_initial_ue_message(&mut state.amf_ue, initial_ue);
         let answered = {
             let g = &state.amf_ue.current_guti;
             let ctx = crate::context::amf_self();
@@ -10713,16 +10653,7 @@ impl NgapServer {
         state.smc_complete_ul_count = None;
         state.as_rekeying = Default::default();
         state.location_reports = None;
-        state.amf_ue.nr_tai = crate::context::Tai5gs {
-            plmn_id: initial_ue.plmn_id.clone(),
-            tac: initial_ue.tac,
-        };
-        state.amf_ue.nr_cgi = crate::context::NrCgi {
-            plmn_id: initial_ue.plmn_id.clone(),
-            cell_id: initial_ue.nr_cell_identity,
-        };
-        // nextgsim#488: the InitialUEMessage's ULI was acquired now.
-        state.amf_ue.stamp_location_now();
+        serving_network::apply_initial_ue_message(&mut state.amf_ue, initial_ue);
     }
 
     /// #2370 review R2 B1: an initial NAS message from 5GMM-IDLE that names the context
@@ -11226,16 +11157,7 @@ impl NgapServer {
         // #2373: verified under the current context and answered protected
         // (TS 24.501 §4.4.2.5): the secure exchange holds on this connection.
         state.secure_exchange = true;
-        state.amf_ue.nr_tai = crate::context::Tai5gs {
-            plmn_id: initial_ue.plmn_id.clone(),
-            tac: initial_ue.tac,
-        };
-        state.amf_ue.nr_cgi = crate::context::NrCgi {
-            plmn_id: initial_ue.plmn_id.clone(),
-            cell_id: initial_ue.nr_cell_identity,
-        };
-        // nextgsim#488: the InitialUEMessage's ULI was acquired now.
-        state.amf_ue.stamp_location_now();
+        serving_network::apply_initial_ue_message(&mut state.amf_ue, initial_ue);
         self.serve_idle_service_request(
             association_id,
             amf_ue_ngap_id,
@@ -26537,21 +26459,20 @@ struct ParsedRegistrationRequest {
     plmn: Option<PlmnId>,
     sec_cap: Option<UeSecurityCapability>,
     requested_nssai: Vec<SNssai>,
-    /// SNPN NID (Rel-17, TS 23.501 §5.30) included by the UE, if any.
-    snpn_nid: Option<String>,
-    /// MINT disaster-roaming indication (Rel-18, TS 23.761 §4.2). Set when the
-    /// UE requests disaster-roaming / minimization-of-service-interruption
-    /// handling for this (e.g. secondary multi-SUPI) registration.
+    /// The NID of the SNPN that assigned the 5G-GUTI, when it is another one than the SNPN
+    /// the UE registers with (IEI 0x32, §8.2.6.36). Not the one that serves the UE.
+    guti_nid: Option<String>,
+    /// The request is for disaster roaming, as its registration type says.
     disaster_roaming: bool,
+    /// UE determined PLMN with disaster condition (IEI 0x16, §8.2.6.37).
+    disaster_plmn: Option<PlmnId>,
+    /// An unknown element that is encoded as "comprehension required" (TS 24.007 §11.2.4).
+    not_comprehended: Option<u8>,
     /// UAV indication (Rel-18, TS 23.256). `Some(caa_id)` when the UE
     /// registered as an aerial UE; the AMF then creates a UAV flight
     /// authorization (geofence) context. The string is the UAV CAA-level ID
     /// (may be empty when only the aerial-UE capability is signalled).
     uav_indication: Option<String>,
-    /// RedCap (Reduced Capability) indication (Rel-17, TS 38.101). Set when the
-    /// UE signals a reduced-capability device (NAS IEI 0xA9) so the AMF caps
-    /// UE-AMBR and forwards the indication to the SMF for a reduced session-AMBR.
-    redcap_indication: bool,
     /// Presence bitmask of the optional IEs surfaced by
     /// `parse_registration_request_pdu`, used by the §4.4.6 cleartext-IE gate
     /// (`validate_initial_registration_cleartext`). See the `reg_present` bit
@@ -26670,7 +26591,7 @@ impl ParsedRegistrationRequest {
 /// `REGISTRATION_CLEARTEXT_PRESENT`; any bit OUTSIDE that mask is a
 /// non-cleartext IE whose presence in an unprotected initial Registration
 /// Request is a §4.4.6 violation (5GMM #95). Rel-17/18 capability indications
-/// (SNPN NID / RedCap / MINT / UAV) are intentionally NOT assigned a bit so
+/// (NID / MINT / UAV) are intentionally NOT assigned a bit so
 /// they never trip the gate.
 mod reg_present {
     /// UE security capability (IEI 0x2E) — cleartext.
@@ -26818,12 +26739,6 @@ fn build_sm_context_identity(
     }
 }
 
-/// SNPN allowed-NID list for this AMF (Rel-17, TS 23.501 §5.30).
-///
-/// Read from `AMF_SNPN_ALLOWED_NIDS` as a comma-separated list of 11-hex-char
-/// NIDs. Empty/unset means no NID restriction (accept any SNPN NID), matching
-/// `AmfUe::validate_nid`'s empty-list semantics. Sourcing from an env var keeps
-/// the SNPN gate modular and consistent with the AMF's other runtime config.
 /// Decode a DNN IE value (TS 24.501 9.11.2.1A / TS 23.003): a sequence of
 /// labels each prefixed by a 1-byte length, joined with '.'. Returns None for
 /// an empty/malformed value so the caller falls back to the default DNN.
@@ -26843,37 +26758,6 @@ fn decode_dnn_labels(bytes: &[u8]) -> Option<String> {
     } else {
         Some(labels.join("."))
     }
-}
-
-fn snpn_allowed_nids() -> Vec<String> {
-    std::env::var("AMF_SNPN_ALLOWED_NIDS")
-        .ok()
-        .map(|v| {
-            v.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Decode the 44-bit packed SNPN NID (TS 23.003 §12.7) carried in the
-/// Registration Request NID IE back to its canonical 11-uppercase-hex-digit
-/// string. The wire form is 6 octets: assignment-mode nibble first, then the
-/// 10-digit NID value MSB-first; the trailing nibble of the 6th octet is spare.
-/// Must mirror the sim encoder (`nextgsim-nas` `encode_nid_44bit`). Returns
-/// `None` if fewer than 6 octets are present.
-fn decode_nid_44bit(octets: &[u8]) -> Option<String> {
-    if octets.len() < 6 {
-        return None;
-    }
-    let mut s = String::with_capacity(11);
-    for &b in &octets[..5] {
-        s.push(char::from_digit((b >> 4) as u32, 16)?.to_ascii_uppercase());
-        s.push(char::from_digit((b & 0x0F) as u32, 16)?.to_ascii_uppercase());
-    }
-    s.push(char::from_digit((octets[5] >> 4) as u32, 16)?.to_ascii_uppercase());
-    Some(s)
 }
 
 /// Parse a Service-level-AA container's contents (TS 24.501 §9.11.2.10) and
@@ -27018,15 +26902,6 @@ fn is_communication_failure_cause(group: u8, value: i64) -> bool {
     )
 }
 
-/// Whether a SUCI belongs to an SNPN onboarding subscription (TS 23.003).
-///
-/// Onboarding SUPIs use the reserved onboarding routing/credential indicator;
-/// a minimal heuristic flags the configured onboarding marker. Replace with the
-/// full onboarding-SUCI parse when onboarding credentials are productionized.
-fn is_snpn_onboarding_suci(suci: &str) -> bool {
-    suci.contains("onboarding")
-}
-
 /// What `reconcile_update_sessions` planned (#759, #922 part 3): the outcome so far,
 /// and the activations still to be answered by their SMFs.
 struct UpdatePlan {
@@ -27104,7 +26979,7 @@ pub(crate) fn registration_update_session_ies(plain: &[u8]) -> Option<ServiceReq
     else {
         return None;
     };
-    let reg_type = plain.get(3).copied()? & 0x07;
+    let reg_type = crate::gmm_build::registration_type::procedure(plain.get(3).copied()?);
     if reg_type != crate::gmm_build::registration_type::MOBILITY_UPDATING
         && reg_type != crate::gmm_build::registration_type::PERIODIC_UPDATING
     {
@@ -27533,7 +27408,8 @@ fn parse_registration_request_pdu(nas: &[u8]) -> Option<ParsedRegistrationReques
         return None;
     }
     let mut req = ParsedRegistrationRequest {
-        registration_type: nas[3] & 0x07,
+        registration_type: crate::gmm_build::registration_type::procedure(nas[3]),
+        disaster_roaming: crate::gmm_build::registration_type::for_disaster_roaming(nas[3]),
         follow_on_request: nas[3] & 0x08 != 0,
         tsc: (nas[3] >> 7) & 0x01,
         ksi: (nas[3] >> 4) & 0x07,
@@ -27598,31 +27474,17 @@ fn parse_registration_request_pdu(nas: &[u8]) -> Option<ParsedRegistrationReques
                 }
                 pos += 2 + len;
             }
-            // SNPN NID (IEI 0xA6, TLV): UE-included SNPN Network Identifier
-            // (Rel-17, TS 23.501 §5.30) carried as the 44-bit packed NID of
-            // TS 23.003 §12.7 (6 octets). Parse before the generic Type-1 arm.
-            0xA6 => {
-                if pos + 1 >= nas.len() {
+            // NID (IEI 0x32) and UE determined PLMN with disaster condition (IEI 0x16),
+            // both TLV.
+            0x32 | 0x16 => {
+                let Some(len) = nas.get(pos + 1).map(|len| usize::from(*len)) else {
                     break;
-                }
-                let len = nas[pos + 1] as usize;
-                if pos + 2 + len <= nas.len() {
-                    if let Some(nid) = decode_nid_44bit(&nas[pos + 2..pos + 2 + len]) {
-                        req.snpn_nid = Some(nid);
-                    }
-                }
-                pos += 2 + len;
-            }
-            // MINT disaster-roaming indication (IEI 0xA7, TLV): Rel-18,
-            // TS 23.761 §4.2. A single value octet whose bit 1 is the
-            // disaster-roaming flag. Parse before the generic Type-1 arm.
-            0xA7 => {
-                if pos + 1 >= nas.len() {
-                    break;
-                }
-                let len = nas[pos + 1] as usize;
-                if len >= 1 && pos + 2 + len <= nas.len() {
-                    req.disaster_roaming = nas[pos + 2] & 0x01 == 0x01;
+                };
+                let value = nas.get(pos + 2..pos + 2 + len);
+                if iei == 0x32 {
+                    req.guti_nid = value.and_then(serving_network::nid_of_nas_ie);
+                } else {
+                    req.disaster_plmn = value.and_then(serving_network::plmn_of_nas_ie);
                 }
                 pos += 2 + len;
             }
@@ -27640,19 +27502,6 @@ fn parse_registration_request_pdu(nas: &[u8]) -> Option<ParsedRegistrationReques
                         decode_service_level_aa_container(&nas[pos + 3..pos + 3 + len]);
                 }
                 pos += 3 + len;
-            }
-            // RedCap indication (IEI 0xA9, TLV): Rel-17, TS 38.101. A single
-            // value octet whose bit 0 marks a reduced-capability device. Parse
-            // before the generic Type-1 arm.
-            0xA9 => {
-                if pos + 1 >= nas.len() {
-                    break;
-                }
-                let len = nas[pos + 1] as usize;
-                if len >= 1 && pos + 2 + len <= nas.len() {
-                    req.redcap_indication = nas[pos + 2] & 0x01 == 0x01;
-                }
-                pos += 2 + len;
             }
             // Last visited registered TAI (IEI 0x52, TV, 7 bytes total).
             // NON-cleartext IE (TS 24.501 §4.4.6).
@@ -27690,8 +27539,8 @@ fn parse_registration_request_pdu(nas: &[u8]) -> Option<ParsedRegistrationReques
             }
             // TLV-E IEs (2-byte length): EPS NAS container (0x70),
             // NAS message container (0x71), additional GUTI (0x77),
-            // payload containers (0x7B/0x7C)
-            0x70 | 0x71 | 0x77 | 0x7B | 0x7C => {
+            // payload containers (0x7B/0x7C), LADN indication (0x74)
+            0x70 | 0x71 | 0x74 | 0x77 | 0x7B | 0x7C => {
                 if pos + 2 >= nas.len() {
                     break;
                 }
@@ -27739,6 +27588,12 @@ fn parse_registration_request_pdu(nas: &[u8]) -> Option<ParsedRegistrationReques
                     req.payload_container_type = Some(b & 0x0F);
                 }
                 pos += 1;
+            }
+            // Bits 5 to 8 zero: "comprehension required" (TS 24.007 §11.2.4), and no element
+            // of this message has such an IEI.
+            unknown if unknown & 0xF0 == 0 => {
+                req.not_comprehended = Some(unknown);
+                break;
             }
             // Default: assume TLV
             iei => {
@@ -28254,7 +28109,8 @@ fn fresh_context_for_initial_registration(
         && nas[0] == 0x7E
         && nas[1] == security_header::PLAIN_NAS_MESSAGE
         && nas[2] == message_type::REGISTRATION_REQUEST
-        && (nas[3] & 0x07 == crate::gmm_build::registration_type::INITIAL
+        && (crate::gmm_build::registration_type::procedure(nas[3])
+            == crate::gmm_build::registration_type::INITIAL
             || asks_for_emergency_registration(nas));
     if !is_plain_initial_registration {
         return None;
@@ -28286,12 +28142,14 @@ fn apply_user_location(amf_ue: &mut AmfUe, location: &crate::ngap_types::UserLoc
         nr_cell_identity,
         tai_plmn,
         tai_tac,
+        nid,
     } = location;
     amf_ue.nr_cgi.plmn_id = plmn_id_from_ngap_bytes(nr_cgi_plmn);
     amf_ue.nr_cgi.cell_id = *nr_cell_identity;
     amf_ue.nr_tai.plmn_id = plmn_id_from_ngap_bytes(tai_plmn);
     amf_ue.nr_tai.tac =
         ((tai_tac[0] as u32) << 16) | ((tai_tac[1] as u32) << 8) | tai_tac[2] as u32;
+    amf_ue.snpn_nid = nid.clone();
     amf_ue.stamp_location_now();
 }
 
@@ -28940,6 +28798,7 @@ mod tests {
     mod sbi_priority_tests;
     /// #3398: a registration that goes on without an SDM subscription.
     mod sdm_subscription_tests;
+    mod serving_network_tests;
     /// #2793, #2794, #2815: the slices of a registration and of its PDU sessions.
     mod slice_selection_tests;
     mod transfer_verification_tests;
@@ -29786,37 +29645,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_registration_request_snpn_nid() {
-        // SNPN (Rel-17, TS 23.501 §5.30): the AMF parser extracts the NID IE,
-        // carried as the 44-bit packed NID of TS 23.003 §12.7 (6 octets).
-        let mut nas = sample_registration_request();
-        // "7AB01234567" packed MSB-first, trailing nibble spare.
-        let packed = [0x7A, 0xB0, 0x12, 0x34, 0x56, 0x70];
-        nas.push(0xA6); // SNPN NID IEI
-        nas.push(packed.len() as u8); // 6
-        nas.extend_from_slice(&packed);
-
-        let req = parse_registration_request_pdu(&nas).expect("parse");
-        assert_eq!(req.snpn_nid.as_deref(), Some("7AB01234567"));
-        // The other IEs still parse correctly after the NID IE.
-        assert_eq!(req.requested_nssai.len(), 1);
-    }
-
-    #[test]
-    fn test_decode_nid_44bit() {
-        // Mirrors the sim encoder; rejects short input (strict).
-        assert_eq!(
-            decode_nid_44bit(&[0x7A, 0xB0, 0x12, 0x34, 0x56, 0x70]).as_deref(),
-            Some("7AB01234567")
-        );
-        assert_eq!(
-            decode_nid_44bit(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0]).as_deref(),
-            Some("FFFFFFFFFFF")
-        );
-        assert!(decode_nid_44bit(&[0x00; 5]).is_none());
-    }
-
-    #[test]
     fn test_parse_registration_request_service_level_aa_container() {
         // UAS (Rel-17/18, TS 24.501 §9.11.2.10): the AMF extracts the CAA-level
         // UAV ID from the Service-level-AA container (IEI 0x72, TLV-E) via the
@@ -29848,23 +29676,6 @@ mod tests {
             Some("XY")
         );
         assert!(decode_service_level_aa_container(&[0x30, 0x01, 0xAA]).is_none());
-    }
-
-    #[test]
-    fn test_snpn_allowed_nids_and_validation() {
-        // Empty allowed list accepts any NID (validate_nid empty-list semantics).
-        let amf_ue = AmfUe::new(1, 1);
-        assert!(amf_ue.validate_nid("7AB01234567", &[]));
-        // Non-empty list gates on membership.
-        let allowed = vec!["7AB01234567".to_string()];
-        assert!(amf_ue.validate_nid("7AB01234567", &allowed));
-        assert!(!amf_ue.validate_nid("FFFFFFFFFFF", &allowed));
-    }
-
-    #[test]
-    fn test_is_snpn_onboarding_suci() {
-        assert!(is_snpn_onboarding_suci("suci-0-999-70-onboarding-1"));
-        assert!(!is_snpn_onboarding_suci("suci-0-999-70-0-0-1"));
     }
 
     #[test]
@@ -30908,6 +30719,7 @@ mod tests {
             nr_cell_identity: cell_id,
             tai_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("001", "01")),
             tai_tac: [(tac >> 16) as u8, (tac >> 8) as u8, tac as u8],
+            nid: None,
         }
     }
 
@@ -41156,6 +40968,7 @@ mod tests {
                 nr_cell_identity: 1,
                 tai_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("001", "01")),
                 tai_tac: [0x00, 0x00, 0x01],
+                nid: None,
             },
         });
         server
@@ -42281,6 +42094,7 @@ mod tests {
                 nr_cell_identity: 0x0000_0042,
                 tai_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("001", "01")),
                 tai_tac: [0x00, 0x00, 0x01],
+                nid: None,
             },
         })
     }
@@ -43305,6 +43119,7 @@ mod tests {
                 nr_cell_identity: 7,
                 tai_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("001", "01")),
                 tai_tac: [0, 0, 1],
+                nid: None,
             },
             ue_security_capabilities: crate::ngap_types::UeSecurityCapabilities {
                 nr_encryption_algorithms: 0xF000,
@@ -47671,6 +47486,7 @@ mod tests {
                 nr_cell_identity: 7,
                 tai_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("001", "01")),
                 tai_tac: [0, 0, 1],
+                nid: None,
             },
             ue_security_capabilities: crate::ngap_types::UeSecurityCapabilities {
                 nr_encryption_algorithms: 0xF000,
@@ -48076,6 +47892,7 @@ mod tests {
                     nr_cell_identity: 1,
                     tai_plmn: [0x00, 0xF1, 0x10],
                     tai_tac: [0x00, 0x00, 0x01],
+                    nid: None,
                 },
             });
         ngap.handle_uplink_nas_transport(1, &ul_pdu)
@@ -49174,14 +48991,17 @@ mod tests {
     /// The observable is POSITIVE and is state only this path produces: an ASSIGNED 5G-TMSI on a
     /// UE whose `supi` is `None`. A refusal cannot produce it (`generate_new_guti` runs only on
     /// the accept path), and neither can a UE that never reached `complete_registration`. The
-    /// absence of SBI traffic is then asserted the only way it honestly can be — no NF endpoints
-    /// are configured, so any attempted call resolves to the 127.0.0.1:7777 fallback, fails, and
+    /// absence of SBI traffic is then asserted the only way it honestly can be — nothing listens
+    /// where the UDM is said to be, so any attempted call to it fails, and
     /// refuses the registration, which would clear the TMSI-bearing accept state this asserts on.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unauthenticated_emergency_registration_skips_the_udm_pcf_and_nsacf() {
         crate::context::amf_context_init(64, 1024, 4096);
         let _policy = crate::emergency::emergency_policy_test_guard().await;
         let mut ngap = test_ngap_server().await;
+        // Pinned: the UDM of a test that runs at the same time would answer the control.
+        let udm = nextgcore_sbi::test_support::refused_port();
+        ngap.udm_override = Some(("127.0.0.1".to_string(), udm));
         // Distinct literal ids from every sibling: the UE store and the emergency contexts are
         // process-global and keyed on them.
         let unauthenticated = 7_361_050u64;
@@ -49210,8 +49030,8 @@ mod tests {
 
         let state = ngap.ue_auth_state.get(unauthenticated).expect(
             "the UE must SURVIVE `complete_registration`: if any SBI call had been \
-                 attempted it would have failed against the unconfigured 127.0.0.1:7777 \
-                 fallback and released the UE",
+                 attempted it would have failed, as no UDM listens, \
+                 and released the UE",
         );
         assert_ne!(
             state.amf_ue.next_guti.tmsi, 0,
@@ -49235,8 +49055,8 @@ mod tests {
              the subscription/restriction checks for an unauthenticated Emergency Registration"
         );
 
-        // CONTROL: the SAME shape WITHOUT the flag does attempt the SBI calls, fails against
-        // the unconfigured fallback, and is released. Without this, the survival above would
+        // CONTROL: the SAME shape WITHOUT the flag does attempt the SBI calls, fails,
+        // and is released. Without this, the survival above would
         // also be what a `complete_registration` that returned early for everyone produces.
         let mut ordinary_ctx = UeNasContext::new(ordinary, 72, 1, false);
         ordinary_ctx.amf_ue.registration_type = crate::gmm_build::registration_type::EMERGENCY;
@@ -49250,7 +49070,7 @@ mod tests {
         assert!(
             !ngap.ue_auth_state.contains(ordinary),
             "control: an AUTHENTICATED registration DOES make the UECM call, which fails \
-             against the unconfigured fallback and releases the UE -- so the skip above is \
+             and releases the UE -- so the skip above is \
              the §4.12.2.3 exemption and not an early return that applies to everyone"
         );
     }
@@ -55180,6 +55000,7 @@ mod eps_to_5gs_tests {
                 nr_cell_identity: 0x1A2001,
                 tai_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("999", "70")),
                 tai_tac: [0, 0, 1],
+                nid: None,
             },
         });
         // #1645: the UE arrived at this AMF from the EPS: one CONNECTED report and one
@@ -55573,6 +55394,7 @@ mod eps_to_5gs_tests {
                 nr_cell_identity: 0x1A2001,
                 tai_plmn: plmn_id_to_ngap_bytes(&PlmnId::new("999", "70")),
                 tai_tac: [0, 0, 1],
+                nid: None,
             },
         });
         ngap.handle_handover_notify(ASSOC, &notify).await.unwrap();
