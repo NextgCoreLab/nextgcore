@@ -12,8 +12,12 @@
 //!   only their port and transport, the address coming from the FQDN.
 
 use crate::context::{NfInstance, NfService};
+use crate::selection::u16_member;
+use crate::types::UriScheme;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::{LazyLock, Mutex};
 
 /// The type of a host an NF advertises.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,44 +148,113 @@ pub fn endpoint_host(ep: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// A peer NFProfile's own host (TS 29.510 §6.1.6.2.2): `ipv4Addresses[0]`, else
-/// `ipv6Addresses[0]`, else `fqdn`.
-pub fn profile_host(profile: &Value) -> Option<String> {
-    let first = |key: &str| {
-        profile
-            .get(key)
-            .and_then(Value::as_array)
-            .and_then(|a| a.iter().find_map(Value::as_str))
-            .filter(|h| !h.is_empty())
-            .map(str::to_string)
-    };
-    first("ipv4Addresses")
-        .or_else(|| first("ipv6Addresses"))
-        .or_else(|| {
+/// Whether a service that states `scheme` is dialled over TLS: it says so, or this NF
+/// dials every peer so ([`crate::security::sbi_peer_client_config`]).
+pub(crate) fn over_tls(scheme: UriScheme) -> bool {
+    scheme == UriScheme::Https
+        || crate::security::SbiProfile::resolve() != crate::security::SbiProfile::Dev
+}
+
+/// The most names [`note_address`] keeps.
+const NOTED_ADDRESSES_MAX: usize = 1024;
+
+/// IP addresses by FQDN (lower case) and port, with the order of the notes.
+type NotedAddresses = HashMap<(String, u16), (u64, String)>;
+
+static NOTED_ADDRESSES: LazyLock<Mutex<(u64, NotedAddresses)>> = LazyLock::new(Mutex::default);
+
+/// Note that the profile which names `fqdn` gives `address` for `port` (#2918). Over
+/// TLS the URI, SNI and the verified name are the FQDN (TS 29.510 Table 6.2.6.2.4-1
+/// NOTE 1), and the connection goes to this address, so the name needs no DNS entry.
+/// The certificate must name the FQDN, so a wrong address reaches nobody else.
+pub fn note_address(fqdn: &str, port: u16, address: &str) {
+    let mut noted = NOTED_ADDRESSES.lock().unwrap_or_else(|e| e.into_inner());
+    let (notes, addresses) = &mut *noted;
+    *notes += 1;
+    let key = (fqdn.to_ascii_lowercase(), port);
+    if addresses.len() >= NOTED_ADDRESSES_MAX && !addresses.contains_key(&key) {
+        let oldest = addresses.iter().min_by_key(|(_, (at, _))| *at);
+        if let Some(oldest) = oldest.map(|(k, _)| k.clone()) {
+            addresses.remove(&oldest);
+        }
+    }
+    addresses.insert(key, (*notes, address.to_string()));
+}
+
+/// The address [`note_address`] was last given for `fqdn` and `port`.
+pub(crate) fn noted_address(fqdn: &str, port: u16) -> Option<String> {
+    let noted = NOTED_ADDRESSES.lock().unwrap_or_else(|e| e.into_inner());
+    noted
+        .1
+        .get(&(fqdn.to_ascii_lowercase(), port))
+        .map(|(_, address)| address.clone())
+}
+
+/// The `fqdn` of an NFProfile or NFService.
+fn fqdn_of(json: &Value) -> Option<&str> {
+    json.get("fqdn")
+        .and_then(Value::as_str)
+        .filter(|h| !h.is_empty())
+}
+
+/// The IP address of an NFProfile: `ipv4Addresses[0]`, else `ipv6Addresses[0]`.
+fn profile_address(profile: &Value) -> Option<String> {
+    ["ipv4Addresses", "ipv6Addresses"]
+        .into_iter()
+        .find_map(|key| {
             profile
-                .get("fqdn")
-                .and_then(Value::as_str)
+                .get(key)
+                .and_then(Value::as_array)
+                .and_then(|a| a.iter().find_map(Value::as_str))
                 .filter(|h| !h.is_empty())
                 .map(str::to_string)
         })
 }
 
+/// A peer NFProfile's own host (TS 29.510 §6.1.6.2.2): `ipv4Addresses[0]`, else
+/// `ipv6Addresses[0]`, else `fqdn`; over TLS the `fqdn` first (#2918).
+pub fn profile_host(profile: &Value) -> Option<String> {
+    service_host(profile, None)
+}
+
 /// The host to dial for `service` of the peer `profile` (TS 29.510 §6.1.6.2.3:
 /// the service's endpoints, then its FQDN, then the NF's): the first `ipEndPoints`
-/// entry with an address, else the service `fqdn`, else [`profile_host`].
+/// entry with an address, else the service `fqdn`, else the NF's address, else its
+/// `fqdn`.
+///
+/// Over TLS it is the service's `fqdn`, else the NF's, and an address only when neither
+/// has one (Table 6.2.6.2.4-1 NOTE 1, #2918). The client then connects to the profile's
+/// address and verifies the name.
 pub fn service_host(profile: &Value, service: Option<&Value>) -> Option<String> {
-    service
+    let endpoint = service
         .and_then(|s| s.get("ipEndPoints"))
         .and_then(Value::as_array)
-        .and_then(|eps| eps.iter().find_map(endpoint_host))
-        .or_else(|| {
-            service
-                .and_then(|s| s.get("fqdn"))
-                .and_then(Value::as_str)
-                .filter(|h| !h.is_empty())
-                .map(str::to_string)
-        })
-        .or_else(|| profile_host(profile))
+        .and_then(|eps| eps.iter().find_map(endpoint_host));
+    let service_name = service.and_then(fqdn_of);
+    if over_tls(service.map(scheme_of).unwrap_or_default()) {
+        if let Some(name) = service_name.or_else(|| fqdn_of(profile)) {
+            if let Some(address) = endpoint.or_else(|| profile_address(profile)) {
+                // The ports the callers use when the profile states none.
+                let ports = service_port(service).map_or(vec![80, 7777], |port| vec![port]);
+                for port in ports {
+                    note_address(name, port, &address);
+                }
+            }
+            return Some(name.to_string());
+        }
+    }
+    endpoint
+        .or_else(|| service_name.map(str::to_string))
+        .or_else(|| profile_address(profile))
+        .or_else(|| fqdn_of(profile).map(str::to_string))
+}
+
+/// The `scheme` of an NFService; `http` unless it says `https`.
+fn scheme_of(service: &Value) -> UriScheme {
+    match service.get("scheme").and_then(Value::as_str) {
+        Some(s) if s.eq_ignore_ascii_case("https") => UriScheme::Https,
+        _ => UriScheme::Http,
+    }
 }
 
 /// The port of `service`'s first `ipEndPoints` entry that has one.
@@ -196,7 +269,8 @@ pub fn service_port(service: Option<&Value>) -> Option<u16> {
         .and_then(|p| u16::try_from(p).ok())
 }
 
-/// Copy a peer profile's `fqdn`, `ipv4Addresses` and `ipv6Addresses` into `instance`.
+/// Copy a peer profile's `fqdn`, `ipv4Addresses` and `ipv6Addresses` into `instance`,
+/// and its `priority` and `capacity`, which decide its place among others (#2919).
 pub fn read_instance_addresses(instance: &mut NfInstance, profile: &Value) {
     let list = |key: &str| -> Vec<String> {
         profile
@@ -215,10 +289,16 @@ pub fn read_instance_addresses(instance: &mut NfInstance, profile: &Value) {
     if let Some(fqdn) = profile.get("fqdn").and_then(Value::as_str) {
         instance.fqdn = Some(fqdn.to_string());
     }
+    if let Some(priority) = u16_member(profile, "priority") {
+        instance.priority = priority;
+    }
+    if let Some(capacity) = u16_member(profile, "capacity") {
+        instance.capacity = capacity;
+    }
 }
 
-/// Copy a peer NFService's first endpoint (its address of either type, and port)
-/// and its `fqdn` into `service`.
+/// Copy a peer NFService's first endpoint (its address of either type, and port),
+/// its `fqdn`, `scheme`, `priority` and `capacity` into `service`.
 pub fn read_service_addresses(service: &mut NfService, json: &Value) {
     if let Some(host) = json
         .get("ipEndPoints")
@@ -233,6 +313,9 @@ pub fn read_service_addresses(service: &mut NfService, json: &Value) {
     if let Some(fqdn) = json.get("fqdn").and_then(Value::as_str) {
         service.fqdn = Some(fqdn.to_string());
     }
+    service.scheme = scheme_of(json);
+    service.priority = u16_member(json, "priority");
+    service.capacity = u16_member(json, "capacity");
 }
 
 /// Put every one of `hosts` in the self instance's address of its type, the
@@ -399,6 +482,27 @@ fn scan(v: &Value, path: &str, problems: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2918: the addresses noted for names stay bounded, the oldest note goes first,
+    /// and a name is looked up without regard to case.
+    #[test]
+    fn noted_addresses_are_bounded_2918() {
+        note_address("Kept.example", 1, "192.0.2.1");
+        for port in 0..NOTED_ADDRESSES_MAX as u16 {
+            if port % 100 == 0 {
+                note_address("kept.example", 1, "192.0.2.2");
+            }
+            note_address("many.example", port, "192.0.2.3");
+        }
+        let len = NOTED_ADDRESSES.lock().expect("lock").1.len();
+        assert!(len <= NOTED_ADDRESSES_MAX, "{len}");
+        assert_eq!(
+            noted_address("KEPT.example", 1).as_deref(),
+            Some("192.0.2.2")
+        );
+        assert_eq!(noted_address("many.example", 0), None);
+        assert_eq!(noted_address("kept.example", 2), None, "another port");
+    }
     use serde_json::json;
 
     fn built(host: &str) -> Value {

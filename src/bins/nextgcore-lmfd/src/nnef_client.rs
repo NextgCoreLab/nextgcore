@@ -36,7 +36,13 @@ pub const GET_UEID_MAPPING_PATH: &str = "/nnef-ueid/v1/get-ueid-mapping";
 
 /// The NEF's `nnef-ueid` endpoint (scheme, host, port) in an NRF search result.
 pub fn parse_nef_search_result(json: &Value) -> Option<(String, String, u16)> {
-    json.get("nfInstances")?.as_array()?.iter().find_map(|nf| {
+    nextgcore_sbi::selection::order_profiles(
+        json.get("nfInstances")?.as_array()?,
+        SERVICE_NAME,
+        nextgcore_sbi::selection::Among::ByCapacity,
+    )
+    .into_iter()
+    .find_map(|nf| {
         let svc = nf
             .get("nfServices")?
             .as_array()?

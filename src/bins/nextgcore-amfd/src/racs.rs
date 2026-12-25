@@ -845,18 +845,7 @@ pub fn add_capability_ies(pdu: Vec<u8>, id: Option<&[u8]>, capability: Option<&[
 async fn resolve_ucmf_endpoint() -> Option<(String, u16)> {
     use nextgcore_sbi::context::{global_context, NfInstance};
     let service = nextgcore_sbi::types::SbiServiceType::NucmfUecapabilitymanagement;
-    let from = |instances: Vec<NfInstance>| {
-        let inst = instances.first()?;
-        let svc = inst.find_service(service)?;
-        let host = svc
-            .ip_addresses
-            .first()
-            .or(inst.ipv4_addresses.first())
-            .or(inst.ipv6_addresses.first())
-            .or(svc.fqdn.as_ref())
-            .or(inst.fqdn.as_ref())?;
-        Some((host.clone(), svc.port))
-    };
+    let from = |instances: Vec<NfInstance>| instances.first().and_then(|i| i.endpoint_for(service));
     let ctx = global_context();
     if let Some(ep) = from(ctx.find_nf_instances_by_service(service).await) {
         return Some(ep);

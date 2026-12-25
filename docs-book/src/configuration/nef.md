@@ -47,7 +47,7 @@ Everything else is configured by flags.
 | `--udm-uri` | string | unset | UDM base URI for southbound `Nudm_EE`. Same deferral when unset. |
 | `--udm-sdm-uri` | string | `--udm-uri` | UDM used to resolve an AF-supplied GPSI (`msisdn`/`externalId`) to a SUPI via `id-translation-result`. With neither set, GPSI-targeted requests are refused. |
 | `--udr-uri` | string | unset | #2260: UDR where AF-provisioned Ranging/SL UE ID mappings are stored (`3gpp-ueid/v1/{afId}/pp`, TS 29.522 §4.4.32.4, into TS 29.519 `application-data/ueid-mappings`), and (#2271) where Nnef_UEId mapping retrieval reads them. Unset: both answer 503. |
-| `--notify-base` | string | `http://{advertised host}:{sbi-port}` | Externally routable base of the notification callback handed to AMF/UDM. One naming no host or a wildcard host is refused. With a wildcard `--sbi-addr`, nothing to advertise and no `--notify-base`, nefd refuses to start (#1322). |
+| `--notify-base` | string | `{scheme of the listener}://{advertised host}:{sbi-port}` | Externally routable base of the notification callback handed to AMF/UDM. One naming no host or a wildcard host is refused. With a wildcard `--sbi-addr`, nothing to advertise and no `--notify-base`, nefd refuses to start (#1322). |
 | `--max-subscriptions` | usize | `4096` | Maximum stored northbound monitoring subscriptions. |
 | `--max-transactions` | usize | `4096` | Maximum stored device-triggering transactions. |
 | `--state-file` | path | unset | JSON snapshot of monitoring subscriptions and device-triggering transactions. Falls back to `NEXTGCORE_NEF_STATE_FILE`; an empty value is unset. An unreadable snapshot fails startup. |

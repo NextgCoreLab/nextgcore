@@ -4,7 +4,8 @@
 #   k8s/demo-check.sh verify-dccf                     every case
 #   VERIFY_CASE=collect k8s/demo-check.sh verify-dccf    one of them (scenario.sh)
 #
-#   dccf.yaml          dccfd of the stock image, with coordination on
+#   dccf.yaml          dccfd of the stock image, with coordination on, and a config file
+#                      that the consent case starts it with
 #   scenario.sh        the run; see its header
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
 #

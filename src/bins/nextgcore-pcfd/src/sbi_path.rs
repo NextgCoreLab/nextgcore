@@ -1602,15 +1602,19 @@ fn parse_instance_endpoint(
     None
 }
 
-/// Parse the first matching service endpoint from an NRF SearchResult body.
+/// The service endpoint to take from an NRF SearchResult body: a fixed order (#2919),
+/// as the PCF finds what it keeps at a BSF or UDR again by discovering anew.
 fn parse_first_endpoint(
     json: &serde_json::Value,
     service_name: &str,
 ) -> Option<DiscoveredEndpoint> {
-    json.get("nfInstances")?
-        .as_array()?
-        .iter()
-        .find_map(|nf| parse_instance_endpoint(nf, service_name))
+    nextgcore_sbi::selection::order_profiles(
+        json.get("nfInstances")?.as_array()?,
+        service_name,
+        nextgcore_sbi::selection::Among::Fixed,
+    )
+    .into_iter()
+    .find_map(|nf| parse_instance_endpoint(nf, service_name))
 }
 
 /// Which rule picked the AMF endpoint a UE-policy leg is about to dial (#92).
@@ -3652,6 +3656,29 @@ pub fn pcf_sess_deregister_bsf_binding(binding_id: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2919: what the PCF keeps at a BSF is found again there: of equal BSFs the same
+    /// one is taken, in whatever order the NRF lists them, and priority goes first.
+    #[test]
+    fn the_same_bsf_is_taken_each_time_2919() {
+        let bsf = |id: &str, port: u16, priority: u16| {
+            serde_json::json!({
+                "nfInstanceId": id, "ipv4Addresses": ["192.0.2.1"], "priority": priority,
+                "nfServices": [{ "serviceName": "nbsf-management",
+                                 "ipEndPoints": [{ "port": port }] }]
+            })
+        };
+        let taken = |listed: [serde_json::Value; 2]| {
+            parse_first_endpoint(
+                &serde_json::json!({ "nfInstances": listed }),
+                "nbsf-management",
+            )
+            .map(|ep| ep.port)
+        };
+        assert_eq!(taken([bsf("a", 1, 1), bsf("b", 2, 1)]), Some(1));
+        assert_eq!(taken([bsf("b", 2, 1), bsf("a", 1, 1)]), Some(1));
+        assert_eq!(taken([bsf("a", 1, 3), bsf("b", 2, 1)]), Some(2));
+    }
 
     /// #2237 (R45 on #2233): the resource-URI expectation's checks run in every
     /// order, not only after a sibling published the PCF identity: with none,

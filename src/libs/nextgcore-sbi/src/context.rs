@@ -11,6 +11,7 @@ use tokio::sync::RwLock;
 use crate::client::SbiClient;
 use crate::client_cache::ClientCache;
 use crate::message::{PlmnId, SNssai};
+use crate::selection::{order_instances, Among, DEFAULT_CAPACITY, DEFAULT_PRIORITY};
 use crate::types::{NfType, SbiServiceType, UriScheme};
 
 /// NF Service information
@@ -38,6 +39,11 @@ pub struct NfService {
     /// which a consumer that named it takes before its NF's (TS 29.518
     /// §5.2.2.3.5.3 step 1). Empty when it names none.
     pub default_notification_subscriptions: Vec<serde_json::Value>,
+    /// The NFService's own `priority` (TS 29.510 §6.1.6.2.3), which goes before its
+    /// NF's (#2919). `None` when it states none.
+    pub priority: Option<u16>,
+    /// The NFService's own `capacity`, likewise.
+    pub capacity: Option<u16>,
 }
 
 impl NfService {
@@ -52,6 +58,8 @@ impl NfService {
             port: 80,
             service_instance_id: None,
             default_notification_subscriptions: Vec::new(),
+            priority: None,
+            capacity: None,
         }
     }
 }
@@ -115,8 +123,8 @@ impl NfInstance {
             services: Vec::new(),
             heartbeat_interval: 10,
             load: 0,
-            priority: 0,
-            capacity: 100,
+            priority: DEFAULT_PRIORITY,
+            capacity: DEFAULT_CAPACITY,
             lmf_info: None,
             nf_set_ids: Vec::new(),
             default_notification_subscriptions: Vec::new(),
@@ -154,12 +162,33 @@ impl NfInstance {
     }
 
     /// This instance's own host (TS 29.510 §6.1.6.2.2): its first IPv4 address, else
-    /// its first IPv6 address, else its FQDN (#1324).
+    /// its first IPv6 address, else its FQDN (#1324); over TLS its FQDN first (#2918).
     pub fn host(&self) -> Option<&String> {
-        self.ipv4_addresses
-            .first()
-            .or(self.ipv6_addresses.first())
-            .or(self.fqdn.as_ref())
+        self.host_of(None)
+    }
+
+    /// The host to dial for `service`, else for the instance. Over TLS it is the
+    /// service's FQDN, else the instance's (TS 29.510 Table 6.2.6.2.4-1 NOTE 1), and
+    /// the client connects to the address noted for it
+    /// ([`crate::nf_addressing::note_address`]).
+    fn host_of<'a>(&'a self, service: Option<&'a NfService>) -> Option<&'a String> {
+        let address = service
+            .and_then(|s| s.ip_addresses.first())
+            .or(self.ipv4_addresses.first())
+            .or(self.ipv6_addresses.first());
+        let stated = |name: &'a Option<String>| name.as_ref().filter(|n| !n.is_empty());
+        let name = service
+            .and_then(|s| stated(&s.fqdn))
+            .or_else(|| stated(&self.fqdn));
+        let scheme = service.map(|s| s.scheme).unwrap_or_default();
+        match (name, address) {
+            (Some(name), Some(address)) if crate::nf_addressing::over_tls(scheme) => {
+                let port = service.or(self.services.first()).map_or(80, |s| s.port);
+                crate::nf_addressing::note_address(name, port, address);
+                Some(name)
+            }
+            (name, address) => address.or(name),
+        }
     }
 
     /// Find a service by type
@@ -171,20 +200,14 @@ impl NfInstance {
 
     /// The `(host, port)` a consumer dials for `service_type` on this instance:
     /// the service's own IP, else the instance IPv4, else its IPv6, else the service FQDN, else
-    /// the instance FQDN, on the service's port. The one spelling every
+    /// the instance FQDN, on the service's port; over TLS the FQDNs first (#2918). The one
+    /// spelling every
     /// consumer uses, so a failed endpoint can be matched back to its profile
     /// (#435, #664).
     pub fn endpoint_for(&self, service_type: SbiServiceType) -> Option<(String, u16)> {
         let svc = self.find_service(service_type)?;
         // #1324: an IPv6-only instance is reachable too.
-        let host = svc
-            .ip_addresses
-            .first()
-            .or(self.ipv4_addresses.first())
-            .or(self.ipv6_addresses.first())
-            .or(svc.fqdn.as_ref())
-            .or(self.fqdn.as_ref())?;
-        Some((host.clone(), svc.port))
+        Some((self.host_of(Some(svc))?.clone(), svc.port))
     }
 
     /// Every `(host, port)` this instance can be reached at, for any service.
@@ -419,17 +442,24 @@ impl SbiContext {
         })
     }
 
-    /// Order `instances` so held-down ones come last, and before them those whose
-    /// traffic is being reduced (#2922), keeping the rest in their order. A held-down instance stays selectable when nothing else exists:
-    /// avoiding a peer is not the same as refusing the only one there is.
-    fn healthy_first(&self, mut instances: Vec<NfInstance>) -> Vec<NfInstance> {
+    /// Order `instances` for selection ([`crate::selection`], #2919), held-down ones
+    /// last, and before them those whose traffic is being reduced (#2922). A held-down
+    /// instance stays selectable when nothing else exists: avoiding a peer is not the
+    /// same as refusing the only one there is.
+    fn in_order(
+        &self,
+        instances: Vec<NfInstance>,
+        service: Option<SbiServiceType>,
+        among: Among,
+    ) -> Vec<NfInstance> {
         let now = Instant::now();
         let reduced = |i: &NfInstance| {
             i.endpoints()
                 .any(|(h, p)| crate::throttle::status_throttle().reduces(h, p, now))
         };
-        instances.sort_by_cached_key(|i| (self.instance_held_down(i), reduced(i)));
-        instances
+        order_instances(instances, service, among, |i| {
+            (self.instance_held_down(i), reduced(i))
+        })
     }
 
     /// Register this NF's NRF re-discovery (#664).
@@ -678,7 +708,8 @@ impl SbiContext {
             .map(|cached| cached.instance.clone())
     }
 
-    /// Find non-expired NF instances by type
+    /// Find non-expired NF instances by type, in the order to take them: the lowest
+    /// priority value first, among equals at random by capacity (#2919).
     ///
     /// Instances with a held-down endpoint (#664) come last, so `first()` picks a
     /// peer that has not just failed whenever one exists.
@@ -691,13 +722,25 @@ impl SbiContext {
                 .map(|cached| cached.instance.clone())
                 .collect()
         };
-        self.healthy_first(found)
+        self.in_order(found, None, Among::ByCapacity)
     }
 
-    /// Find non-expired NF instances by service type
+    /// Find non-expired NF instances by service type, in the order to take them: the
+    /// lowest priority value first, among equals at random by capacity (#2919). A
+    /// consumer that keeps something at the producer records which one it took.
     pub async fn find_nf_instances_by_service(
         &self,
         service_type: SbiServiceType,
+    ) -> Vec<NfInstance> {
+        self.find_nf_instances_by_service_among(service_type, Among::ByCapacity)
+            .await
+    }
+
+    /// [`Self::find_nf_instances_by_service`], with equals ordered as `among` says.
+    pub async fn find_nf_instances_by_service_among(
+        &self,
+        service_type: SbiServiceType,
+        among: Among,
     ) -> Vec<NfInstance> {
         let found: Vec<NfInstance> = {
             let instances = self.nf_instances.read().await;
@@ -715,7 +758,7 @@ impl SbiContext {
                 .collect()
         };
         // Held-down instances last (#664), as in `find_nf_instances_by_type`.
-        self.healthy_first(found)
+        self.in_order(found, Some(service_type), among)
     }
 
     /// The client configuration for dialling `host:port`.

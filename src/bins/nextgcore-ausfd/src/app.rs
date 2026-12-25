@@ -2017,17 +2017,7 @@ pub(crate) async fn choose_udm() -> Result<(String, u16), String> {
         }
         instances = sbi_ctx.find_nf_instances_by_service(service).await;
     }
-    let discovered = instances.iter().find_map(|udm| {
-        let ueau = udm.find_service(service)?;
-        let host = ueau
-            .fqdn
-            .as_ref()
-            .or(udm.fqdn.as_ref())
-            .or(ueau.ip_addresses.first())
-            .or(udm.ipv4_addresses.first())
-            .or(udm.ipv6_addresses.first())?;
-        Some((host.clone(), ueau.port))
-    });
+    let discovered = instances.iter().find_map(|udm| udm.endpoint_for(service));
     if let Some(udm) = discovered {
         return Ok(udm);
     }
