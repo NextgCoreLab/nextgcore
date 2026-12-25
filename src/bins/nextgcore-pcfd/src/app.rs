@@ -6708,6 +6708,7 @@ mod tests {
                     direction: nudr_handler::FlowDirection::Downlink,
                     description: "permit out ip from any to assigned".to_string(),
                 }],
+                ..Default::default()
             }],
         };
 
@@ -6763,6 +6764,7 @@ mod tests {
                     direction: nudr_handler::FlowDirection::Downlink,
                     description: "permit out ip from any to assigned".to_string(),
                 }],
+                ..Default::default()
             }],
         };
 
@@ -8101,6 +8103,7 @@ mod tests {
                 qos_index: 5,
                 flow_status: npcf_handler::FlowStatus::Enabled,
                 flows: vec![],
+                ..Default::default()
             }],
         };
         let dec = build_sm_policy_decision("p-arp", &session_data);
@@ -8154,6 +8157,7 @@ mod tests {
                 qos_index: 1,
                 flow_status: npcf_handler::FlowStatus::Enabled,
                 flows: vec![],
+                ..Default::default()
             }],
             ..default_only
         };
@@ -14607,10 +14611,8 @@ mod tests {
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        assert!(
-            pa_allowed.contains(&"AF") && pa_allowed.contains(&"NEF"),
-            "AF and NEF must be allowed to consume policy authorization, got {pa_allowed:?}"
-        );
+        // The known consumers of TS 29.514 §4.1.3.2 (#2871).
+        assert_eq!(pa_allowed, ["AF", "NEF", "TSCTSF", "PCF"]);
 
         // The service added by #90.
         assert!(
@@ -14641,7 +14643,7 @@ mod tests {
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        for t in ["AMF", "SMF", "AF", "NEF", "NWDAF"] {
+        for t in ["AMF", "SMF", "AF", "NEF", "NWDAF", "TSCTSF", "PCF"] {
             assert!(
                 allowed.contains(&t),
                 "NF-level allowedNfTypes must include {t}, got {allowed:?}"
@@ -16030,6 +16032,7 @@ mod tests {
                         qos_index: 5,
                         flow_status: npcf_handler::FlowStatus::Enabled,
                         flows: vec![],
+                        ..Default::default()
                     }];
                 }
             },

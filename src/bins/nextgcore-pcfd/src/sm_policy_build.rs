@@ -147,18 +147,9 @@ pub fn build_sm_policy_decision(
             }),
         );
 
-        // Per-rule QoS decision. ARP is included on every provisioned QosData
-        // (TS 29.512 §5.6.2.8, pcfd-07); the subscription PccRule model carries
-        // no per-rule maxbr/gbr, so those are emitted only when present.
-        qos_map.insert(
-            rule_qos_id.clone(),
-            serde_json::json!({
-                // TS 29.512 Table 5.6.2.8-1: mandatory qosId (== map key).
-                "qosId": rule_qos_id,
-                "5qi": rule.qos_index,
-                "arp": arp.clone(),
-            }),
-        );
+        // Per-rule QoS decision (TS 29.512 §4.2.6.6.2, #2850).
+        let qos = rule_qos_data(rule_qos_id.clone(), rule, session_data);
+        qos_map.insert(rule_qos_id, qos.to_json());
     }
 
     // Default match-all PCC rule (lowest precedence) so charging and
@@ -220,6 +211,32 @@ pub fn build_sm_policy_decision(
         chg_decs: serde_json::Value::Object(chg_map),
         traff_cont_decs: serde_json::Value::Object(tc_map),
         triggers,
+    }
+}
+
+/// The QosData of a provisioned rule: its own ARP or that of the session, its
+/// maximum rates, and for a GBR 5QI its guaranteed ones. The maximum of a GBR rule
+/// "shall" be there, so it is the guaranteed rate when none is provisioned.
+fn rule_qos_data(
+    qos_id: String,
+    rule: &nudr_handler::PccRule,
+    session: &nudr_handler::SessionData,
+) -> npcf_handler::QosData {
+    let gbr = npcf_handler::is_gbr_5qi(rule.qos_index);
+    let guaranteed = |bps: Option<u64>| bps.filter(|_| gbr);
+    let (gbr_ul, gbr_dl) = (guaranteed(rule.gbr_uplink), guaranteed(rule.gbr_downlink));
+    npcf_handler::QosData {
+        qos_id,
+        five_qi: rule.qos_index,
+        maxbr_ul: rule.mbr_uplink.or(gbr_ul).map(format_bitrate),
+        maxbr_dl: rule.mbr_downlink.or(gbr_dl).map(format_bitrate),
+        gbr_ul: gbr_ul.map(format_bitrate),
+        gbr_dl: gbr_dl.map(format_bitrate),
+        arp: rule.arp.or(Some(npcf_handler::QosArp {
+            priority_level: session.arp_priority_level,
+            preempt_cap: session.arp_preempt_cap,
+            preempt_vuln: session.arp_preempt_vuln,
+        })),
     }
 }
 
