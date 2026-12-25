@@ -52,10 +52,13 @@ use std::time::Duration;
 
 mod context;
 mod data_network;
+mod dns_buffer;
+mod dns_ecs;
 #[cfg(feature = "dns-udp")]
 mod dns_limits;
 mod dns_report;
 mod dns_rules;
+use dns_rules::base_patterns;
 #[cfg(feature = "dns-udp")]
 mod dns_tcp;
 #[cfg(feature = "dns-udp")]
@@ -193,6 +196,8 @@ struct DnsYaml {
     advertise_addresses: Option<Vec<std::net::IpAddr>>,
     /// How long a DNS answer waits for the report to the SMF (#3048).
     report_wait_ms: Option<u64>,
+    /// How long a DNS message that a rule holds waits for the SMF (#3330).
+    buffer_wait_ms: Option<u64>,
     /// How long an SMF is unknown to the NRF before its DNS contexts are removed (#3049).
     smf_lost_grace_s: Option<u64>,
     /// DNS/UDP listener overrides (#276). Present only with the `dns-udp`
@@ -560,6 +565,12 @@ async fn main() -> Result<()> {
             {
                 context.set_report_wait(Duration::from_millis(ms));
             }
+            if let Some(ms) = section
+                .and_then(|s| s.dns.as_ref())
+                .and_then(|d| d.buffer_wait_ms)
+            {
+                context.set_buffer_wait(Duration::from_millis(ms));
+            }
         };
     }
 
@@ -865,6 +876,20 @@ async fn easdf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
             "GET" => handle_dns_query(&request).await,
             _ => send_method_not_allowed(method, "dns-queries"),
         },
+        // #3331: Neasdf_BaselineDNSPattern as in TS 29.556.
+        ["neasdf-baselinednspattern", "v1", "base-dns-patterns", _, segments @ ..]
+            if segments.iter().any(|s| !s.is_empty()) =>
+        {
+            let of = path.split_once(base_patterns::PATH);
+            let pattern = of.map(|(_, pattern)| pattern).unwrap_or_default();
+            match method {
+                "PUT" => handle_base_pattern_put(pattern, &request),
+                "PATCH" => handle_base_pattern_patch(pattern, &request),
+                "DELETE" => handle_base_pattern_delete(pattern, &request),
+                _ => send_method_not_allowed(method, "base-dns-patterns/{smfId}/{segments}"),
+            }
+        }
+        // The resource of earlier releases, kept for one more.
         // #114: Neasdf_BaselineDNSPattern (TS 23.501 Table 7.2.25-1) -- the
         // second EASDF service, previously absent entirely.
         ["neasdf-baselinednspattern", "v1", "baseline-dns-patterns"] => match method {
@@ -886,6 +911,7 @@ async fn easdf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
 fn refused_body(status: u16, detail: &str, cause: Option<&'static str>) -> Box<SbiResponse> {
     Box::new(match status {
         501 => send_error(501, "Not Implemented", detail, cause),
+        403 => send_error(403, "Forbidden", detail, cause),
         _ => send_bad_request(detail, cause),
     })
 }
@@ -953,6 +979,12 @@ async fn handle_dns_context_create(request: &SbiRequest) -> SbiResponse {
     };
     let read = parse_json_body(request).and_then(|data| Ok((read_dns_context(&data)?, data)));
     let (dns_context, data) = match read {
+        Ok((context, _)) if !context.one_time.is_empty() => {
+            return send_bad_request(
+                "a one-time rule is for a DNS message that waits, and a new context has none",
+                Some("OPTIONAL_IE_INCORRECT"),
+            )
+        }
         Ok((context, data)) => (context.with_owner(owner), data),
         Err(response) => return *response,
     };
@@ -1040,8 +1072,10 @@ async fn handle_dns_context_update(ctx_id: &str, request: &SbiRequest) -> SbiRes
         Ok(c) => c.dns_context_replace(ctx_id, replacement),
         Err(_) => return send_internal_error("EASDF context lock poisoned"),
     };
-    if !replaced {
-        return dns_context_not_found(ctx_id);
+    match replaced {
+        Ok(true) => {}
+        Ok(false) => return dns_context_not_found(ctx_id),
+        Err(refused) => return *refused_body(refused.status, &refused.detail, refused.cause),
     }
 
     log::info!("DNS context updated: id={ctx_id}");
@@ -1085,9 +1119,13 @@ async fn handle_dns_context_patch(ctx_id: &str, request: &SbiRequest) -> SbiResp
             Ok(c) => c.dns_context_replace_body(ctx_id, Some(&before.raw), replacement),
             Err(_) => return send_internal_error("EASDF context lock poisoned"),
         };
-        if replaced {
-            log::info!("DNS context modified: id={ctx_id}");
-            return SbiResponse::with_status(204);
+        match replaced {
+            Ok(true) => {
+                log::info!("DNS context modified: id={ctx_id}");
+                return SbiResponse::with_status(204);
+            }
+            Ok(false) => {}
+            Err(refused) => return *refused_body(refused.status, &refused.detail, refused.cause),
         }
     }
 }
@@ -1173,15 +1211,19 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
     };
     // #3326: a query that the caller forwards gets its response there, out of reach of the
     // rules for responses.
-    if let Some(handling) = handling {
-        handling.report_query().await;
+    let mut subnet = None;
+    if let Some(mut handling) = handling {
+        if handling.on_query().await {
+            outcome = handling.outcome().unwrap_or_else(|| static_outcome(&fqdn));
+        }
+        subnet = handling.client_subnet();
         let addresses = match &outcome {
             ResolveOutcome::Resolved(addresses) => Some(addresses.as_slice()),
             ResolveOutcome::Miss => Some(&[][..]),
             _ => None,
         };
         if let Some(addresses) = addresses {
-            if !handling.on_response(addresses).await {
+            if !handling.on_response(addresses, None).await {
                 outcome = ResolveOutcome::Discard;
             }
         }
@@ -1227,13 +1269,19 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
                 "easAddresses": addresses,
             }))
             .unwrap_or_else(|_| SbiResponse::with_status(200)),
-        ResolveOutcome::Forward(upstream) => SbiResponse::with_status(200)
-            .with_json_body(&serde_json::json!({
+        ResolveOutcome::Forward(upstream) => {
+            let mut answer = serde_json::json!({
                 "fqdn": fqdn,
                 "action": "FORWARD",
                 "dnsServer": upstream,
-            }))
-            .unwrap_or_else(|_| SbiResponse::with_status(200)),
+            });
+            if let Some(subnet) = subnet {
+                answer["ecsOption"] = subnet.instruction();
+            }
+            SbiResponse::with_status(200)
+                .with_json_body(&answer)
+                .unwrap_or_else(|_| SbiResponse::with_status(200))
+        }
         ResolveOutcome::ForwardToAny(_) | ResolveOutcome::Discard => SbiResponse::with_status(200)
             .with_json_body(&serde_json::json!({ "fqdn": fqdn, "action": "DISCARD" }))
             .unwrap_or_else(|_| SbiResponse::with_status(200)),
@@ -1242,6 +1290,13 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
             Some("FQDN_NOT_FOUND"),
         ),
     }
+}
+
+/// What a query gets that no DNS rule decides on.
+fn static_outcome(fqdn: &str) -> ResolveOutcome {
+    let context = easdf_self();
+    let outcome = context.read().map(|c| c.resolve_fqdn(fqdn));
+    outcome.unwrap_or(ResolveOutcome::Discard)
 }
 
 /// The `action` of a DNS message report.
@@ -1311,6 +1366,137 @@ fn split_uri(uri: &str) -> Option<(String, u16, String)> {
 // ---------------------------------------------------------------------------
 // #114: Neasdf_BaselineDNSPattern (TS 23.501 Table 7.2.25-1)
 // ---------------------------------------------------------------------------
+
+fn base_pattern_not_found() -> SbiResponse {
+    let cause = Some("BASELINE_DNS_PATTERN_NOT_FOUND");
+    send_not_found("The baseline DNS pattern is not found", cause)
+}
+
+/// PUT `.../base-dns-patterns/{smfId}/{smfImplementationSegmentPaths}`: create the pattern at the
+/// URI that the SMF chose, or replace its content (TS 29.556 §5.3.2.2, §5.3.2.3).
+fn handle_base_pattern_put(pattern: &str, request: &SbiRequest) -> SbiResponse {
+    let ctx = easdf_self();
+    let Ok(c) = ctx.read() else {
+        return send_internal_error("EASDF context lock poisoned");
+    };
+    let owner = match c.base_patterns().owner(pattern) {
+        Some(owner) => {
+            let operation = "Baseline DNS pattern Update";
+            let refused = owner_binding::refuse_non_owner(owner.as_deref(), request, operation);
+            if let Some(refused) = refused {
+                return refused;
+            }
+            owner
+        }
+        None => {
+            let operation = "Baseline DNS pattern Create";
+            match owner_binding::owner_for_new_resource(request, operation) {
+                Ok(owner) => owner,
+                Err(refused) => return *refused,
+            }
+        }
+    };
+    let body = match parse_json_body(request) {
+        Ok(body) => body,
+        Err(refused) => return *refused,
+    };
+    // This API has no optional feature.
+    let features = body.get("supportedFeatures").map(|_| "0");
+    let content = base_patterns::check_smf_id(pattern, owner.as_deref())
+        .and_then(|()| base_patterns::Content::read(body));
+    let content = match content {
+        Ok(content) => content,
+        Err(r) => return *refused_body(r.status, &r.detail, r.cause),
+    };
+    let max = c.max_dns_contexts();
+    match c.base_patterns().put(pattern, owner, content, max) {
+        base_patterns::Put::Created => {
+            log::info!("Baseline DNS pattern created");
+            let created = match features {
+                Some(features) => serde_json::json!({ "supportedFeatures": features }),
+                None => serde_json::json!({}),
+            };
+            SbiResponse::with_status(201)
+                .with_header("Location", format!("{}{pattern}", base_patterns::PATH))
+                .with_json_body(&created)
+                .unwrap_or_else(|_| SbiResponse::with_status(201))
+        }
+        base_patterns::Put::Replaced => SbiResponse::with_status(204),
+        base_patterns::Put::Taken => send_error(
+            403,
+            "Forbidden",
+            "the baseline DNS pattern belongs to another SMF",
+            Some("MODIFICATION_NOT_ALLOWED"),
+        ),
+        base_patterns::Put::Full => {
+            let err = EasdfContextError::MaxDnsContextsReached;
+            send_error(507, "Insufficient Storage", err.detail(), Some(err.cause()))
+        }
+    }
+}
+
+/// The owner check of a PATCH or DELETE; an unknown pattern is answered with 404.
+fn refuse_base_pattern(
+    pattern: &str,
+    request: &SbiRequest,
+    operation: &str,
+) -> Option<SbiResponse> {
+    let owner = easdf_self().read().ok()?.base_patterns().owner(pattern);
+    match owner {
+        Some(owner) => owner_binding::refuse_non_owner(owner.as_deref(), request, operation),
+        None => Some(base_pattern_not_found()),
+    }
+}
+
+/// PATCH: change a part of the pattern with a JSON Patch. All of it is applied, or nothing.
+fn handle_base_pattern_patch(pattern: &str, request: &SbiRequest) -> SbiResponse {
+    if let Some(refused) = refuse_base_pattern(pattern, request, "Baseline DNS pattern Update") {
+        return refused;
+    }
+    let patch = match parse_json_body(request) {
+        Ok(patch) => patch,
+        Err(refused) => return *refused,
+    };
+    let ctx = easdf_self();
+    // Again when another update came in between.
+    loop {
+        let Ok(c) = ctx.read() else {
+            return send_internal_error("EASDF context lock poisoned");
+        };
+        let Some(before) = c.base_patterns().raw(pattern) else {
+            return base_pattern_not_found();
+        };
+        let mut body = before.clone();
+        if let Err(why) = nextgcore_sbi::json_patch::apply_patch(&mut body, &patch) {
+            return send_bad_request(
+                &format!("The patch cannot be applied: {why}"),
+                Some("INVALID_MSG_FORMAT"),
+            );
+        }
+        let content = match base_patterns::Content::read(body) {
+            Ok(content) => content,
+            Err(r) => return *refused_body(r.status, &r.detail, r.cause),
+        };
+        match c.base_patterns().change(pattern, &before, content) {
+            Some(true) => return SbiResponse::with_status(204),
+            Some(false) => {}
+            None => return base_pattern_not_found(),
+        }
+    }
+}
+
+fn handle_base_pattern_delete(pattern: &str, request: &SbiRequest) -> SbiResponse {
+    if let Some(refused) = refuse_base_pattern(pattern, request, "Baseline DNS pattern Delete") {
+        return refused;
+    }
+    let ctx = easdf_self();
+    if ctx.read().is_ok_and(|c| c.base_patterns().remove(pattern)) {
+        log::info!("Baseline DNS pattern removed");
+        SbiResponse::with_status(204)
+    } else {
+        base_pattern_not_found()
+    }
+}
 
 /// Resource collection path for baseline DNS patterns.
 const BASELINE_PATTERNS_PATH: &str = "/neasdf-baselinednspattern/v1/baseline-dns-patterns";

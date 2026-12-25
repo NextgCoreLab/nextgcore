@@ -744,6 +744,7 @@ pub async fn run() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to start SBI server: {e}"))?;
     // #1877: BSF binding deregistrations that failed are retried until delivered.
     drop(crate::bsf_reconcile::spawn_reconciler());
+    drop(crate::npcf_eventexposure::spawn_timer());
 
     log::info!("SBI HTTP/2 server listening on {sbi_addr}");
 
@@ -1340,7 +1341,7 @@ const UE_POLICY_FEATURE_UE_POL_ASS_CH: u64 = 1 << 29;
 /// result (TS 29.571 §5.2.2). A missing, empty, or unparseable consumer value
 /// negotiates to "0" (no optional features) — never an error, so a consumer
 /// that omits `suppFeat` still gets a conformant, working feature set.
-fn negotiate_features(consumer_hex: Option<&str>, supported: u64) -> String {
+pub(crate) fn negotiate_features(consumer_hex: Option<&str>, supported: u64) -> String {
     format!("{:x}", negotiated_feature_bits(consumer_hex, supported))
 }
 
@@ -2084,15 +2085,9 @@ pub async fn handle_am_policy_update(pol_asso_id: &str, request: &SbiRequest) ->
     // subscriptions without a filterDnns match, which is the honest reading of
     // "this event has no DNN" rather than treating it as matching every DNN.
     if let Some((mcc, mnc)) = plmn_changed {
-        sbi_path::pcf_report_pc_event(
-            "PLMN_CH",
-            None,
-            serde_json::json!({
-                "supi": updated.supi,
-                "plmnId": {"mcc": mcc, "mnc": mnc},
-            }),
-        )
-        .await;
+        log::debug!("AM Policy {pol_asso_id}: the serving PLMN is now {mcc}/{mnc}");
+        let (subject, extra) = crate::npcf_eventexposure::serving_plmn_of(&updated);
+        sbi_path::pcf_report_pc_event("PLMN_CH", &subject, extra);
     }
 
     // The 200 response schema is PolicyUpdate, not PolicyAssociation: it carries
@@ -3042,11 +3037,15 @@ pub async fn handle_ue_policy_n1_notify(pol_asso_id: &str, request: &SbiRequest)
         if let ue_policy::UePolicyResultOutcome::Rejected(ref cause) = outcome {
             log::info!("[{pol_asso_id}] UE policy delivery rejected by UE: {cause}");
         }
-        let extra = match supi {
+        let extra = match &supi {
             Some(supi) => serde_json::json!({"supi": supi}),
             None => serde_json::json!({}),
         };
-        sbi_path::pcf_report_pc_event(event, None, extra).await;
+        let subject = crate::context::EventSubject {
+            supi,
+            ..Default::default()
+        };
+        sbi_path::pcf_report_pc_event(event, &subject, extra);
     }
 
     // Consumer callbacks acknowledge with 204 No Content (TS 29.518 §5.2.2.4).
@@ -3678,6 +3677,8 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
                     "NON_3GPP_ACCESS" => Some(crate::context::AccessType::NonThreeGppAccess),
                     _ => None,
                 });
+            sess.rat_type = crate::af_events::rat_type(&policy_data);
+            sess.serving_network = crate::af_events::serving_network(&policy_data);
             // #310: the reported subscribed session-AMBR, which the `SE_AMBR_CH` arm
             // bounds its authorisation by. Before #310 this field was written only by
             // `npcf_handler::pcf_npcf_smpolicycontrol_handle_create`, a dead C port
@@ -4569,9 +4570,6 @@ pub async fn handle_sm_policy_update_notify(
 
             // #2221: TS 29.512 §4.2.4.24, the SMF reporting QoS monitoring results.
             // They go on to the AFs whose policy they are for (TS 29.514 §4.2.5.14).
-            // An update that reports nothing else is answered with an empty
-            // decision: the reports change no policy, and the SMF applies the
-            // answer as a delta (§4.2.6.1).
             if triggers.iter().any(|t| t == "QOS_MONITORING") {
                 let reports: Vec<serde_json::Value> = update_data
                     .get("qosMonReports")
@@ -4584,16 +4582,10 @@ pub async fn handle_sm_policy_update_notify(
                      notification(s)",
                     reports.len()
                 );
-                let only_reports = triggers.iter().all(|t| t == "QOS_MONITORING")
-                    && update_data.as_object().is_some_and(|o| {
-                        o.keys()
-                            .all(|k| k == "repPolicyCtrlReqTriggers" || k == "qosMonReports")
-                    });
-                if only_reports {
-                    return SbiResponse::with_status(200)
-                        .with_json_body(&serde_json::json!({}))
-                        .unwrap_or_else(|_| SbiResponse::with_status(200));
-                }
+            }
+            // #2875: TS 29.512 §4.2.4.20, a guaranteed rate that is not kept, or is again.
+            if triggers.iter().any(|t| t == "QOS_NOTIF") {
+                crate::af_events::qos_notified(sess.id, update_data.get("qncReports"));
             }
 
             // TS 29.513 §6: the BSF binding advertises this session's UE IP, so a
@@ -4674,47 +4666,27 @@ pub async fn handle_sm_policy_update_notify(
                             })
                         })
                         .unwrap_or_else(|| sess.clone());
-                    if previously_known {
-                        let rat_type = update_data
-                            .get("ratType")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        let mut extra = serde_json::json!({
-                            "accType": match new_access {
-                                crate::context::AccessType::ThreeGppAccess => "3GPP_ACCESS",
-                                crate::context::AccessType::NonThreeGppAccess => "NON_3GPP_ACCESS",
-                            },
-                        });
-                        // Carried through verbatim only when the SMF sent them —
-                        // `PcEventNotification` members this PCF does not hold stay
-                        // absent rather than being invented.
-                        if let Some(obj) = extra.as_object_mut() {
-                            if let Some(rat) = rat_type {
-                                obj.insert("ratType".to_string(), serde_json::json!(rat));
-                            }
-                            for member in ["addAccessInfo", "relAccessInfo"] {
-                                if let Some(v) = update_data.get(member) {
-                                    obj.insert(member.to_string(), v.clone());
-                                }
-                            }
-                            if let Some(ref dnn) = latest.dnn {
-                                obj.insert(
-                                    "pduSessionInfo".to_string(),
-                                    serde_json::json!({
-                                        "dnn": dnn,
-                                        "snssai": {
-                                            "sst": latest.s_nssai.sst,
-                                            "sd": latest.s_nssai.sd,
-                                        },
-                                    }),
-                                );
+                    if let Some((subject, mut extra)) =
+                        crate::npcf_eventexposure::access_type_of(&latest)
+                            .filter(|_| previously_known)
+                    {
+                        // Carried through verbatim only when the SMF sent them: the RAT
+                        // type held is the one of the access before.
+                        if let Some(members) = extra.as_object_mut() {
+                            members.remove("ratType");
+                        }
+                        for member in ["ratType", "addAccessInfo", "relAccessInfo"] {
+                            if let Some(v) = update_data.get(member) {
+                                extra[member] = v.clone();
                             }
                         }
-                        sbi_path::pcf_report_pc_event("AC_TY_CH", latest.dnn.as_deref(), extra)
-                            .await;
+                        sbi_path::pcf_report_pc_event("AC_TY_CH", &subject, extra);
                     }
                 }
             }
+
+            // #2876: and the AFs that want to know.
+            crate::af_events::access_reported(&sess, &update_data);
 
             // #2315 review R2: the SMF's PCC rule reports (TS 29.512 §4.2.4.15,
             // `SmPolicyUpdateContextData.ruleReports`), as smfd sends them. Before, this
@@ -4730,21 +4702,25 @@ pub async fn handle_sm_policy_update_notify(
                 );
                 // #2845: the resources the AFs asked for are allocated.
                 crate::af_events::allocation_reported(sess.id, &triggers, &reports);
-                // An Update that only reports is answered with an empty decision, as
-                // for QOS_MONITORING above.
-                const REPORTS: [&str; 2] = ["SUCC_RES_ALLO", "QOS_MONITORING"];
-                const MEMBERS: [&str; 3] =
-                    ["repPolicyCtrlReqTriggers", "ruleReports", "qosMonReports"];
-                if triggers.iter().any(|t| t == REPORTS[0])
-                    && triggers.iter().all(|t| REPORTS.contains(&t.as_str()))
-                    && update_data
-                        .as_object()
-                        .is_some_and(|o| o.keys().all(|k| MEMBERS.contains(&k.as_str())))
-                {
-                    return SbiResponse::with_status(200)
-                        .with_json_body(&serde_json::json!({}))
-                        .unwrap_or_else(|_| SbiResponse::with_status(200));
-                }
+            }
+
+            // An update that only reports is answered with an empty decision: it changes
+            // no policy, and the SMF applies the answer as a delta (§4.2.6.1).
+            const REPORTS: [&str; 3] = ["SUCC_RES_ALLO", "QOS_MONITORING", "QOS_NOTIF"];
+            const MEMBERS: [&str; 4] = [
+                "repPolicyCtrlReqTriggers",
+                "ruleReports",
+                "qosMonReports",
+                "qncReports",
+            ];
+            let mut members = update_data.as_object().into_iter().flatten();
+            if !triggers.is_empty()
+                && triggers.iter().all(|t| REPORTS.contains(&t.as_str()))
+                && members.all(|(k, _)| MEMBERS.contains(&k.as_str()))
+            {
+                return SbiResponse::with_status(200)
+                    .with_json_body(&serde_json::json!({}))
+                    .unwrap_or_else(|_| SbiResponse::with_status(200));
             }
 
             // Build updated policy decision based on triggers
@@ -5088,9 +5064,10 @@ fn vplmn_qos_ch_sess_rules(sess: &PcfSess) -> serde_json::Value {
 
 // Policy Authorization handlers
 
-/// Parse a TS 29.514 MediaSubComponent (`fNum`, `fDescs`) from JSON.
+/// Parse a TS 29.514 MediaSubComponent from JSON.
 fn parse_media_sub_component(v: &serde_json::Value) -> Option<MediaSubComponent> {
     let obj = v.as_object()?;
+    let text = |member: &str| obj.get(member).and_then(|x| x.as_str());
     let f_num = obj.get("fNum").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
     let f_descs = obj
         .get("fDescs")
@@ -5103,7 +5080,12 @@ fn parse_media_sub_component(v: &serde_json::Value) -> Option<MediaSubComponent>
         .unwrap_or_default();
     Some(MediaSubComponent {
         f_num,
-        flow_usage: FlowUsage::default(),
+        flow_usage: text("flowUsage")
+            .map(FlowUsage::from_wire)
+            .unwrap_or_default(),
+        f_status: text("fStatus").map(FlowStatus::from_wire),
+        mar_bw_ul: text("marBwUl").map(str::to_string),
+        mar_bw_dl: text("marBwDl").map(str::to_string),
         f_descs,
     })
 }
@@ -5544,7 +5526,16 @@ pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
             "Location",
             format!("/npcf-policyauthorization/v1/app-sessions/{app_session_id}"),
         )
-        .with_json_body(&app_session_context(&app, bound_sess.as_ref()))
+        .with_json_body(&{
+            let mut context = app_session_context(&app, bound_sess.as_ref());
+            if let Some(met) = bound_sess
+                .as_ref()
+                .and_then(|sess| crate::af_events::already_met(&app, sess))
+            {
+                context["evsNotif"] = met;
+            }
+            context
+        })
         .unwrap_or_else(|_| SbiResponse::with_status(201))
 }
 
@@ -5602,6 +5593,7 @@ fn refuse_events_subsc(body: &serde_json::Value) -> Option<SbiResponse> {
                     .iter()
                     .all(|e| e.get("event").and_then(|v| v.as_str()).is_some())
         });
+    crate::af_events::log_not_reported(body);
     (!events_ok).then(|| {
         send_bad_request(
             "EventsSubscReqData.events must carry at least one entry with an `event`",
@@ -5632,7 +5624,7 @@ fn change_af_rules(
 ) -> AfRuleChange {
     use crate::af_service_info::Touched;
     let derive = crate::af_service_info::components_to_derive(info, touched);
-    let new_rules = media_components_to_pcc(&parse_asc_req_data(&derive), sess, app.id);
+    let mut new_rules = media_components_to_pcc(&parse_asc_req_data(&derive), sess, app.id);
     // #2269: a component's rule may be under the pre-#2263 key, from a snapshot written
     // before the upgrade: it is replaced by the per-app-session one, here and at the
     // SMF, or the SMF would hold both.
@@ -5645,12 +5637,22 @@ fn change_af_rules(
     };
     let mut before: Vec<String> = match touched {
         Touched::All => app.pcc_rule_ids.clone(),
-        Touched::These(these) => these.iter().flat_map(|n| named(*n)).collect(),
+        Touched::These(these) => {
+            let named: Vec<String> = these.iter().flat_map(|n| named(*n)).collect();
+            let own = app.pcc_rule_ids.iter();
+            let own = own.filter(|id| named.iter().any(|n| n == npcf_handler::af_rule_base_id(id)));
+            own.cloned().chain(named.iter().cloned()).collect()
+        }
     };
     before.extend(new_rules.iter().map(|r| r.pcc_rule_id.clone()));
     let (mut removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut sess.af_pcc_rules)
         .into_iter()
         .partition(|r| before.contains(&r.pcc_rule_id));
+    for rule in &mut new_rules {
+        // What the SMF was told of it, for the case that it is to be withdrawn.
+        let old = removed.iter().find(|r| r.pcc_rule_id == rule.pcc_rule_id);
+        rule.qos_data.qnc = old.and_then(|r| r.qos_data.qnc);
+    }
     removed.retain(|r| !new_rules.iter().any(|n| n.pcc_rule_id == r.pcc_rule_id));
     let installed = new_rules.len();
     for rule in &removed {
@@ -5706,9 +5708,10 @@ fn patch_app_session(
             npcf_handler::af_pcc_rule_id(psi, app_id, n),
             npcf_handler::legacy_af_pcc_rule_id(psi, n),
         ];
-        sess.af_pcc_rules
-            .iter()
-            .any(|r| ids.contains(&r.pcc_rule_id))
+        sess.af_pcc_rules.iter().any(|r| {
+            ids.iter()
+                .any(|id| id == npcf_handler::af_rule_base_id(&r.pcc_rule_id))
+        })
     })?;
     // #321: a PATCH carrying TSC containers reaches the SMF.
     let tsc = TSC_MEMBERS.iter().any(|m| req_root.get(m).is_some());
@@ -5723,8 +5726,13 @@ fn patch_app_session(
     let media = patched.touched != Touched::These(Default::default());
     let rules = change_af_rules(app, sess, &patched.info, &patched.touched);
     app.service_info = Some(patched.info);
+    let mut context = app_session_context(app, Some(sess));
+    let subscribes = req_root.get("evSubsc").is_some_and(|s| s.is_object());
+    if let Some(met) = crate::af_events::already_met(app, sess).filter(|_| subscribes) {
+        context["evsNotif"] = met;
+    }
     Ok(AppPatch {
-        context: app_session_context(app, Some(sess)),
+        context,
         rules,
         media,
         tsc,
@@ -5770,12 +5778,14 @@ fn af_qos_mon_for(
 }
 
 /// Bring what app session `app`'s events subscription asks of the SMF in line with it:
-/// its QoS monitoring policy, and the report of its resources (#2845). Returns
+/// its QoS monitoring policy, the report of its resources (#2845), and the notification
+/// when a guaranteed rate is not kept (#2875). Returns
 /// whether the SMF has to be told.
 fn refresh_af_subscription(app: &crate::context::PcfApp, sess: &mut PcfSess) -> bool {
     let wanted = app.subscribed_to(crate::af_events::SUCCESS);
     let ask = sess.af_outcomes.want(&app.pcc_rule_ids, wanted);
-    refresh_af_qos_mon(app, sess) || ask
+    let qnc = crate::af_events::refresh_qnc(app, sess);
+    refresh_af_qos_mon(app, sess) || ask || qnc
 }
 
 /// #2221: bring app session `app`'s QoS monitoring policy on its PDU session in line
@@ -5924,6 +5934,16 @@ pub async fn handle_events_subscription_put(
     let Some((had, qos_mon_changed)) = set_events_subsc(app.id, Some(body.clone())) else {
         return gone();
     };
+    // The answer "may contain the notification of the already met events"
+    // (EventsSubscPutData).
+    let met = ctx.read().ok().and_then(|context| {
+        let app = context.app_find_by_id(app.id)?;
+        crate::af_events::already_met(&app, &context.sess_find_by_id(app.sess_id)?)
+    });
+    let mut body = body;
+    if let (Some(body), Some(serde_json::Value::Object(met))) = (body.as_object_mut(), met) {
+        body.extend(met);
+    }
     let created = !had;
     if qos_mon_changed {
         pcf_sbi_send_af_smpolicycontrol_update_notify(app.sess_id);
@@ -11818,7 +11838,9 @@ mod tests {
         assert_eq!(body["termCause"], "PDU_SESSION_TERMINATION");
         assert_eq!(
             body["resUri"],
-            format!("/npcf-policyauthorization/v1/app-sessions/{app_session_id}")
+            sbi_path::pcf_resource_uri(&format!(
+                "/npcf-policyauthorization/v1/app-sessions/{app_session_id}"
+            ))
         );
         assert!(
             crate::sbi_path::BSF_DEREGISTRATIONS_FOR_TEST
@@ -12332,7 +12354,9 @@ mod tests {
         assert_eq!(body["termCause"], "PDU_SESSION_TERMINATION", "{body}");
         assert_eq!(
             body["resUri"],
-            format!("/npcf-policyauthorization/v1/app-sessions/{app_session_id}"),
+            sbi_path::pcf_resource_uri(&format!(
+                "/npcf-policyauthorization/v1/app-sessions/{app_session_id}"
+            )),
             "{body}"
         );
 
@@ -14073,7 +14097,7 @@ mod tests {
             !crate::context::pcf_self()
                 .read()
                 .unwrap()
-                .event_subs_wanting("PLMN_CH", None)
+                .event_subs_wanting("PLMN_CH", &Default::default())
                 .iter()
                 .any(|s| s.notif_uri == "http://127.0.0.1:9/mixed"),
             "nothing stored"
@@ -14474,69 +14498,6 @@ mod tests {
         );
 
         consumer.stop().await.expect("stop stub consumer");
-    }
-
-    /// `filterDnns` scopes the feed, and `maxReportNbr` bounds it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)]
-    async fn event_subscription_filters_by_dnn_and_honours_max_report_nbr() {
-        let ctx = crate::context::pcf_self();
-        let _guard = crate::test_support::CONTEXT_GUARD
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        crate::test_support::init_context();
-
-        let context = ctx.read().expect("ctx");
-        let sub = context
-            .event_sub_add(
-                "http://127.0.0.1:9/cb",
-                "n-filter",
-                vec!["AC_TY_CH".to_string()],
-                vec!["internet".to_string()],
-                None,
-                Some(1),
-                serde_json::json!({}),
-                None,
-            )
-            .expect("subscription added");
-
-        // The PCF context is process-global and `pcf_context_init` does not reset
-        // it, so sibling tests' subscriptions are visible here. Asserted on
-        // whether THIS subscription is selected rather than on a total count,
-        // which would be a count of the whole suite's leftovers.
-        let selects = |event: &str, dnn: Option<&str>| {
-            context
-                .event_subs_wanting(event, dnn)
-                .iter()
-                .any(|s| s.id == sub.id)
-        };
-
-        // DNN filter: the named DNN matches, another does not, and an event with
-        // NO DNN does not match a DNN-filtered subscription.
-        assert!(
-            selects("AC_TY_CH", Some("internet")),
-            "the filtered DNN must match"
-        );
-        assert!(
-            !selects("AC_TY_CH", Some("ims")),
-            "a different DNN must not match"
-        );
-        assert!(
-            !selects("AC_TY_CH", None),
-            "an event with no DNN must not match a filterDnns subscription"
-        );
-        // A different event is not wanted at all.
-        assert!(
-            !selects("PLMN_CH", Some("internet")),
-            "an event this subscription did not ask for must not match"
-        );
-
-        // maxReportNbr = 1: after one charged report the subscription stops matching.
-        context.event_sub_count_report(sub.id);
-        assert!(
-            !selects("AC_TY_CH", Some("internet")),
-            "maxReportNbr must bound the feed"
-        );
     }
 
     /// #90 criterion 3 (plus the double-registration defect the issue did not
@@ -16020,6 +15981,7 @@ mod tests {
                     f_num: 1,
                     flow_usage: FlowUsage::NoInfo,
                     f_descs: vec!["permit out ip from 192.0.2.1 to assigned".to_string()],
+                    ..Default::default()
                 }],
                 ..Default::default()
             }],
@@ -18831,3 +18793,7 @@ mod af_session_tests;
 #[cfg(test)]
 #[path = "ue_rules_tests.rs"]
 mod ue_rules_tests;
+
+#[cfg(test)]
+#[path = "pc_event_tests.rs"]
+mod pc_event_tests;

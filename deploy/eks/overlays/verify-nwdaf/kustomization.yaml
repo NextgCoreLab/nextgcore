@@ -1,10 +1,10 @@
 # verify-nwdaf: the NF load a consumer gets from the NWDAF, with the base core's NRF as the
-# data source. Not a demo, so no mode and no toggles:
+# data source, and the location of a UE, from the AMF and with the user's consent. Not a demo, so no mode and no toggles:
 #
 #   k8s/demo-check.sh verify-nwdaf                        every case
 #   VERIFY_CASE=prediction k8s/demo-check.sh verify-nwdaf    one of them (scenario.sh)
 #
-#   nwdaf.yaml         nwdafd of the stock image
+#   nwdaf.yaml         nwdafd with the feature amf-mobility, and its config
 #   scenario.sh        the run; see its header
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
 #

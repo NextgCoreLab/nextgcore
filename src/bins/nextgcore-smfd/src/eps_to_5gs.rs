@@ -188,6 +188,7 @@ fn build_handover_setup_request_transfer(
         .iter()
         .map(|b| QosFlowSetup {
             qos_monitoring: None,
+            optional: Default::default(),
             qfi: b.ebi,
             // TS 23.501 §5.7.4: the standardized QCIs 1..9 and their 5QIs share values,
             // which is what lets a PGW-C+SMF map one onto the other.
@@ -1336,7 +1337,13 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         ambr_dl_bps: sess.session_ambr.downlink,
                         // No SM policy association, so no PCF PCC rule (#2313).
                         pcc_decisions: crate::policy::PccDecisions::default(),
+                        access: Default::default(),
+                        revalidation_timer: 0,
                         pcc_sdf: Vec::new(),
+                        qos_flows: Vec::new(),
+                        qos_unsynced: Default::default(),
+                        qos_not_guaranteed: Default::default(),
+                        ue_created_rules: Default::default(),
                         // No authorized default from a PCF; and the EPS bearers' rules,
                         // not QER 1, are this session's at the UPF (#2315).
                         def_arp: None,
@@ -1473,6 +1480,7 @@ async fn handle_prepared_inner(sm_context_ref: &str, transfer: &[u8]) -> SbiResp
     sess.handover.gnb_n3_teid = gnb_teid;
     sess.handover.gnb_n3_ip.ipv4 = Some(std::net::Ipv4Addr::from(gnb_addr));
     sess.handover.target_dl_known = true;
+    sess.handover.accepted_qfis = accepted.clone();
     sess.handover.prepared = true;
     let eps = sess.handover.eps_to_5gs;
 
@@ -1759,6 +1767,7 @@ fn apply_prepared(sm_context_ref: &str, decided: &SmfSess) -> bool {
                     fresh.handover.gnb_n3_teid = decided.handover.gnb_n3_teid;
                     fresh.handover.gnb_n3_ip = decided.handover.gnb_n3_ip.clone();
                     fresh.handover.target_dl_known = true;
+                    fresh.handover.accepted_qfis = decided.handover.accepted_qfis.clone();
                     fresh.handover.prepared = true;
                     fresh.handover.forwarding_ids = decided.handover.forwarding_ids.clone();
                 })
@@ -1819,6 +1828,7 @@ async fn handle_completed_inner(
         })
     });
     let was_eps = sess.as_ref().is_some_and(|s| s.handover.eps_to_5gs);
+    let prepared = sess.as_ref().map(|s| s.handover.clone());
     let target = transfer_endpoint.or(stored);
     let upf_seid = crate::lookup_upf_seid(sm_context_ref);
     let (Some((teid, addr)), Some(upf_seid)) = (target, upf_seid) else {
@@ -1998,6 +2008,9 @@ async fn handle_completed_inner(
         );
     } else {
         log::info!("SM Context Update (COMPLETED) for ref={sm_context_ref}: DL tunnel switched");
+        if let Some(h) = prepared.filter(|h| h.target_dl_known) {
+            crate::session_modification::handed_over(sm_context_ref, &h.accepted_qfis);
+        }
     }
     if !forwarding_ids.is_empty() {
         // EPS→5GS execution step 7 (*"If indirect forwarding is used, a timer in SMF+PGW-C
@@ -5022,6 +5035,7 @@ mod tests {
                         gbr,
                         e_rab_id: Some(b.ebi),
                         qos_monitoring: None,
+                        optional: Default::default(),
                     }
                 })
                 .collect();

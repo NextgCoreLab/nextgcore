@@ -69,9 +69,12 @@ mod pfcp_sm;
 mod policy;
 #[cfg(test)]
 mod property_tests;
+mod qos_flow; // #2665: the QoS flows of a session besides the default one
 mod qos_mon; // #1390: QOS_MON through per QoS flow QoS monitoring (N4 SRR, N2 id 181)
+mod qos_notification; // #3156: the NG-RAN cannot keep the QoS of a flow, or can again
 mod reconcile; // #1875: parked release-side cleanups, retried until delivered
 mod restoration; // #193: restoration signalling for resources the UPF no longer holds
+mod revalidation; // #2727: the time by which the PCF wants to be asked again
 mod session_extensions; // #199-#201: IPv6 dual-stack, SSC modes, Ethernet PDU
 mod session_metrics; // #1368: PDU session establishment counters (TS 28.552 §5.3.1)
 mod session_modification;
@@ -82,7 +85,9 @@ mod state_writer; // #3232: the durable state is written off the request path
 mod timer;
 mod transport_marking; // #2757: the DSCP of a QoS flow, from its 5QI and ARP (TS 29.244 §5.4.13)
 mod udm; // #79: Nudm_UECM_Registration + Nudm_SDM_Get sm-data
+mod ue_access; // #2722, #2727: the access of a session, for the PCF
 mod ue_reachability; // #1707: UE unreachable after paging (TS 23.502 §4.2.3.3 steps 3a, 3c)
+mod ue_request; // #2740: the QoS a UE asks for
 mod up_path; // #994: PFCP Node Report, user plane path failure and recovery
 mod up_security; // #2666: the User Plane Security Enforcement information
 
@@ -895,6 +900,13 @@ struct PolicySection {
     /// #2757: the DSCP by 5QI and ARP, before the standard one ([`transport_marking`]).
     #[serde(default)]
     transport_marking: Vec<transport_marking::Rule>,
+    /// #2727: how long before its `revalidationTime` the PCF is asked ([`revalidation`]).
+    #[serde(default = "revalidation_lead_default")]
+    revalidation_lead_seconds: u32,
+}
+
+fn revalidation_lead_default() -> u32 {
+    revalidation::DEFAULT_LEAD_SECONDS
 }
 
 /// #2507: TS 23.501 §5.7.1.5 has the SMF enforce them.
@@ -964,6 +976,8 @@ struct SmfConfig {
     pcc_sdf_enforcement: bool,
     /// #2757: `smf.policy.transport_marking`, checked.
     transport_marking: Vec<transport_marking::Rule>,
+    /// #2727: `smf.policy.revalidation_lead_seconds`.
+    revalidation_lead_seconds: u32,
 }
 
 impl Default for SmfConfig {
@@ -990,6 +1004,7 @@ impl Default for SmfConfig {
             intermediate_upf: None,
             pcc_sdf_enforcement: pcc_sdf_enforcement_default(),
             transport_marking: Vec::new(),
+            revalidation_lead_seconds: revalidation_lead_default(),
         }
     }
 }
@@ -1086,6 +1101,7 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
         if let Some(policy) = smf.policy {
             config.pcc_sdf_enforcement = policy.pcc_sdf_enforcement;
             config.transport_marking = transport_marking::checked(policy.transport_marking)?;
+            config.revalidation_lead_seconds = policy.revalidation_lead_seconds;
         }
         // #2208: an unusable I-UPF address fails startup.
         if let Some(i) = smf.intermediate_upf {
@@ -1275,6 +1291,7 @@ async fn main() -> Result<()> {
     );
     // #2315: the posture, at every start.
     transport_marking::configure(std::mem::take(&mut config.transport_marking));
+    revalidation::set_lead(config.revalidation_lead_seconds);
     pcc_sdf::set_enabled(config.pcc_sdf_enforcement);
     log::info!(
         "smf.policy.pcc_sdf_enforcement={}: the PCF's PCC rules are {}enforced at the UPF",
@@ -1706,6 +1723,7 @@ async fn main() -> Result<()> {
     // #1028 review m2: paths still failed at the last shutdown are held again.
     up_path::rearm_restored_holds();
     resume_interrupted_releases();
+    revalidation::restored();
 
     // PFCP receive/dispatch loop: responses complete pending transactions;
     // node-level requests (heartbeat, association release) are answered by
@@ -3626,7 +3644,7 @@ async fn pfcp_session_establish(
     sst: u8,
     qos: &SessionQos,
 ) -> Result<PfcpSessionResult> {
-    pfcp_session_establish_with(smf_n4_seid, ue_ip, dnn, sst, qos, &[]).await
+    pfcp_session_establish_with(smf_n4_seid, ue_ip, dnn, sst, qos, &[], &[]).await
 }
 
 /// [`pfcp_session_establish`] with the PCF's PCC rules the UPF is to enforce on the
@@ -3639,6 +3657,7 @@ async fn pfcp_session_establish_with(
     sst: u8,
     qos: &SessionQos,
     sdf: &[pcc_sdf::SdfRule],
+    flows: &[qos_flow::QosFlow],
 ) -> Result<PfcpSessionResult> {
     use n4_build::{pfcp_ie, FarParams, PdrParams, PfcpMessageBuilder, QerParams};
 
@@ -3728,8 +3747,13 @@ async fn pfcp_session_establish_with(
         qer_id: flow_qer_id,
         qfi: flow_qfi,
     } = flow;
-    // #2315: each enforced PCC rule's QER, its MBR, marking the flow's QFI.
-    for qer in pcc_sdf::create_qers(sdf, flow_qfi) {
+    // #2315: each enforced PCC rule's QER, its MBR, marking the flow's QFI; #2665: and
+    // that of each GBR flow of theirs.
+    for qer in flows
+        .iter()
+        .filter_map(qos_flow::QosFlow::qer)
+        .chain(pcc_sdf::create_qers(sdf, flow_qfi))
+    {
         builder.add_tlv(pfcp_ie::CREATE_QER, &n4_build::build_create_qer(&qer));
     }
 
@@ -4402,6 +4426,7 @@ fn session_setup_flows(
     let default_bearer = bearers.iter().find(|b| qfi_of(b) == binding.qfi);
     let mut flows = vec![n2_transfer::QosFlowSetup {
         qos_monitoring: None,
+        optional: Default::default(),
         qfi: binding.qfi,
         five_qi: u16::from(binding.five_qi),
         // #1179 follow-up: a session migrated from EPS keeps its EPS bearer's pre-emption
@@ -4428,6 +4453,8 @@ fn session_setup_flows(
     if qos_mon::active_on(sm_context_ref) {
         flows[0].qos_monitoring = Some(n2_transfer::QosMonitoringRequest::Both);
     }
+    // #2665.
+    flows.extend(binding.qos_flows.iter().map(qos_flow::QosFlow::setup));
     for bearer in &bearers {
         let qfi = qfi_of(bearer);
         if qfi == 0 || flows.iter().any(|f| f.qfi == qfi) {
@@ -4435,6 +4462,7 @@ fn session_setup_flows(
         }
         flows.push(n2_transfer::QosFlowSetup {
             qos_monitoring: None,
+            optional: Default::default(),
             qfi,
             five_qi: u16::from(bearer.qos.index),
             arp: bearer_arp(bearer),
@@ -4515,11 +4543,11 @@ fn build_setup_request_transfer(
     })
 }
 
-/// The default QoS flow alone, as establishment sets it up (a new session holds no
-/// other flow yet).
+/// The default QoS flow alone, as establishment sets it up.
 fn default_flow(qfi: u8, five_qi: u16, arp_priority_level: u8) -> Vec<n2_transfer::QosFlowSetup> {
     vec![n2_transfer::QosFlowSetup {
         qos_monitoring: None,
+        optional: Default::default(),
         qfi,
         five_qi,
         arp: n2_transfer::Arp::default_flow(arp_priority_level),
@@ -6041,6 +6069,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             "SmContextCreateData without smContextStatusUri (status notifications disabled)"
         );
     }
+    let access = ue_access::UeAccess::of_create(&req_body);
     let serving_nf_id = req_body["servingNfId"].as_str().unwrap_or("");
     let rat_type = req_body["ratType"].as_str().unwrap_or("NR");
     // RedCap (Reduced Capability) UE indication (Rel-17, TS 29.502): drives a
@@ -6670,6 +6699,9 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 // authorisation by -- which is what this leg did before #310.
                 subs_sess_ambr: subscribed.as_ref(),
                 origination_timestamp: origination.as_deref(),
+                gpsi: gpsi.as_deref(),
+                pei: req_body["pei"].as_str().filter(|p| context::is_pei(p)),
+                access: Some(&access),
             };
             match policy::sm_policy_create(&pcf, &create_ctx).await {
                 Ok(decision) => {
@@ -6835,22 +6867,24 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
 
     // #2315: the create answer's PCC rules the UPF enforces on the default QoS flow,
     // behind `smf.policy.pcc_sdf_enforcement`.
-    let (mut sdf_rules, not_enforced) = if pcc_sdf::enabled() && !decision.is_config_default {
-        let plan = pcc_sdf::plan(
-            &decision.pcc_decisions,
-            &pcc_sdf::DefaultFlow {
-                five_qi: decision.def_five_qi,
-                arp: decision.def_arp.as_ref(),
-                ambr_ul_bps: decision.sess_ambr_ul_bps,
-                ambr_dl_bps: decision.sess_ambr_dl_bps,
-                uplink: true,
-            },
-            &sm_context_ref,
-        );
-        (plan.rules, plan.not_enforced)
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (mut sdf_rules, mut qos_flows, not_enforced) =
+        if pcc_sdf::enabled() && !decision.is_config_default {
+            let plan = pcc_sdf::plan(
+                &decision.pcc_decisions,
+                &pcc_sdf::DefaultFlow {
+                    qfi: session_qos.sdf_flow().qfi,
+                    five_qi: decision.def_five_qi,
+                    arp: decision.def_arp.as_ref(),
+                    ambr_ul_bps: decision.sess_ambr_ul_bps,
+                    ambr_dl_bps: decision.sess_ambr_dl_bps,
+                    uplink: true,
+                },
+                &sm_context_ref,
+            );
+            (plan.rules, plan.flows, plan.not_enforced)
+        } else {
+            Default::default()
+        };
     for r in &sdf_rules {
         // No SEID yet: the UPF gives its own in the answer (the Installed line).
         log::info!(
@@ -6881,6 +6915,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         sst,
         &session_qos,
         &sdf_rules,
+        &qos_flows,
     )
     .await
     {
@@ -6902,13 +6937,13 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             }
             held_pcc_decisions.keep_rules_as_before(&policy::PccDecisions::default(), &failed_ids);
             sdf_rules.clear();
+            qos_flows.clear();
             establish_rule_reports.extend(pcc_sdf::build_rule_reports(
                 &failed_ids,
                 &[],
                 failure_code,
             ));
-            pfcp_session_establish_with(smf_n4_seid, ue_ip_octets, &dnn, sst, &session_qos, &[])
-                .await
+            pfcp_session_establish(smf_n4_seid, ue_ip_octets, &dnn, sst, &session_qos).await
         }
         Err(e) => Err(e),
     };
@@ -7211,8 +7246,14 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     // #2313: the create answer's rules, onto which notifies merge
                     // (#2315: less those the UPF refused).
                     pcc_decisions: held_pcc_decisions,
+                    access,
+                    revalidation_timer: 0,
                     // #2315: what the UPF accepted in the establishment.
                     pcc_sdf: sdf_rules.clone(),
+                    qos_flows: qos_flows.clone(),
+                    qos_unsynced: Default::default(),
+                    qos_not_guaranteed: Default::default(),
+                    ue_created_rules: Default::default(),
                     def_arp: decision.def_arp.clone(),
                     pcc_sdf_flow: Some(session_qos.sdf_flow()),
                     pcc_sdf_unconfirmed: Default::default(),
@@ -7248,6 +7289,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         // Issue #191: after the write guard drops (see `SmfContext::persist`).
         context.persist();
     }
+    revalidation::decided(&sm_context_ref, None);
     // #2208: the PCF's QoS monitoring policy for the session, installed at the PSA
     // once the user plane is active (`qos_mon::on_user_plane_active`). Anything a
     // previous holder of the reference left is dropped first.
@@ -7297,7 +7339,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     let est_5gsm_cause = (requested_type != selected_type)
         .then_some(policy::gsm_cause::PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED);
     let (epco_dns, epco_mtu) = epco_config();
-    let n1_sm_msg = policy::build_establishment_accept(
+    let n1_sm_msg = policy::build_establishment_accept_with(
         pdu_session_id,
         pti,
         selected_type,
@@ -7315,20 +7357,23 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         epco_dns,
         epco_mtu,
         mapped_eps_bearer_id,
+        qos_flow::all_for_ue(&sdf_rules, &qos_flows),
     );
 
     // ---- N2 SM Information: real-APER PDUSessionResourceSetupRequestTransfer ----
     // TS 38.413 §9.3.4.1, carrying the UPF N3 GTP-U F-TEID + QoS flow setup list.
     // The AMF relays this opaquely to the gNB; the gNB's strict APER decoder
     // rejects the legacy hand-rolled byte layout, so it must be real APER.
+    let mut flows = default_flow(
+        qfi,
+        decision.def_five_qi as u16,
+        decision.arp_priority_level,
+    );
+    flows.extend(qos_flows.iter().map(qos_flow::QosFlow::setup));
     let n2_sm_info = match build_setup_request_transfer(
         upf_teid,
         upf_addr,
-        default_flow(
-            qfi,
-            decision.def_five_qi as u16,
-            decision.arp_priority_level,
-        ),
+        flows,
         decision.sess_ambr_dl_bps,
         decision.sess_ambr_ul_bps,
         up_security,
@@ -8060,6 +8105,20 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
         hdr.message_type
     );
 
+    let refuse = |cause: u8| {
+        log::warn!(
+            "ref={sm_context_ref}: UE modification (PTI={pti}) rejected, 5GSM cause {cause}"
+        );
+        sm_context_modification_reject(403, "N1_SM_ERROR", psi, pti, cause)
+    };
+    // #2740.
+    let asked = match binding.as_ref().map(|b| ue_request::read(n1_sm_msg, b)) {
+        Some(Ok(asked)) => asked,
+        Some(Err(cause)) => return refuse(cause),
+        None => ue_request::Asked::Nothing,
+    };
+    let ue_init_res_req = asked.request();
+
     // Re-authorize via PCF (trigger RES_MO_RE, TS 29.512 §4.2.4)
     //
     // #1399: the answer is a delta (TS 29.512 §4.2.6.1), merged onto what the
@@ -8080,8 +8139,18 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
                 // reports no subscription change, and restating an unchanged
                 // subscribed value would have the PCF re-evaluate a bound that did
                 // not move.
-                match policy::sm_policy_update(&association, &["RES_MO_RE"], None, None).await {
+                let request = ue_init_res_req.clone();
+                match policy::sm_policy_update(&association, &["RES_MO_RE"], request, None).await {
                     Ok(json) => answer = Some(json),
+                    Err(policy::PolicyError::Rejected { status, detail })
+                        if ue_init_res_req.is_some() =>
+                    {
+                        log::warn!("The PCF refused the UE's QoS (status={status}): {detail}");
+                        return match ue_request::refusal(status, &detail) {
+                            Some(cause) => refuse(cause),
+                            None => SbiResponse::with_status(204),
+                        };
+                    }
                     Err(policy::PolicyError::Rejected { status, detail }) => {
                         // Abnormal path: PCF rejects the modification → 403 + 5GSM
                         // cause 29, in a PDU SESSION MODIFICATION REJECT (#1590, TS
@@ -8101,18 +8170,26 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
                     }
                 }
             }
+            if ue_init_res_req.is_some() && answer.is_none() {
+                return refuse(policy::gsm_cause::REQUEST_REJECTED_UNSPECIFIED);
+            }
             // #1565 review: on every arm, the answer, a PCF failure or no
             // PCF, so a "keep current QoS" outcome keeps what the session
             // enforces NOW, not the binding read before the await (which an
             // UpdateNotify applied meanwhile has replaced).
             _applying = Some(SmContextLock::acquire(policy_apply_locks(), sm_context_ref).await);
             let enforced = lookup_policy_binding(sm_context_ref).unwrap_or_else(|| b.clone());
-            let decision = match answer {
+            let mut decision = match answer {
                 Some(json) => {
                     policy::merge_sm_policy_decision(enforced_policy_decision(&enforced), &json)
                 }
                 None => enforced_policy_decision(&enforced),
             };
+            if let ue_request::Asked::Drop(rules) = &asked {
+                log::warn!("ref={sm_context_ref}: the UE found an error in the QoS of {rules:?}");
+                let none = policy::PccDecisions::default();
+                decision.pcc_decisions.keep_rules_as_before(&none, rules);
+            }
             apply_qos_monitoring_policy(sm_context_ref, &decision);
             (decision, Some(enforced))
         }
@@ -8151,14 +8228,37 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
     if let Some(ref enforced) = enforced {
         session_modification::store_decision(sm_context_ref, &decision, &mut pcc_sdf, enforced);
     }
+    let after = enforced
+        .as_ref()
+        .and_then(|_| lookup_policy_binding(sm_context_ref));
+    let mut outcome = Ok(Vec::new());
+    if let Some((enforced, after)) = enforced.as_ref().zip(after.as_ref()) {
+        outcome = asked.outcome(enforced, after);
+    }
+    if let Ok(created) = &mut outcome {
+        if !created.is_empty() {
+            session_modification::update_binding(sm_context_ref, |b| {
+                b.ue_created_rules.extend(created.drain(..));
+            });
+        }
+    }
     drop(_applying);
     if let Some(association) = enforced.as_ref().and_then(|b| b.sm_policy()) {
-        spawn_pcc_rule_report(
-            sm_context_ref,
-            association,
-            pcc_sdf.rule_reports,
-            pcc_sdf.allocated,
-        );
+        let mut reports = match &asked {
+            ue_request::Asked::Drop(rules) => {
+                pcc_sdf::build_rule_reports(rules, &[], "RES_ALLO_FAIL")
+            }
+            _ => Vec::new(),
+        };
+        reports.extend(pcc_sdf.rule_reports);
+        spawn_pcc_rule_report(sm_context_ref, association, reports, pcc_sdf.allocated);
+    }
+    if let Err(useless) = outcome {
+        session_modification::rules_gone(sm_context_ref, useless);
+        if let Some(enforced) = &enforced {
+            signal_policy_change(sm_context_ref, enforced);
+        }
+        return refuse(policy::gsm_cause::QOS_NOT_ACCEPTED);
     }
 
     // N1: PDU Session Modification Command (PTI echoed, authorized AMBR); N2:
@@ -8169,14 +8269,12 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
     // both legs, as the PCF-notify path sends it ([`default_flow_modification_legs`]):
     // the 5QI as the flow's QoS flow description in N1, both in N2's QoS Flow
     // Level QoS Parameters.
-    let after = enforced
-        .as_ref()
-        .and_then(|_| lookup_policy_binding(sm_context_ref));
     let qos_changed = enforced
         .as_ref()
         .zip(after.as_ref())
         .filter(|(before, after)| {
             (before.five_qi, before.arp_priority_level) != (after.five_qi, after.arp_priority_level)
+                || !after.qos_unsynced.is_empty()
         });
     let legs = match qos_changed {
         Some((before, after)) => default_flow_modification_legs(
@@ -8932,6 +9030,10 @@ async fn handle_sm_context_update(sm_context_ref: &str, request: &SbiRequest) ->
         .await;
     if resp.status < 400 {
         rollback.before = None;
+        let body = request.http.content.as_deref();
+        if let Some(body) = body.and_then(|c| serde_json::from_str(c).ok()) {
+            ue_access::updated(sm_context_ref, &body);
+        }
     }
     resp
 }
@@ -9273,6 +9375,11 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                     } else {
                         qos_mon::on_path_switch(sm_context_ref);
                     }
+                    session_modification::note_ran_flows(
+                        sm_context_ref,
+                        n2_sm_info_type,
+                        &n2_bytes,
+                    );
                 }
                 Err(e) => {
                     log::error!("PFCP Session Modification failed: {e}");
@@ -9409,7 +9516,15 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                 "PDU_RES_REL_RSP" => {
                     drop_release_n2_from_t3592(sm_context_ref);
                 }
-                "PDU_RES_MOD_RSP" => session_modification::accepted_by_ran(sm_context_ref),
+                "PDU_RES_MOD_RSP" => {
+                    session_modification::accepted_by_ran(sm_context_ref);
+                    let n2 = resolve_binary_ref(request, &req_body["n2SmInfo"]);
+                    session_modification::note_ran_flows(
+                        sm_context_ref,
+                        n2_sm_info_type,
+                        &n2.unwrap_or_default(),
+                    );
+                }
                 _ => {}
             }
             SbiResponse::with_status(200)
@@ -9545,9 +9660,19 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
         // QoS notification control (TS 38.413 §8.2.5, TS 23.501 §5.7.2.4): the
         // NG-RAN reports a GBR flow's QoS as no longer, or again, fulfilled.
         "PDU_RES_NTY" => {
-            log::info!(
-                "SM Context Update (PDU_RES_NTY): QoS notification for ref={sm_context_ref}"
-            );
+            let Some(n2) = resolve_binary_ref(request, &req_body["n2SmInfo"]) else {
+                return missing_or_erroneous(&req_body["n2SmInfo"], "n2SmInfo", "N2_SM_ERROR");
+            };
+            if let Err(e) = qos_notification::from_ran(sm_context_ref, &n2) {
+                log::warn!("SM Context Update (PDU_RES_NTY) for ref={sm_context_ref}: {e}");
+                return eps_to_5gs::sm_context_update_error_with(
+                    403,
+                    "N2_SM_ERROR",
+                    "could not decode the PDU Session Resource Notify Transfer",
+                    serde_json::json!({}),
+                    None,
+                );
+            }
             SbiResponse::with_status(200)
                 .with_body(serde_json::json!({}).to_string(), "application/json")
         }
@@ -9596,6 +9721,9 @@ struct GsmProcedureTimer {
     /// command, so a lost first transfer still reaches the NG-RAN. `None` for an
     /// N1-only procedure.
     n2: Option<GsmN2>,
+    /// #2665: the commands this one replaced that the UE may yet answer, the oldest first
+    /// and once per transmission. The UE answers in their order.
+    earlier: Vec<Vec<u8>>,
     attempts: u32,
     deadline: std::time::Instant,
 }
@@ -9723,6 +9851,7 @@ fn arm_gsm_timer_with_n2(
         psi,
         amf_uri: amf_uri.map(str::to_string),
         n2,
+        earlier: Vec::new(),
         attempts: 0,
         deadline: std::time::Instant::now() + duration,
     };
@@ -9742,6 +9871,11 @@ fn arm_gsm_timer_with_n2(
             // #2663: the NG-RAN has yet to answer the one this replaces.
             if let (Some(n2), Some(replaced)) = (entry.n2.as_mut(), running.n2.as_ref()) {
                 n2.before.splice(0..0, replaced.before.iter().cloned());
+            }
+            if running.timer_id == timer_id {
+                entry.earlier.clone_from(&running.earlier);
+                let sent = std::iter::repeat_n(&running.command, running.attempts as usize + 1);
+                entry.earlier.extend(sent.cloned());
             }
         }
         if let Some(prev) = timers.insert(sm_context_ref.to_string(), entry) {
@@ -9919,6 +10053,8 @@ fn expire_gsm_timers(now: std::time::Instant) -> Vec<(String, GsmProcedureTimer,
         if entry.attempts < max_count {
             entry.attempts += 1;
             entry.deadline = now + duration;
+            // What the UE has not answered by now, it did not get.
+            entry.earlier.clear();
             due.push((
                 reference.clone(),
                 entry.clone(),
@@ -12788,6 +12924,45 @@ fn refuse_by_pti(sm_context_ref: &str, hdr: &policy::N1SmHeader) -> Option<SbiRe
     }
 }
 
+/// A PDU SESSION MODIFICATION COMMAND the UE has answered.
+pub(crate) struct AnsweredModification {
+    command: Vec<u8>,
+    /// Those sent after it, which the UE has yet to answer.
+    later: Vec<Vec<u8>>,
+}
+
+/// The command that `n1`, a COMPLETE or a COMMAND REJECT, answers: the oldest with its PTI
+/// that has no answer (#2665). T3591 stops with the answer to the last one only.
+fn answered_modification(sm_context_ref: &str, n1: &[u8]) -> Option<AnsweredModification> {
+    let pti = policy::parse_n1_sm_header(n1)?.pti;
+    let (answered, last) = {
+        let mut timers = gsm_procedure_timers().lock().ok()?;
+        let entry = timers.get_mut(sm_context_ref)?;
+        if entry.timer_id != timer::SmfTimerId::T3591 {
+            return None;
+        }
+        let answers = |c: &Vec<u8>| policy::parse_n1_sm_header(c).is_some_and(|h| h.pti == pti);
+        match entry.earlier.iter().position(answers) {
+            Some(at) => {
+                let command = entry.earlier.remove(at);
+                let mut later = entry.earlier[at..].to_vec();
+                later.push(entry.command.clone());
+                (AnsweredModification { command, later }, false)
+            }
+            None => {
+                let (command, later) = (entry.command.clone(), Vec::new());
+                (AnsweredModification { command, later }, true)
+            }
+        }
+    };
+    if last {
+        cancel_gsm_timer(sm_context_ref, timer::SmfTimerId::T3591);
+    } else {
+        log::info!("ref={sm_context_ref}: a command of T3591 is answered, a later one is not yet");
+    }
+    Some(answered)
+}
+
 /// `200` with a 5GSM STATUS for the UE's message `hdr`.
 fn gsm_status_answer(hdr: &policy::N1SmHeader, cause: u8) -> SbiResponse {
     let status = policy::build_gsm_status(hdr.psi, hdr.pti, cause);
@@ -12879,7 +13054,9 @@ async fn handle_n1_sm_message(sm_context_ref: &str, n1: &[u8]) -> SbiResponse {
         }
 
         N1SmIntent::ModificationComplete => {
-            cancel_gsm_timer(sm_context_ref, timer::SmfTimerId::T3591);
+            if let Some(answered) = answered_modification(sm_context_ref, n1) {
+                session_modification::confirmed_by_ue(sm_context_ref, &answered);
+            }
             SbiResponse::with_status(204)
         }
 
@@ -12890,9 +13067,11 @@ async fn handle_n1_sm_message(sm_context_ref: &str, n1: &[u8]) -> SbiResponse {
         N1SmIntent::ModificationCommandRejected { cause } => {
             log::warn!(
                 "ref={sm_context_ref}: the UE rejected the PDU SESSION MODIFICATION COMMAND \
-                 (5GSM cause {cause:?}); T3591 stopped, the modification aborted"
+                 (5GSM cause {cause:?}); the modification is aborted"
             );
-            cancel_gsm_timer(sm_context_ref, timer::SmfTimerId::T3591);
+            if let Some(answered) = answered_modification(sm_context_ref, n1) {
+                session_modification::refused_by_ue(sm_context_ref, &answered);
+            }
             SbiResponse::with_status(204)
         }
 
@@ -14201,15 +14380,17 @@ pub(crate) async fn signal_qos_monitoring(
         None,
     );
     let paged = flows.first().map(|f| (f.five_qi, f.arp));
-    let n2 =
-        match n2_transfer::modify_request_transfer_with_qos((b.ambr_dl_bps, b.ambr_ul_bps), &flows)
-        {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                log::error!("ref={sm_context_ref}: Modify Request Transfer did not encode ({e:?})");
-                return QosMonitoringSignal::NotSent;
-            }
-        };
+    let n2 = match n2_transfer::modify_request_transfer_with_qos(
+        (b.ambr_dl_bps, b.ambr_ul_bps),
+        &flows,
+        &[],
+    ) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            log::error!("ref={sm_context_ref}: Modify Request Transfer did not encode ({e:?})");
+            return QosMonitoringSignal::NotSent;
+        }
+    };
     log::info!(
         "ref={sm_context_ref}: QoS Monitoring Request {request:?} for QFI {} to the NG-RAN \
          (PDU Session Modification)",
@@ -14322,10 +14503,10 @@ struct DefaultFlowLegs {
     /// PDUSessionResourceModifyRequestTransfer with the Session-AMBR and the default
     /// flow's QoS Flow Level QoS Parameters (5QI, ARP).
     n2: Vec<u8>,
-    /// The default flow's 5QI and ARP, for the AMF's paging policy.
+    /// The 5QI and ARP of a changed flow, for the AMF's paging policy.
     paged: Option<(u16, n2_transfer::Arp)>,
     /// A GBR default 5QI whose bit rates are unknown: the flow is in neither leg, so
-    /// only the Session-AMBR is signalled.
+    /// only the Session-AMBR and the other flows are signalled.
     flow_left_out: bool,
 }
 
@@ -14376,7 +14557,10 @@ fn default_flow_modification_legs(
             }
         }
     }
-    let n1 = policy::build_modification_command_for_flow(
+    // #2665: the flows besides the default one.
+    let own = qos_flow::changes_for_ue(&after.qos_unsynced, &after.pcc_sdf, &after.qos_flows);
+    let (own_flows, released) = qos_flow::changes_for_ran(&after.qos_unsynced, &after.qos_flows);
+    let n1 = policy::build_modification_command_with(
         after.psi,
         pti,
         after.ambr_dl_bps,
@@ -14386,11 +14570,17 @@ fn default_flow_modification_legs(
             five_qi: after.five_qi,
             gbr: gbr.map(|g| (g.gfbr_ul, g.gfbr_dl, g.mfbr_ul, g.mfbr_dl)),
         }),
+        own,
     );
-    let paged = flows.first().map(|f| (f.five_qi, f.arp));
+    let paged = own_flows
+        .first()
+        .or(flows.first())
+        .map(|f| (f.five_qi, f.arp));
+    flows.extend(own_flows);
     let n2 = n2_transfer::modify_request_transfer_with_qos(
         (after.ambr_dl_bps, after.ambr_ul_bps),
         &flows,
+        &released,
     )?;
     Ok(DefaultFlowLegs {
         n1,
@@ -14408,8 +14598,8 @@ fn default_flow_modification_legs(
 ///   Session-AMBR and the default flow's QoS Flow Level QoS Parameters.
 ///
 /// `before` is the binding as it was before the change; the binding now holds the
-/// change. Nothing is sent unless the Session-AMBR or the default 5QI actually
-/// changed: the QER update alone covers the rest, and a command that changes nothing
+/// change. Nothing is sent unless the Session-AMBR, the default 5QI or ARP, or another QoS
+/// flow (#2665) actually changed: the QER update alone covers the rest, and a command that changes nothing
 /// would cost the UE a 5GSM procedure for nothing.
 ///
 /// T3591 is armed with the command, as for a UE-requested modification, and
@@ -14432,7 +14622,8 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
     // SMF-requested modification, so the command goes with it (its Session-AMBR
     // restated, no QoS flow description).
     let arp_changed = after.arp_priority_level != before.arp_priority_level;
-    if !ambr_changed && !five_qi_changed && !arp_changed {
+    let flows_changed = !after.qos_unsynced.is_empty();
+    if !ambr_changed && !five_qi_changed && !arp_changed && !flows_changed {
         log::debug!(
             "ref={sm_context_ref}: the policy change leaves the Session-AMBR, the default \
              5QI and its ARP as they were; no PDU Session Modification toward the UE"
@@ -14489,13 +14680,13 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
         }
     };
     // Without the flow there is no 5QI or ARP to carry either.
-    if legs.flow_left_out && !ambr_changed {
+    if legs.flow_left_out && !ambr_changed && !flows_changed {
         return;
     }
     let DefaultFlowLegs { n1, n2, paged, .. } = legs;
     log::info!(
         "ref={sm_context_ref}: network-requested PDU Session Modification (AMBR UL/DL \
-         {}/{} -> {}/{} bps, 5QI {} -> {}, ARP PL {} -> {})",
+         {}/{} -> {}/{} bps, 5QI {} -> {}, ARP PL {} -> {}, QFIs besides the default {:?})",
         before.ambr_ul_bps,
         before.ambr_dl_bps,
         after.ambr_ul_bps,
@@ -14503,7 +14694,8 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
         before.five_qi,
         after.five_qi,
         before.arp_priority_level,
-        after.arp_priority_level
+        after.arp_priority_level,
+        after.qos_flows.iter().map(|f| f.qfi).collect::<Vec<_>>()
     );
     arm_gsm_timer_with_n2(
         sm_context_ref,
@@ -14872,6 +15064,8 @@ struct PccSdfOutcome {
     /// The session's PCC rules are enforced: the knob is on and its default flow known.
     enforcing: bool,
     installed: Option<Vec<pcc_sdf::SdfRule>>,
+    /// The QoS flows of `installed` besides the default one.
+    flows: Vec<qos_flow::QosFlow>,
     rule_reports: Vec<serde_json::Value>,
     failed_rule_ids: Vec<String>,
     /// R2 m6: the rules held before whose new decision this SMF does not enforce,
@@ -14921,6 +15115,24 @@ impl PccSdfOutcome {
         }
         held
     }
+
+    /// Put in `b` what the UPF has now, and what that changes for the UE and the NG-RAN.
+    fn store_in(&mut self, b: &mut context::PolicyBinding) {
+        if let Some(rules) = self.installed.take() {
+            let flows = std::mem::take(&mut self.flows);
+            b.qos_unsynced
+                .note((&b.pcc_sdf, &b.qos_flows), (&rules, &flows));
+            b.pcc_sdf = rules;
+            b.qos_flows = flows;
+            let flows = &b.qos_flows;
+            (b.qos_not_guaranteed).retain(|qfi, _| flows.iter().any(|f| f.qfi == *qfi));
+            let rules = &b.pcc_sdf;
+            (b.ue_created_rules).retain(|id| rules.iter().any(|r| r.rule_id == *id));
+        }
+        if let Some(u) = self.unconfirmed.take() {
+            b.pcc_sdf_unconfirmed = u;
+        }
+    }
 }
 
 /// Report PCC rules to the PCF in one Npcf_SMPolicyControl_Update: the `failures`
@@ -14943,50 +15155,80 @@ fn spawn_pcc_rule_report(
     if failures.is_empty() && allocated.is_empty() {
         return;
     }
+    let body = policy::rule_report(&failures, &allocated);
+    spawn_pcf_update(sm_context_ref, association, "PCC rule report", move |_| {
+        Some(body.clone())
+    });
+}
+
+/// Send the PCF an Npcf_SMPolicyControl_Update about `what`, off the request path, and apply
+/// its answer ([`send_pcf_update`]).
+fn spawn_pcf_update(
+    sm_context_ref: &str,
+    association: SmPolicyAssociation,
+    what: &'static str,
+    body: impl Fn(&context::PolicyBinding) -> Option<serde_json::Value> + Send + 'static,
+) {
     let r = sm_context_ref.to_string();
     tokio::spawn(async move {
-        let sm_policy_id = &association.sm_policy_id;
-        let mut wait = RULE_REPORT_WAIT;
-        for attempt in 1..=RULE_REPORT_ATTEMPTS {
-            let sent =
-                policy::sm_policy_update_rule_reports(&association, &failures, &allocated).await;
-            let e = match sent {
-                Ok(answer) => {
-                    log::info!(
-                        "ref={r}: PCC rules reported to the PCF (smPolicyId={sm_policy_id}): \
-                         {} failure report(s), allocated {allocated:?}",
-                        failures.len()
-                    );
-                    return apply_pcf_update_answer(&r, answer, "PCC rule report").await;
-                }
-                Err(e) => e,
-            };
-            let again = attempt < RULE_REPORT_ATTEMPTS
-                && match &e {
-                    policy::PolicyError::Rejected { status, .. } => {
-                        *status == 429 || *status >= 500
-                    }
-                    _ => true,
-                };
-            log::warn!(
-                "ref={r}: PCC rule report to the PCF failed (smPolicyId={sm_policy_id}, attempt \
-                 {attempt}): {e}{}",
-                if again { "; sent again" } else { "" }
-            );
-            if !again {
-                return;
-            }
-            tokio::time::sleep(wait).await;
-            wait *= 2;
-            let current = lookup_policy_binding(&r).and_then(|b| b.sm_policy_id);
-            if current.as_deref() != Some(sm_policy_id.as_str()) {
-                return;
-            }
+        if let Some(Ok(answer)) = send_pcf_update(&r, &association, what, None, body).await {
+            apply_pcf_update_answer(&r, answer, what).await;
         }
     });
 }
 
-/// How often a PCC rule report is sent, and the wait after the first, doubled each time.
+/// The PCF did not take an update: it refused it for good, or it could not be reached or
+/// was overloaded at each attempt.
+struct Refused(bool);
+
+/// Send the PCF an Npcf_SMPolicyControl_Update about `what`: its answer. `body` makes it from
+/// the session as it is at each attempt; `None` ends it. `limit` holds each attempt back, not
+/// the waits between them.
+async fn send_pcf_update(
+    r: &str,
+    association: &SmPolicyAssociation,
+    what: &'static str,
+    limit: Option<&'static tokio::sync::Semaphore>,
+    body: impl Fn(&context::PolicyBinding) -> Option<serde_json::Value> + Send,
+) -> Option<Result<serde_json::Value, Refused>> {
+    let sm_policy_id = &association.sm_policy_id;
+    let mut wait = RULE_REPORT_WAIT;
+    let mut attempt = 1;
+    loop {
+        let permit = match limit {
+            Some(limit) => Some(limit.acquire().await.ok()?),
+            None => None,
+        };
+        let current = lookup_policy_binding(r)
+            .filter(|b| b.sm_policy_id.as_deref() == Some(sm_policy_id.as_str()));
+        let body = current.and_then(|b| body(&b))?;
+        let answer = policy::post_sm_policy_update(association, &body).await;
+        drop(permit);
+        let e = match answer {
+            Ok(answer) => {
+                log::info!("ref={r}: {what} sent to the PCF (smPolicyId={sm_policy_id})");
+                return Some(Ok(answer));
+            }
+            Err(e) => e,
+        };
+        let refused = matches!(&e, policy::PolicyError::Rejected { status, .. }
+            if *status != 429 && *status < 500);
+        let again = attempt < RULE_REPORT_ATTEMPTS && !refused;
+        log::warn!(
+            "ref={r}: {what} to the PCF failed (smPolicyId={sm_policy_id}, attempt \
+             {attempt}): {e}{}",
+            if again { "; sent again" } else { "" }
+        );
+        if !again {
+            return Some(Err(Refused(refused)));
+        }
+        tokio::time::sleep(wait).await;
+        wait *= 2;
+        attempt += 1;
+    }
+}
+
+/// How often such an update is sent, and the wait after the first, doubled each time.
 const RULE_REPORT_ATTEMPTS: u32 = 5;
 const RULE_REPORT_WAIT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(20)
@@ -15023,6 +15265,7 @@ async fn apply_pcc_sdf(
     }
     let uplink = psa_uplink(sm_context_ref);
     let default_flow = pcc_sdf::DefaultFlow {
+        qfi: binding.pcc_sdf_flow.map_or(binding.qfi, |f| f.qfi),
         five_qi: dec.def_five_qi,
         arp: dec.def_arp.as_ref(),
         ambr_ul_bps: dec.sess_ambr_ul_bps,
@@ -15043,10 +15286,7 @@ async fn apply_pcc_sdf(
         .filter(|id| !pcc_sdf::not_to_be_kept(id, &dec.pcc_decisions, &binding.pcc_sdf))
         .collect();
     let plan = if held_before.is_empty() {
-        pcc_sdf::Plan {
-            rules: first.rules.clone(),
-            not_enforced: first.not_enforced.clone(),
-        }
+        first.clone()
     } else {
         let mut as_before = dec.pcc_decisions.clone();
         as_before.keep_rules_as_before(&binding.pcc_decisions, &held_before);
@@ -15079,7 +15319,11 @@ async fn apply_pcc_sdf(
             .extend(pcc_sdf::not_enforced_reports(&partly, &[]));
         outcome
     };
-    let update = pcc_sdf::update(&binding.pcc_sdf, &binding.pcc_sdf_unconfirmed, plan.rules);
+    let update = pcc_sdf::update(
+        (&binding.pcc_sdf, &binding.qos_flows),
+        &binding.pcc_sdf_unconfirmed,
+        plan,
+    );
     let Some(flow) = binding.pcc_sdf_flow else {
         // A session moved from EPS, or from before #2315, gets no SDF rule (module
         // doc); its rules are neither changed nor reported here: an EPS bearer may
@@ -15104,6 +15348,7 @@ async fn apply_pcc_sdf(
     if update.is_empty() {
         return with_partly(PccSdfOutcome {
             installed: Some(update.rules),
+            flows: update.flows,
             ..not_enforced
         });
     }
@@ -15122,6 +15367,7 @@ async fn apply_pcc_sdf(
             }
             with_partly(PccSdfOutcome {
                 installed: Some(update.rules),
+                flows: update.flows,
                 unconfirmed: Some(pcc_sdf::Unconfirmed::default()),
                 ..not_enforced
             })
@@ -15460,12 +15706,7 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
                     b.pcc_decisions = pcc_sdf.held_decisions(&decision.pcc_decisions, enf);
                     // #2315: merged onto the binding's by the same merge.
                     b.def_arp = decision.def_arp.clone();
-                    if let Some(rules) = pcc_sdf.installed.take() {
-                        b.pcc_sdf = rules;
-                    }
-                    if let Some(u) = pcc_sdf.unconfirmed.take() {
-                        b.pcc_sdf_unconfirmed = u;
-                    }
+                    pcc_sdf.store_in(b);
                 }
             }
         }
@@ -15481,6 +15722,10 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
         ctx.persist();
     }
     drop(_applying);
+    if let Some(enforced) = &sdm_sdf_binding {
+        let before = enforced.pcc_decisions.revalidation_time.as_deref();
+        revalidation::decided(sm_context_ref, before);
+    }
     if let Some(association) = binding.sm_policy() {
         spawn_pcc_rule_report(
             sm_context_ref,
@@ -15675,10 +15920,14 @@ mod tests {
     mod event_targets;
     mod limits;
     mod pcc_rules;
+    mod policy_triggers;
+    mod qos_flows;
+    mod qos_notification;
     mod restored;
     mod session_modification;
     mod session_release;
     mod subscription;
+    mod ue_qos_request;
     pub(crate) mod up_security;
 
     /// #691 follow-up: smfd's hand-read flags, used before its logger exists.
@@ -21319,6 +21568,10 @@ mod tests {
                         ambr_dl_bps: 100_000_000,
                         pcc_decisions: policy::PccDecisions::default(),
                         pcc_sdf: Vec::new(),
+                        qos_flows: Vec::new(),
+                        qos_unsynced: Default::default(),
+                        qos_not_guaranteed: Default::default(),
+                        ue_created_rules: Default::default(),
                         def_arp: None,
                         pcc_sdf_flow: None,
                         pcc_sdf_unconfirmed: Default::default(),
@@ -21359,6 +21612,8 @@ mod tests {
                             "eas-{sm_context_ref}"
                         ))),
                         sm_policy_pcf: crate::policy::PcfIdentity::default(),
+                        access: Default::default(),
+                        revalidation_timer: 0,
                     },
                 );
             }
@@ -28203,6 +28458,7 @@ mod tests {
                         psi: 5,
                         amf_uri: Some(amf_uri.to_string()),
                         n2: None,
+                        earlier: Vec::new(),
                         attempts,
                         deadline: std::time::Instant::now() - std::time::Duration::from_millis(1),
                     },
@@ -28498,6 +28754,7 @@ mod tests {
                     psi: 5,
                     amf_uri: None,
                     n2: None,
+                    earlier: Vec::new(),
                     attempts: 0,
                     deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
                 },
@@ -30398,7 +30655,11 @@ mod tests {
             let config = load_config(path.to_str().expect("path")).unwrap();
             let _ = std::fs::remove_file(&path);
             assert_eq!(config.pcc_sdf_enforcement, on, "{tail:?}");
+            assert_eq!(config.revalidation_lead_seconds, 10);
         }
+        let policy: PolicySection =
+            serde_yaml::from_str("revalidation_lead_seconds: 60").expect("read (#2727)");
+        assert_eq!(policy.revalidation_lead_seconds, 60);
     }
     // ====================================================================
     // #78: SM context lifecycle
@@ -33290,6 +33551,7 @@ mod tests {
                 security: None,
                 flows: vec![n2_transfer::QosFlowSetup {
                     qos_monitoring: None,
+                    optional: Default::default(),
                     qfi: 1,
                     five_qi: 9,
                     arp: n2_transfer::Arp {
@@ -38103,7 +38365,7 @@ mod tests {
 
     /// #2315: a CreateSMContext for `supi`'s PDU session `psi`, created (201); its
     /// SM context reference.
-    async fn created_2315(supi: &str, psi: u8) -> String {
+    async fn created_2315(supi: &str, psi: u8) -> SbiResponse {
         let resp = handle_sm_context_create(&create_request(
             supi,
             psi,
@@ -38116,11 +38378,13 @@ mod tests {
         ))
         .await;
         assert_eq!(resp.status, 201, "created");
-        serde_json::from_str::<serde_json::Value>(resp.http.content.as_deref().unwrap()).unwrap()
-            ["smContextRef"]
-            .as_str()
-            .unwrap()
-            .to_string()
+        resp
+    }
+
+    fn reference_of_2315(created: &SbiResponse) -> String {
+        let body = created.http.content.as_deref().unwrap();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        body["smContextRef"].as_str().unwrap().to_string()
     }
 
     /// #2315: a CreateSMContext whose PCF, a stub, answers the SM policy create with
@@ -38131,15 +38395,25 @@ mod tests {
         supi: &str,
         psi: u8,
     ) -> (Vec<u8>, String) {
+        let (body, created) = create_answer_2315(decision, supi, psi).await;
+        (body, reference_of_2315(&created))
+    }
+
+    /// The same, with the whole answer to the AMF.
+    async fn create_answer_2315(
+        decision: serde_json::Value,
+        supi: &str,
+        psi: u8,
+    ) -> (Vec<u8>, SbiResponse) {
         let upf = pfcp_path::stand_in::associated_upf().await;
         upf.clear_seen();
         let pcf = stub_pcf_2315(decision).await;
-        let reference = created_2315(supi, psi).await;
+        let created = created_2315(supi, psi).await;
         std::env::remove_var("PCF_URI");
         pcf.stop().await.ok();
         let bodies = upf.establishment_bodies();
         assert_eq!(bodies.len(), 1, "one establishment");
-        (bodies[0].clone(), reference)
+        (bodies[0].clone(), created)
     }
 
     /// #2315: each Create QER of a body as (QER ID, MBR UL, MBR DL in kbit/s).
@@ -38272,6 +38546,8 @@ mod tests {
                 ul_flows: Vec::new(),
                 ul_closed: false,
                 partly: None,
+                flow: None,
+                ue: None,
             }]
         );
         cancel_gsm_timer_for_test(&reference);
@@ -38486,6 +38762,8 @@ mod tests {
                 ul_flows: Vec::new(),
                 ul_closed: false,
                 partly: None,
+                flow: None,
+                ue: None,
             };
         assert_eq!(
             held(&reference),
@@ -39180,15 +39458,14 @@ mod tests {
 
     /// #2315 review R2 m6 (TS 29.512 §4.2.4.15), through the real notify path and a
     /// UPF that takes every modification. pcfd's AF rule is enforced, then:
-    /// 1. the PCF modifies it to a 5QI that needs a QoS flow of its own: "the SMF
+    /// 1. the PCF modifies it to a 5QI that is no standardised one: "the SMF
     ///    shall retain the existing PCC rule as active without any modification".
     ///    The answer is a PartialSuccessReport with the rule `ACTIVE`
     ///    (`NO_QOS_FLOW_BOUND`), no SDF rule changes at the UPF, and the rule is held
     ///    as it was;
-    /// 2. the PCF changes the authorized default ARP (pcfd's re-evaluation, without the
-    ///    AF rule's QoS decision): the rule "can no longer be enforced". It is
-    ///    reported `INACTIVE` (`NO_QOS_FLOW_BOUND`), removed at the UPF, and no longer
-    ///    held;
+    /// 2. the PCF says its flows are removed (`flowStatus` REMOVED, which is not for this
+    ///    service): the rule "can no longer be enforced". It is reported `INACTIVE`
+    ///    (`NF_MAL`), removed at the UPF, and no longer held;
     /// 3. an unrelated decision reports nothing again.
     ///
     /// Between 1 and 2, pcfd (`nextgcore_pcfd::rule_status`) records step 1's answer
@@ -39238,13 +39515,13 @@ mod tests {
                 (resp.status, answer, bodies)
             }
         };
-        let report = |status: &str| {
+        let report = |status: &str, code: &str| {
             serde_json::json!([{
                 "failureCause": "PCC_RULE_EVENT",
                 "ruleReports": [{
                     "pccRuleIds": [af],
                     "ruleStatus": status,
-                    "failureCode": "NO_QOS_FLOW_BOUND",
+                    "failureCode": code,
                 }],
             }])
         };
@@ -39263,14 +39540,17 @@ mod tests {
         // 1. A modification it does not enforce: retained as it was, ACTIVE.
         let modification = || {
             serde_json::json!({ "smPolicyDecision": {
-                "qosDecs": { &qos_id: { "5qi": 1, "gbrDl": "1 Mbps", "gbrUl": "1 Mbps" } },
+                "qosDecs": { &qos_id: { "5qi": 130, "gbrDl": "1 Mbps", "gbrUl": "1 Mbps" } },
             }})
         };
         let mut sent = modification();
         pcf_status.hold(&mut sent["smPolicyDecision"]);
         assert_eq!(sent, modification(), "control: nothing failed yet");
         let (status, answer, bodies) = notify(sent).await;
-        assert_eq!((status, &answer), (200, &report("ACTIVE")));
+        assert_eq!(
+            (status, &answer),
+            (200, &report("ACTIVE", "NO_QOS_FLOW_BOUND"))
+        );
         // pcfd reads the answer as sent (TS 29.512 §4.2.3.2).
         let read = nextgcore_pcfd::sbi_path::partial_success_rule_reports(&answer.to_string());
         assert_eq!(
@@ -39307,24 +39587,13 @@ mod tests {
             && removed_ids_2315(b, n4_build::pfcp_ie::REMOVE_QER).is_empty()));
         assert_eq!(binding().pcc_sdf.len(), 1, "still enforced");
 
-        // 2. The default ARP changes under it: it can no longer be enforced, INACTIVE.
-        let parts = nextgcore_pcfd::sm_policy_build::build_sm_policy_decision(
-            "pol-2315",
-            &nextgcore_pcfd::nudr_handler::SessionData {
-                arp_priority_level: 5,
-                ..pcf_sess
-                    .authorised_session_data
-                    .clone()
-                    .expect("session data")
-            },
-        );
+        // 2. Its flows are removed: it can no longer be enforced, INACTIVE.
         let (status, answer, bodies) = notify(serde_json::json!({ "smPolicyDecision": {
-            "sessRules": parts.sess_rules,
-            "pccRules": parts.pcc_rules,
-            "qosDecs": parts.qos_decs,
+            "pccRules": { &af: { "refTcData": ["tc-gone"] } },
+            "traffContDecs": { "tc-gone": { "tcId": "tc-gone", "flowStatus": "REMOVED" } },
         }}))
         .await;
-        assert_eq!((status, answer), (200, report("INACTIVE")));
+        assert_eq!((status, answer), (200, report("INACTIVE", "NF_MAL")));
         assert!(
             bodies
                 .iter()
@@ -39940,6 +40209,8 @@ mod tests {
             ul_flows: Vec::new(),
             ul_closed: false,
             partly: None,
+            flow: None,
+            ue: None,
         }];
         let rejected = |what: &str, c: u8| {
             format!(
@@ -39958,6 +40229,7 @@ mod tests {
                     1,
                     &qos,
                     rules,
+                    &[],
                 )
             };
 
@@ -42775,6 +43047,7 @@ mod tests {
                 notification_uri: &notification_uri,
                 subs_sess_ambr: None,
                 origination_timestamp: None,
+                ..Default::default()
             },
         )
         .await

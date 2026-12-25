@@ -115,7 +115,15 @@ const Subscriber = new Schema({
     .reduce((purposes, purpose) => ({
       ...purposes,
       [purpose]: { $type: String, enum: ['CONSENT_GIVEN', 'CONSENT_NOT_GIVEN'] }
-    }), {})
+    }), {}),
+  // Closed Access Groups by PLMN, '001-01' (TS 29.503 CagInfo). None is set by default.
+  cag_infos: {
+    $type: Map,
+    of: {
+      allowedCagList: [{ $type: String, match: /^[A-Fa-f0-9]{8}$/ }],
+      cagOnlyIndicator: Boolean
+    }
+  }
 
 }, { typeKey: '$type' });
 

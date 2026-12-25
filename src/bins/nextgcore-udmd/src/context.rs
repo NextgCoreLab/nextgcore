@@ -1047,6 +1047,8 @@ pub struct UdmContext {
     /// udmd-11: whether the null-scheme SUCI is accepted.
     /// Default true preserves matched-sim behaviour; operator can disable via config.
     allow_null_scheme: AtomicBool,
+    /// #3202: whether a UE in Disaster Roaming is authenticated (TS 33.501 §6.1.2).
+    allow_disaster_roaming: AtomicBool,
     /// Wave-6 F-04: operator-provisioned Steering-of-Roaming list. `None`
     /// (the default) keeps the byte-identical am-data passthrough.
     sor_steering: RwLock<Option<SorSteeringConfig>>,
@@ -1104,6 +1106,7 @@ impl UdmContext {
             initialized: AtomicBool::new(false),
             // Default true: accept null-scheme SUCIs (matched-sim uses them).
             allow_null_scheme: AtomicBool::new(true),
+            allow_disaster_roaming: AtomicBool::new(false),
             // Default None: no SoR steering → byte-identical am-data passthrough.
             sor_steering: RwLock::new(None),
             // Default None: no UPU config → byte-identical am-data passthrough.
@@ -1167,6 +1170,16 @@ impl UdmContext {
     /// Default is `true` so the matched-sim still works out-of-the-box.
     pub fn set_allow_null_scheme(&self, allow: bool) {
         self.allow_null_scheme.store(allow, Ordering::SeqCst);
+    }
+
+    /// Allow or refuse Disaster Roaming (TS 33.501 §6.1.2). Refused by default.
+    pub fn set_allow_disaster_roaming(&self, allow: bool) {
+        self.allow_disaster_roaming.store(allow, Ordering::SeqCst);
+    }
+
+    /// Whether a UE in Disaster Roaming is authenticated.
+    pub fn allows_disaster_roaming(&self) -> bool {
+        self.allow_disaster_roaming.load(Ordering::SeqCst)
     }
 
     /// Returns `true` when the null-scheme SUCI is accepted.

@@ -238,6 +238,38 @@ pub fn nextgcore_dbi_update_sqn(supi: &str, sqn: u64) -> DbiResult<()> {
     Ok(())
 }
 
+/// Store `sqn` for a subscriber if the stored SQN still has the SEQ of `read` (TS 33.102
+/// Annex C.1.1.1: the bits above the 5 of IND). `Ok(false)` when it has another one: someone
+/// else stored it since it was read (#2782).
+pub fn nextgcore_dbi_update_sqn_since(supi: &str, read: u64, sqn: u64) -> DbiResult<bool> {
+    let (supi_type, supi_id) = nextgcore_ue_id_key(supi)?;
+    let first = read & NEXTGCORE_MAX_SQN & !0x1F;
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    if crate::test_store::active() {
+        return crate::test_store::update_sqn_since(supi, first, sqn);
+    }
+
+    let collection = get_subscriber_collection()?;
+    let mut query = doc! { supi_type: &supi_id };
+    query.extend(sqn_has_seq_of(first));
+    let field = format!("{NEXTGCORE_SECURITY_STRING}.{NEXTGCORE_SQN_STRING}");
+    let update = doc! { "$set": { field: sqn as i64 } };
+    Ok(collection.update_one(query, update, None)?.matched_count > 0)
+}
+
+/// The condition that [`nextgcore_dbi_auth_info`] reads an SQN from `first` to `first` + 31.
+/// It reads 0 when there is none, or one that is not a 64-bit integer.
+fn sqn_has_seq_of(first: u64) -> Document {
+    let field = format!("{NEXTGCORE_SECURITY_STRING}.{NEXTGCORE_SQN_STRING}");
+    let same_seq =
+        doc! { &field: { "$type": "long", "$gte": first as i64, "$lt": (first + 0x20) as i64 } };
+    if first != 0 {
+        return same_seq;
+    }
+    doc! { "$or": [same_seq, { field: { "$not": { "$type": "long" } } }] }
+}
+
 /// Increment SQN for a subscriber (by 32, with 48-bit wrap)
 ///
 /// # Arguments
@@ -492,6 +524,39 @@ pub fn nextgcore_dbi_subscription_data(supi: &str) -> DbiResult<NextgcoreSubscri
     Ok(parse_subscription_document(&document))
 }
 
+/// The Closed Access Groups of a record (#3202). What is not a PLMN or a CAG ID (TS 29.571
+/// §5.4.4.3, Table 5.4.2-1) is left out, so it allows nothing.
+fn parse_cag_infos(
+    document: &Document,
+) -> std::collections::BTreeMap<String, crate::types::NextgcoreCagInfo> {
+    let is_plmn = |plmn: &str| {
+        plmn.split_once('-').is_some_and(|(mcc, mnc)| {
+            mcc.len() == 3
+                && matches!(mnc.len(), 2 | 3)
+                && (mcc.bytes().chain(mnc.bytes())).all(|b| b.is_ascii_digit())
+        })
+    };
+    let is_cag = |id: &&str| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    let Ok(infos) = document.get_document(NEXTGCORE_CAG_INFOS_STRING) else {
+        return Default::default();
+    };
+    infos
+        .iter()
+        .filter(|(plmn, _)| is_plmn(plmn))
+        .filter_map(|(plmn, info)| {
+            let info = info.as_document()?;
+            let ids = info.get_array("allowedCagList").ok()?.iter();
+            let info = crate::types::NextgcoreCagInfo {
+                allowed: ids
+                    .filter_map(|id| id.as_str().filter(is_cag).map(String::from))
+                    .collect(),
+                only: info.get_bool("cagOnlyIndicator").ok(),
+            };
+            Some((plmn.clone(), info))
+        })
+        .collect()
+}
+
 /// The [`NextgcoreSubscriptionData`] of one `subscribers` document, shared by the
 /// Mongo read and the test mirror's document store.
 pub(crate) fn parse_subscription_document(document: &Document) -> NextgcoreSubscriptionData {
@@ -585,6 +650,8 @@ pub(crate) fn parse_subscription_document(document: &Document) -> NextgcoreSubsc
         subscription_data.user_consent = consent.iter().map(of_purpose).collect();
     }
 
+    subscription_data.cag_infos = parse_cag_infos(document);
+
     // Parse slice array
     parse_subscribed_slices(document, &mut subscription_data);
 
@@ -636,6 +703,21 @@ pub async fn nextgcore_dbi_auth_info_async(supi: String) -> DbiResult<NextgcoreD
 /// Async, non-blocking wrapper for [`nextgcore_dbi_update_sqn`].
 pub async fn nextgcore_dbi_update_sqn_async(supi: String, sqn: u64) -> DbiResult<()> {
     tokio::task::spawn_blocking(move || nextgcore_dbi_update_sqn(&supi, sqn))
+        .await
+        .unwrap_or_else(|e| {
+            Err(DbiError::ParseError(format!(
+                "spawn_blocking panicked: {e}"
+            )))
+        })
+}
+
+/// Async, non-blocking wrapper for [`nextgcore_dbi_update_sqn_since`].
+pub async fn nextgcore_dbi_update_sqn_since_async(
+    supi: String,
+    read: u64,
+    sqn: u64,
+) -> DbiResult<bool> {
+    tokio::task::spawn_blocking(move || nextgcore_dbi_update_sqn_since(&supi, read, sqn))
         .await
         .unwrap_or_else(|e| {
             Err(DbiError::ParseError(format!(
@@ -1031,6 +1113,51 @@ mod tests {
 
     fn is_unsupported<T>(r: DbiResult<T>) -> bool {
         matches!(r, Err(DbiError::UnsupportedUeIdType(_)))
+    }
+
+    /// #2782: an SQN that is read as 0 because it is absent or of another type can still be
+    /// replaced, else its subscriber is never authenticated.
+    #[test]
+    fn the_condition_of_an_sqn_update_is_what_was_read_2782() {
+        let range = |from: i64, to: i64| {
+            doc! { "security.sqn": { "$type": "long", "$gte": from, "$lt": to } }
+        };
+        assert_eq!(sqn_has_seq_of(0x40), range(0x40, 0x60));
+        let other = doc! { "security.sqn": { "$not": { "$type": "long" } } };
+        assert_eq!(sqn_has_seq_of(0), doc! { "$or": [range(0, 0x20), other] });
+    }
+
+    /// #3202: the CAG IDs of each PLMN; what is not one, or not a PLMN, allows nothing.
+    #[test]
+    fn the_closed_access_groups_of_a_record_are_read_3202() {
+        let read = |infos: mongodb::bson::Bson| {
+            parse_subscription_document(&doc! { "cag_infos": infos }).cag_infos
+        };
+        let info = |allowed: &[&str], only| crate::types::NextgcoreCagInfo {
+            allowed: allowed.iter().map(|id| id.to_string()).collect(),
+            only,
+        };
+        let infos = read(
+            doc! {
+                "001-01": { "allowedCagList": ["0000000A", "0000000g", "A", 5, "00000001"] },
+                "302-720": { "allowedCagList": [], "cagOnlyIndicator": true },
+                "00101": { "allowedCagList": ["00000001"] },
+                "001-1": { "allowedCagList": ["00000001"] },
+                "001-02": { "cagOnlyIndicator": true },
+                "001-03": "00000001",
+            }
+            .into(),
+        );
+        let expected = [
+            ("001-01", info(&["0000000A", "00000001"], None)),
+            ("302-720", info(&[], Some(true))),
+        ];
+        assert_eq!(
+            infos,
+            expected.map(|(plmn, i)| (plmn.to_string(), i)).into()
+        );
+        assert!(read("00000001".into()).is_empty());
+        assert!(parse_subscription_document(&doc! {}).cag_infos.is_empty());
     }
 
     /// Every subscriber lookup and provisioning entry point resolves its

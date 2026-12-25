@@ -156,17 +156,6 @@ pub fn policy_from_subscription(qm_id: &str, subsc: &Value, pdfr: bool) -> Optio
     Some(data)
 }
 
-/// The `medCompN` of an AF PCC rule (`PccRule-af-<psi>-<appId>-<medCompN>`,
-/// [`crate::npcf_handler::media_components_to_pcc`]).
-fn med_comp_n(pcc_rule_id: &str) -> Option<u64> {
-    pcc_rule_id
-        .strip_prefix("PccRule-af-")?
-        .rsplit('-')
-        .next()?
-        .parse()
-        .ok()
-}
-
 /// The SMF's `QosMonitoringReport`s (TS 29.512 §5.6.2.42) as the AF's (TS 29.514
 /// §5.6.2.37): `refPccRuleIds` become the `flows` of those rules' media
 /// components, only the rules of `rule_ids` (the app session's) count, and a
@@ -176,14 +165,14 @@ fn med_comp_n(pcc_rule_id: &str) -> Option<u64> {
 pub fn af_reports(reports: &[Value], rule_ids: &[String], pdfr: bool) -> Vec<Value> {
     let mut out = Vec::new();
     for r in reports {
-        let mut comps: Vec<u64> = r
+        let mut comps: Vec<u32> = r
             .get("refPccRuleIds")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
             .filter(|id| rule_ids.iter().any(|own| own == id))
-            .filter_map(med_comp_n)
+            .filter_map(crate::npcf_handler::med_comp_n_of)
             .collect();
         comps.sort_unstable();
         comps.dedup();
@@ -223,9 +212,9 @@ pub fn af_reports(reports: &[Value], rule_ids: &[String], pdfr: bool) -> Vec<Val
 /// ([`af_reports`]) for app session `app_session_id`.
 pub fn af_notification(app_session_id: &str, reports: &[Value]) -> Value {
     serde_json::json!({
-        "evSubsUri": format!(
+        "evSubsUri": crate::sbi_path::pcf_resource_uri(&format!(
             "/npcf-policyauthorization/v1/app-sessions/{app_session_id}/events-subscription"
-        ),
+        )),
         "evNotifs": [{ "event": "QOS_MONITORING" }],
         "qosMonReports": reports,
     })

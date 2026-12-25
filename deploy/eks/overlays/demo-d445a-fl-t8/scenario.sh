@@ -660,9 +660,10 @@ d445a_nrf_status() {
 # APIs of a nefd that requires OAuth2 (#2640). All for this step only.
 # d445a_gates calls it, whose gate, token, status, nef_with and AF2 it uses. The
 # reports go to the nrf pod's `sink` (nrf-probe.yaml): it prints what nefd sends,
-# and as it never answers, nefd logs the notification as failed.
+# and as it never answers, nefd logs the notification as failed and sends it again
+# (nextgcore#2638). So each report has a port of its own.
 d445a_location() {
-  local S="$1" own scoped r at nef_ip sink_ip why
+  local S="$1" own scoped r at nef_ip sink_ip why port=7482
   # AF2's entry goes into the nef: block the demo's own AF already has.
   python3 - "${S}/nef-on.yaml" "${AF2}" >"${S}/nef-cell.yaml" <<'PY' || { gate FAIL "no nef.yaml with the AF's entry"; return; }
 import sys, yaml
@@ -686,8 +687,8 @@ PY
     } | "${K[@]}" exec -i deploy/nrf -c nrf -- curl -s -i --http2-prior-knowledge --max-time 15 -K - -X "$2" "http://${nef_ip}:7777$3" 2>&1
   }
   wanted() {   # ACCURACY PATH [MORE [REPORTS]]: a subscription to ue001's location, 100 reports
-    printf '{"externalId":"ue001@fl.nextg","monitoringType":"LOCATION_REPORTING","accuracy":"%s","notificationDestination":"http://%s:7482/%s","maximumNumberOfReports":%s%s}' \
-      "$1" "${sink_ip}" "$2" "${4:-100}" "${3:-}"
+    printf '{"externalId":"ue001@fl.nextg","monitoringType":"LOCATION_REPORTING","accuracy":"%s","notificationDestination":"http://%s:%s/%s","maximumNumberOfReports":%s%s}' \
+      "$1" "${sink_ip}" "${port}" "$2" "${4:-100}" "${3:-}"
   }
   local subs=/3gpp-monitoring-event/v1/d445a-gates/subscriptions
   r="$(monitoring garbage.not.ajwt POST "${subs}" "$(wanted CGI_ECGI none)")"
@@ -730,7 +731,8 @@ PY
   # One report each: the AMF sends the present location of a new subscription.
   report() {   # NAME ACCURACY MORE GRANTED HAS LACKS [REPORTS]: patterns the report must (not) match
     local name="$1" granted="$4" pid
-    "${K[@]}" exec deploy/nrf -c sink -- sh -c 'sleep 40 | timeout 40 nc -l -p 7482' >"${S}/report-${name}.txt" 2>/dev/null &
+    port=$((port + 1))
+    "${K[@]}" exec deploy/nrf -c sink -- sh -c "sleep 40 | timeout 40 nc -l -p ${port}" >"${S}/report-${name}.txt" 2>/dev/null &
     pid=$!
     sleep 3
     r="$(monitoring "${own}" POST "${subs}" "$(wanted "$2" "${name}" "$3" "${7:-}")")"
@@ -748,6 +750,10 @@ PY
   local has
   report cell CGI_ECGI '' '"accuracy": ?"CGI_ECGI"' 'cellId trackingAreaId' 'nrLocation userLocation'
   local first="${at}"
+  # The AF did not answer that one, so it comes again (nextgcore#2638).
+  "${K[@]}" exec deploy/nrf -c sink -- sh -c "sleep 20 | timeout 20 nc -l -p ${port}" >"${S}/report-again.txt" 2>/dev/null
+  if grep -aq '"cellId"' "${S}/report-again.txt"; then gate PASS "a report the AF did not answer comes again"
+  else gate FAIL "a report the AF did not answer does not come again"; fi
   # Of the features offered (32, 31, 12 and 3) the NEF has two, enNB1 and
   # Location_notification (nextgcore#3020), and the event needs the second (nextgcore#3021).
   report cell-ennb1 CGI_ECGI ',"supportedFeatures":"C0000804"' '"supportedFeatures": ?"40000004"' 'userLocation nrLocation' 'cellId'

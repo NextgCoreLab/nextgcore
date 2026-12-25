@@ -251,6 +251,18 @@ pub(crate) struct QosFlowSetup {
     /// #1390: the QoS Monitoring Request for the flow, `None` when the flow is
     /// not monitored (the IE is then absent, so the transfer is unchanged).
     pub qos_monitoring: Option<QosMonitoringRequest>,
+    pub optional: OptionalQos,
+}
+
+/// What a flow's QoS profile has besides its 5QI, ARP and bit rates (#2665): values that
+/// replace the standardised ones of the 5QI (TS 38.413 §9.3.1.28), and for a GBR flow the
+/// notification control.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct OptionalQos {
+    pub priority_level: Option<u8>,
+    pub averaging_window: Option<u16>,
+    pub maximum_data_burst_volume: Option<u32>,
+    pub notification_control: bool,
 }
 
 /// The members of a `PDUSessionResourceSetupRequestTransfer` this SMF sends.
@@ -357,9 +369,12 @@ fn flow_qos_parameters(
     Ok(g::QosFlowLevelQosParameters {
         qos_characteristics: g::QosCharacteristics::NonDynamic5QI(g::NonDynamic5QIDescriptor {
             five_qi: g::FiveQI(five_qi),
-            priority_level_qos: None,
-            averaging_window: None,
-            maximum_data_burst_volume: None,
+            priority_level_qos: flow.optional.priority_level.map(g::PriorityLevelQos),
+            averaging_window: flow.optional.averaging_window.map(g::AveragingWindow),
+            maximum_data_burst_volume: flow
+                .optional
+                .maximum_data_burst_volume
+                .map(g::MaximumDataBurstVolume),
             ie_extensions: None,
         }),
         allocation_and_retention_priority: g::AllocationAndRetentionPriority {
@@ -382,7 +397,12 @@ fn flow_qos_parameters(
             maximum_flow_bit_rate_ul: nextgcore_ngap_gen::bit_rate(gbr.mfbr_ul),
             guaranteed_flow_bit_rate_dl: nextgcore_ngap_gen::bit_rate(gbr.gfbr_dl),
             guaranteed_flow_bit_rate_ul: nextgcore_ngap_gen::bit_rate(gbr.gfbr_ul),
-            notification_control: None,
+            notification_control: flow
+                .optional
+                .notification_control
+                .then_some(g::NotificationControl(
+                    g::NotificationControl::NOTIFICATION_REQUESTED,
+                )),
             maximum_packet_loss_rate_dl: None,
             maximum_packet_loss_rate_ul: None,
             ie_extensions: None,
@@ -535,10 +555,12 @@ pub(crate) fn modify_request_transfer(
 /// SMF-requested modification (#1385, TS 23.502 §4.3.3.2 step 3b: "N2 SM information
 /// (PDU Session ID, QFI(s), QoS Profile(s), ..., Session-AMBR)"): the Session-AMBR and
 /// each modified flow WITH its QoS Flow Level QoS Parameters, so the NG-RAN learns
-/// the flow's new 5QI and ARP and not only that it was touched.
+/// the flow's new 5QI and ARP and not only that it was touched. `release` are the flows
+/// that are gone (#2665).
 pub(crate) fn modify_request_transfer_with_qos(
     session_ambr: (u64, u64),
     flows: &[QosFlowSetup],
+    release: &[u8],
 ) -> Result<Vec<u8>, TransferError> {
     use g::{
         PDUSessionResourceModifyRequestTransferProtocolIEs_Entry as Entry,
@@ -567,6 +589,23 @@ pub(crate) fn modify_request_transfer_with_qos(
             id: ProtocolIE_ID(g::ID_QOS_FLOW_ADD_OR_MODIFY_REQUEST_LIST),
             criticality: reject(),
             value: Ie::Id_QosFlowAddOrModifyRequestList(g::QosFlowAddOrModifyRequestList(items)),
+        });
+    }
+    if !release.is_empty() {
+        let items = release
+            .iter()
+            .map(|&q| {
+                Ok(g::QosFlowWithCauseItem {
+                    qos_flow_identifier: qfi(WHAT, q)?,
+                    cause: g::Cause::Nas(g::CauseNas(g::CauseNas::NORMAL_RELEASE)),
+                    ie_extensions: None,
+                })
+            })
+            .collect::<Result<Vec<_>, TransferError>>()?;
+        ies.push(Entry {
+            id: ProtocolIE_ID(g::ID_QOS_FLOW_TO_RELEASE_LIST),
+            criticality: reject(),
+            value: Ie::Id_QosFlowToReleaseList(g::QosFlowListWithCause(items)),
         });
     }
     encode(
@@ -881,6 +920,39 @@ pub(crate) fn parse_path_switch_request_transfer(
     endpoint(WHAT, t.dl_ngu_up_tnl_information, qfis)
 }
 
+/// The QoS flows the NG-RAN did not take, of `flows` it was asked to set up or holds, in a
+/// transfer that accepts the session (#2665): `PDU_RES_SETUP_RSP` and `PDU_RES_MOD_RSP`
+/// name them, `PATH_SWITCH_REQ` names the others. None in one that does not decode.
+pub(crate) fn failed_flows(n2_sm_info_type: &str, bytes: &[u8], flows: &[u8]) -> Vec<u8> {
+    let named = |list: Option<g::QosFlowListWithCause>| -> Vec<u8> {
+        list.map(|l| l.0)
+            .unwrap_or_default()
+            .iter()
+            .map(|f| f.qos_flow_identifier.0)
+            .collect()
+    };
+    let failed = match n2_sm_info_type {
+        "PDU_RES_SETUP_RSP" => {
+            decode::<g::PDUSessionResourceSetupResponseTransfer>(n2_sm_info_type, bytes)
+                .map(|t| named(t.qos_flow_failed_to_setup_list))
+        }
+        "PDU_RES_MOD_RSP" => {
+            decode::<g::PDUSessionResourceModifyResponseTransfer>(n2_sm_info_type, bytes)
+                .map(|t| named(t.qos_flow_failed_to_add_or_modify_list))
+        }
+        _ => decode::<g::PathSwitchRequestTransfer>(n2_sm_info_type, bytes).map(|t| {
+            let accepted = t.qos_flow_accepted_list.0;
+            let gone = |qfi: &&u8| !accepted.iter().any(|a| a.qos_flow_identifier.0 == **qfi);
+            flows.iter().filter(gone).copied().collect()
+        }),
+    };
+    failed
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|qfi| flows.contains(qfi))
+        .collect()
+}
+
 /// Why the NG-RAN does without a user plane protection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SecurityFailure {
@@ -970,6 +1042,37 @@ pub(crate) fn ran_security(n2_sm_info_type: &str, bytes: &[u8]) -> RanSecurity {
         policy,
         not_performed,
     }
+}
+
+/// What a `PDUSessionResourceNotifyTransfer` says (TS 38.413 §9.3.4.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NotifyTransfer {
+    /// The flows whose QoS profile is fulfilled again (`true`), or no longer.
+    pub notified: Vec<(u8, bool)>,
+    /// The flows the NG-RAN released.
+    pub released: Vec<u8>,
+}
+
+pub(crate) fn parse_notify_transfer(bytes: &[u8]) -> Result<NotifyTransfer, TransferError> {
+    let t =
+        decode::<g::PDUSessionResourceNotifyTransfer>("PDUSessionResourceNotifyTransfer", bytes)?;
+    let fulfilled = g::NotificationCause::FULFILLED;
+    Ok(NotifyTransfer {
+        notified: t
+            .qos_flow_notify_list
+            .map(|l| l.0)
+            .unwrap_or_default()
+            .iter()
+            .map(|f| (f.qos_flow_identifier.0, f.notification_cause.0 == fulfilled))
+            .collect(),
+        released: t
+            .qos_flow_released_list
+            .map(|l| l.0)
+            .unwrap_or_default()
+            .iter()
+            .map(|f| f.qos_flow_identifier.0)
+            .collect(),
+    })
 }
 
 /// `PDUSessionResourceNotifyReleasedTransfer` (TS 38.413 §9.3.4.13): why the

@@ -278,6 +278,20 @@ pub(crate) fn update_sqn(supi: &str, sqn: u64) -> DbiResult<()> {
     Ok(())
 }
 
+/// Mirror of `nextgcore_dbi_update_sqn_since`, for the SEQ whose lowest SQN is `first`.
+pub(crate) fn update_sqn_since(supi: &str, first: u64, sqn: u64) -> DbiResult<bool> {
+    let mut guard = STORE.lock().unwrap();
+    let map = guard.as_mut().expect("test store enabled");
+    let Some(entry) = map.get_mut(supi) else {
+        return Ok(false);
+    };
+    let unchanged = (first..first + 0x20).contains(&entry.sqn);
+    if unchanged {
+        entry.sqn = sqn;
+    }
+    Ok(unchanged)
+}
+
 /// Mirror of `nextgcore_dbi_increment_sqn`: `+32` (one IND-aware SEQ step)
 /// then 48-bit mask — byte-for-byte the MongoDB `$inc` + `$bit` behavior.
 pub(crate) fn inc_sqn(supi: &str) -> DbiResult<()> {

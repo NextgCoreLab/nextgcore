@@ -147,7 +147,7 @@ pub(super) fn succeeds(identifier: u8) -> (u16, Value) {
     (200, answer)
 }
 
-fn fails(identifier: u8) -> (u16, Value) {
+pub(super) fn fails(identifier: u8) -> (u16, Value) {
     let answer = json!({
         "authResult": "AUTHENTICATION_FAILURE",
         "eapPayload": STANDARD.encode(eap(4, identifier, &[])),
@@ -622,7 +622,7 @@ async fn what_answers_no_eap_request_is_discarded() {
         assert!(ausf.asked().is_empty(), "{what}");
         assert!(t3560_runs(&rig, id), "{what}");
         let s = rig.server.ue_auth_state.get(id).expect("the UE");
-        assert_eq!(s.auth_failure_count, 0, "{what}");
+        assert_eq!(s.procedure.failures, 0, "{what}");
     }
 
     ausf.then(vec![fails(7)]);

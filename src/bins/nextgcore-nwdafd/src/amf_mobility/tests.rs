@@ -204,7 +204,12 @@ fn only_location_reports_with_an_nr_cell_are_samples() {
     );
     let samples = location_samples(&n, 7);
     assert_eq!(samples.len(), 1, "{samples:?}");
-    let (supi, cell, loc, ts) = &samples[0];
+    let LocationSample {
+        supi,
+        cell,
+        loc,
+        ts,
+    } = &samples[0];
     assert_eq!((supi.as_str(), *cell), (SUPI, 0x10));
     assert_eq!(*ts, 1_794_391_200, "the report's own timeStamp");
     assert_eq!(loc["nrLocation"]["tai"]["tac"], json!("000001"));

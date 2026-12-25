@@ -11,6 +11,7 @@ use crate::notification_dispatcher::{compute_event_infos, EventInfoFilter};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::owner_binding;
 use nextgcore_sbi::server::{send_bad_request, send_error, send_not_found};
+use nextgcore_sbi::uri_encode::decode_query_value;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -34,41 +35,6 @@ fn now_secs() -> u64 {
 
 // ── query-string + S-NSSAI parsing helpers ───────────────────────────────────
 
-/// Minimal application/x-www-form-urlencoded percent-decoder for query values.
-/// Decodes `%XX` escapes and `+` → space; leaves anything else untouched.
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hi = (bytes[i + 1] as char).to_digit(16);
-                let lo = (bytes[i + 2] as char).to_digit(16);
-                match (hi, lo) {
-                    (Some(h), Some(l)) => {
-                        out.push((h * 16 + l) as u8);
-                        i += 3;
-                    }
-                    _ => {
-                        out.push(b'%');
-                        i += 1;
-                    }
-                }
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            c => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Parse the query string out of a full request URI (`/path?k=v&...`) into a
 /// key→value map. Keys and values are percent-decoded. Done in-handler rather
 /// than relying on the server glue so unit tests can drive it directly from
@@ -87,7 +53,7 @@ fn parse_query(uri: &str) -> HashMap<String, String> {
             Some((k, v)) => (k, v),
             None => (pair, ""),
         };
-        map.insert(percent_decode(k), percent_decode(v));
+        map.insert(decode_query_value(k), decode_query_value(v));
     }
     map
 }
@@ -95,12 +61,12 @@ fn parse_query(uri: &str) -> HashMap<String, String> {
 /// Collect the request's query parameters from BOTH sources: the query string
 /// embedded in `header.uri` (unit tests build requests that way) and
 /// `http.params` (the live SBI server strips the query from the path and
-/// stores raw pairs there — see `server.rs` request conversion). Values from
-/// `http.params` are percent-decoded and take precedence.
+/// stores decoded pairs there). They take precedence, and are not decoded again:
+/// the `+` of a time offset would become a space (#3374).
 fn request_query_params(request: &SbiRequest) -> HashMap<String, String> {
     let mut map = parse_query(&request.header.uri);
     for (k, v) in &request.http.params {
-        map.insert(percent_decode(k), percent_decode(v));
+        map.insert(k.clone(), v.clone());
     }
     map
 }
@@ -763,7 +729,7 @@ async fn analytics_info_answer(
     }
     #[cfg(feature = "amf-mobility")]
     if analytics_id == AnalyticsId::UeMobility {
-        return ue_mobility_response(ctx, target_ue.as_ref(), target_period, now);
+        return ue_mobility_response(ctx, target_ue.as_ref(), target_period, now).await;
     }
     // nextgsim#465: USER_DATA_CONGESTION from RAN cell reports.
     #[cfg(feature = "demo-d441a-congestion-loop")]
@@ -923,7 +889,7 @@ async fn analytics_info_answer(
 /// A past (or absent) `ana-req` period is statistics over the observed history,
 /// a future one a prediction (NOTE 7 on `AnalyticsData`).
 #[cfg(feature = "amf-mobility")]
-fn ue_mobility_response(
+async fn ue_mobility_response(
     ctx: &Arc<RwLock<NwdafContext>>,
     target_ue: Option<&TargetUeInfo>,
     target_period: Option<AnalyticsTargetPeriod>,
@@ -953,8 +919,23 @@ fn ue_mobility_response(
         },
         None => Ask::Statistics(None),
     };
+    // #2893: a UE whose user did not agree is skipped, as long as there is another one
+    // (TS 29.520 §4.3.2.2.2 NOTE 15).
+    let gate = ctx.read().ok().and_then(|guard| guard.consent_gate());
+    let agreed = match gate {
+        None => target.supis.clone(),
+        Some(gate) => gate.granted(&target.supis).await,
+    };
+    if agreed.is_empty() {
+        return send_error(
+            403,
+            "Forbidden",
+            "the user consent is not granted",
+            Some("USER_CONSENT_NOT_GRANTED"),
+        );
+    }
     let infos = match ctx.read() {
-        Ok(guard) => ue_mobility_infos(&guard.lock_engine(), &target.supis, ask),
+        Ok(guard) => ue_mobility_infos(&guard.lock_engine(), &agreed, ask),
         Err(e) => {
             log::error!("ue_mobility_response: failed to read context: {e}");
             return nextgcore_sbi::server::send_internal_error("context unavailable");
@@ -3303,6 +3284,41 @@ mod tests {
         assert!(parse_analytics_target_period(None, now)
             .expect("valid")
             .is_none());
+    }
+
+    /// The listener decodes the query once, so a `+` of a time offset and a `%` of a name
+    /// arrive as they were sent.
+    #[tokio::test]
+    async fn a_query_is_decoded_once_on_the_wire_3374() {
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let server = nextgcore_sbi::server::SbiServer::on_listener(
+            nextgcore_sbi::server::SbiServerConfig::new(addr),
+            listener,
+        );
+        let echo = |request: SbiRequest| async move {
+            let params: serde_json::Value = serde_json::json!(request_query_params(&request));
+            SbiResponse::with_status(200)
+                .with_json_body(&params)
+                .unwrap()
+        };
+        server.start(echo).await.unwrap();
+        let config = nextgcore_sbi::client::SbiClientConfig::new("127.0.0.1", addr.port());
+        let client = nextgcore_sbi::client::SbiClient::new(config);
+        let period = json!({ "startTs": "2026-12-25T10:00:00+01:00" }).to_string();
+        for value in [period.as_str(), "50%25", "a b", "x%2By"] {
+            let encoded = nextgcore_sbi::uri_encode::encode_query_value(value);
+            let path = format!("/nnwdaf-analyticsinfo/v1/analytics?ana-req={encoded}");
+            let answer = client.get(&path).await.unwrap();
+            let seen: serde_json::Value =
+                serde_json::from_str(answer.http.content.as_deref().unwrap()).unwrap();
+            assert_eq!(seen["ana-req"], value);
+            // A request that did not come through the listener is read alike.
+            assert_eq!(
+                request_query_params(&SbiRequest::get(path))["ana-req"],
+                value
+            );
+        }
+        server.stop().await.unwrap();
     }
 
     /// #1504: the query amfd's `paging.strategy: nwdaf-mobility` sends

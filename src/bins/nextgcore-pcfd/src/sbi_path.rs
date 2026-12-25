@@ -311,50 +311,30 @@ pub async fn pcf_sbi_open(config: Option<SbiServerConfig>) -> Result<(), String>
 }
 
 /// Report a policy-control event to every Npcf_EventExposure subscription that
-/// asked for it (TS 29.523 §4.2.2.3).
+/// asked for it (TS 29.523 §4.2.4.2).
 ///
-/// `extra` carries the event-specific `PcEventNotification` members the caller
-/// holds; nothing is invented for members it does not. `dnn` is matched against
-/// each subscription's `filterDnns` — pass `None` when the event is not scoped to
-/// a PDU session, in which case only subscriptions with NO DNN filter match,
-/// since "unknown DNN" must not be read as "any DNN".
+/// `extra` has the event-specific `PcEventNotification` members the caller holds;
+/// nothing is invented for members it does not. `subject` is matched against the filters
+/// of each subscription.
 ///
-/// Returns how many subscriptions were notified. Best-effort per subscriber, in
-/// the same spirit as the other notify paths here: a consumer that is down must
-/// not fail the policy operation that produced the event.
-pub async fn pcf_report_pc_event(
+/// Returns for how many subscriptions there is a report. It is only queued here: the policy
+/// operation that produced the event does not wait for a consumer (#2868).
+pub fn pcf_report_pc_event(
     event: &str,
-    dnn: Option<&str>,
+    subject: &crate::context::EventSubject,
     extra: serde_json::Value,
 ) -> usize {
-    // Collected (and cloned) before any await: the context guard is a std
-    // RwLock guard and must not be held across an await point.
-    let ctx = crate::context::pcf_self();
-    let subs = match ctx.read() {
-        Ok(context) => context.event_subs_wanting(event, dnn),
+    let subs = match crate::context::pcf_self().read() {
+        Ok(context) => context.event_subs_wanting(event, subject),
         Err(_) => return 0,
     };
-    if subs.is_empty() {
-        return 0;
-    }
-
-    let mut delivered = 0usize;
-    for sub in subs {
-        let body =
-            crate::npcf_eventexposure::build_notification(&sub.notif_id, event, extra.clone());
-        // The notifUri is the full callback target, so no suffix is appended.
-        if deliver_notification(&sub.notif_uri, &[], "", &body, "PcEvent").await {
-            delivered += 1;
-        }
-        // Charged on dispatch attempt rather than on success, so a consumer whose
-        // endpoint is down cannot make this PCF retry the same report forever and
-        // exceed maxReportNbr's intent. The counter is what bounds the feed.
-        if let Ok(context) = ctx.read() {
-            context.event_sub_count_report(sub.id);
-        }
-    }
-    log::debug!("PcEvent {event} reported to {delivered} subscription(s)");
-    delivered
+    let notif = crate::npcf_eventexposure::event_notification(event, extra);
+    let queued = subs
+        .iter()
+        .filter(|sub| crate::event_queue::report(sub, vec![notif.clone()]))
+        .count();
+    log::debug!("PcEvent {event}: a report for {queued} subscription(s)");
+    queued
 }
 
 /// Register this PCF with the NRF, once, using the single profile builder.
@@ -648,7 +628,7 @@ pub(crate) fn notify_backoff(attempt: u32) -> std::time::Duration {
 /// A 4xx is NOT retried: the consumer understood the request and rejected it, so
 /// resending the same bytes cannot help — only transport failures and 5xx are
 /// worth another attempt (TS 29.500 §6.10).
-async fn deliver_notification(
+pub(crate) async fn deliver_notification(
     notification_uri: &str,
     alternates: &[String],
     suffix: &str,
@@ -1512,7 +1492,9 @@ pub fn pcf_sbi_send_policyauthorization_terminate_notify_for(app: &crate::contex
     };
     let app_session_id = &app.app_session_id;
     let body = serde_json::json!({
-        "resUri": format!("/npcf-policyauthorization/v1/app-sessions/{app_session_id}"),
+        "resUri": pcf_resource_uri(&format!(
+            "/npcf-policyauthorization/v1/app-sessions/{app_session_id}"
+        )),
         "termCause": "PDU_SESSION_TERMINATION",
     });
     spawn_notification(uri, "/terminate", body, "AF terminate")

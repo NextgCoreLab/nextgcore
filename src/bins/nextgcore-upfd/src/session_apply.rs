@@ -260,11 +260,12 @@ fn data_plane_pdr_from_parsed(p: &crate::n4_build::ParsedCreatePdr) -> data_plan
     }
 }
 
-/// WARN for each PDR of `session` whose QERs carry more than one QFI (#1685
-/// review): only the first QER's QFI marks its packets.
-fn warn_several_qfis(session: &data_plane::DataPlaneSession) {
+/// Log each PDR of `session` whose QERs carry more than one QFI (#1685 review): only the
+/// first QER's QFI marks its packets. The SMF makes such ones for a Non-GBR QoS flow, whose
+/// QER comes before the Session-AMBR's, which has the default flow's QFI (#2665).
+fn log_several_qfis(session: &data_plane::DataPlaneSession) {
     for (pdr_id, qfis) in session.pdrs_with_several_qfis() {
-        log::warn!(
+        log::debug!(
             "SEID={:#x} PDR {pdr_id}: its QERs carry several QFIs {qfis:?}; packets are \
              marked with the first (TS 29.244 Table 7.5.2.2-1 lists QERs, one QoS flow \
              per PDR)",
@@ -582,7 +583,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 );
             }
             if let Some(session) = data_plane.sessions.find_by_seid(upf_seid) {
-                warn_several_qfis(&session);
+                log_several_qfis(&session);
             }
         }
 
@@ -1049,7 +1050,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
             if let Some(session) = data_plane.sessions.find_by_seid(upf_seid) {
                 // #2744: an Error Indication is matched against the tunnels as they are now.
                 data_plane.sessions.index_remote_tunnels(&session);
-                warn_several_qfis(&session);
+                log_several_qfis(&session);
             }
 
             // After the switch: an End Marker is the last packet of the old tunnel

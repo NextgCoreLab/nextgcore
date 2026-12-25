@@ -53,6 +53,7 @@ pub mod grpc; // SBI 2.0 gRPC support (B6.1)
 pub mod heartbeat;
 #[cfg(feature = "http3")]
 pub mod http3; // HTTP/3 SBI transport prototype (issue #15, non-normative)
+pub mod json_limits; // how deep a JSON body may nest
 pub mod json_patch; // RFC 6902 JSON Patch engine (shared from nssfd, issue #96)
 pub mod log_redact; // callback tokens never reach a log line (#940)
 pub mod message;
@@ -80,6 +81,7 @@ pub mod throttle; // less traffic to a producer that answers 503 or 429 (#2922)
 pub mod tls;
 pub mod types; // Event-driven pub-sub (B6.1)
 pub mod uri_encode; // Percent-encoding for URI queries and form bodies (issue #101)
+pub mod user_consent; // the user consent at the UDM, read and followed (#2893, #2906)
 
 pub mod client;
 pub mod client_cache; // at most so many clients, the least used one dropped (#2921)

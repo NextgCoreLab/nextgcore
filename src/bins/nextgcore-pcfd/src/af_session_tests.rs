@@ -11,6 +11,7 @@ struct SmfState {
     /// The PCC rules in force there.
     rules: serde_json::Map<String, serde_json::Value>,
     qos: serde_json::Map<String, serde_json::Value>,
+    tc: serde_json::Map<String, serde_json::Value>,
     /// Every decision received, also one it did not take.
     received: Vec<serde_json::Value>,
     /// How long it takes to answer.
@@ -65,6 +66,7 @@ async fn start_smf() -> (Smf, u16, nextgcore_sbi::server::SbiServer) {
                     if answer < 300 {
                         merge(&mut smf.rules, &decision["pccRules"]);
                         merge(&mut smf.qos, &decision["qosDecs"]);
+                        merge(&mut smf.tc, &decision["traffContDecs"]);
                     }
                     (answer, smf.refuse_first.take(), smf.report.take())
                 };
@@ -823,5 +825,259 @@ async fn an_am_policy_reevaluation_keeps_a_change_made_during_its_read_2847() {
         Some("http://127.0.0.1:9/new-amf")
     );
     assert_eq!(after.am_policy, None, "nothing is provisioned any more");
+    server.stop().await.ok();
+}
+
+impl SmfState {
+    /// The gate and the maximum uplink rate that the flow with `of` in its description has.
+    fn gate(&self, of: &str) -> Option<(String, String)> {
+        let mut rules = self.rules.values();
+        let rule = rules.find(|r| r["flowInfos"].to_string().contains(of))?;
+        let entry = |member: &str, map: &serde_json::Map<String, serde_json::Value>| {
+            map.get(rule[member][0].as_str()?).cloned()
+        };
+        let status = entry("refTcData", &self.tc)?["flowStatus"].clone();
+        let rate = entry("refQosData", &self.qos)?["maxbrUl"].clone();
+        Some((status.as_str()?.into(), rate.as_str()?.into()))
+    }
+}
+
+/// #2843, TS 29.514 §4.2.2.3: the gate of each flow is in the traffic control decision of
+/// its rule. A subcomponent can have its own; RTCP passes whatever the component says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn each_flow_has_the_gate_the_af_gave_it_2843() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let (smf, port, server) = start_smf().await;
+    let ip = "10.45.28.44";
+    sm_policy(port, "imsi-001010000028430", ip).await;
+    let flow = |n: u32| format!("permit out 17 from 192.0.2.{n} to assigned");
+    let mut call_media = component(1, &flow(1));
+    call_media["fStatus"] = "DISABLED".into();
+    call_media["medSubComps"]["2"] =
+        serde_json::json!({ "fNum": 2, "fDescs": [flow(2)], "flowUsage": "RTCP" });
+    call_media["medSubComps"]["3"] =
+        serde_json::json!({ "fNum": 3, "fDescs": [flow(3)], "fStatus": "ENABLED-UPLINK" });
+    let uri = app_session(ip, serde_json::json!({ "1": call_media })).await;
+    until(&smf, "three rules", |s| s.rules.len() == 3).await;
+    let has = |n: u32, status: &str, rate: &str| {
+        let gate = smf.lock().unwrap().gate(&format!("192.0.2.{n} "));
+        assert_eq!(gate, Some((status.into(), rate.into())), "flow {n}");
+    };
+    has(1, "DISABLED", "128 Kbps");
+    has(2, "ENABLED", "6400 bps");
+    has(3, "ENABLED-UPLINK", "128 Kbps");
+    for rule in smf.lock().unwrap().rules.values() {
+        assert!(rule.get("flowStatus").is_none(), "not in a PccRule: {rule}");
+    }
+
+    let answered = serde_json::json!({ "medComponents": { "1": { "fStatus": "ENABLED" } } });
+    assert_eq!(patch(&uri, answered).await.0, 200);
+    until(&smf, "one rule less", |s| s.rules.len() == 2).await;
+    has(1, "ENABLED", "128 Kbps");
+    has(2, "ENABLED", "128 Kbps");
+    has(3, "ENABLED-UPLINK", "128 Kbps");
+
+    let held = serde_json::json!({ "medComponents": { "1": { "fStatus": "ENABLED-DOWNLINK" } } });
+    assert_eq!(patch(&uri, held).await.0, 200);
+    until(&smf, "RTCP on its own again", |s| s.rules.len() == 3).await;
+    has(1, "ENABLED-DOWNLINK", "128 Kbps");
+    has(2, "ENABLED", "6400 bps");
+
+    call("POST", &format!("{uri}/delete"), serde_json::json!({})).await;
+    until(&smf, "all gone", |s| {
+        s.rules.is_empty() && s.tc.is_empty() && s.qos.is_empty()
+    })
+    .await;
+    server.stop().await.ok();
+}
+
+/// Send an update of SM policy `id`; the answer.
+async fn sm_update(id: &str, update: serde_json::Value) -> serde_json::Value {
+    let uri = format!("/npcf-smpolicycontrol/v1/sm-policies/{id}/update");
+    let (status, _, body) = call("POST", &uri, update).await;
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+/// #2875, TS 29.514 §4.2.5.4: the AF that subscribed learns that the guaranteed rate of its
+/// flows is not kept, or is again. Another AF does not, and the NG-RAN is asked to tell only
+/// for the rules of the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn an_af_learns_that_its_guaranteed_rate_is_not_kept_2875() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let (smf, port, server) = start_smf().await;
+    let ip = "10.45.28.75";
+    let id = sm_policy(port, "imsi-001010000028750", ip).await;
+    let af = |name: &str| format!("http://127.0.0.1:{port}/{name}");
+    let flow = |n: u32| format!("permit out ip from 192.0.2.{n} to assigned");
+    let mut data = component(3, &flow(3));
+    data["medType"] = "APPLICATION".into();
+    let components =
+        serde_json::json!({ "1": component(1, &flow(1)), "2": component(2, &flow(2)), "3": data });
+    let uri = app_session_of(&af("one"), ip, components, &["QOS_NOTIF"]).await;
+    let other = serde_json::json!({ "1": component(1, &flow(4)) });
+    app_session_of(&af("two"), ip, other, &["FAILED_RESOURCES_ALLOCATION"]).await;
+    until(&smf, "four rules", |s| s.rules.len() == 4).await;
+    let rule = |n: u32| {
+        let smf = smf.lock().unwrap();
+        let of = format!("192.0.2.{n} ");
+        let mut rules = smf.rules.iter();
+        let (id, rule) = rules.find(|(_, r)| r.to_string().contains(&of)).unwrap();
+        let qos = &smf.qos[rule["refQosData"][0].as_str().unwrap()];
+        (id.clone(), qos.get("qnc").cloned())
+    };
+    let yes = Some(serde_json::json!(true));
+    assert_eq!([rule(1).1, rule(2).1], [yes.clone(), yes]);
+    assert_eq!([rule(3).1, rule(4).1], [None, None], "not GBR, not asked");
+    let triggers = |s: &SmfState| s.received.last().unwrap()["policyCtrlReqTriggers"].to_string();
+    assert!(triggers(&smf.lock().unwrap()).contains("QOS_NOTIF"));
+
+    let report = |rules: Vec<String>, kind: &str| {
+        serde_json::json!({
+            "repPolicyCtrlReqTriggers": ["QOS_NOTIF"],
+            "qncReports": [{ "refPccRuleIds": rules, "notifType": kind }],
+        })
+    };
+    let lost = report(vec![rule(1).0, rule(4).0], "NOT_GUARANTEED");
+    assert_eq!(sm_update(&id, lost).await, serde_json::json!({}));
+    let all = vec![rule(1).0, rule(2).0, rule(3).0];
+    until(&smf, "the first event", |s| s.events.len() == 1).await;
+    sm_update(&id, report(all, "GUARANTEED")).await;
+    until(&smf, "the second event", |s| s.events.len() == 2).await;
+    sm_update(&id, report(vec![rule(4).0], "NOT_GUARANTEED")).await;
+    sm_update(&id, report(vec![rule(1).0], "SOMETHING_NEW")).await;
+    for malformed in [serde_json::json!(null), serde_json::json!([{}, 1])] {
+        let update = serde_json::json!({ "repPolicyCtrlReqTriggers": ["QOS_NOTIF"], "qncReports": malformed });
+        sm_update(&id, update).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let events = smf.lock().unwrap().events.clone();
+    assert_eq!(events.len(), 2, "{events:?}");
+    let some = serde_json::json!([{ "notifType": "NOT_GUARANTEED", "flows": [{ "medCompN": 1 }] }]);
+    let every = serde_json::json!([{ "notifType": "GUARANTEED" }]);
+    for ((to, body), reports) in events.iter().zip([some, every]) {
+        assert!(to.ends_with("/one/notify"), "{to}");
+        assert_eq!(
+            body["evNotifs"],
+            serde_json::json!([{ "event": "QOS_NOTIF" }])
+        );
+        assert_eq!(body["qncReports"], reports);
+    }
+
+    // It does not want to know any more.
+    assert_eq!(
+        patch(&uri, serde_json::json!({ "evSubsc": null })).await.0,
+        200
+    );
+    let gone = |s: &SmfState| !triggers(s).contains("QOS_NOTIF");
+    until(&smf, "the trigger gone", gone).await;
+    assert_eq!(rule(1).1, Some(serde_json::json!(false)));
+    server.stop().await.ok();
+}
+
+/// #2876, TS 29.514 §4.2.5.2: an AF reads the access type and the serving network when it
+/// subscribes, as far as they are known, and learns of a change of each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context
+async fn an_af_learns_the_access_type_and_the_serving_network_2876() {
+    let _guard = crate::test_support::CONTEXT_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    setup();
+    let (smf, port, server) = start_smf().await;
+    let ip = "10.45.28.76";
+    let id = sm_policy(port, "imsi-001010000028760", ip).await;
+    let af = |name: &str| format!("http://127.0.0.1:{port}/{name}");
+    let home = serde_json::json!({ "mcc": "001", "mnc": "01" });
+    let app = |name: &str, events: &[&str]| {
+        let events: Vec<_> = events
+            .iter()
+            .map(|e| serde_json::json!({ "event": e }))
+            .collect();
+        serde_json::json!({ "ascReqData": {
+            "notifUri": af(name), "suppFeat": "0", "ueIpv4": ip, "evSubsc": { "events": events },
+        } })
+    };
+    let uri = "/npcf-policyauthorization/v1/app-sessions";
+    let both = ["ACCESS_TYPE_CHANGE", "PLMN_CHG"];
+    // The SMF has not told the access type yet.
+    let (_, one, body) = call("POST", uri, app("one", &both)).await;
+    let met = &body["evsNotif"];
+    assert_eq!(
+        met["evNotifs"],
+        serde_json::json!([{ "event": "PLMN_CHG" }]),
+        "{body}"
+    );
+    assert_eq!((&met["plmnId"], met.get("accessType")), (&home, None));
+    let (_, two, body) = call("POST", uri, app("two", &["QOS_MONITORING"])).await;
+    assert!(body.get("evsNotif").is_none(), "{body}");
+
+    let access = |access: &str, rat: Option<&str>| {
+        let mut update =
+            serde_json::json!({ "repPolicyCtrlReqTriggers": ["AC_TY_CH"], "accessType": access });
+        if let Some(rat) = rat {
+            update["ratType"] = rat.into();
+        }
+        update
+    };
+    sm_update(&id, access("3GPP_ACCESS", Some("NR"))).await;
+    sm_update(&id, access("3GPP_ACCESS", Some("NR"))).await;
+    until(&smf, "the access type", |s| s.events.len() == 1).await;
+    sm_update(&id, access("NON_3GPP_ACCESS", None)).await;
+    until(&smf, "Wi-Fi", |s| s.events.len() == 2).await;
+    let visited = serde_json::json!({ "mcc": "262", "mnc": "01" });
+    let moved =
+        serde_json::json!({ "repPolicyCtrlReqTriggers": ["PLMN_CH"], "servingNetwork": visited });
+    sm_update(&id, moved.clone()).await;
+    sm_update(&id, moved).await;
+    let broken = serde_json::json!({ "repPolicyCtrlReqTriggers": ["PLMN_CH"], "servingNetwork": { "mcc": 1 } });
+    sm_update(&id, broken).await;
+    until(&smf, "the network", |s| s.events.len() == 3).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let events = smf.lock().unwrap().events.clone();
+    let seen: Vec<_> = events
+        .iter()
+        .map(|(to, b)| {
+            assert!(to.ends_with("/one/notify"), "{to}");
+            let event = b["evNotifs"][0]["event"].as_str().unwrap();
+            (
+                event,
+                b["accessType"].as_str(),
+                b["ratType"].as_str(),
+                b["plmnId"]["mcc"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("ACCESS_TYPE_CHANGE", Some("3GPP_ACCESS"), Some("NR"), None),
+            ("ACCESS_TYPE_CHANGE", Some("NON_3GPP_ACCESS"), None, None),
+            ("PLMN_CHG", None, None, Some("262")),
+        ]
+    );
+
+    // What is known, in the answers to a PATCH and to a PUT of the subscription.
+    let events = serde_json::json!({ "events": [{ "event": both[0] }, { "event": both[1] }] });
+    let (_, body) = patch(&two.unwrap(), serde_json::json!({ "evSubsc": events })).await;
+    assert_eq!(body["evsNotif"]["accessType"], "NON_3GPP_ACCESS");
+    assert_eq!(body["evsNotif"]["plmnId"], visited);
+    let put = SbiRequest::put(format!("{}/events-subscription", one.unwrap()));
+    let resp = pcf_sbi_request_handler(put.with_json_body(&events).unwrap()).await;
+    let body: serde_json::Value =
+        serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+    assert_eq!((resp.status, &body["events"]), (200, &events["events"]));
+    assert_eq!(
+        (&body["accessType"], &body["plmnId"]),
+        (&"NON_3GPP_ACCESS".into(), &visited)
+    );
     server.stop().await.ok();
 }
