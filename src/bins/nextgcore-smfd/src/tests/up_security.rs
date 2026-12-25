@@ -182,6 +182,8 @@ async fn a_create_tells_the_ng_ran_the_policy_2666() {
         let mut body: serde_json::Value =
             serde_json::from_str(request.http.content.as_deref().unwrap()).unwrap();
         body["unauthenticatedSupi"] = unauthenticated.into();
+        // Who the UE is without an authenticated SUPI (#2730).
+        body["pei"] = "imei-350000000026660".into();
         request.http.content = Some(body.to_string());
         let resp = handle_sm_context_create(&request).await;
         assert_eq!(resp.status, 201, "{case}");
