@@ -3,6 +3,7 @@
 //! Types and constants for PFCP protocol as specified in 3GPP TS 29.244.
 
 use crate::error::{PfcpError, PfcpResult};
+use crate::mbs::{IpMulticastAddressing, LocalIngressTunnel, MbsMulticastParameters};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 /// PFCP Version
@@ -841,6 +842,8 @@ pub struct ApplyAction {
     pub edrt: bool, // Eliminate Duplicate for Redundant Transmission
     pub bdpn: bool, // Buffered Downlink Packet Notification
     pub ddpn: bool, // Discarded Downlink Packet Notification
+    pub fssm: bool, // Forward packets to the lower layer SSM (MBS)
+    pub mbsu: bool, // Forward and replicate MBS data by unicast
 }
 
 impl ApplyAction {
@@ -868,11 +871,21 @@ impl ApplyAction {
         }
     }
 
+    /// Create FSSM action: forward to the lower layer SSM (TS 29.244 §5.34.2.2)
+    pub fn forward_to_ll_ssm() -> Self {
+        Self {
+            fssm: true,
+            ..Default::default()
+        }
+    }
+
     /// Encode the flags to a packed u16 (logical layout, NOT wire order):
     /// low byte = TS 29.244 §8.2.26 octet 5 (DROP..DFRT), high byte = octet 6
-    /// (EDRT/BDPN/DDPN). Use [`encode_ie`](Self::encode_ie) to emit on the wire.
+    /// (EDRT/BDPN/DDPN/FSSM/MBSU). Use [`encode_ie`](Self::encode_ie) to emit on the wire.
     pub fn encode(&self) -> u16 {
-        ((self.ddpn as u16) << 10)
+        ((self.mbsu as u16) << 12)
+            | ((self.fssm as u16) << 11)
+            | ((self.ddpn as u16) << 10)
             | ((self.bdpn as u16) << 9)
             | ((self.edrt as u16) << 8)
             | ((self.dfrt as u16) << 7)
@@ -899,6 +912,8 @@ impl ApplyAction {
             edrt: (value >> 8) & 0x01 != 0,
             bdpn: (value >> 9) & 0x01 != 0,
             ddpn: (value >> 10) & 0x01 != 0,
+            fssm: (value >> 11) & 0x01 != 0,
+            mbsu: (value >> 12) & 0x01 != 0,
         }
     }
 
@@ -1006,6 +1021,9 @@ pub struct OuterHeaderCreationDescription {
     pub s_tag: bool,
     pub n19: bool,
     pub n6: bool,
+    /// "Low Layer SSM and C-TEID" (MBS): the UP function fills in the address and
+    /// the TEID it allocated itself.
+    pub low_layer_ssm: bool,
 }
 
 /// Outer Header Creation structure
@@ -1034,6 +1052,17 @@ impl OuterHeaderCreation {
         }
     }
 
+    /// Send by the low layer SSM and C-TEID the UP function allocated (MBS).
+    pub fn new_low_layer_ssm() -> Self {
+        Self {
+            description: OuterHeaderCreationDescription {
+                low_layer_ssm: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     /// Create GTP-U/UDP/IPv6 outer header
     pub fn new_gtpu_ipv6(teid: u32, addr: [u8; 16]) -> Self {
         Self {
@@ -1051,8 +1080,8 @@ impl OuterHeaderCreation {
     pub fn encode(&self, buf: &mut BytesMut) {
         // TS 29.244 Table 8.2.56-1: octet 5 (transmitted first = high byte of
         // the big-endian u16) carries GTP-U/UDP/IPv4 in bit 1 (u16 bit 8) up to
-        // S-TAG in bit 8 (u16 bit 15); octet 6 (low byte) carries N19 (bit 1)
-        // and N6 (bit 2). GTP-U/UDP/IPv4 must therefore encode to 0x0100.
+        // S-TAG in bit 8 (u16 bit 15); octet 6 (low byte) carries N19 (bit 1),
+        // N6 (bit 2) and Low Layer SSM and C-TEID (bit 3). GTP-U/UDP/IPv4 must therefore encode to 0x0100.
         let desc = ((self.description.gtpu_udp_ipv4 as u16) << 8)
             | ((self.description.gtpu_udp_ipv6 as u16) << 9)
             | ((self.description.udp_ipv4 as u16) << 10)
@@ -1062,7 +1091,8 @@ impl OuterHeaderCreation {
             | ((self.description.c_tag as u16) << 14)
             | ((self.description.s_tag as u16) << 15)
             | (self.description.n19 as u16)
-            | ((self.description.n6 as u16) << 1);
+            | ((self.description.n6 as u16) << 1)
+            | ((self.description.low_layer_ssm as u16) << 2);
         buf.put_u16(desc);
         if let Some(teid) = self.teid {
             buf.put_u32(teid);
@@ -1106,6 +1136,7 @@ impl OuterHeaderCreation {
             s_tag: (desc_val >> 15) & 0x01 != 0,
             n19: desc_val & 0x01 != 0,
             n6: (desc_val >> 1) & 0x01 != 0,
+            low_layer_ssm: (desc_val >> 2) & 0x01 != 0,
         };
 
         let teid = if description.gtpu_udp_ipv4 || description.gtpu_udp_ipv6 {
@@ -1983,6 +2014,8 @@ pub struct Pdi {
     pub ue_ip_address: Option<UeIpAddress>,
     pub sdf_filter: Option<Vec<u8>>,
     pub application_id: Option<Vec<u8>>,
+    /// N4mb: the tunnel the media of an MBS session comes in by.
+    pub local_ingress_tunnel: Option<LocalIngressTunnel>,
 }
 
 impl Pdi {
@@ -1994,6 +2027,7 @@ impl Pdi {
             ue_ip_address: None,
             sdf_filter: None,
             application_id: None,
+            local_ingress_tunnel: None,
         }
     }
 
@@ -2029,6 +2063,12 @@ impl Pdi {
         if let Some(app_id) = &self.application_id {
             encode_bytes_ie(buf, IeType::ApplicationId, app_id);
         }
+
+        if let Some(tunnel) = &self.local_ingress_tunnel {
+            let mut tunnel_buf = BytesMut::new();
+            tunnel.encode(&mut tunnel_buf);
+            encode_bytes_ie(buf, IeType::LocalIngressTunnel, &tunnel_buf);
+        }
     }
 
     pub fn decode(buf: &mut Bytes) -> PfcpResult<Self> {
@@ -2040,6 +2080,7 @@ impl Pdi {
         let mut ue_ip_address = None;
         let mut sdf_filter = None;
         let mut application_id = None;
+        let mut local_ingress_tunnel = None;
 
         while buf.remaining() >= IeHeader::LEN {
             let ie = RawIe::decode(buf)?;
@@ -2066,6 +2107,10 @@ impl Pdi {
                 t if t == IeType::ApplicationId as u16 => {
                     application_id = Some(ie.data.to_vec());
                 }
+                t if t == IeType::LocalIngressTunnel as u16 => {
+                    let mut data = ie.data;
+                    local_ingress_tunnel = Some(LocalIngressTunnel::decode(&mut data)?);
+                }
                 _ => {}
             }
         }
@@ -2077,6 +2122,7 @@ impl Pdi {
             ue_ip_address,
             sdf_filter,
             application_id,
+            local_ingress_tunnel,
         })
     }
 }
@@ -2091,6 +2137,8 @@ pub struct CreatePdr {
     pub far_id: Option<u32>,
     pub urr_ids: Vec<u32>,
     pub qer_id: Option<u32>,
+    /// The multicast flow to match (N4mb: the SSM of the MBS session).
+    pub ip_multicast: Option<IpMulticastAddressing>,
 }
 
 impl CreatePdr {
@@ -2103,11 +2151,12 @@ impl CreatePdr {
             far_id: None,
             urr_ids: Vec::new(),
             qer_id: None,
+            ip_multicast: None,
         }
     }
 
     pub fn encode(&self, buf: &mut BytesMut) {
-        use crate::ie::{encode_u16_ie, encode_u32_ie, IeHeader, IeType};
+        use crate::ie::{encode_bytes_ie, encode_u16_ie, encode_u32_ie, IeHeader, IeType};
 
         encode_u16_ie(buf, IeType::PdrId, self.pdr_id);
         encode_u32_ie(buf, IeType::Precedence, self.precedence);
@@ -2138,6 +2187,12 @@ impl CreatePdr {
         if let Some(qer_id) = self.qer_id {
             encode_u32_ie(buf, IeType::QerId, qer_id);
         }
+
+        if let Some(flow) = &self.ip_multicast {
+            let mut flow_buf = BytesMut::new();
+            flow.encode(&mut flow_buf);
+            encode_bytes_ie(buf, IeType::IpMulticastAddressingInfo, &flow_buf);
+        }
     }
 
     pub fn decode(buf: &mut Bytes) -> PfcpResult<Self> {
@@ -2150,6 +2205,7 @@ impl CreatePdr {
         let mut far_id = None;
         let mut urr_ids = Vec::new();
         let mut qer_id = None;
+        let mut ip_multicast = None;
 
         while buf.remaining() >= IeHeader::LEN {
             let ie = RawIe::decode(buf)?;
@@ -2192,6 +2248,10 @@ impl CreatePdr {
                         qer_id = Some(data.get_u32());
                     }
                 }
+                t if t == IeType::IpMulticastAddressingInfo as u16 => {
+                    let mut data = ie.data;
+                    ip_multicast = IpMulticastAddressing::decode(&mut data)?;
+                }
                 _ => {}
             }
         }
@@ -2206,6 +2266,7 @@ impl CreatePdr {
             far_id,
             urr_ids,
             qer_id,
+            ip_multicast,
         })
     }
 }
@@ -2290,6 +2351,8 @@ pub struct CreateFar {
     pub apply_action: ApplyAction,
     pub forwarding_parameters: Option<ForwardingParameters>,
     pub bar_id: Option<u8>,
+    /// N4mb: how the FSSM action of an MBS session sends.
+    pub mbs_multicast: Option<MbsMulticastParameters>,
 }
 
 impl CreateFar {
@@ -2299,11 +2362,12 @@ impl CreateFar {
             apply_action,
             forwarding_parameters: None,
             bar_id: None,
+            mbs_multicast: None,
         }
     }
 
     pub fn encode(&self, buf: &mut BytesMut) {
-        use crate::ie::{encode_u32_ie, encode_u8_ie, IeHeader, IeType};
+        use crate::ie::{encode_bytes_ie, encode_u32_ie, encode_u8_ie, IeHeader, IeType};
 
         encode_u32_ie(buf, IeType::FarId, self.far_id);
         self.apply_action.encode_ie(buf);
@@ -2319,6 +2383,12 @@ impl CreateFar {
         if let Some(bar_id) = self.bar_id {
             encode_u8_ie(buf, IeType::BarId, bar_id);
         }
+
+        if let Some(mbs) = &self.mbs_multicast {
+            let mut mbs_buf = BytesMut::new();
+            mbs.encode(&mut mbs_buf);
+            encode_bytes_ie(buf, IeType::MbsMulticastParameters, &mbs_buf);
+        }
     }
 
     pub fn decode(buf: &mut Bytes) -> PfcpResult<Self> {
@@ -2328,6 +2398,7 @@ impl CreateFar {
         let mut apply_action = ApplyAction::default();
         let mut forwarding_parameters = None;
         let mut bar_id = None;
+        let mut mbs_multicast = None;
 
         while buf.remaining() >= IeHeader::LEN {
             let ie = RawIe::decode(buf)?;
@@ -2352,6 +2423,10 @@ impl CreateFar {
                         bar_id = Some(ie.data[0]);
                     }
                 }
+                t if t == IeType::MbsMulticastParameters as u16 => {
+                    let mut data = ie.data;
+                    mbs_multicast = Some(MbsMulticastParameters::decode(&mut data)?);
+                }
                 _ => {}
             }
         }
@@ -2361,6 +2436,7 @@ impl CreateFar {
             apply_action,
             forwarding_parameters,
             bar_id,
+            mbs_multicast,
         })
     }
 }
@@ -2373,6 +2449,9 @@ pub struct CreateQer {
     pub maximum_bitrate: Option<Bitrate>,
     pub guaranteed_bitrate: Option<Bitrate>,
     pub qfi: Option<u8>,
+    /// IQFISN (QER Indications): insert the QFI and a sequence number in the DL
+    /// packets of an MBS session (TS 29.244 §5.34.2.2).
+    pub insert_dl_mbs_qfi_sn: bool,
 }
 
 impl CreateQer {
@@ -2383,6 +2462,7 @@ impl CreateQer {
             maximum_bitrate: None,
             guaranteed_bitrate: None,
             qfi: None,
+            insert_dl_mbs_qfi_sn: false,
         }
     }
 
@@ -2411,6 +2491,10 @@ impl CreateQer {
         if let Some(qfi) = self.qfi {
             encode_u8_ie(buf, IeType::Qfi, qfi);
         }
+
+        if self.insert_dl_mbs_qfi_sn {
+            encode_u8_ie(buf, IeType::QerIndications, 0x01);
+        }
     }
 
     pub fn decode(buf: &mut Bytes) -> PfcpResult<Self> {
@@ -2421,6 +2505,7 @@ impl CreateQer {
         let mut maximum_bitrate = None;
         let mut guaranteed_bitrate = None;
         let mut qfi = None;
+        let mut insert_dl_mbs_qfi_sn = false;
 
         while buf.remaining() >= IeHeader::LEN {
             let ie = RawIe::decode(buf)?;
@@ -2449,6 +2534,9 @@ impl CreateQer {
                         qfi = Some(ie.data[0]);
                     }
                 }
+                t if t == IeType::QerIndications as u16 => {
+                    insert_dl_mbs_qfi_sn = ie.data.first().is_some_and(|b| b & 0x01 != 0);
+                }
                 _ => {}
             }
         }
@@ -2459,6 +2547,7 @@ impl CreateQer {
             maximum_bitrate,
             guaranteed_bitrate,
             qfi,
+            insert_dl_mbs_qfi_sn,
         })
     }
 }

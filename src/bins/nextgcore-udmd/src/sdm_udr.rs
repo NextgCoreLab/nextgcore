@@ -218,10 +218,28 @@ const RETRY_MIN_TRIES: u32 = 3;
 
 /// The wait before resend `attempt` (1-based): [`RETRY_BASE_MS`] doubling, at most
 /// [`RETRY_MAX_WAIT`].
-fn retry_backoff(attempt: u32) -> Duration {
+pub(crate) fn retry_backoff(attempt: u32) -> Duration {
     let base = Duration::from_millis(RETRY_BASE_MS.load(Ordering::SeqCst));
     base.saturating_mul(1u32 << attempt.saturating_sub(1).min(16))
         .min(RETRY_MAX_WAIT)
+}
+
+/// Tests: [`RETRY_BASE_MS`] is another one until this is dropped.
+#[cfg(test)]
+pub(crate) struct RetryBaseForTest(u64);
+
+#[cfg(test)]
+impl RetryBaseForTest {
+    pub(crate) fn set(ms: u64) -> Self {
+        Self(RETRY_BASE_MS.swap(ms, Ordering::SeqCst))
+    }
+}
+
+#[cfg(test)]
+impl Drop for RetryBaseForTest {
+    fn drop(&mut self) {
+        RETRY_BASE_MS.store(self.0, Ordering::SeqCst);
+    }
 }
 
 /// How long a consumer's notification is resent before it is given up: ten minutes,

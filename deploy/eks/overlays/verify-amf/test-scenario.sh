@@ -55,6 +55,22 @@ case "$*" in
   "exec deploy/amf -c amf -- curl "*"http://nssf:9090/metrics")
     if [[ -e "${STUB}/started" ]] && ! fault not-asked; then echo 'nssf_selections_total{result="success"} 1'
     elif fault asked-early; then echo 'nssf_selections_total{result="success"} 1'; fi ;;
+  "exec deploy/amf -c amf -- curl -s --http2-prior-knowledge "*"/ue-contexts/imsi-999700000000001/transfer")
+    if [[ -e "${STUB}/moved" ]] && ! fault stays; then echo '{"cause": "CONTEXT_NOT_FOUND"}'; exit; fi
+    touch "${STUB}/given"
+    cap=LgTw8AAA; fault no-iei && cap=8PAAAA==
+    fault hex && cap=F0F00000
+    ambr='"subUeAmbr": {"uplink": "1000000 bps", "downlink": "1000000 bps"}'; fault no-ambr && ambr='"ueAmbr": {}'
+    list='{"pduSessionId": 1, "smContextRef": "http://smf:7777/nsmf-pdusession/v1/sm-contexts/1", "sNssai": {"sst": 1}, "dnn": "internet", "accessType": "3GPP_ACCESS"}'
+    fault no-session && list=
+    echo "{\"ueContext\": {\"mmContextList\": [{\"ueSecurityCapability\": \"${cap}\"}], ${ambr}, \"sessionContextList\": [${list}]}}" ;;
+  "exec deploy/amf -c amf -- curl -s --http2-prior-knowledge "*"/ue-contexts/imsi-999700000000001/transfer-update")
+    if [[ "$*" == *NOT_TRANSFERRED* ]]; then rm -f "${STUB}/given"; echo '{"regStatusTransferComplete": true}'
+    elif [[ -e "${STUB}/given" ]]; then
+      touch "${STUB}/moved"; echo '{"regStatusTransferComplete": true}'
+      if fault kept; then left=; else left=1; fi
+      log "UE 1: another AMF serves it: its context is removed, PDU sessions released at their SMFs: [${left}] (TS 29.518 §5.2.2.2.2.1)"
+    else fault any-time && echo '{"regStatusTransferComplete": true}' || echo '{"regStatusTransferComplete": false}'; fi ;;
   "get configmap nextgcore-configs -o jsonpath={.data.amf\\.yaml}") cat "${FILES}/amf.yaml"; fault two-slices && echo '- sst: 1' || true ;;
   "get configmap nextgsim-configs -o jsonpath={.data.ue\\.yaml}") cat "${FILES}/ue.yaml" ;;
   "patch configmap "*) python3 -c 'import json, sys
@@ -95,7 +111,7 @@ fails() { # FAULT CASES TEXT: with FAULT, CASES fail and no other, and TEXT is w
   if [[ "$(sed -nE 's/^FAIL ([a-z]+): .*/\1/p' "${T}/${d}/log" | xargs)" == "$2" ]] && grep -qF -- "$3" "${T}/${d}/log" \
     && cmp -s "${T}/amf.yaml" "${T}/${d}/stub/amf.yaml"; then ok "$1: only $2 fails"; else nok "$1"; cat "${T}/${d}/log"; fi
 }
-run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == 4 ]] && grep -qxF '[scenario] PASS: 4 case(s)' "${T}/good/log" \
+run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == 6 ]] && grep -qxF '[scenario] PASS: 6 case(s)' "${T}/good/log" \
   && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
 sed 's/^/# /' "${T}/good/log"
 cmp "${T}/amf.yaml" "${T}/good/stub/amf.yaml" && ok "the AMF gets its configuration back" || nok "the AMF's configuration"
@@ -114,7 +130,7 @@ assert all(set(s) == set(was['sessions'][0]) for s in ue['sessions'])
 assert set(ue) == set(was) and all(ue[k] == was[k] for k in was if k not in ('supi', 'sessions', 'configured_nssai'))
 PY
 run in-plmn all in-plmn && ok "SST 3 may be rejected for the PLMN" || { nok "SST 3 for the PLMN"; cat "${T}/in-plmn/log"; }
-for c in allowed nssf session refused; do
+for c in allowed nssf session refused transfer moved; do
   run "alone-${c}" "${c}" && [[ "$(grep '^PASS ' "${T}/alone-${c}/log" | cut -d: -f1)" == "PASS ${c}" ]] \
     && ok "${c} alone" || { nok "${c} alone"; cat "${T}/alone-${c}/log"; }
 done
@@ -131,6 +147,13 @@ no-address|session|address=none
 dropped|refused|sent back=0
 forwarded|session refused|slices=2/00000a 3
 echoed|allowed|allowed=[2/00000a, 3, 9] plmn=[]
+no-iei|transfer|capability=f0f0
+hex|transfer|capability=1741
+no-ambr|transfer|KeyError: 'subUeAmbr'
+no-session|transfer moved|not enough values to unpack
+any-time|moved|before a transfer=True after it=True
+kept|moved|session 1 released=no
+stays|moved|released=yes
 FAULTS
 for f in 'two-slices|has not the one slice SST 1' 'no-seed|the subscriber of ue-slice: MongoServerError' \
   'restarted|containers restarted, or are not there: amf=0 nssf=0 ue=1'; do

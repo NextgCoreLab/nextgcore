@@ -60,8 +60,13 @@ pub mod model_retrain;
 /// nextgsim#465: USER_DATA_CONGESTION from RAN cell reports.
 #[cfg(feature = "demo-d441a-congestion-loop")]
 pub mod ran_congestion;
-pub mod role; // nextgsim#468: nwdaf.role (mtlf | anlf | both)
+pub mod reporting; // #2879 to #2882, #2890, #2891, #2896: when and how often a subscription reports
+#[cfg(test)]
+mod reporting_tests;
+mod role; // nextgsim#468: nwdaf.role (mtlf | anlf | both)
 mod sbi_handler;
+#[cfg(test)]
+mod scope_tests;
 
 pub use context::*;
 pub use sbi_handler::*;
@@ -2418,7 +2423,7 @@ mod tests {
         let req = SbiRequest::put("/nnwdaf-eventssubscription/v1/subscriptions/unknown-id")
             .with_json_body(&serde_json::json!({
                 "notificationURI": "http://amf.local/cb",
-                "eventSubscriptions": [ { "event": "NF_LOAD" } ]
+                "eventSubscriptions": [ { "event": "NF_LOAD", "nfLoadLvlThds": [{ "nfLoadLevel": 80 }] } ]
             }))
             .expect("valid JSON body");
         let resp = nwdaf_sbi_request_handler(req).await;
@@ -3869,6 +3874,7 @@ mod nf_status_sender_backstop_2215_tests {
                 nf_type: "AMF".to_string(),
                 nf_status: "REGISTERED".to_string(),
                 last_load: Some(42),
+                ..Default::default()
             },
         );
         let want = Some(("AMF".to_string(), "REGISTERED".to_string(), Some(42)));
@@ -3976,7 +3982,7 @@ mod router_profile_2239_tests {
         let events = (
             "/nnwdaf-eventssubscription/v1/subscriptions",
             json!({
-                "eventSubscriptions": [{ "event": "NF_LOAD" }],
+                "eventSubscriptions": [{ "event": "NF_LOAD", "nfLoadLvlThds": [{ "nfLoadLevel": 80 }] }],
                 "notificationURI": "http://consumer-2239.example/cb",
             }),
             true, // has GET

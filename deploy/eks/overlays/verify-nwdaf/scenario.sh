@@ -8,6 +8,10 @@
 #                             ahead is further than the NWDAF has seen: 204.
 #   thresholds  #2888         A threshold on the CPU usage, which is not collected, is
 #                             reported as failed in the answer to the subscription.
+#   reporting   #2880 to #2882  A subscription without a method and a threshold gets 400. The
+#                             answer to one with a method, a period and an end has them.
+#   scope       #2883 #2885 #2892  The answer has the NF set, the slice and the offset asked
+#                             for. A period from the past into the future gets 400.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. The requests are sent in the pod of the NWDAF.
@@ -15,7 +19,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="statistics prediction thresholds"
+CASES="statistics prediction thresholds reporting scope"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 BASE=http://127.0.0.1:7777
@@ -85,6 +89,49 @@ print(status, failed, sub["subscriptionId"])' 2>/dev/null)"
   [[ "${got% *}" == "201 NF_LOAD" ]] || wrong+="; the subscription gave '${got% *}', want 201 with NF_LOAD failed"
   [[ -z "${id}" ]] || send -X DELETE "${BASE}${SUBSCRIPTIONS}/${id}" >/dev/null
   seen="NF_LOAD is reported as failed"
+}
+
+# subscribe EVENT EVT_REQ: the status, and evtReq of the answer or the cause.
+subscribe() {
+  send -X POST -H 'content-type: application/json' "${BASE}${SUBSCRIPTIONS}" --data-raw \
+    "{\"notificationURI\":\"http://127.0.0.1:9/n\",\"eventSubscriptions\":[$1],\"evtReq\":$2}" \
+    | python3 -c '
+import json, sys
+body, status = sys.stdin.read().rstrip("\n").rsplit("\n", 1)
+sub = json.loads(body)
+print(status, sub.get("cause") or json.dumps(sub.get("evtReq"), sort_keys=True), sub.get("subscriptionId", "-"))' 2>/dev/null
+}
+
+reporting() {
+  local got id req='{"monDur": "2050-01-01T00:00:00Z", "notifMethod": "PERIODIC", "repPeriod": 2}'
+  got="$(subscribe '{"event":"NF_LOAD"}' '{}')"
+  [[ "${got% *}" == "400 MANDATORY_IE_MISSING" ]] || wrong+="; no threshold and no method gave '${got% *}', want 400"
+  got="$(subscribe '{"event":"NF_LOAD"}' "${req}")"
+  id="${got##* }"
+  [[ "${got% *}" == "201 ${req}" ]] || wrong+="; a period of 2 s gave '${got% *}', want 201 with the same evtReq"
+  [[ -z "${id}" || "${id}" == - ]] || send -X DELETE "${BASE}${SUBSCRIPTIONS}/${id}" >/dev/null
+  seen="a threshold is asked for, and evtReq is in the answer"
+}
+
+scope() {
+  local got id out="${S}/scope.txt" req='{"notifMethod": "PERIODIC", "repPeriod": 60}'
+  got="$(subscribe '{"event":"NF_LOAD","extraReportReq":{"startTs":"2020-01-01T00:00:00Z","endTs":"2050-01-01T00:00:00Z"}}' "${req}")"
+  [[ "${got% *}" == "400 BOTH_STAT_PRED_NOT_ALLOWED" ]] || wrong+="; a period over the present gave '${got% *}', want 400"
+  send -X POST -H 'content-type: application/json' "${BASE}${SUBSCRIPTIONS}" --data-raw \
+    "{\"notificationURI\":\"http://127.0.0.1:9/n\",\"evtReq\":${req},\"eventSubscriptions\":[{\"event\":\"NF_LOAD\",\"nfSetIds\":[\"none\"],\"snssais\":[{\"sst\":1,\"sd\":\"00000a\"}],\"extraReportReq\":{\"offsetPeriod\":-60}}]}" >"${out}"
+  got="$(python3 - "${out}" <<'PY' 2>/dev/null
+import json, sys
+body, status = open(sys.argv[1]).read().rstrip("\n").rsplit("\n", 1)
+sub = json.loads(body)
+e = sub["eventSubscriptions"][0]
+print(status, json.dumps([e.get("nfSetIds"), e.get("snssais"), e.get("extraReportReq")]).replace(" ", ""), sub["subscriptionId"])
+PY
+)"
+  id="${got##* }"
+  [[ "${got% *}" == '201 [["none"],[{"sst":1,"sd":"00000a"}],{"offsetPeriod":-60}]' || "${got% *}" == '201 [["none"],[{"sd":"00000a","sst":1}],{"offsetPeriod":-60}]' ]] \
+    || wrong+="; the subscription gave '${got% *}', want 201 with the set, the slice and the offset"
+  [[ -z "${id}" ]] || send -X DELETE "${BASE}${SUBSCRIPTIONS}/${id}" >/dev/null
+  seen="the answer has the set, the slice and the offset; a mixed period is refused"
 }
 
 "${K[@]}" rollout status deployment/nwdaf --timeout=180s >/dev/null || die "nwdaf did not become ready"

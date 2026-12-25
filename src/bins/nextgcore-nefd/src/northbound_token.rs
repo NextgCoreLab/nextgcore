@@ -50,6 +50,7 @@ pub(crate) fn required_scope(uri: &str) -> Option<&'static str> {
     match (parts.next()?, parts.next()?, parts.next()?, parts.next()) {
         ("3gpp-monitoring-event", "v1", _, Some("subscriptions"))
         | ("3gpp-device-triggering", "v1", _, Some("transactions"))
+        | (crate::af_qos::API, "v1", _, Some("subscriptions"))
         | ("3gpp-ueid", "v1", _, Some("pp")) => Some(SCOPE),
         // The route's own check asks for the same one (`ueid`).
         #[cfg(feature = "demo-d445a-fl-t8")]

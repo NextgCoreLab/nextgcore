@@ -348,17 +348,17 @@ async fn the_handler_routes_nsenf_and_sen2_and_answers_404_elsewhere() {
 }
 
 /// nextgsim#469 C5a2: the assistance route is the demo's. With demo d442a not
-/// nextgsim#469 C5b2a: dynamic SenE selection is senfd's; only the d442a
-/// demo's `static-selection` mode turns it off.
+/// #3100: senfd selects by the requested areas; nextgsim#469 C5b2a: the d442a
+/// demo by the tracked objects, and its `static-selection` mode not at all.
 #[test]
-fn selection_is_dynamic_unless_the_demo_asks_for_static_469() {
+fn selection_is_by_coverage_and_the_demos_choose_theirs_469_3100() {
     use selection::Mode;
     assert_eq!(
         selection_mode(),
-        Mode::Dynamic,
+        Mode::Coverage,
         "no demo is active in tests"
     );
-    assert_eq!(selection_mode_for(None), Mode::Dynamic);
+    assert_eq!(selection_mode_for(None), Mode::Coverage);
     let modes = [
         "honest",
         "per-sene",

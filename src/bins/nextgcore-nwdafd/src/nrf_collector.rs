@@ -24,7 +24,7 @@ use crate::context::{NrfStatusSubscription, NwdafContext};
 use crate::notification_dispatcher::parse_notify_uri;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::send_bad_request;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::sync::{Arc, RwLock};
 
 /// #1421: the NRF's notification carries no OAuth2 bearer (TS 33.501 §13.4.1),
@@ -303,8 +303,8 @@ pub async fn maybe_renew_nrf_subscription(ctx: &Arc<RwLock<NwdafContext>>) {
 struct ParsedNfStatusNotification {
     event: NfStatusEvent,
     nf_instance_id: String,
-    /// From `nfProfile` when present: (nfType, nfStatus, load).
-    profile: Option<(String, String, Option<u8>)>,
+    /// From `nfProfile` when present.
+    profile: Option<NfProfileMeta>,
     /// The effective new `/load` from `profileChanges` (add/replace), and
     /// whether a `/load` remove was seen.
     load_change: Option<LoadChange>,
@@ -328,6 +328,17 @@ enum LoadChange {
 /// Extract a 0..=100 load from a JSON number, rejecting out-of-range values.
 fn parse_load(v: &Value) -> Option<u8> {
     v.as_u64().filter(|&n| n <= 100).map(|n| n as u8)
+}
+
+/// The S-NSSAIs an `nfProfile` names, for all PLMNs and for each.
+fn profile_snssais(profile: &Map<String, Value>) -> Vec<crate::context::SNssai> {
+    let list = |v: Option<&Value>| v.and_then(Value::as_array).cloned().unwrap_or_default();
+    let per_plmn = list(profile.get("perPlmnSnssaiList"));
+    let mut all = list(profile.get("sNssais"));
+    all.extend(per_plmn.iter().flat_map(|p| list(p.get("sNssaiList"))));
+    all.iter()
+        .filter_map(crate::sbi_handler::parse_snssai)
+        .collect()
 }
 
 /// Parse and validate a `NotificationData` body. Mandatory-IE violations and
@@ -407,7 +418,16 @@ fn parse_notification_data(
                 ));
             }
             let load = p.get("load").and_then(parse_load);
-            Some((nf_type, nf_status, load))
+            Some(NfProfileMeta {
+                nf_type,
+                nf_status,
+                last_load: load,
+                nf_set_ids: crate::sbi_handler::json_string_array(
+                    &Value::Object(p.clone()),
+                    "nfSetIdList",
+                ),
+                snssais: profile_snssais(p),
+            })
         }
         Some(_) => {
             return Err((
@@ -484,21 +504,15 @@ fn ingest_notification(ctx: &NwdafContext, parsed: &ParsedNfStatusNotification) 
         NfStatusEvent::Deregistered => {
             log::debug!("NFStatusNotify: NF_DEREGISTERED {id} — dropping samples");
             engine.remove_nf_instance(id);
+            ctx.forget_instance_levels(id);
             return;
         }
         NfStatusEvent::Registered | NfStatusEvent::ProfileChanged => {}
     }
 
     // Update the cached profile metadata from nfProfile when present.
-    if let Some((nf_type, nf_status, load)) = &parsed.profile {
-        engine.upsert_nf_meta(
-            id,
-            NfProfileMeta {
-                nf_type: nf_type.clone(),
-                nf_status: nf_status.clone(),
-                last_load: *load,
-            },
-        );
+    if let Some(meta) = &parsed.profile {
+        engine.upsert_nf_meta(id, meta.clone());
     }
 
     // Determine the effective new load: profileChanges `/load` wins over the
@@ -513,7 +527,7 @@ fn ingest_notification(ctx: &NwdafContext, parsed: &ParsedNfStatusNotification) 
             }
             None
         }
-        None => parsed.profile.as_ref().and_then(|(_, _, load)| *load),
+        None => parsed.profile.as_ref().and_then(|meta| meta.last_load),
     };
 
     if let Some(load) = effective_load {
@@ -534,6 +548,7 @@ fn ingest_notification(ctx: &NwdafContext, parsed: &ParsedNfStatusNotification) 
             0.0,
             0,
         ));
+        ctx.note_load_sample();
     }
 }
 
@@ -677,6 +692,8 @@ mod tests {
             &EventInfoFilter {
                 nf_instance_ids: vec![instance.to_string()],
                 nf_types: Vec::new(),
+                nf_set_ids: Vec::new(),
+                snssais: Vec::new(),
                 period: Some(TargetPeriod::Statistics(ObservationWindow::new(now, now))),
             },
         );

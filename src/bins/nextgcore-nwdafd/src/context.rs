@@ -13,9 +13,7 @@ use crate::analytics::AnalyticsEngine;
 use std::collections::HashMap;
 #[cfg(feature = "sensing")]
 use std::collections::VecDeque;
-#[cfg(feature = "sensing")]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 /// G2-3 (supported-events honesty): the analytics events this NWDAF actually
@@ -568,8 +566,7 @@ pub struct EventSubscription {
     /// `notificationMethod` (PERIODIC / THRESHOLD); `None` = unspecified.
     #[serde(default)]
     pub notification_method: Option<NotificationMethod>,
-    /// Reporting period in seconds, from `extraReportReq.repPeriod`
-    /// (`EventReportingRequirement`).
+    /// `repetitionPeriod` in seconds.
     #[serde(default)]
     pub rep_period_secs: Option<u64>,
     /// Load-level threshold (`loadLevelThreshold` / `nfLoadLvlThds`), carried
@@ -603,6 +600,16 @@ pub struct EventSubscription {
     /// empty = no filter (G2-1).
     #[serde(default)]
     pub nf_types: Vec<String>,
+    /// `nfSetIds`; empty = no filter (#2892).
+    #[serde(default)]
+    pub nf_set_ids: Vec<String>,
+    /// `tgtUe` as received. It limits nothing here: what would is refused (#2892).
+    #[serde(default)]
+    pub tgt_ue: Option<serde_json::Value>,
+    /// `extraReportReq` as received; its analytics target period is taken anew for each
+    /// report (#2885).
+    #[serde(default)]
+    pub extra_report_req: Option<serde_json::Value>,
 }
 
 impl EventSubscription {
@@ -619,17 +626,19 @@ impl EventSubscription {
             snssais: Vec::new(),
             nf_instance_ids: Vec::new(),
             nf_types: Vec::new(),
+            nf_set_ids: Vec::new(),
+            tgt_ue: None,
+            extra_report_req: None,
         }
     }
 
-    /// The parsed `matchingDir` (nwafd-07); defaults to `ASCENDING` when the
-    /// consumer omitted it or sent an unrecognised token, mirroring the common
-    /// 3GPP default for threshold reporting.
+    /// The parsed `matchingDir` (nwafd-07). When it is omitted "the default value is
+    /// CROSSED" (TS 29.520 Table 5.1.6.2.3-1); an unknown token is taken as such.
     pub fn matching_direction(&self) -> MatchingDirection {
         self.matching_dir
             .as_deref()
             .and_then(MatchingDirection::from_wire)
-            .unwrap_or(MatchingDirection::Ascending)
+            .unwrap_or(MatchingDirection::Crossed)
     }
 
     /// Every configured load-level threshold, primary first (issue #108).
@@ -658,6 +667,9 @@ fn event_level_key(subscription_id: &str, event: AnalyticsId, nf_instance_id: &s
     )
 }
 
+/// A level that was compared with thresholds: event, NF instance, level.
+pub type SeenLevel = (AnalyticsId, String, f64);
+
 /// The subscription an [`event_level_key`] belongs to.
 fn event_level_subscription(key: &str) -> &str {
     key.split('\u{1f}').next().unwrap_or(key)
@@ -683,6 +695,16 @@ pub struct SNssai {
     /// Slice Differentiator (SD) - optional 24-bit value
     #[serde(default)]
     pub sd: Option<u32>,
+}
+
+impl SNssai {
+    /// TS 29.571 `Snssai`: `sd` is six hexadecimal digits, and left out without one.
+    pub fn to_wire(&self) -> serde_json::Value {
+        match self.sd {
+            Some(sd) => serde_json::json!({ "sst": self.sst, "sd": format!("{sd:06x}") }),
+            None => serde_json::json!({ "sst": self.sst }),
+        }
+    }
 }
 
 impl Default for SNssai {
@@ -725,19 +747,30 @@ pub struct AnalyticsSubscription {
     pub unknown_events: Vec<String>,
     /// Notification URI for analytics reports (`notificationURI`)
     pub notification_uri: String,
-    /// Subscription expiry time (Unix timestamp)
+    /// Subscription expiry time (Unix timestamp); `u64::MAX` is no time limit.
     pub expiry: u64,
     /// Subscription active flag
     pub active: bool,
     /// Notification correlation ID (`notifCorrId`, echoed in every Notify body)
     pub notification_correlation_id: String,
-    /// Repetition period in seconds (None = one-shot / no periodic repeat).
-    /// Enforced by the dispatcher: a notification is suppressed if the elapsed
-    /// time since `last_notification_time` is less than this value.
+    /// The period of the events that have none of their own (None = once). A request
+    /// always gives one; this is for a record of an older state file.
     pub repetition_period_secs: Option<u64>,
     /// Unix timestamp of the last successfully dispatched notification.
     #[serde(default)]
     pub last_notification_time: Option<u64>,
+    /// When each event, by its place in `events`, was last reported (#2881).
+    #[serde(default)]
+    pub event_reports: std::collections::BTreeMap<usize, u64>,
+    /// `evtReq`, whose method and period go before those of the events.
+    #[serde(default)]
+    pub evt_req: crate::reporting::EvtReq,
+    /// #2891: notifications that failed since the last one that did not.
+    #[serde(skip)]
+    pub backoff: crate::reporting::Backoff,
+    /// Changes with each PUT.
+    #[serde(skip)]
+    pub revision: u64,
     /// `evtReq.maxReportNbr` (TS 29.523 `ReportingInformation`): stop after this
     /// many notifications. `None` = unlimited (issue #108).
     #[serde(default)]
@@ -823,6 +856,10 @@ impl AnalyticsSubscription {
             notification_correlation_id,
             repetition_period_secs: Some(60),
             last_notification_time: None,
+            event_reports: std::collections::BTreeMap::new(),
+            evt_req: crate::reporting::EvtReq::default(),
+            backoff: crate::reporting::Backoff::default(),
+            revision: 0,
             max_report_nbr: None,
             reports_sent: 0,
             termination_notified: false,
@@ -864,6 +901,8 @@ impl AnalyticsSubscription {
         if self
             .max_report_nbr
             .is_some_and(|max| self.reports_sent >= max)
+            || (self.evt_req.notif_method == Some(crate::reporting::EvtNotifMethod::OneTime)
+                && self.reports_sent > 0)
         {
             return Some(TerminationCause::MaxNumberOfReportsReached);
         }
@@ -873,29 +912,23 @@ impl AnalyticsSubscription {
         None
     }
 
-    /// Returns true if this subscription is due for a periodic notification.
-    ///
-    /// A subscription is due when:
-    /// - It is active and not expired.
-    /// - Either no notification has been sent yet, OR the elapsed time since
-    ///   the last notification meets or exceeds `repetition_period_secs`.
-    ///   If `repetition_period_secs` is `None` the subscription is treated as
-    ///   a one-shot: due only on the very first dispatch.
+    /// Whether something of this subscription may be reported now: it is active, has
+    /// not ended, waits for no retry, and has an event that is due (`crate::reporting`).
     pub fn is_due_for_notification(&self) -> bool {
-        // Issue #108: `maxReportNbr` is a stop condition as much as expiry is.
-        if !self.active || self.termination_cause().is_some() {
-            return false;
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or(std::time::Duration::ZERO)
-            .as_secs();
-        match (self.last_notification_time, self.repetition_period_secs) {
-            (None, _) => true,        // never notified → always due
-            (Some(_), None) => false, // one-shot already fired
-            (Some(last), Some(period)) => now.saturating_sub(last) >= period,
-        }
+        let now = unix_now();
+        self.active
+            && self.termination_cause().is_none()
+            && !self.backoff.waits(now)
+            && (0..self.events.len()).any(|i| self.event_is_due(i, now))
     }
+}
+
+/// Seconds of the epoch.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or(std::time::Duration::ZERO)
+        .as_secs()
 }
 
 /// Stored Nnwdaf_MLModelProvision subscription (TS 29.520 `NwdafMLModelProvSubsc`).
@@ -1088,6 +1121,8 @@ pub struct NwdafContext {
     /// (nwafd-07) so `CROSSED`/`ASCENDING`/`DESCENDING` can compare against the
     /// previous value rather than re-firing on every cycle.
     event_levels: RwLock<HashMap<String, f64>>,
+    /// #2896: counts the load samples, so that thresholds are looked at after each.
+    load_samples: AtomicU64,
     /// Data sources (nf_instance_id -> source)
     /// The analytics engine (G2-1): sample store + computation, shared by the
     /// Nnwdaf_AnalyticsInfo handler, the notification dispatcher and the NRF
@@ -1156,6 +1191,7 @@ impl NwdafContext {
             analytics_subscriptions: RwLock::new(HashMap::new()),
             ml_prov_subscriptions: RwLock::new(HashMap::new()),
             event_levels: RwLock::new(HashMap::new()),
+            load_samples: AtomicU64::new(0),
             engine: Mutex::new(AnalyticsEngine::new()),
             nrf_status_subscription: RwLock::new(None),
             nrf_collector_config: RwLock::new(None),
@@ -1256,6 +1292,8 @@ impl NwdafContext {
         if !self.initialized.load(Ordering::SeqCst) {
             return;
         }
+        // The reports since the last tick.
+        self.flush_state_if_dirty();
         // Issue #66/#192: DISABLE the store before clearing anything. `fini`
         // empties every map, and the notification dispatcher is a detached task
         // that can tick during shutdown — so a persist reached afterwards would
@@ -1592,7 +1630,8 @@ impl NwdafContext {
         }
 
         let mut restored = 0usize;
-        let mut ended = Vec::new();
+        // #2879: what is dropped here must leave the file, too.
+        let mut dropped = false;
         if let Some(arr) = doc.get("analyticsSubscriptions").and_then(|v| v.as_array()) {
             if let Ok(mut subs) = self.analytics_subscriptions.write() {
                 for v in arr {
@@ -1603,9 +1642,10 @@ impl NwdafContext {
                             if sub.termination_notified && sub.termination_cause().is_some() =>
                         {
                             log::info!("not restoring ended subscription {}", sub.subscription_id);
-                            ended.push(sub.subscription_id);
+                            dropped = true;
                         }
-                        Ok(sub) => {
+                        Ok(mut sub) => {
+                            sub.revision = crate::reporting::next_revision();
                             subs.insert(sub.subscription_id.clone(), sub);
                             restored += 1;
                         }
@@ -1634,9 +1674,15 @@ impl NwdafContext {
         // fires on `previous == None`, so losing this re-alarms every THRESHOLD
         // subscription whose instance is currently above the threshold.
         if let Some(map) = doc.get("eventLevels").and_then(|v| v.as_object()) {
+            let held: std::collections::HashSet<String> = self
+                .analytics_subscriptions
+                .read()
+                .map(|subs| subs.keys().cloned().collect())
+                .unwrap_or_default();
             if let Ok(mut levels) = self.event_levels.write() {
                 for (k, v) in map {
-                    if ended.iter().any(|id| id == event_level_subscription(k)) {
+                    if !held.contains(event_level_subscription(k)) {
+                        dropped = true;
                         continue;
                     }
                     match v.as_f64() {
@@ -1651,7 +1697,7 @@ impl NwdafContext {
                 }
             }
         }
-        if !ended.is_empty() {
+        if dropped {
             self.mark_dirty();
         }
         Ok(restored)
@@ -1695,7 +1741,7 @@ impl NwdafContext {
     /// Write the snapshot if a deferred mutation is pending. Called once at the
     /// end of each notification-dispatcher tick.
     ///
-    /// WHY THESE ARE DEFERRED. `update_subscription_last_notification`,
+    /// WHY THESE ARE DEFERRED. `with_revision`,
     /// `remove_ended_subscription`, `mark_ml_prov_notified` and
     /// `set_event_level` are called *per subscription per tick*, and
     /// `StateStore::persist` rewrites the entire store with two `fsync`s. At the
@@ -1726,7 +1772,8 @@ impl NwdafContext {
     /// (#2878: one that has ended and waits for its termination notice does not
     /// count), or when twice that many are held, so that the ended ones are
     /// bounded too.
-    pub fn add_subscription(&self, subscription: AnalyticsSubscription) -> Option<String> {
+    pub fn add_subscription(&self, mut subscription: AnalyticsSubscription) -> Option<String> {
+        subscription.revision = crate::reporting::next_revision();
         let sub_id = {
             let mut subs = self.analytics_subscriptions.write().ok()?;
 
@@ -1770,13 +1817,22 @@ impl NwdafContext {
 
     /// Replace an existing analytics subscription (PUT). Returns false if the
     /// subscription does not exist (so the handler can answer 404).
-    pub fn update_subscription(&self, subscription: AnalyticsSubscription) -> bool {
+    pub fn update_subscription(&self, mut subscription: AnalyticsSubscription) -> bool {
+        subscription.revision = crate::reporting::next_revision();
+        let id = subscription.subscription_id.clone();
+        // #2879: the levels belong to the thresholds they were compared with.
+        let watched = |s: &AnalyticsSubscription| -> Vec<_> {
+            let of = |e: &EventSubscription| (e.event, e.load_level_thresholds());
+            s.events.iter().map(of).collect()
+        };
+        let mut same_thresholds = false;
         let replaced = {
             let Ok(mut subs) = self.analytics_subscriptions.write() else {
                 return false;
             };
             match subs.entry(subscription.subscription_id.clone()) {
                 std::collections::hash_map::Entry::Occupied(mut e) => {
+                    same_thresholds = watched(e.get()) == watched(&subscription);
                     e.insert(subscription);
                     true
                 }
@@ -1785,6 +1841,9 @@ impl NwdafContext {
         };
         // Guard dropped first -- see add_subscription.
         if replaced {
+            if !same_thresholds {
+                self.forget_event_levels(&id);
+            }
             self.persist();
         }
         replaced
@@ -2061,34 +2120,64 @@ impl NwdafContext {
             .unwrap_or_default()
     }
 
-    /// Record that a notification was just dispatched for a subscription.
-    /// Updates `last_notification_time` to the current Unix timestamp.
+    /// Change the held subscription `sub`, unless a PUT replaced it since `sub` was read.
     ///
     /// Durable, but written by the dispatcher's end-of-tick flush rather than
     /// here — see [`flush_state_if_dirty`](Self::flush_state_if_dirty). Losing
     /// this in a crash costs at most a repeated report; `reports_sent` is what
     /// makes `maxReportNbr` hold across a restart.
-    pub fn update_subscription_last_notification(&self, subscription_id: &str) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or(std::time::Duration::ZERO)
-            .as_secs();
-        let changed = match self.analytics_subscriptions.write() {
-            Ok(mut subs) => match subs.get_mut(subscription_id) {
-                Some(sub) => {
-                    sub.last_notification_time = Some(now);
-                    // Issue #108: counted here rather than at the send site so a
-                    // failed delivery does not consume one of `maxReportNbr`.
-                    sub.reports_sent = sub.reports_sent.saturating_add(1);
+    pub(crate) fn with_revision(
+        &self,
+        sub: &AnalyticsSubscription,
+        change: impl FnOnce(&mut AnalyticsSubscription),
+    ) {
+        let changed = self.analytics_subscriptions.write().is_ok_and(|mut subs| {
+            let held = subs.get_mut(&sub.subscription_id);
+            match held.filter(|held| held.revision == sub.revision) {
+                Some(held) => {
+                    change(held);
                     true
                 }
                 None => false,
-            },
-            Err(_) => false,
-        };
+            }
+        });
         if changed {
             self.mark_dirty();
         }
+    }
+
+    /// Store the levels of `sub` that were looked at, unless it is gone or replaced.
+    pub fn note_levels(&self, sub: &AnalyticsSubscription, levels: &[SeenLevel]) {
+        let Ok(subs) = self.analytics_subscriptions.read() else {
+            return;
+        };
+        let held = subs.get(&sub.subscription_id);
+        if held.is_some_and(|held| held.revision == sub.revision) {
+            for (event, instance, level) in levels {
+                self.set_event_level(&sub.subscription_id, *event, instance, *level);
+            }
+        }
+    }
+
+    /// #2879: drop the levels of an NF instance that is gone, in all subscriptions.
+    pub fn forget_instance_levels(&self, nf_instance_id: &str) {
+        let removed = self.event_levels.write().is_ok_and(|mut levels| {
+            let before = levels.len();
+            levels.retain(|key, _| key.rsplit('\u{1f}').next() != Some(nf_instance_id));
+            levels.len() != before
+        });
+        if removed {
+            self.mark_dirty();
+        }
+    }
+
+    pub fn note_load_sample(&self) {
+        self.load_samples.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many load samples there have been.
+    pub fn load_samples(&self) -> u64 {
+        self.load_samples.load(Ordering::SeqCst)
     }
 
     /// Count a termination notice that ended subscription `subscription_id` did
@@ -2847,14 +2936,14 @@ mod tests {
         sub.repetition_period_secs = None;
         ctx.add_subscription(sub);
 
-        ctx.update_subscription_last_notification("s-count");
+        ctx.note_delivery(&ctx.get_subscription("s-count").unwrap(), &[0], unix_now());
         assert_eq!(ctx.get_subscription("s-count").unwrap().reports_sent, 1);
         assert_eq!(
             ctx.get_subscription("s-count").unwrap().termination_cause(),
             None
         );
 
-        ctx.update_subscription_last_notification("s-count");
+        ctx.note_delivery(&ctx.get_subscription("s-count").unwrap(), &[0], unix_now());
         assert_eq!(ctx.get_subscription("s-count").unwrap().reports_sent, 2);
         assert_eq!(
             ctx.get_subscription("s-count").unwrap().termination_cause(),
@@ -2902,17 +2991,17 @@ mod tests {
     }
 
     /// nwafd-07: `matchingDir` parses to the typed enum and defaults to
-    /// ASCENDING when omitted or unrecognised.
+    /// CROSSED when omitted or unrecognised.
     #[test]
     fn test_matching_direction_default() {
         let mut e = EventSubscription::periodic(AnalyticsId::NfLoad);
-        assert_eq!(e.matching_direction(), MatchingDirection::Ascending);
+        assert_eq!(e.matching_direction(), MatchingDirection::Crossed);
         e.matching_dir = Some("DESCENDING".to_string());
         assert_eq!(e.matching_direction(), MatchingDirection::Descending);
         e.matching_dir = Some("CROSSED".to_string());
         assert_eq!(e.matching_direction(), MatchingDirection::Crossed);
         e.matching_dir = Some("bogus".to_string());
-        assert_eq!(e.matching_direction(), MatchingDirection::Ascending);
+        assert_eq!(e.matching_direction(), MatchingDirection::Crossed);
     }
 
     // ── durable state (issue #66/#192) ───────────────────────────────────────
@@ -2957,6 +3046,9 @@ mod tests {
                     }],
                     nf_instance_ids: vec!["amf-1".to_string()],
                     nf_types: vec!["AMF".to_string()],
+                    nf_set_ids: vec!["set1.amfset".to_string()],
+                    tgt_ue: Some(serde_json::json!({"anyUe": true})),
+                    extra_report_req: Some(serde_json::json!({"offsetPeriod": -60})),
                 },
                 EventSubscription::periodic(AnalyticsId::SliceLoadLevel),
             ],
@@ -3437,7 +3529,7 @@ mod tests {
         ctx.add_subscription(rich_subscription("sub-1"))
             .expect("in");
         ctx.set_event_level("sub-1", AnalyticsId::NfLoad, "amf-1", 1.0);
-        ctx.update_subscription_last_notification("sub-1");
+        ctx.note_delivery(&ctx.get_subscription("sub-1").unwrap(), &[0], unix_now());
         ctx.note_termination_try("sub-1");
         // A no-op rather than a panic or a write: there is no path to write to,
         // which IS the property.
@@ -3512,7 +3604,7 @@ mod tests {
             "the create persisted synchronously"
         );
 
-        ctx.update_subscription_last_notification("sub-1");
+        ctx.note_delivery(&ctx.get_subscription("sub-1").unwrap(), &[0], unix_now());
         assert_eq!(
             ctx.get_subscription("sub-1").expect("present").reports_sent,
             4,
