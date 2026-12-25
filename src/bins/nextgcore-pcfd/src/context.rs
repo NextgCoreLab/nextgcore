@@ -175,6 +175,10 @@ pub struct PcfUeAm {
     pub serv_area_res_requested: bool,
     #[serde(default)]
     pub rfsp_requested: bool,
+    /// #2864: the subscribed `servAreaRes`, `rfsp` and `ueAmbr`, as the AMF last sent
+    /// them. The policy goes back to them when the operator's own value goes.
+    #[serde(default)]
+    pub am_subscribed: serde_json::Map<String, serde_json::Value>,
     /// #1937: the verified identity of the NF that created it
     /// (`nextgcore_sbi::owner_binding`); only it may read, update or delete
     /// it. Absent in a snapshot written before #1937: restored ownerless,
@@ -272,6 +276,7 @@ impl PcfUeAm {
             ue_ambr_requested: false,
             serv_area_res_requested: false,
             rfsp_requested: false,
+            am_subscribed: serde_json::Map::new(),
         }
     }
 
