@@ -63,7 +63,7 @@ ask() {
     # Its own port: the SCP stops trying one that failed five times (503).
     down) args+=(-H "3gpp-Sbi-Target-apiRoot: http://127.0.0.1:8") ;;
     down-*) args+=(-H "3gpp-Sbi-Target-apiRoot: http://127.0.0.1:9") ;;
-    abroad) args+=(-H "3gpp-Sbi-Target-apiRoot: http://nrf.5gc.mnc002.mcc002.3gppnetwork.org") ;;
+    abroad) args+=(-H "3gpp-Sbi-Target-apiRoot: http://udm.5gc.mnc002.mcc002.3gppnetwork.org") ;;
     abroad-pinned)
       args+=(-H "3gpp-Sbi-Target-apiRoot: http://127.0.0.1:7801"
         -H '3gpp-Sbi-Discovery-target-plmn-list: [{"mcc":"002","mnc":"02"}]')

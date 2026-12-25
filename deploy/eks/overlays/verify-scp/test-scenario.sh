@@ -55,7 +55,7 @@ def sent(row):  # the arguments that the row of cases.txt must become
         port = {'down': 8, 'down-bound': 9, 'down-disc': 9}.get(way, 7801)
         out += ['-H', f'3gpp-Sbi-Target-apiRoot: http://127.0.0.1:{port}']
     if way == 'abroad':
-        out += ['-H', '3gpp-Sbi-Target-apiRoot: http://nrf.5gc.mnc002.mcc002.3gppnetwork.org']
+        out += ['-H', '3gpp-Sbi-Target-apiRoot: http://udm.5gc.mnc002.mcc002.3gppnetwork.org']
     if way == 'abroad-pinned':
         out += ['-H', '3gpp-Sbi-Target-apiRoot: http://127.0.0.1:7801',
                 '-H', '3gpp-Sbi-Discovery-target-plmn-list: [{"mcc":"002","mnc":"02"}]']
