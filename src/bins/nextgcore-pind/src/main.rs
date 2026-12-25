@@ -72,6 +72,7 @@ fn trust_caller_supi_header() -> bool {
     TRUST_CALLER_SUPI_HEADER.load(Ordering::Relaxed)
 }
 
+mod application_server;
 mod context;
 mod element_update;
 mod notify;
@@ -171,6 +172,11 @@ struct Args {
     /// 0 keeps it until it is deregistered or its PIN is deleted.
     #[arg(long, default_value = "0")]
     element_removal_secs: u64,
+
+    /// #3373: an identity (the `sub` of its access token) that may register as an
+    /// application server (TS 23.542 §8.8). Can be repeated; none by default.
+    #[arg(long, value_name = "ID")]
+    application_server: Vec<String>,
 }
 
 fn init_logging(level: &str) {
@@ -259,6 +265,8 @@ async fn main() -> Result<()> {
             );
         };
     }
+
+    application_server::init(args.application_server.iter().cloned());
 
     // PIND-10: caller-identity trust policy. #1849: the forgeable header
     // source is lab-only and does not run under production.
@@ -518,6 +526,11 @@ async fn pin_sbi_request_handler(request: SbiRequest) -> SbiResponse {
             "POST" => role_change::handle(pin_id, &request).await,
             _ => send_method_not_allowed(method, "pins/{id}/configuration"),
         },
+        // #3373: the application servers of the elements (§8.8).
+        ["pinapp", "v1", "application-servers"] => application_server::collection(method, &request),
+        ["pinapp", "v1", "application-servers", id] => {
+            application_server::registration(method, id, &request)
+        }
         // PIN Element Management (PIN-6)
         ["pinapp", "v1", "pins", pin_id, "elements"] => match method {
             "POST" => handle_element_register(pin_id, &request).await,
@@ -548,6 +561,20 @@ async fn pin_sbi_request_handler(request: SbiRequest) -> SbiResponse {
         },
         _ => send_not_found(&format!("Resource not found: {path}"), None),
     }
+}
+
+/// The query parameter `name`: from `http.params`, where the server puts them decoded, or from
+/// the path of a request that did not come through it.
+fn uri_param(request: &SbiRequest, name: &str) -> Option<String> {
+    if let Some(value) = request.http.get_param(name) {
+        return Some(value.clone());
+    }
+    let (_, query) = request.header.uri.split_once('?')?;
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| nextgcore_sbi::uri_encode::decode_query_value(value))
 }
 
 /// The longest list of allowed UEs, and the longest name, of a PIN profile.
@@ -1101,16 +1128,12 @@ async fn handle_element_discover(pin_id: &str, request: &SbiRequest) -> SbiRespo
         }
         Err(_) => return send_not_found(&format!("PIN {pin_id} not found"), Some("PIN_NOT_FOUND")),
     }
-    let uri = &request.header.uri;
-    let capability = uri
-        .split("capability=")
-        .nth(1)
-        .map(|s| s.split('&').next().unwrap_or(s));
+    let capability = uri_param(request, "capability");
 
     let ctx = pin_self();
     let elements: Vec<serde_json::Value> = if let Ok(context) = ctx.read() {
         context
-            .element_discover(pin_id, capability)
+            .element_discover(pin_id, capability.as_deref())
             .iter()
             .map(|e| {
                 serde_json::json!({
@@ -1353,6 +1376,8 @@ mod tests {
     use nextgcore_sbi::message::SbiRequest;
     use std::sync::Mutex;
 
+    /// #3373
+    mod application_server;
     /// #3372
     mod element_update;
     /// #3368

@@ -1009,6 +1009,15 @@ impl PinContext {
         Ok(pin)
     }
 
+    /// Whether `caller` is the owner or a PEMC of a PIN.
+    pub fn manages_a_pin(&self, caller: &str) -> bool {
+        let (Ok(pins), Ok(elements)) = (self.pin_networks.read(), self.elements.read()) else {
+            return false;
+        };
+        pins.values()
+            .any(|pin| caller_is_owner_or_pemc(pin, caller, &elements))
+    }
+
     /// Get a PIN by ID
     pub fn pin_find(&self, pin_id: &str) -> Option<PersonalIotNetwork> {
         self.pin_networks.read().ok()?.get(pin_id).cloned()

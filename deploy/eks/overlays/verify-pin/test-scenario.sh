@@ -22,7 +22,9 @@ each request. STUB_BREAK: rollout, or a fault: open (anybody joins), keeps-gatew
 one stays the default of other PINs), reaps-all (every silent element is gone), no-takeover,
 deletes-valid (an expired PIN is deleted though valid), never-expires, takes-role (anybody
 changes the PEMC), any-successor (one that cannot manage too), keeps-role (200, no change), any-update (anybody
-changes an element), new-element (an update registers another element)."""
+changes an element), new-element (an update registers another element),
+any-server (each identity registers as a server), any-service (a discovery takes no notice of the
+service), any-discovery (everybody discovers), stays-registered (no end of a registration)."""
 import json, os, sys
 BREAK, STATE = os.environ['STUB_BREAK'], os.environ['STUB_STATE']
 assert sys.argv[1:3] == ['-n', 't'], sys.argv
@@ -68,6 +70,20 @@ settle()
 caller = args[args.index('-H') + 1].removeprefix('x-caller-supi: ')
 method, body = args[args.index('-X') + 1], json.loads(args[args.index('--data-raw') + 1])
 path = args[-1].removeprefix('http://127.0.0.1:7777/pinapp/v1/').split('/')
+if path[0].startswith('application-servers'):
+    servers = s.setdefault('as', {})
+    if method == 'POST':
+        assert body['asId'] == caller
+        if caller != 'verify-as' and BREAK != 'any-server':
+            answer(403, {'cause': 'AS_NOT_ALLOWED'})
+        servers[body['serviceId']] = body
+        answer(201, {'registrationId': new('as')})
+    if BREAK != 'any-discovery' and caller not in [p['owner'] for p in pins.values()]:
+        answer(403, {'cause': 'PEMC_REQUIRES_OWNER'})
+    found = [a for i, a in servers.items()
+             if (path[0].endswith('?service-id=' + i) or BREAK == 'any-service')
+             and (now < a['expirationTime'] or BREAK == 'stays-registered')]
+    answer(*(200, {'applicationServers': found}) if found else (404, {'cause': 'AS_NOT_FOUND'}))
 if path == ['pins']:
     assert body['ueId'] == caller
     i = new('pin')
@@ -134,8 +150,8 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" VERIFY_RUN=1 STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 6 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
-for c in join gateway silent expiry handover update; do
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 7 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+for c in join gateway silent expiry handover update server; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -156,6 +172,10 @@ any-successor handover
 keeps-role handover
 any-update update
 new-element update
+any-server server
+any-service server
+any-discovery server
+stays-registered server
 FAULTS
 
 "${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"

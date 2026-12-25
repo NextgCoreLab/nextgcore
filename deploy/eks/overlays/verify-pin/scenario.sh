@@ -12,6 +12,8 @@
 #   handover  #3368  The PEMC gives its role to a plain element that can take it. One that
 #                    cannot is refused, and so is a UE that does not manage the PIN.
 #   update    #3372  A gateway changes its address and keeps its role; another UE gets 403.
+#   server    #3373  An application server registers, and the owner of a PIN finds it by its
+#                    service. Another identity is refused, and it is gone at its time.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. The requests are sent in the pod of the PIN server.
@@ -19,7 +21,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="join gateway silent expiry handover update"
+CASES="join gateway silent expiry handover update server"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 WAIT="${VERIFY_WAIT_S:-15}"
@@ -155,6 +157,33 @@ update() {
   want "$(field pineAddress <<<"${a}") $(field port <<<"${a}")" "192.0.2.99 5998" "the address after it"
   want "$(of_pin "${owner}" "${p}" defaultPegcId)" "${gate}" "the default gateway after it"
   seen="a gateway has its new address and is still the default, another UE cannot change it"
+}
+
+server() {
+  local owner="verify-${RUN}-server" service="verify-${RUN}" a at i
+  pin "${owner}" '' >/dev/null
+  # offer CALLER: register the service
+  offer() {
+    ask "$1" POST application-servers "{\"asId\":\"$1\",\"serviceId\":\"${service}\",\"connectivityInfo\":\"192.0.2.20\",\"expirationTime\":${at}}"
+  }
+  at=$(($("${K[@]}" exec deploy/pin -c pin -- date +%s </dev/null) + 8))
+  a="$(offer "${owner}")"
+  want "${a%% *} $(field cause <<<"${a}")" "403 AS_NOT_ALLOWED" "a server that is not named"
+  a="$(offer verify-as)"
+  want "${a%% *}" 201 "the registration"
+  a="$(ask verify-stranger GET "application-servers?service-id=${service}" '{}')"
+  want "${a%% *}" 403 "a discovery by a UE without a PIN"
+  a="$(ask "${owner}" GET "application-servers?service-id=${service}" '{}')"
+  want "${a%% *} $(grep -o '192\.0\.2\.20' <<<"${a}")" "200 192.0.2.20" "the discovery"
+  a="$(ask "${owner}" GET "application-servers?service-id=${service}-other" '{}')"
+  want "${a%% *}" 404 "the discovery of another service"
+  for ((i = 0; i < WAIT; i++)); do
+    a="$(ask "${owner}" GET "application-servers?service-id=${service}" '{}')"
+    [[ "${a%% *}" == 200 ]] || break
+    sleep 1
+  done
+  want "${a%% *}" 404 "the discovery after its time"
+  seen="a named server registers and is found by its service until its time ends"
 }
 
 "${K[@]}" rollout status deployment/pin --timeout=180s >/dev/null || die "pin did not become ready"
