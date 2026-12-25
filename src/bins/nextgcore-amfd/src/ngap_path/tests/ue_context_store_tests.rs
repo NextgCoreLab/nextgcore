@@ -294,6 +294,59 @@ async fn a_restored_ue_s_service_request_reactivates_its_stored_session() {
     crash(&mut after, sr_id);
 }
 
+/// A stored record of a subscriber whose context has 5G-IA0 is restored, and no message
+/// under 5G-IA0 moves it: neither a SERVICE REQUEST nor a REGISTRATION REQUEST
+/// (TS 24.501 §4.4.4.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_subscriber_on_ia0_is_not_moved() {
+    let _env = SmfEnvGuard::acquire(9).await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let backend = Arc::new(MemoryBackend::default());
+    let (old_id, tmsi) = (30_000_801u64, 0x3000_0801u32);
+    let supi = "imsi-001010000300801";
+    let mut before = storing_server(&backend).await;
+    seed_registered_ue(&mut before, old_id, tmsi, supi, "ref-ia0", 9, false);
+    before.ue_auth_state.with_mut(old_id, |s| {
+        s.amf_ue.selected_int_algorithm = 0;
+        s.amf_ue.selected_enc_algorithm = 0;
+    });
+    store_now(&mut before).await;
+    crash(&mut before, old_id);
+    drop(before);
+
+    let backend = only(&backend, supi);
+    let mut after = storing_server(&backend).await;
+    open_with(
+        &mut after,
+        Arc::clone(&backend) as Arc<dyn UeContextBackend>,
+    )
+    .await;
+    let (kept, _) = after.ue_auth_state.find_by_supi(supi).expect("restored");
+    let ia0 = |plain: &[u8]| {
+        super::ia0_emergency_tests::under_ia0(security_header::INTEGRITY_PROTECTED, 5, plain)
+    };
+    let service_request = &protected_service_request([0; 4], tmsi)[7..];
+    let update =
+        guti_registration_request(crate::gmm_build::registration_type::MOBILITY_UPDATING, tmsi);
+    for (id, nas) in [
+        (30_000_803, ia0(service_request)),
+        (30_000_804, ia0(&update)),
+    ] {
+        after.forced_amf_ue_ngap_id = Some(id);
+        // Not the helper that fills in a MAC: the zeros are the MAC of 5G-IA0.
+        let pdu = super::integrity_failure_tests::initial_ue_message(512, nas);
+        let _ = after.handle_initial_ue_message(1, &pdu).await;
+        let s = after.ue_auth_state.get(kept).expect("it stays");
+        assert!(s.registered && s.is_cm_idle());
+        assert_eq!(s.amf_ue.supi.as_deref(), Some(supi));
+        assert!(after.sm_context_refs.contains_key(&(kept, 5)));
+        let other = after.ue_auth_state.get(id);
+        assert!(other.is_none_or(|s| s.amf_ue.supi.is_none() && !s.registered));
+        after.forget_ue(id);
+    }
+    crash(&mut after, kept);
+}
+
 /// **#2309.** A session's SMF instance ID is stored beside its endpoint and restored
 /// with it, so after an AMF restart the session still follows its SMF to a new pod
 /// IP; so is the mark of an endpoint several SMFs shared at Create (R1 M1 on #2311).
