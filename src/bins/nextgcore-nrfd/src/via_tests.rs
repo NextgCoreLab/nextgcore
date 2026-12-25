@@ -382,35 +382,34 @@ async fn a_stored_search_is_read_by_the_verified_caller_only() {
         stored(id, "UDM", json!({"nfSetIdList": [ids.producers[0]]}));
     }
     stored(consumer, "AMF", json!({}));
-    let consumer = Some(consumer.as_str());
+    let consumer = consumer.as_str();
+    let named = Some(consumer);
     let read = |way: Way, cert: &str, token: Option<&str>, id: &str| {
         let mut request = SbiRequest::get(format!("/nnrf-disc/v1/searches/{id}/complete"));
-        request
-            .http
-            .set_param("requester-nf-instance-id", consumer.unwrap());
+        request.http.set_param("requester-nf-instance-id", consumer);
         let request = over(way, cert, token, request);
         async move { status(request).await.0 }
     };
     let direct = way("AMF", None);
 
     for way in [BY_SCP, BY_SEPP, BY_SEPP_AND_SCP] {
-        let request = discover(&ids, consumer, "AMF", "1");
+        let request = discover(&ids, named, "AMF", "1");
         let (_, body) = status(over(way, relay, None, request)).await;
         assert_eq!(body["numNfInstComplete"], 2, "{way:?}: {body}");
         assert!(body.get("searchId").is_none(), "nobody could read it");
 
         let request = discover(&ids, None, "AMF", "1");
-        let (_, body) = status(over(way, relay, consumer, request)).await;
+        let (_, body) = status(over(way, relay, named, request)).await;
         let id = body["searchId"].as_str().expect("an ID");
-        assert_eq!(read(way, relay, consumer, id).await, 200, "{way:?}");
-        assert_eq!(read(direct, consumer.unwrap(), None, id).await, 200);
+        assert_eq!(read(way, relay, named, id).await, 200, "{way:?}");
+        assert_eq!(read(direct, consumer, None, id).await, 200);
         assert_eq!(read(way, relay, None, id).await, 404, "a named ID");
         assert_eq!(read(way, relay, Some(other), id).await, 404);
         assert_eq!(read(direct, other, None, id).await, 404);
     }
 
     let own = way("SCP", None);
-    let (_, body) = status(over(own, relay, None, discover(&ids, consumer, "AMF", "1"))).await;
+    let (_, body) = status(over(own, relay, None, discover(&ids, named, "AMF", "1"))).await;
     let id = body["searchId"].as_str().expect("an ID");
     assert_eq!(read(own, relay, None, id).await, 200);
     assert_eq!(read(BY_SCP, relay, None, id).await, 404, "relayed");
