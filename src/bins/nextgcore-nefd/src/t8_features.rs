@@ -12,6 +12,23 @@ use serde_json::{json, Value};
 pub(crate) const MONITORING_EVENT: u64 = 0b111 | EN_NB1;
 pub(crate) const EN_NB1: u64 = 1 << 30;
 
+/// The feature of each served event (TS 29.122 Table 5.3.2.4.3-1). A location report is
+/// also an event of eLCS (18).
+const EVENT_FEATURES: &[(&str, u64)] = &[
+    ("LOSS_OF_CONNECTIVITY", 1),
+    ("UE_REACHABILITY", 1 << 1),
+    ("LOCATION_REPORTING", 1 << 2 | 1 << 17),
+];
+
+/// Whether the AF of `body` has the feature of the served event `monitoring_type`
+/// (#3021, TS 29.122 §4.4.2.2.1). One that sends no `supportedFeatures`, which is
+/// optional, has said nothing about it and is not refused.
+pub(crate) fn has_event_feature(body: &Value, monitoring_type: &str) -> Result<bool, String> {
+    let event = EVENT_FEATURES.iter().find(|(t, _)| *t == monitoring_type);
+    let wanted = event.map_or(0, |(_, features)| *features);
+    Ok(common(body, wanted)?.is_none_or(|had| had != 0))
+}
+
 /// DeviceTriggering (TS 29.122 §5.7.4): PatchUpdate (3).
 pub(crate) const DEVICE_TRIGGERING: u64 = 0b100;
 
