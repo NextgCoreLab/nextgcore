@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Self-test of demo d441d-predictive-ho's overlay and scenario (nextgsim#467).
-# No cluster, no network. Needs PyYAML and nextgsim checked out beside nextgcore
-# (CI does, for the renders).
+# No cluster, no network. Needs kubectl (kustomize only), PyYAML and nextgsim checked
+# out beside nextgcore (CI does, for the renders).
 #
 #   deploy/eks/overlays/demo-d441d-predictive-ho/test-scenario.sh
 #
@@ -34,6 +34,7 @@
 #      the scorer's table nowhere else. d441d_scorer_ok refuses a missing scorer
 #      and one from before nextgsim#467 PR 1 (no --min-lead-ms), takes
 #      nextgsim's, and runs before the first episode.
+#   8. the UPF logs at info at least, or d441d_end_markers would find no End Marker.
 # `cond && ok ... || not_ok ...` throughout: ok only prints and cannot fail.
 # shellcheck disable=SC2015
 set -euo pipefail
@@ -179,6 +180,7 @@ for pair in "ho none" "ho em2" "none none" "none em1"; do
     d441d_end_markers "${work}/${pair% *}.log" "${work}/${pair#* }.log" >/dev/null && not_ok "End Markers: ${pair} passed" || true
 done
 (( fails == 4 )) && ok "End Markers: fails on none, on two, and without a handover" || not_ok "End Marker negatives (${fails})"
+# shellcheck disable=SC2016 # the literal text of scenario.sh
 [[ "$(grep -c '^    d441d_end_markers "\${S}/amf.log" "\${S}/upf.log"' "${here}/scenario.sh")" == 1 ]] \
     && ok "End Markers: checked once a seed" || not_ok "the run does not check the End Markers"
 fails=0
@@ -366,6 +368,28 @@ above() { sed -n "$(( ${1%%:*} - 1 ))p" "${here}/scenario.sh"; }   # the line be
     && [[ "$(awk -v r="${ret_line}" 'NR > r && !/^[[:space:]]*#/ && /model verified/' "${here}/scenario.sh" | grep -c .)" == 0 ]] \
     && ok "scenario.sh reads the model pin before the first episode and holds each seed's gnb-west.log and gnb-east.log to it, once each, in onnx only" \
     || not_ok "scenario.sh's model pin (the read: ${pin_read:-none}; the check: ${pin_call:-none})"
+
+# --- 8. the UPF's log level ---------------------------------------------------------
+upf_logs_info() {   # RENDER
+    python3 -I - "$1" <<'PY'
+import sys, yaml
+pods = [d["spec"]["template"]["spec"] for d in yaml.safe_load_all(open(sys.argv[1]))
+        if d and d["kind"] in ("Deployment", "StatefulSet", "DaemonSet")]
+upfs = [c for p in pods for c in p["containers"] if c["name"] == "upf"]
+assert upfs, "no container upf"
+for c in upfs:
+    level = next((e.get("value", "") for e in c.get("env", []) if e["name"] == "RUST_LOG"), "info")
+    words = level.split(",")
+    # The level of all modules, and none of upfd's own below it.
+    assert words[0] in ("info", "debug", "trace"), level
+    assert not [w for w in words if w.startswith("nextgcore") and w.split("=")[-1] in ("off", "error", "warn")], level
+    assert "--log-level" not in str(c.get("args", "")) + str(c.get("command", "")), "a log level of its own"
+PY
+}
+kubectl kustomize "${here}" > "${work}/render.yaml"
+sed 's/^\( *value: \)info$/\1warn/' "${work}/render.yaml" > "${work}/quiet.yaml"
+upf_logs_info "${work}/render.yaml" && ! upf_logs_info "${work}/quiet.yaml" 2> /dev/null \
+    && ok "the UPF logs at info, and a level of warn is refused" || not_ok "the UPF's log level"
 
 bash -n "${here}/scenario.sh" && ok "scenario.sh parses" || not_ok "scenario.sh parse"
 echo "1..${n}"
