@@ -163,7 +163,8 @@ async fn a_resource_that_is_not_at_its_new_place_is_asked_for_at_the_old_one() {
         new.now(|_| SbiResponse::with_status(200));
         old.now(to_port(new.port));
         assert_eq!(ask().await, 200);
-        (old.asked(), new.asked());
+        old.asked();
+        new.asked();
         new.now(move |_| SbiResponse::with_status(not_there));
         old.now(move |_| SbiResponse::with_status(at_old));
         assert_eq!(ask().await, at_old);
@@ -185,7 +186,8 @@ async fn a_resource_that_is_not_at_its_new_place_is_asked_for_at_the_old_one() {
     new.now(|_| SbiResponse::with_status(200));
     old.now(to_port(new.port));
     assert_eq!(ask().await, 200);
-    (old.asked(), new.asked());
+    old.asked();
+    new.asked();
     new.now(|_| SbiResponse::with_status(404));
     assert_eq!(ask().await, 404);
     assert_eq!((old.asked().len(), new.asked().len()), (1, 2));
