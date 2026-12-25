@@ -1,4 +1,5 @@
-//! Who sees an NF and gets a token for it, at the handlers.
+//! Who sees an NF and gets a token for it, and search results over more than one answer,
+//! at the handlers.
 
 use super::*;
 use serde_json::{json, Value};
@@ -204,4 +205,97 @@ fn the_nrf_reads_its_plmns() {
     for unreadable in ["- plmn_id: {mcc: 999, mnc: 70}", "- 5", "x"] {
         assert!(serving_plmns(&yaml(unreadable)).is_empty(), "{unreadable}");
     }
+}
+
+/// #2701: a filtered search over more than one answer. No page has an NF that fails the
+/// filter, the answer says how many there are, and its consumer reads the rest.
+#[tokio::test]
+async fn a_cut_result_says_so_and_can_be_read_in_full() {
+    let id = |n: u32| format!("27010000-0000-4000-8000-{n:012}");
+    let all: Vec<String> = (0..7).map(id).collect();
+    for (n, id) in all.iter().enumerate() {
+        // Five serve the slice, two do not.
+        let sst = if n % 3 == 1 { 9 } else { 27 };
+        stored(
+            id,
+            "SMS_ROUTER",
+            json!({"sNssais": [{ "sst": sst, "sd": "0000ab" }]}),
+        );
+    }
+    let (consumer, other) = (id(100), id(101));
+    let params = |limit: Option<usize>| {
+        let mut params = vec![
+            ("target-nf-type", "SMS_ROUTER".to_string()),
+            ("requester-nf-type", "AMF".to_string()),
+            ("snssais", r#"[{"sst":27,"sd":"0000AB"}]"#.to_string()),
+            ("requester-features", "20".to_string()),
+        ];
+        params.extend(limit.map(|n| ("limit", n.to_string())));
+        params
+    };
+
+    let whole = search(Some(&consumer), &params(None)).await;
+    assert_eq!(ids(&whole), [&all[0], &all[2], &all[3], &all[5], &all[6]]);
+    for absent in ["numNfInstComplete", "searchId", "nfInstanceListUri"] {
+        assert!(whole.get(absent).is_none(), "{absent}: {whole}");
+    }
+
+    let first = search(Some(&consumer), &params(Some(2))).await;
+    assert_eq!(first["numNfInstComplete"], 5);
+    assert_eq!(ids(&first).len(), 2);
+
+    // The link of our own, page by page, has every filter.
+    let mut paged: Vec<String> = Vec::new();
+    let mut page = first.clone();
+    loop {
+        paged.extend(ids(&page).iter().map(|id| id.to_string()));
+        assert_eq!(page["numNfInstComplete"], 5);
+        let Some(link) = page["nfInstanceListUri"].as_str() else {
+            break;
+        };
+        let (_, query) = link.split_once('?').expect("a query");
+        assert!(!query.contains(['"', '{', '[']), "not encoded: {query}");
+        let decode = nextgcore_sbi::uri_encode::decode_query_value;
+        let pairs: Vec<(String, String)> = query
+            .split('&')
+            .map(|p| p.split_once('=').expect("a pair"))
+            .map(|(name, value)| (decode(name), decode(value)))
+            .collect();
+        let pairs: Vec<(&str, String)> =
+            pairs.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
+        page = search(Some(&consumer), &pairs).await;
+        assert!(page.get("searchId").is_none(), "stored by the first page");
+    }
+    paged.sort_unstable();
+    assert_eq!(paged, ids(&whole));
+
+    // The standard way, by the router.
+    let search_id = first["searchId"].as_str().expect("a searchId");
+    let read = |part: &str, reader: Option<&str>| {
+        let path = format!("/nnrf-disc/v1/searches/{search_id}{part}");
+        let request = get(&path, reader, &[]);
+        async move { nrf_sbi_request_handler(request).await }
+    };
+    let answered = read("", Some(&consumer)).await;
+    assert_eq!(answered.status, 200);
+    let age = answered.http.get_header("Cache-Control").expect("max-age");
+    assert!(age.starts_with("max-age=3"), "{age}");
+    let answered: Value = answered.json_body().expect("StoredSearchResult");
+    assert_eq!(answered["nfInstances"], first["nfInstances"]);
+    let complete = read("/complete", Some(&consumer)).await;
+    let complete: Value = complete.json_body().expect("StoredSearchResult");
+    assert_eq!(ids(&complete), ids(&whole));
+
+    // Another NF, or one without a proven identity, is told what one is told that asks
+    // for a search that is not there.
+    let missing = get("/nnrf-disc/v1/searches/none/complete", Some(&consumer), &[]);
+    let missing = nrf_sbi_request_handler(missing).await;
+    for reader in [Some(other.as_str()), None] {
+        let refused = read("/complete", reader).await;
+        assert_eq!((refused.status, missing.status), (404, 404));
+        assert_eq!(refused.http.content, missing.http.content);
+    }
+    let odd = nrf_sbi_request_handler(get("/nnrf-disc/v1/searches", None, &[])).await;
+    assert_eq!(odd.status, 404);
+    gone(&all.iter().map(String::as_str).collect::<Vec<_>>());
 }

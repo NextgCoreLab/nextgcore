@@ -19,6 +19,7 @@ pub mod nnrf_handler;
 pub mod notify;
 pub mod nrf_sm;
 pub mod sbi_path;
+pub mod searches;
 pub mod selection;
 pub mod timer;
 pub mod token_refusal_log;

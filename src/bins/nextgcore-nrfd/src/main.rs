@@ -15,6 +15,7 @@ use nextgcore_nrfd::cca_time::{check_cca_times, CcaTimeFault, CCA_MAX_LIFETIME_S
 use nextgcore_nrfd::nnrf_handler::{
     canonical_nf_instance_id, same_nf_instance_id, with_services_as, ConsumerInstance,
 };
+use nextgcore_nrfd::searches::{searches, Part};
 use nextgcore_nrfd::selection::served_slices;
 use nextgcore_nrfd::token_refusal_log::{InstanceIdProof, RefusedRequest, TokenRefusalLog};
 use nextgcore_nrfd::{
@@ -2542,6 +2543,7 @@ async fn nrf_sbi_request_handler(mut request: SbiRequest) -> SbiResponse {
     // - /nnrf-nfm/v1/nf-instances/{nfInstanceId}
     // - /nnrf-nfm/v1/subscriptions/{subscriptionId}
     // - /nnrf-disc/v1/nf-instances
+    // - /nnrf-disc/v1/searches/{searchId}[/complete]
 
     // The access token service has no version segment either (TS 29.510 §5.4.2).
     if let ["oauth2", operation @ ("token" | "retrieve-key")] = parts[..] {
@@ -2621,6 +2623,13 @@ async fn nrf_sbi_request_handler(mut request: SbiRequest) -> SbiResponse {
             // NF Discovery: GET /nnrf-disc/v1/nf-instances?target-nf-type=...&requester-nf-type=...
             handle_nf_discover(&request).await
         }
+
+        // A stored search result: GET /nnrf-disc/v1/searches/{searchId}[/complete]
+        ("nnrf-disc", "searches", "GET") => match parts[3..] {
+            [id] => handle_stored_search(id, Part::Answered, &request),
+            [id, "complete"] => handle_stored_search(id, Part::Complete, &request),
+            _ => send_not_found("Invalid path", None),
+        },
 
         // OAuth2 Access Token Service (nnrf-oauth2)
         ("nnrf-oauth2", "access-token", "POST") => {
@@ -4114,9 +4123,27 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
         consumer,
     };
 
-    let all_matches = discover_profiles(&query);
+    let mut all_matches = discover_profiles(&query);
     let total = all_matches.len();
+    if total > page_size {
+        // The same order for each page, whatever registers in between.
+        all_matches.sort_by_cached_key(|p| p["nfInstanceId"].as_str().map(String::from));
+    }
     nextgcore_nrfd::metrics::observe_discovery(Some(total));
+    // A cut result is stored for its consumer to read the rest, on the first page alone: a
+    // later page is of a search the consumer knows.
+    let search_id = (page == 1 && total > page_size)
+        .then(|| {
+            let lifetime = Duration::from_secs(policy.disc_validity_period.into());
+            searches().store(
+                requester.proven_id(),
+                &all_matches,
+                0..page_size,
+                lifetime,
+                Instant::now(),
+            )
+        })
+        .flatten();
     let (nf_instances, has_more) = paginate_results(all_matches, page, page_size);
     log::info!(
         "Found {} matching NF instances for type {} (page {page}, size {page_size}, returning {})",
@@ -4134,26 +4161,51 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
         // (ml-analytics-info-list), Enh-PCSCF-Disc (supi, gpsi, group-id-list).
         "nrfSupportedFeatures": "20",
     });
-    // nrfd-10: when results are truncated, surface a continuation link to the
-    // next page (TS 29.510 Table 6.2.6.2.2 SearchResult `nfInstanceListUri`).
+    // TS 29.510 Table 6.2.6.2.2-1: how many NFs matched, when the answer has fewer, and
+    // where the consumer can read them all (/searches/{searchId}/complete).
+    if total > nf_instances.len() {
+        result["numNfInstComplete"] = total.into();
+    }
+    if let Some(id) = search_id {
+        result["searchId"] = id.into();
+    }
+    // `nfInstanceListUri` and its `page` are our own, from before `searchId`, for the
+    // consumers that read them. The link repeats the whole query.
     if has_more {
-        let next = page + 1;
-        let uri = format!(
-            "{}/nnrf-disc/v1/nf-instances?target-nf-type={}&requester-nf-type={}&limit={}&page={}",
+        let params = request.http.params.iter();
+        let mut query: Vec<String> = params
+            .filter(|(name, _)| !["limit", "page"].contains(&name.as_str()))
+            .map(|(name, value)| {
+                use nextgcore_sbi::uri_encode::encode_query_value;
+                format!("{}={}", encode_query_value(name), encode_query_value(value))
+            })
+            .collect();
+        query.sort_unstable();
+        result["nfInstanceListUri"] = serde_json::json!(format!(
+            "{}/nnrf-disc/v1/nf-instances?{}&limit={page_size}&page={}",
             nrf_self_uri(),
-            query.target_nf_type,
-            query.requester_nf_type,
-            page_size,
-            next
-        );
-        if let Some(obj) = result.as_object_mut() {
-            obj.insert("nfInstanceListUri".to_string(), serde_json::json!(uri));
-        }
+            query.join("&"),
+            page + 1
+        ));
     }
 
     SbiResponse::with_status(200)
         .with_json_body(&result)
         .unwrap_or_else(|_| SbiResponse::with_status(200))
+}
+
+/// `GET /searches/{searchId}` and `/searches/{searchId}/complete` (TS 29.510 §6.2.3.3,
+/// §6.2.3.4). A search that is not for the reader is answered like one that is not there.
+fn handle_stored_search(id: &str, part: Part, request: &SbiRequest) -> SbiResponse {
+    let named = request.http.params.get("requester-nf-instance-id");
+    let reader =
+        RegistrantIdentity::of(request, nrf_policy()).requester(named.map(String::as_str), "");
+    match searches().read(id, part, reader.proven_id(), Instant::now()) {
+        Some((body, left)) => SbiResponse::with_status(200)
+            .with_header("Cache-Control", format!("max-age={}", left.as_secs()))
+            .with_body(body, "application/json"),
+        None => send_not_found("No such stored search result", None),
+    }
 }
 
 /// nrfd-10: slice `items` to a 1-indexed `page` of `page_size`, returning the
@@ -5516,10 +5568,17 @@ fn subscriber_identity_required() -> bool {
 
 /// The consumer a discovery or a subscription is for.
 struct Requester {
+    id: Option<String>,
+    /// The identity is proven, or named by an SCP or a SEPP with a proven one.
+    proven: bool,
     profile: Option<NfProfile>,
 }
 
 impl Requester {
+    fn proven_id(&self) -> Option<&str> {
+        self.id.as_deref().filter(|_| self.proven)
+    }
+
     /// What is known of the consumer, by its registered profile and `claims`.
     fn consumer(&self, claims: &Claims) -> Consumer {
         let registered = self.profile.as_ref().map(NfProfile::to_json);
@@ -5533,6 +5592,7 @@ impl RegistrantIdentity {
     /// that asks as another NF type asks for a consumer: then the ID it names counts.
     fn requester(&self, named: Option<&str>, nf_type: &str) -> Requester {
         let named = named.map(str::trim).filter(|id| !id.is_empty());
+        let mut relay = None;
         for (_, id) in &self.instance_ids {
             let profile = nf_manager().get(id);
             let asks_for_others = profile.as_ref().is_some_and(|p| {
@@ -5541,13 +5601,29 @@ impl RegistrantIdentity {
                     .any(|t| p.nf_type.eq_ignore_ascii_case(t))
                     && !p.nf_type.eq_ignore_ascii_case(nf_type)
             });
+            let requester = Requester {
+                id: Some(id.clone()),
+                proven: true,
+                profile,
+            };
             if !asks_for_others {
-                return Requester { profile };
+                return requester;
             }
+            relay.get_or_insert(requester);
         }
-        // The profile of an SCP or a SEPP says nothing of a consumer it does not name.
-        Requester {
-            profile: named.and_then(|id| nf_manager().get(id)),
+        let proven = relay.is_some();
+        match named {
+            Some(id) => Requester {
+                id: Some(id.to_string()),
+                proven,
+                profile: nf_manager().get(id),
+            },
+            // The profile of the relay says nothing of the consumer.
+            None => Requester {
+                id: relay.and_then(|r| r.id),
+                proven,
+                profile: None,
+            },
         }
     }
 
