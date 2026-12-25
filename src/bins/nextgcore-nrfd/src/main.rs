@@ -35,6 +35,7 @@ use nextgcore_sbi::server::{
 };
 use nextgcore_sbi::types::NfType;
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -4419,12 +4420,13 @@ fn authorize_access_token(
         },
         true,
     )
+    .map(|grant| grant.scopes)
 }
 
 /// #1828 (R26 on #1922): the producers that will ACCEPT the token being
-/// minted, which a resource scope must be allowed by. A type-targeted token's
-/// audience is the NF type (TS 29.510 §6.3.5.2.4), and every producer of that
-/// type accepts it (TS 33.501 §13.4.1.2), whatever its status, PLMN or slice.
+/// minted if its audience is the NF type, which a resource scope must be allowed by
+/// and a [`TokenGrant::audience`] is chosen from. Every producer of the type accepts
+/// such a token (TS 33.501 §13.4.1.2), whatever its status, PLMN or slice.
 /// So the set is every registered producer of the type: SUSPENDED included
 /// (it can resume and accept the token while it is still valid), and never
 /// narrowed by the requester's own `requesterPlmnList` / `requesterSnssaiList`,
@@ -4445,6 +4447,20 @@ fn token_acceptors(
     }
 }
 
+/// What a token request is granted.
+#[derive(Debug)]
+struct TokenGrant {
+    scopes: Vec<String>,
+    /// The instance IDs of the producers the token is for, or `None` when it is for all of
+    /// the target type (TS 29.510 Table 6.3.5.2.4-1, `aud`).
+    ///
+    /// A token for the type is accepted by every producer of it (TS 33.501 §13.4.1.2). So
+    /// when one of them offers a granted service and does not allow it to the consumer, the
+    /// token names those that do. One with a resource-level scope names them always
+    /// (#1964): a producer that registers later may not allow that scope.
+    audience: Option<Vec<String>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn authorize_access_token_for(
     consumer: &NfProfile,
@@ -4455,7 +4471,7 @@ fn authorize_access_token_for(
     acceptors: &[NfProfile],
     claims: &Claims,
     instance_proven: bool,
-) -> Result<Vec<String>, (&'static str, String)> {
+) -> Result<TokenGrant, (&'static str, String)> {
     // (1) The asserted nfType must match the registered consumer profile.
     if !req_nf_type.eq_ignore_ascii_case(&consumer.nf_type) {
         return Err((
@@ -4531,47 +4547,92 @@ fn authorize_access_token_for(
     let eligible: Vec<_> = with_access(producers, &consumer.nf_type, &known)
         .filter(|(p, _)| producer_eligible(p, &claims.slices))
         .collect();
+    let serving: HashSet<&str> = eligible
+        .iter()
+        .map(|(p, _)| p.nf_instance_id.as_str())
+        .collect();
     let acceptors: Vec<_> = with_access(acceptors, &consumer.nf_type, &known).collect();
 
     // (3) Per requested service-name: must be offered by AND permitted to the
     //     consumer by at least one ELIGIBLE producer of the target type.
-    let mut granted = Vec::new();
+    let mut granted: Vec<String> = Vec::new();
     let mut any_offered = false;
-    for service in requested_scopes {
+    // Per acceptor: whether it refuses a granted scope, and whether it offers one.
+    let mut refuses = vec![false; acceptors.len()];
+    let mut offers = vec![false; acceptors.len()];
+    // Per granted scope: the acceptors a consumer can use it at now.
+    let mut usable_at: Vec<Vec<bool>> = Vec::new();
+    let mut seen = HashSet::new();
+    for service in requested_scopes.iter().filter(|s| seen.insert(s.as_str())) {
         // #1811: a resource/operation-level scope is granted only to the
         // consumers the producer's allowedOperationsPerNf* name.
         let decisions: Vec<(bool, bool)> = eligible
             .iter()
             .map(|(p, access)| p.authorizes_scope_for(access, instance, service))
             .collect();
-        let offered = decisions.iter().any(|(o, _)| *o);
-        let permitted = if service.contains(':') {
-            // #1828: TS 29.510 Table 6.1.6.2.3-1 NOTE 11 is per producer, and a
-            // token whose audience is the target TYPE is accepted by every
-            // producer of it. A resource scope is therefore granted only when
-            // an eligible producer allows it AND every ACCEPTOR of the token
-            // offering the service allows it too ([`token_acceptors`]: every
-            // registered producer of the type, whatever its status, and not
-            // the requester-filtered eligible set). One UDR registered with a
-            // wider map must not put the K-read scope into a token all UDRs
-            // accept. An instance-targeted token has one acceptor.
-            decisions.iter().any(|(_, perm)| *perm)
-                && acceptors
-                    .iter()
-                    .map(|(p, access)| p.authorizes_scope_for(access, instance, service))
-                    .filter(|(o, _)| *o)
-                    .all(|(_, perm)| perm)
-        } else {
-            decisions.iter().any(|(_, perm)| *perm)
-        };
-        any_offered |= offered;
-        if permitted {
-            granted.push(service.clone());
+        any_offered |= decisions.iter().any(|(offered, _)| *offered);
+        if !decisions.iter().any(|(_, permitted)| *permitted) {
+            continue;
         }
+        let answers: Vec<(bool, bool)> = acceptors
+            .iter()
+            .map(|(p, access)| p.authorizes_scope_for(access, instance, service))
+            .collect();
+        let refused_by = |(offered, permitted): &(bool, bool)| *offered && !*permitted;
+        // #1828: TS 29.510 Table 6.1.6.2.3-1 NOTE 11 is per producer. A resource scope is
+        // granted only when every ACCEPTOR offering the service allows it
+        // ([`token_acceptors`]): one UDR registered with a wider map must not put the
+        // K-read scope into a token for all UDRs.
+        if service.contains(':') && answers.iter().any(refused_by) {
+            continue;
+        }
+        let usable: Vec<bool> = answers
+            .iter()
+            .zip(&acceptors)
+            .map(|((_, permitted), (p, _))| {
+                *permitted && serving.contains(p.nf_instance_id.as_str())
+            })
+            .collect();
+        let refused: Vec<bool> = answers
+            .iter()
+            .zip(&refuses)
+            .map(|(answer, before)| *before || refused_by(answer))
+            .collect();
+        // The token is for no producer that refuses one of its scopes. A scope that would
+        // leave it, or one before it, without a producer is left out: the consumer can
+        // have a token for it alone.
+        let has_producer = |usable: &Vec<bool>| {
+            usable
+                .iter()
+                .zip(&refused)
+                .any(|(usable, no)| *usable && !no)
+        };
+        let holds =
+            has_producer(&usable) && (refused == refuses || usable_at.iter().all(has_producer));
+        if !holds {
+            continue;
+        }
+        for (offers, (offered, _)) in offers.iter_mut().zip(&answers) {
+            *offers |= *offered;
+        }
+        refuses = refused;
+        usable_at.push(usable);
+        granted.push(service.clone());
     }
 
     if !granted.is_empty() {
-        return Ok(granted);
+        let named = refuses.contains(&true) || granted.iter().any(|s| s.contains(':'));
+        let audience = named.then(|| {
+            let of_token = acceptors.iter().zip(offers.iter().zip(&refuses));
+            of_token
+                .filter(|(_, (offers, refuses))| **offers && !**refuses)
+                .map(|((p, _), _)| p.nf_instance_id.clone())
+                .collect()
+        });
+        return Ok(TokenGrant {
+            scopes: granted,
+            audience,
+        });
     }
 
     // Nothing authorized: distinguish "an eligible producer offers the service
@@ -5945,32 +6006,6 @@ fn enforce_client_authentication(
     Ok(())
 }
 
-/// #1964 (the #1828 residual): a type-targeted token carrying a resource-level
-/// scope was granted because EVERY registered producer of the type allowed that
-/// scope (#1828). With `aud` the bare NF type, a producer that registered later,
-/// or one that would have refused the scope, accepted it too: a token minted
-/// while only a rogue AUSF was registered carried scopes the legitimate AUSF then
-/// honoured. Such a token's `aud` is therefore the NF instance IDs the scope was
-/// evaluated over (TS 29.510 Table 6.3.5.2.4-1: the producer's NF instance ID(s)
-/// "if the exact NF instance(s)" is known). A token with only service-level
-/// scopes keeps the NF-type audience, so a producer that scales out still
-/// accepts it; an instance-targeted token is already pinned.
-fn pin_audience_to_acceptors(
-    claims: &mut serde_json::Value,
-    target_instance: Option<&NfProfile>,
-    acceptors: &[NfProfile],
-    granted: &[String],
-) {
-    if target_instance.is_some() || !granted.iter().any(|s| s.contains(':')) {
-        return;
-    }
-    let ids: Vec<&str> = acceptors
-        .iter()
-        .map(|p| p.nf_instance_id.as_str())
-        .collect();
-    claims["aud"] = serde_json::json!(ids);
-}
-
 /// nrfd-07: build the AccessTokenClaims (TS 29.510 §6.3.5.2.4). When the grant
 /// resolved a specific producer instance, `aud` becomes that instance-ID array
 /// and the optional producer claims (`producerPlmnId`, `producerSnssaiList`,
@@ -6485,28 +6520,29 @@ fn grant_access_token(
     // unknown status is treated as not operative.
     // #1828: every registered producer, whatever its status: the set a
     // type-targeted token's resource scopes are checked against.
-    let registered: Vec<NfProfile> = manager.list();
-    let mut all: Vec<NfProfile> = registered
-        .clone()
-        .into_iter()
-        .filter(|p| {
-            ["REGISTERED", "UNDISCOVERABLE", "CANARY_RELEASE"]
-                .iter()
-                .any(|s| p.nf_status.eq_ignore_ascii_case(s))
-        })
-        .collect();
+    let mut registered: Vec<NfProfile> = manager.list();
+    let operative = |p: &NfProfile| {
+        ["REGISTERED", "UNDISCOVERABLE", "CANARY_RELEASE"]
+            .iter()
+            .any(|s| p.nf_status.eq_ignore_ascii_case(s))
+    };
+    let is_own = |p: &NfProfile| same_nf_instance_id(&p.nf_instance_id, nrf_instance_id());
     // #1667: this NRF produces its own APIs whether or not its registry holds its
     // own entry (it does only when `registers_itself`). Without this, an NF that
     // attaches tokens to its NRF calls (its `sbi.oauth2.require` on) would be
     // refused `invalid_scope` for nnrf-nfm by an NRF that does not gate its own
     // APIs, and, the client failing closed (#63), could not register at all.
-    if !all.iter().any(|p| {
-        nextgcore_nrfd::nnrf_handler::same_nf_instance_id(&p.nf_instance_id, nrf_instance_id())
-    }) {
+    if !registered.iter().any(|p| is_own(p) && operative(p)) {
         if let Ok(own) = NfProfile::from_json(&nrf_self_profile()) {
-            all.push(own);
+            registered.retain(|p| !is_own(p));
+            registered.push(own);
         }
     }
+    let all: Vec<NfProfile> = registered
+        .iter()
+        .filter(|p| operative(p))
+        .cloned()
+        .collect();
     let target_instance: Option<NfProfile> = if !target_nf_instance_id.is_empty() {
         let inst = all
             .iter()
@@ -6569,7 +6605,7 @@ fn grant_access_token(
     // token. Without this, the endpoint is an OAuth2 authorization bypass.
     let requested_scopes: Vec<String> = req.scope.split_whitespace().map(String::from).collect();
     let acceptors = token_acceptors(&registered, &target_nf_type, target_instance.as_ref());
-    let granted_scopes = authorize_access_token_for(
+    let grant = authorize_access_token_for(
         &consumer,
         nf_type,
         &target_nf_type,
@@ -6579,7 +6615,7 @@ fn grant_access_token(
         &req.claims,
         authentication.is_authenticated(),
     )?;
-    let scope = granted_scopes.join(" ");
+    let scope = grant.scopes.join(" ");
 
     // Issue a JWT access token signed with ES256 (ECDSA P-256).
     // Issue #64 gap 4: operator-configurable via --token-expires-in.
@@ -6609,12 +6645,10 @@ fn grant_access_token(
         now,
         now + expires_in,
     );
-    pin_audience_to_acceptors(
-        &mut claims_json,
-        target_instance.as_ref(),
-        &acceptors,
-        &granted_scopes,
-    );
+    // A token for one instance has that instance as its audience already.
+    if let (None, Some(ids)) = (&target_instance, grant.audience) {
+        claims_json["aud"] = serde_json::json!(ids);
+    }
     let claims_str = claims_json.to_string();
 
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -7627,7 +7661,7 @@ mod tests {
         )
         .expect("the service scope is granted");
         assert_eq!(
-            granted,
+            granted.scopes,
             vec!["nudr-dr".to_string()],
             "the standard UDR accepts the token too, so no K-read scope"
         );
@@ -7674,7 +7708,7 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(granted, vec!["nudr-dr".to_string()]);
+        assert_eq!(granted.scopes, vec!["nudr-dr".to_string()]);
         // Pinned to the permissive UDR, its own map decides.
         let pinned = token_acceptors(&registered, "UDR", Some(&permissive));
         let granted = authorize_access_token_for(
@@ -7688,7 +7722,7 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(granted, requested);
+        assert_eq!(granted.scopes, requested);
     }
 
     /// #1811, TS 29.510 Table 6.1.6.2.3-1 NOTE 11: with neither
@@ -7810,8 +7844,8 @@ mod tests {
                 &Claims::default(),
                 is_proven,
             );
-            let code = answer.map_err(|(code, _)| code);
-            assert_eq!(code, Err("unauthorized_client"), "proven {is_proven}");
+            let code = answer.expect_err("withheld").0;
+            assert_eq!(code, "unauthorized_client", "proven {is_proven}");
         }
         // allowedNfTypes, type map lists AF, instance map lists the ID (None: no
         // map), overrides -> granted to a proven ID, to a claimed one.

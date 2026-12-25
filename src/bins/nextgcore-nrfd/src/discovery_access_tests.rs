@@ -176,6 +176,108 @@ async fn a_token_request_beyond_the_registered_profile_is_refused() {
     gone(&[producer, consumer]);
 }
 
+/// The answer to a token request for a type of NF, and the token's audience.
+async fn token_for_type(consumer: &str, target: &str, scope: &str) -> (Value, Value) {
+    use base64::Engine;
+    let body = json!({
+        "grant_type": "client_credentials", "nfInstanceId": consumer, "nfType": "PCF",
+        "targetNfType": target, "scope": scope,
+    });
+    let request = SbiRequest {
+        peer_cert_nf_instance_id: Some(consumer.to_string()),
+        ..SbiRequest::post("/oauth2/token").with_body(body.to_string(), "application/json")
+    };
+    let answer = handle_access_token_request_with_policy(&request, &NrfPolicy::default()).await;
+    let body: Value = answer.json_body().expect("JSON");
+    let Some(token) = body["access_token"].as_str() else {
+        return (body, Value::Null);
+    };
+    let claims = token.split('.').nth(1).expect("claims");
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(claims);
+    let claims: Value = serde_json::from_slice(&claims.expect("base64url")).expect("JSON");
+    let audience = claims["aud"].clone();
+    (body, audience)
+}
+
+/// A token for a type of NF is for all of the type only while each that offers the service
+/// allows it to the consumer, by its types, its slices or any other list.
+#[tokio::test]
+async fn a_token_for_a_type_names_the_producers_that_allow_it() {
+    let id = |n: u32| format!("27090003-0000-4000-8000-{n:012}");
+    let (consumer, all) = (id(100), (0..5).map(id).collect::<Vec<_>>());
+    stored(&consumer, "PCF", json!({"sNssais": [{"sst": 27}]}));
+    let offers = |restriction: Value| {
+        let mut service = json!({"serviceInstanceId": "s", "serviceName": "nmfaf-x"});
+        json_merge_patch(&mut service, &restriction);
+        json!({"nfServices": [service]})
+    };
+    let ask = || token_for_type(&consumer, "MFAF", "nmfaf-x");
+
+    stored(&all[0], "MFAF", offers(json!({"allowedNfTypes": ["SMF"]})));
+    let (refused, _) = ask().await;
+    assert_eq!(refused["error"], "unauthorized_client", "none allows");
+
+    stored(&all[1], "MFAF", offers(json!({})));
+    stored(
+        &all[2],
+        "MFAF",
+        offers(json!({"allowedNssais": [{"sst": 28}]})),
+    );
+    stored(
+        &all[3],
+        "MFAF",
+        offers(json!({"allowedNssais": [{"sst": 27}]})),
+    );
+    stored(&all[4], "MFAF", json!({}));
+    let (_, audience) = ask().await;
+    let mut named: Vec<&str> = audience
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    named.sort_unstable();
+    assert_eq!(named, [&all[1], &all[3]], "some allow");
+
+    // What does not offer the service has no say, a suspended NF has.
+    gone(&[&all[0]]);
+    let mut suspended = offers(json!({"allowedNssais": [{"sst": 28}]}));
+    suspended["nfStatus"] = json!("SUSPENDED");
+    stored(&all[2], "MFAF", suspended);
+    assert!(ask().await.1.is_array(), "a suspended NF can resume");
+    gone(&[&all[2]]);
+    assert_eq!(ask().await.1, "MFAF", "all allow");
+    gone(&all.iter().map(String::as_str).collect::<Vec<_>>());
+    gone(&[&consumer]);
+}
+
+/// Of two services that no NF allows together, a token has the first: with both it would
+/// be for an NF that refuses one of them, or for none.
+#[tokio::test]
+async fn a_token_has_no_service_that_its_audience_refuses() {
+    let id = |n: u32| format!("27090004-0000-4000-8000-{n:012}");
+    let (consumer, first, second) = (id(100), id(1), id(2));
+    stored(&consumer, "PCF", json!({}));
+    let offers = |a: &str, b: &str| {
+        json!({"nfServices": [
+            {"serviceInstanceId": "a", "serviceName": "ncef-a", "allowedNfTypes": [a]},
+            {"serviceInstanceId": "b", "serviceName": "ncef-b", "allowedNfTypes": [b]},
+        ]})
+    };
+    stored(&first, "GMLC", offers("PCF", "SMF"));
+    stored(&second, "GMLC", offers("SMF", "PCF"));
+    for (scope, granted, audience) in [
+        ("ncef-a ncef-b", "ncef-a", &first),
+        ("ncef-b ncef-a ncef-b", "ncef-b", &second),
+        ("ncef-b", "ncef-b", &second),
+    ] {
+        let (answer, named) = token_for_type(&consumer, "GMLC", scope).await;
+        assert_eq!(answer["scope"], granted, "{scope}");
+        assert_eq!(named, json!([audience]), "{scope}");
+    }
+    gone(&[&consumer, &first, &second]);
+}
+
 /// #2709: an SCP asks for the consumer it names. By its own identity alone nothing is
 /// known of the consumer, and another NF cannot name one.
 #[tokio::test]
