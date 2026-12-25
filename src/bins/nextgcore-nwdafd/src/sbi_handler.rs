@@ -5,7 +5,7 @@
 //! - Nnwdaf_EventsSubscription: Analytics subscription management
 //! - Nnwdaf_MLModelProvision: ML model provision Subscribe/Notify (nwafd-05)
 
-use crate::analytics::ObservationWindow;
+use crate::analytics::{ObservationWindow, TargetPeriod};
 use crate::context::*;
 use crate::notification_dispatcher::{compute_event_infos, EventInfoFilter};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
@@ -197,7 +197,7 @@ fn parse_event_filter(raw: Option<&String>) -> Result<EventInfoFilter, String> {
     Ok(EventInfoFilter {
         nf_instance_ids: json_string_array(&v, "nfInstanceIds"),
         nf_types: json_string_array(&v, "nfTypes"),
-        window: None,
+        period: None,
     })
 }
 
@@ -310,12 +310,21 @@ impl AnalyticsTargetPeriod {
         self.end <= now
     }
 
-    /// The sample-selection window a statistics request must be computed over.
+    /// The same period in Unix seconds.
     fn observation_window(&self) -> ObservationWindow {
         ObservationWindow::new(
             self.start.timestamp().max(0) as u64,
             self.end.timestamp().max(0) as u64,
         )
+    }
+
+    /// The same period for the analytics engine.
+    fn for_engine(&self, now: chrono::DateTime<chrono::Utc>) -> TargetPeriod {
+        if self.is_statistics(now) {
+            TargetPeriod::Statistics(self.observation_window())
+        } else {
+            TargetPeriod::Prediction(self.observation_window())
+        }
     }
 }
 
@@ -471,21 +480,16 @@ fn parse_analytics_target_period(
 /// cannot exist. Only tokens outside the `NwdafEvent` enum are 400
 /// `INVALID_ANALYTICS_TYPE`. The former non-spec `tgtUe` echo is removed.
 ///
-/// T5.4/issue #26 HONESTY NOTE: the analytics engine routes prediction and
-/// `confidence` through the active `ml_service::InferenceModel` (default: the
-/// OLS linear-regression baseline, whose confidence is the regression R²
-/// scaled to a Uinteger; the feature-gated `onnx-model` backend loads real
-/// linear model files — TS 23.288 §6.14).
-///
 /// Issue #171: `tgt-ue` and `ana-req` are now typed, validated and acted on
 /// instead of being bound to unused locals.
 ///
 /// - The reported `start`/`expiry` are a subset of the requested analytics target
 ///   period (`ana-req.startTs`/`endTs`/`offsetPeriod`), per NOTE 7 on
 ///   `AnalyticsData`, and default to `now`/`now + 3600 s` when none is requested.
-/// - A target period in the **past** is a request for statistics, so the samples
-///   are restricted to that period; if none falls inside it the answer is
-///   `500 UNAVAILABLE_DATA` rather than statistics from another period.
+/// - A target period in the **past** is a request for statistics over it; if no
+///   value is known for it the answer is `500 UNAVAILABLE_DATA`.
+/// - One in the **future** is a request for a prediction for it, which comes from
+///   the active model; if the model cannot predict that far the answer is 204.
 /// - A period starting in the past and ending in the future is
 ///   `400 BOTH_STAT_PRED_NOT_ALLOWED`.
 /// - `tgt-ue` scoping follows §4.3.2.2.2 for NF_LOAD (see the inline gate).
@@ -745,18 +749,10 @@ async fn analytics_info_answer(
         return SbiResponse::with_status(204);
     }
 
-    // A PAST target period is a request for statistics, which must be computed
-    // from that period's samples (NOTE 7 on `AnalyticsData`). A FUTURE one is a
-    // prediction, computed *from* past samples, so it is deliberately not
-    // windowed — restricting the input to the prediction interval would leave
-    // nothing to predict from.
-    let statistics_window = target_period
-        .filter(|p| p.is_statistics(now))
-        .map(|p| p.observation_window());
-    let filter = match statistics_window {
-        Some(window) => filter.with_window(window),
-        None => filter,
-    };
+    // A period in the past asks for statistics over it, one in the future for a
+    // prediction for it (NOTE 7 on `AnalyticsData`, #2886).
+    let mut filter = filter;
+    filter.period = target_period.map(|p| p.for_engine(now));
 
     // Lock order (nf-context-lock-deadlocks): context read → engine mutex.
     let infos = match ctx.read() {
@@ -774,11 +770,12 @@ async fn analytics_info_answer(
         // TS 29.520 §4.3.2.2.2: "If the statistics in the past are requested but
         // the necessary data to perform the service is unavailable, the NWDAF
         // shall reject the request with an HTTP 500 ... cause UNAVAILABLE_DATA."
-        // Only a PAST target period escalates: absent data with no period, or a
-        // future one, stays 204 ("the requested analytics data does not exist").
-        if let Some(window) = statistics_window {
+        // Only a past target period escalates: without a period, or for one that
+        // the model cannot predict, it stays 204 ("the requested analytics data
+        // does not exist").
+        if let Some(TargetPeriod::Statistics(window)) = filter.period {
             log::info!(
-                "AnalyticsInfo {}: no sample inside the requested statistics window \
+                "AnalyticsInfo {}: no load is known for the requested statistics period \
                  [{}, {}] → 500 UNAVAILABLE_DATA",
                 analytics_id.as_str(),
                 window.start,
@@ -1367,10 +1364,27 @@ fn parse_events_subscription(
         // TS 29.520 EventSubscription threshold source depends on the event:
         //  - SLICE_LOAD_LEVEL / NSI_LOAD_LEVEL use the scalar `loadLevelThreshold`.
         //  - NF_LOAD (and other NF-load events) use `nfLoadLvlThds[].nfLoadLevel`
-        //    (ThresholdLevel, §5.1.6.2.30), falling back to `nfCpuUsage`.
+        //    (ThresholdLevel, §5.1.6.2.30).
         // Issue #108: `nfLoadLvlThds` is a LIST of ThresholdLevel and a
         // THRESHOLD notification fires when ANY entry is crossed; only `[0]`
         // used to be read, so every additional threshold was inert.
+        //
+        // #2888: an entry without `nfLoadLevel` is a threshold on the CPU, memory
+        // or storage usage, which this NWDAF does not have. The event is reported
+        // as failed, since it could not report what was asked for.
+        if event == AnalyticsId::NfLoad
+            && es
+                .get("nfLoadLvlThds")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| a.iter().any(|t| t.get("nfLoadLevel").is_none()))
+        {
+            log::info!(
+                "NF_LOAD is subscribed to with a threshold on a value that is not collected; \
+                 reporting it in failEventReports"
+            );
+            unknown_events.push(event.as_str().to_string());
+            continue;
+        }
         let mut all_thresholds: Vec<u64> = match event {
             AnalyticsId::SliceLoadLevel | AnalyticsId::NsiLoadLevel => es
                 .get("loadLevelThreshold")
@@ -1382,11 +1396,7 @@ fn parse_events_subscription(
                 .and_then(|v| v.as_array())
                 .map(|a| {
                     a.iter()
-                        .filter_map(|t| {
-                            t.get("nfLoadLevel")
-                                .or_else(|| t.get("nfCpuUsage"))
-                                .and_then(|v| v.as_u64())
-                        })
+                        .filter_map(|t| t.get("nfLoadLevel").and_then(|v| v.as_u64()))
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -1506,7 +1516,7 @@ fn parse_events_subscription(
 /// `FailureEventInfo { event, failureCode }` (both mandatory per the yaml)
 /// per event this NWDAF cannot serve. Empty when every event is serviceable.
 ///
-/// Two distinct reasons land here, both `UNAVAILABLE_DATA`:
+/// Three distinct reasons land here, all `UNAVAILABLE_DATA`:
 ///
 /// - a **recognised** event with no collector in this build (not in
 ///   [`SUPPORTED_EVENTS`]);
@@ -1515,7 +1525,8 @@ fn parse_events_subscription(
 ///   `400 INVALID_ANALYTICS_TYPE`; they are now reported per-event, so a
 ///   consumer requesting a newer analytics type keeps the events it is entitled
 ///   to. The token is echoed back verbatim, since that is what the consumer
-///   asked for and `FailureEventInfo.event` is a free-form-capable `NwdafEvent`.
+///   asked for and `FailureEventInfo.event` is a free-form-capable `NwdafEvent`;
+/// - NF_LOAD with a threshold on a value that is not collected (#2888).
 fn fail_event_reports(sub: &AnalyticsSubscription) -> Vec<serde_json::Value> {
     sub.events
         .iter()
@@ -2553,19 +2564,22 @@ mod tests {
 
     /// Isolated context with NRF-style load samples ingested for one instance
     /// (G2-1: analytics data only ever comes from ingested NRF samples).
+    /// Each load held for a minute, the last one until now.
     fn ctx_with_loads(nf_type: &str, instance: &str, loads: &[u8]) -> Arc<RwLock<NwdafContext>> {
         let mut ctx = NwdafContext::new("nwdaf-handler-test".to_string());
         ctx.init(64);
         {
             let mut engine = ctx.lock_engine();
-            for &load in loads {
-                engine.ingest_nf_load(crate::analytics::NfLoadSample::now(
+            for (i, &load) in loads.iter().enumerate() {
+                let mut sample = crate::analytics::NfLoadSample::now(
                     nf_type,
                     instance,
                     f64::from(load) / 100.0,
                     0.0,
                     0,
-                ));
+                );
+                sample.timestamp -= 60 * (loads.len() - i) as u64;
+                engine.ingest_nf_load(sample);
             }
         }
         Arc::new(RwLock::new(ctx))
@@ -2856,8 +2870,8 @@ mod tests {
     /// from — the hardcoded `now`/`now + 3600 s` is gone.
     ///
     /// Two samples 10 and 5 minutes old carry loads 20 and 80. A period covering
-    /// only the older one must report `nfLoadLevelAverage` 20, and a period
-    /// covering both must report 50. Neither number is producible by the
+    /// only the older one must report `nfLoadLevelAverage` 20, and one in which each
+    /// held for five minutes must report 50. Neither number is producible by the
     /// whole-series computation the handler used to do, and `start`/`expiry` must
     /// equal what was asked for rather than `now`.
     #[tokio::test]
@@ -2905,7 +2919,7 @@ mod tests {
 
         // ── a wider past period covers both samples → average 50 ─────────────
         let wide_start = now - chrono::Duration::minutes(20);
-        let wide_end = now - chrono::Duration::minutes(1);
+        let wide_end = now;
         let uri = analytics_uri(&format!(
             "ana-req={}",
             qp(&json!({ "startTs": wide_start.to_rfc3339(), "endTs": wide_end.to_rfc3339() }))
@@ -2918,14 +2932,14 @@ mod tests {
             "a wider period must report the average of both samples"
         );
 
-        // ── no ana-req → the pre-#171 default window, both samples ────────────
+        // ── no ana-req → the last five minutes ────────────────────────────────
         let resp =
             handle_analytics_info_query_with_ctx(&ctx, &SbiRequest::get(analytics_uri(""))).await;
         assert_eq!(resp.status, 200);
         let body = body_json(&resp);
         assert_eq!(
             body["nfLoadLevelInfos"][0]["nfLoadLevelAverage"].as_u64(),
-            Some(50)
+            Some(80)
         );
         let default_expiry = chrono::DateTime::parse_from_rfc3339(body["expiry"].as_str().unwrap())
             .expect("RFC-3339")
@@ -2946,7 +2960,7 @@ mod tests {
         let now = chrono::Utc::now();
         let ctx = ctx_with_timed_loads(
             "amf-unavail-01",
-            &[((now - chrono::Duration::minutes(5)).timestamp() as u64, 40)],
+            &[((now - chrono::Duration::minutes(40)).timestamp() as u64, 40)],
         );
 
         // A past period that predates every sample → 500 UNAVAILABLE_DATA.
@@ -2987,6 +3001,18 @@ mod tests {
             resp.status, 200,
             "a future period must predict from past samples, not window them away"
         );
+        let info = body_json(&resp)["nfLoadLevelInfos"][0].clone();
+        assert_eq!(info["nfLoadLevelAverage"], 40);
+        assert!(info["confidence"].is_u64(), "a prediction has a confidence");
+
+        // One that ends further ahead than the samples go back cannot be
+        // predicted: 204.
+        let far = analytics_uri(&format!(
+            "ana-req={}",
+            qp(&json!({ "offsetPeriod": 60 * 50 }))
+        ));
+        let resp = handle_analytics_info_query_with_ctx(&ctx, &SbiRequest::get(&far)).await;
+        assert_eq!(resp.status, 204);
 
         // A future period with NO data anywhere stays 204, not 500: the spec ties
         // UNAVAILABLE_DATA to statistics in the past.
@@ -3059,10 +3085,13 @@ mod tests {
         let now = chrono::Utc::now();
         let ctx = ctx_with_timed_loads(
             "amf-offset-01",
-            &[((now - chrono::Duration::minutes(2)).timestamp() as u64, 60)],
+            &[
+                ((now - chrono::Duration::minutes(40)).timestamp() as u64, 20),
+                ((now - chrono::Duration::minutes(20)).timestamp() as u64, 60),
+            ],
         );
 
-        // −600 s: statistics over [now-600, now]; the sample is inside it.
+        // −600 s: statistics over [now-600, now], in which the load did not change.
         let uri = analytics_uri(&format!("ana-req={}", qp(&json!({ "offsetPeriod": -600 }))));
         let resp = handle_analytics_info_query_with_ctx(&ctx, &SbiRequest::get(&uri)).await;
         assert_eq!(resp.status, 200);
@@ -3079,18 +3108,16 @@ mod tests {
             "a negative offset ends the window at now (got {expiry})"
         );
 
-        // −60 s: the sample is 2 minutes old, so this past window is empty.
-        let uri = analytics_uri(&format!("ana-req={}", qp(&json!({ "offsetPeriod": -60 }))));
-        let resp = handle_analytics_info_query_with_ctx(&ctx, &SbiRequest::get(&uri)).await;
-        assert_eq!(
-            resp.status, 500,
-            "a negative offset naming a window with no sample is UNAVAILABLE_DATA"
-        );
+        assert!(body["nfLoadLevelInfos"][0].get("confidence").is_none());
 
-        // +1800 s: prediction from the past sample, validity ending now+1800.
+        // +1800 s: prediction from the past samples, validity ending now+1800. The
+        // load rises, so the value is above the last one.
         let uri = analytics_uri(&format!("ana-req={}", qp(&json!({ "offsetPeriod": 1800 }))));
         let resp = handle_analytics_info_query_with_ctx(&ctx, &SbiRequest::get(&uri)).await;
         assert_eq!(resp.status, 200);
+        let info = body_json(&resp)["nfLoadLevelInfos"][0].clone();
+        assert!(info["nfLoadLevelAverage"].as_u64() > Some(60), "{info}");
+        assert!(info["confidence"].is_u64());
         let expiry =
             chrono::DateTime::parse_from_rfc3339(body_json(&resp)["expiry"].as_str().unwrap())
                 .expect("RFC-3339")
@@ -4450,6 +4477,44 @@ mod tests {
             Some(55),
             "NF_LOAD threshold must be read from nfLoadLvlThds[].nfLoadLevel, not the absent `loadLevel` field"
         );
+    }
+
+    /// #2888: a threshold on a value that is not collected is not taken for a load
+    /// threshold and not dropped without notice; other events stay.
+    #[tokio::test]
+    async fn a_threshold_on_a_value_that_is_not_collected_fails_the_event() {
+        nwdaf_context_init("nwdaf-test".to_string(), 1024);
+        for thresholds in [
+            json!([{ "nfCpuUsage": 50 }]),
+            json!([{ "nfMemoryUsage": 50 }]),
+            json!([{ "nfStorageUsage": 50 }]),
+            json!([{ "nfLoadLevel": 70 }, { "nfCpuUsage": 50 }]),
+        ] {
+            let create = SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions")
+                .with_json_body(&json!({
+                    "notificationURI": "http://amf.example.org/notify",
+                    "eventSubscriptions": [
+                        { "event": "NF_LOAD", "notificationMethod": "THRESHOLD",
+                          "nfLoadLvlThds": thresholds },
+                        { "event": "NF_LOAD", "notificationMethod": "THRESHOLD",
+                          "nfLoadLvlThds": [{ "nfLoadLevel": 80, "nfCpuUsage": 60 }] },
+                    ]
+                }))
+                .expect("valid JSON body");
+            let resp = handle_subscription_create(&create).await;
+            assert_eq!(resp.status, 201);
+            let body = body_json(&resp);
+            assert_eq!(
+                body["failEventReports"],
+                json!([{ "event": "NF_LOAD", "failureCode": "UNAVAILABLE_DATA" }]),
+                "{thresholds}"
+            );
+            let id = body["subscriptionId"].as_str().expect("id").to_string();
+            let ctx = nwdaf_self();
+            let stored = ctx.read().unwrap().get_subscription(&id).expect("stored");
+            assert_eq!(stored.events.len(), 1);
+            assert_eq!(stored.events[0].load_level_thresholds(), vec![80]);
+        }
     }
 }
 

@@ -2445,7 +2445,7 @@ fn status_failure(what: &str, response: &SbiResponse) -> SbiError {
 
 /// The error for a peer's non-success `response` to the request `what`, with its
 /// status, its `cause` and its `Retry-After` (delta-seconds; an HTTP-date is not parsed).
-fn peer_status(what: &str, response: &SbiResponse) -> SbiError {
+pub(crate) fn peer_status(what: &str, response: &SbiResponse) -> SbiError {
     if response.is_bearer_refusal() {
         return token_refused(what, response);
     }
@@ -2974,11 +2974,18 @@ async fn update_sm_context_with_ue_n1(
 /// Sends POST /nsmf-pdusession/v1/sm-contexts/{ref}/release to SMF,
 /// which triggers PFCP Session Deletion to UPF.
 pub async fn call_smf_release_sm_context(smf: &DialledSmf, sm_context_ref: &str) -> SbiResult<()> {
-    log::info!("Calling SMF SM Context Release: ref={sm_context_ref}");
+    call_smf_release_sm_context_for(smf, sm_context_ref, "REL_DUE_TO_UE_REQUEST").await
+}
 
-    let body = serde_json::json!({
-        "cause": "REL_DUE_TO_UE_REQUEST"
-    });
+/// [`call_smf_release_sm_context`] with the `cause` of the release (TS 29.502 §6.1.6.3.8).
+pub async fn call_smf_release_sm_context_for(
+    smf: &DialledSmf,
+    sm_context_ref: &str,
+    cause: &str,
+) -> SbiResult<()> {
+    log::info!("Calling SMF SM Context Release: ref={sm_context_ref}, cause={cause}");
+
+    let body = serde_json::json!({ "cause": cause });
 
     let path = smf.path(sm_context_ref, "release");
     let response = send_sm_context_request(
@@ -4348,6 +4355,16 @@ pub fn determine_location_input(
     if let Some(priority) = request_pos_info.get("priority") {
         input["priority"] = priority.clone();
     }
+    // #3090, TS 23.273 §6.1.1 step 7: the service operation includes the "UE unaware
+    // indication".
+    if let Some(unaware) = request_pos_info.get("ueUnawareInd") {
+        input["ueUnawareInd"] = unaware.clone();
+    }
+    // #3089, the same step: "an indication if UE supports LPP". Not sent for a UE
+    // whose 5GMM capability is not known.
+    if let Some(lpp) = ue.gmm_capability.lpp {
+        input["ueLcsCap"] = serde_json::json!({ "lppSupport": lpp });
+    }
     // The Nlmf names are not read from a RequestPosInfo: no tagged release read them,
     // and TS 29.518 has its own members for what they mean. A GMLC that still sends
     // them gets a WARN here, once per request, so its QoS or shapes are not ignored
@@ -5152,8 +5169,8 @@ pub struct AmDataResponse {
     pub ue_ambr_uplink: Option<String>,
     /// Subscribed UE-AMBR downlink if present
     pub ue_ambr_downlink: Option<String>,
-    /// Subscribed S-NSSAIs (SST, optional SD)
-    pub nssai: Vec<(u8, Option<u32>)>,
+    /// The Subscribed S-NSSAIs, the default ones first (#2794)
+    pub nssai: Vec<crate::slice_selection::Subscribed>,
     /// GPSI — first well-formed entry of the `gpsis` array
     /// (TS 29.503 §5.2.2.2.1), or `None` when the subscription carries none.
     pub gpsi: Option<String>,
@@ -5286,16 +5303,7 @@ pub(crate) fn parse_am_data(json: &serde_json::Value, supi: &str) -> AmDataRespo
     out.ue_ambr_downlink = json["subscribedUeAmbr"]["downlink"]
         .as_str()
         .map(String::from);
-    if let Some(list) = json["nssai"]["defaultSingleNssais"].as_array() {
-        for s in list {
-            if let Some(sst) = s["sst"].as_u64() {
-                let sd = s["sd"]
-                    .as_str()
-                    .and_then(|h| u32::from_str_radix(h, 16).ok());
-                out.nssai.push((sst as u8, sd));
-            }
-        }
-    }
+    out.nssai = crate::slice_selection::subscribed_from_json(&json["nssai"]);
     // `gpsis` is an ARRAY (TS 29.503 §5.2.2.2.1) and a subscriber may hold
     // several external identities; the N11 `gpsi` member is singular, so the
     // first well-formed entry is taken. Entries that are not one of the two
@@ -8042,7 +8050,16 @@ mod tests {
             supi,
         );
         assert_eq!(full.ue_ambr_uplink.as_deref(), Some("1 Gbps"));
-        assert_eq!(full.nssai, vec![(1u8, Some(1u32))]);
+        assert_eq!(
+            full.nssai,
+            vec![crate::slice_selection::Subscribed {
+                s_nssai: crate::context::SNssai {
+                    sst: 1,
+                    sd: Some(1)
+                },
+                default: true,
+            }]
+        );
     }
 
     /// `Gpsi` is accepted only in one of its two NAMED TS 29.571 forms.
@@ -10659,6 +10676,26 @@ mod determine_location_input_tests {
             "correlationID",
         ] {
             assert!(input.get(member).is_none(), "{member}: {input}");
+        }
+    }
+
+    /// #3089, #3090: the LMF is told whether the UE supports LPP, when that is
+    /// known, and that the UE must not notice.
+    #[test]
+    fn the_lpp_capability_and_the_ue_unaware_indication_go_to_the_lmf() {
+        let mut ue = ue();
+        let input = determine_location_input(&ue, "imsi-001010000030890", &json!({}));
+        assert!(input.get("ueLcsCap").is_none(), "not known: {input}");
+        assert!(input.get("ueUnawareInd").is_none(), "{input}");
+        for lpp in [true, false] {
+            ue.gmm_capability.lpp = Some(lpp);
+            let input = determine_location_input(
+                &ue,
+                "imsi-001010000030890",
+                &json!({ "ueUnawareInd": true }),
+            );
+            assert_eq!(input["ueLcsCap"], json!({ "lppSupport": lpp }));
+            assert_eq!(input["ueUnawareInd"], true);
         }
     }
 

@@ -95,7 +95,7 @@ From the clap `Args` struct in `src/bins/nextgcore-udrd/src/main.rs`:
 | `--tls` | flag | off | Serve the SBI listener over TLS under the `dev` SBI profile (#1795; before it, the flag never reached the listener). Under `production` (the default) the listener serves mutually-authenticated TLS and requires a token whatever this says. |
 | `--tls-cert` | path | unset | TLS certificate file. |
 | `--tls-key` | path | unset | TLS private key file. |
-| `--state-file` | path | unset (but **set in the shipped Docker compose**, see below) | JSON snapshot file for the non-subscriber resource trees (exposure-data, application-data, smf-registrations, subs-to-notify, policy provisioning, amf-3gpp-access). Falls back to `NEXTGCORE_UDR_STATE_FILE`; empty strings are treated as unset. When neither is set the trees are in-memory only and lost on restart. |
+| `--state-file` | path | unset (but **set in the shipped Docker compose, Kubernetes manifests and Helm chart**, see below) | JSON snapshot file for the non-subscriber resource trees (exposure-data, application-data, smf-registrations, subs-to-notify, policy provisioning, amf-3gpp-access). Falls back to `NEXTGCORE_UDR_STATE_FILE`; empty strings are treated as unset. When neither is set the trees are in-memory only and lost on restart, and the UDR warns about it at start (#2965). |
 
 ## Behavior notes
 
@@ -128,11 +128,16 @@ Two things make enabling it safe rather than merely convenient:
 * snapshots are written atomically, fsynced and `0600` — this file is keyed by
   IMSI.
 
-**Kubernetes and Helm are not covered.** The `udr` manifest is a `Deployment` with
-no volume for this, so persistence there still needs a `PersistentVolumeClaim` plus
-`strategy: Recreate` (or conversion to a `StatefulSet`, as MongoDB uses). That is a
-storage-topology decision rather than a config line, so it is deliberately left
-out.
+## Durable state is on by default in Kubernetes and Helm
+
+`k8s/manifests/udr.yaml` and the Helm chart set the same file on a
+`PersistentVolumeClaim` (#2965), with one replica and `strategy: Recreate`, so that
+two pods never write one file. Where MongoDB has no persistent volume either
+(`EPHEMERAL_STORAGE=true` of `deploy-eks.sh`, `mongodb.persistence.enabled=false` of
+the chart), it is an `emptyDir`, which survives a restart of the container but not of
+the pod. The chart's `udr.durableState` values change or turn it off.
+
+Without a state file the UDR logs a warning at start that names what a restart loses.
 
 - **Environment variables**: `DB_URI` (MongoDB URI; read only when the YAML has no `db_uri` line), `NEXTGCORE_UDR_STATE_FILE` (state-file path; read only when `--state-file` is absent — the flag wins), `UDR_AM_DATA_WATCH_MS` (the am-data watch period in ms, default `5000`, `0` = off; #1775), `UDR_AM_DATA_WATCH_MAX_PER_PASS` (the most am-data subscriptions one pass serves, default `512`; #1775), and `OTEL_EXPORTER_OTLP_ENDPOINT` (OpenTelemetry OTLP exporter endpoint, default `http://jaeger:4317`).
 

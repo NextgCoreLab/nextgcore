@@ -605,7 +605,7 @@ async fn tokens_and_assertions_are_not_logged() {
         .iter()
         .map(|s| nextgcore_core::test_log::watch(s.as_str()))
         .collect();
-    let refusals = nextgcore_core::test_log::watch("request refused before discovery");
+    let refusals = nextgcore_core::test_log::watch("request refused, no access token requested");
 
     Net::bearer(&net.send("", with_cca(request(id, "AMF"), &good)).await);
     net.send("", with_cca(request(id, "AMF"), &expired)).await;

@@ -22,7 +22,7 @@
 //! and the SCP-consumed `3gpp-Sbi-Target-apiRoot` / `3gpp-Sbi-Discovery-*` /
 //! `3gpp-Sbi-Routing-Binding` headers are stripped before forwarding.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,11 +36,14 @@ use nextgcore_sbi::security::{SbiProfile, TlsPaths};
 use nextgcore_sbi::types::{NfType, UriScheme};
 use nextgcore_sbi::SbiError;
 
+use crate::access_token::consumer_token_serves;
 use crate::cache::BoundedCache;
-use crate::circuit_breaker::CircuitBreaker;
+use crate::circuit_breaker::{Admission, CircuitBreaker};
 use crate::consumer_identity::{identify, Consumer, Policy, Refusal};
+use crate::location::absolute_location;
 use crate::sbi_path::{
-    parse_search_result, rank_nf_service_endpoints, DiscoveryCache, EndpointSelectionError,
+    discovery_cache_key, parse_search_result, rank_nf_service_endpoints, DiscoveryCache,
+    EndpointSelectionError, NfInstanceCandidate, SelectedEndpoint,
 };
 
 /// Default upstream connect timeout (bounded per TS 29.500 §6.11 guidance).
@@ -275,16 +278,8 @@ fn normalize_binding(value: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// What a Model D forward needs for the producer's access token
-/// (TS 33.501 §13.4.1.3.2). Its presence means that the consumer's own
-/// `Authorization` is not passed on.
-#[derive(Clone)]
-struct DelegatedAuth {
-    /// `None` when the request names no service and no scope: no token is needed.
-    grant: Option<TokenGrant>,
-}
-
-/// The access token to request for the consumer.
+/// The access token to request for the consumer (TS 33.501 §13.4.1.3.2). It takes
+/// the place of an `Authorization` header the consumer sent.
 #[derive(Clone)]
 struct TokenGrant {
     /// The NF Service Consumer that sent the request, as established by
@@ -324,14 +319,6 @@ fn identity_refusal_response(refusal: &Refusal) -> SbiResponse {
             "ACCESS_TOKEN_DENIED",
         ),
     }
-}
-
-/// Remove any `Authorization` header (case-insensitive) from a forwardable
-/// header map. Used on the Model D path before the SCP attaches its own
-/// delegated OAuth2 token: the consumer's token (if any) was not scoped to the
-/// discovered producer, so it must not leak through.
-fn strip_authorization(headers: &mut HashMap<String, String>) {
-    headers.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
 }
 
 /// Map a `3gpp-Sbi-Discovery-target-nf-type` header value (e.g. `"UDM"`,
@@ -421,6 +408,72 @@ fn www_authenticate_is_bearer(response: &SbiResponse) -> bool {
         .unwrap_or(false)
 }
 
+/// True when a producer's answer says that the producer as a whole takes no more
+/// requests: 503, or 429 with a time to wait (TS 29.500 §6.4.2). Any other error is
+/// the answer to one request and says nothing about the next.
+pub(crate) fn shows_overload(response: &SbiResponse) -> bool {
+    match response.status {
+        503 => true,
+        429 => response.http.get_header("Retry-After").is_some(),
+        _ => false,
+    }
+}
+
+/// A request that a circuit breaker admitted. It ends with [`Self::record`]; when
+/// it is dropped before, as when the consumer goes away, a probe makes room for the
+/// next one.
+struct CircuitPermit {
+    breaker: Arc<Mutex<CircuitBreaker>>,
+    admission: Admission,
+    recorded: bool,
+}
+
+impl CircuitPermit {
+    fn record(mut self, success: bool) {
+        self.recorded = true;
+        self.breaker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .record(self.admission, success);
+    }
+}
+
+impl Drop for CircuitPermit {
+    fn drop(&mut self) {
+        if !self.recorded {
+            self.breaker
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .release(self.admission);
+        }
+    }
+}
+
+/// Whether an error says that the resource moved to the producer that answered
+/// (`context-transferred=true`, TS 29.500 §5.2.3.3.8).
+fn context_transferred(response: &SbiResponse) -> bool {
+    response
+        .http
+        .get_header(custom_header::RESPONSE_INFO)
+        .is_some_and(|info| {
+            info.split([';', ',']).any(|parameter| {
+                parameter.split_once('=').is_some_and(|(name, value)| {
+                    name.trim().eq_ignore_ascii_case("context-transferred")
+                        && value.trim().eq_ignore_ascii_case("true")
+                })
+            })
+        })
+}
+
+/// The listener of the SCP hands over request bodies as they came: the SCP sends
+/// them on and reads none (TS 29.500 §6.10.2.4).
+pub fn unread_request_bodies(
+    mut config: nextgcore_sbi::server::SbiServerConfig,
+) -> nextgcore_sbi::server::SbiServerConfig {
+    config.raw_body = true;
+    config
+}
+
 /// Parse a `3gpp-Sbi-Max-Forward-Hops` value (TS 29.500 §5.2.3.2.14), e.g.
 /// `5; nodetype=scp`, into `(hop_count, nodetype)`. Returns `None` when the
 /// leading hop count is not a number.
@@ -438,32 +491,22 @@ fn parse_max_forward_hops(value: &str) -> Option<(u32, Option<String>)> {
     Some((count, nodetype))
 }
 
-/// Map a received `3gpp-Sbi-Discovery-<x>` header name to its nnrf-disc query
-/// parameter name `<x>` (TS 29.500 §6.10.3.2 ↔ TS 29.510 §6.2.3.2.3). Returns
-/// `None` for non-discovery headers and for the factors handled out-of-band
-/// (`target-nf-type` / `requester-nf-type` are added explicitly; `hnrf-uri`
-/// selects the queried NRF and is not an nnrf-disc parameter). The generic
-/// prefix-strip covers every other factor (guami, tai, snssais, dnn,
-/// target/requester-plmn-list, requester-features, target-nf-instance-id,
-/// requester-nf-instance-id, service-names, target-nf-set-id, nsi, …).
-fn nnrf_disc_param_from_discovery_header(name: &str) -> Option<String> {
-    let prefix = discovery_header::PREFIX;
-    let is_disc = name
-        .get(..prefix.len())
-        .is_some_and(|p| p.eq_ignore_ascii_case(prefix));
-    if !is_disc {
-        return None;
-    }
-    let param = name[prefix.len()..].to_ascii_lowercase();
-    if param.is_empty()
-        || matches!(
-            param.as_str(),
-            "target-nf-type" | "requester-nf-type" | "hnrf-uri"
-        )
-    {
-        return None;
-    }
-    Some(param)
+/// `<x>` of a `3gpp-Sbi-Discovery-<x>` header name, in lower case: the name of the
+/// nnrf-disc query parameter it stands for (TS 29.500 §6.10.3.2, TS 29.510
+/// §6.2.3.2.3). `None` for any other header.
+fn discovery_factor(header: &str) -> Option<String> {
+    let prefix = header.get(..discovery_header::PREFIX.len())?;
+    let factor = &header[prefix.len()..];
+    (prefix.eq_ignore_ascii_case(discovery_header::PREFIX) && !factor.is_empty())
+        .then(|| factor.to_ascii_lowercase())
+}
+
+/// Every discovery factor of a request, by nnrf-disc parameter name.
+fn discovery_factors(http: &SbiHttpMessage) -> BTreeMap<String, String> {
+    http.headers
+        .iter()
+        .filter_map(|(name, value)| Some((discovery_factor(name)?, value.trim().to_string())))
+        .collect()
 }
 
 /// Build a `3gpp-Sbi-Producer-Id` value in the TS 29.500 §5.2.3.2.8 ABNF form
@@ -527,6 +570,23 @@ struct DiscoveredProducer {
     nf_instance_id: String,
     nf_set_id: Option<String>,
     nf_group_id: Option<String>,
+}
+
+impl From<SelectedEndpoint<'_>> for DiscoveredProducer {
+    fn from(selected: SelectedEndpoint<'_>) -> Self {
+        let service = selected.service;
+        Self {
+            target: ApiRoot {
+                scheme: service.scheme,
+                host: service.host.clone(),
+                port: service.port,
+                prefix: service.prefix.clone(),
+            },
+            nf_instance_id: selected.candidate.nf_instance_id.clone(),
+            nf_set_id: selected.candidate.nf_set_ids.first().cloned(),
+            nf_group_id: selected.candidate.nf_group_id.clone(),
+        }
+    }
 }
 
 /// The producer delegated discovery selected, plus the ordered alternates the SCP
@@ -880,28 +940,6 @@ fn endpoint_selection_error_response(
     }
 }
 
-/// Build the discovery-cache discriminator from the routing-relevant
-/// 3gpp-Sbi-Discovery-* factors (TS 29.500 §6.10.3.2 / §6.10.3.4 NOTE 2):
-/// S-NSSAI, DNN, GUAMI, TAI, target-PLMN-list and target-NF-instance-id.
-/// Requests differing in any of these must not share a cached producer set, so
-/// their values (empty when absent) are folded into the cache key. The unit
-/// separator (0x1F) cannot appear in an HTTP header value, so it is an
-/// unambiguous field delimiter.
-fn discovery_cache_discriminator(http: &SbiHttpMessage) -> String {
-    [
-        discovery_header::SNSSAIS,
-        discovery_header::DNN,
-        discovery_header::GUAMI,
-        discovery_header::TAI,
-        discovery_header::TARGET_PLMN_LIST,
-        discovery_header::TARGET_NF_INSTANCE_ID,
-    ]
-    .iter()
-    .map(|h| http.get_header(h).map(String::as_str).unwrap_or(""))
-    .collect::<Vec<_>>()
-    .join("\u{1f}")
-}
-
 /// Map a delegated OAuth2 access-token acquisition failure to the mandated
 /// SCP ProblemDetails (TS 29.500 §6.10.11.2.2 / §6.10.11.2.2A):
 ///
@@ -1073,24 +1111,16 @@ impl ScpProxy {
         cb
     }
 
-    /// Whether the circuit for `target_key` admits a request. In Open this
-    /// transitions to HalfOpen once the open timeout has elapsed. The breaker
-    /// lock is taken and released here — never held across the forward await.
-    fn circuit_allows(&self, target_key: &str) -> bool {
-        let cb = self.circuit_breaker_for(target_key);
-        let mut guard = cb.lock().unwrap_or_else(|p| p.into_inner());
-        guard.allow_request()
-    }
-
-    /// Record the outcome of a forward against `target_key`'s circuit breaker.
-    fn circuit_record(&self, target_key: &str, success: bool) {
-        let cb = self.circuit_breaker_for(target_key);
-        let mut guard = cb.lock().unwrap_or_else(|p| p.into_inner());
-        if success {
-            guard.record_success();
-        } else {
-            guard.record_failure();
-        }
+    /// Leave to send a request to `target_key`, or `None` when its circuit is open.
+    /// The breaker lock is never held across the forward await.
+    fn circuit_permit(&self, target_key: &str) -> Option<CircuitPermit> {
+        let breaker = self.circuit_breaker_for(target_key);
+        let admission = breaker.lock().unwrap_or_else(|p| p.into_inner()).admit()?;
+        Some(CircuitPermit {
+            breaker,
+            admission,
+            recorded: false,
+        })
     }
 
     /// The SCP's own `Via`/`Server` identity token `SCP-<own-fqdn>`
@@ -1288,6 +1318,8 @@ impl ScpProxy {
         let mut config = SbiClientConfig::new(target.host.clone(), target.port)
             .with_connect_timeout(self.config.connect_timeout)
             .with_request_timeout(self.config.request_timeout);
+        // The consumer gets the body as the producer sent it.
+        config.raw_body = true;
         if !self.config.sbi_profile.is_production() {
             config.scheme = target.scheme;
             return config;
@@ -1317,55 +1349,68 @@ impl ScpProxy {
         client
     }
 
-    /// What the producer's access token needs, for a Model D request.
+    /// The access token to request for a request to a producer, whichever way the
+    /// producer was found (TS 29.500 §6.10.11.2.1).
+    ///
+    /// `Ok(None)` when the SCP requests none, and an `Authorization` header goes on
+    /// as received: the consumer's token serves, this SCP has no NRF, or the request
+    /// does not have what a consumer adds for the SCP to request one (the target and
+    /// requester NF types).
     ///
     /// The token is always requested for the consumer that sent the request, never
-    /// for the SCP, so the consumer must be established first: `Err` is the
-    /// refusal to answer with, before the NRF or a producer is asked anything.
-    /// `Ok(None)` when the SCP requests no token: it has no NRF, the target NF
-    /// type is unknown, or a mandatory discovery header is missing, which
-    /// [`Self::discover`] answers.
-    fn delegated_auth(&self, request: &SbiRequest) -> Result<Option<DelegatedAuth>, Refusal> {
-        let target_nf_type = request
-            .http
-            .get_header(discovery_header::TARGET_NF_TYPE)
-            .and_then(|t| nf_type_from_str(t));
-        let (Some(_), Some(target_nf_type), Some(_)) = (
-            self.oauth2.as_ref(),
-            target_nf_type,
-            request.http.get_header(discovery_header::REQUESTER_NF_TYPE),
-        ) else {
-            return Ok(None);
-        };
-
-        let scope = request
-            .http
-            .get_header(custom_header::ACCESS_SCOPE)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| delegated_token_scope(request));
-        if scope.is_empty() {
-            return Ok(Some(DelegatedAuth { grant: None }));
-        }
-
+    /// for the SCP, so the consumer must be established first: `Err` is the refusal
+    /// to answer with, before the NRF or a producer is asked anything.
+    fn token_grant(&self, request: &SbiRequest) -> Result<Option<TokenGrant>, Refusal> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(u64::MAX);
+        if self.oauth2.is_none() || consumer_token_serves(request, now) {
+            return Ok(None);
+        }
+
+        let access_scope = request
+            .http
+            .get_header(custom_header::ACCESS_SCOPE)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let nf_type = |header| request.http.get_header(header).map(String::as_str);
+        let (target, requester) = (
+            nf_type(discovery_header::TARGET_NF_TYPE).and_then(nf_type_from_str),
+            nf_type(discovery_header::REQUESTER_NF_TYPE),
+        );
+        let (Some(target_nf_type), Some(_)) = (target, requester) else {
+            // With a scope the consumer asks for a token, which needs both headers.
+            // A token that it sent may still do for the producer.
+            if access_scope.is_some() && request.http.get_header("Authorization").is_none() {
+                return Err(Refusal::MissingInfo {
+                    header: match target {
+                        None => discovery_header::TARGET_NF_TYPE,
+                        Some(_) => discovery_header::REQUESTER_NF_TYPE,
+                    },
+                    reason: "required to request an access token for the consumer",
+                });
+            }
+            return Ok(None);
+        };
+
+        let scope = access_scope.unwrap_or_else(|| delegated_token_scope(request));
+        if scope.is_empty() {
+            return Ok(None);
+        }
+
         let policy = Policy {
             production: self.config.sbi_profile.is_production(),
             cca_trust_anchors: self.config.cca_trust_anchors.as_deref(),
         };
         match identify(request, policy, now) {
-            Ok(consumer) => Ok(Some(DelegatedAuth {
-                grant: Some(TokenGrant {
-                    consumer,
-                    target_nf_type,
-                    scope,
-                }),
+            Ok(consumer) => Ok(Some(TokenGrant {
+                consumer,
+                target_nf_type,
+                scope,
             })),
             Err(refusal) => {
-                log::warn!("SCP Model D: request refused before discovery: {refusal:?}");
+                log::warn!("SCP: request refused, no access token requested: {refusal:?}");
                 Err(refusal)
             }
         }
@@ -1554,90 +1599,53 @@ impl ScpProxy {
     /// so a forward that never reached the selected one can fail over instead of
     /// discarding a candidate set the SCP already holds.
     async fn discover(&self, request: &SbiRequest) -> Result<DiscoveryOutcome, SbiResponse> {
-        let target_nf_type = request
-            .http
-            .get_header(discovery_header::TARGET_NF_TYPE)
-            .cloned()
-            .ok_or_else(|| {
-                problem_response(
+        let factors = discovery_factors(&request.http);
+        for factor in ["target-nf-type", "requester-nf-type"] {
+            if factors.get(factor).is_none_or(|value| value.is_empty()) {
+                return Err(problem_response(
                     400,
                     "Bad Request",
-                    "3gpp-Sbi-Discovery-target-nf-type header is required for delegated discovery",
+                    &format!(
+                        "{}{factor} header is required for delegated discovery",
+                        discovery_header::PREFIX
+                    ),
                     "MANDATORY_IE_MISSING",
-                )
-            })?;
-        let requester_nf_type = request
-            .http
-            .get_header(discovery_header::REQUESTER_NF_TYPE)
-            .cloned()
-            .ok_or_else(|| {
-                problem_response(
-                    400,
-                    "Bad Request",
-                    "3gpp-Sbi-Discovery-requester-nf-type header is required for delegated discovery",
-                    "MANDATORY_IE_MISSING",
-                )
-            })?;
+                ));
+            }
+        }
 
-        // scpd-08: serve un-expired SearchResults from the per-instance cache,
-        // keyed on (target-nf-type, service-names, discriminator) without
-        // re-querying the NRF. The discriminator folds in every routing-relevant
-        // Discovery-* factor (TS 29.500 §6.10.3.2 / §6.10.3.4 NOTE 2) so a
-        // different slice / DNN / area / pinned instance never reuses another
-        // request's cached producer set.
-        let service_key = request
-            .http
-            .get_header(discovery_header::SERVICE_NAMES)
-            .cloned()
-            .unwrap_or_default();
-        let cache_discriminator = discovery_cache_discriminator(&request.http);
+        // Every factor is in the key, those that name the requester included: the
+        // NRF applies the access lists of the producers to them (TS 29.500
+        // §6.10.3.4 NOTE 2, TS 29.510 §5.3.2.2.2).
+        let cache_key = discovery_cache_key(&factors);
 
-        // scpd-#207: the endpoint is selected by matching the requested service
-        // name AND the API major version in the URI, and taken from the matching
-        // `NFService` (TS 29.510 §6.2.6.2) — not from `nfServices[0]`.
+        // The endpoint is the one of the service and API version in the request URI
+        // (TS 29.510 §6.2.6.2).
         let (requested_service, requested_version) = requested_service_and_version(request);
-        if let Some(cached) =
-            self.discovery_cache
-                .get(&target_nf_type, &service_key, &cache_discriminator)
-        {
-            if let Ok(ranked) = rank_nf_service_endpoints(
-                &cached,
+        let select = |candidates: &[NfInstanceCandidate]| {
+            rank_nf_service_endpoints(
+                candidates,
                 requested_service.as_deref(),
                 requested_version.as_deref(),
-            ) {
-                // scpd-#209: the cached set supplies alternates too, so a producer
-                // that restarted since the SearchResult was cached is exactly the
-                // case failover exists for.
-                //
-                // scpd-#208: nf_set_id / nf_group_id come off the CANDIDATE, so
-                // this arm and the fresh-query arm below build an identical
-                // DiscoveredProducer. They used to differ — the fresh path read
-                // them from the raw SearchResult and this one had nothing to read,
-                // so it hardcoded None and the consumer's Producer-Id silently
-                // lost its `nfset=` on every cache hit.
-                let mut producers = ranked.into_iter().map(|selected| DiscoveredProducer {
-                    target: ApiRoot {
-                        scheme: selected.scheme,
-                        host: selected.candidate.host.clone(),
-                        port: selected.port,
-                        prefix: selected.prefix,
-                    },
-                    nf_instance_id: selected.candidate.nf_instance_id.clone(),
-                    nf_set_id: selected.candidate.nf_set_id.clone(),
-                    nf_group_id: selected.candidate.nf_group_id.clone(),
-                });
-                if let Some(primary) = producers.next() {
-                    return Ok(DiscoveryOutcome {
-                        primary,
-                        alternates: producers.collect(),
-                    });
-                }
-            }
-            // A cached set that cannot serve THIS request falls through to a
-            // fresh NRF query rather than erroring from stale data: the cache TTL
-            // is the SearchResult's `validityPeriod` (up to an hour), and a
-            // producer offering the requested service/version may have registered
-            // since. The error, if any, is then raised against current data.
+            )
+            .and_then(|ranked| {
+                let mut producers = ranked.into_iter().map(DiscoveredProducer::from);
+                Ok(DiscoveryOutcome {
+                    primary: producers
+                        .next()
+                        .ok_or(EndpointSelectionError::NoCandidate)?,
+                    alternates: producers.collect(),
+                })
+            })
+        };
+        // A cached set that cannot serve THIS request goes on to a new query: a
+        // producer with the requested service or version may have registered since.
+        if let Some(outcome) = self
+            .discovery_cache
+            .get(&cache_key)
+            .and_then(|cached| select(&cached).ok())
+        {
+            return Ok(outcome);
         }
 
         let nrf_uri = self.config.nrf_uri.as_deref().ok_or_else(|| {
@@ -1657,15 +1665,11 @@ impl ScpProxy {
             )
         })?;
 
-        let mut disc = SbiRequest::get(format!("{}/nnrf-disc/v1/nf-instances", nrf.prefix))
-            .with_param("target-nf-type", target_nf_type.clone())
-            .with_param("requester-nf-type", requester_nf_type);
-        // scpd-06: forward every other 3gpp-Sbi-Discovery-* factor the consumer
-        // conveyed as its corresponding nnrf-disc query parameter
-        // (TS 29.500 §6.10.3.2 ↔ TS 29.510 §6.2.3.2.3).
-        for (name, value) in &request.http.headers {
-            if let Some(param) = nnrf_disc_param_from_discovery_header(name) {
-                disc = disc.with_param(param, value.clone());
+        let mut disc = SbiRequest::get(format!("{}/nnrf-disc/v1/nf-instances", nrf.prefix));
+        for (name, value) in factors {
+            // `hnrf-uri` names an NRF; it is no nnrf-disc parameter.
+            if name != "hnrf-uri" {
+                disc = disc.with_param(name, value);
             }
         }
 
@@ -1705,62 +1709,16 @@ impl ScpProxy {
                 .get("validityPeriod")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(3600);
-            self.discovery_cache.put(
-                &target_nf_type,
-                &service_key,
-                &cache_discriminator,
-                candidates.clone(),
-                Duration::from_secs(validity),
-            );
+            self.discovery_cache
+                .put(cache_key, candidates.clone(), Duration::from_secs(validity));
         }
 
-        // scpd-#209: the whole ranked set, not just the head. Every entry is
-        // resolved here so the failover path holds no reference back into the
-        // SearchResult.
-        let ranked = rank_nf_service_endpoints(
-            &candidates,
-            requested_service.as_deref(),
-            requested_version.as_deref(),
-        )
-        .map_err(|e| {
+        select(&candidates).map_err(|e| {
             endpoint_selection_error_response(
                 e,
                 requested_service.as_deref(),
                 requested_version.as_deref(),
             )
-        })?;
-
-        let mut producers = ranked.into_iter().map(|selected| {
-            // Build the producer ApiRoot from the NF profile fields parsed out of
-            // the SearchResult: scheme, port and prefix come from the MATCHED
-            // `nfServices` entry (scpd-#207); host is ipv4→fqdn→ipv6(bracketed).
-            // `client_for` already honours the scheme field, so
-            // an `https` producer is now contacted over TLS automatically.
-            DiscoveredProducer {
-                target: ApiRoot {
-                    scheme: selected.scheme,
-                    host: selected.candidate.host.clone(),
-                    port: selected.port,
-                    prefix: selected.prefix,
-                },
-                nf_instance_id: selected.candidate.nf_instance_id.clone(),
-                // scpd-02/scpd-12/#208: each producer's own set id / group id,
-                // parsed onto the candidate so a CACHE HIT reports the same
-                // identifiers as the miss that populated it.
-                nf_set_id: selected.candidate.nf_set_id.clone(),
-                nf_group_id: selected.candidate.nf_group_id.clone(),
-            }
-        });
-        let primary = producers.next().ok_or_else(|| {
-            endpoint_selection_error_response(
-                EndpointSelectionError::NoCandidate,
-                requested_service.as_deref(),
-                requested_version.as_deref(),
-            )
-        })?;
-        Ok(DiscoveryOutcome {
-            primary,
-            alternates: producers.collect(),
         })
     }
 
@@ -1771,17 +1729,14 @@ impl ScpProxy {
     /// ProblemDetails bodies reach the consumer unmodified. Only transport
     /// failures synthesize a 502/504 at the SCP.
     ///
-    /// `delegated_nf_type` is `Some` only on the Model D (delegated discovery)
-    /// path: the SCP then acts as the consumer's delegate and acquires a valid
-    /// OAuth2 access token for the discovered producer (TS 33.501 §13). Model C
-    /// and binding-stickiness forwarding leave any `Authorization` header
-    /// untouched (the consumer remains the OAuth2 client).
+    /// With a `grant` the SCP requests the access token for the producer (TS 33.501
+    /// §13.4.1.3.2). Without one an `Authorization` header goes on as received.
     async fn forward(
         &self,
         request: &SbiRequest,
         target: &ApiRoot,
         relay: RelayContext<'_>,
-        delegated: Option<DelegatedAuth>,
+        grant: Option<TokenGrant>,
     ) -> SbiResponse {
         // #1868: a pinned target (Model C Target-apiRoot, a callback URI, a learnt
         // binding) is the consumer's or producer's choice, so naming an `http`
@@ -1795,7 +1750,7 @@ impl ScpProxy {
             );
             return self.stamp_server(cleartext_target_response(&target.to_uri()));
         }
-        match self.forward_once(request, target, relay, delegated).await {
+        match self.forward_once(request, target, relay, grant).await {
             ForwardOutcome::Answered(response) | ForwardOutcome::Final(response) => response,
             // A single pinned target has no alternates, so "undeliverable" is the
             // final answer here and keeps its pre-#209 mapping exactly.
@@ -1822,49 +1777,48 @@ impl ScpProxy {
         }
     }
 
-    /// scpd-#208: on a 2xx carrying a **relative** `Location` after the SCP
-    /// retargeted the request, convey the producer's apiRoot in
-    /// `3gpp-Sbi-Target-apiRoot` (TS 29.500 §6.10.4).
+    /// Tell the consumer where the producer is that the SCP chose (TS 29.500
+    /// §6.10.4), so that its next request about the resource gets there.
     ///
-    /// **§6.10.4 permits either adding `3gpp-Sbi-Target-apiRoot` or absolutising
-    /// the `Location`. This SCP adds the header**, for three reasons:
+    /// - A relative `Location` becomes an absolute URI at the producer. The consumer
+    ///   would resolve it against the SCP. `3gpp-Sbi-Target-apiRoot` goes with it,
+    ///   for a consumer that keeps the address and the path apart.
+    /// - Without a `Location`, `3gpp-Sbi-Target-apiRoot` alone says it: on a 2xx, and
+    ///   on an error that comes with a transferred context.
     ///
-    /// 1. It is **additive**. Absolutising rewrites a header the producer set,
-    ///    destroying what it said; adding leaves the producer's `Location` intact
-    ///    so a consumer that does not understand the fix-up is no worse off.
-    /// 2. It keeps the follow-up request flowing **through the SCP**. An absolute
-    ///    `Location` pointing at the producer invites the consumer to address it
-    ///    directly, which silently abandons the binding stickiness, producer
-    ///    selection and delegated token acquisition the SCP exists to provide.
-    /// 3. It round-trips through code that already exists: `route()` reads
-    ///    `3gpp-Sbi-Target-apiRoot` on a request, so a consumer echoing this value
-    ///    back with the relative `Location` path takes the Model C path to the
-    ///    same producer with no new handling. That is testable end to end, which
-    ///    an absolute `Location` is not — nothing in this tree would consume it.
-    ///
-    /// Narrow by design: an **absolute** `Location` is already addressable, so it
-    /// is left alone rather than annotated, and a 2xx with no `Location` gets
-    /// nothing because there is no resource URI to follow up on.
-    fn add_target_apiroot_for_location(&self, relayed: &mut SbiResponse, target: &ApiRoot) {
-        let Some(location) = relayed.http.get_header("Location") else {
-            return;
+    /// An absolute `Location` says it already. The header of an SCP behind this one
+    /// stays, as that SCP chose last.
+    fn report_changed_target(
+        &self,
+        relayed: &mut SbiResponse,
+        target: &ApiRoot,
+        sent: &SbiRequest,
+    ) {
+        let success = (200..=299).contains(&relayed.status);
+        let location = relayed.http.get_header("Location").cloned();
+        let names_target = match location {
+            Some(location) => {
+                let absolute = (200..=399)
+                    .contains(&relayed.status)
+                    .then(|| absolute_location(&location, target, &sent.header.uri))
+                    .flatten();
+                if let Some(absolute) = &absolute {
+                    relayed.http.set_header("Location", absolute.clone());
+                }
+                success && absolute.is_some()
+            }
+            None => success || (relayed.status >= 400 && context_transferred(relayed)),
         };
-        let location = location.trim();
-        if location.is_empty()
-            || location.starts_with("http://")
-            || location.starts_with("https://")
+        if names_target
+            && relayed
+                .http
+                .get_header(custom_header::TARGET_APIROOT)
+                .is_none()
         {
-            return;
+            relayed
+                .http
+                .set_header(custom_header::TARGET_APIROOT, target.to_uri());
         }
-        let api_root = target.to_uri();
-        log::debug!(
-            "SCP relay: relative Location {location} after retargeting; conveying producer \
-             apiRoot {api_root} in {}",
-            custom_header::TARGET_APIROOT
-        );
-        relayed
-            .http
-            .set_header(custom_header::TARGET_APIROOT, api_root);
     }
 
     /// Forward to exactly **one** producer, reporting whether the request was
@@ -1875,7 +1829,7 @@ impl ScpProxy {
         request: &SbiRequest,
         target: &ApiRoot,
         relay: RelayContext<'_>,
-        delegated: Option<DelegatedAuth>,
+        grant: Option<TokenGrant>,
     ) -> ForwardOutcome {
         // scpd-#102: consult this producer's circuit breaker before forwarding.
         // An Open circuit short-circuits without contacting the producer, so a
@@ -1904,13 +1858,12 @@ impl ScpProxy {
             });
         }
 
-        let target_key = target.authority_key();
-        if !self.circuit_allows(&target_key) {
+        let Some(permit) = self.circuit_permit(&target.authority_key()) else {
             return ForwardOutcome::Undeliverable(Undeliverable {
                 target: target.to_uri(),
                 error: None,
             });
-        }
+        };
 
         let mut fwd = SbiRequest::default();
         fwd.header.method = request.header.method.clone();
@@ -1929,6 +1882,7 @@ impl ScpProxy {
         }
         fwd.http.content = request.http.content.clone();
         fwd.http.parts = request.http.parts.clone();
+        fwd.http.binary_content = request.http.binary_content.clone();
 
         // scpd-04: loop protection — decrement an scp-typed Max-Forward-Hops and
         // insert this SCP's Via on the forwarded request (TS 29.500 §6.10.10).
@@ -1945,10 +1899,7 @@ impl ScpProxy {
             );
         }
 
-        // Model D: drop whatever Authorization the consumer sent. The SCP attaches
-        // the token for this producer itself, below.
-        let client = if delegated.is_some() {
-            strip_authorization(&mut fwd.http.headers);
+        let client = if grant.is_some() {
             self.client_for_delegated(target)
         } else {
             self.client_for(target)
@@ -1962,16 +1913,11 @@ impl ScpProxy {
             .headers
             .retain(|k, _| !k.eq_ignore_ascii_case(custom_header::CLIENT_CREDENTIALS));
 
-        // scpd: on the Model D delegated path the SCP must obtain a valid OAuth2
-        // access token for the producer *before* forwarding (TS 33.501 §13). If
-        // the token cannot be acquired — the NRF rejects the Access Token Request
-        // or is unreachable — surface the mandated 400 MISSING_ACCESS_TOKEN_INFO /
-        // 403 ACCESS_TOKEN_DENIED ProblemDetails instead of silently forwarding
-        // tokenless (TS 29.500 §6.10.11.2.2 / §6.10.11.2.2A).
-        //
-        // The token is always the consumer's (#101). `client` never attaches one of
-        // its own, so a request leaves with this token or with none.
-        let grant = delegated.as_ref().and_then(|d| d.grant.as_ref());
+        // The token must be there *before* the request is forwarded: without one the
+        // consumer gets 400 MISSING_ACCESS_TOKEN_INFO or 403 ACCESS_TOKEN_DENIED
+        // (TS 29.500 §6.10.11.2.2 / §6.10.11.2.2A). It is always the consumer's
+        // (#101): `client` never attaches one of its own.
+        let grant = grant.as_ref();
 
         // scpd-07: keep a pristine (pre-token) copy for a single refresh-and-
         // retry on a delegated 401/403 Bearer challenge. Cloned BEFORE the
@@ -2001,7 +1947,7 @@ impl ScpProxy {
             Err(e) => {
                 // scpd-#102: a transport failure (connect refused / timeout) is
                 // a circuit failure.
-                self.circuit_record(&target_key, false);
+                permit.record(false);
                 // scpd-#209: only a provably-undelivered failure may be replayed
                 // on another producer; see `is_provably_undelivered`.
                 return if is_provably_undelivered(&e) {
@@ -2017,7 +1963,7 @@ impl ScpProxy {
             }
         };
 
-        // scpd-07: on a delegated forward that the producer rejects with
+        // scpd-07: when the producer rejects the token of this SCP with
         // 401/403 + a Bearer `WWW-Authenticate`, the cached token was refused —
         // invalidate it, mint a fresh one, and retry exactly once
         // (TS 29.500 §6.10.11.2.3). If it still fails, the response is relayed.
@@ -2046,7 +1992,7 @@ impl ScpProxy {
                         }
                     }
                     Err(_) => log::warn!(
-                        "SCP Model D: no fresh access token after the producer refused the last \
+                        "SCP: no fresh access token after the producer refused the last \
                          one; relaying the producer's answer"
                     ),
                 }
@@ -2054,9 +2000,7 @@ impl ScpProxy {
         }
 
         // scpd-#102: record the forward outcome against the circuit breaker.
-        // A producer 5xx counts as a failure (the backend is unhealthy); a 4xx
-        // is a client error, so the producer is up and it counts as a success.
-        self.circuit_record(&target_key, upstream.status < 500);
+        permit.record(!shows_overload(&upstream));
 
         // §6.12: learn the producer's Binding for later Routing-Binding
         // stickiness, and still relay the header to the consumer.
@@ -2068,6 +2012,7 @@ impl ScpProxy {
         relayed.http.headers = relayable_response_headers(&upstream.http.headers);
         relayed.http.content = upstream.http.content.clone();
         relayed.http.parts = upstream.http.parts.clone();
+        relayed.http.binary_content = upstream.http.binary_content.clone();
 
         // scpd-02/scpd-12: tell the consumer which producer the SCP (re)selected,
         // in `nfinst=<uuid>[; nfset=<set>]` ABNF form, plus its NF group id —
@@ -2100,16 +2045,9 @@ impl ScpProxy {
                     .http
                     .set_header(custom_header::TARGET_NF_GROUP_ID, g);
             }
-
-            // scpd-#208: after retargeting, a RELATIVE `Location` is unusable by
-            // the consumer — it names a resource without naming the producer that
-            // holds it, and the consumer never chose that producer. TS 29.500
-            // §6.10.4 allows either absolutising the `Location` or adding
-            // `3gpp-Sbi-Target-apiRoot`; see `add_target_apiroot_for_location`
-            // for which this SCP emits and why.
-            if relay.retargeted {
-                self.add_target_apiroot_for_location(&mut relayed, target);
-            }
+        }
+        if relay.retargeted {
+            self.report_changed_target(&mut relayed, target, request);
         }
 
         // scpd-03: a relayed producer error (4xx/5xx) carries this SCP's Via
@@ -2137,7 +2075,7 @@ impl ScpProxy {
         &self,
         request: &SbiRequest,
         outcome: DiscoveryOutcome,
-        delegated: Option<DelegatedAuth>,
+        grant: Option<TokenGrant>,
     ) -> SbiResponse {
         let max_attempts = self.config.max_producer_attempts.max(1);
         let total_candidates = 1 + outcome.alternates.len();
@@ -2171,7 +2109,7 @@ impl ScpProxy {
                         group_id: producer.nf_group_id.as_deref(),
                         retargeted: true,
                     },
-                    delegated.clone(),
+                    grant.clone(),
                 )
                 .await
             {
@@ -2240,7 +2178,7 @@ impl ScpProxy {
 
         match self.route(&request) {
             // scpd-#210: a notification goes straight to its callback URI — no
-            // discovery query, and no delegated token (`delegated: None`), because
+            // discovery query, and no token (`grant: None`), because
             // the callback target is not a discovered producer and never asked for
             // one (TS 29.500 §6.10.7).
             //
@@ -2276,10 +2214,18 @@ impl ScpProxy {
                 );
                 // Model C: the consumer named the target, so nothing is
                 // retargeted and no response fix-up is owed.
-                self.forward(&request, &target, RelayContext::default(), None)
+                let grant = match self.token_grant(&request) {
+                    Ok(grant) => grant,
+                    Err(refusal) => return self.stamp_server(identity_refusal_response(&refusal)),
+                };
+                self.forward(&request, &target, RelayContext::default(), grant)
                     .await
             }
             RouteDecision::StickyBinding(target) => {
+                let grant = match self.token_grant(&request) {
+                    Ok(grant) => grant,
+                    Err(refusal) => return self.stamp_server(identity_refusal_response(&refusal)),
+                };
                 // scpd-12: a sticky / set-level reselection still reports the
                 // (re)selected producer to the consumer. The bound instance id
                 // is carried in the consumer's Routing-Binding `nfinst=`.
@@ -2304,15 +2250,15 @@ impl ScpProxy {
                         // consumer does not know the apiRoot either.
                         retargeted: true,
                     },
-                    None,
+                    grant,
                 )
                 .await
             }
             RouteDecision::Discover => {
                 // Who sent the request is settled first: a refused consumer costs
                 // no NRF request and learns nothing about the producers.
-                let delegated_auth = match self.delegated_auth(&request) {
-                    Ok(delegated_auth) => delegated_auth,
+                let grant = match self.token_grant(&request) {
+                    Ok(grant) => grant,
                     Err(refusal) => return self.stamp_server(identity_refusal_response(&refusal)),
                 };
                 match self.discover(&request).await {
@@ -2327,7 +2273,7 @@ impl ScpProxy {
                         );
                         // scpd-#209: fails over to the next-best discovered producer
                         // when a forward provably never arrived.
-                        self.forward_with_reselection(&request, outcome, delegated_auth)
+                        self.forward_with_reselection(&request, outcome, grant)
                             .await
                     }
                     // scpd-03: SCP-originated discovery errors carry our `Server`.
@@ -2781,7 +2727,7 @@ mod tests {
         let handle = proxy.clone();
         let (listener, addr) = reservation.into_parts();
         let server = nextgcore_sbi::server::SbiServer::on_listener(
-            nextgcore_sbi::server::SbiServerConfig::new(addr),
+            unread_request_bodies(nextgcore_sbi::server::SbiServerConfig::new(addr)),
             listener,
         );
         server
@@ -3304,22 +3250,6 @@ mod tests {
         assert_eq!(nf_type_from_str("NOT_A_NF"), None);
     }
 
-    #[test]
-    fn test_strip_authorization_case_insensitive() {
-        let mut h = HashMap::new();
-        h.insert("Authorization".to_string(), "Bearer consumer".to_string());
-        h.insert("content-type".to_string(), "application/json".to_string());
-        strip_authorization(&mut h);
-        assert!(!h.keys().any(|k| k.eq_ignore_ascii_case("authorization")));
-        assert!(h.contains_key("content-type"));
-
-        // Lowercased (as hyper delivers it) is also removed.
-        let mut h2 = HashMap::new();
-        h2.insert("authorization".to_string(), "Bearer x".to_string());
-        strip_authorization(&mut h2);
-        assert!(h2.is_empty());
-    }
-
     /// A mock NRF that serves BOTH nnrf-disc (one-producer SearchResult) and
     /// the nnrf-oauth2 access-token endpoint, so the SCP can perform delegated
     /// discovery and then acquire an OAuth2 token. Counts token requests.
@@ -3408,8 +3338,8 @@ mod tests {
     }
 
     /// T1.6: a delegated (Model D) forward must attach a valid OAuth2 Bearer
-    /// token acquired by the SCP from the NRF — replacing any opaque
-    /// Authorization the consumer sent.
+    /// token acquired by the SCP from the NRF, in place of a token of the consumer
+    /// that does not show the scope it asks for.
     #[tokio::test]
     async fn test_model_d_attaches_delegated_bearer_token() {
         let producer_listener = reserve_port();
@@ -3438,13 +3368,13 @@ mod tests {
         )
         .await;
 
-        // Delegated request carrying the consumer's own (now-irrelevant) token.
         let request = SbiRequest::post("/nudm-uecm/v1/registrations")
             .with_body(r#"{"amf":"reg"}"#, "application/json")
             .with_header(discovery_header::TARGET_NF_TYPE, "UDM")
             .with_header(discovery_header::REQUESTER_NF_TYPE, "AMF")
             .sent_by("amf-instance-7")
             .with_header(discovery_header::SERVICE_NAMES, "nudm-uecm")
+            .with_header(custom_header::ACCESS_SCOPE, "nudm-uecm")
             .with_header("Authorization", "Bearer consumer-supplied-stale");
 
         let response = fast_client(scp_port)
@@ -3552,6 +3482,217 @@ mod tests {
             .await
             .expect("producer start");
         server
+    }
+
+    /// The Authorization a producer got for `request`, and how many tokens the NRF
+    /// was asked for. `to_known_target` names the producer in Target-apiRoot.
+    async fn authorization_at_the_producer(
+        mut request: SbiRequest,
+        to_known_target: bool,
+    ) -> (u16, String, usize) {
+        let producer_listener = reserve_port();
+        let producer_port = producer_listener.port();
+        let nrf_listener = reserve_port();
+        let nrf_port = nrf_listener.port();
+        let bodies = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let producer = start_auth_echo_producer(producer_listener).await;
+        let nrf = start_recording_nrf(nrf_listener, producer_port, "new", bodies.clone()).await;
+        if to_known_target {
+            request
+                .http
+                .set_target_apiroot(format!("http://127.0.0.1:{producer_port}"));
+        }
+        let proxy = proxy_with_nrf(format!("http://127.0.0.1:{nrf_port}"));
+        let response = proxy.handle(request).await;
+        nrf.stop().await.expect("nrf stop");
+        producer.stop().await.expect("producer stop");
+        let seen = response
+            .json_body::<serde_json::Value>()
+            .ok()
+            .and_then(|body| body["authorization"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        let requests = bodies.lock().await.len();
+        (response.status, seen, requests)
+    }
+
+    /// #3072: which token the producer gets for what the consumer sent, in both
+    /// ways to a producer (TS 29.500 §6.10.11.2.1).
+    #[tokio::test]
+    async fn the_token_of_the_consumer_is_used_when_it_serves_3072() {
+        let jwt = |scope: &str, exp: u64| {
+            crate::access_token::test_token(&serde_json::json!({"scope": scope, "exp": exp}))
+        };
+        let (later, past) = (u64::from(u32::MAX), 1);
+        let sent = jwt("nudm-uecm", later);
+        let expired = jwt("nudm-uecm", past);
+        for known in [false, true] {
+            for (token, scope, expected) in [
+                // As sent: without a scope header, or with one that it covers.
+                (Some("opaque"), None, "Bearer opaque"),
+                (Some(&sent[..]), None, &format!("Bearer {sent}")[..]),
+                (Some(&sent), Some("nudm-uecm"), &format!("Bearer {sent}")),
+                // A new one.
+                (Some(&sent), Some("nudm-uecm nudm-uecm:x"), "Bearer new"),
+                (Some(&expired), None, "Bearer new"),
+                (None, None, "Bearer new"),
+                (None, Some("nudm-uecm"), "Bearer new"),
+            ] {
+                let mut request = model_d_request(scope);
+                if let Some(token) = token {
+                    request
+                        .http
+                        .set_header("Authorization", format!("Bearer {token}"));
+                }
+                let (status, seen, requests) = authorization_at_the_producer(request, known).await;
+                let case = format!("known {known}, scope {scope:?}, expected {expected}");
+                assert_eq!((status, &seen[..]), (200, expected), "{case}");
+                assert_eq!(requests, usize::from(expected == "Bearer new"), "{case}");
+            }
+        }
+    }
+
+    /// #3072: a token is never removed without another in its place, here because
+    /// the request does not say for whom and what to request one.
+    #[tokio::test]
+    async fn a_token_is_not_removed_when_no_other_can_be_requested_3072() {
+        let request = SbiRequest::get("/nudm-uecm/v1/registrations/1")
+            .with_header(custom_header::ACCESS_SCOPE, "nudm-uecm")
+            .with_header("Authorization", "Bearer opaque");
+        let (status, seen, requests) = authorization_at_the_producer(request, true).await;
+        assert_eq!((status, &seen[..], requests), (200, "Bearer opaque", 0));
+    }
+
+    /// Without a token, a request that names a scope but not the NF types is
+    /// refused (TS 29.500 §6.10.11.2.2). One without a scope goes on: Model C.
+    #[tokio::test]
+    async fn a_scope_without_the_nf_types_is_400_3081() {
+        let plain = SbiRequest::get("/nudm-uecm/v1/registrations/1");
+        let (status, seen, _) = authorization_at_the_producer(plain.clone(), true).await;
+        assert_eq!((status, &seen[..]), (200, ""));
+
+        let scoped = plain.with_header(custom_header::ACCESS_SCOPE, "nudm-uecm");
+        for (request, missing) in [
+            (scoped.clone(), discovery_header::TARGET_NF_TYPE),
+            (
+                scoped.with_header(discovery_header::TARGET_NF_TYPE, "UDM"),
+                discovery_header::REQUESTER_NF_TYPE,
+            ),
+        ] {
+            let proxy = proxy_with_nrf("http://127.0.0.1:1".to_string());
+            let mut request = request;
+            request.http.set_target_apiroot("http://127.0.0.1:1");
+            let response = proxy.handle(request).await;
+            assert_eq!(response.status, 400);
+            let problem: serde_json::Value = response.json_body().expect("problem");
+            assert_eq!(problem["cause"], "MISSING_ACCESS_TOKEN_INFO");
+            assert_eq!(problem["invalidParams"][0]["param"], missing);
+        }
+    }
+
+    /// #3072: the producer's refusal of the consumer's own token goes back to the
+    /// consumer, and the SCP does not try again (TS 29.500 §6.10.11.2.3).
+    #[tokio::test]
+    async fn a_refused_token_of_the_consumer_is_not_replaced_3072() {
+        let producer_listener = reserve_port();
+        let producer_port = producer_listener.port();
+        let nrf_listener = reserve_port();
+        let nrf_port = nrf_listener.port();
+        let bodies = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let producer = start_token_gated_producer(producer_listener, 1).await;
+        let nrf = start_recording_nrf(nrf_listener, producer_port, "new", bodies.clone()).await;
+        let proxy = proxy_with_nrf(format!("http://127.0.0.1:{nrf_port}"));
+
+        let request = model_d_request(None).with_header("Authorization", "Bearer own");
+        let response = proxy.handle(request).await;
+        assert_eq!(response.status, 401);
+        assert!(www_authenticate_is_bearer(&response));
+        assert!(bodies.lock().await.is_empty(), "no token was requested");
+
+        nrf.stop().await.expect("nrf stop");
+        producer.stop().await.expect("producer stop");
+    }
+
+    /// #3081: a created resource is updated and deleted without a token of the
+    /// consumer, at the returned address and by the binding, at a producer that
+    /// takes no request without one.
+    #[tokio::test]
+    async fn requests_to_an_existing_resource_get_a_token_3081() {
+        let producer_listener = reserve_port();
+        let producer_port = producer_listener.port();
+        let nrf_listener = reserve_port();
+        let nrf_port = nrf_listener.port();
+        let bodies = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let (listener, addr) = producer_listener.into_parts();
+        let producer = nextgcore_sbi::server::SbiServer::on_listener(
+            nextgcore_sbi::server::SbiServerConfig::new(addr),
+            listener,
+        );
+        producer
+            .start(|request: SbiRequest| async move {
+                let token = request.http.get_header("Authorization");
+                if token.map(String::as_str) != Some("Bearer new") {
+                    return SbiResponse::with_status(401)
+                        .with_header(WWW_AUTHENTICATE_HEADER, "Bearer");
+                }
+                match request.header.method.as_str() {
+                    "POST" => SbiResponse::with_status(201)
+                        .with_header("Location", "/nudm-uecm/v1/registrations/1")
+                        .with_header(
+                            custom_header::BINDING,
+                            "bl=nf-instance; nfinst=udm-instance-1",
+                        ),
+                    _ => SbiResponse::with_status(204),
+                }
+            })
+            .await
+            .expect("producer start");
+        let nrf = start_recording_nrf(nrf_listener, producer_port, "new", bodies.clone()).await;
+        let proxy = proxy_with_nrf(format!("http://127.0.0.1:{nrf_port}"));
+
+        let created = proxy.handle(model_d_request(None)).await;
+        assert_eq!(created.status, 201);
+        let api_root = created
+            .http
+            .get_header(custom_header::TARGET_APIROOT)
+            .cloned()
+            .expect("the address of the producer");
+        let binding = created.http.binding().cloned().expect("binding");
+
+        for method in ["PATCH", "DELETE"] {
+            for (header, value) in [
+                (custom_header::TARGET_APIROOT, &api_root),
+                (custom_header::ROUTING_BINDING, &binding),
+            ] {
+                let mut request = model_d_request(Some("nudm-uecm"));
+                request.header.method = method.to_string();
+                request.header.uri = "/nudm-uecm/v1/registrations/1".to_string();
+                request.http.set_header(header, value.clone());
+                let response = proxy.handle(request).await;
+                assert_eq!(response.status, 204, "{method} with {header}");
+            }
+        }
+        // Each token was requested for the consumer.
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 5);
+        assert!(bodies
+            .iter()
+            .all(|body| body.contains("nfInstanceId=amf-instance-7")));
+
+        nrf.stop().await.expect("nrf stop");
+        producer.stop().await.expect("producer stop");
+    }
+
+    /// #3081: a consumer that is not shown gets no token on these ways either, and
+    /// its request does not reach the producer.
+    #[tokio::test]
+    async fn an_unproven_consumer_gets_no_token_for_a_known_target_3081() {
+        let mut request = model_d_request(None);
+        request
+            .http
+            .headers
+            .retain(|name, _| !name.eq_ignore_ascii_case(custom_header::CLIENT_CREDENTIALS));
+        let (status, _, requests) = authorization_at_the_producer(request, true).await;
+        assert_eq!((status, requests), (403, 0));
     }
 
     /// #1811: with no Access-Scope header, a delegated token for the UDR's
@@ -3792,17 +3933,10 @@ mod tests {
         });
         let body = serde_json::to_vec(&https_ipv6_result).unwrap();
         let candidates = parse_search_result(&body);
-        let selected =
-            crate::sbi_path::select_nf_service_endpoint(&candidates, Some("nudm-sdm"), Some("v1"))
-                .expect("candidate selected");
+        let selected = rank_nf_service_endpoints(&candidates, Some("nudm-sdm"), Some("v1"))
+            .expect("candidate selected")[0];
 
-        // Simulate what discover() now does.
-        let target = ApiRoot {
-            scheme: selected.scheme,
-            host: selected.candidate.host.clone(),
-            port: selected.port,
-            prefix: selected.prefix.clone(),
-        };
+        let target = DiscoveredProducer::from(selected).target;
 
         assert_eq!(target.scheme, UriScheme::Https);
         assert_eq!(target.host, "[2001:db8::cafe]");
@@ -3835,16 +3969,10 @@ mod tests {
         });
         let body = serde_json::to_vec(&http_ipv4_result).unwrap();
         let candidates = parse_search_result(&body);
-        let selected =
-            crate::sbi_path::select_nf_service_endpoint(&candidates, Some("nudm-uecm"), Some("v1"))
-                .expect("candidate selected");
+        let selected = rank_nf_service_endpoints(&candidates, Some("nudm-uecm"), Some("v1"))
+            .expect("candidate selected")[0];
 
-        let target = ApiRoot {
-            scheme: selected.scheme,
-            host: selected.candidate.host.clone(),
-            port: selected.port,
-            prefix: selected.prefix.clone(),
-        };
+        let target = DiscoveredProducer::from(selected).target;
 
         assert_eq!(target.scheme, UriScheme::Http);
         assert_eq!(target.host, "10.0.0.1");
@@ -4248,7 +4376,14 @@ mod tests {
         let erroring_hits = Arc::new(AtomicU64::new(0));
         let live_hits = Arc::new(AtomicU64::new(0));
 
-        let erroring = start_counting_500_producer(erroring_listener, erroring_hits.clone()).await;
+        let erroring = start_counting_status_producer(
+            erroring_listener,
+            500,
+            &[],
+            Duration::ZERO,
+            erroring_hits.clone(),
+        )
+        .await;
         let live = start_named_producer(live_listener, "second", live_hits.clone()).await;
         let nrf =
             start_nrf_serving(nrf_listener, uecm_instances(&[erroring_port, live_port])).await;
@@ -4351,7 +4486,14 @@ mod tests {
         let flapping_hits = Arc::new(AtomicU64::new(0));
         let live_hits = Arc::new(AtomicU64::new(0));
 
-        let flapping = start_counting_500_producer(flapping_listener, flapping_hits.clone()).await;
+        let flapping = start_counting_status_producer(
+            flapping_listener,
+            503,
+            &[],
+            Duration::ZERO,
+            flapping_hits.clone(),
+        )
+        .await;
         let live = start_named_producer(live_listener, "sibling", live_hits.clone()).await;
         let nrf =
             start_nrf_serving(nrf_listener, uecm_instances(&[flapping_port, live_port])).await;
@@ -4370,14 +4512,14 @@ mod tests {
 
         let client = fast_client(scp_port);
 
-        // Two 5xx answers trip the first candidate's breaker. Both are relayed —
+        // Two overload answers trip the first candidate's breaker. Both are relayed —
         // a producer that answers is not reselected.
         for _ in 0..2 {
             let response = client
                 .send_request(model_d_uecm_request())
                 .await
                 .expect("roundtrip");
-            assert_eq!(response.status, 500);
+            assert_eq!(response.status, 503);
         }
         assert_eq!(flapping_hits.load(Ordering::SeqCst), 2);
         assert_eq!(live_hits.load(Ordering::SeqCst), 0);
@@ -4645,15 +4787,15 @@ mod tests {
         producer.stop().await.expect("producer stop");
     }
 
-    /// scpd-#208 acceptance: a **relative** `Location` on a 2xx after retargeting
-    /// gains `3gpp-Sbi-Target-apiRoot`, and the follow-up the consumer builds from
+    /// scpd-#208, #3066: a **relative** `Location` on a 2xx after retargeting becomes
+    /// absolute and comes with `3gpp-Sbi-Target-apiRoot`, and the follow-up the consumer builds from
     /// it **reaches the same producer**.
     ///
     /// The round-trip is the point. Asserting only that the header appears would
     /// pass against a value the consumer cannot use; feeding it back through
     /// `route()`'s Model C path proves it is actionable.
     #[tokio::test]
-    async fn test_relative_location_after_retargeting_gains_a_usable_target_apiroot() {
+    async fn test_relative_location_after_retargeting_is_absolute_and_usable() {
         let producer_listener = reserve_port();
         let producer_port = producer_listener.port();
         let nrf_listener = reserve_port();
@@ -4683,10 +4825,11 @@ mod tests {
             .await
             .expect("roundtrip");
         assert_eq!(created.status, 201);
-        // The producer's Location is left INTACT — the fix-up is additive.
         assert_eq!(
-            created.http.get_header("Location").map(String::as_str),
-            Some("/nudm-uecm/v1/registrations/42")
+            created.http.get_header("Location").cloned(),
+            Some(format!(
+                "http://127.0.0.1:{producer_port}/nudm-uecm/v1/registrations/42"
+            ))
         );
         let api_root = created
             .http
@@ -4792,6 +4935,10 @@ mod tests {
             .await
             .expect("roundtrip");
         assert_eq!(response.status, 201);
+        assert_eq!(
+            response.http.get_header("Location").map(String::as_str),
+            Some("/nudm-uecm/v1/registrations/42")
+        );
         assert!(
             response
                 .http
@@ -4800,6 +4947,160 @@ mod tests {
             "Model C is not retargeting: the consumer already knows the apiRoot"
         );
 
+        scp.stop().await.expect("scp stop");
+        producer.stop().await.expect("producer stop");
+    }
+
+    /// What a consumer gets back (Location, Target-apiRoot) for this answer of a
+    /// discovered producer. "HOST" in an expected value is that producer.
+    async fn reported_target(
+        status: u16,
+        headers: &'static [(&'static str, &'static str)],
+    ) -> (Option<String>, Option<String>) {
+        let producer_listener = reserve_port();
+        let host = format!("127.0.0.1:{}", producer_listener.port());
+        let port = producer_listener.port();
+        let nrf_listener = reserve_port();
+        let nrf_uri = format!("http://127.0.0.1:{}", nrf_listener.port());
+        let hits = Arc::new(AtomicU64::new(0));
+        let producer = start_counting_status_producer(
+            producer_listener,
+            status,
+            headers,
+            Duration::ZERO,
+            hits,
+        )
+        .await;
+        let nrf = start_nrf_serving(nrf_listener, udm_with_set_and_group(port)).await;
+        let response = proxy_with_nrf(nrf_uri).handle(model_d_uecm_request()).await;
+        assert_eq!(response.status, status);
+        nrf.stop().await.expect("nrf stop");
+        producer.stop().await.expect("producer stop");
+        let seen = |name| {
+            response
+                .http
+                .get_header(name)
+                .map(|value| value.replace(&host, "HOST"))
+        };
+        (seen("Location"), seen(custom_header::TARGET_APIROOT))
+    }
+
+    /// #3066: the consumer learns the address of the producer that the SCP chose
+    /// from every answer that is about a resource there (TS 29.500 §6.10.4).
+    #[tokio::test]
+    async fn the_changed_target_is_reported_3066() {
+        const MOVED: (&str, &str) = (
+            custom_header::RESPONSE_INFO,
+            "no-retry=true; context-transferred=true",
+        );
+        let resource = "http://HOST/nudm-uecm/v1/registrations/7";
+        let here = Some("http://HOST");
+        for (status, headers, location, target) in [
+            (200, &[][..], None, here),
+            (204, &[], None, here),
+            (
+                201,
+                &[("Location", "registrations/7")],
+                Some(resource),
+                here,
+            ),
+            // Not a creation, but as useless to the consumer when it is relative.
+            (
+                307,
+                &[("Location", "/nudm-uecm/v1/registrations/7")],
+                Some(resource),
+                None,
+            ),
+            (404, &[], None, None),
+            (404, &[MOVED], None, here),
+            (
+                503,
+                &[(custom_header::RESPONSE_INFO, "context-transferred=false")],
+                None,
+                None,
+            ),
+            // Another SCP on the way chose later.
+            (
+                204,
+                &[(custom_header::TARGET_APIROOT, "http://other:1")],
+                None,
+                Some("http://other:1"),
+            ),
+        ] {
+            assert_eq!(
+                reported_target(status, headers).await,
+                (location.map(str::to_string), target.map(str::to_string)),
+                "{status} {headers:?}"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // #3077: the SCP forwards the bytes of a body, whatever they are
+    // ------------------------------------------------------------------
+
+    /// Every byte value, a gzip member and a multipart body with its own boundary
+    /// arrive unchanged in both directions, with their headers.
+    #[tokio::test]
+    async fn bodies_pass_unchanged_3077() {
+        let all_bytes: Vec<u8> = (0..=255).collect();
+        let gzip = vec![
+            0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let multipart = b"--x\r\nContent-Type: application/json\r\n\r\n{}\r\n--x\r\n\
+            Content-Type: application/vnd.3gpp.5gnas\r\nContent-Id: n1\r\n\r\n\x7e\xff\x00\r\n--x--\r\n"
+            .to_vec();
+        let (listener, addr) = reserve_port().into_parts();
+        let target = format!("http://{addr}");
+        // The producer sends back what it got.
+        let producer = nextgcore_sbi::server::SbiServer::on_listener(
+            unread_request_bodies(nextgcore_sbi::server::SbiServerConfig::new(addr)),
+            listener,
+        );
+        producer
+            .start(|request: SbiRequest| async move {
+                let mut response = SbiResponse::ok();
+                response.http.binary_content = request.http.binary_content.clone();
+                for name in ["Content-Type", "Content-Encoding"] {
+                    if let Some(value) = request.http.get_header(name) {
+                        response.http.set_header(name, value.clone());
+                    }
+                }
+                response
+            })
+            .await
+            .expect("producer start");
+        let scp_listener = reserve_port();
+        let scp_port = scp_listener.port();
+        let scp = start_scp(scp_listener, dev_config()).await;
+        let mut config = SbiClientConfig::new("127.0.0.1", scp_port);
+        config.raw_body = true;
+        let client = SbiClient::new(config);
+
+        for (body, content_type, encoding) in [
+            (all_bytes, "application/octet-stream", None),
+            (gzip, "application/json", Some("gzip")),
+            (multipart, "multipart/related; boundary=x", None),
+            (br#"{"text":"\u00e9"}"#.to_vec(), "application/json", None),
+        ] {
+            let mut request = SbiRequest::post("/nnef-pfdmanagement/v1/x")
+                .with_header(custom_header::TARGET_APIROOT, target.clone())
+                .with_header("Content-Type", content_type);
+            if let Some(encoding) = encoding {
+                request.http.set_header("Content-Encoding", encoding);
+            }
+            request.http.binary_content = Some(body.clone().into());
+            let response = client.send_request(request).await.expect("roundtrip");
+            assert_eq!(response.status, 200);
+            assert_eq!(
+                response.http.binary_content.as_deref(),
+                Some(&body[..]),
+                "{content_type}"
+            );
+            let header = |name| response.http.get_header(name).map(String::as_str);
+            assert_eq!(header("Content-Type"), Some(content_type));
+            assert_eq!(header("Content-Encoding"), encoding);
+        }
         scp.stop().await.expect("scp stop");
         producer.stop().await.expect("producer stop");
     }
@@ -4933,7 +5234,7 @@ mod tests {
     ///
     /// **Honest scope: this was already true before the change**, because
     /// `Target-apiRoot` outranks the Discovery headers and the Model C path passes
-    /// `delegated: None`. It is kept as a *regression* guard — the callback rule now
+    /// `grant: None`. It is kept as a *regression* guard — the callback rule now
     /// runs ahead of that precedence, and this pins that it did not disturb the
     /// outcome — not as evidence the rule does anything here. The test that
     /// discriminates is `test_callback_with_discovery_headers_is_not_discovery_gated`.
@@ -6380,26 +6681,96 @@ mod tests {
 
     /// scpd-06 unit: discovery-header → nnrf-disc param mapping.
     #[test]
-    fn test_nnrf_disc_param_mapping_unit() {
-        assert_eq!(
-            nnrf_disc_param_from_discovery_header("3gpp-Sbi-Discovery-guami").as_deref(),
-            Some("guami")
+    fn test_discovery_factor_unit() {
+        for (header, factor) in [
+            ("3gpp-Sbi-Discovery-guami", Some("guami")),
+            (
+                "3GPP-SBI-DISCOVERY-Target-Plmn-List",
+                Some("target-plmn-list"),
+            ),
+            ("3gpp-sbi-discovery-target-nf-type", Some("target-nf-type")),
+            ("3gpp-Sbi-Discovery-", None),
+            ("3gpp-Sbi-Discovery", None),
+            ("content-type", None),
+        ] {
+            assert_eq!(discovery_factor(header).as_deref(), factor, "{header}");
+        }
+    }
+
+    /// #3061: two consumers that differ only in who they are, or in any other
+    /// factor, never share an answer of the NRF.
+    #[tokio::test]
+    async fn a_cached_discovery_result_serves_only_the_same_query_3061() {
+        let nrf_listener = reserve_port();
+        let nrf_port = nrf_listener.port();
+        let (listener, addr) = nrf_listener.into_parts();
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let nrf = nextgcore_sbi::server::SbiServer::on_listener(
+            nextgcore_sbi::server::SbiServerConfig::new(addr),
+            listener,
         );
-        // case-insensitive prefix, lowercased param
-        assert_eq!(
-            nnrf_disc_param_from_discovery_header("3GPP-SBI-DISCOVERY-Target-Plmn-List").as_deref(),
-            Some("target-plmn-list")
-        );
-        // out-of-band / non-disc factors are skipped
-        assert_eq!(
-            nnrf_disc_param_from_discovery_header("3gpp-Sbi-Discovery-target-nf-type"),
-            None
-        );
-        assert_eq!(
-            nnrf_disc_param_from_discovery_header("3gpp-Sbi-Discovery-hnrf-uri"),
-            None
-        );
-        assert_eq!(nnrf_disc_param_from_discovery_header("content-type"), None);
+        let seen = queries.clone();
+        nrf.start(move |request: SbiRequest| {
+            // The NRF answers with an instance named after the query.
+            let mut params: Vec<_> = request.http.params.clone().into_iter().collect();
+            params.sort();
+            let name = format!("{params:?}");
+            seen.lock().unwrap().push(name.clone());
+            async move {
+                SbiResponse::ok().with_body(
+                    serde_json::json!({"validityPeriod": 3600, "nfInstances": [{
+                        "nfInstanceId": name, "nfType": "UDM", "nfStatus": "REGISTERED",
+                        "ipv4Addresses": ["127.0.0.1"]
+                    }]})
+                    .to_string(),
+                    "application/json",
+                )
+            }
+        })
+        .await
+        .expect("nrf start");
+        let proxy = proxy_with_nrf(format!("http://127.0.0.1:{nrf_port}"));
+
+        let variants: &[&[(&str, &str)]] = &[
+            &[],
+            &[("requester-nf-type", "SMF")],
+            &[("requester-nf-instance-id", "amf-1")],
+            &[("requester-nf-instance-id", "amf-2")],
+            &[("requester-plmn-list", r#"[{"mcc":"001","mnc":"01"}]"#)],
+            &[("target-nf-set-id", "set1.udmset.5gc.mnc001.mcc001")],
+            &[("supi", "imsi-001010000000001")],
+            &[("supi", "imsi-001010000000002")],
+        ];
+        for round in 0..2 {
+            for variant in variants {
+                let mut request = SbiRequest::get("/nudm-sdm/v2/x")
+                    .with_header(discovery_header::TARGET_NF_TYPE, "UDM")
+                    .with_header(discovery_header::REQUESTER_NF_TYPE, "AMF");
+                for (factor, value) in *variant {
+                    request.http.set_header(
+                        format!("{}{factor}", discovery_header::PREFIX),
+                        value.to_string(),
+                    );
+                }
+                let outcome = match proxy.discover(&request).await {
+                    Ok(outcome) => outcome,
+                    Err(response) => panic!("status {}", response.status),
+                };
+                for (factor, value) in *variant {
+                    assert!(
+                        outcome
+                            .primary
+                            .nf_instance_id
+                            .contains(&format!("{:?}", (factor, value))),
+                        "round {round}: {factor} got the answer to another query: {}",
+                        outcome.primary.nf_instance_id
+                    );
+                }
+            }
+            // The second round is served from the cache, each query its own.
+            assert_eq!(queries.lock().unwrap().len(), variants.len());
+        }
+        nrf.stop().await.expect("nrf stop");
     }
 
     // ------------------------------------------------------------------
@@ -6496,9 +6867,13 @@ mod tests {
         );
     }
 
-    /// A producer that always answers 500 and counts the requests that reach it.
-    async fn start_counting_500_producer(
+    /// A producer that answers with `status` and these headers, and counts the
+    /// requests that reach it.
+    async fn start_counting_status_producer(
         reservation: nextgcore_sbi::test_support::BoundListener,
+        status: u16,
+        headers: &'static [(&'static str, &'static str)],
+        delay: Duration,
         hits: Arc<AtomicU64>,
     ) -> nextgcore_sbi::server::SbiServer {
         let (listener, addr) = reservation.into_parts();
@@ -6511,10 +6886,12 @@ mod tests {
                 let hits = hits.clone();
                 async move {
                     hits.fetch_add(1, Ordering::SeqCst);
-                    SbiResponse::with_status(500).with_body(
-                        r#"{"status":500,"cause":"INTERNAL"}"#,
-                        "application/problem+json",
-                    )
+                    tokio::time::sleep(delay).await;
+                    let mut response = SbiResponse::with_status(status);
+                    for (name, value) in headers {
+                        response.http.set_header(*name, *value);
+                    }
+                    response
                 }
             })
             .await
@@ -6522,7 +6899,106 @@ mod tests {
         server
     }
 
-    /// scpd-#102: repeated producer 5xx trips the per-endpoint circuit breaker;
+    /// How many of ten requests reach a producer that answers each with `status`,
+    /// behind a breaker that opens at five.
+    async fn reached_of_ten(status: u16, headers: &'static [(&'static str, &'static str)]) -> u64 {
+        let listener = reserve_port();
+        let target = format!("http://127.0.0.1:{}", listener.port());
+        let hits = Arc::new(AtomicU64::new(0));
+        let producer =
+            start_counting_status_producer(listener, status, headers, Duration::ZERO, hits.clone())
+                .await;
+        let proxy = ScpProxy::new(dev_config());
+        for _ in 0..10 {
+            let request = SbiRequest::get("/nudm-sdm/v2/x")
+                .with_header(custom_header::TARGET_APIROOT, target.clone());
+            proxy.handle(request).await;
+        }
+        producer.stop().await.expect("producer stop");
+        hits.load(Ordering::SeqCst)
+    }
+
+    /// #3076: an error that belongs to one request does not block the producer for
+    /// the others. An overload answer does.
+    #[tokio::test]
+    async fn only_an_overloaded_producer_is_blocked_3076() {
+        for status in [429, 500, 501, 504] {
+            assert_eq!(reached_of_ten(status, &[]).await, 10, "{status}");
+        }
+        assert_eq!(reached_of_ten(503, &[]).await, 5);
+        assert_eq!(reached_of_ten(429, &[("Retry-After", "3")]).await, 5);
+    }
+
+    /// #3076: failed connections open the circuit: the SCP no longer dials.
+    #[tokio::test]
+    async fn failed_connections_open_the_circuit_3076() {
+        let listener = reserve_port();
+        let port = listener.port();
+        drop(listener);
+        let proxy = ScpProxy::new(dev_config());
+        for attempt in 1..=6 {
+            let request = SbiRequest::get("/nudm-sdm/v2/x").with_header(
+                custom_header::TARGET_APIROOT,
+                format!("http://127.0.0.1:{port}"),
+            );
+            let status = proxy.handle(request).await.status;
+            assert_eq!(status, if attempt <= 5 { 502 } else { 503 }, "{attempt}");
+        }
+    }
+
+    /// #3076: when the open time ends, one of ten parallel requests is sent.
+    #[tokio::test]
+    async fn one_of_ten_parallel_requests_is_the_probe_3076() {
+        let listener = reserve_port();
+        let target = format!("http://127.0.0.1:{}", listener.port());
+        let hits = Arc::new(AtomicU64::new(0));
+        let slow = Duration::from_millis(300);
+        let producer = start_counting_status_producer(listener, 200, &[], slow, hits.clone()).await;
+        let proxy = Arc::new(ScpProxy::new(dev_config()));
+        let breaker = proxy.circuit_breaker_for(&target);
+        {
+            let mut breaker = breaker.lock().unwrap();
+            for _ in 0..5 {
+                breaker.record(Admission::Normal, false);
+            }
+            breaker.expire_open_window();
+        }
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..10 {
+            let (proxy, target) = (proxy.clone(), target.clone());
+            requests.spawn(async move {
+                let request = SbiRequest::get("/nudm-sdm/v2/x")
+                    .with_header(custom_header::TARGET_APIROOT, target);
+                proxy.handle(request).await.status
+            });
+        }
+        let mut statuses = requests.join_all().await;
+        statuses.sort_unstable();
+        assert_eq!(statuses, [vec![200], vec![503; 9]].concat());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        producer.stop().await.expect("producer stop");
+    }
+
+    /// #3076: a consumer that goes away during its probe does not block the
+    /// producer: the next request is the probe.
+    #[tokio::test]
+    async fn an_abandoned_probe_does_not_block_the_producer_3076() {
+        let proxy = ScpProxy::new(dev_config());
+        let breaker = proxy.circuit_breaker_for("http://udm:80");
+        {
+            let mut breaker = breaker.lock().unwrap();
+            for _ in 0..5 {
+                breaker.record(Admission::Normal, false);
+            }
+            breaker.expire_open_window();
+        }
+        let probe = proxy.circuit_permit("http://udm:80").expect("the probe");
+        assert!(proxy.circuit_permit("http://udm:80").is_none());
+        drop(probe);
+        assert!(proxy.circuit_permit("http://udm:80").is_some());
+    }
+
+    /// scpd-#102: repeated overload answers trip the per-endpoint circuit breaker;
     /// once Open the SCP sheds load with a 503 without contacting the producer,
     /// and after the open timeout admits a single half-open probe.
     ///
@@ -6538,7 +7014,14 @@ mod tests {
         let scp_port = scp_listener.port();
         let hits = Arc::new(AtomicU64::new(0));
 
-        let producer = start_counting_500_producer(producer_listener, hits.clone()).await;
+        let producer = start_counting_status_producer(
+            producer_listener,
+            503,
+            &[("Retry-After", "1")],
+            Duration::ZERO,
+            hits.clone(),
+        )
+        .await;
         let (scp, proxy) = start_scp_with_proxy(
             scp_listener,
             ScpProxyConfig {
@@ -6563,9 +7046,9 @@ mod tests {
             )
         };
 
-        // Two 5xx forwards reach the producer and trip the breaker.
-        assert_eq!(client.send_request(make()).await.unwrap().status, 500);
-        assert_eq!(client.send_request(make()).await.unwrap().status, 500);
+        // Two forwards reach the producer and trip the breaker.
+        assert_eq!(client.send_request(make()).await.unwrap().status, 503);
+        assert_eq!(client.send_request(make()).await.unwrap().status, 503);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(breaker_state(), CircuitState::Open);
 
@@ -6599,7 +7082,8 @@ mod tests {
             .expire_open_window();
         let probe = client.send_request(make()).await.unwrap();
         assert_eq!(
-            probe.status, 500,
+            probe.http.get_header("Retry-After").map(String::as_str),
+            Some("1"),
             "half-open admits a probe to the producer"
         );
         assert_eq!(
