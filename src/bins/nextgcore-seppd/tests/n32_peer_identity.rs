@@ -87,7 +87,7 @@ impl Pki {
         self.dir.join(file).to_string_lossy().into_owned()
     }
 
-    /// `(certificate, key)` paths of a certificate with these DNS names.
+    /// `(certificate, key)` paths of a certificate with these DNS names, and URNs.
     fn issue(&self, names: &[&str]) -> (String, String) {
         let file = names.join("+");
         let (cert, key) = (
@@ -97,8 +97,15 @@ impl Pki {
         if !Path::new(&cert).exists() {
             let pair = rcgen::KeyPair::generate().unwrap();
             let number = serial(names);
-            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            let (urns, names): (Vec<String>, Vec<String>) = names
+                .iter()
+                .map(|n| n.to_string())
+                .partition(|n| n.starts_with("urn:"));
             let mut params = rcgen::CertificateParams::new(names).unwrap();
+            for urn in urns {
+                let urn = rcgen::SanType::URI(urn.try_into().unwrap());
+                params.subject_alt_names.push(urn);
+            }
             params.serial_number = Some(number);
             let issued = params.signed_by(&pair, &self.ca, &self.ca_key).unwrap();
             std::fs::write(&key, pair.serialize_pem()).unwrap();
@@ -3178,6 +3185,139 @@ async fn a_peer_over_its_limit_gets_429_and_another_is_served() {
     assert!(taken < 40);
     assert_eq!(a.send_tls(&home.target, None).await.0, 204, "N32-f goes on");
     set_limits(NO_LIMIT, NO_LIMIT);
+}
+
+/// A request of a peer SEPP is not in the name of the SEPP that receives it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_in_the_name_of_the_receiving_sepp_is_refused() {
+    const OWN: &str = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+    const OTHER: &str = "1a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+    let _one = ONE_AT_A_TIME.lock().await;
+    let resolved =
+        nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Sepp);
+    for prins in [false, true] {
+        let home = Home::start(prins).await;
+        let urn = format!("urn:uuid:{OWN}");
+        let (cert, key) = home.pki.issue(&[HOME, &urn]);
+        let port = home.target.rsplit(':').next().unwrap();
+        let mut policy = N32fForwardPolicy::new(
+            SbiProfile::Production,
+            Vec::new(),
+            vec![format!("localhost:{port}")],
+        );
+        policy.tls.ca_cert = home.pki.path("ca.crt");
+        policy.tls.client_cert = Some(cert);
+        policy.tls.client_key = Some(key);
+        set_n32f_forward_policy(policy);
+        let a = home.peer(&[A]);
+        let ctx = if prins {
+            Some(a.establish_prins(A).await)
+        } else {
+            let (status, body) = a.negotiate(A, claim(&[("001", "01")])).await;
+            assert_eq!(status, 200, "{body}");
+            None
+        };
+
+        let requests = |id: &str| {
+            let form = format!("grant_type=client_credentials&nfInstanceId={id}&nfType=SEPP");
+            let json = json!({ "nfInstanceId": id }).to_string();
+            let subscription = json!({ "reqNfInstanceId": id }).to_string();
+            let nfm = "/nnrf-nfm/v1";
+            let form_type = "application/x-www-form-urlencoded";
+            let json_type = "application/json";
+            [
+                (
+                    "GET",
+                    "/nudm-sdm/v2/x".to_string(),
+                    Some(id.to_string()),
+                    None,
+                ),
+                ("DELETE", format!("{nfm}/nf-instances/{id}"), None, None),
+                (
+                    "DELETE",
+                    format!("{nfm}/nf-instances/{}", id.replace('-', "%2D")),
+                    None,
+                    None,
+                ),
+                (
+                    "POST",
+                    "/oauth2/token".into(),
+                    None,
+                    Some((form_type, form.clone())),
+                ),
+                (
+                    "POST",
+                    "/oauth2/token".into(),
+                    None,
+                    Some((form_type, form.replace('-', "%2d"))),
+                ),
+                (
+                    "POST",
+                    "/oauth2/token".into(),
+                    None,
+                    Some((json_type, json)),
+                ),
+                (
+                    "POST",
+                    format!("{nfm}/subscriptions"),
+                    None,
+                    Some((json_type, subscription)),
+                ),
+            ]
+        };
+        for (id, expected) in [
+            (OWN.to_string(), 403),
+            (OWN.to_uppercase(), 403),
+            (resolved.to_string(), 403),
+            (OTHER.to_string(), 204),
+        ] {
+            for (method, path, requester, body) in requests(&id) {
+                let before = home.hits();
+                let mut headers = Vec::new();
+                if let Some(id) = requester {
+                    headers.push((
+                        "3gpp-Sbi-Discovery-requester-nf-instance-id".to_string(),
+                        id,
+                    ));
+                }
+                if let Some((kind, _)) = &body {
+                    headers.push(("content-type".to_string(), kind.to_string()));
+                }
+                let body = body.map(|(_, body)| body);
+                if let Some(ctx) = &ctx {
+                    let url = format!("{}{path}", home.target);
+                    let bytes = body.as_deref().map(str::as_bytes);
+                    let Ok(msg) = prins::protect_message(ctx, method, &url, &headers, bytes) else {
+                        // PRINS carries JSON bodies only.
+                        assert!(headers.iter().any(|(_, v)| v.contains("form")), "{path}");
+                        continue;
+                    };
+                    let msg = serde_json::to_value(msg).unwrap();
+                    a.post("/n32f-forward/v1/n32f-process", msg).await;
+                } else {
+                    let mut request = SbiRequest::get(&path);
+                    request.header.method = method.to_string();
+                    request
+                        .http
+                        .set_header("3gpp-Sbi-Target-apiRoot", &home.target);
+                    for (name, value) in &headers {
+                        request.http.set_header(name, value);
+                    }
+                    if let Some(body) = body {
+                        request.http.set_content(body);
+                    }
+                    let (status, answer) = a.send(request).await;
+                    assert_eq!(status, expected, "{method} {path}: {answer}");
+                }
+                let reached = home.hits() - before;
+                assert_eq!(
+                    reached,
+                    usize::from(expected == 204),
+                    "{prins} {method} {path}"
+                );
+            }
+        }
+    }
 }
 
 /// #1870 for SCPs: a peer SEPP names an SCP, and a target NF behind it, inside this PLMN

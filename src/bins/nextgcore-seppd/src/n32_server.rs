@@ -1115,7 +1115,7 @@ async fn handle_tls_mode_request(request: &HttpRequest) -> HttpResponse {
         logged_method(&rec.method),
         logged_service(&rec.url)
     );
-    let (status, headers, body) = forward_to_target_nf(&rec).await;
+    let (status, headers, body) = forward_to_target_nf(peer.id, &rec).await;
     let mut answer = HttpResponse::with_status(status);
     for (name, value) in headers {
         answer.http.set_header(name, value);
@@ -1623,7 +1623,7 @@ async fn handle_prins_message(msg: &N32fReformattedMessage) -> HttpResponse {
             // TS 29.573 §6.2.4.2: forward the reconstructed request to the
             // target NF, then reformat + PRINS-protect the NF's response as an
             // N32fReformattedRspMsg and return it over N32-f.
-            forward_and_protect_response(&prins_ctx, rec).await
+            forward_and_protect_response(node.id, &prins_ctx, rec).await
         }
         Err(e) => {
             log::error!("N32-f PRINS verification failed: {e}");
@@ -1646,10 +1646,11 @@ async fn handle_prins_message(msg: &N32fReformattedMessage) -> HttpResponse {
 /// N32fReformattedRspMsg to return over N32-f (TS 29.573 §6.2.4.2). An
 /// unresolvable/unreachable target yields a protected gateway-error response.
 async fn forward_and_protect_response(
+    peer: u64,
     prins_ctx: &prins::PrinsContext,
     rec: prins::ReconstructedRequest,
 ) -> HttpResponse {
-    let (status, headers, body) = forward_to_target_nf(&rec).await;
+    let (status, headers, body) = forward_to_target_nf(peer, &rec).await;
     let protect = |status, headers: &[(String, String)], body: Option<&[u8]>| {
         prins::protect_response_message(prins_ctx, &rec.message_id, status, headers, body)
     };
@@ -1785,6 +1786,22 @@ impl N32fForwardPolicy {
         let scps = scps.into_iter().map(|scp| hop(scp, true));
         scps.chain(target.map(|target| hop(target, false)))
             .collect()
+    }
+
+    /// The NF instance IDs of this SEPP: its own, and the one in the client certificate that
+    /// the NFs of this PLMN see on its connections. The file is read each time, as it can be
+    /// renewed.
+    fn own_instance_ids(&self) -> Vec<String> {
+        let of_certificate = || {
+            let certs = nextgcore_sbi::tls::load_certs(self.tls.client_cert.as_deref()?).ok()?;
+            nextgcore_sbi::peer_cert::nf_instance_id_from_der(certs.first()?)
+        };
+        let own = nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Sepp);
+        let mut ids = vec![own.to_string()];
+        ids.extend(of_certificate().filter(|_| self.profile.is_production()));
+        // A certificate can have the URI of a service in the place of an ID.
+        ids.retain(|id| !id.trim().is_empty() && !id.contains('/'));
+        ids
     }
 
     /// Whether a target NF that an SCP is to reach is inside this PLMN. The next hop is
@@ -2100,16 +2117,18 @@ fn relayed_response_headers(
 /// Resolve and reach the target NF for a reconstructed N32-f request, returning
 /// (status, headers, body). Resolution prefers the `3gpp-Sbi-Target-apiRoot`
 /// header, then the absolute URL authority. Unresolvable/unreachable targets
-/// map to a synthesized problem+json response.
+/// map to a synthesized problem+json response. `peer` is the node ID of the SEPP that sent it.
 async fn forward_to_target_nf(
+    peer: u64,
     rec: &prins::ReconstructedRequest,
 ) -> (u16, Vec<(String, String)>, Option<Vec<u8>>) {
-    forward_to_target_nf_under(rec, &n32f_forward_policy()).await
+    forward_to_target_nf_under(peer, rec, &n32f_forward_policy()).await
 }
 
 /// [`forward_to_target_nf`] under an explicit policy (#1870), so a test can
 /// drive the production path without a process-global.
 async fn forward_to_target_nf_under(
+    peer: u64,
     rec: &prins::ReconstructedRequest,
     policy: &N32fForwardPolicy,
 ) -> (u16, Vec<(String, String)>, Option<Vec<u8>>) {
@@ -2122,6 +2141,14 @@ async fn forward_to_target_nf_under(
     if !indirect::is_for_this_plmn(&rec.headers) {
         log::warn!("N32-f: refusing a request for another PLMN than this one");
         return problem_response(400, "the target PLMN is not this one");
+    }
+    if policy
+        .own_instance_ids()
+        .iter()
+        .any(|own| names_as_sender(own, rec))
+    {
+        log::warn!("N32-f: refusing a request in the name of this SEPP");
+        return problem_response(403, "the request is in the name of this SEPP");
     }
     let hops = policy.hops(target.as_deref(), &rec.headers);
     if hops.is_empty() {
@@ -2149,7 +2176,7 @@ async fn forward_to_target_nf_under(
     }
     let content_type = request.http.get_header("Content-Type").cloned();
     let rewritten = rec.body.as_deref().and_then(|body| {
-        let writer = telescopic_writer()?;
+        let writer = telescopic_writer(peer)?;
         writer.rewrite_body(content_type.as_deref()?, body, &is_foreign_host)
     });
     request.http.binary_content = match rewritten {
@@ -2168,6 +2195,34 @@ async fn forward_to_target_nf_under(
         }
     }
     last.unwrap_or_else(|| problem_response(504, "target NF unreachable"))
+}
+
+/// Whether `rec` gives the NF instance `id` as its sender: as the requester of a discovery
+/// by an SCP, in the URI, in an access token request (TS 29.510 §6.3.5.2.2) or as the
+/// requester of a subscription at the NRF (§6.1.6.2.16).
+fn names_as_sender(id: &str, rec: &prins::ReconstructedRequest) -> bool {
+    use nextgcore_sbi::constants::discovery_header::REQUESTER_NF_INSTANCE_ID;
+    use nextgcore_sbi::uri_encode::decode_form_value;
+    let id = id.trim().to_ascii_lowercase();
+    let names_it = |text: &str| decode_form_value(text).to_ascii_lowercase().contains(&id);
+    let as_requester = rec.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case(REQUESTER_NF_INSTANCE_ID) && names_it(value)
+    });
+    if as_requester || names_it(&rec.url) {
+        return true;
+    }
+    let url = decode_form_value(&rec.url);
+    let body = rec.body.as_deref().unwrap_or_default();
+    // JSON is parsed first, as a character of it can be escaped.
+    let json = || serde_json::from_slice::<serde_json::Value>(body).ok();
+    if url.contains("/oauth2/token") {
+        return names_it(&match json() {
+            Some(json) => json.to_string(),
+            None => String::from_utf8_lossy(body).into_owned(),
+        });
+    }
+    url.contains("/nnrf-nfm/")
+        && json().is_some_and(|json| json["reqNfInstanceId"].as_str().is_some_and(names_it))
 }
 
 /// Send `request` to `hop`. An error when it was not sent, so another one can have it.
@@ -2222,13 +2277,15 @@ async fn forward_to_hop(
 /// The status, headers and body of an answer.
 type RelayedAnswer = (u16, Vec<(String, String)>, Option<Vec<u8>>);
 
-/// Set with `--telescopic-fqdn`.
-fn telescopic_writer() -> Option<telescopic::Writer> {
+/// For a message from the peer SEPP with the node ID `from_peer`. Set with
+/// `--telescopic-fqdn`.
+fn telescopic_writer(from_peer: u64) -> Option<telescopic::Writer> {
     let ctx = sepp_self();
     let context = ctx.read().ok()?;
     Some(telescopic::Writer {
         sepp: context.sender.clone()?,
         port: context.telescopic_port?,
+        from_peer,
     })
 }
 
@@ -3285,8 +3342,8 @@ const DISCOVERY_PATH: &str = "/nnrf-disc/";
 
 /// With `--telescopic-fqdn`: the NFs that the NRF of the other PLMN found, by telescopic
 /// FQDNs (TS 33.501 §13.1.1.1 a).
-fn write_telescopic_names(answer: &mut HttpResponse) {
-    let Some(writer) = telescopic_writer().filter(|_| answer.status == 200) else {
+fn write_telescopic_names(answer: &mut HttpResponse, peer: u64) {
+    let Some(writer) = telescopic_writer(peer).filter(|_| answer.status == 200) else {
         return;
     };
     let content_type = answer.http.get_header("Content-Type").cloned();
@@ -3435,7 +3492,7 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
                 answer.http.content = None;
             }
             if method.eq_ignore_ascii_case("GET") && uri.starts_with(DISCOVERY_PATH) {
-                write_telescopic_names(&mut answer);
+                write_telescopic_names(&mut answer, node.id);
             }
             answer
         }
@@ -4538,7 +4595,7 @@ mod tests {
             &[("authorization", "Bearer roaming-token")],
         );
         let (status, _, body) =
-            forward_to_target_nf_under(&rec, &production_policy(&["127.0.0.1"])).await;
+            forward_to_target_nf_under(1, &rec, &production_policy(&["127.0.0.1"])).await;
         assert_eq!(status, 400);
         let text = String::from_utf8(body.unwrap()).unwrap();
         assert!(text.contains("not https"), "{text}");
@@ -4559,7 +4616,7 @@ mod tests {
             format!("https://udm.{HOME}@127.0.0.1:{port}"),
         ] {
             let rec = reconstructed(&target, &[]);
-            let (status, _, _) = forward_to_target_nf_under(&rec, &production_policy(&[])).await;
+            let (status, _, _) = forward_to_target_nf_under(1, &rec, &production_policy(&[])).await;
             assert_eq!(status, 400, "{target} must be refused");
         }
         assert!(
@@ -4717,7 +4774,7 @@ mod tests {
             ],
         );
         let dev = N32fForwardPolicy::new(SbiProfile::Dev, Vec::new(), Vec::new());
-        let (status, _, body) = forward_to_target_nf_under(&rec, &dev).await;
+        let (status, _, body) = forward_to_target_nf_under(1, &rec, &dev).await;
         assert_eq!(status, 200);
         let names: Vec<String> = serde_json::from_slice(&body.unwrap()).unwrap();
         for kept in ["authorization", "3gpp-sbi-message-priority"] {
@@ -4968,7 +5025,7 @@ mod tests {
                 &format!("https://localhost:{}", admitted_addr.port()),
                 &[("authorization", "Bearer roaming-token")],
             );
-            let (status, headers, _) = forward_to_target_nf_under(&rec, &policy).await;
+            let (status, headers, _) = forward_to_target_nf_under(1, &rec, &policy).await;
             assert_eq!(status, 307, "{location}");
             let relayed = headers.iter().find(|(name, _)| name == "location");
             assert_eq!(relayed.map(|(_, v)| v), Some(&location));

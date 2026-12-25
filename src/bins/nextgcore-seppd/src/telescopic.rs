@@ -32,8 +32,9 @@
 //!   with the period character". Nothing is stored, so another SEPP of the PLMN, or
 //!   this one after a restart, knows the name too.
 //! * **`tl` and the first 16 octets of its SHA-256 in hex** for a name that the first
-//!   form cannot carry: one with `--` in it, or longer than a label. These are in a
-//!   bounded store.
+//!   form cannot carry: one with `--` in it, or longer than a label. These are stored:
+//!   those that an NF asked for in one bounded store, those from the messages of a peer
+//!   SEPP in one for that peer, where a new one takes the place of the oldest.
 //!
 //! # In messages (`--telescopic-fqdn`)
 //!
@@ -42,7 +43,7 @@
 //! answer, and the URIs in the body of a request, which are its callback URIs. A
 //! telescopic FQDN as the target of a request is understood always.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{OnceLock, RwLock};
 
 use nextgcore_sbi::multipart;
@@ -77,6 +78,11 @@ pub struct TelescopicMapping {
 /// is a response the procedure already defines.
 pub const MAX_TELESCOPIC_MAPPINGS: usize = 8192;
 
+/// The most names from the messages of one peer SEPP that are kept
+/// ([`Writer::from_peer`]). The oldest gives way to a new one, so what a peer sends has an
+/// effect on its own names only.
+pub const MAX_NAMES_OF_A_PEER: usize = 1024;
+
 /// Prefix on every label that is a hash. A DNS label must not start with a digit for
 /// some resolvers and must not start with a hyphen at all, so the hex digest is
 /// prefixed rather than used bare.
@@ -86,6 +92,37 @@ static MAPPINGS: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
 
 fn store() -> &'static RwLock<HashMap<String, String>> {
     MAPPINGS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// The names from the messages of one peer, by label, and the labels in the order in which
+/// they came.
+#[derive(Default)]
+struct PeerNames {
+    names: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+/// By the peer's node ID: one entry for each peer that sent such a name.
+static FROM_PEERS: OnceLock<RwLock<HashMap<u64, PeerNames>>> = OnceLock::new();
+
+fn from_peers() -> &'static RwLock<HashMap<u64, PeerNames>> {
+    FROM_PEERS.get_or_init(Default::default)
+}
+
+/// Keep `name`, from a message of `peer`, as what `label` stands for.
+fn keep_name_of_peer(peer: u64, label: &str, name: &str) {
+    let mut peers = from_peers().write().unwrap_or_else(|e| e.into_inner());
+    let of_peer = peers.entry(peer).or_default();
+    if of_peer.names.contains_key(label) {
+        // In use still: the last one to go.
+        of_peer.order.retain(|kept| kept != label);
+    } else if of_peer.names.len() >= MAX_NAMES_OF_A_PEER {
+        if let Some(oldest) = of_peer.order.pop_front() {
+            of_peer.names.remove(&oldest);
+        }
+    }
+    of_peer.names.insert(label.to_string(), name.to_string());
+    of_peer.order.push_back(label.to_string());
 }
 
 /// The telescopic label for a foreign FQDN, or for the authority of a URI. Without its
@@ -201,7 +238,12 @@ pub fn map_foreign_fqdn(foreign_fqdn: &str, sepp_domain: &str) -> TelescopicMapp
 /// issued it. `None` is the procedure's own "no existing mapping" answer.
 pub fn resolve_label(label: &str) -> Option<String> {
     let label = label.trim().to_ascii_lowercase();
-    name_in(&label).or_else(|| store().read().ok()?.get(&label).cloned())
+    name_in(&label)
+        .or_else(|| store().read().ok()?.get(&label).cloned())
+        .or_else(|| {
+            let peers = from_peers().read().unwrap_or_else(|e| e.into_inner());
+            peers.values().find_map(|p| p.names.get(&label).cloned())
+        })
 }
 
 /// What the target of a request is.
@@ -252,14 +294,19 @@ pub struct Writer {
     pub sepp: String,
     /// The port where the NFs of this PLMN reach it.
     pub port: u16,
+    /// The node ID of the peer SEPP that sent the message.
+    pub from_peer: u64,
 }
 
 impl Writer {
-    /// The telescopic FQDN of `authority`; `None` when its label could not be stored.
-    fn name_for(&self, authority: &str) -> Option<String> {
-        let label = map_foreign_fqdn(authority, &self.sepp).telescopic_label?;
-        resolve_label(&label)?;
-        Some(format!("{label}.{}", normalise_fqdn(&self.sepp)))
+    /// The telescopic FQDN of `authority`.
+    fn name_for(&self, authority: &str) -> String {
+        let name = normalise_fqdn(authority);
+        let label = label_for(&name);
+        if name_in(&label).is_none() {
+            keep_name_of_peer(self.from_peer, &label, &name);
+        }
+        format!("{label}.{}", normalise_fqdn(&self.sepp))
     }
 
     /// `uri` at this SEPP, when it is absolute and at an FQDN that `is_foreign`.
@@ -279,7 +326,7 @@ impl Writer {
             return None;
         }
         // With its port, as that of the new URI is the one of this SEPP.
-        let name = self.name_for(&format!("{}:{port}", normalise_fqdn(host)))?;
+        let name = self.name_for(&format!("{}:{port}", normalise_fqdn(host)));
         Some(format!("{scheme}://{name}:{}{path}", self.port))
     }
 
@@ -301,13 +348,8 @@ impl Writer {
                     Value::String(name)
                         if matches!(key.as_str(), "fqdn" | "interPlmnFqdn") && is_foreign(name) =>
                     {
-                        match self.name_for(name) {
-                            Some(new) => {
-                                *name = new;
-                                1
-                            }
-                            None => 0,
-                        }
+                        *name = self.name_for(name);
+                        1
                     }
                     value => self.rewrite(value, is_foreign),
                 })
@@ -358,6 +400,8 @@ pub fn clear_mappings() {
     if let Ok(mut map) = store().write() {
         map.clear();
     }
+    let mut peers = from_peers().write().unwrap_or_else(|e| e.into_inner());
+    peers.clear();
 }
 
 #[cfg(test)]
@@ -539,12 +583,55 @@ mod tests {
         assert_eq!(resolve_target("https://a.b", ""), Target::Plain);
     }
 
+    /// A peer that sends any number of names has an effect on its own ones only.
+    #[test]
+    fn the_names_of_one_peer_take_no_room_of_another() {
+        let _g = lock();
+        clear_mappings();
+        let writer = |from_peer| Writer {
+            sepp: SEPP.to_string(),
+            port: 7777,
+            from_peer,
+        };
+        let name = |n: usize| format!("a--{n}.{AMF}");
+        let known = |fqdn: &str| resolve_label(fqdn.split('.').next().unwrap());
+        let of_two = writer(2).name_for("b--1.example.org");
+        let asked = map_foreign_fqdn("c--1.example.org", SEPP);
+        let one = writer(1);
+        let first = one.name_for(&name(0));
+        let second = one.name_for(&name(1));
+        for n in 2..MAX_NAMES_OF_A_PEER {
+            one.name_for(&name(n));
+        }
+        // All fit. The first one is in use again, so the second one is the oldest.
+        assert_eq!(known(&second), Some(name(1)));
+        assert_eq!(one.name_for(&name(0)), first);
+        let new = one.name_for(&name(MAX_NAMES_OF_A_PEER));
+        assert_eq!(known(&new), Some(name(MAX_NAMES_OF_A_PEER)));
+        assert_eq!(known(&second), None);
+        assert_eq!(known(&first), Some(name(0)));
+        for n in 0..2 * MAX_NAMES_OF_A_PEER {
+            one.name_for(&format!("d--{n}.example.org"));
+        }
+        {
+            let peers = from_peers().read().unwrap();
+            assert_eq!(peers[&1].names.len(), MAX_NAMES_OF_A_PEER);
+            assert_eq!(peers[&1].order.len(), MAX_NAMES_OF_A_PEER);
+        }
+        assert_eq!(known(&of_two).as_deref(), Some("b--1.example.org"));
+        let asked = asked.telescopic_label.unwrap();
+        assert_eq!(resolve_label(&asked).as_deref(), Some("c--1.example.org"));
+        assert_eq!(mapping_count(), 1, "messages use no room of the service");
+        clear_mappings();
+    }
+
     #[test]
     fn foreign_names_in_a_body_become_telescopic() {
         let _g = lock();
         let writer = Writer {
             sepp: SEPP.to_string(),
             port: 7777,
+            from_peer: 1,
         };
         let foreign = |host: &str| {
             host.to_ascii_lowercase()
