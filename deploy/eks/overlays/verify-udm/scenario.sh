@@ -8,6 +8,10 @@
 #                   to it and another event names it as failed.
 #   gpsi     #2789  A subscription for the GPSI of the first UE is made, one for an unknown GPSI
 #                   or for a group is refused.
+#   silent   #2776  A PDU session is registered and deregistered within 3 s each while the
+#                   callback of a subscriber to it does not answer.
+#   auth     #2787  The first UE is authenticated in two invented serving networks. Each result
+#                   is removed by its own ID only, and that of the other network stays.
 #   outage   #3163  Without a UDR the UE context in AMF data is 503, not 404. The UDR is stopped
 #                   for this and started again.
 #
@@ -19,7 +23,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="context events gpsi outage"
+CASES="context events gpsi silent auth outage"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
@@ -92,6 +96,34 @@ case_gpsi() {
   seen+=" unknown=$(subscribe gpsi-unknown msisdn-999999999999999 PDN_CONNECTIVITY_STATUS) $(get gpsi-unknown 'd["cause"]')"
   seen+=" group=$(subscribe gpsi-group extgroupid-verify@example.org PDN_CONNECTIVITY_STATUS)"
   [[ "${seen}" == "known=201 unknown=404 USER_NOT_FOUND group=501" ]]
+}
+case_silent() { # 192.0.2.1 (RFC 5737) is nobody's address
+  local id made gone session="/nudm-uecm/v1/${SUPI}/registrations/smf-registrations/15"
+  ask silent "/nudm-ee/v1/${SUPI}/ee-subscriptions" -X POST -H 'content-type: application/json' \
+    -d '{"callbackReference":"http://192.0.2.1:9/ee","monitoringConfigurations":{"1":{"eventType":"PDN_CONNECTIVITY_STATUS"}}}' >/dev/null
+  id="$(get silent 'd["eeSubscription"]["subscriptionId"]')"
+  [[ "${id}" != none ]] || { seen="no subscription"; return 1; }
+  made="$(ask silent-made "${session}" --max-time 3 -X PUT -H 'content-type: application/json' \
+    -d '{"smfInstanceId":"5a4e8f2c-0000-4000-8000-000000002776","pduSessionId":15,"singleNssai":{"sst":1},"dnn":"verify","plmnId":{"mcc":"999","mnc":"70"}}')"
+  gone="$(ask silent-gone "${session}" --max-time 3 -X DELETE)"
+  ask silent-end "/nudm-ee/v1/${SUPI}/ee-subscriptions/${id}" -X DELETE >/dev/null
+  seen="registered=${made} deregistered=${gone}"
+  [[ "${seen}" == "registered=201 deregistered=204" ]]
+}
+auth_event() { # NAME PATH METHOD NETWORK: an AuthEvent of NETWORK is sent, its status printed
+  ask "$1" "/nudm-ueau/v1/${SUPI}/auth-events$2" -D - -X "$3" -H 'content-type: application/json' \
+    -d "{\"nfInstanceId\":\"5a4e8f2c-0000-4000-8000-000000002787\",\"success\":true,\"timeStamp\":\"2026-01-01T00:00:00Z\",\"authType\":\"5G_AKA\",\"servingNetworkName\":\"$4\"}"
+}
+case_auth() {
+  local a=5G:mnc997.mcc999.3gppnetwork.org b=5G:mnc998.mcc999.3gppnetwork.org id_a id_b
+  id_of() { tr -d '\r' <"${S}/$1.txt" | sed -nE 's|^[Ll]ocation: .*/auth-events/([^/]+)$|/\1|p'; }
+  seen="made=$(auth_event auth-a "" POST "${a}"),$(auth_event auth-b "" POST "${b}")"
+  id_a="$(id_of auth-a)" id_b="$(id_of auth-b)"
+  [[ -n "${id_a}" && -n "${id_b}" ]] || { seen+=" without an ID"; return 1; }
+  seen+=" by the other ID=$(auth_event auth-other "${id_b}" PUT "${a}")"
+  seen+=" removed=$(auth_event auth-end-a "${id_a}" PUT "${a}"),$(auth_event auth-end-b "${id_b}" PUT "${b}")"
+  seen+=" again=$(auth_event auth-again "${id_a}" PUT "${a}")"
+  [[ "${seen}" == "made=201,201 by the other ID=404 removed=204,204 again=404" ]]
 }
 case_outage() {
   local status
