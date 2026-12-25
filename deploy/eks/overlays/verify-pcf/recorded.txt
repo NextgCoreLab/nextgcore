@@ -73,3 +73,13 @@ pc-events now first=2 once=1 other_slice=0
 pc-events now once=404
 pc-events now after=404
 pc-events now silent_consumers=200 waits=0
+bsf-binding before no_bsf=none
+bsf-binding before bsf_is_there=none
+bsf-binding before bsf_restarted=none
+bsf-binding before ipv6=none
+bsf-binding before ethernet=none asked=0
+bsf-binding now no_bsf=none
+bsf-binding now bsf_is_there=10.45.0.9
+bsf-binding now bsf_restarted=10.45.0.9
+bsf-binding now ipv6=2001:db8:2869::/64
+bsf-binding now ethernet=0a-00-00-28-69-01 asked=1
