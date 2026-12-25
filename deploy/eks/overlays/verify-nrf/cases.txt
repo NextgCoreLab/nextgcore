@@ -1,0 +1,40 @@
+# The requests of verify-nrf and what the NRF must answer, given profiles.json.
+#
+#   name     of the request
+#   case     the VERIFY_CASE that sends it
+#   resource disc: NF discovery (TS 29.510 §6.2.3.2.3.1); otherwise the name of the NF
+#            whose profile is read (§6.1.3.3.3.1)
+#   query    its parameters; scenario.sh percent-encodes the values
+#   answer   each NF in the answer by its nfInstanceName, sorted. After it, its services by
+#            the attribute that has them (array: nfServices, map: nfServiceList), and the
+#            slices of the profile as sst or sst-sd; - is an empty answer
+#
+# name           case           resource  query  answer
+map-as-array     service-map    disc      target-nf-type=AUSF&requester-nf-type=AMF&service-names=nausf-auth  array-only array=nausf-auth + map-only array=nausf-auth
+map-as-map       service-map    disc      target-nf-type=AUSF&requester-nf-type=AMF&service-names=nausf-auth&requester-features=20  array-only map=nausf-auth + map-only map=nausf-auth
+only-in-map      service-map    disc      target-nf-type=AUSF&requester-nf-type=UDM&service-names=nausf-sorprotection  map-only array=nausf-sorprotection
+read-as-array    service-map    map-only  -  map-only array=nausf-auth,nausf-sorprotection
+read-as-map      service-map    map-only  requester-features=1  map-only map=nausf-auth,nausf-sorprotection
+allowed-amf      allowed-types  disc      target-nf-type=PCF&requester-nf-type=AMF&target-nf-instance-id=two-lists  two-lists array=npcf-am-policy-control
+allowed-smf      allowed-types  disc      target-nf-type=PCF&requester-nf-type=SMF&target-nf-instance-id=two-lists  two-lists array=npcf-smpolicycontrol
+allowed-profile  allowed-types  disc      target-nf-type=PCF&requester-nf-type=AMF&target-nf-instance-id=smf-only  smf-only
+allowed-named    allowed-types  disc      target-nf-type=PCF&requester-nf-type=AMF&target-nf-instance-id=smf-only&service-names=npcf-smpolicycontrol  -
+slice-per-plmn   slices         disc      target-nf-type=LMF&requester-nf-type=AMF&snssais=[{"sst":2}]  per-plmn slices=2
+slice-overridden slices         disc      target-nf-type=LMF&requester-nf-type=AMF&snssais=[{"sst":1}]  -
+slice-other-plmn slices         disc      target-nf-type=LMF&requester-nf-type=AMF&snssais=[{"sst":4}]&target-plmn-list=[{"mcc":"999","mnc":"70"}]  -
+slice-range      slices         disc      target-nf-type=LMF&requester-nf-type=AMF&snssais=[{"sst":5,"sd":"000015"}]  ranges slices=5-000015
+slice-off-range  slices         disc      target-nf-type=LMF&requester-nf-type=AMF&snssais=[{"sst":5,"sd":"000020"}]  -
+slice-wildcard   slices         disc      target-nf-type=LMF&requester-nf-type=AMF&snssais=[{"sst":6,"sd":"0000aa"}]  ranges slices=6-0000aa
+slice-of-service slices         disc      target-nf-type=LMF&requester-nf-type=AMF&snssais=[{"sst":7}]  by-service array=nlmf-loc slices=7
+dnn-in-slice     dnn            disc      target-nf-type=SMF&requester-nf-type=AMF&dnn=ims&snssais=[{"sst":2}]  two-slices
+dnn-other-slice  dnn            disc      target-nf-type=SMF&requester-nf-type=AMF&dnn=ims&snssais=[{"sst":1}]  -
+dnn-any-slice    dnn            disc      target-nf-type=SMF&requester-nf-type=AMF&dnn=ims  two-slices
+dnn-in-map       dnn            disc      target-nf-type=SMF&requester-nf-type=AMF&dnn=iot  smf-map
+udm-one-entry    subscribers    disc      target-nf-type=UDM&requester-nf-type=AMF&supi=imsi-999700000000150&routing-indicator=1  two-groups
+udm-two-entries  subscribers    disc      target-nf-type=UDM&requester-nf-type=AMF&supi=imsi-999700000000150&routing-indicator=2  -
+udm-no-entry     subscribers    disc      target-nf-type=UDM&requester-nf-type=AMF&supi=imsi-999700000000300  -
+chf-supi         subscribers    disc      target-nf-type=CHF&requester-nf-type=SMF&supi=imsi-999700000000150  charging
+chf-other-supi   subscribers    disc      target-nf-type=CHF&requester-nf-type=SMF&supi=imsi-999700000000200  -
+chf-other-gpsi   subscribers    disc      target-nf-type=CHF&requester-nf-type=SMF&gpsi=msisdn-99123  -
+pcf-supi         subscribers    disc      target-nf-type=PCF&requester-nf-type=SMF&target-nf-instance-id=policy&supi=imsi-999700000000150  policy
+pcf-other-supi   subscribers    disc      target-nf-type=PCF&requester-nf-type=SMF&target-nf-instance-id=policy&supi=imsi-999700000000200  -
