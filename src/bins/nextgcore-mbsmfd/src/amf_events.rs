@@ -1,63 +1,186 @@
-//! What the AMF reports on a broadcast MBS session (Namf_MBSBroadcast
-//! ContextStatusNotify, TS 29.518 §5.6.2.5), and what the MB-SMF does about it
-//! (#3119): it answers an NG-RAN node that asks for the transport of the session,
-//! and starts the session again at a restarted or new node (TS 23.527 §8.3.2.3).
+//! What the AMF says of the NG-RAN nodes of a broadcast MBS session, in its answers and
+//! in Namf_MBSBroadcast ContextStatusNotify (TS 29.518 §5.6.2), and what the MB-SMF does
+//! about it (#3118, #3119): the MB-UPF is told of each node's tunnel, a node that asks
+//! for the transport of the session is answered, and a restarted or new node gets the
+//! session again (TS 23.527 §8.3.2.3).
 
-use crate::context::{AmfMbsContext, MbsSession};
+use crate::context::{canonical_ran_node_key, AmfMbsContext, MbsSession};
+use crate::n4mb_apply::{self, NotChanged};
+use crate::n4mb_rules::Tunnel;
 use crate::{lane, mbsmf_self, n2_mbs_transfer, namf_client};
 use nextgcore_sbi::message::{SbiPart, SbiRequest, SbiResponse};
 use serde_json::{json, Value};
 
-/// The answers to the Broadcast Session Transport Request Transfers of a
-/// notification: `n2MbsSmInfoList` entries and their binary parts, none when it
-/// has no request.
-///
-/// A request always names the node's own tunnel end (TS 38.413
-/// `mBS-SessionTNLInfoNGRAN`), and the MB-UPF is not told of those yet, so every
-/// answer is a Failure Transfer: a Response would promise the node user data that
-/// never comes.
-pub fn transport_answers(
+/// The nodes that a message of the AMF is about, each with the tunnel it has now.
+pub type NodeTunnels = Vec<(String, Option<Tunnel>)>;
+
+/// The key of the node `ran_id`. One without an ID is told apart by its tunnel.
+fn node_key(ran_id: &Value, tunnel: Option<&Tunnel>) -> Option<String> {
+    canonical_ran_node_key(ran_id).or_else(|| tunnel.map(|t| format!("{t:?}")))
+}
+
+/// What the NG-RAN containers of `body` (its `n2MbsSmInfoList`) say about the nodes'
+/// tunnels. A container that cannot be read is logged: the AMF, which only relays it,
+/// could do nothing about an error.
+pub fn tunnels(session_id: u64, body: &Value, parts: &[SbiPart]) -> NodeTunnels {
+    let mut found = Vec::new();
+    for info in list(body, "n2MbsSmInfoList") {
+        let (node, content_id) = (&info["ranId"], &info["ngapData"]["contentId"]);
+        match info["ngapIeType"].as_str() {
+            Some("MBS_SES_RSP") => {
+                let part = parts
+                    .iter()
+                    .find(|p| p.content_id.as_deref() == content_id.as_str());
+                let data = part.map_or(&[][..], |p| &p.data);
+                match n2_mbs_transfer::setup_or_mod_response_tunnel(data) {
+                    // None is given when it takes the multicast transport, or keeps the
+                    // tunnel it has.
+                    Ok(None) => {}
+                    Ok(Some(tunnel)) => {
+                        let key = node_key(node, Some(&tunnel));
+                        found.extend(key.map(|k| (k, Some(tunnel))));
+                    }
+                    Err(e) => log::error!(
+                        "MBS session {session_id}: NG-RAN node {node} gets no data, its answer \
+                         cannot be read: {e}"
+                    ),
+                }
+            }
+            Some("MBS_SES_REL_RSP") => found.extend(node_key(node, None).map(|k| (k, None))),
+            // It keeps what it has: nothing, or the session as it was before an update.
+            Some("MBS_SES_FAIL") => {
+                log::warn!("MBS session {session_id}: NG-RAN node {node} refused the request")
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The nodes that do not have the session any more, by the events of `body`.
+pub fn lost_nodes(body: &Value) -> NodeTunnels {
+    let events = list(body, "operationEvents").iter();
+    events
+        .flat_map(|e| list(e, "ngranFailureEventList"))
+        .filter_map(|failure| Some((node_key(&failure["ngranId"], None)?, None)))
+        .collect()
+}
+
+/// One Broadcast Session Transport Request Transfer of a notification.
+pub struct TransportRequest {
+    tmgi: n2_mbs_transfer::NgapTmgi,
+    tunnel: Tunnel,
+    node: Option<Value>,
+}
+
+/// The transport requests of a notification for `session`.
+pub fn transport_requests(
     body: &Value,
     request: &SbiRequest,
     session: Option<&MbsSession>,
-) -> Result<(Vec<Value>, Vec<SbiPart>), Box<SbiResponse>> {
+) -> Result<Vec<TransportRequest>, Box<SbiResponse>> {
     let refuse = |detail: &str| {
         Box::new(crate::send_bad_request(
             detail,
             Some("MANDATORY_IE_INCORRECT"),
         ))
     };
-    let mut answers = Vec::new();
-    let mut parts = Vec::new();
+    let mut requests = Vec::new();
     for info in list(body, "n2MbsSmInfoList") {
         if info["ngapIeType"] != "BC_TRA_REQ" {
             continue;
         }
         let content_id = info["ngapData"]["contentId"].as_str().unwrap_or_default();
         let part = crate::resolve_n2_part(request, content_id)?;
-        let (tmgi, failure) = n2_mbs_transfer::broadcast_transport_failure_for(&part.data)
+        let (tmgi, tunnel) = n2_mbs_transfer::parse_broadcast_transport_request(&part.data)
             .map_err(|e| refuse(&e.to_string()))?;
         if session.is_some_and(|s| !crate::transfer_tmgi_matches(&tmgi, &s.tmgi)) {
             return Err(refuse(
                 "the Broadcast Session Transport Request Transfer is for another MBS session",
             ));
         }
+        requests.push(TransportRequest {
+            tmgi,
+            tunnel,
+            node: info.get("ranId").cloned(),
+        });
+    }
+    Ok(requests)
+}
+
+/// Have the MB-UPF send the session to the tunnel of each request, and answer it:
+/// `n2MbsSmInfoList` entries and their binary parts. A Response promises the node user
+/// data, so where the MB-UPF does not send any it gets a Failure.
+pub async fn answer_transport_requests(
+    session_id: u64,
+    requests: Vec<TransportRequest>,
+) -> (Vec<Value>, Vec<SbiPart>) {
+    let mut answers = Vec::new();
+    let mut parts = Vec::new();
+    for TransportRequest { tmgi, tunnel, node } in requests {
+        let key = node_key(node.as_ref().unwrap_or(&Value::Null), Some(&tunnel));
+        let served = serve(session_id, key.unwrap_or_default(), tunnel).await;
+        let (kind, transfer) = if served {
+            (
+                "BC_TRA_RSP",
+                n2_mbs_transfer::broadcast_transport_response(tmgi),
+            )
+        } else {
+            (
+                "BC_TRA_FAIL",
+                n2_mbs_transfer::broadcast_transport_failure(tmgi),
+            )
+        };
+        let transfer = match transfer {
+            Ok(t) => t,
+            Err(e) => {
+                log::error!("MBS session {session_id}: {e}");
+                continue;
+            }
+        };
         let content_id = format!("n2-{}", answers.len() + 1);
         let mut answer = json!({
-            "ngapIeType": "BC_TRA_FAIL",
+            "ngapIeType": kind,
             "ngapData": { "contentId": content_id },
         });
-        if let Some(node) = info.get("ranId") {
-            answer["ranId"] = node.clone();
+        if let Some(node) = node {
+            answer["ranId"] = node;
         }
         answers.push(answer);
         parts.push(SbiPart::with_content(
             content_id,
             crate::APPLICATION_NGAP,
-            bytes::Bytes::from(failure),
+            bytes::Bytes::from(transfer),
         ));
     }
-    Ok((answers, parts))
+    (answers, parts)
+}
+
+/// Give the node `key` of session `id` the session by `tunnel`, when the MB-UPF does.
+/// Returns whether it does.
+pub async fn serve(id: u64, key: String, tunnel: Tunnel) -> bool {
+    let changed = n4mb_apply::change(id, |s| {
+        s.ran_tunnels.insert(key.clone(), tunnel);
+        Ok(())
+    })
+    .await;
+    match changed {
+        Ok(changed) if changed.on_mb_upf => true,
+        // No MB-UPF has the session: the node is told that it gets no data by this tunnel.
+        Ok(changed) => {
+            let before = changed.before.ran_tunnels.get(&key).copied();
+            if n4mb_apply::store_tunnels(id, &[(key, before)]) {
+                n4mb_apply::apply(id).await;
+            }
+            false
+        }
+        Err(e) => {
+            if let NotChanged::MbUpf(e) = e {
+                log::error!("[N4mb] MBS session {id}: no data for NG-RAN node {key}: {e}");
+            }
+            false
+        }
+    }
 }
 
 /// The 200 to a notification with transport requests (`ContextStatusNotificationResponse`).
@@ -104,15 +227,15 @@ fn list<'a>(of: &'a Value, member: &str) -> &'a [Value] {
     of[member].as_array().map_or(&[], Vec::as_slice)
 }
 
-/// Start the session of the AMF context `token` names at `nodes`: a ContextUpdate
-/// with the session's present QoS flows, sent again on
+/// Bring the AMF context that `token` names up to date with its session, as `scope` says:
+/// a ContextUpdate with what the session is now, sent again on
 /// [`crate::AMF_RELEASE_RETRY_DELAYS`] while the AMF does not answer.
-pub async fn start_session_at(token: String, nodes: Vec<Value>) {
+pub async fn update_context(token: String, scope: UpdateScope) {
     let mut delays = crate::AMF_RELEASE_RETRY_DELAYS.into_iter();
     loop {
         // Read each time: the session may have been released or changed since.
         let Some((context, _)) = held(&token) else {
-            log::info!("MBS: a broadcast session ended before its NG-RAN node got it again");
+            log::info!("MBS: a broadcast session ended before its AMF context was updated");
             return;
         };
         let answered = {
@@ -121,23 +244,36 @@ pub async fn start_session_at(token: String, nodes: Vec<Value>) {
             let Some((context, session)) = held(&token) else {
                 return;
             };
-            namf_client::context_update(&context, &session.qos_flows, &nodes).await
+            let answer = namf_client::context_update(&context, &session, &scope).await;
+            answer.map(|(body, parts)| (session.id, tunnels(session.id, &body, &parts)))
         };
-        if answered {
+        if let Some((session_id, tunnels)) = answered {
+            if n4mb_apply::store_tunnels(session_id, &tunnels) {
+                n4mb_apply::apply(session_id).await;
+            }
             return;
         }
         let Some(delay) = delays.next() else {
             log::error!(
-                "MBS: AMF {}:{} MBS context {}: {} NG-RAN node(s) stay without the session",
+                "MBS: AMF {}:{} MBS context {} is not updated ({scope:?}); the NG-RAN keeps \
+                 the session as it was",
                 context.host,
                 context.port,
                 context.context_ref,
-                nodes.len()
             );
             return;
         };
         tokio::time::sleep(delay).await;
     }
+}
+
+/// What a ContextUpdate is for.
+#[derive(Debug)]
+pub enum UpdateScope {
+    /// The session is to be started at these NG-RAN nodes only.
+    Nodes(Vec<Value>),
+    /// The session has changed.
+    Session { service_area: bool, qos_flows: bool },
 }
 
 fn held(token: &str) -> Option<(AmfMbsContext, MbsSession)> {

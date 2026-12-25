@@ -170,8 +170,4 @@ async fn a_create_without_an_identity_is_refused_with_a_reject_2730() {
 #[test]
 fn a_pei_is_not_logged_2730() {
     assert!(!context::log_ue(PEI).contains("354091"));
-    assert_eq!(
-        context::log_ue("imsi-001010000000001"),
-        "imsi-001010000000001"
-    );
 }

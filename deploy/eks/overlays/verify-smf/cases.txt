@@ -103,3 +103,5 @@ state-file sessions=1000 creates=100 control=valid p95_without=[0-9.]+ p95=0\.[0
 state-file sessions=10000 creates=100 control=valid p95_without=[0-9.]+ p95=0\.[0-4][0-9]* median=0\.[0-9]+ write=[0-9.]+ failures=0
 state-file after_kill=200 retrieve=200 upf=same
 state-file path_switch=200 tunnel=327681:127\.0\.0\.3 state_file=new
+# log-identities (#3323): how many lines of the log have a SUPI or the PEI, and how many UEs have a name.
+log-identities released=204 emergency=201/EST-ACCEPT supi=0 pei=0 names=3

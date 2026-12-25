@@ -425,6 +425,7 @@ smf:
 The example file follows an Open5GS-style layout, but the typed deserializer reads only some of it (unknown keys are silently dropped). The following sections in the shipped example currently have **no effect** on `nextgcore-smfd`:
 
 - `logger` — logging is controlled by `env_logger` (`RUST_LOG`, default `info`), not this section.
+- **Subscribers in the log (#3323).** At info level and above the log has no SUPI, GPSI or PEI. A UE has a name such as `ue-3f9a10c2`, the same in all lines of one run of the SMF and another one after a restart. To find the lines of a subscriber, run the SMF with `RUST_LOG=nextgcore_smfd=debug`: at each session establishment one line has the name and the SUPI. A callback URI of a consumer is logged without its last segment and without a SUPI.
 - `global.max.peer` — not read.
 - `smf.pfcp` — PFCP addressing comes from the `SMF_PFCP_*` / `UPF_PFCP_*` environment variables.
 - `smf.gtpu`, `smf.metrics` — not deserialized (the metrics port is `SMF_METRICS_PORT`).

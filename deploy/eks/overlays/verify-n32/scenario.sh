@@ -171,6 +171,14 @@ hash_of() { echo "sha256=$(openssl dgst -sha256 -r "$1" | cut -d' ' -f1)"; }
 # A SEPP in PRINS mode writes the JSON of a body anew, without spaces, and a new boundary.
 [[ "${mode}" == PRINS ]] && space="" || space=" "
 NRF="nrf.${HOME_NET}:7443" UDM="udm.${HOME_NET}:7444"
+label="nrf.${HOME_NET}" label="${label//./--}"
+# to_scp NAME TO CERT CURL-ARGUMENT...: a request without a target NF.
+to_scp() {
+  local name="$1" to="$2" cert="$3"; shift 3
+  printf '{"verify": "%s"}' "${name}" >"${P}/body"
+  hash_of "${P}/body" >"${S}/${name}.sent"
+  send "${name}" "${to}" "${cert}" /nudm-uecm/v1/verify "${JSON[@]}" "$@" <"${P}/body"
+}
 request() { # NAME TO CERT
   local kind="${1#prins-}"
   [[ "${CASE}" != recovery-* ]] || kind=post
@@ -185,6 +193,9 @@ request() { # NAME TO CERT
         -H "3gpp-Sbi-Target-apiRoot: https://${NRF}" </dev/null ;;
     post | direct | other-cert | wrong-ca) subscribe "$@" "${NRF}" ;;
     token-plmn) subscribe "$@" "${NRF}" -H "Authorization: Bearer ${token}" ;;
+    telescopic) subscribe "$@" "${label}--p7443.sepp.${VISITED_NET}" ;;
+    scp-named) to_scp "$@" -H "3gpp-Sbi-Scp-apiRoot: https://${UDM}" ;;
+    scp-plmn) to_scp "$@" -H '3gpp-Sbi-Discovery-target-plmn-list: [{"mcc":"999","mnc":"70"}]' ;;
     origin-plmn) subscribe "$@" "${NRF}" -H '3gpp-Sbi-Originating-Network-Id: 002-02' ;;
     handshake-name) handshake "$@" "sepp.${VISITED_NET}" 002 02 ;;
     handshake-plmn) handshake "$@" "sepp.${OTHER_NET}" 001 01 ;;

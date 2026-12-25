@@ -20,6 +20,10 @@
 # - is none. After each request the visited SEPP's own subscription is sent (direct),
 # which must be accepted: a refused request differs from it in one thing.
 #
+# The requests scp-* name no target NF: scp-named an SCP of the home PLMN, scp-plmn only
+# that PLMN, for which the home SEPP has an --scp. Both are the home NF udm here. The
+# target of telescopic is the NRF by a telescopic FQDN of the visited SEPP.
+#
 # The request rate is sent 300 times on one connection, which is above the N32-c limit of a
 # peer SEPP; what must be seen is the first 429. Another peer is served right after it.
 #
@@ -43,6 +47,9 @@ handshake-plmn      handshake    home   other     403     NEGOTIATION_NOT_ALLOWE
 redirect-307        redirect     sepps  nf        307     -                                both  redirect  body     1       -
 redirect-308        redirect     sepps  nf        308     -                                both  redirect  body     1       -
 multipart           multipart    sepps  nf        204     -                                both  -         body     1       -
+scp-named           scp          sepps  nf        204     -                                both  -         body     1       -
+scp-plmn            scp          sepps  nf        204     -                                both  -         body     1       -
+telescopic          telescopic   sepps  nf        201     -                                both  nrf       body     1       -
 rate                rate         home   other     429     NF_CONGESTION_RISK               -     -         -        0       Too many messages from this SEPP
 prins-get           prins        sepps  nf        200     -                                both  -         query    1       N32-f PRINS request verified: GET
 prins-path          prins        sepps  nf        404     NF_NOT_FOUND                     both  -         path     1       N32-f PRINS request verified: GET nnrf-nfm

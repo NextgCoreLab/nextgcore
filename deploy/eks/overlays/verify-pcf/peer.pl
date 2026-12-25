@@ -304,6 +304,7 @@ sub run { # SECS UNTIL: wait SECS, or until UNTIL is true
 }
 
 # --- the PCF --------------------------------------------------------------------------------------
+my $state; # the PCF's state file, if it is to have one
 sub start { # [YAML]: more of the PCF's configuration
     my $more = $_[0] // '';
     stop("something listens on port $SBI") if listening();
@@ -318,6 +319,7 @@ sub start { # [YAML]: more of the PCF's configuration
         # T3501 is one second here, and so is the first of the waits before a parked command.
         %ENV = (%ENV, NEXTGCORE_SBI_PROFILE => 'dev', RUST_LOG => 'info', OTEL_EXPORTER_OTLP_ENDPOINT => 'http://127.0.0.1:1',
             PCF_METRICS_PORT => $METRICS, NEXTGCORE_METRICS_BIND => '127.0.0.1', PCF_T3501_SECS => 1);
+        $ENV{NEXTGCORE_PCF_STATE_FILE} = $state if $state;
         open STDOUT, '>>', "$arg{dir}/pcf.log";
         open STDERR, '>&', \*STDOUT;
         exec { $arg{pcf} } $arg{pcf}, '-c', "$arg{dir}/pcf.yaml" or POSIX::_exit(127);
@@ -489,6 +491,29 @@ sub case_failed_page {
     show(later => connected(), more => commands($n + 1, 2) - $n);
 }
 
+sub case_policy_kept { # the PCF is killed once the UE has its policy
+    unlink glob "$arg{dir}/state.json*";
+    $state = "$arg{dir}/state.json";
+    start();
+    my $at = registers('2863');
+    commands(1);
+    my $complete = accepts();
+    run(1);
+    my ($stored) = grep { $_->{method} =~ /^P/ && $_->{method} ne 'POST' } seen('udr', qr{/ue-policy-set});
+    show(complete => $complete, stored => $stored && $stored->{method},
+        upsis => $stored && join('+', @{ $stored->{json}{upsis} || [] }));
+    kill 'KILL', $pcf;
+    waitpid $pcf, 0;
+    my $before = () = seen('udr', qr{/subs-to-notify});
+    start();
+    run(10, sub { $before < (() = seen('udr', qr{/subs-to-notify})) });
+    run(0.5);
+    show(update => updated($at, { notificationUri => at('amf') . '/callback/2' }));
+    my ($path) = ((seen('udr', qr{/subs-to-notify}))[-1]{json}{notificationUri} // '') =~ m{^http://[^/]+(/.*)};
+    $dnn = 'ims';
+    my $told = ask('POST', $path // '/none', { ueId => 'imsi-001010000002863' })->{status};
+    show(change => $told, new => commands(2, 3) > 1 ? sections($commands[-1]) : 'nothing');
+}
 sub case_registers_again {
     start();
     my $ue = 'imsi-001010000002841';

@@ -1,5 +1,5 @@
 //! The MBS IEs of N4mb, between an MB-SMF and an MB-UPF (TS 29.244 §5.34.2,
-//! Tables 7.5.2.1-4, 7.5.2.2-4, 7.5.2.3-5 and 7.5.3.1-3).
+//! Tables 7.5.2.1-4, 7.5.2.2-4, 7.5.2.3-5, 7.5.2.3-6, 7.5.3.1-3 and 7.5.4.3-4).
 
 use crate::error::{PfcpError, PfcpResult};
 use crate::ie::{encode_bytes_ie, encode_u16_ie, encode_u8_ie, IeHeader, IeType, RawIe};
@@ -341,6 +341,74 @@ impl MbsMulticastParameters {
     }
 }
 
+/// Add MBS Unicast Parameters (IE 302, Table 7.5.2.3-6) of a FAR that sends a copy to
+/// each of several GTP-U peers (MBSU): one of these peers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MbsUnicastParameters {
+    /// Names the peer within the FAR, for its removal.
+    pub id: u16,
+    pub destination_interface: DestinationInterface,
+    /// Holds the F-TEID of the peer.
+    pub outer_header_creation: OuterHeaderCreation,
+}
+
+impl MbsUnicastParameters {
+    pub fn encode(&self, buf: &mut BytesMut) {
+        encode_u8_ie(
+            buf,
+            IeType::DestinationInterface,
+            self.destination_interface as u8,
+        );
+        encode_u16_ie(buf, IeType::MbsUnicastParametersId, self.id);
+        let mut ohc = BytesMut::new();
+        self.outer_header_creation.encode(&mut ohc);
+        encode_bytes_ie(buf, IeType::OuterHeaderCreation, &ohc);
+    }
+
+    pub fn decode(buf: &mut Bytes) -> PfcpResult<Self> {
+        let mut id = None;
+        let mut rest = BytesMut::new();
+        while buf.remaining() >= IeHeader::LEN {
+            let mut ie = RawIe::decode(buf)?;
+            if ie.ie_type == IeType::MbsUnicastParametersId as u16 {
+                id = Some(u16::from_be_bytes(take::<2>(&mut ie.data)?));
+            } else {
+                IeHeader::new(ie.ie_type, ie.data.len() as u16).encode(&mut rest);
+                rest.put_slice(&ie.data);
+            }
+        }
+        // The other members are those of the multicast parameters.
+        let common = MbsMulticastParameters::decode(&mut rest.freeze())?;
+        Ok(Self {
+            id: id.ok_or_else(|| {
+                PfcpError::MissingMandatoryIe("MBS Unicast Parameters ID".to_string())
+            })?,
+            destination_interface: common.destination_interface,
+            outer_header_creation: common.outer_header_creation,
+        })
+    }
+}
+
+/// Remove MBS Unicast Parameters (IE 304, Table 7.5.4.3-4): the ID of the peer to
+/// remove from the FAR.
+pub(crate) fn encode_remove_unicast(buf: &mut BytesMut, id: u16) {
+    let mut v = BytesMut::new();
+    encode_u16_ie(&mut v, IeType::MbsUnicastParametersId, id);
+    encode_bytes_ie(buf, IeType::RemoveMbsUnicastParameters, &v);
+}
+
+pub(crate) fn decode_remove_unicast(buf: &mut Bytes) -> PfcpResult<u16> {
+    while buf.remaining() >= IeHeader::LEN {
+        let mut ie = RawIe::decode(buf)?;
+        if ie.ie_type == IeType::MbsUnicastParametersId as u16 {
+            return Ok(u16::from_be_bytes(take::<2>(&mut ie.data)?));
+        }
+    }
+    Err(PfcpError::MissingMandatoryIe(
+        "MBS Unicast Parameters ID".to_string(),
+    ))
+}
+
 /// Failed Rule ID (IE 114, §8.2.80): the rule a "Rule creation/modification
 /// Failure" is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -544,5 +612,57 @@ mod tests {
         }
         let mut spare = Bytes::from_static(&[9, 0, 0, 0, 7]);
         assert_eq!(FailedRuleId::decode(&mut spare).unwrap().rule_type, 1);
+    }
+
+    /// The peers of a FAR, by hand from Tables 7.5.2.3-6 and 7.5.4.3-4.
+    #[test]
+    fn unicast_parameters_are_added_and_removed_by_id() {
+        use crate::types::{ApplyAction, CreateFar, UpdateFar};
+        let peer = MbsUnicastParameters {
+            id: 0x0102,
+            destination_interface: DestinationInterface::Access,
+            outer_header_creation: OuterHeaderCreation::new_gtpu_ipv4(0x0A0B0C0D, [10, 0, 0, 9]),
+        };
+        let added = [
+            &[0x01, 0x2E, 0, 25][..],  // Add MBS Unicast Parameters
+            &[0, 42, 0, 1, 0],         // Destination Interface: Access
+            &[0x01, 0x35, 0, 2, 1, 2], // MBS Unicast Parameters ID
+            &[0, 84, 0, 10, 1, 0, 0x0A, 0x0B, 0x0C, 0x0D, 10, 0, 0, 9],
+        ]
+        .concat();
+        let mut update = UpdateFar::new(1);
+        update.apply_action = Some(ApplyAction {
+            mbsu: true,
+            ..Default::default()
+        });
+        update.add_mbs_unicast = vec![peer.clone()];
+        update.remove_mbs_unicast = vec![3];
+        let mut b = bytes(|b| update.encode(b));
+        let expected = [
+            &[0, 108, 0, 4, 0, 0, 0, 1][..],
+            &[0, 44, 0, 2, 0, 0x10],
+            &added,
+            &[0x01, 0x30, 0, 6, 0x01, 0x35, 0, 2, 0, 3],
+        ]
+        .concat();
+        assert_eq!(b[..], expected[..]);
+        assert_eq!(UpdateFar::decode(&mut b).unwrap(), update);
+
+        let mut create = CreateFar::new(1, ApplyAction::drop());
+        create.mbs_unicast = vec![peer.clone(), MbsUnicastParameters { id: 4, ..peer }];
+        let mut b = bytes(|b| create.encode(b));
+        assert_eq!(b[14..14 + added.len()], added[..]);
+        assert_eq!(CreateFar::decode(&mut b).unwrap(), create);
+    }
+
+    #[test]
+    fn unicast_parameters_need_their_id() {
+        let multicast = MbsMulticastParameters {
+            destination_interface: DestinationInterface::Access,
+            outer_header_creation: OuterHeaderCreation::new_gtpu_ipv4(1, [10, 0, 0, 9]),
+        };
+        let mut b = bytes(|b| multicast.encode(b));
+        assert!(MbsUnicastParameters::decode(&mut b).is_err());
+        assert!(decode_remove_unicast(&mut Bytes::new()).is_err());
     }
 }

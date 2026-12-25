@@ -3,7 +3,9 @@
 //! Types and constants for PFCP protocol as specified in 3GPP TS 29.244.
 
 use crate::error::{PfcpError, PfcpResult};
-use crate::mbs::{IpMulticastAddressing, LocalIngressTunnel, MbsMulticastParameters};
+use crate::mbs::{
+    IpMulticastAddressing, LocalIngressTunnel, MbsMulticastParameters, MbsUnicastParameters,
+};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 /// PFCP Version
@@ -2353,6 +2355,8 @@ pub struct CreateFar {
     pub bar_id: Option<u8>,
     /// N4mb: how the FSSM action of an MBS session sends.
     pub mbs_multicast: Option<MbsMulticastParameters>,
+    /// N4mb: the GTP-U peers the MBSU action of an MBS session sends to.
+    pub mbs_unicast: Vec<MbsUnicastParameters>,
 }
 
 impl CreateFar {
@@ -2363,6 +2367,7 @@ impl CreateFar {
             forwarding_parameters: None,
             bar_id: None,
             mbs_multicast: None,
+            mbs_unicast: Vec::new(),
         }
     }
 
@@ -2389,6 +2394,12 @@ impl CreateFar {
             mbs.encode(&mut mbs_buf);
             encode_bytes_ie(buf, IeType::MbsMulticastParameters, &mbs_buf);
         }
+
+        for peer in &self.mbs_unicast {
+            let mut peer_buf = BytesMut::new();
+            peer.encode(&mut peer_buf);
+            encode_bytes_ie(buf, IeType::AddMbsUnicastParameters, &peer_buf);
+        }
     }
 
     pub fn decode(buf: &mut Bytes) -> PfcpResult<Self> {
@@ -2399,6 +2410,7 @@ impl CreateFar {
         let mut forwarding_parameters = None;
         let mut bar_id = None;
         let mut mbs_multicast = None;
+        let mut mbs_unicast = Vec::new();
 
         while buf.remaining() >= IeHeader::LEN {
             let ie = RawIe::decode(buf)?;
@@ -2427,6 +2439,10 @@ impl CreateFar {
                     let mut data = ie.data;
                     mbs_multicast = Some(MbsMulticastParameters::decode(&mut data)?);
                 }
+                t if t == IeType::AddMbsUnicastParameters as u16 => {
+                    let mut data = ie.data;
+                    mbs_unicast.push(MbsUnicastParameters::decode(&mut data)?);
+                }
                 _ => {}
             }
         }
@@ -2437,6 +2453,7 @@ impl CreateFar {
             forwarding_parameters,
             bar_id,
             mbs_multicast,
+            mbs_unicast,
         })
     }
 }
@@ -2898,6 +2915,10 @@ pub struct UpdateFar {
     pub apply_action: Option<ApplyAction>,
     pub forwarding_parameters: Option<ForwardingParameters>,
     pub bar_id: Option<u8>,
+    /// N4mb: the GTP-U peers to send to as well, with the MBSU action.
+    pub add_mbs_unicast: Vec<MbsUnicastParameters>,
+    /// N4mb: the IDs of the GTP-U peers to stop sending to.
+    pub remove_mbs_unicast: Vec<u16>,
 }
 
 impl UpdateFar {
@@ -2907,11 +2928,13 @@ impl UpdateFar {
             apply_action: None,
             forwarding_parameters: None,
             bar_id: None,
+            add_mbs_unicast: Vec::new(),
+            remove_mbs_unicast: Vec::new(),
         }
     }
 
     pub fn encode(&self, buf: &mut BytesMut) {
-        use crate::ie::{encode_u32_ie, encode_u8_ie, IeHeader, IeType};
+        use crate::ie::{encode_bytes_ie, encode_u32_ie, encode_u8_ie, IeHeader, IeType};
 
         encode_u32_ie(buf, IeType::FarId, self.far_id);
 
@@ -2933,6 +2956,15 @@ impl UpdateFar {
         if let Some(bar_id) = self.bar_id {
             encode_u8_ie(buf, IeType::BarId, bar_id);
         }
+
+        for peer in &self.add_mbs_unicast {
+            let mut peer_buf = BytesMut::new();
+            peer.encode(&mut peer_buf);
+            encode_bytes_ie(buf, IeType::AddMbsUnicastParameters, &peer_buf);
+        }
+        for id in &self.remove_mbs_unicast {
+            crate::mbs::encode_remove_unicast(buf, *id);
+        }
     }
 
     pub fn decode(buf: &mut Bytes) -> PfcpResult<Self> {
@@ -2942,6 +2974,8 @@ impl UpdateFar {
         let mut apply_action = None;
         let mut forwarding_parameters = None;
         let mut bar_id = None;
+        let mut add_mbs_unicast = Vec::new();
+        let mut remove_mbs_unicast = Vec::new();
 
         while buf.remaining() >= IeHeader::LEN {
             let ie = RawIe::decode(buf)?;
@@ -2966,6 +3000,14 @@ impl UpdateFar {
                         bar_id = Some(ie.data[0]);
                     }
                 }
+                t if t == IeType::AddMbsUnicastParameters as u16 => {
+                    let mut data = ie.data;
+                    add_mbs_unicast.push(MbsUnicastParameters::decode(&mut data)?);
+                }
+                t if t == IeType::RemoveMbsUnicastParameters as u16 => {
+                    let mut data = ie.data;
+                    remove_mbs_unicast.push(crate::mbs::decode_remove_unicast(&mut data)?);
+                }
                 _ => {}
             }
         }
@@ -2975,6 +3017,8 @@ impl UpdateFar {
             apply_action,
             forwarding_parameters,
             bar_id,
+            add_mbs_unicast,
+            remove_mbs_unicast,
         })
     }
 }

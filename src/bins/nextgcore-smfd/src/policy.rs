@@ -1559,7 +1559,8 @@ async fn nsac_decrease(
         NSAC_DECREASE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         log::warn!(
             "[{supi}] NSACF DECREASE for PSI {psi} S-NSSAI[SST:{sst} SD:{sd:?}] failed: \
-             {failure}; the session stays counted at the NSACF"
+             {failure}; the session stays counted at the NSACF",
+            supi = crate::context::log_ue(&supi)
         );
     }
     false

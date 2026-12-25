@@ -25,14 +25,15 @@ use nextgcore_sbi::test_support::{
     sbi_server_on_free_port, sbi_server_on_free_port_with, NfProcess, NfSpawn,
 };
 
-use nextgcore_seppd::context::{sepp_self, SecurityCapability, SeppNode};
+use nextgcore_seppd::context::{sepp_self, PlmnId, SecurityCapability, SeppNode};
 use nextgcore_seppd::jose::{b64url_decode, b64url_encode};
 use nextgcore_seppd::n32_server::{
-    forward_via_n32f, initiate_n32c_handshake, start_n32_listener, take_received_n32f_errors,
-    ForwardError,
+    forward_via_n32f, initiate_n32c_handshake, start_n32_listener, start_sbi_server,
+    take_received_n32f_errors, ForwardError,
 };
 use nextgcore_seppd::peer_link::{keep_established, render_prometheus};
 use nextgcore_seppd::prins::{protect_message, N32fErrorType};
+use nextgcore_seppd::telescopic::{label_for, resolve_target, Target};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const PHASE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -71,16 +72,16 @@ struct ChildSepp {
 
 impl ChildSepp {
     async fn spawn(sender: &str, prins: bool, plmn: &str) -> Self {
-        Self::spawn_inner(sender, prins, plmn, None).await
+        Self::spawn_inner(sender, prins, plmn, &[]).await
     }
 
     /// Spawn a peer SEPP that itself initiates the N32-c handshake
     /// towards `peer` ("fqdn=apiroot") at startup.
     async fn spawn_with_peer(sender: &str, prins: bool, plmn: &str, peer: &str) -> Self {
-        Self::spawn_inner(sender, prins, plmn, Some(peer)).await
+        Self::spawn_inner(sender, prins, plmn, &["--peer-sepp", peer]).await
     }
 
-    async fn spawn_inner(sender: &str, prins: bool, plmn: &str, peer: Option<&str>) -> Self {
+    async fn spawn_inner(sender: &str, prins: bool, plmn: &str, more: &[&str]) -> Self {
         let nf = NfSpawn::new(env!("CARGO_BIN_EXE_nextgcore-seppd"), sender)
             .ready_when_accepting(std::net::Ipv4Addr::LOCALHOST.into())
             .within(STARTUP_TIMEOUT)
@@ -117,9 +118,7 @@ impl ChildSepp {
                 // and a peer-supplied http N32-f target is refused.
                 cmd.env("NEXTGCORE_SBI_PROFILE", "dev");
                 cmd.env("SEPP_METRICS_PORT", "0");
-                if let Some(peer) = peer {
-                    cmd.args(["--peer-sepp", peer]);
-                }
+                cmd.args(more);
             })
             .await;
         Self { nf }
@@ -778,4 +777,207 @@ async fn a_peer_that_starts_later_or_again_gets_requests() {
     assert!(matches!(error, ForwardError::NoContext(_)), "{error}");
     assert_eq!(*hits.lock().unwrap(), ["/one", "/refused", "/two"]);
     link.abort();
+}
+
+const HOME_SEPP: &str = "sepp.5gc.mnc070.mcc999.3gppnetwork.org";
+const VISITED_SEPP: &str = "sepp.5gc.mnc001.mcc001.3gppnetwork.org";
+const VISITED_UDM: &str = "udm.5gc.mnc001.mcc001.3gppnetwork.org";
+const HOME_AMF: &str = "amf.5gc.mnc070.mcc999.3gppnetwork.org";
+const VISITED_LIST: &str = r#"[{"mcc":"001","mnc":"01"}]"#;
+
+/// An SCP of the visited PLMN that keeps what it gets. As the way to the NRF it finds one
+/// UDM, for anything else it answers 201.
+async fn scp() -> (
+    nextgcore_sbi::server::SbiServer,
+    String,
+    Arc<Mutex<Vec<SbiRequest>>>,
+) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let keep = seen.clone();
+    let (server, addr) = sbi_server_on_free_port(move |req: SbiRequest| {
+        let found =
+            serde_json::json!({ "nfInstances": [{ "nfType": "UDM", "fqdn": VISITED_UDM }] });
+        let answer = if req.header.uri.starts_with("/nnrf-disc/") {
+            SbiResponse::with_status(200)
+                .with_json_body(&found)
+                .unwrap()
+        } else {
+            SbiResponse::with_status(201)
+        };
+        keep.lock().unwrap().push(req);
+        async move { answer }
+    })
+    .await;
+    (server, format!("http://{addr}"), seen)
+}
+
+/// TS 29.500 §6.10.12.3: requests without a target NF go to an SCP of the target PLMN,
+/// the one that they name or the one of the receiving SEPP. TS 33.501 §13.1.1.1: names of
+/// the other PLMN are telescopic FQDNs in messages, and work as the target of a request.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_reach_an_scp_of_the_target_plmn_and_telescopic_names_work() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    for prins in [false, true] {
+        let (_own, own_scp, at_own) = scp().await;
+        let (named, named_scp, at_named) = scp().await;
+        configure_local_sepp(!prins, prins);
+        {
+            let ctx = sepp_self();
+            let mut context = ctx.write().unwrap();
+            context.node_remove_all();
+            context.set_sender(HOME_SEPP);
+            context.set_serving_plmn_ids(vec![PlmnId::new(999, 70, 2)]);
+            context.telescopic_port = Some(7777);
+        }
+        let more = ["--scp", own_scp.as_str(), "--telescopic-fqdn"];
+        let peer = ChildSepp::spawn_inner(VISITED_SEPP, prins, "001:01", &more).await;
+        let node = initiate_n32c_handshake(VISITED_SEPP, &peer.api_root(), None)
+            .await
+            .expect("handshake")
+            .node_id;
+        // A probed port can be lost (#1497).
+        let mut started = None;
+        while started.is_none() {
+            let at = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+            let server = start_sbi_server(SbiServerConfig::new(at)).await;
+            started = server.ok().map(|server| (server, at.port()));
+        }
+        let (_sbi, port) = started.unwrap();
+        let nf = nextgcore_sbi::client::SbiClient::with_host_port("127.0.0.1", port);
+        let send = |uri: &str, headers: &[(&str, &str)], body: Option<String>| {
+            let mut request = SbiRequest::get(uri);
+            if let Some(body) = body {
+                request = SbiRequest::post(uri);
+                request.http.set_content(body);
+                request.http.set_header("Content-Type", "application/json");
+            }
+            for (name, value) in headers {
+                request.http.set_header(*name, *value);
+            }
+            let nf = &nf;
+            async move { nf.send_request(request).await.expect("an answer") }
+        };
+        let only = |seen: &Mutex<Vec<SbiRequest>>| {
+            let mut seen = std::mem::take(&mut *seen.lock().unwrap());
+            assert_eq!(seen.len(), 1, "prins {prins}");
+            seen.remove(0)
+        };
+        let header = |req: &SbiRequest, name: &str| req.http.get_header(name).cloned();
+
+        // Only the target PLMN: the SCP of the receiving SEPP.
+        let by_plmn = ("3gpp-Sbi-Discovery-target-plmn-list", VISITED_LIST);
+        let by_type = ("3gpp-Sbi-Discovery-target-nf-type", "UDM");
+        let amf = format!("https://{HOME_AMF}/cb/1");
+        let body = serde_json::json!({ "callbackReference": amf, "x": "y" }).to_string();
+        let answer = send("/nudm-sdm/v2/x?a=b", &[by_plmn, by_type], Some(body)).await;
+        assert_eq!(
+            answer.status, 201,
+            "prins {prins}: {:?}",
+            answer.http.content
+        );
+        let got = only(&at_own);
+        assert_eq!(got.header.uri, "/nudm-sdm/v2/x");
+        assert_eq!(got.header.query.as_deref(), Some("a=b"));
+        assert_eq!(header(&got, "3gpp-Sbi-Target-apiRoot"), None);
+        assert_eq!(header(&got, by_type.0).as_deref(), Some("UDM"));
+        let via = header(&got, "Via").unwrap();
+        assert!(
+            via.contains(HOME_SEPP) && via.contains(VISITED_SEPP),
+            "{via}"
+        );
+        // Its callback URI is at the receiving SEPP, and stands for the AMF.
+        let body: serde_json::Value = serde_json::from_str(&got.http.content.unwrap()).unwrap();
+        assert_eq!(body["x"], "y");
+        let callback = body["callbackReference"].as_str().unwrap();
+        assert_eq!(
+            resolve_target(callback, VISITED_SEPP),
+            Target::Original(format!("https://{HOME_AMF}:443/cb/1"))
+        );
+
+        // The SCP that the request names, with a prefix; the target NF stays known.
+        let prefixed = format!("{named_scp}/a/b/");
+        let by_scp = ("3gpp-Sbi-Scp-apiRoot", prefixed.as_str());
+        let udm = format!("https://{VISITED_UDM}:8443");
+        let target = ("3gpp-Sbi-Target-apiRoot", udm.as_str());
+        for (headers, want) in [
+            (vec![by_plmn, by_scp], None),
+            (vec![target, by_scp], Some(&udm)),
+        ] {
+            assert_eq!(send("/nudm-sdm/v2/x", &headers, None).await.status, 201);
+            let got = only(&at_named);
+            assert_eq!(got.header.uri, "/a/b/nudm-sdm/v2/x");
+            assert_eq!(header(&got, "3gpp-Sbi-Scp-apiRoot"), None);
+            assert_eq!(header(&got, "3gpp-Sbi-Target-apiRoot").as_ref(), want);
+        }
+        assert!(at_own.lock().unwrap().is_empty());
+
+        // It cannot be reached: the other one.
+        named.stop().await.unwrap();
+        assert_eq!(send("/x/v1/y", &[by_plmn, by_scp], None).await.status, 201);
+        only(&at_own);
+
+        // A name from a discovery answer, as the authority of a request and in the header.
+        let disc = "/nnrf-disc/v1/nf-instances?target-nf-type=UDM";
+        let nrf = format!("https://nrf.{}", &VISITED_SEPP[5..]);
+        let answer = send(disc, &[("3gpp-Sbi-Target-apiRoot", &nrf), by_type], None).await;
+        only(&at_own);
+        let found: serde_json::Value = serde_json::from_str(&answer.http.content.unwrap()).unwrap();
+        let name = found["nfInstances"][0]["fqdn"].as_str().unwrap();
+        assert_eq!(name, format!("{}.{HOME_SEPP}", label_for(VISITED_UDM)));
+        let uri = format!("http://{name}:7777/nudm-sdm/v2/x");
+        let in_header = format!("https://{name}:8443");
+        let in_header = ("3gpp-Sbi-Target-apiRoot", in_header.as_str());
+        for (uri, headers, want) in [
+            (
+                uri.as_str(),
+                vec![by_type],
+                format!("https://{VISITED_UDM}"),
+            ),
+            ("/nudm-sdm/v2/x", vec![in_header, by_type], udm.clone()),
+        ] {
+            assert_eq!(send(uri, &headers, None).await.status, 201, "{uri}");
+            let got = only(&at_own);
+            assert_eq!(got.header.uri, "/nudm-sdm/v2/x");
+            assert_eq!(header(&got, "3gpp-Sbi-Target-apiRoot"), Some(want));
+        }
+
+        // What is refused, and reaches no SCP.
+        let list = "3gpp-Sbi-Discovery-target-plmn-list";
+        let unknown = format!("http://nobody.{HOME_SEPP}/x/v1/y");
+        let far = (
+            "3gpp-Sbi-Scp-apiRoot",
+            "https://scp.5gc.mnc002.mcc002.3gppnetwork.org",
+        );
+        for (uri, headers, status) in [
+            ("/x/v1/y", vec![by_type], 400),
+            ("/x/v1/y", vec![(list, "001-01")], 400),
+            (
+                "/x/v1/y",
+                vec![(list, r#"[{"mcc":"002","mnc":"02"}]"#)],
+                404,
+            ),
+            ("/x/v1/y", vec![far], 404),
+            (unknown.as_str(), vec![by_type], 404),
+        ] {
+            let answer = send(uri, &headers, None).await;
+            assert_eq!(
+                answer.status, status,
+                "{headers:?}: {:?}",
+                answer.http.content
+            );
+        }
+        // For a third PLMN: the receiving SEPP is not the way there.
+        let third = vec![(
+            list.to_string(),
+            r#"[{"mcc":"002","mnc":"02"}]"#.to_string(),
+        )];
+        let answer = forward_via_n32f(node, "GET", "/x/v1/y", &third, None, None).await;
+        assert_eq!(answer.unwrap().status, 400);
+        assert!(at_own.lock().unwrap().is_empty());
+    }
+    let ctx = sepp_self();
+    let mut context = ctx.write().unwrap();
+    context.telescopic_port = None;
+    context.set_serving_plmn_ids(Vec::new());
+    context.node_remove_all();
 }

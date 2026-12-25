@@ -151,7 +151,7 @@ From the clap `Args` struct in `src/bins/nextgcore-scpd/src/main.rs`:
   | connection | what shows the consumer |
   |---|---|
   | client certificate of an NF | the certificate names that instance ID, and the NF type is one of its NFTypes (TS 33.310 §6.1.3c.3). A certificate without NFTypes is accepted under dev only. A `3gpp-Sbi-Client-Credentials` assertion sent with it must name the same instance |
-  | client certificate of another SCP | an assertion that this SCP verified |
+  | client certificate of another SCP or a SEPP | an assertion that this SCP verified |
   | no client certificate (dev only) | an assertion, verified by this SCP if `scp.sbi.oauth2.cca_trust_anchors` is set. Without it only the claims are checked, the NRF decides on each request, and the token is not cached |
 
   To verify an assertion, the SCP checks its `x5c` chain up to `cca_trust_anchors`, the ES256 signature, that the certificate, `sub` and `iss` name the instance, that `aud` contains `NRF`, and `iat` and `exp`, which must both be there (TS 33.501 §13.3.8). The assertion is passed on to the NRF, which decides whether to grant the token. If the consumer's own client certificate showed it, that certificate goes to the NRF in `x-forwarded-client-cert`; for the NRF to accept it, name this SCP in `nrf.sbi.oauth2.trusted_xfcc_terminators` and set `trust_forwarded_client_cert` there. An `x-forwarded-client-cert` that arrives with a request is passed on to nobody. A cached token is used only for the same instance ID, NF type, target and scope.
