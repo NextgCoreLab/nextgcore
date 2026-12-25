@@ -214,6 +214,9 @@ pub struct SbiClientConfig {
     /// that binding is of a resource of another consumer, and a request to the target
     /// NF has none (§6.12.1, #3080).
     pub sends_learned_binding: bool,
+    /// The SCPs that the requests go through; `None` (the default) sends them to the
+    /// producer itself ([`crate::scp`]).
+    pub scps: Option<Arc<crate::scp::Scps>>,
     /// Name the server certificate of `host` is verified against (and sent as
     /// SNI) instead of `host` itself; `None` (the default) uses `host`. For a
     /// server dialled by an address its certificate does not name, e.g. the
@@ -265,6 +268,7 @@ impl Default for SbiClientConfig {
             max_response_body: None,
             raw_body: false,
             sends_learned_binding: true,
+            scps: None,
             tls_server_name: None,
             tls_config_error: None,
             nrf_oauth2: false,
@@ -458,9 +462,9 @@ pub struct SbiClient {
     /// in which case reselection is a no-op and behaviour is unchanged.
     alternates: Arc<Vec<ConnectTarget>>,
     /// #65: binding indications learned from `3gpp-Sbi-Binding` on responses,
-    /// keyed by producer, echoed back as `3gpp-Sbi-Routing-Binding` on later
-    /// requests to the same producer (TS 29.500 §6.12.2).
-    bindings: Arc<StdMutex<HashMap<String, String>>>,
+    /// echoed back as `3gpp-Sbi-Routing-Binding` on later requests to the same
+    /// resource (TS 29.500 §6.12.2).
+    bindings: Arc<StdMutex<LearnedBindings>>,
     /// #1915: the caller's rule for redirect and alternate targets, checked
     /// after the built-in no-downgrade rule. `None`: that rule alone.
     target_policy: Option<SbiTargetPolicy>,
@@ -568,7 +572,7 @@ impl SbiClient {
             retry: RetryPolicy::default(),
             overload: Arc::new(OverloadRegistry::new()),
             alternates: Arc::new(Vec::new()),
-            bindings: Arc::new(StdMutex::new(HashMap::new())),
+            bindings: Arc::default(),
             target_policy: None,
             follow_redirects: true,
             token_refusals: Arc::new(StdMutex::new(HashMap::new())),
@@ -1214,6 +1218,8 @@ impl SbiClient {
         // Pick a target: the primary, or an alternate when the primary is under a
         // live OCI. One decision per request: a second draw would shed more than
         // the producer asked for (#2923).
+        let resource = resource_path(&request.header.uri).to_string();
+        let deletes = request.header.method.eq_ignore_ascii_case("DELETE");
         let alternate = self.first_healthy_alternate(&request, now);
         let decision = self
             .overload
@@ -1301,8 +1307,9 @@ impl SbiClient {
         }
         if let Some(key) = counted {
             let outcome = match &result {
+                Ok(response) if self.is_of_scp(response) => None,
                 Ok(response) => Some(Outcome::of(response)),
-                Err(SbiError::Timeout) => Some(Outcome::TimedOut),
+                Err(SbiError::Timeout) if self.config.scps.is_none() => Some(Outcome::TimedOut),
                 Err(_) => None,
             };
             if let Some(outcome) = outcome {
@@ -1319,13 +1326,7 @@ impl SbiClient {
         // so its profile is right), a TLS error (misconfiguration, not a dead
         // peer), or OverloadShed (decided locally, returned before dispatch).
         if let Err(err) = &result {
-            if matches!(
-                err,
-                SbiError::ConnectionError(_)
-                    | SbiError::Timeout
-                    | SbiError::HyperError(_)
-                    | SbiError::SentButFailed(_)
-            ) {
+            if self.producer_failed(err) {
                 let undelivered = err.is_undelivered();
                 let ctx = crate::context::global_context();
                 ctx.note_endpoint_failure(&target_host, target_port, undelivered);
@@ -1337,8 +1338,8 @@ impl SbiClient {
                 // procedure (TS 29.500 §6.5 reselection). Only for an endpoint
                 // that came from discovery: an env-var Service name has no
                 // profile to replace, and the NRF itself is not discovered.
-                if undelivered {
-                    if let Some(request) = failover_copy {
+                if let Some(request) = failover_copy {
+                    if err.may_go_elsewhere(&request.header.method) {
                         if let Some(alt) = self.failover_target(&request, &evicted).await {
                             log::warn!(
                                 "SBI peer {target_host}:{target_port} is unreachable ({err}); \
@@ -1355,12 +1356,7 @@ impl SbiClient {
                             result = self.dispatch(request, Some(alt), &alt_key, &mut None).await;
                             match &result {
                                 Ok(_) => ctx.clear_endpoint_failure(&alt_host, alt_port),
-                                Err(
-                                    e @ (SbiError::ConnectionError(_)
-                                    | SbiError::Timeout
-                                    | SbiError::HyperError(_)
-                                    | SbiError::SentButFailed(_)),
-                                ) => {
+                                Err(e) if self.producer_failed(e) => {
                                     ctx.note_endpoint_failure(
                                         &alt_host,
                                         alt_port,
@@ -1371,19 +1367,24 @@ impl SbiClient {
                                 Err(_) => {}
                             }
                             if let Ok(response) = &mut result {
-                                self.record_overload_and_binding(&alt_key, response);
+                                self.record_overload_and_binding(
+                                    &alt_key, &resource, deletes, response,
+                                );
                                 // #669: say which peer answered, so a consumer that
                                 // must address later requests to the SAME producer
                                 // (an SM context lives in one SMF) can follow the
                                 // resend instead of the dead endpoint it asked for.
-                                response.header.authority = Some(format!("{alt_host}:{alt_port}"));
+                                // An SCP may have chosen yet another one.
+                                response.header.authority.get_or_insert_with(|| {
+                                    crate::uri_encode::uri_authority(&alt_host, alt_port)
+                                });
                             }
                             return result;
                         }
                     }
                 }
             }
-        } else {
+        } else if !result.as_ref().is_ok_and(|r| self.is_of_scp(r)) {
             // The peer answered: whatever failed against it before is over.
             crate::context::global_context().clear_endpoint_failure(&target_host, target_port);
         }
@@ -1395,7 +1396,7 @@ impl SbiClient {
             if let Some(uri) = &nf_update {
                 crate::heartbeat::note_heartbeat_timer(uri, response);
             }
-            self.record_overload_and_binding(&target_key, response);
+            self.record_overload_and_binding(&target_key, &resource, deletes, response);
         }
         result
     }
@@ -1483,7 +1484,7 @@ impl SbiClient {
         // requests so an SCP can route them there.
         // #2385: as a Routing Binding (§5.2.3.2.5), which carries the binding entity
         // only, not the Binding's scope, recovery time or group parameters.
-        if let Some(binding) = self.learned_binding(target_key) {
+        if let Some(binding) = self.learned_binding(target_key, &request.header.uri) {
             if request.http.routing_binding().is_none() {
                 if let Some(routing) = crate::binding::routing_binding_of(&binding) {
                     request.http.set_routing_binding(routing);
@@ -1502,9 +1503,9 @@ impl SbiClient {
             }
             None if self.retry.max_attempts <= 1 => {
                 // Fast path: a single attempt, no retry loop, no request clone.
-                self.send_following_redirects(request, moved_to).await
+                Box::pin(self.send_following_redirects(request, moved_to)).await
             }
-            None => self.send_with_retry(request, moved_to).await,
+            None => Box::pin(self.send_with_retry(request, moved_to)).await,
         }
     }
 
@@ -1529,7 +1530,17 @@ impl SbiClient {
     }
 
     /// Store every OCI occurrence and any binding indication from a response.
-    fn record_overload_and_binding(&self, target_key: &str, response: &SbiResponse) {
+    /// `resource` is the path of the request, and `deletes` whether it was a DELETE.
+    fn record_overload_and_binding(
+        &self,
+        target_key: &str,
+        resource: &str,
+        deletes: bool,
+        response: &SbiResponse,
+    ) {
+        if self.is_of_scp(response) {
+            return;
+        }
         // get_header_all, not get_header: §6.4.3 allows one occurrence per
         // reporting scope, and reading only the first (or last) would silently
         // discard the rest.
@@ -1541,19 +1552,50 @@ impl SbiClient {
                 response.status
             );
         }
-        if let Some(binding) = response.http.binding() {
-            if let Ok(mut bindings) = self.bindings.lock() {
-                bindings.insert(target_key.to_string(), binding.clone());
+        let mut bindings = self.bindings.lock().unwrap_or_else(|e| e.into_inner());
+        let ends = matches!(response.status, 404 | 410)
+            || (deletes && (200..300).contains(&response.status));
+        if ends {
+            bindings.forget(target_key, resource);
+        } else if let Some(binding) = response.http.binding() {
+            // The binding of an answer that creates a resource is of that one.
+            let of = match response.status {
+                201 => response
+                    .http
+                    .get_header("Location")
+                    .map(|l| resource_path(l)),
+                _ => Some(resource),
+            };
+            if let Some(of) = of {
+                bindings.learn(target_key, of, binding);
             }
         }
     }
 
-    /// A binding indication previously learned from this producer.
-    fn learned_binding(&self, target_key: &str) -> Option<String> {
+    /// The binding indication previously learned for the resource of `uri` at this producer.
+    fn learned_binding(&self, target_key: &str, uri: &str) -> Option<String> {
         if !self.config.sends_learned_binding {
             return None;
         }
-        self.bindings.lock().ok()?.get(target_key).cloned()
+        let bindings = self.bindings.lock().unwrap_or_else(|e| e.into_inner());
+        bindings.of(target_key, resource_path(uri))
+    }
+
+    /// Whether an SCP on the way made `response`, so that it says nothing of the producer.
+    fn is_of_scp(&self, response: &SbiResponse) -> bool {
+        self.config.scps.is_some() && crate::scp::made_by_relay(response)
+    }
+
+    /// Whether `error` is evidence that the producer is gone. Through an SCP only the SCP
+    /// can tell ([`Self::send_through`]): a time-out can be its own.
+    fn producer_failed(&self, error: &SbiError) -> bool {
+        match error {
+            SbiError::ConnectionError(_) | SbiError::TargetNotReached(_) => true,
+            SbiError::Timeout | SbiError::HyperError(_) | SbiError::SentButFailed(_) => {
+                self.config.scps.is_none()
+            }
+            _ => false,
+        }
     }
 
     /// The OAuth2 client, and its target NF type, a request to `uri` takes its
@@ -1792,7 +1834,8 @@ impl SbiClient {
                     if own_rule && target.is_some() {
                         moved_resources().forget(&root, &asked_uri);
                     }
-                    match unmoved.take().filter(|_| e.is_undelivered()) {
+                    let may_go = e.may_go_elsewhere(&request.header.method);
+                    match unmoved.take().filter(|_| may_go) {
                         Some(original) => {
                             request = original;
                             target = None;
@@ -1800,7 +1843,7 @@ impl SbiClient {
                         }
                         None => {
                             // The old place is out of service: the answer that there is stands.
-                            return match not_there.take().filter(|_| e.is_undelivered()) {
+                            return match not_there.take().filter(|_| may_go) {
                                 Some((answer, from)) => {
                                     *moved_to = Some(from);
                                     Ok(answer)
@@ -1930,16 +1973,85 @@ impl SbiClient {
         target: Option<&ConnectTarget>,
         deadline: tokio::time::Instant,
     ) -> SbiResult<SbiResponse> {
-        let (pooled_slot, connection) = match target {
+        if let Some(scps) = &self.config.scps {
+            let origin = target.map_or_else(|| self.config.base_uri(), ConnectTarget::base_uri);
+            // Boxed, as below.
+            return Box::pin(self.send_through(scps, request, &origin, deadline)).await;
+        }
+        let (pooled, connection) = match target {
             None => {
                 let (slot, connection) = self.get_connection(deadline).await?;
-                (Some(slot), connection)
+                (Some((self, slot)), connection)
             }
             Some(t) => (None, self.before(deadline, self.connect_to(t)).await?),
         };
+        // Boxed: every request of an NF carries this future, often deep in its own stack.
+        Box::pin(self.exchange(request, pooled, connection, deadline)).await
+    }
+
+    /// [`Self::send_once`] to the producer at `origin` through an SCP. The next one is
+    /// tried when an SCP cannot be connected to.
+    ///
+    /// What an SCP says of the way to the producer is an error here, as without an SCP, and
+    /// not an answer of the producer ([`crate::scp::failure`]).
+    async fn send_through(
+        &self,
+        scps: &crate::scp::Scps,
+        request: &SbiRequest,
+        origin: &str,
+        deadline: tokio::time::Instant,
+    ) -> SbiResult<SbiResponse> {
+        let priority = crate::message_priority::stated_priority(&request.http)
+            .unwrap_or(crate::message_priority::DEFAULT_PRIORITY);
+        let mut why = String::new();
+        for hop in scps.in_order(priority, Instant::now())? {
+            let relayed = hop.relayed(request, origin);
+            let result = match hop.client.get_connection(deadline).await {
+                Ok((slot, connection)) => {
+                    let over = Some((&hop.client, slot));
+                    self.exchange(&relayed, over, connection, deadline).await
+                }
+                Err(e) => Err(e),
+            };
+            let mut response = match result {
+                Ok(response) => response,
+                Err(e @ (SbiError::ConnectionError(_) | SbiError::TlsError(_))) => {
+                    log::warn!("the SCP {} cannot be used: {e}", hop.origin);
+                    hop.connected(false);
+                    why = format!("{}: {e}", hop.origin);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            hop.connected(true);
+            hop.note_overload(&response, Instant::now());
+            if let Some(failure) = crate::scp::failure(&response, &hop.origin, origin) {
+                return Err(failure);
+            }
+            // The SCP chose another producer: the resource is there (TS 29.500 §5.2.3.2.4).
+            let other = response.http.target_apiroot();
+            let other = other.and_then(|root| parse_connect_target(root).ok());
+            if let Some(other) = other.filter(|o| !o.base_uri().eq_ignore_ascii_case(origin)) {
+                response.header.authority =
+                    Some(crate::uri_encode::uri_authority(&other.host, other.port));
+            }
+            return Ok(response);
+        }
+        Err(SbiError::ScpUnreachable(why))
+    }
+
+    /// One request and its answer over `connection`, which is of slot `pooled` of the pool
+    /// of a client, or of none.
+    async fn exchange(
+        &self,
+        request: &SbiRequest,
+        pooled: Option<(&SbiClient, usize)>,
+        connection: ConnectionState,
+        deadline: tokio::time::Instant,
+    ) -> SbiResult<SbiResponse> {
         let mut in_flight = InFlight::on(&connection);
         let result = self
-            .send_on(request, pooled_slot, connection, &mut in_flight, deadline)
+            .send_on(request, pooled, connection, &mut in_flight, deadline)
             .await;
         // #664: a pooled connection whose request timed out, or that failed
         // mid-request, is not trusted again. `is_ready()` stays true for a peer
@@ -1958,9 +2070,9 @@ impl SbiClient {
             return result;
         }
         drop(in_flight);
-        if let Some(slot) = pooled_slot {
+        if let Some((owner, slot)) = pooled {
             // Only the connection that failed: another request may have redialled.
-            let mut pooled = self.pool[slot].lock().await;
+            let mut pooled = owner.pool[slot].lock().await;
             if pooled.usable().is_none() {
                 pooled.connection = None;
             }
@@ -1972,13 +2084,13 @@ impl SbiClient {
     async fn send_on(
         &self,
         request: &SbiRequest,
-        pooled_slot: Option<usize>,
+        pooled: Option<(&SbiClient, usize)>,
         mut connection: ConnectionState,
         in_flight: &mut InFlight,
         deadline: tokio::time::Instant,
     ) -> SbiResult<SbiResponse> {
         #[cfg(test)]
-        if pooled_slot.is_some() {
+        if pooled.is_some() {
             test_hooks::before_pooled_send();
         }
 
@@ -2102,14 +2214,14 @@ impl SbiClient {
                 .map_err(|_| SbiError::Timeout)?;
         let response = match first {
             Ok(response) => response,
-            Err(mut err) => match (pooled_slot, (err.error().to_string(), err.take_message())) {
-                (Some(slot), (_, Some(unsent))) => {
+            Err(mut err) => match (pooled, (err.error().to_string(), err.take_message())) {
+                (Some((owner, slot)), (_, Some(unsent))) => {
                     log::debug!(
                         "pooled SBI connection to {} was dead before the request \
                          was sent; redialling slot {slot} and sending once",
-                        self.config.base_uri()
+                        owner.config.base_uri()
                     );
-                    connection = self.connection_of_slot(slot, deadline).await?;
+                    connection = owner.connection_of_slot(slot, deadline).await?;
                     *in_flight = InFlight::on(&connection);
                     tokio::time::timeout_at(deadline, connection.sender.send_request(unsent))
                         .await
@@ -2284,6 +2396,60 @@ impl SbiClient {
         for slot in self.pool.iter() {
             slot.lock().await.connection = None;
         }
+    }
+}
+
+/// The path of `uri`, relative or absolute, without the query.
+fn resource_path(uri: &str) -> &str {
+    let path = match uri.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("", |n| &rest[n..]),
+        None => uri,
+    };
+    path.split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/')
+}
+
+/// The most resources whose binding one client keeps. The oldest makes room.
+const LEARNED_BINDINGS_MAX: usize = 1024;
+
+/// The binding indications of the resources of the producers, by producer and path. Each is
+/// "for a particular resource" (TS 29.500 §6.12.1): one of another resource can name an NF
+/// that does not have this one.
+#[derive(Default)]
+struct LearnedBindings {
+    by_resource: HashMap<String, (u64, String)>,
+    learned: u64,
+}
+
+impl LearnedBindings {
+    fn learn(&mut self, producer: &str, path: &str, binding: &str) {
+        self.learned += 1;
+        let key = format!("{producer}{path}");
+        self.by_resource
+            .insert(key, (self.learned, binding.to_string()));
+        if self.by_resource.len() > LEARNED_BINDINGS_MAX {
+            let oldest = self.by_resource.iter().min_by_key(|(_, (at, _))| *at);
+            if let Some(oldest) = oldest.map(|(key, _)| key.clone()) {
+                self.by_resource.remove(&oldest);
+            }
+        }
+    }
+
+    /// The one of `path`, or of the nearest resource that it is under.
+    fn of(&self, producer: &str, path: &str) -> Option<String> {
+        let mut path = path;
+        loop {
+            if let Some((_, binding)) = self.by_resource.get(&format!("{producer}{path}")) {
+                return Some(binding.clone());
+            }
+            path = path.rsplit_once('/')?.0;
+        }
+    }
+
+    fn forget(&mut self, producer: &str, path: &str) {
+        self.by_resource.remove(&format!("{producer}{path}"));
     }
 }
 

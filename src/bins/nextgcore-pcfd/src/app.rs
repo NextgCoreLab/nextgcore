@@ -4818,6 +4818,8 @@ pub async fn handle_sm_policy_update_notify(
 
             let mut usage = serde_json::json!({});
             if !usage_reports.is_empty() {
+                let usage_reports =
+                    crate::usage_mon::not_counted_yet(&sess, request, usage_reports);
                 let rules = Box::pin(crate::usage_mon::reported(&sess, usage_reports)).await;
                 usage = serde_json::json!({ "smPolicyDecision": rules });
                 if let Ok(context) = ctx.read() {

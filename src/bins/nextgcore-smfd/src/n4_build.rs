@@ -1163,6 +1163,10 @@ pub struct SessionModificationParams {
     pub update_urrs: Vec<(UrrParams, u64)>,
     /// URRs to remove
     pub remove_urr_ids: Vec<u32>,
+    /// URRs whose usage the answer is to report (Query URR, Table 7.5.4.10-1), #3157.
+    pub query_urr_ids: Vec<u32>,
+    /// PDRs of which only the URR IDs are replaced (pdr_id, urr_ids), #3157.
+    pub update_pdr_urrs: Vec<(u16, Vec<u32>)>,
     /// TSC Management Information IEs (IE 199, TS 29.244 §7.5.4.18), #321.
     ///
     /// The codec lives in `nextgcore-pfcp`; this builder emits its bytes under the
@@ -1246,6 +1250,15 @@ pub fn build_session_modification_request(params: &SessionModificationParams) ->
     for (pdr_id, ohr) in &params.update_pdrs {
         let pdr_bytes = build_update_pdr(*pdr_id, *ohr);
         builder.add_tlv(pfcp_ie::UPDATE_PDR, &pdr_bytes);
+    }
+
+    for (pdr_id, urr_ids) in &params.update_pdr_urrs {
+        let mut pdr = PfcpMessageBuilder::new();
+        pdr.add_pdr_id(*pdr_id);
+        for urr_id in urr_ids {
+            pdr.add_urr_id(*urr_id);
+        }
+        builder.add_tlv(pfcp_ie::UPDATE_PDR, &pdr.build());
     }
 
     for pdr in &params.replace_pdrs {
@@ -1342,6 +1355,10 @@ pub fn build_session_modification_request(params: &SessionModificationParams) ->
     for urr_id in &params.remove_urr_ids {
         let urr_bytes = build_remove_urr(*urr_id);
         builder.add_tlv(pfcp_ie::REMOVE_URR, &urr_bytes);
+    }
+
+    for urr_id in &params.query_urr_ids {
+        builder.add_tlv(pfcp_ie::QUERY_URR, &build_remove_urr(*urr_id));
     }
 
     // TSC Management Information (IE 199, TS 29.244 §7.5.4.18), #321. The grouped
@@ -1816,6 +1833,9 @@ pub struct UrrParams {
     /// the sender cannot qualify is the same class of defect as a quota the receiver
     /// cannot read.
     pub measurement_period: Option<u32>,
+    /// Inactivity Detection Time in seconds (IE 36, TS 29.244 §8.2.13): time is not measured
+    /// after this long without a packet (#3157).
+    pub inactivity_detection_time: Option<u32>,
 }
 
 /// Build Create URR IE
@@ -1861,6 +1881,10 @@ pub fn build_create_urr(params: &UrrParams) -> Vec<u8> {
     // Quota Validity Time
     if let Some(seconds) = params.quota_validity_time {
         builder.add_quota_validity_time(seconds);
+    }
+
+    if let Some(seconds) = params.inactivity_detection_time {
+        builder.add_u32(pfcp_ie::INACTIVITY_DETECTION_TIME, seconds);
     }
 
     builder.build()
@@ -2722,6 +2746,7 @@ mod tests {
             time_quota: Some(120),
             measurement_period: Some(30),
             quota_validity_time: None,
+            ..Default::default()
         };
         let ies = ies_of(&build_create_urr(&params));
         let find = |ty: u16| -> Vec<u8> {

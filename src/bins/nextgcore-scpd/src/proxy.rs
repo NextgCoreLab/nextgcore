@@ -750,25 +750,26 @@ fn problem_response(status: u16, title: &str, detail: &str, cause: &str) -> SbiR
 /// The answer when a producer may have got the request but gave no response:
 /// timeout → 504 Gateway Timeout, anything else → 502 Bad Gateway.
 ///
-/// **`TARGET_NF_NOT_REACHABLE` is for the producer only** (scpd-#211). A failure
-/// reaching the *NRF* goes through [`nrf_unreachable_response`] instead: naming
-/// the target NF for an NRF outage sends the investigation to a producer that is
-/// healthy (TS 29.500 §6.10.8.2).
+/// Without a cause: TS 29.500 Table 5.2.7.4-1 has none for it. `TARGET_NF_NOT_REACHABLE`
+/// would let the consumer take the request to another producer, a second time perhaps, and
+/// `TIMED_OUT_REQUEST` is for one that the consumer itself gave up (§6.11.2).
 fn upstream_error_response(target: &str, err: &SbiError) -> SbiResponse {
-    match err {
-        SbiError::Timeout => problem_response(
+    let (status, title, detail) = match err {
+        SbiError::Timeout => (
             504,
             "Gateway Timeout",
-            &format!("Timeout forwarding request to {target}"),
-            "TARGET_NF_NOT_REACHABLE",
+            format!("{target} did not answer in time"),
         ),
-        other => problem_response(
+        other => (
             502,
             "Bad Gateway",
-            &format!("Failed to forward request to {target}: {other}"),
-            "TARGET_NF_NOT_REACHABLE",
+            format!("Failed to forward request to {target}: {other}"),
         ),
-    }
+    };
+    let problem = ProblemDetails::with_status(status)
+        .with_title(title)
+        .with_detail(detail);
+    SbiResponse::with_status(status as u16).with_problem(&problem)
 }
 
 /// The answer when circuit breakers kept the request from every producer. That is load
@@ -3094,7 +3095,7 @@ mod tests {
         // producer's sleep.
         assert!(started.elapsed() < Duration::from_secs(3));
         let problem: ProblemDetails = response.json_body().unwrap();
-        assert_eq!(problem.cause.as_deref(), Some("TARGET_NF_NOT_REACHABLE"));
+        assert_eq!(problem.cause, None, "it may have the request");
 
         server.stop().await.expect("producer stop");
     }
@@ -4652,7 +4653,7 @@ mod tests {
         let response = proxy.handle(model_d_uecm_request()).await;
         assert_eq!(response.status, 504);
         let problem: ProblemDetails = response.json_body().unwrap();
-        assert_eq!(problem.cause.as_deref(), Some("TARGET_NF_NOT_REACHABLE"));
+        assert_eq!(problem.cause, None, "it may have the request");
         assert_eq!(
             live_hits.load(Ordering::SeqCst),
             0,
