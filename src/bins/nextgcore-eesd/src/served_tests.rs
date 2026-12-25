@@ -25,6 +25,8 @@ impl Rig {
             .unwrap_or_else(|e| e.into_inner());
         ees_context_final();
         ees_context_init(512);
+        let key = edge_ue_id::EdgeUeIdKey::from_root(&serde_yaml::Value::Null, false);
+        edge_ue_id::set_key(key.unwrap());
         auth::set_auth_jwks(jwks_for(&signing_key(), "k1"));
         let rig = Self { _lock };
         rig.eas(APP, "s-eas", EAS);
@@ -82,6 +84,7 @@ impl Drop for Rig {
     fn drop(&mut self) {
         relocation::set_peers(Vec::new());
         eec_policy::unset_policies();
+        edge_ue_id::set_key(None);
         auth::clear_auth_jwks();
     }
 }

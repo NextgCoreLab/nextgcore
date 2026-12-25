@@ -127,6 +127,7 @@ mod ecs_registration;
 mod ecs_role; // #107: the ECS role (EDGE-4 provisioning, EDGE-6 registration, discovery)
 #[cfg(feature = "demo-d443a-edge-budget")]
 mod edge_budget; // nextgsim#471: demo d443a-edge-budget (QOS_MON consumer, budget ranking)
+mod edge_ue_id; // the edgeUeId of eees-ueidentifier and its key
 mod eec;
 mod eec_context; // #3042: the EEC context of a registration
 #[cfg(test)]
@@ -478,6 +479,9 @@ async fn main() -> Result<()> {
         log::warn!("{warning}");
     }
     eec_policy::set_policies(eec_policies);
+    // The secret of the edgeUeIds (#3041).
+    let key = edge_ue_id::EdgeUeIdKey::from_root(&config_root, production);
+    edge_ue_id::set_key(key.map_err(|e| anyhow::anyhow!("{e}"))?);
     // What this EES tells its ECS about itself, and what the ECS role adds to the EESs.
     let profile = ecs_registration::ProfileConfig::from_root(&config_root);
     ecs_registration::set_profile(profile.map_err(|e| anyhow::anyhow!("{e}"))?);
@@ -2718,11 +2722,12 @@ async fn handle_eas_info_prov(request: &SbiRequest) -> SbiResponse {
 /// so they share a handler.
 ///
 /// Answers with an `edgeUeId` — an edge-enabler-layer identifier this EES is
-/// entitled to assign — for a UE it serves. Two refusals, deliberately distinct:
+/// entitled to assign — for a UE it serves. The refusals:
 ///
 /// * a request identifying the UE only by `ipAddr` gets `501`: mapping an IP to a
 ///   subscriber needs the core network (Nnef_UEId / the T8 UE-ID API), and no
 ///   such leg exists here;
+/// * without a secret for the identifiers (`ees.edge_ue_id_key_file`) every GPSI gets `501`;
 /// * a GPSI with no client of the caller's EAS gets `404`, registered here or not.
 ///   The caller must have registered the EASes it asks for, else `403`.
 async fn handle_ue_identifier(request: &SbiRequest) -> SbiResponse {
@@ -2763,6 +2768,9 @@ async fn handle_ue_identifier(request: &SbiRequest) -> SbiResponse {
              core-network UE-ID exposure leg (Nnef_UEId, TS 23.558 §8.6.2), which does not exist \
              in this build. Identify the UE by its GPSI (`ueId`) instead.",
         ),
+        Err(capabilities::UeIdError::NoKey) => {
+            not_implemented("This EES has no secret for UE identifiers (ees.edge_ue_id_key_file)")
+        }
         Err(capabilities::UeIdError::UnknownUe) => send_not_found(
             "The UE has no client of the requested EAS at this EES",
             Some(cause::RESOURCE_NOT_FOUND),
@@ -8692,6 +8700,10 @@ mod tests {
 
         // An EEC registers, carrying the UE's GPSI and the EAS it uses.
         have_eec("eec-ueid-106", "msisdn-491701234567", "eas1.example.com");
+        let dev = |set: bool| {
+            let key = edge_ue_id::EdgeUeIdKey::from_root(&serde_yaml::Value::Null, !set);
+            edge_ue_id::set_key(key.unwrap());
+        };
 
         let fetch = || {
             let req = SbiRequest::post("/eees-ueidentifier/v1/fetch")
@@ -8702,6 +8714,11 @@ mod tests {
                 );
             block_on(ees_sbi_request_handler(req))
         };
+
+        // #3041: no secret, no identifier.
+        dev(false);
+        assert_eq!(fetch().status, 501);
+        dev(true);
 
         let resp = fetch();
         assert_eq!(resp.status, 200);
