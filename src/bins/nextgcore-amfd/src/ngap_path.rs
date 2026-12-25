@@ -396,6 +396,7 @@ mod serving_network;
 pub mod ue_context_store;
 /// #686 PR 2: an AMF of the AMF Set takes over a UE whose AMF failed.
 pub mod ue_context_takeover;
+mod ue_context_writer;
 
 /// NGAP elementary-procedure codes (TS 38.413 Section 9.3.1.2) used by the
 /// procedure dispatch. Sourced from the generated ASN.1 constants (#417) so
@@ -5535,8 +5536,9 @@ impl NgapServer {
         // §5.21.2.3), and this message processed again with whatever was found.
         if allow_takeover {
             if let Some(s_tmsi) = self.takeover_candidate(&nas) {
-                self.start_takeover(association_id, data.to_vec(), s_tmsi);
-                return Ok(());
+                if self.start_takeover(association_id, data.to_vec(), s_tmsi) {
+                    return Ok(());
+                }
             }
         }
 
@@ -26800,7 +26802,7 @@ fn authorize_uav(ue: &mut AmfUe, caa_id: &str, name: &str) {
         "UAV registration: aerial UE authorized (CAA-ID={caa_id}); geofence \
          lat=[{min_lat},{max_lat}] lon=[{min_lon},{max_lon}] alt=[{min_alt},{max_alt}]"
     );
-    ue.uav_auth = Some(uav);
+    ue.uav_auth = Some(Box::new(uav));
 }
 
 /// UAV geofence configuration for this AMF (Rel-18, TS 23.256).

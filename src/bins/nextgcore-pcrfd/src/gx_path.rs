@@ -2861,6 +2861,8 @@ mod tests {
         }
         for e in [
             DbiError::Retry,
+            DbiError::Timeout(std::time::Duration::from_secs(2)),
+            DbiError::Busy,
             DbiError::ParseError("decode".into()),
             DbiError::MongoDb(nextgcore_dbi::mongodb::error::Error::custom(
                 "selection timed out",

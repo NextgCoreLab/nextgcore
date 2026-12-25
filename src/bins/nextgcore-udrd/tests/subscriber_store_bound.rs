@@ -150,6 +150,12 @@ impl Mongo {
         let out = docker(&["kill", &self.id]);
         assert!(out.status.success(), "docker kill the store");
     }
+
+    /// Freeze it (`pause`) or let it go on (`unpause`): it keeps its connections.
+    fn freeze(&self, how: &str) {
+        let out = docker(&[how, &self.id]);
+        assert!(out.status.success(), "docker {how} the store");
+    }
 }
 
 /// GET the authentication subscription; answers (status, encPermanentKey).
@@ -241,6 +247,16 @@ async fn a_store_that_goes_down_answers_a_read_in_time() {
     let (status, cause) = get_auth_cause(&sbi, "imsi-001010000091462").await;
     assert_eq!((status, cause.as_str()), (404, "USER_NOT_FOUND"));
 
+    // #2930: frozen, it keeps the connections and does not answer.
+    mongo.freeze("pause");
+    let started = Instant::now();
+    let (status, cause) = get_auth_cause(&sbi, &supi).await;
+    let took = started.elapsed();
+    mongo.freeze("unpause");
+    assert_eq!((status, cause.as_str()), (500, "SYSTEM_FAILURE"));
+    assert!(took < Duration::from_secs(3), "answered in {took:?}");
+    assert_eq!(get_auth(&sbi, &supi).await, (200, K.to_string()), "again");
+
     mongo.kill();
     let started = Instant::now();
     let (status, cause) = get_auth_cause(&sbi, &supi).await;
@@ -255,6 +271,82 @@ async fn a_store_that_goes_down_answers_a_read_in_time() {
         took < Duration::from_secs(3),
         "answered in {took:?}: past the 3 s an SBI consumer here waits"
     );
+}
+
+/// #2930: the store takes every connection and stops answering. Each of 200 reads at the
+/// same time and a write get an error in time, a request that needs no store is served
+/// meanwhile, and udrd works again as soon as the store does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_that_hangs_answers_in_time_and_blocks_nothing_else_2930() {
+    let store = nextgcore_dbi::fake_mongo::FakeMongo::start(|command| {
+        let subscriber = doc! {
+            "imsi": "001010000002930",
+            "security": { "k": K, "opc": K, "amf": "8000", "sqn": 64_i64 },
+        };
+        command.contains_key("find").then(|| {
+            doc! { "ok": 1, "cursor": {
+            "id": 0_i64, "ns": "nextgcore.subscribers", "firstBatch": [subscriber] } }
+        })
+    });
+    let db_uri = store.uri("");
+    let udrd = NfSpawn::new(env!("CARGO_BIN_EXE_nextgcore-udrd"), "udrd-2930")
+        .ready_when_logged("SBI HTTP/2 server listening on")
+        .within(Duration::from_secs(60))
+        .spawn_async(|cmd, port, dir| {
+            let config = dir.join("udr.yaml");
+            std::fs::write(
+                &config,
+                format!(
+                    "db_uri: {db_uri}\nudr:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: {port}\n"
+                ),
+            )
+            .unwrap();
+            cmd.arg("-c")
+                .arg(&config)
+                .env("NEXTGCORE_SBI_PROFILE", "dev")
+                .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
+                .env_remove("NEXTGCORE_SBI_ADVERTISE")
+                .env_remove("DB_URI")
+                .env("UDR_METRICS_PORT", "0");
+        })
+        .await;
+    let config = SbiClientConfig::new("127.0.0.1", udrd.port());
+    let sbi = Arc::new(SbiClient::new(config).without_overload_shedding());
+    let supi = "imsi-001010000002930";
+    assert_eq!(get_auth(&sbi, supi).await, (200, K.to_string()));
+
+    store.be_silent(true);
+    let started = Instant::now();
+    let reads: Vec<_> = (0..200)
+        .map(|_| {
+            let sbi = Arc::clone(&sbi);
+            tokio::spawn(async move { get_auth_cause(&sbi, supi).await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let other = sbi.get("/nudr-dr/v2/application-data/pfds").await.unwrap();
+    assert_eq!(other.status, 200);
+    assert!(started.elapsed() < Duration::from_secs(1), "not held up");
+    for read in reads {
+        let (status, cause) = read.await.unwrap();
+        assert_eq!((status, cause.as_str()), (500, "SYSTEM_FAILURE"));
+    }
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(6), "answered in {took:?}");
+
+    let patch = serde_json::json!([
+        { "op": "replace", "path": "/sequenceNumber/sqn", "value": "000000000060" }
+    ]);
+    let path = format!(
+        "/nudr-dr/v2/subscription-data/{supi}/authentication-data/authentication-subscription"
+    );
+    let write = sbi.patch_json(&path, &patch).await.unwrap();
+    assert_eq!(write.status, 500);
+    let detail = write.http.content.unwrap_or_default();
+    assert!(detail.contains("may have been stored"), "{detail}");
+
+    store.be_silent(false);
+    assert_eq!(get_auth(&sbi, supi).await, (200, K.to_string()));
 }
 
 /// #2964: a store that is down when udrd starts and comes up later is used without a

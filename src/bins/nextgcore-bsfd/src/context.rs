@@ -41,6 +41,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use nextgcore_dbi::mongoc::{nextgcore_mongoc, DbiResult};
+use nextgcore_dbi::run_blocking;
 
 /// Maximum number of IP addresses for PCF
 pub const MAX_NUM_OF_PCF_IP: usize = 8;
@@ -1633,8 +1634,7 @@ impl BsfContext {
 }
 
 /// Get the BSF bindings collection from MongoDB
-fn get_bsf_bindings_collection(
-) -> DbiResult<nextgcore_dbi::mongodb::sync::Collection<nextgcore_dbi::mongodb::bson::Document>> {
+fn get_bsf_bindings_collection() -> DbiResult<nextgcore_dbi::Collection> {
     let dbi = nextgcore_mongoc();
     let dbi_guard = dbi.lock().unwrap();
     let db = dbi_guard
@@ -1840,7 +1840,7 @@ fn bsf_db_upsert_binding(sess: &BsfSess) -> DbiResult<()> {
 fn bsf_db_delete_binding(binding_id: &str) -> DbiResult<()> {
     let collection = get_bsf_bindings_collection()?;
     let filter = nextgcore_dbi::mongodb::bson::doc! { "binding_id": binding_id };
-    collection.delete_one(filter, None)?;
+    collection.delete_one(filter)?;
     log::debug!("BSF binding {binding_id} removed from DB");
     Ok(())
 }
@@ -1848,7 +1848,7 @@ fn bsf_db_delete_binding(binding_id: &str) -> DbiResult<()> {
 /// Load all BSF bindings from MongoDB
 fn bsf_db_load_all_bindings() -> DbiResult<Vec<BsfSess>> {
     let collection = get_bsf_bindings_collection()?;
-    let cursor = collection.find(nextgcore_dbi::mongodb::bson::doc! {}, None)?;
+    let cursor = collection.find(nextgcore_dbi::mongodb::bson::doc! {})?;
 
     let mut bindings = Vec::new();
     for result in cursor {
@@ -1861,7 +1861,7 @@ fn bsf_db_load_all_bindings() -> DbiResult<Vec<BsfSess>> {
 // Async persistence wrappers (sync -> async Mongo)
 //
 // The mongodb sync driver blocks; calling it from SBI handlers stalls the
-// tokio runtime. These wrappers offload to `tokio::task::spawn_blocking`,
+// tokio runtime. These wrappers offload with `run_blocking`,
 // mirroring the nextgcore-dbi `*_async` pattern. Failures are logged at debug level
 // (DB persistence is best-effort; bindings remain in memory).
 // ---------------------------------------------------------------------------
@@ -1869,47 +1869,46 @@ fn bsf_db_load_all_bindings() -> DbiResult<Vec<BsfSess>> {
 /// Persist a binding off-thread.
 pub async fn persist_binding_async(sess: BsfSess) {
     let binding_id = sess.binding_id.clone();
-    let result = tokio::task::spawn_blocking(move || bsf_db_upsert_binding(&sess)).await;
+    let result = run_blocking(move || bsf_db_upsert_binding(&sess)).await;
     match result {
-        Ok(Ok(())) => {}
+        Ok(()) => {}
         // Previously logged at debug level, i.e. invisible in every shipped
         // deployment (RUST_LOG=info).
         // The BSF still answers discovery correctly from memory, so nothing looks
         // wrong until a restart loses this binding -- having reported success for a
         // write that did not happen.
-        Ok(Err(e)) => log::error!(
-            "BSF binding {binding_id} was NOT persisted: {e}. It exists in memory only \
-             and will be lost on restart, even though the create was answered \
+        Err(e) => log::error!(
+            "BSF binding {binding_id} was NOT confirmed as persisted: {e}. It may exist in \
+             memory only and be lost on restart, even though the create was answered \
              successfully."
         ),
-        Err(e) => log::warn!("persist_binding_async join error: {e}"),
     }
 }
 
 /// Remove a persisted binding off-thread.
 pub async fn unpersist_binding_async(binding_id: String) {
     let id = binding_id.clone();
-    let result = tokio::task::spawn_blocking(move || bsf_db_delete_binding(&id)).await;
+    let result = run_blocking(move || bsf_db_delete_binding(&id)).await;
     match result {
-        Ok(Ok(())) => {}
+        Ok(()) => {}
         // Worse than a lost write: the row survives, so load_persisted_bindings_async
         // REINSTALLS this binding at the next boot. The BSF then reports a PCF
         // binding for a session that was deliberately deleted, and a consumer routes
         // policy to a PCF that is not serving it. Reconciling that is #193's job;
         // being loud about it is this function's.
-        Ok(Err(e)) => log::error!(
-            "BSF binding {binding_id} was deleted from memory but NOT from the database: \
-             {e}. It will be RESURRECTED on the next restart and reported as live."
+        Err(e) => log::error!(
+            "BSF binding {binding_id} was deleted from memory but the \
+             database did not confirm it: {e}. It may be RESURRECTED on the next restart \
+             and reported as live."
         ),
-        Err(e) => log::warn!("unpersist_binding_async join error: {e}"),
     }
 }
 
 /// Load persisted bindings off-thread and install them into the context.
 pub async fn load_persisted_bindings_async() {
-    let result = tokio::task::spawn_blocking(bsf_db_load_all_bindings).await;
+    let result = run_blocking(bsf_db_load_all_bindings).await;
     match result {
-        Ok(Ok(bindings)) => {
+        Ok(bindings) => {
             let count = bindings.len();
             let ctx = bsf_self();
             if let Ok(context) = ctx.read() {
@@ -1922,11 +1921,10 @@ pub async fn load_persisted_bindings_async() {
         // An empty BSF is not a quiet condition: it answers "no binding" -- with a
         // 404, authoritatively -- for sessions that HAVE one, and a consumer cannot
         // tell that apart from a session that was never bound.
-        Ok(Err(e)) => log::error!(
+        Err(e) => log::error!(
             "BSF bindings could NOT be loaded from the database: {e}. Starting with ZERO \
              bindings, so discovery will report no binding for sessions that have one."
         ),
-        Err(e) => log::warn!("load_persisted_bindings_async join error: {e}"),
     }
 }
 

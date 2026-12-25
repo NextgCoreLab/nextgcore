@@ -22,6 +22,7 @@ use axum::{
 };
 use clap::Parser;
 use nextgcore_dbi::types::NEXTGCORE_DEFAULT_DB_NAME;
+use nextgcore_dbi::{Collection, DbiError, Store};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::CorsLayer;
 
@@ -590,6 +591,27 @@ struct AppState {
 
 type SharedState = Arc<AppState>;
 
+impl AppState {
+    /// Run `calls` on the subscribers, off the async threads.
+    async fn db<T: Send + 'static>(
+        &self,
+        calls: impl FnOnce(&Collection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (uri, name) = (self.db_uri.clone(), self.db_name.clone());
+        nextgcore_dbi::run_blocking(move || calls(&db_subscribers(&uri, &name)?)).await
+    }
+}
+
+/// The answer when the store failed. For a call without an answer in time it says that a
+/// write may have been done.
+fn store_failure(e: &anyhow::Error) -> Response {
+    let text = match e.downcast_ref::<DbiError>() {
+        Some(timeout @ DbiError::Timeout(_)) => format!("{e}: {timeout}"),
+        _ => e.to_string(),
+    };
+    (StatusCode::INTERNAL_SERVER_ERROR, text).into_response()
+}
+
 /// Require a valid bearer token on every `/api` request (issue #118).
 ///
 /// Before this the `/api/subscribers*` routes carried no authentication at all,
@@ -665,20 +687,20 @@ fn subscriber_list_response(subs: &[Subscriber]) -> Response {
 }
 
 async fn list_subscribers(State(state): State<SharedState>) -> Response {
-    match db_list_subscribers(&state.db_uri, &state.db_name) {
+    match state.db(db_list_subscribers).await {
         // Issue #118: projected through SubscriberView, which has no k/op/opc
         // member, so the long-term key cannot leave over this API.
         Ok(subs) => subscriber_list_response(&subs),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => store_failure(&e),
     }
 }
 
 async fn get_subscriber(State(state): State<SharedState>, Path(imsi): Path<String>) -> Response {
-    match db_get_subscriber(&state.db_uri, &state.db_name, &imsi) {
+    match state.db(move |c| db_get_subscriber(c, &imsi)).await {
         // Issue #118: key material is never returned — see SubscriberView.
         Ok(Some(sub)) => subscriber_response(&sub),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => store_failure(&e),
     }
 }
 
@@ -689,11 +711,13 @@ async fn create_subscriber(
     if let Err(e) = validate_subscriber(&sub) {
         return (StatusCode::BAD_REQUEST, e).into_response();
     }
-    match db_create_subscriber(&state.db_uri, &state.db_name, &sub) {
+    let new = sub.clone();
+    match state.db(move |c| db_create_subscriber(c, &new)).await {
         // Issue #118: the 201 must not echo the submitted k/opc back either —
         // provisioning is write-only for key material.
-        Ok(()) => (StatusCode::CREATED, subscriber_response(&sub)).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Ok(true) => (StatusCode::CREATED, subscriber_response(&sub)).into_response(),
+        Ok(false) => (StatusCode::CONFLICT, "there is a subscriber with this IMSI").into_response(),
+        Err(e) => store_failure(&e),
     }
 }
 
@@ -711,7 +735,8 @@ async fn update_subscriber(
     // case) or overwrite a provisioned key with nothing. Omission is now the
     // safe operation and re-keying requires explicitly supplying a new value.
     if sub.security.k.trim().is_empty() {
-        match db_get_subscriber(&state.db_uri, &state.db_name, &imsi) {
+        let of = imsi.clone();
+        match state.db(move |c| db_get_subscriber(c, &of)).await {
             Ok(Some(existing)) => {
                 sub.security.k = existing.security.k;
                 // OP/OPc travel with K: a partial carry-over could pair a stored
@@ -733,26 +758,30 @@ async fn update_subscriber(
     if let Err(e) = validate_subscriber(&sub) {
         return (StatusCode::BAD_REQUEST, e).into_response();
     }
-    match db_update_subscriber(&state.db_uri, &state.db_name, &imsi, &sub) {
+    let new = sub.clone();
+    match state
+        .db(move |c| db_update_subscriber(c, &imsi, &new))
+        .await
+    {
         // Issue #118: as for create — no echo of key material.
         Ok(true) => subscriber_response(&sub),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => store_failure(&e),
     }
 }
 
 async fn delete_subscriber(State(state): State<SharedState>, Path(imsi): Path<String>) -> Response {
-    match db_delete_subscriber(&state.db_uri, &state.db_name, &imsi) {
+    match state.db(move |c| db_delete_subscriber(c, &imsi)).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => store_failure(&e),
     }
 }
 
 async fn subscriber_count(State(state): State<SharedState>) -> Response {
-    match db_count_subscribers(&state.db_uri, &state.db_name) {
+    match state.db(|c| c.count().context("count failed")).await {
         Ok(count) => Json(serde_json::json!({ "count": count })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => store_failure(&e),
     }
 }
 
@@ -760,18 +789,17 @@ async fn subscriber_count(State(state): State<SharedState>) -> Response {
 // Database operations (using nextgcore-dbi patterns via direct MongoDB)
 // ---------------------------------------------------------------------------
 
-fn db_list_subscribers(uri: &str, db_name: &str) -> Result<Vec<Subscriber>> {
-    let client =
-        mongodb::sync::Client::with_uri_str(uri).context("failed to connect to MongoDB")?;
-    let db = client.database(db_name);
-    let coll = db.collection::<mongodb::bson::Document>("subscribers");
+/// The subscribers in database `db_name` at `uri`. Blocking, as all below: see
+/// [`nextgcore_dbi::run_blocking`].
+fn db_subscribers(uri: &str, db_name: &str) -> Result<Collection> {
+    let store = Store::connect(uri).context("failed to connect to MongoDB")?;
+    Ok(store.with_database(db_name).collection("subscribers"))
+}
 
-    let cursor = coll
-        .find(mongodb::bson::doc! {}, None)
-        .context("find failed")?;
+fn db_list_subscribers(coll: &Collection) -> Result<Vec<Subscriber>> {
     let mut subs = Vec::new();
-    for doc_result in cursor {
-        let doc = doc_result.context("cursor error")?;
+    for doc in coll.find(mongodb::bson::doc! {}).context("find failed")? {
+        let doc = doc.context("cursor error")?;
         if let Ok(sub) = mongodb::bson::from_document::<Subscriber>(doc) {
             subs.push(sub);
         }
@@ -779,69 +807,49 @@ fn db_list_subscribers(uri: &str, db_name: &str) -> Result<Vec<Subscriber>> {
     Ok(subs)
 }
 
-fn db_get_subscriber(uri: &str, db_name: &str, imsi: &str) -> Result<Option<Subscriber>> {
-    let client =
-        mongodb::sync::Client::with_uri_str(uri).context("failed to connect to MongoDB")?;
-    let db = client.database(db_name);
-    let coll = db.collection::<mongodb::bson::Document>("subscribers");
-
+fn db_get_subscriber(coll: &Collection, imsi: &str) -> Result<Option<Subscriber>> {
     let filter = mongodb::bson::doc! { "imsi": imsi };
-    match coll.find_one(filter, None).context("find_one failed")? {
-        Some(doc) => {
-            let sub = mongodb::bson::from_document::<Subscriber>(doc)
-                .context("deserialize subscriber")?;
-            Ok(Some(sub))
-        }
-        None => Ok(None),
-    }
+    let found = coll.find_one(filter, None).context("find_one failed")?;
+    found
+        .map(mongodb::bson::from_document::<Subscriber>)
+        .transpose()
+        .context("deserialize subscriber")
 }
 
-fn db_create_subscriber(uri: &str, db_name: &str, sub: &Subscriber) -> Result<()> {
-    let client =
-        mongodb::sync::Client::with_uri_str(uri).context("failed to connect to MongoDB")?;
-    let db = client.database(db_name);
-    let coll = db.collection::<mongodb::bson::Document>("subscribers");
-
-    let doc = mongodb::bson::to_document(sub).context("serialize subscriber")?;
-    coll.insert_one(doc, None).context("insert failed")?;
-    Ok(())
+/// `false`: there is a subscriber with this IMSI, which stays as it is. So a create that
+/// got no answer in time can be repeated, and does not add a second one (#2930).
+fn db_create_subscriber(coll: &Collection, sub: &Subscriber) -> Result<bool> {
+    let mut doc = mongodb::bson::to_document(sub).context("serialize subscriber")?;
+    // The filter puts it into the new document.
+    doc.remove("imsi");
+    let upsert = mongodb::options::UpdateOptions::builder()
+        .upsert(true)
+        .build();
+    let result = coll
+        .update_one(
+            mongodb::bson::doc! { "imsi": &sub.imsi },
+            mongodb::bson::doc! { "$setOnInsert": doc },
+            upsert,
+        )
+        .context("insert failed")?;
+    Ok(result.upserted_id.is_some())
 }
 
-fn db_update_subscriber(uri: &str, db_name: &str, imsi: &str, sub: &Subscriber) -> Result<bool> {
-    let client =
-        mongodb::sync::Client::with_uri_str(uri).context("failed to connect to MongoDB")?;
-    let db = client.database(db_name);
-    let coll = db.collection::<mongodb::bson::Document>("subscribers");
-
+/// `false`: no such subscriber. One that has these values already is found: the update
+/// before may have got no answer in time (#2930).
+fn db_update_subscriber(coll: &Collection, imsi: &str, sub: &Subscriber) -> Result<bool> {
     let filter = mongodb::bson::doc! { "imsi": imsi };
     let doc = mongodb::bson::to_document(sub).context("serialize subscriber")?;
     let result = coll
         .replace_one(filter, doc, None)
         .context("replace_one failed")?;
-    Ok(result.modified_count > 0)
+    Ok(result.matched_count > 0)
 }
 
-fn db_delete_subscriber(uri: &str, db_name: &str, imsi: &str) -> Result<bool> {
-    let client =
-        mongodb::sync::Client::with_uri_str(uri).context("failed to connect to MongoDB")?;
-    let db = client.database(db_name);
-    let coll = db.collection::<mongodb::bson::Document>("subscribers");
-
+fn db_delete_subscriber(coll: &Collection, imsi: &str) -> Result<bool> {
     let filter = mongodb::bson::doc! { "imsi": imsi };
-    let result = coll.delete_one(filter, None).context("delete_one failed")?;
+    let result = coll.delete_one(filter).context("delete_one failed")?;
     Ok(result.deleted_count > 0)
-}
-
-fn db_count_subscribers(uri: &str, db_name: &str) -> Result<u64> {
-    let client =
-        mongodb::sync::Client::with_uri_str(uri).context("failed to connect to MongoDB")?;
-    let db = client.database(db_name);
-    let coll = db.collection::<mongodb::bson::Document>("subscribers");
-
-    let count = coll
-        .count_documents(mongodb::bson::doc! {}, None)
-        .context("count failed")?;
-    Ok(count)
 }
 
 // ---------------------------------------------------------------------------
@@ -1701,9 +1709,7 @@ mod tests {
     async fn serve_test_router(api_token: Option<String>) -> u16 {
         let state: SharedState = Arc::new(AppState {
             // Port 1 so any handler that DID run cannot reach a real database,
-            // with the selection timeouts bounded: `db_*` uses the BLOCKING
-            // mongodb::sync client from inside an async handler, so an
-            // unreachable host with the 30 s default would stall the test.
+            // with the selection timeouts bounded, to keep the test short.
             db_uri: "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=150&connectTimeoutMS=150"
                 .to_string(),
             db_name: "nextgcore-test".to_string(),
@@ -1720,6 +1726,78 @@ mod tests {
         // Let the accept loop reach the await point.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         port
+    }
+
+    /// #2930: a create or update that was done can be repeated: no second subscriber, and an
+    /// update that changes nothing any more still finds its subscriber. The time limit is
+    /// for each call to the store, not for the request.
+    #[tokio::test]
+    async fn a_write_without_an_answer_can_be_repeated_2930() {
+        use nextgcore_dbi::mongodb::bson::doc;
+        let created = std::sync::atomic::AtomicBool::new(false);
+        let store = nextgcore_dbi::fake_mongo::FakeMongo::start(move |command| {
+            let updates = command.get_array("updates").ok()?;
+            let update = updates[0].as_document()?;
+            let n = i32::from(created.load(std::sync::atomic::Ordering::SeqCst));
+            if n == 0 && update.get_bool("upsert") == Ok(true) {
+                created.store(true, std::sync::atomic::Ordering::SeqCst);
+                let id = doc! { "index": 0, "_id": 1 };
+                return Some(doc! { "ok": 1, "n": 1, "nModified": 0, "upserted": [id] });
+            }
+            Some(doc! { "ok": 1, "n": n, "nModified": 0 })
+        });
+        let state: SharedState = Arc::new(AppState {
+            db_uri: store.uri("socketTimeoutMS=300"),
+            db_name: "nextgcore-test".to_string(),
+            api_token: None,
+        });
+        let create = || create_subscriber(State(state.clone()), Json(good_subscriber()));
+        let delay = std::time::Duration::from_millis;
+        store.answer_after(delay(250));
+        let started = std::time::Instant::now();
+        assert_eq!(create().await.status(), StatusCode::CREATED);
+        assert!(started.elapsed() >= delay(500), "the limit is per call");
+        store.answer_after(delay(0));
+        assert_eq!(create().await.status(), StatusCode::CONFLICT);
+        let imsi = good_subscriber().imsi;
+        let update = update_subscriber(State(state.clone()), Path(imsi), Json(good_subscriber()));
+        assert_eq!(update.await.status(), StatusCode::OK);
+        let writes = store.commands();
+        let of_db = |c: &&mongodb::bson::Document| c.get_str("$db") == Ok("nextgcore-test");
+        let writes: Vec<_> = writes.iter().filter(of_db).collect();
+        assert_eq!(writes.len(), 3);
+        for create in &writes[..2] {
+            let update = create.get_array("updates").unwrap()[0].as_document();
+            let operators = update.unwrap().get_document("u").unwrap().keys();
+            // The second one changes nothing of what is there.
+            assert_eq!(operators.collect::<Vec<_>>(), ["$setOnInsert"]);
+        }
+    }
+
+    /// #2930: a store that hangs gives an error in time, which for a write says that the
+    /// result is not known.
+    #[tokio::test]
+    async fn a_hanging_store_is_an_error_in_time_2930() {
+        let store = nextgcore_dbi::fake_mongo::FakeMongo::start(|command| {
+            if command.contains_key("update") {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+            None
+        });
+        let state: SharedState = Arc::new(AppState {
+            db_uri: store.uri("socketTimeoutMS=300"),
+            db_name: "nextgcore-test".to_string(),
+            api_token: None,
+        });
+        let started = std::time::Instant::now();
+        let answer = create_subscriber(State(state), Json(good_subscriber())).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(answer.into_body(), 4096)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("may have been done"), "{body}");
     }
 
     /// **Acceptance criterion 1.** Every `/api/subscribers*` route rejects a
