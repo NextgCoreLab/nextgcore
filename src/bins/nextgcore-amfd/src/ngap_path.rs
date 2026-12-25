@@ -6545,6 +6545,11 @@ impl NgapServer {
         // this bit. Recorded here, with the other capability-shaped fields, so it is
         // set before any branch that reads it.
         state.amf_ue.gmm_capability.s1_mode = req.s1_mode;
+        // #3089: for the LMF. A request without the IE (a periodic update, or the
+        // cleartext part of an initial one) says nothing about LPP.
+        if req.lpp.is_some() {
+            state.amf_ue.gmm_capability.lpp = req.lpp;
+        }
         // #570: RACS (TS 24.501 §5.4.4.1). The bit is re-read on every registration;
         // an ID the UE presents is one it already holds.
         state.amf_ue.racs_supported = req.racs_supported;
@@ -8423,6 +8428,10 @@ impl NgapServer {
                     (inner.racs_supported, inner.ue_radio_capability_id.clone());
                 self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
                     s.amf_ue.racs_supported |= racs;
+                    // #3089: the 5GMM capability is non-cleartext as well.
+                    if inner.lpp.is_some() {
+                        s.amf_ue.gmm_capability.lpp = inner.lpp;
+                    }
                     if let Some(id) = presented {
                         s.amf_ue.ue_radio_capability_id = Some(id);
                         s.amf_ue.ue_radio_capability_id_known_to_ue = true;
@@ -25822,6 +25831,9 @@ struct ParsedRegistrationRequest {
     /// write-never and the AMF could not obey §5.5.1.2.4 — which makes signalling
     /// `IWK N26` conditional on exactly this bit.
     s1_mode: bool,
+    /// Whether the UE supports LPP in N1 mode (octet 3 bit 3 of the same IE);
+    /// `None` without the IE (#3089).
+    lpp: Option<bool>,
     /// RACS (#570): the 5GMM capability IE's RACS bit (octet 4 bit 8,
     /// TS 24.501 §9.11.3.1).
     racs_supported: bool,
@@ -26890,6 +26902,7 @@ fn parse_registration_request_pdu(nas: &[u8]) -> Option<ParsedRegistrationReques
                 if pos + 2 + len <= nas.len() {
                     let contents = &nas[pos + 2..pos + 2 + len];
                     req.s1_mode = nextgcore_nas::interworking::claims_s1_mode(contents);
+                    req.lpp = contents.first().map(|octet3| octet3 & 0x04 != 0);
                     req.racs_supported = crate::racs::gmm_capability_supports_racs(contents);
                 }
                 pos += 2 + len;
@@ -28750,6 +28763,27 @@ mod tests {
             req.ue_radio_capability_id.as_deref(),
             Some(&[0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x10][..])
         );
+    }
+
+    /// #3089: the LPP bit (5GMM capability octet 3 bit 3, TS 24.501 §9.11.3.1) is
+    /// read, and a request without the IE leaves it unknown.
+    #[test]
+    fn the_parser_reads_the_lpp_bit_3089() {
+        let (nas, _) = eps_mobility_registration_request(false);
+        let iei = nas
+            .windows(3)
+            .position(|w| w == [0x10, 0x01, 0x01])
+            .expect("the capability IE is in the fixture");
+        for (octet3, lpp) in [(0x01, false), (0x04, true), (0xfb, false)] {
+            let mut nas = nas.clone();
+            nas[iei + 2] = octet3;
+            let req = parse_registration_request_pdu(&nas).expect("parse");
+            assert_eq!(req.lpp, Some(lpp), "octet 3 {octet3:#04x}");
+        }
+        let mut without = nas.clone();
+        without.drain(iei..iei + 3);
+        let req = parse_registration_request_pdu(&without).expect("parse");
+        assert_eq!(req.lpp, None);
     }
 
     /// #116 criterion 2: the LIVE parser captures the UE's S1-mode capability.

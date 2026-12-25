@@ -4860,8 +4860,10 @@ pub struct NasState {
 /// GMM capability
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GmmCapability {
-    /// LTE positioning protocol capability
-    pub lte_positioning_protocol_capability: bool,
+    /// Whether the UE supports LPP in N1 mode (TS 24.501 §9.11.3.1 octet 3 bit 3).
+    /// `None` until a registration carried the 5GMM capability IE (#3089).
+    #[serde(default)]
+    pub lpp: Option<bool>,
     /// Handover attach
     pub ho_attach: bool,
     /// S1 mode
