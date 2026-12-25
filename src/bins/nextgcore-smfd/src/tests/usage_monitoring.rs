@@ -361,12 +361,14 @@ async fn a_report_without_an_answer_is_repeated_as_it_was_3157() {
     net.pcf().slow = 100;
     let seid = smf_n4_seid_for(&net.reference);
     usage_mon::on_session_report(seid, &usage_report(0x101, Some(0), 500));
+    // Held before the answer, in case the SMF stops; and no longer after a refusal.
+    net.until("the first update", |p| p.updates.len() == 1)
+        .await;
+    let first = net.binding().usage.unanswered.expect("held");
+    assert!(net.pcf().updates[0].0.ends_with(&first.idempotency_key));
+    until("the refusal", || net.binding().usage.unanswered.is_none()).await;
     net.until("the update without an answer", |p| p.updates.len() == 2)
         .await;
-    until("it is remembered", || {
-        net.binding().usage.unanswered.is_some()
-    })
-    .await;
     usage_mon::on_session_report(seid, &usage_report(0x101, Some(1), 70));
     net.until("all updates", |p| p.updates.len() == 6).await;
     let updates = net.pcf().updates.clone();
@@ -722,6 +724,15 @@ async fn usage_survives_a_restart_3157() {
         ..Default::default()
     };
     binding.usage.pending.insert("month".into(), used);
+    let part = usage_mon::Usage {
+        total: 600,
+        downlink: 600,
+        ..Default::default()
+    };
+    binding.usage.unanswered = Some(usage_mon::Unanswered {
+        idempotency_key: "k".into(),
+        usage: [("month".into(), part)].into(),
+    });
     let mut stored = serde_json::to_value(&binding).unwrap();
     let restored: context::PolicyBinding = serde_json::from_value(stored.clone()).unwrap();
     assert_eq!(restored.usage, binding.usage);
@@ -735,8 +746,84 @@ async fn usage_survives_a_restart_3157() {
         bindings.insert(net.reference.clone(), restored);
     }
     usage_mon::restored();
-    net.until("the report", |p| p.octets("month") == 900).await;
+    net.until("the reports", |p| p.octets("month") == 900).await;
+    // The one without an answer as it was, with its key, and then the rest.
+    let updates = net.pcf().updates.clone();
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[0].0, "retrans=true; idempotency-key=k");
+    assert_eq!(octets_of(&updates[0].1, "month"), 600);
+    assert!(!updates[1].0.contains("retrans"), "{updates:?}");
+    assert_eq!(octets_of(&updates[1].1, "month"), 300);
     net.release().await;
+}
+
+/// The state file has the key and the usage of a report when the PCF gets it. Without a file
+/// that can be written the report comes too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_is_on_disk_before_it_is_sent_3157() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let dir = std::env::temp_dir().join(format!("smf-3157-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("state.json");
+    let pcf = Arc::new(Mutex::new(Pcf {
+        created: session_limit(50_000),
+        ..Default::default()
+    }));
+    // Of each update, whether its key and its usage were in the file.
+    let on_disk = Arc::new(Mutex::new(Vec::new()));
+    let (serving, seen, file) = (pcf.clone(), on_disk.clone(), path.clone());
+    let net = Net::with_pcf(1, pcf, move |req| {
+        let mut pcf = serving.lock().unwrap();
+        let answer = pcf.serve(&req);
+        if req.header.uri.ends_with("/update") {
+            let (info, body) = pcf.updates.last().unwrap();
+            let key = info.rsplit('=').next().unwrap();
+            let state: Value = std::fs::read(&file)
+                .ok()
+                .and_then(|state| serde_json::from_slice(&state).ok())
+                .unwrap_or_default();
+            let bindings = state["policyBindings"].as_object();
+            let held = |b: &Value| {
+                let held = &b["usage"]["unanswered"];
+                held["idempotencyKey"] == key
+                    && held["usage"]["month"]["total"] == octets_of(body, "month")
+            };
+            let held = bindings.is_some_and(|b| b.values().any(held));
+            seen.lock().unwrap().push(held);
+        }
+        Box::pin(std::future::ready(answer))
+    })
+    .await;
+    let handle = smf_self();
+    handle.write().unwrap().set_state_file(path).unwrap();
+    let seid = smf_n4_seid_for(&net.reference);
+    let mut reported = 0;
+    for seqn in 0..10 {
+        usage_mon::on_session_report(seid, &usage_report(0x101, Some(seqn), 500));
+        reported += 500;
+        net.until("the report", |p| p.octets("month") == reported)
+            .await;
+        until("it is settled", || net.binding().usage.pending.is_empty()).await;
+    }
+    let before = std::mem::take(&mut *on_disk.lock().unwrap());
+    // A file in the place of the directory: nothing can be written.
+    until("the file is there", || {
+        // A write may be under way.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::write(&dir, "").is_ok()
+    })
+    .await;
+    usage_mon::on_session_report(seid, &usage_report(0x101, Some(10), 500));
+    net.until("the report without a file", |p| p.octets("month") == 5500)
+        .await;
+    let without = on_disk.lock().unwrap().clone();
+    handle.write().unwrap().clear_state_file_for_test();
+    let _ = std::fs::remove_file(&dir);
+    net.release().await;
+    assert_eq!(before, [true; 10]);
+    assert_eq!(without, [false]);
 }
 
 /// The whole of it with pcfd's own router, whose UDR gives the UE 6000 octets: the threshold
