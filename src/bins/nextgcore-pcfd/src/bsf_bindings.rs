@@ -25,6 +25,8 @@ use crate::context::{pcf_self, PcfSess};
 use crate::sbi_path::{
     client_for, pcf_discover_endpoint, pcf_self_info, pcf_sess_deregister_bsf_binding, PcfSelfInfo,
 };
+use nextgcore_sbi::error::SbiError;
+use nextgcore_sbi::log_redact::SendFailure;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::types::NfType;
 
@@ -156,6 +158,12 @@ pub enum BsfError {
     Unreachable(String),
 }
 
+/// The kind of the error only: its text can have the URI, and that of a query for a
+/// binding has the SUPI.
+fn no_answer(error: &SbiError) -> BsfError {
+    BsfError::Unreachable(SendFailure::of(error).to_string())
+}
+
 async fn send(request: SbiRequest) -> Result<SbiResponse, BsfError> {
     let ep = match pcf_discover_endpoint("BSF", "nbsf-management").await {
         Ok(Some(ep)) => ep,
@@ -165,7 +173,7 @@ async fn send(request: SbiRequest) -> Result<SbiResponse, BsfError> {
     let resp = client_for(&ep, NfType::Bsf)
         .send_request(request)
         .await
-        .map_err(|e| BsfError::Unreachable(e.to_string()))?;
+        .map_err(|e| no_answer(&e))?;
     match resp.status {
         200..=299 => Ok(resp),
         401 | 403 if resp.is_bearer_refusal() => {
@@ -268,11 +276,14 @@ enum State {
     RunningAgain,
 }
 
-/// Bounded by the sessions of the PCF.
+/// Bounded by the sessions of the PCF: [`forget_ended`] takes out those that ended. No
+/// lock of the context is taken while this one is held, nor the other way round.
 static WORK: Mutex<Option<HashMap<String, Work>>> = Mutex::new(None);
 static TURN: AtomicU64 = AtomicU64::new(1);
 /// Every session was put in the queue up to this turn, because the BSF lost a binding.
 static ALL_QUEUED_AT: AtomicU64 = AtomicU64::new(0);
+/// Held while every session is put in the queue, so that one task does it at a time.
+static QUEUEING: Mutex<()> = Mutex::new(());
 static LAST_LOOKED_AT: AtomicU64 = AtomicU64::new(0);
 static LOST: AtomicU64 = AtomicU64::new(0);
 
@@ -287,6 +298,30 @@ fn waiting(look_first: bool) -> Work {
         look_first,
         state: State::Waiting,
     }
+}
+
+/// Take the sessions that ended out of the queue. A session that is `Running` is left to
+/// its task. A smPolicyId is put in the queue only after its session was seen, and is
+/// never used again, so one that is not found has ended.
+fn forget_ended() {
+    let queued: Vec<String> = work(|work| {
+        let waiting = work.iter().filter(|(_, w)| w.state == State::Waiting);
+        waiting.map(|(policy, _)| policy.clone()).collect()
+    });
+    if queued.is_empty() {
+        return;
+    }
+    let ended = pcf_self()
+        .read()
+        .map(|ctx| ctx.sm_policies_ended(queued))
+        .unwrap_or_default();
+    work(|work| {
+        for policy in ended {
+            if work.get(&policy).is_some_and(|w| w.state == State::Waiting) {
+                work.remove(&policy);
+            }
+        }
+    });
 }
 
 /// Have the BSF hold what session `sess_id` is now. Returns at once.
@@ -439,23 +474,25 @@ async fn bring_up_to_date(policy: &str, look_first: bool) -> Result<(), BsfError
 }
 
 /// The BSF lost one binding, so it may have lost all: look at every bound session. Not
-/// again before those of the last time had their turn.
-fn queue_all_bound() {
+/// again before those of the last time had their turn: `false` then, and the sessions
+/// are not even listed. This runs once for each binding that is found lost.
+fn queue_all_bound() -> bool {
+    let _one = QUEUEING.lock().unwrap_or_else(|e| e.into_inner());
+    let before = ALL_QUEUED_AT.load(Ordering::Relaxed);
+    if work(|work| work.values().any(|held| held.turn <= before)) {
+        return false;
+    }
     let bound = pcf_self()
         .read()
-        .map(|ctx| ctx.sess_find_all(|s| s.binding.id.is_some()))
+        .map(|ctx| ctx.sm_policy_ids(|s| s.binding.id.is_some()))
         .unwrap_or_default();
     work(|work| {
-        let before = ALL_QUEUED_AT.load(Ordering::Relaxed);
-        if work.values().any(|held| held.turn <= before) {
-            return;
-        }
-        for sess in bound {
-            work.entry(sess.sm_policy_id)
-                .or_insert_with(|| waiting(false));
+        for policy in bound {
+            work.entry(policy).or_insert_with(|| waiting(false));
         }
         ALL_QUEUED_AT.store(TURN.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
     });
+    true
 }
 
 /// After a restart: each session that was kept is told to the BSF. This PCF may be at
@@ -467,12 +504,11 @@ pub fn queue_restored() {
     }
     let kept = pcf_self()
         .read()
-        .map(|ctx| ctx.sess_find_all(|_| true))
+        .map(|ctx| ctx.sm_policy_ids(|_| true))
         .unwrap_or_default();
     work(|work| {
-        for sess in kept {
-            work.entry(sess.sm_policy_id)
-                .or_insert_with(|| waiting(true));
+        for policy in kept {
+            work.entry(policy).or_insert_with(|| waiting(true));
         }
     });
 }
@@ -494,17 +530,17 @@ fn take_next(failed: &HashSet<String>) -> Option<String> {
 /// oldest is the first to have lost its binding with a restart of the BSF; the others
 /// have their turn in case only some are gone.
 fn sessions_to_look_at() -> Vec<String> {
-    let bound = pcf_self()
-        .read()
-        .map(|ctx| ctx.sess_find_all(|s| s.binding.id.is_some()))
-        .unwrap_or_default();
-    let Some(oldest) = bound.first() else {
+    let last = LAST_LOOKED_AT.load(Ordering::Relaxed);
+    let found = pcf_self().read().ok().and_then(|ctx| {
+        let oldest = ctx.sess_first(|s| s.binding.id.is_some())?;
+        let next = ctx.sess_first(|s| s.id > last && s.binding.id.is_some());
+        Some((oldest.clone(), next.unwrap_or(oldest)))
+    });
+    let Some(((_, oldest), (id, next))) = found else {
         return Vec::new();
     };
-    let last = LAST_LOOKED_AT.load(Ordering::Relaxed);
-    let next = bound.iter().find(|s| s.id > last).unwrap_or(oldest);
-    LAST_LOOKED_AT.store(next.id, Ordering::Relaxed);
-    let mut policies = vec![oldest.sm_policy_id.clone(), next.sm_policy_id.clone()];
+    LAST_LOOKED_AT.store(id, Ordering::Relaxed);
+    let mut policies = vec![oldest, next];
     policies.dedup();
     policies
 }
@@ -513,6 +549,7 @@ fn sessions_to_look_at() -> Vec<String> {
 /// most [`crate::bsf_reconcile::MAX_PASS`], then a look at two that are bound. It ends
 /// when the BSF cannot be reached: they all go to the same one.
 pub async fn pass() {
+    forget_ended();
     let deadline = tokio::time::Instant::now() + crate::bsf_reconcile::MAX_PASS;
     let mut failed = HashSet::new();
     let mut looked = false;
@@ -539,8 +576,9 @@ pub async fn pass() {
     }
 }
 
-/// How many sessions wait for [`pass`].
+/// How many sessions wait for [`pass`]. Those that ended do not.
 pub fn waiting_count() -> usize {
+    forget_ended();
     work(|work| work.values().filter(|w| w.state == State::Waiting).count())
 }
 

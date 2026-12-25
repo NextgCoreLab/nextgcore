@@ -339,3 +339,100 @@ async fn a_bsf_without_the_update_operation_keeps_the_binding_3158() {
     assert_eq!(posts.lock().unwrap().len(), 1);
     srv.stop().await.ok();
 }
+
+/// Sessions come and go while there is no BSF: those that ended do not wait for one, a
+/// session that was replaced included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // the PCF context guard, held across the test
+async fn a_session_that_ended_does_not_wait_for_a_bsf_2870() {
+    let _ctx = fresh();
+    let down = nextgcore_sbi::test_support::down_port();
+    let gone = down.port();
+    let _nrf = crate::test_support::scoped_nrf_at(format!("http://127.0.0.1:{gone}")).await;
+    let queued = || work(|work| work.len());
+    let end = |policy: &str| {
+        let ctx = pcf_self();
+        let ctx = ctx.read().unwrap();
+        let sess = ctx.sess_find_by_sm_policy_id(policy).unwrap();
+        assert!(ctx.sess_remove(sess.id).is_some());
+    };
+    let ue = |n: usize| (format!("imsi-0010100002870{n:02}"), format!("10.28.70.{n}"));
+
+    let lives = waiting_session(&ue(0).0, &ue(0).1);
+    for n in 1..60 {
+        end(&waiting_session(&ue(n).0, &ue(n).1));
+    }
+    assert_eq!(queued(), 60);
+    // The live one is the first in the queue, and ends the pass.
+    pass().await;
+    assert_eq!(queued(), 1, "the pass takes them out");
+    assert!(is_waiting(&lives));
+
+    let old = waiting_session(&ue(61).0, &ue(61).1);
+    let request = crate::context::SessCreateRequest {
+        supi: &ue(61).0,
+        psi: 5,
+        dnn: "internet",
+        s_nssai: crate::context::SNssai { sst: 1, sd: None },
+        origination_ms: None,
+    };
+    let ctx = pcf_self();
+    let made = ctx
+        .read()
+        .unwrap()
+        .sess_create_for_supi(&request)
+        .expect("a new association in place of the old one");
+    assert_eq!(made.replaced.expect("replaced").0.sm_policy_id, old);
+    assert_eq!(waiting_count(), 1, "and so does the count for /metrics");
+    assert_eq!(queued(), 1);
+
+    end(&lives);
+    assert_eq!(waiting_count(), 0);
+}
+
+/// A BSF restart with many sessions: they are listed once, not once for each binding.
+#[test]
+fn the_bound_sessions_are_listed_once_for_all_that_are_lost_3158() {
+    let _ctx = fresh();
+    let policies: Vec<String> = (0..10)
+        .map(|n| {
+            waiting_session(
+                &format!("imsi-0010100003159{n:02}"),
+                &format!("10.31.61.{n}"),
+            )
+        })
+        .collect();
+    for policy in &policies {
+        let ctx = pcf_self();
+        let ctx = ctx.read().unwrap();
+        let sess = ctx.sess_find_by_sm_policy_id(policy).unwrap();
+        assert!(ctx.sess_set_binding(sess.id, policy, "/old", &format!("old-{policy}")));
+    }
+    work(|work| work.clear());
+
+    assert!(queue_all_bound());
+    let mut looked_at = Vec::new();
+    while let Some(policy) = take_next(&HashSet::new()) {
+        assert!(!queue_all_bound(), "the others still have their turn");
+        work(|work| work.remove(&policy));
+        looked_at.push(policy);
+    }
+    assert_eq!(looked_at, policies, "each once, the oldest first");
+    assert!(queue_all_bound(), "all had their turn: a new loss");
+    work(|work| work.clear());
+}
+
+/// The reason goes into a warning, and the URI of the query for a binding has the SUPI.
+#[test]
+fn the_reason_of_a_failure_has_no_supi_2870() {
+    let uri = format!("{PCF_BINDINGS}?supi=imsi-001010000287099");
+    for (error, want) in [
+        (SbiError::InvalidUri(uri.clone()), "invalid-uri"),
+        (SbiError::ConnectionError(uri.clone()), "connect"),
+        (SbiError::SentButFailed(uri.clone()), "transport"),
+        (SbiError::ClientError(uri), "transport"),
+        (SbiError::Timeout, "timeout"),
+    ] {
+        assert_eq!(no_answer(&error), BsfError::Unreachable(want.to_string()));
+    }
+}

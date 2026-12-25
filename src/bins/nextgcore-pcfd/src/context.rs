@@ -3207,6 +3207,36 @@ impl PcfContext {
         found
     }
 
+    /// The smPolicyIds of the sessions `pred` accepts, ordered by session id. Copies
+    /// nothing else of them, unlike [`Self::sess_find_all`].
+    pub fn sm_policy_ids(&self, pred: impl Fn(&PcfSess) -> bool) -> Vec<String> {
+        let sess_list = read_through_poison(&self.sess_list);
+        let mut found: Vec<&PcfSess> = sess_list.values().filter(|s| pred(s)).collect();
+        found.sort_by_key(|s| s.id);
+        found.iter().map(|s| s.sm_policy_id.clone()).collect()
+    }
+
+    /// The oldest session `pred` accepts: its id and smPolicyId.
+    pub fn sess_first(&self, pred: impl Fn(&PcfSess) -> bool) -> Option<(u64, String)> {
+        read_through_poison(&self.sess_list)
+            .values()
+            .filter(|s| pred(s))
+            .min_by_key(|s| s.id)
+            .map(|s| (s.id, s.sm_policy_id.clone()))
+    }
+
+    /// Of the smPolicyIds in `asked`, those of no session (#2870).
+    pub fn sm_policies_ended(&self, asked: Vec<String>) -> Vec<String> {
+        // Lock order: sess_list before sm_policy_id_hash, as everywhere.
+        let sess_list = read_through_poison(&self.sess_list);
+        let hash = read_through_poison(&self.sm_policy_id_hash);
+        let lives = |policy: &String| {
+            hash.get(policy)
+                .is_some_and(|id| sess_list.contains_key(id))
+        };
+        asked.into_iter().filter(|policy| !lives(policy)).collect()
+    }
+
     /// Of the BSF binding ids in `asked`, those no session holds (#3009).
     pub fn bsf_bindings_not_held(&self, asked: &[String]) -> Vec<String> {
         let mut left: std::collections::HashSet<&str> = asked.iter().map(String::as_str).collect();
