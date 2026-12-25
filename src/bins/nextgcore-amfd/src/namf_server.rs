@@ -4628,6 +4628,16 @@ fn event_area_json(area: &EventArea, presence_state: &str) -> Value {
 ///   `evaluate_presence` lacks. Reporting an invented member PRA would be worse than
 ///   the `UNKNOWN` the set's own identifier gets.
 pub fn fire_presence_in_aoi_report(ue: &AmfUe) {
+    fire_reported_presence(ue, &|_| None);
+}
+
+/// [`fire_presence_in_aoi_report`], where `reported` says what the gNB reported for an area
+/// (TS 23.502 §4.10). For an area without a report the AMF evaluates the stored location.
+pub(crate) fn fire_reported_presence(
+    ue: &AmfUe,
+    reported: &dyn Fn(&EventArea) -> Option<crate::ngap_asn1::location_reporting::Presence>,
+) {
+    use crate::ngap_asn1::location_reporting::Presence;
     let Some(supi) = ue.supi.as_deref() else {
         // Every presence report identifies its UE (Table 6.2.6.2.5-1 NOTE 1,
         // `29518-k00.txt:22205-22211`), and the change rule is keyed per UE. A UE with
@@ -4677,7 +4687,12 @@ pub fn fire_presence_in_aoi_report(ue: &AmfUe) {
         {
             let Ok(guard) = ctx.read() else { continue };
             for (ordinal, area) in sub.areas.iter().enumerate() {
-                let state = evaluate_presence(ue, area);
+                let state = match reported(area) {
+                    Some(Presence::In) => PRESENCE_IN_AREA,
+                    Some(Presence::Out) => PRESENCE_OUT_OF_AREA,
+                    Some(Presence::Unknown) => PRESENCE_UNKNOWN,
+                    None => evaluate_presence(ue, area),
+                };
                 if guard.event_subscription_record_presence(
                     &sub.subscription_id,
                     supi,
@@ -9158,8 +9173,8 @@ async fn handle_provide_positioning_info(ue_context_id: &str, request: &SbiReque
 /// With `reqCurrentLoc: true` a CM-IDLE UE is paged (#2828): the location of its new
 /// connection is the current one, `currentLoc: true`. "If the UE does not respond to the
 /// paging, the AMF shall provide the last known location and set 'currentLoc' attribute to
-/// 'false'". For a CM-CONNECTED UE the clause wants an NGAP Location Reporting Control,
-/// which this AMF does not have (#2684), so that answer is the last known location too.
+/// 'false'". The gNB of a CM-CONNECTED UE is asked for a report (TS 23.502 §4.10): without
+/// one in time, or when it gives an older location, `currentLoc` is `false` as well.
 async fn handle_provide_location_info(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
     let Some(mut ue) = find_ue_by_context_id(ue_context_id) else {
         return context_not_found(ue_context_id);
@@ -9180,7 +9195,11 @@ async fn handle_provide_location_info(ue_context_id: &str, request: &SbiRequest)
         .and_then(|b| b.get("reqCurrentLoc").and_then(Value::as_bool))
         .unwrap_or(false);
     let mut current = false;
-    if wanted && !ue_ng_connected(&ue) && ue_pageable(&ue) {
+    if wanted && ue_ng_connected(&ue) {
+        if let Some(reported) = crate::location_reporting::current_location(&ue).await {
+            (ue, current) = reported;
+        }
+    } else if wanted && ue_pageable(&ue) {
         if let Some(back) = crate::namf_handler::reach_by_page(&ue).await {
             (ue, current) = (back, true);
         }
@@ -18754,12 +18773,8 @@ mod tests {
     /// UDM asking for NPLI got a 404.
     ///
     /// Both halves of the honest answer are pinned: the last known location AND
-    /// `currentLoc: false`. §5.5.2.4.1 makes `currentLoc: true` conditional on a paging
-    /// procedure or an NG-RAN Location Reporting Control round trip, neither of which
-    /// exists in this tree, and the clause's own instruction for that case is *"the AMF
-    /// shall provide the last known location and set 'currentLoc' attribute to
-    /// 'false'"*. A test that asserted only the location would not catch a handler that
-    /// claimed `true`.
+    /// `currentLoc: false`, as the request does not ask for the current location. With
+    /// `reqCurrentLoc` the UE is paged or its gNB asked (`location_reporting_tests`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn provide_location_info_is_routed_and_reports_the_last_known_location() {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
@@ -18791,7 +18806,7 @@ mod tests {
         assert_eq!(
             body["currentLoc"].as_bool(),
             Some(false),
-            "§5.5.2.4.1: with no paging and no Location Reporting Control, the AMF \
+            "§5.5.2.4.1: without a page or a report of the gNB, the AMF \
              \"shall provide the last known location and set 'currentLoc' attribute to \
              'false'\" -- claiming `true` would be the defect"
         );
