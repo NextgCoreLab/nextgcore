@@ -22,7 +22,8 @@
 //!
 //! Nudm_UECM has one gate per registration ([`registration_refusal`]): each kind is
 //! written by the NF type it is about, and names the NF that writes it
-//! ([`not_the_registering_nf`]). The reads keep the consumers of the whole service.
+//! ([`not_the_registering_nf`]). That NF, or one of its NF set, changes or ends it
+//! ([`not_its_registration`]). The reads keep the consumers of the whole service.
 
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::owner_binding;
@@ -138,6 +139,86 @@ pub fn not_the_registering_nf(
     ))
 }
 
+/// The 403 when the registration `stored` is of another NF than the verified caller, or
+/// `None` to go on. An NF of the same NF set may take over for the registered one: the
+/// registration or the NRF says which sets that one is in, and the NRF which ones the caller
+/// is in. For a caller of another PLMN there is its instance ID only.
+///
+/// A caller without an identity gets here under the dev profile only. What an SMF says of
+/// itself in the query counts then (TS 29.503 Table 6.2.3.5.2.2-1).
+pub async fn not_its_registration(
+    request: &SbiRequest,
+    stored: &serde_json::Value,
+    nf_type: NfType,
+    what: &str,
+) -> Option<SbiResponse> {
+    let (id_member, set_member) = match nf_type {
+        NfType::Amf => ("amfInstanceId", ""),
+        NfType::Smf => ("smfInstanceId", "smfSetId"),
+        _ => ("smsfInstanceId", "smsfSetId"),
+    };
+    let registered = stored[id_member].as_str().unwrap_or_default();
+    let set = match nf_type {
+        NfType::Amf => crate::sbi_path::amf_set_of(&stored["guami"]),
+        _ => stored[set_member].as_str().map(str::to_string),
+    };
+    let its_own = match owner_binding::owner_for_new_resource(request, what) {
+        Err(refused) => return Some(*refused),
+        Ok(Some(caller)) => {
+            owner_binding::same_nf_instance_id(registered, &caller)
+                || (!is_of_another_plmn(request)
+                    && Box::pin(in_the_set_of(nf_type, &caller, registered, set)).await)
+        }
+        Ok(None) => {
+            let said = |name: &str| request.http.get_param(name);
+            match (said("smf-set-id"), set, said("smf-instance-id")) {
+                (Some(said), Some(set), _) => same_nf_set(said, &set),
+                (_, _, Some(said)) => owner_binding::same_nf_instance_id(registered, said),
+                _ => true,
+            }
+        }
+    };
+    if its_own {
+        return None;
+    }
+    log::debug!("{what} refused: it is of the NF instance {registered}");
+    Some(nextgcore_sbi::server::send_forbidden(
+        &format!("{what}: another NF instance is registered"),
+        None,
+    ))
+}
+
+/// Whether the NRF lists `caller` in an NF set of the `registered` instance: in `set`, which
+/// its registration names, else in one that the NRF lists that instance in.
+async fn in_the_set_of(
+    nf_type: NfType,
+    caller: &str,
+    registered: &str,
+    set: Option<String>,
+) -> bool {
+    let of_caller = crate::sbi_path::nf_sets_at_nrf(nf_type, caller).await;
+    if of_caller.is_empty() {
+        return false;
+    }
+    let of_registered = match set {
+        Some(set) => vec![set],
+        None => crate::sbi_path::nf_sets_at_nrf(nf_type, registered).await,
+    };
+    of_caller
+        .iter()
+        .any(|a| of_registered.iter().any(|b| same_nf_set(a, b)))
+}
+
+/// Whether two NF Set IDs are the same one: without case, and with the former spelling of an
+/// AMF Set, `set<Set>.region<Region>` (TS 23.003 §28.12).
+fn same_nf_set(a: &str, b: &str) -> bool {
+    let id = |set: &str| {
+        let set = set.trim().to_ascii_lowercase();
+        set.replacen(".region", "-region", 1)
+    };
+    !a.trim().is_empty() && id(a) == id(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,6 +243,43 @@ mod tests {
         }
         assert!(!service_consumers("nudm-uecm").contains(&"DCCF"));
         assert_eq!(service_consumers("nudm-other"), [""; 0]);
+    }
+
+    #[test]
+    fn nf_set_ids_are_compared_as_ts_23_003_says() {
+        let amf = "set001-region48.amfset.5gc.mnc012.mcc345";
+        for (a, b, same) in [
+            (amf, "SET001.Region48.amfset.5gc.mnc012.mcc345", true),
+            (amf, "set001-region49.amfset.5gc.mnc012.mcc345", false),
+            (
+                "setx.smfset.5gc.mnc012.mcc345",
+                "setX.smfset.5gc.mnc012.mcc345",
+                true,
+            ),
+            (
+                "setx.smfset.5gc.mnc012.mcc345",
+                "setx.pcfset.5gc.mnc012.mcc345",
+                false,
+            ),
+            ("", "", false),
+            (" ", "", false),
+        ] {
+            assert_eq!(same_nf_set(a, b), same, "{a} {b}");
+        }
+        // The example of TS 23.003 §28.12, and an SNPN.
+        let guami = |id: &str, plmn| serde_json::json!({"plmnId": plmn, "amfId": id});
+        let plmn = serde_json::json!({"mcc": "345", "mnc": "12"});
+        let set_of = |g: &serde_json::Value| crate::sbi_path::amf_set_of(g);
+        assert_eq!(set_of(&guami("480043", plmn.clone())).as_deref(), Some(amf));
+        let snpn = serde_json::json!({"mcc": "345", "mnc": "012", "nid": "000007ed9d5"});
+        assert_eq!(
+            set_of(&guami("480040", snpn)).as_deref(),
+            Some("set001-region48.amfset.5gc.nid000007ed9d5.mnc012.mcc345")
+        );
+        for bad in ["4800", "48004x", "", "00480040"] {
+            assert_eq!(set_of(&guami(bad, plmn.clone())), None, "{bad}");
+        }
+        assert_eq!(set_of(&serde_json::Value::Null), None);
     }
 
     /// The shipped file names the default, so that it can be edited from there.

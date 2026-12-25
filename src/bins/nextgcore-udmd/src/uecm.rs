@@ -10,8 +10,10 @@
 //! The UDR interaction is funnelled through [`UdrClient`] so the live handlers
 //! can be unit-gated with a mock instead of a running udrd.
 
+use crate::consumer_gate;
 use crate::context::udm_self;
-use nextgcore_sbi::message::SbiResponse;
+use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::types::NfType;
 use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------
@@ -939,6 +941,7 @@ pub async fn process_amf_registration_get(
 pub async fn process_amf_registration_update(
     supi: &str,
     body: &Value,
+    request: &SbiRequest,
     client: &UdrClient,
     access: UecmAccess,
 ) -> SbiResponse {
@@ -975,6 +978,11 @@ pub async fn process_amf_registration_update(
             detail: "GUAMI in PATCH body does not match stored registration".to_string(),
         }
         .into_response();
+    }
+
+    let refused = consumer_gate::not_its_registration(request, &stored, NfType::Amf, "AMF update");
+    if let Some(refused) = refused.await {
+        return refused;
     }
 
     // purgeFlag == true is a deregistration (TS 29.503 §5.3.2.4.2), so the
@@ -1062,6 +1070,32 @@ fn smf_registration_resource(pdu_session_id: &str) -> String {
     format!("smf-registrations/{pdu_session_id}")
 }
 
+/// One operation at a time on the SMF and SMSF registrations of a UE, so that a
+/// deregistration cannot delete a registration that arrives between its look at the
+/// registered NF and its delete. Within this UDM, as [`amf_registration_lock`].
+async fn nf_registration_lock(supi: &str) -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCKS: UeLocks = UeLocks::new();
+    LOCKS.lock(supi).await
+}
+
+/// The registration at `resource` that `request` is about to delete; `None`: there is none.
+/// `Err`: the UDR could not answer, or it is another NF's.
+async fn registration_to_delete(
+    supi: &str,
+    request: &SbiRequest,
+    client: &UdrClient,
+    resource: &str,
+    (nf_type, what): (NfType, &str),
+) -> Result<Option<Value>, Box<SbiResponse>> {
+    let Some(stored) = read_context_resource(supi, client, resource).await? else {
+        return Ok(None);
+    };
+    match consumer_gate::not_its_registration(request, &stored, nf_type, what).await {
+        Some(refused) => Err(Box::new(refused)),
+        None => Ok(Some(stored)),
+    }
+}
+
 /// Process an SMF registration PUT (udmd-03/01/06).
 pub async fn process_smf_registration(
     supi: &str,
@@ -1076,6 +1110,7 @@ pub async fn process_smf_registration(
     }
 
     let resource = smf_registration_resource(pdu_session_id);
+    let one_at_a_time = nf_registration_lock(supi).await;
 
     // udmd-06: check whether a prior registration exists.
     let prior = read_context_resource(supi, client, &resource).await;
@@ -1091,6 +1126,7 @@ pub async fn process_smf_registration(
     ) {
         return resp;
     }
+    drop(one_at_a_time);
     // #2770: another SMF took over the PDU session; it may have been the old one's last.
     note_registered(supi, body, "smfInstanceId").await;
     if replaced.is_some() {
@@ -1189,14 +1225,21 @@ async fn deregister_amf(supi: &str, client: &UdrClient, access: UecmAccess) -> S
 
 /// Process an SMF deregistration DELETE (udmd-01): purge the per-PDU-session UDR
 /// context-data, then return 204; a DELETE the UDR did not take is answered
-/// with the mapped error and notifies nobody (#2109, `udr_write_outcome`).
+/// with the mapped error and notifies nobody (#2109, `udr_write_outcome`). The
+/// registration of another SMF stays.
 pub async fn process_smf_deregistration(
     supi: &str,
     pdu_session_id: &str,
+    request: &SbiRequest,
     client: &UdrClient,
 ) -> SbiResponse {
     let relative = smf_registration_resource(pdu_session_id);
-    let left = leaving_nf(supi, client, &relative, "smfInstanceId").await;
+    let one_at_a_time = nf_registration_lock(supi).await;
+    let smf = (NfType::Smf, "SMF deregistration");
+    let left = match registration_to_delete(supi, request, client, &relative, smf).await {
+        Ok(stored) => stored.and_then(|doc| nf_of(&doc, "smfInstanceId")),
+        Err(resp) => return *resp,
+    };
     if let Some(resp) = udr_write_outcome(
         supi,
         "SMF context DELETE",
@@ -1204,6 +1247,7 @@ pub async fn process_smf_deregistration(
     ) {
         return resp;
     }
+    drop(one_at_a_time);
     // #2770 (TS 29.503 §5.3.2.4.4): with the last PDU session of an SMF, its
     // subscriptions end.
     crate::sdm_udr::end_unregistered(supi, left.as_deref(), client).await;
@@ -1366,6 +1410,7 @@ pub async fn process_smsf_registration(
         return problem.into_response();
     }
     let resource = access.smsf_resource();
+    let one_at_a_time = nf_registration_lock(supi).await;
     let prior = read_context_resource(supi, client, resource).await;
     let is_update = matches!(prior, Ok(Some(_)));
     let prior = prior.ok().flatten();
@@ -1377,6 +1422,7 @@ pub async fn process_smsf_registration(
     ) {
         return resp;
     }
+    drop(one_at_a_time);
     note_registered(supi, body, "smsfInstanceId").await;
     if replaced.is_some() {
         crate::sdm_udr::end_unregistered(supi, replaced.as_deref(), client).await;
@@ -1414,18 +1460,26 @@ pub async fn process_smsf_registration_get(
 /// (`3GppSmsfDeregistration` / `Non3GppSmsfDeregistration`).
 pub async fn process_smsf_deregistration(
     supi: &str,
+    request: &SbiRequest,
     client: &UdrClient,
     access: UecmAccess,
 ) -> SbiResponse {
-    let left = leaving_nf(supi, client, access.smsf_resource(), "smsfInstanceId").await;
+    let resource = access.smsf_resource();
+    let one_at_a_time = nf_registration_lock(supi).await;
+    let smsf = (NfType::Smsf, "SMSF deregistration");
+    let left = match registration_to_delete(supi, request, client, resource, smsf).await {
+        Ok(stored) => stored.and_then(|doc| nf_of(&doc, "smsfInstanceId")),
+        Err(resp) => return *resp,
+    };
     // #2109: as the AMF and SMF deregistrations.
     if let Some(resp) = udr_write_outcome(
         supi,
         "SMSF context DELETE",
-        client.context_delete(supi, access.smsf_resource()).await,
+        client.context_delete(supi, resource).await,
     ) {
         return resp;
     }
+    drop(one_at_a_time);
     crate::sdm_udr::end_unregistered(supi, left.as_deref(), client).await;
     SbiResponse::with_status(204)
 }
@@ -1706,6 +1760,11 @@ mod tests {
     }
 
     use super::*;
+
+    /// A request of a caller without an identity, as under the dev profile.
+    fn anyone() -> SbiRequest {
+        SbiRequest::default()
+    }
     use std::sync::Arc;
 
     fn valid_amf_body() -> Value {
@@ -1925,7 +1984,8 @@ mod tests {
                 ),
                 (
                     "AMF purgeFlag",
-                    process_amf_registration_update(&supi, &purge, &client, access).await,
+                    process_amf_registration_update(&supi, &purge, &anyone(), &client, access)
+                        .await,
                 ),
                 (
                     "dereg-amf",
@@ -1938,11 +1998,11 @@ mod tests {
                 ),
                 (
                     "SMF dereg",
-                    process_smf_deregistration(&supi, "5", &client).await,
+                    process_smf_deregistration(&supi, "5", &anyone(), &client).await,
                 ),
                 (
                     "SMSF dereg",
-                    process_smsf_deregistration(&supi, &client, access).await,
+                    process_smsf_deregistration(&supi, &anyone(), &client, access).await,
                 ),
                 (
                     "IP-SM-GW dereg",
@@ -1992,7 +2052,7 @@ mod tests {
             let client = UdrClient::Mock(ok.clone());
             let resp = process_amf_deregistration(&supi, &client, access).await;
             assert_eq!(resp.status, 204, "AMF retry, UDR {udr}");
-            let resp = process_smf_deregistration(&supi, "5", &client).await;
+            let resp = process_smf_deregistration(&supi, "5", &anyone(), &client).await;
             assert_eq!(resp.status, 204, "SMF retry, UDR {udr}");
             assert!(ok.stored_doc(access.amf_resource()).is_none());
             assert!(ok.stored_doc(&smf).is_none());
@@ -2065,7 +2125,7 @@ mod tests {
             before,
             "a refused AMF deregistration notifies nobody"
         );
-        let resp = process_smf_deregistration(supi, "5", &client).await;
+        let resp = process_smf_deregistration(supi, "5", &anyone(), &client).await;
         crate::notify_queue::wait_idle(supi).await;
         assert_eq!(resp.status, 500, "{:?}", resp.http.content);
         assert_eq!(
@@ -2315,6 +2375,7 @@ mod tests {
         let resp = process_amf_registration_update(
             "imsi-udmd05-0001",
             &wrong_guami,
+            &anyone(),
             &client,
             UecmAccess::ThreeGpp,
         )
@@ -2356,6 +2417,7 @@ mod tests {
         let resp = process_amf_registration_update(
             "imsi-udmd05-0002",
             &patch,
+            &anyone(),
             &client,
             UecmAccess::ThreeGpp,
         )
@@ -2379,6 +2441,7 @@ mod tests {
         let resp = process_amf_registration_update(
             "imsi-udmd05-0003",
             &patch,
+            &anyone(),
             &client,
             UecmAccess::ThreeGpp,
         )
@@ -2483,7 +2546,8 @@ mod tests {
             let send = async |guami: Value, more: Value| {
                 let mut body = more;
                 body["guami"] = guami;
-                let resp = process_amf_registration_update(supi, &body, &client, access).await;
+                let resp =
+                    process_amf_registration_update(supi, &body, &anyone(), &client, access).await;
                 (resp.status, problem_cause(&resp).unwrap_or_default())
             };
             let purge = || json!({ "purgeFlag": true });
@@ -2544,7 +2608,7 @@ mod tests {
         let client = UdrClient::Mock(Arc::new(MockUdr::with_prior(stored)));
         let purge = json!({ "guami": valid_amf_body()["guami"], "purgeFlag": true });
         let access = UecmAccess::ThreeGpp;
-        let resp = process_amf_registration_update(supi, &purge, &client, access).await;
+        let resp = process_amf_registration_update(supi, &purge, &anyone(), &client, access).await;
         assert_eq!(resp.status, 403);
     }
 
@@ -2573,7 +2637,7 @@ mod tests {
             let (purged, registered) = tokio::join!(
                 async {
                     tokio::time::sleep(wait(!purge_first)).await;
-                    process_amf_registration_update(supi, &purge, &client, access).await
+                    process_amf_registration_update(supi, &purge, &anyone(), &client, access).await
                 },
                 async {
                     tokio::time::sleep(wait(purge_first)).await;
@@ -3113,6 +3177,68 @@ mod tests {
         );
     }
 
+    /// A request of the SMF or SMSF `id`, known by its certificate.
+    fn sent_by(id: &str, nf_type: &str) -> SbiRequest {
+        SbiRequest {
+            peer_cert_nf_instance_id: Some(id.to_string()),
+            peer_cert_nf_types: vec![nf_type.to_string()],
+            ..SbiRequest::default()
+        }
+    }
+
+    /// Without an answer of the UDR nobody knows whose registration it is: it stays.
+    #[tokio::test]
+    async fn a_deregistration_needs_the_answer_of_the_udr() {
+        for status in [500, 0] {
+            let mock = Arc::new(MockUdr::new().with_get_status(status));
+            let client = UdrClient::Mock(mock.clone());
+            let (smf, smsf) = (sent_by("smf-0001", "SMF"), sent_by("smsf-1", "SMSF"));
+            let (supi, access) = ("imsi-001010000027766", UecmAccess::ThreeGpp);
+            for resp in [
+                process_smf_deregistration(supi, "5", &smf, &client).await,
+                process_smsf_deregistration(supi, &smsf, &client, access).await,
+            ] {
+                assert_eq!(resp.status, 503, "{status}");
+            }
+            let deleted = |c: &UdrCall| matches!(c, UdrCall::CtxDelete { .. });
+            assert!(!mock.calls().iter().any(deleted));
+        }
+    }
+
+    /// The old SMF deregisters while the new one registers the same PDU session: the new
+    /// registration stays, whichever is first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_deregistration_does_not_delete_a_new_registration() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::context::udm_context_init(1024, 4096);
+        let supi = "imsi-001010000027767";
+        let wait = std::time::Duration::from_millis;
+        let mut new = valid_smf_body();
+        new["smfInstanceId"] = "smf-0002".into();
+        let old = sent_by("smf-0001", "SMF");
+        for (register_after, deregister_after, status) in [(0, 60, 403), (60, 0, 204)] {
+            let mut mock = MockUdr::new().with_stored("smf-registrations/5", valid_smf_body());
+            mock.get_delay = wait(120);
+            let mock = Arc::new(mock);
+            let client = UdrClient::Mock(mock.clone());
+            let registered = async {
+                tokio::time::sleep(wait(register_after)).await;
+                process_smf_registration(supi, "5", &new, &client).await
+            };
+            let deregistered = async {
+                tokio::time::sleep(wait(deregister_after)).await;
+                process_smf_deregistration(supi, "5", &old, &client).await
+            };
+            let (registered, deregistered) = tokio::join!(registered, deregistered);
+            assert!(registered.is_success());
+            assert_eq!(deregistered.status, status);
+            assert_eq!(mock.stored_doc("smf-registrations/5"), Some(new.clone()));
+        }
+    }
+
     /// #2776: no UECM operation waits for a subscriber that never answers.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
@@ -3136,9 +3262,9 @@ mod tests {
         let began = std::time::Instant::now();
         let statuses = [
             process_amf_registration(supi, &valid_amf_body(), &client, access).await,
-            process_amf_registration_update(supi, &update, &client, access).await,
+            process_amf_registration_update(supi, &update, &anyone(), &client, access).await,
             process_smf_registration(supi, "5", &valid_smf_body(), &client).await,
-            process_smf_deregistration(supi, "5", &client).await,
+            process_smf_deregistration(supi, "5", &anyone(), &client).await,
             process_amf_deregistration(supi, &client, access).await,
         ]
         .map(|answer| answer.status);
@@ -4099,7 +4225,7 @@ mod tests {
                 serde_json::from_str(resp.http.content.as_deref().expect("body")).unwrap();
             assert_eq!(got, body);
 
-            let resp = process_smsf_deregistration("imsi-1", &client, access).await;
+            let resp = process_smsf_deregistration("imsi-1", &anyone(), &client, access).await;
             assert_eq!(resp.status, 204);
             let resp = process_smsf_registration_get("imsi-1", &client, access).await;
             assert_eq!(resp.status, 404, "deregistration removed it");
@@ -4202,6 +4328,7 @@ mod tests {
         let resp = process_amf_registration_update(
             supi,
             &json!({ "guami": valid_amf_body()["guami"], "purgeFlag": true }),
+            &anyone(),
             &client,
             UecmAccess::ThreeGpp,
         )

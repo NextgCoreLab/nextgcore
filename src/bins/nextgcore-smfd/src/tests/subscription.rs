@@ -184,12 +184,12 @@ async fn a_create_follows_the_subscription_2731() {
         let held = smf_self().read().unwrap().ipv4_pool.active_count();
         assert_eq!(held, addresses, "{case}");
         if udm == up {
-            let registration = format!("{supi}/registrations/smf-registrations/5");
+            let registration = format!("{supi}/registrations/smf-registrations/5?");
             let removed = || {
                 let calls = calls.lock().unwrap();
                 calls
                     .iter()
-                    .any(|(m, u)| m == "DELETE" && u.ends_with(&registration))
+                    .any(|(m, u)| m == "DELETE" && u.contains(&registration))
             };
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while !removed() && std::time::Instant::now() < deadline {

@@ -1961,7 +1961,7 @@ async fn route_uecm_registrations(
         return match method {
             "PUT" => handle_smsf_registration(supi, request, access).await,
             "GET" => handle_smsf_registration_get(supi, access).await,
-            "DELETE" => handle_smsf_deregistration(supi, access).await,
+            "DELETE" => handle_smsf_deregistration(supi, request, access).await,
             _ => unmatched(uecm_allowed_methods(parts), method, uri),
         };
     }
@@ -1972,7 +1972,7 @@ async fn route_uecm_registrations(
             ("GET", true) => handle_smf_registrations_get(supi).await,
             ("GET", false) => handle_smf_registration_get(supi, tail).await,
             ("PUT", false) => handle_smf_registration(supi, tail, request).await,
-            ("DELETE", false) => handle_smf_deregistration(supi, tail).await,
+            ("DELETE", false) => handle_smf_deregistration(supi, tail, request).await,
             _ => unmatched(uecm_allowed_methods(parts), method, uri),
         },
         "ip-sm-gw" => match method {
@@ -2037,6 +2037,7 @@ pub async fn handle_amf_registration_update(
     crate::uecm::process_amf_registration_update(
         supi,
         &update_data,
+        request,
         &crate::uecm::UdrClient::Live,
         access,
     )
@@ -2104,13 +2105,15 @@ pub async fn handle_smsf_registration_get(
 /// `DELETE .../registrations/{smsf-resource}`.
 pub async fn handle_smsf_deregistration(
     supi: &str,
+    request: &SbiRequest,
     access: crate::uecm::UecmAccess,
 ) -> SbiResponse {
     log::info!(
         "SMSF Deregistration ({}): SUPI={supi}",
         access.smsf_resource()
     );
-    crate::uecm::process_smsf_deregistration(supi, &crate::uecm::UdrClient::Live, access).await
+    let client = crate::uecm::UdrClient::Live;
+    crate::uecm::process_smsf_deregistration(supi, request, &client, access).await
 }
 
 /// `PUT .../registrations/ip-sm-gw` — IP-SM-GW registration.
@@ -2183,12 +2186,16 @@ pub async fn handle_smf_registration(
     .await
 }
 
-pub async fn handle_smf_deregistration(supi: &str, pdu_session_id: &str) -> SbiResponse {
+pub async fn handle_smf_deregistration(
+    supi: &str,
+    pdu_session_id: &str,
+    request: &SbiRequest,
+) -> SbiResponse {
     log::info!("SMF Deregistration: SUPI={supi}, PDU Session={pdu_session_id}");
 
     // udmd-01: DELETE the per-PDU-session UDR context-data before returning 204.
-    crate::uecm::process_smf_deregistration(supi, pdu_session_id, &crate::uecm::UdrClient::Live)
-        .await
+    let client = crate::uecm::UdrClient::Live;
+    crate::uecm::process_smf_deregistration(supi, pdu_session_id, request, &client).await
 }
 
 // Subscriber Data Management handlers
@@ -8572,6 +8579,196 @@ mod tests {
             let resp = udm_sbi_request_handler(request).await;
             assert_eq!(resp.status, status, "{relay} {claims} {write:?}");
         }
+        udr_server.stop().await.expect("stop udr");
+    }
+
+    /// An NRF that lists the `(instance, profile members)` in `profiles`, whatever NF type
+    /// is asked for.
+    async fn nrf_with_profiles(profiles: Vec<(&'static str, serde_json::Value)>) -> SbiServer {
+        let (nrf, addr) =
+            nextgcore_sbi::test_support::sbi_server_on_free_port(move |req: SbiRequest| {
+                let asked = req.http.get_param("target-nf-instance-id").cloned();
+                let found: Vec<_> = profiles
+                    .iter()
+                    .filter(|(id, _)| asked.as_deref() == Some(id))
+                    .map(|(id, members)| {
+                        let mut profile = members.clone();
+                        profile["nfInstanceId"] = serde_json::json!(id);
+                        profile
+                    })
+                    .collect();
+                let answer = serde_json::json!({"validityPeriod": 60, "nfInstances": found});
+                async move { SbiResponse::ok().with_json_body(&answer).expect("json") }
+            })
+            .await;
+        let ctx = nextgcore_sbi::context::global_context();
+        ctx.set_nrf_uri(format!("http://{addr}")).await;
+        nrf
+    }
+
+    /// A registration is changed and ended by the NF it names, or by one of its NF set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_registration_is_ended_by_its_nf_or_its_nf_set() {
+        use base64::Engine;
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let (udr_server, store) = start_mock_udr_context_data().await;
+        const OWN: &str = "27751000-0000-4000-8000-00000000000a";
+        const SAME_SET: &str = "27751000-0000-4000-8000-00000000000b";
+        const OTHER_SET: &str = "27751000-0000-4000-8000-00000000000c";
+        const NO_SET: &str = "27751000-0000-4000-8000-00000000000d";
+        const UNLISTED: &str = "27751000-0000-4000-8000-00000000000e";
+        const BY_GUAMI: &str = "27751000-0000-4000-8000-00000000000f";
+        const SEPP: &str = "27751000-0000-4000-8000-000000000010";
+        let plmn = serde_json::json!({"mcc": "001", "mnc": "01"});
+        // The NF sets of the GUAMI cafe00, and one that SMF and SMSF use here.
+        let amf_set = "SET3f8.regionCA.amfset.5gc.mnc001.mcc001";
+        let set = "set1.smfset.5gc.mnc001.mcc001";
+        let guami = |id: &str| serde_json::json!({"plmnId": plmn, "amfId": id});
+        let by_guami = |id: &str| serde_json::json!({"amfInfo": {"guamiList": [guami(id)]}});
+        let nrf = nrf_with_profiles(vec![
+            (OWN, serde_json::json!({"nfSetIdList": [set]})),
+            (
+                SAME_SET,
+                serde_json::json!({"nfSetIdList": [amf_set, set.to_uppercase()]}),
+            ),
+            (
+                OTHER_SET,
+                serde_json::json!({"nfSetIdList": ["set2.smfset.5gc.mnc001.mcc001"],
+                "amfInfo": {"guamiList": [guami("ca0040")]}}),
+            ),
+            (NO_SET, serde_json::json!({})),
+            (BY_GUAMI, by_guami("cafe01")),
+        ])
+        .await;
+
+        let supi = "imsi-001010000002777";
+        let amf = amf_reg_body(OWN, "NR");
+        let purge = serde_json::json!({"guami": amf["guami"], "purgeFlag": true});
+        let update = serde_json::json!({"guami": amf["guami"], "pei": "imei-012345678901237"});
+        // One names its NF set, the other leaves it to the NRF.
+        let smf = serde_json::json!({
+            "smfInstanceId": OWN, "pduSessionId": 5, "singleNssai": {"sst": 1},
+            "dnn": "internet", "plmnId": plmn,
+        });
+        let mut smf_in_set = smf.clone();
+        smf_in_set["smfInstanceId"] = "27751000-0000-4000-8000-0000000000ff".into();
+        smf_in_set["smfSetId"] = set.into();
+        let smsf = serde_json::json!({"smsfInstanceId": OWN, "plmnId": plmn});
+        let none = serde_json::Value::Null;
+        let stored = || store.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let send = |write, cert: Option<(&str, &str)>| {
+            Box::pin(udm_sbi_request_handler(uecm_request(
+                write, supi, cert, None,
+            )))
+        };
+        for (nf_type, resource, body, end) in [
+            ("AMF", "amf-3gpp-access", &amf, ("PATCH", &purge)),
+            ("AMF", "amf-non-3gpp-access", &amf, ("PATCH", &purge)),
+            ("SMF", "smf-registrations/5", &smf, ("DELETE", &none)),
+            ("SMF", "smf-registrations/5", &smf_in_set, ("DELETE", &none)),
+            ("SMSF", "smsf-3gpp-access", &smsf, ("DELETE", &none)),
+            ("SMSF", "smsf-non-3gpp-access", &smsf, ("DELETE", &none)),
+        ] {
+            let end = (end.0, resource, end.1);
+            let id_member = format!("{}InstanceId", nf_type.to_lowercase());
+            let registered = body[id_member].as_str().expect("an ID").to_string();
+            let others = [OTHER_SET, NO_SET, UNLISTED];
+            let also_other = if nf_type == "AMF" {
+                None
+            } else {
+                Some(BY_GUAMI)
+            };
+            let of_the_set = if nf_type == "AMF" {
+                Some(BY_GUAMI)
+            } else {
+                None
+            };
+            let ends = [Some(registered.as_str()), Some(SAME_SET), of_the_set];
+            for by in ends.into_iter().flatten() {
+                let put = ("PUT", resource, body);
+                let resp = send(put, Some((&registered, nf_type))).await;
+                assert!(resp.is_success(), "{resource}: {}", resp.status);
+                let before = stored();
+                for other in others.into_iter().chain(also_other) {
+                    let resp = send(end, Some((other, nf_type))).await;
+                    assert_eq!(resp.status, 403, "{resource} {other}");
+                    if nf_type == "AMF" {
+                        let update = ("PATCH", resource, &update);
+                        let resp = send(update, Some((other, nf_type))).await;
+                        assert_eq!(resp.status, 403, "{resource} {other}");
+                    }
+                }
+                assert_eq!(stored(), before, "{resource}: nothing changed");
+                let resp = send(end, Some((by, nf_type))).await;
+                assert_eq!(resp.status, 204, "{resource} {by}");
+                assert_ne!(stored(), before, "{resource} {by}");
+            }
+            // Without a registration there is nothing to match.
+            let resp = send(end, Some((OTHER_SET, nf_type))).await;
+            let gone = if nf_type == "AMF" { 404 } else { 204 };
+            assert_eq!(resp.status, gone, "{resource}");
+        }
+
+        // The SEPP relays an SMF of another PLMN: its instance ID only, whatever its set.
+        let put = ("PUT", "smf-registrations/5", &smf);
+        let end = ("DELETE", "smf-registrations/5", &none);
+        assert!(send(put, Some((OWN, "SMF"))).await.is_success());
+        let part = |v: serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+        };
+        let claims = serde_json::json!({
+            "consumerPlmnId": {"mcc": "001", "mnc": "02"}, "producerPlmnId": plmn,
+        });
+        let token = format!(
+            "{}.{}.c2ln",
+            part(serde_json::json!({"alg": "ES256"})),
+            part(claims)
+        );
+        for (smf, status) in [(SAME_SET, 403), (OWN, 204)] {
+            let mut request = uecm_request(end, supi, Some((SEPP, "SEPP")), Some(smf));
+            let token = format!("Bearer {token}");
+            request.http.set_header("Authorization", token);
+            let resp = Box::pin(udm_sbi_request_handler(request)).await;
+            assert_eq!(resp.status, status, "{smf} of another PLMN");
+        }
+
+        // Without a verified identity (dev), what the SMF says of itself.
+        for (put, query, status) in [
+            (Some(&smf), &[("smf-instance-id", SAME_SET)][..], 403),
+            (None, &[("smf-instance-id", OWN)], 204),
+            (
+                Some(&smf_in_set),
+                &[("smf-set-id", "set2.smfset.5gc.mnc001.mcc001")],
+                403,
+            ),
+            (None, &[("smf-set-id", set), ("smf-instance-id", OWN)], 204),
+            (Some(&smf), &[], 204),
+        ] {
+            if let Some(body) = put {
+                assert!(send(("PUT", end.1, body), None).await.is_success());
+            }
+            let mut request = uecm_request(end, supi, None, None);
+            for (name, value) in query {
+                request.http.set_param(*name, *value);
+            }
+            let resp = Box::pin(udm_sbi_request_handler(request)).await;
+            assert_eq!(resp.status, status, "{query:?}");
+        }
+
+        // The NRF does not answer: only the registered NF is known.
+        assert!(send(put, Some((OWN, "SMF"))).await.is_success());
+        nrf.stop().await.expect("stop nrf");
+        assert_eq!(send(end, Some((SAME_SET, "SMF"))).await.status, 403);
+        assert_eq!(send(end, Some((OWN, "SMF"))).await.status, 204);
+        nextgcore_sbi::context::global_context()
+            .clear_nrf_uri()
+            .await;
         udr_server.stop().await.expect("stop udr");
     }
 

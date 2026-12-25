@@ -24036,7 +24036,7 @@ mod tests {
             seen.lock()
                 .unwrap()
                 .iter()
-                .filter(|(m, u)| m == "DELETE" && u.ends_with(&format!("/smf-registrations/{psi}")))
+                .filter(|(m, u)| m == "DELETE" && u.contains(&format!("/smf-registrations/{psi}?")))
                 .count()
         };
 
@@ -24173,7 +24173,7 @@ mod tests {
         assert_eq!(resp.status, 201);
         let old_delete_done = log
             .iter()
-            .find(|(m, u, _, _)| m == "DELETE" && u.ends_with("/smf-registrations/6"))
+            .find(|(m, u, _, _)| m == "DELETE" && u.contains("/smf-registrations/6?"))
             .map(|(_, _, _, done)| *done)
             .expect("the old deregistration was sent");
         let new_put = log
@@ -24286,7 +24286,7 @@ mod tests {
             assert!(
                 deletes
                     .iter()
-                    .any(|u| u.contains(supi) && u.ends_with(&format!("/smf-registrations/{psi}"))),
+                    .any(|u| u.contains(supi) && u.contains(&format!("/smf-registrations/{psi}?"))),
                 "UECM deregistration for {supi}/{psi}: {deletes:?}"
             );
             assert!(
@@ -24378,7 +24378,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let reached = loop {
             let hit = seen.lock().unwrap().iter().any(|(m, u)| {
-                m == "DELETE" && u.contains(supi) && u.ends_with("/smf-registrations/12")
+                m == "DELETE" && u.contains(supi) && u.contains("/smf-registrations/12?")
             });
             if hit || std::time::Instant::now() >= deadline {
                 break hit;
@@ -25891,7 +25891,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let deregistered = || {
             seen.lock().unwrap().iter().any(|(m, u)| {
-                m == "DELETE" && u.ends_with(&format!("{supi}/registrations/smf-registrations/5"))
+                m == "DELETE" && u.contains(&format!("{supi}/registrations/smf-registrations/5?"))
             })
         };
         while !deregistered() && std::time::Instant::now() < deadline {
@@ -26668,7 +26668,7 @@ mod tests {
         reconcile::reconcile_once().await;
         let parked_after = (parked_1875(uecm), parked_1875(sdm));
         let deregs = sent_1875(&seen, |m, u, _| {
-            m == "DELETE" && u.ends_with(&format!("{supi}/registrations/smf-registrations/6"))
+            m == "DELETE" && u.contains(&format!("{supi}/registrations/smf-registrations/6?"))
         });
         let unsubs = sent_1875(&seen, |m, u, _| {
             m == "DELETE" && u.ends_with("/sdm-subscriptions/sub-1875")
@@ -28095,7 +28095,8 @@ mod tests {
         assert_ne!(resp.status, 201, "the create failed");
         let deletes = |suffix: &str| {
             log.iter()
-                .filter(|(m, u)| m == "DELETE" && u.contains(supi) && u.ends_with(suffix))
+                .filter(|(_, u)| u.split('?').next().is_some_and(|p| p.ends_with(suffix)))
+                .filter(|(m, u)| m == "DELETE" && u.contains(supi))
                 .count()
         };
         assert_eq!(

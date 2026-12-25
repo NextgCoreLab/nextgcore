@@ -282,6 +282,24 @@ async fn nrf_search(
     target_nf_type: NfType,
     nf_instance_id: Option<&str>,
 ) -> Result<(Vec<NfInstance>, Duration), SearchError> {
+    let result = nrf_answer(nrf_host, nrf_port, target_nf_type, nf_instance_id).await?;
+    let validity = nextgcore_sbi::context::search_result_validity(&result);
+    let instances = result["nfInstances"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| instance_from_profile(p, target_nf_type))
+        .collect();
+    Ok((instances, validity))
+}
+
+/// The `SearchResult` of the NRF for `target_nf_type`, or for its one `nf_instance_id`.
+async fn nrf_answer(
+    nrf_host: &str,
+    nrf_port: u16,
+    target_nf_type: NfType,
+    nf_instance_id: Option<&str>,
+) -> Result<serde_json::Value, SearchError> {
     let client = global_context().get_client(nrf_host, nrf_port).await;
     let mut request = SbiRequest::get("/nnrf-disc/v1/nf-instances")
         .with_param("target-nf-type", target_nf_type.to_str())
@@ -302,20 +320,57 @@ async fn nrf_search(
             response.status
         )));
     }
-    let result: serde_json::Value = response
+    response
         .http
         .content
         .as_deref()
         .and_then(|b| serde_json::from_str(b).ok())
-        .ok_or_else(|| SearchError::Failed("NRF discovery response is not JSON".to_string()))?;
-    let validity = nextgcore_sbi::context::search_result_validity(&result);
-    let instances = result["nfInstances"]
+        .ok_or_else(|| SearchError::Failed("NRF discovery response is not JSON".to_string()))
+}
+
+/// The NF sets that the NRF lists the instance in (`nfSetIdList`, and the AMF Set of each
+/// GUAMI of an AMF): asked now, as an instance can change its sets. None when the NRF does
+/// not say.
+pub(crate) async fn nf_sets_at_nrf(nf_type: NfType, nf_instance_id: &str) -> Vec<String> {
+    let search = async {
+        let (host, port) = nrf_endpoint().await.map_err(SearchError::NotAsked)?;
+        nrf_answer(&host, port, nf_type, Some(nf_instance_id)).await
+    };
+    let Ok(answer) = bounded_search(search).await else {
+        return Vec::new();
+    };
+    let is_it = |p: &&serde_json::Value| {
+        let id = p["nfInstanceId"].as_str();
+        id.is_some_and(|id| nextgcore_sbi::owner_binding::same_nf_instance_id(id, nf_instance_id))
+    };
+    let Some(profile) = answer["nfInstances"]
         .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|p| instance_from_profile(p, target_nf_type))
-        .collect();
-    Ok((instances, validity))
+        .and_then(|profiles| profiles.iter().find(is_it))
+    else {
+        return Vec::new();
+    };
+    let guamis = profile["amfInfo"]["guamiList"].as_array();
+    let amf_sets = guamis.into_iter().flatten().filter_map(amf_set_of);
+    let mut sets = NfInstance::set_ids_from_profile(profile);
+    sets.extend(amf_sets);
+    sets
+}
+
+/// The NF Set ID of the AMF Set that `guami` names (TS 23.003 §28.12).
+pub(crate) fn amf_set_of(guami: &serde_json::Value) -> Option<String> {
+    let plmn = &guami["plmnId"];
+    let (mcc, mnc) = (plmn["mcc"].as_str()?, plmn["mnc"].as_str()?);
+    let amf_id = guami["amfId"].as_str().filter(|id| id.len() == 6)?;
+    // AMF Region ID (8 bits), AMF Set ID (10), AMF Pointer (6): TS 23.003 §2.10.1.
+    let amf_id = u32::from_str_radix(amf_id, 16).ok()?;
+    let (region, set) = (amf_id >> 16, (amf_id >> 6) & 0x3ff);
+    let nid = match plmn["nid"].as_str() {
+        Some(nid) => format!("nid{nid}."),
+        None => String::new(),
+    };
+    Some(format!(
+        "set{set:03x}-region{region:02x}.amfset.5gc.{nid}mnc{mnc:0>3}.mcc{mcc}"
+    ))
 }
 
 /// The `(host, port)` of the configured NRF.
