@@ -447,6 +447,12 @@ pub struct AcrState {
     /// When the ACR got its result, as an EES-wide sequence number (0 while
     /// in progress): the oldest finished records are the first pruned.
     pub finished_seq: u64,
+    /// #3038: the verified consumer whose request made this record, for its share of the
+    /// store. `None` without a verified identity.
+    pub stored_by: Option<String>,
+    /// When the record was last written, in seconds of the epoch: its lifetime counts
+    /// from here.
+    pub stored_at: i64,
 }
 
 /// Error outcomes from ACR context operations.
@@ -456,6 +462,8 @@ pub enum AcrContextError {
     SEasNotFound,
     /// No eligible T-EAS found in the registered pool → 503.
     NoTEasAvailable,
+    /// No place for another ACR record (#3038) → 507.
+    Capacity,
     /// Internal lock failure → 500.
     Internal,
 }

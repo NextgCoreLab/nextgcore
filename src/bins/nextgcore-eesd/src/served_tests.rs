@@ -228,7 +228,7 @@ fn a_tie_is_not_self_made() {
         let ctx = serde_json::from_value(body).unwrap();
         let ees = ees_self();
         let ees = ees.read().unwrap();
-        ees.eec_contexts_push(vec![ctx]).unwrap();
+        ees.eec_contexts_push(vec![ctx], None).unwrap();
     };
     context("t-eas");
     assert_eq!(rig.acr(EAS, "declare", declare(Some(APP), ue)), 403);
