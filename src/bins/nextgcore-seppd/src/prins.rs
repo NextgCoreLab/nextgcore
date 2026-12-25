@@ -799,16 +799,19 @@ pub fn protect_message(
     let profile = ctx.find_profile(&service_name);
 
     let mut cipher_block = DataToIntegrityProtectAndCipherBlock::default();
-    let encrypt_paths: HashSet<&str> = profile
-        .map(|p| {
-            p.encrypt_ies
-                .iter()
-                .filter(|ie| ie.location == "BODY")
-                .map(|ie| ie.path.as_str())
-                .collect()
-        })
-        .unwrap_or_default();
-    let payload = body_payload(headers, body, &encrypt_paths, &mut cipher_block)?;
+    let encrypt = Encrypt::Paths(
+        profile
+            .map(|p| {
+                p.encrypt_ies
+                    .iter()
+                    .filter(|ie| ie.location == "BODY")
+                    .map(|ie| ie.path.as_str())
+                    .collect()
+            })
+            .unwrap_or_default(),
+    );
+    let payload = body_payload(headers, body, &encrypt, &mut cipher_block)?;
+    let headers = message_headers(headers, &mut cipher_block);
 
     let integrity_block = DataToIntegrityProtectBlock {
         meta_data: N32fMetaData {
@@ -823,15 +826,7 @@ pub fn protect_message(
         },
         request_line: Some(build_request_line(method, url)),
         status_line: None,
-        // sepp-06: HttpHeader { header, value: EncodedHttpHeaderValue }. This
-        // SEPP carries header values in the clear (integrity-protected).
-        headers: headers
-            .iter()
-            .map(|(name, value)| HttpHeader {
-                header: name.clone(),
-                value: EncodedHttpHeaderValue::Plain(value.clone()),
-            })
-            .collect(),
+        headers,
         payload,
     };
 
@@ -852,8 +847,9 @@ pub fn protect_message(
 /// N32fReformattedMessage (N32fReformattedRspMsg shape) per TS 29.573 §6.3.
 /// The receiving SEPP calls this after forwarding the reconstructed request to
 /// the target NF, to protect that NF's HTTP response for return over N32-f.
-/// The body is carried integrity-protected in the clear (response-IE
-/// encryption is policy-driven and not applied here).
+/// Every value of the body is encrypted, whatever the negotiated policy says: an
+/// answer can have authentication vectors, keys and subscriber identifiers in it
+/// (TS 33.501 §5.9.3.3). The names of its attributes are in the clear.
 ///
 /// `request_id` is the message ID of the request it answers: a response has the
 /// same one (TS 33.501 §13.2.4.3.1.2).
@@ -865,7 +861,8 @@ pub fn protect_response_message(
     body: Option<&[u8]>,
 ) -> Result<N32fReformattedMessage, JoseError> {
     let mut cipher_block = DataToIntegrityProtectAndCipherBlock::default();
-    let payload = body_payload(headers, body, &HashSet::new(), &mut cipher_block)?;
+    let payload = body_payload(headers, body, &Encrypt::All, &mut cipher_block)?;
+    let headers = message_headers(headers, &mut cipher_block);
 
     let integrity_block = DataToIntegrityProtectBlock {
         meta_data: N32fMetaData {
@@ -876,13 +873,7 @@ pub fn protect_response_message(
         },
         request_line: None,
         status_line: Some(status_code.to_string()),
-        headers: headers
-            .iter()
-            .map(|(name, value)| HttpHeader {
-                header: name.clone(),
-                value: EncodedHttpHeaderValue::Plain(value.clone()),
-            })
-            .collect(),
+        headers,
         payload,
     };
 
@@ -902,6 +893,87 @@ pub fn protect_response_message(
     Ok(msg)
 }
 
+/// The headers that carry an access token or a client credentials assertion.
+/// They are encrypted "irrespective of the Data-type Encryption Policy"
+/// (TS 33.501 §5.9.3.3).
+const CREDENTIAL_HEADERS: [&str; 3] = [
+    "Authorization",
+    "3gpp-Sbi-Client-Credentials",
+    "3gpp-Sbi-Source-Nf-Client-Credentials",
+];
+
+/// The name of the credential header that `name` is.
+fn credential_header(name: &str) -> Option<&'static str> {
+    CREDENTIAL_HEADERS
+        .into_iter()
+        .find(|known| known.eq_ignore_ascii_case(name))
+}
+
+/// `headers` as `HttpHeader`s, the values of [`CREDENTIAL_HEADERS`] encrypted.
+fn message_headers(
+    headers: &[(String, String)],
+    cipher_block: &mut DataToIntegrityProtectAndCipherBlock,
+) -> Vec<HttpHeader> {
+    headers
+        .iter()
+        .map(|(name, value)| HttpHeader {
+            header: name.clone(),
+            value: match credential_header(name) {
+                Some(_) => EncodedHttpHeaderValue::Encrypted {
+                    enc_block_index: cipher_block.add(value.clone().into()),
+                },
+                None => EncodedHttpHeaderValue::Plain(value.clone()),
+            },
+        })
+        .collect()
+}
+
+/// Which values of a JSON body are encrypted.
+enum Encrypt<'a> {
+    /// Those at these RFC 6901 pointers.
+    Paths(HashSet<&'a str>),
+    /// Every value. An object with a key that is a SUPI or a GPSI is one value,
+    /// as its keys would be in the clear otherwise ([`is_subscriber_id`]).
+    All,
+}
+
+/// Whether `key` has a form that TS 29.571 defines for a `Supi` or a `Gpsi`. The
+/// last alternative of both patterns, `.+`, is not one of them.
+fn is_subscriber_id(key: &str) -> bool {
+    let digits = |id: &str| (5..=15).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit());
+    let Some((kind, id)) = key.split_once('-') else {
+        return false;
+    };
+    match kind {
+        "imsi" | "msisdn" => digits(id),
+        "nai" | "gci" | "gli" => !id.is_empty(),
+        "extid" => id.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+        }),
+        _ => false,
+    }
+}
+
+impl DataToIntegrityProtectAndCipherBlock {
+    /// Encrypt `value`: its `encBlockIndex`.
+    fn add(&mut self, value: serde_json::Value) -> usize {
+        self.data_to_encrypt.push(value);
+        self.data_to_encrypt.len() - 1
+    }
+
+    /// Encrypt `value`: the reference that a payload element has instead.
+    fn reference(&mut self, value: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "encBlockIndex": self.add(value) })
+    }
+}
+
+/// Whether a body of this media type is JSON (RFC 6839 §3.1).
+fn is_json(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or_default().trim();
+    let essence = essence.to_ascii_lowercase();
+    essence.ends_with("/json") || essence.ends_with("+json")
+}
+
 /// The value of the `Content-Type` header.
 fn content_type<'a>(
     headers: impl IntoIterator<Item = (&'a String, &'a String)>,
@@ -919,21 +991,21 @@ fn is_multipart(content_type: &str) -> bool {
 }
 
 /// The payload elements of `body`: one per leaf of the JSON body (RFC 6901
-/// pointers), and those at `encrypt_paths` as an `{encBlockIndex}` reference
+/// pointers), and those that `encrypt` names as an `{encBlockIndex}` reference
 /// into `cipher_block`. The binary parts of a `multipart/related` body follow
-/// the leaf that refers to them ([`with_binary_parts`]).
+/// the leaf that refers to them ([`with_binary_parts`]). A body of another media
+/// type is one encrypted element, as no policy says what is in it.
 fn body_payload(
     headers: &[(String, String)],
     body: Option<&[u8]>,
-    encrypt_paths: &HashSet<&str>,
+    encrypt: &Encrypt,
     cipher_block: &mut DataToIntegrityProtectAndCipherBlock,
 ) -> Result<Vec<N32fPayloadElement>, JoseError> {
-    let Some(body) = body else {
+    let Some(body) = body.filter(|body| !body.is_empty()) else {
         return Ok(Vec::new());
     };
-    let multipart_type =
-        content_type(headers.iter().map(|(k, v)| (k, v))).filter(|t| is_multipart(t));
-    let (json, parts) = match multipart_type {
+    let media_type = content_type(headers.iter().map(|(k, v)| (k, v)));
+    let (json, parts) = match media_type {
         Some(t) if multipart::is_multipart_related(t) => {
             let message = multipart::decode(t, body).map_err(|_| {
                 JoseError::UnsupportedBody("the multipart/related body is not valid")
@@ -946,30 +1018,27 @@ fn body_payload(
                 ))?;
             (json, message.parts)
         }
-        Some(_) => {
+        Some(t) if is_multipart(t) => {
             return Err(JoseError::UnsupportedBody(
                 "a multipart body must be multipart/related",
             ))
         }
-        None => match serde_json::from_slice::<serde_json::Value>(body) {
-            Ok(json) => (json, Vec::new()),
-            Err(_) => {
+        other => match serde_json::from_slice(body) {
+            Ok(json) if other.is_none_or(is_json) => (json, Vec::new()),
+            Err(_) if other.is_some_and(is_json) => {
+                return Err(JoseError::UnsupportedBody("the JSON body is not valid"))
+            }
+            _ => {
                 return Ok(vec![N32fPayloadElement {
                     ie_path: String::new(),
                     ie_value_location: IeLocation::MultipartBinary,
-                    value: serde_json::Value::String(b64url_encode(body)),
+                    value: cipher_block.reference(b64url_encode(body).into()),
                 }])
             }
         },
     };
     let mut payload = Vec::new();
-    flatten_body_leaves(
-        &json,
-        String::new(),
-        encrypt_paths,
-        cipher_block,
-        &mut payload,
-    );
+    flatten_body_leaves(&json, String::new(), encrypt, cipher_block, &mut payload);
     with_binary_parts(payload, &parts, cipher_block)
 }
 
@@ -1020,7 +1089,8 @@ fn json_len(value: &serde_json::Value) -> usize {
 ///
 /// A part is named by the attribute that refers to it. One without a reference,
 /// a `Content-Id` or a `Content-Type` has no such form, so the message is
-/// refused rather than sent without it.
+/// refused rather than sent without it. So is one where the pointer would show a
+/// subscriber identifier of an encrypted value.
 ///
 /// A part is written once per reference. The message is refused when its
 /// encrypted values are then beyond [`EncryptedValueBudget`], as the receiving
@@ -1058,12 +1128,24 @@ fn with_binary_parts(
     let mut out = Vec::new();
     for element in payload {
         let mut references = Vec::new();
-        let value = match enc_block_index(&element.value) {
+        let index = enc_block_index(&element.value);
+        let value = match index {
             Some(index) => cipher_block.data_to_encrypt.get(index),
             None => Some(&element.value),
         };
         if let Some(value) = value {
             binary_references(value, &element.ie_path, &mut references);
+        }
+        let shown = |pointer: &str| {
+            let below = pointer.strip_prefix(&element.ie_path).unwrap_or(pointer);
+            below
+                .split('/')
+                .any(|t| is_subscriber_id(&rfc6901_unescape(t)))
+        };
+        if index.is_some() && references.iter().any(|(pointer, _)| shown(pointer)) {
+            return Err(JoseError::UnsupportedBody(
+                "a binary part is named by a subscriber identifier",
+            ));
         }
         out.push(element);
         for (pointer, id) in references {
@@ -1080,13 +1162,10 @@ fn with_binary_parts(
                     "the binary parts are too large for one N32-f message",
                 ));
             }
-            let index = cipher_block.data_to_encrypt.len();
-            cipher_block
-                .data_to_encrypt
-                .push(serde_json::Value::String(STANDARD.encode(data)));
+            let data = cipher_block.reference(STANDARD.encode(data).into());
             for (name, value) in [
                 ("contenttype", serde_json::json!(content_type)),
-                ("data", serde_json::json!({ "encBlockIndex": index })),
+                ("data", data),
             ] {
                 out.push(N32fPayloadElement {
                     ie_path: format!("{pointer}/{name}"),
@@ -1449,6 +1528,14 @@ fn unprotect_common(
         }
     }
 
+    check_encrypted(&integrity_block, direction).map_err(|detail| {
+        N32fUnprotectError::new(
+            N32fErrorType::PolicyMismatch,
+            Some(message_id.clone()),
+            detail,
+        )
+    })?;
+
     // --- Reassemble the original request ---
     // Each HttpPayload leaf is applied back to the rebuilt body at its RFC 6901
     // pointer; encrypted leaves resolve `{encBlockIndex}` from the cipher block.
@@ -1460,8 +1547,9 @@ fn unprotect_common(
         )
     };
     // Several elements can refer to one encrypted value, so what they take
-    // together is limited, before each copy.
-    let mut budget = EncryptedValueBudget::new();
+    // together is limited, before each copy. An answer can be larger than a
+    // request may be, and each of its values has one reference.
+    let mut budget = EncryptedValueBudget(plaintext.len().max(DEFAULT_MAX_REQUEST_BODY_SIZE));
     let mut decrypted = |index: usize| {
         let value = cipher_block
             .data_to_encrypt
@@ -1540,6 +1628,9 @@ fn unprotect_common(
         headers.insert(h.header.clone(), value);
     }
 
+    if body_raw.is_some() && content_type(&headers).is_some_and(is_json) {
+        return Err(broken("a JSON body has no payload elements".into()));
+    }
     let multipart_type = content_type(&headers).is_some_and(is_multipart);
     let body = if integrity_block.payload.is_empty() {
         None
@@ -1561,6 +1652,38 @@ fn unprotect_common(
     };
 
     Ok((integrity_block, headers, body, message_id))
+}
+
+/// Whether what must be encrypted is (TS 33.501 §5.9.3.3): the credentials in
+/// the headers, a body of one element, and every value in the body of an answer.
+/// The error does not have the value.
+fn check_encrypted(
+    message: &DataToIntegrityProtectBlock,
+    direction: N32fDirection,
+) -> Result<(), String> {
+    for h in &message.headers {
+        if let (Some(name), EncodedHttpHeaderValue::Plain(_)) =
+            (credential_header(&h.header), &h.value)
+        {
+            return Err(format!("the header {name} is not encrypted"));
+        }
+    }
+    for (n, element) in message.payload.iter().enumerate() {
+        let required = match element.ie_value_location {
+            IeLocation::Body => direction == N32fDirection::Response,
+            IeLocation::MultipartBinary => {
+                element.ie_path.is_empty()
+                    || direction == N32fDirection::Response
+                        && !element.ie_path.ends_with("/contenttype")
+            }
+            // Not used for the body.
+            _ => false,
+        };
+        if required && enc_block_index(&element.value).is_none() {
+            return Err(format!("the payload element {n} is not encrypted"));
+        }
+    }
+    Ok(())
 }
 
 /// The binary parts of a received message, by the pointer of the attribute that
@@ -1765,39 +1888,39 @@ fn rfc6901_unescape(token: &str) -> String {
 }
 
 /// Recursively flatten a JSON body into one `N32fPayloadElement` per leaf,
-/// keyed by its RFC 6901 JSON Pointer. Objects are descended into; any value
-/// whose pointer is in `encrypt_paths` is moved into `cipher_block` and emitted
-/// as an `{encBlockIndex}` reference (without recursing into it); every other
-/// value, an empty object included, is emitted as a cleartext leaf. Emission follows document
-/// order so the receiver reproduces the body byte-for-byte.
+/// keyed by its RFC 6901 JSON Pointer. Objects are descended into; any value at
+/// one of the [`Encrypt::Paths`], or every one that [`Encrypt::All`] names, is moved
+/// into `cipher_block` and emitted as an `{encBlockIndex}` reference (without
+/// recursing into it); every other value, an empty object included, is emitted
+/// as a cleartext leaf. An array is one leaf. The receiver restores the same
+/// JSON value.
 fn flatten_body_leaves(
     value: &serde_json::Value,
     pointer: String,
-    encrypt_paths: &HashSet<&str>,
+    encrypt: &Encrypt,
     cipher_block: &mut DataToIntegrityProtectAndCipherBlock,
     out: &mut Vec<N32fPayloadElement>,
 ) {
-    if encrypt_paths.contains(pointer.as_str()) {
-        let idx = cipher_block.data_to_encrypt.len();
-        cipher_block.data_to_encrypt.push(value.clone());
-        out.push(N32fPayloadElement {
-            ie_path: pointer,
-            ie_value_location: IeLocation::Body,
-            value: serde_json::json!({ "encBlockIndex": idx }),
-        });
-        return;
-    }
+    let whole = match (encrypt, value) {
+        (Encrypt::Paths(paths), _) => paths.contains(pointer.as_str()),
+        (Encrypt::All, serde_json::Value::Object(map)) => map.keys().any(|k| is_subscriber_id(k)),
+        (Encrypt::All, _) => true,
+    };
     match value {
-        serde_json::Value::Object(map) if !map.is_empty() => {
+        serde_json::Value::Object(map) if !map.is_empty() && !whole => {
             for (k, v) in map {
                 let child = format!("{pointer}/{}", rfc6901_escape(k));
-                flatten_body_leaves(v, child, encrypt_paths, cipher_block, out);
+                flatten_body_leaves(v, child, encrypt, cipher_block, out);
             }
         }
         leaf => out.push(N32fPayloadElement {
             ie_path: pointer,
             ie_value_location: IeLocation::Body,
-            value: leaf.clone(),
+            value: if whole || matches!(encrypt, Encrypt::All) {
+                cipher_block.reference(leaf.clone())
+            } else {
+                leaf.clone()
+            },
         }),
     }
 }
@@ -2035,6 +2158,276 @@ mod tests {
         (sender, receiver)
     }
 
+    /// [`ctx_pair`] where the receiver can sign answers too.
+    fn two_way() -> (PrinsContext, PrinsContext) {
+        let (mut sender, receiver) = ctx_pair();
+        let (key, public) = es256_keypair();
+        sender.register_verifying_key(RECEIVER_FQDN, public);
+        (sender, receiver.with_signing_key(key))
+    }
+
+    /// The part of `msg` that is not encrypted.
+    fn clear_part(msg: &N32fReformattedMessage) -> DataToIntegrityProtectBlock {
+        let aad = b64url_decode(msg.reformatted_data.aad.as_ref().unwrap()).unwrap();
+        serde_json::from_slice(&aad).unwrap()
+    }
+
+    /// The credentials of a message are encrypted, whatever the policy says and
+    /// however their header is written (TS 33.501 §5.9.3.3).
+    #[test]
+    fn credentials_are_encrypted_in_requests_and_answers() {
+        let (mut sender, receiver) = two_way();
+        sender.profiles.clear();
+        let headers: Vec<(String, String)> = [
+            ("authorization", "Bearer secret-1"),
+            ("3gpp-Sbi-Client-Credentials", "secret-2"),
+            ("3GPP-SBI-SOURCE-NF-CLIENT-CREDENTIALS", "secret-3"),
+            ("x-other", "readable"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .into();
+        let wanted: HashMap<_, _> = headers.iter().cloned().collect();
+
+        let request = protect_message(&sender, "GET", "/x", &headers, None).unwrap();
+        let answer = protect_response_message(&receiver, "1", 200, &headers, None).unwrap();
+        for msg in [&request, &answer] {
+            let clear = serde_json::to_string(&clear_part(msg)).unwrap();
+            assert!(!clear.contains("secret"), "{clear}");
+            assert!(clear.contains("readable"), "{clear}");
+        }
+        assert_eq!(
+            unprotect_message(&receiver, &request).unwrap().headers,
+            wanted
+        );
+        let got = unprotect_response_message(&sender, &answer, "1").unwrap();
+        assert_eq!(got.headers, wanted);
+    }
+
+    /// Every value in the body of an answer is encrypted without any policy, and
+    /// the consumer NF gets the body as it was.
+    #[test]
+    fn the_body_of_an_answer_is_encrypted() {
+        let (sender, mut receiver) = two_way();
+        receiver.profiles.clear();
+        let json = r#"{"5gAuthData":{"hxresStar":"secret-2","rand":"secret-1"},"kseaf":"secret-3","list":[{"key":"secret-4"}],"supi":"imsi-secret-5"}"#;
+        let parts = [part("n2", "a/b", b"secret-6")];
+        let multipart = multipart::encode(
+            Some(r#"{"a":"secret-7","n2":{"contentId":"n2"}}"#),
+            &parts,
+            "b",
+        );
+        for (content_type, body) in [
+            ("application/json", json.as_bytes()),
+            ("application/problem+json", json.as_bytes()),
+            ("text/plain", b"secret-8"),
+            // JSON text, but not declared as such: it crosses byte for byte.
+            ("text/plain", br#"{ "a" : "secret-9" }"#),
+            (MULTIPART, &multipart),
+        ] {
+            let headers = typed(content_type);
+            let msg = protect_response_message(&receiver, "1", 200, &headers, Some(body)).unwrap();
+            let clear = clear_part(&msg);
+            for element in &clear.payload {
+                assert!(
+                    enc_block_index(&element.value).is_some()
+                        || element.ie_path.ends_with("/contenttype"),
+                    "{content_type}: {element:?}"
+                );
+            }
+            let got = unprotect_response_message(&sender, &msg, "1").unwrap();
+            let got_body = got.body.unwrap();
+            if content_type == MULTIPART {
+                let got_type = super::content_type(&got.headers).unwrap();
+                let got = multipart::decode(got_type, &got_body).unwrap();
+                assert_eq!(&got.parts[0].data[..], b"secret-6");
+                assert!(got.json.unwrap().contains("secret-7"));
+            } else {
+                assert_eq!(got_body, body, "{content_type}");
+            }
+        }
+
+        // An answer may be larger than a request.
+        let large = format!(
+            r#"{{"a":"{}"}}"#,
+            "x".repeat(2 * DEFAULT_MAX_REQUEST_BODY_SIZE)
+        );
+        let headers = typed("application/json");
+        let msg = protect_response_message(&receiver, "1", 200, &headers, Some(large.as_bytes()));
+        let got = unprotect_response_message(&sender, &msg.unwrap(), "1").unwrap();
+        assert!(got.body.unwrap() == large.as_bytes());
+    }
+
+    /// The keys of an object in an answer are in the clear, but not those that
+    /// are a SUPI or a GPSI: such an object is one encrypted element.
+    #[test]
+    fn subscriber_identifiers_that_are_keys_are_encrypted() {
+        for (key, wanted) in [
+            ("imsi-00101", true),
+            ("imsi-001010000000001", true),
+            ("nai-user@example.org", true),
+            ("gci-1", true),
+            ("gli-1", true),
+            ("msisdn-15551234567", true),
+            ("extid-a@example.org", true),
+            ("imsi-0010", false),
+            ("imsi-0010100000000012", false),
+            ("imsi-00101000000000x", false),
+            ("msisdn-", false),
+            ("nai-", false),
+            ("extid-a", false),
+            ("extid-a@", false),
+            ("extid-a@b@c", false),
+            ("extgroupid-a@b", false),
+            ("imsi", false),
+            ("supi", false),
+            ("some-key", false),
+            ("001010000000001", false),
+        ] {
+            assert_eq!(is_subscriber_id(key), wanted, "{key}");
+        }
+
+        let (sender, receiver) = two_way();
+        let headers = typed("application/json");
+        for (body, paths) in [
+            // UeIdentifiers of Nudm_SDM, keyed by GPSI.
+            (
+                r#"{"ueIdList":{"msisdn-15551234567":{"supiList":["imsi-001010000000001"]}}}"#,
+                &["/ueIdList"][..],
+            ),
+            // UeACResponseData of Nnsacf_NSAC, keyed by SUPI, with a key of
+            // another form in the same object.
+            (
+                r#"{"acuFailureList":{"imsi-001010000000001":[{"reason":"X"}],"other":[]},"n":1}"#,
+                &["/acuFailureList", "/n"][..],
+            ),
+            (r#"{"imsi-001010000000001":{}}"#, &[""][..]),
+            (
+                r#"{"a":{"b":{"extid-a@example.org":null},"c":2}}"#,
+                &["/a/b", "/a/c"][..],
+            ),
+            (
+                r#"{"a":{"b":1,"some-key":{"c":2}}}"#,
+                &["/a/b", "/a/some-key/c"][..],
+            ),
+        ] {
+            let bytes = Some(body.as_bytes());
+            let msg = protect_response_message(&receiver, "1", 200, &headers, bytes).unwrap();
+            let clear = clear_part(&msg);
+            let got: Vec<&str> = clear.payload.iter().map(|e| e.ie_path.as_str()).collect();
+            assert_eq!(got, paths, "{body}");
+            let all = clear.payload.iter().map(|e| enc_block_index(&e.value));
+            assert!(all.into_iter().all(|index| index.is_some()), "{body}");
+            let got = unprotect_response_message(&sender, &msg, "1").unwrap();
+            assert_eq!(String::from_utf8(got.body.unwrap()).unwrap(), body);
+        }
+
+        // The elements of a binary part have the pointer to it in the clear.
+        let parts = [part("n2", "a/b", b"x")];
+        for (json, sent) in [
+            (
+                r#"{"m":{"imsi-001010000000001":{"contentId":"n2"}}}"#,
+                false,
+            ),
+            (r#"{"m":[{"gci-1":{"contentId":"n2"}}]}"#, false),
+            (r#"{"m":[{"some-key":{"contentId":"n2"}}]}"#, true),
+        ] {
+            let body = multipart::encode(Some(json), &parts, "b");
+            let headers = typed(MULTIPART);
+            let got = protect_response_message(&receiver, "1", 200, &headers, Some(&body));
+            assert_eq!(got.is_ok(), sent, "{json}: {:?}", got.err());
+        }
+    }
+
+    /// A message with something in the clear that must be encrypted is
+    /// POLICY_MISMATCH, and the error does not have the value.
+    #[test]
+    fn a_message_with_a_clear_credential_or_answer_is_refused() {
+        let (sender, receiver) = two_way();
+        let index = || serde_json::json!({ "encBlockIndex": 0 });
+        let refused = |direction, content_type: &str, header: Option<&str>, payload| {
+            let (from, to) = match direction {
+                N32fDirection::Request => (&sender, &receiver),
+                N32fDirection::Response => (&receiver, &sender),
+            };
+            let headers = typed(content_type);
+            let msg = match direction {
+                N32fDirection::Request => protect_message(from, "POST", "/x", &headers, None),
+                N32fDirection::Response => protect_response_message(from, "1", 200, &headers, None),
+            };
+            let mut block = clear_part(&msg.unwrap());
+            block.headers.extend(header.map(|name| HttpHeader {
+                header: name.to_string(),
+                value: EncodedHttpHeaderValue::Plain("secret".into()),
+            }));
+            block.payload = serde_json::from_value(payload).unwrap();
+            let cipher = DataToIntegrityProtectAndCipherBlock {
+                data_to_encrypt: vec!["AAAA".into()],
+            };
+            let msg = seal(from, direction, &block, &cipher).unwrap();
+            match direction {
+                N32fDirection::Request => unprotect_message(to, &msg).err(),
+                N32fDirection::Response => unprotect_response_message(to, &msg, "1").err(),
+            }
+        };
+        let element = |path: &str, location: &str, value: serde_json::Value| serde_json::json!({ "iePath": path, "ieValueLocation": location, "value": value });
+        let check = |what: &str, error: Option<N32fUnprotectError>| {
+            let error = error.expect(what);
+            assert_eq!(error.error_type, N32fErrorType::PolicyMismatch, "{what}");
+            assert!(!error.detail.contains("secret"), "{what}: {error}");
+        };
+        let (request, response) = (N32fDirection::Request, N32fDirection::Response);
+        let none = || serde_json::json!([]);
+        for direction in [request, response] {
+            for name in CREDENTIAL_HEADERS {
+                for name in [name.to_string(), name.to_ascii_lowercase()] {
+                    check(&name, refused(direction, "a/b", Some(&name), none()));
+                }
+            }
+            let one = element("", "MULTIPART_BINARY", "c2VjcmV0".into());
+            let payload = serde_json::json!([one]);
+            check("one element", refused(direction, "a/b", None, payload));
+        }
+        let json = "application/json";
+        let clear = |value| {
+            serde_json::json!([element("/b", "BODY", index()), element("/a", "BODY", value)])
+        };
+        for value in [
+            serde_json::json!("secret"),
+            serde_json::json!({ "encBlockIndex": "0" }),
+            serde_json::json!({}),
+        ] {
+            check("a value", refused(response, json, None, clear(value)));
+        }
+        let data = serde_json::json!([
+            element("/n2/contentId", "BODY", index()),
+            element("/n2/contenttype", "MULTIPART_BINARY", "a/b".into()),
+            element("/n2/data", "MULTIPART_BINARY", "c2VjcmV0".into()),
+        ]);
+        check("a part", refused(response, MULTIPART, None, data));
+
+        // The same forms with nothing in the clear that must not be.
+        let encrypted = serde_json::json!([element("/a", "BODY", index())]);
+        for direction in [request, response] {
+            let error = refused(direction, json, Some("x-other"), encrypted.clone());
+            assert!(error.is_none(), "{error:?}");
+        }
+    }
+
+    /// A body that its media type says is JSON and that is not has no form in
+    /// PRINS mode. An empty body is none.
+    #[test]
+    fn a_json_body_that_is_not_json_is_not_sent() {
+        let (sender, receiver) = two_way();
+        let headers = typed("application/json");
+        let refused = protect_message(&sender, "POST", "/x", &headers, Some(b"{"));
+        assert!(
+            matches!(refused, Err(JoseError::UnsupportedBody(_))),
+            "{refused:?}"
+        );
+        let msg = protect_message(&sender, "POST", "/x", &headers, Some(b"")).unwrap();
+        assert_eq!(unprotect_message(&receiver, &msg).unwrap().body, None);
+    }
+
     fn sample_body() -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "supi": "imsi-001010000000001",
@@ -2080,10 +2473,7 @@ mod tests {
     /// empty values cross too, in a request and in an answer.
     #[test]
     fn an_empty_object_crosses() {
-        let (mut sender, receiver) = ctx_pair();
-        let (receiver_sk, receiver_vk) = es256_keypair();
-        sender.register_verifying_key(RECEIVER_FQDN, receiver_vk);
-        let receiver = receiver.with_signing_key(receiver_sk);
+        let (sender, receiver) = two_way();
         for body in [
             "{}",
             "[]",
@@ -2916,12 +3306,17 @@ mod tests {
             (
                 "a multipart body in one element",
                 MULTIPART,
-                vec![binary("", serde_json::json!("LS0"))],
+                vec![binary("", index(0))],
+            ),
+            (
+                "a JSON body in one element",
+                "application/problem+json; charset=utf-8",
+                vec![binary("", index(0))],
             ),
             (
                 "one element that is not a string",
                 "a/b",
-                vec![binary("", serde_json::json!({}))],
+                vec![binary("", index(1))],
             ),
         ] {
             let msg = with_payload(&sender, content_type, serde_json::json!(payload));
