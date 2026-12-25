@@ -22,7 +22,9 @@ NextGCore ships a Docker-based observability stack (Prometheus, Grafana, Jaeger)
 | `nextgcore-udmd` | the shared SBI, NRF-client and process families, and the UDM families (below) | 9090, or `UDM_METRICS_PORT` |
 | `nextgcore-udrd` | the shared SBI, NRF-client and process families, and the UDR families (below) | 9090, or `UDR_METRICS_PORT` |
 | `nextgcore-bsfd` | the shared SBI, NRF-client and process families, and the BSF families (below) | 9090, or `BSF_METRICS_PORT` |
+| `nextgcore-seppd` | the shared SBI and process families (it is no NRF client), and `sepp_n32_peer_established` for each peer SEPP | 9090, or `SEPP_METRICS_PORT` |
 | `nextgcore-nssfd` | the shared SBI, NRF-client and process families, and the NSSF families (below) | 9090, or `NSSF_METRICS_PORT` |
+| `nextgcore-easdfd` | the shared SBI, NRF-client and process families, and the DNS context, query and report families ([EASDF](configuration/easdf.md#metrics)) | 9090, or `EASDF_METRICS_PORT` |
 | `nextgcore-udmd` (NES) | NES energy gauges, only with `--features nes`: served on the UDM endpoint above, and on their own listener only when NES `metrics_port` differs from `UDM_METRICS_PORT` | NES `metrics_port` (default 9090) |
 | `nextgcore-nsacfd` | slice-SLA observe gauges, only with `--features sla-observe` | its `metrics_port` when > 0 |
 
@@ -52,9 +54,8 @@ The other NF daemons serve **no** Prometheus metrics over HTTP:
 | `nextgcore-pcrfd` | none | Same. |
 | `nextgcore-pind` | none | Same. |
 | `nextgcore-scpd` | none | Same. |
-| `nextgcore-seppd` | none | Same. |
 | `nextgcore-sgwcd` | none | Same. |
-| `nextgcore-easdfd`, `nextgcore-nefd`, `nextgcore-tsctsf`, `nextgcore-ucmfd` | none | Same. |
+| `nextgcore-nefd`, `nextgcore-tsctsf`, `nextgcore-ucmfd` | none | Same. |
 
 Apart from the `serve_metrics` callers above, the NF crates use `nextgcore-metrics` only for the `init_otel` call (see Tracing).
 
@@ -184,6 +185,7 @@ Each NF's `metrics.rs`. Every `result` is `success` for a 2xx answer, else `fail
 | `ausf_ue_authentication_contexts`, `ausf_kausf_anchors` | gauge | | contexts held, KAUSF anchors stored |
 | `ausf_authentications_dropped_total` | counter | | running authentications dropped, the oldest first, because the limit `--max-ue` was reached (#2642) |
 | `ausf_kausf_evicted_total` | counter | | KAUSF anchors of the oldest authentications removed because `--max-kausf` were stored (#2642) |
+| `ausf_udm_reports_given_up_total` | counter | `report` (`result`, `removal`) | authentication results, and removals of one, that the UDM was not told after all tries (#2645, #2649) |
 | `udm_operations_total` | counter | `service` (a TS 29.503 Nudm service), `operation` (`generate_auth_data`, `auth_event`, `auth_event_cancel`, `amf_registration`, `amf_registration_update`, `amf_deregistration`, `smf_registration`, `smf_deregistration`, `get_registrations`, `get`, `subscribe`, `unsubscribe`, `modify_subscription`, `other`), `result` | Nudm operations answered |
 | `udm_ue_contexts`, `udm_amf_registered_ues`, `udm_pdu_sessions`, `udm_sdm_subscriptions` | gauge | | UE contexts, UEs with an AMF registered for 3GPP access, SMF-registered PDU sessions, SDM subscriptions |
 | `udm_ue_contexts_dropped_total` | counter | | UE contexts dropped, the longest idle first, because the limit `global.max.ue` was reached (#2769) |
@@ -199,7 +201,7 @@ Each NF's `metrics.rs`. Every `result` is `success` for a 2xx answer, else `fail
 | `bsf_pcf_bindings_unanswered` | gauge | | PDU-session bindings whose PCF was asked whether they are valid and has not confirmed them for an hour (#3009): a PCF that is gone, or that came back with another NF instance ID |
 | `bsf_subscriptions` | gauge | | event subscriptions held |
 | `nssf_selections_total` | counter | `result` | Nnssf_NSSelection_Get answered (TS 29.531 §5.2) |
-| `nssf_selection_refusals_total` | counter | `reason` | Nnssf_NSSelection_Get refusals: every 403 `SNSSAI_NOT_SUPPORTED` (each scenario's TS 29.531 step 2b) and every 400 for a missing or incorrect `subscribedNssai`, `requestedNssai`, `sNssaiForMapping` or `supi`, by reason (`subscribed_nssai_missing`, `subscribed_nssai_incorrect`, `requested_nssai_incorrect`, `snssai_for_mapping_missing`, `supi_incorrect`, `no_permitted_snssai`, `subscription_unconfirmed`, `unavailable_in_ta`, `no_nsi_for_snssai`, `no_snssai_mapping`). Generic request errors are in `nssf_selections_total` only |
+| `nssf_selection_refusals_total` | counter | `reason` | Nnssf_NSSelection_Get refusals: every 403 `SNSSAI_NOT_SUPPORTED` (each scenario's TS 29.531 step 2b) and every 400 for a missing or incorrect `subscribedNssai`, `requestedNssai`, `sNssaiForMapping` or `supi`, by reason (`subscribed_nssai_missing`, `subscribed_nssai_incorrect`, `requested_nssai_incorrect`, `snssai_for_mapping_missing`, `supi_incorrect`, `no_permitted_snssai`, `subscription_unconfirmed`, `restricted_for_home_plmn`, `unavailable_in_ta`, `no_nsi_for_snssai`, `no_snssai_mapping`). Generic request errors are in `nssf_selections_total` only |
 | `nssf_availability_operations_total` | counter | `operation` (`update`, `patch`, `delete`, `subscribe`, `unsubscribe`, `modify_subscription`), `result` | Nnssf_NSSAIAvailability operations (§5.3) |
 | `nssf_nssai_availability_nfs`, `nssf_subscriptions`, `nssf_network_slice_instances` | gauge | | stored availability documents, subscriptions, configured slice instances |
 
@@ -218,7 +220,7 @@ The parked set is in memory: neither daemon has a durable store, so a restart fo
 
 ### No `metrics.server` in the YAML (#1312)
 
-No daemon reads a `metrics.server` block, and several have no metrics listener at all (hssd, pcrfd). The shipped configs used to carry one anyway (docker `5gc` amf/pcf/smf/upf, `epc` mme/hss/pcrf/pgwc/pgwu, and the k8s and Helm ConfigMaps). A key that is documented but has no effect is misleading, so the blocks were removed rather than wired up: a daemon's metrics listener is set by its environment variable, `MME_METRICS_ADDR`, `NEXTGCORE_METRICS_BIND` (loopback by default, #1308), `SMF_METRICS_PORT`, `AMF_METRICS_PORT`, `NRF_METRICS_PORT`, `PCF_METRICS_PORT`, `AUSF_METRICS_PORT`, `UDM_METRICS_PORT`, `UDR_METRICS_PORT`, `BSF_METRICS_PORT`, `NSSF_METRICS_PORT`, `UPF_METRICS_PORT`, `SGWC_METRICS_PORT`, `SGWU_METRICS_PORT`, `TSCTSF_METRICS_PORT`, `MBSMF_METRICS_PORT` (#1817) or `UCMF_METRICS_ADDR`, and nothing else.
+No daemon reads a `metrics.server` block, and several have no metrics listener at all (hssd, pcrfd). The shipped configs used to carry one anyway (docker `5gc` amf/pcf/smf/upf, `epc` mme/hss/pcrf/pgwc/pgwu, and the k8s and Helm ConfigMaps). A key that is documented but has no effect is misleading, so the blocks were removed rather than wired up: a daemon's metrics listener is set by its environment variable, `MME_METRICS_ADDR`, `NEXTGCORE_METRICS_BIND` (loopback by default, #1308), `SMF_METRICS_PORT`, `AMF_METRICS_PORT`, `NRF_METRICS_PORT`, `PCF_METRICS_PORT`, `AUSF_METRICS_PORT`, `UDM_METRICS_PORT`, `UDR_METRICS_PORT`, `BSF_METRICS_PORT`, `NSSF_METRICS_PORT`, `UPF_METRICS_PORT`, `EASDF_METRICS_PORT`, `SGWC_METRICS_PORT`, `SGWU_METRICS_PORT`, `TSCTSF_METRICS_PORT`, `MBSMF_METRICS_PORT` (#1817) or `UCMF_METRICS_ADDR`, and nothing else.
 
 ### MongoDB exporter (#1369)
 

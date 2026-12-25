@@ -472,7 +472,12 @@ async fn main() -> Result<()> {
         }
         None => {
             nextgcore_udrd::data_store::init_store(None);
-            log::info!("UDR resource-tree persistence disabled (in-memory only)");
+            // #2965
+            log::warn!(
+                "No UDR state file (--state-file, NEXTGCORE_UDR_STATE_FILE): the AMF and SMF \
+                 registrations, policy, application and exposure data and the change \
+                 subscriptions are in memory only, and lost on restart"
+            );
         }
     }
 

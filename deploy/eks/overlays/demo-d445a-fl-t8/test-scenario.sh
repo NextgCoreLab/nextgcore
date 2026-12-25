@@ -153,7 +153,7 @@ location() {   # -> the gate rows; nefd's config is the overlay's own
     token() { echo "token-$4"; }
     nef_with() { cp "$1" "${S}/nef-now.yaml"; }
     kc() {
-      local text name code=500 more=""
+      local text name code=500 more="" id=s1
       case "$*" in
         *podIP*) echo 10.1.1.1 ;;
         logs*) cat "${S}/nef.log" ;;
@@ -179,6 +179,7 @@ sys.exit(not yaml.safe_load(open(sys.argv[1]))["nef"].get("sbi", {}).get("oauth2
               *) code=401; [[ "${WRONG}" != open ]] || code=200 ;;
             esac
           else case "$* ${text}" in
+            *"-X DELETE"*/s-once*) code=404; [[ "${WRONG}" != once ]] || code=204 ;;
             *"-X DELETE"*Bearer*) code=204 ;;
             *"-X DELETE"*) code=404; [[ "${WRONG}" != delete ]] || code=204 ;;
             *garbage*) code=401; [[ "${WRONG}" != verify ]] || code=201 ;;
@@ -192,22 +193,24 @@ sys.exit(not yaml.safe_load(open(sys.argv[1]))["nef"].get("sbi", {}).get("oauth2
                 code=403; [[ "${WRONG}" == unnamed ]] || echo "create refused: ${name} not covered by nef.af_policy" >>"${S}/nef.log"
               else code=201 more="$(sed -nE 's/^data = "(.*)"$/\1/p' <<<"${text}" | sed 's/\\"/"/g')"
               python3 "${work}/nef-has.py" "${S}/nef-now.yaml" cell_location_afs "${AF2}" || more="${more//CGI_ECGI/TA_RA}"
-              [[ "${WRONG}" != accuracy ]] || more="${more//CGI_ECGI/TA_RA}"; fi ;;
+              [[ "${WRONG}" != accuracy ]] || more="${more//CGI_ECGI/TA_RA}"
+              [[ "${more}" != *'"maximumNumberOfReports":1}'* ]] || id=s-once
+              [[ "${more}" == *'"maximumNumberOfReports"'* || "${WRONG}" == endless ]] || code=400; fi ;;
           esac; fi
-          printf 'HTTP/2 %s \r\nlocation: http://nef:7777/3gpp-monitoring-event/v1/x/subscriptions/s1\r\n\r\n%s' "${code}" "${more}" ;;
+          printf 'HTTP/2 %s \r\nlocation: http://nef:7777/3gpp-monitoring-event/v1/x/subscriptions/%s\r\n\r\n%s' "${code}" "${id}" "${more}" ;;
       esac
     }
     rm -f "${S}/n"; cp "${S}/nef-on.yaml" "${S}/nef-now.yaml"
     d445a_location "${S}"; cmp "${S}/nef-now.yaml" "${S}/nef-on.yaml" || gate FAIL "the config is not put back" )
 }
 WRONG=none; location >"${work}/rows"
-[[ "$(grep -c '^PASS' "${work}/rows")" == 16 && "$(wc -l <"${work}/rows" | tr -d ' ')" == 16 ]] \
+[[ "$(grep -c '^PASS' "${work}/rows")" == 19 && "$(wc -l <"${work}/rows" | tr -d ' ')" == 19 ]] \
   && ok "the monitoring checks pass on right answers" || not_ok "the monitoring checks: $(cat "${work}/rows")"
-for WRONG in verify:1 scope:1 cell:1 ennb1:1 ta:1 delete:1 accuracy:1 silent:3 \
+for WRONG in verify:1 scope:1 cell:1 ennb1:1 ta:2 delete:1 accuracy:1 silent:4 once:1 endless:1 \
     AF:1 scsAsId:1 event:1 subscriber:2 unnamed:5 leak:1 \
     open:3 anyscope:3 refused:3 foreign:1; do
   fails="${WRONG#*:}" WRONG="${WRONG%:*}"; location >"${work}/rows"
-  [[ "$(grep -c '^FAIL' "${work}/rows")" == "${fails}" && "$(wc -l <"${work}/rows" | tr -d ' ')" == 16 ]] \
+  [[ "$(grep -c '^FAIL' "${work}/rows")" == "${fails}" && "$(wc -l <"${work}/rows" | tr -d ' ')" == 19 ]] \
     && ok "a wrong answer (${WRONG}) fails its row" || not_ok "${WRONG}: $(cat "${work}/rows")"
 done
 # d445a_nrf with the NRF's answers from here; WRONG names one that is not right.

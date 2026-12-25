@@ -36,6 +36,7 @@ mod lpp_equivalence_tests;
 mod lpp_fixtures; // #515: generated-codec LPP test fixtures
                   // A2: lmfd → AMF Namf_Communication client leg (NRF discovery of the serving
                   // AMF, N1N2MessageSubscribe registration, multipart N1N2MessageTransfer POST).
+mod log_ue; // #3096: how a log line names a UE
 mod multi_rtt; // #807: the gNB half of Multi-RTT (TS 38.305 §8.10.3)
 mod namf_client;
 mod nlmf;
@@ -617,7 +618,7 @@ async fn lmf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
         // lmfd#0: Nlmf_Location custom operations (TS 29.572 §6.1.4).
         // EventNotify (§6.1.5.1) is now an LMF-initiated OUTBOUND producer, not
         // a served resource: a PERIODIC deferred LDR (registered via
-        // determine-location) drives [`spawn_periodic_ldr`], which POSTs
+        // determine-location) drives [`run_periodic_ldr`], which POSTs
         // `EventNotifyDataExt` to the request's `hgmlcCallBackURI` each interval
         // (A8). UPNotify (§6.1.5.2) remains deferred (needs the LCS-UP data path).
         ["nlmf-loc", "v1", "cancel-location"] => match method {
@@ -1068,6 +1069,21 @@ async fn initiate_positioning(
         )));
     }
 
+    // #3089: without LPP, only the gNB can measure the UE.
+    if !input.lpp_allowed() && !nrppa_downlink::enabled() {
+        if input.ue_unaware() {
+            return Err(Box::new(paging_not_allowed(
+                "NRPPa measurements are not enabled in this LMF (LMF_NRPPA_DOWNLINK)",
+            )));
+        }
+        return Err(Box::new(problem(
+            500,
+            nlmf::cause::POSITIONING_FAILED,
+            "The UE does not support LPP (ueLcsCap), and NRPPa measurements are not enabled \
+             in this LMF (LMF_NRPPA_DOWNLINK)",
+        )));
+    }
+
     // Serving-AMF discovery (TS 29.510). Fail-closed: unreachable NRF or no
     // AMF instance means the user cannot be reached for positioning.
     let Some(amf) = namf_client::discover_amf(input.amf_id.as_deref()).await else {
@@ -1087,6 +1103,10 @@ async fn initiate_positioning(
     // UE's answers to the capability request and to the location request both
     // come back through it.
     namf_client::ensure_n1n2_subscription(&amf, target).await;
+
+    if !input.lpp_allowed() {
+        return initiate_network_positioning(input, &amf, target, &lmf_id).await;
+    }
 
     // #906: the method is chosen on the UE's capabilities, so they are asked for
     // (LPP Capability Transfer, TS 37.355 §5.1.1) before the first request to a
@@ -1217,35 +1237,13 @@ async fn initiate_positioning(
         crate::codec_glue::LppMethod::Ecid | crate::codec_glue::LppMethod::NrEcid
     );
     if nrppa_downlink::enabled() {
-        if let Ok(context) = lmf_self().read() {
-            context.positioning_session_set_nrppa_peer(
-                &corr,
-                crate::context::NrppaPeer {
-                    amf: amf.clone(),
-                    ue_context_id: target.to_string(),
-                },
-            );
-            if ecid_session {
+        if ecid_session {
+            if let Ok(context) = lmf_self().read() {
                 context.positioning_session_expect_leg(&corr, MeasurementLeg::NrppaEcid);
             }
         }
-        let sent = match nrppa_downlink::build_ecid_measurement_initiation(NRPPA_UE_MEASUREMENT_ID)
-        {
-            Ok((nrppa_txn, nrppa_pdu)) => {
-                let outcome =
-                    namf_client::send_n2_nrppa_transfer(&amf, target, &corr, &lmf_id, nrppa_pdu)
-                        .await;
-                log::info!(
-                    "NRPPa E-CID Measurement Initiation (transaction {nrppa_txn:?}) toward the \
-                     serving gNB: {outcome:?}"
-                );
-                outcome == namf_client::TransferOutcome::Initiated
-            }
-            Err(e) => {
-                log::warn!("NRPPa E-CID Measurement Initiation not sent: {e}");
-                false
-            }
-        };
+        let sent = request_nrppa_ecid(&amf, target, &corr, &lmf_id).await
+            == namf_client::TransferOutcome::Initiated;
         if !sent && ecid_session {
             if let Ok(context) = lmf_self().read() {
                 context.positioning_session_withdraw_leg(&corr, MeasurementLeg::NrppaEcid);
@@ -1344,11 +1342,12 @@ async fn initiate_positioning(
             dl_tdoa,
         ) {
             Ok(pdu) => {
-                let outcome =
-                    namf_client::send_n1n2_transfer(&amf, target, &corr, &lmf_id, pdu).await;
+                let outcome = send_lpp(&amf, target, &corr, &lmf_id, pdu).await;
                 if outcome == namf_client::TransferOutcome::Initiated {
                     if let Ok(context) = lmf_self().read() {
                         context.positioning_session_set_dl_prs_keys(&corr, a.keys.clone());
+                        context
+                            .positioning_session_set_dl_prs_assistance(&corr, a.built.data.clone());
                     }
                 } else {
                     log::warn!("LPP ProvideAssistanceData not delivered: {outcome:?}");
@@ -1372,7 +1371,7 @@ async fn initiate_positioning(
         }
     };
 
-    match namf_client::send_n1n2_transfer(&amf, target, &corr, &lmf_id, lpp_pdu).await {
+    match send_lpp(&amf, target, &corr, &lmf_id, lpp_pdu).await {
         namf_client::TransferOutcome::Initiated => Ok((corr, rx)),
         namf_client::TransferOutcome::UeNotReachable => {
             if let Ok(context) = lmf_self().read() {
@@ -1421,6 +1420,125 @@ fn method_after_gnb_leg(
     match method {
         crate::codec_glue::LppMethod::MultiRtt if !gnb_leg_prepared => without_gnb_half,
         m => m,
+    }
+}
+
+/// Ask the serving gNB for its E-CID measurements of the UE of session `corr`
+/// (NRPPa E-CID Measurement Initiation, TS 38.455 §8.2.1), through `amf`.
+async fn request_nrppa_ecid(
+    amf: &namf_client::DiscoveredAmf,
+    target: &str,
+    corr: &str,
+    lmf_id: &str,
+) -> namf_client::TransferOutcome {
+    if let Ok(context) = lmf_self().read() {
+        context.positioning_session_set_nrppa_peer(
+            corr,
+            crate::context::NrppaPeer {
+                amf: amf.clone(),
+                ue_context_id: target.to_string(),
+            },
+        );
+    }
+    match nrppa_downlink::build_ecid_measurement_initiation(NRPPA_UE_MEASUREMENT_ID) {
+        Ok((txn, pdu)) => {
+            let outcome = namf_client::send_n2_nrppa_transfer(amf, target, corr, lmf_id, pdu).await;
+            log::info!(
+                "NRPPa E-CID Measurement Initiation (transaction {txn:?}) toward the serving \
+                 gNB: {outcome:?}"
+            );
+            outcome
+        }
+        Err(e) => {
+            log::warn!("NRPPa E-CID Measurement Initiation not sent: {e}");
+            namf_client::TransferOutcome::Failed(e.to_string())
+        }
+    }
+}
+
+/// The answer to a UE-unaware request that cannot be served without the UE
+/// (#3090; TS 29.572 Table 6.1.7.3-1).
+fn paging_not_allowed(why: &str) -> SbiResponse {
+    problem(
+        403,
+        nlmf::cause::PAGING_NOT_ALLOWED,
+        &format!("UE unaware positioning (ueUnawareInd) is not possible: {why}"),
+    )
+}
+
+/// The answer when the serving gNB refused the only measurement of a request.
+fn gnb_refused(input: &nlmf::InputData) -> SbiResponse {
+    let why = "the serving gNB refused the measurement";
+    if input.ue_unaware() {
+        return paging_not_allowed(why);
+    }
+    problem(500, nlmf::cause::POSITIONING_FAILED, why)
+}
+
+/// Position a UE that may not be sent LPP (#3089, #3090) on the serving gNB's E-CID
+/// measurements alone (TS 23.273 §6.11.2). The caller has checked that the NRPPa
+/// downlink is enabled.
+async fn initiate_network_positioning(
+    input: &nlmf::InputData,
+    amf: &namf_client::DiscoveredAmf,
+    target: &str,
+    lmf_id: &str,
+) -> Result<(String, tokio::sync::oneshot::Receiver<PositioningOutcome>), Box<SbiResponse>> {
+    let qos = positioning_qos_from_input(input);
+    let registered = lmf_self().read().ok().and_then(|context| {
+        let req = context.measurement_request(0, PositioningMethod::Ecid, None, None, qos)?;
+        // No LPP message carries this transaction; it only keeps the index unique.
+        let txn = LPP_TRANSACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (corr, rx) = context.positioning_session_register_for(
+            Some(target.to_string()),
+            input.supi.clone(),
+            txn,
+            req.request_id,
+        );
+        context.positioning_session_set_serving_cell(&corr, input.serving_cell());
+        context.positioning_session_expect_leg(&corr, MeasurementLeg::NrppaEcid);
+        context.positioning_session_withdraw_leg(&corr, MeasurementLeg::Lpp);
+        Some((corr, rx))
+    });
+    let Some((corr, rx)) = registered else {
+        return Err(Box::new(problem(
+            500,
+            nlmf::cause::POSITIONING_FAILED,
+            "Positioning session could not be registered (measurement store exhausted)",
+        )));
+    };
+    let outcome = request_nrppa_ecid(amf, target, &corr, lmf_id).await;
+    if outcome == namf_client::TransferOutcome::Initiated {
+        return Ok((corr, rx));
+    }
+    if let Ok(context) = lmf_self().read() {
+        context.positioning_session_expire(&corr);
+    }
+    if input.ue_unaware() {
+        return Err(Box::new(paging_not_allowed(
+            "the AMF did not take the measurement request to the serving gNB",
+        )));
+    }
+    Err(Box::new(problem(
+        504,
+        nlmf::cause::UNREACHABLE_USER,
+        &format!("The serving gNB could not be asked for its measurements: {outcome:?}"),
+    )))
+}
+
+/// Send one LPP message with a body to the UE in location session `corr`, with the
+/// session's next sequence number (#3091).
+async fn send_lpp(
+    amf: &namf_client::DiscoveredAmf,
+    target: &str,
+    corr: &str,
+    lmf_id: &str,
+    pdu: Vec<u8>,
+) -> namf_client::TransferOutcome {
+    let sequence = lmf_self().read().map_or(0, |c| c.lpp_next_sequence(corr));
+    match codec_glue::with_lpp_sequence(&pdu, sequence) {
+        Ok(pdu) => namf_client::send_n1n2_transfer(amf, target, corr, lmf_id, pdu).await,
+        Err(e) => namf_client::TransferOutcome::Failed(e),
     }
 }
 
@@ -1474,7 +1592,10 @@ async fn request_ue_capabilities(
         return;
     };
     let abandon = |why: &str| {
-        log::warn!("LPP RequestCapabilities to {supi}: {why}; positioning on what is known");
+        log::warn!(
+            "LPP RequestCapabilities to {ue}: {why}; positioning on what is known",
+            ue = log_ue::ue_ref(supi)
+        );
         if let Ok(c) = lmf_self().read() {
             c.capability_exchange_abandon(&corr);
         }
@@ -1484,11 +1605,14 @@ async fn request_ue_capabilities(
             Ok(pdu) => pdu,
             Err(e) => return abandon(&e),
         };
-        let outcome = namf_client::send_n1n2_transfer(amf, target, &corr, lmf_id, pdu).await;
+        let outcome = send_lpp(amf, target, &corr, lmf_id, pdu).await;
         if outcome != namf_client::TransferOutcome::Initiated {
             return abandon(&format!("not delivered ({outcome:?})"));
         }
-        log::info!("LPP RequestCapabilities (transaction {txn}) sent to {supi}");
+        log::info!(
+            "LPP RequestCapabilities (transaction {txn}) sent to {ue}",
+            ue = log_ue::ue_ref(supi)
+        );
     }
     match tokio::time::timeout(wait, rx).await {
         Ok(Ok(())) => {}
@@ -1533,7 +1657,10 @@ async fn slpp_exchange(
 ) -> Option<slpp::Uplink> {
     let tid = slpp::next_transaction();
     let Some((_guard, rx)) = slpp::exchanges().begin(target, tid) else {
-        log::warn!("SLPP: no exchange slot for {target} transaction {tid}");
+        log::warn!(
+            "SLPP: no exchange slot for {ue} transaction {tid}",
+            ue = log_ue::ue_ref(target)
+        );
         return None;
     };
     let corr = session.correlation_id();
@@ -1548,13 +1675,19 @@ async fn slpp_exchange(
         namf_client::send_n1_transfer(amf, target, corr, lmf_id, namf_client::N1Class::Slpp, pdu)
             .await;
     if outcome != namf_client::TransferOutcome::Initiated {
-        log::warn!("SLPP to {target} (transaction {tid}) not delivered: {outcome:?}");
+        log::warn!(
+            "SLPP to {ue} (transaction {tid}) not delivered: {outcome:?}",
+            ue = log_ue::ue_ref(target)
+        );
         return None;
     }
     match tokio::time::timeout_at(deadline, rx).await {
         Ok(Ok(answer)) => Some(answer),
         _ => {
-            log::warn!("SLPP: no answer from {target} on transaction {tid}");
+            log::warn!(
+                "SLPP: no answer from {ue} on transaction {tid}",
+                ue = log_ue::ue_ref(target)
+            );
             None
         }
     }
@@ -1575,7 +1708,10 @@ async fn sl_rtt_range(input: &nlmf::InputData, peer: &str, budget: Duration) -> 
         .or(input.gpsi.as_deref())
         .or(input.pei.as_deref())?;
     if budget.is_zero() {
-        log::warn!("SLPP ranging for {target}: no response-time budget left");
+        log::warn!(
+            "SLPP ranging for {ue}: no response-time budget left",
+            ue = log_ue::ue_ref(target)
+        );
         return None;
     }
     let deadline = tokio::time::Instant::now() + budget;
@@ -1585,17 +1721,24 @@ async fn sl_rtt_range(input: &nlmf::InputData, peer: &str, budget: Duration) -> 
     // is held, and only it yields a range.
     let Some(gpsi) = input.gpsi.as_deref() else {
         log::warn!(
-            "SLPP ranging for {target}: no GPSI in the request, so no Application Layer \
-             ID can be authorised for it (TS 23.586 §4.3.5)"
+            "SLPP ranging for {ue}: no GPSI in the request, so no Application Layer \
+             ID can be authorised for it (TS 23.586 §4.3.5)",
+            ue = log_ue::ue_ref(target)
         );
         return None;
     };
     let Some(ids) = nnef_client::authorised_app_layer_ids(gpsi).await else {
-        log::warn!("SLPP ranging for {target}: its Application Layer IDs could not be read");
+        log::warn!(
+            "SLPP ranging for {ue}: its Application Layer IDs could not be read",
+            ue = log_ue::ue_ref(target)
+        );
         return None;
     };
     if ids.is_empty() {
-        log::warn!("SLPP ranging for {target}: the NEF maps no Application Layer ID to it");
+        log::warn!(
+            "SLPP ranging for {ue}: the NEF maps no Application Layer ID to it",
+            ue = log_ue::ue_ref(target)
+        );
         return None;
     }
     slpp::app_id_bindings().authorise(target, &ids);
@@ -1610,7 +1753,10 @@ async fn sl_rtt_range(input: &nlmf::InputData, peer: &str, budget: Duration) -> 
     // its LCS correlation identifier, and its sequence numbers are deleted when
     // the run ends (TS 38.355 §4.3.2).
     let Some(session) = slpp::SessionGuard::begin(target) else {
-        log::warn!("SLPP ranging for {target}: too many SLPP location sessions are live");
+        log::warn!(
+            "SLPP ranging for {ue}: too many SLPP location sessions are live",
+            ue = log_ue::ue_ref(target)
+        );
         return None;
     };
 
@@ -1629,7 +1775,11 @@ async fn sl_rtt_range(input: &nlmf::InputData, peer: &str, budget: Duration) -> 
             ..
         } => {}
         other => {
-            log::warn!("SLPP ranging for {target}: no UE-assisted SL-RTT capability ({other:?})");
+            log::warn!(
+                "SLPP ranging for {ue}: no UE-assisted SL-RTT capability ({})",
+                other.kind(),
+                ue = log_ue::ue_ref(target)
+            );
             return None;
         }
     }
@@ -1648,15 +1798,20 @@ async fn sl_rtt_range(input: &nlmf::InputData, peer: &str, budget: Duration) -> 
             ..
         } => app_id,
         other => {
-            log::warn!("SLPP ranging for {target}: no SL-RTT report with an ID ({other:?})");
+            log::warn!(
+                "SLPP ranging for {ue}: no SL-RTT report with an ID ({})",
+                other.kind(),
+                ue = log_ue::ue_ref(target)
+            );
             return None;
         }
     };
     let range = slpp::range_for(target, &reporter, peer.as_bytes());
     if range.is_none() {
         log::warn!(
-            "SLPP ranging for {target}: SL-RTT needs both UEs' Rx-Tx (TS 38.305 §8.15.2); \
-             the half measured by {peer} on this UE is not held"
+            "SLPP ranging for {ue}: SL-RTT needs both UEs' Rx-Tx (TS 38.305 §8.15.2); \
+             the half measured by the peer on this UE is not held",
+            ue = log_ue::ue_ref(target)
         );
     }
     range
@@ -1676,7 +1831,8 @@ async fn with_sl_ranging(
     let Some(peer) = sl_ranging_peer(input) else {
         return resp;
     };
-    if resp.status != 200 {
+    // Ranging sends SLPP to the UE, which must not notice this request (#3090).
+    if resp.status != 200 || input.ue_unaware() {
         return resp;
     }
     let Some(distance) = sl_rtt_range(input, peer, budget).await else {
@@ -1719,7 +1875,7 @@ async fn handle_slpp_uplink(
     let corr = lcs_correlation_id.map(str::to_string);
     let answers = slpp_uplink_answers(&ue, lcs_correlation_id, &bytes);
     if !answers.is_empty() {
-        spawn_slpp_downlink(ue, corr, answers);
+        spawn_n1_answers(ue, corr, namf_client::N1Class::Slpp, answers);
     }
     SbiResponse::no_content()
 }
@@ -1740,13 +1896,17 @@ fn slpp_uplink_answers(ue: &str, session: Option<&str>, bytes: &[u8]) -> Vec<Vec
     if let Some(acked) = header.ack_for {
         match slpp::build_ack(acked) {
             Ok(pdu) => answers.push(pdu),
-            Err(e) => log::warn!("SLPP acknowledgement for {ue}: {e}"),
+            Err(e) => log::warn!(
+                "SLPP acknowledgement for {ue}: {e}",
+                ue = log_ue::ue_ref(ue)
+            ),
         }
     }
     if slpp::sequences().is_duplicate(ue, session, header.seq) {
         log::info!(
             "SLPP from {ue}: duplicate sequence number {:?} discarded",
-            header.seq
+            header.seq,
+            ue = log_ue::ue_ref(ue)
         );
         return answers;
     }
@@ -1755,19 +1915,23 @@ fn slpp_uplink_answers(ue: &str, session: Option<&str>, bytes: &[u8]) -> Vec<Vec
             log::warn!(
                 "SLPP from {ue}: {} -- answering Error {:?}",
                 e.detail,
-                e.cause
+                e.cause,
+                ue = log_ue::ue_ref(ue)
             );
             let seq = slpp::sequences().next_sequence(ue, session);
             match slpp::build_error(e.tid, seq, e.cause) {
                 Ok(pdu) => answers.push(pdu),
-                Err(e) => log::warn!("SLPP Error for {ue}: {e}"),
+                Err(e) => log::warn!("SLPP Error for {ue}: {e}", ue = log_ue::ue_ref(ue)),
             }
         }
         Ok(slpp::Uplink::AssistanceRequest { tid }) => {
             let seq = slpp::sequences().next_sequence(ue, session);
             match slpp::build_provide_assistance_data(tid, header.session_id, seq) {
                 Ok(pdu) => answers.push(pdu),
-                Err(e) => log::warn!("SLPP ProvideAssistanceData for {ue}: {e}"),
+                Err(e) => log::warn!(
+                    "SLPP ProvideAssistanceData for {ue}: {e}",
+                    ue = log_ue::ue_ref(ue)
+                ),
             }
         }
         Ok(uplink) => {
@@ -1786,7 +1950,8 @@ fn slpp_uplink_answers(ue: &str, session: Option<&str>, bytes: &[u8]) -> Vec<Vec
             if solicited && app_id.is_some() && !owns_id {
                 log::warn!(
                     "SLPP from {ue}: its applicationLayerID is not one the network maps to \
-                     it (TS 23.586 §4.3.5); its report is not held"
+                     it (TS 23.586 §4.3.5); its report is not held",
+                    ue = log_ue::ue_ref(ue)
                 );
             }
             if let slpp::Uplink::Location {
@@ -1798,24 +1963,37 @@ fn slpp_uplink_answers(ue: &str, session: Option<&str>, bytes: &[u8]) -> Vec<Vec
                 if !halves.is_empty() && owns_id {
                     log::info!(
                         "SLPP SL-RTT report from {ue}: {} peer measurement(s) held",
-                        halves.len()
+                        halves.len(),
+                        ue = log_ue::ue_ref(ue)
                     );
                     slpp::sl_rtt_store().note(app_id, halves);
                 } else if !halves.is_empty() && !solicited {
-                    log::info!("SLPP from {ue}: an unsolicited SL-RTT report is not held");
+                    log::info!(
+                        "SLPP from {ue}: an unsolicited SL-RTT report is not held",
+                        ue = log_ue::ue_ref(ue)
+                    );
                 }
             }
             if !slpp::exchanges().complete(ue, uplink.clone()) {
-                log::info!("SLPP from {ue} answers no waiting transaction: {uplink:?}");
+                log::info!(
+                    "SLPP from {ue} answers no waiting transaction: {}",
+                    uplink.kind(),
+                    ue = log_ue::ue_ref(ue)
+                );
             }
         }
     }
     answers
 }
 
-/// Send SLPP answers to `ue`, in order, on their own task, so the notification
-/// is acknowledged without waiting for the AMF.
-fn spawn_slpp_downlink(ue: String, corr: Option<String>, pdus: Vec<Vec<u8>>) {
+/// Send SLPP or LPP answers to `ue`, in order, on their own task, so the
+/// notification is acknowledged without waiting for the AMF.
+fn spawn_n1_answers(
+    ue: String,
+    corr: Option<String>,
+    class: namf_client::N1Class,
+    pdus: Vec<Vec<u8>>,
+) {
     tokio::spawn(async move {
         // R45 m1 on #2254: the UE's serving AMF, the one its subscription is on.
         let serving = lmf_self().read().ok().and_then(|c| c.amf_for_ue(&ue));
@@ -1824,7 +2002,7 @@ fn spawn_slpp_downlink(ue: String, corr: Option<String>, pdus: Vec<Vec<u8>>) {
             None => match namf_client::discover_amf(None).await {
                 Some(amf) => amf,
                 None => {
-                    log::warn!("SLPP answer to {ue}: no AMF discoverable");
+                    log::warn!("{} answer: no AMF discoverable", class.as_str());
                     return;
                 }
             },
@@ -1834,19 +2012,13 @@ fn spawn_slpp_downlink(ue: String, corr: Option<String>, pdus: Vec<Vec<u8>>) {
             .ok()
             .and_then(|c| c.nf_instance_id())
             .unwrap_or_else(|| "nextgcore-lmf".to_string());
-        let corr = corr.unwrap_or_else(|| format!("slpp-answer-{ue}"));
+        let corr =
+            corr.unwrap_or_else(|| format!("{}-answer-{ue}", class.as_str().to_ascii_lowercase()));
         for pdu in pdus {
-            let outcome = namf_client::send_n1_transfer(
-                &amf,
-                &ue,
-                &corr,
-                &lmf_id,
-                namf_client::N1Class::Slpp,
-                pdu,
-            )
-            .await;
+            let outcome =
+                namf_client::send_n1_transfer(&amf, &ue, &corr, &lmf_id, class, pdu).await;
             if outcome != namf_client::TransferOutcome::Initiated {
-                log::warn!("SLPP answer to {ue} not delivered: {outcome:?}");
+                log::warn!("{} answer not delivered: {outcome:?}", class.as_str());
             }
         }
     });
@@ -1948,6 +2120,24 @@ async fn await_positioning_outcome(
     await_positioning_outcome_within(input, corr, rx, wait_budget(input)).await
 }
 
+/// The answer when no measurement gives a position of a UE that the network does
+/// reach (#3085): the Cell ID position if the request names a serving cell with
+/// configured coordinates, else `error`. An ASSURED request that the cell's radius
+/// does not meet is refused like for any other method.
+fn cell_id_or(input: &nlmf::InputData, error: SbiResponse) -> SbiResponse {
+    let fix = lmf_self()
+        .read()
+        .ok()
+        .and_then(|c| c.cell_id_fix(&input.serving_cell()));
+    match fix {
+        Some(fix) => {
+            log::info!("DetermineLocation: no better method gives a position; answering Cell ID");
+            encode_location_response(input, &fix, 0)
+        }
+        None => error,
+    }
+}
+
 /// [`await_positioning_outcome`] with what is left of the budget (#903 review):
 /// the Multi-RTT gNB-half setup runs before the wait starts, and it counts
 /// against `maxRespTime`.
@@ -1959,11 +2149,15 @@ async fn await_positioning_outcome_within(
 ) -> SbiResponse {
     match tokio::time::timeout(budget, &mut rx).await {
         Ok(Ok(PositioningOutcome::Fix(est))) => encode_location_response(input, &est, 0),
-        Ok(Ok(PositioningOutcome::SolverFailed)) => problem(
-            500,
-            nlmf::cause::POSITIONING_FAILED,
-            "A measurement report was received but no location fix could be solved",
+        Ok(Ok(PositioningOutcome::SolverFailed)) => cell_id_or(
+            input,
+            problem(
+                500,
+                nlmf::cause::POSITIONING_FAILED,
+                "A measurement report was received but no location fix could be solved",
+            ),
         ),
+        Ok(Ok(PositioningOutcome::GnbRefused)) => cell_id_or(input, gnb_refused(input)),
         // Sender dropped (context finalized) — the procedure cannot complete.
         Ok(Err(_)) => problem(
             500,
@@ -1984,12 +2178,16 @@ async fn await_positioning_outcome_within(
             let outcome = if unreachable { None } else { Some(rx.await) };
             match outcome {
                 Some(Ok(PositioningOutcome::Fix(est))) => encode_location_response(input, &est, 0),
-                Some(Ok(PositioningOutcome::SolverFailed)) => problem(
-                    500,
-                    nlmf::cause::POSITIONING_FAILED,
-                    "The measurements received within the response-time budget give no \
-                     location fix",
+                Some(Ok(PositioningOutcome::SolverFailed)) => cell_id_or(
+                    input,
+                    problem(
+                        500,
+                        nlmf::cause::POSITIONING_FAILED,
+                        "The measurements received within the response-time budget give no \
+                         location fix",
+                    ),
                 ),
+                Some(Ok(PositioningOutcome::GnbRefused)) => cell_id_or(input, gnb_refused(input)),
                 Some(Err(_)) => problem(
                     500,
                     nlmf::cause::POSITIONING_FAILED,
@@ -2180,9 +2378,9 @@ async fn handle_determine_location_with(request: &SbiRequest, production: bool) 
     // A5: MO-LR flow — the UE's own LPP PDU is carried in a
     // `binaryDataLppMessage` multipart part referenced by InputData.lppMessage
     // (TS 29.572 §6.1.6.2.2; TS 23.273 §6.11 uplink MO-LR leg). When present,
-    // the positioning measurements are ALREADY in the request, so the LMF
-    // decodes and solves them directly INSTEAD of issuing the network-initiated
-    // 5GC-MT-LR LPP RequestLocationInformation. A dangling reference is a hard
+    // the positioning measurements may ALREADY be in the request, and the LMF
+    // decodes and solves them first. Only when they give no position is the UE
+    // asked, as for any other request (#3092). A dangling reference is a hard
     // error (400 MANDATORY_IE_INCORRECT) — a multipart body must never be
     // accepted while silently ignoring its referenced parts.
     if input.lpp_message.is_some() || input.lpp_message_ext.is_some() {
@@ -2197,10 +2395,14 @@ async fn handle_determine_location_with(request: &SbiRequest, production: bool) 
     // A8 (TS 29.572 §6.1.5.1 EventNotify, TS 23.273 §6.3 deferred 5GC-MT-LR):
     // an `ldrType == PERIODIC` LDR carrying a `periodicEventInfo` and an
     // `hgmlcCallBackURI` additionally starts the EventNotify trigger scheduler
-    // ([`spawn_periodic_ldr`]) — a bounded tokio interval task that runs the
-    // live positioning procedure each tick and POSTs an `EventNotifyDataExt`
+    // ([`PendingLdr::start_reporting`]) — a bounded tokio interval task that runs
+    // the live positioning procedure each tick and POSTs an `EventNotifyDataExt`
     // to the H-GMLC callback. Opt-in by request content; the reg+PDU+ping path
     // never sets ldrType so the default flow is untouched.
+    //
+    // #3088: it is stored now, so that a cancel finds it, and dropped again
+    // unless the answer below is a success: an error means nothing was activated.
+    let mut pending = None;
     if let (Some(ldr_type), Some(ldr_ref)) =
         (input.ldr_type.as_deref(), input.ldr_reference.as_deref())
     {
@@ -2239,7 +2441,18 @@ async fn handle_determine_location_with(request: &SbiRequest, production: bool) 
                 ),
             );
         }
-        let periodic = periodic_reporting_from_input(&input);
+        let periodic = input.periodic_event_info.as_ref().map(periodic_reporting);
+        // TS 29.572 Table 6.1.6.2.2-1: both "shall be present" for PERIODIC.
+        // Without them no report could ever be sent.
+        if ldr_type == nlmf::ldr_type::PERIODIC
+            && (periodic.is_none() || input.hgmlc_call_back_uri.is_none())
+        {
+            return problem(
+                400,
+                nlmf::cause::MANDATORY_IE_MISSING,
+                "ldrType PERIODIC requires periodicEventInfo and hgmlcCallBackURI",
+            );
+        }
         // #2077: the LDR belongs to its verified creator, and an existing one
         // is replaced only by its owner, so no other NF can re-point a UE's
         // deferred location at its own hgmlcCallBackURI.
@@ -2251,7 +2464,7 @@ async fn handle_determine_location_with(request: &SbiRequest, production: bool) 
             Ok(owner) => owner,
             Err(refused) => return *refused,
         };
-        if let Some(refused) = register_owned_ldr_with(
+        match register_owned_ldr_with(
             LdrContext {
                 ldr_reference: ldr_ref.to_string(),
                 ldr_type: ldr_type.to_string(),
@@ -2264,56 +2477,46 @@ async fn handle_determine_location_with(request: &SbiRequest, production: bool) 
             "DetermineLocation",
             production,
         ) {
-            return refused;
-        }
-        // A8: only PERIODIC + periodicEventInfo + a reachable H-GMLC callback +
-        // a target SUPI drives the trigger scheduler. The area- and motion-event
-        // types no longer reach here at all — #103 refuses them above — so what
-        // remains unarmed is `UE_AVAILABLE`, which registers the context only. That
-        // one is left registered rather than refused because its trigger source is a
-        // DIFFERENT NF: TS 23.273 has the AMF report UE reachability, so the LMF
-        // waiting for it is the right shape and the gap is the AMF subscription, not
-        // a missing UE capability. Named here rather than left to be discovered.
-        if ldr_type == nlmf::ldr_type::PERIODIC {
-            match (
-                periodic,
-                input.hgmlc_call_back_uri.as_deref(),
-                input.supi.as_deref(),
-            ) {
-                (Some(params), Some(hgmlc), Some(supi)) => {
-                    spawn_periodic_ldr(
-                        ldr_ref.to_string(),
-                        supi.to_string(),
-                        hgmlc.to_string(),
-                        params,
-                    );
-                }
-                _ => log::info!(
-                    "A8: PERIODIC LDR [{ldr_ref}] not scheduled \
-                     (needs periodicEventInfo + hgmlcCallBackURI + supi)"
-                ),
-            }
+            Ok(ldr) => pending = Some(ldr),
+            Err(refused) => return *refused,
         }
     }
 
+    let response = locate_now(&input).await;
+    // A8: the area- and motion-event types no longer reach here at all — #103
+    // refuses them above — so what has no reports is `UE_AVAILABLE`: the AMF
+    // reports UE reachability (TS 23.273), not the LMF.
+    if let Some(ldr) = pending.filter(|_| (200..=299).contains(&response.status)) {
+        ldr.start_reporting(report_request(&input));
+    }
+    response
+}
+
+/// The answer to a DetermineLocation for `input`: this UE's position, measured
+/// now or a moment ago, or the error.
+async fn locate_now(input: &nlmf::InputData) -> SbiResponse {
     // #3083: a position measured a moment ago may answer; otherwise position the
     // UE now. Only ever this UE's own position.
-    if let Some((fix, age_min)) = position_from_store(&input) {
-        let resp = encode_location_response(&input, &fix, age_min);
-        return with_sl_ranging(&input, resp, wait_budget(&input)).await;
+    if let Some((fix, age_min)) = position_from_store(input) {
+        let resp = encode_location_response(input, &fix, age_min);
+        return with_sl_ranging(input, resp, wait_budget(input)).await;
     }
 
     // A2: the live 5GC-MT-LR procedure — LPP request → Namf N1N2 POST to the
     // serving AMF → bounded wait on THIS session's completion channel.
     let started = std::time::Instant::now();
-    let (corr, rx) = match initiate_positioning(&input).await {
+    let (corr, rx) = match initiate_positioning(input).await {
         Ok(pair) => pair,
+        // Neither the UE nor the gNB may be asked to measure.
+        Err(resp) if !input.lpp_allowed() && !nrppa_downlink::enabled() => {
+            return cell_id_or(input, *resp)
+        }
         Err(resp) => return *resp,
     };
-    let left = wait_budget(&input).saturating_sub(started.elapsed());
-    let resp = await_positioning_outcome_within(&input, corr, rx, left).await;
-    let left = wait_budget(&input).saturating_sub(started.elapsed());
-    with_sl_ranging(&input, resp, left).await
+    let left = wait_budget(input).saturating_sub(started.elapsed());
+    let resp = await_positioning_outcome_within(input, corr, rx, left).await;
+    let left = wait_budget(input).saturating_sub(started.elapsed());
+    with_sl_ranging(input, resp, left).await
 }
 
 /// A5: whether the `DetermineLocation` request body media type is supported.
@@ -2384,6 +2587,15 @@ async fn handle_mo_lr_assistance_data(
     request: &SbiRequest,
     input: &nlmf::InputData,
 ) -> SbiResponse {
+    // #3089: the assistance data is an LPP message.
+    if !input.lpp_allowed() {
+        return problem(
+            500,
+            nlmf::cause::POSITIONING_FAILED,
+            "The UE does not support LPP (ueLcsCap), so no assistance data can be sent to it",
+        );
+    }
+
     // #103 criterion 2 applies here too: assistance data IS a reference location, so
     // with no reference points there is nothing to send.
     let reference = match lmf_self().read() {
@@ -2468,10 +2680,11 @@ async fn handle_mo_lr_assistance_data(
         .and_then(|c| c.nf_instance_id())
         .unwrap_or_else(|| "nextgcore-lmf".to_string());
     let corr = format!("assist-{}", uuid::Uuid::new_v4());
-    match namf_client::send_n1n2_transfer(&amf, target, &corr, &lmf_id, pdu).await {
+    match send_lpp(&amf, target, &corr, &lmf_id, pdu).await {
         namf_client::TransferOutcome::Initiated => {
             log::info!(
-                "MO-LR assistance data delivered: GNSS reference location                  ({lat:.6}, {lon:.6}) ±{spread_m:.0} m on LPP transaction {txn}"
+                "MO-LR assistance data delivered: GNSS reference location, ±{spread_m:.0} m, on \
+                 LPP transaction {txn}"
             );
             SbiResponse::no_content()
         }
@@ -2513,12 +2726,24 @@ async fn handle_mo_lr_lpp(request: &SbiRequest, input: &nlmf::InputData) -> SbiR
                 ),
             );
         };
-        match codec_glue::decode_lpp_provide_report(&bytes) {
-            Ok((rid, mut decoded)) => {
+        match codec_glue::decode_lpp_uplink(&bytes) {
+            Ok((transaction, codec_glue::LppUplink::Location(mut decoded))) => {
                 if txn == 0 {
-                    txn = rid as u8;
+                    txn = transaction.map_or(0, |t| t.transaction_number.0);
                 }
                 cells.append(&mut decoded);
+            }
+            // #3092: any other LPP message is no measurement. Capabilities are
+            // what the method is chosen on below.
+            Ok(_) => {
+                let caps = codec_glue::decode_lpp_provide_capabilities(&bytes);
+                match (caps, input.supi.as_deref(), lmf_self().read()) {
+                    (Some(caps), Some(supi), Ok(context)) => {
+                        log::info!("MO-LR: LPP ProvideCapabilities {:?} stored", caps.class);
+                        context.note_ue_capabilities(supi, &caps);
+                    }
+                    _ => log::info!("MO-LR: an LPP message without measurements is not used"),
+                }
             }
             Err(e) => {
                 return problem(
@@ -2530,12 +2755,11 @@ async fn handle_mo_lr_lpp(request: &SbiRequest, input: &nlmf::InputData) -> SbiR
         }
     }
 
+    // TS 23.273 §6.2 step 5: "If the UE is requesting its own location, the actions
+    // described in clause 6.11 are performed". The messages may spare them, but a
+    // UE that sent no measurement is positioned like any other (#3092).
     if cells.is_empty() {
-        return problem(
-            400,
-            nlmf::cause::MANDATORY_IE_MISSING,
-            "binaryDataLppMessage carries no decodable LPP measurements",
-        );
+        return locate_now(input).await;
     }
 
     // Register a session for the UE-provided measurements, then feed them
@@ -2566,7 +2790,12 @@ async fn handle_mo_lr_lpp(request: &SbiRequest, input: &nlmf::InputData) -> SbiR
     if let Ok(context) = lmf_self().read() {
         context.measurement_report(request_id, cells);
     }
-    await_positioning_outcome(input, corr, rx).await
+    let from_request = await_positioning_outcome(input, corr, rx).await;
+    if from_request.status == 200 {
+        return from_request;
+    }
+    log::info!("MO-LR: the UE's measurements give no position; positioning the UE");
+    locate_now(input).await
 }
 
 // ===========================================================================
@@ -2581,18 +2810,15 @@ async fn handle_mo_lr_lpp(request: &SbiRequest, input: &nlmf::InputData) -> SbiR
 // shutdown (its `AbortHandle` lives in `LmfContext::ldr_tasks`).
 // ===========================================================================
 
-/// Map `InputData.periodicEventInfo` (TS 29.572 `PeriodicEventInfo`) to the
-/// context [`PeriodicReporting`] mirror. `reportingAmount` is clamped to ≥ 1
-/// (yaml minimum) so a scheduler always makes forward progress.
-fn periodic_reporting_from_input(input: &nlmf::InputData) -> Option<PeriodicReporting> {
-    input
-        .periodic_event_info
-        .as_ref()
-        .map(|p| PeriodicReporting {
-            reporting_amount: p.reporting_amount.max(1),
-            reporting_interval_secs: p.reporting_interval,
-            reporting_interval_ms: p.reporting_interval_ms,
-        })
+/// Map a TS 29.572 `PeriodicEventInfo` to the context [`PeriodicReporting`]
+/// mirror. `reportingAmount` is clamped to ≥ 1 (yaml minimum) so a scheduler
+/// always makes forward progress.
+fn periodic_reporting(info: &nlmf::PeriodicEventInfo) -> PeriodicReporting {
+    PeriodicReporting {
+        reporting_amount: info.reporting_amount.max(1),
+        reporting_interval_secs: info.reporting_interval,
+        reporting_interval_ms: info.reporting_interval_ms,
+    }
 }
 
 /// A8: the interval between periodic reports. Prefers `reportingIntervalMs`
@@ -2605,27 +2831,60 @@ fn periodic_report_interval(params: &PeriodicReporting) -> Duration {
     }
 }
 
-/// A8: spawn the EventNotify trigger scheduler for a PERIODIC LDR and register
-/// its `AbortHandle` on the context (keyed by `ldrReference`) so
-/// `cancel-location` / shutdown can stop it. Must be called from within the
-/// tokio runtime (the SBI handler is async).
-fn spawn_periodic_ldr(
-    ldr_reference: String,
-    supi: String,
-    hgmlc_uri: String,
-    params: PeriodicReporting,
-) {
-    let key = ldr_reference.clone();
-    let handle = tokio::spawn(run_periodic_ldr(ldr_reference, supi, hgmlc_uri, params));
-    if let Ok(c) = lmf_self().read() {
-        c.ldr_task_register(&key, handle.abort_handle());
+/// An LDR stored for an activation that is not answered yet (#3088). Dropped
+/// without [`Self::start_reporting`], on an error or when the consumer hangs up,
+/// it is removed and the LDR it replaced is put back.
+struct PendingLdr {
+    activation: Option<crate::context::LdrActivation>,
+    ldr: LdrContext,
+}
+
+impl PendingLdr {
+    /// The activation succeeded: a PERIODIC LDR's reports start (A8), each one a
+    /// positioning for `request` ([`report_request`]). Must be called from within
+    /// the tokio runtime (the SBI handler is async).
+    fn start_reporting(mut self, request: nlmf::InputData) {
+        let Some(activation) = self.activation.take() else {
+            return;
+        };
+        let ldr = &self.ldr;
+        let started = lmf_self().read().is_ok_and(|c| {
+            c.ldr_activate(activation, |number| {
+                let params = ldr.periodic_event_info?;
+                let task = tokio::spawn(run_periodic_ldr(
+                    number,
+                    ldr.ldr_reference.clone(),
+                    request,
+                    ldr.hgmlc_callback_uri.clone()?,
+                    params,
+                ));
+                log::info!(
+                    "A8: periodic EventNotify scheduler started for LDR [{}] \
+                     (amount={}, interval={:?})",
+                    ldr.ldr_reference,
+                    params.reporting_amount,
+                    periodic_report_interval(&params)
+                );
+                Some(task.abort_handle())
+            })
+        });
+        if !started {
+            log::info!(
+                "LDR [{}] was cancelled or replaced during its activation",
+                ldr.ldr_reference
+            );
+        }
     }
-    log::info!(
-        "A8: periodic EventNotify scheduler started for LDR [{key}] \
-         (amount={}, interval={:?})",
-        params.reporting_amount,
-        periodic_report_interval(&params)
-    );
+}
+
+impl Drop for PendingLdr {
+    fn drop(&mut self) {
+        if let Some(activation) = self.activation.take() {
+            if let Ok(c) = lmf_self().read() {
+                c.ldr_abandon(activation);
+            }
+        }
+    }
 }
 
 /// A8: the periodic EventNotify trigger loop (TS 29.572 §6.1.5.1). Emits exactly
@@ -2637,8 +2896,9 @@ fn spawn_periodic_ldr(
 /// final report carries `terminationCause = NORMAL_TERMINATION`. On repeated
 /// GMLC POST failure the LDR is auto-cancelled (no infinite retry).
 async fn run_periodic_ldr(
+    activation: u64,
     ldr_reference: String,
-    supi: String,
+    request: nlmf::InputData,
     hgmlc_uri: String,
     params: PeriodicReporting,
 ) {
@@ -2658,8 +2918,8 @@ async fn run_periodic_ldr(
 
         // Each report runs a fresh positioning procedure (no latest_location
         // shortcut). The per-tick wait never outlasts the reporting period.
-        let fix = run_periodic_positioning(&supi, period).await;
-        let body = build_periodic_event_notify(&ldr_reference, &supi, fix.as_ref(), is_final);
+        let fix = run_periodic_positioning(&request, period).await;
+        let body = build_periodic_event_notify(&ldr_reference, &request, fix.as_ref(), is_final);
 
         if !deliver_event_notify(&hgmlc_uri, &body).await {
             log::warn!(
@@ -2678,24 +2938,47 @@ async fn run_periodic_ldr(
     // Normal completion or auto-cancel: drop the session + task handle WITHOUT
     // self-abort (we are finishing).
     if let Ok(c) = lmf_self().read() {
-        c.ldr_finish(&ldr_reference);
+        c.ldr_finish(&ldr_reference, activation);
     }
 }
 
-/// A8: run the live A2 positioning procedure once for `supi`, returning the
+/// The members of a deferred location `input` that its reports need: whom to
+/// position through which AMF, and how good the result has to be (#3087).
+fn report_request(input: &nlmf::InputData) -> nlmf::InputData {
+    nlmf::InputData {
+        external_client_type: input.external_client_type.clone(),
+        amf_id: input.amf_id.clone(),
+        location_qos: input.location_qos.clone(),
+        supported_gad_shapes: input.supported_gad_shapes.clone(),
+        supi: input.supi.clone(),
+        pei: input.pei.clone(),
+        gpsi: input.gpsi.clone(),
+        ecgi: input.ecgi.clone(),
+        ncgi: input.ncgi.clone(),
+        max_resp_time: input.max_resp_time,
+        ue_lcs_cap: input.ue_lcs_cap.clone(),
+        ue_unaware_ind: input.ue_unaware_ind,
+        ..Default::default()
+    }
+}
+
+/// A8: run the live A2 positioning procedure once for `request`, returning the
 /// measurement-derived fix or `None` (unreachable AMF / timeout / solver
 /// failure). Never fabricates a location. The wait is bounded by `budget` so a
 /// tick cannot outlast its reporting interval; on timeout the session is
 /// expired (nf-context-lock discipline: no lock held across the await).
-async fn run_periodic_positioning(supi: &str, budget: Duration) -> Option<LocationEstimate> {
-    let input = nlmf::InputData {
-        supi: Some(supi.to_string()),
-        ..Default::default()
-    };
-    let (corr, rx) = initiate_positioning(&input).await.ok()?;
-    match tokio::time::timeout(budget, rx).await {
+async fn run_periodic_positioning(
+    request: &nlmf::InputData,
+    budget: Duration,
+) -> Option<LocationEstimate> {
+    let started = std::time::Instant::now();
+    let budget = budget.min(wait_budget(request));
+    let (corr, rx) = initiate_positioning(request).await.ok()?;
+    match tokio::time::timeout(budget.saturating_sub(started.elapsed()), rx).await {
         Ok(Ok(PositioningOutcome::Fix(est))) => Some(est),
-        Ok(Ok(PositioningOutcome::SolverFailed)) | Ok(Err(_)) => None,
+        Ok(Ok(PositioningOutcome::SolverFailed | PositioningOutcome::GnbRefused)) | Ok(Err(_)) => {
+            None
+        }
         Err(_elapsed) => {
             if let Ok(c) = lmf_self().read() {
                 c.positioning_session_expire(&corr);
@@ -2712,22 +2995,18 @@ async fn run_periodic_positioning(supi: &str, budget: Duration) -> Option<Locati
 /// computed) and `positioningDataList` are included; on a per-tick failure the
 /// report carries NO `locationEstimate` (never fabricated). The final report
 /// carries `terminationCause = NORMAL_TERMINATION`.
+///
+/// An `ASSURED` LDR's fix that misses the requested accuracy is discarded, as
+/// for a single request (TS 23.273 §4.1b).
 fn build_periodic_event_notify(
     ldr_reference: &str,
-    supi: &str,
+    request: &nlmf::InputData,
     fix: Option<&LocationEstimate>,
     is_final: bool,
 ) -> nlmf::EventNotifyDataExt {
+    let fix = fix.filter(|est| !is_assured(request) || accuracy_is_met(request, est));
     let serving_lmf_identification = lmf_self().read().ok().and_then(|c| c.nf_instance_id());
-    let location_estimate = fix.map(|est| {
-        nlmf::to_gad(
-            est.latitude,
-            est.longitude,
-            est.horizontal_accuracy,
-            95,
-            nlmf::gad_shape::POINT_UNCERTAINTY_CIRCLE,
-        )
-    });
+    let location_estimate = fix.map(|est| estimate_shape(request, est));
     let positioning_data_list = fix.map(|est| {
         vec![nlmf::PositioningMethodAndUsage {
             method: est
@@ -2742,8 +3021,8 @@ fn build_periodic_event_notify(
         event_notify_data: nlmf::EventNotifyData {
             reported_event_type: nlmf::reported_event_type::PERIODIC_EVENT.to_string(),
             ldr_reference: ldr_reference.to_string(),
-            supi: Some(supi.to_string()),
-            gpsi: None,
+            supi: request.supi.clone(),
+            gpsi: request.gpsi.clone(),
             hgmlc_call_back_uri: None,
             location_estimate,
             // Freshly computed each tick: honest age 0 (omitted when no fix).
@@ -2833,6 +3112,94 @@ fn split_callback_uri(uri: &str) -> Option<(String, u16, String)> {
     Some((host, port, path))
 }
 
+/// The GAD shape for an answer to `input`, one its consumer supports (lmfd-04).
+fn negotiated_shape(input: &nlmf::InputData) -> &'static str {
+    let want_ellipse = input
+        .location_qos
+        .as_ref()
+        .and_then(|q| q.vertical_requested)
+        .unwrap_or(false);
+    nlmf::negotiate_gad_shape(input.supported_gad_shapes.as_deref(), want_ellipse)
+}
+
+/// Whether `input` asks for the UE's height (#3093).
+fn vertical_is_requested(input: &nlmf::InputData) -> bool {
+    input
+        .location_qos
+        .as_ref()
+        .is_some_and(|q| q.vertical_requested == Some(true) || q.v_accuracy.is_some())
+}
+
+/// The `locationEstimate` for an answer to `input`: with the height when it is
+/// requested, known, and the consumer supports a shape that has one (#3093).
+fn estimate_shape(input: &nlmf::InputData, est: &LocationEstimate) -> nlmf::GeographicArea {
+    const CONFIDENCE: u8 = 95;
+    let supports = |shape: &str| {
+        input
+            .supported_gad_shapes
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|s| s == shape))
+    };
+    let point = nlmf::GeographicalCoordinates {
+        lon: est.longitude,
+        lat: est.latitude,
+    };
+    if let (true, Some(altitude)) = (vertical_is_requested(input), est.altitude) {
+        match est.vertical_accuracy {
+            Some(uncertainty_altitude) if supports(nlmf::gad_shape::POINT_ALTITUDE_UNCERTAINTY) => {
+                return nlmf::GeographicArea::PointAltitudeUncertainty {
+                    point,
+                    altitude,
+                    uncertainty_ellipse: nlmf::UncertaintyEllipse {
+                        semi_major: est.horizontal_accuracy,
+                        semi_minor: est.horizontal_accuracy,
+                        orientation_major: 0,
+                    },
+                    uncertainty_altitude,
+                    confidence: CONFIDENCE,
+                    v_confidence: None,
+                };
+            }
+            _ if supports(nlmf::gad_shape::POINT_ALTITUDE) => {
+                return nlmf::GeographicArea::PointAltitude { point, altitude };
+            }
+            _ => {}
+        }
+    }
+    nlmf::to_gad(
+        est.latitude,
+        est.longitude,
+        est.horizontal_accuracy,
+        CONFIDENCE,
+        negotiated_shape(input),
+    )
+}
+
+/// Whether `est` meets the accuracy `input` asks for, if any: the horizontal one,
+/// and the vertical one, which needs a height of known accuracy (TS 23.273 §4.1b,
+/// #3093).
+fn accuracy_is_met(input: &nlmf::InputData, est: &LocationEstimate) -> bool {
+    let qos = input.location_qos.as_ref();
+    let horizontal = qos
+        .and_then(|q| q.h_accuracy)
+        .is_none_or(|want| est.horizontal_accuracy <= want);
+    let vertical = !vertical_is_requested(input)
+        || est.altitude.and(est.vertical_accuracy).is_some_and(|got| {
+            qos.and_then(|q| q.v_accuracy)
+                .is_none_or(|want| got <= want)
+        });
+    horizontal && vertical
+}
+
+/// Whether `input` is of the ASSURED LCS QoS class (TS 23.273 §4.1b).
+fn is_assured(input: &nlmf::InputData) -> bool {
+    input
+        .location_qos
+        .as_ref()
+        .and_then(|q| q.lcs_qos_class.as_deref())
+        .is_some_and(|c| c.eq_ignore_ascii_case(nlmf::lcs_qos_class::ASSURED))
+}
+
 /// Encode the 200 `LocationDataExt` response (TS 29.572 Table 6.1.4.2.2-2)
 /// for a REAL measurement-derived fix: GAD shape negotiation (lmfd-04),
 /// accuracy fulfilment vs the requested QoS and an HONEST
@@ -2842,29 +3209,13 @@ fn encode_location_response(
     est: &LocationEstimate,
     age_minutes: u16,
 ) -> SbiResponse {
-    // lmfd-04: negotiate a GAD shape against supportedGADShapes and GAD-encode
-    // the real fix into a GeographicArea.
-    let want_ellipse = input
-        .location_qos
-        .as_ref()
-        .and_then(|q| q.vertical_requested)
-        .unwrap_or(false);
-    let shape = nlmf::negotiate_gad_shape(input.supported_gad_shapes.as_deref(), want_ellipse);
-    let location_estimate = nlmf::to_gad(
-        est.latitude,
-        est.longitude,
-        est.horizontal_accuracy,
-        95,
-        shape,
-    );
+    let location_estimate = estimate_shape(input, est);
 
-    // Accuracy fulfilment vs the requested horizontal accuracy.
-    let accuracy_fulfilment_indicator = match input.location_qos.as_ref().and_then(|q| q.h_accuracy)
-    {
-        Some(req_acc) if est.horizontal_accuracy > req_acc => {
-            nlmf::accuracy_fulfilment::NOT_FULFILLED
-        }
-        _ => nlmf::accuracy_fulfilment::FULFILLED,
+    let accuracy_met = accuracy_is_met(input, est);
+    let accuracy_fulfilment_indicator = if accuracy_met {
+        nlmf::accuracy_fulfilment::FULFILLED
+    } else {
+        nlmf::accuracy_fulfilment::NOT_FULFILLED
     };
 
     // #104: an ASSURED lcsQosClass whose accuracy is NOT met discards the estimate
@@ -2875,32 +3226,24 @@ fn encode_location_response(
     //
     // The member itself did not exist on `LocationQoS` before, so the class could
     // not even be read.
-    let assured = input
-        .location_qos
-        .as_ref()
-        .and_then(|q| q.lcs_qos_class.as_deref())
-        .is_some_and(|c| c.eq_ignore_ascii_case(nlmf::lcs_qos_class::ASSURED));
-    if assured && accuracy_fulfilment_indicator == nlmf::accuracy_fulfilment::NOT_FULFILLED {
-        let requested = input
-            .location_qos
-            .as_ref()
-            .and_then(|q| q.h_accuracy)
-            .unwrap_or(0.0);
-        log::warn!(
-            "ASSURED lcsQosClass requested {requested} m horizontal accuracy; achieved \
-             {} m — discarding the estimate (TS 29.572 §6.1.6.2.7)",
-            est.horizontal_accuracy
+    if is_assured(input) && !accuracy_met {
+        let metres = |v: Option<f64>| v.map_or("unknown".to_string(), |v| format!("{v:.1} m"));
+        let qos = input.location_qos.as_ref();
+        let why = format!(
+            "ASSURED lcsQosClass: the accuracy could not be met (horizontal: requested {}, \
+             achieved {}; vertical: {}, achieved {}); the estimate is discarded",
+            qos.and_then(|q| q.h_accuracy)
+                .map_or("none".to_string(), |v| format!("{v} m")),
+            metres(Some(est.horizontal_accuracy)),
+            match qos.and_then(|q| q.v_accuracy) {
+                Some(v) => format!("requested {v} m"),
+                None if vertical_is_requested(input) => "requested".to_string(),
+                None => "not requested".to_string(),
+            },
+            metres(est.altitude.and(est.vertical_accuracy)),
         );
-        return problem(
-            500,
-            nlmf::cause::POSITIONING_FAILED,
-            &format!(
-                "ASSURED lcsQosClass: requested horizontal accuracy {requested} m could not be \
-                 met (achieved {} m); the estimate is discarded rather than reported as \
-                 NOT_FULFILLED",
-                est.horizontal_accuracy
-            ),
-        );
+        log::warn!("{why} (TS 29.572 §6.1.6.2.7)");
+        return problem(500, nlmf::cause::POSITIONING_FAILED, &why);
     }
 
     // #104: velocity, when asked for AND derivable (`velocity_estimate` was
@@ -2912,7 +3255,9 @@ fn encode_location_response(
     // basis for a velocity. When there is no previous fix the member is omitted
     // rather than sent as zero — a stationary UE and an unknown velocity are not
     // the same claim.
-    let velocity_requested = input.velocity_is_requested();
+    // A Cell ID position is the cell's: it does not move with the UE (#3085).
+    let velocity_requested = input.velocity_is_requested()
+        && est.method_used.as_deref() != Some(nlmf::positioning_method::CELLID);
     let velocity_estimate = velocity_requested
         .then(|| {
             // The fix BEFORE the one being reported. `last_location` is the
@@ -2982,12 +3327,12 @@ fn encode_location_response(
 
 /// #2077: register `ldr` unless an LDR with its reference exists and belongs to
 /// another NF instance than the caller's verified one (or, under production,
-/// to nobody). `Some` is the `403` to send; nothing changed.
+/// to nobody). `Err` is the `403` to send; nothing changed.
 fn register_owned_ldr(
     ldr: LdrContext,
     request: &SbiRequest,
     operation: &str,
-) -> Option<SbiResponse> {
+) -> Result<PendingLdr, Box<SbiResponse>> {
     register_owned_ldr_with(ldr, request, operation, owner_binding::identity_required())
 }
 
@@ -2997,25 +3342,30 @@ fn register_owned_ldr_with(
     request: &SbiRequest,
     operation: &str,
     production: bool,
-) -> Option<SbiResponse> {
-    let reference = ldr.ldr_reference.clone();
+) -> Result<PendingLdr, Box<SbiResponse>> {
     let result = match lmf_self().read() {
-        Ok(c) => c.register_ldr_unless(ldr, |owner| {
+        Ok(c) => c.register_ldr_unless(ldr.clone(), |owner| {
             owner_binding::refuse_non_owner_with(owner, request, operation, production)
         }),
         Err(_) => Err(None),
     };
     match result {
-        Ok(()) => None,
+        Ok(activation) => Ok(PendingLdr {
+            activation: Some(activation),
+            ldr,
+        }),
         Err(Some(refused)) => {
-            log::debug!("{operation} of LDR [{reference}] refused: not its owner");
-            Some(refused)
+            log::debug!(
+                "{operation} of LDR [{}] refused: not its owner",
+                ldr.ldr_reference
+            );
+            Err(Box::new(refused))
         }
-        Err(None) => Some(problem(
+        Err(None) => Err(Box::new(problem(
             500,
             nlmf::cause::UNSPECIFIED,
             "the LDR store is unavailable",
-        )),
+        ))),
     }
 }
 
@@ -3083,8 +3433,9 @@ async fn handle_cancel_location(request: &SbiRequest) -> SbiResponse {
 /// POST /nlmf-loc/v1/location-context-transfer (TS 29.572 §6.1.4.5).
 ///
 /// Transfers an LDR context from an old AMF to this LMF after AMF relocation.
-/// Validates `eventReportMessage.eventClass`; registers the LDR context.
-/// Returns 204 on success, 403 on unrecognized event class.
+/// Validates `eventReportMessage.eventClass`, registers the LDR context and
+/// goes on with its reports. Returns 204 on success, 403 on an unrecognized
+/// event class or a type of LDR whose reports cannot go on here.
 async fn handle_location_context_transfer(request: &SbiRequest) -> SbiResponse {
     let body = match &request.http.content {
         Some(c) => c,
@@ -3126,15 +3477,31 @@ async fn handle_location_context_transfer(request: &SbiRequest) -> SbiResponse {
         }
     }
 
-    // #104: restore the periodic parameters from the transferred context, and
-    // RE-ARM the scheduler.
-    //
-    // `periodic_event_info` was hardcoded `None` here, so a relocated PERIODIC
-    // deferred LDR was stored as a record whose trigger never restarted: periodic
-    // reporting stopped silently at AMF relocation, which is a routine mobility
-    // event. The record's presence made it look live.
-    let periodic = periodic_reporting_from_event_content(&data.event_report_message.event_content);
-    let is_periodic = data.ldr_type.eq_ignore_ascii_case("PERIODIC");
+    // #104, #3086: the reporting goes on here with the deferred location
+    // parameters of the context, or the transfer is refused: after a 204 the
+    // old LMF stops and nobody would report. The event report message has none
+    // of them (TS 29.572 §5.2.2.5.2), so it is not searched, whatever its class.
+    if data.ldr_type != nlmf::ldr_type::PERIODIC {
+        return problem(
+            403,
+            nlmf::cause::LOCATION_TRANSFER_NOT_SUPPORTED,
+            "Only PERIODIC deferred location can continue at this LMF",
+        );
+    }
+    let Some(periodic) = data.periodic_event_info.as_ref().map(periodic_reporting) else {
+        return problem(
+            400,
+            nlmf::cause::MANDATORY_IE_MISSING,
+            "ldrType PERIODIC requires periodicEventInfo",
+        );
+    };
+    if data.supi.is_none() && data.gpsi.is_none() {
+        return problem(
+            400,
+            nlmf::cause::MANDATORY_IE_MISSING,
+            "LocContextData carries no target UE identity (supi or gpsi)",
+        );
+    }
 
     // #2077 (R31 M1 on #2094): an LDR context is transferred by the OLD LMF
     // (TS 29.572 §5.2.2.5.2 "the NF service consumer (e.g. the old LMF)";
@@ -3165,86 +3532,38 @@ async fn handle_location_context_transfer(request: &SbiRequest) -> SbiResponse {
             );
         }
     }
-    if let Some(refused) = register_owned_ldr(
+    let pending = match register_owned_ldr(
         LdrContext {
             ldr_reference: data.ldr_reference.clone(),
             ldr_type: data.ldr_type.clone(),
             hgmlc_callback_uri: Some(data.hgmlc_call_back_uri.clone()),
             supi: data.supi.clone(),
-            periodic_event_info: periodic,
+            periodic_event_info: Some(periodic),
             owner,
         },
         request,
         "LocationContextTransfer",
     ) {
-        return refused;
-    }
-
-    match (is_periodic, periodic, data.supi.as_deref()) {
-        (true, Some(params), Some(supi)) => {
-            spawn_periodic_ldr(
-                data.ldr_reference.clone(),
-                supi.to_string(),
-                data.hgmlc_call_back_uri.clone(),
-                params,
-            );
-            log::info!(
-                "A8/#104: periodic reporting RE-ARMED for transferred LDR [{}]",
-                data.ldr_reference
-            );
-        }
-        // A PERIODIC LDR we cannot re-arm is the case the old code produced for
-        // every transfer. It is stored either way -- cancel-location must still
-        // find it -- but the operator is told reporting will not resume, and why,
-        // rather than being left with a record that looks live.
-        (true, None, _) => log::warn!(
-            "transferred PERIODIC LDR [{}] carries no periodicEventInfo in \
-             eventReportMessage.eventContent: reporting canNOT resume at this LMF. The source \
-             LMF must include reportingAmount/reportingInterval for the trigger to be re-armed.",
-            data.ldr_reference
-        ),
-        (true, Some(_), None) => log::warn!(
-            "transferred PERIODIC LDR [{}] carries no supi: reporting cannot resume (the \
-             EventNotify needs a UE identity to report about)",
-            data.ldr_reference
-        ),
-        (false, _, _) => {}
-    }
+        Ok(ldr) => ldr,
+        Err(refused) => return *refused,
+    };
+    pending.start_reporting(transferred_request(data));
 
     SbiResponse::no_content()
 }
 
-/// Recover `PeriodicEventInfo` from a transferred `eventReportMessage.eventContent`
-/// (#104).
-///
-/// `eventContent` is a passthrough `serde_json::Value` in this tree, so the
-/// parameters are looked for under `periodicEventInfo`, at the top level or nested
-/// one level down (a source LMF may wrap them in the event body). The member names
-/// are the vendored `PeriodicEventInfo` ones: `reportingAmount` and
-/// `reportingInterval` are required there, `reportingIntervalMs` optional.
-///
-/// `None` when they are absent, which the caller reports rather than papering over
-/// with a default cadence — inventing an interval would make this LMF report at a
-/// rate the requester never asked for.
-fn periodic_reporting_from_event_content(content: &serde_json::Value) -> Option<PeriodicReporting> {
-    let info = content.get("periodicEventInfo").or_else(|| {
-        content
-            .as_object()?
-            .values()
-            .find_map(|v| v.get("periodicEventInfo"))
-    })?;
-    let amount = info.get("reportingAmount")?.as_u64()? as u32;
-    let interval = info.get("reportingInterval")?.as_u64()? as u32;
-    Some(PeriodicReporting {
-        // Clamped to >= 1 for the same reason `periodic_reporting_from_input`
-        // clamps: a scheduler must make forward progress.
-        reporting_amount: amount.max(1),
-        reporting_interval_secs: interval,
-        reporting_interval_ms: info
-            .get("reportingIntervalMs")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32),
-    })
+/// What the reports of a transferred LDR need ([`report_request`]).
+fn transferred_request(data: nlmf::LocContextData) -> nlmf::InputData {
+    nlmf::InputData {
+        amf_id: Some(data.amf_id),
+        location_qos: data.location_qos,
+        supported_gad_shapes: data.supported_gad_shapes,
+        supi: data.supi,
+        gpsi: data.gpsi,
+        ecgi: data.ecgi,
+        ncgi: data.ncgi,
+        ..Default::default()
+    }
 }
 
 /// POST /nlmf-loc/v1/measure-location (TS 29.572 §6.1.4.6).
@@ -3321,7 +3640,10 @@ async fn handle_configure_up(request: &SbiRequest) -> SbiResponse {
     // fabricated success with no way to detect the divergence.
     match lmf_self().read().ok().and_then(|c| c.up_config_store(data)) {
         Some(key) => {
-            log::info!("UP location configuration stored for {key}");
+            log::info!(
+                "UP location configuration stored for {}",
+                log_ue::ue_ref(&key)
+            );
             SbiResponse::no_content()
         }
         None => problem(
@@ -3891,9 +4213,10 @@ async fn send_nrppa_error_indication(lcs_correlation_id: Option<&str>, pdu: Vec<
 ///
 /// Fail-closed: an unknown correlation → **404** `LOCATION_SESSION_UNKNOWN` (no
 /// global ingest, no session mutation); a missing/dangling binary part → **400**
-/// `MANDATORY_IE_MISSING`. An undecodable or empty LPP body for a KNOWN session
-/// completes it as SolverFailed so the DetermineLocation leg returns 500
-/// `POSITIONING_FAILED` (never a fabricated fix).
+/// `MANDATORY_IE_MISSING`. A `ProvideLocationInformation` without a usable
+/// measurement completes a KNOWN session as SolverFailed, so the DetermineLocation
+/// leg returns 500 `POSITIONING_FAILED` (never a fabricated fix). Every other
+/// message leaves the session waiting (#3099, [`lpp_uplink_answers`]).
 ///
 /// #1518: reached only on a token a subscription holds, and `owner` is that
 /// subscription. A report acts only for its UE: a session, capability exchange or
@@ -3952,16 +4275,61 @@ async fn handle_n1_message_notify(
         return handle_slpp_uplink(owner, lcs_correlation_id, lpp_bytes).await;
     }
 
+    // #3091: the acknowledgement comes first, and is sent for a repeated message
+    // and one no session waits for as well (TS 37.355 §4.3.3.1: "for each received
+    // LPP message that requested an acknowledgement including any duplicate(s)").
+    let transport = codec_glue::decode_lpp_transport(&lpp_bytes);
+    let mut pdus = Vec::new();
+    if let Some(acked) = transport.acknowledge {
+        match codec_glue::build_lpp_ack(acked) {
+            Ok(pdu) => pdus.push(pdu),
+            Err(e) => log::warn!("LPP acknowledgement not sent: {e}"),
+        }
+    }
+    let (response, answers) =
+        handle_lpp_uplink(owner, lcs_correlation_id, &lpp_bytes, transport.sequence);
+    pdus.extend(answers);
+    if let (Some(ue), false) = (owner.ue_context_id.clone(), pdus.is_empty()) {
+        let corr = lcs_correlation_id.map(str::to_string);
+        spawn_n1_answers(ue, corr, namf_client::N1Class::Lpp, pdus);
+    }
+    response
+}
+
+/// Act on an uplink LPP message, with sequence number `sequence`, for the
+/// Capability Transfer or the positioning session it belongs to. Returns the
+/// answer to the notification and the LPP messages to send to the UE.
+fn handle_lpp_uplink(
+    owner: &context::NotifyOwner,
+    lcs_correlation_id: Option<&str>,
+    lpp_bytes: &[u8],
+    sequence: Option<u8>,
+) -> (SbiResponse, Vec<Vec<u8>>) {
     // Decode the uplink LPP; keep the result so its transactionID can seed the
     // correlation fallback.
-    let decoded = codec_glue::decode_lpp_provide_report(&lpp_bytes);
+    let decoded = codec_glue::decode_lpp_provide_report(lpp_bytes);
     let lpp_txn = decoded.as_ref().ok().map(|(rid, _)| *rid as u8);
+
+    // #3091: a repeat of the session's last message is discarded (TS 37.355
+    // §4.3.2). It has been acknowledged again.
+    if let Some(session) = resolve_notify_info(lcs_correlation_id, lpp_txn, owner) {
+        let repeated = lmf_self()
+            .read()
+            .is_ok_and(|c| c.lpp_is_duplicate(&session.lcs_correlation_id, sequence));
+        if repeated {
+            log::info!(
+                "LPP in request {}: sequence number {sequence:?} repeated; discarded",
+                session.request_id
+            );
+            return (SbiResponse::no_content(), Vec::new());
+        }
+    }
 
     // #998: an LPP Abort or Error on a RequestCapabilities transaction ends that
     // Capability Transfer at once (TS 37.355 §5.4), rather than letting the
     // positioning request wait out its capability wait. The UE is backed off as
     // for no answer. On any other transaction it is the location request's.
-    if let Some((txn, what)) = codec_glue::decode_lpp_abort_or_error(&lpp_bytes) {
+    if let Some((txn, what)) = codec_glue::decode_lpp_abort_or_error(lpp_bytes) {
         let exchange = lmf_self().read().ok().and_then(|c| {
             c.capability_exchange_on(lcs_correlation_id, txn)
                 .filter(|corr| {
@@ -3976,7 +4344,7 @@ async fn handle_n1_message_notify(
             if let Ok(c) = lmf_self().read() {
                 c.capability_exchange_abandon(&corr);
             }
-            return SbiResponse::no_content();
+            return (SbiResponse::no_content(), Vec::new());
         }
     }
 
@@ -3988,7 +4356,7 @@ async fn handle_n1_message_notify(
     // the lcsCorrelationId that request was sent with, else by its LPP
     // transaction (TS 37.355 §5.1.1). An unsolicited one (§5.1.2) is filed
     // against the positioning session's UE, as before.
-    if let Some(caps) = codec_glue::decode_lpp_provide_capabilities(&lpp_bytes) {
+    if let Some(caps) = codec_glue::decode_lpp_provide_capabilities(lpp_bytes) {
         let mine = |supi: &String| owner.serves(Some(supi));
         let supi = lmf_self()
             .read()
@@ -4007,10 +4375,11 @@ async fn handle_n1_message_notify(
             Some(supi) => {
                 if let Ok(context) = lmf_self().read() {
                     log::info!(
-                        "LPP ProvideCapabilities from {supi}: {:?}, E-CID {:?}, NR {:?}",
+                        "LPP ProvideCapabilities from {ue}: {:?}, E-CID {:?}, NR {:?}",
                         caps.class,
                         caps.ecid,
-                        caps.nr
+                        caps.nr,
+                        ue = log_ue::ue_ref(&supi)
                     );
                     context.note_ue_capabilities(&supi, &caps);
                 }
@@ -4023,34 +4392,93 @@ async fn handle_n1_message_notify(
         // #907 review: a capability report is not a measurement report. Counted
         // as the session's LPP leg, an unsolicited one completed the session as a
         // 500 and the real report then found no session (404).
-        return SbiResponse::no_content();
+        return (SbiResponse::no_content(), Vec::new());
     }
 
-    let Some(request_id) = resolve_notify_session(lcs_correlation_id, lpp_txn, owner) else {
+    let Some(session) = resolve_notify_info(lcs_correlation_id, lpp_txn, owner) else {
         log::warn!(
             "N1MessageNotify with no matching positioning session \
              (lcsCorrelationId={lcs_correlation_id:?}, lppTxn={lpp_txn:?}); dropped"
         );
-        return problem(
+        let refusal = problem(
             404,
             nlmf::cause::LOCATION_SESSION_UNKNOWN,
             "No pending positioning session matches the notification (lcsCorrelationId / LPP transaction)",
         );
+        return (refusal, Vec::new());
     };
 
-    let cells = match decoded {
-        Ok((_txn, cells)) => cells,
-        Err(e) => {
-            log::warn!(
-                "N1MessageNotify LPP decode failed for session (request_id {request_id}): {e}"
-            );
-            Vec::new()
+    let answers = lpp_uplink_answers(&session, lpp_bytes);
+    (SbiResponse::no_content(), answers)
+}
+
+/// Act on one uplink LPP message of positioning session `session` (#3099) and
+/// return the LPP messages that answer it.
+///
+/// Only a `ProvideLocationInformation`, or an `Abort` or `Error` on the
+/// transaction of the location request, ends the wait for the UE. TS 37.355
+/// §4.2: "Either endpoint may instigate further transactions by sending
+/// additional LPP messages", so a `RequestAssistanceData` is answered and the
+/// session goes on. A message that does not decode gets an LPP `Error` and is
+/// discarded (§5.4.3), and one without a body is an acknowledgement (§4.3.3).
+fn lpp_uplink_answers(session: &context::PositioningSessionInfo, bytes: &[u8]) -> Vec<Vec<u8>> {
+    use codec_glue::LppUplink;
+    let request_id = session.request_id;
+    let report = |cells: Vec<CellMeasurement>| {
+        if let Ok(context) = lmf_self().read() {
+            context.measurement_leg_report(request_id, MeasurementLeg::Lpp, cells);
         }
     };
-    if let Ok(context) = lmf_self().read() {
-        context.measurement_leg_report(request_id, MeasurementLeg::Lpp, cells);
+    let answer = match codec_glue::decode_lpp_uplink(bytes) {
+        Err(e) => {
+            log::warn!("LPP for request {request_id}: {e}; answering Error");
+            codec_glue::build_lpp_error(None, codec_glue::LPP_ERROR_MESSAGE_BODY)
+        }
+        Ok((_, LppUplink::Location(cells))) => {
+            report(cells);
+            return Vec::new();
+        }
+        Ok((transaction, LppUplink::Ended(what))) => {
+            let number = transaction.map(|t| t.transaction_number.0);
+            if number == Some(session.lpp_transaction) {
+                log::warn!("LPP {what} on the location request {request_id}: the UE reports none");
+                report(Vec::new());
+            } else {
+                log::info!("LPP {what} on transaction {number:?} of request {request_id}");
+            }
+            return Vec::new();
+        }
+        Ok((_, LppUplink::NoBody)) => return Vec::new(),
+        Ok((transaction, LppUplink::AssistanceRequest(asked))) => {
+            let (reference, dl_prs) = lmf_self().read().map_or((None, None), |c| {
+                (
+                    c.reference_centroid(),
+                    c.positioning_session_dl_prs_assistance(&session.lcs_correlation_id),
+                )
+            });
+            log::info!("LPP RequestAssistanceData in request {request_id}: answering");
+            codec_glue::build_lpp_assistance_answer(
+                transaction,
+                asked.as_deref(),
+                reference,
+                dl_prs.as_ref(),
+            )
+        }
+        Ok((transaction, LppUplink::Unexpected(what))) => {
+            log::warn!("LPP {what} from the UE in request {request_id}: answering Error");
+            codec_glue::build_lpp_error(transaction, codec_glue::LPP_ERROR_UNDEFINED)
+        }
+    };
+    let sequence = lmf_self()
+        .read()
+        .map_or(0, |c| c.lpp_next_sequence(&session.lcs_correlation_id));
+    match answer.and_then(|pdu| codec_glue::with_lpp_sequence(&pdu, sequence)) {
+        Ok(pdu) => vec![pdu],
+        Err(e) => {
+            log::warn!("LPP answer in request {request_id}: {e}");
+            Vec::new()
+        }
     }
-    SbiResponse::no_content()
 }
 
 /// Callback: `POST /nlmf-loc/v1/notify/n2-info-notify/{token}` — Namf_Communication N2InfoNotify
@@ -4146,6 +4574,22 @@ async fn handle_n2_info_notify(request: &SbiRequest, owner: &context::NotifyOwne
             "No pending positioning session matches the notification's lcsCorrelationId",
         );
     };
+
+    // #3090: a refusal ends a session that waits for the gNB alone, and its caller
+    // is told so.
+    let refused = matches!(
+        crate::nrppa_positioning::header(&nrppa_bytes),
+        Some((crate::nrppa_positioning::Kind::Unsuccessful, ..))
+    );
+    if let (true, Some(corr)) = (refused, lcs_correlation_id) {
+        let ended = lmf_self()
+            .read()
+            .is_ok_and(|c| c.positioning_session_refused_by_gnb(corr));
+        if ended {
+            log::warn!("The serving gNB refused the measurement of request {request_id}");
+            return SbiResponse::no_content();
+        }
+    }
 
     // Correlation is by lcsCorrelationId, so the embedded lmf-UE-Measurement-ID
     // is not consulted for routing (only the measurements are used). TS 38.455 §10
@@ -5073,6 +5517,118 @@ mod tests {
         assert_eq!(v["locationEstimate"]["shape"], "POINT_UNCERTAINTY_ELLIPSE");
     }
 
+    /// #3093, TS 23.273 §4.1b: a vertical request is met only by a height of known
+    /// accuracy. The height is sent in a shape that the consumer supports.
+    #[test]
+    fn a_vertical_request_needs_a_height_3093() {
+        let answer = |qos: &str, shapes: &str, height: Option<f64>, v_acc: Option<f64>| {
+            let input: nlmf::InputData = serde_json::from_str(&format!(
+                r#"{{"supi":"imsi-001010000030930","locationQoS":{{"hAccuracy":100{qos}}},
+                    "supportedGADShapes":[{shapes}"POINT_UNCERTAINTY_CIRCLE"]}}"#
+            ))
+            .unwrap();
+            let est = LocationEstimate {
+                latitude: 40.1,
+                longitude: -74.5,
+                altitude: height,
+                horizontal_accuracy: 40.0,
+                vertical_accuracy: v_acc,
+                ..Default::default()
+            };
+            encode_location_response(&input, &est, 0)
+        };
+        let both = r#""POINT_ALTITUDE","POINT_ALTITUDE_UNCERTAINTY","#;
+        const MET: &str = "REQUESTED_ACCURACY_FULFILLED";
+        const NOT: &str = "REQUESTED_ACCURACY_NOT_FULFILLED";
+        for (qos, shapes, height, v_acc, met, shape) in [
+            (
+                "",
+                both,
+                Some(12.0),
+                Some(3.0),
+                MET,
+                "POINT_UNCERTAINTY_CIRCLE",
+            ),
+            (
+                r#","vAccuracy":5"#,
+                both,
+                None,
+                None,
+                NOT,
+                "POINT_UNCERTAINTY_CIRCLE",
+            ),
+            (
+                r#","verticalRequested":true"#,
+                both,
+                None,
+                None,
+                NOT,
+                "POINT_UNCERTAINTY_CIRCLE",
+            ),
+            (
+                r#","verticalRequested":false"#,
+                both,
+                None,
+                None,
+                MET,
+                "POINT_UNCERTAINTY_CIRCLE",
+            ),
+            (
+                r#","vAccuracy":5"#,
+                both,
+                Some(12.0),
+                None,
+                NOT,
+                "POINT_ALTITUDE",
+            ),
+            (
+                r#","vAccuracy":5"#,
+                both,
+                Some(12.0),
+                Some(9.0),
+                NOT,
+                "POINT_ALTITUDE_UNCERTAINTY",
+            ),
+            (
+                r#","vAccuracy":5"#,
+                both,
+                Some(12.0),
+                Some(3.0),
+                MET,
+                "POINT_ALTITUDE_UNCERTAINTY",
+            ),
+            (
+                r#","verticalRequested":true"#,
+                both,
+                Some(12.0),
+                Some(9.0),
+                MET,
+                "POINT_ALTITUDE_UNCERTAINTY",
+            ),
+            (
+                r#","vAccuracy":5"#,
+                "",
+                Some(12.0),
+                Some(3.0),
+                MET,
+                "POINT_UNCERTAINTY_CIRCLE",
+            ),
+        ] {
+            let what = format!("{qos} {shapes} {height:?} {v_acc:?}");
+            let resp = answer(qos, shapes, height, v_acc);
+            assert_eq!(resp.status, 200, "{what}");
+            let body = body_json(&resp);
+            assert_eq!(body["accuracyFulfilmentIndicator"], met, "{what}");
+            assert_eq!(body["locationEstimate"]["shape"], shape, "{what}");
+            if shape.starts_with("POINT_ALTITUDE") {
+                assert_eq!(body["locationEstimate"]["altitude"], 12.0, "{what}");
+            }
+            let assured = format!(r#"{qos},"lcsQosClass":"ASSURED""#);
+            let resp = answer(&assured, shapes, height, v_acc);
+            assert_eq!(resp.status, if met == MET { 200 } else { 500 }, "{what}");
+        }
+    }
+
     // -- lmfd-03 + lmfd-10: ecgi/ncgi exclusion -> 400 ProblemDetails --------
     #[tokio::test]
     async fn test_determine_location_ecgi_ncgi_exclusion_400() {
@@ -5646,6 +6202,8 @@ mod tests {
             "ldrType": "PERIODIC",
             "hgmlcCallBackURI": "http://gmlc/ctx-cb",
             "ldrReference": "aa01",
+            "supi": "imsi-001010000002157",
+            "periodicEventInfo": { "reportingAmount": 5, "reportingInterval": 60 },
             "eventReportMessage": { "eventClass": "SUPPLEMENTARY_SERVICES", "eventContent": {} }
         }"#;
         let req = from_lmf_2157(
@@ -5685,14 +6243,19 @@ mod tests {
     async fn test_cancel_location_lifecycle() {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         // Seed an LDR session directly.
-        lmf_self().read().unwrap().register_ldr(LdrContext {
+        let ldr = LdrContext {
             ldr_reference: "bb01".to_string(),
             ldr_type: "UE_AVAILABLE".to_string(),
             hgmlc_callback_uri: Some("http://gmlc/cb".to_string()),
             supi: None,
             periodic_event_info: None,
             owner: Some(PEER_2157.to_string()),
-        });
+        };
+        lmf_self()
+            .read()
+            .unwrap()
+            .register_ldr_unless(ldr, |_| None::<()>)
+            .expect("stored");
 
         // First cancel, by the LDR's owner -> 204.
         let body = r#"{"hgmlcCallBackURI":"http://gmlc/cb","ldrReference":"bb01"}"#;
@@ -5718,7 +6281,8 @@ mod tests {
     fn transfer_2077(reference: &str, callback: &str) -> SbiRequest {
         let body = serde_json::json!({
             "amfId": "amf-01",
-            "ldrType": "UE_AVAILABLE",
+            "ldrType": "PERIODIC",
+            "periodicEventInfo": { "reportingAmount": 5, "reportingInterval": 60 },
             "hgmlcCallBackURI": callback,
             "ldrReference": reference,
             "supi": "imsi-001010000002077",
@@ -6550,11 +7114,10 @@ mod tests {
             "hgmlcCallBackURI": "http://gmlc/event-notify",
             "ldrReference": "ldr-transfer-1",
             "supi": "imsi-001010000000090",
+            "periodicEventInfo": {"reportingAmount": 5, "reportingInterval": 60},
             "eventReportMessage": {
                 "eventClass": "SUPPLEMENTARY_SERVICES",
-                "eventContent": {
-                    "periodicEventInfo": {"reportingAmount": 5, "reportingInterval": 60}
-                }
+                "eventContent": {"contentId": "event-report"}
             }
         })
         .to_string();
@@ -6600,46 +7163,93 @@ mod tests {
         }
     }
 
-    /// #104: a transferred PERIODIC LDR with NO periodicEventInfo is still stored
-    /// (cancel-location must find it) but is not armed, and no cadence is invented.
-    /// The honest half of the same change.
-    #[tokio::test]
-    async fn test_context_transfer_without_periodic_info_does_not_invent_a_cadence() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-        lmf_context_init(1024);
-
-        let body = serde_json::json!({
-            "amfId": "amf-1",
+    /// #3086: the reports of a transferred LDR use the AMF, cell, QoS and shapes
+    /// of the context, under the member names of TS 29.572 `LocContextData`.
+    #[test]
+    fn transferred_reports_keep_the_context_3086() {
+        let data = serde_json::from_value(serde_json::json!({
+            "amfId": "amf-b",
             "ldrType": "PERIODIC",
             "hgmlcCallBackURI": "http://gmlc/event-notify",
-            "ldrReference": "ldr-transfer-2",
-            "supi": "imsi-001010000000091",
-            "eventReportMessage": {"eventClass": "SUPPLEMENTARY_SERVICES", "eventContent": {}}
-        })
-        .to_string();
-        let req = from_lmf_2157(
-            SbiRequest::post("/nlmf-loc/v1/location-context-transfer")
-                .with_body(body, "application/json"),
+            "ldrReference": "r",
+            "supi": "imsi-1",
+            "locationQoS": {"hAccuracy": 5.0},
+            "supportedGADShapes": ["POINT"],
+            "ncgi": { "plmnId": { "mcc": "001", "mnc": "01" }, "nrCellId": "000003086" },
+            "eventReportMessage": {"eventClass": "DUMMY", "eventContent": {"contentId": "x"}}
+        }))
+        .unwrap();
+        let request = transferred_request(data);
+        assert_eq!(request.amf_id.as_deref(), Some("amf-b"));
+        assert_eq!(request.supi.as_deref(), Some("imsi-1"));
+        assert_eq!(request.serving_cell(), "nr-001-01-000003086");
+        assert_eq!(
+            positioning_qos_from_input(&request),
+            PositioningQos::HighAccuracy
         );
-        assert_eq!(lmf_sbi_request_handler(req).await.status, 204);
+        assert_eq!(negotiated_shape(&request), "POINT");
+    }
 
-        let stored = lmf_self()
-            .read()
-            .ok()
-            .and_then(|c| c.ldr_find("ldr-transfer-2"))
-            .expect("the LDR is still registered so cancel-location can find it");
-        assert!(
-            stored.periodic_event_info.is_none(),
-            "no cadence may be invented when the source LMF sent none"
-        );
-        assert!(
-            !lmf_self()
-                .read()
-                .ok()
-                .map(|c| c.ldr_task_is_running("ldr-transfer-2"))
-                .unwrap_or(false),
-            "nothing to arm without parameters"
-        );
+    /// #3086: a transfer whose reporting could not go on here is refused and
+    /// stores nothing: a type that needs events from the UE, and a PERIODIC one
+    /// without an interval, also when the event report message has one.
+    #[tokio::test]
+    async fn a_transfer_that_cannot_report_is_refused_3086() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        lmf_context_init(1024);
+        let periodic = serde_json::json!({"reportingAmount": 5, "reportingInterval": 60});
+        for (ldr_type, member, class, status, cause) in [
+            (
+                "ENTERING_INTO_AREA",
+                "areaEventInfo",
+                "DUMMY",
+                403,
+                "LOCATION_TRANSFER_NOT_SUPPORTED",
+            ),
+            (
+                "MOTION",
+                "motionEventInfo",
+                "DUMMY",
+                403,
+                "LOCATION_TRANSFER_NOT_SUPPORTED",
+            ),
+            ("PERIODIC", "gpsi", "DUMMY", 400, "MANDATORY_IE_MISSING"),
+            (
+                "PERIODIC",
+                "gpsi",
+                "SUPPLEMENTARY_SERVICES",
+                400,
+                "MANDATORY_IE_MISSING",
+            ),
+        ] {
+            let mut body = serde_json::json!({
+                "amfId": "amf-1",
+                "ldrType": ldr_type,
+                "hgmlcCallBackURI": "http://gmlc/event-notify",
+                "ldrReference": "ldr-3086",
+                "supi": "imsi-001010000003086",
+                "eventReportMessage": {
+                    "eventClass": class,
+                    "eventContent": {"contentId": "event-report", "periodicEventInfo": periodic}
+                }
+            });
+            body[member] = match member {
+                "areaEventInfo" => serde_json::json!({"areaDefinition": [{}]}),
+                "motionEventInfo" => serde_json::json!({"linearDistance": 10}),
+                _ => serde_json::json!("msisdn-3086"),
+            };
+            let resp = lmf_sbi_request_handler(from_lmf_2157(
+                SbiRequest::post("/nlmf-loc/v1/location-context-transfer")
+                    .with_body(body.to_string(), "application/json"),
+            ))
+            .await;
+            assert_eq!(resp.status, status, "{ldr_type} {class}");
+            assert_eq!(body_json(&resp)["cause"], cause, "{ldr_type} {class}");
+            let context = lmf_self();
+            let context = context.read().unwrap();
+            assert!(context.ldr_find("ldr-3086").is_none(), "{ldr_type}");
+            assert!(!context.ldr_task_is_running("ldr-3086"), "{ldr_type}");
+        }
     }
 
     /// #104, **declined criterion**: `DUMMY` is a SPEC-DEFINED `EventClass` value
@@ -6658,7 +7268,9 @@ mod tests {
         let transfer = |event_class: &str, reference: &str| {
             let body = serde_json::json!({
                 "amfId": "amf-1",
-                "ldrType": "UE_AVAILABLE",
+                "ldrType": "PERIODIC",
+                "supi": "imsi-001010000000092",
+                "periodicEventInfo": {"reportingAmount": 5, "reportingInterval": 60},
                 "hgmlcCallBackURI": "http://gmlc/event-notify",
                 "ldrReference": reference,
                 "eventReportMessage": {"eventClass": event_class, "eventContent": {}}
@@ -7444,13 +8056,23 @@ lmf:
                 crate::positioning::TrpCoord::new(37.5, 126.9, 0.0),
             );
         }
-        let body = r#"{"supi":"imsi-001010000000104","ldrType":"PERIODIC","ldrReference":"ldr-p"}"#;
+        let supi = "imsi-001010000000104";
+        seed_fix(supi, 40.0);
+        let mut body = serde_json::json!({
+            "supi": supi,
+            "ldrType": "PERIODIC",
+            "ldrReference": "ldr-p",
+            "hgmlcCallBackURI": "http://gmlc/cb",
+            "periodicEventInfo": {"reportingAmount": 5, "reportingInterval": 60},
+            "ncgi": { "plmnId": { "mcc": "001", "mnc": "01" }, "nrCellId": "000003083" },
+        });
         let req = from_amf_2214(
-            SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(body, "application/json"),
+            SbiRequest::post("/nlmf-loc/v1/determine-location")
+                .with_body(body.to_string(), "application/json"),
         );
         let resp = handle_determine_location(&req).await;
-        assert_ne!(
-            resp.status, 501,
+        assert_eq!(
+            resp.status, 200,
             "PERIODIC deferred location works and must not be swept up in the refusal"
         );
         assert!(
@@ -7471,6 +8093,43 @@ lmf:
             Some(AMF_2214),
             "bound to its verified creator"
         );
+        lmf_self().read().unwrap().cancel_ldr("ldr-p");
+
+        // Without the interval or the callback no report could be sent.
+        for member in ["periodicEventInfo", "hgmlcCallBackURI"] {
+            let removed = body.as_object_mut().unwrap().remove(member).unwrap();
+            let resp = handle_determine_location(&from_amf_2214(
+                SbiRequest::post("/nlmf-loc/v1/determine-location")
+                    .with_body(body.to_string(), "application/json"),
+            ))
+            .await;
+            assert_eq!(resp.status, 400, "without {member}");
+            assert!(lmf_self().read().unwrap().ldr_find("ldr-p").is_none());
+            body[member] = removed;
+        }
+    }
+
+    /// #3088: an activation that is answered with an error leaves no LDR and no
+    /// reporting task.
+    #[tokio::test]
+    async fn a_failed_periodic_activation_does_not_report_3088() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        lmf_context_init(1024);
+        lmf_self().read().unwrap().set_cell_coord(
+            "cell-3088",
+            crate::positioning::TrpCoord::new(37.5, 126.9, 0.0),
+        );
+        // No NRF is configured, so the serving AMF cannot be found.
+        let resp = handle_determine_location(&from_amf_2214(deferred_2214(
+            "imsi-001010000003088",
+            "ldr-3088",
+        )))
+        .await;
+        assert_eq!(resp.status, 504, "{:?}", resp.http.content);
+        let context = lmf_self();
+        let context = context.read().unwrap();
+        assert!(context.ldr_find("ldr-3088").is_none(), "no LDR");
+        assert!(!context.ldr_task_is_running("ldr-3088"), "no reports");
     }
 
     // -- #103: the assistance-data branch now DELIVERS something ---------------
@@ -7622,6 +8281,7 @@ lmf:
             "ldrType": "PERIODIC",
             "ldrReference": "cc01",
             "hgmlcCallBackURI": "http://gmlc/cb",
+            "periodicEventInfo": {{"reportingAmount": 5, "reportingInterval": 60}},
             {NCGI}
         }}"#
         );
@@ -7653,6 +8313,7 @@ lmf:
             "ldrType": "PERIODIC",
             "ldrReference": reference,
             "hgmlcCallBackURI": "http://gmlc/cb",
+            "periodicEventInfo": { "reportingAmount": 5, "reportingInterval": 60 },
             "ncgi": { "plmnId": { "mcc": "001", "mnc": "01" }, "nrCellId": "000003083" },
         });
         SbiRequest::post("/nlmf-loc/v1/determine-location")
@@ -8125,36 +8786,41 @@ lmf:
     }
 
     /// #713: a UE's Multi-RTT report on its own carries UE Rx-Tx halves only. With
-    /// no gNB Rx-Tx to pair them with there is no range, so no fix: 500
-    /// POSITIONING_FAILED, where the old code ranged the UE half alone.
+    /// no gNB Rx-Tx to pair them with there is no range, so no fix, where the old
+    /// code ranged the UE half alone.
     #[tokio::test]
-    async fn test_determine_location_ue_only_multi_rtt_is_not_ranged_500() {
+    async fn test_determine_location_ue_only_multi_rtt_is_not_ranged() {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         lmf_context_init(1024);
         let lpp = seed_scene_and_build_multi_rtt_lpp(56);
         let input = r#"{"supi":"imsi-001010000000507","lppMessage":{"contentId":"lpp-1"}}"#;
         let req = multipart_lpp_request(input, &[("lpp-1", lpp)]);
         let resp = handle_determine_location(&req).await;
-        assert_eq!(resp.status, 500);
-        assert_eq!(body_json(&resp)["cause"], "POSITIONING_FAILED");
+        // #3092: the UE is positioned over the network then, and there is no AMF.
+        assert_eq!(resp.status, 504);
+        assert!(body_json(&resp).get("locationEstimate").is_none());
     }
 
-    // -- A5: decode happens but no solvable fix -> 500 (not the network 504) --
-    // A single Multi-RTT cell for a UN-seeded PCI: the bytes ARE decoded (a
-    // non-empty measurement set), fed to the solver, which fails -> 500
-    // POSITIONING_FAILED. If the parts had been ignored, the handler would have
-    // fallen through to the network path (504). 500-vs-504 is the discriminator.
+    // -- A5: the measurements are decoded and give no fix, for a PCI without a
+    // configured position. #3092: the UE is then positioned over the network,
+    // which fails here (no AMF, or no reference point); never a made-up position.
     #[tokio::test]
-    async fn test_determine_location_multipart_lpp_no_fix_500() {
+    async fn test_determine_location_multipart_lpp_no_fix() {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         lmf_context_init(1024);
         let lpp = build_multi_rtt_lpp(&[(301, 5000)], 60);
         let input = r#"{"supi":"imsi-001010000000502","lppMessage":{"contentId":"lpp-1"}}"#;
         let req = multipart_lpp_request(input, &[("lpp-1", lpp)]);
         let resp = handle_determine_location(&req).await;
-        assert_eq!(resp.status, 500);
         let v = body_json(&resp);
-        assert_eq!(v["cause"], "POSITIONING_FAILED");
+        assert!(
+            matches!(
+                v["cause"].as_str(),
+                Some("POSITIONING_FAILED" | "UNREACHABLE_USER")
+            ),
+            "{v}"
+        );
+        assert!(v.get("locationEstimate").is_none());
     }
 
     // -- A5 acceptance: a dangling contentId fails 400 (never silently ignored) -
@@ -8915,8 +9581,30 @@ mod a8_event_notify_tests {
         format!(
             r#"{{"supi":"{supi}","ldrType":"PERIODIC","ldrReference":"{ldr_ref}",
                 "hgmlcCallBackURI":"{hgmlc}",
+                "ncgi":{{"plmnId":{{"mcc":"001","mnc":"01"}},"nrCellId":"000003088"}},
                 "periodicEventInfo":{{"reportingAmount":{amount},"reportingInterval":60,"reportingIntervalMs":{interval_ms}}}}}"#
         )
+    }
+
+    /// Activate the periodic LDR of `body`, answered with a position of `supi`
+    /// measured a moment ago. The reports find no AMF.
+    async fn activate(supi: &str, body: &str) {
+        let input: nlmf::InputData = serde_json::from_str(body).expect("InputData");
+        let fix = LocationEstimate {
+            latitude: 37.5,
+            longitude: -122.3,
+            horizontal_accuracy: 20.0,
+            timestamp: unix_now(),
+            ..Default::default()
+        };
+        lmf_self()
+            .read()
+            .unwrap()
+            .ue_location_update_in_cell(supi, fix, input.serving_cell());
+        let req =
+            SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(body, "application/json");
+        let resp = handle_determine_location(&req).await;
+        assert_eq!(resp.status, 200, "{:?}", resp.http.content);
     }
 
     // -- A8 acceptance: exactly reportingAmount callbacks, then the task stops.
@@ -8929,10 +9617,7 @@ mod a8_event_notify_tests {
         let hgmlc = format!("http://127.0.0.1:{port}{path}");
         let body =
             periodic_determine_location_body("imsi-001010000000801", "a8-exact", &hgmlc, 2, 150);
-        let req = SbiRequest::post("/nlmf-loc/v1/determine-location")
-            .with_body(&body, "application/json");
-        // Activation spawns the scheduler (its response is independent of it).
-        let _ = handle_determine_location(&req).await;
+        activate("imsi-001010000000801", &body).await;
 
         let c = wait_for_count(path, 2, Duration::from_secs(4)).await;
         assert_eq!(c, 2, "exactly reportingAmount EventNotify callbacks");
@@ -8987,9 +9672,7 @@ mod a8_event_notify_tests {
         let hgmlc = format!("http://127.0.0.1:{port}{path}");
         let body =
             periodic_determine_location_body("imsi-001010000000802", "a8-cancel", &hgmlc, 20, 150);
-        let req = SbiRequest::post("/nlmf-loc/v1/determine-location")
-            .with_body(&body, "application/json");
-        let _ = handle_determine_location(&req).await;
+        activate("imsi-001010000000802", &body).await;
 
         // At least one report, then cancel while the session is still running.
         assert!(
@@ -9027,9 +9710,7 @@ mod a8_event_notify_tests {
         let hgmlc = format!("http://127.0.0.1:{port}{path}");
         let body =
             periodic_determine_location_body("imsi-001010000000803", "a8-fail", &hgmlc, 20, 150);
-        let req = SbiRequest::post("/nlmf-loc/v1/determine-location")
-            .with_body(&body, "application/json");
-        let _ = handle_determine_location(&req).await;
+        activate("imsi-001010000000803", &body).await;
 
         // First report POSTs (500) + one retry (500) → deliver fails → break.
         let c = wait_for_count(path, 2, Duration::from_secs(4)).await;
@@ -9052,7 +9733,8 @@ mod a8_event_notify_tests {
     #[tokio::test]
     async fn a_refused_callback_uri_is_never_quoted_2576() {
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
-        let notify = build_periodic_event_notify("ref-2576", "imsi-001010000000804", None, true);
+        let notify =
+            build_periodic_event_notify("ref-2576", &of("imsi-001010000000804"), None, true);
         // The second is refused by the SBI client, once it has connected.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
@@ -9076,7 +9758,8 @@ mod a8_event_notify_tests {
         let (server, port) = start_sink().await;
         let path = "/sink/a8-post/cb";
         let hgmlc = format!("http://127.0.0.1:{port}{path}");
-        let notify = build_periodic_event_notify("ref-post", "imsi-001010000000804", None, true);
+        let notify =
+            build_periodic_event_notify("ref-post", &of("imsi-001010000000804"), None, true);
         let status = post_event_notify(&hgmlc, &notify).await.expect("POST ok");
         assert_eq!(status, 204, "the H-GMLC callback returns 204 (yaml)");
         let bodies = sink_bodies(path);
@@ -9088,11 +9771,127 @@ mod a8_event_notify_tests {
         server.stop().await.expect("stop");
     }
 
+    /// The report request of an LDR for `supi`.
+    fn of(supi: &str) -> nlmf::InputData {
+        nlmf::InputData {
+            supi: Some(supi.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// #3087: the reports of an LDR keep the AMF, the cell, the QoS, the client
+    /// type and the shapes of the request, so each one is measured as the first
+    /// position was, and an ASSURED fix that is not good enough is not reported.
+    #[test]
+    fn reports_keep_the_request_3087() {
+        let input: nlmf::InputData = serde_json::from_value(serde_json::json!({
+            "supi": "imsi-1",
+            "gpsi": "msisdn-1",
+            "amfId": "amf-b",
+            "externalClientType": "VALUE_ADDED_SERVICES",
+            "locationQoS": {"hAccuracy": 5.0, "lcsQosClass": "ASSURED"},
+            "supportedGADShapes": ["POINT"],
+            "ncgi": { "plmnId": { "mcc": "001", "mnc": "01" }, "nrCellId": "000003087" },
+            "ldrType": "PERIODIC",
+            "ldrReference": "r",
+        }))
+        .unwrap();
+        let request = report_request(&input);
+        assert_eq!(request.amf_id.as_deref(), Some("amf-b"));
+        assert_eq!(request.serving_cell(), input.serving_cell());
+        assert_eq!(request.external_client_type, input.external_client_type);
+        assert_eq!(
+            positioning_qos_from_input(&request),
+            PositioningQos::HighAccuracy
+        );
+        assert!(request.ldr_type.is_none(), "a report is not an activation");
+
+        let shape_at = |h: f64| {
+            let fix = LocationEstimate {
+                horizontal_accuracy: h,
+                ..Default::default()
+            };
+            let notify = build_periodic_event_notify("r", &request, Some(&fix), false);
+            assert_eq!(notify.event_notify_data.gpsi.as_deref(), Some("msisdn-1"));
+            serde_json::to_value(notify).unwrap()["locationEstimate"]["shape"].clone()
+        };
+        assert_eq!(shape_at(4.0), "POINT", "the only shape supported");
+        assert!(shape_at(6.0).is_null(), "ASSURED, and 5 m is not met");
+    }
+
+    /// #3087: each report is measured through the AMF the request names, here
+    /// the second of the two the NRF lists, and through none when the NRF does
+    /// not list it.
+    #[tokio::test]
+    async fn reports_go_through_the_named_amf_3087() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        lmf_context_init(1024);
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        lmf_self().read().unwrap().set_cell_coord(
+            "cell-3087",
+            crate::positioning::TrpCoord::new(37.5, 126.9, 0.0),
+        );
+        // Two AMFs that count what they are asked, and an NRF that lists both.
+        let mut servers = Vec::new();
+        let mut instances = Vec::new();
+        let mut asked = Vec::new();
+        for id in ["amf-3087-a", "amf-3087-b"] {
+            let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+            let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            asked.push(count.clone());
+            let server = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
+            server
+                .start(move |_req: SbiRequest| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    async { SbiResponse::with_status(404) }
+                })
+                .await
+                .expect("amf start");
+            servers.push(server);
+            instances.push(serde_json::json!({
+                "nfInstanceId": id,
+                "nfServices": [{
+                    "serviceName": "namf-comm",
+                    "scheme": "http",
+                    "ipEndPoints": [{ "ipv4Address": "127.0.0.1", "port": addr.port() }]
+                }]
+            }));
+        }
+        let search = serde_json::json!({ "nfInstances": instances }).to_string();
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let nrf = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
+        nrf.start(move |_req: SbiRequest| {
+            let search = search.clone();
+            async move { SbiResponse::ok().with_body(search, "application/json") }
+        })
+        .await
+        .expect("nrf start");
+        servers.push(nrf);
+        let sbi = nextgcore_sbi::context::global_context();
+        sbi.set_nrf_uri(format!("http://127.0.0.1:{}", addr.port()))
+            .await;
+
+        let mut request = of("imsi-001010000003087");
+        let count = |n: usize| asked[n].load(Ordering::SeqCst);
+        for id in ["amf-3087-b", "amf-3087-c"] {
+            let before = count(1);
+            request.amf_id = Some(id.to_string());
+            let fix = run_periodic_positioning(&request, Duration::from_secs(2)).await;
+            assert!(fix.is_none());
+            assert_eq!(count(1) > before, id == "amf-3087-b", "{id}");
+        }
+        assert_eq!(count(0), 0, "the AMF the request does not name");
+        sbi.clear_nrf_uri().await;
+        for server in servers {
+            server.stop().await.expect("stop");
+        }
+    }
+
     // -- A8 unit: the report body (fix vs no-fix, final vs interim). ----------
     #[test]
     fn test_build_periodic_event_notify_fix_vs_nofix() {
         // No fix, not final: only the M IEs + supi; no fabricated location.
-        let nf = build_periodic_event_notify("ref-x", "imsi-1", None, false);
+        let nf = build_periodic_event_notify("ref-x", &of("imsi-1"), None, false);
         assert_eq!(nf.event_notify_data.reported_event_type, "PERIODIC_EVENT");
         assert_eq!(nf.event_notify_data.ldr_reference, "ref-x");
         assert!(nf.event_notify_data.location_estimate.is_none());
@@ -9107,7 +9906,7 @@ mod a8_event_notify_tests {
             method_used: Some(nlmf::positioning_method::NR_ECID.to_string()),
             ..Default::default()
         };
-        let f = build_periodic_event_notify("ref-x", "imsi-1", Some(&fix), true);
+        let f = build_periodic_event_notify("ref-x", &of("imsi-1"), Some(&fix), true);
         assert!(f.event_notify_data.location_estimate.is_some());
         assert_eq!(f.event_notify_data.age_of_location_estimate, Some(0));
         assert_eq!(
@@ -9127,7 +9926,7 @@ mod a8_event_notify_tests {
             r#"{"supi":"imsi-1","periodicEventInfo":{"reportingAmount":5,"reportingInterval":60}}"#,
         )
         .unwrap();
-        let p = periodic_reporting_from_input(&input).unwrap();
+        let p = periodic_reporting(&input.periodic_event_info.unwrap());
         assert_eq!(p.reporting_amount, 5);
         assert_eq!(p.reporting_interval_secs, 60);
         // Seconds resolution when no reportingIntervalMs.
@@ -9141,19 +9940,13 @@ mod a8_event_notify_tests {
         };
         assert_eq!(periodic_report_interval(&p_ms), Duration::from_millis(200));
 
-        // No periodicEventInfo → None (no scheduler).
-        let none_input: nlmf::InputData = serde_json::from_str(r#"{"supi":"imsi-1"}"#).unwrap();
-        assert!(periodic_reporting_from_input(&none_input).is_none());
-
         // reportingAmount clamped to ≥ 1 so the scheduler makes progress.
         let zero_input: nlmf::InputData = serde_json::from_str(
             r#"{"supi":"imsi-1","periodicEventInfo":{"reportingAmount":0,"reportingInterval":1}}"#,
         )
         .unwrap();
         assert_eq!(
-            periodic_reporting_from_input(&zero_input)
-                .unwrap()
-                .reporting_amount,
+            periodic_reporting(&zero_input.periodic_event_info.unwrap()).reporting_amount,
             1
         );
     }
@@ -9404,6 +10197,24 @@ mod positioning_chain_strict_peer {
         Down(nextgcore_sbi::test_support::DownPort),
     }
 
+    /// The sequence number of each LPP message with a body the harness took, in
+    /// order (#3091).
+    static LPP_SEQUENCES: std::sync::Mutex<Vec<Option<u8>>> = std::sync::Mutex::new(Vec::new());
+
+    /// Note the sequence number of a downlink LPP message, and return the message
+    /// without it, as the builders make it. A bare acknowledgement is left as it is.
+    fn note_lpp_sequence(pdu: Vec<u8>) -> Vec<u8> {
+        let Ok(mut msg) = nextgcore_lpp_gen::decode(&pdu) else {
+            return pdu;
+        };
+        if msg.lpp_message_body.is_none() {
+            return pdu;
+        }
+        let sequence = msg.sequence_number.take().map(|s| s.0);
+        LPP_SEQUENCES.lock().unwrap().push(sequence);
+        nextgcore_lpp_gen::encode(&msg).expect("re-encode")
+    }
+
     /// #2260, #2271: [`start_positioning_harness`], plus, when `nef` is given, a
     /// NEF the NRF also returns with its `nnef-ueid` service.
     async fn start_positioning_harness_with_nef(
@@ -9515,7 +10326,7 @@ mod positioning_chain_strict_peer {
                                             .kind
                                         {
                                             PositioningDlKind::LppToUe { lpp_pdu, .. } => {
-                                                Some(lpp_pdu)
+                                                Some(note_lpp_sequence(lpp_pdu))
                                             }
                                             PositioningDlKind::SlppToUe { slpp_pdu, .. } => {
                                                 Some(slpp_pdu)
@@ -10151,6 +10962,647 @@ mod positioning_chain_strict_peer {
             .transaction_number
             .0;
         (corr, dl, txn)
+    }
+
+    /// The next downlink LPP message, which may carry no transactionID.
+    async fn next_lpp(
+        tap_rx: &mut tokio::sync::mpsc::Receiver<(String, Vec<u8>)>,
+    ) -> (String, Vec<u8>, Option<u8>) {
+        let (corr, dl) = tokio::time::timeout(Duration::from_secs(5), tap_rx.recv())
+            .await
+            .expect("amfd accepted an N1N2MessageTransfer within budget")
+            .expect("harness captured the correlation + downlink LPP");
+        let txn = nextgcore_lpp_gen::decode(&dl)
+            .expect("DL LPP decodes")
+            .transaction_id
+            .map(|t| t.transaction_number.0);
+        (corr, dl, txn)
+    }
+
+    /// #3099: a UE that asks for assistance data, or sends a message without a
+    /// body, before it reports is still positioned. The request for assistance
+    /// data is answered on the UE's transaction, with the reference location this
+    /// LMF has and the reason for what it has not. An Abort of the location
+    /// request ends the wait at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_positioning_chain_other_lpp_messages_do_not_end_it_3099() {
+        use nextgcore_lpp_gen::generated as lpp;
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _serial = chain_lock().lock().await;
+        let supi = "imsi-001010000030990".to_string();
+        lmf_context_init(1024);
+        prime_lmf_self();
+        lmf_self().read().unwrap().set_cell_coord(
+            "pci-77",
+            crate::positioning::TrpCoord::new(40.0, -74.5, 0.0),
+        );
+        seed_amf_connected_ue(&supi);
+        seed_capabilities_reported(&supi);
+        let (amf_server, nrf_server, mut tap_rx) = start_positioning_harness(supi.clone()).await;
+        let request = || {
+            SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
+                format!(r#"{{"supi":"{supi}","supportedGADShapes":["POINT_UNCERTAINTY_CIRCLE"]}}"#),
+                "application/json",
+            )
+        };
+
+        let req = request();
+        let det = tokio::spawn(async move { handle_determine_location(&req).await });
+        let (corr, _dl, txn) = next_downlink(&mut tap_rx).await;
+        let ask = crate::lpp_fixtures::request_assistance_data(txn.wrapping_add(9));
+        assert_eq!(
+            notify_n1(&amfd_notify_request(&corr, &supi, &ask))
+                .await
+                .status,
+            204
+        );
+        let (ad_corr, ad, ad_txn) = next_lpp(&mut tap_rx).await;
+        assert_eq!(
+            (ad_corr.as_str(), ad_txn),
+            (corr.as_str(), Some(txn.wrapping_add(9)))
+        );
+        let ad = nextgcore_lpp_gen::decode(&ad).unwrap();
+        assert_eq!(
+            ad.transaction_id.as_ref().unwrap().initiator.0,
+            lpp::Initiator::TARGET_DEVICE,
+            "on the UE's transaction"
+        );
+        let Some(lpp::LPP_MessageBody::C1(lpp::LPP_MessageBody_c1::ProvideAssistanceData(p))) =
+            ad.lpp_message_body
+        else {
+            panic!("a ProvideAssistanceData answers the request");
+        };
+        let lpp::ProvideAssistanceDataCriticalExtensions::C1(
+            lpp::ProvideAssistanceDataCriticalExtensions_c1::ProvideAssistanceData_r9(ies),
+        ) = p.critical_extensions
+        else {
+            panic!("r9 IEs");
+        };
+        let gnss = ies
+            .a_gnss_provide_assistance_data
+            .expect("A-GNSS was asked for");
+        assert!(gnss
+            .gnss_common_assist_data
+            .is_some_and(|c| c.gnss_reference_location.is_some()));
+        assert!(gnss.gnss_error.is_none(), "everything asked for was given");
+        let tdoa = ies
+            .extensions
+            .nr_dl_tdoa_provide_assistance_data_r16
+            .expect("NR DL-TDOA was asked for");
+        assert!(tdoa.nr_dl_prs_assistance_data_r16.is_none());
+        assert!(tdoa.nr_dl_tdoa_error_r16.is_some(), "the reason is given");
+
+        let bare = crate::lpp_fixtures::bare_message(None);
+        assert_eq!(
+            notify_n1(&amfd_notify_request(&corr, &supi, &bare))
+                .await
+                .status,
+            204
+        );
+        // An Abort of another transaction does not end the request either.
+        let other = crate::lpp_fixtures::target_abort(txn.wrapping_add(9));
+        assert_eq!(
+            notify_n1(&amfd_notify_request(&corr, &supi, &other))
+                .await
+                .status,
+            204
+        );
+        let report = build_ecid_lpp(77, 60, 800, txn);
+        assert_eq!(
+            notify_n1(&amfd_notify_request(&corr, &supi, &report))
+                .await
+                .status,
+            204
+        );
+        let resp = det.await.unwrap();
+        assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+
+        lmf_self().read().unwrap().set_position_reuse_secs(0);
+        let req = request();
+        let det = tokio::spawn(async move { handle_determine_location(&req).await });
+        let (corr, _dl, txn) = next_downlink(&mut tap_rx).await;
+        let abort = crate::lpp_fixtures::target_abort(txn);
+        assert_eq!(
+            notify_n1(&amfd_notify_request(&corr, &supi, &abort))
+                .await
+                .status,
+            204
+        );
+        let resp = tokio::time::timeout(Duration::from_secs(1), det)
+            .await
+            .expect("the Abort ends the wait")
+            .unwrap();
+        assert_eq!(body_json(&resp)["cause"], "POSITIONING_FAILED");
+
+        let _ = amf_server.stop().await;
+        let _ = nrf_server.stop().await;
+    }
+
+    /// #3091: a UE that asks for acknowledgements gets one for each message, a
+    /// repeated one included, and a repeated message counts once. Each message of
+    /// the LMF in a session has its own sequence number.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_positioning_chain_lpp_is_acknowledged_and_numbered_3091() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _serial = chain_lock().lock().await;
+        let supi = "imsi-001010000030910".to_string();
+        lmf_context_init(1024);
+        prime_lmf_self();
+        lmf_self().read().unwrap().set_cell_coord(
+            "pci-77",
+            crate::positioning::TrpCoord::new(40.0, -74.5, 0.0),
+        );
+        seed_amf_connected_ue(&supi);
+        seed_capabilities_reported(&supi);
+        let (amf_server, nrf_server, mut tap_rx) = start_positioning_harness(supi.clone()).await;
+        LPP_SEQUENCES.lock().unwrap().clear();
+
+        let req = SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
+            format!(r#"{{"supi":"{supi}","supportedGADShapes":["POINT_UNCERTAINTY_CIRCLE"]}}"#),
+            "application/json",
+        );
+        let det = tokio::spawn(async move { handle_determine_location(&req).await });
+        let (corr, _dl, txn) = next_downlink(&mut tap_rx).await;
+
+        let numbered = crate::lpp_fixtures::asking_for_acknowledgement;
+        let ask = numbered(
+            &crate::lpp_fixtures::request_assistance_data(txn.wrapping_add(9)),
+            40,
+        );
+        assert_eq!(
+            notify_n1(&amfd_notify_request(&corr, &supi, &ask))
+                .await
+                .status,
+            204
+        );
+        assert_eq!(
+            next_lpp(&mut tap_rx).await.1,
+            crate::lpp_fixtures::bare_message(Some(40)),
+            "the acknowledgement comes first"
+        );
+        let (_, _answer, answer_txn) = next_lpp(&mut tap_rx).await;
+        assert_eq!(answer_txn, Some(txn.wrapping_add(9)));
+
+        // The same message again: acknowledged again, and not answered again.
+        assert_eq!(
+            notify_n1(&amfd_notify_request(&corr, &supi, &ask))
+                .await
+                .status,
+            204
+        );
+        assert_eq!(
+            next_lpp(&mut tap_rx).await.1,
+            crate::lpp_fixtures::bare_message(Some(40))
+        );
+
+        let report = numbered(&build_ecid_lpp(77, 60, 800, txn), 41);
+        assert_eq!(
+            notify_n1(&amfd_notify_request(&corr, &supi, &report))
+                .await
+                .status,
+            204
+        );
+        assert_eq!(
+            next_lpp(&mut tap_rx).await.1,
+            crate::lpp_fixtures::bare_message(Some(41)),
+            "nothing but the acknowledgement follows the repeated message"
+        );
+        assert_eq!(det.await.unwrap().status, 200);
+        assert_eq!(
+            *LPP_SEQUENCES.lock().unwrap(),
+            [Some(0), Some(1)],
+            "the location request and the assistance data"
+        );
+
+        // The report repeated after the session ended is still acknowledged.
+        let _ = notify_n1(&amfd_notify_request(&corr, &supi, &report)).await;
+        assert_eq!(
+            next_lpp(&mut tap_rx).await.1,
+            crate::lpp_fixtures::bare_message(Some(41))
+        );
+
+        let _ = amf_server.stop().await;
+        let _ = nrf_server.stop().await;
+    }
+
+    /// #3092: an MO-LR whose LPP message is a ProvideCapabilities is served. The
+    /// capabilities are stored, so the UE is not asked for them, and it gets a
+    /// location request. One with measurements that give a position is answered
+    /// without a message to the UE.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_positioning_chain_mo_lr_with_capabilities_3092() {
+        use nextgcore_sbi::message::SbiPart;
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _serial = chain_lock().lock().await;
+        let supi = "imsi-001010000030920".to_string();
+        lmf_context_init(1024);
+        prime_lmf_self();
+        lmf_self().read().unwrap().set_cell_coord(
+            "pci-77",
+            crate::positioning::TrpCoord::new(40.0, -74.5, 0.0),
+        );
+        seed_amf_connected_ue(&supi);
+        let (amf_server, nrf_server, mut tap_rx) = start_positioning_harness(supi.clone()).await;
+        let mo_lr = |lpp: Vec<u8>| {
+            let mut req = SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
+                format!(
+                    r#"{{"supi":"{supi}","supportedGADShapes":["POINT_UNCERTAINTY_CIRCLE"],
+                        "lppMessage":{{"contentId":"lpp-1"}}}}"#
+                ),
+                "application/json",
+            );
+            req.http.add_part(SbiPart::with_content(
+                "lpp-1",
+                "application/vnd.3gpp.lpp",
+                bytes::Bytes::from(lpp),
+            ));
+            req
+        };
+
+        let req = mo_lr(crate::lpp_equivalence_tests::unhex("92030840"));
+        let det = tokio::spawn(async move { handle_determine_location(&req).await });
+        let (corr, dl, txn) = next_downlink(&mut tap_rx).await;
+        assert!(
+            matches!(
+                nextgcore_lpp_gen::decode(&dl).unwrap().lpp_message_body,
+                Some(nextgcore_lpp_gen::generated::LPP_MessageBody::C1(
+                    nextgcore_lpp_gen::generated::LPP_MessageBody_c1::RequestLocationInformation(_)
+                ))
+            ),
+            "the capabilities are known, so the location is asked for"
+        );
+        let report = build_ecid_lpp(77, 60, 800, txn);
+        assert_eq!(
+            notify_n1(&amfd_notify_request(&corr, &supi, &report))
+                .await
+                .status,
+            204
+        );
+        let resp = det.await.unwrap();
+        assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+
+        let resp = handle_determine_location(&mo_lr(build_ecid_lpp(77, 60, 800, 3))).await;
+        assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+        assert!(tap_rx.try_recv().is_err(), "nothing was sent to the UE");
+
+        let _ = amf_server.stop().await;
+        let _ = nrf_server.stop().await;
+    }
+
+    /// The N2InfoNotify of an NRPPa PDU for location session `corr`.
+    fn nrppa_notify_request(corr: &str, nrppa: Vec<u8>) -> SbiRequest {
+        let mut n2 = SbiRequest::post("/nlmf-loc/v1/notify/n2");
+        n2.http.set_content(
+            serde_json::json!({
+                "n2NotifySubscriptionId": "sub-nrppa",
+                "n2InfoContainer": {
+                    "n2InformationClass": "NRPPa",
+                    "nrppaInfo": {"nrppaPdu": {
+                        "ngapIeType": "NRPPA_PDU",
+                        "ngapData": {"contentId": "nrppa"}
+                    }}
+                },
+                "lcsCorrelationId": corr
+            })
+            .to_string(),
+        );
+        n2.http
+            .add_part(nextgcore_sbi::message::SbiPart::with_content(
+                "nrppa",
+                "application/vnd.3gpp.ngap",
+                bytes::Bytes::from(nrppa),
+            ));
+        n2
+    }
+
+    /// The correlation of the last positioning transfer amfd took for `supi`,
+    /// once it is not `last`.
+    async fn next_correlation(supi: &str, last: &str) -> String {
+        for _ in 0..500 {
+            let found = amf_self()
+                .read()
+                .unwrap()
+                .lcs_correlation_find(supi)
+                .map(|r| r.lcs_correlation_id);
+            if let Some(corr) = found.filter(|c| c != last) {
+                return corr;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("amfd accepted no positioning transfer");
+    }
+
+    /// #3089: a UE whose `ueLcsCap` says it has no LPP is sent none. With the
+    /// NRPPa downlink on, the gNB's E-CID measurements position it; with it off
+    /// the request fails at once. `lppSupport` true changes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_positioning_chain_without_lpp_support_3089() {
+        use crate::nrppa_uplink::test_support::{ecid_initiation_response, nr_cgi, rsrp, ta1};
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _serial = chain_lock().lock().await;
+        let supi = "imsi-001010000030890".to_string();
+        lmf_context_init(1024);
+        prime_lmf_self();
+        lmf_self().read().unwrap().set_cell_coord(
+            "02f839-000000001",
+            crate::positioning::TrpCoord::new(40.1, -74.5, 0.0),
+        );
+        seed_amf_connected_ue(&supi);
+        let (amf_server, nrf_server, mut tap_rx) = start_positioning_harness(supi.clone()).await;
+        let request = |lpp: bool| {
+            SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
+                format!(
+                    r#"{{"supi":"{supi}","supportedGADShapes":["POINT_UNCERTAINTY_CIRCLE"],
+                        "ueLcsCap":{{"lppSupport":{lpp}}}}}"#
+                ),
+                "application/json",
+            )
+        };
+
+        nrppa_downlink::set_for_test(false);
+        let started = std::time::Instant::now();
+        let resp = handle_determine_location(&request(false)).await;
+        assert_eq!(resp.status, 500);
+        assert_eq!(body_json(&resp)["cause"], "POSITIONING_FAILED");
+        assert!(started.elapsed() < Duration::from_secs(1), "at once");
+
+        nrppa_downlink::set_for_test(true);
+        let req = request(false);
+        let det = tokio::spawn(async move { handle_determine_location(&req).await });
+        let corr = next_correlation(&supi, "").await;
+        let answer = ecid_initiation_response(
+            0,
+            1,
+            5,
+            nr_cgi([0x02, 0xf8, 0x39], 1),
+            [0x00, 0x00, 0x01],
+            Some(vec![rsrp(&[60]), ta1(100)]),
+        );
+        assert_eq!(
+            notify_n2(&nrppa_notify_request(&corr, answer)).await.status,
+            204
+        );
+        let resp = tokio::time::timeout(Duration::from_secs(5), det)
+            .await
+            .expect("the gNB's answer ends the wait");
+        nrppa_downlink::set_for_test(false);
+        let resp = resp.unwrap();
+        assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+        assert!(tap_rx.try_recv().is_err(), "no N1 message left the LMF");
+
+        let req = request(true);
+        let det = tokio::spawn(async move { handle_determine_location(&req).await });
+        let _ = next_downlink(&mut tap_rx).await;
+        det.abort();
+        let _ = amf_server.stop().await;
+        let _ = nrf_server.stop().await;
+    }
+
+    /// #3085, TS 38.305 §4.3.4: when no measurement gives a position, the serving
+    /// cell's answers with its radius as uncertainty. An ASSURED request that the
+    /// radius does not meet, and a cell without coordinates, still fail.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_positioning_chain_cell_id_3085() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _serial = chain_lock().lock().await;
+        let supi = "imsi-001010000030850".to_string();
+        lmf_context_init(1024);
+        prime_lmf_self();
+        nrppa_downlink::set_for_test(false);
+        site_config::apply(&site_config::parse_site_config(
+            &serde_yaml::from_str(
+                "lmf: { positioning: { cells: [ { id: pci-3085, lat: 40.1, lon: -74.5, \
+                 nrCgi: 001-01-000030850, coverageRadius: 800 } ] } }",
+            )
+            .unwrap(),
+        ));
+        seed_amf_connected_ue(&supi);
+        seed_capabilities_reported(&supi);
+        let (amf_server, nrf_server, mut tap_rx) = start_positioning_harness(supi.clone()).await;
+        let request = |cell: &str, extra: &str| {
+            SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
+                format!(
+                    r#"{{"supi":"{supi}","supportedGADShapes":["POINT_UNCERTAINTY_CIRCLE"],
+                        "ncgi":{{"plmnId":{{"mcc":"001","mnc":"01"}},"nrCellId":"{cell}"}}{extra}}}"#
+                ),
+                "application/json",
+            )
+        };
+        let assured = r#","locationQoS":{"hAccuracy":50,"lcsQosClass":"ASSURED"}"#;
+        for (cell, extra, status) in [
+            ("000030850", "", 200),
+            (
+                "000030850",
+                r#","locationQoS":{"hAccuracy":50},"velocityRequested":"VELOCITY_IS_REQUESTED""#,
+                200,
+            ),
+            ("000030850", assured, 500),
+            ("000030851", "", 500),
+        ] {
+            let req = request(cell, extra);
+            let det = tokio::spawn(async move { handle_determine_location(&req).await });
+            // The UE answers with a report that has no measurement to range on.
+            let (corr, _, txn) = next_downlink(&mut tap_rx).await;
+            let report = lpp_fixtures::nr_ecid_lpp(385, 60, 40, &[], txn);
+            assert_eq!(
+                notify_n1(&amfd_notify_request(&corr, &supi, &report))
+                    .await
+                    .status,
+                204
+            );
+            let resp = tokio::time::timeout(Duration::from_secs(10), det)
+                .await
+                .expect("answered")
+                .unwrap();
+            assert_eq!(
+                resp.status, status,
+                "{cell} {extra}: {:?}",
+                resp.http.content
+            );
+            let body = body_json(&resp);
+            if status != 200 {
+                assert_eq!(body["cause"], "POSITIONING_FAILED");
+                continue;
+            }
+            assert_eq!(body["locationEstimate"]["uncertainty"], 800.0);
+            assert_eq!(body["locationEstimate"]["point"]["lat"], 40.1);
+            assert_eq!(body["positioningDataList"][0]["method"], "CELLID");
+            assert!(body.get("velocityEstimate").is_none());
+            assert_eq!(
+                body["accuracyFulfilmentIndicator"],
+                if extra.is_empty() {
+                    "REQUESTED_ACCURACY_FULFILLED"
+                } else {
+                    "REQUESTED_ACCURACY_NOT_FULFILLED"
+                }
+            );
+        }
+
+        // Nobody may be asked to measure: the cell is still known.
+        for member in [
+            r#","ueUnawareInd":true"#,
+            r#","ueLcsCap":{"lppSupport":false}"#,
+        ] {
+            let resp = handle_determine_location(&request("000030850", member)).await;
+            assert_eq!(resp.status, 200, "{member}: {:?}", resp.http.content);
+            assert_eq!(
+                body_json(&resp)["positioningDataList"][0]["method"],
+                "CELLID"
+            );
+        }
+        let _ = amf_server.stop().await;
+        let _ = nrf_server.stop().await;
+    }
+
+    /// #3096, TS 33.117 §4.2.3.2.5: a positioning leaves neither the subscriber nor
+    /// the position in this LMF's log, at any level.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_positioning_chain_logs_no_subscriber_and_no_position_3096() {
+        use nextgcore_core::test_log;
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        assert!(test_log::init(), "the capturing logger is installed");
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _serial = chain_lock().lock().await;
+        let supi = "imsi-001010000030960".to_string();
+        lmf_context_init(1024);
+        prime_lmf_self();
+        lmf_self().read().unwrap().set_cell_coord(
+            "pci-396",
+            crate::positioning::TrpCoord::new(41.309_612, -73.309_613, 0.0),
+        );
+        seed_amf_connected_ue(&supi);
+        let (amf_server, nrf_server, mut tap_rx) = start_positioning_harness(supi.clone()).await;
+        let names = ["0000030960", "41.3096", "73.3096"].map(test_log::watch);
+        let reference = test_log::watch(log_ue::ue_ref(&supi));
+
+        let req = SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
+            format!(
+                r#"{{"supi":"{supi}","supportedGADShapes":["POINT_UNCERTAINTY_CIRCLE"],
+                    "ecgi":{{"plmnId":{{"mcc":"001","mnc":"01"}},"eutraCellId":"0000001"}}}}"#
+            ),
+            "application/json",
+        );
+        let det = tokio::spawn(async move { handle_determine_location(&req).await });
+        answer_capability_request(&mut tap_rx, &supi, true, false).await;
+        let (corr, _, txn) = next_downlink(&mut tap_rx).await;
+        let report = crate::lpp_fixtures::ecid_lpp(396, 60, 500, txn);
+        assert_eq!(
+            notify_n1(&amfd_notify_request(&corr, &supi, &report))
+                .await
+                .status,
+            204
+        );
+        let resp = det.await.unwrap();
+        assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+        assert_eq!(
+            body_json(&resp)["locationEstimate"]["point"]["lat"],
+            41.309_612
+        );
+        let _ = amf_server.stop().await;
+        let _ = nrf_server.stop().await;
+
+        // The AMF and the HTTP client of this test log here as well.
+        let own = |w: &test_log::Watch| -> Vec<String> {
+            let mut lines = w.records();
+            lines.retain(|l| l.contains(" nextgcore_lmfd"));
+            lines
+        };
+        assert!(!own(&reference).is_empty(), "the UE is named by reference");
+        for watch in &names {
+            assert_eq!(own(watch), Vec::<String>::new());
+        }
+    }
+
+    /// #3089, #3088: the reports of a periodic request keep `ueLcsCap`.
+    #[test]
+    fn reports_keep_the_lcs_capability_3089() {
+        let input: nlmf::InputData =
+            serde_json::from_str(r#"{"supi":"imsi-1","ueLcsCap":{"lppSupport":false}}"#).unwrap();
+        assert!(!input.lpp_allowed());
+        assert!(!report_request(&input).lpp_allowed());
+        let input: nlmf::InputData =
+            serde_json::from_str(r#"{"supi":"imsi-1","ueLcsCap":{}}"#).unwrap();
+        assert!(input.lpp_allowed(), "lppSupport is true by default");
+    }
+
+    /// #3090: a request with `ueUnawareInd` sends nothing to the UE. The gNB's
+    /// E-CID measurements position it. Without NRPPa, or when the gNB refuses, it
+    /// is rejected with 403 PAGING_NOT_ALLOWED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_positioning_chain_ue_unaware_3090() {
+        use crate::nrppa_uplink::test_support::{
+            ecid_initiation_failure, ecid_initiation_response, nr_cgi, rsrp, ta1,
+        };
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _serial = chain_lock().lock().await;
+        let supi = "imsi-001010000030900".to_string();
+        lmf_context_init(1024);
+        prime_lmf_self();
+        lmf_self().read().unwrap().set_cell_coord(
+            "02f839-000000001",
+            crate::positioning::TrpCoord::new(40.1, -74.5, 0.0),
+        );
+        seed_amf_connected_ue(&supi);
+        let (amf_server, nrf_server, mut tap_rx) = start_positioning_harness(supi.clone()).await;
+        let request = || {
+            SbiRequest::post("/nlmf-loc/v1/determine-location").with_body(
+                format!(
+                    r#"{{"supi":"{supi}","supportedGADShapes":["POINT_UNCERTAINTY_CIRCLE"],
+                        "ueUnawareInd":true}}"#
+                ),
+                "application/json",
+            )
+        };
+
+        nrppa_downlink::set_for_test(false);
+        let resp = handle_determine_location(&request()).await;
+        assert_eq!(resp.status, 403);
+        assert_eq!(body_json(&resp)["cause"], "PAGING_NOT_ALLOWED");
+
+        nrppa_downlink::set_for_test(true);
+        let answer = ecid_initiation_response(
+            0,
+            1,
+            5,
+            nr_cgi([0x02, 0xf8, 0x39], 1),
+            [0x00, 0x00, 0x01],
+            Some(vec![rsrp(&[60]), ta1(100)]),
+        );
+        let mut last = String::new();
+        let mut answers = Vec::new();
+        for pdu in [answer, ecid_initiation_failure(0, 1)] {
+            let req = request();
+            let det = tokio::spawn(async move { handle_determine_location(&req).await });
+            last = next_correlation(&supi, &last).await;
+            assert_eq!(
+                notify_n2(&nrppa_notify_request(&last, pdu)).await.status,
+                204
+            );
+            answers.push(tokio::time::timeout(Duration::from_secs(5), det).await);
+        }
+        nrppa_downlink::set_for_test(false);
+        let refused = answers
+            .pop()
+            .unwrap()
+            .expect("the refusal ends it")
+            .unwrap();
+        let located = answers.pop().unwrap().expect("the answer ends it").unwrap();
+        assert_eq!(located.status, 200, "{:?}", located.http.content);
+        assert_eq!(refused.status, 403, "{:?}", refused.http.content);
+        assert_eq!(body_json(&refused)["cause"], "PAGING_NOT_ALLOWED");
+        assert!(tap_rx.try_recv().is_err(), "no N1 message left the LMF");
+
+        let input: nlmf::InputData =
+            serde_json::from_str(r#"{"supi":"imsi-1","ueUnawareInd":true}"#).unwrap();
+        assert!(report_request(&input).ue_unaware(), "its reports keep it");
+        let _ = amf_server.stop().await;
+        let _ = nrf_server.stop().await;
     }
 
     /// #3083: each DetermineLocation positions the UE. Two requests whose
@@ -11268,21 +12720,24 @@ mod positioning_chain_strict_peer {
             .expect("amfd accepted the transfer")
             .expect("captured correlation");
 
-        // Scripted UE returns garbage where a UPER LPP ProvideLocationInformation
-        // is expected — a KNOWN session, but no decodable measurement.
+        // Garbage where an LPP message is expected: it is answered with an LPP Error
+        // and discarded (TS 37.355 §5.4.3), and the request goes on.
         let corrupt: Vec<u8> = vec![0xFF, 0x13, 0x37, 0xAB, 0xCD];
-        let notify = nextgcore_amfd::namf_server::build_n1_message_notify_request(
-            "/nlmf-loc/v1/notify/n1-message-notify/test",
-            Some("sub-corrupt"),
-            "LPP",
-            Some(&corr),
-            Some(&supi),
-            &corrupt,
-        )
-        .expect("amfd builds N1MessageNotify");
-        // Delivered to a matched session (204), but yields no fix.
+        let notify = amfd_notify_request(&corr, &supi, &corrupt);
         assert_eq!(notify_n1(&notify).await.status, 204);
+        let (error_corr, error, _) = next_lpp(&mut tap_rx).await;
+        assert_eq!(error_corr, corr);
+        assert!(matches!(
+            codec_glue::decode_lpp_uplink(&error),
+            Ok((None, codec_glue::LppUplink::Ended("Error")))
+        ));
+        assert!(!det.is_finished(), "the request still waits for the UE");
 
+        // A report without a usable measurement does end it, without a position.
+        let empty =
+            crate::lpp_fixtures::provide_location_information(0, crate::lpp_fixtures::empty_ies());
+        let notify = amfd_notify_request(&corr, &supi, &empty);
+        assert_eq!(notify_n1(&notify).await.status, 204);
         let resp = tokio::time::timeout(Duration::from_secs(10), det)
             .await
             .expect("DetermineLocation did not hang")

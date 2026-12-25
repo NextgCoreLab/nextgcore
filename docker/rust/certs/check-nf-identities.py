@@ -81,7 +81,8 @@ compose files in step:
    - nothing committed is an nf-tls Secret or holds a ca.key.
    Rule 5 also covers every file under k8s/, deploy/eks and deploy/helm,
    including scripts that curl the NRF (http://nrf..., any http://
-   .../nnrf-... path).
+   .../nnrf-... path). A recorded.* file of a verify-* overlay is not read: it
+   holds the answers its self-test replays, and configures nothing.
 
 7. Helm (deploy/helm/nextgcore; --helm): the chart derives each NF's
    nfInstanceId and lists it in the rendered <release>-nf-identities
@@ -131,6 +132,8 @@ NRF_BLOCK = re.compile(r'^(\s*)(?:-\s+)?nrf:\s*(?:#.*)?$')
 NRF_SETTING = re.compile(r'nrf[a-z0-9_-]*["\']?[ \t:=,]+["\']?http://', re.I)
 NRF_PATH = re.compile(r'http://(?:nrf[.:]|[^\s"\'`]*/nnrf-)', re.I)
 REPO_DIR = os.path.dirname(os.path.dirname(COMPOSE_DIR))
+# Recorded answers of an overlay's self-test, which configure nothing.
+RECORDED = re.compile(r'/overlays/verify-[a-z0-9-]+/recorded\.(txt|tsv)$')
 K8S_DIRS = ('k8s', os.path.join('deploy', 'eks'))
 HELM_DIR = os.path.join('deploy', 'helm')
 HELM_CHART = os.path.join(REPO_DIR, HELM_DIR, 'nextgcore')
@@ -1343,6 +1346,9 @@ def self_test():
     ]
     for text in good:
         assert plaintext_nrf_uris('f', text) == [], (text, plaintext_nrf_uris('f', text))
+    assert RECORDED.search('/r/deploy/eks/overlays/verify-scp/recorded.txt')
+    for path in ('verify-scp/scenario.sh', 'verify-scp/recorded.yaml', 'demo-x/recorded.txt'):
+        assert not RECORDED.search('/r/deploy/eks/overlays/' + path), path
     # Rule 6: rendered Kubernetes documents.
     import copy
     t6 = {'amf': ('AMF', '6b1d7e3c-0000-4000-8000-000000000af0'),
@@ -1638,7 +1644,8 @@ def main(argv):
     k8s_files = sorted(p for d in K8S_DIRS + (HELM_DIR,)
                        for p in glob.glob(os.path.join(REPO_DIR, d, '**', '*'), recursive=True)
                        if os.path.isfile(p) and not p.endswith('.dryrun.yaml')
-                       and '.dryrun.' not in os.path.basename(p))
+                       and '.dryrun.' not in os.path.basename(p)
+                       and not RECORDED.search(p))
     for path in k8s_files:
         with open(path, encoding='utf-8', errors='replace') as f:
             errors += plaintext_nrf_uris(os.path.relpath(path, REPO_DIR), f.read())

@@ -28,6 +28,7 @@ fn subscription(id: &str, nf_type: Option<&str>, cond: Option<SubscrCond>) -> Su
         validity_duration: 3600,
         req_notif_events: None,
         service_map: false,
+        consumer: Default::default(),
         notif_condition: None,
         owner: None,
     }
@@ -88,7 +89,13 @@ fn a_member_name_with_quotes_leaves_the_body_valid() {
 
 #[test]
 fn the_authorization_attributes_are_not_sent() {
-    let amf = subscription("s", Some("AMF"), None);
+    let unknown = subscription("s", Some("AMF"), None);
+    let mut amf = unknown.clone();
+    let claims = crate::access::Claims {
+        plmns: vec![json!({"mcc": "001", "mnc": "01"})],
+        ..Default::default()
+    };
+    amf.consumer = crate::access::Consumer::new(None, &claims);
     let lists = json!({
         "allowedNfTypes": ["AMF"], "allowedPlmns": [{"mcc": "001", "mnc": "01"}],
         "nfServices": [{"serviceInstanceId": "0", "serviceName": "nsmf-pdusession",
@@ -101,6 +108,12 @@ fn the_authorization_attributes_are_not_sent() {
     let listed = profile(lists);
     let body = told(None, Some(&listed), &amf);
     assert!(!body.to_string().contains("allowed"), "{body}");
+    let of_unknown_plmn = told(None, Some(&listed), &unknown);
+    assert_eq!(
+        of_unknown_plmn,
+        Value::Null,
+        "#2709: not known to be of 001-01"
+    );
     let services = body["nfProfile"]["nfServices"].as_array().expect("array");
     assert_eq!(services.len(), 2);
     assert!(services.iter().any(|s| s["priority"] == 1), "{body}");

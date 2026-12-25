@@ -2,10 +2,16 @@
 //!
 //! Port of src/sepp/n32c-handler.c - Security capability request/response handlers
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use crate::context::{
     normalized_sepp_fqdn, sepp_self, PlmnId, SecurityCapability, SecurityCapabilityConfig, SeppNode,
 };
-use crate::prins::{DataTypeProfile, IeDescriptor, IeLocation};
+use crate::intermediary::{modifiable_ies, Intermediaries};
+use crate::prins::{add_key, IeLocation, VerifyingKeys, MAX_KEYS};
+use crate::protection_policy::{check_peer_policy, select_protection_policy};
+use nextgcore_sbi::server::DEFAULT_MAX_REQUEST_BODY_SIZE;
 
 /// Security capability request data (from OpenAPI SecNegotiateReqData)
 #[derive(Debug, Clone, Default)]
@@ -224,9 +230,8 @@ pub fn handle_security_capability_response(
 /// N32-c TLS connection's 64-octet RFC 5705 master exporter (see
 /// [`derive_n32f_key_material`]). Both SEPPs export that secret from the N32-c
 /// TLS connection; it is NEVER carried in this message, so there is no
-/// `keyNonce`. The asymmetric (ES256) public key each SEPP uses to sign its
-/// modificationsBlock entries IS exchanged here so the receiver can verify them
-/// (TS 33.501 §13.2.4.6).
+/// `keyNonce`. The public keys of the roaming intermediaries of each SEPP are, as
+/// they verify the modificationsBlock entries (TS 33.501 §13.2.4.6).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecParamExchReqData {
@@ -258,15 +263,10 @@ pub struct SecParamExchReqData {
     /// Named security profiles the requester supports (opaque identifiers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sec_profiles: Option<Vec<String>>,
-    /// IPX provider security info (raw public keys / certificates) of the RIs
-    /// on the requester's side, incl. this SEPP's own ES256 modifications-
-    /// signing raw public key (TS 29.573 §6.1.5.2.15; TS 33.501 §13.2.4.6).
+    /// Raw public keys and certificates of the RIs on the requester's side (TS
+    /// 29.573 §6.1.5.2.15). This SEPP has none and leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipx_provider_sec_info_list: Option<Vec<IpxProviderSecInfo>>,
-    /// Requester's N32-c API root so the responder can deliver n32f-error
-    /// reports (practical extension; the spec resolves the sender FQDN)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sender_api_root: Option<String>,
 }
 
 /// Security parameter exchange response (SecParamExchRspData)
@@ -282,10 +282,12 @@ pub struct SecParamExchRspData {
     pub sender: Option<String>,
     /// N32-f context ID allocated by the responder
     pub n32f_context_id: String,
-    /// Selected JWE cipher suite
-    pub selected_jwe_cipher_suite: String,
-    /// Selected JWS cipher suite
-    pub selected_jws_cipher_suite: String,
+    /// Selected JWE cipher suite, in the answer to a request with cipher suites
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_jwe_cipher_suite: Option<String>,
+    /// Selected JWS cipher suite, in the same way
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_jws_cipher_suite: Option<String>,
     /// The protection policy selected by the responder (intersection of the
     /// requester's policy with local capability; TS 29.573 §6.1.5.2.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,8 +295,7 @@ pub struct SecParamExchRspData {
     /// The security profiles selected by the responder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sel_sec_profiles: Option<Vec<String>>,
-    /// IPX provider security info on the responder's side, incl. this SEPP's own
-    /// ES256 modifications-signing raw public key (TS 29.573 §6.1.5.2.15).
+    /// The same on the responder's side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipx_provider_sec_info_list: Option<Vec<IpxProviderSecInfo>>,
 }
@@ -305,7 +306,7 @@ pub struct SecParamExchRspData {
 // ============================================================================
 
 /// Kind of IE for the data-type encryption policy (TS 29.573 `IeType`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum IeType {
     Ueid,
@@ -316,25 +317,47 @@ pub enum IeType {
     RecursiveNonLeaf,
     Other,
     Nonsensitive,
+    /// A type that the specification does not have; the schema allows any string.
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 /// Protection & modification policy for a single IE (TS 29.573 `IeInfo`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IeInfo {
     /// Location of the IE in the HTTP message.
     pub ie_loc: IeLocation,
     /// Kind of the IE (drives whether `dataTypeEncPolicy` encrypts it).
     pub ie_type: IeType,
-    /// RFC 6901 pointer of the IE in the request body.
+    /// The IE in a request: the RFC 6901 pointer of an attribute of the body, or the
+    /// name of a header, a query parameter or a variable of the path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub req_ie: Option<String>,
-    /// RFC 6901 pointer of the IE in the response body.
+    /// The IE in an answer, in the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rsp_ie: Option<String>,
     /// Whether an IPX may modify the IE.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_modifiable: Option<bool>,
+    /// The IPX providers that may modify it, when not all may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_modifiable_by_ipx: Option<BTreeMap<String, bool>>,
+    /// The pointer of the ancestor of a recursive IE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ancestor_ie: Option<String>,
+}
+
+/// Which service operation an [`ApiIeMapping`] is for (TS 29.573 Table
+/// 6.1.5.2.9-1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum ApiSignature {
+    /// `{apiRoot}/nudm-sdm/v2/{supi}/am-data`: only the version is resolved.
+    Uri(String),
+    /// `CallbackName`, with a value of TS 29.500 Annex B.
+    #[serde(rename_all = "camelCase")]
+    Callback { callback_type: String },
 }
 
 /// API URI → IE mapping the protection policy applies to (TS 29.573
@@ -342,8 +365,7 @@ pub struct IeInfo {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiIeMapping {
-    /// API signature (here the service name, e.g. "nudm-sdm").
-    pub api_signature: String,
+    pub api_signature: ApiSignature,
     /// HTTP method the mapping applies to.
     pub api_method: String,
     /// IEs of this API and their protection policy.
@@ -375,109 +397,6 @@ pub struct IpxProviderSecInfo {
     /// X.509 certificates of the IPX.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate_list: Option<Vec<String>>,
-}
-
-/// This SEPP's local protection-policy capability: the API → IE mapping it
-/// understands and the IE types it is willing to encrypt. The runtime profile
-/// set is the projection of this policy under the negotiated `dataTypeEncPolicy`
-/// (see [`profiles_from_protection_policy`]).
-pub fn local_protection_policy() -> ProtectionPolicy {
-    let body_ie = |ptr: &str, ie_type: IeType| IeInfo {
-        ie_loc: IeLocation::Body,
-        ie_type,
-        req_ie: Some(ptr.to_string()),
-        rsp_ie: None,
-        is_modifiable: Some(false),
-    };
-    ProtectionPolicy {
-        api_ie_mapping_list: vec![
-            ApiIeMapping {
-                api_signature: "nudm-sdm".to_string(),
-                api_method: "GET".to_string(),
-                ie_list: vec![
-                    body_ie("/supi", IeType::Ueid),
-                    body_ie("/pei", IeType::Ueid),
-                    body_ie("/gpsi", IeType::Ueid),
-                ],
-            },
-            ApiIeMapping {
-                api_signature: "nudm-uecm".to_string(),
-                api_method: "PUT".to_string(),
-                ie_list: vec![
-                    body_ie("/supi", IeType::Ueid),
-                    body_ie("/pei", IeType::Ueid),
-                ],
-            },
-            ApiIeMapping {
-                api_signature: "nausf-auth".to_string(),
-                api_method: "POST".to_string(),
-                ie_list: vec![
-                    body_ie("/supiOrSuci", IeType::Ueid),
-                    body_ie("/authenticationVector", IeType::AuthenticationMaterial),
-                ],
-            },
-        ],
-        data_type_enc_policy: Some(vec![IeType::Ueid, IeType::AuthenticationMaterial]),
-    }
-}
-
-/// Project a `ProtectionPolicy` into the runtime `DataTypeProfile` set: for each
-/// mapped API, collect the BODY IEs whose `ieType` is in `enc_types` as the IEs
-/// to encrypt. Both SEPPs run this over the same negotiated policy so they
-/// derive an identical encryption profile (byte-symmetric protect/unprotect).
-pub fn profiles_from_protection_policy(
-    policy: &ProtectionPolicy,
-    enc_types: &[IeType],
-) -> Vec<DataTypeProfile> {
-    policy
-        .api_ie_mapping_list
-        .iter()
-        .map(|mapping| {
-            let encrypt_ies = mapping
-                .ie_list
-                .iter()
-                .filter(|ie| ie.ie_loc == IeLocation::Body && enc_types.contains(&ie.ie_type))
-                .filter_map(|ie| {
-                    ie.req_ie.as_ref().map(|p| IeDescriptor {
-                        location: "BODY".to_string(),
-                        path: p.clone(),
-                    })
-                })
-                .collect();
-            DataTypeProfile {
-                id: format!("{}-profile", mapping.api_signature),
-                service_name: mapping.api_signature.clone(),
-                encrypt_ies,
-            }
-        })
-        .collect()
-}
-
-/// Negotiate the peer's advertised protection policy against local capability.
-/// Returns `(selected_policy, runtime_profiles)`: the selected policy carries
-/// the local API→IE mapping and the **intersection** of the peer's and local
-/// `dataTypeEncPolicy`; the runtime profiles are that selection projected to
-/// the IEs actually encrypted. A peer that advertises no policy falls back to
-/// the full local capability (matched-sim happy path unchanged).
-pub fn negotiate_protection_policy(
-    peer: Option<&ProtectionPolicy>,
-) -> (ProtectionPolicy, Vec<DataTypeProfile>) {
-    let local = local_protection_policy();
-    let local_types = local.data_type_enc_policy.clone().unwrap_or_default();
-    let agreed_types: Vec<IeType> = match peer.and_then(|p| p.data_type_enc_policy.as_ref()) {
-        Some(peer_types) => local_types
-            .iter()
-            .copied()
-            .filter(|t| peer_types.contains(t))
-            .collect(),
-        None => local_types,
-    };
-    let selected = ProtectionPolicy {
-        api_ie_mapping_list: local.api_ie_mapping_list.clone(),
-        data_type_enc_policy: Some(agreed_types.clone()),
-    };
-    let profiles = profiles_from_protection_policy(&selected, &agreed_types);
-    (selected, profiles)
 }
 
 /// JWE cipher suites this SEPP supports, preference-ordered (TS 33.501
@@ -555,7 +474,9 @@ pub enum N32fDirection {
 /// one (key, salt) pair per (role, direction). Both SEPPs derive an identical
 /// `N32fKeyMaterial` because the master is shared (RFC 5705 exporter) and the
 /// N32-f context ID is canonical (`{initiator}-{responder}`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Every copy is overwritten when it is dropped.
+#[derive(Clone, PartialEq, Eq)]
 pub struct N32fKeyMaterial {
     /// Initiator-originated request: (key, iv_salt)
     pub parallel_req: ([u8; 32], [u8; 8]),
@@ -565,6 +486,27 @@ pub struct N32fKeyMaterial {
     pub reverse_req: ([u8; 32], [u8; 8]),
     /// Responder-originated response: (key, iv_salt)
     pub reverse_resp: ([u8; 32], [u8; 8]),
+}
+
+impl std::fmt::Debug for N32fKeyMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("N32fKeyMaterial(redacted)")
+    }
+}
+
+impl Drop for N32fKeyMaterial {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for (key, salt) in [
+            &mut self.parallel_req,
+            &mut self.parallel_resp,
+            &mut self.reverse_req,
+            &mut self.reverse_resp,
+        ] {
+            key.zeroize();
+            salt.zeroize();
+        }
+    }
 }
 
 impl N32fKeyMaterial {
@@ -697,13 +639,16 @@ fn resolve_exporter_secret(
     ))
 }
 
-/// Why a parameter exchange request is refused.
+/// Why a parameter exchange gives no context: the request or the answer of the peer
+/// is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExchangeParamsError {
     /// No PRINS was negotiated with the SEPP that asks.
     NotNegotiated(String),
     /// The offered parameters and the local ones have nothing in common.
     Mismatch(String),
+    /// An exchange without cipher suites is for a context that is not there.
+    NoContext,
     /// A key or certificate in `ipxProviderSecInfoList` cannot be read.
     BadSecurityInfo(String),
     /// This SEPP cannot make the context: no FQDN or no TLS exporter secret.
@@ -717,6 +662,7 @@ impl ExchangeParamsError {
         match self {
             Self::NotNegotiated(_) => (403, "NEGOTIATION_NOT_ALLOWED"),
             Self::Mismatch(_) => (409, "REQUESTED_PARAM_MISMATCH"),
+            Self::NoContext => (404, "CONTEXT_NOT_FOUND"),
             Self::BadSecurityInfo(_) => (400, "OPTIONAL_IE_INCORRECT"),
             Self::Local(_) => (500, "SYSTEM_FAILURE"),
         }
@@ -730,19 +676,17 @@ impl std::fmt::Display for ExchangeParamsError {
             | Self::Mismatch(detail)
             | Self::BadSecurityInfo(detail)
             | Self::Local(detail) => f.write_str(detail),
+            Self::NoContext => f.write_str("Unknown n32fContextId"),
         }
     }
 }
 
-/// Handle an exchange-params request (responder side). Selects cipher
-/// suites, allocates a local N32-f context ID, derives and installs the
-/// session key on `node`, and returns the response to send. `secret` is the
-/// exporter secret of the TLS connection the request came on.
-pub fn handle_exchange_params_request(
-    node: &mut SeppNode,
+/// The SEPP that sent a parameter exchange to this one: the peer of `node`, with
+/// which PRINS is negotiated.
+fn sender_of_request(
+    node: &SeppNode,
     req: &SecParamExchReqData,
-    secret: Option<&[u8]>,
-) -> Result<SecParamExchRspData, ExchangeParamsError> {
+) -> Result<String, ExchangeParamsError> {
     // `sender` is optional: absent means "the peer this association is with".
     // Present-and-different is still a mismatch, because a body naming a third party
     // on an established association is either misrouted or an impersonation attempt.
@@ -761,6 +705,103 @@ pub fn handle_exchange_params_request(
             "exchange-params requires negotiated PRINS".to_string(),
         ));
     }
+    Ok(sender)
+}
+
+impl SecParamExchReqData {
+    /// Whether this is an exchange of the protection policy or the security
+    /// information list alone, for a context that is there (TS 29.573 §5.2.3.3,
+    /// §5.2.3.4).
+    pub fn is_update(&self) -> bool {
+        self.jwe_cipher_suite_list.is_empty()
+            && self.jws_cipher_suite_list.is_empty()
+            && (self.protection_policy_info.is_some()
+                || self.sec_profiles.is_some()
+                || self.ipx_provider_sec_info_list.is_some())
+    }
+}
+
+/// What an exchange without cipher suites changes in the context.
+#[derive(Debug, Default)]
+pub struct ParameterUpdate {
+    /// For [`crate::context::N32fSecurityInfo::verifying_keys`].
+    pub verifying_keys: Option<VerifyingKeys>,
+    /// For [`crate::context::N32fSecurityInfo::modifiable`].
+    pub modifiable: Option<Vec<ApiIeMapping>>,
+}
+
+/// Handle an exchange without cipher suites ([`SecParamExchReqData::is_update`]).
+/// The answer has the parts that the request has. The update is for the context ([`crate::context::SeppContext::node_update_context`]).
+/// After an error the old values stay.
+pub fn handle_parameter_update(
+    node: &SeppNode,
+    req: &SecParamExchReqData,
+) -> Result<(SecParamExchRspData, ParameterUpdate), ExchangeParamsError> {
+    let sender = sender_of_request(node, req)?;
+    let context = node
+        .n32f_security
+        .as_ref()
+        .filter(|context| {
+            let id = &context.peer_context_id;
+            id.eq_ignore_ascii_case(&req.n32f_context_id)
+        })
+        .ok_or(ExchangeParamsError::NoContext)?;
+    let mismatch = |detail: String| ExchangeParamsError::Mismatch(detail);
+    let policy = req.protection_policy_info.as_ref();
+    if policy.is_some() {
+        check_peer_policy(&node.receiver, policy, &demanded_of(&node.receiver))
+            .map_err(mismatch)?;
+    } else if req.sec_profiles.is_some() {
+        return Err(mismatch("no security profile is supported".to_string()));
+    }
+    let list = req.ipx_provider_sec_info_list.as_deref();
+    let own = intermediaries_of(&node.receiver);
+    let keys = keys_for_context(&sender, list, own.as_deref())?;
+    let (local_fqdn, _) = local_identity().map_err(ExchangeParamsError::Local)?;
+    let answer = SecParamExchRspData {
+        sender: Some(local_fqdn),
+        n32f_context_id: context.local_context_id.clone(),
+        selected_jwe_cipher_suite: None,
+        selected_jws_cipher_suite: None,
+        sel_protection_policy_info: policy
+            .map(|policy| select_protection_policy(Some(policy), own.as_deref())),
+        sel_sec_profiles: None,
+        ipx_provider_sec_info_list: list.and_then(|_| nodes_of(own.as_deref())),
+    };
+    check_size(node, &answer)?;
+    let update = ParameterUpdate {
+        verifying_keys: list.map(|_| keys),
+        modifiable: policy.map(|policy| modifiable_ies(Some(policy))),
+    };
+    Ok((answer, update))
+}
+
+/// An answer that the peer SEPP would refuse for its size is not sent: the selected
+/// policy has the entries of both SEPPs.
+fn check_size(node: &SeppNode, answer: &SecParamExchRspData) -> Result<(), ExchangeParamsError> {
+    let bytes = serde_json::to_vec(answer).map_or(usize::MAX, |body| body.len());
+    if bytes > DEFAULT_MAX_REQUEST_BODY_SIZE {
+        log::error!(
+            "[{}] the protection policy of the peer SEPP is too large: the answer with the \
+             selected policy has {bytes} bytes, and the limit is {DEFAULT_MAX_REQUEST_BODY_SIZE}",
+            node.receiver
+        );
+        let detail = "protectionPolicyInfo is too large to select from";
+        return Err(ExchangeParamsError::Mismatch(detail.to_string()));
+    }
+    Ok(())
+}
+
+/// Handle an exchange-params request (responder side). Selects cipher
+/// suites, allocates a local N32-f context ID, derives and installs the
+/// session key on `node`, and returns the response to send. `secret` is the
+/// exporter secret of the TLS connection the request came on.
+pub fn handle_exchange_params_request(
+    node: &mut SeppNode,
+    req: &SecParamExchReqData,
+    secret: Option<&[u8]>,
+) -> Result<SecParamExchRspData, ExchangeParamsError> {
+    let sender = sender_of_request(node, req)?;
 
     let mismatch = |detail: &str| ExchangeParamsError::Mismatch(detail.to_string());
     let jwe = select_cipher_suite(&req.jwe_cipher_suite_list, SUPPORTED_JWE_SUITES)
@@ -768,14 +809,29 @@ pub fn handle_exchange_params_request(
     let jws = select_cipher_suite(&req.jws_cipher_suite_list, SUPPORTED_JWS_SUITES)
         .ok_or_else(|| mismatch("No mutually supported JWS cipher suite"))?;
 
+    let policy = req.protection_policy_info.as_ref();
+    check_peer_policy(&node.receiver, policy, &demanded_of(&node.receiver))
+        .map_err(|e| mismatch(&e))?;
+
     let (local_fqdn, _) = local_identity().map_err(ExchangeParamsError::Local)?;
 
-    let local_context_id = crate::prins::generate_n32f_context_id();
+    let own = intermediaries_of(&node.receiver);
+    let answer = SecParamExchRspData {
+        sender: Some(local_fqdn.clone()),
+        n32f_context_id: crate::prins::generate_n32f_context_id(),
+        selected_jwe_cipher_suite: Some(jwe.clone()),
+        selected_jws_cipher_suite: Some(jws.clone()),
+        sel_protection_policy_info: Some(select_protection_policy(policy, own.as_deref())),
+        sel_sec_profiles: req.sec_profiles.clone(),
+        ipx_provider_sec_info_list: nodes_of(own.as_deref()),
+    };
+    check_size(node, &answer)?;
+    let local_context_id = answer.n32f_context_id.clone();
 
-    // Register the requester's ES256 modifications-signing public key so we
-    // can verify its modificationsBlock entries (TS 33.501 §13.2.4.6).
-    register_peer_ipx_sec_info(&sender, req.ipx_provider_sec_info_list.as_deref())
-        .map_err(ExchangeParamsError::BadSecurityInfo)?;
+    // The keys that verify the modificationsBlock of this context's messages
+    // (TS 33.501 §13.2.4.7).
+    let list = req.ipx_provider_sec_info_list.as_deref();
+    let verifying_keys = keys_for_context(&sender, list, own.as_deref())?;
 
     // TS 33.501 §13.2.4.4.1: derive the full N32-f key hierarchy from the
     // 64-octet N32 master (RFC 5705 exporter). The requester is the N32-c
@@ -789,35 +845,23 @@ pub fn handle_exchange_params_request(
         &local_context_id,
         allow_insecure_no_tls(),
     )
+    .map(zeroize::Zeroizing::new)
     .map_err(ExchangeParamsError::Local)?;
     let n32_context_id = canonical_n32f_context_id(&req.n32f_context_id, &local_context_id);
     let key_material = derive_n32f_key_material(&master, &n32_context_id);
 
-    // Negotiate the protection policy: intersect the requester's advertised
-    // policy with local capability, and drive the runtime encryption profile
-    // set from the NEGOTIATED dataTypeEncPolicy (TS 29.573 §6.1.5.2.4/.6).
-    let (sel_policy, enc_profiles) =
-        negotiate_protection_policy(req.protection_policy_info.as_ref());
-
-    // #2087: the context this one replaces leaves no SEQ or replay state.
-    if let Some(old) = node.n32f_security.as_ref() {
-        crate::prins::forget_context(&old.kid);
-    }
     node.n32f_security = Some(crate::context::N32fSecurityInfo {
         local_context_id: local_context_id.clone(),
         peer_context_id: req.n32f_context_id.clone(),
         key_material,
         role: N32fRole::Responder,
         kid: n32_context_id,
+        seq: Default::default(),
         jwe_cipher_suite: jwe.clone(),
         jws_cipher_suite: jws.clone(),
-        enc_profiles,
+        verifying_keys,
+        modifiable: Arc::new(modifiable_ies(policy)),
     });
-
-    // Learn where to deliver n32f-error reports for this peer
-    if let Some(ref api_root) = req.sender_api_root {
-        node.peer_api_root = Some(api_root.clone());
-    }
 
     log::info!(
         "[{}] N32-f params exchanged: jwe={jwe} jws={jws} local_ctx={local_context_id} peer_ctx={}",
@@ -825,54 +869,50 @@ pub fn handle_exchange_params_request(
         crate::prins::logged_id(&req.n32f_context_id)
     );
 
-    let local_ipx = local_ipx_provider_sec_info(&local_fqdn);
-    Ok(SecParamExchRspData {
-        sender: Some(local_fqdn),
-        n32f_context_id: local_context_id,
-        selected_jwe_cipher_suite: jwe,
-        selected_jws_cipher_suite: jws,
-        sel_protection_policy_info: Some(sel_policy),
-        sel_sec_profiles: req.sec_profiles.clone(),
-        ipx_provider_sec_info_list: local_ipx,
-    })
+    Ok(answer)
 }
 
 /// Handle an exchange-params response (initiator side). Verifies the
 /// selected suites, derives and installs the session key on `node`. `secret` is
-/// the exporter secret of the TLS connection that carried the exchange.
+/// the exporter secret of the TLS connection that carried the exchange. After an
+/// error nothing of the answer is kept.
 pub fn handle_exchange_params_response(
     node: &mut SeppNode,
     sent_req: &SecParamExchReqData,
     rsp: &SecParamExchRspData,
     secret: Option<&[u8]>,
-) -> Result<(), String> {
+) -> Result<(), ExchangeParamsError> {
     // Optional `sender`, same rule as the request leg.
     let sender = match rsp.sender.as_deref().filter(|s| !s.is_empty()) {
         Some(s) if !same_sepp(s, &node.receiver) => {
-            return Err(format!(
+            return Err(ExchangeParamsError::NotNegotiated(format!(
                 "FQDN mismatch: expected [{}], got [{}]",
                 node.receiver,
                 crate::prins::logged_fqdn(s)
-            ));
+            )));
         }
         _ => node.receiver.clone(),
     };
-    if !SUPPORTED_JWE_SUITES.contains(&rsp.selected_jwe_cipher_suite.as_str()) {
-        return Err(format!(
-            "Peer selected unsupported JWE suite [{}]",
-            rsp.selected_jwe_cipher_suite
-        ));
-    }
-    if !SUPPORTED_JWS_SUITES.contains(&rsp.selected_jws_cipher_suite.as_str()) {
-        return Err(format!(
-            "Peer selected unsupported JWS suite [{}]",
-            rsp.selected_jws_cipher_suite
-        ));
-    }
+    // Both, as the request had cipher suites of both kinds.
+    let selected = |kind: &str, suite: &Option<String>, supported: &[&str]| match suite {
+        Some(suite) if supported.contains(&suite.as_str()) => Ok(suite.clone()),
+        _ => Err(ExchangeParamsError::Mismatch(format!(
+            "Peer selected no {kind} suite that this SEPP offers"
+        ))),
+    };
+    let jwe = selected("JWE", &rsp.selected_jwe_cipher_suite, SUPPORTED_JWE_SUITES)?;
+    let jws = selected("JWS", &rsp.selected_jws_cipher_suite, SUPPORTED_JWS_SUITES)?;
 
-    // Register the responder's ES256 modifications-signing public key so we
-    // can verify its modificationsBlock entries (TS 33.501 §13.2.4.6).
-    register_peer_ipx_sec_info(&sender, rsp.ipx_provider_sec_info_list.as_deref())?;
+    let policy = rsp.sel_protection_policy_info.as_ref();
+    check_peer_policy(&node.receiver, policy, &demanded_of(&node.receiver)).map_err(|e| {
+        ExchangeParamsError::Mismatch(format!("the policy that the peer SEPP selected: {e}"))
+    })?;
+
+    // The keys that verify the modificationsBlock of this context's messages
+    // (TS 33.501 §13.2.4.7).
+    let own = intermediaries_of(&node.receiver);
+    let list = rsp.ipx_provider_sec_info_list.as_deref();
+    let verifying_keys = keys_for_context(&sender, list, own.as_deref())?;
 
     // TS 33.501 §13.2.4.4.1: derive the full N32-f key hierarchy from the
     // 64-octet N32 master (RFC 5705 exporter). We (the request sender) are the
@@ -885,46 +925,71 @@ pub fn handle_exchange_params_response(
         &sent_req.n32f_context_id,
         &rsp.n32f_context_id,
         allow_insecure_no_tls(),
-    )?;
+    )
+    .map(zeroize::Zeroizing::new)
+    .map_err(ExchangeParamsError::Local)?;
     let n32_context_id = canonical_n32f_context_id(&sent_req.n32f_context_id, &rsp.n32f_context_id);
     let key_material = derive_n32f_key_material(&master, &n32_context_id);
 
-    // Adopt the protection policy the responder selected, projecting its
-    // negotiated dataTypeEncPolicy to the runtime encryption profile set. Both
-    // SEPPs project the same selected policy, so they encrypt identical IEs.
-    let enc_profiles = match rsp.sel_protection_policy_info.as_ref() {
-        Some(sel) => {
-            let types = sel.data_type_enc_policy.clone().unwrap_or_default();
-            profiles_from_protection_policy(sel, &types)
-        }
-        None => negotiate_protection_policy(None).1,
-    };
-
-    // #2087: the context this one replaces leaves no SEQ or replay state.
-    if let Some(old) = node.n32f_security.as_ref() {
-        crate::prins::forget_context(&old.kid);
-    }
     node.n32f_security = Some(crate::context::N32fSecurityInfo {
         local_context_id: sent_req.n32f_context_id.clone(),
         peer_context_id: rsp.n32f_context_id.clone(),
         key_material,
         role: N32fRole::Initiator,
         kid: n32_context_id,
-        jwe_cipher_suite: rsp.selected_jwe_cipher_suite.clone(),
-        jws_cipher_suite: rsp.selected_jws_cipher_suite.clone(),
-        enc_profiles,
+        seq: Default::default(),
+        jwe_cipher_suite: jwe.clone(),
+        jws_cipher_suite: jws.clone(),
+        verifying_keys,
+        modifiable: Arc::new(modifiable_ies(policy)),
     });
 
     log::info!(
-        "[{}] N32-f params confirmed: jwe={} jws={} local_ctx={} peer_ctx={}",
+        "[{}] N32-f params confirmed: jwe={jwe} jws={jws} local_ctx={} peer_ctx={}",
         node.receiver,
-        rsp.selected_jwe_cipher_suite,
-        rsp.selected_jws_cipher_suite,
         sent_req.n32f_context_id,
         crate::prins::logged_id(&rsp.n32f_context_id)
     );
 
     Ok(())
+}
+
+/// The types that `--peer-encryption` demands of the policy of peer SEPP `fqdn`.
+fn demanded_of(fqdn: &str) -> Vec<IeType> {
+    sepp_self()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .peer_policy
+        .encryption_of(fqdn)
+        .to_vec()
+}
+
+/// What `--peer-intermediary` says about the way to peer SEPP `fqdn`.
+pub(crate) fn intermediaries_of(fqdn: &str) -> Option<Arc<Intermediaries>> {
+    sepp_self()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .peer_policy
+        .intermediaries_of(fqdn)
+}
+
+/// The `ipxProviderSecInfoList` of this SEPP: the nodes on its side.
+pub(crate) fn nodes_of(own: Option<&Intermediaries>) -> Option<Vec<IpxProviderSecInfo>> {
+    own.map(|own| own.nodes.clone())
+        .filter(|nodes| !nodes.is_empty())
+}
+
+/// The keys of the intermediaries on the side of `peer`, which sent `list`.
+fn keys_for_context(
+    peer: &str,
+    list: Option<&[IpxProviderSecInfo]>,
+    own: Option<&Intermediaries>,
+) -> Result<VerifyingKeys, ExchangeParamsError> {
+    let keys = verifying_keys_of(peer, list).map_err(ExchangeParamsError::BadSecurityInfo)?;
+    Ok(match own {
+        Some(own) => own.keys_of_peer(peer, keys),
+        None => keys,
+    })
 }
 
 /// Get this SEPP's sender FQDN from the global context
@@ -940,85 +1005,50 @@ fn local_identity() -> Result<(String, ()), String> {
     Ok((sender, ()))
 }
 
-/// PEM-encode this SEPP's ES256 modifications-signing public key for the
-/// exchange-params message, ensuring a local identity exists first.
-fn local_signing_public_key_pem() -> Option<String> {
-    use p256::pkcs8::{EncodePublicKey, LineEnding};
-    // Lazily mint an identity if none was provisioned, so a SEPP always has
-    // an asymmetric signing key for the modificationsBlock.
-    if crate::prins::local_signing_key().is_none() {
-        crate::prins::generate_local_identity();
-    }
-    let sk = crate::prins::local_signing_key()?;
-    let vk = sk.verifying_key();
-    vk.to_public_key_pem(LineEnding::LF).ok()
-}
-
-/// Build this SEPP's `IpxProviderSecInfo` advertising its ES256 modifications-
-/// signing raw public key (RFC 7468 SubjectPublicKeyInfo PEM) under `fqdn`. In
-/// this deployment the SEPP is the sole reformatting entity (RI) on its side, so
-/// it advertises its own signing key so the peer can verify the modificationsBlock
-/// entries it originates (TS 29.573 §6.1.5.2.15, TS 33.501 §13.2.4.6).
-pub fn local_ipx_provider_sec_info(fqdn: &str) -> Option<Vec<IpxProviderSecInfo>> {
-    local_signing_public_key_pem().map(|pem| {
-        vec![IpxProviderSecInfo {
-            ipx_provider_id: fqdn.to_string(),
-            raw_public_key_list: Some(vec![pem]),
-            certificate_list: None,
-        }]
-    })
-}
-
-/// Register the ES256 modifications-signing public keys a peer advertises in its
-/// `ipxProviderSecInfoList` (TS 29.573 §6.1.5.2.15/§6.1.5.2.18). An RI may carry
-/// its signing key either as a raw `rawPublicKeyList` (RFC 7468 SubjectPublicKeyInfo
-/// PEM) or inside an X.509 `certificateList`; both are OPTIONAL and both are
-/// honoured here, stored under the RI's `ipxProviderId` so the modificationsBlock
-/// JWS entries that RI signs can be verified (TS 33.501 §13.2.4.6). The list
-/// itself is OPTIONAL (only `n32fContextId` is mandatory in SecParamExchReqData),
-/// so a missing/empty list is accepted; any later modificationsBlock from an
-/// unregistered signer is still rejected at unprotect time. Fail-closed: a
-/// malformed raw key OR a malformed/non-ES256 certificate fails the handshake.
-fn register_peer_ipx_sec_info(
+/// The ES256 keys in the `ipxProviderSecInfoList` of `peer`, by `ipxProviderId`:
+/// raw public keys (RFC 7468 SubjectPublicKeyInfo PEM) and those of X.509
+/// certificates (TS 29.573 §6.1.5.2.18). The list is optional, and so are both
+/// members; one that cannot be read is an error, and so are more than 8
+/// keys of one intermediary.
+pub(crate) fn verifying_keys_of(
     peer: &str,
     list: Option<&[IpxProviderSecInfo]>,
-) -> Result<(), String> {
-    let Some(list) = list else {
-        return Ok(());
-    };
-    for info in list {
-        if let Some(keys) = info.raw_public_key_list.as_ref() {
-            for pem in keys {
-                let vk = crate::jose::parse_es256_public_key_pem(pem).map_err(|e| {
-                    format!(
-                        "peer [{peer}] RI [{}] sent bad ES256 raw public key: {e}",
-                        crate::prins::logged_fqdn(&info.ipx_provider_id)
-                    )
-                })?;
-                crate::prins::register_verifying_key(info.ipx_provider_id.clone(), vk);
-            }
+) -> Result<VerifyingKeys, String> {
+    let mut found = VerifyingKeys::new();
+    let mut add = |id: &str, key| match add_key(&mut found, id, key) {
+        true => Ok(()),
+        false => {
+            let id = crate::prins::logged_fqdn(id);
+            Err(format!(
+                "peer [{peer}] RI [{id}] has more than {MAX_KEYS} keys"
+            ))
         }
-        if let Some(certs) = info.certificate_list.as_ref() {
-            // certificateList (X.509) signing-key profile: recover each cert's
-            // ES256 SubjectPublicKeyInfo and register it, so a cert-profile RI's
-            // modificationsBlock can be verified (TS 29.573 §6.1.5.2.18).
-            for cert in certs {
-                let vk = crate::jose::parse_es256_public_key_from_cert(cert).map_err(|e| {
-                    format!(
-                        "peer [{peer}] RI [{}] sent bad X.509 signing certificate: {e}",
-                        crate::prins::logged_fqdn(&info.ipx_provider_id)
-                    )
-                })?;
-                crate::prins::register_verifying_key(info.ipx_provider_id.clone(), vk);
-            }
+    };
+    for info in list.unwrap_or_default() {
+        let id = &info.ipx_provider_id;
+        for pem in info.raw_public_key_list.iter().flatten() {
+            let key = crate::jose::parse_es256_public_key_pem(pem).map_err(|e| {
+                let id = crate::prins::logged_fqdn(id);
+                format!("peer [{peer}] RI [{id}] sent bad ES256 raw public key: {e}")
+            })?;
+            add(id, key)?;
+        }
+        for cert in info.certificate_list.iter().flatten() {
+            let key = crate::jose::parse_es256_public_key_from_cert(cert).map_err(|e| {
+                let id = crate::prins::logged_fqdn(id);
+                format!("peer [{peer}] RI [{id}] sent bad X.509 signing certificate: {e}")
+            })?;
+            add(id, key)?;
         }
     }
-    Ok(())
+    Ok(found)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::StoreRefusal;
+    use crate::protection_policy::local_protection_policy;
 
     #[test]
     fn test_handle_security_capability_request_tls() {
@@ -1365,7 +1395,6 @@ mod tests {
             protection_policy_info: None,
             sec_profiles: None,
             ipx_provider_sec_info_list: None,
-            sender_api_root: None,
         };
         let err = handle_exchange_params_request(&mut node_b, &req, None).unwrap_err();
         assert!(err.to_string().contains("JWS cipher suite"), "got: {err}");
@@ -1393,10 +1422,9 @@ mod tests {
             protection_policy_info: None,
             sec_profiles: None,
             ipx_provider_sec_info_list: None,
-            sender_api_root: None,
         };
         let rsp = handle_exchange_params_request(&mut node_b, &req, None).unwrap();
-        assert_eq!(rsp.selected_jwe_cipher_suite, "A128GCM");
+        assert_eq!(rsp.selected_jwe_cipher_suite.as_deref(), Some("A128GCM"));
         assert_eq!(
             crate::jose::JweEnc::from_name("A128GCM").unwrap().key_len(),
             16
@@ -1433,18 +1461,16 @@ mod tests {
                 raw_public_key_list: Some(vec![test_es256_pubkey_pem()]),
                 certificate_list: None,
             }]),
-            sender_api_root: None,
         };
 
         // B (responder) handles it
         let mut node_b = SeppNode::new(10, "sepp-a.example.com");
         node_b.negotiated_security_scheme = SecurityCapability::Prins;
         let rsp = handle_exchange_params_request(&mut node_b, &req, secret).unwrap();
-        assert_eq!(rsp.selected_jwe_cipher_suite, "A256GCM");
-        assert_eq!(rsp.selected_jws_cipher_suite, "ES256");
-        // The responder advertises its own signing pubkey back via ipxProviderSecInfoList.
-        let rsp_ipx = rsp.ipx_provider_sec_info_list.as_ref().unwrap();
-        assert!(rsp_ipx.iter().any(|i| i.raw_public_key_list.is_some()));
+        assert_eq!(rsp.selected_jwe_cipher_suite.as_deref(), Some("A256GCM"));
+        assert_eq!(rsp.selected_jws_cipher_suite.as_deref(), Some("ES256"));
+        // The responder has no intermediary to list.
+        assert!(rsp.ipx_provider_sec_info_list.is_none());
 
         // A (initiator) handles the response
         let mut node_a = SeppNode::new(11, "sepp.local.example.com");
@@ -1468,15 +1494,12 @@ mod tests {
         );
     }
 
-    /// #2096 (R30 on #2092): a second exchange-params that replaces an N32-f
-    /// context drops the replaced context's PRINS SEQ counters and replay
-    /// windows, on the responder (`handle_exchange_params_request`) and on the
-    /// initiator (`handle_exchange_params_response`).
-    ///
-    /// REVERT-VERIFIED: with the prune removed at the responder's install, the
-    /// first state assertion fails; at the initiator's, the second.
+    /// A second exchange-params replaces the N32-f context when it is stored, as
+    /// responder and as initiator, and one that is not stored changes nothing. The
+    /// replaced context keeps its SEQ counters while it is there. The responder
+    /// sends with it until the initiator has used the new one or refuses the old.
     #[test]
-    fn a_replaced_n32f_context_leaves_no_prins_state_2096() {
+    fn a_replaced_n32f_context_keeps_its_seq_counters() {
         let _g = crate::context::lock_global_test_state();
         {
             let ctx = sepp_self();
@@ -1495,41 +1518,152 @@ mod tests {
                 raw_public_key_list: Some(vec![test_es256_pubkey_pem()]),
                 certificate_list: None,
             }]),
-            sender_api_root: None,
         };
         let secret = Some(&[0x5au8; N32F_EXPORTER_SECRET_LEN][..]);
-        let mut node_b = SeppNode::new(20, "sepp-a.example.com");
-        node_b.negotiated_security_scheme = SecurityCapability::Prins;
-        let mut node_a = SeppNode::new(21, "sepp.local.example.com");
-        node_a.negotiated_security_scheme = SecurityCapability::Prins;
+        // Each statement has its own guard: what they call reads the context too.
+        let ctx = sepp_self();
+        let context = || ctx.read().unwrap();
+        for by_peer in [true, false] {
+            let peer = format!("sepp-2096-{by_peer}.example.com");
+            let mut node = context().node_find_or_add(&peer, None).unwrap();
+            node.negotiated_security_scheme = SecurityCapability::Prins;
+            let mut exchange = |id: &str| {
+                let mut req = request(id);
+                req.sender = None;
+                if by_peer {
+                    handle_exchange_params_request(&mut node, &req, secret).unwrap();
+                } else {
+                    let mut responder = SeppNode::new(21, "sepp-a.example.com");
+                    responder.negotiated_security_scheme = SecurityCapability::Prins;
+                    let mut rsp =
+                        handle_exchange_params_request(&mut responder, &req, secret).unwrap();
+                    rsp.sender = None;
+                    handle_exchange_params_response(&mut node, &req, &rsp, secret).unwrap();
+                }
+                node.clone()
+            };
+            let kept = || {
+                let node = context().node_find_by_receiver(&peer).unwrap();
+                node.n32f_security.unwrap().kid
+            };
 
-        // The first context, and SEQ state for it, as after its first message.
-        let req1 = request(&crate::prins::generate_n32f_context_id());
-        let rsp1 = handle_exchange_params_request(&mut node_b, &req1, secret).unwrap();
-        handle_exchange_params_response(&mut node_a, &req1, &rsp1, secret).unwrap();
-        let old = node_b.n32f_security.as_ref().unwrap().kid.clone();
-        assert_eq!(node_a.n32f_security.as_ref().unwrap().kid, old);
-        crate::prins::seed_context_state(&old);
+            // The first context, after its first message.
+            let first = exchange("first");
+            context().node_store_context(&first, by_peer).unwrap();
+            let old = kept();
+            let sent = |kid: &str| {
+                let ctx = crate::sbi_path::build_prins_context(first.id).unwrap();
+                assert_eq!(ctx.kid, kid);
+                ctx.next_send_seq(N32fDirection::Request).unwrap()
+            };
+            assert_eq!(sent(&old), 0);
 
-        // The responder replaces it.
-        let req2 = request(&crate::prins::generate_n32f_context_id());
-        let rsp2 = handle_exchange_params_request(&mut node_b, &req2, secret).unwrap();
-        assert_ne!(node_b.n32f_security.as_ref().unwrap().kid, old);
-        assert_eq!(
-            crate::prins::context_state_len(&old),
-            0,
-            "the responder's replacement drops the old context's state"
-        );
+            let second = exchange("second");
+            if by_peer {
+                context().node_begin_exchange(second.id).unwrap();
+                assert_eq!(
+                    context().node_store_context(&second, true),
+                    Err(StoreRefusal::OwnExchange)
+                );
+                context().node_end_exchange(second.id);
+            }
+            assert_eq!(kept(), old, "not stored yet");
+            assert_eq!(sent(&old), 1);
 
-        // The initiator replaces it too.
-        crate::prins::seed_context_state(&old);
-        handle_exchange_params_response(&mut node_a, &req2, &rsp2, secret).unwrap();
-        assert_ne!(node_a.n32f_security.as_ref().unwrap().kid, old);
-        assert_eq!(
-            crate::prins::context_state_len(&old),
-            0,
-            "the initiator's replacement drops the old context's state"
-        );
+            context().node_store_context(&second, by_peer).unwrap();
+            let new = kept();
+            assert_ne!(new, old);
+            let node = || context().node_find(first.id).unwrap();
+            let previous = node().n32f_previous.unwrap();
+            assert_eq!(previous.security.kid, old);
+            if by_peer {
+                assert_eq!(sent(&old), 2);
+                // The peer has used the old one once more, then the new one.
+                context().node_confirm_context(first.id, &old);
+                assert_eq!(sent(&old), 3);
+                context().node_confirm_context(first.id, &new);
+            }
+            assert_eq!(sent(&new), 0);
+
+            // The peer refuses the context in use, and makes another one.
+            context().node_refuse_context(first.id, &old);
+            assert!(!node().needs_handshake());
+            context().node_refuse_context(first.id, &new);
+            assert!(node().needs_handshake());
+            let third = exchange("third");
+            context().node_store_context(&third, by_peer).unwrap();
+            assert!(!node().needs_handshake());
+            assert_eq!(sent(&kept()), 0);
+            context().node_remove(second.id);
+        }
+    }
+
+    /// Every exchange makes other keys, also with the exporter secret of the same
+    /// connection and when the peer uses its context ID again: the IDs of both
+    /// SEPPs are part of the derivation (TS 33.501 §13.2.4.4.1), and this SEPP
+    /// takes a random one each time. So no key is used with a counter that starts
+    /// again, also not after a restart.
+    #[test]
+    fn exchanges_on_one_connection_have_different_keys() {
+        let _g = crate::context::lock_global_test_state();
+        sepp_self()
+            .write()
+            .unwrap()
+            .set_sender("sepp.local.example.com");
+        let secret = Some(&[0x5au8; N32F_EXPORTER_SECRET_LEN][..]);
+        let request = |id: &str| SecParamExchReqData {
+            sender: None,
+            n32f_context_id: id.to_string(),
+            jwe_cipher_suite_list: vec!["A256GCM".to_string()],
+            jws_cipher_suite_list: vec!["ES256".to_string()],
+            protection_policy_info: None,
+            sec_profiles: None,
+            ipx_provider_sec_info_list: None,
+        };
+        let node = || {
+            let mut node = SeppNode::new(0, "sepp-a.example.com");
+            node.negotiated_security_scheme = SecurityCapability::Prins;
+            node
+        };
+        let mut all = Vec::new();
+        // As responder, to a peer that repeats its ID.
+        for _ in 0..2 {
+            let mut node = node();
+            handle_exchange_params_request(&mut node, &request("0123456789ABCDEF"), secret)
+                .unwrap();
+            all.push(node.n32f_security.unwrap().key_material.clone());
+        }
+        // As initiator, to a peer that repeats its ID.
+        for _ in 0..2 {
+            let mut node = node();
+            let req = request(&crate::prins::generate_n32f_context_id());
+            let rsp = SecParamExchRspData {
+                sender: None,
+                n32f_context_id: "FEDCBA9876543210".to_string(),
+                selected_jwe_cipher_suite: Some("A256GCM".to_string()),
+                selected_jws_cipher_suite: Some("ES256".to_string()),
+                sel_protection_policy_info: None,
+                sel_sec_profiles: None,
+                ipx_provider_sec_info_list: None,
+            };
+            handle_exchange_params_response(&mut node, &req, &rsp, secret).unwrap();
+            all.push(node.n32f_security.unwrap().key_material.clone());
+        }
+        let mut keys: Vec<[u8; 32]> = all
+            .iter()
+            .flat_map(|m| {
+                [
+                    m.parallel_req.0,
+                    m.parallel_resp.0,
+                    m.reverse_req.0,
+                    m.reverse_resp.0,
+                ]
+            })
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), 16);
+        assert_eq!(format!("{:?}", all[0]), "N32fKeyMaterial(redacted)");
     }
 
     /// #100: an `exchange-params` request that OMITS `sender` is accepted end to end
@@ -1555,7 +1689,6 @@ mod tests {
             protection_policy_info: None,
             sec_profiles: None,
             ipx_provider_sec_info_list: None,
-            sender_api_root: None,
         };
 
         set_allow_insecure_no_tls(false);
@@ -1564,7 +1697,7 @@ mod tests {
         node_absent.negotiated_security_scheme = SecurityCapability::Prins;
         let rsp = handle_exchange_params_request(&mut node_absent, &base, Some(&secret))
             .expect("an omitted sender must be accepted and resolve to the association FQDN");
-        assert_eq!(rsp.selected_jws_cipher_suite, "ES256");
+        assert_eq!(rsp.selected_jws_cipher_suite.as_deref(), Some("ES256"));
 
         let mut node_wrong = SeppNode::new(24, "sepp-nosender.example.com");
         node_wrong.negotiated_security_scheme = SecurityCapability::Prins;
@@ -1619,32 +1752,101 @@ mod tests {
             protection_policy_info: None,
             sec_profiles: None,
             ipx_provider_sec_info_list: None,
-            sender_api_root: None,
         };
         let rsp = handle_exchange_params_request(&mut node_b, &req, None).unwrap();
-        assert_eq!(rsp.selected_jws_cipher_suite, "ES256");
-        // And the responder advertises ITS signing key via ipxProviderSecInfoList.
-        assert!(rsp.ipx_provider_sec_info_list.is_some());
+        assert_eq!(rsp.selected_jws_cipher_suite.as_deref(), Some("ES256"));
     }
 
     #[test]
-    fn test_register_peer_ipx_sec_info_registers_raw_keys() {
+    fn raw_public_keys_are_read() {
         let list = vec![IpxProviderSecInfo {
             ipx_provider_id: "ri-unit.example.com".to_string(),
             raw_public_key_list: Some(vec![test_es256_pubkey_pem()]),
             certificate_list: None,
         }];
-        register_peer_ipx_sec_info("sepp-peer.example.com", Some(&list)).unwrap();
-        assert!(crate::prins::all_verifying_keys().contains_key("ri-unit.example.com"));
+        let keys = verifying_keys_of("sepp-peer.example.com", Some(&list)).unwrap();
+        assert!(keys.contains_key("ri-unit.example.com"));
         // Missing list accepted (optional IE).
-        register_peer_ipx_sec_info("sepp-peer.example.com", None).unwrap();
+        assert!(verifying_keys_of("sepp-peer.example.com", None)
+            .unwrap()
+            .is_empty());
         // Malformed raw public key fails the handshake.
         let bad = vec![IpxProviderSecInfo {
             ipx_provider_id: "ri-bad.example.com".to_string(),
             raw_public_key_list: Some(vec!["not-a-pem".to_string()]),
             certificate_list: None,
         }];
-        assert!(register_peer_ipx_sec_info("p", Some(&bad)).is_err());
+        assert!(verifying_keys_of("p", Some(&bad)).is_err());
+    }
+
+    /// #2945: all keys that the peer lists for an intermediary are kept, up to a limit.
+    #[test]
+    fn an_intermediary_can_list_eight_keys() {
+        use p256::pkcs8::EncodePublicKey;
+        let listed = |count: u8| {
+            let pem = |seed: u8| {
+                let key = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+                let key = *key.verifying_key();
+                key.to_public_key_pem(Default::default()).unwrap()
+            };
+            let mut keys: Vec<String> = (1..=count).map(pem).collect();
+            keys.push(pem(1));
+            let list = [IpxProviderSecInfo {
+                ipx_provider_id: "RI.example.com".to_string(),
+                raw_public_key_list: Some(keys),
+                certificate_list: None,
+            }];
+            verifying_keys_of("peer", Some(&list)).map(|keys| keys["ri.example.com"].len())
+        };
+        assert_eq!(listed(8), Ok(8));
+        assert!(listed(9).is_err());
+    }
+
+    /// #2945: two peers that list an intermediary with the same name have a key each,
+    /// for the messages of their own context, and it goes away with that context.
+    #[test]
+    fn the_keys_of_a_peer_belong_to_its_context() {
+        let _g = crate::context::lock_global_test_state();
+        crate::sepp_context_init(16, 16);
+        let ctx = sepp_self();
+        ctx.write().unwrap().set_sender("sepp.local.example.com");
+        let context = || ctx.read().unwrap();
+        let ids = [(0x41u8, "sepp-2945-a"), (0x42, "sepp-2945-b")].map(|(seed, peer)| {
+            use p256::pkcs8::EncodePublicKey;
+            let key = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+            let key = *key.verifying_key();
+            let pem = key.to_public_key_pem(Default::default()).unwrap();
+            let peer = format!("{peer}.example.com");
+            let mut node = context().node_find_or_add(&peer, None).unwrap();
+            node.negotiated_security_scheme = SecurityCapability::Prins;
+            let req = SecParamExchReqData {
+                sender: Some(peer),
+                n32f_context_id: format!("{seed:016x}"),
+                jwe_cipher_suite_list: vec!["A256GCM".to_string()],
+                jws_cipher_suite_list: vec!["ES256".to_string()],
+                protection_policy_info: Some(local_protection_policy()),
+                sec_profiles: None,
+                ipx_provider_sec_info_list: Some(vec![IpxProviderSecInfo {
+                    ipx_provider_id: "ri.example.com".to_string(),
+                    raw_public_key_list: Some(vec![pem]),
+                    certificate_list: None,
+                }]),
+            };
+            let secret = [seed; N32F_EXPORTER_SECRET_LEN];
+            handle_exchange_params_request(&mut node, &req, Some(&secret)).unwrap();
+            context().node_store_context(&node, true).unwrap();
+            (node.id, node.n32f_security.unwrap().local_context_id, key)
+        });
+        for (id, _, key) in &ids {
+            let used = crate::sbi_path::build_prins_context(*id).unwrap();
+            let expected = VerifyingKeys::from([("ri.example.com".to_string(), vec![*key])]);
+            assert_eq!(used.peer_verifying_keys, expected);
+        }
+        let (id, context_id, _) = &ids[0];
+        context().node_delete_context(*id, context_id);
+        let gone = context().node_find(*id).unwrap();
+        assert!(gone.n32f_security.is_none() && gone.n32f_previous.is_none());
+        assert!(crate::sbi_path::build_prins_context(ids[1].0).is_some());
     }
 
     /// Strict-peer (I3): a peer/RI that advertises its ES256 signing key via an
@@ -1653,7 +1855,7 @@ mod tests {
     /// verifies against the registered key — i.e. our SEPP (verifier) accepts a
     /// cert-profile SEPP's (signer's) signature. Fail-closed on a bad cert.
     #[test]
-    fn test_register_peer_ipx_sec_info_registers_certificate_key() {
+    fn the_key_of_a_certificate_is_read() {
         use p256::ecdsa::SigningKey;
         // Signer's real ES256 identity, advertised as an X.509 certificate.
         let sk = SigningKey::from_slice(&[0x33u8; 32]).unwrap();
@@ -1664,14 +1866,12 @@ mod tests {
             raw_public_key_list: None,
             certificate_list: Some(vec![cert_pem]),
         }];
-        register_peer_ipx_sec_info("sepp-peer.example.com", Some(&list)).unwrap();
-
-        // The extracted key is registered and IS the signer's real key.
-        let registered = crate::prins::all_verifying_keys();
+        // The extracted key IS the signer's real key.
+        let registered = verifying_keys_of("sepp-peer.example.com", Some(&list)).unwrap();
         let got = registered
             .get("ri-cert.example.com")
             .expect("certificate signing key registered");
-        assert_eq!(got, &vk);
+        assert_eq!(got[..], [vk]);
 
         // Strict-peer proof: signer signs, our SEPP verifies with the cert key.
         let jws = crate::jose::jws_sign_es256(
@@ -1681,7 +1881,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            crate::jose::jws_verify_es256(got, &jws).unwrap(),
+            crate::jose::jws_verify_es256(&got[0], &jws).unwrap(),
             b"modificationsBlock-entry"
         );
 
@@ -1693,7 +1893,7 @@ mod tests {
                 "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n".to_string(),
             ]),
         }];
-        assert!(register_peer_ipx_sec_info("p", Some(&bad)).is_err());
+        assert!(verifying_keys_of("p", Some(&bad)).is_err());
     }
 
     #[test]
@@ -1713,7 +1913,6 @@ mod tests {
             protection_policy_info: None,
             sec_profiles: None,
             ipx_provider_sec_info_list: None,
-            sender_api_root: None,
         };
         assert!(handle_exchange_params_request(&mut node_b, &req, None).is_err());
     }
@@ -1722,46 +1921,10 @@ mod tests {
     // sepp-05: exchange-params protection-policy negotiation
     // ------------------------------------------------------------------
 
-    /// Intersecting a peer policy that only wants UEID encrypted with local
-    /// capability selects UEID and drives the runtime profile accordingly.
+    /// The exchange-params responder returns the selected policy. Uses a unique
+    /// peer FQDN + the deterministic no-TLS fallback so it never touches the shared TLS-exporter store of the other handshake tests.
     #[test]
-    fn test_negotiate_protection_policy_intersects_enc_types() {
-        let mut peer = local_protection_policy();
-        peer.data_type_enc_policy = Some(vec![IeType::Ueid]);
-        let (sel, profiles) = negotiate_protection_policy(Some(&peer));
-        assert_eq!(
-            sel.data_type_enc_policy.as_deref(),
-            Some(&[IeType::Ueid][..])
-        );
-
-        let nausf = profiles
-            .iter()
-            .find(|p| p.service_name == "nausf-auth")
-            .unwrap();
-        let paths: Vec<&str> = nausf.encrypt_ies.iter().map(|d| d.path.as_str()).collect();
-        assert_eq!(paths, vec!["/supiOrSuci"]);
-
-        // The initiator projects the SAME selected policy and so derives an
-        // identical runtime profile set (byte-symmetric protect/unprotect).
-        let sel_types = sel.data_type_enc_policy.clone().unwrap();
-        let initiator_profiles = profiles_from_protection_policy(&sel, &sel_types);
-        assert_eq!(initiator_profiles, profiles);
-
-        // No peer policy => full local capability (matched-sim path unchanged).
-        let (_, full) = negotiate_protection_policy(None);
-        let nausf_full = full
-            .iter()
-            .find(|p| p.service_name == "nausf-auth")
-            .unwrap();
-        assert_eq!(nausf_full.encrypt_ies.len(), 2);
-    }
-
-    /// The exchange-params responder stores the runtime encryption profile set
-    /// driven by the NEGOTIATED `dataTypeEncPolicy` and returns the selected
-    /// policy. Uses a unique peer FQDN + the deterministic no-TLS fallback so it
-    /// never touches the shared TLS-exporter store of the other handshake tests.
-    #[test]
-    fn test_exchange_params_responder_drives_profiles_from_negotiated_policy() {
+    fn test_exchange_params_responder_returns_the_selected_policy() {
         let _g = crate::context::lock_global_test_state();
         // No TLS exporter is deposited for this peer; enable the lab fallback.
         set_allow_insecure_no_tls(true);
@@ -1772,7 +1935,10 @@ mod tests {
         }
 
         let mut peer_policy = local_protection_policy();
-        peer_policy.data_type_enc_policy = Some(vec![IeType::Ueid]);
+        if let Some(types) = peer_policy.data_type_enc_policy.as_mut() {
+            types.retain(|t| *t != IeType::Other);
+        }
+        let offered = peer_policy.data_type_enc_policy.clone();
 
         let req = SecParamExchReqData {
             sender: Some("sepp-neg-peer.example.com".to_string()),
@@ -1782,7 +1948,6 @@ mod tests {
             protection_policy_info: Some(peer_policy),
             sec_profiles: Some(vec!["profA".to_string()]),
             ipx_provider_sec_info_list: None,
-            sender_api_root: None,
         };
 
         let mut node_b = SeppNode::new(20, "sepp-neg-peer.example.com");
@@ -1792,28 +1957,71 @@ mod tests {
         // The response carries the selected policy with the intersected types
         // and echoes the selected security profiles.
         let sel = rsp.sel_protection_policy_info.as_ref().unwrap();
-        assert_eq!(
-            sel.data_type_enc_policy.as_deref(),
-            Some(&[IeType::Ueid][..])
-        );
+        assert_eq!(sel.data_type_enc_policy, offered);
         assert_eq!(
             rsp.sel_sec_profiles.as_deref(),
             Some(&["profA".to_string()][..])
         );
+    }
 
-        // The stored runtime profiles encrypt exactly the negotiated UEID, not
-        // the (un-negotiated) AUTHENTICATION_MATERIAL.
-        let enc_profiles = node_b.n32f_security.unwrap().enc_profiles;
-        let nausf = enc_profiles
-            .iter()
-            .find(|p| p.service_name == "nausf-auth")
-            .unwrap();
-        let paths: Vec<&str> = nausf.encrypt_ies.iter().map(|d| d.path.as_str()).collect();
-        assert!(paths.contains(&"/supiOrSuci"), "UEID must be encrypted");
-        assert!(
-            !paths.contains(&"/authenticationVector"),
-            "AUTHENTICATION_MATERIAL must NOT be encrypted (not negotiated)"
-        );
+    /// The selected policy has the entries of both SEPPs. If the answer would be over
+    /// the largest message, the request is refused and nothing of it is kept.
+    #[test]
+    fn a_policy_that_makes_the_answer_too_large_is_refused() {
+        let _g = crate::context::lock_global_test_state();
+        set_allow_insecure_no_tls(true);
+        {
+            let ctx = sepp_self();
+            let mut context = ctx.write().unwrap();
+            context.set_sender("sepp.local.example.com");
+        }
+        let own = local_protection_policy();
+        let own_size = serde_json::to_vec(&own).unwrap().len();
+        // The entries of another vendor, whose own size is below the limit.
+        let request = |size: usize| {
+            let mut policy = own.clone();
+            policy.api_ie_mapping_list.clear();
+            let mut left = size;
+            while left > 0 {
+                let mut api = own.api_ie_mapping_list[0].clone();
+                let n = policy.api_ie_mapping_list.len();
+                api.api_signature = ApiSignature::Uri(format!("{{apiRoot}}/vendor/v1/{n}"));
+                left = left.saturating_sub(serde_json::to_vec(&api).unwrap().len());
+                policy.api_ie_mapping_list.push(api);
+            }
+            SecParamExchReqData {
+                sender: Some("sepp-large.example.com".to_string()),
+                n32f_context_id: "00aa11bb22cc33de".to_string(),
+                jwe_cipher_suite_list: vec!["A256GCM".to_string()],
+                jws_cipher_suite_list: vec!["ES256".to_string()],
+                protection_policy_info: Some(policy),
+                sec_profiles: None,
+                ipx_provider_sec_info_list: None,
+            }
+        };
+        let limit = DEFAULT_MAX_REQUEST_BODY_SIZE;
+        for (size, taken) in [
+            (limit - own_size - 20_000, true),
+            (limit - own_size + 20_000, false),
+        ] {
+            let request = request(size);
+            assert!(serde_json::to_vec(&request).unwrap().len() < limit);
+            let mut node = SeppNode::new(21, "sepp-large.example.com");
+            node.negotiated_security_scheme = SecurityCapability::Prins;
+            let result = handle_exchange_params_request(&mut node, &request, None);
+            assert_eq!(node.n32f_security.is_some(), taken, "{size}");
+            match result {
+                Ok(answer) => {
+                    assert!(taken, "{size}");
+                    assert!(serde_json::to_vec(&answer).unwrap().len() <= limit);
+                }
+                Err(error) => {
+                    assert!(!taken, "{size}: {error}");
+                    let wanted = (409, "REQUESTED_PARAM_MISMATCH");
+                    assert_eq!(error.status_and_cause(), wanted);
+                }
+            }
+        }
     }
 
     /// The SecParamExchReqData serializes with the spec field names
@@ -1833,7 +2041,6 @@ mod tests {
                 raw_public_key_list: Some(vec!["rawkey".to_string()]),
                 certificate_list: None,
             }]),
-            sender_api_root: None,
         };
         let v = serde_json::to_value(&req).unwrap();
         let s = serde_json::to_string(&req).unwrap();

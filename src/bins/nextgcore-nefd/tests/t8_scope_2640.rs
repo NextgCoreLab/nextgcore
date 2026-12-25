@@ -207,7 +207,7 @@ async fn ask(nef: &NfProcess, method: &str, path: &str, bearer: Option<&str>) ->
 fn body_for(path: &str) -> Value {
     if path.starts_with("/3gpp-monitoring-event/") {
         json!({
-            "monitoringType": "LOCATION_REPORTING", "supi": "imsi-001010000002640",
+            "monitoringType": "LOCATION_REPORTING", "monitorExpireTime": "2099-01-01T00:00:00Z", "supi": "imsi-001010000002640",
             "notificationDestination": "http://127.0.0.1:9/n",
         })
     } else if path.starts_with("/3gpp-device-triggering/") {

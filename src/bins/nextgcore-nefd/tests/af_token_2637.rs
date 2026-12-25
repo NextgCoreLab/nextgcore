@@ -53,7 +53,7 @@ async fn nefd_verifies_a_presented_token_with_its_nrfs_keys_2637() {
         let client = SbiClient::with_host_port("127.0.0.1", nefd.port());
         let mut request = SbiRequest::post("/3gpp-monitoring-event/v1/af1/subscriptions")
             .with_json_body(&serde_json::json!({
-                "monitoringType": "LOCATION_REPORTING",
+                "monitoringType": "LOCATION_REPORTING", "monitorExpireTime": "2099-01-01T00:00:00Z",
                 "notificationDestination": "http://127.0.0.1:9/n",
                 "supi": "imsi-001010000000001",
                 "accuracy": "CGI_ECGI",

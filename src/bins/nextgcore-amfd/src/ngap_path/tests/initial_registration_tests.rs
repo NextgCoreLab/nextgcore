@@ -87,7 +87,19 @@ pub(super) fn authenticating_ue(
 ) {
     crate::context::amf_context_init(64, 1024, 4096);
     let mut ue = UeNasContext::new(amf_ue_ngap_id, ran_ue_ngap_id, ASSOC, false);
-    ue.auth_ctx_id = format!("auth-{amf_ue_ngap_id}");
+    ue.procedure.authentication = Some(RunningAuthentication {
+        asked: "suci-0-999-70-0-0-0-0000000001".to_string(),
+        subscriber: None,
+        // The one `AusfEnvGuard` names.
+        ausf: (
+            "127.0.0.1".to_string(),
+            std::env::var("AUSF_SBI_PORT")
+                .ok()
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(1),
+        ),
+        auth_ctx_id: format!("auth-{amf_ue_ngap_id}"),
+    });
     ue.amf_ue.registration_type = registration_type;
     ue.amf_ue.access_type = ACCESS_TYPE_3GPP;
     ue.amf_ue.rand = [0x3C; 16];
@@ -417,6 +429,8 @@ async fn sessions_carried_into_the_initial_registration_are_released() {
     );
     server.ue_auth_state.with_mut(ue, |s| {
         s.amf_ue.supi = Some(supi.to_string());
+        let running = s.procedure.authentication.as_mut().expect("it runs");
+        running.subscriber = Some(supi.to_string());
     });
     hold_session(&mut server, ue, 3, "774-s3", smf_port);
 
@@ -769,6 +783,9 @@ async fn holding_ausf_1774(
 fn hold_am_policy_1774(server: &mut NgapServer, amf_ue_ngap_id: u64, supi: &str) {
     server.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
         s.amf_ue.supi = Some(supi.to_string());
+        if let Some(running) = &mut s.procedure.authentication {
+            running.subscriber = Some(supi.to_string());
+        }
         s.policy_association_id = Some("pa-1774".to_string());
         s.amf_ue.policy_association.id = Some("pa-1774".to_string());
         s.amf_ue.policy_association.notify_token = Some("amp-1774".to_string());
@@ -849,7 +866,8 @@ async fn a_callback_while_authentication_waits_on_the_ausf_is_kept_1774() {
     );
     let s = server.ue_auth_state.get(id).expect("the UE");
     assert_eq!(
-        s.auth_ctx_id, "ctx-1774",
+        s.procedure.authentication.map(|a| a.auth_ctx_id).as_deref(),
+        Some("ctx-1774"),
         "the procedure went on with the AUSF's answer"
     );
     assert!(
