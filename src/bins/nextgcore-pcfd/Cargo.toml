@@ -43,6 +43,7 @@ ambr-override = []
 
 [dependencies]
 nextgcore-core = { workspace = true }
+nextgcore-ipfw = { workspace = true }
 nextgcore-sbi = { workspace = true }
 nextgcore-metrics = { workspace = true }
 nextgcore-dbi = { workspace = true }

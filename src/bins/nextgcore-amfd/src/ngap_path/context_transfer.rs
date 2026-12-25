@@ -151,6 +151,7 @@ pub(super) async fn take_over_sessions(
         .unwrap_or_else(crate::sbi_path::new_callback_token);
     let until = until.min(tokio::time::Instant::now() + SMF_WAIT);
     let mut updates = tokio::task::JoinSet::new();
+    let priority = nextgcore_sbi::message_priority::served_priority();
     for session in sessions {
         let nonce = crate::sbi_path::new_callback_token();
         let token = crate::sbi_path::sm_context_status_token(&key, session.psi, &nonce);
@@ -161,7 +162,12 @@ pub(super) async fn take_over_sessions(
             "smContextStatusUri":
                 crate::sbi_path::sm_context_status_uri(supi, session.psi, Some(&token)),
         });
-        updates.spawn(async move {
+        let priority = crate::sbi_path::higher_priority(
+            priority,
+            (session.dnn.as_deref() == Some(emergency_dnn))
+                .then(crate::sbi_path::emergency_message_priority),
+        );
+        updates.spawn(with_priority(priority, async move {
             let answer: SbiResult<()> = tokio::time::timeout_at(until, async {
                 let smf = session.smf.dial().await;
                 crate::sbi_path::call_smf_update_serving_amf(&smf, &session.sm_ref, &serving).await
@@ -169,7 +175,7 @@ pub(super) async fn take_over_sessions(
             .await
             .unwrap_or(Err(SbiError::Timeout));
             (TakenSession { session, nonce }, answer)
-        });
+        }));
     }
     let mut taken = Vec::new();
     while let Some(update) = updates.join_next().await {

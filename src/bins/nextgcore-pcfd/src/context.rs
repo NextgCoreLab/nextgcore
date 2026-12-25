@@ -613,6 +613,9 @@ pub struct PcfSess {
     /// ([`crate::rule_status`]). `#[serde(default)]` for older snapshots.
     #[serde(default)]
     pub rule_status: crate::rule_status::RuleStatus,
+    /// #2848: the PCC rules the UE asked for. `#[serde(default)]` for older snapshots.
+    #[serde(default)]
+    pub ue_rules: crate::ue_rules::UeRules,
     /// #2854: what the SMF has yet to confirm removing. `#[serde(default)]` for older
     /// snapshots.
     #[serde(default)]
@@ -792,6 +795,7 @@ impl PcfSess {
             af_qos_mon: Vec::new(),
             qos_mon_provisioned: false,
             rule_status: Default::default(),
+            ue_rules: Default::default(),
             sm_removals: Default::default(),
             af_outcomes: Default::default(),
             sm_notify_order: Default::default(),
