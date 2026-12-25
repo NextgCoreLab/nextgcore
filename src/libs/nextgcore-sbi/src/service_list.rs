@@ -3,6 +3,7 @@
 //! (TS 29.510 Table 6.1.6.2.2-1).
 
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 
 /// The attribute with the services as an array.
 pub const ARRAY: &str = "nfServices";
@@ -24,13 +25,9 @@ pub fn services_of(profile: &Value) -> Vec<&Value> {
     let map = profile.get(MAP).and_then(Value::as_object);
     let array = profile.get(ARRAY).and_then(Value::as_array);
     let mut services: Vec<&Value> = map.into_iter().flat_map(Map::values).collect();
-    let in_map = services.len();
-    for service in array.into_iter().flatten() {
-        let id = instance_id(service);
-        if id.is_none() || !services[..in_map].iter().any(|s| instance_id(s) == id) {
-            services.push(service);
-        }
-    }
+    let in_map: HashSet<&str> = services.iter().filter_map(|s| instance_id(s)).collect();
+    let array = array.into_iter().flatten();
+    services.extend(array.filter(|s| instance_id(s).is_none_or(|id| !in_map.contains(id))));
     services
 }
 
@@ -96,6 +93,10 @@ mod tests {
         );
         let both = json!({"nfServices": [old_a, b], "nfServiceList": {"1": a}});
         assert_eq!(names(&both), ["a", "b"]);
+        // Services without an ID cannot be told apart: all of the array stay.
+        let nameless = json!({"serviceName": "c"});
+        let both = json!({"nfServices": [nameless, nameless], "nfServiceList": {"1": a}});
+        assert_eq!(names(&both), ["a", "c", "c"]);
         assert!(names(&json!({"nfServices": {}, "nfServiceList": []})).is_empty());
         assert!(names(&json!({})).is_empty());
     }

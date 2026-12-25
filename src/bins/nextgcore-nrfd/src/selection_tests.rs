@@ -276,6 +276,20 @@ fn a_dnn_must_be_served_in_the_slice_asked_for() {
     let shared = nf("SMF", shared);
     assert!(found(&shared, &asks(Some("ims"), Some(2))));
     assert!(!found(&shared, &asks(Some("internet"), Some(2))));
+    // The list may be in another entry of the map, before or after.
+    let shared = json!({"smfInfoList": {
+        "a": {"sNssaiSmfInfoList": [{"sNssai": {"sst": 1}, "dnnSmfInfoListId": 5}]},
+        "b": {"sNssaiSmfInfoList": [
+            {"sNssai": {"sst": 2}, "dnnSmfInfoList": [{"dnn": "ims"}], "dnnSmfInfoListId": 5},
+            {"sNssai": {"sst": 3}, "dnnSmfInfoList": [{"dnn": "iot"}], "dnnSmfInfoListId": 6},
+            {"sNssai": {"sst": 4}, "dnnSmfInfoListId": 6},
+        ]},
+    }});
+    let shared = nf("SMF", shared);
+    assert!(found(&shared, &asks(Some("ims"), Some(1))));
+    assert!(!found(&shared, &asks(Some("iot"), Some(1))));
+    assert!(found(&shared, &asks(Some("iot"), Some(4))));
+    assert!(!found(&shared, &asks(Some("ims"), Some(4))));
 
     let upf = json!({"sNssaiUpfInfoList": [
         {"sNssai": {"sst": 1}, "dnnUpfInfoList": [{"dnn": "ims"}]},

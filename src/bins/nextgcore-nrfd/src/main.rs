@@ -3639,7 +3639,10 @@ fn subscription_response_json(
         "subscriptionId": sub.id,
         "nfStatusNotificationUri": sub.notification_uri,
         "validityTime": validity_time,
-        // "Service-Map", the feature 1 (TS 29.510 Table 6.1.9-1).
+        // "Service-Map" alone (TS 29.510 Table 6.1.9-1). Not "Inter-Plmn-Fqdn" (3), as
+        // notifications have interPlmnFqdn for every subscriber, and not
+        // "DNN-List-Optimization" (8): discovery reads the list IDs but does not write the
+        // lists out for a consumer that cannot.
         "nrfSupportedFeatures": "1",
     });
     let map = obj.as_object_mut().expect("object");
@@ -4053,7 +4056,10 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
     let mut result = serde_json::json!({
         "validityPeriod": policy.disc_validity_period,
         "nfInstances": nf_instances,
-        // "Service-Map", the feature 6 (TS 29.510 Table 6.2.9-1).
+        // "Service-Map" alone, the feature 6 (TS 29.510 Table 6.2.9-1). A feature is named
+        // only with all its parameters; of these the NRF reads a part: Query-Params-Ext1
+        // (limit), Query-Params-Ext2 (target-nf-set-id), Query-eNA-PH2
+        // (ml-analytics-info-list), Enh-PCSCF-Disc (supi, gpsi, group-id-list).
         "nrfSupportedFeatures": "20",
     });
     // nrfd-10: when results are truncated, surface a continuation link to the

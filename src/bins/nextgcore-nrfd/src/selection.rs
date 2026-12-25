@@ -2,6 +2,7 @@
 //! discovery and the subscription conditions read them (TS 29.510 §6.2.3.2.3.1).
 
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 
 /// The entries of the list `name` of `v`. An empty list counts as absent (`minItems: 1`).
 fn list<'a>(v: &'a Value, name: &str) -> Option<&'a Vec<Value>> {
@@ -167,17 +168,21 @@ pub fn serves_dnn(profile: &Value, dnn: &str, slices: Option<&[Value]>) -> bool 
             .flatten()
             .collect();
         lists_some |= !entries.is_empty();
-        // An entry may name the list of another one (DNN-List-Optimization).
+        let has_it = |dnns: &Vec<Value>| dnns.iter().any(|item| item.get("dnn").is_some_and(is_it));
+        // An entry may name the list of another one (DNN-List-Optimization). Whether that
+        // list has the DNN is found out once, however many entries name it.
         let id_name = format!("{dnns}Id");
-        let dnns_of = |entry: &'_ Value| -> Option<Vec<Value>> {
-            let own = list(entry, dnns).cloned();
-            own.or_else(|| {
-                let id = entry.get(&id_name)?;
-                entries
-                    .iter()
-                    .filter(|e| e.get(&id_name) == Some(id))
-                    .find_map(|e| list(e, dnns).cloned())
-            })
+        let list_id = |entry: &Value| entry.get(&id_name).and_then(Value::as_i64);
+        let mut shared: HashMap<i64, bool> = HashMap::new();
+        for entry in &entries {
+            if let (Some(id), Some(own)) = (list_id(entry), list(entry, dnns)) {
+                shared.entry(id).or_insert_with(|| has_it(own));
+            }
+        }
+        // An entry without a list serves any DNN.
+        let serves_it = |entry: &Value| match list(entry, dnns) {
+            Some(own) => has_it(own),
+            None => list_id(entry).is_none_or(|id| shared.get(&id).copied().unwrap_or(true)),
         };
         let in_slices = |entry: &Value| {
             slices.is_none_or(|slices| {
@@ -185,11 +190,10 @@ pub fn serves_dnn(profile: &Value, dnn: &str, slices: Option<&[Value]>) -> bool 
                 held.is_some_and(|held| slices.iter().any(|s| covers(held, s)))
             })
         };
-        let serves = |entry: &&Value| {
-            in_slices(entry)
-                && dnns_of(entry).is_none_or(|l| l.iter().any(|i| i.get("dnn").is_some_and(is_it)))
-        };
-        if entries.iter().any(serves) {
+        if entries
+            .iter()
+            .any(|entry| in_slices(entry) && serves_it(entry))
+        {
             return true;
         }
     }
