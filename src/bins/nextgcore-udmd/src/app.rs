@@ -2481,15 +2481,18 @@ pub async fn handle_get_smf_select_data(supi: &str, request: &SbiRequest) -> Sbi
     }
 }
 
+/// The session management subscription data of the slice and the DNN asked for (TS 29.503
+/// §5.2.2.2.5), 404 when the subscription has none (#2786).
 pub async fn handle_get_sm_data(supi: &str, request: &SbiRequest) -> SbiResponse {
-    let dnn = request
-        .http
-        .params
-        .get("dnn")
-        .map(|s| s.as_str())
-        .unwrap_or("internet");
-
-    log::info!("Get SM Data: SUPI={supi}, DNN={dnn}");
+    let param = |name: &str| request.http.params.get(name).cloned();
+    let filter = match crate::sm_data::SmDataFilter::new(param) {
+        Ok(filter) => filter,
+        Err(name) => {
+            // TS 29.500 Table 5.2.7.2-1.
+            let detail = format!("the query parameter {name} is not of its type");
+            return send_bad_request(&detail, Some("OPTIONAL_QUERY_PARAM_INCORRECT"));
+        }
+    };
 
     // udmd-08: forward query params (dnn, snssai, plmn-id, supported-features).
     let params = sdm_query_params(request);
@@ -2501,11 +2504,17 @@ pub async fn handle_get_sm_data(supi: &str, request: &SbiRequest) -> SbiResponse
 
     match udr_result {
         Ok(udr_response) if udr_response.is_success() => {
-            let mut response = SbiResponse::with_status(200);
-            if let Some(body) = udr_response.http.content {
-                response = response.with_body(body, "application/json");
+            let content = udr_response.http.content.unwrap_or_default();
+            let Ok(sm_data) = serde_json::from_str::<serde_json::Value>(&content) else {
+                log::warn!("the UDR's sm-data is not JSON");
+                return nextgcore_sbi::server::send_service_unavailable("UDR answer not readable");
+            };
+            let asked = filter.apply(&sm_data);
+            if asked.as_array().is_some_and(Vec::is_empty) {
+                let detail = "no session management subscription data for this slice and DNN";
+                return send_problem(404, "DATA_NOT_FOUND", detail);
             }
-            response
+            SbiResponse::with_status(200).with_body(asked.to_string(), "application/json")
         }
         Ok(udr_response) => {
             log::warn!(
@@ -2634,6 +2643,11 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
         }
     }
 
+    let monitored_resource_uris = match supported_uris(supi, monitored_resource_uris) {
+        Ok(uris) => uris,
+        Err(refused) => return *refused,
+    };
+
     let lifetime = match sdm_lifetime(supi, nf_instance_id.as_deref(), &sub_data).await {
         Ok(lifetime) => lifetime,
         Err(refused) => return *refused,
@@ -2687,7 +2701,7 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
             crate::sdm_udr::spawn_reconcile(&other.supi);
         }
     }
-    // #1775: an am-data subscription needs this UDM's leg at the UDR.
+    // #1775: a subscription to provisioned data needs this UDM's leg at the UDR.
     crate::sdm_udr::spawn_reconcile(supi);
 
     let mut created = serde_json::json!({
@@ -2713,6 +2727,31 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
         )
         .with_json_body(&created)
         .unwrap_or_else(|_| SbiResponse::with_status(201))
+}
+
+/// Those of `uris` whose changes this UDM tells, which are the ones a subscription is
+/// accepted for; 501 when it is none of them (#2783, TS 29.503 §5.2.2.3.2).
+fn supported_uris(supi: &str, uris: Vec<String>) -> Result<Vec<String>, Box<SbiResponse>> {
+    let asked = uris.len();
+    let supported: Vec<String> = uris
+        .into_iter()
+        .filter(|uri| crate::sdm_udr::can_monitor(supi, uri))
+        .collect();
+    if supported.is_empty() {
+        let detail = "changes of none of the monitoredResourceUris are notified";
+        return Err(Box::new(send_problem(
+            501,
+            "UNSUPPORTED_RESOURCE_URI",
+            detail,
+        )));
+    }
+    if supported.len() < asked {
+        log::info!(
+            "SDM subscription to {} of {asked} resources; no change of the others is notified",
+            supported.len()
+        );
+    }
+    Ok(supported)
 }
 
 /// How long an SDM subscription lasts.
@@ -2812,7 +2851,10 @@ pub async fn handle_sdm_modify(
     let monitored = match patch.get("monitoredResourceUris") {
         None => sub.monitored_resource_uris,
         Some(uris) => match serde_json::from_value::<Vec<String>>(uris.clone()) {
-            Ok(uris) if !uris.is_empty() => uris,
+            Ok(uris) if !uris.is_empty() => match supported_uris(supi, uris) {
+                Ok(uris) => uris,
+                Err(refused) => return *refused,
+            },
             _ => return incorrect("monitoredResourceUris is not a list of URIs"),
         },
     };
