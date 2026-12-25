@@ -1,0 +1,27 @@
+# What peer.pl printed for a real NSACF, before and after the fixes: CASE before|now LINE.
+amf-change before a=ok b=ok a_leaves=ok
+amf-change before other_ue=ok b_leaves=ok then=ok
+restart before ue=ok session=ok
+restart before ue=ok session=ok whole_sst=ok
+restart before ue=ok session=ok whole_sst=ok
+restart before leaves=ok then=ok
+two-legs before both=ok wifi_ends=ok other=ok last_ends=ok then=ok
+move before limit=204 first=ok second=ok
+move before to_full=ok away=ok then=ok
+one-access before first=ok full=ALL_SLICE_FAILED wifi=ALL_SLICE_FAILED wifi_ends=ok still_full=ALL_SLICE_FAILED
+one-access before session=ok session_full=ALL_SLICE_FAILED session_wifi=ALL_SLICE_FAILED
+one-access before per_access=ok other=ok
+new-limit before at_first=DEACTIVE to_5=204/none to_4=204/none to_100=204/none
+amf-change now a=ok b=ok a_leaves=ok
+amf-change now other_ue=ALL_SLICE_FAILED b_leaves=ok then=ok
+restart now ue=ok session=ok
+restart now ue=ALL_SLICE_FAILED session=ALL_SLICE_FAILED whole_sst=ok
+restart now ue=ALL_SLICE_FAILED session=ALL_SLICE_FAILED whole_sst=ok
+restart now leaves=ok then=ok
+two-legs now both=ok wifi_ends=ok other=ALL_SLICE_FAILED last_ends=ok then=ok
+move now limit=204 first=ok second=ok
+move now to_full=ALL_SLICE_FAILED away=ok then=ok
+one-access now first=ok full=ALL_SLICE_FAILED wifi=ok wifi_ends=ok still_full=ALL_SLICE_FAILED
+one-access now session=ok session_full=ALL_SLICE_FAILED session_wifi=ok
+one-access now per_access=ALL_SLICE_FAILED other=ok
+new-limit now at_first=DEACTIVE to_5=204/ACTIVE to_4=204/none to_100=204/DEACTIVE
