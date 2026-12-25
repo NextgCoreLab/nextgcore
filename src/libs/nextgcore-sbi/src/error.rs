@@ -19,6 +19,11 @@ pub enum SbiError {
     #[error("HTTP/2 connection error: {0}")]
     ConnectionError(String),
 
+    /// No SCP of this NF could be connected to, so the request was not sent. It says
+    /// nothing of the producer.
+    #[error("no connection to an SCP: {0}")]
+    ScpUnreachable(String),
+
     /// The request was handed to the peer and the exchange then failed: the
     /// stream or connection was reset, or the response was cut off. The peer may
     /// have processed the request, so it is not resent to another producer, and it
@@ -151,10 +156,10 @@ impl SbiError {
 
     /// True when the request provably never left this NF, so it may be resent to
     /// another producer whatever its method (#664, #2385; TS 29.500 §5.2.8,
-    /// RFC 9110 §9.2.2). Only [`Self::ConnectionError`]: every other failure either reached
-    /// the peer or may have.
+    /// RFC 9110 §9.2.2). Only [`Self::ConnectionError`] and [`Self::ScpUnreachable`]: every
+    /// other failure either reached the peer or may have.
     pub fn is_undelivered(&self) -> bool {
-        matches!(self, Self::ConnectionError(_))
+        matches!(self, Self::ConnectionError(_) | Self::ScpUnreachable(_))
     }
 
     /// [`Self::is_retryable`] for a request with this HTTP method. A request that
@@ -177,6 +182,7 @@ impl SbiError {
             self,
             Self::Timeout
                 | Self::ConnectionError(_)
+                | Self::ScpUnreachable(_)
                 | Self::ServiceUnavailable(_)
                 | Self::HttpError { status: 503, .. }
                 | Self::HttpError { status: 429, .. }

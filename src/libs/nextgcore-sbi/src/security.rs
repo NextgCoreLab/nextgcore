@@ -359,6 +359,7 @@ pub fn apply_sbi_security_policy(
     nf_type: NfType,
     nrf_uri: &str,
 ) -> SbiResult<crate::server::SbiServerConfig> {
+    crate::scp::check_configured().map_err(SbiError::ServerError)?;
     if profile == SbiProfile::Dev {
         log::warn!(
             "SBI security profile is DEV ({SBI_PROFILE_ENV}): serving cleartext h2c with \
@@ -495,8 +496,12 @@ pub fn sbi_client_config_for_profile(
 
 /// [`sbi_client_config_for_profile`] with the profile resolved from the
 /// environment.
+///
+/// The requests go through the SCP of [`crate::scp::SCP_ENV`], if there is one.
 pub fn sbi_peer_client_config(host: &str, port: u16) -> crate::client::SbiClientConfig {
-    sbi_client_config_for_profile(host, port, SbiProfile::resolve())
+    let mut config = sbi_client_config_for_profile(host, port, SbiProfile::resolve());
+    config.scps = crate::scp::configured();
+    config
 }
 
 // ============================================================================

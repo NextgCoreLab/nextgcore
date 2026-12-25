@@ -8,6 +8,8 @@ Configuration comes from **CLI flags, environment variables and the YAML file**,
 >
 > This note previously stated that the daemon read the YAML file only to log its byte count and that every field in it was decorative. **That is no longer true** and is corrected below: `config.rs` carries `#[derive(Deserialize)]` structs and `main.rs` reads the `scp` section for the SBI address/port, the NRF URI, `fqdn`, `nf_instance_id`, both timeouts, the cache bounds, `max_producer_attempts`, and `sbi.tls.enabled`/`cert`/`key`.
 
+To send the requests of the NFs through this SCP, set `NEXTGCORE_SBI_SCP` on them, see [Requests through an SCP](overview.md#requests-through-an-scp).
+
 ## Example configuration
 
 From `nextgcore/docker/rust/configs/scp.yaml`:

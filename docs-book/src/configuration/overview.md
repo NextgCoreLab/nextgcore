@@ -117,6 +117,29 @@ before the NF closes it.
 That also means that such a probe does not show whether the NF still serves: set an alarm on
 `nextgcore_sbi_connections_refused_total`.
 
+### Requests through an SCP
+
+`NEXTGCORE_SBI_SCP` sends the requests of an NF to other NFs through an SCP (TS 23.501 Annex E, model C).
+Not set, the default, it connects to them itself. The value is the apiRoot of the SCP, or several with
+commas between them, the preferred one first:
+
+```
+NEXTGCORE_SBI_SCP=https://scp1:7777,https://scp2:7777
+```
+
+- The NF still discovers and selects the producer, and requests the token for it. It names the producer
+  to the SCP in `3gpp-Sbi-Target-apiRoot`. Discovery delegated to the SCP (model D) is not supported by
+  the NFs yet; `nextgcore-scpd` serves both models.
+- The scheme must be the one of the [SBI profile](#sbi-security-profile-issue-63): `https` under
+  `production`. With a value that cannot be used an NF does not start, and it never goes past the SCP:
+  when none can be connected to, the request fails.
+- When an SCP cannot be connected to or asks for less traffic, the next one is used. An error that the
+  SCP made itself (its `Server` header says so) does not count against the producer. If the SCP says that
+  the producer is not reachable, the NF selects another one, as without an SCP.
+- Requests to the NRF go there directly. So do those of the NRF, the SCP and the SEPP, and those to an
+  AF or an edge application server outside the core.
+- Producers see the SCP's certificate, and take the consumer from its access token.
+
 ### Redirects between NFs
 
 An NF follows a `307` or `308` answer to another host when a producer it knows from discovery serves the

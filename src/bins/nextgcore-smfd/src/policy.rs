@@ -1413,6 +1413,7 @@ pub async fn nsac_pdu_session_admit(
             // later may have reached the NSACF and been applied.
             return match e {
                 nextgcore_sbi::SbiError::ConnectionError(_)
+                | nextgcore_sbi::SbiError::ScpUnreachable(_)
                 | nextgcore_sbi::SbiError::TlsError(_)
                 | nextgcore_sbi::SbiError::InvalidUri(_)
                 | nextgcore_sbi::SbiError::SerializationError(_) => NsacAdmission::Unavailable,
