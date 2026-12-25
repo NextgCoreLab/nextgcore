@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 use crate::client::SbiClient;
+use crate::client_cache::ClientCache;
 use crate::message::{PlmnId, SNssai};
 use crate::types::{NfType, SbiServiceType, UriScheme};
 
@@ -302,12 +303,16 @@ pub type RediscoveryHook = Arc<
         + Sync,
 >;
 
-/// The most clients [`SbiContext::get_tokened_client`] caches (#1659).
-pub const TOKENED_CLIENTS_MAX: usize = 64;
+/// The most clients [`SbiContext::get_client`] and
+/// [`SbiContext::get_tokened_client`] each cache (#1659, #2921).
+pub const PEER_CLIENTS_MAX: usize = 128;
 
-/// Whether the full-cache warning of [`SbiContext::get_tokened_client`] was logged.
-static TOKENED_CLIENTS_FULL_LOGGED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// The most clients [`SbiContext::get_callback_client`] caches (#2921).
+pub const CALLBACK_CLIENTS_MAX: usize = 64;
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// SBI Context - manages NF instances and clients
 pub struct SbiContext {
@@ -315,12 +320,14 @@ pub struct SbiContext {
     self_instance: RwLock<Option<NfInstance>>,
     /// Discovered NF instances by ID, each with its validity deadline (#235)
     nf_instances: RwLock<HashMap<String, CachedNfInstance>>,
-    /// Clients by endpoint
-    clients: RwLock<HashMap<String, Arc<SbiClient>>>,
+    /// Clients by endpoint. As the two below, a std lock never held across an await.
+    clients: std::sync::Mutex<ClientCache<String>>,
     /// Token-carrying clients by (target NF type, endpoint, OAuth2 client), for
-    /// [`SbiContext::get_tokened_client`] (#1659). Bounded by
-    /// [`TOKENED_CLIENTS_MAX`].
-    tokened_clients: std::sync::Mutex<HashMap<(NfType, String, usize), Arc<SbiClient>>>,
+    /// [`SbiContext::get_tokened_client`] (#1659).
+    tokened_clients: std::sync::Mutex<ClientCache<(NfType, String, usize)>>,
+    /// Clients for addresses a peer supplied (#2921), apart from `clients`: a
+    /// consumer that names many cannot push out the client of a producer.
+    callback_clients: std::sync::Mutex<ClientCache<String>>,
     /// Subscriptions
     subscriptions: RwLock<HashMap<String, NfSubscription>>,
     /// NRF URI
@@ -344,8 +351,9 @@ impl SbiContext {
         Self {
             self_instance: RwLock::new(None),
             nf_instances: RwLock::new(HashMap::new()),
-            clients: RwLock::new(HashMap::new()),
-            tokened_clients: std::sync::Mutex::new(HashMap::new()),
+            clients: std::sync::Mutex::new(ClientCache::new(PEER_CLIENTS_MAX)),
+            tokened_clients: std::sync::Mutex::new(ClientCache::new(PEER_CLIENTS_MAX)),
+            callback_clients: std::sync::Mutex::new(ClientCache::new(CALLBACK_CLIENTS_MAX)),
             subscriptions: RwLock::new(HashMap::new()),
             nrf_uri: RwLock::new(None),
             failed_endpoints: std::sync::RwLock::new(HashMap::new()),
@@ -357,6 +365,8 @@ impl SbiContext {
     /// there sort last in every lookup for [`ENDPOINT_HOLD_DOWN`].
     pub fn note_endpoint_failure(&self, host: &str, port: u16, undelivered: bool) {
         if let Ok(mut map) = self.failed_endpoints.write() {
+            // #2921: one that is over says nothing any more.
+            map.retain(|_, f| f.at.elapsed() < ENDPOINT_HOLD_DOWN);
             map.insert(
                 format!("{host}:{port}"),
                 EndpointFailure {
@@ -516,13 +526,14 @@ impl SbiContext {
 
     async fn forget_nrf_clients(&self, uris: impl Iterator<Item = &String>) {
         let uris: Vec<&String> = uris.collect();
-        let mut clients = self.clients.write().await;
-        clients.retain(|_, client| {
-            let c = client.config();
-            !uris
-                .iter()
-                .any(|u| crate::nrf_tls::is_nrf_authority(u, &c.host, c.port))
-        });
+        for cache in [&self.clients, &self.callback_clients] {
+            lock(cache).retain(|_, client| {
+                let c = client.config();
+                !uris
+                    .iter()
+                    .any(|u| crate::nrf_tls::is_nrf_authority(u, &c.host, c.port))
+            });
+        }
     }
 
     /// Get the NRF URI
@@ -737,24 +748,32 @@ impl SbiContext {
     /// The NRF's authority (from [`SbiContext::set_nrf_uri`]) gets the NRF
     /// client TLS ([`crate::nrf_tls::nrf_client_config`], #1617); every other
     /// peer the process-wide SBI profile (#63).
+    ///
+    /// Not for an address a peer supplied: that is
+    /// [`SbiContext::get_callback_client`].
     pub async fn get_client(&self, host: &str, port: u16) -> Arc<SbiClient> {
+        self.client_from(&self.clients, host, port).await
+    }
+
+    /// [`SbiContext::get_client`] for an address a peer supplied, such as the
+    /// `notifyUri` of a subscription (#2921). Its clients are cached apart, so the
+    /// addresses consumers choose never cost a producer its connection.
+    pub async fn get_callback_client(&self, host: &str, port: u16) -> Arc<SbiClient> {
+        self.client_from(&self.callback_clients, host, port).await
+    }
+
+    async fn client_from(
+        &self,
+        cache: &std::sync::Mutex<ClientCache<String>>,
+        host: &str,
+        port: u16,
+    ) -> Arc<SbiClient> {
         let key = format!("{host}:{port}");
-
-        // Check if client exists
-        {
-            let clients = self.clients.read().await;
-            if let Some(client) = clients.get(&key) {
-                return client.clone();
-            }
+        if let Some(client) = lock(cache).get(&key) {
+            return client;
         }
-
-        // Create new client
         let client = Arc::new(SbiClient::new(self.peer_client_config(host, port).await));
-
-        let mut clients = self.clients.write().await;
-        clients.insert(key, client.clone());
-
-        client
+        lock(cache).insert(key, client)
     }
 
     /// The client for a **service request** to the `target` producer at
@@ -770,9 +789,8 @@ impl SbiContext {
     ///
     /// Only for discovered or configured peers, never an authority a peer
     /// supplied (a callback URI, or a resource URI a peer handed back): build
-    /// those an uncached client instead. Past [`TOKENED_CLIENTS_MAX`] entries a
-    /// new peer gets an uncached client too, so the cache cannot grow without
-    /// bound.
+    /// those an uncached client instead. At most [`PEER_CLIENTS_MAX`] are cached,
+    /// and the least recently used one makes room for a new peer's (#2921).
     pub async fn get_tokened_client(
         &self,
         host: &str,
@@ -785,33 +803,13 @@ impl SbiContext {
             format!("{host}:{port}"),
             Arc::as_ptr(&oauth2) as usize,
         );
-        if let Some(client) = self
-            .tokened_clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-        {
-            return Arc::clone(client);
+        if let Some(client) = lock(&self.tokened_clients).get(&key) {
+            return client;
         }
         // The same configuration `get_client` would choose (profile, or the NRF's TLS).
         let config = self.peer_client_config(host, port).await;
         let client = Arc::new(SbiClient::new(config).with_oauth2(oauth2, target));
-        let mut clients = self
-            .tokened_clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = clients.get(&key) {
-            return Arc::clone(existing);
-        }
-        if clients.len() < TOKENED_CLIENTS_MAX {
-            clients.insert(key, Arc::clone(&client));
-        } else if !TOKENED_CLIENTS_FULL_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            log::warn!(
-                "the tokened-client cache is full ({TOKENED_CLIENTS_MAX} peers); new peers get \
-                 an uncached client, one connection per request (logged once)"
-            );
-        }
-        client
+        lock(&self.tokened_clients).insert(key, client)
     }
 
     /// Add a subscription
@@ -840,12 +838,9 @@ impl SbiContext {
 
     /// Clear all clients
     pub async fn clear_clients(&self) {
-        let mut clients = self.clients.write().await;
-        clients.clear();
-        self.tokened_clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        lock(&self.clients).clear();
+        lock(&self.tokened_clients).clear();
+        lock(&self.callback_clients).clear();
     }
 
     /// Get the number of **selectable** NF instances.
@@ -1007,55 +1002,83 @@ mod tests {
         assert!(Arc::ptr_eq(&client, &again));
     }
 
-    /// #1659 review M1: past [`TOKENED_CLIENTS_MAX`] keys a new peer gets a fresh,
-    /// uncached client on every call, the cache stays at the cap, and a key
-    /// cached before the cap is still served from the cache.
+    /// #2921: after many different peers each cache stays within its limit, the
+    /// newest peer's client is cached (its connection is reused), and one that a
+    /// caller still holds was not replaced.
     #[tokio::test]
-    async fn past_the_cap_a_new_peer_gets_an_uncached_client_1659() {
+    async fn after_many_peers_a_new_one_is_still_cached_2921() {
         let ctx = SbiContext::new();
         let oauth2 = Arc::new(crate::oauth::OAuth2Client::isolated_for_test(
             "http://127.0.0.1:1",
             "udm-cap-1659",
             NfType::Udm,
         ));
-        let first = ctx
-            .get_tokened_client("127.0.0.1", 10_000, NfType::Amf, Arc::clone(&oauth2))
-            .await;
-        for port in 10_001..10_000 + TOKENED_CLIENTS_MAX as u16 {
-            ctx.get_tokened_client("127.0.0.1", port, NfType::Amf, Arc::clone(&oauth2))
-                .await;
+        let tokened = |port| ctx.get_tokened_client("127.0.0.1", port, NfType::Amf, oauth2.clone());
+        let (held, held_tokened) = (
+            ctx.get_client("127.0.0.1", 10_000).await,
+            tokened(10_000).await,
+        );
+        for port in 10_001..=11_000 {
+            ctx.get_client("127.0.0.1", port).await;
+            ctx.get_callback_client("127.0.0.1", port).await;
+            tokened(port).await;
         }
-        let cached = || {
-            ctx.tokened_clients
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .len()
-        };
-        assert_eq!(cached(), TOKENED_CLIENTS_MAX);
+        assert_eq!(lock(&ctx.clients).len(), PEER_CLIENTS_MAX);
+        assert_eq!(lock(&ctx.tokened_clients).len(), PEER_CLIENTS_MAX);
+        assert_eq!(lock(&ctx.callback_clients).len(), CALLBACK_CLIENTS_MAX);
 
-        let over = 10_000 + TOKENED_CLIENTS_MAX as u16;
-        let a = ctx
-            .get_tokened_client("127.0.0.1", over, NfType::Amf, Arc::clone(&oauth2))
-            .await;
-        let b = ctx
-            .get_tokened_client("127.0.0.1", over, NfType::Amf, Arc::clone(&oauth2))
-            .await;
-        assert!(
-            !Arc::ptr_eq(&a, &b),
-            "past the cap each call gets a fresh client"
+        for port in [11_000, 11_001] {
+            let first = ctx.get_client("127.0.0.1", port).await;
+            assert!(Arc::ptr_eq(
+                &first,
+                &ctx.get_client("127.0.0.1", port).await
+            ));
+            let first = tokened(port).await;
+            assert!(Arc::ptr_eq(&first, &tokened(port).await));
+            let first = ctx.get_callback_client("127.0.0.1", port).await;
+            assert!(Arc::ptr_eq(
+                &first,
+                &ctx.get_callback_client("127.0.0.1", port).await
+            ));
+        }
+        assert!(Arc::ptr_eq(
+            &held,
+            &ctx.get_client("127.0.0.1", 10_000).await
+        ));
+        assert!(Arc::ptr_eq(&held_tokened, &tokened(10_000).await));
+    }
+
+    /// #2921: addresses a peer supplies never cost a producer its client.
+    #[tokio::test]
+    async fn callback_addresses_do_not_push_out_a_producer_2921() {
+        let ctx = SbiContext::new();
+        let producer = Arc::downgrade(&ctx.get_client("127.0.0.1", 10_000).await);
+        for port in 10_000..11_000 {
+            ctx.get_callback_client("127.0.0.1", port).await;
+        }
+        let again = ctx.get_client("127.0.0.1", 10_000).await;
+        assert!(producer.ptr_eq(&Arc::downgrade(&again)), "still cached");
+    }
+
+    /// #2921: a hold-down that is over is forgotten, also without a later success.
+    #[test]
+    fn expired_hold_downs_are_removed_2921() {
+        let ctx = SbiContext::new();
+        let long_ago = Instant::now()
+            .checked_sub(ENDPOINT_HOLD_DOWN)
+            .expect("the machine is up for longer");
+        ctx.failed_endpoints.write().expect("lock").insert(
+            "10.0.0.1:7777".into(),
+            EndpointFailure {
+                at: long_ago,
+                undelivered: true,
+            },
         );
-        assert_eq!(
-            cached(),
-            TOKENED_CLIENTS_MAX,
-            "the cache does not grow past the cap"
-        );
-        let again = ctx
-            .get_tokened_client("127.0.0.1", 10_000, NfType::Amf, oauth2)
-            .await;
-        assert!(
-            Arc::ptr_eq(&first, &again),
-            "a cached peer is still served from the cache"
-        );
+        ctx.note_endpoint_failure("10.0.0.2", 7777, true);
+        ctx.note_endpoint_failure("10.0.0.3", 7777, true);
+        let map = ctx.failed_endpoints.read().expect("lock");
+        assert_eq!(map.len(), 2);
+        assert!(!map.contains_key("10.0.0.1:7777"));
     }
 
     /// #1659: a tokened client passes an OAuth2-required producer, and the cache
