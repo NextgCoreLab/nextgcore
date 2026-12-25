@@ -845,21 +845,26 @@ jobs:
           python3 deploy/check_mongosh_home.py --self-test
           helm template t deploy/helm/nextgcore --set global.siteId=ci > "$RUNNER_TEMP/mongosh-home.yaml"
           python3 deploy/check_mongosh_home.py "$RUNNER_TEMP/mongosh-home.yaml"
-      - name: udm durable state volume only when enabled (#1885)
+      - name: "udm and udr state files on a volume (#1885, #2965)"
         # udmd's state file (#1836): the default chart is memory-only; on,
         # it mounts a claim (or an emptyDir) and sets NEXTGCORE_UDM_STATE_FILE
-        # in the mount, one replica, one writer. The self-test first: a check
+        # in the mount, one replica, one writer. udrd's is on by default, on a
+        # claim, or on an emptyDir as MongoDB. The self-test first: a check
         # that silently stopped matching would pass every render.
         run: |
           set -euo pipefail
-          python3 deploy/check_udm_state_volume.py --self-test
+          python3 deploy/check_nf_state_volume.py --self-test
           r="$RUNNER_TEMP/udm-state"; mkdir -p "$r"
           h() { helm template t deploy/helm/nextgcore --set global.siteId=ci "$@"; }
           h > "$r/off.yaml"
           h --set udm.durableState.enabled=true > "$r/pvc.yaml"
           h --set udm.durableState.enabled=true --set udm.durableState.type=emptyDir > "$r/emptydir.yaml"
-          python3 deploy/check_udm_state_volume.py --off "$r/off.yaml" \
+          python3 deploy/check_nf_state_volume.py --off "$r/off.yaml" \
             --on "pvc:$r/pvc.yaml" --on "emptydir:$r/emptydir.yaml"
+          h --set mongodb.persistence.enabled=false > "$r/udr-emptydir.yaml"
+          h --set udr.durableState.enabled=false > "$r/udr-off.yaml"
+          python3 deploy/check_nf_state_volume.py --nf udr --on "pvc:$r/off.yaml" \
+            --on "emptydir:$r/udr-emptydir.yaml" --off "$r/udr-off.yaml"
           # Two writers on one file are refused at render time.
           refuse() {
             local want="$1"; shift
@@ -871,6 +876,9 @@ jobs:
           refuse 'udm.durableState.enabled with udm.replicas > 1' --set udm.replicas=2
           refuse 'accessMode must be ReadWriteOnce' \
             --set udm.durableState.persistence.accessMode=ReadWriteMany
+          refuse 'udr.durableState.enabled with udr.replicas > 1' --set udr.replicas=2
+          refuse 'udr.durableState.persistence.accessMode must be ReadWriteOnce' \
+            --set udr.durableState.persistence.accessMode=ReadWriteMany
       - name: UPF wrapper sets forwarding through /proc/sys (#2529)
         # The image has no sysctl: wrapper.sh writes /proc/sys, reads it back
         # and refuses to start the UPF on a mismatch. Run on the k8s manifest
@@ -1122,16 +1130,17 @@ jobs:
               || { printf '%s\n' "$out" | tail -5; echo "::error::PROFILE=$1 refused $2 for another reason"; exit 1; }
             echo "PROFILE=$1 refuses SMF_INSTANCE_ID=$2"
           done
-      - name: udm durable state components (#1885)
+      - name: "udm durable state components, udr state file (#1885, #2965)"
         # udmd's state file (#1836) on k8s/: the base is memory-only, and each
         # component adds the volume, the mount and NEXTGCORE_UDM_STATE_FILE
         # (pvc: one Recreate replica, a ReadWriteOnce claim). Rendered over
         # k8s/ from a throwaway overlay, and through deploy-eks.sh DRY_RUN
-        # (UDM_DURABLE_STATE) for the 5g and 6g profiles. No cluster.
+        # (UDM_DURABLE_STATE) for the 5g and 6g profiles. udrd's file is in the
+        # base, on a claim; EPHEMERAL_STORAGE=true makes it an emptyDir. No cluster.
         working-directory: nextgcore
         run: |
           set -euo pipefail
-          python3 deploy/check_udm_state_volume.py --self-test
+          python3 deploy/check_nf_state_volume.py --self-test
           (cd deploy/eks/lib && python3 -m unittest -v test_live_modes)
           r="$RUNNER_TEMP/udm-state"; mkdir -p "$r"
           args=()
@@ -1153,9 +1162,17 @@ jobs:
               else args+=(--on "$m:$r/eks-$p-$m.yaml"); fi
             done
           done
-          python3 deploy/check_udm_state_volume.py "${args[@]}"
-          # The EKS claim is gp3, the class the CloudFormation template installs.
-          python3 -c 'import sys, yaml; c = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d and d["kind"] == "PersistentVolumeClaim" and d["metadata"]["name"] == "udm-state"]; assert c and c[0]["spec"].get("storageClassName") == "gp3", c' "$r/eks-5g-pvc.yaml"
+          args+=(--nf udr --on "pvc:$r/base.yaml")
+          for p in 5g 6g; do
+            f=rendered.dryrun.yaml; [ "$p" = 5g ] || f="rendered.dryrun.$p.yaml"
+            args+=(--on "pvc:$r/eks-$p-false.yaml")
+            (cd deploy/eks && DRY_RUN=true PROFILE="$p" EPHEMERAL_STORAGE=true ./deploy-eks.sh > /dev/null)
+            mv "deploy/eks/$f" "$r/eks-$p-ephemeral.yaml"
+            args+=(--on "emptydir:$r/eks-$p-ephemeral.yaml")
+          done
+          python3 deploy/check_nf_state_volume.py "${args[@]}"
+          # The EKS claims are gp3, the class the CloudFormation template installs.
+          python3 -c 'import sys, yaml; c = {d["metadata"]["name"]: d["spec"].get("storageClassName") for d in yaml.safe_load_all(open(sys.argv[1])) if d and d["kind"] == "PersistentVolumeClaim"}; assert c == {"udm-state": "gp3", "udr-state": "gp3"}, c' "$r/eks-5g-pvc.yaml"
       - name: EKS Service patches keep the base ports
         # The 5g profile's Service patches restate whole port lists, so a
         # port they change would differ silently from the base on EKS (#1100

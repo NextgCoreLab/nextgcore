@@ -531,7 +531,8 @@ pub fn solve_ecid(
     Ok(PositioningEstimate {
         lat_deg: cell.lat_deg,
         lon_deg: cell.lon_deg,
-        height_m: Some(cell.height_m),
+        // The antenna's height is not the UE's (#3093).
+        height_m: None,
         uncertainty: UncertaintyEllipse {
             semi_major_m: radius,
             semi_minor_m: radius,
@@ -671,7 +672,8 @@ pub fn solve_ecid_round_trip(
     Ok(PositioningEstimate {
         lat_deg: cell.lat_deg,
         lon_deg: cell.lon_deg,
-        height_m: Some(cell.height_m),
+        // The antenna's height is not the UE's (#3093).
+        height_m: None,
         uncertainty: UncertaintyEllipse {
             semi_major_m: radius,
             semi_minor_m: radius,

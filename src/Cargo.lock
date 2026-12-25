@@ -3004,6 +3004,7 @@ dependencies = [
  "nextgcore-sbi",
  "p256",
  "proptest",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml",

@@ -1,0 +1,18 @@
+# verify-pin: how the PIN server keeps the PINs of its owners. Not a demo, so no mode and
+# no toggles:
+#
+#   k8s/demo-check.sh verify-pin                       every case
+#   VERIFY_CASE=join k8s/demo-check.sh verify-pin      one of them (scenario.sh)
+#
+#   pin.yaml           pind of the stock image, with short times
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# No Service, no published port, no privilege, no host path and no node change, so EKS,
+# kind and OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - pin.yaml

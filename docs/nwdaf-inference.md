@@ -21,13 +21,11 @@ pub fn load_model(model_id: &str) -> Result<Box<dyn InferenceModel>, String>;
 
 The `NF_LOAD` analytics path is wired through it end to end:
 `nrf_collector` (samples from NRF NFStatusNotify) → `AnalyticsEngine`
-(`compute_nf_load` calls the **active model**) → `Nnwdaf_AnalyticsInfo`
-GET / EventsSubscription Notify (the emitted `confidence` member — the
-TS 29.520 prediction-confidence Uinteger — is the model's output; the wire
-shape is unchanged and stays spec-pure: the vendor `predictedLoad` key
-removed in G2-1 stays removed, so the numeric prediction surfaces via the
-engine API (`NfLoadAnalytics.predicted_load`), not as an invented wire
-member).
+(`nf_load` runs the **active model** for a period in the future) →
+`Nnwdaf_AnalyticsInfo` GET. The predicted load for that period is the
+`nfLoadLevelAverage` and `nfLoadLevelpeak` of the answer, with the model's
+`confidence`. For a period in the past, or none, the answer is statistics: the
+model is not used and there is no `confidence`.
 
 ## Models
 
