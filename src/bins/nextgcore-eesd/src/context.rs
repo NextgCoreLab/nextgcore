@@ -18,9 +18,8 @@ use crate::eec::{
 };
 use crate::served::{names_eas, Actor};
 use crate::services::{
-    ACInfoNotification, ACInfoSubscription, ACInformation, ACRParamsInfo, AcrMgntEventReport,
-    AcrMgntEventsNotification, AcrMgntEventsSubscription, EECContext, ACINFO_PATCHABLE_FIELDS,
-    ACRMGNT_PATCHABLE_FIELDS,
+    ACInfoNotification, ACInfoSubscription, ACInformation, ACRParamsInfo,
+    AcrMgntEventsSubscription, EECContext, ACINFO_PATCHABLE_FIELDS, ACRMGNT_PATCHABLE_FIELDS,
 };
 use crate::types::{
     apply_merge_patch, is_expired, DiscoveredEas, EasChange, EasDiscoveryFilter,
@@ -1822,51 +1821,6 @@ impl EesContext {
         Ok(state)
     }
 
-    /// EEL-managed ACR (TS 29.558 §8.8) — determine + initiate internally for
-    /// the UE, selecting a T-EAS from the registered pool. Records `INITIATED`.
-    pub fn acr_eel_request(
-        &self,
-        ue_id: &str,
-        by: Option<&str>,
-    ) -> Result<AcrState, AcrContextError> {
-        let regs = self
-            .registrations
-            .read()
-            .map_err(|_| AcrContextError::Internal)?;
-        let (t_eas_id, t_endpoint) = match regs.values().map(|r| &r.eas_prof).next() {
-            Some(p) => (Some(p.eas_id.clone()), Some(p.end_pt.clone())),
-            None => return Err(AcrContextError::NoTEasAvailable),
-        };
-        drop(regs);
-
-        let state = AcrState {
-            requestor_id: None,
-            ue_id: Some(ue_id.to_string()),
-            eas_id: None,
-            s_eas_endpoint: None,
-            t_eas_id: t_eas_id.clone(),
-            t_eas_endpoint: t_endpoint,
-            status: Some(AcrStatus::Initiated),
-            acr_params: None,
-            transferred_cntx_ids: None,
-            held_cntx_ids: self.ue_cntx_ids(Some(ue_id)),
-            stored_by: by.map(str::to_string),
-            stored_at: crate::types::now_epoch(),
-            ..Default::default()
-        };
-        let key = acr_ue_key(Some(ue_id), None);
-        let live = self.live_cntx_ids();
-        let mut states = self
-            .acr_states
-            .write()
-            .map_err(|_| AcrContextError::Internal)?;
-        self.make_acr_room(&mut states, &live, Some(&key), by)?;
-        put_s_ees_acr(&mut states, key, state.clone(), &live);
-        drop(states);
-        log::debug!("EEL ACR initiated: ueId={ue_id} tEasId={:?}", t_eas_id);
-        Ok(state)
-    }
-
     /// ACR status update (TS 29.558 §5.12.2.2, TS 23.558 §8.8.3.8) — apply the
     /// ACT result an EAS (`eas_id`) reports to the ACR it belongs to; `None`
     /// when this EES holds no such ACR.
@@ -2802,6 +2756,14 @@ impl EesContext {
         {
             return Err(UpdateError::Invalid);
         }
+        // #3034: only what this EES observes, as at create.
+        let failed = updated.fail_event_reports.take();
+        if !crate::acr_notify::keep_observed(&mut updated) {
+            return Err(UpdateError::Invalid);
+        }
+        if filtered.get("eventSubscs").is_none() {
+            updated.fail_event_reports = failed;
+        }
         updated.self_ = Some(format!("{ACRMGNT_SUB_COLLECTION}/{subscription_id}"));
         subs.insert(subscription_id.to_string(), updated.clone());
         log::info!(
@@ -2937,11 +2899,9 @@ impl EesContext {
     /// Returns how many subscribers were notified, which is what lets a test
     /// assert *exactly one* emission rather than "at least something happened".
     ///
-    /// Collect-then-enqueue, like [`notify_acrmgnt_subscribers`]: the
+    /// Collect-then-enqueue: the
     /// subscription lock is released before any `notifier::enqueue`, so a slow
     /// or blocking notifier cannot hold the store shut against the SBI handlers.
-    ///
-    /// [`notify_acrmgnt_subscribers`]: Self::notify_acrmgnt_subscribers
     pub fn notify_acinfo_subscribers(&self, reg: &crate::eec::EecRegistration) -> usize {
         let Some(profs) = reg.ac_profs.as_ref().filter(|p| !p.is_empty()) else {
             // No AC profiles: there is nothing an AC-information filter could
@@ -3016,50 +2976,12 @@ impl EesContext {
         notified
     }
 
-    /// Build + enqueue an `AcrMgntEventsNotification` (yaml:537-554) for every
-    /// subscription whose `eventSubscs` include the fired `event` (and, when a
-    /// per-event `appGrpId` filter is present, only when it matches). Returns
-    /// the number of matched subscriptions (kept for testability).
-    ///
-    /// Delivery is fire-and-forget via the shared notifier (D6): the callback
-    /// `(uri, body)` pairs are collected UNDER the read lock and enqueued only
-    /// AFTER it is released — the documented NF-context AB-BA rule (the notifier
-    /// must never be invoked while holding the `EesContext` lock).
-    pub fn notify_acrmgnt_subscribers(&self, event: &str, app_grp_id: Option<&str>) -> usize {
-        let mut pending: Vec<(String, serde_json::Value)> = Vec::new();
-        {
-            let subs = match self.acr_mgnt_subscriptions.read() {
-                Ok(s) => s,
-                Err(_) => return 0,
-            };
-            for (id, sub) in subs.iter() {
-                let matches = sub.event_subscs.iter().any(|es| {
-                    es.event == event
-                        && es
-                            .app_grp_id
-                            .as_deref()
-                            .is_none_or(|g| Some(g) == app_grp_id)
-                });
-                if !matches {
-                    continue;
-                }
-                let notif = AcrMgntEventsNotification {
-                    subp_id: id.clone(),
-                    event_reports: vec![AcrMgntEventReport {
-                        event: event.to_string(),
-                        ..Default::default()
-                    }],
-                };
-                if let Ok(body) = serde_json::to_value(&notif) {
-                    pending.push((sub.notification_destination.clone(), body));
-                }
-            }
-        }
-        let matched = pending.len();
-        for (uri, body) in pending {
-            crate::notifier::enqueue(uri, body, "AcrMgntEventsNotification");
-        }
-        matched
+    /// The ACR management event subscriptions, each with its ID.
+    pub fn acrmgnt_subs(&self) -> Vec<(String, AcrMgntEventsSubscription)> {
+        self.acr_mgnt_subscriptions
+            .read()
+            .map(|m| m.iter().map(|(id, s)| (id.clone(), s.clone())).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -3588,110 +3510,6 @@ mod tests {
         assert_eq!(log_token(Some("")), "\"\"");
     }
 
-    /// D7: `notify_acrmgnt_subscribers` fires only for subscriptions whose
-    /// `eventSubscs` include the event (respecting a per-event `appGrpId`
-    /// filter), builds a spec `AcrMgntEventsNotification`, and enqueues it via
-    /// the shared notifier (collect-then-enqueue; no ctx lock held across the
-    /// enqueue).
-    #[test]
-    fn test_acrmgnt_notify_builds_and_enqueues() {
-        use crate::notifier::Notifier;
-        use crate::services::{AcrMgntEventSubsc, AcrMgntEventsSubscription};
-
-        fn subsc(event: &str, app_grp_id: Option<&str>) -> AcrMgntEventSubsc {
-            AcrMgntEventSubsc {
-                event: event.into(),
-                app_grp_id: app_grp_id.map(str::to_string),
-                event_filter: None,
-                evt_req: None,
-                tgt_ue_id: None,
-                dnai_chg_type: None,
-                eas_ack_ind: None,
-                eas_chars: None,
-                traf_filter_info: None,
-                serv_cont_plan_ind: None,
-                eas_ack_svc_cont: None,
-            }
-        }
-        fn subscription(
-            eas: &str,
-            dest: &str,
-            subs: Vec<AcrMgntEventSubsc>,
-        ) -> AcrMgntEventsSubscription {
-            AcrMgntEventsSubscription {
-                self_: None,
-                eas_id: eas.into(),
-                event_subscs: subs,
-                evt_req: None,
-                notification_destination: dest.into(),
-                event_reports: None,
-                availability_info: None,
-                fail_event_reports: None,
-                request_test_notification: None,
-                websock_notif_config: None,
-                supp_feat: None,
-            }
-        }
-
-        // Serialize with the other tests that touch the process-global notifier
-        // (e.g. acrevents requestTestNotification), then install a fresh queue.
-        let _g = crate::auth::GLOBAL_STATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let n = Arc::new(crate::notifier::QueueNotifier::default());
-        crate::notifier::set_notifier(n.clone());
-        let _ = n.drain();
-
-        let mut ctx = EesContext::new();
-        ctx.init(8);
-        // A: UP_PATH_CHG filtered to appGrpId "grp-1".
-        ctx.acrmgnt_sub_create(subscription(
-            "eas-a.example.com",
-            "http://eec-a/cb",
-            vec![subsc("UP_PATH_CHG", Some("grp-1"))],
-        ))
-        .unwrap();
-        // B: ACR_MONITORING, no appGrpId filter (matches any group).
-        ctx.acrmgnt_sub_create(subscription(
-            "eas-b.example.com",
-            "http://eec-b/cb",
-            vec![subsc("ACR_MONITORING", None)],
-        ))
-        .unwrap();
-
-        // UP_PATH_CHG for grp-1 → only A; grp-2 → A's filter excludes it → 0.
-        assert_eq!(
-            ctx.notify_acrmgnt_subscribers("UP_PATH_CHG", Some("grp-1")),
-            1
-        );
-        assert_eq!(
-            ctx.notify_acrmgnt_subscribers("UP_PATH_CHG", Some("grp-2")),
-            0
-        );
-        // ACR_MONITORING (any group) → only B (unfiltered).
-        assert_eq!(
-            ctx.notify_acrmgnt_subscribers("ACR_MONITORING", Some("grp-9")),
-            1
-        );
-
-        // Exactly the two matched notifications were enqueued as spec-shaped
-        // AcrMgntEventsNotification bodies.
-        let queued = n.drain();
-        assert_eq!(queued.len(), 2);
-        assert!(queued.iter().all(|q| q.kind == "AcrMgntEventsNotification"));
-        let a = queued
-            .iter()
-            .find(|q| q.callback_uri == "http://eec-a/cb")
-            .unwrap();
-        let notif: AcrMgntEventsNotification = serde_json::from_value(a.body.clone()).unwrap();
-        assert!(!notif.subp_id.is_empty());
-        assert_eq!(notif.event_reports.len(), 1);
-        assert_eq!(notif.event_reports[0].event, "UP_PATH_CHG");
-
-        // Restore the default notifier for the other tests.
-        crate::notifier::set_notifier(Arc::new(crate::notifier::QueueNotifier::default()));
-    }
-
     /// eesd-12: the sweep drops a lapsed EAS registration but keeps an
     /// expTime-absent (never-expires) one.
     #[test]
@@ -4044,7 +3862,6 @@ mod tests {
         ees.acr_declare(&declaration("ue-held"), None).unwrap();
         ees.acr_declare(&declaration("ue-done"), None).unwrap();
         ees.acr_store_params(&params("eec-open"), None).unwrap();
-        ees.acr_eel_request("ue-none", None).unwrap_err();
         assert_eq!(ees.acr_state_keys().len(), 3);
 
         let now = crate::types::now_epoch();
