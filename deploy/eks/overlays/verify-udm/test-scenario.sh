@@ -20,11 +20,15 @@ python3 - "${T}/render.yaml" <<'PY' && ok "the render" || nok "the render"
 import sys, yaml
 docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
 assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
-for nf in 'udm', 'udr', 'pcf':
+for nf in 'udm', 'udr', 'pcf', 'ue':
     (d,) = [d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == nf]
     assert d['metadata']['namespace'] == 'nextg-demo' and d['spec']['replicas'] == 1
     assert d['spec']['template']['metadata']['labels']['app.kubernetes.io/name'] == nf
     assert [c['name'] for c in d['spec']['template']['spec']['containers']] == [nf]
+# What the stub gives scenario.sh is what the cluster has.
+for name, key in ('nextgcore-configs', 'udm.yaml'), ('nextgsim-configs', 'ue.yaml'):
+    (d,) = [d for d in docs if d['kind'] == 'ConfigMap' and d['metadata']['name'] == name]
+    open(sys.argv[1].replace('render.yaml', key), 'w').write(d['data'][key])
 PY
 
 mkdir "${T}/bin"
@@ -45,6 +49,32 @@ if line == 'scale deployment/udr --replicas=0':
     open(down, 'w').close(); sys.exit()
 if line == 'scale deployment/udr --replicas=1':
     if FAULT != 'udr-stays-down': os.remove(down)
+    sys.exit()
+# The configuration that the first UE and the UDM run with, since their last restart.
+FILES = os.path.dirname(os.path.dirname(STUB))
+def config(key, running=False):
+    path = os.path.join(STUB, key + ('.running' if running else ''))
+    return open(path if os.path.exists(path) else os.path.join(FILES, key)).read()
+def registered():
+    ue, udm = config('ue.yaml', True), config('udm.yaml', True)
+    return 'protection_scheme: 1' not in ue or 'key: "c53c2220' in udm and FAULT != 'barred'
+if args[:2] == ['get', 'configmap']:
+    print(config(args[4].split('.data.')[1].replace('\\', '').rstrip('}')) if FAULT != 'no-key' else '', end=''); sys.exit()
+if args[:2] == ['patch', 'configmap']:
+    for key, text in json.loads(args[-1])['data'].items(): open(os.path.join(STUB, key), 'w').write(text)
+    sys.exit()
+if line in ('rollout restart deployment/udm', 'rollout restart deployment/ue'):
+    nf = args[-1].split('/')[1]
+    open(os.path.join(STUB, nf + '.yaml.running'), 'w').write(config(nf + '.yaml')); sys.exit()
+if line.startswith('get pods -l app.kubernetes.io/name=ue -o jsonpath='):
+    print('ue-1', int(FAULT == 'restarted' and 'c53c' in config('udm.yaml', True)), end=''); sys.exit()
+if line == 'exec deploy/ue -c ue -- nr-cli --dump':
+    print('ue-999700000000001'); sys.exit()
+if line == 'exec deploy/ue -c ue -- nr-cli ue-999700000000001 --exec status':
+    print('rm-state: RM-' + ('' if registered() or FAULT == 'accepted' else 'DE') + 'REGISTERED'); sys.exit()
+if line == 'logs deploy/ue -c ue':
+    if FAULT != 'accepted':
+        print('2026-12-25T10:00:00Z  WARN nextgsim_ue::nas::mm::orchestrator: Registration Reject: cause X (#%d)' % (7 if FAULT == 'barred' else 90))
     sys.exit()
 if line.startswith('rollout status deployment/'):
     sys.exit('deployment/udr ' in line and os.path.exists(down) or FAULT == 'not-ready')
@@ -121,10 +151,26 @@ fails() { # FAULT CASES TEXT: with FAULT, CASES fail and no other; TEXT is what 
   if [[ "$(sed -nE 's/^FAIL ([a-z]+): .*/\1/p' "${T}/fault-$1/log" | xargs)" == "$2" ]] \
     && grep -qF -- "$3" "${T}/fault-$1/log"; then ok "$1: fails${2:+ $2}"; else nok "$1"; cat "${T}/fault-$1/log"; fi
 }
-run good all && grep -qxF '[scenario] PASS: 6 case(s)' "${T}/good/log" && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
+run good all && grep -qxF '[scenario] PASS: 7 case(s)' "${T}/good/log" && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
 sed 's/^/# /' "${T}/good/log"
 [[ ! -e "${T}/good/stub/udr-down" ]] && ok "the UDR runs again" || nok "the UDR runs again"
-for c in context events gpsi silent auth outage; do
+for f in udm.yaml ue.yaml; do
+  cmp "${T}/${f}" "${T}/good/stub/${f}.running" && ok "${f} is back" || nok "${f} is back"
+done
+python3 - "${T}" <<'PY' && ok "what the UDM and the first UE are given" || nok "what the UDM and the first UE are given"
+import sys, yaml
+load = lambda f: yaml.safe_load(open(sys.argv[1] + '/' + f))
+was, ue = load('ue.yaml'), load('good/scenario/ue-profile-a.yaml')
+key = bytes(ue.pop('home_network_public_key'))
+assert key.hex() == '5a8d38864820197c3394b92613b20b91633cbd897119273bf8e4a6f4eec0a650'
+assert (ue.pop('protection_scheme'), ue.pop('home_network_public_key_id')) == (1, 1)
+assert ue == {k: v for k, v in was.items() if k in ue} and len(was) == len(ue) + 3
+was, wrong, right = (load(f) for f in ('udm.yaml', 'good/scenario/udm-wrong.yaml', 'good/scenario/udm-right.yaml'))
+keys = [d['udm']['hnet'][0].pop('key') for d in (wrong, right, was)]
+assert all(len(bytes.fromhex(k)) == 32 for k in keys[:2]) and keys[0] != keys[1]
+assert was == wrong == right and was['udm']['hnet'][0] == {'id': 1, 'scheme': 1}
+PY
+for c in context events gpsi silent auth outage key; do
   run "alone-${c}" "${c}" && grep -qxF '[scenario] PASS: 1 case(s)' "${T}/alone-${c}/log" && ok "${c} alone" \
     || { nok "${c} alone"; cat "${T}/alone-${c}/log"; }
 done
@@ -144,6 +190,10 @@ any-id|auth|by the other ID=204
 all-networks|auth|removed=204,404
 outage-404|outage|without a UDR: 404
 udr-stays-down|outage|the UDR did not start again
+no-key|key|udm.yaml or ue.yaml has not the lines to change
+barred|key|registered=no causes=7; right key: not registered
+accepted|key|wrong key: registered=yes causes=;
+restarted|key|right key: registered, started again
 no-ue||the UDM has no AMF registration of the first UE
 not-ready||the UDM is not ready
 FAULTS
