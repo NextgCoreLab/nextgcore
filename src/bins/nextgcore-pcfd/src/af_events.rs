@@ -9,17 +9,36 @@
 //! - `FAILED_RESOURCES_ALLOCATION` is a rule the SMF reports it does not enforce, in an
 //!   Update or in its answer to an UpdateNotify, or a decision it did not take.
 //!
-//! An event goes only to the AF that owns the app session the rule was made for.
+//! - `QOS_NOTIF` (#2875, §4.2.5.4) is a rule whose guaranteed rate the NG-RAN does not
+//!   keep, or keeps again. The SMF says so for the rules that have `qnc`, with the trigger
+//!   of the same name (TS 29.512 §4.2.4.20).
+//!
+//! These go only to the AF that owns the app session the rule was made for.
+//! `ACCESS_TYPE_CHANGE` and `PLMN_CHG` (#2876, §4.2.5.2) go to each AF on the PDU session
+//! that subscribed, and what is known already is in the answer to the subscription.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 
-use crate::context::{pcf_self, PcfApp, PcfSess};
+use crate::context::{pcf_self, AccessType, PcfApp, PcfSess};
+use crate::npcf_handler::{is_gbr_5qi, med_comp_n_of};
 use crate::sbi_path::RuleReport;
 
 pub const SUCCESS: &str = "SUCCESSFUL_RESOURCES_ALLOCATION";
 pub const FAILURE: &str = "FAILED_RESOURCES_ALLOCATION";
+const QOS_NOTIF: &str = "QOS_NOTIF";
+const ACCESS_TYPE_CHANGE: &str = "ACCESS_TYPE_CHANGE";
+const PLMN_CHG: &str = "PLMN_CHG";
+/// The events this PCF reports.
+const REPORTED: [&str; 6] = [
+    SUCCESS,
+    FAILURE,
+    "QOS_MONITORING",
+    QOS_NOTIF,
+    ACCESS_TYPE_CHANGE,
+    PLMN_CHG,
+];
 /// The policy control request trigger, and the `reqData` value.
 const SUCC_RES_ALLO: &str = "SUCC_RES_ALLO";
 
@@ -192,24 +211,25 @@ pub(crate) fn allocation_failed(sess_id: u64, failed: &[(String, bool)]) {
 
 /// Send `event` about `rules` to each AF that owns one of them and subscribed to it.
 fn tell_afs(sess_id: u64, event: &str, rules: &[(String, bool)]) {
-    if rules.is_empty() {
-        return;
+    if !rules.is_empty() {
+        tell(sess_id, &[event], |app, _| notification(app, event, rules));
     }
-    let apps: Vec<PcfApp> = pcf_self()
-        .read()
-        .ok()
-        .and_then(|ctx| {
-            let sess = ctx.sess_find_by_id(sess_id)?;
-            Some(
-                sess.app_ids
-                    .iter()
-                    .filter_map(|id| ctx.app_find_by_id(*id))
-                    .collect(),
-            )
-        })
-        .unwrap_or_default();
-    for app in apps.iter().filter(|app| app.subscribed_to(event)) {
-        let Some(body) = notification(app, event, rules) else {
+}
+
+/// Send what `body` makes to each AF on `sess_id` that subscribed to one of `events`.
+fn tell(sess_id: u64, events: &[&str], body: impl Fn(&PcfApp, &PcfSess) -> Option<Value>) {
+    let found: Option<(PcfSess, Vec<PcfApp>)> = pcf_self().read().ok().and_then(|ctx| {
+        let sess = ctx.sess_find_by_id(sess_id)?;
+        let apps = sess.app_ids.iter().filter_map(|id| ctx.app_find_by_id(*id));
+        let apps = apps.collect();
+        Some((sess, apps))
+    });
+    let Some((sess, apps)) = found else {
+        return;
+    };
+    let subscribed = |app: &&PcfApp| events.iter().any(|e| app.subscribed_to(e));
+    for app in apps.iter().filter(subscribed) {
+        let Some(body) = body(app, &sess) else {
             continue;
         };
         match app.events_notif_uri() {
@@ -217,7 +237,7 @@ fn tell_afs(sess_id: u64, event: &str, rules: &[(String, bool)]) {
                 crate::sbi_path::pcf_sbi_send_af_events_notification(uri, body);
             }
             None => log::warn!(
-                "App session {}: {event}, but no notification URI",
+                "App session {}: {events:?}, but no notification URI",
                 app.app_session_id
             ),
         }
@@ -244,16 +264,13 @@ fn notification(app: &PcfApp, event: &str, rules: &[(String, bool)]) -> Option<V
         let comps: BTreeSet<u32> = own
             .iter()
             .filter(|(_, active)| of(*active))
-            .filter_map(|(id, _)| id.rsplit('-').next()?.parse().ok())
+            .filter_map(|(id, _)| med_comp_n_of(id))
             .collect();
         comps.iter().map(|n| json!({ "medCompN": n })).collect()
     };
     let mut entry = json!({ "event": event });
     let mut body = json!({
-        "evSubsUri": format!(
-            "/npcf-policyauthorization/v1/app-sessions/{}/events-subscription",
-            app.app_session_id
-        ),
+        "evSubsUri": subscription_uri(app),
     });
     if event == FAILURE {
         let statuses: Vec<(bool, &str)> = [(false, "INACTIVE"), (true, "ACTIVE")]
@@ -276,6 +293,151 @@ fn notification(app: &PcfApp, event: &str, rules: &[(String, bool)]) -> Option<V
     }
     body["evNotifs"] = json!([entry]);
     Some(body)
+}
+
+fn subscription_uri(app: &PcfApp) -> String {
+    let id = &app.app_session_id;
+    format!("/npcf-policyauthorization/v1/app-sessions/{id}/events-subscription")
+}
+
+/// A log line for each event of `subsc` that this PCF does not report: the AF is not told
+/// (TS 29.514 has no answer for it).
+pub(crate) fn log_not_reported(subsc: &Value) {
+    let events = subsc["events"].as_array().into_iter().flatten();
+    let events = events.filter_map(|e| e["event"].as_str());
+    let events: Vec<&str> = events.filter(|e| !REPORTED.contains(e)).collect();
+    if !events.is_empty() {
+        log::warn!("an AF subscribes to {events:?}, which this PCF does not report");
+    }
+}
+
+/// #2875: ask for the notification of the GBR rules of `app` as long as it is subscribed to
+/// [`QOS_NOTIF`]. True when the SMF has to be told.
+pub(crate) fn refresh_qnc(app: &PcfApp, sess: &mut PcfSess) -> bool {
+    let wanted = app.subscribed_to(QOS_NOTIF);
+    let mut changed = false;
+    for rule in &mut sess.af_pcc_rules {
+        let qos = &mut rule.qos_data;
+        let want = wanted && is_gbr_5qi(qos.five_qi);
+        if app.pcc_rule_ids.contains(&rule.pcc_rule_id) && qos.qnc.unwrap_or(false) != want {
+            qos.qnc = Some(want);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// #2875: the SMF's `qncReports`, each to the AFs whose rules it names.
+pub(crate) fn qos_notified(sess_id: u64, reports: Option<&Value>) {
+    let reports: Vec<(&str, Vec<&str>)> = (reports.and_then(Value::as_array).into_iter().flatten())
+        .filter_map(|r| {
+            // The one-way values need ExtQoSR19, which is not agreed with an AF.
+            let kind = match r["notifType"].as_str()? {
+                "GUARANTEED" => "GUARANTEED",
+                "NOT_GUARANTEED" | "NOT_GUARANTEED_UL" | "NOT_GUARANTEED_DL" => "NOT_GUARANTEED",
+                _ => return None,
+            };
+            let rules = r["refPccRuleIds"].as_array()?;
+            Some((kind, rules.iter().filter_map(Value::as_str).collect()))
+        })
+        .collect();
+    tell(sess_id, &[QOS_NOTIF], |app, _| {
+        let own = |(kind, rules): &(&str, Vec<&str>)| {
+            let named = |id: &&String| rules.contains(&id.as_str());
+            let own: Vec<&String> = app.pcc_rule_ids.iter().filter(named).collect();
+            let mut report = json!({ "notifType": kind });
+            if own.len() < app.pcc_rule_ids.len() {
+                let comps: BTreeSet<u32> = own.iter().filter_map(|id| med_comp_n_of(id)).collect();
+                let flows = comps.iter().map(|n| json!({ "medCompN": n }));
+                report["flows"] = flows.collect();
+            }
+            (!own.is_empty()).then_some(report)
+        };
+        let reports: Vec<Value> = reports.iter().filter_map(own).collect();
+        (!reports.is_empty()).then(|| {
+            json!({
+                "evSubsUri": subscription_uri(app),
+                "evNotifs": [{ "event": QOS_NOTIF }],
+                "qncReports": reports,
+            })
+        })
+    });
+}
+
+/// The `ratType` of an SM policy request.
+pub(crate) fn rat_type(request: &Value) -> Option<String> {
+    request["ratType"].as_str().map(str::to_string)
+}
+
+/// The `servingNetwork` of an SM policy request, if it is a `PlmnIdNid`.
+pub(crate) fn serving_network(request: &Value) -> Option<Value> {
+    let plmn = &request["servingNetwork"];
+    let whole = plmn["mcc"].is_string() && plmn["mnc"].is_string();
+    whole.then(|| plmn.clone())
+}
+
+/// #2876: keep the RAT type and the serving network of an SM policy `update`, and tell the
+/// AFs when the access type, which is stored already, or the serving network is not the one
+/// of `before`, the session before the update. The first value heard of counts as a change:
+/// no AF was given one until then.
+pub(crate) fn access_reported(before: &PcfSess, update: &Value) {
+    let after = pcf_self().read().ok().and_then(|ctx| {
+        ctx.sess_modify(before.id, |sess| {
+            // The RAT type is that of one access.
+            if update["ratType"].is_string() || sess.access_type != before.access_type {
+                sess.rat_type = rat_type(update);
+            }
+            if let Some(plmn) = serving_network(update) {
+                sess.serving_network = Some(plmn);
+            }
+            sess.clone()
+        })
+    });
+    let Some(after) = after else {
+        return;
+    };
+    let mut events = Vec::new();
+    if after.access_type != before.access_type {
+        events.push(ACCESS_TYPE_CHANGE);
+    }
+    if after.serving_network != before.serving_network {
+        events.push(PLMN_CHG);
+    }
+    if !events.is_empty() {
+        tell(before.id, &events, |app, sess| {
+            access_events(app, sess, &events)
+        });
+    }
+}
+
+/// The notification of those of `events` that `app` subscribed to and `sess` knows about.
+fn access_events(app: &PcfApp, sess: &PcfSess, events: &[&str]) -> Option<Value> {
+    let mut body = json!({});
+    let mut met = Vec::new();
+    for event in events.iter().filter(|e| app.subscribed_to(e)) {
+        match (*event, sess.access_type, &sess.serving_network) {
+            (ACCESS_TYPE_CHANGE, Some(access), _) => {
+                body["accessType"] = json!(match access {
+                    AccessType::ThreeGppAccess => "3GPP_ACCESS",
+                    AccessType::NonThreeGppAccess => "NON_3GPP_ACCESS",
+                });
+                if let Some(rat) = &sess.rat_type {
+                    body["ratType"] = json!(rat);
+                }
+            }
+            (PLMN_CHG, _, Some(plmn)) => body["plmnId"] = plmn.clone(),
+            _ => continue,
+        }
+        met.push(json!({ "event": event }));
+    }
+    body["evSubsUri"] = json!(subscription_uri(app));
+    body["evNotifs"] = json!(met);
+    (!met.is_empty()).then_some(body)
+}
+
+/// #2876: what `app` subscribed to and is known already, for the answer to its request.
+pub(crate) fn already_met(app: &PcfApp, sess: &PcfSess) -> Option<Value> {
+    access_events(app, sess, &[ACCESS_TYPE_CHANGE, PLMN_CHG])
 }
 
 #[cfg(test)]

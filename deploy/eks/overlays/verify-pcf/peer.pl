@@ -367,6 +367,7 @@ role(amf => sub { my ($r) = @_;
     if ($r->{path} =~ m{^/namf-evts}) { $uri{connected} = $r->{json}{subscription}{eventNotifyUri}; return [$amf{subscribe}, { subscriptionId => 'evt' }] }
     return [204]; # a notification of the PCF
 });
+role($_ => sub { return [204] }) for 'smf', 'af';
 sub notified { return scalar(() = seen('amf', qr{^/callback})) }
 
 # --- the UE policy container (TS 24.501 Annex D) ----------------------------------------------------
@@ -504,12 +505,53 @@ sub case_registers_again {
         old => scalar(() = seen('amf', qr{^/callback/old})));
 }
 
+my $HOME = { mcc => \'"001"', mnc => \'"01"' };
+sub sm_policy { # of a PDU session with the address 10.45.0.9
+    my $r = ask('POST', '/npcf-smpolicycontrol/v1/sm-policies', { supi => 'imsi-001010000002848', pduSessionId => 5, dnn => 'internet',
+        pduSessionType => 'IPV4', sliceInfo => { sst => 1 }, notificationUri => at('smf') . '/callback', ipv4Address => \'"10.45.0.9"',
+        servingNetwork => $HOME, suppFeat => \'"0"' });
+    return $r->{headers}{location} // stop("no association: $r->{status}");
+}
+
+sub case_af_events {
+    start();
+    my $at = sm_policy();
+    my $flow = sub { return ["permit out 17 from 192.0.2.$_[0] to assigned"] };
+    my $r = ask('POST', '/npcf-policyauthorization/v1/app-sessions', { ascReqData => { notifUri => at('af') . '/af', suppFeat => \'"0"',
+        ueIpv4 => \'"10.45.0.9"', evSubsc => { events => [map { { event => $_ } } 'QOS_NOTIF', 'PLMN_CHG', 'ACCESS_TYPE_CHANGE'] },
+        medComponents => { 1 => { medCompN => 1, medType => 'AUDIO', fStatus => 'DISABLED', marBwUl => '128 Kbps', marBwDl => '128 Kbps',
+            medSubComps => { 1 => { fNum => 1, fDescs => $flow->(1) }, 2 => { fNum => 2, fDescs => $flow->(2), flowUsage => 'RTCP' } } } } } });
+    my $met = $r->{json}{evsNotif};
+    show(subscribe => $r->{status}, plmn => $met ? "$met->{plmnId}{mcc}-$met->{plmnId}{mnc}" : 'none');
+    run(5, sub { seen('smf', qr{/update$}) });
+    my ($notify) = seen('smf', qr{/update$});
+    my $decision = $notify ? $notify->{json}{smPolicyDecision} : {};
+    my %gate = map { my $id = $_;
+        my $rule = $decision->{pccRules}{$id};
+        map { my ($n) = $_->{flowDescription} =~ /192\.0\.2\.(\d)/;
+            my $tc = $decision->{traffContDecs}{ $rule->{refTcData}[0] // '' };
+            my $qos = $decision->{qosDecs}{ $rule->{refQosData}[0] };
+            ($n => { id => $id, status => $tc ? $tc->{flowStatus} : 'none', qnc => $qos->{qnc} ? 1 : 0 }) } @{ $rule->{flowInfos} };
+    } keys %{ $decision->{pccRules} || {} };
+    show(media => $gate{1}{status}, rtcp => $gate{2}{status}, qnc => $gate{1}{qnc});
+    my $event = sub { my ($member, $update) = @_;
+        my $n = () = seen('af', qr/./);
+        my $status = ask('POST', "$at/update", $update)->{status};
+        run(2, sub { my $now = () = seen('af', qr/./); $now > $n });
+        my $told = (seen('af', qr/./))[$n];
+        my $value = $told ? $told->{json}{$member} : undef;
+        return ($status, $told ? "$told->{json}{evNotifs}[0]{event}/" . (ref $value ? $value->[0]{notifType} : $value) : 'none');
+    };
+    my ($status, $told) = $event->('qncReports', { repPolicyCtrlReqTriggers => ['QOS_NOTIF'],
+        qncReports => [{ refPccRuleIds => [$gate{1}{id}], notifType => 'NOT_GUARANTEED' }] });
+    show(lost => $status, event => $told);
+    ($status, $told) = $event->('accessType', { repPolicyCtrlReqTriggers => ['AC_TY_CH'], accessType => 'NON_3GPP_ACCESS' });
+    show(wifi => $status, event => $told);
+}
+
 sub case_ue_qos {
     start("  policy:\n    ue_requested_5qis: [1]\n");
-    my $r = ask('POST', '/npcf-smpolicycontrol/v1/sm-policies', { supi => 'imsi-001010000002848', pduSessionId => 5, dnn => 'internet',
-        pduSessionType => 'IPV4', sliceInfo => { sst => 1 }, notificationUri => at('amf') . '/callback', ipv4Address => \'"10.45.0.9"',
-        servingNetwork => { mcc => \'"001"', mnc => \'"01"' }, suppFeat => \'"0"' });
-    my $at = $r->{headers}{location} // stop("no association: $r->{status}");
+    my $at = sm_policy();
     my $asks = sub { my ($op, $five_qi, $rate, %more) = @_;
         my $r = ask('POST', "$at/update", { repPolicyCtrlReqTriggers => ['RES_MO_RE'], ueInitResReq => { ruleOp => $op, precedence => 90,
             packFiltInfo => [{ packFiltCont => 'permit out 17 from 192.0.2.1 5004 to assigned', flowDirection => 'UPLINK' }],

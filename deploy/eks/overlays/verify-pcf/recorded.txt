@@ -49,3 +49,11 @@ ue-qos now create=200 qos=1/1Mbps filters=1
 ue-qos now second=200 another=1
 ue-qos now rate=403/POLICY_CONTEXT_DENIED other_5qi=403/POLICY_CONTEXT_DENIED
 ue-qos now delete=200 gone=1
+af-events before subscribe=201 plmn=none
+af-events before media=none rtcp=none qnc=0
+af-events before lost=200 event=none
+af-events before wifi=200 event=none
+af-events now subscribe=201 plmn=001-01
+af-events now media=DISABLED rtcp=ENABLED qnc=1
+af-events now lost=200 event=QOS_NOTIF/NOT_GUARANTEED
+af-events now wifi=200 event=ACCESS_TYPE_CHANGE/NON_3GPP_ACCESS
