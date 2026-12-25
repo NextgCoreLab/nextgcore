@@ -1054,37 +1054,39 @@ fn build_nf_profile(
     sbi_port: u16,
     scheme: nextgcore_sbi::types::UriScheme,
 ) -> serde_json::Value {
-    nextgcore_sbi::nf_addressing::classify_profile_host(
-        serde_json::json!({
-            "nfInstanceId": nf_instance_id,
-            "nfType": "EASDF",
-            "nfStatus": "REGISTERED",
-            "ipv4Addresses": [sbi_addr],
-            "nfServices": [
-                {
-                    "serviceInstanceId": format!("{nf_instance_id}-neasdf-dnscontext"),
-                    "serviceName": "neasdf-dnscontext",
-                    "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.0.0"}],
-                    "scheme": scheme.as_str(),
-                    "nfServiceStatus": "REGISTERED",
-                    "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}]
-                },
-                // #114: TS 23.501 Table 7.2.25-1 lists BOTH EASDF services. Only the
-                // first was advertised, so an SMF discovering this EASDF was told it
-                // offers half of what an EASDF offers.
-                {
-                    "serviceInstanceId": format!("{nf_instance_id}-neasdf-baselinednspattern"),
-                    "serviceName": "neasdf-baselinednspattern",
-                    "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.0.0"}],
-                    "scheme": scheme.as_str(),
-                    "nfServiceStatus": "REGISTERED",
-                    "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}]
-                }
-            ],
-            "allowedNfTypes": ["SMF", "AMF", "SCP"],
-            "heartBeatTimer": 10
-        }),
-        sbi_addr,
+    nextgcore_sbi::nf_profiles::visible_to_nwdaf(
+        nextgcore_sbi::nf_addressing::classify_profile_host(
+            serde_json::json!({
+                "nfInstanceId": nf_instance_id,
+                "nfType": "EASDF",
+                "nfStatus": "REGISTERED",
+                "ipv4Addresses": [sbi_addr],
+                "nfServices": [
+                    {
+                        "serviceInstanceId": format!("{nf_instance_id}-neasdf-dnscontext"),
+                        "serviceName": "neasdf-dnscontext",
+                        "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.0.0"}],
+                        "scheme": scheme.as_str(),
+                        "nfServiceStatus": "REGISTERED",
+                        "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}]
+                    },
+                    // #114: TS 23.501 Table 7.2.25-1 lists BOTH EASDF services. Only the
+                    // first was advertised, so an SMF discovering this EASDF was told it
+                    // offers half of what an EASDF offers.
+                    {
+                        "serviceInstanceId": format!("{nf_instance_id}-neasdf-baselinednspattern"),
+                        "serviceName": "neasdf-baselinednspattern",
+                        "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.0.0"}],
+                        "scheme": scheme.as_str(),
+                        "nfServiceStatus": "REGISTERED",
+                        "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}]
+                    }
+                ],
+                "allowedNfTypes": ["SMF", "AMF", "SCP"],
+                "heartBeatTimer": 10
+            }),
+            sbi_addr,
+        ),
     )
 }
 

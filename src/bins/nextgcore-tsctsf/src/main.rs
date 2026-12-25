@@ -1791,47 +1791,49 @@ fn build_nf_profile(
     sbi_port: u16,
     scheme: nextgcore_sbi::types::UriScheme,
 ) -> serde_json::Value {
-    nextgcore_sbi::nf_addressing::classify_profile_host(
-        serde_json::json!({
-            "nfInstanceId": nf_instance_id,
-            "nfType": "TSCTSF",
-            "nfStatus": "REGISTERED",
-            "ipv4Addresses": [sbi_addr],
-            // #113: all THREE services TS 23.501 Table 7.2.26-1 mandates, not just
-            // the one. Advertising only `ntsctsf-time-synchronization` while serving
-            // the other two would make them undiscoverable, and advertising services
-            // that are not served would be worse -- so this list and the router are
-            // changed together.
-            "nfServices": [
-                {
-                    "serviceInstanceId": format!("{nf_instance_id}-ntsctsf-time-synchronization"),
-                    "serviceName": "ntsctsf-time-synchronization",
-                    "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.0.0"}],
-                    "scheme": scheme.as_str(),
-                    "nfServiceStatus": "REGISTERED",
-                    "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}]
-                },
-                {
-                    "serviceInstanceId": format!("{nf_instance_id}-ntsctsf-asti"),
-                    "serviceName": "ntsctsf-asti",
-                    "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.0.0"}],
-                    "scheme": scheme.as_str(),
-                    "nfServiceStatus": "REGISTERED",
-                    "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}]
-                },
-                {
-                    "serviceInstanceId": format!("{nf_instance_id}-ntsctsf-qos-tsctsf"),
-                    "serviceName": "ntsctsf-qos-tsctsf",
-                    "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.0.0"}],
-                    "scheme": scheme.as_str(),
-                    "nfServiceStatus": "REGISTERED",
-                    "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}]
-                }
-            ],
-            "allowedNfTypes": ["AF", "NEF", "PCF", "SMF", "SCP"],
-            "heartBeatTimer": 10
-        }),
-        sbi_addr,
+    nextgcore_sbi::nf_profiles::visible_to_nwdaf(
+        nextgcore_sbi::nf_addressing::classify_profile_host(
+            serde_json::json!({
+                "nfInstanceId": nf_instance_id,
+                "nfType": "TSCTSF",
+                "nfStatus": "REGISTERED",
+                "ipv4Addresses": [sbi_addr],
+                // #113: all THREE services TS 23.501 Table 7.2.26-1 mandates, not just
+                // the one. Advertising only `ntsctsf-time-synchronization` while serving
+                // the other two would make them undiscoverable, and advertising services
+                // that are not served would be worse -- so this list and the router are
+                // changed together.
+                "nfServices": [
+                    {
+                        "serviceInstanceId": format!("{nf_instance_id}-ntsctsf-time-synchronization"),
+                        "serviceName": "ntsctsf-time-synchronization",
+                        "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.0.0"}],
+                        "scheme": scheme.as_str(),
+                        "nfServiceStatus": "REGISTERED",
+                        "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}]
+                    },
+                    {
+                        "serviceInstanceId": format!("{nf_instance_id}-ntsctsf-asti"),
+                        "serviceName": "ntsctsf-asti",
+                        "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.0.0"}],
+                        "scheme": scheme.as_str(),
+                        "nfServiceStatus": "REGISTERED",
+                        "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}]
+                    },
+                    {
+                        "serviceInstanceId": format!("{nf_instance_id}-ntsctsf-qos-tsctsf"),
+                        "serviceName": "ntsctsf-qos-tsctsf",
+                        "versions": [{"apiVersionInUri": "v1", "apiFullVersion": "1.0.0"}],
+                        "scheme": scheme.as_str(),
+                        "nfServiceStatus": "REGISTERED",
+                        "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}]
+                    }
+                ],
+                "allowedNfTypes": ["AF", "NEF", "PCF", "SMF", "SCP"],
+                "heartBeatTimer": 10
+            }),
+            sbi_addr,
+        ),
     )
 }
 

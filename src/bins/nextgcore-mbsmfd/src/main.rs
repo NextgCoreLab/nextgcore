@@ -3377,17 +3377,19 @@ fn build_mbsmf_nf_profile(
         }
     }
 
-    nextgcore_sbi::nf_addressing::classify_profile_host(
-        serde_json::json!({
-            "nfInstanceId": nf_instance_id,
-            "nfType": "MB_SMF",
-            "nfStatus": "REGISTERED",
-            "ipv4Addresses": [sbi_addr],
-            "nfServices": services,
-            "allowedNfTypes": nf_allowed,
-            "heartBeatTimer": 10
-        }),
-        sbi_addr,
+    nextgcore_sbi::nf_profiles::visible_to_nwdaf(
+        nextgcore_sbi::nf_addressing::classify_profile_host(
+            serde_json::json!({
+                "nfInstanceId": nf_instance_id,
+                "nfType": "MB_SMF",
+                "nfStatus": "REGISTERED",
+                "ipv4Addresses": [sbi_addr],
+                "nfServices": services,
+                "allowedNfTypes": nf_allowed,
+                "heartBeatTimer": 10
+            }),
+            sbi_addr,
+        ),
     )
 }
 

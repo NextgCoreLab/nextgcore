@@ -33,6 +33,13 @@ static TOKENS_GRANTED: AtomicU64 = AtomicU64::new(0);
 static TOKENS_DENIED: AtomicU64 = AtomicU64::new(0);
 static CCA_KEY_CONFLICTS: AtomicU64 = AtomicU64::new(0);
 static UNVERIFIED_NF_MANAGEMENT: AtomicU64 = AtomicU64::new(0);
+static DROPPED_NOTIFICATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Count status notifications a subscriber will not get: its queue was full, or it
+/// did not answer.
+pub fn observe_dropped_notifications(count: u64) {
+    DROPPED_NOTIFICATIONS.fetch_add(count, Ordering::Relaxed);
+}
 
 /// Count one NFRegister / NFUpdate / NFDeregister from a caller with no verified
 /// certificate identity (#1617): the requests NF-management enforcement refuses.
@@ -247,6 +254,13 @@ pub fn render_nrf_families(
         "counter",
         "NFRegister/NFUpdate/NFDeregister requests from a caller with no verified client certificate identity",
         get(&UNVERIFIED_NF_MANAGEMENT),
+    );
+    write_metric(
+        out,
+        "nrf_status_notifications_dropped_total",
+        "counter",
+        "Status notifications a subscriber did not get: its queue was full, or it did not answer",
+        get(&DROPPED_NOTIFICATIONS),
     );
 }
 
