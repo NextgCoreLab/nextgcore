@@ -20,7 +20,8 @@ use nextgcore_sbi::server::{
 use nextgcore_udrd::app_data::{self, DataSet, FilterProblem};
 use nextgcore_udrd::data_store::{
     self, change_in_order, notify_application_data_change, notify_exposure_data_change,
-    notify_influence_data_change, notify_subscription_data_change, DocChange, DocRef, SubKind,
+    notify_influence_data_change, notify_policy_data_change, notify_subscription_data_change,
+    DocChange, DocRef, PolicyResource, SubKind,
 };
 use nextgcore_udrd::patch;
 use nextgcore_udrd::{
@@ -2965,21 +2966,26 @@ async fn handle_policy_data(parts: &[&str], method: &str, request: &SbiRequest) 
     }
 }
 
-/// The resource URI of a per-UE policy document (notification resourceId).
-fn policy_ue_path(supi: &str, resource: &str) -> String {
-    format!("/nudr-dr/v2/policy-data/ues/{supi}/{resource}")
+/// The policy document `resource` of a UE; `None` for an unknown name.
+fn policy_ue_resource<'a>(supi: &'a str, resource: &str) -> Option<PolicyResource<'a>> {
+    match resource {
+        "am-data" => Some(PolicyResource::Am(supi)),
+        "sm-data" => Some(PolicyResource::Sm(supi)),
+        "ue-policy-set" => Some(PolicyResource::UePolicySet(supi)),
+        _ => None,
+    }
 }
 
-/// Store a provisioned policy document and emit both change notifications.
+/// Tell of a changed policy document of a UE, or with `None` of a deleted one.
 ///
-/// Both, because the two subscription trees have different audiences: a
-/// `/subscription-data/subs-to-notify` subscriber (typically the UDM) gets the
+/// Both kinds of subscribers, because the two subscription trees have different audiences:
+/// a `/subscription-data/subs-to-notify` subscriber (typically the UDM) gets the
 /// `DataChangeNotify`, a `/policy-data/subs-to-notify` subscriber (the PCF) gets
 /// the `PolicyDataChangeNotification`. Emitting only the first is why a PCF
 /// could subscribe and never hear anything.
-fn notify_policy_change(supi: &str, path: &str, doc: Option<&serde_json::Value>) {
-    notify_subscription_data_change(supi, path, doc);
-    nextgcore_udrd::data_store::notify_policy_data_change(supi, path, doc);
+fn notify_policy_change(supi: &str, resource: PolicyResource<'_>, doc: Option<&serde_json::Value>) {
+    notify_subscription_data_change(supi, &resource.path(), doc);
+    notify_policy_data_change(resource, doc);
 }
 
 /// Read a provisioned policy document by resource name.
@@ -3014,10 +3020,13 @@ fn policy_put(supi: &str, resource: &str, request: &SbiRequest) -> SbiResponse {
     if !body.is_object() {
         return send_bad_request("Body must be a JSON object", Some("INVALID_MSG_FORMAT"));
     }
+    let Some(at) = policy_ue_resource(supi, resource) else {
+        return send_not_found("Unknown policy-data resource", None);
+    };
     let _in_order = change_in_order();
     let created = policy_doc_put(supi, resource, body.clone());
-    let path = policy_ue_path(supi, resource);
-    notify_policy_change(supi, &path, Some(&body));
+    let path = at.path();
+    notify_policy_change(supi, at, Some(&body));
     if created {
         SbiResponse::with_status(201)
             .with_header("Location", path)
@@ -3054,8 +3063,8 @@ async fn policy_patch(supi: &str, resource: &str, request: &SbiRequest) -> SbiRe
         Ok(done) => done,
         Err(resp) => return *resp,
     };
-    if done.changed {
-        notify_policy_change(supi, &policy_ue_path(supi, resource), Some(&done.doc));
+    if let Some(changed) = policy_ue_resource(supi, resource).filter(|_| done.changed) {
+        notify_policy_change(supi, changed, Some(&done.doc));
     }
     done.response()
 }
@@ -3278,7 +3287,8 @@ fn handle_policy_usage_mon(
 ) -> SbiResponse {
     let ds = nextgcore_udrd::data_store::store();
     let key = format!("{supi}\u{1f}{usage_mon_id}");
-    let path = format!("/nudr-dr/v2/policy-data/ues/{supi}/sm-data/{usage_mon_id}");
+    let resource = PolicyResource::UsageMon(supi, usage_mon_id);
+    let path = resource.path();
     match method {
         "GET" => match ds.doc_get("policy-usage-mon", &key) {
             Some(doc) => {
@@ -3299,7 +3309,7 @@ fn handle_policy_usage_mon(
             };
             let _in_order = change_in_order();
             let created = ds.doc_put("policy-usage-mon", &key, body.clone());
-            notify_policy_change(supi, &path, Some(&body));
+            notify_policy_change(supi, resource, Some(&body));
             if created {
                 SbiResponse::with_status(201)
                     .with_header("Location", path)
@@ -3311,7 +3321,7 @@ fn handle_policy_usage_mon(
         "DELETE" => {
             let _in_order = change_in_order();
             if ds.doc_remove("policy-usage-mon", &key).is_some() {
-                notify_policy_change(supi, &path, None);
+                notify_policy_change(supi, resource, None);
             }
             SbiResponse::with_status(204)
         }
@@ -3413,7 +3423,8 @@ fn handle_policy_plmn_data(parts: &[&str], method: &str, request: &SbiRequest) -
         );
     }
     let ds = nextgcore_udrd::data_store::store();
-    let path = format!("/nudr-dr/v2/policy-data/plmns/{plmn_id}/ue-policy-set");
+    let resource = PolicyResource::PlmnUePolicySet(plmn_id);
+    let path = resource.path();
     match method {
         "GET" => match ds.doc_get("policy-plmn-ue-policy-set", plmn_id) {
             Some(doc) => {
@@ -3432,7 +3443,9 @@ fn handle_policy_plmn_data(parts: &[&str], method: &str, request: &SbiRequest) -
                 }
                 Err(resp) => return *resp,
             };
+            let _in_order = change_in_order();
             let created = ds.doc_put("policy-plmn-ue-policy-set", plmn_id, body.clone());
+            notify_policy_data_change(resource, Some(&body));
             if created {
                 SbiResponse::with_status(201)
                     .with_header("Location", path)
@@ -3444,8 +3457,14 @@ fn handle_policy_plmn_data(parts: &[&str], method: &str, request: &SbiRequest) -
         "PATCH" => {
             let empty = Absent::StartFrom(serde_json::json!({}));
             let at = DocRef::Doc("policy-plmn-ue-policy-set", plmn_id);
+            let _in_order = change_in_order();
             match patch_stored(at, request, empty, NO_REPORT) {
-                Ok(done) => done.response(),
+                Ok(done) => {
+                    if done.changed {
+                        notify_policy_data_change(resource, Some(&done.doc));
+                    }
+                    done.response()
+                }
                 Err(resp) => *resp,
             }
         }
@@ -3460,7 +3479,8 @@ fn handle_policy_sponsor_data(parts: &[&str], method: &str, request: &SbiRequest
         return send_not_found("Missing sponsorId", None);
     }
     let ds = nextgcore_udrd::data_store::store();
-    let path = format!("/nudr-dr/v2/policy-data/sponsor-connectivity-data/{sponsor_id}");
+    let resource = PolicyResource::Sponsor(sponsor_id);
+    let path = resource.path();
     match method {
         "GET" => match ds.doc_get("policy-sponsor-data", sponsor_id) {
             Some(doc) => {
@@ -3487,7 +3507,9 @@ fn handle_policy_sponsor_data(parts: &[&str], method: &str, request: &SbiRequest
             {
                 return missing_mandatory("aspIds");
             }
+            let _in_order = change_in_order();
             let created = ds.doc_put("policy-sponsor-data", sponsor_id, body.clone());
+            notify_policy_data_change(resource, Some(&body));
             if created {
                 SbiResponse::with_status(201)
                     .with_header("Location", path)
@@ -3504,6 +3526,7 @@ fn handle_policy_sponsor_data(parts: &[&str], method: &str, request: &SbiRequest
 fn handle_policy_bdt_data(parts: &[&str], method: &str, request: &SbiRequest) -> SbiResponse {
     let ds = nextgcore_udrd::data_store::store();
     let bdt_ref = parts.get(4).copied().unwrap_or("");
+    let resource = PolicyResource::Bdt(bdt_ref);
     match (bdt_ref.is_empty(), method) {
         (true, "GET") => {
             let list: Vec<serde_json::Value> = ds
@@ -3549,8 +3572,10 @@ fn handle_policy_bdt_data(parts: &[&str], method: &str, request: &SbiRequest) ->
                     );
                 }
             }
-            let path = format!("/nudr-dr/v2/policy-data/bdt-data/{bdt_ref}");
+            let path = resource.path();
+            let _in_order = change_in_order();
             let created = ds.doc_put("policy-bdt-data", bdt_ref, body.clone());
+            notify_policy_data_change(resource, Some(&body));
             if created {
                 SbiResponse::with_status(201)
                     .with_header("Location", path)
@@ -3562,14 +3587,22 @@ fn handle_policy_bdt_data(parts: &[&str], method: &str, request: &SbiRequest) ->
         (false, "PATCH") => {
             let absent = Absent::NotFound("No BDT data", "DATA_NOT_FOUND");
             let at = DocRef::Doc("policy-bdt-data", bdt_ref);
+            let _in_order = change_in_order();
             match patch_stored(at, request, absent, NO_REPORT) {
-                Ok(done) => SbiResponse::with_status(200)
-                    .with_body(done.doc.to_string(), "application/json"),
+                Ok(done) => {
+                    if done.changed {
+                        notify_policy_data_change(resource, Some(&done.doc));
+                    }
+                    SbiResponse::with_status(200)
+                        .with_body(done.doc.to_string(), "application/json")
+                }
                 Err(resp) => *resp,
             }
         }
         (false, "DELETE") => {
+            let _in_order = change_in_order();
             if ds.doc_remove("policy-bdt-data", bdt_ref).is_some() {
+                notify_policy_data_change(resource, None);
                 SbiResponse::with_status(204)
             } else {
                 send_not_found("No BDT data", Some("DATA_NOT_FOUND"))
@@ -5702,6 +5735,8 @@ fn parse_nrf_host_port(uri: &str) -> Option<(String, u16)> {
 
 #[cfg(test)]
 mod tests {
+    mod policy_data_notify;
+
     use super::*;
 
     const PCF_A_1861: &str = "aaaaaaaa-1861-4000-8000-00000000000a";
@@ -10069,11 +10104,10 @@ udr:
         assert_eq!(resp.status, 204, "am-data PATCH must be accepted");
         let (path, body) = recv_notification(&mut rx).await;
         assert!(path.contains("/cb/policy-change"), "notified at {path}");
-        assert_eq!(body["ueId"], supi);
         assert_eq!(
-            body["reportId"],
-            ues("am-data"),
-            "the notification names the changed resource: {body}"
+            body,
+            json!([{"ueId": supi, "amPolicyData": {"praInfos": {}}}]),
+            "the notification has the document in the member of its type"
         );
 
         // --- ue-policy-set PATCH (was 405) -----------------------------------

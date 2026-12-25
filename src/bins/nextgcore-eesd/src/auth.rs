@@ -5,7 +5,7 @@
 //! OAuth2 bearer (RFC 6749). This module provides a LOCAL `require_oauth2`
 //! gate built entirely on the existing public `nextgcore-sbi` primitives
 //! (`authorize_bearer` for bearer extraction + ES256/JWKS verification, and
-//! the `send_unauthorized`/`send_forbidden` ProblemDetails helpers). It is NOT
+//! `bearer_decision` for the rules and answers of every NF). It is NOT
 //! added to `nextgcore-sbi` — it lives in the EES crate per the bounded scope.
 //!
 //! Token verification needs the issuer's public keys (a JWKS). Since no live
@@ -20,8 +20,8 @@ use std::sync::RwLock;
 
 use nextgcore_sbi::callback_auth::{admits_without_bearer, OAuth2CallbackExemption};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
-use nextgcore_sbi::oauth::authorize_bearer;
-use nextgcore_sbi::server::{send_forbidden, send_unauthorized};
+use nextgcore_sbi::oauth::{authorize_bearer, AccessTokenClaims};
+use nextgcore_sbi::server::{bearer_decision, send_unauthorized};
 
 /// OAuth2 scope required for the `eees-easregistration` service operations.
 pub const SCOPE_EASREGISTRATION: &str = "eees-easregistration";
@@ -149,7 +149,8 @@ pub(crate) use crate::context::PROCESS_STATE_TEST_LOCK as GLOBAL_STATE_TEST_LOCK
 /// Returns `None` when the request is authorized (handler should run), or
 /// `Some(response)` carrying the RFC 7807 error to return:
 /// * 401 — missing/malformed/invalid/expired bearer token, or no JWKS configured.
-/// * 403 — valid token whose `scope` does not include `expected_scope`.
+/// * 403 — valid token whose `scope` does not include `expected_scope`, or for another
+///   audience.
 ///
 /// A registered callback route with a callback token the EES holds is admitted
 /// without a bearer (#1525, [`set_callback_exemptions`]); every other request,
@@ -176,7 +177,7 @@ pub fn require_oauth2_aud(
 /// request as [`SbiRequest::oauth2_subject`] (#1865).
 ///
 /// eesd verifies the bearer in this per-route gate, not in the SBI server
-/// (its listener runs neither `require_oauth2` nor mTLS client verification),
+/// (its listener does not run `require_oauth2`),
 /// so without this the request would reach the handler with no verified
 /// identity and `nextgcore_sbi::owner_binding` could bind nothing. The `sub`
 /// is the consumer this EES authenticated (the EEC or EAS, TS 33.558 §6.2):
@@ -216,8 +217,7 @@ fn verify_request(
     // Clone the configured JWKS out of the lock so verification happens without
     // holding the guard.
     let jwks = auth_jwks().read().ok().and_then(|g| g.clone());
-    let auth_header = req.http.get_header("authorization").map(String::as_str);
-    verify_bearer(auth_header, expected_scope, audiences, jwks.as_ref()).map(Some)
+    verify_bearer(req, expected_scope, audiences, jwks.as_ref()).map(Some)
 }
 
 /// The audiences the `eees-eeccontextreloc` route accepts (#1664 review M1):
@@ -240,33 +240,10 @@ pub fn eec_context_reloc_audiences() -> [String; 2] {
     ]
 }
 
-/// Pure core of [`require_oauth2`] — takes the bearer header value and the JWKS
-/// explicitly so it is deterministically unit-testable without process globals.
-pub(crate) fn require_oauth2_with(
-    auth_header: Option<&str>,
-    expected_scope: &str,
-    jwks: Option<&serde_json::Value>,
-) -> Option<SbiResponse> {
-    require_oauth2_with_aud(auth_header, expected_scope, &[], jwks)
-}
-
-/// [`require_oauth2_with`] that also requires the token's `aud` to name one of
-/// `audiences` (none checked when empty). A wrong audience is a 401: the token
-/// was not issued for this producer (RFC 6750 `invalid_token`).
-pub(crate) fn require_oauth2_with_aud(
-    auth_header: Option<&str>,
-    expected_scope: &str,
-    audiences: &[&str],
-    jwks: Option<&serde_json::Value>,
-) -> Option<SbiResponse> {
-    verify_bearer(auth_header, expected_scope, audiences, jwks)
-        .err()
-        .map(|refused| *refused)
-}
-
-/// [`require_oauth2_with_aud`] returning the verified token's `sub`.
+/// [`verify_request`] of a request that needs a bearer, with the JWKS given: the token's
+/// `sub`. The rules and answers are those of every NF (`bearer_decision`, TS 29.500 §6.7.3).
 fn verify_bearer(
-    auth_header: Option<&str>,
+    req: &SbiRequest,
     expected_scope: &str,
     audiences: &[&str],
     jwks: Option<&serde_json::Value>,
@@ -277,45 +254,88 @@ fn verify_bearer(
             Some("UNAUTHORIZED"),
         )));
     };
-
-    let claims = match authorize_bearer(auth_header, jwks) {
-        Ok(c) => c,
-        Err(_) => {
-            return Err(Box::new(send_unauthorized(
-                "Missing or invalid OAuth2 access token",
-                Some("UNAUTHORIZED"),
-            )));
-        }
-    };
-
-    if !audiences.is_empty()
-        && !audiences
+    let auth_header = req.http.get_header("authorization").map(String::as_str);
+    let claims = authorize_bearer(auth_header, jwks);
+    // The shared decision takes one audience: with a match among `audiences` it is settled.
+    let named = |c: &AccessTokenClaims| {
+        audiences
             .iter()
-            .any(|aud| nextgcore_sbi::oauth::check_audience(&claims.aud, aud).is_ok())
-    {
-        return Err(Box::new(send_unauthorized(
-            "Access token audience is not this EES",
-            Some("UNAUTHORIZED"),
-        )));
-    }
-
-    if !claims.scope.split_whitespace().any(|s| s == expected_scope) {
-        return Err(Box::new(send_forbidden(
-            &format!("Access token scope does not permit '{expected_scope}'"),
-            Some("INSUFFICIENT_SCOPE"),
-        )));
-    }
-
-    Ok(claims.sub)
+            .any(|aud| nextgcore_sbi::oauth::check_audience(&c.aud, aud).is_ok())
+    };
+    let expected_audience = match &claims {
+        Ok(c) if named(c) => None,
+        _ => audiences.first().copied(),
+    };
+    bearer_decision(req, claims, expected_audience, Some(expected_scope)).map_err(|refusal| {
+        refusal.note(req);
+        Box::new(refusal.into_response())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn with_auth(auth_header: Option<&str>) -> SbiRequest {
+        let mut request = SbiRequest::get("/eees-easregistration/v1/registrations/1");
+        if let Some(value) = auth_header {
+            request.http.set_header("Authorization", value);
+        }
+        request
+    }
+
+    fn require_oauth2_with_aud(
+        auth_header: Option<&str>,
+        expected_scope: &str,
+        audiences: &[&str],
+        jwks: Option<&serde_json::Value>,
+    ) -> Option<SbiResponse> {
+        verify_bearer(&with_auth(auth_header), expected_scope, audiences, jwks)
+            .err()
+            .map(|refused| *refused)
+    }
+
+    fn require_oauth2_with(
+        auth_header: Option<&str>,
+        expected_scope: &str,
+        jwks: Option<&serde_json::Value>,
+    ) -> Option<SbiResponse> {
+        require_oauth2_with_aud(auth_header, expected_scope, &[], jwks)
+    }
+
+    /// TS 33.501 §13.4.1.1.2: a token is used by the NF that its `sub` names.
+    #[test]
+    fn a_token_is_the_one_of_the_connected_nf() {
+        let sk = signing_key();
+        let jwks = jwks_for(&sk, "k1");
+        let header = format!("Bearer {}", mint_token(&sk, "k1", SCOPE_EASDISCOVERY));
+        for (certificate, types, want) in [
+            (None, vec![], None),
+            (Some("EEC-1"), vec!["AF"], None),
+            (Some("eec-2"), vec!["AF"], Some(401)),
+            // An SCP brings the requests of others.
+            (Some("scp-1"), vec!["SCP"], None),
+        ] {
+            let mut request = with_auth(Some(&header));
+            request.peer_cert_present = certificate.is_some();
+            request.peer_cert_nf_instance_id = certificate.map(str::to_string);
+            request.peer_cert_nf_types = types.iter().map(|t| t.to_string()).collect();
+            let decided = verify_bearer(&request, SCOPE_EASDISCOVERY, &[], Some(&jwks));
+            let status = decided.as_ref().err().map(|refused| refused.status);
+            assert_eq!(status, want, "{certificate:?}");
+            match decided {
+                Ok(sub) => assert_eq!(sub, "eec-1"),
+                Err(refused) => {
+                    let challenge = refused.http.get_header("WWW-Authenticate");
+                    assert!(challenge.unwrap().contains("error=\"invalid_token\""));
+                }
+            }
+        }
+    }
+
     /// #1664 review M1: with audiences required, a token with the right scope
     /// but another NF's audience (an NRF-signed token for an SMF) is refused
-    /// 401; one for AF, or for an audience in an `aud` array, passes.
+    /// 403; one for AF, or for an audience in an `aud` array, passes.
     #[test]
     fn a_reloc_token_for_another_audience_is_refused() {
         use nextgcore_sbi::test_support::oauth2::{es256_access_token, jwks_for};
@@ -332,12 +352,12 @@ mod tests {
             require_oauth2_with_aud(Some(h), SCOPE_EECCONTEXTRELOC, &audiences, Some(&jwks))
                 .map(|r| r.status)
         };
-        assert_eq!(check(&header("SMF")), Some(401), "another NF's audience");
+        assert_eq!(check(&header("SMF")), Some(403), "another NF's audience");
         assert_eq!(check(&header("AF")), None);
         assert_eq!(check(&header("6b1d7e3c-1664-4000-8000-000000000001")), None);
         assert_eq!(
             check(&header("EES")),
-            Some(401),
+            Some(403),
             "EES: not distinguishable from an NRF token"
         );
         // Without required audiences the scope alone decides, as before.

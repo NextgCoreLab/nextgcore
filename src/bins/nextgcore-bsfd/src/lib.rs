@@ -1041,10 +1041,6 @@ async fn handle_pcf_binding_create(request: &SbiRequest) -> SbiResponse {
     let pcf_diam_host = binding_data.get("pcfDiamHost").and_then(|v| v.as_str());
     let pcf_diam_realm = binding_data.get("pcfDiamRealm").and_then(|v| v.as_str());
     let has_pcf_diam = pcf_diam_host.is_some() && pcf_diam_realm.is_some();
-    let pcf_id_val = binding_data.get("pcfId").and_then(|v| v.as_str());
-    let pcf_set_id_val = binding_data.get("pcfSetId").and_then(|v| v.as_str());
-    let bind_level_val = binding_data.get("bindLevel").and_then(|v| v.as_str());
-    let recovery_time_val = binding_data.get("recoveryTime").and_then(|v| v.as_str());
 
     // bsfd-05: a PcfBinding must carry at least one PCF address:
     // pcfFqdn, pcfIpEndPoints, or pcfDiamHost+pcfDiamRealm (Rx interface).
@@ -1097,19 +1093,49 @@ async fn handle_pcf_binding_create(request: &SbiRequest) -> SbiResponse {
         _ => None,
     };
 
-    // Add session to context. It has what `paraCom` is compared with from the
-    // start, so that a registration at the same time finds it (#3016).
+    // The binding is stored whole, in one step: a discovery or another registration at
+    // the same time finds all of it or none (#3016).
+    let routes = |name: &str| -> Vec<String> {
+        let routes = binding_data.get(name).and_then(|v| v.as_array());
+        let routes = routes.into_iter().flatten();
+        routes
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect()
+    };
+    let text = |name: &str| binding_data[name].as_str().map(str::to_string);
     let ctx = bsf_self();
     let sess = context::BsfContext::sess_of_addresses(ipv4addr, ipv6prefix, mac_addr48).and_then(
         |mut sess| {
+            sess.owner = owner;
             sess.dnn = Some(dnn.to_string());
             sess.s_nssai = snssai;
             sess.supi = supi.map(str::to_string);
-            // For the answer to such a registration.
+            sess.gpsi = text("gpsi");
+            sess.ip_domain = text("ipDomain");
             sess.pcf_fqdn = pcf_fqdn.map(str::to_string);
             sess.pcf_ip = parse_pcf_ip_endpoints(&binding_data["pcfIpEndPoints"]);
-            sess.pcf_sm_fqdn = binding_data["pcfSmFqdn"].as_str().map(str::to_string);
+            sess.pcf_sm_fqdn = text("pcfSmFqdn");
             sess.pcf_sm_ip = parse_pcf_ip_endpoints(&binding_data["pcfSmIpEndPoints"]);
+            // bsfd-06: the negotiated suppFeat of this session.
+            sess.management_features = negotiated_features;
+            // Discovery finds a UE behind a framed route by these.
+            sess.ipv4_frame_route_list = routes("ipv4FrameRouteList");
+            sess.ipv6_frame_route_list = routes("ipv6FrameRouteList");
+            if let Some(e) = expiry {
+                sess.set_expiry(e);
+            }
+            // bsfd-08: optional PCF identity and Diameter fields.
+            sess.pcf_id = text("pcfId");
+            sess.pcf_set_id = text("pcfSetId");
+            sess.bind_level = text("bindLevel");
+            sess.recovery_time = text("recoveryTime");
+            sess.pcf_diam_host = pcf_diam_host.map(str::to_string);
+            sess.pcf_diam_realm = pcf_diam_realm.map(str::to_string);
+            // #3009: a binding lives until its PCF removes it, or until the `expiry`
+            // the PCF gave. Age alone does not end it: the BSF asks the PCF.
+            if negotiated_features & STALE_REGISTRATION_BIT != 0 {
+                sess.set_clean_up_callback(clean_up_callback);
+            }
             let now = nextgcore_sbi::datetime::now_epoch_secs() as i64;
             let context = ctx.read().map_err(|_| context::BindingRefused::Full)?;
             Ok(context.sess_add_same_pcf(sess, same_pcf.as_ref(), now))
@@ -1122,73 +1148,7 @@ async fn handle_pcf_binding_create(request: &SbiRequest) -> SbiResponse {
     };
 
     match sess {
-        Ok(mut sess) => {
-            sess.owner = owner;
-            if let Some(gpsi) = binding_data.get("gpsi").and_then(|v| v.as_str()) {
-                sess.gpsi = Some(gpsi.to_string());
-            }
-            if let Some(ip_domain) = binding_data.get("ipDomain").and_then(|v| v.as_str()) {
-                sess.ip_domain = Some(ip_domain.to_string());
-            }
-            // bsfd-06: store the negotiated suppFeat for this session.
-            sess.management_features = negotiated_features;
-
-            // Framed routes (PcfBinding.ipv4FrameRouteList / ipv6FrameRouteList,
-            // :1126-1134). Only the PATCH path parsed these, yet discovery
-            // matching depends on them (context ipv4_in_frame_routes /
-            // ipv6_in_frame_routes), so a UE reachable only via a framed route was
-            // undiscoverable after a conformant registration.
-            if let Some(routes) = binding_data
-                .get("ipv4FrameRouteList")
-                .and_then(|v| v.as_array())
-            {
-                sess.ipv4_frame_route_list = routes
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect();
-            }
-            if let Some(routes) = binding_data
-                .get("ipv6FrameRouteList")
-                .and_then(|v| v.as_array())
-            {
-                sess.ipv6_frame_route_list = routes
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect();
-            }
-            if let Some(e) = expiry {
-                sess.set_expiry(e);
-            }
-            // bsfd-08: optional PCF identity and Diameter fields.
-            if let Some(v) = pcf_id_val {
-                sess.pcf_id = Some(v.to_string());
-            }
-            if let Some(v) = pcf_set_id_val {
-                sess.pcf_set_id = Some(v.to_string());
-            }
-            if let Some(v) = bind_level_val {
-                sess.bind_level = Some(v.to_string());
-            }
-            if let Some(v) = recovery_time_val {
-                sess.recovery_time = Some(v.to_string());
-            }
-            if let Some(v) = pcf_diam_host {
-                sess.pcf_diam_host = Some(v.to_string());
-            }
-            if let Some(v) = pcf_diam_realm {
-                sess.pcf_diam_realm = Some(v.to_string());
-            }
-
-            // #3009: a binding lives until its PCF removes it, or until the `expiry`
-            // the PCF gave. Age alone does not end it: the BSF asks the PCF.
-            if negotiated_features & STALE_REGISTRATION_BIT != 0 {
-                sess.set_clean_up_callback(clean_up_callback);
-            }
-            // Stored before the awaited persist (#2084): a future dropped at that
-            // await must not leave a half-filled record.
-            if let Ok(context) = ctx.read() {
-                context.sess_update(&sess);
-            }
+        Ok(sess) => {
             context::persist_binding_async(sess.clone()).await;
 
             log::info!(

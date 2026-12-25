@@ -47,3 +47,6 @@ policy-kept change=204 new=001-01/1:ims
 am-policy create=201 rfsp=2 pras=none triggers=none
 am-policy gold=204 rfsp=7 pras=11 triggers=PRA_CH
 am-policy gone=204 rfsp=2 pras=null triggers=null
+policy-array both=204 updates=1\+1
+policy-array deleted=204 updates=2\+1
+policy-array earlier=204 updates=2\+2

@@ -284,7 +284,7 @@ pub async fn verify_token(
 ) -> Result<String, BearerRefusal> {
     let header = request.http.get_header("authorization").map(|s| s.as_str());
     let claims = jwks.authorize_aud(header, None).await;
-    nextgcore_sbi::server::bearer_decision(claims, header, Some("NEF"), Some(SERVICE_NAME))
+    nextgcore_sbi::server::bearer_decision(request, claims, Some("NEF"), Some(SERVICE_NAME))
 }
 
 fn problem(counter: &AtomicU64, response: SbiResponse) -> SbiResponse {

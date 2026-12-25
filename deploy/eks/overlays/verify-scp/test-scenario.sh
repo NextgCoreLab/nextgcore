@@ -20,7 +20,8 @@ cat >"${T}/bin/kubectl" <<'STUB'
 #!/usr/bin/env python3
 """kubectl of the self-test. STUB_BREAK: rollout, or <request>:<fault> with the fault
 producer (another one answers), one (always the same one), relative (Location), silent (no
-3gpp-Sbi-Target-apiRoot), refused (403), forwarded (200) or gone (curl fails)."""
+3gpp-Sbi-Target-apiRoot), refused (403), forwarded (200), missing (404), unavailable (503),
+unreachable (504) or gone (curl fails)."""
 import json, os, re, sys
 HERE, BREAK, STATE = os.environ['STUB_HERE'], os.environ['STUB_BREAK'], os.environ['STUB_STATE']
 assert sys.argv[1:3] == ['-n', 't'], sys.argv
@@ -37,13 +38,13 @@ for block in re.split(r'(?m)^== ', open(os.path.join(HERE, 'recorded.txt')).read
     name, _, text = block.partition('\n')
     answers.setdefault(name, []).append(text)
 created = json.loads(answers['location-create'][0].split('\n\n')[1])['subscriptionId']
-SCP = 'http://127.0.0.1:7790'
+SCP, SCP_2 = 'http://127.0.0.1:7790', 'http://127.0.0.1:7791'
 def sent(row):  # the arguments that the row of cases.txt must become
     name, _, _, way, nf, token, method = row.split()[:7]
     out = ['-X', method]
     if nf != '-':
         out += ['-A', nf + '-verify-scp']
-    if way.endswith('disc') or way == 'pinned':
+    if way.endswith('disc') or way in ('pinned', 'next'):
         out += ['-H', '3gpp-Sbi-Discovery-target-nf-type: NRF',
                 '-H', f'3gpp-Sbi-Discovery-requester-nf-type: {nf}',
                 '-H', '3gpp-Sbi-Discovery-service-names: nnrf-nfm']
@@ -53,12 +54,25 @@ def sent(row):  # the arguments that the row of cases.txt must become
     if way in ('pinned', 'target') or way.startswith('down'):
         port = {'down': 8, 'down-bound': 9, 'down-disc': 9}.get(way, 7801)
         out += ['-H', f'3gpp-Sbi-Target-apiRoot: http://127.0.0.1:{port}']
+    if way == 'abroad':
+        out += ['-H', '3gpp-Sbi-Target-apiRoot: http://udm.5gc.mnc002.mcc002.3gppnetwork.org']
+    if way == 'abroad-pinned':
+        out += ['-H', '3gpp-Sbi-Target-apiRoot: http://127.0.0.1:7801',
+                '-H', '3gpp-Sbi-Discovery-target-plmn-list: [{"mcc":"002","mnc":"02"}]']
+    if way.startswith('notify-'):
+        out += ['-H', '3gpp-Sbi-Callback: Namf_Communication_N1MessageNotify',
+                '-H', '3gpp-Sbi-Discovery-target-nf-type: AMF',
+                '-H', f'3gpp-Sbi-Discovery-requester-nf-type: {nf}',
+                '-H', '3gpp-Sbi-Discovery-notification-type: N1_MESSAGES',
+                '-H', '3gpp-Sbi-Discovery-n1-msg-class: ' + way.partition('-')[2]]
     if token == 'own':
         out += ['-H', 'Authorization: Bearer verify-scp']
     if method == 'POST':
         out += ['-H', 'Content-Type: application/json', '-d',
                 '{"nfStatusNotificationUri":"http://127.0.0.1:9/verify-scp","reqNotifEvents":["NF_REGISTERED"]}']
-    return name, out + [SCP + '/nnrf-nfm/v1/' + {'GET': 'nf-instances', 'POST': 'subscriptions',
+    if way.startswith('notify-'):
+        return name, out + [SCP + '/scp-default-sub-notify-uri']
+    return name, out + [(SCP_2 if way in ('next', 'abroad') else SCP) + '/nnrf-nfm/v1/' + {'GET': 'nf-instances', 'POST': 'subscriptions',
                                 'DELETE': 'subscriptions/' + created}[method]]
 rows = [r for r in open(os.path.join(HERE, 'cases.txt')) if r.strip() and r[0] != '#']
 matching = [name for name, want in map(sent, rows) if want == args]
@@ -80,6 +94,12 @@ elif fault == 'refused':
     answer = 'HTTP/2 403 \n\n{"status":403,"cause":"ACCESS_TOKEN_DENIED"}'
 elif fault == 'forwarded':
     answer = 'HTTP/2 200 \n\n{}'
+elif fault == 'missing':
+    answer = 'HTTP/2 404 \n\n{"status":404}'
+elif fault == 'unavailable':
+    answer = 'HTTP/2 503 \n\n{"status":503,"cause":"NRF_NOT_AVAILABLE"}'
+elif fault == 'unreachable':
+    answer = 'HTTP/2 504 \n\n{"status":504,"cause":"TARGET_NF_NOT_REACHABLE"}'
 elif fault == 'one':
     answer = of[0]
 elif fault == 'producer':
@@ -96,10 +116,10 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" STUB_HERE="${here}" STUB_BREAK="${3:-}" STUB_STATE="${T}/$1/state" NAMESPACE=t VERIFY_CASE="$2" \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 6 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 9 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
 [[ "$(sed 's/:.*//' "${T}/good/scenario/seen.txt")" == "$(awk '!/^(#|$)/ {print $1}' "${here}/cases.txt")" ]] \
   && ok "every request is sent" || nok "every request is sent"
-for c in query address share location token binding; do
+for c in query address share location token binding next plmn notify; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -127,29 +147,47 @@ bound binding producer
 down-bound binding gone
 down-disc binding silent
 down binding forwarded
+next next unavailable
+abroad plmn unreachable
+abroad-no-sepp plmn forwarded
+notify-5gmm notify missing
+notify-lpp notify missing
+notify-none notify missing
 FAULTS
 
 "${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
-python3 - "${T}/render.yaml" "${here}/profiles.json" <<'PY' && ok "the render" || nok "the render"
+python3 - "${T}/render.yaml" "${here}/profiles.json" "${here}/scp-2.yaml" <<'PY' && ok "the render" || nok "the render"
 import json, sys, yaml
 docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
 get = lambda kind, name: next(d for d in docs if d['kind'] == kind and d['metadata']['name'] == name)
 text = open(sys.argv[2]).read()
 assert get('ConfigMap', 'verify-scp-profiles')['data']['profiles.json'] == text
+second = open(sys.argv[3]).read()
+assert get('ConfigMap', 'verify-scp-profiles')['data']['scp-2.yaml'] == second
 d = get('Deployment', 'scp-verify')
 pod = d['spec']['template']['spec']
 assert d['metadata']['namespace'] == 'nextg-demo' and not pod.get('hostNetwork') and 'securityContext' not in pod
 containers = {c['name']: c for c in pod['containers']}
-assert set(containers) == {'scp', 'nrf', 'producer-7801', 'producer-7802'}
+assert set(containers) == {'scp', 'scp-2', 'nrf', 'producer-7801', 'producer-7802'}
 nrf_image = get('Deployment', 'nrf')['spec']['template']['spec']['containers'][0]['image']
 assert containers['scp']['image'] == nrf_image.replace('/nrf:', '/scp:')
+assert containers['scp-2']['image'] == containers['scp']['image']
+hops = yaml.safe_load(second)['scp']
+assert hops['sbi']['server'] == [{'address': '127.0.0.1', 'port': 7791}]
+assert str(hops['next_hop_scps'][0]['uri'][-4:]) in containers['scp']['args']
 for name, c in containers.items():
-    assert name == 'scp' or c['image'] == nrf_image, name
-    assert 'ports' not in c and '--sbi-addr 127.0.0.1' in ' '.join(c['args']), name
+    assert name.startswith('scp') or c['image'] == nrf_image, name
+    assert 'ports' not in c, name
+    assert name == 'scp-2' or '--sbi-addr 127.0.0.1' in ' '.join(c['args']), name
     assert c['securityContext'] == {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}}, name
 assert not any('hostPath' in v for v in pod['volumes'])
 # Each profile is a producer of the pod, but for the one that is down.
 for p in json.loads(text)['profiles']:
+    if p['nfInstanceName'] == 'notified':
+        for s in p['defaultNotificationSubscriptions']:
+            port = s['callbackUri'].split('/')[2].partition(':')[2]
+            assert port in containers[f'producer-{port}']['args'], s
+        continue
     port = p['nfServices'][0]['ipEndPoints'][0]['port']
     if p['nfInstanceName'] == 'member-1':
         assert port == 9

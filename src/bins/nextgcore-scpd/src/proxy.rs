@@ -13,6 +13,10 @@
 //! - **Routing by a binding** (TS 29.500 §6.12): the SCP asks the NRF for the
 //!   producers that a `3gpp-Sbi-Routing-Binding` names, when the request has no
 //!   target or its target is not reachable.
+//! - **Notifications to a default subscription** (TS 29.500 §6.10.3.3): the SCP
+//!   selects the subscription and sends the notification to its callback URI.
+//! - **The next hop** ([`crate::next_hop`]) is the producer, another SCP, or the SEPP
+//!   for a producer in another PLMN.
 //! - **Oci/Lci** (`3gpp-Sbi-Oci`, `3gpp-Sbi-Lci`) and all other end-to-end
 //!   headers are propagated untouched in both directions.
 //!
@@ -41,9 +45,11 @@ use crate::cache::BoundedCache;
 use crate::circuit_breaker::{Admission, CircuitBreaker};
 use crate::consumer_identity::{identify, Consumer, Policy, Refusal};
 use crate::location::absolute_location;
+use crate::next_hop::{NextHop, NextHops, NoSepp, Plmn};
 use crate::sbi_path::{
-    discovery_cache_key, parse_search_result, rank_nf_service_endpoints, DiscoveryCache,
-    EndpointSelectionError, NfInstanceCandidate, SelectedEndpoint,
+    class_of_notification_type, discovery_cache_key, parse_search_result,
+    rank_default_subscriptions, rank_nf_service_endpoints, DiscoveryCache, EndpointSelectionError,
+    NfInstanceCandidate, SelectedEndpoint, WantedSubscription,
 };
 
 /// Default upstream connect timeout (bounded per TS 29.500 §6.11 guidance).
@@ -51,10 +57,10 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default upstream request timeout.
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default hard ceiling on entries in each proxy cache (scpd-#102). Bounds the
-/// peer-influenced binding / discovery / client maps against slow-memory-growth
+/// peer-influenced discovery / client / circuit-breaker maps against slow-memory-growth
 /// (TS 33.522 §4.2.3.3).
 const DEFAULT_MAX_CACHE_ENTRIES: usize = 4096;
-/// Default cache entry lifetime for the client / binding / circuit-breaker
+/// Default cache entry lifetime for the client / circuit-breaker
 /// caches. The discovery cache keeps its own per-entry `validityPeriod` TTL.
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(3600);
 /// Default consecutive failures before a producer's circuit trips Open.
@@ -83,6 +89,10 @@ const MAX_FORWARD_HOPS_HEADER: &str = "3gpp-Sbi-Max-Forward-Hops";
 /// `WWW-Authenticate` response header (RFC 9110 §11.6.1) carrying the
 /// producer's Bearer challenge (TS 29.500 §6.10.11.2.3).
 const WWW_AUTHENTICATE_HEADER: &str = "WWW-Authenticate";
+
+/// The path of a notification whose callback URI the SCP is to find
+/// (TS 29.500 §6.10.2.4).
+const DEFAULT_SUBSCRIPTION_PATH: &str = "/scp-default-sub-notify-uri";
 
 /// Query parameters the SCP consumes internally and MUST NOT forward to the
 /// producer. `ck` is the cache-key (TS 29.500 §6.10.2.6); the list is a const
@@ -125,11 +135,9 @@ pub struct ScpProxyConfig {
     /// loop-detection identity `SCP-<FQDN>` (§6.10.10.3). Defaults to
     /// [`DEFAULT_SCP_FQDN`].
     pub own_fqdn: String,
-    /// Whether the next hop on a forwarded request is another SCP rather than
-    /// the producer. When `true`, the selected producer apiRoot is conveyed in
-    /// `3gpp-Sbi-Target-apiRoot` instead of being stripped (TS 29.500
-    /// §6.10.2.5, scpd-10). Defaults to `false` (next hop is the producer).
-    pub next_hop_scp: bool,
+    /// Which targets are reached through a SEPP or another SCP, and where these are
+    /// (TS 29.500 §6.10.2.3). By default every target is connected to directly.
+    pub next_hops: NextHops,
     /// Hard ceiling on entries in each proxy cache (client pools, discovery cache,
     /// circuit breakers) — scpd-#102.
     pub max_cache_entries: usize,
@@ -178,7 +186,7 @@ impl Default for ScpProxyConfig {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             nf_instance_id: None,
             own_fqdn: DEFAULT_SCP_FQDN.to_string(),
-            next_hop_scp: false,
+            next_hops: NextHops::default(),
             max_cache_entries: DEFAULT_MAX_CACHE_ENTRIES,
             cache_ttl: DEFAULT_CACHE_TTL,
             circuit_failure_threshold: DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
@@ -507,6 +515,10 @@ struct DiscoveredProducer {
     nf_set_ids: Vec<String>,
     service_set_id: Option<String>,
     nf_group_id: Option<String>,
+    /// `plmnList` of its profile.
+    plmns: Vec<Plmn>,
+    /// For a default subscription, the path to send the notification to.
+    callback_path: Option<String>,
 }
 
 impl From<SelectedEndpoint<'_>> for DiscoveredProducer {
@@ -524,6 +536,8 @@ impl From<SelectedEndpoint<'_>> for DiscoveredProducer {
             nf_set_ids: selected.candidate.nf_set_ids.clone(),
             service_set_id: service.service_set_ids.first().cloned(),
             nf_group_id: selected.candidate.nf_group_id.clone(),
+            plmns: selected.candidate.plmns.clone(),
+            callback_path: selected.callback_path.map(str::to_string),
         }
     }
 }
@@ -565,6 +579,8 @@ struct RelayContext<'a> {
     /// receives is unusable. In Model C the consumer picked the target itself and
     /// needs no help.
     retargeted: bool,
+    /// The PLMNs that the producer is in, or else those that the request asks for.
+    plmns: &'a [Plmn],
 }
 
 /// A forward that provably never reached the producer, so another candidate may
@@ -686,13 +702,28 @@ pub fn forwarded_client_cert(request: &SbiRequest) -> Option<String> {
 /// Copy request headers for forwarding: drops pseudo/hop-by-hop headers and
 /// the SCP-consumed routing headers; everything else (including
 /// `3gpp-Sbi-Oci`, `3gpp-Sbi-Lci`, `3gpp-Sbi-Binding`, `Authorization`, ...)
-/// passes through untouched.
+/// passes through untouched. See [`headers_for_relay`] for another SCP or a SEPP.
 pub fn forwardable_request_headers(headers: &HashMap<String, String>) -> HashMap<String, String> {
     headers
         .iter()
         .filter(|(k, _)| !is_hop_by_hop(k) && !is_scp_consumed(k) && !is_caller_identity(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
+}
+
+/// The headers that an SCP or a SEPP gets, and the producer does not: the binding
+/// (TS 29.500 §6.12.1), and the discovery headers for an SCP that selects (§6.10.3.2).
+fn headers_for_relay(
+    headers: &HashMap<String, String>,
+    selects: bool,
+) -> impl Iterator<Item = (String, String)> + '_ {
+    headers
+        .iter()
+        .filter(move |(name, _)| {
+            name.eq_ignore_ascii_case(custom_header::ROUTING_BINDING)
+                || (selects && discovery_factor(name).is_some())
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
 }
 
 /// Copy response headers for relaying back to the consumer: drops only
@@ -738,6 +769,58 @@ fn upstream_error_response(target: &str, err: &SbiError) -> SbiResponse {
             "TARGET_NF_NOT_REACHABLE",
         ),
     }
+}
+
+/// The answer when circuit breakers kept the request from every producer. That is load
+/// shedding, not unreachability: 503 says "retry shortly".
+fn circuit_open_response(target: &str) -> SbiResponse {
+    problem_response(
+        503,
+        "Service Unavailable",
+        &format!("SCP circuit breaker is open for {target} (recent failures)"),
+        "TARGET_NF_NOT_REACHABLE",
+    )
+}
+
+/// The PLMNs of `3gpp-Sbi-Discovery-target-plmn-list`.
+fn target_plmns(http: &SbiHttpMessage) -> Vec<Plmn> {
+    http.get_header(discovery_header::TARGET_PLMN_LIST)
+        .and_then(|list| serde_json::from_str(list).ok())
+        .map(|list| Plmn::list_of(&list))
+        .unwrap_or_default()
+}
+
+/// The default subscription that a notification is for, as its discovery headers say
+/// (TS 29.500 §6.10.3.3). `Err` names a header that is missing.
+fn wanted_subscription(http: &SbiHttpMessage) -> Result<WantedSubscription, String> {
+    let factor = |factor: &str| {
+        let header = format!("{}{factor}", discovery_header::PREFIX);
+        http.get_header(&header)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or(header)
+    };
+    let notification_type = factor("notification-type")?;
+    let message_class = class_of_notification_type(&notification_type)
+        .map(|(_, class)| factor(class))
+        .transpose()?;
+    // `<operation>; apiversion=<major>`, without the version when it is 1 (§5.2.3.2.3).
+    let version = http
+        .get_header(custom_header::CALLBACK)
+        .and_then(|callback| {
+            callback.split(';').skip(1).find_map(|parameter| {
+                let (name, value) = parameter.split_once('=')?;
+                name.trim()
+                    .eq_ignore_ascii_case("apiversion")
+                    .then(|| value.trim().to_string())
+            })
+        })
+        .unwrap_or_else(|| "1".to_string());
+    Ok(WantedSubscription {
+        notification_type,
+        message_class,
+        version: format!("v{version}"),
+    })
 }
 
 /// Check, at startup, the TLS material the production forwarding client needs
@@ -893,6 +976,13 @@ fn endpoint_selection_error_response(
             &format!("NRF discovery returned no NF instance offering service {service}"),
             "NF_DISCOVERY_FAILURE",
         ),
+        // §6.10.8.2 and §6.10.6.
+        EndpointSelectionError::NoDefaultSubscription => problem_response(
+            400,
+            "Bad Request",
+            "No NF has a default notification subscription for this notification",
+            "NF_DISCOVERY_FAILURE",
+        ),
         EndpointSelectionError::NoCandidate => problem_response(
             404,
             "Not Found",
@@ -951,7 +1041,7 @@ fn token_acquisition_failure_response(err: &SbiError) -> SbiResponse {
 /// The split is at the **first** `/` after the authority, so a deployment prefix
 /// stays in the path rather than being parsed into `ApiRoot::prefix` — otherwise
 /// `forward_once`, which prepends `target.prefix`, would emit it twice.
-fn split_absolute_uri(uri: &str) -> Option<(String, String)> {
+pub(crate) fn split_absolute_uri(uri: &str) -> Option<(String, String)> {
     let uri = uri.trim();
     let (scheme_len, rest) = if let Some(r) = uri.strip_prefix("http://") {
         ("http://".len(), r)
@@ -985,6 +1075,8 @@ enum RouteDecision {
         /// rewritten to its origin form.
         forward_uri: Option<String>,
     },
+    /// A notification to a default subscription, which the SCP selects (§6.10.3.3).
+    DefaultSubscription,
     /// Model C: `3gpp-Sbi-Target-apiRoot` was present.
     TargetApiRoot(ApiRoot),
     /// `3gpp-Sbi-Routing-Binding` names the producers (§6.12).
@@ -1372,6 +1464,11 @@ impl ScpProxy {
     /// would regress a deployment whose callbacks currently reach their target via
     /// the Discovery headers — badly, but successfully.
     fn route(&self, request: &SbiRequest) -> RouteDecision {
+        // Nobody serves this path, so it is never one to forward to a target.
+        if request.header.uri.split('?').next() == Some(DEFAULT_SUBSCRIPTION_PATH) {
+            return RouteDecision::DefaultSubscription;
+        }
+
         if request.http.get_header(custom_header::CALLBACK).is_some() {
             match self.callback_target(request) {
                 Some((target, forward_uri)) => {
@@ -1504,7 +1601,11 @@ impl ScpProxy {
         request: &SbiRequest,
         query: &ProducerQuery,
     ) -> Result<Vec<DiscoveredProducer>, SbiResponse> {
-        let ProducerQuery { factors, members } = query;
+        let ProducerQuery {
+            factors,
+            members,
+            subscription,
+        } = query;
         for factor in ["target-nf-type", "requester-nf-type"] {
             if factors.get(factor).is_none_or(|value| value.is_empty()) {
                 return Err(problem_response(
@@ -1527,12 +1628,24 @@ impl ScpProxy {
         // The endpoint is the one of the service and API version in the request URI
         // (TS 29.510 §6.2.6.2).
         let (requested_service, requested_version) = requested_service_and_version(request);
+        let asked_plmns = target_plmns(&request.http);
+        let is_foreign = |candidate: &NfInstanceCandidate| {
+            let plmns = if candidate.plmns.is_empty() {
+                &asked_plmns
+            } else {
+                &candidate.plmns
+            };
+            self.config.next_hops.is_foreign("", plmns)
+        };
         let select = |candidates: &[NfInstanceCandidate]| {
-            rank_nf_service_endpoints(
-                candidates,
-                requested_service.as_deref(),
-                requested_version.as_deref(),
-            )
+            match subscription {
+                Some(wanted) => rank_default_subscriptions(candidates, wanted, is_foreign),
+                None => rank_nf_service_endpoints(
+                    candidates,
+                    requested_service.as_deref(),
+                    requested_version.as_deref(),
+                ),
+            }
             .and_then(|mut ranked| {
                 ranked.retain(|endpoint| members.include(endpoint));
                 ranked.sort_by_key(|endpoint| !members.prefer(endpoint));
@@ -1670,14 +1783,8 @@ impl ScpProxy {
         }
     }
 
-    /// Forward to exactly **one** producer, reporting whether the request was
-    /// delivered (scpd-#209). See [`ForwardOutcome`] and
-    /// [`Self::forward_to_first_reachable`].
-    ///
-    /// Success and error responses of the producer are both relayed as they are:
-    /// status, end-to-end headers and body. With a `grant` the SCP requests the access
-    /// token for the producer (TS 33.501 §13.4.1.3.2). Without one an `Authorization`
-    /// header goes on as received.
+    /// Forward to the producer at `target`, by the way that leads there. Without one
+    /// nothing is sent (TS 29.500 §6.1.4.3.3).
     async fn forward_once(
         &self,
         request: &SbiRequest,
@@ -1685,6 +1792,42 @@ impl ScpProxy {
         relay: RelayContext<'_>,
         grant: Option<TokenGrant>,
     ) -> ForwardOutcome {
+        match self.config.next_hops.to(target, relay.plmns) {
+            Ok(hop) => self.forward_by(request, target, &hop, relay, grant).await,
+            Err(NoSepp) => {
+                log::warn!(
+                    "SCP: {} is in another PLMN and no SEPP is set: not forwarded",
+                    target.to_uri()
+                );
+                ForwardOutcome::Undeliverable(Undeliverable {
+                    target: target.to_uri(),
+                    error: Some(SbiError::ConnectionError(
+                        "in another PLMN, and the SCP knows no SEPP".to_string(),
+                    )),
+                })
+            }
+        }
+    }
+
+    /// Forward to exactly **one** next hop, reporting whether the request was
+    /// delivered (scpd-#209). See [`ForwardOutcome`] and
+    /// [`Self::forward_to_first_reachable`]. When `hop` is an SCP or a SEPP, the
+    /// connection goes there, with `target` in `3gpp-Sbi-Target-apiRoot`. When `target` is
+    /// that SCP itself, there is no such header: the SCP is to find the producer.
+    ///
+    /// Success and error responses of the producer are both relayed as they are:
+    /// status, end-to-end headers and body. With a `grant` the SCP requests the access
+    /// token for the producer (TS 33.501 §13.4.1.3.2). Without one an `Authorization`
+    /// header goes on as received.
+    async fn forward_by(
+        &self,
+        request: &SbiRequest,
+        target: &ApiRoot,
+        hop: &NextHop,
+        relay: RelayContext<'_>,
+        grant: Option<TokenGrant>,
+    ) -> ForwardOutcome {
+        let next = hop.relay().unwrap_or(target);
         // scpd-#102: consult this producer's circuit breaker before forwarding.
         // An Open circuit short-circuits without contacting the producer, so a
         // flapping/down backend cannot amplify latency across consumers.
@@ -1712,7 +1855,7 @@ impl ScpProxy {
             });
         }
 
-        let Some(permit) = self.circuit_permit(&target.authority_key()) else {
+        let Some(permit) = self.circuit_permit(&next.authority_key()) else {
             return ForwardOutcome::Undeliverable(Undeliverable {
                 target: target.to_uri(),
                 error: None,
@@ -1721,7 +1864,7 @@ impl ScpProxy {
 
         let mut fwd = SbiRequest::default();
         fwd.header.method = request.header.method.clone();
-        fwd.header.uri = format!("{}{}", target.prefix, request.header.uri);
+        fwd.header.uri = format!("{}{}", next.prefix, request.header.uri);
         fwd.http.params = request.http.params.clone();
         // scpd-05: never leak the SCP cache-key (`ck`) or any other SCP-internal
         // query parameter to the producer (TS 29.500 §6.10.2.6).
@@ -1742,26 +1885,30 @@ impl ScpProxy {
         // insert this SCP's Via on the forwarded request (TS 29.500 §6.10.10).
         self.apply_forward_loop_headers(&mut fwd.http.headers);
 
-        // scpd-10: when the next hop is another SCP, convey the selected
-        // producer apiRoot in 3gpp-Sbi-Target-apiRoot instead of stripping it
-        // (TS 29.500 §6.10.2.5). Default deployment (next hop = producer) strips.
-        if self.config.next_hop_scp {
-            header_set(
-                &mut fwd.http.headers,
-                custom_header::TARGET_APIROOT,
-                target.to_uri(),
-            );
+        if let Some(root) = hop.relay() {
+            let kept = headers_for_relay(&request.http.headers, hop.selects());
+            fwd.http.headers.extend(kept);
+            if root != target {
+                header_set(
+                    &mut fwd.http.headers,
+                    custom_header::TARGET_APIROOT,
+                    target.to_uri(),
+                );
+            }
         }
 
-        let client = self.client_for(target);
+        let client = self.client_for(next);
 
         // The consumer's CCA authenticates it to the NRF's token endpoint; it is
         // not a producer-facing credential and must not travel onward
         // (TS 29.500 §5.2.3.2: it is consumed by the token request we make on
-        // the consumer's behalf, below).
-        fwd.http
-            .headers
-            .retain(|k, _| !k.eq_ignore_ascii_case(custom_header::CLIENT_CREDENTIALS));
+        // the consumer's behalf, below). An SCP that selects makes that request when
+        // this one does not, and needs the assertion for it.
+        if grant.is_some() || !hop.selects() {
+            fwd.http
+                .headers
+                .retain(|k, _| !k.eq_ignore_ascii_case(custom_header::CLIENT_CREDENTIALS));
+        }
 
         // The token must be there *before* the request is forwarded: without one the
         // consumer gets 400 MISSING_ACCESS_TOKEN_INFO or 403 ACCESS_TOKEN_DENIED
@@ -1850,7 +1997,9 @@ impl ScpProxy {
         }
 
         // scpd-#102: record the forward outcome against the circuit breaker.
-        permit.record(!shows_overload(&upstream));
+        // An SCP or SEPP has many producers behind it. The overload of one of them is no
+        // reason to stop the requests to the others.
+        permit.record(hop.relay().is_some() || !shows_overload(&upstream));
 
         let mut relayed = SbiResponse::with_status(upstream.status);
         relayed.http.headers = relayable_response_headers(&upstream.http.headers);
@@ -1924,6 +2073,7 @@ impl ScpProxy {
         grant: Option<TokenGrant>,
     ) -> SbiResponse {
         let max_attempts = self.config.max_producer_attempts.max(1);
+        let asked_plmns = target_plmns(&request.http);
         let mut tried: Vec<ApiRoot> = Vec::new();
         let mut last_undeliverable: Option<Undeliverable> = None;
         let mut any_transport_failure = false;
@@ -1941,7 +2091,10 @@ impl ScpProxy {
                 return self.stamp_server(cleartext_target_response(&target.to_uri()));
             }
             // The consumer named the target, so there is nothing to tell it.
-            let relay = RelayContext::default();
+            let relay = RelayContext {
+                plmns: &asked_plmns,
+                ..RelayContext::default()
+            };
             match self
                 .forward_once(request, &target, relay, grant.clone())
                 .await
@@ -1994,6 +2147,10 @@ impl ScpProxy {
                         .iter()
                         .flat_map(|producer| &producer.nf_set_ids)
                         .filter_map(|set| set_query(&query.factors, set))
+                        .map(|of_set| ProducerQuery {
+                            subscription: query.subscription.clone(),
+                            ..of_set
+                        })
                         .take(MAX_QUERIES),
                 );
             }
@@ -2021,7 +2178,18 @@ impl ScpProxy {
                     producer_id: producer_id.as_deref(),
                     group_id: producer.nf_group_id.as_deref(),
                     retargeted: true,
+                    plmns: if producer.plmns.is_empty() {
+                        &asked_plmns
+                    } else {
+                        &producer.plmns
+                    },
                 };
+                let notification = producer.callback_path.map(|path| {
+                    let mut notification = request.clone();
+                    notification.header.uri = path;
+                    notification
+                });
+                let request = notification.as_ref().unwrap_or(request);
                 match self
                     .forward_once(request, &producer.target, relay, grant.clone())
                     .await
@@ -2039,37 +2207,57 @@ impl ScpProxy {
         }
 
         self.stamp_server(match last_undeliverable {
-            Some(u) if any_transport_failure => problem_response(
-                504,
-                "Gateway Timeout",
-                &format!(
-                    "SCP could not reach any of {} producer(s); last was {} ({})",
-                    tried.len(),
-                    u.target,
-                    u.error
-                        .as_ref()
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| "circuit open".to_string())
-                ),
-                "TARGET_NF_NOT_REACHABLE",
-            ),
-            // Every producer was shed by its circuit breaker, so nothing was sent. That
-            // is load shedding, not unreachability: 503 says "retry shortly".
-            Some(u) => problem_response(
-                503,
-                "Service Unavailable",
-                &format!(
-                    "SCP circuit breaker is open for {} (recent failures)",
-                    u.target
-                ),
-                "TARGET_NF_NOT_REACHABLE",
-            ),
+            Some(u) if any_transport_failure => {
+                return self.unreachable_response(tried.len(), &u);
+            }
+            // Every producer was shed by its circuit breaker, so nothing was sent.
+            Some(u) => circuit_open_response(&u.target),
             // No producer was found. Without an error there was no query, which no
             // route does.
             None => discovery_error.unwrap_or_else(|| {
                 endpoint_selection_error_response(EndpointSelectionError::NoCandidate, None, None)
             }),
         })
+    }
+
+    /// Hand the request to the SCP that does the selection (TS 29.500 §6.10.3.2), as
+    /// received but for the token.
+    async fn delegate(
+        &self,
+        request: &SbiRequest,
+        scp: &ApiRoot,
+        grant: Option<TokenGrant>,
+    ) -> SbiResponse {
+        let hop = NextHop::Scp {
+            api_root: scp.clone(),
+            selects: true,
+        };
+        let relay = RelayContext::default();
+        match self.forward_by(request, scp, &hop, relay, grant).await {
+            ForwardOutcome::Answered(response) | ForwardOutcome::Final(response) => response,
+            ForwardOutcome::Undeliverable(u) if u.error.is_none() => {
+                self.stamp_server(circuit_open_response(&u.target))
+            }
+            ForwardOutcome::Undeliverable(u) => self.unreachable_response(1, &u),
+        }
+    }
+
+    /// The answer when no request got to any of `tried` producers, the last one of which
+    /// was `last`.
+    fn unreachable_response(&self, tried: usize, last: &Undeliverable) -> SbiResponse {
+        let reason = last
+            .error
+            .as_ref()
+            .map_or_else(|| "circuit open".to_string(), SbiError::to_string);
+        self.stamp_server(problem_response(
+            504,
+            "Gateway Timeout",
+            &format!(
+                "SCP could not reach any of {tried} producer(s); last was {} ({reason})",
+                last.target
+            ),
+            "TARGET_NF_NOT_REACHABLE",
+        ))
     }
 
     /// Handle one inbound SBI request end-to-end (the server handler entry
@@ -2108,6 +2296,33 @@ impl ScpProxy {
                 self.forward_to_first_reachable(&request, Some(target), Vec::new(), None)
                     .await
             }
+            // No token either: a default subscription is a callback too.
+            RouteDecision::DefaultSubscription => {
+                if let Some(scp) = self.config.next_hops.selecting_scp() {
+                    return self.delegate(&request, scp, None).await;
+                }
+                let subscription = match wanted_subscription(&request.http) {
+                    Ok(subscription) => subscription,
+                    Err(header) => {
+                        return self.stamp_server(problem_response(
+                            400,
+                            "Bad Request",
+                            &format!(
+                                "{header} is required to select a default notification \
+                                 subscription"
+                            ),
+                            "MANDATORY_IE_MISSING",
+                        ))
+                    }
+                };
+                let query = ProducerQuery {
+                    factors: discovery_factors(&request.http),
+                    members: Members::default(),
+                    subscription: Some(subscription),
+                };
+                self.forward_to_first_reachable(&request, None, vec![query], None)
+                    .await
+            }
             decision @ (RouteDecision::TargetApiRoot(_)
             | RouteDecision::Binding
             | RouteDecision::Discover) => {
@@ -2121,6 +2336,11 @@ impl ScpProxy {
                     RouteDecision::TargetApiRoot(target) => Some(target),
                     _ => None,
                 };
+                // An SCP that selects also selects again when a target is down.
+                let selecting = self.config.next_hops.selecting_scp();
+                if let (None, Some(scp)) = (&named, selecting) {
+                    return self.delegate(&request, scp, grant).await;
+                }
                 // A binding names every producer with the context of the resource, so
                 // no other one is asked when these are gone. Without a binding, the
                 // discovery headers select (§6.10.8.2).
@@ -2129,8 +2349,11 @@ impl ScpProxy {
                 if queries.is_empty() && !factors.is_empty() {
                     queries.push(ProducerQuery {
                         factors,
-                        members: Members::default(),
+                        ..ProducerQuery::default()
                     });
+                }
+                if selecting.is_some() {
+                    queries.clear();
                 }
                 self.forward_to_first_reachable(&request, named, queries, grant)
                     .await
@@ -6165,44 +6388,6 @@ mod tests {
         producer.stop().await.expect("producer stop");
     }
 
-    /// scpd-10: with next-hop-SCP enabled, the forwarded request carries the
-    /// selected producer apiRoot in `3gpp-Sbi-Target-apiRoot` (instead of being
-    /// stripped as in the default next-hop-producer deployment).
-    #[tokio::test]
-    async fn test_next_hop_scp_reinserts_target_apiroot() {
-        let producer_listener = reserve_port();
-        let producer_port = producer_listener.port();
-        let scp_listener = reserve_port();
-        let scp_port = scp_listener.port();
-        let producer = start_mock_producer(producer_listener).await;
-        let scp = start_scp(
-            scp_listener,
-            ScpProxyConfig {
-                next_hop_scp: true,
-                ..dev_config()
-            },
-        )
-        .await;
-
-        let producer_apiroot = format!("http://127.0.0.1:{producer_port}");
-        let request = SbiRequest::post("/nudm-uecm/v1/registrations")
-            .with_header("3gpp-Sbi-Target-apiRoot", producer_apiroot.clone());
-        let response = fast_client(scp_port)
-            .send_request(request)
-            .await
-            .expect("roundtrip");
-        assert_eq!(response.status, 200);
-        let echoed: serde_json::Value = response.json_body().unwrap();
-        assert_eq!(echoed["sawTargetApiroot"], true);
-        assert_eq!(
-            echoed["targetApiroot"].as_str(),
-            Some(producer_apiroot.as_str())
-        );
-
-        scp.stop().await.expect("scp stop");
-        producer.stop().await.expect("producer stop");
-    }
-
     /// #1298: an IPv6 producer behind the SCP. The forward target's URI and its
     /// client / circuit-breaker key bracket the address however it was spelled
     /// (RFC 3986 §3.2.2), and a Model C request with a bracketed IPv6
@@ -6237,14 +6422,7 @@ mod tests {
             .expect("producer start");
         let scp_listener = reserve_port();
         let scp_port = scp_listener.port();
-        let scp = start_scp(
-            scp_listener,
-            ScpProxyConfig {
-                next_hop_scp: true,
-                ..dev_config()
-            },
-        )
-        .await;
+        let scp = start_scp(scp_listener, dev_config()).await;
         let request = SbiRequest::post("/nudm-uecm/v1/registrations").with_header(
             "3gpp-Sbi-Target-apiRoot",
             format!("http://[::1]:{}", producer_addr.port()),
@@ -7030,6 +7208,8 @@ mod tests {
             nf_set_ids: Vec::new(),
             service_set_id: None,
             nf_group_id: None,
+            plmns: Vec::new(),
+            callback_path: None,
         };
         assert_eq!(producer.producer_id().as_deref(), Some("nfinst=uuid-1"));
         producer.nf_set_ids = vec!["setX".to_string(), "setY".to_string()];
@@ -7123,6 +7303,7 @@ mod tests {
                 let query = ProducerQuery {
                     factors: discovery_factors(&request.http),
                     members: Members::default(),
+                    subscription: None,
                 };
                 let producers = match proxy.discover(&request, &query).await {
                     Ok(producers) => producers,
@@ -7602,6 +7783,7 @@ mod tests {
         let query = ProducerQuery {
             factors,
             members: Members::default(),
+            subscription: None,
         };
         let response = proxy
             .forward_to_first_reachable(&request, None, vec![query], None)

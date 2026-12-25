@@ -17,6 +17,13 @@
 //!   returns, then feeds the nodes' answers back through
 //!   [`NgapMcastContext::broadcast_setup_outcome`] and
 //!   [`NgapMcastContext::broadcast_release_outcome`].
+//! - a node that starts to serve the area later, or starts again, is set up like the
+//!   first ones, with the last container of the MB-SMF (TS 23.527 §8.3.2.2, #3235).
+//! - ContextUpdate ([`NgapMcastContext::broadcast_update`], TS 29.518 §5.6.2.3) changes
+//!   the area or the container: the NGAP task sends BROADCAST SESSION MODIFICATION
+//!   REQUESTs to the nodes that stay, and sets up and releases the others.
+//! - a node that asks for it ([`NgapMcastContext::broadcast_release_required`], TS 23.247
+//!   §7.3.6) is released alone, and the MB-SMF told so (#3253).
 //! - everything the AMF must tell the MB-SMF after the ContextCreate response is
 //!   a [`BroadcastNotify`] (Namf_MBSBroadcast_ContextStatusNotify, §5.6.2.5),
 //!   sent in order per context by [`dispatch_notifies`].
@@ -112,7 +119,7 @@ pub struct RanNode {
 }
 
 impl RanNode {
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         crate::namf_server::global_ran_node_id_json(&self.plmn, self.gnb_id, self.gnb_id_len)
     }
 }
@@ -147,12 +154,26 @@ impl BroadcastServiceArea {
     /// one of its cells (the gNB ID is the NCI's leftmost `gnb_id_len` bits,
     /// TS 38.413 §9.3.1.7) in a TA it supports.
     pub fn served_by(&self, gnb: &LiveGnb) -> bool {
-        self.tais.iter().any(|t| gnb.tais.contains(t))
-            || self.cells.iter().any(|c| {
-                gnb.tais.contains(&c.tai)
-                    && c.plmn == gnb.node.plmn
-                    && cell_of_gnb(c.nci, &gnb.node)
-            })
+        let (tais, cells) = self.part_of(gnb);
+        !tais.is_empty() || !cells.is_empty()
+    }
+
+    /// The TAIs and cells of this area that `gnb` serves.
+    fn part_of(&self, gnb: &LiveGnb) -> (Vec<&(PlmnId, u32)>, Vec<&BroadcastCell>) {
+        let tais = self.tais.iter().filter(|t| gnb.tais.contains(t));
+        let cells = self.cells.iter().filter(|c| {
+            gnb.tais.contains(&c.tai) && c.plmn == gnb.node.plmn && cell_of_gnb(c.nci, &gnb.node)
+        });
+        (tais.collect(), cells.collect())
+    }
+
+    /// Whether `gnb` serves the same part of this area and of `other`.
+    fn same_for(&self, other: &Self, gnb: &LiveGnb) -> bool {
+        let ((tais, cells), (other_tais, other_cells)) = (self.part_of(gnb), other.part_of(gnb));
+        tais.len() == other_tais.len()
+            && cells.len() == other_cells.len()
+            && tais.iter().all(|t| other_tais.contains(t))
+            && cells.iter().all(|c| other_cells.contains(c))
     }
 }
 
@@ -170,13 +191,30 @@ pub struct BroadcastCreate {
     pub sst: u8,
     pub sd: Option<u32>,
     pub area: BroadcastServiceArea,
-    /// The MB-SMF's MBS Session Setup or Modification Request Transfer.
+    /// The last MBS Session Setup or Modification Request Transfer of the MB-SMF.
     pub setup_transfer: Vec<u8>,
     pub notify_uri: String,
     pub max_response_time: Option<Duration>,
     /// The ContextCreate's `mbsmfId`: a repeat from the same MB-SMF for the TMGI
     /// is a retry of the same context (#1818).
     pub mbsmf_id: Option<String>,
+}
+
+/// A validated ContextUpdate: what it changes.
+#[derive(Debug, Clone, Default)]
+pub struct BroadcastUpdate {
+    pub area: Option<BroadcastServiceArea>,
+    /// The new MBS Session Setup or Modification Request Transfer.
+    pub setup_transfer: Option<Vec<u8>>,
+    /// `n2MbsInfoChangeInd` is false: the transfer says what the nodes know already.
+    pub same_transfer: bool,
+    /// `ranIdList`: the session is to be started at these nodes, whatever the AMF
+    /// knows of them (TS 23.527 §8.3.2.3 step 7).
+    pub nodes: Vec<RanNode>,
+    pub notify_uri: Option<String>,
+    pub max_response_time: Option<Duration>,
+    /// `noNgapSignallingInd`: only what the AMF stores is changed.
+    pub no_ngap: bool,
 }
 
 /// Where one NG-RAN node stands in a broadcast MBS session.
@@ -186,8 +224,15 @@ pub enum BroadcastGnbState {
     SetupSent,
     /// Answered with a Setup Response.
     Established,
+    /// Has the session, and was sent a Modification Request that it has not answered.
+    Updating,
     /// Answered with a Setup Failure.
     Failed,
+    /// Has the session, and is to release it: it asked for that, or does not serve
+    /// the area any more.
+    Releasing,
+    /// Released it.
+    Released,
     /// Its association went away (or the send failed) before or after setup.
     Lost,
 }
@@ -291,11 +336,15 @@ pub struct BroadcastNotify {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BroadcastProcedure {
     Setup,
+    Modification,
+    /// The release of a session whose context is deleted.
     Release,
+    /// The release at one node of a session that goes on.
+    NodeRelease,
 }
 
-/// One NGAP PDU for the NGAP task to send on `associations`. `id` is the MBS
-/// session id for a Setup and the release id for a Release.
+/// One NGAP PDU for the NGAP task to send on `associations`. `id` is the release id for
+/// a Release and the MBS session id for the others.
 #[derive(Debug, Clone)]
 pub struct BroadcastSend {
     pub id: u64,
@@ -328,9 +377,107 @@ struct Gnb {
     association_id: u64,
     node: RanNode,
     state: BroadcastGnbState,
+    /// Its last transfer that says how it takes the session, or why it does not.
     container: Option<N2MbsSmContainer>,
-    reported: bool,
-    loss_reported: bool,
+    /// The transfer that the MB-SMF has not been told of.
+    unreported: Option<N2MbsSmContainer>,
+    /// What a Modification Request has to tell it, once it has the session.
+    due: Option<Change>,
+    /// Of a node that is `Releasing` or `Released`.
+    release: NodeRelease,
+}
+
+/// What of a session a Modification Request is about.
+#[derive(Debug, Clone, Copy)]
+struct Change {
+    area: bool,
+    transfer: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct NodeRelease {
+    /// The node asked for it (BROADCAST SESSION RELEASE REQUIRED).
+    required: bool,
+    /// When the Release Request was sent.
+    sent: Option<Instant>,
+}
+
+/// The node could not be reached, or did not answer (`NgranFailureIndication`).
+pub(crate) const NG_RAN_NOT_REACHABLE: &str = "NG_RAN_NOT_REACHABLE";
+/// The node asked for the release of the session.
+const NG_RAN_REQUIRED_RELEASE: &str = "NG_RAN_REQUIRED_RELEASE";
+
+/// The `ngranFailureIndication`s that the MB-SMF has not been told of.
+type Events = Vec<(RanNode, &'static str)>;
+
+impl Gnb {
+    /// Whether it has the session, as far as the AMF knows.
+    fn holds(&self) -> bool {
+        use BroadcastGnbState::{Established, Releasing, Updating};
+        matches!(self.state, Established | Updating | Releasing)
+    }
+
+    fn pending(&self) -> bool {
+        use BroadcastGnbState::{Releasing, SetupSent, Updating};
+        self.due.is_some() || matches!(self.state, SetupSent | Updating | Releasing)
+    }
+
+    /// Its association is gone, or cannot be sent on.
+    fn lost(&mut self, events: &mut Events) {
+        self.due = None;
+        if self.state == BroadcastGnbState::Releasing {
+            return self.release_unanswered(events);
+        }
+        self.state = BroadcastGnbState::Lost;
+        event(events, &self.node, NG_RAN_NOT_REACHABLE);
+    }
+
+    fn start_release(&mut self, required: bool) {
+        self.state = BroadcastGnbState::Releasing;
+        self.due = None;
+        self.release = NodeRelease {
+            required,
+            sent: None,
+        };
+    }
+
+    /// It has released the session, with its optional Release Response Transfer.
+    fn released(&mut self, transfer: Option<Vec<u8>>, events: &mut Events) {
+        self.state = BroadcastGnbState::Released;
+        self.container = None;
+        self.unreported = transfer.map(|data| N2MbsSmContainer {
+            ngap_ie_type: ngap_ie_type::MBS_SES_REL_RSP,
+            data,
+            ran_node: self.node.clone(),
+        });
+        if self.release.required {
+            event(events, &self.node, NG_RAN_REQUIRED_RELEASE);
+        }
+    }
+
+    fn release_unanswered(&mut self, events: &mut Events) {
+        self.released(None, events);
+        if !self.release.required {
+            event(events, &self.node, NG_RAN_NOT_REACHABLE);
+        }
+    }
+}
+
+fn event(events: &mut Events, node: &RanNode, indication: &'static str) {
+    let event = (node.clone(), indication);
+    if !events.contains(&event) {
+        events.push(event);
+    }
+}
+
+/// A ContextUpdate that the NGAP task has not carried out yet.
+#[derive(Debug)]
+struct PendingUpdate {
+    /// The area that the nodes know.
+    old_area: BroadcastServiceArea,
+    area_changed: bool,
+    transfer_changed: bool,
+    nodes: Vec<RanNode>,
 }
 
 /// #1818: one ContextCreate resource riding on a broadcast session: whom it is
@@ -359,7 +506,19 @@ struct Ctx {
     answered: bool,
     complete_reported: bool,
     incomplete_reported: bool,
+    /// Whether the operation under way, or the last one, is a ContextUpdate.
+    updated: bool,
+    update: Option<PendingUpdate>,
+    events: Events,
     members: Vec<Member>,
+}
+
+#[derive(Debug)]
+struct ReleaseTarget {
+    association_id: u64,
+    node: RanNode,
+    /// It was sent the Release Request before the context was deleted.
+    sent: bool,
 }
 
 #[derive(Debug)]
@@ -369,7 +528,7 @@ struct Releasing {
     tmgi: Tmgi,
     mbs_session_id: Value,
     notify_uri: String,
-    targets: Vec<(u64, RanNode)>,
+    targets: Vec<ReleaseTarget>,
     started: Instant,
     dispatched: bool,
     containers: Vec<N2MbsSmContainer>,
@@ -391,6 +550,21 @@ struct Inner {
 impl Inner {
     fn member_count(&self) -> usize {
         self.contexts.values().map(|c| c.members.len()).sum()
+    }
+
+    /// The session of `tmgi`, and its node on `association_id` when that one `is` so.
+    fn node_of(
+        &mut self,
+        tmgi: &Tmgi,
+        association_id: u64,
+        is: impl Fn(&Gnb) -> bool,
+    ) -> Option<(&mut Ctx, usize)> {
+        let ctx = self.contexts.values_mut().find(|c| c.req.tmgi == *tmgi)?;
+        let i = ctx
+            .gnbs
+            .iter()
+            .position(|g| g.association_id == association_id && is(g))?;
+        Some((ctx, i))
     }
 
     fn ctx_of_ref(&mut self, context_ref: u64) -> Option<&mut Ctx> {
@@ -425,16 +599,22 @@ impl Default for BroadcastState {
 }
 
 impl Ctx {
-    fn all_responded(&self) -> bool {
-        self.gnbs
-            .iter()
-            .all(|g| g.state != BroadcastGnbState::SetupSent)
+    /// Whether a node still has to answer, or to be asked.
+    fn pending(&self) -> bool {
+        self.update.is_some() || self.gnbs.iter().any(Gnb::pending)
     }
 
-    fn any_established(&self) -> bool {
-        self.gnbs
-            .iter()
-            .any(|g| g.state == BroadcastGnbState::Established)
+    /// Whether no node has the session, or is expected to have it again. A lost one is:
+    /// the session is started there when it connects again (TS 23.527 §8.3.2.2).
+    fn over(&self) -> bool {
+        if self.gnbs.is_empty() {
+            return !self.updated && !self.complete_reported;
+        }
+        self.gnbs.iter().all(|g| match g.state {
+            BroadcastGnbState::Failed => true,
+            BroadcastGnbState::Released => g.release.required,
+            _ => false,
+        })
     }
 
     /// Every node response container, for an answer to a repeated or joining
@@ -453,19 +633,10 @@ impl Ctx {
         }
     }
 
-    /// The containers not yet reported to the MB-SMF, at most `max`, marked reported.
+    /// The containers not yet reported to the MB-SMF, at most `max`; they are now.
     fn take_unreported(&mut self, max: usize) -> Vec<N2MbsSmContainer> {
-        let mut out = Vec::new();
-        for g in self.gnbs.iter_mut() {
-            if out.len() == max {
-                break;
-            }
-            if let (false, Some(c)) = (g.reported, g.container.as_ref()) {
-                out.push(c.clone());
-                g.reported = true;
-            }
-        }
-        out
+        let unreported = self.gnbs.iter_mut().filter_map(|g| g.unreported.take());
+        unreported.take(max).collect()
     }
 
     fn answer_waiters(&mut self, answer: &CreateAnswer) {
@@ -499,15 +670,12 @@ impl Ctx {
         if !self.dispatched {
             return false;
         }
-        let responded = self.all_responded();
+        let responded = !self.pending();
         if !self.answered {
-            if self.any_established() {
+            if self.gnbs.iter().any(Gnb::holds) {
                 self.answered = true;
                 let containers = self.take_unreported(N2_MBS_SM_INFO_LIST_MAX);
-                let leftovers = self
-                    .gnbs
-                    .iter()
-                    .any(|g| !g.reported && g.container.is_some());
+                let leftovers = self.gnbs.iter().any(|g| g.unreported.is_some());
                 let complete = responded && !leftovers;
                 self.complete_reported = complete;
                 let answer = CreateAnswer::Created {
@@ -541,18 +709,13 @@ impl Ctx {
             }
             batches.push(containers);
         }
-        let lost: Vec<Value> = self
-            .gnbs
-            .iter_mut()
-            .filter(|g| g.state == BroadcastGnbState::Lost && !g.loss_reported)
-            .map(|g| {
-                g.loss_reported = true;
-                lost_event(&g.node)
-            })
+        let events: Vec<Value> = std::mem::take(&mut self.events)
+            .iter()
+            .map(|(node, indication)| ng_ran_event(node, indication))
             .collect();
         let complete_now = responded && !self.complete_reported;
-        let released = responded && !self.any_established();
-        if (complete_now || !lost.is_empty() || released) && batches.is_empty() {
+        let released = responded && self.over();
+        if (complete_now || !events.is_empty() || released) && batches.is_empty() {
             batches.push(Vec::new());
         }
         let last = batches.len().saturating_sub(1);
@@ -560,10 +723,10 @@ impl Ctx {
             for mut n in self.notify(batch) {
                 if i == last {
                     if complete_now {
-                        n.body["operationStatus"] = json!("MBS_SESSION_START_COMPLETE");
+                        n.body["operationStatus"] = json!(self.status("COMPLETE"));
                     }
-                    if !lost.is_empty() {
-                        n.body["operationEvents"] = ng_ran_events(&lost);
+                    if !events.is_empty() {
+                        n.body["operationEvents"] = ng_ran_events(&events);
                     }
                     if released {
                         // No NG-RAN node holds the session any more: it is released
@@ -579,12 +742,207 @@ impl Ctx {
         }
         released
     }
+
+    /// The `OperationStatus` of the operation under way.
+    fn status(&self, end: &str) -> String {
+        let operation = if self.updated { "UPDATE" } else { "START" };
+        format!("MBS_SESSION_{operation}_{end}")
+    }
+
+    fn live<'a>(gnb: &Gnb, live: &'a [LiveGnb]) -> Option<&'a LiveGnb> {
+        live.iter()
+            .find(|l| l.association_id == gnb.association_id && l.node == gnb.node)
+    }
+
+    /// Bring the NG-RAN nodes up to date with the session: `sends` gets what each of
+    /// them has to be sent now.
+    fn advance(&mut self, live: &[LiveGnb], now: Instant, sends: &mut Vec<BroadcastSend>) {
+        let first = !self.dispatched;
+        self.dispatched = true;
+        // Outside the area, and the MB-SMF told of the release: nothing to do with it.
+        self.gnbs.retain(|g| {
+            g.state != BroadcastGnbState::Released || g.release.required || g.unreported.is_some()
+        });
+        for g in self.gnbs.iter_mut() {
+            if (g.holds() || g.state == BroadcastGnbState::SetupSent)
+                && Self::live(g, live).is_none()
+            {
+                log::warn!(
+                    "Broadcast MBS session {}: NG-RAN node {:#x} (association {}) is gone ({:?})",
+                    self.session_id,
+                    g.node.gnb_id,
+                    g.association_id,
+                    g.state
+                );
+                g.lost(&mut self.events);
+            }
+        }
+        if let Some(update) = self.update.take() {
+            self.apply_update(&update, live);
+        }
+        self.set_up_new_nodes(live, first, sends);
+        self.release_and_modify(now, sends);
+    }
+
+    fn apply_update(&mut self, update: &PendingUpdate, live: &[LiveGnb]) {
+        use BroadcastGnbState::{Established, Failed, Releasing, SetupSent, Updating};
+        for node in &update.nodes {
+            match live.iter().find(|l| l.node == *node) {
+                None => event(&mut self.events, node, NG_RAN_NOT_REACHABLE),
+                Some(l) if !self.req.area.served_by(l) => log::warn!(
+                    "Broadcast MBS session {}: NG-RAN node {:#x} does not serve the area; not \
+                     started there",
+                    self.session_id,
+                    node.gnb_id
+                ),
+                // Forgotten, so it is set up like a new one. One Setup under way is enough.
+                Some(l) => self
+                    .gnbs
+                    .retain(|g| g.association_id != l.association_id || g.state == SetupSent),
+            }
+        }
+        if !update.area_changed && !update.transfer_changed {
+            return;
+        }
+        let area = &self.req.area;
+        self.gnbs.retain_mut(|g| {
+            let Some(l) = Self::live(g, live) else {
+                return true;
+            };
+            let has_it = matches!(g.state, SetupSent | Established | Updating);
+            if !area.served_by(l) {
+                if has_it {
+                    g.start_release(false);
+                }
+                return has_it || g.state == Releasing || g.unreported.is_some();
+            }
+            let area_changed = update.area_changed && !area.same_for(&update.old_area, l);
+            if has_it && (area_changed || update.transfer_changed) {
+                let before = g.due.take();
+                g.due = Some(Change {
+                    area: area_changed || before.is_some_and(|c| c.area),
+                    transfer: update.transfer_changed || before.is_some_and(|c| c.transfer),
+                });
+            }
+            // One that refused the session may accept what it is now.
+            !(g.state == Failed && update.transfer_changed && g.unreported.is_none())
+        });
+    }
+
+    /// Set the session up at the connected nodes of the area that were not sent it on
+    /// their present association: all at first, then each that starts or restarts.
+    fn set_up_new_nodes(&mut self, live: &[LiveGnb], first: bool, sends: &mut Vec<BroadcastSend>) {
+        let new: Vec<&LiveGnb> = live
+            .iter()
+            .filter(|l| {
+                self.req.area.served_by(l)
+                    && !self
+                        .gnbs
+                        .iter()
+                        .any(|g| g.association_id == l.association_id)
+            })
+            .collect();
+        if new.is_empty() {
+            if first {
+                log::warn!(
+                    "Broadcast MBS session {}: no connected NG-RAN node serves its MBS service \
+                     area",
+                    self.session_id
+                );
+            }
+            return;
+        }
+        let Some(pdu) = build_broadcast_session_setup_request(&self.req) else {
+            log::error!(
+                "BroadcastSessionSetupRequest for MBS session {} could not be encoded; no \
+                 NG-RAN node was sent it",
+                self.session_id
+            );
+            return;
+        };
+        self.gnbs.retain(|g| !new.iter().any(|l| l.node == g.node));
+        self.gnbs.extend(new.iter().map(|l| Gnb {
+            association_id: l.association_id,
+            node: l.node.clone(),
+            state: BroadcastGnbState::SetupSent,
+            container: None,
+            unreported: None,
+            due: None,
+            release: NodeRelease::default(),
+        }));
+        sends.push(BroadcastSend {
+            id: self.session_id,
+            tmgi: self.req.tmgi.clone(),
+            procedure: BroadcastProcedure::Setup,
+            pdu,
+            associations: new.iter().map(|l| l.association_id).collect(),
+        });
+    }
+
+    /// Send the Release Requests and Modification Requests that are due, and end the
+    /// releases that a node did not answer.
+    fn release_and_modify(&mut self, now: Instant, sends: &mut Vec<BroadcastSend>) {
+        let (session_id, req) = (self.session_id, &self.req);
+        let send = |procedure, pdu, association_id| BroadcastSend {
+            id: session_id,
+            tmgi: req.tmgi.clone(),
+            procedure,
+            pdu,
+            associations: vec![association_id],
+        };
+        for g in self.gnbs.iter_mut() {
+            match (g.state, g.release.sent) {
+                (BroadcastGnbState::Releasing, None) => {
+                    match build_broadcast_session_release_request(&req.tmgi) {
+                        Some(pdu) => {
+                            g.release.sent = Some(now);
+                            let procedure = BroadcastProcedure::NodeRelease;
+                            sends.push(send(procedure, pdu, g.association_id));
+                        }
+                        None => g.release_unanswered(&mut self.events),
+                    }
+                }
+                (BroadcastGnbState::Releasing, Some(sent))
+                    if now.saturating_duration_since(sent) >= RELEASE_RESPONSE_TIMEOUT =>
+                {
+                    log::warn!(
+                        "Broadcast MBS session {session_id}: NG-RAN node {:#x} did not answer \
+                         the Release within {RELEASE_RESPONSE_TIMEOUT:?}",
+                        g.node.gnb_id
+                    );
+                    g.release_unanswered(&mut self.events);
+                }
+                (BroadcastGnbState::Established, _) => {
+                    let Some(change) = g.due.take() else {
+                        continue;
+                    };
+                    match build_broadcast_session_modification_request(
+                        req,
+                        change.area,
+                        change.transfer,
+                    ) {
+                        Some(pdu) => {
+                            g.state = BroadcastGnbState::Updating;
+                            let procedure = BroadcastProcedure::Modification;
+                            sends.push(send(procedure, pdu, g.association_id));
+                        }
+                        None => log::error!(
+                            "Broadcast MBS session {session_id}: NG-RAN node {:#x} keeps the \
+                             session as it was",
+                            g.node.gnb_id
+                        ),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
-fn lost_event(node: &RanNode) -> Value {
+fn ng_ran_event(node: &RanNode, indication: &str) -> Value {
     json!({
         "ngranId": node.json(),
-        "ngranFailureIndication": "NG_RAN_NOT_REACHABLE",
+        "ngranFailureIndication": indication,
     })
 }
 
@@ -761,6 +1119,9 @@ impl NgapMcastContext {
                 answered: false,
                 complete_reported: false,
                 incomplete_reported: false,
+                updated: false,
+                update: None,
+                events: Vec::new(),
                 members: vec![member],
             },
         );
@@ -822,16 +1183,15 @@ impl NgapMcastContext {
             return DeleteStart::Released;
         }
         let session_id = ctx.session_id;
-        let targets: Vec<(u64, RanNode)> = ctx
+        let targets: Vec<ReleaseTarget> = ctx
             .gnbs
             .iter()
-            .filter(|g| {
-                matches!(
-                    g.state,
-                    BroadcastGnbState::SetupSent | BroadcastGnbState::Established
-                )
+            .filter(|g| g.holds() || g.state == BroadcastGnbState::SetupSent)
+            .map(|g| ReleaseTarget {
+                association_id: g.association_id,
+                node: g.node.clone(),
+                sent: g.state == BroadcastGnbState::Releasing && g.release.sent.is_some(),
             })
-            .map(|g| (g.association_id, g.node.clone()))
             .collect();
         let tmgi = ctx.req.tmgi.clone();
         self.drop_broadcast_session(&mut inner, session_id);
@@ -917,20 +1277,26 @@ impl NgapMcastContext {
 
         let mut done = Vec::new();
         for (id, r) in inner.releasing.iter_mut() {
-            r.targets.retain(|(assoc, node)| {
+            r.targets.retain(|t| {
                 live.iter()
-                    .any(|l| l.association_id == *assoc && l.node == *node)
+                    .any(|l| l.association_id == t.association_id && l.node == t.node)
             });
             if !r.dispatched {
                 r.dispatched = true;
-                if !r.targets.is_empty() {
+                let unsent: Vec<u64> = r
+                    .targets
+                    .iter()
+                    .filter(|t| !t.sent)
+                    .map(|t| t.association_id)
+                    .collect();
+                if !unsent.is_empty() {
                     match build_broadcast_session_release_request(&r.tmgi) {
                         Some(pdu) => plan.sends.push(BroadcastSend {
                             id: *id,
                             tmgi: r.tmgi.clone(),
                             procedure: BroadcastProcedure::Release,
                             pdu,
-                            associations: r.targets.iter().map(|(a, _)| *a).collect(),
+                            associations: unsent,
                         }),
                         None => {
                             log::error!(
@@ -949,7 +1315,7 @@ impl NgapMcastContext {
                 let unanswered: Vec<Value> = r
                     .targets
                     .drain(..)
-                    .map(|(_, node)| lost_event(&node))
+                    .map(|t| ng_ran_event(&t.node, NG_RAN_NOT_REACHABLE))
                     .collect();
                 log::warn!(
                     "Broadcast MBS release {id}: {} NG-RAN node(s) did not answer the Release \
@@ -973,77 +1339,19 @@ impl NgapMcastContext {
 
         let mut over = Vec::new();
         for ctx in inner.contexts.values_mut() {
-            if !ctx.dispatched {
-                ctx.dispatched = true;
-                let targets: Vec<&LiveGnb> =
-                    live.iter().filter(|g| ctx.req.area.served_by(g)).collect();
-                if !targets.is_empty() {
-                    match build_broadcast_session_setup_request(&ctx.req) {
-                        Some(pdu) => {
-                            ctx.gnbs = targets
-                                .iter()
-                                .map(|g| Gnb {
-                                    association_id: g.association_id,
-                                    node: g.node.clone(),
-                                    state: BroadcastGnbState::SetupSent,
-                                    container: None,
-                                    reported: false,
-                                    loss_reported: false,
-                                })
-                                .collect();
-                            plan.sends.push(BroadcastSend {
-                                id: ctx.session_id,
-                                tmgi: ctx.req.tmgi.clone(),
-                                procedure: BroadcastProcedure::Setup,
-                                pdu,
-                                associations: targets.iter().map(|g| g.association_id).collect(),
-                            });
-                        }
-                        None => log::error!(
-                            "BroadcastSessionSetupRequest for MBS session {} could not be \
-                             encoded; no NG-RAN node was sent it",
-                            ctx.session_id
-                        ),
-                    }
-                } else {
-                    log::warn!(
-                        "Broadcast MBS session {}: no connected NG-RAN node serves its MBS \
-                         service area",
-                        ctx.session_id
-                    );
-                }
-            } else {
-                for g in ctx.gnbs.iter_mut() {
-                    if matches!(
-                        g.state,
-                        BroadcastGnbState::SetupSent | BroadcastGnbState::Established
-                    ) && !live
-                        .iter()
-                        .any(|l| l.association_id == g.association_id && l.node == g.node)
-                    {
-                        log::warn!(
-                            "Broadcast MBS session {}: NG-RAN node {:#x} (association {}) is \
-                             gone ({:?})",
-                            ctx.session_id,
-                            g.node.gnb_id,
-                            g.association_id,
-                            g.state
-                        );
-                        g.state = BroadcastGnbState::Lost;
-                    }
-                }
-            }
+            ctx.advance(live, now, &mut plan.sends);
             if let Some(max) = ctx.req.max_response_time {
                 if ctx.answered
+                    && !ctx.complete_reported
                     && !ctx.incomplete_reported
-                    && !ctx.all_responded()
+                    && ctx.pending()
                     && now.saturating_duration_since(ctx.received_at) >= max
                 {
                     // TS 29.518 §5.6.2.2 step 2a: one notification of the
                     // incompletion once maxResponseTime has elapsed.
                     ctx.incomplete_reported = true;
                     for mut n in ctx.notify(&[]) {
-                        n.body["operationStatus"] = json!("MBS_SESSION_START_INCOMPLETE");
+                        n.body["operationStatus"] = json!(ctx.status("INCOMPLETE"));
                         plan.notifies.push(n);
                     }
                 }
@@ -1069,14 +1377,15 @@ impl NgapMcastContext {
         let mut notifies = Vec::new();
         let mut inner = self.broadcast_inner();
         match procedure {
-            BroadcastProcedure::Setup => {
+            BroadcastProcedure::Setup
+            | BroadcastProcedure::Modification
+            | BroadcastProcedure::NodeRelease => {
                 let Some(ctx) = inner.contexts.get_mut(&id) else {
                     return notifies;
                 };
                 for g in ctx.gnbs.iter_mut() {
-                    if g.association_id == association_id && g.state == BroadcastGnbState::SetupSent
-                    {
-                        g.state = BroadcastGnbState::Lost;
+                    if g.association_id == association_id && g.pending() {
+                        g.lost(&mut ctx.events);
                     }
                 }
                 if ctx.settle(&mut notifies) {
@@ -1087,7 +1396,7 @@ impl NgapMcastContext {
                 let Some(r) = inner.releasing.get_mut(&id) else {
                     return notifies;
                 };
-                r.targets.retain(|(a, _)| *a != association_id);
+                r.targets.retain(|t| t.association_id != association_id);
                 if r.settle(&mut notifies) {
                     inner.releasing.remove(&id);
                 }
@@ -1131,15 +1440,13 @@ impl NgapMcastContext {
         } else {
             BroadcastGnbState::Failed
         };
-        g.container = transfer.map(|data| N2MbsSmContainer {
-            ngap_ie_type: if success {
-                ngap_ie_type::MBS_SES_RSP
-            } else {
-                ngap_ie_type::MBS_SES_FAIL
-            },
-            data,
-            ran_node: g.node.clone(),
-        });
+        g.unreported = answer_container(&g.node, success, transfer);
+        g.container = g.unreported.clone();
+        if !success {
+            g.due = None;
+        } else if g.due.is_some() {
+            self.broadcast.dirty.store(true, Ordering::SeqCst);
+        }
         log::info!(
             "Broadcast MBS session {}: NG-RAN node {:#x} {}",
             ctx.session_id,
@@ -1157,6 +1464,130 @@ impl NgapMcastContext {
         notifies
     }
 
+    /// A BROADCAST SESSION MODIFICATION RESPONSE (`success`) or FAILURE from
+    /// `association_id` for `tmgi`. The node has the session either way: after a failure
+    /// as it was before (TS 38.413 §8.17.2).
+    pub fn broadcast_modification_outcome(
+        &self,
+        tmgi: &Tmgi,
+        association_id: u64,
+        success: bool,
+        transfer: Option<Vec<u8>>,
+    ) -> Vec<BroadcastNotify> {
+        let mut notifies = Vec::new();
+        let mut inner = self.broadcast_inner();
+        let Some((ctx, i)) = inner.node_of(tmgi, association_id, |g| {
+            g.state == BroadcastGnbState::Updating
+        }) else {
+            log::warn!(
+                "Broadcast Session Modification outcome for tmgi_svc={:#x} from association \
+                 {association_id}, which has no Modification outstanding; ignored",
+                tmgi.service_id_u32()
+            );
+            return notifies;
+        };
+        let g = &mut ctx.gnbs[i];
+        g.state = BroadcastGnbState::Established;
+        // Without a tunnel in it, the one of its Setup Response stays.
+        let new_tunnel = success && transfer.as_deref().is_some_and(names_tunnel);
+        g.unreported = answer_container(&g.node, success, transfer);
+        if new_tunnel {
+            g.container = g.unreported.clone();
+        }
+        if g.due.is_some() {
+            self.broadcast.dirty.store(true, Ordering::SeqCst);
+        }
+        log::info!(
+            "Broadcast MBS session {}: NG-RAN node {:#x} {} the modification",
+            ctx.session_id,
+            ctx.gnbs[i].node.gnb_id,
+            if success { "made" } else { "failed" }
+        );
+        // The session goes on: the node has it.
+        ctx.settle(&mut notifies);
+        notifies
+    }
+
+    /// A BROADCAST SESSION RELEASE REQUIRED from `association_id` for `tmgi` (TS 23.247
+    /// §7.3.6, #3253): the NGAP task releases the session at this node only. The MB-SMF
+    /// is told when the node has answered that. Returns whether the node has the session;
+    /// nothing changes when it does not.
+    pub fn broadcast_release_required(&self, tmgi: &Tmgi, association_id: u64) -> bool {
+        let mut inner = self.broadcast_inner();
+        let Some((ctx, i)) = inner.node_of(tmgi, association_id, |g| {
+            use BroadcastGnbState::{Established, Updating};
+            matches!(g.state, Established | Updating)
+        }) else {
+            return false;
+        };
+        ctx.gnbs[i].start_release(true);
+        self.broadcast.dirty.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// ContextUpdate (TS 29.518 §5.6.2.3) of the session that context `context_ref` rides
+    /// on. The NGAP task carries it out, and the MB-SMF is told the nodes' answers.
+    /// Returns whether the context is held.
+    pub fn broadcast_update(
+        &self,
+        context_ref: u64,
+        update: BroadcastUpdate,
+        now: Instant,
+    ) -> bool {
+        let mut inner = self.broadcast_inner();
+        let Some(ctx) = inner.ctx_of_ref(context_ref) else {
+            return false;
+        };
+        if let Some(uri) = update.notify_uri {
+            for m in ctx.members.iter_mut() {
+                if m.context_ref == context_ref {
+                    m.notify_uri.clone_from(&uri);
+                }
+            }
+        }
+        let transfer_changed =
+            update.setup_transfer.is_some() && !update.same_transfer && update.nodes.is_empty();
+        if let Some(transfer) = update.setup_transfer {
+            ctx.req.setup_transfer = transfer;
+        }
+        let area_changed = update.area.is_some();
+        let old_area = match update.area {
+            Some(area) => std::mem::replace(&mut ctx.req.area, area),
+            None => ctx.req.area.clone(),
+        };
+        if update.no_ngap || !(area_changed || transfer_changed || !update.nodes.is_empty()) {
+            return true;
+        }
+        // One that is not carried out yet goes together with this one.
+        let pending = ctx.update.get_or_insert(PendingUpdate {
+            old_area,
+            area_changed: false,
+            transfer_changed: false,
+            nodes: Vec::new(),
+        });
+        pending.area_changed |= area_changed;
+        pending.transfer_changed |= transfer_changed;
+        pending.nodes.extend(update.nodes);
+        ctx.updated = true;
+        ctx.complete_reported = false;
+        ctx.incomplete_reported = false;
+        ctx.received_at = now;
+        ctx.req.max_response_time = update.max_response_time;
+        self.broadcast.dirty.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// The node on `association_id` has completed an NG Setup: it has none of the
+    /// sessions that were set up there before (TS 38.413 §8.7.1.1), and gets those of its
+    /// area at once (#3235).
+    pub fn broadcast_node_started(&self, association_id: u64) {
+        let mut inner = self.broadcast_inner();
+        for ctx in inner.contexts.values_mut() {
+            ctx.gnbs.retain(|g| g.association_id != association_id);
+        }
+        self.broadcast.dirty.store(true, Ordering::SeqCst);
+    }
+
     /// A BROADCAST SESSION RELEASE RESPONSE from `association_id` for `tmgi`. Its
     /// Release Response Transfer goes to the MB-SMF (TS 38.413 §8.17.3.2). When
     /// two releases of the TMGI are outstanding at the gNB, it answers the oldest:
@@ -1169,9 +1600,23 @@ impl NgapMcastContext {
     ) -> Vec<BroadcastNotify> {
         let mut notifies = Vec::new();
         let mut inner = self.broadcast_inner();
-        let Some((&id, r)) = inner.releasing.iter_mut().find(|(_, r)| {
-            r.dispatched && r.tmgi == *tmgi && r.targets.iter().any(|(a, _)| *a == association_id)
-        }) else {
+        let deleted = inner.releasing.iter_mut().find(|(_, r)| {
+            r.dispatched
+                && r.tmgi == *tmgi
+                && r.targets.iter().any(|t| t.association_id == association_id)
+        });
+        let Some((&id, r)) = deleted else {
+            // Not of a deleted context: of one node of a session that goes on.
+            if let Some((ctx, i)) = inner.node_of(tmgi, association_id, |g| {
+                g.state == BroadcastGnbState::Releasing && g.release.sent.is_some()
+            }) {
+                ctx.gnbs[i].released(transfer, &mut ctx.events);
+                let session_id = ctx.session_id;
+                if ctx.settle(&mut notifies) {
+                    self.drop_broadcast_session(&mut inner, session_id);
+                }
+                return notifies;
+            }
             log::warn!(
                 "Broadcast Session Release Response for tmgi_svc={:#x} from association \
                  {association_id}, which has no Release outstanding; ignored",
@@ -1182,9 +1627,9 @@ impl NgapMcastContext {
         let pos = r
             .targets
             .iter()
-            .position(|(a, _)| *a == association_id)
+            .position(|t| t.association_id == association_id)
             .expect("found above");
-        let (_, node) = r.targets.remove(pos);
+        let node = r.targets.remove(pos).node;
         if let Some(data) = transfer {
             r.containers.push(N2MbsSmContainer {
                 ngap_ie_type: ngap_ie_type::MBS_SES_REL_RSP,
@@ -1251,10 +1696,43 @@ impl NgapMcastContext {
         self.broadcast.dirty.store(true, Ordering::SeqCst);
     }
 
+    /// The contexts are process-global: a test starts without those of the others.
+    #[cfg(test)]
+    pub(crate) fn broadcast_forget_all(&self) {
+        let mut inner = self.broadcast_inner();
+        let held: Vec<u64> = inner.contexts.keys().copied().collect();
+        for session_id in held {
+            self.drop_broadcast_session(&mut inner, session_id);
+        }
+        inner.releasing.clear();
+    }
+
     /// How many broadcast MBS contexts are held.
     pub fn broadcast_count(&self) -> usize {
         self.broadcast_inner().member_count()
     }
+}
+
+fn answer_container(
+    node: &RanNode,
+    success: bool,
+    transfer: Option<Vec<u8>>,
+) -> Option<N2MbsSmContainer> {
+    Some(N2MbsSmContainer {
+        ngap_ie_type: if success {
+            ngap_ie_type::MBS_SES_RSP
+        } else {
+            ngap_ie_type::MBS_SES_FAIL
+        },
+        data: transfer?,
+        ran_node: node.clone(),
+    })
+}
+
+/// Whether an MBS Session Setup or Modification Response Transfer names a tunnel.
+fn names_tunnel(transfer: &[u8]) -> bool {
+    nextgcore_ngap_gen::decode_contained::<ngap_gen::MBSSessionSetupOrModResponseTransfer>(transfer)
+        .is_ok_and(|t| t.mbs_session_tnl_info_ngran.is_some())
 }
 
 /// A repeated or joining ContextCreate on `ctx` for member `idx`: answered with
@@ -1385,9 +1863,57 @@ pub fn build_broadcast_session_setup_request(req: &BroadcastCreate) -> Option<Ve
     )
 }
 
+/// BROADCAST SESSION MODIFICATION REQUEST (TS 38.413 §9.2.15.4): MBS Session ID, and of
+/// the MBS Service Area and the MBS Session Modification Request Transfer what has
+/// changed.
+fn build_broadcast_session_modification_request(
+    req: &BroadcastCreate,
+    area: bool,
+    transfer: bool,
+) -> Option<Vec<u8>> {
+    use ngap_gen::{
+        BroadcastSessionModificationRequestProtocolIEs_Entry as Entry,
+        BroadcastSessionModificationRequestProtocolIEs_EntryValue as Ie, ProtocolIE_ID,
+    };
+    let entry = |id, value| Entry {
+        id: ProtocolIE_ID(id),
+        criticality: ngap_gen::Criticality(ngap_gen::Criticality::REJECT),
+        value,
+    };
+    let session = crate::ngap_mcast::generated_mbs_session_id(&req.tmgi);
+    let mut ies = vec![entry(
+        ngap_gen::ID_MBS_SESSION_ID,
+        Ie::Id_MBS_SessionID(session),
+    )];
+    if area {
+        ies.push(entry(
+            ngap_gen::ID_MBS_SERVICE_AREA,
+            Ie::Id_MBS_ServiceArea(mbs_service_area(&req.area)),
+        ));
+    }
+    if transfer {
+        let transfer =
+            ngap_gen::Id_MBSSessionModificationRequestTransfer(req.setup_transfer.clone());
+        ies.push(entry(
+            ngap_gen::ID_MBS_SESSION_MODIFICATION_REQUEST_TRANSFER,
+            Ie::Id_MBSSessionModificationRequestTransfer(transfer),
+        ));
+    }
+    crate::ngap_mcast::encode_initiating(
+        ngap_gen::ID_BROADCAST_SESSION_MODIFICATION,
+        ngap_gen::Criticality::REJECT,
+        ngap_gen::InitiatingMessageValue::Id_BroadcastSessionModification(
+            ngap_gen::BroadcastSessionModificationRequest {
+                protocol_i_es: ngap_gen::BroadcastSessionModificationRequestProtocolIEs(ies),
+            },
+        ),
+        "BroadcastSessionModificationRequest",
+    )
+}
+
 /// BROADCAST SESSION RELEASE REQUEST (TS 38.413 §9.2.15.7, `ngap-17.9.asn:3863`):
 /// MBS Session ID (reject) and Cause (ignore). The cause is NAS normal-release:
-/// the MB-SMF ended the session.
+/// the MB-SMF ended the session, at least at this node, or the node asked for it.
 pub fn build_broadcast_session_release_request(tmgi: &Tmgi) -> Option<Vec<u8>> {
     use ngap_gen::{
         BroadcastSessionReleaseRequestProtocolIEs_Entry as Entry,
@@ -1420,7 +1946,7 @@ pub fn build_broadcast_session_release_request(tmgi: &Tmgi) -> Option<Vec<u8>> {
     )
 }
 
-/// A gNB's answer to a Broadcast Session procedure, decoded (TS 38.413 §9.2.15).
+/// What a gNB sends of the Broadcast Session procedures, decoded (TS 38.413 §9.2.15).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BroadcastOutcome {
     /// BROADCAST SESSION SETUP RESPONSE, with its optional Setup Response Transfer.
@@ -1433,14 +1959,22 @@ pub enum BroadcastOutcome {
         tmgi: Tmgi,
         transfer: Option<Vec<u8>>,
     },
+    /// BROADCAST SESSION MODIFICATION RESPONSE or FAILURE, with its optional transfer.
+    Modification {
+        tmgi: Tmgi,
+        success: bool,
+        transfer: Option<Vec<u8>>,
+    },
     /// BROADCAST SESSION RELEASE RESPONSE, with its optional Release Response Transfer.
     ReleaseResponse {
         tmgi: Tmgi,
         transfer: Option<Vec<u8>>,
     },
+    /// BROADCAST SESSION RELEASE REQUIRED.
+    ReleaseRequired { tmgi: Tmgi },
 }
 
-/// Decode a Broadcast Session Setup Response / Failure or Release Response.
+/// Decode a gNB's answer to a Broadcast Session procedure, or its Release Required.
 /// `None` for anything else, or one without a usable MBS Session ID.
 pub fn decode_broadcast_outcome(data: &[u8]) -> Option<BroadcastOutcome> {
     macro_rules! find {
@@ -1468,6 +2002,23 @@ pub fn decode_broadcast_outcome(data: &[u8]) -> Option<BroadcastOutcome> {
                         r,
                         BroadcastSessionSetupResponseProtocolIEs_EntryValue,
                         Id_MBSSessionSetupResponseTransfer
+                    )
+                    .map(|t| t.0),
+                })
+            }
+            ngap_gen::SuccessfulOutcomeValue::Id_BroadcastSessionModification(r) => {
+                let id = find!(
+                    r,
+                    BroadcastSessionModificationResponseProtocolIEs_EntryValue,
+                    Id_MBS_SessionID
+                )?;
+                Some(BroadcastOutcome::Modification {
+                    tmgi: crate::ngap_mcast::tmgi_from_generated(&id)?,
+                    success: true,
+                    transfer: find!(
+                        r,
+                        BroadcastSessionModificationResponseProtocolIEs_EntryValue,
+                        Id_MBSSessionModificationResponseTransfer
                     )
                     .map(|t| t.0),
                 })
@@ -1507,9 +2058,38 @@ pub fn decode_broadcast_outcome(data: &[u8]) -> Option<BroadcastOutcome> {
                     .map(|t| t.0),
                 })
             }
+            ngap_gen::UnsuccessfulOutcomeValue::Id_BroadcastSessionModification(f) => {
+                let id = find!(
+                    f,
+                    BroadcastSessionModificationFailureProtocolIEs_EntryValue,
+                    Id_MBS_SessionID
+                )?;
+                Some(BroadcastOutcome::Modification {
+                    tmgi: crate::ngap_mcast::tmgi_from_generated(&id)?,
+                    success: false,
+                    transfer: find!(
+                        f,
+                        BroadcastSessionModificationFailureProtocolIEs_EntryValue,
+                        Id_MBSSessionModificationFailureTransfer
+                    )
+                    .map(|t| t.0),
+                })
+            }
             _ => None,
         },
-        ngap_gen::NGAP_PDU::InitiatingMessage(_) => None,
+        ngap_gen::NGAP_PDU::InitiatingMessage(m) => match m.value {
+            ngap_gen::InitiatingMessageValue::Id_BroadcastSessionReleaseRequired(r) => {
+                let id = find!(
+                    r,
+                    BroadcastSessionReleaseRequiredProtocolIEs_EntryValue,
+                    Id_MBS_SessionID
+                )?;
+                Some(BroadcastOutcome::ReleaseRequired {
+                    tmgi: crate::ngap_mcast::tmgi_from_generated(&id)?,
+                })
+            }
+            _ => None,
+        },
     }
 }
 
@@ -1597,20 +2177,34 @@ async fn notify_worker(session_id: u64) {
 /// `notifyUri`: JSON, or multipart/related when it carries N2 containers.
 /// Returns the HTTP status, or `None` when it was not delivered.
 pub async fn send_notify(n: &BroadcastNotify) -> Option<u16> {
+    let what = format!(
+        "ContextStatusNotify for broadcast MBS context {}",
+        n.context_ref
+    );
+    post_callback(&n.callback_uri, &n.body, &n.parts, &what).await
+}
+
+/// POST `body` with its binary `parts` to a callback URI of the MB-SMF.
+pub(crate) async fn post_callback(
+    callback_uri: &str,
+    body: &Value,
+    parts: &[(String, Vec<u8>)],
+    what: &str,
+) -> Option<u16> {
     use nextgcore_sbi::message::{SbiPart, SbiRequest};
-    let redacted = nextgcore_sbi::log_redact::redact_last_segment(&n.callback_uri);
-    let Some((host, port, path)) = crate::namf_server::parse_http_uri(&n.callback_uri) else {
-        log::warn!("ContextStatusNotify: invalid notifyUri {redacted}");
+    let redacted = nextgcore_sbi::log_redact::redact_last_segment(callback_uri);
+    let Some((host, port, path)) = crate::namf_server::parse_http_uri(callback_uri) else {
+        log::warn!("{what}: invalid notifyUri {redacted}");
         return None;
     };
-    let mut request = match SbiRequest::post(&path).with_json_body(&n.body) {
+    let mut request = match SbiRequest::post(&path).with_json_body(body) {
         Ok(r) => r,
         Err(e) => {
-            log::warn!("ContextStatusNotify body build failed: {e}");
+            log::warn!("{what}: body build failed: {e}");
             return None;
         }
     };
-    for (cid, data) in &n.parts {
+    for (cid, data) in parts {
         request = request.with_part(SbiPart::with_content(
             cid,
             nextgcore_sbi::constants::content_type::APPLICATION_NGAP,
@@ -1623,21 +2217,14 @@ pub async fn send_notify(n: &BroadcastNotify) -> Option<u16> {
     {
         Ok(resp) => {
             if resp.is_success() {
-                log::info!(
-                    "ContextStatusNotify for broadcast MBS context {} delivered to {redacted}",
-                    n.context_ref
-                );
+                log::info!("{what} delivered to {redacted}");
             } else {
-                log::warn!(
-                    "ContextStatusNotify for broadcast MBS context {} to {redacted} returned {}",
-                    n.context_ref,
-                    resp.status
-                );
+                log::warn!("{what} to {redacted} returned {}", resp.status);
             }
             Some(resp.status)
         }
         Err(e) => {
-            log::warn!("ContextStatusNotify to {redacted} failed: {e}");
+            log::warn!("{what} to {redacted} failed: {e}");
             None
         }
     }

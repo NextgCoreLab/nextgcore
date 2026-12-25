@@ -162,6 +162,8 @@ pub struct NgapMcastContext {
     next_session_id: AtomicU64,
     /// Broadcast MBS session contexts and their N2 procedures (#1796).
     pub(crate) broadcast: crate::mbs_broadcast::BroadcastState,
+    /// N2MessageTransfers of multicast MBS sessions (#2838).
+    pub(crate) transfers: crate::mbs_transfer::McastTransfers,
 }
 
 impl NgapMcastContext {
@@ -171,6 +173,7 @@ impl NgapMcastContext {
             tmgi_index: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
             broadcast: crate::mbs_broadcast::BroadcastState::default(),
+            transfers: crate::mbs_transfer::McastTransfers::default(),
         }
     }
 
@@ -251,7 +254,9 @@ impl NgapMcastContext {
             });
 
             // Build NGAP Multicast Session Activation Request
-            if let Some(msg) = build_mcast_session_activation_request(&session.tmgi) {
+            if let Some(msg) = activation_transfer(&session.tmgi)
+                .and_then(|t| build_mcast_session_activation_request(&session.tmgi, t))
+            {
                 messages.push((gnb_id, msg));
             }
         }
@@ -339,7 +344,9 @@ impl NgapMcastContext {
         for gnb_ctx in &mut session.gnb_sessions {
             if gnb_ctx.state == MbsSessionState::Active {
                 gnb_ctx.state = MbsSessionState::Deactivating;
-                if let Some(msg) = build_mcast_session_deactivation_request(&session.tmgi) {
+                if let Some(msg) = deactivation_transfer(&session.tmgi)
+                    .and_then(|t| build_mcast_session_deactivation_request(&session.tmgi, t))
+                {
                     messages.push((gnb_ctx.gnb_id, msg));
                 }
             }
@@ -504,6 +511,18 @@ pub(crate) fn encode_initiating(
         .ok()
 }
 
+/// The activation request transfer for `tmgi`: `SEQUENCE { mBS-SessionID, iE-Extensions
+/// OPTIONAL, ... }`. The session id is both the outer IE and inside the transfer: the
+/// spec's shape, not a duplication to collapse.
+fn activation_transfer(tmgi: &Tmgi) -> Option<Vec<u8>> {
+    nextgcore_ngap_gen::encode_contained(&ngap_gen::MulticastSessionActivationRequestTransfer {
+        mbs_session_id: generated_mbs_session_id(tmgi),
+        ie_extensions: None,
+    })
+    .map_err(|e| log::error!("failed to encode MulticastSessionActivationRequestTransfer: {e:?}"))
+    .ok()
+}
+
 /// Build Multicast Session Activation Request (AMF -> gNB), TS 38.413 §9.2.17.6,
 /// with the GENERATED codec (#417). Both IEs and the procedure are criticality
 /// reject.
@@ -513,23 +532,14 @@ pub(crate) fn encode_initiating(
 /// activation transfer (38413-j30.txt:42786). Multicast transport is set up by
 /// the Distribution Setup procedures (69/70) against the MB-UPF; S-NSSAI is not
 /// an IE of this message at all.
-fn build_mcast_session_activation_request(tmgi: &Tmgi) -> Option<Vec<u8>> {
+pub(crate) fn build_mcast_session_activation_request(
+    tmgi: &Tmgi,
+    transfer: Vec<u8>,
+) -> Option<Vec<u8>> {
     use ngap_gen::{
         MulticastSessionActivationRequestProtocolIEs_Entry as Entry,
         MulticastSessionActivationRequestProtocolIEs_EntryValue as Ie, ProtocolIE_ID,
     };
-
-    // `SEQUENCE { mBS-SessionID, iE-Extensions OPTIONAL, ... }` (:51642), as
-    // `OCTET STRING (CONTAINING ...)`: the session id is both the outer IE and
-    // inside the transfer -- the spec's shape, not a duplication to collapse.
-    let transfer = nextgcore_ngap_gen::encode_contained(
-        &ngap_gen::MulticastSessionActivationRequestTransfer {
-            mbs_session_id: generated_mbs_session_id(tmgi),
-            ie_extensions: None,
-        },
-    )
-    .map_err(|e| log::error!("failed to encode MulticastSessionActivationRequestTransfer: {e:?}"))
-    .ok()?;
     let reject = ngap_gen::Criticality(ngap_gen::Criticality::REJECT);
     encode_initiating(
         ngap_gen::ID_MULTICAST_SESSION_ACTIVATION,
@@ -558,23 +568,29 @@ fn build_mcast_session_activation_request(tmgi: &Tmgi) -> Option<Vec<u8>> {
     )
 }
 
+/// The deactivation request transfer for `tmgi`: `SEQUENCE { mBS-SessionID, iE-Extensions
+/// OPTIONAL, ... }`. The session id is both the outer IE and inside the transfer: the
+/// spec's shape, not a duplication to collapse.
+fn deactivation_transfer(tmgi: &Tmgi) -> Option<Vec<u8>> {
+    nextgcore_ngap_gen::encode_contained(&ngap_gen::MulticastSessionDeactivationRequestTransfer {
+        mbs_session_id: generated_mbs_session_id(tmgi),
+        ie_extensions: None,
+    })
+    .map_err(|e| log::error!("failed to encode MulticastSessionDeactivationRequestTransfer: {e:?}"))
+    .ok()
+}
+
 /// Build Multicast Session Deactivation Request (AMF -> gNB), TS 38.413 §9.2.17.9,
 /// with the GENERATED codec (#417): the activation request's shape
 /// (38413-j30.txt:42892) with the deactivation transfer, IE 305.
-fn build_mcast_session_deactivation_request(tmgi: &Tmgi) -> Option<Vec<u8>> {
+pub(crate) fn build_mcast_session_deactivation_request(
+    tmgi: &Tmgi,
+    transfer: Vec<u8>,
+) -> Option<Vec<u8>> {
     use ngap_gen::{
         MulticastSessionDeactivationRequestProtocolIEs_Entry as Entry,
         MulticastSessionDeactivationRequestProtocolIEs_EntryValue as Ie, ProtocolIE_ID,
     };
-
-    let transfer = nextgcore_ngap_gen::encode_contained(
-        &ngap_gen::MulticastSessionDeactivationRequestTransfer {
-            mbs_session_id: generated_mbs_session_id(tmgi),
-            ie_extensions: None,
-        },
-    )
-    .map_err(|e| log::error!("failed to encode MulticastSessionDeactivationRequestTransfer: {e:?}"))
-    .ok()?;
     let reject = ngap_gen::Criticality(ngap_gen::Criticality::REJECT);
     encode_initiating(
         ngap_gen::ID_MULTICAST_SESSION_DEACTIVATION,
@@ -1010,7 +1026,11 @@ pub(crate) mod tests {
 
     #[test]
     fn an_activation_pdu_decodes_as_procedure_71_carrying_session_id_and_transfer() {
-        let msg = build_mcast_session_activation_request(&test_tmgi()).unwrap();
+        let msg = build_mcast_session_activation_request(
+            &test_tmgi(),
+            activation_transfer(&test_tmgi()).expect("transfer"),
+        )
+        .unwrap();
         let (proc_code, ies) = decode_initiating(&msg);
         assert_eq!(proc_code, ngap_gen::ID_MULTICAST_SESSION_ACTIVATION);
         assert_eq!(proc_code, 71, "38413-j30.txt:59155");
@@ -1024,7 +1044,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_deactivation_pdu_decodes_as_procedure_72_with_its_own_transfer_ie() {
-        let msg = build_mcast_session_deactivation_request(&test_tmgi()).unwrap();
+        let msg = build_mcast_session_deactivation_request(
+            &test_tmgi(),
+            deactivation_transfer(&test_tmgi()).expect("transfer"),
+        )
+        .unwrap();
         let (proc_code, ies) = decode_initiating(&msg);
         assert_eq!(proc_code, ngap_gen::ID_MULTICAST_SESSION_DEACTIVATION);
         assert_eq!(proc_code, 72, "38413-j30.txt:59157");
@@ -1147,12 +1171,20 @@ pub(crate) mod tests {
     fn activation_and_deactivation_are_the_derived_octets() {
         for tmgi in tmgis() {
             assert_eq!(
-                build_mcast_session_activation_request(&tmgi).expect("generated"),
+                build_mcast_session_activation_request(
+                    &tmgi,
+                    activation_transfer(&tmgi).expect("transfer")
+                )
+                .expect("generated"),
                 derived_activation_or_deactivation(71, 304, &tmgi),
                 "{tmgi:?}"
             );
             assert_eq!(
-                build_mcast_session_deactivation_request(&tmgi).expect("generated"),
+                build_mcast_session_deactivation_request(
+                    &tmgi,
+                    deactivation_transfer(&tmgi).expect("transfer")
+                )
+                .expect("generated"),
                 derived_activation_or_deactivation(72, 305, &tmgi),
                 "{tmgi:?}"
             );
@@ -1211,7 +1243,11 @@ pub(crate) mod tests {
     #[test]
     fn mbs_golden_bytes() {
         assert_eq!(
-            build_mcast_session_activation_request(&test_tmgi()).expect("build"),
+            build_mcast_session_activation_request(
+                &test_tmgi(),
+                activation_transfer(&test_tmgi()).expect("transfer")
+            )
+            .expect("build"),
             ACTIVATION_REQUEST
         );
         assert_eq!(
@@ -1265,7 +1301,11 @@ pub(crate) mod tests {
             );
         }
         // A request is not an outcome; truncations do not decode.
-        let request = build_mcast_session_activation_request(&test_tmgi()).expect("build");
+        let request = build_mcast_session_activation_request(
+            &test_tmgi(),
+            activation_transfer(&test_tmgi()).expect("transfer"),
+        )
+        .expect("build");
         assert_eq!(crate::ngap_asn1::extract_mbs_session_id(&request), None);
         for len in 0..response.len() {
             assert_eq!(

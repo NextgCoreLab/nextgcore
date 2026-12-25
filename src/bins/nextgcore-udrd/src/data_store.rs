@@ -1653,15 +1653,73 @@ pub fn notify_influence_data_change(res_uri: &str, change: DocChange<'_>) {
     }
 }
 
-/// TS 29.519 `PolicyDataChangeNotification` to `/policy-data/subs-to-notify`
-/// subscribers whose `monitoredResourceUris` cover the changed resource (#87).
+/// A resource of the policy data that a [`notify_policy_data_change`] is about.
+#[derive(Debug, Clone, Copy)]
+pub enum PolicyResource<'a> {
+    /// `ues/{ueId}/am-data`
+    Am(&'a str),
+    /// `ues/{ueId}/ue-policy-set`
+    UePolicySet(&'a str),
+    /// `ues/{ueId}/sm-data`
+    Sm(&'a str),
+    /// `ues/{ueId}/sm-data/{usageMonId}`
+    UsageMon(&'a str, &'a str),
+    /// `plmns/{plmnId}/ue-policy-set`, with the digits of the MCC and the MNC
+    PlmnUePolicySet(&'a str),
+    /// `sponsor-connectivity-data/{sponsorId}`
+    Sponsor(&'a str),
+    /// `bdt-data/{bdtReferenceId}`
+    Bdt(&'a str),
+}
+
+impl PolicyResource<'_> {
+    pub fn path(&self) -> String {
+        let below = match self {
+            Self::Am(ue) => format!("ues/{ue}/am-data"),
+            Self::UePolicySet(ue) => format!("ues/{ue}/ue-policy-set"),
+            Self::Sm(ue) => format!("ues/{ue}/sm-data"),
+            Self::UsageMon(ue, id) => format!("ues/{ue}/sm-data/{id}"),
+            Self::PlmnUePolicySet(plmn) => format!("plmns/{plmn}/ue-policy-set"),
+            Self::Sponsor(id) => format!("sponsor-connectivity-data/{id}"),
+            Self::Bdt(id) => format!("bdt-data/{id}"),
+        };
+        format!("/nudr-dr/v2/policy-data/{below}")
+    }
+
+    /// The members of a `PolicyDataChangeNotification` (TS 29.519 §5.4.2.11) that say which
+    /// resource it is, and the one that has its document.
+    fn members(&self, doc: &Value) -> Value {
+        match self {
+            Self::Am(ue) => serde_json::json!({"ueId": ue, "amPolicyData": doc}),
+            Self::UePolicySet(ue) => serde_json::json!({"ueId": ue, "uePolicySet": doc}),
+            Self::Sm(ue) => serde_json::json!({"ueId": ue, "smPolicyData": doc}),
+            Self::UsageMon(ue, id) => {
+                serde_json::json!({"ueId": ue, "usageMonId": id, "usageMonData": doc})
+            }
+            Self::PlmnUePolicySet(plmn) => {
+                let (mcc, mnc) = plmn.split_at_checked(3).unwrap_or((plmn, ""));
+                serde_json::json!({"plmnId": {"mcc": mcc, "mnc": mnc}, "plmnUePolicySet": doc})
+            }
+            // The capital letter is that of the specification (NOTE 4).
+            Self::Sponsor(id) => {
+                serde_json::json!({"sponsorId": id, "SponsorConnectivityData": doc})
+            }
+            Self::Bdt(id) => serde_json::json!({"bdtRefId": id, "bdtData": doc}),
+        }
+    }
+}
+
+/// Tell the `/policy-data/subs-to-notify` subscribers whose `monitoredResourceUris` cover
+/// `resource` of its new document, or with `None` of its deletion (#87, #2966).
 ///
-/// Distinct from [`notify_subscription_data_change`]: that one serves
-/// `/subscription-data/subs-to-notify` subscribers with a `DataChangeNotify`,
-/// and a PCF that subscribed to policy changes is not on that list. The payload
-/// carries the changed document inline, because TS 29.519's notification is
-/// defined to let a consumer refresh without a second GET.
-pub fn notify_policy_data_change(ue_id: &str, changed_path: &str, doc: Option<&Value>) {
+/// The body is an array with one `PolicyDataChangeNotification` (TS 29.519 §5.3.2). A
+/// deletion is told with `delResources` alone: `ueId` and the other identifiers "shall only
+/// be present" with the document (§5.4.2.11).
+///
+/// Distinct from [`notify_subscription_data_change`], which serves the subscribers of
+/// `/subscription-data/subs-to-notify` with a `DataChangeNotify`.
+pub fn notify_policy_data_change(resource: PolicyResource<'_>, doc: Option<&Value>) {
+    let changed_path = resource.path();
     let subs = live_subs(SubKind::PolicyData, |s| {
         s.body
             .get("monitoredResourceUris")
@@ -1669,27 +1727,18 @@ pub fn notify_policy_data_change(ue_id: &str, changed_path: &str, doc: Option<&V
             .is_some_and(|uris| {
                 uris.iter()
                     .filter_map(Value::as_str)
-                    .any(|u| uri_covers(u, changed_path))
+                    .any(|u| uri_covers(u, &changed_path))
             })
     });
     for sub in subs {
-        let mut payload = serde_json::Map::new();
-        // `ueId` is the correlator the consumer keys on; the report id is the
-        // changed resource so a subscriber watching several can tell them apart.
-        payload.insert("ueId".to_string(), Value::String(ue_id.to_string()));
-        payload.insert(
-            "reportId".to_string(),
-            Value::String(changed_path.to_string()),
-        );
-        if let Some(d) = doc {
-            payload.insert("policyDataSubset".to_string(), d.clone());
-        } else {
-            payload.insert(
-                "delResources".to_string(),
-                serde_json::json!([changed_path]),
-            );
+        let mut item = match doc {
+            Some(doc) => resource.members(doc),
+            None => serde_json::json!({"delResources": [changed_path]}),
+        };
+        if let Some(id) = sub.body.get("notifId") {
+            item["notifId"] = id.clone();
         }
-        notify_queue::tell(&sub, changed_path, Value::Object(payload));
+        notify_queue::tell(&sub, &changed_path, Value::Array(vec![item]));
     }
 }
 

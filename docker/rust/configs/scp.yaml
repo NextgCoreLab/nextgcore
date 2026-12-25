@@ -48,7 +48,7 @@ scp:
   # request_timeout: 10
   #
   # Proxy cache bounds (defaults 4096 entries / 3600s TTL). Bound the
-  # peer-influenced binding / discovery / client caches (TS 33.522 §4.2.3.3).
+  # peer-influenced discovery / client / circuit-breaker caches (TS 33.522 §4.2.3.3).
   # max_cache_entries: 4096
   # cache_ttl: 3600
   #
@@ -60,3 +60,19 @@ scp:
   # never after a timeout, which could have been delivered already. Set to 1 to
   # disable reselection entirely.
   # max_producer_attempts: 3
+  #
+  # The PLMNs of this SCP and the SEPP. A target in another PLMN is reached through the
+  # SEPP, and not at all without one (TS 29.500 §6.1.4.3.3). Without plmn_ids, the PLMN
+  # in fqdn is used if there is one.
+  # plmn_ids:
+  #   - { mcc: "999", mnc: "70" }
+  # sepp_uri: https://sepp.5gc.mnc070.mcc999.3gppnetwork.org
+  #
+  # Further SCPs (TS 29.500 §6.10.2.3) and the targets that are reached through them.
+  # An entry without domains has all other targets. Only that one can also do the
+  # discovery and selection in place of this SCP.
+  # next_hop_scps:
+  #   - uri: https://scp2.example.org
+  #     domains: [region2.example.org]
+  #   - uri: https://scp3.example.org
+  #     delegate_discovery: true

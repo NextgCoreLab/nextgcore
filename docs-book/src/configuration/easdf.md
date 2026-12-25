@@ -29,7 +29,7 @@ edge DNS resolution over two transports:
 - **Report:** `DnsContextNotification` to `notifyUri`. `dnsRuleId` is in it only when it is a number, as the type there is Uint32. An SMF that answers `404 DNS_CONTEXT_NOT_FOUND` has the context removed.
 
 The body of earlier releases, with `supi`, `pduSessionId` and `dnsHandlingRules`, is still accepted
-and answered as before. smfd sends it. The member `supi` tells the two apart.
+for one release and answered as before. An smfd from before #3326 sends it. The member `supi` tells the two apart.
 
 ## Baseline DNS patterns of TS 29.556 (#3331)
 
