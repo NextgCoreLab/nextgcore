@@ -178,9 +178,11 @@ pub struct SbiClientConfig {
     pub host: String,
     /// Target port
     pub port: u16,
-    /// Connection timeout
+    /// The longest the TCP connect may take, and then again the TLS handshake.
     pub connect_timeout: Duration,
-    /// Request timeout
+    /// The longest one request may take, from the wait for a connection to the end
+    /// of the answer, redirects that are followed included (#2920). A request sent
+    /// to another producer, or again by the [`RetryPolicy`], starts anew.
     pub request_timeout: Duration,
     /// Skip TLS verification (for testing)
     pub insecure_skip_verify: bool,
@@ -337,6 +339,32 @@ impl ConnectionState {
     }
 }
 
+/// One slot of the pool. Its lock is held while the slot is dialled, so requests
+/// that need the same connection wait for one attempt.
+#[derive(Default)]
+struct PoolSlot {
+    connection: Option<ConnectionState>,
+    /// When the last attempt failed, and how. The requests that waited for that
+    /// attempt fail with it instead of each making its own (#2920).
+    failed: Option<(Instant, SbiError)>,
+}
+
+impl PoolSlot {
+    fn usable(&self) -> Option<&ConnectionState> {
+        self.connection.as_ref().filter(|c| c.is_usable())
+    }
+}
+
+/// A failed attempt to connect, for another request that waited for it. Nothing was
+/// sent in either case.
+fn same_failure(error: &SbiError) -> SbiError {
+    match error {
+        SbiError::ConnectionError(reason) => SbiError::ConnectionError(reason.clone()),
+        SbiError::TlsError(reason) => SbiError::TlsError(reason.clone()),
+        other => SbiError::ConnectionError(other.to_string()),
+    }
+}
+
 /// Distrusts the connection a request is on unless [`InFlight::answered`] is
 /// called: also when the caller gives up first and drops the request (#2910).
 struct InFlight {
@@ -371,7 +399,7 @@ pub struct SbiClient {
     /// Pool of lazily-initialized HTTP/2 connections. Each slot is an
     /// independent multiplexed connection; requests round-robin across slots so
     /// a (re)connect on one slot does not block requests routed to others.
-    pool: Arc<Vec<Mutex<Option<ConnectionState>>>>,
+    pool: Arc<Vec<Mutex<PoolSlot>>>,
     /// Round-robin cursor for slot selection.
     next_slot: Arc<AtomicUsize>,
     /// OAuth2 client for automatic token attachment
@@ -493,7 +521,7 @@ impl SbiClient {
     /// Create a new SBI client
     pub fn new(config: SbiClientConfig) -> Self {
         let pool_size = config.pool_size.max(1);
-        let pool = (0..pool_size).map(|_| Mutex::new(None)).collect();
+        let pool = (0..pool_size).map(|_| Mutex::default()).collect();
         Self {
             config,
             pool: Arc::new(pool),
@@ -871,41 +899,74 @@ impl SbiClient {
     /// it is still usable, and otherwise (re)connects that slot. Only the
     /// chosen slot's mutex is held across the connect, so concurrent requests
     /// routed to other slots are not blocked during connection establishment.
-    async fn get_connection(&self) -> SbiResult<(usize, ConnectionState)> {
-        let slot = self.next_slot.fetch_add(1, Ordering::Relaxed) % self.pool.len();
-        let mut conn_guard = self.pool[slot].lock().await;
-
-        if let Some(ref state) = *conn_guard {
-            if state.is_usable() {
-                return Ok((slot, state.clone()));
-            }
-        }
-
-        // Slot empty or its connection is no longer usable — (re)connect it.
-        let connection = self.redial_slot_locked(&mut conn_guard).await?;
-        Ok((slot, connection))
-    }
-
-    /// Dial a fresh connection into an already-locked pool slot.
-    async fn redial_slot_locked(
+    async fn get_connection(
         &self,
-        conn_guard: &mut Option<ConnectionState>,
-    ) -> SbiResult<ConnectionState> {
-        let connection = self.connect().await?;
-        *conn_guard = Some(connection.clone());
-        Ok(connection)
+        deadline: tokio::time::Instant,
+    ) -> SbiResult<(usize, ConnectionState)> {
+        let slot = self.next_slot.fetch_add(1, Ordering::Relaxed) % self.pool.len();
+        Ok((slot, self.connection_of_slot(slot, deadline).await?))
     }
 
-    /// Replace pool slot `slot`'s connection with a fresh one, unless another
-    /// request already did so (it is usable again).
-    async fn redial_slot(&self, slot: usize) -> SbiResult<ConnectionState> {
-        let mut conn_guard = self.pool[slot].lock().await;
-        if let Some(ref state) = *conn_guard {
-            if state.is_usable() {
-                return Ok(state.clone());
+    /// The usable connection of pool slot `slot`, dialled when it has none.
+    ///
+    /// #2920: a request that waited while another one dialled shares the outcome,
+    /// also a failure, so many requests to a dead peer fail together and not one
+    /// connect time-out after the other. A request that comes after the failure
+    /// makes its own attempt, so a peer that is back is used at once.
+    async fn connection_of_slot(
+        &self,
+        slot: usize,
+        deadline: tokio::time::Instant,
+    ) -> SbiResult<ConnectionState> {
+        let since = Instant::now();
+        self.before(deadline, async {
+            let mut pooled = self.pool[slot].lock().await;
+            if let Some(connection) = pooled.usable() {
+                return Ok(connection.clone());
             }
-        }
-        self.redial_slot_locked(&mut conn_guard).await
+            if let Some((at, error)) = &pooled.failed {
+                if *at >= since {
+                    return Err(same_failure(error));
+                }
+            }
+            match self.connect().await {
+                Ok(connection) => {
+                    *pooled = PoolSlot {
+                        connection: Some(connection.clone()),
+                        failed: None,
+                    };
+                    Ok(connection)
+                }
+                Err(error) => {
+                    pooled.failed = Some((Instant::now(), same_failure(&error)));
+                    Err(error)
+                }
+            }
+        })
+        .await
+    }
+
+    /// When a request sent now is given up. Sent to another producer, or again by the
+    /// [`RetryPolicy`], it starts anew.
+    fn request_deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.config.request_timeout
+    }
+
+    /// `connecting`, given up at `deadline`. Nothing was sent by then, so that is a
+    /// connection error and not [`SbiError::Timeout`] (#664, #2920).
+    async fn before(
+        &self,
+        deadline: tokio::time::Instant,
+        connecting: impl std::future::Future<Output = SbiResult<ConnectionState>>,
+    ) -> SbiResult<ConnectionState> {
+        tokio::time::timeout_at(deadline, connecting)
+            .await
+            .unwrap_or_else(|_| {
+                Err(SbiError::ConnectionError(format!(
+                    "no connection within the request timeout of {:?}",
+                    self.config.request_timeout
+                )))
+            })
     }
 
     /// Send an SBI request and receive a response.
@@ -1351,7 +1412,8 @@ impl SbiClient {
             // rather than reusing a connection to the overloaded producer.
             Some(target) => {
                 self.prepare_request(&mut request).await?;
-                self.send_once(&request, Some(&target)).await
+                self.send_once(&request, Some(&target), self.request_deadline())
+                    .await
             }
             None if self.retry.max_attempts <= 1 => {
                 // Fast path: a single attempt, no retry loop, no request clone.
@@ -1596,8 +1658,11 @@ impl SbiClient {
         // First attempt uses the pooled connection (target = None).
         let mut target: Option<ConnectTarget> = None;
         let mut redirects_left = MAX_REDIRECTS;
+        // #2920: one deadline for the wait for a connection, the answer and any
+        // redirect that is followed.
+        let deadline = self.request_deadline();
         loop {
-            let response = self.send_once(&request, target.as_ref()).await?;
+            let response = self.send_once(&request, target.as_ref(), deadline).await?;
 
             // sbi-04: follow a 307/308 redirect when a budget remains.
             if self.follow_redirects && matches!(response.status, 307 | 308) {
@@ -1666,17 +1731,18 @@ impl SbiClient {
         &self,
         request: &SbiRequest,
         target: Option<&ConnectTarget>,
+        deadline: tokio::time::Instant,
     ) -> SbiResult<SbiResponse> {
         let (pooled_slot, connection) = match target {
             None => {
-                let (slot, connection) = self.get_connection().await?;
+                let (slot, connection) = self.get_connection(deadline).await?;
                 (Some(slot), connection)
             }
-            Some(t) => (None, self.connect_to(t).await?),
+            Some(t) => (None, self.before(deadline, self.connect_to(t)).await?),
         };
         let mut in_flight = InFlight::on(&connection);
         let result = self
-            .send_on(request, pooled_slot, connection, &mut in_flight)
+            .send_on(request, pooled_slot, connection, &mut in_flight, deadline)
             .await;
         // #664: a pooled connection whose request timed out, or that failed
         // mid-request, is not trusted again. `is_ready()` stays true for a peer
@@ -1697,9 +1763,9 @@ impl SbiClient {
         drop(in_flight);
         if let Some(slot) = pooled_slot {
             // Only the connection that failed: another request may have redialled.
-            let mut conn_guard = self.pool[slot].lock().await;
-            if conn_guard.as_ref().is_some_and(|c| !c.is_usable()) {
-                *conn_guard = None;
+            let mut pooled = self.pool[slot].lock().await;
+            if pooled.usable().is_none() {
+                pooled.connection = None;
             }
         }
         result
@@ -1712,6 +1778,7 @@ impl SbiClient {
         pooled_slot: Option<usize>,
         mut connection: ConnectionState,
         in_flight: &mut InFlight,
+        deadline: tokio::time::Instant,
     ) -> SbiResult<SbiResponse> {
         #[cfg(test)]
         if pooled_slot.is_some() {
@@ -1832,7 +1899,6 @@ impl SbiClient {
         // methods (POST/PATCH) correct. A request that was handed to the
         // connection and then failed is NOT retried here — that is the
         // sbi-05 RetryPolicy's call, as before.
-        let deadline = tokio::time::Instant::now() + self.config.request_timeout;
         let first =
             tokio::time::timeout_at(deadline, connection.sender.try_send_request(http_request))
                 .await
@@ -1846,7 +1912,7 @@ impl SbiClient {
                          was sent; redialling slot {slot} and sending once",
                         self.config.base_uri()
                     );
-                    connection = self.redial_slot(slot).await?;
+                    connection = self.connection_of_slot(slot, deadline).await?;
                     *in_flight = InFlight::on(&connection);
                     tokio::time::timeout_at(deadline, connection.sender.send_request(unsent))
                         .await
@@ -2009,8 +2075,7 @@ impl SbiClient {
     /// Close all pooled connections.
     pub async fn close(&self) {
         for slot in self.pool.iter() {
-            let mut conn_guard = slot.lock().await;
-            *conn_guard = None;
+            slot.lock().await.connection = None;
         }
     }
 }
@@ -2360,7 +2425,10 @@ mod tests {
                         .expect("the request ends by itself");
                 assert!(matches!(answer, Err(SbiError::Timeout)), "{answer:?}");
                 assert_eq!(seen.load(Ordering::SeqCst), 1, "sent once");
-                assert!(client.pool[0].lock().await.is_none(), "connection dropped");
+                assert!(
+                    client.pool[0].lock().await.connection.is_none(),
+                    "connection dropped"
+                );
             }
         }
     }
@@ -2393,6 +2461,143 @@ mod tests {
         // A connection that answers is kept.
         client.get("/nx-test/v1/x").await.expect("answered");
         assert_eq!(connections.load(Ordering::SeqCst), 2);
+    }
+
+    /// A peer that accepts TCP connections and never answers a TLS handshake, as one
+    /// that drops SYNs looks to `connect_timeout`; and how many it accepted.
+    async fn silent_tls_peer() -> (u16, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+        (port, accepted)
+    }
+
+    fn silent_tls_config(port: u16) -> SbiClientConfig {
+        let mut config = SbiClientConfig::new("127.0.0.1", port).with_https();
+        config.insecure_skip_verify = true;
+        config
+    }
+
+    /// #2920: many requests at once to a peer that does not answer all fail when the
+    /// attempt they wait for fails, not one connect time-out after the other.
+    #[tokio::test]
+    async fn requests_that_wait_for_one_attempt_fail_with_it_2920() {
+        let (port, accepted) = silent_tls_peer().await;
+        let client = Arc::new(SbiClient::new(
+            silent_tls_config(port).with_connect_timeout(Duration::from_secs(1)),
+        ));
+        let started = Instant::now();
+        let requests: Vec<_> = (0..100)
+            .map(|_| {
+                let client = client.clone();
+                tokio::spawn(async move { client.get("/nx-test/v1/x").await })
+            })
+            .collect();
+        for request in requests {
+            let answer = request.await.expect("no panic");
+            assert!(
+                matches!(answer, Err(SbiError::ConnectionError(_))),
+                "{answer:?}"
+            );
+        }
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(1900), "took {took:?}");
+        assert_eq!(accepted.load(Ordering::SeqCst), DEFAULT_POOL_SIZE);
+
+        // One that comes later makes its own attempt.
+        client.get("/nx-test/v1/x").await.expect_err("still silent");
+        assert_eq!(accepted.load(Ordering::SeqCst), DEFAULT_POOL_SIZE + 1);
+    }
+
+    /// #2920: a peer that is back is used by the next request.
+    #[tokio::test]
+    async fn a_peer_that_is_back_is_used_at_once_2920() {
+        let port = crate::test_support::free_port();
+        let client = SbiClient::new(SbiClientConfig::new("127.0.0.1", port).with_pool_size(1));
+        let answer = client.get("/nx-test/v1/x").await;
+        assert!(
+            matches!(answer, Err(SbiError::ConnectionError(_))),
+            "{answer:?}"
+        );
+        let server = crate::server::SbiServer::new(crate::server::SbiServerConfig::new(
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        ));
+        server
+            .start(|_req: SbiRequest| async { SbiResponse::with_status(204) })
+            .await
+            .expect("the port is free");
+        assert_eq!(client.get("/nx-test/v1/x").await.expect("back").status, 204);
+        server.stop().await.expect("stop");
+    }
+
+    /// #2920: `request_timeout` covers the wait for a connection. The request was
+    /// never sent, so the error is a connection error, which may be sent elsewhere.
+    #[tokio::test]
+    async fn the_request_timeout_covers_the_connection_2920() {
+        let (port, _) = silent_tls_peer().await;
+        let client = SbiClient::new(
+            silent_tls_config(port)
+                .with_connect_timeout(Duration::from_secs(30))
+                .with_request_timeout(Duration::from_millis(300)),
+        );
+        let answer = tokio::time::timeout(Duration::from_secs(10), client.get("/nx-test/v1/x"))
+            .await
+            .expect("the request ends by itself");
+        assert!(
+            matches!(answer, Err(SbiError::ConnectionError(_))),
+            "{answer:?}"
+        );
+    }
+
+    /// #2920: a redirect that is followed has what is left of the same time.
+    #[tokio::test]
+    async fn a_followed_redirect_shares_the_deadline_2920() {
+        let served = Arc::new(AtomicUsize::new(0));
+        let moved_to = Arc::new(std::sync::OnceLock::new());
+        let (count, location) = (served.clone(), moved_to.clone());
+        let (server, addr) =
+            crate::test_support::sbi_server_on_free_port(move |req: SbiRequest| {
+                count.fetch_add(1, Ordering::SeqCst);
+                let location = location.get().cloned().unwrap_or_default();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    if req.header.uri.contains("moved") {
+                        return SbiResponse::with_status(204);
+                    }
+                    SbiResponse::with_status(307).with_header("Location", location)
+                }
+            })
+            .await;
+        moved_to
+            .set(format!("http://127.0.0.1:{}/nx-test/v1/moved", addr.port()))
+            .expect("set once");
+        let get = |millis| async move {
+            SbiClient::new(
+                SbiClientConfig::new("127.0.0.1", addr.port())
+                    .with_request_timeout(Duration::from_millis(millis)),
+            )
+            .get("/nx-test/v1/x")
+            .await
+        };
+        let answer = get(1000).await;
+        assert!(matches!(answer, Err(SbiError::Timeout)), "{answer:?}");
+        assert_eq!(
+            served.load(Ordering::SeqCst),
+            2,
+            "the redirect was followed"
+        );
+        assert_eq!(get(10_000).await.expect("in time").status, 204);
+        server.stop().await.expect("stop");
     }
 
     /// #2910: a late failure on a replaced connection leaves the new one alone.
@@ -2955,7 +3160,7 @@ mod tests {
             "no resend after a request timeout"
         );
         assert!(
-            client.pool[0].lock().await.is_none(),
+            client.pool[0].lock().await.connection.is_none(),
             "the connection whose request timed out is dropped, so the next request redials"
         );
 
@@ -5302,7 +5507,11 @@ mod tests {
                 let pool = client.pool.clone();
                 async move {
                     let slot = pool[0].lock().await;
-                    (!slot.as_ref().is_some_and(|s| s.sender.is_ready())).then_some(())
+                    (!slot
+                        .connection
+                        .as_ref()
+                        .is_some_and(|s| s.sender.is_ready()))
+                    .then_some(())
                 }
             },
         )
@@ -5350,7 +5559,10 @@ mod tests {
 
         {
             let slot = client.pool[0].lock().await;
-            let state = slot.as_ref().expect("the slot holds a connection");
+            let state = slot
+                .connection
+                .as_ref()
+                .expect("the slot holds a connection");
             assert!(
                 state.sender.is_ready(),
                 "the idle connection is still usable"
