@@ -645,6 +645,17 @@ async fn the_requests_follow_the_connection() {
         ..asks(47, CELL)
     };
     assert_eq!(controls(&mut ngap, ue).await, [again]);
+
+    // Back by N2, with nothing new to ask for.
+    ngap.handover_target_assoc.insert(ue, (target, 48));
+    ngap.handle_handover_notify(target, &handover_notify_pdu(ue, 48))
+        .await
+        .expect("handled");
+    let again = Control {
+        association: target,
+        ..asks(48, CELL)
+    };
+    assert_eq!(controls(&mut ngap, ue).await, [again]);
     unsubscribe(&id).await;
     controls(&mut ngap, ue).await;
     ngap.forget_ue(ue);
