@@ -1074,6 +1074,11 @@ impl SbiClient {
         let priority = crate::message_priority::stated_priority(&request.http)
             .unwrap_or(crate::message_priority::DEFAULT_PRIORITY);
 
+        // #2917: an answer of the NRF to these can carry a new heart-beat time.
+        let nf_update = (matches!(request.header.method.as_str(), "PUT" | "PATCH")
+            && request.header.uri.contains("/nnrf-nfm/v1/nf-instances/"))
+        .then(|| request.header.uri.clone());
+
         // Pick a target: the primary, or an alternate when the primary is under a
         // live OCI. One decision per request: a second draw would shed more than
         // the producer asked for (#2923).
@@ -1243,6 +1248,9 @@ impl SbiClient {
         // OCI can ride on ANY response (§6.4.3.2), and a producer signals recovery
         // by sending metric 0 — which only lands if success responses are read too.
         if let Ok(response) = &result {
+            if let Some(uri) = &nf_update {
+                crate::heartbeat::note_heartbeat_timer(uri, response);
+            }
             self.record_overload_and_binding(&target_key, response);
         }
         result
