@@ -737,7 +737,7 @@ scp:
         std::fs::write(&path, "scp:\n  sepp_uri: https://sepp\n").unwrap();
         assert!(load().expect("a file").section().sepp_uri.is_some());
         std::fs::write(&path, "scp:\n  plmn_ids: 999\n").unwrap();
-        let error = load().err().expect("malformed");
+        let error = load().expect_err("malformed");
         assert!(error.to_string().contains("scp.yaml"), "{error}");
     }
 
