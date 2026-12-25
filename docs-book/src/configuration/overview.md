@@ -104,6 +104,7 @@ the table does not give it a meaning, is logged and the default is used.
 | `NEXTGCORE_SBI_IDLE_TIMEOUT_SECS` | `600` | A connection without a request for this long is closed with a GOAWAY; `0`: never |
 | `NEXTGCORE_SBI_MAX_CONNECTIONS` | `4096` | Most connections one listener holds. All listeners of the process together hold no more than half of the file descriptors that were free when the first one started (Linux) |
 | `NEXTGCORE_SBI_MAX_CONNECTIONS_PER_PEER` | half of the limit in force | Most connections one listener holds from one IP address, so that one peer cannot take them all. An SCP, a service mesh or a NAT brings many NFs from one address: raise it there if `nextgcore_sbi_connections_refused_total{reason="peer"}` grows. `0` means the default |
+| `NEXTGCORE_SBI_TLS_RELOAD_SECS` | `60` | How often a listener looks whether its certificate, key or client CA files changed, see [below](#renewed-certificates). `0`: never, new files need a restart |
 | `NEXTGCORE_SBI_OAUTH2_STANDARD_PATHS` | not set | Where an NF asks the NRF for access tokens. Not set: at `/oauth2/token` (TS 29.510 §6.3); if the NRF answers `404` there, at `/nnrf-oauth2/v1/access-token`, which nextgcore's NRF had before, and only there for the next 10 minutes. No other answer moves the request. `true`: only `/oauth2/token`. `false`: only the old URI. Any other value is not used, with a WARN. The NRF's token keys are read at `/nnrf-oauth2/v1/jwks` in every case. |
 | `NEXTGCORE_SBI_KEY_MAX_AGE_SECS` | `3600` | How old the NRF's token keys may get **while the NRF cannot be reached**; normally they are fetched again every 5 minutes, and a fetch that succeeds replaces them at once. The cost: a key the NRF withdraws while an NF cannot reach it is accepted by that NF until this age. `0` is the strict setting: no key is ever used past those 5 minutes, so an NRF outage of 5 minutes stops every NF that checks tokens. It does not mean "no limit" |
 
@@ -113,6 +114,18 @@ which the shipped manifests use, still succeeds then, because the system complet
 before the NF closes it.
 That also means that such a probe does not show whether the NF still serves: set an alarm on
 `nextgcore_sbi_connections_refused_total`.
+
+### Renewed certificates
+
+An NF uses renewed certificate files without a restart. An SBI listener, the N32 listener of the SEPP
+included, reads its certificate, key and client CA files again when one of them changed, and uses them
+for the connections that come after; open connections go on. To dial a peer, an NF reads its files for
+each new connection anyway. Files that make no working pair (one is not written yet, or the key belongs
+to another certificate) are logged as an error, and the listener goes on with what it had until they
+change again. To change a CA, first give every NF a file with the old and the new CA.
+`nextgcore_sbi_certificate_not_after_seconds` is the end of validity of the certificate in use: an alarm
+on it finds a renewal that did not arrive. In Kubernetes mount the Secret as a directory: a file mounted
+with `subPath` is never updated.
 
 ### Durable state snapshots
 
