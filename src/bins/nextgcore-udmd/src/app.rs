@@ -2776,7 +2776,8 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
     sub.implicit = lifetime.implicit;
     sub.expiry = lifetime.expiry;
     let subscription_id = sub.id.clone();
-    {
+    let of_the_udr = crate::sdm_udr::monitors_provisioned_data(&sub);
+    let dropped = {
         // #1836: stored and written to the state file before the 201, so a
         // restart after the answer still serves it; neither, or both.
         let held = crate::sdm_udr::state_lock().await;
@@ -2808,13 +2809,40 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
                 "the SDM subscription could not be stored",
             );
         }
-        crate::sdm_udr::note_dropped(&dropped);
-        for other in dropped.iter().filter(|d| d.supi != supi) {
-            crate::sdm_udr::spawn_reconcile(&other.supi);
+        dropped
+    };
+    // #1775: a subscription to provisioned data needs this UDM's leg at the UDR, and it is
+    // there before the 201: no change after the 201 is missed then. This UDM knows the
+    // changes of the UE's contexts itself, whatever the UDR answers.
+    if !of_the_udr {
+        crate::sdm_udr::spawn_reconcile(supi);
+    } else if !crate::sdm_udr::leg_is_made(supi).await {
+        log::error!("SDM subscription refused: the UDR does not tell its changes");
+        let held = crate::sdm_udr::state_lock().await;
+        if let Ok(context) = udm_self().read() {
+            context.sdm_subscription_remove(&subscription_id);
+            for back in &dropped {
+                context.sdm_subscription_insert(back.clone());
+            }
         }
+        let mut recs = vec![crate::sdm_udr::Rec::Sub(&subscription_id)];
+        recs.extend(dropped.iter().map(|d| crate::sdm_udr::Rec::Sub(&d.id)));
+        if let Err(e) = crate::sdm_udr::persist_locked(&held, &recs).await {
+            log::error!("refused SDM subscription not removed from the state file: {e}");
+        }
+        drop(held);
+        // A leg that comes too late is of no use.
+        crate::sdm_udr::spawn_reconcile(supi);
+        return send_problem(
+            503,
+            "SERVICE_UNAVAILABLE",
+            "the UDR does not report changes of the data at present",
+        );
     }
-    // #1775: a subscription to provisioned data needs this UDM's leg at the UDR.
-    crate::sdm_udr::spawn_reconcile(supi);
+    crate::sdm_udr::note_dropped(&dropped);
+    for other in dropped.iter().filter(|d| d.supi != supi) {
+        crate::sdm_udr::spawn_reconcile(&other.supi);
+    }
 
     let mut created = serde_json::json!({
         "subscriptionId": subscription_id,
@@ -6176,6 +6204,8 @@ mod tests {
             &built[built.find("/namf-callback").expect("path")..]
         );
 
+        // No address for the UDR to call, so it is not asked.
+        crate::ee_amf::set_notify_base(None);
         let request = SbiRequest {
             header: SbiHeader::with_method_uri(
                 "POST",
@@ -6258,6 +6288,8 @@ mod tests {
         use nextgcore_sbi::message::{SbiHeader, SbiHttpMessage, SbiRequest};
 
         udm_context_init(64, 64);
+        // No address for the UDR to call, so it is not asked.
+        crate::ee_amf::set_notify_base(None);
         let supi = "imsi-udmd07-0001";
 
         let request = SbiRequest {
