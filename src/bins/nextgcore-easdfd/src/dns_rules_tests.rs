@@ -116,12 +116,7 @@ fn a_rule_that_is_not_served_is_refused_3326() {
     let not_implemented = [
         action(json!({ "applyAction": "SEND_ANOTHER_DNS_QUERY" })),
         action(json!({ "applyAction": "SOMETHING_NEW" })),
-        action(
-            json!({ "applyAction": "FORWARD", "fwdParas": { "ecsOptionInfo": {
-            "baseDnsAitId": { "baseDnsPatternUri": "http://a/b", "aitId": "1" } } } }),
-        ),
         json!({ "dnsMsgId": "7", "actionList": { "a": { "applyAction": "REPORT" } } }),
-        with("baseDnsQueryMdtList", json!([])),
         with(
             "dnsQueryMdtList",
             json!({ "m": { "mdtId": "m", "sourceIpv4Addr": "10.45.0.3" } }),

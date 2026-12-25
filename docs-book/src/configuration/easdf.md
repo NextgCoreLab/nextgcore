@@ -3,7 +3,8 @@
 The EASDF (Edge Application Server Discovery Function, `nextgcore-easdfd`) performs DNS handling
 for Edge Computing per TS 23.501 §6.2.31 and TS 23.548 §6.2.3.2. It registers with the NRF as
 `nfType: EASDF` and serves two services — `neasdf-dnscontext` (the per-PDU-session DNS context an
-SMF creates, TS 29.556) and `neasdf-baselinednspattern` (the EASDF-wide fallback patterns) — plus
+SMF creates, TS 29.556) and `neasdf-baselinednspattern` (templates and DNS servers for the rules of many sessions, and the EASDF-wide
+fallback patterns) — plus
 edge DNS resolution over two transports:
 
 - **over SBI**: `GET /neasdf-dnscontext/v1/dns-queries?fqdn=<name>[&dns-context-id=<id>]`, always
@@ -20,15 +21,30 @@ edge DNS resolution over two transports:
 - **Templates:** `fqdnPatternList` (`regex`, or a `stringMatchingRule` with every operator), and for responses also `easIpv4AddrRanges` and `easIpv6PrefixRanges`. An answer from the EAS map or a baseline pattern counts as a response.
 - **Actions:** `REPORT` (also `reportingOnceInd` and its reset), `FORWARD`, `RESPOND` and `DISCARD`. The servers of a `FORWARD` are asked one after the other and share 2 s. `REPORT` alone changes nothing for the UE.
 - **Held for the SMF:** `BUFFER`, with one-time rules (`dnsMsgId`) to end it. See [below](#dns-messages-that-wait-for-the-smf-3330).
-- **Refused with 501:** `SEND_ANOTHER_DNS_QUERY`, `REPORT` in a one-time rule, references to baseline DNS patterns, and `dnsServerSrcAddrList`.
+- **Refused with 501:** `SEND_ANOTHER_DNS_QUERY`, `REPORT` in a one-time rule, and `dnsServerSrcAddrList`.
 - **Client subnet (ECS, RFC 7871):** `ecsOption` of a `FORWARD` goes into the query to the DNS server, and the response report has the one of the response. See [below](#the-client-subnet-of-a-forwarded-query-3329).
-- **Limits:** 128 rules, 1024 FQDN patterns, 32 of them with a `regex`.
+- **Baseline DNS patterns:** templates, DNS servers and `ecsOption` can be references to a [pattern](#baseline-dns-patterns-of-ts-29556-3331).
+- **Limits:** 128 rules, 64 templates in a rule, 1024 FQDN patterns, 32 of them with a `regex`.
 - **Answer to the create:** `easdfIpv4Addr` and `easdfIpv6Addr`, the address of the DNS listener for the session's data network. A listener on a wildcard address has none: set `advertise_addresses`, else the answer has no address and there is a warning. With DNS over TLS also `dnsSecurityInfo`.
 - **Report:** `DnsContextNotification` to `notifyUri`. `dnsRuleId` is in it only when it is a number, as the type there is Uint32. An SMF that answers `404 DNS_CONTEXT_NOT_FOUND` has the context removed.
 
 The body of earlier releases, with `supi`, `pduSessionId` and `dnsHandlingRules`, is still accepted
-and answered as before. smfd sends it. The member `supi` tells the two apart. The baseline DNS
-patterns have a body of their own and not that of TS 29.556.
+and answered as before. smfd sends it. The member `supi` tells the two apart.
+
+## Baseline DNS patterns of TS 29.556 (#3331)
+
+`PUT`, `PATCH` and `DELETE` of
+`/neasdf-baselinednspattern/v1/base-dns-patterns/{smfId}/{smfImplementationSegmentPaths}`, with the
+bodies of `TS29556_Neasdf_BaselineDNSPattern.yaml` V19.4.0.
+
+- **The SMF chooses the URI.** `smfId` is `smfInstanceId=…`, `smfSetId=…` or `setId=…`. A verified SMF can use no other `smfInstanceId` than its own, and only the SMF that created a pattern can change or delete it, also when `smfId` is an SMF set.
+- **A pattern answers no query by itself.** The DNS rules of a context refer to its templates (`baseDnsQueryMdtList`, `baseDnsRspMdtList`) and to its DNS servers and ECS option (`baseDnsAitId`), by the URI with or without the API root.
+- **A change applies at once** to all rules that refer to the pattern. After a delete its templates match nothing, and a `FORWARD` that used its servers goes to the configured upstream.
+- **Refused with 400:** a reference to a pattern, template or AIT that is not there, with the causes `BASELINE_DNS_PATTERN_UNKNOWN`, `BASELINE_DNS_MDT_UNKNOWN` and `BASELINE_DNS_AIT_UNKNOWN`.
+- **Limits:** as many patterns as DNS contexts, and 128 templates and AITs in a pattern.
+
+The resource `…/baseline-dns-patterns` with `domainNames` and `easIpAddresses` is the one of earlier
+releases. It is kept for one more release. Its patterns answer every query that no rule fits.
 
 ## Off by default, twice over
 
@@ -187,10 +203,10 @@ The same precedence over SBI and over DNS, most specific first:
 
 1. **The querying session's own DNS handling rules**, when the query can be attributed to a session.
 2. **The static `eas_map`.**
-3. **The baseline DNS patterns** (`neasdf-baselinednspattern`).
+3. **The baseline DNS patterns of earlier releases** (`…/baseline-dns-patterns`).
 4. **The configured miss behaviour** — forward to `upstream`, or NXDOMAIN / `404 FQDN_NOT_FOUND`.
 
-Of several baseline patterns that match, a full name comes before a wildcard, and a longer wildcard
+Of several of these patterns that match, a full name comes before a wildcard, and a longer wildcard
 before a shorter one. Of equal ones the oldest answers. A pattern that only asks for a report is
 passed over. `PUT …/baseline-dns-patterns/{patternId}` replaces a pattern in one step: a query gets
 the old or the new answer, and the pattern keeps its age. Only the NF that created it may do so.

@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::data_network::DataNetwork;
 use crate::dns_buffer::{HeldMessages, DEFAULT_BUFFER_WAIT};
 use crate::dns_report::DEFAULT_REPORT_WAIT;
+use crate::dns_rules::base_patterns::BasePatterns;
 use crate::dns_rules::{Act, Handling, Refused, RuleSet};
 use crate::metrics;
 
@@ -468,6 +469,9 @@ pub struct EasdfContext {
     /// the fallback a query falls through to when no session context rule and no
     /// static EAS-map entry matched.
     baseline_patterns: RwLock<HashMap<String, BaselinePattern>>,
+    /// #3331: the baseline DNS patterns of TS 29.556, which only the DNS rules that refer to
+    /// them use.
+    base_patterns: BasePatterns,
     /// UE IP → the DNS contexts that claim it (#276, #3051), the index the UDP plane resolves
     /// through.
     ///
@@ -501,6 +505,7 @@ impl EasdfContext {
             miss_behavior: DnsMissBehavior::default(),
             max_dns_contexts: 0,
             baseline_patterns: RwLock::new(HashMap::new()),
+            base_patterns: BasePatterns::default(),
             ue_ip_index: RwLock::new(HashMap::new()),
             taken_over: Mutex::default(),
             report_wait: DEFAULT_REPORT_WAIT,
@@ -531,6 +536,7 @@ impl EasdfContext {
         if let Ok(mut patterns) = self.baseline_patterns.write() {
             patterns.clear();
         }
+        self.base_patterns.clear();
         if let Ok(mut index) = self.ue_ip_index.write() {
             index.clear();
         }
@@ -969,6 +975,11 @@ impl EasdfContext {
     /// Number of stored DNS contexts (NRF `/load` gauge source).
     pub fn dns_context_count(&self) -> usize {
         self.dns_contexts.read().map(|c| c.len()).unwrap_or(0)
+    }
+
+    /// The baseline DNS patterns of TS 29.556. At most as many as DNS contexts are stored.
+    pub fn base_patterns(&self) -> &BasePatterns {
+        &self.base_patterns
     }
 
     // ---- #114: Neasdf_BaselineDNSPattern -------------------------------------
