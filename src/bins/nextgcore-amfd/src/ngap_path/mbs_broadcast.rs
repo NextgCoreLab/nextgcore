@@ -1,6 +1,7 @@
 //! The NGAP task's half of the broadcast MBS sessions (#1796): it sends the
-//! BROADCAST SESSION SETUP / RELEASE REQUESTs [`crate::mbs_broadcast`] plans to
-//! the associations of the MBS service area, and feeds the gNBs' answers back.
+//! BROADCAST SESSION SETUP / MODIFICATION / RELEASE REQUESTs [`crate::mbs_broadcast`]
+//! plans to the associations of the MBS service area, and feeds the gNBs' answers back.
+//! And of the multicast ones (#2838): the requests of [`crate::mbs_transfer`].
 //!
 //! The SBI handler never sends on SCTP: it changes the shared state and this
 //! task's per-iteration pump ([`NgapServer::process_mbs_broadcast`]) does the
@@ -12,6 +13,7 @@ use anyhow::Result;
 
 use super::NgapServer;
 use crate::mbs_broadcast::{BroadcastOutcome, LiveGnb, RanNode};
+use crate::mbs_transfer::McastSent;
 
 impl NgapServer {
     /// Every connected gNB that completed NG Setup, with its Supported TA List.
@@ -48,6 +50,9 @@ impl NgapServer {
     /// context is held.
     pub(crate) async fn process_mbs_broadcast(&mut self) {
         let mcast = crate::context::amf_mcast();
+        for association_id in self.mbs_started_nodes.drain(..) {
+            mcast.broadcast_node_started(association_id);
+        }
         if !mcast.broadcast_has_work(Instant::now()) {
             return;
         }
@@ -82,8 +87,54 @@ impl NgapServer {
         crate::mbs_broadcast::dispatch_notifies(notifies);
     }
 
-    /// A gNB's BROADCAST SESSION SETUP RESPONSE / FAILURE (procedure 68) or
-    /// BROADCAST SESSION RELEASE RESPONSE (67), TS 38.413 §8.17.1 / §8.17.3.
+    /// Send the requests for multicast MBS sessions that wait, each to the connected nodes
+    /// of its list (TS 29.518 §5.7.2.2), and tell the SBI handler which got it.
+    pub(crate) async fn process_mbs_transfers(&mut self) {
+        let transfers = &crate::context::amf_mcast().transfers;
+        crate::mbs_transfer::dispatch(transfers.expired(Instant::now()));
+        let queued = transfers.take_queued();
+        if queued.is_empty() {
+            return;
+        }
+        let live = self.mbs_live_gnbs().await;
+        for (transfer, answer) in queued {
+            let mut done = McastSent::default();
+            let Some(pdu) = crate::mbs_transfer::build_request(&transfer) else {
+                let _ = answer.send(done);
+                continue;
+            };
+            for node in &transfer.nodes {
+                let to = live.iter().find(|l| l.node == *node);
+                let sent = match to.map(|l| l.association_id) {
+                    Some(association_id) => self
+                        .send_to_association(association_id, &pdu)
+                        .await
+                        .map(|()| association_id)
+                        .map_err(|e| e.to_string()),
+                    None => Err("not connected".to_string()),
+                };
+                match sent {
+                    Ok(association_id) => {
+                        done.sent += 1;
+                        let now = Instant::now();
+                        transfers.await_answer(&transfer, association_id, node.clone(), now);
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Multicast MBS session {:?} not sent to NG-RAN node {:#x}: {e}",
+                            transfer.procedure,
+                            node.gnb_id
+                        );
+                        done.unreachable.push(node.clone());
+                    }
+                }
+            }
+            let _ = answer.send(done);
+        }
+    }
+
+    /// A gNB's BROADCAST SESSION SETUP or MODIFICATION RESPONSE / FAILURE (procedures 68
+    /// and 66), RELEASE RESPONSE (67) or RELEASE REQUIRED (75), TS 38.413 §8.17.1-§8.17.4.
     ///
     /// Like the other MBS outcomes, a malformed one is logged and changes nothing,
     /// and none is answered with an Error Indication: the AMF implements the
@@ -97,8 +148,7 @@ impl NgapServer {
         let Some(outcome) = crate::mbs_broadcast::decode_broadcast_outcome(data) else {
             log::warn!(
                 "Broadcast Session procedure {procedure_code:?} message from association \
-                 {association_id} is not a decodable Setup Response/Failure or Release \
-                 Response; ignored"
+                 {association_id} is not a decodable outcome or Release Required; ignored"
             );
             return Ok(());
         };
@@ -110,8 +160,27 @@ impl NgapServer {
             BroadcastOutcome::SetupFailure { tmgi, transfer } => {
                 mcast.broadcast_setup_outcome(&tmgi, association_id, false, transfer)
             }
+            BroadcastOutcome::Modification {
+                tmgi,
+                success,
+                transfer,
+            } => mcast.broadcast_modification_outcome(&tmgi, association_id, success, transfer),
             BroadcastOutcome::ReleaseResponse { tmgi, transfer } => {
                 mcast.broadcast_release_outcome(&tmgi, association_id, transfer)
+            }
+            BroadcastOutcome::ReleaseRequired { tmgi } => {
+                let has_it = mcast.broadcast_release_required(&tmgi, association_id);
+                log::warn!(
+                    "Broadcast Session Release Required for tmgi_svc={:#x} from association \
+                     {association_id}: {}",
+                    tmgi.service_id_u32(),
+                    if has_it {
+                        "releasing the session at this gNB"
+                    } else {
+                        "it does not have such a session; ignored"
+                    }
+                );
+                Vec::new()
             }
         };
         crate::mbs_broadcast::dispatch_notifies(notifies);
@@ -268,6 +337,8 @@ mod tests {
 
     /// A server with gNBs 1 and 2 in the area and gNB 3 outside it.
     async fn server_with_area_gnbs() -> NgapServer {
+        // What an earlier test left would be set up at these gNBs, too (#3235).
+        crate::context::amf_mcast().broadcast_forget_all();
         let server = capturing_ngap_server().await;
         insert_pws_test_gnb(&server, 1, 0x1, RatType::Nr, &[(MCC, MNC, AREA_TAC)]).await;
         insert_pws_test_gnb(&server, 2, 0x2, RatType::Nr, &[(MCC, MNC, AREA_TAC)]).await;
@@ -898,11 +969,11 @@ mod tests {
 
     /// Failure-path (3), gNB side: a gNB lost before answering counts as answered
     /// (the MB-SMF is told it is unreachable and the setup complete), and when the
-    /// last gNB holding the session is lost the context is released and the
-    /// MB-SMF told so (releasedInd).
+    /// last gNB holding the session is lost the MB-SMF is told, and the
+    /// context stays for its return (#3235).
     ///
     /// REVERT-VERIFIED: with the loss check in `broadcast_plan` removed, no
-    /// completion is ever notified and the context stays after both gNBs are gone.
+    /// completion is ever notified.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_gnb_lost_during_setup_leaves_nothing_stuck_1796() {
         let _g = crate::test_support::MBS_CONTEXT_LOCK.lock().await;
@@ -946,16 +1017,14 @@ mod tests {
         mcast.broadcast_rescan();
         server.process_mbs_broadcast().await;
         let notes = wait_notifies(&seen, 2).await;
-        assert_eq!(notes.len(), 2, "the last gNB's loss releases the context");
-        assert_eq!(notes[1].0["releasedInd"], true);
-        // #2008: this test's own context, not the global count. A context a failed
-        // sibling left behind was released here too (its gNBs are this server's
-        // association ids), so the count fell below the one read at the start.
-        assert!(
-            mcast.broadcast_refs_of(&t).is_empty(),
-            "released, not stuck"
-        );
+        assert_eq!(notes.len(), 2, "the MB-SMF is told of the last gNB's loss");
+        // #3235: it gets the session again when it is back, so the context stays.
+        assert!(notes[1].0.get("releasedInd").is_none());
+        let refs = mcast.broadcast_refs_of(&t);
+        assert_eq!(refs.len(), 1);
         assert!(take_sent_ngap(&mut server).is_empty());
+        let context_ref = crate::ngap_mcast::context_ref_string(refs[0]);
+        assert_eq!(delete(&context_ref).await.await.unwrap().status, 204);
     }
 
     /// TS 29.518 §5.6.2.2: with `maxResponseTime` elapsed and a gNB still silent,
@@ -1532,4 +1601,7 @@ mod tests {
             CreateStart::Wait { .. }
         ));
     }
+
+    mod multicast_transfer;
+    mod session_changes;
 }

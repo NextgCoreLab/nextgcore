@@ -361,8 +361,8 @@ pub struct ContextUpdateReqData {
     pub area_session_id: Option<serde_json::Value>,
     #[serde(default)]
     pub requested_action: Option<ContextUpdateAction>,
-    /// `dlTunnelInfo` (`Bytes`, base64): a SMF DL GTP-U F-TEID for unicast
-    /// individual MBS delivery; absent ⇒ multicast (the MB-SMF allocates a
+    /// `dlTunnelInfo` (`Bytes`, base64): the DL F-TEID of a UPF for unicast
+    /// transport over N19mb ([`crate::n19mb`]); absent ⇒ multicast (the MB-SMF allocates a
     /// `cTeid` + `llSsm`).
     #[serde(default)]
     pub dl_tunnel_info: Option<String>,

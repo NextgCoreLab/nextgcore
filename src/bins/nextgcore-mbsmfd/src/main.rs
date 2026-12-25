@@ -25,6 +25,7 @@ use std::time::Duration;
 mod amf_events; // #3119: NG-RAN events and transport requests from the AMF
 mod context;
 mod lane; // #1854: one ContextCreate/ContextDelete at a time per (AMF, TMGI)
+mod n19mb; // #3406: UPFs that take a session by unicast
 mod n2_mbs_transfer; // #417: the N2 MBS SM transfers, on the generated NGAP codec
 mod n4mb;
 mod n4mb_apply; // #3118, #3109: a changed session on the MB-UPF
@@ -2259,6 +2260,20 @@ async fn handle_mbs_session_context_update(request: &SbiRequest) -> SbiResponse 
 
     let ctx = mbsmf_self();
 
+    // #3406: the tunnel of a UPF, which only an SMF names.
+    let upf_tunnel = match req.dl_tunnel_info.as_deref().filter(|_| !is_amf) {
+        None => None,
+        Some(info) => match n19mb::parse_dl_tunnel(info) {
+            Ok(tunnel) => Some(tunnel),
+            Err(e) => {
+                return send_bad_request(
+                    &format!("dlTunnelInfo: {e}"),
+                    Some("OPTIONAL_IE_INCORRECT"),
+                )
+            }
+        },
+    };
+
     // --- Terminate / leave: deregister this consumer (#295, TS 23.247
     // §7.2.1.3/§7.2.1.4).
     //
@@ -2269,6 +2284,16 @@ async fn handle_mbs_session_context_update(request: &SbiRequest) -> SbiResponse 
     // surface, TMGI all unchanged) and simply stopped receiving, because the MB-UPF
     // session underneath them had been deleted.
     if terminate {
+        let session = ctx.read().ok().and_then(|c| c.session_find_by_tmgi(&tmgi));
+        if let Some(session) = session.filter(|_| !is_amf) {
+            let smf = req.nfc_instance_id.clone();
+            let ended =
+                spawn_detached(async move { n19mb::end(session.id, &smf, upf_tunnel).await });
+            // The SMF goes on with another UPF.
+            if ended.await.unwrap_or(false) {
+                return SbiResponse::with_status(204);
+            }
+        }
         match ctx
             .read()
             .map(|c| c.session_context_terminate_for(&tmgi, &req.nfc_instance_id))
@@ -2321,6 +2346,13 @@ async fn handle_mbs_session_context_update(request: &SbiRequest) -> SbiResponse 
         return n4mb_refused(&n4mb::N4mbError::Timeout);
     }
 
+    // #3406: with a tunnel, the MB-UPF is to accept that first.
+    if let Some(tunnel) = upf_tunnel {
+        if let Some(refused) = start_upf_tunnel(&tmgi, &req.nfc_instance_id, tunnel).await {
+            return refused;
+        }
+    }
+
     // --- SMF multicast Start: answer the cTeid + llSsm of the session.
     //
     // #295: register this consumer FIRST. Registering after the start would leave a
@@ -2358,6 +2390,10 @@ async fn handle_mbs_session_context_update(request: &SbiRequest) -> SbiResponse 
             )
         }
     };
+    if upf_tunnel.is_some() {
+        // There is nothing to return (TS 29.532 §5.3.2.5.1 steps 2a, 2b).
+        return SbiResponse::with_status(204);
+    }
     // Both are there "if multicast transport is used over N19mb" (TS 29.532
     // §6.2.6.2.6): when the MB-UPF allocated them.
     let transport = session.n4mb_session.as_ref().and_then(|n| n.transport);
@@ -2374,6 +2410,49 @@ async fn handle_mbs_session_context_update(request: &SbiRequest) -> SbiResponse 
     SbiResponse::with_status(200)
         .with_json_body(&rsp)
         .unwrap_or_else(|_| SbiResponse::with_status(200))
+}
+
+/// Have the MB-UPF send a session to the `tunnel` of a UPF, for the SMF `smf` (#3406).
+/// `Some` is the refusal.
+async fn start_upf_tunnel(
+    tmgi: &Tmgi,
+    smf: &str,
+    tunnel: n4mb_rules::Tunnel,
+) -> Option<SbiResponse> {
+    let not_found = || {
+        send_not_found(
+            "MBS session not found for ContextUpdate",
+            Some("CONTEXT_NOT_FOUND"),
+        )
+    };
+    let session = mbsmf_self()
+        .read()
+        .ok()
+        .and_then(|c| c.session_find_by_tmgi(tmgi))
+        .filter(|s| {
+            let n4mb = s.n4mb_session.as_ref();
+            !n4mb.is_some_and(|n| n.state == context::N4mbSessionState::EstablishmentPending)
+        });
+    let Some(session) = session else {
+        return Some(not_found());
+    };
+    let id = session.id;
+    // On a task of its own: what the MB-UPF accepted is stored also when the SMF goes away.
+    match spawn_detached(n19mb::start(id, smf.to_string(), tunnel)).await {
+        Ok(Ok(())) => None,
+        Ok(Err(n4mb_apply::NotChanged::MbUpf(e))) => {
+            log::error!("[N4mb] MBS session {id}: no data for a UPF of SMF {smf}: {e}");
+            Some(n4mb_refused(&e))
+        }
+        Ok(Err(n4mb_apply::NotChanged::NoSession)) => Some(not_found()),
+        Ok(Err(n4mb_apply::NotChanged::Refused(refused))) => {
+            Some(send_bad_request(&refused.detail, Some(refused.cause)))
+        }
+        Err(e) => {
+            log::error!("MBS session {id}: the start failed: {e}");
+            Some(SbiResponse::with_status(500))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -15,7 +15,7 @@ use nextgcore_pfcp::types::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-/// A GTP-U tunnel by which an NG-RAN node takes the media, at its end.
+/// A GTP-U tunnel by which an NG-RAN node or a UPF takes the media, at its end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Tunnel {
     pub addr: IpAddr,

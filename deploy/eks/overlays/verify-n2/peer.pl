@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 # An SCTP peer for verify-n2: SCTP in UDP, as the AMF's `userspace` backend speaks it. It sets
 # associations up and answers what an SCTP peer must answer. The only NGAP it sends is what
-# `message` is given. Core Perl only (perl-base), so it runs in the stock AMF image.
+# `message` and `gnb` are given. Core Perl only (perl-base), so it runs in the stock AMF image.
 #
 #   peer.pl HOST PORT wait SECS       one association: how does it end, and when?
 #   peer.pl HOST PORT restart         one association, then another from the same address and
@@ -11,6 +11,11 @@
 #   peer.pl HOST PORT message HEX SECS
 #                                     one association, on which it sends one NGAP message: what
 #                                     is the answer?
+#   peer.pl HOST PORT gnb SECS HEX PREFIX=HEX,... ...
+#                                     one association, on which it sends one NGAP message and
+#                                     prints each that it gets. The first one that begins with
+#                                     PREFIX is answered with the messages after it. `end` among
+#                                     them ends the association once they are taken; SECS do else
 #   peer.pl ADDRESS PORT take-back SECS
 #                                     the other side: an AMF for one gNB. It reports the gNB's
 #                                     second message in a gap block, then takes it back (RFC
@@ -24,7 +29,7 @@ use IO::Socket::INET;
 
 $| = 1;
 my ($host, $port, $mode, @args) = @ARGV;
-die "usage: $0 HOST PORT wait|restart|handshake|message|take-back ...\n" unless defined $mode;
+die "usage: $0 HOST PORT wait|restart|handshake|message|gnb|take-back ...\n" unless defined $mode;
 
 my @crc = map { my $c = $_; $c = $c & 1 ? ($c >> 1) ^ 0x82F63B78 : $c >> 1 for 1 .. 8; $c } 0 .. 255;
 sub crc32c {
@@ -87,7 +92,7 @@ sub cookie {
     for my $c (receive($e, $secs)) {
         next unless $c->[0] == 2 and length $c->[1] > 16;
         my ($at, $value) = (16, $c->[1]);
-        $e->{peer} = unpack 'N', $value;
+        ($e->{peer}, $e->{first}) = unpack 'Nx8N', $value;
         while ($at + 4 <= length $value) {
             my ($type, $length) = unpack "x${at}nn", $value;
             last if $length < 4;
@@ -214,6 +219,59 @@ if ($mode eq 'take-back') {
         }
     }
     printf "answer=%s taken=%s\n", $answer || 'none', $taken ? 'yes' : 'no';
+    transmit($e, $e->{peer}, chunk(6, ''));
+} elsif ($mode eq 'gnb') {
+    my ($secs, $first, @rules) = @args;
+    my @rule = map { [split /[=,]/] } @rules;
+    my $e = endpoint();
+    connected($e);
+    print "connect=COOKIE-ACK port=$e->{port}\n";
+    # [TSN, chunk] of what the peer has not taken. The first TSN is that of the INIT, 1.
+    my ($tsn, $sent, $next, $end, $ending, @waiting) = (1, 0, $e->{first}, '', 0);
+    my $say = sub {
+        for my $hex (@_) {
+            if ($hex eq 'end') { $ending = 1; next; }
+            my $data = pack('NnnN', $tsn, 0, $tsn - 1, 60) . pack 'H*', $hex;
+            push @waiting, [$tsn++, pack('CCn', 0, 3, 4 + length $data) . $data . "\0" x (-length($data) % 4)];
+            transmit($e, $e->{peer}, $waiting[-1][1]);
+        }
+        $sent = time;
+    };
+    my $start = time;
+    $say->($first);
+    while (!$end and time - $start < $secs) {
+        if (@waiting and time - $sent >= 3) {
+            transmit($e, $e->{peer}, $_->[1]) for @waiting;
+            $sent = time;
+        }
+        $end = 'done' if $ending and !@waiting;
+        last if $end;
+        for my $c (receive($e, 1)) {
+            my ($type, $value) = @$c;
+            if ($type == 3 and length $value >= 4) {
+                my $taken = unpack 'N', $value;
+                @waiting = grep { $_->[0] > $taken } @waiting;
+            }
+            elsif ($type == 4) { transmit($e, $e->{peer}, chunk(5, $value)); }
+            elsif ($type == 6) { $end = 'ABORT'; }
+            elsif ($type == 7) { $end = 'SHUTDOWN'; }
+            next unless $type == 0 and length $value > 12;
+            my $got = unpack 'N', $value;
+            # One that came before, or before its turn, is not kept: it is sent again.
+            my $new = $got == $next;
+            $next = ($next + 1) & 0xFFFFFFFF if $new;
+            transmit($e, $e->{peer}, chunk(3, pack 'NNnn', ($next - 1) & 0xFFFFFFFF, 65536, 0, 0));
+            next unless $new;
+            my $ngap = unpack 'x12H*', $value;
+            printf "ngap=%s after=%d\n", $ngap, time - $start;
+            my ($i) = grep { index($ngap, $rule[$_][0]) == 0 } 0 .. $#rule;
+            if (defined $i) {
+                my (undef, @answers) = @{ splice @rule, $i, 1 };
+                $say->(@answers);
+            }
+        }
+    }
+    printf "end=%s after=%d unanswered=%d\n", $end || 'none', time - $start, scalar @rule;
     transmit($e, $e->{peer}, chunk(6, ''));
 } elsif ($mode eq 'restart') {
     my $e = endpoint();

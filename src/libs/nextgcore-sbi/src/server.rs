@@ -603,10 +603,11 @@ impl OAuthVerifier {
     /// for that, and before the handler, so a refused request reads nothing.
     async fn authorize(
         &self,
-        auth_header: Option<&str>,
+        request: &SbiRequest,
         required_scope: Option<&str>,
         resource_scope: Option<&str>,
     ) -> Result<(String, String), BearerRefusal> {
+        let auth_header = authorization_of(request);
         let claims = match &self.keys {
             OAuthKeySource::Static(jwks) => crate::oauth::authorize_bearer_aud(auth_header, jwks, None),
             OAuthKeySource::Remote(cache) => cache.authorize_aud(auth_header, None).await,
@@ -646,7 +647,7 @@ impl OAuthVerifier {
         } else {
             self.expected_audience.as_deref()
         };
-        let sub = bearer_decision(claims, auth_header, expected_audience, required_scope)?;
+        let sub = bearer_decision(request, claims, expected_audience, required_scope)?;
         match resource_refusal {
             Some(refusal) => Err(refusal),
             None => Ok((sub, granted)),
@@ -656,7 +657,8 @@ impl OAuthVerifier {
 
 /// TS 29.500 §6.7.3's decision on a verified (or refused) bearer token, shared by
 /// the server's OAuth2 gate and by every handler that runs its own (#1780): nefd's
-/// `ueid`, nwdafd's `ran_congestion`.
+/// `ueid`, nwdafd's `ran_congestion`, eesd's per-operation gate. A new rule for access
+/// tokens belongs here, so it holds for all of them.
 /// - `claims` is the signature/expiry verification's result, checked with no
 ///   audience (`authorize_aud(header, None)`), so the audience is judged here.
 /// - No Bearer token: [`BearerRefusal::Absent`] (401, no `error`).
@@ -665,17 +667,20 @@ impl OAuthVerifier {
 ///   [`BearerRefusal::ClaimMismatch`].
 /// - A scope without `required_scope`: [`BearerRefusal::InsufficientScope`].
 /// - The keys unavailable: [`BearerRefusal::KeysUnavailable`].
+/// - The holder: [`check_token_holder`](crate::owner_binding::check_token_holder).
 ///
 /// Returns the token's `sub`.
 pub fn bearer_decision(
+    request: &SbiRequest,
     claims: SbiResult<crate::oauth::AccessTokenClaims>,
-    auth_header: Option<&str>,
     expected_audience: Option<&str>,
     required_scope: Option<&str>,
 ) -> Result<String, BearerRefusal> {
     let claims = match claims {
         Ok(claims) => claims,
-        Err(e @ SbiError::AuthorizationFailed(_)) if !bearer_presented(auth_header) => {
+        Err(e @ SbiError::AuthorizationFailed(_))
+            if !bearer_presented(authorization_of(request)) =>
+        {
             return Err(BearerRefusal::Absent(e.to_string()))
         }
         Err(e @ SbiError::AuthorizationFailed(_)) => {
@@ -706,7 +711,16 @@ pub fn bearer_decision(
             });
         }
     }
+    // #2912: and the token is the one of the NF at the other end.
+    crate::owner_binding::check_token_holder(request, &claims.sub)?;
     Ok(claims.sub)
+}
+
+/// The `Authorization` header of `request`.
+fn authorization_of(request: &SbiRequest) -> Option<&str> {
+    // get_header() is case-insensitive, covering both hyper's lowercased HTTP/2 names and
+    // in-process constructed requests.
+    request.http.get_header("authorization").map(String::as_str)
 }
 
 /// Whether the request presented a Bearer token at all (#1766). TS 29.500
@@ -1134,12 +1148,6 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
                 !exempt
             });
             if let Some(verifier) = &oauth {
-                // get_header() is case-insensitive, covering both hyper's
-                // lowercased HTTP/2 names and in-process constructed requests.
-                let auth = sbi_request
-                    .http
-                    .get_header("authorization")
-                    .map(|s| s.as_str());
                 // TS 33.501 §13.4.1.2: reject a token whose scope does not
                 // authorize the invoked service (the decomposed apiName, or
                 // #2640 the scope the NF set for an API that defines none).
@@ -1151,14 +1159,9 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
                 let resource_scope = verifier.resource_scopes.and_then(|scope_for| {
                     scope_for(&sbi_request.header.method, &sbi_request.header.uri)
                 });
-                // #2912: and the token is the one of the NF at the other end.
                 let authorized = verifier
-                    .authorize(auth, required_scope, resource_scope)
-                    .await
-                    .and_then(|(sub, scope)| {
-                        crate::owner_binding::check_token_holder(&sbi_request, &sub)
-                            .map(|()| (sub, scope))
-                    });
+                    .authorize(&sbi_request, required_scope, resource_scope)
+                    .await;
                 match authorized {
                     // Record the identity THIS PROCESS verified, so a producer can
                     // bind authorization to the caller (issue #94).
@@ -2581,6 +2584,15 @@ mod body_read_failure_tests {
 mod tests {
     use super::*;
 
+    /// A request with this `Authorization`.
+    fn bearing(authorization: Option<&str>) -> SbiRequest {
+        let mut request = SbiRequest::get("/nx-test/v1/a");
+        if let Some(value) = authorization {
+            request.http.set_header("Authorization", value);
+        }
+        request
+    }
+
     #[test]
     fn test_server_config() {
         let config =
@@ -2790,7 +2802,7 @@ mod tests {
             service_scopes: None,
         };
         let err = unconfigured
-            .authorize(Some("Bearer a.b.c"), None, None)
+            .authorize(&bearing(Some("Bearer a.b.c")), None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, BearerRefusal::KeysUnavailable(_)), "{err:?}");
@@ -2805,10 +2817,13 @@ mod tests {
             resource_scopes: None,
             service_scopes: None,
         };
-        let err = static_v.authorize(None, None, None).await.unwrap_err();
+        let err = static_v
+            .authorize(&bearing(None), None, None)
+            .await
+            .unwrap_err();
         assert!(matches!(err, BearerRefusal::Absent(_)), "{err:?}");
         let err = static_v
-            .authorize(Some("Bearer a.b.c"), None, None)
+            .authorize(&bearing(Some("Bearer a.b.c")), None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, BearerRefusal::InvalidToken(_)), "{err:?}");
@@ -2825,7 +2840,7 @@ mod tests {
             service_scopes: None,
         };
         let err = remote
-            .authorize(Some("Bearer a.b.c"), None, None)
+            .authorize(&bearing(Some("Bearer a.b.c")), None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, BearerRefusal::KeysUnavailable(_)), "{err:?}");
@@ -3591,7 +3606,10 @@ mod tests {
             service_scopes: None,
         };
         let header = format!("Bearer {token}");
-        assert!(verifier.authorize(Some(&header), None, None).await.is_ok());
+        assert!(verifier
+            .authorize(&bearing(Some(&header)), None, None)
+            .await
+            .is_ok());
 
         // Same token, but the verifier expects "AMF": a claims mismatch
         // (#1766: 403 ACCESS_TOKEN_CLAIM_MISMATCH on the wire).
@@ -3604,7 +3622,7 @@ mod tests {
             service_scopes: None,
         };
         let err = wrong
-            .authorize(Some(&header), None, None)
+            .authorize(&bearing(Some(&header)), None, None)
             .await
             .unwrap_err();
         assert!(
@@ -3621,7 +3639,10 @@ mod tests {
             resource_scopes: None,
             service_scopes: None,
         };
-        assert!(none.authorize(Some(&header), None, None).await.is_ok());
+        assert!(none
+            .authorize(&bearing(Some(&header)), None, None)
+            .await
+            .is_ok());
     }
 
     /// **#1964.** A producer that knows its own instance ID accepts a token whose
@@ -3647,14 +3668,14 @@ mod tests {
         let (token, jwks) =
             token_jwks_with_aud_claim(serde_json::json!(["ausf-legit", "ausf-2"]), "nausf-auth");
         assert!(verifier(jwks)
-            .authorize(Some(&header(&token)), Some("nausf-auth"), None)
+            .authorize(&bearing(Some(&header(&token))), Some("nausf-auth"), None)
             .await
             .is_ok());
 
         let (token, jwks) = token_jwks_with_aud_claim(serde_json::json!("AUSF"), "nausf-auth");
         assert!(
             verifier(jwks)
-                .authorize(Some(&header(&token)), Some("nausf-auth"), None)
+                .authorize(&bearing(Some(&header(&token))), Some("nausf-auth"), None)
                 .await
                 .is_ok(),
             "the NF-type audience is still accepted"
@@ -3663,7 +3684,7 @@ mod tests {
         let (token, jwks) =
             token_jwks_with_aud_claim(serde_json::json!(["ausf-rogue"]), "nausf-auth");
         let err = verifier(jwks)
-            .authorize(Some(&header(&token)), Some("nausf-auth"), None)
+            .authorize(&bearing(Some(&header(&token))), Some("nausf-auth"), None)
             .await
             .expect_err("pinned to another instance");
         assert!(
@@ -3689,7 +3710,8 @@ mod tests {
             let (token, jwks) = token_jwks_with_aud_claim(aud.clone(), "npcf-x");
             let header = format!("Bearer {token}");
             let claims = crate::oauth::authorize_bearer_aud(Some(&header), &jwks, None);
-            let decided = bearer_decision(claims, Some(&header), Some("PCF"), Some("npcf-x"));
+            let decided =
+                bearer_decision(&bearing(Some(&header)), claims, Some("PCF"), Some("npcf-x"));
             assert_eq!(decided.is_ok(), accepted, "handler: {aud}");
 
             let mut config = SbiServerConfig::new(([127, 0, 0, 1], 0).into())
@@ -3698,9 +3720,36 @@ mod tests {
             config.oauth2_jwks = Some(jwks);
             let verifier = OAuthVerifier::from_config(&config).expect("enforced");
             let decided = verifier
-                .authorize(Some(&header), Some("npcf-x"), None)
+                .authorize(&bearing(Some(&header)), Some("npcf-x"), None)
                 .await;
             assert_eq!(decided.is_ok(), accepted, "server: {aud}");
+        }
+    }
+
+    /// Every gate that uses the shared decision checks the holder of the token.
+    #[test]
+    fn the_shared_decision_knows_the_holder_of_the_token() {
+        let (token, jwks) = token_jwks_with_aud("UDM");
+        let header = format!("Bearer {token}");
+        let claims = || crate::oauth::authorize_bearer_aud(Some(&header), &jwks, None);
+        let sub = claims().expect("a valid token").sub;
+        for (certificate, accepted) in [
+            (None, true),
+            (Some(sub.as_str()), true),
+            (Some("22222222-2222-4222-8222-222222222222"), false),
+        ] {
+            let mut request = bearing(Some(&header));
+            request.peer_cert_present = certificate.is_some();
+            request.peer_cert_nf_instance_id = certificate.map(str::to_string);
+            request.peer_cert_nf_types = vec!["AMF".to_string()];
+            let decided = bearer_decision(&request, claims(), Some("UDM"), Some("nudm-sdm"));
+            match decided {
+                Ok(got) => assert!(accepted && got == sub, "{certificate:?}"),
+                Err(refusal) => {
+                    assert!(!accepted, "{certificate:?}: {refusal:?}");
+                    assert!(matches!(refusal, BearerRefusal::InvalidToken(_)));
+                }
+            }
         }
     }
 
@@ -3720,14 +3769,14 @@ mod tests {
 
         // Invoked service is in scope -> authorized.
         assert!(verifier
-            .authorize(Some(&header), Some("nudm-sdm"), None)
+            .authorize(&bearing(Some(&header)), Some("nudm-sdm"), None)
             .await
             .is_ok());
 
         // A different service the token is not scoped for -> #1766: 403
         // insufficient_scope naming the scope needed.
         let err = verifier
-            .authorize(Some(&header), Some("nudm-uecm"), None)
+            .authorize(&bearing(Some(&header)), Some("nudm-uecm"), None)
             .await
             .unwrap_err();
         assert!(
@@ -3736,7 +3785,10 @@ mod tests {
         );
 
         // No required scope (e.g. a non-service path) -> scope check skipped.
-        assert!(verifier.authorize(Some(&header), None, None).await.is_ok());
+        assert!(verifier
+            .authorize(&bearing(Some(&header)), None, None)
+            .await
+            .is_ok());
     }
 
     /// #2640: a service scope set for a path replaces the apiName there and
@@ -3797,7 +3849,7 @@ mod tests {
         let verifier = verifier_for(jwks);
         let header = format!("Bearer {service_only}");
         let err = verifier
-            .authorize(Some(&header), Some("nudr-dr"), Some(READ))
+            .authorize(&bearing(Some(&header)), Some("nudr-dr"), Some(READ))
             .await
             .unwrap_err();
         assert!(
@@ -3814,7 +3866,7 @@ mod tests {
         assert!(www.contains("error=\"insufficient_scope\""), "{www}");
         assert!(www.contains(&format!("scope=\"{READ}\"")), "{www}");
         assert!(verifier
-            .authorize(Some(&header), Some("nudr-dr"), None)
+            .authorize(&bearing(Some(&header)), Some("nudr-dr"), None)
             .await
             .is_ok());
 
@@ -3822,7 +3874,7 @@ mod tests {
         let verifier = verifier_for(jwks);
         let header = format!("Bearer {both}");
         assert!(verifier
-            .authorize(Some(&header), Some("nudr-dr"), Some(READ))
+            .authorize(&bearing(Some(&header)), Some("nudr-dr"), Some(READ))
             .await
             .is_ok());
 
@@ -3831,7 +3883,7 @@ mod tests {
         let verifier = verifier_for(jwks);
         let header = format!("Bearer {resource_only}");
         let err = verifier
-            .authorize(Some(&header), Some("nudr-dr"), Some(READ))
+            .authorize(&bearing(Some(&header)), Some("nudr-dr"), Some(READ))
             .await
             .unwrap_err();
         assert!(
@@ -3865,7 +3917,7 @@ mod tests {
             let (token, jwks) = token_jwks_with_scope("UDR", &scope);
             let header = format!("Bearer {token}");
             verifier_for(jwks)
-                .authorize(Some(&header), Some("nudr-dr"), Some(WRITE))
+                .authorize(&bearing(Some(&header)), Some("nudr-dr"), Some(WRITE))
                 .await
         };
         assert!(
