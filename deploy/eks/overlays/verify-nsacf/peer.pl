@@ -343,8 +343,9 @@ sub operation { my ($op, $slice) = @_; return (accesses(substr $op, 1), acuOpera
 sub ue { my ($amf, $ue, $op, $slice) = @_; my $supi = "imsi-00101000000$ue";
     return says(ask('POST', '/nnsacf-nsac/v1/slices/ues', { nfId => $amf, eacNotificationUri => at('amf') . "/eac/$amf",
         ueACRequestInfo => [{ supi => $supi, operation($op, $slice) }] }), $supi) }
+my $smf = 'smf'; # that sends for a PDU session
 sub pdu { my ($session, $op, $slice) = @_; my $supi = 'imsi-001010000002997';
-    my $r = ask('POST', '/nnsacf-nsac/v1/slices/pdus', { nfId => 'smf', pduACRequestInfo => [{ supi => $supi, pduSessionId => $session, operation($op, $slice) }] });
+    my $r = ask('POST', '/nnsacf-nsac/v1/slices/pdus', { nfId => $smf, pduACRequestInfo => [{ supi => $supi, pduSessionId => $session, operation($op, $slice) }] });
     return says($r, $supi) }
 sub limit { return ask('POST', '/nnsacf-nsac/v1/slices/local-configs/update', { snssai => { sst => 1 }, @_ })->{status} }
 sub modes { my ($since) = @_; return join(',', map { $_->{json}{eacModeList}{1} // 'none' } seen('amf', qr{^/eac/a$}, $since)) || 'none' }
@@ -450,6 +451,26 @@ sub case_per_access {
     show(then_3gpp => told('g'), then_non_3gpp => told('n'), type => (map { $_->{json}{report}{accessType} } seen('nwdaf', qr{^/n$}))[0]);
     my $area = subscribe('area', { serviceAreaFilter => ['a1'] });
     show(service_area => $area->{status}, cause => $area->{json}{cause});
+}
+
+sub case_smf_change {
+    begin('sst: 1, max_pdu_sessions: 1');
+    my $by = sub { ($smf, my $op) = @_; pdu(1, $op) };
+    show(old => $by->('old', '+g'), new => $by->('new', '+g'), old_leaves => $by->('old', '-g'), other => pdu(2, '+g'));
+    show(new_leaves => $by->('new', '-g'), then => pdu(2, '+g'), ends => pdu(2, '-g'));
+    show(old => $by->('old', '+g'), new => $by->('new', '+g'), new_leaves => $by->('new', '-g'), then => pdu(2, '+g'));
+}
+
+sub roaming { my ($mnc, $type) = @_;
+    my $r = ask('POST', '/nnsacf-nsac/v1/slices/roaming-quotas/query', { snssai => { sst => 1 }, plmnId => { mcc => \'"262"', mnc => \$mnc }, quotaType => $type });
+    return $r->{json}{cause} // $r->{status} if $r->{status} ne '200';
+    return join '/', map { $r->{json}{$_} // 'none' } qw(maxUesNumber maxPdusNumber);
+}
+
+sub case_roaming {
+    begin('sst: 1, max_ues: 1000, roaming_quotas: [{mcc: "262", mnc: "01", max_ues: 100, max_pdu_sessions: 200}, {mcc: "262", mnc: "02", max_ues: 5}]');
+    show(ues => roaming('"01"', 'MAX_UE_NUM'), pdus => roaming('"01"', 'MAX_PDU_NUM'), both => roaming('"01"', 'BOTH'));
+    show(few => roaming('"02"', 'BOTH'), no_plmn => roaming('"03"', 'BOTH'));
 }
 
 sub case_self_test {

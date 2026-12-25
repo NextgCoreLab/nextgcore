@@ -20,3 +20,8 @@ at-once answer=1 put=1 left=3 notified=none
 per-access at_once_3gpp=2 at_once_non_3gpp=none
 per-access then_3gpp=2 then_non_3gpp=2 type=NON_3GPP_ACCESS
 per-access service_area=403 cause=UNSPECIFIED
+smf-change old=ok new=ok old_leaves=ok other=ALL_SLICE_FAILED
+smf-change new_leaves=ok then=ok ends=ok
+smf-change old=ok new=ok new_leaves=ok then=ok
+roaming ues=100/none pdus=none/200 both=100/200
+roaming few=5/none no_plmn=QUOTA_NOT_FOUND

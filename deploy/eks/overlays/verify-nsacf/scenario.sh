@@ -17,6 +17,9 @@
 #   at-once      #3000  With immediateFlag the count is in the answer, and nothing is notified.
 #   per-access   #3001  A subscription for one access type gets its count. One for a service area is
 #                       refused.
+#   smf-change   #3441  A PDU session set up again at another SMF stays counted when the old SMF
+#                       releases it, and is not when only the new one does.
+#   roaming      #3002  A visited PLMN is told its own quota, and never the limit of the slice.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.
@@ -25,7 +28,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="amf-change restart two-legs move one-access new-limit threshold periodic at-once per-access"
+CASES="amf-change restart two-legs move one-access new-limit threshold periodic at-once per-access smf-change roaming"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

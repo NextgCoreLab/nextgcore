@@ -524,23 +524,13 @@ mod tests {
     use crate::context::SNssai;
 
     fn quota(sst: u8, sd: Option<u32>, max_ues: u64, admitted: usize) -> SliceQuota {
-        let ues = (0..admitted)
-            .map(|i| (format!("imsi-00101000000{i:04}"), Default::default()))
-            .collect();
-        SliceQuota {
-            id: 1,
-            s_nssai: SNssai { sst, sd },
-            max_ues,
-            max_pdu_sessions: 100,
-            max_ues_3gpp: None,
-            max_ues_n3gpp: None,
-            max_pdu_3gpp: None,
-            max_pdu_n3gpp: None,
-            ues,
-            access_types: crate::context::AccessSet::all(),
-            pdu_sessions: HashMap::new(),
-            eac_active: false,
+        let mut quota = SliceQuota::new(1, SNssai { sst, sd }, max_ues, 100);
+        for i in 0..admitted {
+            let all = crate::context::AccessSet::all();
+            let supi = format!("imsi-00101000000{i:04}");
+            quota.ues.change(&supi, |e| *e.entry("amf") = all);
         }
+        quota
     }
 
     fn settings_one_slice(threshold: f64) -> SlaSettings {
