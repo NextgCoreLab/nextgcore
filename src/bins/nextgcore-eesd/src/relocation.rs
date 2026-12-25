@@ -42,7 +42,8 @@ use nextgcore_sbi::types::NfType;
 use nextgcore_sbi::uri_encode::encode_query_value;
 use nextgcore_sbi::{SbiClient, SbiClientConfig, SbiRequest, UriScheme};
 
-use crate::services::EECContext;
+use crate::services::{EECContext, EECContextPush};
+use crate::types::EndPoint;
 
 /// Fallback `ees-id` used when [`set_self_ees_id`] has not run (unit tests, and
 /// any code path that reaches the pull before startup finished).
@@ -157,6 +158,46 @@ fn find_peer(wanted: impl Fn(&PeerEes) -> bool) -> Option<PeerEes> {
 fn peer_named(src_ees_id: &str) -> Option<PeerEes> {
     let root = src_ees_id.trim_end_matches('/');
     find_peer(|p| p.ees_id == src_ees_id || p.api_root == root)
+}
+
+/// The peer named by `id`, else the one at `at`: its `api_root`, or the host of it.
+pub fn peer_of(id: Option<&str>, at: Option<&EndPoint>) -> Option<PeerEes> {
+    if let Some(id) = id {
+        return peer_named(id);
+    }
+    let at = at?;
+    if let Some(uri) = &at.uri {
+        return peer_named(uri);
+    }
+    let hosts: Vec<&String> = (at.fqdn.iter())
+        .chain(at.ipv4_addrs.iter().flatten())
+        .chain(at.ipv6_addrs.iter().flatten())
+        .collect();
+    find_peer(|p| {
+        parse_api_root(&p.api_root).is_some_and(|(_, host, _, _)| {
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            hosts.iter().any(|h| *h == host)
+        })
+    })
+}
+
+/// Push `push` to `peer` (TS 29.558 §5.11), within [`PULL_TIMEOUT`].
+pub async fn push_eec_context(peer: &PeerEes, push: &EECContextPush) -> Result<(), String> {
+    let (scheme, host, port, root) =
+        parse_api_root(&peer.api_root).ok_or("the peer's api_root is not usable")?;
+    let config = pull_client_config(scheme, &host, port);
+    let body = serde_json::to_string(push).map_err(|e| e.to_string())?;
+    let mut post =
+        SbiRequest::post(format!("{root}{EEC_CONTEXTS_PATH}")).with_body(body, "application/json");
+    if let Some(bearer) = bearer_for(peer, config.scheme).await? {
+        post = post.with_header("authorization", bearer);
+    }
+    let client = SbiClient::new(config.with_request_timeout(PULL_TIMEOUT).with_pool_size(1));
+    match client.send_request(post).await {
+        Ok(resp) if resp.status == 200 || resp.status == 204 => Ok(()),
+        Ok(resp) => Err(format!("the T-EES answered {}", resp.status)),
+        Err(e) => Err(format!("transport error: {e}")),
+    }
 }
 
 /// Whether the verified token of `request` was issued to a configured peer EES.
