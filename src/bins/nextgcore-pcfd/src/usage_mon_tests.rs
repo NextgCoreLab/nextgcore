@@ -526,6 +526,40 @@ async fn a_wrong_report_does_not_count_2873() {
     net.stop().await;
 }
 
+/// The SMF sends an update again because it got no answer: the usage counts once, and the
+/// answer has what is left now. The same usage with another key, or with none, is more usage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repeated_report_counts_once_3157() {
+    let limits = json!({ "m": { "limitId": "m", "usageLimit": volume(90 * GB) } });
+    let net = Net::new(9, limits).await;
+    let session = net.create(1, UMC).await;
+    let send = async |info: &str| {
+        let report = json!({ "refUmIds": "m", "volUsage": GB });
+        let body = json!({ "repPolicyCtrlReqTriggers": ["US_RE"], "accuUsageReports": [report] });
+        let request = make_request("POST", &of(&session, "update"), Some(body));
+        let request = request.with_header("3gpp-Sbi-Request-Info", info);
+        let answer = pcf_sbi_request_handler(request).await;
+        assert_eq!(answer.status, 200);
+        let answer: Value = serde_json::from_str(answer.http.content.as_deref().unwrap()).unwrap();
+        threshold(&answer, "m").map(|left| left / GB)
+    };
+    assert_eq!(send("idempotency-key=a").await, Some(89));
+    assert_eq!(send("retrans=true; idempotency-key=a").await, Some(89));
+    assert_eq!(send("idempotency-key=b;retrans=true").await, Some(88));
+    assert_eq!(send("retrans=true;idempotency-key=\"a\"").await, Some(88));
+    assert_eq!(send("idempotency-key=").await, Some(87));
+    assert_eq!(send("idempotency-key=").await, Some(86));
+    assert_eq!(send("retrans=true").await, Some(85));
+    // Only the last ones are kept.
+    for n in 0..8 {
+        assert_eq!(send(&format!("idempotency-key={n}")).await, Some(84 - n));
+    }
+    assert_eq!(send("idempotency-key=7").await, Some(77));
+    assert_eq!(send("idempotency-key=a").await, Some(76));
+    net.delete(&session, json!({})).await;
+    net.stop().await;
+}
+
 /// The hour of the limit ends while the session is stopped: it goes on, also when the SMF did
 /// not take the first notify of that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

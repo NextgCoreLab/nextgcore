@@ -477,12 +477,14 @@ fn judge(smf_seid: u64, upf_seid: u64, (kind, body): &PfcpAnswer) -> Answer {
     match pfcp_path::parse_cause(body) {
         Some(pfcp_cause::REQUEST_ACCEPTED) => {
             confirmed();
+            crate::usage_mon::on_session_deleted(smf_seid, body);
             Answer::Deleted
         }
         Some(cause) => {
             let gone = restoration::cause_means_session_gone(cause);
             if gone {
                 confirmed();
+                crate::usage_mon::on_session_deleted(smf_seid, &[]);
             }
             let why = format!(
                 "PFCP Session Deletion rejected: cause {cause} ({})",

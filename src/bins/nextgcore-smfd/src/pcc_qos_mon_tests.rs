@@ -291,7 +291,7 @@ fn the_pcf_policy_is_off_by_default_2208() {
     let _q = crate::qos_mon::TEST_LOCK.blocking_lock();
     clear_for_test();
     assert!(!enabled(), "off by default");
-    assert_eq!(crate::policy::sm_policy_supported_features(), "100");
+    assert_eq!(crate::policy::sm_policy_supported_features(), "110");
     let r = "ref-2208-off";
     let d = parse_qos_mon_delta(&json!({
         "pccRules": { "r1": { "refQosMon": ["qm1"] } },

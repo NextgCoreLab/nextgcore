@@ -1,461 +1,252 @@
-//! Service Communication Proxy (SCP) Routing Support (B8.3)
+//! Indirect communication: the requests of this NF to its peers go through an SCP (TS
+//! 23.501 Annex E, model C; TS 29.500 §6.10.2). The NF discovers and selects the producer
+//! itself, and names it to the SCP in `3gpp-Sbi-Target-apiRoot`.
 //!
-//! Implements SCP routing logic for indirect communication between NFs.
-//! Based on 3GPP TS 29.500 Section 6.10.
+//! [`SCP_ENV`] switches it on, for each NF that builds its clients with
+//! [`crate::security::sbi_peer_client_config`]. An NF talks to its NRF directly, and to an
+//! AF or another host outside the SBA too: those clients have configurations of their own.
 
-use crate::error::{SbiError, SbiResult};
+use std::fmt;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Instant;
+
+use crate::client::{SbiClient, SbiClientConfig};
+use crate::context::ENDPOINT_HOLD_DOWN;
+use crate::error::SbiError;
 use crate::message::{SbiRequest, SbiResponse};
-use crate::types::{NfType, SbiServiceType};
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use crate::overload::{Oci, SendDecision};
+use crate::security::{sbi_client_config_for_profile, SbiProfile};
+use crate::types::UriScheme;
 
-/// SCP routing modes
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScpRoutingMode {
-    /// Direct routing to target NF
-    Direct,
-    /// Routing via SCP
-    Indirect,
-    /// Delegated routing (SCP selection by NRF)
-    Delegated,
+/// The apiRoots of the SCPs of this NF, separated by commas, the preferred one first.
+pub const SCP_ENV: &str = "NEXTGCORE_SBI_SCP";
+
+/// One SCP.
+pub(crate) struct Hop {
+    /// Its connections, and what it said of its own overload.
+    pub(crate) client: SbiClient,
+    /// `scheme://host:port`, and the prefix of its apiRoot.
+    pub(crate) origin: String,
+    prefix: String,
+    /// When it could not be connected to, if that was the last thing that happened.
+    failed: Mutex<Option<Instant>>,
 }
 
-/// SCP routing binding
-#[derive(Debug, Clone)]
-pub struct ScpBinding {
-    /// SCP instance ID
-    pub scp_instance_id: String,
-    /// SCP FQDN
-    pub scp_fqdn: String,
-    /// SCP IP address
-    pub scp_addr: String,
-    /// SCP port
-    pub scp_port: u16,
-    /// Routing mode
-    pub mode: ScpRoutingMode,
-    /// Validity time (seconds)
-    pub validity: u64,
+/// The SCPs that the requests of a client go through.
+pub struct Scps {
+    hops: Vec<Hop>,
 }
 
-impl ScpBinding {
-    /// Create a new SCP binding
-    pub fn new(instance_id: String, fqdn: String, addr: String, port: u16) -> Self {
-        Self {
-            scp_instance_id: instance_id,
-            scp_fqdn: fqdn,
-            scp_addr: addr,
-            scp_port: port,
-            mode: ScpRoutingMode::Indirect,
-            validity: 3600, // 1 hour default
+impl fmt::Debug for Scps {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.hops.iter().map(|hop| &hop.origin))
+            .finish()
+    }
+}
+
+impl Scps {
+    /// The SCPs of `list`, as [`SCP_ENV`] has them. Empty is no SCP.
+    pub fn parse(list: &str, profile: SbiProfile) -> Result<Option<Arc<Self>>, String> {
+        let named = list.split(',').map(str::trim).filter(|uri| !uri.is_empty());
+        let hops: Vec<Hop> = named
+            .map(|uri| hop_of(uri, profile))
+            .collect::<Result<_, _>>()?;
+        Ok((!hops.is_empty()).then(|| Arc::new(Self::of(hops))))
+    }
+
+    fn of(hops: Vec<Hop>) -> Self {
+        Self { hops }
+    }
+
+    /// The SCPs in the order to try them: those that do not report overload first, among them
+    /// those that did not just fail ([`ENDPOINT_HOLD_DOWN`]), then as configured. An error when a request of `priority` is not
+    /// to be sent at all, as every SCP asks for less traffic (TS 29.500 §6.4.3).
+    pub(crate) fn in_order(&self, priority: u8, now: Instant) -> Result<Vec<&Hop>, SbiError> {
+        if self.hops.is_empty() {
+            return Err(SbiError::ScpUnreachable(format!(
+                "{SCP_ENV} cannot be used"
+            )));
         }
-    }
-
-    /// Get SCP URI
-    pub fn uri(&self) -> String {
-        format!(
-            "http://{}",
-            crate::uri_encode::uri_authority(&self.scp_addr, self.scp_port)
-        )
-    }
-}
-
-/// SCP routing information
-#[derive(Debug, Clone)]
-pub struct ScpRoutingInfo {
-    /// Target NF type
-    pub target_nf_type: NfType,
-    /// Target NF instance ID (if known)
-    pub target_nf_instance_id: Option<String>,
-    /// Target service type
-    pub target_service: SbiServiceType,
-    /// SCP binding
-    pub scp_binding: ScpBinding,
-}
-
-/// SCP router
-pub struct ScpRouter {
-    /// SCP bindings by NF type
-    bindings: Arc<RwLock<HashMap<NfType, Vec<ScpBinding>>>>,
-    /// Default SCP binding
-    default_scp: Arc<RwLock<Option<ScpBinding>>>,
-    /// Enable SCP routing
-    enabled: bool,
-}
-
-impl ScpRouter {
-    /// Create a new SCP router
-    pub fn new() -> Self {
-        Self {
-            bindings: Arc::new(RwLock::new(HashMap::new())),
-            default_scp: Arc::new(RwLock::new(None)),
-            enabled: true,
-        }
-    }
-
-    /// Enable/disable SCP routing
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-    }
-
-    /// Check if SCP routing is enabled
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    /// Add SCP binding for a specific NF type
-    pub fn add_binding(&self, nf_type: NfType, binding: ScpBinding) {
-        let mut bindings = self.bindings.write().unwrap();
-        bindings.entry(nf_type).or_default().push(binding);
-    }
-
-    /// Remove SCP binding
-    pub fn remove_binding(&self, nf_type: NfType, scp_instance_id: &str) {
-        let mut bindings = self.bindings.write().unwrap();
-        if let Some(nf_bindings) = bindings.get_mut(&nf_type) {
-            nf_bindings.retain(|b| b.scp_instance_id != scp_instance_id);
-        }
-    }
-
-    /// Set default SCP
-    pub fn set_default_scp(&self, binding: ScpBinding) {
-        let mut default_scp = self.default_scp.write().unwrap();
-        *default_scp = Some(binding);
-    }
-
-    /// Get SCP binding for target NF type
-    pub fn get_binding(&self, nf_type: NfType) -> Option<ScpBinding> {
-        let bindings = self.bindings.read().unwrap();
-
-        // Try to find binding for specific NF type
-        if let Some(nf_bindings) = bindings.get(&nf_type) {
-            if let Some(binding) = nf_bindings.first() {
-                return Some(binding.clone());
-            }
-        }
-
-        // Fall back to default SCP
-        let default_scp = self.default_scp.read().unwrap();
-        default_scp.clone()
-    }
-
-    /// Pick an alternate SCP binding for NF reselection (sbi-05).
-    ///
-    /// On a retryable failure against a binding, a retry should target a
-    /// *different* SCP/producer rather than hammer the dead one (TS 29.500
-    /// §6.5 / §6.10.x reselection). Returns the first binding for `nf_type`
-    /// whose `scp_instance_id` is not in `exclude`, falling back to the default
-    /// SCP when it too is not excluded. `None` means no alternate remains.
-    pub fn next_binding(&self, nf_type: NfType, exclude: &[String]) -> Option<ScpBinding> {
-        let bindings = self.bindings.read().unwrap();
-        if let Some(nf_bindings) = bindings.get(&nf_type) {
-            if let Some(binding) = nf_bindings
-                .iter()
-                .find(|b| !exclude.contains(&b.scp_instance_id))
+        let overloaded = |hop: &Hop| {
+            let oci = hop.client.overload_registry();
+            let oci = oci.effective_oci(&hop.origin, now);
+            oci.is_some_and(|oci| oci.reduction_metric > 0)
+        };
+        let mut order: Vec<&Hop> = self.hops.iter().collect();
+        order.sort_by_key(|hop| (overloaded(hop), hop.just_failed(now)));
+        let best = order[0];
+        if overloaded(best) {
+            let registry = best.client.overload_registry();
+            if let SendDecision::Shed(oci) = registry.decide_for(&best.origin, false, priority, now)
             {
-                return Some(binding.clone());
+                return Err(SbiError::OverloadShed(format!(
+                    "the SCP {} requested {}% reduction",
+                    best.origin, oci.reduction_metric
+                )));
             }
         }
-        drop(bindings);
-        let default_scp = self.default_scp.read().unwrap();
-        default_scp
-            .as_ref()
-            .filter(|b| !exclude.contains(&b.scp_instance_id))
-            .cloned()
+        Ok(order)
+    }
+}
+
+impl Hop {
+    /// Whether this SCP could be connected to.
+    pub(crate) fn connected(&self, is: bool) {
+        let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        *failed = (!is).then(Instant::now);
     }
 
-    /// Route request through SCP
-    pub fn route_request(
-        &self,
-        mut request: SbiRequest,
-        target_nf_type: NfType,
-        target_service: SbiServiceType,
-    ) -> SbiResult<(SbiRequest, ScpRoutingInfo)> {
-        if !self.enabled {
-            return Err(SbiError::Internal("SCP routing disabled".to_string()));
+    fn just_failed(&self, now: Instant) -> bool {
+        let failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        failed.is_some_and(|at| now.saturating_duration_since(at) < ENDPOINT_HOLD_DOWN)
+    }
+
+    /// `request` for the producer at `origin` as this SCP gets it (TS 29.500 §6.10.2.2). A
+    /// target that the caller named stays.
+    pub(crate) fn relayed(&self, request: &SbiRequest, origin: &str) -> SbiRequest {
+        let mut relayed = request.clone();
+        let uri = &request.header.uri;
+        let absolute = uri.find("://").map(|at| {
+            let path = uri[at + 3..].find('/').map_or(uri.len(), |n| at + 3 + n);
+            uri.split_at(path)
+        });
+        let (origin, path) = absolute.unwrap_or((origin, uri));
+        if relayed.http.target_apiroot().is_none() {
+            relayed.http.set_target_apiroot(origin);
         }
+        relayed.header.uri = format!("{}{}{path}", self.origin, self.prefix);
+        relayed
+    }
 
-        let binding = self
-            .get_binding(target_nf_type)
-            .ok_or_else(|| SbiError::Internal("No SCP binding found".to_string()))?;
-
-        // Redirect the request to the SCP. When the original URI is absolute
-        // its apiRoot identifies the target producer: advertise it via
-        // 3gpp-Sbi-Target-apiRoot and send only the API path to the SCP
-        // (TS 29.500 §6.10.2). A relative URI carries no target apiRoot;
-        // the SCP then routes on the 3gpp-Sbi-Discovery-* headers instead.
-        let scp_uri = binding.uri();
-        let components = crate::message::UriComponents::parse(&request.header.uri);
-        match components.api_root.filter(|r| r.starts_with("http")) {
-            Some(api_root) => {
-                request.http.set_target_apiroot(api_root);
-                let mut segments: Vec<String> = Vec::new();
-                segments.extend(components.api_name);
-                segments.extend(components.api_version);
-                segments.extend(components.resource);
-                let mut path = format!("/{}", segments.join("/"));
-                if let Some(query) = components.query {
-                    path.push_str(&format!("?{query}"));
-                }
-                request.header.uri = format!("{scp_uri}{path}");
+    /// Keep what `response` says of the overload of this SCP.
+    pub(crate) fn note_overload(&self, response: &SbiResponse, now: Instant) {
+        let ocis = response
+            .http
+            .get_header_all(crate::constants::custom_header::OCI);
+        let made_here = made_by_relay(response);
+        let of_scp = |raw: &String| match Oci::parse(raw) {
+            Some(oci) if oci.extra.is_empty() => made_here.then(|| raw.clone()),
+            Some(mut oci) if oci.extra.iter().all(|(scope, _)| is_scp_scope(scope)) => {
+                // All requests to this SCP (TS 29.500 Table 6.4.3.4.5.4-1).
+                oci.extra.clear();
+                Some(oci.to_header())
             }
-            None => {
-                request.header.uri = format!("{}{}", scp_uri, request.header.uri);
-            }
-        }
-
-        let routing_info = ScpRoutingInfo {
-            target_nf_type,
-            target_nf_instance_id: None,
-            target_service,
-            scp_binding: binding,
+            _ => None,
         };
-
-        Ok((request, routing_info))
-    }
-
-    /// Extract target from response (for delegated routing)
-    pub fn extract_scp_from_response(&self, response: &SbiResponse) -> Option<ScpBinding> {
-        // Check for 3gpp-Sbi-Routing-Binding header. The lookup is
-        // case-insensitive: hyper lowercases all HTTP/2 header names.
-        if let Some(binding_header) = response.http.routing_binding() {
-            // Parse binding header (simplified)
-            // Format: scp=<scp-fqdn>;<instance-id>=<id>
-            return self.parse_routing_binding(binding_header);
+        let ocis: Vec<String> = ocis.iter().filter_map(of_scp).collect();
+        if !ocis.is_empty() {
+            let registry = self.client.overload_registry();
+            registry.record(&self.origin, &ocis, now);
         }
-
-        None
-    }
-
-    /// Parse routing binding header
-    fn parse_routing_binding(&self, header: &str) -> Option<ScpBinding> {
-        // Simplified parsing - in real implementation, parse according to 3GPP spec
-        let parts: HashMap<&str, &str> = header
-            .split(';')
-            .filter_map(|part| {
-                let mut kv = part.split('=');
-                Some((kv.next()?, kv.next()?))
-            })
-            .collect();
-
-        let fqdn = parts.get("scp")?.to_string();
-        let instance_id = parts.get("instance-id")?.to_string();
-
-        // Extract address and port from FQDN
-        let (addr, port) = if fqdn.contains(':') {
-            let mut parts = fqdn.splitn(2, ':');
-            let addr = parts.next()?.to_string();
-            let port = parts.next()?.parse().ok()?;
-            (addr, port)
-        } else {
-            (fqdn.clone(), 80)
-        };
-
-        Some(ScpBinding::new(instance_id, fqdn, addr, port))
-    }
-
-    /// Clear all bindings
-    pub fn clear_bindings(&self) {
-        let mut bindings = self.bindings.write().unwrap();
-        bindings.clear();
     }
 }
 
-impl Default for ScpRouter {
-    fn default() -> Self {
-        Self::new()
+fn is_scp_scope(scope: &str) -> bool {
+    scope.eq_ignore_ascii_case("SCP-FQDN")
+}
+
+fn hop_of(uri: &str, profile: SbiProfile) -> Result<Hop, String> {
+    let wrong = |why: &str| format!("{SCP_ENV}: {uri:?} {why}");
+    let shape = "is not an apiRoot, http(s)://host[:port][/prefix]";
+    let (scheme, rest) = match uri.split_once("://") {
+        Some(("https", rest)) => (UriScheme::Https, rest),
+        Some(("http", rest)) => (UriScheme::Http, rest),
+        _ => return Err(wrong(shape)),
+    };
+    let config = |host: &str, port| sbi_client_config_for_profile(host, port, profile);
+    let (authority, prefix) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let port_at = authority
+        .rfind(':')
+        .filter(|n| !authority[*n..].contains(']'));
+    let (host, port) = match port_at {
+        Some(n) => (&authority[..n], authority[n + 1..].parse().ok()),
+        None => (authority, Some(scheme.default_port())),
+    };
+    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+    let valid = match bare {
+        Some(v6) => v6.parse::<std::net::Ipv6Addr>().is_ok(),
+        None => {
+            let of_name = |c: char| c.is_ascii_alphanumeric() || ".-_".contains(c);
+            !host.is_empty() && host.chars().all(of_name)
+        }
+    };
+    let port = port.filter(|p| *p != 0 && valid && !prefix.contains(['?', '#', ' ']));
+    let config: SbiClientConfig = config(bare.unwrap_or(host), port.ok_or_else(|| wrong(shape))?);
+    if config.scheme != scheme {
+        let wanted = config.scheme;
+        return Err(wrong(&format!("is not {wanted}, as the SBI profile is")));
+    }
+    Ok(Hop {
+        origin: config.base_uri(),
+        client: SbiClient::new(config),
+        prefix: prefix.trim_end_matches('/').to_string(),
+        failed: Mutex::new(None),
+    })
+}
+
+/// Whether an SCP or a SEPP made this answer, and not the producer: its `Server` header has
+/// the type of the NF that did (TS 29.500 §6.10.8.2).
+pub fn made_by_relay(response: &SbiResponse) -> bool {
+    let server = response.http.get_header("Server").map(|v| v.trim());
+    let nf_type = server.and_then(|v| v.split(['-', ' ']).next());
+    nf_type.is_some_and(|t| t.eq_ignore_ascii_case("SCP") || t.eq_ignore_ascii_case("SEPP"))
+}
+
+/// What `response` of `scp` says of the way to the producer at `origin`. `None` is an answer
+/// for the caller.
+///
+/// A gateway that got no answer (504) or a broken one (502) sent the request, so that is not
+/// "not reached", whatever the 502 gives as its cause.
+pub(crate) fn failure(response: &SbiResponse, scp: &str, origin: &str) -> Option<SbiError> {
+    if !matches!(response.status, 502 | 504) || !made_by_relay(response) {
+        return None;
+    }
+    let body = response.http.content.as_deref().unwrap_or_default();
+    let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let cause = body.get("cause").and_then(|cause| cause.as_str());
+    let what = || format!("{origin}, by the SCP {scp}");
+    match (response.status, cause) {
+        (504, Some("TARGET_NF_NOT_REACHABLE")) => Some(SbiError::TargetNotReached(what())),
+        (504, None) => Some(SbiError::Timeout),
+        (502, None | Some("TARGET_NF_NOT_REACHABLE")) => Some(SbiError::SentButFailed(what())),
+        _ => None,
     }
 }
 
-/// Global SCP router instance
-static GLOBAL_SCP_ROUTER: std::sync::OnceLock<ScpRouter> = std::sync::OnceLock::new();
-
-/// Get global SCP router
-pub fn global_scp_router() -> &'static ScpRouter {
-    GLOBAL_SCP_ROUTER.get_or_init(ScpRouter::new)
+fn from_env() -> &'static Result<Option<Arc<Scps>>, String> {
+    static SCPS: OnceLock<Result<Option<Arc<Scps>>, String>> = OnceLock::new();
+    SCPS.get_or_init(|| {
+        let list = std::env::var(SCP_ENV).unwrap_or_default();
+        let scps = Scps::parse(&list, SbiProfile::resolve());
+        match &scps {
+            Ok(Some(scps)) => log::info!("requests to other NFs go through the SCP {scps:?}"),
+            Ok(None) => {}
+            Err(why) => log::error!("{why}; no request is sent to another NF"),
+        }
+        scps
+    })
 }
 
-/// Initialize SCP router
-pub fn init_scp_router() {
-    let _ = global_scp_router();
+/// The SCPs of [`SCP_ENV`]. With a value that cannot be used every request fails: none
+/// goes past the SCP that the operator wanted.
+pub fn configured() -> Option<Arc<Scps>> {
+    static NONE_USABLE: OnceLock<Arc<Scps>> = OnceLock::new();
+    match from_env() {
+        Ok(scps) => scps.clone(),
+        Err(_) => Some(
+            NONE_USABLE
+                .get_or_init(|| Arc::new(Scps::of(Vec::new())))
+                .clone(),
+        ),
+    }
 }
 
-/// SCP-specific errors
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum ScpError {
-    #[error("SCP routing disabled")]
-    ScpRoutingDisabled,
-
-    #[error("No SCP binding found")]
-    NoScpBinding,
-
-    #[error("Invalid routing binding header")]
-    InvalidRoutingBinding,
+/// Why [`SCP_ENV`] cannot be used, for the start of an NF.
+pub fn check_configured() -> Result<(), String> {
+    from_env().as_ref().map(|_| ()).map_err(String::clone)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_scp_binding_creation() {
-        let binding = ScpBinding::new(
-            "scp-001".to_string(),
-            "scp.example.com".to_string(),
-            "10.0.0.1".to_string(),
-            8080,
-        );
-
-        assert_eq!(binding.scp_instance_id, "scp-001");
-        assert_eq!(binding.scp_fqdn, "scp.example.com");
-        assert_eq!(binding.scp_addr, "10.0.0.1");
-        assert_eq!(binding.scp_port, 8080);
-        assert_eq!(binding.uri(), "http://10.0.0.1:8080");
-    }
-
-    #[test]
-    fn test_scp_router_binding() {
-        let router = ScpRouter::new();
-
-        let binding = ScpBinding::new(
-            "scp-001".to_string(),
-            "scp.example.com".to_string(),
-            "10.0.0.1".to_string(),
-            8080,
-        );
-
-        router.add_binding(NfType::Amf, binding.clone());
-
-        let retrieved = router.get_binding(NfType::Amf);
-        assert!(retrieved.is_some());
-        assert_eq!(retrieved.unwrap().scp_instance_id, "scp-001");
-    }
-
-    #[test]
-    fn test_scp_router_default() {
-        let router = ScpRouter::new();
-
-        let default_binding = ScpBinding::new(
-            "scp-default".to_string(),
-            "default-scp.example.com".to_string(),
-            "10.0.0.2".to_string(),
-            8080,
-        );
-
-        router.set_default_scp(default_binding);
-
-        // Should return default when no specific binding exists
-        let retrieved = router.get_binding(NfType::Smf);
-        assert!(retrieved.is_some());
-        assert_eq!(retrieved.unwrap().scp_instance_id, "scp-default");
-    }
-
-    #[test]
-    fn test_scp_router_enabled() {
-        let mut router = ScpRouter::new();
-        assert!(router.is_enabled());
-
-        router.set_enabled(false);
-        assert!(!router.is_enabled());
-
-        router.set_enabled(true);
-        assert!(router.is_enabled());
-    }
-
-    #[test]
-    fn test_routing_mode() {
-        let modes = vec![
-            ScpRoutingMode::Direct,
-            ScpRoutingMode::Indirect,
-            ScpRoutingMode::Delegated,
-        ];
-
-        for mode in modes {
-            let mut binding = ScpBinding::new(
-                "test".to_string(),
-                "test.com".to_string(),
-                "1.2.3.4".to_string(),
-                80,
-            );
-            binding.mode = mode;
-            assert_eq!(binding.mode, mode);
-        }
-    }
-
-    #[test]
-    fn test_next_binding_reselection() {
-        let router = ScpRouter::new();
-        router.add_binding(
-            NfType::Amf,
-            ScpBinding::new("scp-a".into(), "a.com".into(), "1.1.1.1".into(), 80),
-        );
-        router.add_binding(
-            NfType::Amf,
-            ScpBinding::new("scp-b".into(), "b.com".into(), "2.2.2.2".into(), 80),
-        );
-
-        // No exclusions → first binding.
-        assert_eq!(
-            router
-                .next_binding(NfType::Amf, &[])
-                .unwrap()
-                .scp_instance_id,
-            "scp-a"
-        );
-        // Exclude the first → reselect the alternate.
-        assert_eq!(
-            router
-                .next_binding(NfType::Amf, &["scp-a".to_string()])
-                .unwrap()
-                .scp_instance_id,
-            "scp-b"
-        );
-        // Exclude all specific bindings → falls back to default SCP when set.
-        assert!(router
-            .next_binding(NfType::Amf, &["scp-a".to_string(), "scp-b".to_string()])
-            .is_none());
-        router.set_default_scp(ScpBinding::new(
-            "scp-def".into(),
-            "d.com".into(),
-            "3.3.3.3".into(),
-            80,
-        ));
-        assert_eq!(
-            router
-                .next_binding(NfType::Amf, &["scp-a".to_string(), "scp-b".to_string()])
-                .unwrap()
-                .scp_instance_id,
-            "scp-def"
-        );
-    }
-
-    #[test]
-    fn test_clear_bindings() {
-        let router = ScpRouter::new();
-
-        router.add_binding(
-            NfType::Amf,
-            ScpBinding::new(
-                "scp-1".to_string(),
-                "scp1.com".to_string(),
-                "1.1.1.1".to_string(),
-                80,
-            ),
-        );
-
-        router.add_binding(
-            NfType::Smf,
-            ScpBinding::new(
-                "scp-2".to_string(),
-                "scp2.com".to_string(),
-                "2.2.2.2".to_string(),
-                80,
-            ),
-        );
-
-        router.clear_bindings();
-
-        assert!(router.get_binding(NfType::Amf).is_none());
-        assert!(router.get_binding(NfType::Smf).is_none());
-    }
-}
+#[path = "scp_tests.rs"]
+mod tests;

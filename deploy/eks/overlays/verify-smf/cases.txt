@@ -110,3 +110,8 @@ log-identities released=204 emergency=201/EST-ACCEPT supi=0 pei=0 names=3
 edge-dns contexts=1 dns=192\.0\.2\.53,198\.51\.100\.53 report=204 wrong=400/MANDATORY_IE_INCORRECT
 edge-dns deleted=1 late_report=404/DNS_CONTEXT_NOT_FOUND
 edge-dns refused_dns=198\.51\.100\.53
+# usage (#3157): the threshold at the UPF, the same report from the UPF twice with a PCF that answers 503
+# first (5100 sent two times, not four), the next threshold, and the rest in the delete.
+usage features=110 threshold=5000
+usage reported=5100,5100 next_threshold=3000
+usage rest=700

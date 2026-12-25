@@ -125,9 +125,7 @@ pub use pubsub::{
     EventBroker, EventFilter, EventReplayBuffer, SbiEvent, SbiEventCategory, Subscription,
     SubscriptionId,
 };
-pub use scp::{
-    global_scp_router, init_scp_router, ScpBinding, ScpRouter, ScpRoutingInfo, ScpRoutingMode,
-};
+pub use scp::{Scps, SCP_ENV};
 pub use security::{
     authorize_sbi_request, extract_bearer_token, NrfSecurityConfig, PqcKeyExchange, PqcSignature,
     PqcTlsConfig, SbiSecurityPolicy, TlsPaths, TlsVersion,

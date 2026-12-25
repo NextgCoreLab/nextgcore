@@ -6,7 +6,9 @@
 //! its set has the association too (TS 23.501 §5.21.3.2); any other PCF does not, and
 //! its 404 would say nothing about the association.
 
-use nextgcore_sbi::message::SbiResponse;
+use nextgcore_sbi::constants::custom_header::REQUEST_INFO;
+use nextgcore_sbi::error::SbiError;
+use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::uri_encode::uri_authority;
 
 use crate::policy::{
@@ -31,6 +33,12 @@ pub struct SmPolicyAssociation {
     pub sm_policy_uri: Option<String>,
     #[serde(default)]
     pub pcf: PcfIdentity,
+    /// The usage its delete reports (#3157, TS 29.512 §4.2.5.3).
+    #[serde(default)]
+    pub usage: crate::usage_mon::UsageByLimit,
+    /// The session (by the SMF's N4 SEID) whose last usage the delete waits for.
+    #[serde(skip)]
+    pub usage_of: Option<u64>,
 }
 
 /// The absolute URI of a created association: `location` as the PCF gave it, a relative
@@ -62,6 +70,23 @@ fn parts(uri: &str) -> Option<(String, u16, &str)> {
     Some((host, port, path))
 }
 
+/// What a request that is not idempotent carries so that the PCF knows it when it comes again
+/// (TS 29.500 §5.2.8, §5.2.3.3.12).
+#[derive(Debug)]
+pub struct RequestInfo<'a> {
+    pub idempotency_key: &'a str,
+    /// It was sent and got no answer, so the PCF may have processed it: before the call for a
+    /// repeat, and after it for the next one.
+    pub sent: bool,
+}
+
+impl RequestInfo<'_> {
+    fn header(&self) -> String {
+        let again = if self.sent { "retrans=true; " } else { "" };
+        format!("{again}idempotency-key={}", self.idempotency_key)
+    }
+}
+
 impl SmPolicyAssociation {
     /// The association `decision` created at `pcf`; `None` for a config default, which
     /// no PCF gave.
@@ -70,6 +95,7 @@ impl SmPolicyAssociation {
             sm_policy_id: decision.sm_policy_id.clone(),
             sm_policy_uri: decision.sm_policy_uri.clone(),
             pcf: pcf.clone(),
+            ..Default::default()
         })
     }
 
@@ -90,6 +116,16 @@ impl SmPolicyAssociation {
         operation: &str,
         body: &serde_json::Value,
     ) -> Result<SbiResponse, PolicyError> {
+        self.post_with(operation, body, None).await
+    }
+
+    /// [`Self::post`], with `info` about the request.
+    pub async fn post_with(
+        &self,
+        operation: &str,
+        body: &serde_json::Value,
+        mut info: Option<&mut RequestInfo<'_>>,
+    ) -> Result<SbiResponse, PolicyError> {
         let mut failed = None;
         let mut tried = None;
         if let Some((host, port, path)) = self.sm_policy_uri.as_deref().and_then(parts) {
@@ -98,7 +134,8 @@ impl SmPolicyAssociation {
                 port,
                 ..Default::default()
             };
-            match post_at(&own, &format!("{path}/{operation}"), body).await {
+            let path = format!("{path}/{operation}");
+            match post_at(&own, &path, body, info.as_deref_mut()).await {
                 Ok(response) => return Ok(response),
                 Err(e) => failed = Some(e),
             }
@@ -119,7 +156,7 @@ impl SmPolicyAssociation {
                     uri_authority(&pcf.host, pcf.port)
                 );
             }
-            match post_at(pcf, &path, body).await {
+            match post_at(pcf, &path, body, info.as_deref_mut()).await {
                 Ok(response) => return Ok(response),
                 Err(e) => failed = Some(e),
             }
@@ -172,12 +209,19 @@ async fn post_at(
     pcf: &PcfEndpoint,
     path: &str,
     body: &serde_json::Value,
+    info: Option<&mut RequestInfo<'_>>,
 ) -> Result<SbiResponse, PolicyError> {
-    let response = pcf
-        .client()
-        .post_json(path, body)
-        .await
+    let mut request = SbiRequest::post(path)
+        .with_json_body(body)
         .map_err(|e| PolicyError::Transport(e.to_string()))?;
+    if let Some(info) = &info {
+        request = request.with_header(REQUEST_INFO, info.header());
+    }
+    let answer = pcf.client().send_request(request).await;
+    if let (Err(e), Some(info)) = (&answer, info) {
+        info.sent |= !e.is_undelivered() && !matches!(e, SbiError::OverloadShed(_));
+    }
+    let response = answer.map_err(|e| PolicyError::Transport(e.to_string()))?;
     match &response.header.authority {
         Some(other) if response.status == 404 => Err(PolicyError::Transport(format!(
             "not reached; the PCF at {other} does not have the association"
@@ -202,6 +246,7 @@ impl SmPolicyAssociation {
             sm_policy_id: id.to_string(),
             sm_policy_uri: Some(resource_uri(None, id, (&pcf.host, pcf.port))),
             pcf: pcf.identity(),
+            ..Default::default()
         }
     }
 }
@@ -563,5 +608,49 @@ mod tests {
         }
         proxy.abort();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), server.stop()).await;
+    }
+
+    /// A connection that ends behind the request leaves open whether it was processed; one
+    /// that is refused does not.
+    #[tokio::test]
+    async fn a_request_that_got_no_answer_is_told_from_one_not_sent_3157() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _ambient = crate::context::AmbientRestore::new(&_state);
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        std::env::remove_var("PCF_URI");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            // An empty SETTINGS frame, and then all of the request is read.
+            let settings = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+            stream.write_all(&settings).await.unwrap();
+            let mut got = Vec::new();
+            while !got.windows(4).any(|w| w == b"US_R") {
+                assert!(stream.read_buf(&mut got).await.unwrap() > 0);
+            }
+        });
+        let association = SmPolicyAssociation {
+            sm_policy_uri: Some(resource_uri(None, "pol", ("127.0.0.1", port))),
+            ..SmPolicyAssociation::by_id("pol")
+        };
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            let mut info = RequestInfo {
+                idempotency_key: "k",
+                sent: false,
+            };
+            let body = json!({ "repPolicyCtrlReqTriggers": ["US_RE"] });
+            let answer = policy::post_usage_report(&association, &body, &mut info).await;
+            assert!(
+                matches!(answer, Err(PolicyError::Transport(_))),
+                "{answer:?}"
+            );
+            sent.push(info.sent);
+        }
+        assert_eq!(sent, [true, false]);
+        peer.await.unwrap();
     }
 }

@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use nextgcore_sbi::constants::custom_header;
+use nextgcore_sbi::message::SbiRequest;
 use serde_json::{json, Map, Value};
 
 use crate::context::{pcf_self, PcfSess};
@@ -638,6 +640,52 @@ where
         result
     };
     (result, ue.share_out(supi, None))
+}
+
+/// How many updates with usage are remembered for each session.
+const REQUESTS_KEPT: usize = 8;
+
+/// `reports` of `request`, without usage when this request came before: the SMF got no answer
+/// and sent it again with its idempotency key (#3157, TS 29.500 §5.2.8). It is answered on the
+/// state of now.
+pub fn not_counted_yet(
+    sess: &PcfSess,
+    request: &SbiRequest,
+    mut reports: Vec<(String, Used)>,
+) -> Vec<(String, Used)> {
+    let info = request.http.get_header(custom_header::REQUEST_INFO);
+    let key = info.and_then(|info| {
+        let mut parameters = info.split(';').filter_map(|p| p.split_once('='));
+        let (_, key) = parameters.find(|(name, _)| name.trim() == "idempotency-key")?;
+        let key = key.trim().trim_matches('"');
+        (1..=128).contains(&key.len()).then(|| key.to_string())
+    });
+    let Some(key) = key else {
+        return reports;
+    };
+    let pcf = pcf_self();
+    let counted = pcf.read().ok().and_then(|ctx| {
+        ctx.sess_modify(sess.id, |s| {
+            let counted = s.usage_requests.contains(&key);
+            if !counted {
+                if s.usage_requests.len() == REQUESTS_KEPT {
+                    s.usage_requests.remove(0);
+                }
+                s.usage_requests.push(key);
+            }
+            counted
+        })
+    });
+    if counted == Some(true) {
+        log::info!(
+            "[sm_policy_id={}] the usage report came again: counted once",
+            sess.sm_policy_id
+        );
+        reports
+            .iter_mut()
+            .for_each(|(_, used)| *used = Used::default());
+    }
+    reports
 }
 
 /// The SMF reported usage of `sess`: the members of the decision to answer (§4.2.4.10.1).
