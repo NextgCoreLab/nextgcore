@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# The run of verify-amf, called by k8s/demo-check.sh with NAMESPACE, VERIFY_CASE and OUT set.
+#
+# The AMF gets a second slice: it serves SST 1 and SST 2 with SD 00000A. The subscriber of
+# ue-slice has SST 1 (default), SST 2 with SD 00000A and SST 3. The UE asks for SST 2 with SD
+# 00000A, SST 3 and SST 9, and for a PDU session on each of the first two.
+# VERIFY_CASE is one of these cases, or `all`, in this order:
+#
+#   allowed   #2794  The Allowed NSSAI of ue-slice is SST 2 with SD 00000A only, and SST 9, which
+#                    is not subscribed, is rejected for the PLMN. SST 3 is rejected too, because
+#                    the AMF does not serve it. The first UE, which asks for SST 1, gets SST 1.
+#   nssf      #2815  The NSSF is asked for ue-slice, whose SST 3 the AMF does not serve, and not
+#                    for the first UE.
+#   session   #2793  The session of ue-slice is on SST 2 with SD 00000A, and the UE has its
+#                    address.
+#   refused   #2793  The session on SST 3 is sent back to the UE, and no SMF is asked for it.
+#
+# A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
+# exit 0 only if all pass. At the end no container may have restarted, and the AMF gets its
+# configuration back.
+#
+# Everything goes through kubectl inside the namespace: no port-forward, nothing published.
+# Captures under $OUT/scenario/.
+set -uo pipefail
+: "${NAMESPACE:?}" "${OUT:?}"
+CASE="${VERIFY_CASE:-all}"
+CASES="allowed nssf session refused"
+K=(kubectl -n "${NAMESPACE}")
+S="${OUT}/scenario"
+POLL="${VERIFY_POLL:-3}"
+say() { printf '[scenario] %s\n' "$*"; }
+die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
+[[ "${CASE}" == all || " ${CASES} " == *" ${CASE} "* ]] || die "no case '${CASE}': all ${CASES}"
+mkdir -p "${S}" || die "cannot write ${S}"
+
+wait_for() { # SECS CMD...: until CMD succeeds
+  local end=$(($(date +%s) + $1)); shift
+  until "$@"; do
+    (($(date +%s) < end)) || return 1
+    sleep "${POLL}"
+  done
+}
+amf_log() { "${K[@]}" logs deploy/amf -c amf 2>/dev/null; }
+logged() { amf_log | grep -qE -- "$1"; }
+selections() { # the slice selections the NSSF answered with 200, or `none`
+  "${K[@]}" exec deploy/amf -c amf -- curl -sf --max-time 5 http://nssf:9090/metrics 2>/dev/null \
+    | awk '$1 == "nssf_selections_total{result=\"success\"}" {v = $2} END {print (v == "" ? "none" : v)}'
+}
+patch_file() { # CONFIGMAP KEY FILE
+  "${K[@]}" patch configmap "$1" --type merge \
+    -p "$(python3 -c 'import json, sys; print(json.dumps({"data": {sys.argv[1]: open(sys.argv[2]).read()}}))' "$2" "$3")" >/dev/null
+}
+roll_amf() {
+  "${K[@]}" rollout restart deployment/amf >/dev/null && "${K[@]}" rollout status deployment/amf --timeout=300s >/dev/null
+}
+
+# --- set-up ----------------------------------------------------------------------------------
+"${K[@]}" get configmap nextgcore-configs -o jsonpath='{.data.amf\.yaml}' >"${S}/amf.yaml" \
+  && [[ "$(grep -cE '^ *- sst: 1$' "${S}/amf.yaml")" == 1 ]] || die "amf.yaml has not the one slice SST 1"
+restore() { patch_file nextgcore-configs amf.yaml "${S}/amf.yaml" && roll_amf; }
+awk '{print} /^ *- sst: 1$/ {i = $0; sub(/-.*/, "", i); print i "- sst: 2"; print i "  sd: 10"}' \
+  "${S}/amf.yaml" >"${S}/amf-two-slices.yaml"
+
+# The first UE's configuration, with its own SUPI, slices and sessions.
+"${K[@]}" get configmap nextgsim-configs -o jsonpath='{.data.ue\.yaml}' >"${S}/ue.yaml" || die "no ue.yaml"
+{
+  awk '/^[^ #]/ {drop = ($0 ~ /^(sessions|configured_nssai):/)} !drop' "${S}/ue.yaml" \
+    | sed 's/999700000000001/999700000000003/'
+  cat <<'YAML'
+sessions:
+  - {type: Ipv4, s_nssai: {sst: 2, sd: [0, 0, 10]}, apn: "internet", is_emergency: false}
+  - {type: Ipv4, s_nssai: {sst: 3, sd: null}, apn: "internet", is_emergency: false}
+configured_nssai:
+  slices:
+    - {sst: 2, sd: [0, 0, 10]}
+    - {sst: 3, sd: null}
+    - {sst: 9, sd: null}
+YAML
+} >"${S}/ue-slice.yaml"
+grep -q 999700000000003 "${S}/ue-slice.yaml" || die "ue.yaml has not the SUPI 999700000000001"
+
+MONGO_POD="$("${K[@]}" get pod -l app.kubernetes.io/name=mongodb -o jsonpath='{.items[0].metadata.name}')"
+# shellcheck disable=SC2016  # `$set` is mongosh's operator, not a shell expansion
+"${K[@]}" exec "${MONGO_POD:-none}" -- mongosh --quiet nextgcore --eval '
+  const s = db.subscribers.findOne({imsi: "999700000000001"}, {_id: 0});
+  const one = s.slice[0];
+  s.imsi = "999700000000003"; s.msisdn = ["821000000003"];
+  s.slice = [
+    {...one, sst: 1, default_indicator: true},
+    {...one, sst: 2, sd: "00000A", default_indicator: false},
+    {...one, sst: 3, default_indicator: false},
+  ];
+  db.subscribers.updateOne({imsi: s.imsi}, {$set: s}, {upsert: true});
+  print("seeded " + s.slice.length + " slices");' >"${S}/seed.txt" 2>&1
+grep -q '^seeded 3 slices' "${S}/seed.txt" || die "the subscriber of ue-slice: $(tail -1 "${S}/seed.txt")"
+
+trap 'restore || say "the AMF has not its configuration back"' EXIT
+patch_file nextgcore-configs amf.yaml "${S}/amf-two-slices.yaml" && roll_amf || die "the AMF did not start with two slices"
+# The restart ended the first UE's registration; it registers again on its own or is started again.
+"${K[@]}" rollout restart deployment/ue >/dev/null && "${K[@]}" rollout status deployment/ue --timeout=300s >/dev/null \
+  || die "the first UE did not start"
+wait_for 180 logged 'Allowed NSSAI \[1\]' || say "the first UE has not registered on SST 1"
+before="$(selections)"
+patch_file verify-amf-ue ue.yaml "${S}/ue-slice.yaml" && "${K[@]}" scale deployment/ue-slice --replicas=1 >/dev/null \
+  && "${K[@]}" rollout status deployment/ue-slice --timeout=300s >/dev/null || die "ue-slice did not start"
+wait_for 180 logged 'its S-NSSAI is not in the Allowed NSSAI'
+wait_for 60 logged 'CreateSMContext for .* on S-NSSAI 2/00000a'
+amf_log >"${S}/amf.log"
+after="$(selections)"
+
+# --- the cases -------------------------------------------------------------------------------
+# The registration of ue-slice is the one in which SST 9 is rejected.
+LINE='UE ([0-9]+): Allowed NSSAI \[([^]]*)\], rejected for the PLMN \[([^]]*)\], for the registration area \[([^]]*)\]'
+[[ "$(grep -E "${LINE}" "${S}/amf.log" | grep -E '\[([^]]*, )?9(, [^]]*)?\]' | tail -1)" =~ ${LINE} ]]
+ue="${BASH_REMATCH[1]:-none}" allowed="${BASH_REMATCH[2]:-}" plmn="${BASH_REMATCH[3]:-}" area="${BASH_REMATCH[4]:-}"
+
+# Each case_* sets `seen`, and returns 0 if that is what must be seen.
+case_allowed() {
+  local first
+  first="$(grep -cE 'Allowed NSSAI \[1\], rejected for the PLMN \[\], for the registration area \[\]' "${S}/amf.log")"
+  seen="ue-slice: allowed=[${allowed}] plmn=[${plmn}] area=[${area}]; first UE on SST 1: ${first}"
+  [[ "${allowed}" == 2/00000a && ", ${plmn}, " == *", 9, "* && ", ${plmn}, ${area}, " == *", 3, "* ]] && ((first >= 1))
+}
+case_nssf() {
+  seen="selections=${before}->${after} unanswered=$(grep -c 'No slice selection from the NSSF' "${S}/amf.log")"
+  # The series is not there before the first one.
+  [[ "${before}" =~ ^(none|0)$ && "${after}" =~ ^[1-9] && "${seen}" == *"unanswered=0" ]]
+}
+sessions() { # the slices the AMF asked an SMF for, for ue-slice
+  sed -nE "s/.*UE ${ue}: CreateSMContext for .* on S-NSSAI ([^,]*), off .*/\1/p" "${S}/amf.log" | sort -u | xargs
+}
+case_session() {
+  local address
+  has_address() { address="$("${K[@]}" exec deploy/ue-slice -c ue -- ip -4 -o addr show uesimtun0 2>/dev/null | awk '{print $4}')"; [[ -n "${address}" ]]; }
+  wait_for 120 has_address
+  seen="slices=$(sessions) address=${address:-none}"
+  [[ "${seen}" == "slices=2/00000a address="[0-9]* ]]
+}
+case_refused() {
+  local back
+  back="$(grep -cE "UE ${ue}: 5GSM message for PSI=[0-9]+ not forwarded .*its S-NSSAI is not in the Allowed NSSAI" "${S}/amf.log")"
+  seen="sent back=${back} slices=$(sessions)"
+  ((back >= 1)) && [[ " $(sessions) " != *" 3 "* ]]
+}
+
+: >"${S}/results.txt"
+failed=""
+for c in ${CASES}; do
+  [[ "${CASE}" == all || "${CASE}" == "${c}" ]] || continue
+  seen=""
+  if "case_${c}"; then v=PASS; else v=FAIL failed+=" ${c}"; fi
+  printf '%s %s: %s\n' "${v}" "${c}" "${seen}" | tee -a "${S}/results.txt"
+done
+"${K[@]}" get pods -l 'app.kubernetes.io/name in (amf,nssf,ue-slice)' \
+  -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.name}={.restartCount} {end}{end}' >"${S}/restarts.txt"
+restarts="$(tr ' ' '\n' <"${S}/restarts.txt" | sort -u | xargs)"
+[[ "${restarts}" == "amf=0 nssf=0 ue=0" ]] || die "containers restarted, or are not there: ${restarts}"
+[[ -z "${failed}" ]] || die "not every case gave what it must:${failed}"
+trap - EXIT
+restore || die "the AMF has not its configuration back"
+say "PASS: $(grep -c . "${S}/results.txt") case(s)"

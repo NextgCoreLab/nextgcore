@@ -1,0 +1,18 @@
+# verify-nwdaf: the NF load a consumer gets from the NWDAF, with the base core's NRF as the
+# data source. Not a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-nwdaf                        every case
+#   VERIFY_CASE=prediction k8s/demo-check.sh verify-nwdaf    one of them (scenario.sh)
+#
+#   nwdaf.yaml         nwdafd of the stock image
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# No Service, no published port, no privilege, no host path and no node change, so EKS,
+# kind and OpenShift run the same render. The NRF reaches the NWDAF at its pod address.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - nwdaf.yaml

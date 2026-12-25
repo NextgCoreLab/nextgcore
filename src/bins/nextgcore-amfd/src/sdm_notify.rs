@@ -347,9 +347,8 @@ fn check_applicable(
     }
     // #1776: a change of the UE-AMBR is not refused for a CM-CONNECTED UE; the Namf
     // handler has the NGAP task modify its UE context at NG-RAN (TS 23.502 §4.5.1).
-    // The whole `nssai` member, not only the defaults `parse_am_data` reads: its
-    // `singleNssais` (the non-default subscribed S-NSSAIs, TS 29.503 §6.1.6.2.2) is
-    // acted on by nothing here, so a change of it must be refused too (R13 M1).
+    // The whole `nssai` member: the default and the other subscribed S-NSSAIs (TS 29.503
+    // §6.1.6.2.2) both decide the Allowed NSSAI at registration (R13 M1, #2794).
     if before.get("nssai") != after.get("nssai") {
         return Err(NotApplied::NotAllowed(
             "a change of the subscribed S-NSSAIs: the Allowed NSSAI is decided at \

@@ -173,6 +173,7 @@ fn granted(id: &str, secs: u64, owner: Option<&str>) -> nextgcore_nrfd::Subscrip
         validity_duration: secs,
         req_notif_events: None,
         service_map: false,
+        consumer: Default::default(),
         notif_condition: None,
         owner: owner.map(str::to_string),
     }

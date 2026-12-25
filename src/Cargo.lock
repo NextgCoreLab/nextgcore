@@ -3004,6 +3004,7 @@ dependencies = [
  "nextgcore-sbi",
  "p256",
  "proptest",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -3225,6 +3226,7 @@ dependencies = [
  "nextgcore-sbi",
  "p256",
  "proptest",
+ "rand 0.9.2",
  "rcgen",
  "serde",
  "serde_json",
@@ -3302,6 +3304,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

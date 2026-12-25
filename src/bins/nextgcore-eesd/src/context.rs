@@ -19,8 +19,8 @@ use crate::eec::{
 use crate::served::{names_eas, Actor};
 use crate::services::{
     ACInfoNotification, ACInfoSubscription, ACInformation, ACRParamsInfo, AcrMgntEventReport,
-    AcrMgntEventsNotification, AcrMgntEventsSubscription, CommonEASInfo, EECContext,
-    ACINFO_PATCHABLE_FIELDS, ACRMGNT_PATCHABLE_FIELDS,
+    AcrMgntEventsNotification, AcrMgntEventsSubscription, EECContext, ACINFO_PATCHABLE_FIELDS,
+    ACRMGNT_PATCHABLE_FIELDS,
 };
 use crate::types::{
     apply_merge_patch, is_expired, DiscoveredEas, EasChange, EasDiscoveryFilter,
@@ -331,6 +331,11 @@ fn with_minted_exp_time(mut sub: EasDiscoverySubscription) -> EasDiscoverySubscr
     sub
 }
 
+/// #3039: whether an `expTime` is absent or can be read. One that cannot would never expire.
+pub fn has_valid_exp_time(exp_time: Option<&str>) -> bool {
+    exp_time.is_none_or(|t| crate::types::parse_rfc3339_to_epoch(t).is_some())
+}
+
 /// Make room for one more record moved off `base`. A record that still
 /// claims a context held here (`live`) is never dropped: its claim keeps that
 /// context from being tied to another ACR's report.
@@ -339,13 +344,7 @@ fn prune_acr_archive(states: &mut HashMap<String, AcrState>, base: &str, live: &
         .iter()
         .filter(|(_, st)| st.archived_from.as_deref() == Some(base))
         .filter(|(_, st)| st.status.as_ref().is_some_and(AcrStatus::is_terminal))
-        .filter(|(_, st)| {
-            [&st.transferred_cntx_ids, &st.held_cntx_ids]
-                .into_iter()
-                .flatten()
-                .flatten()
-                .all(|c| !live.contains(c))
-        })
+        .filter(|(_, st)| !claims_live_context(st, live))
         .map(|(k, st)| (st.finished_seq, k.clone()))
         .collect();
     if dead.len() < ACR_ARCHIVE_KEEP {
@@ -437,12 +436,92 @@ pub enum Owned {
     ActStatusSubscription,
 }
 
+/// #3038: how many ACR records and EEC contexts are kept, and for how long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelocationLimits {
+    /// The most ACR records.
+    pub acr_records: usize,
+    /// The most EEC contexts.
+    pub eec_contexts: usize,
+    /// How long, in seconds, an ACR without a result is kept, and an EEC context whose
+    /// EEC is not registered here.
+    pub lifetime_secs: i64,
+}
+
+impl RelocationLimits {
+    /// The most entries of a store with `total` places that one consumer has: half of
+    /// them, so that none can take the whole store.
+    fn share(total: usize) -> usize {
+        (total / 2).max(1)
+    }
+}
+
+impl Default for RelocationLimits {
+    fn default() -> Self {
+        Self {
+            acr_records: 4096,
+            eec_contexts: 1024,
+            lifetime_secs: 3600,
+        }
+    }
+}
+
+/// How long an ACR record is kept after its result: a late or repeated report of the same
+/// ACR is then still known.
+pub const ACR_FINISHED_KEEP_SECS: i64 = 600;
+
+/// Whether `st` claims an EEC context held here (`live`). Such a record stays: its claim
+/// keeps the context from being tied to another ACR's report.
+fn claims_live_context(st: &AcrState, live: &HashSet<String>) -> bool {
+    [&st.transferred_cntx_ids, &st.held_cntx_ids]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|c| live.contains(c))
+}
+
+/// Remove the ACR records whose time is over; returns how many.
+fn drop_lapsed_acrs(
+    states: &mut HashMap<String, AcrState>,
+    live: &HashSet<String>,
+    now: i64,
+    lifetime_secs: i64,
+) -> usize {
+    let before = states.len();
+    states.retain(|_, st| {
+        let finished = st.status.as_ref().is_some_and(AcrStatus::is_terminal);
+        let keep = if finished {
+            ACR_FINISHED_KEEP_SECS.min(lifetime_secs)
+        } else {
+            lifetime_secs
+        };
+        now.saturating_sub(st.stored_at) < keep || claims_live_context(st, live)
+    });
+    before - states.len()
+}
+
+/// Remove the oldest finished ACR record that `of` admits and that claims no context held
+/// here. False when there is none.
+fn drop_oldest_finished_acr(
+    states: &mut HashMap<String, AcrState>,
+    live: &HashSet<String>,
+    of: impl Fn(&AcrState) -> bool,
+) -> bool {
+    let oldest = states
+        .iter()
+        .filter(|(_, st)| st.status.as_ref().is_some_and(AcrStatus::is_terminal))
+        .filter(|(_, st)| of(st) && !claims_live_context(st, live))
+        .min_by_key(|(_, st)| (st.stored_at, st.finished_seq))
+        .map(|(k, _)| k.clone());
+    oldest.is_some_and(|k| states.remove(&k).is_some())
+}
+
 /// Why [`EesContext::eec_contexts_push`] stored nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextStoreError {
     /// A `cntxId` is held for, or given to, two EECs.
     OtherEec,
-    /// The capacity is exhausted.
+    /// The capacity, or the consumer's share of it, is exhausted.
     Capacity,
     /// The context store is not usable.
     Internal,
@@ -470,9 +549,6 @@ pub struct EesContext {
     disc_subscriptions: RwLock<HashMap<String, EasDiscoverySubscription>>,
     /// ACR relocation states (eesd-07), keyed by `"eecId:sEasId"`.
     acr_states: RwLock<HashMap<String, AcrState>>,
-    /// Declared common EASs (`eees-cea` `POST /declare`, D3), keyed by
-    /// `"{appGrpId}:{easId}"` (the spec op is accept-and-ack with no resource).
-    declared_common_eas: RwLock<HashMap<String, CommonEASInfo>>,
     /// AC Information subscriptions (`eees-appclientinformation`, TS 29.558
     /// §8.4). The spec `ACInfoSubscription` body carries NO id field: the
     /// server-minted `subscriptionId` lives only as this map's key (returned
@@ -503,6 +579,8 @@ pub struct EesContext {
     owners: RwLock<HashMap<(Owned, String), String>>,
     /// Maximum registrations (applied per resource family).
     max_eas: usize,
+    /// #3038: what the ACR and EEC context stores keep.
+    limits: RelocationLimits,
     /// Context initialized flag.
     initialized: AtomicBool,
 }
@@ -515,7 +593,6 @@ impl EesContext {
             eec_registrations: RwLock::new(HashMap::new()),
             disc_subscriptions: RwLock::new(HashMap::new()),
             acr_states: RwLock::new(HashMap::new()),
-            declared_common_eas: RwLock::new(HashMap::new()),
             app_client_infos: RwLock::new(HashMap::new()),
             acr_mgnt_subscriptions: RwLock::new(HashMap::new()),
             acrevents_subscriptions: RwLock::new(HashMap::new()),
@@ -523,6 +600,7 @@ impl EesContext {
             act_status_subscriptions: RwLock::new(HashMap::new()),
             owners: RwLock::new(HashMap::new()),
             max_eas: 0,
+            limits: RelocationLimits::default(),
             initialized: AtomicBool::new(false),
         }
     }
@@ -534,6 +612,10 @@ impl EesContext {
         self.max_eas = max_eas;
         self.initialized.store(true, Ordering::SeqCst);
         log::info!("EES context initialized with max {max_eas} EAS registrations");
+    }
+
+    pub fn set_relocation_limits(&mut self, limits: RelocationLimits) {
+        self.limits = limits;
     }
 
     pub fn fini(&mut self) {
@@ -554,9 +636,6 @@ impl EesContext {
         }
         if let Ok(mut states) = self.acr_states.write() {
             states.clear();
-        }
-        if let Ok(mut declared) = self.declared_common_eas.write() {
-            declared.clear();
         }
         if let Ok(mut infos) = self.app_client_infos.write() {
             infos.clear();
@@ -1443,10 +1522,101 @@ impl EesContext {
             }
         }
 
+        // #3039: expired AC information subscriptions (TS 29.558 §5.5.2.2.2).
+        if let Ok(mut subs) = self.app_client_infos.write() {
+            subs.retain(|id, s| {
+                let expired = is_expired(s.exp_time.as_deref(), now_epoch);
+                if expired {
+                    self.forget_owner(Owned::AcInfoSubscription, id);
+                    removed += 1;
+                }
+                !expired
+            });
+        }
+
+        removed += self.sweep_relocations(now_epoch);
+
         if removed > 0 {
             log::info!("EES lifecycle sweep removed {removed} expired registration(s)");
         }
         removed
+    }
+
+    /// #3038: remove the EEC contexts and ACR records whose time is over
+    /// ([`RelocationLimits`]). A context lives while its EEC is registered here, and the
+    /// lifetime after that. An ACR record lives at least as long as the context it claims.
+    fn sweep_relocations(&self, now: i64) -> usize {
+        let registered: HashSet<String> = self
+            .eec_registrations
+            .read()
+            .map(|eecs| eecs.values().map(|r| r.eec_id.clone()).collect())
+            .unwrap_or_default();
+        let mut removed = 0;
+        if let Ok(mut ctxs) = self.eec_contexts.write() {
+            removed += self.drop_lapsed_contexts(&mut ctxs, &registered, now);
+        }
+        let live = self.live_cntx_ids();
+        if let Ok(mut states) = self.acr_states.write() {
+            removed += drop_lapsed_acrs(&mut states, &live, now, self.limits.lifetime_secs);
+        }
+        removed
+    }
+
+    fn drop_lapsed_contexts(
+        &self,
+        ctxs: &mut HashMap<String, EECContext>,
+        registered: &HashSet<String>,
+        now: i64,
+    ) -> usize {
+        let before = ctxs.len();
+        ctxs.retain(|_, c| {
+            if registered.contains(&c.eec_id) {
+                c.seen_at = c.seen_at.max(now);
+            }
+            now.saturating_sub(c.seen_at) < self.limits.lifetime_secs
+        });
+        before - ctxs.len()
+    }
+
+    /// #3038: make sure that a record at `key`, for a request of the consumer `by`, has a
+    /// place. When the store or the consumer's share is full, first lapsed and then
+    /// finished records go; one in progress never does. Without a `key` the record there
+    /// is not replaced but kept beside the new one.
+    fn make_acr_room(
+        &self,
+        states: &mut HashMap<String, AcrState>,
+        live: &HashSet<String>,
+        key: Option<&str>,
+        by: Option<&str>,
+    ) -> Result<(), AcrContextError> {
+        // A record that replaces its predecessor needs no place of its own.
+        let replaces = key
+            .and_then(|k| states.get(k))
+            .is_some_and(|st| st.transferred_cntx_ids.is_none() && st.stored_by.as_deref() == by);
+        if replaces {
+            return Ok(());
+        }
+        let total = self.limits.acr_records.max(1);
+        let share = RelocationLimits::share(total);
+        let is_by = |st: &AcrState| by.is_some() && st.stored_by.as_deref() == by;
+        let over_share = |states: &HashMap<String, AcrState>| {
+            states.values().filter(|st| is_by(st)).count() >= share
+        };
+        if states.len() < total && !over_share(states) {
+            return Ok(());
+        }
+        let now = crate::types::now_epoch();
+        drop_lapsed_acrs(states, live, now, self.limits.lifetime_secs);
+        let has_room = (!over_share(states) || drop_oldest_finished_acr(states, live, is_by))
+            && (states.len() < total || drop_oldest_finished_acr(states, live, |_| true));
+        if has_room {
+            return Ok(());
+        }
+        log::warn!(
+            "ACR refused: no place for another record ({} of {total} used)",
+            states.len()
+        );
+        Err(AcrContextError::Capacity)
     }
 
     // ---- eesd-07: Application Context Relocation (ACR) ----------------------
@@ -1458,7 +1628,13 @@ impl EesContext {
     /// then selected from the registered pool (the first EAS ≠ S-EAS, else
     /// [`AcrContextError::NoTEasAvailable`]). Records `DETERMINED` state keyed
     /// by the UE and returns it.
-    pub fn acr_determine(&self, req: &AcrDetermReq) -> Result<AcrState, AcrContextError> {
+    ///
+    /// `by` is the verified consumer; so for the other operations that record an ACR.
+    pub fn acr_determine(
+        &self,
+        req: &AcrDetermReq,
+        by: Option<&str>,
+    ) -> Result<AcrState, AcrContextError> {
         let regs = self
             .registrations
             .read()
@@ -1507,13 +1683,19 @@ impl EesContext {
             acr_params: None,
             transferred_cntx_ids: None,
             held_cntx_ids: self.ue_cntx_ids(req.ue_id.as_deref()),
+            stored_by: by.map(str::to_string),
+            stored_at: crate::types::now_epoch(),
             ..Default::default()
         };
         let key = acr_ue_key(req.ue_id.as_deref(), Some(&req.requestor_id));
         let live = self.live_cntx_ids();
-        if let Ok(mut states) = self.acr_states.write() {
-            put_s_ees_acr(&mut states, key, state.clone(), &live);
-        }
+        let mut states = self
+            .acr_states
+            .write()
+            .map_err(|_| AcrContextError::Internal)?;
+        self.make_acr_room(&mut states, &live, Some(&key), by)?;
+        put_s_ees_acr(&mut states, key, state.clone(), &live);
+        drop(states);
         log::debug!(
             "ACR determined: requestorId={} ueId={:?} tEasId={:?}",
             req.requestor_id,
@@ -1554,7 +1736,11 @@ impl EesContext {
     /// ACR Initiate (TS 24.558 §6.5.5.2.3) — transition the relocation to
     /// `INITIATED` with the supplied T-EAS endpoint. Keyed by the UE; any
     /// previously-determined `tEasId` is preserved.
-    pub fn acr_initiate(&self, req: &AcrInitReq) -> AcrState {
+    pub fn acr_initiate(
+        &self,
+        req: &AcrInitReq,
+        by: Option<&str>,
+    ) -> Result<AcrState, AcrContextError> {
         let key = acr_ue_key(req.ue_id.as_deref(), Some(&req.requestor_id));
         let mut state = AcrState {
             requestor_id: Some(req.requestor_id.clone()),
@@ -1567,33 +1753,43 @@ impl EesContext {
             acr_params: None,
             transferred_cntx_ids: None,
             held_cntx_ids: self.ue_cntx_ids(req.ue_id.as_deref()),
+            stored_by: by.map(str::to_string),
+            stored_at: crate::types::now_epoch(),
             ..Default::default()
         };
         let live = self.live_cntx_ids();
-        if let Ok(mut states) = self.acr_states.write() {
-            // The determined T-EAS, from this EES's own record (not from a
-            // record it keeps as T-EES of another ACR).
-            if let Some(prev) = states
-                .get(&key)
-                .filter(|st| st.transferred_cntx_ids.is_none())
-            {
-                state.t_eas_id = prev.t_eas_id.clone();
-            }
-            put_s_ees_acr(&mut states, key, state.clone(), &live);
+        let mut states = self
+            .acr_states
+            .write()
+            .map_err(|_| AcrContextError::Internal)?;
+        // The determined T-EAS, from this EES's own record (not from a
+        // record it keeps as T-EES of another ACR).
+        if let Some(prev) = states
+            .get(&key)
+            .filter(|st| st.transferred_cntx_ids.is_none())
+        {
+            state.t_eas_id = prev.t_eas_id.clone();
         }
+        self.make_acr_room(&mut states, &live, Some(&key), by)?;
+        put_s_ees_acr(&mut states, key, state.clone(), &live);
+        drop(states);
         log::debug!(
             "ACR initiated: requestorId={} ueId={:?}",
             req.requestor_id,
             req.ue_id
         );
-        state
+        Ok(state)
     }
 
     /// ACR Declare (TS 24.558 §6.5.5.2.4) — mark the relocation `COMPLETED`
     /// with the final T-EAS and (stub) notify. Keyed by the UE (`ueId` is
     /// mandatory in `AcrDecReq`). The EES would notify the T-EAS and any
     /// ACR-status subscribers here; delivery is STUB (logged).
-    pub fn acr_declare(&self, req: &AcrDecReq) -> AcrState {
+    pub fn acr_declare(
+        &self,
+        req: &AcrDecReq,
+        by: Option<&str>,
+    ) -> Result<AcrState, AcrContextError> {
         let key = acr_ue_key(Some(&req.ue_id), req.requestor_id.as_deref());
         let state = AcrState {
             requestor_id: req.requestor_id.clone(),
@@ -1606,23 +1802,33 @@ impl EesContext {
             acr_params: None,
             transferred_cntx_ids: None,
             held_cntx_ids: self.ue_cntx_ids(Some(req.ue_id.as_str())),
+            stored_by: by.map(str::to_string),
+            stored_at: crate::types::now_epoch(),
             ..Default::default()
         };
         let live = self.live_cntx_ids();
-        if let Ok(mut states) = self.acr_states.write() {
-            put_s_ees_acr(&mut states, key, state.clone(), &live);
-        }
+        let mut states = self
+            .acr_states
+            .write()
+            .map_err(|_| AcrContextError::Internal)?;
+        self.make_acr_room(&mut states, &live, Some(&key), by)?;
+        put_s_ees_acr(&mut states, key, state.clone(), &live);
+        drop(states);
         log::info!(
             "ACR completed (stub notify): ueId={} tEasId={}",
             req.ue_id,
             req.t_eas_id
         );
-        state
+        Ok(state)
     }
 
     /// EEL-managed ACR (TS 29.558 §8.8) — determine + initiate internally for
     /// the UE, selecting a T-EAS from the registered pool. Records `INITIATED`.
-    pub fn acr_eel_request(&self, ue_id: &str) -> Result<AcrState, AcrContextError> {
+    pub fn acr_eel_request(
+        &self,
+        ue_id: &str,
+        by: Option<&str>,
+    ) -> Result<AcrState, AcrContextError> {
         let regs = self
             .registrations
             .read()
@@ -1644,13 +1850,19 @@ impl EesContext {
             acr_params: None,
             transferred_cntx_ids: None,
             held_cntx_ids: self.ue_cntx_ids(Some(ue_id)),
+            stored_by: by.map(str::to_string),
+            stored_at: crate::types::now_epoch(),
             ..Default::default()
         };
         let key = acr_ue_key(Some(ue_id), None);
         let live = self.live_cntx_ids();
-        if let Ok(mut states) = self.acr_states.write() {
-            put_s_ees_acr(&mut states, key, state.clone(), &live);
-        }
+        let mut states = self
+            .acr_states
+            .write()
+            .map_err(|_| AcrContextError::Internal)?;
+        self.make_acr_room(&mut states, &live, Some(&key), by)?;
+        put_s_ees_acr(&mut states, key, state.clone(), &live);
+        drop(states);
         log::debug!("EEL ACR initiated: ueId={ue_id} tEasId={:?}", t_eas_id);
         Ok(state)
     }
@@ -1773,6 +1985,7 @@ impl EesContext {
                 st.status = Some(status.clone());
                 st.finished_seq =
                     ACR_FINISHED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                st.stored_at = crate::types::now_epoch();
             }
             let st = st.clone();
             // R5-M2: contexts another ACR still relies on (in progress or
@@ -1968,6 +2181,7 @@ impl EesContext {
                 acr_params: None,
                 transferred_cntx_ids: Some(cntx_ids),
                 held_cntx_ids: None,
+                stored_at: crate::types::now_epoch(),
                 ..Default::default()
             },
         ))
@@ -2111,57 +2325,45 @@ impl EesContext {
     /// new ACR of the same EEC. The finished record is kept under a key of its
     /// own (with its claim on the context transferred for it) and a fresh one
     /// started. Parameters for an ACR still in progress update it.
-    pub fn acr_store_params(&self, info: &ACRParamsInfo) {
+    pub fn acr_store_params(
+        &self,
+        info: &ACRParamsInfo,
+        by: Option<&str>,
+    ) -> Result<(), AcrContextError> {
         let key = acr_params_key(&info.eec_id, &info.ac_id);
         let live = self.live_cntx_ids();
-        if let Ok(mut states) = self.acr_states.write() {
-            let finished = states
-                .get(&key)
-                .and_then(|st| st.status.as_ref())
-                .is_some_and(AcrStatus::is_terminal);
-            if finished {
+        let mut states = self
+            .acr_states
+            .write()
+            .map_err(|_| AcrContextError::Internal)?;
+        let in_progress = states
+            .get(&key)
+            .is_some_and(|st| !st.status.as_ref().is_some_and(AcrStatus::is_terminal));
+        if !in_progress {
+            self.make_acr_room(&mut states, &live, None, by)?;
+            if states.contains_key(&key) {
                 move_acr_apart(&mut states, &key, &live);
             }
-            let state = states.entry(key).or_default();
-            state
-                .requestor_id
-                .get_or_insert_with(|| info.eec_id.clone());
-            state.s_eas_endpoint = Some(info.s_as_end_point.clone());
-            state.t_eas_endpoint = Some(info.t_as_end_point.clone());
-            state.acr_params = Some(info.acr_params.clone());
         }
+        let state = states.entry(key).or_insert_with(|| AcrState {
+            stored_by: by.map(str::to_string),
+            ..Default::default()
+        });
+        state.stored_at = crate::types::now_epoch();
+        state
+            .requestor_id
+            .get_or_insert_with(|| info.eec_id.clone());
+        state.s_eas_endpoint = Some(info.s_as_end_point.clone());
+        state.t_eas_endpoint = Some(info.t_as_end_point.clone());
+        state.acr_params = Some(info.acr_params.clone());
+        drop(states);
         log::info!(
             "ACR parameters received: eecId={} acId={} requestorId={}",
             info.eec_id,
             info.ac_id,
             info.requestor_id
         );
-    }
-
-    // ---- D3: eees-cea — Common EAS Announcement (POST /declare) --------------
-
-    /// Record a declared common EAS (`eees-cea` `POST /declare`). The custom
-    /// operation is accept-and-ack: the declaration is stored keyed by
-    /// `(appGrpId, easId)` so a redeclaration for the same group+EAS updates in
-    /// place. No resource is minted (there is no `/announcements` collection).
-    pub fn cea_declare(&self, info: CommonEASInfo) {
-        let key = format!("{}:{}", info.app_grp_id, info.eas_id);
-        if let Ok(mut declared) = self.declared_common_eas.write() {
-            log::info!(
-                "Common EAS declared: appGrpId={} easId={}",
-                info.app_grp_id,
-                info.eas_id
-            );
-            declared.insert(key, info);
-        }
-    }
-
-    /// Look up a declared common EAS by `(appGrpId, easId)` (test-only inspector
-    /// for the D3 accept-and-ack assertion).
-    #[cfg(test)]
-    pub fn cea_declared_find(&self, app_grp_id: &str, eas_id: &str) -> Option<CommonEASInfo> {
-        let key = format!("{app_grp_id}:{eas_id}");
-        self.declared_common_eas.read().ok()?.get(&key).cloned()
+        Ok(())
     }
 
     // ---- eees-appclientinformation — AC Information subscriptions (§8.4) -----
@@ -2250,7 +2452,7 @@ impl EesContext {
         apply_merge_patch(&mut value, &filtered);
         let updated: ACInfoSubscription =
             serde_json::from_value(value).map_err(|_| UpdateError::Invalid)?;
-        if updated.eas_id.trim().is_empty() {
+        if updated.eas_id.trim().is_empty() || !has_valid_exp_time(updated.exp_time.as_deref()) {
             return Err(UpdateError::Invalid);
         }
         subs.insert(subscription_id.to_string(), updated.clone());
@@ -2425,7 +2627,24 @@ impl EesContext {
     ///
     /// A context replaces the one held under its `cntxId` only when both are the
     /// same EEC's (`eecId`), so a relocation never overwrites another EEC's.
-    pub fn eec_contexts_push(&self, new: Vec<EECContext>) -> Result<(), ContextStoreError> {
+    ///
+    /// `by` is the EES it came from. When the store or its share is full, contexts whose
+    /// time is over make room (#3038).
+    pub fn eec_contexts_push(
+        &self,
+        mut new: Vec<EECContext>,
+        by: Option<&str>,
+    ) -> Result<(), ContextStoreError> {
+        let now = crate::types::now_epoch();
+        for ctx in &mut new {
+            ctx.seen_at = now;
+            ctx.pushed_by = by.map(str::to_string);
+        }
+        let registered: HashSet<String> = self
+            .eec_registrations
+            .read()
+            .map(|eecs| eecs.values().map(|r| r.eec_id.clone()).collect())
+            .unwrap_or_default();
         let mut ctxs = self
             .eec_contexts
             .write()
@@ -2441,8 +2660,25 @@ impl EesContext {
                 return Err(ContextStoreError::OtherEec);
             }
         }
-        if !added.is_empty() && ctxs.len() + added.len() > self.max_eas {
-            return Err(ContextStoreError::Capacity);
+        let total = self.limits.eec_contexts.max(1);
+        let share = RelocationLimits::share(total);
+        let is_by = |c: &EECContext| by.is_some() && c.pushed_by.as_deref() == by;
+        let fits = |ctxs: &HashMap<String, EECContext>| {
+            let ids: HashSet<&str> = new.iter().map(|c| c.cntx_id.as_str()).collect();
+            let added = ids.iter().filter(|id| !ctxs.contains_key(**id)).count();
+            let others_of_by = ctxs
+                .values()
+                .filter(|c| is_by(c) && !ids.contains(c.cntx_id.as_str()))
+                .count();
+            added == 0
+                || (ctxs.len() + added <= total
+                    && (by.is_none() || others_of_by + ids.len() <= share))
+        };
+        if !fits(&ctxs) {
+            self.drop_lapsed_contexts(&mut ctxs, &registered, now);
+            if !fits(&ctxs) {
+                return Err(ContextStoreError::Capacity);
+            }
         }
         for ctx in new {
             log::info!(
@@ -3769,5 +4005,107 @@ mod tests {
         assert!(n.drain().is_empty());
 
         crate::notifier::set_notifier(Arc::new(crate::notifier::QueueNotifier::default()));
+    }
+
+    fn ees_with(limits: RelocationLimits) -> EesContext {
+        let mut ees = EesContext::new();
+        ees.init(2);
+        ees.set_relocation_limits(limits);
+        ees
+    }
+
+    fn declaration(ue: &str) -> AcrDecReq {
+        serde_json::from_value(serde_json::json!({"ueId": ue, "tEasId": "t-eas",
+            "tEasEndpoint": {"fqdn": "t.example.com"}}))
+        .unwrap()
+    }
+
+    fn params(eec: &str) -> ACRParamsInfo {
+        serde_json::from_value(serde_json::json!({"requestorId": "r", "eecId": eec,
+            "acId": "ac1", "sAsEndPoint": {"fqdn": "s.example.com"},
+            "tAsEndPoint": {"fqdn": "t.example.com"}, "acrParams": {}}))
+        .unwrap()
+    }
+
+    /// #3038: a finished ACR is kept 10 minutes, one without a result for the lifetime,
+    /// and one that claims a context held here as long as the context.
+    ///
+    /// REVERT-VERIFIED: without the sweep all three records stay.
+    #[test]
+    fn the_sweep_removes_old_acr_records_3038() {
+        let ees = ees_with(RelocationLimits::default());
+        let ctx = EECContext {
+            eec_id: "eec-held".into(),
+            cntx_id: "c-held".into(),
+            ue_id: Some("ue-held".into()),
+            ..Default::default()
+        };
+        ees.eec_contexts_push(vec![ctx], None).unwrap();
+        ees.acr_declare(&declaration("ue-held"), None).unwrap();
+        ees.acr_declare(&declaration("ue-done"), None).unwrap();
+        ees.acr_store_params(&params("eec-open"), None).unwrap();
+        ees.acr_eel_request("ue-none", None).unwrap_err();
+        assert_eq!(ees.acr_state_keys().len(), 3);
+
+        let now = crate::types::now_epoch();
+        ees.sweep_expired(now + ACR_FINISHED_KEEP_SECS - 1);
+        assert_eq!(ees.acr_state_keys().len(), 3);
+        ees.sweep_expired(now + ACR_FINISHED_KEEP_SECS + 1);
+        assert_eq!(ees.acr_state_keys().len(), 2, "the finished one is gone");
+        ees.sweep_expired(now + 3590);
+        assert_eq!(ees.acr_state_keys().len(), 2);
+        ees.sweep_expired(now + 3601);
+        assert_eq!(ees.acr_state_keys().len(), 0, "with the context its record");
+    }
+
+    /// #3038: a full store removes its oldest finished record for a new one, and refuses
+    /// when all are in progress. A consumer at its share makes room only from its own.
+    #[test]
+    fn a_full_acr_store_keeps_what_is_in_progress_3038() {
+        let limits = RelocationLimits {
+            acr_records: 4,
+            ..Default::default()
+        };
+        let ees = ees_with(limits);
+        let full = Err(AcrContextError::Capacity);
+        ees.acr_declare(&declaration("ue-b"), Some("b")).unwrap();
+        ees.acr_declare(&declaration("ue-1"), Some("a")).unwrap();
+        ees.acr_store_params(&params("eec-1"), Some("a")).unwrap();
+        // The share of "a" is 2: its finished record makes room, not the one of "b".
+        ees.acr_store_params(&params("eec-2"), Some("a")).unwrap();
+        assert!(
+            ees.acr_find(Some("ue-1"), None).is_none()
+                && ees.acr_find(Some("ue-b"), None).is_some()
+        );
+        assert_eq!(ees.acr_store_params(&params("eec-3"), Some("a")), full);
+        assert_eq!(ees.acr_store_params(&params("eec-2"), Some("a")), Ok(()));
+        // The whole store: the finished one of "b" goes, then nothing can.
+        ees.acr_store_params(&params("eec-4"), Some("c")).unwrap();
+        ees.acr_store_params(&params("eec-5"), Some("d")).unwrap();
+        assert!(ees.acr_find(Some("ue-b"), None).is_none());
+        assert_eq!(ees.acr_store_params(&params("eec-6"), Some("e")), full);
+        assert_eq!(
+            ees.acr_declare(&declaration("ue-2"), None).unwrap_err(),
+            AcrContextError::Capacity
+        );
+        assert_eq!(ees.acr_state_keys().len(), 4);
+    }
+
+    /// #3039: the sweep removes an expired AC information subscription, and its place is
+    /// free again.
+    #[test]
+    fn the_sweep_removes_expired_acinfo_subscriptions_3039() {
+        let ees = ees_with(RelocationLimits::default());
+        let sub = |exp: Option<&str>| -> ACInfoSubscription {
+            serde_json::from_value(serde_json::json!({"easId": "eas-1", "expTime": exp})).unwrap()
+        };
+        let old = ees
+            .acinfo_create(sub(Some("2020-01-01T00:00:00Z")))
+            .unwrap();
+        let kept = ees.acinfo_create(sub(None)).unwrap();
+        assert!(ees.acinfo_create(sub(None)).is_none(), "full");
+        ees.sweep_expired(crate::types::now_epoch());
+        assert!(ees.acinfo_find(&old).is_none() && ees.acinfo_find(&kept).is_some());
+        assert!(ees.acinfo_create(sub(None)).is_some());
     }
 }

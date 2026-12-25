@@ -31,20 +31,32 @@ if args[0] == 'rollout':
     sys.exit(BREAK == 'rollout')
 if args[0] == 'logs':
     sys.exit(0)
-head = ('exec deploy/nrf-verify -c nrf -- curl -sS --http2-prior-knowledge --max-time 10 -G').split()
+head = ('exec deploy/nrf-verify -c nrf -- curl -sS --http2-prior-knowledge --max-time 10').split()
 assert args[:len(head)] == head, args
 args = args[len(head):]
+get = args[0] == '-G'
+args = args[get:]
 ids = {p['nfInstanceName']: p['nfInstanceId'] for p in json.load(open(os.path.join(HERE, 'profiles.json')))['profiles']}
 def sent(row):  # the arguments that the row of cases.txt must become
     name, _, resource, query, _ = row.split(None, 4)
     out = []
     for part in [] if query == '-' else query.split('&'):
         key, value = part.split('=', 1)
-        out += ['--data-urlencode', f'{key}={ids[value] if key == "target-nf-instance-id" else value}']
-    path = 'nnrf-disc/v1/nf-instances' if resource == 'disc' else f'nnrf-nfm/v1/nf-instances/{ids[resource]}'
+        out += ['--data-urlencode', f'{key}={ids[value] if key.endswith("-nf-instance-id") or key == "nfInstanceId" else value}']
+    if resource == 'token':
+        path = 'oauth2/token'
+    elif resource.startswith('rest:'):  # by the searchId that the first answer had
+        search = json.loads(answers[resource[5:]][0])['searchId']
+        path = f'nnrf-disc/v1/searches/{search}/complete'
+    else:
+        path = 'nnrf-disc/v1/nf-instances' if resource == 'disc' else f'nnrf-nfm/v1/nf-instances/{ids[resource]}'
     return name, out + [f'http://127.0.0.1:7777/{path}']
-(name,) = [name for name, want in map(sent, rows('cases.txt')) if want == args]
 answers = {r[0]: r[1:] for r in (row.split('\t') for row in rows('recorded.tsv'))}
+if args[-1].endswith('/searches/none/complete'):  # no searchId came before
+    print('{"status":404}')
+    sys.exit(0)
+(name,) = [name for name, want in map(sent, rows('cases.txt')) if want == args]
+assert get != args[-1].endswith('/oauth2/token'), args
 fault = BREAK.partition(':')[2] if BREAK.partition(':')[0] == name else ''
 if fault == 'gone':
     sys.exit(7)
@@ -63,18 +75,21 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" STUB_HERE="${here}" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" OUT="${T}/$1" \
     "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 5 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 8 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
 [[ "$(sed 's/:.*//' "${T}/good/scenario/seen.txt")" == "$(awk '!/^(#|$)/ {print $1}' "${here}/cases.txt")" ]] \
   && ok "every request is sent" || nok "every request is sent"
-for c in service-map allowed-types slices dnn subscribers; do
+for c in service-map allowed-types slices dnn subscribers access cut token; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
 run rollout dnn rollout && nok "an NRF that does not start" || ok "an NRF that does not start fails the run"
 
-fails() { # REQUEST CASE FAULT: the case fails for that request and no other
+fails() { # REQUEST CASE FAULT: the case fails for that request and no other, but one by its searchId
   run "$1-$3" "$2" "$1:$3" && { nok "$1 with the answer '$3'"; return; }
-  grep -qE "^FAIL $2: $1 gave '[^;]*$" "${T}/$1-$3/log" && ok "$1 with the answer '$3' fails" \
+  local by_id more=""
+  by_id="$(awk -v r="rest:$1" '$3 == r {print $1}' "${here}/cases.txt")"
+  [[ -z "${by_id}" ]] || more="(; ${by_id} gave '[^;]*)?"
+  grep -qE "^FAIL $2: $1 gave '[^;]*${more}$" "${T}/$1-$3/log" && ok "$1 with the answer '$3' fails" \
     || { nok "$1 with the answer '$3'"; cat "${T}/$1-$3/log"; }
 }
 while IFS=$'\t' read -r name now before; do
@@ -87,7 +102,7 @@ while IFS=$'\t' read -r name now before; do
   fi
   if [[ "${answer}" == - ]]; then fails "${name}" "${c}" filled; else fails "${name}" "${c}" empty; fi
 done <"${here}/recorded.tsv"
-[[ "$(sort -u "${T}/olds" | grep -c .)" == 5 ]] && ok "each case fails on the NRF before its fix" || nok "each case fails on the NRF before its fix"
+[[ "$(sort -u "${T}/olds" | grep -c .)" == 8 ]] && ok "each case fails on the NRF before its fix" || nok "each case fails on the NRF before its fix"
 fails allowed-named allowed-types error
 fails allowed-named allowed-types gone
 
