@@ -2620,6 +2620,7 @@ name = "nextgcore-easdfd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "ctrlc",
  "env_logger 0.11.8",
@@ -2629,10 +2630,13 @@ dependencies = [
  "nextgcore-metrics",
  "nextgcore-sbi",
  "proptest",
+ "rcgen",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml",
  "tokio",
+ "tokio-rustls 0.26.4",
  "uuid",
 ]
 
@@ -2645,6 +2649,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "env_logger 0.11.8",
+ "hmac",
  "log",
  "nextgcore-app",
  "nextgcore-core",
@@ -2895,6 +2900,7 @@ dependencies = [
  "nextgcore-sbi",
  "p256",
  "proptest",
+ "rcgen",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -3004,6 +3010,7 @@ dependencies = [
  "nextgcore-sbi",
  "p256",
  "proptest",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -3303,6 +3310,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

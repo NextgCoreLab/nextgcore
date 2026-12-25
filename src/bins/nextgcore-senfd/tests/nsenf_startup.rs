@@ -2,7 +2,7 @@
 //! (TS 23.137 §5.1.2, `senf.af_authorization`).
 
 mod common;
-use common::{start, start_fails, READY};
+use common::{start, start_fails, start_fails_under, READY};
 
 /// With no authorisation data senfd still starts, and says that no AF is
 /// authorised; with an entry it counts it.
@@ -32,4 +32,22 @@ fn a_malformed_af_authorization_fails_start_up() {
         stderr.contains("senf.af_authorization[0]") && stderr.contains("'RADAR'"),
         "{stderr}"
     );
+}
+
+/// #3102: under the production SBI profile senfd does not start without the
+/// identity of each SenE; with it, start-up goes on to the next requirement
+/// (the certificates, which this machine has not).
+#[test]
+fn production_requires_the_sene_identities_3102() {
+    let stderr = start_fails_under("production", "senfd-sene-none", "senf: {}\n");
+    assert!(
+        stderr.contains("senf.sen2.sene_identities is required"),
+        "{stderr}"
+    );
+    let stderr = start_fails_under(
+        "production",
+        "senfd-sene-mapped",
+        "senf:\n  sen2:\n    sene_identities: {gnb-1: 7a0c2f6e-0000-4000-8000-000000000001}\n",
+    );
+    assert!(!stderr.contains("sene_identities"), "{stderr}");
 }

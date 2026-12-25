@@ -1,0 +1,842 @@
+//! The slices of a registration and of its PDU sessions, through the handlers: what the UE
+//! asks for, what the UDM and the NSSF say, and what the SMF, the NSSF and the UE get.
+
+use super::handler_tests::{
+    dl_nas_message_type, hold_session, holds_session, registered_ue_with_guti,
+    registration_accept_of, secured_registered_ue, sent_to, settle_establishments, transfer_for,
+    ue_protect, uplink_nas_transport, Sent, ASSOC,
+};
+use super::integrity_failure_tests::PcfEnv;
+use super::*;
+use base64::Engine as _;
+
+/// The query parameters of an NSSF request, those that are JSON as such.
+type Query = std::collections::HashMap<String, serde_json::Value>;
+
+/// What a [`stand_in`] was asked: each slice selection, the `sNssai` of each SM context, each
+/// released one with its cause, and each count at the NSACF as `updateFlag` and SST.
+#[derive(Default)]
+struct Asked {
+    selections: Vec<Query>,
+    session_slices: Vec<serde_json::Value>,
+    released: Vec<(String, String)>,
+    counts: Vec<(String, u64)>,
+}
+
+/// A stand-in for every NF a registration and a session need. Its UDM answers `nssai` as the
+/// subscribed slices, and its NSSF `nssf`, or 503 with none.
+async fn stand_in(
+    nssai: serde_json::Value,
+    nssf: Option<serde_json::Value>,
+) -> (
+    nextgcore_sbi::server::SbiServer,
+    u16,
+    Arc<std::sync::Mutex<Asked>>,
+) {
+    use nextgcore_sbi::message::{SbiRequest as SReq, SbiResponse as SResp};
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    let asked: Arc<std::sync::Mutex<Asked>> = Arc::default();
+    let sink = Arc::clone(&asked);
+    let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+    let server = nextgcore_sbi::server::SbiServer::on_listener(
+        nextgcore_sbi::server::SbiServerConfig::new(addr),
+        listener,
+    );
+    server
+        .start(move |req: SReq| {
+            let (sink, nssai, nssf) = (Arc::clone(&sink), nssai.clone(), nssf.clone());
+            async move {
+                let (method, uri) = (req.header.method.to_string(), req.header.uri.clone());
+                let json = |status, body: serde_json::Value| {
+                    SResp::with_status(status).with_body(body.to_string(), "application/json")
+                };
+                if uri.starts_with("/nnssf-nsselection/v2/network-slice-information") {
+                    let query = req.http.params.iter().map(|(k, v)| {
+                        let v = serde_json::from_str(v).unwrap_or_else(|_| v.as_str().into());
+                        (k.clone(), v)
+                    });
+                    sink.lock().expect("sink").selections.push(query.collect());
+                    return nssf.map_or_else(|| SResp::with_status(503), |body| json(200, body));
+                }
+                let body: serde_json::Value = req
+                    .http
+                    .content
+                    .as_deref()
+                    .and_then(|c| serde_json::from_str(c).ok())
+                    .unwrap_or_default();
+                if let Some(sm_ref) = uri
+                    .strip_suffix("/release")
+                    .and_then(|u| u.rsplit('/').next())
+                {
+                    let cause = body["cause"].as_str().unwrap_or_default().to_string();
+                    let mut sink = sink.lock().expect("sink");
+                    sink.released.push((sm_ref.to_string(), cause));
+                    return SResp::no_content();
+                }
+                if body["upCnxState"] == "ACTIVATING" {
+                    let transfer =
+                        base64::engine::general_purpose::STANDARD.encode(transfer_for("slice-1"));
+                    let up = serde_json::json!({
+                        "upCnxState": "ACTIVATING",
+                        "n2SmInfoType": "PDU_RES_SETUP_REQ",
+                        "n2SmInfo": transfer,
+                    });
+                    return json(200, up);
+                }
+                if uri.ends_with("/slices/ues") {
+                    let ac = &body["ueACRequestInfo"][0]["acuOperationList"][0];
+                    let flag = ac["updateFlag"].as_str().unwrap_or_default().to_string();
+                    let sst = ac["snssai"]["sst"].as_u64().unwrap_or_default();
+                    sink.lock().expect("sink").counts.push((flag, sst));
+                    return SResp::no_content();
+                }
+                if uri.ends_with("/am-data") {
+                    return json(200, serde_json::json!({ "nssai": nssai }));
+                }
+                if uri.ends_with("/nsmf-pdusession/v1/sm-contexts") {
+                    let mut sink = sink.lock().expect("sink");
+                    sink.session_slices.push(body["sNssai"].clone());
+                    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+                    return json(
+                        201,
+                        serde_json::json!({
+                            "smContextRef": "slice-1",
+                            "n1SmMsg": b64(&[0x2E, 0x05, 0x01, 0xC2]),
+                            "n2SmInfo": b64(&transfer_for("slice-1")),
+                        }),
+                    );
+                }
+                match method.as_str() {
+                    "POST" => SResp::with_status(201).with_header("Location", format!("{uri}/new")),
+                    "PUT" => SResp::with_status(201),
+                    _ => SResp::no_content(),
+                }
+            }
+        })
+        .await
+        .expect("stand-in starts");
+    (server, addr.port(), asked)
+}
+
+/// Points the AMF's NSSF and NSACF calls at a stand-in while held, under `SmfEnvGuard`.
+struct NssfEnv;
+
+impl NssfEnv {
+    fn set(port: u16) -> Self {
+        std::env::set_var("NSSF_SBI_ADDR", "127.0.0.1");
+        std::env::set_var("NSSF_SBI_PORT", port.to_string());
+        std::env::set_var("NSACF_SBI_ADDR", "127.0.0.1");
+        std::env::set_var("NSACF_SBI_PORT", port.to_string());
+        Self
+    }
+}
+
+impl Drop for NssfEnv {
+    fn drop(&mut self) {
+        std::env::remove_var("NSSF_SBI_ADDR");
+        std::env::remove_var("NSSF_SBI_PORT");
+        std::env::remove_var("NSACF_SBI_ADDR");
+        std::env::remove_var("NSACF_SBI_PORT");
+    }
+}
+
+/// The slices this AMF serves while held, under `CONTEXT_GUARD`.
+struct Serves(Vec<crate::context::PlmnSupport>);
+
+impl Serves {
+    fn set(slices: &[SNssai]) -> Self {
+        let ctx = crate::context::amf_self();
+        let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
+        let ours = vec![crate::context::PlmnSupport {
+            plmn_id: PlmnId::new("001", "01"),
+            num_of_s_nssai: slices.len(),
+            s_nssai: slices.to_vec(),
+        }];
+        ctx.num_of_plmn_support = 1;
+        Self(std::mem::replace(&mut ctx.plmn_support, ours))
+    }
+}
+
+impl Drop for Serves {
+    fn drop(&mut self) {
+        let ctx = crate::context::amf_self();
+        let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
+        ctx.plmn_support = std::mem::take(&mut self.0);
+        ctx.num_of_plmn_support = ctx.plmn_support.len();
+    }
+}
+
+fn s(sst: u8) -> SNssai {
+    SNssai { sst, sd: None }
+}
+
+const S2A: SNssai = SNssai {
+    sst: 2,
+    sd: Some(0xA),
+};
+
+/// SST 1 is the default subscribed slice; SST 2 SD 00000A and SST 3 are subscribed too.
+fn subscription() -> serde_json::Value {
+    serde_json::json!({
+        "defaultSingleNssais": [{ "sst": 1 }],
+        "singleNssais": [{ "sst": 2, "sd": "00000A" }, { "sst": 3 }],
+    })
+}
+
+/// A registration of a UE that requests `requested`, at an AMF that serves SST 1 and SST 2
+/// SD 00000A. Returns the UE's Allowed NSSAI (`None`: its record is gone), the octets sent to
+/// it, and the slice selections the NSSF was asked for.
+async fn register(
+    id: u64,
+    requested: &[SNssai],
+    nssai: serde_json::Value,
+    nssf: Option<serde_json::Value>,
+) -> (Option<Vec<SNssai>>, Vec<u8>, Vec<Query>) {
+    register_as(
+        crate::gmm_build::registration_type::INITIAL,
+        id,
+        requested,
+        nssai,
+        nssf,
+    )
+    .await
+}
+
+/// [`register`] with a registration type (TS 24.501 §9.11.3.7).
+async fn register_as(
+    registration_type: u8,
+    id: u64,
+    requested: &[SNssai],
+    nssai: serde_json::Value,
+    nssf: Option<serde_json::Value>,
+) -> (Option<Vec<SNssai>>, Vec<u8>, Vec<Query>) {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_nf, port, asked) = stand_in(nssai, nssf).await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let (_pcf, _nssf) = (PcfEnv::set(port), NssfEnv::set(port));
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guamis = super::serve_only_local_guami();
+    let _serves = Serves::set(&[s(1), S2A]);
+    let mut server = capturing_ngap_server().await;
+    server.udm_override = Some(("127.0.0.1".to_string(), port));
+    secured_registered_ue(&mut server, id, 61);
+    server.ue_auth_state.with_mut(id, |state| {
+        state.amf_ue.supi = Some(format!("imsi-00101000{id}"));
+        state.amf_ue.registration_type = registration_type;
+        state.amf_ue.requested_nssai = requested.to_vec();
+        state.amf_ue.nr_tai.plmn_id = PlmnId::new("001", "01");
+        state.amf_ue.nr_tai.tac = 1;
+    });
+
+    let _ = server.complete_registration(ASSOC, id, 61).await;
+    server.settle_steps().await;
+
+    let allowed = server
+        .ue_auth_state
+        .get(id)
+        .map(|state| state.amf_ue.allowed_nssai.clone());
+    let sent = take_sent_ngap(&mut server)
+        .into_iter()
+        .flat_map(|(_, pdu)| pdu)
+        .collect();
+    server.forget_ue(id);
+    let selections = asked.lock().expect("asked").selections.clone();
+    (allowed, sent, selections)
+}
+
+fn has(octets: &[u8], part: &[u8]) -> bool {
+    octets.windows(part.len()).any(|w| w == part)
+}
+
+/// **#2794 / #2815.** The requested slice that is subscribed and not default is the Allowed
+/// NSSAI, a requested one that is not subscribed is rejected for the PLMN, and the NSSF is
+/// not asked, because this AMF serves what is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registration_allows_what_was_requested_and_subscribed() {
+    let (allowed, sent, selections) = register(7_279_401, &[S2A, s(9)], subscription(), None).await;
+    assert_eq!(allowed, Some(vec![S2A]));
+    assert!(
+        has(&sent, &[0x15, 5, 4, 2, 0, 0, 0xA]),
+        "the Allowed NSSAI is SST 2 SD 00000A: {sent:02x?}"
+    );
+    assert!(
+        has(&sent, &[0x11, 2, 0x10, 9]),
+        "SST 9 is rejected for the current PLMN: {sent:02x?}"
+    );
+    assert_eq!(selections, vec![]);
+}
+
+/// **#2794.** A UE none of whose slices this AMF serves is refused with 5GMM #62, and is told
+/// about the ones it asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registration_without_a_served_slice_is_refused() {
+    let nssai = serde_json::json!({ "defaultSingleNssais": [{ "sst": 3 }] });
+    let (_, sent, _) = register(7_279_402, &[s(3), s(9)], nssai, None).await;
+    assert!(
+        has(&sent, &[0x7E, 0, 0x44, 62, 0x69, 4, 0x10, 9, 0x11, 3]),
+        "a REGISTRATION REJECT #62 with SST 9 for the PLMN and SST 3 for the area: {sent:02x?}"
+    );
+}
+
+/// An Emergency Registration is not refused for want of a subscribed slice (TS 23.502
+/// §4.12.2.3): it gets the emergency S-NSSAI, here the AMF's first one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_emergency_registration_is_not_refused_for_its_slices() {
+    let nssai = serde_json::json!({ "defaultSingleNssais": [{ "sst": 3 }] });
+    let emergency = crate::gmm_build::registration_type::EMERGENCY;
+    let (allowed, _, _) = register_as(emergency, 7_279_403, &[], nssai, None).await;
+    assert_eq!(allowed, Some(vec![s(1)]));
+}
+
+/// **#2815.** A requested and subscribed slice this AMF does not serve is asked about at the
+/// NSSF, with the UE's Requested and Subscribed NSSAI and its TAI, and the answer is applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slice_not_served_here_is_asked_about_at_the_nssf() {
+    let answer = serde_json::json!({
+        "allowedNssaiList": [{
+            "allowedSnssaiList": [{ "allowedSnssai": { "sst": 1 } }],
+            "accessType": "3GPP_ACCESS",
+        }],
+        "rejectedNssaiInPlmn": [{ "sst": 3 }],
+    });
+    let (allowed, sent, selections) =
+        register(7_281_501, &[s(1), s(3)], subscription(), Some(answer)).await;
+    assert_eq!(allowed, Some(vec![s(1)]));
+    assert!(
+        has(&sent, &[0x11, 2, 0x10, 3]),
+        "SST 3 is rejected for the PLMN, as the NSSF said: {sent:02x?}"
+    );
+    let query = Query::from([
+        ("nf-type".to_string(), "AMF".into()),
+        ("nf-id".to_string(), amf_instance_id().into()),
+        (
+            "slice-info-request-for-registration".to_string(),
+            serde_json::json!({
+                "requestedNssai": [{ "sst": 1 }, { "sst": 3 }],
+                "subscribedNssai": [
+                    { "subscribedSnssai": { "sst": 1 }, "defaultIndication": true },
+                    { "subscribedSnssai": { "sst": 2, "sd": "00000a" }, "defaultIndication": false },
+                    { "subscribedSnssai": { "sst": 3 }, "defaultIndication": false },
+                ],
+            }),
+        ),
+        (
+            "tai".to_string(),
+            serde_json::json!({ "plmnId": { "mcc": "001", "mnc": "01" }, "tac": "000001" }),
+        ),
+    ]);
+    assert_eq!(selections, vec![query]);
+}
+
+/// **#2815.** With no answer from the NSSF the registration goes on with the slices served
+/// here, and the other one is rejected for the registration area.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_the_nssf_the_registration_goes_on() {
+    let (allowed, sent, selections) =
+        register(7_281_502, &[s(1), s(3)], subscription(), None).await;
+    assert_eq!(selections.len(), 1);
+    assert_eq!(allowed, Some(vec![s(1)]));
+    assert!(has(&sent, &[0x11, 2, 0x11, 3]), "{sent:02x?}");
+}
+
+/// An UL NAS TRANSPORT with a PDU SESSION ESTABLISHMENT REQUEST (PSI 5) as an initial
+/// request, and the S-NSSAI IE when there is a `slice`.
+fn establishment(slice: Option<&[u8]>, count: u8) -> Vec<u8> {
+    let sm = [0x2E, 0x05, 0x01, 0xC1, 0xFF, 0xFF];
+    let mut inner = vec![0x7E, 0x00, 0x67, 0x01, 0, sm.len() as u8];
+    inner.extend_from_slice(&sm);
+    inner.extend_from_slice(&[0x12, 5, 0x81]);
+    if let Some(slice) = slice {
+        inner.extend_from_slice(&[0x22, slice.len() as u8]);
+        inner.extend_from_slice(slice);
+    }
+    ue_protect(&inner, count)
+}
+
+/// **#2793, TS 24.501 §5.4.5.2.3 and §5.4.5.2.5 a) 13).** The SMF gets the slice the UE
+/// named, which the session record keeps too. A slice that is not in the Allowed NSSAI
+/// reaches no SMF: the message goes back with 5GMM #90. Without a named slice the session is
+/// on the default subscribed one that is allowed, which is not the first here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_is_on_the_slice_the_ue_named() {
+    let (_nf, port, asked) = stand_in(subscription(), None).await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let mut server = capturing_ngap_server().await;
+    let sst2 = serde_json::json!({ "sst": 2, "sd": "00000a" });
+    for (n, (named, wanted)) in [
+        (Some(&[2u8, 0, 0, 0xA][..]), Some(sst2)),
+        (Some(&[3u8][..]), None),
+        (Some(&[2u8][..]), None),
+        (None, Some(serde_json::json!({ "sst": 1 }))),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (ue, ran) = (7_279_301 + n as u64, 6_301 + n as u32);
+        secured_registered_ue(&mut server, ue, ran);
+        server.ue_auth_state.with_mut(ue, |state| {
+            state.initial_context_setup_response_received = true;
+            state.amf_ue.allowed_nssai = vec![S2A, s(1)];
+            state.amf_ue.am_data = Some(serde_json::json!({ "nssai": subscription() }));
+        });
+        asked.lock().expect("asked").session_slices.clear();
+
+        server
+            .handle_uplink_nas_transport(
+                ASSOC,
+                &uplink_nas_transport(ue, ran, &establishment(named, 0)),
+            )
+            .await
+            .expect("handled");
+        settle_establishments(&mut server).await;
+
+        let slices = asked.lock().expect("asked").session_slices.clone();
+        assert!(server.ul_named_slices.is_empty());
+        let sent = sent_to(&mut server, ue);
+        if let Some(wanted) = wanted {
+            assert_eq!(slices.len(), 1, "named {named:?}");
+            let sd = |v: &serde_json::Value| v["sd"].as_str().map(str::to_lowercase);
+            assert_eq!(
+                (&slices[0]["sst"], sd(&slices[0])),
+                (&wanted["sst"], sd(&wanted)),
+                "named {named:?}"
+            );
+            let kept = crate::context::amf_self()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .sess_list_for_ue(ue)
+                .iter()
+                .map(|sess| u64::from(sess.s_nssai.sst))
+                .collect::<Vec<_>>();
+            assert_eq!(kept, vec![wanted["sst"].as_u64().expect("sst")]);
+        } else {
+            assert_eq!(slices, Vec::<serde_json::Value>::new(), "named {named:?}");
+            assert!(
+                matches!(&sent[..], [Sent::DownlinkNas { nas_pdu, .. }]
+                    if has(nas_pdu, &[0x58, 90])),
+                "the message goes back with 5GMM #90: {}",
+                sent.len()
+            );
+        }
+        server.forget_ue(ue);
+    }
+}
+
+/// **#2793.** An establishment that waits for the release of an earlier registration's
+/// sessions keeps the slice the UE named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_establishment_keeps_its_slice() {
+    let (_nf, port, asked) = stand_in(subscription(), None).await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (7_279_321u64, 6_321u32);
+    secured_registered_ue(&mut server, ue, ran);
+    server.ue_auth_state.with_mut(ue, |state| {
+        state.initial_context_setup_response_received = true;
+        state.amf_ue.allowed_nssai = vec![s(1), S2A];
+    });
+    server.supersede_barriers.insert(
+        ue,
+        SupersedeBarrier {
+            id: 0,
+            outstanding: 0,
+            deadline: std::time::Instant::now(),
+            parked: Default::default(),
+        },
+    );
+    server
+        .handle_uplink_nas_transport(
+            ASSOC,
+            &uplink_nas_transport(ue, ran, &establishment(Some(&[2, 0, 0, 0xA]), 0)),
+        )
+        .await
+        .expect("handled");
+    assert_eq!(server.supersede_barriers[&ue].parked.len(), 1);
+    server.process_supersede_barriers().await;
+    settle_establishments(&mut server).await;
+    let slices = asked.lock().expect("asked").session_slices.clone();
+    assert_eq!(slices.len(), 1);
+    assert_eq!(slices[0]["sst"], 2);
+    server.forget_ue(ue);
+}
+
+/// A REGISTRATION REQUEST for an update of `registration_type`, and its Requested NSSAI, PDU
+/// session status and Uplink data status IEs when given.
+fn update_request(
+    registration_type: u8,
+    requested: Option<&[SNssai]>,
+    status: Option<u16>,
+    uplink: Option<u16>,
+) -> Vec<u8> {
+    let mut rr =
+        super::handler_tests::update_registration_request(registration_type, uplink, status);
+    if let Some(requested) = requested {
+        let items: Vec<u8> = requested
+            .iter()
+            .flat_map(|s| match s.sd {
+                Some(sd) => [&[4, s.sst][..], &sd.to_be_bytes()[1..]].concat(),
+                None => vec![1, s.sst],
+            })
+            .collect();
+        rr.extend_from_slice(&[0x2F, items.len() as u8]);
+        rr.extend_from_slice(&items);
+    }
+    rr
+}
+
+/// What an update did.
+struct Updated {
+    sent: Vec<Sent>,
+    pdus: Vec<Vec<u8>>,
+    allowed: Vec<SNssai>,
+    /// The sessions the UE still has, of PSI 1 and 2.
+    sessions: Vec<u8>,
+    selections: usize,
+    released: Vec<(String, String)>,
+    counts: Vec<(String, u64)>,
+}
+
+impl Updated {
+    /// The one REGISTRATION ACCEPT, protected.
+    fn accept(&self) -> &[u8] {
+        let accepts: Vec<_> = self
+            .sent
+            .iter()
+            .filter_map(|s| match s {
+                Sent::DownlinkNas { nas_pdu, .. }
+                    if dl_nas_message_type(nas_pdu) == Some(message_type::REGISTRATION_ACCEPT) =>
+                {
+                    Some(&nas_pdu[..])
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(accepts.len(), 1, "one REGISTRATION ACCEPT: {:?}", self.sent);
+        accepts[0]
+    }
+
+    fn status(&self) -> Option<u16> {
+        registration_accept_of(self.accept())
+            .pdu_session_status
+            .map(|p| p.psi)
+    }
+
+    /// The Allowed NSSAI IE (id 0, reject) of the DOWNLINK NAS TRANSPORT to the gNB.
+    fn told_the_gnb(&self) -> bool {
+        self.pdus
+            .iter()
+            .any(|p| has(p, &[0x00, 0x00, 0x00]) && p[..2] == [0x00, 0x04])
+    }
+}
+
+/// The UE of an [`update`]. By default the record has its Access and Mobility data, the user
+/// plane of PSI 1 is up, and it has no emergency session.
+#[derive(Default, Clone, Copy)]
+struct Before {
+    no_am_data: bool,
+    user_plane_down: bool,
+    /// PSI 2 is on the emergency DNN.
+    emergency: bool,
+}
+
+/// A verified update of a connected UE that registered with Requested NSSAI SST 1, has SST 1
+/// allowed, and holds PSI 1 on SST 1. It is subscribed to `nssai`.
+async fn update(id: u64, request: Vec<u8>, nssai: serde_json::Value, before: Before) -> Updated {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_nf, port, asked) = stand_in(nssai.clone(), None).await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let (_pcf, _nssf) = (PcfEnv::set(port), NssfEnv::set(port));
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guamis = super::serve_only_local_guami();
+    let _serves = Serves::set(&[s(1), S2A]);
+    let mut server = capturing_ngap_server().await;
+    server.udm_override = Some(("127.0.0.1".to_string(), port));
+    let ran = (id % 100_000) as u32;
+    registered_ue_with_guti(&mut server, id, ran);
+    server.ue_auth_state.with_mut(id, |state| {
+        state.initial_context_setup_response_received = true;
+        state.amf_ue.supi = Some(format!("imsi-00101000{id}"));
+        state.amf_ue.requested_nssai = vec![s(1)];
+        state.amf_ue.allowed_nssai = vec![s(1)];
+        state.amf_ue.nr_tai.plmn_id = PlmnId::new("001", "01");
+        state.amf_ue.nr_tai.tac = 1;
+        state.amf_ue.am_data = (!before.no_am_data).then(|| serde_json::json!({ "nssai": nssai }));
+    });
+    hold_session(&mut server, id, 1, &format!("one-{id}"), port);
+    record_amf_session(id, 1, &format!("one-{id}"), 1, None);
+    if !before.user_plane_down {
+        server.up_active.insert((id, 1));
+    }
+    if before.emergency {
+        hold_session(&mut server, id, 2, &format!("sos-{id}"), port);
+        let ctx = crate::context::amf_self();
+        let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+        let mut sess = ctx.sess_find_by_psi(id, 2).expect("PSI 2");
+        sess.dnn = Some(server.emergency.emergency_dnn().to_string());
+        ctx.sess_update(&sess);
+    }
+
+    let nas = ue_protect(&request, 0);
+    let _ = server
+        .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(id, ran, &nas))
+        .await;
+    server.settle_steps().await;
+    settle_establishments(&mut server).await;
+
+    let pdus: Vec<Vec<u8>> = take_sent_ngap(&mut server)
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect();
+    let sessions = (1..=2).filter(|p| holds_session(&server, id, *p)).collect();
+    let allowed = server
+        .ue_auth_state
+        .get(id)
+        .map(|state| state.amf_ue.allowed_nssai.clone())
+        .unwrap_or_default();
+    server.forget_ue(id);
+    super::handler_tests::forget_amf_sessions(id);
+    let asked = asked.lock().expect("asked");
+    Updated {
+        sent: pdus
+            .iter()
+            .map(|p| super::handler_tests::decode_sent(p))
+            .collect(),
+        pdus,
+        allowed,
+        sessions,
+        selections: asked.selections.len(),
+        released: asked.released.clone(),
+        counts: asked.counts.clone(),
+    }
+}
+
+const MOBILITY: u8 = crate::gmm_build::registration_type::MOBILITY_UPDATING;
+
+fn increase(sst: u64) -> (String, u64) {
+    ("INCREASE".to_string(), sst)
+}
+
+/// **#2794, TS 24.501 §5.5.1.3.2 and §5.5.1.3.4.** A verified update that asks for one slice
+/// more gets it without an authentication, the NSACF counts the UE on it, the UE and the gNB
+/// are told, and the session goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_adds_a_slice() {
+    for no_am_data in [true, false] {
+        let before = Before {
+            no_am_data,
+            ..Default::default()
+        };
+        let request = update_request(MOBILITY, Some(&[s(1), S2A, s(9)]), None, None);
+        let got = update(
+            7_279_411 + u64::from(no_am_data),
+            request,
+            subscription(),
+            before,
+        )
+        .await;
+        assert_eq!(got.allowed, vec![s(1), S2A], "no am-data: {no_am_data}");
+        assert_eq!(got.counts, vec![increase(1), increase(2)]);
+        let accept = got.accept();
+        assert!(
+            has(accept, &[0x15, 7, 1, 1, 4, 2, 0, 0, 0xA]),
+            "{accept:02x?}"
+        );
+        assert!(has(accept, &[0x11, 2, 0x10, 9]), "{accept:02x?}");
+        assert!(got.told_the_gnb(), "{:02x?}", got.pdus);
+        assert_eq!((got.sessions.clone(), got.status()), (vec![1], None));
+        assert_eq!((got.released.len(), got.selections), (0, 0));
+        assert_eq!(got.sent.len(), 1, "no authentication: {:?}", got.sent);
+    }
+}
+
+/// **#2794, TS 23.501 §5.15.5.2.2.** A session on a slice the update no longer asks for is
+/// released at its SMF and at the gNB, and the UE is told, although it asked for its user
+/// plane.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_drops_a_slice_and_its_session() {
+    for (n, uplink) in [None, Some(1 << 1)].into_iter().enumerate() {
+        let id = 7_279_421 + n as u64;
+        let status = uplink.map(|_| 1 << 1);
+        let request = update_request(MOBILITY, Some(&[S2A]), status, uplink);
+        let got = update(id, request, subscription(), Before::default()).await;
+        assert_eq!(got.allowed, vec![S2A]);
+        assert_eq!(got.sessions, Vec::<u8>::new());
+        assert_eq!(
+            got.released,
+            vec![(
+                format!("one-{id}"),
+                "REL_DUE_TO_SLICE_NOT_AVAILABLE".to_string()
+            )]
+        );
+        assert!(
+            matches!(&got.sent[..], [Sent::ReleaseCommand { psis, .. }, Sent::DownlinkNas { .. }]
+                if *psis == [1]),
+            "{:?}",
+            got.sent
+        );
+        assert_eq!(got.status(), Some(0));
+        let failed = registration_accept_of(got.accept()).pdu_session_reactivation_result;
+        assert_eq!(failed, uplink);
+    }
+}
+
+/// An update without a Requested NSSAI, with the same one, or a periodic one keeps the Allowed
+/// NSSAI and the sessions, and asks nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_that_asks_for_nothing_else_keeps_the_slices() {
+    let periodic = crate::gmm_build::registration_type::PERIODIC_UPDATING;
+    for (n, (registration_type, requested)) in [
+        (MOBILITY, None),
+        (MOBILITY, Some(&[][..])),
+        (MOBILITY, Some(&[s(1)][..])),
+        (periodic, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = update_request(registration_type, requested, None, None);
+        let got = update(
+            7_279_431 + n as u64,
+            request,
+            subscription(),
+            Before::default(),
+        )
+        .await;
+        assert_eq!(got.allowed, vec![s(1)], "case {n}");
+        assert!(has(got.accept(), &[0x15, 2, 1, 1]), "case {n}");
+        assert_eq!((got.sessions.clone(), got.status()), (vec![1], None));
+        assert_eq!((got.counts.len(), got.released.len()), (0, 0), "case {n}");
+        assert!(!got.told_the_gnb());
+    }
+}
+
+/// **#2815.** A slice this AMF does not serve is asked about at the NSSF for an update too.
+/// Without an answer it is rejected for the registration area, and the UE, which asked for
+/// nothing else, gets the default slice. Its session is not on a slice it asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_asks_the_nssf() {
+    let request = update_request(MOBILITY, Some(&[s(3)]), None, None);
+    let got = update(7_279_441, request, subscription(), Before::default()).await;
+    assert_eq!((got.selections, got.allowed.clone()), (1, vec![s(1)]));
+    assert!(has(got.accept(), &[0x11, 2, 0x11, 3]));
+    assert_eq!((got.sessions.clone(), got.status()), (vec![], Some(0)));
+}
+
+/// **TS 24.501 §5.5.1.3.5.** With no slice left the update is refused with 5GMM #62, but not
+/// for a UE with an emergency PDU session: that one goes on, and the UE is allowed the
+/// emergency slice, which is then not a rejected one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_with_no_slice_left_is_refused_unless_there_is_an_emergency_session() {
+    let nssai = serde_json::json!({ "defaultSingleNssais": [{ "sst": 3 }] });
+    let request = update_request(MOBILITY, Some(&[s(1), s(3)]), None, None);
+    let got = update(7_279_451, request.clone(), nssai.clone(), Before::default()).await;
+    let refused = [0x44, 62, 0x69, 4, 0x10, 1, 0x11, 3];
+    assert!(
+        got.pdus.iter().any(|p| has(p, &refused)),
+        "{:02x?}",
+        got.pdus
+    );
+
+    let before = Before {
+        emergency: true,
+        ..Default::default()
+    };
+    let got = update(7_279_452, request, nssai, before).await;
+    assert_eq!(got.allowed, vec![s(1)]);
+    let accept = got.accept();
+    assert!(has(accept, &[0x11, 2, 0x11, 3]), "{accept:02x?}");
+    assert!(got.sessions.contains(&2), "{:?}", got.sessions);
+}
+
+/// Without the UE's subscribed slices, or an answer in time, the update is accepted with the
+/// slices the UE has. A selection whose update was replaced changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_selection_that_fails_or_is_stale_changes_no_slice() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_nf, port, _asked) = stand_in(subscription(), None).await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let (_pcf, _nssf) = (PcfEnv::set(port), NssfEnv::set(port));
+    let mut server = capturing_ngap_server().await;
+    server.steps_run_free = true;
+    let (id, ran) = (7_279_461u64, 79_461u32);
+    registered_ue_with_guti(&mut server, id, ran);
+    server.ue_auth_state.with_mut(id, |state| {
+        state.amf_ue.supi = Some(format!("imsi-00101000{id}"));
+        state.amf_ue.requested_nssai = vec![s(1)];
+        state.amf_ue.allowed_nssai = vec![s(1)];
+        state.amf_ue.am_data = Some(serde_json::json!({ "nssai": subscription() }));
+    });
+    let send = |requested: Option<&[SNssai]>, count| {
+        let rr = update_request(MOBILITY, requested, None, None);
+        uplink_nas_transport(id, ran, &ue_protect(&rr, count))
+    };
+    let accepts = |server: &mut NgapServer| {
+        sent_to(server, id)
+            .iter()
+            .filter(|s| {
+                matches!(s, Sent::DownlinkNas { nas_pdu, .. }
+                    if dl_nas_message_type(nas_pdu) == Some(message_type::REGISTRATION_ACCEPT))
+            })
+            .count()
+    };
+    let slices = |server: &NgapServer| {
+        let state = server.ue_auth_state.get(id).expect("UE");
+        (
+            state.amf_ue.allowed_nssai.clone(),
+            state.amf_ue.requested_nssai.clone(),
+        )
+    };
+
+    // Replaced by an update that asks for nothing.
+    let other = send(Some(&[S2A]), 0);
+    let _ = server.handle_uplink_nas_transport(ASSOC, &other).await;
+    assert!(server.step_runs(id));
+    assert_eq!(
+        accepts(&mut server),
+        0,
+        "the ACCEPT waits for the selection"
+    );
+    let _ = server
+        .handle_uplink_nas_transport(ASSOC, &send(None, 1))
+        .await;
+    assert_eq!(accepts(&mut server), 1);
+    server.registration_offload.settle().await;
+    server.process_registration_answers().await;
+    assert_eq!(accepts(&mut server), 0);
+    assert_eq!(slices(&server), (vec![s(1)], vec![s(1)]));
+
+    // Out of time.
+    let _ = server
+        .handle_uplink_nas_transport(ASSOC, &send(Some(&[S2A]), 2))
+        .await;
+    server.steps_are_overdue();
+    server.process_registration_answers().await;
+    assert_eq!(accepts(&mut server), 1);
+    assert_eq!(slices(&server), (vec![s(1)], vec![s(1)]));
+    server.forget_ue(id);
+}
+
+/// The gNB learns the new Allowed NSSAI also when the update re-activates a user plane: the
+/// ACCEPT goes first, with it, and the setup of the session follows without a NAS message.
+/// On one thread, where a spawned SMF exchange never runs before the test waits for it.
+#[tokio::test]
+async fn an_update_adds_a_slice_and_reactivates_a_session() {
+    let request = update_request(MOBILITY, Some(&[s(1), S2A]), Some(1 << 1), Some(1 << 1));
+    let before = Before {
+        user_plane_down: true,
+        ..Default::default()
+    };
+    let got = update(7_279_471, request, subscription(), before).await;
+    assert_eq!(got.allowed, vec![s(1), S2A]);
+    assert!(got.told_the_gnb());
+    assert!(
+        matches!(&got.sent[..], [Sent::DownlinkNas { .. }, Sent::SetupRequest { nas_pdu: None, items, .. }]
+            if items.len() == 1 && items[0].psi == 1),
+        "{:?}",
+        got.sent
+    );
+    assert_eq!(
+        (got.sessions.clone(), got.status()),
+        (vec![1], Some(1 << 1))
+    );
+}

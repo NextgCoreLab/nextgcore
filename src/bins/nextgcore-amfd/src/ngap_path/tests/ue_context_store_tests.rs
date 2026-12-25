@@ -294,6 +294,59 @@ async fn a_restored_ue_s_service_request_reactivates_its_stored_session() {
     crash(&mut after, sr_id);
 }
 
+/// A stored record of a subscriber whose context has 5G-IA0 is restored, and no message
+/// under 5G-IA0 moves it: neither a SERVICE REQUEST nor a REGISTRATION REQUEST
+/// (TS 24.501 §4.4.4.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_subscriber_on_ia0_is_not_moved() {
+    let _env = SmfEnvGuard::acquire(9).await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let backend = Arc::new(MemoryBackend::default());
+    let (old_id, tmsi) = (30_000_801u64, 0x3000_0801u32);
+    let supi = "imsi-001010000300801";
+    let mut before = storing_server(&backend).await;
+    seed_registered_ue(&mut before, old_id, tmsi, supi, "ref-ia0", 9, false);
+    before.ue_auth_state.with_mut(old_id, |s| {
+        s.amf_ue.selected_int_algorithm = 0;
+        s.amf_ue.selected_enc_algorithm = 0;
+    });
+    store_now(&mut before).await;
+    crash(&mut before, old_id);
+    drop(before);
+
+    let backend = only(&backend, supi);
+    let mut after = storing_server(&backend).await;
+    open_with(
+        &mut after,
+        Arc::clone(&backend) as Arc<dyn UeContextBackend>,
+    )
+    .await;
+    let (kept, _) = after.ue_auth_state.find_by_supi(supi).expect("restored");
+    let ia0 = |plain: &[u8]| {
+        super::ia0_emergency_tests::under_ia0(security_header::INTEGRITY_PROTECTED, 5, plain)
+    };
+    let service_request = &protected_service_request([0; 4], tmsi)[7..];
+    let update =
+        guti_registration_request(crate::gmm_build::registration_type::MOBILITY_UPDATING, tmsi);
+    for (id, nas) in [
+        (30_000_803, ia0(service_request)),
+        (30_000_804, ia0(&update)),
+    ] {
+        after.forced_amf_ue_ngap_id = Some(id);
+        // Not the helper that fills in a MAC: the zeros are the MAC of 5G-IA0.
+        let pdu = super::integrity_failure_tests::initial_ue_message(512, nas);
+        let _ = after.handle_initial_ue_message(1, &pdu).await;
+        let s = after.ue_auth_state.get(kept).expect("it stays");
+        assert!(s.registered && s.is_cm_idle());
+        assert_eq!(s.amf_ue.supi.as_deref(), Some(supi));
+        assert!(after.sm_context_refs.contains_key(&(kept, 5)));
+        let other = after.ue_auth_state.get(id);
+        assert!(other.is_none_or(|s| s.amf_ue.supi.is_none() && !s.registered));
+        after.forget_ue(id);
+    }
+    crash(&mut after, kept);
+}
+
 /// **#2309.** A session's SMF instance ID is stored beside its endpoint and restored
 /// with it, so after an AMF restart the session still follows its SMF to a new pod
 /// IP; so is the mark of an endpoint several SMFs shared at Create (R1 M1 on #2311).
@@ -1052,6 +1105,9 @@ async fn a_service_request_s_activating_is_not_held_behind_a_failing_serving_upd
     let (_udm, udm_port, _) = fake_activating_smf().await;
     let (_pcf, pcf_port, _) = fake_activating_smf().await;
     let _env = SmfEnvGuard::acquire(port).await;
+    // The SBI client would keep every request to this SMF back for the whole Retry-After
+    // (#2922). The AMF's own backoff, shorter in tests, is what is looked at here.
+    nextgcore_sbi::set_shed_policy_override(nextgcore_sbi::overload::ShedPolicy::Never);
     crate::context::amf_context_init(64, 1024, 4096);
     let (sr_id, tmsi, supi) = (13_290_603u64, 0x1329_0601u32, "imsi-001010001329601");
     let (mut after, original) = restarted_with(
@@ -1113,6 +1169,7 @@ async fn a_service_request_s_activating_is_not_held_behind_a_failing_serving_upd
         late < Duration::from_millis(150),
         "the ACTIVATING does not wait out the first backoff: {late:?} after the first update"
     );
+    nextgcore_sbi::reset_shed_policy_override();
     let ue = after.ue_auth_state.get(sr_id).expect("resumed");
     assert!(!ue.cm_idle, "CM-CONNECTED again");
     crash(&mut after, sr_id);
@@ -2646,6 +2703,7 @@ async fn a_live_old_amf_forgets_a_taken_over_ue_without_releasing_it() {
         let ctx = crate::context::amf_self();
         let guard = ctx.read().expect("ctx");
         guard.network_dereg_add(crate::context::PendingNetworkDereg {
+            moved: None,
             amf_ue_ngap_id: 6_861_701,
             reregistration_required: false,
             gmm_cause: None,

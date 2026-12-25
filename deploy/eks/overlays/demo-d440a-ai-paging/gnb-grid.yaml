@@ -51,7 +51,7 @@ data:
     nkef_enabled: false
     isac_enabled: false
     agent_enabled: false
-    as_security_enabled: false
+    as_security_enabled: true
     sim_position:
       x: 120
       y: 0
@@ -276,7 +276,7 @@ data:
     nkef_enabled: false
     isac_enabled: false
     agent_enabled: false
-    as_security_enabled: false
+    as_security_enabled: true
     sim_position:
       x: 240
       y: 0
@@ -501,7 +501,7 @@ data:
     nkef_enabled: false
     isac_enabled: false
     agent_enabled: false
-    as_security_enabled: false
+    as_security_enabled: true
     sim_position:
       x: 0
       y: 120
@@ -726,7 +726,7 @@ data:
     nkef_enabled: false
     isac_enabled: false
     agent_enabled: false
-    as_security_enabled: false
+    as_security_enabled: true
     sim_position:
       x: 120
       y: 120
@@ -951,7 +951,7 @@ data:
     nkef_enabled: false
     isac_enabled: false
     agent_enabled: false
-    as_security_enabled: false
+    as_security_enabled: true
     sim_position:
       x: 240
       y: 120

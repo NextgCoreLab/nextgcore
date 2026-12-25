@@ -19,6 +19,7 @@
 //! warning. When a PCF *is* configured, a rejection or transport failure is a
 //! hard failure for the PDU session (no silent fallback).
 
+use crate::sm_policy_association::SmPolicyAssociation;
 use nextgcore_sbi::client::SbiClient;
 use std::time::Duration;
 
@@ -26,6 +27,8 @@ use std::time::Duration;
 // 5GSM cause values (TS 24.501 §9.11.4.2)
 // ---------------------------------------------------------------------------
 pub mod gsm_cause {
+    /// #8 (TS 24.501 §9.11.4.2).
+    pub const OPERATOR_DETERMINED_BARRING: u8 = 8;
     pub const INSUFFICIENT_RESOURCES: u8 = 26;
     pub const MISSING_OR_UNKNOWN_DNN: u8 = 27;
     /// #70 Missing or unknown DNN in a slice (TS 24.501 §9.11.4.2): the DNN is not
@@ -47,6 +50,8 @@ pub mod gsm_cause {
     pub const REACTIVATION_REQUESTED: u8 = 39;
     pub const PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED: u8 = 50;
     pub const PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED: u8 = 51;
+    /// #82 Maximum data rate per UE for user-plane integrity protection is too low.
+    pub const INTEGRITY_PROTECTION_DATA_RATE_TOO_LOW: u8 = 82;
     /// #69 Insufficient resources for specific slice (TS 24.501 §9.11.4.2).
     /// Used when the NSACF declines a PDU-session admission for the S-NSSAI
     /// (slice PDU-session quota exhausted: NSACF 403, or 200 acuFailureList):
@@ -393,6 +398,8 @@ pub(crate) fn merge_patch(target: &mut serde_json::Value, patch: &serde_json::Va
 #[derive(Debug, Clone)]
 pub struct PolicyDecision {
     pub sm_policy_id: String,
+    /// The association's absolute resource URI (#2724), from the create's answer only.
+    pub sm_policy_uri: Option<String>,
     pub sess_ambr_ul_bps: u64,
     pub sess_ambr_dl_bps: u64,
     pub def_five_qi: u8,
@@ -655,6 +662,7 @@ impl PolicyDecision {
     pub fn config_default() -> Self {
         Self {
             sm_policy_id: String::new(),
+            sm_policy_uri: None,
             sess_ambr_ul_bps: 100_000_000,
             sess_ambr_dl_bps: 100_000_000,
             def_five_qi: 9,
@@ -802,43 +810,48 @@ pub struct PcfEndpoint {
 }
 
 impl PcfEndpoint {
-    fn client(&self) -> SbiClient {
-        // Attach an NRF-issued Bearer token to the Npcf_SMPolicyControl call
-        // when OAuth2 enforcement is on (Wave-6 H8 Phase A); no-op otherwise.
-        crate::attach_oauth2(
-            SbiClient::new(
-                nextgcore_sbi::security::sbi_peer_client_config(&self.host, self.port)
-                    .with_connect_timeout(Duration::from_secs(2))
-                    .with_request_timeout(Duration::from_secs(3)),
-            ),
-            nextgcore_sbi::types::NfType::Pcf,
+    /// The client for the Npcf_SMPolicyControl requests to this PCF, kept across them
+    /// (#3266), with an NRF-issued Bearer token when OAuth2 enforcement is on.
+    pub(crate) fn client(&self) -> std::sync::Arc<SbiClient> {
+        crate::kept_client::kept_client(
+            nextgcore_sbi::security::sbi_peer_client_config(&self.host, self.port),
+            Some(nextgcore_sbi::types::NfType::Pcf),
         )
     }
 }
 
-/// Resolve the PCF endpoint: `PCF_URI` env var first, then NRF discovery
-/// (GET /nnrf-disc/v1/nf-instances?target-nf-type=PCF&requester-nf-type=SMF).
+/// Resolve the PCF endpoint for a new SM policy association: the first of
+/// [`resolve_pcf_endpoints`].
 pub async fn resolve_pcf_endpoint() -> Option<PcfEndpoint> {
+    resolve_pcf_endpoints().await.into_iter().next()
+}
+
+/// The PCFs known now: the one of the `PCF_URI` env var, else those NRF discovery gives
+/// (GET /nnrf-disc/v1/nf-instances?target-nf-type=PCF&requester-nf-type=SMF), in its
+/// order. One whose profile has no address is left out.
+pub async fn resolve_pcf_endpoints() -> Vec<PcfEndpoint> {
     if let Ok(uri) = std::env::var("PCF_URI") {
         if let Some((host, port)) = split_host_port(&uri) {
-            return Some(PcfEndpoint {
+            return vec![PcfEndpoint {
                 host,
                 port,
                 ..Default::default()
-            });
+            }];
         }
         log::warn!("PCF_URI '{uri}' is not a valid URI — ignoring");
     }
+    discover_pcf_endpoints().await.unwrap_or_default()
+}
 
-    // NRF discovery
+/// The PCFs the NRF gives; `None` when it does not answer the discovery.
+async fn discover_pcf_endpoints() -> Option<Vec<PcfEndpoint>> {
     let nrf_uri = nextgcore_sbi::context::global_context()
         .get_nrf_uri()
         .await?;
     // #1617: the NRF client TLS for an https NRF URI or the production profile.
-    let client = SbiClient::new(
-        nextgcore_sbi::nrf_tls::nrf_client_config_for_uri(&nrf_uri)?
-            .with_connect_timeout(Duration::from_secs(2))
-            .with_request_timeout(Duration::from_secs(3)),
+    let client = crate::kept_client::kept_client(
+        nextgcore_sbi::nrf_tls::nrf_client_config_for_uri(&nrf_uri)?,
+        None,
     );
     let resp = client
         .get("/nnrf-disc/v1/nf-instances?target-nf-type=PCF&requester-nf-type=SMF")
@@ -858,7 +871,11 @@ pub async fn resolve_pcf_endpoint() -> Option<PcfEndpoint> {
         nextgcore_sbi::context::search_result_validity(&body),
     )
     .await;
-    let inst = instances.first()?;
+    Some(instances.iter().filter_map(pcf_endpoint_of).collect())
+}
+
+/// Where the PCF of an NRF profile serves Npcf_SMPolicyControl.
+fn pcf_endpoint_of(inst: &serde_json::Value) -> Option<PcfEndpoint> {
     // #1324: the smpolicycontrol endpoint's address (IPv4 or IPv6), else the PCF's
     // (IPv4, IPv6, FQDN).
     let host = nextgcore_sbi::nf_addressing::service_host(
@@ -1014,16 +1031,12 @@ pub struct NsacfEndpoint {
 }
 
 impl NsacfEndpoint {
-    fn client(&self) -> SbiClient {
-        // Attach an NRF-issued Bearer token to the Nnsacf_NSAC call when OAuth2
-        // enforcement is on (Wave-6 H8 Phase A); no-op otherwise.
-        crate::attach_oauth2(
-            SbiClient::new(
-                nextgcore_sbi::security::sbi_peer_client_config(&self.host, self.port)
-                    .with_connect_timeout(Duration::from_secs(2))
-                    .with_request_timeout(Duration::from_secs(3)),
-            ),
-            nextgcore_sbi::types::NfType::Nsacf,
+    /// The client for the Nnsacf_NSAC requests to this NSACF, kept across them
+    /// (#3266), with an NRF-issued Bearer token when OAuth2 enforcement is on.
+    fn client(&self) -> std::sync::Arc<SbiClient> {
+        crate::kept_client::kept_client(
+            nextgcore_sbi::security::sbi_peer_client_config(&self.host, self.port),
+            Some(nextgcore_sbi::types::NfType::Nsacf),
         )
     }
 }
@@ -1076,10 +1089,9 @@ pub async fn resolve_nsacf_endpoint(
         return Some(cached);
     }
     // #1617: the NRF client TLS for an https NRF URI or the production profile.
-    let client = SbiClient::new(
-        nextgcore_sbi::nrf_tls::nrf_client_config_for_uri(&nrf_uri)?
-            .with_connect_timeout(Duration::from_secs(2))
-            .with_request_timeout(Duration::from_secs(3)),
+    let client = crate::kept_client::kept_client(
+        nextgcore_sbi::nrf_tls::nrf_client_config_for_uri(&nrf_uri)?,
+        None,
     );
     let mut snssai = serde_json::json!({ "sst": sst });
     if let Some(sd) = sd {
@@ -1535,6 +1547,7 @@ async fn nsac_decrease(
 /// Context for the SM Policy Create request (TS 29.512 §5.6.2.3
 /// SmPolicyContextData mandatory attributes).
 pub struct SmPolicyCreateContext<'a> {
+    /// The UE, as in [`crate::context::PolicyBinding::supi`].
     pub supi: &'a str,
     pub psi: u8,
     pub pdu_session_type: u8,
@@ -1679,6 +1692,12 @@ pub async fn sm_policy_create(
         // bit 8), acted on in `handle_sm_policy_notify`. Nothing else.
         "suppFeat": sm_policy_supported_features(),
     });
+    // #2730, TS 29.512 §4.2.2.9: "supi" is mandatory, so it has the PEI here too, and
+    // "invalidSupi" says that it is none.
+    if crate::context::is_pei(ctx.supi) {
+        body["invalidSupi"] = true.into();
+        body["pei"] = ctx.supi.into();
+    }
     // #310: the subscribed session-AMBR, the input the PCF authorises the
     // Session-AMBR from (TS 29.512 §4.2.2.5). Absent when the UDM leg is off or the
     // subscription states no AMBR, in which case the PCF bounds by nothing — the
@@ -1688,7 +1707,7 @@ pub async fn sm_policy_create(
     }
 
     let mut request =
-        nextgcore_sbi::message::SbiRequest::post("/npcf-smpolicycontrol/v1/sm-policies")
+        nextgcore_sbi::message::SbiRequest::post(crate::sm_policy_association::SM_POLICIES_PATH)
             .with_json_body(&body)
             .map_err(|e| PolicyError::Transport(e.to_string()))?;
     if let Some(ts) = ctx.origination_timestamp {
@@ -1714,21 +1733,35 @@ pub async fn sm_policy_create(
         .and_then(|c| serde_json::from_str(c).ok())
         .ok_or_else(|| PolicyError::Transport("empty/invalid SmPolicyDecision body".into()))?;
 
-    // smPolicyId: Location header last segment, else body field
-    let sm_policy_id = resp
-        .http
-        .headers
-        .get("location")
-        .and_then(|l| l.rsplit('/').next())
-        .map(str::to_string)
-        .or_else(|| json["smPolicyId"].as_str().map(str::to_string))
+    // The association's ID: the last segment of its resource URI, else the body's.
+    let location = resp.http.get_header("location").map(String::as_str);
+    let sm_policy_id = location
+        .and_then(|l| l.split(['?', '#']).next())
+        .and_then(|l| l.trim().trim_end_matches('/').rsplit('/').next())
+        .filter(|id| !id.is_empty())
+        .or_else(|| json["smPolicyId"].as_str().filter(|id| !id.is_empty()))
         .ok_or_else(|| {
             PolicyError::Transport(
                 "SmPolicyControl Create response missing Location/smPolicyId".into(),
             )
         })?;
-
-    Ok(parse_sm_policy_decision(&sm_policy_id, &json))
+    // #2724: where its later requests go. The client names the PCF that answered when it
+    // had to send the request to another one than `pcf`.
+    let answered_by = resp
+        .header
+        .authority
+        .as_deref()
+        .and_then(split_host_port)
+        .unwrap_or_else(|| (pcf.host.clone(), pcf.port));
+    let uri = crate::sm_policy_association::resource_uri(
+        location,
+        sm_policy_id,
+        (&answered_by.0, answered_by.1),
+    );
+    Ok(PolicyDecision {
+        sm_policy_uri: Some(uri),
+        ..parse_sm_policy_decision(sm_policy_id, &json)
+    })
 }
 
 /// Npcf_SMPolicyControl_Update
@@ -1749,8 +1782,7 @@ pub async fn sm_policy_create(
 /// so an answer with no `sessRules` (the PCF changed nothing session-level) reset the
 /// Session-AMBR and the default 5QI to the config defaults.
 pub async fn sm_policy_update(
-    pcf: &PcfEndpoint,
-    sm_policy_id: &str,
+    association: &SmPolicyAssociation,
     triggers: &[&str],
     ue_init_res_req: Option<serde_json::Value>,
     subs_sess_ambr: Option<&crate::udm::SubscribedSmData>,
@@ -1764,7 +1796,7 @@ pub async fn sm_policy_update(
     if let Some(ambr) = subs_sess_ambr.and_then(subs_sess_ambr_json) {
         body["subsSessAmbr"] = ambr;
     }
-    post_sm_policy_update(pcf, sm_policy_id, &body).await
+    post_sm_policy_update(association, &body).await
 }
 
 /// Npcf_SMPolicyControl_Update reporting QoS monitoring results (#2208, TS 29.512
@@ -1772,23 +1804,21 @@ pub async fn sm_policy_update(
 /// `qosMonReports`, each naming its PCC rules in `refPccRuleIds`. Returns the
 /// answer's `SmPolicyDecision`, a delta like [`sm_policy_update`]'s.
 pub async fn sm_policy_update_qos_mon_reports(
-    pcf: &PcfEndpoint,
-    sm_policy_id: &str,
+    association: &SmPolicyAssociation,
     reports: Vec<serde_json::Value>,
 ) -> Result<serde_json::Value, PolicyError> {
     let body = serde_json::json!({
         "repPolicyCtrlReqTriggers": ["QOS_MONITORING"],
         "qosMonReports": reports,
     });
-    post_sm_policy_update(pcf, sm_policy_id, &body).await
+    post_sm_policy_update(association, &body).await
 }
 
 /// Npcf_SMPolicyControl_Update reporting PCC rules in `ruleReports`: `failures`
 /// (#2315, TS 29.512 §4.2.3.16 / §4.2.4.2), and the `allocated` rules, ACTIVE with
 /// SUCC_RES_ALLO in `repPolicyCtrlReqTriggers` (#3155, §4.2.4.14).
 pub async fn sm_policy_update_rule_reports(
-    pcf: &PcfEndpoint,
-    sm_policy_id: &str,
+    association: &SmPolicyAssociation,
     failures: &[serde_json::Value],
     allocated: &[String],
 ) -> Result<serde_json::Value, PolicyError> {
@@ -1800,21 +1830,15 @@ pub async fn sm_policy_update_rule_reports(
             .expect("an array")
             .push(serde_json::json!({ "pccRuleIds": allocated, "ruleStatus": "ACTIVE" }));
     }
-    post_sm_policy_update(pcf, sm_policy_id, &body).await
+    post_sm_policy_update(association, &body).await
 }
 
 /// POST an `SmPolicyUpdateContextData` and return the answer's decision.
 async fn post_sm_policy_update(
-    pcf: &PcfEndpoint,
-    sm_policy_id: &str,
+    association: &SmPolicyAssociation,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value, PolicyError> {
-    let path = format!("/npcf-smpolicycontrol/v1/sm-policies/{sm_policy_id}/update");
-    let resp = pcf
-        .client()
-        .post_json(&path, body)
-        .await
-        .map_err(|e| PolicyError::Transport(e.to_string()))?;
+    let resp = association.post("update", body).await?;
     if resp.status != 200 {
         return Err(PolicyError::Rejected {
             status: resp.status,
@@ -1832,13 +1856,8 @@ async fn post_sm_policy_update(
 
 /// Npcf_SMPolicyControl_Delete
 /// (POST /npcf-smpolicycontrol/v1/sm-policies/{id}/delete — TS 29.512 §4.2.5)
-pub async fn sm_policy_delete(pcf: &PcfEndpoint, sm_policy_id: &str) -> Result<(), PolicyError> {
-    let path = format!("/npcf-smpolicycontrol/v1/sm-policies/{sm_policy_id}/delete");
-    let resp = pcf
-        .client()
-        .post_json(&path, &serde_json::json!({}))
-        .await
-        .map_err(|e| PolicyError::Transport(e.to_string()))?;
+pub async fn sm_policy_delete(association: &SmPolicyAssociation) -> Result<(), PolicyError> {
+    let resp = association.post("delete", &serde_json::json!({})).await?;
     // #874: TS 29.500 §5.2.7.2 makes 429, and 503 with Retry-After, an overload the
     // consumer may retry; Retry-After (RFC 9110 §10.2.3) is honoured when it is
     // delta-seconds.
@@ -2114,6 +2133,24 @@ pub fn parse_establishment_request(buf: &[u8]) -> Option<EstablishmentRequest> {
         }
     }
     Some(req)
+}
+
+/// The Integrity protection maximum data rate (UL, DL) of a PDU SESSION MODIFICATION
+/// REQUEST (TS 24.501 §8.3.7, IEI 13).
+pub fn modification_integrity_rate(buf: &[u8]) -> Option<(u8, u8)> {
+    let mut ies = buf.get(4..)?;
+    // It has only these before it.
+    loop {
+        let len = match *ies.first()? {
+            0x13 => return Some((*ies.get(1)?, *ies.get(2)?)),
+            0x28 => 2 + usize::from(*ies.get(1)?),
+            0x59 => 2,
+            0x55 => 3,
+            iei if iei >> 4 == 0xB => 1,
+            _ => return None,
+        };
+        ies = ies.get(len..)?;
+    }
 }
 
 /// Encode a Session-AMBR component (unit + 2-octet value, TS 24.501
@@ -3439,14 +3476,21 @@ mod tests {
             assert_eq!(dec.def_five_qi, 8);
 
             // Update
-            let answer = sm_policy_update(&pcf, "stub-pol-1", &["RES_MO_RE"], None, None)
-                .await
-                .expect("update");
+            let answer = sm_policy_update(
+                &SmPolicyAssociation::at(&pcf, "stub-pol-1"),
+                &["RES_MO_RE"],
+                None,
+                None,
+            )
+            .await
+            .expect("update");
             let dec = merge_sm_policy_decision(dec, &answer);
             assert_eq!(dec.sess_ambr_ul_bps, 20_000_000);
 
             // Delete
-            sm_policy_delete(&pcf, "stub-pol-1").await.expect("delete");
+            sm_policy_delete(&SmPolicyAssociation::at(&pcf, "stub-pol-1"))
+                .await
+                .expect("delete");
 
             // Create (rejection outcome: PSI 13 → 403)
             let rej_ctx = SmPolicyCreateContext { psi: 13, ..ctx };
@@ -3695,7 +3739,13 @@ mod tests {
             // §5.6.2.5): reporting SE_AMBR_CH without the value tells the PCF that a
             // datum it cannot read changed, and nothing more.
             bodies.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            let _ = sm_policy_update(&pcf, "p-310", &["SE_AMBR_CH"], None, Some(&both)).await;
+            let _ = sm_policy_update(
+                &SmPolicyAssociation::at(&pcf, "p-310"),
+                &["SE_AMBR_CH"],
+                None,
+                Some(&both),
+            )
+            .await;
             let body = bodies.lock().unwrap_or_else(|e| e.into_inner())[0].clone();
             assert_eq!(body["repPolicyCtrlReqTriggers"][0], "SE_AMBR_CH");
             assert_eq!(body["subsSessAmbr"]["uplink"], "40 Mbps");

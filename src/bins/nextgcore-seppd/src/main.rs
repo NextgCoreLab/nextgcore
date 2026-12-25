@@ -15,13 +15,17 @@ use std::time::Duration;
 mod context;
 mod event;
 mod handshake_sm;
+mod intermediary;
 mod jose;
 mod n32_server;
 mod n32c_build;
 mod n32c_handler;
 mod network_id;
+mod peer_link;
 mod peer_policy;
 mod prins;
+mod protection_policy;
+mod request_uri;
 mod sbi_path;
 mod sbi_response;
 mod sepp_sm;
@@ -147,6 +151,22 @@ struct Args {
     #[arg(long = "peer-security", value_parser = parse_peer_security)]
     peer_security: Vec<(String, context::SecurityCapability)>,
 
+    /// What one peer SEPP must encrypt in PRINS mode, as "fqdn=TYPE,TYPE" with the
+    /// IE types of TS 29.573, for example UEID,OTHER (repeatable, one per peer).
+    /// AUTHENTICATION_MATERIAL, KEY_MATERIAL, LOCATION and AUTHORIZATION_TOKEN are
+    /// always demanded. A peer whose policy does not list all of them gets no PRINS
+    /// context. Needs --prins. Not read from the configuration file.
+    #[arg(long = "peer-encryption", value_parser = parse_peer_encryption)]
+    peer_encryption: Vec<(String, Vec<n32c_handler::IeType>)>,
+
+    /// The roaming intermediary on the way to one peer SEPP in PRINS mode, as
+    /// "fqdn=path" of a JSON file (repeatable, one per peer): `operator`, `nodes` with
+    /// their keys, `modifiable` with the IEs that they may change, and `peerNodes` with
+    /// keys for nodes on the side of the peer. Without one no intermediary may change
+    /// a message. Needs --prins. Not read from the configuration file.
+    #[arg(long = "peer-intermediary", value_parser = parse_peer_intermediary)]
+    peer_intermediary: Vec<(String, String)>,
+
     /// The --serving-plmn, as mcc:mnc, that this SEPP writes into
     /// 3gpp-Sbi-Originating-Network-Id when a message for a peer has none and
     /// there are several serving PLMNs. With one serving PLMN it is that one.
@@ -178,6 +198,21 @@ struct Args {
     /// CA bundle for verifying peer-SEPP server certificates
     #[arg(long)]
     n32_ca_cert: Option<String>,
+
+    /// Certificate revocation lists the certificates of peer SEPPs are checked
+    /// with on N32, in both directions (TS 33.310 §5.2.2.2): a file, PEM or DER,
+    /// or a directory of them, read again when it changes. A peer is refused when
+    /// its certificate is revoked, and when the check cannot be made: a list that
+    /// cannot be read or is past its nextUpdate, or none from the peer's CA.
+    /// Without this option nothing is checked for revocation.
+    #[arg(long)]
+    n32_crl: Option<String>,
+
+    /// Accept a peer SEPP when the check with --n32-crl cannot be made (LAB USE
+    /// ONLY; a revoked certificate is still refused). Refused at startup under
+    /// the `production` SBI profile.
+    #[arg(long, requires = "n32_crl")]
+    n32_allow_insecure_crl_failure: bool,
 
     /// Disable mandatory mTLS on the N32-c listener (LAB USE ONLY). N32-c is
     /// a mutually-authenticated TLS connection per TS 33.501; mTLS is on by
@@ -220,6 +255,7 @@ fn refuse_lab_flags_under_production(
     profile: nextgcore_sbi::security::SbiProfile,
     n32_allow_insecure_no_mtls: bool,
     allow_insecure_no_tls: bool,
+    n32_allow_insecure_crl_failure: bool,
 ) -> Result<(), String> {
     if !profile.is_production() {
         return Ok(());
@@ -233,6 +269,11 @@ fn refuse_lab_flags_under_production(
             allow_insecure_no_tls,
             "--allow-insecure-no-tls (N32-f keys without the N32-c TLS exporter, TS 33.501 \
              §13.2.4.4.1)",
+        ),
+        (
+            n32_allow_insecure_crl_failure,
+            "--n32-allow-insecure-crl-failure (peers that are not checked for revocation, TS \
+             33.310 §5.2.2.2)",
         ),
     ]
     .into_iter()
@@ -406,6 +447,33 @@ fn parse_peer_security(spec: &str) -> Result<(String, context::SecurityCapabilit
     Ok((fqdn.to_string(), security))
 }
 
+/// Parse "fqdn=path" (`--peer-intermediary`): the FQDN and the content of the file.
+fn parse_peer_intermediary(spec: &str) -> Result<(String, String), String> {
+    let (fqdn, path) = spec
+        .split_once('=')
+        .filter(|(fqdn, path)| !fqdn.trim().is_empty() && !path.is_empty())
+        .ok_or_else(|| format!("--peer-intermediary={spec:?}: want fqdn=path"))?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("--peer-intermediary of {fqdn}: {path}: {e}"))?;
+    Ok((fqdn.to_string(), text))
+}
+
+/// Parse "fqdn=TYPE,TYPE" (`--peer-encryption`).
+fn parse_peer_encryption(spec: &str) -> Result<(String, Vec<n32c_handler::IeType>), String> {
+    let want = || format!("--peer-encryption={spec:?}: want fqdn=TYPE,TYPE");
+    let (fqdn, types) = spec.split_once('=').ok_or_else(want)?;
+    if fqdn.trim().is_empty() {
+        return Err(want());
+    }
+    let kind = |name: &str| {
+        protection_policy::ie_type(name)
+            .filter(protection_policy::is_offered)
+            .ok_or_else(|| format!("{}; {name:?} is no type of TS 29.573 for it", want()))
+    };
+    let types = types.split(',').map(kind).collect::<Result<_, _>>()?;
+    Ok((fqdn.to_string(), types))
+}
+
 /// The keys of PRINS come from the TLS connection of N32-c (TS 33.501
 /// §13.2.4.4.1), so a peer with `--peer-security <fqdn>=prins` needs TLS wherever
 /// N32-c with it can run: a cleartext handshake would always fail.
@@ -467,6 +535,28 @@ fn check_dialled_peers(
     Ok(())
 }
 
+/// Store every `--peer-sepp` with its apiRoot. Returns the FQDNs and apiRoots.
+fn configure_peers(peers: &[String]) -> Result<Vec<(&str, &str)>, String> {
+    let mut configured: Vec<(&str, &str)> = Vec::new();
+    for peer in peers {
+        let (fqdn, api_root) = peer
+            .split_once('=')
+            .filter(|(fqdn, _)| !fqdn.trim().is_empty())
+            .ok_or_else(|| format!("--peer-sepp {peer}: expected fqdn=apiroot"))?;
+        let name = context::normalized_sepp_fqdn(fqdn);
+        if configured
+            .iter()
+            .any(|(other, _)| context::normalized_sepp_fqdn(other) == name)
+        {
+            return Err(format!("two --peer-sepp for {fqdn}: one per peer SEPP"));
+        }
+        n32_server::configure_peer(fqdn, api_root)
+            .map_err(|e| format!("--peer-sepp of {fqdn}: {e}"))?;
+        configured.push((fqdn, api_root));
+    }
+    Ok(configured)
+}
+
 /// Global shutdown flag
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -481,6 +571,7 @@ async fn main() -> Result<()> {
         nextgcore_sbi::security::SbiProfile::resolve(),
         args.n32_allow_insecure_no_mtls,
         args.allow_insecure_no_tls,
+        args.n32_allow_insecure_crl_failure,
     )
     .map_err(|e| anyhow::anyhow!(e))?;
     // G32/G43: Initialize OpenTelemetry tracing (Jaeger/OTLP exporter)
@@ -554,7 +645,10 @@ async fn main() -> Result<()> {
                     tls: true,
                     prins: args.prins,
                 };
-                policy.with_security(&args.peer_security, &own)
+                policy
+                    .with_security(&args.peer_security, &own)?
+                    .with_encryption(&args.peer_encryption, &own)?
+                    .with_intermediaries(&args.peer_intermediary, &own)
             })
             .and_then(|policy| check_prins_has_tls(&args).map(|()| policy))
             .map_err(|e| anyhow::anyhow!(e))?;
@@ -646,6 +740,10 @@ async fn main() -> Result<()> {
         client_key: args.n32_client_key.clone(),
         ca_cert: args.n32_ca_cert.clone(),
         allow_insecure_no_mtls: args.n32_allow_insecure_no_mtls,
+        revocation: nextgcore_sbi::revocation::Revocation {
+            path: args.n32_crl.clone(),
+            lenient: args.n32_allow_insecure_crl_failure,
+        },
     };
     let n32_tls_opt = if args.tls { Some(&n32_tls) } else { None };
     // #1848: under production every peer SEPP is dialled over mutually
@@ -660,6 +758,12 @@ async fn main() -> Result<()> {
     )
     .map_err(|e| anyhow::anyhow!(e))?;
     let peer_tls_opt = peer_tls.as_ref().or(n32_tls_opt);
+    if peer_tls_opt.is_some_and(|tls| tls.revocation.path.is_none()) {
+        log::warn!(
+            "N32: the certificates of peer SEPPs are not checked for revocation, which TS 33.310 \
+             §5.2.2.2 requires; set --n32-crl"
+        );
+    }
     // #1870 (R26 on #1881): the n32f-error report and the SBI-side forward dial
     // the peer SEPP with the same TLS as the N32-c handshake: under production
     // this SEPP's own certificate and a configured CA (#1881's
@@ -709,6 +813,10 @@ async fn main() -> Result<()> {
     }
     n32_server::set_n32f_forward_policy(forward_policy);
 
+    // Before anything listens or dials: a peer SEPP may start the handshake
+    // itself, and its requests go to the configured address then too.
+    let peers = configure_peers(&args.peer_sepp).map_err(|e| anyhow::anyhow!(e))?;
+
     // Start the consumer-facing SBI server (C8): home-PLMN NFs send outbound
     // roaming requests here; the handler runs the forwarding pipeline through
     // the selected peer SEPP over N32-f.
@@ -749,36 +857,27 @@ async fn main() -> Result<()> {
         n32_listener = Some(server);
     }
 
+    // Prometheus `/metrics`, on NEXTGCORE_METRICS_BIND (loopback by default) and
+    // SEPP_METRICS_PORT (9090).
+    let _metrics = nextgcore_metrics::nf::serve_nf_metrics(
+        "SEPP",
+        "SEPP_METRICS_PORT",
+        Arc::new(peer_link::render_prometheus),
+    )
+    .await;
+
     // Initiate the N32-c handshake towards configured peer SEPPs
-    for peer in &args.peer_sepp {
-        let Some((fqdn, api_root)) = peer.split_once('=') else {
-            log::warn!("Ignoring malformed --peer-sepp [{peer}] (want fqdn=apiroot)");
-            continue;
-        };
-        let local_api_root = match (&args.n32_addr, args.n32_port) {
-            (Some(addr), Some(port)) => Some(format!(
-                "{}://{}",
-                if args.tls { "https" } else { "http" },
-                nextgcore_sbi::uri_encode::uri_authority(addr, port)
-            )),
-            _ => None,
-        };
-        match n32_server::initiate_n32c_handshake(
-            fqdn,
-            api_root,
-            local_api_root.as_deref(),
-            peer_tls_opt,
-        )
-        .await
-        {
-            Ok(outcome) => log::info!(
-                "Peer SEPP [{fqdn}] established (node={}, security={:?})",
-                outcome.node_id,
-                outcome.security
-            ),
-            Err(e) => log::error!("Peer SEPP [{fqdn}] handshake failed: {e}"),
-        }
-    }
+    // and start another one whenever the peer needs it.
+    let peer_links: Vec<_> = peers
+        .iter()
+        .map(|(fqdn, api_root)| {
+            tokio::spawn(peer_link::keep_established(
+                fqdn.to_string(),
+                api_root.to_string(),
+                peer_tls_opt.cloned(),
+            ))
+        })
+        .collect();
 
     log::info!("NextGCore SEPP ready");
 
@@ -787,6 +886,9 @@ async fn main() -> Result<()> {
 
     // Graceful shutdown
     log::info!("Shutting down...");
+    for link in &peer_links {
+        link.abort();
+    }
 
     // Stop the N32 listener
     if let Some(server) = n32_listener.take() {
@@ -1018,21 +1120,24 @@ mod lab_flag_tests_1848 {
     /// both flags start under production and the first assertion fails.
     #[test]
     fn production_refuses_the_lab_flags_1848() {
-        let err = refuse_lab_flags_under_production(SbiProfile::Production, true, false)
+        let err = refuse_lab_flags_under_production(SbiProfile::Production, true, false, false)
             .expect_err("no N32-c without mutual TLS under production");
         assert!(err.contains("--n32-allow-insecure-no-mtls"), "{err}");
-        let err = refuse_lab_flags_under_production(SbiProfile::Production, false, true)
+        let err = refuse_lab_flags_under_production(SbiProfile::Production, false, true, false)
             .expect_err("no exporter-less N32-f keys under production");
         assert!(err.contains("--allow-insecure-no-tls"), "{err}");
-        let err = refuse_lab_flags_under_production(SbiProfile::Production, true, true)
+        let err = refuse_lab_flags_under_production(SbiProfile::Production, true, true, false)
             .expect_err("both");
         assert!(
             err.contains("--n32-allow-insecure-no-mtls") && err.contains("--allow-insecure-no-tls"),
             "both are named: {err}"
         );
-        refuse_lab_flags_under_production(SbiProfile::Production, false, false)
+        refuse_lab_flags_under_production(SbiProfile::Production, false, false, false)
             .expect("production without the flags starts");
-        refuse_lab_flags_under_production(SbiProfile::Dev, true, true)
+        let err = refuse_lab_flags_under_production(SbiProfile::Production, false, false, true)
+            .expect_err("no peer without the revocation check under production");
+        assert!(err.contains("--n32-allow-insecure-crl-failure"), "{err}");
+        refuse_lab_flags_under_production(SbiProfile::Dev, true, true, true)
             .expect("dev keeps the lab flags");
     }
 }

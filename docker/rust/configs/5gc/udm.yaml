@@ -35,9 +35,10 @@ udm:
     # profile from a requester this list leaves out.
     nrf_profile:
       heartbeat_timer: 10
-      # This list is the default. The UDM adds NWDAF to it for its status only; in a
-      # list of your own, name NWDAF if it is to see the UDM.
-      allowed_nf_types: [AMF, SMF, AUSF, PCF, SCP, UDR]
+      # This list is the default: the consumers of all Nudm services (TS 23.502 Table
+      # 5.2.3.1-1), SCP and UDR. Each service has its own list, which this one can only
+      # make shorter. A service whose consumers are all left out is not registered.
+      allowed_nf_types: [AMF, SMF, SMSF, NEF, 5G_DDNMF, TSCTSF, NWDAF, DCCF, LMF, GMLC, EIF, SMS_GMSC, HSS, AUSF, SCP, UDR]
     # TLS configuration (G36: SBI TLS)
     # Enable: TLS_ENABLED=true SBI_SCHEME=https docker compose up -d
     tls:

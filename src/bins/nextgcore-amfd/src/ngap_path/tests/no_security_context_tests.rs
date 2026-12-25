@@ -175,7 +175,14 @@ async fn an_identity_response_protected_under_a_lost_context_starts_authenticati
         let ue = server.ue_auth_state.get(amf_ue_ngap_id).expect("the UE");
         assert_eq!(ue.suci, SUCI_STRING, "{what}");
         assert_eq!(ue.amf_ue.suci.as_deref(), Some(SUCI_STRING), "{what}");
-        assert_eq!(ue.auth_ctx_id, "ctx-2340", "{what}: the AUSF's answer");
+        assert_eq!(
+            ue.procedure
+                .authentication
+                .as_ref()
+                .map(|a| a.auth_ctx_id.as_str()),
+            Some("ctx-2340"),
+            "{what}: the AUSF's answer"
+        );
         assert!(
             matches!(
                 ue.retx,

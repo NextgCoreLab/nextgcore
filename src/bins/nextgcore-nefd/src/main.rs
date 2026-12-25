@@ -46,7 +46,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use nextgcore_sbi::client::SbiClient;
+use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::context::SbiContext;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{
@@ -58,13 +58,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod af_notify; // #3024: how an AF is called at its notificationDestination
 mod af_policy; // nef.af_policy: what each AF may monitor
+mod af_qos; // #3025: AF sessions with QoS (TS 29.122 AsSessionWithQoS)
 mod context;
 mod location_accuracy; // #2323: T8 accuracy -> AMF locationFilterList, under nef.cell_location_afs
 mod location_info; // #2636: AMF UserLocation -> TS 29.122 LocationInfo, under the negotiated features
 mod nnef_ueid;
 mod northbound_token; // #2637: an AF's presented token, verified when the listener requires none
+mod report_limits; // #3018: monitorExpireTime and maximumNumberOfReports
+#[cfg(test)]
+mod report_limits_tests;
 mod southbound_reconcile; // #1877: failed southbound unsubscribes, retried until delivered
+mod t8_features; // #3020: the T8 features this NEF supports
+#[cfg(test)]
+mod t8_monitoring_tests;
 /// nextgsim#480 (demo d445a-fl-t8): TS 29.522 UE ID retrieval for an AF.
 #[cfg(feature = "demo-d445a-fl-t8")]
 mod ueid;
@@ -212,10 +220,9 @@ struct Args {
     #[arg(long, default_value = "4096")]
     max_transactions: usize,
 
-    /// BSF SBI base URI for UE ID retrieval's Nbsf_Management_Discovery
-    /// (TS 23.502 §4.15.10 steps 7-8; demo d445a-fl-t8, nextgsim#480). Required
-    /// while that demo is active.
-    #[cfg(feature = "demo-d445a-fl-t8")]
+    /// BSF SBI base URI (Nbsf_Management_Discovery): which PCF serves the UE address of an
+    /// AF session with QoS (#3025). Without it such a session is refused with 503. The
+    /// demo d445a-fl-t8 needs it as well, for UE ID retrieval.
     #[arg(long)]
     bsf_uri: Option<String>,
 }
@@ -545,6 +552,11 @@ async fn main() -> Result<()> {
     let production = nextgcore_sbi::security::SbiProfile::resolve().is_production();
     let af_policies = af_policy::AfPolicies::from_root(&config_root, production)
         .map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
+    // #3024: how AFs are called; a file that cannot be read fails start-up.
+    let af_notify = af_notify::AfNotify::from_root(&config_root, production)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
+    let af_qos = af_qos::AfQosPolicies::from_root(&config_root)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
     // nextgsim#480: UE ID retrieval, decided once here, before the route can be
     // reached and before the NRF registration that advertises it.
     #[cfg(feature = "demo-d445a-fl-t8")]
@@ -640,6 +652,16 @@ async fn main() -> Result<()> {
                 log::warn!("{warning}");
             }
             context.set_af_policies(af_policies.clone());
+            context.set_af_notify(af_notify);
+            log::info!(
+                "nef.{}: {} AF(s) may ask for sessions with QoS",
+                af_qos::AF_QOS_KEY,
+                af_qos.len()
+            );
+            if af_qos.len() > 0 && args.bsf_uri.is_none() {
+                log::warn!("no --bsf-uri: AF sessions with QoS are refused with 503");
+            }
+            context.set_af_qos(af_qos, args.bsf_uri.clone());
             if context.udm_sdm_uri().is_none() {
                 log::warn!(
                     "no --udm-sdm-uri or --udm-uri configured: AF monitoring requests that target \
@@ -805,6 +827,11 @@ async fn main() -> Result<()> {
             refresh_live_subscriptions_with(Arc::new(now_unix_secs)).await;
         }
     });
+    // #3025: a restored session with QoS that the configuration does not cover ends. With
+    // no configuration at all they are kept, as the monitoring subscriptions are.
+    if !config_root.is_null() {
+        tokio::spawn(af_qos::end_uncovered());
+    }
     // #1877: and southbound unsubscribes that failed are retried until delivered.
     drop(southbound_reconcile::spawn_reconciler());
 
@@ -896,9 +923,11 @@ async fn nef_sbi_request_handler(request: SbiRequest) -> SbiResponse {
                 )
                 .await
             }
+            "GET" => handle_monitoring_subscription_read(scs_as_id, None, &request).await,
             _ => send_method_not_allowed(method, "subscriptions"),
         },
         ["3gpp-monitoring-event", "v1", scs_as_id, "subscriptions", sub_id] => match method {
+            "GET" => handle_monitoring_subscription_read(scs_as_id, Some(sub_id), &request).await,
             "DELETE" => handle_monitoring_subscription_delete(scs_as_id, sub_id, &request).await,
             _ => send_method_not_allowed(method, "subscriptions/{subscriptionId}"),
         },
@@ -940,6 +969,19 @@ async fn nef_sbi_request_handler(request: SbiRequest) -> SbiResponse {
             "POST" => handle_producer_notification(nef_sub_id, None, &request).await,
             _ => send_method_not_allowed(method, "notify/{subscriptionId}"),
         },
+        // #3025: TS 29.122 §5.14 AsSessionWithQoS, and the PCF's notifications for it.
+        [af_qos::API, "v1", scs_as_id, "subscriptions"] => {
+            af_qos::route(method, scs_as_id, None, &request).await
+        }
+        [af_qos::API, "v1", scs_as_id, "subscriptions", id] => {
+            af_qos::route(method, scs_as_id, Some(id), &request).await
+        }
+        [af_qos::CALLBACK, "v1", id, NEF_NOTIFY_SEGMENT, token, kind @ ("notify" | "terminate")] => {
+            match method {
+                "POST" => af_qos::from_pcf(id, token, kind, &request),
+                _ => send_method_not_allowed(method, "the notification sink of a QoS session"),
+            }
+        }
         // #2260: TS 29.522 §5.25 UE ID Mapping Information Provisioning.
         ["3gpp-ueid", "v1", af_id, "pp"] => {
             ueid_mapping::route(method, af_id, None, &request).await
@@ -1246,12 +1288,13 @@ impl Drop for CreateAbandonGuard {
 
 /// POST of a monitoring subscription, run on its own task (#1877).
 ///
-/// The southbound subscribe at the AMF or UDM is awaited before the local record
-/// is stored, and the SBI server polls a handler inline in the request's stream:
-/// an AF that went away after the producer accepted dropped the create there, and
-/// the producer subscription was recorded nowhere (the #1755 shape). On its own
-/// task the create always reaches its insert, or its rollback; and a 201 the AF
-/// never read is removed, with its producer leg ([`spawn_abandoned_create_removal`]).
+/// The local record is stored before the southbound subscribe at the AMF or UDM is
+/// awaited (#3018), but the producer's reference is known only after it, and the SBI
+/// server polls a handler inline in the request's stream: an AF that went away after
+/// the producer accepted dropped the create there, and the producer subscription was
+/// recorded nowhere (the #1755 shape). On its own task the create always records the
+/// reference, or rolls back; and a 201 the AF never read is removed, with its producer
+/// leg ([`spawn_abandoned_create_removal`]).
 async fn handle_monitoring_subscription_create(
     scs_as_id: &str,
     request: &SbiRequest,
@@ -1301,19 +1344,14 @@ async fn handle_monitoring_subscription_create_inner(
         Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
     };
 
-    // #2636, TS 29.122 §5.2.7: the features common to the AF and this NEF are
-    // what the 201 says, what is stored and what the notifications follow.
-    let features = match location_info::negotiated(&data) {
-        Ok(features) => features,
-        Err(why) => {
-            return send_bad_request(
-                &format!("supportedFeatures {why}"),
-                Some("OPTIONAL_IE_INCORRECT"),
-            )
-        }
-    };
-    if let Some(features) = features {
-        data["supportedFeatures"] = serde_json::json!(format!("{features:x}"));
+    // #2636, #3020, TS 29.122 §5.2.7: the features common to the AF and this NEF,
+    // and only what this NEF does, are what the 201 says, what is stored and what
+    // the notifications follow.
+    if let Err(why) = t8_features::grant_monitoring(&mut data) {
+        return send_bad_request(
+            &format!("supportedFeatures {why}"),
+            Some("OPTIONAL_IE_INCORRECT"),
+        );
     }
 
     // Mandatory IEs per TS 29.122 Table 5.3.2.1.2-1.
@@ -1333,6 +1371,19 @@ async fn handle_monitoring_subscription_create_inner(
             Some("MANDATORY_IE_INCORRECT"),
         );
     }
+    // #3024, TS 33.501 §12.3: an AF is not called without TLS under `production`.
+    if api == NorthboundApi::T8MonitoringEvent {
+        match nef_self().read() {
+            Ok(c) if c.af_notify().admits(&notification_destination) => {}
+            Ok(_) => {
+                return send_bad_request(
+                    "notificationDestination must be an https URI",
+                    Some("MANDATORY_IE_INCORRECT"),
+                )
+            }
+            Err(_) => return send_internal_error("NEF context lock poisoned"),
+        }
+    }
     let monitoring_type = match data.get("monitoringType").and_then(|v| v.as_str()) {
         Some(s) if !s.is_empty() => s.to_string(),
         _ => return send_bad_request("monitoringType is mandatory", Some("MANDATORY_IE_MISSING")),
@@ -1345,6 +1396,17 @@ async fn handle_monitoring_subscription_create_inner(
             Some("MANDATORY_IE_INCORRECT"),
         );
     }
+
+    // #3018: when the subscription ends by itself. TS 29.591 has no such rule.
+    let limits = match api {
+        NorthboundApi::NnefEventExposure => report_limits::ReportLimits::default(),
+        NorthboundApi::T8MonitoringEvent => {
+            match report_limits::ReportLimits::of_request(&data, now_unix_secs()) {
+                Ok(limits) => limits,
+                Err((detail, cause)) => return send_bad_request(detail, Some(cause)),
+            }
+        }
+    };
 
     // Target UE identity. TS 29.122 names the UE by msisdn/externalId; supi is
     // accepted as a NextGCore-internal extension.
@@ -1451,10 +1513,7 @@ async fn handle_monitoring_subscription_create_inner(
     };
     // The subscription as granted: the accuracy applied is what the AF is told
     // (the 201 body) and what is stored, never the one it asked for.
-    let mut raw = match features {
-        Some(_) => data.to_string(),
-        None => body.clone(),
-    };
+    let mut raw = data.to_string();
     if let Some(mapped) = grant.mapped_to {
         log::info!(
             "monitoring subscription for scsAsId={scs_as_id}: accuracy {} mapped to {mapped} for \
@@ -1487,9 +1546,8 @@ async fn handle_monitoring_subscription_create_inner(
                     // and saying so is far better than silently subscribing to
                     // every UE instead.
                     log::warn!(
-                        "monitoring subscription refused: {} '{}' could not be resolved to a SUPI",
-                        t.member(),
-                        t.value()
+                        "monitoring subscription refused: its {} could not be resolved to a SUPI",
+                        t.member()
                     );
                     return send_not_found(
                         &format!(
@@ -1521,7 +1579,8 @@ async fn handle_monitoring_subscription_create_inner(
             .with_northbound_api(api)
             // #2323: recorded, so a grant withdrawn from nef.cell_location_afs is
             // revoked at the next start (`revoke_withdrawn_cell_grants`).
-            .with_cell_location(grant.cell);
+            .with_cell_location(grant.cell)
+            .with_limits(limits);
 
     let notify_base = notify_base.unwrap_or_else(|| "http://127.0.0.1:7817".to_string());
     let nf_instance_id = nf_instance_id.unwrap_or_else(|| "nef-unregistered".to_string());
@@ -1538,14 +1597,36 @@ async fn handle_monitoring_subscription_create_inner(
         &sub.id,
         &nf_instance_id,
         grant.location_filters(),
-    );
+    )
+    .map(|req| with_report_limit(req, &monitoring_type, limits.max_reports));
+
+    // Stored before the producer is asked: it may report at once, and with a maximum of
+    // one report there is no second one (#3018).
+    let sub = NefMonitoringSubscription {
+        establishing: true,
+        ..sub
+    };
+    let sub_id = sub.id.clone();
+    let ctx = nef_self();
+    let insert = match ctx.read() {
+        Ok(c) => c.subscription_insert(sub),
+        Err(_) => Err(NefContextError::LockPoisoned),
+    };
+    match insert {
+        Ok(()) => {}
+        Err(err @ NefContextError::MaxSubscriptionsReached) => {
+            return send_error(507, "Insufficient Storage", err.detail(), Some(err.cause()))
+        }
+        Err(err) => return send_internal_error(err.detail()),
+    }
+
     let (southbound, pending) = match &built {
         Some(req) => {
             let producer_uri = match req.producer {
                 SouthboundProducer::Amf => amf_uri.clone(),
                 SouthboundProducer::Udm => udm_uri.clone(),
             };
-            match attempt_southbound_subscribe(producer_uri, req).await {
+            match attempt_southbound_subscribe(producer_uri, req, limits.expires_at).await {
                 SouthboundOutcome::Live(reference, expiry) => (Some((reference, expiry)), None),
                 SouthboundOutcome::Deferred => (
                     None,
@@ -1560,6 +1641,9 @@ async fn handle_monitoring_subscription_create_inner(
                     log::warn!(
                         "rejecting monitoring subscription create for scsAsId={scs_as_id}: {detail}"
                     );
+                    if let Ok(c) = nef_self().read() {
+                        c.subscription_remove(&sub_id);
+                    }
                     return SouthboundOutcome::failure_response(retryable, &detail);
                 }
             }
@@ -1569,40 +1653,26 @@ async fn handle_monitoring_subscription_create_inner(
         None => (None, None),
     };
 
-    let (southbound, southbound_expiry) = match southbound {
-        Some((reference, expiry)) => (Some(reference), Some(expiry)),
-        None => (None, None),
-    };
-    let sub = NefMonitoringSubscription {
-        southbound,
-        pending,
-        southbound_expiry,
-        ..sub
-    };
-    let sub_id = sub.id.clone();
-    let southbound_cleanup = sub.southbound.clone();
-    let ctx = nef_self();
-    let insert = match ctx.read() {
-        Ok(c) => c.subscription_insert(sub),
-        Err(_) => Err(NefContextError::LockPoisoned),
-    };
-    if let Err(err) = insert {
-        // The producer-side subscription was already established; tear it
-        // down (best-effort) so the rejected northbound create does not
-        // orphan it on the AMF/UDM.
-        if let Some(southbound) = southbound_cleanup {
-            let producer_uri = match southbound.producer {
-                SouthboundProducer::Amf => amf_uri,
-                SouthboundProducer::Udm => udm_uri,
-            };
-            southbound_unsubscribe(producer_uri, southbound).await;
-        }
-        return match err {
-            NefContextError::MaxSubscriptionsReached => {
-                send_error(507, "Insufficient Storage", err.detail(), Some(err.cause()))
+    match southbound {
+        Some((reference, expiry)) => {
+            let live = ctx
+                .read()
+                .is_ok_and(|c| c.subscription_promote(&sub_id, reference.clone(), Some(expiry)));
+            if !live {
+                // It is over already: its last report came before the producer's answer.
+                log::info!("monitoring subscription {sub_id} ended while it was made");
+                let producer_uri = match reference.producer {
+                    SouthboundProducer::Amf => amf_uri,
+                    SouthboundProducer::Udm => udm_uri,
+                };
+                southbound_unsubscribe(producer_uri, reference).await;
             }
-            _ => send_internal_error(err.detail()),
-        };
+        }
+        None => {
+            if let Ok(c) = ctx.read() {
+                c.subscription_defer(&sub_id, pending);
+            }
+        }
     }
 
     let location = api.subscription_location(scs_as_id, &sub_id);
@@ -1622,6 +1692,52 @@ async fn handle_monitoring_subscription_create_inner(
         .with_header("Location", location)
         .with_json_body(&echoed)
         .unwrap_or_else(|_| SbiResponse::with_status(201))
+}
+
+/// GET `/3gpp-monitoring-event/v1/{scsAsId}/subscriptions` and
+/// `.../subscriptions/{subId}` (#3022, TS 29.122 §5.3.3.2.3.1 and §5.3.3.3.3.1): the
+/// caller's own subscriptions as granted. Another AF's is not found, as for DELETE.
+async fn handle_monitoring_subscription_read(
+    scs_as_id: &str,
+    sub_id: Option<&str>,
+    request: &SbiRequest,
+) -> SbiResponse {
+    let caller = match monitoring_caller("monitoring subscription read", request).await {
+        Ok(id) => id,
+        Err(refused) => return refused,
+    };
+    let own = match nef_self().read() {
+        Ok(c) => c.subscriptions_of(caller.as_deref(), scs_as_id),
+        Err(_) => return send_internal_error("NEF context lock poisoned"),
+    };
+    let answer = match sub_id {
+        None => serde_json::Value::Array(own.iter().map(monitoring_view).collect()),
+        Some(id) => match own.iter().find(|s| s.id == id) {
+            Some(sub) => monitoring_view(sub),
+            None => {
+                return send_not_found(
+                    &format!("Subscription {id} not found"),
+                    Some("SUBSCRIPTION_NOT_FOUND"),
+                )
+            }
+        },
+    };
+    SbiResponse::with_status(200)
+        .with_json_body(&answer)
+        .unwrap_or_else(|_| send_internal_error("could not encode the response"))
+}
+
+/// The `MonitoringEventSubscription` of a stored T8 subscription, with its `self`.
+fn monitoring_view(sub: &NefMonitoringSubscription) -> serde_json::Value {
+    let mut view: serde_json::Value =
+        serde_json::from_str(&sub.raw).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(members) = view.as_object_mut() {
+        let location = sub
+            .northbound_api
+            .subscription_location(&sub.scs_as_id, &sub.id);
+        members.insert("self".to_string(), serde_json::json!(location));
+    }
+    view
 }
 
 /// DELETE /3gpp-monitoring-event/v1/{scsAsId}/subscriptions/{subId} —
@@ -1959,6 +2075,9 @@ async fn handle_device_triggering_transaction(
                 }
             }
             let mut new = new;
+            if let Err(why) = t8_features::grant_triggering(&mut new) {
+                return triggering_features_refused(&why);
+            }
             if let Some(o) = new.as_object_mut() {
                 o.remove("self");
                 o.remove("deliveryResult");
@@ -2004,6 +2123,14 @@ async fn handle_device_triggering_transaction(
         }
         _ => send_method_not_allowed(method, "transactions/{transactionId}"),
     }
+}
+
+/// #3020: the 400 for a `supportedFeatures` that is none.
+fn triggering_features_refused(why: &str) -> SbiResponse {
+    send_bad_request(
+        &format!("supportedFeatures {why}"),
+        Some("OPTIONAL_IE_INCORRECT"),
+    )
 }
 
 /// Store a replaced or modified transaction and answer 200 with it.
@@ -2062,7 +2189,7 @@ async fn handle_device_triggering_create(scs_as_id: &str, request: &SbiRequest) 
         Some(c) => c,
         None => return send_bad_request("Missing request body", Some("MANDATORY_IE_MISSING")),
     };
-    let data: serde_json::Value = match serde_json::from_str(body) {
+    let mut data: serde_json::Value = match serde_json::from_str(body) {
         Ok(p) => p,
         Err(e) => {
             return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_MSG_FORMAT"))
@@ -2072,9 +2199,12 @@ async fn handle_device_triggering_create(scs_as_id: &str, request: &SbiRequest) 
     if let Some(r) = device_triggering_body_error(&data) {
         return r;
     }
+    if let Err(why) = t8_features::grant_triggering(&mut data) {
+        return triggering_features_refused(&why);
+    }
 
     let mut txn =
-        NefTriggerTransaction::new(scs_as_id, DEVICE_TRIGGERING_STUB_RESULT, body.clone());
+        NefTriggerTransaction::new(scs_as_id, DEVICE_TRIGGERING_STUB_RESULT, data.to_string());
     txn.owner_id = Some(owner);
     let txn_id = txn.id.clone();
     let ctx = nef_self();
@@ -2139,7 +2269,7 @@ fn nef_notify_uri(notify_base: &str, sub: &NefMonitoringSubscription) -> String 
 /// Without a verified certificate (plaintext, server-only TLS) the route stays on
 /// the bearer. The token-less URI of before #1518 is never exempt.
 fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2CallbackExemption> {
-    vec![
+    let mut exemptions = vec![
         nextgcore_sbi::server::OAuth2CallbackExemption::for_verified_peer(
             "POST",
             format!("/nnef-eventexposure/v1/notify/{{var}}/{NEF_NOTIFY_SEGMENT}/{{token}}"),
@@ -2164,7 +2294,9 @@ fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2CallbackExem
                 notifier && sub.admits_notify(Some(&cb.token))
             },
         ),
-    ]
+    ];
+    exemptions.extend(af_qos::oauth2_callback_exemptions());
+    exemptions
 }
 
 /// POST /nnef-eventexposure/v1/notify/{nefSubId}/nef-ee-notify/{token} — producer notification
@@ -2187,7 +2319,9 @@ async fn handle_producer_notification(
         Ok(c) => c.subscription_find(nef_sub_id),
         Err(_) => return send_internal_error("NEF context lock poisoned"),
     };
-    let Some(sub) = sub.filter(|s| s.admits_notify(token)) else {
+    // #3018: an expired one is gone, whether the sweep has removed it yet or not.
+    let Some(sub) = sub.filter(|s| s.admits_notify(token) && !s.has_expired(now_unix_secs()))
+    else {
         return send_not_found(
             &format!("Subscription {nef_sub_id} not found"),
             Some("SUBSCRIPTION_NOT_FOUND"),
@@ -2206,13 +2340,49 @@ async fn handle_producer_notification(
     // #1439: nothing the AF subscribed to is in this body (every report was of
     // another type), so nothing is sent. The producer still gets 204: it
     // delivered correctly, and an error would only make it retry.
-    let Some(notification) = build_monitoring_notification(&sub, &producer_body) else {
+    let Some(mut notification) = build_monitoring_notification(&sub, &producer_body) else {
         return SbiResponse::no_content();
     };
+    // #3018: no more reports than the AF asked for.
+    let mut last = false;
+    if let Some(reports) = notification["monitoringEventReports"].as_array_mut() {
+        let (granted, is_last) = match ctx.read() {
+            Ok(c) => c.subscription_claim_reports(&sub.id, reports.len()),
+            Err(_) => return send_internal_error("NEF context lock poisoned"),
+        };
+        if granted == 0 {
+            return SbiResponse::no_content();
+        }
+        reports.truncate(granted);
+        last = is_last;
+    }
+    // TS 29.122 §4.4.2.3: after the last report the subscription is deleted, and the AF
+    // gets a cancellation indication.
+    let cancellation = last.then(|| cancellation_notification(&sub));
+    if last {
+        log::info!(
+            "monitoring subscription {}: its last report, removed",
+            sub.id
+        );
+        // As it is now: the producer's answer may have come since it was read above.
+        let removed = ctx.read().ok().and_then(|c| {
+            if let Some(leg) = c.subscription_find(&sub.id).and_then(|s| s.southbound) {
+                southbound_reconcile::owe(leg);
+            }
+            c.subscription_remove(&sub.id)
+        });
+        if let Some(southbound) = removed.and_then(|s| s.southbound) {
+            let uri = producer_uri(southbound.producer);
+            drop(spawn_detached(southbound_unsubscribe(uri, southbound)));
+        }
+    }
     let destination = sub.notification_destination.clone();
-    let sub_id = sub.id.clone();
+    let (sub_id, api) = (sub.id.clone(), sub.northbound_api);
     tokio::spawn(async move {
-        forward_notification_to_af(&sub_id, destination, notification).await;
+        forward_notification_to_af(&sub_id, api, destination.clone(), notification).await;
+        if let Some(cancellation) = cancellation {
+            forward_notification_to_af(&sub_id, api, destination, cancellation).await;
+        }
     });
 
     SbiResponse::no_content()
@@ -2402,7 +2572,7 @@ async fn retry_pending_leg(
         path: leg.path.clone(),
         body: leg.body.clone(),
     };
-    match attempt_southbound_subscribe(uri_of(leg.producer), &req).await {
+    match attempt_southbound_subscribe(uri_of(leg.producer), &req, sub.expires_at).await {
         SouthboundOutcome::Live(reference, expiry) => {
             if let Ok(c) = nef_self().read() {
                 if c.subscription_promote(&sub.id, reference.clone(), Some(expiry)) {
@@ -2450,6 +2620,63 @@ fn southbound_lifetime_secs() -> u64 {
         .ok()
         .and_then(|v| v.parse().ok());
     refresh_timing(configured, reconcile_interval_secs()).0
+}
+
+/// The expiry asked for at `now`: a lifetime from now, and never beyond the end `until` of
+/// the subscription itself (#3018).
+fn southbound_expiry_at(now: u64, until: Option<u64>) -> u64 {
+    now.saturating_add(southbound_lifetime_secs())
+        .min(until.unwrap_or(u64::MAX))
+}
+
+/// #3018: `req` with the AF's maximum number of reports, where the producer's API has one
+/// (TS 29.518 AmfEventMode `maxReports`, TS 29.503 ReportingOptions `maxNumOfReports`).
+/// Not for UE_REACHABILITY: the AMF counts its reports of an unreachable UE too, which the
+/// AF never gets, so it would end too early. The NEF counts in every case.
+fn with_report_limit(
+    mut req: SouthboundSubscribe,
+    monitoring_type: &str,
+    max_reports: Option<u32>,
+) -> SouthboundSubscribe {
+    let Some(max) = max_reports.filter(|_| monitoring_type != "UE_REACHABILITY") else {
+        return req;
+    };
+    match req.producer {
+        SouthboundProducer::Amf => {
+            req.body["subscription"]["options"] =
+                serde_json::json!({ "trigger": "CONTINUOUS", "maxReports": max });
+        }
+        SouthboundProducer::Udm => {
+            req.body["reportingOptions"] = serde_json::json!({ "maxNumOfReports": max });
+        }
+    }
+    req
+}
+
+/// #3018: remove every subscription that is over at `now`. At its `monitorExpireTime` one
+/// is deleted locally and the AF, which set the time, is not told (TS 29.122 §4.4.2.3).
+/// Returns the producer legs, each owed its DELETE.
+fn remove_ended_subscriptions(now: u64) -> Vec<SouthboundRef> {
+    let over = match nef_self().read() {
+        Ok(c) => c.subscriptions_over(now),
+        Err(_) => return Vec::new(),
+    };
+    let mut legs = Vec::new();
+    for sub in over {
+        log::info!("monitoring subscription {} is over, removed", sub.id);
+        if let Some(leg) = &sub.southbound {
+            southbound_reconcile::owe(leg.clone());
+            legs.push(leg.clone());
+        }
+        if sub.has_expired(now) {
+            if let Ok(c) = nef_self().read() {
+                c.subscription_remove(&sub.id);
+            }
+        } else {
+            remove_and_tell_af(&sub.id);
+        }
+    }
+    legs
 }
 
 /// #2102: a live leg is refreshed once at most this much of its lifetime is
@@ -2751,9 +2978,10 @@ fn remove_and_tell_af(sub_id: &str) {
         );
         return;
     }
-    let (id, destination) = (sub.id.clone(), sub.notification_destination.clone());
+    let (id, api) = (sub.id.clone(), sub.northbound_api);
+    let destination = sub.notification_destination.clone();
     drop(spawn_detached(async move {
-        forward_notification_to_af(&id, destination, notification).await;
+        forward_notification_to_af(&id, api, destination, notification).await;
     }));
 }
 
@@ -2797,6 +3025,7 @@ fn cancellation_notification(sub: &NefMonitoringSubscription) -> serde_json::Val
 pub async fn refresh_live_subscriptions_with(
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 ) -> RefreshReport {
+    let ended = remove_ended_subscriptions(clock());
     let live = match nef_self().read() {
         Ok(c) => c.subscriptions_live(),
         Err(_) => return RefreshReport::default(),
@@ -2831,7 +3060,16 @@ pub async fn refresh_live_subscriptions_with(
     let margin = southbound_refresh_margin_secs();
     let budget = refresh_pass_budget();
     let mut due = Vec::new();
-    let mut lapsed: Vec<(String, SouthboundRef)> = Vec::new();
+    let mut lapsed: Vec<(String, SouthboundRef)> = ended
+        .into_iter()
+        .filter_map(|leg| {
+            let base = leg
+                .producer_base
+                .clone()
+                .or_else(|| producer_uri(leg.producer))?;
+            Some((base, leg))
+        })
+        .collect();
     for (base, legs) in by_producer {
         for sub in legs {
             let Some(southbound) = sub.southbound.clone() else {
@@ -2840,7 +3078,7 @@ pub async fn refresh_live_subscriptions_with(
             let now = clock();
             if sub
                 .southbound_expiry
-                .is_some_and(|e| e > now.saturating_add(margin))
+                .is_some_and(|e| e > now.saturating_add(margin) || sub.expires_at == Some(e))
             {
                 continue;
             }
@@ -2994,7 +3232,7 @@ async fn refresh_one_leg(
         out.report.failed += 1;
         return (Verdict::Answered, out);
     };
-    let requested = now.saturating_add(southbound_lifetime_secs());
+    let requested = southbound_expiry_at(now, sub.expires_at);
     let client = service_client(&host, port, southbound.producer.nf_type());
     // #2133: a leg that recorded an expiry was made with reportingOptions.
     let patch = refresh_patch(
@@ -3309,9 +3547,12 @@ impl SouthboundOutcome {
     }
 }
 
+///
+/// `until` is the subscription's own end (#3018): the producer is not asked for longer.
 async fn attempt_southbound_subscribe(
     producer_uri: Option<String>,
     req: &SouthboundSubscribe,
+    until: Option<u64>,
 ) -> SouthboundOutcome {
     let producer = req.producer;
     let Some(uri) = producer_uri else {
@@ -3338,7 +3579,7 @@ async fn attempt_southbound_subscribe(
     // #2102: every subscription asks for an expiry, stamped at send time (a
     // deferred leg's body is built long before), so one this NEF never learns
     // of -- the create timed out after the producer took it -- lapses on its own.
-    let requested = now_unix_secs().saturating_add(southbound_lifetime_secs());
+    let requested = southbound_expiry_at(now_unix_secs(), until);
     let body = with_requested_expiry(producer, &req.body, requested);
     match client.post_json(&req.path, &body).await {
         Ok(response) if response.status == 200 || response.status == 201 => {
@@ -3792,6 +4033,7 @@ fn nnef_event_exposure_notif(
 /// (best-effort, bounded timeouts; failures are logged, no retry).
 async fn forward_notification_to_af(
     sub_id: &str,
+    api: NorthboundApi,
     destination: String,
     notification: serde_json::Value,
 ) {
@@ -3802,7 +4044,26 @@ async fn forward_notification_to_af(
         );
         return;
     };
-    let client = bounded_client(&host, port);
+    // #3024: the scheme decides, and an AF is not called with the SBI's credentials.
+    let https = af_notify::is_https(&destination);
+    let config = match api {
+        NorthboundApi::T8MonitoringEvent => {
+            let af_notify = nef_self().read().map(|c| c.af_notify()).unwrap_or_default();
+            if !af_notify.admits(&destination) {
+                log::warn!(
+                    "monitoring notification {sub_id} not sent: its notificationDestination is \
+                     not https"
+                );
+                return;
+            }
+            af_notify.client_config(https, &host, port)
+        }
+        NorthboundApi::NnefEventExposure => {
+            let profile = nextgcore_sbi::security::SbiProfile::resolve();
+            af_notify::nf_client_config(https, &host, port, profile)
+        }
+    };
+    let client = SbiClient::new(bounded(config));
     match client.post_json(&path, &notification).await {
         Ok(response) if response.is_success() => {
             // nextgsim#480: the nefd step of the demo's ordered amfd -> nefd -> AF
@@ -3908,16 +4169,22 @@ fn render_prometheus() -> String {
 /// Build an SBI client with bounded connect/request timeouts (amfd
 /// notification-client parity).
 fn bounded_client(host: &str, port: u16) -> SbiClient {
-    let config = nextgcore_sbi::security::sbi_peer_client_config(host, port)
+    SbiClient::new(bounded(nextgcore_sbi::security::sbi_peer_client_config(
+        host, port,
+    )))
+}
+
+/// `config` with the timeouts of [`bounded_client`].
+fn bounded(config: SbiClientConfig) -> SbiClientConfig {
+    config
         .with_connect_timeout(Duration::from_secs(SOUTHBOUND_CONNECT_TIMEOUT_SECS))
-        .with_request_timeout(Duration::from_secs(SOUTHBOUND_REQUEST_TIMEOUT_SECS));
-    SbiClient::new(config)
+        .with_request_timeout(Duration::from_secs(SOUTHBOUND_REQUEST_TIMEOUT_SECS))
 }
 
 /// [`bounded_client`] for a southbound **service request** to the `target`
 /// producer (#1661): it carries the NRF-issued token when an outbound OAuth2
 /// client is installed (TS 33.501 §13.4.1.1.2, TS 29.500 §6.7.3). Notifications
-/// to an AF use [`bounded_client`] itself: they carry no token.
+/// to an AF ([`af_notify`]) carry no token.
 fn service_client(host: &str, port: u16, target: nextgcore_sbi::types::NfType) -> SbiClient {
     let client = bounded_client(host, port);
     match oauth2_client() {
@@ -4153,10 +4420,12 @@ mod tests {
         // second party touches the shared thing.
         if let Ok(mut c) = nef_self().write() {
             c.set_endpoints(None, None, None, None);
+            c.set_af_notify(Default::default());
             c.set_udm_sdm_uri(None);
             c.set_udr_uri(None);
             c.set_cell_location_afs(Vec::new());
             c.set_af_policies(af_policy::AfPolicies::open());
+            c.set_af_qos(Default::default(), None);
         }
     }
 
@@ -4578,6 +4847,7 @@ mod tests {
 
     pub(super) fn valid_monitoring_body() -> serde_json::Value {
         serde_json::json!({
+            "monitorExpireTime": "2099-01-01T00:00:00Z",
             "monitoringType": "LOCATION_REPORTING",
             "notificationDestination": "http://af.example.com:8080/notifications",
             "supi": "imsi-001010000000001",
@@ -4925,6 +5195,7 @@ mod tests {
     fn monitoring_create_invalid_notification_destination_returns_400() {
         let request = monitoring_request(serde_json::json!({
             "monitoringType": "LOCATION_REPORTING",
+            "monitorExpireTime": "2099-01-01T00:00:00Z",
             "notificationDestination": "not-a-uri",
         }));
         let response = block_on(handle_monitoring_subscription_create(
@@ -4955,6 +5226,7 @@ mod tests {
     fn monitoring_create_unsupported_monitoring_type_returns_400() {
         let request = monitoring_request(serde_json::json!({
             "monitoringType": "AVAILABILITY_AFTER_DDN_FAILURE",
+            "monitorExpireTime": "2099-01-01T00:00:00Z",
             "notificationDestination": "http://af.example.com/cb",
         }));
         let response = block_on(handle_monitoring_subscription_create(
@@ -4974,6 +5246,7 @@ mod tests {
         // /nudm-ee/v1/{ueIdentity}/... path; it must be rejected up front.
         let request = monitoring_request(serde_json::json!({
             "monitoringType": "LOSS_OF_CONNECTIVITY",
+            "monitorExpireTime": "2099-01-01T00:00:00Z",
             "notificationDestination": "http://af.example.com/cb",
             "supi": "imsi-1/../../nudm-sdm",
         }));
@@ -5522,11 +5795,14 @@ mod tests {
                     for path in [&path, &nnef] {
                         assert_eq!(send("DELETE", path, token).await.status, 404, "{path}");
                         // Not served by this NEF, for the owner either.
-                        for method in ["GET", "PUT", "PATCH"] {
+                        for method in ["PUT", "PATCH"] {
                             assert_eq!(send(method, path, token).await.status, 405);
                         }
                     }
+                    assert_eq!(send("GET", &path, token).await.status, 404);
+                    assert_eq!(send("GET", &nnef, token).await.status, 405);
                 }
+                assert_eq!(send("GET", &path, Some(&own)).await.status, 200);
                 assert!(stored().is_some(), "still the owner's");
                 assert_eq!(send("DELETE", &path, Some(&own)).await.status, 204);
                 assert!(stored().is_none());
@@ -6600,6 +6876,7 @@ mod tests {
                         set_producers(None, Some(&uri));
                         serde_json::json!({
                             "monitoringType": "LOSS_OF_CONNECTIVITY",
+                            "monitorExpireTime": "2099-01-01T00:00:00Z",
                             "notificationDestination": "http://af.example.com:8080/notifications",
                             "supi": "imsi-001010000002102",
                         })
@@ -8003,8 +8280,8 @@ mod tests {
         token
     }
 
-    /// #1518: the composition root registers the tokened producer route, behind a
-    /// verified peer, and nothing else.
+    /// #1518: the composition root registers the tokened producer route, #3025 the PCF's
+    /// two, each behind a verified peer, and nothing else.
     #[test]
     fn the_nef_registers_its_callback_exemption_1518() {
         let routes: Vec<String> = oauth2_callback_exemptions()
@@ -8013,7 +8290,11 @@ mod tests {
             .collect();
         assert_eq!(
             routes,
-            ["POST /nnef-eventexposure/v1/notify/{var}/nef-ee-notify/{token}"]
+            [
+                "POST /nnef-eventexposure/v1/notify/{var}/nef-ee-notify/{token}",
+                "POST /nef-qos-callback/v1/{var}/nef-ee-notify/{token}/notify",
+                "POST /nef-qos-callback/v1/{var}/nef-ee-notify/{token}/terminate",
+            ]
         );
     }
 
@@ -9000,6 +9281,7 @@ mod tests {
                     "fl-af",
                     &monitoring_request(serde_json::json!({
                         "monitoringType": "LOSS_OF_CONNECTIVITY",
+                        "monitorExpireTime": "2099-01-01T00:00:00Z",
                         "externalId": "ue480@fl.nextg",
                         "notificationDestination": "http://127.0.0.1:9/fl-af/v1/t8-notify/x"
                     })),
@@ -9091,6 +9373,7 @@ mod tests {
                 ] {
                     let create = credentials(monitoring_request(serde_json::json!({
                         "monitoringType": "LOSS_OF_CONNECTIVITY",
+                        "monitorExpireTime": "2099-01-01T00:00:00Z",
                         "externalId": "ue2132@fl.nextg",
                         "notificationDestination": "http://127.0.0.1:9/af/v1/notify/x"
                     })));
@@ -9305,6 +9588,7 @@ mod tests {
                 reset_context();
                 let mut body = serde_json::json!({
                     "monitoringType": monitoring_type,
+                    "monitorExpireTime": "2099-01-01T00:00:00Z",
                     "notificationDestination": "http://af.example.com:8080/cb",
                 });
                 for (k, v) in target.as_object().expect("object") {
@@ -9333,6 +9617,7 @@ mod tests {
             reset_context();
             let body = serde_json::json!({
                 "monitoringType": monitoring_type,
+                "monitorExpireTime": "2099-01-01T00:00:00Z",
                 "notificationDestination": "http://af.example.com:8080/cb",
                 "supi": "imsi-001010000000001",
             });
@@ -9388,6 +9673,7 @@ mod tests {
             "af1",
             &monitoring_request(serde_json::json!({
                 "monitoringType": "LOCATION_REPORTING",
+                "monitorExpireTime": "2099-01-01T00:00:00Z",
                 "notificationDestination": "http://af.example.com:8080/cb",
                 "msisdn": "491700000001",
             })),
@@ -9679,7 +9965,7 @@ mod tests {
         let response = block_on(nef_sbi_request_handler(unknown));
         assert_eq!(response.status, 404);
 
-        let wrong_method = SbiRequest::get("/3gpp-monitoring-event/v1/af1/subscriptions");
+        let wrong_method = SbiRequest::delete("/3gpp-monitoring-event/v1/af1/subscriptions");
         let response = block_on(nef_sbi_request_handler(wrong_method));
         assert_eq!(response.status, 405);
     }
@@ -9945,7 +10231,7 @@ mod southbound_oauth2_1661_tests {
         let (gpsi, sub) = TEST_OAUTH2_CLIENT
             .scope(stand_in::oauth2_client_for(1, NfType::Nef), async {
                 let gpsi = resolve_gpsi_to_supi(Some(uri.clone()), "msisdn-1661").await;
-                let sub = attempt_southbound_subscribe(Some(uri.clone()), &subscribe).await;
+                let sub = attempt_southbound_subscribe(Some(uri.clone()), &subscribe, None).await;
                 southbound_unsubscribe(
                     Some(uri.clone()),
                     SouthboundRef {
@@ -10016,18 +10302,19 @@ mod southbound_oauth2_1661_tests {
         };
 
         let bare_gpsi = resolve_gpsi_to_supi(Some(udm_uri.clone()), "msisdn-1661").await;
-        let bare_sub = attempt_southbound_subscribe(Some(amf_uri.clone()), &subscribe).await;
+        let bare_sub = attempt_southbound_subscribe(Some(amf_uri.clone()), &subscribe, None).await;
         let bare_udm_sub =
-            attempt_southbound_subscribe(Some(udm_uri.clone()), &udm_subscribe).await;
+            attempt_southbound_subscribe(Some(udm_uri.clone()), &udm_subscribe, None).await;
         let (gpsi, sub, udm_sub) = TEST_OAUTH2_CLIENT
             .scope(stand_in::oauth2_client_for(nrf_port, NfType::Nef), async {
                 let gpsi = resolve_gpsi_to_supi(Some(udm_uri.clone()), "msisdn-1661").await;
-                let sub = attempt_southbound_subscribe(Some(amf_uri.clone()), &subscribe).await;
+                let sub =
+                    attempt_southbound_subscribe(Some(amf_uri.clone()), &subscribe, None).await;
                 if let SouthboundOutcome::Live(southbound, _) = &sub {
                     southbound_unsubscribe(Some(amf_uri.clone()), southbound.clone()).await;
                 }
                 let udm_sub =
-                    attempt_southbound_subscribe(Some(udm_uri.clone()), &udm_subscribe).await;
+                    attempt_southbound_subscribe(Some(udm_uri.clone()), &udm_subscribe, None).await;
                 if let SouthboundOutcome::Live(southbound, _) = &udm_sub {
                     southbound_unsubscribe(Some(udm_uri.clone()), southbound.clone()).await;
                 }

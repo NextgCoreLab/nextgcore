@@ -153,6 +153,7 @@ async fn the_steps_of_a_silent_nf_are_told_in_order() {
         validity_duration: 3600,
         req_notif_events: None,
         service_map: false,
+        consumer: Default::default(),
         notif_condition: None,
         owner: None,
     });
@@ -247,7 +248,11 @@ async fn discovery_shows_no_authorization_attribute() {
     assert!(found("NWDAF", &["naf-eventexposure"]).is_empty());
     let stored = nf_manager().get(id).expect("registered");
     for (nf_type, allowed) in [("NEF", true), ("PCF", false)] {
-        let answer = stored.authorizes_service(nf_type, "naf-eventexposure");
+        let answer = {
+            let consumer = Default::default();
+            let access = Access::new(&stored.attributes, nf_type, &consumer);
+            stored.allows_service(&access, "naf-eventexposure")
+        };
         assert_eq!(answer, (true, allowed), "{nf_type}");
     }
     assert_eq!(deregister(id).await, 204);
@@ -272,6 +277,7 @@ fn a_shipped_profile_shows_the_nf_to_the_nwdaf_and_opens_no_service() {
         validity_duration: 3600,
         req_notif_events: None,
         service_map: false,
+        consumer: Default::default(),
         notif_condition: None,
         owner: None,
     };
@@ -279,9 +285,11 @@ fn a_shipped_profile_shows_the_nf_to_the_nwdaf_and_opens_no_service() {
     let profile = NfProfile::from_json(&nef).expect("a valid profile");
     let services = profile.service_names();
     assert_eq!(services.len(), 2);
+    let consumer = Default::default();
+    let access = Access::new(&profile.attributes, "NWDAF", &consumer);
     for service in services {
         assert_eq!(
-            profile.authorizes_service("NWDAF", &service),
+            profile.allows_service(&access, &service),
             (true, false),
             "{service}"
         );

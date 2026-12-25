@@ -350,69 +350,94 @@ replacement just registered (#753, #1617).
 {{- end -}}
 
 {{/*
-udmd's durable state file (#1836, #1885), when udm.durableState.enabled. One
-writer per file: the state is one udmd instance's, so a second replica, or a
-claim shared ReadWriteMany, would be two processes rewriting one snapshot.
+An NF's durable state file (udmd #1836, #1885; udrd #2965), when
+<nf>.durableState.enabled. Each takes (dict "root" . "nf" "udm"). One writer per
+file: the state is one instance's, so a second replica, or a claim shared
+ReadWriteMany, would be two processes rewriting one snapshot.
 */}}
-{{- define "nextgcore.udmStateCheck" -}}
-{{- $ds := .Values.udm.durableState -}}
+{{- define "nextgcore.stateCheck" -}}
+{{- $v := index .root.Values .nf -}}
+{{- $ds := $v.durableState -}}
 {{- if $ds.enabled -}}
-{{- if gt (int .Values.udm.replicas) 1 -}}
-{{- fail "udm.durableState.enabled with udm.replicas > 1 is not supported: the state file is one udmd instance's, and two pods would write one file (#1885)." -}}
+{{- if gt (int $v.replicas) 1 -}}
+{{- fail (printf "%s.durableState.enabled with %s.replicas > 1 is not supported: the state file is one instance's, and two pods would write one file (#1885)." .nf .nf) -}}
 {{- end -}}
-{{- if not (has $ds.type (list "pvc" "emptyDir")) -}}
-{{- fail (printf "udm.durableState.type must be pvc or emptyDir, not %q (#1885)." $ds.type) -}}
+{{- if not (has $ds.type (list "pvc" "emptyDir" "auto")) -}}
+{{- fail (printf "%s.durableState.type must be pvc, emptyDir or auto, not %q (#1885)." .nf $ds.type) -}}
 {{- end -}}
-{{- if and (eq $ds.type "pvc") (not (has $ds.persistence.accessMode (list "ReadWriteOnce" "ReadWriteOncePod"))) -}}
-{{- fail (printf "udm.durableState.persistence.accessMode must be ReadWriteOnce or ReadWriteOncePod, not %q: a shared claim lets two pods write one state file (#1885)." $ds.persistence.accessMode) -}}
+{{- if not (has $ds.persistence.accessMode (list "ReadWriteOnce" "ReadWriteOncePod")) -}}
+{{- fail (printf "%s.durableState.persistence.accessMode must be ReadWriteOnce or ReadWriteOncePod, not %q: a shared claim lets two pods write one state file (#1885)." .nf $ds.persistence.accessMode) -}}
 {{- end -}}
 {{- if not (hasPrefix "/" $ds.mountPath) -}}
-{{- fail (printf "udm.durableState.mountPath must be absolute, not %q (#1885)." $ds.mountPath) -}}
+{{- fail (printf "%s.durableState.mountPath must be absolute, not %q (#1885)." .nf $ds.mountPath) -}}
 {{- end -}}
 {{- if or (not $ds.fileName) (contains "/" $ds.fileName) -}}
-{{- fail (printf "udm.durableState.fileName must be a plain file name, not %q (#1885)." $ds.fileName) -}}
+{{- fail (printf "%s.durableState.fileName must be a plain file name, not %q (#1885)." .nf $ds.fileName) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
 
-{{- define "nextgcore.udmStateClaim" -}}
-{{- .Values.udm.durableState.persistence.existingClaim | default (printf "%s-udm-state" .Release.Name) -}}
+{{/* pvc or emptyDir; "auto" is what mongodb.persistence.enabled says. */}}
+{{- define "nextgcore.stateType" -}}
+{{- $type := (index .root.Values .nf).durableState.type -}}
+{{- if eq $type "auto" -}}
+{{- $type = ternary "pvc" "emptyDir" .root.Values.mongodb.persistence.enabled -}}
+{{- end -}}
+{{- $type -}}
 {{- end -}}
 
-{{- define "nextgcore.udmStateEnv" -}}
-{{- with .Values.udm.durableState }}
-{{- if .enabled }}
-# #1836: SDM subscriptions, the UDR am-data subscriptions and the queued
-# am-data changes survive a udmd restart, on the udm-state volume (#1885).
-- name: NEXTGCORE_UDM_STATE_FILE
+{{- define "nextgcore.stateClaim" -}}
+{{- (index .root.Values .nf).durableState.persistence.existingClaim | default (printf "%s-%s-state" .root.Release.Name .nf) -}}
+{{- end -}}
+
+{{- define "nextgcore.stateEnv" -}}
+{{- with (index .root.Values .nf).durableState -}}
+# The state survives a restart, on the {{ $.nf }}-state volume (#1885, #2965).
+- name: NEXTGCORE_{{ upper $.nf }}_STATE_FILE
   value: {{ printf "%s/%s" (trimSuffix "/" .mountPath) .fileName | quote }}
 {{- end }}
-{{- end }}
 {{- end -}}
 
-{{- define "nextgcore.udmStateMount" -}}
-{{- with .Values.udm.durableState }}
-{{- if .enabled }}
+{{- define "nextgcore.stateMount" -}}
 # Writable by the image's non-root user through the pod's fsGroup.
-- name: udm-state
-  mountPath: {{ .mountPath }}
-{{- end }}
+- name: {{ .nf }}-state
+  mountPath: {{ (index .root.Values .nf).durableState.mountPath }}
+{{- end -}}
+
+{{- define "nextgcore.stateVolume" -}}
+{{- if eq (include "nextgcore.stateType" .) "emptyDir" -}}
+# emptyDir: survives a container restart, NOT a pod delete or reschedule.
+- name: {{ .nf }}-state
+  emptyDir: {}
+{{- else -}}
+- name: {{ .nf }}-state
+  persistentVolumeClaim:
+    claimName: {{ include "nextgcore.stateClaim" . }}
 {{- end }}
 {{- end -}}
 
-{{- define "nextgcore.udmStateVolume" -}}
-{{- with .Values.udm.durableState }}
-{{- if .enabled }}
-{{- if eq .type "emptyDir" }}
-# emptyDir: survives a container restart, NOT a pod delete or reschedule.
-- name: udm-state
-  emptyDir: {}
-{{- else }}
-- name: udm-state
-  persistentVolumeClaim:
-    claimName: {{ include "nextgcore.udmStateClaim" $ }}
-{{- end }}
-{{- end }}
+{{/* ReadWriteOnce and one Recreate replica: one writer. */}}
+{{- define "nextgcore.statePvc" -}}
+{{- $ds := (index .root.Values .nf).durableState -}}
+{{- if and $ds.enabled (eq (include "nextgcore.stateType" .) "pvc") (not $ds.persistence.existingClaim) }}
+---
+# The state file of {{ .nf }}d (#1885, #2965).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "nextgcore.stateClaim" . }}
+  labels:
+    app.kubernetes.io/name: {{ .nf }}
+    app.kubernetes.io/component: control-plane
+    {{- include "nextgcore.labels" .root | nindent 4 }}
+spec:
+  accessModes: [{{ $ds.persistence.accessMode | quote }}]
+  {{- with $ds.persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $ds.persistence.size | quote }}
 {{- end }}
 {{- end -}}
 

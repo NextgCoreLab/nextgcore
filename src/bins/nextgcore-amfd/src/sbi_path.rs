@@ -1619,6 +1619,8 @@ pub(crate) enum BindingOf {
     Context { sm_ref: String, smf: String },
     /// PDU session `psi` of the UE `supi`, as a status notification's URI names it.
     Session { supi: String, psi: u8 },
+    /// PDU session `psi` of the UE `ue` (AMF UE NGAP ID), which has no SUPI (#2730).
+    EmergencySession { ue: u64, psi: u8 },
 }
 
 struct SmContextBindings {
@@ -2028,6 +2030,10 @@ fn build_create_sm_context_request(
     // absent SUPI surfaces as a refused session rather than a phantom subscriber.
     if let Some(supi) = &identity.supi {
         obj.insert("supi".to_string(), serde_json::json!(supi));
+    }
+    // The UE of an emergency session can have no SUPI: its PEI stands for it (TS 23.502
+    // §4.3.2.2.1 step 3, TS 29.518 §6.1.3.2.2), here and in what the SMF sends back (#2730).
+    if let Some(ue) = identity.supi.as_ref().or(identity.pei.as_ref()) {
         // #540: `smContextStatusUri` is mandatory in SmContextCreateData (TS
         // 29.502 §6.1.6.2.2). Without it the SMF had no address for this AMF:
         // status notifications were skipped and -- what #540 found -- a
@@ -2036,7 +2042,7 @@ fn build_create_sm_context_request(
         obj.insert(
             "smContextStatusUri".to_string(),
             serde_json::json!(sm_context_status_uri(
-                supi,
+                ue,
                 pdu_session_id,
                 identity
                     .sm_context_status_key
@@ -2445,7 +2451,7 @@ fn status_failure(what: &str, response: &SbiResponse) -> SbiError {
 
 /// The error for a peer's non-success `response` to the request `what`, with its
 /// status, its `cause` and its `Retry-After` (delta-seconds; an HTTP-date is not parsed).
-fn peer_status(what: &str, response: &SbiResponse) -> SbiError {
+pub(crate) fn peer_status(what: &str, response: &SbiResponse) -> SbiError {
     if response.is_bearer_refusal() {
         return token_refused(what, response);
     }
@@ -2974,12 +2980,36 @@ async fn update_sm_context_with_ue_n1(
 /// Sends POST /nsmf-pdusession/v1/sm-contexts/{ref}/release to SMF,
 /// which triggers PFCP Session Deletion to UPF.
 pub async fn call_smf_release_sm_context(smf: &DialledSmf, sm_context_ref: &str) -> SbiResult<()> {
-    log::info!("Calling SMF SM Context Release: ref={sm_context_ref}");
+    call_smf_release_sm_context_for(smf, sm_context_ref, "REL_DUE_TO_UE_REQUEST").await
+}
 
-    let body = serde_json::json!({
-        "cause": "REL_DUE_TO_UE_REQUEST"
-    });
+/// [`call_smf_release_sm_context`] with the `cause` of the release (TS 29.502 §6.1.6.3.8).
+pub async fn call_smf_release_sm_context_for(
+    smf: &DialledSmf,
+    sm_context_ref: &str,
+    cause: &str,
+) -> SbiResult<()> {
+    log::info!("Calling SMF SM Context Release: ref={sm_context_ref}, cause={cause}");
+    release_sm_context(smf, sm_context_ref, serde_json::json!({ "cause": cause })).await
+}
 
+/// Release the SM context at the I-SMF or V-SMF that another one replaces, or that is not
+/// needed any more, and nothing beyond it (TS 29.502 §5.2.2.4.1): the PDU session goes on.
+pub async fn call_smf_release_replaced_sm_context(
+    smf: &DialledSmf,
+    sm_context_ref: &str,
+) -> SbiResult<()> {
+    log::info!("Calling SMF SM Context Release: ref={sm_context_ref}, this SMF only");
+    // Which of the two it is, the AMF does not record: each applies to its own kind.
+    let body = serde_json::json!({ "vsmfReleaseOnly": true, "ismfReleaseOnly": true });
+    release_sm_context(smf, sm_context_ref, body).await
+}
+
+async fn release_sm_context(
+    smf: &DialledSmf,
+    sm_context_ref: &str,
+    body: serde_json::Value,
+) -> SbiResult<()> {
     let path = smf.path(sm_context_ref, "release");
     let response = send_sm_context_request(
         smf,
@@ -3099,10 +3129,18 @@ pub enum AusfAuthentication {
     Eap(EapSession),
 }
 
+impl AusfAuthentication {
+    /// The `authCtxId` of the authentication at the AUSF that answered.
+    pub fn auth_ctx_id(&self) -> &str {
+        match self {
+            Self::Aka(vector) => &vector.auth_ctx_id,
+            Self::Eap(session) => &session.auth_ctx_id,
+        }
+    }
+}
+
 /// An EAP session at the AUSF that authenticates a UE, and its first EAP-Request.
 pub struct EapSession {
-    /// The AUSF that has the session: every EAP-Response goes there.
-    pub ausf: (String, u16),
     /// The `authCtxId` of the session.
     pub auth_ctx_id: String,
     pub request: Vec<u8>,
@@ -3213,7 +3251,6 @@ pub async fn call_ausf_authenticate_with_resync(
                 request.len()
             );
             return Ok(AusfAuthentication::Eap(EapSession {
-                ausf: (ausf_host.to_string(), ausf_port),
                 auth_ctx_id,
                 request,
             }));
@@ -3890,12 +3927,13 @@ pub async fn call_amf_ue_context_transfer(
 /// `transferred` false sends `NOT_TRANSFERRED`, which tells the old AMF to KEEP
 /// the context — the correct outcome when registration at this AMF failed after
 /// the fetch, and the reason this takes a flag rather than always reporting
-/// success.
+/// success. `to_release` is the PDU sessions that do not go on here.
 pub async fn call_amf_registration_status_update(
     peer_host: &str,
     peer_port: u16,
     guti: &crate::context::Guti5gs,
     transferred: bool,
+    to_release: &[u8],
 ) -> SbiResult<()> {
     let ue_context_id = guti.to_context_id();
     let status = if transferred {
@@ -3907,6 +3945,16 @@ pub async fn call_amf_registration_status_update(
         "Calling RegistrationStatusUpdate on peer AMF {peer_host}:{peer_port} for \
          {ue_context_id} (transferStatus={status})"
     );
+
+    let mut body = serde_json::json!({ "transferStatus": status });
+    if transferred {
+        // This AMF creates its own policy associations at every registration, so the old
+        // ones are not used any more, whichever PCF holds them.
+        body["pcfReselectedInd"] = serde_json::json!(true);
+        if !to_release.is_empty() {
+            body["toReleaseSessionList"] = serde_json::json!(to_release);
+        }
+    }
 
     // #1820: its own, short request timeout, so an update queued behind one to an
     // unreachable old AMF waits [`REGISTRATION_STATUS_UPDATE_TIMEOUT`], not the
@@ -3927,7 +3975,7 @@ pub async fn call_amf_registration_status_update(
     let response = client
         .post_json(
             &format!("/namf-comm/v1/ue-contexts/{ue_context_id}/transfer-update"),
-            &serde_json::json!({ "transferStatus": status }),
+            &body,
         )
         .await
         .map_err(|e| {
@@ -4341,6 +4389,16 @@ pub fn determine_location_input(
     if let Some(priority) = request_pos_info.get("priority") {
         input["priority"] = priority.clone();
     }
+    // #3090, TS 23.273 §6.1.1 step 7: the service operation includes the "UE unaware
+    // indication".
+    if let Some(unaware) = request_pos_info.get("ueUnawareInd") {
+        input["ueUnawareInd"] = unaware.clone();
+    }
+    // #3089, the same step: "an indication if UE supports LPP". Not sent for a UE
+    // whose 5GMM capability is not known.
+    if let Some(lpp) = ue.gmm_capability.lpp {
+        input["ueLcsCap"] = serde_json::json!({ "lppSupport": lpp });
+    }
     // The Nlmf names are not read from a RequestPosInfo: no tagged release read them,
     // and TS 29.518 has its own members for what they mean. A GMLC that still sends
     // them gets a WARN here, once per request, so its QoS or shapes are not ignored
@@ -4523,6 +4581,8 @@ pub async fn resolve_lmf_by_identification(lmf_identification: &str) -> Option<(
 pub enum LmfDefaultNotification {
     /// `N1_MESSAGES`, `n1MessageClass` "LPP" (TS 29.518 §5.2.2.3.5.3 step 1).
     N1Lpp,
+    /// `N1_MESSAGES`, `n1MessageClass` "LCS" (#3328).
+    N1Lcs,
     /// `N2_INFORMATION`, `n2InformationClass` "NRPPa" (TS 29.518 §5.2.2.3.6.3
     /// step 1).
     N2Nrppa,
@@ -4534,6 +4594,7 @@ impl LmfDefaultNotification {
     fn matches(self, subscription: &serde_json::Value) -> bool {
         let (kind, field, class) = match self {
             Self::N1Lpp => ("N1_MESSAGES", "n1MessageClass", "LPP"),
+            Self::N1Lcs => ("N1_MESSAGES", "n1MessageClass", "LCS"),
             Self::N2Nrppa => ("N2_INFORMATION", "n2InformationClass", "NRPPa"),
         };
         subscription
@@ -4926,7 +4987,8 @@ pub fn advertised_sbi_scheme() -> &'static str {
 }
 
 /// The absolute `smContextStatusUri` the AMF gives the SMF for PDU session
-/// `psi` of `supi` (#540, TS 29.502 §5.2.2.2.1). Routed by `namf_server` at
+/// `psi` of `supi`, or of the PEI of a UE without one (#540, #2730, TS 29.502
+/// §5.2.2.2.1). Routed by `namf_server` at
 /// `POST /namf-callback/v1/{supi}/{psi}/sm-context-status/{token}`, `token` being
 /// [`sm_context_status_token`] of the session (#1518); without one, the token-less
 /// `POST /namf-callback/v1/{supi}/sm-context-status/{psi}` of before #1518.
@@ -5101,6 +5163,11 @@ pub fn ue_policy_notification_uri(supi: &str, token: Option<&str>) -> String {
 
 /// Nudm_UECM_Registration (amf3gpp-access):
 /// PUT /nudm-uecm/v1/{supi}/registrations/amf-3gpp-access (TS 29.503 5.3.2.2.2)
+///
+/// `registration_type` is the 5GS registration type of the UE's registration, `None` when
+/// the UE does not register. For an initial one the UDM tells the old AMF to release the
+/// PDU sessions (TS 23.502 §4.2.2.2.2 step 14d, #2771). An emergency registration is an
+/// initial one too (TS 24.501 §5.5.1.2.2).
 pub async fn call_udm_uecm_registration(
     udm_host: &str,
     udm_port: u16,
@@ -5110,10 +5177,12 @@ pub async fn call_udm_uecm_registration(
     guami_plmn_mcc: &str,
     guami_plmn_mnc: &str,
     amf_id_hex: &str,
+    registration_type: Option<u8>,
 ) -> SbiResult<()> {
+    use crate::gmm_build::registration_type::{EMERGENCY, INITIAL};
     let client = peer_client(nextgcore_sbi::types::NfType::Udm, udm_host, udm_port);
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "amfInstanceId": amf_instance_id,
         // WSB-4: absolute URI (was relative) so udmd can POST the
         // DeregistrationNotification back (TS 29.503 §5.3.2.3.2).
@@ -5124,6 +5193,12 @@ pub async fn call_udm_uecm_registration(
         },
         "ratType": "NR"
     });
+    if matches!(registration_type, Some(INITIAL | EMERGENCY)) {
+        body["initialRegistrationInd"] = true.into();
+    }
+    if registration_type == Some(EMERGENCY) {
+        body["emergencyRegistrationInd"] = true.into();
+    }
 
     let path = format!("/nudm-uecm/v1/{supi}/registrations/amf-3gpp-access");
     let response = client
@@ -5145,8 +5220,8 @@ pub struct AmDataResponse {
     pub ue_ambr_uplink: Option<String>,
     /// Subscribed UE-AMBR downlink if present
     pub ue_ambr_downlink: Option<String>,
-    /// Subscribed S-NSSAIs (SST, optional SD)
-    pub nssai: Vec<(u8, Option<u32>)>,
+    /// The Subscribed S-NSSAIs, the default ones first (#2794)
+    pub nssai: Vec<crate::slice_selection::Subscribed>,
     /// GPSI — first well-formed entry of the `gpsis` array
     /// (TS 29.503 §5.2.2.2.1), or `None` when the subscription carries none.
     pub gpsi: Option<String>,
@@ -5279,16 +5354,7 @@ pub(crate) fn parse_am_data(json: &serde_json::Value, supi: &str) -> AmDataRespo
     out.ue_ambr_downlink = json["subscribedUeAmbr"]["downlink"]
         .as_str()
         .map(String::from);
-    if let Some(list) = json["nssai"]["defaultSingleNssais"].as_array() {
-        for s in list {
-            if let Some(sst) = s["sst"].as_u64() {
-                let sd = s["sd"]
-                    .as_str()
-                    .and_then(|h| u32::from_str_radix(h, 16).ok());
-                out.nssai.push((sst as u8, sd));
-            }
-        }
-    }
+    out.nssai = crate::slice_selection::subscribed_from_json(&json["nssai"]);
     // `gpsis` is an ARRAY (TS 29.503 §5.2.2.2.1) and a subscriber may hold
     // several external identities; the N11 `gpsi` member is singular, so the
     // first well-formed entry is taken. Entries that are not one of the two
@@ -7267,6 +7333,7 @@ mod tests {
             "001",
             "01",
             "020040",
+            None,
         )
         .await
         .expect("registered");
@@ -8035,7 +8102,16 @@ mod tests {
             supi,
         );
         assert_eq!(full.ue_ambr_uplink.as_deref(), Some("1 Gbps"));
-        assert_eq!(full.nssai, vec![(1u8, Some(1u32))]);
+        assert_eq!(
+            full.nssai,
+            vec![crate::slice_selection::Subscribed {
+                s_nssai: crate::context::SNssai {
+                    sst: 1,
+                    sd: Some(1)
+                },
+                default: true,
+            }]
+        );
     }
 
     /// `Gpsi` is accepted only in one of its two NAMED TS 29.571 forms.
@@ -9370,7 +9446,7 @@ mod body_cap_tests {
             &len,
             MAX_AMF_RESPONSE_BODY,
             || async {
-                s(call_amf_registration_status_update("127.0.0.1", port, &guti, true).await)
+                s(call_amf_registration_status_update("127.0.0.1", port, &guti, true, &[]).await)
             },
         )
         .await;
@@ -9392,6 +9468,7 @@ mod body_cap_tests {
                 "001",
                 "01",
                 "020040",
+                None,
             )
             .await)
         })
@@ -10652,6 +10729,26 @@ mod determine_location_input_tests {
             "correlationID",
         ] {
             assert!(input.get(member).is_none(), "{member}: {input}");
+        }
+    }
+
+    /// #3089, #3090: the LMF is told whether the UE supports LPP, when that is
+    /// known, and that the UE must not notice.
+    #[test]
+    fn the_lpp_capability_and_the_ue_unaware_indication_go_to_the_lmf() {
+        let mut ue = ue();
+        let input = determine_location_input(&ue, "imsi-001010000030890", &json!({}));
+        assert!(input.get("ueLcsCap").is_none(), "not known: {input}");
+        assert!(input.get("ueUnawareInd").is_none(), "{input}");
+        for lpp in [true, false] {
+            ue.gmm_capability.lpp = Some(lpp);
+            let input = determine_location_input(
+                &ue,
+                "imsi-001010000030890",
+                &json!({ "ueUnawareInd": true }),
+            );
+            assert_eq!(input["ueLcsCap"], json!({ "lppSupport": lpp }));
+            assert_eq!(input["ueUnawareInd"], true);
         }
     }
 

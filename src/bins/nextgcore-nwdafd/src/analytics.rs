@@ -7,16 +7,15 @@
 //! - Slice Load (§6.10): per-slice resource utilization
 //! - Abnormal Behaviour (§6.5): anomaly detection
 //!
-//! # OPERATIONAL ALGORITHM
+//! # NF load
 //!
-//! **NF_LOAD prediction is routed through the pluggable
-//! `ml_service::InferenceModel` (issue #26); the default model is ordinary
-//! least-squares linear regression on the last N samples, and the other
-//! analytics in this module use the same OLS approach inline.** The `confidence` field is the regression R² (the
-//! fraction of variance the linear fit explains, nwafd-10) — it reflects how
-//! well the predictor fits the observed data, NOT trained-model accuracy. No ML
-//! model is used. When `Nnwdaf_MLModelProvision` models are integrated, the
-//! prediction path should switch to model-accuracy metrics (TS 23.288 §6.14).
+//! A load sample is a change of the load the NRF knows, so a value holds until
+//! the next sample. Statistics are the time-weighted average and the peak of
+//! these values over a period. A prediction is the output of the active
+//! `ml_service::InferenceModel` (default: ordinary least-squares over the last
+//! samples) for the requested period. Its confidence is what the model says of
+//! itself (for the default model the R² of the fit), not a calibrated
+//! probability.
 
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -28,7 +27,8 @@ pub struct NfLoadSample {
     pub nf_type: String,
     /// NF instance ID
     pub nf_instance_id: String,
-    /// CPU utilization 0.0–1.0
+    /// The NF load 0.0–1.0 as the NRF gave it (`NFProfile.load`). It is not a
+    /// CPU measurement: this NWDAF has none (#2888).
     pub cpu_usage: f64,
     /// Memory utilization 0.0–1.0
     pub mem_usage: f64,
@@ -55,23 +55,10 @@ impl NfLoadSample {
     }
 }
 
-/// A closed observation window in Unix seconds, inclusive at both ends.
-///
-/// Issue #171: TS 29.520 NOTE 7 on `AnalyticsData` — when the requested
-/// analytics target period (`ana-req.startTs`/`endTs`) refers to the PAST, the
-/// reported analytics are *statistics over that period*, so the samples they are
-/// computed from must come from that period and no other. Without this, a
-/// request for statistics over last Tuesday is answered with today's numbers
-/// carrying last Tuesday's `start`/`expiry` — a fabricated label on real data.
-///
-/// A *future* target period is deliberately NOT expressed as a window: a
-/// prediction is computed *from* past samples, so restricting the input to the
-/// prediction interval would leave nothing to predict from.
+/// A period in Unix seconds, inclusive at both ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObservationWindow {
-    /// Earliest sample timestamp to consider (inclusive).
     pub start: u64,
-    /// Latest sample timestamp to consider (inclusive).
     pub end: u64,
 }
 
@@ -80,18 +67,34 @@ impl ObservationWindow {
         Self { start, end }
     }
 
-    /// Whether a sample timestamp falls inside this window.
+    /// Whether a timestamp falls inside this period.
+    #[cfg(feature = "amf-mobility")]
     pub fn contains(&self, timestamp: u64) -> bool {
         timestamp >= self.start && timestamp <= self.end
     }
 }
+
+/// The analytics target period of a request: statistics over the past or a
+/// prediction for the future, never both (TS 29.520 §4.3.2.2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetPeriod {
+    Statistics(ObservationWindow),
+    Prediction(ObservationWindow),
+}
+
+/// The period of the statistics when the consumer gives none: the last five
+/// minutes (#2887). TS 23.288 leaves the default to the NWDAF.
+pub const DEFAULT_STATISTICS_PERIOD_SECS: u64 = 300;
+
+/// The most steps the model is run ahead for one prediction (#2886).
+const MAX_PREDICTION_STEPS: u64 = 12;
 
 /// Cached per-NF-instance profile metadata sourced from NRF
 /// NFStatusSubscribe/Notify (TS 29.510 §5.2.2.5/§5.2.2.6). This is the
 /// authoritative record of what the NRF last told us about an instance —
 /// `nf_status` feeds the emitted `NfLoadLevelInformation.nfStatus` and
 /// `last_load` is the base value `profileChanges` `/load` deltas apply to.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NfProfileMeta {
     /// NF type from the NRF profile (e.g., "AMF")
     pub nf_type: String,
@@ -99,21 +102,43 @@ pub struct NfProfileMeta {
     pub nf_status: String,
     /// Last known NFProfile.load (0..=100), when the profile carried one
     pub last_load: Option<u8>,
+    /// `nfSetIdList`.
+    pub nf_set_ids: Vec<String>,
+    /// The S-NSSAIs of `sNssais` and `perPlmnSnssaiList`; empty: "the NF can serve any
+    /// S-NSSAI" (TS 29.510 Table 6.1.6.2.2-1).
+    pub snssais: Vec<crate::context::SNssai>,
 }
 
-/// NF load analytics report
+/// The attribute of the TS 29.520 `NfStatus` that counts a TS 29.510 `NFStatus` (#2889).
+///
+/// TS 23.288 Table 6.5.3-1 has the values registered, suspended and undiscoverable where
+/// TS 29.520 Table 5.1.6.2.32-1 has registered, unregistered and undiscoverable. So
+/// `SUSPENDED` is `statusUnregistered`: it has no attribute of its own, and an NF that is
+/// "not operative" is not one in maintenance. An NF in `CANARY_RELEASE` "is registered in
+/// NRF, is operative and can be discovered": `statusRegistered`.
+///
+/// `None` for a value that this NWDAF does not know.
+fn status_attribute(nf_status: &str) -> Option<&'static str> {
+    match nf_status {
+        "REGISTERED" | "CANARY_RELEASE" => Some("statusRegistered"),
+        "SUSPENDED" => Some("statusUnregistered"),
+        "UNDISCOVERABLE" => Some("statusUndiscoverable"),
+        _ => None,
+    }
+}
+
+/// The load of an NF instance over a period, 0.0–1.0.
 #[derive(Debug, Clone)]
 pub struct NfLoadAnalytics {
     pub nf_type: String,
     pub nf_instance_id: String,
-    /// Mean CPU load over the observation window
-    pub mean_cpu: f64,
-    /// Peak CPU over the window
-    pub peak_cpu: f64,
-    /// Predicted load at next interval (simple linear projection)
-    pub predicted_load: f64,
-    /// Confidence (0.0–1.0)
-    pub confidence: f64,
+    /// The time-weighted average over the period.
+    pub average: f64,
+    /// The highest value in the period.
+    pub peak: f64,
+    /// The confidence of a prediction; `None` for statistics (TS 29.520 Table
+    /// 5.1.6.2.31-1).
+    pub confidence: Option<f64>,
 }
 
 /// UE mobility prediction entry
@@ -163,6 +188,9 @@ pub struct AnalyticsEngine {
     /// Cached NRF profile metadata per NF instance (G2-1: fed by the
     /// Nnrf_NFManagement NFStatusNotify ingestion path)
     nf_meta: HashMap<String, NfProfileMeta>,
+    /// Since when each NF instance had which status, as (unix seconds, attribute of
+    /// `NfStatus`); the last [`MAX_SAMPLES`] changes (#2889).
+    nf_statuses: HashMap<String, Vec<(u64, Option<&'static str>)>>,
     /// UE mobility history: last observed cell per SUPI
     ue_cells: HashMap<String, Vec<(u64, u64)>>, // (cell_id, timestamp)
     /// The TS 29.571 `UserLocation` last reported for each cell id, so a
@@ -271,6 +299,22 @@ impl AnalyticsEngine {
 
     /// Upsert the cached NRF profile metadata for an NF instance (G2-1).
     pub fn upsert_nf_meta(&mut self, nf_instance_id: &str, meta: NfProfileMeta) {
+        self.upsert_nf_meta_at(nf_instance_id, meta, crate::context::unix_now());
+    }
+
+    /// [`upsert_nf_meta`](Self::upsert_nf_meta) of a profile that holds from `now`.
+    pub fn upsert_nf_meta_at(&mut self, nf_instance_id: &str, meta: NfProfileMeta, now: u64) {
+        let status = status_attribute(&meta.nf_status);
+        let changes = self
+            .nf_statuses
+            .entry(nf_instance_id.to_string())
+            .or_default();
+        if changes.last().map(|(_, held)| *held) != Some(status) {
+            if changes.len() >= MAX_SAMPLES {
+                changes.remove(0);
+            }
+            changes.push((now, status));
+        }
         self.nf_meta.insert(nf_instance_id.to_string(), meta);
     }
 
@@ -285,6 +329,27 @@ impl AnalyticsEngine {
     pub fn remove_nf_instance(&mut self, nf_instance_id: &str) {
         self.nf_samples.remove(nf_instance_id);
         self.nf_meta.remove(nf_instance_id);
+        self.nf_statuses.remove(nf_instance_id);
+    }
+
+    /// The TS 29.520 `NfStatus` of an NF instance over `period`: the percentage of time per
+    /// status (#2889). Without a period it is that of [`nf_load`](Self::nf_load).
+    ///
+    /// Time in which the status was not known does not count, as for the load. In a
+    /// prediction the NF keeps the status it has. `None` when no status is known.
+    pub fn nf_status_shares(
+        &self,
+        nf_instance_id: &str,
+        period: Option<TargetPeriod>,
+        now: u64,
+    ) -> Option<Vec<(&'static str, u64)>> {
+        let changes = self.nf_statuses.get(nf_instance_id)?;
+        let w = match period {
+            Some(TargetPeriod::Statistics(w)) => w,
+            Some(TargetPeriod::Prediction(_)) => ObservationWindow::new(now, now),
+            None => ObservationWindow::new(now.saturating_sub(DEFAULT_STATISTICS_PERIOD_SECS), now),
+        };
+        status_shares(changes, w)
     }
 
     /// All NF instance IDs that currently have at least one load sample,
@@ -298,25 +363,6 @@ impl AnalyticsEngine {
             .collect();
         ids.sort();
         ids
-    }
-
-    /// Compute NF load analytics for a given instance.
-    ///
-    /// OPERATIONAL ALGORITHM: ordinary least-squares linear regression over the
-    /// last N samples (up to 5). `predicted_load` is the fitted value projected
-    /// one step ahead, clamped to [0, 1].
-    ///
-    /// `predicted_load` and `confidence` are produced by the active
-    /// `ml_service::InferenceModel` (issue #26). The default model is the OLS
-    /// baseline whose confidence (nwafd-10) is the regression **R²** — the
-    /// fraction of the window's CPU variance explained by the linear fit,
-    /// clamped to [0, 1] — byte-identical to the math this method previously
-    /// inlined. HONESTY NOTE: the baselines are statistical predictors, NOT
-    /// trained ML models; the feature-gated `onnx-model` backend loads real
-    /// (linear) model files, and each model documents its own confidence
-    /// semantics (TS 23.288 §6.14).
-    pub fn compute_nf_load(&self, nf_instance_id: &str) -> Option<NfLoadAnalytics> {
-        self.compute_nf_load_in_window(nf_instance_id, None)
     }
 
     /// One-step-ahead backtest of the active predictor over the newest `last`
@@ -362,51 +408,83 @@ impl AnalyticsEngine {
         Some((id.clone(), samples.iter().map(|s| s.cpu_usage).collect()))
     }
 
-    /// Compute NF load analytics from the samples inside `window` only
-    /// (issue #171).
-    ///
-    /// `None` considers every stored sample and is exactly
-    /// [`compute_nf_load`](Self::compute_nf_load). A `Some(window)` restricts the
-    /// input to samples observed inside it, so a request for statistics over a
-    /// past analytics target period is answered from *that* period's data — and
-    /// returns `None` when the window holds no sample, which is what lets the
-    /// AnalyticsInfo handler distinguish "no data for the requested period"
-    /// (`500 UNAVAILABLE_DATA`, TS 29.520 §4.3.2.2.2) from "no data at all".
-    pub fn compute_nf_load_in_window(
+    /// The load of `nf_instance_id` over `period`, or over the last
+    /// [`DEFAULT_STATISTICS_PERIOD_SECS`] without one, at the time `now`.
+    /// `None` when there is no value for that period.
+    pub fn nf_load(
         &self,
         nf_instance_id: &str,
-        window: Option<ObservationWindow>,
+        period: Option<TargetPeriod>,
+        now: u64,
     ) -> Option<NfLoadAnalytics> {
         let samples = self.nf_samples.get(nf_instance_id)?;
-        let windowed: Vec<&NfLoadSample> = match window {
-            Some(w) => samples.iter().filter(|s| w.contains(s.timestamp)).collect(),
-            None => samples.iter().collect(),
+        let (average, peak, confidence) = match period {
+            Some(TargetPeriod::Prediction(w)) => {
+                let (average, peak, confidence) = self.predict_load(samples, w, now)?;
+                (average, peak, Some(confidence))
+            }
+            Some(TargetPeriod::Statistics(w)) => {
+                let (average, peak) = load_statistics(samples, w)?;
+                (average, peak, None)
+            }
+            None => {
+                let start = now.saturating_sub(DEFAULT_STATISTICS_PERIOD_SECS);
+                let (average, peak) = load_statistics(samples, ObservationWindow::new(start, now))?;
+                (average, peak, None)
+            }
         };
-        if windowed.is_empty() {
-            return None;
-        }
-        let mean_cpu = windowed.iter().map(|s| s.cpu_usage).sum::<f64>() / windowed.len() as f64;
-        let peak_cpu = windowed.iter().map(|s| s.cpu_usage).fold(0.0f64, f64::max);
-
-        // Issue #26: route the prediction through the active inference model
-        // (default: the OLS baseline, byte-identical to the formerly inline
-        // least-squares fit). A model that declines (window too short) falls
-        // back to (mean, no-confidence), preserving the pre-#26 contract.
-        let values: Vec<f64> = windowed.iter().map(|s| s.cpu_usage).collect();
-        let (predicted_load, confidence) = self
-            .predictor
-            .0
-            .predict_series(&values)
-            .unwrap_or((mean_cpu, 0.0));
-
         Some(NfLoadAnalytics {
-            nf_type: windowed[0].nf_type.clone(),
+            nf_type: samples.first()?.nf_type.clone(),
             nf_instance_id: nf_instance_id.into(),
-            mean_cpu,
-            peak_cpu,
-            predicted_load,
+            average,
+            peak,
             confidence,
         })
+    }
+
+    /// The model's load for the future period `w`: average, peak, confidence
+    /// (#2886).
+    ///
+    /// The model looks one value ahead, so it is given the load at even times up
+    /// to `now` and run again on its own output until the end of `w`. The time
+    /// between two values is the usual time between two samples, or longer so
+    /// that [`MAX_PREDICTION_STEPS`] reach the end. The confidence is that of
+    /// the first step, the only one that is made from measured values alone.
+    ///
+    /// `None` when `w` ends further ahead than the samples go back, or when the
+    /// model needs more values than there are.
+    fn predict_load(
+        &self,
+        samples: &[NfLoadSample],
+        w: ObservationWindow,
+        now: u64,
+    ) -> Option<(f64, f64, f64)> {
+        let first = samples.first()?.timestamp;
+        let ahead = w.end.saturating_sub(now).max(1);
+        if ahead > now.saturating_sub(first) {
+            return None;
+        }
+        let step = usual_gap(samples)
+            .max(ahead.div_ceil(MAX_PREDICTION_STEPS))
+            .max(1);
+        let mut series: Vec<f64> = (0..MAX_SAMPLES as u64)
+            .map_while(|i| now.checked_sub(i * step).filter(|t| *t >= first))
+            .filter_map(|t| held_load(samples, t))
+            .collect();
+        series.reverse();
+
+        // The load as a line through (seconds from now, value).
+        let mut line = vec![(0.0, *series.last()?)];
+        let mut confidence = None;
+        for i in 1..=ahead.div_ceil(step) {
+            let (value, c) = self.predictor.0.predict_series(&series)?;
+            confidence.get_or_insert(c);
+            series.push(value);
+            line.push(((i * step) as f64, value));
+        }
+        let (average, peak) =
+            line_statistics(&line, w.start.saturating_sub(now) as f64, ahead as f64);
+        Some((average, peak, confidence?))
     }
 
     /// Records a UE cell update for mobility analytics.
@@ -582,115 +660,249 @@ impl AnalyticsEngine {
     }
 }
 
+/// The percentage of `w` that each status held, from 1 to 100 and 100 together. A status
+/// that held for less than half a percent has 1, one that did not hold is left out.
+fn status_shares(
+    changes: &[(u64, Option<&'static str>)],
+    w: ObservationWindow,
+) -> Option<Vec<(&'static str, u64)>> {
+    let mut held: Vec<(&'static str, u64)> = Vec::new();
+    for (i, (since, status)) in changes.iter().enumerate() {
+        let until = changes.get(i + 1).map_or(w.end, |next| next.0.min(w.end));
+        let secs = until.saturating_sub((*since).max(w.start));
+        let Some(status) = status.filter(|_| secs > 0) else {
+            continue;
+        };
+        match held.iter_mut().find(|(name, _)| *name == status) {
+            Some((_, sum)) => *sum += secs,
+            None => held.push((status, secs)),
+        }
+    }
+    let total: u64 = held.iter().map(|(_, secs)| secs).sum();
+    if total == 0 {
+        // No time to share: the status at the end is all there is.
+        let last = changes.iter().rev().find(|(since, _)| *since <= w.end)?;
+        return Some(vec![(last.1?, 100)]);
+    }
+    // The longest one gets what the others leave, so that rounding keeps the sum at 100.
+    held.sort_by_key(|(_, secs)| std::cmp::Reverse(*secs));
+    let mut left = 100;
+    for (_, share) in held.iter_mut().skip(1) {
+        *share = ((*share * 100 + total / 2) / total).max(1);
+        left -= *share;
+    }
+    held[0].1 = left;
+    Some(held)
+}
+
+/// The load that held at `t`: that of the last sample not after it.
+fn held_load(samples: &[NfLoadSample], t: u64) -> Option<f64> {
+    samples
+        .iter()
+        .rev()
+        .find(|s| s.timestamp <= t)
+        .map(|s| s.cpu_usage)
+}
+
+/// The time-weighted average and the peak of the load in `w` (#2887). The value
+/// that held at the start counts from the start; before the first sample nothing
+/// is known, so that time does not count. `None` when no value held in `w`.
+fn load_statistics(samples: &[NfLoadSample], w: ObservationWindow) -> Option<(f64, f64)> {
+    let mut at = w.start;
+    let mut held = held_load(samples, w.start);
+    let (mut sum, mut secs) = (0.0, 0u64);
+    let mut peak = held;
+    for s in samples
+        .iter()
+        .filter(|s| s.timestamp > w.start && s.timestamp <= w.end)
+    {
+        if let Some(value) = held {
+            let held_for = s.timestamp.saturating_sub(at);
+            sum += value * held_for as f64;
+            secs += held_for;
+        }
+        at = at.max(s.timestamp);
+        held = Some(s.cpu_usage);
+        peak = Some(peak.unwrap_or(0.0).max(s.cpu_usage));
+    }
+    let last = held?;
+    let rest = w.end.saturating_sub(at);
+    sum += last * rest as f64;
+    secs += rest;
+    let average = if secs == 0 { last } else { sum / secs as f64 };
+    Some((average, peak?))
+}
+
+/// The median time between the latest samples, 0 with fewer than two.
+fn usual_gap(samples: &[NfLoadSample]) -> u64 {
+    let latest = &samples[samples.len().saturating_sub(6)..];
+    let mut gaps: Vec<u64> = latest
+        .windows(2)
+        .map(|p| p[1].timestamp.saturating_sub(p[0].timestamp))
+        .collect();
+    gaps.sort_unstable();
+    gaps.get(gaps.len() / 2).copied().unwrap_or(0)
+}
+
+/// The average and the peak, between `from` and `to`, of the line through
+/// `points` (at least one, ascending in time).
+fn line_statistics(points: &[(f64, f64)], from: f64, to: f64) -> (f64, f64) {
+    let at = |t: f64| {
+        points
+            .windows(2)
+            .find(|p| t <= p[1].0)
+            .map_or(points[points.len() - 1].1, |p| {
+                let ((t0, v0), (t1, v1)) = (p[0], p[1]);
+                v0 + (v1 - v0) * (t - t0) / (t1 - t0)
+            })
+    };
+    let mut part = vec![(from, at(from))];
+    part.extend(points.iter().filter(|(t, _)| *t > from && *t < to));
+    part.push((to, at(to)));
+    let peak = part.iter().map(|(_, v)| *v).fold(0.0, f64::max);
+    if to <= from {
+        return (at(to), peak);
+    }
+    let area: f64 = part
+        .windows(2)
+        .map(|p| (p[1].0 - p[0].0) * (p[0].1 + p[1].1) / 2.0)
+        .sum();
+    (area / (to - from), peak)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_nf_load_analytics() {
+    /// The time the tests take as now.
+    const NOW: u64 = 1_000_000;
+
+    /// An engine with one AMF that had these loads (percent) at these seconds
+    /// before [`NOW`].
+    fn engine_with(loads: &[(u64, u32)]) -> AnalyticsEngine {
         let mut engine = AnalyticsEngine::new();
-        for i in 0..10 {
-            let sample =
-                NfLoadSample::now("AMF", "amf-01", 0.3 + i as f64 * 0.05, 0.4, 100 + i * 10);
-            engine.ingest_nf_load(sample);
-        }
-        let analytics = engine.compute_nf_load("amf-01").unwrap();
-        assert!(analytics.mean_cpu > 0.3);
-        assert!(analytics.peak_cpu <= 1.0);
-        assert!(analytics.confidence > 0.0);
-    }
-
-    /// nwafd-10: confidence is the regression R² — high for a clean linear
-    /// trend, much lower for noisy zig-zag input, and never the old constant.
-    #[test]
-    fn test_confidence_reflects_fit_quality() {
-        let mut clean = AnalyticsEngine::new();
-        for i in 0..5 {
-            clean.ingest_nf_load(NfLoadSample::now(
-                "AMF",
-                "amf-clean",
-                0.3 + i as f64 * 0.05,
-                0.4,
-                0,
-            ));
-        }
-        let clean_r = clean.compute_nf_load("amf-clean").expect("analytics");
-
-        let mut noisy = AnalyticsEngine::new();
-        for v in [0.3, 0.7, 0.3, 0.7, 0.3] {
-            noisy.ingest_nf_load(NfLoadSample::now("AMF", "amf-noisy", v, 0.4, 0));
-        }
-        let noisy_r = noisy.compute_nf_load("amf-noisy").expect("analytics");
-
-        assert!(
-            clean_r.confidence > 0.9,
-            "a clean linear trend must yield near-1.0 R² confidence, got {}",
-            clean_r.confidence
-        );
-        assert!(
-            noisy_r.confidence < clean_r.confidence,
-            "noisy input must yield lower confidence than a clean trend"
-        );
-        assert!(
-            noisy_r.confidence < 0.5,
-            "a trendless zig-zag must yield low R², got {}",
-            noisy_r.confidence
-        );
-        // The previous synthetic constant (sample-count ratio) is gone: with 5
-        // of 100 samples it would have been 0.05, not ~1.0 for the clean trend.
-        assert!((clean_r.confidence - 0.05).abs() > 0.1);
-    }
-
-    /// Issue #171: a past analytics target period must be answered from the
-    /// samples observed inside it, and a window holding no sample must return
-    /// `None` rather than silently widening to every sample.
-    #[test]
-    fn test_windowed_nf_load_uses_only_samples_in_the_window() {
-        let mut engine = AnalyticsEngine::new();
-        // Three samples at t = 1000, 2000, 3000 with distinct CPU values.
-        for (ts, cpu) in [(1000u64, 0.20), (2000, 0.60), (3000, 1.00)] {
+        for (ago, load) in loads {
             engine.ingest_nf_load(NfLoadSample {
                 nf_type: "AMF".into(),
-                nf_instance_id: "amf-window".into(),
-                cpu_usage: cpu,
+                nf_instance_id: "amf-01".into(),
+                cpu_usage: f64::from(*load) / 100.0,
                 mem_usage: 0.0,
                 active_sessions: 0,
-                timestamp: ts,
+                timestamp: NOW - ago,
             });
         }
+        engine
+    }
 
-        // No window → every sample: mean of 0.2/0.6/1.0 = 0.6.
-        let all = engine.compute_nf_load("amf-window").expect("analytics");
-        assert!((all.mean_cpu - 0.6).abs() < 1e-9, "{}", all.mean_cpu);
-        assert!((all.peak_cpu - 1.0).abs() < 1e-9);
+    fn past(from: u64, to: u64) -> Option<TargetPeriod> {
+        Some(TargetPeriod::Statistics(ObservationWindow::new(
+            NOW - from,
+            NOW - to,
+        )))
+    }
 
-        // A window covering only the first two samples → mean 0.4, peak 0.6.
-        // A whole-series computation could not produce either number.
-        let early = engine
-            .compute_nf_load_in_window("amf-window", Some(ObservationWindow::new(900, 2500)))
-            .expect("analytics inside the window");
-        assert!((early.mean_cpu - 0.4).abs() < 1e-9, "{}", early.mean_cpu);
-        assert!((early.peak_cpu - 0.6).abs() < 1e-9, "{}", early.peak_cpu);
+    fn next(from: u64, to: u64) -> Option<TargetPeriod> {
+        Some(TargetPeriod::Prediction(ObservationWindow::new(
+            NOW + from,
+            NOW + to,
+        )))
+    }
 
-        // Inclusive at both ends.
-        let exact = engine
-            .compute_nf_load_in_window("amf-window", Some(ObservationWindow::new(1000, 1000)))
-            .expect("boundary sample is inside the window");
-        assert!((exact.mean_cpu - 0.2).abs() < 1e-9);
+    fn percent(v: f64) -> u32 {
+        (v * 100.0).round() as u32
+    }
 
-        // A window with no sample in it → None, which is what makes
-        // `500 UNAVAILABLE_DATA` an evidence-based answer rather than a guess.
-        assert!(engine
-            .compute_nf_load_in_window("amf-window", Some(ObservationWindow::new(1, 999)))
-            .is_none());
-        assert!(engine
-            .compute_nf_load_in_window("amf-window", Some(ObservationWindow::new(3001, 4000)))
-            .is_none());
+    /// Average and peak in percent.
+    fn load(engine: &AnalyticsEngine, period: Option<TargetPeriod>) -> Option<(u32, u32)> {
+        let r = engine.nf_load("amf-01", period, NOW)?;
+        Some((percent(r.average), percent(r.peak)))
+    }
 
-        // An unknown instance is still None regardless of window.
-        assert!(engine
-            .compute_nf_load_in_window("nope", Some(ObservationWindow::new(0, u64::MAX)))
-            .is_none());
+    /// The example of #2887: 90 for an hour, then 10, 12, 10 within 15 s.
+    #[test]
+    fn the_average_is_weighted_with_the_time_a_load_held() {
+        let engine = engine_with(&[(3615, 90), (15, 10), (10, 12), (5, 10)]);
+        assert_eq!(load(&engine, past(3615, 0)), Some((90, 90)));
+        assert_eq!(load(&engine, past(15, 0)), Some((11, 12)));
+    }
+
+    #[test]
+    fn a_period_without_a_change_has_the_load_that_held() {
+        let engine = engine_with(&[(5000, 40), (1000, 70)]);
+        assert_eq!(load(&engine, past(3000, 2000)), Some((40, 40)));
+        assert_eq!(load(&engine, past(500, 400)), Some((70, 70)));
+        // The peak includes the value at the start of the period.
+        let engine = engine_with(&[(5000, 80), (1000, 20)]);
+        assert_eq!(load(&engine, past(1100, 0)), Some((25, 80)));
+        // A point in time.
+        assert_eq!(load(&engine, past(2000, 2000)), Some((80, 80)));
+    }
+
+    #[test]
+    fn nothing_is_known_before_the_first_sample() {
+        let engine = engine_with(&[(100, 40)]);
+        assert_eq!(load(&engine, past(300, 101)), None);
+        // The unknown part of a period does not count as load 0.
+        assert_eq!(load(&engine, past(300, 50)), Some((40, 40)));
+        assert_eq!(load(&engine, past(300, 100)), Some((40, 40)));
+        assert!(engine.nf_load("smf-01", None, NOW).is_none());
+    }
+
+    #[test]
+    fn without_a_period_the_last_five_minutes_count() {
+        let engine = engine_with(&[(90_000, 100), (80_000, 30)]);
+        assert_eq!(load(&engine, None), Some((30, 30)));
+        let engine = engine_with(&[(90_000, 100), (150, 30)]);
+        assert_eq!(load(&engine, None), Some((65, 100)));
+    }
+
+    /// #2886: with a load that rises from 10 to 90 the consumer read 50.
+    #[test]
+    fn a_prediction_follows_the_rise_of_the_load() {
+        let engine = engine_with(&[(240, 10), (180, 30), (120, 50), (60, 70), (0, 90)]);
+        let r = engine.nf_load("amf-01", next(0, 60), NOW).expect("load");
+        // The line goes from 90 now to 100 (110, limited) in a minute.
+        assert_eq!((percent(r.average), percent(r.peak)), (95, 100));
+        assert!(r.confidence.expect("a prediction has a confidence") > 0.99);
+        let past = engine.nf_load("amf-01", past(240, 0), NOW).expect("load");
+        assert!(past.average < r.average);
+        assert!(past.confidence.is_none(), "statistics have none");
+    }
+
+    /// The value is that of the requested period, not of the next sample.
+    #[test]
+    fn a_later_period_has_a_later_value() {
+        let engine = engine_with(&[(240, 10), (180, 20), (120, 30), (60, 40), (0, 50)]);
+        assert_eq!(load(&engine, next(0, 60)), Some((55, 60)));
+        assert_eq!(load(&engine, next(60, 120)), Some((65, 70)));
+        assert_eq!(load(&engine, next(180, 240)), Some((85, 90)));
+        // A point in time.
+        assert_eq!(load(&engine, next(90, 90)), Some((65, 65)));
+        // A falling load ends at 0.
+        let engine = engine_with(&[(240, 60), (180, 45), (120, 30), (60, 15), (0, 0)]);
+        assert_eq!(load(&engine, next(60, 120)), Some((0, 0)));
+    }
+
+    #[test]
+    fn a_load_that_does_not_change_is_predicted_to_stay() {
+        let engine = engine_with(&[(7200, 42)]);
+        assert_eq!(load(&engine, next(0, 3600)), Some((42, 42)));
+        // A rise that ended an hour ago does not go on.
+        let engine = engine_with(&[(3630, 10), (3615, 30), (3600, 50)]);
+        assert_eq!(load(&engine, next(0, 600)), Some((50, 50)));
+    }
+
+    #[test]
+    fn nothing_is_predicted_further_ahead_than_the_samples_go_back() {
+        let engine = engine_with(&[(600, 40), (300, 50)]);
+        assert!(load(&engine, next(0, 600)).is_some());
+        assert_eq!(load(&engine, next(0, 601)), None);
+        assert_eq!(load(&engine_with(&[(0, 40)]), next(0, 60)), None);
+        let max = Some(TargetPeriod::Prediction(ObservationWindow::new(
+            NOW,
+            u64::MAX,
+        )));
+        assert_eq!(load(&engine, max), None);
     }
 
     #[test]
@@ -919,41 +1131,53 @@ mod tests {
 mod inference_wiring_tests {
     use super::*;
 
-    /// Issue #26 acceptance: the NF_LOAD analytics values are produced by the
-    /// active `ml_service::InferenceModel` — a swapped model changes the
-    /// computed prediction/confidence.
-    struct FixedModel;
+    /// A model that always says 87 % and needs `0` values.
+    struct FixedModel(usize);
     impl crate::ml_service::InferenceModel for FixedModel {
         fn model_id(&self) -> &str {
             "fixed-test"
         }
-        fn predict_series(&self, _series: &[f64]) -> Option<(f64, f64)> {
-            Some((0.87, 0.42))
+        fn predict_series(&self, series: &[f64]) -> Option<(f64, f64)> {
+            (series.len() >= self.0).then_some((0.87, 0.42))
         }
     }
 
+    /// #26, #2886: the active model decides the prediction, and only that.
     #[test]
-    fn compute_nf_load_uses_active_model() {
+    fn a_prediction_comes_from_the_active_model() {
+        let now = 10_000;
         let mut engine = AnalyticsEngine::new();
-        for i in 0..6 {
-            engine.ingest_nf_load(NfLoadSample::now(
-                "AMF",
-                "amf-01",
-                0.1 + 0.05 * f64::from(i),
-                0.0,
-                0,
-            ));
+        for i in 0..6u32 {
+            engine.ingest_nf_load(NfLoadSample {
+                nf_type: "AMF".into(),
+                nf_instance_id: "amf-01".into(),
+                cpu_usage: 0.1 + 0.05 * f64::from(i),
+                mem_usage: 0.0,
+                active_sessions: 0,
+                timestamp: now - 60 * u64::from(5 - i),
+            });
         }
+        let future = Some(TargetPeriod::Prediction(ObservationWindow::new(
+            now + 60,
+            now + 120,
+        )));
+        let of = |engine: &AnalyticsEngine, period| engine.nf_load("amf-01", period, now);
         assert_eq!(engine.predictor_id(), "ols-linear");
-        let default_result = engine.compute_nf_load("amf-01").unwrap();
+        let default = of(&engine, future).expect("prediction");
+        let statistics = of(&engine, None).expect("statistics");
+        assert!((default.average - 0.425).abs() < 1e-9);
 
-        engine.set_predictor(Box::new(FixedModel));
-        assert_eq!(engine.predictor_id(), "fixed-test");
-        let r = engine.compute_nf_load("amf-01").unwrap();
-        assert!((r.predicted_load - 0.87).abs() < 1e-9);
-        assert!((r.confidence - 0.42).abs() < 1e-9);
-        // mean/peak are engine statistics, unaffected by the model swap.
-        assert!((r.mean_cpu - default_result.mean_cpu).abs() < 1e-9);
-        assert!((r.peak_cpu - default_result.peak_cpu).abs() < 1e-9);
+        engine.set_predictor(Box::new(FixedModel(6)));
+        let r = of(&engine, future).expect("prediction");
+        assert!((r.average - 0.87).abs() < 1e-9);
+        assert!((r.peak - 0.87).abs() < 1e-9);
+        assert_eq!(r.confidence, Some(0.42));
+        let same = of(&engine, None).expect("statistics");
+        assert_eq!(same.average, statistics.average);
+        assert_eq!(same.confidence, None);
+
+        // A model that needs more values than there are gives no answer.
+        engine.set_predictor(Box::new(FixedModel(7)));
+        assert!(of(&engine, future).is_none());
     }
 }

@@ -15,6 +15,7 @@ const CALLERS: &[&str] = &[
     "nextgcore-lmfd",
     "nextgcore-mbsmfd",
     "nextgcore-nefd", // `authenticated_client_id_with` (#2132)
+    "nextgcore-nrfd", // `check_token_holder` alone, at its own gate (#2912)
     "nextgcore-nsacfd",
     "nextgcore-nssfd",
     "nextgcore-nwdafd",

@@ -6,25 +6,27 @@ use super::*;
 use serde_json::{json, Value};
 
 /// The provider of the S-EAS, the EEC, and somebody else.
-const EAS: &str = "6b1d7e3c-0000-4000-8000-00000000a001";
-const EEC: &str = "6b1d7e3c-0000-4000-8000-00000000a002";
-const OTHER: &str = "6b1d7e3c-0000-4000-8000-00000000a003";
-const UE: &str = "msisdn-served";
-const APP: &str = "app.served.example.com";
+pub(super) const EAS: &str = "6b1d7e3c-0000-4000-8000-00000000a001";
+pub(super) const EEC: &str = "6b1d7e3c-0000-4000-8000-00000000a002";
+pub(super) const OTHER: &str = "6b1d7e3c-0000-4000-8000-00000000a003";
+pub(super) const UE: &str = "msisdn-served";
+pub(super) const APP: &str = "app.served.example.com";
 
 /// This test's context: `APP` at `s-eas` (of `EAS`) and `t-eas`, and the EEC
 /// `eec-1` of `UE`, whose AC profile names `APP`.
-struct Rig {
+pub(super) struct Rig {
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Rig {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let _lock = auth::GLOBAL_STATE_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         ees_context_final();
         ees_context_init(512);
+        let key = edge_ue_id::EdgeUeIdKey::from_root(&serde_yaml::Value::Null, false);
+        edge_ue_id::set_key(key.unwrap());
         auth::set_auth_jwks(jwks_for(&signing_key(), "k1"));
         let rig = Self { _lock };
         rig.eas(APP, "s-eas", EAS);
@@ -33,12 +35,12 @@ impl Rig {
         rig
     }
 
-    fn eas(&self, eas_id: &str, at: &str, owner: &str) {
+    pub(super) fn eas(&self, eas_id: &str, at: &str, owner: &str) {
         let body = json!({"easProf": {"easId": eas_id, "endPt": {"fqdn": at}}});
         self.created(owner, "eees-easregistration", "registrations", body);
     }
 
-    fn eec(&self, eec_id: &str, ue: Option<&str>, eas_id: &str, owner: &str) {
+    pub(super) fn eec(&self, eec_id: &str, ue: Option<&str>, eas_id: &str, owner: &str) {
         let mut body =
             json!({"eecId": eec_id, "acProfs": [{"acId": "ac-1", "eass": [{"easId": eas_id}]}]});
         if let Some(ue) = ue {
@@ -51,7 +53,7 @@ impl Rig {
         assert_eq!(self.post(who, api, resource, body.clone()), 201, "{body}");
     }
 
-    fn post(&self, who: &str, api: &str, operation: &str, body: Value) -> u16 {
+    pub(super) fn post(&self, who: &str, api: &str, operation: &str, body: Value) -> u16 {
         block_on(ees_sbi_request_handler(
             SbiRequest::post(format!("/{api}/v1/{operation}"))
                 .with_header("Authorization", bearer_sub(&signing_key(), "k1", api, who))
@@ -60,7 +62,7 @@ impl Rig {
         .status
     }
 
-    fn acr(&self, who: &str, operation: &str, body: Value) -> u16 {
+    pub(super) fn acr(&self, who: &str, operation: &str, body: Value) -> u16 {
         self.post(who, "eees-appctxtreloc", operation, body)
     }
 
@@ -82,6 +84,7 @@ impl Drop for Rig {
     fn drop(&mut self) {
         relocation::set_peers(Vec::new());
         eec_policy::unset_policies();
+        edge_ue_id::set_key(None);
         auth::clear_auth_jwks();
     }
 }
@@ -228,7 +231,7 @@ fn a_tie_is_not_self_made() {
         let ctx = serde_json::from_value(body).unwrap();
         let ees = ees_self();
         let ees = ees.read().unwrap();
-        ees.eec_contexts_push(vec![ctx]).unwrap();
+        ees.eec_contexts_push(vec![ctx], None).unwrap();
     };
     context("t-eas");
     assert_eq!(rig.acr(EAS, "declare", declare(Some(APP), ue)), 403);
@@ -249,8 +252,12 @@ fn an_eel_managed_acr_is_for_an_eas_that_serves_the_ue() {
         assert_eq!(ask(who, ue), 403, "{who} {ue}");
     }
     assert!(rig.untouched());
-    assert_eq!(ask(EAS, UE), 200);
-    assert_eq!(rig.status_of(UE), Some(AcrStatus::Initiated));
+    // #3037: allowed, but this EES cannot do it, and records nothing.
+    assert_eq!(ask(EAS, UE), 501);
+    let no_characs = json!({ "ueId": UE });
+    let answer = rig.post(EAS, "eees-eel-acr", "request-eelacr", no_characs);
+    assert_eq!(answer, 400);
+    assert!(rig.untouched());
 }
 
 /// ACR parameters (TS 29.558 §5.13): a configured peer EES, or the S-EAS for a

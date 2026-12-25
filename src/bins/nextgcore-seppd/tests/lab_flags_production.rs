@@ -20,6 +20,7 @@ fn run(flags: &[&str], profile: &str) -> Option<(bool, String)> {
         ])
         .args(flags)
         .env("NEXTGCORE_SBI_PROFILE", profile)
+        .env("SEPP_METRICS_PORT", "0")
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -161,6 +162,62 @@ fn seppd_refuses_to_start_with_an_unusable_peer_security() {
     }
 }
 
+/// A `--peer-encryption` that has no effect, or that is not understood, is a
+/// start-up error in every profile.
+#[test]
+fn seppd_refuses_to_start_with_an_unusable_peer_encryption() {
+    let peer = "--peer-plmn=sepp.a.example=001:01";
+    let entry = "--peer-encryption=sepp.a.example=UEID,OTHER";
+    for (flags, wanted) in [
+        (
+            &[peer, "--prins", "--peer-encryption=sepp.b.example=UEID"][..],
+            "[sepp.b.example]",
+        ),
+        (&[peer, entry], "needs --prins"),
+        (
+            &[peer, "--prins", "--peer-security=sepp.a.example=tls", entry],
+            "--peer-security sepp.a.example=tls",
+        ),
+        (
+            &[
+                peer,
+                "--prins",
+                entry,
+                "--peer-encryption=SEPP.A.example=UEID",
+            ],
+            "twice for [sepp.a.example]",
+        ),
+        (
+            &[
+                peer,
+                "--prins",
+                "--peer-encryption=sepp.a.example=UEID,SUPI",
+            ],
+            "is no type",
+        ),
+        (
+            &[peer, "--prins", "--peer-encryption=sepp.a.example="],
+            "is no type",
+        ),
+        (
+            &[
+                peer,
+                "--prins",
+                "--peer-encryption=sepp.a.example=RECURSIVE_NON_LEAF",
+            ],
+            "is no type",
+        ),
+        (&[peer, "--prins", "--peer-encryption=UEID"], "want fqdn="),
+    ] {
+        for profile in ["production", "dev"] {
+            let (ok, stderr) =
+                run(flags, profile).unwrap_or_else(|| panic!("{profile} {flags:?}: started"));
+            assert!(!ok, "{profile} {flags:?}: a non-zero exit");
+            assert!(stderr.contains(wanted), "{profile} {flags:?}: {stderr}");
+        }
+    }
+}
+
 /// A CA for a peer that is not configured, or that cannot be read, is not
 /// skipped: that peer would be verified against the common CA.
 #[test]
@@ -182,5 +239,35 @@ fn seppd_refuses_to_start_with_an_unusable_peer_ca() {
             assert!(!ok, "{profile} {ca}: a non-zero exit");
             assert!(stderr.contains(wanted), "{profile} {ca}: {stderr}");
         }
+    }
+}
+
+#[test]
+fn seppd_refuses_to_start_with_an_unusable_peer_sepp() {
+    for (flags, wanted) in [
+        (&["--peer-sepp=sepp.a.example"][..], "expected fqdn=apiroot"),
+        (
+            &["--peer-sepp=sepp.a.example=ftp://127.0.0.1"],
+            "--peer-sepp of sepp.a.example",
+        ),
+        (
+            &[
+                "--peer-sepp=sepp.a.example=http://127.0.0.1:1",
+                "--peer-sepp=SEPP.A.example=http://127.0.0.1:2",
+            ],
+            "two --peer-sepp",
+        ),
+        (
+            &[
+                "--max-node=1",
+                "--peer-sepp=sepp.a.example=http://127.0.0.1:1",
+                "--peer-sepp=sepp.b.example=http://127.0.0.1:1",
+            ],
+            "no room for the peer SEPP [sepp.b.example]",
+        ),
+    ] {
+        let (ok, stderr) = run(flags, "dev").unwrap_or_else(|| panic!("{flags:?}: started"));
+        assert!(!ok, "{flags:?}: a non-zero exit");
+        assert!(stderr.contains(wanted), "{flags:?}: {stderr}");
     }
 }

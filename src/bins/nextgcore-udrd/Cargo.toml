@@ -40,6 +40,8 @@ nextgcore-dbi = { path = "../../libs/nextgcore-dbi", features = ["test-helpers"]
 # #1811: the token-minting OAuth2 stand-ins, to drive the real router behind
 # its OAuth2 gate.
 nextgcore-sbi = { path = "../../libs/nextgcore-sbi", features = ["test-support"] }
+# #2969: a stopped clock, for a consumer that is away for an hour.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

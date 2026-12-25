@@ -400,6 +400,21 @@ udr:
   metrics:
     enabled: true
     port: 9090
+  # #2965: udrd's state file: the AMF and SMF registrations, policy, application
+  # and exposure data and the change subscriptions. Off, a restart loses them all,
+  # and udrd warns about it at start. The keys are those of udm.durableState.
+  durableState:
+    enabled: true
+    # auto: pvc, or emptyDir with mongodb.persistence.enabled=false.
+    type: auto
+    mountPath: /var/lib/nextgcore
+    fileName: udr-state.json
+    persistence:
+      # Empty: the chart creates <release>-udr-state, deleted with the release.
+      existingClaim: ""
+      storageClass: ""
+      accessMode: ReadWriteOnce
+      size: 1Gi
 
 # PCF - Policy Control Function
 pcf:

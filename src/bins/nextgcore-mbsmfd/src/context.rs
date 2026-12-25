@@ -4,10 +4,13 @@
 //! Includes N4mb PFCP session management for multicast transport
 
 use std::collections::{HashMap, HashSet};
-use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use nextgcore_pfcp::mbs::MulticastTransport;
+
+use crate::n4mb::EstablishOutcome;
 use crate::service_info::Refusal;
 use crate::subscription::{Family, SubEntry, SubscriptionStore};
 
@@ -52,70 +55,29 @@ pub enum MbsSessionState {
     Released,
 }
 
-/// N4mb PFCP session state for multicast transport (TS 23.247 7.3)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// N4mb PFCP session state (TS 23.247 7.3)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum N4mbSessionState {
-    #[default]
-    Idle,
     EstablishmentPending,
     Established,
-    ModificationPending,
     ReleasePending,
 }
 
-/// N4mb PFCP session context for UPF multicast transport
+/// The N4mb PFCP session of an MBS session. It is established when the MBS session
+/// is created and deleted when that is released.
 #[derive(Debug, Clone)]
 pub struct N4mbSession {
     /// PFCP session endpoint ID (local)
     pub local_seid: u64,
-    /// PFCP session endpoint ID (UPF)
+    /// PFCP session endpoint ID (MB-UPF), 0 until it is established
     pub remote_seid: u64,
-    /// UPF address for N4mb
-    pub upf_addr: Ipv4Addr,
     /// Session state
     pub state: N4mbSessionState,
-    /// Multicast PDR ID (downlink, 1-to-many)
-    pub mcast_pdr_id: u16,
-    /// Multicast FAR ID (forwarding to gNBs)
-    pub mcast_far_id: u32,
-    /// GTP-U TEID for multicast DL tunnel (the GTP-U common TEID / `cTeid`
-    /// returned to the SMF in ContextUpdate).
-    pub dl_teid: u32,
-    /// Multicast transport address (UPF endpoint)
-    pub transport_addr: Option<Ipv4Addr>,
-    /// Lower-layer SSM source address (`llSsm.sourceIpAddr`) advertised to the
-    /// SMF for multicast reception (TS 29.532 ContextUpdate). [mbsmfd-03/09]
-    pub ll_ssm_src: Option<Ipv4Addr>,
-    /// Lower-layer SSM destination (the IP multicast group `llSsm.destIpAddr`),
-    /// also the OuterHeaderCreation transport address in the N4mb Create FAR.
-    pub ll_ssm_dst: Option<Ipv4Addr>,
-    /// Target gNB TEIDs for multicast forwarding
-    pub gnb_teids: Vec<GnbMcastEndpoint>,
-}
-
-/// gNB endpoint for multicast GTP-U delivery
-#[derive(Debug, Clone)]
-pub struct GnbMcastEndpoint {
-    pub gnb_addr: Ipv4Addr,
-    pub teid: u32,
-}
-
-impl N4mbSession {
-    pub fn new(local_seid: u64, upf_addr: Ipv4Addr) -> Self {
-        Self {
-            local_seid,
-            remote_seid: 0,
-            upf_addr,
-            state: N4mbSessionState::Idle,
-            mcast_pdr_id: 0,
-            mcast_far_id: 0,
-            dl_teid: 0,
-            transport_addr: None,
-            ll_ssm_src: None,
-            ll_ssm_dst: None,
-            gnb_teids: Vec::new(),
-        }
-    }
+    /// Where the MB-UPF takes the media in, when it assigned a tunnel for it.
+    pub ingress: Option<(IpAddr, u16)>,
+    /// The low layer SSM and C-TEID the MB-UPF allocated for N3mb and N19mb
+    /// (`llSsm` and `cTeid` of a ContextUpdate).
+    pub transport: Option<MulticastTransport>,
 }
 
 /// MBS group membership entry
@@ -298,10 +260,6 @@ pub struct MbsSession {
     /// The QoS flows derived from [`Self::serv_info`]; at least one.
     pub qos_flows: Vec<crate::service_info::MbsQosFlow>,
     pub security_context: SecurityContext,
-    /// Multicast transport address (for NGAP)
-    pub transport_address: Option<String>,
-    /// GTP-U TEID for multicast data
-    pub gtp_teid: u32,
     /// Number of joined UEs
     pub joined_ue_count: u32,
     /// SM context reference at SMF
@@ -312,8 +270,8 @@ pub struct MbsSession {
     pub group_members: HashSet<String>,
     /// The SSM the consumer identified this session with, when it used one (#76).
     ///
-    /// Distinct from `n4mb_session.ll_ssm_src`/`ll_ssm_dst`, which are the
-    /// lower-layer SSM the MB-SMF *allocates* toward NG-RAN. This is the
+    /// Distinct from `n4mb_session.transport`, the lower-layer SSM the MB-UPF
+    /// *allocates* toward NG-RAN. This is the
     /// `MbsSessionId.ssm` the consumer supplied, and it is what an SSM-identified
     /// ContextUpdate has to be resolved by.
     ///
@@ -491,8 +449,6 @@ impl MbsSession {
             serv_info: None,
             qos_flows: crate::service_info::default_flows(),
             security_context: SecurityContext::default(),
-            transport_address: None,
-            gtp_teid: 0,
             joined_ue_count: 0,
             sm_context_ref: None,
             n4mb_session: None,
@@ -545,65 +501,6 @@ impl MbsSession {
     pub fn is_member(&self, supi: &str) -> bool {
         self.group_members.contains(supi)
     }
-}
-
-/// N4mb PFCP message types for multicast transport (TS 29.244 extension)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum N4mbMessageType {
-    SessionEstablishmentRequest,
-    SessionEstablishmentResponse,
-    SessionModificationRequest,
-    SessionModificationResponse,
-    SessionReleaseRequest,
-    SessionReleaseResponse,
-}
-
-/// Build N4mb PFCP Session Establishment for multicast (TS 23.247 7.3.2)
-pub fn build_n4mb_session_establishment(
-    session: &MbsSession,
-    local_seid: u64,
-    upf_addr: Ipv4Addr,
-) -> N4mbSession {
-    let mut n4mb = N4mbSession::new(local_seid, upf_addr);
-    n4mb.state = N4mbSessionState::EstablishmentPending;
-    // Assign multicast PDR/FAR IDs based on session
-    n4mb.mcast_pdr_id = (session.id as u16).wrapping_mul(2).wrapping_add(1000);
-    n4mb.mcast_far_id = (session.id as u32).wrapping_mul(2).wrapping_add(2000);
-    n4mb.dl_teid = session.gtp_teid;
-    // Lower-layer SSM for multicast reception (TS 29.532 §6.2.6.2.6): the source
-    // is the (MB-)UPF transport address and the destination is an admin-scoped
-    // (239.0.0.0/8) IP multicast group derived deterministically from the
-    // session id. This same destination is the OuterHeaderCreation transport
-    // address in the N4mb Create FAR (mbsmfd-09).
-    n4mb.ll_ssm_src = Some(upf_addr);
-    n4mb.ll_ssm_dst = Some(mcast_group_for(session.id));
-    n4mb
-}
-
-/// Deterministic admin-scoped IPv4 multicast group (239.1.x.y) for an MBS
-/// session id — used as the lower-layer SSM destination / N4mb transport address.
-pub fn mcast_group_for(session_id: u64) -> Ipv4Addr {
-    Ipv4Addr::new(239, 1, (session_id >> 8) as u8, session_id as u8)
-}
-
-/// Process N4mb Session Establishment Response
-pub fn process_n4mb_establishment_response(
-    n4mb: &mut N4mbSession,
-    remote_seid: u64,
-    dl_teid: u32,
-    transport_addr: Ipv4Addr,
-) {
-    n4mb.remote_seid = remote_seid;
-    n4mb.dl_teid = dl_teid;
-    n4mb.transport_addr = Some(transport_addr);
-    n4mb.state = N4mbSessionState::Established;
-    log::info!(
-        "N4mb session established: local_seid={} remote_seid={} dl_teid={:#x} transport={}",
-        n4mb.local_seid,
-        remote_seid,
-        dl_teid,
-        transport_addr
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -901,8 +798,6 @@ pub struct MbSmfContext {
     initialized: AtomicBool,
     /// Next N4mb SEID generator
     next_n4mb_seid: AtomicUsize,
-    /// Next GTP-U TEID generator for multicast
-    next_mcast_teid: AtomicU32,
     /// Nmbsmf_TMGI allocation pool (per-PLMN, with expiry). [mbsmfd-04]
     tmgi_pool: Mutex<TmgiPool>,
     /// The most TMGIs one consumer may hold (`--max-tmgis-per-consumer`).
@@ -944,7 +839,6 @@ impl MbSmfContext {
             max_sessions: 0,
             initialized: AtomicBool::new(false),
             next_n4mb_seid: AtomicUsize::new(0x100),
-            next_mcast_teid: AtomicU32::new(0x0BCA_0001),
             tmgi_pool: Mutex::new(TmgiPool::new()),
             max_tmgis_per_consumer: DEFAULT_MAX_TMGIS_PER_CONSUMER as usize,
             status_subs: Mutex::new(SubscriptionStore::new()),
@@ -1338,11 +1232,6 @@ impl MbSmfContext {
         self.next_n4mb_seid.fetch_add(1, Ordering::SeqCst) as u64
     }
 
-    /// Allocate a new multicast GTP-U TEID
-    pub fn alloc_mcast_teid(&self) -> u32 {
-        self.next_mcast_teid.fetch_add(1, Ordering::SeqCst)
-    }
-
     // Session management
 
     pub fn session_add(&self, tmgi: Tmgi, session_type: MbsSessionType) -> Option<MbsSession> {
@@ -1421,16 +1310,11 @@ impl MbSmfContext {
         let id = self.next_session_id.fetch_add(1, Ordering::SeqCst) as u64;
         let mut session = MbsSession::new(id, tmgi.clone(), session_type);
         session.owner = owner;
-        // Allocate a multicast TEID for this session
-        session.gtp_teid = self.alloc_mcast_teid();
 
         tmgi_hash.insert(tmgi, id);
         session_list.insert(id, session.clone());
 
-        log::info!(
-            "MBS session added (id={id}, type={session_type:?}, teid={:#x})",
-            session.gtp_teid
-        );
+        log::info!("MBS session added (id={id}, type={session_type:?})");
         Ok(Some(session))
     }
 
@@ -1534,45 +1418,64 @@ impl MbSmfContext {
         self.session_list.read().map(|l| l.len()).unwrap_or(0)
     }
 
-    /// Activate a session with N4mb PFCP establishment to UPF.
-    ///
-    /// **Idempotent (#76).** An N4mb session that is already `Established` is
-    /// returned unchanged rather than replaced. It used to allocate a fresh
-    /// `local_seid` and overwrite `n4mb_session` on every call, so N repeated
-    /// joins/STARTs created N PFCP sessions on the MB-UPF and orphaned every
-    /// previous one — contrary to the shared-distribution-session model of TS 23.247
-    /// §7.2.1.3/§7.2.1.4, where one MB-UPF session is established once and reused
-    /// across joins. Under multicast churn that leaked a UPF session per join.
-    ///
-    /// An `EstablishmentPending` session is NOT short-circuited: its establishment
-    /// may have failed, and re-driving it is how a retry works. Only a session the
-    /// UP has confirmed is reused.
-    pub fn session_activate_n4mb(&self, session_id: u64, upf_addr: Ipv4Addr) -> Option<MbsSession> {
-        let mut session_list = self.session_list.write().ok()?;
-        let session = session_list.get_mut(&session_id)?;
-
-        if let Some(existing) = session.n4mb_session.as_ref() {
-            if existing.state == N4mbSessionState::Established {
-                log::debug!(
-                    "MBS session {session_id} already has an established N4mb session \
-                     (seid={}); reusing it rather than allocating a second",
-                    existing.local_seid
-                );
-                return Some(session.clone());
-            }
-        }
-
+    /// Give session `id` a new N4mb session whose establishment is pending. Returns
+    /// its local SEID, or `None` when there is no such MBS session.
+    pub fn session_begin_n4mb(&self, id: u64) -> Option<u64> {
         let local_seid = self.alloc_n4mb_seid();
-        let n4mb = build_n4mb_session_establishment(session, local_seid, upf_addr);
+        self.session_modify(id, |s| {
+            s.n4mb_session = Some(N4mbSession {
+                local_seid,
+                remote_seid: 0,
+                state: N4mbSessionState::EstablishmentPending,
+                ingress: None,
+                transport: None,
+            });
+        })
+        .map(|_| local_seid)
+    }
 
-        session.n4mb_session = Some(n4mb);
-        session.state = MbsSessionState::Active;
-        session.transport_address = Some(upf_addr.to_string());
+    /// Give session `id` an established N4mb session with a low layer SSM, as an
+    /// MB-UPF would have.
+    #[cfg(test)]
+    pub fn seed_n4mb(&self, id: u64) -> MbsSession {
+        let seid = self.session_begin_n4mb(id).expect("the session");
+        self.session_n4mb_established(
+            id,
+            seid,
+            &EstablishOutcome {
+                remote_seid: 0x9999,
+                ingress: Some(([10, 0, 0, 7].into(), 40_000)),
+                transport: Some(MulticastTransport {
+                    c_teid: 0x0BCA_0001,
+                    ssm: nextgcore_pfcp::mbs::SsmAddress {
+                        group: [232, 1, 2, 3].into(),
+                        source: [10, 0, 0, 7].into(),
+                    },
+                }),
+            },
+        )
+        .expect("a pending N4mb session")
+    }
 
-        log::info!(
-            "MBS session {session_id} activated with N4mb to UPF {upf_addr} (seid={local_seid})"
-        );
-        Some(session.clone())
+    /// Store what the MB-UPF allocated for the pending N4mb session `local_seid` of
+    /// session `id`. `None` when the MBS session was released in the meantime.
+    pub fn session_n4mb_established(
+        &self,
+        id: u64,
+        local_seid: u64,
+        outcome: &EstablishOutcome,
+    ) -> Option<MbsSession> {
+        let (stored, session) = self.session_modify(id, |s| {
+            let n4mb = s.n4mb_session.as_mut().filter(|n| {
+                n.local_seid == local_seid && n.state == N4mbSessionState::EstablishmentPending
+            })?;
+            n4mb.remote_seid = outcome.remote_seid;
+            n4mb.ingress = outcome.ingress;
+            n4mb.transport = outcome.transport;
+            n4mb.state = N4mbSessionState::Established;
+            Some(())
+        })?;
+        stored.map(|()| session)
     }
 
     /// Find a session by the SSM the consumer identified it with (#76).
@@ -1875,17 +1778,26 @@ impl MbSmfContext {
 
     // ---- mbsmfd-03: ContextUpdate Start / Terminate ----
 
-    /// ContextUpdate **Start** (SMF, multicast): resolve the MBS session by TMGI,
-    /// ensure an N4mb session is allocated (cTeid + llSsm + PDR/FAR), mark it
-    /// establishment-pending and the MBS session Active. Returns the resolved
-    /// session snapshot (carrying the freshly allocated N4mb context), or `None`
-    /// when no session matches the TMGI.
-    pub fn session_context_start(&self, tmgi: &Tmgi, upf_addr: Ipv4Addr) -> Option<MbsSession> {
+    /// ContextUpdate **Start** (SMF, multicast): resolve the MBS session by TMGI and
+    /// mark it Active. The snapshot returned carries the transport the MB-UPF
+    /// allocated when the session was created. `None` when no session matches, or
+    /// when the one that does is still being created.
+    pub fn session_context_start(&self, tmgi: &Tmgi) -> Option<MbsSession> {
         let id = {
             let tmgi_hash = self.tmgi_hash.read().ok()?;
             *tmgi_hash.get(tmgi)?
         };
-        self.session_activate_n4mb(id, upf_addr)
+        let (started, session) = self.session_modify(id, |s| {
+            let creating = s
+                .n4mb_session
+                .as_ref()
+                .is_some_and(|n| n.state == N4mbSessionState::EstablishmentPending);
+            if !creating {
+                s.state = MbsSessionState::Active;
+            }
+            !creating
+        })?;
+        started.then_some(session)
     }
 
     /// Register a consumer NF on a session's shared transport (#295).
@@ -1967,8 +1879,8 @@ impl MbSmfContext {
         if !remaining.is_empty() {
             return ConsumerTerminate::ConsumerRemains { remaining };
         }
-        // Last consumer: mark the transport for release exactly as the unconditional
-        // path does, so the two agree about what "terminating" means locally.
+        // Last consumer: suspend exactly as the unconditional path does, so the two
+        // agree about what "terminating" means locally.
         if self.session_context_terminate(tmgi) {
             ConsumerTerminate::LastConsumer
         } else {
@@ -2048,14 +1960,16 @@ impl MbSmfContext {
         }
     }
 
-    /// ContextUpdate **Terminate** (SMF) / leave: resolve the MBS session by
-    /// TMGI and release its N4mb multicast transport (drives the N4mb release
-    /// path). Returns whether a session matched.
+    /// Nothing receives the MBS session any more: mark it suspended. Returns whether a
+    /// session matched the TMGI.
+    ///
+    /// Its N4mb session stays: that belongs to the MBS session, which the next
+    /// consumer can start again, and the content provider keeps sending to the ingress
+    /// tunnel it was given at the create (TS 23.247 §7.1.1.2, §7.2.2.4).
     ///
     /// Unconditional — it consults neither the consumer set (#295) nor the RAN-node set
     /// (#301). Both `session_context_terminate_for` and `session_ran_node_release` call
-    /// it once they have decided nothing holds the transport, so this is the "mark it
-    /// released" half rather than the decision.
+    /// it once they have decided nothing holds the transport.
     pub fn session_context_terminate(&self, tmgi: &Tmgi) -> bool {
         let id = {
             match self.tmgi_hash.read() {
@@ -2068,14 +1982,6 @@ impl MbSmfContext {
         };
         if let Ok(mut list) = self.session_list.write() {
             if let Some(session) = list.get_mut(&id) {
-                // #76: this used to set ReleasePending and then IMMEDIATELY zero
-                // `n4mb_session`, so the SEID needed to delete the session on the
-                // MB-UPF was discarded before anything could send the deletion. The
-                // context is now left in place for the caller to release on the
-                // wire and clear afterwards (`session_clear_n4mb`).
-                if let Some(n4mb) = session.n4mb_session.as_mut() {
-                    n4mb.state = N4mbSessionState::ReleasePending;
-                }
                 session.state = MbsSessionState::Suspended;
                 return true;
             }
@@ -2085,7 +1991,7 @@ impl MbSmfContext {
 
     /// Clear a session's N4mb context after its Session Deletion completed (#76).
     ///
-    /// Separate from [`Self::session_context_terminate`] so the SEID survives long
+    /// Separate from [`Self::session_mark_release_pending`] so the SEID survives long
     /// enough to be used. Returns whether a context was cleared, so a caller can
     /// tell "released and cleared" from "there was nothing to release".
     pub fn session_clear_n4mb(&self, id: u64) -> bool {
@@ -2094,26 +2000,6 @@ impl MbSmfContext {
                 let had = session.n4mb_session.is_some();
                 session.n4mb_session = None;
                 return had;
-            }
-        }
-        false
-    }
-
-    /// Apply a successful N4mb Session Establishment Response to the stored
-    /// session, transitioning its N4mb context to `Established`. [mbsmfd-02]
-    pub fn apply_n4mb_response(
-        &self,
-        session_id: u64,
-        remote_seid: u64,
-        dl_teid: u32,
-        transport_addr: Ipv4Addr,
-    ) -> bool {
-        if let Ok(mut list) = self.session_list.write() {
-            if let Some(session) = list.get_mut(&session_id) {
-                if let Some(n4mb) = session.n4mb_session.as_mut() {
-                    process_n4mb_establishment_response(n4mb, remote_seid, dl_teid, transport_addr);
-                    return true;
-                }
             }
         }
         false
@@ -2584,7 +2470,6 @@ mod tests {
             .unwrap();
         assert_eq!(session.session_type, MbsSessionType::Multicast);
         assert_eq!(session.state, MbsSessionState::Created);
-        assert_ne!(session.gtp_teid, 0); // TEID should be allocated
         assert_eq!(ctx.session_count(), 1);
 
         let found = ctx.session_find_by_tmgi(&tmgi);
@@ -2639,47 +2524,6 @@ mod tests {
     }
 
     #[test]
-    fn test_n4mb_session_activation() {
-        let mut ctx = MbSmfContext::new();
-        ctx.init(256);
-
-        let session = ctx
-            .session_add(make_tmgi(0x10), MbsSessionType::Multicast)
-            .unwrap();
-        assert!(session.n4mb_session.is_none());
-
-        let activated = ctx
-            .session_activate_n4mb(session.id, Ipv4Addr::new(10, 0, 0, 7))
-            .unwrap();
-        assert_eq!(activated.state, MbsSessionState::Active);
-        let n4mb = activated.n4mb_session.unwrap();
-        assert_eq!(n4mb.upf_addr, Ipv4Addr::new(10, 0, 0, 7));
-        assert_eq!(n4mb.state, N4mbSessionState::EstablishmentPending);
-        assert_ne!(n4mb.mcast_pdr_id, 0);
-        assert_ne!(n4mb.mcast_far_id, 0);
-    }
-
-    #[test]
-    fn test_n4mb_establishment_response() {
-        let session = MbsSession::new(1, make_tmgi(0x20), MbsSessionType::Multicast);
-        let mut n4mb = N4mbSession::new(0x100, Ipv4Addr::new(10, 0, 0, 7));
-        assert_eq!(n4mb.state, N4mbSessionState::Idle);
-
-        process_n4mb_establishment_response(
-            &mut n4mb,
-            0x200,
-            0xABCD_0001,
-            Ipv4Addr::new(10, 0, 0, 7),
-        );
-
-        assert_eq!(n4mb.state, N4mbSessionState::Established);
-        assert_eq!(n4mb.remote_seid, 0x200);
-        assert_eq!(n4mb.dl_teid, 0xABCD_0001);
-        assert_eq!(n4mb.transport_addr, Some(Ipv4Addr::new(10, 0, 0, 7)));
-        let _ = session;
-    }
-
-    #[test]
     fn test_group_membership_join_leave() {
         let mut ctx = MbSmfContext::new();
         ctx.init(256);
@@ -2718,14 +2562,6 @@ mod tests {
 
         let all = ctx.all_sessions();
         assert_eq!(all.len(), 2);
-    }
-
-    #[test]
-    fn test_teid_allocation_unique() {
-        let ctx = MbSmfContext::new();
-        let t1 = ctx.alloc_mcast_teid();
-        let t2 = ctx.alloc_mcast_teid();
-        assert_ne!(t1, t2);
     }
 
     #[test]
@@ -2971,143 +2807,70 @@ mod tests {
     // ---- mbsmfd-03: ContextUpdate Start / Terminate ----
 
     #[test]
-    fn test_context_start_allocates_cteid_and_llssm() {
-        let mut ctx = MbSmfContext::new();
-        ctx.init(256);
-        let tmgi = make_tmgi(0x42);
-        let created = ctx
-            .session_add(tmgi.clone(), MbsSessionType::Multicast)
-            .unwrap();
-
-        let upf = Ipv4Addr::new(10, 0, 0, 7);
-        let started = ctx.session_context_start(&tmgi, upf).expect("started");
-        assert_eq!(started.id, created.id);
-        assert_eq!(started.state, MbsSessionState::Active);
-        let n4mb = started.n4mb_session.expect("n4mb allocated");
-        assert_eq!(n4mb.state, N4mbSessionState::EstablishmentPending);
-        // cTeid is the allocated DL multicast TEID; llSsm carries src+dst.
-        assert_ne!(n4mb.dl_teid, 0);
-        assert_eq!(n4mb.ll_ssm_src, Some(upf));
-        assert_eq!(n4mb.ll_ssm_dst, Some(mcast_group_for(created.id)));
-    }
-
-    #[test]
     fn test_context_start_unknown_tmgi_is_none() {
         let mut ctx = MbSmfContext::new();
         ctx.init(256);
-        assert!(ctx
-            .session_context_start(&make_tmgi(0x99), Ipv4Addr::new(10, 0, 0, 7))
-            .is_none());
+        assert!(ctx.session_context_start(&make_tmgi(0x99)).is_none());
     }
 
-    /// **Assertion inverted by #76, and why.** This used to assert that
-    /// `session_context_terminate` leaves `n4mb_session` as `None`. That was pinning
-    /// the defect as the requirement: zeroing the context discards the remote SEID a
-    /// PFCP Session Deletion Request has to be addressed to, so nothing could delete
-    /// the session on the MB-UPF even in principle, and every terminate leaked one.
-    ///
-    /// The governing clause is not a "may": TS 29.244 §7.5.4 has the CP function
-    /// **send** a Session Deletion Request to release a PFCP session, and TS 23.247
-    /// §7.1.1.4 has releasing an MBS session tear down the associated MB-UPF
-    /// resources. So the old assertion was asserting a shortcut past a mandatory
-    /// message, and inverting it is legitimate.
-    ///
-    /// Terminate now marks the context `ReleasePending` and LEAVES it; the wire
-    /// release plus the clear is `release_n4mb_transport` in `main.rs`, and the two
-    /// handler-level tests that assert the post-handler state
-    /// (`test_router_context_update_amf_release_golden_204`,
-    /// `mbs_context_update_strict_peer_release_204`) still pass unchanged — which is
-    /// what shows the observable behaviour of the SERVICE is preserved and only this
-    /// function's own contract narrowed.
+    /// #3108: the N4mb session belongs to the MBS session. STARTs and a TERMINATE of
+    /// its last holder leave it as the MB-UPF set it up; only the release marks it,
+    /// and gives the SEID its deletion is addressed to.
     #[test]
-    fn test_context_terminate_marks_release_pending_without_discarding_the_seid() {
+    fn starts_and_terminates_leave_the_n4mb_session_alone() {
         let mut ctx = MbSmfContext::new();
         ctx.init(256);
         let tmgi = make_tmgi(0x43);
-        let created = ctx
+        let id = ctx
             .session_add(tmgi.clone(), MbsSessionType::Multicast)
-            .unwrap();
-        ctx.session_context_start(&tmgi, Ipv4Addr::new(10, 0, 0, 7))
-            .unwrap();
-        // Pretend the UP answered, so there is a remote SEID to delete.
-        assert!(ctx.apply_n4mb_response(
-            created.id,
-            0xdead_beef,
-            0x1234,
-            Ipv4Addr::new(10, 0, 0, 7)
-        ));
-
-        assert!(ctx.session_context_terminate(&tmgi));
-        let after = ctx.session_find_by_id(created.id).unwrap();
-        let n4mb = after.n4mb_session.as_ref().expect(
-            "the N4mb context must SURVIVE terminate: its remote SEID is what the \
-                     Session Deletion Request is addressed to",
-        );
-        assert_eq!(n4mb.state, N4mbSessionState::ReleasePending);
-        assert_eq!(n4mb.remote_seid, 0xdead_beef);
-        assert_eq!(after.state, MbsSessionState::Suspended);
-
-        // The two-step is what the release driver uses: mark, then delete, then clear.
-        assert_eq!(
-            ctx.session_mark_release_pending(created.id),
-            Some(0xdead_beef),
-            "the remote SEID must be recoverable for the deletion request"
-        );
-        assert!(ctx.session_clear_n4mb(created.id));
-        assert!(ctx
-            .session_find_by_id(created.id)
             .unwrap()
-            .n4mb_session
-            .is_none());
-        assert!(
-            !ctx.session_clear_n4mb(created.id),
-            "clearing twice must report that there was nothing left to clear"
-        );
+            .id;
+        let seeded = ctx.seed_n4mb(id).n4mb_session.unwrap();
+        for state in [MbsSessionState::Active, MbsSessionState::Suspended] {
+            if state == MbsSessionState::Active {
+                assert_eq!(ctx.session_context_start(&tmgi).unwrap().state, state);
+                ctx.session_context_start(&tmgi).unwrap();
+            } else {
+                assert!(ctx.session_context_terminate(&tmgi));
+            }
+            let session = ctx.session_find_by_id(id).unwrap();
+            assert_eq!(session.state, state);
+            let n4mb = session.n4mb_session.unwrap();
+            assert_eq!(n4mb.state, N4mbSessionState::Established);
+            assert_eq!(n4mb.local_seid, seeded.local_seid);
+            assert_eq!(n4mb.remote_seid, 0x9999);
+            assert_eq!(n4mb.transport, seeded.transport);
+        }
 
-        // Terminating an unknown TMGI is a no-op.
+        assert_eq!(ctx.session_mark_release_pending(id), Some(0x9999));
+        assert!(ctx.session_clear_n4mb(id));
+        assert!(!ctx.session_clear_n4mb(id), "nothing is left to clear");
         assert!(!ctx.session_context_terminate(&make_tmgi(0x77)));
     }
 
-    /// #76 criterion 5: a repeated START must not allocate a second N4mb session.
-    ///
-    /// N repeated joins used to create N PFCP sessions on the MB-UPF and orphan
-    /// every previous one, contrary to the shared-distribution-session model of TS
-    /// 23.247 §7.2.1.3/§7.2.1.4. An `EstablishmentPending` session is deliberately
-    /// NOT short-circuited: its establishment may have failed, and re-driving it is
-    /// how a retry works.
+    /// #3108: a session whose N4mb establishment is running cannot be started yet, and
+    /// an answer that comes after its release is not stored.
     #[test]
-    fn a_repeated_start_reuses_an_established_n4mb_session() {
+    fn a_pending_n4mb_session_is_neither_started_nor_revived() {
         let mut ctx = MbSmfContext::new();
         ctx.init(256);
-        let tmgi = make_tmgi(0x51);
-        let created = ctx
+        let tmgi = make_tmgi(0x44);
+        let id = ctx
             .session_add(tmgi.clone(), MbsSessionType::Multicast)
-            .unwrap();
-        let upf = Ipv4Addr::new(10, 0, 0, 7);
-
-        let first = ctx.session_context_start(&tmgi, upf).unwrap();
-        let first_seid = first.n4mb_session.as_ref().unwrap().local_seid;
-        // Not yet established: a second START re-drives it, which is the retry path.
-        let retry = ctx.session_context_start(&tmgi, upf).unwrap();
-        assert_ne!(
-            retry.n4mb_session.as_ref().unwrap().local_seid,
-            first_seid,
-            "an establishment that never completed must be re-drivable"
-        );
-        let retry_seid = retry.n4mb_session.as_ref().unwrap().local_seid;
-
-        // Now the UP confirms it. Every later START must reuse this one.
-        assert!(ctx.apply_n4mb_response(created.id, 0x99, 0x1234, upf));
-        for _ in 0..3 {
-            let again = ctx.session_context_start(&tmgi, upf).unwrap();
-            let n4mb = again.n4mb_session.as_ref().unwrap();
-            assert_eq!(
-                n4mb.local_seid, retry_seid,
-                "a repeated START must not allocate a new SEID for an established session"
-            );
-            assert_eq!(n4mb.remote_seid, 0x99, "nor discard the UP-allocated one");
-            assert_eq!(n4mb.state, N4mbSessionState::Established);
-        }
+            .unwrap()
+            .id;
+        let seid = ctx.session_begin_n4mb(id).unwrap();
+        assert!(ctx.session_context_start(&tmgi).is_none());
+        assert_eq!(ctx.session_mark_release_pending(id), None, "no UP SEID yet");
+        let outcome = EstablishOutcome {
+            remote_seid: 7,
+            ingress: None,
+            transport: None,
+        };
+        assert!(ctx.session_n4mb_established(id, seid, &outcome).is_none());
+        ctx.session_remove(id);
+        assert!(ctx.session_n4mb_established(id, seid, &outcome).is_none());
+        assert_eq!(ctx.session_begin_n4mb(id), None);
     }
 
     /// #76 criterion 7: a second create for a TMGI already in use is refused rather
@@ -3135,32 +2898,6 @@ mod tests {
             "the TMGI must still resolve to the FIRST session"
         );
         assert_eq!(ctx.session_count(), 1, "and no orphan is left behind");
-    }
-
-    #[test]
-    fn test_apply_n4mb_response_marks_established() {
-        let mut ctx = MbSmfContext::new();
-        ctx.init(256);
-        let tmgi = make_tmgi(0x44);
-        let created = ctx
-            .session_add(tmgi.clone(), MbsSessionType::Multicast)
-            .unwrap();
-        ctx.session_context_start(&tmgi, Ipv4Addr::new(10, 0, 0, 7))
-            .unwrap();
-
-        assert!(ctx.apply_n4mb_response(
-            created.id,
-            0x9999,
-            0xABCD_0001,
-            Ipv4Addr::new(10, 0, 0, 7)
-        ));
-        let n4mb = ctx
-            .session_find_by_id(created.id)
-            .unwrap()
-            .n4mb_session
-            .unwrap();
-        assert_eq!(n4mb.state, N4mbSessionState::Established);
-        assert_eq!(n4mb.remote_seid, 0x9999);
     }
 
     #[test]

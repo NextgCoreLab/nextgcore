@@ -264,6 +264,23 @@ pub struct LdrContext {
     pub owner: Option<String>,
 }
 
+/// A stored LDR with the number of the activation that stored it.
+#[derive(Debug)]
+struct StoredLdr {
+    activation: u64,
+    ldr: LdrContext,
+}
+
+/// An LDR that is stored but not confirmed to its consumer yet (#3088). Ends in
+/// [`LmfContext::ldr_activate`] or [`LmfContext::ldr_abandon`].
+#[derive(Debug)]
+pub struct LdrActivation {
+    ldr_reference: String,
+    activation: u64,
+    /// The LDR it replaced, put back when the activation fails.
+    replaced: Option<StoredLdr>,
+}
+
 /// Outcome of a pending network-induced positioning procedure (Wave-6 A2,
 /// TS 23.273 §6.11.2 5GC-MT-LR). Delivered on the session's completion
 /// channel by [`LmfContext::measurement_report`] (fed by the A4 N1/N2 notify
@@ -276,6 +293,8 @@ pub enum PositioningOutcome {
     /// A report arrived but the solver could not produce a fix
     /// (→ 500 `POSITIONING_FAILED`, TS 29.572 Table 6.1.7.3-1).
     SolverFailed,
+    /// The serving gNB refused the only measurement asked for (#3090).
+    GnbRefused,
 }
 
 /// A pending DetermineLocation correlation session (Wave-6 A2).
@@ -319,6 +338,14 @@ pub struct PositioningSession {
     /// key of the TRP each names (#911). A measurement on one of them is keyed by
     /// its TRP, whatever PCI it carries.
     dl_prs_keys: HashMap<u8, String>,
+    /// The DL-PRS assistance data delivered in this session, for a UE that asks
+    /// for it again (#3099).
+    dl_prs_assistance: Option<nextgcore_lpp_gen::generated::NR_DL_PRS_AssistanceData_r16>,
+    /// The sequence number of the next LPP message to the UE (#3091; TS 37.355
+    /// §4.3.2). It ends with the session, as the received one does.
+    lpp_next_sequence: u8,
+    /// The sequence number of the last LPP message from the UE.
+    lpp_received_sequence: Option<u8>,
 }
 
 /// One source of measurements for a positioning session (#715, #807).
@@ -572,6 +599,10 @@ pub struct LmfContext {
     /// Empty means unconfigured; real solvers fall back to the heuristic placeholder.
     cell_registry: RwLock<HashMap<String, TrpCoord>>,
 
+    /// Position and coverage radius (m) of the NR cells that the Cell ID method
+    /// may use, by [`crate::nlmf::InputData::serving_cell`] (#3085).
+    serving_cell_areas: RwLock<HashMap<String, (TrpCoord, f64)>>,
+
     /// What each UE reported in its last LPP `ProvideCapabilities` (#103, #834
     /// review, #906), keyed by SUPI. Absent means no report, which
     /// `UeLppCapability::Unknown` is distinct from `EcidOnly` precisely to
@@ -587,12 +618,14 @@ pub struct LmfContext {
     /// correlation or transaction.
     capability_unanswered: RwLock<HashMap<String, UnansweredExchange>>,
     /// Registered deferred/periodic/triggered LDR sessions (ldrReference -> ctx). lmfd#1.
-    ldr_sessions: RwLock<HashMap<String, LdrContext>>,
+    ldr_sessions: RwLock<HashMap<String, StoredLdr>>,
+    /// The number of the next LDR activation.
+    ldr_next_activation: std::sync::atomic::AtomicU64,
     /// A8: running EventNotify trigger tasks (ldrReference -> abort handle). A
     /// PERIODIC LDR spawns a tokio interval task whose `AbortHandle` is stored
     /// here so `cancel-location` and `fini` can stop it (no task leaks on
     /// cancel or shutdown). Only ever taken alone (no lock-order inversion).
-    ldr_tasks: RwLock<HashMap<String, tokio::task::AbortHandle>>,
+    ldr_tasks: RwLock<HashMap<String, (u64, tokio::task::AbortHandle)>>,
     /// Pending DetermineLocation sessions keyed by lcsCorrelationId (A2).
     /// Lock discipline: the session maps below are only ever taken ONE at a
     /// time (acquire → mutate → drop before the next) so no lock ordering
@@ -613,35 +646,6 @@ pub struct LmfContext {
     callback_base: RwLock<Option<String>>,
     /// Our NF instance id (servingLMFIdentification, TS 29.518).
     nf_instance_id: RwLock<Option<String>>,
-    /// UP-location subscriptions (`up-subscriptions`, TS 29.572 §6.1.4.8),
-    /// keyed by the LMF-minted `subscriptionId` (#104).
-    ///
-    /// `up-subscribe` used to mint a UUID, echo the body and store NOTHING, and
-    /// `up-unsubscribe` ignored the id and always answered 204 — so a consumer
-    /// deleting a subscription that never existed was told it succeeded, and a
-    /// subscribed consumer's state was unretrievable. Fabricated success in both
-    /// directions.
-    /// #1865: each with the verified NF Instance ID of the consumer that
-    /// created it, the only one that may delete it (`None` under `dev` with no
-    /// verified identity).
-    up_subscriptions: RwLock<HashMap<String, (crate::nlmf::UpSubscription, Option<String>)>>,
-    /// UP-location configurations (`configure-up`, TS 29.572 §6.1.4.7), keyed by
-    /// the UE identity the configuration is for (`supi`, else `gpsi`) — #104.
-    /// Previously validated and discarded.
-    up_configs: RwLock<HashMap<String, crate::nlmf::UpConfig>>,
-    /// `Nlmf_DataExposure` subscriptions (TS 29.572 §5.4), keyed by the
-    /// LMF-minted `subscriptionId` (#104). The whole service was absent before.
-    /// #1865: each with its creator's verified NF Instance ID, as
-    /// [`Self::up_subscriptions`].
-    exposure_subscriptions: RwLock<
-        HashMap<
-            String,
-            (
-                crate::broadcast_exposure::LmfDataExposureSubscription,
-                Option<String>,
-            ),
-        >,
-    >,
     /// NRPPa exchanges awaiting their answer, keyed by `(procedure code,
     /// NRPPATransactionID)` (#807). The uplink notify hands a matching
     /// SUCCESSFUL/UNSUCCESSFUL OUTCOME to the waiter instead of the E-CID path.
@@ -694,13 +698,12 @@ impl LmfContext {
             ],
             initialized: AtomicBool::new(false),
             cell_registry: RwLock::new(HashMap::new()),
+            serving_cell_areas: RwLock::new(HashMap::new()),
             ue_capabilities: RwLock::new(HashMap::new()),
             capability_exchanges: RwLock::new(HashMap::new()),
             capability_unanswered: RwLock::new(HashMap::new()),
-            up_subscriptions: RwLock::new(HashMap::new()),
-            up_configs: RwLock::new(HashMap::new()),
-            exposure_subscriptions: RwLock::new(HashMap::new()),
             ldr_sessions: RwLock::new(HashMap::new()),
+            ldr_next_activation: std::sync::atomic::AtomicU64::new(1),
             ldr_tasks: RwLock::new(HashMap::new()),
             positioning_sessions: RwLock::new(HashMap::new()),
             positioning_txn_index: RwLock::new(HashMap::new()),
@@ -745,7 +748,7 @@ impl LmfContext {
         // A8: abort every running EventNotify trigger task so no periodic
         // producer outlives the LMF (shutdown-token discipline).
         if let Ok(mut tasks) = self.ldr_tasks.write() {
-            for (_ref, handle) in tasks.drain() {
+            for (_ref, (_, handle)) in tasks.drain() {
                 handle.abort();
             }
         }
@@ -773,140 +776,6 @@ impl LmfContext {
 
     pub fn supported_methods(&self) -> &[PositioningMethod] {
         &self.supported_methods
-    }
-
-    // ---- #104: UP-location subscriptions and configurations ------------------
-
-    /// Store a UP-location subscription, bound to `owner` (#1865), under a
-    /// freshly minted id; returns the id.
-    pub fn up_subscription_insert(
-        &self,
-        sub: crate::nlmf::UpSubscription,
-        owner: Option<String>,
-    ) -> Option<String> {
-        let mut subs = self.up_subscriptions.write().ok()?;
-        let id = uuid::Uuid::new_v4().to_string();
-        subs.insert(id.clone(), (sub, owner));
-        Some(id)
-    }
-
-    /// The stored subscription for `id`, if any.
-    pub fn up_subscription_find(&self, id: &str) -> Option<crate::nlmf::UpSubscription> {
-        self.up_subscriptions
-            .read()
-            .ok()?
-            .get(id)
-            .map(|(s, _)| s.clone())
-    }
-
-    /// #1865: the owner of UP-location subscription `id`: `None` when the id
-    /// is unknown, `Some(None)` when it is ownerless.
-    pub fn up_subscription_owner(&self, id: &str) -> Option<Option<String>> {
-        self.up_subscriptions
-            .read()
-            .ok()?
-            .get(id)
-            .map(|(_, o)| o.clone())
-    }
-
-    /// Remove a UP-location subscription. `None` when the id is unknown, which is
-    /// what lets `up-unsubscribe` answer 404 instead of a fabricated 204.
-    pub fn up_subscription_remove(&self, id: &str) -> Option<crate::nlmf::UpSubscription> {
-        self.up_subscriptions
-            .write()
-            .ok()?
-            .remove(id)
-            .map(|(s, _)| s)
-    }
-
-    pub fn up_subscription_count(&self) -> usize {
-        self.up_subscriptions.read().map(|s| s.len()).unwrap_or(0)
-    }
-
-    /// Record a UP-location configuration for a UE, keyed by `supi` else `gpsi`.
-    /// Returns the key used, so the caller can log what it stored against.
-    pub fn up_config_store(&self, config: crate::nlmf::UpConfig) -> Option<String> {
-        let key = config.supi.clone().or_else(|| config.gpsi.clone())?;
-        self.up_configs.write().ok()?.insert(key.clone(), config);
-        Some(key)
-    }
-
-    /// The stored UP configuration for a UE identity.
-    pub fn up_config_find(&self, ue_id: &str) -> Option<crate::nlmf::UpConfig> {
-        self.up_configs.read().ok()?.get(ue_id).cloned()
-    }
-
-    // ---- #104: Nlmf_DataExposure subscriptions -------------------------------
-
-    /// Store a data-exposure subscription, bound to `owner` (#1865), under a
-    /// freshly minted id.
-    pub fn exposure_subscription_insert(
-        &self,
-        sub: crate::broadcast_exposure::LmfDataExposureSubscription,
-        owner: Option<String>,
-    ) -> Option<String> {
-        let mut subs = self.exposure_subscriptions.write().ok()?;
-        let id = uuid::Uuid::new_v4().to_string();
-        subs.insert(id.clone(), (sub, owner));
-        Some(id)
-    }
-
-    pub fn exposure_subscription_find(
-        &self,
-        id: &str,
-    ) -> Option<crate::broadcast_exposure::LmfDataExposureSubscription> {
-        self.exposure_subscriptions
-            .read()
-            .ok()?
-            .get(id)
-            .map(|(s, _)| s.clone())
-    }
-
-    /// #1865: the owner of data-exposure subscription `id`: `None` when the id
-    /// is unknown, `Some(None)` when it is ownerless.
-    pub fn exposure_subscription_owner(&self, id: &str) -> Option<Option<String>> {
-        self.exposure_subscriptions
-            .read()
-            .ok()?
-            .get(id)
-            .map(|(_, o)| o.clone())
-    }
-
-    /// Replace an existing subscription (the PATCH result). `false` when the id is
-    /// unknown, so a modify cannot create a resource at a consumer-chosen id.
-    pub fn exposure_subscription_replace(
-        &self,
-        id: &str,
-        sub: crate::broadcast_exposure::LmfDataExposureSubscription,
-    ) -> bool {
-        let Ok(mut subs) = self.exposure_subscriptions.write() else {
-            return false;
-        };
-        // The replacement keeps the subscription's owner (#1865).
-        let Some(entry) = subs.get_mut(id) else {
-            return false;
-        };
-        entry.0 = sub;
-        true
-    }
-
-    #[cfg(test)]
-    pub fn exposure_subscription_count(&self) -> usize {
-        self.exposure_subscriptions
-            .read()
-            .map(|s| s.len())
-            .unwrap_or(0)
-    }
-
-    pub fn exposure_subscription_remove(
-        &self,
-        id: &str,
-    ) -> Option<crate::broadcast_exposure::LmfDataExposureSubscription> {
-        self.exposure_subscriptions
-            .write()
-            .ok()?
-            .remove(id)
-            .map(|(s, _)| s)
     }
 
     /// Is a real positioning measurement source wired (#104)?
@@ -1028,10 +897,8 @@ impl LmfContext {
 
         match &strict_fix {
             Some(location) => log::info!(
-                "Measurement report processed: id={} lat={:.6} lon={:.6} accuracy={:.1}m",
-                request_id,
-                location.latitude,
-                location.longitude,
+                "Measurement report processed: id={request_id} method={} accuracy={:.1}m",
+                location.method_used.as_deref().unwrap_or("unknown"),
                 location.horizontal_accuracy
             ),
             None => {
@@ -1158,37 +1025,85 @@ impl LmfContext {
     // LDR session store (lmfd#1): deferred/periodic/triggered LDR contexts
     // -----------------------------------------------------------------------
 
-    /// Register (or replace) an LDR session keyed by `ldrReference`.
-    /// Returns `true` on success. Used by `determine-location` (ldrType present)
-    /// and `location-context-transfer` (TS 29.572 §6.1.4.2.2, §6.1.4.5.2).
-    pub fn register_ldr(&self, ctx: LdrContext) -> bool {
-        if let Ok(mut l) = self.ldr_sessions.write() {
-            l.insert(ctx.ldr_reference.clone(), ctx);
-            return true;
-        }
-        false
-    }
-
-    /// #2077: register `ctx` unless an LDR with its reference exists and
-    /// `refuse` refuses its caller against that LDR's owner. The check and the
-    /// insert are one critical section, so two callers racing on one reference
-    /// cannot both pass a check made before either inserted. `Err` carries the
-    /// refusal and nothing changed.
+    /// #2077: store `ldr` unless an LDR with its reference exists and `refuse`
+    /// refuses its caller against that LDR's owner. The check and the insert are
+    /// one critical section, so two callers racing on one reference cannot both
+    /// pass a check made before either inserted. `Err` carries the refusal and
+    /// nothing changed.
+    ///
+    /// The caller ends the returned activation with [`Self::ldr_activate`] or
+    /// [`Self::ldr_abandon`].
     pub fn register_ldr_unless<R>(
         &self,
-        ctx: LdrContext,
+        ldr: LdrContext,
         refuse: impl FnOnce(Option<&str>) -> Option<R>,
-    ) -> Result<(), Option<R>> {
+    ) -> Result<LdrActivation, Option<R>> {
         let Ok(mut l) = self.ldr_sessions.write() else {
             return Err(None);
         };
-        if let Some(existing) = l.get(&ctx.ldr_reference) {
-            if let Some(refused) = refuse(existing.owner.as_deref()) {
+        if let Some(existing) = l.get(&ldr.ldr_reference) {
+            if let Some(refused) = refuse(existing.ldr.owner.as_deref()) {
                 return Err(Some(refused));
             }
         }
-        l.insert(ctx.ldr_reference.clone(), ctx);
-        Ok(())
+        let ldr_reference = ldr.ldr_reference.clone();
+        let activation = self.ldr_next_activation.fetch_add(1, Ordering::Relaxed);
+        let replaced = l.insert(ldr_reference.clone(), StoredLdr { activation, ldr });
+        Ok(LdrActivation {
+            ldr_reference,
+            activation,
+            replaced,
+        })
+    }
+
+    /// #3088: the activation succeeded. Ends the reporting of the LDR it
+    /// replaced and starts its own: `start` spawns the task, given the number to
+    /// end it with ([`Self::ldr_finish`]). `false`, and nothing starts, when the
+    /// LDR was cancelled or replaced meanwhile.
+    pub fn ldr_activate(
+        &self,
+        pending: LdrActivation,
+        start: impl FnOnce(u64) -> Option<tokio::task::AbortHandle>,
+    ) -> bool {
+        // Held until the task is recorded, so a cancel cannot come in between.
+        let Ok(l) = self.ldr_sessions.write() else {
+            return false;
+        };
+        if l.get(&pending.ldr_reference).map(|s| s.activation) != Some(pending.activation) {
+            return false;
+        }
+        let Ok(mut tasks) = self.ldr_tasks.write() else {
+            return false;
+        };
+        if let Some((_, old)) = tasks.remove(&pending.ldr_reference) {
+            old.abort();
+        }
+        if let Some(handle) = start(pending.activation) {
+            tasks.insert(pending.ldr_reference, (pending.activation, handle));
+        }
+        true
+    }
+
+    /// #3088: the activation failed. Removes its LDR and puts back the one it
+    /// replaced, unless that one's reporting has ended meanwhile.
+    pub fn ldr_abandon(&self, pending: LdrActivation) {
+        let Ok(mut l) = self.ldr_sessions.write() else {
+            return;
+        };
+        if l.get(&pending.ldr_reference).map(|s| s.activation) != Some(pending.activation) {
+            return;
+        }
+        l.remove(&pending.ldr_reference);
+        let Some(replaced) = pending.replaced else {
+            return;
+        };
+        let reports = self.ldr_tasks.read().is_ok_and(|t| {
+            t.get(&pending.ldr_reference)
+                .is_some_and(|(activation, _)| *activation == replaced.activation)
+        });
+        if reports || replaced.ldr.periodic_event_info.is_none() {
+            l.insert(pending.ldr_reference, replaced);
+        }
     }
 
     /// #2077: [`Self::cancel_ldr`] unless `refuse` refuses the caller against the
@@ -1206,13 +1121,13 @@ impl LmfContext {
             let Some(existing) = l.get(ldr_reference) else {
                 return Ok(false);
             };
-            if let Some(refused) = refuse(existing.owner.as_deref()) {
+            if let Some(refused) = refuse(existing.ldr.owner.as_deref()) {
                 return Err(refused);
             }
             l.remove(ldr_reference);
         }
         if let Ok(mut tasks) = self.ldr_tasks.write() {
-            if let Some(handle) = tasks.remove(ldr_reference) {
+            if let Some((_, handle)) = tasks.remove(ldr_reference) {
                 handle.abort();
             }
         }
@@ -1234,7 +1149,7 @@ impl LmfContext {
         };
         // Abort the trigger task regardless of `existed` (idempotent).
         if let Ok(mut tasks) = self.ldr_tasks.write() {
-            if let Some(handle) = tasks.remove(ldr_reference) {
+            if let Some((_, handle)) = tasks.remove(ldr_reference) {
                 handle.abort();
             }
         }
@@ -1243,31 +1158,25 @@ impl LmfContext {
 
     /// Look up an LDR session by `ldrReference`. Returns a clone, or `None`.
     pub fn ldr_find(&self, ldr_reference: &str) -> Option<LdrContext> {
-        self.ldr_sessions.read().ok()?.get(ldr_reference).cloned()
+        let l = self.ldr_sessions.read().ok()?;
+        l.get(ldr_reference).map(|s| s.ldr.clone())
     }
 
-    /// A8: register the `AbortHandle` of a PERIODIC LDR's trigger task,
-    /// keyed by `ldrReference`. Aborts and replaces any prior task for the same
-    /// reference (last-writer-wins; a re-registration supersedes the old task).
-    pub fn ldr_task_register(&self, ldr_reference: &str, handle: tokio::task::AbortHandle) {
-        if let Ok(mut tasks) = self.ldr_tasks.write() {
-            if let Some(prev) = tasks.insert(ldr_reference.to_string(), handle) {
-                prev.abort();
+    /// A8: the trigger task of `activation` ends (normal reporting-amount
+    /// exhaustion or an auto-cancel after repeated GMLC POST failure): removes
+    /// the LDR session and its task handle WITHOUT aborting. An LDR that took
+    /// over the reference meanwhile stays. Distinct from [`Self::cancel_ldr`],
+    /// which aborts a still-running task from the outside.
+    pub fn ldr_finish(&self, ldr_reference: &str, activation: u64) {
+        if let Ok(mut l) = self.ldr_sessions.write() {
+            if l.get(ldr_reference).map(|s| s.activation) == Some(activation) {
+                l.remove(ldr_reference);
             }
         }
-    }
-
-    /// A8: mark a trigger task finished — removes the LDR session and its task
-    /// handle WITHOUT aborting (the task itself is completing: normal
-    /// reporting-amount exhaustion or an auto-cancel after repeated GMLC POST
-    /// failure). Distinct from [`Self::cancel_ldr`], which aborts a still-running
-    /// task from the outside.
-    pub fn ldr_finish(&self, ldr_reference: &str) {
-        if let Ok(mut l) = self.ldr_sessions.write() {
-            l.remove(ldr_reference);
-        }
         if let Ok(mut tasks) = self.ldr_tasks.write() {
-            tasks.remove(ldr_reference);
+            if tasks.get(ldr_reference).map(|(a, _)| *a) == Some(activation) {
+                tasks.remove(ldr_reference);
+            }
         }
     }
 
@@ -1336,6 +1245,9 @@ impl LmfContext {
             accumulated: Vec::new(),
             sender: Some(tx),
             dl_prs_keys: HashMap::new(),
+            dl_prs_assistance: None,
+            lpp_next_sequence: 0,
+            lpp_received_sequence: None,
         };
         if let Ok(mut s) = self.positioning_sessions.write() {
             s.insert(corr.clone(), session);
@@ -1393,6 +1305,16 @@ impl LmfContext {
             let _ = tx.send(outcome);
         }
         true
+    }
+
+    /// The serving gNB refused its E-CID measurement for session `corr` (#3090):
+    /// a session that waits for nothing else ends. Returns whether it did.
+    pub fn positioning_session_refused_by_gnb(&self, corr: &str) -> bool {
+        let alone = self.positioning_sessions.read().is_ok_and(|s| {
+            s.get(corr)
+                .is_some_and(|s| s.expected_legs == [MeasurementLeg::NrppaEcid])
+        });
+        alone && self.positioning_session_complete(corr, PositioningOutcome::GnbRefused)
     }
 
     /// Complete a pending session by measurement-store `request_id`
@@ -1465,6 +1387,58 @@ impl LmfContext {
                 session.dl_prs_keys = keys;
             }
         }
+    }
+
+    /// The sequence number for the next LPP message to the UE in location session
+    /// `corr` (#3091; TS 37.355 §4.3.2). A session this LMF keeps no state for (a
+    /// Capability Transfer, MO-LR assistance data) has one message: 0.
+    pub fn lpp_next_sequence(&self, corr: &str) -> u8 {
+        let Ok(mut sessions) = self.positioning_sessions.write() else {
+            return 0;
+        };
+        sessions.get_mut(corr).map_or(0, |s| {
+            let n = s.lpp_next_sequence;
+            s.lpp_next_sequence = n.wrapping_add(1);
+            n
+        })
+    }
+
+    /// Record that a message with `sequence` arrived in session `corr`, and say
+    /// whether it repeats the last one (#3091; TS 37.355 §4.3.2: "it shall be
+    /// discarded"). A message without a sequence number is not checked.
+    pub fn lpp_is_duplicate(&self, corr: &str, sequence: Option<u8>) -> bool {
+        let (Some(n), Ok(mut sessions)) = (sequence, self.positioning_sessions.write()) else {
+            return false;
+        };
+        sessions
+            .get_mut(corr)
+            .is_some_and(|s| s.lpp_received_sequence.replace(n) == Some(n))
+    }
+
+    /// Keep the DL-PRS assistance data delivered in session `corr` (#3099).
+    pub fn positioning_session_set_dl_prs_assistance(
+        &self,
+        corr: &str,
+        data: nextgcore_lpp_gen::generated::NR_DL_PRS_AssistanceData_r16,
+    ) {
+        if let Ok(mut sessions) = self.positioning_sessions.write() {
+            if let Some(session) = sessions.get_mut(corr) {
+                session.dl_prs_assistance = Some(data);
+            }
+        }
+    }
+
+    /// The DL-PRS assistance data delivered in session `corr`, if any.
+    pub fn positioning_session_dl_prs_assistance(
+        &self,
+        corr: &str,
+    ) -> Option<nextgcore_lpp_gen::generated::NR_DL_PRS_AssistanceData_r16> {
+        self.positioning_sessions
+            .read()
+            .ok()?
+            .get(corr)?
+            .dl_prs_assistance
+            .clone()
     }
 
     /// Add `leg` to the legs session `corr` waits for. Call it BEFORE the leg is
@@ -2193,6 +2167,29 @@ impl LmfContext {
         if let Ok(mut reg) = self.cell_registry.write() {
             reg.insert(nr_cgi.into(), coord);
         }
+    }
+
+    /// Let the Cell ID method use the cell `key` (#3085).
+    pub fn set_serving_cell_area(&self, key: String, coord: TrpCoord, radius_m: f64) {
+        if let Ok(mut areas) = self.serving_cell_areas.write() {
+            areas.insert(key, (coord, radius_m));
+        }
+    }
+
+    /// The Cell ID position of a UE served by `cell` (TS 38.305 §4.3.4): the cell's,
+    /// with its coverage radius as uncertainty. `None` for a cell without
+    /// configured coordinates and radius.
+    pub fn cell_id_fix(&self, cell: &str) -> Option<LocationEstimate> {
+        let (coord, radius_m) = *self.serving_cell_areas.read().ok()?.get(cell)?;
+        Some(LocationEstimate {
+            latitude: coord.lat_deg,
+            longitude: coord.lon_deg,
+            altitude: None,
+            horizontal_accuracy: radius_m,
+            vertical_accuracy: None,
+            method_used: Some(crate::nlmf::positioning_method::CELLID.to_string()),
+            timestamp: 0,
+        })
     }
 
     /// `supi`'s last capability report, unless it is older than
@@ -3334,21 +3331,96 @@ mod tests {
 
     // -- A8: LDR trigger-task lifecycle -------------------------------------
 
+    pub(super) fn store(ctx: &LmfContext, ldr: LdrContext) -> LdrActivation {
+        ctx.register_ldr_unless(ldr, |_| None::<()>)
+            .expect("no owner to refuse")
+    }
+
+    /// A PERIODIC LDR that waits for the answer to its activation.
+    fn pending(ctx: &LmfContext, reference: &str) -> LdrActivation {
+        store(
+            ctx,
+            LdrContext {
+                ldr_reference: reference.to_string(),
+                ldr_type: "PERIODIC".to_string(),
+                hgmlc_callback_uri: Some("http://gmlc/cb".to_string()),
+                supi: Some("imsi-2".to_string()),
+                periodic_event_info: Some(PeriodicReporting {
+                    reporting_amount: 3,
+                    reporting_interval_secs: 60,
+                    reporting_interval_ms: None,
+                }),
+                owner: None,
+            },
+        )
+    }
+
+    fn endless() -> tokio::task::JoinHandle<()> {
+        tokio::spawn(std::future::pending())
+    }
+
+    /// #3088: an activation that fails leaves nothing behind, and one that
+    /// replaced a reporting LDR leaves that one as it was.
+    #[tokio::test]
+    async fn a_failed_activation_leaves_the_earlier_ldr() {
+        let mut ctx = LmfContext::new();
+        ctx.init(16);
+        ctx.ldr_abandon(pending(&ctx, "r"));
+        assert!(ctx.ldr_find("r").is_none(), "nothing is stored");
+
+        let first = endless();
+        assert!(ctx.ldr_activate(pending(&ctx, "r"), |_| Some(first.abort_handle())));
+        ctx.ldr_abandon(pending(&ctx, "r"));
+        assert!(ctx.ldr_find("r").is_some(), "the first one is put back");
+        assert!(ctx.ldr_task_is_running("r") && !first.is_finished());
+
+        // The first one's reporting ends while the second activation runs.
+        let first_number = ctx.ldr_sessions.read().unwrap()["r"].activation;
+        let second = pending(&ctx, "r");
+        ctx.ldr_finish("r", first_number);
+        assert!(ctx.ldr_find("r").is_some(), "the second one stays");
+        ctx.ldr_abandon(second);
+        assert!(ctx.ldr_find("r").is_none(), "an ended LDR does not return");
+        assert_eq!(ctx.ldr_task_count(), 0);
+        first.abort();
+    }
+
+    /// #3088: an LDR cancelled while its activation runs does not start, and a
+    /// replaced one stops when its successor starts.
+    #[tokio::test]
+    async fn an_activation_starts_only_the_current_ldr() {
+        let mut ctx = LmfContext::new();
+        ctx.init(16);
+        let cancelled = pending(&ctx, "r");
+        assert!(ctx.cancel_ldr("r"));
+        assert!(!ctx.ldr_activate(cancelled, |_| panic!("cancelled")));
+
+        let (first, second) = (endless(), endless());
+        assert!(ctx.ldr_activate(pending(&ctx, "r"), |_| Some(first.abort_handle())));
+        assert!(ctx.ldr_activate(pending(&ctx, "r"), |_| Some(second.abort_handle())));
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert!(!second.is_finished());
+        second.abort();
+    }
+
     #[test]
     fn test_register_ldr_carries_periodic_event_info() {
         let ctx = LmfContext::new();
-        assert!(ctx.register_ldr(LdrContext {
-            ldr_reference: "aa10".to_string(),
-            ldr_type: "PERIODIC".to_string(),
-            hgmlc_callback_uri: Some("http://gmlc/cb".to_string()),
-            supi: Some("imsi-1".to_string()),
-            periodic_event_info: Some(PeriodicReporting {
-                reporting_amount: 3,
-                reporting_interval_secs: 60,
-                reporting_interval_ms: None,
-            }),
-            owner: None,
-        }));
+        store(
+            &ctx,
+            LdrContext {
+                ldr_reference: "aa10".to_string(),
+                ldr_type: "PERIODIC".to_string(),
+                hgmlc_callback_uri: Some("http://gmlc/cb".to_string()),
+                supi: Some("imsi-1".to_string()),
+                periodic_event_info: Some(PeriodicReporting {
+                    reporting_amount: 3,
+                    reporting_interval_secs: 60,
+                    reporting_interval_ms: None,
+                }),
+                owner: None,
+            },
+        );
         let found = ctx.ldr_find("aa10").unwrap();
         let pei = found.periodic_event_info.unwrap();
         assert_eq!(pei.reporting_amount, 3);
@@ -3368,7 +3440,7 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
             }
         });
-        ctx.ldr_task_register("ref-shutdown", jh.abort_handle());
+        assert!(ctx.ldr_activate(pending(&ctx, "ref-shutdown"), |_| Some(jh.abort_handle())));
         assert_eq!(ctx.ldr_task_count(), 1);
 
         ctx.fini();
@@ -3382,26 +3454,17 @@ mod tests {
         );
     }
 
-    // A8: `cancel_ldr` aborts a running trigger task from the outside;
-    // `ldr_task_register` replacing an existing handle aborts the superseded one.
+    // A8: `cancel_ldr` aborts a running trigger task from the outside.
     #[tokio::test]
     async fn test_cancel_ldr_aborts_trigger_task() {
         let mut ctx = LmfContext::new();
         ctx.init(16);
-        ctx.register_ldr(LdrContext {
-            ldr_reference: "ref-cancel".to_string(),
-            ldr_type: "PERIODIC".to_string(),
-            hgmlc_callback_uri: Some("http://gmlc/cb".to_string()),
-            supi: Some("imsi-2".to_string()),
-            periodic_event_info: None,
-            owner: None,
-        });
         let jh = tokio::spawn(async {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
             }
         });
-        ctx.ldr_task_register("ref-cancel", jh.abort_handle());
+        assert!(ctx.ldr_activate(pending(&ctx, "ref-cancel"), |_| Some(jh.abort_handle())));
 
         assert!(ctx.cancel_ldr("ref-cancel"), "the LDR session existed");
         assert_eq!(ctx.ldr_task_count(), 0);
@@ -3887,7 +3950,7 @@ mod tests_real_solve {
             owner: None,
         };
         // Register: find should return Some
-        assert!(ctx.register_ldr(ldr));
+        super::tests::store(&ctx, ldr);
         let found = ctx.ldr_find("ldr-test-001");
         assert!(found.is_some());
         assert_eq!(found.unwrap().ldr_type, "PERIODIC");

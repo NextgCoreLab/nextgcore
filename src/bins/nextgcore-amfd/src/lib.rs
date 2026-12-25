@@ -40,6 +40,7 @@ pub mod racs; // #570: RACS on the AMF (TS 23.501 §5.4.4.1a, TS 29.673)
 pub(crate) mod sbi_offload; // #796: SBI work off the NGAP task
 pub mod sbi_path;
 pub(crate) mod sdm_notify; // #1748: Nudm_SDM data change notification (TS 29.503 §5.2.2.5.2)
+pub mod slice_selection; // the slices of a UE (TS 23.501 §5.15.5.2.1)
 pub mod snpn; // Rel-16: SNPN authentication (TS 23.501 §5.30)
 pub mod timer;
 pub mod ue_store; // #341: the one authoritative live-UE store
@@ -431,6 +432,9 @@ struct AmfSection {
     guami: Option<Vec<GuamiYaml>>,
     tai: Option<Vec<TaiYaml>>,
     plmn_support: Option<Vec<PlmnSupportYaml>>,
+    /// #2794, TS 23.501 §5.15.5.2.1: by local policy, add every Subscribed S-NSSAI served
+    /// here to the Allowed NSSAI, not only the requested ones. Off when absent.
+    allow_all_subscribed_nssai: Option<bool>,
     security: Option<SecurityYaml>,
     sbi: Option<SbiYaml>,
     /// `amf.ngap.server[]`: the first entry is the NGAP listen address unless
@@ -1006,6 +1010,7 @@ impl AmfApp {
             ctx.num_of_plmn_support = plmns.len();
             ctx.plmn_support = plmns;
         }
+        ctx.allow_all_subscribed_nssai = amf_section.allow_all_subscribed_nssai.unwrap_or(false);
         // #2033: the emergency S-NSSAI. SST 0 is no slice (TS 23.501 §5.15.2.2), refused
         // as `plmn_support` refuses it; unset is the default S-NSSAI.
         if let Some(n) = amf_section
@@ -2491,7 +2496,8 @@ mod tests {
         };
         let path = load(
             "nextgcore-amfd-2033-emergency-snssai.yaml",
-            "amf:\n  amf_name: amf-2033\n  emergency:\n    s_nssai: { sst: 1, sd: 8243 }\n",
+            "amf:\n  amf_name: amf-2033\n  allow_all_subscribed_nssai: true\n  emergency:\n    \
+             s_nssai: { sst: 1, sd: 8243 }\n",
         );
         AmfApp::new()
             .load_config(path.to_str().expect("utf-8"))
@@ -2508,6 +2514,24 @@ mod tests {
                 sd: Some(8243)
             })
         );
+        // #2794: the local policy of the Allowed NSSAI, off when absent.
+        let policy = || {
+            context::amf_self()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .allow_all_subscribed_nssai
+        };
+        assert!(policy());
+        let path = load(
+            "nextgcore-amfd-2794-no-policy.yaml",
+            "amf:\n  amf_name: amf-2033\n",
+        );
+        AmfApp::new()
+            .load_config(path.to_str().expect("utf-8"))
+            .await
+            .expect("loads");
+        remove_fixture(&path);
+        assert!(!policy());
         let path = load(
             "nextgcore-amfd-2033-emergency-snssai-sst0.yaml",
             "amf:\n  amf_name: amf-2033\n  emergency:\n    s_nssai: { sst: 0 }\n",

@@ -506,7 +506,9 @@ pub fn direct_notification(
             nextgcore_sbi::datetime::now_epoch_secs(),
         )),
     );
-    e.insert("supi".into(), Value::from(supi));
+    if !crate::context::is_pei(supi) {
+        e.insert("supi".into(), Value::from(supi));
+    }
     e.insert("pduSeId".into(), Value::from(psi));
     Some(serde_json::json!({
         "notifId": corre.unwrap_or_default(),

@@ -22,9 +22,11 @@
 use crate::analytics::{NfLoadSample, NfProfileMeta};
 use crate::context::{NrfStatusSubscription, NwdafContext};
 use crate::notification_dispatcher::parse_notify_uri;
+use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::send_bad_request;
-use serde_json::Value;
+use serde_json::{Map, Value};
+use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
 /// #1421: the NRF's notification carries no OAuth2 bearer (TS 33.501 §13.4.1),
@@ -221,6 +223,7 @@ pub async fn subscribe_nf_status(ctx: &Arc<RwLock<NwdafContext>>) {
                         guard.set_nrf_status_subscription(Some(sub));
                     }
                     tokens().activate(&token, retire_at(previous_validity));
+                    read_nf_instances(ctx, &client, base_path.trim_end_matches('/')).await;
                 }
                 None => {
                     tokens().abandon(&token);
@@ -242,6 +245,130 @@ pub async fn subscribe_nf_status(ctx: &Arc<RwLock<NwdafContext>>) {
             log::warn!("NRF NFStatusSubscribe failed: {e} — will retry")
         }
     }
+}
+
+/// How long the shutdown waits for the NRF to delete the subscription (#2895).
+const UNSUBSCRIBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Delete the subscription at the NRF and stop the collector: NFStatusUnSubscribe, TS 29.510
+/// §5.2.2.7 (#2895). When it fails, the subscription ends with its validity time.
+pub async fn unsubscribe_nf_status(ctx: &Arc<RwLock<NwdafContext>>) {
+    let held = ctx.read().ok().and_then(|g| g.disarm_nrf_collector());
+    let Some((config, subscription)) = held else {
+        return;
+    };
+    let base = parse_notify_uri(&config.nrf_uri).map(|(_, _, base)| base);
+    let client = crate::notification_dispatcher::nrf_client(&config.nrf_uri);
+    let (Some(base), Some(client)) = (base, client) else {
+        return;
+    };
+    let path = format!(
+        "{}/nnrf-nfm/v1/subscriptions/{}",
+        base.trim_end_matches('/'),
+        subscription.subscription_id
+    );
+    match tokio::time::timeout(UNSUBSCRIBE_TIMEOUT, client.delete(&path)).await {
+        Ok(Ok(answer)) if (200..300).contains(&answer.status) => {
+            log::info!("NRF NFStatusUnSubscribe done")
+        }
+        Ok(Ok(answer)) => log::warn!("NRF NFStatusUnSubscribe: status {}", answer.status),
+        Ok(Err(e)) => log::warn!("NRF NFStatusUnSubscribe failed: {e}"),
+        Err(_) => log::warn!("NRF NFStatusUnSubscribe: no answer in time"),
+    }
+}
+
+/// The NF instances the NRF notified of while their profiles are read (#2894).
+#[derive(Debug, Default)]
+pub struct NrfReads(std::sync::Mutex<(u32, HashSet<String>)>);
+
+impl NrfReads {
+    fn held(&self) -> std::sync::MutexGuard<'_, (u32, HashSet<String>)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn begin(&self) {
+        self.held().0 += 1;
+    }
+
+    fn end(&self) {
+        let mut held = self.held();
+        held.0 = held.0.saturating_sub(1);
+        if held.0 == 0 {
+            held.1.clear();
+        }
+    }
+
+    fn note(&self, nf_instance_id: &str) {
+        let mut held = self.held();
+        if held.0 > 0 {
+            held.1.insert(nf_instance_id.to_string());
+        }
+    }
+
+    fn noted(&self, nf_instance_id: &str) -> bool {
+        self.held().1.contains(nf_instance_id)
+    }
+}
+
+/// #2894: read the profiles of the NF instances that are registered. The NRF notifies of
+/// changes only, so an NF with a constant load would stay unknown. Done after each
+/// subscribe: what was missed before it is found here.
+async fn read_nf_instances(ctx: &Arc<RwLock<NwdafContext>>, client: &SbiClient, base: &str) {
+    if let Ok(guard) = ctx.read() {
+        guard.nrf_reads.begin();
+    }
+    let list = get_json(client, &format!("{base}/nnrf-nfm/v1/nf-instances")).await;
+    let list = list.ok().flatten();
+    let links = list.as_ref().and_then(|l| l["_links"]["item"].as_array());
+    if links.is_none() {
+        log::warn!("NRF: the list of NF instances could not be read");
+    }
+    let mut read = 0;
+    for link in links.into_iter().flatten() {
+        // The ID only: the request goes to the NRF that was configured.
+        let id = link["href"].as_str().and_then(|h| h.rsplit('/').next());
+        let Some(id) = id.and_then(|id| uuid::Uuid::parse_str(id).ok()) else {
+            continue;
+        };
+        let id = id.to_string();
+        let path = format!("{base}/nnrf-nfm/v1/nf-instances/{id}");
+        let Ok(profile) = get_json(client, &path).await else {
+            log::warn!("NRF: the NF instances could not all be read");
+            break;
+        };
+        let meta = profile.as_ref().and_then(Value::as_object);
+        let (Some(meta), Ok(guard)) = (meta.and_then(profile_meta), ctx.read()) else {
+            continue;
+        };
+        read += usize::from(seed_nf_instance(&guard, &id, meta));
+    }
+    if let Ok(guard) = ctx.read() {
+        guard.nrf_reads.end();
+    }
+    log::info!("NRF: {read} NF instance(s) read");
+}
+
+/// The JSON of a 200; `Err` when the NRF did not answer.
+async fn get_json(client: &SbiClient, path: &str) -> Result<Option<Value>, ()> {
+    let answer = client.get(path).await.map_err(|_| ())?;
+    let content = answer.http.content.filter(|_| answer.status == 200);
+    Ok(content.and_then(|c| serde_json::from_str(&c).ok()))
+}
+
+/// Take a profile that was read, unless a notification about the NF came meanwhile: that
+/// one is newer.
+fn seed_nf_instance(ctx: &NwdafContext, id: &str, meta: NfProfileMeta) -> bool {
+    let mut engine = ctx.lock_engine();
+    if ctx.nrf_reads.noted(id) {
+        return false;
+    }
+    if let Some(load) = meta.last_load {
+        let load = f64::from(load) / 100.0;
+        engine.ingest_nf_load(NfLoadSample::now(&meta.nf_type, id, load, 0.0, 0));
+        ctx.note_load_sample();
+    }
+    engine.upsert_nf_meta(id, meta);
+    true
 }
 
 /// When a replaced subscription's token stops working (#2093): when that
@@ -303,11 +430,13 @@ pub async fn maybe_renew_nrf_subscription(ctx: &Arc<RwLock<NwdafContext>>) {
 struct ParsedNfStatusNotification {
     event: NfStatusEvent,
     nf_instance_id: String,
-    /// From `nfProfile` when present: (nfType, nfStatus, load).
-    profile: Option<(String, String, Option<u8>)>,
+    /// From `nfProfile` when present.
+    profile: Option<NfProfileMeta>,
     /// The effective new `/load` from `profileChanges` (add/replace), and
     /// whether a `/load` remove was seen.
     load_change: Option<LoadChange>,
+    /// The new `/nfStatus` from `profileChanges` (#2889).
+    status_change: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,6 +457,37 @@ enum LoadChange {
 /// Extract a 0..=100 load from a JSON number, rejecting out-of-range values.
 fn parse_load(v: &Value) -> Option<u8> {
     v.as_u64().filter(|&n| n <= 100).map(|n| n as u8)
+}
+
+/// The S-NSSAIs an `nfProfile` names, for all PLMNs and for each.
+fn profile_snssais(profile: &Map<String, Value>) -> Vec<crate::context::SNssai> {
+    let list = |v: Option<&Value>| v.and_then(Value::as_array).cloned().unwrap_or_default();
+    let per_plmn = list(profile.get("perPlmnSnssaiList"));
+    let mut all = list(profile.get("sNssais"));
+    all.extend(per_plmn.iter().flat_map(|p| list(p.get("sNssaiList"))));
+    all.iter()
+        .filter_map(crate::sbi_handler::parse_snssai)
+        .collect()
+}
+
+/// What is kept of an NF profile; `None` without its `nfType` or `nfStatus`.
+fn profile_meta(profile: &Map<String, Value>) -> Option<NfProfileMeta> {
+    let text = |name: &str| {
+        let value = profile.get(name)?.as_str()?;
+        (!value.is_empty()).then(|| value.to_string())
+    };
+    let sets = profile.get("nfSetIdList").and_then(Value::as_array);
+    Some(NfProfileMeta {
+        nf_type: text("nfType")?,
+        nf_status: text("nfStatus")?,
+        last_load: profile.get("load").and_then(parse_load),
+        nf_set_ids: sets
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str().map(String::from))
+            .collect(),
+        snssais: profile_snssais(profile),
+    })
 }
 
 /// Parse and validate a `NotificationData` body. Mandatory-IE violations and
@@ -390,24 +550,13 @@ fn parse_notification_data(
 
     let profile = match data.get("nfProfile") {
         Some(Value::Object(p)) => {
-            let nf_type = p
-                .get("nfType")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let nf_status = p
-                .get("nfStatus")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if nf_type.is_empty() || nf_status.is_empty() {
+            let Some(meta) = profile_meta(p) else {
                 return Err((
                     "nfProfile must carry nfType and nfStatus".to_string(),
                     "MANDATORY_IE_MISSING",
                 ));
-            }
-            let load = p.get("load").and_then(parse_load);
-            Some((nf_type, nf_status, load))
+            };
+            Some(meta)
         }
         Some(_) => {
             return Err((
@@ -441,9 +590,14 @@ fn parse_notification_data(
     // Walk profileChanges for `/load` items (TS 29.510 ChangeItem: op, path,
     // newValue). Later items win. A malformed newValue on /load fails closed.
     let mut load_change = None;
+    let mut status_change = None;
     if let Some(changes) = profile_changes {
         for item in changes {
             let path = item.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if path == "/nfStatus" {
+                let status = item.get("newValue").and_then(Value::as_str);
+                status_change = status.map(String::from).or(status_change);
+            }
             if path != "/load" {
                 continue;
             }
@@ -469,6 +623,7 @@ fn parse_notification_data(
         nf_instance_id,
         profile,
         load_change,
+        status_change,
     })
 }
 
@@ -479,26 +634,25 @@ fn parse_notification_data(
 fn ingest_notification(ctx: &NwdafContext, parsed: &ParsedNfStatusNotification) {
     let mut engine = ctx.lock_engine();
     let id = parsed.nf_instance_id.as_str();
+    ctx.nrf_reads.note(id);
 
     match parsed.event {
         NfStatusEvent::Deregistered => {
             log::debug!("NFStatusNotify: NF_DEREGISTERED {id} — dropping samples");
             engine.remove_nf_instance(id);
+            ctx.forget_instance_levels(id);
             return;
         }
         NfStatusEvent::Registered | NfStatusEvent::ProfileChanged => {}
     }
 
     // Update the cached profile metadata from nfProfile when present.
-    if let Some((nf_type, nf_status, load)) = &parsed.profile {
-        engine.upsert_nf_meta(
-            id,
-            NfProfileMeta {
-                nf_type: nf_type.clone(),
-                nf_status: nf_status.clone(),
-                last_load: *load,
-            },
-        );
+    if let Some(meta) = &parsed.profile {
+        engine.upsert_nf_meta(id, meta.clone());
+    } else if let (Some(status), Some(meta)) = (&parsed.status_change, engine.nf_meta(id)) {
+        let mut updated = meta.clone();
+        updated.nf_status = status.clone();
+        engine.upsert_nf_meta(id, updated);
     }
 
     // Determine the effective new load: profileChanges `/load` wins over the
@@ -513,7 +667,7 @@ fn ingest_notification(ctx: &NwdafContext, parsed: &ParsedNfStatusNotification) 
             }
             None
         }
-        None => parsed.profile.as_ref().and_then(|(_, _, load)| *load),
+        None => parsed.profile.as_ref().and_then(|meta| meta.last_load),
     };
 
     if let Some(load) = effective_load {
@@ -534,6 +688,7 @@ fn ingest_notification(ctx: &NwdafContext, parsed: &ParsedNfStatusNotification) 
             0.0,
             0,
         ));
+        ctx.note_load_sample();
     }
 }
 
@@ -665,7 +820,10 @@ mod tests {
             .expect("valid JSON body")
     }
 
+    /// NF_LOAD at this moment: the average is the latest load, the peak too.
     fn nf_load_infos(ctx: &Arc<RwLock<NwdafContext>>, instance: &str) -> Vec<Value> {
+        use crate::analytics::{ObservationWindow, TargetPeriod};
+        let now = chrono::Utc::now().timestamp() as u64;
         let guard = ctx.read().unwrap();
         let engine = guard.lock_engine();
         let infos = compute_event_infos(
@@ -674,7 +832,9 @@ mod tests {
             &EventInfoFilter {
                 nf_instance_ids: vec![instance.to_string()],
                 nf_types: Vec::new(),
-                ..Default::default()
+                nf_set_ids: Vec::new(),
+                snssais: Vec::new(),
+                period: Some(TargetPeriod::Statistics(ObservationWindow::new(now, now))),
             },
         );
         infos.as_array().cloned().unwrap_or_default()
@@ -914,6 +1074,10 @@ mod tests {
             async move {
                 let body: Value =
                     serde_json::from_str(req.http.content.as_deref().unwrap_or("{}")).unwrap();
+                // #2894: the read of the NF instances that follows has no body.
+                if req.http.content.is_none() {
+                    return SbiResponse::with_status(404);
+                }
                 let n = {
                     let mut seen = sink.lock().unwrap();
                     seen.push(body);
@@ -1043,9 +1207,7 @@ mod tests {
             204
         );
         let infos = nf_load_infos(&ctx, "smf-g21-chg");
-        // Samples [40, 80] → average 60.
-        assert_eq!(infos[0]["nfLoadLevelAverage"].as_u64(), Some(60));
-        assert_eq!(infos[0]["nfLoadLevelpeak"].as_u64(), Some(80));
+        assert_eq!(infos[0]["nfLoadLevelAverage"].as_u64(), Some(80));
 
         // add op is also accepted (TS 29.510 ChangeItem).
         let add = json!({
@@ -1062,8 +1224,7 @@ mod tests {
             204
         );
         let infos = nf_load_infos(&ctx, "smf-g21-chg");
-        // Samples [40, 80, 90] → average 70.
-        assert_eq!(infos[0]["nfLoadLevelAverage"].as_u64(), Some(70));
+        assert_eq!(infos[0]["nfLoadLevelAverage"].as_u64(), Some(90));
     }
 
     /// `/load` remove clears the cached load without fabricating a sample;

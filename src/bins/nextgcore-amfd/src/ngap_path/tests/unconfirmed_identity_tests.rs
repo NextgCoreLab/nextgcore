@@ -1112,7 +1112,7 @@ async fn a_transferred_context_is_handed_back_unless_its_subscriber_authenticate
                 rig.server
                     .ue_auth_state
                     .with_mut(id, |s| s.authenticated_as(&supi_of(900_026)));
-                rig.server.commit_context_transfer(id);
+                rig.server.commit_context_transfer(id, Vec::new());
             }
             _ => {
                 let mut ue = UeNasContext::new(id, 55, ASSOC, false);
@@ -1583,7 +1583,7 @@ async fn a_context_that_changes_when_its_connection_ends_does_not_move() {
         let context = s.clone();
         s.reauth_rollback = Some(Box::new(ReauthRollback {
             context,
-            had_emergency_context: false,
+            emergency: None,
             requested_capability_id: None,
             authenticated: true,
         }));

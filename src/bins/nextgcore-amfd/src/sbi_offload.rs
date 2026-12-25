@@ -84,7 +84,7 @@ pub(crate) enum SbiOutcome {
     RacsAssigned {
         tac: String,
         capability: Vec<u8>,
-        result: Result<Vec<u8>, String>,
+        result: Result<Vec<u8>, crate::racs::AssignError>,
     },
     /// #774: one ReleaseSMContext of a superseded registration has reported back
     /// (whatever its result), for the barrier with this id.
@@ -662,6 +662,17 @@ impl SbiOffload {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         panic!("off-task SBI work did not finish within 10 s");
+    }
+
+    /// Tests: nothing is spawned or queued, and no outcome waits. Unlike
+    /// `in_flight() == 0`, this is not true of an exchange that has not taken its
+    /// permit yet because its task has not run.
+    #[cfg(test)]
+    pub(crate) fn is_settled(&self) -> bool {
+        self.spawned.load(std::sync::atomic::Ordering::Acquire) == 0
+            && self.keys.is_empty()
+            && self.ready.is_empty()
+            && self.rx.is_empty()
     }
 
     fn key_done(&mut self, job: u64) {

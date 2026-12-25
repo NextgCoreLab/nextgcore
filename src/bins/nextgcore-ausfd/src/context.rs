@@ -33,32 +33,6 @@ pub enum AuthResult {
     AuthenticationOngoing,
 }
 
-/// Authentication event data
-#[derive(Debug, Clone, Default)]
-pub struct AuthEvent {
-    /// Resource URI for auth event
-    pub resource_uri: Option<String>,
-    /// Client for auth event
-    pub client_id: Option<u64>,
-}
-
-impl AuthEvent {
-    /// Create a new auth event
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Clear the auth event
-    pub fn clear(&mut self) {
-        self.resource_uri = None;
-    }
-
-    /// Store a resource URI
-    pub fn store(&mut self, resource_uri: &str) {
-        self.resource_uri = Some(resource_uri.to_string());
-    }
-}
-
 /// AUSF UE context
 #[derive(Clone)]
 pub struct AusfUe {
@@ -80,8 +54,8 @@ pub struct AusfUe {
     pub serving_network_name: Option<String>,
     /// Authentication type
     pub auth_type: AuthType,
-    /// Authentication event
-    pub auth_event: AuthEvent,
+    /// Its result as the UDM is told it, once it has one
+    pub report: Option<Arc<crate::udm_report::AuthReport>>,
     /// Authentication result
     pub auth_result: AuthResult,
     /// RAND value (16 bytes)
@@ -120,7 +94,7 @@ impl std::fmt::Debug for AusfUe {
         d.field("supi", &self.supi);
         d.field("serving_network_name", &self.serving_network_name);
         d.field("auth_type", &self.auth_type);
-        d.field("auth_event", &self.auth_event);
+        d.field("report", &self.report);
         d.field("auth_result", &self.auth_result);
         d.field("rand", &"<redacted>");
         d.field("xres_star", &"<redacted>");
@@ -155,7 +129,7 @@ impl AusfUe {
             supi: None,
             serving_network_name: None,
             auth_type: AuthType::default(),
-            auth_event: AuthEvent::new(),
+            report: None,
             auth_result: AuthResult::default(),
             rand: [0u8; 16],
             xres_star: [0u8; 16],
@@ -169,16 +143,6 @@ impl AusfUe {
             snpn_nid: None,
             for_udm: Default::default(),
         }
-    }
-
-    /// Clear auth event
-    pub fn auth_event_clear(&mut self) {
-        self.auth_event.clear();
-    }
-
-    /// Store auth event resource URI
-    pub fn auth_event_store(&mut self, resource_uri: &str) {
-        self.auth_event.store(resource_uri);
     }
 
     /// Calculate HXRES* from RAND and XRES*
@@ -358,6 +322,8 @@ pub struct SorUpuAnchor {
 struct AnchorAuth {
     ctx_id: Arc<str>,
     owner: Option<String>,
+    /// For a DELETE after the authentication has ended (#2645)
+    report: Option<Arc<crate::udm_report::AuthReport>>,
 }
 
 impl SorUpuAnchor {
@@ -528,6 +494,12 @@ pub struct Finished {
     /// Whether this call stored the result. `false`: it had one already, and
     /// that one stands.
     pub first: bool,
+}
+
+/// An authentication that was removed ([`AusfContext::auth_delete`]).
+pub struct Deleted {
+    /// Its result as the UDM was told it, if it had one
+    pub report: Option<Arc<crate::udm_report::AuthReport>>,
 }
 
 impl AuthTable {
@@ -731,15 +703,11 @@ impl AnchorStore {
         self.anchors.get(self.by_ctx.get(ctx_id)?)?.auth.as_ref()
     }
 
-    /// Forget which authentication the KAUSF is from; the KAUSF stays.
-    fn forget_auth(&mut self, ctx_id: &str) -> bool {
-        let Some(supi) = self.by_ctx.remove(ctx_id) else {
-            return false;
-        };
-        if let Some(anchor) = self.anchors.get_mut(&supi) {
-            anchor.auth = None;
-        }
-        true
+    /// Forget which authentication the KAUSF is from, and return it; the KAUSF
+    /// stays.
+    fn forget_auth(&mut self, ctx_id: &str) -> Option<AnchorAuth> {
+        let supi = self.by_ctx.remove(ctx_id)?;
+        self.anchors.get_mut(&supi)?.auth.take()
     }
 }
 
@@ -785,6 +753,8 @@ pub struct AusfContext {
     limits: AusfLimits,
     /// `ausf.disaster_roaming`: whether disaster roaming is served (#2651)
     disaster_roaming: bool,
+    /// `ausf.serving_networks` (#2650)
+    serving_networks: Vec<crate::nausf_handler::Network>,
     /// Context initialized flag
     initialized: AtomicBool,
 }
@@ -800,6 +770,7 @@ impl AusfContext {
                 ..AusfLimits::default()
             },
             disaster_roaming: false,
+            serving_networks: Vec::new(),
             initialized: AtomicBool::new(false),
         }
     }
@@ -811,6 +782,16 @@ impl AusfContext {
 
     pub fn set_disaster_roaming(&mut self, allowed: bool) {
         self.disaster_roaming = allowed;
+    }
+
+    /// The serving networks an authentication may name when nothing tells the
+    /// network of the AMF. Empty: any.
+    pub fn serving_networks(&self) -> &[crate::nausf_handler::Network] {
+        &self.serving_networks
+    }
+
+    pub fn set_serving_networks(&mut self, networks: Vec<crate::nausf_handler::Network>) {
+        self.serving_networks = networks;
     }
 
     /// Initialize the AUSF context
@@ -979,20 +960,20 @@ impl AusfContext {
             });
         }
         table.take(id);
+        let mut ue = ue.clone();
+        ue.report = crate::udm_report::AuthReport::of(&ue);
         table.put(id, ue.clone(), now, true);
         if ue.auth_result == AuthResult::AuthenticationSuccess {
             if let (Some(supi), Ok(mut anchors)) = (&ue.supi, self.anchors.write()) {
                 let auth = AnchorAuth {
                     ctx_id: ue.ctx_id.as_str().into(),
                     owner: ue.owner.clone(),
+                    report: ue.report.clone(),
                 };
                 anchors.store(supi, &ue.kausf, Some(auth), self.limits.max_kausf);
             }
         }
-        Some(Finished {
-            ue: ue.clone(),
-            first: true,
-        })
+        Some(Finished { ue, first: true })
     }
 
     /// Remove the authentications that have ended; how many.
@@ -1015,21 +996,24 @@ impl AusfContext {
     }
 
     /// Delete authentication `ctx_id`, its keys wiped. The KAUSF stays the
-    /// SUPI's latest (TS 33.501 §6.14.1). Whether there was one.
-    pub fn auth_delete(&self, ctx_id: &str) -> bool {
-        let Ok(mut table) = self.auths.write() else {
-            return false;
-        };
+    /// SUPI's latest (TS 33.501 §6.14.1). `None`: there was none.
+    pub fn auth_delete(&self, ctx_id: &str) -> Option<Deleted> {
+        let mut table = self.auths.write().ok()?;
         let live = table.live(ctx_id, &self.limits, Instant::now()).is_some();
-        if let Some(id) = table.by_ctx.get(ctx_id).copied() {
-            table.take(id);
-        }
+        let id = table.by_ctx.get(ctx_id).copied();
+        let ue = id.and_then(|id| table.take(id)).filter(|_| live);
         let recorded = self
             .anchors
             .write()
-            .map(|mut anchors| anchors.forget_auth(ctx_id))
-            .unwrap_or(false);
-        live || recorded
+            .ok()
+            .and_then(|mut anchors| anchors.forget_auth(ctx_id));
+        if ue.is_none() && recorded.is_none() {
+            return None;
+        }
+        let report = ue
+            .and_then(|ue| ue.report.clone())
+            .or_else(|| recorded.and_then(|auth| auth.report));
+        Some(Deleted { report })
     }
 
     /// What is held for `supi` now.
@@ -1378,7 +1362,7 @@ mod tests {
         let found = ctx.ue_find_by_suci("suci-0-001-01-0000-0-0-0000000001");
         assert!(found.is_some());
 
-        assert!(ctx.auth_delete(&ue.ctx_id));
+        assert!(ctx.auth_delete(&ue.ctx_id).is_some());
         assert_eq!(ctx.ue_count(), 0);
     }
 
@@ -1453,7 +1437,7 @@ mod tests {
         let ue = succeed(&ctx, supi, 0x5a, Instant::now());
 
         // Auth-context teardown (§6.1.4.1a) — the UE context goes away...
-        assert!(ctx.auth_delete(&ue.ctx_id));
+        assert!(ctx.auth_delete(&ue.ctx_id).is_some());
         assert!(ctx.ue_find_by_supi(supi).is_none(), "UE ctx must be gone");
 
         // ...but the SoR/UPU anchor is retained (§6.14.1).
@@ -1624,21 +1608,6 @@ mod tests {
         let expected: HashSet<u16> = (1..=(THREADS * PER_THREAD) as u16).collect();
         assert_eq!(unique, expected, "counters must be gapless 0x0001..=N");
         assert!(!unique.contains(&0), "0x0000 must never be handed out");
-    }
-
-    #[test]
-    fn test_auth_event() {
-        let mut ue = AusfUe::new("suci-test");
-        assert!(ue.auth_event.resource_uri.is_none());
-
-        ue.auth_event_store("http://example.com/auth-events/1");
-        assert_eq!(
-            ue.auth_event.resource_uri,
-            Some("http://example.com/auth-events/1".to_string())
-        );
-
-        ue.auth_event_clear();
-        assert!(ue.auth_event.resource_uri.is_none());
     }
 
     // ========================================================================
@@ -2094,9 +2063,9 @@ mod tests {
         let ue = succeed(&ctx, "imsi-1", 1, ended);
         assert!(ctx.ue_find_by_ctx_id(&ue.ctx_id).is_none(), "ended");
         assert_eq!(ctx.auth_owner(&ue.ctx_id), Some(Some("amf-a".to_string())));
-        assert!(ctx.auth_delete(&ue.ctx_id));
+        assert!(ctx.auth_delete(&ue.ctx_id).is_some());
         assert_eq!(ctx.auth_owner(&ue.ctx_id), None);
-        assert!(!ctx.auth_delete(&ue.ctx_id));
+        assert!(ctx.auth_delete(&ue.ctx_id).is_none());
         assert_eq!(ctx.anchor_lookup_kausf("imsi-1"), Some([1; 32]));
 
         let replaced = succeed(&ctx, "imsi-1", 2, ended);
