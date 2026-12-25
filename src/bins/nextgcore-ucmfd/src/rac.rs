@@ -200,6 +200,46 @@ fn parse_eps(cap: &[u8]) -> Result<Parsed, RacError> {
     })
 }
 
+/// The containers of a TS 38.331 `UE-CapabilityRAT-ContainerList` (§6.3.3), the
+/// type of `racsParam5Gs` (TS 29.122 §5.16.2.1.4). Octets that do not encode
+/// back to themselves are another type that happened to decode.
+fn parse_list_5gs(octets: &[u8]) -> Result<Vec<(Rat, Vec<u8>)>, RacError> {
+    const WHAT: RacError = RacError::Undecodable("TS 38.331 UE-CapabilityRAT-ContainerList");
+    let list: n::UE_CapabilityRAT_ContainerList = nr::decode(octets).map_err(|_| WHAT)?;
+    if nr::encode(&list).ok().as_deref() != Some(octets) {
+        return Err(WHAT);
+    }
+    Ok(list
+        .0
+        .into_iter()
+        .filter_map(|c| Rat::from_nr(c.rat_type.0).map(|r| (r, c.ue_capability_rat_container.0)))
+        .collect())
+}
+
+/// [`parse_list_5gs`] for `racsParamEps`: TS 36.331 §6.3.6.
+fn parse_list_eps(octets: &[u8]) -> Result<Vec<(Rat, Vec<u8>)>, RacError> {
+    const WHAT: RacError = RacError::Undecodable("TS 36.331 UE-CapabilityRAT-ContainerList");
+    let list: l::UE_CapabilityRAT_ContainerList = lte::decode(octets).map_err(|_| WHAT)?;
+    if lte::encode(&list).ok().as_deref() != Some(octets) {
+        return Err(WHAT);
+    }
+    Ok(list
+        .0
+        .into_iter()
+        .filter_map(|c| Rat::from_lte(c.rat_type.0).map(|r| (r, c.ue_capability_rat_container.0)))
+        .collect())
+}
+
+/// Whether two parsed capabilities hold the same containers, in any order.
+fn same(a: Result<Parsed, RacError>, b: Result<Parsed, RacError>) -> Result<bool, RacError> {
+    let sorted = |p: Parsed| {
+        let mut c = p.containers;
+        c.sort_by_key(|(r, _)| r.to_nr());
+        c
+    };
+    Ok(sorted(a?) == sorted(b?))
+}
+
 fn build_5gs(containers: &[(Rat, Vec<u8>)]) -> Result<Vec<u8>, RacError> {
     let list = n::UE_CapabilityRAT_ContainerList(
         containers
@@ -429,6 +469,58 @@ pub fn transcode_eps_to_5gs(cap_eps: &[u8]) -> Result<Vec<u8>, RacError> {
     guarded("an EPS-format capability", || {
         transcode_eps_to_5gs_unguarded(cap_eps)
     })
+}
+
+/// The 5GS form (NGAP UE Radio Capability) of a provisioned `racsParam5Gs`, a
+/// TS 38.331 `UE-CapabilityRAT-ContainerList`.
+pub fn wrap_list_5gs(list: &[u8]) -> Result<Vec<u8>, RacError> {
+    guarded(
+        "a provisioned 5GS container list",
+        || match parse_list_5gs(list)? {
+            c if c.is_empty() => Err(RacError::NoTranscodableRat),
+            c => build_5gs(&c),
+        },
+    )
+}
+
+/// The EPS form (S1AP UE Radio Capability) of a provisioned `racsParamEps`, a
+/// TS 36.331 `UE-CapabilityRAT-ContainerList`.
+pub fn wrap_list_eps(list: &[u8]) -> Result<Vec<u8>, RacError> {
+    guarded(
+        "a provisioned EPS container list",
+        || match parse_list_eps(list)? {
+            c if c.is_empty() => Err(RacError::NoTranscodableRat),
+            c => build_eps(&c),
+        },
+    )
+}
+
+/// Whether `cap` is a 5GS-format capability.
+pub fn is_5gs(cap: &[u8]) -> bool {
+    guarded("a 5GS-format capability", || parse_5gs(cap)).is_ok()
+}
+
+/// Whether `cap` is an EPS-format capability.
+pub fn is_eps(cap: &[u8]) -> bool {
+    guarded("an EPS-format capability", || parse_eps(cap)).is_ok()
+}
+
+/// Whether two 5GS-format capabilities hold the same RAT containers.
+pub fn same_containers_5gs(a: &[u8], b: &[u8]) -> bool {
+    guarded("5GS-format capabilities", || {
+        same(parse_5gs(a), parse_5gs(b))
+    })
+    .unwrap_or(false)
+}
+
+/// Whether two EPS-format capabilities hold the same RAT containers. What
+/// surrounds them (the RRC transaction identifier, the paging information)
+/// differs between a message of a UE and one built from a container list.
+pub fn same_containers_eps(a: &[u8], b: &[u8]) -> bool {
+    guarded("EPS-format capabilities", || {
+        same(parse_eps(a), parse_eps(b))
+    })
+    .unwrap_or(false)
 }
 
 /// The 5GS UE Radio Capability for Paging (NGAP `UERadioCapabilityForPaging`, APER)

@@ -792,78 +792,28 @@ pub fn build_am_policy_update(
 
 // --- #92: the Npcf_UEPolicyControl update/terminate notification leg ---------
 
-/// Build a TS 29.525 §4.2.4 `PolicyUpdate` for a UE-policy association.
+/// Ask the consumer of a UE-policy association to end it (TS 29.525 §4.2.4.3):
+/// `POST {notificationUri}/terminate` with a TerminationNotification, whose
+/// `resourceUri` and `cause` (a PolicyAssociationReleaseCause) are mandatory
+/// (Table 5.6.2.6-1). The consumer then deletes the association.
 ///
-/// Shaped exactly like [`build_am_policy_update`] (TS 29.507 §4.2.4.2), because
-/// TS 29.525 §4.2.4 models the same idea for UE policy and inventing a second
-/// convention for it in the same daemon is how the two drift. `resourceUri` names
-/// the association, which is what lets a consumer holding several correlate the
-/// notification; `triggers` is `nullable` with `minItems: 1`, so an EMPTY list is
-/// OMITTED rather than sent as `[]` — an empty array is not a valid value there,
-/// and sending one claims "no triggers" while meaning "we never populated this".
-pub fn build_ue_policy_update(pol_asso_id: &str, triggers: &[String]) -> serde_json::Value {
-    let mut body = serde_json::Map::new();
-    body.insert(
-        "resourceUri".to_string(),
-        serde_json::json!(pcf_resource_uri(&format!(
-            "/npcf-ue-policy-control/v1/policies/{pol_asso_id}"
-        ))),
-    );
-    if !triggers.is_empty() {
-        body.insert("triggers".to_string(), serde_json::json!(triggers));
-    }
-    serde_json::Value::Object(body)
-}
-
-/// POST a `PolicyUpdate` to a UE-policy association's stored `notificationUri`
-/// (#92, TS 29.525 §4.2.4: `POST {notificationUri}/update`).
-///
-/// This leg did not exist: `handle_ue_policy_update` applied the update, answered
-/// 200, and told the AMF nothing — so a PCF-initiated policy change was invisible
-/// to the consumer, and an interop partner's AMF could not learn of it at all.
-/// Delivered RELIABLY (retried, then to alternates, TS 29.500 §6.10) through the
-/// same `deliver_notification` the AM/SM legs use.
-///
-/// Returns false when the association is gone or no runtime is available to spawn
-/// the POST; the caller logs rather than failing the update, because the state
-/// change has already been applied and refusing it afterwards would leave the PCF
-/// and the consumer disagreeing in the other direction.
-pub fn pcf_send_ue_policy_update_notify(pol_asso_id: &str) -> bool {
-    let Some(assoc) = crate::ue_policy::ue_policy_find(pol_asso_id) else {
-        log::warn!("[{pol_asso_id}] UE policy notify: association gone; nothing to notify");
-        return false;
-    };
-    if assoc.notification_uri.is_empty() {
-        log::warn!("[{pol_asso_id}] UE policy notify: no notification URI stored");
-        return false;
-    }
-    let body = build_ue_policy_update(pol_asso_id, &assoc.triggers);
-    spawn_notification(assoc.notification_uri, "/update", body, "UE policy update")
-}
-
-/// POST a terminate notification to a UE-policy association's stored
-/// `notificationUri` (#92, TS 29.525 §4.2.4: `POST {notificationUri}/terminate`).
-///
-/// TS 29.525 §4.2.4 models termination as the PCF asking the consumer to release
-/// the association. The alternative — the PCF just dropping its own state — is what
-/// happened before #92, and is why an AMF could hold an association the PCF had
-/// forgotten: every subsequent update on it got a 404 with nothing saying why.
-///
-/// Takes the URI and triggers as arguments rather than reading the store, because
-/// the delete path removes the association BEFORE notifying (it must: the removal
-/// is what stops the T3501 loop), so a store read here would always miss.
+/// Only for an end the PCF wants. A consumer's own Update or Delete is answered in its
+/// response and sends nothing here (#2859).
 pub fn pcf_send_ue_policy_terminate_notify(
     pol_asso_id: &str,
     notification_uri: &str,
-    triggers: &[String],
+    cause: &str,
 ) -> bool {
     if notification_uri.is_empty() {
         log::warn!("[{pol_asso_id}] UE policy terminate notify: no notification URI stored");
         return false;
     }
-    // Same `PolicyUpdate`-shaped body as the update leg: §4.2.4 gives termination
-    // no distinct body, and the suffix is what distinguishes the two operations.
-    let body = build_ue_policy_update(pol_asso_id, triggers);
+    let body = serde_json::json!({
+        "resourceUri": pcf_resource_uri(&format!(
+            "/npcf-ue-policy-control/v1/policies/{pol_asso_id}"
+        )),
+        "cause": cause,
+    });
     spawn_notification(
         notification_uri.to_string(),
         "/terminate",

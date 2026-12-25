@@ -484,6 +484,8 @@ struct AmPolicyAssociation {
 struct Admission {
     am_data: crate::sbi_path::AmDataResponse,
     admitted: crate::nsac::Admitted,
+    /// Of the UE context another AMF transferred.
+    sessions: Option<context_transfer::SessionTakeover>,
 }
 
 impl Completed {
@@ -531,12 +533,14 @@ async fn complete_at_peers(
     mut ue: Box<UeNasContext>,
     supi: String,
     udm: Option<(String, u16)>,
+    emergency_dnn: String,
     deadline: Instant,
 ) -> Completed {
     let mut done = Completed::nothing(supi);
     done.access_type = nsac_access_type(ue.amf_ue.access_type);
     if Instant::now() < deadline {
-        done.outcome = make_completion_calls(&mut done, &mut ue, udm, deadline.into()).await;
+        done.outcome =
+            make_completion_calls(&mut done, &mut ue, udm, &emergency_dnn, deadline.into()).await;
     }
     done
 }
@@ -545,6 +549,7 @@ async fn make_completion_calls(
     done: &mut Completed,
     ue: &mut UeNasContext,
     udm: Option<(String, u16)>,
+    emergency_dnn: &str,
     until: tokio::time::Instant,
 ) -> std::result::Result<Admission, GmmCause> {
     let supi = done.supi.clone();
@@ -555,6 +560,7 @@ async fn make_completion_calls(
     let (serving_mcc, serving_mnc) = plmn_mcc_mnc_strings(&ue.amf_ue.nr_tai.plmn_id);
     let (guami_plmn, own_amf_id) = own_guami(&ue.amf_ue);
     let guami = uecm_guami(&guami_plmn, &own_amf_id);
+    let served = guami.clone();
     let udm = match udm {
         Some(udm) => udm,
         None => endpoint(until, crate::sbi_path::SbiServiceType::NudmUecm).await,
@@ -627,7 +633,30 @@ async fn make_completion_calls(
 
     let admitted =
         select_slices(&ue.amf_ue, &supi, &am_data.nssai, until, &mut done.slices).await?;
-    Ok(Admission { am_data, admitted })
+
+    // The sessions of a UE that comes from another AMF, on the slices it has now.
+    let allowed: Vec<SNssai> = done
+        .slices
+        .allowed
+        .iter()
+        .filter(|s| !admitted.rejected.contains(s))
+        .cloned()
+        .collect();
+    let serving = context_transfer::ServingAmf {
+        instance: amf_instance_id(),
+        guami: serde_json::json!({
+            "plmnId": { "mcc": served.mcc, "mnc": served.mnc },
+            "amfId": served.amf_id,
+        }),
+        serving_network: serde_json::json!({ "mcc": serving_mcc, "mnc": serving_mnc }),
+    };
+    let sessions =
+        context_transfer::take_over_sessions(ue, &allowed, emergency_dnn, &serving, until).await;
+    Ok(Admission {
+        am_data,
+        admitted,
+        sessions,
+    })
 }
 
 /// Select the slices of the registration, or registration update, of `ue`, whose record names
@@ -953,11 +982,14 @@ impl NgapServer {
             },
         );
         let udm = self.pinned_udm();
+        let emergency_dnn = self.emergency.emergency_dnn().to_string();
         self.begin_step(
             amf_ue_ngap_id,
             StepKind::Completion,
             move |deadline| async move {
-                StepResult::Completion(Box::new(complete_at_peers(copy, supi, udm, deadline).await))
+                StepResult::Completion(Box::new(
+                    complete_at_peers(copy, supi, udm, emergency_dnn, deadline).await,
+                ))
             },
         );
     }
@@ -1060,7 +1092,11 @@ impl NgapServer {
                 self.end_am_policy_association(&supi, old, old_pcf.unwrap_or(pcf));
             }
         }
-        let Admission { am_data, admitted } = admission;
+        let Admission {
+            am_data,
+            admitted,
+            sessions,
+        } = admission;
         state.amf_ue.allowed_nssai = slices.allowed;
         state.amf_ue.rejected_nssai = slices.rejected_in_area;
         state.amf_ue.rejected_nssai_in_plmn = slices.rejected_in_plmn;
@@ -1139,6 +1175,10 @@ impl NgapServer {
         state.amf_ue.next_guti.amf_pointer = own_amf_id.pointer;
 
         self.ue_auth_state.insert(amf_ue_ngap_id, state);
+        match sessions {
+            Some(sessions) => self.adopt_sessions(amf_ue_ngap_id, sessions),
+            None => self.commit_context_transfer(amf_ue_ngap_id, Vec::new()),
+        }
         self.send_registration_accept(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
             .await
     }

@@ -1,0 +1,14 @@
+# What each case of verify-nsacf must print, line by line, as extended regular expressions.
+amf-change a=ok b=ok a_leaves=ok
+amf-change other_ue=ALL_SLICE_FAILED b_leaves=ok then=ok
+restart ue=ok session=ok
+restart ue=ALL_SLICE_FAILED session=ALL_SLICE_FAILED whole_sst=ok
+restart ue=ALL_SLICE_FAILED session=ALL_SLICE_FAILED whole_sst=ok
+restart leaves=ok then=ok
+two-legs both=ok wifi_ends=ok other=ALL_SLICE_FAILED last_ends=ok then=ok
+move limit=204 first=ok second=ok
+move to_full=ALL_SLICE_FAILED away=ok then=ok
+one-access first=ok full=ALL_SLICE_FAILED wifi=ok wifi_ends=ok still_full=ALL_SLICE_FAILED
+one-access session=ok session_full=ALL_SLICE_FAILED session_wifi=ok
+one-access per_access=ALL_SLICE_FAILED other=ok
+new-limit at_first=DEACTIVE to_5=204/ACTIVE to_4=204/none to_100=204/DEACTIVE

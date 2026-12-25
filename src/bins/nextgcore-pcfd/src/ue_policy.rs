@@ -278,8 +278,8 @@ pub struct UePolicyAssociation {
     /// UE policy section code assigned to the delivered section (Table
     /// D.6.2.1). Monotonic per association; the first section is `1`.
     pub upsc: u16,
-    /// Source PLMN (mcc, mnc) used to build the D.6.2 sublist; taken from the
-    /// PolicyAssociationRequest `servingPlmn`/`guami` when present.
+    /// The PLMN (mcc, mnc) that names the UE policy sections: the home PLMN of
+    /// the subscriber ([`crate::home_plmn`], #2855).
     pub plmn: Option<(String, String)>,
     /// The URSP rules assembled for this association (the pcfd model; encoded
     /// to wire via [`build_manage_ue_policy_command`]).
@@ -299,9 +299,12 @@ pub struct UePolicyAssociation {
     /// the FIRST one, which is what the existing COMPLETE correlation uses; this is
     /// the whole set, so a multi-section delivery is not misreported as one section.
     pub delivered_upscs: Vec<u16>,
-    /// The request triggers the consumer last said it observes (TS 29.525
-    /// §5.6.2.4). Defaults to `["UE_POLICY"]`, which is what the create answers with
-    /// and what an update omitting the member means (#91).
+    /// What the command in flight does to each section (#2840), taken over into
+    /// [`SectionRecord`] when the UE answers.
+    pub command: Vec<SectionChange>,
+    /// The request triggers the PCF subscribes to (TS 29.525 §5.6.2.2 / §5.6.2.5
+    /// `triggers`). What a consumer reports it observed (§5.6.2.4) does not change
+    /// them (#2858).
     pub triggers: Vec<String>,
     /// The UPSIs the UE reported as already installed, from the UE STATE INDICATION
     /// in its Registration Request's UE policy container, as `(mcc, mnc, upsc)`
@@ -339,7 +342,8 @@ pub struct UePolicyAssociation {
     /// leaving the AMF pushing CM-state reports at a PCF that no longer cares.
     pub connectivity_subscription_id: Option<String>,
     /// Which delivery procedure is current (#1261 review): bumped by every
-    /// [`ue_policy_set_delivery`]. A T3501 loop or a delivery task that belongs
+    /// [`ue_policy_set_delivery`] and every [`ue_policy_park_pending_delivery`],
+    /// which stops T3501 (#2861). A T3501 loop or a delivery task that belongs
     /// to an earlier one stops when it sees a newer value, so it neither
     /// retransmits a superseded MANAGE UE POLICY COMMAND nor fails the
     /// association while the newer delivery is in flight.
@@ -541,6 +545,7 @@ pub fn ue_policy_add(supi: &str, notification_uri: &str, supp_feat: &str) -> UeP
         rules: Vec::new(),
         delivery_state: DeliveryState::Pending,
         delivered_upscs: Vec::new(),
+        command: Vec::new(),
         triggers: vec!["UE_POLICY".to_string()],
         reported_upsis: Vec::new(),
         n1n2_subscription_id: None,
@@ -600,6 +605,7 @@ pub fn ue_policy_set_delivery(
         a.plmn = plmn;
         a.rules = rules;
         a.delivery_state = DeliveryState::Pending;
+        a.command = Vec::new();
         a.delivery_generation += 1;
         a.delivery_generation
     };
@@ -618,10 +624,14 @@ pub fn ue_policy_delivery_is_current(pol_asso_id: &str, generation: u64) -> bool
 /// cancelled association (E4 risk note: "must not outlive association
 /// deletion").
 pub fn ue_policy_update_delivery_state(pol_asso_id: &str, state: DeliveryState) {
+    let concluded = state != DeliveryState::Pending;
     if let Ok(mut m) = ue_policy_store().lock() {
         if let Some(a) = m.get_mut(pol_asso_id) {
             a.delivery_state = state;
         }
+    }
+    if concluded {
+        ue_policy_drop_parked_delivery(pol_asso_id);
     }
 }
 
@@ -650,7 +660,8 @@ pub fn ue_policy_set_subscription_id(pol_asso_id: &str, subscription_id: &str) {
 
 /// Mark an association `Delivered` and record `upsc` as the installed UPSI
 /// (TS 24.501 D.2.1.3), set on a MANAGE UE POLICY COMPLETE with the matching
-/// PTI. No-op if the association was deleted meanwhile.
+/// PTI. No-op if the association was deleted meanwhile. The UE executed every
+/// instruction of the command, so its sections are known from here on (#2840).
 pub fn ue_policy_mark_delivered(pol_asso_id: &str, upsc: u16) {
     if let Ok(mut m) = ue_policy_store().lock() {
         if let Some(a) = m.get_mut(pol_asso_id) {
@@ -658,6 +669,8 @@ pub fn ue_policy_mark_delivered(pol_asso_id: &str, upsc: u16) {
             a.installed_upsc = Some(upsc);
         }
     }
+    record_command_result(pol_asso_id, &[]);
+    ue_policy_drop_parked_delivery(pol_asso_id);
 }
 
 // --- Wave-6 E4: URSP delivery command builder (TS 24.501 Annex D / 24.526) ---
@@ -715,10 +728,18 @@ pub fn alloc_pti() -> u8 {
 // --- Wave-6 E6: T3501 retransmission + delivery-result correlation ----------
 
 /// Maximum number of MANAGE UE POLICY COMMAND retransmissions on T3501 expiry.
-/// TS 24.501 D.2.1.5 abnormal case: on the FIRST T3501 expiry the PCF
-/// retransmits the SAME command (same PTI) and restarts T3501; on the SECOND
-/// expiry it aborts the procedure. So exactly ONE retransmission.
-pub const UE_POLICY_MAX_RETRANSMISSIONS: u8 = 1;
+/// TS 24.501 §D.2.1.5 a): the retransmission of the SAME command (same PTI) "is
+/// repeated four times, i.e. on the fifth expiry of timer T3501, the PCF shall
+/// abort the procedure" (#2856).
+pub const UE_POLICY_MAX_RETRANSMISSIONS: u8 = 4;
+
+/// The waits before the attempts that follow a failure nothing will report the end
+/// of (#2860): the UDR read of a delivery, and a UE that is away when the AMF took
+/// no subscription to its return. `t3501` times 1, 2, 4, 8 and 16: about a quarter
+/// of an hour in all with the default timer.
+pub fn retry_delays(t3501: std::time::Duration) -> [std::time::Duration; 5] {
+    [1, 2, 4, 8, 16].map(|n| t3501 * n)
+}
 
 /// T3501 default duration (TS 24.501 D.7). Env-tunable via `PCF_T3501_SECS`
 /// (seconds); defaults to 30s. A zero/invalid value falls back to the default.
@@ -744,13 +765,13 @@ pub fn t3501_duration_from(value: Option<&str>) -> std::time::Duration {
 pub enum T3501Expiry {
     /// Retransmit the SAME MANAGE UE POLICY COMMAND (same PTI) and restart T3501.
     Retransmit,
-    /// Abort: no COMPLETE after the single retransmission → mark delivery Failed.
+    /// Abort: no COMPLETE after the last retransmission → mark delivery Failed.
     Abort,
 }
 
 /// Decide the T3501 expiry action. `retransmissions_done` counts retransmits
 /// already sent (0 on the first expiry). `Retransmit` while below the cap,
-/// `Abort` once the single retransmission was already sent.
+/// `Abort` once the last one was sent.
 pub fn t3501_on_expiry(retransmissions_done: u8) -> T3501Expiry {
     if retransmissions_done < UE_POLICY_MAX_RETRANSMISSIONS {
         T3501Expiry::Retransmit
@@ -760,8 +781,9 @@ pub fn t3501_on_expiry(retransmissions_done: u8) -> T3501Expiry {
 }
 
 /// Drive the T3501 retransmission loop for one association (Wave-6 E6). On each
-/// expiry, if the association is still `Pending` it retransmits the command
-/// exactly once (via `resend`), then on the next expiry aborts to `Failed`. It
+/// expiry, if the association is still `Pending` it retransmits the command (via
+/// `resend`), up to [`UE_POLICY_MAX_RETRANSMISSIONS`] times, then on the next
+/// expiry aborts to `Failed`. It
 /// stops immediately once the state leaves `Pending` (a COMPLETE flipped it to
 /// `Delivered`, a REJECT to `Failed`) or the association was deleted — i.e. a
 /// COMPLETE "stops T3501".
@@ -807,11 +829,10 @@ pub async fn run_t3501<F, Fut>(
                     );
                     ue_policy_update_delivery_state(
                         pol_asso_id,
-                        DeliveryState::Failed(
-                            "T3501 expired: no MANAGE UE POLICY COMPLETE after one \
-                             retransmission (TS 24.501 D.2.1.5)"
-                                .to_string(),
-                        ),
+                        DeliveryState::Failed(format!(
+                            "T3501 expired: no MANAGE UE POLICY COMPLETE after \
+                             {UE_POLICY_MAX_RETRANSMISSIONS} retransmissions (TS 24.501 D.2.1.5)"
+                        )),
                     );
                     return;
                 }
@@ -909,6 +930,14 @@ pub fn apply_ue_policy_ul_container(pol_asso_id: &str, container: &[u8]) -> UePo
                 };
             }
             let cause = summarize_reject_result(&reject.result);
+            // §D.2.1.4: an instruction the result does not name was executed.
+            let failed: Vec<u16> = reject
+                .result
+                .subresults
+                .iter()
+                .flat_map(|sub| sub.results.iter().map(|r| r.upsc))
+                .collect();
+            record_command_result(pol_asso_id, &failed);
             log::warn!(
                 "[{pol_asso_id}] UE policy REJECTED (PTI={:#04x}): {cause}",
                 reject.pti
@@ -987,15 +1016,6 @@ pub fn ue_policy_set_notification_uri(pol_asso_id: &str, uri: &str) {
     if let Ok(mut m) = ue_policy_store().lock() {
         if let Some(a) = m.get_mut(pol_asso_id) {
             a.notification_uri = uri.to_string();
-        }
-    }
-}
-
-/// Record the request triggers the consumer says it observes (#91).
-pub fn ue_policy_set_triggers(pol_asso_id: &str, triggers: Vec<String>) {
-    if let Ok(mut m) = ue_policy_store().lock() {
-        if let Some(a) = m.get_mut(pol_asso_id) {
-            a.triggers = triggers;
         }
     }
 }
@@ -1115,6 +1135,8 @@ pub fn is_ue_unreachable_failure(error: &str) -> bool {
 struct ParkedDelivery {
     supi: String,
     pdu: Vec<u8>,
+    /// The delivery generation it was parked as.
+    generation: u64,
 }
 
 /// Deliveries parked awaiting the UE's return to CM-CONNECTED, keyed by
@@ -1132,25 +1154,74 @@ fn parked_delivery_store() -> &'static Mutex<HashMap<String, ParkedDelivery>> {
 
 /// Park a delivery for retry when the UE becomes reachable (#92).
 ///
-/// No-op once the association is gone: a cancelled association must not be
+/// No-op (`None`) once the association is gone: a cancelled association must not be
 /// resurrected by a retry, the same cancel-on-delete rule every setter here
 /// follows. The association's `delivery_state` is deliberately LEFT at `Pending` —
 /// a delivery awaiting reachability has not concluded, and marking it `Failed`
 /// (the pre-#92 behaviour) is the defect.
-pub fn ue_policy_park_pending_delivery(pol_asso_id: &str, supi: &str, pdu: Vec<u8>) {
+///
+/// It starts a new delivery generation, which it returns, so the T3501 of the
+/// transfer that did not reach the UE stops (TS 24.501 §D.2.1.4: "Upon receipt of
+/// the notification from the AMF that the UE is not reachable, the PCF shall stop
+/// the T3501", #2861).
+pub fn ue_policy_park_pending_delivery(pol_asso_id: &str, supi: &str, pdu: Vec<u8>) -> Option<u64> {
+    let generation = {
+        let mut m = ue_policy_store().lock().ok()?;
+        let Some(a) = m.get_mut(pol_asso_id) else {
+            log::debug!(
+                "[{pol_asso_id}] UE policy: not parking a delivery for a deleted association"
+            );
+            return None;
+        };
+        a.delivery_generation += 1;
+        a.delivery_generation
+    };
+    ue_policy_drop_parked_delivery(pol_asso_id);
+    parked_delivery_store().lock().ok()?.insert(
+        pol_asso_id.to_string(),
+        ParkedDelivery {
+            supi: supi.to_string(),
+            pdu,
+            generation,
+        },
+    );
+    Some(generation)
+}
+
+/// The commands handed to the AMF and not yet answered by the UE (#2861), keyed by
+/// association id: the bytes to park when the AMF reports that it did not reach the
+/// UE. Apart from [`parked_delivery_store`], whose entries wait for the UE.
+fn in_flight_store() -> &'static Mutex<HashMap<String, (String, Vec<u8>)>> {
+    static STORE: OnceLock<Mutex<HashMap<String, (String, Vec<u8>)>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record that `pdu` is being transferred. No-op once the association is gone.
+pub fn ue_policy_set_in_flight(pol_asso_id: &str, supi: &str, pdu: &[u8]) {
     if ue_policy_find(pol_asso_id).is_none() {
-        log::debug!("[{pol_asso_id}] UE policy: not parking a delivery for a deleted association");
         return;
     }
-    if let Ok(mut m) = parked_delivery_store().lock() {
-        m.insert(
-            pol_asso_id.to_string(),
-            ParkedDelivery {
-                supi: supi.to_string(),
-                pdu,
-            },
-        );
+    if let Ok(mut m) = in_flight_store().lock() {
+        m.insert(pol_asso_id.to_string(), (supi.to_string(), pdu.to_vec()));
     }
+}
+
+/// Take the command in flight for `pol_asso_id`: `(supi, pdu)`. `None` when the UE
+/// has answered, or the command is parked already.
+pub fn ue_policy_take_in_flight(pol_asso_id: &str) -> Option<(String, Vec<u8>)> {
+    in_flight_store().lock().ok()?.remove(pol_asso_id)
+}
+
+/// Whether an `N1N2MsgTxfrFailureNotification` cause (TS 29.518
+/// N1N2MessageTransferCause) says that the UE could not be reached, so that the
+/// command waits for its return (#2861). Another cause leaves T3501 running.
+pub fn is_ue_unreachable_cause(cause: &str) -> bool {
+    matches!(
+        cause,
+        "UE_NOT_RESPONDING"
+            | "UE_NOT_REACHABLE_FOR_SESSION"
+            | "REJECTION_DUE_TO_PAGING_RESTRICTION"
+    )
 }
 
 /// Take (remove) the delivery parked for `pol_asso_id`, or `None` when there is
@@ -1159,9 +1230,12 @@ pub fn ue_policy_park_pending_delivery(pol_asso_id: &str, supi: &str, pdu: Vec<u
 /// transfer, which is an ordinary pairing — retry ONCE, not twice. A second
 /// transfer with the same PTI is a duplicate command (D.2.1.6), and the UE's single
 /// COMPLETE would leave one of them apparently unanswered.
-pub fn ue_policy_take_pending_delivery(pol_asso_id: &str) -> Option<(String, Vec<u8>)> {
+///
+/// Returns `(supi, pdu, generation)`, the last as [`ue_policy_park_pending_delivery`]
+/// gave it.
+pub fn ue_policy_take_pending_delivery(pol_asso_id: &str) -> Option<(String, Vec<u8>, u64)> {
     let parked = parked_delivery_store().lock().ok()?.remove(pol_asso_id)?;
-    Some((parked.supi, parked.pdu))
+    Some((parked.supi, parked.pdu, parked.generation))
 }
 
 /// Whether a delivery is currently parked awaiting reachability (#92). Lets a test
@@ -1173,11 +1247,14 @@ pub fn ue_policy_has_parked_delivery(pol_asso_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Drop any parked delivery for an association (#92) — called from the delete leg,
-/// so a deleted association leaves no PDU behind for a late AMF notification to
-/// resend to a UE the PCF no longer has policy for.
+/// Drop any parked or in-flight command of an association (#92) — when it is
+/// deleted, its delivery has concluded or a newer one replaces it — so no late AMF
+/// notification sends it again.
 pub fn ue_policy_drop_parked_delivery(pol_asso_id: &str) {
     if let Ok(mut m) = parked_delivery_store().lock() {
+        m.remove(pol_asso_id);
+    }
+    if let Ok(mut m) = in_flight_store().lock() {
         m.remove(pol_asso_id);
     }
 }
@@ -1193,55 +1270,148 @@ pub fn ue_policy_set_connectivity_subscription_id(pol_asso_id: &str, subscriptio
     }
 }
 
-/// Record which section UPSCs a delivery actually carried (#91). No-op once the
-/// association is gone.
-pub fn ue_policy_set_delivered_upscs(pol_asso_id: &str, upscs: Vec<u16>) {
-    if let Ok(mut m) = ue_policy_store().lock() {
-        if let Some(a) = m.get_mut(pol_asso_id) {
-            a.delivered_upscs = upscs;
-        }
-    }
-}
-
 /// Record the UPSIs a UE reported as installed. No-op once the association is gone,
-/// like every other setter here.
+/// like every other setter here. The list is complete, so a section it does not name
+/// is no longer at the UE.
 pub fn ue_policy_set_reported_upsis(pol_asso_id: &str, upsis: Vec<(String, String, u16)>) {
-    if let Ok(mut m) = ue_policy_store().lock() {
-        if let Some(a) = m.get_mut(pol_asso_id) {
-            a.reported_upsis = upsis;
-        }
-    }
+    let supi = {
+        let Ok(mut m) = ue_policy_store().lock() else {
+            return;
+        };
+        let Some(a) = m.get_mut(pol_asso_id) else {
+            return;
+        };
+        a.reported_upsis = upsis.clone();
+        a.supi.clone()
+    };
+    with_section_record(&supi, |record| {
+        let known = std::mem::take(record);
+        *record = upsis
+            .into_iter()
+            .map(|upsi| {
+                let content = known.get(&upsi).copied().flatten();
+                (upsi, content)
+            })
+            .collect();
+    });
 }
 
-/// The UPSCs the UE reported installed FOR THIS PLMN, which is the set a delta must
-/// skip. UPSCs reported for another PLMN are deliberately not counted: they name
-/// different content.
-pub fn installed_upscs_for_plmn(pol_asso_id: &str, mcc: &str, mnc: &str) -> Vec<u16> {
-    let Ok(m) = ue_policy_store().lock() else {
-        return Vec::new();
+/// A digest of the contents of one UE policy section.
+pub type SectionContent = u64;
+
+/// What a command does to one section (#2840): writes `content`, or deletes the
+/// section (`None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SectionChange {
+    pub upsc: u16,
+    pub content: Option<SectionContent>,
+}
+
+/// The sections a UE holds, by UPSI `(mcc, mnc, upsc)` (#2840). `None`: the section
+/// is there, but with contents this PCF does not know: it did not send them, or the
+/// UE has not answered the command that did.
+pub type SectionRecord = std::collections::BTreeMap<(String, String, u16), Option<SectionContent>>;
+
+/// The [`SectionRecord`] of each subscriber. It outlives the association, because
+/// the UE keeps its sections over a deregistration (TS 24.501 §D.2.1.2) and reports
+/// only their codes. In memory only: after a restart the contents are unknown and
+/// the next delivery is a full one.
+fn section_records() -> &'static Mutex<HashMap<String, SectionRecord>> {
+    static STORE: OnceLock<Mutex<HashMap<String, SectionRecord>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn with_section_record<T>(supi: &str, change: impl FnOnce(&mut SectionRecord) -> T) -> T {
+    let mut records = section_records().lock().unwrap_or_else(|e| e.into_inner());
+    let record = records.entry(supi.to_string()).or_default();
+    let out = change(record);
+    if record.is_empty() {
+        records.remove(supi);
+    }
+    out
+}
+
+/// The sections of PLMN `mcc`-`mnc` the UE of `pol_asso_id` holds (#2840), each with
+/// its contents when they are known for sure: this PCF wrote them, the UE confirmed
+/// them, and it has reported the section in this association. UPSCs of another PLMN
+/// name different content and are not among them.
+pub fn ue_policy_held_sections(
+    pol_asso_id: &str,
+    mcc: &str,
+    mnc: &str,
+) -> std::collections::BTreeMap<u16, Option<SectionContent>> {
+    let Some(assoc) = ue_policy_find(pol_asso_id) else {
+        return Default::default();
     };
-    let Some(a) = m.get(pol_asso_id) else {
-        return Vec::new();
+    with_section_record(&assoc.supi, |record| {
+        record
+            .iter()
+            .filter(|((m, n, _), _)| m == mcc && n == mnc)
+            .map(|(upsi, content)| {
+                let reported = assoc.reported_upsis.contains(upsi);
+                (upsi.2, content.filter(|_| reported))
+            })
+            .collect()
+    })
+}
+
+/// Record the command about to be sent. Until the UE answers, what its sections
+/// hold is not known.
+pub fn ue_policy_set_command(pol_asso_id: &str, command: Vec<SectionChange>) {
+    let (supi, plmn) = {
+        let Ok(mut m) = ue_policy_store().lock() else {
+            return;
+        };
+        let Some(a) = m.get_mut(pol_asso_id) else {
+            return;
+        };
+        a.delivered_upscs = command
+            .iter()
+            .filter(|c| c.content.is_some())
+            .map(|c| c.upsc)
+            .collect();
+        a.command = command.clone();
+        (a.supi.clone(), a.plmn.clone())
     };
-    a.reported_upsis
-        .iter()
-        .filter(|(rm, rn, _)| rm == mcc && rn == mnc)
-        .map(|(_, _, upsc)| *upsc)
-        .collect()
+    let Some((mcc, mnc)) = plmn else { return };
+    with_section_record(&supi, |record| {
+        for change in &command {
+            record.insert((mcc.clone(), mnc.clone(), change.upsc), None);
+        }
+    });
+}
+
+/// Take over what the UE did with the command in flight; `failed` are the sections
+/// whose instruction it did not execute, which stay unknown.
+fn record_command_result(pol_asso_id: &str, failed: &[u16]) {
+    let Some(assoc) = ue_policy_find(pol_asso_id) else {
+        return;
+    };
+    let Some((mcc, mnc)) = assoc.plmn else { return };
+    with_section_record(&assoc.supi, |record| {
+        for change in assoc.command.iter().filter(|c| !failed.contains(&c.upsc)) {
+            let upsi = (mcc.clone(), mnc.clone(), change.upsc);
+            match change.content {
+                Some(content) => record.insert(upsi, Some(content)),
+                None => record.remove(&upsi),
+            };
+        }
+    });
 }
 
 /// Decode a base64 `uePolReq` from a PolicyAssociation(Update)Request and, when it is
 /// a UE STATE INDICATION, record the reported UPSIs on the association (#91).
 ///
-/// Returns how many UPSIs were recorded. A `uePolReq` that is not base64, or not a UPDP
+/// Returns how many UPSIs were recorded, `None` when it is no such message. An empty
+/// list is a report too: the UE holds no section. A `uePolReq` that is not base64, or not a UPDP
 /// message, or a UPDP message of some other type, records nothing and says why -- the
 /// association create must not fail on it, since TS 29.525 makes the member optional
 /// and a malformed one is the consumer's mistake, not a reason to refuse policy.
-pub fn ingest_ue_policy_request(pol_asso_id: &str, ue_pol_req_b64: &str) -> usize {
+pub fn ingest_ue_policy_request(pol_asso_id: &str, ue_pol_req_b64: &str) -> Option<usize> {
     use base64::Engine as _;
     let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(ue_pol_req_b64) else {
         log::warn!("[{pol_asso_id}] uePolReq is not valid base64; ignoring");
-        return 0;
+        return None;
     };
     match nas_updp::peek_message_type(&bytes) {
         Ok(nas_updp::UPDP_MSG_UE_STATE_INDICATION) => {}
@@ -1250,26 +1420,26 @@ pub fn ingest_ue_policy_request(pol_asso_id: &str, ue_pol_req_b64: &str) -> usiz
                 "[{pol_asso_id}] uePolReq carries UPDP message type {other:#04x}, not a UE \
                  STATE INDICATION; no UPSI list to record"
             );
-            return 0;
+            return None;
         }
         Err(e) => {
             log::warn!("[{pol_asso_id}] uePolReq is not a decodable UPDP message ({e}); ignoring");
-            return 0;
+            return None;
         }
     }
     let Ok(indication) = nas_updp::UeStateIndication::decode(&bytes) else {
         log::warn!("[{pol_asso_id}] uePolReq UE STATE INDICATION did not decode; ignoring");
-        return 0;
+        return None;
     };
     let reported = flatten_upsi_list(&indication.upsi_list);
     log::info!(
         "[{pol_asso_id}] uePolReq: UE reports {} installed UPSI(s) {reported:?}; the next \
-         delivery will be a delta",
+         delivery leaves out what it is known to have",
         reported.len()
     );
     let n = reported.len();
     ue_policy_set_reported_upsis(pol_asso_id, reported);
-    n
+    Some(n)
 }
 
 /// Summarize a decoded D.6.3 UE policy section management result into a
@@ -1574,20 +1744,29 @@ pub fn build_manage_ue_policy_command_sections(
     rules: &[UrspRule],
     max_part_contents: usize,
 ) -> Result<(Vec<u8>, Vec<u16>), String> {
-    build_manage_ue_policy_delta(pti, first_upsc, mcc, mnc, rules, max_part_contents, &[])?
-        .ok_or_else(|| "no sections to deliver".to_string())
+    let (pdu, changes) = build_manage_ue_policy_delta(
+        pti,
+        first_upsc,
+        mcc,
+        mnc,
+        rules,
+        max_part_contents,
+        &Default::default(),
+    )?
+    .ok_or_else(|| "no sections to deliver".to_string())?;
+    Ok((pdu, changes.into_iter().map(|c| c.upsc).collect()))
 }
 
-/// The same partitioning, minus the sections the UE already reports installed (#91,
-/// TS 24.501 §5.5.1.2.2 / TS 29.525 §4.2.2.2.1).
+/// The same partitioning, as the change from what the UE holds (#91, #2840, TS 23.503
+/// §6.1.2.2.2). `held` is [`ue_policy_held_sections`]:
 ///
-/// `installed_upscs` comes from the UE's UPSI list in a UE STATE INDICATION. A section
-/// whose UPSC the UE already holds is OMITTED: that is the delta the PSI list exists to
-/// make possible, and re-pushing an installed section is the behaviour #91 describes as
-/// the PCF "only ever pushing a full, statically-built policy".
+/// - a section it holds with the same contents is left out. The code alone does not
+///   tell: the operator may have changed the rules since;
+/// - a section it holds and the policy no longer has is deleted, by an instruction
+///   without contents (TS 24.501 §D.2.1.2 c).
 ///
-/// `Ok(None)` means every section is already installed, so there is nothing to send at
-/// all. Distinguished from `Ok(Some(..))` rather than returned as an empty PDU, because
+/// Returns the PDU and what it does to each section. `Ok(None)` means that the UE has
+/// the policy, so there is nothing to send at all. Distinguished from `Ok(Some(..))` rather than returned as an empty PDU, because
 /// a MANAGE UE POLICY COMMAND whose sublist has no instructions is not a conformant
 /// message (D.6.2.3 requires at least one) and would also start a T3501 the UE has no
 /// reason to answer.
@@ -1598,8 +1777,8 @@ pub fn build_manage_ue_policy_delta(
     mnc: &str,
     rules: &[UrspRule],
     max_part_contents: usize,
-    installed_upscs: &[u16],
-) -> Result<Option<(Vec<u8>, Vec<u16>)>, String> {
+    held: &std::collections::BTreeMap<u16, Option<SectionContent>>,
+) -> Result<Option<(Vec<u8>, Vec<SectionChange>)>, String> {
     if rules.is_empty() {
         return Err("no URSP rules to deliver".into());
     }
@@ -1643,7 +1822,8 @@ pub fn build_manage_ue_policy_delta(
 
     let plmn_id = parse_plmn(mcc, mnc)?;
     let mut instructions = Vec::with_capacity(groups.len());
-    let mut upscs = Vec::with_capacity(groups.len());
+    let mut changes = Vec::with_capacity(groups.len());
+    let mut policy = Vec::with_capacity(groups.len());
     for (i, group) in groups.iter().enumerate() {
         // A distinct UPSC per section, which is what makes them separately
         // installable, separately confirmable and separately deletable (D.2.1.3).
@@ -1655,19 +1835,34 @@ pub fn build_manage_ue_policy_delta(
         let upsc = first_upsc
             .checked_add(u16::try_from(i).map_err(|_| "too many UE policy sections")?)
             .ok_or("UE policy section codes would wrap past 65535")?;
-        if installed_upscs.contains(&upsc) {
+        policy.push(upsc);
+        let part = nas_updp::UePolicyPart::ursp(group).map_err(|e| e.to_string())?;
+        let content = section_content(&part);
+        if held.get(&upsc) == Some(&Some(content)) {
             log::info!(
-                "UE policy: section UPSC={upsc} is already installed at the UE; omitted from \
-                 the delta"
+                "UE policy: the UE has section UPSC={upsc} with the same contents; left out"
             );
             continue;
         }
-        let part = nas_updp::UePolicyPart::ursp(group).map_err(|e| e.to_string())?;
         instructions.push(nas_updp::Instruction {
             upsc,
             parts: vec![part],
         });
-        upscs.push(upsc);
+        changes.push(SectionChange {
+            upsc,
+            content: Some(content),
+        });
+    }
+    for upsc in held.keys().filter(|upsc| !policy.contains(upsc)) {
+        log::info!("UE policy: section UPSC={upsc} is no longer in the policy; deleted");
+        instructions.push(nas_updp::Instruction {
+            upsc: *upsc,
+            parts: Vec::new(),
+        });
+        changes.push(SectionChange {
+            upsc: *upsc,
+            content: None,
+        });
     }
 
     if instructions.is_empty() {
@@ -1683,7 +1878,15 @@ pub fn build_manage_ue_policy_delta(
     let pdu = nas_updp::ManageUePolicyCommand { pti, list }
         .encode()
         .map_err(|e| e.to_string())?;
-    Ok(Some((pdu, upscs)))
+    Ok(Some((pdu, changes)))
+}
+
+/// The [`SectionContent`] of a section with this one part.
+fn section_content(part: &nas_updp::UePolicyPart) -> SectionContent {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut digest = std::collections::hash_map::DefaultHasher::new();
+    part.contents.hash(&mut digest);
+    digest.finish()
 }
 
 /// [`build_manage_ue_policy_command_sections`] against the spec's own section bound,
@@ -2491,52 +2694,131 @@ mod tests {
 
         // And the PLMN filter is a filter: a UPSC reported for 001-01 is not installed
         // for 002-02.
-        assert_eq!(installed_upscs_for_plmn(&id, "001", "01"), vec![1, 7]);
-        assert!(installed_upscs_for_plmn(&id, "002", "02").is_empty());
+        assert_eq!(held_codes(&id, "001", "01"), vec![1, 7]);
+        assert!(held_codes(&id, "002", "02").is_empty());
     }
 
-    /// #91 criterion 3: with the UE's installed list known, only the MISSING sections
-    /// are scheduled -- and when none are missing, nothing is sent at all.
+    /// The codes of the sections the PCF knows the UE to hold in one PLMN.
+    fn held_codes(id: &str, mcc: &str, mnc: &str) -> Vec<u16> {
+        ue_policy_held_sections(id, mcc, mnc).into_keys().collect()
+    }
+
+    /// #91 criterion 3, #2840: a section is left out only when the UE holds the same
+    /// contents, and one the policy no longer has is deleted.
     #[test]
-    fn the_delta_omits_sections_the_ue_already_has() {
-        // Two rules, forced into two sections by a tiny part limit.
+    fn the_delta_compares_contents_and_deletes_what_is_gone_2840() {
+        use std::collections::BTreeMap;
         let rules = two_rule_set();
-        let (_, all) =
-            build_manage_ue_policy_command_sections(0x80, 1, "001", "01", &rules, ONE_RULE_FITS)
-                .expect("two sections");
+        let delta = |rules: &[UrspRule], held: BTreeMap<u16, Option<SectionContent>>| {
+            build_manage_ue_policy_delta(0x80, 1, "001", "01", rules, ONE_RULE_FITS, &held)
+                .expect("delta builds")
+        };
+        let (_, all) = delta(&rules, BTreeMap::new()).expect("a full delivery");
+        let [first, second] = all[..] else {
+            panic!("the fixture must really produce two sections: {all:?}")
+        };
+        assert_eq!((first.upsc, second.upsc), (1, 2));
+
+        // The first is the same at the UE: only the second goes out, under its code.
+        let (_, changes) =
+            delta(&rules, BTreeMap::from([(1, first.content)])).expect("one section missing");
+        assert_eq!(changes, vec![second]);
+
+        // Both are the same: nothing to send.
+        let both = BTreeMap::from([(1, first.content), (2, second.content)]);
+        assert!(delta(&rules, both.clone()).is_none());
+
+        // The same codes with contents that are not known, or another's: sent.
+        let (_, changes) = delta(&rules, BTreeMap::from([(1, None), (2, first.content)]))
+            .expect("the code alone does not tell");
+        assert_eq!(changes, vec![first, second]);
+
+        // The policy has shrunk to its first rule: the second section is deleted, by an
+        // instruction without contents.
+        let (pdu, changes) = delta(&rules[..1], both).expect("a deletion");
         assert_eq!(
-            all,
-            vec![1, 2],
-            "the fixture must really produce two sections"
+            changes,
+            vec![SectionChange {
+                upsc: 2,
+                content: None
+            }]
         );
+        let command = nas_updp::ManageUePolicyCommand::decode(&pdu).expect("decodes");
+        let instructions = &command.list.sublists[0].instructions;
+        assert_eq!(instructions.len(), 1);
+        assert_eq!(instructions[0].upsc, 2);
+        assert!(instructions[0].parts.is_empty());
+    }
 
-        // The UE has section 1 → only section 2 is delivered, and it keeps the code 2
-        // rather than being renumbered to 1.
-        let (_, delta) =
-            build_manage_ue_policy_delta(0x80, 1, "001", "01", &rules, ONE_RULE_FITS, &[1])
-                .expect("delta builds")
-                .expect("one section still missing");
-        assert_eq!(
-            delta,
-            vec![2],
-            "a delivered section must keep its code when a neighbour is skipped, or the \
-             UE's reported UPSI would come to mean different content"
+    /// #2840: what a UE holds is known from its answers and its reports, over the
+    /// associations of the subscriber.
+    #[test]
+    fn the_record_of_the_sections_follows_the_ue_2840() {
+        let supi = "imsi-001010000028401";
+        let plmn = || Some(("001".to_string(), "01".to_string()));
+        let written = |upsc, content| SectionChange {
+            upsc,
+            content: Some(content),
+        };
+        let held = |id: &str| ue_policy_held_sections(id, "001", "01");
+        let report = |id: &str, upscs: &[u16]| {
+            apply_ue_policy_ul_container(id, &ue_state_indication(0, upscs))
+        };
+        let send = |id: &str, command: Vec<SectionChange>| {
+            ue_policy_set_delivery(id, 0x85, 1, plmn(), default_wire_rules());
+            ue_policy_set_command(id, command);
+        };
+        let complete = nas_updp::ManageUePolicyComplete { pti: 0x85 }
+            .encode()
+            .expect("encodes");
+
+        let first = ue_policy_add(supi, "http://127.0.0.1:9/notify", "").pol_asso_id;
+        send(&first, vec![written(1, 11), written(2, 22)]);
+        report(&first, &[1, 2]);
+        assert_eq!(held(&first), [(1, None), (2, None)].into(), "no answer yet");
+        apply_ue_policy_ul_container(&first, &complete);
+        assert_eq!(held(&first), [(1, Some(11)), (2, Some(22))].into());
+        ue_policy_remove(&first);
+
+        // The next registration. Nothing is taken for granted before the UE reports.
+        let second = ue_policy_add(supi, "http://127.0.0.1:9/notify", "").pol_asso_id;
+        assert_eq!(held(&second), [(1, None), (2, None)].into());
+        report(&second, &[1, 2]);
+        assert_eq!(held(&second), [(1, Some(11)), (2, Some(22))].into());
+
+        // A reject names the instructions that failed; the others were executed.
+        send(
+            &second,
+            vec![
+                written(1, 12),
+                SectionChange {
+                    upsc: 2,
+                    content: None,
+                },
+            ],
         );
+        let reject = nas_updp::ManageUePolicyCommandReject {
+            pti: 0x85,
+            result: nas_updp::UePolicySectionManagementResult {
+                subresults: vec![nas_updp::UePolicySectionManagementSubresult {
+                    plmn_id: nextgcore_nas::common::types::PlmnId::new([0, 0, 1], [0, 1, 0xf], 2),
+                    results: vec![nas_updp::UePolicyResult {
+                        upsc: 1,
+                        failed_instruction_order: 1,
+                        cause: nas_updp::UE_POLICY_CAUSE_PROTOCOL_ERROR_UNSPECIFIED,
+                    }],
+                }],
+            },
+        }
+        .encode()
+        .expect("encodes");
+        apply_ue_policy_ul_container(&second, &reject);
+        assert_eq!(held(&second), [(1, None)].into());
 
-        // The UE has both → nothing to send.
-        assert!(
-            build_manage_ue_policy_delta(0x80, 1, "001", "01", &rules, ONE_RULE_FITS, &[1, 2])
-                .expect("delta builds")
-                .is_none(),
-            "an empty delta must be None, not a command with an empty sublist"
-        );
-
-        // The UE has a code we never assigned → full delivery.
-        let (_, delta) =
-            build_manage_ue_policy_delta(0x80, 1, "001", "01", &rules, ONE_RULE_FITS, &[99])
-                .expect("delta builds")
-                .expect("nothing was skipped");
-        assert_eq!(delta, vec![1, 2]);
+        // A report that names none: the UE has lost them.
+        report(&second, &[]);
+        assert!(held(&second).is_empty());
+        ue_policy_remove(&second);
     }
 
     /// #91 criterion 5: an over-length policy is PARTITIONED into ≥2 sections with
@@ -2721,27 +3003,29 @@ mod tests {
         let id = seed_pending_assoc(0x89);
         assert_eq!(
             ingest_ue_policy_request(&id, &b64(&ue_state_indication(0x00, &[3]))),
-            1
+            Some(1)
         );
-        assert_eq!(installed_upscs_for_plmn(&id, "001", "01"), vec![3]);
+        assert_eq!(held_codes(&id, "001", "01"), vec![3]);
 
         // Not base64 → 0, and the previously recorded baseline is untouched.
-        assert_eq!(ingest_ue_policy_request(&id, "not base64!!"), 0);
-        assert_eq!(installed_upscs_for_plmn(&id, "001", "01"), vec![3]);
+        assert_eq!(ingest_ue_policy_request(&id, "not base64!!"), None);
+        assert_eq!(held_codes(&id, "001", "01"), vec![3]);
 
         // A MANAGE UE POLICY COMPLETE (0x02) is a delivery result, not an installed-set
         // report, so it records nothing here.
-        assert_eq!(ingest_ue_policy_request(&id, &b64(&[0x89, 0x02])), 0);
-        assert_eq!(installed_upscs_for_plmn(&id, "001", "01"), vec![3]);
+        assert_eq!(ingest_ue_policy_request(&id, &b64(&[0x89, 0x02])), None);
+        assert_eq!(held_codes(&id, "001", "01"), vec![3]);
     }
 
-    /// T3501 state machine (TS 24.501 D.2.1.5): first expiry retransmits, the
-    /// second aborts — exactly ONE retransmission.
+    /// T3501 state machine (TS 24.501 D.2.1.5): the first four expiries retransmit,
+    /// the fifth aborts (#2856).
     #[test]
-    fn t3501_state_machine_one_retransmit_then_abort() {
-        assert_eq!(t3501_on_expiry(0), T3501Expiry::Retransmit);
-        assert_eq!(t3501_on_expiry(1), T3501Expiry::Abort);
-        assert_eq!(t3501_on_expiry(2), T3501Expiry::Abort);
+    fn t3501_retransmits_four_times_then_aborts_2856() {
+        for sent in 0..4 {
+            assert_eq!(t3501_on_expiry(sent), T3501Expiry::Retransmit, "{sent}");
+        }
+        assert_eq!(t3501_on_expiry(4), T3501Expiry::Abort);
+        assert_eq!(t3501_on_expiry(5), T3501Expiry::Abort);
     }
 
     /// `PCF_T3501_SECS` overrides the 30s default; a zero/invalid value falls
@@ -2772,10 +3056,10 @@ mod tests {
         );
     }
 
-    /// A UE that never answers yields exactly one retransmission then Failed at
-    /// 2 x T3501 (the falsifiable timer-state assert of the E6 acceptance).
+    /// A UE that never answers yields four retransmissions then Failed at
+    /// 5 x T3501.
     #[tokio::test]
-    async fn t3501_driver_retransmits_once_then_fails() {
+    async fn t3501_driver_retransmits_four_times_then_fails() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
         let id = seed_pending_assoc(0x81);
@@ -2796,15 +3080,15 @@ mod tests {
         .await;
         assert_eq!(
             sends.load(Ordering::SeqCst),
-            1,
-            "exactly one retransmission before abort"
+            4,
+            "four retransmissions before abort"
         );
         assert!(
             matches!(
                 ue_policy_delivery_state(&id),
                 Some(DeliveryState::Failed(_))
             ),
-            "association aborts to Failed at 2 x T3501"
+            "association aborts to Failed at 5 x T3501"
         );
     }
 
