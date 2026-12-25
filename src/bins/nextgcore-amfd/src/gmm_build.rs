@@ -995,6 +995,18 @@ pub fn build_eap_authentication_reject(eap_failure: &[u8]) -> Vec<u8> {
     nextgcore_msg::build_5gmm_message(&msg).to_vec()
 }
 
+/// Build the AUTHENTICATION RESULT with the EAP-Failure of the AUSF, after which the
+/// procedure goes on (TS 24.501 §5.4.1.2.2.10, §8.2.3).
+pub fn build_authentication_result(amf_ue: &AmfUe, eap_failure: &[u8]) -> Vec<u8> {
+    let msg =
+        nextgcore_msg::FiveGmmMessage::AuthenticationResult(nextgcore_msg::AuthenticationResult {
+            ngksi: nextgcore_types::KeySetIdentifier::new(amf_ue.nas_tsc, amf_ue.nas_ksi),
+            eap_message: nextgcore_types::EapMessage::new(eap_failure.to_vec()),
+            abba: None,
+        });
+    nextgcore_msg::build_5gmm_message(&msg).to_vec()
+}
+
 /// Build Authentication Reject message (TS 24.501 Section 8.2.4).
 ///
 /// nas-06 Phase 1: encoded via nextgcore-nas. Without the optional EAP
