@@ -21,14 +21,14 @@ const FOREIGN: &str = "http://udm.5gc.mnc001.mcc001.3gppnetwork.org:8080/pre";
 const PATH: &str = "/nudm-uecm/v1/registrations";
 
 /// A peer that keeps the requests and gives each the same answer.
-struct Peer {
+pub(crate) struct Peer {
     server: SbiServer,
-    port: u16,
+    pub(crate) port: u16,
     got: Arc<Mutex<Vec<SbiRequest>>>,
 }
 
 impl Peer {
-    async fn start(answer: SbiResponse) -> Self {
+    pub(crate) async fn start(answer: SbiResponse) -> Self {
         let (listener, addr) = bound_listener().into_parts();
         let server = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
         let got = Arc::new(Mutex::new(Vec::new()));
@@ -48,7 +48,7 @@ impl Peer {
         }
     }
 
-    async fn ok() -> Self {
+    pub(crate) async fn ok() -> Self {
         Self::start(SbiResponse::ok()).await
     }
 
@@ -62,20 +62,37 @@ impl Peer {
         format!("http://127.0.0.1:{}", self.port)
     }
 
-    fn take(&self) -> Vec<SbiRequest> {
+    pub(crate) fn take(&self) -> Vec<SbiRequest> {
         std::mem::take(&mut self.got.lock().unwrap())
     }
 
     /// The one request that came since the last look.
-    fn one(&self) -> SbiRequest {
+    pub(crate) fn one(&self) -> SbiRequest {
         let mut got = self.take();
         assert_eq!(got.len(), 1, "requests");
         got.remove(0)
     }
 }
 
+/// A server for `handler`, and its port.
+pub(crate) async fn serve<F, A>(handler: F) -> (SbiServer, u16)
+where
+    F: Fn(SbiRequest) -> A + Send + Sync + 'static,
+    A: std::future::Future<Output = SbiResponse> + Send + 'static,
+{
+    let (listener, addr) = bound_listener().into_parts();
+    let server = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
+    server.start(handler).await.expect("start");
+    (server, addr.port())
+}
+
 /// An SCP in PLMN 999-70.
-async fn scp(name: &str, sepp: Option<&Peer>, scps: &[NextHopScpYaml], nrf: Option<&Peer>) -> Scp {
+pub(crate) async fn scp(
+    name: &str,
+    sepp: Option<&Peer>,
+    scps: &[NextHopScpYaml],
+    nrf: Option<&Peer>,
+) -> Scp {
     let next_hops = NextHops::new(
         SbiProfile::Dev,
         vec![Plmn::parse("999:70").expect("a PLMN")],
@@ -107,13 +124,13 @@ async fn scp(name: &str, sepp: Option<&Peer>, scps: &[NextHopScpYaml], nrf: Opti
     }
 }
 
-struct Scp {
+pub(crate) struct Scp {
     _server: SbiServer,
     port: u16,
 }
 
 impl Scp {
-    fn uri(&self) -> String {
+    pub(crate) fn uri(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
 

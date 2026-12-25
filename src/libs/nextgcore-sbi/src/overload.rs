@@ -676,6 +676,7 @@ impl OverloadRegistry {
         now: Instant,
     ) -> SendDecision {
         let Some(oci) = self.effective_oci(target, now) else {
+            self.forget_traffic(target);
             return SendDecision::Send;
         };
         if oci.reduction_metric == 0 {
@@ -738,6 +739,13 @@ impl OverloadRegistry {
     /// normally again and the consumer wants to stop reacting immediately.
     pub fn clear(&self, target: &str) {
         self.entries().remove(target);
+        self.forget_traffic(target);
+    }
+
+    /// The traffic to `target` counts only while it reports overload.
+    fn forget_traffic(&self, target: &str) {
+        let mut traffic = self.traffic.lock().unwrap_or_else(|e| e.into_inner());
+        traffic.remove(target);
     }
 }
 
@@ -1581,6 +1589,28 @@ mod tests {
         // Explicitly opting out is still possible, and is honestly non-conformant.
         reporter.set_validity_secs(0);
         assert_eq!(reporter.oci().unwrap().period_of_validity_secs, None);
+    }
+
+    /// The traffic of a producer is not kept once it reports no overload.
+    #[test]
+    fn traffic_is_forgotten_with_the_overload_2931() {
+        let registry = OverloadRegistry::new();
+        let now = Instant::now();
+        let oci = "Timestamp: \"Fri, 25 Dec 2026 08:49:37 GMT\"; Period-of-Validity: 10s; \
+                   Overload-Reduction-Metric: 50%";
+        let kept = || registry.traffic.lock().unwrap().len();
+        for over in [
+            &(|| registry.clear("a")) as &dyn Fn(),
+            &(|| {
+                registry.decide("a", false, now + Duration::from_secs(11));
+            }),
+        ] {
+            assert_eq!(registry.record("a", &[oci.to_string()], now), 1);
+            registry.decide("a", false, now);
+            assert_eq!(kept(), 1);
+            over();
+            assert_eq!(kept(), 0);
+        }
     }
 
     /// #2916: an absurd validity used to panic with the records locked, which ended
