@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 /// Traffic Descriptor component types (TS 24.526 §5.2)
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TrafficDescriptorComponent {
     /// Application identifier (OSId + OSAppId)
     ///
@@ -49,7 +49,7 @@ pub enum TrafficDescriptorComponent {
 }
 
 /// Traffic Descriptor: a set of components (AND-logic within, OR across TDs per URSP rule)
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TrafficDescriptor {
     pub components: Vec<TrafficDescriptorComponent>,
 }
@@ -71,7 +71,7 @@ impl TrafficDescriptor {
 }
 
 /// PDU session type for route selection
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RouteSelectionPduType {
     Ipv4,
     Ipv6,
@@ -81,7 +81,7 @@ pub enum RouteSelectionPduType {
 }
 
 /// Route Selection Descriptor (RSD) — specifies which PDU session to use
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RouteSelectionDescriptor {
     /// Route selection descriptor precedence (lower = higher priority)
     pub precedence: u8,
@@ -98,7 +98,7 @@ pub struct RouteSelectionDescriptor {
 }
 
 /// Access type for PDU session
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AccessType {
     ThreeGpp,
     NonThreeGpp,
@@ -131,7 +131,7 @@ impl RouteSelectionDescriptor {
 }
 
 /// URSP Rule: maps traffic descriptors to route selection descriptors
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UrspRule {
     /// Rule precedence (lower = higher priority, evaluated first)
     pub precedence: u8,
@@ -247,12 +247,14 @@ use std::sync::{Mutex, OnceLock};
 use nextgcore_nas::fiveg::ue_policy as nas_updp;
 use nextgcore_sbi::callback_auth::CallbackToken;
 
+use crate::ue_policy_state::changed;
+
 /// URSP-delivery outcome for one UE policy association (Wave-6 E4). The
 /// transfer is NEVER reported `Delivered` on the `Namf_Communication`
 /// N1N2MessageTransfer 200 alone — 200 only means the AMF accepted the
 /// downlink; delivery is confirmed by a MANAGE UE POLICY COMPLETE from the UE
 /// (item E6). Until then it stays `Pending` (fail-closed against fake success).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DeliveryState {
     /// Command built and (attempted to be) transferred; awaiting the UE's
     /// MANAGE UE POLICY COMPLETE (TS 24.501 D.2.1.3, delivered by item E6).
@@ -265,7 +267,7 @@ pub enum DeliveryState {
     Failed(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct UePolicyAssociation {
     pub pol_asso_id: String,
     pub supi: String,
@@ -354,6 +356,16 @@ pub struct UePolicyAssociation {
     /// #1937: the verified identity of the AMF that created the association
     /// (`nextgcore_sbi::owner_binding`); only it may read, update or delete it.
     pub owner: Option<String>,
+    /// The sections of the policy, when an operator has provisioned them in the UDR as
+    /// they are (#2862); `rules` is empty then.
+    #[serde(default)]
+    pub sections: Vec<PolicySection>,
+    /// The UE has confirmed sections that the UDR was not told of yet (#2862).
+    #[serde(default)]
+    pub store_pending: bool,
+    /// #1992: when a restored association without an owner is removed.
+    #[serde(default)]
+    pub ownerless_until: Option<i64>,
 }
 
 /// The serving AMF's GUAMI as carried in a TS 29.525 `PolicyAssociationRequest`
@@ -365,7 +377,7 @@ pub struct UePolicyAssociation {
 /// named. Keeping the raw JSON would also keep whatever else the consumer put in
 /// the object, and then an equality test would be sensitive to members that do
 /// not identify an AMF.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AmfGuami {
     /// GUAMI PLMN mcc, as the decimal-digit string TS 29.571 `PlmnId` uses.
     pub mcc: String,
@@ -464,7 +476,7 @@ impl UePolicyCallback {
 /// transfer for the same association keeps the URI the AMF may still be holding,
 /// except that a change of serving AMF replaces the two only that AMF held.
 /// Debug output shows none of them ([`CallbackToken`]'s Debug is redacted).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct UePolicyCallbackTokens {
     n1_message_notify: CallbackToken,
     connectivity_state: CallbackToken,
@@ -514,7 +526,7 @@ pub fn ue_policy_admits_callback(
         .unwrap_or(false)
 }
 
-fn ue_policy_store() -> &'static Mutex<HashMap<String, UePolicyAssociation>> {
+pub(crate) fn ue_policy_store() -> &'static Mutex<HashMap<String, UePolicyAssociation>> {
     static STORE: OnceLock<Mutex<HashMap<String, UePolicyAssociation>>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -530,6 +542,7 @@ pub fn ue_policy_set_owner(id: &str, owner: Option<String>) {
         .get_mut(id)
     {
         a.owner = owner;
+        changed();
     }
 }
 
@@ -558,10 +571,14 @@ pub fn ue_policy_add(supi: &str, notification_uri: &str, supp_feat: &str) -> UeP
         connectivity_subscription_id: None,
         delivery_generation: 0,
         owner: None,
+        sections: Vec::new(),
+        store_pending: false,
+        ownerless_until: None,
         callback_tokens: UePolicyCallbackTokens::mint(),
     };
     if let Ok(mut m) = ue_policy_store().lock() {
         m.insert(assoc.pol_asso_id.clone(), assoc.clone());
+        changed();
     }
     assoc
 }
@@ -577,19 +594,17 @@ pub fn ue_policy_find(pol_asso_id: &str) -> Option<UePolicyAssociation> {
     ue_policy_store().lock().ok()?.get(pol_asso_id).cloned()
 }
 pub fn ue_policy_remove(pol_asso_id: &str) -> bool {
-    ue_policy_store()
+    let removed = ue_policy_store()
         .lock()
         .map(|mut m| m.remove(pol_asso_id).is_some())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if removed {
+        changed();
+    }
+    removed
 }
 
-/// Record the delivery parameters (PTI, UPSC, PLMN, rules) chosen for an
-/// association, leaving `delivery_state = Pending`, and start a new delivery
-/// generation, which it returns. No-op (`None`) if the association was already
-/// deleted (cancel-on-delete).
-///
-/// A command parked for a CM-IDLE UE belongs to the delivery this one replaces,
-/// so it is dropped (#1261 review): a later wake-up must not send it.
+/// [`ue_policy_start_delivery`] for a policy made of URSP rules.
 pub fn ue_policy_set_delivery(
     pol_asso_id: &str,
     pti: u8,
@@ -597,16 +612,35 @@ pub fn ue_policy_set_delivery(
     plmn: Option<(String, String)>,
     rules: Vec<UrspRule>,
 ) -> Option<u64> {
+    ue_policy_start_delivery(pol_asso_id, pti, upsc, plmn, Policy::of_rules(rules))
+}
+
+/// Record the delivery parameters (PTI, UPSC, PLMN, policy) chosen for an
+/// association, leaving `delivery_state = Pending`, and start a new delivery
+/// generation, which it returns. No-op (`None`) if the association was already
+/// deleted (cancel-on-delete).
+///
+/// A command parked for a CM-IDLE UE belongs to the delivery this one replaces,
+/// so it is dropped (#1261 review): a later wake-up must not send it.
+pub fn ue_policy_start_delivery(
+    pol_asso_id: &str,
+    pti: u8,
+    upsc: u16,
+    plmn: Option<(String, String)>,
+    policy: Policy,
+) -> Option<u64> {
     let generation = {
         let mut m = ue_policy_store().lock().ok()?;
         let a = m.get_mut(pol_asso_id)?;
         a.pti = pti;
         a.upsc = upsc;
         a.plmn = plmn;
-        a.rules = rules;
+        a.rules = policy.rules;
+        a.sections = policy.sections;
         a.delivery_state = DeliveryState::Pending;
         a.command = Vec::new();
         a.delivery_generation += 1;
+        changed();
         a.delivery_generation
     };
     ue_policy_drop_parked_delivery(pol_asso_id);
@@ -628,10 +662,13 @@ pub fn ue_policy_update_delivery_state(pol_asso_id: &str, state: DeliveryState) 
     if let Ok(mut m) = ue_policy_store().lock() {
         if let Some(a) = m.get_mut(pol_asso_id) {
             a.delivery_state = state;
+            changed();
         }
     }
     if concluded {
         ue_policy_drop_parked_delivery(pol_asso_id);
+        // Often on a task of its own, with no request whose answer waits for it.
+        crate::ue_policy_state::save();
     }
 }
 
@@ -654,6 +691,7 @@ pub fn ue_policy_set_subscription_id(pol_asso_id: &str, subscription_id: &str) {
     if let Ok(mut m) = ue_policy_store().lock() {
         if let Some(a) = m.get_mut(pol_asso_id) {
             a.n1n2_subscription_id = Some(subscription_id.to_string());
+            changed();
         }
     }
 }
@@ -667,10 +705,25 @@ pub fn ue_policy_mark_delivered(pol_asso_id: &str, upsc: u16) {
         if let Some(a) = m.get_mut(pol_asso_id) {
             a.delivery_state = DeliveryState::Delivered;
             a.installed_upsc = Some(upsc);
+            a.store_pending = true;
+            changed();
         }
     }
     record_command_result(pol_asso_id, &[]);
     ue_policy_drop_parked_delivery(pol_asso_id);
+}
+
+/// The UDR has the sections that delivery `generation` brought to the UE (#2862).
+pub(crate) fn ue_policy_set_stored(pol_asso_id: &str, generation: u64) {
+    if let Ok(mut m) = ue_policy_store().lock() {
+        if let Some(a) = m
+            .get_mut(pol_asso_id)
+            .filter(|a| a.delivery_generation == generation)
+        {
+            a.store_pending = false;
+            changed();
+        }
+    }
 }
 
 // --- Wave-6 E4: URSP delivery command builder (TS 24.501 Annex D / 24.526) ---
@@ -710,19 +763,24 @@ pub fn delivery_enabled_from(value: Option<&str>) -> bool {
     }
 }
 
+/// The PTI [`alloc_pti`] issues next. It continues over a restart (#2863), so that a
+/// command sent again does not carry the PTI of the one before it, which the UE may
+/// still answer (TS 24.501 §D.2.1.6).
+pub(crate) static NEXT_PTI: AtomicU8 = AtomicU8::new(nas_updp::PCF_PTI_MIN);
+
 /// PCF-initiated PTI allocator (TS 24.501 D.1.2: 80H-FEH). Monotonic, wrapping
 /// within the PCF range so PTIs stay inside 0x80..=0xFE.
 pub fn alloc_pti() -> u8 {
-    static NEXT: AtomicU8 = AtomicU8::new(nas_updp::PCF_PTI_MIN);
     // fetch_update keeps every issued value inside [MIN, MAX].
-    NEXT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-        Some(if cur >= nas_updp::PCF_PTI_MAX {
-            nas_updp::PCF_PTI_MIN
-        } else {
-            cur + 1
+    NEXT_PTI
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            Some(if cur >= nas_updp::PCF_PTI_MAX {
+                nas_updp::PCF_PTI_MIN
+            } else {
+                cur + 1
+            })
         })
-    })
-    .unwrap_or(nas_updp::PCF_PTI_MIN)
+        .unwrap_or(nas_updp::PCF_PTI_MIN)
 }
 
 // --- Wave-6 E6: T3501 retransmission + delivery-result correlation ----------
@@ -1016,6 +1074,7 @@ pub fn ue_policy_set_notification_uri(pol_asso_id: &str, uri: &str) {
     if let Ok(mut m) = ue_policy_store().lock() {
         if let Some(a) = m.get_mut(pol_asso_id) {
             a.notification_uri = uri.to_string();
+            changed();
         }
     }
 }
@@ -1084,6 +1143,7 @@ pub fn ue_policy_set_serving_amf(
     if changed {
         a.callback_tokens.rotate_amf_bound();
     }
+    self::changed();
     changed
 }
 
@@ -1174,6 +1234,7 @@ pub fn ue_policy_park_pending_delivery(pol_asso_id: &str, supi: &str, pdu: Vec<u
             return None;
         };
         a.delivery_generation += 1;
+        changed();
         a.delivery_generation
     };
     ue_policy_drop_parked_delivery(pol_asso_id);
@@ -1266,6 +1327,18 @@ pub fn ue_policy_set_connectivity_subscription_id(pol_asso_id: &str, subscriptio
     if let Ok(mut m) = ue_policy_store().lock() {
         if let Some(a) = m.get_mut(pol_asso_id) {
             a.connectivity_subscription_id = Some(subscription_id.to_string());
+            changed();
+        }
+    }
+    crate::ue_policy_state::save();
+}
+
+/// Forget the subscription of [`ue_policy_set_connectivity_subscription_id`].
+pub(crate) fn ue_policy_clear_connectivity_subscription_id(pol_asso_id: &str) {
+    if let Ok(mut m) = ue_policy_store().lock() {
+        if let Some(a) = m.get_mut(pol_asso_id) {
+            a.connectivity_subscription_id = None;
+            changed();
         }
     }
 }
@@ -1289,19 +1362,69 @@ pub fn ue_policy_set_reported_upsis(pol_asso_id: &str, upsis: Vec<(String, Strin
         *record = upsis
             .into_iter()
             .map(|upsi| {
-                let content = known.get(&upsi).copied().flatten();
+                let content = known.get(&upsi).cloned().flatten();
                 (upsi, content)
             })
             .collect();
     });
 }
 
-/// A digest of the contents of one UE policy section.
-pub type SectionContent = u64;
+/// The UE policy section contents of TS 24.501 Figure D.6.2.6. Base64 in JSON.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SectionContent(pub Vec<u8>);
+
+impl From<SectionContent> for String {
+    fn from(content: SectionContent) -> Self {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(content.0)
+    }
+}
+
+impl TryFrom<String> for SectionContent {
+    type Error = base64::DecodeError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .map(Self)
+    }
+}
+
+/// A section of a UE policy, ready to be sent.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PolicySection {
+    pub upsc: u16,
+    pub content: SectionContent,
+}
+
+/// The policy to deliver to a UE: the URSP rules this PCF makes sections of, or the
+/// sections an operator has provisioned (#2862). One of the two is empty.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Policy {
+    pub rules: Vec<UrspRule>,
+    pub sections: Vec<PolicySection>,
+}
+
+impl Policy {
+    /// A policy of these rules.
+    pub fn of_rules(rules: Vec<UrspRule>) -> Self {
+        Self {
+            rules,
+            sections: Vec::new(),
+        }
+    }
+
+    /// The code of its first section. Sections made of rules are numbered from 1.
+    pub fn first_upsc(&self) -> u16 {
+        self.sections.first().map_or(1, |s| s.upsc)
+    }
+}
 
 /// What a command does to one section (#2840): writes `content`, or deletes the
 /// section (`None`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SectionChange {
     pub upsc: u16,
     pub content: Option<SectionContent>,
@@ -1314,9 +1437,9 @@ pub type SectionRecord = std::collections::BTreeMap<(String, String, u16), Optio
 
 /// The [`SectionRecord`] of each subscriber. It outlives the association, because
 /// the UE keeps its sections over a deregistration (TS 24.501 §D.2.1.2) and reports
-/// only their codes. In memory only: after a restart the contents are unknown and
-/// the next delivery is a full one.
-fn section_records() -> &'static Mutex<HashMap<String, SectionRecord>> {
+/// only their codes. Without a state file the contents are unknown after a restart
+/// and the next delivery is a full one.
+pub(crate) fn section_records() -> &'static Mutex<HashMap<String, SectionRecord>> {
     static STORE: OnceLock<Mutex<HashMap<String, SectionRecord>>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -1328,6 +1451,7 @@ fn with_section_record<T>(supi: &str, change: impl FnOnce(&mut SectionRecord) ->
     if record.is_empty() {
         records.remove(supi);
     }
+    changed();
     out
 }
 
@@ -1343,16 +1467,34 @@ pub fn ue_policy_held_sections(
     let Some(assoc) = ue_policy_find(pol_asso_id) else {
         return Default::default();
     };
-    with_section_record(&assoc.supi, |record| {
-        record
-            .iter()
-            .filter(|((m, n, _), _)| m == mcc && n == mnc)
-            .map(|(upsi, content)| {
-                let reported = assoc.reported_upsis.contains(upsi);
-                (upsi.2, content.filter(|_| reported))
-            })
-            .collect()
-    })
+    let records = section_records().lock().unwrap_or_else(|e| e.into_inner());
+    records
+        .get(&assoc.supi)
+        .into_iter()
+        .flatten()
+        .filter(|((m, n, _), _)| m == mcc && n == mnc)
+        .map(|(upsi, content)| {
+            let reported = assoc.reported_upsis.contains(upsi);
+            (upsi.2, content.clone().filter(|_| reported))
+        })
+        .collect()
+}
+
+/// The sections of PLMN `mcc`-`mnc` that `supi`'s UE has, by the last command it
+/// confirmed and what it reported; `None`: the contents are not known.
+pub(crate) fn sections_at_ue(
+    supi: &str,
+    mcc: &str,
+    mnc: &str,
+) -> std::collections::BTreeMap<u16, Option<SectionContent>> {
+    let records = section_records().lock().unwrap_or_else(|e| e.into_inner());
+    records
+        .get(supi)
+        .into_iter()
+        .flatten()
+        .filter(|((m, n, _), _)| m == mcc && n == mnc)
+        .map(|(upsi, content)| (upsi.2, content.clone()))
+        .collect()
 }
 
 /// Record the command about to be sent. Until the UE answers, what its sections
@@ -1371,6 +1513,7 @@ pub fn ue_policy_set_command(pol_asso_id: &str, command: Vec<SectionChange>) {
             .map(|c| c.upsc)
             .collect();
         a.command = command.clone();
+        changed();
         (a.supi.clone(), a.plmn.clone())
     };
     let Some((mcc, mnc)) = plmn else { return };
@@ -1389,7 +1532,11 @@ fn record_command_result(pol_asso_id: &str, failed: &[u16]) {
     };
     let Some((mcc, mnc)) = assoc.plmn else { return };
     with_section_record(&assoc.supi, |record| {
-        for change in assoc.command.iter().filter(|c| !failed.contains(&c.upsc)) {
+        for change in assoc
+            .command
+            .into_iter()
+            .filter(|c| !failed.contains(&c.upsc))
+        {
             let upsi = (mcc.clone(), mnc.clone(), change.upsc);
             match change.content {
                 Some(content) => record.insert(upsi, Some(content)),
@@ -1779,6 +1926,41 @@ pub fn build_manage_ue_policy_delta(
     max_part_contents: usize,
     held: &std::collections::BTreeMap<u16, Option<SectionContent>>,
 ) -> Result<Option<(Vec<u8>, Vec<SectionChange>)>, String> {
+    let sections = sections_of_rules(first_upsc, rules, max_part_contents)?;
+    build_delta(pti, mcc, mnc, sections, held)
+}
+
+/// [`build_manage_ue_policy_delta`] for a [`Policy`], whatever it is made of.
+pub fn build_policy_delta(
+    pti: u8,
+    mcc: &str,
+    mnc: &str,
+    policy: &Policy,
+    held: &std::collections::BTreeMap<u16, Option<SectionContent>>,
+) -> Result<Option<(Vec<u8>, Vec<SectionChange>)>, String> {
+    let sections = if policy.sections.is_empty() {
+        sections_of_rules(
+            policy.first_upsc(),
+            &policy.rules,
+            MAX_UE_POLICY_PART_CONTENTS,
+        )?
+    } else {
+        policy
+            .sections
+            .iter()
+            .map(|s| nas_updp::Instruction::from_section_contents(s.upsc, &s.content.0))
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    build_delta(pti, mcc, mnc, sections, held)
+}
+
+/// The sections that hold `rules`, each with a code from `first_upsc` upward.
+fn sections_of_rules(
+    first_upsc: u16,
+    rules: &[UrspRule],
+    max_part_contents: usize,
+) -> Result<Vec<nas_updp::Instruction>, String> {
     if rules.is_empty() {
         return Err("no URSP rules to deliver".into());
     }
@@ -1820,10 +2002,7 @@ pub fn build_manage_ue_policy_delta(
         groups.push(current);
     }
 
-    let plmn_id = parse_plmn(mcc, mnc)?;
-    let mut instructions = Vec::with_capacity(groups.len());
-    let mut changes = Vec::with_capacity(groups.len());
-    let mut policy = Vec::with_capacity(groups.len());
+    let mut sections = Vec::with_capacity(groups.len());
     for (i, group) in groups.iter().enumerate() {
         // A distinct UPSC per section, which is what makes them separately
         // installable, separately confirmable and separately deletable (D.2.1.3).
@@ -1835,23 +2014,40 @@ pub fn build_manage_ue_policy_delta(
         let upsc = first_upsc
             .checked_add(u16::try_from(i).map_err(|_| "too many UE policy sections")?)
             .ok_or("UE policy section codes would wrap past 65535")?;
-        policy.push(upsc);
         let part = nas_updp::UePolicyPart::ursp(group).map_err(|e| e.to_string())?;
-        let content = section_content(&part);
-        if held.get(&upsc) == Some(&Some(content)) {
+        sections.push(nas_updp::Instruction {
+            upsc,
+            parts: vec![part],
+        });
+    }
+    Ok(sections)
+}
+
+/// The command that brings a UE with the sections `held` to `sections`.
+fn build_delta(
+    pti: u8,
+    mcc: &str,
+    mnc: &str,
+    sections: Vec<nas_updp::Instruction>,
+    held: &std::collections::BTreeMap<u16, Option<SectionContent>>,
+) -> Result<Option<(Vec<u8>, Vec<SectionChange>)>, String> {
+    let plmn_id = parse_plmn(mcc, mnc)?;
+    let policy: Vec<u16> = sections.iter().map(|s| s.upsc).collect();
+    let mut instructions = Vec::with_capacity(sections.len());
+    let mut changes = Vec::with_capacity(sections.len());
+    for instruction in sections {
+        let upsc = instruction.upsc;
+        let content = Some(SectionContent(
+            instruction.section_contents().map_err(|e| e.to_string())?,
+        ));
+        if held.get(&upsc) == Some(&content) {
             log::info!(
                 "UE policy: the UE has section UPSC={upsc} with the same contents; left out"
             );
             continue;
         }
-        instructions.push(nas_updp::Instruction {
-            upsc,
-            parts: vec![part],
-        });
-        changes.push(SectionChange {
-            upsc,
-            content: Some(content),
-        });
+        instructions.push(instruction);
+        changes.push(SectionChange { upsc, content });
     }
     for upsc in held.keys().filter(|upsc| !policy.contains(upsc)) {
         log::info!("UE policy: section UPSC={upsc} is no longer in the policy; deleted");
@@ -1881,14 +2077,6 @@ pub fn build_manage_ue_policy_delta(
     Ok(Some((pdu, changes)))
 }
 
-/// The [`SectionContent`] of a section with this one part.
-fn section_content(part: &nas_updp::UePolicyPart) -> SectionContent {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut digest = std::collections::hash_map::DefaultHasher::new();
-    part.contents.hash(&mut digest);
-    digest.finish()
-}
-
 /// [`build_manage_ue_policy_command_sections`] against the spec's own section bound,
 /// keeping the single-PDU signature the delivery path and the golden vectors use.
 pub fn build_manage_ue_policy_command(
@@ -1904,7 +2092,10 @@ pub fn build_manage_ue_policy_command(
 
 /// Parse an MCC/MNC decimal string pair into a NAS [`PlmnId`] (MCC is always 3
 /// digits; MNC is 2 or 3 digits, TS 23.003 §2.2).
-fn parse_plmn(mcc: &str, mnc: &str) -> Result<nextgcore_nas::common::types::PlmnId, String> {
+pub(crate) fn parse_plmn(
+    mcc: &str,
+    mnc: &str,
+) -> Result<nextgcore_nas::common::types::PlmnId, String> {
     fn digits<const N: usize>(s: &str, label: &str) -> Result<[u8; N], String> {
         let ds: Vec<u8> = s
             .chars()
@@ -2718,24 +2909,27 @@ mod tests {
                 .expect("delta builds")
         };
         let (_, all) = delta(&rules, BTreeMap::new()).expect("a full delivery");
-        let [first, second] = all[..] else {
+        let [first, second] = &all[..] else {
             panic!("the fixture must really produce two sections: {all:?}")
         };
         assert_eq!((first.upsc, second.upsc), (1, 2));
 
         // The first is the same at the UE: only the second goes out, under its code.
-        let (_, changes) =
-            delta(&rules, BTreeMap::from([(1, first.content)])).expect("one section missing");
-        assert_eq!(changes, vec![second]);
+        let (_, changes) = delta(&rules, BTreeMap::from([(1, first.content.clone())]))
+            .expect("one section missing");
+        assert_eq!(changes, vec![second.clone()]);
 
         // Both are the same: nothing to send.
-        let both = BTreeMap::from([(1, first.content), (2, second.content)]);
+        let both = BTreeMap::from([(1, first.content.clone()), (2, second.content.clone())]);
         assert!(delta(&rules, both.clone()).is_none());
 
         // The same codes with contents that are not known, or another's: sent.
-        let (_, changes) = delta(&rules, BTreeMap::from([(1, None), (2, first.content)]))
-            .expect("the code alone does not tell");
-        assert_eq!(changes, vec![first, second]);
+        let (_, changes) = delta(
+            &rules,
+            BTreeMap::from([(1, None), (2, first.content.clone())]),
+        )
+        .expect("the code alone does not tell");
+        assert_eq!(changes, all);
 
         // The policy has shrunk to its first rule: the second section is deleted, by an
         // instruction without contents.
@@ -2760,9 +2954,10 @@ mod tests {
     fn the_record_of_the_sections_follows_the_ue_2840() {
         let supi = "imsi-001010000028401";
         let plmn = || Some(("001".to_string(), "01".to_string()));
+        let known = |content: u8| Some(SectionContent(vec![content]));
         let written = |upsc, content| SectionChange {
             upsc,
-            content: Some(content),
+            content: known(content),
         };
         let held = |id: &str| ue_policy_held_sections(id, "001", "01");
         let report = |id: &str, upscs: &[u16]| {
@@ -2781,14 +2976,14 @@ mod tests {
         report(&first, &[1, 2]);
         assert_eq!(held(&first), [(1, None), (2, None)].into(), "no answer yet");
         apply_ue_policy_ul_container(&first, &complete);
-        assert_eq!(held(&first), [(1, Some(11)), (2, Some(22))].into());
+        assert_eq!(held(&first), [(1, known(11)), (2, known(22))].into());
         ue_policy_remove(&first);
 
         // The next registration. Nothing is taken for granted before the UE reports.
         let second = ue_policy_add(supi, "http://127.0.0.1:9/notify", "").pol_asso_id;
         assert_eq!(held(&second), [(1, None), (2, None)].into());
         report(&second, &[1, 2]);
-        assert_eq!(held(&second), [(1, Some(11)), (2, Some(22))].into());
+        assert_eq!(held(&second), [(1, known(11)), (2, known(22))].into());
 
         // A reject names the instructions that failed; the others were executed.
         send(
