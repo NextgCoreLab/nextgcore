@@ -10,6 +10,7 @@ mod client_pool;
 pub mod context;
 pub mod event;
 pub mod handshake_sm;
+mod indirect;
 pub mod intermediary;
 pub mod jose;
 pub mod n32_server;

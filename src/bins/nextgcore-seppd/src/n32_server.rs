@@ -17,6 +17,7 @@
 //! `client_cert`/`client_key` are configured — both via the existing
 //! rustls plumbing in nextgcore-sbi.
 
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -36,6 +37,7 @@ use crate::client_pool::{self, Key};
 use crate::context::{
     normalized_sepp_fqdn, sepp_self, PlmnId, SecurityCapability, SeppNode, StoreRefusal,
 };
+use crate::indirect::{self, NoPeer};
 use crate::intermediary::ApiCall;
 use crate::jose::{json_error, JoseError};
 use crate::n32c_build::{
@@ -52,6 +54,7 @@ use crate::prins::{
     self, logged_fqdn, logged_id, logged_method, logged_service, N32fErrorInfo, N32fErrorType,
     N32fReformattedMessage, N32fUnprotectError,
 };
+use crate::telescopic;
 
 /// Bounded timeouts for all N32 client calls
 const N32_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1078,16 +1081,22 @@ async fn handle_tls_mode_request(request: &HttpRequest) -> HttpResponse {
     if request.http.get_header(TARGET_APIROOT).is_none() {
         // The request URI has the target NF only if a SEPP does not support the
         // header.
-        let target = request.header.authority.as_deref();
-        let Some(target) = target.filter(|_| !target_header_negotiated(&peer)) else {
+        let target = request
+            .header
+            .authority
+            .as_deref()
+            .map(|authority| format!("https://{authority}"))
+            .filter(|target| !target_header_negotiated(&peer) && !is_this_sepp(target));
+        if let Some(target) = target {
+            headers.insert(TARGET_APIROOT.to_string(), target);
+        } else if !indirect::is_for_an_scp(&headers) {
             return send_error(
                 400,
                 "Bad Request",
                 "3gpp-Sbi-Target-apiRoot is missing",
                 Some("MANDATORY_IE_MISSING"),
             );
-        };
-        headers.insert(TARGET_APIROOT.to_string(), format!("https://{target}"));
+        }
     }
     let mut rec = prins::ReconstructedRequest {
         method: request.header.method.clone(),
@@ -1129,6 +1138,18 @@ fn last_sepp(via: &str) -> Option<&str> {
     via.rsplit(',').find_map(|entry| {
         let received_by = entry.split_whitespace().nth(1)?;
         received_by.strip_prefix("SEPP-")
+    })
+}
+
+/// Whether `api_root` is that of this SEPP. A request to it names no target NF (TS 29.500
+/// §6.10.12.3.4).
+fn is_this_sepp(api_root: &str) -> bool {
+    let Ok((_, host, _)) = parse_api_root(api_root) else {
+        return false;
+    };
+    sepp_self().read().is_ok_and(|context| {
+        let own = context.sender.as_deref().map(normalized_sepp_fqdn);
+        own.is_some_and(|own| own == normalized_sepp_fqdn(&host))
     })
 }
 
@@ -1495,7 +1516,10 @@ fn with_target(
     let headers = rec.headers.len();
     rec.headers
         .retain(|name, _| !name.eq_ignore_ascii_case(TARGET_APIROOT));
-    if authority_from_url(&rec.url).is_some() {
+    if let Some(target) = authority_from_url(&rec.url) {
+        if is_this_sepp(&target) {
+            rec.url = path_and_query_from_url(&rec.url);
+        }
         return Ok(rec);
     }
     if rec.headers.len() < headers {
@@ -1688,6 +1712,9 @@ pub struct N32fForwardPolicy {
     /// `host:port` entry names its own port. Default `[443]`, the https default
     /// port an apiRoot without a port uses (TS 29.501 §4.4.1).
     pub allowed_ports: Vec<u16>,
+    /// The apiRoots of the SCPs of this PLMN, the preferred one first (`--scp`). See
+    /// [`N32fForwardPolicy::hops`].
+    scps: Vec<String>,
 }
 
 /// Default [`N32fForwardPolicy::allowed_ports`].
@@ -1715,7 +1742,60 @@ impl N32fForwardPolicy {
                 .collect(),
             tls: TlsPaths::from_env(),
             allowed_ports: DEFAULT_N32F_TARGET_PORTS.to_vec(),
+            scps: Vec::new(),
         }
+    }
+
+    /// The same policy with the SCPs of this PLMN, which are admitted as targets. An error
+    /// for one that is no apiRoot, or not https under production.
+    pub fn with_scps(mut self, scps: &[String]) -> Result<Self, String> {
+        for scp in scps {
+            let refused = |why: &str| format!("--scp {}: {why}", target_origin(scp));
+            let scp = scp.trim().trim_end_matches('/').to_string();
+            let (origin, _) = split_api_root(&scp).ok_or_else(|| refused("is no apiRoot"))?;
+            let (https, host, port) = parse_api_root(&origin).map_err(|e| refused(&e))?;
+            self.allowed_targets
+                .push(format!("{}:{port}", host.to_ascii_lowercase()));
+            if self.profile.is_production() {
+                self.check_target(https, &host, port)
+                    .map_err(|e| refused(&e))?;
+            }
+            self.scps.push(scp);
+        }
+        Ok(self)
+    }
+
+    /// Where a request goes, one after the other until one can be reached (TS 29.500
+    /// §6.10.12.3.4): the SCP that it names; the SCPs of this PLMN, if it has no target NF
+    /// or has headers for an SCP to select another; the target NF itself.
+    fn hops(&self, target: Option<&str>, headers: &HashMap<String, String>) -> Vec<Hop> {
+        let named = indirect::named_scp(headers).map(|scp| scp.trim_end_matches('/'));
+        let own = self.scps.iter().map(String::as_str);
+        let own = own.filter(|_| target.is_none() || indirect::is_for_an_scp(headers));
+        let mut scps: Vec<&str> = named.into_iter().collect();
+        for scp in own {
+            if !scps.contains(&scp) {
+                scps.push(scp);
+            }
+        }
+        let hop = |api_root: &str, is_scp| Hop {
+            api_root: api_root.to_string(),
+            is_scp,
+        };
+        let scps = scps.into_iter().map(|scp| hop(scp, true));
+        scps.chain(target.map(|target| hop(target, false)))
+            .collect()
+    }
+
+    /// Whether a target NF that an SCP is to reach is inside this PLMN. The next hop is
+    /// checked by [`Self::client_for`].
+    fn admits_behind_scp(&self, target: &str) -> Result<(), String> {
+        if !self.profile.is_production() {
+            return Ok(());
+        }
+        let (origin, _) = split_api_root(target).ok_or("is no apiRoot")?;
+        let (https, host, port) = parse_api_root(&origin)?;
+        self.check_target(https, &host, port)
     }
 
     /// The same policy admitting home and bare/suffix targets on `ports`
@@ -1872,6 +1952,20 @@ impl N32fForwardPolicy {
     }
 }
 
+/// The next hop of a request.
+struct Hop {
+    api_root: String,
+    is_scp: bool,
+}
+
+/// `scheme://authority` and the prefix, which is empty or starts with `/`, of an apiRoot
+/// (TS 29.501 §4.4.1).
+fn split_api_root(api_root: &str) -> Option<(String, &str)> {
+    let origin = authority_from_url(api_root)?;
+    let prefix = api_root.get(origin.len()..)?.trim_end_matches('/');
+    (!prefix.contains(['?', '#'])).then_some((origin, prefix))
+}
+
 /// Each `(label, path)` must be configured and an existing file (#1870 review).
 fn check_tls_files(what: &str, files: &[(&str, Option<&String>)]) -> Result<(), String> {
     for (label, path) in files {
@@ -2019,58 +2113,129 @@ async fn forward_to_target_nf_under(
     rec: &prins::ReconstructedRequest,
     policy: &N32fForwardPolicy,
 ) -> (u16, Vec<(String, String)>, Option<Vec<u8>>) {
-    let api_root = rec
+    let target = rec
         .headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(TARGET_APIROOT))
         .map(|(_, v)| v.clone())
         .or_else(|| authority_from_url(&rec.url));
-
-    let Some(api_root) = api_root else {
-        return problem_response(400, "target NF apiRoot could not be resolved");
-    };
-    // #1870: a peer-supplied target is checked before anything is dialled.
-    let client = match policy.client_for(&api_root) {
-        Ok(c) => c,
-        Err(e) => {
-            log::warn!(
-                "N32-f: refusing target NF [{}]: {e}",
-                target_origin(&api_root)
-            );
-            return problem_response(400, &format!("bad target apiRoot: {e}"));
-        }
-    };
+    if !indirect::is_for_this_plmn(&rec.headers) {
+        log::warn!("N32-f: refusing a request for another PLMN than this one");
+        return problem_response(400, "the target PLMN is not this one");
+    }
+    let hops = policy.hops(target.as_deref(), &rec.headers);
+    if hops.is_empty() {
+        return problem_response(
+            400,
+            "the request names no target NF, and there is no SCP to select one",
+        );
+    }
 
     let path = path_and_query_from_url(&rec.url);
     let method = rec.method.to_ascii_uppercase();
     if !["GET", "POST", "PUT", "PATCH", "DELETE"].contains(&method.as_str()) {
         return problem_response(405, "unsupported method");
     }
-    let mut request = HttpRequest::get(path);
+    let mut request = HttpRequest::get("/");
     request.header.method = method;
-    // #1870: hop-by-hop fields and the SEPP routing header stay on this hop.
+    // #1870: hop-by-hop fields and the SEPP routing headers stay on this hop.
     for (k, v) in end_to_end(&rec.headers, is_n32f_hop_header) {
-        request.http.set_header(k, v);
+        if !k.eq_ignore_ascii_case(indirect::SCP_APIROOT) {
+            request.http.set_header(k, v);
+        }
     }
     if let Some(via) = own_via() {
         request.http.append_header("Via", via);
     }
-    request.http.binary_content = rec.body.clone().map(Into::into);
+    let content_type = request.http.get_header("Content-Type").cloned();
+    let rewritten = rec.body.as_deref().and_then(|body| {
+        let writer = telescopic_writer()?;
+        writer.rewrite_body(content_type.as_deref()?, body, &is_foreign_host)
+    });
+    request.http.binary_content = match rewritten {
+        Some((content_type, body)) => {
+            request.http.set_header("Content-Type", content_type);
+            Some(body.into())
+        }
+        None => rec.body.clone().map(Into::into),
+    };
+
+    let mut last = None;
+    for hop in hops {
+        match forward_to_hop(&hop, target.as_deref(), &path, &request, policy).await {
+            Ok(answer) => return answer,
+            Err(answer) => last = Some(answer),
+        }
+    }
+    last.unwrap_or_else(|| problem_response(504, "target NF unreachable"))
+}
+
+/// Send `request` to `hop`. An error when it was not sent, so another one can have it.
+async fn forward_to_hop(
+    hop: &Hop,
+    target: Option<&str>,
+    path: &str,
+    request: &HttpRequest,
+    policy: &N32fForwardPolicy,
+) -> Result<RelayedAnswer, RelayedAnswer> {
+    let what = if hop.is_scp { "SCP" } else { "target NF" };
+    // #1870: a peer-supplied target is checked before anything is dialled.
+    let refused = |what: &str, of: &str, e: String| {
+        log::warn!("N32-f: refusing {what} [{}]: {e}", target_origin(of));
+        problem_response(400, &format!("bad target apiRoot: {e}"))
+    };
+    let mut request = request.clone();
+    if let Some(target) = target.filter(|_| hop.is_scp) {
+        policy
+            .admits_behind_scp(target)
+            .map_err(|e| refused("target NF", target, e))?;
+        request.http.set_header(TARGET_APIROOT, target);
+    }
+    let (origin, prefix) =
+        split_api_root(&hop.api_root).unwrap_or_else(|| (hop.api_root.clone(), ""));
+    let client = policy
+        .client_for(&origin)
+        .map_err(|e| refused(what, &hop.api_root, e))?;
+    request.header.uri = format!("{prefix}{path}");
 
     match client.send_request(request).await {
         Ok(resp) => {
             let headers = relayed_response_headers(&resp.http.headers);
             let body = body_of(&resp.http);
-            (resp.status, headers, body)
+            Ok((resp.status, headers, body))
         }
         Err(e) => {
             log::warn!(
-                "N32-f: forward to target NF [{}] failed: {e}",
-                target_origin(&api_root)
+                "N32-f: forward to {what} [{}] failed: {e}",
+                target_origin(&hop.api_root)
             );
-            problem_response(504, &format!("target NF unreachable: {e}"))
+            let answer = problem_response(504, &format!("{what} unreachable: {e}"));
+            if never_sent(&e) {
+                Err(answer)
+            } else {
+                Ok(answer)
+            }
         }
     }
+}
+
+/// The status, headers and body of an answer.
+type RelayedAnswer = (u16, Vec<(String, String)>, Option<Vec<u8>>);
+
+/// Set with `--telescopic-fqdn`.
+fn telescopic_writer() -> Option<telescopic::Writer> {
+    let ctx = sepp_self();
+    let context = ctx.read().ok()?;
+    Some(telescopic::Writer {
+        sepp: context.sender.clone()?,
+        port: context.telescopic_port?,
+    })
+}
+
+/// Whether `host` is of another PLMN, and not itself a telescopic FQDN of this SEPP.
+fn is_foreign_host(host: &str) -> bool {
+    let host = normalized_sepp_fqdn(host);
+    host.ends_with(".3gppnetwork.org") && crate::sbi_path::is_fqdn_in_vplmn(&host)
 }
 
 fn problem_response(status: u16, detail: &str) -> (u16, Vec<(String, String)>, Option<Vec<u8>>) {
@@ -2694,6 +2859,21 @@ fn target_of(url: &str, headers: &[(String, String)]) -> Result<String, ForwardE
         .ok_or_else(|| "no apiRoot of the target NF".into())
 }
 
+/// The apiRoot of the peer SEPP by its FQDN, which stands in the request URI when the
+/// request names no target NF (TS 29.500 §6.10.12.3.3).
+fn api_root_of_peer(node: &SeppNode, dialled: &str) -> String {
+    let fqdn = normalized_sepp_fqdn(&node.receiver);
+    match parse_api_root(dialled) {
+        Ok((true, _, 443)) | Err(_) => format!("https://{fqdn}"),
+        Ok((https, _, port)) => format!("{}://{fqdn}:{port}", if https { "https" } else { "http" }),
+    }
+}
+
+/// Whether a request names no target NF, and an SCP of the target PLMN selects it.
+fn is_without_target(url: &str, headers: &[(String, String)]) -> bool {
+    target_of(url, headers).is_err() && indirect::is_for_an_scp(&headers.iter().cloned().collect())
+}
+
 /// Send a request to the peer SEPP in TLS mode: the request itself, with the
 /// apiRoot of that SEPP (TS 29.573 §5.3.3.1, TS 29.500 §6.1.4.3.4). Hop-by-hop
 /// headers stay here.
@@ -2705,11 +2885,16 @@ async fn forward_in_tls_mode(
     headers: &[(String, String)],
     body: Option<&[u8]>,
 ) -> Result<HttpResponse, ForwardError> {
-    let target = target_of(url, headers)?;
+    let without_target = is_without_target(url, headers);
+    let target = if without_target {
+        api_root_of_peer(node, node.peer_api_root.as_deref().unwrap_or_default())
+    } else {
+        target_of(url, headers)?
+    };
     let path = path_and_query_from_url(url);
     // Without the header at both SEPPs the request URI names the target NF. The
     // connection is to the peer SEPP either way.
-    let by_header = target_header_negotiated(node);
+    let by_header = target_header_negotiated(node) && !without_target;
     let mut request = HttpRequest::get(if by_header {
         path
     } else {
@@ -2876,7 +3061,11 @@ pub async fn forward_via_n32f(
         SecurityCapability::Prins => {
             // The request line names the target NF, not the header (TS 29.500
             // §6.1.4.3.4, TS 33.501 §13.1.1.2).
-            let target = target_of(url, &headers)?;
+            let target = if is_without_target(url, &headers) {
+                api_root_of_peer(&node, &api_root)
+            } else {
+                target_of(url, &headers)?
+            };
             let url = format!("{target}{}", path_and_query_from_url(url));
             let mut headers = headers;
             headers.retain(|(name, _)| !name.eq_ignore_ascii_case(TARGET_APIROOT));
@@ -3091,6 +3280,26 @@ fn path_and_query(request: &HttpRequest) -> String {
     }
 }
 
+/// Nnrf_NFDiscovery, whose answers have the FQDNs of NFs.
+const DISCOVERY_PATH: &str = "/nnrf-disc/";
+
+/// With `--telescopic-fqdn`: the NFs that the NRF of the other PLMN found, by telescopic
+/// FQDNs (TS 33.501 §13.1.1.1 a).
+fn write_telescopic_names(answer: &mut HttpResponse) {
+    let Some(writer) = telescopic_writer().filter(|_| answer.status == 200) else {
+        return;
+    };
+    let content_type = answer.http.get_header("Content-Type").cloned();
+    let body = body_of(&answer.http);
+    let new = content_type
+        .zip(body)
+        .and_then(|(kind, body)| writer.rewrite_body(&kind, &body, &is_foreign_host));
+    if let Some((_, body)) = new {
+        answer.http.content = None;
+        answer.http.binary_content = Some(body.into());
+    }
+}
+
 /// Consumer SBI handler: forward outbound VPLMN requests through the peer
 /// SEPP via N32-f, relaying the peer's response.
 async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
@@ -3122,23 +3331,63 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
         .find(|(k, _)| k.eq_ignore_ascii_case(TARGET_APIROOT))
         .map(|(_, v): (&String, &String)| v.clone());
 
-    let Some(target_apiroot) = target_apiroot else {
-        log::debug!(
-            "SBI request without target-apiRoot refused: {}",
-            logged_method(&method)
-        );
-        return send_error(
-            400,
-            "Bad Request",
-            "Missing 3gpp-sbi-target-apiroot (not a roaming request)",
-            Some("MANDATORY_IE_INCORRECT"),
-        );
+    // TS 33.501 §13.1.1.1 step 3: a telescopic FQDN, in the header or as the authority of the
+    // request, stands for the FQDN of the target NF.
+    let own_fqdn = sepp_self().read().ok().and_then(|c| c.sender.clone());
+    let resolve = |api_root: &str| match &own_fqdn {
+        Some(own) => telescopic::resolve_target(api_root, own),
+        None => telescopic::Target::Plain,
+    };
+    let resolved = match (&target_apiroot, &request.header.authority) {
+        (Some(target), _) => resolve(target),
+        // Its port is the one of this SEPP.
+        (None, Some(authority)) => {
+            let host = authority
+                .rsplit_once(':')
+                .map_or(&authority[..], |(h, _)| h);
+            resolve(&format!("https://{host}"))
+        }
+        (None, None) => telescopic::Target::Plain,
+    };
+    let target_apiroot = match resolved {
+        telescopic::Target::Original(original) => Some(original),
+        telescopic::Target::Plain => target_apiroot,
+        telescopic::Target::Unknown => {
+            log::warn!("SBI forward: a telescopic FQDN with a label that is not known");
+            return send_error(
+                404,
+                "Not Found",
+                "No NF for this telescopic FQDN",
+                Some("TARGET_NF_NOT_REACHABLE"),
+            );
+        }
     };
 
-    // Select the peer SEPP by the VPLMN encoded in the target-apiRoot.
-    let node = match crate::sbi_path::select_peer_for_target(&target_apiroot) {
+    // Select the peer SEPP by the VPLMN encoded in the target-apiRoot, else by what the
+    // request has for an SCP of the target PLMN (TS 29.500 §6.10.12.3.3).
+    let selected = match &target_apiroot {
+        Some(target) => crate::sbi_path::select_peer_for_target(target).map_err(NoPeer::Unknown),
+        None => indirect::peer_for(&request.http.headers.clone().into_iter().collect()),
+    };
+    let node = match selected {
         Ok(node) => node,
-        Err(e) => {
+        Err(NoPeer::NotSaid) => {
+            log::debug!(
+                "SBI request without target-apiRoot refused: {}",
+                logged_method(&method)
+            );
+            return send_error(
+                400,
+                "Bad Request",
+                "Missing 3gpp-sbi-target-apiroot (not a roaming request)",
+                Some("MANDATORY_IE_INCORRECT"),
+            );
+        }
+        Err(NoPeer::Invalid(e)) => {
+            log::warn!("SBI forward: {e}");
+            return send_error(400, "Bad Request", &e, Some("OPTIONAL_IE_INCORRECT"));
+        }
+        Err(NoPeer::Unknown(e)) => {
             log::error!("SBI forward: {e}");
             return send_error(404, "Not Found", &e, Some("TARGET_NF_NOT_REACHABLE"));
         }
@@ -3159,6 +3408,10 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    if let Some(target) = target_apiroot {
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case(TARGET_APIROOT));
+        headers.push((TARGET_APIROOT.to_string(), target));
+    }
     let production = SbiProfile::resolve().is_production();
     if let Err(refused) = state_originating_network(&mut headers, production) {
         return *refused;
@@ -3180,6 +3433,9 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
             answer.http.headers = headers.into_iter().collect();
             if answer.http.binary_content.is_some() {
                 answer.http.content = None;
+            }
+            if method.eq_ignore_ascii_case("GET") && uri.starts_with(DISCOVERY_PATH) {
+                write_telescopic_names(&mut answer);
             }
             answer
         }

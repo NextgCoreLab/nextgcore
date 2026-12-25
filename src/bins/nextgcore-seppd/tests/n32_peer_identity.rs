@@ -3179,3 +3179,44 @@ async fn a_peer_over_its_limit_gets_429_and_another_is_served() {
     assert_eq!(a.send_tls(&home.target, None).await.0, 204, "N32-f goes on");
     set_limits(NO_LIMIT, NO_LIMIT);
 }
+
+/// #1870 for SCPs: a peer SEPP names an SCP, and a target NF behind it, inside this PLMN
+/// only.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_scp_that_a_peer_names_is_in_this_plmn() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(false).await;
+    let a = home.peer(&[A]);
+    let offer = json!({
+        "sender": A,
+        "supportedSecCapabilityList": ["TLS"],
+        "plmnIdList": claim(&[("001", "01")]),
+        "3GppSbiTargetApiRootSupported": true,
+    });
+    let (status, body) = a
+        .post("/n32c-handshake/v1/exchange-capability", offer)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let own = home.target.as_str();
+    let cleartext = own.replace("https", "http");
+    let outside = "https://scp.outside.example";
+    for (scp, target, status) in [
+        (own, None, 204),
+        (own, Some(own), 204),
+        (outside, None, 400),
+        (&cleartext, None, 400),
+        (own, Some(outside), 400),
+        ("scp", None, 400),
+    ] {
+        let mut request = SbiRequest::get("/nudm-sdm/v2/x/am-data");
+        request.http.set_header("3gpp-Sbi-Scp-apiRoot", scp);
+        if let Some(target) = target {
+            request.http.set_header("3gpp-Sbi-Target-apiRoot", target);
+        }
+        let before = home.hits();
+        let (got, body) = a.send(request).await;
+        assert_eq!(got, status, "{scp} {target:?}: {body}");
+        let reached = home.hits() - before;
+        assert_eq!(reached, usize::from(status == 204), "{scp} {target:?}");
+    }
+}

@@ -19,26 +19,34 @@
 //!   mapping. The clause's own wording — "determine if there is an **existing
 //!   mapping**" — is why this side is a store lookup and can legitimately 404.
 //!
-//! # Why the label is a hash
+//! # The label
 //!
 //! TS 23.003 §28.5.2 requires the foreign FQDN to be replaced by **one** label
 //! (RFC 2818 wildcard certificates cover a single subdomain level only) and NOTE 1
 //! says explicitly that *"how a SEPP constructs the label to replace the other PLMN
-//! FQDN is implementation specific"*.
+//! FQDN is implementation specific"*. There are two forms:
 //!
-//! This SEPP uses `tl` + the first 16 octets of `SHA-256(foreign FQDN)` in hex:
+//! * **The name itself** with `--` for each period, and `--p<port>` at the end for the
+//!   authority of a URI with a port: `amf1--5gc--mnc001--mcc001--3gppnetwork--org`. TS
+//!   33.501 §13.1.1.1 step 3 has the SEPP replace "the unique delimiter in the label
+//!   with the period character". Nothing is stored, so another SEPP of the PLMN, or
+//!   this one after a restart, knows the name too.
+//! * **`tl` and the first 16 octets of its SHA-256 in hex** for a name that the first
+//!   form cannot carry: one with `--` in it, or longer than a label. These are in a
+//!   bounded store.
 //!
-//! * **One label, always valid.** 34 characters of `[a-z0-9]` starting with a
-//!   letter, so it is inside the 63-octet DNS label limit and is a legal hostname
-//!   label for *any* input FQDN — including ones already containing hyphens, which
-//!   a dots-to-hyphens transliteration could not encode unambiguously.
-//! * **Deterministic.** The same foreign FQDN always yields the same label, so
-//!   repeated §5.4.2 requests are idempotent and a consumer can cache.
-//! * **Not invertible without the store**, which is what §5.4.3 already assumes.
+//! # In messages (`--telescopic-fqdn`)
+//!
+//! For NFs that do not use `3gpp-Sbi-Target-apiRoot`, seppd writes telescopic FQDNs
+//! into what comes from another PLMN (TS 33.501 §13.1.1.1): the names in a discovery
+//! answer, and the URIs in the body of a request, which are its callback URIs. A
+//! telescopic FQDN as the target of a request is understood always.
 
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
+use nextgcore_sbi::multipart;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 /// `TelescopicMapping` (`TS29573_SeppTelescopicFqdnMapping.yaml:76-86`). The schema
@@ -69,7 +77,7 @@ pub struct TelescopicMapping {
 /// is a response the procedure already defines.
 pub const MAX_TELESCOPIC_MAPPINGS: usize = 8192;
 
-/// Prefix on every generated label. A DNS label must not start with a digit for
+/// Prefix on every label that is a hash. A DNS label must not start with a digit for
 /// some resolvers and must not start with a hyphen at all, so the hex digest is
 /// prefixed rather than used bare.
 const LABEL_PREFIX: &str = "tl";
@@ -80,14 +88,61 @@ fn store() -> &'static RwLock<HashMap<String, String>> {
     MAPPINGS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// The single label that stands for `foreign_fqdn` in a telescopic FQDN.
-///
-/// Case-insensitive: DNS names are, so `NRF.Example.Com` and `nrf.example.com` are
-/// the same NF and must not get two different labels (a consumer that normalised
-/// its input differently would otherwise fail a sibling SEPP's reverse lookup).
-/// A trailing root dot is stripped for the same reason.
+/// The telescopic label for a foreign FQDN, or for the authority of a URI. Without its
+/// own period and always the same for one name, in any case and with or without a
+/// trailing dot.
 pub fn label_for(foreign_fqdn: &str) -> String {
     let normalised = normalise_fqdn(foreign_fqdn);
+    written_label(&normalised).unwrap_or_else(|| hashed_label(&normalised))
+}
+
+/// The longest DNS label.
+const MAX_LABEL: usize = 63;
+
+/// The label that has the name in it, if one can: `None` for a name that would not
+/// come back from it.
+fn written_label(authority: &str) -> Option<String> {
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port.parse::<u16>().ok()?)),
+        None => (authority, None),
+    };
+    let plain = |label: &str| {
+        !label.is_empty()
+            && !label.contains("--")
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let last = host.rsplit('.').next()?;
+    if !host.contains('.')
+        || !host.split('.').all(plain)
+        || !host.starts_with(|c: char| c.is_ascii_lowercase())
+        || !last.bytes().all(|b| b.is_ascii_lowercase())
+    {
+        return None;
+    }
+    let mut label = host.replace('.', "--");
+    if let Some(port) = port {
+        label.push_str(&format!("--p{port}"));
+    }
+    (label.len() <= MAX_LABEL).then_some(label)
+}
+
+/// The name in a [`written_label`].
+fn name_in(label: &str) -> Option<String> {
+    let mut authority = label.replace("--", ".");
+    let last = authority.rfind('.')?;
+    if let Some(port) = authority[last + 1..].strip_prefix('p') {
+        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            authority = format!("{}:{port}", &authority[..last]);
+        }
+    }
+    (written_label(&authority)? == label).then_some(authority)
+}
+
+fn hashed_label(normalised: &str) -> String {
     let digest = Sha256::digest(normalised.as_bytes());
     let mut label = String::with_capacity(LABEL_PREFIX.len() + 32);
     label.push_str(LABEL_PREFIX);
@@ -111,7 +166,9 @@ fn normalise_fqdn(fqdn: &str) -> String {
 pub fn map_foreign_fqdn(foreign_fqdn: &str, sepp_domain: &str) -> TelescopicMapping {
     let normalised = normalise_fqdn(foreign_fqdn);
     let label = label_for(&normalised);
-    if let Ok(mut map) = store().write() {
+    if name_in(&label).is_some() {
+        // It has the name in it.
+    } else if let Ok(mut map) = store().write() {
         match map.get(&label) {
             // Already known: nothing to do, and re-inserting must not count
             // against the cap.
@@ -143,11 +200,150 @@ pub fn map_foreign_fqdn(foreign_fqdn: &str, sepp_domain: &str) -> TelescopicMapp
 /// §5.4.3: the foreign FQDN a previously-issued `label` stands for, if this SEPP
 /// issued it. `None` is the procedure's own "no existing mapping" answer.
 pub fn resolve_label(label: &str) -> Option<String> {
-    store()
-        .read()
-        .ok()?
-        .get(&label.trim().to_ascii_lowercase())
-        .cloned()
+    let label = label.trim().to_ascii_lowercase();
+    name_in(&label).or_else(|| store().read().ok()?.get(&label).cloned())
+}
+
+/// What the target of a request is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// No telescopic FQDN of this SEPP.
+    Plain,
+    /// The apiRoot of the NF that the telescopic FQDN stands for.
+    Original(String),
+    /// A name under the domain of this SEPP with a label that nobody mapped.
+    Unknown,
+}
+
+/// What `api_root` stands for at the SEPP with the FQDN `sepp`. Its port counts unless
+/// the label has one, as that of a URI does.
+pub fn resolve_target(api_root: &str, sepp: &str) -> Target {
+    let Some((scheme, rest)) = api_root.trim().split_once("://") else {
+        return Target::Plain;
+    };
+    let at = rest.find('/').unwrap_or(rest.len());
+    let (authority, prefix) = rest.split_at(at);
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let host = normalise_fqdn(host);
+    let sepp = normalise_fqdn(sepp);
+    let label = host
+        .strip_suffix(&sepp)
+        .and_then(|label| label.strip_suffix('.'))
+        .filter(|label| !sepp.is_empty() && !label.contains('.'));
+    let Some(label) = label else {
+        return Target::Plain;
+    };
+    match (resolve_label(label), port) {
+        (None, _) => Target::Unknown,
+        (Some(name), Some(port)) if !name.contains(':') => {
+            Target::Original(format!("{scheme}://{name}:{port}{prefix}"))
+        }
+        (Some(name), _) => Target::Original(format!("{scheme}://{name}{prefix}")),
+    }
+}
+
+/// Writes telescopic FQDNs of this SEPP for the names of other PLMNs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Writer {
+    /// The FQDN of this SEPP.
+    pub sepp: String,
+    /// The port where the NFs of this PLMN reach it.
+    pub port: u16,
+}
+
+impl Writer {
+    /// The telescopic FQDN of `authority`; `None` when its label could not be stored.
+    fn name_for(&self, authority: &str) -> Option<String> {
+        let label = map_foreign_fqdn(authority, &self.sepp).telescopic_label?;
+        resolve_label(&label)?;
+        Some(format!("{label}.{}", normalise_fqdn(&self.sepp)))
+    }
+
+    /// `uri` at this SEPP, when it is absolute and at an FQDN that `is_foreign`.
+    fn uri(&self, uri: &str, is_foreign: &impl Fn(&str) -> bool) -> Option<String> {
+        let (scheme, rest) = uri.split_once("://")?;
+        let port = match scheme.to_ascii_lowercase().as_str() {
+            "https" => 443,
+            "http" => 80,
+            _ => return None,
+        };
+        let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => (host, port.parse().ok()?),
+            None => (authority, port),
+        };
+        if !is_foreign(host) {
+            return None;
+        }
+        // With its port, as that of the new URI is the one of this SEPP.
+        let name = self.name_for(&format!("{}:{port}", normalise_fqdn(host)))?;
+        Some(format!("{scheme}://{name}:{}{path}", self.port))
+    }
+
+    /// Replace every foreign name in `json`: in URIs, and in the FQDN attributes of an NF
+    /// profile (TS 29.510 §6.1.6.2.2, §6.1.6.2.3). How many there were.
+    pub fn rewrite(&self, json: &mut Value, is_foreign: &impl Fn(&str) -> bool) -> usize {
+        match json {
+            Value::String(text) => match self.uri(text, is_foreign) {
+                Some(new) => {
+                    *text = new;
+                    1
+                }
+                None => 0,
+            },
+            Value::Array(items) => items.iter_mut().map(|v| self.rewrite(v, is_foreign)).sum(),
+            Value::Object(members) => members
+                .iter_mut()
+                .map(|(key, value)| match value {
+                    Value::String(name)
+                        if matches!(key.as_str(), "fqdn" | "interPlmnFqdn") && is_foreign(name) =>
+                    {
+                        match self.name_for(name) {
+                            Some(new) => {
+                                *name = new;
+                                1
+                            }
+                            None => 0,
+                        }
+                    }
+                    value => self.rewrite(value, is_foreign),
+                })
+                .sum(),
+            _ => 0,
+        }
+    }
+
+    /// [`Self::rewrite`] for a body of `content_type`: JSON of any kind, or the JSON part of
+    /// a `multipart/related` one. `None` when nothing in it changes; else the body with
+    /// its `Content-Type`.
+    pub fn rewrite_body(
+        &self,
+        content_type: &str,
+        body: &[u8],
+        is_foreign: &impl Fn(&str) -> bool,
+    ) -> Option<(String, Vec<u8>)> {
+        let change = |text: &[u8]| {
+            let mut json: Value = serde_json::from_slice(text).ok()?;
+            (self.rewrite(&mut json, is_foreign) > 0).then(|| json.to_string())
+        };
+        if multipart::is_multipart_related(content_type) {
+            let message = multipart::decode(content_type, body).ok()?;
+            let json = change(message.json?.as_bytes())?;
+            let boundary = multipart::generate_boundary();
+            return Some((
+                multipart::content_type_with_boundary(&boundary),
+                multipart::encode(Some(&json), &message.parts, &boundary),
+            ));
+        }
+        let media_type = content_type.split(';').next()?.trim().to_ascii_lowercase();
+        if !media_type.ends_with("json") {
+            return None;
+        }
+        Some((content_type.to_string(), change(body)?.into_bytes()))
+    }
 }
 
 /// Number of stored mappings (diagnostics and tests).
@@ -214,7 +410,7 @@ mod tests {
             assert!(
                 label
                     .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()),
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
                 "label must be a legal hostname label; got {label}"
             );
             assert!(
@@ -266,5 +462,154 @@ mod tests {
         assert_eq!(again.telescopic_label, mapping.telescopic_label);
         assert_eq!(mapping_count(), before);
         clear_mappings();
+    }
+
+    const SEPP: &str = "sepp.5gc.mnc070.mcc999.3gppnetwork.org";
+    const AMF: &str = "amf1.5gc.mnc001.mcc001.3gppnetwork.org";
+
+    #[test]
+    fn a_label_has_the_name_in_it_or_is_stored() {
+        let _g = lock();
+        clear_mappings();
+        let long = format!("{}.{AMF}", "x".repeat(40));
+        let odd = [
+            "a--b.example.org",
+            "1.example.org",
+            "nf.example.p80",
+            "nf-.example.org",
+            &long,
+        ];
+        for (name, stored) in [
+            (AMF, false),
+            ("nrf.example.org:8443", false),
+            ("nf-1.example.org", false),
+        ]
+        .into_iter()
+        .chain(odd.map(|name| (name, true)))
+        {
+            clear_mappings();
+            let label = map_foreign_fqdn(name, SEPP).telescopic_label.unwrap();
+            assert!(label.len() <= MAX_LABEL && !label.contains('.'), "{label}");
+            assert_eq!(resolve_label(&label.to_uppercase()).as_deref(), Some(name));
+            assert_eq!(mapping_count(), usize::from(stored), "{name}");
+        }
+        clear_mappings();
+        // A label that this SEPP would not have made is nobody's.
+        for label in [
+            "",
+            "--",
+            "a--",
+            "a---b--org",
+            "nf--org--p99999",
+            "nf--org--p080",
+            "tl00",
+        ] {
+            assert_eq!(resolve_label(label), None, "{label:?}");
+        }
+    }
+
+    #[test]
+    fn a_target_under_the_domain_of_the_sepp_stands_for_another() {
+        let _g = lock();
+        let bare = label_for(AMF);
+        let with_port = label_for(&format!("{AMF}:8443"));
+        let original = |text: String| Target::Original(text);
+        for (target, want) in [
+            (
+                format!("https://{bare}.{SEPP}"),
+                original(format!("https://{AMF}")),
+            ),
+            (
+                format!("https://{bare}.{}.:7443/p", SEPP.to_uppercase()),
+                original(format!("https://{AMF}:7443/p")),
+            ),
+            (
+                format!("https://{with_port}.{SEPP}:7777"),
+                original(format!("https://{AMF}:8443")),
+            ),
+            (format!("https://nobody.{SEPP}"), Target::Unknown),
+            (format!("https://{bare}.x.{SEPP}"), Target::Plain),
+            (format!("https://{SEPP}"), Target::Plain),
+            (format!("https://x{SEPP}"), Target::Plain),
+            (format!("https://{AMF}"), Target::Plain),
+            (bare.clone(), Target::Plain),
+        ] {
+            assert_eq!(resolve_target(&target, SEPP), want, "{target}");
+        }
+        assert_eq!(resolve_target("https://a.b", ""), Target::Plain);
+    }
+
+    #[test]
+    fn foreign_names_in_a_body_become_telescopic() {
+        let _g = lock();
+        let writer = Writer {
+            sepp: SEPP.to_string(),
+            port: 7777,
+        };
+        let foreign = |host: &str| {
+            host.to_ascii_lowercase()
+                .ends_with(".mcc001.3gppnetwork.org")
+        };
+        let at = |port: u16| format!("{}.{SEPP}:7777", label_for(&format!("{AMF}:{port}")));
+        let body = serde_json::json!({
+            "callbackReference": format!("https://{AMF}/cb?x=1"),
+            "list": [{ "uri": format!("http://{AMF}:8080") }, "https://amf.home.example/cb", 7],
+            "text": AMF,
+            "fqdn": AMF,
+            "bad": format!("https://{AMF}:x/"),
+        });
+        let (kind, new) = writer
+            .rewrite_body(
+                "application/json; charset=utf-8",
+                body.to_string().as_bytes(),
+                &foreign,
+            )
+            .unwrap();
+        assert_eq!(kind, "application/json; charset=utf-8");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&new).unwrap(),
+            serde_json::json!({
+                "callbackReference": format!("https://{}/cb?x=1", at(443)),
+                "list": [{ "uri": format!("http://{}", at(8080)) }, "https://amf.home.example/cb", 7],
+                "text": AMF,
+                "fqdn": format!("{}.{SEPP}", label_for(AMF)),
+                "bad": format!("https://{AMF}:x/"),
+            })
+        );
+        // A second pass finds nothing more, and other bodies stay as they are.
+        assert_eq!(
+            writer.rewrite_body("application/json", &new, &foreign),
+            None
+        );
+        for (kind, text) in [
+            ("application/json", "{\"a\": 1.10}".to_string()),
+            ("application/json", format!("{{\"a\": \"https://{AMF}/\"")),
+            ("text/plain", body.to_string()),
+            ("multipart/related", body.to_string()),
+        ] {
+            assert_eq!(
+                writer.rewrite_body(kind, text.as_bytes(), &foreign),
+                None,
+                "{kind} {text}"
+            );
+        }
+
+        let part = nextgcore_sbi::message::SbiPart {
+            content_id: Some("n1".to_string()),
+            content_type: Some("application/vnd.3gpp.5gnas".to_string()),
+            data: vec![0, 255, 13, 10].into(),
+        };
+        let json = format!("{{\"vsmfPduSessionUri\":\"https://{AMF}/x\"}}");
+        let body = multipart::encode(Some(&json), std::slice::from_ref(&part), "b");
+        let (kind, new) = writer
+            .rewrite_body("multipart/related; boundary=b", &body, &foreign)
+            .unwrap();
+        let message = multipart::decode(&kind, &new).unwrap();
+        assert_eq!(
+            message.json.unwrap(),
+            format!("{{\"vsmfPduSessionUri\":\"https://{}/x\"}}", at(443))
+        );
+        assert_eq!(message.parts[0].data, part.data);
+        assert_eq!(message.parts[0].content_id, part.content_id);
     }
 }

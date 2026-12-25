@@ -621,7 +621,7 @@ pub fn select_peer_for_target(target_apiroot: &str) -> Result<crate::context::Se
 
 /// Check if FQDN is in VPLMN (visited PLMN)
 /// Port of nextgcore_sbi_fqdn_in_vplmn
-fn is_fqdn_in_vplmn(fqdn: &str) -> bool {
+pub(crate) fn is_fqdn_in_vplmn(fqdn: &str) -> bool {
     // Check if the FQDN contains a different PLMN ID than our serving PLMNs
     // Format: xxx.5gc.mnc<MNC>.mcc<MCC>.3gppnetwork.org
     if !fqdn.contains(".3gppnetwork.org") {
