@@ -160,6 +160,9 @@ pub struct PccDecisions {
     /// `lastReqRuleData`: the rule data the PCF asked for last (§4.1.6), less what
     /// was answered or can no longer be ([`Self::take_allocated`]).
     pub last_req_rule_data: Vec<serde_json::Value>,
+    /// `revalidationTime` (#2727), while the trigger `RE_TIMEOUT` is in force and until
+    /// the policy was asked for (§4.2.3.4).
+    pub revalidation_time: Option<String>,
 }
 
 impl PccDecisions {
@@ -205,6 +208,13 @@ impl PccDecisions {
             Some(serde_json::Value::Null) => self.last_req_rule_data.clear(),
             Some(serde_json::Value::Array(r)) => self.last_req_rule_data = r.clone(),
             _ => {}
+        }
+        if let Some(time) = json.get("revalidationTime") {
+            self.revalidation_time = time.as_str().map(str::to_string);
+        }
+        let mut triggers = self.policy_ctrl_req_triggers.iter();
+        if !triggers.any(|t| t == "RE_TIMEOUT") {
+            self.revalidation_time = None;
         }
     }
 
@@ -1554,6 +1564,7 @@ async fn nsac_decrease(
 
 /// Context for the SM Policy Create request (TS 29.512 §5.6.2.3
 /// SmPolicyContextData mandatory attributes).
+#[derive(Default)]
 pub struct SmPolicyCreateContext<'a> {
     /// The UE, as in [`crate::context::PolicyBinding::supi`].
     pub supi: &'a str,
@@ -1578,6 +1589,10 @@ pub struct SmPolicyCreateContext<'a> {
     /// §4.2.7), forwarded from the CreateSMContext request; see
     /// [`origination_timestamp_for_create`]. `None` sends no header.
     pub origination_timestamp: Option<&'a str>,
+    /// What the AMF gave of these (#2721, #2722).
+    pub gpsi: Option<&'a str>,
+    pub pei: Option<&'a str>,
+    pub access: Option<&'a crate::ue_access::UeAccess>,
 }
 
 /// TS 29.502 §6.1.2.3.2 custom header.
@@ -1695,11 +1710,19 @@ pub async fn sm_policy_create(
         "notificationUri": ctx.notification_uri,
         "ipv4Address": format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
         "sliceInfo": slice_info,
-        "servingNetwork": { "mcc": "001", "mnc": "01" },
         // #1398: PCSCF-Restoration-Enhancement (TS 29.512 Table 5.8-1 feature 9,
         // bit 8), acted on in `handle_sm_policy_notify`. Nothing else.
         "suppFeat": sm_policy_supported_features(),
     });
+    // #2721, #2722, TS 29.512 §4.2.2.2: "if available".
+    for (name, value) in ctx.access.map(|a| a.attributes()).unwrap_or_default() {
+        body[name] = value;
+    }
+    for (name, value) in [("gpsi", ctx.gpsi), ("pei", ctx.pei)] {
+        if let Some(value) = value {
+            body[name] = value.into();
+        }
+    }
     // #2730, TS 29.512 §4.2.2.9: "supi" is mandatory, so it has the PEI here too, and
     // "invalidSupi" says that it is none.
     if crate::context::is_pei(ctx.supi) {
@@ -3548,6 +3571,7 @@ mod tests {
                 "http://127.0.0.1:9/nsmf-callback/v1/1/sm-policy-notify/0123456789abcdef",
             subs_sess_ambr: None,
             origination_timestamp: None,
+            ..Default::default()
         };
 
         let run = async {
@@ -3663,6 +3687,7 @@ mod tests {
             notification_uri: "http://127.0.0.1:9/cb",
             subs_sess_ambr: None,
             origination_timestamp: origination.as_deref(),
+            ..Default::default()
         };
         // The same create twice, as a re-send: the same value both times.
         for _ in 0..2 {
@@ -3761,6 +3786,7 @@ mod tests {
             notification_uri: "http://127.0.0.1:9/cb",
             subs_sess_ambr: Some(&both),
             origination_timestamp: None,
+            ..Default::default()
         };
         let run = async {
             sm_policy_create(&pcf, &base).await.expect("create");
@@ -3877,6 +3903,7 @@ mod tests {
             notification_uri: "http://127.0.0.1:9/cb",
             subs_sess_ambr: None,
             origination_timestamp: None,
+            ..Default::default()
         };
         let res = tokio::time::timeout(Duration::from_secs(8), sm_policy_create(&pcf, &ctx))
             .await

@@ -74,6 +74,7 @@ mod qos_mon; // #1390: QOS_MON through per QoS flow QoS monitoring (N4 SRR, N2 i
 mod qos_notification; // #3156: the NG-RAN cannot keep the QoS of a flow, or can again
 mod reconcile; // #1875: parked release-side cleanups, retried until delivered
 mod restoration; // #193: restoration signalling for resources the UPF no longer holds
+mod revalidation; // #2727: the time by which the PCF wants to be asked again
 mod session_extensions; // #199-#201: IPv6 dual-stack, SSC modes, Ethernet PDU
 mod session_metrics; // #1368: PDU session establishment counters (TS 28.552 §5.3.1)
 mod session_modification;
@@ -84,6 +85,7 @@ mod state_writer; // #3232: the durable state is written off the request path
 mod timer;
 mod transport_marking; // #2757: the DSCP of a QoS flow, from its 5QI and ARP (TS 29.244 §5.4.13)
 mod udm; // #79: Nudm_UECM_Registration + Nudm_SDM_Get sm-data
+mod ue_access; // #2722, #2727: the access of a session, for the PCF
 mod ue_reachability; // #1707: UE unreachable after paging (TS 23.502 §4.2.3.3 steps 3a, 3c)
 mod ue_request; // #2740: the QoS a UE asks for
 mod up_path; // #994: PFCP Node Report, user plane path failure and recovery
@@ -898,6 +900,13 @@ struct PolicySection {
     /// #2757: the DSCP by 5QI and ARP, before the standard one ([`transport_marking`]).
     #[serde(default)]
     transport_marking: Vec<transport_marking::Rule>,
+    /// #2727: how long before its `revalidationTime` the PCF is asked ([`revalidation`]).
+    #[serde(default = "revalidation_lead_default")]
+    revalidation_lead_seconds: u32,
+}
+
+fn revalidation_lead_default() -> u32 {
+    revalidation::DEFAULT_LEAD_SECONDS
 }
 
 /// #2507: TS 23.501 §5.7.1.5 has the SMF enforce them.
@@ -967,6 +976,8 @@ struct SmfConfig {
     pcc_sdf_enforcement: bool,
     /// #2757: `smf.policy.transport_marking`, checked.
     transport_marking: Vec<transport_marking::Rule>,
+    /// #2727: `smf.policy.revalidation_lead_seconds`.
+    revalidation_lead_seconds: u32,
 }
 
 impl Default for SmfConfig {
@@ -993,6 +1004,7 @@ impl Default for SmfConfig {
             intermediate_upf: None,
             pcc_sdf_enforcement: pcc_sdf_enforcement_default(),
             transport_marking: Vec::new(),
+            revalidation_lead_seconds: revalidation_lead_default(),
         }
     }
 }
@@ -1089,6 +1101,7 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
         if let Some(policy) = smf.policy {
             config.pcc_sdf_enforcement = policy.pcc_sdf_enforcement;
             config.transport_marking = transport_marking::checked(policy.transport_marking)?;
+            config.revalidation_lead_seconds = policy.revalidation_lead_seconds;
         }
         // #2208: an unusable I-UPF address fails startup.
         if let Some(i) = smf.intermediate_upf {
@@ -1278,6 +1291,7 @@ async fn main() -> Result<()> {
     );
     // #2315: the posture, at every start.
     transport_marking::configure(std::mem::take(&mut config.transport_marking));
+    revalidation::set_lead(config.revalidation_lead_seconds);
     pcc_sdf::set_enabled(config.pcc_sdf_enforcement);
     log::info!(
         "smf.policy.pcc_sdf_enforcement={}: the PCF's PCC rules are {}enforced at the UPF",
@@ -1709,6 +1723,7 @@ async fn main() -> Result<()> {
     // #1028 review m2: paths still failed at the last shutdown are held again.
     up_path::rearm_restored_holds();
     resume_interrupted_releases();
+    revalidation::restored();
 
     // PFCP receive/dispatch loop: responses complete pending transactions;
     // node-level requests (heartbeat, association release) are answered by
@@ -6054,6 +6069,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             "SmContextCreateData without smContextStatusUri (status notifications disabled)"
         );
     }
+    let access = ue_access::UeAccess::of_create(&req_body);
     let serving_nf_id = req_body["servingNfId"].as_str().unwrap_or("");
     let rat_type = req_body["ratType"].as_str().unwrap_or("NR");
     // RedCap (Reduced Capability) UE indication (Rel-17, TS 29.502): drives a
@@ -6683,6 +6699,9 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 // authorisation by -- which is what this leg did before #310.
                 subs_sess_ambr: subscribed.as_ref(),
                 origination_timestamp: origination.as_deref(),
+                gpsi: gpsi.as_deref(),
+                pei: req_body["pei"].as_str().filter(|p| context::is_pei(p)),
+                access: Some(&access),
             };
             match policy::sm_policy_create(&pcf, &create_ctx).await {
                 Ok(decision) => {
@@ -7227,6 +7246,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     // #2313: the create answer's rules, onto which notifies merge
                     // (#2315: less those the UPF refused).
                     pcc_decisions: held_pcc_decisions,
+                    access,
+                    revalidation_timer: 0,
                     // #2315: what the UPF accepted in the establishment.
                     pcc_sdf: sdf_rules.clone(),
                     qos_flows: qos_flows.clone(),
@@ -7268,6 +7289,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         // Issue #191: after the write guard drops (see `SmfContext::persist`).
         context.persist();
     }
+    revalidation::decided(&sm_context_ref, None);
     // #2208: the PCF's QoS monitoring policy for the session, installed at the PSA
     // once the user plane is active (`qos_mon::on_user_plane_active`). Anything a
     // previous holder of the reference left is dropped first.
@@ -9008,6 +9030,10 @@ async fn handle_sm_context_update(sm_context_ref: &str, request: &SbiRequest) ->
         .await;
     if resp.status < 400 {
         rollback.before = None;
+        let body = request.http.content.as_deref();
+        if let Some(body) = body.and_then(|c| serde_json::from_str(c).ok()) {
+            ue_access::updated(sm_context_ref, &body);
+        }
     }
     resp
 }
@@ -15136,7 +15162,7 @@ fn spawn_pcc_rule_report(
 }
 
 /// Send the PCF an Npcf_SMPolicyControl_Update about `what`, off the request path, and apply
-/// its answer. `body` makes it from the session as it is at each attempt; `None` ends it.
+/// its answer ([`send_pcf_update`]).
 fn spawn_pcf_update(
     sm_context_ref: &str,
     association: SmPolicyAssociation,
@@ -15145,40 +15171,61 @@ fn spawn_pcf_update(
 ) {
     let r = sm_context_ref.to_string();
     tokio::spawn(async move {
-        let sm_policy_id = &association.sm_policy_id;
-        let mut wait = RULE_REPORT_WAIT;
-        for attempt in 1..=RULE_REPORT_ATTEMPTS {
-            let current = lookup_policy_binding(&r)
-                .filter(|b| b.sm_policy_id.as_deref() == Some(sm_policy_id.as_str()));
-            let Some(body) = current.and_then(|b| body(&b)) else {
-                return;
-            };
-            let e = match policy::post_sm_policy_update(&association, &body).await {
-                Ok(answer) => {
-                    log::info!("ref={r}: {what} sent to the PCF (smPolicyId={sm_policy_id})");
-                    return apply_pcf_update_answer(&r, answer, what).await;
-                }
-                Err(e) => e,
-            };
-            let again = attempt < RULE_REPORT_ATTEMPTS
-                && match &e {
-                    policy::PolicyError::Rejected { status, .. } => {
-                        *status == 429 || *status >= 500
-                    }
-                    _ => true,
-                };
-            log::warn!(
-                "ref={r}: {what} to the PCF failed (smPolicyId={sm_policy_id}, attempt \
-                 {attempt}): {e}{}",
-                if again { "; sent again" } else { "" }
-            );
-            if !again {
-                return;
-            }
-            tokio::time::sleep(wait).await;
-            wait *= 2;
+        if let Some(Ok(answer)) = send_pcf_update(&r, &association, what, None, body).await {
+            apply_pcf_update_answer(&r, answer, what).await;
         }
     });
+}
+
+/// The PCF did not take an update: it refused it for good, or it could not be reached or
+/// was overloaded at each attempt.
+struct Refused(bool);
+
+/// Send the PCF an Npcf_SMPolicyControl_Update about `what`: its answer. `body` makes it from
+/// the session as it is at each attempt; `None` ends it. `limit` holds each attempt back, not
+/// the waits between them.
+async fn send_pcf_update(
+    r: &str,
+    association: &SmPolicyAssociation,
+    what: &'static str,
+    limit: Option<&'static tokio::sync::Semaphore>,
+    body: impl Fn(&context::PolicyBinding) -> Option<serde_json::Value> + Send,
+) -> Option<Result<serde_json::Value, Refused>> {
+    let sm_policy_id = &association.sm_policy_id;
+    let mut wait = RULE_REPORT_WAIT;
+    let mut attempt = 1;
+    loop {
+        let permit = match limit {
+            Some(limit) => Some(limit.acquire().await.ok()?),
+            None => None,
+        };
+        let current = lookup_policy_binding(r)
+            .filter(|b| b.sm_policy_id.as_deref() == Some(sm_policy_id.as_str()));
+        let body = current.and_then(|b| body(&b))?;
+        let answer = policy::post_sm_policy_update(association, &body).await;
+        drop(permit);
+        let e = match answer {
+            Ok(answer) => {
+                log::info!("ref={r}: {what} sent to the PCF (smPolicyId={sm_policy_id})");
+                return Some(Ok(answer));
+            }
+            Err(e) => e,
+        };
+        let refused = matches!(&e, policy::PolicyError::Rejected { status, .. }
+            if *status != 429 && *status < 500);
+        let again = attempt < RULE_REPORT_ATTEMPTS && !refused;
+        log::warn!(
+            "ref={r}: {what} to the PCF failed (smPolicyId={sm_policy_id}, attempt \
+             {attempt}): {e}{}",
+            if again { "; sent again" } else { "" }
+        );
+        if !again {
+            return Some(Err(Refused(refused)));
+        }
+        tokio::time::sleep(wait).await;
+        wait *= 2;
+        attempt += 1;
+    }
 }
 
 /// How often such an update is sent, and the wait after the first, doubled each time.
@@ -15675,6 +15722,10 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
         ctx.persist();
     }
     drop(_applying);
+    if let Some(enforced) = &sdm_sdf_binding {
+        let before = enforced.pcc_decisions.revalidation_time.as_deref();
+        revalidation::decided(sm_context_ref, before);
+    }
     if let Some(association) = binding.sm_policy() {
         spawn_pcc_rule_report(
             sm_context_ref,
@@ -15869,6 +15920,7 @@ mod tests {
     mod event_targets;
     mod limits;
     mod pcc_rules;
+    mod policy_triggers;
     mod qos_flows;
     mod qos_notification;
     mod restored;
@@ -21560,6 +21612,8 @@ mod tests {
                             "eas-{sm_context_ref}"
                         ))),
                         sm_policy_pcf: crate::policy::PcfIdentity::default(),
+                        access: Default::default(),
+                        revalidation_timer: 0,
                     },
                 );
             }
@@ -30601,7 +30655,11 @@ mod tests {
             let config = load_config(path.to_str().expect("path")).unwrap();
             let _ = std::fs::remove_file(&path);
             assert_eq!(config.pcc_sdf_enforcement, on, "{tail:?}");
+            assert_eq!(config.revalidation_lead_seconds, 10);
         }
+        let policy: PolicySection =
+            serde_yaml::from_str("revalidation_lead_seconds: 60").expect("read (#2727)");
+        assert_eq!(policy.revalidation_lead_seconds, 60);
     }
     // ====================================================================
     // #78: SM context lifecycle
@@ -42989,6 +43047,7 @@ mod tests {
                 notification_uri: &notification_uri,
                 subs_sess_ambr: None,
                 origination_timestamp: None,
+                ..Default::default()
             },
         )
         .await

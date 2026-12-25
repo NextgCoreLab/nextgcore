@@ -961,6 +961,47 @@ sub case_ue_qos {
     push @for_ue, [200, { pccRules => { ue1 => \'null' } }];
     $asks->(10, pack 'H*', '7a00040100' . '0140');
 }
+# The access of the UE in the policy create, its changes, and the revalidation time.
+sub case_policy_access {
+    unlink $arg{state};
+    start('', ARGS => ['--state-file', $arg{state}]);
+    my $network = sub { return { mcc => \'"262"', mnc => \"\"$_[0]\"" } };
+    my $at = sub { my $plmn = $network->('01');
+        return { nrLocation => { tai => { plmnId => $plmn, tac => \'"0001"' }, ncgi => { plmnId => $plmn, nrCellId => \"\"$_[0]\"" } } };
+    };
+    my $amf = sub { my ($id, $guami) = @_;
+        return (servingNfId => "6b1d7e3c-0000-4000-8000-00000000$id", guami => { plmnId => $network->('01'), amfId => \"\"$guami\"" });
+    };
+    my $says = sub { my ($j) = @_;
+        my ($n, $l, $nf) = @{ $j || {} }{qw(servingNetwork userLocationInfo servNfId)};
+        return (network => $n && "$n->{mcc}-$n->{mnc}", cell => $l && $l->{nrLocation}{ncgi}{nrCellId},
+            amf => $nf && substr($nf->{servNfInstId}, -4) . "/$nf->{guami}{amfId}");
+    };
+    my $s = session(1, 5, $amf->('2666', '010041'), servingNetwork => $network->('01'), ueLocation => $at->('000000010'),
+        gpsi => 'msisdn-2722', pei => 'imeisv-3540910000027300');
+    my ($create) = map { $_->{json} } seen('pcf', qr{/sm-policies$});
+    show(create => '201/EST-ACCEPT', access => join('/', map { $_ // 'none' } @$create{qw(accessType ratType)}), $says->($create),
+        ue => join '/', map { $_ // 'none' } @$create{qw(gpsi pei)});
+    pcf_decides($s, { policyCtrlReqTriggers => [qw(PLMN_CH SCNN_CH SCELL_CH RE_TIMEOUT)] });
+    for ([cell => { ueLocation => $at->('000000020') }], [network => { servingNetwork => $network->('02') }],
+        [amf => { $amf->('2727', '020041'), smContextStatusUri => at('amf') . '/namf-callback/v1/status/new' }], [unasked => { ratType => 'NR_REDCAP' }]) {
+        my ($name, $body) = @$_;
+        my $from = now;
+        answer(update($s->{ref}, $body));
+        run(2, sub { seen('pcf', qr{/update$}, $from) });
+        my ($heard) = map { $_->{json} } seen('pcf', qr{/update$}, $from);
+        show(change => $name, pcf => $heard && join('+', @{ $heard->{repPolicyCtrlReqTriggers} }), $name eq 'unasked' ? () : $says->($heard));
+    }
+    my ($from, $time) = (now, int(now) + 16);
+    my $r = pcf_decides($s, { revalidationTime => POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime $time) });
+    run(1);
+    kill_smf();
+    launch();
+    run($time + 3 - now, sub { seen('pcf', qr{/update$}, $from) });
+    my ($asked) = seen('pcf', qr{/update$}, $from);
+    show(revalidation => $r->{status}, asked => $asked && join('+', @{ $asked->{json}{repPolicyCtrlReqTriggers} }),
+        before_the_time => $asked && $asked->{at} < $time ? 'yes' : 'no', smf => 'killed');
+}
 # A rule with a guaranteed bit rate, on a QoS flow of its own. The gNB and the UE take it, the gNB
 # cannot keep the rate for a while, and it has no resources for another one.
 sub case_qos_flow {

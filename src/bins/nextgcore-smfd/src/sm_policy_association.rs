@@ -316,6 +316,7 @@ mod tests {
             notification_uri: "http://127.0.0.1:9/cb",
             subs_sess_ambr: None,
             origination_timestamp: None,
+            ..Default::default()
         }
     }
 
