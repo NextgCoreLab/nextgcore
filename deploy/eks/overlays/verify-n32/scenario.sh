@@ -91,6 +91,7 @@ for d in sepp-home sepp-visited n32-peer; do
   # create, not apply, which would copy the keys into an annotation.
   "${K[@]}" create secret generic "${d}-pki" --from-file="${P}/pki/${d}" >/dev/null || die "cannot create Secret ${d}-pki"
 done
+own="$(cat "${P}/pki/token")" || die "no access token"
 rm -rf "${P}/pki"
 
 # --- 2. the SEPPs -------------------------------------------------------------------------
@@ -143,11 +144,14 @@ send() {
     "https://${sepp}:${at##*:}${path}" >"${S}/${name}.txt" 2>"${S}/${name}.err"
 }
 JSON=(-H 'Content-Type: application/json' --data-binary @-)
+# What shows the home NRF the consumer behind the SEPPs.
+TOKEN=(-H "Authorization: Bearer ${own}")
 # subscribe NAME TO CERT NF [CURL ARGUMENT]...: a subscription with its own callback URI.
 subscribe() {
   local name="$1" to="$2" cert="$3" nf="$4" uri="https://amf.${VISITED_NET}/verify/$1"; shift 4
   # What the visited SEPP adds, if the request does not go through it.
   [[ "${to}" != home ]] || set -- -H "Via: 2.0 SEPP-sepp.${VISITED_NET}" "$@"
+  [[ "$*" == *Authorization:* ]] || set -- "${TOKEN[@]}" "$@"
   echo "${uri}" >"${S}/${name}.sent"
   printf '{"nfStatusNotificationUri":%s"%s"}' "${space}" "${uri}" \
     | send "${name}" "${to}" "${cert}" "${SUBSCRIPTIONS}" -H "3gpp-Sbi-Target-apiRoot: https://${nf}" "${JSON[@]}" "$@"
@@ -185,12 +189,18 @@ request() { # NAME TO CERT
   case "${kind}" in
     get)
       send "$@" '/nnrf-disc/v1/nf-instances?target-nf-type=AMF&requester-nf-type=SMF&supi=imsi-001010000000001' \
-        -H "3gpp-Sbi-Target-apiRoot: https://${NRF}" </dev/null ;;
+        "${TOKEN[@]}" -H "3gpp-Sbi-Target-apiRoot: https://${NRF}" </dev/null ;;
+    register)
+      # The NF of the certificate and of the token, at the home NRF.
+      local nf=5e990000-0032-4000-8000-000000000006
+      printf '{"nfInstanceId": "%s", "nfType": "AMF", "nfStatus": "REGISTERED", "ipv4Addresses": ["192.0.2.1"]}' "${nf}" \
+        | send "$@" "/nnrf-nfm/v1/nf-instances/${nf}" -X PUT "${TOKEN[@]}" \
+          -H "3gpp-Sbi-Target-apiRoot: https://${NRF}" "${JSON[@]}" ;;
     path)
       # The answer of the NRF has the last segment in it.
       echo path=imsi-001010000000001 >"${S}/$1.sent"
       send "$@" '/nnrf-nfm/v1/nf-instances/imsi-001010000000001?requester-features=1' \
-        -H "3gpp-Sbi-Target-apiRoot: https://${NRF}" </dev/null ;;
+        "${TOKEN[@]}" -H "3gpp-Sbi-Target-apiRoot: https://${NRF}" </dev/null ;;
     post | direct | other-cert | wrong-ca) subscribe "$@" "${NRF}" ;;
     token-plmn) subscribe "$@" "${NRF}" -H "Authorization: Bearer ${token}" ;;
     telescopic) subscribe "$@" "${label}--p7443.sepp.${VISITED_NET}" ;;
