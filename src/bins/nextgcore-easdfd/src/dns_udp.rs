@@ -43,6 +43,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 use crate::context::{easdf_self, parse_dns_server, ResolveOutcome, SourceMatch};
 use crate::data_network::DataNetwork;
+use crate::dns_ecs;
 use crate::dns_limits::{receive_pause, QueryLimits, SourcePolicy};
 use crate::dns_wire::{
     self, build_error, build_response, parse_head, parse_message, qtype, rcode, Question, Record,
@@ -284,6 +285,8 @@ pub async fn answer_query(
         )
     };
     let mut answered = true;
+    // The ECS option of the server's response, for the report.
+    let mut received = None;
     let (reply, addresses) = match &outcome {
         ResolveOutcome::Resolved(addresses) => (
             answer_records(
@@ -304,8 +307,21 @@ pub async fn answer_query(
                 _ => &[],
             };
             let upstreams = servers.iter().filter_map(|s| parse_dns_server(s));
-            match forward_to_any(query, &message, upstreams.collect(), transport, config).await {
-                Some(answer) => (answer.datagram, answer.addresses),
+            let subnet = handling.as_ref().and_then(|h| h.client_subnet());
+            let Ok(sent) = dns_ecs::for_server(query, subnet) else {
+                return Some(failure(rcode::FORM_ERR));
+            };
+            match forward_to_any(&sent, &message, upstreams.collect(), transport, config).await {
+                Some(answer) => {
+                    received = dns_ecs::subnet_of(&answer.datagram);
+                    let limit = match (transport, edns) {
+                        (Transport::Tcp, _) => usize::from(u16::MAX),
+                        (Transport::Udp, Some(edns)) => usize::from(edns.udp_payload_size),
+                        (Transport::Udp, None) => dns_wire::MAX_UDP_PAYLOAD,
+                    };
+                    let reply = dns_ecs::for_ue(answer.datagram, query, limit);
+                    (reply, answer.addresses)
+                }
                 None => {
                     answered = false;
                     // Never NXDOMAIN: that would tell the UE that the name does not exist.
@@ -319,7 +335,7 @@ pub async fn answer_query(
 
     // #3326: and the rules for responses decide on what the UE gets.
     if let Some(handling) = handling.filter(|_| answered) {
-        if !handling.on_response(&addresses).await {
+        if !handling.on_response(&addresses, received).await {
             return None;
         }
     }
@@ -1249,6 +1265,84 @@ mod tests {
         assert!(left.is_none(), "removed");
 
         gone.stop().await.expect("stop");
+        smf.stop().await.expect("stop");
+        easdf_context_final();
+    }
+
+    /// #3329: the DNS server gets the client subnet of the rule and not the one of the UE; the
+    /// UE gets its own back, and the SMF hears of the one in the response.
+    ///
+    /// REVERT-VERIFIED: with the query sent on as it came the server sees the address of the UE.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn the_client_subnet_of_the_rule_goes_to_the_server_3329() {
+        let _g = lock_globals();
+        // An OPT record whose one option is this client subnet: family, prefixes, address.
+        let opt = |subnet: &[u8]| {
+            let len = subnet.len() as u8;
+            let mut out = vec![0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, len + 4, 0, 8, 0, len];
+            out.extend(subnet);
+            out
+        };
+        let with = |mut message: Vec<u8>, subnet: &[u8]| {
+            message[11] = 1;
+            message.extend(opt(subnet));
+            message
+        };
+        let of_ue = [0, 1, 32, 0, 10, 45, 0, 2];
+        let server = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        install_context(DnsMissBehavior::Forward(
+            server.local_addr().expect("address").to_string(),
+        ));
+        let (smf, uri, mut reports) = fake_smf().await;
+        let body = serde_json::json!({
+            "ueIpv4Addr": "10.45.0.2", "dnn": "internet", "sNssai": { "sst": 1 },
+            "notifyUri": uri,
+            "dnsRules": {
+                "q": { "dnsRuleId": "1", "precedence": 1,
+                    "dnsQueryMdtList": { "m": { "mdtId": "m" } },
+                    "actionList": { "a": { "applyAction": "FORWARD", "fwdParas": {
+                        "ecsOptionInfo": { "ecsOption": {
+                            "sourcePrefixLength": 24, "ipAddr": { "ipv4Addr": "10.60.7.9" } } } } } } },
+                "r": { "dnsRuleId": "2", "precedence": 2,
+                    "dnsRspMdtList": { "m": { "mdtId": "m" } },
+                    "actionList": { "a": { "applyAction": "REPORT" } } },
+            },
+        });
+        let ctx = crate::dns_rules::read_context(&body).expect("read");
+        let inserted = easdf_self()
+            .read()
+            .expect("context")
+            .dns_context_insert(ctx);
+        inserted.expect("insert");
+
+        let sent = query(13, "app.example.net", qtype::A);
+        let serve = async {
+            let mut buf = [0u8; 512];
+            let (len, from) = server.recv_from(&mut buf).await.expect("a query");
+            let reply = with(
+                upstream_reply(&sent, [203, 0, 113, 9]),
+                &[0, 1, 24, 20, 10, 60, 7],
+            );
+            server.send_to(&reply, from).await.expect("send");
+            buf[..len].to_vec()
+        };
+        let from: SocketAddr = ([10, 45, 0, 2], 40007).into();
+        let asked = with(sent.clone(), &of_ue);
+        let (seen, reply) = tokio::join!(serve, ask(&asked, from));
+        assert_eq!(seen, with(sent, &[0, 1, 24, 0, 10, 60, 7]));
+        let reply = reply.expect("an answer");
+        assert!(reply.ends_with(&opt(&of_ue)), "{reply:?}");
+        assert_eq!(
+            parse_message(&reply).expect("parses").answers,
+            v4([203, 0, 113, 9])
+        );
+        let report = reports.try_recv().expect("reported");
+        assert_eq!(
+            report["eventreportList"][0]["dnsRspReport"]["ecsOption"],
+            serde_json::json!({ "sourcePrefixLength": 24, "scopePrefixLength": 20,
+                "ipAddr": { "ipv4Addr": "10.60.7.0" } })
+        );
         smf.stop().await.expect("stop");
         easdf_context_final();
     }

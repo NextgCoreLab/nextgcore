@@ -19,7 +19,8 @@ edge DNS resolution over two transports:
 - **Rules:** the rule with the lowest `precedence` value whose templates fit is applied. A message that no rule fits is handled as without rules, see [How a query is resolved](#how-a-query-is-resolved).
 - **Templates:** `fqdnPatternList` (`regex`, or a `stringMatchingRule` with every operator), and for responses also `easIpv4AddrRanges` and `easIpv6PrefixRanges`. An answer from the EAS map or a baseline pattern counts as a response.
 - **Actions:** `REPORT` (also `reportingOnceInd` and its reset), `FORWARD`, `RESPOND` and `DISCARD`. The servers of a `FORWARD` are asked one after the other and share 2 s. `REPORT` alone changes nothing for the UE.
-- **Refused with 501:** `BUFFER` and one-time rules (`dnsMsgId`), `SEND_ANOTHER_DNS_QUERY`, `ecsOptionInfo`, references to baseline DNS patterns, and `dnsServerSrcAddrList`.
+- **Refused with 501:** `BUFFER` and one-time rules (`dnsMsgId`), `SEND_ANOTHER_DNS_QUERY`, references to baseline DNS patterns, and `dnsServerSrcAddrList`.
+- **Client subnet (ECS, RFC 7871):** `ecsOption` of a `FORWARD` goes into the query to the DNS server, and the response report has the one of the response. See [below](#the-client-subnet-of-a-forwarded-query-3329).
 - **Limits:** 128 rules, 1024 FQDN patterns, 32 of them with a `regex`.
 - **Answer to the create:** `easdfIpv4Addr` and `easdfIpv6Addr`, the address of the DNS listener for the session's data network. A listener on a wildcard address has none: set `advertise_addresses`, else the answer has no address and there is a warning. With DNS over TLS also `dnsSecurityInfo`.
 - **Report:** `DnsContextNotification` to `notifyUri`. `dnsRuleId` is in it only when it is a number, as the type there is Uint32. An SMF that answers `404 DNS_CONTEXT_NOT_FOUND` has the context removed.
@@ -250,7 +251,7 @@ to the static map over UDP.
 | `A` / `AAAA` | edge-served, matching family | `NOERROR` + records, `AA` set, TTL 30s |
 | `A` / `AAAA` | edge-served, no address of that family | `NOERROR`, no records (NODATA) — **not** NXDOMAIN |
 | any other type (`MX`, `SVCB`, …) | edge-served | `NOERROR`, no records (NODATA) |
-| any | miss with `upstream` configured, or a rule with its own server | that server's reply, relayed **verbatim** |
+| any | miss with `upstream` configured, or a rule with its own server | that server's reply, relayed; only its client subnet option may change |
 | any | miss, no upstream | `NXDOMAIN` |
 | any | the server cannot be reached or used | `SERVFAIL` — never NXDOMAIN |
 | any | a rule with `DISCARD` | no reply |
@@ -277,6 +278,16 @@ An answer repeats the question as it was spelled. Names are compared without reg
 The TTL on an EASDF-authored answer is **30 seconds**, deliberately short: an EAS address is a
 steering decision the SMF may re-take on the next DNS message report, so a long-cached answer would
 keep a UE pointed at an EAS the network has moved away from.
+
+## The client subnet of a forwarded query (#3329)
+
+The EDNS Client Subnet option (RFC 7871) tells a DNS server where the client is.
+
+- **The query:** the option of the UE is always removed. The one of the DNS rule is put in, with no more address bits than its `sourcePrefixLength`. For a UE without EDNS an OPT record is added that asks for at most 512 octets.
+- **The response:** the UE gets back the option that it sent, if it fits, or none. A UE without EDNS gets no OPT record. When the option changes, records behind the OPT record are left out.
+- **Over SBI** the caller forwards the query: `ecsOption` is in the answer to `dns-queries`.
+
+A query with two OPT records, or with options that cannot be read, is answered `FORMERR` when it would be forwarded.
 
 ## DNS message reporting
 

@@ -5,8 +5,8 @@
 //! [`is_standard`] tells the two apart.
 //!
 //! Not served, and refused with 501 rather than stored without effect: BUFFER and the
-//! one-time rules that end it, SEND_ANOTHER_DNS_QUERY, the ECS option, references to
-//! baseline DNS patterns, and the source address of a DNS server.
+//! one-time rules that end it, SEND_ANOTHER_DNS_QUERY, references to baseline DNS patterns,
+//! and the source address of a DNS server.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::context::{parse_dns_server, EasdfDnsContext, ResolveOutcome};
+use crate::dns_ecs::ClientSubnet;
 
 /// The most rules of a context, and the most FQDN patterns of all of them.
 const MAX_RULES: usize = 128;
@@ -172,8 +173,21 @@ struct Action {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ForwardingParameters {
-    ecs_option_info: Option<Value>,
+    ecs_option_info: Option<EcsOptionInfo>,
     dns_server_address_info: Option<DnsServerAddressInfo>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EcsOptionInfo {
+    ecs_option: Option<EcsOption>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EcsOption {
+    source_prefix_length: u8,
+    ip_addr: ServerAddress,
 }
 
 #[derive(Deserialize)]
@@ -188,6 +202,16 @@ struct DnsServerAddressInfo {
 struct ServerAddress {
     ipv4_addr: Option<Ipv4Addr>,
     ipv6_addr: Option<Ipv6Addr>,
+}
+
+impl ServerAddress {
+    fn one(self) -> Option<IpAddr> {
+        match (self.ipv4_addr, self.ipv6_addr) {
+            (Some(ip), None) => Some(ip.into()),
+            (None, Some(ip)) => Some(ip.into()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -303,8 +327,8 @@ enum Act {
     /// Nothing is said: as without a rule.
     Default,
     /// A query to the first of these servers that answers, or to the configured one when
-    /// there is none; a response to the UE.
-    Forward(Vec<String>),
+    /// there is none, with this ECS option; a response to the UE.
+    Forward(Vec<String>, Option<ClientSubnet>),
     Respond(Vec<String>),
     Discard,
 }
@@ -375,15 +399,22 @@ fn response_template(mdt: RspMdt) -> Result<Template, Refused> {
     })
 }
 
-/// The servers of a FORWARD action, none for the configured one.
-fn forward_servers(paras: Option<ForwardingParameters>) -> Result<Vec<String>, Refused> {
-    let Some(paras) = paras else {
-        return Ok(Vec::new());
+/// The ECS option of a FORWARD action.
+fn client_subnet(info: EcsOptionInfo) -> Result<ClientSubnet, Refused> {
+    let Some(option) = info.ecs_option else {
+        return Err(unsupported("an ECS option of a baseline DNS pattern"));
     };
-    if paras.ecs_option_info.is_some() {
-        return Err(unsupported("ecsOptionInfo"));
-    }
-    let Some(info) = paras.dns_server_address_info else {
+    let source = option.source_prefix_length;
+    let address = option.ip_addr.one();
+    let subnet = address.and_then(|address| ClientSubnet::new(address, source));
+    subnet.ok_or_else(|| {
+        incorrect("ecsOption needs one IP address and a sourcePrefixLength that fits it")
+    })
+}
+
+/// The servers of a FORWARD action, none for the configured one.
+fn forward_servers(info: Option<DnsServerAddressInfo>) -> Result<Vec<String>, Refused> {
+    let Some(info) = info else {
         return Ok(Vec::new());
     };
     let Some(list) = info.dns_server_address_list else {
@@ -394,11 +425,7 @@ fn forward_servers(paras: Option<ForwardingParameters>) -> Result<Vec<String>, R
     }
     list.into_iter()
         .map(|address| {
-            let ip: Option<IpAddr> = match (address.ipv4_addr, address.ipv6_addr) {
-                (Some(ip), None) => Some(ip.into()),
-                (None, Some(ip)) => Some(ip.into()),
-                _ => None,
-            };
+            let ip = address.one();
             ip.map(|ip| ip.to_string())
                 .filter(|ip| parse_dns_server(ip).is_some())
                 .ok_or_else(|| incorrect("dnsServerAddressList has no usable server address"))
@@ -456,11 +483,16 @@ impl Rule {
                     continue;
                 }
                 "FORWARD" => {
-                    let servers = forward_servers(action.fwd_paras)?;
-                    if for_responses && !servers.is_empty() {
-                        return Err(incorrect("a DNS response is forwarded to the UE only"));
+                    let (ecs, servers) = match action.fwd_paras {
+                        Some(p) => (p.ecs_option_info, p.dns_server_address_info),
+                        None => (None, None),
+                    };
+                    let ecs = ecs.map(client_subnet).transpose()?;
+                    let servers = forward_servers(servers)?;
+                    if for_responses && (ecs.is_some() || !servers.is_empty()) {
+                        return Err(incorrect("a DNS response is forwarded to the UE as it is"));
                     }
-                    Act::Forward(servers)
+                    Act::Forward(servers, ecs)
                 }
                 "RESPOND" if !for_responses => {
                     let paras = action
@@ -710,10 +742,18 @@ impl Handling {
     pub fn outcome(&self) -> Option<ResolveOutcome> {
         match &self.query_rule()?.act {
             Act::Default => None,
-            Act::Forward(servers) if servers.is_empty() => None,
-            Act::Forward(servers) => Some(ResolveOutcome::ForwardToAny(servers.clone())),
+            Act::Forward(servers, _) if servers.is_empty() => None,
+            Act::Forward(servers, _) => Some(ResolveOutcome::ForwardToAny(servers.clone())),
             Act::Respond(addresses) => Some(ResolveOutcome::Resolved(addresses.clone())),
             Act::Discard => Some(ResolveOutcome::Discard),
+        }
+    }
+
+    /// The ECS option for the query when it is forwarded.
+    pub fn client_subnet(&self) -> Option<ClientSubnet> {
+        match self.query_rule()?.act {
+            Act::Forward(_, ecs) => ecs,
+            _ => None,
         }
     }
 
@@ -725,11 +765,11 @@ impl Handling {
         }
     }
 
-    /// Apply the rules for responses to a response with `addresses`, and report it if its
-    /// rule asks for it. `false`: the UE does not get it.
+    /// Apply the rules for responses to a response with `addresses` and maybe an ECS option,
+    /// and report it if its rule asks for it. `false`: the UE does not get it.
     ///
     /// An answer that a rule for queries gave with RESPOND is no response from a DNS server.
-    pub async fn on_response(&self, addresses: &[String]) -> bool {
+    pub async fn on_response(&self, addresses: &[String], ecs: Option<ClientSubnet>) -> bool {
         if matches!(self.query_rule().map(|r| &r.act), Some(Act::Respond(_))) {
             return true;
         }
@@ -745,6 +785,9 @@ impl Handling {
                 if !of_family.is_empty() {
                     report[member] = json!(of_family);
                 }
+            }
+            if let Some(ecs) = ecs {
+                report["ecsOption"] = ecs.report();
             }
             self.send(rule, json!({ "dnsRspReport": report })).await;
         }

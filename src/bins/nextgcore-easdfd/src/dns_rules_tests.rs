@@ -118,8 +118,8 @@ fn a_rule_that_is_not_served_is_refused_3326() {
         action(json!({ "applyAction": "SEND_ANOTHER_DNS_QUERY" })),
         action(json!({ "applyAction": "SOMETHING_NEW" })),
         action(
-            json!({ "applyAction": "FORWARD", "fwdParas": { "ecsOptionInfo": { "ecsOption": {
-            "sourcePrefixLength": 24, "ipAddr": { "ipv4Addr": "10.1.0.0" } } } } }),
+            json!({ "applyAction": "FORWARD", "fwdParas": { "ecsOptionInfo": {
+            "baseDnsAitId": { "baseDnsPatternUri": "http://a/b", "aitId": "1" } } } }),
         ),
         with("dnsMsgId", json!("7")),
         with("baseDnsQueryMdtList", json!([])),
@@ -133,6 +133,10 @@ fn a_rule_that_is_not_served_is_refused_3326() {
     }
 
     let incorrect = [
+        action(
+            json!({ "applyAction": "FORWARD", "fwdParas": { "ecsOptionInfo": { "ecsOption": {
+            "sourcePrefixLength": 33, "ipAddr": { "ipv4Addr": "10.1.0.0" } } } } }),
+        ),
         with("actionList", json!({})),
         with("dnsQueryMdtList", json!({})),
         with("dnsRspMdtList", json!({ "m": { "mdtId": "m" } })),

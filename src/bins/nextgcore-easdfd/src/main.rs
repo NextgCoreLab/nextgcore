@@ -52,6 +52,7 @@ use std::time::Duration;
 
 mod context;
 mod data_network;
+mod dns_ecs;
 #[cfg(feature = "dns-udp")]
 mod dns_limits;
 mod dns_report;
@@ -1173,6 +1174,7 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
     };
     // #3326: a query that the caller forwards gets its response there, out of reach of the
     // rules for responses.
+    let subnet = handling.as_ref().and_then(|h| h.client_subnet());
     if let Some(handling) = handling {
         handling.report_query().await;
         let addresses = match &outcome {
@@ -1181,7 +1183,7 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
             _ => None,
         };
         if let Some(addresses) = addresses {
-            if !handling.on_response(addresses).await {
+            if !handling.on_response(addresses, None).await {
                 outcome = ResolveOutcome::Discard;
             }
         }
@@ -1227,13 +1229,19 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
                 "easAddresses": addresses,
             }))
             .unwrap_or_else(|_| SbiResponse::with_status(200)),
-        ResolveOutcome::Forward(upstream) => SbiResponse::with_status(200)
-            .with_json_body(&serde_json::json!({
+        ResolveOutcome::Forward(upstream) => {
+            let mut answer = serde_json::json!({
                 "fqdn": fqdn,
                 "action": "FORWARD",
                 "dnsServer": upstream,
-            }))
-            .unwrap_or_else(|_| SbiResponse::with_status(200)),
+            });
+            if let Some(subnet) = subnet {
+                answer["ecsOption"] = subnet.instruction();
+            }
+            SbiResponse::with_status(200)
+                .with_json_body(&answer)
+                .unwrap_or_else(|_| SbiResponse::with_status(200))
+        }
         ResolveOutcome::ForwardToAny(_) | ResolveOutcome::Discard => SbiResponse::with_status(200)
             .with_json_body(&serde_json::json!({ "fqdn": fqdn, "action": "DISCARD" }))
             .unwrap_or_else(|_| SbiResponse::with_status(200)),
