@@ -36,6 +36,19 @@ case "$1" in
     echo "status $(sed -n '1s/^[^ ]* \([0-9]*\).*/\1/p' /tmp/verify-senf)"
     echo "cause $(sed -n 's/.*"cause":"\([A-Z_]*\)".*/\1/p' /tmp/verify-senf)"
     ;;
+  notch)
+    # The opening of the U that notch-af may use, then the arm west of it.
+    for area in notch arm; do
+      east=126.982
+      [ "$area" = notch ] || east=126.970
+      subscription '' | sed "s/verify-af/notch-af/;s/126\.982/$east/g" >/tmp/verify-body
+      send POST "$api" "$(cat /tmp/verify-body)" -i | tr -d '\r' >/tmp/verify-senf
+      echo "$area $(sed -n '1s/^[^ ]* \([0-9]*\).*/\1/p' /tmp/verify-senf)"
+      sed -n 's/.*"cause":"\([A-Z_]*\)".*/cause \1/p' /tmp/verify-senf
+      location="$(sed -n 's/^[Ll]ocation: //p' /tmp/verify-senf)"
+      [ -z "$location" ] || send DELETE "$location" '' >/dev/null
+    done
+    ;;
   areas)
     before="$(confirmed)"
     subscribe '' >/tmp/verify-senf
