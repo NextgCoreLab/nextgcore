@@ -383,7 +383,7 @@ async fn subscribe(
         .as_secs();
     // AmfEventSubscription (TS 29.518 Table 6.2.6.2.3-1): eventList, eventNotifyUri,
     // notifyCorrelationId and nfId are mandatory.
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "subscription": {
             "eventList": [{
                 "type": "REACHABILITY_REPORT",
@@ -392,13 +392,18 @@ async fn subscribe(
             "eventNotifyUri": notify_uri(sm_context_ref, token),
             "notifyCorrelationId": sm_context_ref,
             "nfId": crate::self_nf_id().await,
-            "supi": supi,
             "options": {
                 "trigger": "CONTINUOUS",
                 "expiry": nextgcore_sbi::datetime::epoch_to_rfc3339(expiry_epoch),
             },
         }
     });
+    let identity = if crate::context::is_pei(supi) {
+        "pei"
+    } else {
+        "supi"
+    };
+    body["subscription"][identity] = supi.into();
     let config = nextgcore_sbi::security::sbi_peer_client_config(&host, port)
         .with_connect_timeout(std::time::Duration::from_secs(2))
         .with_request_timeout(std::time::Duration::from_secs(3));

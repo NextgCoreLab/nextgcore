@@ -427,7 +427,7 @@ pub async fn fetch_sm_data(
     sd: Option<&str>,
     serving_plmn: Option<(&str, &str)>,
 ) -> Result<Option<SubscribedSmData>, SmDataError> {
-    if !enabled() {
+    if !enabled() || crate::context::is_pei(supi) {
         return Ok(None);
     }
     let Some((host, port)) = crate::discover_udm_sdm_endpoint().await else {
@@ -588,7 +588,7 @@ pub async fn register_as_serving_smf(
     plmn: Option<(&str, &str)>,
     eps_interworking: EpsInterworkingInd,
 ) -> bool {
-    if !enabled() {
+    if !enabled() || crate::context::is_pei(supi) {
         return false;
     }
     let Some((host, port)) = crate::discover_udm_uecm_endpoint().await else {
@@ -710,6 +710,9 @@ pub async fn register_as_serving_smf(
 /// Failure is non-fatal — the session is being released either way — and names the
 /// record that is now stale, because that is the only trace an operator gets.
 pub async fn deregister_serving_smf(supi: &str, pdu_session_id: u8) -> bool {
+    if crate::context::is_pei(supi) {
+        return true; // never registered
+    }
     if !enabled() {
         return false;
     }
@@ -788,7 +791,7 @@ pub async fn subscribe_sm_data(
     sd: Option<&str>,
     registered: bool,
 ) -> Option<String> {
-    if !enabled() {
+    if !enabled() || crate::context::is_pei(supi) {
         return None;
     }
     let (host, port) = crate::discover_udm_sdm_endpoint().await?;

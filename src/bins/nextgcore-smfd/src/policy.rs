@@ -1539,6 +1539,7 @@ async fn nsac_decrease(
 /// Context for the SM Policy Create request (TS 29.512 §5.6.2.3
 /// SmPolicyContextData mandatory attributes).
 pub struct SmPolicyCreateContext<'a> {
+    /// The UE, as in [`crate::context::PolicyBinding::supi`].
     pub supi: &'a str,
     pub psi: u8,
     pub pdu_session_type: u8,
@@ -1683,6 +1684,12 @@ pub async fn sm_policy_create(
         // bit 8), acted on in `handle_sm_policy_notify`. Nothing else.
         "suppFeat": sm_policy_supported_features(),
     });
+    // #2730, TS 29.512 §4.2.2.9: "supi" is mandatory, so it has the PEI here too, and
+    // "invalidSupi" says that it is none.
+    if crate::context::is_pei(ctx.supi) {
+        body["invalidSupi"] = true.into();
+        body["pei"] = ctx.supi.into();
+    }
     // #310: the subscribed session-AMBR, the input the PCF authorises the
     // Session-AMBR from (TS 29.512 §4.2.2.5). Absent when the UDM leg is off or the
     // subscription states no AMBR, in which case the PCF bounds by nothing — the

@@ -1,5 +1,5 @@
 # What peer.pl said about a real SMF on loopback: CASE, `now` or `before` the fixes, and the line.
-# `before` is nextgcore 5b48d12ea. state-file ran with 20 and 40 sessions, written here as 1000 and
+# `before` is nextgcore 5b48d12ea, for no-supi the code right before #2730. state-file ran with 20 and 40 sessions, written here as 1000 and
 # 10000: it is for the self-test and no measurement.
 upf-away now release=204 gauges=1/0/1
 upf-away now gauges=0/0/0 deleted=yes other=200
@@ -27,6 +27,12 @@ second-create now first=404 second=200 upf=1 old_amf=RELEASED new_amf=0 pcf=1
 second-create now emergency=201/EST-ACCEPT after=2.0 older=504/EST-REJECT-38 upf=2
 second-create before first=200 second=200 upf=2 old_amf= new_amf=0 pcf=0
 second-create before emergency=201/EST-ACCEPT after=0.0 older=201/EST-ACCEPT upf=4
+no-supi now emergency=201/EST-ACCEPT pcf=1/imeisv-3540910000027300 upf=1
+no-supi now claimed_supi=201/EST-ACCEPT upf=1 to_the_pei=1 to_the_supi=0 udm=0
+no-supi now normal=400/EST-REJECT-31 no_pei=400/EST-REJECT-31 upf=1
+no-supi before emergency=400/none pcf=none/none upf=0
+no-supi before claimed_supi=201/EST-ACCEPT upf=1 to_the_pei=0 to_the_supi=0 udm=1
+no-supi before normal=400/none no_pei=400/none upf=1
 event-targets now all=201 dnn=201 gpsi=201 slice=201
 event-targets now none=400 group=400
 event-targets now all=EST-5,EST-6,EST-7,REL-5,REL-6,REL-7 dnn=EST-6,REL-6 gpsi=EST-7,REL-7 slice=EST-6,EST-7,REL-6,REL-7
