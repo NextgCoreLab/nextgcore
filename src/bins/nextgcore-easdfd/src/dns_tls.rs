@@ -57,6 +57,38 @@ pub async fn spawn(
     Ok((local, handle))
 }
 
+/// What a UE needs for DNS over TLS on `port`, for `dnsSecurityInfo` (TS 29.556 §6.1.6.2.3):
+/// the protocol, the port, and the name in the certificate if there is one. Each is a "DNS
+/// server security information with length of two octets" container (0031H) of TS 24.008
+/// §10.5.6.3.1 in base64.
+pub fn security_info(port: u16, server_name: Option<&str>) -> Result<Vec<String>, &'static str> {
+    let mut contents = vec![vec![0x00, 0x00], vec![0x01]];
+    contents[1].extend(port.to_be_bytes());
+    if let Some(name) = server_name {
+        let mut encoded = vec![0x02];
+        for label in name.trim_end_matches('.').split('.') {
+            let len = u8::try_from(label.len()).ok();
+            let len = len.filter(|len| (1..=63).contains(len) && label.is_ascii());
+            encoded.push(len.ok_or("server_name is not a DNS name")?);
+            encoded.extend(label.as_bytes());
+        }
+        encoded.push(0);
+        // RFC 1035 §2.3.4: 255 octets, here after the octet for the type.
+        if encoded.len() > 256 {
+            return Err("server_name is too long");
+        }
+        contents.push(encoded);
+    }
+    let container = |contents: Vec<u8>| {
+        let len = u16::try_from(contents.len()).unwrap_or(u16::MAX);
+        let mut whole = vec![0x00, 0x31];
+        whole.extend(len.to_be_bytes());
+        whole.extend(contents);
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, whole)
+    };
+    Ok(contents.into_iter().map(container).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +195,29 @@ mod tests {
     #[test]
     fn a_certificate_that_cannot_be_read_is_an_error_3054() {
         assert!(acceptor("/nonexistent/easdf.crt", "/nonexistent/easdf.key").is_err());
+    }
+
+    /// The octets of TS 24.008 Table 10.5.154 for DNS over TLS.
+    #[test]
+    fn the_security_information_for_the_ue_3326() {
+        let decode = |info: &String| {
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, info)
+                .expect("base64")
+        };
+        let info = security_info(853, Some("dns.a.")).expect("a name");
+        let info: Vec<Vec<u8>> = info.iter().map(decode).collect();
+        assert_eq!(
+            info,
+            [
+                vec![0x00, 0x31, 0, 2, 0x00, 0x00],
+                vec![0x00, 0x31, 0, 3, 0x01, 0x03, 0x55],
+                b"\x00\x31\x00\x08\x02\x03dns\x01a\x00".to_vec(),
+            ]
+        );
+        assert_eq!(security_info(853, None).expect("no name").len(), 2);
+        let long = vec!["a".repeat(63); 4].join(".");
+        for bad in ["", "a..b", &"a".repeat(64), &long, "d\u{f6}.a"] {
+            assert!(security_info(853, Some(bad)).is_err(), "{bad}");
+        }
     }
 }

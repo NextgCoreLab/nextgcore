@@ -83,9 +83,15 @@ fn failing_peers() -> MutexGuard<'static, FailingPeers> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// Send `body` to `notify_uri`, and return when it is delivered or after `wait`.
-/// A failure is logged and counted: the DNS answer does not depend on it.
-pub async fn send(notify_uri: &str, body: serde_json::Value, wait: Duration) {
+/// Send `body` to `notify_uri`, and return when it is delivered or after
+/// `easdf.dns.report_wait_ms`. A failure is logged and counted: the DNS answer does not
+/// depend on it. An SMF that does not know `context` any more has it removed (TS 29.556
+/// §5.2.2.5.1).
+pub async fn send(notify_uri: &str, context: &str, body: serde_json::Value) {
+    let wait = crate::easdf_self()
+        .read()
+        .map(|c| c.report_wait())
+        .unwrap_or_default();
     let shown = nextgcore_sbi::log_redact::redact_last_segment(notify_uri);
     let Some((host, port, path)) = crate::split_uri(notify_uri) else {
         log::warn!("DNS message report: unparseable notification URI {shown}");
@@ -99,6 +105,7 @@ pub async fn send(notify_uri: &str, body: serde_json::Value, wait: Duration) {
     };
     let peer = format!("{host}:{port}");
     let client = crate::report_client(&host, port);
+    let context = context.to_string();
     let sending = tokio::spawn(async move {
         let _permit = permit;
         let post = client.post_json(&path, &body);
@@ -109,6 +116,16 @@ pub async fn send(notify_uri: &str, body: serde_json::Value, wait: Duration) {
             }
             Ok(Ok(resp)) => {
                 log::warn!("DNS message report to {shown} refused: {}", resp.status);
+                if resp.status == 404 && says_context_is_unknown(&resp) {
+                    let easdf = crate::easdf_self();
+                    if easdf
+                        .read()
+                        .is_ok_and(|c| c.dns_context_remove(&context).is_some())
+                    {
+                        log::info!("DNS context {context} removed: its SMF does not know it");
+                        metrics::CONTEXTS_REMOVED.inc(&["unknown_to_smf"]);
+                    }
+                }
                 ("refused", true)
             }
             Ok(Err(e)) => {
@@ -140,6 +157,13 @@ pub async fn send(notify_uri: &str, body: serde_json::Value, wait: Duration) {
     } else {
         failing_peers().failed(&peer, Instant::now());
     }
+}
+
+/// Whether a 404 has the application error DNS_CONTEXT_NOT_FOUND (TS 29.556 Table 6.1.7.3-1).
+fn says_context_is_unknown(resp: &nextgcore_sbi::message::SbiResponse) -> bool {
+    let body = resp.http.content.as_deref().unwrap_or_default();
+    serde_json::from_str::<serde_json::Value>(body)
+        .is_ok_and(|problem| problem["cause"] == "DNS_CONTEXT_NOT_FOUND")
 }
 
 #[cfg(test)]
