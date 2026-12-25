@@ -3108,33 +3108,60 @@ pub async fn handle_sdm_unsubscribe(
 }
 
 const UNSUPPORTED_EVENT_TYPE: &str = "UNSUPPORTED_MONITORING_EVENT_TYPE";
+const UNSUPPORTED_REPORT_OPTIONS: &str = "UNSUPPORTED_MONITORING_REPORT_OPTIONS";
 
-/// Take the configurations of events this UDM does not report out of `ee_sub`, whose
-/// `monitoringConfigurations` is a valid map. `Err`: no other one is in it (TS 29.503
-/// Table 6.4.3.2.3.1-3, 501).
+/// Why this UDM cannot monitor `config` for `ue_identity` (TS 29.503 Table 6.4.6.3.11-1).
+/// The location comes from the serving AMF, so it is of one UE, and it is reported on each
+/// change of the TA or the cell.
+fn unsupported_cause(ue_identity: &str, config: &serde_json::Value) -> Option<&'static str> {
+    let event = config["eventType"].as_str().unwrap_or_default();
+    if !crate::notify::EE_EVENT_TYPES.contains(&event) {
+        return Some(UNSUPPORTED_EVENT_TYPE);
+    }
+    if event != crate::notify::LOCATION {
+        return None;
+    }
+    if ue_identity == "anyUE" {
+        return Some(UNSUPPORTED_EVENT_TYPE);
+    }
+    let location = &config["locationReportingConfiguration"];
+    let on_change = location["currentLocation"] == true
+        && location["oneTime"] != true
+        && ["TA_LEVEL", "CELL_LEVEL"].contains(&location["accuracy"].as_str().unwrap_or_default());
+    (!on_change).then_some(UNSUPPORTED_REPORT_OPTIONS)
+}
+
+/// Take the configurations that this UDM cannot monitor out of `ee_sub`, whose
+/// `monitoringConfigurations` is a valid map: the `FailedMonitoringConfiguration` of each,
+/// by its referenceId. `Err`: no other one is in it (TS 29.503 Table 6.4.3.2.3.1-3, 501).
 fn take_unsupported_events(
+    ue_identity: &str,
     ee_sub: &mut serde_json::Value,
 ) -> Result<serde_json::Map<String, serde_json::Value>, Box<SbiResponse>> {
-    let supported = |config: &serde_json::Value| {
-        let event = config["eventType"].as_str().unwrap_or_default();
-        crate::notify::EE_EVENT_TYPES.contains(&event)
-    };
     let mut unsupported = serde_json::Map::new();
     if let Some(configs) = ee_sub["monitoringConfigurations"].as_object_mut() {
+        let mut first_cause = UNSUPPORTED_EVENT_TYPE;
         for (reference_id, config) in std::mem::take(configs) {
-            let list = if supported(&config) {
-                &mut *configs
-            } else {
-                &mut unsupported
+            let Some(cause) = unsupported_cause(ue_identity, &config) else {
+                configs.insert(reference_id, config);
+                continue;
             };
-            list.insert(reference_id, config);
+            if unsupported.is_empty() {
+                first_cause = cause;
+            }
+            let failed = serde_json::json!({
+                "eventType": config["eventType"],
+                "failedCause": cause,
+            });
+            unsupported.insert(reference_id, failed);
         }
         if configs.is_empty() {
             return Err(Box::new(send_problem(
                 501,
-                UNSUPPORTED_EVENT_TYPE,
+                first_cause,
                 &format!(
-                    "this UDM reports {}",
+                    "this UDM reports {}; LOCATION_REPORTING of one UE, on a change of TA_LEVEL \
+                     or CELL_LEVEL",
                     crate::notify::EE_EVENT_TYPES.join(", ")
                 ),
             )));
@@ -3224,7 +3251,7 @@ pub async fn handle_ee_subscribe(ue_identity: &str, request: &SbiRequest) -> Sbi
         return send_bad_request(&detail, Some("MANDATORY_IE_MISSING"));
     }
     // #2792: only what this UDM can report is subscribed.
-    let unsupported = match take_unsupported_events(&mut ee_sub) {
+    let unsupported = match take_unsupported_events(ue_identity, &mut ee_sub) {
         Ok(unsupported) => unsupported,
         Err(refused) => return *refused,
     };
@@ -3266,14 +3293,7 @@ pub async fn handle_ee_subscribe(ue_identity: &str, request: &SbiRequest) -> Sbi
     let mut created = serde_json::json!({ "eeSubscription": echoed });
     if !unsupported.is_empty() {
         // FailedMonitoringConfiguration (TS 29.503 Table 6.4.6.2.10-1).
-        let failed = unsupported.into_iter().map(|(reference_id, config)| {
-            let failed = serde_json::json!({
-                "eventType": config["eventType"],
-                "failedCause": UNSUPPORTED_EVENT_TYPE,
-            });
-            (reference_id, failed)
-        });
-        created["failedMonitoringConfigs"] = failed.collect::<serde_json::Map<_, _>>().into();
+        created["failedMonitoringConfigs"] = unsupported.into();
     }
     SbiResponse::with_status(201)
         .with_header(
@@ -3557,7 +3577,7 @@ pub async fn handle_ee_modify(
         return send_bad_request(&detail, Some("MANDATORY_IE_MISSING"));
     }
     // #2792: as on create. A configuration that cannot be monitored stays as it was.
-    let unsupported = match take_unsupported_events(&mut stored) {
+    let unsupported = match take_unsupported_events(ue_identity, &mut stored) {
         Ok(unsupported) => unsupported,
         Err(refused) => return *refused,
     };
@@ -3581,7 +3601,7 @@ pub async fn handle_ee_modify(
     // #1440: the patch may add or drop an AMF-detected event, or move the
     // callback the AMF notifies. #2149: or move the expiry its AMF leg carries.
     crate::ee_amf::spawn_reconcile(subscription_id);
-    ee_modify_answer(asked, granted, unsupported.keys())
+    ee_modify_answer(asked, granted, unsupported.iter())
 }
 
 /// #2149 (R42 on #2144): the answer to a Nudm_EE modify. 204 when the patch was
@@ -3595,13 +3615,13 @@ pub async fn handle_ee_modify(
 fn ee_modify_answer<'a>(
     asked: Option<u64>,
     granted: Option<u64>,
-    unsupported: impl Iterator<Item = &'a String>,
+    unsupported: impl Iterator<Item = (&'a String, &'a serde_json::Value)>,
 ) -> SbiResponse {
     let mut report: Vec<serde_json::Value> = unsupported
-        .map(|reference_id| {
+        .map(|(reference_id, failed)| {
             serde_json::json!({
                 "path": format!("/monitoringConfigurations/{reference_id}"),
-                "reason": UNSUPPORTED_EVENT_TYPE,
+                "reason": failed["failedCause"],
             })
         })
         .collect();
@@ -7235,7 +7255,7 @@ mod tests {
             change_token: "t".to_string(),
             amf_instance_id: Some("amf-2125".to_string()),
             notify_uri: "http://nef.example.org/ee-notify".to_string(),
-            events: vec!["LOSS_OF_CONNECTIVITY_REPORT".to_string()],
+            events: vec![serde_json::json!({ "type": "LOSS_OF_CONNECTIVITY_REPORT" })],
             expiry: None,
             amf_expiry: None,
         });
@@ -7820,7 +7840,7 @@ mod tests {
             context.ee_subscriptions_for_supi(ue)
         };
         let unsupported = "UNSUPPORTED_MONITORING_EVENT_TYPE";
-        let events = ["LOCATION_REPORTING", "LOSS_OF_CONECTIVITY"];
+        let events = ["COMMUNICATION_FAILURE", "LOSS_OF_CONECTIVITY"];
         let (status, body) = ee_create(ue, "nef", &events).await;
         assert_eq!((status, &body["cause"]), (501, &unsupported.into()));
         assert!(of_ue().is_empty());
@@ -7879,6 +7899,93 @@ mod tests {
         assert_eq!((status, &body["cause"]), (501, &unsupported.into()));
         assert_eq!(stored(), before);
         clear_ee_subscription(&id);
+    }
+
+    /// #3023: the location is subscribed for one UE and on change; anything else is refused.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn what_a_location_subscription_can_ask_for_3023() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let subscribe = |ue: &'static str, location: serde_json::Value| async move {
+            let mut req = SbiRequest::post(format!("/nudm-ee/v1/{ue}/ee-subscriptions"));
+            req.oauth2_subject = Some("nef".to_string());
+            let body = serde_json::json!({
+                "callbackReference": "http://127.0.0.1:1/ee",
+                "monitoringConfigurations": { "1": {
+                    "eventType": "LOCATION_REPORTING",
+                    "locationReportingConfiguration": location,
+                } },
+            });
+            req.http.content = Some(body.to_string());
+            let resp = handle_ee_subscribe(ue, &req).await;
+            let body = resp.http.content.unwrap_or_default();
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let cause = body["cause"].as_str().unwrap_or_default().to_string();
+            (resp.status, cause)
+        };
+        let ue = "imsi-001010000023023";
+        let options = |cause: &str| (501, cause.to_string());
+        for (ue, location, wanted) in [
+            (
+                ue,
+                serde_json::json!({"currentLocation": true, "accuracy": "TA_LEVEL"}),
+                (201, String::new()),
+            ),
+            (
+                ue,
+                serde_json::json!({"currentLocation": true, "accuracy": "CELL_LEVEL", "oneTime": false}),
+                (201, String::new()),
+            ),
+            (
+                ue,
+                serde_json::json!({"currentLocation": true, "accuracy": "PLMN_LEVEL"}),
+                options(UNSUPPORTED_REPORT_OPTIONS),
+            ),
+            (
+                ue,
+                serde_json::json!({"currentLocation": true}),
+                options(UNSUPPORTED_REPORT_OPTIONS),
+            ),
+            (
+                ue,
+                serde_json::json!({"currentLocation": true, "accuracy": "TA_LEVEL", "oneTime": true}),
+                options(UNSUPPORTED_REPORT_OPTIONS),
+            ),
+            (
+                ue,
+                serde_json::json!({"currentLocation": false, "accuracy": "TA_LEVEL"}),
+                options(UNSUPPORTED_REPORT_OPTIONS),
+            ),
+            (
+                "anyUE",
+                serde_json::json!({"currentLocation": true, "accuracy": "TA_LEVEL"}),
+                options(UNSUPPORTED_EVENT_TYPE),
+            ),
+            (
+                ue,
+                serde_json::json!({"accuracy": "TA_LEVEL"}),
+                (400, "MANDATORY_IE_MISSING".to_string()),
+            ),
+            (
+                ue,
+                serde_json::Value::Null,
+                (400, "MANDATORY_IE_MISSING".to_string()),
+            ),
+        ] {
+            assert_eq!(
+                subscribe(ue, location.clone()).await,
+                wanted,
+                "{ue} {location}"
+            );
+        }
+        let ctx = udm_self();
+        let context = ctx.read().unwrap();
+        for sub in context.ee_subscriptions_for_supi(ue) {
+            context.ee_subscription_remove(&sub.id);
+        }
     }
 
     /// #2789: a GPSI stands for its UE; an unknown one and a group are refused.

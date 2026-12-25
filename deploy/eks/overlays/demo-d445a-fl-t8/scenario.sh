@@ -709,10 +709,10 @@ PY
   }
   local body; body="$(wanted CGI_ECGI none)"
   uncovered AF d445a-gates "${body}" "an AF without an entry"
-  # The overlay's nefd needs no AMF of its own; a location report comes from there.
+  # The location is subscribed at the UDM, which finds the AMF of the UE (nextgcore#3023).
   # The UDR is for the UE ID mappings, which d445a_scopes lists.
-  "${K[@]}" patch deploy/nef --type=json -p "[{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"--amf-uri\"},{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"http://amf:7777\"},{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"--udr-uri\"},{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"http://udr:7777\"}]" >/dev/null \
-    || gate FAIL "nefd --amf-uri and --udr-uri"
+  "${K[@]}" patch deploy/nef --type=json -p "[{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"--udr-uri\"},{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"http://udr:7777\"}]" >/dev/null \
+    || gate FAIL "nefd --udr-uri"
   nef_with "${S}/nef-cell.yaml"
   "${K[@]}" rollout status deploy/nef --timeout=180s >/dev/null || gate FAIL "nefd with the AF's entry never became ready"
   sleep 8

@@ -40,8 +40,11 @@ pub fn notifications_enabled() -> bool {
 }
 
 /// The events a Nudm_EE subscription can have here: those that [`UeContextEvent`]
-/// reports as. A request for another one is refused (#2792).
-pub const EE_EVENT_TYPES: [&str; 3] = [REACHABLE, LOSS, PDN_STATUS];
+/// reports as, and the location, which only the AMF reports. A request for another one is
+/// refused (#2792).
+pub const EE_EVENT_TYPES: [&str; 4] = [REACHABLE, LOSS, PDN_STATUS, LOCATION];
+/// Reported by the serving AMF only (`ee_amf`).
+pub(crate) const LOCATION: &str = "LOCATION_REPORTING";
 const REACHABLE: &str = "UE_REACHABILITY_FOR_DATA";
 const LOSS: &str = "LOSS_OF_CONNECTIVITY";
 const PDN_STATUS: &str = "PDN_CONNECTIVITY_STATUS";
