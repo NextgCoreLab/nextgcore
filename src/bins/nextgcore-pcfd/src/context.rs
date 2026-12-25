@@ -43,6 +43,17 @@ pub enum RatType {
     Virtual,
 }
 
+/// The MAC addresses kept of one Ethernet PDU session: any host behind the UE can have
+/// one.
+pub const MAX_UE_MACS: usize = 64;
+
+/// A TS 29.571 `MacAddr48` in lower case with hyphens; `None` if it is not one.
+pub fn normalize_mac(mac: &str) -> Option<String> {
+    let octets: Vec<&str> = mac.split(['-', ':']).collect();
+    let octet = |o: &&str| o.len() == 2 && o.bytes().all(|b| b.is_ascii_hexdigit());
+    (octets.len() == 6 && octets.iter().all(octet)).then(|| octets.join("-").to_ascii_lowercase())
+}
+
 /// PDU Session Type (TS 29.571 `PduSessionType`). PERSISTED -- see
 /// [`AccessType`] for why the on-disk token is the 3GPP spelling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -651,6 +662,10 @@ pub struct PcfSess {
     /// loads as `None` rather than failing the whole record.
     #[serde(default)]
     pub access_type: Option<AccessType>,
+    /// The MAC addresses the SMF reported as in use in an Ethernet PDU session
+    /// (`ueMac`, `relUeMac`), as [`normalize_mac`] writes them, oldest first (#2869).
+    #[serde(default)]
+    pub ue_macs: Vec<String>,
     /// #2876: the `ratType` and the `servingNetwork` last seen, as the SMF gave them.
     #[serde(default)]
     pub rat_type: Option<String>,
@@ -807,6 +822,7 @@ impl PcfSess {
             sm_notify_order: Default::default(),
             sm_removal_retry: Default::default(),
             policy_triggers: Vec::new(),
+            ue_macs: Vec::new(),
             sm_packet_delay_failure_report: false,
             access_type: None,
             rat_type: None,
@@ -819,6 +835,28 @@ impl PcfSess {
             ip_domain: None,
             vplmn_qos: None,
         }
+    }
+
+    /// The `ueMac` (new) or `relUeMac` (no longer used) of an SM policy update.
+    pub fn ue_mac_changed(&mut self, new: Option<&str>, released: Option<&str>) {
+        if let Some(mac) = released.and_then(normalize_mac) {
+            self.ue_macs.retain(|held| *held != mac);
+        }
+        if let Some(mac) = new.and_then(normalize_mac) {
+            if !self.ue_macs.contains(&mac) && self.ue_macs.len() < MAX_UE_MACS {
+                self.ue_macs.push(mac);
+            }
+        }
+    }
+
+    pub fn clear_ipv4addr(&mut self) {
+        self.ipv4addr_string = None;
+        self.ipv4addr = 0;
+    }
+
+    pub fn clear_ipv6prefix(&mut self) {
+        self.ipv6prefix_string = None;
+        self.ipv6prefix = None;
     }
 
     /// Set IPv4 address from string
@@ -3169,6 +3207,36 @@ impl PcfContext {
         found
     }
 
+    /// The smPolicyIds of the sessions `pred` accepts, ordered by session id. Copies
+    /// nothing else of them, unlike [`Self::sess_find_all`].
+    pub fn sm_policy_ids(&self, pred: impl Fn(&PcfSess) -> bool) -> Vec<String> {
+        let sess_list = read_through_poison(&self.sess_list);
+        let mut found: Vec<&PcfSess> = sess_list.values().filter(|s| pred(s)).collect();
+        found.sort_by_key(|s| s.id);
+        found.iter().map(|s| s.sm_policy_id.clone()).collect()
+    }
+
+    /// The oldest session `pred` accepts: its id and smPolicyId.
+    pub fn sess_first(&self, pred: impl Fn(&PcfSess) -> bool) -> Option<(u64, String)> {
+        read_through_poison(&self.sess_list)
+            .values()
+            .filter(|s| pred(s))
+            .min_by_key(|s| s.id)
+            .map(|s| (s.id, s.sm_policy_id.clone()))
+    }
+
+    /// Of the smPolicyIds in `asked`, those of no session (#2870).
+    pub fn sm_policies_ended(&self, asked: Vec<String>) -> Vec<String> {
+        // Lock order: sess_list before sm_policy_id_hash, as everywhere.
+        let sess_list = read_through_poison(&self.sess_list);
+        let hash = read_through_poison(&self.sm_policy_id_hash);
+        let lives = |policy: &String| {
+            hash.get(policy)
+                .is_some_and(|id| sess_list.contains_key(id))
+        };
+        asked.into_iter().filter(|policy| !lives(policy)).collect()
+    }
+
     /// Of the BSF binding ids in `asked`, those no session holds (#3009).
     pub fn bsf_bindings_not_held(&self, asked: &[String]) -> Vec<String> {
         let mut left: std::collections::HashSet<&str> = asked.iter().map(String::as_str).collect();
@@ -3329,6 +3397,26 @@ impl PcfContext {
             self.persist();
         }
         stored
+    }
+
+    /// Forget BSF binding `binding_id` of session `id`. `false` when the session is gone,
+    /// serves another policy or holds another binding.
+    pub fn sess_forget_binding(&self, id: u64, sm_policy_id: &str, binding_id: &str) -> bool {
+        let forgotten = {
+            let mut sess_list = write_through_poison(&self.sess_list);
+            let held = |s: &&mut PcfSess| {
+                s.sm_policy_id == sm_policy_id && s.binding.id.as_deref() == Some(binding_id)
+            };
+            sess_list
+                .get_mut(&id)
+                .filter(held)
+                .map(|sess| sess.binding.clear())
+                .is_some()
+        };
+        if forgotten {
+            self.persist();
+        }
+        forgotten
     }
 
     /// Replace the whole stored session: only for one no other task can reach yet,

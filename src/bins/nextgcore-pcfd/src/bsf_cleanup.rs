@@ -22,7 +22,7 @@ use crate::sbi_path::PcfSelfInfo;
 pub const CALLBACK_PATH: &str = "/npcf-callback/v1/bsf-stale-registration";
 
 /// The `suppFeat` of a binding registration (TS 29.521 Table 5.8-1): BindingUpdate
-/// (feature 2), which [`crate::sbi_path::pcf_update_bsf_binding`] uses, and
+/// (feature 2), which [`crate::bsf_bindings::pcf_update_bsf_binding`] uses, and
 /// StaleRegistration (feature 9).
 pub const BINDING_SUPP_FEAT: &str = "102";
 
