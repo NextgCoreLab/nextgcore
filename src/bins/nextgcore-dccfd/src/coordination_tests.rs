@@ -32,6 +32,8 @@ struct State {
     /// Requests at the sources: method, path, body.
     seen: Vec<(String, String, Value)>,
     created: usize,
+    /// The body of the answer to a subscribe request.
+    reports: Value,
 }
 
 /// One server that is the NRF and every data source it knows.
@@ -60,6 +62,7 @@ impl Network {
                 delay: Duration::ZERO,
                 seen: Vec::new(),
                 created: 0,
+                reports: Value::Null,
             })),
             port: addr.port(),
         };
@@ -140,13 +143,16 @@ impl Network {
         let mut state = self.state();
         state.created += 1;
         let resource = format!("{path}/{}", state.created);
+        let created = SbiResponse::created()
+            .with_json_body(&state.reports)
+            .unwrap();
         match state.answer {
-            Answer::RelativeLocation => SbiResponse::created().with_header("Location", resource),
-            Answer::AbsoluteLocation => SbiResponse::created().with_header(
+            Answer::RelativeLocation => created.with_header("Location", resource),
+            Answer::AbsoluteLocation => created.with_header(
                 "Location",
                 format!("http://127.0.0.1:{}{resource}", self.port),
             ),
-            Answer::NoLocation => SbiResponse::created(),
+            Answer::NoLocation => created,
             Answer::Refuse => SbiResponse::with_status(403),
         }
     }
@@ -898,6 +904,88 @@ fn the_end_of_a_subscription_is_found_for_each_source_3280() {
     ] {
         assert!(!ends_by_itself(&spec), "{spec}");
     }
+}
+
+/// #3320: the reports in the answer of the source reach the consumer, with the answer to its
+/// POST or PUT, and each of two equal requests has its own.
+#[test]
+fn the_immediate_reports_reach_the_consumer_3320() {
+    with_network(&[("nwdaf-1", "NWDAF")], |network| async move {
+        let reports = json!([{"event": "UE_MOBILITY", "ueMobs": [{"ts": "now"}]}]);
+        network.state().reports = json!({ "eventNotifications": reports });
+        let mut spec = mobility_of("imsi-1");
+        spec["evtReq"] = json!({"immRep": true});
+        let mut resource = String::new();
+        for corr in ["a", "b"] {
+            let resp = subscribe(request(corr, spec.clone())).await;
+            assert_eq!(resp.status, 201);
+            let body: Value = serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+            assert_eq!(body["anaSub"]["eventNotifications"], reports);
+            resource = resp.http.get_header("location").unwrap().clone();
+        }
+        assert_eq!(network.subscribed().len(), 2);
+        // An update that asks again gets one again; without a report nothing is added.
+        spec["eventSubscriptions"][0]["tgtUe"]["supis"] = json!(["imsi-2"]);
+        let update = |spec: &Value| {
+            let body = request("b", spec.clone());
+            call(SbiRequest::put(&resource), Some(body))
+        };
+        let resp = update(&spec).await;
+        let body: Value = serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+        assert_eq!(body["anaSub"]["eventNotifications"], reports);
+        network.state().reports = json!({ "eventNotifications": [] });
+        let resp = update(&spec).await;
+        let body: Value = serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+        assert_eq!(body, request("b", spec));
+    });
+}
+
+/// #3320: an SMF's reports have a place in its subscription. An AMF's have none, so they
+/// come as a notification.
+#[test]
+fn the_immediate_reports_of_nf_events_reach_the_consumer_3320() {
+    with_network(
+        &[("amf-1", "AMF"), ("smf-1", "SMF")],
+        |network| async move {
+            let (server, uri, got) = consumer().await;
+            let data = |corr: &str, spec: Value| json!({"dataNotifCorrId": corr, "dataNotifUri": uri, "dataSub": spec});
+            let answer = |resp: SbiResponse| -> Value {
+                assert_eq!(resp.status, 201);
+                serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap()
+            };
+            let reports = json!([{"event": "PDU_SES_EST", "timeStamp": "now"}]);
+            network.state().reports = json!({ "eventNotifs": reports });
+            let spec = json!({"smfDataSub": {
+                "eventSubs": [{"event": "PDU_SES_EST"}], "ImmeRep": true,
+            }});
+            let body = answer(subscribe(data("s", spec)).await);
+            assert_eq!(body["dataSub"]["smfDataSub"]["eventNotifs"], reports);
+
+            let reports = json!([{"type": "LOCATION_REPORT", "supi": "imsi-1"}]);
+            network.state().reports = json!({ "reportList": reports });
+            let spec = json!({"amfDataSub": {
+                "eventList": [{"type": "LOCATION_REPORT", "immediateFlag": true}], "supi": "imsi-1",
+            }});
+            let body = answer(subscribe(data("a", spec.clone())).await);
+            assert_eq!(body["dataSub"], spec);
+            assert!(eventually(|| !got.lock().unwrap().is_empty()).await);
+            let told = got.lock().unwrap().clone();
+            assert_eq!(told.len(), 1);
+            assert_eq!(told[0]["dataNotifCorrId"], "a");
+            assert_eq!(
+                told[0]["dataNotif"],
+                json!({"amfEventNotifs": [{ "reportList": reports }]})
+            );
+
+            // Not yet asked for: the window starts later.
+            let mut later = data("l", spec);
+            later["timePeriod"] = window(60, 120);
+            answer(subscribe(later).await);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(got.lock().unwrap().len(), 1);
+            server.stop().await.ok();
+        },
+    );
 }
 
 /// #2905: what this DCCF does not do is refused by name, on POST and PUT, and nothing is

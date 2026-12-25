@@ -40,8 +40,8 @@ use crate::context::{
     dccf_context_record_producer_sub, ProducerClaim,
 };
 use crate::data_mgmt::{
-    data_specification, ends_by_itself, DataManagementSubsc, DataSource, SourceError,
-    SubscriptionScope,
+    data_specification, ends_by_itself, wants_report_at_once, DataManagementSubsc, DataSource,
+    SourceError, SubscriptionScope,
 };
 use nextgcore_sbi::message::SbiResponse;
 use nextgcore_sbi::server::send_error;
@@ -232,7 +232,7 @@ pub async fn resolve_scope(sub: &DataManagementSubsc) -> Result<SubscriptionScop
         return Ok(scope);
     }
     let cfg = config().ok_or(Refusal::Disabled)?;
-    if ends_by_itself(&spec) {
+    if ends_by_itself(&spec) || wants_report_at_once(&spec) {
         scope.own = Some(uuid::Uuid::new_v4().to_string());
     }
     if sub.target_nf_id.is_some() {
@@ -251,15 +251,16 @@ pub async fn resolve_scope(sub: &DataManagementSubsc) -> Result<SubscriptionScop
 }
 
 /// Ensure a producer subscription exists for `scope`, creating one only if no
-/// existing subscription already covers it. Returns once the producer has it, or
-/// with the reason why the consumer gets no data (#2899).
+/// existing subscription already covers it. Returns once the producer has it, with the
+/// reports of its answer ([`DataSource::reports_in`]), or with the reason why the consumer
+/// gets no data (#2899).
 pub async fn ensure_producer_subscription(
     consumer_id: &str,
     scope: &SubscriptionScope,
     sub: &DataManagementSubsc,
-) -> Result<(), Refusal> {
+) -> Result<serde_json::Value, Refusal> {
     if without_producer() {
-        return Ok(());
+        return Ok(serde_json::Value::Null);
     }
     let cfg = config().ok_or(Refusal::Disabled)?;
     let (source, spec) = data_specification(sub)?;
@@ -275,7 +276,7 @@ pub async fn ensure_producer_subscription(
             } => {
                 // Still in flight: this consumer gets the outcome of that create.
                 return match created.wait_for(|created| *created).await {
-                    Ok(_) => Ok(()),
+                    Ok(_) => Ok(serde_json::Value::Null),
                     Err(_) => Err(Refusal::ProducerFailed(format!(
                         "NF {producer_id} did not accept the subscription"
                     ))),
@@ -330,7 +331,7 @@ async fn create_producer_subscription(
     notify_token: CallbackToken,
     source: DataSource,
     spec: serde_json::Value,
-) -> Result<(), Refusal> {
+) -> Result<serde_json::Value, Refusal> {
     let created = async {
         let profile = fetch_nf_profile(&cfg.nrf_uri, &target).await?;
         let service = source.service_name();
@@ -351,9 +352,9 @@ async fn create_producer_subscription(
     }
     .await;
     match created {
-        Ok(resource_uri) => {
+        Ok((resource_uri, answer)) => {
             claim.committed(resource_uri);
-            Ok(())
+            Ok(source.reports_in(&answer))
         }
         Err(refusal) => {
             log::warn!("[DCCF] no producer subscription on {target}: {refusal:?}");
@@ -607,12 +608,13 @@ fn event_exposure_endpoint(profile: &serde_json::Value, service_name: &str) -> O
 
 /// POST the subscription to the producer's event-exposure service. Returns the
 /// created resource as an absolute URI: a relative `Location` is under `api_root`
-/// (#2901). A 201 without one is an error, since nothing could delete it.
+/// (#2901), with the body of the answer. A 201 without a `Location` is an error, since
+/// nothing could delete it.
 async fn post_producer_subscription(
     api_root: &str,
     service_name: &str,
     body: &serde_json::Value,
-) -> Result<String, String> {
+) -> Result<(String, serde_json::Value), String> {
     let Some((host, port, _)) = split_uri(api_root) else {
         return Err(format!("unparseable producer apiRoot {api_root}"));
     };
@@ -631,11 +633,16 @@ async fn post_producer_subscription(
         .map(|l| l.trim())
         .filter(|l| !l.is_empty())
         .ok_or_else(|| format!("producer answered {} without a Location", resp.status))?;
-    Ok(if location.contains("://") {
+    let resource_uri = if location.contains("://") {
         location.to_string()
     } else {
         format!("{api_root}/{}", location.trim_start_matches('/'))
-    })
+    };
+    let answer = resp.http.content.as_deref().unwrap_or_default();
+    Ok((
+        resource_uri,
+        serde_json::from_str(answer).unwrap_or_default(),
+    ))
 }
 
 /// The client for a service request to the producer at `host:port` (#1663):
@@ -875,7 +882,7 @@ mod tests {
         crate::TEST_OAUTH2_CLIENT
             .scope(
                 oauth2,
-                delete_producer_subscription(with.as_deref().unwrap_or_default()),
+                delete_producer_subscription(with.as_ref().map_or("", |(uri, _)| uri)),
             )
             .await;
 
@@ -884,7 +891,7 @@ mod tests {
             "refused without a token: {without:?}"
         );
         assert_eq!(
-            with,
+            with.map(|(uri, _)| uri),
             Ok(format!("{api_root}/namf-evts/v1/subscriptions/s-1663")),
             "a relative Location is under the producer's apiRoot"
         );
