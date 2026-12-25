@@ -62,11 +62,8 @@ async fn sm_context_create_reaches_an_smf_restarted_at_a_new_address() {
     // Plaintext loopback stand-ins: a dev-profile deployment, said explicitly.
     nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
 
-    let old_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let old_smf = nextgcore_sbi::test_support::down_port();
+    let old_port = old_smf.port();
     let hits = Arc::new(AtomicUsize::new(0));
     let served = hits.clone();
     let (smf, new_smf) =

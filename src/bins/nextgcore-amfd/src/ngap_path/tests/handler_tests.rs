@@ -7767,11 +7767,9 @@ async fn a_notified_release_its_smf_lost_releases_the_session_2309() {
 async fn a_404_from_another_smf_after_a_failover_releases_nothing_2309() {
     let (_smf, port, calls) = activating_smf().await;
     let _env = super::SmfEnvGuard::acquire(port).await;
-    let dead = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a free port")
-        .local_addr()
-        .expect("its address")
-        .port();
+    // Held, not freed: another test's stand-in could answer on a freed port.
+    let down = nextgcore_sbi::test_support::down_port();
+    let dead = down.port();
     let _seeded = SeededSmfs {
         ids: &["smf-2309-own", "smf-2309-another"],
         held_down: ("127.0.0.1", dead),
@@ -8253,11 +8251,9 @@ async fn an_instance_less_session_where_several_smfs_are_now_releases_nothing_23
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_404_after_a_resend_releases_no_instance_less_session_2312() {
     let (_smf, port, calls) = activating_smf_as(Some("smf-2312-resend-b")).await;
-    let dead = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a free port")
-        .local_addr()
-        .expect("its address")
-        .port();
+    // Held, not freed: another test's stand-in could answer on a freed port.
+    let down = nextgcore_sbi::test_support::down_port();
+    let dead = down.port();
     let _env = super::SmfEnvGuard::acquire(dead).await;
     let _seeded = SeededSmfs {
         ids: &["smf-2312-resend-a", "smf-2312-resend-b"],
@@ -8600,11 +8596,9 @@ async fn an_existing_emergency_session_request_follows_its_smf_instance_2309() {
     let (_owner, owner_port, owner_seen) = create_body_recording_smf_2041().await;
     let (_selected, selected_port, selected_seen) = create_body_recording_smf_2041().await;
     let _env = super::SmfEnvGuard::acquire(selected_port).await;
-    let dead = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a free port")
-        .local_addr()
-        .expect("its address")
-        .port();
+    // Held, not freed: another test's stand-in could answer on a freed port.
+    let down = nextgcore_sbi::test_support::down_port();
+    let dead = down.port();
     let _seeded = SeededSmfs {
         ids: &["smf-2309-emergency"],
         held_down: ("127.0.0.1", dead),

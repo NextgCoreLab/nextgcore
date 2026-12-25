@@ -10654,10 +10654,8 @@ mod tests_session_smf_2309 {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unreachable_location_falls_back_to_the_smf_2385() {
         let (server, port, seen) = binding_smf(None).await;
-        let dead = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-            listener.local_addr().expect("addr").port()
-        };
+        let down = nextgcore_sbi::test_support::down_port();
+        let dead = down.port();
         let smf = DialledSmf {
             routing_binding: Some("bl=nf-instance; nfinst=smf-2385-fallback".to_string()),
             prefix: "/pfx".to_string(),
