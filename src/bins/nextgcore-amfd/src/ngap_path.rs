@@ -381,6 +381,7 @@ mod context_transfer;
 mod eap_authentication;
 mod failed_authentication;
 /// #1796: Broadcast Session Setup / Release toward NG-RAN for Namf_MBSBroadcast.
+mod location_reporting;
 mod mbs_broadcast;
 /// #2797: the SBI calls of a registration, off the NGAP task.
 pub(crate) mod registration_steps;
@@ -1652,6 +1653,8 @@ pub struct UeNasContext {
     smc_complete_ul_count: Option<u32>,
     /// #2810: the AS key the gNB has to get after a new authentication on this connection.
     as_rekeying: as_rekeying::AsRekeying,
+    /// The location reports the gNB was asked for on this NG connection.
+    location_reports: location_reporting::RequestedReports,
     /// #2397: the identity the most recent IDENTITY REQUEST asked for (the 5GS mobile
     /// identity type, SUCI or IMEISV). An IDENTITY RESPONSE is processed only while
     /// T3570 supervises that request and only for that identity (TS 24.501 §5.4.3.4:
@@ -2034,6 +2037,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
         secure_exchange,
         smc_complete_ul_count,
         as_rekeying,
+        location_reports,
         emergency_service_request,
         ..
     } = copy;
@@ -2061,6 +2065,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
     live.secure_exchange = secure_exchange;
     live.smc_complete_ul_count = smc_complete_ul_count;
     live.as_rekeying = as_rekeying;
+    live.location_reports = location_reports;
     live.emergency_service_request = emergency_service_request;
     live.reauth_rollback = None;
     live.pending_idle_move = None;
@@ -2303,6 +2308,7 @@ impl UeNasContext {
             secure_exchange: false,
             smc_complete_ul_count: None,
             as_rekeying: Default::default(),
+            location_reports: Default::default(),
             identity_requested: None,
             reauth_rollback: None,
             emergency_service_request: None,
@@ -2677,6 +2683,7 @@ pub struct NgapServer {
     ho_preparation_wait: Duration,
     /// UEs whose gNB gets a new AS key when a running procedure has ended (#2810).
     waiting_as_keys: std::collections::BTreeSet<u64>,
+    location_reporting: location_reporting::LocationReporting,
     /// The same supervision for the PREPARED answers to a target's Acknowledge. Like the
     /// PREPARING wait, it runs before the source has its HANDOVER COMMAND, so the two
     /// together count against the source's TNGRELOCprep (TS 38.413 §8.4.1.2; #978 review
@@ -3599,6 +3606,7 @@ impl NgapServer {
             handover_target_release_psis: HashMap::new(),
             handover_cancelled_psis: HashMap::new(),
             waiting_as_keys: Default::default(),
+            location_reporting: Default::default(),
             ho_preparation_wait: handover_smf_wait_from_env("AMF_HANDOVER_PREPARATION_SMF_WAIT_MS"),
             ho_command_wait: handover_smf_wait_from_env("AMF_HANDOVER_COMMAND_SMF_WAIT_MS"),
             eps_ho_in_flight: HashMap::new(),
@@ -3826,6 +3834,7 @@ impl NgapServer {
         // a changed subscribed UE-AMBR (#1776, TS 23.502 §4.5.1). Dormant when none.
         self.process_ue_ambr_modifications().await;
         self.process_waiting_as_keys().await;
+        self.process_location_reporting().await;
     }
 
     /// Wait for N2 for up to [`SCTP_RECV_TIMEOUT`], ended early by an off-task SBI
@@ -4514,6 +4523,13 @@ impl NgapServer {
             Some(44) if data[0] == 0x00 => {
                 self.handle_ue_radio_capability_info_indication(association_id, data)
                     .await?;
+            }
+            // TS 38.413 §8.12.2, §8.12.3: class 2 procedures of the NG-RAN node.
+            Some(17) if data[0] == 0x00 => {
+                Box::pin(self.handle_location_reporting_failure(association_id, data)).await?;
+            }
+            Some(18) if data[0] == 0x00 => {
+                Box::pin(self.handle_location_report(association_id, data)).await?;
             }
             // #570: UE Radio Capability ID Mapping (TS 38.413 §8.14.3), non UE-associated.
             Some(60) if data[0] == 0x00 => {
@@ -10708,6 +10724,7 @@ impl NgapServer {
         // #2390: no SECURITY MODE COMPLETE on this connection yet.
         state.smc_complete_ul_count = None;
         state.as_rekeying = Default::default();
+        state.location_reports = Default::default();
         state.amf_ue.nr_tai = crate::context::Tai5gs {
             plmn_id: initial_ue.plmn_id.clone(),
             tac: initial_ue.tac,
@@ -22091,6 +22108,7 @@ impl NgapServer {
             state.association_id = association_id;
             state.ran_ue_ngap_id = notify.ran_ue_ngap_id;
             state.as_rekeying.gnb_changed();
+            state.location_reports.gnb_changed();
             // #738 review: the UE has ARRIVED on the target, so it is CM-CONNECTED
             // whatever happened to the source leg meanwhile. A source Release Complete
             // that came BEFORE this Notify (a source-raised release mid-execution) was
@@ -22326,6 +22344,7 @@ impl NgapServer {
         // relay pointing at the (now serving) gNB after the procedure ended.
         self.handover_target_assoc.remove(&notify.amf_ue_ngap_id);
         self.waiting_as_keys.insert(notify.amf_ue_ngap_id);
+        self.location_reporting_due(notify.amf_ue_ngap_id);
         self.handover_pending_target.remove(&notify.amf_ue_ngap_id);
         Ok(HandoverCompletion {
             sessions_relayed,
@@ -23374,6 +23393,7 @@ impl NgapServer {
             s.registered = true;
             s.arrived_from_eps = true;
         });
+        self.location_reporting_due(amf_ue_ngap_id);
         // #1728: the sessions still in flight are the ones the target gNB admitted and
         // whose SMF took the target tunnel (the others were dropped at the
         // Acknowledge, `drop_unmoved_eps_session`). Their user plane is up on this
@@ -23995,11 +24015,13 @@ impl NgapServer {
                     state.ran_ue_ngap_id = req.ran_ue_ngap_id;
                     state.association_id = association_id;
                     state.as_rekeying.gnb_changed();
+                    state.location_reports.gnb_changed();
                     if let Some(uli) = &req.user_location_info {
                         apply_user_location(&mut state.amf_ue, uli);
                     }
                 });
                 self.waiting_as_keys.insert(amf_ue_ngap_id);
+                self.location_reporting_due(amf_ue_ngap_id);
                 // nextgsim#466: an Xn handover produces no HandoverNotify, so this is
                 // the only point at which the AMF becomes aware the UE moved, and
                 // TS 29.518 Table 6.2.6.3.3-1 makes that the LOCATION_REPORT trigger
@@ -24208,6 +24230,7 @@ impl NgapServer {
         if updated.is_none() {
             log::warn!("Initial Context Setup Response for unknown UE {amf_ue_ngap_id}; ignoring");
         }
+        self.location_reporting_due(amf_ue_ngap_id);
         // #686 PR 2: a UE taken over from a failed AMF of the set gets a 5G-GUTI of this
         // AMF's GUAMI once its context is set up (TS 23.501 §5.21.2.3: the backup AMF
         // "shall not use old GUAMI to allocate 5G-GUTI").
@@ -24388,6 +24411,7 @@ impl NgapServer {
                 state.secure_exchange = false;
                 state.smc_complete_ul_count = None;
                 state.as_rekeying = Default::default();
+                state.location_reports = Default::default();
                 // #1442: a recommendation from an earlier release is stale; the
                 // Release Complete answering the command below brings the new one.
                 state.amf_ue.recommended_paging.clear();
@@ -28852,6 +28876,7 @@ fn end_ng_connection(
     state.secure_exchange = false;
     state.smc_complete_ul_count = None;
     state.as_rekeying = Default::default();
+    state.location_reports = Default::default();
     state.procedure = RegistrationProcedure::default();
     // #885: the release is a lower layer failure to the NAS procedure running on the
     // connection. Its retransmission would go out under a RAN UE NGAP ID the gNB may have

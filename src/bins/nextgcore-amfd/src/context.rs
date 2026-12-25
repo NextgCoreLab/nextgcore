@@ -611,6 +611,8 @@ pub struct AmfContext {
     /// Namf_EventExposure subscriptions: subscriptionId -> EventSubscription
     /// (TS 29.518 §5.3). Persisted across requests; expiry-aware.
     event_subscriptions: RwLock<HashMap<String, EventSubscription>>,
+    /// Goes up with each change of what `event_subscriptions` asks for.
+    event_subscriptions_version: std::sync::atomic::AtomicU64,
 
     /// LCS positioning downlink queue (TS 23.273): positioning payloads the LMF
     /// asked the AMF to relay (NRPPa→gNB / LPP→UE), enqueued by the Namf SBI
@@ -1696,6 +1698,7 @@ impl AmfContext {
             initialized: AtomicBool::new(false),
             paging_map: RwLock::new(HashMap::new()),
             event_subscriptions: RwLock::new(HashMap::new()),
+            event_subscriptions_version: std::sync::atomic::AtomicU64::new(0),
             positioning_dl_queue: RwLock::new(Vec::new()),
             n1n2_subscriptions: RwLock::new(HashMap::new()),
             lcs_correlations: RwLock::new(HashMap::new()),
@@ -3312,6 +3315,30 @@ impl AmfContext {
     // methods while holding it.
     // ========================================================================
 
+    /// A number that differs once the subscriptions ask for something else.
+    pub(crate) fn event_subscriptions_version(&self) -> u64 {
+        self.event_subscriptions_version
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Called with the write lock of the subscriptions held, after the change.
+    fn event_subscriptions_changed(&self) {
+        self.event_subscriptions_version
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Which location reports the subscriptions need.
+    pub(crate) fn location_needs(
+        &self,
+        now: std::time::SystemTime,
+    ) -> crate::location_reporting::LocationNeeds {
+        let subs = self
+            .event_subscriptions
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::location_reporting::LocationNeeds::from_subscriptions(subs.values(), now)
+    }
+
     /// Store an event-exposure subscription. Returns false if the
     /// subscription ID already exists.
     pub fn event_subscription_add(&self, sub: EventSubscription) -> bool {
@@ -3320,6 +3347,7 @@ impl AmfContext {
                 return false;
             }
             subs.insert(sub.subscription_id.clone(), sub);
+            self.event_subscriptions_changed();
             true
         } else {
             false
@@ -3369,15 +3397,18 @@ impl AmfContext {
             return Err(String::new());
         }
         subs.insert(sub.subscription_id.clone(), sub);
+        self.event_subscriptions_changed();
         Ok(())
     }
 
     /// Remove an event-exposure subscription by ID
     pub fn event_subscription_remove(&self, subscription_id: &str) -> Option<EventSubscription> {
-        self.event_subscriptions
-            .write()
-            .ok()
-            .and_then(|mut subs| subs.remove(subscription_id))
+        let mut subs = self.event_subscriptions.write().ok()?;
+        let removed = subs.remove(subscription_id);
+        if removed.is_some() {
+            self.event_subscriptions_changed();
+        }
+        removed
     }
 
     /// Record the presence state just REPORTED for `(supi, area)` on one
@@ -3521,6 +3552,7 @@ impl AmfContext {
         let out = sub.clone();
         if out.one_time {
             subs.remove(subscription_id);
+            self.event_subscriptions_changed();
         }
         Some(out)
     }
@@ -3546,11 +3578,7 @@ impl AmfContext {
     /// removed, so the claimant's notification is its one report. `false` when it is
     /// gone already (another report claimed it).
     pub fn event_subscription_claim_one_time(&self, subscription_id: &str) -> bool {
-        self.event_subscriptions
-            .write()
-            .ok()
-            .and_then(|mut subs| subs.remove(subscription_id))
-            .is_some()
+        self.event_subscription_remove(subscription_id).is_some()
     }
 
     /// #1832: claim one report of `event_type` about `ue` (its reported identity,
@@ -3604,6 +3632,7 @@ impl AmfContext {
             });
         if ended {
             subs.remove(subscription_id);
+            self.event_subscriptions_changed();
         }
         ReportClaim::Granted { ended }
     }
@@ -3653,6 +3682,7 @@ impl AmfContext {
         sub.reports_made = std::mem::take(&mut stored.reports_made);
         sub.reports_made.retain(|(t, _), _| kept(t));
         *stored = sub;
+        self.event_subscriptions_changed();
         true
     }
 
@@ -3815,7 +3845,11 @@ impl AmfContext {
         if let Ok(mut subs) = self.event_subscriptions.write() {
             let before = subs.len();
             subs.retain(|_, s| s.expiry.map(|e| e > now).unwrap_or(true));
-            before - subs.len()
+            let removed = before - subs.len();
+            if removed > 0 {
+                self.event_subscriptions_changed();
+            }
+            removed
         } else {
             0
         }

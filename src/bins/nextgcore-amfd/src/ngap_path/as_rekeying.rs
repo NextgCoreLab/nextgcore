@@ -89,12 +89,7 @@ impl NgapServer {
             }
             _ => return,
         };
-        if wait
-            || self.ho_preparations.contains_key(&amf_ue_ngap_id)
-            || self.ho_commands.contains_key(&amf_ue_ngap_id)
-            || self.handover_pending_target.contains_key(&amf_ue_ngap_id)
-            || self.handover_target_assoc.contains_key(&amf_ue_ngap_id)
-        {
+        if wait || self.handover_runs(amf_ue_ngap_id) {
             self.waiting_as_keys.insert(amf_ue_ngap_id);
             return;
         }

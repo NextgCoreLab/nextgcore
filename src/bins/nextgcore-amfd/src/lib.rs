@@ -19,6 +19,7 @@ pub mod event;
 pub mod gmm_build;
 pub mod gmm_handler;
 pub mod gmm_sm;
+pub mod location_reporting; // TS 23.502 §4.10: the location reports needed from the gNBs
 pub mod mbs_broadcast; // #1796: Namf_MBSBroadcast contexts + NGAP Broadcast Session Setup/Release
 pub mod metrics;
 pub mod n26_build; // #408: Forward Relocation build/parse (TS 29.274 §7.3.1-§7.3.4)
