@@ -32,7 +32,7 @@ libc = { version = "0.2", optional = true }
 [dev-dependencies]
 proptest.workspace = true
 env_logger.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 
 [lints]
 workspace = true
