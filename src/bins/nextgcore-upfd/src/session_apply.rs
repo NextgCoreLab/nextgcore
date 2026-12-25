@@ -742,15 +742,12 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 if !created_pdrs.is_empty() {
                     // #583: a PDR created on its own F-TEID (chosen by the PFCP handler, or
                     // named by the SMF) detects on that tunnel, and the tunnel routes to
-                    // this session. #2665: one on the session's `ul_teid` is recorded
-                    // no more than an establishment PDR, so that all PDRs on that tunnel
-                    // are tried by precedence (TS 29.244 §5.2.1).
+                    // this session.
                     {
                         let mut tunnels = session.pdr_teids.write().unwrap();
                         let tunnels = Arc::make_mut(&mut tunnels);
                         for p in &created_pdrs {
-                            let own = |teid| teid != 0 && teid != session.ul_teid;
-                            match p.pdi.local_f_teid.as_ref().filter(|f| !f.ch && own(f.teid)) {
+                            match p.pdi.local_f_teid.as_ref().filter(|f| !f.ch && f.teid != 0) {
                                 Some(f) => {
                                     tunnels.insert(p.pdr_id, f.teid);
                                     data_plane.sessions.bind_ul_teid(f.teid, upf_seid);
