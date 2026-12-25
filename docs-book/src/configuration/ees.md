@@ -64,12 +64,15 @@ From the clap `Args` struct in `src/bins/nextgcore-eesd/src/main.rs`:
 | `--tls-cert` | path | `/etc/nextgcore/tls/server.crt` (when `--tls`) | TLS certificate file. |
 | `--tls-key` | path | `/etc/nextgcore/tls/server.key` (when `--tls`) | TLS private key file. |
 | `--max-eas` | usize | `512` | Capacity cap, applied **per resource family** (see behavior notes). |
+| `--max-acr-records` | usize | `4096` | The most ACR records. One consumer has at most half of them (#3038). |
+| `--max-eec-contexts` | usize | `1024` | The most EEC contexts. One source EES has at most half of them (#3038). |
+| `--relocation-lifetime-secs` | i64 | `3600` | How long an ACR without a result is kept, and an EEC context whose EEC is not registered here (#3038). |
 | `--ecs-uri` | string | unset | ECS apiRoot for EES self-registration over EDGE-6 (TS 29.558 §9.1 per code comment). When unset, the registration request is built and logged but skipped. |
 | `--nrf-uri` | string | unset | NRF apiRoot (#1529). When set, the EES registers at the NRF as an **AF** NF instance (TS 23.558 §6.2: the EES acts as an AF toward the 5GC; TS 29.510 has no `EES` NF type), heartbeats and deregisters it, and presents an NRF-issued OAuth2 access token (TS 33.501 §13.4.1, client credentials grant with the shared CCA: `NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE`, public half under `NEXTGCORE_SBI_CCA_PUBLIC_JWK_DIR`) on its requests to 5GC NFs and on the EEC context relocation pull (scope `eees-eeccontextreloc`, see EEC context relocation below, #1664): today demo d443a's `Nsmf_EventExposure` Subscribe, check and DELETE (scope `nsmf-event-exposure`). A token the NRF does not issue fails the request (`reason="no-token"`) rather than sending it bare. When unset, no NRF registration and no token: an SMF enforcing OAuth2 refuses the Subscribe (`reason="refused"`). |
 | `--ees-id` | string | fresh `ees-<UUIDv4>` per start | EES identifier advertised to the ECS (`eesId`), and the `ees-id` this EES presents when it pulls an EEC context from a source EES (see EEC context relocation below). |
 | `--oauth2-jwks-file` | path | unset | JSON JWKS used to verify OAuth2 access tokens (CAPIF/NRF issuer). When unset, **every protected operation fails closed with 401** (authorization is mandatory, TS 29.558 §6 per code comment). |
 | `--callback-max-attempts` | u32 | `3` | Max delivery attempts per notification callback, including the first (clamped to ≥ 1); exhausting the budget drops the notification. |
-| `--callback-backoff-ms` | u64 | `1000` | Base backoff between callback retries; a `Retry-After` response header takes precedence (RFC 9110 §10.2.3 per code comment). |
+| `--callback-backoff-ms` | u64 | `1000` | Base backoff between callback retries; a `Retry-After` response header takes precedence (RFC 9110 §10.2.3 per code comment), up to 60 s: see the notification callbacks below. |
 | `--callback-timeout-secs` | u64 | `5` | Per-attempt callback request timeout. |
 
 ## Behavior notes

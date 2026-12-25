@@ -234,6 +234,19 @@ struct Args {
     #[arg(long, default_value = "512")]
     max_eas: usize,
 
+    /// Maximum ACR records; one consumer has at most half of them (#3038)
+    #[arg(long, default_value = "4096")]
+    max_acr_records: usize,
+
+    /// Maximum EEC contexts; one source EES has at most half of them (#3038)
+    #[arg(long, default_value = "1024")]
+    max_eec_contexts: usize,
+
+    /// Seconds an ACR without a result is kept, and an EEC context whose EEC is not
+    /// registered here (#3038)
+    #[arg(long, default_value = "3600", value_parser = clap::value_parser!(i64).range(1..))]
+    relocation_lifetime_secs: i64,
+
     /// ECS apiRoot for EES self-registration over EDGE-6 (TS 29.558 §9.1).
     /// When unset, the registration request is built and logged but skipped
     /// (no live ECS peer in this stack).
@@ -384,10 +397,17 @@ async fn main() -> Result<()> {
     log::info!("Edge Enabler Server (3GPP TS 23.558)");
 
     ees_context_init(args.max_eas);
+    if let Ok(mut ees) = ees_self().write() {
+        ees.set_relocation_limits(context::RelocationLimits {
+            acr_records: args.max_acr_records,
+            eec_contexts: args.max_eec_contexts,
+            lifetime_secs: args.relocation_lifetime_secs,
+        });
+    }
 
     // D6: install the real notification callback sender (nextgcore-sbi
     // SbiClient + bounded retry/backoff honouring Retry-After). Replaces the
-    // D5 queue stub; runs its delivery worker on this tokio runtime. Every
+    // D5 queue stub; runs its delivery tasks on this tokio runtime. Every
     // EES callback (ACR events, AC information, EAS-discovery change, ACR
     // management events) is now POSTed to the subscriber's
     // notificationDestination instead of logged (TS 29.558 §6 / TS 29.122).
@@ -2036,7 +2056,7 @@ async fn retrieve_relocated_eec_context(reg: &EecRegistration) {
             // both know the context by that id, and re-keying it here would make
             // this EES's copy unreachable by the only id anyone can ask for.
             let stored = match ees_self().read() {
-                Ok(c) => c.eec_contexts_push(vec![*ctx]),
+                Ok(c) => c.eec_contexts_push(vec![*ctx], Some(src_ees_id)),
                 Err(_) => Err(context::ContextStoreError::Internal),
             };
             match stored {
@@ -2357,6 +2377,12 @@ fn acr_context_error_response(err: AcrContextError, detail: &str) -> SbiResponse
             detail,
             Some(cause::INSUFFICIENT_RESOURCES),
         ),
+        AcrContextError::Capacity => send_error(
+            507,
+            "Insufficient Storage",
+            "No place for another ACR record",
+            Some(cause::INSUFFICIENT_RESOURCES),
+        ),
         AcrContextError::Internal => send_error(
             500,
             "Internal Server Error",
@@ -2401,11 +2427,12 @@ async fn handle_acr_determine(request: &SbiRequest) -> SbiResponse {
     }) {
         return refused;
     }
+    let by = verified_consumer(request);
     let ctx = ees_self();
     match ctx
         .read()
         .map_err(|_| AcrContextError::Internal)
-        .and_then(|c| c.acr_determine(&req))
+        .and_then(|c| c.acr_determine(&req, by.as_deref()))
     {
         Ok(state) => {
             // D5: fire TARGET_INFORMATION callbacks to matching acrevents
@@ -2464,16 +2491,14 @@ async fn handle_acr_initiate(request: &SbiRequest) -> SbiResponse {
         return refused;
     }
     let ctx = ees_self();
-    let done = ctx.read().map(|c| c.acr_initiate(&req)).is_ok();
-    if done {
-        SbiResponse::with_status(204)
-    } else {
-        send_error(
-            500,
-            "Internal Server Error",
-            "Context lock failure",
-            Some("UNSPECIFIED_NF_FAILURE"),
-        )
+    let by = verified_consumer(request);
+    match ctx
+        .read()
+        .map_err(|_| AcrContextError::Internal)
+        .and_then(|c| c.acr_initiate(&req, by.as_deref()))
+    {
+        Ok(_) => SbiResponse::with_status(204),
+        Err(e) => acr_context_error_response(e, "The ACR cannot be recorded"),
     }
 }
 
@@ -2513,18 +2538,18 @@ async fn handle_acr_declare(request: &SbiRequest) -> SbiResponse {
         return refused;
     }
     let ctx = ees_self();
-    let done = ctx.read().map(|c| c.acr_declare(&req)).is_ok();
-    if done {
-        // D5: fire ACR_COMPLETE callbacks to matching acrevents subscribers.
-        emit_acrevents_acr_complete(&req);
-        SbiResponse::with_status(204)
-    } else {
-        send_error(
-            500,
-            "Internal Server Error",
-            "Context lock failure",
-            Some("UNSPECIFIED_NF_FAILURE"),
-        )
+    let by = verified_consumer(request);
+    match ctx
+        .read()
+        .map_err(|_| AcrContextError::Internal)
+        .and_then(|c| c.acr_declare(&req, by.as_deref()))
+    {
+        Ok(_) => {
+            // D5: fire ACR_COMPLETE callbacks to matching acrevents subscribers.
+            emit_acrevents_acr_complete(&req);
+            SbiResponse::with_status(204)
+        }
+        Err(e) => acr_context_error_response(e, "The ACR cannot be recorded"),
     }
 }
 
@@ -2829,11 +2854,12 @@ async fn handle_eel_acr_request(request: &SbiRequest) -> SbiResponse {
         return refused;
     }
     let supp_feat = types::negotiate_supp_feat(req.supp_feat.as_deref());
+    let by = verified_consumer(request);
     let ctx = ees_self();
     match ctx
         .read()
         .map_err(|_| AcrContextError::Internal)
-        .and_then(|c| c.acr_eel_request(&req.ue_id))
+        .and_then(|c| c.acr_eel_request(&req.ue_id, by.as_deref()))
     {
         Ok(_state) => {
             let resp = EELACRResp {
@@ -3077,7 +3103,7 @@ fn apply_act_result(
 ///
 /// Parses the spec `CommonEASInfo` (required: `requestorId`, `easId`,
 /// `easEndPt`, `appGrpId`), fail-closed 400 `MANDATORY_IE_MISSING` on any
-/// missing/empty required IE, records the declared common EAS (accept-and-ack),
+/// missing/empty required IE, acknowledges the declared common EAS (accept-and-ack),
 /// and returns 204. A 200 `CommonEASInfoDecResp` is emitted only when a real
 /// `grpConnInfo` list exists (the `anyOf: [required grpConnInfo]` constraint) —
 /// the EES generates none today, so it always answers 204 (never an empty 200).
@@ -3113,9 +3139,14 @@ async fn handle_cea_declare(request: &SbiRequest) -> SbiResponse {
             Some(cause::MANDATORY_IE_MISSING),
         );
     }
-    if let Ok(c) = ees_self().read() {
-        c.cea_declare(info);
-    }
+    // #3038: not kept. Nothing in the EES asks for a declared common EAS: a discovery
+    // request names no application group.
+    log::info!(
+        "Common EAS declared: appGrpId={} easId={} by {}",
+        info.app_grp_id,
+        info.eas_id,
+        info.requestor_id
+    );
     SbiResponse::with_status(204)
 }
 
@@ -3137,6 +3168,12 @@ fn parse_acinfo_subscription(request: &SbiRequest) -> Result<ACInfoSubscription,
         return Err(Box::new(send_bad_request(
             "Mandatory IE easId is empty",
             Some(cause::MANDATORY_IE_MISSING),
+        )));
+    }
+    if !context::has_valid_exp_time(sub.exp_time.as_deref()) {
+        return Err(Box::new(send_bad_request(
+            "expTime is not a date-time",
+            Some(cause::OPTIONAL_IE_INCORRECT),
         )));
     }
     // eesd-11: negotiate suppFeat (echoed in the response body).
@@ -3904,8 +3941,9 @@ async fn handle_eec_context_push(request: &SbiRequest) -> SbiResponse {
     for cntx in &mut all {
         cntx.pushed_tgt_eas = push.tgt_eas.clone();
     }
+    let by = verified_consumer(request);
     let stored = match ees_self().read() {
-        Ok(c) => c.eec_contexts_push(all),
+        Ok(c) => c.eec_contexts_push(all, by.as_deref()),
         Err(_) => Err(context::ContextStoreError::Internal),
     };
     match stored {
@@ -4083,10 +4121,16 @@ async fn handle_acr_param_send(request: &SbiRequest) -> SbiResponse {
             return refused;
         }
     }
-    if let Ok(c) = ees_self().read() {
-        c.acr_store_params(&info);
+    let by = verified_consumer(request);
+    let ctx = ees_self();
+    match ctx
+        .read()
+        .map_err(|_| AcrContextError::Internal)
+        .and_then(|c| c.acr_store_params(&info, by.as_deref()))
+    {
+        Ok(()) => SbiResponse::with_status(204),
+        Err(e) => acr_context_error_response(e, "The ACR parameters cannot be recorded"),
     }
-    SbiResponse::with_status(204)
 }
 
 #[cfg(test)]
@@ -4506,6 +4550,8 @@ mod tests {
         assert_eq!(args.config, "/etc/nextgcore/ees.yaml");
         assert_eq!(args.sbi_port, None);
         assert_eq!(args.max_eas, 512);
+        assert_eq!((args.max_acr_records, args.max_eec_contexts), (4096, 1024));
+        assert_eq!(args.relocation_lifetime_secs, 3600);
         // eesd-01: NRF removed in favour of an optional ECS apiRoot.
         assert!(args.ecs_uri.is_none());
     }
@@ -6163,7 +6209,7 @@ mod tests {
         ees_self()
             .read()
             .unwrap()
-            .eec_contexts_push(vec![eec_context("eec-b", "cntx-a", "msisdn-b")])
+            .eec_contexts_push(vec![eec_context("eec-b", "cntx-a", "msisdn-b")], None)
             .unwrap();
         pulls_answering(eec_context("eec-a", "cntx-a", "msisdn-a"));
         assert_eq!(register("eec-a", "cntx-a"), 201);
@@ -6205,7 +6251,7 @@ mod tests {
         ees_self()
             .read()
             .unwrap()
-            .eec_contexts_push(vec![eec_context("eec-p", "cntx-p", "msisdn-p")])
+            .eec_contexts_push(vec![eec_context("eec-p", "cntx-p", "msisdn-p")], None)
             .unwrap();
 
         assert_eq!(push(&[("eec-p", "cntx-p")]), 204);
@@ -6228,15 +6274,176 @@ mod tests {
     fn a_push_beyond_the_capacity_stores_nothing() {
         let mut ees = context::EesContext::new();
         ees.init(2);
+        ees.set_relocation_limits(context::RelocationLimits {
+            eec_contexts: 2,
+            ..Default::default()
+        });
         let of = |cntx: &str| eec_context("eec", cntx, "msisdn-1");
-        assert_eq!(ees.eec_contexts_push(vec![of("c1")]), Ok(()));
+        assert_eq!(ees.eec_contexts_push(vec![of("c1")], None), Ok(()));
         assert_eq!(
-            ees.eec_contexts_push(vec![of("c2"), of("c3")]),
+            ees.eec_contexts_push(vec![of("c2"), of("c3")], None),
             Err(context::ContextStoreError::Capacity)
         );
         assert!(ees.eec_context_pull("c2").is_none());
-        assert_eq!(ees.eec_contexts_push(vec![of("c1"), of("c2")]), Ok(()));
-        assert_eq!(ees.eec_contexts_push(vec![of("c2")]), Ok(()));
+        assert_eq!(
+            ees.eec_contexts_push(vec![of("c1"), of("c2")], None),
+            Ok(())
+        );
+        assert_eq!(ees.eec_contexts_push(vec![of("c2")], None), Ok(()));
+    }
+
+    /// #3038: a store of two contexts whose clients have left takes a third one, and the
+    /// context of a client that is registered here stays. One source EES has half the places.
+    #[test]
+    fn a_context_whose_client_left_makes_room_3038() {
+        let limits = context::RelocationLimits {
+            eec_contexts: 2,
+            lifetime_secs: 100,
+            ..Default::default()
+        };
+        let mut ees = context::EesContext::new();
+        ees.init(8);
+        ees.set_relocation_limits(limits);
+        let of = |n: u32| {
+            eec_context(
+                &format!("eec-{n}"),
+                &format!("c{n}"),
+                &format!("msisdn-{n}"),
+            )
+        };
+        let reg = serde_json::from_value(serde_json::json!({"eecId": "eec-1"})).unwrap();
+        let reg_id = ees
+            .eec_register(reg, None)
+            .unwrap()
+            .registration_id
+            .unwrap();
+        ees.eec_contexts_push(vec![of(1), of(2)], None).unwrap();
+        let full = Err(context::ContextStoreError::Capacity);
+        assert_eq!(ees.eec_contexts_push(vec![of(3)], None), full);
+
+        let now = types::now_epoch();
+        ees.sweep_expired(now + 99);
+        assert!(ees.eec_context_pull("c2").is_some(), "its time is not over");
+        ees.sweep_expired(now + 101);
+        assert!(
+            ees.eec_context_pull("c2").is_none(),
+            "its client never came"
+        );
+        assert!(ees.eec_context_pull("c1").is_some(), "its client is here");
+        assert_eq!(ees.eec_contexts_push(vec![of(3)], None), Ok(()));
+
+        // Its client leaves: the context stays for the lifetime, then goes.
+        ees.eec_deregister(&reg_id).unwrap();
+        ees.sweep_expired(now + 150);
+        assert!(ees.eec_context_pull("c1").is_some());
+        ees.sweep_expired(now + 202);
+        assert!(ees.eec_context_pull("c1").is_none());
+
+        let mut fresh = context::EesContext::new();
+        fresh.init(8);
+        fresh.set_relocation_limits(context::RelocationLimits {
+            eec_contexts: 4,
+            ..limits
+        });
+        let peer = Some("s-ees");
+        assert_eq!(fresh.eec_contexts_push(vec![of(1), of(2)], peer), Ok(()));
+        assert_eq!(
+            fresh.eec_contexts_push(vec![of(3)], peer),
+            full,
+            "half are its"
+        );
+        assert_eq!(
+            fresh.eec_contexts_push(vec![of(2)], peer),
+            Ok(()),
+            "a repeat"
+        );
+        assert_eq!(fresh.eec_contexts_push(vec![of(3)], Some("other")), Ok(()));
+    }
+
+    /// #3038: a consumer that names always another client in its ACR parameters is refused
+    /// at its share, and a repeat for a known client is taken.
+    ///
+    /// REVERT-VERIFIED: without the limit every request is taken.
+    #[test]
+    fn acr_parameters_beyond_the_share_get_507_3038() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        ees_self().read().unwrap().acr_states_clear();
+        ees_self()
+            .write()
+            .unwrap()
+            .set_relocation_limits(context::RelocationLimits {
+                acr_records: 6,
+                ..Default::default()
+            });
+        let send = |bearer: String, n: usize| {
+            let body = serde_json::json!({"requestorId": "s-ees", "eecId": format!("eec-3038-{n}"),
+                "acId": "ac1", "sAsEndPoint": {"fqdn": "s.example.com"},
+                "tAsEndPoint": {"fqdn": "t.example.com"}, "acrParams": {}});
+            block_on(ees_sbi_request_handler(
+                SbiRequest::post("/eees-acr-param/v1/send-acrparamsinfo")
+                    .with_header("Authorization", bearer)
+                    .with_body(body.to_string(), "application/json"),
+            ))
+        };
+        for n in 0..3 {
+            assert_eq!(send(params_bearer(&sk, "k1"), n).status, 204);
+        }
+        let refused = send(params_bearer(&sk, "k1"), 3);
+        assert_eq!(refused.status, 507);
+        let problem = refused.http.content.unwrap();
+        assert!(problem.contains("INSUFFICIENT_RESOURCES"), "{problem}");
+        assert_eq!(send(params_bearer(&sk, "k1"), 0).status, 204, "a repeat");
+
+        ees_self().read().unwrap().acr_states_clear();
+        ees_self()
+            .write()
+            .unwrap()
+            .set_relocation_limits(Default::default());
+        relocation::set_peers(Vec::new());
+        auth::clear_auth_jwks();
+    }
+
+    /// #3039: an AC information subscription with an `expTime` that is no date-time is
+    /// refused, on create, replace and patch.
+    #[test]
+    fn a_bad_exp_time_of_an_acinfo_subscription_gets_400_3039() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        register_eas(&sk, "eas-3039.example.com", "V2X");
+        let ask = |req: SbiRequest, exp: &str, kind: &str| {
+            let body = serde_json::json!({"easId": "eas-3039.example.com", "expTime": exp});
+            block_on(ees_sbi_request_handler(
+                req.with_header(
+                    "Authorization",
+                    bearer(&sk, "k1", "eees-appclientinformation"),
+                )
+                .with_body(body.to_string(), kind),
+            ))
+        };
+        const ROOT: &str = "/eees-appclientinformation/v1/subscriptions";
+        let (json, patch) = ("application/json", "application/merge-patch+json");
+        let bad = ask(SbiRequest::post(ROOT), "next week", json);
+        assert_eq!(bad.status, 400);
+        assert!(bad.http.content.unwrap().contains("OPTIONAL_IE_INCORRECT"));
+        let good = ask(SbiRequest::post(ROOT), "2090-01-01T00:00:00Z", json);
+        assert_eq!(good.status, 201);
+        let uri = good.http.get_header("location").unwrap().to_string();
+        assert_eq!(ask(SbiRequest::put(&uri), "next week", json).status, 400);
+        assert_eq!(ask(SbiRequest::patch(&uri), "next week", patch).status, 400);
+        assert_eq!(
+            ask(SbiRequest::patch(&uri), "2091-01-01T00:00:00Z", patch).status,
+            200
+        );
+        auth::clear_auth_jwks();
     }
 
     /// TS 29.558 §5.10.2.2.2 and §5.10.2.3.2 step 1: the pull and the push are for
@@ -6254,7 +6461,7 @@ mod tests {
         ees_self()
             .read()
             .unwrap()
-            .eec_contexts_push(vec![eec_context("eec-p", "cntx-p", "msisdn-p")])
+            .eec_contexts_push(vec![eec_context("eec-p", "cntx-p", "msisdn-p")], None)
             .unwrap();
         let token = |sub: &str| bearer_aud_sub(&sk, "k1", "eees-eeccontextreloc", "AF", sub);
         let pull = |bearer: String, cntx: &str| {
@@ -6709,7 +6916,7 @@ mod tests {
         .expect("AcrDetermReq");
         assert!(
             matches!(
-                ctx.read().unwrap().acr_determine(&req),
+                ctx.read().unwrap().acr_determine(&req, None),
                 Err(acr::AcrContextError::NoTEasAvailable)
             ),
             "one registration of the application is not a relocation target"
@@ -6720,7 +6927,7 @@ mod tests {
         let state = ctx
             .read()
             .unwrap()
-            .acr_determine(&req)
+            .acr_determine(&req, None)
             .expect("a same-application alternative exists");
         assert_eq!(
             state.t_eas_id.as_deref(),
@@ -7065,8 +7272,7 @@ mod tests {
     // ---- eesd-13 tests -------------------------------------------------------
 
     /// D3 eees-cea: the spec custom op `POST /declare` (CommonEASInfo) → 204
-    /// with NO body and NO Location; the declaration is stored keyed by
-    /// (appGrpId, easId). The fabricated `/announcements` collection is gone
+    /// with NO body and NO Location. The fabricated `/announcements` collection is gone
     /// (404), `GET /declare` → 405, and the DIFFERENT eees-appctxtreloc
     /// `/declare` op still routes to its own handler (no arm-ordering mistake).
     #[test]
@@ -7092,20 +7298,6 @@ mod tests {
         assert_eq!(resp.status, 204);
         assert!(resp.http.content.as_deref().unwrap_or("").is_empty());
         assert!(resp.http.get_header("location").is_none());
-
-        // The declaration is recorded (accept-and-ack, keyed by appGrpId:easId).
-        {
-            let stored = ees_self()
-                .read()
-                .unwrap()
-                .cea_declared_find("grp-1", "common-eas.example.com")
-                .expect("declared common EAS is stored");
-            assert_eq!(stored.requestor_id, "ees-src.example.com");
-            assert_eq!(
-                stored.eas_end_pt.fqdn.as_deref(),
-                Some("common-eas.edge.example.com")
-            );
-        }
 
         // The fabricated /announcements collection is gone → 404.
         let req = SbiRequest::post("/eees-cea/v1/announcements")
