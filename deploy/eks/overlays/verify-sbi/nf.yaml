@@ -29,8 +29,9 @@ spec:
           imagePullPolicy: IfNotPresent
           args: ["-c", "/verify/nrf.yaml", "--sbi-addr", "127.0.0.1"]
           env:
+            # The ID in nrf.crt, as for the BSF below. No other NF sees this second NRF.
             - name: NEXTGCORE_NRF_INSTANCE_ID
-              value: "6b1d7e3c-0000-4000-8000-0000000291f0"
+              value: "6b1d7e3c-0000-4000-8000-0000000000f0"
             - name: NEXTGCORE_SBI_PROFILE
               value: "dev"
             - name: RUST_LOG
@@ -64,7 +65,6 @@ spec:
           args: ["--sbi-addr", "127.0.0.1", "--sbi-port", "7778", "--nrf-uri", "https://127.0.0.1:7777"]
           env:
             - name: NEXTGCORE_BSF_INSTANCE_ID
-              # The ID in bsf.crt. No other NF sees this second BSF.
               value: "6b1d7e3c-0000-4000-8000-000000000b0f"
             - name: NEXTGCORE_NRF_TLS_CA
               value: /etc/nextgcore/certs/ca.crt
