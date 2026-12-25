@@ -24,6 +24,7 @@ use crate::callback_auth::CallbackToken;
 use crate::client::SbiClient;
 use crate::context::{global_context, search_result_validity};
 use crate::error::SbiResult;
+use crate::log_redact::SendFailure;
 use crate::message::SbiResponse;
 use crate::nf_addressing::{service_host, service_port};
 use crate::oauth::OAuth2Client;
@@ -484,12 +485,13 @@ impl UserConsents {
     }
 }
 
-/// The answer to `request`, if it comes in time.
+/// The answer to `request`, if it comes in time. The error is only the kind of the failure: its
+/// text goes to the log, and the path of the request names the user.
 async fn answer_to(
     request: impl Future<Output = SbiResult<SbiResponse>>,
 ) -> Result<SbiResponse, String> {
     match tokio::time::timeout(TIMEOUT, request).await {
-        Ok(answer) => answer.map_err(|e| e.to_string()),
+        Ok(answer) => answer.map_err(|e| SendFailure::of(&e).to_string()),
         Err(_) => Err("no answer in time".to_string()),
     }
 }

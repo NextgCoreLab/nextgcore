@@ -132,6 +132,108 @@ fn users_of_a_list_are_left_out_2906() {
     });
 }
 
+/// At an AMF or SMF the target is a user who agreed, and nothing beside it, on create and on
+/// update.
+#[test]
+fn only_named_users_are_a_target_at_an_amf_or_smf_2906() {
+    with_consent(|network, _udm| async move {
+        let mut amf = location(NOWHERE, ("supi", "imsi-1"), ANALYTICS);
+        amf["dataSub"]["amfDataSub"]["anyUE"] = json!(false);
+        let mut smf = location(NOWHERE, ("supi", "imsi-1"), ANALYTICS);
+        smf["dataSub"] = json!({"smfDataSub": {
+            "eventSubs": [{"event": "PDU_SES_EST"}], "supi": "imsi-1", "dnn": "internet",
+        }});
+        let resources = [subscribed(amf.clone()).await, subscribed(smf.clone()).await];
+        let asked = network.subscribed().len();
+        assert_eq!(asked, 2);
+
+        let nested = json!([{"type": "LOCATION_REPORT", "notifyForSupiList": ["imsi-3"]}]);
+        let mut wrong = Vec::new();
+        for (member, value) in [
+            ("anyUE", json!(true)),
+            ("anyUE", json!("true")),
+            ("groupId", json!("g")),
+            ("pei", json!("imei-1")),
+            ("includeSupiList", json!(["imsi-1"])),
+            ("includeGpsiList", json!(["msisdn-1"])),
+            ("excludeSupiList", json!(["imsi-1"])),
+            ("supis", json!(["imsi-1"])),
+            ("somethingNew", json!({"ues": "all"})),
+            ("eventList", nested),
+        ] {
+            let mut body = amf.clone();
+            body["dataSub"]["amfDataSub"][member] = value;
+            wrong.push((0, body));
+        }
+        // The user who agreed is not the target.
+        let mut body = amf.clone();
+        body["dataSub"]["amfDataSub"] = json!({
+            "eventList": [{"type": "LOCATION_REPORT"}], "anyUE": true, "x": {"supi": "imsi-1"},
+        });
+        wrong.push((0, body.clone()));
+        body["dataSub"]["amfDataSub"]["anyUE"] = json!(false);
+        wrong.push((0, body));
+        for (member, value) in [("anyUeInd", json!(true)), ("groupId", json!("g"))] {
+            let mut body = smf.clone();
+            body["dataSub"]["smfDataSub"][member] = value;
+            wrong.push((1, body));
+        }
+        let mut served = Vec::new();
+        for (n, body) in wrong {
+            let what = body["dataSub"].to_string();
+            let created = subscribe(body.clone()).await.status;
+            let updated = call(SbiRequest::put(&resources[n]), Some(body)).await;
+            if (created, updated.status) != (501, 501) {
+                served.push(format!("{created} {} {what}", updated.status));
+            }
+        }
+        assert!(served.is_empty(), "{served:#?}");
+        // Of a SUPI and a GPSI, both must have agreed.
+        amf["dataSub"]["amfDataSub"]["gpsi"] = json!("msisdn-3");
+        refused(&subscribe(amf).await, 403, NOT_GRANTED);
+        assert_eq!(network.subscribed().len(), asked, "no producer was asked");
+    });
+}
+
+/// An event subscription of whose target no user is left is not sent.
+#[test]
+fn a_target_is_not_sent_without_its_users_2906() {
+    with_consent(|network, _udm| async move {
+        let mut body = request("a", mobility_of("imsi-1"));
+        body["dataCollectPurposes"] = json!(ANALYTICS);
+        let event = |target: Value| json!({"event": "UE_MOBILITY", "tgtUe": target});
+        let spec = "eventSubscriptions";
+        let send = |events: Value| {
+            let mut body = body.clone();
+            body["anaSub"][spec] = events;
+            body
+        };
+        let agreed = event(json!({"supis": ["imsi-1"]}));
+        let mixed = event(json!({"supis": ["imsi-3"], "gpsis": ["msisdn-1"]}));
+        let events = json!([
+            event(json!({"supis": ["imsi-3"]})),
+            agreed,
+            mixed,
+            event(json!({"supis": ["imsi-3"], "intGroupIds": ["g"]})),
+            {"event": "NF_LOAD"},
+        ]);
+        let left = json!([agreed, event(json!({"gpsis": ["msisdn-1"]})), {"event": "NF_LOAD"}]);
+        let resource = subscribed(send(events.clone())).await;
+        assert_eq!(network.subscribed()[0][spec], left);
+        let resp = call(SbiRequest::put(&resource), Some(send(events))).await;
+        assert_eq!(resp.status, 200);
+        let answer: Value = serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+        assert_eq!(answer["anaSub"][spec], left);
+
+        let asked = network.subscribed().len();
+        let nobody = json!([event(json!({"supis": ["imsi-3"], "gpsis": ["msisdn-3"]}))]);
+        refused(&subscribe(send(nobody.clone())).await, 403, NOT_GRANTED);
+        let resp = call(SbiRequest::put(&resource), Some(send(nobody))).await;
+        refused(&resp, 403, NOT_GRANTED);
+        assert_eq!(network.subscribed().len(), asked);
+    });
+}
+
 #[test]
 fn a_check_of_an_nwdaf_counts_2906() {
     use nextgcore_sbi::owner_binding::seed_nf_type_for_test;

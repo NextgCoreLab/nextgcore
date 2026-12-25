@@ -5,10 +5,10 @@
 //! [`nextgcore_sbi::user_consent`] reads it from the UDM:
 //!
 //! - An NWDAF that says that it has checked the consent is believed.
-//! - A user in a list who did not agree is left out. If none is left, the answer is 403
-//!   `USER_CONSENT_NOT_GRANTED`.
-//! - An AMF or SMF does not look at the consent, so a request for a group or for any UE at
-//!   one of them is refused. An NWDAF looks at it itself.
+//! - A user in a list who did not agree is left out, and so is an event subscription whose
+//!   target has no other user. If none is left, the answer is 403 `USER_CONSENT_NOT_GRANTED`.
+//! - An AMF or SMF does not look at the consent, so a request at one of them is only served
+//!   when its target is a SUPI or GPSI and nothing else. An NWDAF looks at it itself.
 //! - A subscription ends when one of its users takes the consent back.
 
 use std::collections::BTreeSet;
@@ -140,21 +140,23 @@ pub async fn check(
             "[DCCF] the consumer is not a verified NWDAF, its check of the consent does not count"
         );
     }
+    if let Ok((source @ (DataSource::Amf | DataSource::Smf), spec)) = data_specification(sub) {
+        if !is_for_named_users(source, &spec) {
+            return Err(Box::new(
+                Refusal::Unsupported(
+                    "consent is required, and it can only be checked for a SUPI or GPSI".into(),
+                )
+                .response(),
+            ));
+        }
+    }
     let mut named = Vec::new();
     users_in(&sub.spec, &mut named);
     if named.is_empty() {
-        return match data_specification(sub) {
-            Ok((DataSource::Amf | DataSource::Smf, _)) => Err(Box::new(
-                Refusal::Unsupported(
-                    "consent is required, and it cannot be checked for a group or any UE".into(),
-                )
-                .response(),
-            )),
-            _ => Ok(Checked::Here {
-                users: BTreeSet::new(),
-                purposes: Vec::new(),
-            }),
-        };
+        return Ok(Checked::Here {
+            users: BTreeSet::new(),
+            purposes: Vec::new(),
+        });
     }
     let purposes = purposes_of(sub)?;
     let agreed = agreed(&consents, &named, &purposes).await;
@@ -281,9 +283,85 @@ fn users_in(spec: &Value, users: &mut Vec<String>) {
     }
 }
 
-/// Take the users `refused` out of the lists in `spec`. `false` when one of them is not in a
-/// list.
+/// Whether the subscription `spec` at an AMF or SMF is for the users that it names with `supi`
+/// and `gpsi`, and for nobody else. A member that is not known here may select UEs, so it is
+/// not accepted either.
+fn is_for_named_users(source: DataSource, spec: &Value) -> bool {
+    let Some(members) = spec.as_object() else {
+        return false;
+    };
+    let is_set = |value: &Value| !matches!(value, Value::Null | Value::Bool(false));
+    let mut members = members.iter().filter(|(_, value)| is_set(value));
+    let named = ["supi", "gpsi"].iter().any(|n| spec[*n].is_string());
+    named
+        && members.all(|(name, value)| match name.as_str() {
+            "supi" | "gpsi" => value.is_string(),
+            name => without_target(source).contains(&name) && !selects_ues(value),
+        })
+}
+
+/// The attributes of TS 29.518 `AmfEventSubscription` and TS 29.508 `NsmfEventExposure` that
+/// say nothing about the UEs. Those that the DCCF does not pass on are not here.
+fn without_target(source: DataSource) -> &'static [&'static str] {
+    match source {
+        DataSource::Amf => &["eventList", "options", "sourceNfType", "termNotifyInd"],
+        DataSource::Smf => &[
+            "pduSeId",
+            "dnn",
+            "snssai",
+            "dnai",
+            "ssId",
+            "bssId",
+            "upfId",
+            "eventSubs",
+            "ImmeRep",
+            "notifMethod",
+            "maxReportNbr",
+            "expiry",
+            "repPeriod",
+            "guami",
+            "serviveName",
+            "supportedFeatures",
+            "sampRatio",
+            "partitionCriteria",
+            "grpRepTime",
+            "notifFlag",
+            "notifFlagInstruct",
+            "mutingSetting",
+            "defQosSupp",
+        ],
+        DataSource::Nwdaf => &[],
+    }
+}
+
+/// Whether a member at any depth of `value` has the name of one that selects UEs.
+fn selects_ues(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(name, value)| {
+            let name = name.to_lowercase();
+            let of_ues = ["supi", "gpsi", "anyue", "group"];
+            name == "pei" || of_ues.iter().any(|n| name.contains(n)) || selects_ues(value)
+        }),
+        Value::Array(items) => items.iter().any(selects_ues),
+        _ => false,
+    }
+}
+
+/// Take the users `refused` out of `spec`: out of the lists, and an event subscription whose
+/// target has no other user as a whole. `false` when nothing is left to ask for: a target is
+/// never sent without its users, which could mean any UE.
 fn leave_out(spec: &mut Value, refused: &[&str]) -> bool {
+    if let Some(Value::Array(events)) = spec.get_mut("eventSubscriptions") {
+        events.retain_mut(|event| leave_out_of_target(event, refused));
+        if events.is_empty() {
+            return false;
+        }
+    }
+    leave_out_of_target(spec, refused)
+}
+
+/// `false` when `spec` has a target of which no user is left.
+fn leave_out_of_target(spec: &mut Value, refused: &[&str]) -> bool {
     let is_refused = |user: &Value| user.as_str().is_some_and(|u| refused.contains(&u));
     match spec {
         Value::Object(map) => {
@@ -293,18 +371,26 @@ fn leave_out(spec: &mut Value, refused: &[&str]) -> bool {
             {
                 return false;
             }
+            let (mut lists, mut left) = (0, 0);
             for name in ["supis", "gpsis"] {
                 let Some(Value::Array(list)) = map.get_mut(name) else {
                     continue;
                 };
                 list.retain(|user| !is_refused(user));
+                lists += 1;
+                left += list.len();
                 if list.is_empty() {
                     map.remove(name);
                 }
             }
-            map.values_mut().all(|value| leave_out(value, refused))
+            (lists == 0 || left > 0)
+                && map
+                    .values_mut()
+                    .all(|value| leave_out_of_target(value, refused))
         }
-        Value::Array(items) => items.iter_mut().all(|item| leave_out(item, refused)),
+        Value::Array(items) => items
+            .iter_mut()
+            .all(|item| leave_out_of_target(item, refused)),
         _ => true,
     }
 }
