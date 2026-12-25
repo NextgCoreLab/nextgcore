@@ -40,10 +40,12 @@ use std::sync::Arc;
 use tokio::net::UdpSocket;
 
 use crate::context::{easdf_self, parse_dns_server, ResolveOutcome};
+use crate::dns_limits::{receive_pause, QueryLimits, SourcePolicy};
 use crate::dns_wire::{
     self, build_error, build_response, parse_message, qtype, rcode, Question, Record, Response,
     CLASS_IN, MAX_EDNS_PAYLOAD,
 };
+use crate::metrics;
 
 /// TTL on an EASDF-authored answer, in seconds.
 ///
@@ -64,6 +66,10 @@ const RECV_BUF: usize = 4096;
 #[derive(Debug, Clone)]
 pub struct DnsUdpConfig {
     pub bind: SocketAddr,
+    /// Which sources get an answer (#3047).
+    pub sources: SourcePolicy,
+    /// The limits on queries in progress (#3047).
+    pub limits: Arc<QueryLimits>,
 }
 
 /// Bind the socket and serve until the task is dropped.
@@ -76,27 +82,44 @@ pub async fn spawn(
     let socket = Arc::new(UdpSocket::bind(config.bind).await?);
     let local = socket.local_addr()?;
     log::info!("EASDF DNS/UDP listener bound on {local}");
-    let handle = tokio::spawn(serve(socket));
+    let handle = tokio::spawn(serve(socket, Arc::new(config)));
     Ok((local, handle))
 }
 
-async fn serve(socket: Arc<UdpSocket>) {
+async fn serve(socket: Arc<UdpSocket>, config: Arc<DnsUdpConfig>) {
     let mut buf = vec![0u8; RECV_BUF];
+    let mut failures = 0u32;
     loop {
         let (len, from) = match socket.recv_from(&mut buf).await {
-            Ok(v) => v,
+            Ok(v) => {
+                failures = 0;
+                v
+            }
             Err(e) => {
+                failures = failures.saturating_add(1);
                 log::warn!("EASDF DNS/UDP recv failed: {e}");
+                tokio::time::sleep(receive_pause(failures)).await;
                 continue;
             }
         };
+        // #3047: above a limit the query is dropped, not answered: an answer would cost
+        // work, and the source address of a flood is often forged.
+        let permit = match config.limits.admit(from.ip()) {
+            Ok(permit) => permit,
+            Err(reason) => {
+                metrics::REFUSED_QUERIES.inc(&[reason]);
+                continue;
+            }
+        };
+        let config = config.clone();
         let datagram = buf[..len].to_vec();
         let socket = socket.clone();
         // One task per datagram: a forward waits up to FORWARD_TIMEOUT on an
         // upstream, and doing that inline would stall every other UE's query
         // behind one slow forward.
         tokio::spawn(async move {
-            if let Some(reply) = handle_datagram(&datagram, from).await {
+            let _permit = permit;
+            if let Some(reply) = handle_datagram(&datagram, from, &config).await {
                 if let Err(e) = socket.send_to(&reply, from).await {
                     log::warn!("EASDF DNS/UDP reply to {from} failed: {e}");
                 }
@@ -111,7 +134,13 @@ async fn serve(socket: Arc<UdpSocket>) {
 /// Separated from the socket loop so every decision below is testable without a
 /// network, and so the UDP test asserts the socket wiring rather than re-testing
 /// the logic.
-pub async fn handle_datagram(datagram: &[u8], from: SocketAddr) -> Option<Vec<u8>> {
+pub async fn handle_datagram(
+    datagram: &[u8],
+    from: SocketAddr,
+    config: &DnsUdpConfig,
+) -> Option<Vec<u8>> {
+    // A listener on `[::]` sees an IPv4 UE as `::ffff:a.b.c.d`.
+    let source = from.ip().to_canonical();
     let message = match parse_message(datagram) {
         Ok(m) => m,
         Err(e) => {
@@ -167,10 +196,26 @@ pub async fn handle_datagram(datagram: &[u8], from: SocketAddr) -> Option<Vec<u8
         ));
     }
 
+    let known = easdf_self()
+        .read()
+        .is_ok_and(|c| c.dns_context_id_for_source(source).is_some());
+    if !config.sources.admits(source, known) {
+        metrics::REFUSED_QUERIES.inc(&["source"]);
+        log::debug!("DNS query refused: its source is no UE of this network");
+        return Some(build_error(
+            message.id,
+            Some(&question),
+            rcode::REFUSED,
+            message.flags.recursion_desired,
+            recursion_available,
+            edns,
+        ));
+    }
+
     let ctx = easdf_self();
     let (outcome, report, ctx_id) = {
         match ctx.read() {
-            Ok(c) => c.resolve_for_source(from.ip(), &question.name),
+            Ok(c) => c.resolve_for_source(source, &question.name),
             Err(_) => {
                 log::error!("EASDF context lock poisoned; answering SERVFAIL");
                 return Some(build_error(
@@ -204,7 +249,13 @@ pub async fn handle_datagram(datagram: &[u8], from: SocketAddr) -> Option<Vec<u8
         // is what the resolution returns when none of them matched.
         ResolveOutcome::Forward(server) => {
             let answer = match parse_dns_server(server) {
-                Some(upstream) => forward(datagram, &message, upstream).await,
+                Some(upstream) => match config.limits.admit_forward() {
+                    Some(_socket) => forward(datagram, &message, upstream).await,
+                    None => {
+                        metrics::REFUSED_QUERIES.inc(&["forward_limit"]);
+                        None
+                    }
+                },
                 None => None,
             };
             match answer {
@@ -453,10 +504,120 @@ mod tests {
         out
     }
 
+    /// A loopback listener that serves everybody.
     fn loopback() -> DnsUdpConfig {
         DnsUdpConfig {
             bind: ([127, 0, 0, 1], 0).into(),
+            sources: SourcePolicy {
+                open: true,
+                ..Default::default()
+            },
+            limits: QueryLimits::new(64, 64, 64),
         }
+    }
+
+    /// The answer of such a listener to one datagram.
+    async fn ask(datagram: &[u8], from: SocketAddr) -> Option<Vec<u8>> {
+        handle_datagram(datagram, from, &loopback()).await
+    }
+
+    /// #3047: queries for a silent upstream open at most `max_forwards` sockets; the rest
+    /// are answered SERVFAIL at once, and a query the EASDF can answer itself still is.
+    ///
+    /// REVERT-VERIFIED: without the forward limit all 40 queries reach the upstream.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_flood_against_a_silent_upstream_is_bounded_3047() {
+        let _g = lock_globals();
+        let any: SocketAddr = ([127, 0, 0, 1], 0).into();
+        let silent = UdpSocket::bind(any).await.expect("upstream");
+        install_context(DnsMissBehavior::Forward(
+            silent.local_addr().expect("addr").to_string(),
+        ));
+        let config = DnsUdpConfig {
+            limits: QueryLimits::new(64, 64, 4),
+            ..loopback()
+        };
+        let (bound, listener) = spawn(config).await.expect("listener");
+        let client = UdpSocket::bind(any).await.expect("client");
+        for id in 0..40 {
+            client
+                .send_to(&query(id, "www.example.net", qtype::A), bound)
+                .await
+                .expect("send");
+        }
+        client
+            .send_to(&query(99, "app.edge.example.com", qtype::A), bound)
+            .await
+            .expect("send");
+
+        let mut buf = vec![0u8; 1500];
+        let (mut refused, mut answered) = (0, false);
+        // All but the 4 that wait for the upstream, well within its 2 s.
+        while refused < 36 || !answered {
+            let received = client.recv_from(&mut buf);
+            let (len, _) = tokio::time::timeout(FORWARD_TIMEOUT / 2, received)
+                .await
+                .expect("an answer that does not wait for the upstream")
+                .expect("recv");
+            let reply = parse_message(&buf[..len]).expect("parses");
+            if reply.id == 99 {
+                assert_eq!(reply.answers, v4([10, 60, 0, 1]));
+                answered = true;
+            } else {
+                assert_eq!(reply.flags.rcode, rcode::SERV_FAIL);
+                refused += 1;
+            }
+        }
+        let mut asked = 0;
+        while silent.try_recv_from(&mut buf).is_ok() {
+            asked += 1;
+        }
+        assert_eq!(asked, 4, "queries that reached the upstream");
+        listener.abort();
+        easdf_context_final();
+    }
+
+    /// #3047: without `open` only a source with a DNS context or in a configured network
+    /// is served. Another one gets REFUSED, and nothing is forwarded for it.
+    ///
+    /// REVERT-VERIFIED: without the check the stranger's query reaches the upstream.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn only_known_sources_are_served_3047() {
+        let _g = lock_globals();
+        let (upstream, asked) = fake_upstream([203, 0, 113, 9]).await;
+        install_context(DnsMissBehavior::Forward(upstream.to_string()));
+        install_ue_context("10.45.0.2", "app.example.com", "10.60.0.201");
+        let config = DnsUdpConfig {
+            sources: SourcePolicy {
+                networks: vec!["192.0.2.0/24".parse().expect("network")],
+                open: false,
+            },
+            ..loopback()
+        };
+        for (source, served) in [
+            ("10.45.0.2", true),
+            ("::ffff:10.45.0.2", true),
+            ("192.0.2.77", true),
+            ("198.51.100.1", false),
+        ] {
+            let from = SocketAddr::new(source.parse().expect("address"), 40000);
+            let before = asked.load(std::sync::atomic::Ordering::SeqCst);
+            let reply = handle_datagram(&query(3, "www.example.net", qtype::A), from, &config)
+                .await
+                .expect("an answer");
+            let reply = parse_message(&reply).expect("parses");
+            let forwarded = asked.load(std::sync::atomic::Ordering::SeqCst) - before;
+            if served {
+                assert_eq!(reply.answers, v4([203, 0, 113, 9]), "{source}");
+                assert_eq!(forwarded, 1, "{source}");
+            } else {
+                assert_eq!(reply.flags.rcode, rcode::REFUSED, "{source}");
+                assert_eq!(forwarded, 0, "{source}");
+            }
+        }
+        easdf_context_final();
     }
 
     /// A DNS server on loopback that answers every query with `address`, and counts.
@@ -534,7 +695,7 @@ mod tests {
                 .expect("pattern");
             }
             for name in ["a.rule.example.net", "a.pattern.example.net"] {
-                let reply = handle_datagram(&query(7, name, qtype::A), from)
+                let reply = ask(&query(7, name, qtype::A), from)
                     .await
                     .expect("an answer");
                 assert_eq!(
@@ -620,7 +781,7 @@ mod tests {
         install_context(DnsMissBehavior::NxDomain);
         let from: SocketAddr = ([127, 0, 0, 1], 40000).into();
 
-        let aaaa = handle_datagram(&query(1, "app.edge.example.com", qtype::AAAA), from)
+        let aaaa = ask(&query(1, "app.edge.example.com", qtype::AAAA), from)
             .await
             .expect("an answer");
         let aaaa = parse_message(&aaaa).expect("parses");
@@ -630,7 +791,7 @@ mod tests {
         );
 
         const MX: u16 = 15;
-        let mx = handle_datagram(&query(2, "app.edge.example.com", MX), from)
+        let mx = ask(&query(2, "app.edge.example.com", MX), from)
             .await
             .expect("an answer");
         let mx = parse_message(&mx).expect("parses");
@@ -686,7 +847,7 @@ mod tests {
         });
 
         install_context(DnsMissBehavior::Forward(upstream_addr.to_string()));
-        let answer = handle_datagram(
+        let answer = ask(
             &query(0xbbbb, "www.elsewhere.example.net", qtype::A),
             ([127, 0, 0, 1], 40001).into(),
         )
@@ -722,7 +883,7 @@ mod tests {
         // Same query, no upstream configured: NXDOMAIN, and RA clear because this
         // EASDF cannot recurse for anyone.
         install_context(DnsMissBehavior::NxDomain);
-        let answer = handle_datagram(
+        let answer = ask(
             &query(0xcccc, "www.elsewhere.example.net", qtype::A),
             ([127, 0, 0, 1], 40002).into(),
         )
@@ -765,7 +926,7 @@ mod tests {
                 upstream.send_to(&datagram, to).await.expect("send");
             }
         });
-        let reply = handle_datagram(
+        let reply = ask(
             &query(0x3056, "www.example.net", qtype::A),
             ([127, 0, 0, 1], 40006).into(),
         )
@@ -837,7 +998,7 @@ mod tests {
         let from: SocketAddr = ([10, 45, 0, 2], 40007).into();
         let id = install_reporting_context(from.ip(), &uri);
 
-        let reply = handle_datagram(&query(9, "app.example.net", qtype::A), from)
+        let reply = ask(&query(9, "app.example.net", qtype::A), from)
             .await
             .expect("an answer");
         assert_eq!(
@@ -872,7 +1033,7 @@ mod tests {
             reply.truncate(reply.len() - 2);
             cut.send_to(&reply, to).await.expect("send");
         });
-        let reply = handle_datagram(&query(10, "app.example.net", qtype::A), from)
+        let reply = ask(&query(10, "app.example.net", qtype::A), from)
             .await
             .expect("an answer");
         assert!(parse_message(&reply).is_err(), "relayed as received");
@@ -896,7 +1057,7 @@ mod tests {
         // another test's fake upstream.
         install_context(DnsMissBehavior::Forward("127.0.0.1:1".to_string()));
 
-        let answer = handle_datagram(
+        let answer = ask(
             &query(0xdddd, "www.elsewhere.example.net", qtype::A),
             ([127, 0, 0, 1], 40003).into(),
         )
@@ -932,7 +1093,7 @@ mod tests {
         let ask = |source: &str| {
             let source: SocketAddr = format!("{source}:40000").parse().expect("source");
             async move {
-                let bytes = handle_datagram(&query(7, "app.edge.example.com", qtype::A), source)
+                let bytes = ask(&query(7, "app.edge.example.com", qtype::A), source)
                     .await
                     .expect("an answer");
                 parse_message(&bytes).expect("parses").answers
@@ -969,7 +1130,7 @@ mod tests {
 
         // Too short to hold an ID: nothing to answer, so nothing is sent.
         assert!(
-            handle_datagram(&[0u8; 4], from).await.is_none(),
+            ask(&[0u8; 4], from).await.is_none(),
             "a datagram with no readable ID gets no reply"
         );
 
@@ -980,9 +1141,7 @@ mod tests {
         stub.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT lies
         stub.extend_from_slice(&[0u8; 6]);
         assert_eq!(stub.len(), HEADER_LEN);
-        let reply = handle_datagram(&stub, from)
-            .await
-            .expect("FORMERR is sendable");
+        let reply = ask(&stub, from).await.expect("FORMERR is sendable");
         let reply = parse_message(&reply).expect("parses");
         assert_eq!(reply.id, 0xeeee);
         assert_eq!(reply.flags.rcode, rcode::FORM_ERR);
@@ -992,14 +1151,14 @@ mod tests {
         let mut response = query(0xffff, "app.edge.example.com", qtype::A);
         response[2] |= 0x80; // set QR
         assert!(
-            handle_datagram(&response, from).await.is_none(),
+            ask(&response, from).await.is_none(),
             "a DNS response received on the listener is dropped"
         );
 
         // A non-QUERY opcode (here: STATUS = 2) is NOTIMP, not FORMERR.
         let mut status = query(0x1111, "app.edge.example.com", qtype::A);
         status[2] |= 2 << 3; // OPCODE occupies bits 11..14 of the flags word
-        let reply = handle_datagram(&status, from).await.expect("an answer");
+        let reply = ask(&status, from).await.expect("an answer");
         let reply = parse_message(&reply).expect("parses");
         assert_eq!(reply.flags.rcode, rcode::NOT_IMP);
 
@@ -1018,7 +1177,7 @@ mod tests {
         let len = wire.len();
         wire[len - 2..].copy_from_slice(&3u16.to_be_bytes()); // CLASS CH
 
-        let reply = handle_datagram(&wire, ([127, 0, 0, 1], 40005).into())
+        let reply = ask(&wire, ([127, 0, 0, 1], 40005).into())
             .await
             .expect("an answer");
         assert_eq!(

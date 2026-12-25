@@ -52,6 +52,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod context;
+#[cfg(feature = "dns-udp")]
+mod dns_limits;
 mod dns_report;
 #[cfg(feature = "dns-udp")]
 mod dns_udp;
@@ -172,6 +174,59 @@ struct DnsYaml {
     udp_address: Option<String>,
     #[cfg(feature = "dns-udp")]
     udp_port: Option<u16>,
+    /// The networks that may ask, beside the UEs with a DNS context (#3047).
+    #[cfg(feature = "dns-udp")]
+    allowed_sources: Option<Vec<String>>,
+    /// The limits on queries in progress (#3047).
+    #[cfg(feature = "dns-udp")]
+    max_queries: Option<usize>,
+    #[cfg(feature = "dns-udp")]
+    max_queries_per_source: Option<usize>,
+    #[cfg(feature = "dns-udp")]
+    max_forwards: Option<usize>,
+}
+
+/// The limits and the source rule of the DNS listener (#3047). A value that cannot be
+/// used is a startup error: a listener that serves more, or less, than the configuration
+/// says must not start.
+#[cfg(feature = "dns-udp")]
+fn dns_access(
+    dns: Option<&DnsYaml>,
+    profile: nextgcore_sbi::security::SbiProfile,
+) -> Result<(dns_limits::SourcePolicy, Arc<dns_limits::QueryLimits>)> {
+    let limit = |name: &str, value: Option<usize>, default: usize| match value {
+        Some(0) => Err(anyhow::anyhow!("easdf.dns.{name} must be at least 1")),
+        Some(n) if n > tokio::sync::Semaphore::MAX_PERMITS => {
+            Err(anyhow::anyhow!("easdf.dns.{name} is too large"))
+        }
+        value => Ok(value.unwrap_or(default)),
+    };
+    let limits = dns_limits::QueryLimits::new(
+        limit(
+            "max_queries",
+            dns.and_then(|d| d.max_queries),
+            dns_limits::DEFAULT_MAX_QUERIES,
+        )?,
+        limit(
+            "max_queries_per_source",
+            dns.and_then(|d| d.max_queries_per_source),
+            dns_limits::DEFAULT_MAX_QUERIES_PER_SOURCE,
+        )?,
+        limit(
+            "max_forwards",
+            dns.and_then(|d| d.max_forwards),
+            dns_limits::DEFAULT_MAX_FORWARDS,
+        )?,
+    );
+    let networks = dns
+        .and_then(|d| d.allowed_sources.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .map(|raw| raw.parse())
+        .collect::<Result<Vec<dns_limits::Network>, String>>()
+        .map_err(|e| anyhow::anyhow!("easdf.dns.allowed_sources: {e}"))?;
+    let open = networks.is_empty() && !profile.is_production();
+    Ok((dns_limits::SourcePolicy { networks, open }, limits))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -471,15 +526,20 @@ async fn main() -> Result<()> {
             &bind,
             "--dns-udp-addr (or easdf.dns.udp_address in the config file)",
         );
-        let (bound, handle) = dns_udp::spawn(dns_udp::DnsUdpConfig { bind })
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to bind the DNS/UDP listener on {bind} \
+        let (sources, limits) = dns_access(dns, sbi_profile)?;
+        let (bound, handle) = dns_udp::spawn(dns_udp::DnsUdpConfig {
+            bind,
+            sources,
+            limits,
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "failed to bind the DNS/UDP listener on {bind} \
                      (port 53 needs CAP_NET_BIND_SERVICE; set easdf.dns.udp_port \
                      or --dns-udp-port to use an unprivileged port)"
-                )
-            })?;
+            )
+        })?;
         log::info!("EASDF DNS/UDP plane serving on {bound}");
         handle
     };
@@ -1955,6 +2015,31 @@ easdf:
             None,
             "a removed pattern's owner is forgotten"
         );
+    }
+
+    /// #3047: under `production` the listener serves only known sources; under `dev`
+    /// everybody, until networks are configured. A value that cannot be used is an error.
+    #[cfg(feature = "dns-udp")]
+    #[test]
+    fn the_dns_listener_is_open_only_under_dev_3047() {
+        use nextgcore_sbi::security::SbiProfile::{Dev, Production};
+        let stranger = "198.51.100.1".parse().unwrap();
+        let admits = |yaml: &str, profile| {
+            let dns: DnsYaml = serde_yaml::from_str(yaml).expect("yaml");
+            dns_access(Some(&dns), profile).map(|(sources, _)| sources.admits(stranger, false))
+        };
+        assert!(admits("{}", Dev).unwrap());
+        assert!(!admits("{}", Production).unwrap());
+        assert!(!admits("allowed_sources: [10.45.0.0/16]", Dev).unwrap());
+        assert!(admits("allowed_sources: [198.51.100.0/24]", Production).unwrap());
+        for bad in [
+            "allowed_sources: [ue-pool]",
+            "max_queries: 0",
+            "max_queries_per_source: 0",
+            "max_forwards: 0",
+        ] {
+            assert!(admits(bad, Dev).is_err(), "{bad}");
+        }
     }
 
     /// #3048: an SMF that takes the connection and never answers does not hold back the

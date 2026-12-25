@@ -55,6 +55,7 @@ pub mod rcode {
     pub const SERV_FAIL: u8 = 2;
     pub const NX_DOMAIN: u8 = 3;
     pub const NOT_IMP: u8 = 4;
+    pub const REFUSED: u8 = 5;
 }
 
 /// RR/query types this codec names.

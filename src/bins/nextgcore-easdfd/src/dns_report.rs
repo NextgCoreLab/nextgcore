@@ -86,7 +86,7 @@ fn failing_peers() -> MutexGuard<'static, FailingPeers> {
 /// Send `body` to `notify_uri`, and return when it is delivered or after `wait`.
 /// A failure is logged and counted: the DNS answer does not depend on it.
 pub async fn send(notify_uri: &str, body: serde_json::Value, wait: Duration) {
-    let shown = nextgcore_sbi::log_redact::redact_last_segment(notify_uri).to_string();
+    let shown = nextgcore_sbi::log_redact::redact_last_segment(notify_uri);
     let Some((host, port, path)) = crate::split_uri(notify_uri) else {
         log::warn!("DNS message report: unparseable notification URI {shown}");
         metrics::REPORTS.inc(&["failed"]);
