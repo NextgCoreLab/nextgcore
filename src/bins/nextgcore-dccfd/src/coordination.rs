@@ -39,7 +39,9 @@ use crate::context::{
     dccf_context_abandon_producer_sub, dccf_context_claim_producer_sub,
     dccf_context_record_producer_sub, ProducerClaim,
 };
-use crate::data_mgmt::{data_specification, DataManagementSubsc, DataSource, SubscriptionScope};
+use crate::data_mgmt::{
+    data_specification, ends_by_itself, DataManagementSubsc, DataSource, SubscriptionScope,
+};
 use nextgcore_sbi::message::SbiResponse;
 use nextgcore_sbi::server::send_error;
 
@@ -200,7 +202,10 @@ pub async fn resolve_scope(sub: &DataManagementSubsc) -> Result<SubscriptionScop
         return Ok(scope);
     }
     let cfg = config().ok_or(Refusal::Disabled)?;
-    let (source, _) = data_specification(sub).map_err(Refusal::Unsupported)?;
+    let (source, spec) = data_specification(sub).map_err(Refusal::Unsupported)?;
+    if ends_by_itself(&spec) {
+        scope.own = Some(uuid::Uuid::new_v4().to_string());
+    }
     if sub.target_nf_id.is_some() {
         return Ok(scope);
     }

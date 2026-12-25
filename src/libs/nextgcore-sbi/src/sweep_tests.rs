@@ -474,18 +474,6 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         ONE_PEER,
     ),
     (
-        "nextgcore-eesd/src/ecs_registration.rs",
-        "refresh_once",
-        1,
-        ONE_PEER,
-    ),
-    (
-        "nextgcore-eesd/src/ecs_registration.rs",
-        "spawn_refresh",
-        1,
-        TIMER,
-    ),
-    (
         "nextgcore-eesd/src/main.rs",
         "spawn_lifecycle_sweep",
         1,
@@ -538,6 +526,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "subscribe_at_anlf_retrying",
         1,
         ONE_PEER,
+    ),
+    (
+        "nextgcore-pcfd/src/app.rs",
+        "spawn_timed_ue_policy_retry",
+        1,
+        "one UE's command to its one serving AMF, a bounded number of times",
     ),
     (
         "nextgcore-pcfd/src/bsf_reconcile.rs",
@@ -732,6 +726,13 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "nextgcore-upfd/src/demo_d443f.rs",
         "spawn_refresher",
+        1,
+        LOCAL,
+    ),
+    // #3242: waits until the data plane has a report to give; sends nothing itself.
+    (
+        "nextgcore-upfd/src/data_plane.rs",
+        "next_owed_report",
         1,
         LOCAL,
     ),

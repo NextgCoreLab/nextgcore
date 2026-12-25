@@ -2493,28 +2493,32 @@ fn test_certificate_nf_type(request: &SbiRequest, id: &str) -> Option<String> {
         })
 }
 
+/// nrfd-06: per-path server-side OAuth2 enforcement, when `require`d. The token
+/// and jwks endpoints stay exempt so the core can always obtain a token.
+/// #1611: the subject of a token verified here is an identity THIS process
+/// attested, so it is recorded for the NF-instance binding of the operations.
+/// `Err` is the refusal, counted and logged like the shared server gate's (#2320).
+fn admit_by_token(request: &mut SbiRequest, require: bool) -> Result<(), Box<SbiResponse>> {
+    let uri = &request.header.uri;
+    let path = uri.split('?').next().unwrap_or(uri);
+    let auth = request.http.get_header("authorization").map(String::as_str);
+    let subject = oauth2_gate(path, auth, require, &nrf_jwks_json()).inspect_err(|refused| {
+        nextgcore_sbi::server::note_refused_response(request, refused);
+    })?;
+    if let Some(sub) = subject {
+        // #2912: the token is the one of the NF at the other end.
+        nextgcore_sbi::owner_binding::check_token_holder(request, &sub).map_err(|refusal| {
+            refusal.note(request);
+            Box::new(refusal.into_response())
+        })?;
+        request.oauth2_subject = Some(sub);
+    }
+    Ok(())
+}
+
 async fn nrf_sbi_request_handler(mut request: SbiRequest) -> SbiResponse {
-    // nrfd-06: per-path server-side OAuth2 enforcement (default OFF). The token
-    // and jwks endpoints stay exempt so the core can always obtain a token.
-    // #1611: the subject of a token verified here is an identity THIS process
-    // attested, so it is recorded for the NF-instance binding below.
-    {
-        let uri = &request.header.uri;
-        let path = uri.split('?').next().unwrap_or(uri);
-        match oauth2_gate(
-            path,
-            request.http.get_header("authorization").map(String::as_str),
-            nrf_policy().require_oauth2_server,
-            &nrf_jwks_json(),
-        ) {
-            Err(rejection) => {
-                // #2320: counted and logged like the shared server gate's refusals.
-                nextgcore_sbi::server::note_refused_response(&request, &rejection);
-                return *rejection;
-            }
-            Ok(Some(sub)) => request.oauth2_subject = Some(sub),
-            Ok(None) => {}
-        }
+    if let Err(refused) = admit_by_token(&mut request, nrf_policy().require_oauth2_server) {
+        return *refused;
     }
 
     let method = request.header.method.as_str();
@@ -12469,6 +12473,32 @@ mod tests {
             "not required: nothing verified, nothing recorded"
         );
         assert!(oauth2_gate("/nnrf-nfm/v1/nf-instances/x", None, true, &jwks).is_err());
+    }
+
+    /// #2912: the NRF takes a token only from the NF it was issued to. A relay passes on
+    /// the consumer's, and nothing is compared where no token is required.
+    #[test]
+    fn a_token_of_another_nf_is_refused_2912() {
+        const AMF: &str = "6b1d7e3c-0000-4000-8000-000000000af0";
+        const SMF: &str = "6b1d7e3c-0000-4000-8000-0000000005f0";
+        let admit = |cert: Option<(&str, &str)>, require: bool| {
+            let bearer = format!("Bearer {}", mint_nrf_token(AMF, "NRF", 3600));
+            let mut request = SbiRequest::get("/nnrf-disc/v1/nf-instances?target-nf-type=UDM")
+                .with_header("authorization", bearer);
+            if let Some((id, nf_type)) = cert {
+                request.peer_cert_nf_instance_id = Some(id.to_string());
+                request.peer_cert_nf_types = vec![nf_type.to_string()];
+            }
+            admit_by_token(&mut request, require)
+                .map(|()| request.oauth2_subject)
+                .map_err(|refused| refused.status)
+        };
+        let subject = Ok(Some(AMF.to_string()));
+        assert_eq!(admit(Some((AMF, "AMF")), true), subject);
+        assert_eq!(admit(Some((SMF, "SCP")), true), subject);
+        assert_eq!(admit(None, true), subject);
+        assert_eq!(admit(Some((SMF, "SMF")), true), Err(401));
+        assert_eq!(admit(Some((SMF, "SMF")), false), Ok(None));
     }
 
     /// #2320: each of the gate's refusals reads as its reason for the shared refusal

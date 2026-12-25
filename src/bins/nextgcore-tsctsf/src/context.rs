@@ -31,6 +31,8 @@ pub enum IeError {
     MandatoryIeMissing(&'static str),
     /// A member is present but of the wrong type or out of range.
     MandatoryIeIncorrect(&'static str),
+    /// An optional member of an update is of the wrong type or out of range.
+    OptionalIeIncorrect(&'static str),
 }
 
 impl IeError {
@@ -38,6 +40,7 @@ impl IeError {
         match self {
             Self::MandatoryIeMissing(_) => "MANDATORY_IE_MISSING",
             Self::MandatoryIeIncorrect(_) => "MANDATORY_IE_INCORRECT",
+            Self::OptionalIeIncorrect(_) => "OPTIONAL_IE_INCORRECT",
         }
     }
 
@@ -48,10 +51,25 @@ impl IeError {
             Self::MandatoryIeMissing(m) => {
                 format!("mandatory IE '{m}' is absent or empty")
             }
-            Self::MandatoryIeIncorrect(m) => {
+            Self::MandatoryIeIncorrect(m) | Self::OptionalIeIncorrect(m) => {
                 format!("IE '{m}' is present but not a valid value")
             }
         }
+    }
+}
+
+/// #3123: the member `name` of an update body as a `T`. Absent or null is none.
+/// Another type, or a number that does not fit, is an error: cut to size it
+/// would be a value nobody asked for.
+fn member<T: serde::de::DeserializeOwned>(
+    body: &serde_json::Value,
+    name: &'static str,
+) -> Result<Option<T>, IeError> {
+    match body.get(name) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => T::deserialize(value)
+            .map(Some)
+            .map_err(|_| IeError::OptionalIeIncorrect(name)),
     }
 }
 
@@ -202,56 +220,47 @@ impl TimeSyncExposureConfig {
     /// §5.2.27.2.3's required input is the PTP instance reference alone and every
     /// parameter is optional — a body carrying only `gmEnable` means "change the
     /// grandmaster flag", not "clear everything else".
-    pub fn apply_update(&mut self, body: &serde_json::Value) {
-        if let Some(v) = body.get("notificationTargetAddr").and_then(|v| v.as_str()) {
-            self.notification_target_addr = v.to_string();
+    pub fn apply_update(&mut self, body: &serde_json::Value) -> Result<(), IeError> {
+        if let Some(v) = member(body, "notificationTargetAddr")? {
+            self.notification_target_addr = v;
         }
-        if let Some(v) = body.get("upNodeId").and_then(|v| v.as_str()) {
-            self.up_node_id = v.to_string();
+        if let Some(v) = member(body, "upNodeId")? {
+            self.up_node_id = v;
         }
-        if let Some(v) = body
-            .get("notificationCorrelationId")
-            .and_then(|v| v.as_str())
-        {
-            self.notification_correlation_id = Some(v.to_string());
+        if let Some(v) = member(body, "notificationCorrelationId")? {
+            self.notification_correlation_id = Some(v);
         }
-        if let Some(v) = body.get("timeDomain").and_then(|v| v.as_u64()) {
-            self.time_domain = Some(v as u16);
+        if let Some(v) = member(body, "timeDomain")? {
+            self.time_domain = Some(v);
         }
-        if let Some(v) = body.get("gmEnable").and_then(|v| v.as_bool()) {
+        if let Some(v) = member(body, "gmEnable")? {
             self.gm_enable = Some(v);
         }
-        if let Some(v) = body.get("gmPriority").and_then(|v| v.as_u64()) {
-            self.gm_priority = Some(v as u8);
+        if let Some(v) = member(body, "gmPriority")? {
+            self.gm_priority = Some(v);
         }
-        if let Some(v) = body.get("ptpProfile").and_then(|v| v.as_str()) {
-            self.ptp_profile = Some(v.to_string());
+        if let Some(v) = member(body, "ptpProfile")? {
+            self.ptp_profile = Some(v);
         }
-        if let Some(v) = body.get("clockQualityDetailLevel").and_then(|v| v.as_str()) {
-            self.clock_quality_detail_level = Some(v.to_string());
+        if let Some(v) = member(body, "clockQualityDetailLevel")? {
+            self.clock_quality_detail_level = Some(v);
         }
         // §5.2.27.2.3: add and remove lists, applied in that order so a SUPI in
         // both is removed — a consumer asking for both cannot have meant "keep".
-        if let Some(added) = body.get("supisToAdd").and_then(|v| v.as_array()) {
-            for supi in added.iter().filter_map(|v| v.as_str()) {
-                if !self.supis.iter().any(|s| s == supi) {
-                    self.supis.push(supi.to_string());
-                }
+        for supi in member::<Vec<String>>(body, "supisToAdd")?.unwrap_or_default() {
+            if !self.supis.contains(&supi) {
+                self.supis.push(supi);
             }
         }
-        if let Some(removed) = body.get("supisToRemove").and_then(|v| v.as_array()) {
-            let drop: Vec<&str> = removed.iter().filter_map(|v| v.as_str()).collect();
-            self.supis.retain(|s| !drop.iter().any(|d| d == s));
+        if let Some(removed) = member::<Vec<String>>(body, "supisToRemove")? {
+            self.supis.retain(|s| !removed.contains(s));
         }
         // A whole-list replacement is also accepted, since §5.2.27.2.2's create
         // carries the list directly.
-        if let Some(list) = body.get("supis").and_then(|v| v.as_array()) {
-            self.supis = list
-                .iter()
-                .filter_map(|v| v.as_str())
-                .map(str::to_string)
-                .collect();
+        if let Some(list) = member(body, "supis")? {
+            self.supis = list;
         }
+        Ok(())
     }
 }
 
@@ -462,6 +471,10 @@ impl QosTscSession {
                 "ueIpv4, ueIpv6, gpsi or externalGroupId",
             ));
         }
+        // Each one is a filter for the PCF (#3125), so none of them is empty.
+        if self.flow_descriptions.iter().any(|f| f.trim().is_empty()) {
+            return Err(IeError::MandatoryIeIncorrect("flowDescriptions"));
+        }
         let has_flows = !self.flow_descriptions.is_empty()
             || self
                 .ext_app_id
@@ -480,6 +493,53 @@ impl QosTscSession {
             return Err(IeError::MandatoryIeMissing(
                 "qosReference or maxBrUl/maxBrDl",
             ));
+        }
+        Ok(())
+    }
+}
+
+impl AstiConfig {
+    /// Merge an update body (§5.2.27.4.3): only the members it carries change.
+    pub fn apply_update(&mut self, body: &serde_json::Value) -> Result<(), IeError> {
+        if let Some(v) = member(body, "asTimeDisEnabled")? {
+            self.as_time_dis_enabled = Some(v);
+        }
+        if let Some(v) = member(body, "uuErrorBudget")? {
+            self.uu_error_budget = Some(v);
+        }
+        if let Some(v) = body.get("coverageArea") {
+            self.coverage_area = Some(v.clone()).filter(|v| !v.is_null());
+        }
+        if let Some(v) = member(body, "notificationTargetAddr")? {
+            self.notification_target_addr = Some(v);
+        }
+        Ok(())
+    }
+}
+
+impl QosTscSession {
+    /// Merge an update body (§5.2.27.3.3): only the members it carries change.
+    pub fn apply_update(&mut self, body: &serde_json::Value) -> Result<(), IeError> {
+        if let Some(v) = member(body, "qosReference")? {
+            self.qos_reference = Some(v);
+        }
+        if let Some(v) = member(body, "maxBrUl")? {
+            self.max_br_ul = Some(v);
+        }
+        if let Some(v) = member(body, "maxBrDl")? {
+            self.max_br_dl = Some(v);
+        }
+        if let Some(v) = member(body, "periodicity")? {
+            self.periodicity = Some(v);
+        }
+        if let Some(v) = member(body, "survivalTime")? {
+            self.survival_time = Some(v);
+        }
+        if let Some(v) = body.get("burstArrivalTime") {
+            self.burst_arrival_time = Some(v.clone()).filter(|v| !v.is_null());
+        }
+        if let Some(v) = member(body, "flowDescriptions")? {
+            self.flow_descriptions = v;
         }
         Ok(())
     }
@@ -518,6 +578,8 @@ impl QosTscSubscription {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TsctsfContextError {
     MaxConfigsReached,
+    /// #3127: this consumer has its share of the subscriptions.
+    MaxPerConsumerReached,
     LockPoisoned,
     NotFound,
 }
@@ -526,6 +588,9 @@ impl TsctsfContextError {
     pub fn detail(&self) -> &'static str {
         match self {
             Self::MaxConfigsReached => "Maximum number of time-sync configurations reached",
+            Self::MaxPerConsumerReached => {
+                "Maximum number of subscriptions of one consumer reached"
+            }
             Self::LockPoisoned => "TSCTSF context lock poisoned",
             Self::NotFound => "No such resource",
         }
@@ -534,9 +599,36 @@ impl TsctsfContextError {
     pub fn cause(&self) -> &'static str {
         match self {
             Self::MaxConfigsReached => "MAX_CONFIGS_REACHED",
+            Self::MaxPerConsumerReached => "MAX_SUBSCRIPTIONS_PER_CONSUMER_REACHED",
             Self::LockPoisoned => "INTERNAL",
             Self::NotFound => "NOT_FOUND",
         }
+    }
+}
+
+/// #3123: the resource `id` of `store` with `change` made to a copy of it. The
+/// stored one stays as it is, so a refused update changes nothing. `None` for an
+/// unknown id.
+fn changed<T: Clone>(
+    store: &RwLock<HashMap<String, T>>,
+    id: &str,
+    change: impl FnOnce(&mut T) -> Result<(), IeError>,
+) -> Option<Result<T, IeError>> {
+    let mut copy = store.read().ok()?.get(id).cloned()?;
+    Some(change(&mut copy).map(|()| copy))
+}
+
+/// Store `value` as the resource `id`. False when there is none any more.
+fn store_changed<T>(store: &RwLock<HashMap<String, T>>, id: &str, value: T) -> bool {
+    let Ok(mut store) = store.write() else {
+        return false;
+    };
+    match store.get_mut(id) {
+        Some(stored) => {
+            *stored = value;
+            true
+        }
+        None => false,
     }
 }
 
@@ -631,26 +723,23 @@ impl TsctsfContext {
         configs.get(id).cloned()
     }
 
-    /// Apply an update body to a stored configuration, returning the updated
-    /// record (#113, §5.2.27.2.3). `None` when the ID is unknown, which the
-    /// handler answers 404 for.
-    pub fn config_update(&self, id: &str, body: &serde_json::Value) -> Option<TimeSyncConfig> {
-        let mut configs = self.configs.write().ok()?;
-        let stored = configs.get_mut(id)?;
-        stored.config.apply_update(body);
-        Some(stored.clone())
-    }
-
-    /// Replace a stored configuration wholesale (PUT), keeping its ID.
-    pub fn config_replace(
+    /// The configuration `id` with an update body applied and checked (#113,
+    /// §5.2.27.2.3). Not stored: see [`Self::config_store`].
+    pub fn config_updated(
         &self,
         id: &str,
-        config: TimeSyncExposureConfig,
-    ) -> Option<TimeSyncConfig> {
-        let mut configs = self.configs.write().ok()?;
-        let stored = configs.get_mut(id)?;
-        stored.config = config;
-        Some(stored.clone())
+        body: &serde_json::Value,
+    ) -> Option<Result<TimeSyncConfig, IeError>> {
+        changed(&self.configs, id, |stored| {
+            stored.config.apply_update(body)?;
+            stored.config.validate()
+        })
+    }
+
+    /// Store a changed configuration, keeping its ID. False when it was removed.
+    pub fn config_store(&self, config: TimeSyncConfig) -> bool {
+        let id = config.id.clone();
+        store_changed(&self.configs, &id, config)
     }
 
     /// Remove a configuration by ID.
@@ -673,6 +762,21 @@ impl TsctsfContext {
             .unwrap_or_default()
     }
 
+    /// #3127: one consumer may have a quarter of the subscriptions of a
+    /// collection, so it cannot use them all up. One with no verified identity
+    /// (`dev`) is not counted.
+    fn admit_subscription<'a>(
+        &self,
+        owner: &Option<String>,
+        owners: impl Iterator<Item = &'a Option<String>>,
+    ) -> Result<(), TsctsfContextError> {
+        let share = self.max_configs.div_ceil(4);
+        if owner.is_some() && owners.filter(|o| *o == owner).count() >= share {
+            return Err(TsctsfContextError::MaxPerConsumerReached);
+        }
+        Ok(())
+    }
+
     // ── Ntsctsf_TimeSynchronization: capability subscriptions ────────────────
 
     /// Create a capability subscription; mints and returns its Subscription
@@ -688,6 +792,7 @@ impl TsctsfContext {
         if subs.len() >= self.max_configs {
             return Err(TsctsfContextError::MaxConfigsReached);
         }
+        self.admit_subscription(&sub.owner, subs.values().map(|s| &s.owner))?;
         // Minted here, not taken from the request: a consumer-supplied id would let
         // one AF address another's subscription resource.
         sub.subscription_id = Uuid::new_v4().to_string();
@@ -733,23 +838,23 @@ impl TsctsfContext {
         self.asti_configs.read().ok()?.get(id).cloned()
     }
 
-    /// Merge an update body into a stored ASTI configuration (§5.2.27.4.3).
-    pub fn asti_update(&self, id: &str, body: &serde_json::Value) -> Option<AstiConfig> {
-        let mut store = self.asti_configs.write().ok()?;
-        let stored = store.get_mut(id)?;
-        if let Some(v) = body.get("asTimeDisEnabled").and_then(|v| v.as_bool()) {
-            stored.as_time_dis_enabled = Some(v);
-        }
-        if let Some(v) = body.get("uuErrorBudget").and_then(|v| v.as_u64()) {
-            stored.uu_error_budget = Some(v as u32);
-        }
-        if let Some(v) = body.get("coverageArea") {
-            stored.coverage_area = Some(v.clone());
-        }
-        if let Some(v) = body.get("notificationTargetAddr").and_then(|v| v.as_str()) {
-            stored.notification_target_addr = Some(v.to_string());
-        }
-        Some(stored.clone())
+    /// The ASTI configuration `id` with an update body applied and checked. Not
+    /// stored: see [`Self::asti_store`].
+    pub fn asti_updated(
+        &self,
+        id: &str,
+        body: &serde_json::Value,
+    ) -> Option<Result<AstiConfig, IeError>> {
+        changed(&self.asti_configs, id, |stored| {
+            stored.apply_update(body)?;
+            stored.validate()
+        })
+    }
+
+    /// Store a changed ASTI configuration. False when it was removed.
+    pub fn asti_store(&self, config: AstiConfig) -> bool {
+        let id = config.config_id.clone();
+        store_changed(&self.asti_configs, &id, config)
     }
 
     pub fn asti_remove(&self, id: &str) -> Option<AstiConfig> {
@@ -782,36 +887,23 @@ impl TsctsfContext {
         self.qos_tsc_sessions.read().ok()?.get(id).cloned()
     }
 
-    /// Merge an update body into a stored session (§5.2.27.3.3).
-    pub fn qos_tsc_update(&self, id: &str, body: &serde_json::Value) -> Option<QosTscSession> {
-        let mut store = self.qos_tsc_sessions.write().ok()?;
-        let stored = store.get_mut(id)?;
-        if let Some(v) = body.get("qosReference").and_then(|v| v.as_str()) {
-            stored.qos_reference = Some(v.to_string());
-        }
-        if let Some(v) = body.get("maxBrUl").and_then(|v| v.as_str()) {
-            stored.max_br_ul = Some(v.to_string());
-        }
-        if let Some(v) = body.get("maxBrDl").and_then(|v| v.as_str()) {
-            stored.max_br_dl = Some(v.to_string());
-        }
-        if let Some(v) = body.get("periodicity").and_then(|v| v.as_u64()) {
-            stored.periodicity = Some(v as u32);
-        }
-        if let Some(v) = body.get("survivalTime").and_then(|v| v.as_u64()) {
-            stored.survival_time = Some(v as u32);
-        }
-        if let Some(v) = body.get("burstArrivalTime") {
-            stored.burst_arrival_time = Some(v.clone());
-        }
-        if let Some(v) = body.get("flowDescriptions").and_then(|v| v.as_array()) {
-            stored.flow_descriptions = v
-                .iter()
-                .filter_map(|f| f.as_str())
-                .map(str::to_string)
-                .collect();
-        }
-        Some(stored.clone())
+    /// The session `id` with an update body applied and checked. Not stored: see
+    /// [`Self::qos_tsc_store`].
+    pub fn qos_tsc_updated(
+        &self,
+        id: &str,
+        body: &serde_json::Value,
+    ) -> Option<Result<QosTscSession, IeError>> {
+        changed(&self.qos_tsc_sessions, id, |stored| {
+            stored.apply_update(body)?;
+            stored.validate()
+        })
+    }
+
+    /// Store a changed session. False when it was removed.
+    pub fn qos_tsc_store(&self, session: QosTscSession) -> bool {
+        let id = session.transaction_ref_id.clone();
+        store_changed(&self.qos_tsc_sessions, &id, session)
     }
 
     pub fn qos_tsc_remove(&self, id: &str) -> Option<QosTscSession> {
@@ -833,6 +925,7 @@ impl TsctsfContext {
         if store.len() >= self.max_configs {
             return Err(TsctsfContextError::MaxConfigsReached);
         }
+        self.admit_subscription(&sub.owner, store.values().map(|s| &s.owner))?;
         sub.subscription_id = Uuid::new_v4().to_string();
         store.insert(sub.subscription_id.clone(), sub.clone());
         Ok(sub)
@@ -1051,7 +1144,8 @@ mod tests {
     fn an_update_merges_rather_than_replacing() {
         let mut cfg = valid_config();
         cfg.gm_priority = Some(7);
-        cfg.apply_update(&serde_json::json!({ "gmEnable": true }));
+        cfg.apply_update(&serde_json::json!({ "gmEnable": true }))
+            .unwrap();
         assert_eq!(cfg.gm_enable, Some(true));
         assert_eq!(cfg.gm_priority, Some(7), "an unmentioned member survives");
         assert_eq!(
@@ -1065,15 +1159,18 @@ mod tests {
     #[test]
     fn supi_add_and_remove_lists_apply_in_order() {
         let mut cfg = valid_config();
-        cfg.apply_update(&serde_json::json!({ "supisToAdd": ["a", "b", "c"] }));
+        cfg.apply_update(&serde_json::json!({ "supisToAdd": ["a", "b", "c"] }))
+            .unwrap();
         assert_eq!(cfg.supis, vec!["a", "b", "c"]);
         cfg.apply_update(&serde_json::json!({
             "supisToAdd": ["d"],
             "supisToRemove": ["b", "d"],
-        }));
+        }))
+        .unwrap();
         assert_eq!(cfg.supis, vec!["a", "c"]);
         // Adding a SUPI already present does not duplicate it.
-        cfg.apply_update(&serde_json::json!({ "supisToAdd": ["a"] }));
+        cfg.apply_update(&serde_json::json!({ "supisToAdd": ["a"] }))
+            .unwrap();
         assert_eq!(cfg.supis, vec!["a", "c"]);
     }
 
@@ -1258,11 +1355,12 @@ mod tests {
         assert!(!asti.config_id.is_empty());
         assert_eq!(context.asti_count(), 1);
         let updated = context
-            .asti_update(
+            .asti_updated(
                 &asti.config_id,
                 &serde_json::json!({ "asTimeDisEnabled": true, "uuErrorBudget": 900 }),
             )
-            .expect("asti update");
+            .expect("asti")
+            .expect("a valid update");
         assert_eq!(updated.as_time_dis_enabled, Some(true));
         assert_eq!(updated.uu_error_budget, Some(900));
         assert_eq!(
@@ -1272,7 +1370,7 @@ mod tests {
         assert!(context.asti_remove(&asti.config_id).is_some());
         assert_eq!(context.asti_count(), 0);
         assert!(context
-            .asti_update("gone", &serde_json::json!({}))
+            .asti_updated("gone", &serde_json::json!({}))
             .is_none());
 
         let session = context
@@ -1286,11 +1384,12 @@ mod tests {
             .expect("qos create");
         assert!(!session.transaction_ref_id.is_empty());
         let updated = context
-            .qos_tsc_update(
+            .qos_tsc_updated(
                 &session.transaction_ref_id,
                 &serde_json::json!({ "periodicity": 1000, "survivalTime": 2000 }),
             )
-            .expect("qos update");
+            .expect("session")
+            .expect("a valid update");
         assert_eq!(updated.periodicity, Some(1000));
         assert_eq!(updated.survival_time, Some(2000));
         assert_eq!(updated.qos_reference.as_deref(), Some("q1"));

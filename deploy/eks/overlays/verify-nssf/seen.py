@@ -6,6 +6,8 @@ An answer that is none of those is told as its status and its beginning.
 import json
 import sys
 
+SERVING = 'http://127.0.0.1:7777'  # the NRF of the slices of the serving PLMN, not told
+
 
 def ssts(items, key=None):
     return ','.join(str((i[key] if key else i)['sst']) for i in items)
@@ -31,6 +33,9 @@ def tell(v):
     rejected = v.get('rejectedNssaiInPlmn', []) + v.get('rejectedNssaiInTa', [])
     if rejected:
         parts.append('rejected=' + ssts(rejected))
+    nrf = v.get('nsiInformation', {}).get('nrfId')
+    if nrf not in (None, SERVING):
+        parts.append('nrf=' + nrf)
     if 'configuredNssai' in v:
         parts.append('configured=' + ssts(v['configuredNssai'], 'configuredSnssai'))
     return ' '.join(parts)

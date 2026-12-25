@@ -437,7 +437,7 @@ async fn sender_task_measures_an_injected_delay() {
     dp.set_report_channel(tx);
     let mut ie = ctl(9, reporting(false, false, true));
     ie.extra = vec![pscp_stamp(&[(379, &port.to_be_bytes())])];
-    dp.n6_delay.lock().unwrap().configure(&[ie]);
+    dp.n6_delay.lock().unwrap().of(b"smf").configure(&[ie]);
     let task = tokio::spawn(run_n6_delay_measurement(dp.clone(), ms(200)));
     let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
@@ -445,9 +445,10 @@ async fn sender_task_measures_an_injected_delay() {
         .unwrap();
     dp.shutdown.store(true, Ordering::Relaxed);
     task.abort();
-    let crate::data_plane::UpfReportEvent::N6DelayReport { reports } = ev else {
+    let crate::data_plane::UpfReportEvent::N6DelayReport { cp, reports } = ev else {
         panic!("unexpected event {ev:?}");
     };
+    assert_eq!(cp, b"smf", "to the CP function that asked (#2760)");
     let r = &reports[0];
     assert!(r.measurement_reporting_type.ire);
     assert_eq!(r.measurement_endpoint_port_number, Some(port));

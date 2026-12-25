@@ -181,7 +181,7 @@ pub async fn for_moved(
 ) -> Option<Enforcement> {
     let subscribed = crate::udm::fetch_sm_data(supi, dnn, slice.0, slice.1, serving_plmn).await;
     let subscribed = subscribed.unwrap_or_else(|why| {
-        log::warn!("[{supi}] EPS to 5GS: no subscribed user plane security policy ({why:?})");
+        log::warn!("EPS to 5GS, DNN {dnn}: no subscribed user plane security policy ({why:?})");
         None
     });
     let policy = subscribed

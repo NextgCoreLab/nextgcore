@@ -71,6 +71,26 @@ wait "${server}" && ok "the server took every packet of peer.pl" || { nok "a pac
 grep -qE '^connect=COOKIE-ACK port=[0-9]+$' "${T}/peer" && grep -qE '^end=SHUTDOWN after=[0-9] complete=yes heartbeats=1$' "${T}/peer" \
   && ok "peer.pl tells how the association ended" || { nok "peer.pl"; cat "${T}/peer"; }
 
+# One message, whose first packet is lost, and its answer.
+cat >"${T}/answer.py" <<'PY'
+import sys
+exec(open(sys.argv[1]).read().split("give(peer, tag, 4, ")[0])
+assert take(77, 0) == take(77, 0)
+give(peer, tag, 3, struct.pack('!IIHH', 1, 65536, 0, 0))
+give(peer, tag, 4, b'\0\1\0\7abc')
+assert take(77, 5)[0] == b'\0\1\0\7abc'
+give(peer, tag, 0, struct.pack('!IHHI', 9, 0, 0, 60) + b'\x40\x23x')
+assert take(77, 6)[0] == b''
+PY
+sed -i.bak 's/^    return p\[16:12/    assert kind or (p[13], p[16:28]) == (3, struct.pack("!IHHI", 1, 0, 0, 60)), p\n&/' "${T}/server.py"
+: >"${T}/port"
+python3 "${T}/answer.py" "${T}/server.py" >"${T}/port" 2>"${T}/server.err" &
+server=$!
+for _ in $(seq 50); do [[ -s "${T}/port" ]] && break; sleep 0.1; done
+perl "${here}/peer.pl" 127.0.0.1 "$(cat "${T}/port")" message 00230001ab 15 >"${T}/peer" 2>&1
+wait "${server}" && grep -qxF 'answer=402378 taken=yes' "${T}/peer" && ok "message: sent until it is taken, and its answer" \
+  || { nok "message"; cat "${T}/server.err" "${T}/peer"; }
+
 # The other side: a gNB that sends two messages, and the second again once it is taken back. HOW
 # is what goes otherwise.
 cat >"${T}/client.py" <<'PY'
@@ -211,6 +231,12 @@ case "$*" in
     fault init-kept && new 7:50001 7
     new 7:63561 8
     end 8 'aborted by peer' ;;
+  "exec deploy/n2-peer -c peer -- perl /verify/peer.pl amf 38412 message "*" 20")
+    fault no-peer && { echo 'connect=none port=50700'; exit 1; }
+    echo 'connect=COOKIE-ACK port=50700'
+    if fault accepted; then echo 'answer=20230003000000 taken=yes'
+    elif fault no-answer; then echo 'answer=none taken=yes'
+    else echo 'answer=40230008000001000f400166 taken=yes'; fi ;;
   "logs deploy/n2-gnb -c gnb") echo 'Sent NG Setup Request to AMF 0' ;;
   "exec deploy/n2-gnb -c peer -- perl /verify/peer.pl 127.0.0.1 38412 take-back 90")
     fault no-gnb && { echo 'connect=none'; exit 1; }
@@ -250,15 +276,15 @@ run() { # NAME CASE [FAULT]
 fails() { # FAULT CASE TEXT: with FAULT, all cases but CASE pass, and TEXT is what was seen
   local d="fault-$1"
   if run "${d}" all "$1"; then nok "$1: the run passed"; cat "${T}/${d}/log"; return; fi
-  if [[ "$(grep '^FAIL ' "${T}/${d}/log" | cut -d: -f1)" == "FAIL $2" && "$(grep -c '^PASS ' "${T}/${d}/log")" == 5 ]] \
+  if [[ "$(grep '^FAIL ' "${T}/${d}/log" | cut -d: -f1)" == "FAIL $2" && "$(grep -c '^PASS ' "${T}/${d}/log")" == 6 ]] \
     && grep -qF -- "$3" "${T}/${d}/log"; then ok "$1: $2 fails, and no other"; else nok "$1"; cat "${T}/${d}/log"; fi
 }
-run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == 6 ]] && grep -qxF '[scenario] PASS: 6 case(s)' "${T}/good/log" \
+run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == 7 ]] && grep -qxF '[scenario] PASS: 7 case(s)' "${T}/good/log" \
   && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
 sed 's/^/# /' "${T}/good/log"
 [[ "$(grep -c 'tac: 2' "${T}/good/stub/patches")" == 1 ]] && tail -1 "${T}/good/stub/patches" | grep -qF 'tac: 1' \
   && ok "the AMF gets its configuration back" || nok "the AMF's configuration"
-for c in no-setup handshake restart lost-gnb refused-gnb take-back; do
+for c in no-setup handshake restart lost-gnb refused-gnb additional take-back; do
   run "alone-${c}" "${c}" && [[ "$(grep '^PASS ' "${T}/alone-${c}/log" | cut -d: -f1)" == "PASS ${c}" ]] \
     && ok "${c} alone" || { nok "${c} alone"; cat "${T}/alone-${c}/log"; }
 done
@@ -285,6 +311,9 @@ gnb-stays-out|refused-gnb|refused=1 associations ended=1
 tac2-served|refused-gnb|set up=1
 not-corrected|refused-gnb|TAC 1: not set up
 two-tacs|refused-gnb|has not the one TAC 1
+no-peer|additional|connect=none answer=
+accepted|additional|answer=20230003000000
+no-answer|additional|answer=none
 no-gnb|take-back|connect=none second= again=
 one-setup|take-back|second= again=no
 other-message|take-back|second=000f
