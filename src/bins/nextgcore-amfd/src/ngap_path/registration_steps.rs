@@ -54,6 +54,8 @@ pub(super) struct RegistrationProcedure {
     pub(super) verified: bool,
     /// The authentication whose result the procedure waits for.
     pub(super) authentication: Option<RunningAuthentication>,
+    /// The AUTHENTICATION FAILUREs of the UE since it was identified.
+    pub(super) failures: u8,
     /// The EAP exchange that authenticates the UE. It ends with the procedure, so that a
     /// message or an answer of an earlier one finds nothing.
     pub(super) eap: Option<EapExchange>,

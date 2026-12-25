@@ -91,6 +91,7 @@ fn flow() -> impl Strategy<Value = QosFlowSetup> {
                         gfbr_ul,
                     }),
                     e_rab_id,
+                    optional: Default::default(),
                 }
             },
         )
@@ -259,6 +260,7 @@ fn the_derivations_agree_with_the_independent_vectors() {
         security: None,
         flows: vec![QosFlowSetup {
             qos_monitoring: None,
+            optional: Default::default(),
             qfi: 1,
             five_qi: 9,
             arp: Arp {
@@ -408,6 +410,7 @@ fn out_of_range_values_are_refused() {
         security: None,
         flows: vec![QosFlowSetup {
             qos_monitoring: None,
+            optional: Default::default(),
             qfi: 1,
             five_qi: 9,
             arp: Arp {

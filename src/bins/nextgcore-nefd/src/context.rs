@@ -569,6 +569,11 @@ impl NefContext {
         self.nf_instance_id = nf_instance_id;
     }
 
+    /// The base of the callback URIs, once the scheme of the listener is known.
+    pub fn set_notify_base(&mut self, notify_base: String) {
+        self.notify_base = Some(notify_base);
+    }
+
     /// Point GPSI→SUPI resolution at a UDM (issue #110). Defaults to
     /// [`udm_uri`](Self::udm_uri) when `None` is passed, since it is the same UDM.
     pub fn set_udm_sdm_uri(&mut self, udm_sdm_uri: Option<String>) {

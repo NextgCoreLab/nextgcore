@@ -415,6 +415,56 @@ pub fn entries(doc: &Value) -> Vec<Entry> {
         .collect()
 }
 
+/// The slice groups (NSAG) that `entries` have for `tai` and the S-NSSAIs of `configured`
+/// (TS 29.531 Table 6.1.6.2.14-1, #2990).
+///
+/// An association that names no area of its own is one of the areas of its entry, and says so
+/// in the answer: without an area it would be for the whole PLMN.
+pub fn nsag_infos(entries: &[Entry], tai: &Tai, configured: &[SNssai]) -> Vec<Value> {
+    let mut found: Vec<Value> = Vec::new();
+    for entry in entries.iter().filter(|e| e.area.contains(tai)) {
+        for info in &entry.nsag_infos {
+            let Some(told) = nsag_info(info, &entry.area, tai, configured) else {
+                continue;
+            };
+            if !found.contains(&told) {
+                found.push(told);
+            }
+        }
+    }
+    found
+}
+
+/// `info` for `tai` and `configured`; `None` when it has nothing for them or cannot be read.
+fn nsag_info(info: &Value, around: &Area, tai: &Tai, configured: &[SNssai]) -> Option<Value> {
+    // TS 29.571 `NsagId`: 0 to 255.
+    let ids = info.get("nsagIds")?.as_array()?;
+    if ids.is_empty() || !ids.iter().all(|id| id.as_u64().is_some_and(|n| n <= 255)) {
+        return None;
+    }
+    let mut snssais: Vec<Value> = Vec::new();
+    for snssai in info.get("snssaiList")?.as_array()? {
+        let snssai = context::snssai_from_json(snssai)?;
+        let v = context::snssai_to_json(&snssai);
+        if configured.contains(&snssai) && !snssais.contains(&v) {
+            snssais.push(v);
+        }
+    }
+    let (own, wrong) = Area::from_json(info);
+    if snssais.is_empty() || !wrong.is_empty() || !(own.is_empty() || own.contains(tai)) {
+        return None;
+    }
+    let area = if own.is_empty() { around } else { &own };
+    let mut told = json!({ "nsagIds": ids, "snssaiList": snssais });
+    if !area.tas.is_empty() {
+        told["taiList"] = area.tas.iter().map(Ta::to_json).collect();
+    }
+    if area.has_ranges() {
+        told["taiRangeList"] = ranges_json(&area.spans, &area.patterns);
+    }
+    Some(told)
+}
+
 /// What is wrong with the areas of one `SupportedNssaiAvailabilityData`.
 pub fn area_errors(entry: &Value) -> Vec<String> {
     Area::from_json(entry).1

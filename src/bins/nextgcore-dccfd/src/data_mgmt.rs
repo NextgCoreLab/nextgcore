@@ -42,7 +42,8 @@ impl Collection {
     }
 }
 
-/// The feature TerminationCause (TS 29.574 Table 5.1.8-1), the only one this DCCF has.
+/// The features of TS 29.574 Table 5.1.8-1 that this DCCF has.
+const USER_CONSENT: u32 = 1;
 const TERMINATION_CAUSE: u32 = 4;
 
 /// The attributes both kinds of subscription have and this DCCF keeps.
@@ -160,12 +161,12 @@ impl DataManagementSubsc {
         body.insert(uri_name.to_string(), json!(self.notif_uri));
         body.insert(corr_name.to_string(), json!(self.notif_corr_id));
         if self.supp_feat.is_some() {
-            let common = if self.has_termination_cause() {
-                "8"
-            } else {
-                "0"
-            };
-            body.insert("suppFeat".to_string(), json!(common));
+            let common: u32 = [USER_CONSENT, TERMINATION_CAUSE]
+                .into_iter()
+                .filter(|number| self.has_feature(*number))
+                .map(|number| 1 << (number - 1))
+                .sum();
+            body.insert("suppFeat".to_string(), json!(format!("{common:X}")));
         }
         Value::Object(body)
     }
@@ -187,10 +188,10 @@ impl DataManagementSubsc {
         None
     }
 
-    fn has_termination_cause(&self) -> bool {
+    fn has_feature(&self, number: u32) -> bool {
         self.supp_feat
             .as_deref()
-            .is_some_and(|f| nextgcore_sbi::service_list::has_feature(f, TERMINATION_CAUSE))
+            .is_some_and(|f| nextgcore_sbi::service_list::has_feature(f, number))
     }
 
     /// `timePeriod` in seconds of the epoch: from, until.
@@ -241,13 +242,19 @@ impl DataManagementSubsc {
     }
 
     /// The last notification of a subscription that the DCCF ends (TS 23.288 §8.2.4). Only
-    /// a data notification has a cause.
-    pub fn termination(&self, time: &str) -> Value {
+    /// a data notification has a cause. `revoked` are the purposes for which a user took the
+    /// consent back, if that is why.
+    pub fn termination(&self, time: &str, revoked: &[String]) -> Value {
         let [_, _, corr_name] = self.collection.names();
         let mut body = json!({"timeStamp": time, "terminationReq": true});
         body[corr_name] = json!(self.notif_corr_id);
-        if self.collection == Collection::Data && self.has_termination_cause() {
-            body["termCause"] = json!("OTHER");
+        if self.collection == Collection::Data && self.has_feature(TERMINATION_CAUSE) {
+            if revoked.is_empty() {
+                body["termCause"] = json!("OTHER");
+            } else {
+                body["termCause"] = json!("USER_CONSENT_REVOKED");
+                body["reUserConsentPurs"] = json!(revoked);
+            }
         }
         body
     }
@@ -735,7 +742,7 @@ mod tests {
     /// #3279: only the features both sides have are given back.
     #[test]
     fn the_features_are_negotiated_3279() {
-        for (asked, common) in [("8", "8"), ("1FF", "8"), ("7", "0"), ("0", "0")] {
+        for (asked, common) in [("8", "8"), ("1FF", "9"), ("7", "1"), ("6", "0"), ("0", "0")] {
             let mut body = data();
             body["suppFeat"] = json!(asked);
             let sub = parsed(Collection::Data, body);
@@ -878,7 +885,7 @@ mod tests {
             assert_eq!(sub.notification(TIME, data), want);
         }
         assert_eq!(
-            sub.termination(TIME),
+            sub.termination(TIME, &[]),
             json!({"anaNotifCorrId": "corr-1", "timeStamp": TIME, "terminationReq": true})
         );
 
@@ -893,10 +900,10 @@ mod tests {
         );
         let mut ended =
             json!({"dataNotifCorrId": "corr-1", "timeStamp": TIME, "terminationReq": true});
-        assert_eq!(sub.termination(TIME), ended);
+        assert_eq!(sub.termination(TIME, &[]), ended);
         sub.supp_feat = Some("8".to_string());
         ended["termCause"] = json!("OTHER");
-        assert_eq!(sub.termination(TIME), ended, "with the feature only");
+        assert_eq!(sub.termination(TIME, &[]), ended, "with the feature only");
     }
 
     /// The scope sweep terminates on a deeply nested body rather than recursing

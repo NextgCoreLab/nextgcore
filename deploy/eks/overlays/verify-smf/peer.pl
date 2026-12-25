@@ -540,6 +540,7 @@ sub decision { my ($up, $down) = @_;
     return { sessRules => { s1 => { sessRuleId => 's1', authSessAmbr => { uplink => "$up Mbps", downlink => "$down Mbps" },
         authDefQos => { '5qi' => 9, arp => { priorityLevel => 8, preemptCap => 'NOT_PREEMPT', preemptVuln => 'PREEMPTABLE' } } } } };
 }
+my @for_ue; # what the PCF answers to the next requests of a UE for QoS
 my %policy; # the notification URI for each UE and PDU session
 sub pcf {
     my ($r) = @_;
@@ -548,6 +549,7 @@ sub pcf {
         $policy{"$r->{json}{supi} $r->{json}{pduSessionId}"} = { id => $id, uri => $r->{json}{notificationUri} };
         return [201, $pcf_decision, 'location', at('pcf') . "/npcf-smpolicycontrol/v1/sm-policies/$id"];
     }
+    return shift @for_ue if @for_ue && $r->{json}{ueInitResReq};
     return $r->{path} =~ m{/delete$} ? [204] : [200, {}];
 }
 sub policy_of { my ($s) = @_; return $policy{ imsi($s->{ue}) . " $s->{psi}" } }
@@ -928,6 +930,118 @@ sub case_uplink_rule {
     $r = pcf_decides($s, { pccRules => { p1 => undef } });
     run(1);
     show(removed => $r->{status}, uplink => join ',', grep { $_ >= 1024 } sort { $a <=> $b } keys %{ $n4->{pdr} });
+}
+
+# The UE asks for a QoS rule with a guaranteed bit rate, and deletes it. The PCF refuses another
+# one, and is not asked for one with an unknown packet filter component.
+sub case_ue_qos {
+    start();
+    my $s = session(1, 5);
+    # UDP from 192.0.2.1 port 5004, both directions, precedence 101; 5QI 1, 1 Mbps each way.
+    my $rule = pack 'H*', '7a001600001321300e10c0000201ffffffff301150138c6500';
+    my $flow = pack 'H*', '790010002043010101020306000103030600' . '01';
+    my $asks = sub { my ($pti, $ies) = @_;
+        my $from = now;
+        my $r = ue_sends($s->{ref}, 5, $pti, 0xC9, unpack 'C*', $ies);
+        my ($got) = map { $_->{json}{ueInitResReq} } seen('pcf', qr{/update$}, $from);
+        my $asked = $got ? join '+', $got->{ruleOp}, $got->{pccRuleId} // (), (map { tr/ /_/r } map { $_->{packFiltCont} // $_->{packFiltId} } @{ $got->{packFiltInfo} }),
+            $got->{reqQos} ? "$got->{reqQos}{'5qi'}:$got->{reqQos}{gbrUl}" =~ tr/ /_/r : () : 'nothing';
+        my $n1 = $r->{part}{n1SmMsg} // '';
+        show(ue => "$r->{status}/" . nas($n1), pcf => $asked, qos => nas($n1) eq 'MOD-COMMAND' && length $n1 > 12 ? unpack 'H*', substr $n1, 12 : 'none');
+    };
+    push @for_ue, [200, { pccRules => { ue1 => { pccRuleId => 'ue1', precedence => 101, refQosData => ['q1'],
+            flowInfos => [{ flowDescription => 'permit out 17 from 192.0.2.1 5004 to assigned', flowDirection => 'BIDIRECTIONAL', packFiltId => 'f7' }] } },
+        qosDecs => { q1 => { qosId => 'q1', '5qi' => 1, gbrUl => '1 Mbps', gbrDl => '1 Mbps', arp => { priorityLevel => 3, preemptCap => 'NOT_PREEMPT', preemptVuln => 'PREEMPTABLE' } } } }];
+    $asks->(7, $rule . $flow);
+    my $gnb = ran_sends($s->{ref}, 'PDU_RES_MOD_RSP', "\0")->{status};
+    show(gnb => $gnb, complete => ue_sends($s->{ref}, 5, 7, 0xCC)->{status}, qer => $s->{n4}{qer}{769}{mbr});
+    push @for_ue, [403, { cause => 'POLICY_CONTEXT_DENIED' }];
+    $asks->(8, $rule . $flow);
+    $asks->(9, pack 'H*', '7a000a000007212002770165' . '00');
+    push @for_ue, [200, { pccRules => { ue1 => \'null' } }];
+    $asks->(10, pack 'H*', '7a00040100' . '0140');
+}
+# The access of the UE in the policy create, its changes, and the revalidation time.
+sub case_policy_access {
+    unlink $arg{state};
+    start('', ARGS => ['--state-file', $arg{state}]);
+    my $network = sub { return { mcc => \'"262"', mnc => \"\"$_[0]\"" } };
+    my $at = sub { my $plmn = $network->('01');
+        return { nrLocation => { tai => { plmnId => $plmn, tac => \'"0001"' }, ncgi => { plmnId => $plmn, nrCellId => \"\"$_[0]\"" } } };
+    };
+    my $amf = sub { my ($id, $guami) = @_;
+        return (servingNfId => "6b1d7e3c-0000-4000-8000-00000000$id", guami => { plmnId => $network->('01'), amfId => \"\"$guami\"" });
+    };
+    my $says = sub { my ($j) = @_;
+        my ($n, $l, $nf) = @{ $j || {} }{qw(servingNetwork userLocationInfo servNfId)};
+        return (network => $n && "$n->{mcc}-$n->{mnc}", cell => $l && $l->{nrLocation}{ncgi}{nrCellId},
+            amf => $nf && substr($nf->{servNfInstId}, -4) . "/$nf->{guami}{amfId}");
+    };
+    my $s = session(1, 5, $amf->('2666', '010041'), servingNetwork => $network->('01'), ueLocation => $at->('000000010'),
+        gpsi => 'msisdn-2722', pei => 'imeisv-3540910000027300');
+    my ($create) = map { $_->{json} } seen('pcf', qr{/sm-policies$});
+    show(create => '201/EST-ACCEPT', access => join('/', map { $_ // 'none' } @$create{qw(accessType ratType)}), $says->($create),
+        ue => join '/', map { $_ // 'none' } @$create{qw(gpsi pei)});
+    pcf_decides($s, { policyCtrlReqTriggers => [qw(PLMN_CH SCNN_CH SCELL_CH RE_TIMEOUT)] });
+    for ([cell => { ueLocation => $at->('000000020') }], [network => { servingNetwork => $network->('02') }],
+        [amf => { $amf->('2727', '020041'), smContextStatusUri => at('amf') . '/namf-callback/v1/status/new' }], [unasked => { ratType => 'NR_REDCAP' }]) {
+        my ($name, $body) = @$_;
+        my $from = now;
+        answer(update($s->{ref}, $body));
+        run(2, sub { seen('pcf', qr{/update$}, $from) });
+        my ($heard) = map { $_->{json} } seen('pcf', qr{/update$}, $from);
+        show(change => $name, pcf => $heard && join('+', @{ $heard->{repPolicyCtrlReqTriggers} }), $name eq 'unasked' ? () : $says->($heard));
+    }
+    my ($from, $time) = (now, int(now) + 16);
+    my $r = pcf_decides($s, { revalidationTime => POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime $time) });
+    run(1);
+    kill_smf();
+    launch();
+    run($time + 3 - now, sub { seen('pcf', qr{/update$}, $from) });
+    my ($asked) = seen('pcf', qr{/update$}, $from);
+    show(revalidation => $r->{status}, asked => $asked && join('+', @{ $asked->{json}{repPolicyCtrlReqTriggers} }),
+        before_the_time => $asked && $asked->{at} < $time ? 'yes' : 'no', smf => 'killed');
+}
+# A rule with a guaranteed bit rate, on a QoS flow of its own. The gNB and the UE take it, the gNB
+# cannot keep the rate for a while, and it has no resources for another one.
+sub case_qos_flow {
+    start();
+    my $s = session(1, 5);
+    my ($n4, $since) = ($s->{n4}, 0);
+    my $decide = sub { my ($id, $precedence, $five_qi) = @_;
+        $since = now;
+        return pcf_decides($s, { pccRules => { $id => { pccRuleId => $id, precedence => $precedence, refQosData => ["q$id"],
+                flowInfos => [{ flowDescription => "permit out ip from 192.0.2.$precedence to assigned", flowDirection => 'BIDIRECTIONAL' }] } },
+            policyCtrlReqTriggers => ['QOS_NOTIF'],
+            qosDecs => { "q$id" => { qosId => "q$id", '5qi' => $five_qi, qnc => \'true', gbrUl => '1 Mbps', gbrDl => '2 Mbps', maxbrUl => '3 Mbps', maxbrDl => '4 Mbps',
+                arp => { priorityLevel => 3, preemptCap => 'NOT_PREEMPT', preemptVuln => 'PREEMPTABLE' } } } })->{status};
+    };
+    my $at = sub { my ($p) = @_; return !$n4->{pdr}{$p} ? 'none' : join '-', map { "$_:$n4->{qer}{$_}{mbr}" } @{ $n4->{pdr}{$p} } };
+    # The QoS rules and flow descriptions behind the Session-AMBR of the last command.
+    my $told = sub { my ($n) = @_;
+        run(5, sub { to_ue(1, $since) >= $n });
+        my @commands = to_ue(1, $since);
+        return @commands < $n ? 'none' : unpack 'H*', substr n1_of($commands[$n - 1]) // '', 12;
+    };
+    my $r = $decide->('p1', 20, 1);
+    show(notify => $r, downlink => $at->(512), uplink => $at->(1024), ue => $told->(1));
+    show(gnb => ran_sends($s->{ref}, 'PDU_RES_MOD_RSP', "\0")->{status}, complete => ue_sends($s->{ref}, 5, 0, 0xCC)->{status});
+    # The gNB cannot keep the rate, and then it can.
+    for my $transfer ('400028', '400020') {
+        my $from = now;
+        my $answer = ran_sends($s->{ref}, 'PDU_RES_NTY', pack 'H*', $transfer);
+        run(5, sub { seen('pcf', qr{/update$}, $from) });
+        my @heard = map { my $j = $_->{json}; join '+', @{ $j->{repPolicyCtrlReqTriggers} || [] }, map { "$_->{notifType}:" . join '/', @{ $_->{refPccRuleIds} } } @{ $j->{qncReports} || [] } } seen('pcf', qr{/update$}, $from);
+        show(notified => $answer->{status}, pcf => join(',', @heard) || 'none');
+    }
+    $r = $decide->('p2', 30, 2);
+    my $up = $at->(1025);
+    $told->(1);
+    my $refused = ran_sends($s->{ref}, 'PDU_RES_MOD_RSP', pack 'H*', '04000816');
+    my $ue = $told->(2);
+    run(5, sub { seen('pcf', qr{/update$}, $since) });
+    my @reports = map { map { "$_->{ruleStatus}:$_->{failureCode}:" . join '/', @{ $_->{pccRuleIds} } } @{ $_->{json}{ruleReports} || [] } } seen('pcf', qr{/update$}, $since);
+    show(notify => $r, uplink => $up, refused => $refused->{status}, then => $at->(1025), first => $at->(1024), ue => $ue, pcf => join(',', @reports) || 'none');
 }
 
 sub case_iupf_unanswered {

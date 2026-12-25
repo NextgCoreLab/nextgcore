@@ -22,12 +22,12 @@ use crate::gmm_build::registration_type::{
 };
 use serde_json::{json, Value};
 
-const X: &str = "imsi-999700000030001";
-const Y: u8 = 77;
+pub(super) const X: &str = "imsi-999700000030001";
+pub(super) const Y: u8 = 77;
 
 /// The two methods the AMF authenticates a UE with.
 #[derive(Clone, Copy, Debug)]
-enum Method {
+pub(super) enum Method {
     Aka,
     Eap,
 }
@@ -35,7 +35,7 @@ use Method::{Aka, Eap};
 
 impl Method {
     /// The AUSF starts an authentication.
-    fn starts(self) -> (u16, Value) {
+    pub(super) fn starts(self) -> (u16, Value) {
         match self {
             Eap => starts(7),
             Aka => (
@@ -53,7 +53,7 @@ impl Method {
     }
 
     /// The AUSF confirms it, as `supi` when it names one.
-    fn confirms(self, supi: Option<&str>) -> (u16, Value) {
+    pub(super) fn confirms(self, supi: Option<&str>) -> (u16, Value) {
         let answer = match self {
             Eap => succeeds(7),
             Aka => (
@@ -68,7 +68,7 @@ impl Method {
     }
 
     /// The UE's answer.
-    fn response(self) -> Vec<u8> {
+    pub(super) fn response(self) -> Vec<u8> {
         match self {
             Eap => eap_answer(&eap(2, 7, &DATA)),
             Aka => authentication_response(),
@@ -78,29 +78,29 @@ impl Method {
 
 /// How X is there when the test starts.
 #[derive(Clone, Copy, PartialEq)]
-enum At {
+pub(super) enum At {
     Connected,
     /// Handed over from the EPS, and nothing verified has come from it yet.
     FromEps,
     Idle,
 }
 
-struct Subscriber {
-    id: u64,
-    ran: u32,
-    tmsi: u32,
-    keys: AmfUe,
-    before: String,
+pub(super) struct Subscriber {
+    pub(super) id: u64,
+    pub(super) ran: u32,
+    pub(super) tmsi: u32,
+    pub(super) keys: AmfUe,
+    pub(super) before: String,
 }
 
 /// The SUPI of the subscription `n` of [`as_itself`].
-fn supi_of(n: u8) -> String {
+pub(super) fn supi_of(n: u8) -> String {
     let request = parse_registration_request_pdu(&as_itself(n)).expect("a request");
     supi_from_suci(&request.suci.expect("a SUCI")).expect("null scheme")
 }
 
 /// X, registered with 128-5G-IA2, its PDU sessions `psis` at the SMF on `smf`.
-fn registered(rig: &mut Rig, n: u32, at: At, psis: &[u8], smf: u16) -> Subscriber {
+pub(super) fn registered(rig: &mut Rig, n: u32, at: At, psis: &[u8], smf: u16) -> Subscriber {
     let (id, ran, tmsi) = (30_000_000 + u64::from(n), 3_000_000 + n, 0x3000_0000 + n);
     let mut s = UeNasContext::new(id, ran, ASSOC, false);
     s.registered = true;
@@ -153,7 +153,7 @@ fn registered(rig: &mut Rig, n: u32, at: At, psis: &[u8], smf: u16) -> Subscribe
 
 /// What is kept of the UE `id` through a refused procedure. The NAS COUNTs of verified
 /// messages, the NG connection and its timers are not in it.
-fn held(rig: &Rig, id: u64) -> String {
+pub(super) fn held(rig: &Rig, id: u64) -> String {
     let Some(s) = rig.server.ue_auth_state.get(id) else {
         return "nothing".to_string();
     };
@@ -198,7 +198,7 @@ fn held(rig: &Rig, id: u64) -> String {
 }
 
 /// A REGISTRATION REQUEST of `kind` with X's 5G-GUTI.
-fn as_x(x: &Subscriber, kind: u8) -> Vec<u8> {
+pub(super) fn as_x(x: &Subscriber, kind: u8) -> Vec<u8> {
     let guti = super::guti_from(&super::local_guami(), x.tmsi);
     let mut nas = registration_request_with_guti(&guti, kind);
     nas.extend_from_slice(&[0x2E, 0x02, 0xF0, 0xF0]);
@@ -206,26 +206,26 @@ fn as_x(x: &Subscriber, kind: u8) -> Vec<u8> {
 }
 
 /// A REGISTRATION REQUEST of `kind` with the SUCI of subscription `n`.
-fn as_suci(n: u8, kind: u8) -> Vec<u8> {
+pub(super) fn as_suci(n: u8, kind: u8) -> Vec<u8> {
     let mut nas = as_itself(n);
     nas[3] = 0x70 | kind;
     nas
 }
 
 /// `nas` as X sends it with uplink NAS COUNT `count`.
-fn protected(x: &Subscriber, nas: &[u8], count: u32) -> Vec<u8> {
+pub(super) fn protected(x: &Subscriber, nas: &[u8], count: u32) -> Vec<u8> {
     protect_uplink(&x.keys, nas, security_header::INTEGRITY_PROTECTED, count)
 }
 
 /// `nas`, whose MAC is wrong.
-fn with_a_wrong_mac(x: &Subscriber, nas: &[u8]) -> Vec<u8> {
+pub(super) fn with_a_wrong_mac(x: &Subscriber, nas: &[u8]) -> Vec<u8> {
     let mut nas = protected(x, nas, 5);
     nas[2] ^= 0xFF;
     nas
 }
 
 /// The NAS messages sent since the last call, and whether a UE CONTEXT RELEASE COMMAND was.
-fn answers(rig: &mut Rig) -> (Vec<Vec<u8>>, bool) {
+pub(super) fn answers(rig: &mut Rig) -> (Vec<Vec<u8>>, bool) {
     let (mut nas, mut released) = (Vec::new(), false);
     for sent in rig.sent() {
         match sent {
@@ -238,14 +238,14 @@ fn answers(rig: &mut Rig) -> (Vec<Vec<u8>>, bool) {
 }
 
 /// The type of a NAS message, protected or not (5G-EA0).
-fn kind(nas: &[u8]) -> u8 {
+pub(super) fn kind(nas: &[u8]) -> u8 {
     match nas[1] {
         security_header::PLAIN_NAS_MESSAGE => nas[2],
         _ => nas[9],
     }
 }
 
-fn the_challenge(rig: &mut Rig, what: &str) {
+pub(super) fn the_challenge(rig: &mut Rig, what: &str) {
     let (nas, _) = answers(rig);
     let kinds: Vec<u8> = nas.iter().map(|n| kind(n)).collect();
     assert_eq!(kinds, [message_type::AUTHENTICATION_REQUEST], "{what}");
@@ -273,7 +273,7 @@ async fn assert_refused(rig: &mut Rig, x: &Subscriber, stays: bool, what: &str) 
 }
 
 /// X comes back from CM-IDLE with a SERVICE REQUEST of COUNT `count`, and is served.
-async fn assert_served(rig: &mut Rig, x: &Subscriber, n: u32, count: u32, what: &str) {
+pub(super) async fn assert_served(rig: &mut Rig, x: &Subscriber, n: u32, count: u32, what: &str) {
     let request = protected(x, &service_request_for(x.tmsi, &[]), count);
     let (id, _) = rig.connect(ASSOC, n, request).await;
     rig.server.settle_steps().await;

@@ -55,6 +55,20 @@ case "$*" in
   "exec deploy/amf -c amf -- curl "*"http://nssf:9090/metrics")
     if [[ -e "${STUB}/started" ]] && ! fault not-asked; then echo 'nssf_selections_total{result="success"} 1'
     elif fault asked-early; then echo 'nssf_selections_total{result="success"} 1'; fi ;;
+  "exec deploy/ue -c ue -- sh -c cat "*) echo nr-cli ;;
+  "exec -i deploy/gnb -c gnb -- sh -c "*) grep -q nr-cli ;;
+  "exec deploy/gnb -c gnb -- /tmp/nr-cli --dump") echo gnb-1 ;;
+  "exec deploy/gnb -c gnb -- /tmp/nr-cli gnb-1 --exec ue-list")
+    printf 'ues:\n  - ue_id: 4\n    amf_ngap_id: 2\n  - ue_id: 7\n    amf_ngap_id: 1\n' ;;
+  "exec deploy/gnb -c gnb -- /tmp/nr-cli gnb-1 --exec ue-release 7") fault stays-connected || touch "${STUB}/idle" ;;
+  "exec deploy/amf -c amf -- curl "*"/namf-mt/v1/ue-contexts/imsi-999700000000001/ue-reachind")
+    if fault not-paged; then echo '{"status":504,"cause":"UE_NOT_REACHABLE"}'
+    else rm -f "${STUB}/idle"; echo '{"reachability":"REACHABLE"}'; fi ;;
+  "exec deploy/amf -c amf -- curl "*"/namf-loc/v1/imsi-999700000000001/provide-loc-info")
+    current=false; rat=',"ratType":"NR"'
+    if [[ "$*" == *'{"reqCurrentLoc": true}'* ]] && ! fault last-known; then rm -f "${STUB}/idle"; current=true; fi
+    [[ ! -e "${STUB}/idle" ]] || rat=
+    echo "{\"currentLoc\":${current}${rat}}" ;;
   "exec deploy/amf -c amf -- curl -s --http2-prior-knowledge "*"/ue-contexts/imsi-999700000000001/transfer")
     if [[ -e "${STUB}/moved" ]] && ! fault stays; then echo '{"cause": "CONTEXT_NOT_FOUND"}'; exit; fi
     touch "${STUB}/given"
@@ -120,7 +134,7 @@ fails() { # FAULT CASES TEXT: with FAULT, CASES fail and no other, and TEXT is w
   if [[ "$(sed -nE 's/^FAIL ([a-z]+): .*/\1/p' "${T}/${d}/log" | xargs)" == "$2" ]] && grep -qF -- "$3" "${T}/${d}/log" \
     && cmp -s "${T}/amf.yaml" "${T}/${d}/stub/amf.yaml"; then ok "$1: only $2 fails"; else nok "$1"; cat "${T}/${d}/log"; fi
 }
-run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == 7 ]] && grep -qxF '[scenario] PASS: 7 case(s)' "${T}/good/log" \
+run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == 8 ]] && grep -qxF '[scenario] PASS: 8 case(s)' "${T}/good/log" \
   && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
 sed 's/^/# /' "${T}/good/log"
 cmp "${T}/amf.yaml" "${T}/good/stub/amf.yaml" && ok "the AMF gets its configuration back" || nok "the AMF's configuration"
@@ -142,7 +156,7 @@ assert sos.pop('sessions') == [{'type': 'Ipv4', 's_nssai': None, 'apn': None, 'i
 assert sos == {k: v for k, v in ue.items() if k != 'sessions'}
 PY
 run in-plmn all in-plmn && ok "SST 3 may be rejected for the PLMN" || { nok "SST 3 for the PLMN"; cat "${T}/in-plmn/log"; }
-for c in allowed nssf session refused transfer moved emergency; do
+for c in allowed nssf session refused reach transfer moved emergency; do
   run "alone-${c}" "${c}" && [[ "$(grep '^PASS ' "${T}/alone-${c}/log" | cut -d: -f1)" == "PASS ${c}" ]] \
     && ok "${c} alone" || { nok "${c} alone"; cat "${T}/alone-${c}/log"; }
 done
@@ -159,6 +173,9 @@ no-address|session emergency|address=none
 dropped|refused|sent back=0
 forwarded|session refused|slices=2/00000a 3
 echoed|allowed|allowed=[2/00000a, 3, 9] plmn=[]
+stays-connected|reach|the first UE is not idle
+not-paged|reach|reachability=UE_NOT_REACHABLE currentLoc=true
+last-known|reach|reachability=REACHABLE currentLoc=false
 no-iei|transfer|capability=f0f0
 hex|transfer|capability=1741
 no-ambr|transfer|KeyError: 'subUeAmbr'

@@ -178,9 +178,23 @@ pub fn uri_authority(host: &str, port: u16) -> String {
     format!("{}:{port}", uri_host(host))
 }
 
+/// `scheme://host:port`, the base of the URIs an NF gives its peers. `scheme` is that of
+/// the listener, [`SbiServerConfig::scheme`](crate::server::SbiServerConfig), once the SBI
+/// security profile is applied (#3097).
+pub fn uri_base(scheme: crate::types::UriScheme, host: &str, port: u16) -> String {
+    format!("{scheme}://{}", uri_authority(host, port))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_base_has_the_scheme_and_brackets_an_ipv6_host_3097() {
+        use crate::types::UriScheme::{Http, Https};
+        assert_eq!(uri_base(Http, "10.0.0.5", 7777), "http://10.0.0.5:7777");
+        assert_eq!(uri_base(Https, "fd00::5", 443), "https://[fd00::5]:443");
+    }
 
     /// **The anti-deduplication guard.** These two functions exist because they
     /// disagree on exactly one input, and merging them would silently corrupt one

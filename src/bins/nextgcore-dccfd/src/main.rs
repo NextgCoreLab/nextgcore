@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod consent;
 mod context;
 mod coordination;
 #[cfg(test)]
@@ -259,6 +260,14 @@ async fn dccf_request_handler(req: SbiRequest) -> SbiResponse {
             "POST" => handle_dm_notify(token, &req).await,
             _ => send_method_not_allowed(method, "notify"),
         },
+
+        // #2906: the UDM tells of a changed user consent.
+        ["ndccf-datamanagement", "v1", "notify", consent::CALLBACK_SEGMENT, token] => {
+            match method {
+                "POST" => consent::handle_change(token, &req),
+                _ => send_method_not_allowed(method, "notify"),
+            }
+        }
 
         // ----------------------------------------------------------------
         // Ndccf_ContextManagement (TS 29.574, TS 23.288 §8.3)
@@ -515,17 +524,26 @@ async fn main() -> Result<()> {
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     let restrict_to = allowed_nf_types_from_config(&config).map_err(|e| anyhow::anyhow!("{e}"))?;
     let offered = OfferedServices::new(coordination.is_some(), restrict_to.as_deref());
-    match coordination {
+    let consent_required = consent::required(&config).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let consent_required = match coordination {
         Some(coordination) => {
+            if consent_required {
+                consent::require(&coordination);
+                log::info!("the user consent is required (dccf.user_consent.required)");
+            }
             coordination::enable_coordination(coordination);
             tokio::spawn(coordination::sweep_profiles_forever());
             tokio::spawn(end_windows_forever());
+            consent_required
         }
-        None => log::warn!(
-            "coordination is off (--coordination, DCCF_COORDINATION, dccf.coordination): this \
-             DCCF registers no service and refuses subscriptions"
-        ),
-    }
+        None => {
+            log::warn!(
+                "coordination is off (--coordination, DCCF_COORDINATION, dccf.coordination): this \
+                 DCCF registers no service and refuses subscriptions"
+            );
+            false
+        }
+    };
     // #2903: before a request can find a subscription missing.
     let state_file = resolve_state_file(
         args.state_file.as_deref(),
@@ -580,6 +598,9 @@ async fn main() -> Result<()> {
     }
 
     tokio::spawn(state::end(lost));
+    if consent_required {
+        tokio::spawn(consent::refresh_forever());
+    }
 
     log::info!("NextGCore DCCF ready (instance: {nf_instance_id})");
 
@@ -891,8 +912,12 @@ async fn handle_dm_subscribe(collection: Collection, req: &SbiRequest) -> SbiRes
             Ok(owner) => owner,
             Err(refused) => return *refused,
         };
-    let sub = match parse_subsc(collection, req, None) {
+    let mut sub = match parse_subsc(collection, req, None) {
         Ok(s) => s,
+        Err(resp) => return *resp,
+    };
+    let consent = match consent::check(req, &mut sub).await {
+        Ok(checked) => checked,
         Err(resp) => return *resp,
     };
     let scope = match coordination::resolve_scope(&sub).await {
@@ -913,6 +938,7 @@ async fn handle_dm_subscribe(collection: Collection, req: &SbiRequest) -> SbiRes
         scope: scope.clone(),
         resource: sub.clone(),
         owner,
+        consent: consent.clone(),
     });
     if !stored {
         return nextgcore_sbi::server::send_error(
@@ -946,6 +972,9 @@ async fn handle_dm_subscribe(collection: Collection, req: &SbiRequest) -> SbiRes
         }
     };
 
+    if !consent::still_there(&consent) {
+        return consent::not_granted();
+    }
     rollback.disarm();
     let Some(stored) = dccf_context_get_subscription(&sub_id) else {
         return nextgcore_sbi::server::send_error(
@@ -1036,8 +1065,12 @@ async fn handle_dm_update(collection: Collection, sub_id: &str, req: &SbiRequest
     ) {
         return refused;
     }
-    let sub = match parse_subsc(collection, req, Some(&existing.resource)) {
+    let mut sub = match parse_subsc(collection, req, Some(&existing.resource)) {
         Ok(s) => s,
+        Err(resp) => return *resp,
+    };
+    let consent = match consent::check(req, &mut sub).await {
+        Ok(checked) => checked,
         Err(resp) => return *resp,
     };
     let scope = match coordination::resolve_scope(&sub).await {
@@ -1062,9 +1095,14 @@ async fn handle_dm_update(collection: Collection, sub_id: &str, req: &SbiRequest
         resource: sub,
         // #1909: a replacement keeps its creator.
         owner: existing.owner,
+        consent: consent.clone(),
     };
     let replaced = dccf_context_replace_subscription(&existing.scope, new.clone());
     match replaced {
+        Replacement::Done if !consent::still_there(&consent) => {
+            remove_consumer_subscription(sub_id).await;
+            consent::not_granted()
+        }
         Replacement::Done => SbiResponse::ok()
             .with_json_body(&representation(new, reports))
             .unwrap_or_else(|_| SbiResponse::ok()),
@@ -1168,6 +1206,15 @@ fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2CallbackExem
                 dccf_context_producer_for_token(&cb.token)
                     .is_some_and(|producer| same_nf_instance(&producer, &peer.nf_instance_id))
             },
+        ),
+        // #2906: what the UDM is asked again for after a notification is the UDM's own answer.
+        nextgcore_sbi::server::OAuth2CallbackExemption::new(
+            "POST",
+            format!(
+                "/ndccf-datamanagement/v1/notify/{}/{{token}}",
+                consent::CALLBACK_SEGMENT
+            ),
+            |cb| consent::holds_callback_token(cb.token),
         ),
     ]
 }
@@ -1290,12 +1337,25 @@ async fn end_windows_forever() {
     }
 }
 
-/// End the subscriptions whose time window is over at `now` (#2905): the consumer gets a
-/// termination notification, and a producer subscription without a consumer is deleted.
+/// End the subscriptions whose time window is over at `now` (#2905).
 fn end_windows(now: i64) {
-    for sub in context::dccf_context_take_ended(now) {
+    let over = |sub: &DccfSubscription| matches!(sub.resource.time_window(), Ok(Some((_, stop))) if stop <= now);
+    let ended = dccf_context_take_where(over);
+    for sub in &ended {
         log::info!("[DCCF] the time window of {} is over", sub.id);
-        let notif = sub.resource.termination(&rfc3339_now());
+    }
+    end_subscriptions(ended, |_| Vec::new());
+}
+
+/// End subscriptions that are already taken out of the context: the consumer gets a
+/// termination notification, with the purposes for which the consent was `revoked`, and a
+/// producer subscription without a consumer is deleted.
+fn end_subscriptions(
+    ended: Vec<DccfSubscription>,
+    revoked: impl Fn(&DccfSubscription) -> Vec<String>,
+) {
+    for sub in ended {
+        let notif = sub.resource.termination(&rfc3339_now(), &revoked(&sub));
         let released = dccf_context_release_producer_subs(&sub.id);
         send_to_consumer(sub, notif);
         // A task for each: a producer that does not answer delays no other one.

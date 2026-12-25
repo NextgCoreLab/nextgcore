@@ -22,7 +22,7 @@ NextGCore ships a Docker-based observability stack (Prometheus, Grafana, Jaeger)
 | `nextgcore-udmd` | the shared SBI, NRF-client and process families, and the UDM families (below) | 9090, or `UDM_METRICS_PORT` |
 | `nextgcore-udrd` | the shared SBI, NRF-client and process families, and the UDR families (below) | 9090, or `UDR_METRICS_PORT` |
 | `nextgcore-bsfd` | the shared SBI, NRF-client and process families, and the BSF families (below) | 9090, or `BSF_METRICS_PORT` |
-| `nextgcore-seppd` | the shared SBI and process families (it is no NRF client), and `sepp_n32_peer_established` for each peer SEPP | 9090, or `SEPP_METRICS_PORT` |
+| `nextgcore-seppd` | the shared SBI and process families (it is no NRF client), and `sepp_n32_peer_established` for each peer SEPP, `sepp_n32_rate_limited_total` | 9090, or `SEPP_METRICS_PORT` |
 | `nextgcore-nssfd` | the shared SBI, NRF-client and process families, and the NSSF families (below) | 9090, or `NSSF_METRICS_PORT` |
 | `nextgcore-easdfd` | the shared SBI, NRF-client and process families, and the DNS context, query and report families ([EASDF](configuration/easdf.md#metrics)) | 9090, or `EASDF_METRICS_PORT` |
 | `nextgcore-udmd` (NES) | NES energy gauges, only with `--features nes`: served on the UDM endpoint above, and on their own listener only when NES `metrics_port` differs from `UDM_METRICS_PORT` | NES `metrics_port` (default 9090) |

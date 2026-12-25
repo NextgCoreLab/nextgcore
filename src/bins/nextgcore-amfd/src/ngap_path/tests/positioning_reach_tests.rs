@@ -11,7 +11,7 @@ use super::*;
 use nextgcore_sbi::message::SbiPart;
 
 /// A registered, CM-CONNECTED UE as the NGAP path records it, resolvable by `supi`.
-fn live_ue(server: &mut NgapServer, ue: u64, ran: u32, supi: &str) {
+pub(super) fn live_ue(server: &mut NgapServer, ue: u64, ran: u32, supi: &str) {
     secured_registered_ue(server, ue, ran);
     server.ue_auth_state.with_mut(ue, |s| {
         s.amf_ue.supi = Some(supi.to_string());
@@ -81,7 +81,7 @@ fn positioning_transfer_tagged(
         ))
 }
 
-fn cause_of(resp: &nextgcore_sbi::SbiResponse) -> String {
+pub(super) fn cause_of(resp: &nextgcore_sbi::SbiResponse) -> String {
     let body: serde_json::Value =
         serde_json::from_str(resp.http.content.as_deref().unwrap_or("{}")).unwrap_or_default();
     body["cause"].as_str().unwrap_or_default().to_string()
@@ -229,7 +229,7 @@ async fn a_downlink_for_a_ue_that_went_idle_is_not_sent_to_its_old_connection() 
     server.forget_ue(ue);
 }
 
-fn json_of(resp: &nextgcore_sbi::SbiResponse) -> serde_json::Value {
+pub(super) fn json_of(resp: &nextgcore_sbi::SbiResponse) -> serde_json::Value {
     serde_json::from_str(resp.http.content.as_deref().unwrap_or("{}")).unwrap_or_default()
 }
 
@@ -1992,7 +1992,7 @@ fn lcs_transfer(
 }
 
 /// The plain NAS messages the server sent to `ue`, which has NEA0.
-fn plain_nas_sent(server: &mut NgapServer, ue: u64) -> Vec<Vec<u8>> {
+pub(super) fn plain_nas_sent(server: &mut NgapServer, ue: u64) -> Vec<Vec<u8>> {
     let sent = take_sent_ngap(server).into_iter();
     sent.filter_map(|(_, pdu)| match decode_sent(&pdu) {
         Sent::DownlinkNas {

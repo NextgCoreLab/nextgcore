@@ -7,18 +7,12 @@
 //! (TS 29.505, NOTE 2 of the PATCH response tables).
 
 use crate::data_store::merge_patch;
-use nextgcore_sbi::json_patch;
+use nextgcore_sbi::json_limits::{json_depth, MAX_JSON_DEPTH};
+use nextgcore_sbi::json_patch::{apply_operation, check_operation_count, CopyBudget};
 use serde_json::{json, Value};
 
 /// `PatchReport`, TS 29.504 table 6.1.8-1.
 const PATCH_REPORT_FEATURE: u32 = 7;
-
-/// The most bytes of JSON the `copy` and `move` instructions of one patch may carry
-/// together. A document can grow by its own size with each `copy`.
-const MAX_COPIED_BYTES: usize = 1 << 20;
-
-/// The deepest level a patch may write at.
-const MAX_DEPTH: usize = 64;
 
 /// A patched document, not stored yet.
 #[derive(Debug, PartialEq)]
@@ -40,7 +34,9 @@ pub fn apply(stored: &Value, patch: &Value, report: bool) -> Result<Patched, Str
     let mut doc = stored.clone();
     let items = match patch {
         Value::Object(_) => {
-            check_depth(0, patch)?;
+            if json_depth(patch) > MAX_JSON_DEPTH {
+                return Err("the patch nests too deeply".to_string());
+            }
             merge_patch(&mut doc, patch);
             return Ok(Patched {
                 doc,
@@ -51,13 +47,14 @@ pub fn apply(stored: &Value, patch: &Value, report: bool) -> Result<Patched, Str
         Value::Array(_) => return Err("the PatchItem array is empty".to_string()),
         _ => return Err("the body is neither a PatchItem array nor an object".to_string()),
     };
+    check_operation_count(items)?;
     for (index, item) in items.iter().enumerate() {
         check_item(item).map_err(|e| failed(index, &e))?;
     }
     let mut discarded = Vec::new();
-    let mut copied = 0;
+    let mut budget = CopyBudget::default();
     for (index, item) in items.iter().enumerate() {
-        let Err(reason) = apply_item(&mut doc, item, &mut copied) else {
+        let Err(reason) = apply_operation(&mut doc, item, &mut budget) else {
             continue;
         };
         // A `test` is the condition under which the consumer wants the others.
@@ -94,56 +91,6 @@ fn check_item(item: &Value) -> Result<(), String> {
         Some(_) => Err("unsupported op".to_string()),
         None => Err("op is missing".to_string()),
     }
-}
-
-/// Refuse a `value` that would end below [`MAX_DEPTH`] when written at `level`.
-fn check_depth(level: usize, value: &Value) -> Result<(), String> {
-    if level > MAX_DEPTH {
-        return Err("the patch nests too deeply".to_string());
-    }
-    match value {
-        Value::Object(map) => map.values().try_for_each(|v| check_depth(level + 1, v)),
-        Value::Array(list) => list.iter().try_for_each(|v| check_depth(level + 1, v)),
-        _ => Ok(()),
-    }
-}
-
-/// Apply one instruction. On `Err`, `doc` is as it was.
-fn apply_item(doc: &mut Value, item: &Value, copied: &mut usize) -> Result<(), String> {
-    let level = item["path"]
-        .as_str()
-        .unwrap_or_default()
-        .matches('/')
-        .count();
-    check_depth(level, &item["value"])?;
-    let mut moved = None;
-    if let Some("copy" | "move") = item["op"].as_str() {
-        let from = item["from"].as_str().unwrap_or_default();
-        let source = doc
-            .pointer(from)
-            .filter(|_| !from.is_empty())
-            .ok_or("the source does not exist")?;
-        *copied = copied.saturating_add(source.to_string().len());
-        if *copied > MAX_COPIED_BYTES {
-            return Err("the patch copies too much data".to_string());
-        }
-        check_depth(level, source)?;
-        if item["op"] == "move" {
-            if item["path"] == "" {
-                return Err("the whole document cannot be replaced".to_string());
-            }
-            moved = Some((from, source.clone()));
-        }
-    }
-    json_patch::apply_patch(doc, &json!([item])).inspect_err(|_| {
-        // The one operation of two steps: put back what the first one took.
-        if let Some((from, value)) = moved {
-            let undo = json!([{ "op": "add", "path": from, "value": value }]);
-            if let Err(e) = json_patch::apply_patch(doc, &undo) {
-                log::error!("a failed move could not be taken back: {e}");
-            }
-        }
-    })
 }
 
 #[cfg(test)]
@@ -265,6 +212,17 @@ mod tests {
         assert!(apply(&stored, &json!([double]), false).is_ok());
         let why = refused(&stored, Value::Array(vec![double; 40]));
         assert!(why.contains("too much"), "{why}");
+    }
+
+    #[test]
+    fn a_patch_has_a_limited_number_of_operations() {
+        let max = nextgcore_sbi::json_patch::MAX_OPERATIONS;
+        let patch =
+            |count| Value::Array(vec![json!({"op": "add", "path": "/n", "value": 1}); count]);
+        for report in [false, true] {
+            assert!(apply(&json!({}), &patch(max), report).is_ok());
+            assert!(apply(&json!({}), &patch(max + 1), report).is_err());
+        }
     }
 
     #[test]

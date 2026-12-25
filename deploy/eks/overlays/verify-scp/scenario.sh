@@ -14,6 +14,10 @@
 #                    is one that the SCP must get a token for. Here the consumer does
 #                    not say who it is, so it is refused, as with discovery. Without the
 #                    headers the request goes on (Model C).
+#   binding   #3063  A binding that this SCP never saw finds its producer. #3065 As the bound
+#                    one is down, another member of the NF set serves, and it is named.
+#             #3062  So it goes for a target that is down, by the binding or the discovery
+#                    headers. With neither the answer is 504.
 #
 # cases.txt has the requests of each case and the answers. A case that fails does not stop
 # the others. Each prints PASS or FAIL with what was seen; exit 0 only if all pass.
@@ -23,10 +27,11 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="query address share location token"
+CASES="query address share location token binding"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 SCP=http://127.0.0.1:7790
+BINDING="bl=nf-instance; nfinst=6b1d7e3c-0000-4000-8000-000000306106; nfset=set1.nrfset.5gc.mnc001.mcc001"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 say() { printf '[scenario] %s\n' "$*"; }
 die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
@@ -37,11 +42,18 @@ created=""
 # ask NAME TIMES WAY AS TOKEN METHOD: the answers into $S/NAME.txt.
 ask() {
   local args=(-X "$6") url="${SCP}/nnrf-nfm/v1/nf-instances" time
-  [[ "$3" == target ]] || args+=(
+  [[ "$4" == - ]] || args+=(-A "$4-verify-scp")
+  [[ "$3" != *disc && "$3" != pinned ]] || args+=(
     -H "3gpp-Sbi-Discovery-target-nf-type: NRF"
     -H "3gpp-Sbi-Discovery-requester-nf-type: $4"
     -H "3gpp-Sbi-Discovery-service-names: nnrf-nfm")
-  [[ "$3" == disc ]] || args+=(-H "3gpp-Sbi-Target-apiRoot: http://127.0.0.1:7801")
+  [[ "$3" != *bound ]] || args+=(-H "3gpp-Sbi-Routing-Binding: ${BINDING}")
+  case "$3" in
+    pinned | target) args+=(-H "3gpp-Sbi-Target-apiRoot: http://127.0.0.1:7801") ;;
+    # Its own port: the SCP stops trying one that failed five times (503).
+    down) args+=(-H "3gpp-Sbi-Target-apiRoot: http://127.0.0.1:8") ;;
+    down-*) args+=(-H "3gpp-Sbi-Target-apiRoot: http://127.0.0.1:9") ;;
+  esac
   [[ "$5" == - ]] || args+=(-H "Authorization: Bearer verify-scp")
   case "$6" in
     POST)
