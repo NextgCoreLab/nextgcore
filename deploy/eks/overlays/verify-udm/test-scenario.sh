@@ -97,7 +97,13 @@ if line.startswith('exec mongodb-1 -- mongosh --quiet nextgcore --eval '):
     script = args[-1]
     assert "who = {imsi: '999700000000001'}" in script, script
     if FAULT == 'no-database': print('MongoServerError'); sys.exit()
-    if '$inc' in script:
+    if '.security.sqn' in script:
+        taken = os.path.join(STUB, 'vectors')
+        print('steps', 100 + (os.path.getsize(taken) if os.path.exists(taken) else 0)); sys.exit()
+    if 'cag_infos' in script:
+        assert "{$set: {cag_infos: {'999-70': {allowedCagList: ['0000000A']}}}}" in script or '{$unset: {cag_infos: 1}}' in script, script
+        state['cag'] = '$set' in script
+    elif '$inc' in script:
         assert "{$inc: {'slice.0.session.0.ambr.downlink.value': " in script, script
         state['ambr'] += -1 if ': -1}' in script else 1
         tell('sm-data?dnn=internet')
@@ -144,6 +150,26 @@ if path.startswith(f'/nudm-sdm/v2/{supi}/sdm-subscriptions'):
     else: assert args[1] == 'PATCH' and args[-2] == '{}', args
     answer(204 if held else 404)
 parts = path.split('/')
+if parts[1:3] == ['nudm-uecm', 'v1'] and parts[4:] == ['registrations', 'amf-3gpp-access']:
+    assert args[:2] == ['-X', 'PATCH'], args
+    body = json.loads(args[args.index('-d') + 1])
+    assert body.pop('purgeFlag') is True, body
+    if FAULT == 'purges': answer(204)
+    if not body: answer(400, {'cause': 'MANDATORY_IE_MISSING'})
+    assert body == {'guami': {'plmnId': {'mcc': '999', 'mnc': '70'}, 'amfId': 'fffffe'}}, body
+    answer(403, {'cause': 'INVALID_GUAMI'})
+if parts[4:] == ['security-information', 'generate-auth-data']:
+    assert parts[1:4] == ['nudm-ueau', 'v1', supi] and args[:2] == ['-X', 'POST'], args
+    body = json.loads(args[args.index('-d') + 1])
+    assert body.pop('servingNetworkName') == '5G:mnc070.mcc999.3gppnetwork.org' and body.pop('ausfInstanceId'), body
+    rejected = {'cause': 'AUTHENTICATION_REJECTED'}
+    if FAULT != 'ignores-access':
+        if body.get('nswoInd'): answer(501, {'cause': 'UNSUPPORTED_AUTHENTICATION_METHOD'})
+        if body.get('disasterRoamingInd'): answer(403, rejected)
+        if 'cellCagInfo' in body and not (state.get('cag') and body['cellCagInfo'] == ['0000000A'] and FAULT != 'no-cag'): answer(403, rejected)
+    if FAULT != 'same-sqn' or not os.path.exists(os.path.join(STUB, 'vectors')):
+        open(os.path.join(STUB, 'vectors'), 'a').write('x')
+    answer(200, {'authenticationVector': {'kausf': 'a key'}})
 if parts[1] == 'nudm-uecm':
     assert path == f'/nudm-uecm/v1/{supi}/registrations/smf-registrations/15' and args[:2] == ['--max-time', '3'], args
     if FAULT == 'waits': answer('000')
@@ -195,7 +221,7 @@ fails() { # FAULT CASES TEXT: with FAULT, CASES fail and no other; TEXT is what 
   if [[ "$(sed -nE 's/^FAIL ([a-z]+): .*/\1/p' "${T}/fault-$1/log" | xargs)" == "$2" ]] \
     && grep -qF -- "$3" "${T}/fault-$1/log"; then ok "$1: fails${2:+ $2}"; else nok "$1"; cat "${T}/fault-$1/log"; fi
 }
-run good all && grep -qxF '[scenario] PASS: 9 case(s)' "${T}/good/log" && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
+run good all && grep -qxF '[scenario] PASS: 12 case(s)' "${T}/good/log" && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
 sed 's/^/# /' "${T}/good/log"
 [[ ! -e "${T}/good/stub/udr-down" ]] && ok "the UDR runs again" || nok "the UDR runs again"
 for f in udm.yaml ue.yaml; do
@@ -218,8 +244,10 @@ python3 - "${T}/good/stub/kept.json" <<'PY' && ok "the subscriber is as before" 
 import json, sys
 kept = json.load(open(sys.argv[1]))
 assert (kept['ambr'], kept['consent'], kept['subs']) == (1, {}, {}), kept
+assert kept['cag'] is False
 PY
-for c in context events gpsi silent auth smdata consent outage key; do
+! grep -rq 'a key' "${T}/good/scenario" && ok "no key is kept" || nok "no key is kept"
+for c in context events gpsi silent auth access sqn purge smdata consent outage key; do
   run "alone-${c}" "${c}" && grep -qxF '[scenario] PASS: 1 case(s)' "${T}/alone-${c}/log" && ok "${c} alone" \
     || { nok "${c} alone"; cat "${T}/alone-${c}/log"; }
 done
@@ -237,10 +265,14 @@ waits|silent|registered=000 deregistered=000
 no-id|auth|made=201,201 without an ID
 any-id|auth|by the other ID=204
 all-networks|auth|removed=204,404
+ignores-access|access|not subscribed: 200; subscribed: 200; another CAG: 200; disaster: 200; NSWO: 200
+no-cag|access|subscribed: 403 AUTHENTICATION_REJECTED; another
+same-sqn|sqn|10 vectors, 0 steps
+purges|purge|no GUAMI: 204 none; another: 204 none; registration: 200
 no-sm-data|smdata|the first UE has no sm-data
 all-sm-data|smdata|not subscribed: 200
 no-watch|smdata consent|no subscription
-no-database|smdata consent|the database is not changed: MongoServerError
+no-database|access sqn smdata consent|the database is not changed: MongoServerError
 silent-udm|smdata consent|this DNN: not notified; another: not notified
 tells-all|smdata consent|another purpose: notified
 no-uc-data|consent|given: notified, 404

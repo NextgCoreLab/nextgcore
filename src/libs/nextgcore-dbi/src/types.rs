@@ -97,6 +97,9 @@ pub const NEXTGCORE_RANGING_SL_PRIVACY_STRING: &str = "ranging_sl_privacy";
 /// #3355: the subscriber's consent, a document with a TS 29.503 `UserConsent` per
 /// `UcPurpose`.
 pub const NEXTGCORE_USER_CONSENT_STRING: &str = "user_consent";
+/// #3202: the subscriber's Closed Access Groups, a TS 29.503 `CagInfo` per PLMN
+/// (`"001-01"`).
+pub const NEXTGCORE_CAG_INFOS_STRING: &str = "cag_infos";
 /// Dynamically allocated PDN-GW identity, per APN (nextgcore #56).
 pub const NEXTGCORE_PGW_ID_STRING: &str = "pgw_id";
 pub const NEXTGCORE_DOWNLINK_STRING: &str = "downlink";
@@ -357,6 +360,18 @@ pub struct NextgcoreSubscriptionData {
     /// #3355: the user consent by purpose (TS 29.503 `UcSubscriptionData`), each
     /// `CONSENT_GIVEN` or `CONSENT_NOT_GIVEN`. Empty when none is provisioned.
     pub user_consent: std::collections::BTreeMap<String, String>,
+    /// #3202: the Closed Access Groups by PLMN (TS 29.503 `CagData.cagInfos`). Empty when
+    /// none is provisioned.
+    pub cag_infos: std::collections::BTreeMap<String, NextgcoreCagInfo>,
+}
+
+/// The Closed Access Groups of a subscriber in one PLMN (TS 29.503 `CagInfo`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextgcoreCagInfo {
+    /// `allowedCagList`: each CAG ID has 8 hexadecimal digits.
+    pub allowed: Vec<String>,
+    /// `cagOnlyIndicator`, when it is provisioned.
+    pub only: Option<bool>,
 }
 
 impl NextgcoreSubscriptionData {
