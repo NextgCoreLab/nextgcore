@@ -17,9 +17,10 @@ use nextgcore_sbi::server::{
     send_bad_request, send_error, send_method_not_allowed, send_not_found, SbiServer,
     SbiServerConfig as NextgcoreSbiServerConfig,
 };
+use nextgcore_udrd::app_data::{self, DataSet, FilterProblem};
 use nextgcore_udrd::data_store::{
-    self, notify_application_data_change, notify_exposure_data_change,
-    notify_influence_data_change, notify_subscription_data_change, DocRef, SubKind,
+    self, change_in_order, notify_application_data_change, notify_exposure_data_change,
+    notify_influence_data_change, notify_subscription_data_change, DocChange, DocRef, SubKind,
 };
 use nextgcore_udrd::patch;
 use nextgcore_udrd::{
@@ -249,6 +250,9 @@ fn handle_group_id_map(parts: &[&str], method: &str, request: &SbiRequest) -> Sb
                     else {
                         return missing_mandatory("callbackReference");
                     };
+                    if let Err(refused) = check_expiry(&body) {
+                        return *refused;
+                    }
                     let owner = match owner_for_new_subscription(request, "Subscribe") {
                         Ok(owner) => owner,
                         Err(refused) => return *refused,
@@ -286,6 +290,9 @@ fn handle_group_id_map(parts: &[&str], method: &str, request: &SbiRequest) -> Sb
                     if let Err(refused) =
                         sub_for_caller(subs_id, SubKind::GroupIdMap, request, "Modify")
                     {
+                        return *refused;
+                    }
+                    if let Err(refused) = check_expiry(&body) {
                         return *refused;
                     }
                     if ds.sub_replace(subs_id, SubKind::GroupIdMap, uri, body.clone()) {
@@ -653,6 +660,8 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to start SBI server: {e}"))?;
 
     log::info!("SBI HTTP/2 server listening on {sbi_addr}");
+
+    spawn_subscription_timer();
 
     // #1775: report provisioning changes of a watched UE's am-data.
     spawn_am_data_watch();
@@ -1060,17 +1069,26 @@ fn refuse_subscription_caller(
 /// #1861 (TS 29.504 §5.2, TS 29.519 §5.2, TS 33.501 §13.4.1): the
 /// subscription `id` of `kind`, if the caller may act on it. `404` when there is
 /// none of that kind (a PolicyData id is not reachable through the exposure-data
-/// path), `403` when it belongs to another NF. Checked before the body is used,
-/// so a refusal changes nothing.
+/// path) or when it has expired (#2969), `403` when it belongs to another NF. Checked
+/// before the body is used, so a refusal changes nothing.
 fn sub_for_caller(
     id: &str,
     kind: SubKind,
     request: &SbiRequest,
     operation: &str,
 ) -> Result<data_store::StoredSub, Box<SbiResponse>> {
-    let sub = data_store::store()
+    let ds = data_store::store();
+    let sub = ds
         .sub_get(id)
         .filter(|s| s.kind == kind)
+        .filter(|s| {
+            let expired = data_store::sub_expired(s, data_store::now_epoch());
+            if expired {
+                log::info!("Subscription {id} expired: removed");
+                ds.sub_remove(id);
+            }
+            !expired
+        })
         .ok_or_else(|| {
             Box::new(send_not_found(
                 "Subscription not found",
@@ -1081,6 +1099,42 @@ fn sub_for_caller(
         Some(refused) => Err(Box::new(refused)),
         None => Ok(sub),
     }
+}
+
+/// Refuse a subscription whose `expiry` is not a time to come (#2969; TS 29.504
+/// §5.2.2.6.2: "a future timestamp"). A suggested one is confirmed as it is.
+fn check_expiry(subscription: &serde_json::Value) -> Result<(), Box<SbiResponse>> {
+    let Some(expiry) = subscription.get("expiry") else {
+        return Ok(());
+    };
+    let at = expiry
+        .as_str()
+        .and_then(nextgcore_sbi::datetime::rfc3339_to_epoch_signed);
+    let (detail, cause) = match at {
+        None => ("expiry is not a DateTime (RFC 3339)", "INVALID_MSG_FORMAT"),
+        Some(at) if at <= data_store::now_epoch() => {
+            ("expiry has passed already", "MANDATORY_IE_INCORRECT")
+        }
+        Some(_) => return Ok(()),
+    };
+    Err(Box::new(send_bad_request(detail, Some(cause))))
+}
+
+/// Refuse an `ApplicationDataSubs` whose `dataFilters` cannot be applied (#2967).
+fn check_data_filters(subscription: &serde_json::Value) -> Result<(), Box<SbiResponse>> {
+    app_data::check_filters(subscription).map_err(|problem| {
+        Box::new(match problem {
+            FilterProblem::Missing => missing_mandatory("dataFilters.dataInd"),
+            FilterProblem::Unreadable(member) => {
+                let (at, cause) = match member {
+                    "dataFilters" => (member.to_string(), "OPTIONAL_IE_INCORRECT"),
+                    "dataInd" => (format!("dataFilters.{member}"), "MANDATORY_IE_INCORRECT"),
+                    _ => (format!("dataFilters.{member}"), "OPTIONAL_IE_INCORRECT"),
+                };
+                send_bad_request(&format!("{at} cannot be read"), Some(cause))
+            }
+        })
+    })
 }
 
 fn missing_mandatory(attr: &str) -> SbiResponse {
@@ -1463,6 +1517,7 @@ fn handle_pp_data(supi: &str, method: &str, request: &SbiRequest) -> SbiResponse
                 }
                 Err(resp) => return *resp,
             };
+            let _in_order = change_in_order();
             let created = ds.doc_put("pp-data", supi, doc.clone());
             notify_subscription_data_change(supi, &path, Some(&doc));
             if created {
@@ -1478,6 +1533,7 @@ fn handle_pp_data(supi: &str, method: &str, request: &SbiRequest) -> SbiResponse
             // provisioning verb TS 29.503 §5.6.2.2 gives an AF, and refusing the
             // first provision would leave it with no way to create one.
             let empty = Absent::StartFrom(serde_json::json!({}));
+            let _in_order = change_in_order();
             let stored = patch_stored(DocRef::Doc("pp-data", supi), request, empty, REPORT);
             let done = match stored {
                 Ok(done) => done,
@@ -1489,6 +1545,7 @@ fn handle_pp_data(supi: &str, method: &str, request: &SbiRequest) -> SbiResponse
             done.response()
         }
         "DELETE" => {
+            let _in_order = change_in_order();
             if ds.doc_remove("pp-data", supi).is_some() {
                 notify_subscription_data_change(supi, &path, None);
             }
@@ -1541,6 +1598,7 @@ fn handle_pp_data_store(
                 }
                 Err(resp) => return *resp,
             };
+            let _in_order = change_in_order();
             let created = ds.doc_put("pp-data-store", &key, doc.clone());
             notify_subscription_data_change(supi, &path, Some(&doc));
             if created {
@@ -1552,6 +1610,7 @@ fn handle_pp_data_store(
             }
         }
         (false, "DELETE") => {
+            let _in_order = change_in_order();
             if ds.doc_remove("pp-data-store", &key).is_some() {
                 notify_subscription_data_change(supi, &path, None);
                 SbiResponse::with_status(204)
@@ -2033,6 +2092,7 @@ fn handle_ue_context_document(
                 }
                 Err(resp) => return *resp,
             };
+            let _in_order = change_in_order();
             let created = ds.doc_put(resource, supi, doc.clone());
             notify_subscription_data_change(supi, &path, Some(&doc));
             if created {
@@ -2046,6 +2106,7 @@ fn handle_ue_context_document(
         "PATCH" => {
             let what = format!("{resource} context not found");
             let absent = Absent::NotFound(what.as_str(), "CONTEXT_NOT_FOUND");
+            let _in_order = change_in_order();
             let stored = patch_stored(DocRef::Doc(resource, supi), request, absent, NO_REPORT);
             let done = match stored {
                 Ok(done) => done,
@@ -2057,6 +2118,7 @@ fn handle_ue_context_document(
             done.response()
         }
         "DELETE" => {
+            let _in_order = change_in_order();
             if ds.doc_remove(resource, supi).is_some() {
                 notify_subscription_data_change(supi, &path, None);
             }
@@ -2300,6 +2362,7 @@ async fn handle_amf_access(
             if let Ok(mut ctx) = udr_ctx.write() {
                 ctx.ue_find_or_add(supi);
             }
+            let _in_order = change_in_order();
             let created = slot.put(supi, reg_data.clone());
             let path = slot.path(supi);
             notify_subscription_data_change(supi, &path, Some(&reg_data));
@@ -2314,6 +2377,7 @@ async fn handle_amf_access(
         "PATCH" => {
             let absent =
                 Absent::NotFound("AMF registration context not found", "CONTEXT_NOT_FOUND");
+            let _in_order = change_in_order();
             let done = match patch_stored(slot.at(supi), request, absent, REPORT) {
                 Ok(done) => done,
                 Err(resp) => return *resp,
@@ -2324,6 +2388,7 @@ async fn handle_amf_access(
             done.response()
         }
         "DELETE" => {
+            let _in_order = change_in_order();
             let existed = slot.remove(supi).is_some();
             // The UE tracking entry is shared by both accesses, so it is only
             // dropped once NEITHER access holds a registration -- removing it on
@@ -2451,6 +2516,7 @@ fn handle_smf_registrations(
                 ctx.sess_find_or_add(supi, psi, dnn.as_deref());
             }
             // Store the actual registered document (created vs. replaced).
+            let _in_order = change_in_order();
             let created = ds.smf_registration_put(supi, pdu_session_id, doc.clone());
             let path = format!(
                 "/nudr-dr/v2/subscription-data/{supi}/context-data/smf-registrations/{pdu_session_id}"
@@ -2485,6 +2551,7 @@ fn handle_smf_registrations(
                 }
                 Err(patch_refused("pduSessionId is not patchable".to_string()))
             };
+            let _in_order = change_in_order();
             let done = match patch_stored_checked(at, request, absent, REPORT, keeps_its_id) {
                 Ok(done) => done,
                 Err(resp) => return *resp,
@@ -2870,6 +2937,7 @@ fn policy_put(supi: &str, resource: &str, request: &SbiRequest) -> SbiResponse {
     if !body.is_object() {
         return send_bad_request("Body must be a JSON object", Some("INVALID_MSG_FORMAT"));
     }
+    let _in_order = change_in_order();
     let created = policy_doc_put(supi, resource, body.clone());
     let path = policy_ue_path(supi, resource);
     notify_policy_change(supi, &path, Some(&body));
@@ -2904,6 +2972,7 @@ async fn policy_patch(supi: &str, resource: &str, request: &SbiRequest) -> SbiRe
             Err(refused) => return *refused,
         };
     }
+    let _in_order = change_in_order();
     let done = match patch_stored(at, request, Absent::StartFrom(start), NO_REPORT) {
         Ok(done) => done,
         Err(resp) => return *resp,
@@ -3151,6 +3220,7 @@ fn handle_policy_usage_mon(
                 }
                 Err(resp) => return *resp,
             };
+            let _in_order = change_in_order();
             let created = ds.doc_put("policy-usage-mon", &key, body.clone());
             notify_policy_change(supi, &path, Some(&body));
             if created {
@@ -3162,6 +3232,7 @@ fn handle_policy_usage_mon(
             }
         }
         "DELETE" => {
+            let _in_order = change_in_order();
             if ds.doc_remove("policy-usage-mon", &key).is_some() {
                 notify_policy_change(supi, &path, None);
             }
@@ -3195,6 +3266,9 @@ fn handle_policy_subs_to_notify(parts: &[&str], method: &str, request: &SbiReque
             {
                 return missing_mandatory("monitoredResourceUris");
             }
+            if let Err(refused) = check_expiry(&body) {
+                return *refused;
+            }
             let owner = match owner_for_new_subscription(request, "Subscribe") {
                 Ok(owner) => owner,
                 Err(refused) => return *refused,
@@ -3222,6 +3296,9 @@ fn handle_policy_subs_to_notify(parts: &[&str], method: &str, request: &SbiReque
                 return missing_mandatory("notificationUri");
             };
             if let Err(refused) = sub_for_caller(subs_id, SubKind::PolicyData, request, "Modify") {
+                return *refused;
+            }
+            if let Err(refused) = check_expiry(&body) {
                 return *refused;
             }
             if ds.sub_replace(subs_id, SubKind::PolicyData, uri, body.clone()) {
@@ -3495,32 +3572,11 @@ async fn handle_subscription_data_subs(
                 {
                     return missing_mandatory("monitoredResourceUris");
                 }
-                // #1775 review, TS 29.504 §5.2.2.6.2: a suggested `expiry` is
-                // confirmed as it is (no later than suggested), and the subscription
-                // is removed once it passes. One that cannot be read, or has passed
-                // already, is refused rather than silently made unlimited.
-                if let Some(expiry) = body.get("expiry") {
-                    let at = expiry
-                        .as_str()
-                        .and_then(nextgcore_sbi::datetime::rfc3339_to_epoch_signed);
-                    match at {
-                        None => {
-                            return send_bad_request(
-                                "expiry is not a DateTime (RFC 3339)",
-                                Some("INVALID_MSG_FORMAT"),
-                            )
-                        }
-                        Some(at) if at <= nextgcore_sbi::datetime::now_epoch_secs() as i64 => {
-                            return send_bad_request(
-                                "expiry has passed already",
-                                Some("MANDATORY_IE_INCORRECT"),
-                            )
-                        }
-                        Some(_) => {}
-                    }
-                }
                 let cb = cb.to_string();
                 let mut stored_body = body;
+                if let Err(refused) = check_expiry(&stored_body) {
+                    return *refused;
+                }
                 let owner = match owner_for_new_subscription(request, "Subscribe") {
                     Ok(owner) => owner,
                     Err(refused) => return *refused,
@@ -3557,7 +3613,7 @@ async fn handle_subscription_data_subs(
                 };
                 // #1861: the caller's own subscriptions only; another NF's
                 // callbackReference is not this caller's to read.
-                let subs = ds.subs_matching(SubKind::SubscriptionData, |s| {
+                let subs = data_store::live_subs(SubKind::SubscriptionData, |s| {
                     s.body.get("ueId").and_then(|v| v.as_str()) == Some(ue_id.as_str())
                         && subscription_caller_refusal(s.owner.as_deref(), request).is_none()
                 });
@@ -3588,7 +3644,7 @@ async fn handle_subscription_data_subs(
         },
         // Document: /subscription-data/subs-to-notify/{subsId}
         Some(subs_id) => match method {
-            "GET" => match live_sub_for_caller(subs_id, request, "Get") {
+            "GET" => match sub_for_caller(subs_id, SubKind::SubscriptionData, request, "Get") {
                 Ok(sub) => SbiResponse::with_status(200)
                     .with_body(sub.body.to_string(), "application/json"),
                 Err(refused) => *refused,
@@ -3598,7 +3654,9 @@ async fn handle_subscription_data_subs(
                 // "after which the subscription becomes invalid"), so the UDM's
                 // refresh learns it must subscribe again. #1861: and only its
                 // creator modifies it.
-                if let Err(refused) = live_sub_for_caller(subs_id, request, "Modify") {
+                if let Err(refused) =
+                    sub_for_caller(subs_id, SubKind::SubscriptionData, request, "Modify")
+                {
                     return *refused;
                 }
                 let items = match parse_json_body(request) {
@@ -3634,40 +3692,6 @@ async fn handle_subscription_data_subs(
             }
             _ => send_method_not_allowed(method, "subscription-data/subs-to-notify/{subsId}"),
         },
-    }
-}
-
-/// Subscription-data subscription `id`, unless it is not one or has expired
-/// (TS 29.504 §5.2.2.6.2). An expired one is removed on the way (#1836).
-fn live_subscription_data_sub(id: &str) -> Option<data_store::StoredSub> {
-    let ds = data_store::store();
-    let sub = ds
-        .sub_get(id)
-        .filter(|s| s.kind == SubKind::SubscriptionData)?;
-    if data_store::sub_expired(&sub, nextgcore_sbi::datetime::now_epoch_secs() as i64) {
-        log::info!("subscription-data subscription {id} expired: removed");
-        ds.sub_remove(id);
-        return None;
-    }
-    Some(sub)
-}
-
-/// [`live_subscription_data_sub`] for its creator only (#1861): `404` when it is
-/// gone or expired, the owner check's `403` for anyone else.
-fn live_sub_for_caller(
-    id: &str,
-    request: &SbiRequest,
-    operation: &str,
-) -> Result<data_store::StoredSub, Box<SbiResponse>> {
-    let sub = live_subscription_data_sub(id).ok_or_else(|| {
-        Box::new(send_not_found(
-            "Subscription not found",
-            Some("DATA_NOT_FOUND"),
-        ))
-    })?;
-    match refuse_subscription_caller(sub.owner.as_deref(), request, operation) {
-        Some(refused) => Err(Box::new(refused)),
-        None => Ok(sub),
     }
 }
 
@@ -3707,16 +3731,7 @@ fn check_subscription_data_member(
 ) -> Result<(), Box<SbiResponse>> {
     let bad = |what: &str, cause: &str| Err(Box::new(send_bad_request(what, Some(cause))));
     match key {
-        "expiry" => match value
-            .as_str()
-            .and_then(nextgcore_sbi::datetime::rfc3339_to_epoch_signed)
-        {
-            None => bad("expiry is not a DateTime (RFC 3339)", "INVALID_MSG_FORMAT"),
-            Some(at) if at <= nextgcore_sbi::datetime::now_epoch_secs() as i64 => {
-                bad("expiry has passed already", "MANDATORY_IE_INCORRECT")
-            }
-            Some(_) => Ok(()),
-        },
+        "expiry" => check_expiry(&serde_json::json!({ "expiry": value })),
         "callbackReference" if !value.is_string() => {
             bad("callbackReference is not a URI", "MANDATORY_IE_INCORRECT")
         }
@@ -3770,6 +3785,27 @@ fn am_data_watch_period() -> Option<std::time::Duration> {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_AM_DATA_WATCH_MS);
     (ms > 0).then(|| std::time::Duration::from_millis(ms))
+}
+
+/// How often expired subscriptions are removed. They are neither served nor notified
+/// in between.
+const SUBSCRIPTION_EXPIRY_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Remove the subscriptions of every kind when they expire (#2969).
+fn spawn_subscription_timer() {
+    tokio::spawn(async {
+        let mut tick = tokio::time::interval(SUBSCRIPTION_EXPIRY_PERIOD);
+        loop {
+            tick.tick().await;
+            remove_expired_subscriptions(data_store::now_epoch());
+        }
+    });
+}
+
+fn remove_expired_subscriptions(now_epoch: i64) {
+    for id in data_store::store().subs_remove_expired(now_epoch) {
+        log::info!("Subscription {id} expired: removed");
+    }
 }
 
 /// Start the am-data watch, unless `UDR_AM_DATA_WATCH_MS` is 0.
@@ -3907,14 +3943,7 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
     let ds = data_store::store();
     let mut dirty = false;
 
-    // Expired subscription-data subscriptions go, for every notifier.
-    for sub in ds.subs_matching(SubKind::SubscriptionData, |s| {
-        data_store::sub_expired(s, now_epoch)
-    }) {
-        log::info!("subscription-data subscription {} expired: removed", sub.id);
-        ds.sub_remove(&sub.id);
-    }
-
+    remove_expired_subscriptions(now_epoch);
     let watchers = data_store::am_data_watchers();
     // State of a subscription that is gone, or no longer watches am-data, goes.
     let live: std::collections::HashSet<String> =
@@ -4136,6 +4165,9 @@ async fn handle_exposure_data(parts: &[&str], method: &str, request: &SbiRequest
                 {
                     return missing_mandatory("monitoredResourceUris");
                 }
+                if let Err(refused) = check_expiry(&body) {
+                    return *refused;
+                }
                 let owner = match owner_for_new_subscription(request, "Subscribe") {
                     Ok(owner) => owner,
                     Err(refused) => return *refused,
@@ -4159,6 +4191,9 @@ async fn handle_exposure_data(parts: &[&str], method: &str, request: &SbiRequest
                 if let Err(refused) =
                     sub_for_caller(sub_id, SubKind::ExposureData, request, "Modify")
                 {
+                    return *refused;
+                }
+                if let Err(refused) = check_expiry(&body) {
                     return *refused;
                 }
                 if ds.sub_replace(sub_id, SubKind::ExposureData, uri, body.clone()) {
@@ -4193,6 +4228,7 @@ async fn handle_exposure_data(parts: &[&str], method: &str, request: &SbiRequest
                         Ok(v) => v,
                         Err(resp) => return *resp,
                     };
+                    let _in_order = change_in_order();
                     let created = ds.exposure_am_put(ue_id, body.clone());
                     notify_exposure_data_change(
                         ue_id,
@@ -4219,6 +4255,7 @@ async fn handle_exposure_data(parts: &[&str], method: &str, request: &SbiRequest
                 "PATCH" => {
                     let absent =
                         Absent::NotFound("Access and mobility data not found", "DATA_NOT_FOUND");
+                    let _in_order = change_in_order();
                     let at = DocRef::ExposureAm(ue_id);
                     let done = match patch_stored(at, request, absent, NO_REPORT) {
                         Ok(done) => done,
@@ -4234,6 +4271,7 @@ async fn handle_exposure_data(parts: &[&str], method: &str, request: &SbiRequest
                     SbiResponse::with_status(204)
                 }
                 "DELETE" => {
+                    let _in_order = change_in_order();
                     if ds.exposure_am_remove(ue_id).is_some() {
                         notify_exposure_data_change(
                             ue_id,
@@ -4259,6 +4297,7 @@ async fn handle_exposure_data(parts: &[&str], method: &str, request: &SbiRequest
                         Ok(v) => v,
                         Err(resp) => return *resp,
                     };
+                    let _in_order = change_in_order();
                     let created = ds.exposure_sm_put(ue_id, psi, body.clone());
                     notify_exposure_data_change(
                         ue_id,
@@ -4283,6 +4322,7 @@ async fn handle_exposure_data(parts: &[&str], method: &str, request: &SbiRequest
                     }
                 },
                 "DELETE" => {
+                    let _in_order = change_in_order();
                     if ds.exposure_sm_remove(ue_id, psi).is_some() {
                         notify_exposure_data_change(
                             ue_id,
@@ -4326,15 +4366,7 @@ async fn handle_application_data(
     match parts.get(3).copied() {
         // --- /application-data/pfds[/{appId}] -----------------------------
         Some("pfds") => match (parts.get(4).copied(), method) {
-            (None, "GET") => {
-                let app_ids =
-                    csv_param(request, "appId").or_else(|| csv_param(request, "application-ids"));
-                let list = ds.pfd_list(app_ids.as_deref());
-                SbiResponse::with_status(200).with_body(
-                    serde_json::Value::Array(list).to_string(),
-                    "application/json",
-                )
-            }
+            (None, "GET") => read_collection(DataSet::Pfd, ds.pfd_list(), request),
             (Some(app_id), "GET") => match ds.pfd_get(app_id) {
                 Some(doc) => {
                     SbiResponse::with_status(200).with_body(doc.to_string(), "application/json")
@@ -4358,8 +4390,14 @@ async fn handle_application_data(
                     return missing_mandatory("pfds");
                 }
                 let path = format!("/nudr-dr/v2/application-data/pfds/{app_id}");
+                let _in_order = change_in_order();
+                let old = ds.pfd_get(app_id);
                 let created = ds.pfd_put(app_id, body.clone());
-                notify_application_data_change(&path, app_id, false);
+                let change = DocChange {
+                    old: old.as_ref(),
+                    new: Some(&body),
+                };
+                notify_application_data_change(DataSet::Pfd, app_id, &path, change);
                 if created {
                     SbiResponse::with_status(201)
                         .with_header("Location", path)
@@ -4369,9 +4407,14 @@ async fn handle_application_data(
                 }
             }
             (Some(app_id), "DELETE") => {
-                if ds.pfd_remove(app_id).is_some() {
+                let _in_order = change_in_order();
+                if let Some(old) = ds.pfd_remove(app_id) {
                     let path = format!("/nudr-dr/v2/application-data/pfds/{app_id}");
-                    notify_application_data_change(&path, app_id, true);
+                    let change = DocChange {
+                        old: Some(&old),
+                        new: None,
+                    };
+                    notify_application_data_change(DataSet::Pfd, app_id, &path, change);
                     SbiResponse::with_status(204)
                 } else {
                     send_not_found("PFD data not found", Some("DATA_NOT_FOUND"))
@@ -4383,20 +4426,7 @@ async fn handle_application_data(
         Some("influenceData") => match parts.get(4).copied() {
             // Collection read with TS 29.519 query filters
             None => match method {
-                "GET" => {
-                    let influence_ids = csv_param(request, "influence-Ids");
-                    let dnns = csv_param(request, "dnns");
-                    let supis = csv_param(request, "supis");
-                    let list = ds.influence_list(
-                        influence_ids.as_deref(),
-                        dnns.as_deref(),
-                        supis.as_deref(),
-                    );
-                    SbiResponse::with_status(200).with_body(
-                        serde_json::Value::Array(list).to_string(),
-                        "application/json",
-                    )
-                }
+                "GET" => read_collection(DataSet::Influence, ds.influence_list(), request),
                 _ => send_method_not_allowed(method, "application-data/influenceData"),
             },
             // /influenceData/subs-to-notify[/{subscriptionId}]
@@ -4416,6 +4446,9 @@ async fn handle_application_data(
                     {
                         return missing_mandatory("dnns|snssais|internalGroupIds|supis");
                     }
+                    if let Err(refused) = check_expiry(&body) {
+                        return *refused;
+                    }
                     let owner = match owner_for_new_subscription(request, "Subscribe") {
                         Ok(owner) => owner,
                         Err(refused) => return *refused,
@@ -4433,7 +4466,7 @@ async fn handle_application_data(
                 }
                 (None, "GET") => {
                     // #1861: the caller's own subscriptions only.
-                    let subs = ds.subs_matching(SubKind::AppInfluence, |s| {
+                    let subs = data_store::live_subs(SubKind::AppInfluence, |s| {
                         subscription_caller_refusal(s.owner.as_deref(), request).is_none()
                     });
                     let list: Vec<serde_json::Value> = subs.into_iter().map(|s| s.body).collect();
@@ -4460,6 +4493,9 @@ async fn handle_application_data(
                     if let Err(refused) =
                         sub_for_caller(sub_id, SubKind::AppInfluence, request, "Modify")
                     {
+                        return *refused;
+                    }
+                    if let Err(refused) = check_expiry(&body) {
                         return *refused;
                     }
                     if ds.sub_replace(sub_id, SubKind::AppInfluence, uri, body.clone()) {
@@ -4492,8 +4528,14 @@ async fn handle_application_data(
                         if body.get("afAppId").and_then(|v| v.as_str()).is_none() {
                             return missing_mandatory("afAppId");
                         }
+                        let _in_order = change_in_order();
+                        let old = ds.influence_get(influence_id);
                         let created = ds.influence_put(influence_id, body.clone());
-                        notify_influence_data_change(&path, Some(&body));
+                        let change = DocChange {
+                            old: old.as_ref(),
+                            new: Some(&body),
+                        };
+                        notify_influence_data_change(&path, change);
                         if created {
                             SbiResponse::with_status(201)
                                 .with_header("Location", path)
@@ -4507,19 +4549,30 @@ async fn handle_application_data(
                         let absent =
                             Absent::NotFound("Traffic influence data not found", "DATA_NOT_FOUND");
                         let at = DocRef::Influence(influence_id);
+                        let _in_order = change_in_order();
+                        let old = ds.influence_get(influence_id);
                         let done = match patch_stored(at, request, absent, NO_REPORT) {
                             Ok(done) => done,
                             Err(resp) => return *resp,
                         };
                         if done.changed {
-                            notify_influence_data_change(&path, Some(&done.doc));
+                            let change = DocChange {
+                                old: old.as_ref(),
+                                new: Some(&done.doc),
+                            };
+                            notify_influence_data_change(&path, change);
                         }
                         SbiResponse::with_status(200)
                             .with_body(done.doc.to_string(), "application/json")
                     }
                     "DELETE" => {
-                        if ds.influence_remove(influence_id).is_some() {
-                            notify_influence_data_change(&path, None);
+                        let _in_order = change_in_order();
+                        if let Some(old) = ds.influence_remove(influence_id) {
+                            let change = DocChange {
+                                old: Some(&old),
+                                new: None,
+                            };
+                            notify_influence_data_change(&path, change);
                             SbiResponse::with_status(204)
                         } else {
                             send_not_found(
@@ -4550,6 +4603,9 @@ async fn handle_application_data(
                 let Some(uri) = body.get("notificationUri").and_then(|v| v.as_str()) else {
                     return missing_mandatory("notificationUri");
                 };
+                if let Err(refused) = check_expiry(&body).and_then(|()| check_data_filters(&body)) {
+                    return *refused;
+                }
                 let owner = match owner_for_new_subscription(request, "Subscribe") {
                     Ok(owner) => owner,
                     Err(refused) => return *refused,
@@ -4571,6 +4627,9 @@ async fn handle_application_data(
                     return missing_mandatory("notificationUri");
                 };
                 if let Err(refused) = sub_for_caller(sub_id, SubKind::AppData, request, "Modify") {
+                    return *refused;
+                }
+                if let Err(refused) = check_expiry(&body).and_then(|()| check_data_filters(&body)) {
                     return *refused;
                 }
                 if ds.sub_replace(sub_id, SubKind::AppData, uri, body.clone()) {
@@ -4595,14 +4654,40 @@ async fn handle_application_data(
         // informal "af-qos-data" / "eas-deployment-data" do not appear in the
         // OpenAPI, and routing an invented path would advertise a surface no
         // conformant consumer asks for.
-        Some(
-            collection @ ("bdtPolicyData" | "iptvConfigData" | "serviceParamData"
-            | "am-influence-data" | "af-qos-data-sets" | "eas-deploy-data"),
-        ) => handle_application_dataset(collection, parts.get(4).copied(), method, request),
         // #2260: the Ranging/SL UE ID mappings (TS 29.519 §6.2.26, §6.2.27).
         Some("ueid-mappings") => handle_ueid_mappings(parts.get(4).copied(), method, request),
-        _ => send_not_found("Unknown application-data resource", None),
+        Some(collection) => match DataSet::from_path(collection) {
+            Some(set) => {
+                handle_application_dataset(set, collection, parts.get(4).copied(), method, request)
+            }
+            None => send_not_found("Unknown application-data resource", None),
+        },
+        None => send_not_found("Unknown application-data resource", None),
     }
+}
+
+/// GET of the collection `set`, which holds `documents` by resource ID: those the query
+/// asks for (#2970).
+fn read_collection(
+    set: DataSet,
+    documents: Vec<(String, serde_json::Value)>,
+    request: &SbiRequest,
+) -> SbiResponse {
+    let params = &request.http.params;
+    let given = params.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    let query = match app_data::Query::from_params(set, given) {
+        Ok(query) => query,
+        Err(refused) => return send_bad_request(&refused.detail, Some(refused.cause)),
+    };
+    let found: Vec<serde_json::Value> = documents
+        .into_iter()
+        .filter(|(id, doc)| query.asks_for(id, doc))
+        .map(|(_, doc)| doc)
+        .collect();
+    SbiResponse::with_status(200).with_body(
+        serde_json::Value::Array(found).to_string(),
+        "application/json",
+    )
 }
 
 /// #2260: serialises the 1:1 check and the write of a UE ID mapping
@@ -4753,10 +4838,9 @@ fn application_dataset_required(collection: &str) -> &'static [&'static str] {
 ///
 /// All six share the same document shape — a collection of AF-provisioned
 /// documents addressed by an id — so they share one handler; only the mandatory
-/// members differ, and those come from [`application_dataset_required`]. The
-/// collection GET returns every document, which is what an NEF or PCF reading
-/// the dataset expects.
+/// members differ, and those come from [`application_dataset_required`].
 fn handle_application_dataset(
+    set: DataSet,
     collection: &str,
     doc_id: Option<&str>,
     method: &str,
@@ -4765,17 +4849,7 @@ fn handle_application_dataset(
     let ds = data_store::store();
     let store_key = format!("app-{collection}");
     match (doc_id, method) {
-        (None, "GET") => {
-            let list: Vec<serde_json::Value> = ds
-                .doc_list(&store_key)
-                .into_iter()
-                .map(|(_, v)| v)
-                .collect();
-            SbiResponse::with_status(200).with_body(
-                serde_json::Value::Array(list).to_string(),
-                "application/json",
-            )
-        }
+        (None, "GET") => read_collection(set, ds.doc_list(&store_key), request),
         (Some(id), "GET") => match ds.doc_get(&store_key, id) {
             Some(doc) => {
                 SbiResponse::with_status(200).with_body(doc.to_string(), "application/json")
@@ -4799,8 +4873,14 @@ fn handle_application_dataset(
                 }
             }
             let path = format!("/nudr-dr/v2/application-data/{collection}/{id}");
+            let _in_order = change_in_order();
+            let old = ds.doc_get(&store_key, id);
             let created = ds.doc_put(&store_key, id, body.clone());
-            notify_application_data_change(&path, id, false);
+            let change = DocChange {
+                old: old.as_ref(),
+                new: Some(&body),
+            };
+            notify_application_data_change(set, id, &path, change);
             if created {
                 SbiResponse::with_status(201)
                     .with_header("Location", path)
@@ -4813,20 +4893,31 @@ fn handle_application_dataset(
             let what = format!("{collection} not found");
             let absent = Absent::NotFound(what.as_str(), "DATA_NOT_FOUND");
             let at = DocRef::Doc(&store_key, id);
+            let _in_order = change_in_order();
+            let old = ds.doc_get(&store_key, id);
             let done = match patch_stored(at, request, absent, NO_REPORT) {
                 Ok(done) => done,
                 Err(resp) => return *resp,
             };
             if done.changed {
                 let path = format!("/nudr-dr/v2/application-data/{collection}/{id}");
-                notify_application_data_change(&path, id, false);
+                let change = DocChange {
+                    old: old.as_ref(),
+                    new: Some(&done.doc),
+                };
+                notify_application_data_change(set, id, &path, change);
             }
             SbiResponse::with_status(200).with_body(done.doc.to_string(), "application/json")
         }
         (Some(id), "DELETE") => {
-            if ds.doc_remove(&store_key, id).is_some() {
+            let _in_order = change_in_order();
+            if let Some(old) = ds.doc_remove(&store_key, id) {
                 let path = format!("/nudr-dr/v2/application-data/{collection}/{id}");
-                notify_application_data_change(&path, id, true);
+                let change = DocChange {
+                    old: Some(&old),
+                    new: None,
+                };
+                notify_application_data_change(set, id, &path, change);
                 SbiResponse::with_status(204)
             } else {
                 send_not_found(&format!("{collection} not found"), Some("DATA_NOT_FOUND"))
@@ -9986,23 +10077,45 @@ udr:
         let (udr, client, _listener, _cb, _rx) = start_udr_and_listener().await;
         // Spec spellings (TS 29.519 §5.6): the issue's informal "af-qos-data" /
         // "eas-deployment-data" do not appear in the OpenAPI.
-        let datasets: [(&str, &str, serde_json::Value); 6] = [
+        let datasets: [(&str, &str, serde_json::Value, &str); 6] = [
             (
                 "bdtPolicyData",
                 "bdt-1",
                 json!({"bdtRefId": "bdt-1", "aspId": "asp-1"}),
+                "bdt-policy-ids=bdt-1",
             ),
             (
                 "iptvConfigData",
                 "cfg-1",
                 json!({"afAppId": "app-1", "multiAccCtrls": {}, "supi": "imsi-1"}),
+                "config-ids=cfg-1",
             ),
-            ("serviceParamData", "svc-1", json!({"afAppId": "app-1"})),
-            ("am-influence-data", "ami-1", json!({"afAppId": "app-1"})),
-            ("af-qos-data-sets", "qos-1", json!({"afQosDataId": "qos-1"})),
-            ("eas-deploy-data", "eas-1", json!({"dnn": "internet"})),
+            (
+                "serviceParamData",
+                "svc-1",
+                json!({"afAppId": "app-1"}),
+                "service-param-ids=svc-1",
+            ),
+            (
+                "am-influence-data",
+                "ami-1",
+                json!({"afAppId": "app-1"}),
+                "am-influence-ids=ami-1",
+            ),
+            (
+                "af-qos-data-sets",
+                "qos-1",
+                json!({"afQosDataId": "qos-1"}),
+                "data-set-ids=qos-1",
+            ),
+            (
+                "eas-deploy-data",
+                "eas-1",
+                json!({"dnn": "eas-1"}),
+                "dnn=eas-1",
+            ),
         ];
-        for (collection, id, doc) in datasets {
+        for (collection, id, doc, query) in datasets {
             let path = format!("/nudr-dr/v2/application-data/{collection}/{id}");
             let resp = client.get(&path).await.expect("GET before");
             assert_eq!(
@@ -10022,7 +10135,9 @@ udr:
             assert_eq!(json_of(&resp), doc, "{collection} round-trip");
 
             let resp = client
-                .get(&format!("/nudr-dr/v2/application-data/{collection}"))
+                .get(&format!(
+                    "/nudr-dr/v2/application-data/{collection}?{query}"
+                ))
                 .await
                 .expect("GET collection");
             assert_eq!(resp.status, 200);
@@ -10044,6 +10159,467 @@ udr:
             .expect("PUT iptv without multiAccCtrls");
         assert_eq!(resp.status, 400);
         udr.stop().await.expect("stop");
+    }
+
+    /// The notifications that have arrived for `res_uri`'s, by callback path.
+    async fn told_within(
+        rx: &mut mpsc::UnboundedReceiver<(String, String)>,
+        wait: Duration,
+    ) -> Vec<(String, serde_json::Value)> {
+        let mut told = Vec::new();
+        while let Ok(Some((path, body))) = tokio::time::timeout(wait, rx.recv()).await {
+            told.push((path, serde_json::from_str(&body).expect("JSON")));
+        }
+        told
+    }
+
+    /// #2967, #2968 (TS 29.519 §6.4.2.11, §6.4.2.12): a subscription for one type of
+    /// application data is told of that type only, with the document in the member of the
+    /// type and its `notifId`; a deletion is told with `resUri` alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_type_of_application_data_is_told_as_what_it_is_2967_2968() {
+        let (udr, client, listener, cb, mut rx) = start_udr_and_listener().await;
+        let supi = "imsi-001010000002967";
+        let base = "/nudr-dr/v2/application-data";
+        let types = [
+            (
+                "PFD",
+                "pfds",
+                "pfdData",
+                json!({"applicationId": "app-2967", "pfds": [{"pfdId": "p1"}]}),
+            ),
+            (
+                "BDT",
+                "bdtPolicyData",
+                "bdtPolicyData",
+                json!({"bdtRefId": "b", "supi": supi}),
+            ),
+            (
+                "IPTV",
+                "iptvConfigData",
+                "iptvConfigData",
+                json!({"afAppId": "a", "multiAccCtrls": {}, "supi": supi}),
+            ),
+            (
+                "SVC_PARAM",
+                "serviceParamData",
+                "serParamData",
+                json!({"appId": "a", "supi": supi}),
+            ),
+            (
+                "AM",
+                "am-influence-data",
+                "amInfluData",
+                json!({"thruReq": true, "supi": supi}),
+            ),
+            (
+                "REQ_QOS",
+                "af-qos-data-sets",
+                "afReqQosData",
+                json!({"qosReference": "q", "supi": supi}),
+            ),
+        ];
+        let mut subs = Vec::new();
+        for (ind, ..) in &types {
+            let mut filter = json!({ "dataInd": ind });
+            match *ind {
+                "PFD" => filter["appIds"] = json!(["app-2967"]),
+                _ => filter["supis"] = json!([supi]),
+            }
+            let body = json!({
+                "notificationUri": format!("http://127.0.0.1:{cb}/cb/{ind}"),
+                "notifId": format!("n-{ind}"),
+                "dataFilters": [filter],
+            });
+            let resp = client
+                .post_json(&format!("{base}/subs-to-notify"), &body)
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 201);
+            subs.push(resp.http.get_header("Location").unwrap().clone());
+        }
+        for (ind, collection, member, doc) in types {
+            let uri = format!("{base}/{collection}/app-2967");
+            let mut changed = doc.clone();
+            changed["suppFeat"] = json!("1");
+            for (put, status) in [(&doc, 201), (&changed, 200)] {
+                assert_eq!(
+                    client.put_json(&uri, put).await.unwrap().status,
+                    status,
+                    "{ind}"
+                );
+                let (path, told) = recv_notification(&mut rx).await;
+                assert_eq!(path, format!("/cb/{ind}"));
+                let mut holds = put.clone();
+                if ind == "PFD" {
+                    // PfdChangeNotification has no suppFeat.
+                    holds.as_object_mut().unwrap().remove("suppFeat");
+                }
+                let whole = json!([{"resUri": uri, "notifId": format!("n-{ind}"), member: holds}]);
+                assert_eq!(told, whole, "{ind}");
+            }
+            if ind != "PFD" {
+                let patch = json!([{"op": "replace", "path": "/suppFeat", "value": "2"}]);
+                assert!(client.patch_json(&uri, &patch).await.unwrap().is_success());
+                let (_, told) = recv_notification(&mut rx).await;
+                assert_eq!(told[0][member]["suppFeat"], "2", "{ind}");
+            }
+            assert_eq!(client.delete(&uri).await.unwrap().status, 204);
+            let (path, told) = recv_notification(&mut rx).await;
+            assert_eq!(
+                (path, told),
+                (format!("/cb/{ind}"), json!([{"resUri": uri}]))
+            );
+        }
+        assert_eq!(told_within(&mut rx, Duration::from_millis(300)).await, []);
+        for sub in subs {
+            client.delete(&sub).await.unwrap();
+        }
+        udr.stop().await.unwrap();
+        listener.stop().await.unwrap();
+    }
+
+    /// #2967: a DNN filter and a SUPI filter leave out a change that does not match. A
+    /// document that no longer matches is told as gone, without what it holds now.
+    /// (Without filters: `members_are_joined_by_and_filters_by_or_2967`.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_filter_leaves_out_what_was_not_asked_for_2967() {
+        let (udr, client, listener, cb, mut rx) = start_udr_and_listener().await;
+        let base = "/nudr-dr/v2/application-data";
+        let mut subs = Vec::new();
+        for (name, filters) in [
+            ("dnn", json!([{"dataInd": "SVC_PARAM", "dnns": ["d-2967"]}])),
+            (
+                "supi",
+                json!([{"dataInd": "SVC_PARAM", "supis": ["imsi-29670"]}]),
+            ),
+        ] {
+            let body = json!({
+                "notificationUri": format!("http://127.0.0.1:{cb}/{name}"),
+                "dataFilters": filters,
+            });
+            let resp = client
+                .post_json(&format!("{base}/subs-to-notify"), &body)
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 201);
+            subs.push(resp.http.get_header("Location").unwrap().clone());
+        }
+        let uri = format!("{base}/serviceParamData/f-2967");
+        let by_path = |told: Vec<(String, serde_json::Value)>| {
+            let mut told: Vec<_> = told
+                .into_iter()
+                .map(|(path, n)| (path, n[0].get("serParamData").cloned()))
+                .collect();
+            told.sort_by(|a, b| a.0.cmp(&b.0));
+            told
+        };
+        let to = |name: &str, doc: Option<&serde_json::Value>| (format!("/{name}"), doc.cloned());
+        let a = json!({"dnn": "d-2967", "supi": "imsi-29671"});
+        let b = json!({"dnn": "other", "supi": "imsi-29670"});
+        for (doc, wanted) in [
+            (&a, vec![to("dnn", Some(&a))]),
+            (&b, vec![to("dnn", None), to("supi", Some(&b))]),
+        ] {
+            client.put_json(&uri, doc).await.unwrap();
+            let told = told_within(&mut rx, Duration::from_millis(500)).await;
+            assert_eq!(by_path(told), wanted);
+        }
+        // It is not the DNN subscription's any more, so its end is not told there.
+        client.delete(&uri).await.unwrap();
+        let told = told_within(&mut rx, Duration::from_millis(500)).await;
+        assert_eq!(by_path(told), [to("supi", None)]);
+        for (collection, doc) in [
+            ("influenceData", json!({"afAppId": "a", "dnn": "d-2967"})),
+            ("eas-deploy-data", json!({"dnn": "d-2967"})),
+        ] {
+            let uri = format!("{base}/{collection}/f-2967");
+            client.put_json(&uri, &doc).await.unwrap();
+            client.delete(&uri).await.unwrap();
+        }
+        let told = told_within(&mut rx, Duration::from_millis(500)).await;
+        assert_eq!(by_path(told), []);
+        for sub in subs {
+            client.delete(&sub).await.unwrap();
+        }
+        udr.stop().await.unwrap();
+        listener.stop().await.unwrap();
+    }
+
+    /// #2967: filters that cannot be applied are refused, at the Subscribe and at the
+    /// update, which leaves the subscription as it was.
+    #[tokio::test]
+    async fn a_filter_that_cannot_be_applied_is_refused_2967() {
+        let base = "/nudr-dr/v2/application-data/subs-to-notify";
+        let cb = "http://pcf-2967.example/cb";
+        let send = |method: &'static str, uri: String, body: serde_json::Value| async move {
+            udr_sbi_route(as_nf_1861(method, &uri, Some(body), Some(PCF_A_1861))).await
+        };
+        let good = json!({"notificationUri": cb, "dataFilters": [{"dataInd": "PFD"}]});
+        let made = send("POST", base.to_string(), good.clone()).await;
+        assert_eq!(made.status, 201);
+        let one = made.http.get_header("Location").unwrap().clone();
+        for (filters, cause) in [
+            (json!([{"dnns": ["internet"]}]), "MANDATORY_IE_MISSING"),
+            (json!([{"dataInd": "SOMETHING"}]), "MANDATORY_IE_INCORRECT"),
+            (json!([]), "OPTIONAL_IE_INCORRECT"),
+            (
+                json!([{"dataInd": "AM", "snssais": [{"sst": "1"}]}]),
+                "OPTIONAL_IE_INCORRECT",
+            ),
+        ] {
+            let body = json!({"notificationUri": cb, "dataFilters": filters});
+            for (method, uri) in [("POST", base.to_string()), ("PUT", one.clone())] {
+                let resp = send(method, uri, body.clone()).await;
+                assert_eq!(resp.status, 400, "{method} {body}");
+                assert_eq!(json_of(&resp)["cause"], cause, "{method} {body}");
+            }
+        }
+        let ds = data_store::store();
+        let held = ds.subs_matching(SubKind::AppData, |s| s.notify_uri == cb);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].body, good);
+        ds.sub_remove(&held[0].id);
+    }
+
+    /// #2969 (TS 29.504 §5.2.2.6.2): in every subscription tree an expiry that is past or
+    /// no date is refused at the Subscribe and at the update, and an expired subscription
+    /// is not found any more, not told, and removed without a request too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_kind_of_subscription_ends_at_its_expiry_2969() {
+        let (udr, client, listener, port, mut rx) = start_udr_and_listener().await;
+        let ue = "imsi-001010000002969";
+        let cb = format!("http://127.0.0.1:{port}/cb-2969");
+        let policy = format!("/nudr-dr/v2/policy-data/ues/{ue}/am-data");
+        let exposure = format!("/nudr-dr/v2/exposure-data/{ue}/access-and-mobility-data");
+        let influence = "/nudr-dr/v2/application-data/influenceData/i-2969".to_string();
+        let iptv = "/nudr-dr/v2/application-data/iptvConfigData/i-2969".to_string();
+        let pp = format!("/nudr-dr/v2/subscription-data/{ue}/pp-data");
+        // (collection, body, the resource whose change it is told of)
+        let trees = [
+            (
+                "/nudr-dr/v2/policy-data/subs-to-notify",
+                json!({"notificationUri": cb, "monitoredResourceUris": [policy]}),
+                Some((policy, json!({"subscCats": ["a"]}))),
+            ),
+            (
+                "/nudr-dr/v2/exposure-data/subs-to-notify",
+                json!({"notificationUri": cb, "monitoredResourceUris": [exposure]}),
+                Some((exposure, json!({"timeZone": "+01:00"}))),
+            ),
+            (
+                "/nudr-dr/v2/application-data/influenceData/subs-to-notify",
+                json!({"notificationUri": cb, "supis": [ue]}),
+                Some((influence, json!({"afAppId": "a", "supi": ue}))),
+            ),
+            (
+                "/nudr-dr/v2/application-data/subs-to-notify",
+                json!({"notificationUri": cb, "dataFilters": [{"dataInd": "IPTV", "supis": [ue]}]}),
+                Some((
+                    iptv,
+                    json!({"afAppId": "a", "multiAccCtrls": {}, "supi": ue}),
+                )),
+            ),
+            (
+                "/nudr-dr/v2/subscription-data/subs-to-notify",
+                json!({"ueId": ue, "callbackReference": cb, "monitoredResourceUris": [pp]}),
+                Some((pp, json!({"communicationCharacteristics": {}}))),
+            ),
+            (
+                "/nudr-group-id-map/v1/nf-group-ids/subscriptions",
+                json!({"notificationUri": cb, "nfType": "UDM", "nfGroupId": "g"}),
+                None,
+            ),
+        ];
+        let ds = data_store::store();
+        let with = |body: &serde_json::Value, expiry: serde_json::Value| {
+            let mut body = body.clone();
+            body["expiry"] = expiry;
+            body
+        };
+        let (past, future) = (json!("2020-01-01T00:00:00Z"), json!("2999-01-01T00:00:00Z"));
+        for (collection, body, resource) in trees {
+            let resp = client
+                .post_json(collection, &with(&body, future.clone()))
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 201, "{collection}");
+            assert_eq!(json_of(&resp)["expiry"], future, "{collection}: confirmed");
+            let sub = resp.http.get_header("Location").unwrap().clone();
+            let id = sub.rsplit('/').next().unwrap();
+            for bad in [past.clone(), json!("tomorrow"), json!(5), json!(null)] {
+                let resp = client
+                    .post_json(collection, &with(&body, bad.clone()))
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status, 400, "POST {collection} {bad}");
+                let resp = if collection.contains("subscription-data") {
+                    let patch = json!([{"op": "replace", "path": "/expiry", "value": bad}]);
+                    client.patch_json(&sub, &patch).await.unwrap()
+                } else {
+                    client
+                        .put_json(&sub, &with(&body, bad.clone()))
+                        .await
+                        .unwrap()
+                };
+                assert_eq!(resp.status, 400, "update {collection} {bad}");
+                assert_eq!(ds.sub_get(id).unwrap().body["expiry"], future);
+            }
+            if let Some((uri, doc)) = &resource {
+                assert!(
+                    client.put_json(uri, doc).await.unwrap().is_success(),
+                    "{uri}"
+                );
+                assert_eq!(
+                    recv_notification(&mut rx).await.0,
+                    "/cb-2969",
+                    "{collection}"
+                );
+            }
+
+            let expire = || ds.sub_set_body(id, with(&body, past.clone()), None);
+            assert!(expire());
+            if let Some((uri, doc)) = &resource {
+                let mut doc = doc.clone();
+                doc["afAppId"] = json!("b");
+                assert!(client.put_json(uri, &doc).await.unwrap().is_success());
+                let told = told_within(&mut rx, Duration::from_millis(300)).await;
+                assert_eq!(told, [], "{collection}: told after its expiry");
+            }
+            assert_eq!(
+                client.delete(&sub).await.unwrap().status,
+                404,
+                "{collection}"
+            );
+            assert!(ds.sub_get(id).is_none(), "{collection}");
+
+            let resp = client
+                .post_json(collection, &with(&body, future.clone()))
+                .await
+                .unwrap();
+            let sub = resp.http.get_header("Location").unwrap().clone();
+            let id = sub.rsplit('/').next().unwrap();
+            remove_expired_subscriptions(data_store::now_epoch());
+            assert!(ds.sub_get(id).is_some(), "{collection}: not expired");
+            assert!(ds.sub_set_body(id, with(&body, past.clone()), None));
+            remove_expired_subscriptions(data_store::now_epoch());
+            assert!(
+                ds.sub_get(id).is_none(),
+                "{collection}: stays after its expiry"
+            );
+        }
+        udr.stop().await.unwrap();
+        listener.stop().await.unwrap();
+    }
+
+    /// #2970: over the wire, a filter for one UE, slice or group leaves out the entry of
+    /// another in every collection, and a parameter the UDR does not know is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_collection_answers_what_the_query_asks_for_2970() {
+        let (udr, client, listener, _cb, _rx) = start_udr_and_listener().await;
+        let slices = |sst: u8| format!("%5B%7B%22sst%22%3A{sst}%2C%22sd%22%3A%22002970%22%7D%5D");
+        for (collection, slice, group, slice_param, group_param, ue_param) in [
+            (
+                "influenceData",
+                "snssai",
+                "interGroupId",
+                "snssais",
+                "internal-Group-Ids",
+                "supis",
+            ),
+            (
+                "iptvConfigData",
+                "snssai",
+                "interGroupId",
+                "snssais",
+                "inter-group-ids",
+                "supis",
+            ),
+            (
+                "serviceParamData",
+                "snssai",
+                "interGroupId",
+                "snssais",
+                "internal-group-ids",
+                "supis",
+            ),
+            (
+                "am-influence-data",
+                "",
+                "interGroupId",
+                "snssais",
+                "internal-group-ids",
+                "supis",
+            ),
+            (
+                "af-qos-data-sets",
+                "sliceInfo",
+                "interGroupId",
+                "snssais",
+                "int-group-ids",
+                "supis",
+            ),
+            (
+                "bdtPolicyData",
+                "",
+                "interGroupId",
+                "",
+                "internal-group-ids",
+                "supis",
+            ),
+            (
+                "eas-deploy-data",
+                "snssai",
+                "internalGroupId",
+                "",
+                "internal-group-id",
+                "",
+            ),
+        ] {
+            let base = format!("/nudr-dr/v2/application-data/{collection}");
+            let document = |n: u8| {
+                let mut doc = json!({
+                    "afAppId": "a", "multiAccCtrls": {}, "bdtRefId": "b", "n": n,
+                    "supi": format!("imsi-2970{n}"),
+                });
+                doc[group] = json!(format!("g-2970-{n}"));
+                let nssai = json!({"sst": n, "sd": "002970"});
+                match slice {
+                    "" => doc["dnnSnssaiInfos"] = json!([{ "snssai": nssai }]),
+                    member => doc[member] = nssai,
+                }
+                doc
+            };
+            for n in [1, 2] {
+                let resp = client
+                    .put_json(&format!("{base}/e-2970-{n}"), &document(n))
+                    .await;
+                assert_eq!(resp.unwrap().status, 201);
+            }
+            let mut queries = vec![format!("{group_param}=g-2970-1")];
+            if !ue_param.is_empty() {
+                queries.push(format!("{ue_param}=imsi-29701,imsi-29709"));
+            }
+            if !slice_param.is_empty() {
+                queries.push(format!("{slice_param}={}", slices(1)));
+            }
+            for query in queries {
+                let resp = client.get(&format!("{base}?{query}")).await.unwrap();
+                assert_eq!(resp.status, 200, "{collection}?{query}");
+                assert_eq!(json_of(&resp), json!([document(1)]), "{collection}?{query}");
+            }
+            let resp = client
+                .get(&format!("{base}?{group_param}=g-2970-1&ue=1"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 400, "{collection}");
+            assert_eq!(json_of(&resp)["cause"], "INVALID_QUERY_PARAM");
+            for n in [1, 2] {
+                client.delete(&format!("{base}/e-2970-{n}")).await.unwrap();
+            }
+        }
+        udr.stop().await.unwrap();
+        listener.stop().await.unwrap();
     }
 
     /// #2260: the Ranging/SL UE ID mappings (TS 29.519 §6.2.26, §6.2.27): an
@@ -11307,7 +11883,7 @@ udr:
     ///
     /// REVERT-VERIFIED: with `check_subscription_data_member` not checking `expiry`,
     /// the past one is answered 204 ("a past expiry is refused"); with
-    /// `live_subscription_data_sub` not checking the expiry, the refresh of an
+    /// `sub_for_caller` not checking the expiry, the refresh of an
     /// expired subscription is answered 204 ("an expired leg answers 404").
     #[tokio::test]
     async fn a_leg_refresh_extends_it_and_a_gone_leg_answers_404_1836() {

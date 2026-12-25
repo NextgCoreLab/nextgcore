@@ -4,10 +4,12 @@
 //! UDR provides data repository services for subscriber data, policy data,
 //! and application data to other network functions like UDM and PCF.
 
+pub mod app_data;
 pub mod context;
 pub mod data_store;
 pub mod event;
 pub mod metrics;
+mod notify_queue;
 /// Non-serving legacy handler/state-machine path (udrd-09).
 ///
 /// `nudr_handler` (and the sibling `udr_sm`/`ue_sm`/`sess_sm` state machines)
