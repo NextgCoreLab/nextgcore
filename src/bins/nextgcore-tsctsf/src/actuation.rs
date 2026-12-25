@@ -552,6 +552,19 @@ fn ue_address_member(cfg: &TimeSyncExposureConfig) -> Option<(&'static str, Stri
     None
 }
 
+/// #3126: `notifUri` is a required URI (TS 29.514), so without a target there is
+/// no conformant body. An empty string is refused by a strict PCF.
+fn require_notif_uri(notif_uri: &str) -> Result<(), String> {
+    if notif_uri.trim().is_empty() {
+        return Err(
+            "TS 29.514 AppSessionContextReqData requires a notifUri and there is no \
+             notificationTargetAddr"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// The `AppSessionContext` body for a time-synchronization configuration
 /// (TS 29.514 §4.2.2, TS 23.502 §5.2.27).
 ///
@@ -563,6 +576,7 @@ pub fn build_time_sync_app_session(
     derived: &DerivedTsnManagement,
     notif_uri: &str,
 ) -> Result<serde_json::Value, String> {
+    require_notif_uri(notif_uri)?;
     let Some((member, value)) = ue_address_member(cfg) else {
         return Err(
             "TS 29.514 AppSessionContextReqData requires oneOf [ueIpv4, ueIpv6, ueMac] and this \
@@ -630,13 +644,15 @@ pub fn build_time_sync_app_session(
 
 /// The `AppSessionContext` body for a QoS/TSC assistance session.
 ///
-/// Unconditional, unlike the time-sync case: TS 23.502 §5.2.27.3.2 makes a UE
-/// address (or a GPSI/group id) a required input, so the `oneOf` member is always
-/// available for a session that passed `validate`.
+/// It needs a UE address, which a session named by GPSI or group does not have,
+/// and a notification target. The flows go into `medSubComps`, one for each flow
+/// description, and an application identifier into `afAppId` (#3125): without them
+/// the PCC rule of the PCF has no flows.
 pub fn build_qos_tsc_app_session(
     session: &QosTscSession,
     notif_uri: &str,
 ) -> Result<serde_json::Value, String> {
+    require_notif_uri(notif_uri)?;
     let mut asc = serde_json::Map::new();
     asc.insert("notifUri".to_string(), serde_json::json!(notif_uri));
     asc.insert("suppFeat".to_string(), serde_json::json!("0"));
@@ -659,6 +675,14 @@ pub fn build_qos_tsc_app_session(
         asc.insert("gpsi".to_string(), serde_json::json!(gpsi));
     }
 
+    if let Some(app) = session
+        .ext_app_id
+        .as_deref()
+        .filter(|a| !a.trim().is_empty())
+    {
+        asc.insert("afAppId".to_string(), serde_json::json!(app));
+    }
+
     // One media component carrying the TSC assistance information. `medCompN` is
     // the map key AND a required member of the value (TS 29.514 MediaComponent),
     // so it appears in both places rather than only in the key.
@@ -672,6 +696,18 @@ pub fn build_qos_tsc_app_session(
     }
     if let Some(br) = session.max_br_dl.as_deref() {
         med.insert("marBwDl".to_string(), serde_json::json!(br));
+    }
+    if !session.flow_descriptions.is_empty() {
+        let flows: serde_json::Map<String, serde_json::Value> = session
+            .flow_descriptions
+            .iter()
+            .zip(1u32..)
+            .map(|(flow, n)| {
+                let sub = serde_json::json!({ "fNum": n, "fDescs": [flow] });
+                (n.to_string(), sub)
+            })
+            .collect();
+        med.insert("medSubComps".to_string(), serde_json::Value::Object(flows));
     }
     if let Some(tscai) = derive_tscai(session) {
         for key in tscai_direction_keys(session) {
@@ -731,7 +767,7 @@ pub async fn policy_authorization_create(
 ) -> Option<String> {
     let (resource_id, body) = (resource_id.to_string(), body.clone());
     crate::spawn_detached(async move {
-        let app_session_id = create_once(&resource_id, &body).await?;
+        let app_session_id = create_once(&resource_id, &body).await.ok()?;
         if still_held(&resource_id) {
             return Some(app_session_id);
         }
@@ -746,29 +782,52 @@ pub async fn policy_authorization_create(
     .unwrap_or(None)
 }
 
-async fn create_once(resource_id: &str, body: &serde_json::Value) -> Option<String> {
-    let pcf = resolve_pcf_endpoint().await?;
+/// #3124: why the PCF does not have what an update asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotAuthorised {
+    /// The PCF answered with an error.
+    Refused { status: u16, cause: Option<String> },
+    /// No PCF is known, or it did not answer.
+    Unreachable,
+}
+
+impl NotAuthorised {
+    fn from_response(resp: &nextgcore_sbi::message::SbiResponse) -> Self {
+        let problem = resp
+            .http
+            .content
+            .as_deref()
+            .and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok());
+        Self::Refused {
+            status: resp.status,
+            cause: problem
+                .and_then(|p| p.get("cause").and_then(|c| c.as_str()).map(str::to_string)),
+        }
+    }
+}
+
+async fn create_once(resource_id: &str, body: &serde_json::Value) -> Result<String, NotAuthorised> {
+    let pcf = resolve_pcf_endpoint()
+        .await
+        .ok_or(NotAuthorised::Unreachable)?;
     let client = pcf_client(&pcf);
-    let resp = match client
+    let resp = client
         .post_json("/npcf-policyauthorization/v1/app-sessions", body)
         .await
-    {
-        Ok(r) => r,
-        Err(e) => {
+        .map_err(|e| {
             log::warn!(
                 "Npcf_PolicyAuthorization_Create to {}:{} failed: {e}",
                 pcf.host,
                 pcf.port
             );
-            return None;
-        }
-    };
+            NotAuthorised::Unreachable
+        })?;
     if resp.status != 201 {
         log::warn!(
             "Npcf_PolicyAuthorization_Create for {resource_id} returned status {} (expected 201)",
             resp.status
         );
-        return None;
+        return Err(NotAuthorised::from_response(&resp));
     }
     // The appSessionId is the last path segment of Location. Taken from the header
     // rather than from the body: TS 29.514 makes Location the authoritative
@@ -777,12 +836,163 @@ async fn create_once(resource_id: &str, body: &serde_json::Value) -> Option<Stri
         .http
         .get_header("Location")
         .and_then(|l| l.rsplit('/').next())
-        .map(str::to_string)?;
+        .map(str::to_string)
+        .ok_or_else(|| {
+            log::warn!("Npcf_PolicyAuthorization_Create for {resource_id}: 201 without Location");
+            NotAuthorised::from_response(&resp)
+        })?;
     if let Ok(mut m) = app_sessions().lock() {
         m.insert(resource_id.to_string(), app_session_id.clone());
     }
     log::info!("Npcf_PolicyAuthorization_Create for {resource_id}: appSessionId={app_session_id}");
-    Some(app_session_id)
+    Ok(app_session_id)
+}
+
+/// The members of `AppSessionContextReqData` that are also in
+/// `AppSessionContextUpdateData` (TS 29.514), of those this build sends. The
+/// others, such as the UE address, are fixed for the life of an app session.
+const UPDATABLE: [&str; 7] = [
+    "afAppId",
+    "medComponents",
+    "tsnBridgeManCont",
+    "tsnPortManContDstt",
+    "tsnPortManContNwtts",
+    "tscNotifUri",
+    "tscNotifCorreId",
+];
+
+/// The members an update may remove with null, of those this build sends.
+/// `parent` is the member they are in.
+fn removable(parent: &str, name: &str) -> bool {
+    parent == "medSubComps"
+        || matches!(
+            name,
+            "qosReference" | "marBwUl" | "marBwDl" | "tscaiInputUl" | "tscaiInputDl"
+        )
+}
+
+/// `after` with a null for each member that only `before` has (RFC 7396, where
+/// an absent member stays as it is). `None` when a member is gone that
+/// TS 29.514 does not let an update remove.
+fn with_removals(
+    parent: &str,
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let (Some(old), Some(new)) = (before.as_object(), after.as_object()) else {
+        return Some(after.clone());
+    };
+    let mut merged = serde_json::Map::new();
+    for (name, value) in new {
+        let value = match old.get(name) {
+            Some(was) => with_removals(name, was, value)?,
+            None => value.clone(),
+        };
+        merged.insert(name.clone(), value);
+    }
+    for name in old.keys().filter(|name| !new.contains_key(*name)) {
+        if !removable(parent, name) {
+            return None;
+        }
+        merged.insert(name.clone(), serde_json::Value::Null);
+    }
+    Some(serde_json::Value::Object(merged))
+}
+
+/// The PATCH body that takes an app session made from `before` to `after`
+/// (`AppSessionContextUpdateDataPatch`). `None` when no update can do that and
+/// the app session has to be made anew. It has every member, not only the changed
+/// ones: after an update whose answer was lost, the PCF may not hold `before`.
+fn update_body(before: &serde_json::Value, after: &serde_json::Value) -> Option<serde_json::Value> {
+    let split = |body: &serde_json::Value| {
+        let all = body.get("ascReqData")?.as_object()?.clone();
+        let (update, fixed): (serde_json::Map<_, _>, serde_json::Map<_, _>) = all
+            .into_iter()
+            .partition(|(name, _)| UPDATABLE.contains(&name.as_str()));
+        Some((serde_json::Value::Object(update), fixed))
+    };
+    let ((before, was), (after, is)) = (split(before)?, split(after)?);
+    if was != is {
+        return None;
+    }
+    Some(serde_json::json!({ "ascReqData": with_removals("", &before, &after)? }))
+}
+
+/// #3124: take the PCF from `before` to `after`, the bodies of the resource
+/// before and after an update (TS 23.502 §4.15.6.6a step 3b). An `Err` body is
+/// the reason why there is nothing to authorise.
+///
+/// Npcf_PolicyAuthorization_Update for the recorded app session, or a Create
+/// when there is none, when the PCF does not know it any more, or when an update
+/// cannot make the change. An app session that is replaced is deleted after the
+/// new one is there. On an error the PCF keeps what it had. The caller holds the
+/// update lock of the resource and runs on a task of its own.
+pub async fn policy_authorization_update(
+    resource_id: &str,
+    before: Result<serde_json::Value, String>,
+    after: Result<serde_json::Value, String>,
+) -> Result<(), NotAuthorised> {
+    let after = match after {
+        Ok(after) => after,
+        Err(reason) => {
+            log::warn!("not actuating {resource_id}: {reason}");
+            if app_session_for(resource_id).is_some() {
+                delete_with_retry(resource_id.to_string()).await;
+            }
+            return Ok(());
+        }
+    };
+    let Some(app_session_id) = app_session_for(resource_id) else {
+        return create_once(resource_id, &after).await.map(|_| ());
+    };
+    let patch = before.ok().and_then(|before| update_body(&before, &after));
+    if let Some(patch) = patch {
+        match update_once(resource_id, &app_session_id, &patch).await {
+            Err(NotAuthorised::Refused { status: 404, .. }) => {
+                return create_once(resource_id, &after).await.map(|_| ());
+            }
+            answer => return answer,
+        }
+    }
+    create_once(resource_id, &after).await?;
+    // Under a key of its own, so that the delete and its retries find it.
+    let replaced = format!("{resource_id}:replaced:{app_session_id}");
+    if let Ok(mut m) = app_sessions().lock() {
+        m.insert(replaced.clone(), app_session_id);
+    }
+    delete_with_retry(replaced).await;
+    Ok(())
+}
+
+/// One Npcf_PolicyAuthorization_Update (TS 29.514 §4.2.3).
+async fn update_once(
+    resource_id: &str,
+    app_session_id: &str,
+    patch: &serde_json::Value,
+) -> Result<(), NotAuthorised> {
+    let pcf = resolve_pcf_endpoint()
+        .await
+        .ok_or(NotAuthorised::Unreachable)?;
+    let request = nextgcore_sbi::message::SbiRequest::patch(format!(
+        "/npcf-policyauthorization/v1/app-sessions/{app_session_id}"
+    ))
+    .with_body(patch.to_string(), "application/merge-patch+json");
+    let resp = pcf_client(&pcf).send_request(request).await.map_err(|e| {
+        log::warn!("Npcf_PolicyAuthorization_Update for {resource_id} failed: {e}");
+        NotAuthorised::Unreachable
+    })?;
+    if !(200..300).contains(&resp.status) {
+        log::warn!(
+            "Npcf_PolicyAuthorization_Update for {resource_id} returned status {}",
+            resp.status
+        );
+        return Err(NotAuthorised::from_response(&resp));
+    }
+    log::info!(
+        "Npcf_PolicyAuthorization_Update for {resource_id}: status={}",
+        resp.status
+    );
+    Ok(())
 }
 
 /// How one `Npcf_PolicyAuthorization_Delete` attempt ended.

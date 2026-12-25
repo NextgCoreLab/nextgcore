@@ -45,6 +45,13 @@
 //!     # The SenEs that may set up a SEN2 session (docs/sen2-v0.md §3.3); any
 //!     # other gets 403 SENE_NOT_ALLOWED. Absent: every seneId may.
 //!     sene_ids: [gnb-1, gnb-2]
+//!     # Whose each seneId is: the access token's subject, or an identity of
+//!     # the client certificate (NF instance id, URI SAN or DNS SAN). Another
+//!     # caller, and a seneId not named here, gets 403 SENE_NOT_ALLOWED.
+//!     # Required under the production SBI profile.
+//!     sene_identities:
+//!       gnb-1: 7a0c2f6e-0000-4000-8000-000000000001
+//!       gnb-2: 7a0c2f6e-0000-4000-8000-000000000002
 //!     # The demo's SEN2 capture (nextgsim#469 plan l.194), used only while
 //!     # demo d442a-senf-tracking is built and on; otherwise ignored with a
 //!     # WARN. One JSON line per accepted request and its answer, at most two
@@ -56,8 +63,11 @@
 //!   # it, S-P reports carry the tracked objects; without it they carry none.
 //!   # Required while demo d442a-senf-tracking is active; a malformed value
 //!   # fails start-up.
+//!   # `height` is above the WGS-84 ellipsoid. `geoid_height` is how far mean
+//!   # sea level lies above it there: an `altitudeRange` is above sea level,
+//!   # and is refused with 400 without it.
 //!   tracking:
-//!     origin: {lat: 37.5665, lon: 126.978, height: 0.0}
+//!     origin: {lat: 37.5665, lon: 126.978, height: 0.0, geoid_height: 23.5}
 //! ```
 
 use anyhow::{Context, Result};
@@ -307,9 +317,10 @@ fn tracking_mode() -> Result<tracking::TrackingMode> {
     Ok(tracking::TrackingMode::Honest)
 }
 
-/// nextgsim#469 C5: SenE selection is senfd's (TS 23.137 §5.2.2, dynamic);
-/// the d442a demo's `static-selection` mode, its control arm, keeps every SenE
-/// active instead.
+/// SenE selection (TS 23.137 §5.2.2): by the requested areas and the tracked
+/// objects (#3100). The d442a demo, and d442s which needs it, selects by the
+/// tracked objects only (nextgsim#469 C5); its `static-selection` mode, the
+/// control arm, keeps every SenE active instead.
 fn selection_mode() -> selection::Mode {
     #[cfg(feature = "demo-d442a-senf-tracking")]
     let demo = nextgcore_demo::active_mode(sensing_demo::DEMO_KEY);
@@ -325,8 +336,9 @@ fn selection_mode() -> selection::Mode {
 /// The selection for the d442a demo's senfd mode (`None`: the demo is off).
 fn selection_mode_for(demo_mode: Option<&str>) -> selection::Mode {
     match demo_mode {
+        None => selection::Mode::Coverage,
         Some("static-selection") => selection::Mode::Static,
-        _ => selection::Mode::Dynamic,
+        Some(_) => selection::Mode::Dynamic,
     }
 }
 
@@ -398,7 +410,17 @@ async fn main() -> Result<()> {
             origin.lon_deg,
             origin.height_m
         );
-        nsenf = nsenf.with_sensing(tracking.clone(), origin);
+        let geoid = geo::GeoOrigin::geoid_height_from_config(&config_root)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        if geoid.is_none() {
+            log::info!(
+                "Nsenf: an altitudeRange (above sea level) is refused (no \
+                 senf.tracking.origin.geoid_height)"
+            );
+        }
+        nsenf = nsenf
+            .with_sensing(tracking.clone(), origin)
+            .with_geoid_height(geoid);
     } else {
         log::info!("Nsenf: reports carry no objects (no senf.tracking.origin)");
     }
@@ -429,11 +451,23 @@ async fn main() -> Result<()> {
     // selection keeps it (TS 23.137 §5.2.2; every SenE until a track is
     // confirmed).
     let allowed = sen2::allow_list_from_root(&config_root).map_err(|e| anyhow::anyhow!(e))?;
+    let identities = sen2::identities_from_root(&config_root).map_err(|e| anyhow::anyhow!(e))?;
+    sen2::check_identities(
+        allowed.as_ref(),
+        identities.as_ref(),
+        nextgcore_sbi::security::SbiProfile::resolve()
+            == nextgcore_sbi::security::SbiProfile::Production,
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
+    if let Some(i) = &identities {
+        log::info!("SEN2: {} seneId(s) bound to an identity", i.len());
+    }
     match &allowed {
+        None if identities.is_some() => {}
         None => log::info!("SEN2: any seneId may set up (no senf.sen2.sene_ids)"),
         Some(a) => log::info!("SEN2: {} seneId(s) may set up", a.len()),
     }
-    let wanting = nsenf.clone();
+    let (wanting, covering) = (nsenf.clone(), nsenf.clone());
     // The SEN2 capture is the demo's: opened only while d442a is active.
     let capture = match capture::wanted(
         sen2::capture_path_from_root(&config_root).map_err(|e| anyhow::anyhow!(e))?,
@@ -452,6 +486,10 @@ async fn main() -> Result<()> {
             allowed,
             tracking.clone(),
         )
+        .with_identities(identities)
+        .with_covering(Arc::new(move |now_ms, senes| {
+            covering.covering(now_ms, senes)
+        }))
         .with_capture(capture)
         .with_selection_mode(selection_mode())
         .with_hints(hints)

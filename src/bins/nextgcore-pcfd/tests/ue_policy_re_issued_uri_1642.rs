@@ -40,7 +40,7 @@ async fn the_pcf_takes_a_re_issued_tokened_notification_uri_and_notifies_it_1642
     let base = format!("http://127.0.0.1:{}/namf-callback/v1/{supi}", addr.port());
     let token_less = format!("{base}/ue-policy-notify");
     let tokened = format!("{base}/ue-policy-notify/0123456789abcdef0123456789ab1642");
-    let assoc = ue_policy_add(supi, &token_less, "");
+    let assoc = ue_policy_add(supi, &token_less, "20000000");
     let path = format!(
         "/npcf-ue-policy-control/v1/policies/{}/update",
         assoc.pol_asso_id
@@ -63,10 +63,11 @@ async fn the_pcf_takes_a_re_issued_tokened_notification_uri_and_notifies_it_1642
         );
     }
 
-    // The PCF's next notification goes to the tokened URI.
+    // The PCF's next notification goes to the tokened URI: the request to end the
+    // association, which the AMF asked for (UEPolAssCh, #2859).
     let before = paths.lock().unwrap().len();
     let trigger = Req::post(path)
-        .with_json_body(&serde_json::json!({"triggers": ["UE_POLICY"]}))
+        .with_json_body(&serde_json::json!({"triggers": ["REQ_UE_POL_ASS_TERM"]}))
         .expect("json");
     let resp = handle_ue_policy_update(&assoc.pol_asso_id, &trigger).await;
     assert_eq!(resp.status, 200);
@@ -81,7 +82,7 @@ async fn the_pcf_takes_a_re_issued_tokened_notification_uri_and_notifies_it_1642
     .await
     .expect("a notification after the re-issue");
     let tokened_path = format!(
-        "{}/update",
+        "{}/terminate",
         &tokened[tokened.find("/namf-callback").unwrap()..]
     );
     assert_eq!(
@@ -93,7 +94,7 @@ async fn the_pcf_takes_a_re_issued_tokened_notification_uri_and_notifies_it_1642
             .lock()
             .unwrap()
             .iter()
-            .all(|p| !p.ends_with("/ue-policy-notify/update")),
+            .all(|p| !p.ends_with("/ue-policy-notify/terminate")),
         "nothing went to the token-less URI: {:?}",
         paths.lock().unwrap()
     );

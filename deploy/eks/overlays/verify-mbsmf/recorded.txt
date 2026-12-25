@@ -1,0 +1,52 @@
+# What peer.pl said about a real MB-SMF on loopback: CASE, `now` or `before` the fixes, and the
+# line. `now` is the MB-SMF of #3108. `before` is nextgcore 2bc7885bc, which does not know the option
+# that the case expiry starts it with, and ends; for n4mb, no-mb-upf and ingress it is 005047f16.
+# n4mb: the MB-SMF is real and the UPF is not. A small PFCP responder accepted the session without
+# an answer to the MBS IEs, and in a second run refused it with cause 73 and PDR 1; `now` was the
+# same. The UPF of the image has not been seen in this case yet.
+qos-flows now create=201 contexts=1
+qos-flows now area=000001 kind=MBS_SES_REQ transfer=0000010129001904028000021c00404c4b400000202dc6c00000010000071c00
+qos-flows before create=201 contexts=1
+qos-flows before area=000001 kind=MBS_SES_REQ transfer=0000010129000700020000091c00
+bad-service-info now five_qi=400/INVALID_MBS_SERVICE_INFO gbr=400/INVALID_MBS_SERVICE_INFO area=400/OPTIONAL_IE_INCORRECT contexts=0
+bad-service-info now after=201/none contexts=1
+bad-service-info before five_qi=201/none gbr=400/CREATION_FAILED area=400/CREATION_FAILED contexts=1
+bad-service-info before after=400/CREATION_FAILED contexts=1
+own-events now released=b status=204 a=none b=BROADCAST_DELIVERY_STATUS:TERMINATED
+own-events now released=a status=204 a=BROADCAST_DELIVERY_STATUS:TERMINATED b=BROADCAST_DELIVERY_STATUS:TERMINATED
+own-events now no_session=400/MANDATORY_IE_MISSING no_context_session=400/INVALID_MSG_FORMAT unknown=404/UNKNOWN_MBS_SESSION
+own-events before released=b status=204 a=BROADCAST_DELIVERY_STATUS:TERMINATED b=BROADCAST_DELIVERY_STATUS:TERMINATED
+own-events before released=a status=204 a=BROADCAST_DELIVERY_STATUS:TERMINATED,BROADCAST_DELIVERY_STATUS:TERMINATED b=BROADCAST_DELIVERY_STATUS:TERMINATED,BROADCAST_DELIVERY_STATUS:TERMINATED
+own-events before no_session=201/none no_context_session=400/INVALID_MSG_FORMAT unknown=201/none
+immediate-report now subscribe=201 reports=QOS_INFO:1-2-3000000/5000000+2-7,STATUS_INFO:INACTIVE,SERVICE_AREA_INFO:000001
+immediate-report now patch=204 told=QOS_INFO:2-6
+immediate-report before subscribe=201 reports=none
+immediate-report before patch=204 told=none
+one-time now subscribe=201 patches=204,204 told=STATUS_INFO:ACTIVE
+one-time before subscribe=201 patches=204,204 told=none
+expiry now subscribe=201,201 without=max short=STATUS_INFO:ACTIVE long=STATUS_INFO:ACTIVE,STATUS_INFO:INACTIVE delete=404
+expiry before error=the_MB-SMF_ended
+session-restart now lost=204 updates=0
+session-restart now restarted=204 updates=2 nodes=000001/000001 kind=MBS_SES_REQ/MBS_SES_REQ
+session-restart before lost=204 updates=0
+session-restart before restarted=204 updates=0 nodes=none kind=none
+transport-request now answer=200 kinds=BC_TRA_FAIL nodes=000001 transfer=0000f11031190120
+transport-request now other_tmgi=400
+transport-request before answer=204 kinds=none nodes=none transfer=none
+transport-request before other_tmgi=204
+n4mb now create=500/UNSPECIFIED_NF_FAILURE sessions=0 upf=0,0 again=500 named=yes
+n4mb before create=201/none sessions=1 upf=0,0 again=400 named=no
+no-mb-upf now create=201 tunnel=none start=200 ll_ssm=none c_teid=none warned=1,1
+no-mb-upf before create=201 tunnel=127.0.0.1:2152 start=200 ll_ssm=127.0.0.7/239.1.103.43 c_teid=197787649 warned=0,0
+ingress now create=201 tunnel=192.0.2.7:40007 establishments=1
+ingress now session=0131080100f110 flags=01 tunnels=05,05 qfis=01,02 actions=0008,0008
+ingress now start=200 ll_ssm=192.0.2.7/232.1.2.3 c_teid=16909060
+ingress now release=204 deletions=1
+ingress now refused=500/UNSPECIFIED_NF_FAILURE ignored=500/UNSPECIFIED_NF_FAILURE undeleted=500/UNSPECIFIED_NF_FAILURE silent=504/TARGET_NF_NOT_REACHABLE deletions=0,1,1,0 sessions=0
+ingress now again=201 action=0100 sessions=1
+ingress before create=201 tunnel=127.0.0.1:2152 establishments=0
+ingress before session=none flags=none tunnels=none qfis=none actions=none
+ingress before start=200 ll_ssm=127.0.0.1/239.1.98.227 c_teid=197787649
+ingress before release=204 deletions=0
+ingress before refused=201/none ignored=400/CREATION_FAILED undeleted=400/CREATION_FAILED silent=400/CREATION_FAILED deletions=0,0,0,0 sessions=1
+ingress before again=400 action=0200 sessions=1

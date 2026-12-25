@@ -18,9 +18,10 @@ use nextgcore_sbi::server::{
     SbiServerConfig as NextgcoreSbiServerConfig,
 };
 use nextgcore_udrd::data_store::{
-    self, merge_patch, notify_application_data_change, notify_exposure_data_change,
-    notify_influence_data_change, notify_subscription_data_change, SubKind,
+    self, notify_application_data_change, notify_exposure_data_change,
+    notify_influence_data_change, notify_subscription_data_change, DocRef, SubKind,
 };
+use nextgcore_udrd::patch;
 use nextgcore_udrd::{
     udr_context_final, udr_context_init, udr_sbi_close, udr_sbi_open, SbiServerConfig, UdrSmContext,
 };
@@ -1473,22 +1474,19 @@ fn handle_pp_data(supi: &str, method: &str, request: &SbiRequest) -> SbiResponse
             }
         }
         "PATCH" => {
-            let patch = match parse_json_body(request) {
-                Ok(v) => v,
-                Err(resp) => return *resp,
-            };
             // An absent document starts empty rather than 404ing: PATCH is the
             // provisioning verb TS 29.503 §5.6.2.2 gives an AF, and refusing the
             // first provision would leave it with no way to create one.
-            let mut doc = ds
-                .doc_get("pp-data", supi)
-                .unwrap_or_else(|| serde_json::json!({}));
-            if let Some(resp) = apply_patch_document(&mut doc, &patch) {
-                return resp;
+            let empty = Absent::StartFrom(serde_json::json!({}));
+            let stored = patch_stored(DocRef::Doc("pp-data", supi), request, empty, REPORT);
+            let done = match stored {
+                Ok(done) => done,
+                Err(resp) => return *resp,
+            };
+            if done.changed {
+                notify_subscription_data_change(supi, &path, Some(&done.doc));
             }
-            ds.doc_put("pp-data", supi, doc.clone());
-            notify_subscription_data_change(supi, &path, Some(&doc));
-            SbiResponse::with_status(204)
+            done.response()
         }
         "DELETE" => {
             if ds.doc_remove("pp-data", supi).is_some() {
@@ -1748,8 +1746,10 @@ async fn handle_auth_data(
 
             // ReportItem.reason should identify the failing operation by its
             // array index (TS 29.571 ReportItem).
+            // #2972: every item is looked at before the one write, so a refused
+            // patch leaves the stored value as it was.
             let mut report: Vec<serde_json::Value> = Vec::new();
-            let mut applied = 0usize;
+            let mut new_sqn = None;
             for (idx, patch) in arr.iter().enumerate() {
                 let path = patch.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 if path != "/sequenceNumber/sqn" {
@@ -1758,6 +1758,17 @@ async fn handle_auth_data(
                         "reason": format!(
                             "unsupported path; this UDR applies only \
                              /sequenceNumber/sqn (failed operation index= {idx})"
+                        ),
+                    }));
+                    continue;
+                }
+                let op = patch.get("op").and_then(|v| v.as_str()).unwrap_or("");
+                if !matches!(op, "replace" | "add") {
+                    report.push(serde_json::json!({
+                        "path": path,
+                        "reason": format!(
+                            "unsupported op; this UDR only replaces the SQN \
+                             (failed operation index= {idx})"
                         ),
                     }));
                     continue;
@@ -1774,8 +1785,8 @@ async fn handle_auth_data(
                 };
                 // Reject rather than coerce: the SQN is 48 bits (TS 33.102), so
                 // a non-hex or oversized value is a client error, not a 0.
-                let sqn = match u64::from_str_radix(sqn_hex, 16) {
-                    Ok(v) if v <= 0xFFFF_FFFF_FFFF => v,
+                match u64::from_str_radix(sqn_hex, 16) {
+                    Ok(v) if v <= 0xFFFF_FFFF_FFFF => new_sqn = Some(v),
                     Ok(_) => {
                         report.push(serde_json::json!({
                             "path": path,
@@ -1784,7 +1795,6 @@ async fn handle_auth_data(
                                  (failed operation index= {idx})"
                             ),
                         }));
-                        continue;
                     }
                     Err(_) => {
                         report.push(serde_json::json!({
@@ -1794,16 +1804,34 @@ async fn handle_auth_data(
                                  (failed operation index= {idx})"
                             ),
                         }));
-                        continue;
                     }
-                };
+                }
+            }
+
+            if !report.is_empty() {
+                log::warn!(
+                    "[{supi}] PATCH authentication-subscription: {} of {} items failed",
+                    report.len(),
+                    arr.len()
+                );
+                // A failed `test` refuses the patch also for a consumer that asked
+                // for a report: the others were wanted only if it held.
+                let conditional = arr.iter().any(|item| item["op"] == "test");
+                if new_sqn.is_none() || conditional || !reports_to(request, REPORT) {
+                    return SbiResponse::with_status(400).with_body(
+                        serde_json::json!({ "report": report }).to_string(),
+                        "application/json",
+                    );
+                }
+            }
+            if let Some(sqn) = new_sqn {
                 match nextgcore_dbi::subscription::nextgcore_dbi_update_sqn_async(
                     supi.to_string(),
                     sqn,
                 )
                 .await
                 {
-                    Ok(()) => applied += 1,
+                    Ok(()) => log::info!("[{supi}] PATCH stored the SQN"),
                     // A storage failure is ours, not the consumer's: surface it
                     // as 5xx immediately rather than as a PatchResult item.
                     Err(nextgcore_dbi::DbiError::NotInitialized) => {
@@ -1828,21 +1856,7 @@ async fn handle_auth_data(
                     }
                 }
             }
-
-            if !report.is_empty() {
-                log::warn!(
-                    "[{supi}] PATCH authentication-subscription: {} of {} items failed",
-                    report.len(),
-                    arr.len()
-                );
-                return SbiResponse::with_status(400).with_body(
-                    serde_json::json!({ "report": report }).to_string(),
-                    "application/json",
-                );
-            }
-
-            log::info!("[{supi}] PATCH applied {applied} item(s)");
-            SbiResponse::with_status(204)
+            patch_response(report)
         }
         ("authentication-status", "PUT" | "GET" | "DELETE") => {
             // TS 29.505 §6.3.3 / TS 29.503 §5.4.2: the authentication-status
@@ -1968,6 +1982,13 @@ impl AmfAccessSlot {
         }
     }
 
+    fn at(self, supi: &str) -> DocRef<'_> {
+        match self {
+            Self::ThreeGpp => DocRef::Amf3gpp(supi),
+            Self::Non3Gpp => DocRef::Doc(self.resource(), supi),
+        }
+    }
+
     fn path(self, supi: &str) -> String {
         context_data_path(supi, self.resource())
     }
@@ -2023,22 +2044,17 @@ fn handle_ue_context_document(
             }
         }
         "PATCH" => {
-            let Some(mut doc) = ds.doc_get(resource, supi) else {
-                return send_not_found(
-                    &format!("{resource} context not found"),
-                    Some("CONTEXT_NOT_FOUND"),
-                );
-            };
-            let patch = match parse_json_body(request) {
-                Ok(v) => v,
+            let what = format!("{resource} context not found");
+            let absent = Absent::NotFound(what.as_str(), "CONTEXT_NOT_FOUND");
+            let stored = patch_stored(DocRef::Doc(resource, supi), request, absent, NO_REPORT);
+            let done = match stored {
+                Ok(done) => done,
                 Err(resp) => return *resp,
             };
-            if let Some(resp) = apply_patch_document(&mut doc, &patch) {
-                return resp;
+            if done.changed {
+                notify_subscription_data_change(supi, &path, Some(&done.doc));
             }
-            ds.doc_put(resource, supi, doc.clone());
-            notify_subscription_data_change(supi, &path, Some(&doc));
-            SbiResponse::with_status(204)
+            done.response()
         }
         "DELETE" => {
             if ds.doc_remove(resource, supi).is_some() {
@@ -2113,18 +2129,11 @@ fn handle_ue_context_collection(
             }
         }
         (false, "PATCH") => {
-            let Some(mut doc) = ds.doc_get(resource, &key) else {
-                return send_not_found("Subscription not found", Some("DATA_NOT_FOUND"));
-            };
-            let patch = match parse_json_body(request) {
-                Ok(v) => v,
-                Err(resp) => return *resp,
-            };
-            if let Some(resp) = apply_patch_document(&mut doc, &patch) {
-                return resp;
+            let absent = Absent::NotFound("Subscription not found", "DATA_NOT_FOUND");
+            match patch_stored(DocRef::Doc(resource, &key), request, absent, REPORT) {
+                Ok(done) => done.response(),
+                Err(resp) => *resp,
             }
-            ds.doc_put(resource, &key, doc.clone());
-            SbiResponse::with_status(204)
         }
         (false, "DELETE") => {
             if ds.doc_remove(resource, &key).is_some() {
@@ -2137,80 +2146,96 @@ fn handle_ue_context_collection(
     }
 }
 
-/// Apply a TS 29.571 patch document to `doc` in place, returning `Some(response)`
-/// when the patch itself is malformed.
-///
-/// Accepts both forms the Nudr resources define: a `PatchItem[]`
-/// (`application/json-patch+json`) and a merge-patch object. `remove`/`replace`
-/// on an absent member is an error rather than a silent no-op — a consumer
-/// patching a path that is not there has a wrong idea of the stored document,
-/// and a 204 would confirm it.
-fn apply_patch_document(
-    doc: &mut serde_json::Value,
-    patch: &serde_json::Value,
-) -> Option<SbiResponse> {
-    if let Some(items) = patch.as_array() {
-        for item in items {
-            let op = item.get("op").and_then(|v| v.as_str()).unwrap_or("");
-            let path = item.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let key = path.trim_start_matches('/');
-            if key.is_empty() || key.contains('/') {
-                return Some(send_bad_request(
-                    &format!("Only top-level attributes are patchable: {path}"),
-                    Some("INVALID_MSG_FORMAT"),
-                ));
-            }
-            let Some(obj) = doc.as_object_mut() else {
-                return Some(send_bad_request(
-                    "Stored document is not an object",
-                    Some("INVALID_MSG_FORMAT"),
-                ));
-            };
-            match op {
-                "add" => {
-                    let Some(value) = item.get("value") else {
-                        return Some(missing_mandatory("value"));
-                    };
-                    obj.insert(key.to_string(), value.clone());
-                }
-                "replace" => {
-                    let Some(value) = item.get("value") else {
-                        return Some(missing_mandatory("value"));
-                    };
-                    if !obj.contains_key(key) {
-                        return Some(send_bad_request(
-                            &format!("Cannot replace absent attribute: {key}"),
-                            Some("INVALID_MSG_FORMAT"),
-                        ));
-                    }
-                    obj.insert(key.to_string(), value.clone());
-                }
-                "remove" => {
-                    if obj.remove(key).is_none() {
-                        return Some(send_bad_request(
-                            &format!("Cannot remove absent attribute: {key}"),
-                            Some("INVALID_MSG_FORMAT"),
-                        ));
-                    }
-                }
-                other => {
-                    return Some(send_bad_request(
-                        &format!("Unsupported patch op: {other}"),
-                        Some("INVALID_MSG_FORMAT"),
-                    ))
-                }
-            }
-        }
-        None
-    } else if patch.is_object() {
-        merge_patch(doc, patch);
-        None
-    } else {
-        Some(send_bad_request(
-            "Invalid patch document",
-            Some("INVALID_MSG_FORMAT"),
-        ))
+/// Whether a resource's PATCH answers a `PatchResult` when `PatchReport` was
+/// negotiated: the TS 29.505 resources that define one do, those of TS 29.519 do not.
+type Reports = bool;
+const REPORT: Reports = true;
+const NO_REPORT: Reports = false;
+
+/// A PATCH that was carried out.
+struct PatchDone {
+    doc: serde_json::Value,
+    /// Whether the document differs from before; nobody is told of a PATCH that
+    /// changed nothing.
+    changed: bool,
+    discarded: Vec<serde_json::Value>,
+}
+
+impl PatchDone {
+    /// TS 29.505: 204, or the `PatchResult` when an instruction was discarded.
+    fn response(self) -> SbiResponse {
+        patch_response(self.discarded)
     }
+}
+
+fn patch_response(discarded: Vec<serde_json::Value>) -> SbiResponse {
+    if discarded.is_empty() {
+        return SbiResponse::with_status(204);
+    }
+    SbiResponse::with_status(200).with_body(
+        serde_json::json!({ "report": discarded }).to_string(),
+        "application/json",
+    )
+}
+
+/// Whether the request negotiated `PatchReport` for a resource that defines it.
+fn reports_to(request: &SbiRequest, reports: Reports) -> bool {
+    let features = request.http.params.get("supported-features");
+    reports && patch::wants_report(features.map(String::as_str))
+}
+
+/// What a PATCH of a document that is not stored does.
+enum Absent<'a> {
+    /// 404 with this detail and cause.
+    NotFound(&'a str, &'a str),
+    /// The patch is applied to this one, which is what a GET answers.
+    StartFrom(serde_json::Value),
+}
+
+/// Apply the request's patch to the document at `at`, as one step (#2971) and
+/// completely or not at all (#2972; [`patch::apply`]).
+fn patch_stored(
+    at: DocRef<'_>,
+    request: &SbiRequest,
+    absent: Absent<'_>,
+    reports: Reports,
+) -> Result<PatchDone, Box<SbiResponse>> {
+    patch_stored_checked(at, request, absent, reports, |_| Ok(()))
+}
+
+/// [`patch_stored`], storing only a document that passes `check`.
+fn patch_stored_checked(
+    at: DocRef<'_>,
+    request: &SbiRequest,
+    absent: Absent<'_>,
+    reports: Reports,
+    check: impl FnOnce(&serde_json::Value) -> Result<(), Box<SbiResponse>>,
+) -> Result<PatchDone, Box<SbiResponse>> {
+    let body = parse_json_body(request)?;
+    let report = reports_to(request, reports);
+    let mut discarded = Vec::new();
+    let (doc, changed) = data_store::store().update(at, |stored| {
+        let stored = match (stored, &absent) {
+            (Some(stored), _) => stored,
+            (None, Absent::StartFrom(start)) => start,
+            (None, Absent::NotFound(detail, cause)) => {
+                return Err(Box::new(send_not_found(detail, Some(cause))))
+            }
+        };
+        let patched = patch::apply(stored, &body, report).map_err(patch_refused)?;
+        check(&patched.doc)?;
+        discarded = patched.discarded;
+        Ok(patched.doc)
+    })?;
+    Ok(PatchDone {
+        doc,
+        changed,
+        discarded,
+    })
+}
+
+fn patch_refused(why: String) -> Box<SbiResponse> {
+    Box::new(send_bad_request(&why, Some("INVALID_MSG_FORMAT")))
 }
 
 /// Path of the amf-3gpp-access resource for a SUPI (notification resourceId).
@@ -2287,55 +2312,16 @@ async fn handle_amf_access(
             }
         }
         "PATCH" => {
-            let Some(mut doc) = slot.get(supi) else {
-                return send_not_found(
-                    "AMF registration context not found",
-                    Some("CONTEXT_NOT_FOUND"),
-                );
-            };
-            let patch_body = match parse_json_body(request) {
-                Ok(v) => v,
+            let absent =
+                Absent::NotFound("AMF registration context not found", "CONTEXT_NOT_FOUND");
+            let done = match patch_stored(slot.at(supi), request, absent, REPORT) {
+                Ok(done) => done,
                 Err(resp) => return *resp,
             };
-            if let Some(items) = patch_body.as_array() {
-                // PatchItemList (application/json-patch+json)
-                for patch in items {
-                    let op = patch.get("op").and_then(|v| v.as_str()).unwrap_or("");
-                    let path = patch.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                    let key = path.trim_start_matches('/');
-                    if key.is_empty() || key.contains('/') {
-                        continue; // only top-level attributes are patchable here
-                    }
-                    match op {
-                        "replace" | "add" => {
-                            if let (Some(obj), Some(value)) =
-                                (doc.as_object_mut(), patch.get("value"))
-                            {
-                                obj.insert(key.to_string(), value.clone());
-                            }
-                        }
-                        "remove" => {
-                            if let Some(obj) = doc.as_object_mut() {
-                                obj.remove(key);
-                            }
-                        }
-                        _ => {
-                            return send_bad_request(
-                                &format!("Unsupported patch op: {op}"),
-                                Some("INVALID_MSG_FORMAT"),
-                            )
-                        }
-                    }
-                }
-            } else if patch_body.is_object() {
-                // Amf3GppAccessRegistrationModification-style merge
-                merge_patch(&mut doc, &patch_body);
-            } else {
-                return send_bad_request("Invalid patch document", Some("INVALID_MSG_FORMAT"));
+            if done.changed {
+                notify_subscription_data_change(supi, &slot.path(supi), Some(&done.doc));
             }
-            slot.put(supi, doc.clone());
-            notify_subscription_data_change(supi, &slot.path(supi), Some(&doc));
-            SbiResponse::with_status(204)
+            done.response()
         }
         "DELETE" => {
             let existed = slot.remove(supi).is_some();
@@ -2488,35 +2474,28 @@ fn handle_smf_registrations(
             }
             // TS 29.505 §5.2.4 defines PATCH on the individual registration;
             // it answered 405 before #87.
-            let Some(mut doc) = ds.smf_registration_get(supi, pdu_session_id) else {
-                return send_not_found("SMF registration not found", Some("CONTEXT_NOT_FOUND"));
-            };
-            let patch = match parse_json_body(request) {
-                Ok(v) => v,
-                Err(resp) => return *resp,
-            };
-            if let Some(resp) = apply_patch_document(&mut doc, &patch) {
-                return resp;
-            }
+            let absent = Absent::NotFound("SMF registration not found", "CONTEXT_NOT_FOUND");
+            let at = DocRef::SmfRegistration(supi, pdu_session_id);
             // The pduSessionId identifies the resource, so a patch must not be
             // able to move the document to another key.
-            if doc
-                .get("pduSessionId")
-                .and_then(|v| v.as_u64())
-                .map(|p| p.to_string())
-                != Some(pdu_session_id.to_string())
-            {
-                return send_bad_request(
-                    "pduSessionId is not patchable",
-                    Some("INVALID_MSG_FORMAT"),
-                );
-            }
-            ds.smf_registration_put(supi, pdu_session_id, doc.clone());
+            let keeps_its_id = |doc: &serde_json::Value| {
+                let psi = doc.get("pduSessionId").and_then(|v| v.as_u64());
+                if psi.map(|p| p.to_string()).as_deref() == Some(pdu_session_id) {
+                    return Ok(());
+                }
+                Err(patch_refused("pduSessionId is not patchable".to_string()))
+            };
+            let done = match patch_stored_checked(at, request, absent, REPORT, keeps_its_id) {
+                Ok(done) => done,
+                Err(resp) => return *resp,
+            };
             let path = format!(
                 "/nudr-dr/v2/subscription-data/{supi}/context-data/smf-registrations/{pdu_session_id}"
             );
-            notify_subscription_data_change(supi, &path, Some(&doc));
-            SbiResponse::with_status(204)
+            if done.changed {
+                notify_subscription_data_change(supi, &path, Some(&done.doc));
+            }
+            done.response()
         }
         "DELETE" => {
             if !pdu_session_id.is_empty() {
@@ -2909,19 +2888,41 @@ fn policy_put(supi: &str, resource: &str, request: &SbiRequest) -> SbiResponse {
 /// An absent document starts empty rather than 404ing: PATCH is how a PCF
 /// provisions a delta, and refusing the first one would mean a document could
 /// only ever be created by a full PUT the consumer may not have.
-fn policy_patch(supi: &str, resource: &str, request: &SbiRequest) -> SbiResponse {
-    let patch = match parse_json_body(request) {
-        Ok(v) => v,
+async fn policy_patch(supi: &str, resource: &str, request: &SbiRequest) -> SbiResponse {
+    let at = match resource {
+        "am-data" => DocRef::PolicyAm(supi),
+        "sm-data" => DocRef::PolicySm(supi),
+        "ue-policy-set" => DocRef::PolicyUe(supi),
+        _ => return send_not_found("Unknown policy-data resource", None),
+    };
+    // The policy of a subscriber that was never PUT is made of the subscription, and
+    // a PATCH changes that: from an empty document, one slice would be left of all.
+    let mut start = serde_json::json!({});
+    if resource == "sm-data" && policy_doc_get(supi, resource).is_none() {
+        start = match derived_sm_policy(supi).await {
+            Ok(derived) => derived,
+            Err(refused) => return *refused,
+        };
+    }
+    let done = match patch_stored(at, request, Absent::StartFrom(start), NO_REPORT) {
+        Ok(done) => done,
         Err(resp) => return *resp,
     };
-    let mut doc = policy_doc_get(supi, resource).unwrap_or_else(|| serde_json::json!({}));
-    if let Some(resp) = apply_patch_document(&mut doc, &patch) {
-        return resp;
+    if done.changed {
+        notify_policy_change(supi, &policy_ue_path(supi, resource), Some(&done.doc));
     }
-    policy_doc_put(supi, resource, doc.clone());
-    let path = policy_ue_path(supi, resource);
-    notify_policy_change(supi, &path, Some(&doc));
-    SbiResponse::with_status(204)
+    done.response()
+}
+
+/// The `SmPolicyData` of a subscriber none was stored for, from the subscription.
+async fn derived_sm_policy(supi: &str) -> Result<serde_json::Value, Box<SbiResponse>> {
+    match nextgcore_dbi::subscription::nextgcore_dbi_subscription_data_async(supi.to_string()).await
+    {
+        Ok(data) => Ok(serde_json::json!({
+            "smPolicySnssaiData": build_sm_policy_data(&data)
+        })),
+        Err(e) => Err(Box::new(store_read_failure(supi, "sm-data", &e))),
+    }
 }
 
 /// Does `entry`'s `snssai` object match the requested one?
@@ -3017,7 +3018,7 @@ async fn handle_policy_ue_data(parts: &[&str], method: &str, request: &SbiReques
                 SbiResponse::with_status(200).with_body(body.to_string(), "application/json")
             }
             "PUT" => policy_put(supi, "am-data", request),
-            "PATCH" => policy_patch(supi, "am-data", request),
+            "PATCH" => policy_patch(supi, "am-data", request).await,
             _ => send_method_not_allowed(method, "policy-data/ues/am-data"),
         },
         "sm-data" if !tail.is_empty() => {
@@ -3039,23 +3040,11 @@ async fn handle_policy_ue_data(parts: &[&str], method: &str, request: &SbiReques
                     .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
                 let dnn = request.http.params.get("dnn").map(|d| pct_decode(d));
                 let stored = match policy_doc_get(supi, "sm-data") {
-                    Some(stored) => Some(stored),
-                    None => {
-                        // Fall back to the default derived from subscription data.
-                        match nextgcore_dbi::subscription::nextgcore_dbi_subscription_data_async(
-                            supi.to_string(),
-                        )
-                        .await
-                        {
-                            Ok(data) => Some(serde_json::json!({
-                                "smPolicySnssaiData": build_sm_policy_data(&data)
-                            })),
-                            Err(e) => return store_read_failure(supi, "sm-data", &e),
-                        }
-                    }
-                };
-                let Some(stored) = stored else {
-                    return send_not_found("Subscriber not found", None);
+                    Some(stored) => stored,
+                    None => match derived_sm_policy(supi).await {
+                        Ok(derived) => derived,
+                        Err(refused) => return *refused,
+                    },
                 };
                 match filter_sm_policy_data(&stored, snssai.as_ref(), dnn.as_deref()) {
                     Some(doc) => {
@@ -3069,7 +3058,7 @@ async fn handle_policy_ue_data(parts: &[&str], method: &str, request: &SbiReques
                 }
             }
             "PUT" => policy_put(supi, "sm-data", request),
-            "PATCH" => policy_patch(supi, "sm-data", request),
+            "PATCH" => policy_patch(supi, "sm-data", request).await,
             _ => send_method_not_allowed(method, "policy-data/ues/sm-data"),
         },
         "ue-policy-set" => match method {
@@ -3125,7 +3114,7 @@ async fn handle_policy_ue_data(parts: &[&str], method: &str, request: &SbiReques
                 }
             }
             "PUT" => policy_put(supi, "ue-policy-set", request),
-            "PATCH" => policy_patch(supi, "ue-policy-set", request),
+            "PATCH" => policy_patch(supi, "ue-policy-set", request).await,
             _ => send_method_not_allowed(method, "policy-data/ues/ue-policy-set"),
         },
         _ => send_not_found(&format!("Unknown policy resource: {resource}"), None),
@@ -3299,18 +3288,12 @@ fn handle_policy_plmn_data(parts: &[&str], method: &str, request: &SbiRequest) -
             }
         }
         "PATCH" => {
-            let patch = match parse_json_body(request) {
-                Ok(v) => v,
-                Err(resp) => return *resp,
-            };
-            let mut doc = ds
-                .doc_get("policy-plmn-ue-policy-set", plmn_id)
-                .unwrap_or_else(|| serde_json::json!({}));
-            if let Some(resp) = apply_patch_document(&mut doc, &patch) {
-                return resp;
+            let empty = Absent::StartFrom(serde_json::json!({}));
+            let at = DocRef::Doc("policy-plmn-ue-policy-set", plmn_id);
+            match patch_stored(at, request, empty, NO_REPORT) {
+                Ok(done) => done.response(),
+                Err(resp) => *resp,
             }
-            ds.doc_put("policy-plmn-ue-policy-set", plmn_id, doc);
-            SbiResponse::with_status(204)
         }
         _ => send_method_not_allowed(method, "policy-data/plmns/ue-policy-set"),
     }
@@ -3423,18 +3406,13 @@ fn handle_policy_bdt_data(parts: &[&str], method: &str, request: &SbiRequest) ->
             }
         }
         (false, "PATCH") => {
-            let Some(mut doc) = ds.doc_get("policy-bdt-data", bdt_ref) else {
-                return send_not_found("No BDT data", Some("DATA_NOT_FOUND"));
-            };
-            let patch = match parse_json_body(request) {
-                Ok(v) => v,
-                Err(resp) => return *resp,
-            };
-            if let Some(resp) = apply_patch_document(&mut doc, &patch) {
-                return resp;
+            let absent = Absent::NotFound("No BDT data", "DATA_NOT_FOUND");
+            let at = DocRef::Doc("policy-bdt-data", bdt_ref);
+            match patch_stored(at, request, absent, NO_REPORT) {
+                Ok(done) => SbiResponse::with_status(200)
+                    .with_body(done.doc.to_string(), "application/json"),
+                Err(resp) => *resp,
             }
-            ds.doc_put("policy-bdt-data", bdt_ref, doc.clone());
-            SbiResponse::with_status(200).with_body(doc.to_string(), "application/json")
         }
         (false, "DELETE") => {
             if ds.doc_remove("policy-bdt-data", bdt_ref).is_some() {
@@ -3620,51 +3598,30 @@ async fn handle_subscription_data_subs(
                 // "after which the subscription becomes invalid"), so the UDM's
                 // refresh learns it must subscribe again. #1861: and only its
                 // creator modifies it.
-                let sub = match live_sub_for_caller(subs_id, request, "Modify") {
-                    Ok(sub) => sub,
-                    Err(refused) => return *refused,
-                };
-                let patch_body = match parse_json_body(request) {
-                    Ok(v) => v,
+                if let Err(refused) = live_sub_for_caller(subs_id, request, "Modify") {
+                    return *refused;
+                }
+                let items = match parse_json_body(request) {
+                    Ok(v) if v.is_array() => v,
+                    Ok(_) => {
+                        return *patch_refused("PATCH body must be a PatchItem array".to_string())
+                    }
                     Err(resp) => return *resp,
                 };
-                let Some(items) = patch_body.as_array() else {
-                    return send_bad_request(
-                        "PATCH body must be a PatchItem array",
-                        Some("INVALID_MSG_FORMAT"),
-                    );
-                };
-                // Every item is checked before any is applied (#1836).
-                let mut body = sub.body;
-                for patch in items {
-                    let op = patch.get("op").and_then(|v| v.as_str()).unwrap_or("");
-                    let path = patch.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                    let key = path.trim_start_matches('/');
-                    if !matches!(op, "replace" | "add") || key.is_empty() || key.contains('/') {
-                        return send_bad_request(
-                            &format!("Unsupported patch: {op} {path}"),
-                            Some("INVALID_MSG_FORMAT"),
-                        );
-                    }
-                    let Some(value) = patch.get("value") else {
-                        return send_bad_request(
-                            &format!("{op} {path} without a value"),
-                            Some("INVALID_MSG_FORMAT"),
-                        );
-                    };
-                    if let Err(resp) = check_subscription_data_member(key, value) {
-                        return *resp;
-                    }
-                    if let Some(obj) = body.as_object_mut() {
-                        obj.insert(key.to_string(), value.clone());
-                    }
+                let report = reports_to(request, REPORT);
+                let mut discarded = Vec::new();
+                let updated = ds.sub_update(subs_id, |sub| -> Result<_, Box<SbiResponse>> {
+                    let patched = patch::apply(&sub.body, &items, report).map_err(patch_refused)?;
+                    check_subscription_data_change(&sub.body, &patched.doc)?;
+                    discarded = patched.discarded;
+                    Ok(patched.doc)
+                });
+                match updated {
+                    Some(Ok(())) => patch_response(discarded),
+                    Some(Err(refused)) => *refused,
+                    // Removed since it was looked up above.
+                    None => send_not_found("Subscription not found", Some("DATA_NOT_FOUND")),
                 }
-                let notify_uri = body
-                    .get("callbackReference")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                ds.sub_set_body(subs_id, body, notify_uri);
-                SbiResponse::with_status(204)
             }
             "DELETE" => {
                 if let Err(refused) =
@@ -3712,6 +3669,32 @@ fn live_sub_for_caller(
         Some(refused) => Err(Box::new(refused)),
         None => Ok(sub),
     }
+}
+
+/// Whether a PATCH may turn the subscription `old` into `new`: every member it
+/// changed is checked, at whatever depth the instruction was.
+fn check_subscription_data_change(
+    old: &serde_json::Value,
+    new: &serde_json::Value,
+) -> Result<(), Box<SbiResponse>> {
+    for key in [
+        "callbackReference",
+        "monitoredResourceUris",
+        "subscriptionId",
+    ] {
+        if new.get(key).is_none() && old.get(key).is_some() {
+            return Err(Box::new(send_bad_request(
+                &format!("{key} cannot be removed"),
+                Some("MANDATORY_IE_INCORRECT"),
+            )));
+        }
+    }
+    for (key, value) in new.as_object().into_iter().flatten() {
+        if old.get(key) != Some(value) {
+            check_subscription_data_member(key, value)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether a PATCH may set member `key` of a `SubscriptionDataSubscriptions`
@@ -4234,23 +4217,20 @@ async fn handle_exposure_data(parts: &[&str], method: &str, request: &SbiRequest
                     }
                 },
                 "PATCH" => {
-                    let Some(mut doc) = ds.exposure_am_get(ue_id) else {
-                        return send_not_found(
-                            "Access and mobility data not found",
-                            Some("DATA_NOT_FOUND"),
-                        );
-                    };
-                    let patch = match parse_json_body(request) {
-                        Ok(v) => v,
+                    let absent =
+                        Absent::NotFound("Access and mobility data not found", "DATA_NOT_FOUND");
+                    let at = DocRef::ExposureAm(ue_id);
+                    let done = match patch_stored(at, request, absent, NO_REPORT) {
+                        Ok(done) => done,
                         Err(resp) => return *resp,
                     };
-                    merge_patch(&mut doc, &patch);
-                    ds.exposure_am_put(ue_id, doc.clone());
-                    notify_exposure_data_change(
-                        ue_id,
-                        &path,
-                        serde_json::json!({"accessAndMobilityData": doc}),
-                    );
+                    if done.changed {
+                        notify_exposure_data_change(
+                            ue_id,
+                            &path,
+                            serde_json::json!({"accessAndMobilityData": done.doc}),
+                        );
+                    }
                     SbiResponse::with_status(204)
                 }
                 "DELETE" => {
@@ -4524,20 +4504,18 @@ async fn handle_application_data(
                         }
                     }
                     "PATCH" => {
-                        let Some(mut doc) = ds.influence_get(influence_id) else {
-                            return send_not_found(
-                                "Traffic influence data not found",
-                                Some("DATA_NOT_FOUND"),
-                            );
-                        };
-                        let patch = match parse_json_body(request) {
-                            Ok(v) => v,
+                        let absent =
+                            Absent::NotFound("Traffic influence data not found", "DATA_NOT_FOUND");
+                        let at = DocRef::Influence(influence_id);
+                        let done = match patch_stored(at, request, absent, NO_REPORT) {
+                            Ok(done) => done,
                             Err(resp) => return *resp,
                         };
-                        merge_patch(&mut doc, &patch);
-                        ds.influence_put(influence_id, doc.clone());
-                        notify_influence_data_change(&path, Some(&doc));
-                        SbiResponse::with_status(200).with_body(doc.to_string(), "application/json")
+                        if done.changed {
+                            notify_influence_data_change(&path, Some(&done.doc));
+                        }
+                        SbiResponse::with_status(200)
+                            .with_body(done.doc.to_string(), "application/json")
                     }
                     "DELETE" => {
                         if ds.influence_remove(influence_id).is_some() {
@@ -4832,20 +4810,18 @@ fn handle_application_dataset(
             }
         }
         (Some(id), "PATCH") => {
-            let Some(mut doc) = ds.doc_get(&store_key, id) else {
-                return send_not_found(&format!("{collection} not found"), Some("DATA_NOT_FOUND"));
-            };
-            let patch = match parse_json_body(request) {
-                Ok(v) => v,
+            let what = format!("{collection} not found");
+            let absent = Absent::NotFound(what.as_str(), "DATA_NOT_FOUND");
+            let at = DocRef::Doc(&store_key, id);
+            let done = match patch_stored(at, request, absent, NO_REPORT) {
+                Ok(done) => done,
                 Err(resp) => return *resp,
             };
-            if let Some(resp) = apply_patch_document(&mut doc, &patch) {
-                return resp;
+            if done.changed {
+                let path = format!("/nudr-dr/v2/application-data/{collection}/{id}");
+                notify_application_data_change(&path, id, false);
             }
-            let path = format!("/nudr-dr/v2/application-data/{collection}/{id}");
-            ds.doc_put(&store_key, id, doc.clone());
-            notify_application_data_change(&path, id, false);
-            SbiResponse::with_status(200).with_body(doc.to_string(), "application/json")
+            SbiResponse::with_status(200).with_body(done.doc.to_string(), "application/json")
         }
         (Some(id), "DELETE") => {
             if ds.doc_remove(&store_key, id).is_some() {
@@ -6737,9 +6713,8 @@ udr:
         let _ = recv_notification(&mut rx).await; // replace notification
 
         let mut req = SbiRequest::patch(&resource);
-        req.http.set_content(
-            json!([{"op": "replace", "path": "/purgeFlag", "value": true}]).to_string(),
-        );
+        req.http
+            .set_content(json!([{"op": "add", "path": "/purgeFlag", "value": true}]).to_string());
         req.http
             .set_header("Content-Type", "application/json-patch+json");
         let resp = client.send_request(req).await.expect("PATCH");
@@ -8444,6 +8419,348 @@ udr:
         assert_eq!(resp.status, 400, "pduSessionId is not patchable");
 
         udr.stop().await.expect("stop");
+    }
+
+    async fn patch_expecting(
+        client: &SbiClient,
+        path: &str,
+        patch: serde_json::Value,
+        status: u16,
+    ) -> serde_json::Value {
+        let resp = client.patch_json(path, &patch).await.expect("PATCH");
+        assert_eq!(resp.status, status, "{patch}: {:?}", resp.http.content);
+        json_of(&resp)
+    }
+
+    /// #2972: a nested member of an AMF registration can be changed, an instruction
+    /// that cannot be applied is not answered 204, and nothing of its patch is stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_amf_registration_patch_is_applied_completely_or_not_at_all_2972() {
+        let (udr, client, listener, cb_port, mut rx) = start_udr_and_listener().await;
+        let supi = "imsi-001019900029721";
+        for non_3gpp in [false, true] {
+            let slot = if non_3gpp {
+                AmfAccessSlot::Non3Gpp
+            } else {
+                AmfAccessSlot::ThreeGpp
+            };
+            let path = slot.path(supi);
+            let stored = || slot.get(supi).expect("stored");
+            let resp = client
+                .put_json(&path, &amf_reg("amf-1", non_3gpp))
+                .await
+                .expect("PUT");
+            assert_eq!(resp.status, 201);
+            let resp = client
+                .post_json(
+                    "/nudr-dr/v2/subscription-data/subs-to-notify",
+                    &json!({
+                        "callbackReference": format!("http://127.0.0.1:{cb_port}/cb/2972"),
+                        "monitoredResourceUris": [path],
+                    }),
+                )
+                .await
+                .expect("POST");
+            assert_eq!(resp.status, 201);
+
+            let amf_id = json!([
+                {"op": "test", "path": "/amfInstanceId", "value": "amf-1"},
+                {"op": "replace", "path": "/guami/amfId", "value": "0a0b0c"},
+            ]);
+            patch_expecting(&client, &path, amf_id, 204).await;
+            assert_eq!(stored()["guami"]["amfId"], "0a0b0c");
+            assert_eq!(
+                stored()["guami"]["plmnId"],
+                amf_reg("", false)["guami"]["plmnId"]
+            );
+            let (_, told) = recv_notification(&mut rx).await;
+            assert!(told.to_string().contains("0a0b0c"), "{told}");
+
+            let before = stored();
+            let good = json!({"op": "add", "path": "/ratType", "value": "WLAN"});
+            for bad in [
+                json!({"op": "replace", "path": "/absent", "value": 1}),
+                json!({"op": "replace", "path": "/guami/absent", "value": 1}),
+                json!({"op": "remove", "path": ""}),
+                json!({"op": "test", "path": "/amfInstanceId", "value": "amf-2"}),
+                json!({"op": "add", "path": "/noValue"}),
+            ] {
+                patch_expecting(&client, &path, json!([good, bad]), 400).await;
+                assert_eq!(stored(), before, "{bad}");
+            }
+            patch_expecting(&client, &path, json!([]), 400).await;
+
+            // `PatchReport` is feature 7: what cannot be applied is reported.
+            let mixed = json!([good, {"op": "remove", "path": "/absent"}]);
+            let negotiated = format!("{path}?supported-features=40");
+            let report = patch_expecting(&client, &negotiated, mixed.clone(), 200).await;
+            assert_eq!(report["report"][0]["path"], "/absent", "{report}");
+            assert_eq!(report["report"].as_array().map(Vec::len), Some(1));
+            assert_eq!(stored()["ratType"], "WLAN");
+            let (_, told) = recv_notification(&mut rx).await;
+            assert!(told.to_string().contains("WLAN"), "{told}");
+            let other = format!("{path}?supported-features=4");
+            patch_expecting(&client, &other, mixed, 400).await;
+            // Nobody was told of the refused ones, nor of one that changes nothing.
+            patch_expecting(&client, &path, json!([good]), 204).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "a PATCH without a change was notified"
+            );
+        }
+        remove_watchers_of(supi);
+        listener.stop().await.expect("stop");
+        udr.stop().await.expect("stop");
+    }
+
+    /// #2972: the policy of one DNN of one slice can be changed alone, the key of a
+    /// member may hold `/`, and a resource of TS 29.519 answers no `PatchResult`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_dnn_of_the_sm_policy_data_can_be_patched_2972() {
+        let _store = DbiTestStore::enable().await;
+        let (_udr, client) = start_udr().await;
+        let supi = "imsi-001019900029722";
+        let path = format!("/nudr-dr/v2/policy-data/ues/{supi}/sm-data");
+        let dnns = |ims: &str| {
+            json!({ "smPolicySnssaiData": { "01": {
+                "snssai": {"sst": 1},
+                "smPolicyDnnData": {
+                    "a/b": {"dnn": "a/b"}, "ims": {"dnn": "ims", "chfInfo": ims}
+                }
+            }}})
+        };
+        let ops = json!([
+            {"op": "add", "path": "/smPolicySnssaiData/01/smPolicyDnnData/a~1b/online", "value": true},
+            {"op": "remove", "path": "/smPolicySnssaiData/01/smPolicyDnnData/ims"},
+        ]);
+        // Nothing is made when the subscription cannot be read.
+        patch_expecting(&client, &path, ops.clone(), 500).await;
+        assert_eq!(data_store::store().policy_sm_get(supi), None);
+
+        let resp = client.put_json(&path, &dnns("x")).await.expect("PUT");
+        assert_eq!(resp.status, 201);
+        patch_expecting(&client, &path, ops, 204).await;
+        let held = data_store::store().policy_sm_get(supi).expect("held");
+        assert_eq!(
+            held["smPolicySnssaiData"]["01"]["smPolicyDnnData"],
+            json!({"a/b": {"dnn": "a/b", "online": true}})
+        );
+        let mixed = json!([
+            {"op": "add", "path": "/n", "value": 1}, {"op": "remove", "path": "/absent"}
+        ]);
+        let negotiated = format!("{path}?supported-features=40");
+        patch_expecting(&client, &negotiated, mixed, 400).await;
+        assert_eq!(data_store::store().policy_sm_get(supi), Some(held));
+    }
+
+    /// #2972: the first PATCH of a policy that was never PUT changes the one a GET
+    /// answered, made of the subscription. Its other slices stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_patch_of_the_sm_policy_data_keeps_the_other_slices_2972() {
+        let _store = DbiTestStore::enable().await;
+        let (_udr, client) = start_udr().await;
+        let (supi, imsi) = ("imsi-001019900029725", "001019900029725");
+        let slice = |sst: i32| {
+            nextgcore_dbi::mongodb::bson::doc! {
+                "sst": sst, "sd": "000001", "session": [{ "name": "internet", "type": 1 }]
+            }
+        };
+        let mut record = ambr_document(imsi, 1, 2);
+        record.insert("slice", vec![slice(1), slice(2)]);
+        nextgcore_dbi::test_store::provision_subscriber_document(supi, record);
+        let path = format!("/nudr-dr/v2/policy-data/ues/{supi}/sm-data");
+        let mut want = json_of(&client.get(&path).await.expect("GET"));
+        let slices = want["smPolicySnssaiData"].as_object().expect("slices");
+        assert_eq!(slices.len(), 2, "{want}");
+        let slice = slices.keys().next().expect("a slice").clone();
+
+        let refused = json!([{"op": "remove", "path": "/absent"}]);
+        patch_expecting(&client, &path, refused, 400).await;
+        assert_eq!(data_store::store().policy_sm_get(supi), None);
+        let pointer = format!("/smPolicySnssaiData/{slice}/x");
+        let one = json!([{"op": "add", "path": pointer, "value": 1}]);
+        patch_expecting(&client, &path, one, 204).await;
+        want["smPolicySnssaiData"][&slice]["x"] = json!(1);
+        assert_eq!(json_of(&client.get(&path).await.expect("GET")), want);
+    }
+
+    /// #2971: parallel PATCHes of one document that each add a member are all kept,
+    /// for each kind of document.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_patches_of_one_document_are_all_kept_2971() {
+        let (_udr, client) = start_udr().await;
+        let supi = "imsi-001019900029711";
+        let sub = format!("/nudr-dr/v2/subscription-data/{supi}");
+        let context = format!("{sub}/context-data");
+        let mut bdt = json!({"aspId": "a", "bdtRefId": "bdt-2971"});
+        bdt["transPolicy"] = json!({"ratingGroup": 1});
+        for (path, first) in [
+            (
+                format!("{context}/amf-3gpp-access"),
+                amf_reg("amf-1", false),
+            ),
+            (
+                format!("{context}/amf-non-3gpp-access"),
+                amf_reg("amf-1", true),
+            ),
+            (
+                format!("{context}/smf-registrations/5"),
+                json!({
+                    "smfInstanceId": "smf-1", "pduSessionId": 5, "singleNssai": {"sst": 1},
+                    "dnn": "internet", "plmnId": {"mcc": "001", "mnc": "01"}
+                }),
+            ),
+            (format!("{context}/ee-subscriptions/1"), json!({"x": 1})),
+            (format!("{sub}/pp-data"), json!({"x": 1})),
+            (
+                format!("/nudr-dr/v2/policy-data/ues/{supi}/am-data"),
+                json!({"x": 1}),
+            ),
+            (
+                format!("/nudr-dr/v2/policy-data/ues/{supi}/ue-policy-set"),
+                json!({"x": 1}),
+            ),
+            ("/nudr-dr/v2/policy-data/bdt-data/bdt-2971".to_string(), bdt),
+            (
+                format!("/nudr-dr/v2/exposure-data/{supi}/access-and-mobility-data"),
+                json!({"x": 1}),
+            ),
+            (
+                "/nudr-dr/v2/application-data/influenceData/if-2971".to_string(),
+                json!({"afAppId": "app"}),
+            ),
+        ] {
+            let resp = client.put_json(&path, &first).await.expect("PUT");
+            assert!(resp.status < 300, "{path}: {:?}", resp.http.content);
+            let sent: Vec<_> = (0..40)
+                .map(|i| {
+                    let request = SbiRequest::patch(&path)
+                        .with_json_body(
+                            &json!([{"op": "add", "path": format!("/m{i}"), "value": i}]),
+                        )
+                        .expect("body");
+                    tokio::spawn(udr_sbi_request_handler(request))
+                })
+                .collect();
+            for answer in sent {
+                assert!(answer.await.expect("answered").status < 300);
+            }
+            let held = json_of(&client.get(&path).await.expect("GET"));
+            let lost: Vec<_> = (0..40)
+                .filter(|i| held[format!("m{i}")] != json!(i))
+                .collect();
+            assert!(lost.is_empty(), "{path} lost {lost:?}");
+        }
+        data_store::store().doc_remove("policy-bdt-data", "bdt-2971");
+        data_store::store().influence_remove("if-2971");
+    }
+
+    /// #2971: a DELETE that comes while a PATCH is at work waits for it, so the
+    /// document is not brought back.
+    #[test]
+    fn a_delete_during_a_patch_is_not_undone_2971() {
+        let store = data_store::UdrDataStore::default();
+        store.doc_put("c", "k", json!({}));
+        let id = store
+            .sub_create(SubKind::SubscriptionData, "http://x/", json!({}))
+            .id;
+        std::thread::scope(|threads| {
+            let mut deletes = Vec::new();
+            let _ = store.update(DocRef::Doc("c", "k"), |_| {
+                deletes.push(threads.spawn(|| store.doc_remove("c", "k").is_some()));
+                std::thread::sleep(Duration::from_millis(100));
+                Ok::<_, ()>(json!({"patched": true}))
+            });
+            let _ = store.sub_update(&id, |_| {
+                deletes.push(threads.spawn(|| store.sub_remove(&id).is_some()));
+                std::thread::sleep(Duration::from_millis(100));
+                Ok::<_, ()>(json!({"patched": true}))
+            });
+            for delete in deletes {
+                assert!(delete.join().expect("deleted"));
+            }
+        });
+        assert_eq!(store.doc_get("c", "k"), None);
+        assert!(store.sub_get(&id).is_none());
+        let absent = |held: Option<&serde_json::Value>| held.cloned().ok_or(());
+        assert!(store.update(DocRef::Doc("c", "k"), absent).is_err());
+        assert_eq!(
+            store.doc_get("c", "k"),
+            None,
+            "a refused change stores nothing"
+        );
+        assert!(store.sub_update(&id, |_| Ok::<_, ()>(json!({}))).is_none());
+    }
+
+    /// #2972: the stored SQN is untouched by a patch that is refused, whatever its
+    /// other instructions; with `PatchReport` the good one is applied.
+    #[tokio::test]
+    async fn a_refused_sqn_patch_stores_nothing_2972() {
+        let _store = DbiTestStore::enable().await;
+        let (_udr, client) = start_udr().await;
+        let supi = "imsi-999990000029723";
+        let path = wsb6_provision(&client, supi, 0x40).await;
+        let sqn = |op: &str, v: &str| json!({"op": op, "path": "/sequenceNumber/sqn", "value": v});
+        let good = sqn("replace", "000000000060");
+        let foreign = json!({"op": "replace", "path": "/encPermanentKey", "value": "00"});
+        let stored = || nextgcore_dbi::test_store::stored_sqn(supi);
+        let negotiated = format!("{path}?supported-features=40");
+
+        patch_expecting(&client, &path, json!([good, foreign]), 400).await;
+        patch_expecting(&client, &path, json!([sqn("remove", "000000000060")]), 400).await;
+        patch_expecting(&client, &negotiated, json!([foreign]), 400).await;
+        let conditional = json!([sqn("test", "000000000020"), good]);
+        patch_expecting(&client, &negotiated, conditional, 400).await;
+        assert_eq!(stored(), Some(0x40));
+
+        let report = patch_expecting(&client, &negotiated, json!([good, foreign]), 200).await;
+        assert_eq!(report["report"][0]["path"], "/encPermanentKey");
+        assert_eq!(stored(), Some(0x60));
+    }
+
+    /// #2972: the members of a data change subscription are checked however the patch
+    /// changes them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_subscription_patch_is_checked_at_every_depth_2972() {
+        let (_udr, client) = start_udr().await;
+        let supi = "imsi-001019900029724";
+        let resp = client
+            .post_json(
+                "/nudr-dr/v2/subscription-data/subs-to-notify",
+                &json!({
+                    "callbackReference": "http://127.0.0.1:9/cb/a",
+                    "monitoredResourceUris": [data_store::am_data_path(supi)],
+                }),
+            )
+            .await
+            .expect("POST");
+        let id = json_of(&resp)["subscriptionId"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        let path = format!("/nudr-dr/v2/subscription-data/subs-to-notify/{id}");
+        let held = || data_store::store().sub_get(&id).expect("held");
+        let before = held().body;
+        for bad in [
+            json!({"op": "remove", "path": "/callbackReference"}),
+            json!({"op": "remove", "path": "/monitoredResourceUris/0"}),
+            json!({"op": "add", "path": "/monitoredResourceUris/-", "value": 5}),
+            json!({"op": "move", "from": "/callbackReference", "path": "/x"}),
+            json!({"op": "copy", "from": "/callbackReference", "path": "/subscriptionId"}),
+            json!({"op": "copy", "from": "/callbackReference", "path": "/expiry"}),
+        ] {
+            patch_expecting(&client, &path, json!([bad]), 400).await;
+            assert_eq!(held().body, before, "{bad}");
+        }
+        let more = json!([
+            {"op": "add", "path": "/monitoredResourceUris/-", "value": "/nudr-dr/v2/x"},
+            {"op": "replace", "path": "/callbackReference", "value": "http://127.0.0.1:9/cb/b"},
+        ]);
+        patch_expecting(&client, &path, more, 204).await;
+        assert_eq!(held().body["monitoredResourceUris"][1], "/nudr-dr/v2/x");
+        assert_eq!(held().notify_uri, "http://127.0.0.1:9/cb/b");
+        data_store::store().sub_remove(&id);
     }
 
     /// #87 gap 2: the remaining per-UE context documents and collections.

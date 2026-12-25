@@ -117,8 +117,6 @@ pub struct NssfEvent {
     pub id: NssfEventId,
     pub timer_id: Option<NssfTimerId>,
     pub sbi: Option<SbiEventData>,
-    /// Home context ID (pool ID)
-    pub home_id: Option<u64>,
     /// NF instance ID (for NF-related events)
     pub nf_instance_id: Option<String>,
     /// Subscription data ID (for subscription events)
@@ -133,7 +131,6 @@ impl NssfEvent {
             id,
             timer_id: None,
             sbi: None,
-            home_id: None,
             nf_instance_id: None,
             subscription_id: None,
             sbi_xact_id: None,
@@ -157,7 +154,6 @@ impl NssfEvent {
                 stream_id: Some(stream_id),
                 ..Default::default()
             }),
-            home_id: None,
             nf_instance_id: None,
             subscription_id: None,
             sbi_xact_id: None,
@@ -173,7 +169,6 @@ impl NssfEvent {
                 data: Some(data),
                 ..Default::default()
             }),
-            home_id: None,
             nf_instance_id: None,
             subscription_id: None,
             sbi_xact_id: None,
@@ -185,7 +180,6 @@ impl NssfEvent {
             id: NssfEventId::SbiTimer,
             timer_id: Some(timer_id),
             sbi: None,
-            home_id: None,
             nf_instance_id: None,
             subscription_id: None,
             sbi_xact_id: None,
@@ -194,11 +188,6 @@ impl NssfEvent {
 
     pub fn name(&self) -> &'static str {
         self.id.name()
-    }
-
-    pub fn with_home(mut self, home_id: u64) -> Self {
-        self.home_id = Some(home_id);
-        self
     }
 
     pub fn with_sbi_message(mut self, message: SbiMessage) -> Self {
@@ -296,12 +285,6 @@ mod tests {
     fn test_event_name() {
         let event = NssfEvent::new(NssfEventId::SbiServer);
         assert_eq!(event.name(), "NEXTGCORE_EVENT_SBI_SERVER");
-    }
-
-    #[test]
-    fn test_event_with_home() {
-        let event = NssfEvent::new(NssfEventId::SbiServer).with_home(123);
-        assert_eq!(event.home_id, Some(123));
     }
 
     #[test]

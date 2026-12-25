@@ -202,20 +202,28 @@ async fn bare(port: u16, req: SbiRequest) -> u16 {
     client.send_request(req).await.expect("an answer").status
 }
 
-/// The NF profile of `id` that nrfd returns for `capability`.
-async fn profile(stack: &Stack, nrf: u16, capability: &str, id: &str) -> Value {
+/// The NF profile of `id` that nrfd returns to an NF of type `requester` for
+/// `capability`, if any.
+async fn profile(
+    stack: &Stack,
+    nrf: u16,
+    requester: &str,
+    capability: &str,
+    id: &str,
+) -> Option<Value> {
     let list = format!(r#"[{{"mlAnalyticsIds":["NF_LOAD"],"flCapabilityType":"{capability}"}}]"#);
     let list = nextgcore_sbi::uri_encode::encode_query_value(&list);
     let uri = format!(
-        "/nnrf-disc/v1/nf-instances?target-nf-type=NWDAF&requester-nf-type=NWDAF\
+        "/nnrf-disc/v1/nf-instances?target-nf-type=NWDAF&requester-nf-type={requester}\
          &ml-analytics-info-list={list}"
     );
     let client = SbiClient::new(stack.pki.nrf_client_config(nrf));
     let r = client.get(&uri).await.expect("discovery");
+    assert_eq!(r.status, 200, "{uri}");
     let body: Value = serde_json::from_str(r.http.content.as_deref().unwrap_or("")).unwrap();
     let found = body["nfInstances"].as_array().expect("nfInstances");
     let of = |i: &&Value| i["nfInstanceId"] == id;
-    found.iter().find(of).expect("the profile").clone()
+    found.iter().find(of).cloned()
 }
 
 fn service<'a>(profile: &'a Value, name: &str) -> &'a Value {
@@ -289,12 +297,18 @@ async fn the_demo_runs_as_processes_against_the_real_nrf() {
     }
 
     // The profiles at the NRF.
-    let p = profile(&stack, nrf.port(), "FL_SERVER", SERVER_ID).await;
+    let port = nrf.port();
+    let p = profile(&stack, port, "NWDAF", "FL_SERVER", SERVER_ID).await;
+    let p = p.expect("the FL server");
     let provision = service(&p, "nnwdaf-mlmodelprovision");
     assert_eq!(provision["supportedFeatures"], "9", "{p}");
-    let p = profile(&stack, nrf.port(), "FL_CLIENT", C2_ID).await;
-    let training = service(&p, "nnwdaf-mlmodeltraining");
-    assert_eq!(training["allowedNfTypes"], serde_json::json!(["NWDAF"]));
+    // The training service is for an NWDAF only. `nfInstances` does not name the
+    // allowed types (TS 29.510 6.2.6.2.4), so an AMF asks as well.
+    let p = profile(&stack, port, "NWDAF", "FL_CLIENT", C2_ID).await;
+    service(&p.expect("the FL client"), "nnwdaf-mlmodeltraining");
+    if let Some(p) = profile(&stack, port, "AMF", "FL_CLIENT", C2_ID).await {
+        assert!(!p.to_string().contains("nnwdaf-mlmodeltraining"), "{p}");
+    }
 
     // Without a bearer: neither service, nor a callback on an unknown token.
     let training = "/nnwdaf-mlmodeltraining/v1/subscriptions";

@@ -40,7 +40,8 @@
 //! **Which objects.** A confirmed object is reported when its `[east, north]`
 //! lies inside or on the target area (converted once into the tracking frame,
 //! [`target_enu`]) and, if the request gives an `altitudeRange`, its altitude
-//! lies within it (bounds included).
+//! above sea level lies within it (bounds included). The range has another
+//! reference than the reported `altitude`: [`in_scope`] converts.
 
 use crate::area::Polygon;
 use crate::geo::{polygon_enu, GeoOrigin};
@@ -69,11 +70,14 @@ pub fn target_enu(origin: &GeoOrigin, sub: &Subscription) -> Polygon {
 }
 
 /// Whether `est` belongs in a report for a target area `target` (in the
-/// tracking frame) and an optional altitude range.
+/// tracking frame) and an optional altitude range. The range is above sea level
+/// (TS 23.137 Table 5.4.2-1) and the estimate's height above the ellipsoid, so
+/// `geoid_height_m`, the geoid's height above the ellipsoid, is taken off first.
 pub fn in_scope(
     origin: GeoOrigin,
     target: &Polygon,
     altitude: Option<AltitudeRange>,
+    geoid_height_m: f64,
     est: &ObjectEstimate,
 ) -> bool {
     let [e, n, _] = est.position_enu_m;
@@ -83,7 +87,7 @@ pub fn in_scope(
     match altitude {
         None => true,
         Some(r) => {
-            let h = origin.to_geodetic(est.position_enu_m).height_m;
+            let h = origin.to_geodetic(est.position_enu_m).height_m - geoid_height_m;
             (r.min_m..=r.max_m).contains(&h)
         }
     }
@@ -199,35 +203,35 @@ mod tests {
     fn an_object_is_reported_inside_or_on_the_area_and_within_the_altitude_range() {
         let area = square_enu(100.0);
         let at = |e: f64, n: f64, u: f64| est(1, [e, n, u], [0.0; 3]);
-        assert!(in_scope(ORIGIN, &area, None, &at(0.0, 0.0, 30.0)));
+        assert!(in_scope(ORIGIN, &area, None, 0.0, &at(0.0, 0.0, 30.0)));
         assert!(
-            in_scope(ORIGIN, &area, None, &at(100.0, 0.0, 30.0)),
+            in_scope(ORIGIN, &area, None, 0.0, &at(100.0, 0.0, 30.0)),
             "on the edge"
         );
-        assert!(!in_scope(ORIGIN, &area, None, &at(100.01, 0.0, 30.0)));
-        assert!(!in_scope(ORIGIN, &area, None, &at(0.0, -150.0, 30.0)));
+        assert!(!in_scope(ORIGIN, &area, None, 0.0, &at(100.01, 0.0, 30.0)));
+        assert!(!in_scope(ORIGIN, &area, None, 0.0, &at(0.0, -150.0, 30.0)));
         let r = Some(AltitudeRange {
             min_m: 20.0,
             max_m: 40.0,
         });
-        assert!(in_scope(ORIGIN, &area, r, &at(0.0, 0.0, 30.0)));
+        assert!(in_scope(ORIGIN, &area, r, 0.0, &at(0.0, 0.0, 30.0)));
         // The bounds are included: a range ending exactly at the object's
         // ellipsoid height (computed, so the comparison is exact) holds it.
         let o = at(10.0, 5.0, 30.0);
         let h = ORIGIN.to_geodetic(o.position_enu_m).height_m;
         let ending = |min_m: f64, max_m: f64| Some(AltitudeRange { min_m, max_m });
         assert!(
-            in_scope(ORIGIN, &area, ending(h, h + 10.0), &o),
+            in_scope(ORIGIN, &area, ending(h, h + 10.0), 0.0, &o),
             "at the minimum"
         );
         assert!(
-            in_scope(ORIGIN, &area, ending(h - 10.0, h), &o),
+            in_scope(ORIGIN, &area, ending(h - 10.0, h), 0.0, &o),
             "at the maximum"
         );
-        assert!(!in_scope(ORIGIN, &area, r, &at(0.0, 0.0, 19.9)));
-        assert!(!in_scope(ORIGIN, &area, r, &at(0.0, 0.0, 40.1)));
+        assert!(!in_scope(ORIGIN, &area, r, 0.0, &at(0.0, 0.0, 19.9)));
+        assert!(!in_scope(ORIGIN, &area, r, 0.0, &at(0.0, 0.0, 40.1)));
         assert!(
-            !in_scope(ORIGIN, &area, r, &at(500.0, 0.0, 30.0)),
+            !in_scope(ORIGIN, &area, r, 0.0, &at(500.0, 0.0, 30.0)),
             "outside the area"
         );
     }
@@ -339,5 +343,33 @@ mod tests {
         assert_eq!(rfc3339_ms(0), "1970-01-01T00:00:00.000Z");
         assert_eq!(rfc3339_ms(1_797_595_200_007), "2026-12-18T12:00:00.007Z");
         assert_eq!(rfc3339_ms(1_797_595_199_999), "2026-12-18T11:59:59.999Z");
+    }
+
+    /// #3101: the range is above sea level (TS 23.137 Table 5.4.2-1). With the
+    /// geoid 25 m above the ellipsoid, an object 110 m above sea level (135 m
+    /// above the ellipsoid) is within 0-120 m and one at 130 m is not; with
+    /// the geoid 25 m below, the shift is the other way.
+    #[test]
+    fn the_altitude_range_is_above_sea_level_3101() {
+        let area = square_enu(100.0);
+        let r = Some(AltitudeRange {
+            min_m: 0.0,
+            max_m: 120.0,
+        });
+        let above_sea = |h: f64, geoid: f64| {
+            in_scope(
+                ORIGIN,
+                &area,
+                r,
+                geoid,
+                &est(1, [0.0, 0.0, h + geoid], [0.0; 3]),
+            )
+        };
+        for geoid in [25.0, -25.0] {
+            assert!(above_sea(110.0, geoid), "{geoid}");
+            assert!(!above_sea(130.0, geoid), "{geoid}");
+            assert!(above_sea(1.0, geoid), "{geoid}");
+            assert!(!above_sea(-1.0, geoid), "{geoid}");
+        }
     }
 }
