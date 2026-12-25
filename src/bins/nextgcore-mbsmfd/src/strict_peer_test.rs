@@ -60,20 +60,20 @@ fn as_amf_peer(mut req: SbiRequest) -> SbiRequest {
 ///   bit3    iE-Extensions present   = 0
 ///   bits4-6 MBS-SessionID preamble (ext,nid,iE-ext) = 000
 ///   bit7    TMGI OCTET STRING(6) align pad          = 0   => byte0 = 0x00
-///   bytes1-6 TMGI = 02 F8 39 <svc0> <svc1> <svc2>
+///   bytes1-6 TMGI = <svc0> <svc1> <svc2> 02 F8 39
 fn golden_setup_req(svc: [u8; 3]) -> [u8; 7] {
-    [0x00, 0x02, 0xF8, 0x39, svc[0], svc[1], svc[2]]
+    [0x00, svc[0], svc[1], svc[2], 0x02, 0xF8, 0x39]
 }
 
 /// §9.3.5.10 MBS-DistributionReleaseRequestTransfer, no area, no TNL, cause =
 /// nas:normal-release(0). Same MBS-SessionID prefix as the setup vector:
 ///   byte0    = 0x00 (all-absent preamble + MBS-SessionID preamble + pad)
-///   bytes1-6 = TMGI 02 F8 39 <svc0> <svc1> <svc2>
+///   bytes1-6 = TMGI <svc0> <svc1> <svc2> 02 F8 39
 ///   byte7    = Cause: CHOICE nas = index 2 of 6 (3 bits) = 010; CauseNas ENUM
 ///              ext=0 (1 bit); value normal-release(0) in 2 bits = 00; align
 ///              pad 00 => 0100 0000 = 0x40
 fn golden_rel_req(svc: [u8; 3]) -> [u8; 8] {
-    [0x00, 0x02, 0xF8, 0x39, svc[0], svc[1], svc[2], 0x40]
+    [0x00, svc[0], svc[1], svc[2], 0x02, 0xF8, 0x39, 0x40]
 }
 
 /// §9.3.5.8 MBS-DistributionSetupResponseTransfer SEQUENCE preamble + TMGI
@@ -81,9 +81,9 @@ fn golden_rel_req(svc: [u8; 3]) -> [u8; 8] {
 /// transport), hand-derived per X.691:
 ///   bit0 ext=0, bit1 area=0, bit2 multicast-TNL present=1, bit3 svcArea=0,
 ///   bit4 iE-Ext=0; bits5-7 MBS-SessionID preamble 000 => byte0 = 0x20
-///   bytes1-6 TMGI = 02 F8 39 <svc0> <svc1> <svc2>
+///   bytes1-6 TMGI = <svc0> <svc1> <svc2> 02 F8 39
 fn golden_rsp_prefix(svc: [u8; 3]) -> [u8; 7] {
-    [0x20, 0x02, 0xF8, 0x39, svc[0], svc[1], svc[2]]
+    [0x20, svc[0], svc[1], svc[2], 0x02, 0xF8, 0x39]
 }
 
 /// Pre-create a multicast MBS session in the global context keyed by TMGI

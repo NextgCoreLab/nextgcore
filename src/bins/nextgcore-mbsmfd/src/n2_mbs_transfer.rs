@@ -75,9 +75,11 @@ fn decode<T: asn1_codecs::aper::AperCodec>(
     Ok(value)
 }
 
+/// The TMGI has the MBS Service ID first and the PLMN after it (TS 38.413 §9.3.1.206, TS
+/// 24.008 §10.5.6.13).
 fn session_id((plmn, service): NgapTmgi) -> g::MBS_SessionID {
-    let mut tmgi = plmn.to_vec();
-    tmgi.extend_from_slice(&service);
+    let mut tmgi = service.to_vec();
+    tmgi.extend_from_slice(&plmn);
     g::MBS_SessionID {
         tmgi: g::TMGI(tmgi),
         nid: None,
@@ -88,7 +90,7 @@ fn session_id((plmn, service): NgapTmgi) -> g::MBS_SessionID {
 fn tmgi_of(what: &str, id: &g::MBS_SessionID) -> Result<NgapTmgi, TransferError> {
     // TMGI ::= OCTET STRING (SIZE(6)), which the codec enforces on decode.
     let t = &id.tmgi.0;
-    let (plmn, service) = (t.get(..3), t.get(3..6));
+    let (service, plmn) = (t.get(..3), t.get(3..6));
     match (plmn, service) {
         (Some(p), Some(s)) if t.len() == 6 => Ok((
             p.try_into().expect("3 octets"),

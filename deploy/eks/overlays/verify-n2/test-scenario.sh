@@ -277,6 +277,19 @@ case "$*" in
     if fault accepted; then echo 'answer=20230003000000 taken=yes'
     elif fault no-answer; then echo 'answer=none taken=yes'
     else echo 'answer=40230008000001000f400166 taken=yes'; fi ;;
+  "exec deploy/mbsmf -c mbsmf -- curl "*'"mbsServiceId": "003412"'*'"serviceType": "MULTICAST"'*" http://127.0.0.1:7777/nmbsmf-mbssession/v1/mbs-sessions")
+    fault no-session && echo '{"status":500} 500' || echo '{"mbsSession":{}} 201' ;;
+  "logs deploy/mbsmf -c mbsmf") cat "${STUB}/mbsmf.log" 2>/dev/null || true ;;
+  "exec deploy/n2-peer -c peer -- perl /verify/peer.pl amf 38412 gnb 60 "*" 4045="*)
+    echo 'connect=COOKIE-ACK port=59206'
+    echo 'ngap=20150027000004 after=0'
+    fault wrong-smf && { echo 'ngap=20450021000002 after=0'; echo 'end=none after=61 unanswered=1'; exit; }
+    echo 'ngap=40450022000003 after=1'
+    if fault no-session || fault no-delivery; then echo 'ngap=40450022000003 after=1'; echo 'end=none after=61 unanswered=2'; exit; fi
+    echo 'ngap=20450021000002 after=1'
+    fault gnb-left || echo '[INFO nextgcore_mbsmfd] ContextUpdate AMF release (TMGI [00, 34, 12]): last holder gone' >>"${STUB}/mbsmf.log"
+    echo 'ngap=2046000e000001 after=1'
+    echo 'end=done after=1 unanswered=0' ;;
   "exec deploy/n2-peer -c peer -- perl /verify/peer.pl amf 38412 gnb 60 "*)
     echo 'connect=COOKIE-ACK port=50725'
     echo 'ngap=20150027000004 after=0'
@@ -317,9 +330,9 @@ case "$*" in
     printf 'amf:\n  tai:\n    - plmn_id:\n        mcc: "999"\n        mnc: "70"\n      tac: 1\n'
     fault two-tacs && printf '    - tac: 1\n      tac: 1\n' || true ;;
   "patch configmap nextgcore-configs --type merge -p "*) echo "${*: -1}" >"${STUB}/patch"; echo "${*: -1}" >>"${STUB}/patches" ;;
-  "get pods -l app.kubernetes.io/name in (amf,gnb,n2-peer,n2-gnb) -o jsonpath="*)
+  "get pods -l app.kubernetes.io/name in (amf,gnb,mbsmf,n2-peer,n2-gnb) -o jsonpath="*)
     # The AMF's old pod is still ending.
-    fault restarted && printf 'amf=0 amf=1 gnb=0 peer=0 ' || printf 'amf=0 amf=0 gnb=0 peer=0 ' ;;
+    fault restarted && printf 'amf=0 amf=1 gnb=0 mbsmf=0 peer=0 ' || printf 'amf=0 amf=0 gnb=0 mbsmf=0 peer=0 ' ;;
   *) echo "unexpected: kubectl $*" >&2; exit 1 ;;
 esac
 STUB
@@ -334,15 +347,15 @@ run() { # NAME CASE [FAULT]
 fails() { # FAULT CASE TEXT: with FAULT, all cases but CASE pass, and TEXT is what was seen
   local d="fault-$1"
   if run "${d}" all "$1"; then nok "$1: the run passed"; cat "${T}/${d}/log"; return; fi
-  if [[ "$(grep '^FAIL ' "${T}/${d}/log" | cut -d: -f1)" == "FAIL $2" && "$(grep -c '^PASS ' "${T}/${d}/log")" == 7 ]] \
+  if [[ "$(grep '^FAIL ' "${T}/${d}/log" | cut -d: -f1)" == "FAIL $2" && "$(grep -c '^PASS ' "${T}/${d}/log")" == 8 ]] \
     && grep -qF -- "$3" "${T}/${d}/log"; then ok "$1: $2 fails, and no other"; else nok "$1"; cat "${T}/${d}/log"; fi
 }
-run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == 8 ]] && grep -qxF '[scenario] PASS: 8 case(s)' "${T}/good/log" \
+run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == 9 ]] && grep -qxF '[scenario] PASS: 9 case(s)' "${T}/good/log" \
   && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
 sed 's/^/# /' "${T}/good/log"
 [[ "$(grep -c 'tac: 2' "${T}/good/stub/patches")" == 1 ]] && tail -1 "${T}/good/stub/patches" | grep -qF 'tac: 1' \
   && ok "the AMF gets its configuration back" || nok "the AMF's configuration"
-for c in no-setup handshake restart lost-gnb refused-gnb additional take-back mbs; do
+for c in no-setup handshake restart lost-gnb refused-gnb additional take-back mbs mbs-delivery; do
   run "alone-${c}" "${c}" && [[ "$(grep '^PASS ' "${T}/alone-${c}/log" | cut -d: -f1)" == "PASS ${c}" ]] \
     && ok "${c} alone" || { nok "${c} alone"; cat "${T}/alone-${c}/log"; }
 done
@@ -383,6 +396,10 @@ not-restored|mbs|again=2015,0047
 not-relayed|mbs|again=2015,0044,0043 transfer=N2_NOT_SENT
 not-released|mbs|again=2015,0044,0047 transfer=
 context-kept|mbs|after=204
+no-session|mbs-delivery|create=500
+wrong-smf|mbs-delivery|got=2015,2045 gone=no
+no-delivery|mbs-delivery|got=2015,4045,4045 gone=no
+gnb-left|mbs-delivery|got=2015,4045,2045,2046 gone=no
 FAULTS
 run no-metric all no-metric && nok "no metric: the run passed" || {
   [[ "$(grep '^FAIL ' "${T}/no-metric/log" | cut -d: -f1 | xargs)" == "FAIL no-setup FAIL refused-gnb" ]] \
@@ -426,6 +443,14 @@ base = yaml.safe_load(get('ConfigMap', 'nextgsim-configs')['data']['gnb.yaml'])
 own = {'link_ip', 'ngap_ip', 'gtp_ip'}
 assert {conf[k] for k in own} == {'127.0.0.1'} and conf['amf_configs'] == [{'address': '127.0.0.1', 'port': 38412}]
 assert all(conf[k] == base[k] for k in base if k not in own | {'amf_configs', 'upf_addr'}) and conf['upf_addr'] is None
+# mbs-delivery: an MB-SMF that the NRF knows by its certificate, and that nothing else reaches.
+d = get('Deployment', 'mbsmf')
+pod = d['spec']['template']['spec']
+(m,) = pod['containers']
+assert d['metadata']['namespace'] == 'nextg-demo' and not pod.get('hostNetwork')
+assert m['securityContext'] == {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}}
+assert [v['secret']['secretName'] for v in pod['volumes']] == ['nf-tls-mbsmf']
+assert not any(d['kind'] == 'Service' and d['spec'].get('selector', {}).get('app.kubernetes.io/name') == 'mbsmf' for d in docs)
 # What refused-gnb changes, and what the gNB then has.
 amf = yaml.safe_load(get('ConfigMap', 'nextgcore-configs')['data']['amf.yaml'])['amf']
 assert [t['tac'] for t in amf['tai']] == [1] and 'setup_timeout_ms' not in amf['ngap']

@@ -378,7 +378,7 @@ mod tests {
     #[tokio::test]
     async fn a_transport_request_is_answered_with_a_container_3119() {
         let (_amf, _requests, _, token) = session_at_amf([0x31, 0x19, 0x01], &[]).await;
-        let tmgi = [0x00, 0xf1, 0x10, 0x31, 0x19, 0x01];
+        let tmgi = [0x31, 0x19, 0x01, 0x00, 0xf1, 0x10];
         let body = json!({
             "mbsSessionId": { "tmgi": { "mbsServiceId": "311901" } },
             "areaSessionId": 5,
@@ -408,7 +408,7 @@ mod tests {
         assert_eq!(rsp.http.parts[0].content_id.as_deref(), Some("n2-1"));
         assert_eq!(rsp.http.parts[0].data[..], failure[..]);
 
-        let other = [0x00, 0xf1, 0x10, 0xff, 0xff, 0xff];
+        let other = [0xff, 0xff, 0xff, 0x00, 0xf1, 0x10];
         for (transfer, why) in [
             (Some(transport_request(other)), "another session's TMGI"),
             (Some(vec![0x00, 0x01]), "not a transfer"),

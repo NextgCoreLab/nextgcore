@@ -3758,6 +3758,9 @@ impl NgapServer {
         // Namf_MBSCommunication N2MessageTransfer. Dormant when none waits.
         self.process_mbs_transfers().await;
 
+        // #3412: the answers to Distribution Setup and Release Requests.
+        self.process_mbs_distribution().await;
+
         // Page every CM-IDLE UE a Namf N1N2MessageTransfer queued (#512, TS 23.502
         // §4.2.3.3): PAGING to the gNBs serving its registration area, T3513
         // retransmission, and the failure notification on final expiry.
@@ -4455,6 +4458,11 @@ impl NgapServer {
                 // starts BroadcastSessionReleaseRequired (75, #3253).
                 Box::pin(self.handle_broadcast_outcome(association_id, procedure_code, data))
                     .await?;
+            }
+            Some(69) | Some(70) => {
+                // DISTRIBUTION SETUP (69) and RELEASE (70) REQUEST (TS 38.413 §8.18.1,
+                // §8.18.2): the gNB starts both, the MB-SMF answers them (#3412).
+                Box::pin(self.handle_distribution_request(association_id, data)).await?;
             }
             Some(71) | Some(72) | Some(73) | Some(74) => {
                 // MBS procedures (TS 23.247, TS 38.413 §9.2.9):
@@ -25508,11 +25516,8 @@ impl NgapServer {
 
         match procedure_code {
             Some(71) => {
-                // The gNB's UL TEID would arrive in the activation response's
-                // transfer. It is NOT read here: multicast transport is
-                // established by the Distribution Setup procedures (69/70), which
-                // this AMF does not yet drive, so there is nowhere for a TEID to
-                // be used. Recording one would be a value with no consumer.
+                // No TEID is read here: the transport is established by the
+                // Distribution Setup (69), between the gNB and the MB-SMF (#3412).
                 let all = mcast.session_activation_response(session_id, gnb_id, None, success);
                 log::info!(
                     "MBS activation outcome: session={session_id} gnb={gnb_id} \

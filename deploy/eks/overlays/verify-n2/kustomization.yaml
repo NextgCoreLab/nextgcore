@@ -7,6 +7,7 @@
 #   peer.yaml          n2-peer, a pod with the stock AMF image that only waits
 #   gnb.yaml           n2-gnb, a second gNB with peer.pl as its AMF, for the case take-back
 #   n2-gnb.yaml        its configuration
+#   mbsmf.yaml         an MB-SMF, for the case mbs-delivery
 #   peer.pl            the SCTP peer that scenario.sh runs in both
 #   scenario.sh        the run; see its header
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
@@ -21,6 +22,7 @@ resources:
   - ../demo
   - peer.yaml
   - gnb.yaml
+  - mbsmf.yaml
 patches:
   - target:
       kind: Deployment

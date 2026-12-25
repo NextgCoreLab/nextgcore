@@ -29,6 +29,10 @@
 #               #2838  An N2MessageTransfer reaches it as MULTICAST SESSION ACTIVATION REQUEST. It
 #                      answers, and asks for the release of the broadcast session: it gets the
 #                      Release Request, and the AMF has the session no more (404).
+#   mbs-delivery #3412 gNB 77 asks for the shared delivery of two multicast sessions. No MB-SMF has
+#                      the first: DISTRIBUTION SETUP FAILURE, "unknown MBS Session ID". The AMF
+#                      finds the MB-SMF of the second one at the NRF: RESPONSE. The gNB releases
+#                      it, and the MB-SMF knows that no gNB is left.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. At the end no container may have restarted.
@@ -38,7 +42,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="no-setup handshake restart lost-gnb refused-gnb additional take-back mbs"
+CASES="no-setup handshake restart lost-gnb refused-gnb additional take-back mbs mbs-delivery"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
@@ -270,8 +274,30 @@ case_mbs() {
   [[ "${seen}" == "create=201 first=2015,0044 again=2015,0044,0047,0043 transfer=N2_INFO_TRANSFER_INITIATED after=404" ]]
 }
 
+# The session 003412 is made at the MB-SMF, 003413 is not. Its Setup and Release from gNB 77, and the
+# beginning of what it gets: the session ID, then the transfer or the cause.
+TMGI='"mbsSessionId": {"tmgi": {"mbsServiceId": "003412", '"${PLMN}"'}}'
+UNKNOWN=0045001a000002012b00070000341399f907012d0008070000341399f907
+SETUP=0045001a000002012b00070000341299f907012d0008070000341299f907
+RELEASE=00460022000003012b00070000341299f907012c000a090000341299f9070000000f40020000
+at_mbsmf() { "${K[@]}" exec deploy/mbsmf -c mbsmf -- curl -s --http2-prior-knowledge --max-time 5 "$@" 2>/dev/null; }
+left() { "${K[@]}" logs deploy/mbsmf -c mbsmf 2>/dev/null | grep -c 'ContextUpdate AMF release .*last holder gone'; }
+one_left() { (($(left) == $1 + 1)); }
+case_mbs-delivery() {
+  local created before gone=no
+  before="$(left)"
+  created="$(at_mbsmf -w ' %{http_code}' -H 'Content-Type: application/json' \
+    -d "{\"mbsSession\": {${TMGI}, \"serviceType\": \"MULTICAST\"}}" \
+    http://127.0.0.1:7777/nmbsmf-mbssession/v1/mbs-sessions | tee "${S}/mbs-delivery-create.json")"
+  peer mbs-delivery gnb 60 "${GNB_SETUP}" "2015=${UNKNOWN}" "4045=${SETUP}" "2045=${RELEASE}" "2046=end"
+  wait_for 10 one_left "${before}" && gone=yes
+  seen="create=${created##* } got=$(ngap mbs-delivery) gone=${gone}"
+  [[ "${seen}" == "create=201 got=2015,4045,2045,2046 gone=yes" ]]
+}
+
 "${K[@]}" rollout status deployment/n2-gnb --timeout=180s >/dev/null || die "n2-gnb did not become ready"
 "${K[@]}" rollout status deployment/n2-peer --timeout=180s >/dev/null || die "n2-peer did not become ready"
+"${K[@]}" rollout status deployment/mbsmf --timeout=180s >/dev/null || die "mbsmf did not become ready"
 wait_for 60 is amf_gnb_count 1 || die "the gNB has not set NG up before the first case"
 : >"${S}/results.txt"
 failed=""
@@ -282,10 +308,10 @@ for c in ${CASES}; do
   printf '%s %s: %s\n' "${v}" "${c}" "${seen}" | tee -a "${S}/results.txt"
 done
 amf_log >"${S}/amf.log"
-"${K[@]}" get pods -l 'app.kubernetes.io/name in (amf,gnb,n2-peer,n2-gnb)' \
+"${K[@]}" get pods -l 'app.kubernetes.io/name in (amf,gnb,mbsmf,n2-peer,n2-gnb)' \
   -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.name}={.restartCount} {end}{end}' >"${S}/restarts.txt"
 # A pod that is still ending is listed too: each container once, unless their counts differ.
 restarts="$(tr ' ' '\n' <"${S}/restarts.txt" | sort -u | xargs)"
-[[ "${restarts}" == "amf=0 gnb=0 peer=0" ]] || die "containers restarted, or are not there: ${restarts}"
+[[ "${restarts}" == "amf=0 gnb=0 mbsmf=0 peer=0" ]] || die "containers restarted, or are not there: ${restarts}"
 [[ -z "${failed}" ]] || die "not every case gave what it must:${failed}"
 say "PASS: $(grep -c . "${S}/results.txt") case(s)"
