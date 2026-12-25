@@ -135,6 +135,7 @@ impl Rig {
         ue.id = id;
         ue.suci = Some(ctx.suci.clone());
         ue.supi = Some(supi.clone());
+        ue.uecm_dereg_token = Some(format!("token-{id}"));
         ue.pei = Some(format!("imeisv-{n:016}"));
         ue.current_guti = guti.clone();
         ue.next_guti = guti;

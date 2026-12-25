@@ -381,6 +381,7 @@ mod authentication_result;
 /// The PDU sessions of a UE that moves between AMFs.
 mod context_transfer;
 /// #2816: EAP-AKA', between the UE and the AUSF.
+mod deregistration;
 mod eap_authentication;
 mod failed_authentication;
 /// #1796: Broadcast Session Setup / Release toward NG-RAN for Namf_MBSBroadcast.
@@ -2696,6 +2697,8 @@ pub struct NgapServer {
     /// UEs whose gNB gets a new AS key when a running procedure has ended (#2810).
     waiting_as_keys: std::collections::BTreeSet<u64>,
     location_reporting: location_reporting::LocationReporting,
+    /// Deregistrations that wait for their UE to answer a page.
+    held_deregistrations: Vec<deregistration::HeldDeregistration>,
     /// The same supervision for the PREPARED answers to a target's Acknowledge. Like the
     /// PREPARING wait, it runs before the source has its HANDOVER COMMAND, so the two
     /// together count against the source's TNGRELOCprep (TS 38.413 §8.4.1.2; #978 review
@@ -3620,6 +3623,7 @@ impl NgapServer {
             handover_cancelled_psis: HashMap::new(),
             waiting_as_keys: Default::default(),
             location_reporting: Default::default(),
+            held_deregistrations: Vec::new(),
             ho_preparation_wait: handover_smf_wait_from_env("AMF_HANDOVER_PREPARATION_SMF_WAIT_MS"),
             ho_command_wait: handover_smf_wait_from_env("AMF_HANDOVER_COMMAND_SMF_WAIT_MS"),
             eps_ho_in_flight: HashMap::new(),
@@ -5179,9 +5183,7 @@ impl NgapServer {
                             smf,
                         }
                     }));
-                    self.terminate_policy_associations(amf_ue_ngap_id);
-                    // #1876: a de-registration an NG Reset aborted is a de-registration.
-                    self.count_out_at_nsacf(amf_ue_ngap_id);
+                    self.end_registration(amf_ue_ngap_id);
                     self.forget_ue(amf_ue_ngap_id);
                 }
                 Some(ConnectionEnd::Idle) => {
@@ -6755,30 +6757,14 @@ impl NgapServer {
         state.amf_ue.registration_type = req.registration_type;
         state.amf_ue.nas_ue_tsc = req.tsc;
         state.amf_ue.nas_ue_ksi = req.ksi;
-        // #116: EPC NAS ("S1 mode") support from the UE's 5GMM capability IE
-        // (TS 24.501 §9.11.3.1 octet 3 bit 1). `gmm_capability.s1_mode` had no writer
-        // at all before this, so `build_registration_accept` could not obey
-        // §5.5.1.2.4 -- which makes the IWK N26 indication conditional on precisely
-        // this bit. Recorded here, with the other capability-shaped fields, so it is
-        // set before any branch that reads it.
-        state.amf_ue.gmm_capability.s1_mode = req.s1_mode;
-        // #3089: for the LMF. A request without the IE (a periodic update, or the
-        // cleartext part of an initial one) says nothing about LPP.
-        if req.lpp.is_some() {
-            state.amf_ue.gmm_capability.lpp = req.lpp;
-        }
-        // #570: RACS (TS 24.501 §5.4.4.1). The bit is re-read on every registration;
-        // an ID the UE presents is one it already holds.
-        state.amf_ue.racs_supported = req.racs_supported;
         if let Some(id) = req.ue_radio_capability_id.clone() {
             if state.amf_ue.ue_radio_capability_id.as_ref() != Some(&id) {
                 if let Some(rollback) = state.reauth_rollback.as_mut().or(kept.as_mut()) {
-                    rollback.requested_capability_id = Some(id.clone());
+                    rollback.requested_capability_id = Some(id);
                 }
             }
-            state.amf_ue.ue_radio_capability_id = Some(id);
-            state.amf_ue.ue_radio_capability_id_known_to_ue = true;
         }
+        req.store_ies(&mut state);
         // Computed here, before anything moves a field out of `req` (the security
         // capability below is not `Copy`): this predicate reads three of them.
         let guti_mapped_from_eps = req.guti_is_mapped_from_eps();
@@ -6788,12 +6774,6 @@ impl NgapServer {
                  the 5GS network feature support IE with IWK N26 (TS 24.501 §5.5.1.2.4)"
             );
         }
-        // #91: park the UE policy container for the Npcf_UEPolicyControl_Create that
-        // happens later in the procedure. Overwritten, not merged, on a re-sent
-        // Registration Request: the latest one is the UE's current installed set, and
-        // a stale UPSI list would have the PCF compute the diff against the wrong
-        // baseline. `None` clears it for the same reason.
-        state.ue_policy_container = req.ue_policy_container().map(|c| c.to_vec());
         // Store the UE security capability EXACTLY as received so the
         // Security Mode Command replays it (TS 33.501 Section 6.7.2). A periodic
         // update may omit this IE (TS 24.501 §8.2.6), so keep an existing context's
@@ -6885,22 +6865,7 @@ impl NgapServer {
                 // external USS interface is a documented stub (see
                 // `notify_uss_authorization`).
                 if let Some(ref caa_id) = req.uav_indication {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let mut uav = crate::context::UavAuthorizationContext::new(caa_id, &suci);
-                    let (min_lat, max_lat, min_lon, max_lon, min_alt, max_alt) =
-                        uav_geofence_config();
-                    uav.set_geofence(min_lat, max_lat, min_lon, max_lon, min_alt, max_alt);
-                    // Authorize for a 1-hour flight window from now.
-                    uav.grant_authorization(now, now + 3600);
-                    notify_uss_authorization(caa_id, &suci);
-                    log::info!(
-                        "UAV registration: aerial UE authorized (CAA-ID={caa_id}); geofence \
-                         lat=[{min_lat},{max_lat}] lon=[{min_lon},{max_lon}] alt=[{min_alt},{max_alt}]"
-                    );
-                    state.amf_ue.uav_auth = Some(uav);
+                    authorize_uav(&mut state.amf_ue, caa_id, &suci);
                 }
 
                 // RedCap (Rel-17, TS 38.101): a reduced-capability UE gets a
@@ -8834,32 +8799,10 @@ impl NgapServer {
         // TS 24.501 §4.4.6: the Requested NSSAI is a non-cleartext IE, so it is
         // taken ONLY from the integrity-protected replay here (never from the
         // unprotected initial Registration Request).
-        let mut replayed_requested_nssai: Vec<SNssai> = Vec::new();
-        let mut replayed_session_ies: Option<ServiceRequestSessionIes> = None;
+        let mut whole_request = None;
         if let Some(replayed) = extract_nas_message_container(nas) {
             if let Some(inner) = parse_registration_request_pdu(&replayed) {
-                replayed_requested_nssai = inner.requested_nssai.clone();
-                replayed_session_ies = registration_update_session_ies(&replayed);
-                // #570: the UE radio capability ID is non-cleartext (TS 24.501
-                // §4.4.6), so on an initial registration it arrives here, in the
-                // replay, and the RACS bit with it.
-                let (racs, presented) =
-                    (inner.racs_supported, inner.ue_radio_capability_id.clone());
-                self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
-                    s.amf_ue.racs_supported |= racs;
-                    // #3089: the 5GMM capability is non-cleartext as well.
-                    if inner.lpp.is_some() {
-                        s.amf_ue.gmm_capability.lpp = inner.lpp;
-                    }
-                    // #2796: so is the UE policy container.
-                    if let Some(container) = inner.ue_policy_container() {
-                        s.ue_policy_container = Some(container.to_vec());
-                    }
-                    if let Some(id) = presented {
-                        s.amf_ue.ue_radio_capability_id = Some(id);
-                        s.amf_ue.ue_radio_capability_id_known_to_ue = true;
-                    }
-                });
+                whole_request = Some((inner.clone(), registration_update_session_ies(&replayed)));
                 if let Some(replayed_caps) = inner.sec_cap {
                     let stored = self
                         .ue_auth_state
@@ -8953,14 +8896,22 @@ impl NgapServer {
         // clone, so the PEI/IMEISV, the replayed Requested NSSAI and the T3560 stop
         // below were all written to a copy and dropped.
         let Some(need_pei) = self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
-            // Populate the Requested NSSAI from the integrity-protected replay
-            // (TS 24.501 §4.4.6); the unprotected initial request no longer sets
-            // it. Empty replay leaves it empty (subscription/PLMN config drive
-            // the Allowed NSSAI downstream).
-            state.amf_ue.requested_nssai = replayed_requested_nssai;
-            // Not in cleartext either: the PDU session status and the Uplink data status.
-            if replayed_session_ies.is_some() {
-                state.registration_session_ies = replayed_session_ies;
+            // The Requested NSSAI comes from the integrity-protected replay only (TS 24.501
+            // §4.4.6). Without one the subscription and the PLMN decide.
+            state.amf_ue.requested_nssai.clear();
+            if let Some((request, session_ies)) = whole_request {
+                request.store_ies(state);
+                state.amf_ue.requested_nssai = request.requested_nssai;
+                if session_ies.is_some() {
+                    state.registration_session_ies = session_ies;
+                }
+                if let Some(caa_id) = &request.uav_indication {
+                    let name = match state.suci.as_str() {
+                        "" => state.amf_ue.supi.clone().unwrap_or_default(),
+                        suci => suci.to_string(),
+                    };
+                    authorize_uav(&mut state.amf_ue, caa_id, &name);
+                }
             }
             // Stop T3560
             if matches!(
@@ -10390,6 +10341,9 @@ impl NgapServer {
     /// to the one its new N2 connection was given. A UE coming back from CM-IDLE
     /// arrives under a fresh id (#518, #609).
     fn rekey_ue_sessions(&mut self, old_id: u64, new_id: u64) {
+        if old_id != new_id {
+            self.note_moved_ue(old_id, new_id);
+        }
         self.sbi_offload.rekey_ue(old_id, new_id);
         // #2370 review m5: the emergency context, and with it which session is the
         // emergency PDU session, follows the UE. Left under the old ID, a UE back from
@@ -10964,7 +10918,6 @@ impl NgapServer {
                 .retain(|(ue, _), _| *ue != held_id);
             self.ul_request_types.retain(|(ue, _), _| *ue != held_id);
             self.ul_named_slices.retain(|(ue, _), _| *ue != held_id);
-            self.note_moved_ue(held_id, amf_ue_ngap_id);
             log::info!(
                 "UE {held_id} is UE {amf_ue_ngap_id} now: a message on its new connection \
                  passed the integrity check (TS 24.501 §4.4.4.3)"
@@ -13396,8 +13349,8 @@ impl NgapServer {
     }
 
     /// Handle UE-initiated Deregistration Request (TS 24.501 Section 5.5.2.2):
-    /// release all PDU sessions at the SMF, purge the UDM registration, send
-    /// Deregistration Accept (unless switch-off) and release the NG context
+    /// send Deregistration Accept (unless switch-off), release all PDU sessions at the
+    /// SMF, end the registration at the other NFs and release the NG context
     async fn handle_deregistration_request_nas(
         &mut self,
         association_id: u64,
@@ -13410,47 +13363,38 @@ impl NgapServer {
         let switch_off = dereg_type & 0x08 != 0;
         log::info!("Deregistration Request from UE {amf_ue_ngap_id} (switch_off={switch_off})");
 
-        // Release every PDU session at the SMF (TS 23.502 Section 4.2.2.3.2
-        // step 5: Nsmf_PDUSession_ReleaseSMContext)
-        self.release_all_pdu_sessions(amf_ue_ngap_id).await;
-
-        self.remove_authentication_result(amf_ue_ngap_id);
-        // Purge the AMF registration at UDM
-        if let Some(state) = self.ue_auth_state.get(amf_ue_ngap_id) {
-            if let Some(supi) = state.amf_ue.supi.clone() {
-                self.spawn_udm_purge(
-                    supi,
-                    registered_uecm_guami(&state.amf_ue),
-                    state.sbi_priority(),
-                );
-            }
-        }
-
         // Deregistration Accept (not sent when the UE switched off,
         // TS 24.501 Section 5.5.2.2.2)
         if !switch_off {
             let plain = gmm_build::build_deregistration_accept(&AmfUe::default())
                 .unwrap_or_else(|| vec![0x7E, 0x00, 0x46]);
             let pdu = self.protect_nas(amf_ue_ngap_id, &plain).unwrap_or(plain);
-            self.send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &pdu)
-                .await?;
-            log::info!("Deregistration Accept sent to UE {amf_ue_ngap_id}");
+            self.deliver_nas_best_effort(
+                association_id,
+                amf_ue_ngap_id,
+                ran_ue_ngap_id,
+                &pdu,
+                "the Deregistration Accept",
+            )
+            .await;
         }
 
         self.finish_deregistration(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
             .await
     }
 
-    /// Common tail of both deregistration directions: terminate the PCF UE
-    /// Policy Association (Wave-6 E7), drop the NAS state and release the NG
-    /// UE context (Cause NAS deregister)
+    /// Common tail of both deregistration directions, and of one the UE does not answer:
+    /// release the PDU sessions (TS 23.502 §4.2.2.3.2 step 2, §4.2.2.3.3 step 4), end the
+    /// registration at the other NFs, drop the NAS state and release the NG UE context
+    /// (Cause NAS deregister)
     async fn finish_deregistration(
         &mut self,
         association_id: u64,
         amf_ue_ngap_id: u64,
         ran_ue_ngap_id: u32,
     ) -> Result<()> {
-        self.deregistered_ue_cleanup(amf_ue_ngap_id);
+        self.release_all_pdu_sessions(amf_ue_ngap_id).await;
+        self.end_registration(amf_ue_ngap_id);
         // Cause: NAS deregister (TS 38.413 Section 9.3.1.2, CauseNas value 2)
         self.release_ue(association_id, amf_ue_ngap_id, ran_ue_ngap_id, 2)
             .await
@@ -13565,8 +13509,7 @@ impl NgapServer {
         // LOSS_OF_CONNECTIVITY: §6.2 (`29518-k00.txt:24089-24098`) names three triggers,
         // "when Mobile Reachable timer expires in the AMF..., when the UE detaches and
         // when AMF deregisters from UDM for an active UE". #398 wired the first;
-        // deregistration is the other two, and both happen here -- the UDM purge runs in
-        // `handle_deregistration_request_nas` just above. `DEREGISTERED` is the
+        // deregistration is the other two, and both happen here. `DEREGISTERED` is the
         // `LossOfConnectivityReason` for exactly that
         // (`TS29518_Namf_EventExposure.yaml:1610`), distinct from the
         // `MAX_DETECTION_TIME_EXPIRED` #398 reports for the timer trigger -- so a
@@ -13584,7 +13527,10 @@ impl NgapServer {
             .filter(|s| s.registered || s.amf_ue.supi.is_some())
         {
             crate::namf_server::fire_registration_state_report(&state.amf_ue, false);
-            crate::namf_server::fire_loss_of_connectivity(&state.amf_ue, "DEREGISTERED");
+            // Lost already, and reported, when the mobile reachable timer expired.
+            if !state.mobile_reachable_expired {
+                crate::namf_server::fire_loss_of_connectivity(&state.amf_ue, "DEREGISTERED");
+            }
         }
 
         self.remove_ue_record(amf_ue_ngap_id);
@@ -17248,6 +17194,17 @@ impl NgapServer {
                 continue;
             }
             let gmm_cause = item.gmm_cause.map(GmmCause::from);
+            let idle = self
+                .ue_auth_state
+                .with_mut(item.amf_ue_ngap_id, |s| s.is_cm_idle());
+            if idle == Some(true) {
+                self.hold_deregistration(
+                    item.amf_ue_ngap_id,
+                    item.reregistration_required,
+                    gmm_cause,
+                );
+                continue;
+            }
             if let Err(e) = self
                 .send_network_initiated_deregistration(
                     item.amf_ue_ngap_id,
@@ -17262,6 +17219,7 @@ impl NgapServer {
                 );
             }
         }
+        self.process_held_deregistrations().await;
     }
 
     /// Drain the PWS N2 relay queue the Namf `non-ue-n2-messages/transfer`
@@ -18616,9 +18574,7 @@ impl NgapServer {
                      the UE is de-registered (TS 24.501 §5.5.2.3.5 b))"
                 );
                 self.offload_release_held_sessions(id);
-                self.terminate_policy_associations(id);
-                // #1876: and so is one a release aborted.
-                self.count_out_at_nsacf(id);
+                self.end_registration(id);
                 self.forget_ue(id);
                 return Ok(());
             }
@@ -19012,21 +18968,7 @@ impl NgapServer {
                         "Implicit deregistration timer expired for UE {amf_ue_ngap_id}: \
                          deregistering implicitly (TS 24.501 §5.3.7)"
                     );
-                    // Cleared BEFORE the await: the release below yields, and a
-                    // sweep that ran in between must not see this deadline still
-                    // due and start a second implicit deregistration.
-                    self.ue_auth_state
-                        .with_mut(amf_ue_ngap_id, |s| s.reachability = None);
-                    // #1185 review m1: with the UE context store, a UE gone quiet here may
-                    // have been taken over by another AMF of the set; its sessions and
-                    // policies are then not this AMF's to release.
-                    if self.check_owner_before(
-                        amf_ue_ngap_id,
-                        ue_context_takeover::AfterOwnerCheck::ImplicitDeregistration,
-                    ) {
-                        continue;
-                    }
-                    self.implicit_deregistration(amf_ue_ngap_id).await;
+                    self.deregister_unreachable_ue(amf_ue_ngap_id).await;
                 }
             }
         }
@@ -19034,16 +18976,14 @@ impl NgapServer {
     }
 
     /// The implicit deregistration of UE `amf_ue_ngap_id` (TS 24.501 §5.3.7): its PDU
-    /// sessions and policy associations are released and its context dropped. No NAS
+    /// sessions and its registration at the other NFs end and its context is dropped. No NAS
     /// message: the UE is unreachable.
     async fn implicit_deregistration(&mut self, amf_ue_ngap_id: u64) {
+        let Some(state) = self.ue_auth_state.get(amf_ue_ngap_id) else {
+            return;
+        };
         self.release_all_pdu_sessions(amf_ue_ngap_id).await;
-        // #622: an implicit deregistration is a deregistration, so the PCF's
-        // policy associations end with it (TS 23.502 §4.16.3.2). Before
-        // `forget_ue`, which drops the ids.
-        self.terminate_policy_associations(amf_ue_ngap_id);
-        // #1876: and the NSACF counts the UE out.
-        self.count_out_at_nsacf(amf_ue_ngap_id);
+        self.end_registration(amf_ue_ngap_id);
         // `forget_ue`, not a bare remove (#356): this path never reaches
         // `release_ue` -- deliberately, since no NAS message can be sent to an
         // unreachable UE -- so it is the third place an emergency context has
@@ -19052,18 +18992,7 @@ impl NgapServer {
         // The global context's RAN UE and AMF UE entries go too, or the
         // implicit deregistration would free the NAS state and leave the NGAP
         // one behind -- a UE that is deregistered and still occupies an id.
-        let handle = crate::context::amf_self();
-        let ids = handle
-            .read()
-            .ok()
-            .and_then(|ctx| ctx.ran_ue_find_by_amf_ue_ngap_id(amf_ue_ngap_id))
-            .map(|ran_ue| (ran_ue.id, ran_ue.amf_ue_id));
-        if let Some((ran_ue_id, amf_ue_id)) = ids {
-            if let Ok(ctx) = handle.read() {
-                ctx.ran_ue_remove(ran_ue_id);
-                ctx.amf_ue_remove(amf_ue_id);
-            }
-        }
+        self.forget_global_ue_entries(amf_ue_ngap_id, &state);
     }
 
     /// Process GMM procedure timers: retransmit up to the configured maximum,
@@ -19224,11 +19153,7 @@ impl NgapServer {
                     // being reachable without the map entry. `release_ue` -> `forget_ue`
                     // owns the removal.
                     self.ue_auth_state.insert(amf_ue_ngap_id, state);
-                    self.release_all_pdu_sessions(amf_ue_ngap_id).await;
-                    // #622: the UE is deregistered locally, so its policy associations
-                    // are terminated too. Before `release_ue`, which drops the ids.
-                    self.terminate_policy_associations(amf_ue_ngap_id);
-                    self.release_ue(association_id, amf_ue_ngap_id, ran_ue_ngap_id, 2)
+                    self.finish_deregistration(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
                         .await
                 }
             };
@@ -19822,34 +19747,12 @@ impl NgapServer {
     /// ([`crate::ue_store::UeStore::end_udm_registration`]). Nothing here is awaited: the
     /// loss of one association can end many such UEs at once.
     fn undo_registration_at_peers(&mut self, amf_ue_ngap_id: u64) -> bool {
-        let Some((state, last)) = self.ue_auth_state.end_udm_registration(amf_ue_ngap_id) else {
-            return false;
-        };
-        let Some(supi) = state.amf_ue.supi.clone() else {
+        let Some(last) = self.purge_at_udm(amf_ue_ngap_id) else {
             return false;
         };
         self.terminate_policy_associations(amf_ue_ngap_id);
-        let priority = state.sbi_priority();
-        if let Some(subscription) = state.sdm_subscription_id {
-            let udm = state.sdm_subscription_udm.or_else(|| self.pinned_udm());
-            let supi = supi.clone();
-            // As many at once as purges, together with them.
-            let permits = Arc::clone(&self.udm_purge_permits);
-            tokio::spawn(with_priority(priority, async move {
-                let _permit = permits.acquire_owned().await;
-                let (host, port) = udm_or_selected(udm).await;
-                if let Err(e) =
-                    crate::sbi_path::call_udm_sdm_unsubscribe(&host, port, &supi, &subscription)
-                        .await
-                {
-                    log::warn!("[{supi}] Nudm_SDM_Unsubscribe({subscription}) failed: {e}");
-                }
-            }));
-        }
         if last {
             self.count_out_at_nsacf(amf_ue_ngap_id);
-            self.remove_authentication_result(amf_ue_ngap_id);
-            self.spawn_udm_purge(supi, registered_uecm_guami(&state.amf_ue), priority);
         }
         true
     }
@@ -24309,8 +24212,8 @@ impl NgapServer {
     /// update from 5GMM-IDLE asked for nothing more (`release_after_registration`).
     /// A normal UE Context Release (TS 38.413 §8.3.3, CauseNas normal-release): the
     /// UE stays registered, and the Release Complete moves it to CM-IDLE and starts
-    /// its supervision. Not while another NAS procedure is running or a transfer is
-    /// waiting to page it.
+    /// its supervision. Not while another NAS procedure is running, a transfer is
+    /// waiting to page it, or it is to be deregistered.
     async fn release_after_registration_update(
         &mut self,
         association_id: u64,
@@ -24330,7 +24233,7 @@ impl NgapServer {
             .read()
             .ok()
             .is_some_and(|c| c.paging_find(amf_ue_ngap_id).is_some());
-        if !release || paged {
+        if !release || paged || self.deregistration_is_held(amf_ue_ngap_id) {
             return Ok(());
         }
         let Some(cmd) = crate::ngap_asn1::build_ue_context_release_command_asn1(
@@ -26700,6 +26603,33 @@ struct ParsedRegistrationRequest {
 }
 
 impl ParsedRegistrationRequest {
+    /// Store what the request says about the UE and asks for, in place of what an earlier
+    /// one said. The request as it came first, and again the whole one in the SECURITY MODE
+    /// COMPLETE: only that one has the IEs that are not cleartext IEs (TS 24.501 §4.4.6), and
+    /// it is then the one that triggered the procedure (§5.4.2.4).
+    fn store_ies(&self, state: &mut UeNasContext) {
+        let ue = &mut state.amf_ue;
+        // EPC NAS support, from the UE's 5GMM capability IE (§9.11.3.1 octet 3 bit 1): the
+        // Registration Accept indicates IWK N26 only to a UE that has it (§5.5.1.2.4).
+        ue.gmm_capability.s1_mode = self.s1_mode;
+        // #3089: for the LMF. A request without the IE (a periodic update, or the
+        // cleartext part of an initial one) says nothing about LPP.
+        if self.lpp.is_some() {
+            ue.gmm_capability.lpp = self.lpp;
+        }
+        // #570: RACS (§5.4.4.1). An ID the UE presents is one it already holds.
+        ue.racs_supported = self.racs_supported;
+        if let Some(id) = &self.ue_radio_capability_id {
+            ue.ue_radio_capability_id = Some(id.clone());
+            ue.ue_radio_capability_id_known_to_ue = true;
+        }
+        // #91: for the Npcf_UEPolicyControl_Create later in the procedure. The latest one is
+        // the UE's current installed set; with an earlier one the PCF would compute the
+        // difference to a wrong baseline.
+        state.ue_policy_container = self.ue_policy_container().map(|c| c.to_vec());
+        state.registration_follow_on = self.follow_on_request;
+    }
+
     /// The payload container's contents when it is a UE policy container.
     ///
     /// Gated on the TYPE, because a container of some other type is not one:
@@ -26968,6 +26898,25 @@ fn decode_service_level_aa_container(bytes: &[u8]) -> Option<String> {
         i = start + plen;
     }
     None
+}
+
+/// Authorize the flights of a UE that registers as an aerial UE.
+fn authorize_uav(ue: &mut AmfUe, caa_id: &str, name: &str) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut uav = crate::context::UavAuthorizationContext::new(caa_id, name);
+    let (min_lat, max_lat, min_lon, max_lon, min_alt, max_alt) = uav_geofence_config();
+    uav.set_geofence(min_lat, max_lat, min_lon, max_lon, min_alt, max_alt);
+    // Authorize for a 1-hour flight window from now.
+    uav.grant_authorization(now, now + 3600);
+    notify_uss_authorization(caa_id, name);
+    log::info!(
+        "UAV registration: aerial UE authorized (CAA-ID={caa_id}); geofence \
+         lat=[{min_lat},{max_lat}] lon=[{min_lon},{max_lon}] alt=[{min_alt},{max_alt}]"
+    );
+    ue.uav_auth = Some(uav);
 }
 
 /// UAV geofence configuration for this AMF (Rel-18, TS 23.256).
@@ -28955,6 +28904,7 @@ mod tests {
     mod context_transfer_tests;
     /// #3386, #2827, #2828: requests that wait for the UE.
     mod deferred_location_tests;
+    mod deregistration_tests;
     /// #2816: EAP-AKA' between the UE and the AUSF.
     mod eap_authentication_tests;
     /// Handler-level tests asserting what amfd SENDS (#760, ...), in their own file.

@@ -33,7 +33,11 @@ fn result_of(rig: &Rig, id: u64) -> Option<AuthenticationResult> {
 
 /// The UE (`id`, `ran`) answers the challenge, and is given a SECURITY MODE COMMAND. The
 /// keys of it.
-async fn is_authenticated(rig: &mut Rig, (id, ran): (u64, u32), method: Method) -> AmfUe {
+pub(super) async fn is_authenticated(
+    rig: &mut Rig,
+    (id, ran): (u64, u32),
+    method: Method,
+) -> AmfUe {
     the_challenge(rig, "the request");
     uplink(&mut rig.server, id, ran, &method.response()).await;
     let (nas, _) = answers(rig);
@@ -48,7 +52,7 @@ async fn rejects_the_command(rig: &mut Rig, (id, ran): (u64, u32)) {
 }
 
 /// A SECURITY MODE COMPLETE with the UE's REGISTRATION REQUEST `replayed`.
-fn complete_with(ue: &AmfUe, replayed: &[u8]) -> Vec<u8> {
+pub(super) fn complete_with(ue: &AmfUe, replayed: &[u8]) -> Vec<u8> {
     let mut nas = vec![0x7E, 0x00, message_type::SECURITY_MODE_COMPLETE, 0x71];
     nas.extend_from_slice(&(replayed.len() as u16).to_be_bytes());
     nas.extend_from_slice(replayed);
