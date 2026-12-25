@@ -4030,7 +4030,7 @@ mod tests {
     /// #3038: a finished ACR is kept 10 minutes, one without a result for the lifetime,
     /// and one that claims a context held here as long as the context.
     ///
-    /// REVERT-VERIFIED: without the sweep all four records stay.
+    /// REVERT-VERIFIED: without the sweep all three records stay.
     #[test]
     fn the_sweep_removes_old_acr_records_3038() {
         let ees = ees_with(RelocationLimits::default());
