@@ -25,14 +25,41 @@
 /// AUSF. GetHssAv (HSS) and GetProseAv / GetGbaAv are not routed here.
 pub const UEAU_CONSUMER_NF_TYPES: &[&str] = &["AUSF"];
 
-/// The per-NFService `allowedNfTypes` this UDM registers (TS 29.510 Table
-/// 6.1.6.2.3-1). A service absent from the table has no per-service restriction
-/// beyond the profile-level list.
-pub fn service_allowed_nf_types(service_name: &str) -> Option<&'static [&'static str]> {
-    match service_name {
-        "nudm-ueau" => Some(UEAU_CONSUMER_NF_TYPES),
-        _ => None,
+/// The NF types that may use the Nudm service `name`, registered as its
+/// `allowedNfTypes` (TS 29.510 Table 6.1.6.2.3-1): the consumers of TS 23.502 Table
+/// 5.2.3.1-1 and, for the operations that TS 29.503 defines for them, the HSS
+/// (#2772). Nobody for another name.
+pub fn service_consumers(name: &str) -> &'static [&'static str] {
+    match name {
+        "nudm-ueau" => UEAU_CONSUMER_NF_TYPES,
+        "nudm-sdm" => &[
+            "AMF", "SMF", "SMSF", "NEF", "5G_DDNMF", "TSCTSF", "NWDAF", "LMF", "GMLC", "EIF",
+        ],
+        "nudm-uecm" => &[
+            "AMF", "SMF", "SMSF", "NEF", "GMLC", "NWDAF", "TSCTSF", "EIF", "SMS_GMSC", "HSS",
+        ],
+        "nudm-ee" => &["NEF", "NWDAF", "SMS_GMSC"],
+        "nudm-pp" => &["NEF", "AMF"],
+        "nudm-mt" => &["HSS"],
+        _ => &[],
     }
+}
+
+/// The NF types that may see the UDM, registered as the profile's `allowedNfTypes`:
+/// the consumers of every service, the SCP that finds the UDM for them, and the UDR,
+/// which looks the UDM up to know that a caller is one (#2123).
+pub fn profile_consumers() -> Vec<String> {
+    let mut all: Vec<&str> = Vec::new();
+    let services = crate::sbi_path::UDM_ADVERTISED_SERVICES;
+    let consumers = services
+        .iter()
+        .flat_map(|(name, ..)| service_consumers(name));
+    for nf_type in consumers.chain(&["SCP", "UDR"]) {
+        if !all.contains(nf_type) {
+            all.push(nf_type);
+        }
+    }
+    all.into_iter().map(str::to_string).collect()
 }
 
 #[cfg(test)]
@@ -40,10 +67,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_ueau_carries_a_per_service_list_1866() {
-        assert_eq!(service_allowed_nf_types("nudm-ueau"), Some(&["AUSF"][..]));
-        for s in ["nudm-sdm", "nudm-uecm", "nudm-ee", "nudm-pp", "nudm-mt"] {
-            assert_eq!(service_allowed_nf_types(s), None, "{s}");
+    fn each_service_names_its_consumers_2772() {
+        for (name, ..) in crate::sbi_path::UDM_ADVERTISED_SERVICES {
+            let consumers = service_consumers(name);
+            assert!(
+                !consumers.is_empty(),
+                "{name}: an empty list admits everybody"
+            );
+            for nf_type in consumers {
+                assert!(profile_consumers().iter().any(|t| t == nf_type));
+            }
+            assert_eq!(consumers.contains(&"AUSF"), name == "nudm-ueau", "{name}");
         }
+        assert_eq!(service_consumers("nudm-ueau"), ["AUSF"]);
+        assert_eq!(service_consumers("nudm-other"), [""; 0]);
+    }
+
+    /// The shipped file names the default, so that it can be edited from there.
+    #[test]
+    fn the_shipped_list_is_the_default_2772() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../docker/rust/configs/5gc/udm.yaml"
+        );
+        let file = std::fs::read_to_string(path).expect("udm.yaml");
+        let file: serde_yaml::Value = serde_yaml::from_str(&file).expect("YAML");
+        let listed = &file["udm"]["sbi"]["nrf_profile"]["allowed_nf_types"];
+        let listed: Vec<String> = serde_yaml::from_value(listed.clone()).expect("a list");
+        assert_eq!(listed, profile_consumers());
     }
 }

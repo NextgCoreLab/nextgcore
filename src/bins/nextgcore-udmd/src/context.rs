@@ -143,11 +143,6 @@ pub struct UdmUe {
     pub non_3gpp_amf_instance_id: Option<String>,
     /// Deregistration callback URI of the **non-3GPP**-access serving AMF (#84).
     pub non_3gpp_dereg_callback_uri: Option<String>,
-    /// Identifier of the `AuthEvent` resource created by the last ConfirmAuth
-    /// (TS 29.503 §5.4.2.3.2). Pinned so `DeleteAuth`
-    /// (`PUT /{supi}/auth-events/{authEventId}`, §5.4.2.3.3) can be matched
-    /// against the identifier the UDM actually handed out in `Location`.
-    pub auth_event_id: Option<String>,
     /// K key (16 bytes)
     pub k: [u8; NEXTGCORE_KEY_LEN],
     /// OPc key (16 bytes)
@@ -233,7 +228,6 @@ fn uptime_micros() -> u64 {
 #[derive(Clone, Default)]
 struct UeRemainder {
     ausf_instance_id: Option<String>,
-    auth_event_id: Option<String>,
     expected_sor_xmac_iue: Option<[u8; 16]>,
     last_sor_counter: Option<u16>,
     expected_upu_xmac_iue: Option<[u8; 16]>,
@@ -247,14 +241,12 @@ impl UeRemainder {
     /// The remainder of `ue`, `None` when it holds nothing to keep.
     fn of(ue: &UdmUe) -> Option<Self> {
         let worth_keeping = ue.ausf_instance_id.is_some()
-            || ue.auth_event_id.is_some()
             || ue.expected_sor_xmac_iue.is_some()
             || ue.expected_upu_xmac_iue.is_some()
             || ue.sor_ack.is_some()
             || ue.upu_ack.is_some();
         worth_keeping.then(|| Self {
             ausf_instance_id: ue.ausf_instance_id.clone(),
-            auth_event_id: ue.auth_event_id.clone(),
             expected_sor_xmac_iue: ue.expected_sor_xmac_iue,
             last_sor_counter: ue.last_sor_counter,
             expected_upu_xmac_iue: ue.expected_upu_xmac_iue,
@@ -267,7 +259,6 @@ impl UeRemainder {
 
     fn restore(self, ue: &mut UdmUe) {
         ue.ausf_instance_id = self.ausf_instance_id;
-        ue.auth_event_id = self.auth_event_id;
         ue.expected_sor_xmac_iue = self.expected_sor_xmac_iue;
         ue.last_sor_counter = self.last_sor_counter;
         ue.expected_upu_xmac_iue = self.expected_upu_xmac_iue;
@@ -334,7 +325,6 @@ impl std::fmt::Debug for UdmUe {
         d.field("dereg_callback_uri", &"<redacted>");
         d.field("non_3gpp_amf_instance_id", &self.non_3gpp_amf_instance_id);
         d.field("non_3gpp_dereg_callback_uri", &"<redacted>");
-        d.field("auth_event_id", &self.auth_event_id);
         d.field("k", &"<redacted>");
         d.field("opc", &"<redacted>");
         d.field("topc", &"<redacted>");
@@ -378,7 +368,6 @@ impl UdmUe {
             dereg_callback_uri: None,
             non_3gpp_amf_instance_id: None,
             non_3gpp_dereg_callback_uri: None,
-            auth_event_id: None,
             k: [0u8; NEXTGCORE_KEY_LEN],
             opc: [0u8; NEXTGCORE_KEY_LEN],
             topc: None,
@@ -1085,16 +1074,9 @@ pub struct NfProfileConfig {
 
 impl Default for NfProfileConfig {
     fn default() -> Self {
-        // The historical literals, so an unconfigured deployment registers
-        // as it did before #85, plus the UDR (#2123, R41 M2): it discovers the
-        // UDM to verify a UDM caller's type, and nrfd hides a profile whose
-        // allowedNfTypes leaves the requester out.
         Self {
             heart_beat_timer: 10,
-            allowed_nf_types: ["AMF", "SMF", "AUSF", "PCF", "SCP", "UDR"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            allowed_nf_types: crate::consumer_gate::profile_consumers(),
         }
     }
 }
@@ -2284,7 +2266,6 @@ mod tests {
         assert!(ctx.upu_store_expected_xmac(supi, [2; 16], 22));
         change(&ctx, supi, |ue| {
             ue.ausf_instance_id = Some("ausf-b".into());
-            ue.auth_event_id = Some("event".into());
         });
         let sub = UdmSdmSubscription::for_supi(supi, None, None, vec![]);
         assert!(ctx.sdm_subscription_insert(sub));
@@ -2296,7 +2277,6 @@ mod tests {
         assert_eq!(ctx.upu_expected_xmac(supi), Some(([2; 16], 22)));
         let ue = ctx.ue_find_by_supi(supi).unwrap();
         assert_eq!(ue.ausf_instance_id.as_deref(), Some("ausf-b"));
-        assert_eq!(ue.auth_event_id.as_deref(), Some("event"));
 
         // An acknowledgement is still good for one time only.
         assert!(ctx.sor_record_ack(supi, "t", Some(11), false));

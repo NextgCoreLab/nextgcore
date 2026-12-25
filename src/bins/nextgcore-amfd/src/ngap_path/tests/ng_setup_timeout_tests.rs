@@ -30,7 +30,7 @@ async fn configuration_update(
     };
     let pdu = crate::gnb_pdus::ran_configuration_update(&update);
     let answered = server.handle_ran_configuration_update(association_id, &pdu);
-    answered.await.expect("acknowledged");
+    answered.await.expect("answered");
 }
 
 async fn tried(server: &NgapServer, association_id: u64) -> NgSetupTried {
@@ -171,8 +171,12 @@ async fn an_additional_association_ends_under_its_own_name() {
     let mut peer = associate(&mut server, additional).await;
     let _gnb = associate(&mut server, first).await;
     set_up(&server, first).await;
+    server.sent_ngap = Some(Vec::new());
     configuration_update(&mut server, additional, Some(node.clone())).await;
+    assert_eq!(update_answer(&mut server), (additional, true), "refused");
     configuration_update(&mut server, first, Some(node.clone())).await;
+    assert_eq!(update_answer(&mut server), (first, false));
+    server.sent_ngap = None;
     assert_eq!(tried(&server, first).await, NgSetupTried::Nothing);
     assert_eq!(
         tried(&server, additional).await,
@@ -193,6 +197,83 @@ async fn an_additional_association_ends_under_its_own_name() {
     // No other test ends an association of this kind.
     assert_eq!(scraped(ADDITIONAL), before + 1.0);
     assert!(held(&server, first).await);
+}
+
+/// The answer to a RAN CONFIGURATION UPDATE: its association, and whether it is the FAILURE
+/// "message not compatible with receiver state".
+fn update_answer(server: &mut NgapServer) -> (u64, bool) {
+    use nextgcore_ngap_gen::generated as g;
+    let sent = take_sent_ngap(server);
+    let [(association_id, pdu)] = sent.as_slice() else {
+        panic!("one answer: {sent:?}");
+    };
+    let refused = match nextgcore_ngap_gen::decode(pdu).expect("decodes") {
+        g::NGAP_PDU::SuccessfulOutcome(_) => false,
+        g::NGAP_PDU::UnsuccessfulOutcome(o) => {
+            let g::UnsuccessfulOutcomeValue::Id_RANConfigurationUpdate(failure) = o.value else {
+                panic!("RAN CONFIGURATION UPDATE FAILURE");
+            };
+            let cause = g::Cause::Protocol(g::CauseProtocol(
+                g::CauseProtocol::MESSAGE_NOT_COMPATIBLE_WITH_RECEIVER_STATE,
+            ));
+            assert!(failure.protocol_i_es.0.iter().any(|ie| matches!(
+                &ie.value,
+                g::RANConfigurationUpdateFailureProtocolIEs_EntryValue::Id_Cause(c) if *c == cause
+            )));
+            true
+        }
+        g::NGAP_PDU::InitiatingMessage(_) => panic!("an answer"),
+    };
+    (*association_id, refused)
+}
+
+/// #2689: a gNB that adds an association is told that this does not work, whether the AMF
+/// knows its Global RAN Node ID or not. Nothing of the update is kept, and the association
+/// that is set up stays as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_additional_association_is_refused_and_keeps_no_data() {
+    let mut server = capturing_ngap_server().await;
+    let (first, additional, none) = (26_890, 26_891, 26_892);
+    super::seed_gnb_session_with_id(&server, first, 77).await;
+    super::seed_gnb_session_with_id(&server, additional, 0).await;
+    set_up(&server, first).await;
+    let mut sessions = server.sessions.write().await;
+    let session = sessions.get_mut(&additional).expect("session");
+    session.gnb.state.ng_setup_success = false;
+    session.gnb.supported_ta_list.clear();
+    let areas = sessions[&first].gnb.supported_ta_list.len();
+    drop(sessions);
+
+    for gnb_id in [77, 78] {
+        let update = crate::ngap_types::RanConfigurationUpdate {
+            ran_node_name: Some("second".to_string()),
+            supported_ta_list: Some(vec![crate::ngap_types::SupportedTaItem {
+                tac: [0x00, 0x26, 0x89],
+                broadcast_plmn_list: vec![crate::ngap_types::BroadcastPlmnItem {
+                    plmn_identity: [0x00, 0xF1, 0x10],
+                    tai_slice_support_list: vec![crate::ngap_types::SNssai { sst: 1, sd: None }],
+                }],
+            }]),
+            default_paging_drx: None,
+            global_ran_node_id: Some(crate::ngap_types::GlobalRanNodeId::GlobalGnbId {
+                plmn_identity: [0x00, 0xF1, 0x10],
+                gnb_id,
+                gnb_id_len: 24,
+            }),
+        };
+        let pdu = crate::gnb_pdus::ran_configuration_update(&update);
+        // The last one ended in the meantime.
+        for association_id in [additional, none] {
+            let handled = server.handle_ran_configuration_update(association_id, &pdu);
+            handled.await.expect("answered");
+            assert_eq!(update_answer(&mut server), (association_id, true));
+        }
+        let sessions = server.sessions.read().await;
+        assert!(sessions[&additional].gnb.supported_ta_list.is_empty());
+        assert!(!sessions[&additional].gnb.state.ng_setup_success);
+        assert_eq!(sessions[&first].gnb.supported_ta_list.len(), areas);
+        assert!(!sessions.contains_key(&none));
+    }
 }
 
 /// The causes the AMF sends in an NG SETUP FAILURE are named in the log.

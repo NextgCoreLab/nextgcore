@@ -1,0 +1,71 @@
+# What peer.pl must say: CASE and an extended regular expression for each line, in order.
+#
+# upf-away (#2658): the UPF hears nothing while a session is released.
+upf-away release=204 gauges=1/0/1
+upf-away gauges=0/0/0 deleted=yes other=200
+# silent-upf (#3169): the answer to an establishment is lost.
+silent-upf then=heard create=504/EST-REJECT-26 gauges=1/1/1 held=2 after=0/0/0 upf=1 other=200
+silent-upf again=201/EST-ACCEPT
+silent-upf then=smf-killed create=504/EST-REJECT-26 gauges=1/1/1 held=2 after=0/0/0 upf=1 other=200
+silent-upf again=201/EST-ACCEPT
+silent-upf then=upf-restarted create=504/EST-REJECT-26 gauges=1/1/1 held=2 after=0/0/0 upf=0 other=[45]0[0-9]
+silent-upf again=201/EST-ACCEPT
+# stray-complete (#2659): PDU SESSION RELEASE COMPLETE with a PTI that is not in use.
+stray-complete answer=200 n1=STATUS-47 session=200 upf=1
+# pcf-ends (#2735): the PCF terminates the SM policy association.
+pcf-ends ue=connected terminate=204 after=0\.[0-9] n1=REL-COMMAND-36 n2=yes session=404 upf=1 told=RELEASED
+pcf-ends ue=idle terminate=204 after=0\.[0-9] n1=REL-COMMAND-36 n2=no session=404 upf=0 told=RELEASED
+# second-create (#2729): a second create for a PDU session that is there, or on its way.
+second-create first=404 second=200 upf=1 old_amf=RELEASED new_amf=0 pcf=1
+second-create emergency=201/EST-ACCEPT after=[0-5]\.[0-9] older=50[04]/EST-REJECT-38 upf=2
+# event-targets (#2718): whose sessions a subscription is about.
+event-targets all=201 dnn=201 gpsi=201 slice=201
+event-targets none=400 group=400
+event-targets all=EST-5,EST-6,EST-7,REL-5,REL-6,REL-7 dnn=EST-6,REL-6 gpsi=EST-7,REL-7 slice=EST-6,EST-7,REL-6,REL-7
+event-targets gpsi=msisdn-27182,msisdn-27182 supi=no
+# events (#2719 #2720): a consumer that never answers, and the reporting options.
+events create=[01]\.[0-9] create_with_silent_consumer=[01]\.[0-9] heard=EST-2,EST-3,REL-3
+events once=1 once_after=404 at_once=PDU_SES_EST-5,PDU_SES_EST-5 before_expiry=2 after_expiry=0 short_after=404
+# subscription (#2731): what the UDM says decides.
+subscription subscribed=201/EST-ACCEPT ambr=30Mbps/60Mbps
+subscription dnn=403/EST-REJECT-27 type=403/EST-REJECT-51
+subscription silent=500/EST-REJECT-38 again=201/EST-ACCEPT
+subscription notified=204 session=200 upf=2
+subscription sessions=2 registrations=2
+# admission (#2669 #2973): a pool for each DNN, and a subscriber who is barred.
+admission internet=10\.45\.0\.2 ims=10\.46\.0\.2 other=403/EST-REJECT-27
+admission barred=204 commands=REL-COMMAND-8,REL-COMMAND-8 upf=0 create=403/EST-REJECT-8
+admission unbarred=201/EST-ACCEPT
+# up-security (#2666): the Security Indication required, required and the full rate each way.
+up-security create=602000000097400140 other_dnn=absent no_integrity=403/EST-REJECT-82
+up-security service_request=602000000097400140
+up-security refused=200 n1=none,REL-COMMAND-[0-9]+
+# modification (#2660 #2661): a command without an answer, and a request during a release.
+modification n2_type=named command=MOD-COMMAND again_after=1[5-8] same=yes n2=yes complete=204 sent=1
+modification n2_type=unnamed command=MOD-COMMAND again_after=1[5-8] same=yes n2=yes complete=204 sent=1
+modification release=REL-COMMAND-[0-9]+ modification=204/none complete=204 session=404 upf=0
+# failed-activation (#2662): the UPF did not take the gNB's tunnel.
+failed-activation failed=504 state=DEACTIVATED
+failed-activation report=1 paged=1
+failed-activation next=200 state=ACTIVATED tunnel=196610:127\.0\.0\.1
+# ran-refusal (#2663): the gNB refuses the PCF's modification.
+ran-refusal before=50/100 during=10/20 refused=200 after=50/100 commands=1
+# pcc-gate (#2877 #3155): the downlink gate of a rule, and the report the PCF asked for.
+pcc-gate status=DISABLED direction=DOWNLINK notify=204 answer=none gates=512-1,512-0 pcf=SUCC_RES_ALLO\+ACTIVE::p1
+pcc-gate status=ENABLED direction=DOWNLINK notify=204 answer=none gates=512-0,512-0 pcf=SUCC_RES_ALLO\+ACTIVE::p1
+pcc-gate status=DISABLED direction=BIDIRECTIONAL notify=200 answer=INACTIVE:NF_MAL gates=512-1,512-0 pcf=none
+# iupf-unanswered (#3229): the answer to an establishment at the I-UPF is lost.
+iupf-unanswered create=201/EST-ACCEPT after=[0-9]+ n3=psa iupf=2 gauges=1/1/0
+iupf-unanswered iupf=1 psa=2 gauges=0/0/0
+iupf-unanswered next=201/EST-ACCEPT n3=iupf iupf=2
+# limits (#3258): global.max.ue is 2.
+limits one_by_one=1100x201/EST-ACCEPT refused=0 upf=0
+limits third=500/EST-REJECT-26 refused=1 upf=2
+limits after_release=201/EST-ACCEPT refused=1 other=200
+# older-upf (#3259 #3260): UP Function Features of two octets.
+older-upf associations=1 create=201/EST-ACCEPT f_teid=05(,05)*
+# state-file (#3232 #3237 #3261): 100 creates at once with so many sessions, then two times SIGKILL.
+state-file sessions=1000 creates=100 control=valid p95_without=[0-9.]+ p95=0\.[0-4][0-9]* median=0\.[0-9]+ write=[0-9.]+ failures=0
+state-file sessions=10000 creates=100 control=valid p95_without=[0-9.]+ p95=0\.[0-4][0-9]* median=0\.[0-9]+ write=[0-9.]+ failures=0
+state-file after_kill=200 retrieve=200 upf=same
+state-file path_switch=200 tunnel=327681:127\.0\.0\.3 state_file=new

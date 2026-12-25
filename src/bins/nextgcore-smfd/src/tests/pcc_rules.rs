@@ -205,6 +205,65 @@ async fn a_closed_uplink_gate_is_reported_and_the_downlink_closed_2877() {
     rig.pcf.stop().await.ok();
 }
 
+/// #2663: the NG-RAN refuses a new default 5QI. A rule that is on the default flow only
+/// with that 5QI needs a QoS flow of its own again, which the NG-RAN does not have: the UPF
+/// loses it and the PCF is told. A rule on the default flow stays.
+#[tokio::test]
+async fn a_rule_without_a_flow_leaves_with_the_refused_change_2663() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let rig = Rig::new(44, 0).await;
+    let (_amf, port, _) = session_release::amf((200, "N1_N2_TRANSFER_INITIATED")).await;
+    set_amf_1385(&rig.reference, port);
+    mark_up_cnx_state(&rig.reference, context::UpCnxState::Activated);
+    let before = rig.binding();
+
+    let mut decision = rule("own", 102, VIDEO, "DOWNLINK", "ENABLED");
+    decision["qosDecs"]["q-own"] = json!({
+        "qosId": "q-own", "5qi": 7, "maxbrDl": "10 Mbps",
+        "arp": serde_json::to_value(before.def_arp.as_ref().expect("ARP")).unwrap(),
+    });
+    // With the 5QI of before it has no flow and is not installed.
+    let (code, reports, _) = rig.notify(decision.clone()).await;
+    assert_eq!((code, &reports[0]["ruleStatus"]), (200, &json!("INACTIVE")));
+    assert!(rig.binding().pcc_sdf.is_empty());
+
+    let on_default = rule("default", 101, VIDEO, "DOWNLINK", "ENABLED");
+    assert_eq!(rig.notify(on_default).await.0, 204);
+    decision["sessRules"] = json!({ "s": { "sessRuleId": "s", "authDefQos": { "5qi": 7 } } });
+    let (_, reports, _) = rig.notify(decision).await;
+    // Only the PCF's own rule, which kept the 5QI of before.
+    let failed = json!([["PccRule-default-pol-2315"]]);
+    assert_eq!(json!([reports[0]["pccRuleIds"]]), failed);
+    assert!(reports[1].is_null());
+    assert_eq!(rig.binding().pcc_sdf.len(), 2);
+    let own = rig.binding().pcc_sdf;
+    let own = own.iter().find(|r| r.rule_id == "own").expect("own").qer_id;
+    wait_until(|| gsm_timer_armed(&rig.reference, timer::SmfTimerId::T3591)).await;
+
+    rig.upf.lock().unwrap().clear();
+    let resp = crate::session_modification::refused_by_ran(&rig.reference).await;
+    assert_eq!(resp.status, 200);
+    let after = rig.binding();
+    assert_eq!(after.five_qi, before.five_qi);
+    let left: Vec<_> = after.pcc_sdf.iter().map(|r| r.rule_id.as_str()).collect();
+    assert_eq!(left, ["default"]);
+    let n4 = rig.upf.lock().unwrap().clone();
+    let removed: Vec<u32> = n4
+        .iter()
+        .flat_map(|b| removed_ids_2315(b, n4_build::pfcp_ie::REMOVE_QER))
+        .collect();
+    assert_eq!(removed, [own]);
+    assert_eq!(
+        rig.updates(1).await[0]["ruleReports"],
+        json!([{
+            "pccRuleIds": ["own"], "ruleStatus": "INACTIVE",
+            "failureCode": "NO_QOS_FLOW_BOUND",
+        }])
+    );
+    rig.pcf.stop().await.ok();
+}
+
 /// #3155: a rule the PCF asked about is reported ACTIVE once the UPF has it, once; one
 /// the UPF refused is reported as failed only; one not asked about is not reported. The
 /// PCF is asked again after a 503.

@@ -615,7 +615,7 @@ pub fn establishment_body(client: &PfcpClient, psa_seid: u64, psa_ul: (u32, [u8;
         // #2314: each relays its whole tunnel, behind any PDR a PCC rule adds.
         precedence: n4_build::MATCH_ALL_PDR_PRECEDENCE,
         source_interface,
-        f_teid: Some((0, None, None)),
+        f_teid: Some(n4_build::CHOOSE_F_TEID),
         outer_header_removal: Some(0),
         far_id: Some(far_id),
         // No QFI (R43 minor 1 on #2243): the I-UPF relays the tunnel, whatever
