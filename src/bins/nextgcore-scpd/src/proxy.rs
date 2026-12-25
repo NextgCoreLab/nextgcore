@@ -36,7 +36,7 @@ use nextgcore_sbi::types::{NfType, UriScheme};
 use nextgcore_sbi::SbiError;
 
 use crate::access_token::consumer_token_serves;
-use crate::binding::{binding_queries, set_query, Members, ProducerQuery};
+use crate::binding::{binding_queries, set_query, Members, ProducerQuery, MAX_QUERIES};
 use crate::cache::BoundedCache;
 use crate::circuit_breaker::{Admission, CircuitBreaker};
 use crate::consumer_identity::{identify, Consumer, Policy, Refusal};
@@ -1914,7 +1914,8 @@ impl ScpProxy {
     /// `named` is the target that the consumer named, if it did. The producers that the
     /// `queries` find follow, one query after the other. A producer is only left for the
     /// next one when the request provably never got to it. `max_producer_attempts`
-    /// bounds the number of producers, the named one included.
+    /// bounds the number of producers, the named one included, and [`MAX_QUERIES`] the
+    /// number of queries, those that find nothing included.
     async fn forward_to_first_reachable(
         &self,
         request: &SbiRequest,
@@ -1957,10 +1958,19 @@ impl ScpProxy {
         }
 
         let mut queries = std::collections::VecDeque::from(queries);
+        let mut asked = 0;
         'queries: while let Some(query) = queries.pop_front() {
             if tried.len() >= max_attempts {
                 break;
             }
+            if asked == MAX_QUERIES {
+                log::warn!(
+                    "SCP: gave up after {MAX_QUERIES} NRF queries for one request, others \
+                     are left out"
+                );
+                break;
+            }
+            asked += 1;
             let producers = match self.discover(request, &query).await {
                 Ok(producers) => producers,
                 Err(response) => {
@@ -1983,7 +1993,8 @@ impl ScpProxy {
                     producers
                         .iter()
                         .flat_map(|producer| &producer.nf_set_ids)
-                        .filter_map(|set| set_query(&query.factors, set)),
+                        .filter_map(|set| set_query(&query.factors, set))
+                        .take(MAX_QUERIES),
                 );
             }
             for producer in producers {
@@ -6725,6 +6736,52 @@ mod tests {
             let expected = (status, Some(cause.to_string()), Vec::new());
             assert_eq!(network.send(&headers).await, expected, "{nf}");
         }
+        network.stop().await;
+    }
+
+    /// #3063: a usual binding gets a query for each of its entities. A long list, and an
+    /// NF in many sets, get no more than the limit.
+    #[tokio::test]
+    async fn the_nrf_queries_of_one_request_are_bounded_3063() {
+        let network = Network::start(&["last"], None, |ports| {
+            let mut in_many_sets = udm("many", DEAD, None);
+            in_many_sets["nfSetIdList"] = (0..300)
+                .map(|i| format!("many{i}"))
+                .collect::<Vec<_>>()
+                .into();
+            vec![udm("last", ports[0], Some(SET_S)), in_many_sets]
+        })
+        .await;
+        let asked = || network.queries.lock().unwrap().len();
+
+        // Only the last of six entities is known.
+        let all = format!(
+            "bl=nfservice-instance; nfservinst=x; nfinst=i1; nfserviceset=s1; backupnf=i2; \
+             backupamfinst=i3; nfset={SET_S}"
+        );
+        let bound = [(custom_header::ROUTING_BINDING, all.as_str())];
+        let (status, _, served) = network.send(&bound).await;
+        assert_eq!((status, served), (201, vec!["last".to_string()]));
+        let usual = asked();
+        assert!((5..=6).contains(&usual), "{usual}");
+
+        let long = (0..300)
+            .map(|i| format!("bl=nf-set; nfset=made-up{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (status, cause, _) = network
+            .send(&[(custom_header::ROUTING_BINDING, &long)])
+            .await;
+        assert_eq!(
+            (status, cause.as_deref()),
+            (404, Some("NF_DISCOVERY_FAILURE"))
+        );
+        assert_eq!(asked(), usual + MAX_QUERIES);
+
+        let mut headers = DISCOVERY.to_vec();
+        headers.push(("3gpp-Sbi-Discovery-target-nf-instance-id", "many"));
+        assert_eq!(network.send(&headers).await.0, 504);
+        assert_eq!(asked(), usual + 2 * MAX_QUERIES);
         network.stop().await;
     }
 

@@ -79,6 +79,9 @@ fn instance_of_service_set(id: &str) -> Option<String> {
     (prefix.eq_ignore_ascii_case("nfi") && label.len() > 3).then(|| label[3..].to_string())
 }
 
+/// The most queries to the NRF for one request. A binding names at most six entities.
+pub const MAX_QUERIES: usize = 8;
+
 /// A query to the NRF and which producers of its answer are meant.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProducerQuery {
@@ -196,6 +199,8 @@ fn entities(binding: &BindingEntity) -> Vec<Members> {
 /// URI names, and `user_agent` its `User-Agent`. The header has one binding, but a
 /// consumer can copy the list of a `3gpp-Sbi-Binding`: those for other services are then
 /// left out.
+///
+/// There are at most [`MAX_QUERIES`] and one more, which shows that some are missing.
 pub fn binding_queries(
     value: &str,
     factors: &BTreeMap<String, String>,
@@ -239,6 +244,7 @@ pub fn binding_queries(
     bindings
         .iter()
         .flat_map(entities)
+        .take(MAX_QUERIES + 1)
         .map(|members| {
             let mut factors = common.clone();
             // An NF service set is in one NF instance. That is asked for when it is
@@ -382,6 +388,19 @@ mod tests {
             )),
             [set("a"), instance(INSTANCE)]
         );
+    }
+
+    /// #3063: all entities of a binding are asked for, and of a long list no more than
+    /// shows that it is too long.
+    #[test]
+    fn the_queries_of_a_long_list_are_bounded_3063() {
+        let full = format!(
+            "bl=nfservice-instance; nfservinst=xyz; nfserviceset={SERVICE_SET}; \
+             nfinst={INSTANCE}; backupnf={BACKUP}; backupamfinst=b; nfset={SET}"
+        );
+        assert_eq!(queries(&full).len(), 6);
+        let long = vec![full; 300].join(", ");
+        assert_eq!(queries(&long).len(), MAX_QUERIES + 1);
     }
 
     /// #3063: a value that names no entity gives no query.
