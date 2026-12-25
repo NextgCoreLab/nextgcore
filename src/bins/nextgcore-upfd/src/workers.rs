@@ -384,7 +384,6 @@ mod tests {
     use std::os::unix::io::AsRawFd;
     use std::sync::atomic::AtomicBool;
     use std::time::Instant;
-    use tokio::net::UnixDatagram;
 
     /// An IPv4 packet with the number `n` as its payload.
     fn packet(src: Ipv4Addr, dst: Ipv4Addr, n: u32) -> Vec<u8> {
@@ -416,8 +415,8 @@ mod tests {
         run: tokio::task::JoinHandle<io::Result<()>>,
         gnb: UdpSocket,
         upf: SocketAddr,
-        n6: UnixDatagram,
-        _tun: UnixDatagram,
+        n6: UdpSocket,
+        _tun: std::net::UdpSocket,
     }
 
     async fn rig(workers: usize, ues: u32) -> Rig {
@@ -438,14 +437,23 @@ mod tests {
                 far.ohc_addr = None;
             }
         }
-        let (tun, n6) = UnixDatagram::pair().unwrap();
+        // The TUN: a socket that only the data plane registers with the runtime. Linux
+        // refuses an fd that is registered twice (EEXIST). Not a pair of Unix sockets: in
+        // a container ten datagrams fill one.
+        let [tun, n6] = [(); 2].map(|()| std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        tun.connect(n6.local_addr().unwrap()).unwrap();
+        n6.connect(tun.local_addr().unwrap()).unwrap();
         for socket in [&tun, &n6] {
+            socket.set_nonblocking(true).unwrap();
+        }
+        let gtpu = dp.gtpu_socket.as_ref().unwrap();
+        for fd in [tun.as_raw_fd(), n6.as_raw_fd(), gtpu.as_raw_fd()] {
             for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
                 let size: libc::c_int = 1 << 20;
                 // SAFETY: `size` is an int, as the option asks for.
                 let rc = unsafe {
                     libc::setsockopt(
-                        socket.as_raw_fd(),
+                        fd,
                         libc::SOL_SOCKET,
                         option,
                         (&raw const size).cast(),
@@ -455,10 +463,12 @@ mod tests {
                 assert_eq!(rc, 0);
             }
         }
+        let n6 = UdpSocket::from_std(n6).unwrap();
         let dp = Arc::new(dp);
         let (running, fd) = (dp.clone(), tun.as_raw_fd());
         let run = tokio::spawn(async move { running.run_on(fd).await });
         while dp.running.read().unwrap().is_empty() {
+            assert!(!run.is_finished(), "the data plane ended at its start");
             tokio::task::yield_now().await;
         }
         Rig {
