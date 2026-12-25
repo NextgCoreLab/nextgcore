@@ -65,6 +65,8 @@ pub mod reporting; // #2879 to #2882, #2890, #2891, #2896: when and how often a 
 mod reporting_tests;
 mod role; // nextgsim#468: nwdaf.role (mtlf | anlf | both)
 mod sbi_handler;
+#[cfg(test)]
+mod scope_tests;
 
 pub use context::*;
 pub use sbi_handler::*;
@@ -3872,6 +3874,7 @@ mod nf_status_sender_backstop_2215_tests {
                 nf_type: "AMF".to_string(),
                 nf_status: "REGISTERED".to_string(),
                 last_load: Some(42),
+                ..Default::default()
             },
         );
         let want = Some(("AMF".to_string(), "REGISTERED".to_string(), Some(42)));
