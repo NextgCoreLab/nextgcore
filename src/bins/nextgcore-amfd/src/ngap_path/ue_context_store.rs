@@ -219,6 +219,10 @@ pub struct StoredUeContext {
     /// in a record written before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sdm_subscription_udm: Option<(String, u16)>,
+    /// The authentication result to remove at the AUSF when the UE is purged (#3162).
+    /// Absent in a record written before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authentication_result: Option<super::AuthenticationResult>,
     /// #1748: the token in the SDM subscription's `callbackReference`. Absent in a
     /// record written before #1748, whose subscription carries none.
     #[serde(default)]
@@ -788,6 +792,7 @@ impl NgapServer {
             callback_tokens: !ue.pre_1518_callbacks,
             sdm_subscription_id: state.sdm_subscription_id.clone(),
             sdm_subscription_udm: state.sdm_subscription_udm.clone(),
+            authentication_result: state.authentication_result.as_deref().cloned(),
             sdm_notify_token: ue.sdm_notify_token.clone(),
             am_data: ue.am_data.clone(),
             policy_association: ue.policy_association.clone(),
@@ -1192,6 +1197,7 @@ fn restored_ue(amf_ue_ngap_id: u64, rec: &StoredUeContext) -> Option<UeNasContex
     state.cm_idle = !rec.cm_connected;
     state.sdm_subscription_id = rec.sdm_subscription_id.clone();
     state.sdm_subscription_udm = rec.sdm_subscription_udm.clone();
+    state.authentication_result = rec.authentication_result.clone().map(Box::new);
     state.policy_association_id = rec.policy_association.id.clone();
     state.ue_policy_association_id = rec.ue_policy_association.id.clone();
     state.gmm_fsm.transition_to_registered();

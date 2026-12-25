@@ -3416,6 +3416,33 @@ pub struct AusfConfirmResponse {
     pub eap_message: Option<Vec<u8>>,
 }
 
+/// Have the AUSF remove the result of an authentication, at the UDM too
+/// (DELETE /nausf-auth/v1/ue-authentications/{authCtxId}/5g-aka-confirmation, or
+/// `/eap-session`). Without a body (TS 29.509 §5.2.2.2.5, §5.2.2.2.6). 404: it is gone.
+pub async fn call_ausf_remove_result(
+    ausf_host: &str,
+    ausf_port: u16,
+    auth_ctx_id: &str,
+    eap: bool,
+) -> SbiResult<()> {
+    let client = peer_client(nextgcore_sbi::types::NfType::Ausf, ausf_host, ausf_port);
+    let method = if eap {
+        "eap-session"
+    } else {
+        "5g-aka-confirmation"
+    };
+    let response = client
+        .delete(&format!(
+            "/nausf-auth/v1/ue-authentications/{auth_ctx_id}/{method}"
+        ))
+        .await
+        .map_err(|e| SbiError::RequestFailed(format!("AUSF result removal failed: {e}")))?;
+    if !response.is_success() && response.status != 404 {
+        return Err(peer_status("AUSF result removal", &response));
+    }
+    Ok(())
+}
+
 /// Call AUSF for 5G-AKA confirmation (PUT /nausf-auth/v1/ue-authentications/{id}/5g-aka-confirmation)
 pub async fn call_ausf_5g_aka_confirm(
     ausf_host: &str,
