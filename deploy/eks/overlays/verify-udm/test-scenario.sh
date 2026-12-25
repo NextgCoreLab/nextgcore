@@ -70,6 +70,23 @@ if path == f'/nudm-sdm/v2/{supi}/ue-context-in-amf-data':
 if path == f'/nudm-sdm/v2/{supi}/id-translation-result':
     answer(200, {'supi': supi} if FAULT == 'no-gpsi' else {'supi': supi, 'gpsi': 'msisdn-49'})
 parts = path.split('/')
+if parts[1] == 'nudm-uecm':
+    assert path == f'/nudm-uecm/v1/{supi}/registrations/smf-registrations/15' and args[:2] == ['--max-time', '3'], args
+    if FAULT == 'waits': answer('000')
+    answer({'PUT': 201, 'DELETE': 204}[args[3]])
+if parts[1] == 'nudm-ueau':
+    assert parts[3:5] == [supi, 'auth-events'] and args[:3] == ['-D', '-', '-X'], args
+    held = os.path.join(STUB, 'auth-')
+    network = json.loads(args[args.index('-d') + 1])['servingNetworkName'][6:9]
+    if args[3] == 'POST':
+        open(held + network, 'w').close()
+        print('HTTP/2 201 \r' + ('' if FAULT == 'no-id' else f'\nlocation: http://udm:7777{path}/id-{network}\r'))
+        answer(201, {})
+    print('HTTP/2 \r')
+    if FAULT != 'any-id' and parts[5] != 'id-' + network or not os.path.exists(held + network): answer(404)
+    for gone in ('997', '998') if FAULT == 'all-networks' else (network,):
+        if os.path.exists(held + gone): os.remove(held + gone)
+    answer(204)
 assert parts[1:3] == ['nudm-ee', 'v1'] and parts[4] == 'ee-subscriptions', path
 if args[:2] == ['-X', 'DELETE']:
     assert parts[5] == 'sub-1'; answer(204)
@@ -104,10 +121,10 @@ fails() { # FAULT CASES TEXT: with FAULT, CASES fail and no other; TEXT is what 
   if [[ "$(sed -nE 's/^FAIL ([a-z]+): .*/\1/p' "${T}/fault-$1/log" | xargs)" == "$2" ]] \
     && grep -qF -- "$3" "${T}/fault-$1/log"; then ok "$1: fails${2:+ $2}"; else nok "$1"; cat "${T}/fault-$1/log"; fi
 }
-run good all && grep -qxF '[scenario] PASS: 4 case(s)' "${T}/good/log" && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
+run good all && grep -qxF '[scenario] PASS: 6 case(s)' "${T}/good/log" && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
 sed 's/^/# /' "${T}/good/log"
 [[ ! -e "${T}/good/stub/udr-down" ]] && ok "the UDR runs again" || nok "the UDR runs again"
-for c in context events gpsi outage; do
+for c in context events gpsi silent auth outage; do
   run "alone-${c}" "${c}" && grep -qxF '[scenario] PASS: 1 case(s)' "${T}/alone-${c}/log" && ok "${c} alone" \
     || { nok "${c} alone"; cat "${T}/alone-${c}/log"; }
 done
@@ -121,6 +138,10 @@ any-ue|gpsi|known=201 unknown=201 none group=201
 group|gpsi|group=201
 gpsi-refused|gpsi|known=404
 no-gpsi|gpsi|the first UE has no GPSI
+waits|silent|registered=000 deregistered=000
+no-id|auth|made=201,201 without an ID
+any-id|auth|by the other ID=204
+all-networks|auth|removed=204,404
 outage-404|outage|without a UDR: 404
 udr-stays-down|outage|the UDR did not start again
 no-ue||the UDM has no AMF registration of the first UE

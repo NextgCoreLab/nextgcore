@@ -38,10 +38,10 @@
 //! [`MAX_IN_FLIGHT`] together and [`MAX_IN_FLIGHT_PER_CONSUMER`] to one consumer. After a
 //! failure the subscription waits, longer each time (`crate::reporting::Backoff`).
 
-use crate::analytics::{AnalyticsEngine, TargetPeriod};
+use crate::analytics::{AnalyticsEngine, NfProfileMeta, TargetPeriod};
 use crate::context::{
     unix_now, AnalyticsId, AnalyticsSubscription, EventSubscription, MatchingDirection,
-    NwdafContext, SeenLevel,
+    NwdafContext, SNssai, SeenLevel,
 };
 use crate::reporting::Method;
 use nextgcore_sbi::client::SbiClient;
@@ -212,6 +212,10 @@ pub struct EventInfoFilter {
     pub nf_instance_ids: Vec<String>,
     /// Restrict to these NF types (`nfTypes`), when non-empty.
     pub nf_types: Vec<String>,
+    /// Restrict to the members of these NF sets (`nfSetIds`), when non-empty.
+    pub nf_set_ids: Vec<String>,
+    /// Restrict to the NFs that serve one of these slices (`snssais`), when non-empty.
+    pub snssais: Vec<SNssai>,
     /// The analytics target period, `None` for the default statistics period.
     pub period: Option<TargetPeriod>,
 }
@@ -222,20 +226,37 @@ impl EventInfoFilter {
         Self::default()
     }
 
-    /// Build the filter from a subscription's per-event
-    /// `nfInstanceIds`/`nfTypes` (TS 29.520 `EventSubscription`).
-    pub fn from_event_subscription(e: &EventSubscription) -> Self {
+    /// The filter of a subscribed event (TS 29.520 `EventSubscription`).
+    pub fn from_event_subscription(e: &EventSubscription, period: Option<TargetPeriod>) -> Self {
         Self {
             nf_instance_ids: e.nf_instance_ids.clone(),
             nf_types: e.nf_types.clone(),
-            period: None,
+            nf_set_ids: e.nf_set_ids.clone(),
+            snssais: e.snssais.clone(),
+            period,
         }
     }
 
-    fn matches(&self, nf_instance_id: &str, nf_type: &str) -> bool {
-        (self.nf_instance_ids.is_empty()
-            || self.nf_instance_ids.iter().any(|i| i == nf_instance_id))
+    /// Whether an NF instance is designated. The NF instance IDs and the NF set IDs are
+    /// two ways to name instances: either is enough (TS 23.288 §6.5.1).
+    fn matches(&self, nf_instance_id: &str, nf_type: &str, meta: Option<&NfProfileMeta>) -> bool {
+        let named = self.nf_instance_ids.iter().any(|i| i == nf_instance_id);
+        let in_set = meta.is_some_and(|m| m.nf_set_ids.iter().any(|s| self.nf_set_ids.contains(s)));
+        let not_limited = self.nf_instance_ids.is_empty() && self.nf_set_ids.is_empty();
+        (not_limited || named || in_set)
             && (self.nf_types.is_empty() || self.nf_types.iter().any(|t| t == nf_type))
+    }
+
+    /// The slices to report an NF instance for: `None` once without a slice filter, else
+    /// each slice of the filter that it serves.
+    fn slices(&self, meta: Option<&NfProfileMeta>) -> Vec<Option<&SNssai>> {
+        if self.snssais.is_empty() {
+            return vec![None];
+        }
+        let serves = |slice: &&SNssai| {
+            meta.is_some_and(|m| m.snssais.is_empty() || m.snssais.contains(slice))
+        };
+        self.snssais.iter().filter(serves).map(Some).collect()
     }
 }
 
@@ -292,13 +313,14 @@ pub fn compute_event_infos(
                 let Some(r) = engine.nf_load(&instance_id, filter.period, now) else {
                     continue;
                 };
-                if !filter.matches(&instance_id, &r.nf_type) {
+                let meta = engine.nf_meta(&instance_id);
+                if !filter.matches(&instance_id, &r.nf_type, meta) {
                     continue;
                 }
                 let mut obj = Map::new();
                 obj.insert("nfType".to_string(), json!(r.nf_type));
                 obj.insert("nfInstanceId".to_string(), json!(r.nf_instance_id));
-                if let Some(meta) = engine.nf_meta(&instance_id) {
+                if let Some(meta) = meta {
                     obj.insert("nfStatus".to_string(), nf_status_json(&meta.nf_status));
                 }
                 obj.insert("nfLoadLevelAverage".to_string(), percent(r.average));
@@ -306,7 +328,13 @@ pub fn compute_event_infos(
                 if let Some(confidence) = r.confidence {
                     obj.insert("confidence".to_string(), percent(confidence));
                 }
-                infos.push(Value::Object(obj));
+                for slice in filter.slices(meta) {
+                    let mut obj = obj.clone();
+                    if let Some(slice) = slice {
+                        obj.insert("snssai".to_string(), slice.to_wire());
+                    }
+                    infos.push(Value::Object(obj));
+                }
             }
             Value::Array(infos)
         }
@@ -365,15 +393,20 @@ fn look_at(
     now: u64,
 ) -> Look {
     let time = chrono::Utc::now();
-    let start = time.to_rfc3339();
-    let expiry = (time + chrono::Duration::seconds(3600)).to_rfc3339();
     let mut look = Look::default();
 
     for (index, e) in sub.events.iter().enumerate() {
         if !e.event.is_supported() || !sub.event_is_due(index, now) {
             continue;
         }
-        let filter = EventInfoFilter::from_event_subscription(e);
+        // #2885: `offsetPeriod` is relative to this report.
+        let period = crate::sbi_handler::reported_period(e, time);
+        let filter =
+            EventInfoFilter::from_event_subscription(e, period.map(|p| p.for_engine(time)));
+        let (start, expiry) = match period {
+            Some(p) => (p.start, p.end),
+            None => (time, time + chrono::Duration::seconds(3600)),
+        };
         let infos = compute_event_infos(engine, e.event, &filter);
         if infos.as_array().is_none_or(|a| a.is_empty()) {
             continue;
@@ -403,8 +436,8 @@ fn look_at(
         };
         let mut obj = Map::new();
         obj.insert("event".to_string(), json!(e.event.as_str()));
-        obj.insert("start".to_string(), json!(start));
-        obj.insert("expiry".to_string(), json!(expiry));
+        obj.insert("start".to_string(), json!(start.to_rfc3339()));
+        obj.insert("expiry".to_string(), json!(expiry.to_rfc3339()));
         obj.insert(e.event.notification_infos_key().to_string(), payload);
         look.notifications.push(Value::Object(obj));
         look.reported.push(index);
@@ -1748,6 +1781,7 @@ mod tests {
                     nf_type: "AMF".to_string(),
                     nf_status: "REGISTERED".to_string(),
                     last_load: Some(30),
+                    ..Default::default()
                 },
             );
         }
@@ -1797,6 +1831,7 @@ mod tests {
                     nf_type: "SMF".to_string(),
                     nf_status: "SUSPENDED".to_string(),
                     last_load: Some(42),
+                    ..Default::default()
                 },
             );
         }

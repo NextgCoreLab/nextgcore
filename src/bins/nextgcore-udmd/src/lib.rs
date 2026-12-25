@@ -17,7 +17,8 @@ pub mod event;
 pub mod metrics;
 #[cfg(feature = "nes")]
 pub mod nes_driver; // issue #22 Network Energy Saving runtime (off by default)
-pub mod notify; // #83 Nudm_SDM Data Change Notification / Nudm_EE Event Occurrence
+pub mod notify;
+mod notify_queue; // #83 Nudm_SDM Data Change Notification / Nudm_EE Event Occurrence
 pub mod nudm_handler;
 pub mod sbi_path;
 pub mod sdm_udr; // #1775 TS 23.502 §4.5.1: the UDR's am-data change, notified to the AMF
@@ -138,7 +139,7 @@ pub use sbi_path::{
     udm_nudr_dr_send_subscription_data_delete, udm_nudr_dr_send_subscription_data_get,
     udm_nudr_dr_send_subscription_data_patch, udm_nudr_dr_send_subscription_data_put,
     udm_sbi_close, udm_sbi_discover_and_send_nudr_dr, udm_sbi_is_running, udm_sbi_open,
-    udm_sbi_send_dereg_notification, udm_sbi_send_request, SbiServer, SbiServerConfig, SbiXact,
+    udm_sbi_send_request, SbiServer, SbiServerConfig, SbiXact,
 };
 
 // Wave-6 F-04: expose the am-data SoR injection entry point for strict-peer
