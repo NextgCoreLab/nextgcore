@@ -1032,7 +1032,8 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
             "[{supi}] EPS→5GS: no PDN connection on this PGW-C+SMF matches the \
              ueEpsPdnConnection (control F-TEID {:?}, linked EBI {:?})",
             pdn.pgw_c_control_fteid,
-            pdn.linked_ebi
+            pdn.linked_ebi,
+            supi = crate::context::log_ue(&supi)
         );
         return sm_context_error(
             404,
@@ -1047,7 +1048,8 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
         log::info!(
             "[{supi}] EPS→5GS: PDN connection for APN {:?} has no PDU session ID (the UE \
              sent none in its PCO), so it does not move to 5GS",
-            sess.session_name
+            sess.session_name,
+            supi = crate::context::log_ue(&supi)
         );
         return sm_context_error(
             403,
@@ -1059,7 +1061,8 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
         if requested != u64::from(psi) {
             log::warn!(
                 "[{supi}] EPS→5GS create names pduSessionId {requested}, which TS 29.502 \
-                 exempts from an N26 handover; the PDN connection's own PSI {psi} is used"
+                 exempts from an N26 handover; the PDN connection's own PSI {psi} is used",
+                supi = crate::context::log_ue(&supi)
             );
         }
     }
@@ -1148,7 +1151,10 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
         {
             Ok(endpoint) => endpoint,
             Err(e) => {
-                log::error!("[{supi}] EPS→5GS step 6: the UPF did not allocate the N3 tunnel: {e}");
+                log::error!(
+                    "[{supi}] EPS→5GS step 6: the UPF did not allocate the N3 tunnel: {e}",
+                    supi = crate::context::log_ue(&supi)
+                );
                 crate::rollback_nsac_as(
                     nsac_admitted,
                     nsac_nf_id.as_deref(),
@@ -1182,10 +1188,14 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
             log::error!(
                 "[{supi}] EPS→5GS step 6: the UPF did not install the dedicated bearers' QoS \
                  flows (EBIs {:?}): {e}",
-                dedicated.iter().map(|b| b.ebi).collect::<Vec<_>>()
+                dedicated.iter().map(|b| b.ebi).collect::<Vec<_>>(),
+                supi = crate::context::log_ue(&supi)
             );
             if let Err(e) = pfcp_remove_n3_uplink(smf_n4_seid, upf_seid, &[], &[]).await {
-                log::warn!("[{supi}] and the N3 uplink PDR was not removed: {e}");
+                log::warn!(
+                    "[{supi}] and the N3 uplink PDR was not removed: {e}",
+                    supi = crate::context::log_ue(&supi)
+                );
             }
             // #751: the failed request may still have installed some of them. Separate
             // from the N3 uplink's removal, so a UPF refusing an unknown rule id cannot
@@ -1234,13 +1244,19 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
     ) {
         Ok(bytes) => bytes,
         Err(e) => {
-            log::error!("[{supi}] EPS→5GS: PDUSessionResourceSetupRequestTransfer: {e:?}");
+            log::error!(
+                "[{supi}] EPS→5GS: PDUSessionResourceSetupRequestTransfer: {e:?}",
+                supi = crate::context::log_ue(&supi)
+            );
             // #751: step 6 installed the N3 uplink PDR and the dedicated bearers' rules
             // for a preparation that now fails; nothing would ever remove them.
             if existing.is_none() {
                 let ebis: Vec<u8> = dedicated.iter().map(|b| b.ebi).collect();
                 if let Err(e) = pfcp_remove_n3_uplink(smf_n4_seid, upf_seid, &ebis, &[]).await {
-                    log::warn!("[{supi}] and the step-6 rules were not removed: {e}");
+                    log::warn!(
+                        "[{supi}] and the step-6 rules were not removed: {e}",
+                        supi = crate::context::log_ue(&supi)
+                    );
                 }
                 crate::rollback_nsac_as(
                     nsac_admitted,
@@ -1354,6 +1370,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         serving_amf_writer: 0,
                         fsm,
                         easdf_dns_context_id: None,
+                        easdf_dns_server: None,
                         easdf_reported_eas: Vec::new(),
                         mapped_eps_bearer_id: Some(default_bearer.ebi),
                         sst: sess.s_nssai.sst,
@@ -1413,7 +1430,8 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
             "direct"
         } else {
             "indirect"
-        }
+        },
+        supi = crate::context::log_ue(&supi)
     );
     use nextgcore_sbi::constants::content_type;
     use nextgcore_sbi::message::SbiPart;

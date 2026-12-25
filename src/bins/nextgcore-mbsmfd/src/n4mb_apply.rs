@@ -1,5 +1,5 @@
 //! Keeps the MB-UPF in line with an MBS session that changes: its activity, its QoS
-//! flows and the tunnels of its NG-RAN nodes (TS 29.244 §5.34.2.2, §5.34.2.4).
+//! flows and the tunnels of its NG-RAN nodes and UPFs (TS 29.244 §5.34.2.2, §5.34.2.4).
 
 use crate::context::{MbsSession, MbsSessionState, N4mbSessionState};
 use crate::n4mb::N4mbError;
@@ -41,14 +41,14 @@ pub fn forwarding(session: &MbsSession) -> Forwarding {
             .iter()
             .map(|f| (*f, service_info::flow_descriptions(info, f)))
             .collect(),
-        tunnels: session.ran_tunnels.values().copied().collect(),
+        tunnels: session.tunnels(),
     }
 }
 
 /// The tunnels of `session` that the MB-UPF has not been given yet.
 fn waiting_tunnels(session: &MbsSession) -> BTreeSet<Tunnel> {
     let rules = session.n4mb_session.as_ref().and_then(|n| n.rules.as_ref());
-    let all = session.ran_tunnels.values().copied();
+    let all = session.tunnels().into_iter();
     all.filter(|t| rules.is_some_and(|r| !r.has_tunnel(t)))
         .collect()
 }
@@ -69,7 +69,7 @@ pub async fn change(
 
     let mut wanted = find().ok_or(NotChanged::NoSession)?;
     let waiting = waiting_tunnels(&wanted);
-    wanted.ran_tunnels.retain(|_, t| !waiting.contains(t));
+    wanted.leave_out(&waiting);
     change(&mut wanted).map_err(NotChanged::Refused)?;
     let rules = match modify(&wanted).await {
         Ok(rules) => rules,
@@ -103,7 +103,7 @@ pub async fn change(
 /// pass of [`crate::n4mb_restore::supervise`] tries again.
 ///
 /// A tunnel that the MB-UPF refuses is dropped, or it would keep the other nodes from
-/// getting the session. Its node gets no data until it names a tunnel again.
+/// getting the session. Its node or UPF gets no data until the tunnel is named again.
 pub async fn apply(id: u64) {
     let find = || mbsmf_self().read().ok()?.session_find_by_id(id);
     let Some(tmgi) = find().map(|s| s.tmgi) else {
@@ -136,8 +136,8 @@ async fn apply_one_by_one(id: u64, mut waiting: BTreeSet<Tunnel>) -> Result<(), 
             Err(e @ N4mbError::ModificationRejected { .. }) => {
                 let nodes = drop_tunnel(id, &tunnel);
                 log::error!(
-                    "[N4mb] MBS session {id}: no data for NG-RAN node(s) {nodes:?}, the MB-UPF \
-                     does not take their tunnel {tunnel:?}: {e}"
+                    "[N4mb] MBS session {id}: no data for {nodes:?}, the MB-UPF does not take \
+                     their tunnel {tunnel:?}: {e}"
                 );
             }
             applied => applied?,
@@ -153,7 +153,7 @@ async fn apply_without(id: u64, left_out: &BTreeSet<Tunnel>) -> Result<(), N4mbE
     let Some(mut session) = find() else {
         return Ok(());
     };
-    session.ran_tunnels.retain(|_, t| !left_out.contains(t));
+    session.leave_out(left_out);
     let rules = modify(&session).await?;
     if let (Some(rules), Ok(ctx)) = (rules, ctx.read()) {
         ctx.session_modify(id, |s| {
@@ -165,14 +165,16 @@ async fn apply_without(id: u64, left_out: &BTreeSet<Tunnel>) -> Result<(), N4mbE
     Ok(())
 }
 
-/// Forget `tunnel`, and return the nodes that had it.
+/// Forget `tunnel`, and return the NG-RAN nodes, and the SMF of the UPF, that had it.
 fn drop_tunnel(id: u64, tunnel: &Tunnel) -> Vec<String> {
     let ctx = mbsmf_self();
     let dropped = ctx.read().ok().and_then(|c| {
         c.session_modify(id, |s| {
             let of = s.ran_tunnels.iter().filter(|(_, t)| *t == tunnel);
-            let nodes: Vec<String> = of.map(|(node, _)| node.clone()).collect();
-            s.ran_tunnels.retain(|_, t| t != tunnel);
+            let mut nodes: Vec<String> = of.map(|(node, _)| node.clone()).collect();
+            let smf = s.upf_tunnels.get(tunnel);
+            nodes.extend(smf.map(|smf| format!("a UPF of SMF {smf}")));
+            s.leave_out(&BTreeSet::from([*tunnel]));
             nodes
         })
     });

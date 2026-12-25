@@ -11,14 +11,19 @@
 #   transfer  #3086          A transferred request that cannot go on here is refused.
 #   refused   #3094, #3095   What the LMF does not have is 501: a user plane connection, its
 #                            status, and data for AI/ML positioning.
+#   event     #3098, #3386   The AMF is asked for the area event of an idle UE: 204 at once. The
+#             nextgsim#974   UE is paged and takes the request, and the LMF gets its reports. After
+#                            a cancellation at the AMF the UE stops.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
-# exit 0 only if all pass. The requests are sent in the pod of the LMF.
+# exit 0 only if all pass. The requests are sent in the pod of the LMF, those of `event` in the
+# pod of the AMF. The notifications of the LMF go to a port that nobody serves.
 # Captures under $OUT/scenario/.
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="cell periodic transfer refused"
+CASES="cell periodic transfer refused event"
+POLL="${VERIFY_POLL:-3}"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 CALLBACK=http://127.0.0.1:9/gmlc
@@ -81,6 +86,62 @@ refused() {
   want "$(ask subscriptions '{"notificationUri":"http://127.0.0.1:9/x","notifyCorrelationId":"c","aoi":{"praId":"1"}}' nlmf-dataexposure)" \
     "501 " "a data exposure subscription"
   seen="user plane connection, its status and data exposure 501"
+}
+
+wait_for() { # SECS CMD...: until CMD succeeds
+  local end=$(($(date +%s) + $1)); shift
+  until "$@"; do
+    (($(date +%s) < end)) || return 1
+    sleep "${POLL}"
+  done
+}
+# namf OPERATION BODY: the answer of Namf_Location for the first UE, and its status.
+namf() {
+  "${K[@]}" exec deploy/amf -c amf -- curl -sS --max-time 40 --http2-prior-knowledge \
+    -w ' %{http_code}' -X POST -H 'content-type: application/json' --data-raw "$2" \
+    "http://127.0.0.1:7777/namf-loc/v1/imsi-999700000000001/$1" </dev/null 2>>"${S}/curl.err" \
+    | tee -a "${S}/answers.txt"
+}
+is_idle() { # the AMF knows the cell of an idle UE only as the last one, without the access
+  local last
+  last="$(namf provide-loc-info '{}')"
+  [[ "${last}" == *currentLoc* && "${last}" != *ratType* ]]
+}
+release_ue() { # at the gNB, which has one UE
+  local id node
+  gnb_cli() { "${K[@]}" exec deploy/gnb -c gnb -- /tmp/nr-cli "$@" 2>&1; }
+  # shellcheck disable=SC2016  # expanded in the pod
+  "${K[@]}" exec deploy/ue -c ue -- sh -c 'cat "$(command -v nr-cli)"' 2>/dev/null \
+    | "${K[@]}" exec -i deploy/gnb -c gnb -- sh -c 'cat >/tmp/nr-cli && chmod +x /tmp/nr-cli' || return 1
+  node="$(gnb_cli --dump | head -1 | tr -d '\r')"
+  gnb_cli "${node:-none}" --exec ue-list >"${S}/ue-list.txt"
+  id="$(awk '$1 == "-" {sub(/^ *- */, "")} $1 == "ue_id:" {print $2; exit}' "${S}/ue-list.txt")"
+  [[ "${id}" =~ ^[0-9]+$ ]] || return 1
+  gnb_cli "${node}" --exec "ue-release ${id}" >"${S}/ue-release.txt"
+  wait_for 30 is_idle
+}
+
+event() {
+  local key reference sent before
+  # A reference of its own, because the logs may be those of an earlier run too.
+  reference="$(printf '%08x' "$(date +%s)")"
+  key="\"ldrReference\":\"${reference}\",\"hgmlcCallBackURI\":\"${CALLBACK}\""
+  reports() { "${K[@]}" logs deploy/lmf -c lmf 2>/dev/null | grep -cF "LDR [${reference}]: BEING_INSIDE_AREA_EVENT"; }
+  reported() { (($(reports) >= 2)); }
+  stopped() { (($("${K[@]}" logs deploy/ue -c ue 2>/dev/null | grep -c 'LCS: the network cancelled a location request') > before)); }
+  before="$("${K[@]}" logs deploy/ue -c ue 2>/dev/null | grep -c 'LCS: the network cancelled a location request')"
+  release_ue || { wrong="; the UE is not idle"; return; }
+  want "$(namf provide-pos-info "{\"lcsClientType\":\"VALUE_ADDED_SERVICES\",\"lcsLocation\":\"DEFERRED_LOCATION\",\"ldrType\":\"BEING_INSIDE_AREA\",${key},\"areaEventInfo\":{\"areaDefinition\":[{\"areaType\":\"5GS_TRACKING_AREA_IDENTITY\",\"tai\":{\"plmnId\":{\"mcc\":\"999\",\"mnc\":\"70\"},\"tac\":\"000001\"}}],\"occurrenceInfo\":\"MULTIPLE_TIME_EVENT\",\"minimumInterval\":5,\"reportingDuration\":600,\"reportingLocationReq\":false}}")" \
+    " 204" "the request for an idle UE"
+  wait_for 90 reported || wrong+="; $(reports) reports within 90 s, want 2"
+  want "$(namf cancel-pos-info "{\"supi\":\"imsi-999700000000001\",${key},\"servingLMFIdentification\":\"6b1d7e3c-0000-4000-8000-0000000001f0\"}")" \
+    " 204" "the cancellation"
+  wait_for 40 stopped || wrong+="; the UE was not told of the cancellation"
+  sent="$(reports)"
+  sleep "$((POLL * 4))"
+  want "$(reports)" "${sent}" "the reports after the cancellation"
+  "${K[@]}" logs deploy/ue -c ue >"${S}/ue.log" 2>/dev/null
+  seen="the idle UE took the request, sent ${sent} reports and stopped when it was cancelled"
 }
 
 "${K[@]}" rollout status deployment/lmf --timeout=180s >/dev/null || die "lmf did not become ready"

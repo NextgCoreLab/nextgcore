@@ -54,15 +54,24 @@ fn ursp(dnn: &str) -> serde_json::Value {
     })
 }
 
-fn am_data(rfsp: u64) -> serde_json::Value {
+/// An AmPolicyData (TS 29.519 §5.4.2.2, #2864).
+fn am_data(category: &str) -> serde_json::Value {
     serde_json::json!({
-        "subscribedUeAmbr": { "uplink": "100 Mbps", "downlink": "200 Mbps" },
-        "rfspIndex": rfsp,
-        "serviceAreaRestriction": {
-            "restrictionType": "ALLOWED_AREAS",
-            "areas": [{ "tacs": ["000001"] }]
-        }
+        "subscCats": [category],
+        "praInfos": { "11": { "praId": "11", "presenceState": "INACTIVE" } }
     })
+}
+
+/// `pcf.policy.am_categories`: the two differ in the RFSP index only.
+fn categories() -> serde_json::Value {
+    let area = serde_json::json!({
+        "restrictionType": "ALLOWED_AREAS",
+        "areas": [{ "tacs": ["000001"] }]
+    });
+    serde_json::json!([
+        { "category": "silver", "rfsp": 3, "service_area": area },
+        { "category": "gold", "rfsp": 7, "service_area": area }
+    ])
 }
 
 async fn start_peer(udr: Arc<Udr>, log: Log) -> (nextgcore_sbi::server::SbiServer, u16) {
@@ -101,7 +110,7 @@ async fn start_peer(udr: Arc<Udr>, log: Log) -> (nextgcore_sbi::server::SbiServe
                     }))
                     .unwrap_or_else(|_| Resp::with_status(500));
             }
-            if path.ends_with("/provisioned-data/am-data") {
+            if path == format!("/nudr-dr/v2/policy-data/ues/{SUPI}/am-data") {
                 let body = udr.am_data.lock().unwrap().clone();
                 return Resp::with_status(200)
                     .with_json_body(&body)
@@ -213,10 +222,7 @@ async fn notify_policy_data_change() {
     // subscription a running PCF holds (#1518), and its rules are pcfd's unit tests.
     let resp = nextgcore_pcfd::handle_policy_data_change_notify(&post(
         nextgcore_pcfd::sbi_path::POLICY_DATA_NOTIFY_PATH,
-        serde_json::json!({
-            "ueId": SUPI,
-            "reportId": format!("/nudr-dr/v2/policy-data/ues/{SUPI}/ue-policy-set"),
-        }),
+        serde_json::json!([{ "ueId": SUPI, "uePolicySet": {} }]),
     ))
     .await;
     assert_eq!(resp.status, 204);
@@ -247,9 +253,10 @@ async fn a_policy_data_change_is_pushed_to_the_amf_and_the_ue() {
         }
     ));
     seed_amf_ue(SUPI);
+    let _categories = nextgcore_pcfd::test_support::am_categories(categories());
 
     let udr = Arc::new(Udr {
-        am_data: Mutex::new(am_data(3)),
+        am_data: Mutex::new(am_data("silver")),
         ue_policy_set: Mutex::new(ursp("internet")),
     });
     let log: Log = Arc::new(Mutex::new(Vec::new()));
@@ -274,6 +281,15 @@ async fn a_policy_data_change_is_pushed_to_the_amf_and_the_ue() {
     assert!(
         am.get("rfsp").is_none(),
         "no rfsp the AMF did not send: {am}"
+    );
+    // #2864: the area to report on, without a state, and the trigger that goes with it.
+    assert_eq!(
+        (&am["pras"], &am["triggers"]),
+        (
+            &serde_json::json!({ "11": { "praId": "11" } }),
+            &serde_json::json!(["PRA_CH"])
+        ),
+        "{am}"
     );
     let am_id = am["polAssoId"].as_str().unwrap().to_string();
 
@@ -308,7 +324,7 @@ async fn a_policy_data_change_is_pushed_to_the_amf_and_the_ue() {
     );
 
     // The operator changes the UE's policy data; the RFSP and the URSP differ now.
-    *udr.am_data.lock().unwrap() = am_data(7);
+    *udr.am_data.lock().unwrap() = am_data("gold");
     *udr.ue_policy_set.lock().unwrap() = ursp("ims");
     notify_policy_data_change().await;
 
@@ -325,7 +341,7 @@ async fn a_policy_data_change_is_pushed_to_the_amf_and_the_ue() {
             "resourceUri": format!("http://{PCF_FQDN}:7777/npcf-am-policy-control/v1/policies/{am_id}"),
             "rfsp": 7,
         }),
-        "only the changed member (TS 29.507 §4.2.3.3.1): the SAR and the triggers did not change"
+        "only the changed member (TS 29.507 §4.2.3.3.1): the SAR, the PRAs and the triggers did not change"
     );
     assert_eq!(
         update.status, 204,

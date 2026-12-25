@@ -2370,7 +2370,9 @@ pub(super) async fn registering_udm_and_pcf() -> (
 /// and notes that as `"purged <uri>"`. With `"late put"` it answers a UECM registration
 /// after 400 ms, with `"silent put"` never, and with `"one silent put"` not the first one,
 /// and the second with 503. For the latter and `"am"` it notes the callback URI of each
-/// registration as `"registered <uri>"`.
+/// registration as `"registered <uri>"`. With `"one sdm"` it refuses the first SDM
+/// subscription only, with `"silent sdm"` it answers none, and with `"late sdm"` each after
+/// 3 s.
 pub(super) async fn registering_udm_and_pcf_refusing(
     refuse: &'static str,
 ) -> (
@@ -2393,7 +2395,17 @@ pub(super) async fn registering_udm_and_pcf_refusing(
                 let created =
                     |location: String| SResp::with_status(201).with_header("Location", location);
                 let refused = match (method.as_str(), uri.as_str()) {
-                    ("POST", u) if u.ends_with("/sdm-subscriptions") => refuse == "sdm",
+                    ("POST", u) if u.ends_with("/sdm-subscriptions") => {
+                        let nth = |r: &&String| r.ends_with("/sdm-subscriptions");
+                        let nth = sink.lock().expect("sink").iter().filter(nth).count();
+                        if refuse == "silent sdm" {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                        }
+                        if refuse == "late sdm" {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        }
+                        refuse == "sdm" || (refuse == "one sdm" && nth == 1)
+                    }
                     ("POST", "/npcf-am-policy-control/v1/policies") => refuse == "am",
                     ("POST", "/npcf-ue-policy-control/v1/policies") => refuse == "ue",
                     _ => false,
@@ -3456,9 +3468,11 @@ async fn two_connections_naming_one_guti_move_the_context_at_most_once() {
 /// ended once its replacement exists (TS 23.502 §4.16.11.1: the old association is deleted
 /// "after the new is created").
 /// Checked with the old holder A and a selected NF B that refuses one create:
-/// - B refuses the SDM subscription or the AM policy association: the registration fails,
-///   and the UE keeps the one it had and all of its associations (#2797). Only what this
-///   registration made is ended, and nothing is purged. (Which PCF is asked is #2835.)
+/// - B refuses the SDM subscription: the registration goes on, and the UE keeps the one it
+///   had (#3398). Both policy associations are replaced.
+/// - B refuses the AM policy association: the registration fails, and the UE keeps all it
+///   had (#2797). Only what this registration made is ended, and nothing is purged. (Which
+///   PCF is asked is #2835.)
 /// - B refuses the UE policy association: AM policy and SDM are replaced, and ue-old is
 ///   kept, still recorded at A.
 ///
@@ -3505,7 +3519,7 @@ async fn a_replacement_that_fails_leaves_what_the_ue_had() {
             "ue-policy-control/v1/policies",
         );
         let mut expected: Vec<String> = match refuse {
-            "sdm" => vec![],
+            "sdm" => vec![format!("{am}/am-old"), format!("{ue}/ue-old")],
             "am" => vec!["sdm-subscriptions/sub-new".into()],
             _ => vec![old.into(), format!("{am}/am-old")],
         };
@@ -3545,7 +3559,15 @@ async fn a_replacement_that_fails_leaves_what_the_ue_had() {
         assert_eq!(purged, purges, "refuse={refuse}");
         let state = server.ue_auth_state.get(id).expect("kept");
         assert!(state.registered, "refuse={refuse}");
-        if refuse != "ue" {
+        if refuse == "sdm" {
+            assert!(state.registration_accept_sent, "the Accept went out");
+            assert_eq!(state.sdm_subscription_id.as_deref(), Some("sub-old"));
+            assert_eq!(state.sdm_subscription_udm.as_ref(), Some(&old_nf));
+            assert!(!state.sdm_subscription_due, "the one it had stands");
+            assert_eq!(state.policy_association_id.as_deref(), Some("am-new"));
+            assert_eq!(state.ue_policy_association_id.as_deref(), Some("ue-new"));
+        }
+        if refuse == "am" {
             assert!(at_old.is_empty(), "refuse={refuse}: {at_old:?}");
             assert_eq!(state.sdm_subscription_id.as_deref(), Some("sub-old"));
             assert_eq!(state.policy_association_id.as_deref(), Some("am-old"));

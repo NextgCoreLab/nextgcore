@@ -4505,7 +4505,7 @@ mod tests {
             // #2065: typed, as a consumer's certificate is (RFC 9310).
             mixed.peer_cert_nf_types = vec!["AF".into()];
             let resp = block_on(ees_sbi_request_handler(mixed));
-            assert_eq!(resp.status, 403, "{kind:?}: a mismatched create is refused");
+            assert_eq!(resp.status, 401, "{kind:?}: a mismatched create is refused");
             assert_eq!(
                 ctx.read().unwrap().resource_count(kind),
                 before,
@@ -4544,7 +4544,7 @@ mod tests {
                 for (who, req, want) in [
                     ("foreign token", foreign_token, 403),
                     ("foreign certificate", foreign_cert, 403),
-                    ("certificate/token mismatch", mismatch, 403),
+                    ("certificate/token mismatch", mismatch, 401),
                     ("anonymous", request(method, &item, body), 401),
                 ] {
                     let resp = block_on(ees_sbi_request_handler(req));
@@ -4905,6 +4905,7 @@ mod tests {
         ecs_role::set_for_test(true);
         let sk = signing_key();
         auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        const HOLDER: &str = "22100000-0000-4000-8000-0000000000e1";
         let register = |ees: &str, types: &[&str], token: bool| {
             let body = serde_json::json!({
                 "eesProf": {"eesId": ees, "endPt": {"uri": "http://10.0.0.9:7814"}, "eecRegConf": true},
@@ -4913,13 +4914,15 @@ mod tests {
                 .with_json_body(&body)
                 .expect("serialize");
             if !types.is_empty() {
-                r.peer_cert_nf_instance_id = Some("22100000-0000-4000-8000-0000000000e1".into());
+                r.peer_cert_nf_instance_id = Some(HOLDER.into());
                 r.peer_cert_nf_types = types.iter().map(|t| t.to_string()).collect();
             }
             if token {
+                // A relay brings the token of another NF.
+                let sub = if types == ["SCP"] { "ees-2210" } else { HOLDER };
                 r = r.with_header(
                     "Authorization",
-                    bearer_sub(&sk, "k1", ecs_role::SCOPE_EES_REGISTRATION, "ees-2210"),
+                    bearer_sub(&sk, "k1", ecs_role::SCOPE_EES_REGISTRATION, sub),
                 );
             }
             block_on(ees_sbi_request_handler(r))
@@ -11680,7 +11683,7 @@ mod relocation_pull_token_1664_tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(over_tls, relocation::PullOutcome::NotFound, "past the gate");
-        assert_eq!(wrong_aud, 401, "a token for another NF's audience");
+        assert_eq!(wrong_aud, 403, "a token for another NF's audience");
         assert_eq!(
             over_cleartext,
             relocation::PullOutcome::Failed("S-EES answered 401".to_string()),

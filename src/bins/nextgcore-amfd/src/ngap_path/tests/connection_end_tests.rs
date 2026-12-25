@@ -296,9 +296,7 @@ fn admit(rig: &Rig) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_registration_refused_midway_is_undone_at_the_peers() {
     let mut rig = rig().await;
-    for (n, (refuse, expected)) in
-        (0u32..).zip([("sdm", vec![PURGE]), ("am", vec![UNSUBSCRIBE, PURGE])])
-    {
+    for (n, (refuse, expected)) in (0u32..).zip([("am", vec![UNSUBSCRIBE, PURGE])]) {
         let (nf, _, seen) = peers(&mut rig, refuse).await;
         let (id, ran) = (28_400_000 + u64::from(n), 2_840_000 + n);
         let mut s = UeNasContext::new(id, ran, ASSOC, false);

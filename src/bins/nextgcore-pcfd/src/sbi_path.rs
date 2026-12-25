@@ -721,8 +721,8 @@ pub async fn send_notification_reliably(
 /// Send a PCF-initiated Npcf_AMPolicyControl_UpdateNotify to the AMF (TS 29.507
 /// §4.2.4.2: `POST {notificationUri}/update` with a PolicyUpdate), carrying
 /// `changes`: only the members the PCF's re-evaluation changed (§4.2.3.3.1 bullet
-/// 6), plus `resourceUri` (#1261). The triggers are not re-sent: they did not
-/// change, and §4.2.3.3.2 sends a new list only when they do.
+/// 6), plus `resourceUri` (#1261). The triggers are among them when they changed,
+/// and only then (§4.2.3.3.2).
 ///
 /// Only a PCF decision calls this. The AMF's own Update is answered in its 200
 /// (§4.2.3), which is why #1257 removed the call that was there.
@@ -2805,62 +2805,40 @@ pub async fn pcf_udr_ue_policy_set(supi: &str) -> Result<Option<serde_json::Valu
     bounded_udr_read(|ep| async move { pcf_udr_get_ue_policy_set_from(&ep, supi).await }).await
 }
 
-/// Discover a UDR and GET the UE's AM subscription data
-/// (TS 29.505: `GET /nudr-dr/v2/subscription-data/{supi}/provisioned-data/am-data`).
-///
-/// This is where the access-and-mobility policy a `PolicyAssociation` must carry
-/// comes from — `subscribedUeAmbr`, and `rfspIndex` / `serviceAreaRestriction`
-/// when the operator has provisioned them. Returns `Ok(None)` on 404 or when no
-/// UDR is reachable; the caller then provisions what it can and omits the rest
-/// rather than emitting nulls (#89).
-pub async fn pcf_udr_get_am_subscription_data(
-    supi: &str,
-) -> Result<Option<serde_json::Value>, UdrError> {
-    let Some(ep) = pcf_discover_endpoint("UDR", "nudr-dr").await? else {
-        return Ok(None);
-    };
-    pcf_udr_get_am_subscription_data_from(&ep, supi).await
-}
-
-/// [`pcf_udr_get_am_subscription_data`] against an already discovered UDR (#1261):
-/// `Ok(None)` only for a 404, `Err` for a failed read.
-pub async fn pcf_udr_get_am_subscription_data_from(
+/// GET the UE's AmPolicyData (TS 29.519 §5.2.4, `policy-data/ues/{ueId}/am-data`) from an
+/// already discovered UDR (#1261, #2864): `Ok(None)` only for a 404, `Err` for a failed
+/// read. The errors do not carry the request URI, which names the subscriber.
+pub async fn pcf_udr_get_am_policy_data_from(
     ep: &DiscoveredEndpoint,
     supi: &str,
 ) -> Result<Option<serde_json::Value>, UdrError> {
-    let client = client_for(ep, NfType::Udr);
     let path = format!(
-        "/nudr-dr/v2/subscription-data/{}/provisioned-data/am-data",
-        percent_encode(supi),
+        "/nudr-dr/v2/policy-data/ues/{}/am-data",
+        percent_encode(supi)
     );
-    let resp = client
-        .get(&path)
-        .await
-        .map_err(|e| UdrError::NoAnswer(format!("nudr-dr am-data GET failed: {e}")))?;
+    let resp = client_for(ep, NfType::Udr).get(&path).await.map_err(|e| {
+        let why = nextgcore_sbi::log_redact::SendFailure::of(&e);
+        UdrError::NoAnswer(format!("nudr-dr AM policy data GET failed: {why}"))
+    })?;
     match resp.status {
         200 => {
-            let body = resp.http.content.ok_or("empty am-data body")?;
-            let json =
-                serde_json::from_str(&body).map_err(|e| format!("invalid am-data body: {e}"))?;
-            Ok(Some(json))
+            let body = resp.http.content.ok_or("empty AM policy data body")?;
+            serde_json::from_str(&body)
+                .ok()
+                .filter(serde_json::Value::is_object)
+                .map(Some)
+                .ok_or_else(|| "the AM policy data is not a JSON object".into())
         }
-        404 => {
-            log::warn!("nudr-dr returned 404 for am-data SUPI {supi}");
-            Ok(None)
-        }
+        404 => Ok(None),
         other => Err(UdrError::Status(other)),
     }
 }
 
-/// Bounded live-path AM subscription-data read. `Ok(None)` when nothing is
-/// provisioned or no UDR is deployed; `Err` when the discovered UDR answered a
-/// 5xx (#1597) or gave no answer (#1613), so the caller does not provision from
-/// an outage.
-pub async fn pcf_udr_am_subscription_data(
-    supi: &str,
-) -> Result<Option<serde_json::Value>, UdrError> {
-    bounded_udr_read(|ep| async move { pcf_udr_get_am_subscription_data_from(&ep, supi).await })
-        .await
+/// Bounded live-path read of the UE's AmPolicyData. `Ok(None)` when nothing is
+/// provisioned or no UDR is deployed; `Err` when the discovered UDR answered a 5xx
+/// (#1597) or gave no answer (#1613), so the caller does not decide from an outage.
+pub async fn pcf_udr_am_policy_data(supi: &str) -> Result<Option<serde_json::Value>, UdrError> {
+    bounded_udr_read(|ep| async move { pcf_udr_get_am_policy_data_from(&ep, supi).await }).await
 }
 
 /// How a BSF binding deregistration ended (#1877).
@@ -3425,13 +3403,7 @@ mod tests {
         assert_eq!(taken([bsf("a", 1, 3), bsf("b", 2, 1)]), Some(2));
     }
 
-    /// #2237 (R45 on #2233): the resource-URI expectation's checks run in every
-    /// order, not only after a sibling published the PCF identity: with none,
-    /// the bare path; with one, `http://` + host + port + path, the FQDN when
-    /// there is one; and a TLS listener (an `https` apiRoot) is refused.
-    ///
-    /// REVERT-VERIFIED: with the helper's scheme check accepting `https`
-    /// ("the apiRoot of .."), the https case does not panic and this fails.
+    /// #2862: the reason of a failed read or write is logged, and its URI names the UE.
     #[test]
     fn a_ue_policy_read_or_write_that_fails_does_not_name_the_ue_2862() {
         let uri = "/nudr-dr/v2/policy-data/ues/imsi-001010000002862/ue-policy-set";
@@ -3440,6 +3412,13 @@ mod tests {
         assert!(why.contains("transport") && !why.contains("imsi"), "{why}");
     }
 
+    /// #2237 (R45 on #2233): the resource-URI expectation's checks run in every
+    /// order, not only after a sibling published the PCF identity: with none,
+    /// the bare path; with one, `http://` + host + port + path, the FQDN when
+    /// there is one; and a TLS listener (an `https` apiRoot) is refused.
+    ///
+    /// REVERT-VERIFIED: with the helper's scheme check accepting `https`
+    /// ("the apiRoot of .."), the https case does not panic and this fails.
     #[test]
     fn the_resource_uri_expectation_checks_both_branches_2237() {
         let path = "/npcf-smpolicycontrol/v1/sm-policies/7";

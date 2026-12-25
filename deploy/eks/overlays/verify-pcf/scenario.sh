@@ -35,6 +35,12 @@
 #   policy-kept     #2862, #2863  The UDR gets the sections the UE has confirmed. After a restart of
 #                                 the PCF the AMF uses the UE policy association as before, and a
 #                                 change of the policy reaches the UE.
+#   am-policy       #2864         The AM policy follows the policy data of the subscriber: a category
+#                                 of the configuration gives another RFSP index, and an area to report
+#                                 on is asked for. Without them the subscribed RFSP index is back.
+#   policy-array    #2966         One notification of the UDR with changes of two subscribers reaches
+#                                 both; one with a deletion alone reaches its subscriber. The body of
+#                                 an older UDR is still taken.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.
@@ -43,7 +49,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="changed-rules updates no-answer ue-away udr-down failed-page registers-again consumers ue-qos af-events pc-events bsf-binding policy-kept"
+CASES="changed-rules updates no-answer ue-away udr-down failed-page registers-again consumers ue-qos af-events pc-events bsf-binding policy-kept am-policy policy-array"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

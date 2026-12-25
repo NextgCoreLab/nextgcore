@@ -8,6 +8,7 @@
 #![allow(unused_variables)]
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::BuildHasher;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// Write back the fields of a working copy that the caller changed (#2291). For each
@@ -76,7 +77,7 @@ impl Drop for InterleaveGuard {
     }
 }
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The SMF context's lock type: every map of [`SmfContext`], and the global context
 /// itself (#1178 follow-up 3).
@@ -1736,13 +1737,17 @@ pub fn is_pei(ue: &str) -> bool {
         .any(|kind| ue.starts_with(kind))
 }
 
-/// A UE for a log line: its SUPI, or no more than that it has none. A PEI names a device
-/// for as long as it exists, so it is not logged.
-pub fn log_ue<S: AsRef<str> + ?Sized>(ue: &S) -> &str {
-    match ue.as_ref() {
-        pei if is_pei(pei) => "UE without a SUPI",
-        supi => supi,
-    }
+/// A UE for a log line at info or above (#3323): a name that is the same for a SUPI in all
+/// lines of one run of the SMF, and says nothing of it. The key is random and not kept, so
+/// nobody can try the SUPIs one after the other. The line `SM Context Create` at debug
+/// level has the SUPI that belongs to a name.
+pub fn log_ue<S: AsRef<str> + ?Sized>(ue: &S) -> String {
+    static KEY: OnceLock<std::hash::RandomState> = OnceLock::new();
+    // The EPC side has the digits only.
+    let ue = ue.as_ref();
+    let ue = ue.strip_prefix("imsi-").unwrap_or(ue);
+    let name = KEY.get_or_init(Default::default).hash_one(ue);
+    format!("ue-{:08x}", name as u32)
 }
 
 /// SMF Context - main context structure for SMF
@@ -1853,6 +1858,9 @@ pub struct PolicyBinding {
     /// release: a DNS context whose session is gone is exactly the orphan the
     /// delete exists to prevent.
     pub easdf_dns_context_id: Option<String>,
+    /// The address of that EASDF for the UE, its first DNS server (#3059). Kept for the next
+    /// accept of the session, when the UE takes it over.
+    pub easdf_dns_server: Option<std::net::Ipv4Addr>,
     /// The EPS Bearer Identity the AMF assigned this session's default QoS flow
     /// (#117), or `None` when EPS interworking is off or the assignment failed.
     ///
@@ -1938,7 +1946,7 @@ pub struct PolicyBinding {
     /// termination, or T3592's start, until the context goes. A restart in between
     /// resumes the release with it; the timer itself is not durable.
     pub release_command: Option<Vec<u8>>,
-    /// The token in the EASDF DNS context's `notificationUri` (#1518, TS 23.548
+    /// The token in the EASDF DNS context's `notifyUri` (#1518, TS 23.548
     /// §6.2.3.2.2): `{ref}/easdf-dns-report/{token}`. Minted with the binding, so a
     /// DNS context created since always has one. `None` only for a binding from
     /// before, whose DNS context (if any) holds the token-less
@@ -2144,6 +2152,7 @@ impl PolicyBinding {
             serving_amf_writer: 0,
             fsm: crate::gsm_sm::GsmFsm::new(0),
             easdf_dns_context_id: None,
+            easdf_dns_server: None,
             mapped_eps_bearer_id: None,
             easdf_reported_eas: Vec::new(),
             sst: 0,
@@ -5868,6 +5877,7 @@ mod tests {
         b.sm_context_status_uri = Some("http://amf/status".to_string());
         b.fsm.state = state;
         b.easdf_dns_context_id = Some("dns-ctx-9".to_string());
+        b.easdf_dns_server = Some(Ipv4Addr::new(10, 60, 0, 53));
         b
     }
 
@@ -6861,6 +6871,7 @@ mod tests {
             Some("pol-imsi-001010000000001-5")
         );
         assert_eq!(b.easdf_dns_context_id.as_deref(), Some("dns-ctx-9"));
+        assert_eq!(b.easdf_dns_server, Some(Ipv4Addr::new(10, 60, 0, 53)));
         assert_eq!(
             b.fsm.state,
             crate::gsm_sm::GsmState::Operational,

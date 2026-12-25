@@ -61,6 +61,11 @@
 #                      #3261  same without a state file; if that takes 0.5 s, nothing was measured.
 #                             A session is still there after SIGKILL right behind its 201, and a
 #                             handover after 3 s.
+#   log-identities     #3323  The log at its default level has no SUPI and no PEI. Each of the three
+#                             UEs has a name of its own in it.
+#   edge-dns           #3326  The EASDF gets a DNS context as TS 29.556 has it, and its reports are
+#                      #3059  taken until the session ends. Its address is the UE's first DNS
+#                             server; without a context only those of the configuration are given.
 #
 # These cases check the messages of the SMF. They carry no user traffic. cases.txt has the
 # answers. A case that fails does not stop the others. Each prints PASS or FAIL with what was
@@ -73,7 +78,7 @@ set -uo pipefail
 CASE="${VERIFY_CASE:-all}"
 CASES="upf-away silent-upf stray-complete pcf-ends second-create no-supi event-targets events subscription"
 CASES+=" admission up-security modification failed-activation ran-refusal pcc-gate uplink-rule qos-flow ue-qos policy-access iupf-unanswered"
-CASES+=" limits older-upf two-pcfs state-file"
+CASES+=" limits older-upf two-pcfs state-file log-identities edge-dns"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -91,6 +91,46 @@ perl "${here}/peer.pl" 127.0.0.1 "$(cat "${T}/port")" message 00230001ab 15 >"${
 wait "${server}" && grep -qxF 'answer=402378 taken=yes' "${T}/peer" && ok "message: sent until it is taken, and its answer" \
   || { nok "message"; cat "${T}/server.err" "${T}/peer"; }
 
+# A gNB: messages before their turn and twice, a rule for one of them, and two answers that are
+# lost at first.
+cat >"${T}/rules.py" <<'PY'
+import sys
+exec(open(sys.argv[1]).read().split("give(peer, tag, 4, ")[0])
+def data(tsn, body): give(peer, tag, 0, struct.pack('!IHHI', tsn, 0, 0, 60) + body)
+def taken(tsn): assert take(77, 3)[0] == struct.pack('!IIHH', tsn, 65536, 0, 0)
+def said(tsn, body): assert take(77, 0)[0] == struct.pack('!IHHI', tsn, 0, tsn - 1, 60) + body
+said(1, b'\x00\x15first')
+give(peer, tag, 3, struct.pack('!IIHH', 1, 65536, 0, 0))
+data(10, b'\x00\x44ab')
+taken(8)
+data(9, b'\x20\x15')
+taken(9)
+data(9, b'\x20\x15')
+taken(9)
+data(10, b'\x00\x44ab')
+taken(10)
+for _ in range(2):
+    said(2, b'\x20\x44')
+    said(3, b'\x00\x4b!')
+give(peer, tag, 3, struct.pack('!IIHH', 3, 65536, 0, 0))
+data(11, b'\x00\x44')
+taken(11)
+data(12, b'\x00\x43')
+taken(12)
+said(4, b'\x20\x43')
+give(peer, tag, 3, struct.pack('!IIHH', 4, 65536, 0, 0))
+assert take(77, 6)[0] == b''
+PY
+sed -i.bak 's/^    assert kind or .*//' "${T}/server.py"
+: >"${T}/port"
+python3 "${T}/rules.py" "${T}/server.py" >"${T}/port" 2>"${T}/server.err" &
+server=$!
+for _ in $(seq 50); do [[ -s "${T}/port" ]] && break; sleep 0.1; done
+perl "${here}/peer.pl" 127.0.0.1 "$(cat "${T}/port")" gnb 15 00156669727374 0044=2044,004b21 0043=2043,end 0047=2047 >"${T}/peer" 2>&1
+wait "${server}" && ok "gnb: the server took every packet of peer.pl" || { nok "gnb: a packet of peer.pl"; cat "${T}/server.err"; }
+[[ "$(sed 's/ .*//' "${T}/peer" | xargs)" == "connect=COOKIE-ACK ngap=2015 ngap=00446162 ngap=0044 ngap=0043 end=done" ]] \
+  && grep -qE '^end=done after=[0-9] unanswered=1$' "${T}/peer" && ok "gnb: each message once, and its answers" || { nok "gnb"; cat "${T}/peer"; }
+
 # The other side: a gNB that sends two messages, and the second again once it is taken back. HOW
 # is what goes otherwise.
 cat >"${T}/client.py" <<'PY'
@@ -237,6 +277,24 @@ case "$*" in
     if fault accepted; then echo 'answer=20230003000000 taken=yes'
     elif fault no-answer; then echo 'answer=none taken=yes'
     else echo 'answer=40230008000001000f400166 taken=yes'; fi ;;
+  "exec deploy/n2-peer -c peer -- perl /verify/peer.pl amf 38412 gnb 60 "*)
+    echo 'connect=COOKIE-ACK port=50725'
+    echo 'ngap=20150027000004 after=0'
+    if [[ "$*" != *" 0047="* ]]; then
+      fault never-set-up || echo 'ngap=00440037000004 after=3'
+    else
+      fault not-restored || echo 'ngap=00440037000004 after=0'
+      fault not-relayed || echo 'ngap=0047001a000002 after=2'
+      fault not-released || echo 'ngap=00430013000002 after=2'
+    fi
+    echo 'end=done after=3 unanswered=0' ;;
+  "exec deploy/amf -c amf -- sh -c "*" mbs-sbi namf-mbs-bc/v1/mbs-contexts {"*'"nrCellId": "00004d000"'*" 0000010129000700020000091c00")
+    fault never-set-up && { echo '{"status":500} 500'; exit; }
+    echo '{"mbsContextRef":"39441106-1","operationStatus":"MBS_SESSION_START_COMPLETE"} 201' ;;
+  "exec deploy/amf -c amf -- sh -c "*" mbs-sbi namf-mbs-comm/v1/n2-messages/transfer {"*'"gNBValue": "00004D"'*" 0000323599f907")
+    fault not-relayed && echo '{"result":"N2_NOT_SENT"} 200' || echo '{"result":"N2_INFO_TRANSFER_INITIATED"} 200' ;;
+  "exec deploy/amf -c amf -- sh -c "*" mbs-sbi namf-mbs-bc/v1/mbs-contexts/39441106-1/update {} ")
+    fault context-kept && echo ' 204' || echo '{"status":404} 404' ;;
   "logs deploy/n2-gnb -c gnb") echo 'Sent NG Setup Request to AMF 0' ;;
   "exec deploy/n2-gnb -c peer -- perl /verify/peer.pl 127.0.0.1 38412 take-back 90")
     fault no-gnb && { echo 'connect=none'; exit 1; }
@@ -276,15 +334,15 @@ run() { # NAME CASE [FAULT]
 fails() { # FAULT CASE TEXT: with FAULT, all cases but CASE pass, and TEXT is what was seen
   local d="fault-$1"
   if run "${d}" all "$1"; then nok "$1: the run passed"; cat "${T}/${d}/log"; return; fi
-  if [[ "$(grep '^FAIL ' "${T}/${d}/log" | cut -d: -f1)" == "FAIL $2" && "$(grep -c '^PASS ' "${T}/${d}/log")" == 6 ]] \
+  if [[ "$(grep '^FAIL ' "${T}/${d}/log" | cut -d: -f1)" == "FAIL $2" && "$(grep -c '^PASS ' "${T}/${d}/log")" == 7 ]] \
     && grep -qF -- "$3" "${T}/${d}/log"; then ok "$1: $2 fails, and no other"; else nok "$1"; cat "${T}/${d}/log"; fi
 }
-run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == 7 ]] && grep -qxF '[scenario] PASS: 7 case(s)' "${T}/good/log" \
+run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == 8 ]] && grep -qxF '[scenario] PASS: 8 case(s)' "${T}/good/log" \
   && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
 sed 's/^/# /' "${T}/good/log"
 [[ "$(grep -c 'tac: 2' "${T}/good/stub/patches")" == 1 ]] && tail -1 "${T}/good/stub/patches" | grep -qF 'tac: 1' \
   && ok "the AMF gets its configuration back" || nok "the AMF's configuration"
-for c in no-setup handshake restart lost-gnb refused-gnb additional take-back; do
+for c in no-setup handshake restart lost-gnb refused-gnb additional take-back mbs; do
   run "alone-${c}" "${c}" && [[ "$(grep '^PASS ' "${T}/alone-${c}/log" | cut -d: -f1)" == "PASS ${c}" ]] \
     && ok "${c} alone" || { nok "${c} alone"; cat "${T}/alone-${c}/log"; }
 done
@@ -320,6 +378,11 @@ other-message|take-back|second=000f
 not-again|take-back|again=no same=no end=none
 gave-up|take-back|again=no same=no end=ABORT
 other-bytes|take-back|again=yes same=no
+never-set-up|mbs|create=500 first=2015 again=
+not-restored|mbs|again=2015,0047
+not-relayed|mbs|again=2015,0044,0043 transfer=N2_NOT_SENT
+not-released|mbs|again=2015,0044,0047 transfer=
+context-kept|mbs|after=204
 FAULTS
 run no-metric all no-metric && nok "no metric: the run passed" || {
   [[ "$(grep '^FAIL ' "${T}/no-metric/log" | cut -d: -f1 | xargs)" == "FAIL no-setup FAIL refused-gnb" ]] \

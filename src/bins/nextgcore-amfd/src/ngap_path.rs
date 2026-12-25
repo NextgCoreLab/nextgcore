@@ -385,6 +385,7 @@ mod mbs_broadcast;
 /// #2797: the SBI calls of a registration, off the NGAP task.
 pub(crate) mod registration_steps;
 mod running_authentication;
+pub(crate) mod sdm_subscription;
 /// #686: UE contexts survive an AMF restart.
 pub mod ue_context_store;
 /// #686 PR 2: an AMF of the AMF Set takes over a UE whose AMF failed.
@@ -1488,6 +1489,8 @@ pub struct UeNasContext {
     /// of an earlier one of this subscriber ([`NgapServer::process_udm_purges`]), or for the
     /// end of another one's completion ([`NgapServer::await_completion`]).
     waits_for_udm_purge: bool,
+    /// The registration was completed without an SDM subscription at the UDM.
+    sdm_subscription_due: bool,
     /// The registration procedure that runs, and the peer's answer it waits for (#2797).
     procedure: RegistrationProcedure,
     /// The UE on this connection is asked for its SUCI, also when its request has a 5G-GUTI
@@ -1880,6 +1883,7 @@ impl std::fmt::Debug for UeNasContext {
         d.field("registered", &self.registered);
         d.field("pei_requested", &self.pei_requested);
         d.field("waits_for_udm_purge", &self.waits_for_udm_purge);
+        d.field("sdm_subscription_due", &self.sdm_subscription_due);
         d.field("step", &self.procedure.step);
         d.field("identity_requested", &self.identity_requested);
         d.field("identify_by_suci", &self.identify_by_suci);
@@ -2264,6 +2268,7 @@ impl UeNasContext {
             registered: false,
             pei_requested: false,
             waits_for_udm_purge: false,
+            sdm_subscription_due: false,
             procedure: RegistrationProcedure::default(),
             identify_by_suci: false,
             retx: None,
@@ -2531,6 +2536,8 @@ pub struct NgapServer {
     /// Tests: the associations this AMF shut down itself (#1088 follow-up).
     #[cfg(test)]
     closed_associations: Vec<u64>,
+    /// #3235: the associations with an NG Setup since the last MBS pass.
+    mbs_started_nodes: Vec<u64>,
     /// Test seam: the negotiated outbound stream count the capture reports for every
     /// association (a captured send has no SCTP association to ask). Default 2, amfd's
     /// configured count (#813).
@@ -2785,6 +2792,8 @@ pub struct NgapServer {
     supersede_barriers: HashMap<u64, SupersedeBarrier>,
     /// The UDM purges running off this task, by SUPI. See [`NgapServer::spawn_udm_purge`].
     udm_purges: HashMap<String, UdmPurge>,
+    /// The UEs to subscribe for that registered without an SDM subscription.
+    late_subscriptions: sdm_subscription::LateSubscriptions,
     /// How many of them run at once: apart from `sbi_offload`, so a slow UDM does not hold
     /// up the other UEs' exchanges.
     udm_purge_permits: Arc<tokio::sync::Semaphore>,
@@ -3563,6 +3572,7 @@ impl NgapServer {
             outbound_streams: std::collections::HashMap::new(),
             #[cfg(test)]
             closed_associations: Vec::new(),
+            mbs_started_nodes: Vec::new(),
             #[cfg(test)]
             fail_next_sends: 0,
             #[cfg(test)]
@@ -3621,6 +3631,7 @@ impl NgapServer {
             racs_assigns: HashMap::new(),
             supersede_barriers: HashMap::new(),
             udm_purges: HashMap::new(),
+            late_subscriptions: Default::default(),
             udm_purge_permits: Arc::new(tokio::sync::Semaphore::new(MAX_UDM_PURGES)),
             awaited_udm_purge_permits: Arc::new(tokio::sync::Semaphore::new(MAX_UDM_PURGES)),
             held_positioning: Vec::new(),
@@ -3742,6 +3753,10 @@ impl NgapServer {
         // contexts Namf_MBSBroadcast created or released (TS 23.247 §7.3.1 step 3 /
         // §7.3.2 step 4), node loss and maxResponseTime. Dormant when none is held.
         self.process_mbs_broadcast().await;
+
+        // #2838: the requests for multicast MBS sessions that an MB-SMF sent with
+        // Namf_MBSCommunication N2MessageTransfer. Dormant when none waits.
+        self.process_mbs_transfers().await;
 
         // Page every CM-IDLE UE a Namf N1N2MessageTransfer queued (#512, TS 23.502
         // §4.2.3.3): PAGING to the gNBs serving its registration area, T3513
@@ -4434,10 +4449,10 @@ impl NgapServer {
                     );
                 }
             }
-            Some(67) | Some(68) => {
-                // #1796: BroadcastSessionRelease (67) and BroadcastSessionSetup (68),
-                // TS 38.413 §8.17: AMF-initiated, so what arrives is the gNB's
-                // Release Response or Setup Response / Failure.
+            Some(66..=68) | Some(75) => {
+                // TS 38.413 §8.17. BroadcastSessionModification (66), Release (67) and
+                // Setup (68) are AMF-initiated, so what arrives is the gNB's answer. A gNB
+                // starts BroadcastSessionReleaseRequired (75, #3253).
                 Box::pin(self.handle_broadcast_outcome(association_id, procedure_code, data))
                     .await?;
             }
@@ -4906,6 +4921,7 @@ impl NgapServer {
                 );
                 self.drop_replaced_association(old).await;
             }
+            self.mbs_started_nodes.push(association_id);
         }
 
         // Now send the response with &mut self available
@@ -9555,6 +9571,7 @@ impl NgapServer {
         amf_ue_ngap_id: u64,
         ran_ue_ngap_id: u32,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        self.subscribe_late(amf_ue_ngap_id);
         Box::pin(self.send_registration_accept_unboxed(
             association_id,
             amf_ue_ngap_id,
@@ -16600,6 +16617,9 @@ impl NgapServer {
                 }
                 crate::sbi_offload::SbiOutcome::TakeoverUecm(answer) => {
                     self.apply_takeover_uecm(answer);
+                }
+                crate::sbi_offload::SbiOutcome::LateSdmSubscription(answer) => {
+                    self.apply_late_sdm_subscription(answer);
                 }
                 crate::sbi_offload::SbiOutcome::DeregOwner(answer) => {
                     Box::pin(self.apply_dereg_owner(answer)).await;
@@ -25445,9 +25465,7 @@ impl NgapServer {
         let outcome = match data.first() {
             Some(0x20) => MbsOutcome::Successful,
             Some(0x40) => MbsOutcome::Unsuccessful,
-            // An INITIATING MBS message from a gNB. Only
-            // BroadcastSessionReleaseRequired (75) is gNB-initiated in TS 38.413,
-            // and it is not in this arm, so this is a peer error.
+            // An INITIATING message of a procedure that the AMF starts: a peer error.
             _ => {
                 log::warn!(
                     "MBS procedure {procedure_code:?} arrived as an initiating message from \
@@ -25456,6 +25474,15 @@ impl NgapServer {
                 return Ok(());
             }
         };
+
+        // #2838: the answer to a request that the MB-SMF had sent.
+        let mcast = crate::context::amf_mcast();
+        if let Some(outcome) = crate::mbs_transfer::decode_outcome(data) {
+            if let Some(failure) = mcast.transfers.outcome(association_id, &outcome) {
+                crate::mbs_transfer::dispatch(failure.into_iter().collect());
+                return Ok(());
+            }
+        }
 
         let Some(mbs_session_id) = crate::ngap_asn1::extract_mbs_session_id(data) else {
             log::warn!(
@@ -25467,7 +25494,6 @@ impl NgapServer {
         };
 
         let gnb_id = self.gnb_id_for_association(association_id).await;
-        let mcast = crate::context::amf_mcast();
 
         let Some(session) = mcast.session_find_by_tmgi(&mbs_session_id) else {
             log::warn!(
@@ -25501,7 +25527,7 @@ impl NgapServer {
                 );
             }
             // 73 (MulticastSessionUpdate) and 74 (MulticastGroupPaging) have no
-            // state transition to record yet: update has no AMF-side driver, and
+            // state transition to record: an update is answered above, and
             // paging is fire-and-forget with criticality ignore. (68, broadcast,
             // is handled by `handle_broadcast_outcome`, #1796.) Logged so the outcome is visible rather than silently
             // dropped, and deliberately not invented into a state change.
@@ -28905,6 +28931,8 @@ mod tests {
     mod reject_path_tests;
     /// #3281: the SBI Message Priority of the requests of a UE's procedures.
     mod sbi_priority_tests;
+    /// #3398: a registration that goes on without an SDM subscription.
+    mod sdm_subscription_tests;
     /// #2793, #2794, #2815: the slices of a registration and of its PDU sessions.
     mod slice_selection_tests;
     mod transfer_verification_tests;
@@ -41980,6 +42008,8 @@ mod tests {
             !sessions.contains_key(&first),
             "the old association is dropped"
         );
+        // #3235: each NG Setup starts the broadcast MBS sessions of the gNB's area.
+        assert_eq!(server.mbs_started_nodes, [first, first, second]);
         assert_eq!(
             sessions
                 .values()

@@ -3,7 +3,7 @@
 //! Multicast/Broadcast Session Management Function context (TS 23.247)
 //! Includes N4mb PFCP session management for multicast transport
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -333,6 +333,9 @@ pub struct MbsSession {
     /// The tunnel of each NG-RAN node that takes the session by unicast, by
     /// [`canonical_ran_node_key`]. The MB-UPF sends a copy to each different one.
     pub ran_tunnels: BTreeMap<String, Tunnel>,
+    /// The tunnel of each UPF that takes the session by unicast over N19mb, with the SMF
+    /// that named it (#3406).
+    pub upf_tunnels: BTreeMap<Tunnel, String>,
 }
 
 /// An NG-RAN node with shared delivery of a multicast session.
@@ -460,6 +463,18 @@ fn transport_holders(session: &MbsSession) -> Vec<String> {
 }
 
 impl MbsSession {
+    /// The unicast tunnels the MB-UPF is to send to: of NG-RAN nodes and of UPFs.
+    pub fn tunnels(&self) -> BTreeSet<Tunnel> {
+        let upfs = self.upf_tunnels.keys();
+        self.ran_tunnels.values().chain(upfs).copied().collect()
+    }
+
+    /// Go without `tunnels`, whoever has them.
+    pub fn leave_out(&mut self, tunnels: &BTreeSet<Tunnel>) {
+        self.ran_tunnels.retain(|_, t| !tunnels.contains(t));
+        self.upf_tunnels.retain(|t, _| !tunnels.contains(t));
+    }
+
     pub fn new(id: u64, tmgi: Tmgi, session_type: MbsSessionType) -> Self {
         Self {
             id,
@@ -480,6 +495,7 @@ impl MbsSession {
             consumers: HashSet::new(),
             ran_nodes: HashMap::new(),
             ran_tunnels: BTreeMap::new(),
+            upf_tunnels: BTreeMap::new(),
             owner: None,
         }
     }

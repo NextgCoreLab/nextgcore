@@ -103,3 +103,10 @@ state-file sessions=1000 creates=100 control=valid p95_without=[0-9.]+ p95=0\.[0
 state-file sessions=10000 creates=100 control=valid p95_without=[0-9.]+ p95=0\.[0-4][0-9]* median=0\.[0-9]+ write=[0-9.]+ failures=0
 state-file after_kill=200 retrieve=200 upf=same
 state-file path_switch=200 tunnel=327681:127\.0\.0\.3 state_file=new
+# log-identities (#3323): how many lines of the log have a SUPI or the PEI, and how many UEs have a name.
+log-identities released=204 emergency=201/EST-ACCEPT supi=0 pei=0 names=3
+# edge-dns (#3326 #3059): an EASDF that takes only the bodies of TS 29.556, before the DNS server of the
+# configuration; a report without a timestamp, one after the session; then an EASDF that refuses.
+edge-dns contexts=1 dns=192\.0\.2\.53,198\.51\.100\.53 report=204 wrong=400/MANDATORY_IE_INCORRECT
+edge-dns deleted=1 late_report=404/DNS_CONTEXT_NOT_FOUND
+edge-dns refused_dns=198\.51\.100\.53

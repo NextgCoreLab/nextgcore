@@ -1202,6 +1202,68 @@ sub case_state_file {
     show(path_switch => $r->{status}, tunnel => $n4->{far}{2}{peer}, state_file => $state =~ /\b127\.0\.0\.3\b/ ? 'new' : 'old');
 }
 
+# Two UEs come and go, one with a SUPI and one with a PEI only. What the log has of them.
+sub case_log_identities {
+    my $log = "$arg{dir}/smf.log";
+    my $from = -s $log // 0;
+    start();
+    my $s = session(3323, 5);
+    pcf_notifies($s, 'terminate', { resourceUri => 'http://pcf/x', cause => 'UNSPECIFIED' });
+    run(2);
+    my $gone = release(session(3324, 5))->{status};
+    my $emergency = answer(create(1, 5, requestType => 'INITIAL_EMERGENCY_REQUEST', dnn => 'sos', pei => 'imeisv-3540910000033230', supi => undef));
+    run(1);
+    open my $f, '<', $log or stop("no log: $!");
+    seek $f, $from, 0;
+    my @lines = <$f>;
+    my %name = map { $_ => 1 } map { /\b(ue-[0-9a-f]{8})\b/g } @lines;
+    show(released => $gone, emergency => outcome($emergency), supi => scalar(grep { /00101000000332[34]/ } @lines),
+        pei => scalar(grep { /3540910000033230/ } @lines), names => scalar keys %name);
+}
+
+# An EASDF that knows only the bodies of TS 29.556, and tells of a DNS response.
+sub dns_of { # the DNS servers in an accept, container 000DH of the IE 7BH
+    my ($call) = @_;
+    my ($epco) = ($call->{part}{n1SmMsg} // '') =~ m{\x7B\x00.\x80((?:\x00\x0D\x04.{4})+)}s or return 'none';
+    return join ',', map { inet_ntoa(substr $_, 3) } unpack '(a7)*', $epco;
+}
+sub case_edge_dns {
+    my ($contexts, $notify, $refuse) = 0;
+    role(easdf => sub { my ($r) = @_;
+        return [204] if $r->{method} eq 'DELETE';
+        my $b = $r->{json};
+        my @rules = values %{ $b->{dnsRules} || {} };
+        my $standard = !$b->{supi} && $b->{dnn} && $b->{sNssai}{sst} && $b->{ueIpv4Addr} && $b->{notifyUri} && @rules
+            && !grep { !$_->{dnsRspMdtList} || !grep { $_->{applyAction} eq 'REPORT' } values %{ $_->{actionList} } } @rules;
+        return [400, { status => 400, cause => 'MANDATORY_IE_MISSING' }] if $refuse || !$standard;
+        $notify = $b->{notifyUri};
+        return [201, { easdfIpv4Addr => '192.0.2.53' }, 'location', at('easdf') . '/neasdf-dnscontext/v1/dns-contexts/' . ++$contexts];
+    });
+    role(nrf => sub { my ($r) = @_;
+        return [201, $r->{json}] if $r->{method} eq 'PUT';
+        return [204] unless $r->{path} =~ m{/nf-instances\?};
+        return [200, { validityPeriod => 1, nfInstances => [$r->{path} !~ /target-nf-type=EASDF/ ? () : {
+            nfInstanceId => '33260000-0000-4000-8000-000000000001', nfType => 'EASDF', nfStatus => 'REGISTERED',
+            ipv4Addresses => ['127.0.0.1'], nfServices => [{ serviceInstanceId => 'a', serviceName => 'neasdf-dnscontext',
+                scheme => 'http', nfServiceStatus => 'REGISTERED', versions => [{ apiVersionInUri => 'v1', apiFullVersion => '1.0.0' }],
+                ipEndPoints => [{ ipv4Address => '127.0.0.1', port => $role{easdf}{port} }] }] }] }];
+    });
+    start("    client:\n      nrf:\n        - uri: @{[at('nrf')]}\n  dns:\n    - 198.51.100.53\n", SMF_EASDF => 1, SMF_EASDF_EDGE_FQDN => '*.edge.example.com');
+    my $tell = sub { my ($report) = @_;
+        return 'none' unless $notify;
+        my $a = ask('POST', $notify, { eventreportList => [{ timestamp => '2026-01-01T00:00:00Z', dnsRuleId => 1, %$report }] });
+        return join '/', $a->{status}, $a->{json}{cause} // ();
+    };
+    my $response = { dnsRspReport => { fqdn => 'vr.edge.example.com', easIpv4Addresses => ['192.0.2.80'] } };
+    my $s = session(3326, 5);
+    show(contexts => $contexts, dns => dns_of($s->{made}), report => $tell->($response), wrong => $tell->({ timestamp => undef }));
+    release($s);
+    run(5, sub { grep { $_->{method} eq 'DELETE' } seen('easdf', qr/./) });
+    show(deleted => scalar(grep { $_->{method} eq 'DELETE' && $_->{path} =~ m{/dns-contexts/1$} } seen('easdf', qr/./)), late_report => $tell->($response));
+    $refuse = 1;
+    show(refused_dns => dns_of(session(3327, 5)->{made}));
+}
+
 # The stand-ins against each other, without an SMF, for test-scenario.sh.
 sub case_self_test {
     my %c;

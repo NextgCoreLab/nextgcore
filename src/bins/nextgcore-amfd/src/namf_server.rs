@@ -613,6 +613,15 @@ pub async fn namf_request_handler(request: SbiRequest) -> SbiResponse {
         "namf-mbs-bc" if method == "POST" && parts.len() == 3 && parts[2] == "mbs-contexts" => {
             handle_mbs_context_create(&request).await
         }
+        //   POST /namf-mbs-bc/v1/mbs-contexts/{mbsContextRef}/update (#3235)
+        "namf-mbs-bc"
+            if method == "POST"
+                && parts.len() == 5
+                && parts[2] == "mbs-contexts"
+                && parts[4] == "update" =>
+        {
+            handle_mbs_context_update(parts[3], &request)
+        }
         //   DELETE /namf-mbs-bc/v1/mbs-contexts/{mbsContextRef} (ContextDelete, #1758)
         "namf-mbs-bc" if method == "DELETE" && parts.len() == 4 && parts[2] == "mbs-contexts" => {
             handle_mbs_context_delete(parts[3]).await
@@ -9408,70 +9417,197 @@ fn plmn_id_to_bcd(plmn: &Value) -> Option<[u8; 3]> {
     Some([d[0] | (d[1] << 4), d[2] | (mnc1 << 4), mnc2 | (mnc3 << 4)])
 }
 
-/// `POST /namf-mbs-comm/v1/n2-messages/transfer` — Namf_MBSCommunication
-/// N2MessageTransfer (TS 29.518 §5.7, TS 23.247 §7.2.5.2).
-///
-/// The MB-SMF hands the AMF an MBS SM container to relay to the NG-RAN. The
-/// AMF's job here is exactly that relay: it does not interpret the container.
-///
-/// Responds with `MbsN2MessageTransferRspData`, whose only required member is
-/// `result` (TS29518_Namf_MBSCommunication.yaml:188).
+/// The binary part that the `ngapData` of an `n2MbsSmInfo` names.
+fn n2_mbs_container(request: &SbiRequest, n2: &Value) -> Result<Vec<u8>, Box<SbiResponse>> {
+    let content_id = &n2["ngapData"]["contentId"];
+    let Some(content_id) = content_id.as_str() else {
+        return Err(Box::new(mandatory_ie_missing(
+            "n2MbsSmInfo.ngapData.contentId",
+        )));
+    };
+    find_binary_part(request, content_id)
+        .filter(|part| !part.is_empty())
+        .ok_or_else(|| {
+            Box::new(mandatory_ie_incorrect(
+                "n2MbsSmInfo.ngapData",
+                &format!("no binary part with Content-ID '{content_id}'"),
+            ))
+        })
+}
+
+/// A list of gNBs (`GlobalRanNodeId`), at least one, without repetitions.
+fn mbs_ran_nodes(
+    list: &Value,
+    attr: &str,
+) -> Result<Vec<crate::mbs_broadcast::RanNode>, Box<SbiResponse>> {
+    use crate::ngap_types::GlobalRanNodeId;
+    let entries = list.as_array().map_or(&[][..], Vec::as_slice);
+    let mut nodes = Vec::new();
+    for entry in entries {
+        let plmn = entry.get("plmnId").and_then(plmn_id_from_json);
+        let (
+            Some(GlobalRanNodeId::GlobalGnbId {
+                gnb_id, gnb_id_len, ..
+            }),
+            Some(plmn),
+        ) = (ng_ran_node_from_json(entry), plmn)
+        else {
+            return Err(Box::new(mandatory_ie_incorrect(
+                attr,
+                "each entry must name a gNB (plmnId and gNbId)",
+            )));
+        };
+        let node = crate::mbs_broadcast::RanNode {
+            plmn,
+            gnb_id,
+            gnb_id_len,
+        };
+        if !nodes.contains(&node) {
+            nodes.push(node);
+        }
+    }
+    if nodes.is_empty() {
+        return Err(Box::new(mandatory_ie_incorrect(attr, "names no node")));
+    }
+    Ok(nodes)
+}
+
+fn mbs_notify_uri(uri: &Value) -> Result<String, Box<SbiResponse>> {
+    uri.as_str()
+        .filter(|uri| parse_http_uri(uri).is_some())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            Box::new(mandatory_ie_incorrect(
+                "notifyUri",
+                "not an absolute http(s) URI",
+            ))
+        })
+}
+
+/// Validate an N2MessageTransfer (`MbsN2MessageTransferReqData`, TS 29.518 §6.6.6.2.2).
+fn parse_mbs_n2_message_transfer(
+    request: &SbiRequest,
+    body: &Value,
+) -> Result<crate::mbs_transfer::McastTransfer, Box<SbiResponse>> {
+    use crate::mbs_transfer::{FailureReport, McastProcedure, McastTransfer};
+    let Some(session_value) = body.get("mbsSessionId") else {
+        return Err(Box::new(mandatory_ie_missing("mbsSessionId")));
+    };
+    let tmgi = parse_mbs_session_id(session_value)?;
+    let Some(n2) = body.get("n2MbsSmInfo") else {
+        return Err(Box::new(mandatory_ie_missing("n2MbsSmInfo")));
+    };
+    let Some(ie_type) = n2.get("ngapIeType").and_then(Value::as_str) else {
+        return Err(Box::new(mandatory_ie_missing("n2MbsSmInfo.ngapIeType")));
+    };
+    let Some(procedure) = McastProcedure::of_ie_type(ie_type) else {
+        return Err(Box::new(mandatory_ie_incorrect(
+            "n2MbsSmInfo.ngapIeType",
+            "must be MBS_SES_ACT_REQ, MBS_SES_DEACT_REQ or MBS_SES_UPD_REQ",
+        )));
+    };
+    let transfer = n2_mbs_container(request, n2)?;
+    if let Err(e) = procedure.accepts(&transfer) {
+        return Err(Box::new(mandatory_ie_incorrect(
+            "n2MbsSmInfo.ngapData",
+            &format!("not the request transfer of {ie_type}: {e}"),
+        )));
+    }
+    let area_session_id = match body.get("areaSessionId") {
+        None => None,
+        Some(id) => match id.as_u64().and_then(|id| u16::try_from(id).ok()) {
+            Some(id) => Some(id),
+            None => {
+                return Err(Box::new(mandatory_ie_incorrect(
+                    "areaSessionId",
+                    "must be 0..65535",
+                )))
+            }
+        },
+    };
+    let nodes = match body.get("ranNodeIdList") {
+        Some(list) => mbs_ran_nodes(list, "ranNodeIdList")?,
+        None => Vec::new(),
+    };
+    let report = match body.get("notifyUri") {
+        None => None,
+        Some(uri) => Some(FailureReport {
+            notify_uri: mbs_notify_uri(uri)?,
+            correlation_id: body.get("notifyCorrelationId").cloned(),
+            mbs_session_id: session_value.clone(),
+        }),
+    };
+    Ok(McastTransfer {
+        tmgi,
+        area_session_id,
+        procedure,
+        transfer,
+        nodes,
+        report,
+    })
+}
+
+/// `POST /namf-mbs-comm/v1/n2-messages/transfer`: Namf_MBSCommunication N2MessageTransfer
+/// (TS 29.518 §5.7.2.2, #2838). The NGAP task puts the MB-SMF's container into the
+/// multicast session procedure that `ngapIeType` names and sends it to the nodes of
+/// `ranNodeIdList`. A node that fails later is reported to `notifyUri`.
 async fn handle_mbs_n2_message_transfer(request: &SbiRequest) -> SbiResponse {
     let Some(body) = parse_json_body(request) else {
         return malformed_body();
     };
-
-    let Some(session_value) = body.get("mbsSessionId") else {
-        return mandatory_ie_missing("mbsSessionId");
-    };
-    let tmgi = match parse_mbs_session_id(session_value) {
+    let transfer = match parse_mbs_n2_message_transfer(request, &body) {
         Ok(t) => t,
         Err(resp) => return *resp,
     };
-
-    // `n2MbsSmInfo` is required. Its binary half arrives as a multipart part
-    // referenced by contentId, the same shape Namf_Communication's N2
-    // information uses.
-    let Some(n2_info) = body.get("n2MbsSmInfo") else {
-        return mandatory_ie_missing("n2MbsSmInfo");
+    let (tmgi_svc, procedure) = (transfer.tmgi.service_id_u32(), transfer.procedure);
+    if transfer.nodes.is_empty() {
+        // Without a list it is for the nodes with shared delivery that the AMF stores. It
+        // stores none: it does not serve the Distribution Setup (TS 38.413 §8.18.1).
+        return send_not_found(
+            "the AMF knows no NG-RAN node with shared delivery of this MBS session",
+            Some("MBS_SESSION_NOT_FOUND"),
+        );
+    }
+    let sent = match crate::context::amf_mcast().transfers.queue(transfer) {
+        Some(rx) => tokio::time::timeout(crate::mbs_transfer::SEND_WAIT, rx).await,
+        None => {
+            return send_error(
+                503,
+                "Service Unavailable",
+                "too many MBS N2 messages wait to be sent",
+                Some("NF_CONGESTION"),
+            )
+        }
     };
-    let content_id = n2_info
-        .get("ngapData")
-        .and_then(|d| d.get("contentId"))
-        .and_then(Value::as_str);
-    let ngap_container = content_id.and_then(|cid| find_binary_part(request, cid));
-
-    // The RAN nodes to drive. `ranNodeIdList` is optional: absent means every
-    // gNB the AMF serves, per TS 23.247 §7.2.5.2's "the AMF relays to the RAN
-    // nodes in the MBS service area".
-    let ran_node_count = body
-        .get("ranNodeIdList")
-        .and_then(Value::as_array)
-        .map(|a| a.len())
-        .unwrap_or(0);
-
-    let mcast = crate::context::amf_mcast();
-    let session = mcast.session_find_by_tmgi(&tmgi);
-
+    let sent = sent.ok().and_then(Result::ok).unwrap_or_default();
     log::info!(
-        "Namf_MBSCommunication N2MessageTransfer: tmgi_svc={:#x} ngap_container={} bytes \
-         ran_nodes={} known_session={}",
-        tmgi.service_id_u32(),
-        ngap_container.as_ref().map(|c| c.len()).unwrap_or(0),
-        ran_node_count,
-        session.is_some(),
+        "Namf_MBSCommunication N2MessageTransfer: tmgi_svc={tmgi_svc:#x} {procedure:?} sent to \
+         {} NG-RAN node(s), {} not reachable",
+        sent.sent,
+        sent.unreachable.len()
     );
-
-    // The N2 relay itself is NOT performed here, and this is the honest ceiling
-    // of this increment: the NGAP server owns the SCTP associations and is not
-    // reachable from the SBI task, so handing it a PDU needs an AmfEvent variant
-    // that does not exist. Answering N2_NOT_SENT reports exactly that to the
-    // MB-SMF (N2InformationTransferResult, TS 29.518) rather than claiming a
-    // transfer that did not happen.
-    let result = "N2_NOT_SENT";
-    let response_body = json!({ "result": result });
-
-    match SbiResponse::ok().with_json_body(&response_body) {
+    if sent.sent == 0 {
+        return send_error(
+            500,
+            "Internal Server Error",
+            "none of the NG-RAN nodes could be sent the message",
+            Some("UNSPECIFIED_NF_FAILURE"),
+        );
+    }
+    let mut answer = if sent.unreachable.is_empty() {
+        json!({ "result": "N2_INFO_TRANSFER_INITIATED" })
+    } else {
+        json!({
+            "result": "PARTIAL_N2_INFO_TRANSFER",
+            "failureList": crate::mbs_transfer::unreachable_list(&sent.unreachable),
+        })
+    };
+    // RAN-ID-LIST, feature 1 of §6.6.8, is the only one.
+    if let Some(features) = body.get("supportedFeatures").and_then(Value::as_str) {
+        let last = features.chars().last().and_then(|c| c.to_digit(16));
+        answer["supportedFeatures"] = json!((last.unwrap_or(0) & 1).to_string());
+    }
+    match SbiResponse::ok().with_json_body(&answer) {
         Ok(resp) => resp,
         Err(e) => send_error(500, "Internal Server Error", &e.to_string(), None),
     }
@@ -10377,12 +10513,69 @@ fn parse_mbs_service_area(
     Ok(out)
 }
 
+/// The location-independent service area of a ContextCreate or ContextUpdate, if given.
+fn parse_mbs_context_area(
+    body: &Value,
+) -> Result<Option<crate::mbs_broadcast::BroadcastServiceArea>, Box<SbiResponse>> {
+    match (
+        body.get("mbsServiceArea"),
+        body.get("mbsServiceAreaInfoList"),
+    ) {
+        (Some(_), Some(_)) => Err(Box::new(mandatory_ie_incorrect(
+            "mbsServiceArea",
+            "mbsServiceArea and mbsServiceAreaInfoList are mutually exclusive",
+        ))),
+        (None, Some(_)) => Err(Box::new(send_error(
+            501,
+            "Not Implemented",
+            "mbsServiceAreaInfoList (a location dependent broadcast MBS service) is not \
+             supported by this AMF",
+            Some("UNSPECIFIED_NF_FAILURE"),
+        ))),
+        (None, None) => Ok(None),
+        (Some(area), None) => parse_mbs_service_area(area).map(Some),
+    }
+}
+
+/// The MBS Session Setup or Modification Request Transfer that `n2` (`n2MbsSmInfo`) names.
+fn parse_mbs_setup_transfer(request: &SbiRequest, n2: &Value) -> Result<Vec<u8>, Box<SbiResponse>> {
+    if n2["ngapIeType"] != crate::mbs_broadcast::ngap_ie_type::MBS_SES_REQ {
+        return Err(Box::new(mandatory_ie_incorrect(
+            "n2MbsSmInfo.ngapIeType",
+            "must be MBS_SES_REQ, an MBS Session Setup or Modification Request Transfer",
+        )));
+    }
+    let transfer = n2_mbs_container(request, n2)?;
+    // The NG-RAN rejects the request outright on a transfer it cannot decode
+    // (criticality reject), so a malformed one is refused here instead.
+    match nextgcore_ngap_gen::decode_contained::<
+        nextgcore_ngap_gen::generated::MBSSessionSetupOrModRequestTransfer,
+    >(&transfer)
+    {
+        Ok(_) => Ok(transfer),
+        Err(e) => Err(Box::new(mandatory_ie_incorrect(
+            "n2MbsSmInfo.ngapData",
+            &format!("not an MBS Session Setup or Modification Request Transfer: {e:?}"),
+        ))),
+    }
+}
+
+fn parse_max_response_time(body: &Value) -> Result<Option<std::time::Duration>, Box<SbiResponse>> {
+    match body.get("maxResponseTime").map(Value::as_u64) {
+        None => Ok(None),
+        Some(Some(secs)) => Ok(Some(std::time::Duration::from_secs(secs))),
+        Some(None) => Err(Box::new(mandatory_ie_incorrect(
+            "maxResponseTime",
+            "must be a non-negative number of seconds",
+        ))),
+    }
+}
+
 /// Validate a ContextCreate (`ContextCreateReqData`, TS 29.518 §6.5.6.2.2) in
 /// full before anything is stored.
 fn parse_mbs_context_create(
     request: &SbiRequest,
 ) -> Result<crate::mbs_broadcast::BroadcastCreate, Box<SbiResponse>> {
-    use crate::mbs_broadcast::ngap_ie_type;
     let Some(body) = parse_json_body(request) else {
         return Err(Box::new(malformed_body()));
     };
@@ -10392,75 +10585,17 @@ fn parse_mbs_context_create(
     let tmgi = parse_mbs_session_id(session_value)?;
 
     // `oneOf: [required: [mbsServiceArea], required: [mbsServiceAreaInfoList]]`.
-    let area = match (
-        body.get("mbsServiceArea"),
-        body.get("mbsServiceAreaInfoList"),
-    ) {
-        (Some(_), Some(_)) => {
-            return Err(Box::new(mandatory_ie_incorrect(
-                "mbsServiceArea",
-                "mbsServiceArea and mbsServiceAreaInfoList are mutually exclusive",
-            )))
-        }
-        (None, Some(_)) => {
-            return Err(Box::new(send_error(
-                501,
-                "Not Implemented",
-                "mbsServiceAreaInfoList (a location dependent broadcast MBS service) is not \
-                 supported by this AMF",
-                Some("UNSPECIFIED_NF_FAILURE"),
-            )))
-        }
-        (None, None) => return Err(Box::new(mandatory_ie_missing("mbsServiceArea"))),
-        (Some(area), None) => parse_mbs_service_area(area)?,
+    let Some(area) = parse_mbs_context_area(&body)? else {
+        return Err(Box::new(mandatory_ie_missing("mbsServiceArea")));
     };
-
     let Some(n2) = body.get("n2MbsSmInfo") else {
         return Err(Box::new(mandatory_ie_missing("n2MbsSmInfo")));
     };
-    if n2.get("ngapIeType").and_then(Value::as_str) != Some(ngap_ie_type::MBS_SES_REQ) {
-        return Err(Box::new(mandatory_ie_incorrect(
-            "n2MbsSmInfo.ngapIeType",
-            "ContextCreate carries an MBS Session Setup or Modification Request Transfer \
-             (MBS_SES_REQ)",
-        )));
-    }
-    let Some(content_id) = n2
-        .get("ngapData")
-        .and_then(|d| d.get("contentId"))
-        .and_then(Value::as_str)
-    else {
-        return Err(Box::new(mandatory_ie_missing(
-            "n2MbsSmInfo.ngapData.contentId",
-        )));
-    };
-    let Some(setup_transfer) = find_binary_part(request, content_id) else {
-        return Err(Box::new(mandatory_ie_incorrect(
-            "n2MbsSmInfo.ngapData",
-            &format!("no binary part with Content-ID '{content_id}'"),
-        )));
-    };
-    // The NG-RAN rejects the Setup Request outright on a transfer it cannot
-    // decode (criticality reject), so a malformed one is refused here instead.
-    if let Err(e) = nextgcore_ngap_gen::decode_contained::<
-        nextgcore_ngap_gen::generated::MBSSessionSetupOrModRequestTransfer,
-    >(&setup_transfer)
-    {
-        return Err(Box::new(mandatory_ie_incorrect(
-            "n2MbsSmInfo.ngapData",
-            &format!("not an MBS Session Setup or Modification Request Transfer: {e:?}"),
-        )));
-    }
-
-    let Some(notify_uri) = body.get("notifyUri").and_then(Value::as_str) else {
+    let setup_transfer = parse_mbs_setup_transfer(request, n2)?;
+    let Some(notify_uri) = body.get("notifyUri") else {
         return Err(Box::new(mandatory_ie_missing("notifyUri")));
     };
-    if parse_http_uri(notify_uri).is_none() {
-        return Err(Box::new(mandatory_ie_incorrect(
-            "notifyUri",
-            "not an absolute http(s) URI",
-        )));
-    }
+    let notify_uri = mbs_notify_uri(notify_uri)?;
 
     let Some(snssai) = body.get("snssai") else {
         return Err(Box::new(mandatory_ie_missing("snssai")));
@@ -10492,18 +10627,7 @@ fn parse_mbs_context_create(
         },
     };
 
-    let max_response_time = match body.get("maxResponseTime") {
-        None => None,
-        Some(v) => match v.as_u64() {
-            Some(secs) => Some(std::time::Duration::from_secs(secs)),
-            None => {
-                return Err(Box::new(mandatory_ie_incorrect(
-                    "maxResponseTime",
-                    "must be a non-negative number of seconds",
-                )))
-            }
-        },
-    };
+    let max_response_time = parse_max_response_time(&body)?;
 
     Ok(crate::mbs_broadcast::BroadcastCreate {
         tmgi,
@@ -10512,7 +10636,7 @@ fn parse_mbs_context_create(
         sd,
         area,
         setup_transfer,
-        notify_uri: notify_uri.to_string(),
+        notify_uri,
         max_response_time,
         // #1818: who the context is for.
         mbsmf_id: body
@@ -10631,6 +10755,61 @@ async fn handle_mbs_context_create(request: &SbiRequest) -> SbiResponse {
     };
     log::info!("Namf_MBSBroadcast ContextCreate: tmgi_svc={tmgi_svc:#x} answer={answer:?}");
     mbs_context_create_response(answer)
+}
+
+/// Validate a ContextUpdate (`ContextUpdateReqData`), whose members are all optional.
+fn parse_mbs_context_update(
+    request: &SbiRequest,
+) -> Result<crate::mbs_broadcast::BroadcastUpdate, Box<SbiResponse>> {
+    let Some(body) = parse_json_body(request) else {
+        return Err(Box::new(malformed_body()));
+    };
+    let flag = |member: &str| match body.get(member).map(Value::as_bool) {
+        None => Ok(None),
+        Some(Some(flag)) => Ok(Some(flag)),
+        Some(None) => Err(Box::new(mandatory_ie_incorrect(
+            member,
+            "must be a boolean",
+        ))),
+    };
+    Ok(crate::mbs_broadcast::BroadcastUpdate {
+        area: parse_mbs_context_area(&body)?,
+        setup_transfer: match body.get("n2MbsSmInfo") {
+            Some(n2) => Some(parse_mbs_setup_transfer(request, n2)?),
+            None => None,
+        },
+        same_transfer: flag("n2MbsInfoChangeInd")? == Some(false),
+        nodes: match body.get("ranIdList") {
+            Some(list) => mbs_ran_nodes(list, "ranIdList")?,
+            None => Vec::new(),
+        },
+        notify_uri: body.get("notifyUri").map(mbs_notify_uri).transpose()?,
+        max_response_time: parse_max_response_time(&body)?,
+        no_ngap: flag("noNgapSignallingInd")? == Some(true),
+    })
+}
+
+/// `POST /namf-mbs-bc/v1/mbs-contexts/{mbsContextRef}/update`: Namf_MBSBroadcast
+/// ContextUpdate (TS 29.518 §5.6.2.3, #3235), for a changed session (TS 23.247 §7.3.3) or
+/// to start it at some nodes (TS 23.527 §8.3.2.3). Answered 204 at once (step 2b): the
+/// NG-RAN nodes' answers and the completion go to the MB-SMF in ContextStatusNotify.
+fn handle_mbs_context_update(context_ref: &str, request: &SbiRequest) -> SbiResponse {
+    let update = match parse_mbs_context_update(request) {
+        Ok(u) => u,
+        Err(resp) => return *resp,
+    };
+    let held = crate::ngap_mcast::parse_context_ref(context_ref).is_some_and(|id| {
+        crate::context::amf_mcast().broadcast_update(id, update, std::time::Instant::now())
+    });
+    log::info!("Namf_MBSBroadcast ContextUpdate: ref={context_ref} held={held}");
+    if held {
+        SbiResponse::with_status(204)
+    } else {
+        send_not_found(
+            &format!("No broadcast MBS context {context_ref}"),
+            Some("CONTEXT_NOT_FOUND"),
+        )
+    }
 }
 
 /// `DELETE /namf-mbs-bc/v1/mbs-contexts/{mbsContextRef}` — Namf_MBSBroadcast
@@ -16000,36 +16179,8 @@ mod tests {
     // used to, the TMGI survives the JSON->NGAP boundary intact, and the
     // spec-mandated refusals happen.
 
-    fn mbs_tmgi_body(mcc: &str, mnc: &str, service: &str) -> Value {
-        json!({
-            "mbsSessionId": {
-                "tmgi": { "mbsServiceId": service, "plmnId": { "mcc": mcc, "mnc": mnc } }
-            },
-            "n2MbsSmInfo": { "ngapData": { "contentId": "mbs-sm" } },
-        })
-    }
-
-    /// The resource is served and reports an HONEST result. Before #75 an
-    /// MB-SMF consumer got 404 RESOURCE_URI_STRUCTURE_NOT_FOUND here.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn mbs_n2_message_transfer_is_served_rather_than_404() {
-        // #1822 item 2: the process-global MBS contexts.
-        let _mbs = crate::context::MBS_CONTEXT_LOCK.lock().await;
-        let req = SbiRequest::post("/namf-mbs-comm/v1/n2-messages/transfer")
-            .with_json_body(&mbs_tmgi_body("001", "01", "0000AB"))
-            .expect("json")
-            .with_part(SbiPart::with_content(
-                "mbs-sm",
-                "application/vnd.3gpp.ngap",
-                bytes::Bytes::from_static(&[0x00, 0x47, 0x00, 0x08]),
-            ));
-        let resp = namf_request_handler(req).await;
-
-        assert_eq!(resp.status, 200, "must not be the old 404");
-        // N2_NOT_SENT rather than a claimed success: the SBI task cannot reach
-        // the NGAP server's SCTP associations yet, and SUCCESS would be a lie.
-        assert_eq!(body_json(&resp)["result"], json!("N2_NOT_SENT"));
-    }
+    // #2838: N2MessageTransfer is tested with stand-in gNBs in
+    // `ngap_path::mbs_broadcast::tests::multicast_transfer`.
 
     // #1796: ContextCreate / ContextDelete (idempotency, the TMGI reaching the
     // NGAP layer, 404 on a repeated delete) are tested with a stand-in gNB in

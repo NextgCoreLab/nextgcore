@@ -32,11 +32,14 @@
 //! EASDF outage into a total service outage for edge-enabled DNNs. Failures are
 //! logged with the consequence named.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::message::SbiRequest;
+use serde::Deserialize;
+use serde_json::{json, Value};
 
 /// Is the EASDF leg enabled for this process?
 static EASDF_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -56,8 +59,8 @@ static EASDF_CONFIG: RwLock<Option<EasdfConfig>> = RwLock::new(None);
 pub struct EasdfConfig {
     /// NRF root, e.g. `http://127.0.0.1:7777`.
     pub nrf_uri: String,
-    /// FQDN patterns this deployment treats as edge-served, one DNS
-    /// handling rule per pattern. Supplied by the operator alongside the switch
+    /// FQDN patterns this deployment treats as edge-served, all in one DNS
+    /// message handling rule. Supplied by the operator alongside the switch
     /// (`--easdf-edge-fqdn`), because there is no other source of truth for it in
     /// this tree: guessing which FQDNs are edge-served would install rules for
     /// traffic the operator never designated as edge.
@@ -124,26 +127,177 @@ fn should_create(cfg: Option<&EasdfConfig>) -> bool {
     matches!(cfg, Some(c) if !c.edge_fqdn_patterns.is_empty())
 }
 
+/// A DNS context that an EASDF holds for a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsContext {
+    /// The last segment of its URI, for the delete at release.
+    pub id: String,
+    /// The address at which the UE reaches the EASDF (`easdfIpv4Addr`), its first DNS server
+    /// (TS 23.501 §6.2.2, #3059).
+    pub dns_server: Option<Ipv4Addr>,
+}
+
+/// The `DnsContextCreateData` (TS 29.556 §6.1.6.2.2) of a session: every DNS response for a
+/// name of `edge_fqdn_patterns` is reported, and goes on to the UE.
+fn create_data(
+    dnn: &str,
+    (sst, sd): (u8, Option<&str>),
+    ue_ipv4: Ipv4Addr,
+    notify_uri: &str,
+    edge_fqdn_patterns: &[String],
+) -> Value {
+    let mut s_nssai = json!({ "sst": sst });
+    if let Some(sd) = sd {
+        s_nssai["sd"] = json!(sd);
+    }
+    let patterns: Vec<Value> = edge_fqdn_patterns.iter().map(|p| fqdn_pattern(p)).collect();
+    json!({
+        "dnn": dnn,
+        "sNssai": s_nssai,
+        // #276: a DNS query names no context, so the EASDF finds it by the UE address.
+        "ueIpv4Addr": ue_ipv4,
+        "notifyUri": notify_uri,
+        "dnsRules": { "1": {
+            "dnsRuleId": "1",
+            "precedence": 1,
+            "dnsRspMdtList": { "1": { "mdtId": "1", "fqdnPatternList": patterns } },
+            "actionList": { "1": { "applyAction": "REPORT" } },
+        } },
+    })
+}
+
+/// The `FqdnPatternMatchingRule` (TS 29.571) of a configured pattern: `*.example.com` takes
+/// the names below `example.com`, any other pattern takes itself.
+fn fqdn_pattern(pattern: &str) -> Value {
+    let (operator, text) = match pattern.strip_prefix('*') {
+        Some(below) if below.starts_with('.') => ("ENDS_WITH", below),
+        _ => ("FULL_MATCH", pattern),
+    };
+    json!({ "stringMatchingRule": { "stringMatchingConditions": [
+        { "matchingString": text.trim_end_matches('.'), "matchingOperator": operator }
+    ] } })
+}
+
+/// The context of a 201: its ID from `Location`, and the address of a `DnsContextCreatedData`.
+/// An EASDF of an earlier release has the ID in its body, too, and no address.
+fn created_context(resp: &nextgcore_sbi::message::SbiResponse) -> Option<DnsContext> {
+    let body = resp.http.content.as_deref().unwrap_or_default();
+    let body: Value = serde_json::from_str(body).unwrap_or_default();
+    let location = resp.http.get_header("location");
+    let id = location
+        .and_then(|l| l.trim_end_matches('/').rsplit('/').next())
+        .filter(|id| !id.is_empty())
+        .or_else(|| body["dnsContextId"].as_str().filter(|id| !id.is_empty()))?;
+    // No UE can ask an address that is none of a host.
+    let of_a_host = |a: &Ipv4Addr| {
+        !(a.is_unspecified() || a.is_loopback() || a.is_multicast() || a.is_broadcast())
+    };
+    Some(DnsContext {
+        id: id.to_string(),
+        dns_server: body["easdfIpv4Addr"]
+            .as_str()
+            .and_then(|a| a.parse().ok())
+            .filter(of_a_host),
+    })
+}
+
+/// What an EASDF reports of the DNS messages of a session.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DnsReport {
+    /// The DNS context, which only the report of an earlier release names. The standard one
+    /// is told by its URI alone.
+    pub context_id: Option<String>,
+    /// The names that were asked for.
+    pub names: Vec<String>,
+    /// The EAS addresses in the DNS responses, IPv4 and IPv6.
+    pub addresses: Vec<String>,
+}
+
+/// `DnsContextEventReport` (TS 29.556 §6.1.6.2.12), as far as the SMF uses it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EventReport {
+    #[serde(rename = "timestamp")]
+    _timestamp: String,
+    dns_query_report: Option<MessageReport>,
+    dns_rsp_report: Option<MessageReport>,
+}
+
+/// `DnsQueryReport` and `DnsRspReport`; only the second has addresses.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageReport {
+    fqdn: Option<String>,
+    #[serde(default)]
+    eas_ipv4_addresses: Vec<Ipv4Addr>,
+    #[serde(default)]
+    eas_ipv6_addresses: Vec<Ipv6Addr>,
+}
+
+impl DnsReport {
+    /// Read a `DnsContextNotification`, or the report of an EASDF of an earlier release for
+    /// a DNS context that this SMF created with the body of then. The error has the cause
+    /// and the detail for a 400.
+    pub fn read(body: &Value) -> Result<Self, (&'static str, String)> {
+        let Some(events) = body.get("eventreportList") else {
+            return Self::read_earlier(body)
+                .ok_or_else(|| ("MANDATORY_IE_MISSING", "eventreportList is missing".into()));
+        };
+        let events = Vec::<EventReport>::deserialize(events)
+            .map_err(|e| ("MANDATORY_IE_INCORRECT", format!("eventreportList: {e}")))?;
+        if events.is_empty() {
+            return Err(("MANDATORY_IE_INCORRECT", "eventreportList is empty".into()));
+        }
+        let mut report = Self::default();
+        for event in events {
+            report
+                .names
+                .extend(event.dns_query_report.and_then(|r| r.fqdn));
+            if let Some(response) = event.dns_rsp_report {
+                report.names.extend(response.fqdn);
+                let v4 = response.eas_ipv4_addresses.iter().map(ToString::to_string);
+                let v6 = response.eas_ipv6_addresses.iter().map(ToString::to_string);
+                report.addresses.extend(v4.chain(v6));
+            }
+        }
+        Ok(report)
+    }
+
+    fn read_earlier(body: &Value) -> Option<Self> {
+        let id = body["dnsContextId"].as_str().filter(|id| !id.is_empty())?;
+        let addresses = body["easIpAddresses"].as_array().into_iter().flatten();
+        Some(Self {
+            context_id: Some(id.to_string()),
+            names: body["fqdn"]
+                .as_str()
+                .map(str::to_string)
+                .into_iter()
+                .collect(),
+            addresses: addresses
+                .filter_map(|a| a.as_str().map(str::to_string))
+                .collect(),
+        })
+    }
+}
+
 /// Create a DNS context on an EASDF for a newly established session (#114).
 ///
-/// Returns the EASDF-assigned context id, to be stored on the session so the
-/// matching delete can be issued at release. `None` means no context exists — the
-/// leg is disabled, no EASDF is registered, or the EASDF refused — and the
-/// session proceeds without edge DNS steering.
+/// `None` means no context exists — the leg is disabled, no EASDF is registered, or the EASDF
+/// refused — and the session proceeds without edge DNS steering.
 ///
-/// The created context carries a DNS message-handling rule per edge FQDN pattern
-/// this DNN is configured for, each asking for a report so this SMF learns the
-/// resolved EAS address and can drive UL-CL / PSA re-selection.
+/// The context has the EASDF report the DNS responses for the edge FQDN patterns, so that
+/// this SMF learns the EAS addresses and can drive UL-CL / PSA re-selection.
 ///
-/// `notification_uri` is the session's own report URI (#1518):
+/// `notify_uri` is the session's own report URI (#1518):
 /// `{ref}/easdf-dns-report/{token}`, with a token minted for it.
 pub async fn create_dns_context(
     supi: &str,
     pdu_session_id: u8,
     dnn: &str,
-    ue_ipv4: std::net::Ipv4Addr,
-    notification_uri: &str,
-) -> Option<String> {
+    s_nssai: (u8, Option<&str>),
+    ue_ipv4: Ipv4Addr,
+    notify_uri: &str,
+) -> Option<DnsContext> {
     let cfg = config()?;
     if crate::context::is_pei(supi) {
         return None;
@@ -155,30 +309,9 @@ pub async fn create_dns_context(
         log::debug!("[{supi}] DNN {dnn} has no edge FQDN patterns; no DNS context created");
         return None;
     }
-    let edge_fqdn_patterns = &cfg.edge_fqdn_patterns;
 
     let (host, port) = discover_easdf(&cfg.nrf_uri).await?;
-    let body = serde_json::json!({
-        "supi": supi,
-        "pduSessionId": pdu_session_id,
-        "dnn": dnn,
-        // #276: the UE's own address. Without it the EASDF can serve this
-        // session's rules over the SBI shim only -- a DNS query arriving on
-        // UDP/53 carries no context id, so the source address is the sole
-        // correlator between a datagram and a session.
-        "ueIpv4Address": ue_ipv4.to_string(),
-        "notificationUri": notification_uri,
-        // One rule per configured edge pattern. `reportInd` is what makes the
-        // EASDF tell this SMF what it resolved -- without it the context would be
-        // installed and the SMF would still learn nothing.
-        "dnsHandlingRules": edge_fqdn_patterns
-            .iter()
-            .map(|pattern| serde_json::json!({
-                "domainNames": [pattern],
-                "reportInd": true,
-            }))
-            .collect::<Vec<_>>(),
-    });
+    let body = create_data(dnn, s_nssai, ue_ipv4, notify_uri, &cfg.edge_fqdn_patterns);
 
     let client = easdf_client(&host, port);
     match client
@@ -186,53 +319,40 @@ pub async fn create_dns_context(
         .await
     {
         Ok(resp) if resp.status == 201 => {
-            // Prefer the body's `dnsContextId`; fall back to the last segment of
-            // `Location`. Both are populated by easdfd, and an EASDF that supplies
-            // only one of them still works.
-            let id = resp
-                .http
-                .content
-                .as_deref()
-                .and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok())
-                .and_then(|v| {
-                    v.get("dnsContextId")
-                        .and_then(|i| i.as_str())
-                        .map(str::to_string)
-                })
-                .or_else(|| {
-                    resp.http
-                        .get_header("location")
-                        .and_then(|l| l.rsplit('/').next().map(str::to_string))
-                })
-                .filter(|id| !id.is_empty());
-            match id {
-                Some(id) => {
-                    log::info!(
-                        "[{supi}] EASDF DNS context created: id={id} psi={pdu_session_id} dnn={dnn}"
-                    );
-                    Some(id)
-                }
-                None => {
-                    log::warn!(
-                        "[{supi}] EASDF answered 201 with neither dnsContextId nor a usable \
-                         Location: the context cannot be deleted at release, so it is not recorded"
-                    );
-                    None
-                }
+            let ue = crate::context::log_ue(supi);
+            let Some(context) = created_context(&resp) else {
+                log::warn!(
+                    "[{ue}] EASDF answered 201 without a usable Location: the context cannot be \
+                     deleted at release, so it is not recorded"
+                );
+                return None;
+            };
+            log::info!(
+                "[{ue}] EASDF DNS context created: id={} psi={pdu_session_id} dnn={dnn}",
+                context.id
+            );
+            if context.dns_server.is_none() {
+                log::warn!(
+                    "[{ue}] EASDF gave no IPv4 address for the UE: its DNS servers are those of \
+                     smf.dns, so the DNS context may never be used"
+                );
             }
+            Some(context)
         }
         Ok(resp) => {
             log::warn!(
                 "[{supi}] EASDF refused the DNS context ({}); the session proceeds without edge \
                  DNS steering",
-                resp.status
+                resp.status,
+                supi = crate::context::log_ue(&supi)
             );
             None
         }
         Err(e) => {
             log::warn!(
                 "[{supi}] EASDF DNS context create failed: {e}; the session proceeds without \
-                 edge DNS steering"
+                 edge DNS steering",
+                supi = crate::context::log_ue(&supi)
             );
             None
         }
@@ -263,7 +383,10 @@ fn easdf_client(host: &str, port: u16) -> std::sync::Arc<SbiClient> {
 pub async fn delete_dns_context(supi: &str, ctx_id: &str) {
     let Some(cfg) = config() else { return };
     let Some((host, port)) = discover_easdf(&cfg.nrf_uri).await else {
-        log::warn!("[{supi}] cannot delete EASDF DNS context {ctx_id}: no EASDF discoverable");
+        log::warn!(
+            "[{supi}] cannot delete EASDF DNS context {ctx_id}: no EASDF discoverable",
+            supi = crate::context::log_ue(&supi)
+        );
         return;
     };
     let client = easdf_client(&host, port);
@@ -271,9 +394,13 @@ pub async fn delete_dns_context(supi: &str, ctx_id: &str) {
     match client.delete(&path).await {
         Ok(resp) => log::info!(
             "[{supi}] EASDF DNS context {ctx_id} deleted (status {})",
-            resp.status
+            resp.status,
+            supi = crate::context::log_ue(&supi)
         ),
-        Err(e) => log::warn!("[{supi}] EASDF DNS context {ctx_id} delete failed: {e}"),
+        Err(e) => log::warn!(
+            "[{supi}] EASDF DNS context {ctx_id} delete failed: {e}",
+            supi = crate::context::log_ue(&supi)
+        ),
     }
 }
 
@@ -399,7 +526,8 @@ pub(crate) mod tests {
                 "imsi-1",
                 5,
                 "internet",
-                std::net::Ipv4Addr::new(10, 45, 0, 2),
+                (1, None),
+                Ipv4Addr::new(10, 45, 0, 2),
                 "http://127.0.0.1:9/nsmf-callback/v1/1/easdf-dns-report/0123456789abcdef"
             )
             .await,
@@ -416,6 +544,9 @@ pub(crate) mod tests {
     /// create carrying it from one that does not.
     pub(crate) type SeenRequests = std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
 
+    /// The `easdfIpv4Addr` of [`spawn_nrf_and_easdf`].
+    pub(crate) const EASDF_ADDRESS: &str = "10.60.0.53";
+
     pub(crate) async fn spawn_nrf_and_easdf() -> (
         nextgcore_sbi::server::SbiServer,
         nextgcore_sbi::server::SbiServer,
@@ -431,7 +562,7 @@ pub(crate) mod tests {
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let seen: SeenRequests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
 
-        // EASDF: 201 + Location + dnsContextId on create, 204 on delete.
+        // EASDF: 201 with Location and a DnsContextCreatedData on create, 204 on delete.
         let sink = seen.clone();
         let (easdf_listener, easdf_addr) =
             nextgcore_sbi::test_support::bound_listener().into_parts();
@@ -452,7 +583,7 @@ pub(crate) mod tests {
                     if req.header.method == "POST" {
                         return SbiResponse::with_status(201)
                             .with_header("Location", "/neasdf-dnscontext/v1/dns-contexts/ctx-abc")
-                            .with_json_body(&serde_json::json!({"dnsContextId": "ctx-abc"}))
+                            .with_json_body(&json!({ "easdfIpv4Addr": EASDF_ADDRESS }))
                             .unwrap_or_else(|_| SbiResponse::with_status(201));
                     }
                     SbiResponse::with_status(204)
@@ -499,6 +630,127 @@ pub(crate) mod tests {
         (nrf, easdf, seen)
     }
 
+    /// Which names a configured pattern takes, as before with `domainNames`; and no `sd` for
+    /// a slice without one.
+    #[test]
+    fn a_configured_pattern_becomes_a_matching_rule_3326() {
+        let condition = |pattern: &str| {
+            let rule = fqdn_pattern(pattern);
+            let condition = &rule["stringMatchingRule"]["stringMatchingConditions"][0];
+            (
+                condition["matchingOperator"].as_str().unwrap().to_string(),
+                condition["matchingString"].as_str().unwrap().to_string(),
+            )
+        };
+        let of = |operator: &str, text: &str| (operator.to_string(), text.to_string());
+        assert_eq!(condition("*.edge.a"), of("ENDS_WITH", ".edge.a"));
+        assert_eq!(condition("*.edge.a."), of("ENDS_WITH", ".edge.a"));
+        assert_eq!(condition("vr.edge.a"), of("FULL_MATCH", "vr.edge.a"));
+        assert_eq!(condition("vr.edge.a."), of("FULL_MATCH", "vr.edge.a"));
+        let ue = Ipv4Addr::new(10, 45, 0, 2);
+        let body = create_data(
+            "ims",
+            (2, None),
+            ue,
+            "http://smf/1",
+            &["a".into(), "b".into()],
+        );
+        assert_eq!(body["sNssai"], json!({ "sst": 2 }));
+        let templates = &body["dnsRules"]["1"]["dnsRspMdtList"]["1"];
+        assert_eq!(templates["fqdnPatternList"].as_array().unwrap().len(), 2);
+    }
+
+    /// The answers to a create: the standard one, one without a body, one of an earlier
+    /// release, addresses that are none of a host, and one without an ID.
+    #[test]
+    fn the_answer_to_a_create_is_read_3326_3059() {
+        use nextgcore_sbi::message::SbiResponse;
+        let read = |location: Option<&str>, body: Value| {
+            let mut resp = SbiResponse::with_status(201);
+            if let Some(location) = location {
+                resp = resp.with_header("Location", location);
+            }
+            if !body.is_null() {
+                resp = resp.with_json_body(&body).unwrap();
+            }
+            created_context(&resp).map(|c| (c.id, c.dns_server.map(|a| a.to_string())))
+        };
+        let uri = Some("https://easdf.example.com/neasdf-dnscontext/v1/dns-contexts/7");
+        let found = |address: Option<&str>| Some(("7".to_string(), address.map(str::to_string)));
+        let v4 = json!({ "easdfIpv4Addr": "10.60.0.53", "supportedFeatures": "0" });
+        assert_eq!(read(uri, v4), found(Some("10.60.0.53")));
+        assert_eq!(read(uri, Value::Null), found(None));
+        assert_eq!(
+            read(uri, json!({ "easdfIpv6Addr": "2001:db8::1" })),
+            found(None)
+        );
+        for unusable in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "224.0.0.251",
+            "255.255.255.255",
+            "x",
+            "",
+        ] {
+            assert_eq!(read(uri, json!({ "easdfIpv4Addr": unusable })), found(None));
+        }
+        assert_eq!(
+            read(None, json!({ "dnsContextId": "7", "supi": "x" })),
+            found(None)
+        );
+        assert_eq!(read(None, json!({ "easdfIpv4Addr": "10.60.0.53" })), None);
+        assert_eq!(read(Some("/"), Value::Null), None);
+    }
+
+    /// A `DnsContextNotification` with bodies written from the API file, the report of an
+    /// earlier release, and what is refused.
+    #[test]
+    fn a_report_is_read_3326() {
+        let at = "2026-01-01T00:00:00Z";
+        let report = DnsReport::read(&json!({ "eventreportList": [
+            { "timestamp": at, "dnsRuleId": 1, "dnsQueryReport": { "fqdn": "q.edge.a" } },
+            { "timestamp": at, "dnsRspReport": { "fqdn": "r.edge.a",
+                "easIpv4Addresses": ["10.80.0.8", "10.80.0.9"],
+                "easIpv6Addresses": ["2001:db8::8"],
+                "ecsOption": { "sourcePrefixLength": 24, "ipAddr": { "ipv4Addr": "10.45.0.0" } } } },
+            { "timestamp": at, "dnsMsgId": "4", "dnsRspReport": {} },
+            { "timestamp": at }
+        ] }))
+        .expect("read");
+        assert_eq!(report.context_id, None);
+        assert_eq!(report.names, ["q.edge.a", "r.edge.a"]);
+        assert_eq!(report.addresses, ["10.80.0.8", "10.80.0.9", "2001:db8::8"]);
+
+        let earlier =
+            json!({ "dnsContextId": "7", "fqdn": "r.edge.a", "easIpAddresses": ["10.80.0.8"] });
+        let earlier = DnsReport::read(&earlier).expect("read");
+        assert_eq!(earlier.context_id.as_deref(), Some("7"));
+        assert_eq!(earlier.addresses, ["10.80.0.8"]);
+
+        let cause = |body: Value| DnsReport::read(&body).expect_err("refused").0;
+        for missing in [
+            json!({}),
+            json!([]),
+            json!("x"),
+            json!({ "dnsContextId": "" }),
+        ] {
+            assert_eq!(cause(missing), "MANDATORY_IE_MISSING");
+        }
+        for wrong in [
+            json!([]),
+            json!(null),
+            json!({ "timestamp": at }),
+            json!([{ "dnsRspReport": { "fqdn": "a" } }]),
+            json!([{ "timestamp": at, "dnsRspReport": { "easIpv4Addresses": ["10.80.0"] } }]),
+            json!([{ "timestamp": at, "dnsRspReport": { "easIpv6Addresses": ["10.80.0.8"] } }]),
+        ] {
+            assert_eq!(
+                cause(json!({ "eventreportList": wrong })),
+                "MANDATORY_IE_INCORRECT"
+            );
+        }
+    }
+
     /// #114 acceptance: with the leg enabled, the SMF discovers an EASDF, POSTs a
     /// DNS context, returns the assigned id, and DELETEs it on release.
     ///
@@ -512,18 +764,20 @@ pub(crate) mod tests {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let (nrf, easdf, seen) = spawn_nrf_and_easdf().await;
 
-        let ctx_id = create_dns_context(
+        let context = create_dns_context(
             "imsi-001010000000001",
             5,
             "internet",
-            std::net::Ipv4Addr::new(10, 45, 0, 2),
+            (1, Some("00000a")),
+            Ipv4Addr::new(10, 45, 0, 2),
             "http://127.0.0.1:9/nsmf-callback/v1/1/easdf-dns-report/0123456789abcdef",
         )
         .await
-        .expect("a context id");
-        assert_eq!(ctx_id, "ctx-abc", "the EASDF-assigned id must be returned");
+        .expect("a context");
+        assert_eq!(context.id, "ctx-abc", "the ID is the end of Location");
+        assert_eq!(context.dns_server, EASDF_ADDRESS.parse().ok());
 
-        delete_dns_context("imsi-001010000000001", &ctx_id).await;
+        delete_dns_context("imsi-001010000000001", &context.id).await;
 
         let requests = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(
@@ -545,11 +799,7 @@ pub(crate) mod tests {
             "the matching delete must be issued, got {requests:?}"
         );
 
-        // #276: the create body must carry the UE's own address. Without it the
-        // EASDF can serve this session's handling rules over the SBI shim only --
-        // a DNS datagram carries no context id, so the source address is the sole
-        // correlator between a query and a session. Asserted on the BODY rather
-        // than on the path, which is why the recorder was widened to capture it.
+        // #3326: a DnsContextCreateData, and no member that it does not have.
         let create = requests
             .iter()
             .find(|(m, p, _)| m == "POST" && p == "/neasdf-dnscontext/v1/dns-contexts")
@@ -557,12 +807,24 @@ pub(crate) mod tests {
         let body: serde_json::Value =
             serde_json::from_str(&create.2).expect("the create body is JSON");
         assert_eq!(
-            body["ueIpv4Address"],
-            serde_json::json!("10.45.0.2"),
-            "the UE address must reach the EASDF, got {body}"
+            body,
+            json!({
+                "dnn": "internet",
+                "sNssai": { "sst": 1, "sd": "00000a" },
+                "ueIpv4Addr": "10.45.0.2",
+                "notifyUri": "http://127.0.0.1:9/nsmf-callback/v1/1/easdf-dns-report/0123456789abcdef",
+                "dnsRules": { "1": {
+                    "dnsRuleId": "1",
+                    "precedence": 1,
+                    "dnsRspMdtList": { "1": { "mdtId": "1", "fqdnPatternList": [
+                        { "stringMatchingRule": { "stringMatchingConditions": [
+                            { "matchingString": ".edge.example.com", "matchingOperator": "ENDS_WITH" }
+                        ] } }
+                    ] } },
+                    "actionList": { "1": { "applyAction": "REPORT" } }
+                } }
+            })
         );
-        assert_eq!(body["supi"], serde_json::json!("imsi-001010000000001"));
-        assert_eq!(body["pduSessionId"], serde_json::json!(5));
 
         set_for_test(None);
         easdf.stop().await.expect("stop");

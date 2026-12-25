@@ -159,3 +159,11 @@ state-file before sessions=1000 creates=100 control=valid p95_without=0.040 p95=
 state-file before sessions=10000 creates=100 control=valid p95_without=0.039 p95=5.776 median=3.827 write=none failures=none
 state-file before after_kill=200 retrieve=404 upf=same
 state-file before path_switch=200 tunnel=327681:127.0.0.3 state_file=old
+log-identities now released=204 emergency=201/EST-ACCEPT supi=0 pei=0 names=3
+log-identities before released=204 emergency=201/EST-ACCEPT supi=2 pei=0 names=0
+edge-dns now contexts=1 dns=192.0.2.53,198.51.100.53 report=204 wrong=400/MANDATORY_IE_INCORRECT
+edge-dns now deleted=1 late_report=404/DNS_CONTEXT_NOT_FOUND
+edge-dns now refused_dns=198.51.100.53
+edge-dns before contexts=0 dns=198.51.100.53 report=none wrong=none
+edge-dns before deleted=0 late_report=none
+edge-dns before refused_dns=198.51.100.53
