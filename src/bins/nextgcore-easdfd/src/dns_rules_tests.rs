@@ -114,15 +114,9 @@ fn a_rule_that_is_not_served_is_refused_3326() {
         rule
     };
     let not_implemented = [
-        action(json!({ "applyAction": "BUFFER" })),
         action(json!({ "applyAction": "SEND_ANOTHER_DNS_QUERY" })),
         action(json!({ "applyAction": "SOMETHING_NEW" })),
-        action(
-            json!({ "applyAction": "FORWARD", "fwdParas": { "ecsOptionInfo": { "ecsOption": {
-            "sourcePrefixLength": 24, "ipAddr": { "ipv4Addr": "10.1.0.0" } } } } }),
-        ),
-        with("dnsMsgId", json!("7")),
-        with("baseDnsQueryMdtList", json!([])),
+        json!({ "dnsMsgId": "7", "actionList": { "a": { "applyAction": "REPORT" } } }),
         with(
             "dnsQueryMdtList",
             json!({ "m": { "mdtId": "m", "sourceIpv4Addr": "10.45.0.3" } }),
@@ -133,6 +127,12 @@ fn a_rule_that_is_not_served_is_refused_3326() {
     }
 
     let incorrect = [
+        with("dnsMsgId", json!("7")),
+        json!({ "dnsMsgId": "7", "actionList": { "a": { "applyAction": "BUFFER" } } }),
+        action(
+            json!({ "applyAction": "FORWARD", "fwdParas": { "ecsOptionInfo": { "ecsOption": {
+            "sourcePrefixLength": 33, "ipAddr": { "ipv4Addr": "10.1.0.0" } } } } }),
+        ),
         with("actionList", json!({})),
         with("dnsQueryMdtList", json!({})),
         with("dnsRspMdtList", json!({ "m": { "mdtId": "m" } })),
@@ -325,7 +325,8 @@ async fn a_standard_smf_creates_and_updates_a_context_3326() {
     // A patch that ends in a context that is not served changes nothing.
     let bad = json!([
         { "op": "remove", "path": "/dnsRules/s" },
-        { "op": "replace", "path": "/dnsRules/r/actionList/a/applyAction", "value": "BUFFER" },
+        { "op": "replace", "path": "/dnsRules/r/actionList/a/applyAction",
+          "value": "SEND_ANOTHER_DNS_QUERY" },
     ]);
     let refused = call(SbiRequest::patch(location.clone()), &bad).await;
     assert_eq!(refused.status, 501);
@@ -363,16 +364,193 @@ fn reporting_once_survives_an_update_and_can_be_reset_3326() {
     c.dns_context_insert(first).expect("insert");
     let reports = || {
         let handling = c.dns_handling(&id, "x.a").expect("rules");
-        let rule = handling.query_rule().expect("fits");
-        rule.report_now()
+        let rule = handling.rules.first(false, "x.a", &[]).expect("fits");
+        handling.rules.rules[rule].report_now()
     };
     assert!(reports());
     assert!(!reports());
-    assert!(c.dns_context_replace(&id, context(false)));
+    assert_eq!(c.dns_context_replace(&id, context(false)), Ok(true));
     assert!(!reports(), "an update alone does not reset");
-    assert!(c.dns_context_replace(&id, context(true)));
+    assert_eq!(c.dns_context_replace(&id, context(true)), Ok(true));
     let stored = c.dns_context_find(&id).unwrap().raw;
     assert!(!stored.contains("resetReportingOnceInd"), "{stored}");
     assert!(reports());
     assert!(!reports());
+}
+
+/// A context whose queries for `*.a` are held, and the id that it has.
+async fn context_that_holds() -> String {
+    let buffer = json!({ "a": { "applyAction": "BUFFER" } });
+    let rules = json!({ "r": query_rule("1", 1, names_with("ENDS_WITH", ".a"), buffer) });
+    let created = call(SbiRequest::post(CONTEXTS), &body(rules)).await;
+    assert_eq!(created.status, 201);
+    let location = created.http.get_header("Location").cloned().unwrap();
+    location.rsplit('/').next().unwrap().to_string()
+}
+
+/// A query for `x.a` that is held, until its outcome.
+async fn held_query(id: &str) -> tokio::task::JoinHandle<Option<ResolveOutcome>> {
+    let (mut handling, held) = {
+        let easdf = easdf_self();
+        let c = easdf.read().unwrap();
+        let held = c.dns_context_find(id).unwrap().held;
+        (c.dns_handling(id, "X.a.").expect("rules"), held)
+    };
+    let before = held.count();
+    let task = tokio::spawn(async move {
+        assert!(handling.on_query().await);
+        handling.outcome()
+    });
+    for _ in 0..200 {
+        if held.count() > before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    task
+}
+
+async fn patch(id: &str, patch: Value) -> u16 {
+    let request = SbiRequest::patch(format!("{CONTEXTS}/{id}"));
+    call(request, &patch).await.status
+}
+
+/// A one-time rule ends the wait of its message and of no other, and is not stored. An unknown
+/// `dnsMsgId` is refused, and then no message is told anything (§5.2.3.2.4).
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_one_time_rule_decides_on_a_held_message_3330() {
+    let _g = lock_globals();
+    fresh_easdf();
+    let id = context_that_holds().await;
+    let first = held_query(&id).await;
+    let second = held_query(&id).await;
+    let one_time =
+        |msg: &str, action: Value| json!({ "dnsMsgId": msg, "actionList": { "a": action } });
+    let respond = json!({ "applyAction": "RESPOND",
+        "respParas": { "easIpv4Addresses": ["10.60.0.7"] } });
+    let add = |key: &str, rule: Value| json!({ "op": "add", "path": format!("/dnsRules/{key}"), "value": rule });
+
+    let unknown = json!([
+        add("t", one_time("1", respond.clone())),
+        add("u", one_time("9", respond.clone()))
+    ]);
+    assert_eq!(patch(&id, unknown).await, 400);
+    let twice = json!([
+        add("t", one_time("1", respond.clone())),
+        add("u", one_time("1", respond.clone()))
+    ]);
+    assert_eq!(patch(&id, twice).await, 400);
+
+    let decided = json!([add("t", one_time("1", respond.clone()))]);
+    assert_eq!(patch(&id, decided.clone()).await, 204);
+    assert_eq!(first.await.unwrap(), resolved("10.60.0.7"));
+    // It is gone, and so is its message.
+    assert_eq!(patch(&id, decided).await, 400);
+    assert!(!second.is_finished());
+
+    let discard = json!([add("t", one_time("2", json!({ "applyAction": "DISCARD" })))]);
+    assert_eq!(patch(&id, discard).await, 204);
+    assert_eq!(second.await.unwrap(), Some(ResolveOutcome::Discard));
+    let stored = {
+        let easdf = easdf_self();
+        let context = easdf.read().unwrap().dns_context_find(&id).unwrap();
+        context.raw
+    };
+    assert!(!stored.contains("dnsMsgId"), "{stored}");
+
+    // A new context has no message that waits.
+    let mut new = body(json!({ "r": one_time("1", respond.clone()) }));
+    let refused = call(SbiRequest::post(CONTEXTS), &new).await;
+    assert_eq!(refused.status, 400);
+    new["dnsRules"]["s"] = query_rule(
+        "1",
+        1,
+        names_with("ENDS_WITH", ".a"),
+        json!({ "a": respond }),
+    );
+    let refused = call(SbiRequest::post(CONTEXTS), &new).await;
+    assert_eq!(refused.status, 400);
+    easdf_context_final();
+}
+
+/// A change of the actions of the rule is for the messages that wait, too (§5.2.3.4.1). One
+/// that changes something else is not, and the end of the session ends the wait.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_change_of_the_rule_ends_the_wait_3330() {
+    let _g = lock_globals();
+    fresh_easdf();
+    let id = context_that_holds().await;
+    let (first, second) = (held_query(&id).await, held_query(&id).await);
+    let other = json!([{ "op": "replace", "path": "/notifyUri", "value": "http://smf:80/2" }]);
+    assert_eq!(patch(&id, other).await, 204);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!first.is_finished() && !second.is_finished());
+
+    let forward = json!([{ "op": "replace", "path": "/dnsRules/r/actionList/a", "value": {
+        "applyAction": "FORWARD", "fwdParas": { "dnsServerAddressInfo": {
+            "dnsServerAddressList": [{ "ipv4Addr": "192.0.2.53" }] } } } }]);
+    assert_eq!(patch(&id, forward).await, 204);
+    let server = Some(ResolveOutcome::ForwardToAny(vec!["192.0.2.53".into()]));
+    assert_eq!(first.await.unwrap(), server);
+    assert_eq!(second.await.unwrap(), server);
+
+    let id = context_that_holds().await;
+    let waiting = held_query(&id).await;
+    let gone = call(SbiRequest::delete(format!("{CONTEXTS}/{id}")), &Value::Null).await;
+    assert_eq!(gone.status, 204);
+    assert_eq!(waiting.await.unwrap(), Some(ResolveOutcome::Discard));
+    easdf_context_final();
+}
+
+/// Without a word from the SMF a message goes on as without its rule, after the time limit and
+/// above the number limit.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_held_message_does_not_wait_for_ever_3330() {
+    let _g = lock_globals();
+    fresh_easdf();
+    let wait = |ms| {
+        let wait = std::time::Duration::from_millis(ms);
+        easdf_self().write().unwrap().set_buffer_wait(wait);
+    };
+    let id = context_that_holds().await;
+    let held = {
+        let easdf = easdf_self();
+        let context = easdf.read().unwrap().dns_context_find(&id).unwrap();
+        context.held
+    };
+    let mut waiting = Vec::new();
+    for _ in 0..32 {
+        waiting.push(held_query(&id).await);
+    }
+    assert_eq!(held.count(), 32);
+    let handling = || {
+        easdf_self()
+            .read()
+            .unwrap()
+            .dns_handling(&id, "x.a")
+            .unwrap()
+    };
+    let mut above = handling();
+    let at_once = std::time::Duration::from_millis(500);
+    let ended = tokio::time::timeout(at_once, above.on_query()).await;
+    assert_eq!(ended, Ok(true));
+    assert_eq!(above.outcome(), None);
+
+    // A query that is given up does not keep its place.
+    for task in waiting {
+        task.abort();
+        let _ = task.await;
+    }
+    assert_eq!(held.count(), 0);
+
+    wait(50);
+    let mut late = handling();
+    let ended = tokio::time::timeout(at_once, late.on_query()).await;
+    assert_eq!(ended, Ok(true));
+    assert_eq!(late.outcome(), None);
+    assert_eq!(held.count(), 0);
+    easdf_context_final();
 }
