@@ -41,3 +41,6 @@ bsf-binding bsf_is_there=10\.45\.0\.9
 bsf-binding bsf_restarted=10\.45\.0\.9
 bsf-binding ipv6=2001:db8:2869::/64
 bsf-binding ethernet=0a-00-00-28-69-01 asked=1
+am-policy create=201 rfsp=2 pras=none triggers=none
+am-policy gold=204 rfsp=7 pras=11 triggers=PRA_CH
+am-policy gone=204 rfsp=2 pras=null triggers=null

@@ -341,10 +341,12 @@ role(nrf => sub { my ($r) = @_;
 });
 
 my $dnn = 'internet'; # of the one URSP rule in the UDR; undef: the UDR answers 500
-my $rfsp = 1; # of the AM data in the UDR
+my $am = {}; # the AmPolicyData in the UDR
+my $GOLD = "  policy:\n    am_categories: [{ category: gold, rfsp: 7 }]\n";
 role(udr => sub { my ($r) = @_;
     return [201, $r->{json}, 'location', at('udr') . '/nudr-dr/v2/policy-data/subs-to-notify/1'] if $r->{method} eq 'POST';
-    return [200, { rfspIndex => $rfsp }] if $r->{path} =~ m{/provisioned-data/am-data};
+    return [200, $am] if $r->{path} =~ m{/policy-data/ues/[^/]+/am-data};
+    return [200, { rfspIndex => 1 }] if $r->{path} =~ m{/provisioned-data/am-data}; # which is for the UDM
     return [200, { smPolicySnssaiData => { '01' => { snssai => { sst => 1 }, smPolicyDnnData => {
         internet => { dnn => 'internet', gbrUl => '3 Mbps', gbrDl => '3 Mbps' } } } } }] if $r->{path} =~ m{/policy-data/ues/[^/]+/sm-data};
     return [404, { status => 404, cause => 'DATA_NOT_FOUND' }] unless $r->{path} =~ m{/ue-policy-set};
@@ -490,7 +492,7 @@ sub case_failed_page {
 }
 
 sub case_registers_again {
-    start();
+    start($GOLD);
     my $ue = 'imsi-001010000002841';
     my @at = map { ask('POST', '/npcf-am-policy-control/v1/policies', { notificationUri => at('amf') . "/callback/$_", supi => $ue,
         suppFeat => \'"0"', guami => $GUAMI, servingPlmn => $VISITED })->{headers}{location} // stop('no association') } 'old', 'new';
@@ -498,11 +500,37 @@ sub case_registers_again {
     run(0.5);
     my ($subscribed) = seen('udr', qr{/subs-to-notify});
     my ($path) = ($subscribed ? $subscribed->{json}{notificationUri} // '' : '') =~ m{^http://[^/]+(/.*)};
-    $rfsp = 7;
+    $am = { subscCats => ['gold'] };
     my $told = ask('POST', $path // '/none', { ueId => $ue })->{status};
     run(1);
     show(change => $told, new => join('+', map { $_->{json}{rfsp} // 'none' } seen('amf', qr{^/callback/new})) || 'none',
         old => scalar(() = seen('amf', qr{^/callback/old})));
+}
+
+sub case_am_policy {
+    start($GOLD);
+    my $ue = 'imsi-001010000002864';
+    my $r = ask('POST', '/npcf-am-policy-control/v1/policies', { notificationUri => at('amf') . '/callback/am', supi => $ue,
+        suppFeat => \'"0"', guami => $GUAMI, servingPlmn => $VISITED, rfsp => 2 });
+    my $policy = sub { my ($p) = @_; # RFSP, the areas of PRAs, and the triggers
+        return (rfsp => $p->{rfsp} // 'none',
+            pras => ref $p->{pras} ? join('+', sort keys %{ $p->{pras} }) : exists $p->{pras} ? 'null' : 'none',
+            triggers => ref $p->{triggers} ? join('+', @{ $p->{triggers} }) : exists $p->{triggers} ? 'null' : 'none');
+    };
+    show(create => $r->{status}, $policy->($r->{json}));
+    run(0.5);
+    my ($subscribed) = seen('udr', qr{/subs-to-notify});
+    my ($path) = ($subscribed ? $subscribed->{json}{notificationUri} // '' : '') =~ m{^http://[^/]+(/.*)};
+    my $change = sub { my ($name, $data) = @_;
+        my $n = () = seen('amf', qr{^/callback/am/update$});
+        $am = $data;
+        my $status = ask('POST', $path // '/none', { ueId => $ue })->{status};
+        run(2, sub { my $now = () = seen('amf', qr{^/callback/am/update$}); $now > $n });
+        my $told = (seen('amf', qr{^/callback/am/update$}))[$n];
+        show($name => $status, $told ? $policy->($told->{json}) : (told => 'nothing'));
+    };
+    $change->(gold => { subscCats => ['gold'], praInfos => { 11 => { praId => \'"11"' } } });
+    $change->(gone => {});
 }
 
 my $HOME = { mcc => \'"001"', mnc => \'"01"' };

@@ -9,6 +9,7 @@
 
 pub mod af_events; // #2845: the outcome of an AF's resources, as the SMF reports it
 pub mod af_service_info; // #2842: an app session's service information and its merge patch
+pub mod am_policy; // #2864: the access and mobility policy decision
 /// Daemon entrypoint + SBI request handlers, moved verbatim from the former
 /// `main.rs` for Wave-6 H1 lib-targetization; the binary is now a thin wrapper
 /// around [`app::run`]. Peer NF crates drive `pcf_sbi_request_handler` (and the
@@ -262,6 +263,26 @@ pub mod test_support {
         UdrRequiredGuard {
             previous,
             _guard: guard,
+        }
+    }
+
+    /// `pcf.policy.am_categories` for a test (#2864), as the JSON of the setting. Taken
+    /// AFTER `CONTEXT_GUARD`, which every test that decides an AM policy holds; dropping
+    /// it leaves no category.
+    pub fn am_categories(setting: serde_json::Value) -> AmCategoriesGuard {
+        let root = serde_json::json!({ "pcf": { "policy": { "am_categories": setting } } });
+        let root = serde_yaml::to_value(root).expect("the setting is plain data");
+        let categories = crate::am_policy::from_config_root(&root).expect("a valid setting");
+        crate::am_policy::set(categories);
+        AmCategoriesGuard(())
+    }
+
+    /// Guard returned by [`am_categories`].
+    pub struct AmCategoriesGuard(());
+
+    impl Drop for AmCategoriesGuard {
+        fn drop(&mut self) {
+            crate::am_policy::set(Vec::new());
         }
     }
 

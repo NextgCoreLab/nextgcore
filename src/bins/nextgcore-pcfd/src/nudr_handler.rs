@@ -58,55 +58,6 @@ pub enum ChargingMethod {
     OnlineOffline,
 }
 
-/// Subscription Data from database
-#[derive(Debug, Clone, Default)]
-pub struct SubscriptionData {
-    pub ambr_uplink: u64,
-    pub ambr_downlink: u64,
-}
-
-/// Read a subscriber's UE-AMBR from the subscriber store via nextgcore-dbi,
-/// REPORTING a failure as `Err` rather than answering a default (#1460).
-///
-/// `Err` when there is no UE-AMBR to authorise: no store configured, an unknown or
-/// invalid SUPI, the store down, or a subscriber document with no `ambr` (dbi reads
-/// that as 0/0, and a 0 bps UE-AMBR in both directions is not a subscription, it is
-/// the absence of one), or with only one direction of it. The AM policy then carries no `ueAmbr` (TS 29.507 §4.2.2.2
-/// item c: the PCF answers the UE-AMBR it authorises; there is nothing to
-/// authorise), and the AMF keeps the one it has. Before #1460 every failure here
-/// answered 1 Gbps in both directions, a UE-AMBR no subscription carried.
-pub fn pcf_read_subscription_data(supi: &str) -> Result<SubscriptionData, String> {
-    log::debug!("Querying subscription data for SUPI: {supi}");
-
-    let sub_data = off_runtime(|| nextgcore_dbi::nextgcore_dbi_subscription_data(supi))
-        .map_err(|e| format!("reading the subscriber failed: {e}"))?;
-    if sub_data.ambr.uplink == 0 && sub_data.ambr.downlink == 0 {
-        return Err("the subscriber carries no ambr".to_string());
-    }
-    // #1526 review: half an ambr is no UE-AMBR either. TS 29.571 Table 5.5.4.2-1
-    // (29571-k00 l.8341-8349) makes both `uplink` and `downlink` of an Ambr
-    // mandatory, so the only way to send one is to invent "0 bps" for the missing
-    // direction, which is the #1460 defect for one direction. dbi reads an absent
-    // direction as 0.
-    if sub_data.ambr.uplink == 0 || sub_data.ambr.downlink == 0 {
-        return Err(format!(
-            "the subscriber's ambr has only one direction (uplink {} bps, downlink {} bps); \
-             an Ambr needs both (TS 29.571 Table 5.5.4.2-1)",
-            sub_data.ambr.uplink, sub_data.ambr.downlink
-        ));
-    }
-    log::debug!(
-        "[{}] Subscription data: AMBR up={}, down={}",
-        supi,
-        sub_data.ambr.uplink,
-        sub_data.ambr.downlink
-    );
-    Ok(SubscriptionData {
-        ambr_uplink: sub_data.ambr.uplink,
-        ambr_downlink: sub_data.ambr.downlink,
-    })
-}
-
 /// A PCC rule of the subscriber store, with the QoS of its own (#2850).
 fn provisioned_rule(r: &nextgcore_dbi::NextgcorePccRule) -> PccRule {
     // Rates and priorities that are not provisioned are 0 in the store's model.
@@ -334,25 +285,10 @@ mod tests {
     }
 
     #[test]
-    fn test_subscription_data_default() {
-        let data = SubscriptionData::default();
-        assert_eq!(data.ambr_uplink, 0);
-        assert_eq!(data.ambr_downlink, 0);
-    }
-
-    #[test]
     fn test_session_data_default() {
         let data = SessionData::default();
         assert_eq!(data.qos_index, 0);
         assert!(data.pcc_rules.is_empty());
-    }
-
-    /// #1460: with no subscriber store the read is a failure, not 1 Gbps.
-    #[test]
-    fn a_subscription_read_with_no_store_is_an_error_not_a_default() {
-        let err = pcf_read_subscription_data("imsi-001010000021460")
-            .expect_err("no store is open in a unit test");
-        assert!(err.starts_with("reading the subscriber failed"), "{err}");
     }
 
     #[test]

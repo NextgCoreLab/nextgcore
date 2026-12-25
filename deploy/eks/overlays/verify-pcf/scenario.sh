@@ -32,6 +32,9 @@
 #                                 again when the BSF has lost it. Up to two and a half minutes.
 #                   #2869         An IPv6 session is registered with its prefix, an Ethernet session
 #                                 with the MAC address that the SMF is asked to report.
+#   am-policy       #2864         The AM policy follows the policy data of the subscriber: a category
+#                                 of the configuration gives another RFSP index, and an area to report
+#                                 on is asked for. Without them the subscribed RFSP index is back.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.
@@ -40,7 +43,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="changed-rules updates no-answer ue-away udr-down failed-page registers-again consumers ue-qos af-events pc-events bsf-binding"
+CASES="changed-rules updates no-answer ue-away udr-down failed-page registers-again consumers ue-qos af-events pc-events bsf-binding am-policy"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
