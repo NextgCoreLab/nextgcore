@@ -170,6 +170,8 @@ mod tests {
         service: [u8; 3],
         statuses: &[u16],
     ) -> (SbiServer, mpsc::UnboundedReceiver<SbiRequest>, u64, String) {
+        // The AMF of the tests is plaintext, whichever test runs first.
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (tx, requests) = mpsc::unbounded_channel();
         let statuses = std::sync::Mutex::new(VecDeque::from(statuses.to_vec()));
         let (server, addr) = sbi_server_on_free_port(move |r: SbiRequest| {
