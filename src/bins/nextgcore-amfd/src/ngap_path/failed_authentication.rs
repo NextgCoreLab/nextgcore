@@ -55,6 +55,8 @@ impl UeNasContext {
         ue.amf_ue.access_type = self.amf_ue.access_type;
         ue.amf_ue.nr_tai = self.amf_ue.nr_tai.clone();
         ue.amf_ue.nr_cgi = self.amf_ue.nr_cgi.clone();
+        ue.amf_ue.snpn_nid = self.amf_ue.snpn_nid.clone();
+        ue.amf_ue.redcap_indication = self.amf_ue.redcap_indication;
         ue.amf_ue.stamp_location_now();
         ue.amf_ue.priority_access_cause = self.amf_ue.priority_access_cause;
         ue.amf_ue.emergency_access_cause = self.amf_ue.emergency_access_cause;

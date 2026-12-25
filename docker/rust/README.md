@@ -257,7 +257,7 @@ These tune the integrated Rel-17/18 features (set on the relevant NF container):
 |----------|----|-------------|---------|
 | `REDCAP_SESS_AMBR_DL_BPS` | smf | RedCap session-AMBR downlink cap (Rel-17) | `150000000` (150 Mbps) |
 | `REDCAP_SESS_AMBR_UL_BPS` | smf | RedCap session-AMBR uplink cap | `50000000` (50 Mbps) |
-| `AMF_SNPN_ALLOWED_NIDS` | amf | Comma-separated served SNPN NIDs; a UE NID not in this list is rejected (5GMM #75). Unset = accept any NID (Rel-17, TS 23.501 §5.30) | _(unset)_ |
+| `AMF_SNPN_ALLOWED_NIDS` | amf | Comma-separated served SNPN NIDs (11 hexadecimal digits each). A registration is compared by the NID the gNB sends in the User Location Information: one that is not in the list is rejected with 5GMM #75, a cell without a NID with #15. Emergency registrations are not checked. Unset = accept any network (Rel-17, TS 23.501 §5.30) | _(unset)_ |
 | `AMF_UAV_GEOFENCE` | amf | UAV geofence `min_lat,max_lat,min_lon,max_lon,min_alt,max_alt`; a tracking report outside it is denied (Rel-18, TS 23.256) | `0,0,0,0,0,120` (0-120 m ceiling) |
 | `PCF_UAV_DNN` | pcf | DNN that triggers UAV policy authorization | `uav` |
 

@@ -190,6 +190,28 @@ pub mod registration_type {
     pub const MOBILITY_UPDATING: u8 = 2;
     pub const PERIODIC_UPDATING: u8 = 3;
     pub const EMERGENCY: u8 = 4;
+    const DISASTER_ROAMING_MOBILITY_UPDATING: u8 = 6;
+    const DISASTER_ROAMING_INITIAL: u8 = 7;
+
+    /// The procedure asked for in `octet`, the 5GS registration type of a REGISTRATION
+    /// REQUEST. The two for disaster roaming are an initial registration and a mobility
+    /// update (TS 24.501 §5.5.1.2, §5.5.1.3), and the unused value is an initial registration
+    /// (Table 9.11.3.7.1).
+    pub(crate) fn procedure(octet: u8) -> u8 {
+        match octet & 0x07 {
+            0 | DISASTER_ROAMING_INITIAL => INITIAL,
+            DISASTER_ROAMING_MOBILITY_UPDATING => MOBILITY_UPDATING,
+            other => other,
+        }
+    }
+
+    /// Whether `octet` asks for disaster roaming.
+    pub(crate) fn for_disaster_roaming(octet: u8) -> bool {
+        matches!(
+            octet & 0x07,
+            DISASTER_ROAMING_INITIAL | DISASTER_ROAMING_MOBILITY_UPDATING
+        )
+    }
 }
 
 /// Deregistration reason
@@ -471,6 +493,8 @@ pub fn build_registration_accept_for_sessions(
     let registration_result = nextgcore_ftypes::RegistrationResult {
         sms_allowed: false,
         emergency_registered,
+        // The UE was admitted by the checks for any UE, so it has normal service.
+        disaster_roaming_as_normal: amf_ue.disaster_roaming,
         value: match amf_ue.access_type & 0x07 {
             2 => nextgcore_ftypes::RegistrationResultValue::Non3gppAccess,
             3 => nextgcore_ftypes::RegistrationResultValue::ThreeGppAndNon3gppAccess,

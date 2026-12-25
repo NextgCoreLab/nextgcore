@@ -41,6 +41,7 @@ fn location(tac: u8, cell: u64) -> crate::ngap_types::UserLocationInformation {
         nr_cell_identity: cell,
         tai_plmn: HOME,
         tai_tac: [0, 0, tac],
+        nid: None,
     }
 }
 

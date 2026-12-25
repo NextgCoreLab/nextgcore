@@ -677,8 +677,8 @@ mod nas_type {
 #[derive(Debug)]
 struct NasCounters {
     /// Registration Requests by 5GS registration type value (TS 24.501 §9.11.3.7: 1
-    /// initial, 2 mobility, 3 periodic, 4 emergency, 5 SNPN onboarding; 0, 6, 7
-    /// reserved).
+    /// initial, 2 mobility, 3 periodic, 4 emergency, 5 SNPN onboarding, 6 and 7 mobility
+    /// and initial for disaster roaming; 0 unused).
     registration_requests: [AtomicU64; 8],
     registration_accepts: AtomicU64,
     registration_rejects: AtomicU64,
@@ -763,6 +763,8 @@ fn registration_type_label(v: usize) -> &'static str {
         3 => "periodic",
         4 => "emergency",
         5 => "snpn_onboarding",
+        6 => "disaster_roaming_mobility",
+        7 => "disaster_roaming_initial",
         _ => "reserved",
     }
 }

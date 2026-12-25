@@ -71,6 +71,7 @@ pub(super) fn uplink_nas_transport(
             nr_cell_identity: 1,
             tai_plmn: [0x00, 0xF1, 0x10],
             tai_tac: [0x00, 0x00, 0x01],
+            nid: None,
         },
     })
 }

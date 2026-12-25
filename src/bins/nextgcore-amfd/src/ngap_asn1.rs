@@ -634,16 +634,14 @@ pub struct InitialUeMessageData {
     pub ran_ue_ngap_id: u32,
     /// NAS PDU
     pub nas_pdu: Vec<u8>,
-    /// PLMN ID from NR-CGI
-    pub plmn_id: crate::context::PlmnId,
-    /// NR Cell Identity (36 bits)
-    pub nr_cell_identity: u64,
-    /// TAC from TAI
-    pub tac: u32,
+    /// User Location Information
+    pub user_location_info: UserLocationInformation,
     /// RRC Establishment Cause
     pub rrc_establishment_cause: u8,
     /// UE Context Request flag
     pub ue_context_request: bool,
+    /// The RedCap Indication IE is there (TS 23.501 §5.41)
+    pub redcap_indication: bool,
 }
 
 /// Build a Downlink NAS Transport PDU with proper ASN.1 APER encoding
@@ -2571,7 +2569,24 @@ fn domain_user_location(
         nr_cell_identity,
         tai_plmn,
         tai_tac,
+        nid: nr.ie_extensions.as_ref().and_then(selected_nid),
     })
+}
+
+/// The NID of a User Location Information NR as its eleven hexadecimal digits, the first one
+/// first (`NID ::= BIT STRING (SIZE(44))`, TS 23.003 §12.7).
+fn selected_nid(extensions: &ngap_gen::UserLocationInformationNRIE_Extensions) -> Option<String> {
+    use ngap_gen::UserLocationInformationNRIE_Extensions_EntryExtensionValue as Extension;
+    extensions
+        .0
+        .iter()
+        .find_map(|entry| match &entry.extension_value {
+            Extension::Id_NID(nid) => {
+                let nid = nid.0.iter().fold(0u64, |n, bit| (n << 1) | u64::from(*bit));
+                Some(format!("{nid:011X}"))
+            }
+            _ => None,
+        })
 }
 
 /// How a received NAS transport message (Initial UE Message, Uplink NAS
@@ -2646,6 +2661,7 @@ pub fn decode_initial_ue_message_asn1(data: &[u8]) -> NasTransportDecode<Initial
     // hand-written parser defaulted it the same way.
     let mut rrc_establishment_cause = RrcEstablishmentCause::default() as u8;
     let mut ue_context_request = false;
+    let mut redcap_indication = false;
     for entry in msg.protocol_i_es.0 {
         match entry.value {
             Ie::Id_RAN_UE_NGAP_ID(v) => ran_ue_ngap_id = Some(v.0),
@@ -2655,6 +2671,7 @@ pub fn decode_initial_ue_message_asn1(data: &[u8]) -> NasTransportDecode<Initial
             // hand-written parser read mo-ExceptionData (11) as notAvailable.
             Ie::Id_RRCEstablishmentCause(v) => rrc_establishment_cause = v.0,
             Ie::Id_UEContextRequest(_) => ue_context_request = true,
+            Ie::Id_RedCapIndication(_) => redcap_indication = true,
             // Comprehended; the AMF takes the UE's identity and slices from
             // the NAS message it carries.
             _ => {}
@@ -2688,20 +2705,13 @@ pub fn decode_initial_ue_message_asn1(data: &[u8]) -> NasTransportDecode<Initial
             reject,
         ));
     };
-    let Some(UserLocationInformation::Nr {
-        nr_cgi_plmn,
-        nr_cell_identity,
-        tai_tac,
-        ..
-    }) = domain_user_location(&uli)
-    else {
+    let Some(user_location_info) = domain_user_location(&uli) else {
         log::error!("Initial UE Message: only an NR User Location Information is supported");
         return Undecodable;
     };
-    let plmn_id = decode_plmn_id(&nr_cgi_plmn);
-    let tac = (u32::from(tai_tac[0]) << 16) | (u32::from(tai_tac[1]) << 8) | u32::from(tai_tac[2]);
     log::info!(
-        "Decoded Initial UE Message: ran_ue_ngap_id={ran_ue_ngap_id}, nas_pdu_len={}, nci=0x{nr_cell_identity:x}, tac={tac}, cause={rrc_establishment_cause}",
+        "Decoded Initial UE Message: ran_ue_ngap_id={ran_ue_ngap_id}, nas_pdu_len={}, \
+         {user_location_info:x?}, cause={rrc_establishment_cause}",
         nas_pdu.len()
     );
     let error_indication = (!notify.is_empty()).then(|| {
@@ -2714,11 +2724,10 @@ pub fn decode_initial_ue_message_asn1(data: &[u8]) -> NasTransportDecode<Initial
         message: InitialUeMessageData {
             ran_ue_ngap_id,
             nas_pdu,
-            plmn_id,
-            nr_cell_identity,
-            tac,
+            user_location_info,
             rrc_establishment_cause,
             ue_context_request,
+            redcap_indication,
         },
         error_indication,
     }
@@ -8623,6 +8632,7 @@ pub(crate) mod tests {
             nr_cell_identity: 0x0_0000_0010,
             tai_plmn: [0x99, 0xf9, 0x07],
             tai_tac: [0x00, 0x00, 0x01],
+            nid: None,
         };
         for (amf, ran) in HO_IDS {
             for cause in ho_causes() {
@@ -8749,6 +8759,7 @@ pub(crate) mod tests {
                 nr_cell_identity: 1,
                 tai_plmn: [0x99, 0xf9, 0x07],
                 tai_tac: [0, 0, 1],
+                nid: None,
             },
         });
         assert!(matches!(
@@ -12995,6 +13006,7 @@ pub(crate) mod tests {
             nr_cell_identity: nci,
             tai_plmn: plmn,
             tai_tac: [(tac >> 16) as u8, (tac >> 8) as u8, tac as u8],
+            nid: None,
         }
     }
 
@@ -13171,20 +13183,10 @@ pub(crate) mod tests {
             else {
                 panic!("a clean decode of {data:02x?}");
             };
-            let HwUli::Nr {
-                nr_cgi_plmn,
-                nr_cell_identity,
-                tai_tac,
-                ..
-            } = &m.user_location_info;
             assert_eq!(message.ran_ue_ngap_id, m.ran_ue_ngap_id);
             assert_eq!(message.nas_pdu, m.nas_pdu);
-            assert_eq!(message.plmn_id, bcd_plmn(*nr_cgi_plmn));
-            assert_eq!(message.nr_cell_identity, *nr_cell_identity);
-            assert_eq!(
-                message.tac,
-                u32::from_be_bytes([0, tai_tac[0], tai_tac[1], tai_tac[2]])
-            );
+            assert_eq!(message.user_location_info, m.user_location_info);
+            assert!(!message.redcap_indication);
             assert_eq!(
                 message.rrc_establishment_cause,
                 rrc_value(m.rrc_establishment_cause)
@@ -13284,24 +13286,9 @@ pub(crate) mod tests {
             assert_eq!(message.amf_ue_ngap_id, m.amf_ue_ngap_id);
             assert_eq!(message.ran_ue_ngap_id, m.ran_ue_ngap_id);
             assert_eq!(message.nas_pdu, m.nas_pdu);
-            let HwUli::Nr {
-                nr_cgi_plmn,
-                nr_cell_identity,
-                tai_plmn,
-                tai_tac,
-            } = &m.user_location_info;
-            let Some(HwUli::Nr {
-                nr_cgi_plmn: got_cgi_plmn,
-                nr_cell_identity: got_nci,
-                tai_plmn: got_tai_plmn,
-                tai_tac: got_tac,
-            }) = message.user_location_info
-            else {
-                panic!("an NR location for {data:02x?}");
-            };
             assert_eq!(
-                (got_cgi_plmn, got_nci, got_tai_plmn, got_tac),
-                (*nr_cgi_plmn, *nr_cell_identity, *tai_plmn, *tai_tac)
+                message.user_location_info.as_ref(),
+                Some(&m.user_location_info)
             );
         }
         let base = &uplink_nas_corpus()[0];
@@ -13583,14 +13570,11 @@ pub(crate) mod tests {
             };
             assert_eq!(message.ran_ue_ngap_id, 1);
             assert_eq!(message.nas_pdu, [0x7e; 23], "the 23-octet NAS PDU survives");
+            // PLMN 999-70, TAC 1; nrCellIdentity is the 36 bits `00 00 00 01 0` on the wire.
             assert_eq!(
-                message.plmn_id,
-                PlmnId::new("999", "70"),
-                "NR-CGI PLMN 999-70"
+                message.user_location_info,
+                nas_uli([0x99, 0xF9, 0x07], 0x10, 1)
             );
-            // nrCellIdentity is the 36 bits `00 00 00 01 0` on the wire.
-            assert_eq!(message.nr_cell_identity, 0x10, "NCI 0x000000010");
-            assert_eq!(message.tac, 1, "TAC 1");
             assert_eq!(
                 message.rrc_establishment_cause,
                 ngap_gen::RRCEstablishmentCause::MO_SIGNALLING
@@ -13600,19 +13584,11 @@ pub(crate) mod tests {
         }
         let (without, with) = (&decoded[0], &decoded[1]);
         assert_eq!(
-            (
-                with.ran_ue_ngap_id,
-                &with.nas_pdu,
-                &with.plmn_id,
-                with.nr_cell_identity,
-                with.tac
-            ),
+            (with.ran_ue_ngap_id, &with.nas_pdu, &with.user_location_info),
             (
                 without.ran_ue_ngap_id,
                 &without.nas_pdu,
-                &without.plmn_id,
-                without.nr_cell_identity,
-                without.tac
+                &without.user_location_info
             ),
             "AllowedNSSAI does not shift the mandatory IEs"
         );
@@ -14991,6 +14967,7 @@ mod path_switch_tests {
                 nr_cell_identity: cell,
                 tai_plmn: [0x99, 0xF9, 0x07],
                 tai_tac: [0x00, 0x00, 0x07],
+                nid: None,
             },
             ue_security_capabilities: caps(),
             pdu_session_list: (1..=sessions)
