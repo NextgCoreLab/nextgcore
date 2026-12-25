@@ -668,17 +668,19 @@ fn nf_profile(nf_instance_id: &str, sbi_addr: &str, sbi_port: u16, scheme: &str)
         // token of its own.
         &["NEF", "AF"],
     );
-    nextgcore_sbi::nf_addressing::classify_profile_host(
-        json!({
-            "nfInstanceId": nf_instance_id,
-            "nfType": "UCMF",
-            "nfStatus": "REGISTERED",
-            "ipv4Addresses": [sbi_addr],
-            "nfServices": [uecm, provisioning],
-            "allowedNfTypes": ["AMF", "MME", "NEF", "AF", "SCP"],
-            "heartBeatTimer": 10,
-        }),
-        sbi_addr,
+    nextgcore_sbi::nf_profiles::visible_to_nwdaf(
+        nextgcore_sbi::nf_addressing::classify_profile_host(
+            json!({
+                "nfInstanceId": nf_instance_id,
+                "nfType": "UCMF",
+                "nfStatus": "REGISTERED",
+                "ipv4Addresses": [sbi_addr],
+                "nfServices": [uecm, provisioning],
+                "allowedNfTypes": ["AMF", "MME", "NEF", "AF", "SCP"],
+                "heartBeatTimer": 10,
+            }),
+            sbi_addr,
+        ),
     )
 }
 

@@ -12,7 +12,9 @@
 
 use super::*;
 use crate::sbi_offload::SbiOutcome;
-use crate::sbi_path::{AusfAuthResponse, AusfConfirmResponse, SbiError, SbiResult};
+use crate::sbi_path::{
+    AusfAuthentication, AusfConfirmResponse, EapSessionAnswer, SbiError, SbiResult,
+};
 
 /// How long the steps of a registration take together, from its REGISTRATION REQUEST. The
 /// UE gives up after T3510, 15 s (TS 24.501 §10.2): it is to get the reject before that.
@@ -45,6 +47,11 @@ pub(super) struct RegistrationProcedure {
     pub(super) request: Vec<u8>,
     /// The step whose answer the procedure waits for.
     pub(super) step: Option<u64>,
+    /// The UE gave its SUCI in this procedure, so the AUSF says who it is.
+    pub(super) by_suci: bool,
+    /// The EAP exchange that authenticates the UE. It ends with the procedure, so that a
+    /// message or an answer of an earlier one finds nothing.
+    pub(super) eap: Option<EapExchange>,
 }
 
 /// A step that has no answer yet ([`NgapServer::registration_steps`]).
@@ -62,6 +69,8 @@ pub(super) enum StepKind {
     Authentication,
     /// The AUSF's confirmation of RES*.
     Confirmation,
+    /// The AUSF's answer to an EAP-Response.
+    EapSession,
     /// What the UDM, the PCF and the NSACF do for the registration.
     Completion,
 }
@@ -80,6 +89,7 @@ impl std::fmt::Debug for StepAnswer {
             StepResult::Transfer(_) => StepKind::Transfer,
             StepResult::Authentication(_) => StepKind::Authentication,
             StepResult::Confirmation(_) => StepKind::Confirmation,
+            StepResult::EapSession(_) => StepKind::EapSession,
             StepResult::Completion(_) => StepKind::Completion,
         };
         f.debug_struct("StepAnswer")
@@ -93,8 +103,9 @@ impl std::fmt::Debug for StepAnswer {
 pub(super) enum StepResult {
     /// `None`: there is no context to go on with.
     Transfer(Option<Box<TransferredContext>>),
-    Authentication(SbiResult<AusfAuthResponse>),
+    Authentication(SbiResult<AusfAuthentication>),
     Confirmation(SbiResult<AusfConfirmResponse>),
+    EapSession(SbiResult<EapSessionAnswer>),
     Completion(Box<Completed>),
 }
 
@@ -191,6 +202,10 @@ impl NgapServer {
                     self.registration_offload.cancel_ue(step);
                     StepResult::Confirmation(Err(SbiError::Timeout))
                 }
+                StepKind::EapSession => {
+                    self.registration_offload.cancel_ue(step);
+                    StepResult::EapSession(Err(SbiError::Timeout))
+                }
                 StepKind::Completion => {
                     // One that has started keeps to its deadline itself. What it did is
                     // known when it answers.
@@ -281,6 +296,9 @@ impl NgapServer {
                     answer,
                 ))
                 .await
+            }
+            StepResult::EapSession(answer) => {
+                Box::pin(self.apply_eap_answer(association_id, ue, ran_ue_ngap_id, answer)).await
             }
             StepResult::Completion(done) => {
                 Box::pin(self.apply_completion(association_id, ue, ran_ue_ngap_id, *done)).await

@@ -44,7 +44,7 @@ pub(super) fn sent(posts: &Posts, path_end: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-async fn until(what: &str, done: impl Fn() -> bool) {
+pub(super) async fn until(what: &str, done: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !done() {
         assert!(std::time::Instant::now() < deadline, "never: {what}");

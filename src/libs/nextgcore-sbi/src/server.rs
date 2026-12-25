@@ -24,7 +24,7 @@ use tokio_rustls::TlsAcceptor;
 pub use crate::callback_auth::OAuth2CallbackExemption;
 use crate::conn_limits::{Activity, Admitted, ConnectionLimits, ConnectionTable};
 use crate::error::{SbiError, SbiResult};
-use crate::message::{SbiHttpMessage, SbiRequest, SbiResponse};
+use crate::message::{SbiHttpMessage, SbiRequest, SbiResponse, TlsExporterSecret};
 use crate::overload::OverloadReporter;
 use crate::tls;
 use crate::types::{NfType, UriScheme};
@@ -794,7 +794,7 @@ struct SbiService<H: SbiRequestHandler> {
     /// RFC 5705 TLS exporter secret extracted from the N32-c TLS connection
     /// once per connection (T1.5b). Shared across all multiplexed requests on
     /// the same HTTP/2 connection and threaded into each `SbiRequest`.
-    tls_exporter_secret: Option<Vec<u8>>,
+    tls_exporter_secret: Option<TlsExporterSecret>,
     /// Issue #186: NF Instance ID from the verified peer certificate's URI SAN,
     /// extracted once per connection alongside the exporter secret and threaded
     /// into every request multiplexed on it.
@@ -1256,7 +1256,7 @@ async fn convert_request(
     max_body_size: usize,
     raw_body: bool,
     body_timeout: Duration,
-    tls_exporter_secret: Option<Vec<u8>>,
+    tls_exporter_secret: Option<TlsExporterSecret>,
     peer_cert_nf_instance_id: Option<String>,
 ) -> Result<SbiRequest, ConvertRequestError> {
     let method = req.method().to_string();
@@ -1914,6 +1914,7 @@ impl SbiServer {
                                                         server_conn,
                                                         None,
                                                     )
+                                                    .map(TlsExporterSecret::new)
                                                     .map_err(|e| {
                                                         log::warn!(
                                                             "N32 master exporter failed on \

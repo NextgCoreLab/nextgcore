@@ -761,11 +761,10 @@ pub fn export_n32f_session_key<Data>(
 }
 
 /// Export the 64-octet N32 master key from an established N32-c TLS
-/// connection (TS 33.501 §13.2.4.4.1). This is the value SEPP deposits via
-/// `set_n32c_tls_exporter_secret` and feeds, as the HKDF PRK, into the
-/// N32-KDF that derives the four N32-f session keys + IV salts. Both N32-c
-/// endpoints export an identical master, so both derive identical key
-/// material. This is what the `client.rs`/`server.rs` exporter glue calls.
+/// connection (TS 33.501 §13.2.4.4.1). This is the value a SEPP feeds, as the
+/// HKDF PRK, into the N32-KDF that derives the four N32-f session keys + IV
+/// salts. Both N32-c endpoints export an identical master, so both derive
+/// identical key material. This is what the `client.rs`/`server.rs` exporter glue calls.
 pub fn export_n32_master_key<Data>(
     conn: &rustls::ConnectionCommon<Data>,
     context: Option<&[u8]>,

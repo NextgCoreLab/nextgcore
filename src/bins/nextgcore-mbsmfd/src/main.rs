@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod amf_events; // #3119: NG-RAN events and transport requests from the AMF
 mod context;
 mod lane; // #1854: one ContextCreate/ContextDelete at a time per (AMF, TMGI)
 mod n2_mbs_transfer; // #417: the N2 MBS SM transfers, on the generated NGAP codec
@@ -1495,9 +1496,9 @@ fn forget_abandoned_amf_notify_token(c: &AmfMbsContext) {
 /// MB-SMF minted for a ContextCreate and has not forgotten (404 otherwise, which
 /// the AMF treats as gone). `mbsSessionId` is required. A `releasedInd` means the
 /// AMF released the context itself, so its record is dropped and the session's
-/// release will not delete it again. Answered 204: these notifications carry no
-/// Broadcast Session Transport Request Transfer, the only content that needs a
-/// 200 with a response (step 2a).
+/// release will not delete it again. Answered 204, or 200 with the answers to the
+/// Broadcast Session Transport Request Transfers it carries (step 2a). See
+/// [`amf_events`].
 async fn handle_amf_context_status_notify(token: &str, request: &SbiRequest) -> SbiResponse {
     let ctx = mbsmf_self();
     let Some(session_id) = ctx.read().ok().and_then(|c| c.amf_notify_session(token)) else {
@@ -1532,14 +1533,30 @@ async fn handle_amf_context_status_notify(token: &str, request: &SbiRequest) -> 
         body.get("operationEvents")
             .map_or(0, |e| e.as_array().map_or(0, Vec::len)),
     );
+    let session = ctx
+        .read()
+        .ok()
+        .and_then(|c| c.session_find_by_id(session_id));
+    let (answers, parts) = match amf_events::transport_answers(&body, request, session.as_ref()) {
+        Ok(found) => found,
+        Err(refused) => return *refused,
+    };
+    let nodes = amf_events::nodes_without_session(session_id, &body);
     if body.get("releasedInd").and_then(serde_json::Value::as_bool) == Some(true) {
         let dropped = ctx.read().is_ok_and(|c| c.drop_amf_context_by_token(token));
         log::warn!(
             "MBS session {session_id}: the AMF released its broadcast MBS context \
              (record dropped: {dropped}); the RAN no longer has this session"
         );
+    } else if !nodes.is_empty() {
+        // After the 204 (TS 23.527 §8.3.2.3 steps 4 to 6).
+        spawn_detached(amf_events::start_session_at(token.to_string(), nodes));
     }
-    SbiResponse::with_status(204)
+    if answers.is_empty() {
+        SbiResponse::with_status(204)
+    } else {
+        amf_events::transport_response(&body, answers, parts)
+    }
 }
 
 /// #1796: the AMF sends its ContextStatusNotify to the `notifyUri` this MB-SMF
@@ -3360,17 +3377,19 @@ fn build_mbsmf_nf_profile(
         }
     }
 
-    nextgcore_sbi::nf_addressing::classify_profile_host(
-        serde_json::json!({
-            "nfInstanceId": nf_instance_id,
-            "nfType": "MB_SMF",
-            "nfStatus": "REGISTERED",
-            "ipv4Addresses": [sbi_addr],
-            "nfServices": services,
-            "allowedNfTypes": nf_allowed,
-            "heartBeatTimer": 10
-        }),
-        sbi_addr,
+    nextgcore_sbi::nf_profiles::visible_to_nwdaf(
+        nextgcore_sbi::nf_addressing::classify_profile_host(
+            serde_json::json!({
+                "nfInstanceId": nf_instance_id,
+                "nfType": "MB_SMF",
+                "nfStatus": "REGISTERED",
+                "ipv4Addresses": [sbi_addr],
+                "nfServices": services,
+                "allowedNfTypes": nf_allowed,
+                "heartBeatTimer": 10
+            }),
+            sbi_addr,
+        ),
     )
 }
 

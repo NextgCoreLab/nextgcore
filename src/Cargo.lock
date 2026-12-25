@@ -2418,6 +2418,7 @@ dependencies = [
  "log",
  "mongodb",
  "nextgcore-app",
+ "nextgcore-ausfd",
  "nextgcore-core",
  "nextgcore-crypt",
  "nextgcore-demo",

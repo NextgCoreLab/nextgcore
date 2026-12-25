@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # The run of verify-n32, called by k8s/demo-check.sh with NAMESPACE, VERIFY_CASE and OUT
-# set. VERIFY_CASE is a case of cases.txt, or `all`.
+# set. VERIFY_CASE is a case of cases.txt; `tls`, every case but prins; or `all`, which is
+# a run of `tls` and then, with new pods in PRINS mode, one of `prins`.
 #
 #   1. makes the certificates (pki.sh, on this host, in a directory that is removed at
 #      the end), one Secret per pod;
 #   2. starts the home SEPP with the home NFs, then the visited SEPP, whose N32-c
-#      handshake must end in TLS mode, then the pod n32-peer;
-#   3. sends the requests of the case from n32-peer. After each one it sends the visited
-#      SEPP's own subscription, which must be accepted, and compares what was seen
+#      handshake must end in the mode of the case, then the pod n32-peer;
+#   3. sends the requests of the case from n32-peer. After each one it sends a
+#      subscription, which must be accepted, and compares what was seen
 #      (seen.py) with cases.txt. What the home NFs got is counted between the two, so a
 #      refused request that reached one of them shows. A request that does not give what
 #      it must does not stop the others;
@@ -15,7 +16,8 @@
 #      container restarted.
 #
 # Everything goes through kubectl inside the namespace: no port-forward, nothing
-# published. Captures under $OUT/scenario/; no key and no token is among them.
+# published. Captures under $OUT/scenario/, of `all` under $OUT/tls/scenario/ and
+# $OUT/prins/scenario/; no key and no token is among them.
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
@@ -33,8 +35,11 @@ die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
 
 rows() { grep -vE '^(#|$)' "${here}/cases.txt"; }
 cases="$(rows | awk '!seen[$2]++ {print $2}' | xargs)"
-[[ "${CASE}" == all || " ${cases} " == *" ${CASE} "* ]] || die "no case '${CASE}': all ${cases}"
-mkdir -p "${S}" || die "cannot write ${S}"
+[[ "${CASE}" == all || "${CASE}" == tls || " ${cases} " == *" ${CASE} "* ]] || die "no case '${CASE}': all tls ${cases}"
+# The mode, and what is sent after each request: TO and CERT of cases.txt.
+mode=TLS after=(home visited)
+[[ "${CASE}" != prins ]] || mode=PRINS after=(sepps nf)
+runs() { [[ "${CASE}" == "$1" || "${CASE}" == tls && "$1" != prins ]]; } # CASE
 
 wait_for() { # SECS CMD...: until CMD succeeds
   local end=$(($(date +%s) + $1)); shift
@@ -50,6 +55,23 @@ start() {
 log_of() { "${K[@]}" logs "deploy/$1" -c "$2"; } # DEPLOYMENT CONTAINER
 logged() { log_of "$1" "$2" 2>/dev/null | grep -qF -- "$3"; }
 
+if [[ "${CASE}" == all ]]; then
+  failed=""
+  VERIFY_CASE=tls OUT="${OUT}/tls" "${here}/scenario.sh" || failed+=" tls"
+  # shellcheck disable=SC2329  # called by wait_for
+  gone() { [[ -z "$("${K[@]}" get pods -l 'app.kubernetes.io/name in (sepp-home,sepp-visited,n32-peer)' -o name || echo unknown)" ]]; }
+  for d in sepp-home sepp-visited n32-peer; do
+    "${K[@]}" scale "deployment/${d}" --replicas=0 >/dev/null || die "cannot stop ${d}"
+    "${K[@]}" delete secret "${d}-pki" --ignore-not-found >/dev/null || die "cannot delete Secret ${d}-pki"
+  done
+  wait_for 120 gone || die "the pods of the first run did not end"
+  VERIFY_CASE=prins OUT="${OUT}/prins" "${here}/scenario.sh" || failed+=" prins"
+  [[ -z "${failed}" ]] || die "of tls and prins:${failed}"
+  say "PASS: tls and prins"
+  exit 0
+fi
+mkdir -p "${S}" || die "cannot write ${S}"
+
 # --- 1. the certificates -----------------------------------------------------------------
 P="$(mktemp -d)" || die "no temporary directory"
 trap 'rm -rf "${P}"' EXIT
@@ -61,16 +83,26 @@ done
 rm -rf "${P}/pki"
 
 # --- 2. the SEPPs -------------------------------------------------------------------------
+# prins DEPLOYMENT PEER: PRINS, and nothing else, with that peer (--peer-security).
+prins() {
+  local at='{"op": "add", "path": "/spec/template/spec/containers/0/args/-", "value":'
+  "${K[@]}" patch "deployment/$1" --type=json -p "[${at} \"--prins\"}, ${at} \"--peer-security\"}, ${at} \"$2=prins\"}]" \
+    >/dev/null || die "cannot set $1 to PRINS mode"
+}
+if [[ "${mode}" == PRINS ]]; then
+  prins sepp-home "sepp.${VISITED_NET}"
+  prins sepp-visited "sepp.${HOME_NET}"
+fi
 start sepp-home
 wait_for 60 logged sepp-home target '[target] listening' || die "the target NF does not listen"
 # After the home SEPP: seppd dials a --peer-sepp once, at its start.
 start sepp-visited
-wait_for 60 logged sepp-visited sepp "[sepp.${HOME_NET}] N32-c handshake complete: TLS" || {
+wait_for 60 logged sepp-visited sepp "[sepp.${HOME_NET}] N32-c handshake complete: ${mode}" || {
   log_of sepp-visited sepp >"${S}/sepp-visited.log" 2>&1
-  die "the N32-c handshake did not complete in TLS mode (scenario/sepp-visited.log)"
+  die "the N32-c handshake did not complete in ${mode} mode (scenario/sepp-visited.log)"
 }
 start n32-peer
-say "the SEPPs have a context in TLS mode"
+say "the SEPPs have a context in ${mode} mode"
 
 # --- 3. the requests ------------------------------------------------------------------------
 # send NAME TO CERT PATH [CURL ARGUMENT]...: the answer with its headers, then curl's own
@@ -94,7 +126,7 @@ subscribe() {
   # What the visited SEPP adds, if the request does not go through it.
   [[ "${to}" != home ]] || set -- -H "Via: 2.0 SEPP-sepp.${VISITED_NET}" "$@"
   echo "${uri}" >"${S}/${name}.sent"
-  printf '{"nfStatusNotificationUri": "%s"}' "${uri}" \
+  printf '{"nfStatusNotificationUri":%s"%s"}' "${space}" "${uri}" \
     | send "${name}" "${to}" "${cert}" "${SUBSCRIPTIONS}" -H "3gpp-Sbi-Target-apiRoot: https://${nf}" "${JSON[@]}" "$@"
 }
 # handshake NAME TO CERT SENDER MCC MNC: an N32-c capability exchange.
@@ -103,9 +135,11 @@ handshake() {
     | send "$1" "$2" "$3" /n32c-handshake/v1/exchange-capability "${JSON[@]}"
 }
 hash_of() { echo "sha256=$(openssl dgst -sha256 -r "$1" | cut -d' ' -f1)"; }
+# A SEPP in PRINS mode writes the JSON of a body anew, without spaces, and a new boundary.
+[[ "${mode}" == PRINS ]] && space="" || space=" "
 NRF="nrf.${HOME_NET}:7443" UDM="udm.${HOME_NET}:7444"
 request() { # NAME TO CERT
-  case "$1" in
+  case "${1#prins-}" in
     get)
       send "$@" '/nnrf-disc/v1/nf-instances?target-nf-type=AMF&requester-nf-type=SMF&supi=imsi-001010000000001' \
         -H "3gpp-Sbi-Target-apiRoot: https://${NRF}" </dev/null ;;
@@ -114,19 +148,25 @@ request() { # NAME TO CERT
     origin-plmn) subscribe "$@" "${NRF}" -H '3gpp-Sbi-Originating-Network-Id: 002-02' ;;
     handshake-name) handshake "$@" "sepp.${VISITED_NET}" 002 02 ;;
     handshake-plmn) handshake "$@" "sepp.${OTHER_NET}" 001 01 ;;
+    tls-offer) handshake "$@" "sepp.${VISITED_NET}" 001 01 ;;
     redirect-*)
       subscribe "$@" "${UDM}"
-      printf '{"nfStatusNotificationUri": "%s"}' "$(cat "${S}/$1.sent")" >"${P}/body"
+      printf '{"nfStatusNotificationUri":%s"%s"}' "${space}" "$(cat "${S}/$1.sent")" >"${P}/body"
       hash_of "${P}/body" >"${S}/$1.sent" ;;
     multipart)
-      # A JSON part and an N1 part with every byte value, line ends among them.
+      # A JSON part, with an object without attributes, and an N1 part with every byte
+      # value, line ends among them.
       python3 -c '
 import sys
-part = b"--n32\r\nContent-Type: %s\r\n%s\r\n%s\r\n"
-sys.stdout.buffer.write(part % (b"application/json", b"", b"{\"n1SmMsg\": {\"contentId\": \"n1\"}}")
-                        + part % (b"application/vnd.3gpp.5gnas", b"Content-Id: n1\r\n", bytes(range(256)) * 8) + b"--n32--\r\n")
-' >"${P}/body" || die "cannot make the multipart body"
-      hash_of "${P}/body" >"${S}/$1.sent"
+space = sys.argv[1].encode()
+part = b"--n32\r\n%sContent-Type: %s\r\n\r\n%s\r\n"
+json = b"{\"empty\":%s{},%s\"n1SmMsg\":%s{\"contentId\":%s\"n1\"}}" % ((space,) * 4)
+sys.stdout.buffer.write(part % (b"", b"application/json", json)
+                        + part % (b"Content-Id: n1\r\n", b"application/vnd.3gpp.5gnas", bytes(range(256)) * 8) + b"--n32--\r\n")
+' "${space}" >"${P}/body" || die "cannot make the multipart body"
+      if [[ "${mode}" == TLS ]]; then hash_of "${P}/body"; else
+        python3 -c 'import hashlib, sys; print("parts=" + hashlib.sha256(sys.stdin.buffer.read().replace(b"--n32", b"")).hexdigest())' <"${P}/body"
+      fi >"${S}/$1.sent"
       send "$@" /nudm-uecm/v1/verify -H "3gpp-Sbi-Target-apiRoot: https://${UDM}" \
         -H 'Content-Type: multipart/related; boundary=n32' --data-binary @- <"${P}/body" ;;
     *) die "cases.txt: no request '$1'" ;;
@@ -165,11 +205,11 @@ mark
 : >"${S}/results.txt"
 failed="" total=0
 while read -r -u 3 name case to cert want; do
-  [[ "${CASE}" == all || "${CASE}" == "${case}" ]] || continue
+  runs "${case}" || continue
   want="$(tr -s ' ' <<<"${want}")"
   why="$(cut -d' ' -f7- <<<"${want}")"
   request "${name}" "${to}" "${cert}"
-  subscribe "${name}.after" home visited "${NRF}"
+  subscribe "${name}.after" "${after[@]}" "${NRF}"
   wait_for 30 look "${name}" "${why}" && got="$(cat "${S}/${name}.seen")" || got="the home NRF did not log the subscription after it"
   mark
   total=$((total + 1)) verdict=PASS
@@ -178,7 +218,7 @@ while read -r -u 3 name case to cert want; do
 done 3< <(rows)
 ((total > 0)) || die "cases.txt has no request"
 for c in ${cases}; do
-  [[ "${CASE}" == all || "${CASE}" == "${c}" ]] || continue
+  runs "${c}" || continue
   if [[ " ${failed} " == *" ${c} "* ]]; then say "case ${c}: FAIL"; else say "case ${c}: PASS"; fi
 done
 

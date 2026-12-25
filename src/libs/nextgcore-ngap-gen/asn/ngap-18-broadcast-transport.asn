@@ -1,0 +1,57 @@
+-- The transfers of the Broadcast Session Transport procedure, which Release 18
+-- added to NGAP-IEs. See PROVENANCE.md.
+
+NGAP-Broadcast-Transport-IEs {
+itu-t (0) identified-organization (4) etsi (0) mobileDomain (0)
+ngran-Access (22) modules (3) ngap (1) version1 (1) ngap-IEs (2) broadcastTransport (1) }
+
+DEFINITIONS AUTOMATIC TAGS ::=
+
+BEGIN
+
+IMPORTS
+
+	Cause,
+	CriticalityDiagnostics,
+	MBS-SessionID,
+	MBS-SessionTNLInfoNGRAN
+FROM NGAP-IEs
+
+	ProtocolExtensionContainer{},
+	NGAP-PROTOCOL-EXTENSION
+FROM NGAP-Containers;
+
+BroadcastTransportFailureTransfer ::= SEQUENCE {
+	mBS-SessionID				MBS-SessionID,
+	cause						Cause,
+	criticalityDiagnostics		CriticalityDiagnostics		OPTIONAL,
+	iE-Extensions		ProtocolExtensionContainer { {BroadcastTransportFailureTransfer-ExtIEs} }	OPTIONAL,
+	...
+}
+
+BroadcastTransportFailureTransfer-ExtIEs NGAP-PROTOCOL-EXTENSION ::= {
+	...
+}
+
+BroadcastTransportRequestTransfer ::= SEQUENCE {
+	mBS-SessionID				MBS-SessionID,
+	mBS-SessionTNLInfoNGRAN		MBS-SessionTNLInfoNGRAN,
+	iE-Extensions		ProtocolExtensionContainer { {BroadcastTransportRequestTransfer-ExtIEs} }	OPTIONAL,
+	...
+}
+
+BroadcastTransportRequestTransfer-ExtIEs NGAP-PROTOCOL-EXTENSION ::= {
+	...
+}
+
+BroadcastTransportResponseTransfer ::= SEQUENCE {
+	mBS-SessionID				MBS-SessionID,
+	iE-Extensions		ProtocolExtensionContainer { {BroadcastTransportResponseTransfer-ExtIEs} }	OPTIONAL,
+	...
+}
+
+BroadcastTransportResponseTransfer-ExtIEs NGAP-PROTOCOL-EXTENSION ::= {
+	...
+}
+
+END

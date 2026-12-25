@@ -17,10 +17,8 @@ use nextgcore_nrfd::nnrf_handler::{
 use nextgcore_nrfd::token_refusal_log::{InstanceIdProof, RefusedRequest, TokenRefusalLog};
 use nextgcore_nrfd::{
     apply_json_patch, discover_profiles, json_merge_patch, nf_manager, nrf_context_final,
-    nrf_context_init, nrf_nnrf_nfm_send_nf_profile_changed_notify_all_async,
-    nrf_nnrf_nfm_send_nf_status_notify_all_async, nrf_sbi_close, nrf_sbi_open, timer_manager,
-    ChangeItem, DiscoveryQuery, NfProfile, NotificationEventType, NrfSmContext, PatchError,
-    SbiServerConfig,
+    nrf_context_init, nrf_sbi_close, nrf_sbi_open, timer_manager, DiscoveryQuery, NfProfile,
+    NrfSmContext, PatchError, SbiServerConfig,
 };
 // The canonical TS 29.571 `DateTime` conversion. nrfd's own copies of these two
 // were the ones this module was derived from; see the note where they used to live.
@@ -777,8 +775,8 @@ impl NrfPolicy {
 
 /// #1719 (R19): strip from each of `profiles` (at startup, every profile restored
 /// from the state file) each NF Set `policy` does not allow it, and store the
-/// result. Returns each changed profile with its change items, for the
-/// NF_PROFILE_CHANGED notification.
+/// result. The subscribers to each changed profile are told NF_PROFILE_CHANGED (TS
+/// 29.510 §5.2.2.6).
 ///
 /// Stripping, not deregistering, is the spec-safe choice: the issue's option 1
 /// allows "refuses or strips", and the NF keeps serving its services, which are
@@ -787,98 +785,51 @@ impl NrfPolicy {
 /// be refused 403, so it would leave service altogether. A stripped NF that
 /// re-sends the claim on a later NFRegister or NFUpdate is refused as any other
 /// registrant is.
-fn strip_unallowed_restored_nf_sets(
-    policy: &NrfPolicy,
-    profiles: Vec<NfProfile>,
-) -> Vec<(NfProfile, Vec<ChangeItem>)> {
-    let manager = nf_manager();
-    let mut changed = Vec::new();
-    for profile in profiles {
-        let pre = profile.to_json();
-        let refused: Vec<String> = policy
-            .unallowed_nf_sets(
-                nf_set_ids_of(&pre),
-                &profile.nf_type,
-                &profile.nf_instance_id,
-            )
-            .into_iter()
-            .map(String::from)
-            .collect();
-        if refused.is_empty() {
-            continue;
-        }
-        let kept: Vec<serde_json::Value> = pre
-            .get("nfSetIdList")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter(|v| v.as_str().is_none_or(|s| !refused.iter().any(|r| r == s)))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut post = pre.clone();
-        let patch = if kept.is_empty() {
-            if let Some(obj) = post.as_object_mut() {
-                obj.remove("nfSetIdList");
-            }
-            serde_json::json!([{"op": "remove", "path": "/nfSetIdList"}])
-        } else {
-            post["nfSetIdList"] = serde_json::Value::Array(kept.clone());
-            serde_json::json!([{"op": "replace", "path": "/nfSetIdList", "value": kept}])
-        };
-        let updated = match NfProfile::from_json(&post) {
-            Ok(p) => p,
-            Err(missing) => {
-                log::error!(
-                    "nrfd-1719: restored NF instance {} no longer parses after stripping \
-                     NF Set(s) {refused:?} (missing {missing:?}); left unchanged",
-                    profile.nf_instance_id
-                );
-                continue;
-            }
-        };
-        if let Err(e) = manager.register(updated.clone()) {
-            log::error!(
-                "nrfd-1719: cannot store restored NF instance {} without NF Set(s) \
-                 {refused:?}: {e}",
-                profile.nf_instance_id
-            );
-            continue;
-        }
-        log::warn!(
-            "nrfd-1719: restored NF instance {} ({}) claimed NF Set(s) {refused:?} that \
-             nrf.nf_set_allowlist does not allow for it; the claim is removed from its \
-             profile, and an NFRegister or NFUpdate re-adding it is refused 403",
-            profile.nf_instance_id,
-            profile.nf_type
-        );
-        let changes = compute_profile_changes(&pre, &post, &patch, true);
-        changed.push((updated, changes));
+fn enforce_nf_set_allowlist_at_restore(policy: &NrfPolicy, restored: Vec<NfProfile>) {
+    for profile in restored {
+        let id = profile.nf_instance_id.as_str();
+        let _ = change_registry(id, HeartbeatTimer::Kept, |stored| {
+            let stripped = stored.and_then(|p| without_unallowed_nf_sets(policy, p));
+            stripped.map(Some).ok_or(())
+        });
     }
-    changed
 }
 
-/// #1719 (R19): what `main` does with the profiles the state file restored, once
-/// the allowlist is known: strip each set it may not claim
-/// ([`strip_unallowed_restored_nf_sets`]) and tell the subscribers to each changed
-/// profile NF_PROFILE_CHANGED with its change items (TS 29.510 §5.2.2.6). One
-/// function rather than a loop in `main`, so the notification is tested
-/// (#1822 item 4).
-fn enforce_nf_set_allowlist_at_restore(policy: &NrfPolicy, restored: Vec<NfProfile>) {
-    for (profile, changes) in strip_unallowed_restored_nf_sets(policy, restored) {
-        let server_uri = nrf_self_uri().to_string();
-        tokio::spawn(async move {
-            if let Err(e) = nrf_nnrf_nfm_send_nf_profile_changed_notify_all_async(
-                &profile,
-                &server_uri,
-                changes,
-            )
-            .await
-            {
-                log::error!("Failed to send NF_PROFILE_CHANGED (nf_set_allowlist): {e}");
-            }
-        });
+/// `profile` without the NF Sets `policy` does not allow it; `None` when it claims none
+/// of those.
+fn without_unallowed_nf_sets(policy: &NrfPolicy, profile: &NfProfile) -> Option<NfProfile> {
+    let id = profile.nf_instance_id.as_str();
+    let mut doc = profile.to_json();
+    let refused: Vec<String> = policy
+        .unallowed_nf_sets(nf_set_ids_of(&doc), &profile.nf_type, id)
+        .into_iter()
+        .map(String::from)
+        .collect();
+    if refused.is_empty() {
+        return None;
+    }
+    let sets = doc.get_mut("nfSetIdList")?.as_array_mut()?;
+    sets.retain(|v| v.as_str().is_none_or(|s| !refused.iter().any(|r| r == s)));
+    if sets.is_empty() {
+        doc.as_object_mut()?.remove("nfSetIdList");
+    }
+    match NfProfile::from_json(&doc) {
+        Ok(stripped) => {
+            log::warn!(
+                "nrfd-1719: restored NF instance {id} ({}) claimed NF Set(s) {refused:?} that \
+                 nrf.nf_set_allowlist does not allow for it; the claim is removed from its \
+                 profile, and an NFRegister or NFUpdate re-adding it is refused 403",
+                profile.nf_type
+            );
+            Some(stripped)
+        }
+        Err(missing) => {
+            log::error!(
+                "nrfd-1719: restored NF instance {id} no longer parses after stripping \
+                 NF Set(s) {refused:?} (missing {missing:?}); left unchanged"
+            );
+            None
+        }
     }
 }
 
@@ -1515,37 +1466,17 @@ fn self_entry_test_lock() -> &'static tokio::sync::Mutex<()> {
 /// The subscriptions restored from the same state file are already in the
 /// registry when `main` calls this.
 fn drop_restored_self_entry() -> bool {
-    let Some(profile) = nf_manager().get(nrf_instance_id()) else {
-        return false;
-    };
-    match nf_manager().deregister(nrf_instance_id()) {
-        Ok(_) => {
-            log::info!(
-                "nrfd-187: removed the NRF's own entry {} restored from the state file; \
-                 this configuration does not register the NRF in its own registry",
-                nrf_instance_id()
-            );
-            let server_uri = nrf_self_uri().to_string();
-            tokio::spawn(async move {
-                if let Err(e) = nrf_nnrf_nfm_send_nf_status_notify_all_async(
-                    NotificationEventType::NfDeregistered,
-                    &profile,
-                    &server_uri,
-                )
-                .await
-                {
-                    log::error!(
-                        "Failed to send NF_DEREGISTERED for the NRF's dropped own entry: {e}"
-                    );
-                }
-            });
-            true
-        }
-        Err(e) => {
-            log::warn!("nrfd-187: could not remove the restored NRF entry: {e}");
-            false
-        }
+    let Ok((before, _)) = change_registry(nrf_instance_id(), HeartbeatTimer::Kept, |_| {
+        Ok::<_, std::convert::Infallible>(None)
+    });
+    if before.is_some() {
+        log::info!(
+            "nrfd-187: removed the NRF's own entry {} restored from the state file; \
+             this configuration does not register the NRF in its own registry",
+            nrf_instance_id()
+        );
     }
+    before.is_some()
 }
 
 fn register_self_with_own_registry() {
@@ -1814,6 +1745,46 @@ fn disarm_heartbeat_timer(nf_instance_id: &str) {
             timer_manager().delete_timer(old_id);
         }
     }
+}
+
+/// What a change of the registry does to the no-heartbeat timer of the NF. Removing
+/// the NF ends it.
+#[derive(Clone, Copy)]
+enum HeartbeatTimer {
+    /// The NF showed that it lives: it has two intervals to do so again.
+    SignOfLife,
+    /// It was suspended for silence: it has one interval before it is deregistered.
+    Grace,
+    /// Not touched.
+    Kept,
+}
+
+/// Change the profile of an NF as one step, with its timer, and tell the subscribers.
+/// `make` gets the stored profile and returns the new one, `None` to remove the NF, or
+/// an error to leave everything as it is. Returns the profile before and after.
+fn change_registry<E>(
+    nf_instance_id: &str,
+    timer: HeartbeatTimer,
+    make: impl FnOnce(Option<&NfProfile>) -> Result<Option<NfProfile>, E>,
+) -> Result<(Option<NfProfile>, Option<NfProfile>), E> {
+    nf_manager().change(nf_instance_id, make, |before, after| {
+        let intervals = match timer {
+            HeartbeatTimer::SignOfLife => 2,
+            HeartbeatTimer::Grace => 1,
+            HeartbeatTimer::Kept => 0,
+        };
+        match after {
+            Some(profile) if intervals > 0 => {
+                let interval = u64::from(profile.heartbeat_timer.unwrap_or(10));
+                arm_heartbeat_timer(nf_instance_id, Duration::from_secs(intervals * interval));
+            }
+            Some(_) => {}
+            None => disarm_heartbeat_timer(nf_instance_id),
+        }
+        if before != after {
+            nextgcore_nrfd::notify::status_changed(before, after, nrf_self_uri());
+        }
+    })
 }
 
 #[tokio::main]
@@ -2645,19 +2616,6 @@ async fn nrf_sbi_request_handler(mut request: SbiRequest) -> SbiResponse {
     response
 }
 
-/// The `NotificationEventType` a `PUT /nf-instances/{id}` must be notified as.
-///
-/// TS 29.510 §5.2.2.3.1A / §5.2.2.3.2: a first registration is `NF_REGISTERED`;
-/// a complete replacement of a profile that already exists is
-/// `NF_PROFILE_CHANGED`.
-fn registration_notification_event(is_new: bool) -> NotificationEventType {
-    if is_new {
-        NotificationEventType::NfRegistered
-    } else {
-        NotificationEventType::NfProfileChanged
-    }
-}
-
 /// Handle NF Register request
 /// R32 on #1957: 400 with `invalidParams` for a profile whose range patterns
 /// are over this NRF's caps (TS 29.500 §5.2.7.2), before anything is stored.
@@ -2804,68 +2762,29 @@ async fn handle_nf_register(nf_instance_id: &str, request: &SbiRequest) -> SbiRe
     let mut nf_profile = nf_profile;
     nf_profile.set_heartbeat_timer(hb);
 
-    let nf_type = nf_profile.nf_type.clone();
-    let manager = nf_manager();
-    // 201 Created on first registration, 200 OK on profile replacement
-    // (TS 29.510 PUT response codes).
-    let is_new = manager.get(nf_instance_id).is_none();
+    // A PUT on a registered NF replaces its profile: subscribers are told of a change,
+    // and of a registration only for a new one (TS 29.510 §5.2.2.3.1A).
+    let Ok((before, _)) = change_registry(nf_instance_id, HeartbeatTimer::SignOfLife, |_| {
+        Ok::<_, std::convert::Infallible>(Some(nf_profile.clone()))
+    });
+    log::info!(
+        "NF {nf_instance_id} ({}) registered (heartbeat every {hb}s)",
+        nf_profile.nf_type
+    );
 
-    match manager.register(nf_profile.clone()) {
-        Ok(_) => {
-            log::info!("NF {nf_instance_id} ({nf_type}) registered successfully");
-
-            // Arm the no-heartbeat supervision timer from the negotiated value:
-            // 2x the interval as tolerance before declaring a missed heartbeat.
-            let expiry_secs = (hb as u64) * 2;
-            arm_heartbeat_timer(nf_instance_id, Duration::from_secs(expiry_secs));
-            log::info!(
-                "Heartbeat timer started for NF {nf_instance_id} ({expiry_secs} seconds, 2x {hb}s interval)"
-            );
-
-            // Send NF status notifications to all matching subscribers.
-            //
-            // TS 29.510 §5.2.2.3.1A: a PUT that COMPLETELY REPLACES an existing
-            // profile is a change, not an appearance, and must be notified as
-            // NF_PROFILE_CHANGED. Emitting NF_REGISTERED for a replacement tells
-            // every subscriber a producer just appeared that has in fact been
-            // registered all along — which is what a consumer's
-            // "new NF available" handling keys on.
-            let event = registration_notification_event(is_new);
-            let notify_profile = nf_profile.clone();
-            let server_uri = nrf_self_uri().to_string();
-            tokio::spawn(async move {
-                if let Err(e) = nrf_nnrf_nfm_send_nf_status_notify_all_async(
-                    event,
-                    &notify_profile,
-                    &server_uri,
-                )
-                .await
-                {
-                    log::error!("Failed to send {} notifications: {e}", event.as_str());
-                }
-            });
-
-            // 201 Created (Location header mandatory) or 200 OK, both with the
-            // full stored NF profile.
-            let status = if is_new { 201 } else { 200 };
-            let response = SbiResponse::with_status(status);
-            let response = if is_new {
-                response.with_header(
-                    "Location",
-                    format!("/nnrf-nfm/v1/nf-instances/{nf_instance_id}"),
-                )
-            } else {
-                response
-            };
-            response
-                .with_json_body(&nf_profile.to_json())
-                .unwrap_or_else(|_| SbiResponse::with_status(status))
-        }
-        Err(e) => {
-            log::error!("Failed to register NF {nf_instance_id}: {e}");
-            send_error(500, "Internal Server Error", &e, Some("SYSTEM_FAILURE"))
-        }
-    }
+    // 201 Created (Location header mandatory) or, for a replacement, 200 OK, both with
+    // the full stored NF profile.
+    let response = match before {
+        None => SbiResponse::with_status(201).with_header(
+            "Location",
+            format!("/nnrf-nfm/v1/nf-instances/{nf_instance_id}"),
+        ),
+        Some(_) => SbiResponse::with_status(200),
+    };
+    let status = response.status;
+    response
+        .with_json_body(&nf_profile.to_json())
+        .unwrap_or_else(|_| SbiResponse::with_status(status))
 }
 
 /// Handle NF Profile Retrieval request
@@ -2913,128 +2832,30 @@ async fn handle_nf_deregister(nf_instance_id: &str, request: &SbiRequest) -> Sbi
         return refused;
     }
 
-    let manager = nf_manager();
-
-    // Fetch the profile before deregistering so we can notify subscribers
-    let profile_for_notify = manager.get(nf_instance_id);
-    if let Some(refused) = profile_for_notify.as_ref().and_then(|p| {
-        registrant.bind_nf_type(
+    let removed = change_registry(nf_instance_id, HeartbeatTimer::Kept, |stored| {
+        let Some(profile) = stored else {
+            return Err(Box::new(send_not_found(
+                &format!("NF instance {nf_instance_id} not found"),
+                Some("NF_NOT_FOUND"),
+            )));
+        };
+        let refused = registrant.bind_nf_type(
             "NFDeregister",
             nf_instance_id,
-            &p.nf_type,
+            &profile.nf_type,
             registrant_nf_types_required(nrf_policy()),
-        )
-    }) {
-        return refused;
-    }
-
-    match manager.deregister(nf_instance_id) {
+        );
+        match refused {
+            Some(refused) => Err(Box::new(refused)),
+            None => Ok(None),
+        }
+    });
+    match removed {
         Ok(_) => {
             log::info!("NF {nf_instance_id} deregistered successfully");
-            disarm_heartbeat_timer(nf_instance_id);
-
-            // Send NF_DEREGISTERED notifications to matching subscribers
-            if let Some(profile) = profile_for_notify {
-                let server_uri = nrf_self_uri().to_string();
-                tokio::spawn(async move {
-                    if let Err(e) = nrf_nnrf_nfm_send_nf_status_notify_all_async(
-                        NotificationEventType::NfDeregistered,
-                        &profile,
-                        &server_uri,
-                    )
-                    .await
-                    {
-                        log::error!("Failed to send NF_DEREGISTERED notifications: {e}");
-                    }
-                });
-            }
-
             SbiResponse::with_status(204) // No Content
         }
-        Err(e) => {
-            log::error!("Failed to deregister NF {nf_instance_id}: {e}");
-            send_not_found(&e, Some("NF_NOT_FOUND"))
-        }
-    }
-}
-
-/// Derive an RFC 6902-style `ChangeItem` list from a PATCH operation.
-///
-/// For JSON Patch (`is_json_patch = true`) the applied ops are translated
-/// directly (skipping `test` ops which are guards, not changes).  For merge
-/// patches the pre- and post-documents are diffed at the top level: each
-/// key whose value changed becomes a `replace`, each new key becomes an
-/// `add`, and each null-valued key (RFC 7396 delete) becomes a `remove`.
-///
-/// `pre` must be the stored profile document before the patch; `post` is the
-/// document after a successful application.
-pub fn compute_profile_changes(
-    pre: &serde_json::Value,
-    post: &serde_json::Value,
-    patch: &serde_json::Value,
-    is_json_patch: bool,
-) -> Vec<ChangeItem> {
-    if is_json_patch {
-        let Some(items) = patch.as_array() else {
-            return vec![];
-        };
-        items
-            .iter()
-            .filter_map(|item| {
-                let op = item.get("op")?.as_str()?;
-                if op == "test" {
-                    return None; // guard op — not a profile change
-                }
-                let path = item.get("path")?.as_str()?.to_string();
-                let value = item.get("value").cloned();
-                // For replace/remove, capture the original value from pre-patch doc.
-                let orig_value = if op == "replace" || op == "remove" {
-                    pre.pointer(&path).cloned()
-                } else {
-                    None
-                };
-                Some(ChangeItem {
-                    op: op.to_string(),
-                    path,
-                    value,
-                    orig_value,
-                })
-            })
-            .collect()
-    } else {
-        // Merge patch: diff pre vs post at the top level.
-        let Some(patch_obj) = patch.as_object() else {
-            return vec![];
-        };
-        patch_obj
-            .iter()
-            .map(|(key, patch_val)| {
-                let path = format!("/{key}");
-                if patch_val.is_null() {
-                    // RFC 7396 null = remove
-                    ChangeItem {
-                        op: "remove".to_string(),
-                        path,
-                        value: None,
-                        orig_value: pre.get(key).cloned(),
-                    }
-                } else if pre.get(key).is_some() {
-                    ChangeItem {
-                        op: "replace".to_string(),
-                        path,
-                        value: post.get(key).cloned(),
-                        orig_value: pre.get(key).cloned(),
-                    }
-                } else {
-                    ChangeItem {
-                        op: "add".to_string(),
-                        path,
-                        value: post.get(key).cloned(),
-                        orig_value: None,
-                    }
-                }
-            })
-            .collect()
+        Err(refused) => *refused,
     }
 }
 
@@ -3097,56 +2918,75 @@ async fn handle_nf_update(nf_instance_id: &str, request: &SbiRequest) -> SbiResp
         Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
     };
 
-    let manager = nf_manager();
-
-    // Copy the stored profile out; no lock is held during patch application.
-    let profile = match manager.get(nf_instance_id) {
-        Some(p) => p,
-        None => {
-            return send_not_found(
-                &format!("NF instance {nf_instance_id} not found"),
-                Some("NF_NOT_FOUND"),
-            )
-        }
-    };
-
-    // Snapshot the pre-patch JSON — needed for diff / ChangeItem extraction
-    // and to detect whether anything actually changed (nrfd-02).
-    let pre_patch_doc = profile.to_json();
-
-    // Apply the patch to a copy of the full stored document.
-    let mut doc = pre_patch_doc.clone();
     let content_type = request
         .http
         .get_header("content-type")
         .cloned()
         .unwrap_or_default()
         .to_ascii_lowercase();
+
+    // Read, patched, checked and stored as one step (§5.2.2.3.1B: "executed
+    // atomically"): no other change of the profile is lost, and an NF that was
+    // deregistered meanwhile stays so.
+    let updated = change_registry(nf_instance_id, HeartbeatTimer::SignOfLife, |stored| {
+        let Some(profile) = stored else {
+            return Err(Box::new(send_not_found(
+                &format!("NF instance {nf_instance_id} not found"),
+                Some("NF_NOT_FOUND"),
+            )));
+        };
+        patched_profile(&registrant, profile, &patch, &content_type).map(Some)
+    });
+    match updated {
+        Ok((_, updated)) => SbiResponse::with_status(200)
+            .with_json_body(&updated.map(|p| p.to_json()))
+            .unwrap_or_else(|_| SbiResponse::with_status(200)),
+        Err(refused) => *refused,
+    }
+}
+
+/// The profile an NFUpdate makes of the stored one, or the refusal to send.
+fn patched_profile(
+    registrant: &RegistrantIdentity,
+    profile: &NfProfile,
+    patch: &serde_json::Value,
+    content_type: &str,
+) -> Result<NfProfile, Box<SbiResponse>> {
+    let nf_instance_id = profile.nf_instance_id.as_str();
+    let pre_patch_doc = profile.to_json();
+
+    // Apply the patch to a copy of the full stored document.
+    let mut doc = pre_patch_doc.clone();
     let is_json_patch = content_type.contains("json-patch+json") || patch.is_array();
     let patch_result = if content_type.contains("json-patch+json") {
-        apply_json_patch(&mut doc, &patch)
+        apply_json_patch(&mut doc, patch)
     } else if content_type.contains("merge-patch+json") {
-        json_merge_patch(&mut doc, &patch);
+        json_merge_patch(&mut doc, patch);
         Ok(())
     } else if patch.is_array() {
-        apply_json_patch(&mut doc, &patch)
+        apply_json_patch(&mut doc, patch)
     } else {
-        json_merge_patch(&mut doc, &patch);
+        json_merge_patch(&mut doc, patch);
         Ok(())
     };
 
     match patch_result {
         Ok(()) => {}
         Err(PatchError::TestFailed(msg)) => {
-            return send_error(409, "Conflict", &msg, Some("PATCH_TEST_FAILED"))
+            return Err(Box::new(send_error(
+                409,
+                "Conflict",
+                &msg,
+                Some("PATCH_TEST_FAILED"),
+            )))
         }
         Err(PatchError::Malformed(msg)) => {
-            return send_bad_request(&msg, Some("INVALID_MSG_FORMAT"))
+            return Err(Box::new(send_bad_request(&msg, Some("INVALID_MSG_FORMAT"))))
         }
-        Err(PatchError::TooLarge(msg)) => return refuse_too_large(&msg),
+        Err(PatchError::TooLarge(msg)) => return Err(Box::new(refuse_too_large(&msg))),
     }
     if let Some(refused) = refuse_over_limit(&doc, Some(&pre_patch_doc)) {
-        return refused;
+        return Err(Box::new(refused));
     }
 
     // A patch that adds or changes range patterns is held to the caps. One that
@@ -3156,7 +2996,7 @@ async fn handle_nf_update(nf_instance_id: &str, request: &SbiRequest) -> SbiResp
         != nextgcore_nrfd::nnrf_handler::range_pattern_violation(&pre_patch_doc)
     {
         if let Some(refused) = refuse_range_patterns(&doc) {
-            return refused;
+            return Err(Box::new(refused));
         }
     }
     // The patched document must still be a valid NFProfile with the same
@@ -3164,20 +3004,20 @@ async fn handle_nf_update(nf_instance_id: &str, request: &SbiRequest) -> SbiResp
     let mut updated = match NfProfile::from_json(&doc) {
         Ok(p) => p,
         Err(missing) => {
-            return send_bad_request(
+            return Err(Box::new(send_bad_request(
                 &format!(
                     "Patch removes mandatory NFProfile attribute(s): {}",
                     missing.join(", ")
                 ),
                 Some("MANDATORY_IE_MISSING"),
-            )
+            )))
         }
     };
     if updated.nf_instance_id != nf_instance_id {
-        return send_bad_request(
+        return Err(Box::new(send_bad_request(
             "Patch must not change nfInstanceId",
             Some("MANDATORY_IE_INCORRECT"),
-        );
+        )));
     }
     // #1611: the patched profile's nfType must still be one the verified
     // certificate names (a patch must not re-type the instance either).
@@ -3187,7 +3027,7 @@ async fn handle_nf_update(nf_instance_id: &str, request: &SbiRequest) -> SbiResp
         &updated.nf_type,
         registrant_nf_types_required(nrf_policy()),
     ) {
-        return refused;
+        return Err(Box::new(refused));
     }
     // #1719: a patch may not add an NF Set the registrant is not provisioned for.
     // Only the sets it ADDS are checked, so a heartbeat of a profile restored
@@ -3211,7 +3051,7 @@ async fn handle_nf_update(nf_instance_id: &str, request: &SbiRequest) -> SbiResp
     if let Some(refused) =
         refuse_unallowed_nf_sets("NFUpdate", nf_instance_id, &updated.nf_type, added)
     {
-        return refused;
+        return Err(Box::new(refused));
     }
     // #2035: nor add a GUAMI of an AMF Set it is not provisioned for. As for
     // the sets, only the GUAMIs it adds (all of them when the patch re-types it, or
@@ -3237,7 +3077,7 @@ async fn handle_nf_update(nf_instance_id: &str, request: &SbiRequest) -> SbiResp
         &added_guamis,
         nextgcore_sbi::security::SbiProfile::resolve(),
     ) {
-        return refused;
+        return Err(Box::new(refused));
     }
 
     // nrfd-03: re-negotiate and stamp the heartBeatTimer the NRF will enforce
@@ -3251,85 +3091,18 @@ async fn handle_nf_update(nf_instance_id: &str, request: &SbiRequest) -> SbiResp
     );
     updated.set_heartbeat_timer(hb);
 
-    if let Err(e) = manager.register(updated.clone()) {
-        log::error!("Failed to store patched NF profile {nf_instance_id}: {e}");
-        return send_error(500, "Internal Server Error", &e, Some("SYSTEM_FAILURE"));
+    // A heartbeat of a SUSPENDED NF makes it REGISTERED again (TS 29.510 §5.2.2.3.2).
+    // Issue #22 NES: not one that itself sets SUSPENDED, to save energy. The timer runs
+    // on for it too, so a sleeping NF that sends heartbeats is not deregistered.
+    if updated.nf_status == "SUSPENDED" {
+        if patch_requests_self_suspension(patch, is_json_patch) {
+            log::info!("NF {nf_instance_id} self-suspended (NES); it stays SUSPENDED");
+        } else {
+            log::info!("NF {nf_instance_id} sent a heartbeat while SUSPENDED, now REGISTERED");
+            updated.nf_status = "REGISTERED".to_string();
+        }
     }
-
-    // Refresh the no-heartbeat supervision timer on any PATCH (serves as a
-    // heartbeat, TS 29.510 §5.2.2.3.2) from the negotiated heartBeatTimer.
-    let expiry_secs = (hb as u64) * 2;
-    arm_heartbeat_timer(nf_instance_id, Duration::from_secs(expiry_secs));
-    log::debug!("Heartbeat timer refreshed for NF {nf_instance_id} ({expiry_secs}s)");
-
-    // nrfd-02: Emit NF_PROFILE_CHANGED to matching subscribers when the
-    // profile document changed materially (TS 29.510 §5.2.2.3 / §5.2.2.6).
-    let profile_changed = pre_patch_doc != doc;
-    if profile_changed {
-        let profile_changes = compute_profile_changes(&pre_patch_doc, &doc, &patch, is_json_patch);
-        let notify_profile = updated.clone();
-        let server_uri = nrf_self_uri().to_string();
-        tokio::spawn(async move {
-            if let Err(e) = nrf_nnrf_nfm_send_nf_profile_changed_notify_all_async(
-                &notify_profile,
-                &server_uri,
-                profile_changes,
-            )
-            .await
-            {
-                log::error!("Failed to send NF_PROFILE_CHANGED notifications: {e}");
-            }
-        });
-    }
-
-    // A heartbeat on a SUSPENDED NF restores it to REGISTERED (TS 29.510).
-    // The status transition is always a material change — notify regardless
-    // of whether other fields changed (nrfd-02 reactivate path).
-    //
-    // Issue #22 NES exception: a PATCH whose body itself sets nfStatus to
-    // SUSPENDED is an explicit self-suspension (energy saving), not a
-    // liveness signal — honor it instead of reactivating. The liveness
-    // timer was still re-armed above, so a sleeping-but-heartbeating NF is
-    // not auto-deregistered.
-    let self_suspension = patch_requests_self_suspension(&patch, is_json_patch);
-    if self_suspension {
-        log::info!("NF {nf_instance_id} self-suspended (NES); skipping heartbeat reactivation");
-    } else if manager.reactivate(nf_instance_id) {
-        log::info!("NF {nf_instance_id} heartbeat received while SUSPENDED, back to REGISTERED");
-        // Build the status-change ChangeItem from the reactivation.
-        let reactivate_changes = vec![ChangeItem {
-            op: "replace".to_string(),
-            path: "/nfStatus".to_string(),
-            value: Some(serde_json::json!("REGISTERED")),
-            orig_value: Some(serde_json::json!("SUSPENDED")),
-        }];
-        // Re-fetch the now-REGISTERED profile so the body is accurate.
-        let reactivated_profile = manager
-            .get(nf_instance_id)
-            .unwrap_or_else(|| updated.clone());
-        let server_uri2 = nrf_self_uri().to_string();
-        tokio::spawn(async move {
-            if let Err(e) = nrf_nnrf_nfm_send_nf_profile_changed_notify_all_async(
-                &reactivated_profile,
-                &server_uri2,
-                reactivate_changes,
-            )
-            .await
-            {
-                log::error!("Failed to send NF_PROFILE_CHANGED (reactivate) notifications: {e}");
-            }
-        });
-    }
-
-    // Re-read so the response reflects the live nfStatus after reactivation.
-    let response_doc = manager
-        .get(nf_instance_id)
-        .map(|p| p.to_json())
-        .unwrap_or_else(|| updated.to_json());
-
-    SbiResponse::with_status(200)
-        .with_json_body(&response_doc)
-        .unwrap_or_else(|_| SbiResponse::with_status(200))
+    Ok(updated)
 }
 
 /// The `3gppHal+json` media type the NF-instance collection is served as
@@ -3805,8 +3578,28 @@ async fn handle_subscription_create_under(
     // before the value is moved into the manager.
     let response_body = subscription_response_json(&subscription_data, &validity_time);
 
-    // Store the subscription in the manager
+    // TS 29.510 §5.2.2.5.2: a subscription to one NF that does not allow the requester
+    // is rejected, with the cause of Table 6.1.7.3-1. For a set, the NFs that do not are
+    // left out of the notifications.
     let manager = nf_manager();
+    let hidden = subscription_data
+        .subscr_cond
+        .as_ref()
+        .and_then(|cond| cond.str_at("nfInstanceId"))
+        .and_then(|id| manager.get(id))
+        .is_some_and(|target| {
+            !nextgcore_nrfd::notify::subscriber_may_see(&subscription_data, &target.to_json())
+        });
+    if hidden {
+        return send_error(
+            403,
+            "Forbidden",
+            "the NF instance of subscrCond does not allow this subscriber's reqNfType",
+            Some("SUBSCRIPTION_NOT_ALLOWED"),
+        );
+    }
+
+    // Store the subscription in the manager
     manager.add_subscription(subscription_data);
 
     arm_subscription_timer(&subscription_id, Duration::from_secs(validity_duration));
@@ -6665,6 +6458,26 @@ fn setup_signal_handlers(shutdown: Arc<AtomicBool>) -> Result<()> {
     Ok(())
 }
 
+/// The no-heartbeat timer of an NF ran out (TS 29.510 §5.2.2.3.2): a registered NF is
+/// suspended, and one that stayed silent for its grace period too is deregistered.
+fn on_missed_heartbeat(nf_instance_id: &str) {
+    // `Err` when it was deregistered meanwhile: nothing to do.
+    let _ = change_registry(nf_instance_id, HeartbeatTimer::Grace, |stored| {
+        let Some(mut profile) = stored.cloned() else {
+            return Err(());
+        };
+        if profile.nf_status == "SUSPENDED" {
+            log::warn!(
+                "NF instance {nf_instance_id} still no heartbeat after suspension, deregistering"
+            );
+            return Ok(None);
+        }
+        log::warn!("NF instance {nf_instance_id} missed heartbeat, marking SUSPENDED");
+        profile.nf_status = "SUSPENDED".to_string();
+        Ok(Some(profile))
+    });
+}
+
 /// Async main event loop with timer integration
 async fn run_event_loop_async(_nrf_sm: &mut NrfSmContext, shutdown: Arc<AtomicBool>) -> Result<()> {
     log::debug!("Entering async main event loop");
@@ -6689,78 +6502,7 @@ async fn run_event_loop_async(_nrf_sm: &mut NrfSmContext, shutdown: Arc<AtomicBo
                 Some(nextgcore_nrfd::NrfTimerId::NfInstanceNoHeartbeat) => {
                     // NF instance missed heartbeat (TS 29.510)
                     if let Some(ref nf_instance_id) = event.nf_instance_id {
-                        let manager = nf_manager();
-
-                        if manager.is_suspended(nf_instance_id) {
-                            // Already SUSPENDED - now auto-deregister
-                            log::warn!(
-                                "NF instance {nf_instance_id} still no heartbeat after suspension, deregistering"
-                            );
-
-                            let profile = manager.get(nf_instance_id);
-                            manager.deregister(nf_instance_id).ok();
-                            disarm_heartbeat_timer(nf_instance_id);
-
-                            // Send NF_DEREGISTERED notification
-                            if let Some(profile) = profile {
-                                let server_uri = nrf_self_uri().to_string();
-                                tokio::spawn(async move {
-                                    if let Err(e) = nrf_nnrf_nfm_send_nf_status_notify_all_async(
-                                        NotificationEventType::NfDeregistered,
-                                        &profile,
-                                        &server_uri,
-                                    )
-                                    .await
-                                    {
-                                        log::error!(
-                                            "Failed to send NF_DEREGISTERED notifications: {e}"
-                                        );
-                                    }
-                                });
-                            }
-                        } else {
-                            // First missed heartbeat - mark as SUSPENDED
-                            log::warn!(
-                                "NF instance {nf_instance_id} missed heartbeat, marking SUSPENDED"
-                            );
-                            manager.suspend(nf_instance_id);
-
-                            // TS 29.510 Section 5.2.2.6: the REGISTERED ->
-                            // SUSPENDED transition is a profile change and must
-                            // be notified. Without this, subscribers only learn
-                            // of the failure when the NF is fully deregistered a
-                            // grace period later, and keep selecting a producer
-                            // the NRF already knows is not answering.
-                            if let Some(suspended) = manager.get(nf_instance_id) {
-                                let server_uri = nrf_self_uri().to_string();
-                                tokio::spawn(async move {
-                                    if let Err(e) = nrf_nnrf_nfm_send_nf_status_notify_all_async(
-                                        NotificationEventType::NfProfileChanged,
-                                        &suspended,
-                                        &server_uri,
-                                    )
-                                    .await
-                                    {
-                                        log::error!(
-                                            "Failed to send NF_PROFILE_CHANGED on suspend: {e}"
-                                        );
-                                    }
-                                });
-                            }
-
-                            // Start a grace period timer for auto-deregistration
-                            // Use same interval as heartbeat for the grace period
-                            if let Some(profile) = manager.get(nf_instance_id) {
-                                let grace_secs = profile.heartbeat_timer.unwrap_or(10) as u64;
-                                arm_heartbeat_timer(
-                                    nf_instance_id,
-                                    std::time::Duration::from_secs(grace_secs),
-                                );
-                                log::info!(
-                                    "NF instance {nf_instance_id} grace period: {grace_secs}s before deregistration"
-                                );
-                            }
-                        }
+                        on_missed_heartbeat(nf_instance_id);
                     }
                 }
                 Some(nextgcore_nrfd::NrfTimerId::SbiClientWait) => {
@@ -6856,6 +6598,9 @@ fn test_xfcc(id: &str, nf_types: &[&str]) -> String {
 
 #[cfg(test)]
 mod profile_limit_tests;
+
+#[cfg(test)]
+mod registry_change_tests;
 
 #[cfg(test)]
 mod standard_oauth2_uri_tests;
@@ -9110,140 +8855,6 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------
-    // nrfd-02: NF_PROFILE_CHANGED on NFUpdate (TS 29.510 §5.2.2.3/§5.2.2.6)
-    // -----------------------------------------------------------------
-
-    #[test]
-    fn test_nrfd_02_compute_changes_from_json_patch_replace() {
-        use serde_json::json;
-        let pre =
-            json!({"nfInstanceId": "a", "nfType": "SMF", "nfStatus": "REGISTERED", "load": 40});
-        let patch = json!([
-            {"op": "test",    "path": "/nfStatus", "value": "REGISTERED"},
-            {"op": "replace", "path": "/load",     "value": 75}
-        ]);
-        let mut post = pre.clone();
-        apply_json_patch(&mut post, &patch).unwrap();
-
-        let changes = compute_profile_changes(&pre, &post, &patch, true);
-        // "test" op must be filtered out — only the replace survives.
-        assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].op, "replace");
-        assert_eq!(changes[0].path, "/load");
-        assert_eq!(changes[0].value, Some(json!(75)));
-        assert_eq!(changes[0].orig_value, Some(json!(40)));
-    }
-
-    #[test]
-    fn test_nrfd_02_compute_changes_from_json_patch_add() {
-        use serde_json::json;
-        let pre = json!({"nfInstanceId": "a", "nfType": "SMF", "nfStatus": "REGISTERED"});
-        let patch = json!([{"op": "add", "path": "/load", "value": 12}]);
-        let mut post = pre.clone();
-        apply_json_patch(&mut post, &patch).unwrap();
-
-        let changes = compute_profile_changes(&pre, &post, &patch, true);
-        assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].op, "add");
-        assert_eq!(changes[0].path, "/load");
-        assert_eq!(changes[0].value, Some(json!(12)));
-        assert!(changes[0].orig_value.is_none());
-    }
-
-    #[test]
-    fn test_nrfd_02_compute_changes_from_merge_patch_replace_and_add() {
-        use serde_json::json;
-        let pre =
-            json!({"nfInstanceId": "a", "nfType": "SMF", "nfStatus": "REGISTERED", "load": 40});
-        let patch = json!({"load": 70, "priority": 3});
-        let mut post = pre.clone();
-        json_merge_patch(&mut post, &patch);
-
-        let mut changes = compute_profile_changes(&pre, &post, &patch, false);
-        // Sort for determinism
-        changes.sort_by(|a, b| a.path.cmp(&b.path));
-
-        assert_eq!(changes.len(), 2);
-        let load = changes.iter().find(|c| c.path == "/load").unwrap();
-        assert_eq!(load.op, "replace");
-        assert_eq!(load.value, Some(json!(70)));
-        assert_eq!(load.orig_value, Some(json!(40)));
-
-        let prio = changes.iter().find(|c| c.path == "/priority").unwrap();
-        assert_eq!(prio.op, "add");
-        assert_eq!(prio.value, Some(json!(3)));
-        assert!(prio.orig_value.is_none());
-    }
-
-    #[test]
-    fn test_nrfd_02_compute_changes_from_merge_patch_null_is_remove() {
-        use serde_json::json;
-        let pre = json!({"nfInstanceId": "a", "nfType": "SMF", "nfStatus": "REGISTERED", "fqdn": "smf.example.com"});
-        let patch = json!({"fqdn": null});
-        let mut post = pre.clone();
-        json_merge_patch(&mut post, &patch);
-
-        let changes = compute_profile_changes(&pre, &post, &patch, false);
-        assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].op, "remove");
-        assert_eq!(changes[0].path, "/fqdn");
-        assert_eq!(changes[0].orig_value, Some(json!("smf.example.com")));
-        assert!(changes[0].value.is_none());
-    }
-
-    /// Register an NF + a matching subscriber, apply a load PATCH via the
-    /// sync notify path, and assert that NF_PROFILE_CHANGED with the correct
-    /// `profileChanges` payload is dispatched to the subscriber.
-    #[test]
-    fn test_nrfd_02_profile_changed_notify_dispatched_on_patch() {
-        use nextgcore_nrfd::nnrf_handler::SubscrCond;
-        use nextgcore_nrfd::{nrf_nnrf_nfm_send_nf_profile_changed_notify_all, SubscriptionData};
-        use serde_json::json;
-
-        // Build an NF profile.
-        let profile = NfProfile::from_json(&json!({
-            "nfInstanceId": "nrfd02-test-nf-01",
-            "nfType": "SMF",
-            "nfStatus": "REGISTERED",
-            "load": 40,
-        }))
-        .unwrap();
-
-        // Build a subscription that matches this NF type.
-        let subscription = SubscriptionData {
-            id: "nrfd02-sub-01".to_string(),
-            req_nf_type: Some("AMF".to_string()),
-            req_nf_instance_id: None,
-            notification_uri: "http://amf.example.com/nrfd02/notify".to_string(),
-            subscr_cond: Some(SubscrCond::nf_type("SMF")),
-            validity_duration: 3600,
-            req_notif_events: None,
-            notif_condition: None,
-            owner: None,
-        };
-
-        // Simulate a PATCH replacing /load.
-        let pre = profile.to_json();
-        let patch = json!([{"op": "replace", "path": "/load", "value": 75}]);
-        let mut post = pre.clone();
-        apply_json_patch(&mut post, &patch).unwrap();
-        let updated = NfProfile::from_json(&post).unwrap();
-
-        let changes = compute_profile_changes(&pre, &post, &patch, true);
-        assert_eq!(changes.len(), 1, "one change item for /load replace");
-
-        // Dispatch via the sync stub (no real HTTP, always returns Success).
-        let result = nrf_nnrf_nfm_send_nf_profile_changed_notify_all(
-            &updated,
-            "http://nrf.example.com",
-            &[subscription],
-            changes,
-        );
-        assert!(result.is_ok(), "dispatch must succeed: {result:?}");
-        assert_eq!(result.unwrap(), 1, "exactly one notification dispatched");
-    }
-
     /// Issue #22 NES: a PATCH that itself sets nfStatus=SUSPENDED is a
     /// self-suspension and must NOT be treated as a reactivating heartbeat;
     /// ordinary heartbeat/load patches still reactivate.
@@ -9274,66 +8885,6 @@ mod tests {
         assert!(patch_requests_self_suspension(&merge, false));
         let merge_reg = json!({"nfStatus": "REGISTERED", "load": 3});
         assert!(!patch_requests_self_suspension(&merge_reg, false));
-    }
-
-    /// Assert that the SUSPENDED→REGISTERED reactivate path produces a
-    /// NF_PROFILE_CHANGED ChangeItem with nfStatus replace op.
-    #[test]
-    fn test_nrfd_02_reactivate_change_item_shape() {
-        use serde_json::json;
-
-        // The reactivate path in handle_nf_update always constructs this fixed ChangeItem.
-        let reactivate_changes = vec![ChangeItem {
-            op: "replace".to_string(),
-            path: "/nfStatus".to_string(),
-            value: Some(json!("REGISTERED")),
-            orig_value: Some(json!("SUSPENDED")),
-        }];
-
-        assert_eq!(reactivate_changes[0].op, "replace");
-        assert_eq!(reactivate_changes[0].path, "/nfStatus");
-        assert_eq!(reactivate_changes[0].value, Some(json!("REGISTERED")));
-        assert_eq!(reactivate_changes[0].orig_value, Some(json!("SUSPENDED")));
-
-        // Verify it serializes correctly into a NF_PROFILE_CHANGED body.
-        use nextgcore_nrfd::nnrf_handler::SubscrCond;
-        use nextgcore_nrfd::{nrf_nnrf_nfm_build_nf_profile_changed_notify, SubscriptionData};
-
-        let profile = NfProfile::from_json(&json!({
-            "nfInstanceId": "nrfd02-reactivate-nf",
-            "nfType": "AMF",
-            "nfStatus": "REGISTERED",
-        }))
-        .unwrap();
-
-        let subscription = SubscriptionData {
-            id: "nrfd02-reactivate-sub".to_string(),
-            req_nf_type: Some("SMF".to_string()),
-            req_nf_instance_id: None,
-            notification_uri: "http://smf.example.com/nrfd02/notify".to_string(),
-            subscr_cond: Some(SubscrCond::nf_type("AMF")),
-            validity_duration: 3600,
-            req_notif_events: None,
-            notif_condition: None,
-            owner: None,
-        };
-
-        let request = nrf_nnrf_nfm_build_nf_profile_changed_notify(
-            &subscription,
-            &profile,
-            "http://nrf.example.com",
-            reactivate_changes,
-        )
-        .expect("builder must produce a request");
-
-        let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
-        assert_eq!(body["event"], "NF_PROFILE_CHANGED");
-        let pc = body["profileChanges"].as_array().unwrap();
-        assert_eq!(pc.len(), 1);
-        assert_eq!(pc[0]["op"], "replace");
-        assert_eq!(pc[0]["path"], "/nfStatus");
-        assert_eq!(pc[0]["newValue"], "REGISTERED");
-        assert_eq!(pc[0]["origValue"], "SUSPENDED");
     }
 
     // -----------------------------------------------------------------
@@ -13421,28 +12972,8 @@ mod tests {
     // not NF_REGISTERED.
     // ==================================================================
 
-    #[test]
-    fn registration_event_distinguishes_first_registration_from_replacement() {
-        assert_eq!(
-            registration_notification_event(true).as_str(),
-            "NF_REGISTERED"
-        );
-        assert_eq!(
-            registration_notification_event(false).as_str(),
-            "NF_PROFILE_CHANGED",
-            "TS 29.510 Section 5.2.2.3.1A: a complete replacement is a change, \
-             not an appearance"
-        );
-    }
-
-    /// The wiring, not just the mapping: drive two real `PUT`s through
-    /// `handle_nf_register` with a real subscriber listening, and read the events
-    /// off the wire.
-    ///
-    /// Testing `registration_notification_event` alone would leave the part that
-    /// was actually wrong untested — the handler passing `is_new` at all. The
-    /// notification is delivered by a `tokio::spawn`ed HTTP/2 call, so the only
-    /// way to observe it is to be the subscriber.
+    /// Drive two real `PUT`s through `handle_nf_register` with a real subscriber
+    /// listening, and read the events off the wire.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn put_replacement_notifies_profile_changed_over_the_wire() {
         use serde_json::json;
@@ -16892,13 +16423,12 @@ mod tests_nf_set_ids_1719 {
     /// R19: a profile restored from the state file is held to the allowlist at
     /// startup. Its unallowed sets are stripped and stored, so `target-nf-set-id`
     /// discovery no longer returns it for them. An allowed set is kept, a profile
-    /// left with no set loses `nfSetIdList`, an allowed profile is untouched, and
-    /// each changed profile comes back with change items for NF_PROFILE_CHANGED.
+    /// left with no set loses `nfSetIdList`, and an allowed profile is untouched.
     ///
     /// REVERT-VERIFIED: with the strip skipped (every profile `continue`s), the
     /// rogue is still discovered in set 1 and the first assertion fails.
-    #[test]
-    fn a_restored_profile_loses_the_sets_it_may_not_claim_1719() {
+    #[tokio::test]
+    async fn a_restored_profile_loses_the_sets_it_may_not_claim_1719() {
         let own = "17190e0e-0000-4000-8000-00000000000e";
         let mixed = "17190f0f-0000-4000-8000-00000000000f";
         let only = "17191010-0000-4000-8000-000000000010";
@@ -16923,7 +16453,7 @@ mod tests_nf_set_ids_1719 {
             .iter()
             .filter_map(|id| nf_manager().get(id))
             .collect();
-        let changed = strip_unallowed_restored_nf_sets(&policy, ours);
+        enforce_nf_set_allowlist_at_restore(&policy, ours);
 
         let discovered = |set: &str| -> Vec<String> {
             discover_profiles(&DiscoveryQuery {
@@ -16958,16 +16488,6 @@ mod tests_nf_set_ids_1719 {
             Some(vec![SET1.to_string()]),
             "the allowed one is untouched"
         );
-        let mut ids: Vec<&str> = changed
-            .iter()
-            .map(|(p, _)| p.nf_instance_id.as_str())
-            .collect();
-        ids.sort_unstable();
-        assert_eq!(ids, vec![mixed, only]);
-        assert!(
-            changed.iter().all(|(_, c)| !c.is_empty()),
-            "each change is notified"
-        );
         for id in [own, mixed, only] {
             let _ = nf_manager().deregister(id);
         }
@@ -16975,7 +16495,7 @@ mod tests_nf_set_ids_1719 {
 
     /// **#1822 item 4.** The restore-time enforcement `main` runs strips the
     /// disallowed set and tells a subscriber to the profile NF_PROFILE_CHANGED over
-    /// the wire, naming `nfSetIdList`; a profile it leaves alone notifies nothing.
+    /// the wire, with the sets that are left; a profile it leaves alone notifies nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restore_enforcement_notifies_the_stripped_profile_1822() {
         use std::sync::Mutex as StdMutex;
@@ -17053,12 +16573,7 @@ mod tests_nf_set_ids_1719 {
                 .is_some_and(|u| u.ends_with(&format!("/nf-instances/{mixed}"))),
             "{body}"
         );
-        assert!(
-            body["profileChanges"]
-                .as_array()
-                .is_some_and(|c| c.iter().any(|i| i["path"] == "/nfSetIdList")),
-            "the change names nfSetIdList: {body}"
-        );
+        assert_eq!(body["nfProfile"]["nfSetIdList"], json!([SET2]), "{body}");
         assert_eq!(stored_sets(mixed), Some(vec![SET2.to_string()]));
         for id in [own, mixed] {
             nf_manager().remove_subscription(&format!("nrfd1822-{id}"));

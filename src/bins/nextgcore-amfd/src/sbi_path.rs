@@ -3089,7 +3089,35 @@ pub async fn call_smf_retrieve_sm_context(
 // AUSF SBI Client Functions
 // ============================================================================
 
-/// AUSF authentication response
+/// How the AUSF has the UE authenticated (`authType`, TS 29.509 §6.1.6.3.3).
+pub enum AusfAuthentication {
+    /// `5G_AKA`
+    Aka(AusfAuthResponse),
+    /// `EAP_AKA_PRIME`
+    Eap(EapSession),
+}
+
+/// An EAP session at the AUSF that authenticates a UE, and its first EAP-Request.
+pub struct EapSession {
+    /// The AUSF that has the session: every EAP-Response goes there.
+    pub ausf: (String, u16),
+    /// The `authCtxId` of the session.
+    pub auth_ctx_id: String,
+    pub request: Vec<u8>,
+}
+
+/// What the AUSF answers to an EAP-Response (TS 29.509 §5.2.2.2.3).
+pub enum EapSessionAnswer {
+    /// Another EAP-Request for the UE, in this session or in the one it names.
+    Request {
+        request: Vec<u8>,
+        auth_ctx_id: Option<String>,
+    },
+    /// AUTHENTICATION_SUCCESS or AUTHENTICATION_FAILURE, with its EAP packet.
+    Result(AusfConfirmResponse),
+}
+
+/// Authentication vector of 5G-AKA
 pub struct AusfAuthResponse {
     /// RAND (16 bytes)
     pub rand: [u8; 16],
@@ -3107,7 +3135,7 @@ pub async fn call_ausf_authenticate(
     ausf_port: u16,
     suci: &str,
     serving_network_name: &str,
-) -> SbiResult<AusfAuthResponse> {
+) -> SbiResult<AusfAuthentication> {
     call_ausf_authenticate_with_resync(ausf_host, ausf_port, suci, serving_network_name, None).await
 }
 
@@ -3123,7 +3151,7 @@ pub async fn call_ausf_authenticate_with_resync(
     suci: &str,
     serving_network_name: &str,
     resync: Option<([u8; 16], [u8; 14])>,
-) -> SbiResult<AusfAuthResponse> {
+) -> SbiResult<AusfAuthentication> {
     log::info!(
         "Calling AUSF authenticate: {ausf_host}:{ausf_port}, SUCI={suci}, SNN={serving_network_name}, resync={}",
         resync.is_some()
@@ -3164,6 +3192,37 @@ pub async fn call_ausf_authenticate_with_resync(
     // Extract auth data
     let auth_data = &response_body["5gAuthData"];
 
+    match response_body["authType"].as_str() {
+        // Without one, only 5G-AKA data is what it can be.
+        Some("5G_AKA") | None => {}
+        Some("EAP_AKA_PRIME") => {
+            let request = eap_packet_of(auth_data, EAP_REQUEST)?;
+            let auth_ctx_id = match eap_session_link(&response_body)? {
+                Some(id) => id,
+                None => response
+                    .http
+                    .get_header("location")
+                    .and_then(|location| auth_ctx_id_in(location))
+                    .ok_or_else(|| no_eap_session("the AUSF names no EAP session"))?,
+            };
+            log::info!(
+                "AUSF auth response: EAP-AKA', EAP-Request {} of {} octets",
+                request[1],
+                request.len()
+            );
+            return Ok(AusfAuthentication::Eap(EapSession {
+                ausf: (ausf_host.to_string(), ausf_port),
+                auth_ctx_id,
+                request,
+            }));
+        }
+        Some(other) => {
+            return Err(SbiError::ResponseParseError(format!(
+                "authType {other:?} is not supported"
+            )))
+        }
+    }
+
     let rand = hex_to_16bytes(auth_data["rand"].as_str().unwrap_or(""))
         .map_err(|e| SbiError::ResponseParseError(format!("Invalid RAND: {e}")))?;
     let autn = hex_to_16bytes(auth_data["autn"].as_str().unwrap_or(""))
@@ -3182,15 +3241,132 @@ pub async fn call_ausf_authenticate_with_resync(
     // Authentication vector material (RAND, AUTN) is never logged, not even a prefix.
     log::info!("AUSF auth response: ctx_id={auth_ctx_id}");
 
-    Ok(AusfAuthResponse {
+    Ok(AusfAuthentication::Aka(AusfAuthResponse {
         rand,
         autn,
         hxres_star,
         auth_ctx_id,
-    })
+    }))
 }
 
-/// AUSF 5G-AKA confirmation response
+/// The EAP codes (RFC 3748 §4).
+pub(crate) const EAP_REQUEST: u8 = 1;
+pub(crate) const EAP_RESPONSE: u8 = 2;
+const EAP_SUCCESS: u8 = 3;
+const EAP_FAILURE: u8 = 4;
+/// The longest EAP packet the EAP message IE takes (TS 24.501 §9.11.2.2).
+const MAX_EAP_PACKET: usize = 1500;
+
+/// The code and the identifier of `packet`, if it is an EAP packet that fits the EAP
+/// message IE. What follows its length is padding (RFC 3748 §4.1).
+pub(crate) fn eap_header(packet: &[u8]) -> Option<(u8, u8)> {
+    let [code, identifier, high, low, ..] = *packet else {
+        return None;
+    };
+    let length = usize::from(u16::from_be_bytes([high, low]));
+    ((4..=packet.len()).contains(&length) && packet.len() <= MAX_EAP_PACKET)
+        .then_some((code, identifier))
+}
+
+/// The errors about an EAP session say what is wrong and never quote the answer, which
+/// can hold the KSEAF.
+fn no_eap_session(what: &str) -> SbiError {
+    SbiError::ResponseParseError(what.to_string())
+}
+
+/// The EAP packet in an `EapPayload` (base64), which is to have the code `code`.
+fn eap_packet_of(payload: &serde_json::Value, code: u8) -> SbiResult<Vec<u8>> {
+    payload
+        .as_str()
+        .and_then(|p| base64::engine::general_purpose::STANDARD.decode(p).ok())
+        .filter(|p| eap_header(p).is_some_and(|(c, _)| c == code))
+        .ok_or_else(|| no_eap_session("the EAP packet in the AUSF's answer is not the expected"))
+}
+
+/// The `authCtxId` in the URI of a UE authentication or of its `eap-session`. Only this is
+/// taken from what the AUSF names: requests go to the AUSF that answered, whatever
+/// authority the URI has.
+fn auth_ctx_id_in(uri: &str) -> Option<String> {
+    let id = uri
+        .strip_suffix("/eap-session")
+        .unwrap_or(uri)
+        .rsplit_once("/ue-authentications/")?
+        .1;
+    let unreserved = |b: u8| b.is_ascii_alphanumeric() || b"-_.~".contains(&b);
+    (!id.is_empty() && id != "." && id != ".." && id.bytes().all(unreserved))
+        .then(|| id.to_string())
+}
+
+/// The `authCtxId` in the `eap-session` link of `body`; `None` if it has no such link.
+fn eap_session_link(body: &serde_json::Value) -> SbiResult<Option<String>> {
+    // A `LinksValueSchema` is one link or an array of them.
+    let link = match &body["_links"]["eap-session"] {
+        serde_json::Value::Null => return Ok(None),
+        serde_json::Value::Array(links) => links.first().unwrap_or(&serde_json::Value::Null),
+        link => link,
+    };
+    link["href"]
+        .as_str()
+        .filter(|href| href.ends_with("/eap-session"))
+        .and_then(auth_ctx_id_in)
+        .map(Some)
+        .ok_or_else(|| no_eap_session("the AUSF's eap-session link is not one"))
+}
+
+/// Give the AUSF of an EAP session the UE's EAP-Response as it is, or `None` if the UE
+/// answered without one
+/// (POST /nausf-auth/v1/ue-authentications/{authCtxId}/eap-session).
+pub async fn call_ausf_eap_session(
+    (ausf_host, ausf_port): (&str, u16),
+    auth_ctx_id: &str,
+    eap_response: Option<&[u8]>,
+) -> SbiResult<EapSessionAnswer> {
+    let client = peer_client(nextgcore_sbi::types::NfType::Ausf, ausf_host, ausf_port);
+    let payload = eap_response.map(|p| base64::engine::general_purpose::STANDARD.encode(p));
+    let path = format!("/nausf-auth/v1/ue-authentications/{auth_ctx_id}/eap-session");
+    let response = client
+        .post_json(&path, &serde_json::json!({ "eapPayload": payload }))
+        .await
+        .map_err(|e| SbiError::RequestFailed(format!("AUSF EAP session failed: {e}")))?;
+    if !response.is_success() {
+        return Err(peer_status("AUSF EAP session", &response));
+    }
+    let body: serde_json::Value = response
+        .http
+        .content
+        .as_deref()
+        .and_then(|content| serde_json::from_str(content).ok())
+        .ok_or_else(|| no_eap_session("the AUSF's answer has no JSON body"))?;
+
+    let success = match body["authResult"].as_str() {
+        Some("AUTHENTICATION_SUCCESS") => true,
+        Some("AUTHENTICATION_FAILURE") => false,
+        Some("AUTHENTICATION_ONGOING") | None => {
+            return Ok(EapSessionAnswer::Request {
+                request: eap_packet_of(&body["eapPayload"], EAP_REQUEST)?,
+                auth_ctx_id: eap_session_link(&body)?,
+            })
+        }
+        Some(_) => return Err(no_eap_session("no valid authResult")),
+    };
+    let code = if success { EAP_SUCCESS } else { EAP_FAILURE };
+    let eap_message = Some(eap_packet_of(&body["eapPayload"], code)?);
+    let mut kseaf = [0u8; 32];
+    if success {
+        hex::decode_to_slice(body["kSeaf"].as_str().unwrap_or(""), &mut kseaf)
+            .map_err(|_| no_eap_session("no valid KSEAF"))?;
+    }
+    log::info!("AUSF EAP session: success={success}");
+    Ok(EapSessionAnswer::Result(AusfConfirmResponse {
+        success,
+        kseaf,
+        supi: body["supi"].as_str().map(str::to_string),
+        eap_message,
+    }))
+}
+
+/// The result of an authentication: the AUSF's 5G-AKA confirmation response, or its final
+/// answer in an EAP session
 pub struct AusfConfirmResponse {
     /// AUTHENTICATION_SUCCESS; false is AUTHENTICATION_FAILURE.
     pub success: bool,
@@ -3198,6 +3374,8 @@ pub struct AusfConfirmResponse {
     pub kseaf: [u8; 32],
     /// SUPI
     pub supi: Option<String>,
+    /// The EAP-Success or EAP-Failure for the UE, of an EAP session
+    pub eap_message: Option<Vec<u8>>,
 }
 
 /// Call AUSF for 5G-AKA confirmation (PUT /nausf-auth/v1/ue-authentications/{id}/5g-aka-confirmation)
@@ -3262,6 +3440,7 @@ pub async fn call_ausf_5g_aka_confirm(
         success,
         kseaf,
         supi,
+        eap_message: None,
     })
 }
 

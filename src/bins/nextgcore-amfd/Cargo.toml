@@ -96,6 +96,8 @@ hex.workspace = true
 mongodb = { workspace = true }
 
 [dev-dependencies]
+# #2816: EAP-AKA' between the UE and the real AUSF.
+nextgcore-ausfd = { path = "../nextgcore-ausfd" }
 # #2673: the gNB side of a real userspace association.
 sctp-proto.workspace = true
 # #2005: the stand-in OAuth2 client for the DECREASE token-bound test.

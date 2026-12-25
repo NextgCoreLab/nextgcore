@@ -105,6 +105,23 @@ NFRegister and NFUpdate are held to these limits. TS 29.510 has none: the values
 
 A refused request leaves the stored profile as it was. A profile from a state file that is already over a limit keeps its heartbeats and can be made smaller, but not larger.
 
+### Limits of the status notifications
+
+Each subscription has a queue of its own while a notification waits or is being sent. The
+specification sets no limits; these are ours and are not configurable.
+
+| What | Limit | Over it |
+|---|---|---|
+| Notifications of one subscription | 64 | The oldest is dropped |
+| Subscriptions with a queue at one time | 16384 | The new notification is dropped |
+| Bytes of all notifications together | 32 MiB | The oldest are dropped, for every subscriber that waits for them |
+| Bytes being sent at one time | 8 MiB | The next ones wait |
+| Tries of one notification: again after no answer, a 5xx or a 429 | 3 | It is dropped |
+
+The subscribers told of one change share one text, which counts once. A request being sent holds two
+copies of it, so all notifications together take at most about 50 MiB: 32 MiB of texts, 16 MiB of
+copies, and the queues. `nrf_status_notifications_dropped_total` counts what a subscriber did not get.
+
 ## Parsed-but-inert / non-YAML settings
 
 - `logger`, `global.max.{ue,peer}` and `nrf.serving[].plmn_id` are present in the example YAML but ignored by nrfd's config structs. Equivalent runtime behavior comes from CLI flags: `--max-ue` (default `1024`), `--log-level` (default `info`) and `--log-file`. The listen address (`--sbi-addr`, else `nrf.sbi.server[0].address`, else `127.0.0.1`, loopback since #1308), port (`--sbi-port`, else the YAML, else `7777`) and TLS (above) are read.

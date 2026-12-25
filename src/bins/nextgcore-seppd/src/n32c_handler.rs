@@ -2,7 +2,9 @@
 //!
 //! Port of src/sepp/n32c-handler.c - Security capability request/response handlers
 
-use crate::context::{normalized_sepp_fqdn, sepp_self, PlmnId, SecurityCapability, SeppNode};
+use crate::context::{
+    normalized_sepp_fqdn, sepp_self, PlmnId, SecurityCapability, SecurityCapabilityConfig, SeppNode,
+};
 use crate::prins::{DataTypeProfile, IeDescriptor, IeLocation};
 
 /// Security capability request data (from OpenAPI SecNegotiateReqData)
@@ -41,6 +43,13 @@ pub struct SecNegotiateRspData {
 /// certificate is compared.
 fn same_sepp(a: &str, b: &str) -> bool {
     normalized_sepp_fqdn(a) == normalized_sepp_fqdn(b)
+}
+
+/// The security mechanisms this SEPP has for peer SEPP `fqdn`.
+fn own_capabilities(fqdn: &str) -> Result<SecurityCapabilityConfig, String> {
+    let ctx = sepp_self();
+    let context = ctx.read().map_err(|_| "context poisoned")?;
+    Ok(context.security_with(fqdn))
 }
 
 /// Handle security capability request from peer SEPP
@@ -86,27 +95,18 @@ pub fn handle_security_capability_request(
     }
 
     // Get our security capability configuration
-    let ctx = sepp_self();
-    let (our_tls, our_prins) = {
-        if let Ok(context) = ctx.read() {
-            (
-                context.security_capability.tls,
-                context.security_capability.prins,
-            )
-        } else {
-            (true, false) // Default
-        }
-    };
+    let ours = own_capabilities(&node.receiver)?;
 
     // Negotiate security scheme per TS 29.573 sec 6.1.5.2: select the
-    // highest-priority mutually supported capability, TLS > PRINS > NONE.
+    // highest-priority mutually supported capability, TLS > PRINS > NONE. The
+    // local policy can leave one mechanism for the peer (TS 33.501 §13.5).
     // NONE is only selected when the peer offers nothing better (a
     // peer offering only NONE is requesting termination).
-    if tls && our_tls {
+    if tls && ours.tls {
         node.negotiated_security_scheme = SecurityCapability::Tls;
-    } else if prins && our_prins {
+    } else if prins && ours.prins {
         node.negotiated_security_scheme = SecurityCapability::Prins;
-    } else if none {
+    } else if none && !tls && !prins {
         node.negotiated_security_scheme = SecurityCapability::None;
     } else {
         return Err("No mutually supported security capability".to_string());
@@ -147,10 +147,12 @@ pub fn handle_security_capability_request(
 /// Handle security capability response from peer SEPP
 /// Port of sepp_n32c_handshake_handle_security_capability_response
 ///
+/// `offered` is the `supportedSecCapabilityList` of the request it answers.
 /// As [`handle_security_capability_request`]: `rsp_data.plmn_id_list` is already
 /// the authorized list.
 pub fn handle_security_capability_response(
     node: &mut SeppNode,
+    offered: &[SecurityCapability],
     rsp_data: &SecNegotiateRspData,
 ) -> Result<(), String> {
     // Validate sender
@@ -170,6 +172,15 @@ pub fn handle_security_capability_response(
     // Validate selected security capability
     if rsp_data.selected_sec_capability == SecurityCapability::Null {
         return Err("No selected_sec_capability".to_string());
+    }
+
+    // The peer selects one of the mechanisms that it was offered. NONE is one
+    // only when this SEPP ends the security, not an answer to TLS or PRINS.
+    if !offered.contains(&rsp_data.selected_sec_capability) {
+        return Err(format!(
+            "the peer SEPP selected {:?}, which this SEPP did not offer",
+            rsp_data.selected_sec_capability
+        ));
     }
 
     // Set negotiated security scheme
@@ -211,12 +222,11 @@ pub fn handle_security_capability_response(
 ///
 /// Per TS 33.501 §13.2.4.4.1 the PRINS N32-f key hierarchy is derived from the
 /// N32-c TLS connection's 64-octet RFC 5705 master exporter (see
-/// [`derive_n32f_key_material`]). The TLS master secret for the peer is
-/// obtained out-of-band from the N32-c TLS connection (see
-/// `set_n32c_tls_exporter_secret`); it is NEVER carried in this message, so
-/// there is no `keyNonce`. The asymmetric (ES256) public key each SEPP uses
-/// to sign its modificationsBlock entries IS exchanged here so the receiver
-/// can verify them (TS 33.501 §13.2.4.6).
+/// [`derive_n32f_key_material`]). Both SEPPs export that secret from the N32-c
+/// TLS connection; it is NEVER carried in this message, so there is no
+/// `keyNonce`. The asymmetric (ES256) public key each SEPP uses to sign its
+/// modificationsBlock entries IS exchanged here so the receiver can verify them
+/// (TS 33.501 §13.2.4.6).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecParamExchReqData {
@@ -480,48 +490,10 @@ pub const SUPPORTED_JWE_SUITES: &[&str] = &["A256GCM", "A128GCM"];
 /// every entry forgeable by either peer. A peer offering no ES256 is rejected.
 pub const SUPPORTED_JWS_SUITES: &[&str] = &["ES256"];
 
-// ============================================================================
-// N32-c TLS exporter secret store (TS 33.501 §13.2.4.4 / RFC 5705)
-//
-// The N32-f session key is derived from the N32-c TLS connection's exported
-// keying material. nextgcore-sbi exposes `export_keying_material` on a live rustls
-// `ConnectionCommon` (added by L1), but the SbiServer/SbiClient handler
-// abstractions do not currently surface that connection to this crate. Until
-// they do, the TLS layer deposits the exported secret here keyed by peer
-// FQDN; the exchange-params flow consumes it. When no secret is present (e.g.
-// the plaintext test transport) the derivation falls back to a deterministic
-// context-bound input so both peers still agree.
-// ============================================================================
-
 /// Length of the N32 master key (the RFC 5705 exporter secret) we derive the
 /// N32-f key hierarchy from (TS 33.501 §13.2.4.4.1). A 64-octet master is a
 /// valid HKDF PRK (>= HashLen for SHA-256).
 pub const N32F_EXPORTER_SECRET_LEN: usize = 64;
-
-fn exporter_secret_store() -> &'static std::sync::RwLock<std::collections::HashMap<String, Vec<u8>>>
-{
-    static STORE: std::sync::OnceLock<
-        std::sync::RwLock<std::collections::HashMap<String, Vec<u8>>>,
-    > = std::sync::OnceLock::new();
-    STORE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
-}
-
-/// Deposit the RFC 5705 exporter secret derived from the N32-c TLS
-/// connection with `peer_fqdn`. Called by the TLS layer once nextgcore-sbi
-/// surfaces the connection; see `export_n32f_exporter_secret`.
-pub fn set_n32c_tls_exporter_secret(peer_fqdn: &str, secret: Vec<u8>) {
-    if let Ok(mut store) = exporter_secret_store().write() {
-        store.insert(normalized_sepp_fqdn(peer_fqdn), secret);
-    }
-}
-
-/// Fetch the exporter secret previously deposited for `peer_fqdn`.
-pub fn take_n32c_tls_exporter_secret(peer_fqdn: &str) -> Option<Vec<u8>> {
-    exporter_secret_store()
-        .write()
-        .ok()
-        .and_then(|mut s| s.remove(&normalized_sepp_fqdn(peer_fqdn)))
-}
 
 /// Production-strict gate for the deterministic no-TLS key-derivation fallback
 /// (sepp-10). `false` by default: in production the N32-f master key MUST come
@@ -692,23 +664,24 @@ fn no_tls_fallback(ctx_id_initiator: &str, ctx_id_responder: &str) -> Vec<u8> {
 }
 
 /// Resolve the 64-octet N32 master used to derive the N32-f key hierarchy with
-/// `peer_fqdn` (TS 33.501 §13.2.4.4.1). Prefers the real RFC 5705 secret
-/// deposited by the N32-c TLS layer (label `EXPORTER_3GPP_N32_MASTER`,
-/// Length=64). When absent:
+/// `peer_fqdn` (TS 33.501 §13.2.4.4.1): `secret`, the RFC 5705 secret of the TLS
+/// connection that carried the parameter exchange (label
+/// `EXPORTER_3GPP_N32_MASTER`, Length=64). When absent:
 /// - if `allow_fallback` (lab/test transport) → the deterministic,
 ///   context-bound [`no_tls_fallback`] so both peers still agree;
 /// - otherwise (production, sepp-10) → `Err` so the exchange-params flow fails
 ///   cleanly (mapped to `UNAVAILABLE_PRINS_CONTEXT`). The no-TLS path is thus
 ///   unreachable in a default (strict) build.
 fn resolve_exporter_secret(
+    secret: Option<&[u8]>,
     peer_fqdn: &str,
     ctx_id_initiator: &str,
     ctx_id_responder: &str,
     allow_fallback: bool,
 ) -> Result<Vec<u8>, String> {
-    if let Some(secret) = take_n32c_tls_exporter_secret(peer_fqdn) {
+    if let Some(secret) = secret {
         log::debug!("[{peer_fqdn}] N32-f key derived from N32-c TLS exporter (TS 33.501)");
-        return Ok(secret);
+        return Ok(secret.to_vec());
     }
     if allow_fallback {
         log::warn!(
@@ -763,10 +736,12 @@ impl std::fmt::Display for ExchangeParamsError {
 
 /// Handle an exchange-params request (responder side). Selects cipher
 /// suites, allocates a local N32-f context ID, derives and installs the
-/// session key on `node`, and returns the response to send.
+/// session key on `node`, and returns the response to send. `secret` is the
+/// exporter secret of the TLS connection the request came on.
 pub fn handle_exchange_params_request(
     node: &mut SeppNode,
     req: &SecParamExchReqData,
+    secret: Option<&[u8]>,
 ) -> Result<SecParamExchRspData, ExchangeParamsError> {
     // `sender` is optional: absent means "the peer this association is with".
     // Present-and-different is still a mismatch, because a body naming a third party
@@ -808,6 +783,7 @@ pub fn handle_exchange_params_request(
     // messages we originate. The canonical context ID `{initiator}-{responder}`
     // makes both peers derive identical material.
     let master = resolve_exporter_secret(
+        secret,
         &sender,
         &req.n32f_context_id,
         &local_context_id,
@@ -862,11 +838,13 @@ pub fn handle_exchange_params_request(
 }
 
 /// Handle an exchange-params response (initiator side). Verifies the
-/// selected suites, derives and installs the session key on `node`.
+/// selected suites, derives and installs the session key on `node`. `secret` is
+/// the exporter secret of the TLS connection that carried the exchange.
 pub fn handle_exchange_params_response(
     node: &mut SeppNode,
     sent_req: &SecParamExchReqData,
     rsp: &SecParamExchRspData,
+    secret: Option<&[u8]>,
 ) -> Result<(), String> {
     // Optional `sender`, same rule as the request leg.
     let sender = match rsp.sender.as_deref().filter(|s| !s.is_empty()) {
@@ -902,6 +880,7 @@ pub fn handle_exchange_params_response(
     // we originate. The canonical context ID `{initiator}-{responder}` makes
     // both peers derive identical material.
     let master = resolve_exporter_secret(
+        secret,
         &sender,
         &sent_req.n32f_context_id,
         &rsp.n32f_context_id,
@@ -1105,9 +1084,39 @@ mod tests {
             supported_features: Some("1".to_string()),
         };
 
-        let result = handle_security_capability_response(&mut node, &rsp_data);
+        let offered = [SecurityCapability::Tls];
+        let result = handle_security_capability_response(&mut node, &offered, &rsp_data);
         assert!(result.is_ok());
         assert_eq!(node.negotiated_security_scheme, SecurityCapability::Tls);
+    }
+
+    /// NONE answers a request that offered NONE, the end of the security, and no
+    /// other one.
+    #[test]
+    fn none_is_selected_only_when_it_was_offered() {
+        let _g = crate::context::lock_global_test_state();
+        sepp_self()
+            .write()
+            .unwrap()
+            .set_sender("sepp.local.example.com");
+        let answer = SecNegotiateRspData {
+            sender: "sepp.peer.example.com".to_string(),
+            selected_sec_capability: SecurityCapability::None,
+            ..Default::default()
+        };
+        for ending in [true, false] {
+            let mut node = SeppNode::new(1, "sepp.peer.example.com");
+            node.negotiated_security_scheme = SecurityCapability::Tls;
+            let request = crate::n32c_build::build_security_capability_request(&mut node, ending);
+            let offered = request.unwrap().supported_sec_capability_list;
+            let result = handle_security_capability_response(&mut node, &offered, &answer);
+            assert_eq!(result.is_ok(), ending, "{result:?}");
+            let wanted = match ending {
+                true => SecurityCapability::None,
+                false => SecurityCapability::Tls,
+            };
+            assert_eq!(node.negotiated_security_scheme, wanted);
+        }
     }
 
     #[test]
@@ -1313,10 +1322,10 @@ mod tests {
     #[test]
     fn test_resolve_exporter_secret_fallback_is_64_octets() {
         // No secret deposited for this peer, fallback allowed => fallback path.
-        let s1 =
-            resolve_exporter_secret("no-tls-peer.example.com", "ctx-i", "ctx-r", true).unwrap();
-        let s2 =
-            resolve_exporter_secret("no-tls-peer.example.com", "ctx-r", "ctx-i", true).unwrap();
+        let s1 = resolve_exporter_secret(None, "no-tls-peer.example.com", "ctx-i", "ctx-r", true)
+            .unwrap();
+        let s2 = resolve_exporter_secret(None, "no-tls-peer.example.com", "ctx-r", "ctx-i", true)
+            .unwrap();
         assert_eq!(s1.len(), 64);
         assert_eq!(s1, s2, "fallback is order-independent across the ctx pair");
     }
@@ -1327,10 +1336,11 @@ mod tests {
     /// deterministic 64-octet fallback.
     #[test]
     fn test_resolve_exporter_secret_strict_requires_tls() {
-        let err =
-            resolve_exporter_secret("strict-peer.example.com", "ci", "cr", false).unwrap_err();
+        let err = resolve_exporter_secret(None, "strict-peer.example.com", "ci", "cr", false)
+            .unwrap_err();
         assert!(err.contains("UNAVAILABLE_PRINS_CONTEXT"), "got: {err}");
-        let ok = resolve_exporter_secret("strict-peer.example.com", "ci", "cr", true).unwrap();
+        let ok =
+            resolve_exporter_secret(None, "strict-peer.example.com", "ci", "cr", true).unwrap();
         assert_eq!(ok.len(), 64);
     }
 
@@ -1357,7 +1367,7 @@ mod tests {
             ipx_provider_sec_info_list: None,
             sender_api_root: None,
         };
-        let err = handle_exchange_params_request(&mut node_b, &req).unwrap_err();
+        let err = handle_exchange_params_request(&mut node_b, &req, None).unwrap_err();
         assert!(err.to_string().contains("JWS cipher suite"), "got: {err}");
     }
 
@@ -1385,7 +1395,7 @@ mod tests {
             ipx_provider_sec_info_list: None,
             sender_api_root: None,
         };
-        let rsp = handle_exchange_params_request(&mut node_b, &req).unwrap();
+        let rsp = handle_exchange_params_request(&mut node_b, &req, None).unwrap();
         assert_eq!(rsp.selected_jwe_cipher_suite, "A128GCM");
         assert_eq!(
             crate::jose::JweEnc::from_name("A128GCM").unwrap().key_len(),
@@ -1406,9 +1416,8 @@ mod tests {
         }
 
         // The same RFC 5705 exporter secret both N32-c endpoints would see.
-        let exporter_secret = vec![0x5au8; N32F_EXPORTER_SECRET_LEN];
-        set_n32c_tls_exporter_secret("sepp-a.example.com", exporter_secret.clone());
-        set_n32c_tls_exporter_secret("sepp.local.example.com", exporter_secret);
+        let exporter_secret = [0x5au8; N32F_EXPORTER_SECRET_LEN];
+        let secret = Some(&exporter_secret[..]);
 
         // A builds the request, carrying its ES256 signing pubkey.
         let a_ctx_id = crate::prins::generate_n32f_context_id();
@@ -1430,7 +1439,7 @@ mod tests {
         // B (responder) handles it
         let mut node_b = SeppNode::new(10, "sepp-a.example.com");
         node_b.negotiated_security_scheme = SecurityCapability::Prins;
-        let rsp = handle_exchange_params_request(&mut node_b, &req).unwrap();
+        let rsp = handle_exchange_params_request(&mut node_b, &req, secret).unwrap();
         assert_eq!(rsp.selected_jwe_cipher_suite, "A256GCM");
         assert_eq!(rsp.selected_jws_cipher_suite, "ES256");
         // The responder advertises its own signing pubkey back via ipxProviderSecInfoList.
@@ -1440,7 +1449,7 @@ mod tests {
         // A (initiator) handles the response
         let mut node_a = SeppNode::new(11, "sepp.local.example.com");
         node_a.negotiated_security_scheme = SecurityCapability::Prins;
-        handle_exchange_params_response(&mut node_a, &req, &rsp).unwrap();
+        handle_exchange_params_response(&mut node_a, &req, &rsp, secret).unwrap();
 
         let sec_a = node_a.n32f_security.unwrap();
         let sec_b = node_b.n32f_security.unwrap();
@@ -1488,29 +1497,23 @@ mod tests {
             }]),
             sender_api_root: None,
         };
-        let secrets = || {
-            let secret = vec![0x5au8; N32F_EXPORTER_SECRET_LEN];
-            set_n32c_tls_exporter_secret("sepp-a.example.com", secret.clone());
-            set_n32c_tls_exporter_secret("sepp.local.example.com", secret);
-        };
+        let secret = Some(&[0x5au8; N32F_EXPORTER_SECRET_LEN][..]);
         let mut node_b = SeppNode::new(20, "sepp-a.example.com");
         node_b.negotiated_security_scheme = SecurityCapability::Prins;
         let mut node_a = SeppNode::new(21, "sepp.local.example.com");
         node_a.negotiated_security_scheme = SecurityCapability::Prins;
 
         // The first context, and SEQ state for it, as after its first message.
-        secrets();
         let req1 = request(&crate::prins::generate_n32f_context_id());
-        let rsp1 = handle_exchange_params_request(&mut node_b, &req1).unwrap();
-        handle_exchange_params_response(&mut node_a, &req1, &rsp1).unwrap();
+        let rsp1 = handle_exchange_params_request(&mut node_b, &req1, secret).unwrap();
+        handle_exchange_params_response(&mut node_a, &req1, &rsp1, secret).unwrap();
         let old = node_b.n32f_security.as_ref().unwrap().kid.clone();
         assert_eq!(node_a.n32f_security.as_ref().unwrap().kid, old);
         crate::prins::seed_context_state(&old);
 
         // The responder replaces it.
-        secrets();
         let req2 = request(&crate::prins::generate_n32f_context_id());
-        let rsp2 = handle_exchange_params_request(&mut node_b, &req2).unwrap();
+        let rsp2 = handle_exchange_params_request(&mut node_b, &req2, secret).unwrap();
         assert_ne!(node_b.n32f_security.as_ref().unwrap().kid, old);
         assert_eq!(
             crate::prins::context_state_len(&old),
@@ -1520,7 +1523,7 @@ mod tests {
 
         // The initiator replaces it too.
         crate::prins::seed_context_state(&old);
-        handle_exchange_params_response(&mut node_a, &req2, &rsp2).unwrap();
+        handle_exchange_params_response(&mut node_a, &req2, &rsp2, secret).unwrap();
         assert_ne!(node_a.n32f_security.as_ref().unwrap().kid, old);
         assert_eq!(
             crate::prins::context_state_len(&old),
@@ -1534,12 +1537,8 @@ mod tests {
     /// this used to be refused with `MANDATORY_IE_INCORRECT` → 400 twice over: once
     /// by serde on the bare `String`, once by an explicit empty-string check.
     ///
-    /// Also pins what the absence falls back TO. With the no-TLS fallback DISABLED,
-    /// key derivation succeeds only if an N32-c exporter secret is found under the
-    /// peer FQDN — so depositing one solely under the association's FQDN and watching
-    /// the omitted-sender request succeed proves the fallback resolved to that FQDN
-    /// and not to something else. A fallback that used some other FQDN would produce
-    /// a handshake that "succeeds" and then cannot decrypt anything.
+    /// Without the exporter secret of the connection, and with the no-TLS fallback
+    /// disabled, the exchange fails.
     #[test]
     fn exchange_params_accepts_an_omitted_sender_and_uses_the_association_fqdn() {
         let _g = crate::context::lock_global_test_state();
@@ -1559,23 +1558,17 @@ mod tests {
             sender_api_root: None,
         };
 
-        // Strict: no exporter secret means no key hierarchy, so a secret found is
-        // proof of which FQDN was looked up.
         set_allow_insecure_no_tls(false);
-        set_n32c_tls_exporter_secret("sepp-nosender.example.com", vec![0x5a; 64]);
+        let secret = [0x5a; N32F_EXPORTER_SECRET_LEN];
         let mut node_absent = SeppNode::new(21, "sepp-nosender.example.com");
         node_absent.negotiated_security_scheme = SecurityCapability::Prins;
-        let rsp = handle_exchange_params_request(&mut node_absent, &base)
+        let rsp = handle_exchange_params_request(&mut node_absent, &base, Some(&secret))
             .expect("an omitted sender must be accepted and resolve to the association FQDN");
         assert_eq!(rsp.selected_jws_cipher_suite, "ES256");
 
-        // Discriminating half: with the secret deposited under a DIFFERENT FQDN, the
-        // same request must fail — otherwise the assertion above would pass for an
-        // implementation that resolves the peer to anything at all.
-        set_n32c_tls_exporter_secret("sepp-somewhere-else.example.com", vec![0x5a; 64]);
         let mut node_wrong = SeppNode::new(24, "sepp-nosender.example.com");
         node_wrong.negotiated_security_scheme = SecurityCapability::Prins;
-        let err = handle_exchange_params_request(&mut node_wrong, &base).unwrap_err();
+        let err = handle_exchange_params_request(&mut node_wrong, &base, None).unwrap_err();
         assert!(
             err.to_string().contains("UNAVAILABLE_PRINS_CONTEXT"),
             "got {err}"
@@ -1589,7 +1582,7 @@ mod tests {
             sender: Some("sepp-nosender.example.com".to_string()),
             ..base.clone()
         };
-        handle_exchange_params_request(&mut node_explicit, &explicit)
+        handle_exchange_params_request(&mut node_explicit, &explicit, None)
             .expect("an explicit sender is still accepted");
 
         // A sender naming a THIRD party on this association is still a mismatch: it
@@ -1600,7 +1593,7 @@ mod tests {
             sender: Some("sepp-elsewhere.example.com".to_string()),
             ..base.clone()
         };
-        let err = handle_exchange_params_request(&mut node_other, &impostor).unwrap_err();
+        let err = handle_exchange_params_request(&mut node_other, &impostor, None).unwrap_err();
         assert!(err.to_string().contains("FQDN mismatch"), "got {err}");
     }
 
@@ -1628,7 +1621,7 @@ mod tests {
             ipx_provider_sec_info_list: None,
             sender_api_root: None,
         };
-        let rsp = handle_exchange_params_request(&mut node_b, &req).unwrap();
+        let rsp = handle_exchange_params_request(&mut node_b, &req, None).unwrap();
         assert_eq!(rsp.selected_jws_cipher_suite, "ES256");
         // And the responder advertises ITS signing key via ipxProviderSecInfoList.
         assert!(rsp.ipx_provider_sec_info_list.is_some());
@@ -1722,7 +1715,7 @@ mod tests {
             ipx_provider_sec_info_list: None,
             sender_api_root: None,
         };
-        assert!(handle_exchange_params_request(&mut node_b, &req).is_err());
+        assert!(handle_exchange_params_request(&mut node_b, &req, None).is_err());
     }
 
     // ------------------------------------------------------------------
@@ -1794,7 +1787,7 @@ mod tests {
 
         let mut node_b = SeppNode::new(20, "sepp-neg-peer.example.com");
         node_b.negotiated_security_scheme = SecurityCapability::Prins;
-        let rsp = handle_exchange_params_request(&mut node_b, &req).unwrap();
+        let rsp = handle_exchange_params_request(&mut node_b, &req, None).unwrap();
 
         // The response carries the selected policy with the intersected types
         // and echoes the selected security profiles.

@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use nextgcore_core::plmn::{check_digits, PlmnPart};
 use nextgcore_sbi::tls::ClientTrustAnchor;
 
-use crate::context::{normalized_sepp_fqdn, PlmnId, MAX_NUM_OF_PLMN};
+use crate::context::{
+    normalized_sepp_fqdn, PlmnId, SecurityCapability, SecurityCapabilityConfig, MAX_NUM_OF_PLMN,
+};
 
 /// The configured peer SEPPs with the PLMN IDs each one may represent.
 #[derive(Debug, Clone, Default)]
@@ -24,6 +26,8 @@ pub struct PeerPolicy {
     cas: BTreeMap<String, String>,
     /// Every configured peer, by `--peer-plmn` or `--peer-sepp`.
     known: BTreeSet<String>,
+    /// The security mechanism of each peer that has one (`--peer-security`).
+    security: BTreeMap<String, SecurityCapability>,
 }
 
 /// Why a peer SEPP's claim is refused.
@@ -112,6 +116,7 @@ impl PeerPolicy {
             peers,
             serving: serving.to_vec(),
             cas: BTreeMap::new(),
+            security: BTreeMap::new(),
         })
     }
 
@@ -139,6 +144,50 @@ impl PeerPolicy {
             }
         }
         Ok(self)
+    }
+
+    /// Add the `--peer-security` entries; the peers are known by now
+    /// ([`Self::with_cas`]). An error when an entry names no configured peer, when
+    /// a peer has two, or when this SEPP does not have the mechanism (`own`).
+    pub fn with_security(
+        mut self,
+        entries: &[(String, SecurityCapability)],
+        own: &SecurityCapabilityConfig,
+    ) -> Result<Self, String> {
+        for (fqdn, security) in entries {
+            let fqdn = normalized_sepp_fqdn(fqdn);
+            if !self.known.contains(&fqdn) {
+                return Err(format!(
+                    "--peer-security names [{fqdn}], which has no --peer-plmn and no --peer-sepp"
+                ));
+            }
+            if *security == SecurityCapability::Prins && !own.prins {
+                return Err(format!(
+                    "--peer-security {fqdn}=prins needs --prins, which is not given"
+                ));
+            }
+            if self.security.insert(fqdn.clone(), *security).is_some() {
+                return Err(format!("--peer-security is given twice for [{fqdn}]"));
+            }
+        }
+        Ok(self)
+    }
+
+    /// The security mechanisms this SEPP announces to peer SEPP `fqdn` and
+    /// accepts from it: the configured one only (TS 33.501 §13.5, the local
+    /// policy), else all that it has (`own`).
+    pub fn security_with(
+        &self,
+        fqdn: &str,
+        own: &SecurityCapabilityConfig,
+    ) -> SecurityCapabilityConfig {
+        match self.security.get(&normalized_sepp_fqdn(fqdn)) {
+            Some(only) => SecurityCapabilityConfig {
+                tls: own.tls && *only == SecurityCapability::Tls,
+                prins: own.prins && *only == SecurityCapability::Prins,
+            },
+            None => own.clone(),
+        }
     }
 
     /// The CA bundle of peer SEPP `fqdn`, if it has its own.

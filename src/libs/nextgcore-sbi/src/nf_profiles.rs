@@ -112,6 +112,35 @@ pub fn narrow_services_to_profile(profile: &mut serde_json::Value) -> Vec<String
     withheld
 }
 
+/// Let the NWDAF see the NF, but use none of its services (#2699). The NWDAF subscribes
+/// to the status of every NF for its NF load analytics (TS 23.288 §6.5), and the NRF
+/// tells a subscriber only of the NFs whose `allowedNfTypes` admit its type.
+///
+/// A service without a list of its own follows the profile's (TS 29.510 Table
+/// 6.1.6.2.3-1 NOTE 5), so it first gets the profile's list as it was. A profile
+/// without a list, or with an empty one, admits the NWDAF already.
+pub fn visible_to_nwdaf(mut profile: serde_json::Value) -> serde_json::Value {
+    let listed = |v: &serde_json::Value| -> Option<Vec<serde_json::Value>> {
+        let list = v.get("allowedNfTypes")?.as_array()?;
+        (!list.is_empty()).then(|| list.clone())
+    };
+    let Some(mut allowed) = listed(&profile) else {
+        return profile;
+    };
+    if let Some(services) = profile.get_mut("nfServices").and_then(|s| s.as_array_mut()) {
+        for service in services.iter_mut().filter(|s| listed(s).is_none()) {
+            service["allowedNfTypes"] = serde_json::json!(allowed);
+        }
+    }
+    let nwdaf = crate::types::NfType::Nwdaf.to_str();
+    let admits = |t: &serde_json::Value| t.as_str().is_some_and(|t| t.eq_ignore_ascii_case(nwdaf));
+    if !allowed.iter().any(admits) {
+        allowed.push(serde_json::json!(nwdaf));
+        profile["allowedNfTypes"] = serde_json::json!(allowed);
+    }
+    profile
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +180,35 @@ mod tests {
         let mut after = before.clone();
         assert!(narrow_services_to_profile(&mut after).is_empty());
         assert_eq!(after, before);
+    }
+
+    #[test]
+    fn the_nwdaf_sees_the_nf_and_no_service_opens_to_it() {
+        let shown = visible_to_nwdaf(json!({
+            "allowedNfTypes": ["SMF", "AMF"],
+            "nfServices": [
+                {"serviceName": "own", "allowedNfTypes": ["AMF"]},
+                {"serviceName": "no-list"},
+                {"serviceName": "empty-list", "allowedNfTypes": []},
+            ],
+        }));
+        assert_eq!(
+            shown,
+            json!({
+                "allowedNfTypes": ["SMF", "AMF", "NWDAF"],
+                "nfServices": [
+                    {"serviceName": "own", "allowedNfTypes": ["AMF"]},
+                    {"serviceName": "no-list", "allowedNfTypes": ["SMF", "AMF"]},
+                    {"serviceName": "empty-list", "allowedNfTypes": ["SMF", "AMF"]},
+                ],
+            })
+        );
+        assert_eq!(visible_to_nwdaf(shown.clone()), shown, "once is enough");
+        for open in [
+            json!({"nfServices": [{"serviceName": "a"}]}),
+            json!({"allowedNfTypes": []}),
+        ] {
+            assert_eq!(visible_to_nwdaf(open.clone()), open);
+        }
     }
 }

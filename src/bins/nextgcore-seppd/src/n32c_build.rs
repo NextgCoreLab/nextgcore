@@ -18,7 +18,7 @@ pub fn build_security_capability_request(
     let (sender, security_capability, target_apiroot_supported, serving_plmn_ids) = {
         if let Ok(context) = ctx.read() {
             let sender = context.sender.clone()?;
-            let security_capability = context.security_capability.clone();
+            let security_capability = context.security_with(&node.receiver);
             let target_apiroot_supported = context.target_apiroot_supported;
             // Serving PLMN IDs from configuration (set via set_serving_plmn_ids)
             let serving_plmn_ids: Vec<PlmnId> = context.serving_plmn_ids.clone();
