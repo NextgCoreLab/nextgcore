@@ -33,6 +33,11 @@ pub fn start(name: &str, yaml: &str) -> NfProcess {
 /// regression that accepts the config would leave senfd running, so it is
 /// killed after 30 s and the test fails rather than hangs.
 pub fn start_fails(name: &str, yaml: &str) -> String {
+    start_fails_under("dev", name, yaml)
+}
+
+/// [`start_fails`] under the SBI profile `profile`.
+pub fn start_fails_under(profile: &str, name: &str, yaml: &str) -> String {
     let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let config = dir.join("senf.yaml");
@@ -42,7 +47,7 @@ pub fn start_fails(name: &str, yaml: &str) -> String {
         .arg(&config)
         .args(["--sbi-addr", "127.0.0.1", "--sbi-port", "0"])
         .args(["--nrf-uri", "http://127.0.0.1:1"])
-        .env("NEXTGCORE_SBI_PROFILE", "dev")
+        .env("NEXTGCORE_SBI_PROFILE", profile)
         .env("SENF_METRICS_PORT", "0")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

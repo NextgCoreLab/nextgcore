@@ -87,12 +87,13 @@ use crate::notify::{Notification, Notifier};
 use crate::refusals::Refusals;
 use crate::report;
 use crate::subscription::{self, EventKind, ReportingMode, Subscription};
+use crate::tracker::SenE;
 pub use crate::tracking::ReportedObject;
 use crate::tracking::{self, Tracking};
 use nextgcore_sbi::message::{InvalidParam, ProblemDetails, SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{send_error, send_method_not_allowed};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -146,6 +147,9 @@ pub struct Stored {
     /// An S-E subscription's watches, one per event condition, in order;
     /// none for any other mode or without an origin.
     pub watches: Vec<Watch>,
+    /// Every requested area (the target area and each event condition's) in
+    /// the tracking frame, for SenE selection; `None` when one is not known.
+    pub areas: Option<Vec<AreaEnu>>,
 }
 
 /// One S-E event condition's watch over the tracked objects.
@@ -173,7 +177,14 @@ impl Stored {
             truth: TruthStore::default(),
             target_enu: None,
             watches: Vec::new(),
+            areas: None,
         }
+    }
+
+    /// Whether the sensing time window is open at `now_ms`.
+    fn open(&self, now_ms: i64) -> bool {
+        let (start, end) = self.sub.window_s;
+        start.saturating_mul(1000) <= now_ms && now_ms < end.saturating_mul(1000)
     }
 
     /// An S-E Notify: `crossing` of `object` at `t_ms`.
@@ -235,12 +246,25 @@ impl Stored {
 
     /// The objects of `all` this subscription reports: none without a target
     /// area in the tracking frame.
-    fn in_scope(&self, origin: GeoOrigin, all: &[ReportedObject]) -> Vec<ReportedObject> {
+    fn in_scope(
+        &self,
+        origin: GeoOrigin,
+        geoid_height_m: f64,
+        all: &[ReportedObject],
+    ) -> Vec<ReportedObject> {
         let Some(target) = &self.target_enu else {
             return Vec::new();
         };
         all.iter()
-            .filter(|o| report::in_scope(origin, target, self.sub.altitude, &o.estimate))
+            .filter(|o| {
+                report::in_scope(
+                    origin,
+                    target,
+                    self.sub.altitude,
+                    geoid_height_m,
+                    &o.estimate,
+                )
+            })
             .copied()
             .collect()
     }
@@ -356,6 +380,8 @@ pub trait NotifyHook: Send + Sync {
 struct Sensing {
     tracking: Arc<Tracking>,
     origin: GeoOrigin,
+    /// The geoid's height above the ellipsoid there, metres, when configured.
+    geoid_height_m: Option<f64>,
 }
 
 /// The Nsenf service state.
@@ -448,8 +474,31 @@ impl Nsenf {
     /// so target areas and locations can be converted. Without it reports
     /// carry no objects.
     pub fn with_sensing(mut self, tracking: Arc<Tracking>, origin: GeoOrigin) -> Self {
-        self.sensing = Some(Sensing { tracking, origin });
+        self.sensing = Some(Sensing {
+            tracking,
+            origin,
+            geoid_height_m: None,
+        });
         self
+    }
+
+    /// The geoid's height above the WGS-84 ellipsoid in the sensing area
+    /// (`senf.tracking.origin.geoid_height`). Without it an `altitudeRange`,
+    /// which is above sea level, is refused. After [`Self::with_sensing`].
+    pub fn with_geoid_height(mut self, height_m: Option<f64>) -> Self {
+        if let Some(s) = &mut self.sensing {
+            s.geoid_height_m = height_m;
+        }
+        self
+    }
+
+    /// Every area of `sub` in the tracking frame; `None` without an origin or
+    /// when one has no extent there.
+    fn areas(&self, sub: &Subscription) -> Option<Vec<AreaEnu>> {
+        let origin = self.sensing.as_ref()?.origin;
+        sub.areas()
+            .map(|a| AreaEnu::new(polygon_enu(&origin, a)).ok())
+            .collect()
     }
 
     /// Call `hook` at each S-P report and each subscription's end.
@@ -537,7 +586,10 @@ impl Nsenf {
                 continue;
             };
             let objects = match (&self.sensing, &all) {
-                (Some(sensing), Some(all)) => s.in_scope(sensing.origin, all),
+                (Some(sensing), Some(all)) => {
+                    // Without a geoid height no altitudeRange was accepted.
+                    s.in_scope(sensing.origin, sensing.geoid_height_m.unwrap_or(0.0), all)
+                }
                 _ => Vec::new(),
             };
             if let Some(hook) = &self.hook {
@@ -599,10 +651,29 @@ impl Nsenf {
     /// Whether the SenF wants sensing data at `now_ms`: some subscription's
     /// sensing time window is open. SEN2 turns its SenEs ACTIVE on it.
     pub fn sensing_wanted(&self, now_ms: i64) -> bool {
-        self.subs().values().any(|s| {
-            let (start, end) = s.sub.window_s;
-            start.saturating_mul(1000) <= now_ms && now_ms < end.saturating_mul(1000)
-        })
+        self.subs().values().any(|s| s.open(now_ms))
+    }
+
+    /// Those of `senes` that cover part of an area requested by a subscription
+    /// whose sensing time window is open at `now_ms` (TS 23.137 §5.2.2): the
+    /// area lies within the sensing range, measured on the ground. `None` when
+    /// that cannot be told: no window is open, or senfd has no origin.
+    pub fn covering(&self, now_ms: i64, senes: &[SenE]) -> Option<BTreeSet<String>> {
+        let subs = self.subs();
+        let mut areas = Vec::new();
+        for s in subs.values().filter(|s| s.open(now_ms)) {
+            areas.extend(s.areas.as_ref()?);
+        }
+        if areas.is_empty() {
+            return None;
+        }
+        let covers = |s: &&SenE| {
+            let [e, n, _] = s.position_enu_m;
+            areas
+                .iter()
+                .any(|a| a.signed_distance([e, n]) >= -s.sensing_range_m)
+        };
+        Some(senes.iter().filter(covers).map(|s| s.id.clone()).collect())
     }
 
     /// Answer `req` if it is an Nsenf request; `None` for any other path.
@@ -669,6 +740,20 @@ impl Nsenf {
     fn validate(&self, req: &SbiRequest) -> Result<(Subscription, Value), Refusal> {
         let body = Self::body(req)?;
         let sub = subscription::parse(&body, (self.clock)().div_euclid(1000))?;
+        let geoid_unknown = self
+            .sensing
+            .as_ref()
+            .is_some_and(|s| s.geoid_height_m.is_none());
+        if sub.altitude.is_some() && geoid_unknown {
+            return Err(Refusal {
+                status: 400,
+                cause: "OPTIONAL_IE_INCORRECT",
+                detail: "altitudeRange is above sea level, and this SenF has no geoid height \
+                         for the area (senf.tracking.origin.geoid_height)"
+                    .into(),
+                param: Some(("/altitudeRange".into(), "not supported here".into())),
+            });
+        }
         Ok((sub, body))
     }
 
@@ -726,6 +811,7 @@ impl Nsenf {
             );
             let mut stored = Stored::new(sub, req.oauth2_subject.clone(), body.clone(), now);
             stored.target_enu = self.target_enu(&stored.sub);
+            stored.areas = self.areas(&stored.sub);
             stored.watches = self.watches(&id, &stored.sub, &[]);
             subs.insert(id.clone(), stored);
             id
@@ -789,6 +875,7 @@ impl Nsenf {
             slot.next_report_ms = first_report_ms(&sub, (self.clock)());
             slot.reports = 0;
             slot.target_enu = self.target_enu(&sub);
+            slot.areas = self.areas(&sub);
             slot.watches = self.watches(id, &sub, &slot.watches);
             slot.sub = sub;
             slot.body = body.clone();
@@ -1694,6 +1781,7 @@ mod tests {
         let (n, got) = nsenf_at(now.clone());
         let n = n
             .with_sensing(t.clone(), ORIGIN)
+            .with_geoid_height(Some(0.0))
             .with_notify_hook(seen.clone());
         (n, got, seen, t)
     }
@@ -2249,5 +2337,68 @@ mod tests {
             1,
             "the epoch is in the rolling verdict"
         );
+    }
+
+    /// #3101: an `altitudeRange` is above sea level. Without a geoid height
+    /// senfd cannot apply it, so Subscribe and Modify refuse it and a request
+    /// without one is served; with one it is accepted.
+    #[tokio::test]
+    async fn an_altitude_range_without_a_geoid_height_is_refused_3101() {
+        let now = Arc::new(AtomicI64::new(0));
+        let (n, _got, _seen, _t) = sensing_at(&now);
+        let mut v = s_p();
+        v["altitudeRange"] = json!({"min": 0.0, "max": 120.0});
+        let loc = create(&n, &v, None);
+        let n = n.with_geoid_height(None);
+        for (method, uri) in [("POST", COLLECTION), ("PUT", loc.as_str())] {
+            let r = call(&n, method, uri, Some(&v), None);
+            assert_eq!(r.status, 400, "{method}");
+            let p = problem(&r);
+            assert_eq!(p["cause"], "OPTIONAL_IE_INCORRECT", "{method}");
+            assert_eq!(p["invalidParams"][0]["param"], "/altitudeRange");
+        }
+        assert_eq!(n.len(), 1);
+        create(&n, &s_p(), None);
+    }
+
+    /// #3100: which SenEs cover a requested area: the target area and an S-E
+    /// condition's, of subscriptions whose window is open, up to the sensing
+    /// range from the edge.
+    #[tokio::test]
+    async fn the_covering_senes_follow_the_open_subscriptions_3100() {
+        let sene = |id: &str, e: f64, range: f64| SenE {
+            id: id.into(),
+            position_enu_m: [e, 0.0, 10.0],
+            sensing_range_m: range,
+        };
+        // The target area reaches about 358 m east of the origin.
+        let senes = [
+            sene("in", 0.0, 90.0),
+            sene("edge", 440.0, 90.0),
+            sene("short", 460.0, 90.0),
+            sene("long", 460.0, 200.0),
+        ];
+        let now = Arc::new(AtomicI64::new(0));
+        let (n, _got, _seen, _t) = sensing_at(&now);
+        let at = now.load(Ordering::SeqCst);
+        let ids = |c: Option<BTreeSet<String>>| c.map(|c| c.into_iter().collect::<Vec<_>>());
+        assert_eq!(n.covering(at, &senes), None, "nothing is requested");
+        let mut later = s_p();
+        later["sensingTimeWindow"] =
+            json!({"start": "2026-12-18T12:30:00Z", "end": "2026-12-18T13:00:00Z"});
+        create(&n, &later, None);
+        assert_eq!(n.covering(at, &senes), None, "its window is not open");
+        let loc = create(&n, &s_p(), None);
+        let all = vec!["edge".to_string(), "in".into(), "long".into()];
+        assert_eq!(ids(n.covering(at, &senes)), Some(all));
+        // A Modify moves the area: 0.004 degrees from the south-west corner.
+        let mut v = s_p();
+        v["targetSensingArea"] = square(10.0, 50.0, 0.001);
+        assert_eq!(call(&n, "PUT", &loc, Some(&v), None).status, 200);
+        assert_eq!(ids(n.covering(at, &senes)), Some(vec![]));
+        // Without an origin no area is known.
+        let (blind, _) = nsenf_at(now.clone());
+        create(&blind, &s_p(), None);
+        assert_eq!(blind.covering(at, &senes), None);
     }
 }
