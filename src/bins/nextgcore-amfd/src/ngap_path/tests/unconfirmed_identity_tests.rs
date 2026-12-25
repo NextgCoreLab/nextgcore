@@ -296,6 +296,19 @@ impl Rig {
         (id, ran)
     }
 
+    /// The claimant failed as the owner, and is asked for its SUCI: that of subscriber `n`
+    /// (< 100), who is authenticated.
+    async fn identify(&mut self, id: u64, ran: u32, n: u8) {
+        assert_eq!(self.plain_downlinks(), vec![message_type::IDENTITY_REQUEST]);
+        // The 5GS mobile identity of `as_itself`: LV-E at octet 5 of the request.
+        let response = plain(message_type::IDENTITY_RESPONSE, &as_itself(n)[4..19]);
+        self.uplink(id, ran, &response).await;
+        assert_eq!(
+            self.plain_downlinks(),
+            vec![message_type::AUTHENTICATION_REQUEST]
+        );
+    }
+
     pub(super) async fn uplink(&mut self, id: u64, ran: u32, nas: &[u8]) {
         self.server
             .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(id, ran, nas))
@@ -630,6 +643,8 @@ async fn a_wrong_authentication_response_ends_only_the_claimant() {
     let mut owner = rig.owner(7).await;
     let (id, ran) = rig.claim(&owner).await;
     rig.uplink(id, ran, &wrong_authentication_response()).await;
+    rig.identify(id, ran, 7).await;
+    rig.uplink(id, ran, &wrong_authentication_response()).await;
     rig.assert_claimant_gone(id, true);
     rig.assert_untouched(&mut owner).await;
     rig.finish(&owner, &[]);
@@ -642,10 +657,12 @@ async fn repeated_authentication_failures_end_only_the_claimant() {
     let (id, ran) = rig.claim(&owner).await;
     let failure = plain(message_type::AUTHENTICATION_FAILURE, &[20]);
     rig.uplink(id, ran, &failure).await;
+    rig.identify(id, ran, 8).await;
+    rig.uplink(id, ran, &failure).await;
     assert_eq!(
         rig.plain_downlinks(),
         vec![message_type::AUTHENTICATION_REQUEST],
-        "the owner's identity is still what is authenticated"
+        "one more attempt"
     );
     rig.uplink(id, ran, &failure).await;
     rig.assert_claimant_gone(id, true);
