@@ -25,6 +25,7 @@ change-first  changes  PUT  amf-changes  {"supportedNssaiAvailabilityData":[{"ta
 change-sub-stays  changes  POST  -  {"nfNssaiAvailabilityUri":"http://127.0.0.1:9/@RUN@-stays/cb","event":"SNSSAI_STATUS_CHANGE_REPORT","supportedFeatures":"1","taiList":[{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000301"}]}  201 000301=1 closed=001-01:2
 change-sub-goes  changes  POST  -  {"nfNssaiAvailabilityUri":"http://127.0.0.1:9/@RUN@-goes/cb","event":"SNSSAI_STATUS_CHANGE_REPORT","supportedFeatures":"1","taiList":[{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000302"}]}  201 000302=1 closed=001-01:2
 change-same  changes  PUT  amf-changes  {"supportedNssaiAvailabilityData":[{"tai":{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000301"},"supportedSnssaiList":[{"sst":1}]},{"tai":{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000302"},"supportedSnssaiList":[{"sst":1}]}]}  200 000301=1 closed=001-01:2 + 000302=1 closed=001-01:2
+change-quiet  changes  TOLD  goes  -  0
 change-gone  changes  PUT  amf-changes  {"supportedNssaiAvailabilityData":[{"tai":{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000301"},"supportedSnssaiList":[{"sst":1}]}]}  200 000301=1 closed=001-01:2
 change-told-goes  changes  TOLD  goes  -  1
 change-told-stays  changes  TOLD  stays  -  0
