@@ -65,6 +65,7 @@ fn provisioned_rule(r: &nextgcore_dbi::NextgcorePccRule) -> PccRule {
     PccRule {
         id: r.id.clone().expect("value expected"),
         precedence: r.precedence as u32,
+        monitoring_key: r.monitoring_key.clone(),
         qos_index: r.qos.index,
         arp: (r.qos.arp.priority_level > 0).then_some(crate::npcf_handler::QosArp {
             priority_level: r.qos.arp.priority_level,
@@ -199,6 +200,9 @@ impl SessionData {
 pub struct PccRule {
     pub id: String,
     pub precedence: u32,
+    /// The usage limit its traffic counts for (#2873).
+    #[serde(default)]
+    pub monitoring_key: Option<String>,
     pub qos_index: u8,
     /// Its own ARP. `None`: that of the session (#2850).
     #[serde(default)]

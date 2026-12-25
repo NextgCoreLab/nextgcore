@@ -693,6 +693,9 @@ pub struct PcfSess {
     /// `access_type`.
     #[serde(default)]
     pub policy_dnn_data: Option<serde_json::Value>,
+    /// #2873: the usage monitoring of the session. `#[serde(default)]` for older snapshots.
+    #[serde(default)]
+    pub usage: crate::usage_mon::SessionUsage,
     /// The TSC management containers an AF (in practice the TSCTSF) supplied for
     /// this PDU session over `Npcf_PolicyAuthorization`, held for onward delivery
     /// to the SMF in the SM policy decision (#321, TS 23.502 Annex F.1).
@@ -833,6 +836,7 @@ impl PcfSess {
             rat_type: None,
             serving_network: None,
             policy_dnn_data: None,
+            usage: Default::default(),
             tsc_containers: Default::default(),
             origination_ms: None,
             authorised_session_data: None,

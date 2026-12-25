@@ -272,7 +272,11 @@ fn parse_ambr(doc: &Document) -> NextgcoreAmbr {
 
 /// Parse PCC rule from BSON document
 fn parse_pcc_rule(doc: &Document) -> NextgcorePccRule {
-    let mut pcc_rule = NextgcorePccRule::default();
+    let key = doc.get_str(NEXTGCORE_MONITORING_KEY_STRING).ok();
+    let mut pcc_rule = NextgcorePccRule {
+        monitoring_key: key.filter(|k| !k.is_empty()).map(String::from),
+        ..Default::default()
+    };
 
     // Parse QoS
     if let Ok(qos_doc) = doc.get_document(NEXTGCORE_QOS_STRING) {
@@ -342,6 +346,20 @@ fn parse_pcc_rule_qos(doc: &Document) -> NextgcoreQos {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2873: a PCC rule can have a monitoring key.
+    #[test]
+    fn a_pcc_rule_has_its_monitoring_key_2873() {
+        let keyed = mongodb::bson::doc! { "monitoring_key": "video" };
+        let rule = parse_pcc_rule(&keyed);
+        assert_eq!(rule.monitoring_key.as_deref(), Some("video"));
+        for none in [
+            mongodb::bson::doc! {},
+            mongodb::bson::doc! { "monitoring_key": 5 },
+        ] {
+            assert_eq!(parse_pcc_rule(&none).monitoring_key, None);
+        }
+    }
 
     /// **#264**: this parser fills the per-DNN default marker too.
     ///

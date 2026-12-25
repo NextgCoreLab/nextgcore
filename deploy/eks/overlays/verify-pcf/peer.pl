@@ -593,6 +593,39 @@ sub sm_policy { # MEMBERS...: of a PDU session, with the address 10.45.0.9 if th
     return wantarray ? ($at, $r->{json}) : $at;
 }
 
+sub case_usage_limit {
+    start();
+    my $all = { limitId => 'month', usageLimit => { totalVolume => 800_000_000 } };
+    my $left; # the UsageMonData
+    my $others = $role{udr}{answer};
+    role(udr => sub { my ($r) = @_;
+        return $others->($r) unless $r->{path} =~ m{/sm-data(/month)?};
+        if ($r->{method} eq 'PUT') { $left = $r->{json}; return [204] }
+        return $left ? [200, $left] : [404] if $1;
+        return [200, { smPolicySnssaiData => { '01' => { snssai => { sst => 1 }, smPolicyDnnData => { internet => { dnn => 'internet' } } } },
+            umDataLimits => { month => $all }, $left ? (umData => { month => $left }) : () }];
+    });
+    my $octets = sub { my ($decision) = @_; return $decision->{umDecs}{month}{volumeThreshold} };
+    my $session = sub { my ($n) = @_;
+        return sm_policy(pduSessionId => $n, notificationUri => at('smf') . "/callback/$n", suppFeat => \'"10"', ipv4Address => "10.45.0.$n");
+    };
+    my ($one, $first) = $session->(1);
+    my ($two, $second) = $session->(2);
+    show(first => $octets->($first), second => $octets->($second));
+    my $report = sub { return { refUmIds => 'month', volUsage => $_[0] } };
+    my $r = ask('POST', "$one/update", { repPolicyCtrlReqTriggers => ['US_RE'], accuUsageReports => [$report->(400_000_000)] });
+    my $saved = sub { my ($n) = @_; run(5, sub { $left && $left->{allowedUsage}{totalVolume} == $n }); return $left ? $left->{allowedUsage}{totalVolume} : undef };
+    show(report => $r->{status}, next => $octets->($r->{json}), saved => $saved->(400_000_000));
+    $r = ask('POST', "$one/delete", { accuUsageReports => [$report->(400_000_000)] });
+    my $gate = sub {
+        my ($told) = reverse seen('smf', qr{^/callback/2/update$});
+        my $gates = $told ? $told->{json}{smPolicyDecision}{traffContDecs} : {};
+        return (map { $gates->{$_}{flowStatus} } grep { /used-up/ } keys %$gates)[0];
+    };
+    run(5, sub { $gate->() });
+    show(delete => $r->{status}, saved => $saved->(0), other => $gate->());
+}
+
 sub case_af_events {
     start();
     my $at = sm_policy();
