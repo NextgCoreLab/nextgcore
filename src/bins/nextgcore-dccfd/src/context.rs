@@ -22,17 +22,9 @@ use crate::data_mgmt::{DataManagementSubsc, DataSource, SubscriptionScope};
 pub struct DccfSubscription {
     /// Subscription ID (UUID), the resource key.
     pub id: String,
-    /// Consumer callback URI (`notificURI`). Non-empty by construction: the
-    /// handler refuses a subscription without one.
-    pub notify_uri: String,
-    /// `notifCorrId`, echoed on every notification delivered to this consumer so
-    /// it can correlate. Previously not parsed anywhere in the crate.
-    pub notif_corr_id: String,
     /// What this subscription covers — the fan-out key.
     pub scope: SubscriptionScope,
-    /// The subscription resource as received, echoed on `201`, `GET` and `PUT`.
-    /// Stored rather than re-synthesised so the echo cannot drift from what the
-    /// consumer sent.
+    /// The subscription resource, with the consumer's callback URI and correlation ID.
     pub resource: DataManagementSubsc,
     /// #1909: the verified NF Instance ID of the consumer that created the
     /// subscription (`nextgcore_sbi::owner_binding`), the only one that may
@@ -146,10 +138,11 @@ pub fn dccf_context_add_subscription(sub_id: String) -> bool {
 pub fn dccf_context_add_subscription_with_uri(sub_id: String, notify_uri: String) -> bool {
     dccf_context_store_subscription(DccfSubscription {
         id: sub_id,
-        notify_uri,
-        notif_corr_id: String::new(),
         scope: SubscriptionScope::default(),
-        resource: DataManagementSubsc::default(),
+        resource: DataManagementSubsc {
+            notif_uri: notify_uri,
+            ..Default::default()
+        },
         owner: None,
     })
 }
@@ -167,14 +160,10 @@ pub fn dccf_context_store_subscription(sub: DccfSubscription) -> bool {
         return false;
     }
     if sub.scope.events.is_empty() {
-        // Not an error -- the schema permits a `dataSub` shape whose event scope
-        // this DCCF cannot determine -- but it IS the reason such a consumer
-        // receives nothing, so it must be visible rather than silent. Delivering
-        // to it anyway is the cross-consumer disclosure defect #112 names.
+        // The handler refuses such a request (#3279). Delivering to it is the
+        // disclosure defect #112 names.
         log::warn!(
-            "[DCCF] subscription {} has no determinable event scope: it will receive NO \
-             notifications. Supply anaSub.eventSubscriptions[].event, or a dataSub carrying an \
-             event identifier.",
+            "[DCCF] subscription {} names no event: it gets nothing",
             sub.id
         );
     }
@@ -279,8 +268,8 @@ pub fn dccf_context_fanout_notify(body: &str) -> Vec<(String, String)> {
     let targets: Vec<(String, String)> = c
         .subscription_map
         .values()
-        .filter(|s| !s.notify_uri.is_empty())
-        .map(|s| (s.id.clone(), s.notify_uri.clone()))
+        .filter(|s| !s.resource.notif_uri.is_empty())
+        .map(|s| (s.id.clone(), s.resource.notif_uri.clone()))
         .collect();
     c.fanout_count += targets.len() as u64;
     log::debug!(
@@ -446,20 +435,18 @@ static CLAIM_SEQ: AtomicU64 = AtomicU64::new(1);
 /// The consumer subscriptions a producer notification presented on `token` is
 /// for (#1518): those of the producer subscription holding it, created or in
 /// flight, that the notification's scope matches. `None` when no producer
-/// subscription holds `token`. Each entry is `(id, notificURI, notifCorrId)`;
-/// the caller performs the POSTs, because the context lock must not be held
-/// across network I/O.
+/// subscription holds `token`. The caller performs the POSTs, because the context
+/// lock must not be held across network I/O.
 ///
 /// Matching is on `(events, target)` (#112); see [`SubscriptionScope::matches`]
 /// for the rules, including why an indeterminate scope matches nothing. Before
 /// #1518 any notification on the one token-less URI reached every consumer whose
-/// scope it matched, whoever sent it. `notif_corr_id` is returned because each
-/// consumer's notification must echo ITS OWN correlation id.
+/// scope it matched, whoever sent it.
 pub fn dccf_context_fanout_for_token(
     token: &str,
     notif_scope: &SubscriptionScope,
     now: i64,
-) -> Option<Vec<(String, String, String)>> {
+) -> Option<Vec<DccfSubscription>> {
     let mut c = ctx().lock().unwrap();
     // Every entry is compared, in constant time.
     let mut consumers = None;
@@ -469,16 +456,16 @@ pub fn dccf_context_fanout_for_token(
         }
     }
     let consumers = consumers?;
-    let targets: Vec<(String, String, String)> = c
+    let targets: Vec<DccfSubscription> = c
         .subscription_map
         .values()
         .filter(|s| {
             consumers.contains(&s.id)
-                && !s.notify_uri.is_empty()
+                && !s.resource.notif_uri.is_empty()
                 && s.scope.matches(notif_scope)
                 && s.resource.wants_data_of(now)
         })
-        .map(|s| (s.id.clone(), s.notify_uri.clone(), s.notif_corr_id.clone()))
+        .cloned()
         .collect();
     c.fanout_count += targets.len() as u64;
     Some(targets)

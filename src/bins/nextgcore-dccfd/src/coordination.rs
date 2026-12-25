@@ -40,7 +40,8 @@ use crate::context::{
     dccf_context_record_producer_sub, ProducerClaim,
 };
 use crate::data_mgmt::{
-    data_specification, ends_by_itself, DataManagementSubsc, DataSource, SubscriptionScope,
+    data_specification, ends_by_itself, DataManagementSubsc, DataSource, SourceError,
+    SubscriptionScope,
 };
 use nextgcore_sbi::message::SbiResponse;
 use nextgcore_sbi::server::send_error;
@@ -164,10 +165,9 @@ pub enum Refusal {
     Disabled,
     /// No service of this DCCF collects from the source of the request.
     Unsupported(String),
-    /// The request names no source and there is not exactly one.
+    /// The request does not lead to one source: none is registered or named, there is more
+    /// than one, or it offers no event exposure.
     NoProducer(String),
-    /// The named source is not registered, or offers no event exposure.
-    UnknownProducer(String),
     /// The source or the NRF did not answer, or refused.
     ProducerFailed(String),
 }
@@ -183,13 +183,27 @@ impl Refusal {
                 None,
             ),
             Self::Unsupported(why) => send_error(501, "Not Implemented", why, None),
-            Self::NoProducer(why) => {
-                send_error(400, "Bad Request", why, Some("MANDATORY_IE_MISSING"))
-            }
-            Self::UnknownProducer(why) => {
-                send_error(400, "Bad Request", why, Some("OPTIONAL_IE_INCORRECT"))
-            }
+            // TS 29.574 Table 5.1.7.3-1.
+            Self::NoProducer(why) => send_error(
+                400,
+                "Bad Request",
+                why,
+                Some("SUBSCRIPTION_CANNOT_BE_SERVED"),
+            ),
             Self::ProducerFailed(why) => send_error(502, "Bad Gateway", why, None),
+        }
+    }
+}
+
+impl From<SourceError> for Refusal {
+    fn from(error: SourceError) -> Self {
+        match error {
+            SourceError::NotSupported(name) => {
+                Self::Unsupported(format!("this DCCF does not collect the data of {name}"))
+            }
+            SourceError::Unclear => {
+                Self::NoProducer("dataSub must have the subscription for one source".to_string())
+            }
         }
     }
 }
@@ -198,11 +212,16 @@ impl Refusal {
 /// the DCCF determines it when the request does not name it).
 pub async fn resolve_scope(sub: &DataManagementSubsc) -> Result<SubscriptionScope, Refusal> {
     let mut scope = SubscriptionScope::from_subsc(sub);
+    let (source, spec) = data_specification(sub)?;
+    // A notification reaches a consumer by its event.
+    if scope.events.is_empty() {
+        let why = "the subscription names no event";
+        return Err(Refusal::NoProducer(why.to_string()));
+    }
     if without_producer() {
         return Ok(scope);
     }
     let cfg = config().ok_or(Refusal::Disabled)?;
-    let (source, spec) = data_specification(sub).map_err(Refusal::Unsupported)?;
     if ends_by_itself(&spec) {
         scope.own = Some(uuid::Uuid::new_v4().to_string());
     }
@@ -233,7 +252,7 @@ pub async fn ensure_producer_subscription(
         return Ok(());
     }
     let cfg = config().ok_or(Refusal::Disabled)?;
-    let (source, spec) = data_specification(sub).map_err(Refusal::Unsupported)?;
+    let (source, spec) = data_specification(sub)?;
     // Reuse first: this is the whole point of the DCCF, so it must be checked
     // before any producer signalling. A claim that needs a create holds the
     // subscription in flight, so a concurrent consumer of the same scope reuses it.
@@ -306,7 +325,7 @@ async fn create_producer_subscription(
         let profile = fetch_nf_profile(&cfg.nrf_uri, &target).await?;
         let service = source.service_name();
         let api_root = event_exposure_endpoint(&profile, service).ok_or_else(|| {
-            Refusal::UnknownProducer(format!("NF {target} offers no {service} service"))
+            Refusal::NoProducer(format!("NF {target} offers no {service} service"))
         })?;
         // The consumer's own data specification under this DCCF's callback: the DCCF
         // subscribes on its behalf, it does not invent a subscription.
@@ -477,7 +496,7 @@ async fn discover_producer(
         .filter_map(|nf| nf.get("nfInstanceId")?.as_str())
         .collect();
     match (ids.as_slice(), set) {
-        ([], _) => Err(Refusal::UnknownProducer(format!(
+        ([], _) => Err(Refusal::NoProducer(format!(
             "the NRF knows no {nf_type} for this request"
         ))),
         ([one], _) | ([one, ..], Some(_)) => Ok((*one).to_string()),
@@ -534,7 +553,7 @@ async fn fetch_nf_profile(
     nf_instance_id: &str,
 ) -> Result<serde_json::Value, Refusal> {
     if !is_nf_instance_id(nf_instance_id) {
-        return Err(Refusal::UnknownProducer(
+        return Err(Refusal::NoProducer(
             "targetNfId is not an NF instance ID".to_string(),
         ));
     }
@@ -545,7 +564,7 @@ async fn fetch_nf_profile(
     .await
     {
         Ok(profile) => Ok(profile),
-        Err(NrfError::NotFound) => Err(Refusal::UnknownProducer(format!(
+        Err(NrfError::NotFound) => Err(Refusal::NoProducer(format!(
             "NF {nf_instance_id} is not registered"
         ))),
         Err(NrfError::Failed(why)) => Err(Refusal::ProducerFailed(why)),
@@ -725,12 +744,7 @@ mod tests {
             (
                 Refusal::NoProducer("x".into()),
                 400,
-                Some("MANDATORY_IE_MISSING"),
-            ),
-            (
-                Refusal::UnknownProducer("x".into()),
-                400,
-                Some("OPTIONAL_IE_INCORRECT"),
+                Some("SUBSCRIPTION_CANNOT_BE_SERVED"),
             ),
             (Refusal::ProducerFailed("x".into()), 502, None),
         ] {

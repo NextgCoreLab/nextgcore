@@ -20,7 +20,8 @@ cat >"${T}/bin/kubectl" <<'STUB'
 """kubectl of the self-test. STUB_BREAK: rollout, or how the DCCF is wrong: off (coordination
 off), accepts (201 whatever the source), shares (by event only), alone (never shares), leaks
 (no DELETE at the AMF), old-name (of the context service), old-list (of the consumers),
-joins (shares requests for one report), ignores (takes formatInstruct)."""
+joins (shares requests for one report), ignores (takes formatInstruct), before (the API of
+before #3279), mixes (one collection for both)."""
 import json, os, sys
 STATE, BREAK = os.environ['STUB_STATE'], os.environ['STUB_BREAK']
 state = json.load(open(STATE)) if os.path.exists(STATE) else {
@@ -48,16 +49,28 @@ if url.startswith('https://nrf:7777/nnrf-disc/'):
 def answer(status, location=None):
     print(f'HTTP/2 {status}\r' + (f'\nlocation: {location}\r' if location else ''))
     end()
-base = 'http://127.0.0.1:7777/ndccf-datamanagement/v1/subscriptions'
-assert url.startswith(base), url
-if args[args.index('-X') + 1] == 'DELETE':
-    key = state['subs'].pop(url[len(base) + 1:])
+api = 'http://127.0.0.1:7777/ndccf-datamanagement/v1/'
+assert url.startswith(api), url
+method = args[args.index('-X') + 1]
+collection, _, sub_id = url[len(api):].partition('/')
+if BREAK != 'mixes' and collection not in (['subscriptions'] if BREAK == 'before' else ['data-subscriptions', 'analytics-subscriptions']):
+    answer(404)
+if collection == 'analytics-subscriptions' and BREAK != 'mixes':
+    answer(404 if sub_id else 400 if BREAK != 'off' else 501)
+if method == 'PUT':
+    answer(200 if sub_id in state['subs'] else 404)
+if method == 'DELETE':
+    if sub_id not in state['subs']:
+        answer(404)
+    key = state['subs'].pop(sub_id)
     if key not in state['subs'].values() and BREAK != 'leaks':
         state['log'].append(f'[DCCF] deleted producer subscription http://amf:7777/namf-evts/v1/subscriptions/{key} -> status=204')
     answer(204)
 body = json.loads(args[args.index('--data-raw') + 1])
 if BREAK == 'off':
     answer(501)
+if 'dataNotifUri' not in body and BREAK not in ('before', 'mixes'):
+    answer(400)
 if BREAK != 'accepts':
     if 'amfDataSub' not in body['dataSub']:
         answer(501)
@@ -71,7 +84,7 @@ if 'maxReports' in body['dataSub'].get('amfDataSub', {}).get('options', {}) and 
     key += f'-{state["made"]}'
 state['log'].append('[DCCF] ' + ('reusing' if key in state['subs'].values() else 'created') + ' producer subscription on amf for {"LOCATION_REPORT"}')
 state['subs'][str(state['made'])] = key
-answer(201, f'/ndccf-datamanagement/v1/subscriptions/{state["made"]}')
+answer(201, f'/ndccf-datamanagement/v1/data-subscriptions/{state["made"]}')
 STUB
 chmod +x "${T}/bin/kubectl"
 run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
@@ -79,8 +92,8 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" \
     OUT="${T}/$1" POLL_SECONDS=0 "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 4 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
-for c in registered collect refused ends; do
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 5 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+for c in registered collect refused ends api; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -90,7 +103,9 @@ while read -r fault cases; do
   [[ "$(sed -n 's/^FAIL \([a-z]*\):.*/\1/p' "${T}/bad-${fault}/log" | xargs)" == "${cases}" ]] \
     && ok "${fault} fails ${cases}" || { nok "${fault} fails ${cases}"; cat "${T}/bad-${fault}/log"; }
 done <<'FAULTS'
-off registered collect refused ends
+off registered collect refused ends api
+before collect refused ends api
+mixes api
 accepts refused ends
 shares collect ends
 joins ends

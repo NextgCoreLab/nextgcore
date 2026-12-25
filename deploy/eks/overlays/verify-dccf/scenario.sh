@@ -11,6 +11,8 @@
 #                             from are refused, not answered 201.
 #   ends        #3280, #2905  Two equal requests for one report have a subscription each at
 #                             the AMF. An instruction to format the data is refused.
+#   api         #3279         The two collections of TS 29.574, each with its own attributes:
+#                             update and unsubscribe work there, the names of before do not.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. The requests are sent in the pod of the DCCF.
@@ -18,10 +20,11 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="registered collect refused ends"
+CASES="registered collect refused ends api"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
-SUBSCRIPTIONS=/ndccf-datamanagement/v1/subscriptions
+API=/ndccf-datamanagement/v1
+SUBSCRIPTIONS="${API}/data-subscriptions"
 say() { printf '[scenario] %s\n' "$*"; }
 die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
 [[ "${CASE}" == all || " ${CASES} " == *" ${CASE} "* ]] || die "no case '${CASE}': all ${CASES}"
@@ -38,7 +41,7 @@ send() {
 }
 # subscription CONSUMER DATA [MORE]: the body of a data subscription.
 subscription() {
-  printf '{"notifCorrId":"%s","notificURI":"http://127.0.0.1:9/%s","dataSub":%s%s}' "$1" "$1" "$2" "${3:-}"
+  printf '{"dataNotifCorrId":"%s","dataNotifUri":"http://127.0.0.1:9/%s","dataSub":%s%s}' "$1" "$1" "$2" "${3:-}"
 }
 location_of() { printf '{"amfDataSub":{"eventList":[{"type":"LOCATION_REPORT"}],"supi":"%s"}}' "$1"; }
 # logged TEXT: how many lines of the DCCF's log have it.
@@ -108,6 +111,28 @@ ends() {
   got="$(send POST "${SUBSCRIPTIONS}" "$(subscription e3 "$(location_of imsi-999700000000003)" ',"formatInstruct":{}')")"
   [[ "${got}" == "501 " ]] || wrong+="; formatInstruct gave '${got}', want 501"
   seen="2 subscriptions at the AMF for 2 single reports, formatInstruct 501"
+}
+
+api() {
+  local got uri id data old
+  data="$(subscription a1 "$(location_of imsi-999700000000004)")"
+  got="$(send POST "${SUBSCRIPTIONS}" "${data}")"
+  uri="${got#* }" id="${got##*/}"
+  [[ "${got}" == "201 "*"${SUBSCRIPTIONS}/"?* ]] || wrong+="; subscribe gave '${got}', want 201 and a data subscription"
+  got="$(send DELETE "${API}/analytics-subscriptions/${id}")"
+  [[ "${got}" == "404 " ]] || wrong+="; it is also an analytics subscription: '${got}', want 404"
+  got="$(send PUT "${uri}" "$(subscription a2 "$(location_of imsi-999700000000005)")")"
+  [[ "${got}" == "200 " ]] || wrong+="; the update gave '${got}', want 200"
+  got="$(send DELETE "${uri}")"
+  [[ "${got}" == "204 " ]] || wrong+="; unsubscribe gave '${got}', want 204"
+  got="$(send POST "${API}/analytics-subscriptions" "${data}")"
+  [[ "${got}" == "400 " ]] || wrong+="; data in the analytics collection gave '${got}', want 400"
+  old="${data/dataNotifCorrId/notifCorrId}"
+  got="$(send POST "${SUBSCRIPTIONS}" "${old/dataNotifUri/notificURI}")"
+  [[ "${got}" == "400 " ]] || wrong+="; the old attribute names gave '${got}', want 400"
+  got="$(send POST "${API}/subscriptions" "${data}")"
+  [[ "${got}" == "404 " ]] || wrong+="; the old path gave '${got}', want 404"
+  seen="subscribe, update and unsubscribe in the data collection; old names 400, old path 404"
 }
 
 "${K[@]}" rollout status deployment/dccf --timeout=180s >/dev/null || die "dccf did not become ready"
