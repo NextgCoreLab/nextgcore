@@ -185,11 +185,42 @@ pub async fn handle_datagram(datagram: &[u8], from: SocketAddr) -> Option<Vec<u8
         }
     };
 
+    let failure = |rcode| {
+        build_error(
+            message.id,
+            Some(&question),
+            rcode,
+            message.flags.recursion_desired,
+            recursion_available,
+            edns,
+        )
+    };
+    let (reply, addresses) = match &outcome {
+        ResolveOutcome::Resolved(addresses) => (
+            answer_records(&message, &question, addresses, recursion_available),
+            addresses.clone(),
+        ),
+        // #3046: the server the matched rule or pattern names; the configured upstream
+        // is what the resolution returns when none of them matched.
+        ResolveOutcome::Forward(server) => {
+            let answer = match parse_dns_server(server) {
+                Some(upstream) => forward(datagram, &message, upstream).await,
+                None => None,
+            };
+            match answer {
+                Some(answer) => (answer.datagram, answer.addresses),
+                // Never NXDOMAIN: that would tell the UE that the name does not exist.
+                None => (failure(rcode::SERV_FAIL), Vec::new()),
+            }
+        }
+        ResolveOutcome::Miss => (failure(rcode::NX_DOMAIN), Vec::new()),
+    };
+
     // TS 23.548 §6.2.3.2.2 DNS message reporting, on the UDP plane too: the SMF
     // needs to learn the resolved EAS to drive UL-CL insertion, and it needs to
     // learn it for a query that arrived over DNS just as much as for one that
-    // arrived over the shim. Awaited before answering for the same reason the
-    // shim awaits it: the SMF should not learn the address after the UE has it.
+    // arrived over the shim. #3045: after the forward, so that the report has the
+    // addresses the upstream answered with, and before the UE gets them.
     if report {
         if let Some(id) = &ctx_id {
             let uri = easdf_self()
@@ -198,7 +229,9 @@ pub async fn handle_datagram(datagram: &[u8], from: SocketAddr) -> Option<Vec<u8
                 .and_then(|c| c.dns_context_notify_uri(id));
             match uri {
                 Some(uri) => {
-                    crate::send_dns_message_report(&uri, id, &question.name, &outcome).await
+                    let action = crate::report_action(&outcome);
+                    crate::send_dns_message_report(&uri, id, &question.name, action, &addresses)
+                        .await
                 }
                 None => log::warn!(
                     "DNS context {id} has a rule requesting a report but no notification URI: \
@@ -208,44 +241,7 @@ pub async fn handle_datagram(datagram: &[u8], from: SocketAddr) -> Option<Vec<u8
             }
         }
     }
-
-    match outcome {
-        ResolveOutcome::Resolved(addresses) => Some(answer_records(
-            &message,
-            &question,
-            &addresses,
-            recursion_available,
-        )),
-        // #3046: the server the matched rule or pattern names; the configured upstream
-        // is what the resolution returns when none of them matched.
-        ResolveOutcome::Forward(server) => {
-            let reply = match parse_dns_server(&server) {
-                Some(upstream) => forward(datagram, &message, upstream)
-                    .await
-                    .map(|answer| answer.datagram),
-                None => None,
-            };
-            // Never NXDOMAIN: that would tell the UE that the name does not exist.
-            reply.or_else(|| {
-                Some(build_error(
-                    message.id,
-                    Some(&question),
-                    rcode::SERV_FAIL,
-                    message.flags.recursion_desired,
-                    recursion_available,
-                    edns,
-                ))
-            })
-        }
-        ResolveOutcome::Miss => Some(build_error(
-            message.id,
-            Some(&question),
-            rcode::NX_DOMAIN,
-            message.flags.recursion_desired,
-            recursion_available,
-            edns,
-        )),
-    }
+    Some(reply)
 }
 
 /// Build the answer for a name the EASDF serves.
@@ -779,6 +775,112 @@ mod tests {
             parse_message(&reply).expect("parses").answers,
             v4([203, 0, 113, 9])
         );
+        easdf_context_final();
+    }
+
+    /// An SMF callback on loopback that hands over the reports it gets.
+    async fn fake_smf() -> (
+        nextgcore_sbi::server::SbiServer,
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+    ) {
+        use nextgcore_sbi::{message, security, server};
+        security::set_sbi_profile_override(security::SbiProfile::Dev);
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let smf = server::SbiServer::on_listener(server::SbiServerConfig::new(addr), listener);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        smf.start(move |req: message::SbiRequest| {
+            let tx = tx.clone();
+            async move {
+                let body = req.http.content.as_deref().unwrap_or("null");
+                let _ = tx.send(serde_json::from_str(body).unwrap_or_default());
+                message::SbiResponse::with_status(204)
+            }
+        })
+        .await
+        .expect("smf start");
+        (smf, format!("http://{addr}/report/t"), rx)
+    }
+
+    /// A DNS context for `ue` whose one rule only asks for reports, as smfd sends it.
+    fn install_reporting_context(ue: IpAddr, notify_uri: &str) -> String {
+        let mut ctx = EasdfDnsContext::new("imsi-001010000000001", 5, "{}");
+        ctx.handling_rules = vec![DnsHandlingRule {
+            domain_patterns: vec!["*.example.net".into()],
+            report: true,
+            ..Default::default()
+        }];
+        ctx.ue_addresses = vec![ue];
+        ctx.notify_uri = Some(notify_uri.to_string());
+        let id = ctx.id.clone();
+        easdf_self()
+            .read()
+            .expect("context")
+            .dns_context_insert(ctx)
+            .expect("insert");
+        id
+    }
+
+    /// #3045: under a reporting rule the SMF gets the address of the upstream's answer,
+    /// before the UE has the answer. An answer that cannot be decoded is relayed and
+    /// reported without addresses.
+    ///
+    /// REVERT-VERIFIED: with the report sent before the forward its address list is
+    /// empty and the first comparison fails.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_forwarded_answer_is_reported_with_its_addresses_3045() {
+        let _g = lock_globals();
+        let (upstream, _) = fake_upstream([203, 0, 113, 9]).await;
+        install_context(DnsMissBehavior::Forward(upstream.to_string()));
+        let (smf, uri, mut reports) = fake_smf().await;
+        let from: SocketAddr = ([10, 45, 0, 2], 40007).into();
+        let id = install_reporting_context(from.ip(), &uri);
+
+        let reply = handle_datagram(&query(9, "app.example.net", qtype::A), from)
+            .await
+            .expect("an answer");
+        assert_eq!(
+            parse_message(&reply).expect("parses").answers,
+            v4([203, 0, 113, 9])
+        );
+        assert_eq!(
+            reports
+                .try_recv()
+                .expect("reported before the UE has the answer"),
+            serde_json::json!({
+                "dnsContextId": id,
+                "fqdn": "app.example.net",
+                "action": "FORWARD",
+                "easIpAddresses": ["203.0.113.9"],
+            })
+        );
+        assert!(reports.try_recv().is_err(), "one report for one query");
+
+        // The upstream's answer ends in the middle of its record.
+        let cut = UdpSocket::bind::<SocketAddr>(([127, 0, 0, 1], 0).into())
+            .await
+            .expect("upstream");
+        easdf_self().write().expect("context").set_dns_config(
+            Vec::new(),
+            DnsMissBehavior::Forward(cut.local_addr().expect("addr").to_string()),
+        );
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 1500];
+            let (len, to) = cut.recv_from(&mut buf).await.expect("recv");
+            let mut reply = upstream_reply(&buf[..len], [203, 0, 113, 9]);
+            reply.truncate(reply.len() - 2);
+            cut.send_to(&reply, to).await.expect("send");
+        });
+        let reply = handle_datagram(&query(10, "app.example.net", qtype::A), from)
+            .await
+            .expect("an answer");
+        assert!(parse_message(&reply).is_err(), "relayed as received");
+        assert_eq!(reply[..2], 10u16.to_be_bytes());
+        let report = reports.try_recv().expect("reported");
+        assert_eq!(report["easIpAddresses"], serde_json::json!([]));
+
+        smf.stop().await.expect("stop");
         easdf_context_final();
     }
 

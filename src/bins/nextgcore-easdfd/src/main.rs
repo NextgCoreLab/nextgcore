@@ -789,7 +789,15 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
         if let Some(id) = &ctx_id {
             let uri = ctx.read().ok().and_then(|c| c.dns_context_notify_uri(id));
             match uri {
-                Some(uri) => send_dns_message_report(&uri, id, &fqdn, &outcome).await,
+                Some(uri) => {
+                    // A forward is the caller's to do here, so there is no address yet.
+                    let addresses = match &outcome {
+                        ResolveOutcome::Resolved(addresses) => addresses.as_slice(),
+                        _ => &[],
+                    };
+                    let action = report_action(&outcome);
+                    send_dns_message_report(&uri, id, &fqdn, action, addresses).await
+                }
                 None => log::warn!(
                     "DNS context {id} has a rule requesting a report but no notification URI: \
                      the report cannot be delivered"
@@ -820,6 +828,15 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
     }
 }
 
+/// The `action` of a DNS message report.
+fn report_action(outcome: &ResolveOutcome) -> &'static str {
+    match outcome {
+        ResolveOutcome::Resolved(_) => "RESOLVE",
+        ResolveOutcome::Forward(_) => "FORWARD",
+        ResolveOutcome::Miss => "MISS",
+    }
+}
+
 /// Send a DNS-message report to the SMF's callback URI (#114, TS 23.548
 /// §6.2.3.2.2).
 ///
@@ -828,7 +845,7 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
 /// UL-CL / PSA re-selection that edge steering exists for.
 ///
 /// The body carries the context id, the queried FQDN, the action taken and the
-/// resolved EAS addresses. TS 29.556 is not vendored, so the member names follow
+/// addresses in the answer, also when an upstream gave it (#3045). TS 29.556 is not vendored, so the member names follow
 /// the same convention as the rest of this crate's northbound bodies; the shape
 /// is asserted by `a_reporting_rule_emits_a_dns_message_report`.
 ///
@@ -838,13 +855,9 @@ async fn send_dns_message_report(
     notify_uri: &str,
     ctx_id: &str,
     fqdn: &str,
-    outcome: &ResolveOutcome,
+    action: &str,
+    addresses: &[String],
 ) {
-    let (action, addresses) = match outcome {
-        ResolveOutcome::Resolved(addrs) => ("RESOLVE", addrs.clone()),
-        ResolveOutcome::Forward(_) => ("FORWARD", Vec::new()),
-        ResolveOutcome::Miss => ("MISS", Vec::new()),
-    };
     let body = serde_json::json!({
         "dnsContextId": ctx_id,
         "fqdn": fqdn,
