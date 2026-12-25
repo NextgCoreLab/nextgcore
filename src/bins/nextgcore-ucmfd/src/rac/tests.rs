@@ -7,6 +7,64 @@ use super::*;
 /// #726: X.691 golden bytes, derived without the generated codecs.
 mod golden;
 
+/// The `racsParam5Gs` of an AF: the hexadecimal `UE-CapabilityRAT-ContainerList`
+/// with one NR container, whose octets are given in hexadecimal.
+pub(crate) fn nr_list(container: &str) -> String {
+    let list = n::UE_CapabilityRAT_ContainerList(vec![n::UE_CapabilityRAT_Container {
+        rat_type: n::RAT_Type(n::RAT_Type::NR),
+        ue_capability_rat_container: n::UE_CapabilityRAT_ContainerUe_CapabilityRAT_Container(
+            nextgcore_core::conv::hex_decode(container).unwrap(),
+        ),
+    }]);
+    hex(&nr::encode(&list).unwrap())
+}
+
+/// The capability in 5GS format with the same container as [`nr_list`]'s.
+pub(crate) fn nr_cap(container: &str) -> Vec<u8> {
+    build_5gs(&[(
+        Rat::Nr,
+        nextgcore_core::conv::hex_decode(container).unwrap(),
+    )])
+    .unwrap()
+}
+
+/// The container list inside a 5GS-format capability: what an AF provisions
+/// for the UE that has it.
+pub(crate) fn list_of_5gs(cap: &[u8]) -> Vec<u8> {
+    let info: n::UERadioAccessCapabilityInformation = nr::decode(cap).unwrap();
+    let n::UERadioAccessCapabilityInformationCriticalExtensions::C1(
+        n::UERadioAccessCapabilityInformationCriticalExtensions_c1::UeRadioAccessCapabilityInformation(ies),
+    ) = info.critical_extensions
+    else {
+        panic!("c1");
+    };
+    ies.ue_radio_access_capability_info.0
+}
+
+/// [`list_of_5gs`] for the EPS format.
+pub(crate) fn list_of_eps(cap: &[u8]) -> Vec<u8> {
+    let info: l::UERadioAccessCapabilityInformation = lte::decode(cap).unwrap();
+    let l::UERadioAccessCapabilityInformationCriticalExtensions::C1(
+        l::UERadioAccessCapabilityInformationCriticalExtensions_c1::UeRadioAccessCapabilityInformation_r8(ies),
+    ) = info.critical_extensions
+    else {
+        panic!("c1");
+    };
+    let msg: l::UECapabilityInformation =
+        lte::decode(&ies.ue_radio_access_capability_info.0).unwrap();
+    let l::UECapabilityInformationCriticalExtensions::C1(
+        l::UECapabilityInformationCriticalExtensions_c1::UeCapabilityInformation_r8(r8),
+    ) = msg.critical_extensions
+    else {
+        panic!("c1");
+    };
+    lte::encode(&r8.ue_capability_rat_container_list).unwrap()
+}
+
+pub(crate) fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 /// A minimal valid `UE-NR-Capability` supporting `bands`.
 pub(crate) fn ue_nr_capability(bands: &[u16]) -> Vec<u8> {
     use n::*;
@@ -477,4 +535,43 @@ mod fuzz {
             all_four(&b);
         }
     }
+}
+
+/// #3129: a container list is put into the UE Radio Capability of the RAN with
+/// its containers intact. Octets of another type, of a cut or a longer list, and
+/// a list without a RAT the dictionary holds are refused.
+#[test]
+fn a_container_list_is_wrapped_and_other_octets_are_refused_3129() {
+    let nr = cap_5gs();
+    let wrapped = wrap_list_5gs(&list_of_5gs(&nr)).unwrap();
+    assert!(is_5gs(&wrapped) && same_containers_5gs(&wrapped, &nr));
+    let eps = cap_eps(false);
+    let wrapped = wrap_list_eps(&list_of_eps(&eps)).unwrap();
+    assert!(is_eps(&wrapped) && same_containers_eps(&wrapped, &eps));
+    assert!(!same_containers_eps(
+        &wrapped,
+        &transcode_5gs_to_eps(&nr_cap("01")).unwrap()
+    ));
+
+    type Wrap = fn(&[u8]) -> Result<Vec<u8>, RacError>;
+    for (list, whole, wrap) in [
+        (list_of_5gs(&nr), nr, wrap_list_5gs as Wrap),
+        (list_of_eps(&eps), eps, wrap_list_eps as Wrap),
+    ] {
+        assert!(wrap(&whole).is_err(), "the RAN's own form is not a list");
+        assert!(wrap(&list[..list.len() - 1]).is_err(), "cut short");
+        assert!(wrap(&[&list[..], &[0]].concat()).is_err(), "too long");
+        assert!(wrap(&[]).is_err());
+        assert!(wrap(&[0]).is_err(), "an empty list");
+    }
+    let utra = n::UE_CapabilityRAT_ContainerList(vec![n::UE_CapabilityRAT_Container {
+        rat_type: n::RAT_Type(n::RAT_Type::UTRA_FDD_V1610),
+        ue_capability_rat_container: n::UE_CapabilityRAT_ContainerUe_CapabilityRAT_Container(vec![
+            1,
+        ]),
+    }]);
+    assert_eq!(
+        wrap_list_5gs(&nr::encode(&utra).unwrap()),
+        Err(RacError::NoTranscodableRat)
+    );
 }
