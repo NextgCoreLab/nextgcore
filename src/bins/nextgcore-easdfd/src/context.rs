@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::data_network::DataNetwork;
 use crate::dns_report::DEFAULT_REPORT_WAIT;
+use crate::dns_rules::{Handling, RuleSet};
 use crate::metrics;
 
 /// One static FQDN → EAS mapping entry. An `fqdn` starting with `*.`
@@ -50,21 +51,21 @@ pub enum ResolveOutcome {
     Resolved(Vec<String>),
     /// Not edge-served: forward to this upstream DNS server.
     Forward(String),
+    /// Forward to the first of these DNS servers that answers: a DNS rule names them.
+    ForwardToAny(Vec<String>),
+    /// A DNS rule says that there is no answer.
+    Discard,
     /// Not edge-served and no upstream configured.
     Miss,
 }
 
 /// One parsed DNS message-handling rule (#114).
 ///
-/// # Schema caveat, stated plainly
-///
-/// TS 29.556 is **not vendored** in this repo, so — unlike every other wire type
-/// in this tree — these member names cannot be checked against an OpenAPI file.
-/// They follow TS 23.548 §6.2.3.2.2's description of a DNS message-handling rule
+/// This is the rule of the body that was used before #3326, and of the baseline DNS
+/// patterns; [`crate::dns_rules`] has that of TS 29.556. The member names
+/// follow TS 23.548 §6.2.3.2.2's description of a DNS message-handling rule
 /// and accept several spellings for the same thing (see
-/// [`DnsHandlingRule::from_json`]). Anything not recognised is preserved in the
-/// context's [`EasdfDnsContext::raw`], so nothing an SMF sends is lost, and a
-/// later vendoring of TS 29.556 can tighten this without losing data.
+/// [`DnsHandlingRule::from_json`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DnsHandlingRule {
     /// FQDN patterns this rule applies to. `*.` prefix is a subdomain wildcard,
@@ -280,6 +281,9 @@ pub struct EasdfDnsContext {
     /// (`nextgcore_sbi::owner_binding`), the only consumer that may update or
     /// delete it. `None` when created with no verified identity (`dev`).
     pub owner: Option<String>,
+    /// #3326: the rules of a `DnsContextCreateData` (TS 29.556). Such a context has no
+    /// `supi`, `pdu_session_id` and `handling_rules`.
+    pub rules: Option<Arc<RuleSet>>,
 }
 
 impl EasdfDnsContext {
@@ -294,6 +298,7 @@ impl EasdfDnsContext {
             ue_addresses: Vec::new(),
             network: DataNetwork::default(),
             owner: None,
+            rules: None,
         }
     }
 
@@ -471,6 +476,10 @@ pub struct EasdfContext {
     report_wait: Duration,
     /// The `easdfInfoList` of the NF profile: the DNS listeners (#3054, #3059).
     info_list: Option<serde_json::Value>,
+    /// The addresses a UE reaches the DNS listeners at, with their data network (#3326).
+    dns_addresses: Vec<(IpAddr, DataNetwork)>,
+    /// The `dnsSecurityInfo` for the UEs, empty without DNS over TLS.
+    dns_security: Vec<String>,
     /// Context initialized flag
     initialized: AtomicBool,
 }
@@ -487,6 +496,8 @@ impl EasdfContext {
             taken_over: Mutex::default(),
             report_wait: DEFAULT_REPORT_WAIT,
             info_list: None,
+            dns_addresses: Vec::new(),
+            dns_security: Vec::new(),
             initialized: AtomicBool::new(false),
         }
     }
@@ -538,6 +549,34 @@ impl EasdfContext {
 
     pub fn set_report_wait(&mut self, wait: Duration) {
         self.report_wait = wait;
+    }
+
+    /// #3326: the DNS server addresses for a session of `network`: those of the listeners of
+    /// that network, or else those of the listeners for every network.
+    pub fn dns_addresses(&self, network: &DataNetwork) -> Vec<IpAddr> {
+        let of = |every: bool| -> Vec<IpAddr> {
+            self.dns_addresses
+                .iter()
+                .filter(|(_, n)| (*n == DataNetwork::default()) == every && n.serves(network))
+                .map(|(address, _)| *address)
+                .collect()
+        };
+        Some(of(false))
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| of(true))
+    }
+
+    pub fn dns_security(&self) -> Vec<String> {
+        self.dns_security.clone()
+    }
+
+    #[cfg(any(test, feature = "dns-udp"))]
+    pub fn set_dns_security(&mut self, info: Vec<String>) {
+        self.dns_security = info;
+    }
+
+    pub fn set_dns_addresses(&mut self, addresses: Vec<(IpAddr, DataNetwork)>) {
+        self.dns_addresses = addresses;
     }
 
     pub fn info_list(&self) -> Option<serde_json::Value> {
@@ -600,6 +639,10 @@ impl EasdfContext {
             // so a stale context id degrades to the pre-#114 answer.
             return (self.resolve_fqdn(fqdn), false);
         };
+        if let Some(handling) = Handling::of(&ctx, fqdn) {
+            let outcome = handling.outcome();
+            return (outcome.unwrap_or_else(|| self.resolve_fqdn(fqdn)), false);
+        }
         for rule in &ctx.handling_rules {
             if !rule.matches(&query) {
                 continue;
@@ -616,6 +659,13 @@ impl EasdfContext {
             return (outcome, rule.report);
         }
         (self.resolve_fqdn(fqdn), false)
+    }
+
+    /// #3326: what the TS 29.556 rules of a context say of a query for `fqdn`, `None` for a
+    /// context without such rules.
+    pub fn dns_handling(&self, ctx_id: &str, fqdn: &str) -> Option<Handling> {
+        let contexts = self.dns_contexts.read().ok()?;
+        Handling::of(contexts.get(ctx_id)?, fqdn)
     }
 
     /// The notify URI recorded for a context, if any (#114).
@@ -832,12 +882,29 @@ impl EasdfContext {
 
     /// Replace an existing DNS context (Neasdf_DNSContext Update). Returns
     /// false when the ID is unknown; the stored ID is preserved.
-    pub fn dns_context_replace(&self, id: &str, mut ctx: EasdfDnsContext) -> bool {
+    pub fn dns_context_replace(&self, id: &str, ctx: EasdfDnsContext) -> bool {
+        self.dns_context_replace_body(id, None, ctx)
+    }
+
+    /// [`Self::dns_context_replace`], but with `body` only when the context still has that
+    /// one: a PATCH changes the body it has read.
+    pub fn dns_context_replace_body(
+        &self,
+        id: &str,
+        body: Option<&str>,
+        mut ctx: EasdfDnsContext,
+    ) -> bool {
         let Ok(mut contexts) = self.dns_contexts.write() else {
             return false;
         };
-        if !contexts.contains_key(id) {
+        let Some(before) = contexts.get(id) else {
             return false;
+        };
+        if body.is_some_and(|body| body != before.raw) {
+            return false;
+        }
+        if let (Some(new), Some(old)) = (&ctx.rules, &before.rules) {
+            new.keep_reported(old);
         }
         ctx.id = id.to_string();
         // #1865: a replace never rebinds the context; its creator still owns it.
