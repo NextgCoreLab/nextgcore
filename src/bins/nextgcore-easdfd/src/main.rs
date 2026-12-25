@@ -52,6 +52,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod context;
+mod data_network;
 #[cfg(feature = "dns-udp")]
 mod dns_limits;
 mod dns_report;
@@ -161,6 +162,23 @@ struct EasMapEntryYaml {
     addresses: Vec<String>,
 }
 
+/// One DNS listener of a data network (#3051).
+#[cfg(feature = "dns-udp")]
+#[derive(Debug, Deserialize)]
+struct DnsListenerYaml {
+    address: String,
+    port: Option<u16>,
+    dnn: Option<String>,
+    s_nssai: Option<SnssaiYaml>,
+}
+
+#[cfg(feature = "dns-udp")]
+#[derive(Debug, Deserialize)]
+struct SnssaiYaml {
+    sst: u8,
+    sd: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct DnsYaml {
     /// "forward" (report `upstream` on a miss) or "nxdomain" (default).
@@ -177,6 +195,9 @@ struct DnsYaml {
     udp_address: Option<String>,
     #[cfg(feature = "dns-udp")]
     udp_port: Option<u16>,
+    /// A listener for each data network (#3051), instead of `udp_address` and `udp_port`.
+    #[cfg(feature = "dns-udp")]
+    listeners: Option<Vec<DnsListenerYaml>>,
     /// The networks that may ask, beside the UEs with a DNS context (#3047).
     #[cfg(feature = "dns-udp")]
     allowed_sources: Option<Vec<String>>,
@@ -243,6 +264,42 @@ struct EasdfSection {
 #[derive(Debug, Default, Deserialize)]
 struct EasdfYaml {
     easdf: Option<EasdfSection>,
+}
+
+/// The DNS listeners to open: those of `easdf.dns.listeners`, else the one of `udp_address` and
+/// `udp_port` (or of the command line) for every data network.
+#[cfg(feature = "dns-udp")]
+fn dns_listeners(
+    dns: Option<&DnsYaml>,
+    default_address: &str,
+    default_port: u16,
+) -> Result<Vec<(SocketAddr, data_network::DataNetwork)>> {
+    let parse = |address: &str, port| {
+        nextgcore_core::sockaddr::parse_listen_addr(address, port)
+            .context("Invalid DNS/UDP bind address")
+    };
+    let port = dns.and_then(|d| d.udp_port).unwrap_or(default_port);
+    let configured = dns.and_then(|d| d.listeners.as_deref()).unwrap_or_default();
+    if configured.is_empty() {
+        let address = dns.and_then(|d| d.udp_address.as_deref());
+        let bind = parse(address.unwrap_or(default_address), port)?;
+        return Ok(vec![(bind, Default::default())]);
+    }
+    configured
+        .iter()
+        .map(|l| {
+            let s_nssai = l.s_nssai.as_ref().map(|s| (s.sst, s.sd.as_deref()));
+            let network =
+                data_network::DataNetwork::new(l.dnn.as_deref(), s_nssai).with_context(|| {
+                    format!(
+                        "easdf.dns.listeners: {}: dnn must not be empty, and sd is six \
+                         hexadecimal digits",
+                        l.address
+                    )
+                })?;
+            Ok((parse(&l.address, l.port.unwrap_or(port))?, network))
+        })
+        .collect()
 }
 
 /// Load the YAML config; a missing/unreadable file is not an error (all
@@ -527,33 +584,32 @@ async fn main() -> Result<()> {
     #[cfg(feature = "dns-udp")]
     let _dns_udp = {
         let dns = section.and_then(|s| s.dns.as_ref());
-        let addr = dns
-            .and_then(|d| d.udp_address.clone())
-            .unwrap_or_else(|| args.dns_udp_addr.clone());
-        let port = dns.and_then(|d| d.udp_port).unwrap_or(args.dns_udp_port);
-        let bind: SocketAddr = nextgcore_core::sockaddr::parse_listen_addr(&addr, port)
-            .context("Invalid DNS/UDP bind address")?;
-        nextgcore_core::sockaddr::warn_if_loopback_listener(
-            "DNS/UDP",
-            &bind,
-            "--dns-udp-addr (or easdf.dns.udp_address in the config file)",
-        );
         let (sources, limits) = dns_access(dns, sbi_profile)?;
-        let (bound, handle) = dns_udp::spawn(dns_udp::DnsUdpConfig {
-            bind,
-            sources,
-            limits,
-        })
-        .await
-        .with_context(|| {
-            format!(
-                "failed to bind the DNS/UDP listener on {bind} \
+        let mut handles = Vec::new();
+        for (bind, network) in dns_listeners(dns, &args.dns_udp_addr, args.dns_udp_port)? {
+            nextgcore_core::sockaddr::warn_if_loopback_listener(
+                "DNS/UDP",
+                &bind,
+                "--dns-udp-addr (or easdf.dns.udp_address in the config file)",
+            );
+            let (bound, handle) = dns_udp::spawn(dns_udp::DnsUdpConfig {
+                bind,
+                network: network.clone(),
+                sources: sources.clone(),
+                limits: limits.clone(),
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to bind the DNS/UDP listener on {bind} \
                      (port 53 needs CAP_NET_BIND_SERVICE; set easdf.dns.udp_port \
                      or --dns-udp-port to use an unprivileged port)"
-            )
-        })?;
-        log::info!("EASDF DNS/UDP plane serving on {bound}");
-        handle
+                )
+            })?;
+            log::info!("EASDF DNS/UDP plane serving on {bound}, data network {network:?}");
+            handles.push(handle);
+        }
+        handles
     };
 
     log::info!("NextGCore EASDF ready (instance: {nf_instance_id})");
@@ -1633,22 +1689,16 @@ easdf:
         assert_eq!(miss_behavior_from(None), DnsMissBehavior::NxDomain);
         // forward without upstream falls back to nxdomain.
         let dns = DnsYaml {
-            #[cfg(feature = "dns-udp")]
-            udp_address: None,
-            #[cfg(feature = "dns-udp")]
-            udp_port: None,
             miss_action: Some("forward".to_string()),
             upstream: None,
+            ..Default::default()
         };
         assert_eq!(miss_behavior_from(Some(&dns)), DnsMissBehavior::NxDomain);
         // unknown action is nxdomain.
         let dns = DnsYaml {
-            #[cfg(feature = "dns-udp")]
-            udp_address: None,
-            #[cfg(feature = "dns-udp")]
-            udp_port: None,
             miss_action: Some("drop".to_string()),
             upstream: Some("10.0.0.53:53".to_string()),
+            ..Default::default()
         };
         assert_eq!(miss_behavior_from(Some(&dns)), DnsMissBehavior::NxDomain);
     }
@@ -2093,6 +2143,40 @@ easdf:
         ] {
             assert!(admits(bad, Dev).is_err(), "{bad}");
         }
+    }
+
+    /// #3051: the listeners of the configuration, each with its data network. Without a list
+    /// there is one for every network, as before.
+    #[cfg(feature = "dns-udp")]
+    #[test]
+    fn dns_listeners_are_read_with_their_data_network_3051() {
+        let read = |yaml: &str| {
+            let dns: DnsYaml = serde_yaml::from_str(yaml).expect("yaml");
+            dns_listeners(Some(&dns), "127.0.0.1", 53)
+        };
+        let one = read("{udp_address: 10.0.0.1, udp_port: 5353}").unwrap();
+        assert_eq!(
+            one,
+            vec![("10.0.0.1:5353".parse().unwrap(), Default::default())]
+        );
+        let two = read(
+            "listeners: [{address: 10.0.0.1, dnn: internet}, \
+             {address: 10.0.0.2, port: 5353, dnn: corp, s_nssai: {sst: 1, sd: '00000a'}}]",
+        )
+        .unwrap();
+        let network = |dnn, s_nssai| data_network::DataNetwork::new(Some(dnn), s_nssai).unwrap();
+        assert_eq!(
+            two,
+            vec![
+                ("10.0.0.1:53".parse().unwrap(), network("internet", None)),
+                (
+                    "10.0.0.2:5353".parse().unwrap(),
+                    network("corp", Some((1, Some("00000A"))))
+                ),
+            ]
+        );
+        assert!(read("listeners: [{address: 10.0.0.1, dnn: ''}]").is_err());
+        assert!(read("listeners: [{address: easdf.example.com}]").is_err());
     }
 
     /// #3048: an SMF that takes the connection and never answers does not hold back the

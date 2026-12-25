@@ -30,16 +30,18 @@
 //! A DNS datagram carries no DNS-context id, so the **source address** is the only
 //! correlator between a query and a PDU session. That is why the DNS context
 //! carries the UE's address ([`crate::context::EasdfDnsContext::ue_addresses`]) and
-//! why the SMF now sends it. A query from an unknown source is answered from the
-//! static EAS map, baseline patterns and miss behaviour — never from some other
-//! session's rules.
+//! why the SMF now sends it. Data networks can use the same addresses, so a listener can be
+//! assigned to one ([`DnsUdpConfig::network`], #3051). A query from an unknown source is
+//! answered from the static EAS map, baseline patterns and miss behaviour — never from some
+//! other session's rules.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use tokio::net::UdpSocket;
 
-use crate::context::{easdf_self, parse_dns_server, ResolveOutcome};
+use crate::context::{easdf_self, parse_dns_server, ResolveOutcome, SourceMatch};
+use crate::data_network::DataNetwork;
 use crate::dns_limits::{receive_pause, QueryLimits, SourcePolicy};
 use crate::dns_wire::{
     self, build_error, build_response, parse_message, qtype, rcode, Question, Record, Response,
@@ -66,6 +68,8 @@ const RECV_BUF: usize = 4096;
 #[derive(Debug, Clone)]
 pub struct DnsUdpConfig {
     pub bind: SocketAddr,
+    /// The data network whose UEs reach this listener (#3051).
+    pub network: DataNetwork,
     /// Which sources get an answer (#3047).
     pub sources: SourcePolicy,
     /// The limits on queries in progress (#3047).
@@ -198,7 +202,7 @@ pub async fn handle_datagram(
 
     let known = easdf_self()
         .read()
-        .is_ok_and(|c| c.dns_context_id_for_source(source).is_some());
+        .is_ok_and(|c| c.context_for_source(source, &config.network) != SourceMatch::Unknown);
     if !config.sources.admits(source, known) {
         metrics::REFUSED_QUERIES.inc(&["source"]);
         log::debug!("DNS query refused: its source is no UE of this network");
@@ -215,7 +219,7 @@ pub async fn handle_datagram(
     let ctx = easdf_self();
     let (outcome, report, ctx_id) = {
         match ctx.read() {
-            Ok(c) => c.resolve_for_source(source, &question.name),
+            Ok(c) => c.resolve_for_source(source, &config.network, &question.name),
             Err(_) => {
                 log::error!("EASDF context lock poisoned; answering SERVFAIL");
                 return Some(build_error(
@@ -508,6 +512,7 @@ mod tests {
     fn loopback() -> DnsUdpConfig {
         DnsUdpConfig {
             bind: ([127, 0, 0, 1], 0).into(),
+            network: DataNetwork::default(),
             sources: SourcePolicy {
                 open: true,
                 ..Default::default()
@@ -570,7 +575,10 @@ mod tests {
             }
         }
         let mut asked = 0;
-        while silent.try_recv_from(&mut buf).is_ok() {
+        // `try_recv_from` fails until the runtime has seen the socket ready, so wait a little.
+        let pause = std::time::Duration::from_millis(200);
+        while let Ok(received) = tokio::time::timeout(pause, silent.recv_from(&mut buf)).await {
+            received.expect("recv");
             asked += 1;
         }
         assert_eq!(asked, 4, "queries that reached the upstream");
@@ -1117,6 +1125,52 @@ mod tests {
              another session's rules"
         );
 
+        easdf_context_final();
+    }
+
+    /// #3051, over the wire: two UEs with one address in two data networks ask the listeners
+    /// of their networks, and each gets its own answer.
+    ///
+    /// REVERT-VERIFIED: with both listeners looking up the address alone, both get the
+    /// static map's address.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn each_data_networks_listener_answers_for_its_own_session_3051() {
+        let _g = lock_globals();
+        install_context(DnsMissBehavior::NxDomain);
+        let any: SocketAddr = ([127, 0, 0, 1], 0).into();
+        let client = UdpSocket::bind(any).await.expect("client");
+        for (dnn, eas) in [("internet", [10, 60, 0, 201]), ("corp", [10, 60, 0, 202])] {
+            let body = serde_json::json!({
+                "dnn": dnn,
+                "ueIpv4Address": "127.0.0.1",
+                "dnsHandlingRules": [{
+                    "domainNames": ["app.edge.example.com"],
+                    "easIpAddresses": [IpAddr::from(eas).to_string()],
+                }],
+            });
+            let ctx = EasdfDnsContext::new("imsi-001010000000001", 5, "{}").with_parsed(&body);
+            let easdf = easdf_self();
+            let stored = easdf.read().expect("context").dns_context_insert(ctx);
+            stored.expect("insert");
+        }
+        for (dnn, eas) in [("internet", [10, 60, 0, 201]), ("corp", [10, 60, 0, 202])] {
+            let config = DnsUdpConfig {
+                network: DataNetwork::new(Some(dnn), None).expect("dnn"),
+                ..loopback()
+            };
+            let (bound, listener) = spawn(config).await.expect("listener");
+            client
+                .send_to(&query(51, "app.edge.example.com", qtype::A), bound)
+                .await
+                .expect("send");
+            let mut buf = vec![0u8; 1500];
+            let received = tokio::time::timeout(FORWARD_TIMEOUT, client.recv_from(&mut buf));
+            let (len, _) = received.await.expect("an answer").expect("recv");
+            let reply = parse_message(&buf[..len]).expect("parses");
+            assert_eq!(reply.answers, v4(eas), "{dnn}");
+            listener.abort();
+        }
         easdf_context_final();
     }
 

@@ -42,7 +42,16 @@ pub static CONTEXTS_REMOVED: CounterFamily = CounterFamily::new(
     &["reason"],
 );
 
+/// DNS queries answered without the rules of a session.
+pub static QUERIES_WITHOUT_SESSION: CounterFamily = CounterFamily::new(
+    "easdf_dns_queries_without_session_total",
+    "DNS queries over UDP answered without a session's rules, by reason: no_context (the \
+     source has none), ambiguous (several data networks use its address)",
+    &["reason"],
+);
+
 fn render_easdf_families(out: &mut String) {
+    QUERIES_WITHOUT_SESSION.render(out);
     let (contexts, limit) = crate::context::easdf_self()
         .read()
         .map(|c| (c.dns_context_count(), c.max_dns_contexts()))
