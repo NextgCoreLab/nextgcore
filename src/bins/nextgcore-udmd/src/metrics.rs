@@ -12,6 +12,7 @@
 //! - with the `nes` feature, the NES energy gauges (#22).
 
 use nextgcore_metrics::nf::{result_of, write_metric, CounterFamily};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The environment variable naming the UDM's `/metrics` port.
 pub const METRICS_PORT_ENV: &str = "UDM_METRICS_PORT";
@@ -21,6 +22,20 @@ static OPERATIONS: CounterFamily = CounterFamily::new(
     "Nudm operations answered (TS 29.503), by service, operation and result (success = 2xx)",
     &["service", "operation", "result"],
 );
+
+static UE_CONTEXTS_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// #2769: a UE context dropped because the UDM held `global.max.ue` of them.
+pub fn ue_context_dropped() {
+    UE_CONTEXTS_DROPPED.fetch_add(1, Ordering::Relaxed);
+}
+
+static SDM_SUBSCRIPTIONS_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// #2770: an SDM subscription that had not lapsed dropped because the store was full.
+pub fn sdm_subscription_dropped() {
+    SDM_SUBSCRIPTIONS_DROPPED.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Which Nudm operation `method` on `uri` is: `(service, operation)`.
 pub fn classify(method: &str, uri: &str) -> Option<(&'static str, &'static str)> {
@@ -106,6 +121,20 @@ pub fn render_udm_families(out: &mut String, census: &UdmCensus) {
         "gauge",
         "Nudm_SDM subscriptions the UDM holds (TS 29.503 §5.2.2.3)",
         census.sdm_subscriptions,
+    );
+    write_metric(
+        out,
+        "udm_ue_contexts_dropped_total",
+        "counter",
+        "UE contexts dropped, the longest idle first, because the limit global.max.ue was reached",
+        UE_CONTEXTS_DROPPED.load(Ordering::Relaxed),
+    );
+    write_metric(
+        out,
+        "udm_sdm_subscriptions_dropped_total",
+        "counter",
+        "Nudm_SDM subscriptions dropped because four for each of global.max.ue were held",
+        SDM_SUBSCRIPTIONS_DROPPED.load(Ordering::Relaxed),
     );
     OPERATIONS.render(out);
 }

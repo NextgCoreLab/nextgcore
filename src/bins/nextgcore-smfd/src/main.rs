@@ -6299,7 +6299,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             );
         }
     }
-    udm::register_as_serving_smf(
+    let registered = udm::register_as_serving_smf(
         &supi,
         pdu_session_id,
         &dnn,
@@ -6377,6 +6377,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 &dnn,
                 sst,
                 snssai_sd.as_deref(),
+                registered,
             )
             .await
         }
@@ -20547,6 +20548,7 @@ mod tests {
                     "internet",
                     1,
                     Some("010203"),
+                    true,
                 )
                 .await
                 .expect("subscribed past the gate");
@@ -21856,6 +21858,17 @@ mod tests {
         nextgcore_sbi::server::SbiServer,
         std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
     ) {
+        spawn_recording_udm_with(sm_data, 201).await
+    }
+
+    /// As [`spawn_recording_udm`], answering the UECM registration `registration`.
+    async fn spawn_recording_udm_with(
+        sm_data: serde_json::Value,
+        registration: u16,
+    ) -> (
+        nextgcore_sbi::server::SbiServer,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+    ) {
         use nextgcore_sbi::message::SbiResponse;
         use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
 
@@ -21894,7 +21907,7 @@ mod tests {
                         .with_json_body(&sm_data)
                         .unwrap_or_else(|_| SbiResponse::with_status(200));
                 }
-                SbiResponse::with_status(201)
+                SbiResponse::with_status(registration)
             }
         })
         .await
@@ -22208,6 +22221,55 @@ mod tests {
         eps_iwk::set_for_test(false);
     }
 
+    /// #2770: the UDM refused the SMF's registration. The subscription cannot end with
+    /// it, so the UDM is not asked for that, and the release deletes it as ever.
+    #[tokio::test]
+    async fn an_unregistered_smf_does_not_ask_for_an_implicit_unsubscribe_2770() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _ambient = crate::context::AmbientRestore::new(&_state);
+        let _seeded = crate::context::SeededState::track();
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _upf = pfcp_path::stand_in::associated_upf().await;
+        let sm_data = sm_data_with("100 Mbps", "500 Mbps", 7);
+        let (udm_srv, seen) = spawn_recording_udm_with(sm_data, 403).await;
+        udm::set_for_test(true);
+        smf_context_init(64, 256, 512);
+        let (pcf, _) =
+            spawn_recording_pcf_with(Ok(serde_json::json!({ "smPolicyId": "pol-2770" }))).await;
+
+        let request = [0x91, 0x00];
+        let kind = gsm_build::message_type::PDU_SESSION_ESTABLISHMENT_REQUEST;
+        let created = handle_sm_context_create(&create_request(
+            "imsi-001010000002770",
+            9,
+            &n1(9, 1, kind, &request),
+        ))
+        .await;
+        let body: serde_json::Value =
+            serde_json::from_str(created.http.content.as_deref().unwrap_or("null")).expect("json");
+        let sm_context_ref = body["smContextRef"].as_str().unwrap_or_default();
+        let released = handle_sm_context_release(sm_context_ref, None).await;
+        let requests = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        udm::set_for_test(false);
+        std::env::remove_var("UDM_SBI_ADDR");
+        std::env::remove_var("UDM_SBI_PORT");
+        std::env::remove_var("PCF_URI");
+        udm_srv.stop().await.expect("stop");
+        pcf.stop().await.expect("stop");
+
+        assert_eq!((created.status, released.status), (201, 204));
+        let subscribed: Vec<serde_json::Value> = requests
+            .iter()
+            .filter(|(m, u, _)| m == "POST" && u.contains("/sdm-subscriptions"))
+            .map(|(_, _, body)| serde_json::from_str(body).expect("json"))
+            .collect();
+        assert_eq!(subscribed.len(), 1);
+        assert!(subscribed[0].get("implicitUnsubscribe").is_none());
+        assert!(requests
+            .iter()
+            .any(|(m, u, _)| m == "DELETE" && u.ends_with("/sdm-subscriptions/sub-293")));
+    }
+
     /// #293 criteria 1 + 4: the create subscribes to SM data, and the release both
     /// deregisters the serving-SMF record and deletes that subscription.
     ///
@@ -22270,6 +22332,16 @@ mod tests {
             "TS 29.503 §5.2.2.3's collection, at v2 like the rest of Nudm_SDM"
         );
         let body: serde_json::Value = serde_json::from_str(&sub.2).expect("json");
+        // #2770: registered first, so the subscription may end with the registration.
+        let at = |method: &str, resource: &str| {
+            requests
+                .iter()
+                .position(|(m, u, _)| m == method && u.contains(resource))
+        };
+        let registration = at("PUT", "/smf-registrations/");
+        assert!(registration.is_some());
+        assert!(registration < at("POST", "/sdm-subscriptions"));
+        assert_eq!(body["implicitUnsubscribe"], true);
         for required in ["nfInstanceId", "callbackReference", "monitoredResourceUris"] {
             assert!(
                 body.get(required).is_some(),

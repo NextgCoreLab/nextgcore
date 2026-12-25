@@ -184,6 +184,17 @@ pub async fn notify_ue_context_change(supi: &str, event: UeContextEvent) -> (usi
     // across an outbound HTTP call would deadlock the subscribe path.
     drop(ctx);
 
+    // #2769: the context may have gone while the UE is registered; the UDR then
+    // says which AMF serves it. After a deregistration none does.
+    let serving_amf = if serving_amf.is_none()
+        && !matches!(event, UeContextEvent::AmfDeregistered)
+        && ee_subs.iter().any(|sub| sub.amf_leg.is_some())
+    {
+        crate::uecm::serving_amf(supi).await.unwrap_or_default()
+    } else {
+        serving_amf
+    };
+
     let mut sdm_delivered = 0usize;
     let changed = event.changed_data_set();
     for sub in &sdm_subs {
@@ -207,6 +218,10 @@ pub async fn notify_ue_context_change(supi: &str, event: UeContextEvent) -> (usi
             log::warn!("SDM subscription {} has no callbackReference", sub.id);
             continue;
         };
+        // #2770: it may have ended while the ones before it were told.
+        if !crate::sdm_udr::is_held(&sub.id) {
+            continue;
+        }
         let body = build_modification_notification(supi, event);
         match crate::sbi_path::udm_sbi_send_callback_notification(callback, &body).await {
             Ok(resp) => {
@@ -710,5 +725,35 @@ mod tests {
             "nothing may go out while the switch is set"
         );
         std::env::remove_var("UDM_NOTIFY_DISABLE");
+    }
+
+    /// #2770: a subscription that ended while another consumer was told is not told.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_subscription_that_ended_meanwhile_is_not_told_2770() {
+        let _guard = notify_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var(NOTIFY_DISABLE_ENV);
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        udm_context_init(64, 64);
+        let supi = "imsi-001010000027720";
+        clear_subscriptions_for(supi);
+        // Whoever is told first, both subscriptions end then.
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let server = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
+        server
+            .start(move |_req: SbiRequest| async move {
+                clear_subscriptions_for(supi);
+                SbiResponse::with_status(204)
+            })
+            .await
+            .expect("consumer starts");
+        for nf in ["nf-a", "nf-b"] {
+            let callback = format!("http://127.0.0.1:{}/{nf}", addr.port());
+            let sub =
+                UdmSdmSubscription::for_supi(supi, Some(nf.into()), Some(callback), Vec::new());
+            assert!(udm_self().read().expect("ctx").sdm_subscription_insert(sub));
+        }
+        let (told, _) = notify_ue_context_change(supi, UeContextEvent::AmfRegistered).await;
+        assert_eq!(told, 1);
     }
 }

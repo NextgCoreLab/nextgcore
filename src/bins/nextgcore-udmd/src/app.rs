@@ -79,9 +79,10 @@ struct Args {
     #[arg(long)]
     tls_key: Option<String>,
 
-    /// Maximum number of UEs
-    #[arg(long, default_value = "1024")]
-    max_ue: usize,
+    /// UE contexts held at once, 1024 by default; beats `global.max.ue` of the
+    /// configuration (#2769).
+    #[arg(long)]
+    max_ue: Option<usize>,
 
     /// Maximum number of sessions
     #[arg(long, default_value = "4096")]
@@ -201,8 +202,36 @@ struct UdmSection {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct MaxYaml {
+    ue: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GlobalYaml {
+    max: Option<MaxYaml>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct UdmYaml {
     udm: Option<UdmSection>,
+    /// #2769: `global.max.ue`, unless `--max-ue` is given.
+    global: Option<GlobalYaml>,
+}
+
+/// #2769: the limit of UE contexts: `--max-ue`, then `global.max.ue`, then the
+/// default. 0 is not a limit of no UEs: it is taken as unset.
+fn resolve_max_ue(cli: Option<usize>, global: Option<GlobalYaml>) -> usize {
+    let yaml = global.and_then(|g| g.max).and_then(|m| m.ue);
+    [cli, yaml]
+        .into_iter()
+        .flatten()
+        .find(|limit| {
+            if *limit == 0 {
+                log::warn!("A limit of 0 UE contexts is taken as not set");
+            }
+            *limit > 0
+        })
+        .unwrap_or(crate::context::DEFAULT_MAX_UE)
 }
 
 /// Global shutdown flag
@@ -382,10 +411,10 @@ pub async fn run() -> Result<()> {
     setup_signal_handlers(shutdown.clone())?;
 
     // Initialize UDM context
-    udm_context_init(args.max_ue, args.max_sess);
+    let max_ue = resolve_max_ue(args.max_ue, None);
+    udm_context_init(max_ue, args.max_sess);
     log::info!(
-        "UDM context initialized (max_ue={}, max_sess={})",
-        args.max_ue,
+        "UDM context initialized (max_ue={max_ue}, max_sess={})",
         args.max_sess
     );
 
@@ -411,6 +440,11 @@ pub async fn run() -> Result<()> {
                     let yaml: UdmYaml = serde_yaml::from_str(&content).map_err(|e| {
                         anyhow::anyhow!("configuration file {} does not parse: {e}", args.config)
                     })?;
+                    let max_ue = resolve_max_ue(args.max_ue, yaml.global);
+                    log::info!("At most {max_ue} UE contexts are held");
+                    if let Ok(mut context) = udm_self().write() {
+                        context.set_max_ue(max_ue);
+                    }
                     if let Some(udm) = yaml.udm {
                         #[cfg(feature = "nes")]
                         {
@@ -1066,9 +1100,8 @@ async fn route_nudm_sdm(
         ("sdm-subscriptions", subscription_id, "DELETE") if !subscription_id.is_empty() => {
             handle_sdm_unsubscribe(supi, subscription_id, request).await
         }
-        // udmd-12: SDM subscription modification PATCH is not implemented.
         ("sdm-subscriptions", subscription_id, "PATCH") if !subscription_id.is_empty() => {
-            send_not_implemented("sdm-subscriptions PATCH is not yet implemented")
+            handle_sdm_modify(supi, subscription_id, request).await
         }
         // GetSupiOrGpsi (TS 29.503 §5.2.2.2.14 / §6.1.3.16). This is a Nudm_SDM
         // operation, not a UECM one — it was routed under nudm-uecm before #85,
@@ -2617,6 +2650,11 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
         }
     }
 
+    let lifetime = match sdm_lifetime(supi, nf_instance_id.as_deref(), &sub_data).await {
+        Ok(lifetime) => lifetime,
+        Err(refused) => return *refused,
+    };
+
     // udmd-07: persist the subscription in the UDM context.
     let mut sub = UdmSdmSubscription::for_supi(
         supi,
@@ -2625,30 +2663,34 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
         monitored_resource_uris.clone(),
     );
     sub.owner = owner;
+    sub.implicit = lifetime.implicit;
+    sub.expiry = lifetime.expiry;
     let subscription_id = sub.id.clone();
     {
         // #1836: stored and written to the state file before the 201, so a
         // restart after the answer still serves it; neither, or both.
         let held = crate::sdm_udr::state_lock().await;
-        let inserted = udm_self()
+        let stored = udm_self()
             .read()
-            .map(|context| context.sdm_subscription_insert(sub))
-            .unwrap_or(false);
-        if !inserted {
+            .ok()
+            .and_then(|context| context.sdm_subscription_store(sub));
+        let Some(dropped) = stored else {
             // TS 29.500 Table 5.2.7.2-1: 500 INSUFFICIENT_RESOURCES.
             return send_problem(
                 500,
                 "INSUFFICIENT_RESOURCES",
-                "SDM subscription limit reached",
+                "the SDM subscription could not be stored",
             );
-        }
-        if let Err(e) =
-            crate::sdm_udr::persist_locked(&held, &[crate::sdm_udr::Rec::Sub(&subscription_id)])
-                .await
-        {
+        };
+        let mut recs = vec![crate::sdm_udr::Rec::Sub(&subscription_id)];
+        recs.extend(dropped.iter().map(|d| crate::sdm_udr::Rec::Sub(&d.id)));
+        if let Err(e) = crate::sdm_udr::persist_locked(&held, &recs).await {
             log::error!("[{supi}] SDM subscription not written to the state file: {e}");
             if let Ok(context) = udm_self().read() {
                 context.sdm_subscription_remove(&subscription_id);
+                for back in dropped {
+                    context.sdm_subscription_insert(back);
+                }
             }
             return send_problem(
                 500,
@@ -2656,9 +2698,26 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
                 "the SDM subscription could not be stored",
             );
         }
+        crate::sdm_udr::note_dropped(&dropped);
+        for other in dropped.iter().filter(|d| d.supi != supi) {
+            crate::sdm_udr::spawn_reconcile(&other.supi);
+        }
     }
     // #1775: an am-data subscription needs this UDM's leg at the UDR.
     crate::sdm_udr::spawn_reconcile(supi);
+
+    let mut created = serde_json::json!({
+        "subscriptionId": subscription_id,
+        "nfInstanceId": nf_instance_id,
+        "callbackReference": callback_reference,
+        "monitoredResourceUris": monitored_resource_uris,
+    });
+    if let Some(implicit) = sub_data.get("implicitUnsubscribe") {
+        created["implicitUnsubscribe"] = implicit.clone();
+    }
+    if let Some(at) = lifetime.expiry {
+        created["expires"] = nextgcore_sbi::datetime::epoch_to_rfc3339(at).into();
+    }
 
     SbiResponse::with_status(201)
         .with_header(
@@ -2668,13 +2727,158 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
             "Location",
             format!("/nudm-sdm/v2/{supi}/sdm-subscriptions/{subscription_id}"),
         )
-        .with_json_body(&serde_json::json!({
-            "subscriptionId": subscription_id,
-            "nfInstanceId": nf_instance_id,
-            "callbackReference": callback_reference,
-            "monitoredResourceUris": monitored_resource_uris,
-        }))
+        .with_json_body(&created)
         .unwrap_or_else(|_| SbiResponse::with_status(201))
+}
+
+/// How long an SDM subscription lasts.
+struct SdmLifetime {
+    implicit: bool,
+    expiry: Option<u64>,
+}
+
+/// #2770: the lifetime of the `SdmSubscription` `body` of NF `nf` (TS 29.503 Table
+/// 6.1.6.2.3-1). With `implicitUnsubscribe` it lasts as long as the NF is registered
+/// for the UE; an NF that is not registered is granted an expiry instead. So is a
+/// request with neither member, unless its NF is registered.
+async fn sdm_lifetime(
+    supi: &str,
+    nf: Option<&str>,
+    body: &serde_json::Value,
+) -> Result<SdmLifetime, Box<SbiResponse>> {
+    use crate::uecm::{nf_registration, NfRegistration, UdrClient};
+    let incorrect = |detail: &str| {
+        Err(Box::new(send_bad_request(
+            detail,
+            Some("OPTIONAL_IE_INCORRECT"),
+        )))
+    };
+    let asked = match body.get("implicitUnsubscribe") {
+        None => None,
+        Some(serde_json::Value::Bool(asked)) => Some(*asked),
+        Some(_) => return incorrect("implicitUnsubscribe is not a boolean"),
+    };
+    let proposed = body.get("expires");
+    let granted = match crate::context::sdm_grant_expiry(proposed, crate::context::now_unix_secs())
+    {
+        Ok(granted) => granted,
+        Err(detail) => return incorrect(&detail),
+    };
+    let registration = match (asked, proposed, nf) {
+        (Some(true), _, Some(nf)) | (None, None, Some(nf)) => {
+            nf_registration(supi, nf, &UdrClient::Live).await
+        }
+        _ => NfRegistration::NotRegistered,
+    };
+    let implicit = match registration {
+        NfRegistration::Registered => true,
+        NfRegistration::NotRegistered => false,
+        // Asked for, so it holds; the sweep looks again.
+        NfRegistration::Unknown => asked == Some(true),
+    };
+    Ok(SdmLifetime {
+        implicit,
+        expiry: (!implicit || proposed.is_some()).then_some(granted),
+    })
+}
+
+/// #2770: Nudm_SDM_ModifySubscription (TS 29.503 §5.2.2.7.2): a new `expires`, granted
+/// as at the subscribe, and a new list of `monitoredResourceUris`. The answer is the
+/// subscription as it is held now, with the expiry granted.
+pub async fn handle_sdm_modify(
+    supi: &str,
+    subscription_id: &str,
+    request: &SbiRequest,
+) -> SbiResponse {
+    let now = crate::context::now_unix_secs();
+    let held = crate::sdm_udr::state_lock().await;
+    let found = udm_self()
+        .read()
+        .ok()
+        .and_then(|context| context.sdm_subscription_find_by_id(subscription_id))
+        .filter(|sub| sub.supi == supi && !sub.is_expired(now));
+    let Some(sub) = found else {
+        return send_problem(404, "SUBSCRIPTION_NOT_FOUND", "Subscription not found");
+    };
+    if let Some(refused) = nextgcore_sbi::owner_binding::refuse_non_owner(
+        sub.owner.as_deref(),
+        request,
+        "SDM ModifySubscription",
+    ) {
+        return refused;
+    }
+    let content = request.http.content.as_deref().unwrap_or_default();
+    let Ok(serde_json::Value::Object(patch)) = serde_json::from_str(content) else {
+        return send_bad_request("the body is not a JSON object", Some("INVALID_MSG_FORMAT"));
+    };
+    let fixed = ["nfInstanceId", "callbackReference", "implicitUnsubscribe"];
+    if let Some(member) = fixed.iter().find(|member| patch.contains_key(**member)) {
+        // TS 29.503 Table 6.1.6.2.31-1 has no such member.
+        let detail = format!("{member} cannot be modified");
+        return send_problem(403, "MODIFICATION_NOT_ALLOWED", &detail);
+    }
+    let incorrect = |detail: &str| send_bad_request(detail, Some("OPTIONAL_IE_INCORRECT"));
+    let expiry = match patch.get("expires") {
+        None => sub.expiry,
+        proposed => match crate::context::sdm_grant_expiry(proposed, now) {
+            Ok(granted) => Some(granted),
+            Err(detail) => return incorrect(&detail),
+        },
+    };
+    let monitored = match patch.get("monitoredResourceUris") {
+        None => sub.monitored_resource_uris,
+        Some(uris) => match serde_json::from_value::<Vec<String>>(uris.clone()) {
+            Ok(uris) if !uris.is_empty() => uris,
+            _ => return incorrect("monitoredResourceUris is not a list of URIs"),
+        },
+    };
+
+    let changed = udm_self().read().ok().and_then(|context| {
+        context.sdm_subscription_modify(subscription_id, |sub| {
+            sub.expiry = expiry;
+            if patch.contains_key("expires") {
+                // The expiry granted now bounds it.
+                sub.unregistered_expiry = None;
+            }
+            sub.monitored_resource_uris = monitored;
+        })
+    });
+    let Some((before, sub)) = changed else {
+        return send_problem(404, "SUBSCRIPTION_NOT_FOUND", "Subscription not found");
+    };
+    // #1836: in the state file before the answer, or not changed.
+    let record = [crate::sdm_udr::Rec::Sub(subscription_id)];
+    if let Err(e) = crate::sdm_udr::persist_locked(&held, &record).await {
+        log::error!("SDM subscription change not written to the state file: {e}");
+        if let Ok(context) = udm_self().read() {
+            context.sdm_subscription_modify(subscription_id, |sub| {
+                sub.expiry = before.expiry;
+                sub.unregistered_expiry = before.unregistered_expiry;
+                sub.monitored_resource_uris = before.monitored_resource_uris;
+            });
+        }
+        return send_problem(
+            500,
+            "INSUFFICIENT_RESOURCES",
+            "the SDM subscription change could not be stored",
+        );
+    }
+    drop(held);
+    crate::sdm_udr::spawn_reconcile(supi);
+
+    let mut modified = serde_json::json!({
+        "subscriptionId": sub.id,
+        "nfInstanceId": sub.nf_instance_id,
+        "callbackReference": sub.callback_reference,
+        "monitoredResourceUris": sub.monitored_resource_uris,
+        "implicitUnsubscribe": sub.implicit,
+    });
+    if let Some(at) = sub.ends_at() {
+        modified["expires"] = nextgcore_sbi::datetime::epoch_to_rfc3339(at).into();
+    }
+    SbiResponse::with_status(200)
+        .with_json_body(&modified)
+        .unwrap_or_else(|_| SbiResponse::with_status(500))
 }
 
 pub async fn handle_sdm_unsubscribe(
@@ -2693,10 +2897,10 @@ pub async fn handle_sdm_unsubscribe(
         guard
             .as_ref()
             .and_then(|c| c.sdm_subscription_find_by_id(subscription_id))
-            .filter(|sub| sub.supi == supi)
+            .filter(|sub| sub.supi == supi && !sub.is_expired(crate::context::now_unix_secs()))
     };
     let Some(sub) = found else {
-        return send_problem(404, "NOT_FOUND", "Subscription not found");
+        return send_problem(404, "SUBSCRIPTION_NOT_FOUND", "Subscription not found");
     };
     // #1865: only the consumer that created it, checked before any side effect.
     if let Some(refused) = nextgcore_sbi::owner_binding::refuse_non_owner(
@@ -2974,14 +3178,29 @@ const EE_SWEEP_MAX_AMFS: usize = 8;
 /// #2125: how often lapsed EE subscriptions are swept.
 const EE_EXPIRY_SWEEP: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// #2125: sweep lapsed EE subscriptions every [`EE_EXPIRY_SWEEP`].
+/// #2769: end the UE contexts without an AMF registration that are not used any more.
+fn release_idle_ue_contexts() {
+    let ended = udm_self()
+        .read()
+        .map(|c| c.ue_release_idle(crate::context::UNREGISTERED_IDLE))
+        .unwrap_or(0);
+    if ended > 0 {
+        log::info!("{ended} idle UE contexts without an AMF registration ended");
+    }
+}
+
+/// #2125: sweep lapsed EE subscriptions every [`EE_EXPIRY_SWEEP`], and the idle UE
+/// contexts (#2769).
 fn spawn_ee_expiry_sweep() {
     tokio::spawn(async {
         let mut tick = tokio::time::interval(EE_EXPIRY_SWEEP);
         tick.tick().await;
         loop {
             tick.tick().await;
-            sweep_expired_ee_subscriptions(crate::context::now_unix_secs()).await;
+            release_idle_ue_contexts();
+            let now = crate::context::now_unix_secs();
+            crate::sdm_udr::sweep(now, &crate::uecm::UdrClient::Live).await;
+            sweep_expired_ee_subscriptions(now).await;
         }
     });
 }
@@ -3555,14 +3774,13 @@ fn load_hnet_key(value: &str) -> Option<Vec<u8>> {
 
 /// The answer when the subscriber's algorithm could not run, for a vector or an AUTS.
 fn av_error_response(
-    supi: &str,
     algorithm: crate::av_algorithm::AvAlgorithm,
     error: crate::av_algorithm::AvError,
 ) -> SbiResponse {
     match error {
         crate::av_algorithm::AvError::MissingOperatorField { field } => {
             log::error!(
-                "[{supi}] algorithmId selects {algorithm:?} but {field} is not provisioned; \
+                "Generate Auth Data: algorithmId selects {algorithm:?} but {field} is not provisioned; \
                  refusing rather than running an algorithm the UE does not use"
             );
             send_problem(
@@ -3572,14 +3790,15 @@ fn av_error_response(
             )
         }
         crate::av_algorithm::AvError::Algorithm(msg) => {
-            log::error!("[{supi}] {msg}");
+            log::error!("Generate Auth Data: {msg}");
             nextgcore_sbi::server::send_internal_error("authentication vector computation failed")
         }
     }
 }
 
 pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("Generate Auth Data: supiOrSuci={supi_or_suci}");
+    // #2656: the subscriber is in debug lines only, the SUCI and its SUPI in none.
+    log::debug!("Generate Auth Data: supiOrSuci={supi_or_suci}");
 
     let body = match &request.http.content {
         Some(content) => content,
@@ -3635,19 +3854,17 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
         context.deconceal_suci(supi_or_suci)
     };
     let supi = match supi {
-        Some(s) => s,
-        None => {
-            log::error!("[{supi_or_suci}] SUCI deconcealment failed");
-            return send_problem(
-                403,
-                "AUTHENTICATION_REJECTED",
-                "SUCI deconcealment failed (unknown key id, scheme, or MAC failure)",
-            );
+        Ok(s) => s,
+        // #3201: only a UE that is refused itself is AUTHENTICATION_REJECTED.
+        Err(why) => {
+            let (status, cause) = why.problem();
+            return send_problem(status, cause, "the SUCI gives no SUPI");
         }
     };
     if supi != supi_or_suci {
-        log::info!("SIDF de-concealed SUCI {supi_or_suci} -> SUPI {supi}");
+        log::info!("SIDF de-concealed SUCI to its SUPI");
     }
+    log::debug!("Generate Auth Data: SUPI={supi}");
 
     // Step 1: Query UDR for authentication subscription data (by SUPI)
     let udr_response = match crate::udm_nudr_dr_send_auth_subscription_get(&supi, 0, 0).await {
@@ -3657,14 +3874,13 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
         }
         Ok(resp) => {
             log::error!(
-                "[{}] UDR auth subscription query failed: status={}",
-                supi,
+                "Generate Auth Data: UDR auth subscription query failed: status={}",
                 resp.status
             );
             return nextgcore_sbi::server::send_service_unavailable("UDR query failed");
         }
         Err(e) => {
-            log::error!("[{supi}] UDR auth subscription query failed: {e}");
+            log::error!("Generate Auth Data: UDR auth subscription query failed: {e}");
             return nextgcore_sbi::server::send_service_unavailable("UDR unavailable");
         }
     };
@@ -3678,7 +3894,7 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
     {
         Some(v) => v,
         None => {
-            log::error!("[{supi}] Failed to parse UDR auth subscription response");
+            log::error!("Generate Auth Data: Failed to parse UDR auth subscription response");
             return send_problem(500, "UNSPECIFIED", "Invalid UDR response");
         }
     };
@@ -3721,7 +3937,7 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
     let (k_hex, opc_hex, amf_hex, sqn_hex) = match (k_hex, opc_hex, amf_hex, sqn_hex) {
         (Some(k), Some(o), Some(a), Some(s)) => (k, o, a, s),
         _ => {
-            log::error!("[{supi}] Authentication subscription missing mandatory fields");
+            log::error!("Generate Auth Data: Authentication subscription missing mandatory fields");
             return send_problem(
                 500,
                 "UNSPECIFIED",
@@ -3737,11 +3953,11 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
         let ue = match context
             .ue_find_by_suci(supi_or_suci)
             .or_else(|| context.ue_find_by_supi(&supi))
-            .or_else(|| context.ue_add(supi_or_suci))
+            .or_else(|| context.ue_add_known(supi_or_suci, Some(supi.clone())))
         {
             Some(ue) => ue,
             None => {
-                log::error!("[{supi}] Failed to create/find UE in context");
+                log::error!("Generate Auth Data: Failed to create/find UE in context");
                 return nextgcore_sbi::server::send_service_unavailable(
                     "UE context creation failed",
                 );
@@ -3763,7 +3979,7 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
             Ok(topc) => Some(topc),
             Err(_) => {
                 log::error!(
-                    "[{supi}] encTopcKey decoded to {} bytes, not the 32 a TUAK TOPc \
+                    "Generate Auth Data: encTopcKey decoded to {} bytes, not the 32 a TUAK TOPc \
                      needs; treating the subscriber as having none",
                     bytes.len()
                 );
@@ -3794,7 +4010,9 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
     // the Authentication Management Field) shall be set to 1 for AVs usable in
     // 5G (EPS/5GS separation). Refuse to generate 5G AVs otherwise.
     if ue.amf[0] & 0x80 == 0 {
-        log::error!("[{supi}] AMF separation bit not set in subscription (amf={amf_hex})");
+        log::error!(
+            "Generate Auth Data: AMF separation bit not set in subscription (amf={amf_hex})"
+        );
         return send_problem(
             403,
             "AUTHENTICATION_REJECTED",
@@ -3848,10 +4066,10 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
         let (sqn_ms, mac_s) = match crate::av_algorithm::auts_sqn(algorithm, &inputs, &conc_sqn_ms)
         {
             Ok(r) => r,
-            Err(e) => return av_error_response(&supi, algorithm, e),
+            Err(e) => return av_error_response(algorithm, e),
         };
-        if mac_s != auts_bytes[6..nextgcore_crypt::milenage::NEXTGCORE_AUTS_LEN] {
-            log::error!("[{supi}] AUTS MAC-S verification failed");
+        if !nextgcore_crypt::ct::ct_eq(&mac_s, &auts_bytes[6..]) {
+            log::error!("Generate Auth Data: AUTS MAC-S verification failed");
             return send_problem(
                 403,
                 "AUTHENTICATION_REJECTED",
@@ -3860,7 +4078,7 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
         }
         ue.sqn = crate::av_algorithm::sqn_after_resync(ue.sqn, sqn_ms);
         // The SQN value is authentication state: never logged.
-        log::info!("[{supi}] SQN resynchronized");
+        log::info!("Generate Auth Data: SQN resynchronized");
     }
 
     // Step 4: Generate RAND and compute the AV
@@ -3881,15 +4099,22 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
     };
     let (autn, ik, ck, _ak, res) = match crate::av_algorithm::generate_av(algorithm, &av_inputs) {
         Ok(result) => result,
-        Err(e) => return av_error_response(&supi, algorithm, e),
+        Err(e) => return av_error_response(algorithm, e),
     };
-    log::info!("[{supi}] authentication vector generated with {algorithm:?}");
+    log::info!("Generate Auth Data: authentication vector generated with {algorithm:?}");
 
     // Step 5: Update UE context
     {
         let ctx = udm_self();
         let context = ctx.read().unwrap();
-        context.ue_update(&ue);
+        if !context.ue_update(&ue) {
+            // #2769: it made room for another one meanwhile.
+            if let Some(again) = context.ue_add_known(supi_or_suci, Some(supi.clone())) {
+                ue.id = again.id;
+                ue.ctx_id = again.ctx_id;
+                context.ue_update(&ue);
+            }
+        }
         context.ue_set_supi(ue.id, &supi);
     }
 
@@ -3912,14 +4137,14 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
             // the likeliest such status and the least alarming-looking, which
             // is exactly why it was the one being tolerated.
             log::error!(
-                "[{supi}] UDR SQN PATCH returned {}: refusing to issue AV (SQN not advanced)",
+                "Generate Auth Data: UDR SQN PATCH returned {}: refusing to issue AV (SQN not advanced)",
                 r.status
             );
             return nextgcore_sbi::server::send_service_unavailable("UDR SQN update failed");
         }
         Err(e) => {
             // Transport failure: refuse to issue AV to prevent SQN replay.
-            log::error!("[{supi}] UDR SQN PATCH failed: {e} — refusing to issue AV");
+            log::error!("Generate Auth Data: UDR SQN PATCH failed: {e} — refusing to issue AV");
             return nextgcore_sbi::server::send_service_unavailable("UDR unavailable");
         }
     }
@@ -4642,7 +4867,7 @@ mod tests {
         assert_eq!(args.sbi_addr, None);
         assert_eq!(args.sbi_port, None);
         assert!(!args.tls);
-        assert_eq!(args.max_ue, 1024);
+        assert_eq!(args.max_ue, None);
         assert_eq!(args.max_sess, 4096);
     }
 
@@ -4667,8 +4892,24 @@ mod tests {
         assert_eq!(args.log_level.as_deref(), Some("debug"));
         assert_eq!(args.sbi_addr.as_deref(), Some("0.0.0.0"));
         assert_eq!(args.sbi_port, Some(8080));
-        assert_eq!(args.max_ue, 2048);
+        assert_eq!(args.max_ue, Some(2048));
         assert_eq!(args.max_sess, 8192);
+    }
+
+    /// #2769: `--max-ue`, then `global.max.ue`, then the default; 0 is not set.
+    #[test]
+    fn the_ue_limit_is_taken_from_the_configuration_2769() {
+        let global = |yaml: &str| serde_yaml::from_str::<UdmYaml>(yaml).unwrap().global;
+        let four = "global: {max: {ue: 4, peer: 64}}";
+        assert_eq!(resolve_max_ue(None, global(four)), 4);
+        assert_eq!(resolve_max_ue(Some(9), global(four)), 9);
+        assert_eq!(resolve_max_ue(Some(0), global(four)), 4);
+        let default = crate::context::DEFAULT_MAX_UE;
+        for yaml in ["udm: {}", "global: {max: {ue: 0}}", "global: {}"] {
+            assert_eq!(resolve_max_ue(None, global(yaml)), default, "{yaml}");
+        }
+        let shipped = include_str!("../../../../docker/rust/configs/5gc/udm.yaml");
+        assert!(global(shipped).and_then(|g| g.max).unwrap().ue.is_some());
     }
 
     #[test]
@@ -5117,21 +5358,24 @@ mod tests {
                     .and_then(|v| v.as_str())
                     .unwrap(),
             );
-            let mut bad_auts = auts.clone();
-            bad_auts[13] ^= 0xFF;
-            let bad_resync = serde_json::json!({
-                "servingNetworkName": TEST_SNN,
-                "ausfInstanceId": "test-ausf",
-                "resynchronizationInfo": {
-                    "rand": crate::nudm_handler::bytes_to_hex(&rand2),
-                    "auts": crate::nudm_handler::bytes_to_hex(&bad_auts)
-                }
-            });
-            let resp = client
-                .post_json(&gen_path(null_suci), &bad_resync)
-                .await
-                .expect("send");
-            assert_eq!(resp.status, 403, "broken AUTS MAC-S must be rejected");
+            // The first and the last byte of MAC-S (#2654).
+            for at in [6, 13] {
+                let mut bad_auts = auts.clone();
+                bad_auts[at] ^= 0xFF;
+                let bad_resync = serde_json::json!({
+                    "servingNetworkName": TEST_SNN,
+                    "ausfInstanceId": "test-ausf",
+                    "resynchronizationInfo": {
+                        "rand": crate::nudm_handler::bytes_to_hex(&rand2),
+                        "auts": crate::nudm_handler::bytes_to_hex(&bad_auts)
+                    }
+                });
+                let resp = client
+                    .post_json(&gen_path(null_suci), &bad_resync)
+                    .await
+                    .expect("send");
+                assert_eq!(resp.status, 403, "broken AUTS MAC-S must be rejected");
+            }
 
             // ---- Profile A concealed SUCI ----
             // Conceal MSIN 0000000001 with the provisioned key (TBCD nibbles)
@@ -5332,6 +5576,27 @@ mod tests {
     // ========================================================================
     // udmd-12: send_not_implemented helper
     // ========================================================================
+
+    /// #2656: at info level and above the authentication names no subscriber.
+    #[test]
+    fn the_auth_data_log_names_no_subscriber_2656() {
+        let source = include_str!("app.rs");
+        let from = source.find("\nfn av_error_response(").expect("its start");
+        let to = source
+            .find("\npub async fn handle_auth_event(")
+            .expect("its end");
+        let code = &source[from..to];
+        let mut lines = 0;
+        for level in ["log::info!(", "log::warn!(", "log::error!("] {
+            for (at, _) in code.match_indices(level) {
+                let end = code[at..].find(");").expect("the end of the statement");
+                let line = &code[at..at + end];
+                assert!(!line.contains("supi") && !line.contains("suci"), "{line}");
+                lines += 1;
+            }
+        }
+        assert!(lines > 10, "only {lines} log lines found");
+    }
 
     #[test]
     fn test_send_not_implemented_returns_501_with_cause() {
@@ -5590,7 +5855,7 @@ mod tests {
             );
         }
 
-        // Unsubscribe with a bad id → 404 NOT_FOUND.
+        // Unsubscribe with a bad id → 404.
         let resp = handle_sdm_unsubscribe(
             supi,
             "nonexistent-uuid-0000",
@@ -5602,8 +5867,8 @@ mod tests {
             serde_json::from_str(resp.http.content.as_deref().unwrap_or("{}")).unwrap();
         assert_eq!(
             pd.get("cause").and_then(|v| v.as_str()),
-            Some("NOT_FOUND"),
-            "cause must be NOT_FOUND"
+            Some("SUBSCRIPTION_NOT_FOUND"),
+            "TS 29.503 Table 6.1.3.4.3.1-3"
         );
 
         // Unsubscribe with the real id → 204.
@@ -7648,6 +7913,109 @@ mod tests {
                 "sequenceNumber": { "sqn": "000000000021", "sqnScheme": "NON_TIME_BASED" }
             }))
             .unwrap_or_else(|_| SbiResponse::with_status(500))
+    }
+
+    /// #2769: with room for two UE contexts, every one of five subscribers gets a
+    /// vector. The first one's context went; its steering list is still protected by
+    /// the AUSF that authenticated it, and its authentication can still be revoked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn more_subscribers_than_the_limit_are_all_served_2769() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let limit = udm_self().read().unwrap().max_ue();
+        let set_limit = |n| udm_self().write().unwrap().set_max_ue(n);
+
+        // The UDR knows the last authentication of each subscriber, by ausf-b.
+        let state = Arc::new(UeauUdrState::default());
+        state.patch_status.store(204, SeqCst);
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let udr = SbiServer::on_listener(NextgcoreSbiServerConfig::new(addr), listener);
+        udr.start(move |req: SbiRequest| {
+            let state = Arc::clone(&state);
+            async move {
+                let status = req.header.uri.contains("authentication-status");
+                if status && req.header.method == "GET" {
+                    let event = serde_json::json!({"nfInstanceId": "ausf-b", "success": true});
+                    return SbiResponse::ok().with_json_body(&event).unwrap();
+                }
+                mock_udr_ueau(state, req).await
+            }
+        })
+        .await
+        .expect("mock UDR starts");
+        std::env::set_var("UDR_SBI_ADDR", "127.0.0.1");
+        std::env::set_var("UDR_SBI_PORT", addr.port().to_string());
+        remove_stub_ausfs().await;
+        let (_ausf_a, a_hits) = start_stub_ausf("ausf-a").await;
+        let (_ausf_b, b_hits) = start_stub_ausf("ausf-b").await;
+
+        set_limit(2);
+        let supi = |i: usize| format!("imsi-00101000027692{i}");
+        let mut statuses = Vec::new();
+        let mut event_id = String::new();
+        for i in 0..5 {
+            let ausf = if i == 0 { "ausf-b" } else { "ausf-a" };
+            let request = SbiRequest::post("/")
+                .with_json_body(&serde_json::json!({
+                    "servingNetworkName": TEST_SNN, "ausfInstanceId": ausf
+                }))
+                .unwrap();
+            statuses.push(handle_generate_auth_data(&supi(i), &request).await.status);
+            if i == 0 {
+                let request = SbiRequest::post("/").with_json_body(&auth_event()).unwrap();
+                let created = handle_auth_event(&supi(0), &request).await;
+                let location = created.http.headers.get("location").cloned();
+                event_id = location.unwrap().rsplit('/').next().unwrap().to_string();
+            }
+        }
+        let held = udm_self().read().unwrap().ue_count();
+
+        let steering = serde_json::json!({
+            "sorInfo": { "steeringContainer": [{ "plmnId": { "mcc": "001", "mnc": "01" } }],
+                         "ackInd": false }
+        })
+        .to_string();
+        let _ = crate::sor::maybe_inject_sor_info(&supi(0), steering.clone()).await;
+        let after_eviction = (a_hits.load(SeqCst), b_hits.load(SeqCst));
+        let request = SbiRequest::put("/").with_json_body(&auth_event()).unwrap();
+        let revoked = handle_delete_auth(&supi(0), &event_id, &request).await;
+
+        // Nothing at all is left here: the UDR names the AUSF.
+        {
+            let ctx = udm_self();
+            let context = ctx.read().unwrap();
+            let ue = context.ue_find_by_supi(&supi(0)).unwrap();
+            context.ue_remove(ue.id);
+            assert!(context.ue_find_by_supi(&supi(0)).is_none());
+        }
+        let _ = crate::sor::maybe_inject_sor_info(&supi(0), steering).await;
+        let from_the_udr = (a_hits.load(SeqCst), b_hits.load(SeqCst));
+
+        set_limit(limit);
+        remove_stub_ausfs().await;
+        std::env::remove_var("UDR_SBI_ADDR");
+        std::env::remove_var("UDR_SBI_PORT");
+        assert_eq!(statuses, [200; 5]);
+        assert_eq!(held, 2);
+        assert_eq!(after_eviction, (0, 1));
+        assert_eq!(revoked.status, 204);
+        assert_eq!(from_the_udr, (0, 2));
+    }
+
+    fn auth_event() -> serde_json::Value {
+        serde_json::json!({
+            "nfInstanceId": "ausf-b",
+            "success": true,
+            "timeStamp": "2026-01-01T00:00:00Z",
+            "authType": "5G_AKA",
+            "servingNetworkName": TEST_SNN
+        })
     }
 
     /// A stub AUSF that counts every Nausf_SoRProtection / UPUProtection request

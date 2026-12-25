@@ -1058,7 +1058,7 @@ pub async fn udm_sbi_send_callback_notification(
 ///
 /// No other AUSF stands in for a recorded one: it has no KAUSF of the UE, or an older one
 /// whose MAC the UE refuses. `AUSF_SBI_ADDR` is used only when the NRF cannot be asked. For
-/// a UE with no recorded AUSF (the UDM restarted since), the only AUSF there is can be
+/// a UE with no recorded AUSF, here or in the UDR, the only AUSF there is can be
 /// named, several cannot be told apart.
 ///
 /// Returns the instance ID when it was discovered, and where `service` is reached.
@@ -1095,14 +1095,32 @@ async fn ausf_of_ue(
     }
 }
 
-/// Send a Nausf `service` request for a UE to the AUSF that holds its KAUSF. An error
+/// The AUSF of `supi`'s last successful authentication as the UDR has it (TS 29.503
+/// `AuthEvent.nfInstanceId`), for a UE this UDM has no record of (#2769).
+async fn ausf_in_the_udr(supi: &str) -> Option<String> {
+    let resource = "authentication-data/authentication-status";
+    let resp = udm_nudr_dr_send_subscription_data_get(supi, resource)
+        .await
+        .ok()
+        .filter(|resp| resp.is_success())?;
+    let event: serde_json::Value = serde_json::from_str(resp.http.content.as_deref()?).ok()?;
+    (event.get("success")?.as_bool()?)
+        .then(|| event.get("nfInstanceId")?.as_str().map(String::from))?
+}
+
+/// Send a Nausf `service` request for `supi` to the AUSF that holds its KAUSF. An error
 /// means the caller withholds the payload.
 async fn send_to_the_ues_ausf(
+    supi: &str,
     ausf_instance_id: Option<&str>,
     service: SbiServiceType,
     mut request: SbiRequest,
 ) -> Result<SbiResponse, String> {
-    let (instance_id, host, port) = ausf_of_ue(ausf_instance_id, service).await?;
+    let stored = match ausf_instance_id {
+        Some(id) => Some(id.to_string()),
+        None => ausf_in_the_udr(supi).await,
+    };
+    let (instance_id, host, port) = ausf_of_ue(stored.as_deref(), service).await?;
     if let Some(id) = instance_id {
         // TS 29.500 §6.12: only this instance has the UE's KAUSF, so the client's
         // resend of an undelivered request (#664) may go to no other.
@@ -1128,6 +1146,7 @@ pub async fn udm_ausf_send_sor_protect(
         .with_json_body(sor_info)
         .map_err(|e| format!("Failed to serialize SorInfo: {e}"))?;
     send_to_the_ues_ausf(
+        supi,
         ausf_instance_id,
         SbiServiceType::NausfSorprotection,
         request,
@@ -1150,6 +1169,7 @@ pub async fn udm_ausf_send_upu_protect(
         .with_json_body(upu_info)
         .map_err(|e| format!("Failed to serialize UpuInfo: {e}"))?;
     send_to_the_ues_ausf(
+        supi,
         ausf_instance_id,
         SbiServiceType::NausfUpuprotection,
         request,

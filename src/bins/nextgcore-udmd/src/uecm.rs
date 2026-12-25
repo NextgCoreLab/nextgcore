@@ -289,6 +289,8 @@ impl UdrClient {
         match self {
             UdrClient::Live => crate::sbi_path::udm_nudr_dr_send_context_get(supi, resource).await,
             #[cfg(test)]
+            UdrClient::Mock(m) if m.get_status == Some(0) => Err("no answer".to_string()),
+            #[cfg(test)]
             UdrClient::Mock(m) => Ok(m.context_get(supi, resource)),
         }
     }
@@ -356,25 +358,34 @@ impl UdrClient {
 // ---------------------------------------------------------------------------
 
 /// Read the prior AMF registration for `access`: UDR first (udmd-02), then the
-/// local cache.
+/// local cache when the UDR has none. `Err`: the UDR could not answer, and
+/// nothing may be written. The cache cannot stand in for it (#2769): the UE's
+/// context may have made room for another one, and the old AMF would not be told.
 async fn read_prior_amf_registration(
     supi: &str,
     client: &UdrClient,
     access: UecmAccess,
-) -> Option<Value> {
-    if let Ok(resp) = client.context_get(supi, access.amf_resource()).await {
-        if resp.is_success() {
-            if let Some(v) = resp
-                .http
-                .content
-                .as_deref()
-                .and_then(|b| serde_json::from_str::<Value>(b).ok())
-            {
-                return Some(v);
-            }
-        }
+) -> Result<Option<Value>, SbiResponse> {
+    Ok(read_context_resource(supi, client, access.amf_resource())
+        .await?
+        .or_else(|| cached_prior_amf_registration(supi, access)))
+}
+
+/// The AMF registered for `supi` over 3GPP access: from its context, else from
+/// the UDR, since the context may have gone (#2769). `Err`: the UDR could not
+/// answer, so it is not known whether there is one.
+pub(crate) async fn serving_amf(supi: &str) -> Result<Option<String>, SbiResponse> {
+    let cached = udm_self()
+        .read()
+        .ok()
+        .and_then(|context| context.ue_find_by_supi(supi))
+        .and_then(|ue| ue.amf_instance_id);
+    if cached.is_some() {
+        return Ok(cached);
     }
-    cached_prior_amf_registration(supi, access)
+    let resource = UecmAccess::ThreeGpp.amf_resource();
+    let stored = read_context_resource(supi, &UdrClient::Live, resource).await?;
+    Ok(stored.and_then(|doc| Some(doc.get("amfInstanceId")?.as_str()?.to_string())))
 }
 
 /// Local-cache fallback for the prior AMF registration (amfInstanceId +
@@ -433,6 +444,57 @@ fn cache_amf_registration(supi: &str, body: Option<&Value>, access: UecmAccess) 
         }
         context.ue_update(&ue);
     }
+}
+
+/// Whether an NF is registered for a UE, as `nf_registration` found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NfRegistration {
+    Registered,
+    NotRegistered,
+    /// The UDR could not answer.
+    Unknown,
+}
+
+/// Whether NF `nf_instance_id` is registered for `supi` as its AMF, as the SMF of a
+/// PDU session or as its SMSF, over either access (#2770, TS 29.503 Table
+/// 6.1.6.2.3-1). The UDR is asked, except for the AMF this UDM has just seen.
+pub(crate) async fn nf_registration(
+    supi: &str,
+    nf_instance_id: &str,
+    client: &UdrClient,
+) -> NfRegistration {
+    let cached = udm_self()
+        .read()
+        .ok()
+        .and_then(|context| context.ue_find_by_supi(supi));
+    let names = |id: &Option<String>| {
+        id.as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(nf_instance_id))
+    };
+    if cached.is_some_and(|ue| names(&ue.amf_instance_id) || names(&ue.non_3gpp_amf_instance_id)) {
+        return NfRegistration::Registered;
+    }
+    let (three_gpp, non_3gpp) = (UecmAccess::ThreeGpp, UecmAccess::Non3Gpp);
+    for (resource, member) in [
+        ("smf-registrations", "smfInstanceId"),
+        (three_gpp.amf_resource(), "amfInstanceId"),
+        (non_3gpp.amf_resource(), "amfInstanceId"),
+        (three_gpp.smsf_resource(), "smsfInstanceId"),
+        (non_3gpp.smsf_resource(), "smsfInstanceId"),
+    ] {
+        let docs = match read_context_resource(supi, client, resource).await {
+            Ok(Some(Value::Array(docs))) => docs,
+            Ok(doc) => doc.into_iter().collect(),
+            Err(_) => return NfRegistration::Unknown,
+        };
+        if docs
+            .iter()
+            .any(|doc| names(&doc.get(member).and_then(|v| v.as_str()).map(String::from)))
+        {
+            return NfRegistration::Registered;
+        }
+    }
+    NfRegistration::NotRegistered
 }
 
 /// Build the Nudm_UECM `DeregistrationData` notification body (TS 29.503
@@ -582,7 +644,10 @@ pub async fn process_amf_registration(
     }
 
     // udmd-02: read the prior registration before overwriting.
-    let prior = read_prior_amf_registration(supi, client, access).await;
+    let prior = match read_prior_amf_registration(supi, client, access).await {
+        Ok(prior) => prior,
+        Err(unavailable) => return unavailable,
+    };
     // udmd-06: remember whether a prior registration existed for status-code choice.
     let is_update = prior.is_some();
 
@@ -596,12 +661,19 @@ pub async fn process_amf_registration(
     }
 
     // udmd-02: notify the old AMF if the serving AMF changed.
+    let replaced = replaced_nf(prior.as_ref(), body, "amfInstanceId");
     if let Some(prior) = prior {
         notify_old_amf_if_changed(supi, &prior, body, client, access).await;
     }
 
     // Local cache (UDR is the system of record).
     cache_amf_registration(supi, Some(body), access);
+
+    // #2770: the old AMF's subscriptions end with its registration.
+    note_registered(supi, body, "amfInstanceId").await;
+    if replaced.is_some() {
+        crate::sdm_udr::end_unregistered(supi, replaced.as_deref(), client).await;
+    }
 
     // #1440 (TS 23.502 §4.15.3.2.3 step 3a): the serving AMF is now known, or
     // has changed, so AMF-detected EE events are subscribed there. Only the 3GPP
@@ -804,6 +876,38 @@ pub async fn process_dereg_amf(supi: &str, body: &Value, client: &UdrClient) -> 
     process_amf_deregistration(supi, client, UecmAccess::ThreeGpp).await
 }
 
+/// The NF instance that `member` of the registration `doc` names.
+fn nf_of(doc: &Value, member: &str) -> Option<String> {
+    doc.get(member)?.as_str().map(String::from)
+}
+
+/// The NF of the registration `prior` that the one in `body` takes the place of.
+fn replaced_nf(prior: Option<&Value>, body: &Value, member: &str) -> Option<String> {
+    nf_of(prior?, member).filter(|prior| Some(prior) != nf_of(body, member).as_ref())
+}
+
+/// #2770: the NF whose registration `resource` is about to be removed, for the
+/// subscriptions that end with it. `None`: there are none, or the UDR does not say.
+async fn leaving_nf(
+    supi: &str,
+    client: &UdrClient,
+    resource: &str,
+    member: &str,
+) -> Option<String> {
+    if !crate::sdm_udr::any_implicit(supi) {
+        return None;
+    }
+    let doc = read_context_resource(supi, client, resource).await.ok()??;
+    nf_of(&doc, member)
+}
+
+/// #2770: the NF that `member` of `body` names is registered for `supi` now.
+async fn note_registered(supi: &str, body: &Value, member: &str) {
+    if let Some(nf) = nf_of(body, member) {
+        crate::sdm_udr::registered(supi, &nf).await;
+    }
+}
+
 /// The UDR `context-data` resource for one PDU session's SMF registration.
 fn smf_registration_resource(pdu_session_id: &str) -> String {
     format!("smf-registrations/{pdu_session_id}")
@@ -825,10 +929,10 @@ pub async fn process_smf_registration(
     let resource = smf_registration_resource(pdu_session_id);
 
     // udmd-06: check whether a prior registration exists.
-    let is_update = matches!(
-        client.context_get(supi, &resource).await,
-        Ok(resp) if resp.is_success()
-    );
+    let prior = read_context_resource(supi, client, &resource).await;
+    let is_update = matches!(prior, Ok(Some(_)));
+    let prior = prior.ok().flatten();
+    let replaced = replaced_nf(prior.as_ref(), body, "smfInstanceId");
 
     // udmd-01: persist the per-PDU-session registration to UDR.
     if let Some(resp) = udr_write_outcome(
@@ -837,6 +941,11 @@ pub async fn process_smf_registration(
         client.context_put(supi, &resource, body).await,
     ) {
         return resp;
+    }
+    // #2770: another SMF took over the PDU session; it may have been the old one's last.
+    note_registered(supi, body, "smfInstanceId").await;
+    if replaced.is_some() {
+        crate::sdm_udr::end_unregistered(supi, replaced.as_deref(), client).await;
     }
 
     // #83: the UE's SMF context data set just changed, so SDM subscribers
@@ -883,6 +992,13 @@ pub async fn process_amf_deregistration(
     client: &UdrClient,
     access: UecmAccess,
 ) -> SbiResponse {
+    let left = leaving_nf(supi, client, access.amf_resource(), "amfInstanceId").await;
+    let left = left.or_else(|| {
+        nf_of(
+            &cached_prior_amf_registration(supi, access)?,
+            "amfInstanceId",
+        )
+    });
     if let Some(resp) = udr_write_outcome(
         supi,
         "AMF context DELETE",
@@ -897,11 +1013,16 @@ pub async fn process_amf_deregistration(
     let ctx = udm_self();
     if let Ok(context) = ctx.read() {
         if let Some(ue) = context.ue_find_by_supi(supi) {
-            if ue.amf_instance_id.is_none() && ue.non_3gpp_amf_instance_id.is_none() {
-                context.ue_remove(ue.id);
+            // #2769: what only this UDM knows stays: the UE may come back with
+            // its security context, or be registered over the other access with
+            // that registration in the UDR only.
+            if !ue.is_amf_registered() {
+                context.ue_release(ue.id);
             }
         }
     }
+    // #2770: and so do the subscriptions the AMF had for this registration.
+    crate::sdm_udr::end_unregistered(supi, left.as_deref(), client).await;
 
     // #83: the UE's AMF context data set just changed, so SDM subscribers
     // monitoring it get a ModificationNotification and EE subscribers get a
@@ -924,6 +1045,7 @@ pub async fn process_smf_deregistration(
     client: &UdrClient,
 ) -> SbiResponse {
     let relative = smf_registration_resource(pdu_session_id);
+    let left = leaving_nf(supi, client, &relative, "smfInstanceId").await;
     if let Some(resp) = udr_write_outcome(
         supi,
         "SMF context DELETE",
@@ -931,6 +1053,9 @@ pub async fn process_smf_deregistration(
     ) {
         return resp;
     }
+    // #2770 (TS 29.503 §5.3.2.4.4): with the last PDU session of an SMF, its
+    // subscriptions end.
+    crate::sdm_udr::end_unregistered(supi, left.as_deref(), client).await;
 
     // #83: the SMF context data set changed; see the AMF sites above.
     crate::notify::notify_ue_context_change(supi, crate::notify::UeContextEvent::SmfDeregistered)
@@ -1090,16 +1215,20 @@ pub async fn process_smsf_registration(
         return problem.into_response();
     }
     let resource = access.smsf_resource();
-    let is_update = matches!(
-        client.context_get(supi, resource).await,
-        Ok(resp) if resp.is_success()
-    );
+    let prior = read_context_resource(supi, client, resource).await;
+    let is_update = matches!(prior, Ok(Some(_)));
+    let prior = prior.ok().flatten();
+    let replaced = replaced_nf(prior.as_ref(), body, "smsfInstanceId");
     if let Some(resp) = udr_write_outcome(
         supi,
         "SMSF context PUT",
         client.context_put(supi, resource, body).await,
     ) {
         return resp;
+    }
+    note_registered(supi, body, "smsfInstanceId").await;
+    if replaced.is_some() {
+        crate::sdm_udr::end_unregistered(supi, replaced.as_deref(), client).await;
     }
     let status = if is_update { 200 } else { 201 };
     let mut resp = SbiResponse::with_status(status)
@@ -1137,6 +1266,7 @@ pub async fn process_smsf_deregistration(
     client: &UdrClient,
     access: UecmAccess,
 ) -> SbiResponse {
+    let left = leaving_nf(supi, client, access.smsf_resource(), "smsfInstanceId").await;
     // #2109: as the AMF and SMF deregistrations.
     if let Some(resp) = udr_write_outcome(
         supi,
@@ -1145,6 +1275,7 @@ pub async fn process_smsf_deregistration(
     ) {
         return resp;
     }
+    crate::sdm_udr::end_unregistered(supi, left.as_deref(), client).await;
     SbiResponse::with_status(204)
 }
 
@@ -1296,7 +1427,7 @@ impl MockUdr {
         self
     }
 
-    /// Make every `context_get` fail with `status`.
+    /// Every `context_get` is answered `status`; 0: not at all.
     fn with_get_status(mut self, status: u16) -> Self {
         self.get_status = Some(status);
         self
@@ -1488,6 +1619,83 @@ mod tests {
             .iter()
             .filter(|c| matches!(c, UdrCall::DeregNotify { .. }))
             .count()
+    }
+
+    /// #2769: the UE's context made room for another one. A change of the AMF is
+    /// still told to the old AMF, which the UDR names; while the UDR cannot
+    /// answer, the registration gets a temporary error and nothing is written.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn an_amf_change_after_the_context_went_2769() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::context::udm_context_init(1024, 4096);
+        let supi = "imsi-001010000027690";
+        let mock = Arc::new(MockUdr::new());
+        let client = UdrClient::Mock(mock.clone());
+        let access = UecmAccess::ThreeGpp;
+        let mut body = valid_amf_body();
+        let old_uri = body["deregCallbackUri"].as_str().unwrap().to_string();
+        let first = process_amf_registration(supi, &body, &client, access).await;
+        assert_eq!(first.status, 201);
+
+        let drop_context = || {
+            let ctx = udm_self();
+            let context = ctx.read().unwrap();
+            let ue = context.ue_find_by_supi(supi).expect("a context");
+            assert!(context.ue_release(ue.id));
+        };
+        drop_context();
+        body["amfInstanceId"] = json!("amf-b-0002");
+        for no_answer in [503, 0] {
+            let fault = Arc::new(MockUdr::new().with_get_status(no_answer));
+            let down = UdrClient::Mock(fault.clone());
+            let refused = process_amf_registration(supi, &body, &down, access).await;
+            assert_eq!(refused.status, 503);
+            assert!(!fault
+                .calls()
+                .iter()
+                .any(|c| matches!(c, UdrCall::CtxPut { .. })));
+        }
+
+        let changed = process_amf_registration(supi, &body, &client, access).await;
+        assert_eq!(changed.status, 200, "an update, not a new registration");
+        let told: Vec<String> = mock
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                UdrCall::DeregNotify { callback_uri, .. } => Some(callback_uri),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [old_uri]);
+    }
+
+    /// #2769: a deregistration leaves what only this UDM knows of the UE, since the
+    /// other access may be registered in the UDR alone.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_deregistration_keeps_the_authenticating_ausf_2769() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::context::udm_context_init(1024, 4096);
+        let supi = "imsi-001010000027691";
+        let ctx = udm_self();
+        let ue = |context: &crate::context::UdmContext| context.ue_find_by_supi(supi);
+        {
+            let context = ctx.read().unwrap();
+            let mut ue = context.ue_add(supi).unwrap();
+            ue.ausf_instance_id = Some("ausf-b".into());
+            assert!(context.ue_update(&ue));
+        }
+        let client = UdrClient::Mock(Arc::new(MockUdr::new()));
+        let left = process_amf_deregistration(supi, &client, UecmAccess::Non3Gpp).await;
+        assert_eq!(left.status, 204);
+        let ue = ue(&ctx.read().unwrap()).expect("restored");
+        assert_eq!(ue.ausf_instance_id.as_deref(), Some("ausf-b"));
+        assert!(!ue.is_amf_registered());
     }
 
     // ----- udmd-03 ---------------------------------------------------------
