@@ -18615,12 +18615,8 @@ mod tests {
     /// UDM asking for NPLI got a 404.
     ///
     /// Both halves of the honest answer are pinned: the last known location AND
-    /// `currentLoc: false`. §5.5.2.4.1 makes `currentLoc: true` conditional on a paging
-    /// procedure or an NG-RAN Location Reporting Control round trip, neither of which
-    /// exists in this tree, and the clause's own instruction for that case is *"the AMF
-    /// shall provide the last known location and set 'currentLoc' attribute to
-    /// 'false'"*. A test that asserted only the location would not catch a handler that
-    /// claimed `true`.
+    /// `currentLoc: false`, as the request does not ask for the current location. With
+    /// `reqCurrentLoc` the UE is paged or its gNB asked (`location_reporting_tests`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn provide_location_info_is_routed_and_reports_the_last_known_location() {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
@@ -18652,7 +18648,7 @@ mod tests {
         assert_eq!(
             body["currentLoc"].as_bool(),
             Some(false),
-            "§5.5.2.4.1: with no paging and no Location Reporting Control, the AMF \
+            "§5.5.2.4.1: without a page or a report of the gNB, the AMF \
              \"shall provide the last known location and set 'currentLoc' attribute to \
              'false'\" -- claiming `true` would be the defect"
         );

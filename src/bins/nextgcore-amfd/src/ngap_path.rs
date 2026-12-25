@@ -28925,6 +28925,8 @@ mod tests {
     /// #2370: TS 24.501 §4.4.4.3 integrity-failure recovery before `secure_exchange` and
     /// unconditional discard once `secure_exchange` is established.
     mod integrity_failure_tests;
+    /// #2684: location reporting.
+    mod location_reporting_tests;
     /// #1334: the `/metrics` counters follow the NGAP and NAS on the wire.
     mod metrics_tests;
     mod ng_setup_timeout_tests;
