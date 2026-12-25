@@ -1341,6 +1341,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         qos_flows: Vec::new(),
                         qos_unsynced: Default::default(),
                         qos_not_guaranteed: Default::default(),
+                        ue_created_rules: Default::default(),
                         // No authorized default from a PCF; and the EPS bearers' rules,
                         // not QER 1, are this session's at the UPF (#2315).
                         def_arp: None,

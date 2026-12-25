@@ -540,6 +540,7 @@ sub decision { my ($up, $down) = @_;
     return { sessRules => { s1 => { sessRuleId => 's1', authSessAmbr => { uplink => "$up Mbps", downlink => "$down Mbps" },
         authDefQos => { '5qi' => 9, arp => { priorityLevel => 8, preemptCap => 'NOT_PREEMPT', preemptVuln => 'PREEMPTABLE' } } } } };
 }
+my @for_ue; # what the PCF answers to the next requests of a UE for QoS
 my %policy; # the notification URI for each UE and PDU session
 sub pcf {
     my ($r) = @_;
@@ -548,6 +549,7 @@ sub pcf {
         $policy{"$r->{json}{supi} $r->{json}{pduSessionId}"} = { id => $id, uri => $r->{json}{notificationUri} };
         return [201, $pcf_decision, 'location', at('pcf') . "/npcf-smpolicycontrol/v1/sm-policies/$id"];
     }
+    return shift @for_ue if @for_ue && $r->{json}{ueInitResReq};
     return $r->{path} =~ m{/delete$} ? [204] : [200, {}];
 }
 sub policy_of { my ($s) = @_; return $policy{ imsi($s->{ue}) . " $s->{psi}" } }
@@ -930,6 +932,35 @@ sub case_uplink_rule {
     show(removed => $r->{status}, uplink => join ',', grep { $_ >= 1024 } sort { $a <=> $b } keys %{ $n4->{pdr} });
 }
 
+# The UE asks for a QoS rule with a guaranteed bit rate, and deletes it. The PCF refuses another
+# one, and is not asked for one with an unknown packet filter component.
+sub case_ue_qos {
+    start();
+    my $s = session(1, 5);
+    # UDP from 192.0.2.1 port 5004, both directions, precedence 101; 5QI 1, 1 Mbps each way.
+    my $rule = pack 'H*', '7a001600001321300e10c0000201ffffffff301150138c6500';
+    my $flow = pack 'H*', '790010002043010101020306000103030600' . '01';
+    my $asks = sub { my ($pti, $ies) = @_;
+        my $from = now;
+        my $r = ue_sends($s->{ref}, 5, $pti, 0xC9, unpack 'C*', $ies);
+        my ($got) = map { $_->{json}{ueInitResReq} } seen('pcf', qr{/update$}, $from);
+        my $asked = $got ? join '+', $got->{ruleOp}, $got->{pccRuleId} // (), (map { tr/ /_/r } map { $_->{packFiltCont} // $_->{packFiltId} } @{ $got->{packFiltInfo} }),
+            $got->{reqQos} ? "$got->{reqQos}{'5qi'}:$got->{reqQos}{gbrUl}" =~ tr/ /_/r : () : 'nothing';
+        my $n1 = $r->{part}{n1SmMsg} // '';
+        show(ue => "$r->{status}/" . nas($n1), pcf => $asked, qos => nas($n1) eq 'MOD-COMMAND' && length $n1 > 12 ? unpack 'H*', substr $n1, 12 : 'none');
+    };
+    push @for_ue, [200, { pccRules => { ue1 => { pccRuleId => 'ue1', precedence => 101, refQosData => ['q1'],
+            flowInfos => [{ flowDescription => 'permit out 17 from 192.0.2.1 5004 to assigned', flowDirection => 'BIDIRECTIONAL', packFiltId => 'f7' }] } },
+        qosDecs => { q1 => { qosId => 'q1', '5qi' => 1, gbrUl => '1 Mbps', gbrDl => '1 Mbps', arp => { priorityLevel => 3, preemptCap => 'NOT_PREEMPT', preemptVuln => 'PREEMPTABLE' } } } }];
+    $asks->(7, $rule . $flow);
+    my $gnb = ran_sends($s->{ref}, 'PDU_RES_MOD_RSP', "\0")->{status};
+    show(gnb => $gnb, complete => ue_sends($s->{ref}, 5, 7, 0xCC)->{status}, qer => $s->{n4}{qer}{769}{mbr});
+    push @for_ue, [403, { cause => 'POLICY_CONTEXT_DENIED' }];
+    $asks->(8, $rule . $flow);
+    $asks->(9, pack 'H*', '7a000a000007212002770165' . '00');
+    push @for_ue, [200, { pccRules => { ue1 => \'null' } }];
+    $asks->(10, pack 'H*', '7a00040100' . '0140');
+}
 # A rule with a guaranteed bit rate, on a QoS flow of its own. The gNB and the UE take it, the gNB
 # cannot keep the rate for a while, and it has no resources for another one.
 sub case_qos_flow {

@@ -341,6 +341,13 @@ pub(crate) fn not_taken_by_ran(sm_context_ref: &str, failed: Vec<u8>) {
     }
 }
 
+/// Take these PCC rules out and report them to the PCF.
+pub(crate) fn rules_gone(sm_context_ref: &str, rules: Vec<String>) {
+    if !rules.is_empty() {
+        spawn_flows_gone(sm_context_ref, move |r| rules.contains(&r.rule_id));
+    }
+}
+
 /// Whether the NG-RAN has yet to answer a modification.
 fn modification_out(sm_context_ref: &str) -> bool {
     gsm_procedure_timers().lock().is_ok_and(|t| {

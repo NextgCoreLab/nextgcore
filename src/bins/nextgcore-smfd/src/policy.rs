@@ -62,6 +62,14 @@ pub mod gsm_cause {
     /// #68 Not supported SSC mode (TS 24.501 §9.11.4.2). Paired with the Allowed
     /// SSC mode IE so the UE knows what to request instead.
     pub const NOT_SUPPORTED_SSC_MODE: u8 = 68;
+    /// #2740 (TS 24.501 §9.11.4.2): the causes for the QoS a UE asks for.
+    pub const SERVICE_OPTION_NOT_SUPPORTED: u8 = 32;
+    pub const QOS_NOT_ACCEPTED: u8 = 37;
+    pub const SEMANTIC_ERROR_IN_PACKET_FILTER: u8 = 44;
+    pub const SYNTACTICAL_ERROR_IN_PACKET_FILTER: u8 = 45;
+    pub const UNSUPPORTED_5QI_VALUE: u8 = 59;
+    pub const SEMANTIC_ERROR_IN_QOS_OPERATION: u8 = 83;
+    pub const SYNTACTICAL_ERROR_IN_QOS_OPERATION: u8 = 84;
     /// #47 PTI mismatch (TS 24.501 §9.11.4.2, §7.3.1 a)).
     pub const PTI_MISMATCH: u8 = 47;
     /// #54 PDU session does not exist (TS 24.501 §9.11.4.2).

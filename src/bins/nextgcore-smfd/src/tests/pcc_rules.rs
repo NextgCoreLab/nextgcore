@@ -13,6 +13,8 @@ pub(super) struct Rig {
     pub(super) reference: String,
     upf: Arc<Mutex<Vec<Vec<u8>>>>,
     updates: Arc<Mutex<Vec<Value>>>,
+    /// What the PCF answers to the next requests of the UE, in order.
+    answers: Arc<Mutex<Vec<(u16, Value)>>>,
     pub(super) pcf: nextgcore_sbi::server::SbiServer,
     tasks: [tokio::task::JoinHandle<()>; 2],
     _sdf: pcc_sdf::EnforcementForTest,
@@ -51,6 +53,8 @@ impl Rig {
         );
         let updates = Arc::new(Mutex::new(Vec::<Value>::new()));
         let sink = updates.clone();
+        let answers = Arc::new(Mutex::new(Vec::<(u16, Value)>::new()));
+        let next = answers.clone();
         let (socket, at) = nextgcore_sbi::test_support::bound_listener().into_parts();
         let pcf = nextgcore_sbi::server::SbiServer::on_listener(
             nextgcore_sbi::server::SbiServerConfig::new(at),
@@ -61,9 +65,15 @@ impl Rig {
             let mut seen = sink.lock().unwrap();
             seen.push(serde_json::from_str(body).unwrap());
             let status = if seen.len() <= busy { 503 } else { 200 };
+            let of_ue = seen.last().is_some_and(|u| u["ueInitResReq"].is_object());
+            let mut next = next.lock().unwrap();
+            let (status, body) = match of_ue && !next.is_empty() {
+                true => next.remove(0),
+                false => (status, json!({})),
+            };
             async move {
                 SbiResponse::with_status(status)
-                    .with_json_body(&json!({}))
+                    .with_json_body(&body)
                     .unwrap()
             }
         })
@@ -74,12 +84,18 @@ impl Rig {
             reference,
             upf,
             updates,
+            answers,
             pcf,
             tasks: [upf_task, listener],
             _sdf,
             _n4,
             _seeded,
         }
+    }
+
+    /// The PCF answers a request of the UE with this.
+    pub(super) fn answer(&self, status: u16, body: Value) {
+        self.answers.lock().unwrap().push((status, body));
     }
 
     /// The answer to an UpdateNotify with `decision`, and the rules' modification.

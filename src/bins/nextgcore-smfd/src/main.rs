@@ -85,6 +85,7 @@ mod timer;
 mod transport_marking; // #2757: the DSCP of a QoS flow, from its 5QI and ARP (TS 29.244 §5.4.13)
 mod udm; // #79: Nudm_UECM_Registration + Nudm_SDM_Get sm-data
 mod ue_reachability; // #1707: UE unreachable after paging (TS 23.502 §4.2.3.3 steps 3a, 3c)
+mod ue_request; // #2740: the QoS a UE asks for
 mod up_path; // #994: PFCP Node Report, user plane path failure and recovery
 mod up_security; // #2666: the User Plane Security Enforcement information
 
@@ -7232,6 +7233,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     qos_flows: qos_flows.clone(),
                     qos_unsynced: Default::default(),
                     qos_not_guaranteed: Default::default(),
+                    ue_created_rules: Default::default(),
                     def_arp: decision.def_arp.clone(),
                     pcc_sdf_flow: Some(session_qos.sdf_flow()),
                     pcc_sdf_unconfirmed: Default::default(),
@@ -8082,6 +8084,20 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
         hdr.message_type
     );
 
+    let refuse = |cause: u8| {
+        log::warn!(
+            "ref={sm_context_ref}: UE modification (PTI={pti}) rejected, 5GSM cause {cause}"
+        );
+        sm_context_modification_reject(403, "N1_SM_ERROR", psi, pti, cause)
+    };
+    // #2740.
+    let asked = match binding.as_ref().map(|b| ue_request::read(n1_sm_msg, b)) {
+        Some(Ok(asked)) => asked,
+        Some(Err(cause)) => return refuse(cause),
+        None => ue_request::Asked::Nothing,
+    };
+    let ue_init_res_req = asked.request();
+
     // Re-authorize via PCF (trigger RES_MO_RE, TS 29.512 §4.2.4)
     //
     // #1399: the answer is a delta (TS 29.512 §4.2.6.1), merged onto what the
@@ -8102,8 +8118,18 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
                 // reports no subscription change, and restating an unchanged
                 // subscribed value would have the PCF re-evaluate a bound that did
                 // not move.
-                match policy::sm_policy_update(&association, &["RES_MO_RE"], None, None).await {
+                let request = ue_init_res_req.clone();
+                match policy::sm_policy_update(&association, &["RES_MO_RE"], request, None).await {
                     Ok(json) => answer = Some(json),
+                    Err(policy::PolicyError::Rejected { status, detail })
+                        if ue_init_res_req.is_some() =>
+                    {
+                        log::warn!("The PCF refused the UE's QoS (status={status}): {detail}");
+                        return match ue_request::refusal(status, &detail) {
+                            Some(cause) => refuse(cause),
+                            None => SbiResponse::with_status(204),
+                        };
+                    }
                     Err(policy::PolicyError::Rejected { status, detail }) => {
                         // Abnormal path: PCF rejects the modification → 403 + 5GSM
                         // cause 29, in a PDU SESSION MODIFICATION REJECT (#1590, TS
@@ -8123,18 +8149,26 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
                     }
                 }
             }
+            if ue_init_res_req.is_some() && answer.is_none() {
+                return refuse(policy::gsm_cause::REQUEST_REJECTED_UNSPECIFIED);
+            }
             // #1565 review: on every arm, the answer, a PCF failure or no
             // PCF, so a "keep current QoS" outcome keeps what the session
             // enforces NOW, not the binding read before the await (which an
             // UpdateNotify applied meanwhile has replaced).
             _applying = Some(SmContextLock::acquire(policy_apply_locks(), sm_context_ref).await);
             let enforced = lookup_policy_binding(sm_context_ref).unwrap_or_else(|| b.clone());
-            let decision = match answer {
+            let mut decision = match answer {
                 Some(json) => {
                     policy::merge_sm_policy_decision(enforced_policy_decision(&enforced), &json)
                 }
                 None => enforced_policy_decision(&enforced),
             };
+            if let ue_request::Asked::Drop(rules) = &asked {
+                log::warn!("ref={sm_context_ref}: the UE found an error in the QoS of {rules:?}");
+                let none = policy::PccDecisions::default();
+                decision.pcc_decisions.keep_rules_as_before(&none, rules);
+            }
             apply_qos_monitoring_policy(sm_context_ref, &decision);
             (decision, Some(enforced))
         }
@@ -8173,14 +8207,37 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
     if let Some(ref enforced) = enforced {
         session_modification::store_decision(sm_context_ref, &decision, &mut pcc_sdf, enforced);
     }
+    let after = enforced
+        .as_ref()
+        .and_then(|_| lookup_policy_binding(sm_context_ref));
+    let mut outcome = Ok(Vec::new());
+    if let Some((enforced, after)) = enforced.as_ref().zip(after.as_ref()) {
+        outcome = asked.outcome(enforced, after);
+    }
+    if let Ok(created) = &mut outcome {
+        if !created.is_empty() {
+            session_modification::update_binding(sm_context_ref, |b| {
+                b.ue_created_rules.extend(created.drain(..));
+            });
+        }
+    }
     drop(_applying);
     if let Some(association) = enforced.as_ref().and_then(|b| b.sm_policy()) {
-        spawn_pcc_rule_report(
-            sm_context_ref,
-            association,
-            pcc_sdf.rule_reports,
-            pcc_sdf.allocated,
-        );
+        let mut reports = match &asked {
+            ue_request::Asked::Drop(rules) => {
+                pcc_sdf::build_rule_reports(rules, &[], "RES_ALLO_FAIL")
+            }
+            _ => Vec::new(),
+        };
+        reports.extend(pcc_sdf.rule_reports);
+        spawn_pcc_rule_report(sm_context_ref, association, reports, pcc_sdf.allocated);
+    }
+    if let Err(useless) = outcome {
+        session_modification::rules_gone(sm_context_ref, useless);
+        if let Some(enforced) = &enforced {
+            signal_policy_change(sm_context_ref, enforced);
+        }
+        return refuse(policy::gsm_cause::QOS_NOT_ACCEPTED);
     }
 
     // N1: PDU Session Modification Command (PTI echoed, authorized AMBR); N2:
@@ -8191,9 +8248,6 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
     // both legs, as the PCF-notify path sends it ([`default_flow_modification_legs`]):
     // the 5QI as the flow's QoS flow description in N1, both in N2's QoS Flow
     // Level QoS Parameters.
-    let after = enforced
-        .as_ref()
-        .and_then(|_| lookup_policy_binding(sm_context_ref));
     let qos_changed = enforced
         .as_ref()
         .zip(after.as_ref())
@@ -14995,6 +15049,8 @@ impl PccSdfOutcome {
             b.qos_flows = flows;
             let flows = &b.qos_flows;
             (b.qos_not_guaranteed).retain(|qfi, _| flows.iter().any(|f| f.qfi == *qfi));
+            let rules = &b.pcc_sdf;
+            (b.ue_created_rules).retain(|id| rules.iter().any(|r| r.rule_id == *id));
         }
         if let Some(u) = self.unconfirmed.take() {
             b.pcc_sdf_unconfirmed = u;
@@ -15768,6 +15824,7 @@ mod tests {
     mod session_modification;
     mod session_release;
     mod subscription;
+    mod ue_qos_request;
     pub(crate) mod up_security;
 
     /// #691 follow-up: smfd's hand-read flags, used before its logger exists.
@@ -21407,6 +21464,7 @@ mod tests {
                         qos_flows: Vec::new(),
                         qos_unsynced: Default::default(),
                         qos_not_guaranteed: Default::default(),
+                        ue_created_rules: Default::default(),
                         def_arp: None,
                         pcc_sdf_flow: None,
                         pcc_sdf_unconfirmed: Default::default(),

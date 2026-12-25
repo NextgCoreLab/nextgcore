@@ -40,6 +40,8 @@
 #                             gNB and the UE. One that the gNB does not take is gone again, and the
 #                             PCF is told.
 #                      #3156  The PCF hears when the gNB cannot keep the rate, and when it can again.
+#   ue-qos             #2740  A UE that asks for a QoS rule gets it once the PCF agrees, and a reject
+#                             when it does not or when the request is malformed.
 #   iupf-unanswered    #3229  The answer of the I-UPF is lost: the session goes through the PSA, and
 #                             the I-UPF keeps no session of it.
 #   limits             #3258  global.max.ue is 2: 1100 UEs one after the other get a session, and a
@@ -66,7 +68,7 @@ set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
 CASES="upf-away silent-upf stray-complete pcf-ends second-create no-supi event-targets events subscription"
-CASES+=" admission up-security modification failed-activation ran-refusal pcc-gate uplink-rule qos-flow iupf-unanswered"
+CASES+=" admission up-security modification failed-activation ran-refusal pcc-gate uplink-rule qos-flow ue-qos iupf-unanswered"
 CASES+=" limits older-upf two-pcfs state-file"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"

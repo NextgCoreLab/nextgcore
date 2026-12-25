@@ -90,7 +90,13 @@ impl Session {
 
     async fn ue_answers(&self, message_type: u8, tail: &[u8]) -> u16 {
         let psi = self.rig.binding().psi;
-        handle_n1_sm_message(&self.rig.reference, &n1(psi, 0, message_type, tail))
+        // Of the command that is out.
+        let pti = gsm_procedure_timers()
+            .lock()
+            .unwrap()
+            .get(&self.rig.reference)
+            .map_or(0, |t| t.command[2]);
+        handle_n1_sm_message(&self.rig.reference, &n1(psi, pti, message_type, tail))
             .await
             .status
     }
