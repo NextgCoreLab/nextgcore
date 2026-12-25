@@ -620,15 +620,13 @@ async fn main() -> Result<()> {
         None,
         7817,
     );
-    let notify_base =
-        nef_notify_base(args.notify_base.as_deref(), &sbi).map_err(|why| anyhow::anyhow!(why))?;
     {
         let ctx = nef_self();
         if let Ok(mut context) = ctx.write() {
             context.set_endpoints(
                 args.amf_uri.clone(),
                 args.udm_uri.clone(),
-                Some(notify_base),
+                None,
                 Some(nf_instance_id.clone()),
             );
             // Issue #110: GPSI→SUPI resolution target; defaults to --udm-uri.
@@ -802,6 +800,12 @@ async fn main() -> Result<()> {
     // #1791: the NFProfile advertises the scheme this listener serves.
     let sbi_scheme = sbi_server_config.scheme;
     let sbi_server = SbiServer::new(sbi_server_config);
+    let notify_base = nef_notify_base(args.notify_base.as_deref(), &sbi, sbi_scheme)
+        .map_err(|why| anyhow::anyhow!(why))?;
+    log::info!("Callback base: {notify_base}");
+    if let Ok(mut context) = nef_self().write() {
+        context.set_notify_base(notify_base);
+    }
     log::info!("Starting NEF SBI server on {addr}");
     sbi_server
         .start(nef_sbi_request_handler)
@@ -4220,11 +4224,13 @@ impl context::SouthboundProducer {
 /// advertising the nnef-eventexposure service (TS 29.591).
 /// #1322: the base of every notification callback the NEF hands the AMF and UDM:
 /// `--notify-base` (refused when it names no host or a wildcard one), else
-/// `http://<advertised host>:<port>`. `Err` when there is nothing reachable to
-/// advertise: the NEF must not start, since every southbound subscribe needs it.
+/// `<scheme of the listener>://<advertised host>:<port>` (#3097). `Err` when there is
+/// nothing reachable to advertise: the NEF must not start, since every southbound
+/// subscribe needs it.
 fn nef_notify_base(
     notify_base: Option<&str>,
     sbi: &nextgcore_core::sockaddr::SbiEndpoint,
+    scheme: nextgcore_sbi::types::UriScheme,
 ) -> Result<String, String> {
     if let Some(base) = notify_base {
         let base = base.trim().trim_end_matches('/');
@@ -4238,10 +4244,7 @@ fn nef_notify_base(
     let host = sbi
         .registration_host()
         .map_err(|why| format!("refusing to start: {why}, or --notify-base"))?;
-    Ok(format!(
-        "http://{}",
-        nextgcore_sbi::uri_encode::uri_authority(host, sbi.port)
-    ))
+    Ok(nextgcore_sbi::uri_encode::uri_base(scheme, host, sbi.port))
 }
 fn build_nf_profile(
     nf_instance_id: &str,
@@ -10170,6 +10173,7 @@ mod northbound_auth_tests {
 mod tests_notify_base_1322 {
     use super::nef_notify_base;
     use nextgcore_core::sockaddr::SbiEndpoint;
+    use nextgcore_sbi::types::UriScheme::{Http, Https};
 
     fn ep(host: &str, advertise: Option<&str>) -> SbiEndpoint {
         SbiEndpoint {
@@ -10182,19 +10186,23 @@ mod tests_notify_base_1322 {
     #[test]
     fn the_notify_base_is_never_a_wildcard() {
         assert_eq!(
-            nef_notify_base(None, &ep("0.0.0.0", Some("10.0.0.7"))).unwrap(),
+            nef_notify_base(None, &ep("0.0.0.0", Some("10.0.0.7")), Http).unwrap(),
             "http://10.0.0.7:7817"
         );
         assert_eq!(
-            nef_notify_base(Some("http://nef.example:80/"), &ep("0.0.0.0", None)).unwrap(),
+            nef_notify_base(None, &ep("0.0.0.0", Some("fd00::7")), Https).unwrap(),
+            "https://[fd00::7]:7817"
+        );
+        assert_eq!(
+            nef_notify_base(Some("http://nef.example:80/"), &ep("0.0.0.0", None), Https).unwrap(),
             "http://nef.example:80"
         );
         for wildcard in ["0.0.0.0", "::"] {
-            let e = nef_notify_base(None, &ep(wildcard, None)).unwrap_err();
+            let e = nef_notify_base(None, &ep(wildcard, None), Https).unwrap_err();
             assert!(e.starts_with("refusing to start"), "{e}");
         }
         for bad in ["http://0.0.0.0:7817", "http://[::]:7817", "nef.example"] {
-            assert!(nef_notify_base(Some(bad), &ep("10.0.0.7", Some("10.0.0.7"))).is_err());
+            assert!(nef_notify_base(Some(bad), &ep("10.0.0.7", Some("10.0.0.7")), Http).is_err());
         }
     }
 }

@@ -12,6 +12,7 @@ fn flow(qos_monitoring: Option<QosMonitoringRequest>) -> QosFlowSetup {
         gbr: None,
         e_rab_id: None,
         qos_monitoring,
+        optional: Default::default(),
     }
 }
 
@@ -53,6 +54,7 @@ fn the_modify_request_transfer_carries_id_181_on_the_flow() {
     let both = n2_transfer::modify_request_transfer_with_qos(
         (1000, 1000),
         &[flow(Some(QosMonitoringRequest::Both))],
+        &[],
     )
     .unwrap();
     assert_eq!(
@@ -65,6 +67,7 @@ fn the_modify_request_transfer_carries_id_181_on_the_flow() {
     let stop = n2_transfer::modify_request_transfer_with_qos(
         (1000, 1000),
         &[flow(Some(QosMonitoringRequest::Stop))],
+        &[],
     )
     .unwrap();
     assert_eq!(
@@ -75,7 +78,8 @@ fn the_modify_request_transfer_carries_id_181_on_the_flow() {
         )]
     );
     // Not monitored: no extension, so the transfer is what it was before #1390.
-    let plain = n2_transfer::modify_request_transfer_with_qos((1000, 1000), &[flow(None)]).unwrap();
+    let plain =
+        n2_transfer::modify_request_transfer_with_qos((1000, 1000), &[flow(None)], &[]).unwrap();
     assert_eq!(monitoring_of(&plain), vec![(9, vec![])]);
     assert!(plain.len() < both.len());
 }

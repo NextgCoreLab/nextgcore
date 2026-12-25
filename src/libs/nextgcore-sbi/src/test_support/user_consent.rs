@@ -12,6 +12,7 @@ use crate::server::{SbiServer, SbiServerConfig};
 #[derive(Default)]
 struct State {
     consents: HashMap<String, Value>,
+    supis: HashMap<String, String>,
     fails: bool,
     no_subscriptions: bool,
     lifetime: Option<u64>,
@@ -54,6 +55,11 @@ impl ConsentUdm {
         lock(&self.state)
             .consents
             .insert(supi.to_string(), consents);
+    }
+
+    /// `gpsi` belongs to `supi`.
+    pub fn name(&self, gpsi: &str, supi: &str) {
+        lock(&self.state).supis.insert(gpsi.into(), supi.into());
     }
 
     /// Whether the UDM answers 503.
@@ -139,6 +145,15 @@ fn answer(state: &mut State, request: &SbiRequest, port: u16) -> SbiResponse {
         }
         ("DELETE", ["nudm-sdm", "v2", _, "sdm-subscriptions", _]) => {
             SbiResponse::with_status(if state.live.remove(path) { 204 } else { 404 })
+        }
+        ("GET", ["nudm-sdm", "v2", gpsi, "id-translation-result"]) => {
+            match state
+                .supis
+                .get(&crate::uri_encode::decode_query_value(gpsi))
+            {
+                Some(supi) => json(200, &json!({ "supi": supi })),
+                None => SbiResponse::with_status(404),
+            }
         }
         ("POST", ["nudm-sdm", "v2", _, "sdm-subscriptions"]) if !state.no_subscriptions => {
             let body = request.http.content.as_deref().unwrap_or_default();

@@ -6,6 +6,8 @@ use crate::context::GLOBAL_TEST_LOCK;
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
+#[path = "consent_tests.rs"]
+mod consent_tests;
 #[path = "state_tests.rs"]
 mod state_tests;
 
@@ -195,6 +197,7 @@ where
             dccf_context_release_producer_subs(&id);
         }
         profiles::clear();
+        crate::consent::forget();
     };
     clear();
     tokio::runtime::Builder::new_multi_thread()
@@ -1221,7 +1224,7 @@ fn both_collections_are_managed_by_their_own_names_3279() {
                     serde_json::from_str(put.http.content.as_deref().unwrap()).unwrap();
                 let mut want = second;
                 if collection == Collection::Data {
-                    want["suppFeat"] = json!("8");
+                    want["suppFeat"] = json!("9");
                 }
                 assert_eq!(updated, want);
                 let deleted = |n: usize| network.deleted().len() == n;

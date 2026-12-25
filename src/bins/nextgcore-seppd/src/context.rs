@@ -597,6 +597,20 @@ impl SeppContext {
         peer_list.get(&id).cloned()
     }
 
+    /// The first of `names`, in alphabetical order, that is a peer SEPP known here:
+    /// a configured one, or one with a node.
+    pub fn known_peer_among(&self, names: &[String]) -> Option<String> {
+        let peer_list = self.peer_list.read().ok()?;
+        let known = |name: &&String| {
+            let name = normalized_sepp_fqdn(name);
+            self.peer_policy.knows(&name)
+                || peer_list
+                    .values()
+                    .any(|node| normalized_sepp_fqdn(&node.receiver) == name)
+        };
+        names.iter().filter(known).min().cloned()
+    }
+
     /// Find node by the locally-allocated N32-f context ID (the ID the
     /// peer uses in the metaData of N32-f messages it sends to us)
     pub fn node_find_by_n32f_context_id(&self, context_id: &str) -> Option<SeppNode> {

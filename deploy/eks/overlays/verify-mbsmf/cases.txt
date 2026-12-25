@@ -34,5 +34,13 @@ ingress create=201 tunnel=192\.0\.2\.7:40007 establishments=1
 ingress session=0131080100f110 flags=01 tunnels=05,05 qfis=01,02 actions=0008,0008
 ingress start=200 ll_ssm=192\.0\.2\.7/232\.1\.2\.3 c_teid=16909060
 ingress release=204 deletions=1
-ingress refused=500/UNSPECIFIED_NF_FAILURE ignored=500/UNSPECIFIED_NF_FAILURE undeleted=500/UNSPECIFIED_NF_FAILURE silent=504/TARGET_NF_NOT_REACHABLE deletions=0,1,1,0 sessions=0
+ingress refused=500/UNSPECIFIED_NF_FAILURE ignored=500/UNSPECIFIED_NF_FAILURE silent=504/TARGET_NF_NOT_REACHABLE undeleted=500/UNSPECIFIED_NF_FAILURE deletions=0,1,0,1 sessions=0
 ingress again=201 action=0100 sessions=1
+# mb-upf-restart (#3113): the second establishment restores (04) the session with the C-TEID and the
+# low layer SSM, and the ingress tunnel, that it had.
+mb-upf-restart create=201 heartbeat=yes associations=1
+mb-upf-restart associations=2 establishments=2 flags=04 transport=000102030404e801020304c0000207 tunnel=019c47c0000207
+mb-upf-restart start=200 ll_ssm=192\.0\.2\.7/232\.1\.2\.3 c_teid=16909060 new=201
+# deletion-retry (#3122): the first deletion is not answered, the second is.
+deletion-retry release=204 sessions=0 deletions=1
+deletion-retry deletions=2

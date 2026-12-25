@@ -1,5 +1,5 @@
 //! Availability documents, subscriptions, notifications and the selections that read them,
-//! driven through the request handler (#2987 #2988 #2989 #2991 #2993).
+//! driven through the request handler (#2987 to #2993).
 
 use super::*;
 use nextgcore_sbi::server::SbiServerConfig;
@@ -37,8 +37,9 @@ fn body(resp: &SbiResponse) -> Value {
     serde_json::from_str(resp.http.content.as_deref().unwrap_or("null")).expect("JSON")
 }
 
+/// `req` from the NF instance `from`, or from one that is not verified when it is empty.
 async fn send(mut req: SbiRequest, from: &str) -> SbiResponse {
-    req.oauth2_subject = Some(from.to_string());
+    req.oauth2_subject = Some(from.to_string()).filter(|f| !f.is_empty());
     nssf_sbi_request_handler(req).await
 }
 
@@ -65,6 +66,10 @@ struct Watcher {
 
 impl Watcher {
     async fn subscribe(more: Value) -> Self {
+        Self::subscribe_as(WATCHER, more).await
+    }
+
+    async fn subscribe_as(from: &str, more: Value) -> Self {
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
         let server = SbiServer::on_listener(
@@ -94,7 +99,7 @@ impl Watcher {
         let req = SbiRequest::post(format!("{DOCS}/subscriptions"))
             .with_json_body(&sub)
             .expect("encode");
-        let resp = send(req, WATCHER).await;
+        let resp = send(req, from).await;
         assert_eq!(resp.status, 201, "{:?}", resp.http.content);
         let created = body(&resp);
         Self {
@@ -637,4 +642,138 @@ fn ranges_are_cut_and_joined() {
         v["taiRangeList"],
         json!([range(json!([{ "start": "000000", "end": "ffffff" }]))])
     );
+}
+
+/// An AMF gets the answer to its own update and no notification for it (TS 29.531
+/// §5.3.2.5.1), also when its subscription has no `amfId`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)]
+async fn an_amf_is_not_notified_of_its_own_update_2992() {
+    let _guard = context::nssf_test_guard(512);
+    let mut own = Watcher::subscribe_as(AMF_1, json!({})).await;
+    let mut unverified = Watcher::subscribe_as("", json!({ "amfId": AMF_1 })).await;
+    // `amfId` is what a consumer says: the verified creator is another NF, which has got no
+    // answer to the update.
+    let mut other = Watcher::subscribe(json!({ "amfId": AMF_1 })).await;
+
+    put(AMF_1, &doc(&[at("000001", &[1])])).await;
+    assert_eq!(areas(&other.next().await), [area("000001", &[1])]);
+    put(AMF_2, &doc(&[at("000001", &[2])])).await;
+    for watcher in [&mut own, &mut unverified, &mut other] {
+        assert_eq!(areas(&watcher.next().await), [area("000001", &[1, 2])]);
+    }
+    // PATCH and DELETE are updates too.
+    let more = json!([{ "op": "add", "path": "/supportedNssaiAvailabilityData/-",
+                        "value": at("000002", &[1]) }]);
+    assert_eq!(patch(AMF_1, more).await.status, 200);
+    other.next().await;
+    let req = SbiRequest::delete(format!("{DOCS}/{AMF_1}"));
+    assert_eq!(send(req, AMF_1).await.status, 204);
+    other.next().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for mut watcher in [own, unverified, other] {
+        assert!(watcher.told.try_recv().is_err(), "one too many");
+        watcher.stop().await;
+    }
+}
+
+/// `nsagInfos` of the answer to a request with `info` for the area `tac`.
+async fn groups_for(scenario: &str, info: &Value, tac: Option<&str>) -> Value {
+    let mut params = vec![(scenario, info.clone())];
+    params.extend(tac.map(|tac| ("tai", tai(tac))));
+    let resp = select(&params).await;
+    assert_eq!(resp.status, 200, "{:?}", resp.http.content);
+    body(&resp)["nsagInfos"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)]
+async fn the_slice_groups_of_the_area_are_told_2990() {
+    const REGISTRATION: &str = "slice-info-request-for-registration";
+    const UPDATE: &str = "slice-info-request-for-ue-cu";
+    let _guard = context::nssf_test_guard(512);
+    let group = |id: u16, ssts: &[u8]| json!({ "nsagIds": [id], "snssaiList": slices(ssts) });
+    let with = |mut v: Value, key: &str, member: Value| {
+        v[key] = member;
+        v
+    };
+    let entry = |tac: &str, infos: Value| with(at(tac, &[1, 2, 3]), "nsagInfos", infos);
+
+    let mut ranged = entry("000010", json!([group(20, &[1])]));
+    ranged["taiRangeList"] = json!([range(json!([{ "start": "000010", "end": "00001f" }]))]);
+    let one = doc(&[
+        entry(
+            "000001",
+            json!([
+                group(7, &[1, 9]),
+                // Of a slice that is not configured for this UE.
+                group(8, &[3]),
+                // For one area by itself, and for another one.
+                with(group(9, &[2]), "taiList", json!([tai("000001")])),
+                with(group(10, &[2]), "taiList", json!([tai("000002")])),
+                // What cannot be read is not passed on.
+                { "snssaiList": slices(&[1]) },
+                { "nsagIds": [], "snssaiList": slices(&[1]) },
+                { "nsagIds": [12] },
+                group(256, &[1]),
+                with(group(13, &[1]), "taiList", json!([{ "tac": "000001" }])),
+            ]),
+        ),
+        entry("000002", json!([group(11, &[1])])),
+        ranged,
+    ]);
+    assert_eq!(put(AMF_1, &one).await.status, 200);
+    // A second AMF of the area: the same group again, and one more.
+    let two = doc(&[entry("000001", json!([group(7, &[1]), group(14, &[1, 2])]))]);
+    assert_eq!(put(AMF_2, &two).await.status, 200);
+
+    let info = json!({
+        "subscribedNssai": [
+            { "subscribedSnssai": { "sst": 1 }, "defaultIndication": true },
+            { "subscribedSnssai": { "sst": 2 }, "defaultIndication": false },
+        ],
+        "nsagSupported": true,
+    });
+    let here = json!([tai("000001")]);
+    let want = json!([
+        with(group(7, &[1]), "taiList", here.clone()),
+        with(group(9, &[2]), "taiList", here.clone()),
+        with(group(14, &[1, 2]), "taiList", here),
+    ]);
+    let requested = with(info.clone(), "requestedNssai", slices(&[1]));
+    for (scenario, info) in [
+        (REGISTRATION, &info),
+        (REGISTRATION, &requested),
+        (UPDATE, &info),
+        (UPDATE, &requested),
+    ] {
+        assert_eq!(groups_for(scenario, info, Some("000001")).await, want);
+        assert_eq!(
+            groups_for(scenario, info, Some("000002")).await,
+            json!([with(group(11, &[1]), "taiList", json!([tai("000002")]))])
+        );
+        // Inside a range: the area of the entry, as it was given.
+        let in_range = groups_for(scenario, info, Some("000015")).await;
+        assert_eq!(in_range[0]["nsagIds"], json!([20]));
+        assert_eq!(in_range[0]["taiList"], json!([tai("000010")]));
+        assert_eq!(
+            in_range[0]["taiRangeList"],
+            json!([range(json!([{ "start": "000010", "end": "00001f" }]))])
+        );
+        // No area, or a UE that does not know the groups.
+        assert_eq!(groups_for(scenario, info, None).await, Value::Null);
+        for flag in [json!(false), Value::Null, json!("true")] {
+            let info = with(info.clone(), "nsagSupported", flag);
+            assert_eq!(
+                groups_for(scenario, &info, Some("000001")).await,
+                Value::Null
+            );
+        }
+    }
+
+    // None known: the member is absent and not an empty list.
+    put(AMF_1, &doc(&[at("000001", &[1])])).await;
+    put(AMF_2, &doc(&[at("000001", &[1])])).await;
+    let none = groups_for(REGISTRATION, &info, Some("000001")).await;
+    assert_eq!(none, Value::Null);
 }

@@ -2628,9 +2628,13 @@ mod tests {
 
     // --- Wave-6 E6: T3501 + delivery-result correlation ----------------------
 
-    /// Seed a Pending association carrying a fixed PTI/UPSC, return its id.
+    /// Seed a Pending association carrying a fixed PTI/UPSC, return its id. Each is of its
+    /// own UE: what a UE holds is kept by SUPI, and the tests run at the same time.
     fn seed_pending_assoc(pti: u8) -> String {
-        let assoc = ue_policy_add("imsi-001010000006e6a", "http://127.0.0.1:9/notify", "");
+        static UE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let ue = UE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let supi = format!("imsi-0010100006e6{ue:03}");
+        let assoc = ue_policy_add(&supi, "http://127.0.0.1:9/notify", "");
         ue_policy_set_delivery(
             &assoc.pol_asso_id,
             pti,

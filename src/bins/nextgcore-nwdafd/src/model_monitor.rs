@@ -925,21 +925,9 @@ pub fn endpoint_of(result: &Value, instance: &str) -> Option<(String, u16)> {
         .and_then(Value::as_array)?
         .iter()
         .find(|s| s.get("serviceName").and_then(Value::as_str) == Some(SERVICE_NAME))?;
-    let ep = service
-        .get("ipEndPoints")
-        .and_then(Value::as_array)
-        .and_then(|e| e.first());
-    let host = ep
-        .and_then(|e| e.get("ipv4Address"))
-        .and_then(Value::as_str)
-        .or_else(|| service.get("fqdn").and_then(Value::as_str))
-        .or_else(|| inst.get("fqdn").and_then(Value::as_str))?;
-    let port = ep
-        .and_then(|e| e.get("port"))
-        .and_then(Value::as_u64)
-        .and_then(|p| u16::try_from(p).ok())
-        .unwrap_or(80);
-    Some((host.to_string(), port))
+    let host = nextgcore_sbi::nf_addressing::service_host(inst, Some(service))?;
+    let port = nextgcore_sbi::nf_addressing::service_port(Some(service)).unwrap_or(80);
+    Some((host, port))
 }
 
 /// §6.2E.2 step 5: find the registering AnLF at the NRF by `consumerId` and

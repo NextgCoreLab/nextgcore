@@ -1,5 +1,18 @@
-# The DCCF that verify-dccf asks. Its settings are the command line's: there is no config
-# file. scenario.sh runs curl in the pod.
+# The DCCF that verify-dccf asks. Its settings are the command line's. The config file is
+# used by the consent case only, which adds it to the command line for its time. scenario.sh
+# runs curl in the pod.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dccf-config
+  labels:
+    app.kubernetes.io/part-of: nextgcore
+data:
+  consent.yaml: |
+    dccf:
+      user_consent:
+        required: true
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -84,8 +97,14 @@ spec:
             - name: nf-tls
               mountPath: /etc/nextgcore/certs
               readOnly: true
+            - name: config
+              mountPath: /etc/nextgcore/config
+              readOnly: true
       volumes:
         - name: nf-tls
           secret:
             secretName: nf-tls-dccf
             defaultMode: 0440
+        - name: config
+          configMap:
+            name: dccf-config

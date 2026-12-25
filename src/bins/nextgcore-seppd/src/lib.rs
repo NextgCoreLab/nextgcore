@@ -6,6 +6,7 @@
 //! - N32f forwarding of SBI messages between PLMNs
 //! - TLS/PRINS security scheme negotiation
 
+mod client_pool;
 pub mod context;
 pub mod event;
 pub mod handshake_sm;
@@ -19,6 +20,7 @@ pub mod peer_link;
 pub mod peer_policy;
 pub mod prins;
 pub mod protection_policy;
+pub mod rate_limit;
 mod request_uri;
 pub mod sbi_path;
 pub mod sbi_response;

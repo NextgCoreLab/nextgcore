@@ -176,7 +176,7 @@ pub async fn reconcile_once() -> usize {
     ended
 }
 
-/// Run [`reconcile_once`] every [`RECONCILE_PERIOD`] for the life of the process.
+/// Run [`reconcile_once`], then [`crate::bsf_bindings::pass`], every [`RECONCILE_PERIOD`] for the life of the process.
 pub fn spawn_reconciler() -> tokio::task::JoinHandle<()> {
     tokio::spawn(async {
         let mut timer = tokio::time::interval(RECONCILE_PERIOD);
@@ -185,6 +185,7 @@ pub fn spawn_reconciler() -> tokio::task::JoinHandle<()> {
         loop {
             timer.tick().await;
             reconcile_once().await;
+            crate::bsf_bindings::pass().await;
         }
     })
 }

@@ -1039,6 +1039,7 @@ pub(crate) fn idle_ue_paging_context(
         location_only: false,
         joined_transfers: Vec::new(),
         positioning_only: false,
+        ended: None,
     };
     let mut paging_ctx = paging_ctx;
     // nextgsim#464, TS 23.501 §5.4.3.1: under `nwdaf-mobility`, the first PAGING
@@ -1056,6 +1057,41 @@ pub(crate) fn idle_ue_paging_context(
     }
 
     paging_ctx
+}
+
+/// Page CM-IDLE `ue`, unless it is being paged, and return what tells how the page ends
+/// (#2827, #2828).
+pub(crate) fn page_idle_ue_and_watch(
+    ue: &AmfUe,
+) -> tokio::sync::watch::Receiver<crate::context::PageEnd> {
+    let page = idle_ue_paging_context(ue, None, None, PagedN2::Setup, None, None);
+    let (end, started) = amf_self()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .paging_join_or_add_waiter(page);
+    if started {
+        start_paging_nwdaf_hint(ue);
+    }
+    end
+}
+
+/// The longest wait for a page. T3513 and its retransmissions end one after 25 seconds,
+/// unless they are configured otherwise.
+const PAGE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Page CM-IDLE `ue` and wait for its answer: the UE as it answered, or `None`.
+pub(crate) async fn reach_by_page(ue: &AmfUe) -> Option<AmfUe> {
+    use crate::context::PageEnd;
+    let mut end = page_idle_ue_and_watch(ue);
+    let ended = end.wait_for(|end| !matches!(end, PageEnd::Running));
+    if let Ok(Ok(end)) = tokio::time::timeout(PAGE_WAIT, ended).await {
+        if let PageEnd::Answered(ue) = &*end {
+            return Some(AmfUe::clone(ue));
+        }
+    }
+    // It may have come back by itself just before the page was queued.
+    let ue = crate::namf_server::find_ue_by_context_id(ue.supi.as_deref()?)?;
+    crate::namf_server::ue_ng_connected(&ue).then_some(ue)
 }
 
 /// Page a CM-IDLE UE for an LMF's positioning transfer (#1087, TS 23.273: LPP to

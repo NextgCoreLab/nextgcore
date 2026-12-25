@@ -1126,6 +1126,8 @@ pub struct HandoverInfo {
     /// #475: whether the target NG-RAN's DL N3 endpoint (`gnb_n3_teid`/`gnb_n3_ip`) was
     /// learned from the PREPARED update's HandoverRequestAcknowledgeTransfer.
     pub target_dl_known: bool,
+    /// #2665: the QoS flows that message accepts.
+    pub accepted_qfis: Vec<u8>,
     /// #475: the PDR this handover created for the N3 uplink at step 6, removed again on
     /// CANCELLED.
     pub n3_ul_pdr_id: Option<u16>,
@@ -1794,6 +1796,11 @@ pub struct PolicyBinding {
     /// decision by decision (TS 29.512 §4.2.6.1), so the next delta is merged onto
     /// them. Empty for a session with no PCF, and in a snapshot written before.
     pub pcc_decisions: crate::policy::PccDecisions,
+    /// #2727: what the AMF said last of the UE's access. Empty in an older snapshot.
+    pub access: crate::ue_access::UeAccess,
+    /// #2727: the running timer for `pcc_decisions.revalidation_time`, 0 for none.
+    #[serde(skip)]
+    pub revalidation_timer: u64,
     /// #2315: the PCF's PCC rules the UPF enforces on this session, as it accepted
     /// them. Empty with `smf.policy.pcc_sdf_enforcement` off, and in an older snapshot.
     pub pcc_sdf: Vec<crate::pcc_sdf::SdfRule>,
@@ -1810,6 +1817,15 @@ pub struct PolicyBinding {
     /// #2315 review R2 m7: the SDF PDR and QER IDs a Session Modification that timed
     /// out was to create, which the next one removes. Empty in an older snapshot.
     pub pcc_sdf_unconfirmed: crate::pcc_sdf::Unconfirmed,
+    /// #2665: the QoS flows of `pcc_sdf` besides the default one, and what the UE and the
+    /// NG-RAN have not confirmed of them. Empty in an older snapshot.
+    pub qos_flows: Vec<crate::qos_flow::QosFlow>,
+    pub qos_unsynced: crate::qos_flow::Unsynced,
+    /// #3156: the QFIs whose QoS the NG-RAN said it cannot keep, and how often it has since it
+    /// last could.
+    pub qos_not_guaranteed: std::collections::BTreeMap<u8, u32>,
+    /// #2740: the PCC rules the UE asked for, which it may modify and delete.
+    pub ue_created_rules: std::collections::BTreeSet<String>,
     /// SM context status URI provided by the AMF (TS 29.502)
     pub sm_context_status_uri: Option<String>,
     /// #1860: the verified NF Instance ID of the serving AMF, the one consumer
@@ -2116,6 +2132,10 @@ impl PolicyBinding {
             pcc_decisions: crate::policy::PccDecisions::default(),
             // #2315: written before it existed, when the UPF enforced none.
             pcc_sdf: Vec::new(),
+            qos_flows: Vec::new(),
+            qos_unsynced: Default::default(),
+            qos_not_guaranteed: Default::default(),
+            ue_created_rules: Default::default(),
             def_arp: None,
             pcc_sdf_flow: None,
             pcc_sdf_unconfirmed: Default::default(),
@@ -2143,6 +2163,8 @@ impl PolicyBinding {
             easdf_report_token: None,
             sm_policy_pcf: crate::policy::PcfIdentity::default(),
             ue_unreachable: None,
+            access: Default::default(),
+            revalidation_timer: 0,
         }
     }
 }

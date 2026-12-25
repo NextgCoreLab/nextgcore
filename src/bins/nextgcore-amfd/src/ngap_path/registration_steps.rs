@@ -54,6 +54,8 @@ pub(super) struct RegistrationProcedure {
     pub(super) verified: bool,
     /// The authentication whose result the procedure waits for.
     pub(super) authentication: Option<RunningAuthentication>,
+    /// The AUTHENTICATION FAILUREs of the UE since it was identified.
+    pub(super) failures: u8,
     /// The EAP exchange that authenticates the UE. It ends with the procedure, so that a
     /// message or an answer of an earlier one finds nothing.
     pub(super) eap: Option<EapExchange>,
@@ -1371,10 +1373,13 @@ pub(super) async fn create_ue_policy_at_pcf(job: UePolicyJob) -> Option<SbiOutco
     // #2370 review R2 M2: kept only where it is held. On a PCF change the new PCF gets one,
     // and the old one is deleted at its PCF once the new one exists, so a failed create
     // leaves the UE the association it had. One whose PCF was not recorded is taken to be
-    // at the PCF selected now.
-    let kept = job
-        .held_at
-        .is_some_and(|held_at| held_at.is_none_or(|held_at| held_at == pcf));
+    // at the PCF selected now. #2919: another PCF being selected is no change while the one
+    // that holds it is there.
+    let kept = match job.held_at {
+        None => false,
+        Some(None) => true,
+        Some(Some(held_at)) => held_at == pcf || crate::sbi_path::pcf_is_usable(&held_at).await,
+    };
     if !kept {
         // #1518: the association's own notificationUri token.
         let token = crate::sbi_path::new_callback_token();

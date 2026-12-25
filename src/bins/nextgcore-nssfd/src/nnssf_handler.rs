@@ -136,6 +136,8 @@ pub struct RegistrationSliceInfo {
     /// `suppressNssrgInd`: the UDM wants a UE that does not know them to have all of its
     /// subscribed S-NSSAIs in the Configured NSSAI.
     pub suppress_nssrg: bool,
+    /// `nsagSupported`: the UE knows slice groups for cell reselection and random access.
+    pub nsag_supported: bool,
     /// `allowedNssaiCurrentAccess.accessType` from the request, i.e. the access
     /// the UE is currently on (TS 29.531 `SliceInfoForRegistration`).
     ///

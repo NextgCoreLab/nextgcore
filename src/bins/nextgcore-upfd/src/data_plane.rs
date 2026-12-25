@@ -3940,7 +3940,7 @@ impl DataPlaneSession {
 
     /// The PDRs whose QERs carry more than one QFI (#1685 review), as `(PDR ID,
     /// the QFIs)`. A packet is marked with the first QER's QFI, so the others are
-    /// not applied: a CP-function misconfiguration worth a WARN.
+    /// not applied.
     pub fn pdrs_with_several_qfis(&self) -> Vec<(u16, Vec<u8>)> {
         let pdrs = self.pdrs.read().unwrap();
         let qers = self.qers.read().unwrap();

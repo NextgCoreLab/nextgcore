@@ -15,7 +15,8 @@
 //! - PRINS mode: a message belongs to the context whose keys protect it, and only
 //!   a protected message is an answer of the target NF (TS 33.501 §5.9.3.3).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,6 +42,7 @@ use nextgcore_seppd::peer_link::keep_established;
 use nextgcore_seppd::peer_policy::PeerPolicy;
 use nextgcore_seppd::prins::{self, PrinsContext};
 use nextgcore_seppd::protection_policy;
+use nextgcore_seppd::rate_limit::{render_metrics, set_limits, Limits};
 use nextgcore_seppd::sbi_path::{build_prins_context, select_peer_for_target};
 
 const HOME: &str = "sepp.home.example";
@@ -48,6 +50,8 @@ const A: &str = "sepp.a.example";
 const B: &str = "sepp.b.example";
 /// Has a certificate of the accepted CA, but no `--peer-plmn`.
 const STRANGER: &str = "sepp.stranger.example";
+
+const NO_LIMIT: Limits = Limits { peer: 0, total: 0 };
 
 /// The SEPP context, the profile and the forward policy are process-wide.
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -149,6 +153,7 @@ fn plmn(mcc: u16, mnc: u16) -> PlmnId {
 
 /// Reset this SEPP: 999-70, with peer A for 001-01 and 001-02 and B for 002-02.
 fn reset_home(profile: SbiProfile, prins: bool) {
+    set_limits(NO_LIMIT, NO_LIMIT);
     set_sbi_profile_override(profile);
     let ctx = sepp_self();
     let mut c = ctx.write().unwrap();
@@ -182,6 +187,8 @@ struct Home {
     hits: Arc<AtomicUsize>,
     /// The headers of the last request the target NF got.
     last: Arc<Mutex<HashMap<String, String>>>,
+    /// The connections its requests came on.
+    connections: Arc<Mutex<HashSet<SocketAddr>>>,
     _n32: SbiServer,
     _target: SbiServer,
 }
@@ -194,14 +201,17 @@ impl Home {
         let (cert, key) = pki.issue(&["localhost", HOME]);
         let hits = Arc::new(AtomicUsize::new(0));
         let last = Arc::new(Mutex::new(HashMap::new()));
+        let connections = Arc::new(Mutex::new(HashSet::new()));
         let (target_server, addr) = {
             let (cert, key) = (cert.clone(), key.clone());
             let (seen, last) = (hits.clone(), last.clone());
+            let connections = connections.clone();
             sbi_server_on_free_port_with(
                 |addr| SbiServerConfig::new(addr).with_tls(key, cert),
                 move |req: SbiRequest| {
                     let seen = seen.clone();
                     *last.lock().unwrap() = req.http.headers.clone().into_iter().collect();
+                    connections.lock().unwrap().extend(req.peer_addr);
                     async move {
                         seen.fetch_add(1, Ordering::SeqCst);
                         let answer = match req.http.get_header("x-to") {
@@ -236,6 +246,7 @@ impl Home {
             port,
             hits,
             last,
+            connections,
             _n32: n32,
             _target: target_server,
         }
@@ -263,6 +274,7 @@ impl Home {
         Peer(
             SbiClient::new(config)
                 .without_redirects()
+                .without_overload_shedding()
                 .with_tls_exporter_secret(),
         )
     }
@@ -285,7 +297,7 @@ async fn consumer() -> (SbiServer, SbiClient) {
         let at = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
         if let Ok(server) = start_sbi_server(SbiServerConfig::new(at)).await {
             let nf = SbiClient::new(SbiClientConfig::new("127.0.0.1", at.port()));
-            return (server, nf);
+            return (server, nf.without_overload_shedding());
         }
     }
     panic!("the consumer SBI server did not start");
@@ -2456,6 +2468,8 @@ async fn a_prins_answer_that_is_not_protected_is_refused() {
                             *tag = json!(format!("{first}{}", &tag.as_str().unwrap()[1..]));
                             json(200, &protected)
                         }
+                        "over its limit" => json(429, &plain).with_header("Retry-After", "7"),
+                        "over some limit" => json(429, &plain).with_header("Retry-After", "a\"b"),
                         "refused" => json(403, &json!({ "cause": "POLICY_MISMATCH" })),
                         "created" => json(201, &plain),
                         other => panic!("{other}"),
@@ -2480,13 +2494,17 @@ async fn a_prins_answer_that_is_not_protected_is_refused() {
         ..Default::default()
     }));
     let (_sbi, nf) = consumer().await;
-    let send = || {
+    let to_peer_a = || {
         let mut request = SbiRequest::post("/nudm-uecm/v1/x/registrations");
         request.http.set_content("{}");
         request.http.set_header(
             "3gpp-Sbi-Target-apiRoot",
             "https://udm.5gc.mnc001.mcc001.3gppnetwork.org",
         );
+        request
+    };
+    let send = || {
+        let request = to_peer_a();
         let nf = &nf;
         async move {
             let response = nf.send_request(request).await.expect("SBI request");
@@ -2535,6 +2553,19 @@ async fn a_prins_answer_that_is_not_protected_is_refused() {
                 assert_eq!(report["n32fMessageId"], request, "the request it answers");
             }
         }
+    }
+    // The peer SEPP takes no more messages: the consumer NF gets to know that and when
+    // to come back, and nothing else that the peer wrote.
+    for (kind, wait) in [("over its limit", "7"), ("over some limit", "1")] {
+        *answer.lock().unwrap() = kind;
+        let request = to_peer_a();
+        let response = nf.send_request(request).await.expect("SBI request");
+        assert_eq!(response.status, 429, "{kind}");
+        let header = response.http.get_header("Retry-After");
+        assert_eq!(header.map(String::as_str), Some(wait), "{kind}");
+        let body = response.http.content.unwrap_or_default();
+        assert!(body.contains("NF_CONGESTION_RISK"), "{kind}: {body}");
+        assert!(!body.contains("someone"), "{kind}: {body}");
     }
     // The handshake is renewed while the request is under way: the answer is
     // verified with the context of the request.
@@ -2955,4 +2986,196 @@ async fn a_dialled_peer_with_a_revoked_certificate_is_refused() {
         let outcome = initiate_n32c_handshake(B, &root, Some(&tls)).await;
         assert_eq!(outcome.is_ok(), accepted, "{revocation:?}: {outcome:?}");
     }
+}
+
+/// The most connections that one client of the SBI library opens.
+const POOLED: usize = 4;
+
+/// TS 29.500 §6.1.4.3.4: messages go over connections that are there already, to the
+/// target NF and, over N32-f, to the peer SEPP, in both security modes. A renewed
+/// client certificate or another address of the peer counts for the next message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hundred_messages_use_a_few_connections_on_each_hop() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    for prins in [false, true] {
+        let home = Home::start(prins).await;
+        let a = home.peer(&[A]);
+        let ctx = if prins {
+            Some(a.establish_prins(A).await)
+        } else {
+            let (status, body) = a.negotiate(A, claim(&[("001", "01")])).await;
+            assert_eq!(status, 200, "{body}");
+            None
+        };
+        for _ in 0..100 {
+            let (status, body) = match &ctx {
+                Some(ctx) => a.send_prins(ctx, &home.target).await,
+                None => a.send_tls(&home.target, None).await,
+            };
+            assert!((200..300).contains(&status), "{status} {body}");
+        }
+        assert_eq!(home.hits(), 100);
+        let used = home.connections.lock().unwrap().len();
+        assert!((1..=POOLED).contains(&used), "to the target NF: {used}");
+
+        // The other direction. The peer SEPP answers 403 to every message, which is
+        // enough to see the connection and its client certificate.
+        let (cert, key) = home.pki.issue(&["localhost", A]);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut servers = Vec::new();
+        for _ in 0..2 {
+            let (cert, key, seen) = (cert.clone(), key.clone(), seen.clone());
+            let ca = home.pki.path("ca.crt");
+            let server = sbi_server_on_free_port_with(
+                move |addr| {
+                    let mut config = SbiServerConfig::new(addr).with_tls(key, cert);
+                    config.verify_client = true;
+                    config.verify_client_cacert = Some(ca);
+                    config
+                },
+                move |req: SbiRequest| {
+                    let from = (req.peer_addr.unwrap(), req.peer_cert_dns_sans.join(","));
+                    seen.lock().unwrap().push(from);
+                    async { SbiResponse::with_status(403) }
+                },
+            );
+            servers.push(server.await);
+        }
+        let connections = |count: usize| -> (usize, String) {
+            let seen = std::mem::take(&mut *seen.lock().unwrap());
+            assert_eq!(seen.len(), count);
+            let name = seen[0].1.clone();
+            assert!(seen.iter().all(|(_, n)| *n == name), "{seen:?}");
+            let from: HashSet<_> = seen.into_iter().map(|(addr, _)| addr).collect();
+            (from.len(), name)
+        };
+        let tls = {
+            let (cert, key) = home.pki.issue(&[HOME]);
+            let (own_cert, own_key) = (home.pki.path("own.crt"), home.pki.path("own.key"));
+            std::fs::copy(cert, &own_cert).unwrap();
+            std::fs::copy(key, &own_key).unwrap();
+            N32TlsConfig {
+                client_cert: Some(own_cert),
+                client_key: Some(own_key),
+                ca_cert: Some(home.pki.path("ca.crt")),
+                ..Default::default()
+            }
+        };
+        let send = |count: usize| {
+            let tls = tls.clone();
+            async move {
+                for _ in 0..count {
+                    let id = node(A).unwrap().id;
+                    let target = "https://udm.5gc.mnc001.mcc001.3gppnetwork.org";
+                    let headers = header("3gpp-Sbi-Target-apiRoot", target);
+                    let _ =
+                        forward_via_n32f(id, "GET", "/x/v1/y", &headers, None, Some(&tls)).await;
+                }
+            }
+        };
+        let dial = |server: usize| {
+            let mut peer = node(A).unwrap();
+            let port = servers[server].1.port();
+            peer.peer_api_root = Some(format!("https://localhost:{port}"));
+            sepp_self().read().unwrap().node_update(&peer);
+        };
+        dial(0);
+        send(100).await;
+        let (used, name) = connections(100);
+        assert!((1..=POOLED).contains(&used), "to the peer SEPP: {used}");
+        assert_eq!(name, HOME);
+
+        let (cert, key) = home.pki.issue(&[HOME, "renewed.example"]);
+        std::fs::copy(cert, tls.client_cert.as_ref().unwrap()).unwrap();
+        std::fs::copy(key, tls.client_key.as_ref().unwrap()).unwrap();
+        send(1).await;
+        let (_, name) = connections(1);
+        assert!(name.contains("renewed.example"), "{name}");
+
+        dial(1);
+        let first = seen.clone();
+        servers[0].0.stop().await.unwrap();
+        send(1).await;
+        assert_eq!(first.lock().unwrap().len(), 1, "at the new address");
+    }
+}
+
+/// The value of a sample of `sepp_n32_rate_limited_total`.
+fn limited(interface: &str, limit: &str) -> u64 {
+    let mut text = String::new();
+    render_metrics(&mut text);
+    let labels = format!("{{interface=\"{interface}\",limit=\"{limit}\"}} ");
+    let line = text.lines().find_map(|line| line.split_once(&labels));
+    line.unwrap_or_else(|| panic!("{labels} in {text}"))
+        .1
+        .parse()
+        .unwrap()
+}
+
+/// TS 33.501 §5.9.3.2: a peer SEPP above its limit gets 429, on N32-c and N32-f apart,
+/// and its messages do not reach the target NF. Another peer is served meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_over_its_limit_gets_429_and_another_is_served() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let home = Home::start(false).await;
+    // Two certificates of A are one peer, whatever else they name.
+    let a = home.peer(&[A]);
+    let also_a = home.peer(&["a.first.example", A]);
+    let b = home.peer(&[B]);
+    for (peer, fqdn, mnc) in [(&a, A, ("001", "01")), (&b, B, ("002", "02"))] {
+        let (status, body) = peer.negotiate(fqdn, claim(&[mnc])).await;
+        assert_eq!(status, 200, "{body}");
+    }
+
+    // Two seconds of messages may come at once, and time goes on in the test: rather
+    // few per second, and many more messages than that.
+    let start = std::time::Instant::now();
+    set_limits(NO_LIMIT, Limits { peer: 5, total: 0 });
+    let before = limited("n32f", "peer");
+    let mut refused = 0;
+    for i in 0..100 {
+        let peer = if i % 2 == 0 { &a } else { &also_a };
+        let mut request = SbiRequest::get("/nudm-sdm/v2/x/am-data");
+        request
+            .http
+            .set_header("3gpp-Sbi-Target-apiRoot", &home.target);
+        let response = peer.0.send_request(request).await.unwrap();
+        if response.status == 204 {
+            continue;
+        }
+        refused += 1;
+        assert_eq!(response.status, 429);
+        let after = response.http.get_header("Retry-After");
+        assert_eq!(after.map(String::as_str), Some("1"));
+        let body: Value = serde_json::from_str(&response.http.content.unwrap()).unwrap();
+        assert_eq!(body["cause"], "NF_CONGESTION_RISK");
+    }
+    let most = 10 + 5 * (start.elapsed().as_secs() as usize + 1);
+    assert!(home.hits() >= 10 && home.hits() <= most, "{}", home.hits());
+    assert_eq!(home.hits() + refused, 100);
+    assert_eq!(limited("n32f", "peer") - before, refused as u64);
+    let hits = home.hits();
+    assert_eq!(b.send_tls(&home.target, None).await.0, 204, "B is served");
+    assert_eq!(home.hits(), hits + 1);
+    let (status, _) = a.negotiate(A, claim(&[("001", "01")])).await;
+    assert_eq!(status, 200, "N32-c has a limit of its own");
+
+    // All peers together, on N32-c.
+    set_limits(Limits { peer: 0, total: 1 }, NO_LIMIT);
+    let before = limited("n32c", "total");
+    let mut taken = 0;
+    for _ in 0..20 {
+        for (peer, fqdn, mnc) in [(&a, A, ("001", "01")), (&b, B, ("002", "02"))] {
+            match peer.negotiate(fqdn, claim(&[mnc])).await.0 {
+                200 => taken += 1,
+                429 => {}
+                status => panic!("{status}"),
+            }
+        }
+    }
+    assert!(taken >= 2, "{taken}");
+    assert_eq!(limited("n32c", "total") - before, 40 - taken);
+    assert!(taken < 40);
+    assert_eq!(a.send_tls(&home.target, None).await.0, 204, "N32-f goes on");
+    set_limits(NO_LIMIT, NO_LIMIT);
 }

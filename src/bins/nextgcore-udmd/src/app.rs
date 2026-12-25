@@ -193,6 +193,8 @@ struct UdmSection {
     hnet: Option<Vec<HnetYaml>>,
     /// udmd-11: explicitly enable null-scheme SUCI (default: true).
     allow_null_scheme: Option<bool>,
+    /// #3202: authenticate UEs in Disaster Roaming (default: false).
+    disaster_roaming: Option<bool>,
     /// Wave-6 F-04: Steering-of-Roaming steering list (default: none →
     /// byte-identical am-data passthrough).
     sor: Option<SorYaml>,
@@ -504,6 +506,13 @@ pub async fn run() -> Result<()> {
                                     "Null-scheme SUCI: {}",
                                     if allow { "allowed" } else { "denied" }
                                 );
+                            };
+                        }
+
+                        // #3202
+                        if let Some(allow) = udm.disaster_roaming {
+                            if let Ok(context) = udm_self().read() {
+                                context.set_allow_disaster_roaming(allow);
                             };
                         }
 
@@ -4013,7 +4022,123 @@ fn av_error_response(
     }
 }
 
+/// What an `AuthenticationInfoRequest` says about the access of the UE (TS 29.503 Table
+/// 6.3.6.2.2-1), besides the serving network.
+struct UeAccess<'a> {
+    /// `cellCagInfo`; empty without it.
+    cell_cags: Vec<&'a str>,
+    disaster_roaming: bool,
+}
+
+impl<'a> UeAccess<'a> {
+    /// The answer is a refusal when a member has not its type, or asks for an authentication
+    /// that this UDM does not have: NSWO, AUN3 and N5GC devices.
+    fn of(auth_info: &'a serde_json::Value) -> Result<Self, Box<SbiResponse>> {
+        let incorrect = |member: &str| {
+            let detail = format!("AuthenticationInfoRequest.{member} is not valid");
+            Box::new(send_problem(400, "OPTIONAL_IE_INCORRECT", &detail))
+        };
+        let is_set = |member: &str| match auth_info.get(member) {
+            None => Ok(false),
+            Some(value) => value.as_bool().ok_or_else(|| incorrect(member)),
+        };
+        let disaster_roaming = is_set("disasterRoamingInd")?;
+        for member in ["nswoInd", "aun3Ind", "n5gcInd"] {
+            if is_set(member)? {
+                return Err(Box::new(send_problem(
+                    501,
+                    "UNSUPPORTED_AUTHENTICATION_METHOD",
+                    &format!("{member} is not supported"),
+                )));
+            }
+        }
+        let is_cag = |id: &&str| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit());
+        let cell_cags = match auth_info.get("cellCagInfo") {
+            None => Vec::new(),
+            Some(cags) => cags
+                .as_array()
+                .filter(|cags| !cags.is_empty())
+                .and_then(|cags| cags.iter().map(|id| id.as_str().filter(is_cag)).collect())
+                .ok_or_else(|| incorrect("cellCagInfo"))?,
+        };
+        Ok(Self {
+            cell_cags,
+            disaster_roaming,
+        })
+    }
+}
+
+/// Whether the subscription `am_data` (TS 29.503 `AccessAndMobilitySubscriptionData`) allows
+/// one of the `cell_cags` in the serving network `snn`. A CAG that is allowed for some time
+/// only is subscribed too: the AMF knows the time.
+fn allows_a_cag(am_data: &serde_json::Value, snn: &str, cell_cags: &[&str]) -> bool {
+    // "5G:mnc<MNC>.mcc<MCC>.", with 3 digits each: MNC 01 and MNC 001 are the same there.
+    let (Some(mnc), Some(mcc)) = (snn.get(6..9), snn.get(13..16)) else {
+        return false;
+    };
+    let serves = |plmn: &str| {
+        plmn.split_once('-')
+            .is_some_and(|(c, n)| c == mcc && !n.is_empty() && format!("{n:0>3}") == mnc)
+    };
+    ["cagInfos", "conditionalCagInfos"]
+        .iter()
+        .filter_map(|infos| am_data["cagData"][infos].as_object())
+        .flatten()
+        .filter(|(plmn, _)| serves(plmn))
+        .filter_map(|(_, info)| info["allowedCagList"].as_array())
+        .flatten()
+        .filter_map(|id| id.as_str())
+        .any(|id| cell_cags.iter().any(|cag| cag.eq_ignore_ascii_case(id)))
+}
+
+/// [`allows_a_cag`] with the subscription data of the UDR; the answer to
+/// the AUSF when none is allowed, or the UDR gives no data.
+async fn cag_refusal(supi: &str, snn: &str, cell_cags: &[&str]) -> Option<SbiResponse> {
+    let am_data = match crate::udm_nudr_dr_send_provisioned_data_get(supi, "am-data", 0, 0).await {
+        Ok(resp) if resp.status == 404 => serde_json::Value::Null,
+        Ok(resp) if resp.is_success() => {
+            let body = resp.http.content.as_deref().unwrap_or_default();
+            serde_json::from_str(body).unwrap_or_default()
+        }
+        _ => {
+            log::error!("Generate Auth Data: the UDR gives no am-data to check the CAG cell");
+            return Some(nextgcore_sbi::server::send_service_unavailable(
+                "UDR query failed",
+            ));
+        }
+    };
+    if allows_a_cag(&am_data, snn, cell_cags) {
+        return None;
+    }
+    Some(send_problem(
+        403,
+        "AUTHENTICATION_REJECTED",
+        "the subscription allows no CAG of the cell",
+    ))
+}
+
+/// How often a vector is computed when each time another UDM took the SQN for its own.
+const SQN_ATTEMPTS: usize = 5;
+
 pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest) -> SbiResponse {
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        let mut sqn_refused = false;
+        let answer = generate_auth_data(supi_or_suci, request, &mut sqn_refused).await;
+        if !sqn_refused || attempts == SQN_ATTEMPTS {
+            return answer;
+        }
+    }
+}
+
+/// One attempt to answer `request`. `sqn_refused` is set when the UDR did not take the new
+/// SQN: it may have another one now than the one this vector was made with (#2782).
+async fn generate_auth_data(
+    supi_or_suci: &str,
+    request: &SbiRequest,
+    sqn_refused: &mut bool,
+) -> SbiResponse {
     // #2656: the subscriber is in debug lines only, the SUCI and its SUPI in none.
     log::debug!("Generate Auth Data: supiOrSuci={supi_or_suci}");
 
@@ -4061,6 +4186,23 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
         );
     }
 
+    // #3202: before anything is read for the UE.
+    let access = match UeAccess::of(&auth_info) {
+        Ok(access) => access,
+        Err(refusal) => return *refusal,
+    };
+    if access.disaster_roaming
+        && !udm_self()
+            .read()
+            .is_ok_and(|ctx| ctx.allows_disaster_roaming())
+    {
+        return send_problem(
+            403,
+            "AUTHENTICATION_REJECTED",
+            "Disaster Roaming is not allowed",
+        );
+    }
+
     log::info!("Generate Auth Data: SNN={serving_network_name}");
 
     // SUCI deconcealment (TS 33.501 §6.12.5): resolve the SUPI before any UDR
@@ -4082,6 +4224,10 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
         log::info!("SIDF de-concealed SUCI to its SUPI");
     }
     log::debug!("Generate Auth Data: SUPI={supi}");
+
+    // #2782: one vector of a UE at a time, from the read of its SQN to the write.
+    static LOCKS: crate::uecm::UeLocks = crate::uecm::UeLocks::new();
+    let _one_at_a_time = LOCKS.lock(&supi).await;
 
     // Step 1: Query UDR for authentication subscription data (by SUPI)
     let udr_response = match crate::udm_nudr_dr_send_auth_subscription_get(&supi, 0, 0).await {
@@ -4127,6 +4273,14 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
             "UNSUPPORTED_AUTHENTICATION_METHOD",
             &format!("Authentication method '{auth_method}' is not supported"),
         );
+    }
+
+    // TS 29.503 §5.4.2.2.2 step 2b. Without the CAG IDs nothing is assumed about the cell.
+    if !access.cell_cags.is_empty() {
+        let refusal = cag_refusal(&supi, serving_network_name, &access.cell_cags).await;
+        if let Some(refusal) = refusal {
+            return refusal;
+        }
     }
 
     // Mandatory subscription material (TS 29.505 AuthenticationSubscription)
@@ -4340,7 +4494,8 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
     let sqn_arr: [u8; 6] = ue.sqn.as_slice().try_into().expect("sqn is 6 bytes");
     let new_sqn_arr = advance_sqn_ind(sqn_arr);
     let new_sqn_hex: String = new_sqn_arr.iter().map(|b| format!("{b:02x}")).collect();
-    match crate::udm_nudr_dr_send_auth_subscription_patch(&supi, &new_sqn_hex, 0, 0).await {
+    match crate::udm_nudr_dr_send_auth_subscription_patch(&supi, sqn_hex, &new_sqn_hex, 0, 0).await
+    {
         Ok(r) if r.is_success() || r.status == 204 => {
             log::debug!("[{supi}] SQN advanced");
         }
@@ -4357,6 +4512,7 @@ pub async fn handle_generate_auth_data(supi_or_suci: &str, request: &SbiRequest)
                 "Generate Auth Data: UDR SQN PATCH returned {}: refusing to issue AV (SQN not advanced)",
                 r.status
             );
+            *sqn_refused = matches!(r.status, 400 | 409 | 412);
             return nextgcore_sbi::server::send_service_unavailable("UDR SQN update failed");
         }
         Err(e) => {
@@ -5305,7 +5461,7 @@ mod tests {
             RESYNC_STORED
                 .lock()
                 .unwrap()
-                .push(body[0]["value"].as_str().unwrap_or("").to_string());
+                .push(body[1]["value"].as_str().unwrap_or("").to_string());
             return SbiResponse::with_status(204);
         }
         let supi = request
@@ -8684,6 +8840,219 @@ mod tests {
         {
             ctx.remove_nf_instance(&inst.id).await;
         }
+    }
+
+    /// A UDR with one subscriber, for the tests of the authentication information request.
+    #[derive(Default)]
+    struct OneUeUdr {
+        sqn: std::sync::Mutex<u64>,
+        /// So many PATCHes find that another UDM stored an SQN just before.
+        overtaken: std::sync::atomic::AtomicUsize,
+        /// The answer to a GET of the am-data.
+        am_data: std::sync::Mutex<(u16, serde_json::Value)>,
+        am_data_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl OneUeUdr {
+        async fn answer(self: Arc<Self>, request: SbiRequest) -> SbiResponse {
+            use std::sync::atomic::Ordering::SeqCst;
+            let hex = |v: &serde_json::Value| u64::from_str_radix(v.as_str().unwrap(), 16).unwrap();
+            // Long enough for the requests that run at the same time to read as well.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if request.header.uri.contains("/provisioned-data/am-data") {
+                self.am_data_reads.fetch_add(1, SeqCst);
+                let (status, body) = self.am_data.lock().unwrap().clone();
+                return SbiResponse::with_status(status)
+                    .with_json_body(&body)
+                    .unwrap();
+            }
+            let mut sqn = self.sqn.lock().unwrap();
+            if request.header.method == "PATCH" {
+                let items = request.http.content.as_deref().unwrap();
+                let items: serde_json::Value = serde_json::from_str(items).unwrap();
+                let left = self.overtaken.load(SeqCst);
+                if left > 0 {
+                    self.overtaken.store(left - 1, SeqCst);
+                    *sqn += 0x20;
+                }
+                assert_eq!(
+                    (&items[0]["op"], &items[1]["op"]),
+                    (&"test".into(), &"replace".into())
+                );
+                if hex(&items[0]["value"]) != *sqn {
+                    return SbiResponse::with_status(400);
+                }
+                *sqn = hex(&items[1]["value"]);
+                return SbiResponse::with_status(204);
+            }
+            SbiResponse::with_status(200)
+                .with_json_body(&serde_json::json!({
+                    "authenticationMethod": "5G_AKA",
+                    "encPermanentKey": TEST_K_HEX,
+                    "encOpcKey": TEST_OPC_HEX,
+                    "authenticationManagementField": "8000",
+                    "sequenceNumber": { "sqn": format!("{:012x}", *sqn) },
+                }))
+                .unwrap()
+        }
+
+        async fn start(self: &Arc<Self>) -> SbiServer {
+            let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+            let server = SbiServer::on_listener(NextgcoreSbiServerConfig::new(addr), listener);
+            let udr = Arc::clone(self);
+            server
+                .start(move |request: SbiRequest| Arc::clone(&udr).answer(request))
+                .await
+                .expect("UDR starts");
+            std::env::set_var("UDR_SBI_ADDR", "127.0.0.1");
+            std::env::set_var("UDR_SBI_PORT", addr.port().to_string());
+            server
+        }
+    }
+
+    /// (status, cause or SQN of the vector) of an AuthenticationInfoRequest with `more`.
+    async fn ask_for_a_vector(supi: &str, more: serde_json::Value) -> (u16, String) {
+        let mut body = serde_json::json!({
+            "servingNetworkName": TEST_SNN,
+            "ausfInstanceId": "ausf-3202",
+        });
+        let members = more.as_object().unwrap().clone();
+        body.as_object_mut().unwrap().extend(members);
+        let request = SbiRequest::post("/").with_json_body(&body).unwrap();
+        let answer = handle_generate_auth_data(supi, &request).await;
+        let body = json_body(&answer);
+        if answer.status != 200 {
+            return (answer.status, body["cause"].as_str().unwrap_or("").into());
+        }
+        let bytes = |member: &str| unhex(body["authenticationVector"][member].as_str().unwrap());
+        let k: [u8; 16] = unhex(TEST_K_HEX).try_into().unwrap();
+        let opc: [u8; 16] = unhex(TEST_OPC_HEX).try_into().unwrap();
+        let rand: [u8; 16] = bytes("rand").try_into().unwrap();
+        let (_, _, _, ak, _) = nextgcore_crypt::milenage::milenage_f2345(&opc, &k, &rand).unwrap();
+        let sqn: Vec<u8> = (bytes("autn").iter().zip(ak)).map(|(a, k)| a ^ k).collect();
+        (200, crate::nudm_handler::bytes_to_hex(&sqn))
+    }
+
+    /// #3202: the members of an AuthenticationInfoRequest that say how the UE gets access.
+    /// A refused request takes no SQN.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn the_access_of_the_ue_is_checked_before_a_vector_3202() {
+        use serde_json::json;
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let udr = Arc::new(OneUeUdr::default());
+        let server = udr.start().await;
+        let supi = "imsi-001010000032021";
+        let cag = |ids: &[&str]| json!({ "cellCagInfo": ids });
+        let subscribed = |infos: serde_json::Value| (200, json!({ "cagData": infos }));
+        let one = subscribed(json!({ "cagInfos": {
+            "001-01": { "allowedCagList": ["0000000A", "0000000b"] },
+            "001-02": { "allowedCagList": ["0000000C"] },
+        }}));
+        let conditional = subscribed(json!({ "cagInfos": {}, "conditionalCagInfos": {
+            "001-001": { "allowedCagList": ["0000000A"], "validTimePeriod": {} },
+        }}));
+        let none = (200, json!({}));
+        const REJECTED: (u16, &str) = (403, "AUTHENTICATION_REJECTED");
+        const UNSUPPORTED: (u16, &str) = (501, "UNSUPPORTED_AUTHENTICATION_METHOD");
+        const INCORRECT: (u16, &str) = (400, "OPTIONAL_IE_INCORRECT");
+        const SERVED: (u16, &str) = (200, "");
+        let allow = |allow| udm_self().read().unwrap().set_allow_disaster_roaming(allow);
+
+        for (am_data, more, expected) in [
+            // Without `cellCagInfo` nothing is assumed, and the subscription is not asked.
+            ((503, json!({})), json!({}), SERVED),
+            (one.clone(), cag(&["0000000a"]), SERVED),
+            (one.clone(), cag(&["00000001", "0000000B"]), SERVED),
+            (one.clone(), cag(&["00000001"]), REJECTED),
+            // Allowed in another PLMN only.
+            (one.clone(), cag(&["0000000C"]), REJECTED),
+            (conditional, cag(&["0000000A"]), SERVED),
+            (none, cag(&["0000000A"]), REJECTED),
+            ((404, json!({})), cag(&["0000000A"]), REJECTED),
+            ((503, json!({})), cag(&["0000000A"]), (503, "")),
+            (one.clone(), json!({ "cellCagInfo": [] }), INCORRECT),
+            (one.clone(), json!({ "cellCagInfo": null }), INCORRECT),
+            (one.clone(), json!({ "cellCagInfo": "0000000A" }), INCORRECT),
+            (one.clone(), cag(&["0000000A", "A"]), INCORRECT),
+            (one.clone(), cag(&["0000000g"]), INCORRECT),
+            (one.clone(), json!({ "nswoInd": true }), UNSUPPORTED),
+            (one.clone(), json!({ "aun3Ind": true }), UNSUPPORTED),
+            (one.clone(), json!({ "n5gcInd": true }), UNSUPPORTED),
+            (one.clone(), json!({ "nswoInd": "true" }), INCORRECT),
+            (one.clone(), json!({ "disasterRoamingInd": 1 }), INCORRECT),
+            (one.clone(), json!({ "disasterRoamingInd": true }), REJECTED),
+            (
+                one.clone(),
+                json!({ "disasterRoamingInd": false, "nswoInd": false, "aun3Ind": false, "n5gcInd": false }),
+                SERVED,
+            ),
+        ] {
+            *udr.am_data.lock().unwrap() = am_data;
+            let before = *udr.sqn.lock().unwrap();
+            let (status, cause) = ask_for_a_vector(supi, more.clone()).await;
+            assert_eq!(status, expected.0, "{more}: {cause}");
+            if !matches!(status, 200 | 503) {
+                assert_eq!(cause, expected.1, "{more}");
+            }
+            let taken = *udr.sqn.lock().unwrap() != before;
+            assert_eq!(taken, status == 200, "{more}: the SQN");
+        }
+        let reads = &udr.am_data_reads;
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 8);
+
+        allow(true);
+        let roaming = ask_for_a_vector(supi, json!({ "disasterRoamingInd": true })).await;
+        allow(false);
+        assert_eq!(roaming.0, 200, "the operator allows it");
+        std::env::remove_var("UDR_SBI_ADDR");
+        std::env::remove_var("UDR_SBI_PORT");
+        server.stop().await.expect("stop");
+    }
+
+    /// #2782: requests for one subscriber at the same time get vectors with different SQNs,
+    /// also when another UDM stores one in between; when that never ends there is no vector.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn vectors_of_the_same_time_have_different_sqns_2782() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let udr = Arc::new(OneUeUdr::default());
+        let server = udr.start().await;
+        let supi = "imsi-001010000027821";
+        let ask = || ask_for_a_vector(supi, serde_json::json!({}));
+
+        let requests = (0..20).map(|_| tokio::spawn(ask_for_a_vector(supi, serde_json::json!({}))));
+        let requests: Vec<_> = requests.collect();
+        let mut sqns = std::collections::BTreeSet::new();
+        for request in requests {
+            let (status, sqn) = request.await.expect("answered");
+            assert_eq!(status, 200);
+            sqns.insert(sqn);
+        }
+        assert_eq!(sqns.len(), 20, "each SQN once");
+        assert_eq!(*udr.sqn.lock().unwrap(), 20 * 0x20);
+
+        *udr.sqn.lock().unwrap() = 0x1000;
+        udr.overtaken.store(4, SeqCst);
+        let taken = 0x1000 + 4 * 0x20;
+        assert_eq!(ask().await, (200, format!("{taken:012x}")));
+        udr.overtaken.store(usize::MAX, SeqCst);
+        assert_eq!(ask().await.0, 503);
+        assert_eq!(udr.overtaken.load(SeqCst), usize::MAX - 5);
+        std::env::remove_var("UDR_SBI_ADDR");
+        std::env::remove_var("UDR_SBI_PORT");
+        server.stop().await.expect("stop");
     }
 
     /// #1811: the UDM's real 5G AKA (Nudm_UEAU generate-auth-data: the

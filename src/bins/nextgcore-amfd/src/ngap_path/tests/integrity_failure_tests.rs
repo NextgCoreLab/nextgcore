@@ -2760,6 +2760,24 @@ async fn a_mac_failed_initial_message_naming_another_ues_context_leaves_it_alone
                 &authentication_response_with([0xA5; 16]),
             )
             .await;
+            if !service_request {
+                // It names itself, on a record of its own, and fails again.
+                let asked = downlink_nas(&mut server);
+                assert_eq!(asked[0][2], message_type::IDENTITY_REQUEST, "{label}");
+                assert_eq!(whereabouts(&server, victim).as_ref(), Some(&before));
+                let suci = initial_registration_request(49)[6..19].to_vec();
+                let response = super::no_security_context_tests::identity_response(&suci);
+                uplink(&mut server, attacker, attacker_ran, &response).await;
+                let auth = downlink_nas(&mut server);
+                assert_eq!(auth[0][2], message_type::AUTHENTICATION_REQUEST, "{label}");
+                uplink(
+                    &mut server,
+                    attacker,
+                    attacker_ran,
+                    &authentication_response_with([0xA5; 16]),
+                )
+                .await;
+            }
             let out = sent(&mut server);
             assert!(
                 matches!(out.first(), Some(Sent::DownlinkNas { nas_pdu, .. })

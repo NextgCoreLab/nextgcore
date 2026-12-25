@@ -1967,7 +1967,7 @@ async fn the_create_answer_s_pcc_rule_is_enforced_at_upfd_2315() {
 
     let (answer, af_id) = pcfd_create_answer_2315(true);
     let pcf = stub_pcf_2315(answer).await;
-    let reference = created_2315("imsi-001010000023154", 15).await;
+    let reference = reference_of_2315(&created_2315("imsi-001010000023154", 15).await);
     std::env::remove_var("PCF_URI");
     pcf.stop().await.ok();
     let b = lookup_policy_binding(&reference).unwrap();
@@ -2079,7 +2079,7 @@ async fn an_ipv6_flow_description_is_not_matched_against_ipv4_at_upfd_2315() {
     answer["pccRules"][&af_id]["flowInfos"][0]["flowDescription"] =
         serde_json::json!("permit out ip from 2001:db8::1 to assigned");
     let pcf = stub_pcf_2315(answer).await;
-    let reference = created_2315("imsi-001010000023158", 12).await;
+    let reference = reference_of_2315(&created_2315("imsi-001010000023158", 12).await);
     std::env::remove_var("PCF_URI");
     pcf.stop().await.ok();
     let b = lookup_policy_binding(&reference).unwrap();
@@ -2154,7 +2154,7 @@ async fn pcfd_s_af_notify_is_enforced_and_removed_at_upfd_2315() {
 
     let (answer, mut pcf_sess) = pcfd_session_2315(14);
     let pcf = stub_pcf_2315(answer).await;
-    let reference = created_2315("imsi-001010000023157", 14).await;
+    let reference = reference_of_2315(&created_2315("imsi-001010000023157", 14).await);
     std::env::remove_var("PCF_URI");
     pcf.stop().await.ok();
     let b = lookup_policy_binding(&reference).unwrap();

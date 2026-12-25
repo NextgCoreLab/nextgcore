@@ -32,6 +32,9 @@ pub struct DccfSubscription {
     /// read, replace or delete it. Never the self-declared `nfId`. `None` when
     /// created with no verified identity (`dev`).
     pub owner: Option<String>,
+    /// #2906: how the consent of its users was checked.
+    #[serde(default)]
+    pub consent: crate::consent::Checked,
 }
 
 /// A producer `EventExposure` subscription the DCCF created on consumers' behalf
@@ -155,6 +158,7 @@ pub fn dccf_context_add_subscription_with_uri(sub_id: String, notify_uri: String
             ..Default::default()
         },
         owner: None,
+        consent: Default::default(),
     })
 }
 
@@ -230,11 +234,11 @@ pub fn dccf_context_remove_subscription(sub_id: &str) -> bool {
     removed
 }
 
-/// Remove the subscriptions whose time window is over at `now`, and return them (#2905).
-pub fn dccf_context_take_ended(now: i64) -> Vec<DccfSubscription> {
+/// Remove the subscriptions for which `ends` holds, and return them.
+pub fn dccf_context_take_where(ends: impl Fn(&DccfSubscription) -> bool) -> Vec<DccfSubscription> {
     let mut c = ctx().lock().unwrap();
-    let over = |s: &&DccfSubscription| matches!(s.resource.time_window(), Ok(Some((_, stop))) if stop <= now);
-    let ended: Vec<_> = c.subscription_map.values().filter(over).cloned().collect();
+    let all = c.subscription_map.values();
+    let ended: Vec<_> = all.filter(|s| ends(s)).cloned().collect();
     for sub in &ended {
         c.subscription_map.remove(&sub.id);
         c.subscriptions.remove(&sub.id);
@@ -244,6 +248,12 @@ pub fn dccf_context_take_ended(now: i64) -> Vec<DccfSubscription> {
         crate::state::changed();
     }
     ended
+}
+
+/// All subscriptions.
+pub fn dccf_context_subscriptions() -> Vec<DccfSubscription> {
+    let c = ctx().lock().unwrap();
+    c.subscription_map.values().cloned().collect()
 }
 
 /// What is to be kept: the producer subscriptions that were created, and the subscriptions

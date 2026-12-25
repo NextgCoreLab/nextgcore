@@ -725,20 +725,34 @@ fn guami_matches(stored: &Value, sent: &Value, pointer: bool) -> bool {
 
 /// One operation at a time on the AMF registrations of a UE, so that a purge cannot delete a
 /// registration that arrives between its look at the GUAMI and its delete (#2774), and of
-/// two registrations each sees the other. UEs share a lock now and then.
+/// two registrations each sees the other.
 ///
 /// It holds within this UDM: Nudr has no conditional delete of the resource.
 async fn amf_registration_lock(supi: &str) -> tokio::sync::MutexGuard<'static, ()> {
-    use std::hash::{BuildHasher, RandomState};
-    static LOCKS: std::sync::LazyLock<(RandomState, Vec<tokio::sync::Mutex<()>>)> =
-        std::sync::LazyLock::new(|| {
+    static LOCKS: UeLocks = UeLocks::new();
+    LOCKS.lock(supi).await
+}
+
+/// Locks for one operation at a time on a UE. UEs share one now and then.
+pub(crate) struct UeLocks(
+    std::sync::LazyLock<(std::hash::RandomState, Vec<tokio::sync::Mutex<()>>)>,
+);
+
+impl UeLocks {
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::LazyLock::new(|| {
             let locks = (0..256).map(|_| tokio::sync::Mutex::new(()));
-            (RandomState::new(), locks.collect())
-        });
-    let (hasher, locks) = &*LOCKS;
-    locks[hasher.hash_one(supi) as usize % locks.len()]
-        .lock()
-        .await
+            (std::hash::RandomState::new(), locks.collect())
+        }))
+    }
+
+    pub(crate) async fn lock(&self, supi: &str) -> tokio::sync::MutexGuard<'_, ()> {
+        use std::hash::BuildHasher;
+        let (hasher, locks) = &*self.0;
+        locks[hasher.hash_one(supi) as usize % locks.len()]
+            .lock()
+            .await
+    }
 }
 
 /// Process an AMF access registration PUT for `access`

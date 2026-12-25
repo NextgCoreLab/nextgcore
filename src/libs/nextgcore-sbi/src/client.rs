@@ -822,15 +822,18 @@ impl SbiClient {
         // anywhere — the same reading `scpd`'s `is_provably_undelivered` and the
         // failover below give `ConnectionError`. `Timeout` is kept for a request
         // that was handed to the connection and may have been processed.
-        let stream = tokio::time::timeout(self.config.connect_timeout, TcpStream::connect(&addr))
-            .await
-            .map_err(|_| {
-                SbiError::ConnectionError(format!(
-                    "connect to {addr} timed out after {:?}",
-                    self.config.connect_timeout
-                ))
-            })?
-            .map_err(|e| SbiError::ConnectionError(e.to_string()))?;
+        let stream = tokio::time::timeout(
+            self.config.connect_timeout,
+            open_tcp(scheme, host, port, &addr),
+        )
+        .await
+        .map_err(|_| {
+            SbiError::ConnectionError(format!(
+                "connect to {addr} timed out after {:?}",
+                self.config.connect_timeout
+            ))
+        })?
+        .map_err(|e| SbiError::ConnectionError(e.to_string()))?;
 
         if scheme == UriScheme::Https {
             let connector = self.build_tls_connector()?;
@@ -1064,7 +1067,7 @@ impl SbiClient {
                     "{} {}: {} invalid_token again within the refusal backoff for {} \
                      scope '{scope}'; not resending",
                     resend.header.method,
-                    crate::log_redact::redact_callback_tokens(&resend.header.uri),
+                    crate::log_redact::redact_uri(&resend.header.uri),
                     response.status,
                     target.to_str()
                 );
@@ -1075,7 +1078,7 @@ impl SbiClient {
             "{} {}: the producer refused our access token ({} invalid_token); evicting \
              the cached {} token for scope '{scope}' and resending once with a fresh one",
             resend.header.method,
-            crate::log_redact::redact_callback_tokens(&resend.header.uri),
+            crate::log_redact::redact_uri(&resend.header.uri),
             response.status,
             target.to_str()
         );
@@ -1544,8 +1547,8 @@ impl SbiClient {
                                 "OAuth2 token acquisition failed; refusing to send {} {} \
                                  unauthenticated: {}",
                                 request.header.method,
-                                crate::log_redact::redact_callback_tokens(&request.header.uri),
-                                crate::log_redact::redact_callback_tokens(&e.to_string())
+                                crate::log_redact::redact_uri(&request.header.uri),
+                                crate::log_redact::redact_uri(&e.to_string())
                             );
                             return Err(SbiError::AuthenticationFailed(format!(
                                 "could not obtain an access token for scope '{scope}': {e}"
@@ -2036,6 +2039,16 @@ impl SbiClient {
                     }
                 }
             }
+            if crate::json_limits::body_nests_too_deeply(&sbi_response.http) {
+                // A file is left to the caller, which reads its bytes.
+                if sbi_response.http.binary_content.is_none() {
+                    return Err(SbiError::InvalidResponse(format!(
+                        "the JSON body has more than {} levels",
+                        crate::json_limits::MAX_JSON_DEPTH
+                    )));
+                }
+                sbi_response.http.content = None;
+            }
         }
 
         Ok(sbi_response)
@@ -2195,6 +2208,27 @@ fn derive_scope_from_uri(uri: &str) -> String {
     crate::message::UriComponents::parse(uri)
         .api_name
         .unwrap_or_default()
+}
+
+/// A TCP connection to `addr`, which is `host:port`. With `https` and a host whose
+/// profile gave an IP address, that address is tried first and the name only if it
+/// refuses (#2918): the TLS handshake proves who answered.
+async fn open_tcp(
+    scheme: UriScheme,
+    host: &str,
+    port: u16,
+    addr: &str,
+) -> std::io::Result<TcpStream> {
+    if scheme == UriScheme::Https {
+        if let Some(address) = crate::nf_addressing::noted_address(host, port) {
+            let address = crate::uri_encode::uri_authority(&address, port);
+            match TcpStream::connect(&address).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => log::debug!("{addr} is not at {address}: {e}"),
+            }
+        }
+    }
+    TcpStream::connect(addr).await
 }
 
 /// Whether a Content-Type names `application/octet-stream` (parameters and

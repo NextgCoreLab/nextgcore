@@ -62,6 +62,25 @@ pcc-gate status=DISABLED direction=BIDIRECTIONAL notify=204 answer=none gates=51
 uplink-rule create=201/EST-ACCEPT session=0d01 uplink=0d01-512:2/100-1:50/100
 uplink-rule notify=204 uplink=n3-513:2/100-1:50/100
 uplink-rule removed=204 uplink=1025
+# qos-flow (#2665 #3156): a GBR rule has a flow, QFI 1, at the UPF and the UE. The gNB does not take the next, QFI 2.
+qos-flow notify=204 downlink=512:3/4-769:3/4 uplink=512:3/4-769:3/4 ue=7a001101000e21310910c0000214ffffffff140179001a0120450101010203060001030306000204030600030503060004
+qos-flow gnb=200 complete=204
+qos-flow notified=200 pcf=QOS_NOTIF\+NOT_GUARANTEED:p1
+qos-flow notified=200 pcf=QOS_NOTIF\+GUARANTEED:p1
+qos-flow notify=204 uplink=513:3/4-770:3/4 refused=200 then=none first=512:3/4-769:3/4 ue=7a000402000140790003024000 pcf=INACTIVE:RES_ALLO_FAIL:p2
+# ue-qos (#2740): the QoS rule and flow the UE asked for, a refusal of the PCF, a malformed filter, and the deletion.
+ue-qos ue=200/MOD-COMMAND pcf=CREATE_PCC_RULE\+permit_out_17_from_192\.0\.2\.1_5004_to_assigned\+1:1_Mbps qos=7a001601001321310e10c0000201ffffffff301150138c650179001a0120450101010203060001030306000104030600010503060001
+ue-qos gnb=200 complete=204 qer=1/1
+ue-qos ue=403/MOD-REJECT-29 pcf=CREATE_PCC_RULE\+permit_out_17_from_192\.0\.2\.1_5004_to_assigned\+1:1_Mbps qos=none
+ue-qos ue=403/MOD-REJECT-45 pcf=nothing qos=none
+ue-qos ue=200/MOD-COMMAND pcf=DELETE_PCC_RULE\+ue1\+f7 qos=7a000401000140790003014000
+# policy-access (#2721 #2722 #2727): what the PCF hears of the UE's access, and the revalidation time.
+policy-access create=201/EST-ACCEPT access=3GPP_ACCESS/NR network=262-01 cell=000000010 amf=2666/010041 ue=msisdn-2722/imeisv-3540910000027300
+policy-access change=cell pcf=SCELL_CH network=none cell=000000020 amf=none
+policy-access change=network pcf=PLMN_CH network=262-02 cell=none amf=none
+policy-access change=amf pcf=SCNN_CH network=none cell=none amf=2727/020041
+policy-access change=unasked pcf=none
+policy-access revalidation=204 asked=RE_TIMEOUT before_the_time=yes smf=killed
 # iupf-unanswered (#3229): the answer to an establishment at the I-UPF is lost.
 iupf-unanswered create=201/EST-ACCEPT after=[0-9]+ n3=psa iupf=2 gauges=1/1/0
 iupf-unanswered iupf=1 psa=2 gauges=0/0/0

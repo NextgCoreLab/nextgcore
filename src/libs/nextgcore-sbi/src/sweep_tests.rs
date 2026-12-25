@@ -380,6 +380,14 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         1,
         ONE_PEER,
     ),
+    // #2906: every question goes to the UDM, and the round ends when it fails.
+    ("nextgcore-dccfd/src/consent.rs", "refresh", 1, ONE_PEER),
+    (
+        "nextgcore-dccfd/src/consent.rs",
+        "refresh_forever",
+        1,
+        ONE_PEER,
+    ),
     // #2893: every question goes to the UDM, and the round ends when it fails.
     (
         "nextgcore-nwdafd/src/user_consent.rs",
@@ -392,6 +400,14 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "nextgcore-smfd/src/iupf.rs",
         "retry_pending_deletions",
+        1,
+        ONE_PEER,
+    ),
+    // #3122: the deletions all go to the one MB-UPF, and the round ends when it is
+    // silent.
+    (
+        "nextgcore-mbsmfd/src/n4mb.rs",
+        "retry_deletions",
         1,
         ONE_PEER,
     ),

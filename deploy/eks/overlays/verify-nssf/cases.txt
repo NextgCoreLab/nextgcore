@@ -9,8 +9,8 @@
 #   body    or the parameters of a GET; scenario.sh percent-encodes the values. @RUN@ is
 #           different in each run
 #   answer  the status, then the cause, or:
-#           of a selection the allowed, rejected and configured SSTs, and nrf= with the NRF
-#           if it is not the one of the serving PLMN;
+#           of a selection the allowed, rejected and configured SSTs, nrf= with the NRF if it
+#           is not the one of the serving PLMN, and nsag= with each slice group and its SSTs;
 #           of availability data each entry as its TACs and TAC ranges = its SSTs, and closed=
 #           with the restricted SSTs of each home PLMN
 #
@@ -47,3 +47,8 @@ home-routed  home-nssf  GET  -  slice-info-request-for-pdu-session={"sNssai":{"s
 home-breakout  home-nssf  GET  -  slice-info-request-for-pdu-session={"sNssai":{"sst":1},"homeSnssai":{"sst":5},"roamingIndication":"LOCAL_BREAKOUT"}&home-plmn-id={"mcc":"001","mnc":"02"}  200 allowed=1
 home-no-slice  home-nssf  GET  -  slice-info-request-for-pdu-session={"sNssai":{"sst":1},"homeSnssai":{"sst":4},"roamingIndication":"HOME_ROUTED_ROAMING"}&home-plmn-id={"mcc":"001","mnc":"02"}  403 SNSSAI_NOT_SUPPORTED
 home-no-nssf  home-nssf  GET  -  slice-info-request-for-pdu-session={"sNssai":{"sst":1},"homeSnssai":{"sst":5},"roamingIndication":"HOME_ROUTED_ROAMING"}&home-plmn-id={"mcc":"001","mnc":"03"}  504 TARGET_NF_NOT_REACHABLE
+nsag-put  nsag  PUT  amf-nsag  {"supportedNssaiAvailabilityData":[{"tai":{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000601"},"supportedSnssaiList":[{"sst":1},{"sst":2}],"nsagInfos":[{"nsagIds":[7],"snssaiList":[{"sst":1}]},{"nsagIds":[8],"snssaiList":[{"sst":2}]}]},{"tai":{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000602"},"supportedSnssaiList":[{"sst":1}],"nsagInfos":[{"nsagIds":[9],"snssaiList":[{"sst":1}]}]}]}  200 000601=1,2 closed=001-01:2 + 000602=1 closed=001-01:2
+nsag-told  nsag  GET  -  slice-info-request-for-registration={"subscribedNssai":[{"subscribedSnssai":{"sst":1},"defaultIndication":true}],"requestedNssai":[{"sst":1}],"nsagSupported":true}&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"000601"}  200 allowed=1 configured=1 nsag=7:1
+nsag-update  nsag  GET  -  slice-info-request-for-ue-cu={"subscribedNssai":[{"subscribedSnssai":{"sst":1},"defaultIndication":true}],"requestedNssai":[{"sst":1}],"nsagSupported":true}&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"000601"}  200 allowed=1 configured=1 nsag=7:1
+nsag-other-area  nsag  GET  -  slice-info-request-for-registration={"subscribedNssai":[{"subscribedSnssai":{"sst":1},"defaultIndication":true}],"requestedNssai":[{"sst":1}],"nsagSupported":true}&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"000602"}  200 allowed=1 configured=1 nsag=9:1
+nsag-not-asked  nsag  GET  -  slice-info-request-for-registration={"subscribedNssai":[{"subscribedSnssai":{"sst":1},"defaultIndication":true}],"requestedNssai":[{"sst":1}]}&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"000601"}  200 allowed=1 configured=1

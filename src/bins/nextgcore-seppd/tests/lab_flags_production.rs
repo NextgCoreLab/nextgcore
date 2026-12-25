@@ -271,3 +271,17 @@ fn seppd_refuses_to_start_with_an_unusable_peer_sepp() {
         assert!(stderr.contains(wanted), "{flags:?}: {stderr}");
     }
 }
+
+/// A rate limit that is not understood is a start-up error, and not "no limit".
+#[test]
+fn seppd_refuses_to_start_with_an_unusable_rate_limit() {
+    for (flag, wanted) in [
+        ("--n32f-rate-limit=1000", "want <per peer>:<total>"),
+        ("--n32f-rate-limit=10:5", "above that of all peers"),
+        ("--n32c-rate-limit=-1:5", "want <per peer>:<total>"),
+    ] {
+        let (ok, stderr) = run(&[flag], "dev").unwrap_or_else(|| panic!("{flag}: started"));
+        assert!(!ok, "{flag}: a non-zero exit");
+        assert!(stderr.contains(wanted), "{flag}: {stderr}");
+    }
+}

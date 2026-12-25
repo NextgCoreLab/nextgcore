@@ -271,7 +271,8 @@ mod tests {
         (server, addr.port(), seen)
     }
 
-    /// The PCFs an NRF lists: instance, port, sets. Changed by a test as it goes.
+    /// The PCFs an NRF lists, the preferred one first: instance, port, sets. Changed by
+    /// a test as it goes.
     type Listed = Arc<Mutex<Vec<(&'static str, u16, Vec<&'static str>)>>>;
 
     async fn nrf(listed: Listed) -> (SbiServer, u16) {
@@ -281,9 +282,11 @@ mod tests {
                     .lock()
                     .unwrap()
                     .iter()
-                    .map(|(id, port, sets)| {
+                    .enumerate()
+                    .map(|(priority, (id, port, sets))| {
                         json!({
                             "nfInstanceId": id, "nfType": "PCF", "nfStatus": "REGISTERED",
+                            "priority": priority,
                             "nfSetIdList": sets, "ipv4Addresses": ["127.0.0.1"],
                             "nfServices": [{
                                 "serviceInstanceId": "1", "serviceName": "npcf-smpolicycontrol",
@@ -316,6 +319,7 @@ mod tests {
             notification_uri: "http://127.0.0.1:9/cb",
             subs_sess_ambr: None,
             origination_timestamp: None,
+            ..Default::default()
         }
     }
 
@@ -355,7 +359,7 @@ mod tests {
         policy::sm_policy_update(&association, &["RES_MO_RE"], None, None)
             .await
             .expect("update");
-        policy::sm_policy_update_rule_reports(&association, &[], &["r1".to_string()])
+        policy::post_sm_policy_update(&association, &policy::rule_report(&[], &["r1".to_string()]))
             .await
             .expect("rule report");
         policy::sm_policy_update_qos_mon_reports(&association, vec![json!({})])

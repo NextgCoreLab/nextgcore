@@ -284,6 +284,11 @@ impl PeerPolicy {
             .cloned()
     }
 
+    /// Whether an entry names the peer SEPP with this normalized FQDN.
+    pub fn knows(&self, fqdn: &str) -> bool {
+        self.known.contains(fqdn)
+    }
+
     /// The CA bundle of peer SEPP `fqdn`, if it has its own.
     pub fn ca_of(&self, fqdn: &str) -> Option<&str> {
         self.cas
