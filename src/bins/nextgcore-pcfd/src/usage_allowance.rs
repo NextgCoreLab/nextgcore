@@ -90,7 +90,7 @@ impl Amount {
 }
 
 /// Seconds and octets used, of each kind.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Used([u64; KINDS]);
 
 impl Used {

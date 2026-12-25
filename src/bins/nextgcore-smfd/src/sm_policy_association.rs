@@ -203,6 +203,12 @@ impl SmPolicyAssociation {
     }
 }
 
+/// Whether the PCF may have got a request that failed with `e`. Also when an SCP does not reach
+/// the PCF: it does not say that no part of the request got there.
+fn may_have_arrived(e: &SbiError) -> bool {
+    !e.is_undelivered() && !matches!(e, SbiError::OverloadShed(_))
+}
+
 /// POST `body` to `path` at `pcf`. The client may send a request that was not delivered
 /// to another PCF it knows; a 404 from there is no answer about the resource.
 async fn post_at(
@@ -219,7 +225,7 @@ async fn post_at(
     }
     let answer = pcf.client().send_request(request).await;
     if let (Err(e), Some(info)) = (&answer, info) {
-        info.sent |= !e.is_undelivered() && !matches!(e, SbiError::OverloadShed(_));
+        info.sent |= may_have_arrived(e);
     }
     let response = answer.map_err(|e| PolicyError::Transport(e.to_string()))?;
     match &response.header.authority {
@@ -651,6 +657,11 @@ mod tests {
             sent.push(info.sent);
         }
         assert_eq!(sent, [true, false]);
+        let scp = || "scp".to_string();
+        assert!(!may_have_arrived(&SbiError::ScpUnreachable(scp())));
+        assert!(!may_have_arrived(&SbiError::OverloadShed(scp())));
+        assert!(may_have_arrived(&SbiError::TargetNotReached(scp())));
+        assert!(may_have_arrived(&SbiError::Timeout));
         peer.await.unwrap();
     }
 }

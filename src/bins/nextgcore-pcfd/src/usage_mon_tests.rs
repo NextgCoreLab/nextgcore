@@ -533,19 +533,29 @@ async fn a_repeated_report_counts_once_3157() {
     let limits = json!({ "m": { "limitId": "m", "usageLimit": volume(90 * GB) } });
     let net = Net::new(9, limits).await;
     let session = net.create(1, UMC).await;
-    let send = async |info: &str| {
-        let report = json!({ "refUmIds": "m", "volUsage": GB });
+    let post = async |info: &str, octets: u64| {
+        let report = json!({ "refUmIds": "m", "volUsage": octets });
         let body = json!({ "repPolicyCtrlReqTriggers": ["US_RE"], "accuUsageReports": [report] });
         let request = make_request("POST", &of(&session, "update"), Some(body));
         let request = request.with_header("3gpp-Sbi-Request-Info", info);
         let answer = pcf_sbi_request_handler(request).await;
-        assert_eq!(answer.status, 200);
-        let answer: Value = serde_json::from_str(answer.http.content.as_deref().unwrap()).unwrap();
+        let body = answer.http.content.as_deref().unwrap();
+        (answer.status, serde_json::from_str::<Value>(body).unwrap())
+    };
+    let send = async |info: &str| {
+        let (status, answer) = post(info, GB).await;
+        assert_eq!(status, 200);
         threshold(&answer, "m").map(|left| left / GB)
     };
     assert_eq!(send("idempotency-key=a").await, Some(89));
     assert_eq!(send("retrans=true; idempotency-key=a").await, Some(89));
     assert_eq!(send("idempotency-key=b;retrans=true").await, Some(88));
+    // The key of another report: refused, and nothing counts.
+    let (status, problem) = post("idempotency-key=b", 2 * GB).await;
+    assert_eq!(
+        (status, &problem["cause"]),
+        (400, &json!("INVALID_MSG_FORMAT"))
+    );
     assert_eq!(send("retrans=true;idempotency-key=\"a\"").await, Some(88));
     assert_eq!(send("idempotency-key=").await, Some(87));
     assert_eq!(send("idempotency-key=").await, Some(86));
@@ -556,7 +566,33 @@ async fn a_repeated_report_counts_once_3157() {
     }
     assert_eq!(send("idempotency-key=7").await, Some(77));
     assert_eq!(send("idempotency-key=a").await, Some(76));
+
+    // They are kept with the SM policy: in its state file, each for its own session, and gone
+    // with it.
+    let id = session["smPolicyId"].as_str().unwrap();
+    let held = |id: &str| {
+        let pcf = pcf_self();
+        let found = pcf.read().unwrap().sess_find_by_sm_policy_id(id);
+        found
+    };
+    let stored = serde_json::to_value(held(id).unwrap()).unwrap();
+    let restored: PcfSess = serde_json::from_value(stored.clone()).unwrap();
+    assert_eq!(restored.usage_updates.len(), 8);
+    assert_eq!(restored.usage_updates, held(id).unwrap().usage_updates);
+    let mut older = stored;
+    older.as_object_mut().unwrap().remove("usage_updates");
+    let older: PcfSess = serde_json::from_value(older).unwrap();
+    assert!(older.usage_updates.is_empty());
+    let other = net.create(2, UMC).await;
+    let report = json!({ "refUmIds": "m", "volUsage": GB });
+    let body = json!({ "repPolicyCtrlReqTriggers": ["US_RE"], "accuUsageReports": [report] });
+    let request = make_request("POST", &of(&other, "update"), Some(body));
+    let request = request.with_header("3gpp-Sbi-Request-Info", "idempotency-key=a");
+    assert_eq!(pcf_sbi_request_handler(request).await.status, 200);
+    net.until_left("m", 75 * GB).await;
+    net.delete(&other, json!({})).await;
     net.delete(&session, json!({})).await;
+    assert!(held(id).is_none());
     net.stop().await;
 }
 

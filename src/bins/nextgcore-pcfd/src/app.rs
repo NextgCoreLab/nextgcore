@@ -4683,6 +4683,12 @@ pub async fn handle_sm_policy_update_notify(
                 Ok(reports) => reports,
                 Err(why) => return send_bad_request(&why, Some("OPTIONAL_IE_INCORRECT")),
             };
+            // #3157
+            let usage_reports =
+                match crate::usage_mon::not_counted_yet(&sess, request, usage_reports) {
+                    Ok(reports) => reports,
+                    Err(why) => return send_bad_request(why, Some("INVALID_MSG_FORMAT")),
+                };
 
             // #2221: TS 29.512 §4.2.4.24, the SMF reporting QoS monitoring results.
             // They go on to the AFs whose policy they are for (TS 29.514 §4.2.5.14).
@@ -4818,8 +4824,6 @@ pub async fn handle_sm_policy_update_notify(
 
             let mut usage = serde_json::json!({});
             if !usage_reports.is_empty() {
-                let usage_reports =
-                    crate::usage_mon::not_counted_yet(&sess, request, usage_reports);
                 let rules = Box::pin(crate::usage_mon::reported(&sess, usage_reports)).await;
                 usage = serde_json::json!({ "smPolicyDecision": rules });
                 if let Ok(context) = ctx.read() {

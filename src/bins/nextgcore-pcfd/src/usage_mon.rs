@@ -645,14 +645,21 @@ where
 /// How many updates with usage are remembered for each session.
 const REQUESTS_KEPT: usize = 8;
 
+/// An update with usage, by its idempotency key.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UsageRequest {
+    key: String,
+    reports: Vec<(String, Used)>,
+}
+
 /// `reports` of `request`, without usage when this request came before: the SMF got no answer
 /// and sent it again with its idempotency key (#3157, TS 29.500 §5.2.8). It is answered on the
-/// state of now.
+/// state of now. Refused when the key was that of another report.
 pub fn not_counted_yet(
     sess: &PcfSess,
     request: &SbiRequest,
     mut reports: Vec<(String, Used)>,
-) -> Vec<(String, Used)> {
+) -> Result<Vec<(String, Used)>, &'static str> {
     let info = request.http.get_header(custom_header::REQUEST_INFO);
     let key = info.and_then(|info| {
         let mut parameters = info.split(';').filter_map(|p| p.split_once('='));
@@ -660,23 +667,35 @@ pub fn not_counted_yet(
         let key = key.trim().trim_matches('"');
         (1..=128).contains(&key.len()).then(|| key.to_string())
     });
-    let Some(key) = key else {
-        return reports;
+    let Some(key) = key.filter(|_| !reports.is_empty()) else {
+        return Ok(reports);
+    };
+    let new = UsageRequest {
+        key,
+        reports: reports.clone(),
     };
     let pcf = pcf_self();
-    let counted = pcf.read().ok().and_then(|ctx| {
+    let before = pcf.read().ok().and_then(|ctx| {
         ctx.sess_modify(sess.id, |s| {
-            let counted = s.usage_requests.contains(&key);
-            if !counted {
-                if s.usage_requests.len() == REQUESTS_KEPT {
-                    s.usage_requests.remove(0);
+            let before = s.usage_updates.iter().find(|r| r.key == new.key).cloned();
+            if before.is_none() {
+                if s.usage_updates.len() == REQUESTS_KEPT {
+                    s.usage_updates.remove(0);
                 }
-                s.usage_requests.push(key);
+                s.usage_updates.push(new);
             }
-            counted
+            before
         })
     });
-    if counted == Some(true) {
+    if let Some(before) = before.flatten() {
+        if before.reports != reports {
+            log::warn!(
+                "[sm_policy_id={}] a usage report has the idempotency key of another one: \
+                 refused, and its usage does not count",
+                sess.sm_policy_id
+            );
+            return Err("the idempotency key is that of another usage report");
+        }
         log::info!(
             "[sm_policy_id={}] the usage report came again: counted once",
             sess.sm_policy_id
@@ -685,7 +704,7 @@ pub fn not_counted_yet(
             .iter_mut()
             .for_each(|(_, used)| *used = Used::default());
     }
-    reports
+    Ok(reports)
 }
 
 /// The SMF reported usage of `sess`: the members of the decision to answer (§4.2.4.10.1).
