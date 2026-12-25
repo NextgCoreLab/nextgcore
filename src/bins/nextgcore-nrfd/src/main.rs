@@ -12,14 +12,16 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use nextgcore_nrfd::cca_time::{check_cca_times, CcaTimeFault, CCA_MAX_LIFETIME_SECS};
 use nextgcore_nrfd::nnrf_handler::{
-    canonical_nf_instance_id, same_nf_instance_id, ConsumerInstance,
+    canonical_nf_instance_id, same_nf_instance_id, with_services_as, ConsumerInstance,
 };
+use nextgcore_nrfd::selection::{plmn_eq, served_slices};
 use nextgcore_nrfd::token_refusal_log::{InstanceIdProof, RefusedRequest, TokenRefusalLog};
 use nextgcore_nrfd::{
     apply_json_patch, discover_profiles, json_merge_patch, nf_manager, nrf_context_final,
     nrf_context_init, nrf_sbi_close, nrf_sbi_open, timer_manager, DiscoveryQuery, NfProfile,
     NrfSmContext, PatchError, SbiServerConfig,
 };
+use nextgcore_sbi::service_list::{self, has_feature};
 // The canonical TS 29.571 `DateTime` conversion. nrfd's own copies of these two
 // were the ones this module was derived from; see the note where they used to live.
 use nextgcore_sbi::datetime::{epoch_to_rfc3339, rfc3339_to_epoch};
@@ -2549,7 +2551,7 @@ async fn nrf_sbi_request_handler(mut request: SbiRequest) -> SbiResponse {
         ("nnrf-nfm", "nf-instances", "GET") if parts.len() >= 4 => {
             // NF Profile Retrieval: GET /nnrf-nfm/v1/nf-instances/{nfInstanceId}
             let nf_instance_id = parts[3];
-            handle_nf_profile_retrieval(nf_instance_id).await
+            handle_nf_profile_retrieval(nf_instance_id, &request).await
         }
         ("nnrf-nfm", "nf-instances", "DELETE") if parts.len() >= 4 => {
             // NF Deregister: DELETE /nnrf-nfm/v1/nf-instances/{nfInstanceId}
@@ -2788,7 +2790,7 @@ async fn handle_nf_register(nf_instance_id: &str, request: &SbiRequest) -> SbiRe
 }
 
 /// Handle NF Profile Retrieval request
-async fn handle_nf_profile_retrieval(nf_instance_id: &str) -> SbiResponse {
+async fn handle_nf_profile_retrieval(nf_instance_id: &str, request: &SbiRequest) -> SbiResponse {
     // #1633: the registry key (TS 29.510 §5.2.2.2.2: upper-case UUIDs are handled as
     // lower-case).
     let nf_instance_id = nextgcore_nrfd::nnrf_handler::canonical_nf_instance_id(nf_instance_id);
@@ -2799,10 +2801,16 @@ async fn handle_nf_profile_retrieval(nf_instance_id: &str) -> SbiResponse {
 
     match manager.get(nf_instance_id) {
         // Return the complete stored NFProfile (TS 29.510 GetNFInstance:
-        // 200 OK with NFProfile) — full register -> GET fidelity.
-        Some(profile) => SbiResponse::with_status(200)
-            .with_json_body(&profile.to_json())
-            .unwrap_or_else(|_| SbiResponse::with_status(200)),
+        // 200 OK with NFProfile) — full register -> GET fidelity. Its services come in
+        // the form the consumer supports (Table 6.1.6.2.2-1 NOTE 15).
+        Some(profile) => {
+            let features = request.http.params.get("requester-features");
+            let as_map =
+                features.is_some_and(|f| has_feature(f, service_list::MANAGEMENT_SERVICE_MAP));
+            SbiResponse::with_status(200)
+                .with_json_body(&with_services_as(&profile.to_json(), as_map))
+                .unwrap_or_else(|_| SbiResponse::with_status(200))
+        }
         None => send_not_found(
             &format!("NF instance {nf_instance_id} not found"),
             Some("NF_NOT_FOUND"),
@@ -3567,6 +3575,10 @@ async fn handle_subscription_create_under(
         notif_condition,
         // #1809: bound to who created it, so only that consumer can manage it.
         owner,
+        service_map: subscription
+            .get("requesterFeatures")
+            .and_then(|v| v.as_str())
+            .is_some_and(|f| has_feature(f, service_list::MANAGEMENT_SERVICE_MAP)),
     };
 
     // nrfd-08: the NRF-assigned validityTime is an absolute RFC 3339 timestamp
@@ -3627,6 +3639,8 @@ fn subscription_response_json(
         "subscriptionId": sub.id,
         "nfStatusNotificationUri": sub.notification_uri,
         "validityTime": validity_time,
+        // "Service-Map", the feature 1 (TS 29.510 Table 6.1.9-1).
+        "nrfSupportedFeatures": "1",
     });
     let map = obj.as_object_mut().expect("object");
     if let Some(ref t) = sub.req_nf_type {
@@ -4021,6 +4035,8 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
             })
             .unwrap_or_default(),
         ml_analytics_info_list,
+        service_map: param("requester-features")
+            .is_some_and(|f| has_feature(&f, service_list::DISCOVERY_SERVICE_MAP)),
     };
 
     let all_matches = discover_profiles(&query);
@@ -4037,6 +4053,8 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
     let mut result = serde_json::json!({
         "validityPeriod": policy.disc_validity_period,
         "nfInstances": nf_instances,
+        // "Service-Map", the feature 6 (TS 29.510 Table 6.2.9-1).
+        "nrfSupportedFeatures": "20",
     });
     // nrfd-10: when results are truncated, surface a continuation link to the
     // next page (TS 29.510 Table 6.2.6.2.2 SearchResult `nfInstanceListUri`).
@@ -4207,19 +4225,6 @@ fn token_error(error: &str, description: &str) -> SbiResponse {
         .with_body(body.to_string(), "application/json")
 }
 
-/// Two S-NSSAIs match when sst is equal and sd is equal (an absent sd only
-/// matches an absent sd, per TS 29.571 Snssai).
-fn snssai_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-    a.get("sst").and_then(|v| v.as_u64()) == b.get("sst").and_then(|v| v.as_u64())
-        && a.get("sd").and_then(|v| v.as_str()) == b.get("sd").and_then(|v| v.as_str())
-}
-
-/// Two PLMN-Ids match when mcc and mnc are both equal.
-fn plmn_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-    a.get("mcc").and_then(|v| v.as_str()) == b.get("mcc").and_then(|v| v.as_str())
-        && a.get("mnc").and_then(|v| v.as_str()) == b.get("mnc").and_then(|v| v.as_str())
-}
-
 /// nrfd-04: does this producer satisfy the requester's PLMN and S-NSSAI
 /// restrictions (TS 29.510 Table 6.3.5.2.2-1 `requesterPlmnList` /
 /// `requesterSnssaiList`)? When the requester gives a list and the producer
@@ -4242,12 +4247,8 @@ fn producer_eligible(
         }
     }
     if !requester_snssais.is_empty() {
-        let ps = producer.snssais();
-        if !ps.is_empty()
-            && !ps
-                .iter()
-                .any(|x| requester_snssais.iter().any(|q| snssai_eq(x, q)))
-        {
+        let served = served_slices(&producer.attributes, requester_snssais, &[]);
+        if served.is_some_and(|s| s.is_empty()) {
             return false;
         }
     }
@@ -12702,6 +12703,7 @@ mod tests {
             subscr_cond: Some(SubscrCond::nf_type("SMF")),
             validity_duration: 3600,
             req_notif_events: None,
+            service_map: false,
             notif_condition: None,
             owner: None,
         };
@@ -12900,6 +12902,7 @@ mod tests {
             subscr_cond: None,
             validity_duration: 60,
             req_notif_events: None,
+            service_map: false,
             notif_condition: None,
             // #1809: a bound subscription, managed by its owner below.
             owner: Some("sub-68-owner".to_string()),
@@ -13019,6 +13022,7 @@ mod tests {
             )),
             validity_duration: 3600,
             req_notif_events: None,
+            service_map: false,
             notif_condition: None,
             owner: None,
         });
@@ -16537,6 +16541,7 @@ mod tests_nf_set_ids_1719 {
                 subscr_cond: Some(nextgcore_nrfd::nnrf_handler::SubscrCond::nf_instance_id(id)),
                 validity_duration: 3600,
                 req_notif_events: None,
+                service_map: false,
                 notif_condition: None,
                 owner: None,
             });
@@ -16870,6 +16875,7 @@ mod unverified_registrant_tests_1617 {
             )),
             validity_duration: 3600,
             req_notif_events: None,
+            service_map: false,
             notif_condition: None,
             owner: None,
         });
@@ -17202,6 +17208,7 @@ mod subscription_owner_tests_1809 {
             subscr_cond: None,
             validity_duration: TEN_DAYS,
             req_notif_events: None,
+            service_map: false,
             notif_condition: None,
             owner: owner.map(str::to_string),
         };
@@ -17273,6 +17280,7 @@ mod subscription_owner_tests_1809 {
             subscr_cond: None,
             validity_duration: 600,
             req_notif_events: None,
+            service_map: false,
             notif_condition: None,
             owner: None,
         });
