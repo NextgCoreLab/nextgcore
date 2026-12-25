@@ -78,6 +78,44 @@ struct SliceQuotaYaml {
     sd: Option<String>,
     max_ues: Option<u64>,
     max_pdu_sessions: Option<u64>,
+    /// The limits of one access type, below the total (#3004).
+    max_ues_3gpp: Option<u64>,
+    max_ues_n3gpp: Option<u64>,
+    max_pdu_3gpp: Option<u64>,
+    max_pdu_n3gpp: Option<u64>,
+    /// The access types that admission control applies to (#3004, TS 23.501
+    /// §5.15.11.0), as TS 29.571 names them. Absent: both. Strings and not an enum,
+    /// so that a wrong one is an error of its own: see [`Self::access_limits`].
+    access_types: Option<Vec<String>>,
+}
+
+impl SliceQuotaYaml {
+    /// The limits per access type, or why the setting is wrong.
+    fn access_limits(&self) -> Result<AccessLimits> {
+        let access_types = match self.access_types.as_deref() {
+            None => AccessSet::all(),
+            Some([]) => anyhow::bail!("nsacf.slice_quotas: access_types is empty"),
+            Some(names) => {
+                let mut set = AccessSet::empty();
+                for name in names {
+                    set.insert(AccessType::parse(name).with_context(|| {
+                        format!(
+                            "nsacf.slice_quotas: access type {name:?} is not 3GPP_ACCESS or \
+                             NON_3GPP_ACCESS"
+                        )
+                    })?);
+                }
+                set
+            }
+        };
+        Ok(AccessLimits {
+            max_ues_3gpp: self.max_ues_3gpp,
+            max_ues_n3gpp: self.max_ues_n3gpp,
+            max_pdu_3gpp: self.max_pdu_3gpp,
+            max_pdu_n3gpp: self.max_pdu_n3gpp,
+            access_types: Some(access_types),
+        })
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -318,6 +356,11 @@ async fn main() -> Result<()> {
         if let Some(ref path) = args.state_file {
             c.set_state_file(Some(PathBuf::from(path)));
             c.load_state();
+        } else {
+            log::warn!(
+                "No --state-file: the counts of UEs and PDU sessions start at zero after a \
+                 restart, and a full slice then admits its whole quota again"
+            );
         }
     });
 
@@ -354,8 +397,10 @@ async fn main() -> Result<()> {
                     let s_nssai = SNssai::new(q.sst, sd);
                     let max_ues = q.max_ues.unwrap_or(u64::MAX);
                     let max_pdu = q.max_pdu_sessions.unwrap_or(u64::MAX);
+                    let limits = q.access_limits()?;
                     let added = with_nsacf_context(|c| {
-                        c.quota_add(s_nssai.clone(), max_ues, max_pdu).is_some()
+                        c.quota_add_with_limits(s_nssai.clone(), max_ues, max_pdu, limits)
+                            .is_some()
                     })
                     .unwrap_or(false);
                     if added {
@@ -804,49 +849,53 @@ struct UeACRequestInfo {
     acu_operation_list: Vec<AcuOperationItem>,
 }
 
-impl UeACRequestInfo {
-    /// The access set this request names: `anType` (defaulting to 3GPP when
-    /// absent, per nsacf-05) plus `additionalAnType` when present.
-    ///
-    /// Never empty — an absent `anType` defaults rather than yielding nothing, so
-    /// the `ues` <-> `ue_access` invariant cannot be broken by a sparse request.
-    fn access_set(&self) -> AccessSet {
-        let mut set = AccessSet::single(AccessType::from_an_type(self.an_type.as_deref()));
-        if let Some(additional) = self.additional_an_type.as_deref() {
-            // `from_an_type` defaults an unknown string to 3GPP; for the ADDITIONAL
-            // access that default is wrong -- it would silently claim a 3GPP
-            // registration the consumer never asserted. Only the two spelled
-            // TS 29.571 values are honoured here.
-            match additional {
-                "3GPP_ACCESS" => set.insert(AccessType::ThreeGpp),
-                "NON_3GPP_ACCESS" => set.insert(AccessType::NonThreeGpp),
-                other => log::warn!(
-                    "[{}] ignoring unrecognised additionalAnType {other:?} \
-                     (expected 3GPP_ACCESS or NON_3GPP_ACCESS)",
-                    self.supi
-                ),
-            }
+/// The access types a request names: `anType` (defaulting to 3GPP when absent, per
+/// nsacf-05) plus `additionalAnType` when present. Never empty, so that no entry is
+/// made without an access type.
+fn access_set(an_type: Option<&str>, additional_an_type: Option<&str>) -> AccessSet {
+    let mut set = AccessSet::single(AccessType::from_an_type(an_type));
+    if let Some(additional) = additional_an_type {
+        // `from_an_type` defaults an unknown string to 3GPP; for the ADDITIONAL
+        // access that default is wrong -- it would silently claim a 3GPP
+        // registration the consumer never asserted. Only the two spelled
+        // TS 29.571 values are honoured here.
+        match AccessType::parse(additional) {
+            Some(access) => set.insert(access),
+            None => log::warn!(
+                "ignoring unrecognised additionalAnType {additional:?} \
+                 (expected 3GPP_ACCESS or NON_3GPP_ACCESS)"
+            ),
         }
-        set
+    }
+    set
+}
+
+/// The access types a **DECREASE** should release.
+///
+/// When the request names no access at all — neither `anType` nor
+/// `additionalAnType` — EVERY access is released rather than the 3GPP default.
+/// This is load-bearing for backward compatibility, and it is the one place
+/// where the nsacf-05 accept-and-default rule must NOT simply be reused:
+/// before #95 a DECREASE removed the whole registration entry, so an
+/// access-unaware consumer that omits `anType` would, under a plain default to
+/// 3GPP, leave a UE registered over non-3GPP **forever** — the mirror image of
+/// the premature-removal bug this issue fixes. A consumer that names an access
+/// is stating which one it is deregistering and gets exactly that.
+fn release_set(an_type: Option<&str>, additional_an_type: Option<&str>) -> AccessSet {
+    if an_type.is_none() && additional_an_type.is_none() {
+        AccessSet::all()
+    } else {
+        access_set(an_type, additional_an_type)
+    }
+}
+
+impl UeACRequestInfo {
+    fn access_set(&self) -> AccessSet {
+        access_set(self.an_type.as_deref(), self.additional_an_type.as_deref())
     }
 
-    /// The access set a **DECREASE** should release.
-    ///
-    /// When the request names no access at all — neither `anType` nor
-    /// `additionalAnType` — EVERY access is released rather than the 3GPP default.
-    /// This is load-bearing for backward compatibility, and it is the one place
-    /// where the nsacf-05 accept-and-default rule must NOT simply be reused:
-    /// before #95 a DECREASE removed the whole registration entry, so an
-    /// access-unaware consumer that omits `anType` would, under a plain default to
-    /// 3GPP, leave a UE registered over non-3GPP **forever** — the mirror image of
-    /// the premature-removal bug this issue fixes. A consumer that names an access
-    /// is stating which one it is deregistering and gets exactly that.
     fn release_set(&self) -> AccessSet {
-        if self.an_type.is_none() && self.additional_an_type.is_none() {
-            AccessSet::all()
-        } else {
-            self.access_set()
-        }
+        release_set(self.an_type.as_deref(), self.additional_an_type.as_deref())
     }
 
     /// Whether this request carries any roaming IE, for the log line.
@@ -886,6 +935,9 @@ struct PduACRequestInfo {
     supi: String,
     #[serde(default)]
     an_type: Option<String>,
+    /// The second leg of a multi-access PDU session (#2997).
+    #[serde(default)]
+    additional_an_type: Option<String>,
     pdu_session_id: u64,
     acu_operation_list: Vec<AcuOperationItem>,
 }
@@ -1237,9 +1289,10 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
             );
             match op.update_flag.as_str() {
                 "INCREASE" => {
-                    let (result, eac) =
-                        with_nsacf_context(|c| c.admit_ue(s_nssai, &info.supi, accesses))
-                            .unwrap_or((AdmissionResult::RejectedSliceNotAvailable, None));
+                    let (result, eac) = with_nsacf_context(|c| {
+                        c.admit_ue(s_nssai, &req.nf_id, &info.supi, accesses)
+                    })
+                    .unwrap_or((AdmissionResult::RejectedSliceNotAvailable, None));
                     match result {
                         AdmissionResult::Admitted => {
                             if let Some(eac) = eac {
@@ -1258,10 +1311,23 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
                 "UPDATE" => {
                     // Set the UE's access set to exactly what the request names
                     // (nsacf-06, generalised to a set by #95).
-                    match with_nsacf_context(|c| c.update_ue_access(s_nssai, &info.supi, accesses))
-                        .unwrap_or(UpdateOutcome::NotFound)
+                    match with_nsacf_context(|c| {
+                        c.update_ue_access(s_nssai, &req.nf_id, &info.supi, accesses)
+                    })
+                    .unwrap_or(UpdateOutcome::NotFound)
                     {
-                        UpdateOutcome::Updated => spawn_event_reports(s_nssai),
+                        UpdateOutcome::Updated(eac) => {
+                            if let Some(eac) = eac {
+                                spawn_eac_notifications(eac);
+                            }
+                            spawn_event_reports(s_nssai)
+                        }
+                        UpdateOutcome::Rejected(full) => failures.push(AcFailure::new(
+                            &info.supi,
+                            s_nssai,
+                            rejection_reason(full, false),
+                            None,
+                        )),
                         UpdateOutcome::NotFound => failures.push(AcFailure::new(
                             &info.supi,
                             s_nssai,
@@ -1274,7 +1340,7 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
                 // nsacf-10: clean release / idempotent member-absent → success;
                 // S-NSSAI not NSAC-subject → SLICE_NOT_FOUND failure.
                 _ => match with_nsacf_context(|c| {
-                    c.release_ue(s_nssai, &info.supi, info.release_set())
+                    c.release_ue(s_nssai, &req.nf_id, &info.supi, info.release_set())
                 })
                 .unwrap_or(ReleaseOutcome::SliceNotFound)
                 {
@@ -1356,7 +1422,8 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
     let mut total_ops = 0usize;
     for info in &req.pdu_ac_request_info {
         let session_key = format!("{}:{}", info.supi, info.pdu_session_id);
-        let access = AccessType::from_an_type(info.an_type.as_deref());
+        let (first, second) = (info.an_type.as_deref(), info.additional_an_type.as_deref());
+        let accesses = access_set(first, second);
         for op in &info.acu_operation_list {
             total_ops += 1;
             let s_nssai = &op.snssai.0;
@@ -1367,13 +1434,14 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
                 info.pdu_session_id,
                 s_nssai.sst,
                 s_nssai.sd,
-                access.as_str()
+                access_set_str(accesses)
             );
             match op.update_flag.as_str() {
                 "INCREASE" => {
-                    let result =
-                        with_nsacf_context(|c| c.admit_pdu_session(s_nssai, &session_key, access))
-                            .unwrap_or(AdmissionResult::RejectedSliceNotAvailable);
+                    let result = with_nsacf_context(|c| {
+                        c.admit_pdu_session(s_nssai, &session_key, accesses)
+                    })
+                    .unwrap_or(AdmissionResult::RejectedSliceNotAvailable);
                     match result {
                         AdmissionResult::Admitted => spawn_event_reports(s_nssai),
                         rejected => failures.push(AcFailure::new(
@@ -1385,10 +1453,18 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
                     }
                 }
                 "UPDATE" => {
-                    match with_nsacf_context(|c| c.update_pdu_access(s_nssai, &session_key, access))
-                        .unwrap_or(UpdateOutcome::NotFound)
+                    match with_nsacf_context(|c| {
+                        c.update_pdu_access(s_nssai, &session_key, accesses)
+                    })
+                    .unwrap_or(UpdateOutcome::NotFound)
                     {
-                        UpdateOutcome::Updated => spawn_event_reports(s_nssai),
+                        UpdateOutcome::Updated(_) => spawn_event_reports(s_nssai),
+                        UpdateOutcome::Rejected(full) => failures.push(AcFailure::new(
+                            &info.supi,
+                            s_nssai,
+                            rejection_reason(full, true),
+                            Some(info.pdu_session_id),
+                        )),
                         UpdateOutcome::NotFound => failures.push(AcFailure::new(
                             &info.supi,
                             s_nssai,
@@ -1398,15 +1474,11 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
                     }
                 }
                 // DECREASE (nsacf-10).
-                _ => match with_nsacf_context(|c| c.release_pdu_session(s_nssai, &session_key))
-                    .unwrap_or(ReleaseOutcome::SliceNotFound)
+                _ => match with_nsacf_context(|c| {
+                    c.release_pdu_session(s_nssai, &session_key, release_set(first, second))
+                })
+                .unwrap_or(ReleaseOutcome::SliceNotFound)
                 {
-                    // `AccessReleased` cannot arise here: a PDU session has ONE
-                    // access type (`pdu_access` is still a single `AccessType` per
-                    // session key), so releasing it always removes the session.
-                    // Matched explicitly rather than by `_` so that giving PDU
-                    // sessions a multi-access model later is a compile error here
-                    // instead of a silently-dropped report.
                     ReleaseOutcome::Released(_)
                     | ReleaseOutcome::AccessReleased
                     | ReleaseOutcome::MemberAbsent => spawn_event_reports(s_nssai),
@@ -1493,8 +1565,8 @@ async fn handle_slice_quota_create(request: &SbiRequest) -> SbiResponse {
                     "sNssai": s_nssai.to_json(),
                     "maxUes": max_ues,
                     "maxPduSessions": max_pdu,
-                    "currentUes": 0,
-                    "currentPduSessions": 0,
+                    "currentUes": quota.current_ues(),
+                    "currentPduSessions": quota.current_pdu_sessions(),
                 }))
                 .unwrap_or_else(|_| SbiResponse::with_status(201))
         }
@@ -1646,6 +1718,7 @@ fn parse_access_limits(v: &serde_json::Value) -> AccessLimits {
         max_ues_n3gpp: v.get("maxUesN3gpp").and_then(|x| x.as_u64()),
         max_pdu_3gpp: v.get("maxPdu3gpp").and_then(|x| x.as_u64()),
         max_pdu_n3gpp: v.get("maxPduN3gpp").and_then(|x| x.as_u64()),
+        access_types: None,
     }
 }
 
@@ -1674,6 +1747,7 @@ fn parse_access_limits_or_keep(
         max_pdu_n3gpp: requested
             .max_pdu_n3gpp
             .or_else(|| existing.and_then(|q| q.max_pdu_n3gpp)),
+        access_types: existing.map(|q| q.access_types),
     }
 }
 
@@ -1806,10 +1880,16 @@ async fn handle_local_configs_update(request: &SbiRequest) -> SbiResponse {
     // existing quota keeps the ceilings it has.
     let limits = parse_access_limits_or_keep(&data, existing.as_ref());
 
-    match with_nsacf_context(|c| c.quota_update_or_add(s_nssai.clone(), max_ues, max_pdu, limits))
+    match with_nsacf_context(|c| c.quota_configure(s_nssai.clone(), max_ues, max_pdu, limits))
         .flatten()
     {
-        Some(quota) => {
+        Some((quota, eac)) => {
+            // #3007: a limit moves the EAC mode and the thresholds of the event
+            // subscriptions as a UE does.
+            if let Some(eac) = eac {
+                spawn_eac_notifications(eac);
+            }
+            spawn_event_reports(&s_nssai);
             log::info!(
                 "LocalConfigurations applied: S-NSSAI[SST:{} SD:{:?}] maxUes={} maxPdus={}",
                 quota.s_nssai.sst,
@@ -3385,6 +3465,32 @@ nsacf:
         assert_eq!(quotas[1].max_pdu_sessions, Some(200));
     }
 
+    /// #3004: the access types of a slice and the limits of each, from the file. A
+    /// wrong access type is an error, not a slice without a quota.
+    #[test]
+    fn yaml_slice_quota_access_types_3004() {
+        let limits = |more: &str| {
+            let yaml = format!("nsacf:\n  slice_quotas:\n    - sst: 1\n{more}");
+            let parsed: NsacfYaml = serde_yaml::from_str(&yaml).unwrap();
+            parsed.nsacf.unwrap().slice_quotas.unwrap()[0].access_limits()
+        };
+        let both = limits("").unwrap();
+        assert_eq!(both.access_types, Some(AccessSet::all()));
+        assert_eq!(both.max_ues_3gpp, None);
+        let one = limits(
+            "      access_types: [3GPP_ACCESS]\n      max_ues_3gpp: 7\n      max_pdu_n3gpp: 8\n",
+        );
+        let one = one.unwrap();
+        assert_eq!(
+            one.access_types,
+            Some(AccessSet::single(AccessType::ThreeGpp))
+        );
+        assert_eq!((one.max_ues_3gpp, one.max_pdu_n3gpp), (Some(7), Some(8)));
+        for bad in ["[WIFI]", "[]"] {
+            limits(&format!("      access_types: {bad}\n")).unwrap_err();
+        }
+    }
+
     #[test]
     fn test_yaml_oauth2_absent_defaults_off() {
         let yaml = "nsacf:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: 7813\n";
@@ -3475,6 +3581,12 @@ nsacf:
     /// per-access counts live there now that `roaming-quotas` carries the spec's
     /// `QuotaUpdateResponseData`, which has ceilings only).
     async fn create_quota(client: &SbiClient, sst: u8, max_ues: u64, max_pdu: u64) -> String {
+        // The context is one for all tests, and a quota keeps its members (#2996).
+        with_nsacf_context(|c| {
+            if let Some(old) = c.quota_find_by_snssai(&SNssai::new(sst, None)) {
+                c.quota_remove(old.id);
+            }
+        });
         let resp = client
             .post_json(
                 "/nnsacf-nsac/v1/slice-quotas",
@@ -3528,6 +3640,80 @@ nsacf:
                 "acuOperationList": [{ "updateFlag": flag, "snssai": {"sst": sst} }]
             }]
         })
+    }
+
+    /// #2995, #2997, #3003: the requester NF, the second leg of a PDU session and the
+    /// limit of the target access type arrive at the counts, through the SBI.
+    #[tokio::test]
+    async fn the_sbi_counts_per_requester_and_leg_2995_2997_3003() {
+        let (server, port, _ctx_guard) = start_nsacf_server().await;
+        let client = SbiClient::with_host_port("127.0.0.1", port);
+        let quota = create_quota(&client, 195, 10, 10).await;
+
+        for (nf, flag, left) in [
+            ("amf-a", "INCREASE", 1),
+            ("amf-b", "INCREASE", 1),
+            ("amf-a", "DECREASE", 1),
+            ("amf-b", "DECREASE", 0),
+        ] {
+            let mut body = ue_ac_body("imsi-1951", flag, 195);
+            body["nfId"] = json!(nf);
+            let resp = client.post_json("/nnsacf-nsac/v1/slices/ues", &body);
+            assert_eq!(resp.await.expect("response").status, 204);
+            let now = get_quota(&client, &quota).await;
+            assert_eq!(now["currentUes"], left, "{flag} of {nf}");
+        }
+
+        let pdu = |psi: u8, flag: &str, access: &[&str]| {
+            let mut info = json!({"supi": "imsi-1951", "pduSessionId": psi, "anType": access[0],
+                "acuOperationList": [{"updateFlag": flag, "snssai": {"sst": 195}}]});
+            if let Some(second) = access.get(1) {
+                info["additionalAnType"] = json!(second);
+            }
+            let body = json!({"nfId": "smf-1", "pduACRequestInfo": [info]});
+            let client = SbiClient::with_host_port("127.0.0.1", port);
+            async move {
+                client
+                    .post_json("/nnsacf-nsac/v1/slices/pdus", &body)
+                    .await
+                    .expect("response")
+            }
+        };
+        const G: &str = "3GPP_ACCESS";
+        const N: &str = "NON_3GPP_ACCESS";
+        for (flag, access, left) in [
+            ("INCREASE", &[G, N][..], 1),
+            ("DECREASE", &[N], 1),
+            ("DECREASE", &[G], 0),
+        ] {
+            assert_eq!(pdu(1, flag, access).await.status, 204);
+            let now = get_quota(&client, &quota).await;
+            assert_eq!(now["currentPduSessions"], left, "{flag} {access:?}");
+        }
+
+        let mut limit = ac_update_data(195, 10, 10);
+        limit["maxPdu3gpp"] = json!(1);
+        let resp = client.post_json("/nnsacf-nsac/v1/slices/local-configs/update", &limit);
+        assert_eq!(resp.await.expect("response").status, 204);
+        assert_eq!(pdu(1, "INCREASE", &[G]).await.status, 204);
+        assert_eq!(pdu(2, "INCREASE", &[N]).await.status, 204);
+        let mut body = json!({"nfId": "smf-1", "pduACRequestInfo": []});
+        for (psi, access) in [(1, G), (2, G)] {
+            body["pduACRequestInfo"].as_array_mut().unwrap().push(
+                json!({"supi": "imsi-1951", "pduSessionId": psi, "anType": access,
+                "acuOperationList": [{"updateFlag": "UPDATE", "snssai": {"sst": 195}}]}),
+            );
+        }
+        let resp = client.post_json("/nnsacf-nsac/v1/slices/pdus", &body);
+        let resp = resp.await.expect("response");
+        assert_eq!(resp.status, 200, "one of the two is refused");
+        let v: serde_json::Value =
+            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+        let failed = &v["acuFailureList"]["imsi-1951"];
+        assert_eq!(failed.as_array().unwrap().len(), 1);
+        assert_eq!(failed[0]["reason"], "EXCEED_MAX_PDU_NUM_3GPP");
+        assert_eq!(failed[0]["pduSessionId"], 2);
+        server.stop().await.expect("stop");
     }
 
     #[tokio::test]

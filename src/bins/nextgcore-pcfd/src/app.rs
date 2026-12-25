@@ -394,6 +394,11 @@ pub async fn run() -> Result<()> {
     let udr_required = crate::udr_required::from_config_root(&demo_config_root(&args.config)?)
         .map_err(|e| anyhow::anyhow!("configuration file {}: {e}", args.config))?;
     crate::udr_required::set(udr_required);
+    // #2855: `pcf.policy.home_plmns`, which tells how a SUPI splits into its PLMN.
+    let home_plmns = crate::home_plmn::from_config_root(&demo_config_root(&args.config)?)
+        .map_err(|e| anyhow::anyhow!("configuration file {}: {e}", args.config))?;
+    log::info!("pcf.policy.home_plmns = {home_plmns:?}");
+    crate::home_plmn::set(home_plmns);
     log::info!(
         "pcf.policy.udr_required = {}: a policy create while the NRF does not answer and no \
          UDR is known is {}",
@@ -1319,8 +1324,11 @@ pub(crate) const SM_FEATURE_PCSCF_RESTORATION_ENHANCEMENT: u64 = 1 << 8;
 /// subscription of [`crate::qos_mon`]; nothing else.
 const PCF_PA_SUPPORTED_FEATURES: u64 = crate::qos_mon::PA_FEATURE_QOS_MONITORING
     | crate::qos_mon::PA_FEATURE_PACKET_DELAY_FAILURE_REPORT;
-/// UEPolicyControl (TS 29.525 §5.8): no optional features negotiated -> "0".
-const PCF_UE_POLICY_SUPPORTED_FEATURES: u64 = 0x0;
+/// UEPolicyControl (TS 29.525 §5.8): UEPolAssCh only.
+const PCF_UE_POLICY_SUPPORTED_FEATURES: u64 = UE_POLICY_FEATURE_UE_POL_ASS_CH;
+/// TS 29.525 §5.8 feature 30, UEPolAssCh: the AMF asks the PCF to end the
+/// association with the trigger `REQ_UE_POL_ASS_TERM` (#2859).
+const UE_POLICY_FEATURE_UE_POL_ASS_CH: u64 = 1 << 29;
 
 /// Negotiate a SupportedFeatures bitmask: parse the consumer hex string,
 /// intersect with the producer-supported mask, and return the lowercase-hex
@@ -1519,32 +1527,25 @@ fn am_answer_policy(
     Some(answered)
 }
 
-/// The `RequestTrigger`s a consumer asked this association to watch, plus the
-/// ones the PCF adds because the subscription disagrees with the request.
+/// The `RequestTrigger`s this PCF subscribes to for an association: `UE_AMBR_CH`
+/// when the requested `ueAmbr` differs from the provisioned one.
 ///
-/// `UE_AMBR_CH` is added when the requested `ueAmbr` differs from the provisioned
-/// one, which is the condition TS 29.507 defines it for — it was the only trigger
-/// the pre-#89 code computed, and it is kept.
+/// The PCF's own decision only (#2858). A PolicyAssociationRequest has no `triggers`,
+/// and in an update they are the ones the consumer observed (TS 29.507 §5.6.2.4).
+/// What this PCF decides on needs no subscription: the consumer always reports
+/// `SERV_AREA_CH`, `RFSP_CH` and `UE_AMBR_CH` (Table 5.6.3.3-1 NOTE 2).
 fn am_policy_triggers(
     requested: &serde_json::Value,
     policy: &serde_json::Map<String, serde_json::Value>,
 ) -> Vec<String> {
-    let mut triggers: Vec<String> = requested
-        .get("triggers")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|t| t.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut triggers = Vec::new();
     if let (Some(req_ambr), Some(prov_ambr)) = (requested.get("ueAmbr"), policy.get("ueAmbr")) {
         let member = |v: &serde_json::Value, k: &str| {
             v.get(k).and_then(|x| x.as_str()).unwrap_or("0").to_string()
         };
-        let ambr_differs = member(req_ambr, "uplink") != member(prov_ambr, "uplink")
-            || member(req_ambr, "downlink") != member(prov_ambr, "downlink");
-        if ambr_differs && !triggers.iter().any(|t| t == "UE_AMBR_CH") {
+        if member(req_ambr, "uplink") != member(prov_ambr, "uplink")
+            || member(req_ambr, "downlink") != member(prov_ambr, "downlink")
+        {
             triggers.push("UE_AMBR_CH".to_string());
         }
     }
@@ -1940,16 +1941,8 @@ fn apply_am_policy_update(
             changed.push("guami");
         }
     }
-    if let Some(requested) = update_data.get("triggers").and_then(|v| v.as_array()) {
-        let requested: Vec<String> = requested
-            .iter()
-            .filter_map(|t| t.as_str().map(str::to_string))
-            .collect();
-        if requested != updated.triggers {
-            updated.triggers = requested;
-            changed.push("triggers");
-        }
-    }
+    // `triggers` is what the consumer observed (TS 29.507 §5.6.2.4). It does not
+    // change what this PCF subscribes to, which the answer carries (#2858).
     plmn_changed
 }
 
@@ -2190,7 +2183,7 @@ pub async fn handle_ue_policy_create(request: &SbiRequest) -> SbiResponse {
     // URSP travels on the N1 wire (Annex D), not in this JSON body.
     let resp = serde_json::json!({
         "suppFeat": negotiated,
-        "triggers": ["UE_POLICY"],
+        "triggers": assoc.triggers,
         "request": { "notificationUri": notification_uri, "supi": supi, "suppFeat": supp_feat },
     });
     SbiResponse::with_status(201)
@@ -2202,11 +2195,9 @@ pub async fn handle_ue_policy_create(request: &SbiRequest) -> SbiResponse {
         .unwrap_or_else(|_| SbiResponse::with_status(201))
 }
 
-/// Extract the source PLMN (mcc, mnc) for the D.6.2 sublist from the
-/// PolicyAssociationRequest (`servingPlmn`, else `guami.plmnId`). `None` when
-/// neither is present (#1261 review): the PLMN goes into the UE policy section
-/// the UE installs (TS 24.501 D.6.2), so a made-up one is not used.
-fn ue_policy_source_plmn(data: &serde_json::Value) -> Option<(String, String)> {
+/// The PLMN the UE is registered in: `servingPlmn` of the policy association request,
+/// else `guami.plmnId`.
+fn ue_policy_serving_plmn(data: &serde_json::Value) -> Option<(String, String)> {
     for ptr in ["/servingPlmn", "/guami/plmnId"] {
         if let Some(plmn) = data.pointer(ptr) {
             if let (Some(mcc), Some(mnc)) = (
@@ -2239,17 +2230,20 @@ fn spawn_ue_policy_redelivery(pol_asso_id: &str, supi: &str, data: &serde_json::
 }
 
 fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Value) {
-    // An update that omits both members keeps the PLMN the association has.
-    let plmn = ue_policy_source_plmn(data)
-        .or_else(|| ue_policy::ue_policy_find(pol_asso_id).and_then(|a| a.plmn));
+    // #2855: the sections are the home network's, wherever the UE is. An
+    // association keeps the PLMN it has: its sections are at the UE under it.
+    let plmn = ue_policy::ue_policy_find(pol_asso_id)
+        .and_then(|a| a.plmn)
+        .or_else(|| crate::home_plmn::of(supi, ue_policy_serving_plmn(data)));
     let Some((mcc, mnc)) = plmn else {
         log::warn!(
-            "[{pol_asso_id}] UE policy: the request names no serving PLMN (servingPlmn or \
-             guami), so no UE policy section can be built (TS 24.501 D.6.2); not delivering"
+            "[{pol_asso_id}] UE policy: neither the SUPI nor the request (servingPlmn, guami) \
+             names a PLMN, so no UE policy section can be built (TS 24.501 D.6.2); not \
+             delivering"
         );
         ue_policy::ue_policy_update_delivery_state(
             pol_asso_id,
-            ue_policy::DeliveryState::Failed("no serving PLMN to build the section for".into()),
+            ue_policy::DeliveryState::Failed("no PLMN to build the section for".into()),
         );
         return;
     };
@@ -2263,13 +2257,15 @@ fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Va
     // readable the moment the 201 returns (and cancel-on-delete still applies:
     // ue_policy_set_delivery is a no-op once the association is removed).
     let default_rules = ue_policy::default_wire_rules();
-    ue_policy::ue_policy_set_delivery(
+    let Some(started) = ue_policy::ue_policy_set_delivery(
         pol_asso_id,
         pti,
         upsc,
         Some((mcc.clone(), mnc.clone())),
         default_rules.clone(),
-    );
+    ) else {
+        return;
+    };
 
     let supi = supi.to_string();
     let id = pol_asso_id.to_string();
@@ -2280,16 +2276,36 @@ fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Va
         // malformed doc (fail-closed — never a half-parsed provisioned set).
         // #1597: a failed UDR read delivers nothing, rather than the static
         // default in place of what the operator provisioned; the UE keeps the
-        // policy it has.
-        let udr_doc = match sbi_path::pcf_udr_ue_policy_set(&supi).await {
-            Ok(doc) => doc,
-            Err(e) => {
-                log::warn!(
-                    "[{supi}] UE policy delivery for {id}: the UDR read failed ({e}); \
-                     nothing is delivered"
-                );
+        // policy it has. #2860: it is read again, a bounded number of times, since
+        // nothing else starts this delivery again.
+        let mut delays = ue_policy::retry_delays(ue_policy::t3501_duration()).into_iter();
+        let udr_doc = loop {
+            let read = sbi_path::pcf_udr_ue_policy_set(&supi).await;
+            // A newer delivery reads the UDR itself.
+            if !ue_policy::ue_policy_delivery_is_current(&id, started) {
                 return;
             }
+            let error = match read {
+                Ok(doc) => break doc,
+                Err(e) => e,
+            };
+            let Some(delay) = delays.next() else {
+                log::warn!(
+                    "[{supi}] UE policy delivery for {id}: the UDR read failed ({error}) for \
+                     the last time; nothing is delivered and the delivery is Failed"
+                );
+                ue_policy::ue_policy_update_delivery_state(
+                    &id,
+                    ue_policy::DeliveryState::Failed(format!("UDR read: {error}")),
+                );
+                return;
+            };
+            log::warn!(
+                "[{supi}] UE policy delivery for {id}: the UDR read failed ({error}); \
+                 nothing is delivered, next attempt in {} s",
+                delay.as_secs()
+            );
+            tokio::time::sleep(delay).await;
         };
         let rules = ue_policy::resolve_ursp_rules(udr_doc.as_ref());
         // E3: provision the resolved rules into the per-SUPI UE-policy context
@@ -2307,11 +2323,6 @@ fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Va
             return;
         };
 
-        // #91: only the sections the UE does not already have. `installed` comes from
-        // the UE STATE INDICATION in `uePolReq` (or a later uplink one); empty means a
-        // full delivery, which is the pre-#91 behaviour and the correct one when the UE
-        // reported nothing.
-        let installed = ue_policy::installed_upscs_for_plmn(&id, &mcc, &mnc);
         deliver_ue_policy_rules(DeliveryJob {
             id,
             supi,
@@ -2321,7 +2332,6 @@ fn spawn_ue_policy_delivery(pol_asso_id: &str, supi: &str, data: &serde_json::Va
             mcc,
             mnc,
             rules,
-            installed,
         })
         .await;
     });
@@ -2339,11 +2349,10 @@ struct DeliveryJob {
     mcc: String,
     mnc: String,
     rules: Vec<ue_policy::UrspRule>,
-    installed: Vec<u16>,
 }
 
-/// Encode `rules` as a MANAGE UE POLICY COMMAND (only the sections not in
-/// `installed`), subscribe to the AMF's UPDP notifications, and transfer it over
+/// Encode `rules` as a MANAGE UE POLICY COMMAND (what the UE does not have yet, and
+/// what it has to delete, #2840), subscribe to the AMF's UPDP notifications, and transfer it over
 /// Namf N1N2 with T3501 running (TS 29.513 §5.6.1.2 steps 12-15). Shared by the
 /// consumer-driven delivery above and the PCF-initiated one (#1261).
 async fn deliver_ue_policy_rules(job: DeliveryJob) {
@@ -2356,7 +2365,6 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
         mcc,
         mnc,
         rules,
-        installed,
     } = job;
     // #1261 review: a newer delivery (a re-evaluation, an update) may have started
     // while this one read the UDR. Its command is the one to send.
@@ -2364,6 +2372,7 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
         log::info!("[{supi}] UE policy: delivery superseded before it was sent; dropped");
         return;
     }
+    let held = ue_policy::ue_policy_held_sections(&id, &mcc, &mnc);
     let built = ue_policy::build_manage_ue_policy_delta(
         pti,
         upsc,
@@ -2371,18 +2380,19 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
         &mnc,
         &rules,
         ue_policy::MAX_UE_POLICY_PART_CONTENTS,
-        &installed,
+        &held,
     );
-    let (pdu, delivered_upscs) = match built {
+    let (pdu, command) = match built {
         Ok(Some(v)) => v,
-        // Every section is already installed at the UE, so the delta is empty and
+        // The UE has every section with these contents, so the delta is empty and
         // there is nothing to send. Marked Delivered rather than left Pending: the
         // UE HAS the policy, and leaving it Pending would fail the association on
         // T3501 for a delivery that was correctly not made.
         Ok(None) => {
             log::info!(
-                "[{supi}] UE policy: the UE already has every section {installed:?}; \
-                 nothing to deliver"
+                "[{supi}] UE policy: the UE already has every section with its contents \
+                 ({:?}); nothing to deliver",
+                held.keys().collect::<Vec<_>>()
             );
             ue_policy::ue_policy_update_delivery_state(&id, ue_policy::DeliveryState::Delivered);
             return;
@@ -2396,7 +2406,7 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
             return;
         }
     };
-    ue_policy::ue_policy_set_delivered_upscs(&id, delivered_upscs);
+    ue_policy::ue_policy_set_command(&id, command);
 
     // Wave-6 E6: SUBSCRIBE to the AMF's uplink UE-policy notifications
     // BEFORE the transfer (TS 29.525 §4.2.2.2 subscribe→transfer→notify
@@ -2422,6 +2432,7 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
         );
     }
 
+    ue_policy::ue_policy_set_in_flight(&id, &supi, &pdu);
     match sbi_path::pcf_deliver_ue_policy(&id, &supi, &pdu).await {
         Ok(()) => {
             // 200/202 only means the AMF accepted the downlink — the
@@ -2431,28 +2442,39 @@ async fn deliver_ue_policy_rules(job: DeliveryJob) {
                 "[{supi}] UE policy: MANAGE UE POLICY COMMAND sent (N1N2 accepted), \
                  awaiting COMPLETE"
             );
-            // Wave-6 E6: start T3501. On expiry with the association still
-            // Pending, retransmit the SAME command once (same PTI), then
-            // Failed (TS 24.501 D.2.1.5). A COMPLETE/REJECT (or a delete)
-            // stops the loop.
-            let dur = ue_policy::t3501_duration();
-            let supi_retx = supi.clone();
-            let pdu_retx = pdu.clone();
-            let id_retx = id.clone();
-            ue_policy::run_t3501(&id, generation, dur, move || {
-                let supi = supi_retx.clone();
-                let pdu = pdu_retx.clone();
-                let id = id_retx.clone();
-                async move {
-                    if let Err(e) = sbi_path::pcf_deliver_ue_policy(&id, &supi, &pdu).await {
-                        log::warn!("[{supi}] UE policy: T3501 retransmission failed ({e})");
-                    }
-                }
-            })
-            .await;
+            spawn_t3501(&id, &supi, generation, pdu);
         }
-        Err(e) => handle_ue_policy_delivery_failure(&id, &supi, pdu.clone(), e).await,
+        // The failure of a superseded command says nothing about the newer one.
+        Err(_) if !ue_policy::ue_policy_delivery_is_current(&id, generation) => {}
+        Err(e) => handle_ue_policy_delivery_failure(&id, &supi, pdu, e).await,
     }
+}
+
+/// Start T3501 for the command of delivery `generation`, which the AMF has accepted
+/// (Wave-6 E6, TS 24.501 §D.2.1.2 e). On expiry with the association still Pending
+/// the SAME command (same PTI) is sent again, then the delivery fails (§D.2.1.5). A
+/// COMPLETE/REJECT, a newer delivery, a UE found away or a delete stops the loop.
+fn spawn_t3501(pol_asso_id: &str, supi: &str, generation: u64, pdu: Vec<u8>) {
+    let (id, supi) = (pol_asso_id.to_string(), supi.to_string());
+    tokio::spawn(async move {
+        let resend = || {
+            let (id, supi, pdu) = (id.clone(), supi.clone(), pdu.clone());
+            async move {
+                let Err(e) = sbi_path::pcf_deliver_ue_policy(&id, &supi, &pdu).await else {
+                    return;
+                };
+                if ue_policy::is_ue_unreachable_failure(&e)
+                    && ue_policy::ue_policy_delivery_is_current(&id, generation)
+                {
+                    // #2861: the UE has gone away meanwhile. Parking stops this timer.
+                    handle_ue_policy_delivery_failure(&id, &supi, pdu, e).await;
+                } else {
+                    log::warn!("[{supi}] UE policy: T3501 retransmission failed ({e})");
+                }
+            }
+        };
+        ue_policy::run_t3501(&id, generation, ue_policy::t3501_duration(), resend).await;
+    });
 }
 
 /// Decide what a failed UE-policy delivery means, and act on it (#92).
@@ -2508,19 +2530,30 @@ pub async fn handle_ue_policy_delivery_failure(
 ///    PCF. Without it nothing wakes the retry: the AMF's synchronous 504 is the last
 ///    word it says unless asked for more.
 ///
-/// Best-effort on the subscription: if the AMF refuses it, or there is no AMF, the
-/// delivery stays parked and the blind T3501 timer is still the backstop. Degraded,
-/// not broken — and the log says which.
+/// Without the subscription (the AMF refuses it, or there is none) nothing reports the
+/// UE's return, so the command is tried again on a timer, a bounded number of times
+/// (#2860). The subscription an earlier delivery made still stands.
 async fn arm_ue_policy_reachability_retry(pol_asso_id: &str, supi: &str, pdu: Vec<u8>) {
-    ue_policy::ue_policy_park_pending_delivery(pol_asso_id, supi, pdu);
+    let Some(generation) = ue_policy::ue_policy_park_pending_delivery(pol_asso_id, supi, pdu)
+    else {
+        return;
+    };
+    let subscribed = ue_policy::ue_policy_find(pol_asso_id)
+        .is_some_and(|a| a.connectivity_subscription_id.is_some());
+    if !subscribed && !subscribe_to_ue_return(pol_asso_id, supi).await {
+        spawn_timed_ue_policy_retry(pol_asso_id, supi, generation);
+    }
+}
 
+/// Subscribe to the UE's CONNECTIVITY_STATE_REPORT at the serving AMF for a parked
+/// delivery. Returns whether the AMF took it.
+async fn subscribe_to_ue_return(pol_asso_id: &str, supi: &str) -> bool {
     let Some(callback_uri) = ue_policy_connectivity_callback_uri(pol_asso_id) else {
         log::warn!(
             "[{supi}] UE policy: no PCF self-identity; cannot subscribe to \
-             CONNECTIVITY_STATE_REPORT. The delivery is parked and only the blind T3501 \
-             timer will retry it."
+             CONNECTIVITY_STATE_REPORT. The parked delivery is retried on a timer."
         );
-        return;
+        return false;
     };
     match sbi_path::pcf_subscribe_amf_connectivity_state(pol_asso_id, supi, &callback_uri).await {
         Ok(Some(sub_id)) => {
@@ -2529,42 +2562,88 @@ async fn arm_ue_policy_reachability_retry(pol_asso_id: &str, supi: &str, pdu: Ve
                 "[{supi}] UE policy: CONNECTIVITY_STATE_REPORT subscription created at the \
                  serving AMF (sub={sub_id}); delivery will be retried on return to CM-CONNECTED"
             );
+            return true;
         }
         Ok(None) => log::warn!(
             "[{supi}] UE policy: no AMF reachable to subscribe CONNECTIVITY_STATE_REPORT; \
-             the parked delivery relies on the blind T3501 timer"
+             the parked delivery is retried on a timer"
         ),
         Err(e) => log::warn!(
             "[{supi}] UE policy: CONNECTIVITY_STATE_REPORT subscribe failed ({e}); the parked \
-             delivery relies on the blind T3501 timer"
+             delivery is retried on a timer"
         ),
     }
+    false
+}
+
+/// Retry the delivery parked as `generation` after each of
+/// [`ue_policy::retry_delays`], until the AMF takes it; the last failure fails the
+/// delivery (#2860). Ends when something else has concluded or replaced it.
+fn spawn_timed_ue_policy_retry(pol_asso_id: &str, supi: &str, mut generation: u64) {
+    let (id, supi) = (pol_asso_id.to_string(), supi.to_string());
+    tokio::spawn(async move {
+        for delay in ue_policy::retry_delays(ue_policy::t3501_duration()) {
+            tokio::time::sleep(delay).await;
+            if !ue_policy::ue_policy_delivery_is_current(&id, generation) {
+                return;
+            }
+            match retry_parked_ue_policy_delivery(&id, "the retry timer expired").await {
+                ParkedRetry::Parked(again) => generation = again,
+                ParkedRetry::Sent | ParkedRetry::Ended => return,
+            }
+        }
+        log::warn!(
+            "[{supi}] UE policy: the UE stayed away and nothing reports its return; the \
+             delivery of {id} is Failed"
+        );
+        ue_policy::ue_policy_update_delivery_state(
+            &id,
+            ue_policy::DeliveryState::Failed("the UE could not be reached".into()),
+        );
+    });
+}
+
+/// What became of a parked delivery that was tried again.
+enum ParkedRetry {
+    /// The AMF took it; T3501 runs.
+    Sent,
+    /// The UE is still away: parked again, as this delivery generation.
+    Parked(u64),
+    /// Nothing was parked, or it failed for good.
+    Ended,
 }
 
 /// Retry a parked UE-policy delivery because the UE became reachable again (#92).
 ///
-/// Shared by the two wake-up sources — the AMF's `CONNECTIVITY_STATE_REPORT`
-/// notification and its `N1N2MsgTxfrFailureNotification` — so a retry means the same
-/// thing whichever arrived. Returns whether a delivery was actually retried, which
-/// is what the callback routes assert on: a wake-up for an association with nothing
-/// parked is a no-op, not an error (the delivery may have concluded between the
-/// AMF's notification and its arrival here).
-async fn retry_parked_ue_policy_delivery(pol_asso_id: &str, why: &str) -> bool {
-    let Some((supi, pdu)) = ue_policy::ue_policy_take_pending_delivery(pol_asso_id) else {
+/// Shared by the AMF's `CONNECTIVITY_STATE_REPORT` notification and the retry timer.
+/// A wake-up for an association with nothing parked is a no-op, not an error (the
+/// delivery may have concluded between the AMF's notification and its arrival here).
+async fn retry_parked_ue_policy_delivery(pol_asso_id: &str, why: &str) -> ParkedRetry {
+    let Some((supi, pdu, generation)) = ue_policy::ue_policy_take_pending_delivery(pol_asso_id)
+    else {
         log::debug!(
             "[{pol_asso_id}] UE policy: {why}, but no parked delivery for this association \
              (already retried, concluded, or deleted)"
         );
-        return false;
+        return ParkedRetry::Ended;
     };
+    if !ue_policy::ue_policy_delivery_is_current(pol_asso_id, generation) {
+        return ParkedRetry::Ended;
+    }
     log::info!("[{pol_asso_id}] UE policy: {why}; retrying the parked MANAGE UE POLICY COMMAND");
+    ue_policy::ue_policy_set_in_flight(pol_asso_id, &supi, &pdu);
     match sbi_path::pcf_deliver_ue_policy(pol_asso_id, &supi, &pdu).await {
         Ok(()) => {
             log::info!(
                 "[{supi}] UE policy: retried delivery accepted by the serving AMF, awaiting \
                  MANAGE UE POLICY COMPLETE"
             );
-            true
+            // #2860: T3501 for each command sent, this one too.
+            spawn_t3501(pol_asso_id, &supi, generation, pdu);
+            ParkedRetry::Sent
+        }
+        Err(_) if !ue_policy::ue_policy_delivery_is_current(pol_asso_id, generation) => {
+            ParkedRetry::Ended
         }
         Err(e) => {
             // Still unreachable: re-park rather than fail. The UE went back to idle
@@ -2575,15 +2654,16 @@ async fn retry_parked_ue_policy_delivery(pol_asso_id: &str, why: &str) -> bool {
                     "[{supi}] UE policy: the UE was idle again by the time the retry ran ({e}); \
                      re-parking the delivery"
                 );
-                ue_policy::ue_policy_park_pending_delivery(pol_asso_id, &supi, pdu);
+                ue_policy::ue_policy_park_pending_delivery(pol_asso_id, &supi, pdu)
+                    .map_or(ParkedRetry::Ended, ParkedRetry::Parked)
             } else {
                 log::warn!("[{supi}] UE policy: retried delivery failed terminally ({e})");
                 ue_policy::ue_policy_update_delivery_state(
                     pol_asso_id,
                     ue_policy::DeliveryState::Failed(e),
                 );
+                ParkedRetry::Ended
             }
-            false
         }
     }
 }
@@ -2625,7 +2705,7 @@ pub async fn handle_ue_policy_get(pol_asso_id: &str, request: &SbiRequest) -> Sb
         Some(a) => SbiResponse::with_status(200)
             .with_json_body(&serde_json::json!({
                 "suppFeat": a.supp_feat,
-                "triggers": ["UE_POLICY"],
+                "triggers": a.triggers,
                 "request": { "notificationUri": a.notification_uri, "supi": a.supi, "suppFeat": a.supp_feat },
             }))
             .unwrap_or_else(|_| SbiResponse::with_status(200)),
@@ -2660,17 +2740,9 @@ pub async fn handle_ue_policy_delete(pol_asso_id: &str, request: &SbiRequest) ->
         // `ue_policy_store`.
         ue_policy::ue_policy_drop_parked_delivery(pol_asso_id);
         if let Some(a) = assoc {
-            // #92: the terminate notification (TS 29.525 §4.2.4). Sent BEFORE the
-            // unsubscribes and from the values captured above, because the association
-            // is already gone from the store. §4.2.4 models termination as the PCF
-            // asking the consumer to release the association; the pre-#92 behaviour —
-            // the PCF silently forgetting its own state — is why an AMF could hold an
-            // association whose every later update got a bare 404.
-            sbi_path::pcf_send_ue_policy_terminate_notify(
-                pol_asso_id,
-                &a.notification_uri,
-                &a.triggers,
-            );
+            // #2859: no TerminationNotification. The consumer ends the association
+            // itself; the PCF sends one when it asks for the end (TS 29.525 §4.2.4.3).
+            //
             // Both unsubscribes need the serving AMF, and the store can no longer
             // supply it, so the captured values are threaded through.
             let guami = a.guami.clone();
@@ -2832,8 +2904,10 @@ pub async fn handle_ue_policy_connectivity_notify(
 /// The AMF sends it for a transfer it accepted (202, the UE paged) and then failed
 /// to deliver (TS 29.518 §5.2.2.3.2), with an N1N2MessageTransferCause such as
 /// UE_NOT_RESPONDING; a transfer refused 504 gets no notification (amfd #1704).
-/// It parks nothing new: the parked delivery is left in place and logged rather
-/// than retried immediately, which would just fail again.
+///
+/// #2861: when the UE could not be reached, T3501 stops and the command waits for the
+/// UE's return, as after a `504` (TS 24.501 §D.2.1.4). For another cause T3501 goes
+/// on and sends the command again.
 ///
 /// Always 204: a consumer callback acknowledges receipt.
 pub async fn handle_ue_policy_n1n2_failure_notify(
@@ -2847,11 +2921,13 @@ pub async fn handle_ue_policy_n1n2_failure_notify(
         .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
         .and_then(|v| v.get("cause").and_then(|c| c.as_str()).map(str::to_string))
         .unwrap_or_else(|| "<none>".to_string());
-    log::info!(
-        "[{pol_asso_id}] UE policy: N1N2MsgTxfrFailureNotification cause={cause}; parked \
-         delivery retained={}",
-        ue_policy::ue_policy_has_parked_delivery(pol_asso_id)
-    );
+    let away = ue_policy::is_ue_unreachable_cause(&cause);
+    log::info!("[{pol_asso_id}] UE policy: N1N2MsgTxfrFailureNotification cause={cause}");
+    if away {
+        if let Some((supi, pdu)) = ue_policy::ue_policy_take_in_flight(pol_asso_id) {
+            arm_ue_policy_reachability_retry(pol_asso_id, &supi, pdu).await;
+        }
+    }
     SbiResponse::with_status(204)
 }
 
@@ -3052,7 +3128,7 @@ pub async fn handle_ue_policy_update(pol_asso_id: &str, request: &SbiRequest) ->
     // `uePolReq` (§5.6.2.4, `Bytes`): a fresh UE STATE INDICATION, so the UE's
     // installed-UPSI baseline moves and the next delivery is a delta against the NEW
     // baseline.
-    let mut reported = 0usize;
+    let mut reported = None;
     if let Some(ue_pol_req) = data.get("uePolReq").and_then(|v| v.as_str()) {
         reported = ue_policy::ingest_ue_policy_request(pol_asso_id, ue_pol_req);
     }
@@ -3079,29 +3155,31 @@ pub async fn handle_ue_policy_update(pol_asso_id: &str, request: &SbiRequest) ->
         }
     }
 
-    // `triggers`: which of the PCF's request triggers the consumer now observes. Stored
-    // so the association reports what it was last told rather than a constant.
-    let mut triggers: Vec<String> = data
-        .get("triggers")
-        .and_then(|t| t.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    if triggers.is_empty() {
-        triggers = vec!["UE_POLICY".to_string()];
+    if let Some(new) = relocated_to {
+        ue_policy::ue_policy_set_owner(pol_asso_id, Some(new));
     }
-    ue_policy::ue_policy_set_triggers(pol_asso_id, triggers.clone());
 
-    // Re-evaluate and re-deliver. TS 29.525 §4.2.3.1 makes an update a trigger for
-    // (re)delivery of UE policy, and the `UE_POLICY` trigger names exactly that. It is
-    // driven by the trigger the consumer sent, or by a fresh `uePolReq` -- an update
-    // that changes only a notification URI must NOT re-push policy to the UE.
-    let redeliver = triggers.iter().any(|t| t == "UE_POLICY") || reported > 0;
+    // `triggers`: what the consumer observed, not what the PCF subscribes to (#2858).
+    let observed = |trigger: &str| {
+        data.get("triggers")
+            .and_then(|t| t.as_array())
+            .is_some_and(|a| a.iter().any(|t| t == trigger))
+    };
+    // #2859: the AMF asks the PCF to end the association, which the PCF does by asking
+    // the AMF to delete it (TS 29.525 §4.2.3.1, §4.2.4.3).
+    let end_requested = observed("REQ_UE_POL_ASS_TERM")
+        && negotiated_feature_bits(Some(&existing.supp_feat), UE_POLICY_FEATURE_UE_POL_ASS_CH) != 0;
+
+    // Re-evaluate and re-deliver for a fresh `uePolReq`, or for `UE_POLICY` alone. Not
+    // for `UE_POLICY` with a delivery's result or its transfer failure, which it
+    // announces as well (§5.6.2.4): a refused policy would be sent and refused again.
+    // Nor for any other member (#2857): an AMF that takes a UE over sends its own
+    // identity only.
+    let has = |member: &str| data.get(member).is_some_and(|v| !v.is_null());
+    let redeliver = reported.is_some()
+        || (observed("UE_POLICY") && !has("uePolDelResult") && !has("uePolTransFailNotif"));
     let mut redelivered = false;
-    if redeliver && ue_policy::delivery_enabled() {
+    if redeliver && !end_requested && ue_policy::delivery_enabled() {
         // A fresh PTI, because this is a NEW UE-policy delivery procedure and reusing
         // the old one would make the UE's answer indistinguishable from an answer to
         // the previous command (D.1.2/D.2.1.6).
@@ -3109,40 +3187,32 @@ pub async fn handle_ue_policy_update(pol_asso_id: &str, request: &SbiRequest) ->
         redelivered = true;
     }
 
-    // #92: NOTIFY the consumer (TS 29.525 §4.2.4: POST {notificationUri}/update with
-    // a PolicyUpdate). #91 made this handler apply the update; it still told the AMF
-    // nothing, so a PCF-initiated policy change was acknowledged with a 200 and then
-    // invisible. Sent AFTER every member has been applied, so the notification
-    // describes the association's post-update state, and after the re-delivery is
-    // spawned, so the two are not ordered against each other by accident. Fired
-    // unconditionally rather than only on a "significant" change: §4.2.4 does not
-    // define significance, and a consumer that can be told less than every update is
-    // a consumer that has to poll.
-    if let Some(new) = relocated_to {
-        ue_policy::ue_policy_set_owner(pol_asso_id, Some(new));
-    }
-    let notified = sbi_path::pcf_send_ue_policy_update_notify(pol_asso_id);
-    if !notified {
-        log::warn!(
-            "[{pol_asso_id}] UE policy update: applied, but the consumer could not be \
-             notified (no notificationUri, or no runtime to deliver on). The consumer will \
-             not learn of this change from us."
+    // #2859: no UpdateNotify. This is the consumer's own update, and the 200 below is
+    // its answer; §4.2.4.2 is for a change the PCF makes on its own.
+    let Some(assoc) = ue_policy::ue_policy_find(pol_asso_id) else {
+        return send_not_found(
+            &format!("UE Policy {pol_asso_id} not found"),
+            Some("POLICY_NOT_FOUND"),
+        );
+    };
+    if end_requested {
+        sbi_path::pcf_send_ue_policy_terminate_notify(
+            pol_asso_id,
+            &assoc.notification_uri,
+            "UE_SUBSCRIPTION",
         );
     }
 
     let resp = serde_json::json!({
         "resourceUri": sbi_path::pcf_resource_uri(&format!("/npcf-ue-policy-control/v1/policies/{pol_asso_id}")),
-        "triggers": triggers,
+        "triggers": assoc.triggers,
         // Non-3GPP diagnostics, deliberately additive: the spec body for a 200 here is
         // `PolicyUpdate`, whose members are all optional, and reporting what the update
         // DID is what makes it distinguishable from the canned 200 it replaced.
         "nextgcoreUpdateApplied": {
-            "reportedUpsis": reported,
+            "reportedUpsis": reported.unwrap_or(0),
             "redelivered": redelivered,
             "deliveryResult": delivery_outcome,
-            // #92: whether the §4.2.4 notification was dispatched, so a consumer driving
-            // the update can tell "applied and announced" from "applied only".
-            "notified": notified,
         },
     });
     SbiResponse::with_status(200)
@@ -4364,9 +4434,8 @@ async fn reevaluate_am_policy(udr: &sbi_path::DiscoveredEndpoint, ue_am: PcfUeAm
 /// sent (TS 29.525 §4.2.4.2: in the non-roaming case the AMF only enforces
 /// triggers). Returns whether a delivery was started.
 ///
-/// The UE's reported UPSIs are not used to skip sections here: the content of
-/// the section the UE holds is what changed, so it is replaced, under the same
-/// UPSC (TS 24.501 Annex D.6.2).
+/// A section whose contents changed is replaced under the same UPSC, and one the
+/// policy no longer has is deleted (TS 24.501 §D.2.1.2, #2840).
 async fn reevaluate_ue_policy(
     udr: &sbi_path::DiscoveredEndpoint,
     assoc: ue_policy::UePolicyAssociation,
@@ -4435,7 +4504,6 @@ async fn reevaluate_ue_policy(
         mcc,
         mnc,
         rules,
-        installed: Vec::new(),
     }));
     true
 }
@@ -6852,8 +6920,8 @@ mod tests {
         );
         assert_eq!(
             after.triggers,
-            vec!["PLMN_CH".to_string()],
-            "the triggers the consumer observes must be recorded, not hard-coded to UE_POLICY"
+            vec!["UE_POLICY".to_string()],
+            "#2858: a reported trigger does not change what the PCF subscribes to"
         );
         assert_eq!(
             after.reported_upsis,
@@ -6864,7 +6932,7 @@ mod tests {
         // And the response reports what it did, rather than a constant.
         let body: serde_json::Value =
             serde_json::from_str(resp.http.content.as_deref().expect("body")).expect("json");
-        assert_eq!(body["triggers"], serde_json::json!(["PLMN_CH"]));
+        assert_eq!(body["triggers"], serde_json::json!(["UE_POLICY"]));
         assert_eq!(body["nextgcoreUpdateApplied"]["reportedUpsis"], 1);
 
         // A 404 must still be a 404, and must not have applied anything.
@@ -8098,8 +8166,8 @@ mod tests {
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context / NRF URI
     async fn a_ue_policy_create_naming_no_plmn_delivers_nothing() {
         // #1261 review: the PLMN goes into the section the UE installs (TS 24.501
-        // D.6.2). With neither servingPlmn nor guami there is none to use, and the
-        // test PLMN 001-01 is no longer made up for it.
+        // D.6.2). A SUPI that names none, with neither servingPlmn nor guami, leaves
+        // none to use, and the test PLMN 001-01 is no longer made up for it.
         let _guard = crate::test_support::CONTEXT_GUARD
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -8110,7 +8178,7 @@ mod tests {
             "/npcf-ue-policy-control/v1/policies",
             Some(serde_json::json!({
                 "notificationUri": "http://127.0.0.1:9/namf-callback/v1/ue-policy/1",
-                "supi": "imsi-001010000012611",
+                "supi": "nai-12611@factory.example",
                 "suppFeat": "0"
             })),
         ))
@@ -10397,8 +10465,7 @@ mod tests {
                 // #1580: the AMF's UDM values, so the answer carries the authorised ones.
                 "rfsp": 1,
                 "servAreaRes": { "restrictionType": "ALLOWED_AREAS", "areas": [] },
-                "ueAmbr": { "uplink": "1 Gbps", "downlink": "2 Gbps" },
-                "triggers": ["LOC_CH"]
+                "ueAmbr": { "uplink": "500 Mbps", "downlink": "2 Gbps" }
             })),
         ))
         .await;
@@ -10411,7 +10478,7 @@ mod tests {
         assert_eq!(body["servAreaRes"]["restrictionType"], "ALLOWED_AREAS");
         assert_eq!(body["ueAmbr"]["uplink"], "1 Gbps");
         assert_eq!(body["suppFeat"], "4");
-        assert_eq!(body["triggers"], serde_json::json!(["LOC_CH"]));
+        assert_eq!(body["triggers"], serde_json::json!(["UE_AMBR_CH"]));
 
         // The GET representation must agree with the create one -- it used to
         // answer {polAssoId, supi, triggers: []} with no suppFeat at all.
@@ -10428,7 +10495,7 @@ mod tests {
         assert_eq!(got["rfsp"], 7);
         assert_eq!(got["servAreaRes"]["restrictionType"], "ALLOWED_AREAS");
         assert_eq!(got["ueAmbr"]["uplink"], "1 Gbps");
-        assert_eq!(got["triggers"], serde_json::json!(["LOC_CH"]));
+        assert_eq!(got["triggers"], serde_json::json!(["UE_AMBR_CH"]));
 
         udr.stop().await.ok();
     }
@@ -10599,8 +10666,7 @@ mod tests {
                 "suppFeat": "4",
                 // #1580: the AMF's UDM RFSP, so the answer carries the authorised one.
                 "rfsp": 1,
-                "ueAmbr": { "uplink": "500 Mbps", "downlink": "500 Mbps" },
-                "triggers": ["LOC_CH"]
+                "ueAmbr": { "uplink": "500 Mbps", "downlink": "500 Mbps" }
             })),
         ))
         .await;
@@ -10638,7 +10704,7 @@ mod tests {
         for body in [&created, &got] {
             assert_eq!(body["rfsp"], 5, "the UDR's policy is provisioned: {body}");
             assert!(body.get("ueAmbr").is_none(), "no invented UE-AMBR: {body}");
-            assert_eq!(body["triggers"], serde_json::json!(["LOC_CH"]), "{body}");
+            assert!(body.get("triggers").is_none(), "{body}");
         }
     }
 
@@ -10755,7 +10821,6 @@ mod tests {
             "supi": supi,
             "notificationUri": "http://127.0.0.1:9/namf-callback/v1/am-policy/1524",
             "suppFeat": supp_feat,
-            "triggers": ["LOC_CH", "UE_AMBR_CH"],
             // #1580: the AMF's UDM RFSP, so the answer carries the authorised one.
             "rfsp": 1
         });
@@ -10808,7 +10873,7 @@ mod tests {
             );
             assert_eq!(
                 body["triggers"],
-                serde_json::json!(["LOC_CH", "UE_AMBR_CH"]),
+                serde_json::json!(["UE_AMBR_CH"]),
                 "{body}"
             );
         }
@@ -10837,9 +10902,8 @@ mod tests {
                     body["rfsp"], 5,
                     "{supp_feat:?}: the policy is provisioned: {body}"
                 );
-                assert_eq!(
-                    body["triggers"],
-                    serde_json::json!(["LOC_CH"]),
+                assert!(
+                    body.get("triggers").is_none(),
                     "{supp_feat:?}: no UE_AMBR_CH: {body}"
                 );
                 assert!(body.get("ueAmbr").is_none(), "{supp_feat:?}: {body}");
@@ -10863,7 +10927,7 @@ mod tests {
         for body in [&created, &got] {
             assert_eq!(body["suppFeat"], "4", "{body}");
             assert_eq!(body["rfsp"], 5, "{body}");
-            assert_eq!(body["triggers"], serde_json::json!(["LOC_CH"]), "{body}");
+            assert!(body.get("triggers").is_none(), "{body}");
             assert!(body.get("ueAmbr").is_none(), "{body}");
         }
     }
@@ -11164,7 +11228,8 @@ mod tests {
             Some(serde_json::json!({
                 "supi": "imsi-001010000000892",
                 "notificationUri": notif_uri,
-                "suppFeat": "0"
+                "suppFeat": "4",
+                "ueAmbr": { "uplink": "500 Mbps", "downlink": "500 Mbps" }
             })),
         ))
         .await;
@@ -11173,7 +11238,7 @@ mod tests {
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
         let pol_id = body["polAssoId"].as_str().unwrap().to_string();
 
-        // The update asks for new triggers and a new GUAMI.
+        // The update reports two observed triggers and a new GUAMI.
         let resp = pcf_sbi_request_handler(make_request(
             "POST",
             &format!("/npcf-am-policy-control/v1/policies/{pol_id}/update"),
@@ -11199,8 +11264,8 @@ mod tests {
         );
         assert_eq!(
             update["triggers"],
-            serde_json::json!(["LOC_CH", "PRA_CH"]),
-            "the requested triggers must be applied and reflected: {update}"
+            serde_json::json!(["UE_AMBR_CH"]),
+            "#2858: the triggers the PCF subscribes to, not the reported ones: {update}"
         );
         assert!(
             update.get("polAssoId").is_none(),
@@ -11217,7 +11282,7 @@ mod tests {
         .await;
         let got: serde_json::Value =
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        assert_eq!(got["triggers"], serde_json::json!(["LOC_CH", "PRA_CH"]));
+        assert_eq!(got["triggers"], serde_json::json!(["UE_AMBR_CH"]));
 
         // #1247: no UpdateNotify for the AMF's own update. Absence needs a bounded
         // wait, well above a loopback POST's latency.
