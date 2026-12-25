@@ -5,7 +5,9 @@ use super::tests::{bearer_sub, signing_key};
 use super::*;
 use nextgcore_sbi::server::SbiServerConfig;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::sync::Mutex;
+use tokio::sync::oneshot;
 
 const API: &str = "eees-uelocation";
 const CB: &str = "http://eas-3044.example/location";
@@ -19,6 +21,8 @@ struct NefState {
     refuse: Option<u16>,
     /// Reported at once, before the 201.
     location: Option<Value>,
+    /// The next answers wait for these.
+    held: VecDeque<oneshot::Receiver<()>>,
 }
 
 struct Stack {
@@ -70,11 +74,15 @@ async fn answer_as_nef(nef: Arc<Mutex<NefState>>, request: SbiRequest) -> SbiRes
     }
     assert!(path.ends_with(collection), "{path}");
     let asked: Value = serde_json::from_str(request.http.content.as_deref().unwrap()).unwrap();
-    let (n, refuse, location) = {
+    let (n, refuse, location, wait) = {
         let mut nef = nef.lock().unwrap();
         nef.created.push(asked.clone());
-        (nef.created.len(), nef.refuse, nef.location.clone())
+        let wait = nef.held.pop_front();
+        (nef.created.len(), nef.refuse, nef.location.clone(), wait)
     };
+    if let Some(wait) = wait {
+        let _ = wait.await;
+    }
     if let Some(status) = refuse {
         return SbiResponse::with_status(status);
     }
@@ -437,5 +445,125 @@ fn the_nef_is_configured_3044() {
         "ees: {ue_location: {nef_uri: 'https://nef', nef: x}}",
     ] {
         assert!(read(bad).is_err(), "{bad}");
+    }
+}
+
+/// The report that ends the subscription comes before the 201 of the NEF: it is deleted there.
+#[test]
+fn a_subscription_that_ends_before_the_nef_answers_is_deleted_there_3044() {
+    let stack = Stack::new();
+    stack.nef.lock().unwrap().location = Some(cell("c1"));
+    let once = stack.subscribe(json!({"eventReq": {"notifMethod": "ONE_TIME"}}));
+    assert_eq!(stack.told(), ["c1"]);
+    assert_eq!(stack.call(EAS, "GET", &once, json!({})).0.status, 404);
+    assert_eq!(
+        stack.deleted(1),
+        ["/exposed/3gpp-monitoring-event/v1/ees/subscriptions/1"]
+    );
+}
+
+/// A renewal and a PATCH at the same time, answered in either order: the PATCH is kept.
+#[test]
+fn of_two_requests_at_once_the_later_one_is_kept_3044() {
+    for renewal_first in [true, false] {
+        let stack = Stack::new();
+        let id = stack.subscribe(json!({}));
+        ue_location::age_for_test(false);
+        let ((renewal, one), (patch, two)) = (oneshot::channel(), oneshot::channel());
+        stack.nef.lock().unwrap().held.extend([one, two]);
+        let asked = |nef: Arc<Mutex<NefState>>, n: usize| async move {
+            while nef.lock().unwrap().created.len() < n {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let sweep = stack.rt.spawn(ue_location::sweep());
+        stack.rt.block_on(asked(stack.nef.clone(), 2));
+        let nef = stack.nef.clone();
+        let sweep = stack.rt.spawn(async move {
+            asked(nef, 3).await;
+            if renewal_first {
+                renewal.send(()).unwrap();
+                sweep.await.unwrap();
+                patch.send(()).unwrap();
+                return None;
+            }
+            patch.send(()).unwrap();
+            Some((renewal, sweep))
+        });
+        let (answer, _) = stack.call(EAS, "PATCH", &id, json!({"locGran": "TA_RA"}));
+        assert_eq!(answer.status, 200);
+        stack.rt.block_on(async {
+            if let Some((renewal, sweep)) = sweep.await.unwrap() {
+                renewal.send(()).unwrap();
+                sweep.await.unwrap();
+            }
+        });
+        assert_eq!(stack.nef.lock().unwrap().created[2]["accuracy"], "TA_RA");
+        let mut deleted = stack.deleted(2);
+        deleted.sort();
+        let path = "/exposed/3gpp-monitoring-event/v1/ees/subscriptions";
+        assert_eq!(deleted, [format!("{path}/1"), format!("{path}/2")]);
+        assert_eq!(stack.report(&stack.token(1), cell("c1")), 401);
+        assert_eq!(stack.report(&stack.token(2), cell("c1")), 204);
+        assert_eq!(stack.told(), ["c1"]);
+    }
+}
+
+#[test]
+fn a_subscription_without_a_request_at_the_nef_gets_one_3044() {
+    let stack = Stack::new();
+    stack.subscribe(json!({}));
+    stack.sweep();
+    assert_eq!(stack.nef.lock().unwrap().created.len(), 1, "not due");
+    ue_location::age_for_test(true);
+    stack.sweep();
+    assert_eq!(stack.nef.lock().unwrap().created.len(), 2);
+    assert_eq!(stack.report(&stack.token(1), cell("c1")), 204);
+    assert_eq!(stack.told(), ["c1"]);
+}
+
+/// What the NEF reported is not given out after the NEF ended or refused the monitoring.
+#[test]
+fn a_location_is_not_given_out_after_the_nef_ended_it_3044() {
+    let stack = Stack::new();
+    stack.subscribe(json!({}));
+    let fetch = || {
+        let (answer, body) = stack.call(EAS, "POST", "fetch", json!({"ueId": UE}));
+        (answer.status, body["ueLocation"]["cellId"].clone())
+    };
+    let refuse = |status| stack.nef.lock().unwrap().refuse = status;
+    let place = |n: usize, id: &str| {
+        assert_eq!(stack.report(&stack.token(n), cell(id)), 204);
+        assert_eq!(fetch(), (200, json!(id)));
+    };
+    place(0, "c1");
+    let ended = json!({"cancelInd": true});
+    assert_eq!(stack.rt.block_on(report(&stack.token(0), ended)), 204);
+    refuse(Some(403));
+    assert_eq!(fetch(), (403, Value::Null));
+    // A new request that has reported nothing yet does not bring the old location back.
+    refuse(None);
+    stack.sweep();
+    let renewed = stack.nef.lock().unwrap().created.len() - 1;
+    refuse(Some(403));
+    assert_eq!(fetch(), (403, Value::Null));
+    place(renewed, "c1");
+
+    // A renewal that is accepted keeps it, one that is refused does not.
+    refuse(None);
+    ue_location::age_for_test(false);
+    stack.sweep();
+    assert_eq!(fetch(), (200, json!("c1")));
+    for status in [403, 404] {
+        let last = stack.nef.lock().unwrap().created.len() - 1;
+        refuse(Some(status));
+        ue_location::age_for_test(false);
+        stack.sweep();
+        assert_eq!(fetch(), (status, Value::Null));
+        refuse(None);
+        stack.sweep();
+        assert!(stack.nef.lock().unwrap().created.len() > last + 2);
+        let last = stack.nef.lock().unwrap().created.len() - 1;
+        place(last, "c2");
     }
 }

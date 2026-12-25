@@ -15,7 +15,7 @@
 //! The NEF notifies at a path with a random token, one for each request at the NEF. Neither a
 //! token nor the ID of a UE is logged.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
@@ -190,14 +190,26 @@ enum For {
 /// A request at the NEF.
 struct Watch {
     of: For,
+    /// Later requests for a subscription have higher numbers, and the highest one counts.
+    number: u64,
     gpsi: String,
     accuracy: Option<String>,
     /// Its path at the NEF, once that has answered.
     at_nef: Option<String>,
     /// The last `LocationInfo` reported.
     last: Option<Value>,
+    /// Whether `last` may be given out: the NEF reported it, and has not ended or refused the
+    /// monitoring since. Otherwise it only tells whether the next report is a new place.
+    current: bool,
     renew_at: i64,
     ends_at: i64,
+}
+
+impl Watch {
+    /// Whether it is for the subscription `id`.
+    fn is_for(&self, id: &str) -> bool {
+        matches!(&self.of, For::Subscription(of) if of == id)
+    }
 }
 
 #[derive(Default)]
@@ -205,21 +217,23 @@ struct State {
     subscriptions: HashMap<String, Subscription>,
     /// By token.
     watches: HashMap<String, Watch>,
+    /// The highest [`Watch::number`] given.
+    numbers: u64,
 }
 
 impl State {
-    /// Forget the requests at the NEF for the subscription `id`, except `kept`; their paths.
-    fn drop_watches(&mut self, id: &str, kept: Option<&str>) -> Vec<String> {
-        let ours = |w: &Watch| matches!(&w.of, For::Subscription(of) if of == id);
+    /// Forget the requests at the NEF for the subscription `id` with a number below `below`;
+    /// their paths. [`Service::watch`] deletes one that the NEF has not answered yet.
+    fn drop_watches(&mut self, id: &str, below: u64) -> Vec<String> {
         let dropped = self
             .watches
-            .extract_if(|token, w| ours(w) && Some(token.as_str()) != kept);
+            .extract_if(|_, w| w.is_for(id) && w.number < below);
         dropped.filter_map(|(_, w)| w.at_nef).collect()
     }
 
     fn remove(&mut self, id: &str) -> Vec<String> {
         self.subscriptions.remove(id);
-        self.drop_watches(id, None)
+        self.drop_watches(id, u64::MAX)
     }
 }
 
@@ -302,8 +316,9 @@ impl Service {
     }
 
     /// Ask the NEF for the location that `watch` is for; its token. The watch is known before
-    /// the NEF is asked: the first report can come before the answer.
-    async fn watch(&self, watch: Watch) -> Result<String, NefFailure> {
+    /// the NEF is asked: the first report can come before the answer. When the watch was
+    /// dropped before the answer, the request is deleted at the NEF, and there is no token.
+    async fn watch(self: &Arc<Self>, watch: Watch) -> Result<Option<String>, NefFailure> {
         let (member, id) = t8_target(&watch.gpsi).ok_or(NefFailure::UnknownUe)?;
         let token = owner_binding::unguessable_id();
         let mut body = json!({
@@ -337,8 +352,10 @@ impl Service {
                 let at_nef = answer.http.get_header("location").map(|l| path_of(l));
                 if let Some(watch) = state().watches.get_mut(&token) {
                     watch.at_nef = at_nef;
+                    return Ok(Some(token));
                 }
-                return Ok(token);
+                self.unwatch_later(at_nef.into_iter().collect());
+                return Ok(None);
             }
             Ok(answer) => {
                 log::warn!("UE location: the NEF answered {}", answer.status);
@@ -427,6 +444,8 @@ pub fn on_notify(token: &str, request: &SbiRequest) -> SbiResponse {
         if let Some(watch) = state().watches.get_mut(token) {
             watch.renew_at = 0;
             watch.at_nef = None;
+            // The reason may be that the EES may not know the location any more.
+            watch.current = false;
         }
     }
     SbiResponse::with_status(204)
@@ -450,6 +469,7 @@ fn on_location(token: &str, location: &Value) {
         return;
     };
     let before = watch.last.replace(location.clone());
+    watch.current = true;
     let id = match &mut watch.of {
         For::Fetch(waiting) => {
             if let Some(waiting) = waiting.take() {
@@ -586,7 +606,7 @@ async fn fetch_with(
     let gpsi = served_ue(&Actor::of(request), None, given).ok_or_else(|| Box::new(not_served()))?;
     let gpsi = nameable(gpsi)?;
     let known = state().watches.values().find_map(|w| {
-        let current = matches!(w.of, For::Subscription(_)) && w.ends_at > now_epoch();
+        let current = matches!(w.of, For::Subscription(_)) && w.current && w.ends_at > now_epoch();
         (current && w.gpsi == gpsi && w.accuracy == accuracy).then(|| w.last.clone())?
     });
     let location = match known {
@@ -611,10 +631,12 @@ async fn one_report(
     let now = now_epoch();
     let watch = Watch {
         of: For::Fetch(Some(report)),
+        number: 0,
         gpsi,
         accuracy,
         at_nef: None,
         last: None,
+        current: false,
         renew_at: i64::MAX,
         ends_at: now + 60,
     };
@@ -622,7 +644,9 @@ async fn one_report(
         let token = service.watch(watch).await?;
         // The sender goes with the watch, which the sweep removes at its end.
         let location = reported.await.map_err(|_| NefFailure::Unavailable)?;
-        state().watches.remove(&token);
+        if let Some(token) = token {
+            state().watches.remove(&token);
+        }
         Ok(location)
     };
     tokio::time::timeout(FETCH_TIMEOUT, asked)
@@ -715,34 +739,60 @@ fn with_body(status: u16, body: &Value) -> SbiResponse {
         .unwrap_or_else(|_| SbiResponse::with_status(status))
 }
 
-/// Ask the NEF for the subscription `id`, and drop what was asked for it before.
+/// Ask the NEF for the subscription `id`, and drop what was asked for it before. Of two at the
+/// same time the later one is kept, whichever the NEF answers first: it has the accuracy that
+/// the EAS asked for last.
 async fn watch_for(service: &Arc<Service>, id: &str) -> Result<(), NefFailure> {
     let now = now_epoch();
     let watch = {
-        let held = state();
+        let mut held = state();
+        held.numbers += 1;
+        let number = held.numbers;
         let Some(subscription) = held.subscriptions.get(id) else {
             return Ok(());
         };
         let accuracy = subscription.accuracy().map(str::to_string);
-        let ours = |w: &&Watch| matches!(&w.of, For::Subscription(of) if of == id);
-        let before = held.watches.values().find(ours);
+        let before = held.watches.values().filter(|w| w.is_for(id));
         Watch {
             of: For::Subscription(id.to_string()),
+            number,
             gpsi: subscription.gpsi.clone(),
             // Another accuracy gives another description of the same place.
             last: before
+                .max_by_key(|w| w.number)
                 .filter(|w| w.accuracy == accuracy)
                 .and_then(|w| w.last.clone()),
             accuracy,
             at_nef: None,
+            current: false,
             renew_at: now + RENEW_AFTER,
             ends_at: now + NEF_LIFETIME,
         }
     };
-    let token = service.watch(watch).await?;
+    let (number, accuracy) = (watch.number, watch.accuracy.clone());
+    let asked = service.watch(watch).await;
     let mut held = state();
-    let live = held.subscriptions.contains_key(id);
-    let dropped = held.drop_watches(id, live.then_some(token.as_str()));
+    if let Err(NefFailure::Refused | NefFailure::UnknownUe) = asked {
+        for watch in held.watches.values_mut().filter(|w| w.is_for(id)) {
+            watch.current = false;
+        }
+    }
+    let Some(token) = asked? else {
+        return Ok(());
+    };
+    let dropped = if held.subscriptions.contains_key(id) {
+        // What the NEF still stands for goes on to be the location.
+        let current = held
+            .watches
+            .values()
+            .any(|w| w.is_for(id) && w.number < number && w.accuracy == accuracy && w.current);
+        if let Some(watch) = held.watches.get_mut(&token) {
+            watch.current |= current;
+        }
+        held.drop_watches(id, number)
+    } else {
+        held.remove(id)
+    };
     drop(held);
     service.unwatch_later(dropped);
     Ok(())
@@ -782,7 +832,8 @@ pub async fn subscribe(request: &SbiRequest) -> SbiResponse {
         tokio::spawn(async move {
             let made = watch_for(&service, &id).await;
             if made.is_err() {
-                state().remove(&id);
+                let dropped = state().remove(&id);
+                service.unwatch_later(dropped);
             }
             made
         })
@@ -908,12 +959,18 @@ pub async fn sweep() {
         let mut held = state();
         held.watches
             .retain(|_, w| matches!(w.of, For::Subscription(_)) || w.ends_at > now);
-        let due = held.watches.values().filter(|w| w.renew_at <= now);
-        due.filter_map(|w| match &w.of {
-            For::Subscription(id) => Some(((), id.clone())),
-            For::Fetch(_) => None,
-        })
-        .collect()
+        // One without a request that is good for longer: due for renewal, or lost.
+        let watches = held.watches.values().filter(|w| w.renew_at > now);
+        let good: HashSet<&String> = watches
+            .filter_map(|w| match &w.of {
+                For::Subscription(id) => Some(id),
+                For::Fetch(_) => None,
+            })
+            .collect();
+        let ids = held.subscriptions.keys();
+        ids.filter(|id| !good.contains(id))
+            .map(|id| ((), id.clone()))
+            .collect()
     };
     let renew = move |(), id: String, ()| {
         let service = service.clone();
@@ -947,4 +1004,12 @@ pub(crate) fn clear_for_test() {
     set_config(None);
     *SERVICE.write().unwrap_or_else(|e| e.into_inner()) = None;
     *state() = State::default();
+}
+
+/// Tests: every request at the NEF is due for renewal, or is lost.
+#[cfg(test)]
+pub(crate) fn age_for_test(lost: bool) {
+    let mut held = state();
+    held.watches.values_mut().for_each(|w| w.renew_at = 0);
+    held.watches.retain(|_, _| !lost);
 }
