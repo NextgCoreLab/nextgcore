@@ -305,11 +305,15 @@ async fn a_restored_ue_s_service_request_reactivates_its_stored_session() {
 
 /// A stored record of a subscriber whose context has 5G-IA0 is restored, and no message
 /// under 5G-IA0 moves it: neither a SERVICE REQUEST nor a REGISTRATION REQUEST
-/// (TS 24.501 §4.4.4.1).
+/// (TS 24.501 §4.4.4.1). The AMF serves the GUAMI of its 5G-GUTI, so the update names it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)]
 async fn a_restored_subscriber_on_ia0_is_not_moved() {
+    let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
     let _env = SmfEnvGuard::acquire(9).await;
+    let _ausf = crate::test_support::AUSF_ENV_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
+    let _guami = super::handler_tests::ServeFixtureGuami::install();
     let backend = Arc::new(MemoryBackend::default());
     let (old_id, tmsi) = (30_000_801u64, 0x3000_0801u32);
     let supi = "imsi-001010000300801";

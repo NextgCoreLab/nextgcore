@@ -347,19 +347,6 @@ pub fn handle_ng_setup_request(
         });
     }
 
-    // Store gNB ID
-    gnb.gnb_id = request.gnb_id;
-    gnb.gnb_id_presence = true;
-    // #399: the bit length too, not just the value. `GNbId` in TS 29.571 requires
-    // BOTH `bitLength` and `gNBValue` (`TS29571_CommonData.yaml:2911-2913`), so
-    // the `ranNodeId` of a PWS `n2InfoNotify` cannot be rendered without it. The
-    // NG SETUP REQUEST decoder had always recovered it into
-    // `NgSetupRequest.gnb_id_len`; this handler used to discard it.
-    gnb.gnb_id_len = request.gnb_id_len;
-    gnb.plmn_id = request.plmn_id.clone();
-    // #876: an ng-eNB is identified by its ngENB-ID CHOICE, not by `gnb_id`.
-    gnb.ng_enb_id = request.ng_enb_id;
-
     // Validate Supported TA List
     if request.supported_ta_list.is_empty() {
         log::error!("No Supported TA List");
@@ -396,6 +383,21 @@ pub fn handle_ng_setup_request(
             cause: misc_cause::UNKNOWN_PLMN_OR_SNPN,
         });
     }
+
+    // #2678: only an accepted request leaves anything in the session. A refused one keeps no
+    // identity by which the node could be chosen as a target.
+    // Store gNB ID
+    gnb.gnb_id = request.gnb_id;
+    gnb.gnb_id_presence = true;
+    // #399: the bit length too, not just the value. `GNbId` in TS 29.571 requires
+    // BOTH `bitLength` and `gNBValue` (`TS29571_CommonData.yaml:2911-2913`), so
+    // the `ranNodeId` of a PWS `n2InfoNotify` cannot be rendered without it. The
+    // NG SETUP REQUEST decoder had always recovered it into
+    // `NgSetupRequest.gnb_id_len`; this handler used to discard it.
+    gnb.gnb_id_len = request.gnb_id_len;
+    gnb.plmn_id = request.plmn_id.clone();
+    // #876: an ng-eNB is identified by its ngENB-ID CHOICE, not by `gnb_id`.
+    gnb.ng_enb_id = request.ng_enb_id;
 
     // Store Supported TA List
     gnb.supported_ta_list = request.supported_ta_list.clone();

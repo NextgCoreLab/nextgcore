@@ -54,6 +54,8 @@ pub enum GlobalMetric {
     NgResetUeIdled,
     /// UE-associated NGAP messages refused for a UE the sender does not serve (#739)
     UeAssociatedRefused,
+    /// SON Configuration Transfers whose target RAN node is not connected (#2686)
+    SonTransferNoTarget,
     /// Records of unauthenticated UEs dropped to make room for a new one
     UnauthenticatedUeDropped,
     /// Records of unauthenticated emergency UEs dropped to make room for a new one
@@ -83,6 +85,7 @@ impl GlobalMetric {
             Self::MmConfUpdateSucc => "fivegs_amffunction_mm_confupdatesucc",
             Self::NgResetUeIdled => "amf_ng_reset_ue_idled",
             Self::UeAssociatedRefused => "amf_ngap_ue_associated_refused",
+            Self::SonTransferNoTarget => "amf_ngap_son_transfer_no_target",
             Self::UnauthenticatedUeDropped => "amf_unauthenticated_ue_dropped",
             Self::UnauthenticatedEmergencyUeDropped => "amf_unauthenticated_emergency_ue_dropped",
         }
@@ -124,6 +127,10 @@ impl GlobalMetric {
             Self::UeAssociatedRefused => {
                 "Number of UE-associated NGAP messages dropped with an Error Indication because \
                  the sending association does not serve the UE they name (TS 38.413 §10.6)"
+            }
+            Self::SonTransferNoTarget => {
+                "Number of SON Configuration Transfers dropped because the RAN node they are for \
+                 is not set up at this AMF (TS 38.413 §8.8.1.2)"
             }
             Self::UnauthenticatedUeDropped => {
                 "Number of UEs released before they authenticated, because the limit on such UEs \
@@ -288,6 +295,7 @@ impl AmfMetrics {
             GlobalMetric::MmConfUpdateSucc,
             GlobalMetric::NgResetUeIdled,
             GlobalMetric::UeAssociatedRefused,
+            GlobalMetric::SonTransferNoTarget,
             GlobalMetric::UnauthenticatedUeDropped,
             GlobalMetric::UnauthenticatedEmergencyUeDropped,
         ] {
@@ -1066,6 +1074,13 @@ pub fn render_amf_families(out: &mut String, census: &AmfCensus) {
     );
     write_metric(
         out,
+        "amf_ngap_son_transfer_no_target",
+        "counter",
+        GlobalMetric::SonTransferNoTarget.description(),
+        g.get(GlobalMetric::SonTransferNoTarget),
+    );
+    write_metric(
+        out,
         "amf_unauthenticated_ue_dropped",
         "counter",
         GlobalMetric::UnauthenticatedUeDropped.description(),
@@ -1265,6 +1280,10 @@ mod tests {
             "amf_ngap_ue_associated_refused"
         );
         assert_eq!(
+            GlobalMetric::SonTransferNoTarget.name(),
+            "amf_ngap_son_transfer_no_target"
+        );
+        assert_eq!(
             GlobalMetric::UnauthenticatedUeDropped.name(),
             "amf_unauthenticated_ue_dropped"
         );
@@ -1289,6 +1308,10 @@ mod tests {
         assert!(nextgcore_metrics::nf::has_series(
             &out,
             "amf_ngap_ue_associated_refused"
+        ));
+        assert!(nextgcore_metrics::nf::has_series(
+            &out,
+            "amf_ngap_son_transfer_no_target"
         ));
     }
 

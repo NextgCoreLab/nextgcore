@@ -271,6 +271,26 @@ case "$*" in
     fault init-kept && new 7:50001 7
     new 7:63561 8
     end 8 'aborted by peer' ;;
+  "exec deploy/n2-peer -c peer -- perl /verify/peer.pl amf 38412 message 000f"*" 20")
+    echo 'connect=COOKIE-ACK port=52553'
+    if fault ue-served; then echo 'answer=00044029000003 taken=yes'; else echo 'answer=0009400e000002005540020005000f400166 taken=no'; fi ;;
+  "set env deployment/amf -c amf AMF_NAS_CONGESTION=1") fault not-congested && exit 1; start_amf ;;
+  "set env deployment/amf -c amf AMF_NAS_CONGESTION-") fault stays-congested && exit 1; start_amf ;;
+  "exec deploy/n2-peer -c peer -- perl /verify/peer.pl amf 38412 gnb 30 "*" 0016=end")
+    echo 'ngap=201500340000040001 after=0'
+    fault not-told && { echo 'end=none after=30 unanswered=1'; exit; }
+    echo 'ngap=001640080000010009400162 after=0' ;;
+  "exec deploy/n2-peer -c peer -- perl /verify/peer.pl amf 38412 gnb 60 "*"00004e"*" 0006=end")
+    echo 'ngap=201500340000040001 after=0'
+    fault not-passed-on && exit
+    end=2a; fault altered-son && end=
+    echo "ngap=0006402e00000100624027200099f9071000004e0099f9070000010099f9071000004d0099f907000001000000ffee0001${end} after=2" ;;
+  "exec deploy/n2-peer -c peer -- perl /verify/peer.pl amf 38412 gnb 30 "*"00004d"*" 2015=0030402e00000100634027200099f9071000004e0099f9070000010099f9071000004d0099f907000001000000ffee00012a,end")
+    echo 'ngap=201500340000040001 after=0' ;;
+  "exec deploy/n2-peer -c peer -- perl /verify/peer.pl amf 38412 gnb 120 "*" 0001=")
+    echo 'ngap=201500340000040001 after=0'
+    fault silent-stop || echo "ngap=0001400f000001007800080000$(fault other-guami && echo 00f110 || echo 99f907)020040 after=5"
+    fault no-shutdown && echo 'end=none after=120 unanswered=0' || echo 'end=SHUTDOWN after=6 unanswered=0' ;;
   "exec deploy/n2-peer -c peer -- perl /verify/peer.pl amf 38412 message "*" 20")
     fault no-peer && { echo 'connect=none port=50700'; exit 1; }
     echo 'connect=COOKIE-ACK port=50700'
@@ -347,15 +367,15 @@ run() { # NAME CASE [FAULT]
 fails() { # FAULT CASE TEXT: with FAULT, all cases but CASE pass, and TEXT is what was seen
   local d="fault-$1"
   if run "${d}" all "$1"; then nok "$1: the run passed"; cat "${T}/${d}/log"; return; fi
-  if [[ "$(grep '^FAIL ' "${T}/${d}/log" | cut -d: -f1)" == "FAIL $2" && "$(grep -c '^PASS ' "${T}/${d}/log")" == 8 ]] \
+  if [[ "$(grep '^FAIL ' "${T}/${d}/log" | cut -d: -f1)" == "FAIL $2" && "$(grep -c '^PASS ' "${T}/${d}/log")" == 12 ]] \
     && grep -qF -- "$3" "${T}/${d}/log"; then ok "$1: $2 fails, and no other"; else nok "$1"; cat "${T}/${d}/log"; fi
 }
-run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == 9 ]] && grep -qxF '[scenario] PASS: 9 case(s)' "${T}/good/log" \
+run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == 13 ]] && grep -qxF '[scenario] PASS: 13 case(s)' "${T}/good/log" \
   && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
 sed 's/^/# /' "${T}/good/log"
 [[ "$(grep -c 'tac: 2' "${T}/good/stub/patches")" == 1 ]] && tail -1 "${T}/good/stub/patches" | grep -qF 'tac: 1' \
   && ok "the AMF gets its configuration back" || nok "the AMF's configuration"
-for c in no-setup handshake restart lost-gnb refused-gnb additional take-back mbs mbs-delivery; do
+for c in no-setup handshake restart lost-gnb refused-gnb additional take-back mbs mbs-delivery early overload transfer stop; do
   run "alone-${c}" "${c}" && [[ "$(grep '^PASS ' "${T}/alone-${c}/log" | cut -d: -f1)" == "PASS ${c}" ]] \
     && ok "${c} alone" || { nok "${c} alone"; cat "${T}/alone-${c}/log"; }
 done
@@ -400,6 +420,15 @@ no-session|mbs-delivery|create=500
 wrong-smf|mbs-delivery|got=2015,2045 gone=no
 no-delivery|mbs-delivery|got=2015,4045,4045 gone=no
 gnb-left|mbs-delivery|got=2015,4045,2045,2046 gone=no
+ue-served|early|answer=00044029000003
+not-congested|overload|the AMF did not start congested back=yes
+not-told|overload|got=2015 back=yes
+stays-congested|overload|got=2015,0016 back=no
+not-passed-on|transfer|to=2015 same=no
+altered-son|transfer|to=2015,0006 same=no
+silent-stop|stop|got=2015 guami=no end=SHUTDOWN
+other-guami|stop|got=2015,0001 guami=no
+no-shutdown|stop|guami=yes end=none
 FAULTS
 run no-metric all no-metric && nok "no metric: the run passed" || {
   [[ "$(grep '^FAIL ' "${T}/no-metric/log" | cut -d: -f1 | xargs)" == "FAIL no-setup FAIL refused-gnb" ]] \
@@ -453,6 +482,9 @@ assert [v['secret']['secretName'] for v in pod['volumes']] == ['nf-tls-mbsmf']
 assert not any(d['kind'] == 'Service' and d['spec'].get('selector', {}).get('app.kubernetes.io/name') == 'mbsmf' for d in docs)
 # What refused-gnb changes, and what the gNB then has.
 amf = yaml.safe_load(get('ConfigMap', 'nextgcore-configs')['data']['amf.yaml'])['amf']
+# stop: the GUAMI that the gNB is told.
+(guami,) = amf['guami']
+assert guami == {'plmn_id': {'mcc': '999', 'mnc': '70'}, 'amf_id': {'region': 2, 'set': 1}}
 assert [t['tac'] for t in amf['tai']] == [1] and 'setup_timeout_ms' not in amf['ngap']
 assert yaml.safe_load(get('ConfigMap', 'nextgsim-configs')['data']['gnb.yaml'])['tac'] == 1
 PY

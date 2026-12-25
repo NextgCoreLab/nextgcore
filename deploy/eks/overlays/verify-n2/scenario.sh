@@ -33,6 +33,12 @@
 #                      the first: DISTRIBUTION SETUP FAILURE, "unknown MBS Session ID". The AMF
 #                      finds the MB-SMF of the second one at the NRF: RESPONSE. The gNB releases
 #                      it, and the MB-SMF knows that no gNB is left.
+#   early       #2678  A peer whose first message is an INITIAL UE MESSAGE: ERROR INDICATION,
+#                      "message not compatible with receiver state", and nothing for the UE.
+#   overload    #2680  The AMF is started congested: OVERLOAD START follows the NG SETUP RESPONSE.
+#   transfer    #2686  gNB 77 sends a SON Configuration Transfer for gNB 78, which gets it as it is.
+#   stop        #2685  The AMF is restarted: gNB 77 gets the AMF STATUS INDICATION with its GUAMI, and
+#                      after it the SHUTDOWN.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. At the end no container may have restarted.
@@ -42,7 +48,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="no-setup handshake restart lost-gnb refused-gnb additional take-back mbs mbs-delivery"
+CASES="no-setup handshake restart lost-gnb refused-gnb additional take-back mbs mbs-delivery early overload transfer stop"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
@@ -293,6 +299,63 @@ case_mbs-delivery() {
   wait_for 10 one_left "${before}" && gone=yes
   seen="create=${created##* } got=$(ngap mbs-delivery) gone=${gone}"
   [[ "${seen}" == "create=201 got=2015,4045,2045,2046 gone=yes" ]]
+}
+
+# A REGISTRATION REQUEST from a gNB that has not set NG up, and the ERROR INDICATION for its RAN UE.
+INITIAL_UE=000f40410000040055000200050026001c1b7e004109000d0199f907f0ff000000000000102e02f0f02f0201010079000f4099f907000051200099f907000074005a400118
+EARLY=0009400e000002005540020005000f400166
+case_early() {
+  peer early message "${INITIAL_UE}" 20
+  seen="connect=$(field early connect= connect) answer=$(field early answer= answer)"
+  [[ "${seen}" == "connect=COOKIE-ACK answer=${EARLY}" ]]
+}
+
+set_congestion() { # `=1`, or `-` to end it
+  "${K[@]}" set env deployment/amf -c amf "AMF_NAS_CONGESTION$1" >/dev/null \
+    && "${K[@]}" rollout status deployment/amf --timeout=300s >/dev/null
+}
+case_overload() {
+  local ok=0
+  if set_congestion '=1'; then
+    peer overload gnb 30 "${GNB_SETUP}" 0016=end
+    seen="got=$(ngap overload)"
+  else
+    seen="the AMF did not start congested"
+  fi
+  [[ "${seen}" == "got=2015,0016" ]] || ok=1
+  # Whatever was seen, the AMF gets its environment back.
+  if set_congestion -; then seen+=" back=yes"; else seen+=" back=no" ok=1; fi
+  return "${ok}"
+}
+
+# gNB 78, and what gNB 77 sends to it. The value ends with an extension of a later release.
+GNB_78="${GNB_SETUP/00004d/00004e}"
+SON=4027200099f9071000004e0099f9070000010099f9071000004d0099f907000001000000ffee00012a
+case_transfer() {
+  local pid same=no
+  peer transfer-to gnb 60 "${GNB_78}" 0006=end &
+  pid=$!
+  wait_for 30 got transfer-to 2015
+  peer transfer-from gnb 30 "${GNB_SETUP}" "2015=0030402e0000010063${SON},end"
+  wait "${pid}"
+  grep -q "^ngap=0006402e0000010062${SON} " "${S}/transfer-to.txt" && same=yes
+  seen="from=$(ngap transfer-from) to=$(ngap transfer-to) same=${same}"
+  [[ "${seen}" == "from=2015 to=2015,0006 same=yes" ]]
+}
+
+# The GUAMI of the demo base, without a backup AMF.
+STATUS=0001400f00000100780008000099f907020040
+case_stop() {
+  local pid guami=no
+  peer stop gnb 120 "${GNB_SETUP}" 0001= &
+  pid=$!
+  wait_for 30 got stop 2015
+  amf_log >"${S}/stop.amf"
+  roll_amf || { wait "${pid}"; seen="the AMF did not start again"; return 1; }
+  wait "${pid}"
+  grep -q "^ngap=${STATUS} " "${S}/stop.txt" && guami=yes
+  seen="got=$(ngap stop) guami=${guami} end=$(field stop end= end)"
+  [[ "${seen}" == "got=2015,0001 guami=yes end=SHUTDOWN" ]]
 }
 
 "${K[@]}" rollout status deployment/n2-gnb --timeout=180s >/dev/null || die "n2-gnb did not become ready"

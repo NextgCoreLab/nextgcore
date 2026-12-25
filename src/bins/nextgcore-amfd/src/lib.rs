@@ -625,9 +625,35 @@ struct NgapYaml {
     sctp: Option<NgapSctpYaml>,
     /// How long an association may exist without a successful NG Setup (#3141).
     setup_timeout_ms: Option<u64>,
+    /// How long an orderly stop waits after the AMF STATUS INDICATION (#2685).
+    removal_wait_ms: Option<u64>,
+    /// The AMF that takes over the GUAMIs of this one when it stops (#2685).
+    backup_amf_name: Option<String>,
 }
 
 impl NgapYaml {
+    fn removal(&self) -> std::result::Result<Removal, String> {
+        let wait_ms = self.removal_wait_ms.unwrap_or(DEFAULT_REMOVAL_WAIT_MS);
+        if !(100..=10_000).contains(&wait_ms) {
+            return Err(format!(
+                "amf.ngap.removal_wait_ms: {wait_ms} is not within 100 to 10000"
+            ));
+        }
+        if let Some(name) = &self.backup_amf_name {
+            // TS 38.413 §9.3.3.21: PrintableString (SIZE(1..150, ...)).
+            if !ngap_asn1::is_amf_name(name) {
+                return Err(format!(
+                    "amf.ngap.backup_amf_name: {name:?} is not a PrintableString of 1 to 150 \
+                     characters"
+                ));
+            }
+        }
+        Ok(Removal {
+            wait: std::time::Duration::from_millis(wait_ms),
+            backup_amf_name: self.backup_amf_name.clone(),
+        })
+    }
+
     fn setup_timeout(&self) -> std::result::Result<std::time::Duration, String> {
         let Some(ms) = self.setup_timeout_ms else {
             return Ok(ngap_path::DEFAULT_NG_SETUP_TIMEOUT);
@@ -641,6 +667,25 @@ impl NgapYaml {
             ));
         }
         Ok(timeout)
+    }
+}
+
+/// `amf.ngap.removal_wait_ms` when it is not set.
+const DEFAULT_REMOVAL_WAIT_MS: u64 = 1_000;
+
+/// What the gNBs are told when this AMF stops (#2685).
+#[derive(Debug, Clone)]
+struct Removal {
+    wait: std::time::Duration,
+    backup_amf_name: Option<String>,
+}
+
+impl Default for Removal {
+    fn default() -> Self {
+        Self {
+            wait: std::time::Duration::from_millis(DEFAULT_REMOVAL_WAIT_MS),
+            backup_amf_name: None,
+        }
     }
 }
 
@@ -789,6 +834,8 @@ pub struct AmfApp {
     ngap_sctp: Option<ngap_path::NgapSctpConfig>,
     /// `amf.ngap.setup_timeout_ms` (#3141).
     ng_setup_timeout: std::time::Duration,
+    /// `amf.ngap.removal_wait_ms` and `amf.ngap.backup_amf_name` (#2685).
+    removal: Removal,
     /// The SBI bind and advertised host (#1322), resolved in `init`.
     sbi: nextgcore_core::sockaddr::SbiEndpoint,
 }
@@ -806,6 +853,7 @@ impl AmfApp {
             config_listen: ConfigListen::default(),
             ngap_sctp: None,
             ng_setup_timeout: ngap_path::DEFAULT_NG_SETUP_TIMEOUT,
+            removal: Removal::default(),
             sbi: nextgcore_core::sockaddr::SbiEndpoint {
                 host: nextgcore_core::sockaddr::DEFAULT_LISTEN_HOST.to_string(),
                 port: 7777,
@@ -888,6 +936,12 @@ impl AmfApp {
                 .map_err(|why| anyhow::anyhow!("{config_path}: {why}"))?,
             None => ngap_path::DEFAULT_NG_SETUP_TIMEOUT,
         };
+        let removal = match &amf_section.ngap {
+            Some(ngap) => ngap
+                .removal()
+                .map_err(|why| anyhow::anyhow!("{config_path}: {why}"))?,
+            None => Removal::default(),
+        };
         self.ngap_sctp = amf_section
             .ngap
             .as_ref()
@@ -896,6 +950,7 @@ impl AmfApp {
             .transpose()
             .map_err(|why| anyhow::anyhow!("{config_path}: {why}"))?;
         self.ng_setup_timeout = ng_setup_timeout;
+        self.removal = removal;
 
         // Wave-6 H9 NAS-security canary (nas-06 Phase-6): seed the process-wide
         // runtime knob from `AMF_NAS_SECURITY` env (override) or the yaml
@@ -1543,6 +1598,15 @@ impl AmfApp {
 
         nextgcore_sbi::heartbeat::deregister_self().await;
 
+        // #2685: the gNBs choose another AMF from here on. After the NRF, so that the AMF
+        // they choose is not looked for here; before the contexts are stored, so that what
+        // the gNBs still end is part of them.
+        ngap_path::amf_ngap_announce_removal(
+            self.removal.backup_amf_name.as_deref(),
+            self.removal.wait,
+        )
+        .await;
+
         // #686: the UE contexts' last stable state reaches the store before the NG
         // associations go.
         ngap_path::amf_ngap_flush_ue_contexts().await;
@@ -2154,6 +2218,27 @@ mod tests {
         assert_eq!(resolve("{}").unwrap(), ms(30_000));
         assert_eq!(resolve("{setup_timeout_ms: 1001}").unwrap(), ms(1001));
         for bad in ["{setup_timeout_ms: 1000}", "{setup_timeout_ms: 0}"] {
+            assert!(resolve(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// #2685: what the gNBs are told at the stop, and for how long it waits.
+    #[test]
+    fn the_removal_settings_are_read_and_nonsense_is_refused() {
+        let resolve = |yaml: &str| {
+            let ngap: NgapYaml = serde_yaml::from_str(yaml).unwrap();
+            ngap.removal()
+                .map(|r| (r.wait.as_millis(), r.backup_amf_name))
+        };
+        assert_eq!(resolve("{}").unwrap(), (1_000, None));
+        let set = resolve("{removal_wait_ms: 100, backup_amf_name: amf-2.example}").unwrap();
+        assert_eq!(set, (100, Some("amf-2.example".to_string())));
+        for bad in [
+            "{removal_wait_ms: 99}",
+            "{removal_wait_ms: 10001}",
+            "{backup_amf_name: ''}",
+            "{backup_amf_name: amf_2}",
+        ] {
             assert!(resolve(bad).is_err(), "{bad}");
         }
     }
