@@ -727,7 +727,11 @@ pub(crate) fn find_ue_by_context_id(ue_context_id: &str) -> Option<AmfUe> {
         // sees whatever the NGAP registration path committed as `current_guti`
         // (`ngap_path.rs` Registration Complete / Configuration Update Complete).
         // Before #341 this would have read an index no production path wrote.
-        guard.amf_ue_find_by_guti(&guti)
+        guard
+            .amf_ue_find_by_guti(&guti)
+            // One that the UE was sent and did not acknowledge is valid too (TS 24.501
+            // §5.5.1.3.8 a)).
+            .or_else(|| guard.amf_ue_find_by_pending_guti(&guti))
     } else {
         None
     }
