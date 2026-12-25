@@ -19,7 +19,7 @@ use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::context::{parse_dns_server, EasdfDnsContext, ResolveOutcome};
+use crate::context::{parse_dns_server, EasdfDnsContext, ResolveOutcome, UeSource};
 use crate::dns_buffer::{End, HeldMessages, Hold, Message};
 use crate::dns_ecs::ClientSubnet;
 use crate::metrics;
@@ -815,12 +815,8 @@ pub fn read_context(body: &Value) -> Result<EasdfDnsContext, Refused> {
         .map(IpAddr::from)
         .into_iter()
         .collect();
-    if data.ue_ipv6_prefix.is_some() {
-        log::debug!(
-            "DNS context {}: queries from its IPv6 prefix are answered as without a context",
-            context.id
-        );
-    }
+    let prefix = data.ue_ipv6_prefix.as_deref();
+    context.ue_prefixes = prefix.and_then(UeSource::of_prefix).into_iter().collect();
     context.network = network;
     let rules = Arc::new(RuleSet { rules });
     context.held = HeldMessages::new(Some(rules.clone()));

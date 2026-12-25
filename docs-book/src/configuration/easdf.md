@@ -257,10 +257,10 @@ A query above `max_queries` or `max_queries_per_source` is dropped without an an
 A TCP connection above `max_tcp_connections` or `max_tcp_connections_per_source` is closed at once.
 An open one ends after 10 s without a complete query, and at a query longer than 4096 bytes.
 
-**Not implemented:** `ueIpv6Prefix`. Matching a source address against a prefix is a different
-operation from an exact lookup, and treating the network address as the UE's would answer for one
-address out of 2^64. A context carrying only a prefix logs a warning and its sessions fall through
-to the static map over UDP.
+A session with an IPv6 prefix (`ueIpv6Prefix`, a /64) is found by every address in it (#3052). A
+context for an exact address in that prefix comes first. A prefix of another length than /64 or /128
+is not matched: there is a warning, and its queries are answered as without a context. smfd does not
+send a prefix yet.
 
 ## What the DNS listener answers
 

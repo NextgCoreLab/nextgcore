@@ -1507,6 +1507,58 @@ mod tests {
         easdf_context_final();
     }
 
+    /// #3052: the rules of a session with an IPv6 prefix, in both bodies, answer a query from
+    /// any address in it.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_ue_with_a_prefix_gets_its_own_answer_3052() {
+        let _g = lock_globals();
+        install_context(DnsMissBehavior::NxDomain);
+        let old = serde_json::json!({
+            "ueIpv6Prefix": "2001:db8:0:1::/64",
+            "dnsHandlingRules": [{
+                "domainNames": ["app.edge.example.com"],
+                "easIpAddresses": ["10.60.0.201"],
+            }],
+        });
+        let old = EasdfDnsContext::new("imsi-001010000000001", 5, "{}").with_parsed(&old);
+        let new = crate::dns_rules::read_context(&serde_json::json!({
+            "dnn": "internet",
+            "sNssai": {"sst": 1},
+            "ueIpv6Prefix": "2001:db8:0:2::/64",
+            "dnsRules": {"r": {
+                "dnsRuleId": "1",
+                "precedence": 1,
+                "dnsQueryMdtList": {"m": {
+                    "mdtId": "m",
+                    "fqdnPatternList": [{"regex": "app[.]edge[.]example[.]com"}],
+                }},
+                "actionList": {"a": {
+                    "applyAction": "RESPOND",
+                    "respParas": {"easIpv4Addresses": ["10.60.0.202"]},
+                }},
+            }},
+        }));
+        for ctx in [old, new.expect("read")] {
+            let easdf = easdf_self();
+            let stored = easdf.read().expect("context").dns_context_insert(ctx);
+            stored.expect("insert");
+        }
+        for (source, eas) in [
+            ("[2001:db8:0:1::1]:40000", 201),
+            ("[2001:db8:0:1:a:b:c:d]:40000", 201),
+            ("[2001:db8:0:2:a:b:c:d]:40000", 202),
+            ("[2001:db8:0:3::1]:40000", 1),
+        ] {
+            let asked = query(7, "app.edge.example.com", qtype::A);
+            let bytes = ask(&asked, source.parse().expect("source")).await;
+            let answer = parse_message(&bytes.expect("an answer")).expect("parses");
+            let eas = Record::A(std::net::Ipv4Addr::new(10, 60, 0, eas));
+            assert_eq!(answer.answers, vec![eas], "{source}");
+        }
+        easdf_context_final();
+    }
+
     /// #3051, over the wire: two UEs with one address in two data networks ask the listeners
     /// of their networks, and each gets its own answer.
     ///
