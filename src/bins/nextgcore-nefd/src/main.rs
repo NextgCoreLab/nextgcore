@@ -92,8 +92,8 @@ const DEVICE_TRIGGERING_STUB_RESULT: &str = "UNKNOWN";
 /// Northbound TS 29.122 MonitoringType values this minimal NEF accepts.
 /// Each translates to a southbound producer event (see
 /// [`build_southbound_subscribe`]):
-/// - `LOCATION_REPORTING`   → AMF `LOCATION_REPORT` (TS 29.518)
-/// - `UE_REACHABILITY`      → AMF `REACHABILITY_REPORT` (TS 29.518)
+/// - `LOCATION_REPORTING`   → UDM Nudm_EE `LOCATION_REPORTING`
+/// - `UE_REACHABILITY`      → UDM Nudm_EE `UE_REACHABILITY_FOR_DATA`
 /// - `LOSS_OF_CONNECTIVITY` → UDM Nudm_EE `LOSS_OF_CONNECTIVITY` (TS 29.503)
 const SUPPORTED_MONITORING_TYPES: &[&str] = &[
     "LOCATION_REPORTING",
@@ -188,15 +188,14 @@ struct Args {
     #[arg(long)]
     nf_instance_id: Option<String>,
 
-    /// AMF SBI base URI for southbound Namf_EventExposure subscriptions
-    /// (e.g. http://127.0.0.1:7777). When unset, AMF-routed monitoring types
-    /// are stored northbound-only and the southbound subscribe is deferred.
+    /// The only AMF of a network that has one (e.g. http://127.0.0.1:7777): location and
+    /// reachability are then subscribed at this AMF. Unset, they are subscribed at the UDM,
+    /// which subscribes at the AMF that serves the UE (#3023).
     #[arg(long)]
     amf_uri: Option<String>,
 
-    /// UDM SBI base URI for southbound Nudm_EE subscriptions. When unset,
-    /// UDM-routed monitoring types are stored northbound-only and the
-    /// southbound subscribe is deferred.
+    /// UDM SBI base URI for southbound Nudm_EE subscriptions. When unset, a
+    /// subscription is stored northbound-only and the southbound subscribe is deferred.
     #[arg(long)]
     udm_uri: Option<String>,
 
@@ -1611,6 +1610,7 @@ async fn handle_monitoring_subscription_create_inner(
         &sub.id,
         &nf_instance_id,
         grant.location_filters(),
+        amf_uri.is_some(),
     )
     .map(|req| with_report_limit(req, &monitoring_type, limits.max_reports));
 
@@ -3355,13 +3355,14 @@ pub enum SouthboundTarget {
 /// Translate a northbound TS 29.122 MonitoringType into the southbound
 /// producer subscribe request (the northbound→southbound mapping):
 ///
-/// - `LOCATION_REPORTING` / `UE_REACHABILITY` → AMF Namf_EventExposure
-///   (TS 29.518 §5.3.2.2.2): `POST /namf-evts/v1/subscriptions` with the
-///   mandatory `subscription` wrapper (`eventList`, `eventNotifyUri`,
-///   `notifyCorrelationId`, `nfId`, and `supi` or `anyUE`).
-/// - `LOSS_OF_CONNECTIVITY` → UDM Nudm_EE (TS 29.503 §5.5.2.2):
+/// - Each type → UDM Nudm_EE (TS 29.503 §5.5.2.2):
 ///   `POST /nudm-ee/v1/{ueIdentity}/ee-subscriptions` with the mandatory
-///   `callbackReference` + `monitoringConfigurations`.
+///   `callbackReference` + `monitoringConfigurations`. The UDM subscribes at the AMF that
+///   serves the UE, which reports to this NEF (TS 23.502 §4.15.3.2.3, TS 29.522 §4.4.2).
+/// - `LOCATION_REPORTING` / `UE_REACHABILITY` with `at_the_amf` (`--amf-uri`) → AMF
+///   Namf_EventExposure (TS 29.518 §5.3.2.2.2): `POST /namf-evts/v1/subscriptions` with
+///   the mandatory `subscription` wrapper (`eventList`, `eventNotifyUri`,
+///   `notifyCorrelationId`, `nfId`, and `supi` or `anyUE`).
 ///
 /// Returns None for unsupported monitoring types.
 ///
@@ -3375,9 +3376,10 @@ fn build_southbound_subscribe(
     nef_correlation_id: &str,
     nf_instance_id: &str,
     location_filters: Option<&[&str]>,
+    at_the_amf: bool,
 ) -> Option<SouthboundSubscribe> {
     match monitoring_type {
-        "LOCATION_REPORTING" | "UE_REACHABILITY" => {
+        "LOCATION_REPORTING" | "UE_REACHABILITY" if at_the_amf => {
             let event_type = if monitoring_type == "LOCATION_REPORTING" {
                 "LOCATION_REPORT"
             } else {
@@ -3407,7 +3409,22 @@ fn build_southbound_subscribe(
                 body: serde_json::json!({ "subscription": subscription }),
             })
         }
-        "LOSS_OF_CONNECTIVITY" => {
+        "LOCATION_REPORTING" | "UE_REACHABILITY" | "LOSS_OF_CONNECTIVITY" => {
+            let configuration = match monitoring_type {
+                // On each change (TS 29.503 §6.4.6.2.10).
+                "LOCATION_REPORTING" => serde_json::json!({
+                    "eventType": "LOCATION_REPORTING",
+                    "locationReportingConfiguration": {
+                        "currentLocation": true,
+                        "accuracy": if location_filters.is_some() { "CELL_LEVEL" } else { "TA_LEVEL" },
+                    },
+                }),
+                "UE_REACHABILITY" => serde_json::json!({
+                    "eventType": "UE_REACHABILITY_FOR_DATA",
+                    "reachabilityForDataCfg": { "reportCfg": "DIRECT_REPORT" },
+                }),
+                _ => serde_json::json!({ "eventType": monitoring_type }),
+            };
             // TS 29.503 ueIdentity: a SUPI, or the literal "anyUE".
             //
             // The GPSI forms this used to accept here are gone on purpose: the
@@ -3423,9 +3440,7 @@ fn build_southbound_subscribe(
                 path: format!("/nudm-ee/v1/{ue_identity}/ee-subscriptions"),
                 body: serde_json::json!({
                     "callbackReference": nef_notify_uri,
-                    "monitoringConfigurations": {
-                        "1": { "eventType": "LOSS_OF_CONNECTIVITY" }
-                    }
+                    "monitoringConfigurations": { "1": configuration },
                 }),
             })
         }
@@ -5001,6 +5016,7 @@ mod tests {
             "sub-1",
             "nef-instance-1",
             None,
+            true,
         )
         .expect("supported type");
         assert_eq!(req.producer, SouthboundProducer::Amf);
@@ -5026,6 +5042,7 @@ mod tests {
             "sub-2",
             "nef-instance-1",
             None,
+            true,
         )
         .expect("supported type");
         assert_eq!(req.producer, SouthboundProducer::Amf);
@@ -5045,6 +5062,7 @@ mod tests {
             "sub-3",
             "nef-instance-1",
             None,
+            false,
         )
         .expect("supported type");
         assert_eq!(req.producer, SouthboundProducer::Udm);
@@ -5081,6 +5099,7 @@ mod tests {
             "s",
             "nef",
             None,
+            false,
         )
         .expect("supported type");
         assert_eq!(
@@ -5097,6 +5116,7 @@ mod tests {
             "s",
             "nef",
             None,
+            false,
         )
         .expect("supported type");
         assert_eq!(req.path, "/nudm-ee/v1/anyUE/ee-subscriptions");
@@ -5110,7 +5130,8 @@ mod tests {
             "http://n/cb",
             "s",
             "nef",
-            None
+            None,
+            false,
         )
         .is_none());
     }
@@ -6347,6 +6368,76 @@ mod tests {
         }
     }
 
+    /// #3023: without `--amf-uri` the UDM is asked, with it that AMF.
+    #[test]
+    fn location_and_reachability_are_subscribed_at_the_udm_3023() {
+        let _guard = lock_globals();
+        reset_context();
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(204));
+        let asked = |monitoring_type: &str, accuracy: &str, with_amf: bool| {
+            let mut body = valid_monitoring_body();
+            body["monitoringType"] = serde_json::json!(monitoring_type);
+            body["accuracy"] = serde_json::json!(accuracy);
+            let status = &status;
+            as_scs_as(async move {
+                let of = |producer| producer_2102(producer, Duration::ZERO, status.clone());
+                let (udm, udm_uri, at_udm) = of(SouthboundProducer::Udm).await;
+                let (amf, amf_uri, at_amf) = of(SouthboundProducer::Amf).await;
+                set_producers(with_amf.then_some(amf_uri.as_str()), Some(&udm_uri));
+                nef_self()
+                    .write()
+                    .unwrap()
+                    .set_cell_location_afs(vec!["af-3023".to_string()]);
+                let request = verified(monitoring_request(body), "af-3023");
+                let resp = handle_monitoring_subscription_create(
+                    "af1",
+                    &request,
+                    NorthboundApi::T8MonitoringEvent,
+                )
+                .await;
+                assert_eq!(resp.status, 201, "{:?}", resp.http.content);
+                udm.stop().await.ok();
+                amf.stop().await.ok();
+                (
+                    requests_2102(&at_udm, "POST"),
+                    requests_2102(&at_amf, "POST"),
+                )
+            })
+        };
+        let location = |accuracy: &str| {
+            serde_json::json!({
+                "eventType": "LOCATION_REPORTING",
+                "locationReportingConfiguration":
+                    { "currentLocation": true, "accuracy": accuracy },
+            })
+        };
+        let reachability = serde_json::json!({
+            "eventType": "UE_REACHABILITY_FOR_DATA",
+            "reachabilityForDataCfg": { "reportCfg": "DIRECT_REPORT" },
+        });
+        for (monitoring_type, accuracy, wanted) in [
+            ("LOCATION_REPORTING", "TA_RA", location("TA_LEVEL")),
+            ("LOCATION_REPORTING", "CGI_ECGI", location("CELL_LEVEL")),
+            ("UE_REACHABILITY", "TA_RA", reachability),
+        ] {
+            let (at_udm, at_amf) = asked(monitoring_type, accuracy, false);
+            assert!(at_amf.is_empty(), "{at_amf:?}");
+            let [(path, body)] = at_udm.as_slice() else {
+                panic!("{at_udm:?}");
+            };
+            assert!(path.starts_with("/nudm-ee/v1/imsi-"), "{path}");
+            assert!(path.ends_with("/ee-subscriptions"), "{path}");
+            assert_eq!(
+                body["monitoringConfigurations"],
+                serde_json::json!({ "1": wanted })
+            );
+
+            let (at_udm, at_amf) = asked(monitoring_type, accuracy, true);
+            assert_eq!((at_udm.len(), at_amf.len()), (0, 1));
+        }
+        reset_context();
+    }
+
     /// #2323: the filter goes only on a LOCATION_REPORT event.
     #[test]
     fn the_filter_is_only_on_a_location_report_2323() {
@@ -6359,6 +6450,7 @@ mod tests {
             "s",
             "nef",
             Some(filters),
+            true,
         )
         .expect("supported");
         assert_eq!(
@@ -6372,6 +6464,7 @@ mod tests {
             "s",
             "nef",
             Some(filters),
+            true,
         )
         .expect("supported");
         assert!(reach.body["subscription"]["eventList"][0]
@@ -8540,7 +8633,7 @@ mod tests {
         // promotion hands the producer the URI the router admits.
         let token = subs[0].notify_token.clone().expect("tokened");
         assert!(
-            pending.body["subscription"]["eventNotifyUri"]
+            pending.body["callbackReference"]
                 .as_str()
                 .unwrap_or_default()
                 .ends_with(&format!(
@@ -8622,7 +8715,12 @@ mod tests {
                 let ctx = nef_self();
                 let c = ctx.read().unwrap();
                 let mut sub = c.subscription_find(&amf_sub).expect("held");
-                sub.pending.as_mut().expect("deferred").since -= 10;
+                let leg = sub.pending.as_mut().expect("deferred");
+                leg.since -= 10;
+                // As one deferred before #3023.
+                leg.producer = SouthboundProducer::Amf;
+                leg.path = "/namf-evts/v1/subscriptions".to_string();
+                leg.body = serde_json::json!({ "subscription": {} });
                 c.subscription_insert(sub).unwrap();
             }
 
@@ -9684,28 +9782,31 @@ mod tests {
                 "{monitoring_type}: an explicitly identified UE must be accepted"
             );
 
-            let built = build_southbound_subscribe(
-                monitoring_type,
-                &SouthboundTarget::Supi("imsi-001010000000001".to_string()),
-                "http://n/cb",
-                "s",
-                "nef",
-                None,
-            )
-            .expect("supported type");
-            // Path AND body: the AMF carries the identity in the body
-            // (`subscription.supi`) while the UDM carries it in the resource path
-            // (`/nudm-ee/v1/{supi}/...`), so checking only one would miss an
-            // `anyUE` on the other surface.
-            let serialised = format!("{} {}", built.path, built.body);
-            assert!(
-                !serialised.contains("anyUE"),
-                "{monitoring_type}: a single-UE target must not emit anyUE, got {serialised}"
-            );
-            assert!(
+            for at_the_amf in [false, true] {
+                let built = build_southbound_subscribe(
+                    monitoring_type,
+                    &SouthboundTarget::Supi("imsi-001010000000001".to_string()),
+                    "http://n/cb",
+                    "s",
+                    "nef",
+                    None,
+                    at_the_amf,
+                )
+                .expect("supported type");
+                // Path AND body: the AMF carries the identity in the body
+                // (`subscription.supi`) while the UDM carries it in the resource path
+                // (`/nudm-ee/v1/{supi}/...`), so checking only one would miss an
+                // `anyUE` on the other surface.
+                let serialised = format!("{} {}", built.path, built.body);
+                assert!(
+                    !serialised.contains("anyUE"),
+                    "{monitoring_type}: a single-UE target must not emit anyUE, got {serialised}"
+                );
+                assert!(
                 serialised.contains("imsi-001010000000001"),
                 "{monitoring_type}: the resolved SUPI must reach the producer, got {serialised}"
             );
+            }
         }
     }
 

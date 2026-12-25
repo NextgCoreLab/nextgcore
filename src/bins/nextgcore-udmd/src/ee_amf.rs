@@ -23,6 +23,9 @@
 //! waiting on an AMF, and the UECM-derived report covers the gap. Reconciles of
 //! one subscription are serialised, so two of them cannot both create a leg.
 //!
+//! The location and the reachability for data are subscribed the same way (#3023). For the
+//! location there is no fallback, so a subscribe that fails is tried again (`retry_later`).
+//!
 //! The UDM stops raising an AMF-assisted event itself only while the leg is
 //! **confirmed** for the subscription as it is now ([`amf_reports`]): made for
 //! its current callback, at the serving AMF. Any other state (none yet, a stale
@@ -45,8 +48,11 @@ use std::sync::{Arc, Mutex, RwLock};
 
 /// Nudm_EE event types the AMF detects, with the Namf_EventExposure
 /// `AmfEventType` each is subscribed as (TS 29.518 §6.2.6.3.3).
-pub const AMF_ASSISTED_EVENTS: &[(&str, &str)] =
-    &[("LOSS_OF_CONNECTIVITY", "LOSS_OF_CONNECTIVITY")];
+pub const AMF_ASSISTED_EVENTS: &[(&str, &str)] = &[
+    ("LOSS_OF_CONNECTIVITY", "LOSS_OF_CONNECTIVITY"),
+    ("LOCATION_REPORTING", "LOCATION_REPORT"),
+    ("UE_REACHABILITY_FOR_DATA", "REACHABILITY_REPORT"),
+];
 
 /// The base (`scheme://host:port`) of this UDM's own SBI endpoint, for the
 /// `subsChangeNotifyUri` it hands the AMF. Set once at startup from the
@@ -139,13 +145,56 @@ pub fn subs_change_path(ee_subscription_id: &str, token: &str) -> String {
     format!("/nudm-callback/v1/{ee_subscription_id}/{SUBS_CHANGE_SEGMENT}/{token}")
 }
 
-/// The Namf event types `sub` needs the AMF for.
-fn amf_event_types(sub: &UdmEeSubscription) -> Vec<String> {
-    AMF_ASSISTED_EVENTS
-        .iter()
-        .filter(|(ee, _)| !sub.configurations_for(ee).is_empty())
-        .map(|(_, amf)| amf.to_string())
-        .collect()
+/// The `AmfEvent`s `sub` needs the AMF for (TS 29.518 §6.2.6.2.3), one per event type.
+///
+/// - The location: the AMF reports changes of the TA, with a filter also those of the cell.
+/// - The reachability for data is "UE Reachability for DL Traffic" at the AMF. With
+///   `INDIRECT_REPORT` the UDM reports it itself (TS 29.503 Table 6.4.6.3.3-1).
+fn amf_events(sub: &UdmEeSubscription) -> Vec<Value> {
+    let body: Value = serde_json::from_str(&sub.raw).unwrap_or_default();
+    let configurations = |event_type: &str| -> Vec<&Value> {
+        let configs = body["monitoringConfigurations"].as_object();
+        let of_type = |c: &&Value| c["eventType"] == event_type;
+        configs
+            .into_iter()
+            .flat_map(|c| c.values())
+            .filter(of_type)
+            .collect()
+    };
+    let mut events = Vec::new();
+    for (ee_type, amf_type) in AMF_ASSISTED_EVENTS {
+        let configs = configurations(ee_type);
+        if configs.is_empty() {
+            continue;
+        }
+        let mut event = json!({ "type": amf_type });
+        match *amf_type {
+            "LOCATION_REPORT" => {
+                let cell = json!("CELL_LEVEL");
+                let accuracy = "/locationReportingConfiguration/accuracy";
+                if configs.iter().any(|c| c.pointer(accuracy) == Some(&cell)) {
+                    event["locationFilterList"] = json!(["TAI", "CELL_ID"]);
+                }
+            }
+            "REACHABILITY_REPORT" => {
+                let cfg = |member: &'static str| {
+                    configs
+                        .iter()
+                        .map(move |c| &c["reachabilityForDataCfg"][member])
+                };
+                if cfg("reportCfg").any(|v| *v == "INDIRECT_REPORT") {
+                    continue;
+                }
+                event["reachabilityFilter"] = json!("UE_REACHABLE_DL_TRAFFIC");
+                if let Some(seconds) = cfg("minInterval").find(|v| v.is_u64()) {
+                    event["minInterval"] = seconds.clone();
+                }
+            }
+            _ => {}
+        }
+        events.push(event);
+    }
+    events
 }
 
 /// Whether `sub` is addressed to one UE by SUPI (TS 23.003 §2.2A: `imsi-` or
@@ -181,7 +230,7 @@ pub fn amf_reports(
     };
     confirmed_at
         && leg.notify_uri == sub.callback_reference
-        && leg.events.iter().any(|e| e == amf_event)
+        && leg.events.iter().any(|e| e["type"] == amf_event)
 }
 
 /// `scheme://host:port` of a URI, for comparing which AMF two URIs name.
@@ -277,7 +326,7 @@ async fn resolve_amf(amf_instance_id: &str) -> Option<String> {
 /// the AMF notifies it directly (step 4), and this UDM's change endpoint.
 pub(crate) fn subscribe_body(
     sub: &UdmEeSubscription,
-    events: &[String],
+    events: &[Value],
     change_token: &str,
 ) -> Value {
     subscribe_body_at(sub, events, change_token, crate::context::now_unix_secs())
@@ -302,13 +351,12 @@ pub(crate) fn leg_expiry_target(sub: &UdmEeSubscription, now: u64) -> u64 {
 /// [`subscribe_body`] as of `now`.
 pub(crate) fn subscribe_body_at(
     sub: &UdmEeSubscription,
-    events: &[String],
+    events: &[Value],
     change_token: &str,
     now: u64,
 ) -> Value {
-    let event_list: Vec<Value> = events.iter().map(|t| json!({ "type": t })).collect();
     let mut subscription = json!({
-        "eventList": event_list,
+        "eventList": events,
         "eventNotifyUri": sub.callback_reference,
         "notifyCorrelationId": sub.id,
         "nfId": nextgcore_sbi::nf_instance_id::nf_instance_id(NfType::Udm).to_string(),
@@ -912,7 +960,7 @@ pub async fn reconcile(id: &str) {
         };
         sub
     };
-    let events = amf_event_types(&sub);
+    let events = amf_events(&sub);
     let supi = sub.supi.clone().filter(|supi| is_supi(supi));
     let (false, Some(supi)) = (events.is_empty(), supi) else {
         drop_leg(id, &sub, "no AMF-assisted event is subscribed").await;
@@ -921,8 +969,13 @@ pub async fn reconcile(id: &str) {
     // A deregistered UE keeps its leg: the AMF subscription outlives the UE
     // context, and the UE most often returns to the same AMF. So does one whose
     // serving AMF the UDR cannot name now (#2769).
-    let Ok(Some(serving_amf)) = crate::uecm::serving_amf(&supi).await else {
-        return;
+    let serving_amf = match crate::uecm::serving_amf(&supi).await {
+        Ok(Some(amf)) => amf,
+        Ok(None) => return,
+        Err(_) => {
+            retry_later(id);
+            return;
+        }
     };
     let fits = |leg: &AmfEeLeg| leg.notify_uri == sub.callback_reference && leg.events == events;
     if let Some(leg) = &sub.amf_leg {
@@ -956,6 +1009,7 @@ pub async fn reconcile(id: &str) {
     }
     let Some(amf_base) = resolve_amf(&serving_amf).await else {
         drop_leg(id, &sub, "the serving AMF cannot be resolved").await;
+        retry_later(id);
         return;
     };
     if let Some(leg) = &sub.amf_leg {
@@ -997,6 +1051,7 @@ pub async fn reconcile(id: &str) {
                 return;
             }
             note_grant(id, granted, asked, now);
+            LEG_RETRY.note_success(id);
             log::info!(
                 "EE subscription {id} ({events:?}) forwarded to AMF {serving_amf}: {subscription_uri}"
             );
@@ -1023,8 +1078,49 @@ pub async fn reconcile(id: &str) {
         Err(e) => {
             log::warn!("EE subscription {id}: {e}");
             drop_leg(id, &sub, "the serving AMF refused or is unreachable").await;
+            retry_later(id);
         }
     }
+}
+
+/// The first wait before a subscription that has no leg at a serving AMF is reconciled
+/// again (#3023), doubled after each further failure up to [`LEG_RETRY_MAX`]. The location
+/// has no other source than the AMF, so it cannot wait for the next registration.
+#[cfg(not(test))]
+pub const LEG_RETRY_BASE: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(test)]
+pub const LEG_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(300);
+/// The longest wait between two attempts.
+pub const LEG_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Per EE subscription id, cleared by a leg and on release.
+static LEG_RETRY: nextgcore_core::backoff::PeerBackoff =
+    nextgcore_core::backoff::PeerBackoff::new(LEG_RETRY_BASE, LEG_RETRY_MAX);
+
+/// The subscriptions with a retry under way, so that each has one timer.
+static RETRYING: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// Reconcile `id` again after its backoff.
+fn retry_later(id: &str) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let retrying = || RETRYING.lock().unwrap_or_else(|e| e.into_inner());
+    if !retrying().insert(id.to_string()) {
+        return;
+    }
+    let wait = LEG_RETRY.note_failure(id);
+    let id = id.to_string();
+    handle.spawn(async move {
+        tokio::time::sleep(wait).await;
+        retrying().remove(&id);
+        if find_subscription(&id).is_some() {
+            spawn_reconcile(&id);
+        } else {
+            LEG_RETRY.note_success(&id);
+        }
+    });
 }
 
 /// Reconcile, after this returns, every EE subscription for `supi` whose serving
@@ -1288,6 +1384,7 @@ pub(crate) async fn release_with(sub: &UdmEeSubscription, attempt: bool) -> bool
     };
     drop_leg_lock(&sub.id);
     SHORT_GRANT_BACKOFF.note_success(&sub.id);
+    LEG_RETRY.note_success(&sub.id);
     delivered
 }
 
@@ -1830,7 +1927,7 @@ mod tests {
         let ops = json!([{
             "op": "replace",
             "path": "/monitoringConfigurations",
-            "value": { "r": { "eventType": "UE_REACHABILITY_FOR_DATA" } },
+            "value": { "r": { "eventType": "PDN_CONNECTIVITY_STATUS" } },
         }]);
         assert_eq!(ee_patch(supi, &id, ops).await, 204);
         assert!(leg_of(&id).is_none());
@@ -1839,6 +1936,149 @@ mod tests {
             "released at the AMF"
         );
         clear(supi);
+    }
+
+    fn location(accuracy: &str) -> Value {
+        json!({ "eventType": "LOCATION_REPORTING", "locationReportingConfiguration":
+                { "currentLocation": true, "accuracy": accuracy } })
+    }
+
+    /// #3023: what each configuration asks the AMF for.
+    #[test]
+    fn the_amf_events_of_the_configurations_3023() {
+        let of = |configs: Value| {
+            let raw = json!({ "monitoringConfigurations": configs }).to_string();
+            amf_events(&UdmEeSubscription::for_ue("imsi-1", "http://nef/n", raw))
+        };
+        let reachability = |cfg: Value| json!({ "eventType": "UE_REACHABILITY_FOR_DATA", "reachabilityForDataCfg": cfg });
+        let ta = json!({ "type": "LOCATION_REPORT" });
+        let cell = json!({ "type": "LOCATION_REPORT", "locationFilterList": ["TAI", "CELL_ID"] });
+        let dl = json!({ "type": "REACHABILITY_REPORT", "reachabilityFilter": "UE_REACHABLE_DL_TRAFFIC" });
+        let mut spaced = dl.clone();
+        spaced["minInterval"] = json!(60);
+        let direct = reachability(json!({ "reportCfg": "DIRECT_REPORT", "minInterval": 60 }));
+        let indirect = reachability(json!({ "reportCfg": "INDIRECT_REPORT" }));
+        for (configs, wanted) in [
+            (json!({ "1": location("TA_LEVEL") }), vec![ta]),
+            (
+                json!({ "1": location("CELL_LEVEL"), "2": location("TA_LEVEL") }),
+                vec![cell],
+            ),
+            (
+                json!({ "1": { "eventType": "UE_REACHABILITY_FOR_DATA" } }),
+                vec![dl],
+            ),
+            (json!({ "1": direct }), vec![spaced]),
+            (json!({ "1": indirect }), vec![]),
+            (
+                json!({ "1": { "eventType": "PDN_CONNECTIVITY_STATUS" } }),
+                vec![],
+            ),
+        ] {
+            assert_eq!(of(configs.clone()), wanted, "{configs}");
+        }
+    }
+
+    /// #3023: the location and the reachability are subscribed at the AMF that serves the
+    /// UE, and at the next one when the UE changes to it. The reports of each go to the NEF.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM/AMF state
+    async fn location_and_reachability_follow_the_serving_amf_3023() {
+        let supi = "imsi-001010000003023";
+        let _guard = setup(supi);
+        let (_first, first_base) = real_amf("amf-3023-1").await;
+        let (_second, second_base) = real_amf("amf-3023-2").await;
+        let (_nef, nef_uri, seen) = nef_stub("n3023").await;
+        let client = mock_udr();
+        assert_eq!(register(supi, "amf-3023-2", &client).await, 201);
+        let configs = json!({
+            "1": location("CELL_LEVEL"),
+            "2": { "eventType": "UE_REACHABILITY_FOR_DATA" },
+        });
+        let id = ee_subscribe(supi, &nef_uri, configs).await;
+
+        let mut last: Option<String> = None;
+        for (n, (amf, base)) in [("amf-3023-2", second_base), ("amf-3023-1", first_base)]
+            .into_iter()
+            .enumerate()
+        {
+            if n > 0 {
+                assert_eq!(register(supi, amf, &client).await, 200);
+            }
+            let leg = leg_of(&id).expect("subscribed at the serving AMF");
+            assert_eq!(leg.amf_instance_id.as_deref(), Some(amf));
+            assert!(leg.subscription_uri.starts_with(&base), "{leg:?}");
+            let at_amf = amf_subscription(&leg.subscription_uri).expect("the AMF has it");
+            assert_eq!(at_amf.location_filters, ["TAI", "CELL_ID"]);
+            assert!(at_amf.reachability_filter.is_some());
+            assert_eq!(at_amf.notify_uri, nef_uri);
+            if let Some(old) = last.replace(leg.subscription_uri.clone()) {
+                assert!(amf_subscription(&old).is_none(), "gone at the AMF before");
+            }
+            let before = bodies(&seen).len();
+            nextgcore_amfd::namf_server::fire_amf_event_for(
+                "LOCATION_REPORT",
+                Some(supi),
+                None,
+                None,
+                json!({ "location": { "nrLocation": {} } }),
+            );
+            let got = wait_for(&seen, before + 1).await;
+            let is_location = |b: &Value| b["reportList"][0]["type"] == "LOCATION_REPORT";
+            let reported = got[before..].iter().filter(|b| is_location(b)).count();
+            assert_eq!(reported, 1, "{got:?}");
+        }
+        // The registration at the next AMF came before its subscription: the UDM told of
+        // the reachability itself. An update at the same AMF is left to the AMF.
+        let raised = udm_raised(&seen);
+        assert_eq!(register(supi, "amf-3023-1", &client).await, 200);
+        crate::notify_queue::wait_idle(supi).await;
+        assert_eq!(udm_raised(&seen), raised);
+        clear(supi);
+    }
+
+    /// #3023: an AMF that does not take the subscription is asked again, without a further
+    /// registration of the UE, until it does or the subscription ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn an_amf_that_refuses_is_asked_again_3023() {
+        let supi = "imsi-001010000013023";
+        let _guard = setup(supi);
+        let left = Arc::new(AtomicUsize::new(2));
+        let refusals = Arc::clone(&left);
+        let (_amf, addr, seen) = recorder(move |_| {
+            let refuse = |n: usize| n.checked_sub(1);
+            match refusals.fetch_update(Ordering::SeqCst, Ordering::SeqCst, refuse) {
+                Ok(_) => SbiResponse::with_status(503),
+                Err(_) => SbiResponse::with_status(201)
+                    .with_header("Location", "/namf-evts/v1/subscriptions/s-13023"),
+            }
+        })
+        .await;
+        register_amf_instance("amf-13023", addr.port()).await;
+        let client = mock_udr();
+        assert_eq!(register(supi, "amf-13023", &client).await, 201);
+        let configs = || json!({ "1": location("TA_LEVEL") });
+        let id = ee_subscribe(supi, "http://nef.example.org/notify", configs()).await;
+        assert!(leg_of(&id).is_none(), "refused");
+        for _ in 0..500 {
+            if leg_of(&id).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(leg_of(&id).is_some(), "asked again");
+        assert_eq!(bodies(&seen).len(), 3);
+        assert_eq!(LEG_RETRY.current(&id), None);
+
+        // One that ends meanwhile is not asked for again.
+        left.store(9, Ordering::SeqCst);
+        let ended = ee_subscribe(supi, "http://nef.example.org/notify", configs()).await;
+        clear(supi);
+        tokio::time::sleep(LEG_RETRY_BASE * 2).await;
+        wait_idle().await;
+        assert_eq!(bodies(&seen).len(), 4);
+        assert_eq!(LEG_RETRY.current(&ended), None);
     }
 
     /// #1877: an EE unsubscribe dropped while its AMF release waits for a reconcile
@@ -2050,7 +2290,7 @@ mod tests {
                 change_token: "t".to_string(),
                 amf_instance_id: Some("amf".to_string()),
                 notify_uri: "http://nef.example.org/ee-notify".to_string(),
-                events: vec!["LOSS_OF_CONNECTIVITY".to_string()],
+                events: vec![json!({ "type": "LOSS_OF_CONNECTIVITY" })],
                 expiry: Some(now - 1),
                 amf_expiry: None,
             });
@@ -2194,7 +2434,7 @@ mod tests {
                 change_token: "t".to_string(),
                 amf_instance_id: Some("amf".to_string()),
                 notify_uri: "http://nef.example.org/ee-notify".to_string(),
-                events: vec!["LOSS_OF_CONNECTIVITY".to_string()],
+                events: vec![json!({ "type": "LOSS_OF_CONNECTIVITY" })],
                 expiry: Some(now - 1),
                 amf_expiry: Some(now - 1),
             });
@@ -2712,7 +2952,7 @@ mod tests {
                 change_token: "t".to_string(),
                 amf_instance_id: Some("amf".to_string()),
                 notify_uri: "http://nef.example.org/ee-notify".to_string(),
-                events: vec!["LOSS_OF_CONNECTIVITY".to_string()],
+                events: vec![json!({ "type": "LOSS_OF_CONNECTIVITY" })],
                 expiry: Some(now + 600),
                 amf_expiry: Some(now + 60),
             });
@@ -2796,7 +3036,7 @@ mod tests {
             change_token: "t".to_string(),
             amf_instance_id: Some("amf".to_string()),
             notify_uri: "http://nef.example.org/ee-notify".to_string(),
-            events: vec!["LOSS_OF_CONNECTIVITY".to_string()],
+            events: vec![json!({ "type": "LOSS_OF_CONNECTIVITY" })],
             expiry: Some(now + 600),
             amf_expiry: Some(now + 15),
         });
@@ -2859,7 +3099,7 @@ mod tests {
             change_token: "t".to_string(),
             amf_instance_id: Some("amf".to_string()),
             notify_uri: "http://nef.example.org/ee-notify".to_string(),
-            events: vec!["LOSS_OF_CONNECTIVITY".to_string()],
+            events: vec![json!({ "type": "LOSS_OF_CONNECTIVITY" })],
             expiry: Some(now + 600),
             amf_expiry: Some(granted),
         });
@@ -3120,7 +3360,7 @@ mod tests {
                 change_token: "t".to_string(),
                 amf_instance_id: Some(format!("amf-{n}")),
                 notify_uri: "http://nef.example.org/ee-notify".to_string(),
-                events: vec!["LOSS_OF_CONNECTIVITY".to_string()],
+                events: vec![json!({ "type": "LOSS_OF_CONNECTIVITY" })],
                 expiry: Some(now + 600),
                 amf_expiry: Some(now + 60),
             });
@@ -3290,7 +3530,7 @@ mod tests {
             change_token: "t".to_string(),
             amf_instance_id: Some("amf-a".to_string()),
             notify_uri: "http://nef/cb".to_string(),
-            events: vec!["LOSS_OF_CONNECTIVITY".to_string()],
+            events: vec![json!({ "type": "LOSS_OF_CONNECTIVITY" })],
             expiry: None,
             amf_expiry: None,
         };
@@ -3510,7 +3750,7 @@ mod tests {
         // source AMF holds it.
         let transferred = subscribe_body(
             &stored(&id).expect("stored"),
-            &["LOSS_OF_CONNECTIVITY".to_string()],
+            &[json!({ "type": "LOSS_OF_CONNECTIVITY" })],
             &old.change_token,
         )["subscription"]
             .clone();
@@ -3607,7 +3847,7 @@ mod tests {
             change_token: "tok-4440".to_string(),
             amf_instance_id: Some("amf-old".to_string()),
             notify_uri: "http://nef.example.org/notify".to_string(),
-            events: vec!["LOSS_OF_CONNECTIVITY".to_string()],
+            events: vec![json!({ "type": "LOSS_OF_CONNECTIVITY" })],
             expiry: None,
             amf_expiry: None,
         });
@@ -3703,7 +3943,7 @@ mod tests {
             change_token: token.clone(),
             amf_instance_id: Some("amf-old".to_string()),
             notify_uri: "http://nef.example.org/notify".to_string(),
-            events: vec!["LOSS_OF_CONNECTIVITY".to_string()],
+            events: vec![json!({ "type": "LOSS_OF_CONNECTIVITY" })],
             expiry: None,
             amf_expiry: None,
         });
@@ -3819,7 +4059,7 @@ mod tests {
             change_token: "tok-10449".to_string(),
             amf_instance_id: Some("amf-10449".to_string()),
             notify_uri: "http://nef.example.org/notify".to_string(),
-            events: vec!["LOSS_OF_CONNECTIVITY".to_string()],
+            events: vec![json!({ "type": "LOSS_OF_CONNECTIVITY" })],
             expiry: None,
             amf_expiry: None,
         });

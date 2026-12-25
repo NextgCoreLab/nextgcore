@@ -635,6 +635,15 @@ pub fn ee_monitoring_configurations(
                 ))
             }
         }
+        // C, present for this event (§6.4.6.2.3), and its M member (§6.4.6.2.10).
+        let location = &config["locationReportingConfiguration"];
+        if config["eventType"] == "LOCATION_REPORTING" && !location["currentLocation"].is_boolean()
+        {
+            return Err(format!(
+                "monitoringConfigurations[{reference_id}].locationReportingConfiguration with \
+                 currentLocation is mandatory for LOCATION_REPORTING"
+            ));
+        }
     }
     Ok(out)
 }
@@ -746,8 +755,8 @@ pub struct AmfEeLeg {
     pub amf_instance_id: Option<String>,
     /// The `eventNotifyUri` the AMF was given: the consumer's callback then.
     pub notify_uri: String,
-    /// The Namf event types subscribed.
-    pub events: Vec<String>,
+    /// The `AmfEvent`s subscribed (TS 29.518 §6.2.6.2.3).
+    pub events: Vec<serde_json::Value>,
     /// #2149: the `options.expiry` (UNIX seconds) the AMF was asked for: the
     /// Nudm_EE subscription's granted expiry (TS 29.518 §6.2.6.2.4
     /// AmfEventMode). `None` for a subscription with no expiry.
