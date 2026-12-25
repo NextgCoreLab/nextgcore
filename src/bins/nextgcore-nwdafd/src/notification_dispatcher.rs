@@ -260,16 +260,6 @@ impl EventInfoFilter {
     }
 }
 
-/// Serialize the cached NRF `nfStatus` token into the TS 29.520 `NfStatus`
-/// object (percentage of time per state, `SamplingRatio` 1..=100). We track
-/// only the latest NRF-reported state, so it is reported as 100 %.
-fn nf_status_json(status: &str) -> Value {
-    match status {
-        "REGISTERED" => json!({ "statusRegistered": 100 }),
-        _ => json!({ "statusUnregistered": 100 }),
-    }
-}
-
 /// Compute the per-event `*Infos` **array** for a single analytics event.
 ///
 /// Always an array, whichever surface consumes it: the per-surface member NAME
@@ -296,7 +286,7 @@ fn nf_status_json(status: &str) -> Value {
 ///
 /// Emission shape per TS 29.520 `NfLoadLevelInformation`: `nfType` and
 /// `nfInstanceId` are mandatory; `nfStatus` is present when the NRF gave a
-/// status; `confidence` is present for a prediction only. `nfCpuUsage`,
+/// status, as the share of time per status (#2889); `confidence` is present for a prediction only. `nfCpuUsage`,
 /// `nfMemoryUsage` and `nfStorageUsage` are left out, as this NWDAF has no source
 /// for them (#2888).
 pub fn compute_event_infos(
@@ -320,8 +310,12 @@ pub fn compute_event_infos(
                 let mut obj = Map::new();
                 obj.insert("nfType".to_string(), json!(r.nf_type));
                 obj.insert("nfInstanceId".to_string(), json!(r.nf_instance_id));
-                if let Some(meta) = meta {
-                    obj.insert("nfStatus".to_string(), nf_status_json(&meta.nf_status));
+                if let Some(shares) = engine.nf_status_shares(&instance_id, filter.period, now) {
+                    let shares: Map<String, Value> = shares
+                        .into_iter()
+                        .map(|(name, percent)| (name.to_string(), json!(percent)))
+                        .collect();
+                    obj.insert("nfStatus".to_string(), Value::Object(shares));
                 }
                 obj.insert("nfLoadLevelAverage".to_string(), percent(r.average));
                 obj.insert("nfLoadLevelpeak".to_string(), percent(r.peak));
