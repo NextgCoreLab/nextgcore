@@ -23,13 +23,14 @@ pub mod nudm_handler;
 pub mod sbi_path;
 pub mod sor_protection;
 pub mod timer;
+pub mod udm_report;
 pub mod upu_protection;
 
 // Re-export commonly used types
 pub use ausf_sm::{ausf_sm_debug, AusfSmContext, AusfState};
 pub use context::{
     ausf_context_final, ausf_context_init, ausf_context_init_with, ausf_self, AnchorCounterError,
-    AusfContext, AusfLimits, AusfUe, AuthEvent, AuthResult, AuthType, SorUpuAnchor,
+    AusfContext, AusfLimits, AusfUe, AuthResult, AuthType, SorUpuAnchor,
 };
 pub use event::{AusfEvent, AusfEventId, AusfTimerId};
 pub use timer::{ausf_timer_get_name, timer_manager, AusfTimerManager};
