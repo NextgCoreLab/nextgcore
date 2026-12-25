@@ -86,8 +86,10 @@ fn every_reader_takes_the_uri_from_the_secret() {
     // The seed Job passes the variable on.
     let command = pod(&docs, "t-mongodb-init")["containers"][0]["command"].clone();
     assert_eq!(command[1].as_str(), Some("$(MONGODB_URI)"));
-    // Nothing waits for the MongoDB the chart does not deploy.
+    // Nothing waits for a MongoDB the NFs do not use, deployed or not.
     assert!(!text.contains("wait-mongodb"), "a pod waits forever");
+    let (text, _) = render(&[SECRET, AMF_STORE]).unwrap();
+    assert!(!text.contains("wait-mongodb"), "a pod waits for another");
 }
 
 #[test]

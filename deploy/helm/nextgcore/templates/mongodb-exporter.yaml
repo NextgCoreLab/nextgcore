@@ -1,5 +1,4 @@
 {{- if and .Values.mongodb.exporter.enabled (or .Values.mongodb.enabled .Values.mongodb.externalUri .Values.mongodb.uriSecret.name .Values.mongodb.exporter.uriSecret.name) }}
-{{- include "nextgcore.checkDb" . }}
 {{/*
 MongoDB exporter (#1369): mongodb_up and the MongoDB server families for the
 MongoDbDown rule. ClusterIP only; nothing publishes it. Its connection URI comes
