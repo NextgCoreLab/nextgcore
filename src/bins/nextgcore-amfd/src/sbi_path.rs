@@ -4379,7 +4379,10 @@ pub fn determine_location_input(
     supi: &str,
     request_pos_info: &serde_json::Value,
 ) -> serde_json::Value {
-    let mut input = serde_json::json!({ "supi": supi });
+    // #3104: the AMF that the LMF sends its messages through, by the identity that it has
+    // in the NRF.
+    let amf_id = nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Amf);
+    let mut input = serde_json::json!({ "supi": supi, "amfId": amf_id });
     // The cell the AMF has the UE in: `InputData.ncgi` (TS 29.572 §6.1.6.2.2). This is
     // the E-CID starting point for the LMF's solve, and the AMF is the only party
     // that has it.
@@ -4423,6 +4426,24 @@ pub fn determine_location_input(
     // whose 5GMM capability is not known.
     if let Some(lpp) = ue.gmm_capability.lpp {
         input["ueLcsCap"] = serde_json::json!({ "lppSupport": lpp });
+    }
+    // #3386: the deferred request, and what else has one name and type in both.
+    for member in [
+        "ldrType",
+        "ldrReference",
+        "hgmlcCallBackURI",
+        "periodicEventInfo",
+        "areaEventInfo",
+        "motionEventInfo",
+        "evtRptAllowedAreas",
+        "reportingInd",
+        "scheduledLocTime",
+        "maxRespTime",
+        "lcsServiceType",
+    ] {
+        if let Some(value) = request_pos_info.get(member) {
+            input[member] = value.clone();
+        }
     }
     // The Nlmf names are not read from a RequestPosInfo: no tagged release read them,
     // and TS 29.518 has its own members for what they mean. A GMLC that still sends
@@ -4475,30 +4496,19 @@ fn supported_gad_shapes(request_pos_info: &serde_json::Value) -> Option<serde_js
     (!shapes.is_empty()).then_some(serde_json::Value::Array(shapes))
 }
 
-/// `Nlmf_Location_DetermineLocation`: POST /nlmf-loc/v1/determine-location
-/// (TS 29.572 §6.1.4.2, driven by TS 29.518 §5.5.2.2.1 / TS 23.273 §6.1).
-///
-/// The AMF is the consumer here. §5.5.2.2.1 is explicit that
-/// `ProvidePositioningInfo` *"triggers the AMF to invoke the service towards the LMF"*
-/// (`29518-k00.txt:6505`), and `lmfd` has served this endpoint all along with no
-/// consumer — `lmfd/src/main.rs:376-378`.
-///
-/// `request_pos_info` is the GMLC's `RequestPosInfo` body, whose relevant members are
-/// carried through rather than reinterpreted: `locationQoS`, `supportedGADShapes` and
-/// `lcsClientType` (as `externalClientType`) are what actually change the LMF's
-/// answer. The SUPI and the serving NCGI come from the AMF's own state — they are what
-/// the AMF knows and the LMF does not.
-///
-/// Returns the LMF's `LocationData` JSON verbatim, because `ProvidePosInfo`
-/// (`TS29518_Namf_Location.yaml:369-429`) and TS 29.572's `LocationData` share
-/// `locationEstimate`, `accuracyFulfilmentIndicator`, `ageOfLocationEstimate`,
-/// `positioningDataList`, `velocityEstimate`, `civicAddress`, `altitude` and
-/// `barometricPressure` by name. Re-encoding member by member would be an
-/// opportunity to drop one.
-pub async fn call_lmf_determine_location(
+/// What an LMF answered to a DetermineLocation.
+pub(crate) struct LmfAnswer {
+    pub response: SbiResponse,
+    /// Its NF instance ID, if that is known.
+    pub lmf_id: Option<String>,
+    pub endpoint: (String, u16),
+}
+
+/// Send the GMLC's request for `ue` to an LMF that serves it.
+pub(crate) async fn ask_lmf(
     ue: &AmfUe,
     request_pos_info: &serde_json::Value,
-) -> Result<serde_json::Value, String> {
+) -> Result<LmfAnswer, String> {
     let Some(supi) = ue.supi.as_deref() else {
         // Without a SUPI the LMF cannot page or address the UE, and inventing one is
         // not an option. Reported as an error so the caller degrades to the NGAP
@@ -4526,11 +4536,60 @@ pub async fn call_lmf_determine_location(
         .post_json("/nlmf-loc/v1/determine-location", &input)
         .await
         .map_err(|e| format!("DetermineLocation request to {lmf_host}:{lmf_port} failed: {e}"))?;
+    let lmf_id = match response.http.producer_nf_instance_id() {
+        Some(id) => Some(id),
+        None => global_context()
+            .find_nf_instances_by_service(nextgcore_sbi::types::SbiServiceType::NlmfLoc)
+            .await
+            .into_iter()
+            .find(|lmf| {
+                lmf.endpoint_for(nextgcore_sbi::types::SbiServiceType::NlmfLoc)
+                    == Some((lmf_host.clone(), lmf_port))
+            })
+            .map(|lmf| lmf.id),
+    };
+    Ok(LmfAnswer {
+        response,
+        lmf_id,
+        endpoint: (lmf_host, lmf_port),
+    })
+}
 
-    // 204 is the LMF accepting a DEFERRED request (TS 29.572 §6.1.4.2.2): there is no
-    // position in it, so it must not be reported as one.
+/// `Nlmf_Location_DetermineLocation`: POST /nlmf-loc/v1/determine-location
+/// (TS 29.572 §6.1.4.2, driven by TS 29.518 §5.5.2.2.1 / TS 23.273 §6.1).
+///
+/// The AMF is the consumer here. §5.5.2.2.1 is explicit that
+/// `ProvidePositioningInfo` *"triggers the AMF to invoke the service towards the LMF"*
+/// (`29518-k00.txt:6505`), and `lmfd` has served this endpoint all along with no
+/// consumer — `lmfd/src/main.rs:376-378`.
+///
+/// `request_pos_info` is the GMLC's `RequestPosInfo` body, whose relevant members are
+/// carried through rather than reinterpreted: `locationQoS`, `supportedGADShapes` and
+/// `lcsClientType` (as `externalClientType`) are what actually change the LMF's
+/// answer. The SUPI and the serving NCGI come from the AMF's own state — they are what
+/// the AMF knows and the LMF does not.
+///
+/// Returns the LMF's `LocationData` JSON verbatim, because `ProvidePosInfo`
+/// (`TS29518_Namf_Location.yaml:369-429`) and TS 29.572's `LocationData` share
+/// `locationEstimate`, `accuracyFulfilmentIndicator`, `ageOfLocationEstimate`,
+/// `positioningDataList`, `velocityEstimate`, `civicAddress`, `altitude` and
+/// `barometricPressure` by name. Re-encoding member by member would be an
+/// opportunity to drop one.
+pub async fn call_lmf_determine_location(
+    ue: &AmfUe,
+    request_pos_info: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    // The deferred members are for a deferred request only (TS 29.518 Table 6.4.6.2.2-1),
+    // which `deferred_location` handles.
+    let mut request_pos_info = request_pos_info.clone();
+    if let Some(members) = request_pos_info.as_object_mut() {
+        members.remove("ldrType");
+    }
+    let LmfAnswer { response, .. } = ask_lmf(ue, &request_pos_info).await?;
+
+    // 204 is an answer without a position, so it must not be reported as one.
     if response.status == 204 {
-        return Err("the LMF accepted the request as deferred (204); no position yet".to_string());
+        return Err("the LMF answered 204, with no position".to_string());
     }
     if !response.is_success() {
         return Err(format!(

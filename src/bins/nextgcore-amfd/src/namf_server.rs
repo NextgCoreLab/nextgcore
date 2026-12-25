@@ -450,7 +450,7 @@ pub async fn namf_request_handler(request: SbiRequest) -> SbiResponse {
         // --------------------------------------------------------------
         "namf-mt" if parts[2] == "ue-contexts" => match (method, parts.len()) {
             ("POST", 5) if parts[4] == "ue-reachind" => {
-                handle_enable_ue_reachability(parts[3], &request)
+                handle_enable_ue_reachability(parts[3], &request).await
             }
             ("GET", 4) => handle_mt_ue_context_info(parts[3], &request),
             _ => send_method_not_allowed(method, path),
@@ -467,7 +467,7 @@ pub async fn namf_request_handler(request: SbiRequest) -> SbiResponse {
         // --------------------------------------------------------------
         "namf-loc" if method == "POST" && parts.len() == 4 => match parts[3] {
             "provide-pos-info" => handle_provide_positioning_info(parts[2], &request).await,
-            "provide-loc-info" => handle_provide_location_info(parts[2], &request),
+            "provide-loc-info" => handle_provide_location_info(parts[2], &request).await,
             "cancel-pos-info" => handle_cancel_location(parts[2], &request).await,
             _ => send_not_found(
                 &format!("No resource for {method} {path}"),
@@ -646,7 +646,7 @@ fn parse_json_body(request: &SbiRequest) -> Option<Value> {
 }
 
 /// 400 with ProblemDetails cause MANDATORY_IE_MISSING (TS 29.500 Table 5.2.7.2-1)
-fn mandatory_ie_missing(attr: &str) -> SbiResponse {
+pub(crate) fn mandatory_ie_missing(attr: &str) -> SbiResponse {
     send_error(
         400,
         "Bad Request",
@@ -656,7 +656,7 @@ fn mandatory_ie_missing(attr: &str) -> SbiResponse {
 }
 
 /// 400 with ProblemDetails cause MANDATORY_IE_INCORRECT
-fn mandatory_ie_incorrect(attr: &str, detail: &str) -> SbiResponse {
+pub(crate) fn mandatory_ie_incorrect(attr: &str, detail: &str) -> SbiResponse {
     send_error(
         400,
         "Bad Request",
@@ -809,7 +809,7 @@ fn ue_cm_idle(ue: &AmfUe) -> bool {
 /// reader below gated on that, so a CM-CONNECTED UE looked unreachable: LPP,
 /// UE-associated NRPPa and UPDP transfers were refused 504 UE_NOT_REACHABLE, and
 /// the reachability, connectivity and location answers said IDLE.
-fn ue_ng_connected(ue: &AmfUe) -> bool {
+pub(crate) fn ue_ng_connected(ue: &AmfUe) -> bool {
     let ctx = amf_self();
     let Ok(guard) = ctx.read() else {
         return false;
@@ -1600,7 +1600,7 @@ fn plmn_id_json(plmn: &PlmnId) -> Value {
 }
 
 /// Encode an NCGI as TS 29.571 JSON (nrCellId: 9 hex digits / 36 bits)
-fn ncgi_json(ncgi: &NrCgi) -> Value {
+pub(crate) fn ncgi_json(ncgi: &NrCgi) -> Value {
     json!({
         "plmnId": plmn_id_json(&ncgi.plmn_id),
         "nrCellId": format!("{:09X}", ncgi.cell_id & 0xF_FFFF_FFFF),
@@ -4006,8 +4006,9 @@ pub(crate) fn page_for_first_location(ue: &AmfUe, subscription_id: &str) {
     );
 }
 
-/// #1760: the page `paging` ended, and the first LOCATION_REPORTs waiting on it are
-/// made. `answered`: the UE answered it, at this location and on this NGAP
+/// The page `paging` ended: the requests that wait for it are told (#2827, #2828), and the
+/// first LOCATION_REPORTs waiting on it are made (#1760).
+/// `answered`: the UE answered it, at this location and on this NGAP
 /// association, and its current location is reported. `None`: it did not answer
 /// (T3513 ran out, or the UE was deregistered), and its last known location is
 /// reported with its age. A subscription gone meanwhile is skipped. A ONE_TIME one is
@@ -4016,6 +4017,12 @@ pub(crate) fn first_locations_after_page(
     paging: &crate::context::PagingContext,
     answered: Option<(&AmfUe, u64)>,
 ) {
+    if let Some((ended, _)) = &paging.ended {
+        ended.send_replace(match answered {
+            Some((ue, _)) => crate::context::PageEnd::Answered(ue.clone().into()),
+            None => crate::context::PageEnd::Unanswered,
+        });
+    }
     if paging.location_report_subs.is_empty() {
         return;
     }
@@ -4196,6 +4203,7 @@ fn fire_reachability(ue: &AmfUe, state: &str, on_connection: bool) {
 /// to a "UE Reachability Status Change" one only if it last heard otherwise.
 pub fn fire_reachable_on_connection(ue: &AmfUe) {
     fire_reachability(ue, "REACHABLE", true);
+    crate::deferred_location::ue_connected(ue);
 }
 
 /// #1641: the UE's reachability changed to `state` with no connection (the mobile
@@ -6143,6 +6151,7 @@ fn try_positioning_relay(
             lmf_id: lmf_id.clone(),
             verified: verified_lmf.is_some(),
             service_instance_id,
+            location_services: is_lcs,
         };
         let recorded = amf_self()
             .read()
@@ -6387,7 +6396,8 @@ fn positioning_transfer_id(body: &Value, downlinks: &[PendingPositioningDl]) -> 
             PositioningDlKind::UePolicyToUe { updp_pdu } => (2u8, updp_pdu).hash(&mut h),
             PositioningDlKind::SlppToUe { slpp_pdu, .. } => (3u8, slpp_pdu).hash(&mut h),
             PositioningDlKind::PayloadNotForwarded { payload, .. } => (4u8, payload).hash(&mut h),
-            PositioningDlKind::LcsToUe { message, .. } => (5u8, message).hash(&mut h),
+            PositioningDlKind::LcsToUe { message, .. }
+            | PositioningDlKind::LcsOfAmfToUe { message } => (5u8, message).hash(&mut h),
         }
     }
     format!("lcs-{:016x}", h.finish())
@@ -8918,10 +8928,11 @@ fn amf_status_subscription_not_found(subscription_id: &str) -> SbiResponse {
 // ============================================================================
 
 /// POST /namf-mt/v1/ue-contexts/{ueContextId}/ue-reachind —
-/// Namf_MT_EnableUEReachability (TS 29.518 §5.4.2.2). Returns 200 with the
-/// reachability when the UE is CM-CONNECTED and 504 UE_NOT_REACHABLE
-/// otherwise (per §6.3.7.3).
-fn handle_enable_ue_reachability(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
+/// Namf_MT_EnableUEReachability (TS 29.518 §5.4.2.2). A CM-IDLE UE is paged first (#2827):
+/// 200 once it is CM-CONNECTED, 504 UE_NOT_RESPONDING when it does not answer, and 504
+/// UE_NOT_REACHABLE at once when it cannot be paged (§6.3.7.3). Requests for a UE that is
+/// being paged share the page.
+async fn handle_enable_ue_reachability(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
     let Some(ue) = find_ue_by_context_id(ue_context_id) else {
         return context_not_found(ue_context_id);
     };
@@ -8943,20 +8954,24 @@ fn handle_enable_ue_reachability(ue_context_id: &str, request: &SbiRequest) -> S
         }
     }
 
-    if ue_ng_connected(&ue) {
-        let response_body = json!({ "reachability": "REACHABLE" });
-        match SbiResponse::ok().with_json_body(&response_body) {
-            Ok(resp) => resp,
-            Err(e) => send_error(500, "Internal Server Error", &e.to_string(), None),
-        }
-    } else {
-        // CM-IDLE and not pageable within the synchronous request: 504
-        send_error(
-            504,
-            "Gateway Timeout",
-            &format!("UE '{ue_context_id}' is not reachable"),
-            Some("UE_NOT_REACHABLE"),
-        )
+    if !ue_ng_connected(&ue) {
+        let (cause, detail) = if !ue_pageable(&ue) {
+            ("UE_NOT_REACHABLE", "The UE is not reachable for paging")
+        } else if crate::namf_handler::reach_by_page(&ue).await.is_none() {
+            ("UE_NOT_RESPONDING", "The UE does not respond to paging")
+        } else {
+            return reachable();
+        };
+        return send_error(504, "Gateway Timeout", detail, Some(cause));
+    }
+    reachable()
+}
+
+/// 200 with an `EnableUeReachabilityRspData`.
+fn reachable() -> SbiResponse {
+    match SbiResponse::ok().with_json_body(&json!({ "reachability": "REACHABLE" })) {
+        Ok(resp) => resp,
+        Err(e) => send_error(500, "Internal Server Error", &e.to_string(), None),
     }
 }
 
@@ -9057,6 +9072,9 @@ async fn handle_provide_positioning_info(ue_context_id: &str, request: &SbiReque
     if body.get("lcsLocation").and_then(Value::as_str).is_none() {
         return mandatory_ie_missing("lcsLocation");
     }
+    if crate::deferred_location::is_deferred(&body) {
+        return crate::deferred_location::request(&ue, &body);
+    }
 
     // #3090, TS 23.273 §6.1.1 step 5: "If UE unaware indication is received by AMF, and
     // the UE is in CM_IDLE state [...], the steps 6 - 9 are skipped": the LMF is not
@@ -9126,20 +9144,15 @@ async fn handle_provide_positioning_info(ue_context_id: &str, request: &SbiReque
 /// `default: false`), so an empty JSON object is a valid request and must not 400.
 /// The response is a `ProvideLocInfo` (`:571-592`).
 ///
-/// # `currentLoc` is always `false`, and that is the spec's own answer
+/// # `currentLoc`
 ///
-/// §5.5.2.4.1 makes `reqCurrentLoc: true` conditional on machinery this AMF does not
-/// have: for a CM-IDLE UE *"the AMF shall initiate a paging procedure"*, and for a
-/// CM-CONNECTED one *"the AMF shall follow NG-RAN Location reporting procedure... to
-/// trigger a single standalone report by setting 'direct' event type in Location
-/// Reporting Control"* (`:6689-6702`). Neither exists here — there is no
-/// LocationReportingControl anywhere in this tree. The clause then states exactly what
-/// to do in that case: *"if the UE does not respond to the paging, the AMF shall provide
-/// the last known location and set 'currentLoc' attribute to 'false'"*. So the last
-/// known location is returned with `currentLoc: false`, which is a TRUE statement about
-/// what was sent. Claiming `true` would be the defect.
-fn handle_provide_location_info(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
-    let Some(ue) = find_ue_by_context_id(ue_context_id) else {
+/// With `reqCurrentLoc: true` a CM-IDLE UE is paged (#2828): the location of its new
+/// connection is the current one, `currentLoc: true`. "If the UE does not respond to the
+/// paging, the AMF shall provide the last known location and set 'currentLoc' attribute to
+/// 'false'". For a CM-CONNECTED UE the clause wants an NGAP Location Reporting Control,
+/// which this AMF does not have (#2684), so that answer is the last known location too.
+async fn handle_provide_location_info(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
+    let Some(mut ue) = find_ue_by_context_id(ue_context_id) else {
         return context_not_found(ue_context_id);
     };
     // A present-but-unparseable body is a defect and must not be read as "no body":
@@ -9154,11 +9167,18 @@ fn handle_provide_location_info(ue_context_id: &str, request: &SbiRequest) -> Sb
         return malformed_body();
     }
 
+    let wanted = parse_json_body(request)
+        .and_then(|b| b.get("reqCurrentLoc").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let mut current = false;
+    if wanted && !ue_ng_connected(&ue) && ue_pageable(&ue) {
+        if let Some(back) = crate::namf_handler::reach_by_page(&ue).await {
+            (ue, current) = (back, true);
+        }
+    }
+
     let mut response_body = json!({
-        // See the doc comment: the AMF cannot obtain a CURRENT location, so it reports
-        // the last known one and says so. This member is what tells the consumer which
-        // of the two it received.
-        "currentLoc": false,
+        "currentLoc": current,
         "location": nr_location_json(&ue),
     });
     if let Some(age) = ngap_location_age_minutes(&ue) {
@@ -9166,7 +9186,7 @@ fn handle_provide_location_info(ue_context_id: &str, request: &SbiRequest) -> Sb
     }
     // `ratType` only when the UE is genuinely attached over NR. `reqRatType` is a
     // request for it, not a licence to assert one for a UE with no live connection.
-    if ue_ng_connected(&ue) {
+    if current || ue_ng_connected(&ue) {
         response_body["ratType"] = json!("NR");
     }
     // `timezone` is deliberately OMITTED. The AMF never learns a UE time zone —
@@ -9175,8 +9195,8 @@ fn handle_provide_location_info(ue_context_id: &str, request: &SbiRequest) -> Sb
     // the host's own zone is not the UE's.
 
     log::info!(
-        "[{ue_context_id}] ProvideLocationInfo: last known location, NCGI cell=0x{:09X} \
-         (currentLoc=false per TS 29.518 §5.5.2.4.1)",
+        "[{ue_context_id}] ProvideLocationInfo: NCGI cell=0x{:09X}, currentLoc={current} \
+         (TS 29.518 §5.5.2.4.1)",
         ue.nr_cgi.cell_id
     );
     match SbiResponse::ok().with_json_body(&response_body) {
@@ -9228,6 +9248,13 @@ async fn handle_cancel_location(ue_context_id: &str, request: &SbiRequest) -> Sb
         .get("nrppaPeriodicInd")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+
+    // A request that is not active yet ends here: nobody but this AMF knows of it.
+    let supi_of_ue = ue.supi.clone().unwrap_or_else(|| supi.to_string());
+    if crate::deferred_location::cancel(&supi_of_ue, ldr_reference, hgmlc_callback) {
+        log::info!("UE {}: a deferred location request is cancelled", ue.id);
+        return SbiResponse::no_content();
+    }
 
     // The stored LCS correlation goes regardless: the consumer has cancelled, so the
     // AMF must not keep routing this UE's uplink positioning to the old LMF. Keyed by
@@ -9296,6 +9323,10 @@ async fn handle_cancel_location(ue_context_id: &str, request: &SbiRequest) -> Sb
             "[{ue_context_id}] CancelLocation: no LMF identification for LDR \
              [{ldr_reference}]; no Nlmf_Location_CancelLocation (TS 23.273 §6.3.3 step 5)"
         );
+    }
+    // Steps 6 to 9: the UE is told as well.
+    if !nrppa_periodic {
+        crate::deferred_location::cancel_in_ue(&ue, ldr_reference, hgmlc_callback);
     }
 
     SbiResponse::no_content()
@@ -13899,6 +13930,14 @@ mod tests {
         setup_ue(connected_supi, true, true);
         let idle_supi = "imsi-001010000060041";
         setup_ue(idle_supi, false, true);
+        // It has no registration area, so there is nowhere to page it. The UEs that are paged
+        // are in `ngap_path::tests::deferred_location_tests`.
+        let idle = find_ue_by_context_id(idle_supi).expect("UE");
+        amf_self()
+            .read()
+            .expect("ctx lock")
+            .amf_ue_publish(&idle, 0, 0);
+        assert!(!ue_pageable(&idle));
 
         // CM-CONNECTED UE: 200 with mandatory reachability attribute
         let req = SbiRequest::post(format!(
@@ -13910,7 +13949,7 @@ mod tests {
         assert_eq!(resp.status, 200);
         assert_eq!(body_json(&resp)["reachability"].as_str(), Some("REACHABLE"));
 
-        // CM-IDLE UE: 504 UE_NOT_REACHABLE per TS 29.518 §6.3.7.3
+        // CM-IDLE and not pageable: 504 UE_NOT_REACHABLE per TS 29.518 §6.3.7.3
         let req = SbiRequest::post(format!("/namf-mt/v1/ue-contexts/{idle_supi}/ue-reachind"))
             .with_json_body(&json!({ "reachability": "REACHABLE" }))
             .expect("json");
@@ -18674,6 +18713,7 @@ mod tests {
     async fn cancel_location_reaches_the_lmf_holding_the_request() {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         let _cache = crate::sbi_path::nf_cache_test_lock().lock().await;
+        let _downlinks = crate::test_support::POSITIONING_DL_LOCK.lock().await;
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (_preferred, preferred_port, preferred_seen) = recording_lmf().await;
         let (_holder, holder_port, holder_seen) = recording_lmf().await;
@@ -18786,6 +18826,7 @@ mod tests {
     async fn cancel_location_discovers_an_uncached_lmf_by_its_instance_id() {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         let _cache = crate::sbi_path::nf_cache_test_lock().lock().await;
+        let _downlinks = crate::test_support::POSITIONING_DL_LOCK.lock().await;
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (_holder, holder_port, holder_seen) = recording_lmf().await;
         let lmf_id = "lmf-1157-uncached";
