@@ -2,7 +2,7 @@
 //!
 //! Port of src/ausf/nudm-build.c. The live Nudm_UEAuthentication requests
 //! are built and sent by `app` (`send_udm_generate_auth_data` /
-//! `send_udm_auth_result`). The C port's synchronous request builders were
+//! `udm_report`). The C port's synchronous request builders were
 //! only reachable from the deleted per-UE FSM (#654); what is left here is
 //! shared with the live path.
 
