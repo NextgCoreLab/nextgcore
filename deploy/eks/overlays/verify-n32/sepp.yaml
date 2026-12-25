@@ -22,6 +22,9 @@ data:
         - plmn_id:
             mcc: "999"
             mnc: "70"
+      sbi:
+        oauth2:
+          require_server: true
 ---
 apiVersion: v1
 kind: Service
@@ -172,6 +175,11 @@ spec:
             - "/etc/nextgcore/pki/nrf.key"
             - "--tls-ca-cert"
             - "/etc/nextgcore/pki/home-ca.crt"
+            # For the access token that pki.sh makes.
+            - "--nf-instance-id"
+            - "5e990000-0032-4000-8000-000000000002"
+            - "--signing-key-file"
+            - "/etc/nextgcore/pki/nrf-token.key"
           env:
             - name: NEXTGCORE_SBI_PROFILE
               value: "dev"

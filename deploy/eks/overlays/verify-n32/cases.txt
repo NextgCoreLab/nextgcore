@@ -20,6 +20,9 @@
 # - is none. After each request the visited SEPP's own subscription is sent (direct),
 # which must be accepted: a refused request differs from it in one thing.
 #
+# A request to the home NRF has an access token of that NRF for the NF of 001-01, except
+# token-plmn. NFs register at the NRF of their own PLMN, and directly: register is refused.
+#
 # The requests scp-* name no target NF: scp-named an SCP of the home PLMN, scp-plmn only
 # that PLMN, for which the home SEPP has an --scp. Both are the home NF udm here. The
 # target of telescopic is the NRF by a telescopic FQDN of the visited SEPP.
@@ -38,6 +41,7 @@
 get                 forward      sepps  nf        200     -                                both  -         query    1       -
 post                forward      sepps  nf        201     -                                both  nrf       body     1       -
 direct              forward      home   visited   201     -                                home  nrf       body     1       -
+register            forward      sepps  nf        400     INVALID_CLIENT                   both  -         -        0       NFRegister: the requester has no verified client certificate identity
 other-cert          certificate  home   other     403     CONTEXT_NOT_FOUND                -     -         -        0       No established N32-c context
 wrong-ca            certificate  home   wrong-ca  tls     -                                -     -         -        0       ["sepp.5gc.mnc001.mcc001.3gppnetwork.org"]: against the CA of that name
 token-plmn          token        home   visited   403     PLMNID_MISMATCH                  -     -         -        0       consumerPlmnId
