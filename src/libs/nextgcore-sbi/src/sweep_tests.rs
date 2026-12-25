@@ -395,6 +395,14 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         1,
         ONE_PEER,
     ),
+    // #3122: the deletions all go to the one MB-UPF, and the round ends when it is
+    // silent.
+    (
+        "nextgcore-mbsmfd/src/n4mb.rs",
+        "retry_deletions",
+        1,
+        ONE_PEER,
+    ),
     (
         "nextgcore-amfd/src/nrf_subscription.rs",
         "unsubscribe_all",
