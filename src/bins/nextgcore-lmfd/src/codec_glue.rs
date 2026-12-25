@@ -42,8 +42,8 @@ fn transaction(initiator: u8, number: u8) -> lpp::LPP_TransactionID {
     }
 }
 
-/// An `LPP-Message` carrying one c1 body, with no sequence number or
-/// acknowledgement (this LMF does not run the LPP reliable-transport sublayer).
+/// An `LPP-Message` carrying one c1 body. Its sequence number is set when it is
+/// sent ([`with_lpp_sequence`]).
 fn message(
     transaction_id: lpp::LPP_TransactionID,
     end_transaction: bool,
@@ -66,6 +66,57 @@ fn encode(msg: &lpp::LPP_Message, what: &str) -> Result<Vec<u8>, String> {
 /// UPER-decode one `LPP-Message` with the generated codec.
 pub fn decode_lpp(bytes: &[u8]) -> Result<lpp::LPP_Message, String> {
     nextgcore_lpp_gen::decode(bytes).map_err(|e| format!("LPP UPER decode: {e:?}"))
+}
+
+/// `pdu` with `sequence` as its sequence number (#3091). TS 37.355 §4.3.2: "A
+/// sender shall include a sequence number in all LPP messages sent for a
+/// particular location session."
+pub fn with_lpp_sequence(pdu: &[u8], sequence: u8) -> Result<Vec<u8>, String> {
+    let mut msg = decode_lpp(pdu)?;
+    msg.sequence_number = Some(lpp::SequenceNumber(sequence));
+    encode(&msg, "sequence number")
+}
+
+/// The transport fields of an uplink LPP message (TS 37.355 §4.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LppTransport {
+    /// sequenceNumber (§4.3.2).
+    pub sequence: Option<u8>,
+    /// The sequence number to acknowledge, when the UE asked for it (§4.3.3).
+    pub acknowledge: Option<u8>,
+}
+
+/// The transport fields of an uplink LPP message; none when it does not decode.
+pub fn decode_lpp_transport(bytes: &[u8]) -> LppTransport {
+    let Ok(msg) = decode_lpp(bytes) else {
+        return LppTransport::default();
+    };
+    let sequence = msg.sequence_number.as_ref().map(|s| s.0);
+    LppTransport {
+        sequence,
+        acknowledge: msg
+            .acknowledgement
+            .as_ref()
+            .filter(|a| a.ack_requested.0)
+            .and(sequence),
+    }
+}
+
+/// A bare acknowledgement of the UE's message `acked` (TS 37.355 §4.3.3.1: "An
+/// acknowledgement response may contain no LPP message body (in which case only
+/// the sequence number being acknowledged is significant)").
+pub fn build_lpp_ack(acked: u8) -> Result<Vec<u8>, String> {
+    let msg = lpp::LPP_Message {
+        transaction_id: None,
+        end_transaction: lpp::LPP_MessageEndTransaction(false),
+        sequence_number: None,
+        acknowledgement: Some(lpp::Acknowledgement {
+            ack_requested: lpp::AcknowledgementAckRequested(false),
+            ack_indicator: Some(lpp::SequenceNumber(acked)),
+        }),
+        lpp_message_body: None,
+    };
+    encode(&msg, "acknowledgement")
 }
 
 /// A `BIT STRING` from flags, bit 0 first (the `requestedMeasurements` layout).
@@ -258,6 +309,66 @@ fn body_name(body: &lpp::LPP_MessageBody_c1) -> &'static str {
     }
 }
 
+/// A `GNSS-ReferenceLocation` (TS 37.355 §6.5.2.2) at the given coordinates.
+fn gnss_reference_location(
+    lat_deg: f64,
+    lon_deg: f64,
+    uncertainty_m: f64,
+) -> lpp::GNSS_ReferenceLocation {
+    use lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidAltitudeDirection as AltitudeDirection;
+    use lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidLatitudeSign as LatitudeSign;
+
+    // TS 23.032 §6.1 magnitude-and-sign, as the GAD encoders in `nlmf` already do
+    // for the northbound body. Reused rather than re-derived so the two cannot
+    // disagree about the same coordinate.
+    let (sign, degrees_latitude) = if lat_deg < 0.0 {
+        (LatitudeSign::SOUTH, lat_deg.abs())
+    } else {
+        (LatitudeSign::NORTH, lat_deg)
+    };
+    let degrees_latitude =
+        ((degrees_latitude.min(90.0) / 90.0) * f64::from(1u32 << 23)).round() as u32;
+    let degrees_latitude = degrees_latitude.min((1u32 << 23) - 1);
+    let degrees_longitude =
+        ((lon_deg.clamp(-180.0, 180.0) / 360.0) * f64::from(1u32 << 24)).round() as i32;
+    let degrees_longitude = degrees_longitude.clamp(-(1i32 << 23), (1i32 << 23) - 1);
+    let uncertainty = crate::nlmf::encode_gad_uncertainty(uncertainty_m);
+
+    lpp::GNSS_ReferenceLocation {
+        three_dlocation: lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoid {
+            latitude_sign: LatitudeSign(sign),
+            degrees_latitude: lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidDegreesLatitude(
+                degrees_latitude,
+            ),
+            degrees_longitude:
+                lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidDegreesLongitude(
+                    degrees_longitude,
+                ),
+            altitude_direction: AltitudeDirection(AltitudeDirection::HEIGHT),
+            // Altitude 0 with a MAXIMAL altitude uncertainty: the registry's coordinates
+            // are 2-D in every deployment this build supports, so claiming a height would
+            // be claiming knowledge. A large uncertainty says "unknown" in the only
+            // vocabulary the IE has.
+            altitude: lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidAltitude(0),
+            uncertainty_semi_major:
+                lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidUncertaintySemiMajor(
+                    uncertainty,
+                ),
+            uncertainty_semi_minor:
+                lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidUncertaintySemiMinor(
+                    uncertainty,
+                ),
+            // A circular uncertainty region, so the major-axis orientation is arbitrary.
+            orientation_major_axis:
+                lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidOrientationMajorAxis(0),
+            uncertainty_altitude:
+                lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidUncertaintyAltitude(127),
+            // 68% — one standard deviation, the convention the northbound encoder uses.
+            confidence: lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidConfidence(68),
+        },
+    }
+}
+
 /// Build an LPP `ProvideAssistanceData` carrying a GNSS **reference location**
 /// (#103, TS 37.355 §5.2).
 ///
@@ -282,58 +393,16 @@ pub fn build_lpp_provide_assistance_data(
     lon_deg: f64,
     uncertainty_m: f64,
 ) -> Result<Vec<u8>, String> {
-    use lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidAltitudeDirection as AltitudeDirection;
-    use lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidLatitudeSign as LatitudeSign;
-
-    // TS 23.032 §6.1 magnitude-and-sign, as the GAD encoders in `nlmf` already do
-    // for the northbound body. Reused rather than re-derived so the two cannot
-    // disagree about the same coordinate.
-    let (sign, degrees_latitude) = if lat_deg < 0.0 {
-        (LatitudeSign::SOUTH, lat_deg.abs())
-    } else {
-        (LatitudeSign::NORTH, lat_deg)
-    };
-    let degrees_latitude =
-        ((degrees_latitude.min(90.0) / 90.0) * f64::from(1u32 << 23)).round() as u32;
-    let degrees_latitude = degrees_latitude.min((1u32 << 23) - 1);
-    let degrees_longitude =
-        ((lon_deg.clamp(-180.0, 180.0) / 360.0) * f64::from(1u32 << 24)).round() as i32;
-    let degrees_longitude = degrees_longitude.clamp(-(1i32 << 23), (1i32 << 23) - 1);
-    let uncertainty = crate::nlmf::encode_gad_uncertainty(uncertainty_m);
-
-    let three_dlocation = lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoid {
-        latitude_sign: LatitudeSign(sign),
-        degrees_latitude: lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidDegreesLatitude(
-            degrees_latitude,
-        ),
-        degrees_longitude: lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidDegreesLongitude(
-            degrees_longitude,
-        ),
-        altitude_direction: AltitudeDirection(AltitudeDirection::HEIGHT),
-        // Altitude 0 with a MAXIMAL altitude uncertainty: the registry's coordinates
-        // are 2-D in every deployment this build supports, so claiming a height would
-        // be claiming knowledge. A large uncertainty says "unknown" in the only
-        // vocabulary the IE has.
-        altitude: lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidAltitude(0),
-        uncertainty_semi_major:
-            lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidUncertaintySemiMajor(uncertainty),
-        uncertainty_semi_minor:
-            lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidUncertaintySemiMinor(uncertainty),
-        // A circular uncertainty region, so the major-axis orientation is arbitrary.
-        orientation_major_axis:
-            lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidOrientationMajorAxis(0),
-        uncertainty_altitude:
-            lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidUncertaintyAltitude(127),
-        // 68% — one standard deviation, the convention the northbound encoder uses.
-        confidence: lpp::EllipsoidPointWithAltitudeAndUncertaintyEllipsoidConfidence(68),
-    };
-
     let ies = lpp::ProvideAssistanceData_r9_IEs {
         common_i_es_provide_assistance_data: None,
         a_gnss_provide_assistance_data: Some(lpp::A_GNSS_ProvideAssistanceData {
             gnss_common_assist_data: Some(lpp::GNSS_CommonAssistData {
                 gnss_reference_time: None,
-                gnss_reference_location: Some(lpp::GNSS_ReferenceLocation { three_dlocation }),
+                gnss_reference_location: Some(gnss_reference_location(
+                    lat_deg,
+                    lon_deg,
+                    uncertainty_m,
+                )),
                 gnss_ionospheric_model: None,
                 gnss_earth_orientation_parameters: None,
                 extensions: Default::default(),
@@ -751,7 +820,7 @@ fn request_ies(method: LppMethod) -> lpp::RequestLocationInformation_r9_IEs {
                     // TS 37.355: "whether the target device may request additional
                     // DL-PRS assistance data from the server". FALSE: the DL-PRS
                     // assistance data this LMF has is sent before the request
-                    // (#911), and it answers no NR RequestAssistanceData.
+                    // (#911). A UE that asks all the same is answered (#3099).
                     nr_assistance_availability_r16:
                         lpp::NR_Multi_RTT_RequestLocationInformation_r16Nr_AssistanceAvailability_r16(
                             false,
@@ -1362,21 +1431,249 @@ pub fn decode_lpp_dl_tdoa_report(bytes: &[u8]) -> Result<(u64, Vec<CellMeasureme
 pub fn decode_lpp_provide_report(bytes: &[u8]) -> Result<(u64, Vec<CellMeasurement>), String> {
     let msg = decode_lpp(bytes)?;
     let request_id = extract_lpp_request_id(&msg).unwrap_or(0);
-    let mut ecid = lpp_ecid_provide_to_measurements(&msg);
+    Ok((request_id, reported_measurements(&msg)))
+}
+
+/// The measurements of a decoded `ProvideLocationInformation`; empty for any
+/// other message.
+fn reported_measurements(msg: &lpp::LPP_Message) -> Vec<CellMeasurement> {
+    let mut ecid = lpp_ecid_provide_to_measurements(msg);
     if ecid.is_empty() {
-        ecid = lpp_nr_ecid_provide_to_measurements(&msg);
+        ecid = lpp_nr_ecid_provide_to_measurements(msg);
     }
-    let cells = if !ecid.is_empty() {
-        ecid
-    } else {
-        // #903 review: a report answering a Multi-RTT + DL-TDOA request carries both
-        // sets. Both are kept, so the solver falls back to DL-TDOA when the
-        // Multi-RTT halves do not pair.
-        let mut cells = lpp_multi_rtt_provide_to_measurements(&msg);
-        cells.extend(lpp_dl_tdoa_provide_to_measurements(&msg));
-        cells
+    if !ecid.is_empty() {
+        return ecid;
+    }
+    // #903 review: a report answering a Multi-RTT + DL-TDOA request carries both
+    // sets. Both are kept, so the solver falls back to DL-TDOA when the
+    // Multi-RTT halves do not pair.
+    let mut cells = lpp_multi_rtt_provide_to_measurements(msg);
+    cells.extend(lpp_dl_tdoa_provide_to_measurements(msg));
+    cells
+}
+
+/// What an uplink LPP message is to a location session (#3099).
+#[derive(Debug, Clone)]
+pub enum LppUplink {
+    /// `ProvideLocationInformation`, with the measurements this LMF can use.
+    Location(Vec<CellMeasurement>),
+    /// `Abort` or `Error`, by name: the UE ends the transaction (TS 37.355 §5.4,
+    /// §5.5).
+    Ended(&'static str),
+    /// `RequestAssistanceData` (§5.2.1). `None` when its IEs are of a later
+    /// release than this codec reads.
+    AssistanceRequest(Option<Box<lpp::RequestAssistanceData_r9_IEs>>),
+    /// No body: an acknowledgement (§4.3.3).
+    NoBody,
+    /// A body a target device does not send in a location session, by name.
+    Unexpected(&'static str),
+}
+
+/// Decode an uplink LPP message of a location session: its transaction and what
+/// it is.
+pub fn decode_lpp_uplink(
+    bytes: &[u8],
+) -> Result<(Option<lpp::LPP_TransactionID>, LppUplink), String> {
+    use lpp::LPP_MessageBody_c1 as B;
+    let msg = decode_lpp(bytes)?;
+    let uplink = match (msg.lpp_message_body.as_ref(), c1(&msg)) {
+        (None, _) => LppUplink::NoBody,
+        (_, Some(B::ProvideLocationInformation(_))) => {
+            LppUplink::Location(reported_measurements(&msg))
+        }
+        (_, Some(B::Abort(_))) => LppUplink::Ended("Abort"),
+        (_, Some(B::Error(_))) => LppUplink::Ended("Error"),
+        (_, Some(B::RequestAssistanceData(r))) => {
+            LppUplink::AssistanceRequest(match &r.critical_extensions {
+                lpp::RequestAssistanceDataCriticalExtensions::C1(
+                    lpp::RequestAssistanceDataCriticalExtensions_c1::RequestAssistanceData_r9(ies),
+                ) => Some(Box::new(ies.clone())),
+                _ => None,
+            })
+        }
+        (_, Some(other)) => LppUplink::Unexpected(body_name(other)),
+        (_, None) => LppUplink::Unexpected("a body of a later release"),
     };
-    Ok((request_id, cells))
+    Ok((msg.transaction_id, uplink))
+}
+
+/// `CommonIEsError.errorCause` `lppMessageBodyError` (TS 37.355 §6.4.1).
+pub const LPP_ERROR_MESSAGE_BODY: u8 = 2;
+/// `CommonIEsError.errorCause` `undefined`.
+pub const LPP_ERROR_UNDEFINED: u8 = 0;
+
+/// Encode an LPP `Error` on `transaction_id` when it is known (TS 37.355 §5.4.2,
+/// §5.4.3).
+pub fn build_lpp_error(
+    transaction_id: Option<lpp::LPP_TransactionID>,
+    cause: u8,
+) -> Result<Vec<u8>, String> {
+    let msg = lpp::LPP_Message {
+        transaction_id,
+        end_transaction: lpp::LPP_MessageEndTransaction(true),
+        sequence_number: None,
+        acknowledgement: None,
+        lpp_message_body: Some(lpp::LPP_MessageBody::C1(lpp::LPP_MessageBody_c1::Error(
+            lpp::Error::Error_r9(lpp::Error_r9_IEs {
+                common_i_es_error: Some(lpp::CommonIEsError {
+                    error_cause: lpp::CommonIEsErrorErrorCause(cause),
+                }),
+                extensions: Default::default(),
+            }),
+        ))),
+    };
+    encode(&msg, "Error")
+}
+
+/// "Not supported by the server", in every `…LocationServerErrorCauses`.
+const AD_NOT_SUPPORTED: u8 = 1;
+/// "Supported but currently not available by the server".
+const AD_NOT_AVAILABLE: u8 = 2;
+/// Part of each: A-GNSS "partly not supported and partly not available", NR
+/// DL-TDOA "not provided assistance data not supported by the server".
+const AD_PARTLY: u8 = 3;
+
+/// Answer a UE's `RequestAssistanceData` on its transaction (#3099; TS 37.355
+/// §5.2.1 step 2) with what this LMF has: the GNSS `reference` location
+/// (latitude, longitude, uncertainty in metres) and the DL-PRS assistance data
+/// `dl_prs` of the session. What it does not have is named with its error cause
+/// (§5.4.3: "indications on other information that is not supported").
+pub fn build_lpp_assistance_answer(
+    transaction_id: Option<lpp::LPP_TransactionID>,
+    asked: Option<&lpp::RequestAssistanceData_r9_IEs>,
+    reference: Option<(f64, f64, f64)>,
+    dl_prs: Option<&lpp::NR_DL_PRS_AssistanceData_r16>,
+) -> Result<Vec<u8>, String> {
+    let mut ies = lpp::ProvideAssistanceData_r9_IEs {
+        common_i_es_provide_assistance_data: None,
+        a_gnss_provide_assistance_data: None,
+        otdoa_provide_assistance_data: None,
+        epdu_provide_assistance_data: None,
+        extensions: Default::default(),
+    };
+    if let Some(gnss) = asked.and_then(|a| a.a_gnss_request_assistance_data.as_ref()) {
+        let common = gnss.gnss_common_assist_data_req.as_ref();
+        let wants_reference = common.is_some_and(|c| c.gnss_reference_location_req.is_some());
+        let wants_more = !wants_reference
+            || gnss.gnss_generic_assist_data_req.is_some()
+            || common.is_some_and(|c| {
+                c.gnss_reference_time_req.is_some()
+                    || c.gnss_ionospheric_model_req.is_some()
+                    || c.gnss_earth_orientation_parameters_req.is_some()
+            });
+        let location = reference
+            .filter(|_| wants_reference)
+            .map(|(lat, lon, m)| gnss_reference_location(lat, lon, m));
+        let missing = wants_reference && location.is_none();
+        let cause = match (wants_more, missing) {
+            (true, true) => Some(AD_PARTLY),
+            (true, false) => Some(AD_NOT_SUPPORTED),
+            (false, true) => Some(AD_NOT_AVAILABLE),
+            (false, false) => None,
+        };
+        ies.a_gnss_provide_assistance_data = Some(lpp::A_GNSS_ProvideAssistanceData {
+            gnss_common_assist_data: location.map(|l| lpp::GNSS_CommonAssistData {
+                gnss_reference_time: None,
+                gnss_reference_location: Some(l),
+                gnss_ionospheric_model: None,
+                gnss_earth_orientation_parameters: None,
+                extensions: Default::default(),
+            }),
+            gnss_generic_assist_data: None,
+            gnss_error: cause.map(|c| {
+                lpp::A_GNSS_Error::LocationServerErrorCauses(lpp::GNSS_LocationServerErrorCauses {
+                    cause: lpp::GNSS_LocationServerErrorCausesCause(c),
+                })
+            }),
+            extensions: Default::default(),
+        });
+    }
+    if asked.is_some_and(|a| a.otdoa_request_assistance_data.is_some()) {
+        ies.otdoa_provide_assistance_data = Some(lpp::OTDOA_ProvideAssistanceData {
+            otdoa_reference_cell_info: None,
+            otdoa_neighbour_cell_info: None,
+            otdoa_error: Some(lpp::OTDOA_Error::LocationServerErrorCauses(
+                lpp::OTDOA_LocationServerErrorCauses {
+                    cause: lpp::OTDOA_LocationServerErrorCausesCause(AD_NOT_SUPPORTED),
+                },
+            )),
+            extensions: Default::default(),
+        });
+    }
+    let nr = asked.map(|a| &a.extensions);
+    if nr.is_some_and(|x| x.nr_multi_rtt_request_assistance_data_r16.is_some()) {
+        ies.extensions.nr_multi_rtt_provide_assistance_data_r16 =
+            Some(lpp::NR_Multi_RTT_ProvideAssistanceData_r16 {
+                nr_dl_prs_assistance_data_r16: dl_prs.cloned(),
+                nr_selected_dl_prs_index_list_r16: None,
+                nr_multi_rtt_error_r16: dl_prs.is_none().then_some(
+                    lpp::NR_Multi_RTT_Error_r16::LocationServerErrorCauses_r16(
+                        lpp::NR_Multi_RTT_LocationServerErrorCauses_r16 {
+                            cause_r16: lpp::NR_Multi_RTT_LocationServerErrorCauses_r16Cause_r16(
+                                AD_NOT_AVAILABLE,
+                            ),
+                        },
+                    ),
+                ),
+                extensions: Default::default(),
+            });
+    }
+    if let Some(tdoa) = nr.and_then(|x| x.nr_dl_tdoa_request_assistance_data_r16.as_ref()) {
+        // nr-AdType bit 1, posCalc: data for a position the UE calculates, which
+        // this LMF does not provide.
+        let pos_calc = tdoa.nr_ad_type_r16.0.get(1).is_some_and(|b| *b);
+        let cause = match (dl_prs.is_some(), pos_calc) {
+            (false, _) => Some(AD_NOT_AVAILABLE),
+            (true, true) => Some(AD_PARTLY),
+            (true, false) => None,
+        };
+        ies.extensions.nr_dl_tdoa_provide_assistance_data_r16 =
+            Some(lpp::NR_DL_TDOA_ProvideAssistanceData_r16 {
+                nr_dl_prs_assistance_data_r16: dl_prs.cloned(),
+                nr_selected_dl_prs_index_list_r16: None,
+                nr_position_calculation_assistance_r16: None,
+                nr_dl_tdoa_error_r16: cause.map(|c| {
+                    lpp::NR_DL_TDOA_Error_r16::LocationServerErrorCauses_r16(
+                        lpp::NR_DL_TDOA_LocationServerErrorCauses_r16 {
+                            cause_r16: lpp::NR_DL_TDOA_LocationServerErrorCauses_r16Cause_r16(c),
+                        },
+                    )
+                }),
+                extensions: Default::default(),
+            });
+    }
+    if nr.is_some_and(|x| x.nr_dl_ao_d_request_assistance_data_r16.is_some()) {
+        ies.extensions.nr_dl_ao_d_provide_assistance_data_r16 =
+            Some(lpp::NR_DL_AoD_ProvideAssistanceData_r16 {
+                nr_dl_prs_assistance_data_r16: None,
+                nr_selected_dl_prs_index_list_r16: None,
+                nr_position_calculation_assistance_r16: None,
+                nr_dl_ao_d_error_r16: Some(
+                    lpp::NR_DL_AoD_Error_r16::LocationServerErrorCauses_r16(
+                        lpp::NR_DL_AoD_LocationServerErrorCauses_r16 {
+                            cause_r16: lpp::NR_DL_AoD_LocationServerErrorCauses_r16Cause_r16(
+                                AD_NOT_SUPPORTED,
+                            ),
+                        },
+                    ),
+                ),
+                extensions: Default::default(),
+            });
+    }
+    let msg = lpp::LPP_Message {
+        transaction_id,
+        end_transaction: lpp::LPP_MessageEndTransaction(true),
+        sequence_number: None,
+        acknowledgement: None,
+        lpp_message_body: Some(lpp::LPP_MessageBody::C1(
+            lpp::LPP_MessageBody_c1::ProvideAssistanceData(lpp::ProvideAssistanceData {
+                critical_extensions: lpp::ProvideAssistanceDataCriticalExtensions::C1(
+                    lpp::ProvideAssistanceDataCriticalExtensions_c1::ProvideAssistanceData_r9(ies),
+                ),
+            }),
+        )),
+    };
+    encode(&msg, "ProvideAssistanceData")
 }
 
 // ---------------------------------------------------------------------------

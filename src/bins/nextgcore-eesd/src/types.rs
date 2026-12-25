@@ -1548,6 +1548,14 @@ pub fn parse_rfc3339_to_epoch(s: &str) -> Option<i64> {
     let hour: i64 = s.get(11..13)?.parse().ok()?;
     let minute: i64 = s.get(14..16)?.parse().ok()?;
     let second: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
 
     let mut rest = &s[19..];
     if let Some(stripped) = rest.strip_prefix('.') {
@@ -1570,6 +1578,9 @@ pub fn parse_rfc3339_to_epoch(s: &str) -> Option<i64> {
         } else {
             (tz.parse::<i64>().ok()?, 0)
         };
+        if !(0..24).contains(&h) || !(0..60).contains(&m) {
+            return None;
+        }
         sign * (h * 3600 + m * 60)
     };
 
@@ -1888,6 +1899,15 @@ mod tests {
     /// absent = never-expires.
     #[test]
     fn test_exp_time_parse_and_expiry() {
+        for bad in [
+            "2030-13-01T00:00:00Z",
+            "2030-01-01T24:00:00Z",
+            "2030-01-01T00:00:00+9223372036854775807:00",
+            "2030-01-01T00:00:00+-1:00",
+            "tomorrow, at about noon",
+        ] {
+            assert_eq!(parse_rfc3339_to_epoch(bad), None, "{bad}");
+        }
         let e = parse_rfc3339_to_epoch("1970-01-01T00:00:00Z").unwrap();
         assert_eq!(e, 0);
         let e2 = parse_rfc3339_to_epoch("2000-01-01T00:00:00Z").unwrap();

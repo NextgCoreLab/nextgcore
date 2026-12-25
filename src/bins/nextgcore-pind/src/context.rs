@@ -126,22 +126,37 @@ pub struct PinElement {
     /// PIND-07.
     pub pegc_rank: Option<PegcRank>,
     /// Per-element heartbeat timer (seconds) — the maximum gap allowed between
-    /// keep-alives before the element is reaped. PIND-09.
+    /// keep-alives before a PEMC counts as not available. PIND-09.
     pub heartbeat_timer: u64,
     /// Last keep-alive timestamp (epoch seconds). PIND-09.
     pub last_heartbeat: u64,
+    /// Since when (epoch seconds) the element is not available (#3135): a PEMC
+    /// that missed its heartbeat, or any element that a PEMC reported.
+    pub unavailable_since: Option<u64>,
+    /// Where a PEMC takes notifications about its PIN (#3136).
+    pub notification_uri: Option<String>,
+}
+
+impl PinElement {
+    pub fn is_available(&self) -> bool {
+        self.unavailable_since.is_none()
+    }
 }
 
 /// Default PIN lifetime (24h) used when no CLI/config override is supplied.
 pub const DEFAULT_PIN_LIFETIME_SECS: u64 = 86_400;
 /// Default per-PIN heartbeat timer (seconds) used when no override is supplied.
 pub const DEFAULT_HEARTBEAT_SECS: u64 = 30;
+/// Default number of PINs one owner may have (#3139).
+pub const DEFAULT_MAX_PINS_PER_OWNER: usize = 16;
+/// Default number of elements one PIN may have (#3138).
+pub const DEFAULT_MAX_ELEMENTS_PER_PIN: usize = 256;
 
 /// Current wall-clock time in seconds since the Unix epoch.
 ///
 /// Falls back to `0` on the (practically impossible) pre-epoch clock so this
 /// never panics on a request-serving path.
-fn now_epoch_secs() -> u64 {
+pub fn now_epoch_secs() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -199,6 +214,8 @@ pub struct PinElementRegistration {
     pub vendor_name: Option<String>,
     /// Device description (optional IE). PIND-05.
     pub device_description: Option<String>,
+    /// Where a PEMC takes notifications about its PIN (#3136).
+    pub notification_uri: Option<String>,
 }
 
 impl PinElementRegistration {
@@ -213,6 +230,7 @@ impl PinElementRegistration {
             mac_address: None,
             vendor_name: None,
             device_description: None,
+            notification_uri: None,
         }
     }
 
@@ -229,13 +247,61 @@ impl PinElementRegistration {
     }
 }
 
-/// Statistics returned by a single liveness reaper pass (PIND-09).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What the server did to a PIN on its own account (TS 23.542 §8.5.3.2.3, §8.5.13.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinEvent {
+    Deleted,
+    /// Its time is over, but it is valid until `validity_end` (epoch seconds) and
+    /// can be activated again.
+    Deactivated {
+        validity_end: u64,
+    },
+}
+
+/// A notification to the PEMCs of a PIN.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinNotice {
+    pub pin_id: String,
+    pub uris: Vec<String>,
+    pub event: PinEvent,
+}
+
+/// What a single liveness pass changed (PIND-09).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReapStats {
-    /// Elements deregistered for missing their heartbeat timer.
-    pub reaped_elements: usize,
-    /// PINs deleted for passing their expiration time.
+    /// PEMCs that missed their heartbeat and are not available now.
+    pub unavailable_pemcs: usize,
+    /// Elements removed after a long time without being available.
+    pub removed_elements: usize,
+    /// PINs set inactive at their expiration time.
+    pub deactivated_pins: usize,
+    /// PINs deleted at their expiration time.
     pub deleted_pins: usize,
+    /// Whom to tell.
+    pub notices: Vec<PinNotice>,
+}
+
+/// The part of a PIN profile that a client may set. In a change, `None` leaves a
+/// member as it is, and `Some(None)` removes it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PinProfileChange {
+    pub name: Option<String>,
+    pub notification_uri: Option<Option<String>>,
+    /// UEs that may add their own elements, besides the owner and the PEMCs.
+    pub allowed_ue_ids: Option<Vec<String>>,
+    /// How long from now the PIN stays valid, in seconds.
+    pub validity_duration: Option<Option<u64>>,
+}
+
+/// A change of a PIN (TS 23.542 §8.5.10, §8.5.13).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PinChange {
+    pub profile: PinProfileChange,
+    /// Activate or deactivate the PIN.
+    pub active: Option<bool>,
+    /// The proposed expiration time (epoch seconds). The server grants at most its
+    /// own lifetime from now.
+    pub expiration_time: Option<u64>,
 }
 
 /// Personal IoT Network
@@ -262,6 +328,29 @@ pub struct PersonalIotNetwork {
     /// Heartbeat timer (seconds). Mandatory PIN-create response IE per
     /// TS 23.542 §8.5.2.3.3 Table 8.5.2.3.3-1. Seeds each element's heartbeat.
     pub heartbeat_timer: u64,
+    /// Where the client that created the PIN takes notifications (#3136).
+    pub notification_uri: Option<String>,
+    /// UEs that may add their own elements, besides the owner and the PEMCs (#3138).
+    pub allowed_ue_ids: Vec<String>,
+    /// Until when (epoch seconds) an expired PIN is kept inactive (§8.5.13.1).
+    pub validity_end: Option<u64>,
+}
+
+impl PersonalIotNetwork {
+    fn apply_profile(&mut self, change: PinProfileChange, now: u64) {
+        if let Some(name) = change.name {
+            self.name = name;
+        }
+        if let Some(uri) = change.notification_uri {
+            self.notification_uri = uri;
+        }
+        if let Some(allowed) = change.allowed_ue_ids {
+            self.allowed_ue_ids = allowed;
+        }
+        if let Some(duration) = change.validity_duration {
+            self.validity_end = duration.map(|d| now.saturating_add(d));
+        }
+    }
 }
 
 /// Error type for authorization-gated context operations.
@@ -278,6 +367,15 @@ pub enum PinContextError {
     NoPegcAvailable,
     /// The maximum number of PINs has been reached. Cause: `MAX_PINS_REACHED`
     MaxPinsReached,
+    /// The owner has as many PINs as one owner may have (#3139).
+    MaxPinsPerOwnerReached,
+    /// The PIN has as many elements as a PIN may have (#3138).
+    MaxElementsReached,
+    /// The caller may not add an element to this PIN (TS 23.542 §6.3.5).
+    ElementNotAllowed,
+    /// The PIN is deactivated: no element joins it, and its services are not
+    /// accessible (TS 23.542 §8.5.13.1).
+    PinNotActive,
     /// The requested resource (PIN or element) was not found.
     NotFound,
 }
@@ -290,6 +388,10 @@ impl PinContextError {
             PinContextError::RelayOnlyForPegc => "RELAY_ONLY_FOR_PEGC",
             PinContextError::NoPegcAvailable => "NO_PEGC_AVAILABLE",
             PinContextError::MaxPinsReached => "MAX_PINS_REACHED",
+            PinContextError::MaxPinsPerOwnerReached => "MAX_PINS_PER_OWNER_REACHED",
+            PinContextError::MaxElementsReached => "MAX_ELEMENTS_REACHED",
+            PinContextError::ElementNotAllowed => "ELEMENT_NOT_ALLOWED",
+            PinContextError::PinNotActive => "PIN_NOT_ACTIVE",
             PinContextError::NotFound => "NOT_FOUND",
         }
     }
@@ -309,6 +411,15 @@ impl PinContextError {
                  (or PEMC-as-PEGC) element is registered for the owner"
             }
             PinContextError::MaxPinsReached => "The maximum number of PINs has been reached",
+            PinContextError::MaxPinsPerOwnerReached => {
+                "The owner has the maximum number of PINs of one owner"
+            }
+            PinContextError::MaxElementsReached => "The PIN has the maximum number of elements",
+            PinContextError::ElementNotAllowed => {
+                "Only the PIN owner, a PEMC of the PIN or a UE that the PIN profile \
+                 allows may add an element"
+            }
+            PinContextError::PinNotActive => "The PIN is deactivated",
             PinContextError::NotFound => "The requested resource was not found",
         }
     }
@@ -362,30 +473,153 @@ fn authorize_element_caller(
         Ok(())
     } else {
         log::debug!(
-            "PIN element {element_id}: caller {caller:?} is neither the element nor the \
-             owner/PEMC of PIN {}",
+            "PIN element {element_id}: refused, not from the element nor from the owner or \
+             a PEMC of PIN {}",
             element.pin_id
         );
         Err(PinContextError::PemcRequiresOwner)
     }
 }
 
-/// Pick the lowest-id member of `pin` whose granted role equals `role`,
-/// excluding `exclude_id`. Used by the PIND-07 take-over to promote the
-/// lowest-id secondary/backup.
-fn lowest_id_member_with_role(
-    pin: &PersonalIotNetwork,
+/// The available element with `role` that registered first, in the PINs that `in_pin` accepts.
+fn first_available(
     elements: &HashMap<String, PinElement>,
     role: PinElementRole,
-    exclude_id: &str,
+    in_pin: impl Fn(&str) -> bool,
 ) -> Option<String> {
-    pin.member_ids
-        .iter()
-        .filter(|id| id.as_str() != exclude_id)
-        .filter_map(|id| elements.get(id))
-        .filter(|e| e.role == role)
+    elements
+        .values()
+        .filter(|e| e.role == role && e.is_available() && in_pin(&e.pin_id))
         .map(|e| e.element_id.clone())
         .min_by_key(|id| id_seq(id))
+}
+
+/// Settle who is primary PEMC and default PEGC in the PINs of `owner` after an
+/// element came, went, or became (un)available (PIND-07; TS 23.542 §6.5.2,
+/// §6.5.3, §8.5.10). An available holder stays. One PEGC can serve several PINs
+/// of its owner, so all of them are looked at (#3134). A holder that is not
+/// available stays only while nobody can take over.
+fn settle_roles(
+    pins: &mut HashMap<String, PersonalIotNetwork>,
+    elements: &mut HashMap<String, PinElement>,
+    owner: &str,
+) {
+    let owned: Vec<String> = pins
+        .values()
+        .filter(|p| p.owner_supi == owner)
+        .map(|p| p.pin_id.clone())
+        .collect();
+    for pin_id in &owned {
+        let Some(pin) = pins.get(pin_id) else {
+            continue;
+        };
+        let available = |id: &String| elements.get(id).is_some_and(PinElement::is_available);
+        let known = |id: &String| elements.contains_key(id);
+        let is_gateway = |id: &String| {
+            elements
+                .get(id)
+                .is_some_and(|e| e.role == PinElementRole::Pegc)
+        };
+        let here = |p: &str| p == pin_id;
+
+        let pemc = pin.primary_pemc_id.clone();
+        let pemc = pemc
+            .clone()
+            .filter(available)
+            .or_else(|| first_available(elements, PinElementRole::Pemc, here))
+            .or(pemc.filter(known));
+        let pegc = pin.default_pegc_id.clone();
+        let pegc = pegc
+            .clone()
+            .filter(|id| available(id) && is_gateway(id))
+            .or_else(|| first_available(elements, PinElementRole::Pegc, here))
+            .or_else(|| {
+                // Only a PIN that had one takes a gateway of another PIN.
+                pegc.as_ref().filter(|id| !available(id))?;
+                first_available(elements, PinElementRole::Pegc, |p| {
+                    owned.iter().any(|o| o == p)
+                })
+            })
+            .or(pegc.filter(known));
+
+        let Some(pin) = pins.get_mut(pin_id) else {
+            continue;
+        };
+        for (what, held, next) in [
+            ("primary PEMC", &mut pin.primary_pemc_id, &pemc),
+            ("default PEGC", &mut pin.default_pegc_id, &pegc),
+        ] {
+            if held != next {
+                log::info!("PIN {pin_id}: the {what} is {next:?} (was {held:?})");
+                held.clone_from(next);
+            }
+        }
+        for id in &pin.member_ids {
+            let Some(element) = elements.get_mut(id) else {
+                continue;
+            };
+            match element.role {
+                PinElementRole::Pemc => {
+                    element.pemc_rank = Some(if pemc.as_ref() == Some(id) {
+                        PemcRank::Primary
+                    } else {
+                        PemcRank::Secondary
+                    });
+                }
+                PinElementRole::Pegc => {
+                    element.pegc_rank = Some(if pegc.as_ref() == Some(id) {
+                        PegcRank::Default
+                    } else {
+                        PegcRank::Backup
+                    });
+                }
+                PinElementRole::Regular => {}
+            }
+            element.gateway_id.clone_from(&pegc);
+        }
+    }
+}
+
+/// Remove a PIN, its elements and its entry in the owner index, and settle the
+/// roles in the owner's other PINs.
+fn remove_pin_locked(
+    pins: &mut HashMap<String, PersonalIotNetwork>,
+    owners: &mut HashMap<String, Vec<String>>,
+    elements: &mut HashMap<String, PinElement>,
+    pin_id: &str,
+) -> Option<PersonalIotNetwork> {
+    let pin = pins.remove(pin_id)?;
+    if let Some(owned) = owners.get_mut(&pin.owner_supi) {
+        owned.retain(|id| id != pin_id);
+        if owned.is_empty() {
+            owners.remove(&pin.owner_supi);
+        }
+    }
+    for id in &pin.member_ids {
+        elements.remove(id);
+    }
+    settle_roles(pins, elements, &pin.owner_supi);
+    Some(pin)
+}
+
+/// The addresses to notify about `pin`: of its creator and of its PEMCs.
+fn notification_uris(
+    pin: &PersonalIotNetwork,
+    elements: &HashMap<String, PinElement>,
+) -> Vec<String> {
+    let mut uris: Vec<String> = pin.notification_uri.iter().cloned().collect();
+    for uri in pin
+        .member_ids
+        .iter()
+        .filter_map(|id| elements.get(id))
+        .filter(|e| e.role == PinElementRole::Pemc)
+        .filter_map(|e| e.notification_uri.as_ref())
+    {
+        if !uris.contains(uri) {
+            uris.push(uri.clone());
+        }
+    }
+    uris
 }
 
 /// PIN Context
@@ -412,6 +646,13 @@ pub struct PinContext {
     next_id: AtomicUsize,
     /// Maximum PINs
     max_pins: usize,
+    /// Maximum PINs of one owner (#3139).
+    max_pins_per_owner: usize,
+    /// Maximum elements of one PIN (#3138).
+    max_elements_per_pin: usize,
+    /// How long an element may be unavailable before it is removed (seconds); 0
+    /// keeps it (#3135).
+    element_removal_secs: u64,
     /// Default PIN lifetime (seconds) applied at create (PIND-03).
     default_pin_lifetime_secs: u64,
     /// Default per-PIN heartbeat timer (seconds) applied at create (PIND-03).
@@ -433,6 +674,9 @@ impl PinContext {
             owner_index: RwLock::new(HashMap::new()),
             next_id: AtomicUsize::new(boot_id_base()),
             max_pins: 0,
+            max_pins_per_owner: DEFAULT_MAX_PINS_PER_OWNER,
+            max_elements_per_pin: DEFAULT_MAX_ELEMENTS_PER_PIN,
+            element_removal_secs: 0,
             default_pin_lifetime_secs: DEFAULT_PIN_LIFETIME_SECS,
             default_heartbeat_secs: DEFAULT_HEARTBEAT_SECS,
             require_pegc_at_create: false,
@@ -455,6 +699,19 @@ impl PinContext {
     pub fn set_lifecycle_defaults(&mut self, lifetime_secs: u64, heartbeat_secs: u64) {
         self.default_pin_lifetime_secs = lifetime_secs;
         self.default_heartbeat_secs = heartbeat_secs;
+    }
+
+    /// Limits of one owner and of one PIN, and the time after which an element that
+    /// is not available is removed (0: never).
+    pub fn set_limits(
+        &mut self,
+        max_pins_per_owner: usize,
+        max_elements_per_pin: usize,
+        element_removal_secs: u64,
+    ) {
+        self.max_pins_per_owner = max_pins_per_owner;
+        self.max_elements_per_pin = max_elements_per_pin;
+        self.element_removal_secs = element_removal_secs;
     }
 
     /// PIND-08: require an available PEGC at PIN create (otherwise creation
@@ -557,21 +814,9 @@ impl PinContext {
                 .map(|p| p.owner_supi == owner_supi)
                 .unwrap_or(false)
         };
-        // Primary: gateway-capable elements (granted PEGC role) owned by the caller.
-        let gateway = elements
-            .values()
-            .filter(|e| e.role == PinElementRole::Pegc && owner_owns(&e.pin_id))
-            .map(|e| e.element_id.clone())
-            .min_by_key(|id| id_seq(id));
-        if gateway.is_some() {
-            return gateway;
-        }
-        // Fallback: a PEMC may itself act as PEGC.
-        elements
-            .values()
-            .filter(|e| e.role == PinElementRole::Pemc && owner_owns(&e.pin_id))
-            .map(|e| e.element_id.clone())
-            .min_by_key(|id| id_seq(id))
+        first_available(elements, PinElementRole::Pegc, owner_owns)
+            // Fallback: a PEMC may itself act as PEGC.
+            .or_else(|| first_available(elements, PinElementRole::Pemc, owner_owns))
     }
 
     /// Create a new Personal IoT Network.
@@ -582,8 +827,8 @@ impl PinContext {
     /// fails with `NoPegcAvailable`.
     pub fn pin_create(
         &self,
-        name: &str,
         owner_supi: &str,
+        profile: PinProfileChange,
     ) -> Result<PersonalIotNetwork, PinContextError> {
         let mut pins = self
             .pin_networks
@@ -602,18 +847,26 @@ impl PinContext {
             log::error!("Maximum PINs [{}] reached", self.max_pins);
             return Err(PinContextError::MaxPinsReached);
         }
+        if owners.get(owner_supi).map_or(0, Vec::len) >= self.max_pins_per_owner {
+            log::warn!(
+                "PIN create denied: the owner has {} PINs, the most of one owner",
+                self.max_pins_per_owner
+            );
+            return Err(PinContextError::MaxPinsPerOwnerReached);
+        }
 
         // PIND-08: PEGC candidate selection over the owner's existing elements.
         let default_pegc_id = self.select_pegc_candidate(owner_supi, &pins, &elements);
         if self.require_pegc_at_create && default_pegc_id.is_none() {
-            log::warn!("PIN create denied for owner={owner_supi}: no PEGC available");
+            log::warn!("PIN create denied: no PEGC available");
             return Err(PinContextError::NoPegcAvailable);
         }
 
         let pin_id = self.alloc_id("pin");
-        let pin = PersonalIotNetwork {
+        let now = now_epoch_secs();
+        let mut pin = PersonalIotNetwork {
             pin_id: pin_id.clone(),
-            name: name.to_string(),
+            name: "Unnamed PIN".to_string(),
             owner_supi: owner_supi.to_string(),
             primary_pemc_id: None,
             default_pegc_id,
@@ -621,9 +874,13 @@ impl PinContext {
             active: true,
             // PIND-03: mandatory Expiration time + Heartbeat Timer assigned at
             // create from the configured lifecycle defaults.
-            expiration_time: now_epoch_secs().saturating_add(self.default_pin_lifetime_secs),
+            expiration_time: now.saturating_add(self.default_pin_lifetime_secs),
             heartbeat_timer: self.default_heartbeat_secs,
+            notification_uri: None,
+            allowed_ue_ids: Vec::new(),
+            validity_end: None,
         };
+        pin.apply_profile(profile, now);
 
         owners
             .entry(owner_supi.to_string())
@@ -632,12 +889,59 @@ impl PinContext {
         pins.insert(pin_id, pin.clone());
 
         log::info!(
-            "PIN created: {} (owner={}, default_pegc={:?})",
+            "PIN created: {} (default_pegc={:?})",
             pin.pin_id,
-            owner_supi,
             pin.default_pegc_id
         );
         Ok(pin)
+    }
+
+    /// Change a PIN: its profile, its expiration time and whether it is active
+    /// (#3136; TS 23.542 §8.5.10, §8.5.13). Only for its owner and its PEMCs.
+    pub fn pin_update(
+        &self,
+        pin_id: &str,
+        change: PinChange,
+        caller_supi: Option<&str>,
+    ) -> Result<PersonalIotNetwork, PinContextError> {
+        self.pin_update_at(pin_id, change, caller_supi, now_epoch_secs())
+    }
+
+    fn pin_update_at(
+        &self,
+        pin_id: &str,
+        change: PinChange,
+        caller_supi: Option<&str>,
+        now: u64,
+    ) -> Result<PersonalIotNetwork, PinContextError> {
+        let mut pins = self
+            .pin_networks
+            .write()
+            .map_err(|_| PinContextError::NotFound)?;
+        let elements = self
+            .elements
+            .read()
+            .map_err(|_| PinContextError::NotFound)?;
+        let pin = pins.get_mut(pin_id).ok_or(PinContextError::NotFound)?;
+        if !caller_is_owner_or_pemc(pin, caller_supi.unwrap_or(""), &elements) {
+            log::warn!("PIN {pin_id}: change denied, not from its owner or a PEMC");
+            return Err(PinContextError::PemcRequiresOwner);
+        }
+        pin.apply_profile(change.profile, now);
+        let latest = now.saturating_add(self.default_pin_lifetime_secs);
+        if let Some(proposed) = change.expiration_time {
+            pin.expiration_time = proposed.min(latest);
+        }
+        if let Some(active) = change.active {
+            if active && now > pin.expiration_time {
+                pin.expiration_time = latest;
+            }
+            if pin.active != active {
+                log::info!("PIN {pin_id}: active={active}");
+            }
+            pin.active = active;
+        }
+        Ok(pin.clone())
     }
 
     /// Delete a PIN (PIND-04: authorized — caller must be the PIN owner or a
@@ -669,25 +973,13 @@ impl PinContext {
         {
             let pin = pins.get(pin_id).ok_or(PinContextError::NotFound)?;
             if !caller_is_owner_or_pemc(pin, caller_supi.unwrap_or(""), &elements) {
-                log::warn!(
-                    "PIN delete denied: caller={:?} is not owner/PEMC of PIN {} (owner={})",
-                    caller_supi,
-                    pin_id,
-                    pin.owner_supi
-                );
+                log::warn!("PIN {pin_id}: delete denied, not from its owner or a PEMC");
                 return Err(PinContextError::PemcRequiresOwner);
             }
         }
 
-        let pin = pins.remove(pin_id).ok_or(PinContextError::NotFound)?;
-        // Remove from owner index
-        if let Some(owned) = owners.get_mut(&pin.owner_supi) {
-            owned.retain(|id| id != pin_id);
-        }
-        // Remove all member elements
-        for elem_id in &pin.member_ids {
-            elements.remove(elem_id);
-        }
+        let pin = remove_pin_locked(&mut pins, &mut owners, &mut elements, pin_id)
+            .ok_or(PinContextError::NotFound)?;
         log::info!("PIN deleted: {pin_id}");
         Ok(pin)
     }
@@ -752,6 +1044,10 @@ impl PinContext {
     /// cardinality ranks.
     /// PIND-09: seeds the per-element heartbeat timer and last-seen timestamp.
     ///
+    /// #3138: the caller is the owner, a PEMC, or a UE that the PIN profile
+    /// allows. `None` is an anonymous one, which the handler admits only in the
+    /// `dev` profile.
+    ///
     /// Returns `Err(PinContextError::NotFound)` when `pin_id` does not exist.
     pub fn element_register(
         &self,
@@ -774,13 +1070,28 @@ impl PinContext {
         // Only the PIN owner or an existing PEMC may be granted an elevated
         // role; everyone else is downgraded to Regular.
         let authorized = caller_is_owner_or_pemc(pin, caller_supi.unwrap_or(""), &elements);
+        if let Some(caller) = caller_supi.filter(|_| !authorized) {
+            if !pin.allowed_ue_ids.iter().any(|allowed| allowed == caller) {
+                log::warn!("PIN {pin_id}: element denied, its UE is not allowed");
+                return Err(PinContextError::ElementNotAllowed);
+            }
+        }
+        if !pin.active {
+            return Err(PinContextError::PinNotActive);
+        }
+        if pin.member_ids.len() >= self.max_elements_per_pin {
+            log::warn!(
+                "PIN {pin_id}: element denied, the PIN has {} of them",
+                pin.member_ids.len()
+            );
+            return Err(PinContextError::MaxElementsReached);
+        }
         let granted_role = match reg.element_type {
             PinElementType::ManagementEntity if authorized => PinElementRole::Pemc,
             PinElementType::Gateway if authorized => PinElementRole::Pegc,
             PinElementType::ManagementEntity | PinElementType::Gateway => {
                 log::info!(
-                    "PINE role downgraded to Regular: caller={caller_supi:?} not authorized for \
-                     {:?} on PIN {pin_id}",
+                    "PINE role downgraded to Regular: not authorized for {:?} on PIN {pin_id}",
                     reg.element_type
                 );
                 PinElementRole::Regular
@@ -790,29 +1101,6 @@ impl PinContext {
 
         let element_id = self.alloc_id("pe");
         let pin_client_id = self.alloc_id("pinc");
-
-        // PIND-07: assign cardinality rank and maintain the PIN's primary/default.
-        let mut pemc_rank = None;
-        let mut pegc_rank = None;
-        match granted_role {
-            PinElementRole::Pemc => {
-                if pin.primary_pemc_id.is_none() {
-                    pemc_rank = Some(PemcRank::Primary);
-                    pin.primary_pemc_id = Some(element_id.clone());
-                } else {
-                    pemc_rank = Some(PemcRank::Secondary);
-                }
-            }
-            PinElementRole::Pegc => {
-                if pin.default_pegc_id.is_none() {
-                    pegc_rank = Some(PegcRank::Default);
-                    pin.default_pegc_id = Some(element_id.clone());
-                } else {
-                    pegc_rank = Some(PegcRank::Backup);
-                }
-            }
-            PinElementRole::Regular => {}
-        }
 
         let now = now_epoch_secs();
         let element = PinElement {
@@ -824,29 +1112,38 @@ impl PinContext {
             pin_id: pin_id.to_string(),
             capabilities: reg.capabilities,
             host_supi: reg.host_supi,
-            gateway_id: pin.default_pegc_id.clone(),
+            // PIND-07: the ranks and the gateway are settled below.
+            gateway_id: None,
             relay_path: Vec::new(),
             pine_address: Some(reg.pine_address),
             port: Some(reg.port),
             mac_address: reg.mac_address,
             vendor_name: reg.vendor_name,
             device_description: reg.device_description,
-            pemc_rank,
-            pegc_rank,
+            pemc_rank: None,
+            pegc_rank: None,
             heartbeat_timer: pin.heartbeat_timer,
             last_heartbeat: now,
+            unavailable_since: None,
+            notification_uri: reg.notification_uri,
         };
 
         pin.member_ids.push(element_id.clone());
-        elements.insert(element_id, element.clone());
+        let owner = pin.owner_supi.clone();
+        elements.insert(element_id.clone(), element);
+        settle_roles(&mut pins, &mut elements, &owner);
+        let element = elements
+            .get(&element_id)
+            .cloned()
+            .ok_or(PinContextError::NotFound)?;
 
         log::info!(
             "PIN Element registered: {} (type={:?}, role={:?}, pemc_rank={:?}, pegc_rank={:?}, pin={})",
             element.element_id,
             element.element_type,
             granted_role,
-            pemc_rank,
-            pegc_rank,
+            element.pemc_rank,
+            element.pegc_rank,
             pin_id
         );
         Ok(element)
@@ -887,10 +1184,8 @@ impl PinContext {
             let pin = pins.get(&pin_id).ok_or(PinContextError::NotFound)?;
             if !caller_is_owner_or_pemc(pin, caller_supi.unwrap_or(""), &elements) {
                 log::warn!(
-                    "Element deregister denied: caller={:?} is not owner/PEMC of PIN {} (element={})",
-                    caller_supi,
-                    pin_id,
-                    element_id
+                    "Element deregister denied: not from the owner or a PEMC of PIN {pin_id} \
+                     (element={element_id})"
                 );
                 return Err(PinContextError::PemcRequiresOwner);
             }
@@ -915,75 +1210,138 @@ impl PinContext {
         element_id: &str,
         caller_supi: Option<&str>,
     ) -> Result<(), PinContextError> {
-        let pins = self
+        let mut pins = self
             .pin_networks
-            .read()
+            .write()
             .map_err(|_| PinContextError::NotFound)?;
         let mut elements = self
             .elements
             .write()
             .map_err(|_| PinContextError::NotFound)?;
         authorize_element_caller(&pins, &elements, Some(pin_id), element_id, caller_supi)?;
-        match elements.get_mut(element_id) {
-            Some(e) => {
-                e.last_heartbeat = now_epoch_secs();
-                e.status = PinElementStatus::Active;
-                log::debug!("PIN Element heartbeat: {element_id}");
-                Ok(())
-            }
-            None => Err(PinContextError::NotFound),
+        log::debug!("PIN Element heartbeat: {element_id}");
+        set_available_locked(&mut pins, &mut elements, element_id, true, now_epoch_secs());
+        Ok(())
+    }
+
+    /// A PEMC tells that an element of its PIN, whose heartbeats it gets, is gone
+    /// or back (#3135; TS 23.542 §8.5.12.1). Only for the owner and the PEMCs.
+    pub fn element_set_available(
+        &self,
+        pin_id: &str,
+        element_id: &str,
+        available: bool,
+        caller_supi: Option<&str>,
+    ) -> Result<(), PinContextError> {
+        let mut pins = self
+            .pin_networks
+            .write()
+            .map_err(|_| PinContextError::NotFound)?;
+        let mut elements = self
+            .elements
+            .write()
+            .map_err(|_| PinContextError::NotFound)?;
+        let pin = pins.get(pin_id).ok_or(PinContextError::NotFound)?;
+        if !caller_is_owner_or_pemc(pin, caller_supi.unwrap_or(""), &elements) {
+            return Err(PinContextError::PemcRequiresOwner);
         }
+        if !pin.member_ids.iter().any(|id| id == element_id) {
+            return Err(PinContextError::NotFound);
+        }
+        let now = now_epoch_secs();
+        set_available_locked(&mut pins, &mut elements, element_id, available, now);
+        Ok(())
     }
 
     /// Run one liveness reaper pass at wall-clock `now` (PIND-09).
     ///
-    /// 1. Deregisters every element whose last heartbeat is older than its
-    ///    heartbeat timer (firing PIND-07 take-over on primary/default loss).
-    /// 2. Deletes every PIN past its expiration time (cascade-removing members).
+    /// 1. A PEMC whose last heartbeat is older than its timer is not available, and
+    ///    a secondary one takes over. The PEMCs, not the server, get the heartbeats
+    ///    of the other elements (TS 23.542 §8.5.12.1).
+    /// 2. If set, an element that is not available for long is removed.
+    /// 3. A PIN past its expiration time is set inactive while it is valid, else
+    ///    deleted (§8.5.13.1). Its PEMCs are told.
     fn reap(&self, now: u64) -> ReapStats {
         let mut stats = ReapStats::default();
-
-        // ── 1. Reap elements that missed their heartbeat ────────────────────
-        if let (Ok(mut pins), Ok(mut elements)) = (self.pin_networks.write(), self.elements.write())
-        {
-            let stale: Vec<String> = elements
-                .values()
-                .filter(|e| {
-                    e.heartbeat_timer > 0
-                        && now.saturating_sub(e.last_heartbeat) > e.heartbeat_timer
-                })
-                .map(|e| e.element_id.clone())
-                .collect();
-            for id in stale {
-                if remove_element_locked(&mut pins, &mut elements, &id).is_some() {
-                    stats.reaped_elements += 1;
-                    log::info!("PIN Element reaped (heartbeat expired): {id}");
-                }
-            }
-        }
-
-        // ── 2. Delete PINs past expiration ──────────────────────────────────
-        if let (Ok(mut pins), Ok(mut owners), Ok(mut elements)) = (
+        let (Ok(mut pins), Ok(mut owners), Ok(mut elements)) = (
             self.pin_networks.write(),
             self.owner_index.write(),
             self.elements.write(),
-        ) {
-            let expired: Vec<String> = pins
-                .values()
-                .filter(|p| p.expiration_time > 0 && now > p.expiration_time)
-                .map(|p| p.pin_id.clone())
-                .collect();
-            for pin_id in expired {
-                if let Some(pin) = pins.remove(&pin_id) {
-                    if let Some(owned) = owners.get_mut(&pin.owner_supi) {
-                        owned.retain(|id| id != &pin_id);
+        ) else {
+            return stats;
+        };
+
+        let silent: Vec<String> = elements
+            .values()
+            .filter(|e| {
+                e.role == PinElementRole::Pemc
+                    && e.is_available()
+                    && e.heartbeat_timer > 0
+                    && now.saturating_sub(e.last_heartbeat) > e.heartbeat_timer
+            })
+            .map(|e| e.element_id.clone())
+            .collect();
+        // All of them first: a silent PEMC does not take over from another one.
+        stats.unavailable_pemcs = silent.len();
+        let mut owners_of_silent = std::collections::HashSet::new();
+        for id in &silent {
+            mark_available(&mut elements, id, false, now);
+            let pin = elements.get(id).and_then(|e| pins.get(&e.pin_id));
+            owners_of_silent.extend(pin.map(|p| p.owner_supi.clone()));
+        }
+        for owner in owners_of_silent {
+            settle_roles(&mut pins, &mut elements, &owner);
+        }
+
+        let gone: Vec<String> = elements
+            .values()
+            .filter(|_| self.element_removal_secs > 0)
+            .filter(|e| {
+                e.unavailable_since
+                    .is_some_and(|t| now.saturating_sub(t) > self.element_removal_secs)
+            })
+            .map(|e| e.element_id.clone())
+            .collect();
+        for id in gone {
+            if remove_element_locked(&mut pins, &mut elements, &id).is_some() {
+                stats.removed_elements += 1;
+                log::info!("PIN Element removed (not available for long): {id}");
+            }
+        }
+
+        let expired: Vec<String> = pins
+            .values()
+            .filter(|p| p.expiration_time > 0 && now > p.expiration_time)
+            .map(|p| p.pin_id.clone())
+            .collect();
+        for pin_id in expired {
+            let Some(pin) = pins.get_mut(&pin_id) else {
+                continue;
+            };
+            let uris = notification_uris(pin, &elements);
+            let event = match pin.validity_end.filter(|end| *end > now) {
+                Some(validity_end) => {
+                    if !pin.active {
+                        continue;
                     }
-                    for elem_id in &pin.member_ids {
-                        elements.remove(elem_id);
-                    }
+                    pin.active = false;
+                    stats.deactivated_pins += 1;
+                    log::info!("PIN deactivated (expired, still valid): {pin_id}");
+                    PinEvent::Deactivated { validity_end }
+                }
+                None => {
+                    remove_pin_locked(&mut pins, &mut owners, &mut elements, &pin_id);
                     stats.deleted_pins += 1;
                     log::info!("PIN deleted (expired): {pin_id}");
+                    PinEvent::Deleted
                 }
+            };
+            if !uris.is_empty() {
+                stats.notices.push(PinNotice {
+                    pin_id,
+                    uris,
+                    event,
+                });
             }
         }
 
@@ -1096,6 +1454,9 @@ impl PinContext {
                         );
                         return Err(PinContextError::RelayOnlyForPegc);
                     }
+                    if !pins.get(&element.pin_id).is_some_and(|p| p.active) {
+                        return Err(PinContextError::PinNotActive);
+                    }
                     element.relay_path = relay_path;
                     Ok(())
                 }
@@ -1111,12 +1472,8 @@ impl PinContext {
 }
 
 /// Remove an element from the elements map and its owning PIN's member list,
-/// then run the PIND-07 role take-over (§8.5.10): if the removed element was
-/// the primary PEMC or default PEGC, promote the lowest-id secondary/backup.
-///
-/// Shared by both authorized deregister and the liveness reaper so take-over
-/// fires identically on manual removal and expiry. Returns the removed element,
-/// or `None` if it did not exist.
+/// then settle the roles (§8.5.10). Returns the removed element, or `None` if it
+/// did not exist.
 fn remove_element_locked(
     pins: &mut HashMap<String, PersonalIotNetwork>,
     elements: &mut HashMap<String, PinElement>,
@@ -1125,31 +1482,56 @@ fn remove_element_locked(
     let element = elements.remove(element_id)?;
     if let Some(pin) = pins.get_mut(&element.pin_id) {
         pin.member_ids.retain(|id| id != element_id);
-
-        // PIND-07 take-over: promote the lowest-id secondary PEMC to primary.
-        if pin.primary_pemc_id.as_deref() == Some(element_id) {
-            pin.primary_pemc_id =
-                lowest_id_member_with_role(pin, elements, PinElementRole::Pemc, element_id);
-            if let Some(new_id) = pin.primary_pemc_id.clone() {
-                if let Some(e) = elements.get_mut(&new_id) {
-                    e.pemc_rank = Some(PemcRank::Primary);
-                }
-                log::info!("PEMC take-over: {new_id} promoted to Primary (was {element_id})");
-            }
-        }
-        // PIND-07 take-over: promote the lowest-id backup PEGC to default.
-        if pin.default_pegc_id.as_deref() == Some(element_id) {
-            pin.default_pegc_id =
-                lowest_id_member_with_role(pin, elements, PinElementRole::Pegc, element_id);
-            if let Some(new_id) = pin.default_pegc_id.clone() {
-                if let Some(e) = elements.get_mut(&new_id) {
-                    e.pegc_rank = Some(PegcRank::Default);
-                }
-                log::info!("PEGC take-over: {new_id} promoted to Default (was {element_id})");
-            }
-        }
+        let owner = pin.owner_supi.clone();
+        settle_roles(pins, elements, &owner);
     }
     Some(element)
+}
+
+/// Mark an element as available, by a sign of life at `now`, or as not available.
+/// `true` if that is a change, after which the roles are to be settled.
+fn mark_available(
+    elements: &mut HashMap<String, PinElement>,
+    element_id: &str,
+    available: bool,
+    now: u64,
+) -> bool {
+    let Some(element) = elements.get_mut(element_id) else {
+        return false;
+    };
+    let changed = element.is_available() != available;
+    if available {
+        element.last_heartbeat = now;
+        element.status = PinElementStatus::Active;
+        element.unavailable_since = None;
+    } else {
+        element.status = PinElementStatus::Inactive;
+        element.unavailable_since.get_or_insert(now);
+    }
+    if changed {
+        log::info!("PIN Element {element_id}: available={available}");
+    }
+    changed
+}
+
+/// [`mark_available`] for one element, and settle the roles.
+fn set_available_locked(
+    pins: &mut HashMap<String, PersonalIotNetwork>,
+    elements: &mut HashMap<String, PinElement>,
+    element_id: &str,
+    available: bool,
+    now: u64,
+) {
+    if !mark_available(elements, element_id, available, now) {
+        return;
+    }
+    let owner = elements
+        .get(element_id)
+        .and_then(|e| pins.get(&e.pin_id))
+        .map(|p| p.owner_supi.clone());
+    if let Some(owner) = owner {
+        settle_roles(pins, elements, &owner);
+    }
 }
 
 impl Default for PinContext {
@@ -1196,6 +1578,20 @@ mod tests {
             .with_host_supi(host)
     }
 
+    fn named(name: &str) -> PinProfileChange {
+        PinProfileChange {
+            name: Some(name.into()),
+            ..Default::default()
+        }
+    }
+
+    fn allowing(ue: &str) -> PinProfileChange {
+        PinProfileChange {
+            allowed_ue_ids: Some(vec![ue.into()]),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn test_pin_context_new() {
         let ctx = PinContext::new();
@@ -1209,7 +1605,7 @@ mod tests {
         ctx.init(64);
 
         let pin = ctx
-            .pin_create("My Smart Home", "imsi-001010000000001")
+            .pin_create("imsi-001010000000001", named("My Smart Home"))
             .unwrap();
         assert!(pin.active);
         assert_eq!(ctx.pin_count(), 1);
@@ -1228,9 +1624,12 @@ mod tests {
         let mut ctx = PinContext::new();
         ctx.init(64);
 
-        ctx.pin_create("Home PIN", "imsi-001010000000001").ok();
-        ctx.pin_create("Office PIN", "imsi-001010000000001").ok();
-        ctx.pin_create("Other PIN", "imsi-001010000000002").ok();
+        ctx.pin_create("imsi-001010000000001", named("Home PIN"))
+            .ok();
+        ctx.pin_create("imsi-001010000000001", named("Office PIN"))
+            .ok();
+        ctx.pin_create("imsi-001010000000002", named("Other PIN"))
+            .ok();
 
         let owned = ctx.pins_by_owner("imsi-001010000000001");
         assert_eq!(owned.len(), 2);
@@ -1242,7 +1641,7 @@ mod tests {
         ctx.init(64);
 
         let pin = ctx
-            .pin_create("Smart Home", "imsi-001010000000001")
+            .pin_create("imsi-001010000000001", named("Smart Home"))
             .unwrap();
 
         let gw = ctx
@@ -1273,7 +1672,7 @@ mod tests {
         ctx.init(64);
 
         let pin = ctx
-            .pin_create("Smart Home", "imsi-001010000000001")
+            .pin_create("imsi-001010000000001", named("Smart Home"))
             .unwrap();
 
         ctx.element_register(
@@ -1308,7 +1707,7 @@ mod tests {
     fn element_register_stores_address_and_port() {
         let mut ctx = PinContext::new();
         ctx.init(64);
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
+        let pin = ctx.pin_create("imsi-owner-001", named("Home")).unwrap();
 
         let elem = ctx
             .element_register(
@@ -1333,7 +1732,7 @@ mod tests {
         let mut ctx = PinContext::new();
         ctx.init(64);
 
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
+        let pin = ctx.pin_create("imsi-owner-001", named("Home")).unwrap();
 
         // Owner registers a PEMC → granted, role Pemc, Primary rank.
         let elem = ctx
@@ -1356,7 +1755,9 @@ mod tests {
         let mut ctx = PinContext::new();
         ctx.init(64);
 
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
+        let pin = ctx
+            .pin_create("imsi-owner-001", allowing("imsi-attacker-999"))
+            .unwrap();
 
         // PIND-06: a non-owner requesting PEMC is downgraded to Regular, NOT
         // rejected — registration still succeeds and yields a PIN client ID.
@@ -1381,7 +1782,7 @@ mod tests {
         let mut ctx = PinContext::new();
         ctx.init(64);
 
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
+        let pin = ctx.pin_create("imsi-owner-001", named("Home")).unwrap();
 
         // No caller identity → downgraded to Regular (PIND-06).
         let elem = ctx
@@ -1399,7 +1800,9 @@ mod tests {
         // A downgraded (Regular) caller must NOT gain PEMC delete privilege.
         let mut ctx = PinContext::new();
         ctx.init(64);
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
+        let pin = ctx
+            .pin_create("imsi-owner-001", allowing("imsi-attacker-999"))
+            .unwrap();
         ctx.element_register(
             &pin.pin_id,
             reg(
@@ -1423,7 +1826,7 @@ mod tests {
     fn two_pemcs_yield_primary_then_secondary() {
         let mut ctx = PinContext::new();
         ctx.init(64);
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
+        let pin = ctx.pin_create("imsi-owner-001", named("Home")).unwrap();
 
         let first = ctx
             .element_register(
@@ -1461,7 +1864,7 @@ mod tests {
     fn pemc_takeover_promotes_secondary_on_primary_deregister() {
         let mut ctx = PinContext::new();
         ctx.init(64);
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
+        let pin = ctx.pin_create("imsi-owner-001", named("Home")).unwrap();
 
         let primary = ctx
             .element_register(
@@ -1503,7 +1906,7 @@ mod tests {
     fn pegc_default_backup_and_takeover() {
         let mut ctx = PinContext::new();
         ctx.init(64);
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
+        let pin = ctx.pin_create("imsi-owner-001", named("Home")).unwrap();
 
         let default_gw = ctx
             .element_register(
@@ -1552,7 +1955,7 @@ mod tests {
         ctx.init(64);
 
         // Bootstrap PIN with an in-PIN gateway element for the owner.
-        let pin1 = ctx.pin_create("First", "imsi-owner-gw").unwrap();
+        let pin1 = ctx.pin_create("imsi-owner-gw", named("First")).unwrap();
         let gw = ctx
             .element_register(
                 &pin1.pin_id,
@@ -1566,7 +1969,7 @@ mod tests {
             .unwrap();
 
         // A new PIN for the same owner selects that gateway as default PEGC.
-        let pin2 = ctx.pin_create("Second", "imsi-owner-gw").unwrap();
+        let pin2 = ctx.pin_create("imsi-owner-gw", named("Second")).unwrap();
         assert_eq!(
             pin2.default_pegc_id.as_deref(),
             Some(gw.element_id.as_str())
@@ -1578,7 +1981,7 @@ mod tests {
         let mut ctx = PinContext::new();
         ctx.init(64);
 
-        let pin1 = ctx.pin_create("First", "imsi-owner-pemc").unwrap();
+        let pin1 = ctx.pin_create("imsi-owner-pemc", named("First")).unwrap();
         let pemc = ctx
             .element_register(
                 &pin1.pin_id,
@@ -1592,7 +1995,7 @@ mod tests {
             .unwrap();
 
         // No gateway exists → PEMC-as-PEGC fallback selects the PEMC.
-        let pin2 = ctx.pin_create("Second", "imsi-owner-pemc").unwrap();
+        let pin2 = ctx.pin_create("imsi-owner-pemc", named("Second")).unwrap();
         assert_eq!(
             pin2.default_pegc_id.as_deref(),
             Some(pemc.element_id.as_str())
@@ -1606,7 +2009,9 @@ mod tests {
         ctx.set_require_pegc_at_create(true);
 
         // A fresh owner with no registered elements cannot get a PEGC.
-        let err = ctx.pin_create("Home", "imsi-fresh-owner").unwrap_err();
+        let err = ctx
+            .pin_create("imsi-fresh-owner", named("Home"))
+            .unwrap_err();
         assert_eq!(err, PinContextError::NoPegcAvailable);
         assert_eq!(ctx.pin_count(), 0);
     }
@@ -1616,7 +2021,7 @@ mod tests {
         let mut ctx = PinContext::new();
         ctx.init(64);
         // Default: require_pegc_at_create = false → a fresh owner can bootstrap.
-        let pin = ctx.pin_create("Home", "imsi-fresh-owner").unwrap();
+        let pin = ctx.pin_create("imsi-fresh-owner", named("Home")).unwrap();
         assert!(pin.default_pegc_id.is_none());
     }
 
@@ -1625,7 +2030,7 @@ mod tests {
     fn element_heartbeat_resets_last_seen() {
         let mut ctx = PinContext::new();
         ctx.init(64);
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
+        let pin = ctx.pin_create("imsi-owner-001", named("Home")).unwrap();
         let elem = ctx
             .element_register(
                 &pin.pin_id,
@@ -1649,52 +2054,11 @@ mod tests {
     }
 
     #[test]
-    fn reaper_deregisters_element_past_heartbeat() {
-        let mut ctx = PinContext::new();
-        ctx.init(64);
-        ctx.set_lifecycle_defaults(86_400, 30); // 30s element heartbeat
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
-        let elem = ctx
-            .element_register(
-                &pin.pin_id,
-                reg(PinElementType::Element, vec![], None),
-                None,
-            )
-            .unwrap();
-
-        // last_heartbeat = now; reap far in the future → element is reaped.
-        let future = now_epoch_secs() + 10_000;
-        let stats = ctx.reap(future);
-        assert_eq!(stats.reaped_elements, 1);
-        assert!(ctx.element_find(&elem.element_id).is_none());
-    }
-
-    #[test]
-    fn reaper_keeps_freshly_heartbeated_element() {
-        let mut ctx = PinContext::new();
-        ctx.init(64);
-        ctx.set_lifecycle_defaults(86_400, 30);
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
-        let elem = ctx
-            .element_register(
-                &pin.pin_id,
-                reg(PinElementType::Element, vec![], None),
-                None,
-            )
-            .unwrap();
-
-        // Reap at "now": within the 30s timer → element survives.
-        let stats = ctx.reap(now_epoch_secs());
-        assert_eq!(stats.reaped_elements, 0);
-        assert!(ctx.element_find(&elem.element_id).is_some());
-    }
-
-    #[test]
     fn reaper_deletes_expired_pin() {
         let mut ctx = PinContext::new();
         ctx.init(64);
         ctx.set_lifecycle_defaults(3600, 30);
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
+        let pin = ctx.pin_create("imsi-owner-001", named("Home")).unwrap();
 
         let future = now_epoch_secs() + 7200; // past the 1h lifetime
         let stats = ctx.reap(future);
@@ -1702,59 +2066,416 @@ mod tests {
         assert!(ctx.pin_find(&pin.pin_id).is_none());
     }
 
-    #[test]
-    fn reaper_fires_takeover_on_default_pegc_expiry() {
+    /// An element of `kind` that the owner of the PIN registered.
+    fn add(ctx: &PinContext, pin: &str, kind: PinElementType, owner: &str) -> String {
+        ctx.element_register(pin, reg(kind, vec![], Some(owner.into())), Some(owner))
+            .unwrap()
+            .element_id
+    }
+
+    fn default_pegc(ctx: &PinContext, pin: &str) -> Option<String> {
+        ctx.pin_find(pin).unwrap().default_pegc_id
+    }
+
+    const OWNER: &str = "imsi-001010000003134";
+
+    fn context(lifetime: u64, heartbeat: u64) -> PinContext {
         let mut ctx = PinContext::new();
         ctx.init(64);
-        ctx.set_lifecycle_defaults(86_400, 30);
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
+        ctx.set_lifecycle_defaults(lifetime, heartbeat);
+        ctx
+    }
 
-        let default_gw = ctx
-            .element_register(
-                &pin.pin_id,
-                reg(
-                    PinElementType::Gateway,
-                    vec!["relay".to_string()],
-                    Some("imsi-owner-001".to_string()),
-                ),
-                Some("imsi-owner-001"),
-            )
-            .unwrap();
-        let backup_gw = ctx
-            .element_register(
-                &pin.pin_id,
-                reg(
-                    PinElementType::Gateway,
-                    vec!["relay".to_string()],
-                    Some("imsi-owner-001".to_string()),
-                ),
-                Some("imsi-owner-001"),
-            )
-            .unwrap();
+    fn new_pin(ctx: &PinContext, name: &str) -> String {
+        ctx.pin_create(OWNER, named(name)).unwrap().pin_id
+    }
 
-        // Only the default's heartbeat is stale; the backup stays fresh.
-        // Anchor both to a fixed base so the reap time is past the default's
-        // deadline (gap > 30s) but within the backup's (gap == 30s, not > 30).
-        let base = now_epoch_secs();
-        {
-            let mut elements = ctx.elements.write().unwrap();
-            elements
-                .get_mut(&default_gw.element_id)
-                .unwrap()
-                .last_heartbeat = 0;
-            elements
-                .get_mut(&backup_gw.element_id)
-                .unwrap()
-                .last_heartbeat = base;
+    /// #3134: PIN "Two" has the gateway of PIN "One". Whatever takes the gateway
+    /// away, "Two" does not keep it, the next gateway that registers in it is its
+    /// default, and its elements follow.
+    #[test]
+    fn a_shared_gateway_that_is_gone_is_no_default_anywhere_3134() {
+        type Loss = fn(&PinContext, &str, &str);
+        let losses: [(&str, Loss); 3] = [
+            ("removal", |ctx, _, gateway| {
+                ctx.element_deregister(gateway, Some(OWNER)).unwrap();
+            }),
+            ("deletion of its PIN", |ctx, one, _| {
+                ctx.pin_delete(one, Some(OWNER)).unwrap();
+            }),
+            ("expiry of its PIN", |ctx, one, _| {
+                ctx.pin_networks
+                    .write()
+                    .unwrap()
+                    .get_mut(one)
+                    .unwrap()
+                    .expiration_time = 1;
+                assert_eq!(ctx.reap(now_epoch_secs()).deleted_pins, 1);
+            }),
+        ];
+        for (what, lose) in losses {
+            let ctx = context(3600, 30);
+            let one = new_pin(&ctx, "One");
+            let shared = add(&ctx, &one, PinElementType::Gateway, OWNER);
+            let two = new_pin(&ctx, "Two");
+            assert_eq!(default_pegc(&ctx, &two), Some(shared.clone()));
+            let sensor = add(&ctx, &two, PinElementType::Element, OWNER);
+            let gateway_of = |id: &str| ctx.element_find(id).unwrap().gateway_id;
+            assert_eq!(gateway_of(&sensor), Some(shared.clone()));
+
+            lose(&ctx, &one, &shared);
+            assert_eq!(default_pegc(&ctx, &two), None, "{what}");
+            assert_eq!(gateway_of(&sensor), None, "{what}");
+
+            let next = add(&ctx, &two, PinElementType::Gateway, OWNER);
+            assert_eq!(default_pegc(&ctx, &two), Some(next.clone()), "{what}");
+            assert_eq!(gateway_of(&sensor), Some(next.clone()), "{what}");
+            let rank = ctx.element_find(&next).unwrap().pegc_rank;
+            assert_eq!(rank, Some(PegcRank::Default), "{what}");
         }
-        let stats = ctx.reap(base + 30);
-        assert_eq!(stats.reaped_elements, 1);
+    }
 
-        let pin = ctx.pin_find(&pin.pin_id).unwrap();
+    /// #3134: the PIN's own gateway takes over before one of another PIN, and a
+    /// gateway of another owner never does.
+    #[test]
+    fn the_own_gateway_takes_over_first_3134() {
+        let ctx = context(3600, 30);
+        let stranger = "imsi-001010000003199";
+        let theirs = ctx.pin_create(stranger, named("Theirs")).unwrap().pin_id;
+        add(&ctx, &theirs, PinElementType::Gateway, stranger);
+        let one = new_pin(&ctx, "One");
+        let first = add(&ctx, &one, PinElementType::Gateway, OWNER);
+        let second = add(&ctx, &one, PinElementType::Gateway, OWNER);
+        let two = new_pin(&ctx, "Two");
+        let own = add(&ctx, &two, PinElementType::Gateway, OWNER);
+        assert_eq!(default_pegc(&ctx, &two), Some(first.clone()));
+        ctx.element_deregister(&first, Some(OWNER)).unwrap();
+        assert_eq!(default_pegc(&ctx, &one), Some(second.clone()));
+        assert_eq!(default_pegc(&ctx, &two), Some(own.clone()));
+        ctx.element_deregister(&own, Some(OWNER)).unwrap();
+        assert_eq!(default_pegc(&ctx, &two), Some(second.clone()));
+        ctx.element_deregister(&second, Some(OWNER)).unwrap();
+        assert_eq!(default_pegc(&ctx, &one), None);
+        assert_eq!(default_pegc(&ctx, &two), None);
+    }
+
+    /// #3134: a gateway replaces a PEMC that was chosen because there was none.
+    #[test]
+    fn a_gateway_replaces_the_pemc_that_stood_in_3134() {
+        let ctx = context(3600, 30);
+        let one = new_pin(&ctx, "One");
+        let pemc = add(&ctx, &one, PinElementType::ManagementEntity, OWNER);
+        let two = new_pin(&ctx, "Two");
+        add(&ctx, &two, PinElementType::Element, OWNER);
+        assert_eq!(default_pegc(&ctx, &two), Some(pemc));
+        let gateway = add(&ctx, &two, PinElementType::Gateway, OWNER);
+        assert_eq!(default_pegc(&ctx, &two), Some(gateway));
+    }
+
+    /// #3135 (TS 23.542 §8.5.12.1): the PEMC gets the heartbeats of elements and
+    /// gateways, so the server does not miss them.
+    #[test]
+    fn only_a_silent_pemc_is_not_available_3135() {
+        let ctx = context(3600, 30);
+        let pin = new_pin(&ctx, "Home");
+        let sensor = add(&ctx, &pin, PinElementType::Element, OWNER);
+        let gateway = add(&ctx, &pin, PinElementType::Gateway, OWNER);
+        let first = add(&ctx, &pin, PinElementType::ManagementEntity, OWNER);
+        let second = add(&ctx, &pin, PinElementType::ManagementEntity, OWNER);
+        let now = now_epoch_secs();
+        let last_heartbeat = |id: &str, at| {
+            ctx.elements
+                .write()
+                .unwrap()
+                .get_mut(id)
+                .unwrap()
+                .last_heartbeat = at;
+        };
+        for id in [&sensor, &gateway, &first] {
+            last_heartbeat(id, now - 30);
+        }
+        last_heartbeat(&second, now);
+        assert_eq!(ctx.reap(now), ReapStats::default(), "30 s is in time");
+        let stats = ctx.reap(now + 1);
+        assert_eq!(stats.unavailable_pemcs, 1);
+        assert_eq!((stats.removed_elements, ctx.element_count()), (0, 4));
+
+        let found = |id: &str| ctx.element_find(id).unwrap();
+        assert!(!found(&first).is_available());
+        assert_eq!(found(&first).status, PinElementStatus::Inactive);
+        assert_eq!(found(&first).pemc_rank, Some(PemcRank::Secondary));
+        assert_eq!(found(&second).pemc_rank, Some(PemcRank::Primary));
+        assert!(found(&sensor).is_available() && found(&gateway).is_available());
+        let primary = || ctx.pin_find(&pin).unwrap().primary_pemc_id;
+        assert_eq!(primary(), Some(second.clone()));
+        assert_eq!(ctx.reap(now + 2), ReapStats::default(), "counted once");
+
+        // It comes back, and is the second one now.
+        ctx.element_heartbeat(&pin, &first, Some(OWNER)).unwrap();
+        assert!(found(&first).is_available());
+        assert_eq!(primary(), Some(second.clone()));
+        // With nobody to take over, a silent PEMC stays the primary one.
+        let stats = ctx.reap(now + 1000);
+        assert_eq!(stats.unavailable_pemcs, 2);
+        assert_eq!(primary(), Some(second));
+        let third = add(&ctx, &pin, PinElementType::ManagementEntity, OWNER);
+        assert_eq!(primary(), Some(third));
+    }
+
+    #[test]
+    fn a_heartbeat_timer_of_zero_is_no_timer_3135() {
+        let ctx = context(86_400, 0);
+        let pin = new_pin(&ctx, "Home");
+        add(&ctx, &pin, PinElementType::ManagementEntity, OWNER);
+        assert_eq!(ctx.reap(now_epoch_secs() + 10_000), ReapStats::default());
+    }
+
+    /// #3135: a PEMC reports a gateway that is gone; a stranger, or the gateway
+    /// itself, does not.
+    #[test]
+    fn a_pemc_reports_an_element_that_is_gone_3135() {
+        let ctx = context(3600, 30);
+        let pin = new_pin(&ctx, "Home");
+        let other = new_pin(&ctx, "Other");
+        let host = "imsi-001010000003135";
+        let gateway = ctx
+            .element_register(
+                &pin,
+                reg(PinElementType::Gateway, vec![], Some(host.into())),
+                Some(OWNER),
+            )
+            .unwrap()
+            .element_id;
+        let backup = add(&ctx, &pin, PinElementType::Gateway, OWNER);
+        for caller in [None, Some(""), Some(host), Some("imsi-001010000003199")] {
+            assert_eq!(
+                ctx.element_set_available(&pin, &gateway, false, caller),
+                Err(PinContextError::PemcRequiresOwner)
+            );
+        }
         assert_eq!(
-            pin.default_pegc_id.as_deref(),
-            Some(backup_gw.element_id.as_str())
+            ctx.element_set_available(&other, &gateway, false, Some(OWNER)),
+            Err(PinContextError::NotFound)
         );
+        assert_eq!(default_pegc(&ctx, &pin), Some(gateway.clone()));
+        ctx.element_set_available(&pin, &gateway, false, Some(OWNER))
+            .unwrap();
+        assert_eq!(default_pegc(&ctx, &pin), Some(backup.clone()));
+        assert!(!ctx.element_find(&gateway).unwrap().is_available());
+        ctx.element_set_available(&pin, &gateway, true, Some(OWNER))
+            .unwrap();
+        assert!(ctx.element_find(&gateway).unwrap().is_available());
+        assert_eq!(default_pegc(&ctx, &pin), Some(backup));
+    }
+
+    #[test]
+    fn an_element_that_is_long_gone_is_removed_only_if_set_3135() {
+        for (after, left) in [(0, 2), (600, 1)] {
+            let mut ctx = context(1_000_000, 30);
+            ctx.set_limits(16, 256, after);
+            let pin = new_pin(&ctx, "Home");
+            let gone = add(&ctx, &pin, PinElementType::Element, OWNER);
+            add(&ctx, &pin, PinElementType::Element, OWNER);
+            ctx.element_set_available(&pin, &gone, false, Some(OWNER))
+                .unwrap();
+            let since = ctx.element_find(&gone).unwrap().unavailable_since.unwrap();
+            assert_eq!(ctx.reap(since + 600).removed_elements, 0);
+            assert_eq!(ctx.reap(since + 601).removed_elements, 2 - left);
+            assert_eq!(ctx.pin_find(&pin).unwrap().member_ids.len(), left);
+        }
+    }
+
+    /// #3136 (TS 23.542 §8.5.3.2.3): the creator and the PEMCs hear of the end,
+    /// each once.
+    #[test]
+    fn the_pemcs_are_told_that_their_pin_is_deleted_3136() {
+        let ctx = context(3600, 0);
+        let uri = |n: u8| format!("https://pemc-{n}.example/n");
+        let mut profile = named("Home");
+        profile.notification_uri = Some(Some(uri(1)));
+        let pin = ctx.pin_create(OWNER, profile).unwrap();
+        new_pin(&ctx, "Without an address");
+        for (kind, n) in [
+            (PinElementType::ManagementEntity, 1),
+            (PinElementType::ManagementEntity, 2),
+            (PinElementType::Element, 3),
+        ] {
+            let mut element = reg(kind, vec![], None);
+            element.notification_uri = Some(uri(n));
+            ctx.element_register(&pin.pin_id, element, Some(OWNER))
+                .unwrap();
+        }
+        assert_eq!(ctx.reap(pin.expiration_time), ReapStats::default());
+        let stats = ctx.reap(pin.expiration_time + 5);
+        assert_eq!(stats.deleted_pins, 2);
+        let told = PinNotice {
+            pin_id: pin.pin_id,
+            uris: vec![uri(1), uri(2)],
+            event: PinEvent::Deleted,
+        };
+        assert_eq!(stats.notices, [told]);
+        assert_eq!((ctx.pin_count(), ctx.element_count()), (0, 0));
+    }
+
+    #[test]
+    fn the_life_of_a_pin_is_extended_within_the_limit_3136() {
+        let ctx = context(3600, 0);
+        let pin = ctx.pin_create(OWNER, named("Home")).unwrap();
+        let later = pin.expiration_time - 100;
+        let extend = |time, caller| {
+            let change = PinChange {
+                expiration_time: Some(time),
+                ..Default::default()
+            };
+            ctx.pin_update_at(&pin.pin_id, change, caller, later)
+        };
+        for caller in [None, Some("imsi-001010000003199")] {
+            assert_eq!(
+                extend(later + 200, caller).unwrap_err(),
+                PinContextError::PemcRequiresOwner
+            );
+        }
+        let granted = |time| extend(time, Some(OWNER)).unwrap().expiration_time;
+        assert_eq!(granted(later + 200), later + 200);
+        assert_eq!(granted(u64::MAX), later + 3600);
+        assert_eq!(ctx.reap(pin.expiration_time + 1).deleted_pins, 0);
+        assert_eq!(ctx.reap(later + 3601).deleted_pins, 1);
+        assert_eq!(
+            extend(later + 9000, Some(OWNER)).unwrap_err(),
+            PinContextError::NotFound
+        );
+    }
+
+    /// #3136 (TS 23.542 §8.5.13.1): an expired PIN that is still valid is not
+    /// active. Nothing joins it until it is activated again.
+    #[test]
+    fn a_valid_pin_is_deactivated_and_activated_again_3136() {
+        let ctx = context(3600, 0);
+        let mut profile = named("Home");
+        profile.notification_uri = Some(Some("https://pemc.example/n".into()));
+        profile.validity_duration = Some(Some(10_000));
+        let pin = ctx.pin_create(OWNER, profile).unwrap();
+        let validity_end = pin.validity_end.unwrap();
+        let gateway = add(&ctx, &pin.pin_id, PinElementType::Gateway, OWNER);
+        let expired = pin.expiration_time + 1;
+
+        let stats = ctx.reap(expired);
+        assert_eq!((stats.deactivated_pins, stats.deleted_pins), (1, 0));
+        assert_eq!(
+            stats.notices[0].event,
+            PinEvent::Deactivated { validity_end }
+        );
+        assert_eq!(ctx.reap(expired + 1), ReapStats::default(), "told once");
+        let join = || {
+            ctx.element_register(
+                &pin.pin_id,
+                reg(PinElementType::Element, vec![], None),
+                Some(OWNER),
+            )
+            .map(|_| ())
+        };
+        let relay = || ctx.element_set_relay(&gateway, vec![], Some(OWNER));
+        assert_eq!(join(), Err(PinContextError::PinNotActive));
+        assert_eq!(relay(), Err(PinContextError::PinNotActive));
+
+        let activate = |active, now| {
+            let change = PinChange {
+                active: Some(active),
+                ..Default::default()
+            };
+            ctx.pin_update_at(&pin.pin_id, change, Some(OWNER), now)
+                .unwrap()
+        };
+        let again = activate(true, expired + 100);
+        assert!(again.active);
+        assert_eq!(again.expiration_time, expired + 100 + 3600);
+        assert_eq!((join(), relay()), (Ok(()), Ok(())));
+        // Deactivated by its PEMC before its time is over.
+        let off = activate(false, expired + 200);
+        assert_eq!(
+            (off.active, off.expiration_time),
+            (false, again.expiration_time)
+        );
+        assert_eq!(join(), Err(PinContextError::PinNotActive));
+        // No longer valid: deleted.
+        assert_eq!(ctx.reap(validity_end).deleted_pins, 1);
+    }
+
+    /// #3138 (TS 23.542 §6.3.5, §8.10.2.2): who may add an element, and how many.
+    #[test]
+    fn an_element_is_added_by_whom_the_pin_allows_3138() {
+        let mut ctx = context(3600, 30);
+        ctx.set_limits(16, 3, 0);
+        let mut profile = named("Home");
+        profile.allowed_ue_ids = Some(vec!["imsi-friend".into()]);
+        let pin = ctx.pin_create(OWNER, profile).unwrap().pin_id;
+        let join = |caller: &str, kind| {
+            ctx.element_register(&pin, reg(kind, vec![], Some(caller.into())), Some(caller))
+                .map(|e| e.role)
+        };
+        let element = PinElementType::Element;
+        for stranger in ["imsi-stranger", ""] {
+            assert_eq!(
+                join(stranger, element),
+                Err(PinContextError::ElementNotAllowed)
+            );
+        }
+        assert_eq!(join("imsi-friend", element), Ok(PinElementRole::Regular));
+        assert_eq!(
+            join(OWNER, PinElementType::ManagementEntity),
+            Ok(PinElementRole::Pemc)
+        );
+        assert_eq!(join(OWNER, element), Ok(PinElementRole::Regular));
+        assert_eq!(
+            join(OWNER, element),
+            Err(PinContextError::MaxElementsReached)
+        );
+        assert_eq!(ctx.element_count(), 3);
+    }
+
+    /// #3139: one owner does not take all PINs, and leaves nothing behind.
+    #[test]
+    fn an_owner_has_a_limit_and_leaves_no_entry_3139() {
+        let mut ctx = context(3600, 30);
+        ctx.set_limits(2, 256, 0);
+        let one = new_pin(&ctx, "One");
+        new_pin(&ctx, "Two");
+        assert_eq!(
+            ctx.pin_create(OWNER, named("Three")).unwrap_err(),
+            PinContextError::MaxPinsPerOwnerReached
+        );
+        ctx.pin_create("imsi-other", named("Theirs")).unwrap();
+        ctx.pin_delete(&one, Some(OWNER)).unwrap();
+        new_pin(&ctx, "Three");
+        assert_eq!(ctx.reap(now_epoch_secs() + 4000).deleted_pins, 3);
+        assert!(ctx.owner_index.read().unwrap().is_empty());
+    }
+
+    /// #3140: no log call of this crate names a subscriber.
+    #[test]
+    fn no_log_call_names_a_subscriber_3140() {
+        let mut calls = 0;
+        for source in [
+            include_str!("context.rs"),
+            include_str!("main.rs"),
+            include_str!("notify.rs"),
+        ] {
+            for (at, _) in source.match_indices("log::") {
+                let call = &source[at + "log::".len()..];
+                if !["error!(", "warn!(", "info!(", "debug!("]
+                    .iter()
+                    .any(|m| call.starts_with(m))
+                {
+                    continue;
+                }
+                let call = &call[..call.find(");").unwrap_or(call.len())];
+                calls += 1;
+                for word in ["supi", "{owner", "{caller", "{ue_id", " caller,", " owner,"] {
+                    assert!(!call.contains(word), "a log call has {word}: {call}");
+                }
+            }
+        }
+        assert!(calls > 25, "the source is read: {calls}");
     }
 
     // ── Relay authorization (carried forward) ───────────────────────────────
@@ -1764,7 +2485,7 @@ mod tests {
         ctx.init(64);
 
         let pin = ctx
-            .pin_create("Smart Home", "imsi-001010000000001")
+            .pin_create("imsi-001010000000001", named("Smart Home"))
             .unwrap();
         let gw = ctx
             .element_register(
@@ -1791,7 +2512,7 @@ mod tests {
         ctx.init(64);
 
         let pin = ctx
-            .pin_create("Smart Home", "imsi-001010000000001")
+            .pin_create("imsi-001010000000001", named("Smart Home"))
             .unwrap();
         let elem = ctx
             .element_register(
@@ -1823,7 +2544,7 @@ mod tests {
         let mint = || {
             let mut ctx = PinContext::new();
             ctx.init(8);
-            let pin = ctx.pin_create("Home", "imsi-owner-1873").unwrap();
+            let pin = ctx.pin_create("imsi-owner-1873", named("Home")).unwrap();
             let pe = ctx
                 .element_register(
                     &pin.pin_id,
@@ -1856,8 +2577,8 @@ mod tests {
     fn ids_are_unguessable_one_by_one_1953() {
         let mut ctx = PinContext::new();
         ctx.init(8);
-        let a = ctx.pin_create("Home", "imsi-a-1953").unwrap().pin_id;
-        let b = ctx.pin_create("Home", "imsi-b-1953").unwrap().pin_id;
+        let a = ctx.pin_create("imsi-a-1953", named("Home")).unwrap().pin_id;
+        let b = ctx.pin_create("imsi-b-1953", named("Home")).unwrap().pin_id;
         let random = |id: &str| id.split('-').nth(1).unwrap_or("").to_string();
         assert_eq!(random(&a).len(), 16, "{a}");
         assert!(random(&a).chars().all(|c| c.is_ascii_hexdigit()), "{a}");
@@ -1887,8 +2608,8 @@ mod tests {
     fn a_heartbeat_is_bound_to_its_pin_and_its_caller_1873() {
         let mut ctx = PinContext::new();
         ctx.init(8);
-        let mine = ctx.pin_create("Home", "imsi-owner-a-1873").unwrap();
-        let theirs = ctx.pin_create("Home", "imsi-owner-b-1873").unwrap();
+        let mine = ctx.pin_create("imsi-owner-a-1873", named("Home")).unwrap();
+        let theirs = ctx.pin_create("imsi-owner-b-1873", named("Home")).unwrap();
         let pe = ctx
             .element_register(
                 &mine.pin_id,
@@ -1937,7 +2658,7 @@ mod tests {
     fn a_relay_path_is_set_by_the_owner_or_the_pegc_only_1873() {
         let mut ctx = PinContext::new();
         ctx.init(8);
-        let pin = ctx.pin_create("Home", "imsi-owner-r-1873").unwrap();
+        let pin = ctx.pin_create("imsi-owner-r-1873", named("Home")).unwrap();
         let gw = ctx
             .element_register(
                 &pin.pin_id,
@@ -1984,7 +2705,9 @@ mod tests {
         let mut ctx = PinContext::new();
         ctx.init(64);
 
-        let pin = ctx.pin_create("Home", "imsi-real-owner").unwrap();
+        let pin = ctx
+            .pin_create("imsi-real-owner", allowing("imsi-impostor"))
+            .unwrap();
         // PIN's owner_supi is stored correctly.
         assert_eq!(pin.owner_supi, "imsi-real-owner");
 
@@ -2023,7 +2746,7 @@ mod tests {
         ctx.init(64);
 
         let pin = ctx
-            .pin_create("Smart Home", "imsi-001010000000001")
+            .pin_create("imsi-001010000000001", named("Smart Home"))
             .unwrap();
         // Use Gateway type so relay is permitted (owner is authorized → PEGC).
         let elem = ctx
@@ -2050,7 +2773,7 @@ mod tests {
     fn pins_by_owner_absent_owner_returns_empty() {
         let mut ctx = PinContext::new();
         ctx.init(64);
-        ctx.pin_create("Home", "imsi-known-owner").ok();
+        ctx.pin_create("imsi-known-owner", named("Home")).ok();
 
         // An unknown SUPI must yield an empty Vec, never panic.
         let owned = ctx.pins_by_owner("imsi-totally-unknown-999");
@@ -2081,7 +2804,7 @@ mod tests {
         ctx.init(64);
         ctx.set_lifecycle_defaults(3600, 45);
 
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
+        let pin = ctx.pin_create("imsi-owner-001", named("Home")).unwrap();
         // Expiration is in the future; heartbeat equals the configured default.
         assert!(
             pin.expiration_time > now_epoch_secs(),
@@ -2095,7 +2818,7 @@ mod tests {
     fn pin_delete_owner_allowed() {
         let mut ctx = PinContext::new();
         ctx.init(64);
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
+        let pin = ctx.pin_create("imsi-owner-001", named("Home")).unwrap();
 
         let removed = ctx.pin_delete(&pin.pin_id, Some("imsi-owner-001"));
         assert!(removed.is_ok(), "owner must be allowed to delete");
@@ -2106,7 +2829,7 @@ mod tests {
     fn pin_delete_non_owner_denied() {
         let mut ctx = PinContext::new();
         ctx.init(64);
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
+        let pin = ctx.pin_create("imsi-owner-001", named("Home")).unwrap();
 
         let err = ctx.pin_delete(&pin.pin_id, Some("imsi-attacker-999"));
         assert_eq!(err.unwrap_err(), PinContextError::PemcRequiresOwner);
@@ -2118,7 +2841,7 @@ mod tests {
     fn pin_delete_absent_caller_denied() {
         let mut ctx = PinContext::new();
         ctx.init(64);
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
+        let pin = ctx.pin_create("imsi-owner-001", named("Home")).unwrap();
 
         let err = ctx.pin_delete(&pin.pin_id, None);
         assert_eq!(err.unwrap_err(), PinContextError::PemcRequiresOwner);
@@ -2136,7 +2859,7 @@ mod tests {
     fn pin_delete_registered_pemc_allowed() {
         let mut ctx = PinContext::new();
         ctx.init(64);
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
+        let pin = ctx.pin_create("imsi-owner-001", named("Home")).unwrap();
         // Owner registers a PEMC hosted on a different SUPI.
         ctx.element_register(
             &pin.pin_id,
@@ -2162,7 +2885,7 @@ mod tests {
     fn element_deregister_owner_allowed() {
         let mut ctx = PinContext::new();
         ctx.init(64);
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
+        let pin = ctx.pin_create("imsi-owner-001", named("Home")).unwrap();
         let elem = ctx
             .element_register(
                 &pin.pin_id,
@@ -2180,7 +2903,7 @@ mod tests {
     fn element_deregister_non_owner_denied() {
         let mut ctx = PinContext::new();
         ctx.init(64);
-        let pin = ctx.pin_create("Home", "imsi-owner-001").unwrap();
+        let pin = ctx.pin_create("imsi-owner-001", named("Home")).unwrap();
         let elem = ctx
             .element_register(
                 &pin.pin_id,

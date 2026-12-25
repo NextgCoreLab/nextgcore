@@ -415,3 +415,77 @@ pub(crate) fn target_abort(transaction_number: u8) -> Vec<u8> {
     };
     nextgcore_lpp_gen::encode(&msg).expect("encode LPP fixture")
 }
+
+/// An uplink LPP `RequestAssistanceData` (TS 37.355 §5.2.1) for the GNSS reference
+/// location and the NR DL-TDOA DL-PRS assistance data (#3099).
+pub(crate) fn request_assistance_data(transaction_number: u8) -> Vec<u8> {
+    let mut ies = lpp::RequestAssistanceData_r9_IEs {
+        common_i_es_request_assistance_data: None,
+        a_gnss_request_assistance_data: Some(lpp::A_GNSS_RequestAssistanceData {
+            gnss_common_assist_data_req: Some(lpp::GNSS_CommonAssistDataReq {
+                gnss_reference_time_req: None,
+                gnss_reference_location_req: Some(lpp::GNSS_ReferenceLocationReq {}),
+                gnss_ionospheric_model_req: None,
+                gnss_earth_orientation_parameters_req: None,
+                extensions: Default::default(),
+            }),
+            gnss_generic_assist_data_req: None,
+            extensions: Default::default(),
+        }),
+        otdoa_request_assistance_data: None,
+        epdu_request_assistance_data: None,
+        extensions: Default::default(),
+    };
+    ies.extensions.nr_dl_tdoa_request_assistance_data_r16 =
+        Some(lpp::NR_DL_TDOA_RequestAssistanceData_r16 {
+            nr_phys_cell_id_r16: None,
+            nr_ad_type_r16: lpp::NR_DL_TDOA_RequestAssistanceData_r16Nr_AdType_r16(
+                [true].into_iter().collect(),
+            ),
+            extensions: Default::default(),
+        });
+    let msg = lpp::LPP_Message {
+        transaction_id: Some(lpp::LPP_TransactionID {
+            initiator: lpp::Initiator(lpp::Initiator::TARGET_DEVICE),
+            transaction_number: lpp::TransactionNumber(transaction_number),
+        }),
+        end_transaction: lpp::LPP_MessageEndTransaction(false),
+        sequence_number: None,
+        acknowledgement: None,
+        lpp_message_body: Some(lpp::LPP_MessageBody::C1(
+            lpp::LPP_MessageBody_c1::RequestAssistanceData(lpp::RequestAssistanceData {
+                critical_extensions: lpp::RequestAssistanceDataCriticalExtensions::C1(
+                    lpp::RequestAssistanceDataCriticalExtensions_c1::RequestAssistanceData_r9(ies),
+                ),
+            }),
+        )),
+    };
+    nextgcore_lpp_gen::encode(&msg).expect("encode LPP fixture")
+}
+
+/// An LPP message without a body, acknowledging `acked` when given (§4.3.3).
+pub(crate) fn bare_message(acked: Option<u8>) -> Vec<u8> {
+    nextgcore_lpp_gen::encode(&lpp::LPP_Message {
+        transaction_id: None,
+        end_transaction: lpp::LPP_MessageEndTransaction(false),
+        sequence_number: None,
+        acknowledgement: acked.map(|n| lpp::Acknowledgement {
+            ack_requested: lpp::AcknowledgementAckRequested(false),
+            ack_indicator: Some(lpp::SequenceNumber(n)),
+        }),
+        lpp_message_body: None,
+    })
+    .expect("encode LPP fixture")
+}
+
+/// `pdu` with sequence number `sequence` and a request for an acknowledgement
+/// (TS 37.355 §4.3.3.1).
+pub(crate) fn asking_for_acknowledgement(pdu: &[u8], sequence: u8) -> Vec<u8> {
+    let mut msg = nextgcore_lpp_gen::decode(pdu).expect("an LPP fixture");
+    msg.sequence_number = Some(lpp::SequenceNumber(sequence));
+    msg.acknowledgement = Some(lpp::Acknowledgement {
+        ack_requested: lpp::AcknowledgementAckRequested(true),
+        ack_indicator: None,
+    });
+    nextgcore_lpp_gen::encode(&msg).expect("encode LPP fixture")
+}

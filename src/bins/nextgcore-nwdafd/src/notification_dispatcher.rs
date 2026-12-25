@@ -40,7 +40,7 @@
 //! edge-triggered rather than re-firing every cycle. `PERIODIC` events are
 //! unaffected and always reported on their period.
 
-use crate::analytics::{AnalyticsEngine, ObservationWindow};
+use crate::analytics::{AnalyticsEngine, TargetPeriod};
 use crate::context::{
     AnalyticsId, AnalyticsSubscription, EventSubscription, MatchingDirection, NotificationMethod,
     NwdafContext,
@@ -204,14 +204,8 @@ pub struct EventInfoFilter {
     pub nf_instance_ids: Vec<String>,
     /// Restrict to these NF types (`nfTypes`), when non-empty.
     pub nf_types: Vec<String>,
-    /// Restrict the computation to samples observed inside this window
-    /// (issue #171).
-    ///
-    /// Set by `Nnwdaf_AnalyticsInfo` when the consumer asked for statistics over
-    /// a PAST analytics target period (`ana-req.startTs`/`endTs`). `None` — the
-    /// `Default`, and what every subscription-driven notification uses — means
-    /// every stored sample, so the dispatcher path is unchanged.
-    pub window: Option<ObservationWindow>,
+    /// The analytics target period, `None` for the default statistics period.
+    pub period: Option<TargetPeriod>,
 }
 
 impl EventInfoFilter {
@@ -222,22 +216,12 @@ impl EventInfoFilter {
 
     /// Build the filter from a subscription's per-event
     /// `nfInstanceIds`/`nfTypes` (TS 29.520 `EventSubscription`).
-    ///
-    /// No observation window: a subscription reports on what is happening now,
-    /// not over a consumer-supplied past period (that is an AnalyticsInfo query
-    /// parameter, not an `EventSubscription` member).
     pub fn from_event_subscription(e: &EventSubscription) -> Self {
         Self {
             nf_instance_ids: e.nf_instance_ids.clone(),
             nf_types: e.nf_types.clone(),
-            window: None,
+            period: None,
         }
-    }
-
-    /// Restrict this filter to samples observed inside `window` (issue #171).
-    pub fn with_window(mut self, window: ObservationWindow) -> Self {
-        self.window = Some(window);
-        self
     }
 
     fn matches(&self, nf_instance_id: &str, nf_type: &str) -> bool {
@@ -277,26 +261,15 @@ fn nf_status_json(status: &str) -> Value {
 /// `filter`. No samples → empty array — never fabricated data. The former
 /// hard-coded synthetic self-sample placeholder is gone.
 ///
-/// Issue #171: `filter.window` restricts the computation to samples observed
-/// inside a requested past analytics target period, so statistics really are the
-/// statistics of the period the consumer asked about. An instance whose samples
-/// all fall outside the window contributes nothing, exactly like one excluded by
-/// `nfInstanceIds`.
+/// `filter.period` says whether the values are statistics or a prediction. An
+/// instance without a value for that period contributes nothing, exactly like
+/// one excluded by `nfInstanceIds`.
 ///
-/// Emission shape per TS 29.520 `NfLoadLevelInformation`
-/// (`TS29520_Nnwdaf_EventsSubscription.yaml` `NfLoadLevelInformation`):
-/// `nfType`+`nfInstanceId` mandatory; `nfStatus` is the **object** form
-/// (`statusRegistered`/`statusUnregistered` SamplingRatio), emitted only when
-/// the NRF profile status is cached; `confidence` is a `Uinteger` 0..=100
-/// (`round(R² × 100)`). The former non-spec vendor keys `predictedLoad` and
-/// float `confidence` are dropped (documented per the G2-1 spec item).
-///
-/// T5.4/issue #26 HONESTY NOTE: `compute_nf_load` routes prediction and
-/// `confidence` through the active `ml_service::InferenceModel`. The default
-/// is the OLS baseline (confidence = regression R², byte-identical to the
-/// formerly inline math); the feature-gated `onnx-model` backend loads real
-/// linear model files, and each model documents its own confidence
-/// semantics (TS 23.288 §6.14).
+/// Emission shape per TS 29.520 `NfLoadLevelInformation`: `nfType` and
+/// `nfInstanceId` are mandatory; `nfStatus` is present when the NRF gave a
+/// status; `confidence` is present for a prediction only. `nfCpuUsage`,
+/// `nfMemoryUsage` and `nfStorageUsage` are left out, as this NWDAF has no source
+/// for them (#2888).
 pub fn compute_event_infos(
     engine: &AnalyticsEngine,
     event: AnalyticsId,
@@ -304,9 +277,11 @@ pub fn compute_event_infos(
 ) -> Value {
     match event {
         AnalyticsId::NfLoad => {
+            let now = chrono::Utc::now().timestamp().max(0) as u64;
+            let percent = |v: f64| json!((v * 100.0).round().clamp(0.0, 100.0) as u64);
             let mut infos: Vec<Value> = Vec::new();
             for instance_id in engine.nf_instance_ids() {
-                let Some(r) = engine.compute_nf_load_in_window(&instance_id, filter.window) else {
+                let Some(r) = engine.nf_load(&instance_id, filter.period, now) else {
                     continue;
                 };
                 if !filter.matches(&instance_id, &r.nf_type) {
@@ -318,22 +293,11 @@ pub fn compute_event_infos(
                 if let Some(meta) = engine.nf_meta(&instance_id) {
                     obj.insert("nfStatus".to_string(), nf_status_json(&meta.nf_status));
                 }
-                obj.insert(
-                    "nfCpuUsage".to_string(),
-                    json!((r.mean_cpu * 100.0).round() as u64),
-                );
-                obj.insert(
-                    "nfLoadLevelAverage".to_string(),
-                    json!((r.mean_cpu * 100.0).round() as u64),
-                );
-                obj.insert(
-                    "nfLoadLevelpeak".to_string(),
-                    json!((r.peak_cpu * 100.0).round() as u64),
-                );
-                obj.insert(
-                    "confidence".to_string(),
-                    json!((r.confidence * 100.0).round().clamp(0.0, 100.0) as u64),
-                );
+                obj.insert("nfLoadLevelAverage".to_string(), percent(r.average));
+                obj.insert("nfLoadLevelpeak".to_string(), percent(r.peak));
+                if let Some(confidence) = r.confidence {
+                    obj.insert("confidence".to_string(), percent(confidence));
+                }
                 infos.push(Value::Object(obj));
             }
             Value::Array(infos)
@@ -944,16 +908,19 @@ mod tests {
 
     /// Ingest `n` NRF-style load samples (0..=100) for an instance into the
     /// context's shared engine (G2-1: samples only ever come from NRF data).
+    /// Each load held for a minute, the last one until now.
     fn ingest_loads(ctx: &NwdafContext, nf_type: &str, instance: &str, loads: &[u8]) {
         let mut engine = ctx.lock_engine();
-        for &load in loads {
-            engine.ingest_nf_load(crate::analytics::NfLoadSample::now(
+        for (i, &load) in loads.iter().enumerate() {
+            let mut sample = crate::analytics::NfLoadSample::now(
                 nf_type,
                 instance,
                 f64::from(load) / 100.0,
                 0.0,
                 0,
-            ));
+            );
+            sample.timestamp -= 60 * (loads.len() - i) as u64;
+            engine.ingest_nf_load(sample);
         }
     }
 
@@ -1141,52 +1108,6 @@ mod tests {
                 "one-shot must NOT be due after the first notification"
             );
         }
-    }
-
-    // ── T5.4: analytics field shapes unchanged ───────────────────────────────
-
-    /// The analytics engine must still return the same field set after the
-    /// T5.4 docstring-only honesty edits.
-    #[test]
-    fn test_analytics_field_shapes_unchanged() {
-        use crate::analytics::{AnalyticsEngine, NfLoadSample};
-
-        let mut engine = AnalyticsEngine::new();
-        for i in 0..5 {
-            engine.ingest_nf_load(NfLoadSample::now(
-                "AMF",
-                "amf-01",
-                0.3 + i as f64 * 0.05,
-                0.4,
-                100,
-            ));
-        }
-        let result = engine
-            .compute_nf_load("amf-01")
-            .expect("should produce analytics");
-
-        // All expected fields present and in valid ranges
-        assert!(!result.nf_type.is_empty(), "nf_type must be non-empty");
-        assert!(
-            !result.nf_instance_id.is_empty(),
-            "nf_instance_id must be non-empty"
-        );
-        assert!(
-            (0.0..=1.0).contains(&result.mean_cpu),
-            "mean_cpu must be in [0,1]"
-        );
-        assert!(
-            (0.0..=1.0).contains(&result.peak_cpu),
-            "peak_cpu must be in [0,1]"
-        );
-        assert!(
-            (0.0..=1.0).contains(&result.predicted_load),
-            "predicted_load must be in [0,1]"
-        );
-        assert!(
-            (0.0..=1.0).contains(&result.confidence),
-            "confidence must be in [0,1]"
-        );
     }
 
     // ── URI parser ──────────────────────────────────────────────────────────
@@ -1680,14 +1601,10 @@ mod tests {
         assert_eq!(none.as_array().map(Vec::len), Some(0));
     }
 
-    /// G2-1 spec-shaping regression: `confidence` is a TS 29.571 `Uinteger`
-    /// 0..=100 (never the old float R²), the non-spec `predictedLoad` vendor
-    /// key is gone, and `nfStatus` is the TS 29.520 object form sourced from
-    /// the cached NRF profile (never a bare string literal).
-    /// Issue #26 acceptance: a swapped inference model's output reaches the
-    /// wire — the emitted `confidence` Uinteger is the model's confidence.
+    /// #26, #2886: the values of a prediction on the wire are those of the active
+    /// model; statistics have no `confidence`.
     #[test]
-    fn swapped_model_output_reaches_wire_confidence() {
+    fn a_prediction_on_the_wire_is_the_output_of_the_model() {
         struct FixedModel;
         impl crate::ml_service::InferenceModel for FixedModel {
             fn model_id(&self) -> &str {
@@ -1697,25 +1614,30 @@ mod tests {
                 Some((0.87, 0.42))
             }
         }
-        let mut engine = AnalyticsEngine::new();
-        for v in [0.1_f64, 0.2, 0.3] {
-            engine.ingest_nf_load(crate::analytics::NfLoadSample::now(
-                "AMF",
-                "amf-fixed-01",
-                v,
-                0.0,
-                0,
-            ));
-        }
+        let ctx = NwdafContext::new("nwdaf-test".to_string());
+        ingest_loads(&ctx, "AMF", "amf-fixed-01", &[10, 20, 30]);
+        let mut engine = ctx.lock_engine();
         engine.set_predictor(Box::new(FixedModel));
-        let infos = compute_event_infos(&engine, AnalyticsId::NfLoad, &EventInfoFilter::none());
+        let now = chrono::Utc::now().timestamp() as u64;
+        let future = crate::analytics::ObservationWindow::new(now + 60, now + 120);
+        let filter = EventInfoFilter {
+            period: Some(TargetPeriod::Prediction(future)),
+            ..Default::default()
+        };
+        let infos = compute_event_infos(&engine, AnalyticsId::NfLoad, &filter);
         assert_eq!(infos[0]["nfInstanceId"], "amf-fixed-01");
-        assert_eq!(
-            infos[0]["confidence"], 42,
-            "wire confidence = model output x100"
-        );
+        assert_eq!(infos[0]["nfLoadLevelAverage"], 87);
+        assert_eq!(infos[0]["nfLoadLevelpeak"], 87);
+        assert_eq!(infos[0]["confidence"], 42);
+
+        let infos = compute_event_infos(&engine, AnalyticsId::NfLoad, &EventInfoFilter::none());
+        assert_eq!(infos[0]["nfLoadLevelAverage"], 20);
+        assert!(infos[0].get("confidence").is_none());
     }
 
+    /// The TS 29.520 shape of the statistics: `nfStatus` is the object form
+    /// sourced from the cached NRF profile, and there is no attribute for a value
+    /// that is not measured (#2888).
     #[test]
     fn test_nf_load_info_spec_shape() {
         use crate::analytics::NfProfileMeta;
@@ -1737,19 +1659,15 @@ mod tests {
         let infos = compute_event_infos(&engine, AnalyticsId::NfLoad, &EventInfoFilter::none());
         let info = &infos.as_array().expect("array")[0];
 
-        // confidence: integer 0..=100 (rejects the old float emission).
-        let confidence = &info["confidence"];
-        assert!(
-            confidence.is_u64(),
-            "confidence must be an integer Uinteger, got {confidence:?}"
-        );
-        assert!(confidence.as_u64().expect("u64") <= 100);
-
-        // predictedLoad (non-spec vendor key) must be gone.
-        assert!(
-            info.get("predictedLoad").is_none(),
-            "non-spec predictedLoad must not be emitted"
-        );
+        for absent in [
+            "confidence",
+            "predictedLoad",
+            "nfCpuUsage",
+            "nfMemoryUsage",
+            "nfStorageUsage",
+        ] {
+            assert!(info.get(absent).is_none(), "{absent} must not be sent");
+        }
 
         // nfStatus: TS 29.520 object form from the cached NRF profile.
         assert_eq!(

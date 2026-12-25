@@ -1,0 +1,32 @@
+# verify-ausf: what the AUSF answers for networks that no AMF of the demo base has, and what the
+# UDM and the UDR then hold about an authentication. Not a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-ausf                      every case
+#   VERIFY_CASE=network k8s/demo-check.sh verify-ausf     one of them (scenario.sh)
+#
+#   ausf-verify.yaml   one pod with an AUSF, a UDM and a UDR of the stock images. They use only
+#                      each other and, for the subscriber, the database of the demo base
+#   ausf.yaml          the configuration of that AUSF
+#   udm.yaml, udr.yaml theirs
+#   cases.txt          the requests and the answers
+#   seen.py            an answer in the last column of cases.txt
+#   scenario.sh        the run; see its header
+#   recorded.tsv       answers of the real NFs, for test-scenario.sh
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# No Service, no port, no privilege, no host path and no node change, so EKS, kind and
+# OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - ausf-verify.yaml
+configMapGenerator:
+  - name: verify-ausf-config
+    files:
+      - ausf.yaml
+      - udm.yaml
+      - udr.yaml
+generatorOptions:
+  disableNameSuffixHash: true

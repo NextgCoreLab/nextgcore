@@ -367,6 +367,19 @@ const ONE_RESOLVED_PEER: &str =
 /// second one of an allowed name in the same file (#2216 R41 F1): the count is
 /// the one the entry was written for.
 const ALLOWED: &[(&str, &str, usize, &str)] = &[
+    // #2909: every request goes to the NRF, and the round ends when it fails.
+    (
+        "nextgcore-dccfd/src/coordination.rs",
+        "sweep_profiles",
+        1,
+        ONE_PEER,
+    ),
+    (
+        "nextgcore-dccfd/src/coordination.rs",
+        "sweep_profiles_forever",
+        1,
+        ONE_PEER,
+    ),
     ("nextgcore-smfd/src/main.rs", "gsm_expiry_permits", 1, LOCAL),
     // #2225: the queued leg deletions all go to the one configured I-UPF.
     (

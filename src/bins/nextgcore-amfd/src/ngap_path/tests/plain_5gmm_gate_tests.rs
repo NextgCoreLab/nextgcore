@@ -23,11 +23,11 @@ use super::*;
 const RES_STAR: [u8; 16] = [0x5A; 16];
 
 /// The RAND of the stand-in AUSF's vector.
-const RAND: [u8; 16] = [0x3C; 16];
+pub(super) const RAND: [u8; 16] = [0x3C; 16];
 
 /// HXRES* for [`RAND`] and [`RES_STAR`] (TS 33.501 Annex A.5: the 128 low-order bits
 /// of SHA-256(RAND || XRES*)), so the AMF's check of the UE's RES* passes.
-fn hxres_star() -> [u8; 16] {
+pub(super) fn hxres_star() -> [u8; 16] {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(RAND);
@@ -38,10 +38,48 @@ fn hxres_star() -> [u8; 16] {
     out
 }
 
+/// The authentications of a stand-in AUSF. Each has its own `authCtxId`, by which the
+/// confirmation finds the SUPI it is to name (TS 29.509 Table 6.1.6.2.8-1).
+#[derive(Clone, Default)]
+pub(super) struct Authentications(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Authentications {
+    /// The `Location` of the authentication that `request` starts.
+    pub(super) fn start(&self, request: &nextgcore_sbi::message::SbiRequest) -> String {
+        let asked = request
+            .http
+            .content
+            .as_deref()
+            .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
+            .and_then(|b| b["supiOrSuci"].as_str().map(str::to_string))
+            .expect("supiOrSuci");
+        let mut all = self.0.lock().expect("authentications");
+        all.push(supi_from_suci(&asked).unwrap_or(asked));
+        format!(
+            "http://127.0.0.1/nausf-auth/v1/ue-authentications/ctx-{}",
+            all.len()
+        )
+    }
+
+    /// The answer to the confirmation sent to `uri`.
+    pub(super) fn confirm(&self, uri: &str) -> String {
+        let supi = uri
+            .strip_suffix("/5g-aka-confirmation")
+            .and_then(|u| u.rsplit("/ctx-").next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| self.0.lock().expect("authentications").get(n - 1).cloned())
+            .expect("an authentication of this AUSF");
+        serde_json::json!({
+            "authResult": "AUTHENTICATION_SUCCESS",
+            "supi": supi,
+            "kseaf": hex::encode([0x77u8; 32]),
+        })
+        .to_string()
+    }
+}
+
 /// A stand-in AUSF that runs 5G-AKA for every UE: a vector for each authentication,
-/// and AUTHENTICATION_SUCCESS for each confirmation. The confirmation names no SUPI, so
-/// the AMF takes it from the null-scheme SUCI and every UE here keeps its own. Keep the
-/// server alive.
+/// and AUTHENTICATION_SUCCESS with its SUPI for each confirmation. Keep the server alive.
 pub(super) async fn authenticating_ausf() -> (nextgcore_sbi::server::SbiServer, u16) {
     use nextgcore_sbi::message::{SbiRequest as SReq, SbiResponse as SResp};
     nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
@@ -54,11 +92,7 @@ pub(super) async fn authenticating_ausf() -> (nextgcore_sbi::server::SbiServer, 
         },
     })
     .to_string();
-    let confirmation = serde_json::json!({
-        "authResult": "AUTHENTICATION_SUCCESS",
-        "kseaf": hex::encode([0x77u8; 32]),
-    })
-    .to_string();
+    let authentications = Authentications::default();
     let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
     let server = nextgcore_sbi::server::SbiServer::on_listener(
         nextgcore_sbi::server::SbiServerConfig::new(addr),
@@ -66,17 +100,15 @@ pub(super) async fn authenticating_ausf() -> (nextgcore_sbi::server::SbiServer, 
     );
     server
         .start(move |req: SReq| {
-            let (vector, confirmation) = (vector.clone(), confirmation.clone());
+            let (vector, authentications) = (vector.clone(), authentications.clone());
             async move {
                 if req.header.uri.ends_with("/5g-aka-confirmation") {
-                    SResp::with_status(200).with_body(confirmation, "application/json")
+                    SResp::with_status(200)
+                        .with_body(authentications.confirm(&req.header.uri), "application/json")
                 } else if req.header.uri.ends_with("/ue-authentications") {
                     SResp::with_status(201)
                         .with_body(vector, "application/json")
-                        .with_header(
-                            "location",
-                            "http://127.0.0.1/nausf-auth/v1/ue-authentications/ctx-2373",
-                        )
+                        .with_header("location", authentications.start(&req))
                 } else {
                     SResp::with_status(404)
                 }

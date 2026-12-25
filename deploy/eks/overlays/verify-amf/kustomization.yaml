@@ -1,0 +1,19 @@
+# verify-amf: what the AMF decides for a UE, checked on running pods. Not a demo, so no mode
+# and no toggles:
+#
+#   k8s/demo-check.sh verify-amf                       every case
+#   VERIFY_CASE=session k8s/demo-check.sh verify-amf   one of them (scenario.sh lists them)
+#
+#   ue-slice.yaml      ue-slice, a second UE that asks for several slices; not started
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# The AMF, the gNB and the first UE are those of the demo base. scenario.sh writes the
+# subscriber and the configuration of ue-slice, so no key is here. ClusterIP only, no host path
+# but the UE's /dev/net/tun and no node change, so EKS, kind and OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - ue-slice.yaml

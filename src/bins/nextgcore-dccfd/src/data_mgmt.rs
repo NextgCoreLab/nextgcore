@@ -203,6 +203,183 @@ impl DataManagementNotif {
     }
 }
 
+/// The NF a subscription's data is collected from, with the names its event
+/// exposure service uses (#2900). `anaSub` is an NWDAF subscription; `dataSub`
+/// names its source by its one member (`DataSubscription`, TS 29.575).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataSource {
+    /// `Nnwdaf_EventsSubscription` (TS 29.520).
+    Nwdaf,
+    /// `Namf_EventExposure` (TS 29.518).
+    Amf,
+    /// `Nsmf_EventExposure` (TS 29.508).
+    Smf,
+}
+
+/// Attributes of each source's subscription that belong to the consumer, not to
+/// the data it asks for. The DCCF subscribes under its own.
+const NWDAF_CONSUMER_ATTRIBUTES: &[&str] = &["notificationURI", "notifCorrId", "consNfInfo"];
+const AMF_CONSUMER_ATTRIBUTES: &[&str] = &[
+    "eventNotifyUri",
+    "notifyCorrelationId",
+    "nfId",
+    "subsChangeNotifyUri",
+    "subsChangeNotifyCorrelationId",
+];
+const SMF_CONSUMER_ATTRIBUTES: &[&str] = &[
+    "notifUri",
+    "notifId",
+    "nfId",
+    "subId",
+    "altNotifIpv4Addrs",
+    "altNotifIpv6Addrs",
+    "altNotifFqdns",
+];
+
+impl DataSource {
+    /// The service the DCCF subscribes at.
+    pub fn service_name(self) -> &'static str {
+        match self {
+            Self::Nwdaf => "nnwdaf-eventssubscription",
+            Self::Amf => "namf-evts",
+            Self::Smf => "nsmf-event-exposure",
+        }
+    }
+
+    /// The NF type, as the NRF spells it.
+    pub fn nf_type(self) -> &'static str {
+        match self {
+            Self::Nwdaf => "NWDAF",
+            Self::Amf => "AMF",
+            Self::Smf => "SMF",
+        }
+    }
+
+    fn consumer_attributes(self) -> &'static [&'static str] {
+        match self {
+            Self::Nwdaf => NWDAF_CONSUMER_ATTRIBUTES,
+            Self::Amf => AMF_CONSUMER_ATTRIBUTES,
+            Self::Smf => SMF_CONSUMER_ATTRIBUTES,
+        }
+    }
+
+    /// The body of the subscribe request at the source for the data
+    /// specification `spec`, with the DCCF's callback and correlation id.
+    pub fn subscribe_body(
+        self,
+        mut spec: serde_json::Value,
+        notify_uri: &str,
+        corr_id: &str,
+        dccf_id: &str,
+    ) -> serde_json::Value {
+        match self {
+            Self::Nwdaf => {
+                spec["notificationURI"] = notify_uri.into();
+                spec["notifCorrId"] = corr_id.into();
+                spec
+            }
+            Self::Amf => {
+                spec["eventNotifyUri"] = notify_uri.into();
+                spec["notifyCorrelationId"] = corr_id.into();
+                spec["nfId"] = dccf_id.into();
+                serde_json::json!({ "subscription": spec })
+            }
+            Self::Smf => {
+                spec["notifUri"] = notify_uri.into();
+                spec["notifId"] = corr_id.into();
+                spec["nfId"] = dccf_id.into();
+                spec
+            }
+        }
+    }
+
+    /// A notification of this source as the consumer gets it: a
+    /// `DataNotification` (TS 29.575) for NF events, the analytics as they came.
+    pub fn notification(self, body: serde_json::Value) -> serde_json::Value {
+        match self {
+            Self::Nwdaf => body,
+            Self::Amf => serde_json::json!({ "amfEventNotifs": [body] }),
+            Self::Smf => serde_json::json!({ "smfEventNotifs": [body] }),
+        }
+    }
+}
+
+/// The data source of `sub` and what is asked of it, without the attributes that
+/// belong to the consumer. The error says why no source can serve it.
+pub fn data_specification(
+    sub: &DataManagementSubsc,
+) -> Result<(DataSource, serde_json::Value), String> {
+    let (source, spec) = match (&sub.ana_sub, &sub.data_sub) {
+        (Some(ana), _) => (DataSource::Nwdaf, ana),
+        (None, Some(data)) => match (data.get("amfDataSub"), data.get("smfDataSub")) {
+            (Some(amf), None) => (DataSource::Amf, amf),
+            (None, Some(smf)) => (DataSource::Smf, smf),
+            _ => {
+                return Err(
+                    "dataSub must have amfDataSub or smfDataSub; this DCCF collects from no \
+                     other source"
+                        .to_string(),
+                )
+            }
+        },
+        (None, None) => return Err("neither anaSub nor dataSub".to_string()),
+    };
+    let serde_json::Value::Object(mut spec) = spec.clone() else {
+        return Err("the subscription for the data source is not an object".to_string());
+    };
+    spec.retain(|key, _| !source.consumer_attributes().contains(&key.as_str()));
+    Ok((source, serde_json::Value::Object(spec)))
+}
+
+/// `value` as text that does not depend on the order of its attributes.
+fn canonical(value: &serde_json::Value) -> String {
+    fn write(value: &serde_json::Value, out: &mut String) {
+        match value {
+            serde_json::Value::Object(map) => {
+                let sorted: std::collections::BTreeMap<_, _> = map.iter().collect();
+                out.push('{');
+                for (key, val) in sorted {
+                    out.push_str(&serde_json::Value::from(key.as_str()).to_string());
+                    out.push(':');
+                    write(val, out);
+                    out.push(',');
+                }
+                out.push('}');
+            }
+            serde_json::Value::Array(items) => {
+                out.push('[');
+                for item in items {
+                    write(item, out);
+                    out.push(',');
+                }
+                out.push(']');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let mut out = String::new();
+    write(value, &mut out);
+    out
+}
+
+/// The canonical form of an analytics subscription's data specification.
+pub fn analytics_specification(ana_sub: &serde_json::Value) -> String {
+    specification_key(&DataManagementSubsc {
+        ana_sub: Some(ana_sub.clone()),
+        ..Default::default()
+    })
+    .map(|(_, key)| key)
+    .unwrap_or_default()
+}
+
+fn specification_key(sub: &DataManagementSubsc) -> Result<(DataSource, String), String> {
+    let (source, spec) = data_specification(sub)?;
+    Ok((
+        source,
+        format!("{} {}", source.service_name(), canonical(&spec)),
+    ))
+}
+
 /// What a subscription asked for: the set of event identifiers, and the target
 /// it is scoped to (#112).
 ///
@@ -215,8 +392,17 @@ pub struct SubscriptionScope {
     /// Event identifiers this subscription covers. Empty means the scope could
     /// not be determined — see [`Self::matches`] for what that implies.
     pub events: BTreeSet<String>,
-    /// `targetNfId` / `targetNfSetId`, when the subscription named one.
+    /// `targetNfId` / `targetNfSetId`, when the subscription named one, else the
+    /// source the DCCF chose.
     pub target: Option<String>,
+    /// The NF type the data comes from. `None` when it is not one this DCCF
+    /// collects from, and for a notification.
+    pub source: Option<DataSource>,
+    /// The whole data specification in canonical form (#2898): events, target UE,
+    /// filters, thresholds and reporting. Only consumers for which it is equal
+    /// share a producer subscription (TS 23.288 §5A.2). It names UEs, so it is
+    /// never logged. Empty for a notification.
+    pub spec: String,
 }
 
 impl SubscriptionScope {
@@ -225,9 +411,8 @@ impl SubscriptionScope {
     /// For `anaSub` the extraction is **exact**: `NnwdafEventsSubscription` is
     /// vendored, so `eventSubscriptions[].event` is read directly.
     ///
-    /// For `dataSub` it is a documented **heuristic**: `DataSubscription`
-    /// (TS 29.575) is not vendored, so its exact nesting cannot be verified
-    /// here. Every string under a key named `event`, `eventId` or `type`, at any
+    /// For `dataSub`, whose members are the event subscriptions of the source NFs,
+    /// it is a documented **heuristic**: every string under a key named `event`, `eventId` or `type`, at any
     /// depth, is collected. That is deliberately conservative in the direction
     /// that matters: an over-broad *extraction* can only ever make a
     /// subscription's scope larger than intended for its own notifications,
@@ -248,12 +433,17 @@ impl SubscriptionScope {
         if let Some(data) = &sub.data_sub {
             collect_event_strings(data, &mut events);
         }
+        let (source, spec) = specification_key(sub)
+            .map(|(source, spec)| (Some(source), spec))
+            .unwrap_or_default();
         Self {
             events,
             target: sub
                 .target_nf_id
                 .clone()
                 .or_else(|| sub.target_nf_set_id.clone()),
+            source,
+            spec,
         }
     }
 
@@ -283,6 +473,8 @@ impl SubscriptionScope {
                 .or_else(|| body.get("nfInstanceId"))
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
+            source: None,
+            spec: String::new(),
         }
     }
 
@@ -492,14 +684,17 @@ mod tests {
         let a = SubscriptionScope {
             events: ["NF_LOAD".to_string()].into_iter().collect(),
             target: None,
+            ..Default::default()
         };
         let b = SubscriptionScope {
             events: ["UE_MOBILITY".to_string()].into_iter().collect(),
             target: None,
+            ..Default::default()
         };
         let notif_a = SubscriptionScope {
             events: ["NF_LOAD".to_string()].into_iter().collect(),
             target: None,
+            ..Default::default()
         };
 
         assert!(a.matches(&notif_a));
@@ -523,20 +718,24 @@ mod tests {
         let scoped = SubscriptionScope {
             events: events.clone(),
             target: Some("nf-1".into()),
+            ..Default::default()
         };
         let unscoped = SubscriptionScope {
             events: events.clone(),
             target: None,
+            ..Default::default()
         };
 
         assert!(scoped.matches(&SubscriptionScope {
             events: events.clone(),
-            target: Some("nf-1".into())
+            target: Some("nf-1".into()),
+            ..Default::default()
         }));
         assert!(
             !scoped.matches(&SubscriptionScope {
                 events: events.clone(),
-                target: Some("nf-2".into())
+                target: Some("nf-2".into()),
+                ..Default::default()
             }),
             "data about another NF must not be delivered"
         );

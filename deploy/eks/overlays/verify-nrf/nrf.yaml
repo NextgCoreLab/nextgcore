@@ -37,6 +37,9 @@ spec:
               value: "6b1d7e3c-0000-4000-8000-0000000270f0"
             - name: NEXTGCORE_SBI_PROFILE
               value: "dev"
+            # The case `token` asks for the profiles, which have no certificate or key.
+            - name: NRF_SBI_OAUTH2_ALLOW_UNAUTHENTICATED
+              value: "true"
             - name: RUST_LOG
               value: info
           securityContext:

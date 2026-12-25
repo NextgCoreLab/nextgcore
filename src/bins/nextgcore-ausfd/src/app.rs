@@ -142,12 +142,28 @@ struct AusfSection {
     /// Whether an authentication for disaster roaming is served (#2651)
     #[serde(default)]
     disaster_roaming: bool,
+    /// The serving networks an authentication may name when nothing tells the
+    /// AMF's network: `MCC-MNC` or `MCC-MNC-NID` (#2650)
+    #[serde(default)]
+    serving_networks: Vec<String>,
     sbi: Option<SbiYaml>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct AusfYaml {
     ausf: Option<AusfSection>,
+}
+
+/// `ausf.serving_networks`. One that is not a network fails the start.
+fn parse_serving_networks(names: &[String]) -> Result<Vec<crate::nausf_handler::Network>> {
+    names
+        .iter()
+        .map(|name| {
+            crate::nausf_handler::Network::parse(name).ok_or_else(|| {
+                anyhow::anyhow!("ausf.serving_networks: {name:?} is not MCC-MNC or MCC-MNC-NID")
+            })
+        })
+        .collect()
 }
 
 /// Global shutdown flag
@@ -313,8 +329,10 @@ pub async fn run() -> Result<()> {
                         anyhow::anyhow!("configuration file {} does not parse: {e}", args.config)
                     })?;
                     if let Some(ausf) = yaml.ausf {
+                        let networks = parse_serving_networks(&ausf.serving_networks)?;
                         if let Ok(mut context) = ausf_self().write() {
                             context.set_disaster_roaming(ausf.disaster_roaming);
+                            context.set_serving_networks(networks);
                         }
                         if let Some(sbi) = ausf.sbi {
                             // Override the advertised/bind SBI address with the
@@ -763,31 +781,32 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
         );
     }
 
-    // ausfd-05: bind the SNN to the requesting consumer (AMF/SEAF) identity.
-    // TS 33.501 §6.1.2: the AUSF shall check the SNN is allowed for the
-    // requester. We resolve the consumer's PLMN set from the OAuth2 access token
-    // (plmnList claim). DEFAULT-PERMISSIVE: when no token is present (or it
-    // carries no plmnList) the set is empty and the SNN is allowed, so token-less
-    // peers (e.g. the matched simulator) are not rejected.
-    let consumer_plmns = request
-        .http
-        .get_header("Authorization")
-        .map(|h| extract_consumer_plmns(h))
+    // #1948: relayed by the home SEPP, before anything is read or stored.
+    if let Some(refused) = refuse_sepp_relayed(request) {
+        return refused;
+    }
+    // TS 33.501 §6.1.2: the AMF must be entitled to use the name (#2650).
+    let claims = verified_claims(request);
+    let requester = crate::nausf_handler::Requester {
+        header: request
+            .http
+            .get_header(nextgcore_sbi::constants::custom_header::ORIGINATING_NETWORK_ID)
+            .map(String::as_str),
+        claims: claims.as_ref(),
+    };
+    let networks = ausf_self()
+        .read()
+        .map(|context| context.serving_networks().to_vec())
         .unwrap_or_default();
-    if !crate::nausf_handler::snn_authorized_for_consumer(serving_network_name, &consumer_plmns) {
-        log::warn!(
-            "SNN '{serving_network_name}' not authorized for consumer PLMNs {consumer_plmns:?}"
-        );
+    if let Some(why) =
+        crate::nausf_handler::refuse_serving_network(serving_network_name, &requester, &networks)
+    {
+        log::warn!("Serving network name '{serving_network_name}' refused: {why}");
         return send_problem(
             403,
             "SERVING_NETWORK_NOT_AUTHORIZED",
             &format!("Serving network '{serving_network_name}' not allowed for consumer"),
         );
-    }
-
-    // #1948: relayed by the home SEPP, before anything is read or stored.
-    if let Some(refused) = refuse_sepp_relayed(request, serving_network_name) {
-        return refused;
     }
 
     let resync_info = auth_info.get("resynchronizationInfo").and_then(|ri| {
@@ -959,39 +978,18 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
     }
 }
 
-/// Extract the consumer's allowed PLMN set from an OAuth2 access token (ausfd-05).
-///
-/// The `Authorization: Bearer <jwt>` header carries a TS 33.501 / RFC 9068 access
-/// token. We decode the JWT payload (base64url, second segment) and read the
-/// `plmnList` claim (array of `{mcc, mnc}` strings, TS 29.571 PlmnId). Any
-/// failure (no token, unparseable JWT, absent claim) yields an empty set, which
-/// the entitlement check treats as default-permissive.
-///
-/// NOTE: the SBI server layer does not yet surface validated token claims to the
-/// handler, so this performs an unverified payload decode purely to read the
-/// asserted PLMN list. Full enforcement (signature-validated claims, or an
-/// NRF NF-profile PLMN lookup) is a follow-up once that plumbing exists.
-fn extract_consumer_plmns(authorization: &str) -> Vec<(String, String)> {
-    let Some(json) = token_payload(authorization) else {
-        return Vec::new();
-    };
-    let mut plmns = Vec::new();
-    if let Some(arr) = json.get("plmnList").and_then(|v| v.as_array()) {
-        for p in arr {
-            if let (Some(mcc), Some(mnc)) = (
-                p.get("mcc").and_then(|v| v.as_str()),
-                p.get("mnc").and_then(|v| v.as_str()),
-            ) {
-                plmns.push((mcc.to_string(), mnc.to_string()));
-            }
-        }
+/// The claims of the access token this AUSF verified (`oauth2_subject` is set
+/// only then). Those of any other token tell nothing.
+fn verified_claims(request: &SbiRequest) -> Option<serde_json::Value> {
+    let subject = request.oauth2_subject.as_deref()?;
+    if subject.trim().is_empty() {
+        return None;
     }
-    plmns
+    token_payload(request.http.get_header("Authorization")?)
 }
 
 /// The JSON payload of a bearer token, decoded without checking the signature.
-/// Read only for a token the SBI server already verified (#1948: the SEPP path
-/// requires `oauth2_subject`, which it sets only after verifying).
+/// Read only for a token the SBI server already verified ([`verified_claims`]).
 fn token_payload(authorization: &str) -> Option<serde_json::Value> {
     let token = authorization
         .strip_prefix("Bearer ")
@@ -1098,13 +1096,12 @@ fn relayed_by(request: &SbiRequest, relay: &str) -> bool {
 /// - a token this AUSF verified (its `sub` is the identity; the certificate is
 ///   the SEPP's);
 /// - an inter-PLMN token: `consumerPlmnId` and `producerPlmnId` (TS 29.510
-///   `AccessTokenClaims`) both present and different;
-/// - the serving network name naming the consumer's PLMN (TS 33.501 §6.1.2:
-///   the requester must be entitled to it). Unlike the direct path, this is
-///   not default-permissive.
+///   `AccessTokenClaims`) both present and different.
+///
+/// So the check of the serving network name always has a `consumerPlmnId` here.
 ///
 /// `None` unless the certificate is a pure SEPP's. `Some` is the refusal.
-fn refuse_sepp_relayed(request: &SbiRequest, serving_network_name: &str) -> Option<SbiResponse> {
+fn refuse_sepp_relayed(request: &SbiRequest) -> Option<SbiResponse> {
     if !relayed_by(request, "SEPP") {
         return None;
     }
@@ -1117,10 +1114,7 @@ fn refuse_sepp_relayed(request: &SbiRequest, serving_network_name: &str) -> Opti
             "an authentication relayed by a SEPP needs the visited AMF's verified access token",
         ));
     }
-    let claims = request
-        .http
-        .get_header("Authorization")
-        .and_then(|h| token_payload(h));
+    let claims = verified_claims(request);
     let plmn = |name: &str| {
         let p = claims.as_ref()?.get(name)?;
         Some((
@@ -1136,17 +1130,6 @@ fn refuse_sepp_relayed(request: &SbiRequest, serving_network_name: &str) -> Opti
     if consumer == producer {
         return Some(forbidden(
             "a SEPP relays only inter-PLMN signalling; the access token's consumer is of this PLMN",
-        ));
-    }
-    if crate::nausf_handler::parse_snn_plmn(serving_network_name) != Some(consumer.clone()) {
-        log::warn!(
-            "SEPP-relayed authentication refused: SNN '{serving_network_name}' is not the \
-             consumer PLMN {consumer:?}"
-        );
-        return Some(send_problem(
-            403,
-            "SERVING_NETWORK_NOT_AUTHORIZED",
-            &format!("Serving network '{serving_network_name}' not allowed for consumer"),
         ));
     }
     None
@@ -1339,17 +1322,12 @@ fn finish_authentication(ue: &crate::AusfUe) -> Option<crate::context::Finished>
     ausf_self().read().ok()?.ue_finish(ue)
 }
 
-/// Notify the UDM of the authentication result (fire-and-forget).
-fn report_auth_result(ue: &crate::AusfUe, method: &'static str) {
-    let (Some(supi), Some(snn)) = (ue.supi.clone(), ue.serving_network_name.clone()) else {
-        return;
-    };
-    let success = ue.auth_result == crate::AuthResult::AuthenticationSuccess;
-    tokio::spawn(async move {
-        if let Err(e) = send_udm_auth_result(&supi, success, &snn, method).await {
-            log::warn!("Failed to notify UDM of {method} auth result: {e}");
-        }
-    });
+/// Tell the UDM the result of a finished authentication, in the background
+/// (TS 33.501 §6.1.4.1a).
+fn report_auth_result(ue: &crate::AusfUe) {
+    if let Some(report) = &ue.report {
+        crate::udm_report::tell(report.clone());
+    }
 }
 
 /// End an EAP-AKA' session with the result in `ue`, whatever led to it: store
@@ -1360,7 +1338,7 @@ fn end_eap_session(ue: &crate::AusfUe, eap_id: u8) -> SbiResponse {
         return auth_ctx_not_found();
     };
     if finished.first {
-        report_auth_result(&finished.ue, "EAP_AKA_PRIME");
+        report_auth_result(&finished.ue);
     }
     eap_result(&finished.ue, eap_id)
 }
@@ -1496,7 +1474,7 @@ pub async fn handle_5g_aka_confirmation(auth_ctx_id: &str, request: &SbiRequest)
         } else {
             log::warn!("[{}] 5G-AKA authentication failed", ausf_ue.ctx_id);
         }
-        report_auth_result(&ausf_ue, "5G_AKA");
+        report_auth_result(&ausf_ue);
     }
 
     // ausfd-01, ausfd-04: build response body conditionally.
@@ -1847,11 +1825,17 @@ pub async fn handle_auth_context_delete(auth_ctx_id: &str, request: &SbiRequest)
     }
     // #1928: an authCtxId names one authentication for good, so this cannot
     // reach one that another AMF started meanwhile.
-    if !ctx
+    let deleted = ctx
         .read()
-        .is_ok_and(|context| context.auth_delete(auth_ctx_id))
-    {
+        .ok()
+        .and_then(|context| context.auth_delete(auth_ctx_id));
+    let Some(deleted) = deleted else {
         return auth_ctx_not_found();
+    };
+    // TS 29.509 §5.2.2.2.5: the UDM removes the result too (#2645). One that is
+    // still running has none.
+    if let Some(report) = deleted.report {
+        crate::udm_report::withdraw(report);
     }
     log::info!("Authentication {auth_ctx_id} deleted");
     SbiResponse::with_status(204)
@@ -2018,6 +2002,51 @@ impl UdmFailure {
     }
 }
 
+/// The UDM for a Nudm_UEAuthentication request, host and port: a discovered
+/// one, else one a new discovery finds, else `UDM_SBI_ADDR`/`UDM_SBI_PORT`. One
+/// rule for the vector and for the result (#2649).
+pub(crate) async fn choose_udm() -> Result<(String, u16), String> {
+    let sbi_ctx = nextgcore_sbi::context::global_context();
+    let service = nextgcore_sbi::types::SbiServiceType::NudmUeau;
+    let mut instances = sbi_ctx.find_nf_instances_by_service(service).await;
+    // #664: a cache miss (startup discovery failed, or the last UDM was evicted
+    // as unreachable) re-discovers.
+    if instances.is_empty() && sbi_ctx.get_nrf_uri().await.is_some() {
+        if let Err(e) = discover_nf_from_nrf("UDM", "nudm-ueau").await {
+            log::warn!("UDM re-discovery failed: {e}");
+        }
+        instances = sbi_ctx.find_nf_instances_by_service(service).await;
+    }
+    let discovered = instances.iter().find_map(|udm| {
+        let ueau = udm.find_service(service)?;
+        let host = ueau
+            .fqdn
+            .as_ref()
+            .or(udm.fqdn.as_ref())
+            .or(ueau.ip_addresses.first())
+            .or(udm.ipv4_addresses.first())
+            .or(udm.ipv6_addresses.first())?;
+        Some((host.clone(), ueau.port))
+    });
+    if let Some(udm) = discovered {
+        return Ok(udm);
+    }
+    let host = std::env::var("UDM_SBI_ADDR")
+        .map_err(|_| "no UDM discovered and UDM_SBI_ADDR not set".to_string())?;
+    let port = std::env::var("UDM_SBI_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(7777);
+    log::info!("Using UDM env var fallback: {host}:{port}");
+    Ok((host, port))
+}
+
+/// The client for the UDM at `host:port`, with an NRF-issued access token when
+/// OAuth2 is on.
+pub(crate) async fn udm_client(host: &str, port: u16) -> Arc<nextgcore_sbi::client::SbiClient> {
+    peer_client(host, port, nextgcore_sbi::types::NfType::Udm).await
+}
+
 /// Send NUDM-UEAU generate-auth-data request to UDM via SBI client
 async fn send_udm_generate_auth_data(
     supi_or_suci: &str,
@@ -2025,53 +2054,8 @@ async fn send_udm_generate_auth_data(
     resync_info: Option<&crate::ResynchronizationInfo>,
     for_udm: &crate::nudm_build::ForUdm,
 ) -> Result<UdmAuthData, UdmFailure> {
-    let sbi_ctx = nextgcore_sbi::context::global_context();
-
-    // Find UDM instance via cached discovery results or env var fallback
-    let (host_owned, port);
-    let mut udm_instances = sbi_ctx
-        .find_nf_instances_by_service(nextgcore_sbi::types::SbiServiceType::NudmUeau)
-        .await;
-    // #664: a cache miss (startup discovery failed, or the last UDM was evicted
-    // as unreachable) re-discovers before falling back to UDM_SBI_ADDR; before,
-    // discovery ran only at startup, so one eviction meant the env var forever.
-    if udm_instances.is_empty() && sbi_ctx.get_nrf_uri().await.is_some() {
-        if let Err(e) = discover_nf_from_nrf("UDM", "nudm-ueau").await {
-            log::warn!("UDM re-discovery failed: {e}");
-        }
-        udm_instances = sbi_ctx
-            .find_nf_instances_by_service(nextgcore_sbi::types::SbiServiceType::NudmUeau)
-            .await;
-    }
-
-    if let Some(udm_instance) = udm_instances.first() {
-        let udm_service = udm_instance
-            .find_service(nextgcore_sbi::types::SbiServiceType::NudmUeau)
-            .ok_or_else(|| UdmFailure::NoAnswer("no nudm-ueau service".to_string()))?;
-        host_owned = udm_service
-            .fqdn
-            .clone()
-            .or(udm_instance.fqdn.clone())
-            .or(udm_service.ip_addresses.first().cloned())
-            .or(udm_instance.ipv4_addresses.first().cloned())
-            .or(udm_instance.ipv6_addresses.first().cloned())
-            .ok_or_else(|| UdmFailure::NoAnswer("no address of a UDM".to_string()))?;
-        port = udm_service.port;
-    } else {
-        // Fallback: use UDM_SBI_ADDR/UDM_SBI_PORT env vars
-        host_owned = std::env::var("UDM_SBI_ADDR").map_err(|_| {
-            UdmFailure::NoAnswer("no UDM discovered and UDM_SBI_ADDR not set".to_string())
-        })?;
-        port = std::env::var("UDM_SBI_PORT")
-            .ok()
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(7777);
-        log::info!("Using UDM env var fallback: {host_owned}:{port}");
-    }
-
-    // Attach an NRF-issued Bearer token to the Nudm_UEAuthentication call when
-    // OAuth2 enforcement is on (Wave-6 H8 Phase A); pooled/no-op otherwise.
-    let client = peer_client(&host_owned, port, nextgcore_sbi::types::NfType::Udm).await;
+    let (host, port) = choose_udm().await.map_err(UdmFailure::NoAnswer)?;
+    let client = udm_client(&host, port).await;
 
     // ausfd-09: populate ausfInstanceId from the real registered NF instance id.
     let ausf_instance_id = resolve_ausf_instance_id().await;
@@ -2195,81 +2179,17 @@ fn parse_auth_data(body: &str) -> Result<UdmAuthData, String> {
     }
 }
 
-/// Send authentication result confirmation to UDM
-async fn send_udm_auth_result(
-    supi: &str,
-    success: bool,
-    serving_network_name: &str,
-    auth_type: &str,
-) -> Result<(), String> {
-    let sbi_ctx = nextgcore_sbi::context::global_context();
-
-    let udm_instances = sbi_ctx
-        .find_nf_instances_by_service(nextgcore_sbi::types::SbiServiceType::NudmUeau)
-        .await;
-
-    let udm_instance = match udm_instances.first() {
-        Some(inst) => inst,
-        None => {
-            log::warn!("No UDM instance available for auth result notification");
-            return Err("No UDM instance available".to_string());
-        }
-    };
-
-    let udm_service = udm_instance
-        .find_service(nextgcore_sbi::types::SbiServiceType::NudmUeau)
-        .ok_or("UDM instance has no nudm-ueau service")?;
-
-    let host = udm_service
-        .fqdn
-        .as_deref()
-        .or(udm_instance.fqdn.as_deref())
-        .or(udm_service.ip_addresses.first().map(|s| s.as_str()))
-        .or(udm_instance.ipv4_addresses.first().map(|s| s.as_str()))
-        .or(udm_instance.ipv6_addresses.first().map(|s| s.as_str()))
-        .ok_or("No UDM endpoint address available")?;
-    let port = udm_service.port;
-
-    // Attach an NRF-issued Bearer token to the Nudm_UEAuthentication result
-    // notification when OAuth2 enforcement is on (Wave-6 H8 Phase A); pooled
-    // client / no-op otherwise so the matched-sim default path is unchanged.
-    let client = peer_client(host, port, nextgcore_sbi::types::NfType::Udm).await;
-
-    let body = serde_json::json!({
-        // Issue #187: fall back to the shared resolver, not a throwaway UUID. A
-        // random id here named an AUSF that nothing in the deployment knows.
-        "nfInstanceId": nextgcore_sbi::context::global_context()
-            .get_self_instance()
-            .await
-            .map(|i| i.id)
-            .unwrap_or_else(|| {
-                nextgcore_sbi::nf_instance_id::nf_instance_id(
-                    nextgcore_sbi::types::NfType::Ausf,
-                )
-                .to_string()
-            }),
-        "success": success,
-        "authType": auth_type,
-        "timeStamp": crate::nudm_build::get_current_timestamp(),
-        "servingNetworkName": serving_network_name
-    });
-
-    let path = format!("/nudm-ueau/v1/{supi}/auth-events");
-    log::debug!("Sending UDM auth result: POST {path}");
-
-    let response = client
-        .post_json(&path, &body)
+/// The NF instance ID in an `AuthEvent`. Issue #187: without a registered self
+/// instance the shared resolver's, not one that nothing in the deployment knows.
+pub(crate) async fn own_instance_id() -> String {
+    nextgcore_sbi::context::global_context()
+        .get_self_instance()
         .await
-        .map_err(|e| format!("UDM auth result request failed: {e}"))?;
-
-    if response.status != 200 && response.status != 201 {
-        return Err(format!(
-            "UDM auth result returned status {}",
-            response.status
-        ));
-    }
-
-    Ok(())
+        .map(|i| i.id)
+        .unwrap_or_else(|| {
+            nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Ausf)
+                .to_string()
+        })
 }
 
 /// Every Nausf service this AUSF serves, with the NF types allowed to consume it
@@ -3715,23 +3635,6 @@ mod tests {
     }
 
     // ====================================================================
-    // ausfd-05: consumer PLMN extraction from an OAuth2 access token
-    // ====================================================================
-    #[test]
-    fn test_extract_consumer_plmns() {
-        // Build a JWT-shaped token whose payload carries a plmnList claim.
-        let payload = serde_json::json!({"plmnList": [{"mcc": "208", "mnc": "093"}]}).to_string();
-        let payload_b64 = nextgcore_crypt::base64::encode(payload.as_bytes());
-        let token = format!("Bearer hdr.{payload_b64}.sig");
-        let plmns = extract_consumer_plmns(&token);
-        assert_eq!(plmns, vec![("208".to_string(), "093".to_string())]);
-
-        // No token / no plmnList -> empty (default-permissive).
-        assert!(extract_consumer_plmns("Bearer hdr.e30.sig").is_empty()); // {} payload
-        assert!(extract_consumer_plmns("not-a-token").is_empty());
-    }
-
-    // ====================================================================
     // ausfd-08: DELETE cleans up the context (204), second DELETE -> 404
     // ====================================================================
     #[tokio::test]
@@ -4172,7 +4075,7 @@ mod tests {
         );
 
         // The same after a DELETE.
-        assert!(ctx.auth_delete(&second.ctx_id));
+        assert!(ctx.auth_delete(&second.ctx_id).is_some());
         refused(&mut second);
     }
 
@@ -4734,8 +4637,8 @@ mod tests {
         // AMF B authenticates between the DELETE's check and its removal.
         assert_eq!(ctx.auth_owner(&a.ctx_id), Some(Some(AMF_A_1872.into())));
         assert!(ctx.auth_start(&b));
-        assert!(ctx.auth_delete(&a.ctx_id));
-        assert!(!ctx.auth_delete(&a.ctx_id), "gone for good");
+        assert!(ctx.auth_delete(&a.ctx_id).is_some());
+        assert!(ctx.auth_delete(&a.ctx_id).is_none(), "gone for good");
         assert!(ctx.ue_find_by_ctx_id(&a.ctx_id).is_none());
         for current in [
             ctx.ue_find_by_ctx_id(&b.ctx_id),
@@ -4812,6 +4715,18 @@ mod tests {
     const SUPI_2642: &str = "imsi-001010000002642";
     /// The `success` of each AuthEvent the mock UDM got
     static UDM_TOLD_2642: std::sync::Mutex<Vec<bool>> = std::sync::Mutex::new(Vec::new());
+    /// Each request for an AuthEvent: method, path and body
+    static UDM_EVENTS_2645: std::sync::Mutex<Vec<(String, String, serde_json::Value)>> =
+        std::sync::Mutex::new(Vec::new());
+    /// What the mock UDM answers to the next ones: a status, after a time. Then
+    /// 201 with a Location, or 204.
+    static UDM_EVENT_ANSWERS_2649: std::sync::Mutex<Vec<(u16, Duration)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// The path of the `n`th result (from 0) the mock UDM was asked to store
+    fn event_path_2645(supi: &str, n: usize) -> String {
+        format!("/nudm-ueau/v1/{supi}/auth-events/event-{n}")
+    }
 
     /// [`mock_udm_handler`], with every SUCI one of [`SUPI_2642`]'s, except the
     /// `suci-unknown` ones, which are nobody's.
@@ -4819,8 +4734,33 @@ mod tests {
         if request.header.uri.contains("/auth-events") {
             let event: serde_json::Value =
                 serde_json::from_str(request.http.content.as_deref().unwrap()).unwrap();
-            let success = event["success"].as_bool().expect("success");
-            UDM_TOLD_2642.lock().unwrap().push(success);
+            let method = request.header.method.clone();
+            if method == "POST" {
+                let success = event["success"].as_bool().expect("success");
+                UDM_TOLD_2642.lock().unwrap().push(success);
+            }
+            let path = request.header.uri.clone();
+            let n = {
+                let mut events = UDM_EVENTS_2645.lock().unwrap();
+                events.push((method.clone(), path.clone(), event));
+                let results = events.iter().filter(|(verb, ..)| verb == "POST");
+                results.count().saturating_sub(1)
+            };
+            let scripted = {
+                let mut answers = UDM_EVENT_ANSWERS_2649.lock().unwrap();
+                (!answers.is_empty()).then(|| answers.remove(0))
+            };
+            if let Some((status, after)) = scripted {
+                tokio::time::sleep(after).await;
+                if status >= 300 {
+                    return SbiResponse::with_status(status);
+                }
+            }
+            if method != "POST" {
+                return SbiResponse::with_status(204);
+            }
+            let supi = path.split('/').nth(3).expect("a SUPI");
+            return SbiResponse::with_status(201).with_header("Location", event_path_2645(supi, n));
         }
         if request.header.uri.contains("/generate-auth-data") {
             let body = serde_json::from_str(request.http.content.as_deref().unwrap()).unwrap();
@@ -4855,7 +4795,7 @@ mod tests {
         server
     }
 
-    /// Results go only to a UDM the AUSF discovered (#2649): make the mock one.
+    /// Make the mock UDM a discovered one, with nothing told yet.
     async fn discover_udm_2642() {
         use nextgcore_sbi::{context::*, types::*};
         let mut service = NfService::new("nudm-ueau", SbiServiceType::NudmUeau);
@@ -4867,12 +4807,18 @@ mod tests {
         UDM_TOLD_2642.lock().unwrap().clear();
     }
 
+    /// Wait until the UDM was told `n` results: a newer one of the same SUPI
+    /// would replace one that still waits (#2649).
+    async fn wait_told_2649(n: usize) {
+        while UDM_TOLD_2642.lock().unwrap().len() < n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// What the UDM was told once `n` reports have arrived, with time for one
     /// too many. Undoes [`discover_udm_2642`].
     async fn told_2642(n: usize) -> Vec<bool> {
-        while UDM_TOLD_2642.lock().unwrap().len() < n {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_told_2649(n).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         nextgcore_sbi::context::global_context()
             .remove_nf_instance("udm-2642")
@@ -5104,14 +5050,17 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(60), async {
             let udm = start_udm_2642().await;
             discover_udm_2642().await;
-            for packet in [
+            for (n, packet) in [
                 None,
                 // Client-Error with AT_CLIENT_ERROR_CODE (22) 0
                 Some(&[2, 1, 0, 12, 50, 14, 0, 0, 22, 1, 0, 0][..]),
                 // Legacy Nak that asks for EAP-TLS (13), and an expanded Nak
                 Some(&[2, 1, 0, 6, 3, 13]),
                 Some(&[2, 1, 0, 12, 254, 0, 0, 0, 0, 0, 0, 3]),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let r = handle_ue_authentication(&authenticate_req_2642(SUPI_EAP)).await;
                 assert_eq!(r.status, 201, "{:?}", r.http.content);
                 let location = r.http.get_header("location").expect("Location");
@@ -5147,6 +5096,7 @@ mod tests {
                     assert_eq!(failure, [4, challenge[1], 0, 4]);
                 }
                 assert_eq!(result(), crate::AuthResult::AuthenticationFailure);
+                wait_told_2649(n + 1).await;
             }
             assert_eq!(told_2642(4).await, [false; 4]);
             udm.stop().await.ok();
@@ -5249,6 +5199,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(60), async {
             let udm = start_udm_2642().await;
             discover_udm_2642().await;
+            let mut n = 0;
             for (subtype, attributes) in [
                 (
                     AkaPrimeSubtype::Challenge,
@@ -5274,6 +5225,8 @@ mod tests {
                     assert_eq!(r.status, 200, "{:?}", r.http.content);
                     assert!(r.http.content.unwrap().contains("AUTHENTICATION_FAILURE"));
                 }
+                n += 1;
+                wait_told_2649(n).await;
             }
             // #2648: so does a response that is not well formed: an attribute of
             // length 0, first or last, and one past the end of the packet.
@@ -5285,6 +5238,8 @@ mod tests {
                     let r = send_eap_2646(&ctx_id, &[&header, attributes].concat()).await;
                     assert_eq!(r.status, 200, "{:?}", r.http.content);
                     assert!(r.http.content.unwrap().contains("AUTHENTICATION_FAILURE"));
+                    n += 1;
+                    wait_told_2649(n).await;
                 }
             }
             assert_eq!(told_2642(9).await, [false; 9]);
@@ -5303,6 +5258,231 @@ mod tests {
             serde_json::json!({"supiOrSuci": identity, "servingNetworkName": TEST_SNN}).to_string(),
             "application/json",
         )
+    }
+
+    /// Wait for `n` requests for an AuthEvent, with time for one too many, and
+    /// take them.
+    async fn events_2645(n: usize) -> Vec<(String, String, serde_json::Value)> {
+        while UDM_EVENTS_2645.lock().unwrap().len() < n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        std::mem::take(&mut *UDM_EVENTS_2645.lock().unwrap())
+    }
+
+    /// Script the mock UDM's answers, with nothing asked yet.
+    fn script_2649(answers: &[(u16, u64)]) {
+        UDM_EVENTS_2645.lock().unwrap().clear();
+        *UDM_EVENT_ANSWERS_2649.lock().unwrap() = answers
+            .iter()
+            .map(|&(status, ms)| (status, Duration::from_millis(ms)))
+            .collect();
+    }
+
+    /// Complete an authentication of `supi`, 5G AKA or EAP-AKA': its authCtxId.
+    async fn complete_2645(supi: &str, right: bool) -> String {
+        if supi == SUPI_EAP {
+            let r = handle_ue_authentication(&authenticate_req_2642(SUPI_EAP)).await;
+            let location = r.http.get_header("location").expect("Location");
+            let ctx_id = location.rsplit('/').next().unwrap().to_string();
+            let challenge = eap_packet_2643(&json_2643(&r)["5gAuthData"]);
+            let r = send_eap_2646(&ctx_id, &ue_answers_2643(&challenge).0).await;
+            assert_eq!(json_2643(&r)["authResult"], "AUTHENTICATION_SUCCESS");
+            return ctx_id;
+        }
+        let (ctx_id, mut rand) = authenticate_1872(supi, amf_a_2642()).await;
+        if !right {
+            rand = [0; 16];
+        }
+        let r = handle_5g_aka_confirmation(&ctx_id, &confirm_req_1872(&rand, amf_a_2642())).await;
+        let verdict = json_2643(&r)["authResult"] == "AUTHENTICATION_SUCCESS";
+        assert_eq!(verdict, right);
+        ctx_id
+    }
+
+    async fn delete_2645(ctx_id: &str) {
+        let r = handle_auth_context_delete(ctx_id, &amf_a_2642()).await;
+        assert_eq!(r.status, 204);
+        let r = handle_auth_context_delete(ctx_id, &amf_a_2642()).await;
+        assert_eq!(r.status, 404, "the local context is gone");
+    }
+
+    /// #2645: a DELETE removes the result at the UDM that stored it, for both
+    /// methods, also after the authentication has ended and when it comes
+    /// before the UDM has answered. A UDM that refuses does not keep the local
+    /// context.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn a_delete_removes_the_result_at_the_udm_2645() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let udm = start_udm_2642().await;
+            for (supi, method) in [(SUPI_2642, "5G_AKA"), (SUPI_EAP, "EAP_AKA_PRIME")] {
+                // The answers, when the DELETE comes, and the PUTs
+                for (answers, answered, ended, puts) in [
+                    (&[][..], true, false, 1),
+                    (&[], true, true, 1),
+                    // The DELETE is there before the answer to the POST.
+                    (&[(201, 200)], false, false, 1),
+                    // Refused for good, unknown there, and for a passing reason
+                    (&[(201, 0), (403, 0)], true, false, 1),
+                    (&[(201, 0), (404, 0)], true, false, 1),
+                    (&[(201, 0), (503, 0)], true, false, 2),
+                ] {
+                    let _limits = Limits2642::set(8, 8);
+                    if ended {
+                        *ausf_self().write().unwrap() = crate::AusfContext::new();
+                        crate::ausf_context_init_with(AusfLimits {
+                            auth_retention: Duration::ZERO,
+                            ..AusfLimits::default()
+                        });
+                    }
+                    script_2649(answers);
+                    let given_up = crate::metrics::udm_reports_given_up("removal");
+                    let ctx_id = complete_2645(supi, true).await;
+                    while UDM_EVENTS_2645.lock().unwrap().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    if answered {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    if ended {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        ausf_self().read().unwrap().remove_ended();
+                        assert_eq!(ausf_self().read().unwrap().ue_count(), 0);
+                    }
+                    delete_2645(&ctx_id).await;
+                    let events = events_2645(1 + puts).await;
+                    assert_eq!(events.len(), 1 + puts, "{method} {answers:?}");
+                    let (verb, path, told) = &events[0];
+                    assert_eq!(verb, "POST");
+                    assert_eq!(*path, format!("/nudm-ueau/v1/{supi}/auth-events"));
+                    assert_eq!(told["authType"], method);
+                    assert!(told.get("authRemovalInd").is_none());
+                    let mut removal = told.clone();
+                    removal["authRemovalInd"] = true.into();
+                    for event in &events[1..] {
+                        let put = ("PUT".to_string(), event_path_2645(supi, 0), removal.clone());
+                        assert_eq!(*event, put);
+                    }
+                    let lost = u64::from(answers.last() == Some(&(403, 0)));
+                    let now = crate::metrics::udm_reports_given_up("removal");
+                    assert_eq!(now - given_up, lost, "{answers:?}");
+                }
+            }
+            // One that has no result yet has nothing to remove.
+            let _limits = Limits2642::set(8, 8);
+            script_2649(&[]);
+            let (ctx_id, _) = authenticate_1872(SUPI_2642, amf_a_2642()).await;
+            delete_2645(&ctx_id).await;
+            assert!(events_2645(0).await.is_empty());
+            udm.stop().await.ok();
+        })
+        .await
+        .expect("no hang");
+    }
+
+    /// #2649: with only `UDM_SBI_ADDR` set the UDM is told, again after a
+    /// passing failure, a limited number of times.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn a_result_is_sent_again_2649() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(64, 8);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let udm = start_udm_2642().await;
+            let all = 1 + crate::udm_report::PAUSES.len();
+            for (status, failures, tries, lost) in [
+                (503, 0, 1, 0),
+                (503, 1, 2, 0),
+                (429, 2, 3, 0),
+                (500, all, all, 1),
+                (403, all, 1, 1),
+                (404, all, 1, 1),
+            ] {
+                script_2649(&vec![(status, 0); failures]);
+                let given_up = crate::metrics::udm_reports_given_up("result");
+                let ctx_id = complete_2645(SUPI_2642, true).await;
+                let events = events_2645(tries).await;
+                assert_eq!(events.len(), tries, "{status} {failures}");
+                assert!(events.iter().all(|event| *event == events[0]));
+                let now = crate::metrics::udm_reports_given_up("result");
+                assert_eq!(now - given_up, lost, "{status} {failures}");
+                // A result the UDM never got is not removed there.
+                script_2649(&[]);
+                delete_2645(&ctx_id).await;
+                assert_eq!(events_2645(0).await.len(), 1 - lost as usize);
+            }
+
+            // No UDM listens at first.
+            let port = std::env::var("UDM_SBI_PORT").unwrap();
+            script_2649(&[]);
+            let (ctx_id, rand) = authenticate_1872(SUPI_2642, amf_a_2642()).await;
+            std::env::set_var("UDM_SBI_PORT", "1");
+            handle_5g_aka_confirmation(&ctx_id, &confirm_req_1872(&rand, amf_a_2642())).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(UDM_EVENTS_2645.lock().unwrap().is_empty());
+            std::env::set_var("UDM_SBI_PORT", port);
+            assert_eq!(events_2645(1).await.len(), 1);
+            udm.stop().await.ok();
+        })
+        .await
+        .expect("no hang");
+    }
+
+    /// #2649: a newer result of the SUPI replaces one that waits for its next
+    /// try and follows one that is on its way; another SUPI's does not. One
+    /// that is deleted while it waits is not sent again.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn an_old_result_does_not_overwrite_a_newer_one_2649() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(8, 8);
+        let told = |events: &[(String, String, serde_json::Value)]| -> Vec<bool> {
+            events
+                .iter()
+                .map(|(_, _, event)| event["success"].as_bool().unwrap())
+                .collect()
+        };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let udm = start_udm_2642().await;
+            for (answer, before) in [((503, 0), "waits"), ((201, 100), "on its way")] {
+                script_2649(&[answer]);
+                complete_2645(SUPI_2642, true).await;
+                while UDM_EVENTS_2645.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                complete_2645(SUPI_2642, false).await;
+                assert_eq!(told(&events_2645(2).await), [true, false], "{before}");
+            }
+
+            script_2649(&[(503, 0)]);
+            complete_2645(SUPI_2642, true).await;
+            while UDM_EVENTS_2645.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            complete_2645("imsi-001010000002649", false).await;
+            let mut events = events_2645(3).await;
+            events.sort_by(|a, b| a.1.cmp(&b.1));
+            assert_eq!(told(&events), [true, true, false]);
+
+            script_2649(&[(503, 0)]);
+            let ctx_id = complete_2645(SUPI_2642, true).await;
+            while UDM_EVENTS_2645.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            delete_2645(&ctx_id).await;
+            assert_eq!(events_2645(1).await.len(), 1);
+            udm.stop().await.ok();
+        })
+        .await
+        .expect("no hang");
     }
 
     fn cause_2642(r: &SbiResponse) -> String {
@@ -5439,9 +5619,9 @@ mod tests {
             let null =
                 |_: &[u8; 16]| amf_a_2642().with_body(r#"{"resStar":null}"#, "application/json");
             type Build<'a> = &'a dyn Fn(&[u8; 16]) -> SbiRequest;
-            for (first, verdict) in [
-                (&right as Build, "AUTHENTICATION_SUCCESS"),
-                (&wrong as Build, "AUTHENTICATION_FAILURE"),
+            for (n, first, verdict) in [
+                (1, &right as Build, "AUTHENTICATION_SUCCESS"),
+                (2, &wrong as Build, "AUTHENTICATION_FAILURE"),
             ] {
                 let (ctx_id, rand) = authenticate_1872("suci-1", amf_a_2642()).await;
                 let answer = handle_5g_aka_confirmation(&ctx_id, &first(&rand)).await;
@@ -5456,6 +5636,7 @@ mod tests {
                     let r = handle_5g_aka_confirmation(&ctx_id, &right(&rand)).await;
                     assert_eq!(r.http.content, answer.http.content);
                 }
+                wait_told_2649(n).await;
             }
             assert_eq!(told_2642(2).await, [true, false]);
             udm.stop().await.ok();
@@ -5929,107 +6110,94 @@ mod tests {
         );
     }
 
-    // ====================================================================
-    // ausfd-05: serving-network-name entitlement vs consumer token PLMN
-    // ====================================================================
+    /// #2650: the AMF may use only the serving network name of its own network,
+    /// told by the header or by its verified token. A refused request does not
+    /// reach the UDM. The names themselves: `nausf_handler`'s tests.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
-    async fn test_snn_entitlement_against_consumer_token() {
-        // Drives production code against a loopback PLAINTEXT peer, i.e. describes a
-        // dev-profile deployment (issue #63). Declared, not inherited from the env.
+    async fn the_amf_uses_only_its_own_serving_network_name_2650() {
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
-        // Serialize on ausfd's global-context/env guard: re-inits the process-
-        // global AUSF context and/or sets UDM/UDR_SBI_* env vars, which races any
-        // other ausfd test doing the same under parallel `cargo test`.
         let _guard = crate::test_support::lock_context();
-        let _ = env_logger::try_init();
         let _lock = TEST_MUTEX.lock().await;
-
+        let _limits = Limits2642::set(64, 8);
+        // The header, the consumerPlmnId of the token, and whether the token
+        // was verified
+        type Case<'a> = (Option<&'a str>, Option<(&'a str, &'a str)>, bool);
+        let ask = |(header, consumer, verified): Case<'_>| {
+            let mut request = authenticate_req_2642(SUPI_2642);
+            if let Some(header) = header {
+                request
+                    .http
+                    .set_header("3gpp-sbi-originating-network-id", header);
+            }
+            if let Some((mcc, mnc)) = consumer {
+                let claims = serde_json::json!({"consumerPlmnId": {"mcc": mcc, "mnc": mnc}});
+                let claims = nextgcore_crypt::base64::encode(claims.to_string().as_bytes());
+                request
+                    .http
+                    .set_header("Authorization", format!("Bearer h.{claims}.s"));
+            }
+            request.oauth2_subject = verified.then(|| AMF_A_1872.to_string());
+            async move { handle_ue_authentication(&request).await }
+        };
         tokio::time::timeout(Duration::from_secs(60), async {
-            ausf_context_init(128);
-
-            // Mock UDM (so the permissive/matching case can reach 201).
-            let (udm_listener, udm_addr) =
-                nextgcore_sbi::test_support::bound_listener().into_parts();
-            let udm_port = udm_addr.port();
-            let udm_server = SbiServer::on_listener(
-                NextgcoreSbiServerConfig::new(SocketAddr::from(([127, 0, 0, 1], udm_port))),
-                udm_listener,
-            );
-            udm_server.start(mock_udm_handler).await.expect("udm start");
-            std::env::set_var("UDM_SBI_ADDR", "127.0.0.1");
-            std::env::set_var("UDM_SBI_PORT", udm_port.to_string());
-
-            // Real AUSF handler.
-            let (ausf_listener, ausf_addr) =
-                nextgcore_sbi::test_support::bound_listener().into_parts();
-            let ausf_port = ausf_addr.port();
-            let ausf_server = SbiServer::on_listener(
-                NextgcoreSbiServerConfig::new(SocketAddr::from(([127, 0, 0, 1], ausf_port))),
-                ausf_listener,
-            );
-            ausf_server
-                .start(ausf_sbi_request_handler)
-                .await
-                .expect("ausf start");
-            let client = nextgcore_sbi::client::SbiClient::with_host_port("127.0.0.1", ausf_port);
-
-            // TEST_SNN PLMN is (mcc=001, mnc=001).
-            let bearer = |mcc: &str, mnc: &str| -> String {
-                let payload =
-                    serde_json::json!({"plmnList": [{"mcc": mcc, "mnc": mnc}]}).to_string();
-                format!(
-                    "Bearer h.{}.s",
-                    nextgcore_crypt::base64::encode(payload.as_bytes())
-                )
-            };
-
-            // Foreign PLMN in the token -> 403 SERVING_NETWORK_NOT_AUTHORIZED.
-            let req = nextgcore_sbi::message::SbiRequest::post("/nausf-auth/v1/ue-authentications")
-                .with_header("Authorization", bearer("208", "093"))
-                .with_json_body(&serde_json::json!({
-                    "supiOrSuci": SUPI_5G_AKA,
-                    "servingNetworkName": TEST_SNN
-                }))
-                .expect("build request");
-            let resp = client.send_request(req).await.expect("send");
-            assert_eq!(resp.status, 403, "foreign-PLMN token must be rejected");
-            let pd: serde_json::Value =
-                serde_json::from_str(resp.http.content.as_deref().unwrap_or("{}")).unwrap();
-            assert_eq!(
-                pd.get("cause").and_then(|v| v.as_str()),
-                Some("SERVING_NETWORK_NOT_AUTHORIZED")
-            );
-
-            // Matching PLMN in the token -> entitlement passes (201).
-            let req = nextgcore_sbi::message::SbiRequest::post("/nausf-auth/v1/ue-authentications")
-                .with_header("Authorization", bearer("001", "001"))
-                .with_json_body(&serde_json::json!({
-                    "supiOrSuci": SUPI_5G_AKA,
-                    "servingNetworkName": TEST_SNN
-                }))
-                .expect("build request");
-            let resp = client.send_request(req).await.expect("send");
-            assert_eq!(resp.status, 201, "matching-PLMN token must be authorized");
-
-            // No token at all -> default-permissive (201).
-            let resp = client
-                .post_json(
-                    "/nausf-auth/v1/ue-authentications",
-                    &serde_json::json!({
-                        "supiOrSuci": SUPI_5G_AKA,
-                        "servingNetworkName": TEST_SNN
-                    }),
-                )
-                .await
-                .expect("send");
-            assert_eq!(resp.status, 201, "token-less peer must remain permissive");
-
-            ausf_server.stop().await.expect("stop ausf");
-            udm_server.stop().await.expect("stop udm");
+            let udm = start_udm_2642().await;
+            for configured in [&[][..], &["999-70"], &["001-01"]] {
+                let networks: Vec<String> = configured.iter().map(|n| n.to_string()).collect();
+                ausf_self()
+                    .write()
+                    .unwrap()
+                    .set_serving_networks(parse_serving_networks(&networks).unwrap());
+                let unknown_is_served = configured != ["999-70"];
+                for (case, served) in [
+                    ((None, None, false), unknown_is_served),
+                    ((None, None, true), unknown_is_served),
+                    ((Some("001-01"), None, false), true),
+                    ((Some("999-70"), None, false), false),
+                    ((None, Some(("001", "01")), true), true),
+                    ((None, Some(("001", "001")), true), true),
+                    ((None, Some(("999", "70")), true), false),
+                    ((Some("001-01"), Some(("999", "70")), true), false),
+                    ((Some("999-70"), Some(("001", "01")), true), false),
+                    // The claims of a token that was not verified tell nothing.
+                    ((None, Some(("999", "70")), false), unknown_is_served),
+                    ((None, Some(("001", "01")), false), unknown_is_served),
+                ] {
+                    UDM_ASKED_2651.lock().unwrap().clear();
+                    let r = ask(case).await;
+                    let asked = UDM_ASKED_2651.lock().unwrap().len();
+                    if served {
+                        assert_eq!((r.status, asked), (201, 1), "{case:?} {configured:?}");
+                    } else {
+                        assert_eq!((r.status, asked), (403, 0), "{case:?} {configured:?}");
+                        assert_eq!(cause_2642(&r), "SERVING_NETWORK_NOT_AUTHORIZED");
+                    }
+                }
+            }
+            udm.stop().await.ok();
         })
         .await
-        .expect("test_snn_entitlement_against_consumer_token timed out");
+        .expect("no hang");
+    }
+
+    #[test]
+    fn the_configured_serving_networks_are_checked_2650() {
+        let read = |yaml: &str| {
+            let yaml: AusfYaml = serde_yaml::from_str(yaml).unwrap();
+            parse_serving_networks(&yaml.ausf.unwrap().serving_networks)
+        };
+        assert!(read("ausf: {}").unwrap().is_empty());
+        let two = read("ausf: {serving_networks: [001-01, 999-070-000007ed9d5]}").unwrap();
+        assert_eq!(two.len(), 2);
+        for bad in [
+            "99970",
+            "999-7",
+            "999-70-7ed9d5",
+            "5G:mnc070.mcc999.3gppnetwork.org",
+        ] {
+            let error = read(&format!("ausf: {{serving_networks: ['{bad}']}}")).unwrap_err();
+            assert!(error.to_string().contains(bad), "{error}");
+        }
     }
 
     // ====================================================================

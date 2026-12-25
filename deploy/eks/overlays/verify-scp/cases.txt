@@ -1,0 +1,29 @@
+# The requests of verify-scp and what the SCP must answer, given profiles.json.
+#
+#   name     of the request
+#   case     the VERIFY_CASE that sends it
+#   times    how often it is sent
+#   way      disc: the discovery headers alone (Model D)
+#            pinned: with 3gpp-Sbi-Target-apiRoot of producer-7801 as well
+#            target: that header alone (Model C)
+#   as       the NF type of the consumer, in the discovery headers
+#   token    own: an access token in Authorization. -: none, and the request does not say
+#            which NF instance sends it, so that the SCP can request none
+#   method   GET, or POST for a new subscription, or DELETE for the subscription that the
+#            request before it created
+#   answer   status, cause, the name of the producer in 3gpp-Sbi-Producer-Id, the port of
+#            the producer in Location, and that in 3gpp-Sbi-Target-apiRoot; - is none.
+#            Several answers to a request sent more than once are joined with +
+#
+# name           case      times  way     as    token  method  answer
+query-amf        query     1      disc    AMF   own    GET     200 - for-amf - 7801
+query-smf        query     1      disc    SMF   own    GET     200 - for-smf - 7802
+query-again      query     1      disc    AMF   own    GET     200 - for-amf - 7801
+address          address   1      disc    AUSF  own    GET     200 - elsewhere - 7802
+share            share     20     disc    PCF   own    GET     200 - share-1 - 7801 + 200 - share-2 - 7802
+location-create  location  1      disc    AMF   own    POST    201 - for-amf 7801 7801
+location-delete  location  1      disc    AMF   own    DELETE  204 - for-amf - 7801
+token-own        token     1      disc    AMF   own    GET     200 - for-amf - 7801
+token-none       token     1      pinned  AMF   -      GET     400 MISSING_ACCESS_TOKEN_INFO - - -
+token-disc       token     1      disc    AMF   -      GET     400 MISSING_ACCESS_TOKEN_INFO - - -
+token-model-c    token     1      target  -     -      GET     200 - - - -
