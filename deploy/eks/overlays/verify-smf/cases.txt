@@ -54,10 +54,14 @@ failed-activation report=1 paged=1
 failed-activation next=200 state=ACTIVATED tunnel=196610:127\.0\.0\.1
 # ran-refusal (#2663): the gNB refuses the PCF's modification.
 ran-refusal before=50/100 during=10/20 refused=200 after=50/100 commands=1
-# pcc-gate (#2877 #3155): the downlink gate of a rule, and the report the PCF asked for.
+# pcc-gate (#2877 #3155): the gates of a rule, 1 is the downlink's and 4 the uplink's, and the report the PCF asked for.
 pcc-gate status=DISABLED direction=DOWNLINK notify=204 answer=none gates=512-1,512-0 pcf=SUCC_RES_ALLO\+ACTIVE::p1
 pcc-gate status=ENABLED direction=DOWNLINK notify=204 answer=none gates=512-0,512-0 pcf=SUCC_RES_ALLO\+ACTIVE::p1
-pcc-gate status=DISABLED direction=BIDIRECTIONAL notify=200 answer=INACTIVE:NF_MAL gates=512-1,512-0 pcf=none
+pcc-gate status=DISABLED direction=BIDIRECTIONAL notify=204 answer=none gates=512-5,512-0,1024-5,1024-0 pcf=SUCC_RES_ALLO\+ACTIVE::p1
+# uplink-rule (#2665): rules for what the UE sends share the F-TEID of the session.
+uplink-rule create=201/EST-ACCEPT session=0d01 uplink=0d01-512:2/100-1:50/100
+uplink-rule notify=204 uplink=n3-513:2/100-1:50/100
+uplink-rule removed=204 uplink=1025
 # iupf-unanswered (#3229): the answer to an establishment at the I-UPF is lost.
 iupf-unanswered create=201/EST-ACCEPT after=[0-9]+ n3=psa iupf=2 gauges=1/1/0
 iupf-unanswered iupf=1 psa=2 gauges=0/0/0

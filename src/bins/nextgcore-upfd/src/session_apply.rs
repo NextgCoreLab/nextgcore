@@ -1241,6 +1241,67 @@ mod tests {
         }
     }
 
+    /// **#2665.** PDRs that a modification creates on the session's own uplink F-TEID and
+    /// the establishment's PDR 1 are one list by precedence (TS 29.244 §5.2.1): one behind
+    /// PDR 1 (255) does not take its packets, one ahead of it does, and the tunnel still
+    /// routes to the session when they are removed.
+    #[tokio::test]
+    async fn pdrs_created_on_the_session_s_uplink_f_teid_match_by_precedence_2665() {
+        let dp = DataPlane::new(Arc::new(AtomicBool::new(false)));
+        let seid = 0x65;
+        let ul_teid = 0x100 + seid as u32;
+        let ue = Ipv4Addr::new(10, 45, 0, 65);
+        handle_pfcp_session_event(&dp, established_with_buffering_dl(seid, ue)).await;
+        let session = dp.sessions.find_by_seid(seid).expect("installed");
+        let on_n3 = |pdr_id: u16, precedence: u32| {
+            let mut pdr = pdr_through(pdr_id, 0, 1);
+            pdr.precedence = precedence;
+            pdr.pdi.local_f_teid = Some(crate::n4_build::ParsedFTeid {
+                teid: ul_teid,
+                ipv4: Some(Ipv4Addr::new(127, 0, 0, 4)),
+                ipv6: None,
+                v4: true,
+                v6: false,
+                ch: false,
+                chid: false,
+                choose_id: None,
+            });
+            pdr
+        };
+        for (created, removed, matched) in [
+            (vec![on_n3(0x401, 300)], vec![], 1),
+            (vec![on_n3(0x400, 101)], vec![], 0x400),
+            (vec![], vec![0x400, 0x401], 1),
+        ] {
+            let modified = PfcpSessionEvent::SessionModified {
+                upf_seid: seid,
+                dl_teid: None,
+                gnb_addr: None,
+                removed_pdr_ids: removed,
+                removed_far_ids: Vec::new(),
+                removed_qer_ids: Vec::new(),
+                removed_urr_ids: Vec::new(),
+                created_pdrs: created,
+                created_fars: Vec::new(),
+                created_qers: Vec::new(),
+                created_urrs: Vec::new(),
+                updated_pdrs: Vec::new(),
+                updated_fars: Vec::new(),
+                updated_qers: Vec::new(),
+                updated_urrs: Vec::new(),
+                updated_bars: Vec::new(),
+                drop_buffered: false,
+                refiltered_pdrs: Vec::new(),
+            };
+            handle_pfcp_session_event(&dp, modified).await;
+            let m = session
+                .match_tunnel_pdr(ul_teid, None, None)
+                .expect("a PDR");
+            assert_eq!(m.pdr_id, matched);
+            assert!(dp.sessions.find_by_ul_teid(ul_teid).is_some());
+        }
+    }
+
     /// **#3267.** Of the PDRs on one TEID the one with the lowest precedence value takes a
     /// packet (TS 29.244 §5.2.1), whether the establishment or a modification created it.
     /// The TEID routes to the session until its last PDR on it is removed.
