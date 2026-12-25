@@ -19,6 +19,15 @@ pub static REPORT_WAITS: CounterFamily = CounterFamily::new(
     &["outcome"],
 );
 
+/// What became of the DNS messages that a rule holds (BUFFER).
+pub static HELD_MESSAGES: CounterFamily = CounterFamily::new(
+    "easdf_dns_held_messages_total",
+    "DNS messages that a DNS rule holds for the SMF, by how the wait ended: instructed, late \
+     (easdf.dns.buffer_wait_ms) and limit (too many of one session): both go on as without the \
+     rule; context_gone (discarded)",
+    &["end"],
+);
+
 /// DNS queries that got no service because of a limit or their source.
 pub static REFUSED_QUERIES: CounterFamily = CounterFamily::new(
     "easdf_dns_queries_refused_total",
@@ -76,6 +85,7 @@ fn render_easdf_families(out: &mut String) {
     REFUSED_QUERIES.render(out);
     REPORTS.render(out);
     REPORT_WAITS.render(out);
+    HELD_MESSAGES.render(out);
 }
 
 /// The whole EASDF `/metrics` body.
