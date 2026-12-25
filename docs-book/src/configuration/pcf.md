@@ -112,7 +112,7 @@ Runtime knobs with real defaults from the clap `Args` struct in `src/bins/nextgc
 | `--nrf-uri` | string | unset | NRF URI. When set, the legacy SBI-open path stores it *after* the YAML seed, so it wins over `pcf.sbi.client.nrf[0].uri`; it also triggers an additional legacy NFProfile registration with its own instance ID. |
 | `--max-ue` | usize | `1024` | Maximum UEs (sizes the context pool and the load-gauge denominator). |
 | `--max-sess` | usize | `4096` | Maximum sessions. |
-| `--db-uri` | string | the YAML `db_uri`, else unset | Subscriber store (MongoDB) URI; beats the YAML (#1457). A configured store that cannot be reached fails startup. |
+| `--db-uri` | string | the YAML `db_uri`, else env `DB_URI`, else unset | Subscriber store (MongoDB) URI; beats the YAML (#1457). A configured store that cannot be reached fails startup. |
 | `--state-file` | path | unset | JSON snapshot file for AM/SM policy associations, PDU sessions and AF application sessions; the UE policy associations are kept beside it in `<path>.ue-policy` (#2863). Falls back to `NEXTGCORE_PCF_STATE_FILE` (the flag wins; an empty value is treated as unset). With neither set the PCF is memory-only — the shipped default. See Durable state below. |
 
 ## Behavior notes
@@ -172,6 +172,7 @@ Runtime knobs with real defaults from the clap `Args` struct in `src/bins/nextgc
 
   | Variable | Default | Effect |
   |---|---|---|
+  | `DB_URI` | unset | The subscriber-store URI when neither `--db-uri` nor the YAML `db_uri` names one. Use it for a URI with a password: a Secret can set it. |
   | `PCF_POLICY_DATA_AUDIT_SECS` | `30` | Seconds between two checks that the UDR policy-data subscription is still live (#1458): the UDR is re-discovered and the subscription is read back, so a UDR that restarted without it, or was replaced by another instance, gets a new one. At least 1. |
   | `NEXTGCORE_SBI_OAUTH2_REQUIRE` | unset (follow YAML) | `1/true/TRUE/yes` forces OAuth2 enforcement on; any other value forces it off. Checked **before** the YAML knob. |
   | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://jaeger:4317` | OTLP endpoint for OpenTelemetry tracing. |

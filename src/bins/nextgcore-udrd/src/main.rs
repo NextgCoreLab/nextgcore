@@ -505,7 +505,10 @@ async fn main() -> Result<()> {
     );
     let mut store_open = false;
     if !db_uri.is_empty() {
-        log::info!("Opening the subscriber store at {}", mask_uri(&db_uri));
+        log::info!(
+            "Opening the subscriber store at {}",
+            nextgcore_dbi::masked_db_uri(&db_uri)
+        );
         store_open = store_open::open_first(&db_uri).await?;
     }
     // #2964: a UDR that was given a database waits for it, alive but not ready.
@@ -5568,7 +5571,8 @@ fn store_uri(yaml: Option<&str>, env: Option<String>) -> StoreUri {
             .filter_map(|value| serde_yaml::from_str::<String>(value.trim()).ok())
             .find(|uri| !uri.is_empty())
     });
-    match configured.or(env) {
+    // A Secret made from a file often ends in a line break.
+    match configured.or(env.map(|uri| uri.trim().to_string())) {
         Some(uri) => StoreUri {
             configured: !uri.is_empty(),
             uri,
@@ -5578,16 +5582,6 @@ fn store_uri(yaml: Option<&str>, env: Option<String>) -> StoreUri {
             configured: false,
         },
     }
-}
-
-/// Mask MongoDB URI for logging (hide credentials)
-fn mask_uri(uri: &str) -> String {
-    if let Some(at_pos) = uri.find('@') {
-        if let Some(proto_end) = uri.find("://") {
-            return format!("{}://***@{}", &uri[..proto_end], &uri[at_pos + 1..]);
-        }
-    }
-    uri.to_string()
 }
 
 // ============================================================================
@@ -6707,6 +6701,8 @@ udr:
             (Some("udr: {}\n"), None, default, false),
             (None, None, default, false),
             (None, Some(""), "", false),
+            // #3159: from a Secret made of a file.
+            (None, Some("mongodb://db:27017/nextgcore\n"), uri, true),
         ] {
             assert_eq!(
                 store_uri(yaml, env.map(str::to_string)),
@@ -6717,15 +6713,6 @@ udr:
                 "{yaml:?} {env:?}"
             );
         }
-    }
-
-    #[test]
-    fn test_mask_uri() {
-        assert_eq!(
-            mask_uri("mongodb://user:pass@host/db"),
-            "mongodb://***@host/db"
-        );
-        assert_eq!(mask_uri("mongodb://host/db"), "mongodb://host/db");
     }
 
     #[test]

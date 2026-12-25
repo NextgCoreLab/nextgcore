@@ -94,6 +94,7 @@ hex.workspace = true
 # #686: the UE context storage entity (TS 23.501 §5.21.2.3, Annex C), in the MongoDB
 # the UDR already uses, through the same driver as nextgcore-dbi.
 mongodb = { workspace = true }
+nextgcore-dbi = { workspace = true }
 
 [dev-dependencies]
 # #2816: EAP-AKA' between the UE and the real AUSF.

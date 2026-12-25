@@ -1,17 +1,22 @@
-{{- if and .Values.mongodb.exporter.enabled (or .Values.mongodb.enabled .Values.mongodb.externalUri .Values.mongodb.exporter.uriSecret.name) }}
+{{- if and .Values.mongodb.exporter.enabled (or .Values.mongodb.enabled .Values.mongodb.externalUri .Values.mongodb.uriSecret.name .Values.mongodb.exporter.uriSecret.name) }}
+{{- include "nextgcore.checkDb" . }}
 {{/*
 MongoDB exporter (#1369): mongodb_up and the MongoDB server families for the
 MongoDbDown rule. ClusterIP only; nothing publishes it. Its connection URI comes
 from a Secret, never from a values file:
   - mongodb.exporter.uriSecret.name/key: an operator's Secret, which must be used
-    when MongoDB requires credentials (an externalUri usually does);
+    when the exporter has a MongoDB user of its own;
+  - otherwise mongodb.uriSecret, the Secret of the NFs;
   - otherwise, for the in-chart MongoDB (no credentials), the chart's own Secret
     holding the in-cluster URI.
-An externalUri with no uriSecret refuses to render: the chart will not copy a
-URI that may carry credentials into a Secret it writes from values.
+An externalUri with neither Secret refuses to render.
 */}}
 {{- $secretName := .Values.mongodb.exporter.uriSecret.name }}
 {{- $secretKey := .Values.mongodb.exporter.uriSecret.key | default "uri" }}
+{{- if and (not $secretName) .Values.mongodb.uriSecret.name }}
+{{- $secretName = .Values.mongodb.uriSecret.name }}
+{{- $secretKey = .Values.mongodb.uriSecret.key | default "uri" }}
+{{- end }}
 {{- if not $secretName }}
 {{- if .Values.mongodb.externalUri }}
 {{- fail "mongodb.exporter: set mongodb.exporter.uriSecret.name (a Secret holding the MongoDB URI) when mongodb.externalUri is used, or set mongodb.exporter.enabled=false" }}

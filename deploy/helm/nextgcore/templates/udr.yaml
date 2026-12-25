@@ -72,6 +72,9 @@ spec:
             {{- end }}
           env:
             {{- include "nextgcore.nrfTlsEnv" (dict "root" . "nf" "udr") | nindent 12 }}
+            {{- if .Values.mongodb.uriSecret.name }}
+            {{- include "nextgcore.dbUriFromSecret" (dict "name" "DB_URI" "secret" .Values.mongodb.uriSecret) | nindent 12 }}
+            {{- end }}
             - name: NEXTGCORE_SBI_PROFILE
               # Issue #63: every NF's outbound SBI calls -- including its own NRF
               # registration and discovery -- follow the SBI profile, which
