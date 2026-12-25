@@ -271,7 +271,8 @@ mod tests {
         (server, addr.port(), seen)
     }
 
-    /// The PCFs an NRF lists: instance, port, sets. Changed by a test as it goes.
+    /// The PCFs an NRF lists, the preferred one first: instance, port, sets. Changed by
+    /// a test as it goes.
     type Listed = Arc<Mutex<Vec<(&'static str, u16, Vec<&'static str>)>>>;
 
     async fn nrf(listed: Listed) -> (SbiServer, u16) {
@@ -281,9 +282,11 @@ mod tests {
                     .lock()
                     .unwrap()
                     .iter()
-                    .map(|(id, port, sets)| {
+                    .enumerate()
+                    .map(|(priority, (id, port, sets))| {
                         json!({
                             "nfInstanceId": id, "nfType": "PCF", "nfStatus": "REGISTERED",
+                            "priority": priority,
                             "nfSetIdList": sets, "ipv4Addresses": ["127.0.0.1"],
                             "nfServices": [{
                                 "serviceInstanceId": "1", "serviceName": "npcf-smpolicycontrol",

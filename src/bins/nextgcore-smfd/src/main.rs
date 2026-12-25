@@ -21651,6 +21651,8 @@ mod tests {
             "nfType": "PCF",
             "nfStatus": "REGISTERED",
             "nfSetIdList": sets,
+            // The SMF takes A.
+            "priority": u16::from(id != PCF_A_1518),
             "ipv4Addresses": ["127.0.0.1"],
             "nfServices": [{
                 "serviceInstanceId": "1",
