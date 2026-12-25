@@ -12,7 +12,7 @@
 //! retained far more widely than the NF that holds the token.
 
 /// Path segments whose NEXT segment is a callback token.
-pub const CALLBACK_TOKEN_SEGMENTS: [&str; 30] = [
+pub const CALLBACK_TOKEN_SEGMENTS: [&str; 31] = [
     "nf-status-notify",
     "dereg-notify",
     "amf-location-notify",
@@ -28,6 +28,8 @@ pub const CALLBACK_TOKEN_SEGMENTS: [&str; 30] = [
     // The federated model consumer's Nnwdaf_MLModelProvision notifUri
     // (nextgsim#482).
     "hfl-prov",
+    // eesd's notificationDestination at the NEF for UE locations (#3044).
+    "ees-ue-location-notify",
     // eesd's demo d443a QOS_MON notify route (#1519).
     "qos-mon",
     // amfd's ucmfNotificationUri, AM / UE policy notificationUris and

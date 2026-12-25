@@ -8,7 +8,7 @@
 //! |---|---|---|
 //! | EAS Information Provisioning | `eees-easinfoprov/v1` | **served locally** |
 //! | UE Identifier | `eees-ueidentifier/v1` | served where the EES owns the answer, `501` where the CN is required |
-//! | UE Location | `eees-uelocation/v1` | `501` — no location source in this build |
+//! | UE Location | `eees-uelocation/v1` | [`crate::ue_location`], over the monitoring events of a NEF; `501` without one |
 //! | Session with QoS | `eees-session-with-qos/v1` | `501` — no NEF `AsSessionWithQoS` leg |
 //! | Traffic Influence (EAS) | `eees-tie/v1` | `501` — no NEF/PCF-AF traffic-influence leg |
 //!
@@ -19,18 +19,15 @@
 //! tell a missing route from a mistyped one. A `501 NOT_IMPLEMENTED` with a
 //! ProblemDetails naming the missing dependency says the true thing.
 //!
-//! **501, not 503.** 503 invites a retry, and for these three a retry can never
+//! **501, not 503.** 503 invites a retry, and for these a retry can never
 //! succeed: the capability is structurally absent from the build, not
 //! temporarily unavailable. TS 29.500 §5.2.7.2 gives `NOT_IMPLEMENTED` for
-//! exactly this. If a NEF leg is added later, the honest answer changes to a
-//! 2xx (or to 503 when a *configured* NEF is unreachable), and the tests here
-//! are what will need inverting.
+//! exactly this.
 //!
 //! **Why not accept and store instead.** Answering 201 to
 //! `CreateIndSessionWithQoS` while actuating no QoS anywhere would be
-//! fabricated success — the caller would believe a QoS flow exists. The same
-//! argument rules out creating `eees-uelocation` subscriptions: a subscription
-//! that can never fire is worse than a refusal, because the failure is silent.
+//! fabricated success — the caller would believe a QoS flow exists. A subscription that can
+//! never fire is as bad, because the failure is silent.
 //! That is the same trap #106 itself reports for AppClientInformation, whose
 //! notification is implemented in this change.
 
