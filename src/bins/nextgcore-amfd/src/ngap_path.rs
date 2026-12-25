@@ -2681,6 +2681,8 @@ pub struct NgapServer {
     /// dispatch only, so the 5GSM layer reads the transport's IE without every 5GSM
     /// entry point taking it as a parameter.
     ul_request_types: HashMap<(u64, u8), u8>,
+    /// #2793: the S-NSSAI (TS 24.501 §9.11.2.8) of that UL NAS TRANSPORT, kept the same way.
+    ul_named_slices: HashMap<(u64, u8), SNssai>,
     /// #923: the UE Context Release Commands sent for a UE the AMF keeps
     /// (registered, to go CM-IDLE), keyed by (association, AMF UE NGAP ID), until
     /// their Release Complete. See [`NgapServer::process_release_guards`].
@@ -2780,6 +2782,9 @@ struct PendingEstablishment {
     /// The UE's 5GSM message, sent again unchanged.
     sm_pdu: Vec<u8>,
     dnn_override: Option<String>,
+    /// #2793: the session's S-NSSAI ([`crate::slice_selection::session_slice`]), the same on
+    /// every attempt.
+    s_nssai: SNssai,
     /// When the request arrived (#877 m1; since #922 the first attempt is
     /// off-task too). The window is measured from here, so a UE retransmission
     /// (T3580) does not extend it.
@@ -2823,9 +2828,17 @@ struct SupersedeBarrier {
     /// Past this the establishments go ahead regardless: a blackholed SMF must
     /// not cost the UE its new sessions.
     deadline: std::time::Instant,
-    /// Waiting establishments by PSI, as `(5GSM PDU, DNN)`. A UE retransmission
-    /// (T3580) replaces its PSI's entry.
-    parked: std::collections::BTreeMap<u8, (Vec<u8>, Option<String>, Option<u8>)>,
+    /// Waiting establishments by PSI. A UE retransmission (T3580) replaces its PSI's entry.
+    parked: std::collections::BTreeMap<u8, ParkedEstablishment>,
+}
+
+/// An establishment a [`SupersedeBarrier`] holds, with what its UL NAS TRANSPORT named.
+#[derive(Debug)]
+struct ParkedEstablishment {
+    sm_pdu: Vec<u8>,
+    dnn: Option<String>,
+    request_type: Option<u8>,
+    s_nssai: Option<SNssai>,
 }
 
 /// Source of [`SupersedeBarrier::id`].
@@ -3495,6 +3508,7 @@ impl NgapServer {
             instance_override: None,
             pending_establishments: HashMap::new(),
             ul_request_types: HashMap::new(),
+            ul_named_slices: HashMap::new(),
             outstanding_releases: HashMap::new(),
             unauthenticated_ues: UeLimit::from_env(MAX_UNAUTHENTICATED_UES_ENV),
             unauthenticated_emergency_ues: UeLimit::from_env(MAX_UNAUTHENTICATED_EMERGENCY_UES_ENV),
@@ -8641,6 +8655,7 @@ impl NgapServer {
         // the Rejected NSSAI is the current procedure's). Every other registration
         // also reaches `apply_nsac_outcome`, which sets it afresh.
         state.amf_ue.rejected_nssai.clear();
+        state.amf_ue.rejected_nssai_in_plmn.clear();
 
         // #361: an UNAUTHENTICATED emergency registration takes none of the SBI steps below.
         //
@@ -10428,6 +10443,7 @@ impl NgapServer {
             self.pending_establishments
                 .retain(|(ue, _), _| *ue != held_id);
             self.ul_request_types.retain(|(ue, _), _| *ue != held_id);
+            self.ul_named_slices.retain(|(ue, _), _| *ue != held_id);
             self.note_moved_ue(held_id, amf_ue_ngap_id);
             log::info!(
                 "UE {held_id} is UE {amf_ue_ngap_id} now: a message on its new connection \
@@ -13306,20 +13322,24 @@ impl NgapServer {
                 // Gone or idle: nothing to deliver an answer on. The UE asks again.
                 continue;
             };
-            for (psi, (sm_pdu, dnn, request_type)) in b.parked {
-                if let Some(request_type) = request_type {
+            for (psi, parked) in b.parked {
+                if let Some(request_type) = parked.request_type {
                     self.ul_request_types.insert((ue, psi), request_type);
+                }
+                if let Some(s_nssai) = parked.s_nssai {
+                    self.ul_named_slices.insert((ue, psi), s_nssai);
                 }
                 let handled = self
                     .handle_5gsm_message(
                         association_id,
                         ue,
                         ran_ue_ngap_id,
-                        &sm_pdu,
-                        dnn.as_deref(),
+                        &parked.sm_pdu,
+                        parked.dnn.as_deref(),
                     )
                     .await;
                 self.ul_request_types.remove(&(ue, psi));
+                self.ul_named_slices.remove(&(ue, psi));
                 if let Err(e) = handled {
                     log::warn!("UE {ue}: held PDU session establishment PSI={psi} failed: {e}");
                 }
@@ -13481,6 +13501,8 @@ impl NgapServer {
         let mut dnn_value: Option<String> = None;
         // #1036: the Request type (IEI 8-, TS 24.501 §9.11.3.47), value bits 3..1.
         let mut request_type: Option<u8> = None;
+        // #2793: the S-NSSAI (IEI 0x22, TLV, TS 24.501 §9.11.2.8) of the PDU session.
+        let mut s_nssai: Option<SNssai> = None;
         // #2256: Additional information (IEI 0x24, TLV, TS 24.501 §8.2.10.7): the
         // routing information of an LPP/SLPP container (§5.4.5.2.5 cases c/c1).
         let mut additional_information: Option<Vec<u8>> = None;
@@ -13493,8 +13515,11 @@ impl NgapServer {
                 }
                 0x59 if pos + 1 < nas.len() => pos += 2, // Old PDU session ID (TV)
                 0x22 if pos + 1 < nas.len() => {
-                    // S-NSSAI (TLV)
-                    pos += 2 + nas[pos + 1] as usize;
+                    let l = nas[pos + 1] as usize;
+                    if let Some(value) = nas.get(pos + 2..pos + 2 + l) {
+                        s_nssai = crate::slice_selection::parse_snssai_value(value);
+                    }
+                    pos += 2 + l;
                 }
                 0x25 if pos + 1 < nas.len() => {
                     // DNN (TLV, TS 24.501 9.11.2.1A): length-prefixed labels.
@@ -13565,6 +13590,9 @@ impl NgapServer {
                 if let (Some(key), Some(request_type)) = (key, request_type) {
                     self.ul_request_types.insert(key, request_type);
                 }
+                if let (Some(key), Some(s_nssai)) = (key, s_nssai) {
+                    self.ul_named_slices.insert(key, s_nssai);
+                }
                 let handled = self
                     .handle_5gsm_message(
                         association_id,
@@ -13576,6 +13604,7 @@ impl NgapServer {
                     .await;
                 if let Some(key) = key {
                     self.ul_request_types.remove(&key);
+                    self.ul_named_slices.remove(&key);
                 }
                 handled?;
             }
@@ -14025,11 +14054,12 @@ impl NgapServer {
                     let request_type = self.ul_request_types.get(&(amf_ue_ngap_id, psi)).copied();
                     b.parked.insert(
                         psi,
-                        (
-                            sm_pdu.to_vec(),
-                            dnn_override.map(str::to_string),
+                        ParkedEstablishment {
+                            sm_pdu: sm_pdu.to_vec(),
+                            dnn: dnn_override.map(str::to_string),
                             request_type,
-                        ),
+                            s_nssai: self.ul_named_slices.get(&(amf_ue_ngap_id, psi)).cloned(),
+                        },
                     );
                     log::info!(
                         "UE {amf_ue_ngap_id}: PDU session establishment PSI={psi} waits for \
@@ -14038,6 +14068,26 @@ impl NgapServer {
                     );
                     return Ok(());
                 }
+                // #2793, TS 24.501 §5.4.5.2.5 a) 13): a slice that is not in the Allowed
+                // NSSAI gets no SM context; the message goes back to the UE.
+                let Some(s_nssai) = self.new_session_slice(amf_ue_ngap_id, psi) else {
+                    if self
+                        .pending_establishments
+                        .remove(&(amf_ue_ngap_id, psi))
+                        .is_some()
+                    {
+                        self.sbi_offload.supersede_key((amf_ue_ngap_id, psi));
+                    }
+                    return self
+                        .answer_payload_not_forwarded(
+                            association_id,
+                            amf_ue_ngap_id,
+                            ran_ue_ngap_id,
+                            sm_pdu,
+                            ": its S-NSSAI is not in the Allowed NSSAI",
+                        )
+                        .await;
+                };
                 // #877 m1: the re-selection window runs from the request's arrival,
                 // so a first attempt that takes the connect timeout to fail does not
                 // push the #90 past the UE's T3580.
@@ -14063,6 +14113,7 @@ impl NgapServer {
                     }
                     p.sm_pdu = sm_pdu.to_vec();
                     p.dnn_override = dnn_override.map(str::to_string);
+                    p.s_nssai = s_nssai;
                     log::info!(
                         "UE {amf_ue_ngap_id}: PDU session establishment PSI={psi} \
                          retransmitted while waiting for an SMF; the re-selection goes on"
@@ -14135,6 +14186,7 @@ impl NgapServer {
                     ran_ue_ngap_id,
                     sm_pdu: sm_pdu.to_vec(),
                     dnn_override: dnn.map(str::to_string),
+                    s_nssai,
                     first_failure: arrived,
                     next_attempt: arrived,
                     in_flight: true,
@@ -15554,6 +15606,12 @@ impl NgapServer {
             },
             |p| p.smf.clone(),
         );
+        let s_nssai = self
+            .pending_establishments
+            .get(&key)
+            .map(|p| p.s_nssai.clone())
+            .or_else(|| self.new_session_slice(amf_ue_ngap_id, psi))
+            .unwrap_or(SNssai { sst: 1, sd: None });
         let full = !self.pending_establishments.contains_key(&key)
             && self.pending_establishments.len() >= MAX_PENDING_ESTABLISHMENTS;
         if full || now.duration_since(first_failure) >= ESTABLISHMENT_RETRY_WINDOW {
@@ -15587,6 +15645,7 @@ impl NgapServer {
                 ran_ue_ngap_id,
                 sm_pdu: sm_pdu.to_vec(),
                 dnn_override: dnn_override.map(str::to_string),
+                s_nssai,
                 first_failure,
                 next_attempt: now + ESTABLISHMENT_RETRY_INTERVAL,
                 in_flight: false,
@@ -15741,6 +15800,36 @@ impl NgapServer {
         })
     }
 
+    /// The S-NSSAI of the PDU session `psi` that the UL NAS TRANSPORT being handled asks
+    /// for (#2793), `None` when it names one that is not in the Allowed NSSAI.
+    ///
+    /// #2041, TS 24.501 §5.4.5.2.5 a) v), vii), viii): for an emergency request ("initial
+    /// emergency request" or "existing emergency PDU session") it is that of the AMF's
+    /// emergency configuration data, whatever the UE named.
+    fn new_session_slice(&self, amf_ue_ngap_id: u64, psi: u8) -> Option<SNssai> {
+        let key = (amf_ue_ngap_id, psi);
+        if is_emergency_request_type(self.ul_request_types.get(&key).copied()) {
+            return Some(
+                crate::context::amf_self()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .emergency_s_nssai(),
+            );
+        }
+        let state = self.ue_auth_state.get(amf_ue_ngap_id)?;
+        let subscribed = state
+            .amf_ue
+            .am_data
+            .as_ref()
+            .map(|d| crate::slice_selection::subscribed_from_json(&d["nssai"]))
+            .unwrap_or_default();
+        crate::slice_selection::session_slice(
+            self.ul_named_slices.get(&key),
+            &state.amf_ue.allowed_nssai,
+            &subscribed,
+        )
+    }
+
     /// Start one off-task re-selection attempt (#796): SMF selection (NRF discovery
     /// on a cache miss) and CreateSMContext, bounded by what is left of the window.
     fn spawn_establishment_attempt(
@@ -15750,23 +15839,7 @@ impl NgapServer {
         state: &UeNasContext,
     ) {
         let psi = p.sm_pdu[1];
-        // #2041, TS 24.501 §5.4.5.2.5 a) v), vii), viii): an emergency request ("initial
-        // emergency request" or "existing emergency PDU session") goes out on the S-NSSAI of
-        // the AMF's emergency configuration data. An unauthenticated emergency UE has no
-        // Allowed NSSAI, so this was SST 1 regardless of `amf.emergency.s_nssai`.
-        let (sst, sd) = if is_emergency_request_type(p.request_type) {
-            let emergency = crate::context::amf_self()
-                .read()
-                .map(|c| c.emergency_s_nssai())
-                .unwrap_or(crate::context::SNssai { sst: 1, sd: None });
-            (emergency.sst, emergency.sd)
-        } else {
-            state
-                .amf_ue
-                .allowed_nssai
-                .first()
-                .map_or((1, None), |n| (n.sst, n.sd))
-        };
+        let (sst, sd) = (p.s_nssai.sst, p.s_nssai.sd);
         let redcap_indication = state.amf_ue.redcap_indication;
         let status_key = self.sm_context_status_key_for_new_session(amf_ue_ngap_id);
         let identity = {
@@ -15792,8 +15865,9 @@ impl NgapServer {
         let generation = p.generation;
         let pinned_smf = p.smf.clone();
         log::info!(
-            "UE {amf_ue_ngap_id}: CreateSMContext for PDU session establishment PSI={psi}, off \
-             the NGAP task (#796, #922)"
+            "UE {amf_ue_ngap_id}: CreateSMContext for PDU session establishment PSI={psi} on \
+             S-NSSAI {}, off the NGAP task (#796, #922)",
+            crate::slice_selection::shown(std::slice::from_ref(&p.s_nssai))
         );
         // Keyed on the session, so it is ordered with any other exchange for it
         // (the release of an abandoned context below), and `forget_ue` cancels it.
@@ -25578,23 +25652,27 @@ fn registration_accept_once(
         reactivation_result,
     );
     amf_ue.rejected_nssai.clear();
+    amf_ue.rejected_nssai_in_plmn.clear();
     accept
 }
 
 /// #1942: apply NSAC's answer to a registering UE. The rejected S-NSSAIs leave the
 /// Allowed NSSAI and are recorded as the Rejected NSSAI the Registration Accept
-/// carries. When none is left, the Registration Reject to send: 5GMM #62 "No network
+/// carries, next to those the slice selection rejected. When none is left, the Registration Reject to send: 5GMM #62 "No network
 /// slices available", with every S-NSSAI asked for in its Rejected NSSAI (TS 24.501
 /// §5.5.1.2.5).
 fn apply_nsac_outcome(
     amf_ue: &mut crate::context::AmfUe,
     admitted: &crate::nsac::Admitted,
 ) -> Option<Vec<u8>> {
-    amf_ue.rejected_nssai = admitted.rejected.clone();
+    amf_ue
+        .rejected_nssai
+        .extend(admitted.rejected.iter().cloned());
     if admitted.all_rejected(&amf_ue.allowed_nssai) {
         return Some(gmm_build::build_registration_reject_with_rejected_nssai(
             GmmCause::NoNetworkSlicesAvailable,
-            &admitted.rejected,
+            &amf_ue.rejected_nssai_in_plmn,
+            &amf_ue.rejected_nssai,
         ));
     }
     amf_ue
@@ -26039,24 +26117,6 @@ fn build_sm_context_identity(
         request_type: None,
         // #1222: TS 23.502 §4.3.2.2.1 step 3.
         message_priority: state.and_then(|s| crate::sbi_path::priority_message_priority(&s.amf_ue)),
-    }
-}
-
-/// amfd-06: choose the authorized Allowed-NSSAI for a Registration Accept
-/// (TS 23.502 §4.2.2.2.3, TS 24.501 §9.11.3.37).
-///
-/// Authorization is network-authoritative only: the UDM `subscribed` slice set
-/// is used when present, otherwise the AMF's configured `plmn_default` slice
-/// support. The UE's Requested NSSAI is deliberately NOT a parameter — it is the
-/// UE's *ask*, never an authorization, and must never be echoed back as the
-/// Allowed NSSAI. An empty return value means no S-NSSAI is authorized; the
-/// caller MUST then reject the registration with 5GMM cause #62 (No network
-/// slices available) rather than send a Registration Accept.
-fn select_allowed_nssai(subscribed: &[SNssai], plmn_default: &[SNssai]) -> Vec<SNssai> {
-    if !subscribed.is_empty() {
-        subscribed.to_vec()
-    } else {
-        plmn_default.to_vec()
     }
 }
 
@@ -28133,6 +28193,8 @@ mod tests {
     /// #2797: the SBI calls of a registration, off the NGAP task.
     mod registration_steps_tests;
     mod reject_path_tests;
+    /// #2793, #2794, #2815: the slices of a registration and of its PDU sessions.
+    mod slice_selection_tests;
     mod transfer_verification_tests;
     mod ue_context_modification_tests;
     /// #686: UE contexts survive an AMF restart.
@@ -29913,33 +29975,6 @@ mod tests {
         assert_eq!(ngap.nr_integrity_algorithms, 0x8000);
         assert_eq!(ngap.eutra_encryption_algorithms, 0x0000);
         assert_eq!(ngap.eutra_integrity_algorithms, 0x8000);
-    }
-
-    // amfd-06 — Allowed-NSSAI must never echo Requested-NSSAI.
-    #[test]
-    fn amfd06_allowed_nssai_never_echoes_requested() {
-        let subscribed = vec![SNssai { sst: 2, sd: None }];
-        let plmn_default = vec![SNssai { sst: 1, sd: None }];
-
-        // Subscription present -> the authorized (subscribed) set, verbatim.
-        let allowed = select_allowed_nssai(&subscribed, &plmn_default);
-        assert_eq!(allowed.len(), 1);
-        assert_eq!(
-            allowed[0].sst, 2,
-            "must use the network-authorized (subscribed) set"
-        );
-
-        // No subscription -> AMF-configured PLMN slice support (still authorized,
-        // not the UE's request). Matches the matched-sim sst=1.
-        let allowed = select_allowed_nssai(&[], &plmn_default);
-        assert_eq!(allowed.len(), 1);
-        assert_eq!(allowed[0].sst, 1);
-
-        // Nothing authorized anywhere -> empty => caller rejects with 5GMM #62.
-        assert!(select_allowed_nssai(&[], &[]).is_empty());
-
-        // Sanity: #62 is the "No network slices available" cause.
-        assert_eq!(GmmCause::NoNetworkSlicesAvailable as u8, 62);
     }
 
     /// Wave-6 H9: the reg-flow per-UE context stamps the NAS-security canary onto

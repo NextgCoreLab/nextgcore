@@ -505,22 +505,17 @@ pub fn build_registration_accept_for_sessions(
         }],
     });
 
-    // Allowed NSSAI (allowed if present, else requested); omitted when empty.
+    // Allowed NSSAI; omitted when empty. The Requested NSSAI is never sent in its place
+    // (#2794): it is what the UE asks for, not what it is allowed.
     //
     // #361: for an UNAUTHENTICATED emergency registration the IE is omitted unconditionally.
     // TS 23.502 §4.12.2.3: "NSSAI shall not be included by the UE. The AMF shall not send the
-    // Allowed NSSAI in the Registration Accept message." Clearing `allowed_nssai` in
-    // `complete_registration` is NOT sufficient on its own, because the `else` arm below then
-    // falls back to `requested_nssai` -- which is populated from the integrity-protected SMC
-    // replay and so can be non-empty even here. Echoing the UE's ask back at it would both
-    // breach the clause and assert an authorization no subscription backs, since this UE's
-    // UDM was never consulted.
+    // Allowed NSSAI in the Registration Accept message." This holds
+    // also when `allowed_nssai` was not cleared.
     let nssai_source: &[crate::context::SNssai] = if amf_ue.unauthenticated_emergency {
         &[]
-    } else if !amf_ue.allowed_nssai.is_empty() {
-        &amf_ue.allowed_nssai
     } else {
-        &amf_ue.requested_nssai
+        &amf_ue.allowed_nssai
     };
     let allowed_nssai = if nssai_source.is_empty() {
         None
@@ -589,13 +584,8 @@ pub fn build_registration_accept_for_sessions(
             equivalent_plmns: None,
             tai_list,
             allowed_nssai,
-            // #1942: the S-NSSAIs NSAC rejected.
-            rejected_nssai: (!amf_ue.rejected_nssai.is_empty()).then(|| {
-                encode_rejected_nssai_value(
-                    &amf_ue.rejected_nssai,
-                    REJECTED_NSSAI_CAUSE_NOT_IN_REGISTRATION_AREA,
-                )
-            }),
+            // #1942, #2794: the S-NSSAIs that NSAC or the slice selection rejected.
+            rejected_nssai: rejected_nssai(&amf_ue.rejected_nssai_in_plmn, &amf_ue.rejected_nssai),
             network_feature_support,
             pdu_session_status: pdu_session_status.map(|psi| PduSessionStatus { length: 2, psi }),
             pdu_session_reactivation_result: reactivation_result,
@@ -671,6 +661,26 @@ pub fn encode_tai_list(tai: &crate::context::Tai5gs) -> Vec<u8> {
     data
 }
 
+/// Rejected S-NSSAI cause "S-NSSAI not available in the current PLMN or SNPN" (TS 24.501
+/// Table 9.11.3.46.1, bits 4-1 = 0000).
+pub const REJECTED_NSSAI_CAUSE_NOT_IN_PLMN: u8 = 0;
+
+/// The Rejected NSSAI IE value of the S-NSSAIs rejected for the PLMN and of those rejected
+/// for the registration area, `None` for none. It has at most eight (TS 24.501 §9.11.3.46).
+fn rejected_nssai(
+    in_plmn: &[crate::context::SNssai],
+    in_area: &[crate::context::SNssai],
+) -> Option<Vec<u8>> {
+    let in_plmn = &in_plmn[..in_plmn.len().min(8)];
+    let in_area = &in_area[..in_area.len().min(8 - in_plmn.len())];
+    let mut value = encode_rejected_nssai_value(in_plmn, REJECTED_NSSAI_CAUSE_NOT_IN_PLMN);
+    value.extend(encode_rejected_nssai_value(
+        in_area,
+        REJECTED_NSSAI_CAUSE_NOT_IN_REGISTRATION_AREA,
+    ));
+    (!value.is_empty()).then_some(value)
+}
+
 /// Rejected S-NSSAI cause "S-NSSAI not available in the current registration area"
 /// (TS 24.501 Table 9.11.3.46.1, bits 4-1 = 0001), the cause §5.5.1.2.4 gives a UE
 /// that does not support extended rejected NSSAI for a slice whose maximum number of
@@ -735,7 +745,8 @@ pub fn build_registration_reject(gmm_cause: GmmCause) -> Vec<u8> {
 /// area", as §5.5.1.2.5 requires with #62.
 pub fn build_registration_reject_with_rejected_nssai(
     gmm_cause: GmmCause,
-    rejected: &[crate::context::SNssai],
+    in_plmn: &[crate::context::SNssai],
+    in_area: &[crate::context::SNssai],
 ) -> Vec<u8> {
     let msg =
         nextgcore_msg::FiveGmmMessage::RegistrationReject(nextgcore_msg::RegistrationReject {
@@ -743,9 +754,7 @@ pub fn build_registration_reject_with_rejected_nssai(
             t3346_value: None,
             t3502_value: None,
             eap_message: None,
-            rejected_nssai: (!rejected.is_empty()).then(|| {
-                encode_rejected_nssai_value(rejected, REJECTED_NSSAI_CAUSE_NOT_IN_REGISTRATION_AREA)
-            }),
+            rejected_nssai: rejected_nssai(in_plmn, in_area),
         });
     nextgcore_msg::build_5gmm_message(&msg).to_vec()
 }
@@ -1623,8 +1632,7 @@ mod tests {
             !has_allowed_nssai(&bytes),
             "TS 23.502 §4.12.2.3: 'The AMF shall not send the Allowed NSSAI in the \
              Registration Accept message'. A non-empty `requested_nssai` is set here on \
-             purpose: clearing `allowed_nssai` alone leaves the builder echoing the UE's own \
-             ask back as an authorization its (never-retrieved) subscription cannot support"
+             purpose: the UE's own ask is no authorization"
         );
     }
 
@@ -1864,9 +1872,10 @@ mod tests {
         assert_eq!(
             build_registration_reject_with_rejected_nssai(
                 GmmCause::NoNetworkSlicesAvailable,
+                &[crate::context::SNssai { sst: 2, sd: None }],
                 &[crate::context::SNssai { sst: 1, sd: None }],
             ),
-            vec![0x7e, 0x00, 0x44, 62, 0x69, 0x02, 0x11, 0x01]
+            vec![0x7e, 0x00, 0x44, 62, 0x69, 0x04, 0x10, 0x02, 0x11, 0x01]
         );
     }
 
