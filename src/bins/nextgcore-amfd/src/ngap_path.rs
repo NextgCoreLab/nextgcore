@@ -372,6 +372,8 @@ const UE_TIMER_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 /// Non-3GPP access uses 0x02; both match the stored `AmfUe::access_type`.
 const ACCESS_TYPE_3GPP: u8 = 0x01;
 
+/// The PDU sessions of a UE that moves between AMFs.
+mod context_transfer;
 /// #2816: EAP-AKA', between the UE and the AUSF.
 mod eap_authentication;
 /// #1796: Broadcast Session Setup / Release toward NG-RAN for Namf_MBSBroadcast.
@@ -379,15 +381,15 @@ mod mbs_broadcast;
 /// #2797: the SBI calls of a registration, off the NGAP task.
 pub(crate) mod registration_steps;
 mod running_authentication;
-/// NGAP elementary-procedure codes (TS 38.413 Section 9.3.1.2) used by the
-/// procedure dispatch. Sourced from the generated ASN.1 constants (#417) so
-/// the wire byte we read at `data[1]` is matched against spec constants, not
-/// magic numbers.
 /// #686: UE contexts survive an AMF restart.
 pub mod ue_context_store;
 /// #686 PR 2: an AMF of the AMF Set takes over a UE whose AMF failed.
 pub mod ue_context_takeover;
 
+/// NGAP elementary-procedure codes (TS 38.413 Section 9.3.1.2) used by the
+/// procedure dispatch. Sourced from the generated ASN.1 constants (#417) so
+/// the wire byte we read at `data[1]` is matched against spec constants, not
+/// magic numbers.
 mod proc_code {
     use nextgcore_ngap_gen::generated as g;
     pub const ERROR_INDICATION: u16 = g::ID_ERROR_INDICATION as u16;
@@ -488,8 +490,12 @@ pub(crate) struct PendingContextTransfer {
     presented: crate::context::Guti5gs,
     /// The SUPI the transfer gave.
     supi: String,
-    /// The transferred `UeContext`, whose `eventSubscriptionList` is taken over.
+    /// The transferred `UeContext`, whose `eventSubscriptionList` and
+    /// `sessionContextList` are taken over.
     ue_context: serde_json::Value,
+    /// The PDU sessions that are not taken over, for the old AMF to release
+    /// (`toReleaseSessionList`).
+    to_release: Vec<u8>,
 }
 
 /// #1731: Namf_Communication_RegistrationStatusUpdate toward the old AMF of
@@ -554,6 +560,7 @@ fn spawn_registration_status_update(
                 pending.peer_port,
                 &pending.presented,
                 transferred,
+                &pending.to_release,
             )
             .await
             {
@@ -1503,14 +1510,17 @@ pub struct UeNasContext {
     /// changed no CM state, and neither has a later message on the same connection.
     left_cm_idle: bool,
     /// #1731: a UE context transferred from the old AMF (TS 23.502 §4.2.2.2.2 steps
-    /// 4-5) that this AMF has not yet committed to. It is committed once the UE is
-    /// authenticated here, at the Security Mode Complete: the old AMF is told
-    /// TRANSFERRED and the subscriptions in the context are taken over. A UE context
+    /// 4-5) that this AMF has not yet committed to. It is committed once the UE's
+    /// registration here is completed: the old AMF is told TRANSFERRED and the
+    /// sessions and subscriptions in the context are taken over. A UE context
     /// that ends before then (an authentication failure, a Security Mode Reject, a
-    /// release) tells the old AMF NOT_TRANSFERRED and takes nothing over, since
+    /// refused registration, a release) tells the old AMF NOT_TRANSFERRED and takes nothing over, since
     /// step 10 has the old AMF continue "as if the UE context transfer service
     /// operation was never received".
     pending_context_transfer: Option<PendingContextTransfer>,
+    /// `Some` from the takeover of the UE's PDU sessions from the old AMF to the
+    /// REGISTRATION ACCEPT, which reports them: whether some were not taken over.
+    sessions_moved_in: Option<bool>,
     /// #1700: the UE arrived by an EPS->5GS handover (TS 23.502 §4.11.1.2.2) and
     /// its step-12 mobility registration has not been accepted yet. Set with
     /// `registered` at the HandoverNotify; taken by the first Registration Accept,
@@ -2254,6 +2264,7 @@ impl UeNasContext {
             cm_idle: false,
             left_cm_idle: false,
             pending_context_transfer: None,
+            sessions_moved_in: None,
             arrived_from_eps: false,
             restored: false,
             protected_registration_request: None,
@@ -3035,6 +3046,8 @@ enum JoinThen {
 
 /// The rest of a registration update once its activations are answered.
 struct RegistrationUpdateRest {
+    /// Of a UE registered here before; else one that moved in with its sessions.
+    update: bool,
     association_id: u64,
     ran_ue_ngap_id: u32,
     /// The REGISTRATION REQUEST's session IEs, to tell a repeated request from a new
@@ -7158,9 +7171,35 @@ impl NgapServer {
         Identified::Yes
     }
 
-    /// #1731: commit the context transfer UE `amf_ue_ngap_id` holds, once the UE is
-    /// authenticated here (TS 23.502 §4.2.2.2.2 step 10). Taken from the record, so a
-    /// repeated Security Mode Complete commits nothing more.
+    /// The UE of the record has proven who it is. A context transfer it holds for another
+    /// subscriber, whose 5G-GUTI it named first, goes back: that subscriber's old AMF keeps
+    /// the context.
+    fn return_foreign_context(&mut self, amf_ue_ngap_id: u64) {
+        let foreign = self
+            .ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| {
+                let supi = s.amf_ue.supi.as_deref();
+                s.pending_context_transfer
+                    .take_if(|pending| supi != Some(pending.supi.as_str()))
+            })
+            .flatten();
+        if let Some(pending) = foreign {
+            log::warn!(
+                "UE {amf_ue_ngap_id} did not authenticate as the subscriber whose context \
+                 {}:{} transferred: handed back (TS 23.502 §4.2.2.2.2 step 10)",
+                pending.peer_host,
+                pending.peer_port
+            );
+            spawn_registration_status_update(pending, false);
+        }
+    }
+
+    /// #1731: commit the context transfer UE `amf_ue_ngap_id` holds, once its registration
+    /// here is completed (TS 23.502 §4.2.2.2.2 step 10: "the new AMF informs the old AMF that
+    /// the registration of the UE in the new AMF is completed"). `to_release` is the PDU
+    /// sessions that were not taken over. Taken from the record, so nothing is committed
+    /// twice. A registration that ends before that hands the context back
+    /// ([`Self::remove_ue_record`]).
     ///
     /// - #1699: the event subscriptions targeting the UE come over with its context
     ///   (TS 29.518 §6.1.6.2.25, `eventSubscriptionList`, `29518-k00.txt:13606-13614`:
@@ -7175,30 +7214,15 @@ impl NgapServer {
     ///   §5.2.2.2.2). Without it the old AMF holds the context until the guard timer
     ///   TS 23.502 step 5 licenses expires, and never learns whether the UE registered
     ///   here. Best-effort, and off the NGAP task.
-    fn commit_context_transfer(&mut self, amf_ue_ngap_id: u64) {
-        let Some((pending, supi)) = self
+    fn commit_context_transfer(&mut self, amf_ue_ngap_id: u64, to_release: Vec<u8>) {
+        self.return_foreign_context(amf_ue_ngap_id);
+        let Some(mut pending) = self
             .ue_auth_state
-            .with_mut(amf_ue_ngap_id, |s| {
-                s.pending_context_transfer
-                    .take()
-                    .map(|pending| (pending, s.amf_ue.supi.clone()))
-            })
+            .with_mut(amf_ue_ngap_id, |s| s.pending_context_transfer.take())
             .flatten()
         else {
             return;
         };
-        // The UE can have named another subscriber's 5G-GUTI first and then registered as
-        // itself. The old AMF keeps that subscriber's context.
-        if supi.as_deref() != Some(pending.supi.as_str()) {
-            log::warn!(
-                "UE {amf_ue_ngap_id} did not authenticate as the subscriber whose context \
-                 {}:{} transferred: handed back (TS 23.502 §4.2.2.2.2 step 10)",
-                pending.peer_host,
-                pending.peer_port
-            );
-            spawn_registration_status_update(pending, false);
-            return;
-        }
         let subscriptions = crate::namf_server::take_over_transferred_event_subscriptions(
             &pending.supi,
             Some(&pending.supi),
@@ -7206,12 +7230,12 @@ impl NgapServer {
         );
         let subscriptions = subscriptions.len();
         log::info!(
-            "[{}] UE authenticated: the context transfer from {}:{} is committed, \
+            "UE {amf_ue_ngap_id}: registered: the context transfer from {}:{} is committed, \
              {subscriptions} event subscription(s) taken over (TS 23.502 §4.2.2.2.2 step 10)",
-            pending.supi,
             pending.peer_host,
             pending.peer_port
         );
+        pending.to_release = to_release;
         spawn_registration_status_update(pending, true);
     }
 
@@ -7381,11 +7405,9 @@ impl NgapServer {
 
         log::info!(
             "[{supi}] UE context transferred from the old AMF at {peer_host}:{peer_port}: \
-             {} PDU session(s) reported. It is committed, the old AMF told and its event \
-             subscriptions taken over, once the UE is authenticated here (TS 23.502 \
-             §4.2.2.2.2 step 10). The sessions are NOT re-established here -- moving the N3 \
-             tunnels is Nsmf_PDUSession_UpdateSMContext toward each SMF (TS 23.502 \
-             §4.2.2.2.2 step 21), which is the N2 relocation path and belongs to #74",
+             {} PDU session(s) reported. It is committed, the old AMF told and the sessions \
+             and event subscriptions taken over, once the UE is registered here (TS 23.502 \
+             §4.2.2.2.2 step 10)",
             sessions
         );
 
@@ -8602,9 +8624,11 @@ impl NgapServer {
         // taken ONLY from the integrity-protected replay here (never from the
         // unprotected initial Registration Request).
         let mut replayed_requested_nssai: Vec<SNssai> = Vec::new();
+        let mut replayed_session_ies: Option<ServiceRequestSessionIes> = None;
         if let Some(replayed) = extract_nas_message_container(nas) {
             if let Some(inner) = parse_registration_request_pdu(&replayed) {
                 replayed_requested_nssai = inner.requested_nssai.clone();
+                replayed_session_ies = registration_update_session_ies(&replayed);
                 // #570: the UE radio capability ID is non-cleartext (TS 24.501
                 // §4.4.6), so on an initial registration it arrives here, in the
                 // replay, and the RACS bit with it.
@@ -8719,6 +8743,10 @@ impl NgapServer {
             // it. Empty replay leaves it empty (subscription/PLMN config drive
             // the Allowed NSSAI downstream).
             state.amf_ue.requested_nssai = replayed_requested_nssai;
+            // Not in cleartext either: the PDU session status and the Uplink data status.
+            if replayed_session_ies.is_some() {
+                state.registration_session_ies = replayed_session_ies;
+            }
             // Stop T3560
             if matches!(
                 state.retx,
@@ -8768,9 +8796,10 @@ impl NgapServer {
         }) else {
             return Ok(());
         };
-        // #1731: the UE is authenticated and the NAS security context is in use, so a
-        // context transferred from the old AMF is committed now.
-        self.commit_context_transfer(amf_ue_ngap_id);
+        // #1731: the UE is authenticated and the NAS security context is in use. A context
+        // the old AMF transferred for another subscriber goes back now. The UE's own is
+        // committed with its registration (`apply_completion`).
+        self.return_foreign_context(amf_ue_ngap_id);
 
         if need_pei {
             // PEI not provided: Identity Request for IMEISV (protected),
@@ -9106,6 +9135,7 @@ impl NgapServer {
             },
             activate,
             released_up,
+            remaining,
         }
     }
 
@@ -9154,6 +9184,7 @@ impl NgapServer {
         mut answers: HashMap<u8, JoinAnswer>,
     ) -> Result<()> {
         let RegistrationUpdateRest {
+            update,
             association_id,
             ran_ue_ngap_id,
             ul_count,
@@ -9210,7 +9241,7 @@ impl NgapServer {
             amf_ue_ngap_id,
             ran_ue_ngap_id,
             state,
-            true,
+            update,
             page,
             Some(outcome),
             ul_count,
@@ -9388,12 +9419,15 @@ impl NgapServer {
         // re-activates user planes. Both outcomes are reported in the Accept.
         let update = state.registered && state.amf_ue.security_context_available;
         let reselected = state.slices_reselected.take();
+        // The UE moved here from another AMF with its sessions (TS 23.502 §4.2.2.2.2 step
+        // 17): the same applies to them, and the ones that did not come are reported.
+        let moved_in = state.sessions_moved_in;
         // #922 part 3, TS 24.501 §5.5.1.3.8 e): a REGISTRATION REQUEST while an earlier
         // one's Accept still waits for its SMF answers. The same IEs on the same NG
         // connection: the earlier procedure goes on and this request is not treated
         // further. Otherwise the earlier one is aborted (its activations rolled back) and
         // this one is progressed.
-        if update {
+        if update || moved_in.is_some() {
             let pending = self.smf_joins.iter().find_map(|(id, j)| match &j.then {
                 JoinThen::RegistrationUpdate(r) if j.amf_ue_ngap_id == amf_ue_ngap_id => {
                     Some((*id, r.requested_ies, r.association_id, r.ran_ue_ngap_id))
@@ -9456,7 +9490,8 @@ impl NgapServer {
                 .is_none_or(|psi| !slice_gone.contains(&psi))
         });
         let ies = match (state.registration_session_ies.take(), &page) {
-            (Some(ies), _) if update => Some(ies),
+            (Some(ies), _) if update || moved_in.is_some() => Some(ies),
+            (None, _) if moved_in == Some(true) => Some(ServiceRequestSessionIes::default()),
             (None, page) if update && (page.is_some() || !slice_gone.is_empty()) => {
                 Some(ServiceRequestSessionIes::default())
             }
@@ -9484,13 +9519,16 @@ impl NgapServer {
                 )
                 .await;
         };
-        let plan = self.reconcile_update_sessions(
+        let mut plan = self.reconcile_update_sessions(
             amf_ue_ngap_id,
             ies,
             page.as_ref(),
             &slice_gone,
             SessionReconcile::RegistrationUpdate,
         );
+        if moved_in == Some(true) {
+            plan.outcome.pdu_session_status = Some(plan.remaining);
+        }
         // #2298 (R1 M1 on #2299): a released session still up at the gNB on this
         // connection is released there, before the Accept.
         self.release_at_gnb(
@@ -9529,6 +9567,7 @@ impl NgapServer {
             amf_ue_ngap_id,
             &psis,
             JoinThen::RegistrationUpdate(Box::new(RegistrationUpdateRest {
+                update,
                 association_id,
                 ran_ue_ngap_id,
                 requested_ies,
@@ -9566,6 +9605,10 @@ impl NgapServer {
         reconciled: Option<UpdateSessionOutcome>,
         ul_count: u32,
     ) -> Result<()> {
+        state.sessions_moved_in = None;
+        // The UE is here, whatever AMF asked for its context before.
+        state.amf_ue.moving_away = None;
+        state.amf_ue.handed_over_event_subscriptions.clear();
         let Some(mut plain) = registration_accept_once(
             &mut state.amf_ue,
             reconciled.as_ref().and_then(|r| r.pdu_session_status),
@@ -9853,14 +9896,16 @@ impl NgapServer {
         };
 
         // Build the Initial Context Setup Request carrying the protected
-        // Registration Accept as the NAS-PDU.
+        // Registration Accept as the NAS-PDU, with the user planes of the sessions that came
+        // from another AMF and that the UE asked for.
+        let sessions = reconciled.map(|r| r.activated).unwrap_or_default();
         let ics = {
             let ctx_arc = crate::context::amf_self();
             // Read THROUGH the poison: this replaced a `tokio::sync::RwLock`,
             // which cannot poison, so bailing here would be a new failure mode
             // rather than a preserved one (#363).
             let ctx = ctx_arc.read().unwrap_or_else(|e| e.into_inner());
-            crate::ngap_asn1::build_initial_context_setup_request_asn1(
+            crate::ngap_asn1::build_initial_context_setup_request_with_sessions_asn1(
                 &ctx,
                 amf_ue_ngap_id,
                 ran_ue_ngap_id,
@@ -9869,6 +9914,7 @@ impl NgapServer {
                 &kgnb,
                 Some(&protected),
                 ue_ambr,
+                &sessions,
             )
         };
         let Some(ics) = ics else {
@@ -9891,10 +9937,13 @@ impl NgapServer {
         state.gmm_fsm.transition_to_initial_context_setup();
         self.ue_auth_state.insert(amf_ue_ngap_id, state);
 
-        // #739: this Request sets up no PDU session, so its Response may report none.
+        // #739: the Response may report the sessions this Request sets up, and no other.
         self.ue_auth_state
-            .with_mut(amf_ue_ngap_id, |s| s.record_ics_request(&[]));
+            .with_mut(amf_ue_ngap_id, |s| s.record_ics_request(&sessions));
         self.send_to_association(association_id, &ics).await?;
+        for s in &sessions {
+            self.mark_up_active(amf_ue_ngap_id, s.pdu_session_id);
+        }
         // Arm T3550 against the ICS PDU: until the gNB confirms with an ICS
         // Response, the retransmission carries the whole request (Registration
         // Accept included), so the UE still receives the NAS message on retx.
@@ -11768,6 +11817,7 @@ impl NgapServer {
             outcome,
             activate,
             released_up,
+            remaining: _,
         } = self.reconcile_update_sessions(
             amf_ue_ngap_id,
             ies,
@@ -13214,28 +13264,7 @@ impl NgapServer {
     /// for [`Self::local_deregistration`] (#602), which must not send an N2 release
     /// for a UE with no N2 connection.
     fn deregistered_ue_cleanup(&mut self, amf_ue_ngap_id: u64) {
-        self.terminate_policy_associations(amf_ue_ngap_id);
-        self.count_out_at_nsacf(amf_ue_ngap_id);
-        // #1650: a deregistered UE is paged no more. Before the remove below, which
-        // drops the SUPI a queued downlink's notification names.
-        self.stop_paging_on_deregistration(amf_ue_ngap_id);
-
-        // #291: free the UE's EPS bearer identities. Done HERE, in the common tail of
-        // both deregistration directions, and BEFORE `ue_auth_state` is dropped —
-        // that is where the SUPI keying the stored `AmfUe` comes from.
-        //
-        // This is a backstop, not the primary mechanism: the SMF returns each
-        // identity in a `releasedEbiList` when its PDU session is released. It is
-        // needed because the stored `AmfUe` SURVIVES deregistration (nothing in
-        // production removes one), so without it an identity whose release never
-        // reached the AMF is leaked for the life of the process.
-        if let Some(supi) = self
-            .ue_auth_state
-            .get(amf_ue_ngap_id)
-            .and_then(|s| s.amf_ue.supi.clone())
-        {
-            crate::namf_server::release_all_ebis_on_deregistration(&supi);
-        }
+        self.end_ue_work(amf_ue_ngap_id);
 
         // #397: REGISTRATION_STATE_REPORT `DEREGISTERED`, and LOSS_OF_CONNECTIVITY for
         // the second trigger §6.2 names.
@@ -13277,6 +13306,33 @@ impl NgapServer {
         }
 
         self.remove_ue_record(amf_ue_ngap_id);
+    }
+
+    /// End what this AMF keeps going for a UE it no longer serves: the policy associations
+    /// on its record, its NSACF count, its paging and its EPS bearer identities.
+    fn end_ue_work(&mut self, amf_ue_ngap_id: u64) {
+        self.terminate_policy_associations(amf_ue_ngap_id);
+        self.count_out_at_nsacf(amf_ue_ngap_id);
+        // #1650: a deregistered UE is paged no more. Before the remove below, which
+        // drops the SUPI a queued downlink's notification names.
+        self.stop_paging_on_deregistration(amf_ue_ngap_id);
+
+        // #291: free the UE's EPS bearer identities. Done HERE, in the common tail of
+        // both deregistration directions, and BEFORE `ue_auth_state` is dropped —
+        // that is where the SUPI keying the stored `AmfUe` comes from.
+        //
+        // This is a backstop, not the primary mechanism: the SMF returns each
+        // identity in a `releasedEbiList` when its PDU session is released. It is
+        // needed because the stored `AmfUe` SURVIVES deregistration (nothing in
+        // production removes one), so without it an identity whose release never
+        // reached the AMF is leaked for the life of the process.
+        if let Some(supi) = self
+            .ue_auth_state
+            .get(amf_ue_ngap_id)
+            .and_then(|s| s.amf_ue.supi.clone())
+        {
+            crate::namf_server::release_all_ebis_on_deregistration(&supi);
+        }
     }
 
     /// Remove the NAS state of a UE that is gone.
@@ -13354,8 +13410,19 @@ impl NgapServer {
             Some(new_ue) => self.offload_superseded_releases(amf_ue_ngap_id, new_ue),
             None => self.release_all_pdu_sessions(amf_ue_ngap_id).await,
         }
-
         self.deregistered_ue_cleanup(amf_ue_ngap_id);
+        self.drop_connection_and_entries(amf_ue_ngap_id, state, release_n2)
+            .await;
+    }
+
+    /// Drop the N2 connection of a UE whose NAS record is removed, and what else this AMF
+    /// holds for it.
+    async fn drop_connection_and_entries(
+        &mut self,
+        amf_ue_ngap_id: u64,
+        state: &UeNasContext,
+        release_n2: bool,
+    ) {
         if state.cm_idle || !release_n2 {
             self.forget_ue(amf_ue_ngap_id);
         } else if let Err(e) = self
@@ -16802,6 +16869,10 @@ impl NgapServer {
         };
         for mut item in pending {
             item.amf_ue_ngap_id = self.ue_id_now(item.amf_ue_ngap_id);
+            if let Some(moved) = item.moved {
+                self.drop_moved_ue(item.amf_ue_ngap_id, moved).await;
+                continue;
+            }
             if item.local {
                 // #1185 review M1: with the UE context store, the UE may have been
                 // taken over by another AMF of the set: its context, sessions and
@@ -26598,6 +26669,8 @@ struct UpdatePlan {
     /// holds their resources, so the caller releases them there
     /// ([`NgapServer::release_at_gnb`]) before the Accept.
     released_up: Vec<u8>,
+    /// The PDU session status of what is left.
+    remaining: u16,
 }
 
 /// Which procedure's session IEs `reconcile_update_sessions` applies, for its logs.
@@ -28376,6 +28449,7 @@ async fn fetch_ue_context_from_old_amf(
             presented,
             supi,
             ue_context: transferred.ue_context,
+            to_release: Vec::new(),
         },
     })
 }
@@ -28447,6 +28521,8 @@ mod tests {
     /// What becomes of a UE's record when its NG connection ends, and how many records of
     /// UEs that have not authenticated are held.
     mod connection_end_tests;
+    /// #2819, #2820, #2821: the PDU sessions of a UE that moves between AMFs.
+    mod context_transfer_tests;
     /// #2816: EAP-AKA' between the UE and the AUSF.
     mod eap_authentication_tests;
     /// Handler-level tests asserting what amfd SENDS (#760, ...), in their own file.
@@ -34849,6 +34925,7 @@ mod tests {
             let ctx = crate::context::amf_self();
             let guard = ctx.read().expect("ctx lock");
             guard.network_dereg_add(crate::context::PendingNetworkDereg {
+                moved: None,
                 amf_ue_ngap_id,
                 reregistration_required: true,
                 gmm_cause: None,
@@ -50135,7 +50212,7 @@ mod tests {
         );
         ngap.ue_auth_state
             .with_mut(ngap_id, |s| s.authenticated_as(peer_only_supi));
-        ngap.commit_context_transfer(ngap_id);
+        ngap.commit_context_transfer(ngap_id, Vec::new());
         let (update_uri, update_body, _) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
             .await
             .expect("the procedure must be CLOSED at the old AMF (TS 29.518 §5.2.2.2.2)")
@@ -50364,7 +50441,7 @@ mod tests {
         // #1731: taken over once the UE is authenticated here.
         ngap.ue_auth_state
             .with_mut(id, |s| s.authenticated_as(supi));
-        ngap.commit_context_transfer(id);
+        ngap.commit_context_transfer(id, Vec::new());
 
         let body = tokio::time::timeout(Duration::from_secs(3), change_rx.recv())
             .await
@@ -50543,7 +50620,7 @@ mod tests {
         // #1731: AMF-2 takes the context over once the UE is authenticated there.
         ngap.ue_auth_state
             .with_mut(id, |s| s.authenticated_as(supi));
-        ngap.commit_context_transfer(id);
+        ngap.commit_context_transfer(id, Vec::new());
 
         let body = tokio::time::timeout(Duration::from_secs(3), change_rx.recv())
             .await
@@ -50700,7 +50777,7 @@ mod tests {
             // #1731: each attempt authenticated, so each commits its transfer.
             ngap.ue_auth_state
                 .with_mut(id, |s| s.authenticated_as(supi));
-            ngap.commit_context_transfer(id);
+            ngap.commit_context_transfer(id, Vec::new());
         }
         std::env::remove_var("AMF_PEER_SBI_ADDR");
         std::env::remove_var("AMF_PEER_SBI_PORT");
@@ -50941,6 +51018,7 @@ mod tests {
             presented: foreign_guti_1731(tmsi),
             supi: format!("imsi-0010100017{tmsi:05}"),
             ue_context: serde_json::json!({}),
+            to_release: Vec::new(),
         }
     }
 
@@ -51335,19 +51413,13 @@ mod tests {
         change_sink.stop().await.expect("sink stop");
     }
 
-    /// **#1731**: a transfer is committed once the UE is authenticated, at the
-    /// Security Mode Complete, through the real handler: the old AMF is told
-    /// TRANSFERRED and the subscription is taken over (its consumer told
-    /// SUBSCRIPTION_ID_CHANGE). Before the Security Mode Complete neither has
-    /// happened, and a second Security Mode Complete repeats neither. The UE then
-    /// leaving tells the old AMF nothing more.
-    ///
-    /// REVERT-VERIFIED: without the `commit_context_transfer` call in
-    /// `handle_security_mode_complete_nas`, no status arrives ("TRANSFERRED at the
-    /// Security Mode Complete"); with the pending transfer cloned rather than taken,
-    /// the second Security Mode Complete sends a second status ("once").
+    /// **#1731**, #2821: a transfer is committed once, when the registration goes through,
+    /// not at the Security Mode Complete: what became of the PDU sessions is not known
+    /// before. The old AMF is told TRANSFERRED and the subscription is taken over (its
+    /// consumer told SUBSCRIPTION_ID_CHANGE). The UE then leaving tells the old AMF nothing
+    /// more.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_transfer_is_committed_once_at_the_security_mode_complete_1731() {
+    async fn a_transfer_is_committed_once_1731() {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         crate::context::amf_context_init(64, 1024, 4096);
         let _guamis = serve_only_local_guami();
@@ -51374,8 +51446,12 @@ mod tests {
         ngap.handle_security_mode_complete_nas(1, id, 55, &smc)
             .await
             .expect("handled");
-        let (_, status) =
-            next_status_1731(&mut status_rx, "TRANSFERRED at the Security Mode Complete").await;
+        assert!(
+            no_status_1731(&mut status_rx, 300).await,
+            "the registration can still fail"
+        );
+        ngap.commit_context_transfer(id, Vec::new());
+        let (_, status) = next_status_1731(&mut status_rx, "TRANSFERRED").await;
         assert_eq!(status, "TRANSFERRED");
         let body = tokio::time::timeout(Duration::from_secs(3), change_rx.recv())
             .await
@@ -51393,9 +51469,7 @@ mod tests {
             ngap.ue_auth_state.contains(id),
             "precondition: the UE is live"
         );
-        ngap.handle_security_mode_complete_nas(1, id, 55, &smc)
-            .await
-            .expect("handled");
+        ngap.commit_context_transfer(id, Vec::new());
         assert!(no_status_1731(&mut status_rx, 500).await, "once");
         assert_eq!(taken_over_1731(supi).len(), 1, "one subscription");
 
