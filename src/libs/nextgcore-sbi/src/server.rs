@@ -1423,6 +1423,10 @@ async fn convert_request(
     for (key, value) in req.headers() {
         if let Ok(v) = value.to_str() {
             http.append_header(key.to_string(), v.to_string());
+        } else if key == hyper::header::VIA {
+            // That a request was relayed is to be seen, also when the value is no text.
+            let v = String::from_utf8_lossy(value.as_bytes());
+            http.append_header(key.to_string(), v.into_owned());
         }
     }
 

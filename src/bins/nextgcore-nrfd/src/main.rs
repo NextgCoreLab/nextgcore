@@ -4058,7 +4058,8 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
     };
 
     // Who asks, for the `allowedXXX` lists.
-    let requester = RegistrantIdentity::of(request, nrf_policy()).requester(
+    let identity = RegistrantIdentity::of(request, nrf_policy());
+    let requester = identity.requester(
         param("requester-nf-instance-id").as_deref(),
         &requester_nf_type,
     );
@@ -4137,11 +4138,11 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
     nextgcore_nrfd::metrics::observe_discovery(Some(total));
     // A cut result is stored for its consumer to read the rest, on the first page alone: a
     // later page is of a search the consumer knows.
-    let search_id = (page == 1 && total > page_size)
+    let search_id = (page == 1 && total > page_size && identity.may_have_stored_searches())
         .then(|| {
             let lifetime = Duration::from_secs(policy.disc_validity_period.into());
             searches().store(
-                requester.proven_id(),
+                requester.caller.as_deref(),
                 &all_matches,
                 0..page_size,
                 lifetime,
@@ -4202,10 +4203,13 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
 /// `GET /searches/{searchId}` and `/searches/{searchId}/complete` (TS 29.510 §6.2.3.3,
 /// §6.2.3.4). A search that is not for the reader is answered like one that is not there.
 fn handle_stored_search(id: &str, part: Part, request: &SbiRequest) -> SbiResponse {
-    let named = request.http.params.get("requester-nf-instance-id");
-    let reader =
-        RegistrantIdentity::of(request, nrf_policy()).requester(named.map(String::as_str), "");
-    match searches().read(id, part, reader.proven_id(), Instant::now()) {
+    let identity = RegistrantIdentity::of(request, nrf_policy());
+    let reader = identity.requester(None, "").caller;
+    let found = identity
+        .may_have_stored_searches()
+        .then(|| searches().read(id, part, reader.as_deref(), Instant::now()))
+        .flatten();
+    match found {
         Some((body, left)) => SbiResponse::with_status(200)
             .with_header("Cache-Control", format!("max-age={}", left.as_secs()))
             .with_body(body, "application/json"),
@@ -5467,19 +5471,25 @@ struct RegistrantIdentity {
     /// #1917: the certificate identity came only through a forwarded header, so
     /// no NF type of the caller is known (see [`Self::bind_nf_type`]).
     forwarded: bool,
+    /// Whether the caller itself sent the request.
+    sender: Sender,
 }
 
 impl RegistrantIdentity {
     fn of(request: &SbiRequest, policy: &NrfPolicy) -> Self {
         let direct = direct_certificate(request, policy);
+        let cert = CallerCertificate::of(request, policy);
+        let sender = Sender::of(request, cert.as_ref());
+        // The certificate of a relayed request is the relay's.
+        let relayed = matches!(sender, Sender::Relayed { .. });
         let mut instance_ids = Vec::new();
-        if let Some(id) = extract_transport_client_nf_instance_id(request, policy) {
+        if let Some(cert) = cert.filter(|_| !relayed) {
             let source = if direct {
                 "client certificate"
             } else {
                 "forwarded client certificate"
             };
-            instance_ids.push((source, id));
+            instance_ids.push((source, cert.id));
         }
         if let Some(sub) = request
             .oauth2_subject
@@ -5498,7 +5508,9 @@ impl RegistrantIdentity {
         // #2000: on a terminator's connection the certificate is ALWAYS the
         // terminator's, so with no (believed) XFCC entry the caller has no
         // certificate NF type at all: (None, []), never (None, [the terminator's]).
-        let nf_types = if from_trusted_terminator(request, policy) {
+        let nf_types = if relayed {
+            Vec::new()
+        } else if from_trusted_terminator(request, policy) {
             forwarded_client_cert(request, policy)
                 .map(|c| c.nf_types)
                 .unwrap_or_default()
@@ -5509,6 +5521,7 @@ impl RegistrantIdentity {
             instance_ids,
             nf_types,
             forwarded,
+            sender,
         }
     }
 
@@ -5645,19 +5658,98 @@ fn subscriber_identity_required() -> bool {
     nrf_policy().require_subscriber_identity
 }
 
+/// The NF Instance ID and the NF types of the client certificate that is the caller's.
+struct CallerCertificate {
+    id: String,
+    nf_types: Vec<String>,
+    /// It is the one of the connection, not one that a terminator forwarded.
+    direct: bool,
+}
+
+impl CallerCertificate {
+    fn of(request: &SbiRequest, policy: &NrfPolicy) -> Option<Self> {
+        let id = extract_transport_client_nf_instance_id(request, policy)?;
+        let direct = !from_trusted_terminator(request, policy);
+        let nf_types = if direct {
+            request.peer_cert_nf_types.clone()
+        } else {
+            let cert = forwarded_client_cert(request, policy);
+            cert.map(|c| c.nf_types).unwrap_or_default()
+        };
+        Some(Self {
+            id,
+            nf_types,
+            direct,
+        })
+    }
+
+    fn names(&self, nf_type: &str) -> bool {
+        let names = |t: &String| t.trim().eq_ignore_ascii_case(nf_type);
+        self.nf_types.iter().any(names)
+    }
+
+    /// Whether it is the certificate of an `nf_type`: it says so, or that NF is registered
+    /// as one.
+    fn is_of(&self, nf_type: &str) -> bool {
+        self.names(nf_type)
+            || nf_manager()
+                .get(&self.id)
+                .is_some_and(|p| p.nf_type.eq_ignore_ascii_case(nf_type))
+    }
+}
+
+/// Whose request it is, by the client certificate and the `Via` header.
+///
+/// An SCP and a SEPP "shall" add themselves to `Via` "when relaying an HTTP request"
+/// (TS 29.500 Table 5.2.2.2-1). So a request with their certificate is one that they relay
+/// when it has the header, whatever is in it, and their own when it has none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Sender {
+    /// An NF, which its certificate identifies if it has one.
+    #[default]
+    Nf,
+    /// An SCP or a SEPP itself. An SCP discovers for the consumers it serves.
+    Relay { scp: bool },
+    /// Relayed: the certificate, if there is one, says nothing of the consumer.
+    Relayed { through_sepp: bool },
+}
+
+impl Sender {
+    fn of(request: &SbiRequest, cert: Option<&CallerCertificate>) -> Self {
+        let mut via = request.http.headers.iter();
+        let via = via.find(|(name, _)| name.eq_ignore_ascii_case("via"));
+        let is = |nf_type| cert.is_some_and(|c| c.is_of(nf_type));
+        let (scp, sepp) = (is("SCP"), is("SEPP"));
+        // A certificate that names no NF type cannot be told from a relay's.
+        let unknown = cert.is_none_or(|c| c.direct && c.nf_types.is_empty());
+        match via {
+            Some((_, via)) if scp || sepp || unknown => Self::Relayed {
+                through_sepp: sepp || names_a_sepp(via),
+            },
+            None if scp || sepp => Self::Relay { scp },
+            _ => Self::Nf,
+        }
+    }
+}
+
+/// Whether a `Via` value names a SEPP, `SEPP-<FQDN>` (TS 29.500 Table 5.2.2.2-2).
+fn names_a_sepp(via: &str) -> bool {
+    via.split(|c: char| c == ',' || c.is_whitespace())
+        .any(|part| {
+            part.get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case("SEPP"))
+        })
+}
+
 /// The consumer a discovery or a subscription is for.
 struct Requester {
-    id: Option<String>,
-    /// The identity is proven, or named by an SCP or a SEPP with a proven one.
-    proven: bool,
+    /// The verified identity of who asks: the consumer, or the SCP that asks for it.
+    caller: Option<String>,
+    /// The registered profile of the consumer.
     profile: Option<NfProfile>,
 }
 
 impl Requester {
-    fn proven_id(&self) -> Option<&str> {
-        self.id.as_deref().filter(|_| self.proven)
-    }
-
     /// What is known of the consumer, by its registered profile and `claims`.
     fn consumer(&self, claims: &Claims) -> Consumer {
         let registered = self.profile.as_ref().map(NfProfile::to_json);
@@ -5667,43 +5759,45 @@ impl Requester {
 
 impl RegistrantIdentity {
     /// The consumer of the request, which says it is of `nf_type` and has the ID `named`.
-    /// A proven identity of the caller counts before the ID it names. An SCP or a SEPP
-    /// that asks as another NF type asks for a consumer: then the ID it names counts.
+    /// A verified identity counts before the ID it names. An SCP that asks as another NF
+    /// type asks for a consumer: then the ID it names says which profile counts, as for a
+    /// request without a verified identity. A SEPP serves consumers of other PLMNs, so the
+    /// ID they name is not one of a profile here.
     fn requester(&self, named: Option<&str>, nf_type: &str) -> Requester {
         let named = named.map(str::trim).filter(|id| !id.is_empty());
-        let mut relay = None;
-        for (_, id) in &self.instance_ids {
-            let profile = nf_manager().get(id);
-            let asks_for_others = profile.as_ref().is_some_and(|p| {
-                ["SCP", "SEPP"]
-                    .iter()
-                    .any(|t| p.nf_type.eq_ignore_ascii_case(t))
-                    && !p.nf_type.eq_ignore_ascii_case(nf_type)
-            });
-            let requester = Requester {
-                id: Some(id.clone()),
-                proven: true,
-                profile,
+        let profile_of = |id: &str| nf_manager().get(id);
+        let is_relay = |id: &str| {
+            let relay = matches!(self.sender, Sender::Relay { .. });
+            relay
+                && self
+                    .certificate_identity()
+                    .is_some_and(|own| same_nf_instance_id(own, id))
+        };
+        // A consumer's own token counts before the certificate of who passed it on.
+        let mut ids = self.instance_ids.iter().map(|(_, id)| id);
+        if let Some(id) = ids.clone().find(|id| !is_relay(id)) {
+            return Requester {
+                caller: Some(id.clone()),
+                profile: profile_of(id),
             };
-            if !asks_for_others {
-                return requester;
-            }
-            relay.get_or_insert(requester);
         }
-        let proven = relay.is_some();
-        match named {
-            Some(id) => Requester {
-                id: Some(id.to_string()),
-                proven,
-                profile: nf_manager().get(id),
-            },
-            // The profile of the relay says nothing of the consumer.
-            None => Requester {
-                id: relay.and_then(|r| r.id),
-                proven,
-                profile: None,
-            },
-        }
+        let caller = ids.next().cloned();
+        let own = caller.as_deref().and_then(profile_of);
+        let for_itself = ["SCP", "SEPP", own.as_ref().map_or("", |p| &p.nf_type)]
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(nf_type));
+        let profile = match self.sender {
+            Sender::Relay { .. } if for_itself => own,
+            Sender::Relay { scp: false } | Sender::Relayed { through_sepp: true } => None,
+            _ => named.and_then(profile_of),
+        };
+        Requester { caller, profile }
+    }
+
+    /// Whether a search result may be kept for this caller, and read by it. The answers of
+    /// one that is relayed are for its consumer, so that one has to be verified.
+    fn may_have_stored_searches(&self) -> bool {
+        !matches!(self.sender, Sender::Relayed { .. }) || !self.instance_ids.is_empty()
     }
 
     /// #1809: the identity a new subscription is bound to. One rule for create
@@ -5829,22 +5923,16 @@ fn verify_transport_binding(
     Ok(())
 }
 
-/// Whether the certificate of `request`'s connection is an SCP's own, so that a
-/// `nfInstanceId` it does not name can still be shown by a CCA.
+/// Whether the caller's certificate `cert` is an SCP's, so that a `nfInstanceId` it does
+/// not name can still be shown by a CCA.
 ///
 /// In indirect communication the SCP sends the token request for the consumer and
 /// relays the consumer's CCA (TS 33.501 §13.3.8.1, §13.4.1.3.2); the connection
-/// then shows the SCP. That holds only for a certificate this NRF verified itself
-/// whose NFTypes contain `SCP` (TS 33.310 §6.1.3c.3), and only when this NRF
-/// verifies CCA signatures: otherwise nothing would show the consumer.
-fn relayed_by_scp(policy: &NrfPolicy, request: &SbiRequest, cca: &str) -> bool {
-    !cca.is_empty()
-        && policy.cca_verify_signature
-        && direct_certificate(request, policy)
-        && request
-            .peer_cert_nf_types
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case("SCP"))
+/// then shows the SCP. That holds only for a verified certificate whose NFTypes contain
+/// `SCP` (TS 33.310 §6.1.3c.3), and only when this NRF verifies CCA signatures: otherwise
+/// nothing would show the consumer.
+fn relayed_by_scp(policy: &NrfPolicy, cert: &CallerCertificate, cca: &str) -> bool {
+    !cca.is_empty() && policy.cca_verify_signature && cert.names("SCP")
 }
 
 /// Whether a CCA carries a numeric `exp` (mandatory, TS 33.501 §13.3.8.2).
@@ -5892,7 +5980,8 @@ impl ClientAuthentication {
 ///    policy flags, since a forged binding is never acceptable. The one
 ///    exception is an SCP's own certificate with a CCA this NRF verifies
 ///    ([`relayed_by_scp`]): the identity is then the CCA's alone, which must have
-///    an `exp`, and it is not a transport identity.
+///    an `exp`, and it is not a transport identity. A relayed request ([`Sender`])
+///    is always handled so, whatever ID it names.
 /// 2. A present CCA is always claim-checked ([`verify_cca_binding`]). Its
 ///    signature is then verified against the key [`resolve_cca_verifying_key`]
 ///    resolves — the key certified by its `x5c` chain when it carries one
@@ -5912,16 +6001,26 @@ fn authenticate_token_client(
 ) -> Result<ClientAuthentication, (&'static str, String)> {
     let mut auth = ClientAuthentication::default();
 
-    if let Some(cert_id) = extract_transport_client_nf_instance_id(request, policy) {
-        match verify_transport_binding(&cert_id, nf_instance_id) {
+    if let Some(cert) = CallerCertificate::of(request, policy) {
+        let cert_id = &cert.id;
+        let bound = match Sender::of(request, Some(&cert)) {
+            Sender::Relayed { .. } => Err((
+                "invalid_client",
+                "the request was relayed, and no Client Credentials Assertion that this NRF \
+                 verifies names its consumer (TS 33.501 §13.3.8)"
+                    .to_string(),
+            )),
+            Sender::Nf | Sender::Relay { .. } => verify_transport_binding(cert_id, nf_instance_id),
+        };
+        match bound {
             Ok(()) => {
                 // The registry's spelling (#1633): the token subject is then the
                 // same whatever case the certificate and the request used.
-                auth.identity = Some(canonical_nf_instance_id(&cert_id));
+                auth.identity = Some(canonical_nf_instance_id(cert_id));
                 auth.via_transport = true;
             }
             // The CCA is verified below and is all that shows the consumer.
-            Err(_) if relayed_by_scp(policy, request, cca) => {
+            Err(_) if relayed_by_scp(policy, &cert, cca) => {
                 if !cca_has_expiry(cca) {
                     return Err((
                         "invalid_client",
@@ -6852,6 +6951,9 @@ mod registry_change_tests;
 
 #[cfg(test)]
 mod discovery_access_tests;
+
+#[cfg(test)]
+mod via_tests;
 
 #[cfg(test)]
 mod standard_oauth2_uri_tests;

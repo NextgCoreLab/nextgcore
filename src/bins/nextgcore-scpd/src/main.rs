@@ -592,6 +592,9 @@ async fn run_event_loop_async(
 mod consumer_identity_tests;
 
 #[cfg(test)]
+mod via_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

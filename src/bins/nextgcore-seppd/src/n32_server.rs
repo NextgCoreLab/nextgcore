@@ -2171,9 +2171,9 @@ async fn forward_to_target_nf_under(
             request.http.set_header(k, v);
         }
     }
-    if let Some(via) = own_via() {
-        request.http.append_header("Via", via);
-    }
+    // Always: an NF tells by it that the request is not one of this SEPP.
+    let via = own_via().unwrap_or_else(|| "2.0 SEPP".to_string());
+    request.http.append_header("Via", via);
     let content_type = request.http.get_header("Content-Type").cloned();
     let rewritten = rec.body.as_deref().and_then(|body| {
         let writer = telescopic_writer(peer)?;
@@ -4568,6 +4568,62 @@ mod tests {
             body: None,
             message_id: String::new(),
         }
+    }
+
+    /// Each request into this PLMN has the `Via` of this SEPP, whatever the peer sent (TS
+    /// 29.500 Table 5.2.2.2-1), also when this SEPP has no FQDN of its own.
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)] // the context is process-wide
+    async fn a_request_into_this_plmn_always_has_via() {
+        let _guard = crate::context::lock_global_test_state();
+        nextgcore_sbi::security::set_sbi_profile_override(SbiProfile::Dev);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let (nf, addr) = nextgcore_sbi::test_support::sbi_server_on_free_port(
+            move |request: nextgcore_sbi::message::SbiRequest| {
+                let via = request.http.get_header("via").cloned();
+                sink.lock().unwrap().push(via.unwrap_or_default());
+                async { nextgcore_sbi::message::SbiResponse::with_status(204) }
+            },
+        )
+        .await;
+        let policy = N32fForwardPolicy::new(SbiProfile::Dev, vec![], vec![]);
+        let set_sender = |sender: Option<&str>| {
+            let context = sepp_self();
+            let mut context = context.write().unwrap();
+            std::mem::replace(&mut context.sender, sender.map(String::from))
+        };
+        let before = set_sender(None);
+        for (sender, own) in [
+            (Some("sepp.home.example"), "2.0 SEPP-sepp.home.example"),
+            (None, "2.0 SEPP"),
+        ] {
+            set_sender(sender);
+            for headers in [
+                &[][..],
+                &[("Via", "")],
+                &[("via", "  ")],
+                &[("Via", "2.0 SEPP-sepp.peer.example")],
+                &[("VIA", ",;(")],
+                &[("via", "\u{e9}\u{fffd}")],
+                &[("via", "2.0 a"), ("Via", "2.0 b"), ("VIA", "")],
+                &[("Connection", "Via"), ("Via", "2.0 a")],
+                &[("connection", "close, via, x"), ("x", "1")],
+                &[
+                    ("Proxy-Connection", "via"),
+                    ("TE", "via"),
+                    ("Trailer", "Via"),
+                ],
+            ] {
+                let rec = reconstructed(&format!("http://{addr}"), headers);
+                let (status, _, _) = forward_to_target_nf_under(1, &rec, &policy).await;
+                assert_eq!(status, 204, "{headers:?}");
+                let via = seen.lock().unwrap().pop().unwrap_or_default();
+                assert!(via.ends_with(own), "{sender:?} {headers:?}: {via:?}");
+            }
+        }
+        set_sender(before.as_deref());
+        nf.stop().await.expect("stop");
     }
 
     /// A loopback listener nobody accepts on: any dial leaves a connection in
