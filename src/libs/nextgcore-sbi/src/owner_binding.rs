@@ -321,7 +321,8 @@ pub fn check_token_holder_with(
         .peer_cert_nf_instance_id
         .as_deref()
         .filter(|id| !id.trim().is_empty())
-        .filter(|_| !is_relay_certificate(types) && !(required && types.is_empty()));
+        .filter(|_| !is_relay_certificate(types))
+        .filter(|_| !(required && types.is_empty()));
     match holder {
         Some(holder) if !same_nf_instance_id(holder, sub) => Err(BearerRefusal::InvalidToken(
             "the access token was issued to another NF instance than the one the client \
