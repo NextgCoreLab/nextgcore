@@ -307,7 +307,7 @@ impl MongoBackend {
     /// Connect to `uri`. The database is the URI's (`mongodb://host/<db>`), else
     /// `nextgcore`, the UDR's. Blocking: run it off the async runtime.
     pub fn connect(uri: &str) -> Result<Self, String> {
-        let mut options = nextgcore_dbi::parse_db_uri(uri).map_err(|e| e.to_string())?;
+        let mut options = mongodb::options::ClientOptions::parse(uri).map_err(|e| e.to_string())?;
         // An unreachable store must not hold the AMF's startup (it runs before the first
         // NG association is accepted) for the driver's 30 s default; a URI's own
         // `serverSelectionTimeoutMS` still wins.
