@@ -279,6 +279,35 @@ async fn a_modification_the_ran_refuses_is_undone_2663() {
     assert_eq!(enforced_1387(&rig.r).0, 12_000_000);
 }
 
+/// #2663, #2757: a refused change of the 5QI gives the downlink its old marking back.
+#[tokio::test]
+async fn a_refused_5qi_takes_its_marking_with_it_2663() {
+    use n4_build::pfcp_ie as ie;
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let rig = Rig::new(13).await;
+    let marking = || {
+        rig.upf.modification_bodies().iter().rev().find_map(|b| {
+            let far = pfcp_path::find_ie(b, ie::UPDATE_FAR)?;
+            let params = pfcp_path::find_ie(far, ie::UPDATE_FORWARDING_PARAMETERS)?;
+            pfcp_path::find_ie(params, ie::TRANSPORT_LEVEL_MARKING).map(<[u8]>::to_vec)
+        })
+    };
+    let resp = smf_sbi_request_handler(policy_notify_1387(
+        &rig.r,
+        serde_json::json!({ "sessRules": { "SessRule-pol-1387": {
+            "sessRuleId": "SessRule-pol-1387",
+            "authDefQos": { "5qi": 7, "arp": { "priorityLevel": 8 } },
+        }}}),
+    ))
+    .await;
+    assert_eq!(resp.status, 204);
+    until("T3591", || rig.timer().is_some()).await;
+    assert_eq!(marking(), Some(vec![10 << 2, 0xFC]), "5QI 7: AF11");
+    assert_eq!(rig.ran_sends("PDU_RES_MOD_FAIL", &REFUSAL).await.0, 200);
+    assert_eq!(enforced_1387(&rig.r), BEFORE);
+    assert_eq!(marking(), Some(vec![18 << 2, 0xFC]), "5QI 6: AF21");
+}
+
 /// #2663: a UE whose modification the NG-RAN refuses is told so with its PTI.
 #[tokio::test]
 async fn the_ue_is_told_that_its_modification_failed_2663() {
