@@ -12,6 +12,7 @@
 #                             answer to one with a method, a period and an end has them.
 #   scope       #2883 #2885 #2892  The answer has the NF set, the slice and the offset asked
 #                             for. A period from the past into the future gets 400.
+#   immediate   #2884         With immRep the answer to the subscription has the load.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. The requests are sent in the pod of the NWDAF.
@@ -19,7 +20,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="statistics prediction thresholds reporting scope"
+CASES="statistics prediction thresholds reporting scope immediate"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 BASE=http://127.0.0.1:7777
@@ -132,6 +133,22 @@ PY
     || wrong+="; the subscription gave '${got% *}', want 201 with the set, the slice and the offset"
   [[ -z "${id}" ]] || send -X DELETE "${BASE}${SUBSCRIPTIONS}/${id}" >/dev/null
   seen="the answer has the set, the slice and the offset; a mixed period is refused"
+}
+
+immediate() {
+  local got id
+  got="$(send -X POST -H 'content-type: application/json' "${BASE}${SUBSCRIPTIONS}" --data-raw \
+    '{"notificationURI":"http://127.0.0.1:9/n","eventSubscriptions":[{"event":"NF_LOAD","nfTypes":["AMF"]}],"evtReq":{"notifMethod":"PERIODIC","repPeriod":600,"immRep":true}}' \
+    | tee "${S}/immediate.txt" | python3 -c '
+import json, sys
+body, status = sys.stdin.read().rstrip("\n").rsplit("\n", 1)
+sub = json.loads(body)
+reports = [len(n.get("nfLoadLevelInfos", [])) > 0 for n in sub.get("eventNotifications", [])]
+print(status, reports, sub["subscriptionId"])' 2>/dev/null)"
+  id="${got##* }"
+  [[ "${got% *}" == "201 [True]" ]] || wrong+="; the subscription gave '${got% *}', want 201 with one report of the load"
+  [[ -z "${id}" ]] || send -X DELETE "${BASE}${SUBSCRIPTIONS}/${id}" >/dev/null
+  seen="the answer has the load of the AMF"
 }
 
 "${K[@]}" rollout status deployment/nwdaf --timeout=180s >/dev/null || die "nwdaf did not become ready"

@@ -386,17 +386,20 @@ struct Look {
 /// An event without data is not reported (G2-1), nor one that this NWDAF has no source
 /// for (G2-3): that one was declared failed in the answer to the subscription. For a
 /// threshold every reported instance is compared with every threshold (#108).
+///
+/// With `immediate` every event with data is reported, due and crossed or not (#2884).
 fn look_at(
     ctx: &NwdafContext,
     engine: &AnalyticsEngine,
     sub: &AnalyticsSubscription,
     now: u64,
+    immediate: bool,
 ) -> Look {
     let time = chrono::Utc::now();
     let mut look = Look::default();
 
     for (index, e) in sub.events.iter().enumerate() {
-        if !e.event.is_supported() || !sub.event_is_due(index, now) {
+        if !e.event.is_supported() || !(immediate || sub.event_is_due(index, now)) {
             continue;
         }
         // #2885: `offsetPeriod` is relative to this report.
@@ -423,7 +426,7 @@ fn look_at(
                     .any(|th| threshold_crossed(previous, level, *th as f64, direction));
                 levels.push((e.event, instance, level));
             }
-            if !crossed {
+            if !crossed && !immediate {
                 look.quiet.extend(levels);
                 continue;
             }
@@ -443,6 +446,22 @@ fn look_at(
         look.reported.push(index);
     }
     look
+}
+
+/// #2884: the reports for the answer to a new subscription with `immRep`, and the levels
+/// they told. They count as one report of `sub`, which is not stored yet.
+pub(crate) fn first_reports(
+    ctx: &NwdafContext,
+    sub: &mut AnalyticsSubscription,
+) -> (Vec<Value>, Vec<SeenLevel>) {
+    let now = unix_now();
+    let look = look_at(ctx, &ctx.lock_engine(), sub, now, true);
+    if !look.notifications.is_empty() {
+        sub.last_notification_time = Some(now);
+        sub.reports_sent = 1;
+        sub.event_reports = look.reported.iter().map(|i| (*i, now)).collect();
+    }
+    (look.notifications, look.told)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -636,7 +655,7 @@ async fn serve_subscription(ctx: &RwLock<NwdafContext>, sub: &AnalyticsSubscript
     // Lock order (nf-context-lock-deadlocks): context read → engine mutex.
     let look = match ctx.read() {
         Ok(guard) => {
-            let look = look_at(&guard, &guard.lock_engine(), sub, unix_now());
+            let look = look_at(&guard, &guard.lock_engine(), sub, unix_now(), false);
             guard.note_levels(sub, &look.quiet);
             look
         }
@@ -997,7 +1016,7 @@ mod tests {
         engine: &AnalyticsEngine,
         sub: &AnalyticsSubscription,
     ) -> Vec<Value> {
-        let look = look_at(ctx, engine, sub, unix_now());
+        let look = look_at(ctx, engine, sub, unix_now(), false);
         ctx.note_levels(sub, &look.quiet);
         ctx.note_levels(sub, &look.told);
         look.notifications
