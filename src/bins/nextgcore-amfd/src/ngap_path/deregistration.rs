@@ -1,0 +1,186 @@
+//! The end of a registration at the other NFs, whichever way the UE is deregistered, and the
+//! network-initiated deregistration of a UE in CM-IDLE (TS 23.502 §4.2.2.3).
+
+use super::*;
+
+/// A UE to deregister that was in CM-IDLE when that was asked for.
+pub(super) struct HeldDeregistration {
+    ue: u64,
+    reregistration_required: bool,
+    gmm_cause: Option<GmmCause>,
+    /// The UE is paged, and has not come back since.
+    paged: bool,
+}
+
+/// What to do now for a [`HeldDeregistration`].
+enum Next {
+    Wait,
+    Page(Box<AmfUe>),
+    /// The page was not answered, or the UE cannot be paged.
+    Unreachable,
+    Send,
+}
+
+impl NgapServer {
+    /// End the registration of a UE this AMF deregisters, for whatever reason: at the UDM,
+    /// the PCF, the NSACF and the AUSF, for the subscribers of events, and here. Not its PDU
+    /// sessions and its NG connection, which each caller releases in its own way.
+    ///
+    /// For a UE that another AMF serves it is [`Self::deregistered_ue_cleanup`] alone: what
+    /// is at the UDM belongs to that AMF.
+    pub(super) fn end_registration(&mut self, amf_ue_ngap_id: u64) {
+        self.remove_unsecured_authentication_result(amf_ue_ngap_id);
+        if self.purge_at_udm(amf_ue_ngap_id).is_none() {
+            // It did not get as far as the UDM.
+            self.remove_authentication_result(amf_ue_ngap_id);
+        }
+        self.deregistered_ue_cleanup(amf_ue_ngap_id);
+    }
+
+    /// Purge the UE (TS 23.502 §4.5.3): end its SDM subscription, its registration at the UDM
+    /// and its authentication result. `None` when this record has not registered at the UDM.
+    /// Otherwise, whether it was the last one of the subscriber here: another one keeps the
+    /// registration and the result, which are the subscriber's
+    /// ([`crate::ue_store::UeStore::end_udm_registration`]). Nothing here is awaited: the
+    /// loss of one association can end many UEs at once.
+    pub(super) fn purge_at_udm(&mut self, amf_ue_ngap_id: u64) -> Option<bool> {
+        let (state, last) = self.ue_auth_state.end_udm_registration(amf_ue_ngap_id)?;
+        let supi = state.amf_ue.supi.clone()?;
+        let priority = state.sbi_priority();
+        if let Some(subscription) = state.sdm_subscription_id {
+            let udm = state.sdm_subscription_udm.or_else(|| self.pinned_udm());
+            let supi = supi.clone();
+            // As many at once as purges, together with them.
+            let permits = Arc::clone(&self.udm_purge_permits);
+            tokio::spawn(with_priority(priority, async move {
+                let _permit = permits.acquire_owned().await;
+                let (host, port) = udm_or_selected(udm).await;
+                if let Err(e) =
+                    crate::sbi_path::call_udm_sdm_unsubscribe(&host, port, &supi, &subscription)
+                        .await
+                {
+                    log::warn!("[{supi}] Nudm_SDM_Unsubscribe({subscription}) failed: {e}");
+                }
+            }));
+        }
+        if last {
+            self.remove_authentication_result(amf_ue_ngap_id);
+            self.spawn_udm_purge(supi, registered_uecm_guami(&state.amf_ue), priority);
+        }
+        Some(last)
+    }
+
+    /// Deregister a UE that cannot be reached, unless another AMF of the set has taken it
+    /// over (#1185): its sessions and policy associations are then not this AMF's to release.
+    pub(super) async fn deregister_unreachable_ue(&mut self, amf_ue_ngap_id: u64) {
+        self.ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| s.reachability = None);
+        if !self.check_owner_before(
+            amf_ue_ngap_id,
+            ue_context_takeover::AfterOwnerCheck::ImplicitDeregistration,
+        ) {
+            self.implicit_deregistration(amf_ue_ngap_id).await;
+        }
+    }
+
+    /// Hold a deregistration until the UE, which is in CM-IDLE, has answered a page
+    /// (TS 23.502 §4.2.2.3.3 step 2).
+    pub(super) fn hold_deregistration(
+        &mut self,
+        amf_ue_ngap_id: u64,
+        reregistration_required: bool,
+        gmm_cause: Option<GmmCause>,
+    ) {
+        let paged = self
+            .held_deregistrations
+            .iter()
+            .position(|held| held.ue == amf_ue_ngap_id)
+            .is_some_and(|at| self.held_deregistrations.swap_remove(at).paged);
+        self.held_deregistrations.push(HeldDeregistration {
+            ue: amf_ue_ngap_id,
+            reregistration_required,
+            gmm_cause,
+            paged,
+        });
+    }
+
+    pub(super) fn deregistration_is_held(&self, amf_ue_ngap_id: u64) -> bool {
+        self.held_deregistrations
+            .iter()
+            .any(|held| self.ue_id_now(held.ue) == amf_ue_ngap_id)
+    }
+
+    /// Go on with the deregistrations that wait for their UE.
+    pub(super) async fn process_held_deregistrations(&mut self) {
+        for mut held in std::mem::take(&mut self.held_deregistrations) {
+            held.ue = self.ue_id_now(held.ue);
+            let ue = held.ue;
+            let Some(next) = self.next_for_deregistration(&mut held) else {
+                log::info!("UE {ue}: gone before its deregistration");
+                continue;
+            };
+            match next {
+                Next::Wait => {}
+                Next::Page(amf_ue) => {
+                    log::info!("UE {ue}: CM-IDLE, paged to be deregistered");
+                    let _ = crate::namf_handler::page_idle_ue_and_watch(&amf_ue);
+                    held.paged = true;
+                }
+                Next::Unreachable => {
+                    log::info!("UE {ue}: not reached for its deregistration, deregistered here");
+                    self.deregister_unreachable_ue(ue).await;
+                    continue;
+                }
+                Next::Send => {
+                    let sent = self
+                        .send_network_initiated_deregistration(
+                            ue,
+                            held.reregistration_required,
+                            held.gmm_cause,
+                        )
+                        .await;
+                    if let Err(e) = sent {
+                        log::warn!("Network-initiated deregistration for UE {ue} failed: {e}");
+                    }
+                    continue;
+                }
+            }
+            self.held_deregistrations.push(held);
+        }
+    }
+
+    fn next_for_deregistration(&self, held: &mut HeldDeregistration) -> Option<Next> {
+        let ue = held.ue;
+        let idle = self.ue_auth_state.with_mut(ue, |s| s.is_cm_idle())?;
+        if idle {
+            let s = self.ue_auth_state.get(ue)?;
+            let page_runs = crate::context::amf_self()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .paging_find(ue)
+                .is_some();
+            return Some(match (held.paged, page_runs) {
+                (true, true) => Next::Wait,
+                (true, false) => Next::Unreachable,
+                // The network pages no UE whose mobile reachable timer has expired
+                // (TS 24.501 §5.3.7).
+                _ if s.mobile_reachable_expired => Next::Unreachable,
+                _ => Next::Page(Box::new(s.amf_ue.clone())),
+            });
+        }
+        // It is back. The procedure that brought it back is completed first. If the
+        // connection ends before that, the UE is paged again.
+        held.paged = false;
+        let ready = !self.handover_runs(ue)
+            && !self.smf_joins.values().any(|j| j.amf_ue_ngap_id == ue)
+            && self.ue_auth_state.with_mut(ue, |s| {
+                s.registered
+                    && s.retx.is_none()
+                    && s.procedure.step.is_none()
+                    && !s.waits_for_udm_purge
+                    && (!s.initial_context_setup_request_sent
+                        || s.initial_context_setup_response_received)
+            })?;
+        Some(if ready { Next::Send } else { Next::Wait })
+    }
+}
