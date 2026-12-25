@@ -28,7 +28,7 @@ mod association;
 pub use crate::association::{
     stats::AssociationStats,
     stream::{ReliabilityType, Stream, StreamEvent, StreamId, StreamState},
-    Association, AssociationError, Event,
+    Association, AssociationError, Event, Waiting,
 };
 
 pub(crate) mod chunk;

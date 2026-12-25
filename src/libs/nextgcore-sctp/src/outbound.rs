@@ -8,18 +8,15 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-/// The most octets that wait for one association, [`OVERHEAD`] for each message included.
-pub(crate) const MAX_WAITING: usize = 4 << 20;
+use crate::{MAX_WAIT, MAX_WAITING};
+
 /// What one waiting message costs besides its octets.
 const OVERHEAD: usize = 64;
-/// How long the first message waits before the peer is given up.
-pub(crate) const MAX_WAIT: Duration = Duration::from_secs(30);
 
 /// The socket of one association.
 pub(crate) trait Wire {
@@ -123,6 +120,7 @@ impl Outbound {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use std::time::Duration;
 
     /// A socket with room for `room` messages.
     #[derive(Default)]

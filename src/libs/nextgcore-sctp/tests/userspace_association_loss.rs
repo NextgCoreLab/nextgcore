@@ -642,3 +642,121 @@ async fn settings_that_cannot_work_are_refused() {
     }
     ok.check().expect("the defaults");
 }
+
+impl Client {
+    /// The messages that can be read from stream 0.
+    fn read(&mut self) -> Vec<Vec<u8>> {
+        while self.association.accept_stream().is_some() {}
+        let Ok(mut stream) = self.association.stream(0) else {
+            return vec![];
+        };
+        std::iter::from_fn(|| {
+            let chunks = stream.read().ok()??;
+            let mut message = vec![0; chunks.len()];
+            chunks.read(&mut message).ok()?;
+            Some(message)
+        })
+        .collect()
+    }
+}
+
+/// Messages of 1000 octets with their number, to association 1. How many were taken.
+async fn send_numbered(server: &mut Server, client: &mut Client, most: u32) -> u32 {
+    let addr = server.server.local_addr();
+    for n in 0..most {
+        let mut message = vec![0; 1000];
+        message[..4].copy_from_slice(&n.to_be_bytes());
+        if server.server.send(1, 0, &message).await.is_err() {
+            return n;
+        }
+        if n % 20 == 0 {
+            client.pump(addr).await;
+            let _ = server.server.poll().await;
+        }
+    }
+    most
+}
+
+/// What waits for one association has a limit, the same as with the kernel backend. The
+/// association over it ends with an ABORT and is reported once, and the others go on.
+#[tokio::test]
+async fn what_waits_for_a_peer_has_a_limit() {
+    let mut server = Server::start_with(SctpServerConfig::default()).await;
+    let addr = server.server.local_addr();
+    let mut client = Client::connect(&mut server).await;
+    let mut other = Client::connect(&mut server).await;
+    server.events();
+
+    let taken = send_numbered(&mut server, &mut client, 20_000).await;
+    assert!((2_000..8_000).contains(&taken), "{taken} messages");
+    let closed = server.closed();
+    assert_eq!(closed.len(), 1, "{closed:?}");
+    assert_eq!(closed[0].0, 1);
+    assert!(closed[0].1.contains("does not take"), "{closed:?}");
+    server.assert_holds(1);
+    assert_eq!(server.server.refusals().not_reading, 1);
+    assert!(server.server.send(1, 0, b"more").await.is_err());
+    for _ in 0..50 {
+        client.pump(addr).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(client.association.is_closed(), "it got the ABORT");
+
+    server.server.send(2, 0, b"downlink").await.unwrap();
+    let mut read = vec![];
+    for _ in 0..100 {
+        turn(&mut server, &mut [&mut other]).await;
+        read.extend(other.read());
+    }
+    assert_eq!(read, [b"downlink"]);
+    assert!(server.closed().is_empty(), "once");
+}
+
+/// A peer that takes nothing of what waits is given up in time, although it answers. One that
+/// reads now and then is not, and loses nothing.
+#[tokio::test]
+async fn a_peer_that_takes_nothing_is_given_up() {
+    const WAIT: Duration = Duration::from_millis(600);
+    for reads in [true, false] {
+        let mut server = Server::start().await;
+        server.server.give_up_waiting_after(WAIT);
+        let mut client = Client::connect(&mut server).await;
+        server.events();
+        // Nothing waits: no limit.
+        let idle = Instant::now();
+        while idle.elapsed() < WAIT * 2 {
+            turn(&mut server, &mut [&mut client]).await;
+        }
+        let sent = send_numbered(&mut server, &mut client, 2_500).await;
+        assert_eq!(sent, 2_500);
+
+        let started = Instant::now();
+        let (mut read, mut last_read) = (vec![], Instant::now());
+        while started.elapsed() < WAIT * 5 && server.server.num_associations() > 0 {
+            turn(&mut server, &mut [&mut client]).await;
+            if reads && last_read.elapsed() > WAIT / 2 {
+                read.extend(client.read());
+                last_read = Instant::now();
+            }
+        }
+        if !reads {
+            assert!(started.elapsed() >= WAIT / 2, "{:?}", started.elapsed());
+            let closed = server.closed();
+            assert_eq!(closed.len(), 1);
+            assert!(closed[0].1.contains("does not take"), "{closed:?}");
+            assert_eq!(server.server.refusals().not_reading, 1);
+            continue;
+        }
+        while read.len() < 2_500 {
+            assert!(started.elapsed() < WAIT * 20, "{} read", read.len());
+            turn(&mut server, &mut [&mut client]).await;
+            read.extend(client.read());
+        }
+        let numbers = read
+            .iter()
+            .map(|m| u32::from_be_bytes(m[..4].try_into().unwrap()));
+        assert!(numbers.eq(0..2_500), "all, in order");
+        server.assert_holds(1);
+        assert_eq!(server.server.refusals().not_reading, 0);
+    }
+}

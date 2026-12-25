@@ -227,6 +227,23 @@ pub enum ServerEvent {
 struct ManagedAssociation {
     association: Association,
     remote_addr: SocketAddr,
+    /// While something waits to be sent: [`sctp_proto::Waiting::taken`], and since when it
+    /// is that number.
+    waits: Option<(u64, Instant)>,
+}
+
+impl ManagedAssociation {
+    /// Whether something waits to be sent, and none of it was taken for `most`.
+    fn is_stuck(&mut self, now: Instant, most: Duration) -> bool {
+        let waiting = self.association.waiting();
+        self.waits = match self.waits {
+            _ if waiting.octets == 0 => None,
+            Some((taken, since)) if taken == waiting.taken => Some((taken, since)),
+            _ => Some((waiting.taken, now)),
+        };
+        self.waits
+            .is_some_and(|(_, since)| now.saturating_duration_since(since) >= most)
+    }
 }
 
 /// What the server has turned away so far.
@@ -239,8 +256,7 @@ pub struct Refusals {
     /// Associations ended because the data received filled its store and none of it could be
     /// read before more arrived.
     pub out_of_room: u64,
-    /// Associations of the kernel backend ended because the peer did not take what it was
-    /// sent (#2675).
+    /// Associations ended because the peer did not take what it was sent (#2675).
     pub not_reading: u64,
 }
 
@@ -284,6 +300,8 @@ pub struct SctpServer {
     ootb_limiter: crate::ootb::OotbLimiter,
     init_limiter: crate::ootb::InitLimiter,
     out_of_room: u64,
+    not_reading: u64,
+    max_wait: Duration,
     /// Datagrams are read into this and handled from a copy of their own length.
     recv_buf: Vec<u8>,
 }
@@ -348,6 +366,8 @@ impl SctpServer {
             ),
             init_limiter: crate::ootb::InitLimiter::new(Instant::now()),
             out_of_room: 0,
+            not_reading: 0,
+            max_wait: crate::MAX_WAIT,
             recv_buf: vec![0; LONGEST_DATAGRAM],
         })
     }
@@ -379,7 +399,7 @@ impl SctpServer {
             handshakes: self.endpoint.num_refused(),
             inits: self.init_limiter.dropped,
             out_of_room: self.out_of_room,
-            not_reading: 0,
+            not_reading: self.not_reading,
         }
     }
 
@@ -388,6 +408,12 @@ impl SctpServer {
     #[doc(hidden)]
     pub fn number_associations_from(&mut self, first: u64) {
         self.next_association_id = first;
+    }
+
+    /// Give up a peer that takes nothing of what waits for it after `wait`. For tests.
+    #[doc(hidden)]
+    pub fn give_up_waiting_after(&mut self, wait: Duration) {
+        self.max_wait = wait;
     }
 
     /// Set event sender for receiving server events
@@ -610,6 +636,7 @@ impl SctpServer {
         let managed = ManagedAssociation {
             association,
             remote_addr,
+            waits: None,
         };
 
         self.associations.insert(handle, managed);
@@ -663,6 +690,7 @@ impl SctpServer {
         }
         if let Some(association_id) = self.release_if_ended(handle) {
             self.out_of_room += u64::from(lost == Some(AssociationError::OutOfRoom));
+            self.not_reading += u64::from(lost == Some(AssociationError::NotReading));
             let reason = lost.map_or_else(|| "closed".to_string(), |r| r.to_string());
             warn!("SCTP association {association_id} lost: {reason}");
             self.emit(ServerEvent::AssociationClosed {
@@ -765,7 +793,8 @@ impl SctpServer {
         }
     }
 
-    /// Run the timers that are due, for all associations, and send what there is to send.
+    /// Run the timers that are due, for all associations, give up the peers that take nothing
+    /// of what waits for them, and send what there is to send.
     async fn process_timeouts(&mut self) {
         let now = Instant::now();
         let due: Vec<AssociationHandle> = self
@@ -781,7 +810,24 @@ impl SctpServer {
             }
             self.service(handle, now);
         }
+        let max_wait = self.max_wait;
+        let stuck: Vec<AssociationHandle> = self
+            .associations
+            .iter_mut()
+            .filter_map(|(handle, managed)| managed.is_stuck(now, max_wait).then_some(*handle))
+            .collect();
+        for handle in stuck {
+            self.give_up(handle, now);
+        }
         self.flush().await;
+    }
+
+    /// End the association with an ABORT: its peer does not take what it is sent.
+    fn give_up(&mut self, handle: AssociationHandle, now: Instant) {
+        if let Some(managed) = self.associations.get_mut(&handle) {
+            managed.association.give_up();
+        }
+        self.service(handle, now);
     }
 
     /// Send every waiting packet. One the socket refuses, for example because there is no
@@ -832,7 +878,8 @@ impl SctpServer {
     }
 
     /// Send data to a specific association with an explicit PPID, which goes on
-    /// the wire verbatim (#467).
+    /// the wire verbatim (#467). What the peer has no room for waits here. When that gets too
+    /// much the association ends, which is reported as every other end.
     pub async fn send_with_ppid(
         &mut self,
         association_id: u64,
@@ -846,6 +893,12 @@ impl SctpServer {
             .ok_or(ServerError::AssociationNotFound(association_id))?;
 
         if let Some(managed) = self.associations.get_mut(&handle) {
+            if managed.association.waiting().octets + data.len() > crate::MAX_WAITING {
+                self.give_up(handle, Instant::now());
+                self.flush().await;
+                let why = AssociationError::NotReading.to_string();
+                return Err(ServerError::SendError(why));
+            }
             let ppi = PayloadProtocolIdentifier::from(ppid);
 
             // Try to get an existing stream first, fall back to opening a new one

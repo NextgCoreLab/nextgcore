@@ -123,3 +123,9 @@ by `an_accepted_association_has_what_the_cookie_says`.
   chose by how this side sends on it. A message that can be read because of it is announced.
 
 `src/receive_limit_test.rs` has the tests; one measures what a stored chunk takes.
+
+## Seventh patch: what waits to be sent
+
+`Association::waiting()` tells the owner how much waits to be sent for the first time, and whether
+that moves. `Association::give_up()` ends the association with an ABORT, "Out of Resource", and
+`AssociationError::NotReading`. The crate itself sets no limit.

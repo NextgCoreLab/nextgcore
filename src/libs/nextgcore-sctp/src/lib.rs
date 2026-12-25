@@ -50,6 +50,14 @@ pub use kernel_server::{Admission, KernelSctpServer, Refusal};
 #[cfg(any(test, all(feature = "kernel", feature = "sctp-proto")))]
 mod outbound;
 
+/// The most octets that wait in either server for one association, what each message or chunk
+/// costs besides its data included.
+#[cfg(any(test, feature = "sctp-proto"))]
+pub(crate) const MAX_WAITING: usize = 4 << 20;
+/// How long nothing of that is taken before the peer is given up.
+#[cfg(any(test, feature = "sctp-proto"))]
+pub(crate) const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// #1142: the answer to an out-of-the-blue packet (RFC 9260 §8.4).
 pub mod ootb;
 
