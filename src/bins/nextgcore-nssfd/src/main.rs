@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
-use nextgcore_sbi::oauth::{JwksCache, OAuth2Client};
+use nextgcore_sbi::oauth::{JwksCache, OAuth2Client, TokenPlmns};
 use nextgcore_sbi::server::{
     send_method_not_allowed, SbiServer, SbiServerConfig as NextgcoreSbiServerConfig,
 };
@@ -230,10 +230,21 @@ static OAUTH2_CLIENT_TEST_OVERRIDE: std::sync::RwLock<Option<Arc<OAuth2Client>>>
 /// Without one it is the process-wide pooled client. Only for discovered or
 /// configured peers: a notification to a callback URI carries no token and does
 /// not come through here.
-async fn peer_client(host: &str, port: u16, target: NfType) -> Arc<SbiClient> {
+///
+/// `plmns` are the PLMNs of the request when the peer is in another PLMN: they go into the
+/// token request (TS 29.510 Table 6.3.5.2.2-1).
+async fn peer_client(
+    host: &str,
+    port: u16,
+    target: NfType,
+    plmns: Option<TokenPlmns>,
+) -> Arc<SbiClient> {
     let ctx = nextgcore_sbi::context::global_context();
     match oauth2_client() {
-        Some(oauth2) => ctx.get_tokened_client(host, port, target, oauth2).await,
+        Some(oauth2) => {
+            ctx.get_tokened_client_in(host, port, target, oauth2, plmns)
+                .await
+        }
         None => ctx.get_client(host, port).await,
     }
 }

@@ -23,7 +23,7 @@ use crate::conn_limits::ConnectionLimits;
 use crate::constants::custom_header;
 use crate::error::{SbiError, SbiResult};
 use crate::message::{SbiRequest, SbiResponse, TlsExporterSecret};
-use crate::oauth::OAuth2Client;
+use crate::oauth::{OAuth2Client, TokenConsumer, TokenPlmns};
 use crate::overload::{OverloadRegistry, SendDecision, ShedPolicy};
 use crate::revocation::{Crls, Revocation};
 use crate::throttle::{producer_key, status_throttle, Outcome};
@@ -438,6 +438,8 @@ pub struct SbiClient {
     oauth2: Option<Arc<OAuth2Client>>,
     /// Target NF type for OAuth2 scope resolution
     target_nf_type: Option<NfType>,
+    /// The PLMNs its tokens are for, when the producer is in another PLMN
+    token_plmns: Option<TokenPlmns>,
     /// This NF's own type, used to stamp `User-Agent` on outbound requests
     /// (sbi-03). `None` (default) preserves the prior no-header behaviour.
     client_nf_type: Option<NfType>,
@@ -560,6 +562,7 @@ impl SbiClient {
             next_slot: Arc::new(AtomicUsize::new(0)),
             oauth2: None,
             target_nf_type: None,
+            token_plmns: None,
             client_nf_type: None,
             client_nf_id: None,
             retry: RetryPolicy::default(),
@@ -680,6 +683,32 @@ impl SbiClient {
         self.oauth2 = Some(oauth2);
         self.target_nf_type = Some(target_nf_type);
         self
+    }
+
+    /// The producer is in another PLMN: the tokens of [`Self::with_oauth2`] are requested
+    /// for these PLMNs. `None` is a producer of the own PLMN.
+    pub fn with_token_plmns(mut self, plmns: Option<TokenPlmns>) -> Self {
+        self.token_plmns = plmns;
+        self
+    }
+
+    /// This NF as the consumer that `oauth2` asks a token for.
+    fn token_consumer(&self, oauth2: &OAuth2Client) -> TokenConsumer {
+        oauth2.self_consumer().with_plmns(self.token_plmns.clone())
+    }
+
+    /// The `Authorization` header of a request with `scope` to a `target` producer.
+    async fn bearer(
+        &self,
+        oauth2: &OAuth2Client,
+        target: NfType,
+        scope: &str,
+    ) -> SbiResult<String> {
+        let consumer = self.token_consumer(oauth2);
+        let token = oauth2
+            .get_token_on_behalf_of(&consumer, target, scope)
+            .await?;
+        Ok(format!("Bearer {token}"))
     }
 
     /// Set this NF's own identity for the outbound `User-Agent` header (sbi-03).
@@ -1059,7 +1088,7 @@ impl SbiClient {
             .then(|| self.oauth2_for(&request.header.uri, crate::nrf_tls::nrf_oauth2_client()))
             .flatten()
         {
-            if let Ok(header) = oauth2.authorization_header(target, &scope).await {
+            if let Ok(header) = self.bearer(&oauth2, target, &scope).await {
                 resend = Some((oauth2, target, request.clone(), header.clone()));
                 request.http.set_header("Authorization", header);
             }
@@ -1117,7 +1146,7 @@ impl SbiClient {
         );
         let rejected = header.strip_prefix("Bearer ").unwrap_or(&header);
         oauth2
-            .invalidate_token_if(&oauth2.self_consumer(), target, &scope, rejected)
+            .invalidate_token_if(&self.token_consumer(&oauth2), target, &scope, rejected)
             .await;
         let request_of_resend = resend.clone();
         let response = Box::pin(self.send_with_overload_reaction(resend)).await?;
@@ -1566,7 +1595,7 @@ impl SbiClient {
                 // Derive scope from the request URI service name
                 let scope = request_access_scope(request);
                 if !scope.is_empty() {
-                    match oauth2.authorization_header(*target_nf_type, &scope).await {
+                    match self.bearer(oauth2, *target_nf_type, &scope).await {
                         Ok(auth_value) => {
                             request.http.set_header("Authorization", auth_value);
                         }

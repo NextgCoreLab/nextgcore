@@ -1837,6 +1837,8 @@ mod tests {
                 target_nf_type: NfType::Udm,
                 scope: "nudm-sdm".to_string(),
                 target_nf_instance_id: None,
+                requester_plmn: None,
+                target_plmn: None,
                 cca: None,
             });
         let json = serde_json::to_string(&problem).unwrap();
