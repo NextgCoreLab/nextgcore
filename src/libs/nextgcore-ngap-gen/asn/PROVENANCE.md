@@ -19,3 +19,17 @@ take the ASN.1 from the `PL` paragraphs of the `.docx`, not from the flattened
 `.txt`. In the `.txt`, wrapped comment tails survive as bare identifiers, and the
 compiler's `parse_object_set` then loops forever. Record the source document, its
 version and the extraction command here when you do.
+
+# ngap-18-broadcast-transport.asn provenance
+
+| field | value |
+|---|---|
+| specification | 3GPP TS 38.413 (NGAP), V19.3.0, module `NGAP-IEs` |
+| content | `BroadcastTransportFailureTransfer`, `BroadcastTransportRequestTransfer`, `BroadcastTransportResponseTransfer` and their extension sets |
+
+Release 18 added these transfers, so the Release 17 module does not have them.
+They are the content of N2 containers between an NG-RAN node and the MB-SMF, not
+IEs of a message this codec decodes. They were copied by hand from the text of the
+specification; the comments are not kept. The module name is ours: the file
+imports what it uses from `ngap-17.9.asn`, which stays unchanged. Delete this file
+when the full module moves to Release 18 or later.

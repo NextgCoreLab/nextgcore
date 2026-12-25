@@ -239,13 +239,7 @@ fn context_create_request(
     notify_base: &str,
     notify_token: &str,
 ) -> Option<nextgcore_sbi::message::SbiRequest> {
-    let transfer = match crate::n2_mbs_transfer::setup_or_mod_request_transfer(&leg.qos_flows) {
-        Ok(t) => t,
-        Err(e) => {
-            log::warn!("MBS: no ContextCreate: the N2 MBS SM container could not be built: {e}");
-            return None;
-        }
-    };
+    let part = setup_or_mod_request_part(&leg.qos_flows)?;
     let body = json!({
         "mbsSessionId": mbs_session_id_json(tmgi),
         "mbsServiceArea": leg.mbs_service_area,
@@ -259,16 +253,96 @@ fn context_create_request(
     match nextgcore_sbi::message::SbiRequest::post("/namf-mbs-bc/v1/mbs-contexts")
         .with_json_body(&body)
     {
-        Ok(r) => Some(r.with_part(nextgcore_sbi::message::SbiPart::with_content(
-            N2_CONTENT_ID,
-            nextgcore_sbi::constants::content_type::APPLICATION_NGAP,
-            bytes::Bytes::from(transfer),
-        ))),
+        Ok(r) => Some(r.with_part(part)),
         Err(e) => {
             log::warn!("MBS: ContextCreate body build failed: {e}");
             None
         }
     }
+}
+
+/// The MBS Session Setup or Modification Request Transfer for `flows`, as the
+/// binary part [`N2_CONTENT_ID`].
+fn setup_or_mod_request_part(
+    flows: &[crate::service_info::MbsQosFlow],
+) -> Option<nextgcore_sbi::message::SbiPart> {
+    match crate::n2_mbs_transfer::setup_or_mod_request_transfer(flows) {
+        Ok(transfer) => Some(nextgcore_sbi::message::SbiPart::with_content(
+            N2_CONTENT_ID,
+            nextgcore_sbi::constants::content_type::APPLICATION_NGAP,
+            bytes::Bytes::from(transfer),
+        )),
+        Err(e) => {
+            log::warn!("MBS: the N2 MBS SM container could not be built: {e}");
+            None
+        }
+    }
+}
+
+/// `POST /namf-mbs-bc/v1/mbs-contexts/{mbsContextRef}/update` — Namf_MBSBroadcast
+/// ContextUpdate (TS 29.518 §5.6.2.3) that starts the session at the NG-RAN nodes
+/// `ran_ids` only (TS 23.527 §8.3.2.3 step 6). Returns whether the AMF has
+/// decided on it; `false` is worth another attempt.
+pub async fn context_update(
+    context: &crate::context::AmfMbsContext,
+    flows: &[crate::service_info::MbsQosFlow],
+    ran_ids: &[Value],
+) -> bool {
+    let Some(part) = setup_or_mod_request_part(flows) else {
+        return true;
+    };
+    let path = format!(
+        "/namf-mbs-bc/v1/mbs-contexts/{}/update",
+        nextgcore_sbi::uri_encode::encode_query_value(&context.context_ref)
+    );
+    let body = json!({
+        "n2MbsSmInfo": {
+            "ngapIeType": "MBS_SES_REQ",
+            "ngapData": { "contentId": N2_CONTENT_ID },
+        },
+        "ranIdList": ran_ids,
+    });
+    let request = match nextgcore_sbi::message::SbiRequest::post(path).with_json_body(&body) {
+        Ok(r) => r.with_part(part),
+        Err(e) => {
+            log::warn!("MBS: ContextUpdate body build failed: {e}");
+            return true;
+        }
+    };
+    let client = crate::attach_oauth2(
+        SbiClient::new(
+            nextgcore_sbi::security::sbi_peer_client_config(&context.host, context.port)
+                .with_connect_timeout(Duration::from_secs(2))
+                .with_request_timeout(Duration::from_secs(3)),
+        ),
+        nextgcore_sbi::types::NfType::Amf,
+    );
+    let outcome = match client.send_request(request).await {
+        Ok(r) if (200..300).contains(&r.status) => {
+            log::info!(
+                "MBS: AMF {}:{} MBS context {} is started at {} NG-RAN node(s)",
+                context.host,
+                context.port,
+                context.context_ref,
+                ran_ids.len()
+            );
+            return true;
+        }
+        Ok(r) if r.status < 500 && r.status != 429 => Ok(r.status),
+        Ok(r) => Err(format!("status {}", r.status)),
+        Err(e) => Err(e.to_string()),
+    };
+    log::warn!(
+        "MBS: Namf_MBSBroadcast ContextUpdate of {} at {}:{} failed: {}",
+        context.context_ref,
+        context.host,
+        context.port,
+        match &outcome {
+            Ok(status) => format!("refused with status {status}"),
+            Err(e) => e.clone(),
+        }
+    );
+    outcome.is_ok()
 }
 
 /// How one Namf_MBSBroadcast ContextDelete ended (#1758).

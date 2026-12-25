@@ -1220,6 +1220,23 @@ impl MbSmfContext {
         !dropped_records.is_empty()
     }
 
+    /// The recorded AMF context whose notifications come with `token`, and the
+    /// session that holds it.
+    pub fn amf_context_by_token(&self, token: &str) -> Option<(u64, AmfMbsContext)> {
+        let map = self.amf_contexts.lock().ok()?;
+        // #1930: the record may carry another token of the same context.
+        let key = self
+            .amf_notify_tokens
+            .lock()
+            .ok()?
+            .get(token)
+            .and_then(|v| v.context.clone())?;
+        map.iter().find_map(|(id, list)| {
+            let context = list.iter().find(|c| context_key(c) == key)?;
+            Some((*id, context.clone()))
+        })
+    }
+
     /// #1758: record an AMF MBS context for session `id`, only while the session
     /// exists. Holding `session_list` across the insert serialises it with
     /// [`Self::session_remove`]: either the release that removes the session then
