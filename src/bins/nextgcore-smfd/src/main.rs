@@ -81,8 +81,8 @@ mod timer;
 mod transport_marking; // #2757: the DSCP of a QoS flow, from its 5QI and ARP (TS 29.244 §5.4.13)
 mod udm; // #79: Nudm_UECM_Registration + Nudm_SDM_Get sm-data
 mod ue_reachability; // #1707: UE unreachable after paging (TS 23.502 §4.2.3.3 steps 3a, 3c)
-mod up_path;
-mod up_security; // #2666: the User Plane Security Enforcement information // #994: PFCP Node Report, user plane path failure and recovery
+mod up_path; // #994: PFCP Node Report, user plane path failure and recovery
+mod up_security; // #2666: the User Plane Security Enforcement information
 
 use context::{smf_context_final, smf_context_init, smf_self};
 use smf_sm::SmfFsm;
@@ -7980,7 +7980,10 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
     });
     let pti = hdr.pti;
     if let Some(rate) = policy::modification_integrity_rate(n1_sm_msg) {
-        up_security::note_max_rate(sm_context_ref, rate);
+        if !up_security::note_max_rate(sm_context_ref, rate) {
+            // Ignored, as a request that meets a release is.
+            return SbiResponse::with_status(204);
+        }
     }
     log::info!(
         "SM Context Update (UE modification): PSI={psi}, PTI={pti}, msg=0x{:02x}",

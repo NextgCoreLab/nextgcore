@@ -191,19 +191,33 @@ pub async fn for_moved(
 }
 
 /// Record the maximum rates the UE has told in a modification request (TS 24.501 §6.4.2.2,
-/// for a session that came from EPS). The next setup transfer carries them.
-pub fn note_max_rate(sm_context_ref: &str, max_rate: (u8, u8)) {
-    let ctx = context::smf_self();
-    let Ok(ctx) = ctx.read() else { return };
-    let Ok(mut bindings) = ctx.policy_bindings.write() else {
-        return;
+/// for a session that came from EPS). The next setup transfer carries them. When the UE has
+/// no integrity protection and the session requires it, the session is released, as an
+/// establishment is refused; `false` then.
+pub fn note_max_rate(sm_context_ref: &str, max_rate: (u8, u8)) -> bool {
+    let Some(binding) = crate::lookup_policy_binding(sm_context_ref) else {
+        return true;
     };
-    if let Some(e) = bindings
-        .get_mut(sm_context_ref)
-        .and_then(|b| b.up_security.as_mut())
-    {
-        e.max_rate = Some(max_rate);
+    let Some(held) = binding.up_security else {
+        return true;
+    };
+    let Ok(told) = Enforcement::new(held.policy, Some(max_rate)) else {
+        crate::start_network_release(
+            sm_context_ref,
+            &binding,
+            policy::gsm_cause::INTEGRITY_PROTECTION_DATA_RATE_TOO_LOW,
+            "the UE has no integrity protection, and the session requires it",
+        );
+        return false;
+    };
+    if let Ok(ctx) = context::smf_self().read() {
+        if let Ok(mut bindings) = ctx.policy_bindings.write() {
+            if let Some(b) = bindings.get_mut(sm_context_ref) {
+                b.up_security = Some(told);
+            }
+        }
     }
+    true
 }
 
 /// The session's enforcement information.
@@ -255,10 +269,16 @@ pub fn after_path_switch(
     if at_target == Some(own.policy) {
         return None;
     }
-    log::warn!(
-        "ref={sm_context_ref}: the target NG-RAN has the user plane security policy \
-         {at_target:?}, the session's is {:?}; the target is told",
-        own.policy
-    );
+    match at_target {
+        Some(other) => log::warn!(
+            "ref={sm_context_ref}: the target NG-RAN has the user plane security policy \
+             {other:?}, the session's is {:?}; the target is told",
+            own.policy
+        ),
+        None => log::info!(
+            "ref={sm_context_ref}: the target NG-RAN names no user plane security policy and \
+             is told the session's"
+        ),
+    }
     Some(own)
 }

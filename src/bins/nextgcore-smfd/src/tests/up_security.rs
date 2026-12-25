@@ -459,6 +459,31 @@ async fn each_setup_transfer_carries_the_policy_2666() {
     assert!(released(&rig.r));
 }
 
+/// A UE that turns out to have no integrity protection (rate NULL, after a move from EPS)
+/// loses a session that requires it, and keeps one that prefers it.
+#[tokio::test]
+async fn a_ue_without_integrity_protection_loses_a_session_that_requires_it_2666() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let request = n1(
+        5,
+        5,
+        gsm_build::message_type::PDU_SESSION_MODIFICATION_REQUEST,
+        &[0x13, 0x01, 0x01],
+    );
+    for (integrity, status, release) in [(Preferred, 200, None), (Required, 204, Some(82))] {
+        let rig = Rig::new(5).await;
+        let unknown_rate = Enforcement::new(policy(integrity, Required), None).unwrap();
+        if let Ok(ctx) = smf_self().read() {
+            let mut bindings = ctx.policy_bindings.write().unwrap();
+            bindings.get_mut(&rig.r).unwrap().up_security = Some(unknown_rate);
+        }
+        let resp = handle_n1_sm_message(&rig.r, &request).await;
+        assert_eq!(resp.status, status, "{integrity:?}");
+        let command = lookup_policy_binding(&rig.r).and_then(|b| b.release_command);
+        assert_eq!(command.map(|c| c[4]), release, "{integrity:?}");
+    }
+}
+
 /// A session whose integrity protection is required has no EPS bearer for an MME.
 #[tokio::test]
 async fn a_session_with_required_integrity_stays_in_5gs_2666() {
