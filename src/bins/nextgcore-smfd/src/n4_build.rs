@@ -875,8 +875,8 @@ impl PfcpMessageBuilder {
     /// TS 29.244 §8.2.8 field is kbit/s (5 octets each), so convert (round up).
     pub fn add_mbr(&mut self, uplink: u64, downlink: u64) -> &mut Self {
         let mut value = BytesMut::new();
-        value.put_slice(&uplink.div_ceil(1000).to_be_bytes()[3..8]); // 5 bytes, kbit/s
-        value.put_slice(&downlink.div_ceil(1000).to_be_bytes()[3..8]); // 5 bytes, kbit/s
+        value.put_slice(&kbps_field(uplink));
+        value.put_slice(&kbps_field(downlink));
         self.add_tlv(pfcp_ie::MBR, &value)
     }
 
@@ -884,8 +884,8 @@ impl PfcpMessageBuilder {
     /// TS 29.244 §8.2.9 field is kbit/s (5 octets each), so convert (round up).
     pub fn add_gbr(&mut self, uplink: u64, downlink: u64) -> &mut Self {
         let mut value = BytesMut::new();
-        value.put_slice(&uplink.div_ceil(1000).to_be_bytes()[3..8]); // 5 bytes, kbit/s
-        value.put_slice(&downlink.div_ceil(1000).to_be_bytes()[3..8]); // 5 bytes, kbit/s
+        value.put_slice(&kbps_field(uplink));
+        value.put_slice(&kbps_field(downlink));
         self.add_tlv(pfcp_ie::GBR, &value)
     }
 
@@ -2064,6 +2064,12 @@ pub(crate) fn create_pdr_precedences(body: &[u8]) -> Vec<(u16, u32)> {
 // Tests
 // ============================================================================
 
+/// The 5-octet kbit/s of an MBR or GBR IE for a rate in bit/s: rounded up, at most what fits.
+fn kbps_field(bps: u64) -> [u8; 5] {
+    let [_, _, _, kbps @ ..] = bps.div_ceil(1000).min((1 << 40) - 1).to_be_bytes();
+    kbps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2832,6 +2838,15 @@ mod tests {
 
         let data = build_create_qer(&params);
         assert!(!data.is_empty());
+    }
+
+    #[test]
+    fn a_rate_is_never_encoded_as_none_2665() {
+        assert_eq!(kbps_field(0), [0; 5]);
+        assert_eq!(kbps_field(1), [0, 0, 0, 0, 1]);
+        assert_eq!(kbps_field(1001), [0, 0, 0, 0, 2]);
+        assert_eq!(kbps_field((1 << 40) * 1000), [0xFF; 5]);
+        assert_eq!(kbps_field(u64::MAX), [0xFF; 5]);
     }
 
     /// #1475, TS 29.244 §8.2.8 / §8.2.9: QerParams carries bit/s; the MBR and GBR

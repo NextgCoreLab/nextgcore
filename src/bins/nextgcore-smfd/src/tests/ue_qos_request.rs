@@ -184,6 +184,30 @@ async fn a_request_that_is_not_served_is_rejected_2740() {
     s.end().await;
 }
 
+/// A guaranteed rate of 0 for the uplink of a filter in both directions: the UPF would not limit
+/// it, so the rule is not enforced and the request is rejected.
+#[tokio::test]
+async fn a_request_without_an_uplink_rate_is_rejected_2740() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let s = Session::new(63).await;
+    let mut one_way = VOICE;
+    one_way[10] = 0;
+    let mut decision = granted();
+    decision["qosDecs"]["q-ue-1"]["gbrUl"] = json!("0 bps");
+    s.rig.answer(200, decision);
+    let asks = [create(0), flow_ie(&one_way)].concat();
+    assert_eq!(s.rejects(26, &asks).await, 37);
+    let updates = s.rig.updates(2).await;
+    assert_eq!(updates[0]["ueInitResReq"]["reqQos"]["gbrDl"], "1 Mbps");
+    assert_eq!(
+        updates[1]["ruleReports"][0]["failureCode"],
+        "UNSUCC_QOS_VAL"
+    );
+    assert!(s.rules().is_empty() && s.qfis().is_empty());
+    s.end().await;
+}
+
 /// The PCF is not asked for what is wrong or not possible, nor about a rule that is not the
 /// UE's. A UE that found an error in a rule of the network gets rid of it, and a request
 /// without QoS works as it did.

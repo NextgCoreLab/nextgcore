@@ -1231,6 +1231,16 @@ fn judge(
             .and_then(parse_bitrate)
     };
     let guaranteed = (rate("gbrUl").unwrap_or(0), rate("gbrDl").unwrap_or(0));
+    let open_without_rate = |flows: bool, closed: bool, guaranteed: u64, maximum| {
+        flows && !closed && guaranteed.max(rate(maximum).unwrap_or(0)) == 0
+    };
+    let unbounded = if open_without_rate(has_ul, ul_closed, guaranteed.0, "maxbrUl") {
+        Some("uplink")
+    } else if open_without_rate(has_dl, dl_closed, guaranteed.1, "maxbrDl") {
+        Some("downlink")
+    } else {
+        None
+    };
     // The packets of a closed gate are dropped: they need no QoS flow.
     let mut unbound = None;
     let mut binding = None;
@@ -1249,6 +1259,17 @@ fn judge(
         match bound {
             Ok(Some(b)) if qos_flow::is_gbr(b.five_qi) == Some(true) && guaranteed == (0, 0) => {
                 let why = format!("no guaranteed bit rate for the GBR 5QI {}", b.five_qi);
+                unbound = Some(("UNSUCC_QOS_VAL", why));
+            }
+            // The PCF gives the rates of the uplink "and/or" of the downlink (TS 29.512
+            // §4.2.6.6.2). Without one, nothing bounds the packets of that direction: an MBR of
+            // 0 is no limit at the UPF, and the Session-AMBR is not for GBR flows.
+            Ok(Some(b)) if qos_flow::is_gbr(b.five_qi) == Some(true) && unbounded.is_some() => {
+                let why = format!(
+                    "no bit rate for the {} of the GBR 5QI {}",
+                    unbounded.unwrap_or_default(),
+                    b.five_qi
+                );
                 unbound = Some(("UNSUCC_QOS_VAL", why));
             }
             Ok(b) => binding = b,
@@ -1636,6 +1657,45 @@ mod tests {
             verdict(json!({}), &[(any, "DOWNLINK"), (AF, "DOWNLINK")]),
             enforced(&[any, AF], &[])
         );
+    }
+
+    /// A direction of a GBR rule that has flows and no rate is not enforced: the UPF would not
+    /// limit it. With a closed gate, or without flows, it needs none.
+    #[test]
+    fn a_gbr_rule_has_a_rate_for_each_direction_with_flows_2665() {
+        const VOICE_UL: (&str, &str) = (AF, "UPLINK");
+        let one_way = |rates: Value, flows: &[(&str, &str)]| {
+            let mut qos = json!({ "5qi": 1, "maxbrDl": null });
+            crate::policy::merge_patch(&mut qos, &rates);
+            verdict(qos, flows)
+        };
+        let dl = json!({ "gbrDl": "1 Mbps", "maxbrDl": "2 Mbps" });
+        let ul = json!({ "gbrUl": "1 Mbps", "maxbrUl": "2 Mbps" });
+        let zero = json!({ "gbrUl": "0 bps", "maxbrUl": "0 bps", "gbrDl": "1 Mbps" });
+        let unreadable = json!({ "gbrUl": "fast", "gbrDl": "1 Mbps" });
+        for (rates, flows) in [
+            (&dl, &[(AF, "BIDIRECTIONAL")][..]),
+            (&dl, &[(AF, "DOWNLINK"), VOICE_UL][..]),
+            (&ul, &[(AF, "BIDIRECTIONAL")][..]),
+            (&zero, &[(AF, "BIDIRECTIONAL")][..]),
+            (&unreadable, &[(AF, "BIDIRECTIONAL")][..]),
+        ] {
+            let got = one_way(rates.clone(), flows);
+            assert!(
+                matches!(got, Verdict::NotEnforced("UNSUCC_QOS_VAL", _)),
+                "{rates} {flows:?}: {got:?}"
+            );
+        }
+        let mbr = |rates: Value, flows: &[(&str, &str)]| match one_way(rates, flows) {
+            Verdict::Enforce(e) => e.mbr,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(mbr(dl.clone(), &[(AF, "DOWNLINK")]), (0, 2_000_000));
+        assert_eq!(mbr(ul, &[VOICE_UL]), (2_000_000, 0));
+        // A maximum alone bounds it.
+        let mut maximum = dl;
+        maximum["maxbrUl"] = json!("500 bps");
+        assert_eq!(mbr(maximum, &[(AF, "BIDIRECTIONAL")]), (500, 2_000_000));
     }
 
     /// No MBR, nothing to enforce; a flow description the SMF cannot read is never sent.
