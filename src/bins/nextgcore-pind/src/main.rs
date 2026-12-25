@@ -74,6 +74,7 @@ fn trust_caller_supi_header() -> bool {
 
 mod context;
 mod notify;
+mod role_change;
 
 pub use context::*;
 
@@ -510,6 +511,11 @@ async fn pin_sbi_request_handler(request: SbiRequest) -> SbiResponse {
             "PATCH" => handle_pin_update(pin_id, &request).await,
             "DELETE" => handle_pin_delete(pin_id, &request).await,
             _ => send_method_not_allowed(method, "pins/{id}"),
+        },
+        // #3368: another element becomes the PEMC or the PEGC (§8.5.10).
+        ["pinapp", "v1", "pins", pin_id, "configuration"] => match method {
+            "POST" => role_change::handle(pin_id, &request).await,
+            _ => send_method_not_allowed(method, "pins/{id}/configuration"),
         },
         // PIN Element Management (PIN-6)
         ["pinapp", "v1", "pins", pin_id, "elements"] => match method {
@@ -1338,6 +1344,9 @@ mod tests {
     use super::*;
     use nextgcore_sbi::message::SbiRequest;
     use std::sync::Mutex;
+
+    /// #3368
+    mod role_change;
 
     /// A precomputed, UNSIGNED JWT (`header.payload.sig`) whose payload decodes
     /// to `AccessTokenClaims { sub: "imsi-token-owner-001", .. }`: a header no
@@ -2172,6 +2181,8 @@ mod tests {
             let lab = Self {
                 _globals: lock_globals(),
             };
+            // A gateway that another test left serves every PIN of its owner.
+            pin_context_final();
             pin_context_init(1024, 86_400, 30);
             TRUST_CALLER_SUPI_HEADER.store(true, Ordering::Relaxed);
             lab

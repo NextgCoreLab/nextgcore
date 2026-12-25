@@ -9,6 +9,8 @@
 #                    over. A plain element without a heartbeat stays as it is.
 #   expiry    #3136  At its expiration time a PIN that is still valid is not active. It is
 #                    activated again with a new expiration time. One without is deleted.
+#   handover  #3368  The PEMC gives its role to a plain element that can take it. One that
+#                    cannot is refused, and so is a UE that does not manage the PIN.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. The requests are sent in the pod of the PIN server.
@@ -16,7 +18,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="join gateway silent expiry"
+CASES="join gateway silent expiry handover"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 WAIT="${VERIFY_WAIT_S:-15}"
@@ -47,9 +49,9 @@ print("-" if v is None else str(v).lower() if isinstance(v, bool) else v)' "$1" 
 }
 want() { [[ "$1" == "$2" ]] || wrong+="; $3 gave '$1', want '$2'"; }
 pin() { ask "$1" POST pins "{\"ueId\":\"$1\",\"securityCredentials\":\"verify\"$2}" | field pinId; }
-# element CALLER PIN TYPE
+# element CALLER PIN TYPE [CAPABILITY]
 element() {
-  ask "$1" POST "pins/$2/elements" "{\"elementType\":\"$3\",\"ueIdentifier\":\"$1\",\"securityCredentials\":\"verify\",\"pineAddress\":\"192.0.2.7\",\"port\":7000}"
+  ask "$1" POST "pins/$2/elements" "{\"elementType\":\"$3\",\"ueIdentifier\":\"$1\",\"securityCredentials\":\"verify\",\"capabilities\":[\"${4:-}\"],\"pineAddress\":\"192.0.2.7\",\"port\":7000}"
 }
 of_pin() { ask "$1" GET "pins/$2" '{}' | field "$3"; }
 
@@ -117,6 +119,27 @@ expiry() {
   want "${a%% *} $(field active <<<"${a}")" "200 true" "the activation"
   (($(field expirationTime <<<"${a}") > at)) || wrong+="; the activated PIN has no new time"
   seen="a valid PIN is not active after its time and is activated again, another one is deleted"
+}
+
+handover() {
+  local owner="verify-${RUN}-handover" p first able plain a
+  p="$(pin "${owner}" ',"allowedUeIds":["verify-friend"]')"
+  first="$(element "${owner}" "${p}" MANAGEMENT | field elementId)"
+  able="$(element verify-friend "${p}" ELEMENT PEMC | field elementId)"
+  plain="$(element "${owner}" "${p}" ELEMENT | field elementId)"
+  # give CALLER REQUESTER SUCCESSOR
+  give() {
+    ask "$1" POST "pins/${p}/configuration" "{\"requesterPineId\":\"$2\",\"authorizationType\":\"PEMC_ROLE_CHANGE\",\"predecessorPineId\":\"${first}\",\"successorPineId\":\"$3\"}"
+  }
+  a="$(give verify-friend "${able}" "${able}")"
+  want "${a%% *}" 403 "a UE that takes the role itself"
+  a="$(give "${owner}" "${first}" "${plain}")"
+  want "${a%% *} $(field cause <<<"${a}")" "409 NO_SUCCESSOR" "an element that cannot manage"
+  want "$(of_pin "${owner}" "${p}" primaryPemcId)" "${first}" "the primary PEMC after the refusals"
+  a="$(give "${owner}" "${first}" "${able}")"
+  want "${a%% *} $(field successorPineId <<<"${a}")" "200 ${able}" "the hand-over"
+  want "$(of_pin "${owner}" "${p}" primaryPemcId)" "${able}" "the primary PEMC after the hand-over"
+  seen="a plain element that can manage the PIN is its PEMC on request, others are refused"
 }
 
 "${K[@]}" rollout status deployment/pin --timeout=180s >/dev/null || die "pin did not become ready"

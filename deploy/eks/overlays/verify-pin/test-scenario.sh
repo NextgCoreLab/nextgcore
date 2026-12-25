@@ -20,7 +20,8 @@ cat >"${T}/bin/kubectl" <<'STUB'
 """kubectl of the self-test, with a small PIN server. Its clock goes on by one second with
 each request. STUB_BREAK: rollout, or a fault: open (anybody joins), keeps-gateway (a removed
 one stays the default of other PINs), reaps-all (every silent element is gone), no-takeover,
-deletes-valid (an expired PIN is deleted though valid), never-expires."""
+deletes-valid (an expired PIN is deleted though valid), never-expires, takes-role (anybody
+changes the PEMC), any-successor (one that cannot manage too), keeps-role (200, no change)."""
 import json, os, sys
 BREAK, STATE = os.environ['STUB_BREAK'], os.environ['STUB_STATE']
 assert sys.argv[1:3] == ['-n', 't'], sys.argv
@@ -78,6 +79,18 @@ if path == ['pins']:
 if path[1] not in pins:
     answer(404, {'cause': 'PIN_NOT_FOUND'})
 p = pins[path[1]]
+if path[2:] == ['configuration']:
+    if caller != p['owner'] and BREAK != 'takes-role':
+        answer(403, {'cause': 'PEMC_REQUIRES_OWNER'})
+    assert p['e'][body['requesterPineId']]['host'] == caller
+    assert body['authorizationType'] == 'PEMC_ROLE_CHANGE'
+    assert body['predecessorPineId'] == p['primaryPemcId'] or BREAK
+    to = body['successorPineId']
+    if 'PEMC' not in p['e'][to]['can'] and BREAK != 'any-successor':
+        answer(409, {'cause': 'NO_SUCCESSOR'})
+    if BREAK != 'keeps-role':
+        p['primaryPemcId'], p['e'][to]['type'], p['e'][to]['seen'] = to, 'MANAGEMENT', now
+    answer(200, {'successorPineId': to})
 if len(path) == 2:
     assert caller == p['owner']
     if method == 'PATCH':
@@ -90,7 +103,8 @@ if len(path) == 3:
     if not p['active']:
         answer(409, {'cause': 'PIN_NOT_ACTIVE'})
     i = new('pe')
-    p['e'][i] = {'type': body['elementType'], 'seen': now, 'available': True}
+    p['e'][i] = {'type': body['elementType'], 'seen': now, 'available': True, 'host': caller,
+                 'can': body['capabilities']}
     settle()
     answer(201, {'elementId': i})
 e = p['e'][path[3]]
@@ -110,8 +124,8 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" VERIFY_RUN=1 STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 4 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
-for c in join gateway silent expiry; do
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 5 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+for c in join gateway silent expiry handover; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -127,6 +141,9 @@ reaps-all silent
 no-takeover silent
 deletes-valid expiry
 never-expires expiry
+takes-role handover
+any-successor handover
+keeps-role handover
 FAULTS
 
 "${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
