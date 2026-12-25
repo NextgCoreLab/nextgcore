@@ -773,24 +773,9 @@ async fn amf_nrf_discover_qualified_at(
 
             let mut instance = NfInstance::new(nf_id, nf_type);
 
-            // #1324: IPv4, IPv6 and FQDN alike.
+            // #1324: IPv4, IPv6 and FQDN alike; with `priority` and `capacity`, the
+            // selection inputs of #997 and #2919.
             nextgcore_sbi::nf_addressing::read_instance_addresses(&mut instance, nf_json);
-            // NFProfile `priority` and `capacity` (TS 29.510 §6.1.6.2.2, 0..65535): the
-            // selection inputs of #997. Absent, the instance keeps its defaults.
-            if let Some(p) = nf_json
-                .get("priority")
-                .and_then(|v| v.as_u64())
-                .and_then(|v| u16::try_from(v).ok())
-            {
-                instance.priority = p;
-            }
-            if let Some(c) = nf_json
-                .get("capacity")
-                .and_then(|v| v.as_u64())
-                .and_then(|v| u16::try_from(v).ok())
-            {
-                instance.capacity = c;
-            }
             instance.lmf_info = nf_json.get("lmfInfo").cloned();
             // #2256: where an LMF takes uplink positioning messages it has no
             // subscription for (TS 29.518 §5.2.2.3.5.3, §5.2.2.3.6.3).
@@ -958,21 +943,10 @@ fn resolve_nf_endpoint(service_type: SbiServiceType) -> SbiResult<(String, u16)>
         let ctx = sbi_ctx.clone();
         if let Ok(result) = handle.block_on(async {
             let instances = ctx.find_nf_instances_by_service(svc_type).await;
-            if let Some(inst) = instances.first() {
-                if let Some(svc) = inst.find_service(svc_type) {
-                    let host = svc
-                        .ip_addresses
-                        .first()
-                        .or(inst.ipv4_addresses.first())
-                        .or(inst.ipv6_addresses.first())
-                        .or(svc.fqdn.as_ref())
-                        .or(inst.fqdn.as_ref());
-                    if let Some(h) = host {
-                        return Ok((h.clone(), svc.port));
-                    }
-                }
-            }
-            Err(())
+            instances
+                .first()
+                .and_then(|i| i.endpoint_for(svc_type))
+                .ok_or(())
         }) {
             return Ok(result);
         }
@@ -3544,13 +3518,18 @@ pub async fn resolve_nf_endpoint_async(service_type: SbiServiceType) -> SbiResul
     };
 
     let sbi_ctx = global_context();
-    // `find_nf_instances_by_service` orders held-down instances last (#664), so
-    // `first()` is a peer that has not just failed whenever one exists.
+    // Held-down instances come last (#664), so `first()` is a peer that has not just
+    // failed whenever one exists. #2919: every AMF takes the same NSACF, whose counts
+    // are over all of them (TS 29.536); other producers share the load by capacity.
+    let among = match service_type {
+        SbiServiceType::NnsacfNsac => nextgcore_sbi::selection::Among::Fixed,
+        _ => nextgcore_sbi::selection::Among::ByCapacity,
+    };
     let endpoint_from_cache =
         |instances: Vec<NfInstance>| instances.first()?.endpoint_for(nextgcore_service_type);
 
     let instances = sbi_ctx
-        .find_nf_instances_by_service(nextgcore_service_type)
+        .find_nf_instances_by_service_among(nextgcore_service_type, among)
         .await;
     if let Some(ep) = endpoint_from_cache(instances) {
         return Ok(ep);
@@ -3576,7 +3555,7 @@ pub async fn resolve_nf_endpoint_async(service_type: SbiServiceType) -> SbiResul
             .is_ok()
     {
         let instances = sbi_ctx
-            .find_nf_instances_by_service(nextgcore_service_type)
+            .find_nf_instances_by_service_among(nextgcore_service_type, among)
             .await;
         if let Some(ep) = endpoint_from_cache(instances) {
             return Ok(ep);
@@ -3589,6 +3568,27 @@ pub async fn resolve_nf_endpoint_async(service_type: SbiServiceType) -> SbiResul
         .and_then(|p| p.parse().ok())
         .unwrap_or(default_port);
     Ok((host, port))
+}
+
+/// The PCF that holds a policy association: the one `recorded` with it, else one
+/// selected now (#2919: a selection may give another PCF each time).
+pub(crate) async fn policy_pcf(recorded: Option<(String, u16)>) -> SbiResult<(String, u16)> {
+    match recorded {
+        Some(pcf) => Ok(pcf),
+        None => resolve_nf_endpoint_async(SbiServiceType::NpcfAmPolicyControl).await,
+    }
+}
+
+/// Whether a discovered PCF is at `pcf` and has not just failed.
+pub(crate) async fn pcf_is_usable(pcf: &(String, u16)) -> bool {
+    let service = nextgcore_sbi::types::SbiServiceType::NpcfAmPolicyControl;
+    let ctx = global_context();
+    !ctx.endpoint_held_down(&pcf.0, pcf.1)
+        && ctx
+            .find_nf_instances_by_service(service)
+            .await
+            .iter()
+            .any(|i| i.endpoint_for(service).as_ref() == Some(pcf))
 }
 
 // ============================================================================

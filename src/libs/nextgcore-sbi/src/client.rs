@@ -816,15 +816,18 @@ impl SbiClient {
         // anywhere — the same reading `scpd`'s `is_provably_undelivered` and the
         // failover below give `ConnectionError`. `Timeout` is kept for a request
         // that was handed to the connection and may have been processed.
-        let stream = tokio::time::timeout(self.config.connect_timeout, TcpStream::connect(&addr))
-            .await
-            .map_err(|_| {
-                SbiError::ConnectionError(format!(
-                    "connect to {addr} timed out after {:?}",
-                    self.config.connect_timeout
-                ))
-            })?
-            .map_err(|e| SbiError::ConnectionError(e.to_string()))?;
+        let stream = tokio::time::timeout(
+            self.config.connect_timeout,
+            open_tcp(scheme, host, port, &addr),
+        )
+        .await
+        .map_err(|_| {
+            SbiError::ConnectionError(format!(
+                "connect to {addr} timed out after {:?}",
+                self.config.connect_timeout
+            ))
+        })?
+        .map_err(|e| SbiError::ConnectionError(e.to_string()))?;
 
         if scheme == UriScheme::Https {
             let connector = self.build_tls_connector()?;
@@ -2186,6 +2189,27 @@ fn derive_scope_from_uri(uri: &str) -> String {
     crate::message::UriComponents::parse(uri)
         .api_name
         .unwrap_or_default()
+}
+
+/// A TCP connection to `addr`, which is `host:port`. With `https` and a host whose
+/// profile gave an IP address, that address is tried first and the name only if it
+/// refuses (#2918): the TLS handshake proves who answered.
+async fn open_tcp(
+    scheme: UriScheme,
+    host: &str,
+    port: u16,
+    addr: &str,
+) -> std::io::Result<TcpStream> {
+    if scheme == UriScheme::Https {
+        if let Some(address) = crate::nf_addressing::noted_address(host, port) {
+            let address = crate::uri_encode::uri_authority(&address, port);
+            match TcpStream::connect(&address).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => log::debug!("{addr} is not at {address}: {e}"),
+            }
+        }
+    }
+    TcpStream::connect(addr).await
 }
 
 /// Whether a Content-Type names `application/octet-stream` (parameters and

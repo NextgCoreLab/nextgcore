@@ -827,8 +827,8 @@ pub async fn resolve_pcf_endpoint() -> Option<PcfEndpoint> {
 }
 
 /// The PCFs known now: the one of the `PCF_URI` env var, else those NRF discovery gives
-/// (GET /nnrf-disc/v1/nf-instances?target-nf-type=PCF&requester-nf-type=SMF), in its
-/// order. One whose profile has no address is left out.
+/// (GET /nnrf-disc/v1/nf-instances?target-nf-type=PCF&requester-nf-type=SMF), by
+/// priority and capacity (#2919). One whose profile has no address is left out.
 pub async fn resolve_pcf_endpoints() -> Vec<PcfEndpoint> {
     if let Ok(uri) = std::env::var("PCF_URI") {
         if let Some((host, port)) = split_host_port(&uri) {
@@ -871,7 +871,12 @@ async fn discover_pcf_endpoints() -> Option<Vec<PcfEndpoint>> {
         nextgcore_sbi::context::search_result_validity(&body),
     )
     .await;
-    Some(instances.iter().filter_map(pcf_endpoint_of).collect())
+    let ordered = nextgcore_sbi::selection::order_profiles(
+        instances,
+        "npcf-smpolicycontrol",
+        nextgcore_sbi::selection::Among::ByCapacity,
+    );
+    Some(ordered.into_iter().filter_map(pcf_endpoint_of).collect())
 }
 
 /// Where the PCF of an NRF profile serves Npcf_SMPolicyControl.
@@ -1109,12 +1114,14 @@ pub async fn resolve_nsacf_endpoint(
         return None;
     }
     let body: serde_json::Value = serde_json::from_str(resp.http.content.as_deref()?).ok()?;
-    let Some(endpoint) = body
-        .get("nfInstances")?
-        .as_array()?
-        .iter()
-        .find_map(|inst| nsacf_serving(inst, plmn, sst, sd))
-    else {
+    // #2919: every SMF takes the same one, whose counts are over all of them.
+    let Some(endpoint) = nextgcore_sbi::selection::order_profiles(
+        body.get("nfInstances")?.as_array()?,
+        "nnsacf-nsac",
+        nextgcore_sbi::selection::Among::Fixed,
+    )
+    .into_iter()
+    .find_map(|inst| nsacf_serving(inst, plmn, sst, sd)) else {
         log::warn!(
             "NRF named no reachable NSACF serving S-NSSAI[SST:{sst} SD:{sd:?}]; slice \
              admission control is skipped for it"
