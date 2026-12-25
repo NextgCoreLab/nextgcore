@@ -28,6 +28,7 @@ mod coordination;
 mod coordination_tests;
 mod data_mgmt;
 mod profiles;
+mod state;
 
 pub use context::*;
 
@@ -97,6 +98,22 @@ struct Args {
     /// no service.
     #[arg(long)]
     coordination: bool,
+
+    /// JSON file that keeps the subscriptions and the collection profiles over a restart
+    /// (#2903). Without it, `NEXTGCORE_DCCF_STATE_FILE`; empty is not set. Without both, a
+    /// planned shutdown ends the subscriptions. One that cannot be read fails startup.
+    #[arg(long)]
+    state_file: Option<String>,
+}
+
+/// The path of the state file: the flag, else the environment variable (`env`).
+fn resolve_state_file(flag: Option<&str>, env: Option<&str>) -> Option<std::path::PathBuf> {
+    let set = |path: Option<&str>| {
+        path.map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(Into::into)
+    };
+    set(flag).or_else(|| set(env))
 }
 
 /// Whether coordination is on (#2897): the flag, else `DCCF_COORDINATION` (`env`),
@@ -237,9 +254,7 @@ async fn dccf_request_handler(req: SbiRequest) -> SbiResponse {
 
         // POST /ndccf-datamanagement/v1/notify/dccf-data-notify/{token} — inbound
         // data from a producer, on the token of the producer subscription it is for
-        // (#1518). The token-less `/notify` of before is gone: producer
-        // subscriptions are held in memory only, so none made before a restart is
-        // honoured anyway.
+        // (#1518). The token-less `/notify` of before is gone.
         ["ndccf-datamanagement", "v1", "notify", PRODUCER_NOTIFY_SEGMENT, token] => match method {
             "POST" => handle_dm_notify(token, &req).await,
             _ => send_method_not_allowed(method, "notify"),
@@ -511,6 +526,18 @@ async fn main() -> Result<()> {
              DCCF registers no service and refuses subscriptions"
         ),
     }
+    // #2903: before a request can find a subscription missing.
+    let state_file = resolve_state_file(
+        args.state_file.as_deref(),
+        std::env::var("NEXTGCORE_DCCF_STATE_FILE").ok().as_deref(),
+    );
+    let lost = match state_file {
+        Some(path) => state::attach(path).map_err(|e| anyhow::anyhow!("state file: {e}"))?,
+        None => {
+            log::info!("no state file (--state-file, NEXTGCORE_DCCF_STATE_FILE): a shutdown ends the subscriptions");
+            context::Held::default()
+        }
+    };
     sbi_server
         .start(dccf_request_handler)
         .await
@@ -552,6 +579,8 @@ async fn main() -> Result<()> {
         Err(e) => log::warn!("NRF registration not attempted (will operate without NRF): {e}"),
     }
 
+    tokio::spawn(state::end(lost));
+
     log::info!("NextGCore DCCF ready (instance: {nf_instance_id})");
 
     while !shutdown.load(Ordering::SeqCst) {
@@ -559,6 +588,8 @@ async fn main() -> Result<()> {
     }
 
     log::info!("DCCF shutting down");
+    // #2903: while the NRF still knows this DCCF, whose requests need its access tokens.
+    state::shut_down().await;
 
     // #235: NFDeregister (TS 29.510 5.2.2.2.3) BEFORE the listener goes away, so
     // the NRF stops handing this profile to consumers instead of waiting out its
@@ -1191,14 +1222,17 @@ async fn handle_dm_notify(token: &str, req: &SbiRequest) -> SbiResponse {
 }
 
 /// POST `notif` to the consumer of `sub`, on a task of its own.
-fn send_to_consumer(sub: context::DccfSubscription, notif: serde_json::Value) {
+fn send_to_consumer(
+    sub: context::DccfSubscription,
+    notif: serde_json::Value,
+) -> Option<tokio::task::JoinHandle<()>> {
     let (sub_id, notify_uri) = (sub.id, sub.resource.notif_uri.as_str());
     let Some((host, port)) = parse_host_port(notify_uri) else {
         log::warn!(
             "[DCCF] subscriber {sub_id} has an unparseable callback URI: {}",
             nextgcore_sbi::log_redact::redact_last_segment(notify_uri)
         );
-        return;
+        return None;
     };
     let path = notify_uri
         .trim_start_matches("https://")
@@ -1208,7 +1242,7 @@ fn send_to_consumer(sub: context::DccfSubscription, notif: serde_json::Value) {
         .map(|i| path[i..].to_string())
         .unwrap_or_else(|| "/".to_string());
     let client = SbiClient::for_peer(&host, port);
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         match client.post_json(&path_owned, &notif).await {
             // The consumer no longer has the subscription (TS 29.500 §6.2.3: a
             // 404 to a notification should end it, SUBSCRIPTION_NOT_FOUND, and
@@ -1222,7 +1256,7 @@ fn send_to_consumer(sub: context::DccfSubscription, notif: serde_json::Value) {
             }
             Err(e) => log::warn!("[DCCF] fanout POST {sub_id} failed: {e}"),
         }
-    });
+    }))
 }
 
 /// How often the subscriptions are looked at for the end of their time window. No data of
@@ -1233,6 +1267,7 @@ async fn end_windows_forever() {
     loop {
         tokio::time::sleep(WINDOW_SWEEP_INTERVAL).await;
         end_windows(epoch_now());
+        state::retry();
     }
 }
 
