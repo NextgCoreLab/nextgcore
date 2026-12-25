@@ -3099,10 +3099,18 @@ pub enum AusfAuthentication {
     Eap(EapSession),
 }
 
+impl AusfAuthentication {
+    /// The `authCtxId` of the authentication at the AUSF that answered.
+    pub fn auth_ctx_id(&self) -> &str {
+        match self {
+            Self::Aka(vector) => &vector.auth_ctx_id,
+            Self::Eap(session) => &session.auth_ctx_id,
+        }
+    }
+}
+
 /// An EAP session at the AUSF that authenticates a UE, and its first EAP-Request.
 pub struct EapSession {
-    /// The AUSF that has the session: every EAP-Response goes there.
-    pub ausf: (String, u16),
     /// The `authCtxId` of the session.
     pub auth_ctx_id: String,
     pub request: Vec<u8>,
@@ -3213,7 +3221,6 @@ pub async fn call_ausf_authenticate_with_resync(
                 request.len()
             );
             return Ok(AusfAuthentication::Eap(EapSession {
-                ausf: (ausf_host.to_string(), ausf_port),
                 auth_ctx_id,
                 request,
             }));
