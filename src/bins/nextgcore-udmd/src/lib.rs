@@ -24,6 +24,7 @@ pub mod sbi_path;
 pub mod sdm_udr; // #1775 TS 23.502 §4.5.1: the UDR's am-data change, notified to the AMF
 /// Wave-6 F-04: Steering-of-Roaming injection into Nudm_SDM am-data via the
 /// real Nausf_SoRProtection producer (TS 33.501 §6.14.2.1, TS 29.503/29.509).
+mod sm_data; // #2783/#2786 TS 29.503 §5.2.2.2.5: the sm-data of one slice and DNN
 pub mod sor;
 pub mod state_log; // #1896 the durable state as an append-only log
 pub mod timer;
