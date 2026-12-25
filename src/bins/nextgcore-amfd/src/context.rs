@@ -645,6 +645,9 @@ pub struct AmfContext {
     /// information names one of them, and so the LMF it goes to.
     lcs_uplink_routes: RwLock<HashMap<String, Vec<LcsUplinkRoute>>>,
 
+    /// The deferred location requests that are not active yet (#3386).
+    pub(crate) deferred_locations: crate::deferred_location::Pending,
+
     /// AMFStatusChange subscriptions (TS 29.518 §5.2.2.5.1): subscriptionId ->
     /// the consumer's `amfStatusUri` + GUAMI interest. Drained by
     /// `sbi_path::notify_amf_status_change` on planned removal.
@@ -783,6 +786,9 @@ pub enum PositioningDlKind {
         message: Vec<u8>,
         lcs_correlation_id: String,
     },
+    /// Location services message of this AMF → UE, without routing information (TS 24.571
+    /// §5.2.1.4.1, #3386).
+    LcsOfAmfToUe { message: Vec<u8> },
     /// UPDP message (e.g. MANAGE UE POLICY COMMAND, TS 24.501 Annex D) → UE
     /// (N1, DL NAS Transport with payload container type "UE policy
     /// container" 0x05, TS 24.501 §9.11.3.40). Wave-6 E5: the PCF pushes it
@@ -1108,10 +1114,14 @@ pub struct LcsUplinkRoute {
     /// whose default notification subscription an uplink with no subscription
     /// goes to (§5.2.2.3.5.3 / §5.2.2.3.6.3 step 1).
     pub service_instance_id: Option<String>,
+    /// Whether it carried a location services message. Its LMF may be waiting for an
+    /// event of the UE, for hours, so these are counted apart from the positioning
+    /// sessions, which come and go (#3386).
+    pub location_services: bool,
 }
 
 /// The most LCS correlations [`AmfContext::lcs_uplink_route_record`] keeps per
-/// UE for one LMF (#2256); past it that LMF's least recently used one is
+/// UE for one LMF and one kind (#2256, #3386); past it that LMF's least recently used one is
 /// dropped. Only that LMF's: a fresh correlation never pushes out another LMF's
 /// binding, which would send that LMF's answers elsewhere.
 pub const MAX_LCS_UPLINK_ROUTES_PER_LMF: usize = 16;
@@ -1690,6 +1700,7 @@ impl AmfContext {
             n1n2_subscriptions: RwLock::new(HashMap::new()),
             lcs_correlations: RwLock::new(HashMap::new()),
             lcs_uplink_routes: RwLock::new(HashMap::new()),
+            deferred_locations: Default::default(),
             amf_status_subscriptions: RwLock::new(HashMap::new()),
             network_dereg_queue: RwLock::new(Vec::new()),
             connected_downlink_queue: RwLock::new(Vec::new()),
@@ -2734,6 +2745,7 @@ impl AmfContext {
             for joined in old.joined_transfers {
                 ctx.join_transfer(joined);
             }
+            ctx.ended = ctx.ended.or(old.ended);
             log::info!(
                 "[UE NGAP ID: {id}] the new page takes over the {} one",
                 if old.positioning_only {
@@ -2836,6 +2848,28 @@ impl AmfContext {
         ctx.location_report_subs = vec![subscription_id.to_string()];
         paging_map.insert(ctx.amf_ue_ngap_id, ctx);
         false
+    }
+
+    /// Wait for the end of the page queued for `ctx`'s UE (#2827, #2828), or of `ctx`,
+    /// which is queued when there is none: the second value is whether it was.
+    pub fn paging_join_or_add_waiter(
+        &self,
+        mut ctx: PagingContext,
+    ) -> (tokio::sync::watch::Receiver<PageEnd>, bool) {
+        #[cfg(test)]
+        self.assert_paging_map_lock_held();
+        let mut paging_map = self.paging_map.write().unwrap_or_else(|e| e.into_inner());
+        let started = !paging_map.contains_key(&ctx.amf_ue_ngap_id);
+        // It holds no transfer, so it never makes one be refused.
+        ctx.location_only = true;
+        let end = paging_map
+            .entry(ctx.amf_ue_ngap_id)
+            .or_insert(ctx)
+            .ended
+            .get_or_insert_with(|| tokio::sync::watch::channel(PageEnd::Running))
+            .1
+            .clone();
+        (end, started)
     }
 
     /// #749, #1760 review: whether a page queued for the UE holds a transfer, which
@@ -4344,6 +4378,7 @@ impl AmfContext {
                 service_instance_id: route
                     .service_instance_id
                     .or_else(|| known.service_instance_id.clone()),
+                location_services: known.location_services || route.location_services,
                 ..known.clone()
             };
             let updated = match (known.lmf_id.as_deref(), route.lmf_id.as_deref()) {
@@ -4361,15 +4396,12 @@ impl AmfContext {
             list.push(updated);
             return LcsRouteRecord::Recorded;
         }
-        let mine = list
-            .iter()
-            .filter(|r| same_lmf(r.lmf_id.as_deref(), route.lmf_id.as_deref()))
-            .count();
-        if mine >= MAX_LCS_UPLINK_ROUTES_PER_LMF {
-            if let Some(oldest) = list
-                .iter()
-                .position(|r| same_lmf(r.lmf_id.as_deref(), route.lmf_id.as_deref()))
-            {
+        let like = |r: &LcsUplinkRoute| {
+            same_lmf(r.lmf_id.as_deref(), route.lmf_id.as_deref())
+                && r.location_services == route.location_services
+        };
+        if list.iter().filter(|r| like(r)).count() >= MAX_LCS_UPLINK_ROUTES_PER_LMF {
+            if let Some(oldest) = list.iter().position(like) {
                 list.remove(oldest);
             }
         } else if list.len() >= MAX_LCS_UPLINK_ROUTES_PER_UE {
@@ -6649,6 +6681,22 @@ pub struct PagingContext {
     /// a page triggered by a request of the same or a higher priority, and a
     /// positioning transfer brings no QoS flow priority), which takes it over.
     pub positioning_only: bool,
+    /// The requests that wait for the page to end (#2827, #2828), if there are any.
+    pub ended: Option<(
+        tokio::sync::watch::Sender<PageEnd>,
+        tokio::sync::watch::Receiver<PageEnd>,
+    )>,
+}
+
+/// How a page ended.
+#[derive(Debug, Clone)]
+pub enum PageEnd {
+    /// It has not.
+    Running,
+    /// The UE answered it, from the location in this record.
+    Answered(std::sync::Arc<AmfUe>),
+    /// The UE did not answer, or was deregistered.
+    Unanswered,
 }
 
 /// #1837: the most transfers that may join one page ([`PagingContext::joined_transfers`]).
@@ -6719,6 +6767,7 @@ impl Default for PagingContext {
             location_only: false,
             joined_transfers: Vec::new(),
             positioning_only: false,
+            ended: None,
         }
     }
 }
@@ -8596,6 +8645,7 @@ mod tests {
                     lmf_id: Some("LMF-1".to_string()),
                     verified: true,
                     service_instance_id: None,
+                    location_services: false,
                 },
             ),
             LcsRouteRecord::Recorded
@@ -8624,6 +8674,7 @@ mod tests {
             lmf_id: lmf.map(str::to_string),
             verified,
             service_instance_id: None,
+            location_services: false,
         };
         let rec = |r| ctx.lcs_uplink_route_record(supi, r);
         let lmf_of = |corr: &str| ctx.lcs_uplink_route_find(supi, corr).and_then(|r| r.lmf_id);
@@ -8696,6 +8747,36 @@ mod tests {
         assert_eq!(latest(None).as_deref(), Some("c-anon"));
     }
 
+    /// #3386: the route of an event that an LMF waits for is not dropped by the positioning
+    /// sessions that come and go meanwhile, and the other way round.
+    #[test]
+    fn an_event_s_route_outlives_positioning_sessions() {
+        let ctx = AmfContext::new();
+        let rec = |corr: String, location_services| {
+            let route = LcsUplinkRoute {
+                lcs_correlation_id: corr,
+                lmf_id: Some("lmf".to_string()),
+                verified: true,
+                service_instance_id: None,
+                location_services,
+            };
+            assert_eq!(
+                ctx.lcs_uplink_route_record("ue", route),
+                LcsRouteRecord::Recorded
+            );
+        };
+        let held = |corr: &str| ctx.lcs_uplink_route_find("ue", corr).is_some();
+        rec("event-0".to_string(), true);
+        for n in 0..=MAX_LCS_UPLINK_ROUTES_PER_LMF {
+            rec(format!("lpp-{n}"), false);
+        }
+        assert!(held("event-0") && !held("lpp-0") && held("lpp-1"));
+        for n in 1..=MAX_LCS_UPLINK_ROUTES_PER_LMF {
+            rec(format!("event-{n}"), true);
+        }
+        assert!(!held("event-0") && held("event-1") && held("lpp-1"));
+    }
+
     /// #2256 (R47 MAJOR 2): an LMF minting fresh correlations drops only its own
     /// least recently used ones, past MAX_LCS_UPLINK_ROUTES_PER_LMF; another
     /// LMF's binding stays. Past MAX_LCS_UPLINK_ROUTES_PER_UE in all, a new
@@ -8712,6 +8793,7 @@ mod tests {
             lmf_id: Some(lmf.to_string()),
             verified: true,
             service_instance_id: None,
+            location_services: false,
         };
         let rec = |r| ctx.lcs_uplink_route_record(supi, r);
         assert_eq!(rec(route("c-a", "lmf-a")), LcsRouteRecord::Recorded);

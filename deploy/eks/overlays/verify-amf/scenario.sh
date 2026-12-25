@@ -14,6 +14,9 @@
 #   session   #2793  The session of ue-slice is on SST 2 with SD 00000A, and the UE has its
 #                    address.
 #   refused   #2793  The session on SST 3 is sent back to the UE, and no SMF is asked for it.
+#   reach     #2827  The first UE is released by the gNB. Asked for its reachability, the AMF pages
+#             #2828  it and answers when it is back. Released again, it is paged for its current
+#                    location, and not for the last known one.
 #   transfer  #2819  The context of the first UE, asked for as another AMF does, names its session
 #                    with the slice and the DNN, its AMBR and its security capability.
 #   moved     #2820  Told that the first UE moved, the AMF does nothing before it has transferred
@@ -32,7 +35,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="allowed nssf session refused transfer moved emergency"
+CASES="allowed nssf session refused reach transfer moved emergency"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
@@ -155,6 +158,36 @@ case_refused() {
   back="$(grep -cE "UE ${ue}: 5GSM message for PSI=[0-9]+ not forwarded .*its S-NSSAI is not in the Allowed NSSAI" "${S}/amf.log")"
   seen="sent back=${back} slices=$(sessions)"
   ((back >= 1)) && [[ " $(sessions) " != *" 3 "* ]]
+}
+
+about_first_ue() { # PATH BODY: the answer of the AMF; an idle UE is paged for it
+  "${K[@]}" exec deploy/amf -c amf -- curl -s --http2-prior-knowledge --max-time 40 \
+    -H 'Content-Type: application/json' --data "$2" "http://127.0.0.1:7777/$1" 2>/dev/null
+}
+location() { about_first_ue namf-loc/v1/imsi-999700000000001/provide-loc-info "$1" | tee "${S}/location.json"; }
+is_idle() { local last; last="$(location '{}')"; [[ "${last}" == *currentLoc* && "${last}" != *ratType* ]]; }
+release_first_ue() { # at the gNB: its context is the one that is not ue-slice's
+  local id
+  gnb_cli() { "${K[@]}" exec deploy/gnb -c gnb -- /tmp/nr-cli "$@" 2>&1; }
+  # shellcheck disable=SC2016  # expanded in the pod
+  "${K[@]}" exec deploy/ue -c ue -- sh -c 'cat "$(command -v nr-cli)"' 2>/dev/null \
+    | "${K[@]}" exec -i deploy/gnb -c gnb -- sh -c 'cat >/tmp/nr-cli && chmod +x /tmp/nr-cli' || return 1
+  node="$(gnb_cli --dump | head -1 | tr -d '\r')"
+  gnb_cli "${node:-none}" --exec ue-list >"${S}/ue-list.txt"
+  id="$(awk -v other="${ue}" '$1 == "-" {sub(/^ *- */, "")} $1 == "ue_id:" {id = $2} $1 == "amf_ngap_id:" && $2 != other {print id}' "${S}/ue-list.txt")"
+  [[ "${id}" =~ ^[0-9]+$ ]] || return 1
+  gnb_cli "${node}" --exec "ue-release ${id}" >"${S}/ue-release.txt"
+  wait_for 30 is_idle
+}
+case_reach() {
+  local node answer
+  release_first_ue || { seen="the first UE is not idle"; return 1; }
+  answer="$(about_first_ue namf-mt/v1/ue-contexts/imsi-999700000000001/ue-reachind '{"reachability": "REACHABLE"}' | tee "${S}/reachind.json")"
+  seen="reachability=$(sed -nE 's/.*"(reachability|cause)": *"([A-Z_]+)".*/\2/p' <<<"${answer}")"
+  release_first_ue || { seen+=", and then the first UE is not idle"; return 1; }
+  answer="$(location '{"reqCurrentLoc": true}')"
+  seen+=" currentLoc=$(sed -nE 's/.*"currentLoc": *(true|false).*/\1/p' <<<"${answer}")"
+  [[ "${seen}" == "reachability=REACHABLE currentLoc=true" ]]
 }
 
 case_transfer() {

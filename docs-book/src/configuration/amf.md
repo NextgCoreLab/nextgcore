@@ -228,6 +228,15 @@ Under `recommended-first` and `nwdaf-mobility`, every PAGING carries an *Assista
 
 Each attempt is a single PDU sent to every gNB paged in that attempt, so they all receive the same value (TS 23.502 §4.2.3.3). Both values stay within INTEGER (1..16). The default `registration-area` strategy sends no Assistance Data for Paging, and its PAGING is unchanged.
 
+## Location services
+
+- **Reaching a UE (#2827, #2828).** `Namf_MT` EnableUEReachability, and `Namf_Location` ProvideLocationInfo with `reqCurrentLoc`, page a CM-IDLE UE and answer when it is back, or when the paging has ended (25 s with the default T3513, 30 s at most). Requests for one UE at the same time share the page. EnableUEReachability answers 504 `UE_NOT_RESPONDING` when the UE does not come back, and `UE_NOT_REACHABLE` when it cannot be paged. ProvideLocationInfo then gives the last known location with `currentLoc: false`, as it does for a CM-CONNECTED UE: the AMF does not ask the gNB for a location (#2684).
+- **Deferred location (#3386).** ProvidePositioningInfo with `lcsLocation: DEFERRED_LOCATION` is answered 204 at once (TS 23.273 §6.3.1).
+  - It needs `ldrType`, `ldrReference`, `hgmlcCallBackURI` and the information of its event type; without one of them it is 400. Without an LMF in use, or with 16 requests of the UE waiting, it is 403.
+  - An idle UE is paged once, unless `ueUnawareInd` is set. Until the UE connects the request waits, for 24 hours at most, and it ends when the UE is deregistered. These requests are in memory only.
+  - The LMF is then asked with all the event information. The GMLC gets the outcome at `locationNotificationUri`: `ACTIVATION_OF_DEFERRED_LOCATION`, or `CANCELLATION_OF_DEFERRED_LOCATION` with `TERMINATION_BY_NETWORK`. For `UE_AVAILABLE` this is the report, with the location if there is one and `NORMAL_TERMINATION`. The other events are reported by the LMF.
+- **Cancelling it.** CancelLocation ends a waiting request in the AMF. An active one is cancelled at the LMF and in the UE (TS 24.571 §5.2.1.4). The answer does not wait for the UE.
+
 ## Demo block
 
 amfd reads the shared `demo:` block at the root of its config file (nextgsim#458). Its `enabled` key is the process kill switch, and each demo is configured under its own key with `enabled` and `mode`. The block is checked against the demos the binary was built with. An unknown key fails startup, as does an unknown mode or a demo whose cargo feature is not built. A default build registers no demo, so any `demo.<key>` entry there fails startup. With no demo active, amfd is unchanged.

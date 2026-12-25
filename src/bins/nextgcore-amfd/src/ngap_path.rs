@@ -14228,7 +14228,14 @@ impl NgapServer {
             Ok(crate::gmm_handler::UlTransportAction::ForwardLcsToLmf { message }) => {
                 if additional_information.is_none() {
                     // TS 24.501 §5.4.5.2.3 g) 1): for this AMF's location services
-                    // application. It has none (no MO-LR service).
+                    // application. That is the answer to a cancellation (#3386), and
+                    // nothing else (no MO-LR service).
+                    if let Some(answer) = crate::deferred_location::answer_of_ue(&message) {
+                        log::info!(
+                            "UE {amf_ue_ngap_id}: cancellation of deferred location {answer}"
+                        );
+                        return Ok(());
+                    }
                     log::info!(
                         "UL location services message ({} B, UE {amf_ue_ngap_id}) without \
                          routing information: not supported, dropped",
@@ -17761,12 +17768,25 @@ impl NgapServer {
                         Err(e) => log::warn!("LCS positioning DL NRPPa send failed: {e}"),
                     }
                 }
-                crate::context::PositioningDlKind::LcsToUe {
-                    message,
-                    lcs_correlation_id,
-                } => {
+                kind @ (crate::context::PositioningDlKind::LcsToUe { .. }
+                | crate::context::PositioningDlKind::LcsOfAmfToUe { .. }) => {
                     let ue = item.amf_ue_ngap_id;
-                    let plain = crate::positioning::build_lcs_dl_nas(&message, &lcs_correlation_id);
+                    let plain = match kind {
+                        crate::context::PositioningDlKind::LcsToUe {
+                            message,
+                            lcs_correlation_id,
+                        } => crate::positioning::build_lcs_dl_nas(&message, &lcs_correlation_id),
+                        crate::context::PositioningDlKind::LcsOfAmfToUe { message } => {
+                            crate::gmm_build::build_dl_nas_transport(
+                                None,
+                                crate::gmm_handler::payload_container_type::LOCATION_SERVICES,
+                                &message,
+                                None,
+                                None,
+                            )
+                        }
+                        _ => None,
+                    };
                     // Never sent unprotected (TS 24.501 §4.4.4.2).
                     let Some(nas) = plain.and_then(|plain| self.protect_nas(ue, &plain)) else {
                         log::warn!("LCS message for UE {ue} not built or not protected; dropped");
@@ -28867,6 +28887,8 @@ mod tests {
     mod connection_end_tests;
     /// #2819, #2820, #2821: the PDU sessions of a UE that moves between AMFs.
     mod context_transfer_tests;
+    /// #3386, #2827, #2828: requests that wait for the UE.
+    mod deferred_location_tests;
     /// #2816: EAP-AKA' between the UE and the AUSF.
     mod eap_authentication_tests;
     /// Handler-level tests asserting what amfd SENDS (#760, ...), in their own file.

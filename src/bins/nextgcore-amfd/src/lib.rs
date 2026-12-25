@@ -9,6 +9,7 @@
 pub mod amf_sm;
 pub mod congestion; // NAS-level congestion control posture (TS 24.501 §5.3.5)
 pub mod context;
+pub mod deferred_location; // #3386: deferred 5GC-MT-LR (TS 23.273 §6.3.1, §6.3.3)
 #[cfg(feature = "demo-d440a-ai-paging")]
 pub mod demo_d440a; // nextgsim#462: demo d440a-ai-paging over paging.strategy recommended-first
 #[cfg(feature = "demo-d440c-nwdaf-paging")]
