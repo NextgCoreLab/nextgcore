@@ -32,6 +32,7 @@ data:
     ignore_stream_ids: false
     upf_addr: upf.nextg-system.svc.cluster.local
     upf_port: 2152
+    as_security_enabled: true
     # --- D446C (nextgsim#485) ---
     agent_enabled: true
     agent_oauth:
