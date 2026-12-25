@@ -8950,7 +8950,19 @@ async fn handle_provide_positioning_info(ue_context_id: &str, request: &SbiReque
         return mandatory_ie_missing("lcsLocation");
     }
 
-    if crate::sbi_path::namf_loc_lmf_enabled() {
+    // #3090, TS 23.273 §6.1.1 step 5: "If UE unaware indication is received by AMF, and
+    // the UE is in CM_IDLE state [...], the steps 6 - 9 are skipped": the LMF is not
+    // asked, and the last known location answers (step 10).
+    let must_not_page =
+        body.get("ueUnawareInd").and_then(Value::as_bool) == Some(true) && !ue_ng_connected(&ue);
+    if must_not_page {
+        log::info!(
+            "[{ue_context_id}] ProvidePositioningInfo: UE unaware positioning of a CM-IDLE UE; \
+             answering with the stored NGAP location"
+        );
+    }
+
+    if !must_not_page && crate::sbi_path::namf_loc_lmf_enabled() {
         match crate::sbi_path::call_lmf_determine_location(&ue, &body).await {
             Ok(mut location_data) => {
                 // The serving cell is added to whatever the LMF computed: it is the
@@ -18973,6 +18985,54 @@ mod tests {
             "and the GMLC's client type carried through, not dropped"
         );
 
+        lmf.stop().await.expect("LMF stop");
+    }
+
+    /// #3090, TS 23.273 §6.1.1 step 5: for a CM-IDLE UE that must not notice, the LMF
+    /// is not asked and the stored location answers; for a connected one the LMF is
+    /// asked and told so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ue_unaware_positioning_of_an_idle_ue_does_not_ask_the_lmf_3090() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let lmf = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
+        lmf.start(move |req: SbiRequest| {
+            let _ = tx.send(req.http.content.clone().unwrap_or_default());
+            async move { SbiResponse::with_status(500) }
+        })
+        .await
+        .expect("stand-in LMF start");
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        std::env::set_var("LMF_SBI_ADDR", "127.0.0.1");
+        std::env::set_var("LMF_SBI_PORT", addr.port().to_string());
+        let mut asked = Vec::new();
+        for (supi, connected) in [
+            ("imsi-001010000309001", true),
+            ("imsi-001010000309002", false),
+        ] {
+            let ue = setup_ue(supi, connected, true);
+            assert_eq!(ue_ng_connected(&ue), connected);
+            let resp = namf_request_handler(
+                SbiRequest::post(format!("/namf-loc/v1/{supi}/provide-pos-info"))
+                    .with_json_body(&json!({
+                        "lcsClientType": "LAWFUL_INTERCEPT_SERVICES",
+                        "lcsLocation": "CURRENT_LOCATION",
+                        "ueUnawareInd": true,
+                    }))
+                    .expect("json"),
+            )
+            .await;
+            assert_eq!(resp.status, 200);
+            assert!(body_json(&resp)["ncgi"].is_object(), "the stored location");
+            asked.push(rx.try_recv().ok());
+        }
+        std::env::remove_var("LMF_SBI_ADDR");
+        std::env::remove_var("LMF_SBI_PORT");
+        let input: Value =
+            serde_json::from_str(asked[0].as_deref().expect("the LMF was asked")).unwrap();
+        assert_eq!(input["ueUnawareInd"], true);
+        assert_eq!(asked[1], None, "the LMF was not asked");
         lmf.stop().await.expect("LMF stop");
     }
 

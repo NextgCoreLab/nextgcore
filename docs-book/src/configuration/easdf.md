@@ -57,6 +57,8 @@ easdf:
     # DNS/UDP listener (dns-udp feature only).
     udp_address: 0.0.0.0
     udp_port: 5353
+    # Who may ask, beside the UEs with a DNS context.
+    allowed_sources: ["10.45.0.0/16"]
 ```
 
 ## YAML parameters
@@ -68,12 +70,21 @@ easdf:
 | `easdf.sbi.client.nrf[0].uri` | `http://127.0.0.1:7777` | NRF for registration and heartbeat. Overrides `--nrf-uri`. |
 | `easdf.eas_map[].fqdn` / `.addresses` | *(empty)* | Static edge FQDN → EAS address map. |
 | `easdf.dns.miss_action` | `nxdomain` | `forward` or `nxdomain`. `forward` without `upstream` warns and falls back to `nxdomain`. |
-| `easdf.dns.upstream` | *(none)* | Upstream DNS server. Reported as `FORWARD` to SBI callers, and **dialled** by the UDP plane. |
+| `easdf.dns.upstream` | *(none)* | Upstream DNS server for a name that no rule, map entry or pattern matched. Reported as `FORWARD` to SBI callers, and **dialled** by the UDP plane. A rule or pattern with its own `forwardTo` goes to that server instead. |
+| `easdf.dns.report_wait_ms` | `300` | How long a DNS answer waits for the report to the SMF. `0`: not at all. |
+| `easdf.dns.smf_lost_grace_s` | `300` | How long an SMF is unknown to the NRF before its DNS contexts are removed. |
 | `easdf.dns.udp_address` | `127.0.0.1` (loopback, #1308) | UDP listener bind address. `dns-udp` only; overrides `--dns-udp-addr`. |
 | `easdf.dns.udp_port` | `53` | UDP listener port. `dns-udp` only; overrides `--dns-udp-port`. |
+| `easdf.dns.listeners[]` | *(none)* | One UDP listener for each data network: `address`, `port` (default `udp_port`), `dnn`, `s_nssai` (`sst`, `sd`). Replaces `udp_address`. `dns-udp` only. |
+| `easdf.dns.allowed_sources[]` | *(none)* | IP networks (`address/length`) that may ask, beside the UEs with a DNS context. `dns-udp` only. |
+| `easdf.dns.max_queries` | `1024` | Queries in progress, all listeners together. `dns-udp` only. |
+| `easdf.dns.max_queries_per_source` | `64` | The same for one IPv4 address or one IPv6 /64. `dns-udp` only. |
+| `easdf.dns.max_forwards` | `256` | Queries that wait for an upstream at the same time, each with its own socket. `dns-udp` only. |
 
 `upstream` accepts a bare IP address (port 53 assumed) or `address:port`. A **hostname is
-refused**, with a warning: the EASDF would have to ask a resolver to find its own resolver.
+refused**: the EASDF would have to ask a resolver to find its own resolver. In the configuration
+it gives a warning, and the queries it is meant for are answered `SERVFAIL`. In a rule or a baseline
+pattern the create or update is answered `400 OPTIONAL_IE_INCORRECT`.
 
 ## Command-line flags
 
@@ -133,9 +144,39 @@ Attribution differs by transport, and this is the part worth understanding:
   context, and the EASDF indexes it. A query from an address no context claims falls through to
   step 2.
 
-If two live contexts claim one UE address, the **newer** wins and the collision is logged with both
-context ids: an SMF assigns a UE address to one live session at a time, so a collision means the
-older context's DELETE was lost.
+### Equal addresses in several data networks
+
+Two data networks can give one private address to two UEs (TS 23.501 §5.6.12). The EASDF keeps the
+`dnn` and `sNssai` of each context. Give each data network its own entry in `easdf.dns.listeners`; a
+listener finds only the sessions of its network:
+
+```yaml
+easdf:
+  dns:
+    listeners:
+      - { address: 10.10.1.53, dnn: internet }
+      - { address: 10.10.2.53, dnn: corp, s_nssai: { sst: 1, sd: "00000a" } }
+```
+
+A listener without `dnn` and `s_nssai` serves every network. If more than one context fits a query
+there, no session rule is applied and the query goes on with step 2.
+
+## When a DNS context ends
+
+- The SMF deletes it.
+- A newer context of the same SMF and data network has its UE address. Then the DELETE of the older
+  one was lost, and it is removed with a warning. If that DELETE comes later it is answered `204`.
+- Its SMF is not registered at the NRF for `smf_lost_grace_s`. The EASDF asks the NRF every 30 s. An
+  NRF that does not answer changes nothing. Contexts without a verified owner (`dev`) are not covered.
+
+## Who may ask over UDP
+
+Under `production` the listener serves the UEs that have a DNS context and the networks in
+`allowed_sources`. Everybody else gets `REFUSED`, and nothing is forwarded for them. Under `dev` it
+serves everybody until `allowed_sources` is set.
+
+A query above `max_queries` or `max_queries_per_source` is dropped without an answer. One above
+`max_forwards` gets `SERVFAIL`.
 
 **Not implemented:** `ueIpv6Prefix`. Matching a source address against a prefix is a different
 operation from an exact lookup, and treating the network address as the UE's would answer for one
@@ -149,12 +190,16 @@ to the static map over UDP.
 | `A` / `AAAA` | edge-served, matching family | `NOERROR` + records, `AA` set, TTL 30s |
 | `A` / `AAAA` | edge-served, no address of that family | `NOERROR`, no records (NODATA) — **not** NXDOMAIN |
 | any other type (`MX`, `SVCB`, …) | edge-served | `NOERROR`, no records (NODATA) |
-| any | miss, `upstream` configured | the upstream's own reply, relayed **verbatim** |
+| any | miss with `upstream` configured, or a rule with its own server | that server's reply, relayed **verbatim** |
 | any | miss, no upstream | `NXDOMAIN` |
-| any | `upstream` configured but unreachable | `SERVFAIL` — never NXDOMAIN |
+| any | the server cannot be reached or used | `SERVFAIL` — never NXDOMAIN |
+| any | the source may not ask | `REFUSED` |
 | class other than `IN`, or a non-`QUERY` opcode | — | `NOTIMP` |
 | malformed, ID readable | — | `FORMERR` |
 | malformed, too short to hold an ID | — | no reply |
+
+A reply counts only when it comes from the address and port that was asked, with the ID and the
+question of the query. Other datagrams are skipped, and the wait goes on.
 
 NODATA rather than NXDOMAIN for a wrong-family or unserved type is deliberate: the name
 demonstrably exists, and telling a dual-stack resolver it does not would stop it asking for the
@@ -170,12 +215,29 @@ keep a UE pointed at an EAS the network has moved away from.
 
 ## DNS message reporting
 
-A handling rule with `reportInd: true` causes the EASDF to POST a DNS-message report to the
-context's notification URI (`notificationUri` on create) before answering the query — on both
-transports. That is how the SMF learns the resolved EAS address and can drive UL-CL / PSA
-re-selection. The report is awaited before the answer goes out, so the SMF is never told about an
-address the UE already has. A failed report is logged and swallowed: the UE's DNS answer is not held
-hostage to the SMF's reachability, and the EASDF has no retry queue.
+For a query under a handling rule with `reportInd: true` the EASDF POSTs one report to the context's
+notification URI (`notificationUri` on create), on both transports. Over UDP it has the EAS addresses
+also when an upstream answered; over SBI the caller does the forward, so a `FORWARD` report has none.
+That is how the SMF learns the resolved EAS address and can drive UL-CL / PSA re-selection.
+
+The DNS answer waits for the report, so that the SMF knows the address first, but only for
+`report_wait_ms`. Then the answer goes out and the report goes on for up to 5 s. After three failed or
+late reports in a row the answers do not wait for that SMF for 30 s. A report that fails is not
+repeated.
+
+## Metrics
+
+`/metrics` listens on `NEXTGCORE_METRICS_BIND` (loopback by default) and `EASDF_METRICS_PORT` (9090).
+
+| Metric | Labels |
+|---|---|
+| `easdf_dns_contexts`, `easdf_dns_contexts_limit` | — |
+| `easdf_dns_context_creates_total` | `result`: `created`, `refused_full` (507) |
+| `easdf_dns_contexts_removed_total` | `reason`: `deleted`, `taken_over`, `smf_lost` |
+| `easdf_dns_queries_refused_total` | `reason`: `query_limit`, `per_source_limit`, `forward_limit`, `source` |
+| `easdf_dns_queries_without_session_total` | `reason`: `no_context`, `ambiguous` |
+| `easdf_dns_reports_total` | `result`: `delivered`, `refused`, `failed`, `dropped` |
+| `easdf_dns_report_waits_total` | `outcome`: `in_time`, `failed`, `late`, `skipped` |
 
 ## Not in the shipped deployment
 

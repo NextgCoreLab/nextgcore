@@ -1583,7 +1583,7 @@ async fn a_context_that_changes_when_its_connection_ends_does_not_move() {
         let context = s.clone();
         s.reauth_rollback = Some(Box::new(ReauthRollback {
             context,
-            had_emergency_context: false,
+            emergency: None,
             requested_capability_id: None,
             authenticated: true,
         }));

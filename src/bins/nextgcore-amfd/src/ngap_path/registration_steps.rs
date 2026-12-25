@@ -47,8 +47,13 @@ pub(super) struct RegistrationProcedure {
     pub(super) request: Vec<u8>,
     /// The step whose answer the procedure waits for.
     pub(super) step: Option<u64>,
-    /// The UE gave its SUCI in this procedure, so the AUSF says who it is.
-    pub(super) by_suci: bool,
+    /// The REGISTRATION REQUEST passed the integrity check under the 5G NAS security context
+    /// that the registered UE uses, and with an integrity algorithm: under 5G-IA0 every
+    /// message passes. A context mapped from what the request itself brings would not count;
+    /// the AMF makes none.
+    pub(super) verified: bool,
+    /// The authentication whose result the procedure waits for.
+    pub(super) authentication: Option<RunningAuthentication>,
     /// The EAP exchange that authenticates the UE. It ends with the procedure, so that a
     /// message or an answer of an earlier one finds nothing.
     pub(super) eap: Option<EapExchange>,
@@ -106,7 +111,7 @@ impl std::fmt::Debug for StepAnswer {
 pub(super) enum StepResult {
     /// `None`: there is no context to go on with.
     Transfer(Option<Box<TransferredContext>>),
-    Authentication(SbiResult<AusfAuthentication>),
+    Authentication(SbiResult<(RunningAuthentication, AusfAuthentication)>),
     Confirmation(SbiResult<AusfConfirmResponse>),
     EapSession(SbiResult<EapSessionAnswer>),
     Completion(Box<Completed>),

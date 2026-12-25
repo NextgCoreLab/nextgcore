@@ -26,6 +26,8 @@ serde_json.workspace = true
 uuid.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
+# #2988: TacRange `pattern` (TS 29.510 §6.1.6.2.28), as in the NRF.
+regex = { version = "1.12", default-features = false, features = ["std", "perf"] }
 
 [dev-dependencies]
 proptest.workspace = true

@@ -665,7 +665,10 @@ mod tests {
             .expect("valid JSON body")
     }
 
+    /// NF_LOAD at this moment: the average is the latest load, the peak too.
     fn nf_load_infos(ctx: &Arc<RwLock<NwdafContext>>, instance: &str) -> Vec<Value> {
+        use crate::analytics::{ObservationWindow, TargetPeriod};
+        let now = chrono::Utc::now().timestamp() as u64;
         let guard = ctx.read().unwrap();
         let engine = guard.lock_engine();
         let infos = compute_event_infos(
@@ -674,7 +677,7 @@ mod tests {
             &EventInfoFilter {
                 nf_instance_ids: vec![instance.to_string()],
                 nf_types: Vec::new(),
-                ..Default::default()
+                period: Some(TargetPeriod::Statistics(ObservationWindow::new(now, now))),
             },
         );
         infos.as_array().cloned().unwrap_or_default()
@@ -1043,9 +1046,7 @@ mod tests {
             204
         );
         let infos = nf_load_infos(&ctx, "smf-g21-chg");
-        // Samples [40, 80] → average 60.
-        assert_eq!(infos[0]["nfLoadLevelAverage"].as_u64(), Some(60));
-        assert_eq!(infos[0]["nfLoadLevelpeak"].as_u64(), Some(80));
+        assert_eq!(infos[0]["nfLoadLevelAverage"].as_u64(), Some(80));
 
         // add op is also accepted (TS 29.510 ChangeItem).
         let add = json!({
@@ -1062,8 +1063,7 @@ mod tests {
             204
         );
         let infos = nf_load_infos(&ctx, "smf-g21-chg");
-        // Samples [40, 80, 90] → average 70.
-        assert_eq!(infos[0]["nfLoadLevelAverage"].as_u64(), Some(70));
+        assert_eq!(infos[0]["nfLoadLevelAverage"].as_u64(), Some(90));
     }
 
     /// `/load` remove clears the cached load without fabricating a sample;

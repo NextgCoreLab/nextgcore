@@ -25,7 +25,7 @@
 //! documented behaviour, and a resolver that wants the rest retries over TCP
 //! against an upstream, not against the EASDF.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Fixed DNS header size (RFC 1035 §4.1.1).
 pub const HEADER_LEN: usize = 12;
@@ -55,6 +55,7 @@ pub mod rcode {
     pub const SERV_FAIL: u8 = 2;
     pub const NX_DOMAIN: u8 = 3;
     pub const NOT_IMP: u8 = 4;
+    pub const REFUSED: u8 = 5;
 }
 
 /// RR/query types this codec names.
@@ -144,6 +145,14 @@ pub enum Record {
 }
 
 impl Record {
+    /// The address the record carries.
+    pub fn address(&self) -> IpAddr {
+        match *self {
+            Self::A(v4) => v4.into(),
+            Self::Aaaa(v6) => v6.into(),
+        }
+    }
+
     fn rr_type(&self) -> u16 {
         match self {
             Self::A(_) => qtype::A,
