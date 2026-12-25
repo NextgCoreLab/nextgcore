@@ -4955,15 +4955,7 @@ mod tests {
     /// are #1881's `n32_peer_client_tls` check.)
     #[test]
     fn production_checks_the_tls_files_at_startup_1870() {
-        let dir = std::env::temp_dir().join(format!(
-            "h2-1870-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_dir::test_dir("h2-1870");
         let file = |name: &str| {
             let p = dir.join(name);
             std::fs::write(&p, "pem").unwrap();
@@ -5037,15 +5029,7 @@ mod tests {
     /// dials none of the targets, admitted or not.
     #[tokio::test]
     async fn a_redirect_of_the_target_nf_is_relayed_and_not_followed_1870() {
-        let dir = std::env::temp_dir().join(format!(
-            "h2-1870-redir-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_dir::test_dir("h2-1870-redir");
         let pem = localhost_pem(&dir);
         let (off_plmn, off_addr) = bare_listener();
         let (cleartext, clear_addr) = bare_listener();
@@ -5123,15 +5107,7 @@ mod sbi_profile_tests_1795 {
     /// production case serves cleartext and the first assertion fails.
     #[test]
     fn the_sbi_listener_follows_the_sbi_profile_1795() {
-        let dir = std::env::temp_dir().join(format!(
-            "seppd-1795-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_dir::test_dir("seppd-1795");
         let file = |n: &str| {
             let p = dir.join(n);
             std::fs::write(&p, "pem").unwrap();

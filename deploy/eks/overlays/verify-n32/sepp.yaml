@@ -104,6 +104,8 @@ spec:
             - "sepp.5gc.mnc002.mcc002.3gppnetwork.org=002:02"
             - "--peer-ca"
             - "sepp.5gc.mnc002.mcc002.3gppnetwork.org=/etc/nextgcore/pki/other-ca.crt"
+            - "--n32-crl"
+            - "/etc/nextgcore/pki/peer-crls.pem"
             - "--n32f-target-port"
             - "7443"
             - "--n32f-target-port"
@@ -313,6 +315,8 @@ spec:
             - "sepp.5gc.mnc070.mcc999.3gppnetwork.org=999:70"
             - "--peer-ca"
             - "sepp.5gc.mnc070.mcc999.3gppnetwork.org=/etc/nextgcore/pki/home-ca.crt"
+            - "--n32-crl"
+            - "/etc/nextgcore/pki/peer-crls.pem"
           ports:
             - containerPort: 7777
               name: sbi

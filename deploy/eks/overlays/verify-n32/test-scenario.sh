@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Self-tests of verify-n32, no cluster (CI runs every overlay's):
-#   1. pki.sh: each certificate is of the CA it should be of, and no CA key is left;
+#   1. pki.sh: each certificate is of the CA it should be of, each SEPP has the revocation
+#      lists for its peers, and no CA key is left;
 #   2. target.sh: against a stub openssl, it takes a request apart and answers it;
 #   3. scenario.sh against a stub kubectl that answers like the SEPPs and the home NFs:
 #      it passes, each request has what cases.txt says, one case can be run alone, and it
@@ -35,7 +36,24 @@ n32-peer/visited visited sepp.5gc.mnc001.mcc001
 n32-peer/other other sepp.5gc.mnc002.mcc002
 n32-peer/wrong-ca other sepp.5gc.mnc001.mcc001
 n32-peer/nf visited amf.5gc.mnc001.mcc001
+n32-peer/revoked other sepp.5gc.mnc002.mcc002
 CERTS
+# lists SEPP CA...: whether the SEPP has a revocation list of each CA, in that order, with a
+# good signature. (LibreSSL cannot verify certificates that name a URN.)
+lists() {
+  local at="${T}/pki/$1" ca i=0 one; shift
+  [[ "$(grep -c 'BEGIN X509 CRL' "${at}/peer-crls.pem")" == "$#" ]] || return 1
+  for ca in "$@"; do
+    i=$((i + 1))
+    one="$(awk -v n="${i}" '/BEGIN X509 CRL/ {k++} k == n' "${at}/peer-crls.pem")"
+    openssl crl -noout -CAfile "${at}/${ca}-ca.crt" 2>&1 <<<"${one}" | grep -q 'verify OK' || return 1
+  done
+}
+lists sepp-home visited other && ok "the home SEPP has the lists of the CAs of its peers" || nok "the lists of the home SEPP"
+lists sepp-visited home && ok "the visited SEPP has the list of the home CA" || nok "the list of the visited SEPP"
+revoked="$(awk '/BEGIN X509 CRL/ {k++} k == 2' "${T}/pki/sepp-home/peer-crls.pem" | openssl crl -noout -text | sed -n 's/.*Serial Number: *//p')"
+[[ "serial=${revoked}" == "$(openssl x509 -in "${T}/pki/n32-peer/revoked.crt" -noout -serial)" ]] \
+  && ok "only n32-peer/revoked is revoked" || nok "revoked: ${revoked}"
 [[ -z "$(find "${T}/pki" -name '*ca*.key' ! -name wrong-ca.key)" && ! -e "${T}/pki/ca" ]] \
   && ok "no CA key is left" || nok "a CA key is left"
 
@@ -270,7 +288,7 @@ while read -r name _ to cert _; do
   [[ "${to}" == sepps ]] && at=::sepp-visited:7777 || at=::sepp-home:7778
   has "${name}" "${P}/${cert}.crt" "${P}/${cert}.key" "${at}"
 done < <(grep -vE '^(#|$)' "${here}/cases.txt" | awk '$2 !~ /^(prins|recovery-.*)$/')
-for c in get post direct other-cert wrong-ca token-plmn origin-plmn; do has "${c}" "${NRF}"; done
+for c in get post direct other-cert wrong-ca revoked token-plmn origin-plmn; do has "${c}" "${NRF}"; done
 for c in redirect-307 redirect-308 multipart; do has "${c}" "${UDM}"; done
 for c in direct other-cert wrong-ca token-plmn origin-plmn multipart.after; do has "${c}" "${VIA}"; done
 for c in direct other-cert wrong-ca multipart.after; do lacks "${c}" "${ORIGIN}"; done
@@ -411,6 +429,7 @@ def sepp(name):
     assert env['NEXTGCORE_SBI_PROFILE'] == 'production', name
     assert not any('insecure' in a for a in c['args']), name
     pairs = list(zip(c['args'], c['args'][1:]))
+    assert ('--n32-crl', '/etc/nextgcore/pki/peer-crls.pem') in pairs, name
     values = lambda flag: dict(v.split('=', 1) for f, v in pairs if f == flag)
     return values('--peer-plmn'), values('--peer-ca')
 H, V, O = (f'sepp.5gc.mnc{n}.mcc{c}.3gppnetwork.org' for n, c in (('070', '999'), ('001', '001'), ('002', '002')))

@@ -26,8 +26,17 @@ openssl req -new -key sepp2.key -out sepp2.csr \
 openssl x509 -req -days 365 -in sepp2.csr -CA ca.crt -CAkey ca.key \
     -CAcreateserial -out sepp2.crt
 
-echo "Cleaning up CSR files..."
-rm -f sepp1.csr sepp2.csr
+echo "Generating the revocation list of the CA..."
+# The revocation list of the CA, with no certificate in it, for --n32-crl of both SEPPs
+: > ca.index
+echo 01 > ca.number
+printf '%s\n' '[ca]' 'default_ca=ca' 'database=ca.index' 'crlnumber=ca.number' \
+    'default_md=sha256' 'default_crl_days=365' 'crl_extensions=ext' \
+    '[ext]' 'authorityKeyIdentifier=keyid' > ca.cnf
+openssl ca -gencrl -config ca.cnf -cert ca.crt -keyfile ca.key -out ca.crl
+
+echo "Cleaning up..."
+rm -f sepp1.csr sepp2.csr ca.cnf ca.index ca.number ca.number.old
 
 echo "Done! Generated certificates:"
-ls -la *.crt *.key
+ls -la ./*.crt ./*.key ./*.crl
