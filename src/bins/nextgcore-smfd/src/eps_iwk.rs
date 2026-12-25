@@ -1129,6 +1129,7 @@ mod tests {
                     ul_tunnel: (1, [10, 45, 0, 1]),
                     data_forwarding_not_possible: false,
                     direct_forwarding_path_availability: false,
+                    security: None,
                     flows: crate::default_flow(1, 9, level),
                 })
                 .expect("encode");

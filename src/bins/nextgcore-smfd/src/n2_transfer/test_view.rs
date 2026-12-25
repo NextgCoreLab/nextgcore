@@ -58,6 +58,8 @@ pub(crate) struct SetupRequestView {
     pub flows: Vec<(u8, FlowQos, Option<u8>)>,
     pub data_forwarding_not_possible: bool,
     pub direct_forwarding_path_availability: bool,
+    /// Integrity, confidentiality, and the maximum integrity protected UL and DL rate.
+    pub security: Option<(u8, u8, Option<u8>, Option<u8>)>,
 }
 
 impl SetupRequestView {
@@ -82,12 +84,25 @@ pub(crate) fn setup_request(bytes: &[u8]) -> SetupRequestView {
         flows: Vec::new(),
         data_forwarding_not_possible: false,
         direct_forwarding_path_availability: false,
+        security: None,
     };
     for ie in t.protocol_i_es.0 {
         match ie.value {
             Ie::Id_PDUSessionAggregateMaximumBitRate(a) => v.ambr = Some(ambr(&a)),
             Ie::Id_UL_NGU_UP_TNLInformation(t) => {
                 v.ul = endpoint("view", t, Vec::new()).expect("a GTP tunnel")
+            }
+            Ie::Id_SecurityIndication(s) => {
+                use g::SecurityIndicationIE_Extensions_EntryExtensionValue as Ext;
+                let dl = s.ie_extensions.map(|e| match e.0[0].extension_value {
+                    Ext::Id_MaximumIntegrityProtectedDataRate_DL(ref rate) => rate.0,
+                });
+                v.security = Some((
+                    s.integrity_protection_indication.0,
+                    s.confidentiality_protection_indication.0,
+                    s.maximum_integrity_protected_data_rate_ul.map(|r| r.0),
+                    dl,
+                ));
             }
             Ie::Id_DataForwardingNotPossible(_) => v.data_forwarding_not_possible = true,
             Ie::Id_DirectForwardingPathAvailability(_) => {

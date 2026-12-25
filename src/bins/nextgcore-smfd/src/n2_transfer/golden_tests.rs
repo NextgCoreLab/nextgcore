@@ -96,21 +96,45 @@ fn flow() -> impl Strategy<Value = QosFlowSetup> {
         )
 }
 
+fn security() -> impl Strategy<Value = Option<Enforcement>> {
+    let protection = || {
+        proptest::sample::select(vec![
+            Protection::Required,
+            Protection::Preferred,
+            Protection::NotNeeded,
+        ])
+    };
+    let rate = || proptest::sample::select(vec![0x00u8, 0xFF]);
+    proptest::option::of((protection(), protection(), rate(), rate()).prop_map(
+        |(up_integr, up_confid, ul, dl)| {
+            let policy = UpSecurity {
+                up_integr,
+                up_confid,
+            };
+            Enforcement::new(policy, Some((ul, dl))).expect("the UE has a rate")
+        },
+    ))
+}
+
 fn setup_request() -> impl Strategy<Value = SetupRequest> {
     (
         proptest::option::of((bit_rate(), bit_rate())),
         tunnel(),
         any::<bool>(),
         any::<bool>(),
+        security(),
         proptest::collection::vec(flow(), 1..=4),
     )
-        .prop_map(|(ambr, ul_tunnel, dfnp, dfpa, flows)| SetupRequest {
-            ambr,
-            ul_tunnel,
-            data_forwarding_not_possible: dfnp,
-            direct_forwarding_path_availability: dfpa,
-            flows,
-        })
+        .prop_map(
+            |(ambr, ul_tunnel, dfnp, dfpa, security, flows)| SetupRequest {
+                ambr,
+                ul_tunnel,
+                data_forwarding_not_possible: dfnp,
+                direct_forwarding_path_availability: dfpa,
+                security,
+                flows,
+            },
+        )
 }
 
 fn qfis(range: std::ops::RangeInclusive<usize>) -> impl Strategy<Value = Vec<u8>> {
@@ -214,7 +238,7 @@ proptest! {
     #[test]
     fn path_switch_acknowledge_transfer_is_the_derived_octets(ul in proptest::option::of(tunnel())) {
         prop_assert_eq!(
-            path_switch_request_acknowledge_transfer(ul).unwrap(),
+            path_switch_request_acknowledge_transfer(ul, None).unwrap(),
             golden::path_switch_request_acknowledge_octets(ul)
         );
     }
@@ -232,6 +256,7 @@ fn the_derivations_agree_with_the_independent_vectors() {
         ul_tunnel: (0x0001_0001, [10, 45, 0, 1]),
         data_forwarding_not_possible: false,
         direct_forwarding_path_availability: false,
+        security: None,
         flows: vec![QosFlowSetup {
             qos_monitoring: None,
             qfi: 1,
@@ -300,7 +325,7 @@ fn cause_transfers_are_the_derived_octets() {
 #[test]
 fn an_empty_path_switch_acknowledge_is_one_zero_octet() {
     assert_eq!(
-        path_switch_request_acknowledge_transfer(None).unwrap(),
+        path_switch_request_acknowledge_transfer(None, None).unwrap(),
         [0x00]
     );
 }
@@ -343,7 +368,7 @@ fn an_empty_path_switch_acknowledge_is_one_zero_octet() {
 #[test]
 fn path_switch_acknowledge_follows_the_schema_not_the_pre_590_layout() {
     let ul = (0x0001_0001, [10, 45, 0, 1]);
-    let new = path_switch_request_acknowledge_transfer(Some(ul)).unwrap();
+    let new = path_switch_request_acknowledge_transfer(Some(ul), None).unwrap();
     let old = [
         0x40, 0x07, 0xc0, 0x0a, 0x2d, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01,
     ];
@@ -380,6 +405,7 @@ fn out_of_range_values_are_refused() {
         ul_tunnel: (1, [10, 0, 0, 1]),
         data_forwarding_not_possible: false,
         direct_forwarding_path_availability: false,
+        security: None,
         flows: vec![QosFlowSetup {
             qos_monitoring: None,
             qfi: 1,

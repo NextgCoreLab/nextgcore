@@ -126,6 +126,7 @@ Counted at the Nsmf_PDUSession_CreateSMContext answer (TS 29.502 §5.2.2.2), mod
 | `smf_session_abandoned_total` | counter | | establishments whose caller (the AMF's request) went away before the answer, e.g. a stream reset or timeout (#1874). Not in the request/success/failure counts, which count answers. The establishment still runs to completion on its own task, or to its rollback |
 | `smf_session_abandoned_released_total` | counter | | of those, the ones that had established a session: released (N4 session, SM policy, address, NSACF, UECM, SDM, EASDF) because the AMF never received its `smContextRef` |
 | `smf_session_failure_cause_total` | counter | `cause`: the 5GSM cause of the PDU SESSION ESTABLISHMENT REJECT (0..255, TS 24.501 §9.11.4.2), or `none` when the answer carries no N1 reject | refusals by cause |
+| `smf_limit_refusals_total` | counter | `limit` (`ue`, `session`) | sessions refused because the SMF holds as many as `global.max.ue` allows |
 
 ### SMF release-cleanup reconciler (`src/bins/nextgcore-smfd/src/reconcile.rs`, #1875)
 
@@ -136,6 +137,8 @@ Release-side cleanups (NSACF DECREASE, SM policy delete, UECM deregistration, SD
 | `smf_release_cleanups_pending` | gauge | `kind` | cleanups parked now |
 | `smf_release_cleanups_parked_total` | counter | `kind` | cleanups that failed and were parked |
 | `smf_event_notifications_total` | counter | `result` | Nsmf_EventExposure notifications: `delivered`, `refused` (another answer, not sent again), `failed` (one attempt: no answer, 429 or 5xx), `dropped` (given up after 5 attempts, or more than 256 waiting for one subscription) |
+| `smf_state_write_duration_seconds` | histogram | | Time of one write of the state file, with its snapshot; an establishment waits for up to four |
+| `smf_state_write_failures_total` | counter | | Writes of the state file that failed: the changes are in memory only until one succeeds |
 | `smf_release_cleanups_reconciled_total` | counter | `kind`, `result` (`delivered`, `superseded`, `refused`, `abandoned`) | parked cleanups the reconciler ended |
 
 ### SMF unconfirmed session deletions (`src/bins/nextgcore-smfd/src/n4_release.rs`, #2658)
