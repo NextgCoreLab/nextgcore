@@ -509,6 +509,11 @@ impl Completed {
     }
 }
 
+/// The longest a registration waits for the SDM subscription, without which it goes on. The
+/// UDM answers within 3 s, also when its UDR does not: a subscription that it makes is
+/// known here then, and no second one is asked for.
+const SDM_SUBSCRIBE_WAIT: Duration = Duration::from_secs(4);
+
 /// The longest a registration waits for the NSSF.
 const NSSF_WAIT: Duration = Duration::from_secs(2);
 
@@ -607,17 +612,25 @@ async fn make_completion_calls(
     // The subscription can be what makes the UE a priority one (TS 29.500 §6.8.4).
     ue.amf_ue.priority_subscription = am_data.priority_subscription;
     let priority = ue.sbi_priority();
-    with_priority(
+    let subscribed = with_priority(
         priority,
-        within(until, subscribe_to_udm_sdm(ue, &udm.0, udm.1, &supi)),
+        within(
+            until.min(tokio::time::Instant::now() + SDM_SUBSCRIBE_WAIT),
+            subscribe_to_udm_sdm(ue, &udm.0, udm.1, &supi),
+        ),
     )
-    .await
-    .map_err(|e| failed("Nudm_SDM_Subscribe", e))?;
-    done.sdm = ue.sdm_subscription_id.clone().map(|id| SdmSubscription {
-        id,
-        udm,
-        token: ue.amf_ue.sdm_notify_token.clone(),
-    });
+    .await;
+    match subscribed {
+        Ok(()) => {
+            done.sdm = ue.sdm_subscription_id.clone().map(|id| SdmSubscription {
+                id,
+                udm,
+                token: ue.amf_ue.sdm_notify_token.clone(),
+            });
+        }
+        // The UE is served with the data that was read ([`super::sdm_subscription`]).
+        Err(e) => log::warn!("registration goes on without Nudm_SDM_Subscribe: {e}"),
+    }
 
     with_priority(
         priority,
@@ -1115,6 +1128,8 @@ impl NgapServer {
                 self.end_sdm_subscription(&supi, old, old_udm.unwrap_or(udm));
             }
         }
+        // One of the registration before stands.
+        state.sdm_subscription_due = state.sdm_subscription_id.is_none();
         if let Some(AmPolicyAssociation { id, pcf, token }) = am_policy {
             let held = &mut state.amf_ue.policy_association;
             held.id = Some(id.clone());
@@ -1273,7 +1288,12 @@ impl NgapServer {
     }
 
     /// End an SDM subscription at the UDM that holds it, off the NGAP task.
-    fn end_sdm_subscription(&mut self, supi: &str, id: String, (host, port): (String, u16)) {
+    pub(super) fn end_sdm_subscription(
+        &mut self,
+        supi: &str,
+        id: String,
+        (host, port): (String, u16),
+    ) {
         let supi = supi.to_string();
         self.spawn_cleanup(async move {
             end_replaced_sdm_subscription(&host, port, &supi, &id).await;

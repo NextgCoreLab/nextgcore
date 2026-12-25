@@ -385,6 +385,7 @@ mod mbs_broadcast;
 /// #2797: the SBI calls of a registration, off the NGAP task.
 pub(crate) mod registration_steps;
 mod running_authentication;
+pub(crate) mod sdm_subscription;
 /// #686: UE contexts survive an AMF restart.
 pub mod ue_context_store;
 /// #686 PR 2: an AMF of the AMF Set takes over a UE whose AMF failed.
@@ -1488,6 +1489,8 @@ pub struct UeNasContext {
     /// of an earlier one of this subscriber ([`NgapServer::process_udm_purges`]), or for the
     /// end of another one's completion ([`NgapServer::await_completion`]).
     waits_for_udm_purge: bool,
+    /// The registration was completed without an SDM subscription at the UDM.
+    sdm_subscription_due: bool,
     /// The registration procedure that runs, and the peer's answer it waits for (#2797).
     procedure: RegistrationProcedure,
     /// The UE on this connection is asked for its SUCI, also when its request has a 5G-GUTI
@@ -1880,6 +1883,7 @@ impl std::fmt::Debug for UeNasContext {
         d.field("registered", &self.registered);
         d.field("pei_requested", &self.pei_requested);
         d.field("waits_for_udm_purge", &self.waits_for_udm_purge);
+        d.field("sdm_subscription_due", &self.sdm_subscription_due);
         d.field("step", &self.procedure.step);
         d.field("identity_requested", &self.identity_requested);
         d.field("identify_by_suci", &self.identify_by_suci);
@@ -2264,6 +2268,7 @@ impl UeNasContext {
             registered: false,
             pei_requested: false,
             waits_for_udm_purge: false,
+            sdm_subscription_due: false,
             procedure: RegistrationProcedure::default(),
             identify_by_suci: false,
             retx: None,
@@ -2785,6 +2790,8 @@ pub struct NgapServer {
     supersede_barriers: HashMap<u64, SupersedeBarrier>,
     /// The UDM purges running off this task, by SUPI. See [`NgapServer::spawn_udm_purge`].
     udm_purges: HashMap<String, UdmPurge>,
+    /// The UEs to subscribe for that registered without an SDM subscription.
+    late_subscriptions: sdm_subscription::LateSubscriptions,
     /// How many of them run at once: apart from `sbi_offload`, so a slow UDM does not hold
     /// up the other UEs' exchanges.
     udm_purge_permits: Arc<tokio::sync::Semaphore>,
@@ -3621,6 +3628,7 @@ impl NgapServer {
             racs_assigns: HashMap::new(),
             supersede_barriers: HashMap::new(),
             udm_purges: HashMap::new(),
+            late_subscriptions: Default::default(),
             udm_purge_permits: Arc::new(tokio::sync::Semaphore::new(MAX_UDM_PURGES)),
             awaited_udm_purge_permits: Arc::new(tokio::sync::Semaphore::new(MAX_UDM_PURGES)),
             held_positioning: Vec::new(),
@@ -9555,6 +9563,7 @@ impl NgapServer {
         amf_ue_ngap_id: u64,
         ran_ue_ngap_id: u32,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        self.subscribe_late(amf_ue_ngap_id);
         Box::pin(self.send_registration_accept_unboxed(
             association_id,
             amf_ue_ngap_id,
@@ -16600,6 +16609,9 @@ impl NgapServer {
                 }
                 crate::sbi_offload::SbiOutcome::TakeoverUecm(answer) => {
                     self.apply_takeover_uecm(answer);
+                }
+                crate::sbi_offload::SbiOutcome::LateSdmSubscription(answer) => {
+                    self.apply_late_sdm_subscription(answer);
                 }
                 crate::sbi_offload::SbiOutcome::DeregOwner(answer) => {
                     Box::pin(self.apply_dereg_owner(answer)).await;
@@ -28905,6 +28917,8 @@ mod tests {
     mod reject_path_tests;
     /// #3281: the SBI Message Priority of the requests of a UE's procedures.
     mod sbi_priority_tests;
+    /// #3398: a registration that goes on without an SDM subscription.
+    mod sdm_subscription_tests;
     /// #2793, #2794, #2815: the slices of a registration and of its PDU sessions.
     mod slice_selection_tests;
     mod transfer_verification_tests;

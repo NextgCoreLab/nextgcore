@@ -80,14 +80,15 @@ pub fn set(cap: SessionAmbrCap) {
 }
 
 /// The keys of `pcf.policy`. Each has a reader: this module, `emergency_dnn`,
-/// `udr_required`, `ue_rules` and `home_plmn`. A key that is missing here stops the PCF at
+/// `udr_required`, `ue_rules`, `home_plmn` and `am_policy`. A key that is missing here stops the PCF at
 /// start-up, however well it is read and documented.
-pub(crate) const POLICY_KEYS: [&str; 5] = [
+pub(crate) const POLICY_KEYS: [&str; 6] = [
     "session_ambr_cap",
     "emergency_dnns",
     "udr_required",
     "ue_requested_5qis",
     "home_plmns",
+    "am_categories",
 ];
 
 /// The setting a config root states: `pcf.policy.session_ambr_cap`, the default
