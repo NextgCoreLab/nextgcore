@@ -136,6 +136,7 @@ pub fn render_prometheus() -> String {
         let value = u8::from(!node.needs_handshake());
         out.push_str(&format!("{name}{labels} {value}\n"));
     }
+    crate::rate_limit::render_metrics(&mut out);
     out
 }
 

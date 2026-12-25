@@ -152,10 +152,20 @@ subscribe() {
   printf '{"nfStatusNotificationUri":%s"%s"}' "${space}" "${uri}" \
     | send "${name}" "${to}" "${cert}" "${SUBSCRIPTIONS}" -H "3gpp-Sbi-Target-apiRoot: https://${nf}" "${JSON[@]}" "$@"
 }
-# handshake NAME TO CERT SENDER MCC MNC: an N32-c capability exchange.
+# handshake NAME TO CERT SENDER MCC MNC [QUERY]: an N32-c capability exchange.
 handshake() {
   printf '{"sender": "%s", "supportedSecCapabilityList": ["TLS"], "plmnIdList": [{"mcc": "%s", "mnc": "%s"}]}' "$4" "$5" "$6" \
-    | send "$1" "$2" "$3" /n32c-handshake/v1/exchange-capability "${JSON[@]}"
+    | send "$1" "$2" "$3" "/n32c-handshake/v1/exchange-capability${7:-}" "${JSON[@]}"
+}
+# first STATUS NAME: of many answers in $S/NAME.txt keep the first with STATUS, else the last.
+first() {
+  python3 - "$1" "${S}/$2.txt" <<'PY' || die "cannot read the answers to $2"
+import re, sys
+text = open(sys.argv[2], newline='').read()
+answers = re.findall(r'(?s)(.*?\[curl\] status=(\d+) exit=\d+\n)', text)
+keep = next((a for a, status in answers if status == sys.argv[1]), answers[-1][0] if answers else text)
+open(sys.argv[2], 'w', newline='').write(keep)
+PY
 }
 hash_of() { echo "sha256=$(openssl dgst -sha256 -r "$1" | cut -d' ' -f1)"; }
 # A SEPP in PRINS mode writes the JSON of a body anew, without spaces, and a new boundary.
@@ -178,6 +188,9 @@ request() { # NAME TO CERT
     origin-plmn) subscribe "$@" "${NRF}" -H '3gpp-Sbi-Originating-Network-Id: 002-02' ;;
     handshake-name) handshake "$@" "sepp.${VISITED_NET}" 002 02 ;;
     handshake-plmn) handshake "$@" "sepp.${OTHER_NET}" 001 01 ;;
+    rate)
+      handshake "$1" "$2" "$3" "sepp.${OTHER_NET}" 002 02 '?n=[1-300]'
+      first 429 "$1" ;;
     tls-offer) handshake "$@" "sepp.${VISITED_NET}" 001 01 ;;
     redirect-*)
       subscribe "$@" "${UDM}"
