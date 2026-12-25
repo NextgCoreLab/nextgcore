@@ -16,6 +16,9 @@
 #   refused-gnb #3141  The AMF serves another TAC, so the gNB is refused. The AMF ends two of
 #                      its associations, one after the other, so the gNB has come back after the
 #                      first. Then the AMF gets its TAC back, and the gNB sets NG up.
+#   additional  #2689  A peer whose first message is a RAN CONFIGURATION UPDATE with a Global RAN Node
+#                      ID and a TA list, as a gNB begins a second association: RAN CONFIGURATION
+#                      UPDATE FAILURE, "message not compatible with receiver state".
 #   take-back   #3198  n2-gnb, a second gNB, has peer.pl as its AMF, which answers no NG Setup, so
 #                      the gNB sends it a second time after some seconds. peer.pl reports that one
 #                      in a gap block and then takes it back (RFC 9260 section 6.2.1): within 90 s
@@ -30,7 +33,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="no-setup handshake restart lost-gnb refused-gnb take-back"
+CASES="no-setup handshake restart lost-gnb refused-gnb additional take-back"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
@@ -190,6 +193,15 @@ case_refused-gnb() {
     seen+=", TAC 1: not set up" ok=1
   fi
   return "${ok}"
+}
+
+# Global RAN Node ID: gNB 77 of PLMN 999-70. Supported TA List: TAC 1 with S-NSSAI 1.
+UPDATE=002300200000020066000d00000000010099f90700000008001b40080099f9071000004d
+UPDATE_FAILURE=40230008000001000f400166
+case_additional() {
+  peer additional message "${UPDATE}" 20
+  seen="connect=$(field additional connect= connect) answer=$(field additional answer= answer)"
+  [[ "${seen}" == "connect=COOKIE-ACK answer=${UPDATE_FAILURE}" ]]
 }
 
 case_take-back() {

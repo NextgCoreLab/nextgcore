@@ -15,6 +15,10 @@ pub(crate) const EN_NB1: u64 = 1 << 30;
 /// DeviceTriggering (TS 29.122 §5.7.4): PatchUpdate (3).
 pub(crate) const DEVICE_TRIGGERING: u64 = 0b100;
 
+/// AsSessionWithQoS (TS 29.122 §5.14.4): enNB (11), the events of the AF's choice and the
+/// queries of the collection, and ExtErrors (21).
+pub(crate) const AS_SESSION_WITH_QOS: u64 = 1 << 10 | 1 << 20;
+
 /// The `MonitoringEventSubscription` members (TS 29.122 Table 5.3.2.1.2-1) that
 /// apply only with features outside [`MONITORING_EVENT`].
 const UNSERVED_MONITORING: &[&str] = &[
@@ -77,6 +81,55 @@ const UNSERVED_MONITORING: &[&str] = &[
 /// notification and the notification over a WebSocket.
 const UNSERVED_TRIGGERING: &[&str] = &["requestTestNotification", "websockNotifConfig"];
 
+/// The same for `AsSessionWithQoSSubscription` (TS 29.122 Table 5.14.2.1.2-1).
+const UNSERVED_QOS: &[&str] = &[
+    "altQoSReferences",
+    "altQosReqs",
+    "avlBitRateMon",
+    "avrgWndw",
+    "datBurstSizeInd",
+    "directNotifInd",
+    "disUeNotif",
+    "enEthFlowInfo",
+    "energyInd",
+    "ethFlowInfo",
+    "expTranInd",
+    "extGroupId",
+    "exterAppId",
+    "gpsi",
+    "l4sInd",
+    "listUeAddrs",
+    "listUeConsDtRt",
+    "macAddr",
+    "multiModDatFlows",
+    "multiModalId",
+    "onPathN6SigInfo",
+    "pdb",
+    "pduSetQosDl",
+    "pduSetQosUl",
+    "pdvMon",
+    "periodDl",
+    "periodUl",
+    "protoDescDl",
+    "protoDescUl",
+    "psi",
+    "qosDuration",
+    "qosInactInt",
+    "qosMonCapRepoTypes",
+    "qosMonConReq",
+    "qosMonDatRate",
+    "qosMonInfo",
+    "rTLatencyInd",
+    "requestTestNotification",
+    "sconeMarkInd",
+    "servAuthInfo",
+    "tempInValidity",
+    "timetoNextBurstInd",
+    "tscQosReq",
+    "ulBrRecInd",
+    "websockNotifConfig",
+];
+
 /// The features common to the `supportedFeatures` of `body` and `supported`: `None`
 /// when the AF names none, `Err` for a value that is no TS 29.571
 /// `SupportedFeatures`.
@@ -102,6 +155,16 @@ pub(crate) fn grant_monitoring(body: &mut Value) -> Result<(), String> {
 /// The same for the device triggering `body`.
 pub(crate) fn grant_triggering(body: &mut Value) -> Result<(), String> {
     grant(body, DEVICE_TRIGGERING, UNSERVED_TRIGGERING)
+}
+
+/// The same for the AS session with QoS `body`, whose `events` keep only those of
+/// [`crate::af_qos::EVENTS`].
+pub(crate) fn grant_qos(body: &mut Value) -> Result<(), String> {
+    grant(body, AS_SESSION_WITH_QOS, UNSERVED_QOS)?;
+    if let Some(events) = body.get_mut("events").and_then(Value::as_array_mut) {
+        events.retain(|event| crate::af_qos::EVENTS.iter().any(|served| event == served));
+    }
+    Ok(())
 }
 
 fn grant(body: &mut Value, supported: u64, unserved: &[&str]) -> Result<(), String> {
