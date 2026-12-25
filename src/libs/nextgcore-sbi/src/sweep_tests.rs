@@ -527,6 +527,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         ONE_PEER,
     ),
     (
+        "nextgcore-pcfd/src/app.rs",
+        "spawn_timed_ue_policy_retry",
+        1,
+        "one UE's command to its one serving AMF, a bounded number of times",
+    ),
+    (
         "nextgcore-pcfd/src/bsf_reconcile.rs",
         "reconcile_once",
         1,
