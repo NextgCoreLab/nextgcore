@@ -60,6 +60,8 @@ mod dns_report;
 #[cfg(feature = "dns-udp")]
 mod dns_tcp;
 #[cfg(feature = "dns-udp")]
+mod dns_tls;
+#[cfg(feature = "dns-udp")]
 mod dns_udp;
 mod dns_wire;
 mod metrics;
@@ -216,6 +218,22 @@ struct DnsYaml {
     max_tcp_connections: Option<usize>,
     #[cfg(feature = "dns-udp")]
     max_tcp_connections_per_source: Option<usize>,
+    /// DNS over TLS (#3054).
+    #[cfg(feature = "dns-udp")]
+    tls: Option<DnsTlsYaml>,
+}
+
+/// DNS over TLS, on the addresses of the DNS listeners (#3054).
+#[cfg(feature = "dns-udp")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DnsTlsYaml {
+    cert: String,
+    key: String,
+    port: Option<u16>,
+    /// No listener for unprotected queries.
+    #[serde(default)]
+    only: bool,
 }
 
 /// Who may ask the DNS listener, and how much.
@@ -299,6 +317,29 @@ struct EasdfYaml {
     easdf: Option<EasdfSection>,
 }
 
+/// DNS over TLS as configured (#3054).
+#[cfg(feature = "dns-udp")]
+struct DnsOverTls {
+    acceptor: tokio_rustls::TlsAcceptor,
+    port: u16,
+    only: bool,
+}
+
+/// `easdf.dns.tls`. A certificate or key that cannot be used is a startup error.
+#[cfg(feature = "dns-udp")]
+fn dns_over_tls(dns: Option<&DnsYaml>) -> Result<Option<DnsOverTls>> {
+    let Some(tls) = dns.and_then(|d| d.tls.as_ref()) else {
+        return Ok(None);
+    };
+    let acceptor = dns_tls::acceptor(&tls.cert, &tls.key)
+        .map_err(|e| anyhow::anyhow!("easdf.dns.tls: {e}"))?;
+    Ok(Some(DnsOverTls {
+        acceptor,
+        port: tls.port.unwrap_or(dns_tls::DEFAULT_PORT),
+        only: tls.only,
+    }))
+}
+
 /// The DNS listeners to open: those of `easdf.dns.listeners`, else the one of `udp_address` and
 /// `udp_port` (or of the command line) for every data network.
 #[cfg(feature = "dns-udp")]
@@ -335,17 +376,56 @@ fn dns_listeners(
         .collect()
 }
 
-/// Load the YAML config; a missing/unreadable file is not an error (all
-/// settings then come from CLI flags and defaults).
-fn load_config(path: &str) -> Option<EasdfYaml> {
-    let content = std::fs::read_to_string(path).ok()?;
-    match serde_yaml::from_str::<EasdfYaml>(&content) {
-        Ok(config) => Some(config),
-        Err(e) => {
-            log::warn!("Failed to parse {path}: {e}; using CLI/default configuration");
-            None
+/// The `easdfInfoList` of the NF profile (TS 29.510 §6.1.6.2.77): for each listener its
+/// address, for the SMF to give to the UE as DNS server (#3059), its data network, and TLS.
+/// A wildcard or loopback address says nothing to a UE and is left out.
+#[cfg(feature = "dns-udp")]
+fn easdf_info_list(
+    listeners: &[(SocketAddr, data_network::DataNetwork)],
+    tls: bool,
+) -> Option<serde_json::Value> {
+    let mut list = serde_json::Map::new();
+    for (address, network) in listeners {
+        let mut info = serde_json::Map::new();
+        let ip = address.ip().to_canonical();
+        if !ip.is_unspecified() && !ip.is_loopback() {
+            let kind = if ip.is_ipv4() { "ipv4Addr" } else { "ipv6Addr" };
+            info.insert(
+                "easdfN6IpAddressList".into(),
+                serde_json::json!([{ kind: ip }]),
+            );
         }
+        if tls {
+            info.insert("dnsSecurityProtocols".into(), serde_json::json!(["TLS"]));
+        }
+        if info.is_empty() {
+            continue;
+        }
+        match network.info_items() {
+            Ok(Some(items)) => {
+                info.insert("sNssaiEasdfInfoList".into(), items);
+            }
+            Ok(None) => {}
+            Err(why) => {
+                log::warn!("DNS listener {address} is not in the NF profile: {why}");
+                continue;
+            }
+        }
+        list.insert((list.len() + 1).to_string(), info.into());
     }
+    (!list.is_empty()).then(|| list.into())
+}
+
+/// Load the YAML config. Without the file all settings come from CLI flags and defaults. One
+/// that cannot be read or parsed is a startup error (#3054): with the defaults instead, the
+/// DNS traffic would go unprotected although the file asks for TLS.
+fn load_config(path: &str) -> Result<Option<EasdfYaml>> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {path}")),
+    };
+    serde_yaml::from_str(&content).with_context(|| format!("{path} is not a valid configuration"))
 }
 
 /// Derive the miss behavior from the YAML `dns` section: `forward` needs an
@@ -407,7 +487,7 @@ async fn main() -> Result<()> {
     )
     .ok();
 
-    let config = load_config(&args.config);
+    let config = load_config(&args.config)?;
     let section = config.as_ref().and_then(|c| c.easdf.as_ref());
 
     // Issue #21 acceptance: off-by-default toggle.
@@ -546,6 +626,20 @@ async fn main() -> Result<()> {
     )
     .await;
 
+    // #3054: read before the registration, which says that it is there.
+    #[cfg(feature = "dns-udp")]
+    let dns_tls = dns_over_tls(section.and_then(|s| s.dns.as_ref()))?;
+    #[cfg(feature = "dns-udp")]
+    let dns_listeners = dns_listeners(
+        section.and_then(|s| s.dns.as_ref()),
+        &args.dns_udp_addr,
+        args.dns_udp_port,
+    )?;
+    #[cfg(feature = "dns-udp")]
+    if let Ok(mut context) = easdf_self().write() {
+        context.set_info_list(easdf_info_list(&dns_listeners, dns_tls.is_some()));
+    }
+
     // Register with NRF as nfType EASDF advertising neasdf-dnscontext
     // (registration failure is non-fatal, mirroring nwdafd/nefd).
     let sbi_ctx = nextgcore_sbi::context::global_context();
@@ -618,22 +712,46 @@ async fn main() -> Result<()> {
     let _dns_udp = {
         let dns = section.and_then(|s| s.dns.as_ref());
         let access = dns_access(dns, sbi_profile)?;
+        if dns_tls.is_none() && sbi_profile.is_production() {
+            log::warn!(
+                "no easdf.dns.tls: the DNS traffic of the UEs is not protected (TS 33.501 T.3)"
+            );
+        }
         let mut handles = Vec::new();
-        for (bind, network) in dns_listeners(dns, &args.dns_udp_addr, args.dns_udp_port)? {
+        for (bind, network) in dns_listeners {
             nextgcore_core::sockaddr::warn_if_loopback_listener(
                 "DNS/UDP",
                 &bind,
                 "--dns-udp-addr (or easdf.dns.udp_address in the config file)",
             );
-            let (bound, handle) = dns_udp::spawn(dns_udp::DnsUdpConfig {
+            let config = dns_udp::DnsUdpConfig {
                 bind,
                 network: network.clone(),
                 sources: access.sources.clone(),
                 limits: access.limits.clone(),
                 connections: access.connections.clone(),
-            })
-            .await
-            .with_context(|| {
+            };
+            if let Some(tls) = &dns_tls {
+                let bind = SocketAddr::new(bind.ip(), tls.port);
+                let config = dns_udp::DnsUdpConfig {
+                    bind,
+                    ..config.clone()
+                };
+                let (bound, handle) = dns_tls::spawn(config, tls.acceptor.clone())
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to bind DNS over TLS on {bind} (port 853 needs \
+                             CAP_NET_BIND_SERVICE; easdf.dns.tls.port sets another)"
+                        )
+                    })?;
+                log::info!("EASDF DNS over TLS serving on {bound}, data network {network:?}");
+                handles.push(handle);
+                if tls.only {
+                    continue;
+                }
+            }
+            let (bound, handle) = dns_udp::spawn(config).await.with_context(|| {
                 format!(
                     "failed to bind the DNS listener (UDP and TCP) on {bind} \
                      (port 53 needs CAP_NET_BIND_SERVICE; set easdf.dns.udp_port \
@@ -1300,8 +1418,9 @@ fn build_nf_profile(
     sbi_addr: &str,
     sbi_port: u16,
     scheme: nextgcore_sbi::types::UriScheme,
+    info_list: Option<serde_json::Value>,
 ) -> serde_json::Value {
-    nextgcore_sbi::nf_profiles::visible_to_nwdaf(
+    let mut profile = nextgcore_sbi::nf_profiles::visible_to_nwdaf(
         nextgcore_sbi::nf_addressing::classify_profile_host(
             serde_json::json!({
                 "nfInstanceId": nf_instance_id,
@@ -1334,7 +1453,11 @@ fn build_nf_profile(
             }),
             sbi_addr,
         ),
-    )
+    );
+    if let Some(info_list) = info_list {
+        profile["easdfInfoList"] = info_list;
+    }
+    profile
 }
 
 /// #1322: the host to register with the NRF: `--sbi-advertise`, else
@@ -1383,7 +1506,8 @@ async fn register_with_nrf(
     let (nrf_host, nrf_port) = parse_host_port(&nrf_uri).ok_or("Invalid NRF URI")?;
     let client = sbi_ctx.get_client(&nrf_host, nrf_port).await;
 
-    let nf_profile = build_nf_profile(nf_instance_id, sbi_addr, sbi_port, sbi_scheme);
+    let info_list = easdf_self().read().ok().and_then(|c| c.info_list());
+    let nf_profile = build_nf_profile(nf_instance_id, sbi_addr, sbi_port, sbi_scheme, info_list);
 
     let path = format!("/nnrf-nfm/v1/nf-instances/{nf_instance_id}");
     log::debug!("NRF registration: PUT {path}");
@@ -1688,7 +1812,9 @@ mod tests {
             "10.0.0.7",
             7818,
             nextgcore_sbi::types::UriScheme::Http,
+            None,
         );
+        assert!(profile.get("easdfInfoList").is_none());
         assert_eq!(profile["nfType"], "EASDF");
         assert_eq!(profile["nfStatus"], "REGISTERED");
         assert_eq!(profile["nfServices"][0]["serviceName"], "neasdf-dnscontext");
@@ -2236,6 +2362,81 @@ easdf:
         }
     }
 
+    #[test]
+    fn a_malformed_configuration_file_is_an_error_3054() {
+        let path = std::env::temp_dir().join(format!("easdf-{}.yaml", uuid::Uuid::new_v4()));
+        let path = path.to_str().unwrap();
+        assert!(load_config(path).unwrap().is_none(), "no file");
+        for (content, good) in [
+            ("# nothing\n", true),
+            ("easdf: {enabled: true}", true),
+            ("easdf: {enabled: maybe}", false),
+        ] {
+            std::fs::write(path, content).unwrap();
+            assert_eq!(load_config(path).is_ok(), good, "{content}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// #3054: a certificate that cannot be read, or an unknown key, stops the start.
+    #[cfg(feature = "dns-udp")]
+    #[test]
+    fn dns_over_tls_is_off_until_it_can_be_served_3054() {
+        let read = |yaml: &str| {
+            let dns: DnsYaml = serde_yaml::from_str(yaml).map_err(|e| anyhow::anyhow!(e))?;
+            dns_over_tls(Some(&dns))
+        };
+        assert!(read("{}").unwrap().is_none());
+        for bad in [
+            "tls: {cert: /nonexistent/a.crt, key: /nonexistent/a.key}",
+            "tls: {cert: /nonexistent/a.crt}",
+            "tls: {cert: a, key: b, ports: 853}",
+        ] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// #3054, #3059: what the NF profile says of the listeners.
+    #[cfg(feature = "dns-udp")]
+    #[test]
+    fn the_profile_names_the_dns_listeners_3059() {
+        use serde_json::json;
+        let info = |yaml: &str, tls| {
+            let dns: DnsYaml = serde_yaml::from_str(yaml).expect("yaml");
+            easdf_info_list(&dns_listeners(Some(&dns), "0.0.0.0", 53).unwrap(), tls)
+        };
+        assert_eq!(info("{}", false), None);
+        assert_eq!(info("{udp_address: 127.0.0.1}", false), None);
+        assert_eq!(
+            info("{}", true),
+            Some(json!({ "1": { "dnsSecurityProtocols": ["TLS"] } }))
+        );
+        // A DNN alone cannot be said in the profile, and is not made to look like all.
+        let yaml = "listeners: [{address: 10.0.0.1}, {address: 10.0.0.2, dnn: a}, \
+             {address: '2001:db8::1', dnn: b, s_nssai: {sst: 1, sd: '00000a'}}, \
+             {address: 10.0.0.4, s_nssai: {sst: 2}}]";
+        assert_eq!(
+            info(yaml, false),
+            Some(json!({
+                "1": { "easdfN6IpAddressList": [{ "ipv4Addr": "10.0.0.1" }] },
+                "2": {
+                    "easdfN6IpAddressList": [{ "ipv6Addr": "2001:db8::1" }],
+                    "sNssaiEasdfInfoList": [{
+                        "sNssai": { "sst": 1, "sd": "00000A" },
+                        "dnnEasdfInfoList": [{ "dnn": "b" }],
+                    }],
+                },
+                "3": {
+                    "easdfN6IpAddressList": [{ "ipv4Addr": "10.0.0.4" }],
+                    "sNssaiEasdfInfoList": [{
+                        "sNssai": { "sst": 2 },
+                        "dnnEasdfInfoList": [{ "dnn": "*" }],
+                    }],
+                },
+            }))
+        );
+    }
+
     /// #3051: the listeners of the configuration, each with its data network. Without a list
     /// there is one for every network, as before.
     #[cfg(feature = "dns-udp")]
@@ -2710,6 +2911,11 @@ easdf:
             "127.0.0.1",
             7777,
             nextgcore_sbi::types::UriScheme::Http,
+            Some(serde_json::json!({ "1": { "dnsSecurityProtocols": ["TLS"] } })),
+        );
+        assert_eq!(
+            profile["easdfInfoList"],
+            serde_json::json!({ "1": { "dnsSecurityProtocols": ["TLS"] } })
         );
         let names: Vec<&str> = profile["nfServices"]
             .as_array()
@@ -2765,7 +2971,13 @@ mod tests_nf_profile_host_kind_1324 {
     #[test]
     fn the_nf_profile_carries_its_host_by_type() {
         for host in nextgcore_sbi::nf_addressing::SAMPLE_HOSTS {
-            let profile = build_nf_profile("id", host, 7777, nextgcore_sbi::types::UriScheme::Http);
+            let profile = build_nf_profile(
+                "id",
+                host,
+                7777,
+                nextgcore_sbi::types::UriScheme::Http,
+                None,
+            );
             let problems =
                 nextgcore_sbi::nf_addressing::profile_addressing_problems(&profile, host);
             assert!(problems.is_empty(), "{host}: {problems:?}\n{profile}");
@@ -2792,7 +3004,7 @@ mod tests_advertised_scheme_1791 {
         let plain = nextgcore_sbi::server::SbiServerConfig::new(addr);
         let tls = nextgcore_sbi::server::SbiServerConfig::new(addr).with_tls("tls.key", "tls.crt");
         for (cfg, want) in [(plain, "http"), (tls, "https")] {
-            let profile = build_nf_profile("easdf-1791", "10.0.0.1", 7777, cfg.scheme);
+            let profile = build_nf_profile("easdf-1791", "10.0.0.1", 7777, cfg.scheme, None);
             let services = profile["nfServices"].as_array().expect("nfServices");
             assert!(!services.is_empty(), "the profile offers services");
             for svc in services {
