@@ -45,6 +45,10 @@
 # handover (demo-d441d-predictive-ho checks it), that a new 5QI from the PCF gives a new DSCP,
 # that two reports give one paging, and that mbsmfd's own N4mb messages are taken.
 #
+# VERIFY_WORKERS=N gives the UPF N forwarding workers (#2766) for the cases, 1 to 64; without it
+# the UPF has the number it takes by itself. VERIFY_CPU=N is its CPU limit, 1 without it as in
+# the base: to compare numbers of workers, give both runs the same limit, of 4 or more.
+#
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. At the end no container may have restarted, but for the UPF in
 # `restart`. All goes through kubectl inside the namespace: no port-forward, nothing published.
@@ -60,6 +64,9 @@ POLL="${VERIFY_POLL:-3}"
 say() { printf '[scenario] %s\n' "$*"; }
 die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
 [[ "${CASE}" == all || " ${CASES} " == *" ${CASE} "* ]] || die "no case '${CASE}': all ${CASES}"
+WORKERS="${VERIFY_WORKERS:-}" CPU="${VERIFY_CPU:-1}"
+[[ -z "${WORKERS}" ]] || { [[ "${WORKERS}" =~ ^[1-9][0-9]?$ ]] && ((WORKERS <= 64)); } || die "VERIFY_WORKERS=${WORKERS} is not 1 to 64"
+[[ "${CPU}" =~ ^[1-9][0-9]?$ ]] || die "VERIFY_CPU=${CPU} is not a number of CPUs"
 mkdir -p "${S}" || die "cannot write ${S}"
 
 wait_for() { # SECS CMD...: until CMD succeeds
@@ -247,6 +254,9 @@ case_restart() {
     && [[ "${told}" == "ready=yes ping=yes silent=${silent} teid=other seid=other after=yes" ]]
 }
 
+# A deployment that has these values already does not restart.
+"${K[@]}" set env deployment/verify-upf -c upf "UPF_WORKERS${WORKERS:+=}${WORKERS:--}" >/dev/null || die "cannot set UPF_WORKERS"
+"${K[@]}" set resources deployment/verify-upf -c upf "--limits=cpu=${CPU}" >/dev/null || die "cannot set the CPU limit"
 for d in verify-upf upf-peer upf-peer-b; do
   "${K[@]}" rollout status "deployment/${d}" --timeout=180s >/dev/null || die "${d} did not become ready"
 done
@@ -257,6 +267,8 @@ wait_for 90 answers || die "verify-upf gives upf-peer no session: ${told}"
 if [[ "${CASE}" == all || "${CASE}" == two-smfs ]]; then
   wait_for 90 answers_b || die "verify-upf gives upf-peer-b no session: ${told}"
 fi
+workers="$(upf_log | sed -nE 's/.*Forwarding with ([0-9]+) worker.*/\1/p' | tail -1)"
+[[ -z "${WORKERS}" || "${workers}" == "${WORKERS}" ]] || die "the UPF has ${workers:-no} worker(s), not ${WORKERS}"
 : >"${S}/results.txt"
 failed="" restarted=0
 for c in ${CASES}; do
@@ -271,4 +283,4 @@ upf_log >"${S}/verify-upf.log"
 restarts="$(tr ' ' '\n' <"${S}/restarts.txt" | sort -u | xargs)"
 [[ "${restarts}" == "peer=0 upf=${restarted}" ]] || die "containers restarted, or are not there: ${restarts}"
 [[ -z "${failed}" ]] || die "not every case gave what it must:${failed}"
-say "PASS: $(grep -c . "${S}/results.txt") case(s)"
+say "PASS: $(grep -c . "${S}/results.txt") case(s), ${workers:-?} worker(s), CPU limit ${CPU}"

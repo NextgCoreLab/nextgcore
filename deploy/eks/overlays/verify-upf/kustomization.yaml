@@ -3,6 +3,7 @@
 #
 #   k8s/demo-check.sh verify-upf                       every case
 #   VERIFY_CASE=dscp k8s/demo-check.sh verify-upf      one of them (scenario.sh lists them)
+#   VERIFY_WORKERS=4 k8s/demo-check.sh verify-upf      with four forwarding workers
 #
 #   upf.yaml           verify-upf, a second UPF, set up as the base one
 #   peer.yaml          upf-peer and upf-peer-b, pods with the stock AMF image that only wait

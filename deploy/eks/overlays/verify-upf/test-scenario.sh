@@ -179,6 +179,7 @@ tell() { # CASE LINE
 }
 case "$*" in
   "rollout status deployment/"*) ;;
+  "set "*" deployment/verify-upf -c upf "*) echo "$2 ${!#}" >>"${STUB}/set" ;;
   "exec deploy/"*" -c peer -- perl /verify/peer.pl fteid verify-upf") echo fteid=10.0.0.5 ;;
   *"peer.pl address verify-upf") tell n3-address "fteid=10.0.0.5 upf=10.0.0.5 ping=yes" ;;
   "exec deploy/verify-upf -c upf -- sh -c "*"peer.pl fteid 127.0.0.11 me=127.0.0.13"*) tell n3-two "fteid=127.0.0.12" ;;
@@ -189,6 +190,8 @@ case "$*" in
   *"peer.pl error-indication verify-upf") tell error-indication "foreign=0 unmatched=1 own=1 session=a" ;;
   *"peer.pl flood verify-upf") tell flood "sent=1000 dropped=1000"; touch "${STUB}/flood" ;;
   "logs deploy/verify-upf -c upf")
+    n="$(sed -n 's/^env UPF_WORKERS=//p' "${STUB}/set")"
+    tell workers "2026-12-24T10:00:00Z  INFO nextgcore_upfd::workers: Forwarding with ${n:-1} worker(s)"
     seq 40
     [[ ! -e "${STUB}/flood" ]] || seq "$(tell flood-log 1)" ;;
   *"peer.pl end-marker verify-upf") tell end-marker "gnb=GGGE psa=GE unknown=0" ;;
@@ -256,7 +259,7 @@ fails() { # CASE FAULT: with FAULT, all cases but CASE pass
     ok "$1 fails, and no other: $2"
   else nok "$1: $2"; cat "${T}/${d}/log"; fi
 }
-run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == "${all}" ]] && grep -qxF "[scenario] PASS: ${all} case(s)" "${T}/good/log" \
+run good all && [[ "$(grep -c '^PASS ' "${T}/good/log")" == "${all}" ]] && grep -qxF "[scenario] PASS: ${all} case(s), 1 worker(s), CPU limit 1" "${T}/good/log" \
   && ok "every case passes" || { nok "every case passes"; cat "${T}/good/log"; }
 sed 's/^/# /' "${T}/good/log"
 for c in ${CASES}; do
@@ -334,6 +337,16 @@ FAULTS
 run restarted n4mb 'restarts|upf=0|upf=1' && nok "a restarted container: the run passed" || {
   grep -qF 'containers restarted, or are not there: peer=0 upf=1' "${T}/restarted/log" && ok "a restarted container fails the run" || nok "a restarted container"
 }
+sets() { xargs <"${T}/$1/stub/set"; }
+[[ "$(sets good)" == "env UPF_WORKERS- resources --limits=cpu=1" ]] && ok "the UPF's own number of workers" || nok "the settings: $(sets good)"
+VERIFY_WORKERS=4 VERIFY_CPU=4 run four all && [[ "$(sets four)" == "env UPF_WORKERS=4 resources --limits=cpu=4" ]] \
+  && grep -qxF "[scenario] PASS: ${all} case(s), 4 worker(s), CPU limit 4" "${T}/four/log" && ok "every case with four workers" || { nok "every case with four workers"; cat "${T}/four/log"; }
+VERIFY_WORKERS=4 run ignored n4mb 'workers|with 4|with 1' && nok "a UPF that ignores the setting passed" || {
+  grep -qF 'the UPF has 1 worker(s), not 4' "${T}/ignored/log" && ok "a UPF that ignores the setting fails the run" || nok "a UPF that ignores the setting"
+}
+for w in 0 65 four; do
+  VERIFY_WORKERS="${w}" run "workers-${w}" n4mb && nok "VERIFY_WORKERS=${w} passed" || { grep -qF 'is not 1 to 64' "${T}/workers-${w}/log" && ok "VERIFY_WORKERS=${w} is refused" || nok "VERIFY_WORKERS=${w}"; }
+done
 run nothing nothing && nok "an unknown case passed" || { grep -qF "no case 'nothing'" "${T}/nothing/log" && ok "an unknown case" || nok "an unknown case"; }
 
 # --- 3. the render -----------------------------------------------------------------------------
