@@ -101,6 +101,18 @@ limits before third=201/EST-ACCEPT refused=none upf=3
 limits before after_release=201/EST-ACCEPT refused=none other=200
 older-upf now associations=1 create=201/EST-ACCEPT f_teid=05
 older-upf before associations=2 create=504/EST-REJECT-26 f_teid=none
+two-pcfs now sessions=20 connections=kept
+two-pcfs now modification=200/MOD-COMMAND update=pcf
+two-pcfs now delete=pcf
+two-pcfs now gone=none
+two-pcfs now back=pcf
+two-pcfs now same_set=pcf3
+two-pcfs before sessions=20 connections=20
+two-pcfs before modification=403/MOD-REJECT-29 update=pcf2
+two-pcfs before delete=pcf2
+two-pcfs before gone=pcf2
+two-pcfs before back=pcf2
+two-pcfs before same_set=pcf2
 state-file now sessions=1000 creates=100 control=valid p95_without=0.042 p95=0.166 median=0.147 write=0.010 failures=0
 state-file now sessions=10000 creates=100 control=valid p95_without=0.041 p95=0.111 median=0.094 write=0.014 failures=0
 state-file now after_kill=200 retrieve=200 upf=same
