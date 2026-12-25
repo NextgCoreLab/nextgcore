@@ -6,7 +6,11 @@
 #   way      disc: the discovery headers alone (Model D)
 #            pinned: with 3gpp-Sbi-Target-apiRoot of producer-7801 as well
 #            target: that header alone (Model C)
-#   as       the NF type of the consumer, in the discovery headers
+#            bound: a 3gpp-Sbi-Routing-Binding to member-1, where nothing listens, and to
+#            its NF set
+#            down, down-bound, down-disc: with 3gpp-Sbi-Target-apiRoot of an address where
+#            nothing listens; alone, with that binding, with the discovery headers
+#   as       the NF type of the consumer, in the discovery headers and User-Agent
 #   token    own: an access token in Authorization. -: none, and the request does not say
 #            which NF instance sends it, so that the SCP can request none
 #   method   GET, or POST for a new subscription, or DELETE for the subscription that the
@@ -27,3 +31,7 @@ token-own        token     1      disc    AMF   own    GET     200 - for-amf - 7
 token-none       token     1      pinned  AMF   -      GET     400 MISSING_ACCESS_TOKEN_INFO - - -
 token-disc       token     1      disc    AMF   -      GET     400 MISSING_ACCESS_TOKEN_INFO - - -
 token-model-c    token     1      target  -     -      GET     200 - - - -
+bound            binding   1      bound   UDM   own    GET     200 - member-2 - 7802
+down-bound       binding   1      down-bound UDM own   GET     200 - member-2 - 7802
+down-disc        binding   1      down-disc  UDM own   GET     200 - member-2 - 7802
+down             binding   1      down    -     own    GET     504 TARGET_NF_NOT_REACHABLE - - -

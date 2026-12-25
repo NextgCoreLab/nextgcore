@@ -26,7 +26,8 @@ def tell(text):
         body = {}
     body = body if isinstance(body, dict) else {}
     producer = headers.get('3gpp-sbi-producer-id', '-')
-    producer = names.get(producer.removeprefix('nfinst='), producer)
+    instance = re.match(r'nfinst=([^;\s]+)', producer)
+    producer = names.get(instance and instance[1], producer)
     resource = '/nnrf-nfm/v1/subscriptions/' + re.escape(str(body.get('subscriptionId')))
     return ' '.join([status.split()[1], str(body.get('cause', '-')), producer,
                      port(headers.get('location', '-'), resource),
