@@ -36,7 +36,8 @@ cat >"${T}/bin/curl" <<'STUB'
 #!/usr/bin/env python3
 """curl of the self-test, with a small SenF. STUB_BREAK is a fault: takes-altitude (the range
 is accepted), tracked-only (a tracked object idles the SenEs without one), all-active (every
-SenE is active), no-track (nothing is confirmed)."""
+SenE is active), no-track (nothing is confirmed),
+takes-notch (the opening of the U is accepted), refuses-arm (so is its arm not)."""
 import json, os, sys
 BREAK, STATE = os.environ['STUB_BREAK'], os.environ['STUB_STATE']
 s = json.load(open(STATE)) if os.path.exists(STATE) else {'subs': 0, 'senes': {}, 'seen': 0}
@@ -60,6 +61,11 @@ if path == '/nsenf-sensing/v1/subscriptions':
     if 'altitudeRange' in body and BREAK != 'takes-altitude':
         answer(json.dumps({'status': 400, 'cause': 'OPTIONAL_IE_INCORRECT'}, separators=(',', ':')),
                'HTTP/2 400 \r\n\r\n')
+    if body['afId'] == 'notch-af':
+        west = min(p['lon'] for p in body['targetSensingArea']['pointList'])
+        if BREAK != 'takes-notch' if west == 126.974 else BREAK == 'refuses-arm':
+            answer(json.dumps({'status': 403, 'cause': 'AREA_NOT_ALLOWED'}, separators=(',', ':')),
+                   'HTTP/2 403 \r\n\r\n')
     s['subs'] = 1
     answer(json.dumps(body), 'HTTP/2 201 \r\nlocation: /nsenf-sensing/v1/subscriptions/1\r\n\r\n')
 if path == '/sen2/v0/setup':
@@ -91,8 +97,8 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stubs; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 2 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log" "${T}/good/scenario/"*; }
-for c in altitude areas; do
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 3 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log" "${T}/good/scenario/"*; }
+for c in altitude areas notch; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -106,6 +112,8 @@ takes-altitude altitude
 tracked-only areas
 all-active areas
 no-track areas
+takes-notch notch
+refuses-arm notch
 FAULTS
 
 "${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"

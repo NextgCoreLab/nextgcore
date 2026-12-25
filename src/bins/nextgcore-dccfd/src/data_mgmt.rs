@@ -170,6 +170,23 @@ impl DataManagementSubsc {
         Value::Object(body)
     }
 
+    /// Bring the `reports` of the source's answer to the consumer (#3320): into `answer`, the
+    /// representation it gets, or as a notification with the data that is returned. The
+    /// subscription of an AMF has no attribute for reports.
+    pub fn add_reports(&self, answer: &mut Value, reports: Value) -> Option<Value> {
+        if reports.is_null() {
+            return None;
+        }
+        match data_specification(self).ok()?.0 {
+            DataSource::Nwdaf => answer["anaSub"]["eventNotifications"] = reports,
+            DataSource::Smf => answer["dataSub"]["smfDataSub"]["eventNotifs"] = reports,
+            DataSource::Amf => {
+                return Some(DataSource::Amf.notification(json!({ "reportList": reports })))
+            }
+        }
+        None
+    }
+
     fn has_termination_cause(&self) -> bool {
         self.supp_feat
             .as_deref()
@@ -338,6 +355,19 @@ impl DataSource {
         }
     }
 
+    /// The reports in this source's answer to the subscribe request, `Null` without any.
+    pub fn reports_in(self, answer: &Value) -> Value {
+        let name = match self {
+            Self::Nwdaf => "eventNotifications",
+            Self::Amf => "reportList",
+            Self::Smf => "eventNotifs",
+        };
+        let reports = answer
+            .get(name)
+            .filter(|r| r.as_array().is_some_and(|r| !r.is_empty()));
+        reports.cloned().unwrap_or_default()
+    }
+
     /// A notification of this source as the consumer gets it: a
     /// `DataNotification` (TS 29.575) for NF events, the list of the
     /// `NnwdafEventsSubscriptionNotification`s for analytics.
@@ -358,13 +388,27 @@ impl DataSource {
 pub fn ends_by_itself(spec: &Value) -> bool {
     const ENDS: &[&str] = &["maxReportNbr", "maxReports", "monDur", "expiry"];
     const METHODS: &[&str] = &["trigger", "notifMethod"];
+    has_attribute(spec, &|name, value| {
+        (ENDS.contains(&name) && !value.is_null())
+            || (METHODS.contains(&name) && value == "ONE_TIME")
+    })
+}
+
+/// Whether `spec` asks the source for a report at once (#3320). The source gives it with its
+/// answer to the subscribe request, so a consumer that joined later would get none.
+pub fn wants_report_at_once(spec: &Value) -> bool {
+    has_attribute(spec, &|name, value| {
+        ["immRep", "ImmeRep", "immediateFlag"].contains(&name) && value == true
+    })
+}
+
+/// Whether `spec` has, at any depth, an attribute for which `is` holds.
+fn has_attribute(spec: &Value, is: &dyn Fn(&str, &Value) -> bool) -> bool {
     match spec {
-        Value::Object(map) => map.iter().any(|(name, value)| {
-            (ENDS.contains(&name.as_str()) && !value.is_null())
-                || (METHODS.contains(&name.as_str()) && value == "ONE_TIME")
-                || ends_by_itself(value)
-        }),
-        Value::Array(items) => items.iter().any(ends_by_itself),
+        Value::Object(map) => map
+            .iter()
+            .any(|(name, value)| is(name, value) || has_attribute(value, is)),
+        Value::Array(items) => items.iter().any(|item| has_attribute(item, is)),
         _ => false,
     }
 }
@@ -487,7 +531,8 @@ pub struct SubscriptionScope {
     /// share a producer subscription (TS 23.288 §5A.2). It names UEs, so it is
     /// never logged. Empty for a notification.
     pub spec: String,
-    /// Set for a request that ends by itself ([`ends_by_itself`]): no other request has
+    /// Set for a request that ends by itself ([`ends_by_itself`]) or wants a report at once
+    /// ([`wants_report_at_once`]): no other request has
     /// this scope, so its producer subscription is its own (#3280).
     pub own: Option<String>,
 }

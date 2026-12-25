@@ -181,9 +181,11 @@ struct Cache {
     /// `DicEntryData.typeAllocationCode`), so a deletion keyed on TACs finds them.
     tacs: HashMap<Vec<u8>, String>,
     /// #748: a notification retired IDs since the NGAP task last looked, so UEs may
-    /// need a new one (TS 23.501 §5.4.4.1a). With the TACs a deletion named, whose
-    /// UE-held IDs the cache may not know.
-    reassignment: Option<Vec<String>>,
+    /// need a new one, or the deletion indication (TS 23.501 §5.4.4.1a).
+    reassignment: bool,
+    /// #3344: the TACs of the "UE Manufacturer Assigned operation requested list"
+    /// (TS 23.501 §5.4.4.1a). They stay until the UCMF takes them out.
+    manufacturer_tacs: HashSet<String>,
 }
 
 /// The AMF's RACS state. Process-global, with its lock declared beside it.
@@ -228,21 +230,32 @@ pub fn cache_put_with_tac(id: &[u8], capability: &[u8], tac: &str) {
     });
 }
 
-/// Retire `id`: a UE-held ID under a TAC a deletion named (#748).
-pub fn retire(id: &[u8]) {
-    with_cache(|c| {
-        c.entries.remove(id);
-        c.order.retain(|o| o != id);
-        c.tacs.remove(id);
-        c.retire(id);
-    });
+/// #748: whether a notification retired IDs since the last call. Taken once: the
+/// NGAP task then re-assigns, or requests the deletion (TS 23.501 §5.4.4.1a).
+pub fn take_reassignment() -> bool {
+    with_cache(|c| std::mem::take(&mut c.reassignment))
 }
 
-/// #748: whether a notification retired IDs since the last call, and if so the
-/// TACs a deletion named (possibly none). Taken once: the NGAP task then retires
-/// the UE-held IDs under those TACs and re-assigns (TS 23.501 §5.4.4.1a).
-pub fn take_reassignment() -> Option<Vec<String>> {
-    with_cache(|c| c.reassignment.take())
+/// #3344: whether UEs of this type are requested to use manufacturer-assigned IDs
+/// (the "UE Manufacturer Assigned operation requested list" of TS 23.501
+/// §5.4.4.1a). They are assigned no ID.
+pub fn uses_manufacturer_ids(tac: &str) -> bool {
+    with_cache(|c| c.manufacturer_tacs.contains(tac))
+}
+
+/// Whether `ue` may no longer use the ID it holds: the ID is retired, or it is
+/// PLMN-assigned and the UE is of a type that uses manufacturer-assigned IDs. The
+/// ID itself stays valid then, since UEs of other types can hold the same one.
+pub fn is_withdrawn(ue: &crate::context::AmfUe) -> bool {
+    ue.ue_radio_capability_id.as_deref().is_some_and(|id| {
+        is_retired(id)
+            || (is_plmn_assigned(id)
+                && ue
+                    .pei
+                    .as_deref()
+                    .and_then(tac_from_pei)
+                    .is_some_and(|tac| uses_manufacturer_ids(&tac)))
+    })
 }
 
 impl Cache {
@@ -420,7 +433,8 @@ pub fn apply_notification(body: &serde_json::Value) -> Vec<Vec<u8>> {
                     c.tacs.remove(id);
                     c.retire(id);
                 }
-                c.reassignment.get_or_insert_with(Vec::new).extend(tacs);
+                c.reassignment = true;
+                c.manufacturer_tacs.extend(tacs);
             });
             ids
         }
@@ -444,7 +458,7 @@ pub fn apply_notification(body: &serde_json::Value) -> Vec<Vec<u8>> {
                     c.tacs.remove(id);
                 }
                 // #748: every UE holding an ID of another Version ID needs a new one.
-                c.reassignment.get_or_insert_with(Vec::new);
+                c.reassignment = true;
                 // #747: a retired ID under an older Version ID needs no entry of its
                 // own any more: `is_retired` retires the whole Version ID.
                 c.deleted.retain(|id| version_id(id).is_none_or(|x| x == v));
@@ -464,6 +478,13 @@ pub fn apply_notification(body: &serde_json::Value) -> Vec<Vec<u8>> {
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             let created: Vec<Vec<u8>> = entries.iter().filter_map(created_entry_id).collect();
+            // #3344: TS 29.673 has no event for a TAC taken out of the list. A new
+            // PLMN-assigned ID for the type says that the UCMF assigns again.
+            let assigned_again: Vec<&str> = entries
+                .iter()
+                .filter(|e| e.get("plmnAssiUeRadioCapId").is_some())
+                .filter_map(|e| e.get("typeAllocationCode")?.as_str())
+                .collect();
             // #925 re-review MINOR B: the rule, stated once. An entry that names
             // an ID clears exactly that ID. An entry that names NONE — the
             // `DicEntryData` shape that carries only a `typeAllocationCode`, and a
@@ -475,6 +496,9 @@ pub fn apply_notification(body: &serde_json::Value) -> Vec<Vec<u8>> {
             // at 16 Resolves in flight.
             let names_everything = !entries.is_empty() && created.len() == entries.len();
             with_cache(|c| {
+                for tac in assigned_again {
+                    c.manufacturer_tacs.remove(tac);
+                }
                 if !names_everything {
                     c.unresolved.clear();
                     c.unresolved_order.clear();
@@ -547,7 +571,7 @@ pub fn nas_ies_for(ue: &mut crate::context::AmfUe, message: NasMessage) -> Vec<u
     if !ue.racs_supported {
         return Vec::new();
     }
-    if ue.ue_radio_capability_id.as_deref().is_some_and(is_retired) {
+    if is_withdrawn(ue) {
         ue.ue_radio_capability_id = None;
         ue.ue_radio_capability_id_known_to_ue = false;
         ue.ue_radio_capability_id_deletion_owed = true;
@@ -956,9 +980,39 @@ pub async fn ucmf_resolve_at(id: &[u8], asked_at: u64) -> Result<Option<Vec<u8>>
     }
 }
 
+/// Why an Assign gave no ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssignError {
+    /// 403: the UCMF assigns no ID to UEs of this type (#3344). Asking again does
+    /// not help.
+    Refused,
+    Failed(String),
+}
+
+impl From<String> for AssignError {
+    fn from(why: String) -> Self {
+        AssignError::Failed(why)
+    }
+}
+
+impl From<&str> for AssignError {
+    fn from(why: &str) -> Self {
+        AssignError::Failed(why.to_string())
+    }
+}
+
+impl std::fmt::Display for AssignError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AssignError::Refused => f.write_str("the UCMF refused the Assign (403)"),
+            AssignError::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
 /// Assign (TS 29.673 §5.2.2.3): the PLMN-assigned ID for this TAC and TS 38.331
 /// capability, in value-octet form. Caches the mapping.
-pub async fn ucmf_assign(tac: &str, capability: &[u8]) -> Result<Vec<u8>, String> {
+pub async fn ucmf_assign(tac: &str, capability: &[u8]) -> Result<Vec<u8>, AssignError> {
     let body = serde_json::json!({
         "typeAllocationCode": tac,
         "ueRadioCapability5GS": { "contentId": "ueRadioCapability5GS" },
@@ -976,8 +1030,10 @@ pub async fn ucmf_assign(tac: &str, capability: &[u8]) -> Result<Vec<u8>, String
         .send_request(request)
         .await
         .map_err(|e| format!("Assign at the UCMF failed: {e}"))?;
-    if !matches!(response.status, 200 | 201) {
-        return Err(format!("Assign at the UCMF returned {}", response.status));
+    match response.status {
+        200 | 201 => {}
+        403 => return Err(AssignError::Refused),
+        s => return Err(format!("Assign at the UCMF returned {s}").into()),
     }
     let json: serde_json::Value = response
         .http

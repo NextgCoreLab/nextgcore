@@ -937,25 +937,45 @@ async fn handle_dm_subscribe(collection: Collection, req: &SbiRequest) -> SbiRes
     // TS 23.288 §5A.2: collect once, share to many. A subscription that no data can
     // come for is not kept (#2899): the consumer could not tell it from a source
     // with nothing to say.
-    if let Err(refusal) = coordination::ensure_producer_subscription(&sub_id, &scope, &sub).await {
-        rollback.disarm();
-        remove_consumer_subscription(&sub_id).await;
-        return refusal.response();
-    }
+    let reports = match coordination::ensure_producer_subscription(&sub_id, &scope, &sub).await {
+        Ok(reports) => reports,
+        Err(refusal) => {
+            rollback.disarm();
+            remove_consumer_subscription(&sub_id).await;
+            return refusal.response();
+        }
+    };
 
     rollback.disarm();
-    if !dccf_context_has_subscription(&sub_id) {
+    let Some(stored) = dccf_context_get_subscription(&sub_id) else {
         return nextgcore_sbi::server::send_error(
             500,
             "Internal Server Error",
             "The subscription ended while the producer was asked",
             Some("UNSPECIFIED_NF_FAILURE"),
         );
-    }
+    };
     SbiResponse::created()
         .with_header("Location", format!("{}/{sub_id}", collection.path()))
-        .with_json_body(&sub.to_json())
+        .with_json_body(&representation(stored, reports))
         .unwrap_or_else(|_| SbiResponse::created())
+}
+
+/// The representation of `stored` for the answer to its consumer, with the `reports` that the
+/// producer gave with its own answer (#3320). Those that have no place in it are sent as a
+/// notification.
+fn representation(
+    stored: context::DccfSubscription,
+    reports: serde_json::Value,
+) -> serde_json::Value {
+    let mut answer = stored.resource.to_json();
+    if stored.resource.wants_data_of(epoch_now()) {
+        if let Some(data) = stored.resource.add_reports(&mut answer, reports) {
+            let notif = stored.resource.notification(&rfc3339_now(), data);
+            send_to_consumer(stored, notif);
+        }
+    }
+    answer
 }
 
 /// #1808 (failure-path check 3, cancellation after a side effect): a stored consumer
@@ -1031,23 +1051,22 @@ async fn handle_dm_update(collection: Collection, sub_id: &str, req: &SbiRequest
     // Whatever happens from here, a claim the subscription does not use is released:
     // the old one after the update, the new one when it is refused or cancelled.
     let _new = UnusedClaim::of(sub_id, &scope);
-    if let Err(refusal) = coordination::ensure_producer_subscription(sub_id, &scope, &sub).await {
-        return refusal.response();
-    }
+    let reports = match coordination::ensure_producer_subscription(sub_id, &scope, &sub).await {
+        Ok(reports) => reports,
+        Err(refusal) => return refusal.response(),
+    };
     let _old = UnusedClaim::of(sub_id, &existing.scope);
-    let replaced = dccf_context_replace_subscription(
-        &existing.scope,
-        context::DccfSubscription {
-            id: sub_id.to_string(),
-            scope,
-            resource: sub.clone(),
-            // #1909: a replacement keeps its creator.
-            owner: existing.owner,
-        },
-    );
+    let new = context::DccfSubscription {
+        id: sub_id.to_string(),
+        scope,
+        resource: sub,
+        // #1909: a replacement keeps its creator.
+        owner: existing.owner,
+    };
+    let replaced = dccf_context_replace_subscription(&existing.scope, new.clone());
     match replaced {
         Replacement::Done => SbiResponse::ok()
-            .with_json_body(&sub.to_json())
+            .with_json_body(&representation(new, reports))
             .unwrap_or_else(|_| SbiResponse::ok()),
         Replacement::Gone => send_not_found("subscription not found", None),
         Replacement::Changed => nextgcore_sbi::server::send_error(

@@ -136,6 +136,14 @@ pub fn dns_sans_from_der(der: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// The end of validity of a DER-encoded certificate, in seconds since the epoch;
+/// `None` when it cannot be parsed.
+pub fn not_after_from_der(der: &[u8]) -> Option<u64> {
+    let cert = Certificate::from_der(der).ok()?;
+    let not_after = cert.tbs_certificate.validity.not_after;
+    Some(not_after.to_unix_duration().as_secs())
+}
+
 /// The RFC 9310 NFTypes certificate extension, `id-pe-nftype`
 /// (1.3.6.1.5.5.7.1.34). TS 33.310 §6.1.3c.3: "nfTypes shall contain NF type for
 /// the Network Function instance formatted according to RFC 9310".

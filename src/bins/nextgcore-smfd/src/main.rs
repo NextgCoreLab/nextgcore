@@ -333,15 +333,17 @@ type TokenedPeerKey = (
 /// like `global_context().get_client`'s. Only discovered (NRF or configured)
 /// authorities may be passed in, never one a peer supplied (review M2).
 static TOKENED_PEER_CLIENTS: std::sync::LazyLock<
-    std::sync::Mutex<
-        std::collections::HashMap<TokenedPeerKey, Arc<nextgcore_sbi::client::SbiClient>>,
-    >,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    std::sync::Mutex<nextgcore_sbi::client_cache::ClientCache<TokenedPeerKey>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(nextgcore_sbi::client_cache::ClientCache::new(
+        TOKENED_PEER_CLIENTS_MAX,
+    ))
+});
 
-/// The most clients [`TOKENED_PEER_CLIENTS`] holds (#1669 review M2). Past it,
-/// a client for a new peer is built uncached: it is used for its call and then
-/// dropped with its connections, so a long-running SMF that has seen many
-/// discovered peers (pod churn) still holds a bounded number of sockets.
+/// The most clients [`TOKENED_PEER_CLIENTS`] holds (#1669 review M2). Past it, the
+/// least recently used one makes room for a new peer's (#2921), so a long-running
+/// SMF that has seen many discovered peers (pod churn) holds a bounded number of
+/// sockets and still reuses its connections.
 const TOKENED_PEER_CLIENTS_MAX: usize = 64;
 
 /// #1669 review M2: tests that depend on what [`TOKENED_PEER_CLIENTS`] holds take
@@ -377,14 +379,11 @@ pub(crate) fn tokened_peer_client(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if let Some(client) = clients.get(&key) {
-        return Some(Arc::clone(client));
+        return Some(client);
     }
     let client =
         Arc::new(nextgcore_sbi::client::SbiClient::new(config).with_oauth2(oauth2, target));
-    if clients.len() < TOKENED_PEER_CLIENTS_MAX {
-        clients.insert(key, Arc::clone(&client));
-    }
-    Some(client)
+    Some(clients.insert(key, client))
 }
 
 /// Attach the process-wide OAuth2 client (when enforcement is on) so the
@@ -20975,8 +20974,8 @@ mod tests {
     }
 
     /// #1669 review M2: the tokened-client cache stops growing at
-    /// [`TOKENED_PEER_CLIENTS_MAX`]. A client for one more peer is still returned,
-    /// tokened, but not cached; a cached peer is still served from the cache.
+    /// [`TOKENED_PEER_CLIENTS_MAX`]. A client for one more peer is cached in place of
+    /// the least recently used one (#2921); one in use is still served from the cache.
     #[tokio::test]
     async fn the_tokened_client_cache_is_capped_1648() {
         let _cache = TOKENED_PEER_CLIENTS_TEST_LOCK.lock().await;
@@ -21005,13 +21004,17 @@ mod tests {
                         nextgcore_sbi::types::NfType::Udm,
                     );
                 }
-                let past = tokened_peer_client(
-                    nextgcore_sbi::security::sbi_peer_client_config("127.0.0.1", port + 1),
-                    nextgcore_sbi::types::NfType::Udm,
-                );
+                let past = || {
+                    tokened_peer_client(
+                        nextgcore_sbi::security::sbi_peer_client_config("127.0.0.1", port + 1),
+                        nextgcore_sbi::types::NfType::Udm,
+                    )
+                    .expect("enforcement on")
+                };
+                let past_first = past();
                 assert!(
-                    past.is_some(),
-                    "a peer past the cap still gets a tokened client"
+                    Arc::ptr_eq(&past_first, &past()),
+                    "a peer past the cap is cached too"
                 );
                 assert_eq!(
                     held(),

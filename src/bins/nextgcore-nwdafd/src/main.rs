@@ -59,6 +59,8 @@ pub mod model_refit;
 /// nextgsim#468: the AnLF model client (demo d441e-model-retrain).
 #[cfg(feature = "demo-d441e-model-retrain")]
 pub mod model_retrain;
+#[cfg(test)]
+mod nf_status_tests;
 /// nextgsim#465: USER_DATA_CONGESTION from RAN cell reports.
 #[cfg(feature = "demo-d441a-congestion-loop")]
 pub mod ran_congestion;
@@ -916,6 +918,9 @@ async fn main() -> Result<()> {
     if let Some(server) = &fl_server {
         server.shutdown().await;
     }
+
+    // #2895: the NRF does not notify an NWDAF that is gone.
+    nrf_collector::unsubscribe_nf_status(&nwdaf_self()).await;
 
     // #235: NFDeregister (TS 29.510 5.2.2.2.3) BEFORE the listener goes
     // away, so the NRF stops handing this profile to consumers instead of
