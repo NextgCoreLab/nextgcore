@@ -212,10 +212,16 @@ async fn an_error_of_the_scp_is_not_counted_for_the_producer_2931() {
             true,
         ),
         ("smf5.invalid", busy(), true),
+        // A time-out can be the SCP's own.
+        (
+            "smf15.invalid",
+            of_scp(SbiResponse::with_status(504)),
+            false,
+        ),
     ] {
         let relay = Relay::start(vec![answer]).await;
         let client = through(&relay.uri(), host);
-        for _ in 0..3 {
+        for _ in 0..10 {
             let _ = client.send_request(SbiRequest::post(CONTEXTS)).await;
         }
         assert_eq!(reduced(host), counted, "{host}");
@@ -224,6 +230,24 @@ async fn an_error_of_the_scp_is_not_counted_for_the_producer_2931() {
     assert!(status_throttle()
         .held_back(&key, 24, Instant::now())
         .is_none());
+}
+
+/// Only an answer of the producer ends its hold-down.
+#[tokio::test]
+async fn an_answer_of_the_scp_does_not_show_that_the_producer_is_back_2931() {
+    let context = crate::context::global_context();
+    let busy = || problem(503, "NF_CONGESTION");
+    for (host, answer, held) in [
+        ("smf16.invalid", of_scp(busy()), true),
+        ("smf17.invalid", busy(), false),
+    ] {
+        context.note_endpoint_failure(host, 80, true);
+        let relay = Relay::start(vec![answer]).await;
+        let client = through(&relay.uri(), host);
+        let answer = client.send_request(SbiRequest::post(CONTEXTS)).await;
+        assert_eq!(answer.unwrap().status, 503);
+        assert_eq!(context.endpoint_held_down(host, 80), held, "{host}");
+    }
 }
 
 /// What an SCP says of the way to the producer: not reached, or sent and not answered. The
