@@ -24,6 +24,18 @@ fn holds(list: &[SNssai], s: &SNssai) -> bool {
     list.iter().any(|x| normal(x) == normal(s))
 }
 
+/// Whether `a` and `b` name the same slices, in any order.
+pub fn same_slices(a: &[SNssai], b: &[SNssai]) -> bool {
+    a.iter().all(|s| holds(b, s)) && b.iter().all(|s| holds(a, s))
+}
+
+/// Whether a PDU session on `slice` goes on after a registration update that asked for
+/// `requested` and was given `allowed`. TS 23.501 §5.15.5.2.2: one on a slice that was not
+/// requested, or is no longer available, is released.
+pub fn session_goes_on(slice: &SNssai, requested: &[SNssai], allowed: &[SNssai]) -> bool {
+    holds(requested, slice) && holds(allowed, slice)
+}
+
 /// `list` for a log: `1, 2/00000a`.
 pub fn shown(list: &[SNssai]) -> String {
     let one = |s: &SNssai| match normal(s).sd {
@@ -95,6 +107,18 @@ pub struct Selection {
     pub rejected_in_plmn: Vec<SNssai>,
     /// Requested and subscribed, and not served here: rejected for the registration area.
     pub rejected_in_area: Vec<SNssai>,
+}
+
+impl Selection {
+    /// Allow `slice` whatever the subscription says (TS 23.502 §4.12.2.3, the emergency
+    /// S-NSSAI). It is then not a rejected one.
+    pub fn allow_for_emergency(&mut self, slice: SNssai) {
+        self.rejected_in_plmn
+            .retain(|s| normal(s) != normal(&slice));
+        self.rejected_in_area
+            .retain(|s| normal(s) != normal(&slice));
+        self.allowed.push(slice);
+    }
 }
 
 /// Select the slices of a registration (TS 23.501 §5.15.5.2.1).
@@ -381,6 +405,37 @@ mod tests {
         assert_eq!(got.allowed, vec![s(1)]);
         assert_eq!(got.rejected_in_area, vec![s(2)]);
         assert!(select(&[], &sub, &[s(3)], false).allowed.is_empty());
+    }
+
+    /// The emergency slice is allowed although the subscription refuses it, and is then not
+    /// a rejected one too.
+    #[test]
+    fn the_emergency_slice_is_not_a_rejected_one() {
+        let sub = subscribed(&[s(3)], &[s(1)]);
+        let mut got = select(&[sd(1, NO_SD), s(3), s(9)], &sub, &[s(2)], false);
+        assert_eq!(got.rejected_in_area, vec![s(1), s(3)]);
+        got.allow_for_emergency(s(1));
+        assert_eq!(got.allowed, vec![s(1)]);
+        assert_eq!(got.rejected_in_area, vec![s(3)]);
+        got.allow_for_emergency(s(9));
+        assert!(got.rejected_in_plmn.is_empty());
+    }
+
+    /// TS 23.501 §5.15.5.2.2: a session goes on when its slice is requested and allowed.
+    #[test]
+    fn a_session_ends_with_its_slice() {
+        assert!(session_goes_on(&sd(1, NO_SD), &[s(1)], &[s(1), s(2)]));
+        assert!(!session_goes_on(&s(2), &[s(1)], &[s(1), s(2)]));
+        assert!(!session_goes_on(&s(1), &[s(1)], &[s(2)]));
+        assert!(!session_goes_on(&sd(1, 7), &[s(1)], &[s(1)]));
+    }
+
+    #[test]
+    fn the_order_and_an_absent_sd_do_not_make_other_slices() {
+        assert!(same_slices(&[s(1), sd(2, NO_SD)], &[s(2), s(1), s(1)]));
+        assert!(!same_slices(&[s(1)], &[s(1), s(2)]));
+        assert!(!same_slices(&[s(1), s(2)], &[s(1)]));
+        assert!(!same_slices(&[sd(1, 7)], &[s(1)]));
     }
 
     /// #2794, TS 24.501 §9.11.3.37 NOTE 2.

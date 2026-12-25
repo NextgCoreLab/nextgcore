@@ -2974,11 +2974,18 @@ async fn update_sm_context_with_ue_n1(
 /// Sends POST /nsmf-pdusession/v1/sm-contexts/{ref}/release to SMF,
 /// which triggers PFCP Session Deletion to UPF.
 pub async fn call_smf_release_sm_context(smf: &DialledSmf, sm_context_ref: &str) -> SbiResult<()> {
-    log::info!("Calling SMF SM Context Release: ref={sm_context_ref}");
+    call_smf_release_sm_context_for(smf, sm_context_ref, "REL_DUE_TO_UE_REQUEST").await
+}
 
-    let body = serde_json::json!({
-        "cause": "REL_DUE_TO_UE_REQUEST"
-    });
+/// [`call_smf_release_sm_context`] with the `cause` of the release (TS 29.502 §6.1.6.3.8).
+pub async fn call_smf_release_sm_context_for(
+    smf: &DialledSmf,
+    sm_context_ref: &str,
+    cause: &str,
+) -> SbiResult<()> {
+    log::info!("Calling SMF SM Context Release: ref={sm_context_ref}, cause={cause}");
+
+    let body = serde_json::json!({ "cause": cause });
 
     let path = smf.path(sm_context_ref, "release");
     let response = send_sm_context_request(

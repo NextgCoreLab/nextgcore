@@ -1562,6 +1562,11 @@ pub struct UeNasContext {
     /// `send_registration_accept`, which releases and re-activates the sessions
     /// and reports both in the Accept.
     registration_session_ies: Option<ServiceRequestSessionIes>,
+    /// The registration update being answered chose other slices: the PDU sessions that end
+    /// with it (TS 23.501 §5.15.5.2.2). Taken by `send_registration_accept`.
+    slices_reselected: Option<Vec<u8>>,
+    /// The gNB of a connected UE has not been told the UE's new Allowed NSSAI.
+    gnb_owes_slices: bool,
     /// Whether the REGISTRATION REQUEST being answered set "Follow-on request
     /// pending" (#653).
     registration_follow_on: bool,
@@ -2247,6 +2252,8 @@ impl UeNasContext {
             registration_accept_sent: false,
             ue_policy_container: None,
             registration_session_ies: None,
+            slices_reselected: None,
+            gnb_owes_slices: false,
             registration_follow_on: false,
             release_after_registration: false,
             cm_idle: false,
@@ -6427,6 +6434,7 @@ impl NgapServer {
             .flatten();
         self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
             s.registration_session_ies = session_ies;
+            s.slices_reselected = None;
             s.registration_follow_on = req.follow_on_request;
             s.procedure = RegistrationProcedure {
                 fallback: false,
@@ -6813,6 +6821,10 @@ impl NgapServer {
                 };
                 self.ue_auth_state.insert(amf_ue_ngap_id, state);
                 if accept_under_current_context {
+                    // It can ask for other slices (TS 24.501 §5.5.1.3.2).
+                    if self.begin_slice_selection(amf_ue_ngap_id, &req.requested_nssai) {
+                        return Ok(());
+                    }
                     log::info!(
                         "Mobility Registration Update from UE {amf_ue_ngap_id}, integrity \
                          verified under its current NAS security context: accepted"
@@ -8754,6 +8766,8 @@ impl NgapServer {
     ///   downlink is delivered. A paged release or modification is not a setup; it
     ///   follows the Accept.
     ///
+    /// The sessions in `slice_gone` are released too: their slice went with the update.
+    ///
     /// #922 part 3: the releases and the activations run off the NGAP task. A release is
     /// durable keyed work; the activations are returned in [`UpdatePlan::activate`], and
     /// the Accept waits for their answers ([`JoinThen::RegistrationUpdate`]).
@@ -8762,6 +8776,7 @@ impl NgapServer {
         amf_ue_ngap_id: u64,
         ies: ServiceRequestSessionIes,
         page: Option<&crate::context::PagingContext>,
+        slice_gone: &[u8],
         procedure: SessionReconcile,
     ) -> UpdatePlan {
         let held: Vec<(u8, Option<String>, crate::context::SNssai)> = {
@@ -8804,6 +8819,13 @@ impl NgapServer {
             ies,
             &already,
         );
+        let slice_gone: Vec<u8> = slice_gone
+            .iter()
+            .copied()
+            .filter(|psi| held.iter().any(|(h, _, _)| h == psi) && !plan.release.contains(psi))
+            .collect();
+        plan.activate.retain(|psi| !slice_gone.contains(psi));
+        plan.release.extend(&slice_gone);
         // A page that named a session but brought no setup transfer (smfd's Downlink
         // Data Report paging) re-activates it, as the Service Request path does (#540).
         if let Some(p) = page.filter(|p| !p.pending_n1_only) {
@@ -8837,15 +8859,24 @@ impl NgapServer {
                 // reach the SMF whatever the UE does next.
                 let session_smf = self.smf_target_for(amf_ue_ngap_id, *psi);
                 let psi = *psi;
+                let cause = if slice_gone.contains(&psi) {
+                    "REL_DUE_TO_SLICE_NOT_AVAILABLE"
+                } else {
+                    "REL_DUE_TO_UE_REQUEST"
+                };
                 self.sbi_offload
                     .spawn_keyed_durable((amf_ue_ngap_id, psi), move || async move {
                         let smf_dialled = session_smf.dial().await;
-                        if let Err(e) =
-                            crate::sbi_path::call_smf_release_sm_context(&smf_dialled, &r).await
+                        if let Err(e) = crate::sbi_path::call_smf_release_sm_context_for(
+                            &smf_dialled,
+                            &r,
+                            cause,
+                        )
+                        .await
                         {
                             log::warn!(
-                                "UE {amf_ue_ngap_id}: SMF release of PSI {psi} (inactive at \
-                                 the UE, {}) failed: {e}",
+                                "UE {amf_ue_ngap_id}: SMF release of PSI {psi} ({cause}, {}) \
+                                 failed: {e}",
                                 procedure.name()
                             );
                         }
@@ -8862,13 +8893,22 @@ impl NgapServer {
             // #826 review m3: #799's one funnel for a session that is over (its
             // refs, its SMF, its handover transfer and its `sess_list` entry).
             self.forget_session(amf_ue_ngap_id, *psi);
+            if slice_gone.contains(psi) {
+                log::info!(
+                    "UE {amf_ue_ngap_id}: PSI {psi} released, the UE is no longer registered \
+                     on its slice (TS 23.501 §5.15.5.2.2)"
+                );
+                continue;
+            }
             log::info!(
                 "UE {amf_ue_ngap_id}: PSI {psi} released, the {} reports it inactive ({})",
                 procedure.name(),
                 procedure.clause()
             );
         }
-        let mut failed: u16 = 0;
+        // Not re-activated, for a UE that asks for the user plane of one.
+        let asked = ies.uplink_data_status.unwrap_or(0);
+        let mut failed: u16 = slice_gone.iter().fold(0, |m, p| m | (1 << p)) & asked;
         let mut unknown: u16 = 0;
         let mut activate = Vec::new();
         for psi in &plan.activate {
@@ -8889,8 +8929,11 @@ impl NgapServer {
                 // #2309: also when the UE asked to re-activate a session the AMF does
                 // not hold (one its SMF lost): PDU session status synchronization
                 // (TS 24.501 §5.6.1.4.1, §5.5.1.3.4) has the UE release it locally.
-                pdu_session_status: (ies.pdu_session_status.is_some() || unknown != 0)
-                    .then_some(remaining),
+                // Nor does the UE know that a session ended with its slice.
+                pdu_session_status: (ies.pdu_session_status.is_some()
+                    || unknown != 0
+                    || !slice_gone.is_empty())
+                .then_some(remaining),
                 reactivation_result: ies.uplink_data_status.map(|_| failed),
                 activated,
             },
@@ -9104,7 +9147,7 @@ impl NgapServer {
         amf_ue_ngap_id: u64,
         ran_ue_ngap_id: u32,
         sessions: &[crate::ngap_asn1::CxtReqSession],
-        nas: &[u8],
+        nas: Option<&[u8]>,
     ) -> bool {
         let mut carried = false;
         for s in sessions {
@@ -9114,7 +9157,7 @@ impl NgapServer {
                 s.pdu_session_id,
                 s.s_nssai.sst,
                 s.s_nssai.sd,
-                (!carried).then_some(nas),
+                nas.filter(|_| !carried),
                 &s.transfer,
             ) else {
                 log::error!(
@@ -9177,6 +9220,7 @@ impl NgapServer {
         // status releases what the UE no longer has, and its Uplink data status
         // re-activates user planes. Both outcomes are reported in the Accept.
         let update = state.registered && state.amf_ue.security_context_available;
+        let reselected = state.slices_reselected.take();
         // #922 part 3, TS 24.501 §5.5.1.3.8 e): a REGISTRATION REQUEST while an earlier
         // one's Accept still waits for its SMF answers. The same IEs on the same NG
         // connection: the earlier procedure goes on and this request is not treated
@@ -9191,6 +9235,7 @@ impl NgapServer {
             });
             if let Some((join, requested_ies, assoc, ran)) = pending {
                 if requested_ies == state.registration_session_ies
+                    && reselected.is_none()
                     && (assoc, ran) == (association_id, ran_ue_ngap_id)
                 {
                     log::info!(
@@ -9237,9 +9282,17 @@ impl NgapServer {
                 Some((&state.amf_ue, association_id)),
             );
         }
+        let slice_gone = reselected.filter(|_| update).unwrap_or_default();
+        // What was paged for a session that ends now is not delivered.
+        let page = page.filter(|p| {
+            p.pdu_session_id
+                .is_none_or(|psi| !slice_gone.contains(&psi))
+        });
         let ies = match (state.registration_session_ies.take(), &page) {
             (Some(ies), _) if update => Some(ies),
-            (None, Some(_)) if update => Some(ServiceRequestSessionIes::default()),
+            (None, page) if update && (page.is_some() || !slice_gone.is_empty()) => {
+                Some(ServiceRequestSessionIes::default())
+            }
             _ => None,
         };
         // A new NG connection's K_gNB comes from this request's uplink NAS COUNT (TS
@@ -9268,6 +9321,7 @@ impl NgapServer {
             amf_ue_ngap_id,
             ies,
             page.as_ref(),
+            &slice_gone,
             SessionReconcile::RegistrationUpdate,
         );
         // #2298 (R1 M1 on #2299): a released session still up at the gNB on this
@@ -9396,6 +9450,9 @@ impl NgapServer {
             // unset). Cleared once the Accept is on the wire (below), so a later
             // message on the connection reports nothing, and a failed send keeps it.
             let from_cm_idle = state.left_cm_idle;
+            // The Initial Context Setup carries the Allowed NSSAI itself.
+            let tell_gnb = std::mem::take(&mut state.gnb_owes_slices)
+                && state.initial_context_setup_request_sent;
             if !state.initial_context_setup_request_sent {
                 // A new NG connection: the UE came back from CM-IDLE (#609 resume),
                 // so the gNB holds no UE context and no AS security for it. The
@@ -9426,6 +9483,28 @@ impl NgapServer {
                     ul_count,
                 )
                 .await?;
+            } else if tell_gnb {
+                // Of the messages that can carry the Accept only a DOWNLINK NAS TRANSPORT
+                // replaces the gNB's Allowed NSSAI (TS 38.413 §8.6.2.2), so it goes first.
+                let allowed = state.amf_ue.allowed_nssai.clone();
+                self.ue_auth_state.insert(amf_ue_ngap_id, state);
+                match crate::ngap_asn1::build_downlink_nas_transport_with_slices_asn1(
+                    amf_ue_ngap_id,
+                    ran_ue_ngap_id,
+                    &protected,
+                    &allowed,
+                ) {
+                    Some(pdu) => self.send_to_association(association_id, &pdu).await?,
+                    None => log::error!("Failed to build the Registration Accept's transport"),
+                }
+                self.send_setup_requests_carrying(
+                    association_id,
+                    amf_ue_ngap_id,
+                    ran_ue_ngap_id,
+                    &sessions,
+                    None,
+                )
+                .await;
             } else if !sessions.is_empty() {
                 // A connected UE: one PDU SESSION RESOURCE SETUP REQUEST per
                 // session, the Accept in the first one that goes out.
@@ -9436,7 +9515,7 @@ impl NgapServer {
                         amf_ue_ngap_id,
                         ran_ue_ngap_id,
                         &sessions,
-                        &protected,
+                        Some(&protected),
                     )
                     .await;
                 if !carried {
@@ -11524,6 +11603,7 @@ impl NgapServer {
             amf_ue_ngap_id,
             ies,
             None,
+            &[],
             SessionReconcile::ServiceRequest,
         );
         // R1 M1 on #2299: a released session still up at the gNB is released there,
@@ -35721,7 +35801,8 @@ mod tests {
         nas.extend_from_slice(&tmsi.to_be_bytes());
         nas.extend_from_slice(&[0x40, 0x02, 0x20, 0x00, 0x50, 0x02, 0x20, 0x00]);
         let ies = ngap.connected_service_request_ies(ue, &nas, security_header::PLAIN_NAS_MESSAGE);
-        let plan = ngap.reconcile_update_sessions(ue, ies, None, SessionReconcile::ServiceRequest);
+        let plan =
+            ngap.reconcile_update_sessions(ue, ies, None, &[], SessionReconcile::ServiceRequest);
         ngap.start_connected_reactivations(
             assoc,
             ue,
