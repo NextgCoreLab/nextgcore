@@ -15,11 +15,41 @@
 //! - `scp.connect_timeout` / `scp.request_timeout` — upstream timeouts (seconds)
 //! - `scp.max_cache_entries` / `scp.cache_ttl` — proxy cache bounds
 //! - `scp.max_producer_attempts` — Model D alternate-producer reselection bound
+//! - `scp.plmn_ids` / `scp.sepp_uri` — the own PLMN, and the SEPP for targets in others
+//! - `scp.next_hop_scps` — further SCPs and the targets that are reached through them
 //!
 //! Declaring only actionable keys is deliberate: parsing a key nothing reads
 //! is the very defect (#58, #102) being fixed.
 
 use serde::Deserialize;
+
+use crate::next_hop::{NextHopScpYaml, Plmn};
+
+/// A `scp.plmn_ids[]` entry, `{mcc: "999", mnc: "70"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlmnYaml {
+    mcc: Digits,
+    mnc: Digits,
+}
+
+/// Digits with or without quotes. YAML takes the zeros off a number, which
+/// [`Plmn::parse`] then refuses as too short.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+enum Digits {
+    Text(String),
+    Number(u16),
+}
+
+impl std::fmt::Display for Digits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text(text) => f.write_str(text),
+            Self::Number(number) => write!(f, "{number}"),
+        }
+    }
+}
 
 /// A single `scp.sbi.client.nrf[]` entry.
 #[derive(Debug, Default, Deserialize)]
@@ -86,6 +116,12 @@ pub struct ScpSection {
     /// Maximum producers one Model D request may be forwarded to before the SCP
     /// gives up (scpd-#209). `1` disables alternate-producer reselection.
     pub max_producer_attempts: Option<usize>,
+    /// The PLMNs of this SCP.
+    pub plmn_ids: Option<Vec<PlmnYaml>>,
+    /// The apiRoot of the SEPP of this PLMN.
+    pub sepp_uri: Option<String>,
+    /// Further SCPs.
+    pub next_hop_scps: Option<Vec<NextHopScpYaml>>,
 }
 
 /// The top-level document: `scp: { ... }`.
@@ -107,6 +143,9 @@ impl ScpYaml {
             max_cache_entries: None,
             cache_ttl: None,
             max_producer_attempts: None,
+            plmn_ids: None,
+            sepp_uri: None,
+            next_hop_scps: None,
         };
         self.scp.as_ref().unwrap_or(&EMPTY)
     }
@@ -137,6 +176,20 @@ impl ScpYaml {
             .as_ref()?
             .cca_trust_anchors
             .as_deref()
+    }
+
+    /// The configured PLMN IDs, if any.
+    pub fn plmn_ids(&self) -> Result<Option<Vec<Plmn>>, String> {
+        self.section()
+            .plmn_ids
+            .as_ref()
+            .map(|ids| {
+                ids.iter()
+                    .map(|id| Plmn::parse(&format!("{}:{}", id.mcc, id.mnc)))
+                    .collect()
+            })
+            .transpose()
+            .map_err(|e| format!("scp.plmn_ids: {e}"))
     }
 
     /// The first configured NRF URI, if any.
@@ -215,6 +268,52 @@ scp:
             s.sbi.as_ref().unwrap().tls.as_ref().unwrap().enabled,
             Some(false)
         );
+    }
+
+    /// #3068, #3069: the PLMN, the SEPP and the further SCPs.
+    #[test]
+    fn parses_the_next_hops_3068_3069() {
+        let cfg = parse(
+            r#"
+scp:
+  plmn_ids:
+    - { mcc: 999, mnc: 70 }
+    - { mcc: "001", mnc: "01" }
+  sepp_uri: https://sepp.example.org
+  next_hop_scps:
+    - uri: https://scp2.example.org
+      domains: [region2.example.org]
+    - uri: https://scp3.example.org
+      delegate_discovery: true
+"#,
+        )
+        .expect("valid yaml");
+        assert_eq!(
+            cfg.plmn_ids(),
+            Ok(Some(vec![
+                Plmn::parse("999:70").expect("a PLMN"),
+                Plmn::parse("001:01").expect("a PLMN"),
+            ]))
+        );
+        let section = cfg.section();
+        assert_eq!(
+            section.sepp_uri.as_deref(),
+            Some("https://sepp.example.org")
+        );
+        let scps = section.next_hop_scps.as_deref().expect("SCPs");
+        assert_eq!(scps.len(), 2);
+        assert_eq!(
+            scps[0].domains.as_deref(),
+            Some(&["region2.example.org".to_string()][..])
+        );
+        assert!(!scps[0].delegate_discovery);
+        assert!(scps[1].domains.is_none() && scps[1].delegate_discovery);
+
+        assert_eq!(ScpYaml::default().plmn_ids(), Ok(None));
+        let short = parse("scp:\n  plmn_ids: [{mcc: 999, mnc: 7}]\n").expect("valid yaml");
+        assert!(short.plmn_ids().is_err());
+        // A mistyped name would leave the targets of the entry to a direct connection.
+        assert!(parse("scp:\n  next_hop_scps: [{uri: 'http://a', domain: [x]}]\n").is_err());
     }
 
     #[test]

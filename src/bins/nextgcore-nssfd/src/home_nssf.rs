@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use nextgcore_sbi::nf_addressing::{service_host, service_port};
+use nextgcore_sbi::oauth::TokenPlmns;
 use nextgcore_sbi::service_list;
 use nextgcore_sbi::types::NfType;
 use nextgcore_sbi::uri_encode::encode_query_value;
@@ -140,10 +141,11 @@ pub async fn query(
         )));
     }
     let path = query_path(param, snssai);
+    let plmns = token_plmns(param, plmn);
     let mut failure = String::new();
     for (host, port) in &addresses {
         // #1660: with an NRF-issued token scoped to NSSF, as for any other producer.
-        let client = crate::peer_client(host, *port, NfType::Nssf).await;
+        let client = crate::peer_client(host, *port, NfType::Nssf, plmns.clone()).await;
         let response = match client.get(&path).await {
             Ok(response) => response,
             Err(e) => {
@@ -171,6 +173,15 @@ pub async fn query(
         }
     }
     Err(HomeNssfError::Failed(failure))
+}
+
+/// The PLMNs in the token request for a query to `home`: the serving PLMN is the one of the
+/// TAI, and is left out when the consumer gave none.
+fn token_plmns(param: &NsSelectionParam, home: &PlmnId) -> Option<TokenPlmns> {
+    let sbi_plmn =
+        |plmn: &PlmnId| serde_json::from_value(json!({"mcc": plmn.mcc, "mnc": plmn.mnc})).ok();
+    let serving = param.tai.as_ref().and_then(|tai| sbi_plmn(&tai.plmn_id));
+    TokenPlmns::between(serving, sbi_plmn(home)?)
 }
 
 /// `nsiInformation` of a home NSSF's answer. `nsiInformationList` is what an older

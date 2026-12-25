@@ -52,6 +52,8 @@ mod strict_peer_test;
 // The notifications of an MBS session, read at the consumer's own server.
 #[cfg(test)]
 mod session_events_test;
+#[cfg(test)]
+mod shared_delivery_test;
 
 pub use context::*;
 
@@ -2249,8 +2251,9 @@ async fn handle_mbs_session_context_update(request: &SbiRequest) -> SbiResponse 
         .clone()
         .unwrap_or(types::ContextUpdateAction::Start);
     let is_amf = req.ran_node_id.is_some() || req.n2_mbs_sm_info.is_some();
-    let terminate =
-        matches!(action, types::ContextUpdateAction::Terminate) || req.leave_ind == Some(true);
+    // `leaveInd` is an AMF's: the release of its last node, which has a container too.
+    let terminate = !is_amf
+        && (matches!(action, types::ContextUpdateAction::Terminate) || req.leave_ind == Some(true));
 
     // #2060: the consumer a ContextUpdate joins or terminates is the body's
     // `nfcInstanceId`, so it must be the caller's own; before any change.
@@ -2662,6 +2665,63 @@ async fn amf_shared_delivery_setup(
     }
 }
 
+/// The shared delivery toward the RAN node `ran_node_key` ends (TS 23.247 §7.2.2.4), and
+/// with `leaving` that toward every other node of this AMF (#3412).
+///
+/// #301: the transport stays while another node or an SMF holds it.
+fn amf_shared_delivery_release(
+    tmgi: &Tmgi,
+    ran_node_key: &str,
+    leaving: Option<&String>,
+) -> SbiResponse {
+    let ctx = mbsmf_self();
+    let session = ctx.read().ok().and_then(|c| c.session_find_by_tmgi(tmgi));
+    let Some(session) = session else {
+        return send_not_found(
+            "MBS session not found for ContextUpdate",
+            Some("CONTEXT_NOT_FOUND"),
+        );
+    };
+    let of_amf = session.ran_nodes.iter().filter(|(_, node)| {
+        leaving.is_some_and(|amf| owner_binding::same_nf_instance_id(&node.amf, amf))
+    });
+    let mut keys: Vec<&str> = of_amf.map(|(key, _)| key.as_str()).collect();
+    if !keys.contains(&ran_node_key) {
+        keys.push(ran_node_key);
+    }
+    let mut released = context::ConsumerTerminate::NotFound;
+    for key in &keys {
+        released = ctx
+            .read()
+            .map(|c| c.session_ran_node_release(tmgi, key))
+            .unwrap_or(context::ConsumerTerminate::NotFound);
+    }
+    if keys
+        .iter()
+        .any(|key| session.ran_tunnels.contains_key(*key))
+    {
+        spawn_detached(n4mb_apply::apply(session.id));
+    }
+    match released {
+        context::ConsumerTerminate::NotFound => {
+            return send_not_found(
+                "MBS session not found for ContextUpdate",
+                Some("CONTEXT_NOT_FOUND"),
+            )
+        }
+        context::ConsumerTerminate::ConsumerRemains { remaining } => log::info!(
+            "ContextUpdate AMF release from RAN node(s) {keys:?} (TMGI {:02x?}): the shared \
+             transport stays for {remaining:?}",
+            tmgi.mbs_service_id
+        ),
+        context::ConsumerTerminate::LastConsumer => log::info!(
+            "ContextUpdate AMF release (TMGI {:02x?}): last holder gone",
+            tmgi.mbs_service_id
+        ),
+    }
+    SbiResponse::with_status(204)
+}
+
 /// ContextUpdate AMF path (TS 29.532 §5.3.2.5): decode the inbound N2 MBS SM
 /// container (when present) from the multipart body, drive shared-delivery
 /// establishment or release, and answer with a *response-direction* container
@@ -2699,7 +2759,15 @@ async fn handle_context_update_amf(
         Some((ran_node_key.clone()?, node))
     };
 
+    // #3412: TS 23.247 §7.2.2.4 step 5, the AMF has no node with the session any more.
+    // One area session is not all of it.
+    let leaves = req.leave_ind == Some(true) && req.area_session_id.is_none();
     let Some(n2) = req.n2_mbs_sm_info.as_ref() else {
+        let ends = req.requested_action == Some(types::ContextUpdateAction::Terminate);
+        if ends || req.leave_ind == Some(true) {
+            let node = ran_node_key.as_deref().unwrap_or_default();
+            return amf_shared_delivery_release(tmgi, node, leaves.then_some(&req.nfc_instance_id));
+        }
         // Legacy JSON-only AMF request (ranNodeId only, no inbound container):
         // still a shared-delivery setup — the response now carries a REAL
         // container part (no dangling contentId). [G1-2 step 8]
@@ -2751,48 +2819,8 @@ async fn handle_context_update_amf(
                     Some("INVALID_MSG_FORMAT"),
                 );
             }
-            // #301: deregister THIS RAN node and release the shared transport only
-            // when nothing holds it any more. This arm used to call the unconditional
-            // `session_context_terminate`, so one RAN node's release deleted the MB-UPF
-            // session for every other RAN node still receiving on it (TS 23.247
-            // §7.2.2.4 releases shared delivery toward ONE node).
-            let key = ran_node_key.clone().unwrap_or_default();
-            let session = ctx.read().ok().and_then(|c| c.session_find_by_tmgi(tmgi));
-            let released = ctx
-                .read()
-                .map(|c| c.session_ran_node_release(tmgi, &key))
-                .unwrap_or(context::ConsumerTerminate::NotFound);
-            if let Some(session) = session.filter(|s| s.ran_tunnels.contains_key(&key)) {
-                spawn_detached(n4mb_apply::apply(session.id));
-            }
-            match released {
-                context::ConsumerTerminate::NotFound => {
-                    return send_not_found(
-                        "MBS session not found for ContextUpdate",
-                        Some("CONTEXT_NOT_FOUND"),
-                    );
-                }
-                context::ConsumerTerminate::ConsumerRemains { remaining } => {
-                    // #295's never-departing-holder decision applies unchanged here:
-                    // logged rather than timed out, because tearing down a transport
-                    // that is still carrying data because a RAN node went quiet is
-                    // worse than the pin.
-                    log::warn!(
-                        "ContextUpdate AMF release from RAN node {} (TMGI {:02x?}): shared                          transport stays UP for {} remaining holder(s) {:?}. Nothing unpins                          it if they never release (#301).",
-                        if key.is_empty() { "<untracked>" } else { &key },
-                        tmgi.mbs_service_id,
-                        remaining.len(),
-                        remaining
-                    );
-                    return SbiResponse::with_status(204);
-                }
-                context::ConsumerTerminate::LastConsumer => {}
-            }
-            log::info!(
-                "ContextUpdate AMF release (TMGI {:02x?}): last holder gone",
-                tmgi.mbs_service_id
-            );
-            SbiResponse::with_status(204)
+            let node = ran_node_key.as_deref().unwrap_or_default();
+            amf_shared_delivery_release(tmgi, node, leaves.then_some(&req.nfc_instance_id))
         }
         // Response-direction IE types are invalid in a request (TS 29.532
         // §5.3.2.5 step 1) — fail-closed.
@@ -4306,9 +4334,9 @@ mod tests {
     }
 
     /// The minimal §9.3.5.7 Setup Request Transfer for a TMGI in PLMN 208/93:
-    /// presence/preamble octet, then the PLMN in BCD (02 F8 39) and the service id.
+    /// presence/preamble octet, then the service id and the PLMN in BCD (02 F8 39).
     fn setup_container_208_93(svc_id: [u8; 3]) -> Vec<u8> {
-        vec![0x00, 0x02, 0xF8, 0x39, svc_id[0], svc_id[1], svc_id[2]]
+        vec![0x00, svc_id[0], svc_id[1], svc_id[2], 0x02, 0xF8, 0x39]
     }
 
     /// The §9.3.5.10 Release Request Transfer for the same TMGI — the setup container
@@ -4725,11 +4753,11 @@ mod tests {
     /// The G1-1 golden `MBS-DistributionSetupRequestTransfer` APER vector
     /// (TS 38.413 §9.3.5.7), hand-derived independently in
     /// `n2_mbs_transfer/golden.rs` (`setup_request_area_tunnel_octets`):
-    /// TMGI = PLMN 208/93 (BCD `02 F8 39`) + service id `00 00 01`,
+    /// TMGI = service id `00 00 01` + PLMN 208/93 (BCD `02 F8 39`),
     /// areaSessionId=1, sharedNGU-UnicastTNLInformation = GTP tunnel
     /// 10.1.2.3 / TEID 0x00003039, no iE-Extensions.
     const GOLDEN_MBS_SETUP_REQ: [u8; 20] = [
-        0x60, 0x02, 0xF8, 0x39, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x01, 0xF0, 0x0A, 0x01, 0x02,
+        0x60, 0x00, 0x00, 0x01, 0x02, 0xF8, 0x39, 0x00, 0x00, 0x01, 0x01, 0xF0, 0x0A, 0x01, 0x02,
         0x03, 0x00, 0x00, 0x30, 0x39,
     ];
 
@@ -4739,10 +4767,10 @@ mod tests {
     /// byte-aligned, so only the TMGI octets differ:
     ///   byte0 = ext(0) area(0) tnl(0) iE-Ext(0) | MBS-SessionID
     ///           preamble 000 | TMGI align pad 0            = 0x00
-    ///   bytes1-6 = TMGI 02 F8 39 C1 02 02
+    ///   bytes1-6 = TMGI C1 02 02 02 F8 39
     ///   byte7 = Cause CHOICE nas (idx 2 of 6, 3 bits) 010 |
     ///           ENUM ext 0 | normal-release 00 | pad 00    = 0x40
-    const GOLDEN_MBS_REL_REQ: [u8; 8] = [0x00, 0x02, 0xF8, 0x39, 0xC1, 0x02, 0x02, 0x40];
+    const GOLDEN_MBS_REL_REQ: [u8; 8] = [0x00, 0xC1, 0x02, 0x02, 0x02, 0xF8, 0x39, 0x40];
 
     /// Build an AMF ContextUpdate JSON body carrying an `n2MbsSmInfo`
     /// (field names typed from TS29532_Nmbsmf_MBSSession.yaml).
@@ -5054,7 +5082,7 @@ mod tests {
         let setup = amf_ctx_update_body(&svc, "208", "93", "MBS_DIS_SETUP_REQ", "n2SmInfo");
         // Minimal §9.3.5.7 container for this TMGI (no optionals):
         // byte0 = presence 0000 | preamble 000 | pad 0 = 0x00, then TMGI.
-        let setup_bytes = [0x00, 0x02, 0xF8, 0x39, 0xC1, 0x02, 0x02];
+        let setup_bytes = [0x00, 0xC1, 0x02, 0x02, 0x02, 0xF8, 0x39];
         let rsp = post_ctx_update(
             SbiRequest::post("/nmbsmf-mbssession/v1/mbs-sessions/contexts/update")
                 .with_body(setup, "application/json")

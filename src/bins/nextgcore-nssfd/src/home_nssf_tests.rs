@@ -414,3 +414,70 @@ fn a_home_nssf_in_the_configuration_has_to_be_usable_2982() {
         assert_eq!(configured_address(wrong), None, "{wrong}");
     }
 }
+
+/// #3317: the token for the query names the serving and the home PLMN (TS 29.510 Table
+/// 6.3.5.2.2-1), and each home PLMN is asked with its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)]
+async fn the_token_for_a_home_nssf_names_both_plmns_3317() {
+    use nextgcore_sbi::uri_encode::decode_form_value;
+    let _guard = context::nssf_test_guard(512);
+    let forms = Arc::new(Mutex::new(Vec::new()));
+    let bearers = Arc::new(Mutex::new(Vec::new()));
+    let (sink, seen) = (forms.clone(), bearers.clone());
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    // The NRF and the home NSSF.
+    let (server, addr) = sbi_server_on_free_port(move |req: SbiRequest| {
+        let answer = if req.header.uri.contains("/oauth2/token") {
+            let body = req.http.content.clone().unwrap_or_default();
+            let plmn = |name: &str| {
+                let value = body.split('&').find_map(|p| p.strip_prefix(name))?;
+                serde_json::from_str::<Value>(&decode_form_value(value)).ok()
+            };
+            let mut forms = sink.lock().expect("forms");
+            forms.push((plmn("requesterPlmn="), plmn("targetPlmn=")));
+            json!({ "access_token": format!("t{}", forms.len()), "token_type": "Bearer" })
+        } else {
+            let bearer = req.http.get_header("authorization").cloned();
+            seen.lock().expect("bearers").push(bearer);
+            json!({ "nsiInformation": { "nrfId": "http://nrf.home" } })
+        };
+        async move {
+            SbiResponse::with_status(200)
+                .with_json_body(&answer)
+                .expect("encode")
+        }
+    })
+    .await;
+    let port = addr.port();
+    setup(&[("01", port), ("02", port)]);
+    let set_client = |client| {
+        *OAUTH2_CLIENT_TEST_OVERRIDE
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = client;
+    };
+    set_client(Some(
+        nextgcore_sbi::test_support::oauth2::oauth2_client_for(port, NfType::Nssf),
+    ));
+    let answers = [home_routed("01", 5).await, home_routed("02", 5).await];
+    set_client(None);
+    server.stop().await.expect("stop");
+
+    assert!(answers.iter().all(|(status, _)| *status == 200));
+    let id = |mcc: &str, mnc: &str| Some(json!({ "mcc": mcc, "mnc": mnc }));
+    assert_eq!(
+        *forms.lock().expect("forms"),
+        [
+            (id("999", "70"), id("001", "01")),
+            (id("999", "70"), id("001", "02"))
+        ]
+    );
+    let bearers: Vec<_> = bearers
+        .lock()
+        .expect("bearers")
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
+    assert_eq!(bearers, ["Bearer t1", "Bearer t2"]);
+}

@@ -41,7 +41,7 @@ fn response_transfer(host: u8, teid: u8) -> Vec<u8> {
 /// `BroadcastTransportRequestTransfer` by hand, for the TMGI 001/01 + `service_id`.
 fn transport_request(service_id: [u8; 3], host: u8, teid: u8) -> Vec<u8> {
     let [a, b, c] = service_id;
-    let head = [0x00, 0x00, 0xf1, 0x10, a, b, c, 0x00, 0x7c];
+    let head = [0x00, a, b, c, 0x00, 0xf1, 0x10, 0x00, 0x7c];
     [&head[..], &[10, 0, 0, host, 0, 0, 0, teid]].concat()
 }
 
@@ -435,7 +435,7 @@ async fn a_transport_request_is_answered_by_what_the_mb_upf_says() {
             assert_eq!(rsp.status, 200, "{:?}", rsp.http.content);
             assert_eq!(body(&rsp)["n2MbsSmInfoList"][0]["ngapIeType"], "BC_TRA_RSP");
             // The BroadcastTransportResponseTransfer: preambles and the TMGI.
-            let response = [0x00, 0x00, 0xf1, 0x10, 0x31, 0x18, 0x21];
+            let response = [0x00, 0x31, 0x18, 0x21, 0x00, 0xf1, 0x10];
             assert_eq!(rsp.http.parts[0].data[..], response);
             has_tunnels(&upf, &[tunnel(1, 1)]).await;
 
@@ -693,7 +693,7 @@ async fn ng_ran_nodes_with_shared_delivery_are_served_and_told() {
             set_activity(&session, "INACTIVE").await;
             let told = amf.requests("/n2-messages/transfer", 1).await;
             // The TMGI after the preambles, in all three transfers.
-            let transfer = [0x00, 0x00, 0xf1, 0x10, 0x31, 0x09, 0x41];
+            let transfer = [0x00, 0x31, 0x09, 0x41, 0x00, 0xf1, 0x10];
             assert_eq!(
                 json_of(&told[0]),
                 json!({

@@ -11,6 +11,7 @@ use tokio::sync::RwLock;
 use crate::client::{canonical_host, SbiClient};
 use crate::client_cache::ClientCache;
 use crate::message::{PlmnId, SNssai};
+use crate::oauth::TokenPlmns;
 use crate::selection::{order_instances, Among, DEFAULT_CAPACITY, DEFAULT_PRIORITY};
 use crate::types::{NfType, SbiServiceType, UriScheme};
 
@@ -362,9 +363,9 @@ pub struct SbiContext {
     nf_instances: RwLock<HashMap<String, CachedNfInstance>>,
     /// Clients by endpoint. As the two below, a std lock never held across an await.
     clients: std::sync::Mutex<ClientCache<String>>,
-    /// Token-carrying clients by (target NF type, endpoint, OAuth2 client), for
+    /// Token-carrying clients by (target NF type, endpoint, OAuth2 client, PLMNs), for
     /// [`SbiContext::get_tokened_client`] (#1659).
-    tokened_clients: std::sync::Mutex<ClientCache<(NfType, String, usize)>>,
+    tokened_clients: std::sync::Mutex<ClientCache<(NfType, String, usize, Option<TokenPlmns>)>>,
     /// Clients for addresses a peer supplied (#2921), apart from `clients`: a
     /// consumer that names many cannot push out the client of a producer.
     callback_clients: std::sync::Mutex<ClientCache<String>>,
@@ -870,17 +871,36 @@ impl SbiContext {
         target: NfType,
         oauth2: Arc<crate::oauth::OAuth2Client>,
     ) -> Arc<SbiClient> {
+        self.get_tokened_client_in(host, port, target, oauth2, None)
+            .await
+    }
+
+    /// [`Self::get_tokened_client`] for a producer that can be in another PLMN: its
+    /// tokens are requested for `plmns`. `None` is a producer of the own PLMN.
+    pub async fn get_tokened_client_in(
+        &self,
+        host: &str,
+        port: u16,
+        target: NfType,
+        oauth2: Arc<crate::oauth::OAuth2Client>,
+        plmns: Option<TokenPlmns>,
+    ) -> Arc<SbiClient> {
         let key = (
             target,
             format!("{host}:{port}"),
             Arc::as_ptr(&oauth2) as usize,
+            plmns.clone(),
         );
         if let Some(client) = lock(&self.tokened_clients).get(&key) {
             return client;
         }
         // The same configuration `get_client` would choose (profile, or the NRF's TLS).
         let config = self.peer_client_config(host, port).await;
-        let client = Arc::new(SbiClient::new(config).with_oauth2(oauth2, target));
+        let client = Arc::new(
+            SbiClient::new(config)
+                .with_oauth2(oauth2, target)
+                .with_token_plmns(plmns),
+        );
         lock(&self.tokened_clients).insert(key, client)
     }
 

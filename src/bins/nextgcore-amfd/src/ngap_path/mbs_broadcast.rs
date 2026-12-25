@@ -1,7 +1,8 @@
 //! The NGAP task's half of the broadcast MBS sessions (#1796): it sends the
 //! BROADCAST SESSION SETUP / MODIFICATION / RELEASE REQUESTs [`crate::mbs_broadcast`]
 //! plans to the associations of the MBS service area, and feeds the gNBs' answers back.
-//! And of the multicast ones (#2838): the requests of [`crate::mbs_transfer`].
+//! And of the multicast ones: the requests of [`crate::mbs_transfer`] (#2838), and the
+//! gNBs' requests for [`crate::mbs_distribution`] (#3412).
 //!
 //! The SBI handler never sends on SCTP: it changes the shared state and this
 //! task's per-iteration pump ([`NgapServer::process_mbs_broadcast`]) does the
@@ -10,6 +11,7 @@
 use std::time::Instant;
 
 use anyhow::Result;
+use nextgcore_ngap_gen::generated as ngap_gen;
 
 use super::NgapServer;
 use crate::mbs_broadcast::{BroadcastOutcome, LiveGnb, RanNode};
@@ -45,14 +47,69 @@ impl NgapServer {
             .collect()
     }
 
+    /// A gNB that did an NG Setup has none of its MBS sessions any more.
+    fn note_started_nodes(&mut self) {
+        let mcast = crate::context::amf_mcast();
+        for association_id in self.mbs_started_nodes.drain(..) {
+            mcast.broadcast_node_started(association_id);
+            mcast.distribution.node_started(association_id);
+        }
+    }
+
+    /// Send the answers to the gNBs' Distribution requests, and forget the gNBs that are
+    /// not connected any more. Dormant without shared delivery.
+    pub(crate) async fn process_mbs_distribution(&mut self) {
+        let mcast = crate::context::amf_mcast();
+        if mcast.distribution.has_nodes() {
+            let live = self.sessions.read().await.keys().copied().collect();
+            mcast.distribution.keep_only(&live);
+        }
+        for (association_id, pdu) in mcast.distribution.take_answers() {
+            if let Err(e) = self.send_to_association(association_id, &pdu).await {
+                log::warn!("Distribution answer not sent to association {association_id}: {e}");
+            }
+        }
+    }
+
+    /// A gNB's DISTRIBUTION SETUP or RELEASE REQUEST (TS 38.413 §8.18.1, §8.18.2). The
+    /// answer comes from the MB-SMF, and [`Self::process_mbs_distribution`] sends it.
+    pub(super) async fn handle_distribution_request(
+        &mut self,
+        association_id: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        // Before this request, not after it at the next pass.
+        self.note_started_nodes();
+        let Some(request) = crate::mbs_distribution::decode_request(data) else {
+            log::warn!("Unusable Distribution message from association {association_id}");
+            let cause =
+                ngap_gen::CauseProtocol(ngap_gen::CauseProtocol::ABSTRACT_SYNTAX_ERROR_REJECT);
+            let cause = ngap_gen::Cause::Protocol(cause);
+            return self
+                .send_error_indication(association_id, None, None, cause)
+                .await;
+        };
+        let live = self.mbs_live_gnbs().await;
+        let Some(gnb) = live
+            .into_iter()
+            .find(|l| l.association_id == association_id)
+        else {
+            log::warn!(
+                "Distribution request from association {association_id}, which is not a gNB \
+                 with NG Setup; ignored"
+            );
+            return Ok(());
+        };
+        crate::context::amf_mcast().distribution_request(association_id, gnb.node, request);
+        Ok(())
+    }
+
     /// Send what the broadcast MBS contexts need on N2 now, and hand every
     /// resulting ContextStatusNotify to its sender. Dormant when no broadcast
     /// context is held.
     pub(crate) async fn process_mbs_broadcast(&mut self) {
+        self.note_started_nodes();
         let mcast = crate::context::amf_mcast();
-        for association_id in self.mbs_started_nodes.drain(..) {
-            mcast.broadcast_node_started(association_id);
-        }
         if !mcast.broadcast_has_work(Instant::now()) {
             return;
         }
@@ -1602,6 +1659,7 @@ mod tests {
         ));
     }
 
+    mod distribution;
     mod multicast_transfer;
     mod session_changes;
 }

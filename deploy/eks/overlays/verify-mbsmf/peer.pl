@@ -570,7 +570,7 @@ sub case_transport_request {
     # BroadcastTransportRequestTransfer (TS 38.413): the TMGI, then a GTP tunnel at 10.0.0.9.
     my $asks = sub { my ($service) = @_;
         return ask('POST', $uri, { mbsSessionId => { tmgi => tmgi('311901') }, n2MbsSmInfoList => [{ ngapIeType => 'BC_TRA_REQ',
-            ngapData => { contentId => 'n2-7' }, ranId => node('000001') }] }, 'n2-7' => pack 'H*', "0000f110${service}007c0a00000901020304") };
+            ngapData => { contentId => 'n2-7' }, ranId => node('000001') }] }, 'n2-7' => pack 'H*', "00${service}00f110007c0a00000901020304") };
     my $r = $asks->('311901');
     my @info = @{ $r->{json}{n2MbsSmInfoList} || [] };
     show(answer => $r->{status}, kinds => join(',', map { $_->{ngapIeType} } @info) || 'none', nodes => names([map { $_->{ranId} } @info]),
@@ -662,7 +662,7 @@ sub case_ran_tunnels {
     run(10, sub { pfcp(52) >= 1 });
     show(setup => $status, changed());
     my $asks = sub { my ($gnb, $teid) = @_;
-        my $r = $says->('BC_TRA_REQ', $gnb, "0000f110311801007c0a000008$teid");
+        my $r = $says->('BC_TRA_REQ', $gnb, "0031180100f110007c0a000008$teid");
         return join('/', $r->{status}, map { $_->{ngapIeType} } @{ $r->{json}{n2MbsSmInfoList} || [] }) };
     show(transport => $asks->('000002', '05060708'), changed());
     $mb_upf{changes} = 75;

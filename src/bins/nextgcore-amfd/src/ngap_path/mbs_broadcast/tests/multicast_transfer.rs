@@ -10,7 +10,7 @@ fn node(gnb_id: u32) -> Value {
     })
 }
 
-fn transfer_of(kind: &str, t: &Tmgi) -> Vec<u8> {
+pub(super) fn transfer_of(kind: &str, t: &Tmgi) -> Vec<u8> {
     let mbs_session_id = crate::ngap_mcast::generated_mbs_session_id(t);
     match kind {
         "MBS_SES_ACT_REQ" => {
@@ -41,7 +41,7 @@ fn transfer_of(kind: &str, t: &Tmgi) -> Vec<u8> {
 }
 
 /// An N2MessageTransfer for TMGI `svc`, with `more` in place of its members.
-fn request(svc: u32, kind: &str, more: Value, part: Option<Vec<u8>>) -> SbiRequest {
+pub(super) fn request(svc: u32, kind: &str, more: Value, part: Option<Vec<u8>>) -> SbiRequest {
     let mut body = json!({
         "mbsSessionId": { "tmgi": { "mbsServiceId": format!("{svc:06x}"),
                                      "plmnId": { "mcc": MCC, "mnc": MNC } } },
@@ -64,7 +64,10 @@ fn request(svc: u32, kind: &str, more: Value, part: Option<Vec<u8>>) -> SbiReque
 }
 
 /// The answer to `request`, while the NGAP task runs; and what the gNBs were sent.
-async fn relay(server: &mut NgapServer, request: SbiRequest) -> (SbiResponse, Vec<(u64, Vec<u8>)>) {
+pub(super) async fn relay(
+    server: &mut NgapServer,
+    request: SbiRequest,
+) -> (SbiResponse, Vec<(u64, Vec<u8>)>) {
     let mut answer = tokio::spawn(crate::namf_request_handler(request));
     let answer = loop {
         server.process_mbs_transfers().await;
