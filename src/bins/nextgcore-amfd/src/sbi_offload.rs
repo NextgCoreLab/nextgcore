@@ -97,6 +97,8 @@ pub(crate) enum SbiOutcome {
     Takeover(crate::ngap_path::ue_context_takeover::TakeoverAnswer),
     /// #686 PR 2: the UDM's answer to a takeover's UECM registration.
     TakeoverUecm(crate::ngap_path::ue_context_takeover::TakeoverUecmAnswer),
+    /// #3398: the UDM's answer to an SDM subscription made after the registration.
+    LateSdmSubscription(crate::ngap_path::sdm_subscription::LateSdmSubscription),
     /// #1185 review M1: whose a UE's stored record is, before a local deregistration.
     DeregOwner(crate::ngap_path::ue_context_takeover::DeregOwnerAnswer),
     /// #1642: the PCF accepted a policy association's re-issued, tokened
