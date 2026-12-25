@@ -411,7 +411,7 @@ impl DiscoveryCache {
 
     /// Number of cached entries (including any not-yet-purged expired ones).
     #[cfg(test)]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.entries.read().map(|e| e.len()).unwrap_or(0)
     }
 }

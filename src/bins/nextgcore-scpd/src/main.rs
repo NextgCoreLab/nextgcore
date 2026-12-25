@@ -19,6 +19,7 @@ mod config;
 mod consumer_identity;
 mod context;
 mod event;
+mod location;
 mod proxy;
 mod sbi_path;
 mod sbi_response;
@@ -404,7 +405,8 @@ async fn main() -> Result<()> {
         &nextgcore_sbi::security::SbiSecurityPolicy::for_profile(sbi_profile),
     )
     .map_err(|e| anyhow::anyhow!("SBI security profile: {e}"))?;
-    let http_server = nextgcore_sbi::server::SbiServer::new(http_config);
+    let http_server =
+        nextgcore_sbi::server::SbiServer::new(proxy::unread_request_bodies(http_config));
     let handler_proxy = scp_proxy.clone();
     http_server
         .start(move |request: nextgcore_sbi::message::SbiRequest| {

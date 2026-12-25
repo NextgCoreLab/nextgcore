@@ -40,6 +40,7 @@ use crate::access_token::consumer_token_serves;
 use crate::cache::BoundedCache;
 use crate::circuit_breaker::{Admission, CircuitBreaker};
 use crate::consumer_identity::{identify, Consumer, Policy, Refusal};
+use crate::location::absolute_location;
 use crate::sbi_path::{
     discovery_cache_key, parse_search_result, rank_nf_service_endpoints, DiscoveryCache,
     EndpointSelectionError, NfInstanceCandidate, SelectedEndpoint,
@@ -446,6 +447,31 @@ impl Drop for CircuitPermit {
                 .release(self.admission);
         }
     }
+}
+
+/// Whether an error says that the resource moved to the producer that answered
+/// (`context-transferred=true`, TS 29.500 §5.2.3.3.8).
+fn context_transferred(response: &SbiResponse) -> bool {
+    response
+        .http
+        .get_header(custom_header::RESPONSE_INFO)
+        .is_some_and(|info| {
+            info.split([';', ',']).any(|parameter| {
+                parameter.split_once('=').is_some_and(|(name, value)| {
+                    name.trim().eq_ignore_ascii_case("context-transferred")
+                        && value.trim().eq_ignore_ascii_case("true")
+                })
+            })
+        })
+}
+
+/// The listener of the SCP hands over request bodies as they came: the SCP sends
+/// them on and reads none (TS 29.500 §6.10.2.4).
+pub fn unread_request_bodies(
+    mut config: nextgcore_sbi::server::SbiServerConfig,
+) -> nextgcore_sbi::server::SbiServerConfig {
+    config.raw_body = true;
+    config
 }
 
 /// Parse a `3gpp-Sbi-Max-Forward-Hops` value (TS 29.500 §5.2.3.2.14), e.g.
@@ -1292,6 +1318,8 @@ impl ScpProxy {
         let mut config = SbiClientConfig::new(target.host.clone(), target.port)
             .with_connect_timeout(self.config.connect_timeout)
             .with_request_timeout(self.config.request_timeout);
+        // The consumer gets the body as the producer sent it.
+        config.raw_body = true;
         if !self.config.sbi_profile.is_production() {
             config.scheme = target.scheme;
             return config;
@@ -1749,49 +1777,48 @@ impl ScpProxy {
         }
     }
 
-    /// scpd-#208: on a 2xx carrying a **relative** `Location` after the SCP
-    /// retargeted the request, convey the producer's apiRoot in
-    /// `3gpp-Sbi-Target-apiRoot` (TS 29.500 §6.10.4).
+    /// Tell the consumer where the producer is that the SCP chose (TS 29.500
+    /// §6.10.4), so that its next request about the resource gets there.
     ///
-    /// **§6.10.4 permits either adding `3gpp-Sbi-Target-apiRoot` or absolutising
-    /// the `Location`. This SCP adds the header**, for three reasons:
+    /// - A relative `Location` becomes an absolute URI at the producer. The consumer
+    ///   would resolve it against the SCP. `3gpp-Sbi-Target-apiRoot` goes with it,
+    ///   for a consumer that keeps the address and the path apart.
+    /// - Without a `Location`, `3gpp-Sbi-Target-apiRoot` alone says it: on a 2xx, and
+    ///   on an error that comes with a transferred context.
     ///
-    /// 1. It is **additive**. Absolutising rewrites a header the producer set,
-    ///    destroying what it said; adding leaves the producer's `Location` intact
-    ///    so a consumer that does not understand the fix-up is no worse off.
-    /// 2. It keeps the follow-up request flowing **through the SCP**. An absolute
-    ///    `Location` pointing at the producer invites the consumer to address it
-    ///    directly, which silently abandons the binding stickiness, producer
-    ///    selection and delegated token acquisition the SCP exists to provide.
-    /// 3. It round-trips through code that already exists: `route()` reads
-    ///    `3gpp-Sbi-Target-apiRoot` on a request, so a consumer echoing this value
-    ///    back with the relative `Location` path takes the Model C path to the
-    ///    same producer with no new handling. That is testable end to end, which
-    ///    an absolute `Location` is not — nothing in this tree would consume it.
-    ///
-    /// Narrow by design: an **absolute** `Location` is already addressable, so it
-    /// is left alone rather than annotated, and a 2xx with no `Location` gets
-    /// nothing because there is no resource URI to follow up on.
-    fn add_target_apiroot_for_location(&self, relayed: &mut SbiResponse, target: &ApiRoot) {
-        let Some(location) = relayed.http.get_header("Location") else {
-            return;
+    /// An absolute `Location` says it already. The header of an SCP behind this one
+    /// stays, as that SCP chose last.
+    fn report_changed_target(
+        &self,
+        relayed: &mut SbiResponse,
+        target: &ApiRoot,
+        sent: &SbiRequest,
+    ) {
+        let success = (200..=299).contains(&relayed.status);
+        let location = relayed.http.get_header("Location").cloned();
+        let names_target = match location {
+            Some(location) => {
+                let absolute = (200..=399)
+                    .contains(&relayed.status)
+                    .then(|| absolute_location(&location, target, &sent.header.uri))
+                    .flatten();
+                if let Some(absolute) = &absolute {
+                    relayed.http.set_header("Location", absolute.clone());
+                }
+                success && absolute.is_some()
+            }
+            None => success || (relayed.status >= 400 && context_transferred(relayed)),
         };
-        let location = location.trim();
-        if location.is_empty()
-            || location.starts_with("http://")
-            || location.starts_with("https://")
+        if names_target
+            && relayed
+                .http
+                .get_header(custom_header::TARGET_APIROOT)
+                .is_none()
         {
-            return;
+            relayed
+                .http
+                .set_header(custom_header::TARGET_APIROOT, target.to_uri());
         }
-        let api_root = target.to_uri();
-        log::debug!(
-            "SCP relay: relative Location {location} after retargeting; conveying producer \
-             apiRoot {api_root} in {}",
-            custom_header::TARGET_APIROOT
-        );
-        relayed
-            .http
-            .set_header(custom_header::TARGET_APIROOT, api_root);
     }
 
     /// Forward to exactly **one** producer, reporting whether the request was
@@ -1855,6 +1882,7 @@ impl ScpProxy {
         }
         fwd.http.content = request.http.content.clone();
         fwd.http.parts = request.http.parts.clone();
+        fwd.http.binary_content = request.http.binary_content.clone();
 
         // scpd-04: loop protection — decrement an scp-typed Max-Forward-Hops and
         // insert this SCP's Via on the forwarded request (TS 29.500 §6.10.10).
@@ -1984,6 +2012,7 @@ impl ScpProxy {
         relayed.http.headers = relayable_response_headers(&upstream.http.headers);
         relayed.http.content = upstream.http.content.clone();
         relayed.http.parts = upstream.http.parts.clone();
+        relayed.http.binary_content = upstream.http.binary_content.clone();
 
         // scpd-02/scpd-12: tell the consumer which producer the SCP (re)selected,
         // in `nfinst=<uuid>[; nfset=<set>]` ABNF form, plus its NF group id —
@@ -2016,16 +2045,9 @@ impl ScpProxy {
                     .http
                     .set_header(custom_header::TARGET_NF_GROUP_ID, g);
             }
-
-            // scpd-#208: after retargeting, a RELATIVE `Location` is unusable by
-            // the consumer — it names a resource without naming the producer that
-            // holds it, and the consumer never chose that producer. TS 29.500
-            // §6.10.4 allows either absolutising the `Location` or adding
-            // `3gpp-Sbi-Target-apiRoot`; see `add_target_apiroot_for_location`
-            // for which this SCP emits and why.
-            if relay.retargeted {
-                self.add_target_apiroot_for_location(&mut relayed, target);
-            }
+        }
+        if relay.retargeted {
+            self.report_changed_target(&mut relayed, target, request);
         }
 
         // scpd-03: a relayed producer error (4xx/5xx) carries this SCP's Via
@@ -2705,7 +2727,7 @@ mod tests {
         let handle = proxy.clone();
         let (listener, addr) = reservation.into_parts();
         let server = nextgcore_sbi::server::SbiServer::on_listener(
-            nextgcore_sbi::server::SbiServerConfig::new(addr),
+            unread_request_bodies(nextgcore_sbi::server::SbiServerConfig::new(addr)),
             listener,
         );
         server
@@ -4765,15 +4787,15 @@ mod tests {
         producer.stop().await.expect("producer stop");
     }
 
-    /// scpd-#208 acceptance: a **relative** `Location` on a 2xx after retargeting
-    /// gains `3gpp-Sbi-Target-apiRoot`, and the follow-up the consumer builds from
+    /// scpd-#208, #3066: a **relative** `Location` on a 2xx after retargeting becomes
+    /// absolute and comes with `3gpp-Sbi-Target-apiRoot`, and the follow-up the consumer builds from
     /// it **reaches the same producer**.
     ///
     /// The round-trip is the point. Asserting only that the header appears would
     /// pass against a value the consumer cannot use; feeding it back through
     /// `route()`'s Model C path proves it is actionable.
     #[tokio::test]
-    async fn test_relative_location_after_retargeting_gains_a_usable_target_apiroot() {
+    async fn test_relative_location_after_retargeting_is_absolute_and_usable() {
         let producer_listener = reserve_port();
         let producer_port = producer_listener.port();
         let nrf_listener = reserve_port();
@@ -4803,10 +4825,11 @@ mod tests {
             .await
             .expect("roundtrip");
         assert_eq!(created.status, 201);
-        // The producer's Location is left INTACT — the fix-up is additive.
         assert_eq!(
-            created.http.get_header("Location").map(String::as_str),
-            Some("/nudm-uecm/v1/registrations/42")
+            created.http.get_header("Location").cloned(),
+            Some(format!(
+                "http://127.0.0.1:{producer_port}/nudm-uecm/v1/registrations/42"
+            ))
         );
         let api_root = created
             .http
@@ -4912,6 +4935,10 @@ mod tests {
             .await
             .expect("roundtrip");
         assert_eq!(response.status, 201);
+        assert_eq!(
+            response.http.get_header("Location").map(String::as_str),
+            Some("/nudm-uecm/v1/registrations/42")
+        );
         assert!(
             response
                 .http
@@ -4920,6 +4947,160 @@ mod tests {
             "Model C is not retargeting: the consumer already knows the apiRoot"
         );
 
+        scp.stop().await.expect("scp stop");
+        producer.stop().await.expect("producer stop");
+    }
+
+    /// What a consumer gets back (Location, Target-apiRoot) for this answer of a
+    /// discovered producer. "HOST" in an expected value is that producer.
+    async fn reported_target(
+        status: u16,
+        headers: &'static [(&'static str, &'static str)],
+    ) -> (Option<String>, Option<String>) {
+        let producer_listener = reserve_port();
+        let host = format!("127.0.0.1:{}", producer_listener.port());
+        let port = producer_listener.port();
+        let nrf_listener = reserve_port();
+        let nrf_uri = format!("http://127.0.0.1:{}", nrf_listener.port());
+        let hits = Arc::new(AtomicU64::new(0));
+        let producer = start_counting_status_producer(
+            producer_listener,
+            status,
+            headers,
+            Duration::ZERO,
+            hits,
+        )
+        .await;
+        let nrf = start_nrf_serving(nrf_listener, udm_with_set_and_group(port)).await;
+        let response = proxy_with_nrf(nrf_uri).handle(model_d_uecm_request()).await;
+        assert_eq!(response.status, status);
+        nrf.stop().await.expect("nrf stop");
+        producer.stop().await.expect("producer stop");
+        let seen = |name| {
+            response
+                .http
+                .get_header(name)
+                .map(|value| value.replace(&host, "HOST"))
+        };
+        (seen("Location"), seen(custom_header::TARGET_APIROOT))
+    }
+
+    /// #3066: the consumer learns the address of the producer that the SCP chose
+    /// from every answer that is about a resource there (TS 29.500 §6.10.4).
+    #[tokio::test]
+    async fn the_changed_target_is_reported_3066() {
+        const MOVED: (&str, &str) = (
+            custom_header::RESPONSE_INFO,
+            "no-retry=true; context-transferred=true",
+        );
+        let resource = "http://HOST/nudm-uecm/v1/registrations/7";
+        let here = Some("http://HOST");
+        for (status, headers, location, target) in [
+            (200, &[][..], None, here),
+            (204, &[], None, here),
+            (
+                201,
+                &[("Location", "registrations/7")],
+                Some(resource),
+                here,
+            ),
+            // Not a creation, but as useless to the consumer when it is relative.
+            (
+                307,
+                &[("Location", "/nudm-uecm/v1/registrations/7")],
+                Some(resource),
+                None,
+            ),
+            (404, &[], None, None),
+            (404, &[MOVED], None, here),
+            (
+                503,
+                &[(custom_header::RESPONSE_INFO, "context-transferred=false")],
+                None,
+                None,
+            ),
+            // Another SCP on the way chose later.
+            (
+                204,
+                &[(custom_header::TARGET_APIROOT, "http://other:1")],
+                None,
+                Some("http://other:1"),
+            ),
+        ] {
+            assert_eq!(
+                reported_target(status, headers).await,
+                (location.map(str::to_string), target.map(str::to_string)),
+                "{status} {headers:?}"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // #3077: the SCP forwards the bytes of a body, whatever they are
+    // ------------------------------------------------------------------
+
+    /// Every byte value, a gzip member and a multipart body with its own boundary
+    /// arrive unchanged in both directions, with their headers.
+    #[tokio::test]
+    async fn bodies_pass_unchanged_3077() {
+        let all_bytes: Vec<u8> = (0..=255).collect();
+        let gzip = vec![
+            0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let multipart = b"--x\r\nContent-Type: application/json\r\n\r\n{}\r\n--x\r\n\
+            Content-Type: application/vnd.3gpp.5gnas\r\nContent-Id: n1\r\n\r\n\x7e\xff\x00\r\n--x--\r\n"
+            .to_vec();
+        let (listener, addr) = reserve_port().into_parts();
+        let target = format!("http://{addr}");
+        // The producer sends back what it got.
+        let producer = nextgcore_sbi::server::SbiServer::on_listener(
+            unread_request_bodies(nextgcore_sbi::server::SbiServerConfig::new(addr)),
+            listener,
+        );
+        producer
+            .start(|request: SbiRequest| async move {
+                let mut response = SbiResponse::ok();
+                response.http.binary_content = request.http.binary_content.clone();
+                for name in ["Content-Type", "Content-Encoding"] {
+                    if let Some(value) = request.http.get_header(name) {
+                        response.http.set_header(name, value.clone());
+                    }
+                }
+                response
+            })
+            .await
+            .expect("producer start");
+        let scp_listener = reserve_port();
+        let scp_port = scp_listener.port();
+        let scp = start_scp(scp_listener, dev_config()).await;
+        let mut config = SbiClientConfig::new("127.0.0.1", scp_port);
+        config.raw_body = true;
+        let client = SbiClient::new(config);
+
+        for (body, content_type, encoding) in [
+            (all_bytes, "application/octet-stream", None),
+            (gzip, "application/json", Some("gzip")),
+            (multipart, "multipart/related; boundary=x", None),
+            (br#"{"text":"\u00e9"}"#.to_vec(), "application/json", None),
+        ] {
+            let mut request = SbiRequest::post("/nnef-pfdmanagement/v1/x")
+                .with_header(custom_header::TARGET_APIROOT, target.clone())
+                .with_header("Content-Type", content_type);
+            if let Some(encoding) = encoding {
+                request.http.set_header("Content-Encoding", encoding);
+            }
+            request.http.binary_content = Some(body.clone().into());
+            let response = client.send_request(request).await.expect("roundtrip");
+            assert_eq!(response.status, 200);
+            assert_eq!(
+                response.http.binary_content.as_deref(),
+                Some(&body[..]),
+                "{content_type}"
+            );
+            let header = |name| response.http.get_header(name).map(String::as_str);
+            assert_eq!(header("Content-Type"), Some(content_type));
+            assert_eq!(header("Content-Encoding"), encoding);
+        }
         scp.stop().await.expect("scp stop");
         producer.stop().await.expect("producer stop");
     }
