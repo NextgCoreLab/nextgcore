@@ -167,3 +167,9 @@ edge-dns now refused_dns=198.51.100.53
 edge-dns before contexts=0 dns=198.51.100.53 report=none wrong=none
 edge-dns before deleted=0 late_report=none
 edge-dns before refused_dns=198.51.100.53
+usage now features=110 threshold=5000
+usage now reported=5100,5100 next_threshold=3000
+usage now rest=700
+usage before features=100 threshold=none
+usage before reported=none next_threshold=none
+usage before rest=none

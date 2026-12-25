@@ -402,7 +402,7 @@ sub on_pfcp {
         $cause = $u->{refuse} if $s && $u->{refuse};
         if ($cause == 1 && $type == 52) { rules($s, $ie) }
         elsif ($cause == 1) { delete $u->{session}{$seid} }
-        $body = ie(19, pack 'C', $cause) . ($cause == 1 ? created($u, $ie) : '');
+        $body = ie(19, pack 'C', $cause) . ($cause == 1 ? created($u, $ie) . ($type == 54 ? $u->{last_usage} // '' : '') : '');
     }
     else { return }
     my $answer = $u->{answered}{$p} = pfcp($type + 1, $to, $seq, $body);
@@ -1262,6 +1262,50 @@ sub case_edge_dns {
     show(deleted => scalar(grep { $_->{method} eq 'DELETE' && $_->{path} =~ m{/dns-contexts/1$} } seen('easdf', qr/./)), late_report => $tell->($response));
     $refuse = 1;
     show(refused_dns => dns_of(session(3327, 5)->{made}));
+}
+
+# The PCF gives a limit for a session. The UPF counts, and the PCF is overloaded at the first report.
+sub case_usage {
+    $pcf_decision = decision(50, 100);
+    $pcf_decision->{sessRules}{s1}{refUmData} = 'month';
+    $pcf_decision->{umDecs} = { month => { umId => 'month', volumeThreshold => 5000 } };
+    $pcf_decision->{policyCtrlReqTriggers} = ['US_RE'];
+    my @answers = ([503], [200, { umDecs => { month => { umId => 'month', volumeThreshold => 3000 } } }]);
+    role(pcf => sub { my ($r) = @_; return ($r->{path} =~ m{/update$} ? shift @answers : undef) // pcf($r) });
+    start();
+    my $s = session(3157, 5);
+    my $features = (map { $_->{json}{suppFeat} } seen('pcf', qr{/sm-policies$}))[0];
+    # Each URR but the session's own one: its volume threshold.
+    my $urrs = sub { my (%urr) = ();
+        for my $n4 (got('psa', 50), got('psa', 52)) {
+            for my $urr (map { ies($_) } @{ $n4->{ie}{6} || [] }, @{ $n4->{ie}{13} || [] }) {
+                $urr{ unpack 'N', $urr->{81}[0] } = unpack 'xQ>', $urr->{31}[0] if $urr->{31};
+            }
+        }
+        delete $urr{1};
+        return %urr;
+    };
+    my ($urr, $threshold) = $urrs->();
+    show(features => $features, threshold => $threshold);
+    $urr //= 257;
+    # A Usage Report with so many octets downlink, as an IE of a report or of the deletion's answer.
+    my $usage = sub { my ($type, $n, $octets) = @_;
+        return ie($type, ie(81, pack 'N', $urr), ie(104, pack 'N', $n), ie(63, "\2\0\0"), ie(66, pack 'CQ>Q>', 5, $octets, $octets));
+    };
+    my $told = sub { my ($op) = @_; # the octets in the PCF's requests, in order
+        return join(',', map { map { $_->{volUsage} // 0 } @{ $_->{json}{accuUsageReports} || [] } } seen('pcf', qr{/$op$})) || 'none';
+    };
+    # The second time it is the same report again.
+    for (1 .. 2) {
+        $upf{psa}{socket}->send(pfcp(56, $s->{n4}{cp}, $next_seq++, ie(39, "\2") . $usage->(80, 0, 5100)), 0, $upf{psa}{smf});
+        run(4);
+    }
+    my %now = $urrs->();
+    show(reported => $told->('update'), next_threshold => $now{$urr});
+    $upf{psa}{last_usage} = $usage->(79, 1, 700);
+    release($s);
+    run(15, sub { seen('pcf', qr{/delete$}) });
+    show(rest => $told->('delete'));
 }
 
 # The stand-ins against each other, without an SMF, for test-scenario.sh.
