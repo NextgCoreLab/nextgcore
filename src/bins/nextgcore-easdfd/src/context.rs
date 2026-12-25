@@ -469,6 +469,8 @@ pub struct EasdfContext {
     taken_over: Mutex<VecDeque<(String, Option<String>)>>,
     /// How long a DNS answer waits for the report to the SMF (#3048).
     report_wait: Duration,
+    /// The `easdfInfoList` of the NF profile: the DNS listeners (#3054, #3059).
+    info_list: Option<serde_json::Value>,
     /// Context initialized flag
     initialized: AtomicBool,
 }
@@ -484,6 +486,7 @@ impl EasdfContext {
             ue_ip_index: RwLock::new(HashMap::new()),
             taken_over: Mutex::default(),
             report_wait: DEFAULT_REPORT_WAIT,
+            info_list: None,
             initialized: AtomicBool::new(false),
         }
     }
@@ -535,6 +538,15 @@ impl EasdfContext {
 
     pub fn set_report_wait(&mut self, wait: Duration) {
         self.report_wait = wait;
+    }
+
+    pub fn info_list(&self) -> Option<serde_json::Value> {
+        self.info_list.clone()
+    }
+
+    #[cfg(feature = "dns-udp")]
+    pub fn set_info_list(&mut self, info_list: Option<serde_json::Value>) {
+        self.info_list = info_list;
     }
 
     /// Whether a name nobody serves here is forwarded (the `RA` bit of an answer).

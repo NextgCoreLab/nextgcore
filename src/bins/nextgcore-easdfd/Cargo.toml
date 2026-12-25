@@ -17,7 +17,7 @@ path = "src/main.rs"
 # this -- it is pure logic with no network posture, so it stays compiled and
 # tested in the default build. CI additionally builds and tests this crate WITH
 # the feature, so the gated half cannot rot uncompiled.
-dns-udp = []
+dns-udp = ["dep:tokio-rustls"]
 
 [dependencies]
 nextgcore-core = { workspace = true }
@@ -34,9 +34,13 @@ serde_json.workspace = true
 uuid.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
+# #3054: DNS over TLS.
+tokio-rustls = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
+# #3054: the certificate of a DNS over TLS listener.
+rcgen = "0.13"
 
 [lints]
 workspace = true

@@ -8,7 +8,8 @@ edge DNS resolution over two transports:
 
 - **over SBI**: `GET /neasdf-dnscontext/v1/dns-queries?fqdn=<name>[&dns-context-id=<id>]`, always
   available;
-- **over UDP/53 and TCP/53**: a real DNS listener, behind the `dns-udp` cargo feature and **off by default**.
+- **over UDP/53 and TCP/53**: a real DNS listener, behind the `dns-udp` cargo feature and **off by default**;
+- **over TLS, port 853**: the same listener with `easdf.dns.tls`.
 
 > **Honesty note:** TS 29.556 is **not vendored** in this repository, so the `Neasdf_DNSContext`
 > member names are not schema-checked against an OpenAPI file — they follow TS 23.548 §6.2.3.2.2's
@@ -77,10 +78,13 @@ easdf:
 | `easdf.dns.udp_port` | `53` | Port of the listener, UDP and TCP. `dns-udp` only; overrides `--dns-udp-port`. |
 | `easdf.dns.listeners[]` | *(none)* | One listener for each data network: `address`, `port` (default `udp_port`), `dnn`, `s_nssai` (`sst`, `sd`). Replaces `udp_address`. `dns-udp` only. |
 | `easdf.dns.allowed_sources[]` | *(none)* | IP networks (`address/length`) that may ask, beside the UEs with a DNS context. `dns-udp` only. |
+| `easdf.dns.tls.cert` / `.key` | *(none)* | PEM files of the certificate chain and the key for DNS over TLS. Without them there is no such listener. `dns-udp` only. |
+| `easdf.dns.tls.port` | `853` | Its port, on the address of each DNS listener. |
+| `easdf.dns.tls.only` | `false` | `true`: no UDP and TCP listener, so every query has to be protected. |
 | `easdf.dns.max_queries` | `1024` | Queries in progress, all listeners together. `dns-udp` only. |
 | `easdf.dns.max_queries_per_source` | `64` | The same for one IPv4 address or one IPv6 /64. `dns-udp` only. |
 | `easdf.dns.max_forwards` | `256` | Queries that wait for an upstream at the same time, each with its own socket. `dns-udp` only. |
-| `easdf.dns.max_tcp_connections` | `256` | Open TCP connections, all listeners together. `dns-udp` only. |
+| `easdf.dns.max_tcp_connections` | `256` | Open TCP and TLS connections, all listeners together. `dns-udp` only. |
 | `easdf.dns.max_tcp_connections_per_source` | `8` | The same for one IPv4 address or one IPv6 /64. `dns-udp` only. |
 
 `upstream` accepts a bare IP address (port 53 assumed) or `address:port`. A **hostname is
@@ -94,6 +98,39 @@ pattern the create or update is answered `400 OPTIONAL_IE_INCORRECT`.
 `-m/--no-color`, `--sbi-addr`, `--sbi-port`, `--tls`/`--tls-cert`/`--tls-key`, `--nrf-uri`,
 `--nf-instance-id`, `--enabled`, `--max-dns-contexts` (default 4096, and also the ceiling on stored
 baseline patterns), and — with `dns-udp` — `--dns-udp-addr` and `--dns-udp-port`.
+
+A configuration file that is there but cannot be read or parsed is a startup error.
+
+## DNS over TLS (#3054)
+
+TS 33.501 §T.3 asks for DNS over TLS (RFC 7858) between the UE and the EASDF:
+
+```yaml
+easdf:
+  dns:
+    udp_address: 10.10.0.53
+    tls:
+      cert: /etc/nextgcore/certs/easdf-dns.crt
+      key: /etc/nextgcore/certs/easdf-dns.key
+      only: true
+```
+
+- The UE checks the certificate: it needs the name that the UEs are configured with, from a CA that they trust. It is not the certificate of the SBI. A UE shows no certificate.
+- A file that cannot be used is a startup error. A new certificate is read at the next start.
+- The answers, the source rule and the limits are those of TCP. A connection counts from before its handshake, which may take 10 s.
+- A query that goes on to an upstream server leaves the EASDF unprotected.
+- The NRF profile then names it, see below.
+- The SMF does not get the port, the name or the certificate from the EASDF yet (#3326). One that tells them to the UE needs them in its own configuration, which TS 33.501 §T.3 allows. smfd does not do so yet (#3059).
+
+Under `production` a DNS listener without `tls` gives a warning.
+
+## The DNS listeners in the NRF profile (#3054, #3059)
+
+With `dns-udp` the profile has an `easdfInfoList` (TS 29.510 §6.1.6.2.77) with an entry for each
+listener: its address (`easdfN6IpAddressList`), its slice and DNN, and `dnsSecurityProtocols: ["TLS"]`
+with `easdf.dns.tls`. A wildcard or loopback address is left out, so bind the listener to the address
+that the UEs use. A listener with a `dnn` and no `s_nssai` is left out with a warning, since the
+profile cannot say that. smfd does not use the address yet (#3059).
 
 ## SBI security profile (#1677)
 
@@ -177,7 +214,7 @@ there, no session rule is applied and the query goes on with step 2.
 - Its SMF is not registered at the NRF for `smf_lost_grace_s`. The EASDF asks the NRF every 30 s. An
   NRF that does not answer changes nothing. Contexts without a verified owner (`dev`) are not covered.
 
-## Who may ask over UDP and TCP
+## Who may ask over UDP, TCP and TLS
 
 Under `production` the listener serves the UEs that have a DNS context and the networks in
 `allowed_sources`. Everybody else gets `REFUSED`, and nothing is forwarded for them. Under `dev` it

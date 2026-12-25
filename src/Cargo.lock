@@ -2629,10 +2629,12 @@ dependencies = [
  "nextgcore-metrics",
  "nextgcore-sbi",
  "proptest",
+ "rcgen",
  "serde",
  "serde_json",
  "serde_yaml",
  "tokio",
+ "tokio-rustls 0.26.4",
  "uuid",
 ]
 
