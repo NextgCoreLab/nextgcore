@@ -1763,6 +1763,7 @@ mod tests {
 
     /// A request of a caller without an identity, as under the dev profile.
     fn anyone() -> SbiRequest {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         SbiRequest::default()
     }
     use std::sync::Arc;

@@ -8597,7 +8597,15 @@ mod tests {
                         profile
                     })
                     .collect();
-                let answer = serde_json::json!({"validityPeriod": 60, "nfInstances": found});
+                // Another instance first, in the sets of all.
+                let sets: Vec<_> = profiles.iter().map(|(_, p)| &p["nfSetIdList"]).collect();
+                let sets = sets.into_iter().filter_map(|s| s.as_array()).flatten();
+                let mut listed = vec![serde_json::json!({
+                    "nfInstanceId": "27751000-0000-4000-8000-0000000000fe",
+                    "nfSetIdList": sets.collect::<Vec<_>>(),
+                })];
+                listed.extend(found);
+                let answer = serde_json::json!({"validityPeriod": 60, "nfInstances": listed});
                 async move { SbiResponse::ok().with_json_body(&answer).expect("json") }
             })
             .await;
