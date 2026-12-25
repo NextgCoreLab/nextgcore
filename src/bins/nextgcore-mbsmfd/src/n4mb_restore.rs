@@ -4,7 +4,7 @@
 //! failed are sent again here too, and so are the changes that did not reach the MB-UPF.
 
 use crate::context::{MbsSession, N4mbSessionState};
-use crate::n4mb::{Allocated, EstablishOutcome, N4mbError, N4mbPfcpNode};
+use crate::n4mb::{Allocated, EstablishOutcome, N4mbError, N4mbEstablishParams, N4mbPfcpNode};
 use crate::subscription::{ContextStatusEventReport, MbsSessionEventReport};
 use crate::{context, lane, mbsmf_self, n4mb_apply, n4mb_params};
 use nextgcore_pfcp::types::PfcpCause;
@@ -100,7 +100,7 @@ async fn restore(node: &N4mbPfcpNode, id: u64) -> Result<(), N4mbError> {
         ingress: lost.ingress,
         transport: lost.transport,
     });
-    let outcome = match node.establish_session(&params).await {
+    let outcome = match establish(node, &mut params).await {
         Err(N4mbError::EstablishmentRejected {
             cause: PfcpCause::PfcpSessionRestorationFailure,
             ..
@@ -110,7 +110,7 @@ async fn restore(node: &N4mbPfcpNode, id: u64) -> Result<(), N4mbError> {
                  any more; asking for new ones"
             );
             params.restores = None;
-            node.establish_session(&params).await?
+            establish(node, &mut params).await?
         }
         result => result?,
     };
@@ -134,6 +134,27 @@ async fn restore(node: &N4mbPfcpNode, id: u64) -> Result<(), N4mbError> {
         }
     }
     Ok(())
+}
+
+/// Establish the session of `params`. When the MB-UPF refuses it with the tunnels of the
+/// NG-RAN nodes, it is established without: [`n4mb_apply::apply`] then finds the tunnel at
+/// fault.
+async fn establish(
+    node: &N4mbPfcpNode,
+    params: &mut N4mbEstablishParams,
+) -> Result<EstablishOutcome, N4mbError> {
+    let refused = match node.establish_session(params).await {
+        Err(e @ N4mbError::EstablishmentRejected { cause, .. })
+            if cause != PfcpCause::PfcpSessionRestorationFailure
+                && !params.forwarding.tunnels.is_empty() =>
+        {
+            e
+        }
+        result => return result,
+    };
+    log::warn!("[N4mb] a session is refused with its NG-RAN tunnels, now without: {refused}");
+    params.forwarding.tunnels.clear();
+    node.establish_session(params).await
 }
 
 /// Tell the content provider where the media goes now, and the SMFs the low layer SSM

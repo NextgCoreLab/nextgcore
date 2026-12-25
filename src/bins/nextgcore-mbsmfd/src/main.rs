@@ -785,7 +785,7 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
         Some(document) => subscription::SubEntry::from_document(
             subscription::Family::Status,
             document,
-            owner.clone(),
+            subscriber(owner.clone(), false),
             context::now_unix(),
             max_subscription_secs(),
         )
@@ -948,7 +948,7 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
             // that disconnects mid-ContextCreate cannot leave an AMF context no
             // release will ever delete; see [`create_amf_mbs_context`].
             // #1796: see [`amf_leg_for`].
-            create_on_amf(session.clone()).await;
+            create_on_amf(session.id).await;
 
             // mbsmfd-06: respond with CreateRspData{ mbsSession }.
             let rsp = types::CreateRspData {
@@ -1168,9 +1168,56 @@ fn tell_of_change(before: &MbsSession, after: &MbsSession) {
 
 /// Give a broadcast session that no AMF has to the serving AMF (TS 23.247 §7.3.1 step 2).
 /// A failure is logged; the RAN does not have the session then.
-pub(crate) async fn create_on_amf(session: MbsSession) {
+///
+/// One runs at a time for a session. One that finds another under way has nothing to do:
+/// that one looks at the session again when it ends. On a task of its own, so that it does
+/// also when the consumer goes away.
+pub(crate) async fn create_on_amf(session_id: u64) {
+    let created = spawn_detached(async move {
+        while let Some(create) = AmfCreate::begin(session_id) {
+            let find = || mbsmf_self().read().ok()?.session_find_by_id(session_id);
+            let Some(sent) = find() else {
+                return;
+            };
+            give_to_amf(&sent).await;
+            // Before the session is read: whoever changes it after that finds none under way.
+            drop(create);
+            let Some(now) = find() else {
+                return;
+            };
+            if amf_leg_for(&sent) == amf_leg_for(&now) || ran_update::catch_up(&sent, &now) {
+                return;
+            }
+        }
+    });
+    if let Err(e) = created.await {
+        log::error!("MBS session {session_id}: its ContextCreate failed: {e}");
+    }
+}
+
+/// The right to create the AMF context of a session, until it is dropped.
+struct AmfCreate(u64);
+
+impl AmfCreate {
+    fn begin(session_id: u64) -> Option<Self> {
+        let ctx = mbsmf_self();
+        let begun = ctx.read().is_ok_and(|c| c.begin_amf_create(session_id));
+        begun.then_some(Self(session_id))
+    }
+}
+
+impl Drop for AmfCreate {
+    fn drop(&mut self) {
+        if let Ok(ctx) = mbsmf_self().read() {
+            ctx.end_amf_create(self.0);
+        }
+    }
+}
+
+/// One ContextCreate for `session` as it is.
+async fn give_to_amf(session: &MbsSession) {
     let session_id = format!("mbs-sess-{}", session.id);
-    let Some(leg) = amf_leg_for(&session) else {
+    let Some(leg) = amf_leg_for(session) else {
         if session.session_type == MbsSessionType::Broadcast {
             log::warn!(
                 "MBS session {session_id}: a broadcast session without an mbsServiceArea \
@@ -3029,10 +3076,11 @@ async fn handle_status_subscribe(request: &SbiRequest) -> SbiResponse {
         Some(c) => c,
         None => return send_bad_request("Missing request body", Some("MISSING_BODY")),
     };
-    let entry = match parse_subscription(body, subscription::Family::Status, owner) {
-        Ok(entry) => entry,
-        Err(refused) => return *refused,
-    };
+    let entry =
+        match parse_subscription(body, subscription::Family::Status, subscriber(owner, false)) {
+            Ok(entry) => entry,
+            Err(refused) => return *refused,
+        };
     let ctx = mbsmf_self();
     let added = ctx
         .read()
@@ -3081,7 +3129,7 @@ async fn handle_status_subscribe_mod(sub_id: &str, request: &SbiRequest) -> SbiR
     match ctx
         .read()
         .ok()
-        .and_then(|c| c.sub_patch(subscription::Family::Status, sub_id, &patch))
+        .and_then(|c| c.sub_patch(subscription::Family::Status, sub_id, &patch, false))
     {
         Some(Err(refused)) => send_bad_request(&refused.detail, Some(refused.cause)),
         Some(Ok(doc)) => {
@@ -3140,7 +3188,8 @@ async fn handle_ctx_status_subscribe(request: &SbiRequest) -> SbiResponse {
         Some(c) => c,
         None => return send_bad_request("Missing request body", Some("MISSING_BODY")),
     };
-    let entry = match parse_subscription(body, subscription::Family::ContextStatus, owner) {
+    let from = subscriber(owner, is_smf_with_keys(request, body).await);
+    let entry = match parse_subscription(body, subscription::Family::ContextStatus, from) {
         Ok(entry) => entry,
         Err(refused) => return *refused,
     };
@@ -3202,12 +3251,16 @@ async fn handle_ctx_status_subscribe_mod(sub_id: &str, request: &SbiRequest) -> 
             )
         }
     };
+    let from_smf = is_smf_with_keys(request, body).await;
     let ctx = mbsmf_self();
-    match ctx
-        .read()
-        .ok()
-        .and_then(|c| c.sub_patch(subscription::Family::ContextStatus, sub_id, &patch))
-    {
+    match ctx.read().ok().and_then(|c| {
+        c.sub_patch(
+            subscription::Family::ContextStatus,
+            sub_id,
+            &patch,
+            from_smf,
+        )
+    }) {
         Some(Err(refused)) => send_bad_request(&refused.detail, Some(refused.cause)),
         Some(Ok(doc)) => {
             log::debug!("[sub] ContextStatus subscription patched: {sub_id}");
@@ -3256,6 +3309,26 @@ async fn handle_ctx_status_unsubscribe(sub_id: &str, request: &SbiRequest) -> Sb
     }
 }
 
+fn subscriber(owner: Option<String>, is_smf: bool) -> subscription::Subscriber {
+    subscription::Subscriber { owner, is_smf }
+}
+
+/// Whether `request`, with the body `body`, names the event that only an SMF gets, and its
+/// caller is one: by its certificate or, behind an SCP, by the NRF
+/// ([`owner_binding::verified_nf_type`]). Nothing is looked up for another request.
+async fn is_smf_with_keys(request: &SbiRequest, body: &str) -> bool {
+    if !body.contains(subscription::SECURITY_INFO) {
+        return false;
+    }
+    match owner_binding::verified_nf_type(request, nextgcore_sbi::types::NfType::Smf).await {
+        Ok(()) => true,
+        Err(why) => {
+            log::debug!("{} is not accepted: {why}", subscription::SECURITY_INFO);
+            false
+        }
+    }
+}
+
 /// The resource URI of a Status subscription.
 fn status_sub_uri(sub_id: &str) -> String {
     format!("/nmbsmf-mbssession/v1/mbs-sessions/subscriptions/{sub_id}")
@@ -3283,7 +3356,7 @@ fn unknown_mbs_session() -> SbiResponse {
 fn parse_subscription(
     body: &str,
     family: subscription::Family,
-    owner: Option<String>,
+    from: subscription::Subscriber,
 ) -> Result<subscription::SubEntry, Box<SbiResponse>> {
     let refuse = |r: service_info::Refusal| Box::new(send_bad_request(&r.detail, Some(r.cause)));
     let request: serde_json::Value = serde_json::from_str(body).map_err(|e| {
@@ -3295,7 +3368,7 @@ fn parse_subscription(
     let entry = subscription::SubEntry::from_document(
         family,
         &request["subscription"],
-        owner,
+        from,
         context::now_unix(),
         max_subscription_secs(),
     )

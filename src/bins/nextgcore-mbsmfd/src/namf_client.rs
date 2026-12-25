@@ -179,7 +179,7 @@ const N2_CONTENT_ID: &str = "n2MbsSmInfo";
 
 /// What the MB-SMF hands the AMF for a broadcast session (TS 23.247 §7.3.1
 /// step 2: TMGI, N2 SM information, MBS service area), #1796.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AmfLeg {
     /// The session's TS 29.571 `MbsServiceArea`, as the consumer gave it.
     pub mbs_service_area: Value,

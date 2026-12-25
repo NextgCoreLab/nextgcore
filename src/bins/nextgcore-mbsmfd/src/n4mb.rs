@@ -871,10 +871,12 @@ pub(crate) mod test_upf {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
+    use nextgcore_pfcp::mbs::MbsUnicastParameters;
     use nextgcore_pfcp::message::{
         AssociationSetupResponse, CreatedPdr, SessionDeletionResponse,
         SessionEstablishmentResponse, SessionModificationResponse,
     };
+    use nextgcore_pfcp::types::OuterHeaderCreation;
 
     /// What it answers a Session Establishment.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -915,6 +917,8 @@ pub(crate) mod test_upf {
         pub reachable: Arc<AtomicBool>,
         /// The cause in the answer to a Session Modification, or none for silence.
         pub modification: Arc<Mutex<Option<PfcpCause>>>,
+        /// A tunnel that no session may send to.
+        pub refused_tunnel: Arc<Mutex<Option<OuterHeaderCreation>>>,
         /// The Recovery Time Stamp of its heartbeats.
         started: Arc<AtomicU32>,
         /// Whether its addresses are others now: the port and the C-TEID are
@@ -935,6 +939,7 @@ pub(crate) mod test_upf {
                 deletion_cause: Arc::new(Mutex::new(PfcpCause::RequestAccepted)),
                 reachable: Arc::new(AtomicBool::new(true)),
                 modification: Arc::new(Mutex::new(Some(PfcpCause::RequestAccepted))),
+                refused_tunnel: Default::default(),
                 started: Arc::new(AtomicU32::new(4_000_000_000)),
                 moved: Default::default(),
             };
@@ -946,6 +951,7 @@ pub(crate) mod test_upf {
             let deletion_cause = upf.deletion_cause.clone();
             let reachable = upf.reachable.clone();
             let modification = upf.modification.clone();
+            let refused_tunnel = upf.refused_tunnel.clone();
             let started = upf.started.clone();
             let moved = upf.moved.clone();
             tokio::spawn(async move {
@@ -975,8 +981,11 @@ pub(crate) mod test_upf {
                         }
                         PfcpMessage::SessionEstablishmentRequest(req) => {
                             wait = *delay.lock().unwrap();
+                            let peers = req.create_fars.iter().flat_map(|f| &f.mbs_unicast);
                             let rsp = if forgot.load(Ordering::SeqCst) {
                                 refusal(PfcpCause::NoEstablishedPfcpAssociation)
+                            } else if has_peer(peers, &refused_tunnel) {
+                                refusal(PfcpCause::RuleCreationModificationFailure)
                             } else {
                                 match establishment_answer(
                                     answer,
@@ -992,10 +1001,14 @@ pub(crate) mod test_upf {
                                 Some(req.cp_f_seid.seid),
                             )
                         }
-                        PfcpMessage::SessionModificationRequest(_) => {
-                            let Some(cause) = *modification.lock().unwrap() else {
+                        PfcpMessage::SessionModificationRequest(req) => {
+                            let Some(mut cause) = *modification.lock().unwrap() else {
                                 continue;
                             };
+                            let peers = req.update_fars.iter().flat_map(|f| &f.add_mbs_unicast);
+                            if has_peer(peers, &refused_tunnel) {
+                                cause = PfcpCause::RuleCreationModificationFailure;
+                            }
                             let rsp = SessionModificationResponse::new(cause);
                             (PfcpMessage::SessionModificationResponse(rsp), header.seid)
                         }
@@ -1068,6 +1081,16 @@ pub(crate) mod test_upf {
                 .collect()
         }
 
+        /// Those of [`Self::modifications`] that have no part in the refused tunnel.
+        pub fn modifications_taken(&self) -> Vec<SessionModificationRequest> {
+            let mut all = self.modifications();
+            all.retain(|r| {
+                let peers = r.update_fars.iter().flat_map(|f| &f.add_mbs_unicast);
+                !has_peer(peers, &self.refused_tunnel)
+            });
+            all
+        }
+
         /// The SEIDs of the Session Deletion Requests received.
         pub fn deletions(&self) -> Vec<Option<u64>> {
             let received = self.received.lock().unwrap();
@@ -1090,6 +1113,14 @@ pub(crate) mod test_upf {
             let received = self.received.lock().unwrap();
             received.iter().filter(|(_, m)| which(m)).count()
         }
+    }
+
+    fn has_peer<'a>(
+        mut peers: impl Iterator<Item = &'a MbsUnicastParameters>,
+        tunnel: &Mutex<Option<OuterHeaderCreation>>,
+    ) -> bool {
+        let tunnel = tunnel.lock().unwrap();
+        peers.any(|p| Some(&p.outer_header_creation) == tunnel.as_ref())
     }
 
     fn refusal(cause: PfcpCause) -> SessionEstablishmentResponse {

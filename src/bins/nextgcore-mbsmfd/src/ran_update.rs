@@ -35,14 +35,35 @@ pub fn tell(before: &MbsSession, after: &MbsSession) {
 }
 
 fn tell_broadcast(session: &MbsSession, service_area: bool, qos_flows: bool) {
+    // In this order: a ContextCreate that has ended has left its context.
+    let ctx = mbsmf_self();
+    if ctx
+        .read()
+        .is_ok_and(|c| c.is_amf_create_running(session.id))
+    {
+        // It sees to it: see `create_on_amf`.
+        return;
+    }
+    if !update_contexts(session.id, service_area, qos_flows) {
+        // It had no service area so far, or no AMF was there.
+        spawn_detached(crate::create_on_amf(session.id));
+    }
+}
+
+/// Tell the AMF that got the broadcast session as `sent` what it is `now`. `false` when no
+/// AMF has it.
+pub fn catch_up(sent: &MbsSession, now: &MbsSession) -> bool {
+    let service_area = sent.service_area != now.service_area && now.service_area.is_some();
+    update_contexts(now.id, service_area, sent.qos_flows != now.qos_flows)
+}
+
+/// A ContextUpdate to each AMF that has the session `id`. `false` when none has.
+fn update_contexts(id: u64, service_area: bool, qos_flows: bool) -> bool {
     let contexts = mbsmf_self()
         .read()
-        .map(|c| c.amf_contexts_of(session.id))
+        .map(|c| c.amf_contexts_of(id))
         .unwrap_or_default();
-    if contexts.is_empty() {
-        // It had no service area so far, or no AMF was there.
-        spawn_detached(crate::create_on_amf(session.clone()));
-    }
+    let found = !contexts.is_empty();
     for context in contexts {
         let scope = UpdateScope::Session {
             service_area,
@@ -50,6 +71,7 @@ fn tell_broadcast(session: &MbsSession, service_area: bool, qos_flows: bool) {
         };
         spawn_detached(update_context(context.notify_token, scope));
     }
+    found
 }
 
 /// What the NG-RAN nodes of a multicast session are told.

@@ -4,15 +4,17 @@
 use crate::n2_mbs_transfer::golden::setup_request_area_tunnel_octets;
 use crate::n4mb::test_upf::TestUpf;
 use crate::n4mb_restore::pass;
-use crate::n4mb_restore_test::{created, subscribe, wait, with_mb_upf};
+use crate::n4mb_restore_test::{created, wait, with_mb_upf};
 use crate::n4mb_session_test::{body, create, send, tmgi, NEF, SESSIONS};
 use crate::session_events_test::Consumer;
 use crate::{apply_n4mb_reports, mbsmf_self, namf_client, APPLICATION_NGAP};
 use nextgcore_pfcp::message::SessionModificationRequest;
 use nextgcore_pfcp::types::{ApplyAction, Bitrate, OuterHeaderCreation, PfcpCause};
 use nextgcore_sbi::message::{SbiPart, SbiRequest, SbiResponse};
+use nextgcore_sbi::owner_binding::seed_nf_type_for_test;
 use nextgcore_sbi::server::SbiServer;
 use nextgcore_sbi::test_support::sbi_server_on_free_port;
+use nextgcore_sbi::types::NfType;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -64,6 +66,8 @@ fn containers(entries: &[(&str, &str, Vec<u8>)]) -> (Value, Vec<SbiPart>) {
 /// An NRF and an AMF in one: it is discovered, and creates and updates the contexts of
 /// broadcast sessions. The first NG-RAN node answers the create with `first`.
 struct Amf {
+    /// Held, it answers no ContextCreate.
+    creates: Arc<tokio::sync::Mutex<()>>,
     _server: SbiServer,
     uri: String,
     received: Arc<Mutex<Vec<SbiRequest>>>,
@@ -76,6 +80,8 @@ impl Amf {
         let log = received.clone();
         let port = Arc::new(Mutex::new(0));
         let own_port = port.clone();
+        let creates = Arc::new(tokio::sync::Mutex::new(()));
+        let may_create = creates.clone();
         let (server, addr) = sbi_server_on_free_port(move |r: SbiRequest| {
             let uri = r.header.uri.clone();
             log.lock().unwrap().push(r);
@@ -100,7 +106,11 @@ impl Amf {
             } else {
                 (204, Value::Null, vec![])
             };
+            let may_create = may_create.clone();
             async move {
+                if status == 201 {
+                    drop(may_create.lock().await);
+                }
                 let mut rsp = SbiResponse::with_status(status);
                 if status != 204 {
                     rsp = rsp.with_json_body(&answer).unwrap();
@@ -111,6 +121,7 @@ impl Amf {
         .await;
         *port.lock().unwrap() = addr.port();
         Self {
+            creates,
             _server: server,
             uri: format!("http://{addr}"),
             received,
@@ -194,7 +205,7 @@ fn at_mb_upf(upf: &TestUpf) -> (Vec<OuterHeaderCreation>, ApplyAction) {
     let far = &established.last().expect("an establishment").create_fars[0];
     let mut action = far.apply_action;
     let mut tunnels: Vec<_> = far.mbs_unicast.clone();
-    for change in upf.modifications() {
+    for change in upf.modifications_taken() {
         for far in change.update_fars.iter().filter(|f| f.far_id == far.far_id) {
             tunnels.retain(|t| !far.remove_mbs_unicast.contains(&t.id));
             tunnels.extend(far.add_mbs_unicast.iter().cloned());
@@ -268,6 +279,106 @@ async fn the_mb_upf_sends_to_the_tunnel_of_each_ng_ran_node() {
             assert_eq!(peers.len(), 1);
             assert_eq!(peers[0].outer_header_creation, tunnel(1, 11));
             assert_eq!(again.create_fars[0].apply_action, to_unicast());
+        })
+        .await;
+    })
+    .await;
+}
+
+/// #3118: a tunnel that the MB-UPF refuses is its node's loss only. The other nodes get
+/// data, the session can be changed, and the MB-UPF is not asked again.
+#[tokio::test]
+async fn a_refused_tunnel_does_not_keep_the_other_nodes_from_the_session() {
+    let amf = Amf::start(response_transfer(9, 99)).await;
+    with_mb_upf(|upf, pfcp| async move {
+        amf.scope(async {
+            *upf.refused_tunnel.lock().unwrap() = Some(tunnel(9, 99));
+            let more = json!({ "mbsServiceArea": area("000001") });
+            let rsp = create("311831", "BROADCAST", more).await;
+            let session = rsp.http.get_header("location").unwrap().to_string();
+            let nodes = || {
+                let stored = mbsmf_self().read().unwrap().all_sessions()[0].clone();
+                stored.ran_tunnels.len()
+            };
+            wait(|| !upf.modifications().is_empty() && nodes() == 0).await;
+
+            // Alone, or in one notification with others.
+            notify(&[
+                ("MBS_SES_RSP", "000001", response_transfer(9, 99)),
+                ("MBS_SES_RSP", "000002", response_transfer(2, 22)),
+                ("MBS_SES_RSP", "000003", response_transfer(3, 33)),
+                ("MBS_SES_RSP", "000004", response_transfer(9, 99)),
+            ])
+            .await;
+            has_tunnels(&upf, &[tunnel(2, 22), tunnel(3, 33)]).await;
+            wait(|| nodes() == 2).await;
+
+            let to_qos =
+                json!([{ "op": "add", "path": "/mbsServInfo", "value": service(2, "5 Mbps") }]);
+            let rsp = patch(&session, to_qos).await;
+            assert_eq!(rsp.status, 204, "{:?}", rsp.http.content);
+            let count = upf.modifications().len();
+            pass(&pfcp).await;
+            assert_eq!(upf.modifications().len(), count, "it is not tried again");
+        })
+        .await;
+    })
+    .await;
+}
+
+/// #3109, #3118: a change does not fail for a tunnel that is stored and that the MB-UPF has
+/// not been asked for yet.
+#[tokio::test]
+async fn a_change_is_not_refused_for_a_tunnel_that_waits() {
+    with_mb_upf(|upf, pfcp| async move {
+        let session = created("311832", "BROADCAST").await;
+        *upf.refused_tunnel.lock().unwrap() = Some(tunnel(9, 99));
+        let id = mbsmf_self().read().unwrap().all_sessions()[0].id;
+        let waiting = |host, teid| crate::n4mb_rules::Tunnel {
+            addr: [10, 0, 0, host].into(),
+            teid,
+        };
+        let nodes = [("a", waiting(9, 99)), ("b", waiting(2, 22))];
+        crate::n4mb_apply::store_tunnels(id, &nodes.map(|(n, t)| (n.to_string(), Some(t))));
+        let to_qos =
+            json!([{ "op": "add", "path": "/mbsServInfo", "value": service(2, "5 Mbps") }]);
+        let rsp = patch(&session, to_qos).await;
+        assert_eq!(rsp.status, 204, "{:?}", rsp.http.content);
+        assert_eq!(at_mb_upf(&upf).0, [], "they still wait");
+        pass(&pfcp).await;
+        has_tunnels(&upf, &[tunnel(2, 22)]).await;
+    })
+    .await;
+}
+
+/// #3118: an MB-UPF that restarts, and then does not take the tunnel of one node, gets the
+/// session with the others.
+#[tokio::test]
+async fn a_session_is_restored_without_a_refused_tunnel() {
+    let amf = Amf::start(response_transfer(1, 11)).await;
+    with_mb_upf(|upf, pfcp| async move {
+        amf.scope(async {
+            let more = json!({ "mbsServiceArea": area("000001") });
+            create("311833", "BROADCAST", more).await;
+            notify(&[("MBS_SES_RSP", "000002", response_transfer(2, 22))]).await;
+            has_tunnels(&upf, &[tunnel(1, 11), tunnel(2, 22)]).await;
+            pass(&pfcp).await;
+            upf.restart();
+            *upf.refused_tunnel.lock().unwrap() = Some(tunnel(1, 11));
+            let before = upf.modifications_taken().len();
+            pass(&pfcp).await;
+            assert_eq!(
+                upf.establishments().len(),
+                3,
+                "one refused, one without tunnels"
+            );
+            let after = &upf.modifications_taken()[before..];
+            let added: Vec<_> = after.iter().flat_map(|m| &m.update_fars).collect();
+            let [far] = &added[..] else {
+                panic!("one change: {after:?}")
+            };
+            assert_eq!(far.add_mbs_unicast[0].outer_header_creation, tunnel(2, 22));
+            assert_eq!(far.apply_action, Some(to_unicast()));
         })
         .await;
     })
@@ -504,6 +615,44 @@ async fn a_broadcast_session_goes_to_the_amf_once_it_has_an_area() {
     .await;
 }
 
+/// #3109: a session that changes while the AMF is still to answer the ContextCreate is
+/// updated there afterwards. There is one create only.
+#[tokio::test]
+async fn a_change_during_the_context_create_reaches_the_amf() {
+    let amf = Amf::start(response_transfer(1, 11)).await;
+    with_mb_upf(|upf, _| async move {
+        amf.scope(async {
+            let session = created("310932", "BROADCAST").await;
+            let to_area =
+                |tac| json!([{ "op": "add", "path": "/mbsServiceArea", "value": area(tac) }]);
+            let held = amf.creates.lock().await;
+            assert_eq!(patch(&session, to_area("000001")).await.status, 204);
+            let creates = amf.requests("/mbs-contexts", 1).await;
+            assert_eq!(json_of(&creates[0])["mbsServiceArea"], area("000001"));
+            assert_eq!(patch(&session, to_area("000002")).await.status, 204);
+            let to_qos =
+                json!([{ "op": "add", "path": "/mbsServInfo", "value": service(2, "5 Mbps") }]);
+            assert_eq!(patch(&session, to_qos).await.status, 204);
+            drop(held);
+
+            let updates = amf.requests("/ctx-1/update", 1).await;
+            let update = json_of(&updates[0]);
+            assert_eq!(update["mbsServiceArea"], area("000002"));
+            assert_eq!(update["n2MbsInfoChangeInd"], true);
+            has_tunnels(&upf, &[tunnel(1, 11)]).await;
+            assert_eq!(amf.requests("/mbs-contexts", 1).await.len(), 1);
+            assert_eq!(amf.requests("/ctx-1/update", 1).await.len(), 1);
+
+            // Later changes go to the context as before.
+            assert_eq!(patch(&session, to_area("000003")).await.status, 204);
+            let updates = amf.requests("/ctx-1/update", 2).await;
+            assert_eq!(json_of(&updates[1])["mbsServiceArea"], area("000003"));
+        })
+        .await;
+    })
+    .await;
+}
+
 /// An MBS Distribution Setup or Release of a node with shared delivery.
 async fn distribution(kind: &str, service_id: &str, gnb: &str, data: Vec<u8>) -> SbiResponse {
     let update = json!({
@@ -595,6 +744,122 @@ async fn ng_ran_nodes_with_shared_delivery_are_served_and_told() {
     .await;
 }
 
+/// The event types that the ContextStatus subscription `subscription` was accepted with, and
+/// the reports in the answer.
+async fn accepted(request: SbiRequest) -> (u16, Vec<String>, Value) {
+    let rsp = crate::mbsmf_sbi_request_handler(request).await;
+    let answer = body(&rsp);
+    let document = answer.get("subscription").unwrap_or(&answer);
+    let events = document["eventList"].as_array().cloned();
+    let events = events.unwrap_or_default().into_iter();
+    let types = events.map(|e| e["eventType"].as_str().unwrap().to_string());
+    (rsp.status, types.collect(), answer["reportList"].clone())
+}
+
+/// #3109: SECURITY_INFO is an event for an SMF, by its certificate or by the NRF. For
+/// another consumer it is an event that this MB-SMF does not report.
+#[tokio::test]
+async fn the_security_context_is_an_event_for_an_smf() {
+    const SMF: &str = "aaaaaaaa-3109-4000-8000-0000000000a2";
+    const AF: &str = "aaaaaaaa-3109-4000-8000-0000000000a3";
+    const UNKNOWN: &str = "aaaaaaaa-3109-4000-8000-0000000000a4";
+    seed_nf_type_for_test(SMF, NfType::Smf);
+    seed_nf_type_for_test(AF, NfType::Af);
+    with_mb_upf(|_, _| async move {
+        let context = json!({ "keyList": { "1": { "keyDomainId": "AAAA", "mskId": "AAE=" } } });
+        let more = json!({ "mbsSecurityContext": context });
+        assert_eq!(create("310952", "MULTICAST", more).await.status, 201);
+        let request = |events: &[&str]| {
+            let list = events
+                .iter()
+                .map(|e| json!({ "eventType": e, "immediateReportInd": true }));
+            let subscription = json!({
+                "nfcInstanceId": SMF, "mbsSessionId": { "tmgi": tmgi("310952") },
+                "notifyUri": "http://127.0.0.1:1/smf", "eventList": list.collect::<Vec<_>>(),
+            });
+            SbiRequest::post(format!("{SESSIONS}/contexts/subscriptions"))
+                .with_json_body(&json!({ "subscription": subscription }))
+                .unwrap()
+        };
+        let token = |mut r: SbiRequest, id: &str| {
+            r.oauth2_subject = Some(id.to_string());
+            r
+        };
+        let certificate = |mut r: SbiRequest, id: &str, types: &[&str]| {
+            r.peer_cert_nf_instance_id = Some(id.to_string());
+            r.peer_cert_nf_types = types.iter().map(|t| t.to_string()).collect();
+            r
+        };
+        let scp = "aaaaaaaa-3109-4000-8000-0000000000a5";
+        let both = || request(&["SECURITY_INFO", "STATUS_INFO"]);
+        for (what, request, given) in [
+            ("an SMF's token", token(both(), SMF), true),
+            (
+                "an SMF's certificate",
+                certificate(both(), UNKNOWN, &["SMF"]),
+                true,
+            ),
+            (
+                "an SMF by an SCP",
+                certificate(token(both(), SMF), scp, &["SCP"]),
+                true,
+            ),
+            ("an AF's token", token(both(), AF), false),
+            (
+                "an AF's certificate",
+                certificate(both(), UNKNOWN, &["AF"]),
+                false,
+            ),
+            (
+                "an AF by an SCP",
+                certificate(token(both(), AF), scp, &["SCP"]),
+                false,
+            ),
+            (
+                "a token that the NRF does not know",
+                token(both(), UNKNOWN),
+                false,
+            ),
+            (
+                "a certificate without a type",
+                certificate(both(), UNKNOWN, &[]),
+                false,
+            ),
+            ("no identity", both(), false),
+        ] {
+            let (status, events, reports) = accepted(request).await;
+            assert_eq!(status, 201, "{what}");
+            let has = |v: &[String]| v.iter().any(|e| e == "SECURITY_INFO");
+            assert_eq!(has(&events), given, "{what}: {events:?}");
+            assert!(events.iter().any(|e| e == "STATUS_INFO"), "{what}");
+            let reported = reports.to_string().contains("keyList");
+            assert_eq!(reported, given, "{what}: {reports}");
+        }
+        let alone = token(request(&["SECURITY_INFO"]), AF);
+        assert_eq!(accepted(alone).await.0, 400);
+
+        // Nor by a change of the subscription. An SMF may add it.
+        for (id, given) in [(AF, false), (SMF, true)] {
+            let rsp = send(request(&["STATUS_INFO"]), id).await;
+            let uri = rsp.http.get_header("location").unwrap().to_string();
+            let add = |event: &str| {
+                let value = json!({ "eventType": event });
+                let operations = json!([{ "op": "add", "path": "/eventList/-", "value": value }]);
+                let request = SbiRequest::patch(&uri)
+                    .with_body(operations.to_string(), "application/json-patch+json");
+                token(request, id)
+            };
+            let (status, events, _) = accepted(add("SECURITY_INFO")).await;
+            assert_eq!(status, 200);
+            assert_eq!(events.len(), 1 + usize::from(given), "{id}: {events:?}");
+            // It keeps it when another change follows.
+            let (_, events, _) = accepted(add("QOS_INFO")).await;
+            assert_eq!(events.len(), 2 + usize::from(given), "{id}: {events:?}");
+        }
+    })
+    .await;
+}
+
 /// #3109: an SMF that subscribed to it gets a changed security context.
 #[tokio::test]
 async fn a_changed_security_context_is_reported() {
@@ -603,12 +868,18 @@ async fn a_changed_security_context_is_reported() {
     let consumer = &mut consumer;
     with_mb_upf(|upf, _| async move {
         let session = created("310951", "MULTICAST").await;
+        // Its consumer is an SMF here.
+        const SMF: &str = "aaaaaaaa-3109-4000-8000-0000000000a1";
+        seed_nf_type_for_test(SMF, NfType::Smf);
         let smf = json!({
-            "nfcInstanceId": NEF, "mbsSessionId": { "tmgi": tmgi("310951") },
+            "nfcInstanceId": SMF, "mbsSessionId": { "tmgi": tmgi("310951") },
             "notifyUri": format!("{base}/smf"),
             "eventList": [{ "eventType": "SECURITY_INFO" }, { "eventType": "STATUS_INFO" }],
         });
-        subscribe("contexts/subscriptions", smf).await;
+        let request = SbiRequest::post(format!("{SESSIONS}/contexts/subscriptions"))
+            .with_json_body(&json!({ "subscription": smf }))
+            .unwrap();
+        assert_eq!(send(request, SMF).await.status, 201);
         let context = json!({ "keyList": { "1": { "keyDomainId": "AAAA", "mskId": "AAE=" } } });
         let to_context = json!([{ "op": "add", "path": "/mbsSecurityContext", "value": context }]);
         assert_eq!(patch(&session, to_context).await.status, 204);

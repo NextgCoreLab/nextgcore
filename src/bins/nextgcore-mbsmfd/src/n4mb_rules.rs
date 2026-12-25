@@ -178,6 +178,10 @@ impl Rules {
         )
     }
 
+    pub fn has_tunnel(&self, tunnel: &Tunnel) -> bool {
+        self.tunnels.contains_key(tunnel)
+    }
+
     fn action(&self, fixed: &Fixed) -> ApplyAction {
         match self.media {
             Media::Drop => ApplyAction::drop(),

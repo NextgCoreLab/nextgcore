@@ -837,6 +837,8 @@ pub struct MbSmfContext {
     /// clone written back by `session_update` can erase one. Lock order:
     /// `session_list` before this.
     amf_contexts: Mutex<HashMap<u64, Vec<AmfMbsContext>>>,
+    /// The sessions with a ContextCreate under way ([`Self::begin_amf_create`]).
+    amf_creates: Mutex<HashSet<u64>>,
     /// #1796: the live AMF ContextStatusNotify tokens, by token: the session that
     /// holds it and, once the ContextCreate answered, the AMF context it names.
     /// #1930: a token lives as long as its AMF context, not its session (see
@@ -869,6 +871,7 @@ impl MbSmfContext {
             max_subscription_secs: crate::subscription::DEFAULT_MAX_SUBSCRIPTION_SECS,
             context_status_subs: Mutex::new(SubscriptionStore::new()),
             amf_contexts: Mutex::new(HashMap::new()),
+            amf_creates: Mutex::new(HashSet::new()),
             amf_notify_tokens: Mutex::new(HashMap::new()),
             amf_notify_base: RwLock::new(None),
             notify_token_cap: MAX_AMF_NOTIFY_TOKENS,
@@ -1218,6 +1221,22 @@ impl MbSmfContext {
             .ok()
             .and_then(|mut m| m.remove(&id))
             .unwrap_or_default()
+    }
+
+    /// Take the one ContextCreate that session `id` may have at a time. `false`: one is
+    /// under way.
+    pub fn begin_amf_create(&self, id: u64) -> bool {
+        self.amf_creates.lock().is_ok_and(|mut c| c.insert(id))
+    }
+
+    pub fn end_amf_create(&self, id: u64) {
+        if let Ok(mut creates) = self.amf_creates.lock() {
+            creates.remove(&id);
+        }
+    }
+
+    pub fn is_amf_create_running(&self, id: u64) -> bool {
+        self.amf_creates.lock().is_ok_and(|c| c.contains(&id))
     }
 
     /// #1758: the AMF MBS contexts recorded for session `id`.
@@ -1833,11 +1852,15 @@ impl MbSmfContext {
         family: Family,
         id: &str,
         patch: &serde_json::Value,
+        from_smf: bool,
     ) -> Option<Result<serde_json::Value, Refusal>> {
-        self.subs(family)
-            .lock()
-            .ok()?
-            .patch(id, patch, now_unix(), self.max_subscription_secs)
+        self.subs(family).lock().ok()?.patch(
+            id,
+            patch,
+            from_smf,
+            now_unix(),
+            self.max_subscription_secs,
+        )
     }
 
     /// #1865: the owner of subscription `id` (`None`: no such subscription;
