@@ -9,6 +9,7 @@
 //! provisioned in the UDR, so this UDM learns of it from the UDR.
 //!
 //! §4.5.2 says the same of the SMF, which subscribes to the `sm-data` of a session.
+//! The NWDAF and the DCCF subscribe to the user consent, `uc-data` (TS 23.288 §6.2.9).
 //! What is said of am-data below holds for each of the `DATA_SETS`.
 //!
 //! # The UDR leg
@@ -17,7 +18,7 @@
 //! holds one subscription for that SUPI at the UDR
 //! (`POST /nudr-dr/v2/subscription-data/subs-to-notify`, TS 29.505 §5.2.20 /
 //! §5.4.2.6), monitoring each of the `DATA_SETS` in
-//! `/subscription-data/{supi}/provisioned-data`. Its
+//! `/subscription-data/{supi}`. Its
 //! `callbackReference` is `/nudm-callback/v1/{supi}/udr-data-change/{token}`, with a
 //! token minted per leg: the UDR sends no access token with a notification
 //! (TS 33.501 §13.4.1), so the token is what admits it (#1421). No `ueId` is
@@ -115,10 +116,11 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The provisioned data sets whose changes are told: the name at this UDM (TS 29.503
 /// §6.1.3.1) and the one at the UDR (TS 29.505 §5.2.1).
-const DATA_SETS: [(&str, &str); 3] = [
+const DATA_SETS: [(&str, &str); 4] = [
     ("am-data", "am-data"),
     ("smf-select-data", "smf-selection-subscription-data"),
     ("sm-data", "sm-data"),
+    ("uc-data", "uc-data"),
 ];
 
 /// Of the [`DATA_SETS`], by the name at this UDM: the `ChangeItem`s, or the whole data.
@@ -760,9 +762,13 @@ fn provisioned_data_subscriptions(supi: &str) -> Vec<UdmSdmSubscription> {
         .collect()
 }
 
-/// The UDR resource of `data_set`, by its name there (TS 29.505 §5.2.1).
-fn udr_data_path(supi: &str, data_set: &str) -> String {
-    format!("/nudr-dr/v2/subscription-data/{supi}/provisioned-data/{data_set}")
+/// The UDR resource of `data_set`, by its name there (TS 29.505 §5.2.1). The user consent
+/// is no child of `provisioned-data` (§5.2.51.2).
+pub(crate) fn udr_data_path(supi: &str, data_set: &str) -> String {
+    match data_set {
+        "uc-data" => format!("/nudr-dr/v2/subscription-data/{supi}/uc-data"),
+        _ => format!("/nudr-dr/v2/subscription-data/{supi}/provisioned-data/{data_set}"),
+    }
 }
 
 /// The UDR resources this UDM's leg for `supi` monitors.
@@ -1150,6 +1156,10 @@ async fn read_data_sets(supi: &str) -> Option<BySet<Value>> {
                 let data = json_body(&resp).filter(|v| v.is_object() || v.is_array())?;
                 read.insert(ours.to_string(), data);
             }
+            // No consent is a state that is told: the first one given is a change.
+            404 if ours == "uc-data" => {
+                read.insert(ours.to_string(), json!({}));
+            }
             404 => {}
             status => {
                 log::warn!("[{supi}] {ours} read from the UDR answered {status}");
@@ -1470,6 +1480,33 @@ fn sm_data_changes(sm_data: &[Value], query: &str) -> Vec<Value> {
     sm_data.iter().filter_map(asked).collect()
 }
 
+/// The changes to uc-data for the `uc-purpose` in the `query` of a monitored URI: only
+/// what differs for it. Without the parameter, all of them.
+fn uc_data_changes(uc_data: &[Value], query: &str) -> Vec<Value> {
+    let purpose = query.split('&').find_map(|p| p.strip_prefix("uc-purpose="));
+    let Some(purpose) = purpose.map(nextgcore_sbi::uri_encode::decode_query_value) else {
+        return uc_data.to_vec();
+    };
+    let asked = |change: &Value| {
+        let of = |value: &str| change.get(value)?.get(&purpose).cloned();
+        let (old, new) = (of("origValue"), of("newValue"));
+        let op = match (&old, &new) {
+            (None, Some(_)) => "ADD",
+            (Some(_), None) => "REMOVE",
+            _ if old == new => return None,
+            _ => "REPLACE",
+        };
+        let mut change = json!({"op": op, "path": change["path"]});
+        for (name, value) in [("origValue", old), ("newValue", new)] {
+            if let Some(value) = value {
+                change[name] = json!({ &purpose: value });
+            }
+        }
+        Some(change)
+    };
+    uc_data.iter().filter_map(asked).collect()
+}
+
 /// The `NotifyItem`s (TS 29.571) that tell `sub` of what `changes` in the data it monitors.
 fn notify_items(sub: &UdmSdmSubscription, changes: &BySet<Vec<Value>>) -> Vec<Value> {
     let supi = &sub.supi;
@@ -1482,6 +1519,7 @@ fn notify_items(sub: &UdmSdmSubscription, changes: &BySet<Vec<Value>>) -> Vec<Va
         let changes = match data_set {
             "nssai" => nssai_changes(of("am-data")),
             "sm-data" => sm_data_changes(of("sm-data"), query),
+            "uc-data" => uc_data_changes(of("uc-data"), query),
             _ => of(data_set).to_vec(),
         };
         let item = json!({
@@ -2347,7 +2385,7 @@ mod tests {
         assert_eq!(path, "/nudr-dr/v2/subscription-data/subs-to-notify");
         assert_eq!(
             body["monitoredResourceUris"],
-            json!(["am-data", "smf-selection-subscription-data", "sm-data"]
+            json!(nextgcore_udrd::data_store::WATCHED_DATA_SETS
                 .map(|set| nextgcore_udrd::data_store::provisioned_data_path(supi, set)))
         );
         assert!(
@@ -3854,6 +3892,23 @@ mod tests {
                 None => SbiResponse::with_status(404),
             };
         }
+        if path.ends_with("/uc-data") {
+            let consent = udr.docs.get(path).map(|doc| doc[PURPOSES].clone());
+            let of = |purpose: &String| consent.as_ref().and_then(|c| c.get(purpose)).cloned();
+            let asked = match req.http.params.get("uc-purpose") {
+                Some(purpose) => of(purpose).map(|given| json!({ purpose: given })),
+                None => consent,
+            };
+            let not_found = || json!({"status": 404, "cause": "DATA_NOT_FOUND"});
+            return match asked {
+                Some(consent) => SbiResponse::ok()
+                    .with_json_body(&json!({ PURPOSES: consent }))
+                    .unwrap(),
+                None => SbiResponse::with_status(404)
+                    .with_json_body(&not_found())
+                    .unwrap(),
+            };
+        }
         udr.asked += usize::from(method == "GET");
         match method {
             "PUT" => {
@@ -4720,6 +4775,163 @@ mod tests {
         assert_eq!(body["cause"], "OPTIONAL_QUERY_PARAM_INCORRECT");
         let (status, body) = get("imsi-001010000027863", "?dnn=internet").await;
         assert_eq!((status, body), (404, Value::Null), "the UDR's own answer");
+    }
+
+    const PURPOSES: &str = "userConsentPerPurposeList";
+
+    fn uc_data(purposes: Value) -> Value {
+        json!({ PURPOSES: purposes })
+    }
+
+    /// #3355 (TS 29.503 §5.2.2.2.24): the consent as the UDR has it, for one purpose with
+    /// `uc-purpose`. 404 when there is none, 503 when the UDR cannot say.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn the_user_consent_is_read_by_purpose_3355() {
+        let (server, udr_base, udr) = keeping_udr().await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm) = udm_server().await;
+        let supi = "imsi-001010000033551";
+        let consent = json!({"ANALYTICS": "CONSENT_GIVEN", "MODEL_TRAINING": "CONSENT_NOT_GIVEN"});
+        let path = format!("/nudr-dr/v2/subscription-data/{supi}/uc-data");
+        let keep = |data: Value| udr.lock().expect("udr").docs.insert(path.clone(), data);
+        keep(uc_data(consent.clone()));
+        let get = |supi: &str, query: &str| {
+            let (udm, path) = (udm.clone(), format!("/nudm-sdm/v2/{supi}/uc-data{query}"));
+            async move { on_udm(&udm, "GET", &path, Value::Null).await }
+        };
+        assert_eq!(get(supi, "").await, (200, uc_data(consent)));
+        for (purpose, given) in [
+            ("ANALYTICS", "CONSENT_GIVEN"),
+            ("MODEL_TRAINING", "CONSENT_NOT_GIVEN"),
+        ] {
+            let answer = get(supi, &format!("?uc-purpose={purpose}")).await;
+            assert_eq!(answer, (200, uc_data(json!({ purpose: given }))));
+        }
+        for (supi, query) in [
+            (supi, "?uc-purpose=ENERGY"),
+            (supi, "?uc-purpose=analytics"),
+            ("imsi-001010000033559", ""),
+        ] {
+            let (status, body) = get(supi, query).await;
+            assert_eq!((status, &body["cause"]), (404, &json!("DATA_NOT_FOUND")));
+        }
+        let (status, body) = get(supi, "?uc-purpose=").await;
+        assert_eq!(status, 400);
+        assert_eq!(body["cause"], "OPTIONAL_QUERY_PARAM_INCORRECT");
+        udr.lock().expect("udr").down = true;
+        assert_eq!(
+            get(supi, "").await.0,
+            503,
+            "not known is not \"no consent\""
+        );
+        server.stop().await.expect("stop");
+        assert_eq!(get(supi, "").await.0, 503, "nor is no answer");
+    }
+
+    /// #3355 (TS 23.288 §6.2.9): a revocation reaches who subscribed to the consent, for a
+    /// purpose only when the consent for that one changed. So does a consent given or
+    /// removed while this UDM had no subscription at the UDR.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_revoked_consent_reaches_the_subscriber_3355() {
+        let (_udr, udr_base, udr) = keeping_udr().await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm) = udm_server().await;
+        set_notify_base(Some(udm.clone()));
+        let supi = "imsi-001010000033552";
+        let (_consumer, consumer, seen) = stub(204).await;
+        for (name, data) in [
+            ("all", "uc-data"),
+            ("analytics", "uc-data?uc-purpose=ANALYTICS"),
+            ("training", "uc-data?uc-purpose=MODEL_TRAINING"),
+            ("am", "am-data"),
+        ] {
+            let callback = format!("{consumer}/{name}");
+            id_of(subscribe_as(&udm, supi, name, data, &callback, json!({})).await);
+        }
+        wait_idle().await;
+        let token = leg_token(supi).expect("a leg");
+        let callback = format!("{udm}{}", data_change_path(supi, &token));
+        // Who was told, and of what change.
+        let told = || {
+            let mut told: Vec<(String, Value)> = requests(&seen, "POST")
+                .into_iter()
+                .map(|(path, body)| {
+                    let item = &body["notifyItems"][0];
+                    assert_eq!(item["resourceId"], format!("/nudm-sdm/v2/{supi}/uc-data"));
+                    (path[1..].to_string(), item["changes"].clone())
+                })
+                .collect();
+            told.sort_by(|a, b| a.0.cmp(&b.0));
+            seen.lock().expect("seen").clear();
+            told
+        };
+        let change = |op: &str, old: Option<Value>, new: Option<Value>| {
+            let mut change = json!({"op": op, "path": format!("/{PURPOSES}")});
+            for (name, value) in [("origValue", old), ("newValue", new)] {
+                if let Some(value) = value {
+                    change[name] = value;
+                }
+            }
+            json!([change])
+        };
+        let consent =
+            |analytics: &str| json!({"ANALYTICS": analytics, "MODEL_TRAINING": "CONSENT_GIVEN"});
+        let (given, revoked) = (consent("CONSENT_GIVEN"), consent("CONSENT_NOT_GIVEN"));
+        let to = |name: &str, change: Value| (name.to_string(), change);
+
+        // Given while there is no leg.
+        let path = udr_data_path(supi, "uc-data");
+        udr.lock()
+            .expect("udr")
+            .docs
+            .insert(path.clone(), uc_data(given.clone()));
+        let generation = GENERATION.load(Ordering::SeqCst);
+        Box::pin(resync(supi, generation)).await;
+        wait_idle().await;
+        let of = |purpose: &str, value: &str| Some(json!({ purpose: value }));
+        assert_eq!(
+            told(),
+            [
+                to("all", change("ADD", None, Some(given.clone()))),
+                to(
+                    "analytics",
+                    change("ADD", None, of("ANALYTICS", "CONSENT_GIVEN"))
+                ),
+                to(
+                    "training",
+                    change("ADD", None, of("MODEL_TRAINING", "CONSENT_GIVEN"))
+                ),
+            ]
+        );
+
+        let (old, new) = (uc_data(given.clone()), uc_data(revoked.clone()));
+        let notify = udr_notify_of(supi, &callback, &[("uc-data", &old, &new)]);
+        assert_eq!(post(&callback, &notify).await, 204);
+        wait_idle().await;
+        let (yes, no) = ("CONSENT_GIVEN", "CONSENT_NOT_GIVEN");
+        let of_analytics = change("REPLACE", of("ANALYTICS", yes), of("ANALYTICS", no));
+        assert_eq!(
+            told(),
+            [
+                to("all", change("REPLACE", Some(given), Some(revoked.clone()))),
+                to("analytics", of_analytics),
+            ]
+        );
+
+        // Removed while there is no leg.
+        udr.lock().expect("udr").docs.remove(&path);
+        Box::pin(resync(supi, generation)).await;
+        wait_idle().await;
+        let removed = told();
+        assert_eq!(removed.len(), 3);
+        assert_eq!(removed[0], to("all", change("REMOVE", Some(revoked), None)));
+        assert_eq!(
+            removed[1],
+            to("analytics", change("REMOVE", of("ANALYTICS", no), None))
+        );
+        clear_legs();
     }
 
     /// #2783: the state file of a UDM from before it. Its leg gets the other data at the

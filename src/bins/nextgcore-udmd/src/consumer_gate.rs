@@ -28,12 +28,14 @@ pub const UEAU_CONSUMER_NF_TYPES: &[&str] = &["AUSF"];
 /// The NF types that may use the Nudm service `name`, registered as its
 /// `allowedNfTypes` (TS 29.510 Table 6.1.6.2.3-1): the consumers of TS 23.502 Table
 /// 5.2.3.1-1 and, for the operations that TS 29.503 defines for them, the HSS
-/// (#2772). Nobody for another name.
+/// (#2772) and the DCCF, which reads the user consent (§5.2.2.2.24, #3355). Nobody for
+/// another name.
 pub fn service_consumers(name: &str) -> &'static [&'static str] {
     match name {
         "nudm-ueau" => UEAU_CONSUMER_NF_TYPES,
         "nudm-sdm" => &[
-            "AMF", "SMF", "SMSF", "NEF", "5G_DDNMF", "TSCTSF", "NWDAF", "LMF", "GMLC", "EIF",
+            "AMF", "SMF", "SMSF", "NEF", "5G_DDNMF", "TSCTSF", "NWDAF", "DCCF", "LMF", "GMLC",
+            "EIF",
         ],
         "nudm-uecm" => &[
             "AMF", "SMF", "SMSF", "NEF", "GMLC", "NWDAF", "TSCTSF", "EIF", "SMS_GMSC", "HSS",
@@ -80,6 +82,11 @@ mod tests {
             assert_eq!(consumers.contains(&"AUSF"), name == "nudm-ueau", "{name}");
         }
         assert_eq!(service_consumers("nudm-ueau"), ["AUSF"]);
+        // TS 29.503 §5.2.2.2.24: the consumers of the user consent (#3355).
+        for nf_type in ["NWDAF", "DCCF", "NEF", "LMF", "EIF"] {
+            assert!(service_consumers("nudm-sdm").contains(&nf_type));
+        }
+        assert!(!service_consumers("nudm-uecm").contains(&"DCCF"));
         assert_eq!(service_consumers("nudm-other"), [""; 0]);
     }
 
