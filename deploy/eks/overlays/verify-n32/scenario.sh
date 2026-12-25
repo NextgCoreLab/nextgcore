@@ -1,23 +1,27 @@
 #!/usr/bin/env bash
 # The run of verify-n32, called by k8s/demo-check.sh with NAMESPACE, VERIFY_CASE and OUT
-# set. VERIFY_CASE is a case of cases.txt; `tls`, every case but prins; or `all`, which is
-# a run of `tls` and then, with new pods in PRINS mode, one of `prins`.
+# set. VERIFY_CASE is a case of cases.txt; `tls`, every case but prins and the recovery-*;
+# `recovery`, a run of recovery-tls and one of recovery-prins; or `all`, a run of tls, of
+# recovery-tls, of prins and of recovery-prins. Each run has new pods.
 #
 #   1. makes the certificates (pki.sh, on this host, in a directory that is removed at
 #      the end), one Secret per pod;
 #   2. starts the home SEPP with the home NFs, then the visited SEPP, whose N32-c
-#      handshake must end in the mode of the case, then the pod n32-peer;
+#      handshake must end in the mode of the case, then the pod n32-peer. In the
+#      recovery-* cases the visited SEPP starts first, and its first handshake fails; it
+#      is not touched again;
 #   3. sends the requests of the case from n32-peer. After each one it sends a
 #      subscription, which must be accepted, and compares what was seen
 #      (seen.py) with cases.txt. What the home NFs got is counted between the two, so a
 #      refused request that reached one of them shows. A request that does not give what
-#      it must does not stop the others;
+#      it must does not stop the others. In the recovery-* cases the home SEPP is
+#      replaced by a new pod before the second request;
 #   4. checks that no log has a subscriber identifier or a token in it, and that no
 #      container restarted.
 #
 # Everything goes through kubectl inside the namespace: no port-forward, nothing
-# published. Captures under $OUT/scenario/, of `all` under $OUT/tls/scenario/ and
-# $OUT/prins/scenario/; no key and no token is among them.
+# published. Captures under $OUT/scenario/, of several runs under $OUT/<run>/scenario/; no
+# key and no token is among them.
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
@@ -35,11 +39,11 @@ die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
 
 rows() { grep -vE '^(#|$)' "${here}/cases.txt"; }
 cases="$(rows | awk '!seen[$2]++ {print $2}' | xargs)"
-[[ "${CASE}" == all || "${CASE}" == tls || " ${cases} " == *" ${CASE} "* ]] || die "no case '${CASE}': all tls ${cases}"
+[[ " all tls recovery ${cases} " == *" ${CASE} "* ]] || die "no case '${CASE}': all tls recovery ${cases}"
 # The mode, and what is sent after each request: TO and CERT of cases.txt.
 mode=TLS after=(home visited)
-[[ "${CASE}" != prins ]] || mode=PRINS after=(sepps nf)
-runs() { [[ "${CASE}" == "$1" || "${CASE}" == tls && "$1" != prins ]]; } # CASE
+[[ "${CASE}" != *prins ]] || mode=PRINS after=(sepps nf)
+runs() { [[ "${CASE}" == "$1" || "${CASE}" == tls && "$1" != prins && "$1" != recovery-* ]]; } # CASE
 
 wait_for() { # SECS CMD...: until CMD succeeds
   local end=$(($(date +%s) + $1)); shift
@@ -55,19 +59,26 @@ start() {
 log_of() { "${K[@]}" logs "deploy/$1" -c "$2"; } # DEPLOYMENT CONTAINER
 logged() { log_of "$1" "$2" 2>/dev/null | grep -qF -- "$3"; }
 
-if [[ "${CASE}" == all ]]; then
-  failed=""
-  VERIFY_CASE=tls OUT="${OUT}/tls" "${here}/scenario.sh" || failed+=" tls"
-  # shellcheck disable=SC2329  # called by wait_for
-  gone() { [[ -z "$("${K[@]}" get pods -l 'app.kubernetes.io/name in (sepp-home,sepp-visited,n32-peer)' -o name || echo unknown)" ]]; }
-  for d in sepp-home sepp-visited n32-peer; do
-    "${K[@]}" scale "deployment/${d}" --replicas=0 >/dev/null || die "cannot stop ${d}"
-    "${K[@]}" delete secret "${d}-pki" --ignore-not-found >/dev/null || die "cannot delete Secret ${d}-pki"
+gone() { [[ -z "$("${K[@]}" get pods -l "app.kubernetes.io/name in ($1)" -o name || echo unknown)" ]]; } # NAME[,NAME]...
+stop() { "${K[@]}" scale "deployment/$1" --replicas=0 >/dev/null || die "cannot stop $1"; }
+
+if [[ "${CASE}" == all || "${CASE}" == recovery ]]; then
+  # PRINS mode last: it is set in the Deployments, once.
+  list=(recovery-tls recovery-prins) failed="" previous=""
+  [[ "${CASE}" == recovery ]] || list=(tls recovery-tls prins recovery-prins)
+  for run in "${list[@]}"; do
+    if [[ -n "${previous}" ]]; then
+      for d in sepp-home sepp-visited n32-peer; do
+        stop "${d}"
+        "${K[@]}" delete secret "${d}-pki" --ignore-not-found >/dev/null || die "cannot delete Secret ${d}-pki"
+      done
+      wait_for 120 gone sepp-home,sepp-visited,n32-peer || die "the pods of the run before ${run} did not end"
+    fi
+    VERIFY_CASE="${run}" VERIFY_PREVIOUS="${previous}" OUT="${OUT}/${run}" "${here}/scenario.sh" || failed+=" ${run}"
+    previous="${run}"
   done
-  wait_for 120 gone || die "the pods of the first run did not end"
-  VERIFY_CASE=prins OUT="${OUT}/prins" "${here}/scenario.sh" || failed+=" prins"
-  [[ -z "${failed}" ]] || die "of tls and prins:${failed}"
-  say "PASS: tls and prins"
+  [[ -z "${failed}" ]] || die "of ${list[*]}:${failed}"
+  say "PASS: ${list[*]}"
   exit 0
 fi
 mkdir -p "${S}" || die "cannot write ${S}"
@@ -89,15 +100,27 @@ prins() {
   "${K[@]}" patch "deployment/$1" --type=json -p "[${at} \"--prins\"}, ${at} \"--peer-security\"}, ${at} \"$2=prins\"}]" \
     >/dev/null || die "cannot set $1 to PRINS mode"
 }
-if [[ "${mode}" == PRINS ]]; then
+if [[ "${mode}" == PRINS && "${VERIFY_PREVIOUS:-}" != *prins ]]; then
   prins sepp-home "sepp.${VISITED_NET}"
   prins sepp-visited "sepp.${HOME_NET}"
 fi
-start sepp-home
-wait_for 60 logged sepp-home target '[target] listening' || die "the target NF does not listen"
-# After the home SEPP: seppd dials a --peer-sepp once, at its start.
-start sepp-visited
-wait_for 60 logged sepp-visited sepp "[sepp.${HOME_NET}] N32-c handshake complete: ${mode}" || {
+home() {
+  start sepp-home
+  wait_for 60 logged sepp-home target '[target] listening' || die "the target NF does not listen"
+  wait_for 60 logged sepp-home nrf 'SBI HTTP/2 HTTPS server listening' || die "the home NRF does not listen"
+}
+# handshakes COUNT: whether the visited SEPP has completed so many.
+handshakes() { (($(log_of sepp-visited sepp 2>/dev/null | grep -cF -- "[sepp.${HOME_NET}] N32-c handshake complete: ${mode}") >= $1)); }
+if [[ "${CASE}" == recovery-* ]]; then
+  start sepp-visited
+  wait_for 60 logged sepp-visited sepp "Peer SEPP [sepp.${HOME_NET}] handshake failed" || die "the visited SEPP did not log a failed handshake"
+  home
+else
+  home
+  start sepp-visited
+fi
+# Up to a minute between two handshakes.
+wait_for 90 handshakes 1 || {
   log_of sepp-visited sepp >"${S}/sepp-visited.log" 2>&1
   die "the N32-c handshake did not complete in ${mode} mode (scenario/sepp-visited.log)"
 }
@@ -139,9 +162,16 @@ hash_of() { echo "sha256=$(openssl dgst -sha256 -r "$1" | cut -d' ' -f1)"; }
 [[ "${mode}" == PRINS ]] && space="" || space=" "
 NRF="nrf.${HOME_NET}:7443" UDM="udm.${HOME_NET}:7444"
 request() { # NAME TO CERT
-  case "${1#prins-}" in
+  local kind="${1#prins-}"
+  [[ "${CASE}" != recovery-* ]] || kind=post
+  case "${kind}" in
     get)
       send "$@" '/nnrf-disc/v1/nf-instances?target-nf-type=AMF&requester-nf-type=SMF&supi=imsi-001010000000001' \
+        -H "3gpp-Sbi-Target-apiRoot: https://${NRF}" </dev/null ;;
+    path)
+      # The answer of the NRF has the last segment in it.
+      echo path=imsi-001010000000001 >"${S}/$1.sent"
+      send "$@" '/nnrf-nfm/v1/nf-instances/imsi-001010000000001?requester-features=1' \
         -H "3gpp-Sbi-Target-apiRoot: https://${NRF}" </dev/null ;;
     post | direct | other-cert | wrong-ca) subscribe "$@" "${NRF}" ;;
     token-plmn) subscribe "$@" "${NRF}" -H "Authorization: Bearer ${token}" ;;
@@ -202,13 +232,28 @@ look() { since "$1" && python3 -B "${here}/seen.py" "${S}" "$1" "$2" >"${S}/$1.s
 
 read_logs || die "cannot read the logs of the home pod"
 mark
+# The home SEPP loses its contexts: a new pod. The visited SEPP is not touched. It starts
+# a handshake at once if the last one was good for a minute.
+replace_home() {
+  sleep 61
+  read_logs || die "cannot read the logs of the home pod"
+  cp "${S}/home-sepp.log" "${S}/home-sepp-first.log" || die "cannot keep the log of the home SEPP"
+  stop sepp-home
+  wait_for 120 gone sepp-home || die "the home pod did not end"
+  home
+  lines=(0 0 0)
+  say "the home SEPP is a new pod"
+}
 : >"${S}/results.txt"
 failed="" total=0
 while read -r -u 3 name case to cert want; do
   runs "${case}" || continue
   want="$(tr -s ' ' <<<"${want}")"
   why="$(cut -d' ' -f7- <<<"${want}")"
+  case "${name}" in recovery-tls-gone | recovery-prins-again) replace_home ;; esac
   request "${name}" "${to}" "${cert}"
+  # In TLS mode that request got the refusal, and the visited SEPP negotiates again.
+  [[ "${name}" != recovery-tls-gone ]] || wait_for 60 handshakes 2 || die "no second handshake"
   subscribe "${name}.after" "${after[@]}" "${NRF}"
   wait_for 30 look "${name}" "${why}" && got="$(cat "${S}/${name}.seen")" || got="the home NRF did not log the subscription after it"
   mark
@@ -225,7 +270,7 @@ done
 # --- 4. the logs -------------------------------------------------------------------------------
 log_of sepp-visited sepp >"${S}/sepp-visited.log" 2>/dev/null || die "cannot read the visited SEPP's log"
 # Every JWT starts so: base64url of `{"`.
-leaks="$(grep -lE 'imsi-|eyJ[A-Za-z0-9_-]{10,}' "${S}/home-sepp.log" "${S}/sepp-visited.log" | sed 's/.*\///' | xargs)"
+leaks="$(grep -lE 'imsi-|eyJ[A-Za-z0-9_-]{10,}' "${S}"/home-sepp*.log "${S}/sepp-visited.log" | sed 's/.*\///' | xargs)"
 [[ -z "${leaks}" ]] || die "a subscriber identifier or a token is in ${leaks}"
 # A restarted container has a new log, and the counts above would be of a part of the run.
 "${K[@]}" get pods -l 'app.kubernetes.io/name in (sepp-home,sepp-visited,n32-peer)' \

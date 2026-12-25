@@ -39,6 +39,7 @@ patches:
   - path: patches/udm-hnet-secret.yaml
   # gp3 PVC; an unbound PVC would leave MongoDB Pending on EKS.
   - path: patches/storage-class.yaml
+  - path: patches/udr-state-storage-class.yaml
   # UPF control-plane-only. deploy-eks.sh swaps in upf-dataplane.yaml when
   # ENABLE_DATAPLANE=true.
   - path: patches/upf-nodataplane.yaml

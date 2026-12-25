@@ -150,8 +150,9 @@ pub struct SbiServerConfig {
     /// TS 33.501 §13.4.1.2. When `Some`, a verified access token is rejected
     /// unless its `aud` includes this value — normally the NF's own type
     /// (e.g. "UDM") or NF Instance ID. `None` (default) skips the audience
-    /// check, preserving prior behaviour. Only consulted when
-    /// `require_oauth2` is enabled.
+    /// check, preserving prior behaviour. A token that names this NF's own
+    /// instance ID ([`crate::nf_instance_id`]) is accepted beside it. Only
+    /// consulted when `require_oauth2` is enabled.
     pub oauth2_expected_audience: Option<String>,
     /// #1964: this NF's own NF Instance ID, ALSO accepted as the token's `aud`
     /// (TS 29.510 Table 6.3.5.2.4-1: `aud` is the producer's NF type, or the NF
@@ -560,7 +561,8 @@ impl OAuthVerifier {
 ///   audience (`authorize_aud(header, None)`), so the audience is judged here.
 /// - No Bearer token: [`BearerRefusal::Absent`] (401, no `error`).
 /// - A token that does not verify: [`BearerRefusal::InvalidToken`].
-/// - Another producer's `aud`: [`BearerRefusal::ClaimMismatch`].
+/// - An `aud` that is neither `expected_audience` nor this NF's own instance ID:
+///   [`BearerRefusal::ClaimMismatch`].
 /// - A scope without `required_scope`: [`BearerRefusal::InsufficientScope`].
 /// - The keys unavailable: [`BearerRefusal::KeysUnavailable`].
 ///
@@ -581,7 +583,14 @@ pub fn bearer_decision(
         }
         Err(e) => return Err(BearerRefusal::KeysUnavailable(e.to_string())),
     };
-    if let Some(aud) = expected_audience {
+    // TS 33.501 §13.4.1.2: the producer checks that the audience "matches its own identity or
+    // the NF type". Its identity is the instance ID this process has resolved, whichever NF
+    // it is; without one only the type counts.
+    let names_this_nf = || {
+        crate::nf_instance_id::resolved()
+            .is_some_and(|id| crate::oauth::check_audience(&claims.aud, id).is_ok())
+    };
+    if let Some(aud) = expected_audience.filter(|_| !names_this_nf()) {
         if let Err(e) = crate::oauth::check_audience(&claims.aud, aud) {
             return Err(BearerRefusal::ClaimMismatch {
                 claim: "aud",
@@ -3521,6 +3530,38 @@ mod tests {
             matches!(err, BearerRefusal::ClaimMismatch { claim: "aud", .. }),
             "{err:?}"
         );
+    }
+
+    /// The NRF names the producers a token is for when others of the type do not allow its
+    /// consumer. An NF that sets up only its type accepts its own instance ID too, by the
+    /// server and by a handler that decides itself.
+    #[tokio::test]
+    async fn every_nf_accepts_a_token_that_names_its_own_instance() {
+        let own = crate::nf_instance_id::nf_instance_id(NfType::Pcf);
+        let other = "11111111-1111-4111-8111-111111111111";
+        for (aud, accepted) in [
+            (serde_json::json!([other, own]), true),
+            (serde_json::json!(own), true),
+            (serde_json::json!("PCF"), true),
+            (serde_json::json!([other]), false),
+            (serde_json::json!("UDM"), false),
+        ] {
+            let (token, jwks) = token_jwks_with_aud_claim(aud.clone(), "npcf-x");
+            let header = format!("Bearer {token}");
+            let claims = crate::oauth::authorize_bearer_aud(Some(&header), &jwks, None);
+            let decided = bearer_decision(claims, Some(&header), Some("PCF"), Some("npcf-x"));
+            assert_eq!(decided.is_ok(), accepted, "handler: {aud}");
+
+            let mut config = SbiServerConfig::new(([127, 0, 0, 1], 0).into())
+                .with_expected_audience_nf_type(NfType::Pcf);
+            config.require_oauth2 = true;
+            config.oauth2_jwks = Some(jwks);
+            let verifier = OAuthVerifier::from_config(&config).expect("enforced");
+            let decided = verifier
+                .authorize(Some(&header), Some("npcf-x"), None)
+                .await;
+            assert_eq!(decided.is_ok(), accepted, "server: {aud}");
+        }
     }
 
     #[tokio::test]

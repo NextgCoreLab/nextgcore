@@ -684,9 +684,9 @@ PY
       [[ -z "${4:-}" ]] || printf 'header = "Content-Type: application/json"\ndata = "%s"\n' "${4//\"/\\\"}"
     } | "${K[@]}" exec -i deploy/nrf -c nrf -- curl -s -i --http2-prior-knowledge --max-time 15 -K - -X "$2" "http://${nef_ip}:7777$3" 2>&1
   }
-  wanted() {   # ACCURACY PATH [MORE]: a subscription to ue001's location
-    printf '{"externalId":"ue001@fl.nextg","monitoringType":"LOCATION_REPORTING","accuracy":"%s","notificationDestination":"http://%s:7482/%s"%s}' \
-      "$1" "${sink_ip}" "$2" "${3:-}"
+  wanted() {   # ACCURACY PATH [MORE [REPORTS]]: a subscription to ue001's location, 100 reports
+    printf '{"externalId":"ue001@fl.nextg","monitoringType":"LOCATION_REPORTING","accuracy":"%s","notificationDestination":"http://%s:7482/%s","maximumNumberOfReports":%s%s}' \
+      "$1" "${sink_ip}" "$2" "${4:-100}" "${3:-}"
   }
   local subs=/3gpp-monitoring-event/v1/d445a-gates/subscriptions
   r="$(monitoring garbage.not.ajwt POST "${subs}" "$(wanted CGI_ECGI none)")"
@@ -727,12 +727,12 @@ PY
   if [[ ! -s "${S}/report-none.txt" ]]; then gate PASS "no report for a refused request"
   else gate FAIL "a refused request brought a report (report-none.txt)"; fi
   # One report each: the AMF sends the present location of a new subscription.
-  report() {   # NAME ACCURACY MORE GRANTED HAS LACKS: patterns the report must (not) match
+  report() {   # NAME ACCURACY MORE GRANTED HAS LACKS [REPORTS]: patterns the report must (not) match
     local name="$1" granted="$4" pid
     "${K[@]}" exec deploy/nrf -c sink -- sh -c 'sleep 40 | timeout 40 nc -l -p 7482' >"${S}/report-${name}.txt" 2>/dev/null &
     pid=$!
     sleep 3
-    r="$(monitoring "${own}" POST "${subs}" "$(wanted "$2" "${name}" "$3")")"
+    r="$(monitoring "${own}" POST "${subs}" "$(wanted "$2" "${name}" "$3" "${7:-}")")"
     at="$(sed -nE 's/^[Ll]ocation: *([^ ]*)$/\1/p' <<<"${r//$'\r'/}" | sed -E 's#^https?://[^/]*##')"
     wait "${pid}"
     why=""
@@ -751,6 +751,15 @@ PY
   [[ -z "${at}" ]] || monitoring "${own}" DELETE "${at}" >/dev/null
   report ta TA_RA '' '"accuracy": ?"TA_RA"' 'trackingAreaId' 'cellId nrCellId nrLocation'
   [[ -z "${at}" ]] || monitoring "${own}" DELETE "${at}" >/dev/null
+  # A one-time request ends with its report, one without an end is refused (nextgcore#3018).
+  report once TA_RA '' '"maximumNumberOfReports": ?1[,}]' 'trackingAreaId' 'cellId' 1
+  r="$(status "$(monitoring "${own}" DELETE "${at:-/none}")")"
+  if [[ "${r}" == 404 ]]; then gate PASS "one-time request: gone after its report"
+  else gate FAIL "one-time request: DELETE after its report ${r}, want 404"; fi
+  body="$(wanted TA_RA none)"
+  r="$(status "$(monitoring "${own}" POST "${subs}" "${body/,\"maximumNumberOfReports\":100/}")")"
+  if [[ "${r}" == 400 ]]; then gate PASS "monitoring request without an end: 400"
+  else gate FAIL "monitoring request without an end: ${r}, want 400"; fi
   # The subscription is the token's: nobody else's to delete.
   r="$(status "$(monitoring - DELETE "${first:-/none}")") $(status "$(monitoring "${own}" DELETE "${first:-/none}")")"
   if [[ "${r}" == "404 204" ]]; then gate PASS "DELETE of the subscription: 404 without its AF's token, 204 with it"

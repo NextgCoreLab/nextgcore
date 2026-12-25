@@ -1248,7 +1248,7 @@ pub fn ols_window_weights(n: usize) -> Vec<f64> {
 pub const OLS_EXPORT_WINDOW: usize = 5;
 
 /// Default baseline: ordinary-least-squares linear fit over the last ≤5
-/// samples — byte-for-byte the math `AnalyticsEngine::compute_nf_load`
+/// samples — byte-for-byte the math the analytics engine
 /// used inline before issue #26 (confidence = R² of the fit; single sample
 /// → (value, 0.0)).
 #[derive(Debug, Clone, Default)]
@@ -1422,7 +1422,7 @@ mod inference_tests {
 
     #[test]
     fn ols_matches_legacy_inline_math() {
-        // Clean rising trend → high R² (mirrors test_confidence_reflects_fit_quality).
+        // Clean rising trend → high R².
         let clean: Vec<f64> = (0..10).map(|i| 0.1 + 0.05 * i as f64).collect();
         let (pred, conf) = OlsLinearModel.predict_series(&clean).unwrap();
         assert!(conf > 0.9, "clean trend must have high confidence ({conf})");

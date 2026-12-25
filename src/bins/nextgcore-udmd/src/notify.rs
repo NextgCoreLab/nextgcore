@@ -38,6 +38,13 @@ pub fn notifications_enabled() -> bool {
     )
 }
 
+/// The events a Nudm_EE subscription can have here: those that [`UeContextEvent`]
+/// reports as. A request for another one is refused (#2792).
+pub const EE_EVENT_TYPES: [&str; 3] = [REACHABLE, LOSS, PDN_STATUS];
+const REACHABLE: &str = "UE_REACHABILITY_FOR_DATA";
+const LOSS: &str = "LOSS_OF_CONNECTIVITY";
+const PDN_STATUS: &str = "PDN_CONNECTIVITY_STATUS";
+
 /// The UECM transition that occurred, as both an SDM changed-resource and an EE
 /// event type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,9 +83,9 @@ impl UeContextEvent {
             // A UE whose AMF context appears or is refreshed is reachable; one
             // whose AMF context is gone is not (TS 29.503 EventType
             // UE_REACHABILITY_FOR_DATA / LOSS_OF_CONNECTIVITY).
-            Self::AmfRegistered | Self::AmfContextUpdated => "UE_REACHABILITY_FOR_DATA",
-            Self::AmfDeregistered => "LOSS_OF_CONNECTIVITY",
-            Self::SmfRegistered | Self::SmfDeregistered => "PDN_CONNECTIVITY_STATUS",
+            Self::AmfRegistered | Self::AmfContextUpdated => REACHABLE,
+            Self::AmfDeregistered => LOSS,
+            Self::SmfRegistered | Self::SmfDeregistered => PDN_STATUS,
         }
     }
 
@@ -111,14 +118,20 @@ pub fn build_modification_notification(supi: &str, event: UeContextEvent) -> Val
 /// connectivity the UDM itself detects: the serving AMF deregistered the UE.
 pub const UDM_DETECTED_LOSS_REASON: &str = "DEREGISTERED";
 
+/// Whether `ue` is a GPSI (TS 29.571 `Gpsi`: an MSISDN or an external identifier).
+pub(crate) fn is_gpsi(ue: &str) -> bool {
+    ue.starts_with("msisdn-") || ue.starts_with("extid-")
+}
+
 /// Build the `MonitoringReport` body (TS 29.503 §6.4.6.2.4).
 ///
 /// `timeStamp` is a member of the MonitoringReport (M). A
 /// `LOSS_OF_CONNECTIVITY` report carries the `LossConnectivityReport` its
 /// `report` must hold (§6.4.6.2.17, `lossOfConnectReason` M), #1444. The other
-/// event types keep the `report.supi` this UDM has always sent.
+/// event types keep the `report.supi` this UDM has always sent, unless the
+/// subscription is for the GPSI `ue`: its reports name that and not the SUPI (#2789).
 pub fn build_monitoring_report(
-    supi: &str,
+    ue: &str,
     reference_ids: &[&str],
     event: UeContextEvent,
     timestamp: &str,
@@ -129,18 +142,20 @@ pub fn build_monitoring_report(
     let reports: Vec<Value> = reference_ids
         .iter()
         .map(|reference_id| {
-            let report = match event {
-                UeContextEvent::AmfDeregistered => {
-                    json!({ "lossOfConnectReason": UDM_DETECTED_LOSS_REASON })
-                }
-                _ => json!({ "supi": supi }),
-            };
-            json!({
+            let mut item = json!({
                 "referenceId": reference_id,
                 "eventType": event.ee_event_type(),
                 "timeStamp": timestamp,
-                "report": report,
-            })
+            });
+            if is_gpsi(ue) {
+                item["gpsi"] = json!(ue);
+            }
+            if event == UeContextEvent::AmfDeregistered {
+                item["report"] = json!({ "lossOfConnectReason": UDM_DETECTED_LOSS_REASON });
+            } else if !is_gpsi(ue) {
+                item["report"] = json!({ "supi": ue });
+            }
+            item
         })
         .collect();
     json!({ "reportList": reports })
@@ -275,7 +290,12 @@ pub async fn notify_ue_context_change(supi: &str, event: UeContextEvent) -> (usi
             .iter()
             .map(|c| c.reference_id.as_str())
             .collect();
-        let body = build_monitoring_report(supi, &reference_ids, event, &timestamp);
+        let ue = if is_gpsi(&sub.ue_identity) {
+            &sub.ue_identity
+        } else {
+            supi
+        };
+        let body = build_monitoring_report(ue, &reference_ids, event, &timestamp);
         match crate::sbi_path::udm_sbi_send_callback_notification(&sub.callback_reference, &body)
             .await
         {
@@ -755,5 +775,26 @@ mod tests {
         }
         let (told, _) = notify_ue_context_change(supi, UeContextEvent::AmfRegistered).await;
         assert_eq!(told, 1);
+    }
+
+    #[test]
+    fn the_report_of_a_gpsi_subscription_has_no_supi_and_only_known_events_are_reported() {
+        use UeContextEvent::*;
+        for event in [
+            AmfRegistered,
+            AmfContextUpdated,
+            AmfDeregistered,
+            SmfRegistered,
+            SmfDeregistered,
+        ] {
+            assert!(EE_EVENT_TYPES.contains(&event.ee_event_type()));
+            let of = |ue| build_monitoring_report(ue, &["1"], event, "t")["reportList"][0].clone();
+            assert_eq!(of("msisdn-49")["gpsi"], "msisdn-49");
+            assert_eq!(of("msisdn-49").pointer("/report/supi"), None);
+            assert_eq!(of("imsi-1").get("gpsi"), None);
+        }
+        for (event, _) in crate::ee_amf::AMF_ASSISTED_EVENTS {
+            assert!(EE_EVENT_TYPES.contains(event));
+        }
     }
 }

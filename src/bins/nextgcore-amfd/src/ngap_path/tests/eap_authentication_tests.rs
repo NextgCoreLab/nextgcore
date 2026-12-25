@@ -24,7 +24,7 @@ use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 
-type Requests = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+pub(super) type Requests = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
 
 /// Serve `answer` at a port of its own.
 async fn serve<F, A>(answer: F) -> (SbiServer, u16)
@@ -53,19 +53,19 @@ fn body_of(request: &SbiRequest) -> Value {
 // The stand-in AUSF
 // ---------------------------------------------------------------------------
 
-struct Ausf {
+pub(super) struct Ausf {
     /// The URI and the body of each request.
     asked: Requests,
     answers: Arc<std::sync::Mutex<VecDeque<(u16, Value)>>>,
     /// It answers while nobody holds this.
-    gate: Arc<tokio::sync::Mutex<()>>,
+    pub(super) gate: Arc<tokio::sync::Mutex<()>>,
     port: u16,
     _server: SbiServer,
 }
 
 impl Ausf {
     /// The AUSF of `rig` from now on, which gives `answers` in their order.
-    async fn of(_rig: &Rig, answers: Vec<(u16, Value)>) -> Self {
+    pub(super) async fn of(_rig: &Rig, answers: Vec<(u16, Value)>) -> Self {
         let asked = Requests::default();
         let answers = Arc::new(std::sync::Mutex::new(VecDeque::from(answers)));
         let gate = Arc::new(tokio::sync::Mutex::new(()));
@@ -94,16 +94,16 @@ impl Ausf {
         }
     }
 
-    fn then(&self, answers: Vec<(u16, Value)>) {
+    pub(super) fn then(&self, answers: Vec<(u16, Value)>) {
         self.answers.lock().expect("queue").extend(answers);
     }
 
-    fn asked(&self) -> Vec<(String, Value)> {
+    pub(super) fn asked(&self) -> Vec<(String, Value)> {
         std::mem::take(&mut *self.asked.lock().expect("asked"))
     }
 }
 
-fn eap(code: u8, identifier: u8, data: &[u8]) -> Vec<u8> {
+pub(super) fn eap(code: u8, identifier: u8, data: &[u8]) -> Vec<u8> {
     let mut packet = vec![code, identifier];
     packet.extend_from_slice(&(4 + data.len() as u16).to_be_bytes());
     packet.extend_from_slice(data);
@@ -111,7 +111,7 @@ fn eap(code: u8, identifier: u8, data: &[u8]) -> Vec<u8> {
 }
 
 /// Octets that look like the IEIs of a RES* and of an EAP message.
-const DATA: [u8; 20] = [
+pub(super) const DATA: [u8; 20] = [
     0x32, 0x01, 0x2D, 0x10, 0x78, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
 ];
 
@@ -120,7 +120,7 @@ fn eap_link(id: &str) -> Value {
 }
 
 /// The answer that starts an EAP session with EAP-Request `identifier`.
-fn starts(identifier: u8) -> (u16, Value) {
+pub(super) fn starts(identifier: u8) -> (u16, Value) {
     let context = json!({
         "authType": "EAP_AKA_PRIME",
         "5gAuthData": STANDARD.encode(eap(1, identifier, &DATA)),
@@ -130,7 +130,7 @@ fn starts(identifier: u8) -> (u16, Value) {
     (201, context)
 }
 
-fn goes_on(identifier: u8) -> (u16, Value) {
+pub(super) fn goes_on(identifier: u8) -> (u16, Value) {
     let payload = STANDARD.encode(eap(1, identifier, &DATA));
     (
         200,
@@ -138,7 +138,7 @@ fn goes_on(identifier: u8) -> (u16, Value) {
     )
 }
 
-fn succeeds(identifier: u8) -> (u16, Value) {
+pub(super) fn succeeds(identifier: u8) -> (u16, Value) {
     let answer = json!({
         "authResult": "AUTHENTICATION_SUCCESS",
         "eapPayload": STANDARD.encode(eap(3, identifier, &[])),
@@ -156,7 +156,7 @@ fn fails(identifier: u8) -> (u16, Value) {
 }
 
 /// `answer` with `changes` to its members; null takes one away.
-fn with(answer: (u16, Value), changes: Value) -> (u16, Value) {
+pub(super) fn with(answer: (u16, Value), changes: Value) -> (u16, Value) {
     let (status, mut body) = answer;
     let members = body.as_object_mut().expect("an object");
     for (name, value) in changes.as_object().expect("changes") {
@@ -173,14 +173,14 @@ fn with(answer: (u16, Value), changes: Value) -> (u16, Value) {
 // ---------------------------------------------------------------------------
 
 /// An AUTHENTICATION RESPONSE with `packet` in the EAP message IE (TLV-E, IEI 0x78).
-fn eap_answer(packet: &[u8]) -> Vec<u8> {
+pub(super) fn eap_answer(packet: &[u8]) -> Vec<u8> {
     let mut nas = vec![0x7E, 0x00, message_type::AUTHENTICATION_RESPONSE, 0x78];
     nas.extend_from_slice(&(packet.len() as u16).to_be_bytes());
     nas.extend_from_slice(packet);
     nas
 }
 
-fn authentication_failure(cause: u8) -> Vec<u8> {
+pub(super) fn authentication_failure(cause: u8) -> Vec<u8> {
     vec![0x7E, 0x00, message_type::AUTHENTICATION_FAILURE, cause]
 }
 

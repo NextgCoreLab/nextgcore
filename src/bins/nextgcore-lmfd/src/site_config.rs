@@ -29,6 +29,9 @@
 //!         lat: 37.5665
 //!         lon: 126.9780
 //!         height: 38.0        # optional, metres above the WGS-84 ellipsoid
+//!         # Optional, both or none: the Cell ID method (#3085).
+//!         nrCgi: 001-01-000000010   # <mcc>-<mnc>-<nrCellId, 9 hex digits>
+//!         coverageRadius: 800       # metres
 //!     # TRP reference points. Same shape; kept as a separate list because
 //!     # TS 38.455 §8.2.6 makes TRP information its own exchange, and an operator
 //!     # provisioning one is not necessarily provisioning the other.
@@ -61,6 +64,17 @@ pub struct SiteCoord {
     pub id: String,
     /// The coordinate.
     pub coord: TrpCoord,
+    /// The NR cell this point serves, for the Cell ID method (#3085).
+    pub serves: Option<ServingCell>,
+}
+
+/// What the Cell ID method needs of a cell besides its position (#3085).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServingCell {
+    /// `nrCgi`, in the form of [`crate::nlmf::InputData::serving_cell`].
+    pub key: String,
+    /// `coverageRadius` in metres: no UE that the cell serves is farther away.
+    pub radius_m: f64,
 }
 
 /// An NG-RAN node (gNB) the LMF sends non-UE-associated NRPPa to (#807): TRP
@@ -245,7 +259,35 @@ fn collect(
     }
 }
 
-/// One entry: `{ id, lat, lon, height? }`.
+/// `nrCgi` and `coverageRadius` of an entry (#3085). One without the other is an
+/// error: a cell without a radius would give a position of unknown accuracy.
+fn parse_serving_cell(entry: &serde_yaml::Value) -> Result<Option<ServingCell>, String> {
+    use nextgcore_core::plmn::{config_digits, PlmnPart};
+    let (cgi, radius) = match (entry.get("nrCgi"), entry.get("coverageRadius")) {
+        (None, None) => return Ok(None),
+        (Some(cgi), Some(radius)) => (cgi, radius),
+        _ => return Err("'nrCgi' and 'coverageRadius' are given together or not at all".into()),
+    };
+    let form = || format!("nrCgi {cgi:?} is not <mcc>-<mnc>-<nrCellId, 9 hex digits>");
+    let parts: Vec<&str> = cgi.as_str().ok_or_else(form)?.trim().split('-').collect();
+    let [mcc, mnc, cell] = parts[..] else {
+        return Err(form());
+    };
+    let digits = |part: PlmnPart, v: &str| config_digits(part.key(), part, &v.into());
+    let (mcc, mnc) = (digits(PlmnPart::Mcc, mcc)?, digits(PlmnPart::Mnc, mnc)?);
+    if cell.len() != 9 || !cell.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(form());
+    }
+    let radius_m = number(Some(radius))
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .ok_or_else(|| format!("coverageRadius {radius:?} is not a distance in metres"))?;
+    Ok(Some(ServingCell {
+        key: format!("nr-{mcc}-{mnc}-{}", cell.to_lowercase()),
+        radius_m,
+    }))
+}
+
+/// One entry: `{ id, lat, lon, height?, nrCgi?, coverageRadius? }`.
 fn parse_entry(entry: &serde_yaml::Value) -> Result<SiteCoord, String> {
     let id = entry
         .get("id")
@@ -271,9 +313,11 @@ fn parse_entry(entry: &serde_yaml::Value) -> Result<SiteCoord, String> {
     if !lat.is_finite() || !lon.is_finite() || !height.is_finite() {
         return Err(format!("{id}: a coordinate component is not finite"));
     }
+    let serves = parse_serving_cell(entry).map_err(|e| format!("{id}: {e}"))?;
     Ok(SiteCoord {
         id,
         coord: TrpCoord::new(lat, lon, height),
+        serves,
     })
 }
 
@@ -363,6 +407,9 @@ pub fn apply(cfg: &SiteConfig) {
     };
     for site in cfg.cells.iter().chain(cfg.trps.iter()) {
         guard.set_cell_coord(site.id.clone(), site.coord);
+        if let Some(cell) = &site.serves {
+            guard.set_serving_cell_area(cell.key.clone(), site.coord, cell.radius_m);
+        }
     }
     guard.set_ng_ran_nodes(cfg.ng_ran_nodes.clone());
     if let Some(mhz) = cfg.srs_bandwidth_mhz {
@@ -420,6 +467,39 @@ lmf:
     /// REVERT-VERIFIED: with the number read as its digits again
     /// (`as_u64().map(to_string)`), the `999` and `56` nodes load and the
     /// `ng_ran_nodes` assertion fails.
+    /// #3085: `nrCgi` has the form of a request's serving cell, whatever `id` is,
+    /// and a cell that Cell ID could not use is rejected and named.
+    #[test]
+    fn a_serving_cell_is_configured_with_its_radius_3085() {
+        let cfg = parse_site_config(&doc(r#"
+lmf:
+  positioning:
+    cells:
+      - { id: pci-1, lat: 1, lon: 2, nrCgi: 001-01-00000001A, coverageRadius: 800 }
+      - { id: pci-2, lat: 1, lon: 2 }
+      - { id: pci-3, lat: 1, lon: 2, nrCgi: 001-01-00000001B }
+      - { id: pci-4, lat: 1, lon: 2, coverageRadius: 800 }
+      - { id: pci-5, lat: 1, lon: 2, nrCgi: 001-01-1B, coverageRadius: 800 }
+      - { id: pci-6, lat: 1, lon: 2, nrCgi: 001-01-00000001C, coverageRadius: 0 }
+"#));
+        let input: crate::nlmf::InputData = serde_json::from_str(
+            r#"{"ncgi":{"plmnId":{"mcc":"001","mnc":"01"},"nrCellId":"00000001a"}}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.cells.len(), 2);
+        assert_eq!(
+            cfg.cells[0].serves,
+            Some(ServingCell {
+                key: input.serving_cell(),
+                radius_m: 800.0
+            })
+        );
+        assert_eq!(cfg.cells[1].serves, None);
+        for (n, reason) in ["pci-3", "pci-4", "pci-5", "pci-6"].iter().enumerate() {
+            assert!(cfg.rejected[n].contains(reason), "{:?}", cfg.rejected);
+        }
+    }
+
     #[test]
     fn an_ng_ran_node_plmn_must_be_quoted_digits_2115() {
         let doc: serde_yaml::Value = serde_yaml::from_str(

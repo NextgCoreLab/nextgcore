@@ -1,6 +1,7 @@
 //! Status notifications (TS 29.510 §5.2.2.6): who is told of a change to an NF
 //! profile, and the queue each subscription is served from.
 
+use crate::access::Access;
 use crate::metrics::observe_dropped_notifications;
 use crate::nnrf_build::{ConditionEvent, Notification, NotificationEventType, StatusEvent};
 use crate::nnrf_handler::{
@@ -136,7 +137,7 @@ impl<'a> Side<'a> {
     }
 }
 
-/// Whether the profile allows the subscriber's NF type, for the services its
+/// Whether the `allowedXXX` lists of the profile allow the subscriber, for the services its
 /// condition names if it names any.
 pub fn subscriber_may_see(subscription: &SubscriptionData, profile: &Value) -> bool {
     let services = match subscription.subscr_cond {
@@ -147,7 +148,8 @@ pub fn subscriber_may_see(subscription: &SubscriptionData, profile: &Value) -> b
         None => Vec::new(),
     };
     let nf_type = subscription.req_nf_type.as_deref().unwrap_or_default();
-    visible_to(profile, &services, nf_type)
+    let access = Access::new(profile, nf_type, &subscription.consumer);
+    visible_to(profile, &services, &access)
 }
 
 impl<'a> ProfileChange<'a> {
