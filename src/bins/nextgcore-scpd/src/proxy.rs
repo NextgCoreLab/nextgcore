@@ -38,7 +38,7 @@ use nextgcore_sbi::SbiError;
 
 use crate::access_token::consumer_token_serves;
 use crate::cache::BoundedCache;
-use crate::circuit_breaker::CircuitBreaker;
+use crate::circuit_breaker::{Admission, CircuitBreaker};
 use crate::consumer_identity::{identify, Consumer, Policy, Refusal};
 use crate::sbi_path::{
     discovery_cache_key, parse_search_result, rank_nf_service_endpoints, DiscoveryCache,
@@ -405,6 +405,47 @@ fn www_authenticate_is_bearer(response: &SbiResponse) -> bool {
         .get_header(WWW_AUTHENTICATE_HEADER)
         .map(|v| v.to_ascii_lowercase().contains("bearer"))
         .unwrap_or(false)
+}
+
+/// True when a producer's answer says that the producer as a whole takes no more
+/// requests: 503, or 429 with a time to wait (TS 29.500 §6.4.2). Any other error is
+/// the answer to one request and says nothing about the next.
+pub(crate) fn shows_overload(response: &SbiResponse) -> bool {
+    match response.status {
+        503 => true,
+        429 => response.http.get_header("Retry-After").is_some(),
+        _ => false,
+    }
+}
+
+/// A request that a circuit breaker admitted. It ends with [`Self::record`]; when
+/// it is dropped before, as when the consumer goes away, a probe makes room for the
+/// next one.
+struct CircuitPermit {
+    breaker: Arc<Mutex<CircuitBreaker>>,
+    admission: Admission,
+    recorded: bool,
+}
+
+impl CircuitPermit {
+    fn record(mut self, success: bool) {
+        self.recorded = true;
+        self.breaker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .record(self.admission, success);
+    }
+}
+
+impl Drop for CircuitPermit {
+    fn drop(&mut self) {
+        if !self.recorded {
+            self.breaker
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .release(self.admission);
+        }
+    }
 }
 
 /// Parse a `3gpp-Sbi-Max-Forward-Hops` value (TS 29.500 §5.2.3.2.14), e.g.
@@ -1044,24 +1085,16 @@ impl ScpProxy {
         cb
     }
 
-    /// Whether the circuit for `target_key` admits a request. In Open this
-    /// transitions to HalfOpen once the open timeout has elapsed. The breaker
-    /// lock is taken and released here — never held across the forward await.
-    fn circuit_allows(&self, target_key: &str) -> bool {
-        let cb = self.circuit_breaker_for(target_key);
-        let mut guard = cb.lock().unwrap_or_else(|p| p.into_inner());
-        guard.allow_request()
-    }
-
-    /// Record the outcome of a forward against `target_key`'s circuit breaker.
-    fn circuit_record(&self, target_key: &str, success: bool) {
-        let cb = self.circuit_breaker_for(target_key);
-        let mut guard = cb.lock().unwrap_or_else(|p| p.into_inner());
-        if success {
-            guard.record_success();
-        } else {
-            guard.record_failure();
-        }
+    /// Leave to send a request to `target_key`, or `None` when its circuit is open.
+    /// The breaker lock is never held across the forward await.
+    fn circuit_permit(&self, target_key: &str) -> Option<CircuitPermit> {
+        let breaker = self.circuit_breaker_for(target_key);
+        let admission = breaker.lock().unwrap_or_else(|p| p.into_inner()).admit()?;
+        Some(CircuitPermit {
+            breaker,
+            admission,
+            recorded: false,
+        })
     }
 
     /// The SCP's own `Via`/`Server` identity token `SCP-<own-fqdn>`
@@ -1798,13 +1831,12 @@ impl ScpProxy {
             });
         }
 
-        let target_key = target.authority_key();
-        if !self.circuit_allows(&target_key) {
+        let Some(permit) = self.circuit_permit(&target.authority_key()) else {
             return ForwardOutcome::Undeliverable(Undeliverable {
                 target: target.to_uri(),
                 error: None,
             });
-        }
+        };
 
         let mut fwd = SbiRequest::default();
         fwd.header.method = request.header.method.clone();
@@ -1887,7 +1919,7 @@ impl ScpProxy {
             Err(e) => {
                 // scpd-#102: a transport failure (connect refused / timeout) is
                 // a circuit failure.
-                self.circuit_record(&target_key, false);
+                permit.record(false);
                 // scpd-#209: only a provably-undelivered failure may be replayed
                 // on another producer; see `is_provably_undelivered`.
                 return if is_provably_undelivered(&e) {
@@ -1940,9 +1972,7 @@ impl ScpProxy {
         }
 
         // scpd-#102: record the forward outcome against the circuit breaker.
-        // A producer 5xx counts as a failure (the backend is unhealthy); a 4xx
-        // is a client error, so the producer is up and it counts as a success.
-        self.circuit_record(&target_key, upstream.status < 500);
+        permit.record(!shows_overload(&upstream));
 
         // §6.12: learn the producer's Binding for later Routing-Binding
         // stickiness, and still relay the header to the consumer.
@@ -4324,7 +4354,14 @@ mod tests {
         let erroring_hits = Arc::new(AtomicU64::new(0));
         let live_hits = Arc::new(AtomicU64::new(0));
 
-        let erroring = start_counting_500_producer(erroring_listener, erroring_hits.clone()).await;
+        let erroring = start_counting_status_producer(
+            erroring_listener,
+            500,
+            &[],
+            Duration::ZERO,
+            erroring_hits.clone(),
+        )
+        .await;
         let live = start_named_producer(live_listener, "second", live_hits.clone()).await;
         let nrf =
             start_nrf_serving(nrf_listener, uecm_instances(&[erroring_port, live_port])).await;
@@ -4427,7 +4464,14 @@ mod tests {
         let flapping_hits = Arc::new(AtomicU64::new(0));
         let live_hits = Arc::new(AtomicU64::new(0));
 
-        let flapping = start_counting_500_producer(flapping_listener, flapping_hits.clone()).await;
+        let flapping = start_counting_status_producer(
+            flapping_listener,
+            503,
+            &[],
+            Duration::ZERO,
+            flapping_hits.clone(),
+        )
+        .await;
         let live = start_named_producer(live_listener, "sibling", live_hits.clone()).await;
         let nrf =
             start_nrf_serving(nrf_listener, uecm_instances(&[flapping_port, live_port])).await;
@@ -4446,14 +4490,14 @@ mod tests {
 
         let client = fast_client(scp_port);
 
-        // Two 5xx answers trip the first candidate's breaker. Both are relayed —
+        // Two overload answers trip the first candidate's breaker. Both are relayed —
         // a producer that answers is not reselected.
         for _ in 0..2 {
             let response = client
                 .send_request(model_d_uecm_request())
                 .await
                 .expect("roundtrip");
-            assert_eq!(response.status, 500);
+            assert_eq!(response.status, 503);
         }
         assert_eq!(flapping_hits.load(Ordering::SeqCst), 2);
         assert_eq!(live_hits.load(Ordering::SeqCst), 0);
@@ -6642,9 +6686,13 @@ mod tests {
         );
     }
 
-    /// A producer that always answers 500 and counts the requests that reach it.
-    async fn start_counting_500_producer(
+    /// A producer that answers with `status` and these headers, and counts the
+    /// requests that reach it.
+    async fn start_counting_status_producer(
         reservation: nextgcore_sbi::test_support::BoundListener,
+        status: u16,
+        headers: &'static [(&'static str, &'static str)],
+        delay: Duration,
         hits: Arc<AtomicU64>,
     ) -> nextgcore_sbi::server::SbiServer {
         let (listener, addr) = reservation.into_parts();
@@ -6657,10 +6705,12 @@ mod tests {
                 let hits = hits.clone();
                 async move {
                     hits.fetch_add(1, Ordering::SeqCst);
-                    SbiResponse::with_status(500).with_body(
-                        r#"{"status":500,"cause":"INTERNAL"}"#,
-                        "application/problem+json",
-                    )
+                    tokio::time::sleep(delay).await;
+                    let mut response = SbiResponse::with_status(status);
+                    for (name, value) in headers {
+                        response.http.set_header(*name, *value);
+                    }
+                    response
                 }
             })
             .await
@@ -6668,7 +6718,106 @@ mod tests {
         server
     }
 
-    /// scpd-#102: repeated producer 5xx trips the per-endpoint circuit breaker;
+    /// How many of ten requests reach a producer that answers each with `status`,
+    /// behind a breaker that opens at five.
+    async fn reached_of_ten(status: u16, headers: &'static [(&'static str, &'static str)]) -> u64 {
+        let listener = reserve_port();
+        let target = format!("http://127.0.0.1:{}", listener.port());
+        let hits = Arc::new(AtomicU64::new(0));
+        let producer =
+            start_counting_status_producer(listener, status, headers, Duration::ZERO, hits.clone())
+                .await;
+        let proxy = ScpProxy::new(dev_config());
+        for _ in 0..10 {
+            let request = SbiRequest::get("/nudm-sdm/v2/x")
+                .with_header(custom_header::TARGET_APIROOT, target.clone());
+            proxy.handle(request).await;
+        }
+        producer.stop().await.expect("producer stop");
+        hits.load(Ordering::SeqCst)
+    }
+
+    /// #3076: an error that belongs to one request does not block the producer for
+    /// the others. An overload answer does.
+    #[tokio::test]
+    async fn only_an_overloaded_producer_is_blocked_3076() {
+        for status in [429, 500, 501, 504] {
+            assert_eq!(reached_of_ten(status, &[]).await, 10, "{status}");
+        }
+        assert_eq!(reached_of_ten(503, &[]).await, 5);
+        assert_eq!(reached_of_ten(429, &[("Retry-After", "3")]).await, 5);
+    }
+
+    /// #3076: failed connections open the circuit: the SCP no longer dials.
+    #[tokio::test]
+    async fn failed_connections_open_the_circuit_3076() {
+        let listener = reserve_port();
+        let port = listener.port();
+        drop(listener);
+        let proxy = ScpProxy::new(dev_config());
+        for attempt in 1..=6 {
+            let request = SbiRequest::get("/nudm-sdm/v2/x").with_header(
+                custom_header::TARGET_APIROOT,
+                format!("http://127.0.0.1:{port}"),
+            );
+            let status = proxy.handle(request).await.status;
+            assert_eq!(status, if attempt <= 5 { 502 } else { 503 }, "{attempt}");
+        }
+    }
+
+    /// #3076: when the open time ends, one of ten parallel requests is sent.
+    #[tokio::test]
+    async fn one_of_ten_parallel_requests_is_the_probe_3076() {
+        let listener = reserve_port();
+        let target = format!("http://127.0.0.1:{}", listener.port());
+        let hits = Arc::new(AtomicU64::new(0));
+        let slow = Duration::from_millis(300);
+        let producer = start_counting_status_producer(listener, 200, &[], slow, hits.clone()).await;
+        let proxy = Arc::new(ScpProxy::new(dev_config()));
+        let breaker = proxy.circuit_breaker_for(&target);
+        {
+            let mut breaker = breaker.lock().unwrap();
+            for _ in 0..5 {
+                breaker.record(Admission::Normal, false);
+            }
+            breaker.expire_open_window();
+        }
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..10 {
+            let (proxy, target) = (proxy.clone(), target.clone());
+            requests.spawn(async move {
+                let request = SbiRequest::get("/nudm-sdm/v2/x")
+                    .with_header(custom_header::TARGET_APIROOT, target);
+                proxy.handle(request).await.status
+            });
+        }
+        let mut statuses = requests.join_all().await;
+        statuses.sort_unstable();
+        assert_eq!(statuses, [vec![200], vec![503; 9]].concat());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        producer.stop().await.expect("producer stop");
+    }
+
+    /// #3076: a consumer that goes away during its probe does not block the
+    /// producer: the next request is the probe.
+    #[tokio::test]
+    async fn an_abandoned_probe_does_not_block_the_producer_3076() {
+        let proxy = ScpProxy::new(dev_config());
+        let breaker = proxy.circuit_breaker_for("http://udm:80");
+        {
+            let mut breaker = breaker.lock().unwrap();
+            for _ in 0..5 {
+                breaker.record(Admission::Normal, false);
+            }
+            breaker.expire_open_window();
+        }
+        let probe = proxy.circuit_permit("http://udm:80").expect("the probe");
+        assert!(proxy.circuit_permit("http://udm:80").is_none());
+        drop(probe);
+        assert!(proxy.circuit_permit("http://udm:80").is_some());
+    }
+
+    /// scpd-#102: repeated overload answers trip the per-endpoint circuit breaker;
     /// once Open the SCP sheds load with a 503 without contacting the producer,
     /// and after the open timeout admits a single half-open probe.
     ///
@@ -6684,7 +6833,14 @@ mod tests {
         let scp_port = scp_listener.port();
         let hits = Arc::new(AtomicU64::new(0));
 
-        let producer = start_counting_500_producer(producer_listener, hits.clone()).await;
+        let producer = start_counting_status_producer(
+            producer_listener,
+            503,
+            &[("Retry-After", "1")],
+            Duration::ZERO,
+            hits.clone(),
+        )
+        .await;
         let (scp, proxy) = start_scp_with_proxy(
             scp_listener,
             ScpProxyConfig {
@@ -6709,9 +6865,9 @@ mod tests {
             )
         };
 
-        // Two 5xx forwards reach the producer and trip the breaker.
-        assert_eq!(client.send_request(make()).await.unwrap().status, 500);
-        assert_eq!(client.send_request(make()).await.unwrap().status, 500);
+        // Two forwards reach the producer and trip the breaker.
+        assert_eq!(client.send_request(make()).await.unwrap().status, 503);
+        assert_eq!(client.send_request(make()).await.unwrap().status, 503);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(breaker_state(), CircuitState::Open);
 
@@ -6745,7 +6901,8 @@ mod tests {
             .expire_open_window();
         let probe = client.send_request(make()).await.unwrap();
         assert_eq!(
-            probe.status, 500,
+            probe.http.get_header("Retry-After").map(String::as_str),
+            Some("1"),
             "half-open admits a probe to the producer"
         );
         assert_eq!(
