@@ -85,7 +85,7 @@ impl NgapServer {
             let made = match answer.unwrap_or(Err(crate::sbi_path::SbiError::Timeout)) {
                 Ok(id) => Some((id, udm, token)),
                 Err(e) => {
-                    log::warn!("[{supi}] Nudm_SDM_Subscribe failed again: {e}");
+                    log::warn!("Nudm_SDM_Subscribe failed again: {e}");
                     None
                 }
             };

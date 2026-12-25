@@ -743,7 +743,7 @@ pub(crate) fn can_monitor(supi: &str, uri: &str) -> bool {
 }
 
 /// Whether `sub` monitors provisioned data of its UE.
-fn monitors_provisioned_data(sub: &UdmSdmSubscription) -> bool {
+pub(crate) fn monitors_provisioned_data(sub: &UdmSdmSubscription) -> bool {
     sub.monitored_resource_uris
         .iter()
         .filter_map(|uri| data_set_of(&sub.supi, uri))
@@ -1030,10 +1030,7 @@ async fn reconcile_and_tell(supi: &str, generation: u64, made: Option<LegMade>) 
                 }
             },
             (true, None, None) => {
-                log::warn!(
-                    "[{supi}] no advertised SBI address: data changes are not subscribed at the \
-                     UDR"
-                );
+                log::warn!("no advertised SBI address: data changes are not subscribed at the UDR");
                 tell(true);
             }
             (true, Some(_), _) => tell(true),
@@ -2319,14 +2316,68 @@ mod tests {
 
     /// A subscription of `supi` to the changes of `data_set`: the answer.
     async fn subscribe_to(supi: &str, data_set: &str) -> SbiResponse {
+        subscribe_to_all(supi, &[data_set]).await
+    }
+
+    async fn subscribe_to_all(supi: &str, data_sets: &[&str]) -> SbiResponse {
+        let uri = |set: &&str| format!("/nudm-sdm/v2/{supi}/{set}");
+        let monitored: Vec<String> = data_sets.iter().map(uri).collect();
         let mut req = SbiRequest::post(format!("/nudm-sdm/v2/{supi}/sdm-subscriptions"));
         let body = json!({
             "nfInstanceId": "nf-1",
             "callbackReference": "http://127.0.0.1:9/cb",
-            "monitoredResourceUris": [format!("/nudm-sdm/v2/{supi}/{data_set}")],
+            "monitoredResourceUris": monitored,
         });
         req.http.content = Some(body.to_string());
         crate::app::handle_sdm_subscribe(supi, &crate::app::as_test_consumer(&req)).await
+    }
+
+    /// The UDM tells of the UE's contexts itself: such a subscription needs no UDR, also
+    /// when the UDR refuses the one for other data of the subscriber.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_subscription_to_a_ue_context_needs_no_udr_3398() {
+        let (_udr, base, asked) = changing_udr(0, 500).await;
+        let _locks = setup(&base).await;
+        set_notify_base(Some("http://127.0.0.1:9".to_string()));
+        let held = |supi: &str| {
+            let ctx = udm_self();
+            let ctx = ctx.read().expect("ctx");
+            ctx.sdm_subscriptions_for_supi(supi).len()
+        };
+        let contexts = ["ue-context-in-amf-data", "ue-context-in-smf-data"];
+        for (n, data_set) in contexts.into_iter().enumerate() {
+            let supi = format!("imsi-00101000033980{n}");
+            assert_eq!(
+                subscribe_to(&supi, data_set).await.status,
+                201,
+                "{data_set}"
+            );
+            wait_idle().await;
+            assert_eq!(held(&supi), 1, "{data_set}");
+            assert_eq!(asked.load(Ordering::SeqCst), 0, "{data_set}: not asked");
+        }
+        // With am-data it does need it, and what the subscriber has already stays.
+        let supi = "imsi-001010000339809";
+        assert_eq!(subscribe_to(supi, contexts[0]).await.status, 201);
+        let resp = subscribe_to_all(supi, &["ue-context-in-amf-data", "am-data"]).await;
+        assert_eq!(resp.status, 503);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(held(supi), 1);
+        // Nor does it matter that another subscription of the subscriber has no UDR yet.
+        let ctx = udm_self();
+        let stored = ctx.read().expect("ctx").sdm_subscriptions_for_supi(supi);
+        let mut waiting = stored[0].clone();
+        waiting.id = "sub-3398-waiting".to_string();
+        waiting.monitored_resource_uris = vec![format!("/nudm-sdm/v2/{supi}/am-data")];
+        ctx.read().expect("ctx").sdm_subscription_insert(waiting);
+        assert_eq!(subscribe_to(supi, contexts[1]).await.status, 201);
+        assert_eq!(held(supi), 3);
+        ctx.read()
+            .expect("ctx")
+            .sdm_subscription_remove("sub-3398-waiting");
+        wait_idle().await;
+        clear_legs();
     }
 
     /// The consumer reads the data after its 201, and what changes later is notified. So

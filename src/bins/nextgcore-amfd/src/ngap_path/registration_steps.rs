@@ -629,7 +629,7 @@ async fn make_completion_calls(
             });
         }
         // The UE is served with the data that was read ([`super::sdm_subscription`]).
-        Err(e) => log::warn!("[{supi}] registered without Nudm_SDM_Subscribe, which failed: {e}"),
+        Err(e) => log::warn!("registration goes on without Nudm_SDM_Subscribe: {e}"),
     }
 
     with_priority(
