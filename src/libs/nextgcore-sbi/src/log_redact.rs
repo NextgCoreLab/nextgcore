@@ -1,4 +1,5 @@
-//! Redaction of callback URIs before they reach a log line (#940 review).
+//! Redaction of URIs before they reach a log line: callback tokens (#940 review)
+//! and the identities of subscribers (#3168). [`redact_uri`] does both.
 //!
 //! Some callback URIs carry a bearer secret in their path: the AMF's NF status
 //! notification URI (`.../nf-status-notify/{token}`, #940), its UECM
@@ -75,30 +76,203 @@ pub const CALLBACK_TOKEN_SEGMENTS: [&str; 31] = [
 /// What a redacted segment is replaced with.
 pub const REDACTED: &str = "<redacted>";
 
-/// `uri` (an absolute URI or a path) with the segment after each
-/// [`CALLBACK_TOKEN_SEGMENTS`] entry replaced by [`REDACTED`]. Everything else,
-/// the query included, is kept.
-pub fn redact_callback_tokens(uri: &str) -> String {
+/// How the identity of a subscriber or a device starts (TS 29.571: `Supi`,
+/// `Gpsi`, `SupiOrSuci`, `Pei`; TS 29.518: a 5G-GUTI as `ueContextId`). `mac-`
+/// and `eui-` are in [`HEX_IDENTITY_PREFIXES`].
+const IDENTITY_PREFIXES: [&str; 10] = [
+    "imsi-", "nai-", "gci-", "gli-", "msisdn-", "extid-", "imei-", "imeisv-", "suci-", "5g-guti-",
+];
+
+/// PEI forms made of hexadecimal pairs (`mac-00-00-5E-00-53-00`), matched with
+/// the first pair, so that a name such as `mac-address` is no identity.
+const HEX_IDENTITY_PREFIXES: [&str; 2] = ["mac-", "eui-"];
+
+/// Services whose first segment after the version is the identity of a UE
+/// (TS 29.503, TS 29.509, TS 29.518). The patterns of TS 29.571 allow any other
+/// string too, so the segment is hidden whatever its form.
+const UE_FIRST_SERVICES: [&str; 12] = [
+    "nudm-sdm",
+    "nudm-uecm",
+    "nudm-ueau",
+    "nudm-ee",
+    "nudm-pp",
+    "nudm-mt",
+    "nudm-ssau",
+    "nudm-niddau",
+    "nudm-rsds",
+    "namf-loc",
+    "nausf-sorprotection",
+    "nausf-upuprotection",
+];
+
+/// Collections whose members are named by the identity of a UE (TS 29.518
+/// `ue-contexts`; TS 29.505 `subscription-data`; TS 29.519 `exposure-data` and
+/// `policy-data/ues`).
+const UE_COLLECTIONS: [&str; 4] = ["ue-contexts", "subscription-data", "exposure-data", "ues"];
+
+/// Resources that stand where another resource of the same service has the
+/// identity.
+const RESOURCES_BESIDE_A_UE: [&str; 8] = [
+    "shared-data",
+    "shared-data-subscriptions",
+    "group-data",
+    "multiple-identifiers",
+    "restore-pcscf",
+    "5g-vn-groups",
+    "mbs-group-membership",
+    "subs-to-notify",
+];
+
+/// Query parameters whose value names a UE whatever its form: its identity, or
+/// its address (TS 29.510, TS 29.519, TS 29.521). In lower case.
+const UE_QUERY_KEYS: [&str; 14] = [
+    "supi",
+    "supis",
+    "suci",
+    "gpsi",
+    "gpsis",
+    "pei",
+    "ue-id",
+    "ueid",
+    "tgt-ue",
+    "ipv4addr",
+    "ipv6prefix",
+    "macaddr48",
+    "ue-ipv4-address",
+    "ue-ipv6-prefix",
+];
+
+/// `text` with every valid `%XX` decoded, in lower case.
+fn decoded_lowercase(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let hex = |at: usize| {
+        bytes
+            .get(at)
+            .and_then(|b| char::from(*b).to_digit(16))
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        match (byte, hex(at + 1), hex(at + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push(high * 16 + low);
+                at += 3;
+            }
+            _ => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_ascii_lowercase()
+}
+
+/// Whether `text` (decoded, in lower case) has an identity in one of its known
+/// forms, at the start of a word.
+fn has_identity(text: &str) -> bool {
+    let at_word_start = |prefix: &str, rest_ok: fn(&[u8]) -> bool| {
+        text.match_indices(prefix).any(|(at, _)| {
+            !text[..at].ends_with(|c: char| c.is_ascii_alphanumeric())
+                && rest_ok(&text.as_bytes()[at + prefix.len()..])
+        })
+    };
+    IDENTITY_PREFIXES.iter().any(|p| at_word_start(p, |_| true))
+        || HEX_IDENTITY_PREFIXES.iter().any(|p| {
+            at_word_start(p, |rest| {
+                matches!(rest, [a, b, b'-', ..] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit())
+            })
+        })
+}
+
+/// What the next segment of a path is, from the segments before it.
+#[derive(Clone, Copy, PartialEq)]
+enum Next {
+    Plain,
+    /// A callback token.
+    Token,
+    /// The version of a service in [`UE_FIRST_SERVICES`].
+    Version,
+    /// The identity of a UE, or a resource beside it.
+    Ue,
+}
+
+/// `uri` (an absolute URI, a path, or a text with one in it) as a log line may
+/// show it. [`REDACTED`] replaces
+/// - the segment after each of [`CALLBACK_TOKEN_SEGMENTS`],
+/// - a segment or query value with a SUPI, SUCI, GPSI, PEI or 5G-GUTI in it,
+///   percent-encoded or not, and
+/// - the segment or query value where a service carries the identity of a UE,
+///   whatever its form.
+///
+/// The service, the resource names and the rest of the query stay readable.
+pub fn redact_uri(uri: &str) -> String {
     let (path, query) = match uri.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (uri, None),
     };
     let mut out: Vec<&str> = Vec::new();
-    let mut redact_next = false;
+    let mut next = Next::Plain;
     for segment in path.split('/') {
-        if redact_next && !segment.is_empty() {
-            out.push(REDACTED);
-        } else {
+        if segment.is_empty() {
+            // `//` does not move the identity or the token to another place.
             out.push(segment);
+            continue;
         }
-        redact_next = CALLBACK_TOKEN_SEGMENTS.contains(&segment);
+        let name = decoded_lowercase(segment);
+        let name = name.as_str();
+        let is_version = name
+            .strip_prefix('v')
+            .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()));
+        if next == Next::Version && is_version {
+            out.push(segment);
+            next = Next::Ue;
+            continue;
+        }
+        let is_token_segment = CALLBACK_TOKEN_SEGMENTS.contains(&name);
+        let hidden = match next {
+            Next::Token => true,
+            Next::Version | Next::Ue => !is_token_segment && !RESOURCES_BESIDE_A_UE.contains(&name),
+            Next::Plain => false,
+        } || has_identity(name);
+        out.push(if hidden { REDACTED } else { segment });
+        next = if is_token_segment {
+            Next::Token
+        } else if hidden {
+            Next::Plain
+        } else if UE_FIRST_SERVICES.contains(&name) {
+            Next::Version
+        } else if UE_COLLECTIONS.contains(&name) {
+            Next::Ue
+        } else {
+            Next::Plain
+        };
     }
     let mut redacted = out.join("/");
-    if let Some(q) = query {
-        redacted.push('?');
-        redacted.push_str(q);
+    if let Some(query) = query {
+        for (i, pair) in query.split('&').enumerate() {
+            redacted.push(if i == 0 { '?' } else { '&' });
+            match pair.split_once('=') {
+                Some((key, value))
+                    if UE_QUERY_KEYS.contains(&decoded_lowercase(key).as_str())
+                        || has_identity(&decoded_lowercase(value)) =>
+                {
+                    redacted.push_str(key);
+                    redacted.push('=');
+                    redacted.push_str(REDACTED);
+                }
+                None if has_identity(&decoded_lowercase(pair)) => redacted.push_str(REDACTED),
+                _ => redacted.push_str(pair),
+            }
+        }
     }
     redacted
+}
+
+/// [`redact_uri`], under the name the NFs call it by. It hid callback tokens
+/// only before #3168; the lines that use it hide the identities too.
+pub fn redact_callback_tokens(uri: &str) -> String {
+    redact_uri(uri)
 }
 
 /// A subscriber-supplied callback URI as it may be logged by the NF that calls
@@ -158,7 +332,7 @@ pub fn redact_callback_uri(uri: &str) -> String {
     } else {
         REDACTED
     };
-    let known = redact_callback_tokens(path);
+    let known = redact_uri(path);
     let mut segments: Vec<&str> = known.split('/').collect();
     if let Some(last) = segments.iter().rposition(|s| !s.is_empty()) {
         segments[last] = REDACTED;
@@ -253,6 +427,114 @@ impl std::fmt::Display for SendFailure {
 mod tests {
     use super::*;
 
+    /// #3168: a table of paths and queries, what is hidden and what stays.
+    #[test]
+    fn identities_are_hidden_and_names_are_kept_3168() {
+        for (uri, want) in [
+            // The forms of TS 29.571, in any service.
+            ("/x/v1/imsi-001010000003168/r", "/x/v1/<redacted>/r"),
+            ("/x/v1/nai-user@example.com", "/x/v1/<redacted>"),
+            ("/x/v1/gci-3168@realm", "/x/v1/<redacted>"),
+            ("/x/v1/gli-3168@realm", "/x/v1/<redacted>"),
+            ("/x/v1/msisdn-491710003168", "/x/v1/<redacted>"),
+            ("/x/v1/extid-3168@af.example", "/x/v1/<redacted>"),
+            ("/x/v1/imei-490154203237518", "/x/v1/<redacted>"),
+            ("/x/v1/imeisv-4901542032375181", "/x/v1/<redacted>"),
+            ("/x/v1/mac-00-00-5E-00-53-00", "/x/v1/<redacted>"),
+            ("/x/v1/eui-00-00-5E-EF-10-00-00-00", "/x/v1/<redacted>"),
+            ("/x/v1/suci-0-001-01-0-0-0-0000003168", "/x/v1/<redacted>"),
+            ("/x/v1/5g-guti-00101020040c0003168", "/x/v1/<redacted>"),
+            // Encoded, in another case, inside a segment.
+            ("/x/v1/imsi%2D001010000003168/r", "/x/v1/<redacted>/r"),
+            ("/x/v1/%69msi-001010000003168", "/x/v1/<redacted>"),
+            ("/x/v1/IMSI-001010000003168", "/x/v1/<redacted>"),
+            ("/x/v1/sdm-imsi-001010000003168", "/x/v1/<redacted>"),
+            // Where a service has the identity, any form is hidden.
+            (
+                "/nudm-sdm/v2/001010000003168/am-data",
+                "/nudm-sdm/v2/<redacted>/am-data",
+            ),
+            (
+                "/nudm-sdm/v2//3168/am-data",
+                "/nudm-sdm/v2//<redacted>/am-data",
+            ),
+            ("/nudm-sdm/3168", "/nudm-sdm/<redacted>"),
+            (
+                "http://udm:7777/prefix/nudm-uecm/v1/3168/registrations/amf-3gpp-access",
+                "http://udm:7777/prefix/nudm-uecm/v1/<redacted>/registrations/amf-3gpp-access",
+            ),
+            (
+                "/namf-comm/v1/ue-contexts/3168/n1-n2-messages",
+                "/namf-comm/v1/ue-contexts/<redacted>/n1-n2-messages",
+            ),
+            (
+                "/namf-loc/v1/3168/provide-pos-info",
+                "/namf-loc/v1/<redacted>/provide-pos-info",
+            ),
+            (
+                "/nudr-dr/v2/subscription-data/3168/context-data/pei-info",
+                "/nudr-dr/v2/subscription-data/<redacted>/context-data/pei-info",
+            ),
+            (
+                "/nudr-dr/v2/policy-data/ues/3168/sm-data",
+                "/nudr-dr/v2/policy-data/ues/<redacted>/sm-data",
+            ),
+            (
+                "/nausf-sorprotection/v1/3168/ue-sor",
+                "/nausf-sorprotection/v1/<redacted>/ue-sor",
+            ),
+            // The query: by name, by form, encoded, inside JSON.
+            (
+                "/nudm-sdm/v2/shared-data?supi=3168&dnn=internet",
+                "/nudm-sdm/v2/shared-data?supi=<redacted>&dnn=internet",
+            ),
+            (
+                "/nnrf-disc/v1/nf-instances?target-nf-type=UDM&supi=imsi-3168",
+                "/nnrf-disc/v1/nf-instances?target-nf-type=UDM&supi=<redacted>",
+            ),
+            (
+                "/x/v1/r?who=%7B%22supi%22%3A%22imsi-3168%22%7D&a=b",
+                "/x/v1/r?who=<redacted>&a=b",
+            ),
+            ("/x/v1/r?imsi-3168", "/x/v1/r?<redacted>"),
+            (
+                "/nbsf-management/v1/pcfBindings?ipv4Addr=10.45.3.168",
+                "/nbsf-management/v1/pcfBindings?ipv4Addr=<redacted>",
+            ),
+            // An identity and a token in one path; a text around a URI.
+            (
+                "/namf-callback/v1/imsi-3168/5/sm-context-status/f00d",
+                "/namf-callback/v1/<redacted>/5/sm-context-status/<redacted>",
+            ),
+            (
+                "POST http://h:1/nudm-ee/v1/msisdn-3168/ee-subscriptions failed: refused",
+                "POST http://h:1/nudm-ee/v1/<redacted>/ee-subscriptions failed: refused",
+            ),
+        ] {
+            assert_eq!(redact_uri(uri), want, "{uri}");
+            assert_eq!(redact_callback_tokens(uri), want, "{uri}");
+        }
+        for kept in [
+            "",
+            "/",
+            "/nudm-sdm/v2",
+            "/nudm-sdm/v2/shared-data/abc",
+            "/nudm-sdm/v2/shared-data-subscriptions/7",
+            "/nudm-sdm/v2/group-data/group-identifiers?ext-group-id=g",
+            "/nudm-uecm/v1/restore-pcscf",
+            "/nudm-pp/v1/5g-vn-groups/g",
+            "/nudr-dr/v2/subscription-data/subs-to-notify/7",
+            "/nudr-dr/v2/exposure-data/subs-to-notify/7",
+            "/namf-comm/v1/subscriptions/7",
+            "/nnrf-nfm/v1/nf-instances/6b1d7e3c-0000-4000-8000-000000003168",
+            "/x/v1/mac-address/eui-list/simsi-1",
+            "/x/v1/100%/%zz?a=%&b",
+            "/nsmf-pdusession/v1/sm-contexts/1/modify",
+        ] {
+            assert_eq!(redact_uri(kept), kept);
+        }
+    }
+
     /// nextgcore#1440: udmd's subsChangeNotifyUri token.
     #[test]
     fn the_udm_subscription_change_token_is_redacted() {
@@ -287,7 +569,7 @@ mod tests {
             redact_callback_tokens(
                 "http://amf:7777/namf-callback/v1/imsi-001/dereg-notify/feed?x=1"
             ),
-            "http://amf:7777/namf-callback/v1/imsi-001/dereg-notify/<redacted>?x=1"
+            "http://amf:7777/namf-callback/v1/<redacted>/dereg-notify/<redacted>?x=1"
         );
         // nextgsim#466: the NWDAF's AMF location-report callback.
         assert_eq!(

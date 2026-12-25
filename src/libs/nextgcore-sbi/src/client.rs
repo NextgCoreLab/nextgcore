@@ -1064,7 +1064,7 @@ impl SbiClient {
                     "{} {}: {} invalid_token again within the refusal backoff for {} \
                      scope '{scope}'; not resending",
                     resend.header.method,
-                    crate::log_redact::redact_callback_tokens(&resend.header.uri),
+                    crate::log_redact::redact_uri(&resend.header.uri),
                     response.status,
                     target.to_str()
                 );
@@ -1075,7 +1075,7 @@ impl SbiClient {
             "{} {}: the producer refused our access token ({} invalid_token); evicting \
              the cached {} token for scope '{scope}' and resending once with a fresh one",
             resend.header.method,
-            crate::log_redact::redact_callback_tokens(&resend.header.uri),
+            crate::log_redact::redact_uri(&resend.header.uri),
             response.status,
             target.to_str()
         );
@@ -1544,8 +1544,8 @@ impl SbiClient {
                                 "OAuth2 token acquisition failed; refusing to send {} {} \
                                  unauthenticated: {}",
                                 request.header.method,
-                                crate::log_redact::redact_callback_tokens(&request.header.uri),
-                                crate::log_redact::redact_callback_tokens(&e.to_string())
+                                crate::log_redact::redact_uri(&request.header.uri),
+                                crate::log_redact::redact_uri(&e.to_string())
                             );
                             return Err(SbiError::AuthenticationFailed(format!(
                                 "could not obtain an access token for scope '{scope}': {e}"

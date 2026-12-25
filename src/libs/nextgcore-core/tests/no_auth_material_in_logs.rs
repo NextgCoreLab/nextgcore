@@ -1286,6 +1286,53 @@ fn no_log_macro_prints_a_callback_uri_whole() {
     );
 }
 
+/// A path of the SBI names the UE it is about (`/nudm-sdm/v2/{supi}/am-data`), so
+/// the transport files of the SBI library, which run in every NF, log a request
+/// URI through `log_redact` only (#3168). The service name alone may be logged.
+#[test]
+fn the_sbi_transport_logs_no_request_uri_whole_3168() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nextgcore-sbi/src");
+    for name in ["client.rs", "server.rs", "http3.rs"] {
+        let full = fs::read_to_string(src.join(name)).expect("a transport file");
+        let text = blank_comments(&production(&full));
+        let problems = whole_request_uris(&text);
+        assert!(problems.is_empty(), "{name}: {problems:#?}");
+    }
+    for (body, flagged) in [
+        ("log::warn!(\"on {uri}: {e}\")", true),
+        ("log::warn!(\"{} {}\", method, parts.uri)", true),
+        ("log::info!(\"{}\", parts.uri.path())", true),
+        ("log::debug!(\"{path} refused\")", true),
+        (
+            "log::warn!(\"{}\", crate::log_redact::redact_uri(&uri))",
+            false,
+        ),
+        (
+            "log::warn!(\"{}\", nextgcore_metrics::nf::sbi_service(&uri))",
+            false,
+        ),
+        ("log::warn!(\"{logged_uri}: {e}\")", false),
+    ] {
+        assert_eq!(!whole_request_uris(body).is_empty(), flagged, "{body}");
+    }
+}
+
+/// The request URIs and paths that the log macros of `text` print whole.
+fn whole_request_uris(text: &str) -> Vec<String> {
+    const REQUEST_URIS: [&str; 5] = ["uri", "path", "parts.uri", "parts.uri.path", "req.uri"];
+    let mut problems = Vec::new();
+    for mac in MACROS {
+        for (start, _) in text.match_indices(mac) {
+            let body = macro_body(text, start + mac.len()).replace("sbi_service(&uri)", "");
+            for hit in unredacted_callback_uris_with(&body, &REQUEST_URIS) {
+                let line = text[..start].matches('\n').count() + 1;
+                problems.push(format!("line {line}: {mac} logs {hit} whole"));
+            }
+        }
+    }
+    problems
+}
+
 /// Whether the code just before a `format!(` makes its string an error value
 /// (#2575): `Err(format!(..))`, `.map_err(|e| format!(..))` or
 /// `.ok_or_else(|| format!(..))`, a closure body in braces included. Such a
