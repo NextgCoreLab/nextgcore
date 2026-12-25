@@ -82,6 +82,7 @@ pub mod types; // Event-driven pub-sub (B6.1)
 pub mod uri_encode; // Percent-encoding for URI queries and form bodies (issue #101)
 
 pub mod client;
+pub mod client_cache; // at most so many clients, the least used one dropped (#2921)
 mod conn_end; // how an HTTP/2 connection's end is logged (#1338)
 pub mod conn_limits; // time-outs and connection limits of the SBI listener (#2911)
 pub mod server;
