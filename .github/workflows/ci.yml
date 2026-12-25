@@ -16,6 +16,11 @@ on:
   # covered. See specs/cross-repo-e2e-gating.md (#349).
   schedule:
     - cron: "0 4 * * *"
+    # LIGHT-CI: for the time of many merges a day, a pull request and a push run only Check,
+    # Clippy, Format and Test (and the deployment jobs when their files change). This run has every other
+    # job that needs no Docker image. Reverting the commit that added this line brings
+    # them back to every pull request.
+    - cron: "30 1,7,10,13,16,19,22 * * *"
   workflow_dispatch:
     inputs:
       nextgsim_ref:
@@ -53,6 +58,27 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  changes:
+    # LIGHT-CI: whether a pull request changes a file that the deployment jobs read. They run
+    # unless the answer is `false`, so also when this job fails.
+    name: Changed files
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      deploy: ${{ steps.files.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge commit and its parents.
+          fetch-depth: 2
+      - id: files
+        run: |
+          set -euo pipefail
+          files="$(git diff --name-only HEAD^1 HEAD)"
+          deploy=false
+          if grep -qE '^(\.github|configs|deploy|docker|k8s)/' <<<"$files"; then deploy=true; fi
+          echo "deploy=$deploy" | tee -a "$GITHUB_OUTPUT"
+
   check:
     name: Check
     runs-on: ubuntu-latest
@@ -438,7 +464,8 @@ jobs:
     # at the first red run, which is the one to read.
     runs-on: ubuntu-latest
     needs: test
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # LIGHT-CI, was: if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '0 4 * * *' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 150
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -512,6 +539,7 @@ jobs:
 
   research-features:
     name: 6G / research features
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     # No other job enables the cargo features that gate the 6G and research
     # code, so the default test and clippy runs never see it. The Check job's
     # `--all-features` build only compiles it and does not deny warnings. That
@@ -604,7 +632,8 @@ jobs:
           --features demo-d440a-ai-paging,demo-d440c-nwdaf-paging
           --test demo_config
       - name: cargo test (per crate and feature)
-        if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        # LIGHT-CI, was: if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event.schedule == '0 4 * * *' || github.event_name == 'workflow_dispatch' }}
         run: |
           set -eu
           cd src
@@ -644,6 +673,7 @@ jobs:
 
   rustdoc:
     name: Rustdoc
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     # #2448: nothing ran rustdoc, and 31 of the 53 crates had stopped
     # documenting (212 errors): links from public docs to private items,
     # intra-doc links to names not in scope, spec-quote brackets such as `[45]`
@@ -677,6 +707,7 @@ jobs:
     # #2168: the book is built from docs-book/ at publish time (pages.yml), so a
     # PR that breaks it is caught here, with the same pinned mdBook.
     name: Book
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -700,6 +731,8 @@ jobs:
     # 0, so it cannot catch the chart's refusal of amf.replicas > 1. The render
     # is checked with `helm template`, both ways.
     name: Helm chart
+    needs: changes # LIGHT-CI
+    if: ${{ !cancelled() && github.event_name != 'push' && (github.event_name != 'pull_request' || needs.changes.outputs.deploy != 'false') }} # LIGHT-CI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -853,6 +886,7 @@ jobs:
     # rule or dashboard queries must appear in an NF's exposition code, and the
     # rule and scrape files must pass promtool.
     name: Observability series
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -892,6 +926,7 @@ jobs:
     # `excluded` list, with a reason) fails here, on the PR that adds it, rather
     # than shipping a release without it.
     name: Release image list
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -920,6 +955,8 @@ jobs:
     # Two checkouts side by side: the 5g profile renders ../nextgsim/k8s and the
     # epc profile nextgsim/config, as deploy-eks.sh expects the repos laid out.
     name: Manifests render
+    needs: changes # LIGHT-CI
+    if: ${{ !cancelled() && github.event_name != 'push' && (github.event_name != 'pull_request' || needs.changes.outputs.deploy != 'false') }} # LIGHT-CI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1501,6 +1538,7 @@ jobs:
 
   fuzz-build:
     name: Fuzz targets build
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     # #587: `src/fuzz` is its own workspace (the cargo-fuzz layout), so neither
     # `cargo check --workspace` nor `cargo fmt --all` above reaches it, and it had
     # stopped compiling unnoticed. This keeps every target (NGAP/S1AP/NRPPa/LPP
@@ -1540,7 +1578,8 @@ jobs:
     # (netns, veth, netem) and a TUN for the data plane, hence sudo.
     runs-on: ubuntu-latest
     needs: check
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # LIGHT-CI, was: if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '0 4 * * *' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1580,7 +1619,8 @@ jobs:
     # docker/iupf-delay-e2e/run.sh's header.
     runs-on: ubuntu-latest
     needs: check
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # LIGHT-CI, was: if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '0 4 * * *' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 60
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-iupf-delay
@@ -1644,7 +1684,8 @@ jobs:
     # Nightly OR on demand. A disjunction, not a replacement: the dispatch path
     # is unchanged. Both E2E jobs declare `needs: docker-build`, so gating this
     # one job gates all three. See specs/cross-repo-e2e-gating.md (#349).
-    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    # LIGHT-CI, was: if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event.schedule == '0 4 * * *' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     # About twice the slowest healthy run (61 min): with swap headroom a
     # memory squeeze slows the build instead of killing it, and this turns a
@@ -3457,7 +3498,8 @@ jobs:
     # the netem leg.
     runs-on: ubuntu-latest
     needs: check
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # LIGHT-CI, was: if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '0 4 * * *' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -3505,7 +3547,8 @@ jobs:
     name: Demo d441e-model-retrain (MTLF/AnLF provisioning and retrain)
     runs-on: ubuntu-latest
     needs: check
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # LIGHT-CI, was: if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '0 4 * * *' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 120
     env:
       D441E_NWDAF_IMAGE: nextgcore-demo/nwdaf-d441e:ci
