@@ -780,6 +780,7 @@ pub async fn run() -> Result<()> {
     match sbi_path::pcf_self_info_for(&sbi, sbi_fqdn.clone(), nf_instance_id.clone()) {
         Some(info) => {
             sbi_path::pcf_self_info_set(info);
+            crate::bsf_bindings::queue_restored();
         }
         None => log::error!(
             "SBI binds the wildcard {} with nothing to advertise: no callback URI, \
@@ -3651,6 +3652,10 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
             if let Some(ref ip) = ipv4_address {
                 sess.set_ipv4addr(ip);
             }
+            sess.pdu_session_type = policy_data
+                .get("pduSessionType")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
             // #1527: TS 29.512 SmPolicyContextData.ipDomain (NOTE 11), what tells
             // sessions sharing a private IPv4 apart in a P-CSCF restoration.
             sess.ip_domain = policy_data
@@ -3770,8 +3775,8 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
 
             // Register the PCF↔PDU-session binding with the BSF so an AF can
             // discover the serving PCF (TS 23.503 §6.1.1.2, TS 29.521). Best
-            // effort: no-op when no BSF/NRF is reachable.
-            sbi_path::pcf_sess_register_bsf_binding(sess.id);
+            // effort: tried again until the BSF has it, while the session lives (#2870).
+            crate::bsf_bindings::request(sess.id);
             if udr_dnn_data.is_some() {
                 log::info!(
                     "UDR SmPolicyData retrieved over Nudr_DataRepository for SUPI {supi} dnn={dnn}"
@@ -3814,6 +3819,7 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
             // silently reverted this subscriber's charging mode.
             let mut decision = decision;
             sbi_path::apply_policy_dnn_charging(&mut decision.chg_decs, udr_dnn_data.as_ref());
+            npcf_handler::add_mac_trigger(&mut decision.triggers, &sess);
             if let Ok(ctx) = pcf_self().read() {
                 ctx.sess_modify(sess.id, |stored| {
                     stored.policy_dnn_data = udr_dnn_data.clone();
@@ -4592,45 +4598,41 @@ pub async fn handle_sm_policy_update_notify(
             // change has to reach it (Nbsf_Management_Update) or an AF-influenced
             // lookup resolves a binding that no longer matches the session. Only
             // register/deregister existed before #89.
-            let new_ipv4 = update_data
-                .get("ipv4Address")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty());
-            let new_ipv6 = update_data
-                .get("ipv6AddressPrefix")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty());
-            let ipv4_changed =
-                new_ipv4.is_some_and(|ip| sess.ipv4addr_string.as_deref() != Some(ip));
-            let ipv6_changed =
-                new_ipv6.is_some_and(|p| sess.ipv6prefix_string.as_deref() != Some(p));
-            // #1527: SmPolicyUpdateContextData.ipDomain (TS 29.512 §4.2.4.1).
-            let new_domain = update_data
-                .get("ipDomain")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .filter(|d| sess.ip_domain.as_deref() != Some(*d));
-            if let Some(domain) = new_domain {
-                if let Ok(context) = ctx.read() {
-                    context.sess_modify(sess.id, |s| s.ip_domain = Some(domain.to_string()));
-                }
-            }
-            if ipv4_changed || ipv6_changed {
-                if let Ok(context) = ctx.read() {
-                    context.sess_modify(sess.id, |latest| {
-                        if let Some(ip) = new_ipv4.filter(|_| ipv4_changed) {
-                            latest.set_ipv4addr(ip);
-                        }
-                        if let Some(prefix) = new_ipv6.filter(|_| ipv6_changed) {
-                            latest.set_ipv6prefix(prefix);
-                        }
-                    });
-                }
-                log::info!(
-                    "SM Policy Update: UE address changed (ipv4={new_ipv4:?}, ipv6={new_ipv6:?}); \
-                     updating the BSF binding"
-                );
-                sbi_path::pcf_sess_update_bsf_binding(sess.id);
+            let text = |key: &str| {
+                update_data
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            };
+            let changed = ctx.read().ok().and_then(|context| {
+                context.sess_modify(sess.id, |latest| {
+                    let before = crate::bsf_bindings::UeAddresses::of(latest);
+                    // A released address the session has replaced already is not its own.
+                    let held = latest.ipv4addr_string.as_deref();
+                    if text("relIpv4Address").is_some_and(|ip| held == Some(ip)) {
+                        latest.clear_ipv4addr();
+                    }
+                    let held = latest.ipv6prefix_string.as_deref();
+                    if text("relIpv6AddressPrefix").is_some_and(|p| held == Some(p)) {
+                        latest.clear_ipv6prefix();
+                    }
+                    if let Some(ip) = text("ipv4Address") {
+                        latest.set_ipv4addr(ip);
+                    }
+                    if let Some(prefix) = text("ipv6AddressPrefix") {
+                        latest.set_ipv6prefix(prefix);
+                    }
+                    // #1527: SmPolicyUpdateContextData.ipDomain (TS 29.512 §4.2.4.1).
+                    if let Some(domain) = text("ipDomain") {
+                        latest.ip_domain = Some(domain.to_string());
+                    }
+                    latest.ue_mac_changed(text("ueMac"), text("relUeMac"));
+                    before != crate::bsf_bindings::UeAddresses::of(latest)
+                })
+            });
+            if changed == Some(true) {
+                log::info!("SM Policy Update: UE address changed; updating the BSF binding");
+                crate::bsf_bindings::request(sess.id);
             }
 
             // TS 29.523 `AC_TY_CH`: SmPolicyUpdateContextData carries `accessType`,
@@ -5269,9 +5271,7 @@ fn validate_asc_req_data(asc: &AscReqData) -> Result<UeAddress, Box<SbiResponse>
 /// used to bind to whichever session the one-slot IPv4 index held. `gpsi` is not
 /// a session attribute this PCF holds, so it is not compared.
 ///
-/// `ueMac` is validated as a UE-address form but cannot resolve anything here:
-/// binding by MAC needs a session attribute this PCF never receives, so it fails
-/// the binding rather than being bound to a guess.
+/// `ueMac` binds the Ethernet session whose SMF reported that address (#2869).
 ///
 /// `Err` is the binding failure, answered by [`pdu_session_not_available`], or a
 /// 400 for a malformed `sliceInfo`.
@@ -5301,10 +5301,7 @@ fn bind_af_session(
             .parse::<std::net::Ipv6Addr>()
             .ok()
             .map(|ip| BindingAddress::V6(ip.octets())),
-        UeAddress::Mac(mac) => {
-            log::warn!("AF request bound by ueMac={mac}: no MAC-keyed session exists in this PCF");
-            None
-        }
+        UeAddress::Mac(mac) => crate::context::normalize_mac(mac).map(BindingAddress::Mac),
     };
     let Some(binding) = binding else {
         return Err(Box::new(pdu_session_not_available(&format!(
@@ -6032,10 +6029,12 @@ fn parse_binding_snssai(v: Option<&serde_json::Value>) -> Result<Option<SNssai>,
 }
 
 /// #1583: the UE address a session binding is keyed by.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum BindingAddress {
     V4(u32),
     V6([u8; 16]),
+    /// As [`crate::context::normalize_mac`] writes it.
+    Mac(String),
     /// None given (P-CSCF restoration by `supi` + `dnn`).
     None,
 }
@@ -6088,11 +6087,12 @@ fn binding_candidates(
         None => None,
     };
     let mut candidates = context.sess_find_all(|sess| {
-        let address_matches = match keys.address {
-            BindingAddress::V4(ip) => sess.ipv4addr_string.is_some() && sess.ipv4addr == ip,
+        let address_matches = match &keys.address {
+            BindingAddress::V4(ip) => sess.ipv4addr_string.is_some() && sess.ipv4addr == *ip,
             BindingAddress::V6(ip) => sess.ipv6prefix.is_some_and(|(len, prefix)| {
-                crate::context::ipv6_prefix_contains(&prefix, len, &ip)
+                crate::context::ipv6_prefix_contains(&prefix, len, ip)
             }),
+            BindingAddress::Mac(mac) => sess.ue_macs.contains(mac),
             BindingAddress::None => true,
         };
         address_matches
@@ -6114,7 +6114,7 @@ fn binding_candidates(
             found - candidates.len()
         );
     }
-    if let (BindingAddress::V4(_), Some(domain)) = (keys.address, keys.ip_domain) {
+    if let (BindingAddress::V4(_), Some(domain)) = (&keys.address, keys.ip_domain) {
         if candidates
             .iter()
             .any(|s| s.ip_domain.as_deref() == Some(domain))
@@ -11658,8 +11658,8 @@ mod tests {
         for address in [
             ("ueIpv4", "10.99.99.99"),
             ("ueIpv6", "2001:db8:dead::1"),
-            // ueMac is a valid oneOf member but nothing here can bind by MAC.
-            ("ueMac", "0a1b2c3d4e5f"),
+            ("ueMac", "0a-1b-2c-3d-4e-5f"),
+            ("ueMac", "not a MAC"),
         ] {
             let resp = pcf_sbi_request_handler(make_request(
                 "POST",

@@ -2804,78 +2804,6 @@ pub async fn pcf_udr_am_subscription_data(
         .await
 }
 
-/// Register a PCF binding with a discovered BSF
-/// (TS 29.521 Nbsf_Management: `POST /nbsf-management/v1/pcfBindings`).
-/// Returns the binding id (from the Location header, else the response
-/// `bindingId`) on 201/200; `Ok(None)` when no BSF is reachable.
-pub async fn pcf_register_bsf_binding(
-    binding: &serde_json::Value,
-) -> Result<Option<String>, String> {
-    let Some(ep) = pcf_discover_endpoint("BSF", "nbsf-management").await? else {
-        return Ok(None);
-    };
-    let client = client_for(&ep, NfType::Bsf);
-    let resp = client
-        .post_json("/nbsf-management/v1/pcfBindings", binding)
-        .await
-        .map_err(|e| format!("nbsf-management register failed: {e}"))?;
-    match resp.status {
-        200 | 201 => {
-            let id = resp
-                .http
-                .get_header("location")
-                .and_then(|loc| loc.rsplit('/').next())
-                .map(str::to_string)
-                .or_else(|| {
-                    resp.http
-                        .content
-                        .as_deref()
-                        .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
-                        .and_then(|v| {
-                            v.get("bindingId")
-                                .and_then(|b| b.as_str())
-                                .map(str::to_string)
-                        })
-                });
-            Ok(id)
-        }
-        other => Err(format!("nbsf-management register returned status {other}")),
-    }
-}
-
-/// Update a PCF binding at the BSF
-/// (`PATCH /nbsf-management/v1/pcfBindings/{bindingId}`, Nbsf_Management_Update,
-/// TS 29.521 §4.2.3).
-///
-/// The one Nbsf operation this PCF was missing (#89): a UE that changes IP keeps
-/// a binding advertising the old address, so an AF-influenced lookup through the
-/// BSF resolves a binding that no longer matches the session. `Ok(true)` on
-/// 200/204.
-pub async fn pcf_update_bsf_binding(
-    binding_id: &str,
-    patch: &serde_json::Value,
-) -> Result<bool, String> {
-    let Some(ep) = pcf_discover_endpoint("BSF", "nbsf-management").await? else {
-        return Ok(false);
-    };
-    let client = client_for(&ep, NfType::Bsf);
-    let path = format!("/nbsf-management/v1/pcfBindings/{binding_id}");
-    // TS 29.521 §5.2: the PcfBindingPatch is a merge patch, so the content type
-    // is `application/merge-patch+json` -- our own bsfd tolerates
-    // `application/json` but a strict BSF answers 415 for it.
-    let body = serde_json::to_string(patch)
-        .map_err(|e| format!("failed to serialize PcfBindingPatch: {e}"))?;
-    let request = nextgcore_sbi::message::SbiRequest::patch(&path)
-        .with_body(body, "application/merge-patch+json");
-    let resp = client
-        .send_request(request)
-        .await
-        .map_err(|e| format!("nbsf-management update failed: {e}"))?;
-    Ok(resp.status == 200 || resp.status == 204)
-}
-
-/// Deregister a PCF binding with a discovered BSF
-/// (`DELETE /nbsf-management/v1/pcfBindings/{bindingId}`). `Ok(true)` on 204/200.
 /// How a BSF binding deregistration ended (#1877).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BsfDeregistration {
@@ -3377,244 +3305,6 @@ pub fn pcf_resource_uri(path: &str) -> String {
     match pcf_self_info() {
         Some(info) => format!("{}{path}", pcf_api_root_for(info)),
         None => path.to_string(),
-    }
-}
-
-/// Build the TS 29.521 PcfBinding body for a PDU session. `dnn` and `snssai`
-/// are the mandatory members; supi and ipv4Addr are included when known.
-///
-/// WSB-1/H2: also emits the PCF address information the spec requires the
-/// binding to carry — `pcfIpEndPoints` (TS 29.510 IpEndPoint array) always,
-/// `pcfFqdn` only when configured, and `pcfId` — from the process-global
-/// [`PcfSelfInfo`]. Our own bsfd (the conformant strict peer) rejects a
-/// binding without pcfFqdn|pcfIpEndPoints with 400 MANDATORY_IE_MISSING
-/// (TS 29.521 §5.3.2 / PcfBinding NOTE).
-pub fn build_pcf_binding_body(
-    supi: &str,
-    dnn: &str,
-    sst: u8,
-    sd: Option<u32>,
-    ipv4: Option<&str>,
-) -> serde_json::Value {
-    build_pcf_binding_body_with(pcf_self_info(), supi, dnn, sst, sd, ipv4)
-}
-
-/// Pure variant of [`build_pcf_binding_body`] taking the self identity
-/// explicitly (unit-testable without touching the process-global OnceLock).
-pub fn build_pcf_binding_body_with(
-    self_info: Option<&PcfSelfInfo>,
-    supi: &str,
-    dnn: &str,
-    sst: u8,
-    sd: Option<u32>,
-    ipv4: Option<&str>,
-) -> serde_json::Value {
-    let mut b = serde_json::json!({
-        "supi": supi,
-        "dnn": dnn,
-        "snssai": match sd {
-            Some(sd) => serde_json::json!({"sst": sst, "sd": format!("{sd:06x}")}),
-            None => serde_json::json!({"sst": sst}),
-        },
-    });
-    if let Some(ip) = ipv4 {
-        b["ipv4Addr"] = serde_json::json!(ip);
-    }
-    match self_info {
-        Some(info) => {
-            // TS 29.510 IpEndPoint: ipv4Address or ipv6Address + transport + port
-            // (#1324). An FQDN advertise host is no IP: it goes in pcfFqdn, which
-            // TS 29.521 §5.3.2 accepts in place of pcfIpEndPoints.
-            match nextgcore_sbi::nf_addressing::tcp_ip_end_point(&info.sbi_addr, info.sbi_port) {
-                Some(ep) => b["pcfIpEndPoints"] = serde_json::json!([ep]),
-                None if info.fqdn.is_none() => {
-                    b["pcfFqdn"] = serde_json::json!(nextgcore_sbi::nf_addressing::dialled_host(
-                        &info.sbi_addr
-                    ))
-                }
-                None => {}
-            }
-            if let Some(fqdn) = &info.fqdn {
-                b["pcfFqdn"] = serde_json::json!(fqdn);
-            }
-            b["pcfId"] = serde_json::json!(info.nf_instance_id);
-            // #3009: the BSF asks here whether the binding is still valid.
-            b["suppFeat"] = serde_json::json!(crate::bsf_cleanup::BINDING_SUPP_FEAT);
-            b["cleanUpCallbackUri"] = serde_json::json!(crate::bsf_cleanup::callback_uri(info));
-        }
-        None => {
-            log::warn!(
-                "PCF self info not set; PcfBinding omits pcfIpEndPoints/pcfId \
-                 (a conformant BSF rejects it, TS 29.521)"
-            );
-        }
-    }
-    b
-}
-
-/// Whether the BSF binding is logged as skipped already (#1322): once per process.
-static BSF_BINDING_SKIP_LOGGED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// #1322: a PcfBinding is only sent with a self identity to put in it. Without
-/// one, `false`, and the first such call (per `logged`) logs why.
-fn bsf_binding_has_self_info(
-    self_info: Option<&PcfSelfInfo>,
-    logged: &std::sync::atomic::AtomicBool,
-) -> bool {
-    match bsf_binding_decision(self_info, logged) {
-        BsfBindingDecision::Send => true,
-        BsfBindingDecision::SkipAndLog => {
-            log_bsf_binding_skip();
-            false
-        }
-        BsfBindingDecision::SkipQuietly => false,
-    }
-}
-
-/// What [`bsf_binding_has_self_info`] does with a binding (#1322).
-#[derive(Debug, PartialEq, Eq)]
-enum BsfBindingDecision {
-    Send,
-    /// The first skip: logged.
-    SkipAndLog,
-    /// Every later one: not logged again.
-    SkipQuietly,
-}
-
-fn bsf_binding_decision(
-    self_info: Option<&PcfSelfInfo>,
-    logged: &std::sync::atomic::AtomicBool,
-) -> BsfBindingDecision {
-    if self_info.is_some() {
-        BsfBindingDecision::Send
-    } else if !logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        BsfBindingDecision::SkipAndLog
-    } else {
-        BsfBindingDecision::SkipQuietly
-    }
-}
-
-fn log_bsf_binding_skip() {
-    log::error!(
-        "not registering PCF bindings with the BSF: no advertised SBI host (a \
-         wildcard bind with nothing to advertise), so a binding would carry no \
-         pcfIpEndPoints and the BSF rejects it (TS 29.521 §5.3.2); set \
-         --sbi-advertise, NEXTGCORE_SBI_ADVERTISE or pcf.sbi.server[0].advertise"
-    );
-}
-
-/// Register this PDU session's PCF binding with the BSF (TS 23.503 §6.1.1.2,
-/// TS 29.521). Best-effort, spawned fire-and-forget; the returned bindingId is
-/// stored on the session so delete can deregister it. No-op when no BSF is
-/// reachable (Ok(None)).
-pub fn pcf_sess_register_bsf_binding(sess_id: u64) {
-    // #1322 (#1321 review): without a published self identity (a wildcard bind
-    // with nothing to advertise) the binding would carry no pcfIpEndPoints and a
-    // conformant BSF rejects it (TS 29.521 §5.3.2), so it is not sent; said once.
-    if !bsf_binding_has_self_info(pcf_self_info(), &BSF_BINDING_SKIP_LOGGED) {
-        return;
-    }
-    let snap = crate::context::pcf_self().read().ok().and_then(|ctx| {
-        let sess = ctx.sess_find_by_id(sess_id)?;
-        let supi = ctx
-            .ue_sm_find_by_id(sess.pcf_ue_sm_id)
-            .map(|u| u.supi)
-            .unwrap_or_default();
-        Some((
-            sess.sm_policy_id.clone(),
-            supi,
-            sess.dnn.clone(),
-            sess.s_nssai.sst,
-            sess.s_nssai.sd,
-            sess.ipv4addr_string.clone(),
-        ))
-    });
-    let Some((sm_policy_id, supi, dnn, sst, sd, ipv4)) = snap else {
-        log::warn!("[sess_id={sess_id}] BSF binding: session not found");
-        return;
-    };
-    let dnn = dnn.unwrap_or_else(|| "internet".to_string());
-    let binding = build_pcf_binding_body(&supi, &dnn, sst, sd, ipv4.as_deref());
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => {
-            handle.spawn(async move {
-                match pcf_register_bsf_binding(&binding).await {
-                    Ok(Some(id)) => {
-                        log::info!("PCF binding registered with BSF (id={id}) for {sm_policy_id}");
-                        // #1877: stored on THIS session, by id: the sess list lock that
-                        // `sess_update` and `sess_remove` both take orders it against a
-                        // delete. A delete first (the 201 landed after the policy was
-                        // gone, or it was replaced) leaves nothing to store it on, and the
-                        // binding is deregistered rather than left stale at the BSF.
-                        let stored = crate::context::pcf_self().read().is_ok_and(|ctx| {
-                            ctx.sess_set_binding(
-                                sess_id,
-                                &sm_policy_id,
-                                &format!("/nbsf-management/v1/pcfBindings/{id}"),
-                                &id,
-                            )
-                        });
-                        if !stored {
-                            log::info!(
-                                "PCF binding {id}: SM policy {sm_policy_id} went while it was \
-                                 registered; deregistering it"
-                            );
-                            pcf_sess_deregister_bsf_binding(id);
-                        }
-                    }
-                    Ok(None) => log::debug!("No BSF reachable; PCF binding not registered"),
-                    Err(e) => log::warn!("BSF binding registration failed: {e}"),
-                }
-            });
-        }
-        Err(_) => log::warn!("BSF binding registration skipped: no async runtime"),
-    }
-}
-
-/// Reflect a session's new UE IP address to the BSF (best-effort, spawned).
-///
-/// Called when an SM policy update carries an address that differs from the one
-/// the binding was registered with. Silently does nothing when the session has no
-/// binding id — there is nothing to update, and registering one here would race
-/// the create path's own registration.
-pub fn pcf_sess_update_bsf_binding(sess_id: u64) {
-    let snap = crate::context::pcf_self().read().ok().and_then(|ctx| {
-        let sess = ctx.sess_find_by_id(sess_id)?;
-        let binding_id = sess.binding.id.clone()?;
-        Some((
-            binding_id,
-            sess.ipv4addr_string.clone(),
-            sess.ipv6prefix_string.clone(),
-        ))
-    });
-    let Some((binding_id, ipv4, ipv6)) = snap else {
-        log::debug!("[sess_id={sess_id}] BSF binding update: no binding registered");
-        return;
-    };
-    // PcfBindingPatch carries only the members that changed.
-    let mut patch = serde_json::Map::new();
-    if let Some(ip) = ipv4 {
-        patch.insert("ipv4Addr".to_string(), serde_json::json!(ip));
-    }
-    if let Some(prefix) = ipv6 {
-        patch.insert("ipv6Prefix".to_string(), serde_json::json!(prefix));
-    }
-    if patch.is_empty() {
-        return;
-    }
-    let patch = serde_json::Value::Object(patch);
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => {
-            handle.spawn(async move {
-                match pcf_update_bsf_binding(&binding_id, &patch).await {
-                    Ok(true) => log::info!("PCF binding {binding_id} updated at BSF"),
-                    Ok(false) => log::debug!("No BSF reachable; binding {binding_id} not updated"),
-                    Err(e) => log::warn!("BSF binding update failed: {e}"),
-                }
-            });
-        }
-        Err(_) => log::warn!("BSF binding update skipped: no async runtime"),
     }
 }
 
@@ -4387,96 +4077,6 @@ mod tests {
         nextgcore_sbi::message::SbiResponse::with_status(404)
     }
 
-    /// pcfd#1: TS 29.521 PcfBinding body builder emits the mandatory dnn + snssai
-    /// members and optional supi/ipv4Addr when present.
-    #[test]
-    fn pcf_binding_body_has_mandatory_dnn_and_snssai() {
-        let b = build_pcf_binding_body(
-            "imsi-001010000000088",
-            "internet",
-            1,
-            Some(0x010203),
-            Some("10.45.0.88"),
-        );
-        assert_eq!(b["dnn"], "internet");
-        assert_eq!(b["snssai"]["sst"], 1);
-        assert_eq!(b["snssai"]["sd"], "010203");
-        assert_eq!(b["supi"], "imsi-001010000000088");
-        assert_eq!(b["ipv4Addr"], "10.45.0.88");
-
-        // Without SD and without IPv4
-        let b2 = build_pcf_binding_body("imsi-1", "ims", 2, None, None);
-        assert!(b2["snssai"].get("sd").is_none());
-        assert!(b2.get("ipv4Addr").is_none());
-    }
-
-    /// WSB-1: with the PCF self identity available, the PcfBinding carries
-    /// the mandatory PCF address information — a non-empty pcfIpEndPoints
-    /// array shaped per TS 29.510 IpEndPoint (ipv4Address/transport/port)
-    /// — plus pcfId as a UUID; pcfFqdn is emitted ONLY when configured
-    /// (TS 29.521 §5.3.2, TS29521_Nbsf_Management.yaml PcfBinding).
-    #[test]
-    fn pcf_binding_body_carries_pcf_address_info() {
-        let info = PcfSelfInfo {
-            sbi_addr: "10.45.0.10".to_string(),
-            sbi_port: 7777,
-            fqdn: None,
-            nf_instance_id: "5f4dc3a2-1c8f-4e0b-9d5a-0e2b7f6a1c33".to_string(),
-        };
-        let b = build_pcf_binding_body_with(
-            Some(&info),
-            "imsi-001010000000088",
-            "internet",
-            1,
-            Some(0x010203),
-            Some("10.45.0.88"),
-        );
-        // Existing members unchanged
-        assert_eq!(b["dnn"], "internet");
-        assert_eq!(b["snssai"]["sst"], 1);
-        assert_eq!(b["ipv4Addr"], "10.45.0.88");
-        // pcfIpEndPoints: non-empty, TS 29.510 IpEndPoint field names
-        let eps = b["pcfIpEndPoints"]
-            .as_array()
-            .expect("pcfIpEndPoints array");
-        assert!(!eps.is_empty());
-        assert_eq!(eps[0]["ipv4Address"], "10.45.0.10");
-        assert_eq!(eps[0]["port"], 7777);
-        assert_eq!(eps[0]["transport"], "TCP");
-        // pcfId is a UUID
-        let pcf_id = b["pcfId"].as_str().expect("pcfId string");
-        assert!(uuid::Uuid::parse_str(pcf_id).is_ok(), "pcfId not a UUID");
-        // No FQDN configured -> pcfFqdn must NOT be invented
-        assert!(b.get("pcfFqdn").is_none());
-
-        // With a configured FQDN it is emitted alongside the endpoints.
-        let info_fqdn = PcfSelfInfo {
-            fqdn: Some("pcf.5gc.mnc001.mcc001.3gppnetwork.org".to_string()),
-            ..info
-        };
-        let bf = build_pcf_binding_body_with(
-            Some(&info_fqdn),
-            "imsi-001010000000088",
-            "internet",
-            1,
-            None,
-            None,
-        );
-        assert_eq!(bf["pcfFqdn"], "pcf.5gc.mnc001.mcc001.3gppnetwork.org");
-        assert!(bf["pcfIpEndPoints"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty()));
-
-        // Without self info (pre-WSB-1 legacy shape): no PCF address members —
-        // this is exactly the body our bsfd 400-rejects (negative-control
-        // shape pinned strict-peer in tests/strict_peer_bsfd.rs).
-        let legacy =
-            build_pcf_binding_body_with(None, "imsi-001010000000088", "internet", 1, None, None);
-        assert!(legacy.get("pcfIpEndPoints").is_none());
-        assert!(legacy.get("pcfFqdn").is_none());
-        assert!(legacy.get("pcfId").is_none());
-    }
-
     /// pcfd#2: TS 29.519 SmPolicyData navigation extracts the DNN data object.
     #[test]
     fn extract_sm_policy_dnn_data_navigates_udr_body() {
@@ -4497,10 +4097,9 @@ mod tests {
 /// #1277: the apiRoot of TS 29.501 §4.4.1.
 #[cfg(test)]
 mod tests_api_root {
-    use super::{build_pcf_binding_body_with, pcf_api_root_for, pcf_self_info_for, PcfSelfInfo};
-    use super::{
-        pcf_self_info_set, pcf_sess_deregister_bsf_binding, pcf_sess_register_bsf_binding,
-    };
+    use super::pcf_sess_deregister_bsf_binding;
+    use super::{pcf_api_root_for, pcf_self_info_for, pcf_self_info_set, PcfSelfInfo};
+    use crate::bsf_bindings::{build_pcf_binding_body, UeAddresses};
 
     type Seen1877 = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
 
@@ -4613,10 +4212,12 @@ mod tests_api_root {
             let ctx = crate::context::pcf_self();
             let guard = ctx.read().unwrap();
             let ue = guard.ue_sm_add("imsi-001010000018773").expect("ue");
-            guard.sess_add(ue.id, 5).expect("sess").id
+            let id = guard.sess_add(ue.id, 5).expect("sess").id;
+            guard.sess_modify(id, |s| s.set_ipv4addr("10.45.18.77"));
+            id
         };
 
-        pcf_sess_register_bsf_binding(sess_id);
+        crate::bsf_bindings::request(sess_id);
         // The policy is deleted while the BSF is still answering the binding POST.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while !seen
@@ -4786,42 +4387,6 @@ mod tests_api_root {
         assert_eq!(after - before, 1, "counted refused");
     }
 
-    /// #1322 (#1321 review): no self identity, no BSF binding, logged once.
-    #[test]
-    fn no_bsf_binding_without_a_self_identity_and_it_is_said_once() {
-        use super::{bsf_binding_decision, bsf_binding_has_self_info, BsfBindingDecision};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let logged = AtomicBool::new(false);
-        assert_eq!(
-            bsf_binding_decision(None, &logged),
-            BsfBindingDecision::SkipAndLog,
-            "the first skip is logged"
-        );
-        assert!(logged.load(Ordering::Relaxed));
-        for _ in 0..3 {
-            assert_eq!(
-                bsf_binding_decision(None, &logged),
-                BsfBindingDecision::SkipQuietly,
-                "a later skip stays quiet"
-            );
-        }
-        assert!(
-            !bsf_binding_has_self_info(None, &logged),
-            "and is still a skip"
-        );
-        let info = PcfSelfInfo {
-            sbi_addr: "10.1.2.3".into(),
-            sbi_port: 7777,
-            fqdn: None,
-            nf_instance_id: "id".into(),
-        };
-        assert!(bsf_binding_has_self_info(Some(&info), &logged));
-        assert_eq!(
-            bsf_binding_decision(Some(&info), &logged),
-            BsfBindingDecision::Send
-        );
-    }
-
     /// #1312 review: a wildcard bind with nothing to advertise publishes no self
     /// identity, so no URI or PcfBinding is built on it; with an advertised host,
     /// every URI and the binding carry that host and never the wildcard.
@@ -4847,8 +4412,15 @@ mod tests_api_root {
         };
         let info = pcf_self_info_for(&sbi, None, "id".into()).unwrap();
         let root = pcf_api_root_for(&info);
-        let body = build_pcf_binding_body_with(Some(&info), "imsi-1", "internet", 1, None, None)
-            .to_string();
+        let body = build_pcf_binding_body(
+            Some(&info),
+            "imsi-1",
+            "internet",
+            1,
+            None,
+            &UeAddresses::default(),
+        )
+        .to_string();
         for text in [&root, &body] {
             assert!(text.contains("10.1.2.3"), "{text}");
             assert!(!text.contains("0.0.0.0"), "{text}");

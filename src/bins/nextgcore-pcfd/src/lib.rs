@@ -4,7 +4,7 @@
 //! lib-targetization, mirroring nextgcore-udrd/udmd) so that:
 //! - the `nextgcore-pcfd` binary consumes it like any other crate, and
 //! - peer NF crates and this package's own integration tests can call the
-//!   real builders (e.g. [`sbi_path::build_pcf_binding_body`]) in-process
+//!   real builders (e.g. [`bsf_bindings::build_pcf_binding_body`]) in-process
 //!   for strict-peer tests instead of hand-rolled lenient mocks.
 
 pub mod af_events; // #2845: the outcome of an AF's resources, as the SMF reports it
@@ -17,6 +17,7 @@ pub mod af_service_info; // #2842: an app session's service information and its 
 #[cfg(feature = "ambr-override")]
 pub mod ambr_override;
 pub mod app;
+pub mod bsf_bindings; // #2870 #3158 #2869: what the BSF holds of each session
 pub mod bsf_cleanup; // #3009: tells the BSF which bindings are still valid
 pub mod bsf_reconcile; // #1877: failed BSF binding deregistrations, retried until delivered
 /// nextgsim#465: the User Data Congestion Session-AMBR controller (demo-only).
@@ -68,11 +69,8 @@ pub mod vplmn_qos; // #1541: VPLMN-QoS-Control (TS 29.512 feature 49)
 
 // Re-export the WSB-1/H2 strict-peer surface (PcfBinding body builder and
 // the PCF self identity it reads) and the shared SM policy decision builder.
-pub use sbi_path::{
-    build_pcf_binding_body, build_pcf_binding_body_with, pcf_deregister_bsf_binding,
-    pcf_register_bsf_binding, pcf_self_info, pcf_self_info_set, pcf_sess_update_bsf_binding,
-    pcf_update_bsf_binding, PcfSelfInfo,
-};
+pub use bsf_bindings::{build_pcf_binding_body, pcf_register_bsf_binding, pcf_update_bsf_binding};
+pub use sbi_path::{pcf_deregister_bsf_binding, pcf_self_info, pcf_self_info_set, PcfSelfInfo};
 pub use sm_policy_build::{build_sm_policy_decision, SmPolicyDecisionParts};
 
 // Wave-6 H1: expose the real SBI request handler + the sub-handlers peer NF
