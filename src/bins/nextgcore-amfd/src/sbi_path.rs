@@ -361,10 +361,12 @@ const AMF_SERVICES: &[(nextgcore_sbi::types::SbiServiceType, &[&str])] = &[
     ),
     // TS 29.518 Namf_EventExposure. The DCCF selects an event-exposure producer
     // by matching `serviceName` against `evts`/`eventexposure`, so an AMF that
-    // does not advertise this is invisible to data collection.
+    // does not advertise this is invisible to data collection. The UDM subscribes for
+    // the events of its own event exposure (TS 29.518 Table 5.1-1); the NRF leaves a
+    // service out of the answer to a type its list does not have.
     (
         nextgcore_sbi::types::SbiServiceType::NamfEvts,
-        &["NWDAF", "DCCF", "NEF", "SMF", "PCF", "SCP"],
+        &["NWDAF", "DCCF", "NEF", "SMF", "PCF", "UDM", "SCP"],
     ),
     // TS 29.518 Namf_MT: reachability and domain-selection info, consumed by the
     // SMSF/UDM for mobile-terminated traffic.
@@ -6890,6 +6892,12 @@ mod tests {
             names.iter().any(|n| n == "namf-mbs-bc"),
             "mbsmfd discovers the AMF by the literal `namf-mbs-bc`"
         );
+
+        // The UDM asks the NRF for the AMF without naming a service, and uses this one.
+        let events = profile["nfServices"].as_array().expect("nfServices");
+        let events = events.iter().find(|s| s["serviceName"] == "namf-evts");
+        let consumers = events.and_then(|s| s["allowedNfTypes"].as_array());
+        assert!(consumers.is_some_and(|c| c.iter().any(|t| t == "UDM")));
 
         // The NF-level allowedNfTypes is the union: a type barred here can never
         // reach any service, so it must include every per-service consumer.
