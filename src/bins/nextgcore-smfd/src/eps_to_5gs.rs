@@ -1370,6 +1370,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         serving_amf_writer: 0,
                         fsm,
                         easdf_dns_context_id: None,
+                        easdf_dns_server: None,
                         easdf_reported_eas: Vec::new(),
                         mapped_eps_bearer_id: Some(default_bearer.ebi),
                         sst: sess.s_nssai.sst,

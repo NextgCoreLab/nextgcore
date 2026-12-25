@@ -558,6 +558,31 @@ sub case_am_policy {
     $change->(gone => {});
 }
 
+sub case_policy_array {
+    start($GOLD);
+    my @ue = map { "imsi-00101000000296$_" } 6, 7;
+    for my $n (0, 1) {
+        my $r = ask('POST', '/npcf-am-policy-control/v1/policies', { notificationUri => at('amf') . "/callback/am$n", supi => $ue[$n],
+            suppFeat => \'"0"', guami => $GUAMI, servingPlmn => $VISITED, rfsp => 2 });
+        stop("no AM policy association: $r->{status}") unless $r->{status} == 201;
+    }
+    run(0.5);
+    my ($subscribed) = seen('udr', qr{/subs-to-notify});
+    my ($path) = ($subscribed ? $subscribed->{json}{notificationUri} // '' : '') =~ m{^http://[^/]+(/.*)};
+    my $change = sub { my ($name, $data, $wanted, $body) = @_;
+        my $all = sub { join '+', map { my $n = $_; my @u = seen('amf', qr{^/callback/am$n/update$}); scalar @u } 0, 1 };
+        $am = $data;
+        my $status = ask('POST', $path // '/none', $body)->{status};
+        run(2, sub { $all->() eq $wanted });
+        run(0.5);
+        show($name => $status, updates => $all->());
+    };
+    my $gold = { subscCats => ['gold'] };
+    $change->(both => $gold, '1+1', [map { { ueId => $_, amPolicyData => $gold } } @ue]);
+    $change->(deleted => {}, '2+1', [{ delResources => ["/nudr-dr/v2/policy-data/ues/$ue[0]/am-data"] }]);
+    $change->(earlier => {}, '2+2', { ueId => $ue[1] });
+}
+
 my $HOME = { mcc => \'"001"', mnc => \'"01"' };
 sub sm_policy { # MEMBERS...: of a PDU session, with the address 10.45.0.9 if they name none; and the answer
     my %more = @_ ? @_ : (ipv4Address => \'"10.45.0.9"');
