@@ -57,8 +57,57 @@ https://{{ include "nextgcore.nrfHost" . }}:{{ .Values.global.sbi.port }}
 {{- end }}
 
 {{/*
-MongoDB connection URI. Points at the in-chart StatefulSet unless the operator
-overrides mongodb.externalUri.
+Refuses a MongoDB URI from the values that carries a user or a password: values end
+up in a ConfigMap or a pod spec, which more people may read than Secrets (#3159).
+Call with (dict "uri" <the URI> "value" <its name in the values> "secret" <the value
+that names a Secret instead> "name" <name of the Secret in the example>). The message
+never repeats the URI.
+*/}}
+{{- define "nextgcore.refuseDbCredentials" -}}
+{{- if or (contains "@" .uri) (regexMatch "(?i)(password|session_token)" .uri) }}
+{{- fail (printf "%s contains credentials. The chart writes this value to a ConfigMap or a pod spec, so it takes no user or password. Put the URI in a Secret in the namespace of the release: kubectl create secret generic %s --from-file=uri=<file with the URI, without a line break at its end>. Then remove %s from the values and set %s.name=%s. Change the password: the ConfigMap and the Helm history of the release still hold the old one." .value .name .value .secret .name) }}
+{{- end }}
+{{- end }}
+
+{{/*
+The checks of the values that say where MongoDB is. In configmap.yaml, which every
+render includes.
+*/}}
+{{- define "nextgcore.checkDb" -}}
+{{- $db := .Values.mongodb }}
+{{- include "nextgcore.refuseDbCredentials" (dict "uri" ($db.externalUri | default "") "value" "mongodb.externalUri" "secret" "mongodb.uriSecret" "name" "mongodb-uri") }}
+{{- if and $db.externalUri $db.uriSecret.name }}
+{{- fail "mongodb.externalUri and mongodb.uriSecret.name are both set: set only the one that holds the URI of your MongoDB" }}
+{{- end }}
+{{- $store := .Values.amf.ueContextStore }}
+{{- include "nextgcore.refuseDbCredentials" (dict "uri" ($store.dbUri | default "") "value" "amf.ueContextStore.dbUri" "secret" "amf.ueContextStore.uriSecret" "name" "amf-mongodb-uri") }}
+{{- if and $store.dbUri $store.uriSecret.name }}
+{{- fail "amf.ueContextStore.dbUri and amf.ueContextStore.uriSecret.name are both set: set only one" }}
+{{- end }}
+{{- end }}
+
+{{/* "true" when the NFs use the MongoDB of this chart. */}}
+{{- define "nextgcore.inChartMongo" -}}
+{{- if and .Values.mongodb.enabled (not .Values.mongodb.externalUri) (not .Values.mongodb.uriSecret.name) -}}
+true
+{{- end -}}
+{{- end }}
+
+{{/*
+An environment variable with the URI in mongodb.uriSecret. Call with (dict "name"
+<variable> "secret" <{name, key}>).
+*/}}
+{{- define "nextgcore.dbUriFromSecret" -}}
+- name: {{ .name }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ .secret.name }}
+      key: {{ .secret.key | default "uri" }}
+{{- end }}
+
+{{/*
+MongoDB connection URI, when it is not in a Secret. Points at the in-chart StatefulSet
+unless the operator overrides mongodb.externalUri.
 */}}
 {{- define "nextgcore.dbUri" -}}
 {{- if .Values.mongodb.externalUri -}}
@@ -140,6 +189,7 @@ registers with the NRF at startup. A failed registration is retried with backoff
 initContainer that blocks until MongoDB accepts a connection.
 */}}
 {{- define "nextgcore.waitForMongo" -}}
+{{- if eq (include "nextgcore.inChartMongo" .) "true" -}}
 - name: wait-mongodb
   image: busybox:1.36
   command:
@@ -150,6 +200,7 @@ initContainer that blocks until MongoDB accepts a connection.
         echo "waiting for mongodb"
         sleep 2
       done
+{{- end }}
 {{- end }}
 
 {{/*

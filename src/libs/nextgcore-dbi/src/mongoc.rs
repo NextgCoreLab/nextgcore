@@ -41,6 +41,13 @@ pub enum DbiError {
     Bson(#[from] mongodb::bson::de::Error),
     #[error("No database URI provided")]
     NoDbUri,
+    /// The URI has credentials and does not parse. The driver's own text can quote a
+    /// part of the password, so it is not kept.
+    #[error(
+        "the MongoDB connection URI is not valid (its user name and password must be \
+         percent-encoded)"
+    )]
+    InvalidDbUri,
     #[error("Database not initialized")]
     NotInitialized,
     #[error("Invalid SUPI format: {0}")]
@@ -67,7 +74,7 @@ impl DbiError {
     pub fn is_invalid_uri(&self) -> bool {
         use mongodb::error::ErrorKind;
         match self {
-            DbiError::NoDbUri => true,
+            DbiError::NoDbUri | DbiError::InvalidDbUri => true,
             DbiError::MongoDb(e) => matches!(*e.kind, ErrorKind::InvalidArgument { .. }),
             _ => false,
         }
@@ -104,15 +111,33 @@ pub fn nextgcore_mongoc() -> Arc<Mutex<NextgcoreDbi>> {
         .clone()
 }
 
-/// Mask credentials in database URI for logging
-fn masked_db_uri(db_uri: &str) -> String {
-    // Split on '@' to separate credentials from host
-    if let Some(at_pos) = db_uri.find('@') {
-        let host_part = &db_uri[at_pos + 1..];
-        format!("mongodb://*****:*****@{host_part}")
-    } else {
-        db_uri.to_string()
-    }
+/// `db_uri` as a log line may show it: without the user name, the password and the
+/// options, which can hold secrets too. Also for a URI the driver refuses, so everything
+/// before the last `@` goes: a password that is not percent-encoded can hold any
+/// character.
+pub fn masked_db_uri(db_uri: &str) -> String {
+    let scheme = ["mongodb://", "mongodb+srv://"]
+        .into_iter()
+        .find(|s| db_uri.starts_with(s))
+        .unwrap_or_default();
+    let rest = &db_uri[scheme.len()..];
+    let (user, hosts) = match rest.rsplit_once('@') {
+        Some((_, hosts)) => ("***@", hosts),
+        None => ("", rest),
+    };
+    let hosts = hosts.split('?').next().unwrap_or_default();
+    format!("{scheme}{user}{hosts}")
+}
+
+/// Parse `db_uri`. The error never holds a part of its credentials
+/// ([`DbiError::InvalidDbUri`]).
+pub fn parse_db_uri(db_uri: &str) -> DbiResult<ClientOptions> {
+    ClientOptions::parse(db_uri).map_err(|e| match *e.kind {
+        mongodb::error::ErrorKind::InvalidArgument { .. } if db_uri.contains('@') => {
+            DbiError::InvalidDbUri
+        }
+        _ => e.into(),
+    })
 }
 
 /// A connection that answered a ping, not yet the global one.
@@ -133,7 +158,7 @@ fn open_store(db_uri: &str) -> DbiResult<OpenStore> {
     let masked_uri = masked_db_uri(db_uri);
 
     // Parse client options (sync version)
-    let mut client_options = ClientOptions::parse(db_uri)?;
+    let mut client_options = parse_db_uri(db_uri)?;
     bound_store_timeouts(&mut client_options);
 
     // Get database name from URI or use default
@@ -399,11 +424,45 @@ mod tests {
     fn test_masked_db_uri() {
         let uri = "mongodb://user:password@localhost:27017/nextgcore";
         let masked = masked_db_uri(uri);
-        assert_eq!(masked, "mongodb://*****:*****@localhost:27017/nextgcore");
+        assert_eq!(masked, "mongodb://***@localhost:27017/nextgcore");
 
         let uri_no_auth = "mongodb://localhost:27017/nextgcore";
         let masked_no_auth = masked_db_uri(uri_no_auth);
         assert_eq!(masked_no_auth, "mongodb://localhost:27017/nextgcore");
+    }
+
+    /// #3159: neither the masked URI nor the error of a URI that does not parse holds
+    /// a part of the password, also when it is not percent-encoded.
+    #[test]
+    fn no_text_about_a_uri_holds_its_password_3159() {
+        for (uri, masked) in [
+            ("mongodb://u:pw1@h:27017/db", "mongodb://***@h:27017/db"),
+            ("mongodb+srv://u:pw1@h/db", "mongodb+srv://***@h/db"),
+            ("mongodb://u:pw1@pw2@h/db", "mongodb://***@h/db"),
+            ("mongodb://u:pw1/pw2@h/db", "mongodb://***@h/db"),
+            ("mongodb://u:pw1/pw2@h", "mongodb://***@h"),
+            ("mongodb://u:pw1?pw2@h/db", "mongodb://***@h/db"),
+            ("mongodb://u:pw1://pw2@h/db", "mongodb://***@h/db"),
+            ("u:pw1://pw2@h/db", "***@h/db"),
+            (
+                "mongodb://h1,h2/db?tls=true&tlsCertificateKeyFilePassword=pw1",
+                "mongodb://h1,h2/db",
+            ),
+        ] {
+            assert_eq!(masked_db_uri(uri), masked, "{uri}");
+            if let Err(e) = parse_db_uri(uri) {
+                let text = format!("{e} {e:?}");
+                assert!(!text.contains("pw"), "{uri}: {text}");
+                assert!(e.is_invalid_uri(), "{uri}: {text}");
+            }
+        }
+        // What the driver alone would say.
+        let driver = ClientOptions::parse("mongodb://u:pw1/pw2@h").unwrap_err();
+        assert!(driver.to_string().contains("pw1"), "{driver}");
+        // A URI without credentials keeps the driver's reason.
+        let e = parse_db_uri("mongodb://h:port/db").unwrap_err();
+        assert!(e.to_string().contains("port must be valid"), "{e}");
+        assert!(parse_db_uri("mongodb://u:p%2Fw@h/db").is_ok());
     }
 }
 

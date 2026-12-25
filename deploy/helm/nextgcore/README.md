@@ -128,12 +128,14 @@ done
 |---|---|---|
 | `upf.dataPlane.enabled` | `true` | `false` for control-plane-only where the node cannot provide `/dev/net/tun` (Kind on macOS). No user plane: a UE ping will not work. |
 | `mongodb.persistence.enabled` | `true` | `false` on clusters with no CSI driver, where a PVC stays Pending. Data is lost on restart. |
-| `mongodb.enabled` / `mongodb.externalUri` | `true` / `""` | Point at an existing MongoDB. The seed Job still runs against it. |
+| `mongodb.enabled` | `true` | `false` to use an existing MongoDB (see External MongoDB below). |
+| `mongodb.uriSecret.name`, `mongodb.uriSecret.key` | `""`, `uri` | Your Secret with the URI of the existing MongoDB, credentials included. |
+| `mongodb.externalUri` | `""` | The same for a MongoDB without access control: a URI without credentials. |
 | `global.siteId` | `""` | Set it, always (see Install): the render fails while it is empty and any NF's id is derived. Salts every derived NF instance id. |
 | `<nf>.nfInstanceId` | `""` | Pin an NF's id outright, e.g. to match a certificate your PKI issued. `<nf>.replicas` must stay 1: every pod would share the id, and the render fails on purpose. |
 | `global.nrfTls.secretVersion` | `""` | The nf-tls Secret version the pods mount (see NF -> NRF TLS). Empty: `nf-tls-<nf>`, which nothing creates. |
 | `global.nrfTls.serverName` | `nrf` | The name the NRF's certificate is checked against (the dev `nrf.crt` names `DNS:nrf`). `""`: the Service FQDN. |
-| `amf.ueContextStore.enabled`, `amf.ueContextStore.dbUri` | `false`, `""` | #686: the AMF stores every registered UE's context in MongoDB and restores it after a restart, so a returning UE keeps its 5G-GUTI, security context and PDU sessions. `dbUri` empty means the chart's MongoDB. The records hold NAS keys in clear, so MongoDB needs the same access control as the UDR's subscriber keys. |
+| `amf.ueContextStore.enabled`, `amf.ueContextStore.dbUri` | `false`, `""` | #686: the AMF stores every registered UE's context in MongoDB and restores it after a restart, so a returning UE keeps its 5G-GUTI, security context and PDU sessions. `dbUri` empty means the MongoDB of the UDR; a store of its own with credentials goes into the Secret named by `amf.ueContextStore.uriSecret`. The records hold NAS keys in clear, so MongoDB needs the same access control as the UDR's subscriber keys. |
 | `udm.durableState.enabled`, `udm.durableState.type` | `false`, `pvc` | #1885: udmd's state file (#1836), so its SDM subscriptions, UDR am-data subscriptions and queued am-data changes survive a restart. See "UDM durable state" below. |
 | `udr.durableState.enabled`, `udr.durableState.type` | `true`, `auto` | #2965: udrd's state file, so registrations, policy and application data survive a restart. See "UDR state file" below. |
 | `global.plmn` | 999-70 | Must match the simulator's PLMN. #2069: `mcc` (3 digits) and `mnc` (2 or 3) are quoted strings, rendered quoted; pass them with `--set-string`. A number is refused, since its leading zeros are already lost (an unquoted `070` is even octal 56) and MNC 70 and 070 are different PLMNs. `subscriber.imsi` must start with them. |
@@ -142,6 +144,31 @@ done
 | `subscriber.*` | test IMSI | Must match the UE's USIM config. |
 | `amf.service.headless`, `upf.service.headless` | `true` | Leave alone. NGAP and GTP-U are UDP; kube-proxy's per-flow balancing plus a conntrack timeout breaks both. |
 | `<nf>.service.type` | `ClusterIP` | Leave alone (#1365). The SBI and `/metrics` are unauthenticated in the dev profile; NodePort or LoadBalancer opens them on every node IP or to the load balancer's audience. Reach a Service from a workstation with `kubectl -n <ns> port-forward svc/<release>-nrf 7777:7777`, which listens on 127.0.0.1. CI renders the defaults and fails on any non-ClusterIP Service. |
+
+## External MongoDB
+
+The URI of a MongoDB with access control holds a password, so it goes into a Secret and
+not into the values. Write the URI to a file without a line break at its end, then:
+
+```bash
+kubectl create secret generic mongodb-uri -n <namespace> --from-file=uri=<file>
+helm upgrade --install <release> deploy/helm/nextgcore -n <namespace> \
+  --set global.siteId=<site> \
+  --set mongodb.enabled=false \
+  --set mongodb.uriSecret.name=mongodb-uri
+```
+
+- The UDR, the PCF, the AMF's UE context store, the seed Job and the metrics exporter
+  read the Secret as an environment variable. No ConfigMap and no pod spec holds the URI.
+- Percent-encode the user name and the password (`/` is `%2F`, `@` is `%40`).
+- The chart refuses to render `mongodb.externalUri` or `amf.ueContextStore.dbUri` with
+  credentials. Coming from such an installation: create the Secret, remove the value, set
+  `mongodb.uriSecret.name`, upgrade, then change the password, because the old one is
+  still in the Helm history of the release.
+- After a change of the Secret restart the pods that read it
+  (`kubectl rollout restart deploy/<release>-udr deploy/<release>-pcf`, and the AMF and
+  the exporter if you use them).
+- The same values work on every platform the chart supports.
 
 ## UDR state file
 
