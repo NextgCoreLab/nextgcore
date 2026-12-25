@@ -3198,6 +3198,7 @@ async fn restore_udm_registration(
             &guami.mcc,
             &guami.mnc,
             &guami.amf_id,
+            None,
         )
         .await;
         let Err(e) = restored else {
@@ -13584,7 +13585,10 @@ impl NgapServer {
     }
 
     /// LOCAL deregistration (#602): the old AMF's side of TS 23.502 §4.2.2.2.2 step
-    /// 14d, for a Nudm_UECM_DeregistrationNotification with `UE_INITIAL_REGISTRATION`.
+    /// 14d, for a Nudm_UECM_DeregistrationNotification with `UE_INITIAL_REGISTRATION`, and
+    /// with `UE_REGISTRATION_AREA_CHANGE` when the new AMF was not given the UE's context:
+    /// it cannot go on with the PDU sessions then. An AMF that was given it says itself
+    /// which ones go on (`namf_server::handle_registration_status_update`).
     ///
     /// A new AMF now serves the UE, so NO NAS message is sent: the UE belongs to the new
     /// AMF, and a DEREGISTRATION REQUEST that reached it would deregister it there. In
@@ -13608,7 +13612,7 @@ impl NgapServer {
         };
         log::info!(
             "[{}] Local deregistration of UE {amf_ue_ngap_id}: a new AMF serves it \
-             (UE_INITIAL_REGISTRATION, TS 23.502 §4.2.2.2.2 step 14d); no NAS is sent",
+             (TS 23.502 §4.2.2.2.2 step 14d); no NAS is sent",
             state.amf_ue.supi.as_deref().unwrap_or("unknown")
         );
         self.drop_registration_locally(amf_ue_ngap_id, &state, true, None)
@@ -26465,6 +26469,7 @@ async fn register_with_udm_uecm(
         guami_mcc,
         guami_mnc,
         amf_id_hex,
+        Some(amf_ue.registration_type),
     )
     .await?;
     amf_ue.uecm_dereg_token = Some(dereg_token);
@@ -35380,6 +35385,39 @@ mod tests {
         };
         assert_eq!(queued.len(), 1, "the registered URI's notification acts");
         ngap.ue_auth_state.remove(id);
+
+        // #2771: the UDM is told how the UE registers (TS 29.503 §6.2.6.2.2).
+        for (registration_type, initial, emergency) in [
+            (crate::gmm_build::registration_type::INITIAL, true, false),
+            (
+                crate::gmm_build::registration_type::MOBILITY_UPDATING,
+                false,
+                false,
+            ),
+            (
+                crate::gmm_build::registration_type::PERIODIC_UPDATING,
+                false,
+                false,
+            ),
+            (crate::gmm_build::registration_type::EMERGENCY, true, true),
+        ] {
+            puts.lock().expect("puts").clear();
+            let mut ue = AmfUe::new(7_753_098, 0);
+            ue.registration_type = registration_type;
+            let port = addr.port();
+            register_with_udm_uecm(&mut ue, "127.0.0.1", port, supi, "001", "01", "020040")
+                .await
+                .expect("registered");
+            let puts = puts.lock().expect("puts");
+            for (ind, told) in [
+                ("initialRegistrationInd", initial),
+                ("emergencyRegistrationInd", emergency),
+            ] {
+                let ind = puts[0].get(ind).cloned();
+                let told = told.then_some(serde_json::Value::Bool(true));
+                assert_eq!(ind, told, "type {registration_type}");
+            }
+        }
 
         // A refused PUT leaves the previous token in place.
         let mut refused = AmfUe::new(7_753_099, 0);
