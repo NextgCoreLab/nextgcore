@@ -41,7 +41,11 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering as AtomicOrdering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+use crate::context::MAX_PEER_VALIDITY;
+use crate::message_priority::{Traffic, DEFAULT_PRIORITY};
 
 /// Split a header value into its `Name: value` parameters and route the
 /// recognised keys to `on_known`, collecting the rest into `extra`.
@@ -557,7 +561,10 @@ fn scope_precedence(oci: &Oci) -> u8 {
 pub struct OverloadRegistry {
     /// Keyed by producer (`scheme://host:port`), then by scope key — `""` for
     /// the unscoped OCI, the verbatim scope parameters otherwise.
-    entries: std::sync::Mutex<HashMap<String, HashMap<String, OciEntry>>>,
+    entries: Mutex<HashMap<String, HashMap<String, OciEntry>>>,
+    /// The recent requests to each producer that asked for a reduction, by
+    /// priority: which ones to shed depends on the mix (#2923).
+    traffic: Mutex<HashMap<String, Traffic>>,
     /// Governs shedding only. Recording and reselection do not consult it.
     shed: OverloadControl,
 }
@@ -586,7 +593,8 @@ impl OverloadRegistry {
     /// resolution.
     pub fn with_policy(policy: ShedPolicy) -> Self {
         Self {
-            entries: std::sync::Mutex::new(HashMap::new()),
+            entries: Mutex::new(HashMap::new()),
+            traffic: Mutex::new(HashMap::new()),
             shed: OverloadControl::with_policy(policy),
         }
     }
@@ -601,6 +609,12 @@ impl OverloadRegistry {
         self.shed.policy
     }
 
+    /// The records, also after a panic elsewhere while they were locked: each is
+    /// whole on its own, so there is no reason to stop overload control (#2916).
+    fn entries(&self) -> MutexGuard<'_, HashMap<String, HashMap<String, OciEntry>>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Record every OCI occurrence carried by a response from `target`.
     ///
     /// Takes the occurrences already split by
@@ -613,22 +627,16 @@ impl OverloadRegistry {
     /// dropped as uninteresting.
     pub fn record(&self, target: &str, oci_headers: &[String], now: Instant) -> usize {
         let mut stored = 0;
-        let Ok(mut entries) = self.entries.lock() else {
-            // A poisoned lock means another thread panicked while recording.
-            // Overload state is advisory: losing it degrades to the pre-#65
-            // behaviour (send anyway), which is strictly better than propagating
-            // the panic into the request path.
-            return 0;
-        };
+        let mut entries = self.entries();
         let per_target = entries.entry(target.to_string()).or_default();
         for raw in oci_headers {
             let Some(oci) = Oci::parse(raw) else { continue };
-            // A declared Period-of-Validity is honoured as sent — the producer
-            // said how long it means it. Only an ABSENT one falls back to the
+            // A declared Period-of-Validity is honoured as sent, up to a day
+            // (#2916): the producer said how long it means it. Only an ABSENT one falls back to the
             // ceiling, which is the case that would otherwise never expire.
             let validity = oci
                 .period_of_validity_secs
-                .map(Duration::from_secs)
+                .map(|secs| Duration::from_secs(secs).min(MAX_PEER_VALIDITY))
                 .unwrap_or(DEFAULT_OCI_VALIDITY);
             let scope_key = oci
                 .extra
@@ -648,12 +656,25 @@ impl OverloadRegistry {
         stored
     }
 
-    /// Decide what to do with a request bound for `target`.
+    /// [`Self::decide_for`] a request of the default priority.
+    pub fn decide(&self, target: &str, alternate_available: bool, now: Instant) -> SendDecision {
+        self.decide_for(target, alternate_available, DEFAULT_PRIORITY, now)
+    }
+
+    /// Decide what to do with a request of `priority` bound for `target`.
+    ///
+    /// The reduction falls on the lowest priorities first (TS 29.500 §6.4.2.1).
     ///
     /// `alternate_available` says whether the caller has somewhere else to send
     /// it; when it does, reselection wins over shedding, because rerouting keeps
     /// the request alive.
-    pub fn decide(&self, target: &str, alternate_available: bool, now: Instant) -> SendDecision {
+    pub fn decide_for(
+        &self,
+        target: &str,
+        alternate_available: bool,
+        priority: u8,
+        now: Instant,
+    ) -> SendDecision {
         let Some(oci) = self.effective_oci(target, now) else {
             return SendDecision::Send;
         };
@@ -663,7 +684,16 @@ impl OverloadRegistry {
         if alternate_available {
             return SendDecision::Reselect(oci);
         }
-        if self.shed.should_shed_thread(&oci) {
+        if !self.shed.policy.admits(&oci) {
+            return SendDecision::Send;
+        }
+        let mut traffic = self.traffic.lock().unwrap_or_else(|e| e.into_inner());
+        let traffic = traffic
+            .entry(target.to_string())
+            .or_insert_with(|| Traffic::new(now));
+        let chance = traffic.hold_back(priority, f64::from(oci.reduction_metric) / 100.0, now);
+        traffic.wanted(priority, now);
+        if rand::random::<f64>() < chance {
             return SendDecision::Shed(oci);
         }
         SendDecision::Send
@@ -678,7 +708,7 @@ impl OverloadRegistry {
     /// considering the OCI received with the finer scope"). `NF-Instance` is finer
     /// than `NF-Set`, which is finer than an OCI naming no scope at all.
     pub fn effective_oci(&self, target: &str, now: Instant) -> Option<Oci> {
-        let mut entries = self.entries.lock().ok()?;
+        let mut entries = self.entries();
         let per_target = entries.get_mut(target)?;
         per_target.retain(|_, e| e.expires_at > now);
         let result = per_target
@@ -696,9 +726,7 @@ impl OverloadRegistry {
     /// Exists so a caller (and the tests) can see that scoped occurrences were
     /// kept rather than silently discarded.
     pub fn live_count(&self, target: &str, now: Instant) -> usize {
-        let Ok(mut entries) = self.entries.lock() else {
-            return 0;
-        };
+        let mut entries = self.entries();
         let Some(per_target) = entries.get_mut(target) else {
             return 0;
         };
@@ -709,9 +737,7 @@ impl OverloadRegistry {
     /// Forget everything recorded for `target` — used when a producer answers
     /// normally again and the consumer wants to stop reacting immediately.
     pub fn clear(&self, target: &str) {
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.remove(target);
-        }
+        self.entries().remove(target);
     }
 }
 
@@ -1555,5 +1581,77 @@ mod tests {
         // Explicitly opting out is still possible, and is honestly non-conformant.
         reporter.set_validity_secs(0);
         assert_eq!(reporter.oci().unwrap().period_of_validity_secs, None);
+    }
+
+    /// #2916: an absurd validity used to panic with the records locked, which ended
+    /// overload control for this client.
+    #[test]
+    fn a_huge_validity_is_capped_and_later_ocis_count() {
+        let registry = OverloadRegistry::new();
+        let now = Instant::now();
+        let oci =
+            |secs: u64, metric: u8| vec![Oci::new(metric).with_validity_secs(secs).to_header()];
+        assert_eq!(registry.record("p", &oci(u64::MAX, 40), now), 1);
+        assert_eq!(
+            registry.effective_oci("p", now).map(|o| o.reduction_metric),
+            Some(40)
+        );
+        assert!(registry
+            .effective_oci("p", now + MAX_PEER_VALIDITY)
+            .is_none());
+        assert_eq!(registry.record("p", &oci(60, 70), now), 1);
+        assert_eq!(
+            registry.effective_oci("p", now).map(|o| o.reduction_metric),
+            Some(70)
+        );
+    }
+
+    #[test]
+    fn a_panic_while_the_records_are_locked_does_not_switch_the_feature_off() {
+        let registry = OverloadRegistry::new();
+        let now = Instant::now();
+        let panicked = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _records = registry.entries.lock().expect("not poisoned yet");
+                panic!("while locked");
+            })
+            .join()
+            .is_err()
+        });
+        assert!(panicked && registry.entries.is_poisoned());
+        let header = vec![Oci::new(100).with_validity_secs(60).to_header()];
+        assert_eq!(registry.record("p", &header, now), 1);
+        assert_eq!(registry.live_count("p", now), 1);
+        assert!(registry.effective_oci("p", now).is_some());
+        registry.clear("p");
+        assert_eq!(registry.live_count("p", now), 0);
+    }
+
+    /// #2923: half of the traffic is asked for, half of it is ordinary.
+    #[test]
+    fn a_reduction_falls_on_the_low_priorities_first() {
+        let registry = OverloadRegistry::with_policy(ShedPolicy::BoundedOnly);
+        let now = Instant::now();
+        let record = |metric| {
+            let header = vec![Oci::new(metric).with_validity_secs(60).to_header()];
+            registry.record("p", &header, now);
+        };
+        let shed = |priority| {
+            matches!(
+                registry.decide_for("p", false, priority, now),
+                SendDecision::Shed(_)
+            )
+        };
+        record(50);
+        let mut ordinary = 0;
+        for _ in 0..500 {
+            assert!(!shed(8), "a priority request was shed");
+            ordinary += u32::from(shed(DEFAULT_PRIORITY));
+        }
+        assert!(ordinary > 450, "{ordinary} of 500");
+        record(100);
+        assert!(shed(0) && shed(8) && shed(DEFAULT_PRIORITY));
+        record(0);
+        assert!(!shed(0) && !shed(DEFAULT_PRIORITY));
     }
 }

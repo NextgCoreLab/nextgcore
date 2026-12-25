@@ -1106,8 +1106,46 @@ pub async fn patch_nf_status(
     }
 }
 
+/// The heart-beat time the NRF last returned, and for which NF instance (#2917).
+static HEARTBEAT_TIMER: std::sync::Mutex<Option<(String, Duration)>> = std::sync::Mutex::new(None);
+
+/// The longest heart-beat time followed, so a faulty value does not end the heartbeats.
+const MAX_HEARTBEAT_TIMER: Duration = Duration::from_secs(24 * 3600);
+
+/// Take the `heartBeatTimer` of an answer of the NRF to a registration or an update of
+/// an NF profile (TS 29.510 §5.2.2.2.2, §5.2.2.3.2). The SBI client calls it for each
+/// such answer, as every NF sends its registration itself.
+pub(crate) fn note_heartbeat_timer(uri: &str, response: &crate::message::SbiResponse) {
+    if !(200..300).contains(&response.status) {
+        return;
+    }
+    let Some((_, id)) = uri.split_once("/nnrf-nfm/v1/nf-instances/") else {
+        return;
+    };
+    let timer = response
+        .http
+        .content
+        .as_deref()
+        .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+        .and_then(|profile| profile.get("heartBeatTimer")?.as_u64())
+        .filter(|secs| *secs > 0);
+    if let Some(secs) = timer {
+        let timer = Duration::from_secs(secs).min(MAX_HEARTBEAT_TIMER);
+        *HEARTBEAT_TIMER.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.to_string(), timer));
+    }
+}
+
+/// The time between two heartbeats of `nf_instance_id`: nine tenths of the heart-beat
+/// time the NRF returned, so that a beat is not late; `fallback` when it returned none.
+fn heartbeat_period(nf_instance_id: &str, fallback: Duration) -> Duration {
+    match &*HEARTBEAT_TIMER.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((id, timer)) if id == nf_instance_id => *timer * 9 / 10,
+        _ => fallback,
+    }
+}
+
 /// The least time the NRF is given to answer a heartbeat, connecting included
-/// (#2910); otherwise it is two heartbeat intervals.
+/// (#2910); otherwise it is half the time between two heartbeats.
 const MIN_HEARTBEAT_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Spawn a background tokio task that periodically sends a heartbeat
@@ -1116,7 +1154,9 @@ const MIN_HEARTBEAT_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 /// The NRF URI is read from the global SBI context at each tick so it
 /// stays correct even if the context is updated after startup.
 ///
-/// `interval_secs` is the fire interval (use `heartBeatTimer / 2`, e.g. 5).
+/// Heartbeats follow the `heartBeatTimer` the NRF returns (TS 29.510 §5.2.2.3.2,
+/// #2917). `interval_secs` is the time between them when it returns none, the longest
+/// wait before one that failed is repeated, and how often the load gauge is read.
 /// The task runs until the process exits; it logs warnings on failure but
 /// never panics, so a temporary NRF outage does not crash the NF.
 ///
@@ -1202,23 +1242,23 @@ where
 
     tokio::spawn(async move {
         log::info!(
-            "Heartbeat worker started for NF instance {nf_instance_id} (interval={interval_secs}s)"
+            "Heartbeat worker started for NF instance {nf_instance_id} (fallback interval={interval_secs}s)"
         );
 
         let interval = tokio::time::Duration::from_secs(interval_secs);
-        let mut ticker = tokio::time::interval(interval);
-        // #2910: a beat that was not answered takes longer than an interval. The
-        // beats missed meanwhile are not made up for in a burst.
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // #434: a daemon that never recorded its profile cannot re-register. Say
         // so once, rather than on every 404 tick.
         let mut warned_no_profile = false;
-        // First tick fires immediately — we want to send the first heartbeat
-        // right away to refresh NRF state before the suspension timer
-        // (typically 10s) elapses. Subsequent ticks fire every interval.
+        // The first heartbeat goes right away, to refresh the NRF's state before its
+        // suspension timer elapses. Beats missed while an answer was awaited are not
+        // made up for in a burst (#2910): each time is counted from the last beat.
+        let mut beat_at = tokio::time::Instant::now();
+        let mut gauge_at = beat_at;
 
         loop {
-            ticker.tick().await;
+            tokio::time::sleep_until(beat_at.min(gauge_at)).await;
+            let now = tokio::time::Instant::now();
+            gauge_at = now + interval;
 
             // #273: read the gauge ONCE per tick and publish it to this NF's own
             // overload reporter before any of the early `continue`s below. A peer
@@ -1227,6 +1267,14 @@ where
             // NRF is exactly when abatement matters most.
             let load = load_fn();
             publish_overload_from_load(&nf_instance_id, load);
+
+            if now < beat_at {
+                continue;
+            }
+            // Unless this beat is accepted, the next one does not wait for the whole
+            // heart-beat time: the NRF suspends an NF after missing it for longer.
+            let period = heartbeat_period(&nf_instance_id, interval);
+            beat_at = now + period.min(interval);
 
             // Issue #22 NES: while paused (deregistered sleep) skip the
             // tick entirely — a deleted NF profile must not be PATCHed.
@@ -1267,16 +1315,17 @@ where
             };
 
             // #2910: the worker is one loop, so an NRF that is slow to answer must
-            // not cost more than two beats: the NRF suspends an NF it has not
-            // heard from for twice the heart-beat time.
+            // not cost the next beat: the NRF suspends an NF it has not heard from
+            // for twice the heart-beat time.
             let answer = tokio::time::timeout(
-                (interval * 2).max(MIN_HEARTBEAT_ANSWER_TIMEOUT),
+                (period / 2).max(MIN_HEARTBEAT_ANSWER_TIMEOUT),
                 client.send_request(request),
             )
             .await
             .unwrap_or(Err(SbiError::Timeout));
             match answer {
                 Ok(resp) if resp.status == 200 || resp.status == 204 => {
+                    beat_at = now + heartbeat_period(&nf_instance_id, interval);
                     nextgcore_metrics::nf::nrf_heartbeat(
                         nextgcore_metrics::nf::HeartbeatOutcome::Ok,
                     );
@@ -1311,10 +1360,13 @@ where
                         continue;
                     }
                     match reregister_self(&nf_instance_id).await {
-                        Ok(status) => log::info!(
-                            "Heartbeat got 404 for {nf_instance_id}: the NRF had lost this NF; \
-                             re-registered (status={status})"
-                        ),
+                        Ok(status) => {
+                            beat_at = now + heartbeat_period(&nf_instance_id, interval);
+                            log::info!(
+                                "Heartbeat got 404 for {nf_instance_id}: the NRF had lost \
+                                 this NF; re-registered (status={status})"
+                            );
+                        }
                         Err(e) => log::warn!(
                             "Heartbeat got 404 for {nf_instance_id}; re-registration failed, \
                              retrying next tick: {e}"
@@ -2176,5 +2228,55 @@ mod tests {
              register_or_retry, so a failed first NFRegister is never retried (#1482): \
              {one_shot:?}"
         );
+    }
+
+    /// #2917: only an accepted NFManagement answer sets the time, for its own NF.
+    #[test]
+    fn the_heartbeat_time_is_taken_from_the_nrfs_answers() {
+        let _guard = lock_registration_state_for_test();
+        let fallback = Duration::from_secs(5);
+        let answer = |status, body: &str| {
+            let mut r = crate::message::SbiResponse::with_status(status);
+            r.http.content = Some(body.to_string());
+            r
+        };
+        let period = |uri: &str, status, body: &str| {
+            *HEARTBEAT_TIMER.lock().expect("timer") = None;
+            note_heartbeat_timer(uri, &answer(status, body));
+            heartbeat_period("me", fallback)
+        };
+        const ME: &str = "/nnrf-nfm/v1/nf-instances/me";
+        let absolute = format!("http://nrf:80{ME}");
+        assert_eq!(
+            period(ME, 201, r#"{"heartBeatTimer":60}"#),
+            Duration::from_secs(54)
+        );
+        assert_eq!(
+            period(&absolute, 200, r#"{"heartBeatTimer":2}"#),
+            Duration::from_millis(1800)
+        );
+        let huge = format!(r#"{{"heartBeatTimer":{}}}"#, u64::MAX);
+        assert_eq!(period(ME, 200, &huge), MAX_HEARTBEAT_TIMER * 9 / 10);
+        for (uri, status, body) in [
+            (ME, 404, r#"{"heartBeatTimer":60}"#),
+            (ME, 200, r#"{"heartBeatTimer":0}"#),
+            (ME, 200, r#"{"heartBeatTimer":-3}"#),
+            (ME, 200, r#"{"heartBeatTimer":"60"}"#),
+            (ME, 200, "{}"),
+            (ME, 200, "not json"),
+            (
+                "/nnrf-nfm/v1/nf-instances/other",
+                200,
+                r#"{"heartBeatTimer":60}"#,
+            ),
+            (
+                "/nnrf-nfm/v1/subscriptions/me",
+                201,
+                r#"{"heartBeatTimer":60}"#,
+            ),
+        ] {
+            assert_eq!(period(uri, status, body), fallback, "{uri} {status} {body}");
+        }
+        *HEARTBEAT_TIMER.lock().expect("timer") = None;
     }
 }

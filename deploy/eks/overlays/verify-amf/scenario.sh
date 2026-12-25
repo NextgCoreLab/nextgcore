@@ -19,6 +19,9 @@
 #   moved     #2820  Told that the first UE moved, the AMF does nothing before it has transferred
 #                    the context. After that it drops the UE and releases the named session at the
 #                    SMF.
+#   emergency #2803  ue-slice without its USIM registers for emergency services with its IMEISV,
+#             #2730  unauthenticated, and its emergency session has an address: the SMF serves it
+#                    without a SUPI.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. At the end no container may have restarted, and the AMF gets its
@@ -29,7 +32,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="allowed nssf session refused transfer moved"
+CASES="allowed nssf session refused transfer moved emergency"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
@@ -140,9 +143,9 @@ case_nssf() {
 sessions() { # the slices the AMF asked an SMF for, for ue-slice
   sed -nE "s/.*UE ${ue}: CreateSMContext for .* on S-NSSAI ([^,]*), off .*/\1/p" "${S}/amf.log" | sort -u | xargs
 }
+has_address() { address="$("${K[@]}" exec deploy/ue-slice -c ue -- ip -4 -o addr show uesimtun0 2>/dev/null | awk '{print $4}')"; [[ -n "${address}" ]]; }
 case_session() {
   local address
-  has_address() { address="$("${K[@]}" exec deploy/ue-slice -c ue -- ip -4 -o addr show uesimtun0 2>/dev/null | awk '{print $4}')"; [[ -n "${address}" ]]; }
   wait_for 120 has_address
   seen="slices=$(sessions) address=${address:-none}"
   [[ "${seen}" == "slices=2/00000a address="[0-9]* ]]
@@ -180,6 +183,28 @@ case_moved() {
   wait_for 60 gone && released=yes || released=no
   seen="before a transfer=${early:-none} after it=${late:-none} session ${psi:-none} released=${released}"
   [[ -n "${psi}" && "${early}" == False && "${late}" == True && "${released}" == yes ]] && [[ "$(transfer)" == *CONTEXT_NOT_FOUND* ]]
+}
+case_emergency() {
+  local address="" node id="" line='EMERGENCY registration from UE ([0-9]+) continuing UNAUTHENTICATED'
+  # Its one session is an emergency session, which names no slice and no DNN.
+  awk '/^[^ #]/ {drop = /^sessions:/} !drop; END {print "sessions:\n  - {type: Ipv4, s_nssai: null, apn: null, is_emergency: true}"}' \
+    "${S}/ue-slice.yaml" >"${S}/ue-emergency.yaml"
+  patch_file verify-amf-ue ue.yaml "${S}/ue-emergency.yaml" && "${K[@]}" rollout restart deployment/ue-slice >/dev/null \
+    && "${K[@]}" rollout status deployment/ue-slice --timeout=300s >/dev/null || { seen="ue-slice did not start again"; return 1; }
+  wait_for 120 has_address
+  node="$("${K[@]}" exec deploy/ue-slice -c ue -- nr-cli --dump 2>/dev/null | head -1 | tr -d '\r')"
+  ue_cli() { "${K[@]}" exec deploy/ue-slice -c ue -- nr-cli "${node:-none}" --exec "$1" 2>&1; }
+  no_address() { ! has_address; }
+  ue_cli 'deregister remove-sim' >"${S}/remove-sim.txt"
+  wait_for 60 no_address || { seen="the session outlived the USIM: ${address}"; return 1; }
+  called() { ue_cli emergency-register | tee "${S}/emergency-register.txt" | grep -q 'Initiating emergency registration'; }
+  wait_for 60 called
+  unauthenticated() { [[ "$(amf_log | grep -E "${line}" | tail -1)" =~ ${line} ]] && id="${BASH_REMATCH[1]}"; }
+  wait_for 60 unauthenticated
+  created() { logged "UE ${id:-none}: CreateSMContext for PDU session establishment"; }
+  wait_for 60 created && wait_for 60 has_address
+  seen="registered by PEI: ${id:+yes} session at the SMF: $(created && echo yes || echo no) address=${address:-none}"
+  [[ "${seen}" == "registered by PEI: yes session at the SMF: yes address="[0-9]* ]]
 }
 
 : >"${S}/results.txt"

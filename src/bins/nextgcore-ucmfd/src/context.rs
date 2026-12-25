@@ -11,8 +11,9 @@ use base64::Engine;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use nextgcore_core::state_store::{Loaded, StateStore};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// TS 29.673 §6.1.6.3.4 `RacFormat`.
@@ -288,6 +289,8 @@ pub type UpdateOutcome = Result<
 
 /// TS 29.122 Table 5.16.2.2.3-1 `RacsFailureCode`.
 pub const RACS_ID_DUPLICATED: &str = "RACS_ID_DUPLICATED";
+/// TS 29.122 Table 5.16.2.2.3-1: no room for the data, which itself is in order (#3133).
+pub const RACS_RESOURCE_LIMITATION: &str = "RESOURCE_LIMITATION";
 pub const RACS_OTHER_REASON: &str = "OTHER_REASON";
 
 /// Resolve failures (TS 29.673 Table 6.1.7.3-1).
@@ -318,6 +321,8 @@ pub enum AssignError {
     /// handed out (#843 review): one handed out above what is on disk could be
     /// issued again after a restart.
     StateNotPersisted,
+    /// UEs of this type use manufacturer-assigned IDs (#3132).
+    ManufacturerAssigned,
 }
 
 /// Subscribe failures (#786).
@@ -508,7 +513,22 @@ impl Default for Limits {
     }
 }
 
+/// What a [`Ucmf::set_manufacturer_tacs`] notification names (TS 29.673
+/// `ManAssOpRequestlist`): one of the two in a PLMN (TS 23.501 §5.4.4.1a NOTE 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SwitchForm {
+    /// The UE types.
+    #[default]
+    Tacs,
+    /// The PLMN-assigned IDs that UEs of these types have.
+    Ids,
+}
+
 pub struct Ucmf {
+    /// The UE types that use manufacturer-assigned IDs (#3132, TS 23.501
+    /// §5.4.4.1a), by type allocation code.
+    manufacturer_tacs: BTreeSet<String>,
+    switch_form: SwitchForm,
     /// #1939: who may provision what (Nucmf_Provisioning).
     provisioning_policy: ProvisioningPolicy,
     version_id: u8,
@@ -551,6 +571,7 @@ const ID_RESERVATION: u64 = 1024;
 #[derive(Debug, Clone)]
 pub struct SnapshotSource {
     version_id: u8,
+    manufacturer_tacs: BTreeSet<String>,
     counters: Counters,
     entries: Vec<Arc<DicEntry>>,
     subscriptions: Vec<Subscription>,
@@ -562,6 +583,7 @@ impl SnapshotSource {
         let opt_b64 = |b: &Option<Vec<u8>>| b.as_ref().map(|v| B64.encode(v));
         json!({
             "versionId": self.version_id,
+            "manufacturerTacs": self.manufacturer_tacs,
             "nextEntryId": self.counters.entry_id,
             "nextRci": self.counters.rci,
             "nextSubSeq": self.counters.sub_seq,
@@ -603,9 +625,23 @@ impl SnapshotSource {
 pub struct Persister {
     store: StateStore,
     written: std::sync::Mutex<u64>,
+    /// The last write failed. Only the first failure in a row is logged: the
+    /// flusher repeats a write until it succeeds (#3131).
+    failing: AtomicBool,
 }
 
 impl Persister {
+    /// Whether to repeat the write of `generation` that failed: not when a newer
+    /// one was written since, and not when the file could not be read at the
+    /// start, which refuses every write.
+    fn is_wanted(&self, generation: u64) -> bool {
+        let written = self
+            .written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *written < generation && !self.store.is_poisoned()
+    }
+
     /// Write `doc` unless a newer generation is already on disk. `Err` when the
     /// write failed (#843 review): a caller that needs the write to have happened
     /// (an ID reservation) must not proceed.
@@ -620,10 +656,15 @@ impl Persister {
         match self.store.persist(doc) {
             Ok(()) => {
                 *written = generation;
+                if self.failing.swap(false, Ordering::Relaxed) {
+                    log::info!("UCMF state is persisted again");
+                }
                 Ok(())
             }
             Err(e) => {
-                log::error!("UCMF state not persisted: {e}");
+                if !self.failing.swap(true, Ordering::Relaxed) {
+                    log::error!("UCMF state not persisted: {e}");
+                }
                 Err(e.to_string())
             }
         }
@@ -634,6 +675,8 @@ impl Ucmf {
     pub fn new(version_id: u8, mode: ModeOfOperation) -> Self {
         Self {
             provisioning_policy: ProvisioningPolicy::default(),
+            manufacturer_tacs: BTreeSet::new(),
+            switch_form: SwitchForm::default(),
             version_id,
             mode,
             next_entry_id: 1,
@@ -748,6 +791,9 @@ impl Ucmf {
         }
         if !caps.has_any() {
             return Err(AssignError::NoCapability);
+        }
+        if self.manufacturer_tacs.contains(tac) {
+            return Err(AssignError::ManufacturerAssigned);
         }
         let matched = self
             .entries
@@ -868,28 +914,12 @@ impl Ucmf {
     /// Entries left with neither ID are removed.
     pub fn purge_outdated_plmn_ids(&mut self, now: DateTime<Utc>) -> Option<Notification> {
         let current = self.version_id;
-        let outdated: Vec<(u32, RacsId, bool)> = self
-            .entries
-            .values()
-            .filter_map(|e| match e.plmn_id {
-                Some(id @ RacsId::PlmnAssigned { version_id, .. }) if version_id != current => {
-                    Some((e.id, id, e.man_id.is_some()))
-                }
-                _ => None,
-            })
-            .collect();
-        if outdated.is_empty() {
+        let deleted = self.delete_plmn_ids(|e| {
+            matches!(e.plmn_id,
+                Some(RacsId::PlmnAssigned { version_id, .. }) if version_id != current)
+        });
+        if deleted.is_empty() {
             return None;
-        }
-        let mut deleted = Vec::with_capacity(outdated.len());
-        for (entry_id, id, has_man_id) in outdated {
-            deleted.push(id.to_nucmf());
-            // An entry left with neither ID is removed.
-            if has_man_id {
-                self.entries.set_plmn_id(entry_id, None);
-            } else {
-                self.entries.remove(entry_id);
-            }
         }
         self.persist();
         self.notification(
@@ -900,6 +930,84 @@ impl Ucmf {
                 "manAssOpRequestlist": { "plmnAssiUeRadioCapId": deleted },
             }),
         )
+    }
+
+    /// Delete the PLMN-assigned IDs of the entries that `which` picks. An entry
+    /// left with neither ID is removed. The deleted IDs.
+    fn delete_plmn_ids(&mut self, which: impl Fn(&DicEntry) -> bool) -> Vec<String> {
+        let picked: Vec<(u32, RacsId, bool)> = self
+            .entries
+            .values()
+            .filter(|e| which(e))
+            .filter_map(|e| Some((e.id, e.plmn_id?, e.man_id.is_some())))
+            .collect();
+        let mut deleted = Vec::with_capacity(picked.len());
+        for (entry_id, id, has_man_id) in picked {
+            deleted.push(id.to_nucmf());
+            if has_man_id {
+                self.entries.set_plmn_id(entry_id, None);
+            } else {
+                self.entries.remove(entry_id);
+            }
+        }
+        deleted
+    }
+
+    // ------------------------------------------ Manufacturer-assigned UE types
+
+    /// Install the UE types that use manufacturer-assigned IDs (operator
+    /// configuration, TS 23.501 §5.4.4.1a): they get no PLMN-assigned ID any
+    /// more, and the ones that they have are deleted. Returns the notification
+    /// for the UE types that are new in `tacs`.
+    ///
+    /// An entry can be for several UE types. The AMF learns of the deletion of its
+    /// ID by the ID itself, or by the types when all of them are switched, so in
+    /// the form [`SwitchForm::Tacs`] the ID stays until then.
+    pub fn set_manufacturer_tacs(
+        &mut self,
+        tacs: BTreeSet<String>,
+        form: SwitchForm,
+        now: DateTime<Utc>,
+    ) -> Option<Notification> {
+        self.switch_form = form;
+        let added: Vec<String> = tacs.difference(&self.manufacturer_tacs).cloned().collect();
+        let changed = tacs != self.manufacturer_tacs;
+        let deleted = self.delete_plmn_ids(|e| match form {
+            SwitchForm::Tacs => !e.tacs.is_empty() && e.tacs.iter().all(|t| tacs.contains(t)),
+            SwitchForm::Ids => e.tacs.iter().any(|t| tacs.contains(t)),
+        });
+        self.manufacturer_tacs = tacs;
+        if changed || !deleted.is_empty() {
+            self.persist();
+        }
+        let list = match form {
+            SwitchForm::Tacs if !added.is_empty() => json!({ "typeAllocationCode": added }),
+            SwitchForm::Ids if !deleted.is_empty() => json!({ "plmnAssiUeRadioCapId": deleted }),
+            _ => return None,
+        };
+        let body = self.deletion_body(list);
+        self.notification(now, body)
+    }
+
+    /// The UE types for a new subscriber: AMF and UCMF have the same list at all
+    /// times (TS 23.501 §5.4.4.1a). None when IDs are notified and not types.
+    pub fn manufacturer_tacs_for(&self, uri: &str) -> Option<Notification> {
+        if self.switch_form != SwitchForm::Tacs || self.manufacturer_tacs.is_empty() {
+            return None;
+        }
+        let list = json!({ "typeAllocationCode": self.manufacturer_tacs });
+        Some(Notification {
+            uris: vec![uri.to_string()],
+            body: self.deletion_body(list),
+        })
+    }
+
+    fn deletion_body(&self, list: Value) -> Value {
+        json!({
+            "dicEntryId": self.highest_entry_id(),
+            "eventType": "DELETION_OF_PLMN_ASSIGNED_IDS",
+            "manAssOpRequestlist": list,
+        })
     }
 
     // ---------------------------------------------------------- Subscriptions
@@ -1065,7 +1173,7 @@ impl Ucmf {
             log::error!("Provisioning refused: the provisioning ID space is used up");
             let failed = racs_configs
                 .keys()
-                .map(|k| (k.clone(), RACS_OTHER_REASON))
+                .map(|k| (k.clone(), RACS_RESOURCE_LIMITATION))
                 .collect();
             return (None, failed, None);
         };
@@ -1305,8 +1413,9 @@ impl Ucmf {
     }
 
     /// Create the entry of one RACS configuration. A RACS ID already in the
-    /// dictionary is `RACS_ID_DUPLICATED` (TS 29.675 §5.2.2.2.2); an unusable
-    /// key or configuration is `OTHER_REASON`.
+    /// dictionary is `RACS_ID_DUPLICATED` (TS 29.675 §5.2.2.2.2); no room for
+    /// one more is `RESOURCE_LIMITATION`; an unusable key or configuration is
+    /// `OTHER_REASON`.
     fn provision_entry(
         &mut self,
         prov_id: &str,
@@ -1327,9 +1436,12 @@ impl Ucmf {
                  maximum of {} entries",
                 self.limits.max_dic_entries
             );
-            return Err(RACS_OTHER_REASON);
+            return Err(RACS_RESOURCE_LIMITATION);
         }
-        let entry_id = self.allocate_entry_id().map_err(|_| RACS_OTHER_REASON)?;
+        let entry_id = self.allocate_entry_id().map_err(|e| match e {
+            AssignError::IdSpaceExhausted => RACS_RESOURCE_LIMITATION,
+            _ => RACS_OTHER_REASON,
+        })?;
         caps.complete();
         self.entries.insert(DicEntry {
             id: entry_id,
@@ -1353,6 +1465,7 @@ impl Ucmf {
         self.persister = Arc::new(Persister {
             store,
             written: std::sync::Mutex::new(0),
+            failing: AtomicBool::new(false),
         });
         match loaded {
             Ok(Loaded::Absent) => Ok(false),
@@ -1399,10 +1512,18 @@ impl Ucmf {
         self.generation += 1;
         self.dirty = false;
         let doc = self.snapshot();
-        // Outside write-behind mode a failed write is logged by the persister and
-        // the change stays in memory, as before #786; the reservation path below
-        // is the one that must not proceed on failure.
-        let _ = self.persister.write(self.generation, &doc);
+        // A failed write is logged by the persister and the change stays in memory,
+        // for the flusher once there is one; the reservation path below is the one
+        // that must not proceed on failure.
+        if self.persister.write(self.generation, &doc).is_err() {
+            self.write_failed(self.generation);
+        }
+    }
+
+    /// The write of `generation` failed: the next flush repeats it, with what has
+    /// changed since (#3131).
+    pub fn write_failed(&mut self, generation: u64) {
+        self.dirty |= self.persister.is_wanted(generation);
     }
 
     /// In write-behind mode, make sure every counter is below what the written
@@ -1481,6 +1602,7 @@ impl Ucmf {
     fn snapshot_source(&self) -> SnapshotSource {
         SnapshotSource {
             version_id: self.version_id,
+            manufacturer_tacs: self.manufacturer_tacs.clone(),
             // In write-behind mode the reservations, so a restart after a crash
             // continues above every ID handed out (#786).
             counters: if self.write_behind {
@@ -1504,6 +1626,13 @@ impl Ucmf {
         if let Some(v) = u64_of("versionId") {
             self.version_id = v as u8;
         }
+        self.manufacturer_tacs = doc
+            .get("manufacturerTacs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_str().map(str::to_string))
+            .collect();
         if let Some(v) = u64_of("nextEntryId") {
             self.next_entry_id = u32::try_from(v).unwrap_or(u32::MAX);
         }
@@ -2334,7 +2463,7 @@ mod tests {
         let other = "000007ed900000000abd";
         let (prov, failed, _) = u.create_provisioning(&racs(other, "0b"), None, now());
         assert!(prov.is_none());
-        assert_eq!(failed, [(other.to_string(), RACS_OTHER_REASON)]);
+        assert_eq!(failed, [(other.to_string(), RACS_RESOURCE_LIMITATION)]);
     }
 
     /// The Dictionary Entry ID counter refuses at u32::MAX instead of
@@ -2351,7 +2480,7 @@ mod tests {
         );
         let (prov, failed, _) = u.create_provisioning(&racs(MAN, "0a"), None, now());
         assert!(prov.is_none());
-        assert_eq!(failed, [(MAN.to_string(), RACS_OTHER_REASON)]);
+        assert_eq!(failed, [(MAN.to_string(), RACS_RESOURCE_LIMITATION)]);
         // An out-of-range stored value is clamped, not truncated to a low ID.
         let mut v = Ucmf::new(1, ModeOfOperation::B);
         v.restore(&json!({"nextEntryId": u64::from(u32::MAX) + 5}));
@@ -2527,8 +2656,141 @@ mod tests {
         // Provisioning counts against the same cap.
         let (prov, failed, _) = u.create_provisioning(&racs(MAN, "0a"), None, now());
         assert!(prov.is_none());
-        assert_eq!(failed, [(MAN.to_string(), RACS_OTHER_REASON)]);
+        assert_eq!(failed, [(MAN.to_string(), RACS_RESOURCE_LIMITATION)]);
         assert_eq!(u.entry_count(), 2);
+    }
+
+    /// #3133: of several RACS IDs, those that do not fit are named, with the reason.
+    #[test]
+    fn provisioning_over_the_limit_names_the_ids_that_did_not_fit() {
+        let mut u = limited(1, 10, 10);
+        let mut both = racs(MAN, "0a");
+        both.extend(racs("000007ed900000000abd", "0b"));
+        let (prov, failed, _) = u.create_provisioning(&both, None, now());
+        assert_eq!(prov.unwrap().configs.len(), 1);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].1, "RESOURCE_LIMITATION");
+        assert_eq!(u.entry_count(), 1);
+    }
+
+    // ---------------------------------------------------------------- #3132
+
+    const TAC_A: &str = "35123456";
+    const TAC_B: &str = "35999999";
+
+    fn tacs(list: &[&str]) -> BTreeSet<String> {
+        list.iter().map(|t| t.to_string()).collect()
+    }
+
+    fn subscribed() -> Ucmf {
+        let mut u = Ucmf::new(1, ModeOfOperation::B);
+        u.subscribe(None, "http://amf/n".into(), None, now())
+            .unwrap();
+        u
+    }
+
+    #[test]
+    fn a_switched_ue_type_is_notified_and_gets_no_plmn_assigned_id() {
+        let mut u = subscribed();
+        u.assign(TAC_A, caps(&[1]), now()).unwrap();
+        let (_, kept, _) = u.assign(TAC_B, caps(&[2]), now()).unwrap();
+        let n = u
+            .set_manufacturer_tacs(tacs(&[TAC_A]), SwitchForm::Tacs, now())
+            .unwrap();
+        assert_eq!(n.uris, ["http://amf/n"]);
+        assert_eq!(n.body["eventType"], "DELETION_OF_PLMN_ASSIGNED_IDS");
+        assert_eq!(
+            n.body["manAssOpRequestlist"],
+            json!({ "typeAllocationCode": [TAC_A] })
+        );
+        assert_eq!(u.entry_count(), 1, "the entry of the other type stays");
+        // Neither an old nor a new capability gets this type an ID.
+        for c in [1, 2, 3] {
+            assert_eq!(
+                u.assign(TAC_A, caps(&[c]), now()),
+                Err(AssignError::ManufacturerAssigned)
+            );
+        }
+        assert_eq!(u.assign(TAC_B, caps(&[2]), now()).unwrap().1, kept);
+        // The same list again says nothing, one more type says only that one.
+        assert!(u
+            .set_manufacturer_tacs(tacs(&[TAC_A]), SwitchForm::Tacs, now())
+            .is_none());
+        let n = u
+            .set_manufacturer_tacs(tacs(&[TAC_A, TAC_B]), SwitchForm::Tacs, now())
+            .unwrap();
+        assert_eq!(
+            n.body["manAssOpRequestlist"],
+            json!({ "typeAllocationCode": [TAC_B] })
+        );
+        assert_eq!(u.entry_count(), 0);
+        // A type that is no longer in the list gets IDs again.
+        u.set_manufacturer_tacs(tacs(&[TAC_B]), SwitchForm::Tacs, now());
+        assert!(u.assign(TAC_A, caps(&[1]), now()).is_ok());
+    }
+
+    #[test]
+    fn a_switch_can_be_notified_by_the_deleted_ids() {
+        let mut u = subscribed();
+        let (_, id, _) = u.assign(TAC_A, caps(&[1]), now()).unwrap();
+        u.assign(TAC_B, caps(&[2]), now()).unwrap();
+        let n = u
+            .set_manufacturer_tacs(tacs(&[TAC_A]), SwitchForm::Ids, now())
+            .unwrap();
+        assert_eq!(
+            n.body["manAssOpRequestlist"],
+            json!({ "plmnAssiUeRadioCapId": [id.to_nucmf()] })
+        );
+        assert_eq!(u.entry_count(), 1);
+        // The deleted ID is not given to another UE type (§5.4.4.1a).
+        assert_ne!(u.assign(TAC_B, caps(&[1]), now()).unwrap().1, id);
+        assert!(u.manufacturer_tacs_for("http://amf2/n").is_none());
+    }
+
+    /// An ID that UEs of two types have goes with the second type when types are
+    /// notified, and at once when IDs are.
+    #[test]
+    fn an_id_of_two_ue_types_is_deleted_when_the_amf_learns_of_it() {
+        for (form, left) in [(SwitchForm::Tacs, 1), (SwitchForm::Ids, 0)] {
+            let mut u = subscribed();
+            u.entries.insert(DicEntry {
+                id: 1,
+                tacs: vec![TAC_A.into(), TAC_B.into()],
+                plmn_id: Some(RacsId::plmn_assigned(1, 0).unwrap()),
+                man_id: None,
+                caps: caps(&[1]),
+                provisioning_id: None,
+            });
+            u.set_manufacturer_tacs(tacs(&[TAC_A]), form, now());
+            assert_eq!(u.entry_count(), left, "{form:?}");
+            u.set_manufacturer_tacs(tacs(&[TAC_A, TAC_B]), form, now());
+            assert_eq!(u.entry_count(), 0, "{form:?}");
+        }
+    }
+
+    #[test]
+    fn a_restart_does_not_notify_the_same_switch_again() {
+        let dir = std::env::temp_dir().join(format!("ucmf-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ucmf.json");
+        let mut u = Ucmf::new(1, ModeOfOperation::B);
+        u.attach_store(Some(path.clone())).unwrap();
+        u.subscribe(None, "http://amf/n".into(), None, now())
+            .unwrap();
+        assert!(u
+            .set_manufacturer_tacs(tacs(&[TAC_A]), SwitchForm::Tacs, now())
+            .is_some());
+        let mut u = Ucmf::new(1, ModeOfOperation::B);
+        assert_eq!(u.attach_store(Some(path)), Ok(true));
+        assert!(u
+            .set_manufacturer_tacs(tacs(&[TAC_A]), SwitchForm::Tacs, now())
+            .is_none());
+        assert_eq!(
+            u.assign(TAC_A, caps(&[1]), now()),
+            Err(AssignError::ManufacturerAssigned)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

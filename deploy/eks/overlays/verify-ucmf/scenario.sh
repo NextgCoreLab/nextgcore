@@ -6,6 +6,8 @@
 #                    what it sent. Octets that are no container list are refused.
 #   patch     #3130  A PATCH of one RACS ID leaves the entry of the other one. An ID that
 #                    fails keeps its entry. The last ones can be removed.
+#   switch    #3132  A UE type that the operator switched to manufacturer-assigned IDs gets
+#                    no PLMN-assigned ID. Another type does.
 #
 # A case that fails does not stop the other. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. in-pod.sh sends the requests in the pod of the UCMF.
@@ -14,7 +16,7 @@ set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CASE="${VERIFY_CASE:-all}"
-CASES="list patch"
+CASES="list patch switch"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 say() { printf '[scenario] %s\n' "$*"; }
@@ -45,6 +47,11 @@ patch() {
   want after-last 404
   want delete 204
   seen="a PATCH changes the RACS ID it names only, and the last ones can be removed"
+}
+switch() {
+  want switched 403
+  want normal 201
+  seen="the switched UE type gets no PLMN-assigned ID, another type gets one"
 }
 
 "${K[@]}" rollout status deployment/ucmf --timeout=180s >/dev/null || die "ucmf did not become ready"
