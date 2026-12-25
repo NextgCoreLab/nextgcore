@@ -158,6 +158,7 @@ location() {   # -> the gate rows; nefd's config is the overlay's own
         *podIP*) echo 10.1.1.1 ;;
         logs*) cat "${S}/nef.log" ;;
         *"-c sink"*"sleep 30"*) [[ "${WRONG}" != leak ]] || echo '{"monitoringEventReports":[]}' ;;
+        *"-c sink"*"sleep 20"*) [[ "${WRONG}" =~ ^(silent|lost)$ ]] || echo '{"monitoringEventReports":[{"locationInfo":{"cellId":"1"}}]}' ;;
         *"-c sink"*)
           name="$(cat "${S}/n" 2>/dev/null)"; echo $((${name:-0} + 1)) >"${S}/n"
           case "${name:-0}" in
@@ -211,14 +212,14 @@ sys.exit(not yaml.safe_load(open(sys.argv[1]))["nef"].get("sbi", {}).get("oauth2
     d445a_location "${S}"; cmp "${S}/nef-now.yaml" "${S}/nef-on.yaml" || gate FAIL "the config is not put back" )
 }
 WRONG=none; location >"${work}/rows"
-[[ "$(grep -c '^PASS' "${work}/rows")" == 21 && "$(wc -l <"${work}/rows" | tr -d ' ')" == 21 ]] \
+[[ "$(grep -c '^PASS' "${work}/rows")" == 22 && "$(wc -l <"${work}/rows" | tr -d ' ')" == 22 ]] \
   && ok "the monitoring checks pass on right answers" || not_ok "the monitoring checks: $(cat "${work}/rows")"
-for WRONG in verify:1 scope:1 cell:1 ennb1:1 ta:2 delete:1 accuracy:1 silent:4 once:1 endless:1 \
+for WRONG in verify:1 scope:1 cell:1 ennb1:1 ta:2 delete:1 accuracy:1 silent:5 lost:1 once:1 endless:1 \
     unread:1 anyread:1 unlisted:1 anylist:1 features:1 unserved:1 mismatch:1 \
     AF:1 scsAsId:1 event:1 subscriber:2 unnamed:5 leak:1 \
     open:3 anyscope:3 refused:3 foreign:1; do
   fails="${WRONG#*:}" WRONG="${WRONG%:*}"; location >"${work}/rows"
-  [[ "$(grep -c '^FAIL' "${work}/rows")" == "${fails}" && "$(wc -l <"${work}/rows" | tr -d ' ')" == 21 ]] \
+  [[ "$(grep -c '^FAIL' "${work}/rows")" == "${fails}" && "$(wc -l <"${work}/rows" | tr -d ' ')" == 22 ]] \
     && ok "a wrong answer (${WRONG}) fails its row" || not_ok "${WRONG}: $(cat "${work}/rows")"
 done
 # d445a_qos with nefd's answers from here; WRONG names one that is not right.

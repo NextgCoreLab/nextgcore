@@ -58,6 +58,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod af_delivery;
 mod af_notify; // #3024: how an AF is called at its notificationDestination
 mod af_policy; // nef.af_policy: what each AF may monitor
 mod af_qos; // #3025: AF sessions with QoS (TS 29.122 AsSessionWithQoS)
@@ -1808,6 +1809,7 @@ async fn handle_monitoring_subscription_delete(
         if let Ok(c) = ctx.read() {
             c.subscription_remove(sub_id);
         };
+        af_delivery::forget(sub_id);
     }
     if let Some(southbound) = sub.southbound.clone() {
         let producer_uri = match southbound.producer {
@@ -2387,12 +2389,10 @@ async fn handle_producer_notification(
     }
     let destination = sub.notification_destination.clone();
     let (sub_id, api) = (sub.id.clone(), sub.northbound_api);
-    tokio::spawn(async move {
-        forward_notification_to_af(&sub_id, api, destination.clone(), notification).await;
-        if let Some(cancellation) = cancellation {
-            forward_notification_to_af(&sub_id, api, destination, cancellation).await;
-        }
-    });
+    af_delivery::send(&sub_id, api, destination.clone(), notification);
+    if let Some(cancellation) = cancellation {
+        af_delivery::send(&sub_id, api, destination, cancellation);
+    }
 
     SbiResponse::no_content()
 }
@@ -2989,9 +2989,7 @@ fn remove_and_tell_af(sub_id: &str) {
     }
     let (id, api) = (sub.id.clone(), sub.northbound_api);
     let destination = sub.notification_destination.clone();
-    drop(spawn_detached(async move {
-        forward_notification_to_af(&id, api, destination, notification).await;
-    }));
+    af_delivery::send(&id, api, destination, notification);
 }
 
 /// #2133: the MonitoringNotification that tells the AF its subscription is
@@ -4038,20 +4036,21 @@ fn nnef_event_exposure_notif(
     serde_json::json!({ "notifId": sub.scs_as_id, "eventNotifs": notifs })
 }
 
-/// POST a MonitoringNotification to the AF's notificationDestination
-/// (best-effort, bounded timeouts; failures are logged, no retry).
+/// POST a notification to the AF's notificationDestination, once and with bounded
+/// timeouts. [`af_delivery`] repeats it.
 async fn forward_notification_to_af(
     sub_id: &str,
     api: NorthboundApi,
     destination: String,
     notification: serde_json::Value,
-) {
+) -> af_delivery::Attempt {
+    use af_delivery::Attempt;
     let Some((host, port, path)) = parse_http_uri(&destination) else {
         log::warn!(
             "invalid notificationDestination '{destination}'; notification dropped",
             destination = nextgcore_sbi::log_redact::redact_last_segment(&destination)
         );
-        return;
+        return Attempt::Refused;
     };
     // #3024: the scheme decides, and an AF is not called with the SBI's credentials.
     let https = af_notify::is_https(&destination);
@@ -4063,7 +4062,7 @@ async fn forward_notification_to_af(
                     "monitoring notification {sub_id} not sent: its notificationDestination is \
                      not https"
                 );
-                return;
+                return Attempt::Refused;
             }
             af_notify.client_config(https, &host, port)
         }
@@ -4087,12 +4086,13 @@ async fn forward_notification_to_af(
                     response.status,
                     destination = nextgcore_sbi::log_redact::redact_last_segment(&destination)
                 );
-                return;
+                return Attempt::Delivered;
             }
             log::debug!(
                 "monitoring notification {sub_id} delivered to {destination}",
                 destination = nextgcore_sbi::log_redact::redact_last_segment(&destination)
             );
+            Attempt::Delivered
         }
         Ok(response) => {
             log::warn!(
@@ -4100,12 +4100,15 @@ async fn forward_notification_to_af(
                 response.status,
                 destination = nextgcore_sbi::log_redact::redact_last_segment(&destination)
             );
+            let retry_after = response.http.get_header("retry-after");
+            Attempt::of(response.status, retry_after.map(String::as_str))
         }
         Err(e) => {
             log::warn!(
                 "monitoring notification to {destination} failed: {e}",
                 destination = nextgcore_sbi::log_redact::redact_last_segment(&destination)
             );
+            Attempt::Failed(None)
         }
     }
 }
@@ -4170,6 +4173,7 @@ fn render_prometheus() -> String {
         nrf_client: true,
     });
     DROPPED_PRODUCER_REPORTS.render(&mut out);
+    af_delivery::GIVEN_UP.render(&mut out);
     southbound_reconcile::render(&mut out);
     ueid::render_metrics(&mut out);
     out
