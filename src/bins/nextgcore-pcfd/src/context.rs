@@ -545,7 +545,7 @@ pub(crate) fn unix_now_secs() -> i64 {
 /// `(keep, capped)`. An owned record is kept as it is. An ownerless one gets
 /// `now + OWNERLESS_LAPSE_SECS` if it has no lapse yet (`capped`), and is
 /// dropped once that has passed.
-fn restored_lapse(
+pub(crate) fn restored_lapse(
     owner: &Option<String>,
     until: &mut Option<i64>,
     now: i64,

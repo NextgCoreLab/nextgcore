@@ -1123,11 +1123,18 @@ pub struct Instruction {
 }
 
 impl Instruction {
-    fn encode_into(&self, out: &mut Vec<u8>) -> NasResult<()> {
+    /// The UE policy section contents: the parts, without the instruction's
+    /// length and UPSC (Figure D.6.2.6).
+    pub fn section_contents(&self) -> NasResult<Vec<u8>> {
         let mut parts = Vec::new();
         for p in &self.parts {
             p.encode_into(&mut parts)?;
         }
+        Ok(parts)
+    }
+
+    fn encode_into(&self, out: &mut Vec<u8>) -> NasResult<()> {
+        let parts = self.section_contents()?;
         push_u16_len(out, 2 + parts.len(), "instruction contents")?;
         out.extend_from_slice(&self.upsc.to_be_bytes());
         out.extend_from_slice(&parts);
