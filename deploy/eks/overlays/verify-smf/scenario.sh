@@ -39,6 +39,7 @@
 #   qos-flow           #2665  A PCC rule with a guaranteed bit rate gets a QoS flow at the UPF, the
 #                             gNB and the UE. One that the gNB does not take is gone again, and the
 #                             PCF is told.
+#                      #3156  The PCF hears when the gNB cannot keep the rate, and when it can again.
 #   iupf-unanswered    #3229  The answer of the I-UPF is lost: the session goes through the PSA, and
 #                             the I-UPF keeps no session of it.
 #   limits             #3258  global.max.ue is 2: 1100 UEs one after the other get a session, and a

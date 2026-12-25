@@ -1816,6 +1816,9 @@ pub struct PolicyBinding {
     /// NG-RAN have not confirmed of them. Empty in an older snapshot.
     pub qos_flows: Vec<crate::qos_flow::QosFlow>,
     pub qos_unsynced: crate::qos_flow::Unsynced,
+    /// #3156: the QFIs whose QoS the NG-RAN said it cannot keep, and how often it has since it
+    /// last could.
+    pub qos_not_guaranteed: std::collections::BTreeMap<u8, u32>,
     /// SM context status URI provided by the AMF (TS 29.502)
     pub sm_context_status_uri: Option<String>,
     /// #1860: the verified NF Instance ID of the serving AMF, the one consumer
@@ -2124,6 +2127,7 @@ impl PolicyBinding {
             pcc_sdf: Vec::new(),
             qos_flows: Vec::new(),
             qos_unsynced: Default::default(),
+            qos_not_guaranteed: Default::default(),
             def_arp: None,
             pcc_sdf_flow: None,
             pcc_sdf_unconfirmed: Default::default(),

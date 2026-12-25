@@ -930,8 +930,8 @@ sub case_uplink_rule {
     show(removed => $r->{status}, uplink => join ',', grep { $_ >= 1024 } sort { $a <=> $b } keys %{ $n4->{pdr} });
 }
 
-# A rule with a guaranteed bit rate, on a QoS flow of its own. The gNB and the UE take it, then
-# another one that the gNB has no resources for.
+# A rule with a guaranteed bit rate, on a QoS flow of its own. The gNB and the UE take it, the gNB
+# cannot keep the rate for a while, and it has no resources for another one.
 sub case_qos_flow {
     start();
     my $s = session(1, 5);
@@ -940,7 +940,8 @@ sub case_qos_flow {
         $since = now;
         return pcf_decides($s, { pccRules => { $id => { pccRuleId => $id, precedence => $precedence, refQosData => ["q$id"],
                 flowInfos => [{ flowDescription => "permit out ip from 192.0.2.$precedence to assigned", flowDirection => 'BIDIRECTIONAL' }] } },
-            qosDecs => { "q$id" => { qosId => "q$id", '5qi' => $five_qi, gbrUl => '1 Mbps', gbrDl => '2 Mbps', maxbrUl => '3 Mbps', maxbrDl => '4 Mbps',
+            policyCtrlReqTriggers => ['QOS_NOTIF'],
+            qosDecs => { "q$id" => { qosId => "q$id", '5qi' => $five_qi, qnc => \'true', gbrUl => '1 Mbps', gbrDl => '2 Mbps', maxbrUl => '3 Mbps', maxbrDl => '4 Mbps',
                 arp => { priorityLevel => 3, preemptCap => 'NOT_PREEMPT', preemptVuln => 'PREEMPTABLE' } } } })->{status};
     };
     my $at = sub { my ($p) = @_; return !$n4->{pdr}{$p} ? 'none' : join '-', map { "$_:$n4->{qer}{$_}{mbr}" } @{ $n4->{pdr}{$p} } };
@@ -953,6 +954,14 @@ sub case_qos_flow {
     my $r = $decide->('p1', 20, 1);
     show(notify => $r, downlink => $at->(512), uplink => $at->(1024), ue => $told->(1));
     show(gnb => ran_sends($s->{ref}, 'PDU_RES_MOD_RSP', "\0")->{status}, complete => ue_sends($s->{ref}, 5, 0, 0xCC)->{status});
+    # The gNB cannot keep the rate, and then it can.
+    for my $transfer ('400028', '400020') {
+        my $from = now;
+        my $answer = ran_sends($s->{ref}, 'PDU_RES_NTY', pack 'H*', $transfer);
+        run(5, sub { seen('pcf', qr{/update$}, $from) });
+        my @heard = map { my $j = $_->{json}; join '+', @{ $j->{repPolicyCtrlReqTriggers} || [] }, map { "$_->{notifType}:" . join '/', @{ $_->{refPccRuleIds} } } @{ $j->{qncReports} || [] } } seen('pcf', qr{/update$}, $from);
+        show(notified => $answer->{status}, pcf => join(',', @heard) || 'none');
+    }
     $r = $decide->('p2', 30, 2);
     my $up = $at->(1025);
     $told->(1);

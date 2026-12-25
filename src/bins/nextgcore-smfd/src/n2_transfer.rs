@@ -1044,6 +1044,37 @@ pub(crate) fn ran_security(n2_sm_info_type: &str, bytes: &[u8]) -> RanSecurity {
     }
 }
 
+/// What a `PDUSessionResourceNotifyTransfer` says (TS 38.413 §9.3.4.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NotifyTransfer {
+    /// The flows whose QoS profile is fulfilled again (`true`), or no longer.
+    pub notified: Vec<(u8, bool)>,
+    /// The flows the NG-RAN released.
+    pub released: Vec<u8>,
+}
+
+pub(crate) fn parse_notify_transfer(bytes: &[u8]) -> Result<NotifyTransfer, TransferError> {
+    let t =
+        decode::<g::PDUSessionResourceNotifyTransfer>("PDUSessionResourceNotifyTransfer", bytes)?;
+    let fulfilled = g::NotificationCause::FULFILLED;
+    Ok(NotifyTransfer {
+        notified: t
+            .qos_flow_notify_list
+            .map(|l| l.0)
+            .unwrap_or_default()
+            .iter()
+            .map(|f| (f.qos_flow_identifier.0, f.notification_cause.0 == fulfilled))
+            .collect(),
+        released: t
+            .qos_flow_released_list
+            .map(|l| l.0)
+            .unwrap_or_default()
+            .iter()
+            .map(|f| f.qos_flow_identifier.0)
+            .collect(),
+    })
+}
+
 /// `PDUSessionResourceNotifyReleasedTransfer` (TS 38.413 §9.3.4.13): why the
 /// NG-RAN released the session, rendered for the log (`group / value`).
 pub(crate) fn parse_notify_released_transfer(bytes: &[u8]) -> Result<String, TransferError> {

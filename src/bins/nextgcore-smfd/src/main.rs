@@ -71,6 +71,7 @@ mod policy;
 mod property_tests;
 mod qos_flow; // #2665: the QoS flows of a session besides the default one
 mod qos_mon; // #1390: QOS_MON through per QoS flow QoS monitoring (N4 SRR, N2 id 181)
+mod qos_notification; // #3156: the NG-RAN cannot keep the QoS of a flow, or can again
 mod reconcile; // #1875: parked release-side cleanups, retried until delivered
 mod restoration; // #193: restoration signalling for resources the UPF no longer holds
 mod session_extensions; // #199-#201: IPv6 dual-stack, SSC modes, Ethernet PDU
@@ -7230,6 +7231,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     pcc_sdf: sdf_rules.clone(),
                     qos_flows: qos_flows.clone(),
                     qos_unsynced: Default::default(),
+                    qos_not_guaranteed: Default::default(),
                     def_arp: decision.def_arp.clone(),
                     pcc_sdf_flow: Some(session_qos.sdf_flow()),
                     pcc_sdf_unconfirmed: Default::default(),
@@ -9579,9 +9581,19 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
         // QoS notification control (TS 38.413 §8.2.5, TS 23.501 §5.7.2.4): the
         // NG-RAN reports a GBR flow's QoS as no longer, or again, fulfilled.
         "PDU_RES_NTY" => {
-            log::info!(
-                "SM Context Update (PDU_RES_NTY): QoS notification for ref={sm_context_ref}"
-            );
+            let Some(n2) = resolve_binary_ref(request, &req_body["n2SmInfo"]) else {
+                return missing_or_erroneous(&req_body["n2SmInfo"], "n2SmInfo", "N2_SM_ERROR");
+            };
+            if let Err(e) = qos_notification::from_ran(sm_context_ref, &n2) {
+                log::warn!("SM Context Update (PDU_RES_NTY) for ref={sm_context_ref}: {e}");
+                return eps_to_5gs::sm_context_update_error_with(
+                    403,
+                    "N2_SM_ERROR",
+                    "could not decode the PDU Session Resource Notify Transfer",
+                    serde_json::json!({}),
+                    None,
+                );
+            }
             SbiResponse::with_status(200)
                 .with_body(serde_json::json!({}).to_string(), "application/json")
         }
@@ -14981,6 +14993,8 @@ impl PccSdfOutcome {
                 .note((&b.pcc_sdf, &b.qos_flows), (&rules, &flows));
             b.pcc_sdf = rules;
             b.qos_flows = flows;
+            let flows = &b.qos_flows;
+            (b.qos_not_guaranteed).retain(|qfi, _| flows.iter().any(|f| f.qfi == *qfi));
         }
         if let Some(u) = self.unconfirmed.take() {
             b.pcc_sdf_unconfirmed = u;
@@ -15008,21 +15022,34 @@ fn spawn_pcc_rule_report(
     if failures.is_empty() && allocated.is_empty() {
         return;
     }
+    let body = policy::rule_report(&failures, &allocated);
+    spawn_pcf_update(sm_context_ref, association, "PCC rule report", move |_| {
+        Some(body.clone())
+    });
+}
+
+/// Send the PCF an Npcf_SMPolicyControl_Update about `what`, off the request path, and apply
+/// its answer. `body` makes it from the session as it is at each attempt; `None` ends it.
+fn spawn_pcf_update(
+    sm_context_ref: &str,
+    association: SmPolicyAssociation,
+    what: &'static str,
+    body: impl Fn(&context::PolicyBinding) -> Option<serde_json::Value> + Send + 'static,
+) {
     let r = sm_context_ref.to_string();
     tokio::spawn(async move {
         let sm_policy_id = &association.sm_policy_id;
         let mut wait = RULE_REPORT_WAIT;
         for attempt in 1..=RULE_REPORT_ATTEMPTS {
-            let sent =
-                policy::sm_policy_update_rule_reports(&association, &failures, &allocated).await;
-            let e = match sent {
+            let current = lookup_policy_binding(&r)
+                .filter(|b| b.sm_policy_id.as_deref() == Some(sm_policy_id.as_str()));
+            let Some(body) = current.and_then(|b| body(&b)) else {
+                return;
+            };
+            let e = match policy::post_sm_policy_update(&association, &body).await {
                 Ok(answer) => {
-                    log::info!(
-                        "ref={r}: PCC rules reported to the PCF (smPolicyId={sm_policy_id}): \
-                         {} failure report(s), allocated {allocated:?}",
-                        failures.len()
-                    );
-                    return apply_pcf_update_answer(&r, answer, "PCC rule report").await;
+                    log::info!("ref={r}: {what} sent to the PCF (smPolicyId={sm_policy_id})");
+                    return apply_pcf_update_answer(&r, answer, what).await;
                 }
                 Err(e) => e,
             };
@@ -15034,7 +15061,7 @@ fn spawn_pcc_rule_report(
                     _ => true,
                 };
             log::warn!(
-                "ref={r}: PCC rule report to the PCF failed (smPolicyId={sm_policy_id}, attempt \
+                "ref={r}: {what} to the PCF failed (smPolicyId={sm_policy_id}, attempt \
                  {attempt}): {e}{}",
                 if again { "; sent again" } else { "" }
             );
@@ -15043,15 +15070,11 @@ fn spawn_pcc_rule_report(
             }
             tokio::time::sleep(wait).await;
             wait *= 2;
-            let current = lookup_policy_binding(&r).and_then(|b| b.sm_policy_id);
-            if current.as_deref() != Some(sm_policy_id.as_str()) {
-                return;
-            }
         }
     });
 }
 
-/// How often a PCC rule report is sent, and the wait after the first, doubled each time.
+/// How often such an update is sent, and the wait after the first, doubled each time.
 const RULE_REPORT_ATTEMPTS: u32 = 5;
 const RULE_REPORT_WAIT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(20)
@@ -15740,6 +15763,7 @@ mod tests {
     mod limits;
     mod pcc_rules;
     mod qos_flows;
+    mod qos_notification;
     mod restored;
     mod session_modification;
     mod session_release;
@@ -21382,6 +21406,7 @@ mod tests {
                         pcc_sdf: Vec::new(),
                         qos_flows: Vec::new(),
                         qos_unsynced: Default::default(),
+                        qos_not_guaranteed: Default::default(),
                         def_arp: None,
                         pcc_sdf_flow: None,
                         pcc_sdf_unconfirmed: Default::default(),

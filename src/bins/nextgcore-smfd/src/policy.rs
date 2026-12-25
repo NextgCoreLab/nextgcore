@@ -1814,14 +1814,10 @@ pub async fn sm_policy_update_qos_mon_reports(
     post_sm_policy_update(association, &body).await
 }
 
-/// Npcf_SMPolicyControl_Update reporting PCC rules in `ruleReports`: `failures`
+/// The `SmPolicyUpdateContextData` that reports PCC rules in `ruleReports`: `failures`
 /// (#2315, TS 29.512 §4.2.3.16 / §4.2.4.2), and the `allocated` rules, ACTIVE with
 /// SUCC_RES_ALLO in `repPolicyCtrlReqTriggers` (#3155, §4.2.4.14).
-pub async fn sm_policy_update_rule_reports(
-    association: &SmPolicyAssociation,
-    failures: &[serde_json::Value],
-    allocated: &[String],
-) -> Result<serde_json::Value, PolicyError> {
+pub fn rule_report(failures: &[serde_json::Value], allocated: &[String]) -> serde_json::Value {
     let mut body = serde_json::json!({ "ruleReports": failures });
     if !allocated.is_empty() {
         body["repPolicyCtrlReqTriggers"] = serde_json::json!(["SUCC_RES_ALLO"]);
@@ -1830,11 +1826,11 @@ pub async fn sm_policy_update_rule_reports(
             .expect("an array")
             .push(serde_json::json!({ "pccRuleIds": allocated, "ruleStatus": "ACTIVE" }));
     }
-    post_sm_policy_update(association, &body).await
+    body
 }
 
 /// POST an `SmPolicyUpdateContextData` and return the answer's decision.
-async fn post_sm_policy_update(
+pub async fn post_sm_policy_update(
     association: &SmPolicyAssociation,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value, PolicyError> {

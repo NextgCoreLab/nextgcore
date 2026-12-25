@@ -355,7 +355,7 @@ mod tests {
         policy::sm_policy_update(&association, &["RES_MO_RE"], None, None)
             .await
             .expect("update");
-        policy::sm_policy_update_rule_reports(&association, &[], &["r1".to_string()])
+        policy::post_sm_policy_update(&association, &policy::rule_report(&[], &["r1".to_string()]))
             .await
             .expect("rule report");
         policy::sm_policy_update_qos_mon_reports(&association, vec![json!({})])

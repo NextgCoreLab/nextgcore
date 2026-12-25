@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::sync::Mutex;
 
 /// The N1 and the N2 part of each N1N2MessageTransfer.
-type Transfers = Arc<Mutex<Vec<(Vec<u8>, Vec<u8>)>>>;
+pub(super) type Transfers = Arc<Mutex<Vec<(Vec<u8>, Vec<u8>)>>>;
 
 async fn amf() -> (nextgcore_sbi::server::SbiServer, u16, Transfers) {
     let sent = Transfers::default();
@@ -39,15 +39,20 @@ async fn amf() -> (nextgcore_sbi::server::SbiServer, u16, Transfers) {
 }
 
 /// A session of [`Rig`] with an active user plane and an AMF.
-struct Session {
-    rig: Rig,
-    sent: Transfers,
+pub(super) struct Session {
+    pub(super) rig: Rig,
+    pub(super) sent: Transfers,
     _amf: nextgcore_sbi::server::SbiServer,
 }
 
 impl Session {
-    async fn new(psi: u8) -> Self {
-        let rig = Rig::new(psi, 0).await;
+    pub(super) async fn new(psi: u8) -> Self {
+        Self::with_busy_pcf(psi, 0).await
+    }
+
+    /// The PCF answers so many updates with 503 first.
+    pub(super) async fn with_busy_pcf(psi: u8, busy: usize) -> Self {
+        let rig = Rig::new(psi, busy).await;
         let (_amf, port, sent) = amf().await;
         set_amf_1385(&rig.reference, port);
         mark_up_cnx_state(&rig.reference, context::UpCnxState::Activated);
@@ -61,19 +66,19 @@ impl Session {
     }
 
     /// An UpdateNotify: its answer, the rules' N4 modification and the N1 and N2 it led to.
-    async fn notify(&self, decision: Value) -> (Value, Vec<u8>, Vec<u8>, Vec<u8>) {
+    pub(super) async fn notify(&self, decision: Value) -> (Value, Vec<u8>, Vec<u8>, Vec<u8>) {
         self.sent.lock().unwrap().clear();
         let (_, reports, n4) = self.rig.notify(decision).await;
         let (n1, n2) = self.next_transfer().await;
         (reports, n4, n1, n2)
     }
 
-    async fn next_transfer(&self) -> (Vec<u8>, Vec<u8>) {
+    pub(super) async fn next_transfer(&self) -> (Vec<u8>, Vec<u8>) {
         until("a transfer", || !self.sent.lock().unwrap().is_empty()).await;
         self.sent.lock().unwrap().remove(0)
     }
 
-    async fn ran_sends(&self, kind: &str, transfer: &[u8]) -> u16 {
+    pub(super) async fn ran_sends(&self, kind: &str, transfer: &[u8]) -> u16 {
         use base64::Engine as _;
         let n2 = base64::engine::general_purpose::STANDARD.encode(transfer);
         let body = json!({ "n2SmInfoType": kind, "n2SmInfo": n2 }).to_string();
@@ -91,7 +96,7 @@ impl Session {
     }
 
     /// The NG-RAN and the UE take the last command.
-    async fn confirmed(&self) {
+    pub(super) async fn confirmed(&self) {
         let taken = modify_response(&[]);
         assert_eq!(self.ran_sends("PDU_RES_MOD_RSP", &taken).await, 200);
         let complete = mt::PDU_SESSION_MODIFICATION_COMPLETE;
@@ -99,22 +104,22 @@ impl Session {
         assert!(self.rig.binding().qos_unsynced.is_empty());
     }
 
-    fn rules(&self) -> Vec<String> {
+    pub(super) fn rules(&self) -> Vec<String> {
         let rules = self.rig.binding().pcc_sdf;
         rules.into_iter().map(|r| r.rule_id).collect()
     }
 
-    fn qfis(&self) -> Vec<u8> {
+    pub(super) fn qfis(&self) -> Vec<u8> {
         self.rig.binding().qos_flows.iter().map(|f| f.qfi).collect()
     }
 
-    async fn end(self) {
+    pub(super) async fn end(self) {
         cancel_gsm_timer_for_test(&self.rig.reference);
         self.rig.pcf.stop().await.ok();
     }
 }
 
-fn failed(qfis: &[u8]) -> Option<g::QosFlowListWithCause> {
+pub(super) fn failed(qfis: &[u8]) -> Option<g::QosFlowListWithCause> {
     let item = |qfi: &u8| g::QosFlowWithCauseItem {
         qos_flow_identifier: g::QosFlowIdentifier(*qfi),
         cause: g::Cause::RadioNetwork(g::CauseRadioNetwork(
@@ -140,7 +145,7 @@ fn modify_response(qfis: &[u8]) -> Vec<u8> {
 
 /// The flows a Modify Request Transfer adds or modifies, with their profiles, and the QFIs
 /// it releases.
-fn modified(n2: &[u8]) -> (Vec<(u8, g::QosFlowLevelQosParameters)>, Vec<u8>) {
+pub(super) fn modified(n2: &[u8]) -> (Vec<(u8, g::QosFlowLevelQosParameters)>, Vec<u8>) {
     use g::PDUSessionResourceModifyRequestTransferProtocolIEs_EntryValue as Ie;
     let t = nextgcore_ngap_gen::decode_contained::<g::PDUSessionResourceModifyRequestTransfer>(n2)
         .expect("the transfer");
@@ -168,7 +173,7 @@ fn five_qi(qos: &g::QosFlowLevelQosParameters) -> u8 {
 }
 
 /// [`rule`] with the 5QI and ARP `priority` of a flow of its own, and bit rates.
-fn own(id: &str, precedence: u32, direction: &str, five_qi: u8, rates: Value) -> Value {
+pub(super) fn own(id: &str, precedence: u32, direction: &str, five_qi: u8, rates: Value) -> Value {
     let mut decision = rule(id, precedence, VIDEO, direction, "ENABLED");
     decision["qosDecs"][format!("q-{id}")] = json!({
         "qosId": format!("q-{id}"), "5qi": five_qi,

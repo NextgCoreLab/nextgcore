@@ -266,21 +266,28 @@ fn qos_of(decisions: &policy::PccDecisions, id: &str) -> Vec<serde_json::Value> 
         .collect()
 }
 
-fn update_unsynced(sm_context_ref: &str, change: impl FnOnce(&mut qos_flow::Unsynced)) {
+/// Change the policy binding of an SM context and store it: the changed one, or `None` if
+/// there is none.
+pub(crate) fn update_binding(
+    sm_context_ref: &str,
+    change: impl FnOnce(&mut context::PolicyBinding),
+) -> Option<context::PolicyBinding> {
     let ctx = smf_self();
-    let Ok(ctx) = ctx.read() else {
-        return;
+    let ctx = ctx.read().ok()?;
+    let changed = {
+        let mut bindings = ctx.policy_bindings.write().ok()?;
+        let b = bindings.get_mut(sm_context_ref)?;
+        change(b);
+        b.clone()
     };
-    if let Ok(mut bindings) = ctx.policy_bindings.write() {
-        let Some(b) = bindings.get_mut(sm_context_ref) else {
-            return;
-        };
-        if b.qos_unsynced.is_empty() {
-            return;
-        }
-        change(&mut b.qos_unsynced);
-    }
     ctx.persist();
+    Some(changed)
+}
+
+fn update_unsynced(sm_context_ref: &str, change: impl FnOnce(&mut qos_flow::Unsynced)) {
+    if lookup_policy_binding(sm_context_ref).is_some_and(|b| !b.qos_unsynced.is_empty()) {
+        update_binding(sm_context_ref, |b| change(&mut b.qos_unsynced));
+    }
 }
 
 /// The UE has the QoS rules and flow descriptions of the last command (#2665).
@@ -303,6 +310,7 @@ pub(crate) fn note_ran_flows(sm_context_ref: &str, n2_sm_info_type: &str, transf
     if n2_sm_info_type == "PATH_SWITCH_REQ" {
         // The source NG-RAN, and so the target, may not have got these yet.
         failed.retain(|qfi| !binding.qos_unsynced.ran_flows.contains(qfi));
+        qos_notification::after_handover(sm_context_ref);
     } else if !modification_out(sm_context_ref) {
         update_unsynced(sm_context_ref, |u| u.ran_flows.clear());
     }
@@ -321,9 +329,10 @@ pub(crate) fn handed_over(sm_context_ref: &str, accepted: &[u8]) {
         .filter(|qfi| !accepted.contains(qfi) && !known.contains(qfi))
         .collect();
     not_taken_by_ran(sm_context_ref, failed);
+    qos_notification::after_handover(sm_context_ref);
 }
 
-fn not_taken_by_ran(sm_context_ref: &str, failed: Vec<u8>) {
+pub(crate) fn not_taken_by_ran(sm_context_ref: &str, failed: Vec<u8>) {
     if !failed.is_empty() {
         log::warn!("ref={sm_context_ref}: the NG-RAN did not take the QoS flows {failed:?}");
         spawn_flows_gone(sm_context_ref, move |r| {
