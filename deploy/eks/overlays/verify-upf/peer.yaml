@@ -1,0 +1,112 @@
+# Two pods that only wait: scenario.sh runs peer.pl in them. upf-peer-b is the second SMF.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: upf-peer
+  labels:
+    app.kubernetes.io/name: upf-peer
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: upf-peer
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: upf-peer
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: peer
+          # For its perl and its place in the build, not for the AMF in it.
+          image: nextgcore-rust/amf:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sleep", "infinity"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: script
+              mountPath: /verify
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: verify-upf-peer
+---
+# Its name on the UPF's list of allowed peers. No port: nothing is served by name.
+apiVersion: v1
+kind: Service
+metadata:
+  name: upf-peer
+  labels:
+    app.kubernetes.io/name: upf-peer
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: upf-peer
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: upf-peer-b
+  labels:
+    app.kubernetes.io/name: upf-peer-b
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: upf-peer-b
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: upf-peer-b
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: peer
+          # For its perl and its place in the build, not for the AMF in it.
+          image: nextgcore-rust/amf:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sleep", "infinity"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: script
+              mountPath: /verify
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: verify-upf-peer
+---
+# Its name on the UPF's list of allowed peers. No port: nothing is served by name.
+apiVersion: v1
+kind: Service
+metadata:
+  name: upf-peer-b
+  labels:
+    app.kubernetes.io/name: upf-peer-b
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: upf-peer-b

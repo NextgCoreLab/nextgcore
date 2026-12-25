@@ -15,7 +15,7 @@
 #      that drifted (two seed lines).
 #   3. the onnx init container (patches/gnb-d441d-onnx.yaml) adds d440b in
 #      verify and the model path in mode onnx only, and refuses a second run.
-#   4. d441d_shadowing_agrees and d441d_banner pass and fail as they must. So
+#   4. d441d_shadowing_agrees, d441d_end_markers and d441d_banner pass and fail as they must. So
 #      does the onnx arm's model pin (nextgcore#2366): d441d_model_pin is the
 #      manifest's sha256, the digest of model/'s .onnx, and refuses a manifest
 #      without one; d441d_model_pinned passes a gNB's log whose every `NWDAF:
@@ -168,6 +168,19 @@ d441d_shadowing_agrees "${work}/w.log" "${work}/e.log" 5 >/dev/null && not_ok "a
 : > "${work}/none.log"
 d441d_shadowing_agrees "${work}/none.log" "${work}/none.log" 3 >/dev/null && not_ok "no shadowing line passed" || true
 (( fails == before + 3 )) && ok "shadowing: fails on differing lines, another seed, no line" || not_ok "shadowing negatives (${fails})"
+fails=0
+ho='2026-12-24T10:00:00Z [INFO nextgcore_amfd::ngap_handler] HandoverNotify from association 2 (amf_ue_ngap_id=1, ran_ue_ngap_id=1)'
+em='2026-12-24T10:00:00Z [INFO nextgcore_upfd::data_plane] Sent GTP-U End Marker TEID=0x1 to 10.0.0.9:2152'
+printf '%s\n' "${ho}" "${ho/association 2 (*/association 2 rejected: None}" > "${work}/ho.log"
+printf '%s\n' "${em}" > "${work}/em1.log"; printf '%s\n' "${em}" "${em}" > "${work}/em2.log"
+d441d_end_markers "${work}/ho.log" "${work}/em1.log" >/dev/null && (( fails == 0 )) \
+    && ok "End Markers: one for the one handover" || not_ok "End Markers"
+for pair in "ho none" "ho em2" "none none" "none em1"; do
+    d441d_end_markers "${work}/${pair% *}.log" "${work}/${pair#* }.log" >/dev/null && not_ok "End Markers: ${pair} passed" || true
+done
+(( fails == 4 )) && ok "End Markers: fails on none, on two, and without a handover" || not_ok "End Marker negatives (${fails})"
+[[ "$(grep -c '^    d441d_end_markers "\${S}/amf.log" "\${S}/upf.log"' "${here}/scenario.sh")" == 1 ]] \
+    && ok "End Markers: checked once a seed" || not_ok "the run does not check the End Markers"
 fails=0
 printf '%s\n' '2026-11-18T10:00:00Z  WARN nextgsim_demo: DEMO MODE ACTIVE: d440b-model-verify=verify,d441d-predictive-ho=onnx' > "${work}/b.log"
 d441d_banner "${work}/b.log" onnx >/dev/null && ! d441d_banner "${work}/b.log" lsq >/dev/null \

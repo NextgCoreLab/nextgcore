@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# The run of verify-upf, called by k8s/demo-check.sh with NAMESPACE, VERIFY_CASE and OUT set.
+# peer.pl, in the pod upf-peer, is the SMF, the gNB and the data network of verify-upf, a second
+# UPF beside the base one. VERIFY_CASE is one of these cases, or `all`, in this order:
+#
+#   n3-address        #2742  The F-TEIDs carry the UPF's N3 address: that of the pod, and with
+#                            PFCP and GTP-U on two addresses the GTP-U one. With --gtpu-addr
+#                            0.0.0.0 alone the UPF ends and names --gtpu-advertise-addr.
+#   idle-wake         #2743  An Update FAR with the Apply Action alone (BUFF, later FORW): one
+#                            report, the buffered packet arrives, on the same tunnel.
+#   error-indication  #2744  One that names the TEID of another gNB's tunnel ends nothing and is
+#                     #2762  counted; one for the own tunnel gives one report, for that session.
+#                            1000 G-PDUs on an unknown TEID: all counted, few lines in the log.
+#   end-marker        #2745  As an I-UPF it sends an End Marker on, once and behind the G-PDUs,
+#                            each way; one on an unknown TEID gets no answer.
+#   path-switch       #2761  SNDEM in an Update FAR: one End Marker on the old tunnel behind its
+#                            G-PDUs. A wake-up at another gNB sends none.
+#   dscp              #2757  The DSCP of the FAR on N3 and N9, a new one without a new tunnel,
+#                            and the UE's own one on N6.
+#   rule-ies          #2756  A rule with an IE that the UPF does not apply is refused by name,
+#                            and changes nothing.
+#   zero-quota        #2758  A Time Quota of 0 stops the traffic and is reported, a new one
+#                            lets it go on.
+#   n4mb              #2759  A session with no UE address, as an MB-SMF sets it up, forwards.
+#   report-refused    #2763  A usage report refused with cause 64: the next one carries its usage
+#                            too. Refused with cause 65: the session is deleted.
+#   dl-buffer         #2748  Two QoS flows of an idle UE: one report each, their packets arrive
+#                     #2750  with their own QFI, and are counted. Packets that nobody asks for
+#                     #2751  are dropped after 60 s. Not the limit of all buffers together,
+#                            256 MB by default: that is left to the unit tests.
+#   ddn-lost          #2749  The SMF hears no report for 20 s: it is told again, with no new
+#                            packet, and the UE gets the one it waits for.
+#   idle-latency      #2766  One downlink packet a second: how long from the data network to the
+#                            gNB, and how much CPU time the UPF takes meanwhile.
+#   two-smfs          #2760  Two SMFs with a session each. B may not delete A's session. B goes
+#                            without a word: its association and session end, A's traffic loses
+#                            nothing. B comes back.
+#   report-burst      #3242  200 Error Indications at once: each session is reported once.
+#   path-failure      #3242  The gNB answers no Echo Request: one path failure is reported, and
+#                            one recovery when it answers again. Takes about 5 minutes.
+#   restart           #2746  The UPF restarts while the gNB sends on the old TEID: no Error
+#                     #2747  Indication for 60 s, then one. Another TEID and SEID than before.
+#
+# Not here, for it needs the real SMF, AMF or gNB: that smfd asks for the End Marker of a
+# handover (demo-d441d-predictive-ho checks it), that a new 5QI from the PCF gives a new DSCP,
+# that two reports give one paging, and that mbsmfd's own N4mb messages are taken.
+#
+# A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
+# exit 0 only if all pass. At the end no container may have restarted, but for the UPF in
+# `restart`. All goes through kubectl inside the namespace: no port-forward, nothing published.
+# Captures under $OUT/scenario/.
+set -uo pipefail
+: "${NAMESPACE:?}" "${OUT:?}"
+CASE="${VERIFY_CASE:-all}"
+CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ies zero-quota n4mb"
+CASES+=" report-refused dl-buffer ddn-lost idle-latency two-smfs report-burst path-failure restart"
+K=(kubectl -n "${NAMESPACE}")
+S="${OUT}/scenario"
+POLL="${VERIFY_POLL:-3}"
+say() { printf '[scenario] %s\n' "$*"; }
+die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
+[[ "${CASE}" == all || " ${CASES} " == *" ${CASE} "* ]] || die "no case '${CASE}': all ${CASES}"
+mkdir -p "${S}" || die "cannot write ${S}"
+
+wait_for() { # SECS CMD...: until CMD succeeds
+  local end=$(($(date +%s) + $1)); shift
+  until "$@"; do
+    (($(date +%s) < end)) || return 1
+    sleep "${POLL}"
+  done
+}
+upf_log() { "${K[@]}" logs deploy/verify-upf -c upf 2>/dev/null; }
+upf_sh() { "${K[@]}" exec deploy/verify-upf -c upf -- sh -c "$1"; }
+# peer CASE [ARGUMENT...]: peer.pl in upf-peer, or in the pod ${POD}. Its lines go into
+# $S/NAME.txt, where NAME is ${AS} or CASE, and in one line into `told`.
+peer() {
+  local name="${AS:-$1}" rc
+  "${K[@]}" exec "deploy/${POD:-upf-peer}" -c peer -- perl /verify/peer.pl "$1" verify-upf "${@:2}" \
+    >"${S}/${name}.txt" 2>"${S}/${name}.err"
+  rc=$?
+  told="$(xargs <"${S}/${name}.txt")"
+  return "${rc}"
+}
+# as_told CASE LINE: what peer.pl tells is LINE.
+as_told() {
+  peer "$1"
+  seen="${told}"
+  [[ "${told}" == "$2" ]]
+}
+# field KEY TEXT: its value in `key=value` pairs.
+field() { tr ' ' '\n' <<<"$2" | sed -n "s/^$1=//p" | head -1; }
+number() { [[ "$1" =~ ^[0-9]+$ ]]; }
+
+# Each case_* sets `seen`, and returns 0 if that is what must be seen.
+
+# A second upfd in the pod, on loopback, for as long as peer.pl asks it for a session.
+TWO_ADDRESSES='export UPF_PFCP_ALLOWED_PEERS=127.0.0.13 UPF_METRICS_PORT=9099
+/usr/local/bin/nf-binary -c /etc/nextgcore/upf.yaml --pfcp-addr 127.0.0.11 --gtpu-addr 127.0.0.12 --no-dataplane >/dev/null 2>&1 &
+sleep 3
+perl /verify/peer.pl fteid 127.0.0.11 me=127.0.0.13
+kill $!'
+NO_ADDRESS='export UPF_METRICS_PORT=9099
+timeout 10 /usr/local/bin/nf-binary -c /etc/nextgcore/upf.yaml --pfcp-addr 127.0.0.11 --gtpu-addr 0.0.0.0 2>&1
+echo "exit=$?"'
+case_n3-address() {
+  local two none exit
+  peer address
+  two="$(upf_sh "${TWO_ADDRESSES}" 2>"${S}/n3-address-two.err")"
+  none="$(upf_sh "${NO_ADDRESS}" 2>&1)"
+  printf '%s\n' "${none}" >"${S}/n3-address-none.txt"
+  exit="$(field exit "${none}")"
+  none="$(grep -c -- '--gtpu-advertise-addr' <<<"${none}")"
+  seen="${told}, two addresses: ${two:-nothing}, 0.0.0.0: exit=${exit:-none} named=$((none > 0))"
+  [[ -n "$(field upf "${told}")" && "$(field fteid "${told}")" == "$(field upf "${told}")" && "$(field ping "${told}")" == yes ]] \
+    && [[ "${two}" == "fteid=127.0.0.12" && "${none}" != 0 ]] && number "${exit}" && ((exit != 0 && exit != 124))
+}
+
+case_idle-wake() { as_told idle-wake "ping=yes reports=1 idle=0 woken=yes teid=101 after=yes"; }
+
+case_error-indication() {
+  local indications before lines
+  peer error-indication
+  indications="${told}"
+  before="$(upf_log | wc -l)"
+  peer flood
+  sleep "${POLL}"
+  lines=$(($(upf_log | wc -l) - before))
+  seen="${indications}, flood: ${told} log-lines=${lines}"
+  [[ "${indications}" == "foreign=0 unmatched=1 own=1 session=a" && "${told}" == "sent=1000 dropped=1000" ]] \
+    && ((lines >= 0 && lines <= 20))
+}
+
+case_end-marker() { as_told end-marker "gnb=GGGE psa=GE unknown=0"; }
+case_path-switch() { as_told path-switch "ping=yes old=GGGE new=GGG third=GGG markers=1"; }
+case_dscp() { as_told dscp "ping=yes n3=8 updated=10 n6=10 n9=18 teids=101,101"; }
+# 73: Rule creation/modification Failure. The Failed Rule IDs are PDR 2 and FAR 2.
+case_rule-ies() { as_told rule-ies "create=73 rule=000002 sessions=0 ping=yes update=73 far=0100000002 after=yes"; }
+# TIMQU is the second bit of the second octet.
+case_zero-quota() { as_told zero-quota "ping=yes stopped=yes trigger=000200 after=yes"; }
+case_n4mb() { as_told n4mb "sent=3 got=3 errors=0"; }
+
+case_report-refused() {
+  local first second
+  peer report-refused
+  seen="${told}"
+  first="$(field first "${told}")" second="$(field second "${told}")"
+  number "${first}" && number "${second}" && ((first > 0 && second > first)) \
+    && [[ "${told}" == *" deleted=65 refused=2 unknown=1" ]]
+}
+
+case_dl-buffer() {
+  local bytes held
+  peer dl-buffer
+  seen="${told}"
+  bytes="$(field bytes "${told}")" held="$(field held "${told}")"
+  number "${bytes}" && number "${held}" && ((bytes > 0 && held >= 5000)) \
+    && [[ "${told}" == "ping=yes+yes reports=5,9 idle=0 flushed=5:2,9:2 bytes=${bytes} counted=${bytes} held=${held} later=0 expired=5 late=0" ]]
+}
+
+case_ddn-lost() {
+  local ignored
+  peer ddn-lost
+  seen="${told}"
+  ignored="$(field ignored "${told}")"
+  number "${ignored}" && ((ignored >= 4)) && [[ "${told}" == "ping=yes ignored=${ignored} again=yes got=yes" ]]
+}
+
+# The CPU time of the UPF until now, in hundredths of a second.
+cpu() { upf_sh 'cat /proc/1/stat' 2>/dev/null | awk '{print $14 + $15}'; }
+# Both bounds are wide: the numbers are for a comparison of two images on the same cluster.
+case_idle-latency() {
+  local before after median
+  before="$(cpu)"
+  peer idle-latency
+  after="$(cpu)"
+  median="$(field median "${told}")"
+  if ! number "${before}" || ! number "${after}"; then
+    seen="${told}, CPU time: ${before:-none} ${after:-none}"
+    return 1
+  fi
+  seen="${told}, CPU time: $((after - before)) centiseconds"
+  [[ "${told}" == "ping=yes sent=100 got=100 median="* ]] && ((after - before <= 300)) \
+    && awk -v m="${median}" 'BEGIN {exit !(m > 0 && m <= 5)}' \
+    && number "$(field upf_gtpu_socket_dropped_packets_total "${told}")" \
+    && number "$(field upf_tun_dropped_packets_total "${told}")"
+}
+
+told_up() { grep -q '^up=[0-9a-f]* ping=' "${S}/two-smfs-a.txt"; }
+# The associations and sessions that A saw, one after the other.
+counts() { sed -nE 's/^associations=(.*) sessions=(.*)$/\1+\2/p' "${S}/two-smfs-a.txt" | xargs; }
+b_is_gone() { [[ "$(counts)" =~ 2\+2.*\ 1\+1$ ]]; }
+case_two-smfs() {
+  local a first second secs
+  : >"${S}/two-smfs-a.txt"
+  "${K[@]}" exec deploy/upf-peer -c peer -- perl /verify/peer.pl smf-a verify-upf secs=150 \
+    >"${S}/two-smfs-a.txt" 2>"${S}/two-smfs-a.err" &
+  a=$!
+  wait_for 30 told_up
+  POD=upf-peer-b AS=two-smfs-b1 peer smf-b "up=$(field up "$(xargs <"${S}/two-smfs-a.txt")")"
+  first="${told}"
+  secs="$(date +%s)"
+  wait_for 80 b_is_gone
+  secs=$(($(date +%s) - secs))
+  POD=upf-peer-b AS=two-smfs-b2 peer smf-b
+  second="${told}"
+  wait "${a}"
+  told="$(xargs <"${S}/two-smfs-a.txt")"
+  seen="B: ${first}, gone after ${secs}s, back: ${second}, A: ping=$(field ping "${told}")"
+  seen+=" lost=$(field lost "${told}") of $(field sent "${told}"), associations+sessions: $(counts)"
+  # An association and its session need not be counted in the same moment.
+  [[ "${first}" == "ping=yes deletion=65 unauthorized=1" && "${second}" == "ping=yes deletion=none unauthorized=0" ]] \
+    && [[ "$(field ping "${told}")" == yes && "$(field lost "${told}")" == 0 ]] \
+    && [[ "$(counts)" =~ ^1\+1\ (2\+1\ )?2\+2\ (2\+1\ |1\+2\ )?1\+1\ (2\+1\ )?2\+2(\ |$) ]]
+}
+
+case_report-burst() {
+  as_told report-burst "sessions=200 reported=200 twice=0 without_room_path=0 without_room_error_indication=0"
+}
+
+case_path-failure() {
+  local echoes
+  peer path-failure
+  seen="${told}"
+  echoes="$(field echoes "${told}")"
+  number "${echoes}" && ((echoes >= 4)) && [[ "${told}" == "ping=yes echoes=${echoes} failed=1 recovered=1" ]]
+}
+
+told_ready() { grep -q '^ready=yes' "${S}/restart.txt"; }
+case_restart() {
+  local p silent
+  : >"${S}/restart.txt"
+  "${K[@]}" exec deploy/upf-peer -c peer -- perl /verify/peer.pl restart verify-upf \
+    >"${S}/restart.txt" 2>"${S}/restart.err" &
+  p=$!
+  if wait_for 60 told_ready; then
+    upf_log >"${S}/restart-before.log"
+    upf_sh 'kill -TERM 1' >/dev/null 2>&1
+    restarted=1
+  fi
+  wait "${p}"
+  told="$(xargs <"${S}/restart.txt")"
+  seen="${told}"
+  silent="$(field silent "${told}")"
+  # The UPF answers PFCP a moment after its start, from which the 60 s count.
+  number "${silent}" && ((silent >= 50 && silent <= 75)) \
+    && [[ "${told}" == "ready=yes ping=yes silent=${silent} teid=other seid=other after=yes" ]]
+}
+
+for d in verify-upf upf-peer upf-peer-b; do
+  "${K[@]}" rollout status "deployment/${d}" --timeout=180s >/dev/null || die "${d} did not become ready"
+done
+# The UPF looks the names of its allowed peers up every 10 s.
+answers() { AS=first peer fteid; }
+answers_b() { POD=upf-peer-b AS=first-b peer fteid; }
+wait_for 90 answers || die "verify-upf gives upf-peer no session: ${told}"
+if [[ "${CASE}" == all || "${CASE}" == two-smfs ]]; then
+  wait_for 90 answers_b || die "verify-upf gives upf-peer-b no session: ${told}"
+fi
+: >"${S}/results.txt"
+failed="" restarted=0
+for c in ${CASES}; do
+  [[ "${CASE}" == all || "${CASE}" == "${c}" ]] || continue
+  seen="" told=""
+  if "case_${c}"; then v=PASS; else v=FAIL failed+=" ${c}"; fi
+  printf '%s %s: %s\n' "${v}" "${c}" "${seen}" | tee -a "${S}/results.txt"
+done
+upf_log >"${S}/verify-upf.log"
+"${K[@]}" get pods -l 'app.kubernetes.io/name in (verify-upf,upf-peer,upf-peer-b)' \
+  -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.name}={.restartCount} {end}{end}' >"${S}/restarts.txt"
+restarts="$(tr ' ' '\n' <"${S}/restarts.txt" | sort -u | xargs)"
+[[ "${restarts}" == "peer=0 upf=${restarted}" ]] || die "containers restarted, or are not there: ${restarts}"
+[[ -z "${failed}" ]] || die "not every case gave what it must:${failed}"
+say "PASS: $(grep -c . "${S}/results.txt") case(s)"

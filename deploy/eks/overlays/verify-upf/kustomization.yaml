@@ -1,0 +1,28 @@
+# verify-upf: one UPF, checked from its N4, N3 and N6 on running pods. Not a demo, so no mode and
+# no toggles:
+#
+#   k8s/demo-check.sh verify-upf                       every case
+#   VERIFY_CASE=dscp k8s/demo-check.sh verify-upf      one of them (scenario.sh lists them)
+#
+#   upf.yaml           verify-upf, a second UPF, set up as the base one
+#   peer.yaml          upf-peer and upf-peer-b, pods with the stock AMF image that only wait
+#   peer.pl            the SMF, the gNB and the data network that scenario.sh runs in them
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# The base core and its UPF are those of the demo base and are not touched. verify-upf needs the
+# privileges of the base UPF and no others; the peers need none. ClusterIP only and no node
+# change, so EKS, kind and OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - upf.yaml
+  - peer.yaml
+configMapGenerator:
+  - name: verify-upf-peer
+    files:
+      - peer.pl
+generatorOptions:
+  disableNameSuffixHash: true
