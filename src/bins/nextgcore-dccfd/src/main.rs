@@ -509,6 +509,7 @@ async fn main() -> Result<()> {
         Some(coordination) => {
             coordination::enable_coordination(coordination);
             tokio::spawn(coordination::sweep_profiles_forever());
+            tokio::spawn(end_windows_forever());
         }
         None => log::warn!(
             "coordination is off (--coordination, DCCF_COORDINATION, dccf.coordination): this \
@@ -817,15 +818,33 @@ fn parse_subsc(req: &SbiRequest) -> Result<data_mgmt::DataManagementSubsc, Box<S
             "MANDATORY_IE_MISSING",
         )));
     };
-    let sub: data_mgmt::DataManagementSubsc = serde_json::from_str(body).map_err(|e| {
+    let unparseable = |e: serde_json::Error| {
         Box::new(bad_request(
             &format!("Unparseable NnwdafDataManagementSubsc: {e}"),
             "INVALID_MSG_FORMAT",
         ))
-    })?;
+    };
+    let raw: serde_json::Value = serde_json::from_str(body).map_err(unparseable)?;
+    let unsupported = data_mgmt::unsupported_attribute(&raw);
+    let sub: data_mgmt::DataManagementSubsc = serde_json::from_value(raw).map_err(unparseable)?;
     sub.validate()
         .map_err(|e| Box::new(bad_request(e.detail(), "MANDATORY_IE_MISSING")))?;
-    Ok(sub)
+    // #2905: a 201 would tell the consumer that these are done.
+    let not_done =
+        |why: &str| Box::new(coordination::Refusal::Unsupported(why.to_string()).response());
+    if let Some(name) = unsupported {
+        return Err(not_done(&format!("{name} is not supported by this DCCF")));
+    }
+    match sub.check_window(epoch_now()) {
+        Ok(()) => Ok(sub),
+        Err(data_mgmt::WindowError::Past) => Err(not_done(
+            "timePeriod is in the past, and this DCCF has no source of old data",
+        )),
+        Err(data_mgmt::WindowError::Incorrect) => Err(Box::new(bad_request(
+            "timePeriod needs a startTime and a later stopTime",
+            "OPTIONAL_IE_INCORRECT",
+        ))),
+    }
 }
 
 /// `POST /ndccf-datamanagement/v1/subscriptions` — subscribe (#112).
@@ -1143,7 +1162,7 @@ async fn handle_dm_notify(token: &str, req: &SbiRequest) -> SbiResponse {
         raw.len()
     );
 
-    let Some(targets) = dccf_context_fanout_for_token(token, &notif_scope) else {
+    let Some(targets) = dccf_context_fanout_for_token(token, &notif_scope, epoch_now()) else {
         return send_not_found(
             "no producer subscription holds this callback",
             Some("SUBSCRIPTION_NOT_FOUND"),
@@ -1155,43 +1174,81 @@ async fn handle_dm_notify(token: &str, req: &SbiRequest) -> SbiResponse {
         None => body,
     };
     for (sub_id, notify_uri, notif_corr_id) in targets {
-        let Some((host, port)) = parse_host_port(&notify_uri) else {
-            log::warn!(
-                "[DCCF] subscriber {sub_id} has unparseable notificURI: {notify_uri}",
-                notify_uri = nextgcore_sbi::log_redact::redact_last_segment(&notify_uri)
-            );
-            continue;
-        };
-        let path = notify_uri
-            .trim_start_matches("https://")
-            .trim_start_matches("http://");
-        let path_owned = path
-            .find('/')
-            .map(|i| path[i..].to_string())
-            .unwrap_or_else(|| "/".to_string());
         let notif = data_mgmt::DataManagementNotif::with_data(
             notif_corr_id,
             timestamp.clone(),
             body.clone(),
         );
-        let client = SbiClient::for_peer(&host, port);
-        tokio::spawn(async move {
-            match client.post_json(&path_owned, &notif).await {
-                // The consumer no longer has the subscription (TS 29.500 §6.2.3: a
-                // 404 to a notification should end it, SUBSCRIPTION_NOT_FOUND, and
-                // may for any other 404), so neither does this DCCF.
-                Ok(resp) if resp.status == 404 => {
-                    log::info!("[DCCF] consumer of {sub_id} answered 404; subscription removed");
-                    remove_consumer_subscription(&sub_id).await;
-                }
-                Ok(resp) => {
-                    log::debug!("[DCCF] fanout POST {sub_id} -> status={}", resp.status)
-                }
-                Err(e) => log::warn!("[DCCF] fanout POST {sub_id} failed: {e}"),
-            }
-        });
+        send_to_consumer(sub_id, &notify_uri, notif);
     }
     SbiResponse::no_content()
+}
+
+/// POST `notif` to the consumer of `sub_id`, on a task of its own.
+fn send_to_consumer(sub_id: String, notify_uri: &str, notif: data_mgmt::DataManagementNotif) {
+    let Some((host, port)) = parse_host_port(notify_uri) else {
+        log::warn!(
+            "[DCCF] subscriber {sub_id} has unparseable notificURI: {}",
+            nextgcore_sbi::log_redact::redact_last_segment(notify_uri)
+        );
+        return;
+    };
+    let path = notify_uri
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let path_owned = path
+        .find('/')
+        .map(|i| path[i..].to_string())
+        .unwrap_or_else(|| "/".to_string());
+    let client = SbiClient::for_peer(&host, port);
+    tokio::spawn(async move {
+        match client.post_json(&path_owned, &notif).await {
+            // The consumer no longer has the subscription (TS 29.500 §6.2.3: a
+            // 404 to a notification should end it, SUBSCRIPTION_NOT_FOUND, and
+            // may for any other 404), so neither does this DCCF.
+            Ok(resp) if resp.status == 404 => {
+                log::info!("[DCCF] consumer of {sub_id} answered 404; subscription removed");
+                remove_consumer_subscription(&sub_id).await;
+            }
+            Ok(resp) => {
+                log::debug!("[DCCF] fanout POST {sub_id} -> status={}", resp.status)
+            }
+            Err(e) => log::warn!("[DCCF] fanout POST {sub_id} failed: {e}"),
+        }
+    });
+}
+
+/// How often the subscriptions are looked at for the end of their time window. No data of
+/// after the end is sent in between.
+const WINDOW_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+
+async fn end_windows_forever() {
+    loop {
+        tokio::time::sleep(WINDOW_SWEEP_INTERVAL).await;
+        end_windows(epoch_now());
+    }
+}
+
+/// End the subscriptions whose time window is over at `now` (#2905): the consumer gets a
+/// termination notification, and a producer subscription without a consumer is deleted.
+fn end_windows(now: i64) {
+    for sub in context::dccf_context_take_ended(now) {
+        log::info!("[DCCF] the time window of {} is over", sub.id);
+        let notif = data_mgmt::DataManagementNotif::termination(
+            sub.notif_corr_id,
+            rfc3339_now(),
+            "The time window of the subscription is over",
+        );
+        send_to_consumer(sub.id.clone(), &sub.notify_uri, notif);
+        // A task for each: a producer that does not answer delays no other one.
+        for orphaned in dccf_context_release_producer_subs(&sub.id) {
+            if let Some(uri) = orphaned.resource_uri {
+                spawn_detached(
+                    async move { coordination::delete_producer_subscription(&uri).await },
+                );
+            }
+        }
+    }
 }
 
 /// Current time as an RFC 3339 UTC timestamp, for `notifTimestamp`.
@@ -1201,11 +1258,15 @@ async fn handle_dm_notify(token: &str, req: &SbiRequest) -> SbiResponse {
 /// formats a pre-epoch instant wrongly, or omits the `Z`, produces a `DateTime`
 /// a conformant consumer rejects).
 fn rfc3339_now() -> String {
-    let secs = std::time::SystemTime::now()
+    nextgcore_sbi::datetime::epoch_to_rfc3339_signed(epoch_now())
+}
+
+/// Seconds of the epoch.
+fn epoch_now() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    nextgcore_sbi::datetime::epoch_to_rfc3339_signed(secs)
+        .unwrap_or(0)
 }
 
 /// Parse host and port from a URI string
