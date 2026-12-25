@@ -15171,7 +15171,7 @@ fn spawn_pcf_update(
 ) {
     let r = sm_context_ref.to_string();
     tokio::spawn(async move {
-        if let Some(Ok(answer)) = send_pcf_update(&r, &association, what, body).await {
+        if let Some(Ok(answer)) = send_pcf_update(&r, &association, what, None, body).await {
             apply_pcf_update_answer(&r, answer, what).await;
         }
     });
@@ -15182,21 +15182,29 @@ fn spawn_pcf_update(
 struct Refused(bool);
 
 /// Send the PCF an Npcf_SMPolicyControl_Update about `what`: its answer. `body` makes it from
-/// the session as it is at each attempt; `None` ends it.
+/// the session as it is at each attempt; `None` ends it. `limit` holds each attempt back, not
+/// the waits between them.
 async fn send_pcf_update(
     r: &str,
     association: &SmPolicyAssociation,
     what: &'static str,
+    limit: Option<&'static tokio::sync::Semaphore>,
     body: impl Fn(&context::PolicyBinding) -> Option<serde_json::Value> + Send,
 ) -> Option<Result<serde_json::Value, Refused>> {
     let sm_policy_id = &association.sm_policy_id;
     let mut wait = RULE_REPORT_WAIT;
     let mut attempt = 1;
     loop {
+        let permit = match limit {
+            Some(limit) => Some(limit.acquire().await.ok()?),
+            None => None,
+        };
         let current = lookup_policy_binding(r)
             .filter(|b| b.sm_policy_id.as_deref() == Some(sm_policy_id.as_str()));
         let body = current.and_then(|b| body(&b))?;
-        let e = match policy::post_sm_policy_update(association, &body).await {
+        let answer = policy::post_sm_policy_update(association, &body).await;
+        drop(permit);
+        let e = match answer {
             Ok(answer) => {
                 log::info!("ref={r}: {what} sent to the PCF (smPolicyId={sm_policy_id})");
                 return Some(Ok(answer));

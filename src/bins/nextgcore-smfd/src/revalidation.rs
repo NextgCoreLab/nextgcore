@@ -4,11 +4,16 @@
 //! policy before that time: `smf.policy.revalidation_lead_seconds` before it, or halfway to
 //! it when it is nearer than twice that. The time is in the binding, so that it survives a
 //! restart; one that passed meanwhile is asked for at once.
+//!
+//! Many sessions may have the same time, and all may be overdue after a restart: each asks a
+//! random while earlier, and at most [`MAX_AT_THE_PCF`] requests are open at a time.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use nextgcore_core::rand::nextgcore_random32;
 use serde_json::json;
+use tokio::sync::Semaphore;
 
 use crate::{apply_pcf_update_answer, lookup_policy_binding, session_modification, smf_self};
 
@@ -24,6 +29,10 @@ const WHILE_THE_PCF_IS_AWAY: Duration = if cfg!(test) {
     Duration::from_secs(60)
 };
 
+/// The requests of all sessions that may wait for an answer of the PCF at the same time.
+pub(crate) const MAX_AT_THE_PCF: usize = 32;
+static AT_THE_PCF: Semaphore = Semaphore::const_new(MAX_AT_THE_PCF);
+
 pub(crate) fn set_lead(seconds: u32) {
     LEAD_SECONDS.store(seconds, Relaxed);
 }
@@ -37,10 +46,24 @@ fn at_ms(time: &str) -> Option<i64> {
     nextgcore_sbi::datetime::rfc3339_to_epoch_signed(time)?.checked_mul(1000)
 }
 
-/// When to ask for the policy that is to be asked for before `at`.
-fn due_ms(at: i64, now: i64) -> i64 {
+/// When to ask for the policy that is to be asked for before `at`: at the latest `lead` before
+/// it, or halfway to it, and up to another `lead`, or half of what is left, earlier, as `random`
+/// says.
+fn due_ms(at: i64, now: i64, lead: i64, random: u32) -> i64 {
+    let latest = (at - lead).max(now + (at - now) / 2);
+    let spread = lead.min((latest - now) / 2).max(0);
+    latest - i64::from(random) % (spread + 1)
+}
+
+fn due(at: i64, now: i64) -> i64 {
     let lead = i64::from(LEAD_SECONDS.load(Relaxed)) * 1000;
-    (at - lead).max(now + (at - now) / 2)
+    due_ms(at, now, lead, nextgcore_random32())
+}
+
+/// [`WHILE_THE_PCF_IS_AWAY`], and up to half of it more.
+fn while_the_pcf_is_away(random: u32) -> Duration {
+    WHILE_THE_PCF_IS_AWAY
+        + WHILE_THE_PCF_IS_AWAY.mul_f64(f64::from(random) / f64::from(u32::MAX) / 2.0)
 }
 
 /// A decision was stored, onto one with the time `before`.
@@ -55,7 +78,7 @@ pub(crate) fn decided(sm_context_ref: &str, before: Option<&str>) {
     let now = now_ms();
     // Also what ends an exchange with a PCF that answers each request with the same time.
     match at_ms(&time) {
-        Some(at) if at - now >= 1000 => start(sm_context_ref, due_ms(at, now)),
+        Some(at) if at - now >= 1000 => start(sm_context_ref, due(at, now)),
         _ => {
             log::warn!(
                 "ref={sm_context_ref}: the revalidation time {time:?} of the PCF is not in the \
@@ -83,7 +106,7 @@ pub(crate) fn restored() {
     };
     let now = now_ms();
     for (r, at) in times {
-        start(&r, due_ms(at, now));
+        start(&r, due(at, now));
     }
 }
 
@@ -133,7 +156,7 @@ async fn run(r: String, timer: u64, due: i64) {
         let body = |b: &crate::context::PolicyBinding| {
             running(b).then(|| json!({ "repPolicyCtrlReqTriggers": ["RE_TIMEOUT"] }))
         };
-        match crate::send_pcf_update(&r, &association, WHAT, body).await {
+        match crate::send_pcf_update(&r, &association, WHAT, Some(&AT_THE_PCF), body).await {
             None => return,
             // Before the answer is applied, which may have the next time.
             Some(Ok(answer)) => {
@@ -141,7 +164,36 @@ async fn run(r: String, timer: u64, due: i64) {
                 return apply_pcf_update_answer(&r, answer, WHAT).await;
             }
             Some(Err(crate::Refused(true))) => return forget(&r, Some(timer)),
-            Some(Err(crate::Refused(false))) => tokio::time::sleep(WHILE_THE_PCF_IS_AWAY).await,
+            Some(Err(crate::Refused(false))) => {
+                tokio::time::sleep(while_the_pcf_is_away(nextgcore_random32())).await
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_requests_are_spread_before_the_lead_2727() {
+        let (now, lead) = (1_000_000, 10_000);
+        let earliest_and_latest = |left: i64| {
+            let due: Vec<i64> = (0..=20_000)
+                .map(|random| due_ms(now + left, now, lead, random) - now)
+                .collect();
+            (*due.iter().min().unwrap(), *due.iter().max().unwrap())
+        };
+        assert_eq!(earliest_and_latest(3_600_000), (3_580_000, 3_590_000));
+        // Nearer than twice the lead: halfway, and not before a quarter.
+        assert_eq!(earliest_and_latest(8_000), (2_000, 4_000));
+        assert_eq!(due_ms(now + 3_600_000, now, 0, u32::MAX), now + 3_600_000);
+        // One that passed is due.
+        assert!(due_ms(now - 5_000, now, lead, u32::MAX) <= now);
+        assert!(due_ms(0, now, lead, 7) <= now);
+
+        let away = WHILE_THE_PCF_IS_AWAY;
+        assert_eq!(while_the_pcf_is_away(0), away);
+        assert_eq!(while_the_pcf_is_away(u32::MAX), away + away / 2);
     }
 }

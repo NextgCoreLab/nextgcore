@@ -295,3 +295,54 @@ async fn the_revalidation_survives_a_restart_2727() {
     assert_eq!(rig.binding().pcc_decisions.revalidation_time, None);
     rig.pcf.stop().await.ok();
 }
+
+/// #2727: many sessions whose time passed while the SMF was down do not all ask at once, and
+/// each is served in the end, also when the PCF is overloaded at first.
+#[tokio::test]
+async fn overdue_revalidations_are_held_back_2727() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    const SESSIONS: usize = 150;
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let rig = Rig::new(66, 0).await;
+    let counts: Arc<[AtomicUsize; 3]> = Arc::default();
+    let seen = counts.clone();
+    let (pcf, at) = nextgcore_sbi::test_support::sbi_server_on_free_port(move |_: SbiRequest| {
+        let seen = seen.clone();
+        async move {
+            let [open, most, all] = &*seen;
+            most.fetch_max(open.fetch_add(1, SeqCst) + 1, SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            open.fetch_sub(1, SeqCst);
+            let status = if all.fetch_add(1, SeqCst) < 40 {
+                503
+            } else {
+                200
+            };
+            SbiResponse::with_status(status).with_body("{}", "application/json")
+        }
+    })
+    .await;
+    std::env::set_var("PCF_URI", format!("http://127.0.0.1:{}", at.port()));
+
+    let mut overdue = rig.binding();
+    overdue.pcc_decisions.revalidation_time = Some("2020-01-01T00:00:00Z".into());
+    let refs: Vec<String> = (0..SESSIONS).map(|n| format!("overdue-{n}")).collect();
+    {
+        let ctx = smf_self();
+        let ctx = ctx.read().unwrap();
+        let mut bindings = ctx.policy_bindings.write().unwrap();
+        bindings.extend(refs.iter().map(|r| (r.clone(), overdue.clone())));
+    }
+    revalidation::restored();
+    let waits = |r: &String| {
+        lookup_policy_binding(r).is_some_and(|b| b.pcc_decisions.revalidation_time.is_some())
+    };
+    until("all answers", || !refs.iter().any(waits)).await;
+    let [_, most, all] = &*counts;
+    assert_eq!(all.load(SeqCst), SESSIONS + 40);
+    let most = most.load(SeqCst);
+    assert!((2..=revalidation::MAX_AT_THE_PCF).contains(&most), "{most}");
+    pcf.stop().await.ok();
+    rig.pcf.stop().await.ok();
+}
