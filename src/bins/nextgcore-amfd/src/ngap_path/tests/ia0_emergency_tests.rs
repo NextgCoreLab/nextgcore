@@ -401,6 +401,11 @@ async fn an_emergency_context_that_authenticates_is_no_longer_unauthenticated() 
         "precondition: registered for emergency services, unauthenticated"
     );
     assert!(server.emergency.is_unauthenticated_emergency(id));
+    let set_up = crate::ngap_asn1::tests::ics_response_pdu(id, ran);
+    server
+        .handle_initial_context_setup_response(ASSOC, &set_up)
+        .await
+        .expect("handled");
     take_sent_ngap(&mut server);
     seen.lock().expect("seen").clear();
 

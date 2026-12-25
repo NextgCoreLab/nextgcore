@@ -46,6 +46,11 @@ impl AsRekeying {
         }
     }
 
+    /// Whether the gNB has not answered a request with a key.
+    fn key_is_open(&self) -> bool {
+        self.unanswered.iter().any(Option::is_some)
+    }
+
     /// The UE is at another gNB, on the AS keys of the handover. The gNB before does not
     /// answer any more, and a key it did not take is due again.
     pub(super) fn gnb_changed(&mut self) {
@@ -72,10 +77,98 @@ impl NgapServer {
         self.send_due_as_key(amf_ue_ngap_id).await;
     }
 
-    /// The AS keys that had to wait. Called when messages were handled.
+    /// The AS keys and the SECURITY MODE COMMANDs that had to wait. Called when messages were
+    /// handled.
     pub(crate) async fn process_waiting_as_keys(&mut self) {
         for amf_ue_ngap_id in std::mem::take(&mut self.waiting_as_keys) {
-            self.send_due_as_key(self.ue_id_now(amf_ue_ngap_id)).await;
+            let amf_ue_ngap_id = self.ue_id_now(amf_ue_ngap_id);
+            self.send_waiting_security_mode_command(amf_ue_ngap_id)
+                .await;
+            self.send_due_as_key(amf_ue_ngap_id).await;
+        }
+    }
+
+    /// Take the NAS security context of `state`, whose K_AMF is new, into use with the SECURITY
+    /// MODE COMMAND `plain`. Not while an N2 procedure with a key runs for the UE (§6.9.5.1
+    /// rule 2): the INITIAL CONTEXT SETUP, a handover, or a UE CONTEXT MODIFICATION with a
+    /// K_gNB. The command waits for its end then, as long as a command that the UE does not
+    /// answer lasts: all runs of T3560. After that the procedure is aborted like that one,
+    /// which releases the connection.
+    pub(super) async fn start_security_mode_control(
+        &mut self,
+        amf_ue_ngap_id: u64,
+        mut state: UeNasContext,
+        plain: Vec<u8>,
+    ) -> Result<()> {
+        state.gmm_fsm.transition_to_security_mode();
+        self.ue_auth_state.insert(amf_ue_ngap_id, state);
+        // No NGAP PDU: it was not sent yet.
+        self.arm_retx(
+            amf_ue_ngap_id,
+            NasProcTimer::T3560,
+            Vec::new(),
+            RetxNas::Protected {
+                plain,
+                sht: security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
+            },
+        );
+        let (retransmissions, _) = NasProcTimer::T3560.config(&self.timer_configs);
+        self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            if let Some(retx) = s.retx.as_mut() {
+                let one_run = retx.deadline.saturating_duration_since(Instant::now());
+                retx.deadline += one_run * retransmissions;
+                retx.retries = u32::MAX;
+            }
+        });
+        self.send_waiting_security_mode_command(amf_ue_ngap_id)
+            .await;
+        Ok(())
+    }
+
+    /// Send the SECURITY MODE COMMAND that waits for UE `amf_ue_ngap_id`, if there is one and
+    /// no N2 procedure with a key runs any more.
+    async fn send_waiting_security_mode_command(&mut self, amf_ue_ngap_id: u64) {
+        let Some(state) = self.ue_auth_state.get(amf_ue_ngap_id) else {
+            return;
+        };
+        let (nas, association_id, ran_ue_ngap_id) = match &state.retx {
+            Some(NasRetx {
+                timer: NasProcTimer::T3560,
+                ngap_pdu,
+                nas: nas @ RetxNas::Protected { .. },
+                ..
+            }) if ngap_pdu.is_empty() => (nas.clone(), state.association_id, state.ran_ue_ngap_id),
+            _ => return,
+        };
+        let being_set_up = state.initial_context_setup_request_sent
+            && !state.initial_context_setup_response_received;
+        if being_set_up || state.as_rekeying.key_is_open() || self.handover_runs(amf_ue_ngap_id) {
+            if self.waiting_as_keys.insert(amf_ue_ngap_id) {
+                log::debug!("UE {amf_ue_ngap_id}: the Security Mode Command waits for the gNB");
+            }
+            return;
+        }
+        let RetxNas::Protected { plain, sht } = &nas else {
+            return;
+        };
+        let protected = self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            nas_security::nas_5gs_security_encode(&mut s.amf_ue, plain, *sht)
+        });
+        let Some(protected) = protected.flatten() else {
+            log::error!("UE {amf_ue_ngap_id}: the Security Mode Command could not be protected");
+            return;
+        };
+        let sent = self
+            .send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &protected)
+            .await;
+        match sent {
+            Ok(ngap_pdu) => {
+                self.arm_retx(amf_ue_ngap_id, NasProcTimer::T3560, ngap_pdu, nas);
+                log::info!("Security Mode Command sent to UE {amf_ue_ngap_id} (protected)");
+            }
+            Err(e) => {
+                log::warn!("UE {amf_ue_ngap_id}: the Security Mode Command was not sent: {e}")
+            }
         }
     }
 

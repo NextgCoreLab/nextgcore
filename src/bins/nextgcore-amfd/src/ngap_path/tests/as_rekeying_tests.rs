@@ -65,6 +65,12 @@ fn sent_keys(server: &mut NgapServer, id: u64) -> Vec<(u64, Option<Vec<u8>>, boo
 
 /// The UE is authenticated again on its connection, up to the SECURITY MODE COMMAND.
 async fn authenticated_again(server: &mut NgapServer, id: u64, ran: u32, tmsi: u32, kind: u8) {
+    has_authenticated(server, id, ran, tmsi, kind).await;
+    assert_eq!(commands(server).len(), 1);
+}
+
+/// The UE is authenticated again on its connection: its AUTHENTICATION RESPONSE is right.
+async fn has_authenticated(server: &mut NgapServer, id: u64, ran: u32, tmsi: u32, kind: u8) {
     let ue = server.ue_auth_state.get(id).expect("UE").amf_ue;
     let request = local_guti_registration_request(kind, tmsi);
     let protected = |plain: &[u8], count| {
@@ -80,9 +86,14 @@ async fn authenticated_again(server: &mut NgapServer, id: u64, ran: u32, tmsi: u
     assert_eq!(asked.len(), 1, "{asked:02x?}");
     let response = protected(&authentication_response(), ue.ul_count + 2);
     uplink(server, id, ran, &response).await;
-    let command = downlink_nas(server);
-    assert_eq!(command.len(), 1, "{command:02x?}");
-    assert_eq!(command[0][9], message_type::SECURITY_MODE_COMMAND);
+}
+
+/// The SECURITY MODE COMMANDs sent, and no other NAS message.
+fn commands(server: &mut NgapServer) -> Vec<Vec<u8>> {
+    let sent = downlink_nas(server);
+    let is_command = |nas: &Vec<u8>| nas[9] == message_type::SECURITY_MODE_COMMAND;
+    assert!(sent.iter().all(is_command), "{sent:02x?}");
+    sent
 }
 
 /// The SECURITY MODE COMPLETE at uplink NAS COUNT `count`; the K_gNB that belongs to it.
@@ -368,5 +379,193 @@ async fn a_rollback_and_a_late_answer_keep_key_and_chain_together() {
         (2, nextgcore_kdf_nh_gnb(&[0xB0; 32], &nh)),
         "the chain of the key the gNB has"
     );
+    server.forget_ue(id);
+}
+
+/// What the SECURITY MODE COMMAND of a second authentication has to wait for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Runs {
+    /// The UE CONTEXT MODIFICATION with the key of the authentication before.
+    Modification,
+    ContextSetup,
+    Handover,
+}
+
+/// A UE that has authenticated while `runs`, and the K_AMF of that authentication.
+async fn authenticated_while(server: &mut NgapServer, id: u64, ran: u32, runs: Runs) -> [u8; 32] {
+    let tmsi = 0x3458_0000 + ran;
+    connected_ue(server, id, ran, tmsi);
+    match runs {
+        Runs::Modification => {
+            let new_kamf = |s: &mut UeNasContext| s.amf_ue.replace_kamf([0xB0; 32]);
+            server.ue_auth_state.with_mut(id, new_kamf);
+            // One without a key before it, whose answer is not the one to wait for.
+            server.send_ue_ambr_modification(id).await.expect("sent");
+            server.as_key_after_security_mode(id).await;
+            assert_eq!(sent_keys(server, id).len(), 2);
+        }
+        Runs::ContextSetup => {
+            let open = |s: &mut UeNasContext| s.initial_context_setup_response_received = false;
+            server.ue_auth_state.with_mut(id, open);
+        }
+        Runs::Handover => {
+            server.handover_target_assoc.insert(id, (NEW_GNB, 9));
+        }
+    }
+    has_authenticated(server, id, ran, tmsi, INITIAL).await;
+    server.process_waiting_as_keys().await;
+    assert_eq!(commands(server), [[0u8; 0]; 0], "{runs:?}: it waits");
+    let ue = server.ue_auth_state.get(id).expect("UE").amf_ue;
+    assert_ne!(ue.kamf, [0xB0; 32]);
+    ue.kamf
+}
+
+/// #3458, §6.9.5.1 rule 2: the SECURITY MODE COMMAND waits until the N2 procedure with a key
+/// has ended, however it ends, and is sent once then. A new T3560 supervises it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_security_mode_command_waits_for_the_key_at_the_gnb_3458() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let mut rig = rig().await;
+    let _guamis = super::serve_only_local_guami();
+    let server = &mut rig.server;
+    let ends = [
+        (Runs::Modification, None),
+        (Runs::Modification, Some(0)),
+        (Runs::ContextSetup, None),
+        (Runs::Handover, None),
+    ];
+    for (n, (runs, refused)) in (0u32..).zip(ends) {
+        let (id, ran) = (34_580_000 + u64::from(n), 34_580 + n);
+        let kamf = authenticated_while(server, id, ran, runs).await;
+        let mut at = (ASSOC, ran);
+        match runs {
+            Runs::Modification => {
+                gnb_answers(server, NEW_GNB, id, ran, None).await;
+                gnb_answers(server, ASSOC, id, ran, None).await;
+                server.process_waiting_as_keys().await;
+                assert!(commands(server).is_empty(), "not the answer to the key");
+                gnb_answers(server, ASSOC, id, ran, refused).await;
+                let as_key = keys(server, id).0;
+                assert_eq!(as_key == OLD_KGNB, refused.is_some(), "of the first one");
+            }
+            Runs::ContextSetup => {
+                let response = crate::ngap_asn1::tests::ics_response_pdu(id, ran);
+                let handled = server.handle_initial_context_setup_response(ASSOC, &response);
+                handled.await.expect("handled");
+            }
+            Runs::Handover => {
+                let notify = super::handover_notify_pdu(id, 9);
+                let arrived = server.handle_handover_notify(NEW_GNB, &notify).await;
+                arrived.expect("handled");
+                at = (NEW_GNB, 9);
+            }
+        }
+        // A reject of a command that was not sent answers nothing.
+        let _ = take_sent_ngap(server);
+        let plain_is_processed = |s: &mut UeNasContext| s.secure_exchange = false;
+        server.ue_auth_state.with_mut(id, plain_is_processed);
+        let reject = [0x7E, 0, message_type::SECURITY_MODE_REJECT, 24];
+        let pdu = super::handler_tests::uplink_nas_transport(id, at.1, &reject);
+        let _ = server.handle_uplink_nas_transport(at.0, &pdu).await;
+        assert!(take_sent_ngap(server).is_empty(), "{runs:?}: discarded");
+        assert!(server.ue_auth_state.contains(id), "{runs:?}");
+
+        server.process_waiting_as_keys().await;
+        let sent = take_sent_ngap(server);
+        assert_eq!(sent.len(), 1, "{runs:?}");
+        assert_eq!(sent[0].0, at.0, "{runs:?}: where the UE is");
+        let s = server.ue_auth_state.get(id).expect("UE");
+        assert_eq!(s.amf_ue.kamf, kamf);
+        assert!(s.awaits_security_mode_complete(), "{runs:?}");
+        let retx = s.retx.expect("T3560");
+        assert_eq!((retx.retries, &retx.ngap_pdu), (0, &sent[0].1), "{runs:?}");
+        server.waiting_as_keys.insert(id);
+        server.process_waiting_as_keys().await;
+        assert!(take_sent_ngap(server).is_empty(), "{runs:?}: once");
+
+        // The gNB gets the key of this authentication after the COMPLETE.
+        if at.0 == ASSOC {
+            let new = security_mode_complete(server, id, ran, 0).await;
+            assert_eq!(sent_keys(server, id), [(ASSOC, Some(new.to_vec()), true)]);
+        }
+        server.forget_ue(id);
+    }
+}
+
+/// A UE CONTEXT MODIFICATION without a key holds nothing up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_security_mode_command_does_not_wait_for_a_ue_ambr_3458() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let mut rig = rig().await;
+    let _guamis = super::serve_only_local_guami();
+    let server = &mut rig.server;
+    let (id, ran, tmsi) = (34_580_020, 34_600, 0x3458_0020);
+    connected_ue(server, id, ran, tmsi);
+    server.send_ue_ambr_modification(id).await.expect("sent");
+    let _ = take_sent_ngap(server);
+    authenticated_again(server, id, ran, tmsi, INITIAL).await;
+    server.forget_ue(id);
+}
+
+/// The wait has a limit, all runs of T3560: a gNB that answers after more than one of them
+/// still gets the command to send, and one that does not answer loses the UE's connection.
+/// A connection that ends, or an authentication that is started again, ends the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gnb_that_does_not_answer_does_not_hold_the_ue_3458() {
+    let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let mut rig = rig().await;
+    let _paging = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    let _guamis = super::serve_only_local_guami();
+    let server = &mut rig.server;
+
+    let (id, ran) = (34_580_010, 34_590);
+    authenticated_while(server, id, ran, Runs::Modification).await;
+    let (retransmissions, one_run) = NasProcTimer::T3560.config(&server.timer_configs);
+    let limit = one_run * (retransmissions + 1);
+    let left = |server: &NgapServer| {
+        let retx = server.ue_auth_state.get(id).expect("UE").retx;
+        retx.expect("T3560").deadline - Instant::now()
+    };
+    assert!(left(server) <= limit && left(server) > limit - one_run / 2);
+    let passes = |server: &NgapServer, time: Duration| {
+        server.ue_auth_state.with_mut(id, |s| {
+            s.retx.as_mut().expect("T3560").deadline -= time;
+        });
+    };
+    passes(server, one_run * retransmissions);
+    server.process_nas_timers().await.expect("timers");
+    assert!(take_sent_ngap(server).is_empty(), "not before the limit");
+    gnb_answers(server, ASSOC, id, ran, None).await;
+    gnb_answers(server, ASSOC, id, ran, None).await;
+    server.process_waiting_as_keys().await;
+    assert_eq!(commands(server).len(), 1, "a late answer");
+    assert!(left(server) <= one_run, "of the command itself");
+    server.forget_ue(id);
+
+    authenticated_while(server, id, ran, Runs::Modification).await;
+    server.ue_auth_state.with_mut(id, |s| {
+        s.retx.as_mut().expect("T3560").deadline = Instant::now();
+    });
+    server.process_nas_timers().await.expect("timers");
+    let sent = take_sent_ngap(server);
+    let sent: Vec<_> = sent
+        .iter()
+        .map(|(_, pdu)| super::handler_tests::decode_sent(pdu))
+        .collect();
+    let release = super::handler_tests::Sent::Other(Some(g::ID_UE_CONTEXT_RELEASE as u16));
+    assert_eq!(sent, [release], "no command");
+    server.process_waiting_as_keys().await;
+    gnb_answers(server, ASSOC, id, ran, None).await;
+    server.process_waiting_as_keys().await;
+    assert!(take_sent_ngap(server).is_empty());
+    server.forget_ue(id);
+
+    // The association of the gNB is lost: nothing is sent on another one.
+    let (id, ran) = (34_580_011, 34_591);
+    authenticated_while(server, id, ran, Runs::Modification).await;
+    super::connection_end_tests::end(server, "complete", id, ran).await;
+    server.process_waiting_as_keys().await;
+    assert!(commands(server).is_empty());
     server.forget_ue(id);
 }
