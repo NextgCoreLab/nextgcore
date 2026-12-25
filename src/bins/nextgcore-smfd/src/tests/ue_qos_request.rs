@@ -157,8 +157,11 @@ async fn a_request_that_is_not_served_is_rejected_2740() {
     s.rig
         .answer(403, json!({ "cause": "POLICY_CONTEXT_DENIED" }));
     assert_eq!(s.rejects(20, &voice).await, 29);
+    // Twice, as it is asked once more (#2728).
     s.rig.answer(503, json!({}));
-    assert_eq!(s.rejects(21, &voice).await, 31);
+    s.rig.answer(503, json!({}));
+    let (status, n1) = s.asks(21, &voice).await;
+    assert_eq!((status, n1[3], n1[4]), (504, REJECT, 26));
     s.rig
         .answer(403, json!({ "cause": "ERROR_CONFLICTING_REQUEST" }));
     assert_eq!(s.asks(22, &voice).await, (204, Vec::new()));
@@ -169,8 +172,8 @@ async fn a_request_that_is_not_served_is_rejected_2740() {
     without_filters["pccRules"]["ue-1"]["flowInfos"] = Value::Null;
     s.rig.answer(200, without_filters);
     assert_eq!(s.rejects(24, &voice).await, 37);
-    let updates = s.rig.updates(6).await;
-    assert_eq!(updates[5]["ruleReports"][0]["pccRuleIds"], json!(["ue-1"]));
+    let updates = s.rig.updates(7).await;
+    assert_eq!(updates[6]["ruleReports"][0]["pccRuleIds"], json!(["ue-1"]));
     assert!(s.rules().is_empty());
 
     let mut on_default = granted();
@@ -178,8 +181,8 @@ async fn a_request_that_is_not_served_is_rejected_2740() {
     on_default["qosDecs"]["q-ue-1"]["maxbrDl"] = json!("1 Mbps");
     s.rig.answer(200, on_default);
     assert_eq!(s.rejects(25, &voice).await, 37);
-    let updates = s.rig.updates(8).await;
-    assert_eq!(updates[7]["ruleReports"][0]["ruleStatus"], "INACTIVE");
+    let updates = s.rig.updates(9).await;
+    assert_eq!(updates[8]["ruleReports"][0]["ruleStatus"], "INACTIVE");
     assert!(s.rules().is_empty(), "the rule nobody uses is gone");
     s.end().await;
 }

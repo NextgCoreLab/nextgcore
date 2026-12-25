@@ -3394,6 +3394,7 @@ dependencies = [
  "nextgcore-upfd",
  "p256",
  "proptest",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml",

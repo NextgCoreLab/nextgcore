@@ -173,3 +173,17 @@ usage now rest=700
 usage before features=100 threshold=none
 usage before reported=none next_threshold=none
 usage before rest=none
+pcf-choice now internet=201/EST-ACCEPT at=0/1 ims=201/EST-ACCEPT at_ims=1/0
+pcf-choice now nrf=fails known=201/EST-ACCEPT at=0/1 unknown=504/EST-REJECT-38 at_unknown=0/0
+pcf-choice now none=504/EST-REJECT-38 at_none=0/0
+pcf-choice now busy=201/EST-ACCEPT at_busy=0/2 broken=504/EST-REJECT-38 at_broken=0/2 denied=403/EST-REJECT-29 at_denied=0/1
+pcf-choice before internet=201/EST-ACCEPT at=1/0 ims=201/EST-ACCEPT at_ims=1/0
+pcf-choice before nrf=fails known=201/EST-ACCEPT at=0/0 unknown=201/EST-ACCEPT at_unknown=0/0
+pcf-choice before none=201/EST-ACCEPT at_none=1/0
+pcf-choice before busy=201/EST-ACCEPT at_busy=1/0 broken=201/EST-ACCEPT at_broken=1/0 denied=201/EST-ACCEPT at_denied=1/0
+default-qos now create=9/8/NOT_PREEMPT
+default-qos now notified=204 triggers=DEF_QOS_CH subscribed=8/5/MAY_PREEMPT command=1
+default-qos now again=204 updates=0
+default-qos before create=none
+default-qos before notified=204 triggers=SE_AMBR_CH subscribed=none command=0
+default-qos before again=204 updates=1
