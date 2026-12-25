@@ -45,15 +45,7 @@ spec:
               drop: [ALL]
           readinessProbe:
             exec:
-              command:
-                - curl
-                - -sf
-                - --http2-prior-knowledge
-                - --max-time
-                - "3"
-                - -o
-                - /dev/null
-                - http://127.0.0.1:7777/nnrf-disc/v1/nf-instances?target-nf-type=SMF&requester-nf-type=AMF
+              command: ["/usr/local/bin/nf-healthcheck"]
             periodSeconds: 5
             timeoutSeconds: 5
           resources:
