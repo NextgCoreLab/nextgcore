@@ -48,13 +48,6 @@ const STRANGER: &str = "sepp.stranger.example";
 /// The SEPP context, the profile and the forward policy are process-wide.
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The exporter secret of the last TLS connection a client opened.
-static LAST_EXPORTER: Mutex<Option<Vec<u8>>> = Mutex::new(None);
-
-fn keep_exporter(_host: &str, secret: Vec<u8>) {
-    *LAST_EXPORTER.lock().unwrap() = Some(secret);
-}
-
 /// A CA and the certificates it issues, in a directory removed on drop.
 struct Pki {
     dir: PathBuf,
@@ -222,7 +215,6 @@ impl Home {
 
     /// A client of the N32 listener whose certificate has these names.
     fn peer(&self, names: &[&str]) -> Peer {
-        nextgcore_sbi::client::register_tls_exporter_hook(keep_exporter);
         let (cert, key) = self.pki.issue(names);
         let mut config = SbiClientConfig::new("localhost", self.port)
             .with_request_timeout(Duration::from_secs(10))
@@ -231,7 +223,11 @@ impl Home {
         config.client_cert = Some(cert);
         config.client_key = Some(key);
         config.pool_size = 1;
-        Peer(SbiClient::new(config).without_redirects())
+        Peer(
+            SbiClient::new(config)
+                .without_redirects()
+                .with_tls_exporter_secret(),
+        )
     }
 }
 
@@ -340,7 +336,6 @@ impl Peer {
         let (status, body) = self.negotiate(fqdn, Value::Null).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["selectedSecCapability"], "PRINS");
-        let secret = LAST_EXPORTER.lock().unwrap().take().expect("TLS exporter");
         let request = SecParamExchReqData {
             sender: Some(fqdn.to_string()),
             n32f_context_id: prins::generate_n32f_context_id(),
@@ -351,18 +346,24 @@ impl Peer {
             ipx_provider_sec_info_list: n32c_handler::local_ipx_provider_sec_info(fqdn),
             sender_api_root: None,
         };
-        let (status, body) = self
-            .post(
-                "/n32c-handshake/v1/exchange-params",
-                serde_json::to_value(&request).unwrap(),
-            )
-            .await;
-        assert_eq!(status, 200, "{body}");
-        let answer: SecParamExchRspData = serde_json::from_value(body).unwrap();
-        // Derive the initiator's side of the keys from this connection.
-        n32c_handler::set_n32c_tls_exporter_secret(HOME, secret);
+        let mut http = SbiRequest::post("/n32c-handshake/v1/exchange-params");
+        http.http
+            .set_content(serde_json::to_string(&request).unwrap());
+        http.http.set_header("Content-Type", "application/json");
+        let answer = self.0.send_request(http).await.unwrap();
+        assert_eq!(answer.status, 200, "{:?}", answer.http.content);
+        // The initiator's side of the keys comes from this connection.
+        let secret = answer.tls_exporter_secret.expect("TLS exporter");
+        let answer: SecParamExchRspData =
+            serde_json::from_str(&answer.http.content.unwrap()).unwrap();
         let mut home = SeppNode::new(0, HOME);
-        n32c_handler::handle_exchange_params_response(&mut home, &request, &answer).unwrap();
+        n32c_handler::handle_exchange_params_response(
+            &mut home,
+            &request,
+            &answer,
+            Some(secret.as_bytes()),
+        )
+        .unwrap();
         let security = home.n32f_security.unwrap();
         let mut ctx = PrinsContext::new(
             security.local_context_id,
@@ -801,6 +802,202 @@ async fn a_dialled_peer_is_the_configured_sepp_with_the_configured_plmns() {
             }
         }
     }
+}
+
+/// Both mechanisms on, and `security` as `--peer-security`.
+fn set_peer_security(entries: &[(&str, SecurityCapability)]) {
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|(fqdn, security)| (fqdn.to_string(), *security))
+        .collect();
+    let ctx = sepp_self();
+    let mut c = ctx.write().unwrap();
+    c.security_capability.tls = true;
+    c.security_capability.prins = true;
+    let own = c.security_capability.clone();
+    c.peer_policy = c.peer_policy.clone().with_security(&entries, &own).unwrap();
+}
+
+/// TS 33.501 §13.5: the responding SEPP selects by its local policy. A peer that
+/// does not offer the configured mechanism is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_responder_selects_the_configured_mechanism() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    use SecurityCapability::{Prins, Tls};
+    for (configured, offer, wanted) in [
+        (Some(Prins), json!(["TLS", "PRINS"]), Some("PRINS")),
+        (Some(Prins), json!(["TLS"]), None),
+        (Some(Prins), json!(["TLS", "NONE"]), None),
+        (Some(Tls), json!(["TLS", "PRINS"]), Some("TLS")),
+        (Some(Tls), json!(["PRINS"]), None),
+        (None, json!(["TLS", "PRINS"]), Some("TLS")),
+        (None, json!(["PRINS"]), Some("PRINS")),
+    ] {
+        let home = Home::start(true).await;
+        let entries: Vec<_> = configured.iter().map(|c| (A, *c)).collect();
+        set_peer_security(&entries);
+        let what = format!("{configured:?} {offer}");
+        let request = json!({ "sender": A, "supportedSecCapabilityList": offer });
+        let path = "/n32c-handshake/v1/exchange-capability";
+        let (status, body) = home.peer(&[A]).post(path, request).await;
+        match wanted {
+            Some(selected) => {
+                assert_eq!(status, 200, "{what}: {body}");
+                assert_eq!(body["selectedSecCapability"], selected, "{what}");
+            }
+            None => {
+                assert_eq!(status, 403, "{what}: {body}");
+                assert_eq!(body["cause"], "NEGOTIATION_NOT_ALLOWED", "{what}");
+                let kept = node(A).map(|n| n.negotiated_security_scheme);
+                assert!(!matches!(kept, Some(Tls | Prins)), "{what}: {kept:?}");
+            }
+        }
+    }
+}
+
+/// The dialling SEPP offers the configured mechanism only, and an answer that
+/// selects another one fails the handshake.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_initiator_offers_the_configured_mechanism_only() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    use SecurityCapability::{Prins, Tls};
+    let pki = Pki::new();
+    let (client_cert, client_key) = pki.issue(&[HOME]);
+    let tls = N32TlsConfig {
+        client_cert: Some(client_cert),
+        client_key: Some(client_key),
+        ca_cert: Some(pki.path("ca.crt")),
+        ..Default::default()
+    };
+    for (configured, offer, answer, established) in [
+        (Some(Prins), json!(["PRINS"]), "TLS", false),
+        (Some(Tls), json!(["TLS"]), "PRINS", false),
+        (Some(Tls), json!(["TLS"]), "TLS", true),
+        (None, json!(["TLS", "PRINS"]), "TLS", true),
+        (None, json!(["TLS", "PRINS"]), "NONE", false),
+        (Some(Prins), json!(["PRINS"]), "NONE", false),
+        (Some(Tls), json!(["TLS"]), "NONE", false),
+    ] {
+        reset_home(SbiProfile::Production, false);
+        let entries: Vec<_> = configured.iter().map(|c| (A, *c)).collect();
+        set_peer_security(&entries);
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let keep = seen.clone();
+        let (cert, key) = pki.issue(&["localhost", A]);
+        let (_server, addr) = sbi_server_on_free_port_with(
+            |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+            move |req: SbiRequest| {
+                let body: Value = serde_json::from_str(&req.http.content.unwrap()).unwrap();
+                keep.lock().unwrap().push(body);
+                let answer = json!({ "sender": A, "selectedSecCapability": answer });
+                async move { SbiResponse::ok().with_json_body(&answer).unwrap() }
+            },
+        )
+        .await;
+        let root = format!("https://localhost:{}", addr.port());
+        let outcome = initiate_n32c_handshake(A, &root, None, Some(&tls)).await;
+        let what = format!("{configured:?} {answer}: {outcome:?}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{what}: only the capability exchange");
+        assert_eq!(seen[0]["supportedSecCapabilityList"], offer, "{what}");
+        assert_eq!(outcome.is_ok(), established, "{what}");
+        if let Err(error) = outcome {
+            assert!(error.contains("did not offer"), "{error}");
+            let kept = node(A).unwrap();
+            assert_ne!(kept.handshake_state, HandshakeState::Established);
+            assert_eq!(kept.negotiated_security_scheme, SecurityCapability::Null);
+        }
+    }
+}
+
+/// TS 29.573 §5.3.2.1: the keys of a PRINS context come from the TLS connection
+/// that carried the parameter exchange, however the peer SEPP is addressed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prins_handshake_with_an_ip_address_as_api_root() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    reset_home(SbiProfile::Production, true);
+    let pki = Pki::new();
+    let (client_cert, client_key) = pki.issue(&[HOME]);
+    let tls = N32TlsConfig {
+        client_cert: Some(client_cert),
+        client_key: Some(client_key),
+        ca_cert: Some(pki.path("ca.crt")),
+        ..Default::default()
+    };
+    // Peer A, with its side of the context.
+    let peer = Arc::new(Mutex::new(SeppNode::new(0, HOME)));
+    let keep = peer.clone();
+    let (cert, key) = pki.issue(&[A]);
+    let (_server, addr) = sbi_server_on_free_port_with(
+        |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+        move |req: SbiRequest| {
+            let body = req.http.content.unwrap();
+            let answer = if req.header.uri.ends_with("/exchange-capability") {
+                json!({ "sender": A, "selectedSecCapability": "PRINS" })
+            } else {
+                let request = serde_json::from_str(&body).unwrap();
+                let secret = req.tls_exporter_secret.as_ref().map(|s| s.as_bytes());
+                let mut node = keep.lock().unwrap();
+                node.negotiated_security_scheme = SecurityCapability::Prins;
+                let mut answer =
+                    n32c_handler::handle_exchange_params_request(&mut node, &request, secret)
+                        .unwrap();
+                answer.sender = Some(A.to_string());
+                serde_json::to_value(answer).unwrap()
+            };
+            async move { SbiResponse::ok().with_json_body(&answer).unwrap() }
+        },
+    )
+    .await;
+    let root = format!("https://127.0.0.1:{}", addr.port());
+    let outcome = initiate_n32c_handshake(A, &root, None, Some(&tls)).await;
+    assert_eq!(outcome.unwrap().security, SecurityCapability::Prins);
+    let ours = node(A).unwrap().n32f_security.unwrap();
+    let theirs = peer.lock().unwrap().n32f_security.clone().unwrap();
+    assert_eq!(ours.kid, theirs.kid);
+    assert!(ours.key_material == theirs.key_material, "the same keys");
+}
+
+/// A response has the exporter secret of its own connection, and only for a
+/// client that asks for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_has_the_exporter_secret_of_its_connection() {
+    let pki = Pki::new();
+    let seen = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let keep = seen.clone();
+    let (cert, key) = pki.issue(&["localhost"]);
+    let (_server, addr) = sbi_server_on_free_port_with(
+        |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+        move |req: SbiRequest| {
+            let shown = format!("{req:?}");
+            let secret = req.tls_exporter_secret.unwrap().as_bytes().to_vec();
+            assert!(!shown.contains(&format!("{secret:?}")), "in Debug");
+            keep.lock().unwrap().push(secret);
+            async { SbiResponse::with_status(204) }
+        },
+    )
+    .await;
+    let client = || {
+        let mut config = SbiClientConfig::new("localhost", addr.port()).with_https();
+        config.ca_cert = Some(pki.path("ca.crt"));
+        config.pool_size = 2;
+        SbiClient::new(config)
+    };
+    // Two connections of one client to one host, used in turn.
+    let asks = client().with_tls_exporter_secret();
+    for _ in 0..4 {
+        let answer = asks.send_request(SbiRequest::get("/x")).await.unwrap();
+        let secret = answer.tls_exporter_secret.clone().unwrap();
+        assert_eq!(secret.as_bytes(), seen.lock().unwrap().last().unwrap());
+        assert!(!format!("{answer:?}").contains(&format!("{:?}", secret.as_bytes())));
+    }
+    {
+        let seen = seen.lock().unwrap();
+        assert_ne!(seen[0], seen[1], "another connection");
+        assert_eq!(seen[0], seen[2], "the first connection again");
+    }
+    let answer = client().send_request(SbiRequest::get("/x")).await.unwrap();
+    assert!(answer.tls_exporter_secret.is_none());
 }
 
 /// The dev profile without certificates, as the lab stacks run it: a peer with

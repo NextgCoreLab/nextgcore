@@ -7,7 +7,7 @@ DIR has, of the request NAME and the subscription sent after it (NAME.after):
 
   NAME.txt, NAME.after.txt   the answer with its headers and curl's own line
   NAME.sent                  what identifies the body that was sent: the callback URI of
-                             a subscription, or sha256=<hash>
+                             a subscription, or sha256=<hash> or parts=<hash>
   NAME.nrf, NAME.target      what the two home NFs logged in the meantime
   NAME.sepp                  what the home SEPP logged in the meantime
 
@@ -81,7 +81,7 @@ def seen(directory, name, why):
     sent, arrived = read(directory, f'{name}.sent').strip(), '-'
     if isinstance(body.get('nfInstances'), list) and 'NF Discovery: target=AMF, requester=SMF' in nrf:
         arrived = 'query'
-    elif sent and (body.get('nfStatusNotificationUri') == sent or f' {sent}\n' in target):
+    elif sent and (body.get('nfStatusNotificationUri') == sent or sent in target.split()):
         arrived = 'body'
     detail = str(body.get('detail', '-'))
     if why != '-' and why in detail + '\n' + read(directory, f'{name}.sepp'):

@@ -365,6 +365,13 @@ impl SeppContext {
         }
     }
 
+    /// The security mechanisms for peer SEPP `fqdn`
+    /// ([`PeerPolicy::security_with`]).
+    pub fn security_with(&self, fqdn: &str) -> SecurityCapabilityConfig {
+        self.peer_policy
+            .security_with(fqdn, &self.security_capability)
+    }
+
     pub fn init(&mut self, max_node: usize, max_assoc: usize) {
         if self.initialized.load(Ordering::SeqCst) {
             return;
