@@ -36,3 +36,8 @@ pc-events first=2 once=1 other_slice=0
 pc-events once=404
 pc-events after=404
 pc-events silent_consumers=200 waits=0
+bsf-binding no_bsf=none
+bsf-binding bsf_is_there=10\.45\.0\.9
+bsf-binding bsf_restarted=10\.45\.0\.9
+bsf-binding ipv6=2001:db8:2869::/64
+bsf-binding ethernet=0a-00-00-28-69-01 asked=1

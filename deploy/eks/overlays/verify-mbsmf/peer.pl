@@ -416,7 +416,9 @@ sub started { my ($service) = @_; # what an SMF is told at START
 }
 
 # --- a stand-in MB-UPF: PFCP (TS 29.244) ----------------------------------------------------------
-my %mb_upf = (does => 'serve', deletes => 1); # serve, refuse, ignore (the MBS IEs) or silent
+# What it does is serve, refuse, ignore (the MBS IEs) or silent. It `started` at that time, and has
+# an association or not.
+my %mb_upf = (does => 'serve', deletes => 1, started => 1000, associated => 0);
 my @pfcp; # the requests of the MB-SMF: [type, IEs], one that is sent again once
 sub pfcp { my ($type) = @_; return map { $_->[1] } grep { $_->[0] == $type } @pfcp }
 sub ie { my ($type, @value) = @_; my $v = join '', @value; return pack('nn', $type, length $v) . $v }
@@ -443,15 +445,15 @@ sub on_pfcp {
     my ($seq, $ies) = unpack 'a4a*', substr $in, $flags & 1 ? 12 : 4;
     push @pfcp, [$type, $ies] unless $seq{$seq}++;
     my $address = pack 'C4', 127, 0, 0, 1;
-    my ($node, $recovery, $ok) = (ie(60, "\0", $address), ie(96, pack 'N', 1), ie(19, "\1"));
+    my ($node, $recovery, $ok) = (ie(60, "\0", $address), ie(96, pack 'N', $mb_upf{started}), ie(19, "\1"));
     my ($seid, $out);
     if ($type == 1) { $out = $recovery }
-    elsif ($type == 5) { $out = $node . $ok . $recovery }
+    elsif ($type == 5) { $mb_upf{associated} = 1; $out = $node . $ok . $recovery }
     elsif ($type == 54 && $mb_upf{deletes}) { $seid = "\0" x 8; $out = $ok }
     elsif ($type == 50 && $mb_upf{does} ne 'silent') {
         $seid = substr +(find($ies, 57))[0], 1, 8;
-        $out = $node . ($mb_upf{does} eq 'refuse' ? ie(19, chr 73) . ie(114, "\0", pack 'n', 1) : $ok . ie(57, "\2", pack('NN', 0, 7), $address));
-        if ($mb_upf{does} eq 'serve') { # 192.0.2.7:40007, and 192.0.2.7 to 232.1.2.3 with a C-TEID
+        $out = $node . (!$mb_upf{associated} ? ie(19, chr 72) : $mb_upf{does} eq 'refuse' ? ie(19, chr 73) . ie(114, "\0", pack 'n', 1) : $ok . ie(57, "\2", pack('NN', 0, 7), $address));
+        if ($mb_upf{does} eq 'serve' && $mb_upf{associated}) { # 192.0.2.7:40007, and 192.0.2.7 to 232.1.2.3 with a C-TEID
             $out .= ie(8, ie(56, $_), ie(308, pack 'CnC4', 1, 40007, 192, 0, 2, 7)) for find($ies, 1, 56);
             $out .= ie(303, ie(306, pack 'CNC5C5', 0, 16909060, 4, 232, 1, 2, 3, 4, 192, 0, 2, 7)) if grep { 1 & ord } find($ies, 300, 307);
         }
@@ -610,15 +612,43 @@ sub case_ingress {
     show(release => ask('DELETE', $r->{headers}{location} // '/none')->{status}, deletions => scalar(() = pfcp(54)));
 
     my (@failed, @deletions);
-    for (['refuse', 1], ['ignore', 1], ['ignore', 0], ['silent', 1]) {
+    for (['refuse', 1], ['ignore', 1], ['silent', 1], ['ignore', 0]) {
         my $before = () = pfcp(54);
         @mb_upf{qw(does deletes)} = @$_;
         push @failed, said(create('310802', 'BROADCAST'));
         push @deletions, (() = pfcp(54)) - $before;
     }
-    show(refused => $failed[0], ignored => $failed[1], undeleted => $failed[2], silent => $failed[3], deletions => join(',', @deletions), sessions => sessions());
+    show(refused => $failed[0], ignored => $failed[1], silent => $failed[2], undeleted => $failed[3], deletions => join(',', @deletions), sessions => sessions());
     @mb_upf{qw(does deletes)} = ('serve', 1);
     show(again => create('310802', 'BROADCAST')->{status}, action => unpack('H*', join '', find((pfcp(50))[-1], 3, 44)), sessions => sessions());
+}
+
+# The MB-UPF restarts: its heartbeats say so, and it gets the session again with its addresses.
+sub case_mb_upf_restart {
+    start(MB_UPF_ADDR => '127.0.0.1', UPF_PFCP_PORT => mb_upf());
+    my $created = create('311301', 'MULTICAST')->{status};
+    run(15, sub { pfcp(1) });
+    show(create => $created, heartbeat => pfcp(1) ? 'yes' : 'no', associations => scalar(() = pfcp(5)));
+    @mb_upf{qw(started associated)} = (2000, 0);
+    run(30, sub { pfcp(50) >= 2 });
+    run(1);
+    my @asked = pfcp(50);
+    my $again = sub { @asked > 1 ? join(',', map { unpack 'H*', $_ } find($asked[-1], @_)) : 'none' };
+    show(associations => scalar(() = pfcp(5)), establishments => scalar @asked, flags => $again->(300, 307),
+        transport => $again->(300, 306), tunnel => $again->(1, 2, 308));
+    show(started('311301'), new => create('311302', 'MULTICAST')->{status});
+}
+
+# A Session Deletion that is not answered goes out again, until it is.
+sub case_deletion_retry {
+    start(MB_UPF_ADDR => '127.0.0.1', UPF_PFCP_PORT => mb_upf());
+    my $s = created('312201', 'MULTICAST');
+    $mb_upf{deletes} = 0;
+    show(release => ask('DELETE', $s)->{status}, sessions => sessions(), deletions => scalar(() = pfcp(54)));
+    $mb_upf{deletes} = 1;
+    run(30, sub { pfcp(54) >= 2 });
+    run(12);
+    show(deletions => scalar(() = pfcp(54)));
 }
 
 sub case_self_test {

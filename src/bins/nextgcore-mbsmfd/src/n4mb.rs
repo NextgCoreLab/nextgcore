@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,15 +30,15 @@ use nextgcore_pfcp::mbs::{
     MbsSessionIdentifier, MulticastTransport, N4mbControlInformation, SsmAddress,
 };
 use nextgcore_pfcp::message::{
-    build_message, parse_message, AssociationSetupRequest, HeartbeatResponse, PfcpMessage,
-    SessionDeletionRequest, SessionEstablishmentRequest, SessionReportResponse,
+    build_message, parse_message, AssociationSetupRequest, HeartbeatRequest, HeartbeatResponse,
+    PfcpMessage, SessionDeletionRequest, SessionEstablishmentRequest, SessionReportResponse,
 };
 use nextgcore_pfcp::types::{
     ApplyAction, Bitrate, CreateFar, CreatePdr, CreateQer, DestinationInterface, FSeid, GateStatus,
     NodeId, OuterHeaderCreation, Pdi, PfcpCause, SourceInterface,
 };
 use tokio::net::UdpSocket;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 
 use crate::service_info::MbsQosFlow;
 
@@ -51,6 +51,10 @@ pub const DEFAULT_N1: u32 = 2;
 
 /// How many given-up establishments a late answer is still matched to.
 const MAX_ABANDONED: usize = 256;
+
+/// How often a refused Session Deletion is sent again, once for each pass of
+/// [`crate::n4mb_restore::supervise`].
+const DELETION_RETRIES: u32 = 10;
 
 /// How the media of an MBS session reaches the MB-UPF (TS 29.244 §5.34.2.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +79,16 @@ pub struct N4mbEstablishParams {
     pub multicast_transport: bool,
     /// The QoS flows, each with the flow descriptions of its media component.
     pub flows: Vec<(MbsQosFlow, Vec<String>)>,
+    /// The addresses to allocate again, for a session that the MB-UPF lost (TS 23.527
+    /// §8.2.2).
+    pub restores: Option<Allocated>,
+}
+
+/// The addresses an MB-UPF allocated for a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Allocated {
+    pub ingress: Option<(IpAddr, u16)>,
+    pub transport: Option<MulticastTransport>,
 }
 
 /// Precedence of a PDR with an SDF filter, and of one that takes what is left.
@@ -92,9 +106,15 @@ pub fn build_establishment_request(p: &N4mbEstablishParams) -> SessionEstablishm
     req.n4mb_control = Some(N4mbControlInformation {
         session_id: p.session_id.clone(),
         area_session_id: None,
-        provide_ll_ssm: p.multicast_transport,
+        provide_ll_ssm: p.multicast_transport && p.restores.is_none(),
         join_session_ssm: matches!(p.source, MediaSource::Multicast(_)),
+        restoration: p.restores.is_some(),
+        transport: p.restores.and_then(|r| r.transport),
     });
+    let ingress = match p.restores.and_then(|r| r.ingress) {
+        Some((addr, port)) => LocalIngressTunnel::Assigned { addr, port },
+        None => LocalIngressTunnel::Choose { ipv6: false },
+    };
 
     let mut pdr_id = 0;
     for (flow, descriptions) in &p.flows {
@@ -110,7 +130,7 @@ pub fn build_establishment_request(p: &N4mbEstablishParams) -> SessionEstablishm
             let mut pdi = Pdi::new(SourceInterface::Core);
             pdi.sdf_filter = filter.map(|f| sdf_filter(f));
             if p.source == MediaSource::Tunnel {
-                pdi.local_ingress_tunnel = Some(LocalIngressTunnel::Choose { ipv6: false });
+                pdi.local_ingress_tunnel = Some(ingress);
             }
             pdr_id += 1;
             let precedence = match filter {
@@ -170,6 +190,8 @@ pub struct EstablishOutcome {
     pub ingress: Option<(IpAddr, u16)>,
     /// The low layer SSM and C-TEID; present with multicast transport.
     pub transport: Option<MulticastTransport>,
+    /// The PFCP association the session belongs to.
+    pub association: u32,
 }
 
 /// Errors from the N4mb PFCP node.
@@ -185,6 +207,8 @@ pub enum N4mbError {
         rule: Option<FailedRuleId>,
         offending_ie: Option<u16>,
     },
+    /// The MB-UPF refused the Session Deletion, and may still have the session.
+    DeletionRejected(PfcpCause),
     /// The UPF accepted the Session Establishment without allocating this.
     Incomplete(&'static str),
     /// No response after N1 retransmissions (T1 each).
@@ -214,6 +238,9 @@ impl std::fmt::Display for N4mbError {
                     f.write_str("; this UPF probably has no MBS support")?;
                 }
                 Ok(())
+            }
+            Self::DeletionRejected(c) => {
+                write!(f, "PFCP session deletion rejected: {}", c.name())
             }
             Self::Incomplete(what) => write!(
                 f,
@@ -250,6 +277,26 @@ pub struct N4mbSessionReport {
     pub downlink_data: bool,
 }
 
+/// The PFCP association with the MB-UPF. All sessions of one end with it: a later
+/// Association Setup makes the MB-UPF delete them (TS 29.244 §6.2.6.2.2).
+#[derive(Debug, Default)]
+struct Association {
+    up: bool,
+    /// How many there have been; the number of the present one while it is up.
+    number: u32,
+    /// The Recovery Time Stamp of the MB-UPF in the heartbeats of this one. The stamp
+    /// in the Association Setup is not to be used (TS 23.527 §8.1A).
+    peer_started: Option<u32>,
+}
+
+/// A session whose deletion the MB-UPF did not confirm.
+#[derive(Debug)]
+struct Undeleted {
+    remote_seid: u64,
+    association: u32,
+    retries_left: u32,
+}
+
 /// A long-lived N4mb PFCP node toward one MB-UPF (TS 29.244). [mbsmfd-02]
 pub struct N4mbPfcpNode {
     socket: Arc<UdpSocket>,
@@ -257,16 +304,17 @@ pub struct N4mbPfcpNode {
     cp_addr: [u8; 4],
     recovery_time_stamp: u32,
     seq: AtomicU32,
-    associated: AtomicBool,
+    association: Mutex<Association>,
+    /// Told when the association is lost or set up.
+    association_changed: Notify,
     /// Held during an Association Setup: a second one would end the sessions set up
     /// since the first (TS 29.244 §6.2.6.2.2).
     associating: tokio::sync::Mutex<()>,
-    /// How many associations there have been, so that one is given up only once.
-    associations: AtomicU32,
     pending: Arc<PendingTable>,
     /// Sequence numbers of the last Session Establishments given up without an
     /// answer. The session of a late answer is deleted.
     abandoned: Mutex<VecDeque<u32>>,
+    undeleted: Mutex<Vec<Undeleted>>,
     t1: Duration,
     n1: u32,
     /// Session Reports received from the MB-UPF, in arrival order (#76).
@@ -308,11 +356,12 @@ impl N4mbPfcpNode {
             // #995: NTP-era seconds (TS 29.244 §8.2.65), not Unix seconds.
             recovery_time_stamp: nextgcore_pfcp::recovery_time::now(),
             seq: AtomicU32::new(1),
-            associated: AtomicBool::new(false),
+            association: Default::default(),
+            association_changed: Notify::new(),
             associating: tokio::sync::Mutex::new(()),
-            associations: AtomicU32::new(0),
             pending: Arc::new(Mutex::new(HashMap::new())),
             abandoned: Mutex::new(VecDeque::new()),
+            undeleted: Default::default(),
             t1,
             n1,
             reports: Arc::new(Mutex::new(Vec::new())),
@@ -364,7 +413,10 @@ impl N4mbPfcpNode {
                                          establishment was given up; deleting it"
                                     );
                                     let node = self.clone();
-                                    tokio::spawn(async move { node.discard_session(seid).await });
+                                    let association = self.first_live_association();
+                                    tokio::spawn(async move {
+                                        node.discard_session(seid, association).await
+                                    });
                                 } else {
                                     log::debug!("[N4mb] unsolicited PFCP seq={seq}, ignoring");
                                 }
@@ -395,15 +447,68 @@ impl N4mbPfcpNode {
             .map(|f| f.seid)
     }
 
-    /// Delete a session nobody here holds. Without an answer it stays on the MB-UPF
-    /// until the association ends.
-    pub async fn discard_session(&self, remote_seid: u64) {
-        if let Err(e) = self.release_session(remote_seid).await {
-            log::error!(
-                "[N4mb] the Session Deletion of remote_seid=0x{remote_seid:016x} failed: {e}; \
-                 the MB-UPF keeps the session until the association ends"
+    /// Delete a session of the PFCP association numbered `association` that nobody
+    /// here holds any more. When that fails it is kept for [`Self::retry_deletions`].
+    /// Returns whether the MB-UPF confirmed the deletion.
+    pub async fn discard_session(&self, remote_seid: u64, association: u32) -> bool {
+        if association < self.first_live_association() {
+            log::info!(
+                "[N4mb] remote_seid=0x{remote_seid:016x} ended with its PFCP association; \
+                 no Session Deletion is sent"
             );
+            return false;
         }
+        let Err(e) = self.release_session(remote_seid).await else {
+            return true;
+        };
+        log::warn!(
+            "[N4mb] the Session Deletion of remote_seid=0x{remote_seid:016x} failed: {e}; \
+             it will be sent again"
+        );
+        self.undeleted
+            .lock()
+            .expect("undeleted list poisoned")
+            .push(Undeleted {
+                remote_seid,
+                association,
+                retries_left: DELETION_RETRIES,
+            });
+        false
+    }
+
+    /// Send the Session Deletions again that failed. One whose association has ended
+    /// is dropped, its session ended too.
+    pub async fn retry_deletions(&self) {
+        let take = || std::mem::take(&mut *self.undeleted.lock().expect("undeleted poisoned"));
+        let mut kept = Vec::new();
+        let mut silent = false;
+        for mut session in take() {
+            if session.association < self.first_live_association() {
+                continue;
+            }
+            if silent {
+                kept.push(session);
+                continue;
+            }
+            let seid = session.remote_seid;
+            match self.release_session(seid).await {
+                Ok(()) => log::info!("[N4mb] remote_seid=0x{seid:016x} is deleted at last"),
+                Err(e) if session.retries_left <= 1 => log::error!(
+                    "[N4mb] the Session Deletion of remote_seid=0x{seid:016x} failed: {e}. \
+                     Given up after {DELETION_RETRIES} retries; the MB-UPF keeps the session \
+                     until the PFCP association ends"
+                ),
+                Err(e) => {
+                    silent = matches!(e, N4mbError::Timeout);
+                    session.retries_left -= 1;
+                    kept.push(session);
+                }
+            }
+        }
+        self.undeleted
+            .lock()
+            .expect("undeleted poisoned")
+            .append(&mut kept);
     }
 
     /// Answer a UP-initiated request, or return `false` when the message is not
@@ -428,7 +533,10 @@ impl N4mbPfcpNode {
         match msg {
             // §6.2.3.2: "a node shall be prepared to receive a Heartbeat Request at
             // any time and shall reply with a Heartbeat Response."
-            PfcpMessage::HeartbeatRequest(_) => {
+            PfcpMessage::HeartbeatRequest(req) => {
+                if src == self.upf_dest {
+                    self.saw_recovery_time(req.recovery_time_stamp);
+                }
                 let resp = PfcpMessage::HeartbeatResponse(HeartbeatResponse::new(
                     self.recovery_time_stamp,
                 ));
@@ -537,7 +645,76 @@ impl N4mbPfcpNode {
 
     /// True once a PFCP association with the MB-UPF has been established.
     pub fn is_associated(&self) -> bool {
-        self.associated.load(Ordering::Acquire)
+        self.association().up
+    }
+
+    fn association(&self) -> std::sync::MutexGuard<'_, Association> {
+        self.association.lock().expect("association poisoned")
+    }
+
+    /// The number of the present PFCP association, or without one, of the next. The
+    /// sessions of an earlier one do not exist at the MB-UPF any more.
+    pub fn first_live_association(&self) -> u32 {
+        let association = self.association();
+        association.number + u32::from(!association.up)
+    }
+
+    /// Resolves when the association was lost or set up since the last call.
+    pub async fn association_changed(&self) {
+        self.association_changed.notified().await;
+    }
+
+    /// Give up the association numbered `number`, unless that has happened already.
+    fn lose_association(&self, number: u32, why: &str) {
+        let mut association = self.association();
+        if association.up && association.number == number {
+            association.up = false;
+            drop(association);
+            log::error!(
+                "[N4mb] the PFCP association with {} is lost: {why}",
+                self.upf_dest
+            );
+            self.association_changed.notify_one();
+        }
+    }
+
+    /// Ask the MB-UPF for a heartbeat (TS 23.527 §8.1A). When none of the N1
+    /// retransmissions is answered, or it has restarted, the association is lost.
+    pub async fn check_peer(&self) {
+        let number = {
+            let association = self.association();
+            if !association.up {
+                return;
+            }
+            association.number
+        };
+        let request =
+            PfcpMessage::HeartbeatRequest(HeartbeatRequest::new(self.recovery_time_stamp));
+        match self.transact(request, None).await {
+            Ok((_, PfcpMessage::HeartbeatResponse(r))) => {
+                self.saw_recovery_time(r.recovery_time_stamp)
+            }
+            Ok(_) => log::warn!("[N4mb] the answer to a Heartbeat Request is of another type"),
+            Err(e) => self.lose_association(number, &format!("no heartbeat, {e}")),
+        }
+    }
+
+    /// The MB-UPF says when it started. Later than it said before: it has restarted.
+    /// An earlier time is from a message that was overtaken.
+    fn saw_recovery_time(&self, stamp: u32) {
+        let mut association = self.association();
+        if !association.up || stamp == 0 {
+            return;
+        }
+        match association.peer_started {
+            None => association.peer_started = Some(stamp),
+            Some(before) if nextgcore_pfcp::recovery_time::is_newer(stamp, before) => {
+                let number = association.number;
+                drop(association);
+                self.lose_association(number, "the MB-UPF has restarted");
+            }
+            Some(_) => {}
+        }
     }
 
     /// Ensure a PFCP association exists (TS 29.244 §6.2.6.1). Idempotent: once
@@ -557,8 +734,13 @@ impl N4mbPfcpNode {
             .await?;
         match resp {
             PfcpMessage::AssociationSetupResponse(r) if r.cause.is_success() => {
-                self.associations.fetch_add(1, Ordering::AcqRel);
-                self.associated.store(true, Ordering::Release);
+                {
+                    let mut association = self.association();
+                    association.up = true;
+                    association.number += 1;
+                    association.peer_started = None;
+                }
+                self.association_changed.notify_one();
                 log::info!("[N4mb] PFCP association established with {}", self.upf_dest);
                 Ok(())
             }
@@ -579,19 +761,14 @@ impl N4mbPfcpNode {
         params: &N4mbEstablishParams,
     ) -> Result<EstablishOutcome, N4mbError> {
         let had_association = self.is_associated();
-        let associations = self.associations.load(Ordering::Acquire);
+        let number = self.association().number;
         match self.try_establish(params).await {
             Err(N4mbError::EstablishmentRejected {
                 cause: PfcpCause::NoEstablishedPfcpAssociation,
                 ..
             }) if had_association => {
-                let one_at_a_time = self.associating.lock().await;
                 // Unless another create has set up a new one in the meantime.
-                if self.associations.load(Ordering::Acquire) == associations {
-                    log::warn!("[N4mb] the MB-UPF has no association with this MB-SMF any more");
-                    self.associated.store(false, Ordering::Release);
-                }
-                drop(one_at_a_time);
+                self.lose_association(number, "the MB-UPF does not know it");
                 self.try_establish(params).await
             }
             result => result,
@@ -603,6 +780,7 @@ impl N4mbPfcpNode {
         params: &N4mbEstablishParams,
     ) -> Result<EstablishOutcome, N4mbError> {
         self.ensure_association().await?;
+        let association = self.association().number;
 
         let req = build_establishment_request(params);
         // SEID toward the UP is 0 for the initial establishment (§7.2.2.4.2).
@@ -630,28 +808,36 @@ impl N4mbPfcpNode {
             .find_map(|c| match c.local_ingress_tunnel {
                 Some(LocalIngressTunnel::Assigned { addr, port }) => Some((addr, port)),
                 _ => None,
-            });
+            })
+            // What was asked for by address need not be answered.
+            .or(params.restores.and_then(|r| r.ingress));
+        let transport = r
+            .n4mb_transport
+            .or(params.restores.and_then(|r| r.transport));
         let missing = if params.source == MediaSource::Tunnel && ingress.is_none() {
             Some("an ingress tunnel")
-        } else if params.multicast_transport && r.n4mb_transport.is_none() {
+        } else if params.multicast_transport && transport.is_none() {
             Some("a low layer SSM")
         } else {
             None
         };
         if let Some(missing) = missing {
-            self.discard_session(remote_seid).await;
+            self.discard_session(remote_seid, association).await;
             return Err(N4mbError::Incomplete(missing));
         }
         Ok(EstablishOutcome {
             remote_seid,
             ingress,
-            transport: r.n4mb_transport,
+            transport,
+            association,
         })
     }
 
     /// Release a previously-established N4mb session (TS 29.244 §7.5.4). The
-    /// request is addressed to the UP-allocated `remote_seid`.
-    pub async fn release_session(&self, remote_seid: u64) -> Result<(), N4mbError> {
+    /// request is addressed to the UP-allocated `remote_seid`. `Ok` when the MB-UPF does
+    /// not have the session (any more).
+    async fn release_session(&self, remote_seid: u64) -> Result<(), N4mbError> {
+        let number = self.association().number;
         let (_h, resp) = self
             .transact(
                 PfcpMessage::SessionDeletionRequest(SessionDeletionRequest::new()),
@@ -659,7 +845,15 @@ impl N4mbPfcpNode {
             )
             .await?;
         match resp {
-            PfcpMessage::SessionDeletionResponse(_) => Ok(()),
+            PfcpMessage::SessionDeletionResponse(r) => match r.cause {
+                cause if cause.is_success() => Ok(()),
+                PfcpCause::SessionContextNotFound => Ok(()),
+                PfcpCause::NoEstablishedPfcpAssociation => {
+                    self.lose_association(number, "the MB-UPF does not know it");
+                    Ok(())
+                }
+                cause => Err(N4mbError::DeletionRejected(cause)),
+            },
             _ => Err(N4mbError::UnexpectedResponse),
         }
     }
@@ -669,6 +863,8 @@ impl N4mbPfcpNode {
 #[cfg(test)]
 pub(crate) mod test_upf {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+
     use nextgcore_pfcp::message::{
         AssociationSetupResponse, CreatedPdr, SessionDeletionResponse, SessionEstablishmentResponse,
     };
@@ -706,6 +902,15 @@ pub(crate) mod test_upf {
         pub forgot_association: Arc<AtomicBool>,
         /// How long an establishment's answer takes.
         pub delay: Arc<Mutex<Duration>>,
+        /// The cause in the answer to a Session Deletion.
+        pub deletion_cause: Arc<Mutex<PfcpCause>>,
+        /// Whether anything is answered at all.
+        pub reachable: Arc<AtomicBool>,
+        /// The Recovery Time Stamp of its heartbeats.
+        started: Arc<AtomicU32>,
+        /// Whether its addresses are others now: the port and the C-TEID are
+        /// one higher. Sessions cannot be restored with the old ones.
+        pub moved: Arc<AtomicBool>,
     }
 
     impl TestUpf {
@@ -718,21 +923,36 @@ pub(crate) mod test_upf {
                 answers_deletion: Arc::new(AtomicBool::new(true)),
                 forgot_association: Default::default(),
                 delay: Default::default(),
+                deletion_cause: Arc::new(Mutex::new(PfcpCause::RequestAccepted)),
+                reachable: Arc::new(AtomicBool::new(true)),
+                started: Arc::new(AtomicU32::new(4_000_000_000)),
+                moved: Default::default(),
             };
             let received = upf.received.clone();
             let answer = upf.answer.clone();
             let answers_deletion = upf.answers_deletion.clone();
             let forgot = upf.forgot_association.clone();
             let delay = upf.delay.clone();
+            let deletion_cause = upf.deletion_cause.clone();
+            let reachable = upf.reachable.clone();
+            let started = upf.started.clone();
+            let moved = upf.moved.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65_535];
                 while let Ok((n, src)) = sock.recv_from(&mut buf).await {
                     let mut bytes = Bytes::copy_from_slice(&buf[..n]);
                     let (header, msg) = parse_message(&mut bytes).expect("a PFCP message");
                     received.lock().unwrap().push((header.seid, msg.clone()));
+                    if !reachable.load(Ordering::SeqCst) {
+                        continue;
+                    }
                     let answer = *answer.lock().unwrap();
                     let mut wait = Duration::ZERO;
                     let (reply, seid) = match msg {
+                        PfcpMessage::HeartbeatRequest(_) => {
+                            let rsp = HeartbeatResponse::new(started.load(Ordering::SeqCst));
+                            (PfcpMessage::HeartbeatResponse(rsp), None)
+                        }
                         PfcpMessage::AssociationSetupRequest(_) => {
                             forgot.store(false, Ordering::SeqCst);
                             let rsp = AssociationSetupResponse::new(
@@ -747,7 +967,11 @@ pub(crate) mod test_upf {
                             let rsp = if forgot.load(Ordering::SeqCst) {
                                 refusal(PfcpCause::NoEstablishedPfcpAssociation)
                             } else {
-                                match establishment_answer(answer, &req) {
+                                match establishment_answer(
+                                    answer,
+                                    &req,
+                                    moved.load(Ordering::SeqCst),
+                                ) {
                                     Some(rsp) => rsp,
                                     None => continue,
                                 }
@@ -760,7 +984,7 @@ pub(crate) mod test_upf {
                         PfcpMessage::SessionDeletionRequest(_)
                             if answers_deletion.load(Ordering::SeqCst) =>
                         {
-                            let rsp = SessionDeletionResponse::new(PfcpCause::RequestAccepted);
+                            let rsp = SessionDeletionResponse::new(*deletion_cause.lock().unwrap());
                             (PfcpMessage::SessionDeletionResponse(rsp), header.seid)
                         }
                         _ => continue,
@@ -787,6 +1011,12 @@ pub(crate) mod test_upf {
             )
             .await
             .unwrap()
+        }
+
+        /// It restarts: the association and the sessions are gone.
+        pub fn restart(&self) {
+            self.started.fetch_add(60, Ordering::SeqCst);
+            self.forgot_association.store(true, Ordering::SeqCst);
         }
 
         pub fn set_answer(&self, answer: Answer) {
@@ -816,11 +1046,16 @@ pub(crate) mod test_upf {
         }
 
         pub fn associations(&self) -> usize {
+            self.count(|m| matches!(m, PfcpMessage::AssociationSetupRequest(_)))
+        }
+
+        pub fn heartbeats(&self) -> usize {
+            self.count(|m| matches!(m, PfcpMessage::HeartbeatRequest(_)))
+        }
+
+        fn count(&self, which: impl Fn(&PfcpMessage) -> bool) -> usize {
             let received = self.received.lock().unwrap();
-            received
-                .iter()
-                .filter(|(_, m)| matches!(m, PfcpMessage::AssociationSetupRequest(_)))
-                .count()
+            received.iter().filter(|(_, m)| which(m)).count()
         }
     }
 
@@ -833,7 +1068,11 @@ pub(crate) mod test_upf {
     fn establishment_answer(
         answer: Answer,
         req: &SessionEstablishmentRequest,
+        moved: bool,
     ) -> Option<SessionEstablishmentResponse> {
+        if moved && req.n4mb_control.as_ref().is_some_and(|c| c.restoration) {
+            return Some(refusal(PfcpCause::PfcpSessionRestorationFailure));
+        }
         let mut rsp = refusal(PfcpCause::RequestAccepted);
         match answer {
             Answer::Silent => return None,
@@ -851,17 +1090,20 @@ pub(crate) mod test_upf {
         }
         if answer == Answer::Full {
             for pdr in &req.create_pdrs {
-                if pdr.pdi.local_ingress_tunnel.is_some() {
+                if let Some(LocalIngressTunnel::Choose { .. }) = pdr.pdi.local_ingress_tunnel {
                     let mut created = CreatedPdr::new(pdr.pdr_id);
                     created.local_ingress_tunnel = Some(LocalIngressTunnel::Assigned {
                         addr: INGRESS.0.into(),
-                        port: INGRESS.1,
+                        port: INGRESS.1 + u16::from(moved),
                     });
                     rsp.created_pdrs.push(created);
                 }
             }
             if req.n4mb_control.as_ref().is_some_and(|c| c.provide_ll_ssm) {
-                rsp.n4mb_transport = Some(TRANSPORT);
+                rsp.n4mb_transport = Some(MulticastTransport {
+                    c_teid: TRANSPORT.c_teid + u32::from(moved),
+                    ..TRANSPORT
+                });
             }
         }
         Some(rsp)
@@ -889,6 +1131,7 @@ mod tests {
             source,
             multicast_transport,
             flows: vec![(MbsQosFlow::non_gbr(1, 9), vec![])],
+            restores: None,
         }
     }
 
@@ -931,6 +1174,8 @@ mod tests {
                 area_session_id: None,
                 provide_ll_ssm: true,
                 join_session_ssm: false,
+                restoration: false,
+                transport: None,
             })
         );
 
@@ -991,6 +1236,63 @@ mod tests {
         }
     }
 
+    /// #3113: a session the MB-UPF lost is asked for with the addresses it had, and
+    /// none is to be allocated (TS 23.527 §8.2.2).
+    #[test]
+    fn a_restored_session_names_its_addresses() {
+        let mut p = params(MediaSource::Tunnel, true);
+        p.restores = Some(Allocated {
+            ingress: Some((INGRESS.0.into(), INGRESS.1)),
+            transport: Some(TRANSPORT),
+        });
+        let req = on_the_wire(&p);
+        let control = req.n4mb_control.unwrap();
+        assert!(control.restoration && !control.provide_ll_ssm);
+        assert_eq!(control.transport, Some(TRANSPORT));
+        assert_eq!(
+            req.create_pdrs[0].pdi.local_ingress_tunnel,
+            Some(LocalIngressTunnel::Assigned {
+                addr: INGRESS.0.into(),
+                port: INGRESS.1,
+            })
+        );
+    }
+
+    /// #3113: the MB-UPF's own heartbeats tell of its restart as well. A stamp that was
+    /// overtaken, or none, does not, and neither does a stranger.
+    #[tokio::test]
+    async fn a_later_recovery_time_in_a_heartbeat_ends_the_association() {
+        let upf = TestUpf::start(Answer::Full).await;
+        let node = upf.node().await;
+        node.ensure_association().await.unwrap();
+        for (stamp, up) in [
+            (500, true),
+            (500, true),
+            (499, true),
+            (0, true),
+            (501, false),
+        ] {
+            node.saw_recovery_time(stamp);
+            assert_eq!(node.is_associated(), up, "{stamp}");
+        }
+        // The next association starts anew: the stamp of its setup does not count.
+        assert_eq!(node.first_live_association(), 2);
+        node.ensure_association().await.unwrap();
+        assert_eq!(node.first_live_association(), 2);
+        node.saw_recovery_time(501);
+        assert!(node.is_associated());
+
+        let stranger = UdpSocket::bind(loopback(0)).await.unwrap();
+        let beat = PfcpMessage::HeartbeatRequest(HeartbeatRequest::new(900));
+        stranger
+            .send_to(&build_message(&beat, 1, None), node.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut buf = [0; 64];
+        stranger.recv_from(&mut buf).await.expect("an answer");
+        assert!(node.is_associated(), "not the MB-UPF");
+    }
+
     /// #3108: a session sent by unicast, its media by multicast.
     #[test]
     fn a_unicast_session_joins_its_ssm_and_drops_until_a_tunnel_is_known() {
@@ -1040,6 +1342,7 @@ mod tests {
                 remote_seid: REMOTE_SEID,
                 ingress: Some((INGRESS.0.into(), INGRESS.1)),
                 transport: Some(TRANSPORT),
+                association: 1,
             }
         );
         let b = b.unwrap();

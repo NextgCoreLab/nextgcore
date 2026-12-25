@@ -22,6 +22,10 @@
 #   ingress            #3108  A stand-in MB-UPF: the create sets up one N4mb session and names the
 #                             tunnel of the MB-UPF. Refused, ignored or not answered: an error,
 #                             and nothing is left.
+#   mb-upf-restart     #3113  The stand-in MB-UPF restarts: the MB-SMF sees it by the heartbeats,
+#                             sets up the association and restores the session.
+#   deletion-retry     #3122  The stand-in MB-UPF does not answer a Session Deletion: it is sent
+#                             again until it does.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.
@@ -34,7 +38,7 @@ set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
 CASES="qos-flows bad-service-info own-events immediate-report one-time expiry session-restart"
-CASES+=" transport-request n4mb no-mb-upf ingress"
+CASES+=" transport-request n4mb no-mb-upf ingress mb-upf-restart deletion-retry"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

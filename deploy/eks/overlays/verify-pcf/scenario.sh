@@ -28,6 +28,10 @@
 #                                 one report when it asks for one, none for another slice, and none
 #                                 after the end it set. What the PCF does not serve is refused.
 #                   #2868         Consumers that do not answer do not delay the answer to the SMF.
+#   bsf-binding     #2870, #3158  A session set up without a BSF gets its binding when there is one, and
+#                                 again when the BSF has lost it. Up to two and a half minutes.
+#                   #2869         An IPv6 session is registered with its prefix, an Ethernet session
+#                                 with the MAC address that the SMF is asked to report.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.
@@ -36,7 +40,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="changed-rules updates no-answer ue-away udr-down failed-page registers-again consumers ue-qos af-events pc-events"
+CASES="changed-rules updates no-answer ue-away udr-down failed-page registers-again consumers ue-qos af-events pc-events bsf-binding"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

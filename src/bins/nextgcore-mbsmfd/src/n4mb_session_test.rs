@@ -9,21 +9,21 @@ use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-const SESSIONS: &str = "/nmbsmf-mbssession/v1/mbs-sessions";
-const NEF: &str = "aaaaaaaa-3108-4000-8000-0000000000a1";
+pub(crate) const SESSIONS: &str = "/nmbsmf-mbssession/v1/mbs-sessions";
+pub(crate) const NEF: &str = "aaaaaaaa-3108-4000-8000-0000000000a1";
 const SMF: &str = "bbbbbbbb-3108-4000-8000-0000000000b2";
 
-fn tmgi(service_id: &str) -> Value {
+pub(crate) fn tmgi(service_id: &str) -> Value {
     json!({ "mbsServiceId": service_id, "plmnId": { "mcc": "001", "mnc": "01" } })
 }
 
-async fn send(mut request: SbiRequest, from: &str) -> SbiResponse {
+pub(crate) async fn send(mut request: SbiRequest, from: &str) -> SbiResponse {
     context::mbsmf_context_init(256);
     request.oauth2_subject = Some(from.to_string());
     mbsmf_sbi_request_handler(request).await
 }
 
-async fn create(service_id: &str, service_type: &str, more: Value) -> SbiResponse {
+pub(crate) async fn create(service_id: &str, service_type: &str, more: Value) -> SbiResponse {
     let mut session = json!({
         "mbsSessionId": { "tmgi": tmgi(service_id) },
         "serviceType": service_type,
@@ -39,7 +39,7 @@ async fn create(service_id: &str, service_type: &str, more: Value) -> SbiRespons
     .await
 }
 
-async fn context_update(service_id: &str, action: &str) -> SbiResponse {
+pub(crate) async fn context_update(service_id: &str, action: &str) -> SbiResponse {
     let body = json!({
         "nfcInstanceId": SMF,
         "mbsSessionId": { "tmgi": tmgi(service_id) },
@@ -53,7 +53,7 @@ async fn context_update(service_id: &str, action: &str) -> SbiResponse {
     .await
 }
 
-fn body(rsp: &SbiResponse) -> Value {
+pub(crate) fn body(rsp: &SbiResponse) -> Value {
     serde_json::from_str(rsp.http.content.as_deref().unwrap_or("null")).unwrap()
 }
 

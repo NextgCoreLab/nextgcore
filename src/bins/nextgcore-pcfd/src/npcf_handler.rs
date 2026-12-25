@@ -824,6 +824,15 @@ pub fn build_af_sm_policy_notification(sess: &PcfSess) -> serde_json::Value {
     })
 }
 
+/// UE_MAC_CH for an Ethernet session (TS 29.512 Table 5.6.3.6-1): a MAC address is the
+/// only UE address it has, and the SMF reports none without the trigger (#2869).
+pub fn add_mac_trigger(triggers: &mut Vec<String>, sess: &PcfSess) {
+    let ethernet = sess.pdu_session_type == crate::context::PduSessionType::Ethernet;
+    if ethernet && !triggers.iter().any(|t| t == "UE_MAC_CH") {
+        triggers.push("UE_MAC_CH".to_string());
+    }
+}
+
 /// `triggers`, the SM policy's own `policyCtrlReqTriggers`, with those its AF sessions
 /// need: QOS_MONITORING while a QoS monitoring policy is held (#2221), SUCC_RES_ALLO
 /// while an AF wants to know of its resources (#2845), QOS_NOTIF while one wants to know
@@ -835,6 +844,7 @@ pub fn with_af_triggers(mut triggers: Vec<String>, sess: &PcfSess) -> Vec<String
         triggers.push("QOS_MONITORING".to_string());
     }
     sess.af_outcomes.add_trigger(&mut triggers);
+    add_mac_trigger(&mut triggers, sess);
     let mut rules = sess.af_pcc_rules.iter();
     if rules.any(|r| r.qos_data.qnc == Some(true)) && !triggers.iter().any(|t| t == "QOS_NOTIF") {
         triggers.push("QOS_NOTIF".to_string());

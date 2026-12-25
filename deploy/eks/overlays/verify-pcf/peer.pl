@@ -335,7 +335,7 @@ role(nrf => sub { my ($r) = @_;
     return [204] if $r->{method} ne 'GET';
     my ($type) = $r->{path} =~ /target-nf-type=(\w+)/;
     my $names = $SERVICE{ $type // '' } or return [200, { validityPeriod => 60, nfInstances => [] }];
-    return [200, { validityPeriod => 60, nfInstances => [{ nfInstanceId => '6b1d7e3c-0000-4000-8000-00000000284' . length $names->[0],
+    return [200, { validityPeriod => 60, nfInstances => [{ nfInstanceId => '6b1d7e3c-0000-4000-8000-0000000028' . sprintf('%02d', length $names->[0]),
         nfType => $type, nfStatus => 'REGISTERED', ipv4Addresses => ['127.0.0.1'], nfServices => [map { { serviceInstanceId => $_, serviceName => $_,
             scheme => 'http', nfServiceStatus => 'REGISTERED', ipEndPoints => [{ ipv4Address => '127.0.0.1', port => $role{ lc $type }{port} }] } } @$names] }] }];
 });
@@ -506,11 +506,13 @@ sub case_registers_again {
 }
 
 my $HOME = { mcc => \'"001"', mnc => \'"01"' };
-sub sm_policy { # of a PDU session with the address 10.45.0.9
+sub sm_policy { # MEMBERS...: of a PDU session, with the address 10.45.0.9 if they name none; and the answer
+    my %more = @_ ? @_ : (ipv4Address => \'"10.45.0.9"');
     my $r = ask('POST', '/npcf-smpolicycontrol/v1/sm-policies', { supi => 'imsi-001010000002848', pduSessionId => 5, dnn => 'internet',
-        pduSessionType => 'IPV4', sliceInfo => { sst => 1 }, notificationUri => at('smf') . '/callback', ipv4Address => \'"10.45.0.9"',
-        servingNetwork => $HOME, suppFeat => \'"0"' });
-    return $r->{headers}{location} // stop("no association: $r->{status}");
+        pduSessionType => 'IPV4', sliceInfo => { sst => 1 }, notificationUri => at('smf') . '/callback',
+        servingNetwork => $HOME, suppFeat => \'"0"', %more });
+    my $at = $r->{headers}{location} // stop("no association: $r->{status}");
+    return wantarray ? ($at, $r->{json}) : $at;
 }
 
 sub case_af_events {
@@ -581,6 +583,38 @@ sub case_pc_events {
     my $since = now;
     my $status = $access->('NON_3GPP_ACCESS')->{status};
     show(silent_consumers => $status, waits => now() - $since < 2 ? 0 : 1);
+}
+
+sub case_bsf_binding {
+    my ($n, %held) = (0);
+    role(bsf => sub { my ($r) = @_;
+        my ($id) = $r->{path} =~ m{/pcfBindings/([^/?]+)$};
+        if ($r->{method} eq 'POST') { $held{ ++$n } = 1; return [201, $r->{json}, 'location', at('bsf') . "/nbsf-management/v1/pcfBindings/$n"] }
+        return [204] unless defined $id; # nobody is found
+        return [404, { status => 404, cause => 'BINDING_NOT_FOUND' }] unless $held{$id};
+        delete $held{$id} if $r->{method} eq 'DELETE';
+        return [204];
+    });
+    my $made = sub { my ($secs, $since, $name) = @_; # the UE address in a new binding
+        my @new;
+        run($secs, sub { @new = grep { $_->{method} eq 'POST' && defined $_->{json}{$name} } seen('bsf', qr/./, $since) });
+        return @new ? $new[-1]{json}{$name} : undef;
+    };
+    start();
+    my $at = sm_policy();
+    show(no_bsf => $made->(2, 0, 'ipv4Addr'));
+    $SERVICE{BSF} = ['nbsf-management'];
+    show(bsf_is_there => $made->(70, 0, 'ipv4Addr'));
+    my $since = now;
+    %held = ();
+    show(bsf_restarted => $made->(70, $since, 'ipv4Addr'));
+    my %other = (supi => 'imsi-001010000002869');
+    sm_policy(%other, pduSessionType => 'IPV6', ipv6AddressPrefix => '2001:db8:2869::/64');
+    show(ipv6 => $made->(5, 0, 'ipv6Prefix'));
+    ($at, my $decision) = sm_policy(%other, pduSessionId => 6, pduSessionType => 'ETHERNET');
+    my $asked = grep { $_ eq 'UE_MAC_CH' } @{ $decision->{policyCtrlReqTriggers} };
+    ask('POST', "$at/update", { repPolicyCtrlReqTriggers => ['UE_MAC_CH'], ueMac => '0a-00-00-28-69-01' });
+    show(ethernet => $made->(5, 0, 'macAddr48'), asked => $asked);
 }
 
 sub case_ue_qos {

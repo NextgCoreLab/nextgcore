@@ -14,9 +14,11 @@
 
 use crate::context::{unix_to_rfc3339, MbsSession};
 use crate::service_info::{self, Refusal};
-use crate::types::MbsSessionId;
+use crate::types::{MbsSessionId, Ssm, TunnelAddress};
+use nextgcore_pfcp::mbs::MulticastTransport;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
@@ -133,6 +135,39 @@ pub struct MbsSessionEventReport {
     pub time_stamp: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub broadcast_del_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_tun_addr_info: Option<IngressTunAddrInfo>,
+}
+
+/// TS 29.571 `IngressTunAddrInfo`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngressTunAddrInfo {
+    pub ingress_tun_addr: Vec<TunnelAddress>,
+}
+
+impl MbsSessionEventReport {
+    /// The delivery of a broadcast session has ended.
+    pub fn terminated(now: u64) -> Self {
+        Self {
+            event_type: "BROADCAST_DELIVERY_STATUS".to_string(),
+            time_stamp: Some(unix_to_rfc3339(now)),
+            broadcast_del_status: Some("TERMINATED".to_string()),
+            ingress_tun_addr_info: None,
+        }
+    }
+
+    /// The media of the session is to be sent to `ingress` from now on.
+    pub fn new_ingress(ingress: (IpAddr, u16), now: u64) -> Self {
+        Self {
+            event_type: "INGRESS_TUNNEL_ADD_CHANGE".to_string(),
+            time_stamp: Some(unix_to_rfc3339(now)),
+            broadcast_del_status: None,
+            ingress_tun_addr_info: Some(IngressTunAddrInfo {
+                ingress_tun_addr: vec![ingress.into()],
+            }),
+        }
+    }
 }
 
 /// List of event reports + optional correlation Id.
@@ -166,6 +201,16 @@ pub struct ContextStatusEventReport {
     pub status_info: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mbs_service_area: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multicast_trans_add_info: Option<MulticastTransportAddressChangeInfo>,
+}
+
+/// TS 29.532 `MulticastTransportAddressChangeInfo`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MulticastTransportAddressChangeInfo {
+    pub ll_ssm: Ssm,
+    pub c_teid: u32,
 }
 
 impl ContextStatusEventReport {
@@ -177,7 +222,18 @@ impl ContextStatusEventReport {
             qos_info: None,
             status_info: None,
             mbs_service_area: None,
+            multicast_trans_add_info: None,
         }
+    }
+
+    /// The session is sent by the low layer SSM of `transport` from now on.
+    pub fn new_transport(transport: &MulticastTransport, now: u64) -> Self {
+        let mut report = Self::new("MULT_TRANS_ADD_CHANGE", now);
+        report.multicast_trans_add_info = Some(MulticastTransportAddressChangeInfo {
+            ll_ssm: transport.ssm.into(),
+            c_teid: transport.c_teid,
+        });
+        report
     }
 
     /// What `session` has to say on `event_type`: its current status, or with
@@ -244,8 +300,16 @@ impl Family {
     /// accepted list (TS 29.532 §5.3.2.9.2).
     fn reports(self, event: &str) -> bool {
         match self {
-            Self::Status => event == "BROADCAST_DELIVERY_STATUS",
-            Self::ContextStatus => event == "SESSION_RELEASE" || CHANGE_EVENTS.contains(&event),
+            Self::Status => {
+                matches!(
+                    event,
+                    "BROADCAST_DELIVERY_STATUS" | "INGRESS_TUNNEL_ADD_CHANGE"
+                )
+            }
+            Self::ContextStatus => {
+                matches!(event, "SESSION_RELEASE" | "MULT_TRANS_ADD_CHANGE")
+                    || CHANGE_EVENTS.contains(&event)
+            }
         }
     }
 }
@@ -831,7 +895,7 @@ mod tests {
     #[test]
     fn an_event_that_is_never_reported_is_not_accepted_3112() {
         let events = serde_json::json!([
-            { "eventType": "MULT_TRANS_ADD_CHANGE" },
+            { "eventType": "NOT_AN_EVENT" },
             { "eventType": "STATUS_INFO" },
         ]);
         let entry = entry_of(&document("010203", "c", events)).unwrap();
@@ -839,8 +903,8 @@ mod tests {
             entry.document["eventList"],
             serde_json::json!([{ "eventType": "STATUS_INFO" }])
         );
-        assert!(!entry.matches("MULT_TRANS_ADD_CHANGE"));
-        let none = serde_json::json!([{ "eventType": "MULT_TRANS_ADD_CHANGE" }]);
+        assert!(!entry.matches("NOT_AN_EVENT"));
+        let none = serde_json::json!([{ "eventType": "NOT_AN_EVENT" }]);
         assert!(entry_of(&document("010203", "c", none)).is_err());
     }
 
@@ -911,11 +975,7 @@ mod tests {
     fn test_status_notify_req_roundtrip() {
         let n = StatusNotifyReqData {
             event_list: MbsSessionEventReportList {
-                event_report_list: vec![MbsSessionEventReport {
-                    event_type: "BROADCAST_DELIVERY_STATUS".to_string(),
-                    time_stamp: Some("2026-06-28T00:00:00Z".to_string()),
-                    broadcast_del_status: Some("TERMINATED".to_string()),
-                }],
+                event_report_list: vec![MbsSessionEventReport::terminated(NOW)],
                 notify_correlation_id: Some("corr-001".to_string()),
             },
         };

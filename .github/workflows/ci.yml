@@ -17,7 +17,7 @@ on:
   schedule:
     - cron: "0 4 * * *"
     # LIGHT-CI: for the time of many merges a day, a pull request and a push run only Check,
-    # Clippy, Format and Test (and the deployment jobs when their files change). This run has every other
+    # Clippy, Format and Test (and `Helm chart` when its files change). This run has every other
     # job that needs no Docker image. Reverting the commit that added this line brings
     # them back to every pull request.
     - cron: "30 1,7,10,13,16,19,22 * * *"
@@ -59,25 +59,36 @@ env:
 
 jobs:
   changes:
-    # LIGHT-CI: whether a pull request changes a file that the deployment jobs read. They run
-    # unless the answer is `false`, so also when this job fails.
+    # LIGHT-CI: whether a pull request changes a file that `Helm chart` reads, and whether it
+    # changes smfd, a shared library or a common build file. The jobs that ask run unless the
+    # answer is `false`, so also when this job fails. Not skipped on the other events (there
+    # both answers are `true`): a skipped job would skip every job behind `test` as well.
     name: Changed files
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     outputs:
       deploy: ${{ steps.files.outputs.deploy }}
+      smfd: ${{ steps.files.outputs.smfd }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The merge commit and its parents.
           fetch-depth: 2
       - id: files
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
+          if [ "$EVENT" != pull_request ]; then
+            printf 'deploy=true\nsmfd=true\n' | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
           files="$(git diff --name-only HEAD^1 HEAD)"
           deploy=false
           if grep -qE '^(\.github|configs|deploy|docker|k8s)/' <<<"$files"; then deploy=true; fi
-          echo "deploy=$deploy" | tee -a "$GITHUB_OUTPUT"
+          smfd=false
+          # The last three hold the configurations that the smfd tests parse.
+          if grep -qE '^(\.github/|src/(libs|vendor|bins/nextgcore-smfd)/|src/[^/]+$|docker/rust/configs/(5gc/smf|epc/pgwc)\.yaml$|k8s/manifests/configmap\.yaml$|deploy/helm/nextgcore/)' <<<"$files"; then smfd=true; fi
+          printf 'deploy=%s\nsmfd=%s\n' "$deploy" "$smfd" | tee -a "$GITHUB_OUTPUT"
 
   check:
     name: Check
@@ -245,7 +256,9 @@ jobs:
   test-smfd:
     name: Test (smfd)
     runs-on: ubuntu-latest
-    needs: check
+    # LIGHT-CI, was: needs: check
+    needs: [check, changes]
+    if: ${{ !cancelled() && needs.check.result == 'success' && (github.event_name != 'pull_request' || needs.changes.outputs.smfd != 'false') }} # LIGHT-CI
     # Memory headroom for the generated codecs (NextgCoreLab/nextgsim#278 is the
     # same failure, measured). `cargo test` compiles each nextgcore-*-gen crate
     # twice, once as the lib and once as its unit-test binary, and runs the two
@@ -443,14 +456,19 @@ jobs:
     # skipped because its `needs` failed would count as passed.
     name: Test
     runs-on: ubuntu-latest
-    needs: [test-workspace, test-smfd, test-features]
+    # LIGHT-CI, was: needs: [test-workspace, test-smfd, test-features]
+    needs: [test-workspace, test-smfd, test-features, changes]
     if: ${{ always() }}
     steps:
       - name: The three test jobs passed
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          # LIGHT-CI, was: RESULTS: ${{ join(needs.*.result, ' ') }}
+          RESULTS: ${{ needs.test-workspace.result }} ${{ needs.test-smfd.result }} ${{ needs.test-features.result }}
+          SMFD_CHANGED: ${{ needs.changes.outputs.smfd }}
         run: |
           echo "workspace, smfd, feature builds: $RESULTS"
+          # LIGHT-CI: a pull request that does not touch smfd skips its tests.
+          if [ "$SMFD_CHANGED" = false ] && [ "$RESULTS" = "success skipped success" ]; then exit 0; fi
           [ "$RESULTS" = "success success success" ]
 
   smfd-parallel-loop:
@@ -963,8 +981,7 @@ jobs:
     # Two checkouts side by side: the 5g profile renders ../nextgsim/k8s and the
     # epc profile nextgsim/config, as deploy-eks.sh expects the repos laid out.
     name: Manifests render
-    needs: changes # LIGHT-CI
-    if: ${{ !cancelled() && github.event_name != 'push' && (github.event_name != 'pull_request' || needs.changes.outputs.deploy != 'false') }} # LIGHT-CI
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

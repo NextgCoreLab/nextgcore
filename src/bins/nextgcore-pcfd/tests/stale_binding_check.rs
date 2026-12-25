@@ -4,15 +4,23 @@
 
 use std::time::Duration;
 
+use nextgcore_pcfd::bsf_bindings::{build_pcf_binding_body, UeAddresses};
 use nextgcore_pcfd::context::{SNssai, SessCreateRequest};
-use nextgcore_pcfd::sbi_path::{build_pcf_binding_body, pcf_self_info_set, PcfSelfInfo};
+use nextgcore_pcfd::sbi_path::{pcf_self_info, pcf_self_info_set, PcfSelfInfo};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
 
 const PCF_ID: &str = "3009aaaa-0000-4000-8000-0000000000cf";
 
 async fn register(supi: &str, ipv4: &str) -> String {
-    let body = build_pcf_binding_body(supi, "internet", 1, None, Some(ipv4));
+    let body = build_pcf_binding_body(
+        pcf_self_info(),
+        supi,
+        "internet",
+        1,
+        None,
+        &UeAddresses::from_ipv4(ipv4),
+    );
     let req = SbiRequest::post("/nbsf-management/v1/pcfBindings")
         .with_json_body(&body)
         .expect("body");
