@@ -6015,7 +6015,7 @@ mod tests {
             assert_eq!(caller("af-cell", "AF", None).await, named);
             assert_eq!(caller("scp-1", "SCP", None).await.unwrap_err().0, 403);
             let (status, body) = caller("af-9", "AF", Some(&token)).await.unwrap_err();
-            assert_eq!(status, 403);
+            assert_eq!(status, 401);
             assert!(!body.contains("af-cell"), "{body}");
         });
     }
