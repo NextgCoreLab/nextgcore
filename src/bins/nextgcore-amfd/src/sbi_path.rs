@@ -1619,6 +1619,8 @@ pub(crate) enum BindingOf {
     Context { sm_ref: String, smf: String },
     /// PDU session `psi` of the UE `supi`, as a status notification's URI names it.
     Session { supi: String, psi: u8 },
+    /// PDU session `psi` of the UE `ue` (AMF UE NGAP ID), which has no SUPI (#2730).
+    EmergencySession { ue: u64, psi: u8 },
 }
 
 struct SmContextBindings {
@@ -2028,6 +2030,10 @@ fn build_create_sm_context_request(
     // absent SUPI surfaces as a refused session rather than a phantom subscriber.
     if let Some(supi) = &identity.supi {
         obj.insert("supi".to_string(), serde_json::json!(supi));
+    }
+    // The UE of an emergency session can have no SUPI: its PEI stands for it (TS 23.502
+    // §4.3.2.2.1 step 3, TS 29.518 §6.1.3.2.2), here and in what the SMF sends back (#2730).
+    if let Some(ue) = identity.supi.as_ref().or(identity.pei.as_ref()) {
         // #540: `smContextStatusUri` is mandatory in SmContextCreateData (TS
         // 29.502 §6.1.6.2.2). Without it the SMF had no address for this AMF:
         // status notifications were skipped and -- what #540 found -- a
@@ -2036,7 +2042,7 @@ fn build_create_sm_context_request(
         obj.insert(
             "smContextStatusUri".to_string(),
             serde_json::json!(sm_context_status_uri(
-                supi,
+                ue,
                 pdu_session_id,
                 identity
                     .sm_context_status_key
@@ -4978,7 +4984,8 @@ pub fn advertised_sbi_scheme() -> &'static str {
 }
 
 /// The absolute `smContextStatusUri` the AMF gives the SMF for PDU session
-/// `psi` of `supi` (#540, TS 29.502 §5.2.2.2.1). Routed by `namf_server` at
+/// `psi` of `supi`, or of the PEI of a UE without one (#540, #2730, TS 29.502
+/// §5.2.2.2.1). Routed by `namf_server` at
 /// `POST /namf-callback/v1/{supi}/{psi}/sm-context-status/{token}`, `token` being
 /// [`sm_context_status_token`] of the session (#1518); without one, the token-less
 /// `POST /namf-callback/v1/{supi}/sm-context-status/{psi}` of before #1518.

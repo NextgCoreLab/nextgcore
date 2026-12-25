@@ -3749,10 +3749,16 @@ impl AmfContext {
     /// Find the live UE whose PEI is `pei` (#74 criterion 4).
     pub fn amf_ue_find_by_pei(&self, pei: &str) -> Option<AmfUe> {
         // #1641 review (m5): the live store first, as for the GPSI.
-        if let Some((_, ue)) = self
-            .ue_store
-            .find_matching(|ue| !ue.is_provisional() && ue.amf_ue().pei.as_deref() == Some(pei))
-        {
+        // Anyone can claim a PEI in an emergency registration without authentication, so an
+        // authenticated UE goes before such a one.
+        let find = |unauthenticated: bool| {
+            self.ue_store.find_matching(|ue| {
+                !ue.is_provisional()
+                    && ue.amf_ue().unauthenticated_emergency == unauthenticated
+                    && ue.amf_ue().pei.as_deref() == Some(pei)
+            })
+        };
+        if let Some((_, ue)) = find(false).or_else(|| find(true)) {
             return Some(ue.amf_ue);
         }
         let amf_ue_list = self.amf_ue_list.read().ok()?;

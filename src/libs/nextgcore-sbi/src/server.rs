@@ -1082,7 +1082,13 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
             // NF handler becomes a 500 application/problem+json instead of
             // tearing down the whole HTTP/2 connection task (which would drop
             // every other multiplexed request on the same connection).
-            let sbi_response = match catch_handler_panic(handler.handle(sbi_request)).await {
+            // #2923: the requests it sends inherit this request's priority.
+            let priority = crate::message_priority::stated_priority(&sbi_request.http);
+            let handled = crate::message_priority::with_priority(
+                priority,
+                catch_handler_panic(handler.handle(sbi_request)),
+            );
+            let sbi_response = match handled.await {
                 Ok(response) => response,
                 Err(()) => {
                     let body = serde_json::json!({

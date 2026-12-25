@@ -121,6 +121,11 @@ async fn a_create_follows_the_subscription_2731() {
             configured("ims", types("IPV4")),
             (403, "DNN_DENIED", 27),
         ),
+        (
+            up,
+            text(404, r#"{"status":404,"cause":"DATA_NOT_FOUND"}"#),
+            (403, "DNN_DENIED", 27),
+        ),
         // No such subscriber.
         (up, text(404, "{}"), (403, "SUBSCRIPTION_DENIED", 33)),
         // Not known.

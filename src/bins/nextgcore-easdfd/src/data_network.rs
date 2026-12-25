@@ -50,6 +50,26 @@ impl DataNetwork {
         }
     }
 
+    /// As the `sNssaiEasdfInfoList` of an EasdfInfo (TS 29.510 §6.1.6.2.78), `None` for every
+    /// network. The type has no place for a DNN without a slice.
+    #[cfg(feature = "dns-udp")]
+    pub fn info_items(&self) -> Result<Option<serde_json::Value>, &'static str> {
+        let Some((sst, sd)) = &self.s_nssai else {
+            return match self.dnn {
+                Some(_) => Err("it has a dnn without s_nssai"),
+                None => Ok(None),
+            };
+        };
+        let mut s_nssai = serde_json::json!({ "sst": sst });
+        if let Some(sd) = sd {
+            s_nssai["sd"] = serde_json::json!(sd);
+        }
+        let dnn = self.dnn.as_deref().unwrap_or("*");
+        Ok(Some(serde_json::json!([
+            { "sNssai": s_nssai, "dnnEasdfInfoList": [{ "dnn": dnn }] }
+        ])))
+    }
+
     /// Whether a listener of this network serves a session of `session`. What the listener
     /// does not name fits every session; what it names the session must have.
     pub fn serves(&self, session: &Self) -> bool {
