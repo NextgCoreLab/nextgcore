@@ -1,0 +1,30 @@
+# What peer.pl must say: CASE and an extended regular expression for each line, in order.
+#
+# qos-flows (#3110): the transfer has two MBS QoS flows: QFI 1 with 5QI 2, at most 5000000
+# (4c4b40) and at least 3000000 (2dc6c0) bit/s downlink, and QFI 2 with 5QI 7.
+qos-flows create=201 contexts=1
+qos-flows area=000001 kind=MBS_SES_REQ transfer=0000010129001904028000021c00404c4b400000202dc6c00000010000071c00
+# bad-service-info (#3110): 5QI 256, a GBR 5QI without a rate, a service area that is a list.
+bad-service-info five_qi=400/INVALID_MBS_SERVICE_INFO gbr=400/INVALID_MBS_SERVICE_INFO area=400/OPTIONAL_IE_INCORRECT contexts=0
+bad-service-info after=201/none contexts=1
+# own-events (#3111): the subscriber of session a, and that of session b.
+own-events released=b status=204 a=none b=BROADCAST_DELIVERY_STATUS:TERMINATED
+own-events released=a status=204 a=BROADCAST_DELIVERY_STATUS:TERMINATED b=BROADCAST_DELIVERY_STATUS:TERMINATED
+own-events no_session=400/[A-Z_]+ no_context_session=400/[A-Z_]+ unknown=404/UNKNOWN_MBS_SESSION
+# immediate-report (#3112): flows are QFI-5QI, with the guaranteed and the maximum rate.
+immediate-report subscribe=201 reports=QOS_INFO:1-2-3000000/5000000\+2-7,STATUS_INFO:INACTIVE,SERVICE_AREA_INFO:000001
+immediate-report patch=204 told=QOS_INFO:2-6
+# one-time (#3112): two changes, one report.
+one-time subscribe=201 patches=204,204 told=STATUS_INFO:ACTIVE
+# expiry (#3112): `short` ends after 5 s, `long` asks for no end and gets the longest one.
+expiry subscribe=201,201 without=max short=STATUS_INFO:ACTIVE long=STATUS_INFO:ACTIVE,STATUS_INFO:INACTIVE delete=404
+# session-restart (#3119): the AMF answers the first update with 503.
+session-restart lost=204 updates=0
+session-restart restarted=204 updates=2 nodes=000001/000001 kind=MBS_SES_REQ/MBS_SES_REQ
+# transport-request (#3119): the transfer has the TMGI of the request and a transport cause.
+transport-request answer=200 kinds=BC_TRA_FAIL nodes=000001 transfer=0000f11031190120
+transport-request other_tmgi=400
+# n4mb (#2759), an MB-SMF from before #3108: the UPF has one session between START and TERMINATE.
+n4mb-accepted create=201 start=200 established=1 upf=0,1,0 terminate=204
+# n4mb, an MB-SMF from after it: the UPF does not serve MBS (#3252), and nothing is left.
+n4mb-refused create=5[0-9][0-9]/[A-Z_]+ sessions=0 upf=0,0 again=5[0-9][0-9] named=yes
