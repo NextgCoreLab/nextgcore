@@ -15,6 +15,10 @@
 #                             update and unsubscribe work there, the names of before do not.
 #   shutdown    #2903         The DCCF gets a SIGTERM while it has a subscription at the AMF. It
 #                             deletes that before it stops. Its container starts again.
+#   consent     #2906         With dccf.user_consent.required, the location of a UE is refused
+#                             with 403 without its consent, and collected with it. When the
+#                             consent is taken back the subscription ends, here and at the AMF.
+#                             The DCCF starts again before and after it.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. The requests are sent in the pod of the DCCF.
@@ -22,7 +26,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="registered collect refused ends api shutdown"
+CASES="registered collect refused ends api shutdown consent"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 API=/ndccf-datamanagement/v1
@@ -156,12 +160,73 @@ shutdown() {
   seen="the subscription at the AMF is deleted before the DCCF stops"
 }
 
+# shellcheck disable=SC2016  # mongosh has the $ in single quotes
+record() { # UPDATE: of the first UE in the database
+  local pod
+  pod="$("${K[@]}" get pod -l app.kubernetes.io/name=mongodb -o jsonpath='{.items[0].metadata.name}')"
+  "${K[@]}" exec "${pod:-none}" -- mongosh --quiet nextgcore --eval \
+    "print('matched ' + db.subscribers.updateOne({imsi: '999700000000001'}, $1).matchedCount)" </dev/null >"${S}/record.txt" 2>&1
+  grep -q '^matched 1$' "${S}/record.txt"
+}
+# with_consent OP: add the config file to the command line of the DCCF, or remove it.
+with_consent() {
+  local at=/spec/template/spec/containers/0/args/0 patch
+  patch="{\"op\":\"$1\",\"path\":\"${at}\",\"value\":\"--config=/etc/nextgcore/config/consent.yaml\"}"
+  "${K[@]}" patch deployment/dccf --type=json -p "[${patch}]" >/dev/null 2>>"${S}/curl.err" \
+    && "${K[@]}" rollout status deployment/dccf --timeout=120s >/dev/null && registered_at_nrf
+}
+# subscribe_until STATUS: ask for the location of the first UE, for two minutes at most: a
+# consent that is not given is looked at again after a minute.
+subscribe_until() {
+  local got="" end=$(($(date +%s) + ${WAIT_SECONDS:-120}))
+  while :; do
+    got="$(send POST "${SUBSCRIPTIONS}" "$(subscription u1 "$(location_of imsi-999700000000001)" \
+      ',"dataCollectPurposes":["ANALYTICS_GENERATION"]')")"
+    [[ "${got%% *}" != "$1" && "$(date +%s)" -lt "${end}" ]] || break
+    sleep "${POLL_SECONDS:-5}"
+  done
+  printf '%s' "${got}"
+}
+
+consent() {
+  local got uri
+  record '{$unset: {user_consent: 1}}' || { wrong+="; the database is not changed: $(tail -1 "${S}/record.txt")"; return; }
+  if with_consent add; then
+    got="$(subscribe_until 403)"
+    [[ "${got}" == "403 " ]] || wrong+="; without a consent '${got}', want 403"
+    [[ "$(logged 'created producer subscription on')" == 0 ]] || wrong+="; the AMF was asked without a consent"
+    record "{\$set: {user_consent: {ANALYTICS: 'CONSENT_GIVEN'}}}" || wrong+="; the consent is not in the database"
+    got="$(subscribe_until 201)" uri="${got#* }"
+    [[ "${got}" == "201 "?* ]] || wrong+="; with a consent '${got}', want 201"
+    sleep "${SETTLE_SECONDS:-10}" # until the UDR tells the UDM of changes
+    record "{\$set: {user_consent: {ANALYTICS: 'CONSENT_NOT_GIVEN'}}}" || wrong+="; the consent is not taken back"
+    for _ in $(seq 30); do
+      got="$(logged 'deleted producer subscription .*/namf-evts/v1/subscriptions/.* status=204')"
+      [[ "${got}" == 0 ]] || break
+      sleep "${POLL_SECONDS:-2}"
+    done
+    [[ "${got}" == 1 ]] || wrong+="; ${got} deleted at the AMF after the consent was taken back, want 1"
+    got="$(send DELETE "${uri}")"
+    [[ "${got}" == "404 " ]] || wrong+="; the subscription is still there: '${got}', want 404"
+    "${K[@]}" logs deploy/dccf -c dccf >"${S}/dccf-consent.log" 2>/dev/null
+  else
+    wrong+="; the DCCF does not start with consent required"
+  fi
+  with_consent remove || wrong+="; the DCCF is not as before again"
+  record '{$unset: {user_consent: 1}}' || wrong+="; the consent is not removed"
+  seen="403 without the consent, collected with it, ended when it was taken back"
+}
+
+registered_at_nrf() { # The DCCF registers after it listens.
+  for _ in $(seq 30); do
+    [[ "$(logged 'DCCF registered with NRF successfully')" == 0 ]] || return 0
+    sleep "${POLL_SECONDS:-2}"
+  done
+  return 1
+}
+
 "${K[@]}" rollout status deployment/dccf --timeout=180s >/dev/null || die "dccf did not become ready"
-# The DCCF registers after it listens.
-for _ in $(seq 30); do
-  [[ "$(logged 'DCCF registered with NRF successfully')" == 0 ]] || break
-  sleep "${POLL_SECONDS:-2}"
-done
+registered_at_nrf || say "the DCCF did not register at the NRF"
 : >"${S}/results.txt"
 failed=""
 for c in ${CASES}; do

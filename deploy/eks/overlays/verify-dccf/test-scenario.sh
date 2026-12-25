@@ -22,18 +22,43 @@ off), accepts (201 whatever the source), shares (by event only), alone (never sh
 (no DELETE at the AMF), old-name (of the context service), old-list (of the consumers),
 joins (shares requests for one report), ignores (takes formatInstruct), before (the API of
 before #3279), mixes (one collection for both),
-leaves (its subscriptions when it stops)."""
+leaves (its subscriptions when it stops), open (collects without a consent), strict (never
+collects), deaf (goes on when a consent is taken back), no-config (does not start with the
+config file), no-database."""
 import json, os, sys
 STATE, BREAK = os.environ['STUB_STATE'], os.environ['STUB_BREAK']
 state = json.load(open(STATE)) if os.path.exists(STATE) else {
-    'log': ['DCCF registered with NRF successfully (id=d)'], 'subs': {}, 'made': 0}
+    'log': ['DCCF registered with NRF successfully (id=d)'], 'subs': {}, 'made': 0,
+    'required': False, 'consent': False}
 def end(code=0):
     json.dump(state, open(STATE, 'w'))
     sys.exit(code)
 assert sys.argv[1:3] == ['-n', 't'], sys.argv
 args = sys.argv[3:]
 if args[0] == 'rollout':
-    end(BREAK == 'rollout')
+    end(BREAK == 'rollout' or BREAK == 'no-config' and state['required'])
+if args[:4] == ['patch', 'deployment/dccf', '--type=json', '-p']:
+    (patch,) = json.loads(args[4])
+    assert patch['path'].endswith('/containers/0/args/0') and patch['value'] == '--config=/etc/nextgcore/config/consent.yaml'
+    state['required'] = {'add': True, 'remove': False}[patch['op']]
+    state['log'], state['subs'] = ['DCCF registered with NRF successfully (id=d)'], {}
+    end()
+if args == ['get', 'pod', '-l', 'app.kubernetes.io/name=mongodb', '-o', 'jsonpath={.items[0].metadata.name}']:
+    print('mongodb-1', end='')
+    end()
+def drop(key):
+    state['log'].append(f'[DCCF] deleted producer subscription http://amf:7777/namf-evts/v1/subscriptions/{key} -> status=204')
+if args[:-1] == 'exec mongodb-1 -- mongosh --quiet nextgcore --eval'.split():
+    assert "updateOne({imsi: '999700000000001'}, {$" in args[-1], args
+    if BREAK == 'no-database':
+        sys.exit('MongoServerError')
+    state['consent'] = "ANALYTICS: 'CONSENT_GIVEN'" in args[-1]
+    if state['required'] and not state['consent'] and BREAK not in ('deaf', 'leaks'):
+        for key in set(state['subs'].values()):
+            drop(key)
+        state['subs'] = {}
+    print('matched 1')
+    end()
 if args[0] == 'logs':
     print('\n'.join(state['before'] if '--previous' in args else state['log']))
     end()
@@ -73,7 +98,7 @@ if method == 'DELETE':
         answer(404)
     key = state['subs'].pop(sub_id)
     if key not in state['subs'].values() and BREAK != 'leaks':
-        state['log'].append(f'[DCCF] deleted producer subscription http://amf:7777/namf-evts/v1/subscriptions/{key} -> status=204')
+        drop(key)
     answer(204)
 body = json.loads(args[args.index('--data-raw') + 1])
 if BREAK == 'off':
@@ -87,6 +112,8 @@ if BREAK != 'accepts':
         answer(400)
     if 'formatInstruct' in body and BREAK != 'ignores':
         answer(501)
+if state['required'] and BREAK != 'open' and (BREAK == 'strict' or not state['consent'] or not body.get('dataCollectPurposes')):
+    answer(403)
 state['made'] += 1
 key = {'shares': 'one', 'alone': str(state['made'])}.get(BREAK) or body['dataSub'].get('amfDataSub', {}).get('supi', '')
 if 'maxReports' in body['dataSub'].get('amfDataSub', {}).get('options', {}) and BREAK not in ('shares', 'joins'):
@@ -99,10 +126,10 @@ chmod +x "${T}/bin/kubectl"
 run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   mkdir -p "${T}/$1"
   PATH="${T}/bin:${PATH}" STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" \
-    OUT="${T}/$1" POLL_SECONDS=0 "${here}/scenario.sh" >"${T}/$1/log" 2>&1
+    OUT="${T}/$1" POLL_SECONDS=0 WAIT_SECONDS=0 SETTLE_SECONDS=0 "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 6 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
-for c in registered collect refused ends api shutdown; do
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 7 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+for c in registered collect refused ends api shutdown consent; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -112,8 +139,8 @@ while read -r fault cases; do
   [[ "$(sed -n 's/^FAIL \([a-z]*\):.*/\1/p' "${T}/bad-${fault}/log" | xargs)" == "${cases}" ]] \
     && ok "${fault} fails ${cases}" || { nok "${fault} fails ${cases}"; cat "${T}/bad-${fault}/log"; }
 done <<'FAULTS'
-off registered collect refused ends api shutdown
-before collect refused ends api shutdown
+off registered collect refused ends api shutdown consent
+before collect refused ends api shutdown consent
 mixes api
 accepts refused ends
 leaves shutdown
@@ -121,7 +148,12 @@ shares collect ends
 joins ends
 ignores ends
 alone collect
-leaks collect
+leaks collect consent
+open consent
+strict consent
+deaf consent
+no-config consent
+no-database consent
 old-name registered
 old-list registered
 FAULTS
@@ -135,9 +167,11 @@ d = get('Deployment', 'dccf')
 pod = d['spec']['template']['spec']
 assert d['metadata']['namespace'] == 'nextg-demo' and not pod.get('hostNetwork')
 (c,) = pod['containers']
-assert '--coordination' in c['args'] and c['image'].startswith('nextgcore-rust/dccf')
+assert '--coordination' in c['args'] and not any('config' in a for a in c['args'])
+assert yaml.safe_load(get('ConfigMap', 'dccf-config')['data']['consent.yaml']) == {'dccf': {'user_consent': {'required': True}}}
+assert c['image'].startswith('nextgcore-rust/dccf')
 assert c['securityContext'] == {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}}
-assert [v.get('secret', {}).get('secretName') for v in pod['volumes']] == ['nf-tls-dccf']
+assert [v.get('secret', {}).get('secretName') for v in pod['volumes']] == ['nf-tls-dccf', None]
 labels = d['spec']['template']['metadata']['labels'].items()
 for s in docs:
     selector = s['spec'].get('selector') if s['kind'] == 'Service' else None

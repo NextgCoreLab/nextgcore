@@ -24,6 +24,7 @@ use crate::callback_auth::CallbackToken;
 use crate::client::SbiClient;
 use crate::context::{global_context, search_result_validity};
 use crate::error::SbiResult;
+use crate::log_redact::SendFailure;
 use crate::message::SbiResponse;
 use crate::nf_addressing::{service_host, service_port};
 use crate::oauth::OAuth2Client;
@@ -141,15 +142,45 @@ impl UserConsents {
 
     /// Whether the user `supi` agreed to `purpose`. The UDM is asked when it is not known.
     pub async fn granted(&self, supi: &str, purpose: &str) -> bool {
-        if let Some(known) = self.known(supi, purpose) {
-            return known;
+        self.answer(supi, purpose).await == Some(true)
+    }
+
+    /// As [`Self::granted`], and `None` when the UDM could not be asked.
+    pub async fn answer(&self, supi: &str, purpose: &str) -> Option<bool> {
+        let kept = || {
+            let map = self.map();
+            let known = map.get(supi).filter(|k| Instant::now() < k.until)?;
+            Some((!known.failed).then(|| known.given.contains(purpose)))
+        };
+        if let Some(answer) = kept() {
+            return answer;
         }
         let _one = self.lock_of(supi).lock().await;
-        if let Some(known) = self.known(supi, purpose) {
-            return known;
+        if let Some(answer) = kept() {
+            return answer;
         }
         self.read(supi).await;
-        self.known(supi, purpose).unwrap_or(false)
+        kept().flatten()
+    }
+
+    /// The SUPI of the user with the GPSI `gpsi` (Nudm_SDM_Get of the identifier translation);
+    /// `None` when the UDM knows none.
+    pub async fn supi_of(&self, gpsi: &str) -> Result<Option<String>, String> {
+        let udm = self.client(&self.discovered_udm().await?).await;
+        let gpsi = encode_query_value(gpsi);
+        let path = format!("/nudm-sdm/v2/{gpsi}/id-translation-result");
+        let answer = answer_to(udm.get(&path)).await.inspect_err(|_| {
+            // The NRF may know another one by now.
+            *self.cached_udm() = None;
+        })?;
+        match answer.status {
+            200 => {}
+            404 => return Ok(None),
+            status => return Err(format!("the UDM answered {status}")),
+        }
+        let body = answer.http.content.as_deref().unwrap_or_default();
+        let found: Value = serde_json::from_str(body).unwrap_or_default();
+        Ok(found["supi"].as_str().map(str::to_string))
     }
 
     /// Take a TS 29.503 `ModificationNotification`: the consent of the users it names is read
@@ -450,12 +481,13 @@ impl UserConsents {
     }
 }
 
-/// The answer to `request`, if it comes in time.
+/// The answer to `request`, if it comes in time. The error is only the kind of the failure: its
+/// text goes to the log, and the path of the request names the user.
 async fn answer_to(
     request: impl Future<Output = SbiResult<SbiResponse>>,
 ) -> Result<SbiResponse, String> {
     match tokio::time::timeout(TIMEOUT, request).await {
-        Ok(answer) => answer.map_err(|e| e.to_string()),
+        Ok(answer) => answer.map_err(|e| SendFailure::of(&e).to_string()),
         Err(_) => Err("no answer in time".to_string()),
     }
 }
