@@ -269,6 +269,9 @@ where
         // Same lossy UTF-8 conversion as the HTTP/2 server/client message
         // layer; SBI payloads are JSON, so this is byte-faithful in practice.
         http.content = Some(String::from_utf8_lossy(&body).to_string());
+        if crate::json_limits::body_nests_too_deeply(&http) {
+            return send_sbi_response(&mut stream, crate::server::body_too_deep_response()).await;
+        }
     }
 
     let mut header = crate::message::SbiHeader::with_method_uri(
@@ -864,6 +867,28 @@ mod tests {
             "the default cap is 1 MiB"
         );
         assert_eq!(post_len_2483(&client, 10_000).await, 200);
+        client.close().await;
+        server.stop().await;
+    }
+
+    /// A JSON body is served up to 64 levels, and refused as over HTTP/2.
+    #[tokio::test]
+    async fn http3_refuses_a_deeply_nested_body() {
+        let (server, client) = start_http3_capped(None, counting_post_handler_2483).await;
+        for (levels, status) in [(64, 200), (65, 400)] {
+            let nested = "[".repeat(levels) + &"]".repeat(levels);
+            let answer = client
+                .post_raw("/nbench/v1/fixed", "application/json", Bytes::from(nested))
+                .await
+                .expect("answered");
+            assert_eq!(answer.0, status);
+            if status == 400 {
+                assert_eq!(
+                    Some(String::from_utf8_lossy(&answer.2).to_string()),
+                    crate::server::body_too_deep_response().http.content
+                );
+            }
+        }
         client.close().await;
         server.stop().await;
     }
