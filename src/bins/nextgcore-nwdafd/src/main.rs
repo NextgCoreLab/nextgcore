@@ -31,16 +31,17 @@ pub mod nrf_collector;
 /// Nnrf_NFDiscovery of another NWDAF (nextgsim#468, #482).
 #[cfg(any(feature = "demo-d441e-model-retrain", feature = "hfl"))]
 pub mod nrf_discovery;
-pub mod onnx_export;
-#[cfg(feature = "amf-mobility")]
-pub mod user_consent; // #2893: the location of a UE is stored only with the consent of its user // issue #109: export the active model as an ONNX artefact
-                      // The reader is no longer gated at the module level: #109 serves an ONNX model
-                      // built by `onnx_export`, and the reader is how we prove those bytes round-trip
-                      // and reproduce our own prediction. Reading *operator-supplied* files stays the
-                      // opt-in part — the `onnx:<path>` arm of `ml_service::load_model` is still behind
-                      // the `onnx-model` feature.
+pub mod onnx_export; // issue #109: export the active model as an ONNX artefact
+                     // The reader is no longer gated at the module level: #109 serves an ONNX model
+                     // built by `onnx_export`, and the reader is how we prove those bytes round-trip
+                     // and reproduce our own prediction. Reading *operator-supplied* files stays the
+                     // opt-in part — the `onnx:<path>` arm of `ml_service::load_model` is still behind
+                     // the `onnx-model` feature.
 pub mod model_store; // nextgsim#468: versioned, content-addressed model artefacts
 pub mod onnx_model; // issue #26: zero-dep ONNX LinearRegressor subset backend
+/// The location of a UE is stored only with the consent of its user (#2893).
+#[cfg(feature = "amf-mobility")]
+pub mod user_consent;
 
 #[cfg(test)]
 mod first_report_tests;

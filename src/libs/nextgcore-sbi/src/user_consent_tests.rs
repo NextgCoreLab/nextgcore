@@ -175,3 +175,123 @@ async fn requests_for_one_user_are_not_repeated() {
     assert!(consents.changed(&ConsentUdm::notification(&encoded)).await);
     assert_eq!(consents.known(supi, ANALYTICS), Some(false));
 }
+
+/// k changes leave one subscription, and the UDM is found once.
+#[tokio::test]
+async fn changes_do_not_add_subscriptions() {
+    let (udm, consents, told) = setup().await;
+    udm.set(SUPI, given());
+    assert!(consents.granted(SUPI, ANALYTICS).await);
+    let reads = udm.reads();
+    for _ in 0..10 {
+        assert!(consents.changed(&ConsentUdm::notification(SUPI)).await);
+        assert_eq!(consents.known(SUPI, ANALYTICS), Some(true));
+    }
+    assert_eq!(udm.reads(), reads + 10);
+    assert_eq!((udm.subscriptions().len(), udm.live().len()), (1, 1));
+    assert_eq!(udm.discoveries(), 1);
+    // Taken back and given again.
+    for given_again in 0..2 {
+        udm.set(SUPI, Value::Null);
+        assert!(consents.changed(&ConsentUdm::notification(SUPI)).await);
+        assert!(udm.live().is_empty(), "not needed without a consent");
+        udm.set(SUPI, given());
+        consents.age();
+        assert!(consents.granted(SUPI, ANALYTICS).await);
+        assert_eq!(udm.live().len(), 1);
+        assert_eq!(told.lock().unwrap().len(), given_again + 1);
+    }
+}
+
+/// Notifications at the same time: one read that began before the last of them, and one after.
+#[tokio::test]
+async fn notifications_at_once_are_few_reads() {
+    let (udm, consents, _) = setup().await;
+    udm.set(SUPI, given());
+    let consents = Arc::new(consents);
+    assert!(consents.granted(SUPI, ANALYTICS).await);
+    let reads = udm.reads();
+    let all: Vec<_> = (0..20)
+        .map(|_| {
+            let consents = consents.clone();
+            tokio::spawn(async move {
+                let changed = ConsentUdm::notification(SUPI);
+                consents.changed(&changed).await
+            })
+        })
+        .collect();
+    udm.set(SUPI, Value::Null);
+    for one in all {
+        assert!(one.await.unwrap());
+    }
+    assert_eq!(consents.known(SUPI, ANALYTICS), Some(false));
+    let more = udm.reads() - reads;
+    assert!((1..=2).contains(&more), "{more} reads");
+}
+
+/// A subscription is replaced before it ends, and one that ended is not deleted.
+#[tokio::test]
+async fn a_subscription_that_ends_is_replaced() {
+    let (udm, consents, _) = setup().await;
+    udm.set(SUPI, given());
+    udm.grant(100);
+    assert!(consents.granted(SUPI, ANALYTICS).await);
+    let first = udm.live();
+    udm.grant(3600);
+    consents.age();
+    consents.refresh(|_| true).await;
+    let second = udm.live();
+    assert_eq!((first.len(), second.len()), (1, 1));
+    assert_ne!(first, second);
+    // Good for long enough: kept.
+    consents.age();
+    consents.refresh(|_| true).await;
+    assert_eq!(udm.live(), second);
+
+    let ended = |known: &mut Known| known.subscription.as_mut().unwrap().ends = Instant::now();
+    consents.map().values_mut().for_each(ended);
+    consents.age();
+    consents.refresh(|_| true).await;
+    assert_eq!(udm.subscriptions().len(), 3);
+    assert_eq!(consents.known(SUPI, ANALYTICS), Some(true));
+}
+
+/// A user who is forgotten has no subscription any more, also when the UDM failed before.
+#[tokio::test]
+async fn a_forgotten_user_has_no_subscription() {
+    let (udm, consents, _) = setup().await;
+    let users = ["imsi-1", "imsi-2"];
+    for supi in users {
+        udm.set(supi, given());
+        assert!(consents.granted(supi, ANALYTICS).await);
+    }
+    udm.fail(true);
+    assert!(consents.changed(&ConsentUdm::notification("imsi-1")).await);
+    udm.fail(false);
+    assert_eq!(udm.live().len(), 2);
+    consents.age();
+    consents.refresh(|supi| supi == "imsi-2").await;
+    assert_eq!(consents.map().len(), 1);
+    let live = udm.live();
+    assert!(live.len() == 1 && live[0].contains("/imsi-2/"), "{live:?}");
+}
+
+/// The answer of the NRF is used for its validity, and not after the UDM failed.
+#[tokio::test]
+async fn the_udm_is_looked_for_again() {
+    let (udm, consents, _) = setup().await;
+    for supi in ["imsi-1", "imsi-2"] {
+        assert!(!consents.granted(supi, ANALYTICS).await);
+    }
+    assert_eq!(udm.discoveries(), 1);
+    if let Some((_, until)) = &mut *consents.cached_udm() {
+        *until = Instant::now();
+    }
+    assert!(!consents.granted("imsi-3", ANALYTICS).await);
+    assert_eq!(udm.discoveries(), 2);
+    udm.fail(true);
+    assert!(!consents.granted("imsi-4", ANALYTICS).await);
+    udm.fail(false);
+    assert!(!consents.granted("imsi-5", ANALYTICS).await);
+    assert_eq!(udm.discoveries(), 3);
+}

@@ -79,8 +79,8 @@ pub mod test_support; // Shared test helpers (NOT cfg(test): other crates' tests
 pub mod throttle; // less traffic to a producer that answers 503 or 429 (#2922)
 pub mod tls;
 pub mod types; // Event-driven pub-sub (B6.1)
-pub mod uri_encode;
-pub mod user_consent; // the user consent at the UDM, read and followed (#2893, #2906) // Percent-encoding for URI queries and form bodies (issue #101)
+pub mod uri_encode; // Percent-encoding for URI queries and form bodies (issue #101)
+pub mod user_consent; // the user consent at the UDM, read and followed (#2893, #2906)
 
 pub mod client;
 pub mod client_cache; // at most so many clients, the least used one dropped (#2921)
