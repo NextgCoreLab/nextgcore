@@ -5970,7 +5970,7 @@ pub fn send_n1_message_notify(
 /// `None` when it is an ordinary SM transfer.
 ///
 /// A positioning transfer is identified structurally: it carries
-/// `n1MessageClass == "LPP"` and/or an `n2InfoContainer.nrppaInfo`, and never an
+/// `n1MessageClass` "LPP", "SLPP" or "LCS" and/or an `n2InfoContainer.nrppaInfo`, never an
 /// `smInfo` / `pduSessionId`. This guard runs before the SM-centric logic so
 /// that path is completely untouched (strictly additive).
 ///
@@ -5987,6 +5987,9 @@ pub fn send_n1_message_notify(
 /// it the same way.
 pub const N1_MESSAGE_CLASS_SLPP: &str = "SLPP";
 
+/// `n1MessageClass` for location services messages (TS 29.518 §6.1.6.3.9, #3328).
+pub const N1_MESSAGE_CLASS_LCS: &str = "LCS";
+
 fn try_positioning_relay(
     ue_context_id: &str,
     ue: &AmfUe,
@@ -5998,9 +6001,23 @@ fn try_positioning_relay(
         .and_then(Value::as_str);
     let is_lpp = class == Some("LPP");
     let is_slpp = class == Some(N1_MESSAGE_CLASS_SLPP);
+    let is_lcs = class == Some(N1_MESSAGE_CLASS_LCS);
+    let from_lmf = is_lpp || is_slpp || is_lcs;
     let nrppa_info = body.pointer("/n2InfoContainer/nrppaInfo");
-    if !is_lpp && !is_slpp && nrppa_info.is_none() {
+    if !from_lmf && nrppa_info.is_none() {
         return None; // not a positioning transfer — fall through to SM handling
+    }
+    if is_lcs {
+        // TS 24.501 §5.4.5.3.2 case k): the message of an LMF goes with routing
+        // information, one octet long at most, which the UE's answer comes back by.
+        match body.get("lcsCorrelationId").and_then(Value::as_str) {
+            Some(corr) if (1..=255).contains(&corr.len()) => {}
+            Some(_) => {
+                let detail = "the routing information of the LMF has 1 to 255 octets";
+                return Some(mandatory_ie_incorrect("lcsCorrelationId", detail));
+            }
+            None => return Some(mandatory_ie_missing("lcsCorrelationId")),
+        }
     }
 
     // Both LPP→UE and UE-associated NRPPa→gNB need an NG connection. TS 29.518
@@ -6039,14 +6056,14 @@ fn try_positioning_relay(
     };
     if let Some(corr) = lcs_correlation_id.as_deref() {
         let lmf_id = verified_lmf.clone().or_else(|| {
-            if is_lpp || is_slpp {
+            if from_lmf {
                 declared_nf_id("/n1MessageContainer/nfId")
             } else {
                 declared_nf_id("/n2InfoContainer/nrppaInfo/nfId")
             }
         });
         let service_instance_id = body
-            .pointer(if is_lpp || is_slpp {
+            .pointer(if from_lmf {
                 "/n1MessageContainer/serviceInstanceId"
             } else {
                 "/n2InfoContainer/nrppaInfo/serviceInstanceId"
@@ -6123,7 +6140,7 @@ fn try_positioning_relay(
             amf_ue_ngap_id: ue.id,
             kind: PositioningDlKind::LppToUe {
                 lpp_pdu,
-                lcs_correlation_id,
+                lcs_correlation_id: lcs_correlation_id.clone(),
             },
         });
     }
@@ -6148,6 +6165,27 @@ fn try_positioning_relay(
                     .get("lcsCorrelationId")
                     .and_then(Value::as_str)
                     .map(String::from),
+            },
+        });
+    }
+
+    // Location services message → UE (N1, DL NAS Transport, container type 7, #3328).
+    if is_lcs {
+        let Some(message) = body
+            .pointer("/n1MessageContainer/n1MessageContent/contentId")
+            .and_then(Value::as_str)
+            .and_then(|cid| find_binary_part(request, cid))
+        else {
+            return Some(mandatory_ie_incorrect(
+                "n1MessageContainer.n1MessageContent.contentId",
+                "no binary part for the location services message",
+            ));
+        };
+        downlinks.push(PendingPositioningDl {
+            amf_ue_ngap_id: ue.id,
+            kind: PositioningDlKind::LcsToUe {
+                message,
+                lcs_correlation_id: lcs_correlation_id.unwrap_or_default(),
             },
         });
     }
@@ -6282,6 +6320,7 @@ fn positioning_transfer_id(body: &Value, downlinks: &[PendingPositioningDl]) -> 
             PositioningDlKind::UePolicyToUe { updp_pdu } => (2u8, updp_pdu).hash(&mut h),
             PositioningDlKind::SlppToUe { slpp_pdu, .. } => (3u8, slpp_pdu).hash(&mut h),
             PositioningDlKind::PayloadNotForwarded { payload, .. } => (4u8, payload).hash(&mut h),
+            PositioningDlKind::LcsToUe { message, .. } => (5u8, message).hash(&mut h),
         }
     }
     format!("lcs-{:016x}", h.finish())

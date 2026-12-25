@@ -84,7 +84,7 @@ pub(crate) enum SbiOutcome {
     RacsAssigned {
         tac: String,
         capability: Vec<u8>,
-        result: Result<Vec<u8>, String>,
+        result: Result<Vec<u8>, crate::racs::AssignError>,
     },
     /// #774: one ReleaseSMContext of a superseded registration has reported back
     /// (whatever its result), for the barrier with this id.

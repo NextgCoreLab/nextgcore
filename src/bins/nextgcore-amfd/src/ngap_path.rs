@@ -3664,7 +3664,7 @@ impl NgapServer {
 
         self.process_ue_associated_handoffs().await;
 
-        self.process_racs_reassignments();
+        self.process_racs_reassignments().await;
         self.process_sbi_outcomes().await;
         self.process_smf_join_deadlines().await;
         self.process_supersede_barriers().await;
@@ -8684,6 +8684,10 @@ impl NgapServer {
                     if inner.lpp.is_some() {
                         s.amf_ue.gmm_capability.lpp = inner.lpp;
                     }
+                    // #2796: so is the UE policy container.
+                    if let Some(container) = inner.ue_policy_container() {
+                        s.ue_policy_container = Some(container.to_vec());
+                    }
                     if let Some(id) = presented {
                         s.amf_ue.ue_radio_capability_id = Some(id);
                         s.amf_ue.ue_radio_capability_id_known_to_ue = true;
@@ -12179,7 +12183,10 @@ impl NgapServer {
             .get(amf_ue_ngap_id)
             .map(|s| {
                 (
-                    s.amf_ue.ue_radio_capability_id.clone(),
+                    s.amf_ue
+                        .ue_radio_capability_id
+                        .clone()
+                        .filter(|_| !crate::racs::is_withdrawn(&s.amf_ue)),
                     Some(s.amf_ue.ue_radio_capability.clone()),
                 )
             })
@@ -12214,11 +12221,8 @@ impl NgapServer {
         };
         let Some((want_id, tac)) = self.ue_auth_state.with_mut(ind.amf_ue_ngap_id, |s| {
             s.amf_ue.ue_radio_capability = ind.capability.clone();
-            let usable = s
-                .amf_ue
-                .ue_radio_capability_id
-                .as_deref()
-                .is_some_and(|id| !crate::racs::is_retired(id));
+            let usable =
+                s.amf_ue.ue_radio_capability_id.is_some() && !crate::racs::is_withdrawn(&s.amf_ue);
             (
                 s.amf_ue.racs_supported && !usable,
                 s.amf_ue.pei.as_deref().and_then(crate::racs::tac_from_pei),
@@ -12249,6 +12253,14 @@ impl NgapServer {
             );
             return Ok(());
         };
+        if crate::racs::uses_manufacturer_ids(&tac) {
+            log::debug!(
+                "UE {}: no UE radio capability ID to assign, UEs of TAC {tac} use \
+                 manufacturer-assigned ones (TS 23.501 §5.4.4.1a)",
+                ind.amf_ue_ngap_id
+            );
+            return Ok(());
+        }
         match crate::racs::ucmf_assign(&tac, &ind.capability).await {
             Ok(id) => {
                 log::info!(
@@ -12360,13 +12372,14 @@ impl NgapServer {
     /// UE Configuration Update procedure, or when these UEs perform a
     /// Registration").
     ///
-    /// A deletion keyed on TACs first retires the IDs the UEs of those TACs hold,
-    /// which the cache may not know. Then each RACS UE with a retired (or already
+    /// A UE of a type that uses manufacturer-assigned IDs gets none: while it is
+    /// connected it is requested to delete the ones it has, else at its next
+    /// Registration Accept (#3344). Each other RACS UE with a retired (or already
     /// withdrawn) ID, a stored capability and a PEI gets a new one from a UCMF
     /// Assign, off this task: one per (TAC, capability), shared by every UE of
     /// that pair ([`NgapServer::racs_assigns`]), applied in
     /// [`Self::apply_racs_reassignment`].
-    fn process_racs_reassignments(&mut self) {
+    async fn process_racs_reassignments(&mut self) {
         // Retries whose backoff has passed (#1046 review m1/m2).
         let now = std::time::Instant::now();
         let due: Vec<(String, Vec<u8>)> = self
@@ -12381,19 +12394,22 @@ impl NgapServer {
         for (tac, capability) in due {
             self.spawn_racs_assign(tac, capability);
         }
-        let Some(deleted_tacs) = crate::racs::take_reassignment() else {
+        if !crate::racs::take_reassignment() {
             return;
-        };
+        }
+        let mut to_delete = Vec::new();
         for (ue, state) in self.ue_auth_state.snapshot() {
             let amf_ue = &state.amf_ue;
             if !amf_ue.racs_supported {
                 continue;
             }
             let tac = amf_ue.pei.as_deref().and_then(crate::racs::tac_from_pei);
-            if let (Some(id), Some(tac)) = (amf_ue.ue_radio_capability_id.as_deref(), &tac) {
-                if crate::racs::is_plmn_assigned(id) && deleted_tacs.contains(tac) {
-                    crate::racs::retire(id);
-                }
+            if tac
+                .as_deref()
+                .is_some_and(crate::racs::uses_manufacturer_ids)
+            {
+                to_delete.push(ue);
+                continue;
             }
             let needs_new = amf_ue
                 .ue_radio_capability_id
@@ -12425,6 +12441,30 @@ impl NgapServer {
             );
             self.spawn_racs_assign(key.0, key.1);
         }
+        self.request_racs_deletion(to_delete).await;
+    }
+
+    /// #3344: request the UEs that are connected and hold a withdrawn ID to delete
+    /// their PLMN-assigned IDs (TS 24.501 §5.4.4.2, §9.11.3.69). The others are
+    /// requested at their next Registration Accept.
+    async fn request_racs_deletion(&mut self, ues: impl IntoIterator<Item = u64>) {
+        for ue in ues {
+            let connection = self
+                .ue_auth_state
+                .with_mut(ue, |s| {
+                    (!s.is_cm_idle()).then_some((s.association_id, s.ran_ue_ngap_id))
+                })
+                .flatten();
+            let Some((association_id, ran_ue_ngap_id)) = connection else {
+                continue;
+            };
+            if let Err(e) = self
+                .send_racs_configuration_update(association_id, ue, ran_ue_ngap_id)
+                .await
+            {
+                log::warn!("UE {ue}: UE radio capability ID deletion not requested: {e}");
+            }
+        }
     }
 
     /// One UCMF Assign for (TAC, capability), off the NGAP task (#748). Unordered
@@ -12450,20 +12490,35 @@ impl NgapServer {
     ///
     /// An unusable answer is retried with a doubling backoff, at most
     /// [`RACS_ASSIGN_ATTEMPTS`] times (#1046 review m1/m2). Unusable means an
-    /// error, or an ID that a later notice has already retired.
+    /// error, or an ID that a later notice has already retired. A refusal is not
+    /// retried, and neither is it for a type that a notice has switched to
+    /// manufacturer-assigned IDs meanwhile: the UEs are requested to delete the ID
+    /// they hold (#3344).
     async fn apply_racs_reassignment(
         &mut self,
         tac: String,
         capability: Vec<u8>,
-        result: Result<Vec<u8>, String>,
+        result: Result<Vec<u8>, crate::racs::AssignError>,
     ) {
         let key = (tac, capability);
+        if result == Err(crate::racs::AssignError::Refused)
+            || crate::racs::uses_manufacturer_ids(&key.0)
+        {
+            log::info!(
+                "No UE radio capability ID for UEs of TAC {}: the UCMF assigns none to this type",
+                key.0
+            );
+            if let Some(a) = self.racs_assigns.remove(&key) {
+                self.request_racs_deletion(a.ues).await;
+            }
+            return;
+        }
         let id = match result {
             Ok(id) if !crate::racs::is_retired(&id) => id,
             unusable => {
                 let why = match unusable {
                     Ok(id) => format!("answered {id:02x?}, already retired"),
-                    Err(e) => e,
+                    Err(e) => e.to_string(),
                 };
                 let Some(a) = self.racs_assigns.get_mut(&key) else {
                     return;
@@ -14035,6 +14090,28 @@ impl NgapServer {
                 )
                 .await?;
             }
+            Ok(crate::gmm_handler::UlTransportAction::ForwardLcsToLmf { message }) => {
+                if additional_information.is_none() {
+                    // TS 24.501 §5.4.5.2.3 g) 1): for this AMF's location services
+                    // application. It has none (no MO-LR service).
+                    log::info!(
+                        "UL location services message ({} B, UE {amf_ue_ngap_id}) without \
+                         routing information: not supported, dropped",
+                        message.len()
+                    );
+                    return Ok(());
+                }
+                self.forward_ul_lpp_to_lmf(
+                    association_id,
+                    amf_ue_ngap_id,
+                    ran_ue_ngap_id,
+                    container_type,
+                    crate::namf_server::N1_MESSAGE_CLASS_LCS,
+                    message,
+                    additional_information.as_deref(),
+                )
+                .await?;
+            }
             Ok(crate::gmm_handler::UlTransportAction::ForwardUpdpToPcf { container }) => {
                 self.forward_ul_updp_to_pcf(
                     association_id,
@@ -14093,6 +14170,10 @@ impl NgapServer {
     /// default matched-sim reg/PDU/ping path (UEs never send LPP) is unchanged.
     /// So is an uplink whose routing information names an LMF that has no
     /// subscription of its own: it is not handed to another LMF.
+    ///
+    /// A location services message (#3328, class "LCS") takes the same way, with routing
+    /// information always. One that cannot be forwarded is dropped (§5.4.5.2.5 case e) 1):
+    /// "abort the procedure"): the UE would take an echo as a message of the AMF.
     async fn forward_ul_lpp_to_lmf(
         &mut self,
         association_id: u64,
@@ -14103,6 +14184,7 @@ impl NgapServer {
         lpp: Vec<u8>,
         additional_information: Option<&[u8]>,
     ) -> Result<()> {
+        let is_lcs = class == crate::namf_server::N1_MESSAGE_CLASS_LCS;
         let routing = additional_information.and_then(crate::positioning::routing_correlation);
         // Resolve the UE's ueContextId (SUPI) — the N1N2 subscription registry
         // key (the NGAP server's own per-UE state first, the shared AMF context
@@ -14196,7 +14278,7 @@ impl NgapServer {
                 .or_else(|| sub.lcs_correlation_id.clone())
                 .or_else(|| fallback_corr.map(|r| r.lcs_correlation_id));
             log::info!(
-                "LCS: relaying uplink LPP N1 ({} B, amf_ue_ngap_id {amf_ue_ngap_id}) to LMF \
+                "LCS: relaying uplink {class} N1 ({} B, amf_ue_ngap_id {amf_ue_ngap_id}) to LMF \
                  callback {callback_uri} (sub={}, routing {routing:?}, LMF {named_lmf:?})",
                 lpp.len(),
                 sub.subscription_id,
@@ -14221,15 +14303,20 @@ impl NgapServer {
         // queued for the positioning pump.
         if let Some((lmf, lcs_correlation_id, service_instance_id)) = default_target {
             log::info!(
-                "UL LPP ({} B, amf_ue_ngap_id {amf_ue_ngap_id}): no 'LPP' subscription for \
+                "UL {class} ({} B, amf_ue_ngap_id {amf_ue_ngap_id}): no subscription for \
                  LMF {lmf}; trying its NRF default notification subscription",
                 lpp.len()
             );
+            let kind = if is_lcs {
+                crate::sbi_path::LmfDefaultNotification::N1Lcs
+            } else {
+                crate::sbi_path::LmfDefaultNotification::N1Lpp
+            };
             tokio::spawn(async move {
                 match crate::sbi_path::lmf_default_notification_uri(
                     &lmf,
                     service_instance_id.as_deref(),
-                    crate::sbi_path::LmfDefaultNotification::N1Lpp,
+                    kind,
                 )
                 .await
                 {
@@ -14240,6 +14327,10 @@ impl NgapServer {
                         lcs_correlation_id,
                         supi,
                         lpp,
+                    ),
+                    None if is_lcs => log::warn!(
+                        "UL LCS (UE {amf_ue_ngap_id}): LMF {lmf} takes no 'LCS' \
+                         notifications; dropped"
                     ),
                     None => {
                         log::info!(
@@ -14258,6 +14349,14 @@ impl NgapServer {
                     }
                 }
             });
+            return Ok(());
+        }
+
+        if is_lcs {
+            log::warn!(
+                "UL LCS (UE {amf_ue_ngap_id}): no 'LCS' subscription of the LMF that its \
+                 routing information names; dropped"
+            );
             return Ok(());
         }
 
@@ -17517,6 +17616,27 @@ impl NgapServer {
                             item.amf_ue_ngap_id
                         ),
                         Err(e) => log::warn!("LCS positioning DL NRPPa send failed: {e}"),
+                    }
+                }
+                crate::context::PositioningDlKind::LcsToUe {
+                    message,
+                    lcs_correlation_id,
+                } => {
+                    let ue = item.amf_ue_ngap_id;
+                    let plain = crate::positioning::build_lcs_dl_nas(&message, &lcs_correlation_id);
+                    // Never sent unprotected (TS 24.501 §4.4.4.2).
+                    let Some(nas) = plain.and_then(|plain| self.protect_nas(ue, &plain)) else {
+                        log::warn!("LCS message for UE {ue} not built or not protected; dropped");
+                        continue;
+                    };
+                    match self
+                        .send_nas_pdu(association_id, ue, ran_ue_ngap_id, &nas)
+                        .await
+                    {
+                        Ok(_) => {
+                            log::info!("LCS: delivered a location services message to UE {ue}")
+                        }
+                        Err(e) => log::warn!("LCS message to UE {ue} not sent: {e}"),
                     }
                 }
                 crate::context::PositioningDlKind::SlppToUe {
@@ -26342,11 +26462,10 @@ impl ParsedRegistrationRequest {
     ///
     /// Gated on the TYPE, because a container of some other type is not one:
     /// forwarding an SMS container to the PCF's UPDP decoder would be worse than
-    /// dropping it. `PAYLOAD_CONTAINER_TYPE_UE_POLICY` is `6` (§9.11.3.40).
+    /// dropping it.
     fn ue_policy_container(&self) -> Option<&[u8]> {
-        const PAYLOAD_CONTAINER_TYPE_UE_POLICY: u8 = 6;
         match (self.payload_container_type, self.payload_container.as_ref()) {
-            (Some(PAYLOAD_CONTAINER_TYPE_UE_POLICY), Some(bytes)) => Some(bytes),
+            (Some(payload_container_type::UE_POLICY_CONTAINER), Some(bytes)) => Some(bytes),
             _ => None,
         }
     }
@@ -30647,15 +30766,15 @@ mod tests {
         let identity = [0x01u8, 0x00, 0xf1, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
         nas.extend_from_slice(&(identity.len() as u16).to_be_bytes());
         nas.extend_from_slice(&identity);
-        // Payload container type = 6.
-        nas.push(0x86);
+        // Payload container type = 5, "UE policy container" (Table 9.11.3.40.1).
+        nas.push(0x85);
         // Payload container: IEI 0x7B, 2-octet length, contents.
         nas.push(0x7B);
         nas.extend_from_slice(&3u16.to_be_bytes());
         nas.extend_from_slice(&[0x01, 0x04, 0xAB]);
 
         let req = parse_registration_request_pdu(&nas).expect("parse");
-        assert_eq!(req.payload_container_type, Some(6));
+        assert_eq!(req.payload_container_type, Some(5));
         assert_eq!(
             req.payload_container.as_deref(),
             Some(&[0x01u8, 0x04, 0xAB][..]),
@@ -30663,16 +30782,19 @@ mod tests {
         );
         assert_eq!(req.ue_policy_container(), Some(&[0x01u8, 0x04, 0xAB][..]));
 
-        // Same container under an SMS type (2) is NOT offered as a UE policy container.
-        let mut sms = nas.clone();
-        let type_pos = sms.iter().position(|b| *b == 0x86).expect("type octet");
-        sms[type_pos] = 0x82;
-        let req = parse_registration_request_pdu(&sms).expect("parse");
-        assert_eq!(req.payload_container_type, Some(2));
-        assert!(
-            req.ue_policy_container().is_none(),
-            "an SMS container must not reach the PCF's UPDP decoder"
-        );
+        // Under the type of an SMS (2) or of a UE parameters update (6, #2796) it is NOT
+        // offered as a UE policy container.
+        for other in [2u8, 6] {
+            let mut nas = nas.clone();
+            let type_pos = nas.iter().position(|b| *b == 0x85).expect("type octet");
+            nas[type_pos] = 0x80 | other;
+            let req = parse_registration_request_pdu(&nas).expect("parse");
+            assert_eq!(req.payload_container_type, Some(other));
+            assert!(
+                req.ue_policy_container().is_none(),
+                "type {other} must not reach the PCF's UPDP decoder"
+            );
+        }
     }
 
     // ========================================================================
@@ -49137,12 +49259,21 @@ mod tests {
         });
         ngap.ue_auth_state.insert(amf_ue_ngap_id, ue_ctx);
 
-        let smc = smc_with_replayed_caps(0xF0, 0xF0);
+        // The replayed request ends with a UE STATE INDICATION in a UE policy container.
+        let mut smc = smc_with_replayed_caps(0xF0, 0xF0);
+        smc.extend_from_slice(&[0x85, 0x7B, 0x00, 0x03, 0x01, 0x04, 0xAB]);
+        let len = (smc.len() - 6) as u16;
+        smc[4..6].copy_from_slice(&len.to_be_bytes());
         let _ = ngap
             .handle_security_mode_complete_nas(1, amf_ue_ngap_id, 72, &smc)
             .await;
 
         let state = ngap.ue_auth_state.get(amf_ue_ngap_id).expect("still held");
+        assert_eq!(
+            state.ue_policy_container.as_deref(),
+            Some(&[0x01u8, 0x04, 0xAB][..]),
+            "#2796: kept for the PCF"
+        );
         assert!(state.retx.is_none(), "T3560 stopped");
         assert_eq!(
             state

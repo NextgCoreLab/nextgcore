@@ -4575,6 +4575,8 @@ pub async fn resolve_lmf_by_identification(lmf_identification: &str) -> Option<(
 pub enum LmfDefaultNotification {
     /// `N1_MESSAGES`, `n1MessageClass` "LPP" (TS 29.518 §5.2.2.3.5.3 step 1).
     N1Lpp,
+    /// `N1_MESSAGES`, `n1MessageClass` "LCS" (#3328).
+    N1Lcs,
     /// `N2_INFORMATION`, `n2InformationClass` "NRPPa" (TS 29.518 §5.2.2.3.6.3
     /// step 1).
     N2Nrppa,
@@ -4586,6 +4588,7 @@ impl LmfDefaultNotification {
     fn matches(self, subscription: &serde_json::Value) -> bool {
         let (kind, field, class) = match self {
             Self::N1Lpp => ("N1_MESSAGES", "n1MessageClass", "LPP"),
+            Self::N1Lcs => ("N1_MESSAGES", "n1MessageClass", "LCS"),
             Self::N2Nrppa => ("N2_INFORMATION", "n2InformationClass", "NRPPa"),
         };
         subscription
