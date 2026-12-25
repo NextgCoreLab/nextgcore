@@ -655,8 +655,11 @@ pub fn ee_monitoring_configurations(
 pub struct UdmEeSubscription {
     /// Unique subscription ID.
     pub id: String,
-    /// UE identity scope (SUPI/GPSI/extgroupid/'anyUE').
+    /// The `ueIdentity` of the resource: a SUPI, a GPSI or `anyUE`.
     pub ue_identity: String,
+    /// #2789: the UE it is about: `ue_identity`, or what that GPSI stands for.
+    /// `None` for `anyUE`.
+    pub supi: Option<String>,
     /// Event-occurrence callback URI.
     pub callback_reference: String,
     /// Raw EeSubscription JSON as received.
@@ -679,6 +682,12 @@ pub struct UdmEeSubscription {
     /// derived with [`UdmEeSubscription::set_raw`]. `None`: none was asked for, and
     /// the subscription lasts until it is deleted.
     pub expiry: Option<u64>,
+}
+
+fn take_expired(list: &mut HashMap<String, UdmEeSubscription>, now: u64) -> Vec<UdmEeSubscription> {
+    let expired = list.values().filter(|s| s.is_expired(now));
+    let ids: Vec<String> = expired.map(|s| s.id.clone()).collect();
+    ids.iter().filter_map(|id| list.remove(id)).collect()
 }
 
 /// #2125: the longest EE subscription lifetime this UDM grants
@@ -769,9 +778,11 @@ impl UdmEeSubscription {
         callback_reference: impl Into<String>,
         raw: impl Into<String>,
     ) -> Self {
+        let ue_identity = ue_identity.into();
         let mut sub = Self {
             id: Uuid::new_v4().to_string(),
-            ue_identity: ue_identity.into(),
+            supi: (ue_identity != "anyUE").then(|| ue_identity.clone()),
+            ue_identity,
             callback_reference: callback_reference.into(),
             raw: String::new(),
             monitoring_configurations: Vec::new(),
@@ -801,6 +812,12 @@ impl UdmEeSubscription {
     /// #2125: whether this subscription has lapsed at `now` (UNIX seconds).
     pub fn is_expired(&self, now: u64) -> bool {
         self.expiry.is_some_and(|e| e <= now)
+    }
+
+    /// #2788: whom it counts for: its verified creator, else the host it notifies.
+    fn consumer(&self) -> &str {
+        let host = || self.callback_reference.split('/').nth(2);
+        self.owner.as_deref().or_else(host).unwrap_or_default()
     }
 
     /// The configurations of this subscription that monitor `event_type`.
@@ -1034,6 +1051,8 @@ pub struct UdmContext {
     max_num_of_sess: usize,
     /// Maximum number of SDM subscriptions
     max_num_of_sdm_subscriptions: usize,
+    /// #2788
+    max_num_of_ee_subscriptions: usize,
     /// Context initialized flag
     initialized: AtomicBool,
     /// udmd-11: whether the null-scheme SUCI is accepted.
@@ -1099,6 +1118,7 @@ impl UdmContext {
             max_num_of_ue: 0,
             max_num_of_sess: 0,
             max_num_of_sdm_subscriptions: 0,
+            max_num_of_ee_subscriptions: 0,
             initialized: AtomicBool::new(false),
             // Default true: accept null-scheme SUCIs (matched-sim uses them).
             allow_null_scheme: AtomicBool::new(true),
@@ -1133,6 +1153,7 @@ impl UdmContext {
     pub fn set_max_ue(&mut self, max_ue: usize) {
         self.max_num_of_ue = max_ue;
         self.max_num_of_sdm_subscriptions = max_ue.saturating_mul(4);
+        self.max_num_of_ee_subscriptions = max_ue.saturating_mul(4);
     }
 
     /// The limit of UE contexts.
@@ -1899,16 +1920,41 @@ impl UdmContext {
         sdm_list.get(id).cloned()
     }
 
-    /// udmd#0: Insert an EE subscription.
+    /// [`Self::ee_subscription_store`], without the ones that lapsed.
     pub fn ee_subscription_insert(&self, sub: UdmEeSubscription) -> bool {
-        let mut ee_list = match self.ee_subscription_list.write() {
-            Ok(l) => l,
-            Err(_) => return false,
+        self.ee_subscription_store(sub).is_some()
+    }
+
+    /// Store `sub`, unless there are as many as this UDM holds, or half of that of
+    /// the same consumer (#2788): `None`. Returns the lapsed ones that made room.
+    pub fn ee_subscription_store(&self, sub: UdmEeSubscription) -> Option<Vec<UdmEeSubscription>> {
+        let mut ee_list = self.ee_subscription_list.write().ok()?;
+        let limit = self.max_num_of_ee_subscriptions;
+        let of_consumer = |list: &HashMap<String, UdmEeSubscription>| {
+            let same = |s: &&UdmEeSubscription| s.consumer() == sub.consumer();
+            list.values().filter(same).count()
         };
-        let id = sub.id.clone();
-        ee_list.insert(id.clone(), sub);
-        log::debug!("EE subscription inserted (id={id})");
-        true
+        let full = |list: &HashMap<String, UdmEeSubscription>| {
+            limit > 0 && (list.len() >= limit || of_consumer(list) >= limit.div_ceil(2))
+        };
+        let mut lapsed = Vec::new();
+        if full(&ee_list) {
+            lapsed = take_expired(&mut ee_list, now_unix_secs());
+            if full(&ee_list) {
+                log::warn!(
+                    "EE subscription refused: {} are held, {} of this consumer, of at most {limit}",
+                    ee_list.len(),
+                    of_consumer(&ee_list)
+                );
+                for back in lapsed {
+                    ee_list.insert(back.id.clone(), back);
+                }
+                return None;
+            }
+        }
+        log::debug!("EE subscription inserted (id={})", sub.id);
+        ee_list.insert(sub.id.clone(), sub);
+        Some(lapsed)
     }
 
     /// udmd#0: Find an EE subscription by ID.
@@ -1956,16 +2002,13 @@ impl UdmContext {
 
     /// Every EE subscription whose scope covers `supi` (#83).
     ///
-    /// A subscription's `ue_identity` is a SUPI, a GPSI, an external group id or
-    /// the literal `anyUE` (TS 29.503 §5.5.2.2). Only the exact-SUPI and `anyUE`
-    /// forms are matched here: resolving a GPSI or a group id needs the
-    /// identifier translation this UDM does not implement (tracked on #85), and
-    /// matching them by guesswork would deliver another UE's events.
+    /// Those of the UE, whether made for its SUPI or its GPSI (#2789), and those
+    /// for `anyUE`.
     pub fn ee_subscriptions_for_supi(&self, supi: &str) -> Vec<UdmEeSubscription> {
         match self.ee_subscription_list.read() {
             Ok(list) => list
                 .values()
-                .filter(|s| s.ue_identity == supi || s.ue_identity == "anyUE")
+                .filter(|s| s.supi.as_deref().is_none_or(|of| of == supi))
                 // #2125: a lapsed subscription is reported nothing.
                 .filter(|s| !s.is_expired(now_unix_secs()))
                 .cloned()
@@ -1989,15 +2032,10 @@ impl UdmContext {
     /// #2125: remove and return every EE subscription lapsed at `now`, so its
     /// AMF leg can be released.
     pub fn ee_subscriptions_take_expired(&self, now: u64) -> Vec<UdmEeSubscription> {
-        let Ok(mut list) = self.ee_subscription_list.write() else {
-            return Vec::new();
-        };
-        let ids: Vec<String> = list
-            .values()
-            .filter(|s| s.is_expired(now))
-            .map(|s| s.id.clone())
-            .collect();
-        ids.iter().filter_map(|id| list.remove(id)).collect()
+        match self.ee_subscription_list.write() {
+            Ok(mut list) => take_expired(&mut list, now),
+            Err(_) => Vec::new(),
+        }
     }
 
     /// Set only the AMF leg of EE subscription `id` (#1440), so a concurrent PATCH
@@ -2709,5 +2747,33 @@ mod tests {
         assert!(kept
             .iter()
             .all(|id| ctx.sdm_subscription_find_by_id(id).is_some()));
+    }
+
+    /// #2788: a consumer has half of the places at most, and a lapsed subscription
+    /// frees its own.
+    #[test]
+    fn ee_subscriptions_are_limited_per_consumer_and_in_all() {
+        let mut ctx = UdmContext::new();
+        ctx.set_max_ue(1);
+        let sub = |owner: Option<&str>, host: &str| {
+            let callback = format!("http://{host}/ee");
+            let mut sub = UdmEeSubscription::for_ue("anyUE", callback, "{}");
+            sub.owner = owner.map(String::from);
+            sub
+        };
+        let store = |sub| ctx.ee_subscription_store(sub).map(|lapsed| lapsed.len());
+        assert_eq!(store(sub(Some("a"), "x")), Some(0));
+        let mut lapsing = sub(Some("a"), "x");
+        lapsing.expiry = Some(1);
+        assert_eq!(store(lapsing), Some(0));
+        assert_eq!(store(sub(Some("a"), "x")), Some(1), "the lapsed one went");
+        assert_eq!(store(sub(Some("a"), "x")), None);
+        assert_eq!(
+            store(sub(None, "x")),
+            Some(0),
+            "not verified: by its callback"
+        );
+        assert_eq!(store(sub(None, "x")), Some(0));
+        assert_eq!(store(sub(None, "y")), None, "four in all");
     }
 }

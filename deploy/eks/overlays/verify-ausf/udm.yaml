@@ -1,0 +1,8 @@
+# The configuration of the UDM of ausf-verify: no NRF, its UDR from UDR_SBI_ADDR.
+udm:
+  sbi:
+    server:
+      - address: 127.0.0.1
+        port: 7778
+    oauth2:
+      require: false

@@ -4,7 +4,7 @@
 //!
 //! NOTE (ausfd-10): the live SBI server is the HTTP/2 `nextgcore_sbi::server::SbiServer`
 //! started in `app`, and live Nudm client requests are issued directly from
-//! `app` (`send_udm_generate_auth_data` / `send_udm_auth_result`). The C
+//! `app` (`send_udm_generate_auth_data` / `udm_report`). The C
 //! port's inert `ausf_sbi_discover_and_send_*` shims were only reachable from
 //! the deleted per-UE FSM (#654).
 

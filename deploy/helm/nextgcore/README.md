@@ -135,12 +135,33 @@ done
 | `global.nrfTls.serverName` | `nrf` | The name the NRF's certificate is checked against (the dev `nrf.crt` names `DNS:nrf`). `""`: the Service FQDN. |
 | `amf.ueContextStore.enabled`, `amf.ueContextStore.dbUri` | `false`, `""` | #686: the AMF stores every registered UE's context in MongoDB and restores it after a restart, so a returning UE keeps its 5G-GUTI, security context and PDU sessions. `dbUri` empty means the chart's MongoDB. The records hold NAS keys in clear, so MongoDB needs the same access control as the UDR's subscriber keys. |
 | `udm.durableState.enabled`, `udm.durableState.type` | `false`, `pvc` | #1885: udmd's state file (#1836), so its SDM subscriptions, UDR am-data subscriptions and queued am-data changes survive a restart. See "UDM durable state" below. |
+| `udr.durableState.enabled`, `udr.durableState.type` | `true`, `auto` | #2965: udrd's state file, so registrations, policy and application data survive a restart. See "UDR state file" below. |
 | `global.plmn` | 999-70 | Must match the simulator's PLMN. #2069: `mcc` (3 digits) and `mnc` (2 or 3) are quoted strings, rendered quoted; pass them with `--set-string`. A number is refused, since its leading zeros are already lost (an unquoted `070` is even octal 56) and MNC 70 and 070 are different PLMNs. `subscriber.imsi` must start with them. |
 | `nrf.nfSetAllowlist` | unset (derived) | #2052: rendered as `nrf.nf_set_allowlist` (#1719, #2035). Unset, one entry for the chart's AMF: the AMF Set NF Set ID of its GUAMI (`global.plmn`, `amf.config.amfId`; by default `set001.region02.amfset.5gc.mnc070.mcc999`), type AMF, and the AMF's `nfInstanceId` only. Under `global.sbiProfile=production` the NRF refuses an AMF's GUAMIs without such an entry. Set a list of `{nf_set_id, nf_types, nf_instance_ids}` to add other AMFs or NF sets; it replaces the derived entry, so keep the chart's AMF in it (the render fails otherwise). Under `global.sbiProfile=production` every entry must name its `nf_instance_ids` (#2069): an id-less entry would admit any certificate of its type. |
 | `global.sbiProfile` | `dev` | #2069: read as the NFs read it: `production`/`prod` (any case) or `dev`/`development`/`insecure`/`local`/`test`; any other value fails the render. Only a key left out takes the default `dev`, and a bare `sbiProfile:` (null) in a values file counts as left out, because helm drops a null key before the chart sees it. So it renders `dev`; to mean production, write `sbiProfile: production` (#2136). an empty value (`--set global.sbiProfile=` with an unset variable) or a non-string (`false`, `0`) also fails the render, because the NFs read each of those as production (R41 on #2114). #2052: under `dev` the NSSF config renders `oauth2.require: false` (this chart issues no tokens). Under `production` it renders `require: true`, so the NSSF verifies Bearer tokens against the NRF's JWKS (TS 33.501 §13.4.1) like the production profile's other NFs; the NRF must issue tokens (`global.sbiProfile=production` with OAuth2, above). |
 | `subscriber.*` | test IMSI | Must match the UE's USIM config. |
 | `amf.service.headless`, `upf.service.headless` | `true` | Leave alone. NGAP and GTP-U are UDP; kube-proxy's per-flow balancing plus a conntrack timeout breaks both. |
 | `<nf>.service.type` | `ClusterIP` | Leave alone (#1365). The SBI and `/metrics` are unauthenticated in the dev profile; NodePort or LoadBalancer opens them on every node IP or to the load balancer's audience. Reach a Service from a workstation with `kubectl -n <ns> port-forward svc/<release>-nrf 7777:7777`, which listens on 127.0.0.1. CI renders the defaults and fails on any non-ClusterIP Service. |
+
+## UDR state file
+
+On by default (#2965). udrd keeps the AMF and SMF registrations, policy,
+application and exposure data and the change subscriptions in
+`/var/lib/nextgcore/udr-state.json`, and reads them back at start. Subscriber
+records are in MongoDB either way. The keys are those of `udm.durableState`
+below, with the same refusals and the same one writer per file.
+
+`udr.durableState.type` is `auto`: a PersistentVolumeClaim `<release>-udr-state`,
+or an `emptyDir` when `mongodb.persistence.enabled=false`, for clusters with no
+provisioner. An `emptyDir` survives a container restart only. `pvc` and
+`emptyDir` set it apart from MongoDB.
+
+With `udr.durableState.enabled=false` a restart loses all of it: the UDR then
+answers 404 for every registered UE until it registers again, and data that was
+provisioned over the API is gone for good. udrd warns about it at start.
+
+An upgrade from a chart without this creates the claim and replaces the udr pod,
+which starts with no state once more.
 
 ## UDM durable state
 
@@ -169,7 +190,7 @@ supports it.
 The chart's claim is deleted with the release (`helm uninstall`). To keep the
 state across a reinstall, create the claim yourself and set
 `persistence.existingClaim`. CI renders the chart with durable state off, `pvc`
-and `emptyDir` (`deploy/check_udm_state_volume.py`) and checks both refusals.
+and `emptyDir` (`deploy/check_nf_state_volume.py`) and checks both refusals.
 
 ## Verified
 

@@ -2587,7 +2587,7 @@ mod audience_binding_guards {
             (
                 "nextgcore-dccfd/src/main.rs",
                 "sbi_config",
-                "register_with_nrf(&host, sbi_port, &id, sbi_scheme)",
+                "register_with_nrf(&host, sbi_port, &id, sbi_scheme, &offered)",
             ),
             (
                 "nextgcore-easdfd/src/main.rs",

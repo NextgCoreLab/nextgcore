@@ -146,10 +146,11 @@ UE            gNB           AMF(amfd)        AUSF(ausfd)      UDM(udmd)     UDR(
 4. **AUSF validates and asks UDM.** `handle_ue_authentication`
    (`src/bins/nextgcore-ausfd/src/app.rs`) validates the SNN shape
    (`validate_serving_network_name`, requiring the `5G:` anti-bidding-down
-   prefix, per code comments citing TS 33.501 §6.1.2) and checks it is allowed
-   for the requesting consumer (`snn_authorized_for_consumer` in
-   `nausf_handler.rs`, **default-permissive** when no OAuth2 token carries a
-   `plmnList`). It then calls `send_udm_generate_auth_data`.
+   prefix, per code comments citing TS 33.501 §6.1.2) and checks that it is the
+   AMF's own (`refuse_serving_network` in `nausf_handler.rs`): it must fit the
+   `3gpp-Sbi-Originating-Network-Id` header and the consumer's network in a
+   verified access token. With neither, `ausf.serving_networks` applies if it
+   is set. It then calls `send_udm_generate_auth_data`.
 
 5. **UDM builds the authentication vector.** `handle_generate_auth_data`
    (`src/bins/nextgcore-udmd/src/app.rs`) requires `servingNetworkName` and
@@ -191,8 +192,8 @@ UE            gNB           AMF(amfd)        AUSF(ausfd)      UDM(udmd)     UDR(
    (`nausf_handler.rs`) of the received RES* against the stored XRES* (per code
    comment TS 33.501 §6.1.3.2 step 11; HXRES* is the SEAF's job, not the
    AUSF's). On success it computes KSEAF (`calculate_kseaf()`), refreshes the
-   per-SUPI KAUSF anchor (`anchor_refresh`, for later SoR/UPU), fires a
-   best-effort UDM auth-result notification, and returns **200**
+   per-SUPI KAUSF anchor (`anchor_refresh`, for later SoR/UPU), tells the UDM
+   the result in the background (`udm_report.rs`), and returns **200**
    `{ authResult: "AUTHENTICATION_SUCCESS", kseaf, supi }` — `supi` included
    only when the original identity was a SUCI. Logs the E2E anchor
    `result=AUTHENTICATION_SUCCESS`.
@@ -429,7 +430,8 @@ are golden- and property-tested independently of any network:
   `test_handle_registration_request_non_cleartext_rejected` (the §4.4.6 gate).
 - `nausf_handler.rs` — `test_compare_res_star` /
   `test_compare_res_star_constant_time_xres` (constant-time RES*/XRES* compare),
-  `test_validate_serving_network_name`, `test_snn_authorized_for_consumer`.
+  `test_validate_serving_network_name`,
+  `the_serving_network_name_fits_the_requester_2650`.
 - `context.rs` — `test_resolve_nas_security_canary_precedence` (the canary
   env/yaml precedence). Additional AMF invariants live in
   `property_tests.rs`.

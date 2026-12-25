@@ -108,13 +108,14 @@ pub enum Outcome {
 
 /// DELETE `path` at `amf` once.
 pub async fn try_unsubscribe(amf: &DiscoveredAmf, path: &str) -> Outcome {
+    let ue_path = crate::log_ue::path_without_ue(path);
     match crate::namf_client::client_for(amf)
         .send_request(nextgcore_sbi::message::SbiRequest::delete(path))
         .await
     {
         Ok(resp) if (200..300).contains(&resp.status) || resp.status == 404 => {
             log::debug!(
-                "A2: unsubscribe {path} at {} returned {}",
+                "A2: unsubscribe {ue_path} at {} returned {}",
                 peer_of(amf),
                 resp.status
             );
@@ -122,14 +123,14 @@ pub async fn try_unsubscribe(amf: &DiscoveredAmf, path: &str) -> Outcome {
         }
         Ok(resp) => {
             log::warn!(
-                "A2: unsubscribe {path} at {} returned {}",
+                "A2: unsubscribe {ue_path} at {} returned {}",
                 peer_of(amf),
                 resp.status
             );
             Outcome::Failed
         }
         Err(e) => {
-            log::warn!("A2: unsubscribe {path} at {} failed: {e}", peer_of(amf));
+            log::warn!("A2: unsubscribe {ue_path} at {} failed: {e}", peer_of(amf));
             Outcome::Failed
         }
     }
@@ -145,8 +146,9 @@ pub fn park(amf: &DiscoveredAmf, path: &str) {
     {
         return;
     }
+    let ue_path = crate::log_ue::path_without_ue(path);
     log::warn!(
-        "A2: unsubscribe {path} at {} parked; retried every {RECONCILE_PERIOD:?}",
+        "A2: unsubscribe {ue_path} at {} parked; retried every {RECONCILE_PERIOD:?}",
         peer_of(amf)
     );
     set.push_back(Parked {
