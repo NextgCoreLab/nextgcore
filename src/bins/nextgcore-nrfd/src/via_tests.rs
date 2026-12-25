@@ -454,6 +454,16 @@ fn any_via_with_a_relays_certificate_says_relayed() {
             assert_eq!(sender(&["AMF"], name, Some(via)), Sender::Nf, "{via}");
         }
     }
+    // Registered as an SCP, with a certificate that says something else.
+    stored(relay, "SCP", json!({}));
+    assert_eq!(sender(&["AMF"], "via", Some("")), relayed(false));
+    assert_eq!(sender(&["AMF"], "", None), Sender::Relay { scp: true });
+    let _ = nf_manager().deregister(relay);
+    // Nor are the NF types of the certificate the consumer's.
+    let request = SbiRequest::get("/nnrf-disc/v1/nf-instances");
+    let request = over(BY_SCP, relay, None, request);
+    let identity = RegistrantIdentity::of(&request, &NrfPolicy::default());
+    assert!(identity.nf_types.is_empty() && identity.instance_ids.is_empty());
     assert_eq!(sender(&["SCP"], "", None), Sender::Relay { scp: true });
     assert_eq!(sender(&["SEPP"], "", None), Sender::Relay { scp: false });
     assert_eq!(sender(&["AMF"], "", None), Sender::Nf);
