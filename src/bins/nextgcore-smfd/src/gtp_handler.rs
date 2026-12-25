@@ -1776,11 +1776,7 @@ async fn create_session(
                      SGW S5/S8-U endpoint {addr} TEID 0x{teid:08x} was not activated ({e}); \
                      refusing rather than accepting a session that cannot carry downlink"
                 );
-                if let Err(e) =
-                    crate::pfcp_session_delete(sess.smf_n4_seid, n4.upf_seid, Some(ue_ipv4)).await
-                {
-                    log::warn!("and the half-provisioned N4 session was not deleted: {e}");
-                }
+                // `n4.record` is dropped unstored: the N4 session is deleted.
                 release_and_reject(
                     server,
                     &context,
@@ -1888,6 +1884,7 @@ async fn create_session(
                 session_qos, upf_n4_seid, eps_psi, s_nssai);
         });
     }
+    n4.record.established();
 
     let local_ipv4 = match server.local_addr().ip() {
         std::net::IpAddr::V4(v4) => Some(v4),

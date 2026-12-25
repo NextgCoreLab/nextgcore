@@ -73,7 +73,7 @@ The typed loader (`SmfYaml`/`SmfConfig` in `src/bins/nextgcore-smfd/src/main.rs`
 | `smf.gtpc.server[0].address` / `.port` | string / u16 | unset / `2123` | S5/S8 GTPv2-C bind address for the PGW-C role (#52). Unset leaves the PGW-C role unbound; a second entry is named in a warning and ignored. The EPC compose runs a dedicated smfd as PGW-C with `docker/rust/configs/epc/pgwc.yaml`. |
 | `smf.dns` | list of strings | none | DNS servers signalled to the UE in the Establishment Accept's ePCO. IPv6 entries are accepted and skipped (only the IPv4 DNS container is emitted). |
 | `smf.mtu` | u16 | none | IPv4 link MTU signalled in the same ePCO. |
-| `smf.policy.pcc_sdf_enforcement` | bool | `true` | Enforce PCF PCC rules bound to the default QoS flow as DL SDF PDRs and per-rule QERs at the UPF (#2315). On by default since #2507; `false` accepts the rules and enforces none. Uplink parts, and rules that need a QoS flow of their own, are not enforced: WARN, and reported to the PCF. Logged at startup (`smf.policy.pcc_sdf_enforcement=<bool>`). Failure counter: `smf_pcc_sdf_rule_failures_total{op,reason}`. |
+| `smf.policy.pcc_sdf_enforcement` | bool | `true` | Enforce PCF PCC rules bound to the default QoS flow as DL SDF PDRs and per-rule QERs at the UPF (#2315). On by default since #2507; `false` accepts the rules and enforces none. Uplink parts, and rules that need a QoS flow of their own, are not enforced: WARN, and reported to the PCF. Logged at startup (`smf.policy.pcc_sdf_enforcement=<bool>`). Failure counter: `smf_pcc_sdf_rule_failures_total{op,reason}`. A rule whose `flowStatus` closes the downlink gate is always installed, and the UPF drops its downlink (#2877). A closed uplink gate is not enforced yet: the rule is reported `INACTIVE` (`NF_MAL`). With this on, smfd also reports the rules a PCF asks about with `SUCC_RES_ALLO` as `ACTIVE` once the UPF has them (#3155). |
 | `smf.sbi.oauth2.require` | bool | `false` | Opt-in SBI OAuth2 enforcement (TS 33.501 §13.4.1, TS 29.510 §5.4.2, per code comments). Read by a separate generic YAML scan: true if *any* top-level section sets it, or if `NEXTGCORE_SBI_OAUTH2_REQUIRE=1/true/yes`. With no NRF URI configured the producer side fails closed (503). |
 
 ### Internal defaults not settable via YAML
@@ -256,16 +256,17 @@ A released session's UE address goes back to the pool only when the UPF has conf
 - **Retried.** An unconfirmed deletion is sent again every 30 s while the UPF is associated, and as soon as the UPF is associated again with its sessions kept.
 - **Ended** when the UPF accepts it, answers that it has no such session (cause 65), or has lost its sessions: it restarted, the association was released, or a new one was set up without session retention.
 - **Durable.** Kept in the state snapshot (`pendingN4Deletions`) when the durable state is configured.
-- **Deletions only.** The address of a session whose PFCP Session Establishment got no answer is not held. It goes back to the pool at once, although the UPF may have set the session up.
+- **An establishment without an answer (#3169)** is kept in the same way, because the UPF may have set the session up. A late answer names the session, and it is deleted. Without one, the SMF sends the establishment again, twice, when the UPF is associated again with its sessions kept, and deletes what comes of it. A UPF that replaces a session by its CP F-SEID, as nextgcore-upfd does, then has nothing left. With a UPF that keeps such sessions side by side nobody can tell, and the address stays held until the UPF answers or loses its sessions.
 
 ### What to watch
 
 | Metric | Type | Counts |
 |---|---|---|
-| `smf_n4_deletions_unconfirmed` | gauge | deletions a UPF has not confirmed |
+| `smf_n4_deletions_unconfirmed` | gauge | sessions a UPF has or may have and no SM context has |
+| `smf_n4_establishments_unanswered` | gauge | those of them whose establishment got no answer |
 | `smf_ipv4_pool_held_addresses` | gauge | addresses of released sessions held for them |
 
-Both are 0 in normal operation and go back to 0 by themselves when the UPF answers again. When a new session finds no free address and some are held, the SMF logs an error:
+All are 0 in normal operation and go back to 0 by themselves when the UPF answers again. `smf_n4_establishments_unanswered` can stay above 0 with a UPF that keeps sessions with one CP F-SEID side by side; the SMF logs a warning then. When a new session finds no free address and some are held, the SMF logs an error:
 
 ```text
 <n> UE address(es) of released sessions are not given out: UPF(s) {"<host:port>"} have not confirmed the session deletions. ...

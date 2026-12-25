@@ -2220,6 +2220,33 @@ async fn pcfd_s_af_notify_is_enforced_and_removed_at_upfd_2315() {
         "any other packet is PDR 2's"
     );
 
+    // #2877: the packets of a rule with a closed gate are dropped, and no others: first
+    // one server's, then those of a match-all rule behind the AF rule.
+    let dropped = |server: [u8; 4]| {
+        let qers = qers_for(server).expect("a PDR");
+        session.check_qer_gates(&qers, false, 28).is_some()
+    };
+    let disabled = |flow: &str| {
+        serde_json::json!({ "smPolicyDecision": {
+            "pccRules": { "closed": {
+                "pccRuleId": "closed", "precedence": 250, "refTcData": ["t"],
+                "flowInfos": [{ "flowDescription": flow, "flowDirection": "DOWNLINK" }],
+            }},
+            "traffContDecs": { "t": { "tcId": "t", "flowStatus": "DISABLED" } },
+        }})
+    };
+    let (af, blocked, other) = ([192, 0, 2, 1], [192, 0, 2, 2], [192, 0, 2, 3]);
+    assert!(!dropped(blocked));
+    notify(disabled("permit out ip from 192.0.2.2 to assigned")).await;
+    wait_until(|| dropped(blocked)).await;
+    assert!(dropped(blocked) && !dropped(af) && !dropped(other));
+    notify(disabled("permit out ip from any to assigned")).await;
+    wait_until(|| dropped(other)).await;
+    assert!(dropped(blocked) && !dropped(af) && dropped(other));
+    notify(serde_json::json!({ "smPolicyDecision": { "pccRules": { "closed": null } } })).await;
+    wait_until(|| !dropped(other)).await;
+    assert!(!dropped(blocked) && !dropped(af) && !dropped(other));
+
     // The AF drops it: pcfd's removal notification nulls the rule.
     let removed = pcf_sess.af_pcc_rules.remove(0);
     pcf_sess.sm_removals.add_rule(&removed);
