@@ -1947,28 +1947,53 @@ pub fn priority_message_priority(ue: &crate::context::AmfUe) -> Option<u8> {
     }
     static CONFIGURED: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     Some(*CONFIGURED.get_or_init(|| {
-        message_priority_from(
-            std::env::var("AMF_PRIORITY_MESSAGE_PRIORITY")
-                .ok()
-                .as_deref(),
+        message_priority_env(
+            "AMF_PRIORITY_MESSAGE_PRIORITY",
+            DEFAULT_PRIORITY_MESSAGE_PRIORITY,
         )
     }))
 }
 
-/// The value of `AMF_PRIORITY_MESSAGE_PRIORITY`: 0-31, else the default, with a warning
-/// for a value that is set but unusable (#1222 review).
-fn message_priority_from(value: Option<&str>) -> u8 {
+/// The SBI Message Priority of emergency procedures by default: after that of the priority
+/// services, and before the default 24 (TS 29.500 §6.8.4: "Emergency call related messages
+/// should have higher priority than the rest of the messages"). The operator's value is in
+/// `AMF_EMERGENCY_MESSAGE_PRIORITY`.
+pub const DEFAULT_EMERGENCY_MESSAGE_PRIORITY: u8 = 16;
+
+/// The `3gpp-Sbi-Message-Priority` of an emergency registration, session or call.
+pub fn emergency_message_priority() -> u8 {
+    static CONFIGURED: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *CONFIGURED.get_or_init(|| {
+        message_priority_env(
+            "AMF_EMERGENCY_MESSAGE_PRIORITY",
+            DEFAULT_EMERGENCY_MESSAGE_PRIORITY,
+        )
+    })
+}
+
+/// The higher one of two priorities, which is the lower value.
+pub fn higher_priority(a: Option<u8>, b: Option<u8>) -> Option<u8> {
+    a.into_iter().chain(b).min()
+}
+
+fn message_priority_env(name: &str, default: u8) -> u8 {
+    message_priority_from(name, std::env::var(name).ok().as_deref(), default)
+}
+
+/// The value of the setting `name`: 0-31, else the default, with a warning for a value that
+/// is set but unusable (#1222 review).
+fn message_priority_from(name: &str, value: Option<&str>, default: u8) -> u8 {
     let Some(value) = value else {
-        return DEFAULT_PRIORITY_MESSAGE_PRIORITY;
+        return default;
     };
     match value.trim().parse::<u8>() {
         Ok(v) if v <= 31 => v,
         _ => {
             log::warn!(
-                "AMF_PRIORITY_MESSAGE_PRIORITY={value:?} is not an SBI message priority \
-                 (0-31, TS 29.500 §6.8.4); using {DEFAULT_PRIORITY_MESSAGE_PRIORITY}"
+                "{name}={value:?} is not an SBI message priority (0-31, TS 29.500 §6.8.4); \
+                 using {default}"
             );
-            DEFAULT_PRIORITY_MESSAGE_PRIORITY
+            default
         }
     }
 }
@@ -7875,8 +7900,9 @@ mod tests {
         }
     }
 
-    /// #1222 review: `AMF_PRIORITY_MESSAGE_PRIORITY` takes 0-31 (TS 29.500 §6.8.4);
-    /// anything else is the default.
+    /// #1222 review, #3281: `AMF_PRIORITY_MESSAGE_PRIORITY` and
+    /// `AMF_EMERGENCY_MESSAGE_PRIORITY` take 0-31 (TS 29.500 §6.8.4); anything else is the
+    /// default.
     #[test]
     fn the_configured_message_priority_is_0_to_31_or_the_default() {
         let d = DEFAULT_PRIORITY_MESSAGE_PRIORITY;
@@ -7888,8 +7914,11 @@ mod tests {
             (Some("-1"), d),
             (Some("high"), d),
         ] {
-            assert_eq!(message_priority_from(value), expected, "{value:?}");
+            assert_eq!(message_priority_from("X", value, d), expected, "{value:?}");
         }
+        assert_eq!(higher_priority(Some(8), Some(16)), Some(8));
+        assert_eq!(higher_priority(None, Some(16)), Some(16));
+        assert_eq!(higher_priority(None, None), None);
     }
 
     /// #1222: a UE with a priority subscription but an ordinary connection still gets

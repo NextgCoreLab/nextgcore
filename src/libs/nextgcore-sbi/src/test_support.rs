@@ -22,6 +22,7 @@ mod nf_process;
 /// Token-minting OAuth2 stand-ins: never in a production build.
 #[cfg(any(test, feature = "test-support"))]
 pub mod oauth2;
+pub mod user_consent;
 #[cfg(any(test, feature = "test-support"))]
 pub use dev_pki::DevPki;
 pub use listener_profile::assert_listener_follows_sbi_profile;
