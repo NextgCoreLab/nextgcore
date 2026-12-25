@@ -63,6 +63,16 @@ spec:
               value: /etc/nextgcore/certs/ees.crt
             - name: NEXTGCORE_SBI_TLS_CLIENT_KEY
               value: /etc/nextgcore/certs/ees.key
+            - name: NEXTGCORE_NF_INSTANCE_ID
+              value: "6b1d7e3c-0000-4000-8000-0000000000e5"
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/ees.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/ees.key
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
             - name: RUST_LOG
               value: info
           securityContext:
@@ -112,6 +122,16 @@ spec:
               value: /etc/nextgcore/certs/ees-standin.crt
             - name: NEXTGCORE_SBI_TLS_CLIENT_KEY
               value: /etc/nextgcore/certs/ees-standin.key
+            - name: NEXTGCORE_NF_INSTANCE_ID
+              value: "6b1d7e3c-0000-4000-8000-00000000471e"
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/ees-standin.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/ees-standin.key
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
             - name: RUST_LOG
               value: info
           securityContext:
