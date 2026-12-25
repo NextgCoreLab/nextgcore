@@ -5444,7 +5444,7 @@ pub struct AmfUe {
     /// UAV (aerial UE) flight authorization context (Rel-18, TS 23.256). Set
     /// when the UE registers as an aerial UE (UAV indication IE); drives the
     /// geofence on UAV tracking reports.
-    pub uav_auth: Option<UavAuthorizationContext>,
+    pub uav_auth: Option<Box<UavAuthorizationContext>>,
     /// NTN timing advance for this UE (issue #18, non-normative research).
     /// When valid, GMM retransmission timers are extended by the satellite
     /// round-trip delay it encodes.

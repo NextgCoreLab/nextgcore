@@ -6902,7 +6902,7 @@ impl NgapServer {
                         "UAV registration: aerial UE authorized (CAA-ID={caa_id}); geofence \
                          lat=[{min_lat},{max_lat}] lon=[{min_lon},{max_lon}] alt=[{min_alt},{max_alt}]"
                     );
-                    state.amf_ue.uav_auth = Some(uav);
+                    state.amf_ue.uav_auth = Some(Box::new(uav));
                 }
 
                 // RedCap (Rel-17, TS 38.101): a reduced-capability UE gets a
