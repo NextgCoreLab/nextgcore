@@ -256,7 +256,7 @@ A released session's UE address goes back to the pool only when the UPF has conf
 - **Retried.** An unconfirmed deletion is sent again every 30 s while the UPF is associated, and as soon as the UPF is associated again with its sessions kept.
 - **Ended** when the UPF accepts it, answers that it has no such session (cause 65), or has lost its sessions: it restarted, the association was released, or a new one was set up without session retention.
 - **Durable.** Kept in the state snapshot (`pendingN4Deletions`) when the durable state is configured.
-- **An establishment without an answer (#3169)** is kept in the same way, because the UPF may have set the session up. A late answer names the session, and it is deleted. Without one, the SMF sends the establishment again, twice, when the UPF is associated again with its sessions kept, and deletes what comes of it. A UPF that replaces a session by its CP F-SEID, as nextgcore-upfd does, then has nothing left. With a UPF that keeps such sessions side by side nobody can tell, and the address stays held until the UPF answers or loses its sessions.
+- **An establishment without an answer (#3169)** is kept in the same way, because the UPF may have set the session up. A late answer names the session, and it is deleted. Without one, the SMF sends the establishment again, twice, when the UPF is associated again with its sessions kept, and deletes what comes of it. A UPF that replaces a session by its CP F-SEID, as nextgcore-upfd does, then has nothing left. With a UPF that keeps such sessions side by side nobody can tell, and the address stays held until the UPF answers or loses its sessions. The same goes for the establishment at an I-UPF (`intermediate_upf`, #3229); no address waits for that one, and the PDU session is served by its PSA alone.
 
 ### What to watch
 
@@ -445,3 +445,19 @@ a deactivated connection, and paging a connected UE is a spurious service reques
 - Behavior above is grounded in `nextgcore/src/bins/nextgcore-smfd/src/main.rs` and the docker example config; 3GPP TS references are quoted from code comments, not a conformance claim.
 - The SMF is validated in matched-simulator and docker E2E runs against nextgsim peers; it has not been certified against third-party equipment or an external conformance suite.
 - There is no `nextgcore/configs/smf.yaml`; example configs live at `docker/rust/configs/5gc/smf.yaml` (plus `k8s/manifests/smf.yaml` and the Helm template).
+
+## Event subscriptions
+
+An `Nsmf_EventExposure` subscription follows `expiry`, `notifMethod` `ONE_TIME`, `maxReportNbr`,
+`ImmeRep` (the PDU sessions established now) and `sampRatio`. The SMF stores at most 4096
+subscriptions, 1024 of one consumer, and answers `500 INSUFFICIENT_RESOURCES` above that. The
+limits are fixed.
+
+Notifications are sent in order for each subscription, and no session waits for them. After a
+failure the SMF waits 1 s, twice as long after each further one, at most 60 s. Subscriptions and
+waiting notifications are in memory only: a restart loses them. A graceful shutdown waits at most
+3 s for consumers that have not failed.
+
+| Metric | Type | Labels | Counts |
+|---|---|---|---|
+| `smf_event_notifications_total` | counter | `result` | Nsmf_EventExposure notifications: `delivered`, `refused` (another answer, not sent again), `failed` (one attempt: no answer, 429 or 5xx), `dropped` (given up after 5 attempts, or more than 256 waiting for one subscription) |

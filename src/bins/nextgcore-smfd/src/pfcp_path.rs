@@ -583,7 +583,7 @@ impl Drop for Transaction<'_> {
 
 /// Stop waiting for late responses to the establishments of `smf_seid` (#3169).
 pub fn forget_late_answers(smf_seid: u64) {
-    for client in global_pool() {
+    for client in n4_clients() {
         client
             .waiting()
             .retain(|_, w| w.answer.is_some() || w.establishment != Some(smf_seid));
@@ -2018,9 +2018,8 @@ impl PfcpClient {
         only_on: Option<u64>,
     ) -> Result<(u8, Vec<u8>), PfcpRequestError> {
         // #966 follow-up 2: the generation as the request left, not as this was called.
-        let establishment = (msg_type == pfcp_message_type::SESSION_ESTABLISHMENT_REQUEST
-            && !crate::iupf::is_leg_seid(smf_seid))
-        .then_some(smf_seid);
+        let establishment =
+            (msg_type == pfcp_message_type::SESSION_ESTABLISHMENT_REQUEST).then_some(smf_seid);
         let (result, generation) = self
             .request_on(msg_type, upf_seid, body, only_on, establishment)
             .await;
@@ -2576,7 +2575,7 @@ impl PfcpClient {
         }
         // #2658: with nothing asked for, a new association has none of the earlier
         // sessions (TS 29.244 §6.2.6.2.2). Before it is up, so no new one is meant.
-        if !retained && !crate::iupf::is_client(self) {
+        if !retained {
             crate::n4_release::sessions_lost(self, "a new association without its sessions");
         }
 

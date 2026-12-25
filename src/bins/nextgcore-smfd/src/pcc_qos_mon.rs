@@ -537,7 +537,6 @@ pub async fn deliver(r: &str, qm_id: &str, result: &QosMonResult) {
                 &format!("QoS monitoring decision {qm_id}"),
                 &body,
                 crate::event_exposure::event::QOS_MON,
-                &b.supi,
                 b.psi,
             )
             .await;

@@ -30,11 +30,27 @@
 //! stored — refusing it would reject a conformant request — and it simply never
 //! fires, as does `QOS_MON` without QoSMonitoring. That is stated here rather than
 //! left for a consumer to infer from silence.
+//!
+//! # Reporting options (#2719)
+//!
+//! `expiry` ends the subscription, `ONE_TIME` ends it after one report and
+//! `maxReportNbr` after that many. `ImmeRep` true reports the sessions established now
+//! (`PDU_SES_EST`; the other events have no current value). `sampRatio` picks a fixed
+//! random part of the UEs. The number of subscriptions is limited, in total and per
+//! consumer.
+//!
+//! Two features are not negotiated: EneNA, which `partitionCriteria` needs, and ERIR,
+//! with which the answer to the subscription may carry the immediate report
+//! (`eventNotifs`). Without ERIR that report is a notification (§4.2.3.2).
+//!
+//! Notifications are queued and sent off the request path ([`crate::event_delivery`]).
 
 use std::collections::HashMap;
 use std::sync::RwLock;
 
 use serde_json::Value;
+
+use crate::event_delivery;
 
 /// The `SmfEvent` values this SMF actually detects and reports (TS 29.508).
 ///
@@ -117,6 +133,16 @@ pub struct EventSubscription {
     /// The optional features negotiated with the consumer ([`feature`]); 0 when
     /// its document carried no `supportedFeatures`.
     pub features: u64,
+    /// When the subscription ends (`expiry`, seconds since the epoch).
+    pub expiry: Option<u64>,
+    /// How many reports it makes at most: `maxReportNbr`, 1 for `ONE_TIME`.
+    pub max_reports: Option<u64>,
+    /// The reports made so far.
+    pub reports: u64,
+    /// `ImmeRep`: report what is there when the subscription is made.
+    pub immediate: bool,
+    /// `sampRatio`, in percent (1 to 100).
+    pub sampling: Option<u8>,
     /// The document as received, so `GET` returns what was stored rather than a
     /// re-serialisation of the subset this SMF models. A consumer that sent
     /// `sampRatio` or `partitionCriteria` gets them back.
@@ -209,6 +235,45 @@ impl EventSubscription {
                 .snssai
                 .as_ref()
                 .is_none_or(|(sst, sd)| *sst == session.sst && same_sd(sd.as_deref(), session.sd))
+            && self.sampled(session.supi)
+    }
+
+    /// Whether the UE is in the part `sampRatio` selects. The choice depends on the
+    /// subscription and the UE only, so it holds for all events of the UE. A
+    /// subscription to one UE has nothing to select from.
+    fn sampled(&self, supi: &str) -> bool {
+        use std::hash::{Hash, Hasher};
+        let Some(ratio) = self
+            .sampling
+            .filter(|_| self.supi.is_none() && self.gpsi.is_none())
+        else {
+            return true;
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (&self.id, supi).hash(&mut hasher);
+        hasher.finish() % 100 < u64::from(ratio)
+    }
+
+    /// Whether the subscription still holds at `now`.
+    fn live(&self, now: u64) -> bool {
+        self.expiry.is_none_or(|at| now < at)
+    }
+
+    /// Whether `other` is about the same UEs and sessions.
+    pub fn same_target(&self, other: &Self) -> bool {
+        (
+            &self.supi,
+            &self.gpsi,
+            self.pdu_session_id,
+            &self.dnn,
+            &self.snssai,
+        ) == (
+            &other.supi,
+            &other.gpsi,
+            other.pdu_session_id,
+            &other.dnn,
+            &other.snssai,
+        )
     }
 
     /// Whether the consumer negotiated `f` ([`feature`]).
@@ -225,6 +290,28 @@ impl EventSubscription {
 /// (persisting them) would have the SMF notifying against `notifUri`s that may have
 /// moved while it was down.
 static SUBSCRIPTIONS: RwLock<Option<HashMap<String, EventSubscription>>> = RwLock::new(None);
+
+/// Subscriptions this SMF stores, in total and for one consumer. The second keeps one
+/// consumer that subscribes again and again from using up the first.
+const MAX_SUBSCRIPTIONS: usize = 4096;
+const MAX_PER_CONSUMER: usize = 1024;
+
+/// How often expired subscriptions are removed. They are silent from their expiry on.
+const SWEEP_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Sessions one notification reports at most, for `ImmeRep`.
+const SESSIONS_PER_NOTIFICATION: usize = 1000;
+
+/// Test-only: seconds the clock of this module runs ahead.
+#[cfg(test)]
+pub(crate) static CLOCK_AHEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now() -> u64 {
+    let now = nextgcore_sbi::datetime::now_epoch_secs();
+    #[cfg(test)]
+    let now = now + CLOCK_AHEAD.load(std::sync::atomic::Ordering::SeqCst);
+    now
+}
 
 fn with_store<T>(f: impl FnOnce(&mut HashMap<String, EventSubscription>) -> T) -> Option<T> {
     let mut guard = SUBSCRIPTIONS.write().ok()?;
@@ -244,6 +331,8 @@ pub enum ParseError {
     NoTarget,
     /// The attribute's value cannot be used, and why.
     Incorrect(&'static str, &'static str),
+    /// The same for a reporting option, which the consumer may leave out.
+    IncorrectOption(&'static str, &'static str),
 }
 
 impl ParseError {
@@ -259,7 +348,9 @@ impl ParseError {
             Self::NoTarget => "The subscription names no target: supi, gpsi or anyUeInd true is \
                                required (TS 29.508 Table 5.6.2.2-1, NOTE 1)"
                 .to_string(),
-            Self::Incorrect(attribute, why) => format!("Attribute '{attribute}': {why}"),
+            Self::Incorrect(attribute, why) | Self::IncorrectOption(attribute, why) => {
+                format!("Attribute '{attribute}': {why}")
+            }
         }
     }
 
@@ -267,6 +358,7 @@ impl ParseError {
         match self {
             Self::Missing(_) | Self::NoEvent | Self::NoTarget => "MANDATORY_IE_MISSING",
             Self::Incorrect(..) => "MANDATORY_IE_INCORRECT",
+            Self::IncorrectOption(..) => "OPTIONAL_IE_INCORRECT",
             Self::NotAnObject => "INVALID_MSG_FORMAT",
         }
     }
@@ -400,6 +492,7 @@ pub fn parse_subscription(body: &Value, id: String) -> Result<EventSubscription,
     }
 
     let target = parse_target(obj)?;
+    let options = parse_options(obj)?;
 
     // TS 29.500 §6.6.2: the consumer lists the features it supports, and the
     // answer (here the stored and echoed document) carries those the SMF
@@ -422,32 +515,107 @@ pub fn parse_subscription(body: &Value, id: String) -> Result<EventSubscription,
         dnn: target.dnn,
         snssai: target.snssai,
         features,
+        expiry: options.expiry,
+        max_reports: options.max_reports,
+        reports: 0,
+        immediate: options.immediate,
+        sampling: options.sampling,
         document,
         owner: None,
     })
 }
 
-/// Store a subscription under its id, returning the document to echo.
+/// The reporting options of a subscription (TS 29.508 Table 5.6.2.2-1).
+struct Options {
+    expiry: Option<u64>,
+    max_reports: Option<u64>,
+    immediate: bool,
+    sampling: Option<u8>,
+}
+
+fn parse_options(obj: &serde_json::Map<String, Value>) -> Result<Options, ParseError> {
+    use ParseError::IncorrectOption;
+    let expiry = match obj.get("expiry") {
+        None => None,
+        Some(v) => {
+            let at = v
+                .as_str()
+                .and_then(nextgcore_sbi::datetime::rfc3339_to_epoch_signed)
+                .ok_or(IncorrectOption("expiry", "not a DateTime"))?;
+            Some(
+                u64::try_from(at)
+                    .ok()
+                    .filter(|at| *at > now())
+                    .ok_or(IncorrectOption("expiry", "the time has passed"))?,
+            )
+        }
+    };
+    let max_reports = match obj.get("maxReportNbr") {
+        // Not applicable with ONE_TIME (NOTE 5).
+        _ if obj.get("notifMethod").and_then(Value::as_str) == Some("ONE_TIME") => Some(1),
+        None => None,
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|n| *n > 0)
+                .ok_or(IncorrectOption("maxReportNbr", "not a number above 0"))?,
+        ),
+    };
+    let immediate = match obj.get("ImmeRep") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or(IncorrectOption("ImmeRep", "not a boolean"))?,
+    };
+    // TS 29.571 `SamplingRatio`.
+    let sampling = match obj.get("sampRatio") {
+        None => None,
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|n| (1..=100).contains(n))
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or(IncorrectOption("sampRatio", "not a percentage of 1 to 100"))?,
+        ),
+    };
+    Ok(Options {
+        expiry,
+        max_reports,
+        immediate,
+        sampling,
+    })
+}
+
+/// Store a subscription under its id, returning the document to echo; `None`, and
+/// nothing stored, when there are too many ([`MAX_SUBSCRIPTIONS`]).
 ///
 /// The echoed document is the stored one with `subId` and `self` filled in, which
 /// is what makes the `201` body an `NsmfEventExposure` rather than the bare
 /// `{"subscriptionId": ...}` the facade returned.
-pub fn insert(sub: EventSubscription) -> Value {
+pub fn insert(sub: EventSubscription) -> Option<Value> {
     let mut document = sub.document.clone();
     if let Some(obj) = document.as_object_mut() {
         obj.insert("subId".to_string(), Value::String(sub.id.clone()));
         obj.insert("self".to_string(), Value::String(resource_path(&sub.id)));
     }
-    let id = sub.id.clone();
-    with_store(|store| store.insert(id, sub));
-    document
+    with_store(|store| {
+        let now = now();
+        let live = store.values().filter(|s| s.live(now));
+        let (all, own) = live.fold((0, 0), |(all, own), s| {
+            (all + 1, own + usize::from(s.owner == sub.owner))
+        });
+        if all >= MAX_SUBSCRIPTIONS || own >= MAX_PER_CONSUMER {
+            return None;
+        }
+        store.insert(sub.id.clone(), sub);
+        Some(document)
+    })
+    .flatten()
 }
 
 /// Replace an existing subscription. `false` when the id is unknown — a `PUT` to a
 /// resource that does not exist must not create one at a consumer-chosen id.
 pub fn replace(id: &str, sub: EventSubscription) -> bool {
     with_store(|store| {
-        if !store.contains_key(id) {
+        if !store.get(id).is_some_and(|s| s.live(now())) {
             return false;
         }
         store.insert(id.to_string(), sub);
@@ -456,12 +624,93 @@ pub fn replace(id: &str, sub: EventSubscription) -> bool {
     .unwrap_or(false)
 }
 
+/// The subscription `id`, unless it has expired.
 pub fn find(id: &str) -> Option<EventSubscription> {
-    SUBSCRIPTIONS.read().ok()?.as_ref()?.get(id).cloned()
+    SUBSCRIPTIONS
+        .read()
+        .ok()?
+        .as_ref()?
+        .get(id)
+        .filter(|s| s.live(now()))
+        .cloned()
 }
 
+/// Remove a subscription and what waits to be sent for it. `None` when it is unknown or
+/// has expired.
 pub fn remove(id: &str) -> Option<EventSubscription> {
-    with_store(|store| store.remove(id)).flatten()
+    with_store(|store| {
+        let sub = store.remove(id);
+        event_delivery::discard(id);
+        sub
+    })
+    .flatten()
+    .filter(|s| s.live(now()))
+}
+
+/// Remove the expired subscriptions and what waits to be sent for them.
+fn expire() -> Vec<String> {
+    with_store(|store| {
+        let now = now();
+        let over: Vec<String> = store
+            .values()
+            .filter(|s| !s.live(now))
+            .map(|s| s.id.clone())
+            .collect();
+        for id in &over {
+            store.remove(id);
+            event_delivery::discard(id);
+        }
+        over
+    })
+    .unwrap_or_default()
+}
+
+/// Remove expired subscriptions, and end their QoS monitoring.
+pub(crate) fn sweep_expired() {
+    let over = expire();
+    if !over.is_empty() {
+        log::info!("{} event subscription(s) expired", over.len());
+    }
+    ended(over);
+}
+
+/// Run [`sweep_expired`] every [`SWEEP_PERIOD`] for the life of the process.
+pub fn spawn_sweeper() -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async {
+        let mut timer = tokio::time::interval(SWEEP_PERIOD);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            timer.tick().await;
+            sweep_expired();
+        }
+    })
+}
+
+/// These subscriptions are over: the QoS monitoring they asked for ends too.
+fn ended(ids: Vec<String>) {
+    for id in ids {
+        tokio::spawn(async move { crate::qos_mon::unsubscribed(&id).await });
+    }
+}
+
+/// Queue one report, `bodies`, for `sub` and count it. `true` when it was
+/// the last one. Called with the store locked, so nothing is queued for a subscription
+/// that was removed.
+fn report(sub: &mut EventSubscription, event: &'static str, bodies: Vec<Value>) -> bool {
+    if bodies.is_empty() {
+        return false;
+    }
+    sub.reports += 1;
+    let last = sub.max_reports.is_some_and(|max| sub.reports >= max);
+    for body in bodies {
+        let notification = event_delivery::Notification {
+            callback_uri: sub.notif_uri.clone(),
+            body: body.to_string(),
+            event,
+        };
+        event_delivery::enqueue(&sub.id, notification, last);
+    }
+    last
 }
 
 pub fn count() -> usize {
@@ -498,6 +747,8 @@ pub fn lock_store() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 pub fn clear_for_test() {
     with_store(|store| store.clear());
+    event_delivery::clear_for_test();
+    CLOCK_AHEAD.store(0, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// The canonical resource path for a subscription id.
@@ -507,6 +758,7 @@ pub fn resource_path(id: &str) -> String {
 
 /// Every subscription that matches an occurrence.
 pub(crate) fn matching(event: &str, session: &EventSession<'_>) -> Vec<EventSubscription> {
+    let now = now();
     SUBSCRIPTIONS
         .read()
         .ok()
@@ -514,7 +766,7 @@ pub(crate) fn matching(event: &str, session: &EventSession<'_>) -> Vec<EventSubs
             g.as_ref().map(|store| {
                 store
                     .values()
-                    .filter(|s| s.matches(event, session))
+                    .filter(|s| s.live(now) && s.matches(event, session))
                     .cloned()
                     .collect::<Vec<_>>()
             })
@@ -558,21 +810,76 @@ pub fn build_notification(
     notification
 }
 
-/// Emit `Nsmf_EventExposure_Notify` to every subscription matching an occurrence
-/// (TS 29.508 §4.2.3.2).
-///
-/// Failures are logged and swallowed: an event is a report about something that
-/// already happened, so a consumer being unreachable must not fail the procedure
-/// that generated it. There is no retry queue, which is stated rather than implied.
-pub async fn notify(event: &str, session: &EventSession<'_>) {
-    let subs = matching(event, session);
-    if subs.is_empty() {
+/// Queue `Nsmf_EventExposure_Notify` for every subscription matching an occurrence
+/// (TS 29.508 §4.2.2.2). The procedure that caused the event does not wait for the
+/// consumers ([`event_delivery`]).
+pub fn notify(event: &'static str, session: &EventSession<'_>) {
+    let over = with_store(|store| {
+        let now = now();
+        let mut over = Vec::new();
+        for sub in store
+            .values_mut()
+            .filter(|s| s.live(now) && s.matches(event, session))
+        {
+            let body = build_notification(sub, event, session);
+            if report(sub, event, vec![body]) {
+                over.push(sub.id.clone());
+            }
+        }
+        for id in &over {
+            store.remove(id);
+        }
+        over
+    });
+    ended(over.unwrap_or_default());
+}
+
+/// `ImmeRep` true (§4.2.3.2): report the PDU sessions established now that the
+/// subscription `id` covers. This is one report, in several notifications when there are
+/// many sessions. Without a session there is nothing to report.
+pub fn report_current(id: &str) {
+    let Some(sub) = find(id).filter(|s| s.immediate) else {
         return;
+    };
+    let mut entries: Vec<Value> = crate::context::smf_self()
+        .read()
+        .ok()
+        .and_then(|ctx| {
+            let covered: Vec<(String, Value)> = ctx
+                .policy_bindings
+                .read()
+                .ok()?
+                .iter()
+                .map(|(r, binding)| (r, EventSession::from(binding)))
+                .filter(|(_, session)| sub.matches(event::PDU_SES_EST, session))
+                .map(|(r, session)| {
+                    let mut body = build_notification(&sub, event::PDU_SES_EST, &session);
+                    (r.clone(), body["eventNotifs"][0].take())
+                })
+                .collect();
+            // Not a PDN connection whose handover from EPS is only prepared.
+            let established = |r: &str| {
+                !ctx.sess_find_by_sm_context_ref(r)
+                    .is_some_and(|s| s.handover.eps_to_5gs)
+            };
+            Some(
+                covered
+                    .into_iter()
+                    .filter(|(r, _)| established(r))
+                    .map(|(_, entry)| entry)
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    let mut bodies = Vec::new();
+    while !entries.is_empty() {
+        let rest = entries.split_off(entries.len().min(SESSIONS_PER_NOTIFICATION));
+        bodies.push(serde_json::json!({
+            "notifId": sub.notif_id,
+            "eventNotifs": std::mem::replace(&mut entries, rest),
+        }));
     }
-    for sub in subs {
-        let body = build_notification(&sub, event, session);
-        deliver(&sub, &body, event, session.supi, session.psi).await;
-    }
+    deliver(id, event::PDU_SES_EST, bodies);
 }
 
 /// The `repPeriod` (seconds) of a subscription whose `notifMethod` is PERIODIC
@@ -627,41 +934,44 @@ pub fn build_qos_mon_notification(
     any.then_some(n)
 }
 
-/// POST `body` to `sub`'s `notifUri`; failures are logged and swallowed.
-pub async fn deliver(sub: &EventSubscription, body: &Value, event: &str, supi: &str, psi: u8) {
-    post_notification(
-        &sub.notif_uri,
-        &format!("subscription {}", sub.id),
-        body,
-        event,
-        supi,
-        psi,
-    )
-    .await
+/// Queue one report for the subscription `id`, if it still holds.
+pub fn deliver(id: &str, event: &'static str, bodies: Vec<Value>) {
+    let last = with_store(|store| {
+        let last = store
+            .get_mut(id)
+            .filter(|s| s.live(now()))
+            .is_some_and(|sub| report(sub, event, bodies));
+        if last {
+            store.remove(id);
+        }
+        last
+    });
+    if last == Some(true) {
+        ended(vec![id.to_string()]);
+    }
 }
 
-/// POST an `NsmfEventExposureNotification` `body` to `uri` on behalf of `whom`
-/// (a subscription, or a PCF QoS monitoring decision's `notifyUri`, #2208);
-/// failures are logged and swallowed.
-pub async fn post_notification(
-    uri: &str,
-    whom: &str,
-    body: &Value,
-    event: &str,
-    supi: &str,
-    psi: u8,
-) {
-    let Some((host, port)) = crate::policy::split_host_port(uri) else {
-        log::warn!(
-            "{whom} has an unusable notification URI '{}': the {event} \
-             notification for {supi} cannot be delivered",
+/// POST an `NsmfEventExposureNotification` `body` to the `notifyUri` of a PCF QoS
+/// monitoring decision (#2208), on behalf of `whom`; failures are logged and swallowed.
+pub async fn post_notification(uri: &str, whom: &str, body: &Value, event: &str, psi: u8) {
+    match post(uri, &body.to_string()).await {
+        Ok(status) => {
+            log::info!("Nsmf_EventExposure_Notify {event} (PSI {psi}) → {whom}: status={status}")
+        }
+        Err(e) => log::warn!("Nsmf_EventExposure_Notify {event} to {whom} failed: {e}"),
+    }
+}
+
+/// POST `body` to `uri`: the status of the answer, or why there is none.
+pub(crate) async fn post(uri: &str, body: &str) -> Result<u16, String> {
+    let (host, port) = crate::policy::split_host_port(uri).ok_or_else(|| {
+        format!(
+            "unusable notification URI '{}'",
             nextgcore_sbi::log_redact::redact_last_segment(uri)
-        );
-        return;
-    };
-    let path = notify_path(uri);
-    let request = nextgcore_sbi::message::SbiRequest::post(path).with_body(
-        body.to_string(),
+        )
+    })?;
+    let request = nextgcore_sbi::message::SbiRequest::post(notify_path(uri)).with_body(
+        body,
         nextgcore_sbi::constants::content_type::APPLICATION_JSON,
     );
     let client = nextgcore_sbi::client::SbiClient::new(
@@ -670,12 +980,8 @@ pub async fn post_notification(
             .with_request_timeout(std::time::Duration::from_secs(3)),
     );
     match client.send_request(request).await {
-        Ok(resp) => log::info!(
-            "Nsmf_EventExposure_Notify {event} (SUPI {supi}, PSI {psi}) → \
-             {whom}: status={}",
-            resp.status
-        ),
-        Err(e) => log::warn!("Nsmf_EventExposure_Notify {event} to {whom} failed: {e}"),
+        Ok(resp) => Ok(resp.status),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -928,7 +1234,8 @@ mod tests {
             "an event this subscription did not name must not match"
         );
 
-        let any = aimed(serde_json::json!({"anyUeInd": true})).expect("parses");
+        let mut any = aimed(serde_json::json!({"anyUeInd": true})).expect("parses");
+        any.sampling = None;
         assert!(any.matches("PDU_SES_REL", &session("imsi-whoever", 99)));
     }
 
@@ -937,7 +1244,7 @@ mod tests {
         let _g = lock_store();
         clear_for_test();
         let sub = parse_subscription(&document(), "sub-echo".into()).expect("parses");
-        let echoed = insert(sub);
+        let echoed = insert(sub).unwrap();
         assert_eq!(echoed["subId"], serde_json::json!("sub-echo"));
         assert_eq!(
             echoed["self"],

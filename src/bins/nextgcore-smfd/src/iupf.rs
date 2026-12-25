@@ -69,6 +69,7 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::n4_build::{self, pfcp_ie, FarParams, PdrParams, PfcpMessageBuilder};
+use crate::n4_release::Establishment;
 use crate::pfcp_path::{self, PfcpClient};
 
 /// `smf.intermediate_upf` in the SMF's YAML.
@@ -701,7 +702,8 @@ fn tlvs(d: &[u8]) -> Vec<(u16, &[u8])> {
 /// UL F-TEID `psa_ul`) when one is configured for it (TS 23.502 §4.3.5.4).
 /// Returns the leg, whose N3 F-TEID the NG-RAN is then given; `None` when no
 /// I-UPF applies, or when it could not be inserted, in which case the session is
-/// served by the PSA alone (logged).
+/// served by the PSA alone (logged). A session the I-UPF has or may have all the same is
+/// deleted ([`Establishment`], #3229).
 pub async fn insert(psa_seid: u64, dnn: &str, psa_ul: (u32, [u8; 4])) -> Option<IupfLeg> {
     let client = applies_to(dnn)?;
     // R43 minor 4 on #2243: the leg SEID is the PSA's with bit 47 set, so a PSA
@@ -722,15 +724,9 @@ pub async fn insert(psa_seid: u64, dnn: &str, psa_ul: (u32, [u8; 4])) -> Option<
         return None;
     }
     let body = establishment_body(&client, psa_seid, psa_ul);
-    let resp = client
-        .session_request(
-            pfcp_path::pfcp_message_type::SESSION_ESTABLISHMENT_REQUEST,
-            leg_seid(psa_seid),
-            Some(0),
-            &body,
-        )
-        .await;
-    let resp = match resp {
+    // #3229: dropped before the leg is stored, it leaves the I-UPF's session to delete.
+    let record = Establishment::begin(&client, leg_seid(psa_seid), None, &body);
+    let resp = match record.send(&body).await {
         Ok((t, r)) if t == pfcp_path::pfcp_message_type::SESSION_ESTABLISHMENT_RESPONSE => r,
         Ok((t, _)) => {
             log::warn!(
@@ -768,6 +764,7 @@ pub async fn insert(psa_seid: u64, dnn: &str, psa_ul: (u32, [u8; 4])) -> Option<
         idle_action: None,
     };
     store_leg(psa_seid, Some(leg));
+    record.established();
     log::info!(
         "I-UPF {} inserted on N9 (TS 23.502 §4.3.5.4): N3 F-TEID 0x{:08x}@{:?}, N9 F-TEID \
          0x{:08x}@{:?}, toward the PSA's 0x{:08x}@{:?}",
