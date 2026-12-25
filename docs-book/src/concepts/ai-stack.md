@@ -142,17 +142,17 @@ GET  /healthz                                          -> {"status":"ok"}
 POST /ndccf-datamanagement/v1/subscriptions            -> create subscription (notificURI, notifCorrId)
 GET|PUT|DELETE  …/subscriptions/{id}                   -> lookup / update / delete
 POST /ndccf-datamanagement/v1/notify/dccf-data-notify/{token} -> producer data, fanned out by scope
-POST /ndccf-contextdocument/v1/contexts                -> create analytics context
-GET|DELETE  …/contexts/{id}                            -> lookup / delete
+POST /ndccf-contextmanagement/v1/data-collection-profiles -> register what an NWDAF or ADRF holds
+PUT|DELETE  …/data-collection-profiles/{id}            -> update / deregister
 ```
 
 The data flow on the `notify` route (#112, #1518):
 
-1. With the off-by-default `--coordination` switch (`DCCF_COORDINATION`), a consumer subscribe makes the DCCF subscribe once at the producer for that `(events, target)` scope, with a tokenized notification URI pointing back at itself, and later consumers of the same scope reuse it (`coordination.rs`). Without the switch no producer subscription exists.
+1. With the off-by-default `--coordination` switch (`DCCF_COORDINATION`, `dccf.coordination`), a consumer subscribe makes the DCCF subscribe once at the data source, with a tokenized notification URI pointing back at itself, and later consumers with an equal data specification reuse it (`coordination.rs`). A subscription no source accepts is refused. Without the switch the DCCF registers no service and answers 501.
 2. A producer POSTs to `/ndccf-datamanagement/v1/notify/dccf-data-notify/{token}`. A token that no producer subscription holds is 404 and nothing is sent, so a DCCF without coordination answers every notify this way.
 3. `dccf_context_fanout_for_token` (`context.rs`) returns that producer subscription's consumers whose scope matches the notification. The handler POSTs each one an `NnwdafDataManagementNotif` carrying its own `notifCorrId` (fire-and-forget `tokio::spawn`), then returns 204. A consumer that answers 404 loses its subscription.
 
-State lives in a process-wide `DccfContext` (`context.rs`): the subscription map (callback, `notifCorrId`, scope, owner), the producer subscriptions, and the analytics contexts with their owners. It is entirely in-memory and lost on restart.
+State lives in a process-wide `DccfContext` (`context.rs`): the subscription map (callback, `notifCorrId`, scope, owner), the producer subscriptions, and the collection profiles with their owners (`profiles.rs`). It is entirely in-memory and lost on restart.
 
 **The load-bearing honesty point:** nothing in this repository consumes DCCF. A grep for the `Ndccf` service paths finds no client-side caller outside `nextgcore-dccfd` itself (the only other hits are the SBI type registry and a metrics service-name table in `nextgcore-metrics`). NWDAF's own load collector subscribes to the **NRF** directly (`nrf_collector.rs`), not through DCCF. So DCCF is a correct-looking broker with no in-repo producers or consumers — it is validated only by its own unit and OAuth2 strict-peer tests.
 
@@ -174,9 +174,8 @@ Every item here is grounded in a specific source location.
 - **Anomaly / QoS analytics are test-only, and so is mobility in a default build.** `record_anomaly`, `QosSustainabilityPrediction` and, without the `amf-mobility` feature, `predict_mobility` (`analytics.rs`) are unreachable from any served route; the wire answers 204 / `UNAVAILABLE_DATA`.
 - **Federation is dead code.** `federation.rs` is declared but never instantiated; ADRF/MFAF have no binaries.
 - **In a default build, NWDAF ingests from the NRF only.** No gNB/AMF/SMF measurement collection exists there despite the marketing workflow; the sole source is `NFProfile.load` via NFStatusNotify (`nrf_collector.rs`). Off-by-default demo features add the AMF's LOCATION_REPORT (`amf_mobility.rs`) and, for D441A, gNB cell reports plus the AMF's UES_IN_AREA_REPORT (`ran_congestion.rs`).
-- **DCCF fan-out needs coordination.** Since #112 the fan-out is scoped (`dccf_context_fanout_for_token`), but it reaches consumers only through a producer subscription, which only the off-by-default `--coordination` switch creates; without it every notify is 404.
+- **DCCF collects only with coordination.** Without the off-by-default `--coordination` switch it offers no service.
 - **DCCF capacity is enforced.** At capacity the subscribe handler answers `507` with `INSUFFICIENT_RESOURCES` (`main.rs`) instead of the silent `201 Created` it used to send.
-- **DCCF ContextDocument DELETE reports no absence.** The profile now advertises both `ndccf-datamanagement` and `ndccf-contextdocument` (#392), but `ContextDocument` DELETE still answers 204 for an unknown context (`dccf_context_remove_analytics_context` never reports absence); a context created by a verified consumer is deleted only by that consumer (#1909).
 - **Analytics state is in-memory by default.** DCCF has no state file and loses every subscription on restart. NWDAF does too unless `--state-file` / `NEXTGCORE_NWDAF_STATE_FILE` is set, which snapshots its subscription pools and THRESHOLD edge state but never the samples (NWDAF page); its model versions are memory-only either way (`model_store.rs`).
 - **Threshold-method docstring is stale.** `NotificationMethod::Threshold` in `context.rs` claims evaluation is deferred; the dispatcher actually implements it (`threshold_crossed`).
 
