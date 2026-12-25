@@ -167,8 +167,7 @@ impl LocalIngressTunnel {
     }
 }
 
-/// MBS Session N4mb Control Information (IE 300, Table 7.5.2.1-4), without the
-/// parts that restore a session after an MB-UPF restart.
+/// MBS Session N4mb Control Information (IE 300, Table 7.5.2.1-4).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct N4mbControlInformation {
     pub session_id: MbsSessionIdentifier,
@@ -178,6 +177,11 @@ pub struct N4mbControlInformation {
     pub provide_ll_ssm: bool,
     /// JMBSSM: the MB-UPF is to join the SSM of the MBS session.
     pub join_session_ssm: bool,
+    /// MBS RESTI: the session replaces one the MB-UPF lost (TS 23.527 §8.2.2).
+    pub restoration: bool,
+    /// With [`Self::restoration`], the low layer SSM and C-TEID the lost session had
+    /// and the MB-UPF is to allocate again.
+    pub transport: Option<MulticastTransport>,
 }
 
 impl N4mbControlInformation {
@@ -188,9 +192,16 @@ impl N4mbControlInformation {
         if let Some(area) = self.area_session_id {
             encode_u16_ie(buf, IeType::AreaSessionId, area);
         }
-        let flags = (self.provide_ll_ssm as u8) | ((self.join_session_ssm as u8) << 1);
+        let flags = (self.provide_ll_ssm as u8)
+            | ((self.join_session_ssm as u8) << 1)
+            | ((self.restoration as u8) << 2);
         if flags != 0 {
             encode_u8_ie(buf, IeType::MbsN4mbReqFlags, flags);
+        }
+        if let Some(transport) = &self.transport {
+            let mut v = BytesMut::new();
+            transport.encode(&mut v);
+            encode_bytes_ie(buf, IeType::MulticastTransportInformation, &v);
         }
     }
 
@@ -210,6 +221,10 @@ impl N4mbControlInformation {
                     let [flags] = take::<1>(&mut ie.data)?;
                     out.provide_ll_ssm = flags & 1 != 0;
                     out.join_session_ssm = flags & 2 != 0;
+                    out.restoration = flags & 4 != 0;
+                }
+                t if t == IeType::MulticastTransportInformation as u16 => {
+                    out.transport = Some(MulticastTransport::decode(&mut ie.data)?);
                 }
                 _ => {}
             }
@@ -462,6 +477,26 @@ mod tests {
         assert_eq!(N4mbControlInformation::decode(&mut b).unwrap(), info);
         info.join_session_ssm = true;
         assert_eq!(bytes(|b| info.encode(b)).last(), Some(&3));
+
+        // A session that is restored names the transport it had.
+        info = N4mbControlInformation {
+            session_id: info.session_id,
+            restoration: true,
+            transport: Some(MulticastTransport {
+                c_teid: 0x0102_0304,
+                ssm: SsmAddress {
+                    group: GROUP,
+                    source: SOURCE,
+                },
+            }),
+            ..Default::default()
+        };
+        let mut b = bytes(|b| info.encode(b));
+        assert_eq!(
+            b[11..],
+            [1, 51, 0, 1, 4, 1, 50, 0, 15, 0, 1, 2, 3, 4, 4, 232, 1, 2, 3, 4, 192, 0, 2, 10]
+        );
+        assert_eq!(N4mbControlInformation::decode(&mut b).unwrap(), info);
 
         assert!(N4mbControlInformation::decode(&mut Bytes::new()).is_err());
     }

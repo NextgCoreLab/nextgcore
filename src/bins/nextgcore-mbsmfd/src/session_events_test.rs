@@ -11,14 +11,14 @@ const SESSIONS: &str = "/nmbsmf-mbssession/v1/mbs-sessions";
 
 /// A consumer's callback server: its `notifyUri` base and what it was sent, as
 /// (path, body).
-struct Consumer {
+pub(crate) struct Consumer {
     _server: SbiServer,
-    base: String,
+    pub base: String,
     received: mpsc::UnboundedReceiver<(String, Value)>,
 }
 
 impl Consumer {
-    async fn start() -> Self {
+    pub async fn start() -> Self {
         // The consumer is plaintext, whichever test runs first.
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (tx, received) = mpsc::unbounded_channel();
@@ -41,7 +41,7 @@ impl Consumer {
         }
     }
 
-    async fn next(&mut self) -> (String, Value) {
+    pub async fn next(&mut self) -> (String, Value) {
         tokio::time::timeout(Duration::from_secs(10), self.received.recv())
             .await
             .expect("a notification within 10 s")
@@ -338,7 +338,7 @@ async fn an_smf_gets_the_present_state_and_then_the_changes_3112() {
             { "eventType": "SERVICE_AREA_INFO", "immediateReportInd": true,
               "reportingMode": "ONE_TIME" },
             { "eventType": "SESSION_RELEASE", "immediateReportInd": true },
-            { "eventType": "MULT_TRANS_ADD_CHANGE" },
+            { "eventType": "NOT_AN_EVENT" },
         ]),
     )
     .await;
@@ -459,7 +459,7 @@ async fn the_subscription_of_a_session_create_is_served_3112() {
     let rsp = create(
         "311202",
         json!([{ "eventType": "BROADCAST_DELIVERY_STATUS" },
-               { "eventType": "INGRESS_TUNNEL_ADD_CHANGE" }]),
+               { "eventType": "NOT_AN_EVENT" }]),
     )
     .await;
     assert_eq!(rsp.status, 201, "{:?}", rsp.http.content);
