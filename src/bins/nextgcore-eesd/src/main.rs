@@ -112,6 +112,9 @@ mod acr;
 mod acr_notify; // #3034, #3035: the ACR management events this EES observes
 #[cfg(test)]
 mod acr_notify_tests;
+mod acr_relocation;
+#[cfg(test)]
+mod acr_relocation_tests;
 mod acrevents;
 mod auth;
 mod capabilities;
@@ -2510,6 +2513,10 @@ async fn handle_acr_initiate(request: &SbiRequest) -> SbiResponse {
                 && c.is_s_eas_of(caller, &req.requestor_id, req.s_eas_endpoint.as_ref(), &ues))
     }) {
         return refused;
+    }
+    // #3036: before the ACR is recorded, so a refusal leaves nothing behind.
+    if let Err(failed) = acr_relocation::relocate_context(&req, &ues).await {
+        return failed.response();
     }
     let ctx = ees_self();
     let by = verified_consumer(request);

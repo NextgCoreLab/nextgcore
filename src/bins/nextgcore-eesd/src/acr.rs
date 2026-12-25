@@ -67,11 +67,13 @@ pub struct EecCtxtReloc {
     pub eec_ctxt_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub s_ees_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// `sEecEndpoint` in the OpenAPI file, `sEesEndpoint` in Table 6.5.5.2.5-1.
+    #[serde(alias = "sEesEndpoint", skip_serializing_if = "Option::is_none")]
     pub s_eec_endpoint: Option<EndPoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub t_ees_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// `tEecEndpoint` in the OpenAPI file, `tEesEndpoint` in the table.
+    #[serde(alias = "tEesEndpoint", skip_serializing_if = "Option::is_none")]
     pub t_eec_endpoint: Option<EndPoint>,
 }
 
