@@ -116,18 +116,27 @@ impl Cleanup {
             Cleanup::NsacDecrease {
                 supi, psi, sst, sd, ..
             } => {
-                format!("[{supi}] NSACF DECREASE for PSI {psi} S-NSSAI[SST:{sst} SD:{sd:?}]")
+                format!(
+                    "[{}] NSACF DECREASE for PSI {psi} S-NSSAI[SST:{sst} SD:{sd:?}]",
+                    crate::context::log_ue(supi)
+                )
             }
             Cleanup::SmPolicyDelete(association) => {
                 format!("SM policy association {} delete", association.sm_policy_id)
             }
             Cleanup::UecmDeregister { supi, psi } => {
-                format!("[{supi}] Nudm_UECM_Deregistration for PSI {psi}")
+                format!(
+                    "[{}] Nudm_UECM_Deregistration for PSI {psi}",
+                    crate::context::log_ue(supi)
+                )
             }
             Cleanup::SdmUnsubscribe {
                 supi,
                 subscription_id,
-            } => format!("[{supi}] Nudm_SDM_Unsubscribe({subscription_id})"),
+            } => format!(
+                "[{}] Nudm_SDM_Unsubscribe({subscription_id})",
+                crate::context::log_ue(supi)
+            ),
         }
     }
 }

@@ -455,8 +455,8 @@ pub fn handle_create_session_request(
     }
 
     log::info!(
-        "UE IMSI[{}] APN[{}]",
-        smf_ue.imsi_bcd,
+        "UE {} APN[{}]",
+        crate::context::log_ue(&smf_ue.imsi_bcd),
         sess.session_name.as_deref().unwrap_or("")
     );
 

@@ -324,7 +324,7 @@ async fn release_one_unrecoverable(sm_context_ref: &str, status_uri: &str, reaso
             log::warn!(
                 "releasing sm_context_ref={sm_context_ref} after {reason}: PDU Session \
                  Release Command #39 (reactivation requested) to {supi} PSI {psi} via {status_uri}",
-                status_uri = nextgcore_sbi::log_redact::redact_last_segment(status_uri),
+                status_uri = nextgcore_sbi::log_redact::redact_callback_uri(status_uri),
                 supi = crate::context::log_ue(&supi)
             );
             crate::release_for_reactivation(sm_context_ref, status_uri, &supi, psi).await;
@@ -337,7 +337,7 @@ async fn release_one_unrecoverable(sm_context_ref: &str, status_uri: &str, reaso
             log::warn!(
                 "releasing sm_context_ref={sm_context_ref} after {reason} locally (no SUPI/PSI \
                  to release it through); notifying {status_uri}",
-                status_uri = nextgcore_sbi::log_redact::redact_last_segment(status_uri)
+                status_uri = nextgcore_sbi::log_redact::redact_callback_uri(status_uri)
             );
             crate::complete_sm_context_release(sm_context_ref);
             crate::send_sm_context_status_notification(
@@ -644,7 +644,7 @@ pub fn begin_unrestorable_at_boot() -> tokio::task::JoinHandle<(usize, usize)> {
                      {status_uri} it is released",
                     entry.sm_context_ref,
                     entry.reason,
-                    status_uri = nextgcore_sbi::log_redact::redact_last_segment(&status_uri)
+                    status_uri = nextgcore_sbi::log_redact::redact_callback_uri(&status_uri)
                 );
                 crate::send_sm_context_status_notification(
                     Some(&status_uri),

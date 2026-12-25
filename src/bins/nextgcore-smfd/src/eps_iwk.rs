@@ -223,7 +223,8 @@ async fn post_assign_ebi(
     let Some((host, port)) = crate::policy::split_host_port(amf_uri) else {
         log::warn!(
             "[{supi}] AMF URI '{amf_uri}' is not a valid URI: no EBI {what} attempted",
-            supi = crate::context::log_ue(&supi)
+            supi = crate::context::log_ue(&supi),
+            amf_uri = nextgcore_sbi::log_redact::redact_callback_uri(amf_uri)
         );
         return None;
     };

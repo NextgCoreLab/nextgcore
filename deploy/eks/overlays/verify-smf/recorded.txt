@@ -159,3 +159,5 @@ state-file before sessions=1000 creates=100 control=valid p95_without=0.040 p95=
 state-file before sessions=10000 creates=100 control=valid p95_without=0.039 p95=5.776 median=3.827 write=none failures=none
 state-file before after_kill=200 retrieve=404 upf=same
 state-file before path_switch=200 tunnel=327681:127.0.0.3 state_file=old
+log-identities now released=204 emergency=201/EST-ACCEPT supi=0 pei=0 names=3
+log-identities before released=204 emergency=201/EST-ACCEPT supi=2 pei=0 names=0

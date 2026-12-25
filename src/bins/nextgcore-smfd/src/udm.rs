@@ -431,7 +431,10 @@ pub async fn fetch_sm_data(
         return Ok(None);
     }
     let Some((host, port)) = crate::discover_udm_sdm_endpoint().await else {
-        log::warn!("[{supi}] no UDM nudm-sdm endpoint: sm-data cannot be read");
+        log::warn!(
+            "[{supi}] no UDM nudm-sdm endpoint: sm-data cannot be read",
+            supi = crate::context::log_ue(&supi)
+        );
         return Err(SmDataError::Unavailable);
     };
     let client = udm_client(&host, port).await;
@@ -439,14 +442,18 @@ pub async fn fetch_sm_data(
     let response = match client.get(&path).await {
         Ok(r) => r,
         Err(e) => {
-            log::warn!("[{supi}] Nudm_SDM_Get sm-data for DNN {dnn} failed: {e}");
+            log::warn!(
+                "[{supi}] Nudm_SDM_Get sm-data for DNN {dnn} failed: {e}",
+                supi = crate::context::log_ue(&supi)
+            );
             return Err(SmDataError::Unavailable);
         }
     };
     if !response.is_success() {
         log::warn!(
             "[{supi}] Nudm_SDM_Get sm-data for DNN {dnn} returned status {}",
-            response.status
+            response.status,
+            supi = crate::context::log_ue(&supi)
         );
         // The request names the DNN, and DATA_NOT_FOUND says that the subscriber has no
         // data for it (#2786, TS 29.503 §5.2.2.2.5).
@@ -465,7 +472,10 @@ pub async fn fetch_sm_data(
     let json: serde_json::Value = match serde_json::from_str(body) {
         Ok(j) => j,
         Err(e) => {
-            log::warn!("[{supi}] sm-data is not valid JSON: {e}");
+            log::warn!(
+                "[{supi}] sm-data is not valid JSON: {e}",
+                supi = crate::context::log_ue(&supi)
+            );
             return Err(SmDataError::Unavailable);
         }
     };
@@ -477,7 +487,8 @@ pub async fn fetch_sm_data(
         Err(e) => {
             log::warn!(
                 "[{supi}] sm-data has nothing usable for DNN {dnn} on S-NSSAI[SST:{sst} \
-                 SD:{sd:?}]: {e:?}"
+                 SD:{sd:?}]: {e:?}",
+                supi = crate::context::log_ue(&supi)
             );
             return Err(e);
         }
@@ -485,10 +496,14 @@ pub async fn fetch_sm_data(
     if data.is_empty() {
         log::info!(
             "[{supi}] sm-data carried no enforceable values for DNN {dnn}: the \
-             subscription states no session-AMBR or default 5QI override"
+             subscription states no session-AMBR or default 5QI override",
+            supi = crate::context::log_ue(&supi)
         );
     } else {
-        log::info!("[{supi}] subscribed SM data for DNN {dnn}: {data:?}");
+        log::info!(
+            "[{supi}] subscribed SM data for DNN {dnn}: {data:?}",
+            supi = crate::context::log_ue(&supi)
+        );
     }
     Ok(Some(data))
 }
@@ -602,7 +617,8 @@ pub async fn register_as_serving_smf(
     let Some((host, port)) = crate::discover_udm_uecm_endpoint().await else {
         log::warn!(
             "[{supi}] no UDM nudm-uecm endpoint: cannot register as serving SMF for \
-             PSI {pdu_session_id}, so the UDM holds no serving-SMF record for it"
+             PSI {pdu_session_id}, so the UDM holds no serving-SMF record for it",
+            supi = crate::context::log_ue(&supi)
         );
         return false;
     };
@@ -612,7 +628,8 @@ pub async fn register_as_serving_smf(
         // session as served somewhere it is not.
         log::warn!(
             "[{supi}] the create request carried no serving PLMN: SmfRegistration \
-             requires plmnId, so no UECM registration is sent for PSI {pdu_session_id}"
+             requires plmnId, so no UECM registration is sent for PSI {pdu_session_id}",
+            supi = crate::context::log_ue(&supi)
         );
         return false;
     };
@@ -655,7 +672,8 @@ pub async fn register_as_serving_smf(
                     "[{supi}] PSI {pdu_session_id} is EPS-interworking-capable \
                      (epsInterworkingInd={}): registering pgwFqdn={fqdn} so an MME can \
                      resolve this PGW-C+SMF through the UDM/HSS (TS 29.503 SmfRegistration)",
-                    eps_interworking.as_str()
+                    eps_interworking.as_str(),
+                    supi = crate::context::log_ue(&supi)
                 );
             }
             None => log::warn!(
@@ -665,7 +683,8 @@ pub async fn register_as_serving_smf(
                  will fall back to its own PGW selection. Not synthesised -- TS 23.003 \
                  §19.4.2.8 leaves the leaf label under operator control, so a made-up name \
                  would resolve to nothing",
-                eps_interworking.as_str()
+                eps_interworking.as_str(),
+                supi = crate::context::log_ue(&supi)
             ),
         }
     }
@@ -681,7 +700,8 @@ pub async fn register_as_serving_smf(
         Ok(resp) if resp.is_success() => {
             log::info!(
                 "[{supi}] registered as serving SMF for PSI {pdu_session_id} (status {})",
-                resp.status
+                resp.status,
+                supi = crate::context::log_ue(&supi)
             );
             true
         }
@@ -689,14 +709,16 @@ pub async fn register_as_serving_smf(
             log::warn!(
                 "[{supi}] Nudm_UECM_Registration for PSI {pdu_session_id} returned status {}: \
                  the UDM holds no serving-SMF record for this session",
-                resp.status
+                resp.status,
+                supi = crate::context::log_ue(&supi)
             );
             false
         }
         Err(e) => {
             log::warn!(
                 "[{supi}] Nudm_UECM_Registration for PSI {pdu_session_id} failed: {e}: \
-                 the UDM holds no serving-SMF record for this session"
+                 the UDM holds no serving-SMF record for this session",
+                supi = crate::context::log_ue(&supi)
             );
             false
         }
@@ -728,7 +750,8 @@ pub async fn deregister_serving_smf(supi: &str, pdu_session_id: u8) -> bool {
         log::warn!(
             "[{supi}] no UDM nudm-uecm endpoint: the serving-SMF record for PSI \
              {pdu_session_id} is left behind and will resolve a released session to \
-             this SMF"
+             this SMF",
+            supi = crate::context::log_ue(&supi)
         );
         return false;
     };
@@ -744,7 +767,8 @@ pub async fn deregister_serving_smf(supi: &str, pdu_session_id: u8) -> bool {
             log::info!(
                 "[{supi}] serving-SMF registration for PSI {pdu_session_id} removed \
                  (status {})",
-                resp.status
+                resp.status,
+                supi = crate::context::log_ue(&supi)
             );
             true
         }
@@ -753,7 +777,8 @@ pub async fn deregister_serving_smf(supi: &str, pdu_session_id: u8) -> bool {
                 "[{supi}] Nudm_UECM_Deregistration for PSI {pdu_session_id} returned \
                  status {}: the serving-SMF record is STALE and will resolve a released \
                  session to this SMF",
-                resp.status
+                resp.status,
+                supi = crate::context::log_ue(&supi)
             );
             false
         }
@@ -761,7 +786,8 @@ pub async fn deregister_serving_smf(supi: &str, pdu_session_id: u8) -> bool {
             log::warn!(
                 "[{supi}] Nudm_UECM_Deregistration for PSI {pdu_session_id} failed: {e}: \
                  the serving-SMF record is STALE and will resolve a released session to \
-                 this SMF"
+                 this SMF",
+                supi = crate::context::log_ue(&supi)
             );
             false
         }
@@ -832,7 +858,8 @@ pub async fn subscribe_sm_data(
         Err(e) => {
             log::warn!(
                 "[{supi}] Nudm_SDM_Subscribe failed: {e}. Subscription changes will not \
-                 reach this session until it re-establishes."
+                 reach this session until it re-establishes.",
+                supi = crate::context::log_ue(&supi)
             );
             return None;
         }
@@ -841,7 +868,8 @@ pub async fn subscribe_sm_data(
         log::warn!(
             "[{supi}] Nudm_SDM_Subscribe returned status {}. Subscription changes will \
              not reach this session until it re-establishes.",
-            response.status
+            response.status,
+            supi = crate::context::log_ue(&supi)
         );
         return None;
     }
@@ -861,7 +889,10 @@ pub async fn subscribe_sm_data(
             });
     match id {
         Some(id) => {
-            log::info!("[{supi}] subscribed to SM data changes (subscription {id})");
+            log::info!(
+                "[{supi}] subscribed to SM data changes (subscription {id})",
+                supi = crate::context::log_ue(&supi)
+            );
             Some(id)
         }
         None => {
@@ -870,7 +901,8 @@ pub async fn subscribe_sm_data(
             // gone. Reported rather than stored as an empty string.
             log::warn!(
                 "[{supi}] Nudm_SDM_Subscribe succeeded but named no subscription id \
-                 (no Location header): the subscription is an ORPHAN this SMF cannot delete"
+                 (no Location header): the subscription is an ORPHAN this SMF cannot delete",
+                supi = crate::context::log_ue(&supi)
             );
             None
         }
@@ -904,7 +936,8 @@ pub async fn unsubscribe_sm_data(supi: &str, subscription_id: &str) -> bool {
     let Some((host, port)) = crate::discover_udm_sdm_endpoint().await else {
         log::warn!(
             "[{supi}] no UDM nudm-sdm endpoint: SDM subscription {subscription_id} is \
-             left behind and will notify a callback whose session is gone"
+             left behind and will notify a callback whose session is gone",
+            supi = crate::context::log_ue(&supi)
         );
         return false;
     };
@@ -915,21 +948,26 @@ pub async fn unsubscribe_sm_data(supi: &str, subscription_id: &str) -> bool {
         .await
     {
         Ok(resp) if resp.is_success() || resp.status == 404 => {
-            log::info!("[{supi}] SDM subscription {subscription_id} deleted");
+            log::info!(
+                "[{supi}] SDM subscription {subscription_id} deleted",
+                supi = crate::context::log_ue(&supi)
+            );
             true
         }
         Ok(resp) => {
             log::warn!(
                 "[{supi}] Nudm_SDM_Unsubscribe({subscription_id}) returned status {}: the \
                  subscription outlives its session and will notify a dead callback",
-                resp.status
+                resp.status,
+                supi = crate::context::log_ue(&supi)
             );
             false
         }
         Err(e) => {
             log::warn!(
                 "[{supi}] Nudm_SDM_Unsubscribe({subscription_id}) failed: {e}: the \
-                 subscription outlives its session and will notify a dead callback"
+                 subscription outlives its session and will notify a dead callback",
+                supi = crate::context::log_ue(&supi)
             );
             false
         }

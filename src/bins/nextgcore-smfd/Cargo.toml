@@ -75,6 +75,8 @@ nextgcore-pcfd = { path = "../nextgcore-pcfd" }
 # upfd's library. Dev-only, not linked into the binary.
 nextgcore-upfd = { path = "../nextgcore-upfd", features = ["test-support"] }
 libc.workspace = true
+# #3323: the capturing test logger, to look for a SUPI in the log.
+nextgcore-core = { workspace = true, features = ["test-log"] }
 # #2099: `owner_binding::seed_nf_type_for_test`, the NRF stand-in for the
 # verified-NF-type rule. Dev-only.
 nextgcore-sbi = { workspace = true, features = ["test-support"] }
