@@ -534,6 +534,7 @@ d445a_gates() {
   if grep -q 'DEMO MODE ACTIVE.*d445a-fl-t8=t8-exclusion' "${S}/nef-back.log"; then gate PASS "nefd back on: banner again"
   else gate FAIL "nefd did not come back with the demo on"; fi
   d445a_location "${S}"
+  d445a_qos "${S}"
   d445a_nrf
   d445a_nrf_status "${S}"
 }
@@ -810,6 +811,59 @@ PY
   r="$(status "$(monitoring "${own}" GET /3gpp-device-triggering/v1/d445a-fl-af/transactions)") $(status "$(monitoring "${own}" GET /3gpp-ueid/v1/d445a-fl-af/pp)")"
   if [[ "${r}" == "403 403" ]]; then gate PASS "OAuth2 required, another AF's identifier in device triggering and UE ID provisioning: 403"
   else gate FAIL "OAuth2 required, another AF's identifier: ${r}, want 403 403"; fi
+}
+
+# d445a_qos S: QoS for an IP flow of ue1 (AsSessionWithQoS, TS 29.122 §5.14), for an AF that
+# nef.af_qos allows one QoS reference, nextgcore#3025. nefd finds the PCF of ue1's address at
+# the BSF; the PCF, the SMF and the gNB set the flow up, and the report of that comes back to
+# the nrf pod's `sink`. d445a_gates calls it, whose gate, token, access, status, nef_with, ip1
+# and AF2 it uses.
+d445a_qos() {
+  local S="$1" own r at nef_ip sink_ip why pid body
+  python3 - "${S}/nef-on.yaml" "${AF2}" >"${S}/nef-qos.yaml" <<'PY' || { gate FAIL "no nef.yaml with af_qos"; return; }
+import sys, yaml
+config = yaml.safe_load(open(sys.argv[1]))
+config.setdefault('nef', {})['af_qos'] = [{
+    'af': sys.argv[2], 'scs_as_ids': ['d445a-gates'],
+    'qos_references': {'fl-model': {'pcf_reference': '7'}, 'fl-other': {'pcf_reference': '6'}}}]
+yaml.safe_dump(config, sys.stdout, sort_keys=False)
+PY
+  own="$(token "${AF2}" AF NEF nnef-eventexposure | access)"
+  [[ -n "${own}" ]] || { gate FAIL "no NRF token for the AF session with QoS"; return; }
+  nef_with "${S}/nef-qos.yaml"
+  "${K[@]}" rollout status deploy/nef --timeout=180s >/dev/null || gate FAIL "nefd with af_qos never became ready"
+  sleep 8
+  nef_ip="$("${K[@]}" get pod -l app.kubernetes.io/name=nef --field-selector=status.phase=Running -o jsonpath='{.items[0].status.podIP}')"
+  sink_ip="$("${K[@]}" get pod -l app.kubernetes.io/name=nrf --field-selector=status.phase=Running -o jsonpath='{.items[0].status.podIP}')"
+  qos() {   # TOKEN|- METHOD PATH [BODY]: curl -i; the token and the body on stdin
+    { [[ "$1" == - ]] || printf 'header = "Authorization: Bearer %s"\n' "$1"
+      [[ -z "${4:-}" ]] || printf 'header = "Content-Type: application/json"\ndata = "%s"\n' "${4//\"/\\\"}"
+    } | "${K[@]}" exec -i deploy/nrf -c nrf -- curl -s -i --http2-prior-knowledge --max-time 15 -K - -X "$2" "http://${nef_ip}:7777$3" 2>&1
+  }
+  local subs=/3gpp-as-session-with-qos/v1/d445a-gates/subscriptions
+  body="$(printf '{"ueIpv4Addr":"%s","qosReference":"fl-model","notificationDestination":"http://%s:7482/qos","flowInfo":[{"flowId":1,"flowDescriptions":["permit out 6 from 10.46.0.10 7480 to %s"]}]}' "${ip1}" "${sink_ip}" "${ip1}")"
+  r="$(status "$(qos - POST "${subs}" "${body}")") $(status "$(qos "${own}" POST "${subs}" "${body/fl-model/fl-gold}")")"
+  if [[ "${r}" == "403 403" ]]; then gate PASS "AF session with QoS: 403 without a token, 403 for a reference that is not the AF's"
+  else gate FAIL "AF session with QoS, without a token and for another reference: ${r}, want 403 403"; fi
+  "${K[@]}" exec deploy/nrf -c sink -- sh -c 'sleep 40 | timeout 40 nc -l -p 7482' >"${S}/qos-event.txt" 2>/dev/null &
+  pid=$!
+  sleep 3
+  r="$(qos "${own}" POST "${subs}" "${body}")"
+  at="$(sed -nE 's/^[Ll]ocation: *([^ ]*)$/\1/p' <<<"${r//$'\r'/}" | sed -E 's#^https?://[^/]*##')"
+  wait "${pid}"
+  why=""
+  [[ "$(status "${r}")" == 201 && -n "${at}" ]] || why+=" status $(status "${r}"), want 201;"
+  grep -aq SUCCESSFUL_RESOURCES_ALLOCATION "${S}/qos-event.txt" || why+=" no report of the resources;"
+  if [[ -z "${why}" ]]; then gate PASS "AF session with QoS: 201, and the AF is told that the resources are there"
+  else gate FAIL "AF session with QoS:${why}"; fi
+  r="$(qos "${own}" PATCH "${at:-/none}" '{"qosReference":"fl-other"}')"
+  if [[ "$(status "${r}")" == 200 ]] && grep -qE '"qosReference": ?"fl-other"' <<<"${r}"; then gate PASS "AF session with QoS, another reference: 200"
+  else gate FAIL "AF session with QoS, another reference: $(status "${r}"), want 200"; fi
+  r="$(status "$(qos "${own}" DELETE "${at:-/none}")") $(status "$(qos "${own}" GET "${at:-/none}")")"
+  if [[ "${r}" == "204 404" ]]; then gate PASS "AF session with QoS: deleted, then 404"
+  else gate FAIL "AF session with QoS, DELETE and GET: ${r}, want 204 404"; fi
+  nef_with "${S}/nef-on.yaml"
+  "${K[@]}" rollout status deploy/nef --timeout=180s >/dev/null || gate FAIL "nefd did not come back on"
 }
 
 # nef_t8_probe: 10 cycles on ue3. Each: ue3 is a member with a T8 subscription

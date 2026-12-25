@@ -60,6 +60,7 @@ use std::time::Duration;
 
 mod af_notify; // #3024: how an AF is called at its notificationDestination
 mod af_policy; // nef.af_policy: what each AF may monitor
+mod af_qos; // #3025: AF sessions with QoS (TS 29.122 AsSessionWithQoS)
 mod context;
 mod location_accuracy; // #2323: T8 accuracy -> AMF locationFilterList, under nef.cell_location_afs
 mod location_info; // #2636: AMF UserLocation -> TS 29.122 LocationInfo, under the negotiated features
@@ -219,10 +220,9 @@ struct Args {
     #[arg(long, default_value = "4096")]
     max_transactions: usize,
 
-    /// BSF SBI base URI for UE ID retrieval's Nbsf_Management_Discovery
-    /// (TS 23.502 §4.15.10 steps 7-8; demo d445a-fl-t8, nextgsim#480). Required
-    /// while that demo is active.
-    #[cfg(feature = "demo-d445a-fl-t8")]
+    /// BSF SBI base URI (Nbsf_Management_Discovery): which PCF serves the UE address of an
+    /// AF session with QoS (#3025). Without it such a session is refused with 503. The
+    /// demo d445a-fl-t8 needs it as well, for UE ID retrieval.
     #[arg(long)]
     bsf_uri: Option<String>,
 }
@@ -555,6 +555,8 @@ async fn main() -> Result<()> {
     // #3024: how AFs are called; a file that cannot be read fails start-up.
     let af_notify = af_notify::AfNotify::from_root(&config_root, production)
         .map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
+    let af_qos = af_qos::AfQosPolicies::from_root(&config_root)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
     // nextgsim#480: UE ID retrieval, decided once here, before the route can be
     // reached and before the NRF registration that advertises it.
     #[cfg(feature = "demo-d445a-fl-t8")]
@@ -651,6 +653,15 @@ async fn main() -> Result<()> {
             }
             context.set_af_policies(af_policies.clone());
             context.set_af_notify(af_notify);
+            log::info!(
+                "nef.{}: {} AF(s) may ask for sessions with QoS",
+                af_qos::AF_QOS_KEY,
+                af_qos.len()
+            );
+            if af_qos.len() > 0 && args.bsf_uri.is_none() {
+                log::warn!("no --bsf-uri: AF sessions with QoS are refused with 503");
+            }
+            context.set_af_qos(af_qos, args.bsf_uri.clone());
             if context.udm_sdm_uri().is_none() {
                 log::warn!(
                     "no --udm-sdm-uri or --udm-uri configured: AF monitoring requests that target \
@@ -816,6 +827,11 @@ async fn main() -> Result<()> {
             refresh_live_subscriptions_with(Arc::new(now_unix_secs)).await;
         }
     });
+    // #3025: a restored session with QoS that the configuration does not cover ends. With
+    // no configuration at all they are kept, as the monitoring subscriptions are.
+    if !config_root.is_null() {
+        tokio::spawn(af_qos::end_uncovered());
+    }
     // #1877: and southbound unsubscribes that failed are retried until delivered.
     drop(southbound_reconcile::spawn_reconciler());
 
@@ -953,6 +969,19 @@ async fn nef_sbi_request_handler(request: SbiRequest) -> SbiResponse {
             "POST" => handle_producer_notification(nef_sub_id, None, &request).await,
             _ => send_method_not_allowed(method, "notify/{subscriptionId}"),
         },
+        // #3025: TS 29.122 §5.14 AsSessionWithQoS, and the PCF's notifications for it.
+        [af_qos::API, "v1", scs_as_id, "subscriptions"] => {
+            af_qos::route(method, scs_as_id, None, &request).await
+        }
+        [af_qos::API, "v1", scs_as_id, "subscriptions", id] => {
+            af_qos::route(method, scs_as_id, Some(id), &request).await
+        }
+        [af_qos::CALLBACK, "v1", id, NEF_NOTIFY_SEGMENT, token, kind @ ("notify" | "terminate")] => {
+            match method {
+                "POST" => af_qos::from_pcf(id, token, kind, &request),
+                _ => send_method_not_allowed(method, "the notification sink of a QoS session"),
+            }
+        }
         // #2260: TS 29.522 §5.25 UE ID Mapping Information Provisioning.
         ["3gpp-ueid", "v1", af_id, "pp"] => {
             ueid_mapping::route(method, af_id, None, &request).await
@@ -2240,7 +2269,7 @@ fn nef_notify_uri(notify_base: &str, sub: &NefMonitoringSubscription) -> String 
 /// Without a verified certificate (plaintext, server-only TLS) the route stays on
 /// the bearer. The token-less URI of before #1518 is never exempt.
 fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2CallbackExemption> {
-    vec![
+    let mut exemptions = vec![
         nextgcore_sbi::server::OAuth2CallbackExemption::for_verified_peer(
             "POST",
             format!("/nnef-eventexposure/v1/notify/{{var}}/{NEF_NOTIFY_SEGMENT}/{{token}}"),
@@ -2265,7 +2294,9 @@ fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2CallbackExem
                 notifier && sub.admits_notify(Some(&cb.token))
             },
         ),
-    ]
+    ];
+    exemptions.extend(af_qos::oauth2_callback_exemptions());
+    exemptions
 }
 
 /// POST /nnef-eventexposure/v1/notify/{nefSubId}/nef-ee-notify/{token} — producer notification
@@ -4394,6 +4425,7 @@ mod tests {
             c.set_udr_uri(None);
             c.set_cell_location_afs(Vec::new());
             c.set_af_policies(af_policy::AfPolicies::open());
+            c.set_af_qos(Default::default(), None);
         }
     }
 
@@ -8248,8 +8280,8 @@ mod tests {
         token
     }
 
-    /// #1518: the composition root registers the tokened producer route, behind a
-    /// verified peer, and nothing else.
+    /// #1518: the composition root registers the tokened producer route, #3025 the PCF's
+    /// two, each behind a verified peer, and nothing else.
     #[test]
     fn the_nef_registers_its_callback_exemption_1518() {
         let routes: Vec<String> = oauth2_callback_exemptions()
@@ -8258,7 +8290,11 @@ mod tests {
             .collect();
         assert_eq!(
             routes,
-            ["POST /nnef-eventexposure/v1/notify/{var}/nef-ee-notify/{token}"]
+            [
+                "POST /nnef-eventexposure/v1/notify/{var}/nef-ee-notify/{token}",
+                "POST /nef-qos-callback/v1/{var}/nef-ee-notify/{token}/notify",
+                "POST /nef-qos-callback/v1/{var}/nef-ee-notify/{token}/terminate",
+            ]
         );
     }
 
