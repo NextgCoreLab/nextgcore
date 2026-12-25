@@ -64,6 +64,12 @@ pub async fn enter(host: &str, port: u16, tmgi: Option<&Tmgi>) -> LaneGuard {
     guard
 }
 
+/// Wait for, then take, the turn to change the N4mb session of the MBS session `tmgi`.
+pub async fn enter_n4mb(tmgi: &Tmgi) -> LaneGuard {
+    // No AMF has this address.
+    enter("n4mb", 0, Some(tmgi)).await
+}
+
 /// How many lanes exist for the AMF at `port` (tests).
 #[cfg(test)]
 pub fn count_for_port(port: u16) -> usize {

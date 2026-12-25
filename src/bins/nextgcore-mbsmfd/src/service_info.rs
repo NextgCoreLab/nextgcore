@@ -361,7 +361,8 @@ pub fn qos_info(old: &[MbsQosFlow], new: &[MbsQosFlow]) -> Option<Value> {
     (!info.is_empty()).then_some(Value::Object(info))
 }
 
-/// The state a session is created in: `activityStatus`, active when absent.
+/// The state a session is created in: `activityStatus`, active when absent. An inactive
+/// one is activated by its consumer or by the first media (TS 23.247 §7.2.5.2).
 pub fn initial_state(activity_status: Option<&str>) -> MbsSessionState {
     match activity_status {
         Some("INACTIVE") => MbsSessionState::Suspended,
@@ -490,7 +491,7 @@ pub fn apply_patch(session: &mut MbsSession, patch: &Value) -> Result<(), Refusa
     let state = match changed("activityStatus").as_ref().and_then(Value::as_str) {
         _ if !touched("activityStatus") => session.state,
         Some("ACTIVE") => MbsSessionState::Active,
-        Some("INACTIVE") => MbsSessionState::Suspended,
+        Some("INACTIVE") => MbsSessionState::Deactivated,
         _ => return Err(bad_ie("activityStatus is ACTIVE or INACTIVE")),
     };
     session.security_context.0 = changed("mbsSecurityContext");
@@ -504,7 +505,9 @@ pub fn apply_patch(session: &mut MbsSession, patch: &Value) -> Result<(), Refusa
 /// `MbsSessionActivityStatus` (TS 29.571) of a session in `state`.
 pub fn activity_status(state: MbsSessionState) -> &'static str {
     match state {
-        MbsSessionState::Suspended | MbsSessionState::Released => "INACTIVE",
+        MbsSessionState::Suspended | MbsSessionState::Deactivated | MbsSessionState::Released => {
+            "INACTIVE"
+        }
         MbsSessionState::Created | MbsSessionState::Active => "ACTIVE",
     }
 }
@@ -694,7 +697,7 @@ mod tests {
             s.service_area,
             Some(json!({ "taiList": [tai("000001"), tai("000002")] }))
         );
-        assert_eq!(s.state, MbsSessionState::Suspended);
+        assert_eq!(s.state, MbsSessionState::Deactivated);
         assert!(s.security_context.0.is_some(), "kept");
 
         apply_patch(

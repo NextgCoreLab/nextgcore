@@ -5,14 +5,16 @@
 //! The MB-SMF answers an AMF's ContextUpdate with an MBS Distribution Setup
 //! Response Transfer (§9.3.5.8) or Setup Unsuccessful Transfer (§9.3.5.9), and
 //! reads the TMGI out of the Setup Request (§9.3.5.7) and Release Request
-//! (§9.3.5.10) Transfers it is sent. That is all of its NGAP, and no generated
-//! type leaks past this module.
+//! (§9.3.5.10) Transfers it is sent. It also reads the tunnels NG-RAN nodes give in
+//! these and in the answers to a broadcast session (#3118). No generated type leaks
+//! past this module.
 //!
 //! Before #417 these went through `nextgcore-ngap`'s hand-written
 //! `mbs_transfer` codec. The tests below pin every builder byte for byte, and
 //! every parser, against octets derived by hand from TS 38.413 and X.691
 //! (`golden`), not against either encoder.
 
+use crate::n4mb_rules::Tunnel;
 use crate::service_info::MbsQosFlow;
 use nextgcore_ngap_gen::generated as g;
 use std::net::IpAddr;
@@ -122,12 +124,13 @@ pub(crate) struct SharedMulticastTunnel {
 const MAX_QFI: u8 = 63;
 
 /// `MBS-DistributionSetupResponseTransfer` (TS 38.413 §9.3.5.8): no MBS Area
-/// Session ID, the shared multicast tunnel if there is one, the session's QoS flows,
-/// status activated.
+/// Session ID, the shared multicast tunnel if there is one, the session's QoS flows, and
+/// whether the session is active.
 pub(crate) fn setup_response_transfer(
     tmgi: NgapTmgi,
     tunnel: Option<SharedMulticastTunnel>,
     flows: &[MbsQosFlow],
+    active: bool,
 ) -> Result<Vec<u8>, TransferError> {
     const WHAT: &str = "MBS-DistributionSetupResponseTransfer";
     let flows = qos_flow_list(WHAT, flows)?;
@@ -145,7 +148,11 @@ pub(crate) fn setup_response_transfer(
                 }
             }),
             mbs_qo_s_flows_to_be_setup_list: flows,
-            mbs_session_status: g::MBSSessionStatus(g::MBSSessionStatus::ACTIVATED),
+            mbs_session_status: g::MBSSessionStatus(if active {
+                g::MBSSessionStatus::ACTIVATED
+            } else {
+                g::MBSSessionStatus::DEACTIVATED
+            }),
             mbs_service_area: None,
             ie_extensions: None,
         },
@@ -245,6 +252,123 @@ pub(crate) fn setup_or_mod_request_transfer(
     )
 }
 
+/// `MulticastSessionActivationRequestTransfer` (TS 38.413 §9.3.5.11).
+pub(crate) fn activation_request_transfer(tmgi: NgapTmgi) -> Result<Vec<u8>, TransferError> {
+    encode(
+        "MulticastSessionActivationRequestTransfer",
+        &g::MulticastSessionActivationRequestTransfer {
+            mbs_session_id: session_id(tmgi),
+            ie_extensions: None,
+        },
+    )
+}
+
+/// `MulticastSessionDeactivationRequestTransfer` (TS 38.413 §9.3.5.12).
+pub(crate) fn deactivation_request_transfer(tmgi: NgapTmgi) -> Result<Vec<u8>, TransferError> {
+    encode(
+        "MulticastSessionDeactivationRequestTransfer",
+        &g::MulticastSessionDeactivationRequestTransfer {
+            mbs_session_id: session_id(tmgi),
+            ie_extensions: None,
+        },
+    )
+}
+
+/// `MulticastSessionUpdateRequestTransfer` (TS 38.413 §9.3.5.13): the `area` when it has
+/// changed, the present QoS flows and the QFIs of those `released`.
+pub(crate) fn update_request_transfer(
+    tmgi: NgapTmgi,
+    area: Option<&serde_json::Value>,
+    flows: &[MbsQosFlow],
+    released: &[u8],
+) -> Result<Vec<u8>, TransferError> {
+    use g::MulticastSessionUpdateRequestTransferProtocolIEs_EntryValue as Ie;
+    const WHAT: &str = "MulticastSessionUpdateRequestTransfer";
+    let mut ies = vec![(g::ID_MBS_SESSION_ID, Ie::Id_MBS_SessionID(session_id(tmgi)))];
+    if let Some(area) = area {
+        let area = Ie::Id_MBS_ServiceArea(service_area(WHAT, area)?);
+        ies.push((g::ID_MBS_SERVICE_AREA, area));
+    }
+    ies.push((
+        g::ID_MBS_QO_S_FLOWS_TO_BE_SETUP_MOD_LIST,
+        Ie::Id_MBS_QoSFlowsToBeSetupModList(qos_flow_list(WHAT, flows)?),
+    ));
+    if !released.is_empty() {
+        let item = |qfi: &u8| g::QosFlowWithCauseItem {
+            qos_flow_identifier: g::QosFlowIdentifier(*qfi),
+            cause: g::Cause::Nas(g::CauseNas(g::CauseNas::NORMAL_RELEASE)),
+            ie_extensions: None,
+        };
+        let list = g::QosFlowListWithCause(released.iter().map(item).collect());
+        ies.push((
+            g::ID_MBS_QO_S_FLOW_TO_RELEASE_LIST,
+            Ie::Id_MBS_QoSFlowToReleaseList(list),
+        ));
+    }
+    let entries = ies.into_iter().map(|(id, value)| {
+        g::MulticastSessionUpdateRequestTransferProtocolIEs_Entry {
+            id: g::ProtocolIE_ID(id),
+            criticality: g::Criticality(g::Criticality::REJECT),
+            value,
+        }
+    });
+    encode(
+        WHAT,
+        &g::MulticastSessionUpdateRequestTransfer {
+            protocol_i_es: g::MulticastSessionUpdateRequestTransferProtocolIEs(entries.collect()),
+        },
+    )
+}
+
+/// The `MBS-ServiceArea` for a TS 29.571 `MbsServiceArea` that
+/// [`crate::service_info::check_service_area`] has accepted.
+fn service_area(what: &str, area: &serde_json::Value) -> Result<g::MBS_ServiceArea, TransferError> {
+    let all = |list: &serde_json::Value| list.as_array().cloned().unwrap_or_default();
+    let bad = || {
+        TransferError(format!(
+            "{what}: the service area has an entry that is not valid"
+        ))
+    };
+    let plmn = |of: &serde_json::Value| {
+        let digits = |name: &str| of["plmnId"][name].as_str().map(str::to_string);
+        let plmn = crate::plmn_bcd(&digits("mcc")?, &digits("mnc")?);
+        Some(g::PLMNIdentity(plmn.to_vec()))
+    };
+    let number = |of: &serde_json::Value| u64::from_str_radix(of.as_str()?, 16).ok();
+    let tai = |of: &serde_json::Value| {
+        let tac = u32::try_from(number(&of["tac"])?).ok()?;
+        Some(g::TAI {
+            plmn_identity: plmn(of)?,
+            tac: g::TAC(tac.to_be_bytes()[1..].to_vec()),
+            ie_extensions: None,
+        })
+    };
+    let cell = |of: &serde_json::Value| {
+        let id = number(&of["nrCellId"])?;
+        Some(g::NR_CGI {
+            plmn_identity: plmn(of)?,
+            nr_cell_identity: g::NRCellIdentity((0..36).rev().map(|i| id >> i & 1 == 1).collect()),
+            ie_extensions: None,
+        })
+    };
+    let tais: Option<Vec<_>> = all(&area["taiList"]).iter().map(tai).collect();
+    let cells: Option<Vec<_>> = all(&area["ncgiList"])
+        .iter()
+        .flat_map(|of_tai| all(&of_tai["cellList"]))
+        .map(|c| cell(&c))
+        .collect();
+    let (tais, cells) = (tais.ok_or_else(bad)?, cells.ok_or_else(bad)?);
+    Ok(g::MBS_ServiceArea::Locationindependent(
+        g::MBS_ServiceAreaInformation {
+            mbs_service_area_cell_list: (!cells.is_empty())
+                .then_some(g::MBS_ServiceAreaCellList(cells)),
+            mbs_service_area_tai_list: (!tais.is_empty())
+                .then_some(g::MBS_ServiceAreaTAIList(tais)),
+            ie_extensions: None,
+        },
+    ))
+}
+
 /// `MBS-DistributionSetupUnsuccessfulTransfer` (TS 38.413 §9.3.5.9) with Cause
 /// transport / transport-resource-unavailable and no Criticality Diagnostics.
 pub(crate) fn setup_unsuccessful_transfer(tmgi: NgapTmgi) -> Result<Vec<u8>, TransferError> {
@@ -262,34 +386,105 @@ pub(crate) fn setup_unsuccessful_transfer(tmgi: NgapTmgi) -> Result<Vec<u8>, Tra
     )
 }
 
-/// The answer to a `BroadcastTransportRequestTransfer` whose tunnel cannot be set
-/// up (TS 38.413 §8.17.5.3): the TMGI of the request, and the
-/// `BroadcastTransportFailureTransfer` for the same MBS session.
-pub(crate) fn broadcast_transport_failure_for(
-    request: &[u8],
-) -> Result<(NgapTmgi, Vec<u8>), TransferError> {
+/// The end of the GTP-U tunnel in `info`.
+fn tunnel_of(what: &str, info: &g::UPTransportLayerInformation) -> Result<Tunnel, TransferError> {
+    let bad = |why: &str| TransferError(format!("{what}: {why}"));
+    let g::UPTransportLayerInformation::GTPTunnel(tunnel) = info else {
+        return Err(bad("the transport layer information is not a GTP tunnel"));
+    };
+    let mut octets = vec![0u8; tunnel.transport_layer_address.0.len().div_ceil(8)];
+    for (i, bit) in tunnel.transport_layer_address.0.iter().enumerate() {
+        octets[i / 8] |= u8::from(*bit) << (7 - i % 8);
+    }
+    // TS 38.414 §5.1: 160 bits are an IPv4 address and then an IPv6 one.
+    let addr = match octets.len() {
+        4 | 20 => <[u8; 4]>::try_from(&octets[..4]).ok().map(IpAddr::from),
+        16 => <[u8; 16]>::try_from(&octets[..]).ok().map(IpAddr::from),
+        _ => None,
+    };
+    let teid = <[u8; 4]>::try_from(&tunnel.gtp_teid.0[..]).ok();
+    match (addr, teid) {
+        (Some(addr), Some(teid)) => Ok(Tunnel {
+            addr,
+            teid: u32::from_be_bytes(teid),
+        }),
+        _ => Err(bad("the GTP tunnel has no usable address and TEID")),
+    }
+}
+
+/// The tunnel of an `MBS-SessionTNLInfoNGRAN` (TS 38.413 §9.3.2.17). This MB-SMF asks for
+/// no location dependent session, so one tunnel for each area is not what it expects.
+fn ran_tunnel(what: &str, info: &g::MBS_SessionTNLInfoNGRAN) -> Result<Tunnel, TransferError> {
+    match info {
+        g::MBS_SessionTNLInfoNGRAN::Locationindependent(info) => tunnel_of(what, info),
+        _ => Err(TransferError(format!(
+            "{what}: the tunnels are for a location dependent session"
+        ))),
+    }
+}
+
+/// The NG-RAN node's tunnel in an `MBSSessionSetupOrModResponseTransfer` (TS 38.413
+/// `ngap-17.9.asn:7451`), when it takes the session by unicast.
+pub(crate) fn setup_or_mod_response_tunnel(bytes: &[u8]) -> Result<Option<Tunnel>, TransferError> {
+    const WHAT: &str = "MBSSessionSetupOrModResponseTransfer";
+    let t = decode::<g::MBSSessionSetupOrModResponseTransfer>(WHAT, bytes)?;
+    t.mbs_session_tnl_info_ngran
+        .map(|info| ran_tunnel(WHAT, &info))
+        .transpose()
+}
+
+/// The TMGI and the NG-RAN node's tunnel of a `BroadcastTransportRequestTransfer`.
+pub(crate) fn parse_broadcast_transport_request(
+    bytes: &[u8],
+) -> Result<(NgapTmgi, Tunnel), TransferError> {
     const WHAT: &str = "BroadcastTransportRequestTransfer";
-    let request = decode::<g::BroadcastTransportRequestTransfer>(WHAT, request)?;
-    let tmgi = tmgi_of(WHAT, &request.mbs_session_id)?;
-    let failure = encode(
+    let t = decode::<g::BroadcastTransportRequestTransfer>(WHAT, bytes)?;
+    Ok((
+        tmgi_of(WHAT, &t.mbs_session_id)?,
+        ran_tunnel(WHAT, &t.mbs_session_tnl_info_ngran)?,
+    ))
+}
+
+/// The `BroadcastTransportResponseTransfer` for the session `tmgi`: the MB-UPF sends to
+/// the tunnel the NG-RAN node named (TS 38.413 §8.17.5.2).
+pub(crate) fn broadcast_transport_response(tmgi: NgapTmgi) -> Result<Vec<u8>, TransferError> {
+    encode(
+        "BroadcastTransportResponseTransfer",
+        &g::BroadcastTransportResponseTransfer {
+            mbs_session_id: session_id(tmgi),
+            ie_extensions: None,
+        },
+    )
+}
+
+/// The `BroadcastTransportFailureTransfer` for the session `tmgi`: the tunnel is not
+/// set up (TS 38.413 §8.17.5.3).
+pub(crate) fn broadcast_transport_failure(tmgi: NgapTmgi) -> Result<Vec<u8>, TransferError> {
+    encode(
         "BroadcastTransportFailureTransfer",
         &g::BroadcastTransportFailureTransfer {
-            mbs_session_id: request.mbs_session_id,
+            mbs_session_id: session_id(tmgi),
             cause: g::Cause::Transport(g::CauseTransport(
                 g::CauseTransport::TRANSPORT_RESOURCE_UNAVAILABLE,
             )),
             criticality_diagnostics: None,
             ie_extensions: None,
         },
-    )?;
-    Ok((tmgi, failure))
+    )
 }
 
-/// The TMGI of an `MBS-DistributionSetupRequestTransfer` (TS 38.413 §9.3.5.7).
-pub(crate) fn parse_setup_request_tmgi(bytes: &[u8]) -> Result<NgapTmgi, TransferError> {
+/// The TMGI of an `MBS-DistributionSetupRequestTransfer` (TS 38.413 §9.3.5.7), and the
+/// tunnel of an NG-RAN node that takes the session by unicast.
+pub(crate) fn parse_setup_request(
+    bytes: &[u8],
+) -> Result<(NgapTmgi, Option<Tunnel>), TransferError> {
     const WHAT: &str = "MBS-DistributionSetupRequestTransfer";
     let t = decode::<g::MBS_DistributionSetupRequestTransfer>(WHAT, bytes)?;
-    tmgi_of(WHAT, &t.mbs_session_id)
+    let tunnel = t.shared_ngu_unicast_tnl_information.as_ref();
+    Ok((
+        tmgi_of(WHAT, &t.mbs_session_id)?,
+        tunnel.map(|info| tunnel_of(WHAT, info)).transpose()?,
+    ))
 }
 
 /// The TMGI of an `MBS-DistributionReleaseRequestTransfer` (TS 38.413

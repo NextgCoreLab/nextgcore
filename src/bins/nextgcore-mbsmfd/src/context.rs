@@ -3,7 +3,7 @@
 //! Multicast/Broadcast Session Management Function context (TS 23.247)
 //! Includes N4mb PFCP session management for multicast transport
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -11,15 +11,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use nextgcore_pfcp::mbs::MulticastTransport;
 
 use crate::n4mb::{EstablishOutcome, MediaSource};
+use crate::n4mb_rules::{Rules, Tunnel};
 use crate::service_info::Refusal;
 use crate::subscription::{Family, SubEntry, SubscriptionStore};
-
-/// S-NSSAI (Single Network Slice Selection Assistance Information)
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct SNssai {
-    pub sst: u8,
-    pub sd: Option<u32>,
-}
 
 /// MBS Session ID (TMGI - Temporary Mobile Group Identity)
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -51,7 +45,10 @@ pub enum MbsSessionState {
     #[default]
     Created,
     Active,
+    /// Inactive until there is media (TS 23.247 §7.2.5.2).
     Suspended,
+    /// Inactive until its consumer activates it.
+    Deactivated,
     Released,
 }
 
@@ -85,6 +82,8 @@ pub struct N4mbSession {
     pub source: MediaSource,
     /// The PFCP association it was established in, and ends with.
     pub association: u32,
+    /// What the MB-UPF does for it, once it is established.
+    pub rules: Option<Rules>,
 }
 
 /// MBS group membership entry
@@ -228,8 +227,15 @@ pub const MAX_PENDING_NOTIFY_TOKENS: usize = crate::reconcile::MAX_PENDING;
 
 /// The `mbsSecurityContext` of a session. It holds the MBS keys (TS 29.571
 /// `MbsSecurityContext`), so its `Debug` says only whether there is one.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct SecurityContext(pub Option<serde_json::Value>);
+
+impl SecurityContext {
+    pub fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+}
 
 impl std::fmt::Debug for SecurityContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -256,8 +262,8 @@ pub struct MbsSession {
     pub session_type: MbsSessionType,
     /// Session state
     pub state: MbsSessionState,
-    /// S-NSSAI for the session
-    pub s_nssai: SNssai,
+    /// The `snssai` its consumer gave (TS 29.571 `Snssai`), which the AMF is told.
+    pub s_nssai: serde_json::Value,
     /// DNN
     pub dnn: Option<String>,
     /// The MBS service area (TS 29.571 `MbsServiceArea`), as the consumer gave it.
@@ -322,10 +328,20 @@ pub struct MbsSession {
     /// / `eNbId`, so two JSON objects that mean the same node can differ in member
     /// order and in hex case — and a key that does not agree with what was stored
     /// silently fails to match, which is what [`Self::ssm`] records for the SSM.
-    /// Nothing echoes a `ranNodeId` back to a peer, so unlike the SSM there is no
-    /// reason to keep the received form; if a future issue needs to, this becomes a map
-    /// from key to the received value.
-    pub ran_nodes: HashSet<String>,
+    /// The received form is kept beside it, for the messages to the nodes (#3109).
+    pub ran_nodes: HashMap<String, RanNode>,
+    /// The tunnel of each NG-RAN node that takes the session by unicast, by
+    /// [`canonical_ran_node_key`]. The MB-UPF sends a copy to each different one.
+    pub ran_tunnels: BTreeMap<String, Tunnel>,
+}
+
+/// An NG-RAN node with shared delivery of a multicast session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RanNode {
+    /// Its `GlobalRanNodeId`, as the AMF gave it.
+    pub id: serde_json::Value,
+    /// The NF instance ID of the AMF that asked for it.
+    pub amf: String,
 }
 
 /// Canonical key for a `GlobalRanNodeId` (#301).
@@ -438,7 +454,7 @@ fn transport_holders(session: &MbsSession) -> Vec<String> {
         .iter()
         .map(|c| format!("consumer:{c}"))
         .collect();
-    holders.extend(session.ran_nodes.iter().map(|r| format!("ran-node:{r}")));
+    holders.extend(session.ran_nodes.keys().map(|r| format!("ran-node:{r}")));
     holders.sort();
     holders
 }
@@ -450,7 +466,7 @@ impl MbsSession {
             tmgi,
             session_type,
             state: MbsSessionState::Created,
-            s_nssai: SNssai::default(),
+            s_nssai: serde_json::json!({ "sst": 1 }),
             dnn: None,
             service_area: None,
             serv_info: None,
@@ -462,7 +478,8 @@ impl MbsSession {
             group_members: HashSet::new(),
             ssm: None,
             consumers: HashSet::new(),
-            ran_nodes: HashSet::new(),
+            ran_nodes: HashMap::new(),
+            ran_tunnels: BTreeMap::new(),
             owner: None,
         }
     }
@@ -1439,6 +1456,7 @@ impl MbSmfContext {
                 transport: None,
                 source,
                 association: 0,
+                rules: None,
             });
         })
         .map(|_| local_seid)
@@ -1464,6 +1482,34 @@ impl MbSmfContext {
             }
         }
         lost
+    }
+
+    /// Mark the N4mb session `local_seid` of the MBS session `id` as lost, unless it is
+    /// being released.
+    pub fn session_loses_n4mb(&self, id: u64, local_seid: u64) {
+        self.session_modify(id, |s| {
+            let n4mb = s
+                .n4mb_session
+                .as_mut()
+                .filter(|n| n.local_seid == local_seid && n.state == N4mbSessionState::Established);
+            if let Some(n4mb) = n4mb {
+                n4mb.state = N4mbSessionState::Lost;
+            }
+        });
+    }
+
+    /// The MBS sessions the MB-UPF has.
+    pub fn sessions_on_mb_upf(&self) -> Vec<u64> {
+        let Ok(list) = self.session_list.read() else {
+            return Vec::new();
+        };
+        list.values()
+            .filter(|s| {
+                let n4mb = s.n4mb_session.as_ref();
+                n4mb.is_some_and(|n| n.state == N4mbSessionState::Established)
+            })
+            .map(|s| s.id)
+            .collect()
     }
 
     /// Whether the N4mb session of the MBS session `tmgi` is lost at the moment.
@@ -1494,6 +1540,9 @@ impl MbSmfContext {
                     },
                 }),
                 association: 1,
+                rules: Rules::new(&crate::n4mb_apply::forwarding(
+                    &self.session_find_by_id(id).expect("the session"),
+                )),
             },
         )
         .expect("a pending N4mb session")
@@ -1520,6 +1569,7 @@ impl MbSmfContext {
             n4mb.ingress = outcome.ingress;
             n4mb.transport = outcome.transport;
             n4mb.association = outcome.association;
+            n4mb.rules = Some(outcome.rules.clone());
             n4mb.state = N4mbSessionState::Established;
             Some(())
         })?;
@@ -1561,14 +1611,15 @@ impl MbSmfContext {
     /// Activate a session on downlink data arrival (TS 23.247 §7.2.5.2), #76.
     ///
     /// Returns whether the state actually CHANGED. A session already `Active` is
-    /// left alone and reports `false`, so the caller can distinguish "traffic
+    /// left alone and reports `false`, and so is one its consumer deactivated: only
+    /// the consumer activates that again (TS 29.244 §5.34.2.4). So the caller can distinguish "traffic
     /// reactivated a deactivated session" — the event that matters — from a report
     /// about a session that was never deactivated. Answering `true` unconditionally
     /// would make the log say a session was reactivated every time a packet arrived.
     pub fn session_activate_on_downlink_data(&self, session_id: u64) -> bool {
         if let Ok(mut list) = self.session_list.write() {
             if let Some(session) = list.get_mut(&session_id) {
-                if session.state != MbsSessionState::Active {
+                if session.state == MbsSessionState::Suspended {
                     session.state = MbsSessionState::Active;
                     return true;
                 }
@@ -1827,7 +1878,8 @@ impl MbSmfContext {
     // ---- mbsmfd-03: ContextUpdate Start / Terminate ----
 
     /// ContextUpdate **Start** (SMF, multicast): resolve the MBS session by TMGI and
-    /// mark it Active. The snapshot returned carries the transport the MB-UPF
+    /// mark it Active, unless it is inactive: a consumer that joins does not activate
+    /// it (TS 23.247 §7.2.5.2). The snapshot returned carries the transport the MB-UPF
     /// allocated when the session was created. `None` when no session matches, or
     /// when the one that does is still being created.
     pub fn session_context_start(&self, tmgi: &Tmgi) -> Option<MbsSession> {
@@ -1840,7 +1892,7 @@ impl MbSmfContext {
                 .n4mb_session
                 .as_ref()
                 .is_some_and(|n| n.state == N4mbSessionState::EstablishmentPending);
-            if !creating {
+            if !creating && s.state == MbsSessionState::Created {
                 s.state = MbsSessionState::Active;
             }
             !creating
@@ -1927,13 +1979,12 @@ impl MbSmfContext {
         if !remaining.is_empty() {
             return ConsumerTerminate::ConsumerRemains { remaining };
         }
-        // Last consumer: suspend exactly as the unconditional path does, so the two
-        // agree about what "terminating" means locally.
-        if self.session_context_terminate(tmgi) {
-            ConsumerTerminate::LastConsumer
-        } else {
-            ConsumerTerminate::NotFound
-        }
+        // Nothing receives the MBS session any more. It stays as it is, and so does its
+        // N4mb session: the next consumer can start it again, the content provider keeps
+        // sending to the ingress tunnel it was given at the create, and whether the
+        // session is active is not for its receivers to say (TS 23.247 §7.1.1.2,
+        // §7.2.2.4, §7.2.5.3).
+        ConsumerTerminate::LastConsumer
     }
 
     /// Shared delivery toward one RAN node is being established (#301, TS 23.247
@@ -1942,7 +1993,12 @@ impl MbSmfContext {
     /// Mirrors [`Self::session_consumer_register`], and for the same reason: the set is
     /// keyed, not counted, so a RAN node whose AMF re-sends `MBS_DIS_SETUP_REQ` is not
     /// counted twice and a repeated `MBS_DIS_REL_REQ` cannot decrement twice.
-    pub fn session_ran_node_register(&self, tmgi: &Tmgi, ran_node_key: &str) -> Option<usize> {
+    pub fn session_ran_node_register(
+        &self,
+        tmgi: &Tmgi,
+        ran_node_key: &str,
+        node: RanNode,
+    ) -> Option<usize> {
         if ran_node_key.is_empty() {
             return None;
         }
@@ -1952,7 +2008,8 @@ impl MbSmfContext {
         };
         let mut list = self.session_list.write().ok()?;
         let session = list.get_mut(&id)?;
-        let fresh = session.ran_nodes.insert(ran_node_key.to_string());
+        let key = ran_node_key.to_string();
+        let fresh = session.ran_nodes.insert(key, node).is_none();
         let count = session.ran_nodes.len();
         if fresh {
             log::info!(
@@ -1995,46 +2052,14 @@ impl MbSmfContext {
             };
             if !ran_node_key.is_empty() {
                 session.ran_nodes.remove(ran_node_key);
+                session.ran_tunnels.remove(ran_node_key);
             }
             transport_holders(session)
         };
         if !remaining.is_empty() {
             return ConsumerTerminate::ConsumerRemains { remaining };
         }
-        if self.session_context_terminate(tmgi) {
-            ConsumerTerminate::LastConsumer
-        } else {
-            ConsumerTerminate::NotFound
-        }
-    }
-
-    /// Nothing receives the MBS session any more: mark it suspended. Returns whether a
-    /// session matched the TMGI.
-    ///
-    /// Its N4mb session stays: that belongs to the MBS session, which the next
-    /// consumer can start again, and the content provider keeps sending to the ingress
-    /// tunnel it was given at the create (TS 23.247 §7.1.1.2, §7.2.2.4).
-    ///
-    /// Unconditional — it consults neither the consumer set (#295) nor the RAN-node set
-    /// (#301). Both `session_context_terminate_for` and `session_ran_node_release` call
-    /// it once they have decided nothing holds the transport.
-    pub fn session_context_terminate(&self, tmgi: &Tmgi) -> bool {
-        let id = {
-            match self.tmgi_hash.read() {
-                Ok(h) => match h.get(tmgi) {
-                    Some(&id) => id,
-                    None => return false,
-                },
-                Err(_) => return false,
-            }
-        };
-        if let Ok(mut list) = self.session_list.write() {
-            if let Some(session) = list.get_mut(&id) {
-                session.state = MbsSessionState::Suspended;
-                return true;
-            }
-        }
-        false
+        ConsumerTerminate::LastConsumer
     }
 
     /// Clear a session's N4mb context after its Session Deletion completed (#76).
@@ -2874,15 +2899,17 @@ mod tests {
             .unwrap()
             .id;
         let seeded = ctx.seed_n4mb(id).n4mb_session.unwrap();
-        for state in [MbsSessionState::Active, MbsSessionState::Suspended] {
-            if state == MbsSessionState::Active {
-                assert_eq!(ctx.session_context_start(&tmgi).unwrap().state, state);
+        for held in [true, false] {
+            if held {
+                ctx.session_consumer_register(&tmgi, "smf").unwrap();
+                ctx.session_context_start(&tmgi).unwrap();
                 ctx.session_context_start(&tmgi).unwrap();
             } else {
-                assert!(ctx.session_context_terminate(&tmgi));
+                let left = ctx.session_context_terminate_for(&tmgi, "smf");
+                assert_eq!(left, ConsumerTerminate::LastConsumer);
             }
             let session = ctx.session_find_by_id(id).unwrap();
-            assert_eq!(session.state, state);
+            assert_eq!(session.state, MbsSessionState::Active);
             let n4mb = session.n4mb_session.unwrap();
             assert_eq!(n4mb.state, N4mbSessionState::Established);
             assert_eq!(n4mb.local_seid, seeded.local_seid);
@@ -2893,7 +2920,8 @@ mod tests {
         assert_eq!(ctx.session_mark_release_pending(id), Some((0x9999, 1)));
         assert!(ctx.session_clear_n4mb(id));
         assert!(!ctx.session_clear_n4mb(id), "nothing is left to clear");
-        assert!(!ctx.session_context_terminate(&make_tmgi(0x77)));
+        let unknown = ctx.session_context_terminate_for(&make_tmgi(0x77), "smf");
+        assert_eq!(unknown, ConsumerTerminate::NotFound);
     }
 
     /// #3108: a session whose N4mb establishment is running cannot be started yet, and
@@ -2916,6 +2944,9 @@ mod tests {
             ingress: None,
             transport: None,
             association: 1,
+            rules: Rules::new(&crate::n4mb_apply::forwarding(
+                &ctx.session_find_by_id(id).unwrap(),
+            )),
         };
         assert!(ctx.session_n4mb_established(id, seid, &outcome).is_none());
         ctx.session_remove(id);

@@ -27,8 +27,11 @@ mod context;
 mod lane; // #1854: one ContextCreate/ContextDelete at a time per (AMF, TMGI)
 mod n2_mbs_transfer; // #417: the N2 MBS SM transfers, on the generated NGAP codec
 mod n4mb;
+mod n4mb_apply; // #3118, #3109: a changed session on the MB-UPF
 mod n4mb_restore; // #3113: a failed or restarted MB-UPF
+mod n4mb_rules;
 mod namf_client;
+mod ran_update; // #3109: a changed session on the NG-RAN
 mod reconcile; // #1817: ContextDeletes that outlived their retry budget
 mod service_info;
 mod subscription;
@@ -37,6 +40,8 @@ mod types;
 // G1-3: strict-peer round-trip integration test (conformant AMF-side client
 // harness vs the live mbsmfd ContextUpdate handler). In-crate because mbsmfd
 // is bin-only; request construction stays independent of `crate::types`.
+#[cfg(test)]
+mod n4mb_change_test;
 #[cfg(test)]
 mod n4mb_restore_test;
 #[cfg(test)]
@@ -187,6 +192,9 @@ where
         }
         if let Ok(node) = TEST_N4MB_NODE.try_with(Arc::clone) {
             fut = Box::pin(TEST_N4MB_NODE.scope(node, fut));
+        }
+        if let Ok(nrf) = namf_client::TEST_NRF_URI.try_with(Clone::clone) {
+            fut = Box::pin(namf_client::TEST_NRF_URI.scope(nrf, fut));
         }
         if let Ok(context) = context::TEST_CONTEXT.try_with(Arc::clone) {
             fut = Box::pin(context::TEST_CONTEXT.scope(context, fut));
@@ -882,6 +890,7 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
             let stored = ctx.read().ok().and_then(|c| {
                 c.session_modify(session.id, |s| {
                     s.ssm = ssm.cloned();
+                    s.s_nssai = requested_snssai(body);
                     s.service_area = req.mbs_session.mbs_service_area.clone();
                     s.serv_info = req.mbs_session.mbs_serv_info.clone();
                     s.qos_flows = qos_flows;
@@ -939,45 +948,7 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
             // that disconnects mid-ContextCreate cannot leave an AMF context no
             // release will ever delete; see [`create_amf_mbs_context`].
             // #1796: see [`amf_leg_for`].
-            let amf_leg = amf_leg_for(body, &session);
-            if amf_leg.is_none() && session_type == MbsSessionType::Broadcast {
-                log::warn!(
-                    "MBS session {session_id}: a broadcast session without an mbsServiceArea \
-                     has no NG-RAN to set up; no AMF ContextCreate"
-                );
-            }
-            match amf_leg {
-                None => {}
-                Some(leg) => match namf_client::discover_amf().await {
-                    Some(amf) => match spawn_detached(create_amf_mbs_context(
-                        session.id,
-                        session.tmgi.clone(),
-                        amf.clone(),
-                        leg,
-                    ))
-                    .await
-                    .ok()
-                    .flatten()
-                    {
-                        Some(context_ref) => log::info!(
-                            "MBS session {session_id}: AMF {}:{} created MBS context {context_ref}",
-                            amf.host,
-                            amf.port
-                        ),
-                        None => log::warn!(
-                            "MBS session {session_id}: AMF {}:{} did not create an MBS context; \
-                             the RAN does not have this session",
-                            amf.host,
-                            amf.port
-                        ),
-                    },
-                    None => log::warn!(
-                        "MBS session {session_id}: no serving AMF discovered (NRF unconfigured, \
-                         unreachable, or no AMF advertises namf-mbs-bc); the RAN does not have \
-                         this session"
-                    ),
-                },
-            }
+            create_on_amf(session.clone()).await;
 
             // mbsmfd-06: respond with CreateRspData{ mbsSession }.
             let rsp = types::CreateRspData {
@@ -1155,21 +1126,79 @@ async fn handle_mbs_session_update(session_id: &str, request: &SbiRequest) -> Sb
         return refused;
     }
 
-    let modified = session.and_then(|s| {
-        ctx.read().ok()?.session_modify(s.id, |s| {
-            let before = s.clone();
-            service_info::apply_patch(s, &patch).map(|()| before)
-        })
-    });
-    match modified {
-        Some((Ok(before), after)) => {
-            emit_context_changes(&before, &after);
-            SbiResponse::with_status(204)
-        }
-        Some((Err(refused), _)) => send_bad_request(&refused.detail, Some(refused.cause)),
-        None => send_not_found(
+    let not_found = || {
+        send_not_found(
             &format!("MBS Session {session_id} not found"),
             Some("SESSION_NOT_FOUND"),
+        )
+    };
+    let Some(session) = session else {
+        return not_found();
+    };
+    // #3109: on a task of its own. A consumer that goes away must not leave the MB-UPF with
+    // a change that is not stored here.
+    let modified = spawn_detached(async move {
+        let changed =
+            n4mb_apply::change(session.id, |s| service_info::apply_patch(s, &patch)).await?;
+        tell_of_change(&changed.before, &changed.after);
+        Ok(())
+    });
+    match modified.await {
+        Ok(Ok(())) => SbiResponse::with_status(204),
+        Ok(Err(n4mb_apply::NotChanged::Refused(refused))) => {
+            send_bad_request(&refused.detail, Some(refused.cause))
+        }
+        Ok(Err(n4mb_apply::NotChanged::MbUpf(e))) => {
+            log::error!("[N4mb] MBS session {session_id} stays as it is: {e}");
+            n4mb_refused(&e)
+        }
+        Ok(Err(n4mb_apply::NotChanged::NoSession)) => not_found(),
+        Err(e) => {
+            log::error!("MBS session {session_id}: the update failed: {e}");
+            SbiResponse::with_status(500)
+        }
+    }
+}
+
+/// Tell the subscribed SMFs and the NG-RAN what a change of a session means for them.
+fn tell_of_change(before: &MbsSession, after: &MbsSession) {
+    emit_context_changes(before, after);
+    ran_update::tell(before, after);
+}
+
+/// Give a broadcast session that no AMF has to the serving AMF (TS 23.247 §7.3.1 step 2).
+/// A failure is logged; the RAN does not have the session then.
+pub(crate) async fn create_on_amf(session: MbsSession) {
+    let session_id = format!("mbs-sess-{}", session.id);
+    let Some(leg) = amf_leg_for(&session) else {
+        if session.session_type == MbsSessionType::Broadcast {
+            log::warn!(
+                "MBS session {session_id}: a broadcast session without an mbsServiceArea \
+                 has no NG-RAN to set up; no AMF ContextCreate"
+            );
+        }
+        return;
+    };
+    let Some(amf) = namf_client::discover_amf().await else {
+        log::warn!(
+            "MBS session {session_id}: no serving AMF discovered (NRF unconfigured, \
+             unreachable, or no AMF advertises namf-mbs-bc); the RAN does not have \
+             this session"
+        );
+        return;
+    };
+    let create = create_amf_mbs_context(session.id, session.tmgi.clone(), amf.clone(), leg);
+    match spawn_detached(create).await.ok().flatten() {
+        Some(context_ref) => log::info!(
+            "MBS session {session_id}: AMF {}:{} created MBS context {context_ref}",
+            amf.host,
+            amf.port
+        ),
+        None => log::warn!(
+            "MBS session {session_id}: AMF {}:{} did not create an MBS context; \
+             the RAN does not have this session",
+            amf.host,
+            amf.port
         ),
     }
 }
@@ -1179,11 +1208,11 @@ async fn handle_mbs_session_update(session_id: &str, request: &SbiRequest) -> Sb
 /// (Namf_MBSBroadcast is TS 23.247 §7.3's procedure; a multicast session reaches
 /// the RAN through the SMF and Namf_MBSCommunication, §7.2), and only with an MBS
 /// service area: without it the AMF has no NG-RAN to set up.
-fn amf_leg_for(body: &str, session: &MbsSession) -> Option<namf_client::AmfLeg> {
+fn amf_leg_for(session: &MbsSession) -> Option<namf_client::AmfLeg> {
     match (session.session_type, &session.service_area) {
         (MbsSessionType::Broadcast, Some(area)) => Some(namf_client::AmfLeg {
             mbs_service_area: area.clone(),
-            snssai: requested_snssai(body),
+            snssai: session.s_nssai.clone(),
             qos_flows: session.qos_flows.clone(),
         }),
         _ => None,
@@ -1274,7 +1303,8 @@ async fn create_amf_mbs_context(
     // lane this create could be handed a context an in-flight delete then removes.
     let lane = lane::enter(&amf.host, amf.port, Some(&tmgi)).await;
     // #2062: a create that fails drops `token`, which forgets it.
-    let context_ref = namf_client::context_create(&amf, &tmgi, &leg, &base, token.as_str()).await?;
+    let (context_ref, (answer, parts)) =
+        namf_client::context_create(&amf, &tmgi, &leg, &base, token.as_str()).await?;
     let record = AmfMbsContext {
         host: amf.host,
         port: amf.port,
@@ -1294,9 +1324,16 @@ async fn create_amf_mbs_context(
         .read()
         .map(|c| c.record_amf_context(session_id, record.clone()))
         .unwrap_or(false);
+    // #3118: what the first NG-RAN nodes answered came with the 201.
+    let tunnels = amf_events::tunnels(session_id, &answer, &parts);
+    let has_tunnels = n4mb_apply::store_tunnels(session_id, &tunnels);
     drop(lane);
     if recorded {
         created.settle();
+        if has_tunnels {
+            // On a task of its own: the consumer need not wait for the MB-UPF.
+            spawn_detached(n4mb_apply::apply(session_id));
+        }
         return Some(context_ref);
     }
     log::warn!(
@@ -1595,25 +1632,43 @@ async fn handle_amf_context_status_notify(token: &str, request: &SbiRequest) -> 
         .read()
         .ok()
         .and_then(|c| c.session_find_by_id(session_id));
-    let (answers, parts) = match amf_events::transport_answers(&body, request, session.as_ref()) {
+    let requests = match amf_events::transport_requests(&body, request, session.as_ref()) {
         Ok(found) => found,
         Err(refused) => return *refused,
     };
     let nodes = amf_events::nodes_without_session(session_id, &body);
+    let mut tunnels = amf_events::lost_nodes(&body);
+    tunnels.extend(amf_events::tunnels(session_id, &body, &request.http.parts));
     if body.get("releasedInd").and_then(serde_json::Value::as_bool) == Some(true) {
         let dropped = ctx.read().is_ok_and(|c| c.drop_amf_context_by_token(token));
+        // A session has one AMF context, and that had all its nodes.
+        let with_tunnel = session.iter().flat_map(|s| s.ran_tunnels.keys());
+        tunnels = with_tunnel.map(|node| (node.clone(), None)).collect();
         log::warn!(
             "MBS session {session_id}: the AMF released its broadcast MBS context \
              (record dropped: {dropped}); the RAN no longer has this session"
         );
-    } else if !nodes.is_empty() {
-        // After the 204 (TS 23.527 §8.3.2.3 steps 4 to 6).
-        spawn_detached(amf_events::start_session_at(token.to_string(), nodes));
     }
-    if answers.is_empty() {
-        SbiResponse::with_status(204)
-    } else {
-        amf_events::transport_response(&body, answers, parts)
+    if n4mb_apply::store_tunnels(session_id, &tunnels) {
+        spawn_detached(n4mb_apply::apply(session_id));
+    }
+    if !nodes.is_empty() {
+        // After the 204 (TS 23.527 §8.3.2.3 steps 4 to 6).
+        let scope = amf_events::UpdateScope::Nodes(nodes);
+        spawn_detached(amf_events::update_context(token.to_string(), scope));
+    }
+    if requests.is_empty() {
+        return SbiResponse::with_status(204);
+    }
+    // On a task of its own: what the MB-UPF accepted is stored also when the AMF does not
+    // wait for it.
+    let answered = spawn_detached(amf_events::answer_transport_requests(session_id, requests));
+    match answered.await {
+        Ok((answers, parts)) => amf_events::transport_response(&body, answers, parts),
+        Err(e) => {
+            log::error!("MBS session {session_id}: the transport requests failed: {e}");
+            SbiResponse::with_status(500)
+        }
     }
 }
 
@@ -1818,19 +1873,17 @@ pub(crate) fn n4mb_params(
             ssm: session.ssm.as_ref().and_then(types::Ssm::addresses),
         },
         source,
-        // The N2 container of a broadcast session names no low layer SSM, so the
-        // NG-RAN takes it by unicast (see `setup_or_mod_request_transfer`).
-        multicast_transport: session.session_type == MbsSessionType::Multicast,
-        flows: session
-            .qos_flows
-            .iter()
-            .map(|f| {
-                let descriptions = service_info::flow_descriptions(session.serv_info.as_ref(), f);
-                (*f, descriptions)
-            })
-            .collect(),
+        multicast_transport: uses_multicast_transport(session),
+        forwarding: n4mb_apply::forwarding(session),
         restores: None,
     }
+}
+
+/// Whether the MB-UPF sends `session` by a low layer SSM. The N2 container of a broadcast
+/// session names none, so the NG-RAN takes that by unicast (see
+/// `setup_or_mod_request_transfer`).
+pub(crate) fn uses_multicast_transport(session: &MbsSession) -> bool {
+    session.session_type == MbsSessionType::Multicast
 }
 
 /// Establish the N4mb session of the new MBS session `session` (TS 23.247 §7.1.1.2,
@@ -1879,12 +1932,16 @@ async fn establish_n4mb(
     Ok(stored)
 }
 
-/// The answer to a create whose N4mb session could not be established (TS 29.500
+/// The answer to a create or an update that the MB-UPF did not take (TS 29.500
 /// Table 5.2.7.2-1; TS 29.532 has no cause for it).
 fn n4mb_refused(error: &n4mb::N4mbError) -> SbiResponse {
     let (status, title, cause) = match error {
         n4mb::N4mbError::Timeout => (504, "Gateway Timeout", "TARGET_NF_NOT_REACHABLE"),
         n4mb::N4mbError::EstablishmentRejected {
+            cause: nextgcore_pfcp::types::PfcpCause::NoResourcesAvailable,
+            ..
+        }
+        | n4mb::N4mbError::ModificationRejected {
             cause: nextgcore_pfcp::types::PfcpCause::NoResourcesAvailable,
             ..
         } => (500, "Internal Server Error", "INSUFFICIENT_RESOURCES"),
@@ -1893,7 +1950,7 @@ fn n4mb_refused(error: &n4mb::N4mbError) -> SbiResponse {
     nextgcore_sbi::server::send_error(
         status,
         title,
-        "The MB-UPF did not set up the MBS session",
+        "The MB-UPF did not take the MBS session",
         Some(cause),
     )
 }
@@ -1929,26 +1986,30 @@ async fn apply_n4mb_reports() -> Vec<u64> {
             );
             continue;
         }
-        let Ok(c) = ctx.read() else { continue };
         // Addressed to our LOCAL seid: the UP answers to the CP F-SEID it was given.
-        let Some(session) = c.session_find_by_local_seid(report.seid) else {
-            log::warn!(
-                "[N4mb] Downlink Data Report on seid=0x{:016x} matches no session; the \
-                 MB-UPF may hold a session this MB-SMF has released",
-                report.seid
-            );
+        let activated_now = ctx.read().ok().and_then(|c| {
+            let Some(session) = c.session_find_by_local_seid(report.seid) else {
+                log::warn!(
+                    "[N4mb] Downlink Data Report on seid=0x{:016x} matches no session; the \
+                     MB-UPF may hold a session this MB-SMF has released",
+                    report.seid
+                );
+                return None;
+            };
+            let activated = c.session_activate_on_downlink_data(session.id);
+            Some((session.clone(), c.session_find_by_id(session.id)?)).filter(|_| activated)
+        });
+        let Some((before, after)) = activated_now else {
             continue;
         };
-        if c.session_activate_on_downlink_data(session.id) {
-            log::info!(
-                "[N4mb] downlink data reactivated MBS session {} (TS 23.247 §7.2.5.2)",
-                session.id
-            );
-            if let Some(after) = c.session_find_by_id(session.id) {
-                emit_context_changes(&session, &after);
-            }
-            activated.push(session.id);
-        }
+        log::info!(
+            "[N4mb] downlink data reactivated MBS session {} (TS 23.247 §7.2.5.2)",
+            after.id
+        );
+        tell_of_change(&before, &after);
+        activated.push(after.id);
+        // Not awaited: the MB-UPF of another session is not to wait for this one.
+        spawn_detached(n4mb_apply::apply(after.id));
     }
     activated
 }
@@ -2151,8 +2212,7 @@ async fn handle_mbs_session_context_update(request: &SbiRequest) -> SbiResponse 
 
     let ctx = mbsmf_self();
 
-    // --- Terminate / leave: deregister this consumer, and suspend the session only
-    // when it was the LAST one (#295, TS 23.247
+    // --- Terminate / leave: deregister this consumer (#295, TS 23.247
     // §7.2.1.3/§7.2.1.4).
     //
     // A multicast MBS session is a SHARED distribution session established once and
@@ -2217,8 +2277,8 @@ async fn handle_mbs_session_context_update(request: &SbiRequest) -> SbiResponse 
     // --- SMF multicast Start: answer the cTeid + llSsm of the session.
     //
     // #295: register this consumer FIRST. Registering after the start would leave a
-    // window in which a second consumer's TERMINATE saw an empty set and suspended a
-    // session this START had just activated.
+    // window in which a second consumer's TERMINATE saw an empty set and took this
+    // START's for the last.
     //
     // Only this leg registers. The AMF leg's `nfcInstanceId` is the AMF's, and an AMF
     // relaying N2 for shared delivery is not what pins the MB-UPF session — counting it
@@ -2385,14 +2445,23 @@ fn context_update_n2_response(ie_type: types::NgapIeType, ngap_bytes: Vec<u8>) -
 /// consumer. Registering afterwards would leave a window in which a second RAN node's
 /// `MBS_DIS_REL_REQ` saw an empty set and released a transport this setup had just
 /// asked for.
-fn amf_shared_delivery_setup(tmgi: &Tmgi, ran_node_key: Option<&str>) -> SbiResponse {
+///
+/// #3118: a node that names a `unicast` tunnel gets the session by that, when the MB-UPF
+/// sends to it (TS 23.247 §7.2.1.4 step 5), and not by the low layer SSM.
+async fn amf_shared_delivery_setup(
+    tmgi: &Tmgi,
+    ran_node: Option<(String, context::RanNode)>,
+    unicast: Option<n4mb_rules::Tunnel>,
+) -> SbiResponse {
     let ctx = mbsmf_self();
-    match ran_node_key {
-        Some(key) => {
+    let ran_node_key = ran_node.as_ref().map(|(key, _)| key.clone());
+    let ran_node_key = ran_node_key.as_deref();
+    match ran_node {
+        Some((key, node)) => {
             let _ = ctx
                 .read()
                 .ok()
-                .and_then(|c| c.session_ran_node_register(tmgi, key));
+                .and_then(|c| c.session_ran_node_register(tmgi, &key, node));
         }
         None => log::warn!(
             "ContextUpdate AMF setup (TMGI {:02x?}) carried no usable ranNodeId: this RAN              node cannot be tracked, so the first MBS_DIS_REL_REQ releases the shared              transport as it did before #301",
@@ -2405,12 +2474,24 @@ fn amf_shared_delivery_setup(tmgi: &Tmgi, ran_node_key: Option<&str>) -> SbiResp
         .filter(|c| !c.n4mb_is_lost(tmgi))
         .and_then(|c| c.session_context_start(tmgi));
     let ngap_tmgi = ngap_session_id_from(tmgi);
+    let started = match (started, unicast) {
+        (Some(session), Some(tunnel)) if session.n4mb_session.is_some() => {
+            let key = ran_node_key.map_or_else(|| format!("{tunnel:?}"), str::to_string);
+            let served = amf_events::serve(session.id, key, tunnel).await;
+            served.then_some(session)
+        }
+        (started, _) => started,
+    };
 
     let session = match started {
         Some(session) => session,
         None => {
-            // The session is gone, still being created or lost by the MB-UPF: a real Unsuccessful
-            // Transfer with a real Cause. [G1-2 step 5]
+            // The session is gone, still being created, or the MB-UPF does not send it: a
+            // real Unsuccessful Transfer with a real Cause. [G1-2 step 5] The node does
+            // not hold the session then.
+            if let (Some(key), Ok(c)) = (ran_node_key, ctx.read()) {
+                c.session_ran_node_release(tmgi, key);
+            }
             return match n2_mbs_transfer::setup_unsuccessful_transfer(ngap_tmgi) {
                 Ok(bytes) => {
                     log::warn!(
@@ -2433,12 +2514,14 @@ fn amf_shared_delivery_setup(tmgi: &Tmgi, ran_node_key: Option<&str>) -> SbiResp
         .n4mb_session
         .as_ref()
         .and_then(|n| n.transport)
+        .filter(|_| unicast.is_none())
         .map(|t| n2_mbs_transfer::SharedMulticastTunnel {
             multicast_address: t.ssm.group,
             source_address: t.ssm.source,
             teid: t.c_teid,
         });
-    match n2_mbs_transfer::setup_response_transfer(ngap_tmgi, tunnel, &session.qos_flows) {
+    let active = service_info::activity_status(session.state) == "ACTIVE";
+    match n2_mbs_transfer::setup_response_transfer(ngap_tmgi, tunnel, &session.qos_flows, active) {
         Ok(bytes) => {
             log::info!(
                 "ContextUpdate AMF setup (TMGI {:02x?}): {tunnel:?}",
@@ -2482,11 +2565,19 @@ async fn handle_context_update_amf(
         .as_ref()
         .and_then(context::canonical_ran_node_key);
 
+    let ran_node = || {
+        let node = context::RanNode {
+            id: req.ran_node_id.clone()?,
+            amf: req.nfc_instance_id.clone(),
+        };
+        Some((ran_node_key.clone()?, node))
+    };
+
     let Some(n2) = req.n2_mbs_sm_info.as_ref() else {
         // Legacy JSON-only AMF request (ranNodeId only, no inbound container):
         // still a shared-delivery setup — the response now carries a REAL
         // container part (no dangling contentId). [G1-2 step 8]
-        return amf_shared_delivery_setup(tmgi, ran_node_key.as_deref());
+        return amf_shared_delivery_setup(tmgi, ran_node(), None).await;
     };
 
     let part = match resolve_n2_part(request, &n2.ngap_data.content_id) {
@@ -2498,7 +2589,7 @@ async fn handle_context_update_amf(
         // Establishment of shared delivery toward the RAN node
         // (TS 23.247 §7.2.1.4): decode the Setup Request Transfer (§9.3.5.7).
         types::NgapIeType::MbsDisSetupReq => {
-            let transfer_tmgi = match n2_mbs_transfer::parse_setup_request_tmgi(&part.data) {
+            let (transfer_tmgi, unicast) = match n2_mbs_transfer::parse_setup_request(&part.data) {
                 Ok(t) => t,
                 Err(e) => {
                     return send_bad_request(
@@ -2513,7 +2604,7 @@ async fn handle_context_update_amf(
                     Some("INVALID_MSG_FORMAT"),
                 );
             }
-            amf_shared_delivery_setup(tmgi, ran_node_key.as_deref())
+            amf_shared_delivery_setup(tmgi, ran_node(), unicast).await
         }
         // Release of shared delivery toward the RAN node (TS 23.247
         // §7.2.2.4): decode the Release Request Transfer (§9.3.5.10),
@@ -2540,11 +2631,15 @@ async fn handle_context_update_amf(
             // session for every other RAN node still receiving on it (TS 23.247
             // §7.2.2.4 releases shared delivery toward ONE node).
             let key = ran_node_key.clone().unwrap_or_default();
-            match ctx
+            let session = ctx.read().ok().and_then(|c| c.session_find_by_tmgi(tmgi));
+            let released = ctx
                 .read()
                 .map(|c| c.session_ran_node_release(tmgi, &key))
-                .unwrap_or(context::ConsumerTerminate::NotFound)
-            {
+                .unwrap_or(context::ConsumerTerminate::NotFound);
+            if let Some(session) = session.filter(|s| s.ran_tunnels.contains_key(&key)) {
+                spawn_detached(n4mb_apply::apply(session.id));
+            }
+            match released {
                 context::ConsumerTerminate::NotFound => {
                     return send_not_found(
                         "MBS session not found for ContextUpdate",
@@ -2568,8 +2663,7 @@ async fn handle_context_update_amf(
                 context::ConsumerTerminate::LastConsumer => {}
             }
             log::info!(
-                "ContextUpdate AMF release (TMGI {:02x?}): last holder gone, \
-                 session suspended",
+                "ContextUpdate AMF release (TMGI {:02x?}): last holder gone",
                 tmgi.mbs_service_id
             );
             SbiResponse::with_status(204)
@@ -3257,8 +3351,8 @@ fn emit_ctx_status_notify(event_type: &str, session: &types::MbsSessionId) {
     send_ctx_report(session, report);
 }
 
-/// #3112: tell the SMFs what changed in a session: QoS flows, activity status and
-/// service area (TS 29.532 §5.3.2.11).
+/// #3112: tell the SMFs what changed in a session: QoS flows, activity status, service
+/// area and security context (TS 29.532 §5.3.2.11).
 fn emit_context_changes(before: &MbsSession, after: &MbsSession) {
     let now = context::now_unix();
     for event in subscription::CHANGE_EVENTS {
@@ -3510,20 +3604,20 @@ mod tests {
         let area = serde_json::json!({ "taiList": [ { "plmnId": { "mcc": "001", "mnc": "01" },
                                                        "tac": "000001" } ] });
         let body = r#"{"mbsSession":{"serviceType":"BROADCAST","snssai":{"sst":2,"sd":"0000aa"}}}"#;
-        assert!(amf_leg_for(body, &session).is_none(), "no area");
+        session.s_nssai = requested_snssai(body);
+        assert!(amf_leg_for(&session).is_none(), "no area");
         session.service_area = Some(area.clone());
         session.session_type = MbsSessionType::Multicast;
         assert!(
-            amf_leg_for(body, &session).is_none(),
+            amf_leg_for(&session).is_none(),
             "a multicast session has no AMF broadcast context"
         );
         session.session_type = MbsSessionType::Broadcast;
-        let leg = amf_leg_for(body, &session).expect("a broadcast session with an area");
+        let leg = amf_leg_for(&session).expect("a broadcast session with an area");
         assert_eq!(leg.mbs_service_area, area);
         assert_eq!(leg.snssai, serde_json::json!({ "sst": 2, "sd": "0000aa" }));
         assert_eq!(leg.qos_flows, session.qos_flows);
-        let leg = amf_leg_for("{}", &session).unwrap();
-        assert_eq!(leg.snssai, serde_json::json!({ "sst": 1 }));
+        assert_eq!(requested_snssai("{}"), serde_json::json!({ "sst": 1 }));
     }
 
     use super::*;
@@ -3778,6 +3872,11 @@ mod tests {
         )
     }
 
+    /// Whether a consumer or an NG-RAN node receives `session`.
+    fn is_held(session: &MbsSession) -> bool {
+        !session.consumers.is_empty() || !session.ran_nodes.is_empty()
+    }
+
     /// The stored session for a service id seeded by `seed_global_session`.
     fn stored_session(svc_id: [u8; 3]) -> MbsSession {
         let tmgi = Tmgi {
@@ -3938,7 +4037,7 @@ mod tests {
     /// leaves it up, the second releases it, and a repeated TERMINATE cannot release a
     /// transport another consumer still holds.
     ///
-    /// Released is `Suspended`: the N4mb session itself lives until the MBS session is
+    /// Released is held by nobody: the N4mb session itself lives until the MBS session is
     /// released (#3108).
     #[tokio::test]
     async fn two_consumers_share_a_transport_and_only_the_last_terminate_releases_it() {
@@ -3985,11 +4084,6 @@ mod tests {
             vec!["smf-b".to_string()],
             "only the departing consumer is removed"
         );
-        assert_ne!(
-            session.state,
-            MbsSessionState::Suspended,
-            "a session another consumer still receives on is not suspended"
-        );
 
         // --- a REPEATED terminate from the same consumer changes nothing ---
         let rsp = post_ctx_update(
@@ -4017,7 +4111,7 @@ mod tests {
         assert_eq!(rsp.status, 204);
         let session = stored_session(svc_id);
         assert!(
-            session.state == MbsSessionState::Suspended,
+            !is_held(&session),
             "the last consumer's departure releases the shared transport"
         );
         assert!(
@@ -4105,7 +4199,7 @@ mod tests {
     /// `MBS_DIS_REL_REQ` answers 204 with the transport UP, a repeated one from the same
     /// node changes nothing, and the second releases it.
     ///
-    /// Released is `Suspended`, as in #295's test.
+    /// Released is held by nobody, as in #295's test.
     #[tokio::test]
     async fn two_ran_nodes_share_delivery_and_only_the_last_release_tears_it_down() {
         let svc_id = [0xC3, 0x01, 0x01];
@@ -4176,7 +4270,7 @@ mod tests {
         assert_eq!(rsp.status, 204);
         let session = stored_session_plmn(svc_id, "208", "93");
         assert!(
-            session.state == MbsSessionState::Suspended,
+            !is_held(&session),
             "the last RAN node's release tears the shared transport down"
         );
         assert!(session.ran_nodes.is_empty(), "and leaves no node behind");
@@ -4219,7 +4313,7 @@ mod tests {
         .await;
         assert_eq!(rsp.status, 204);
         assert!(
-            stored_session_plmn(svc_id, "208", "93").state == MbsSessionState::Suspended,
+            !is_held(&stored_session_plmn(svc_id, "208", "93")),
             "one node, one release, transport gone"
         );
     }
@@ -4280,7 +4374,7 @@ mod tests {
         .await;
         assert_eq!(rsp.status, 204);
         assert!(
-            stored_session_plmn(svc_id, "208", "93").state == MbsSessionState::Suspended,
+            !is_held(&stored_session_plmn(svc_id, "208", "93")),
             "and once neither holds it, it goes"
         );
 
@@ -4324,7 +4418,7 @@ mod tests {
         .await;
         assert_eq!(rsp.status, 204);
         assert!(
-            stored_session_plmn(svc_id, "208", "93").state == MbsSessionState::Suspended,
+            !is_held(&stored_session_plmn(svc_id, "208", "93")),
             "and the RAN node's release is then the last holder's"
         );
     }
@@ -4358,7 +4452,7 @@ mod tests {
         let rsp = amf_leg(rel_no_ran_node, rel_container_208_93(svc_id)).await;
         assert_eq!(rsp.status, 204);
         assert!(
-            stored_session_plmn(svc_id, "208", "93").state == MbsSessionState::Suspended,
+            !is_held(&stored_session_plmn(svc_id, "208", "93")),
             "with nothing tracked there is nothing to keep it up, which is the pre-#301 \
              behaviour"
         );
@@ -4402,7 +4496,7 @@ mod tests {
         .await;
         assert_eq!(rsp.status, 204);
         assert!(
-            stored_session(svc_id).state == MbsSessionState::Suspended,
+            !is_held(&stored_session(svc_id)),
             "a consumer that STARTed three times still holds the transport once"
         );
 
@@ -4435,7 +4529,7 @@ mod tests {
         .await;
         assert_eq!(rsp.status, 204);
         assert!(
-            stored_session(anon_id).state == MbsSessionState::Suspended,
+            !is_held(&stored_session(anon_id)),
             "with no trackable consumer the first TERMINATE releases, as before #295"
         );
     }
@@ -4586,8 +4680,8 @@ mod tests {
             .expect("part decodes as MBS Distribution Setup Response Transfer");
     }
 
-    // G1-2 round-trip: inbound multipart MBS_DIS_SETUP_REQ (G1-1 golden
-    // bytes) → 200 multipart whose part decodes as MBS_DIS_SETUP_RSP with
+    // G1-2 round-trip: inbound multipart MBS_DIS_SETUP_REQ of a node that takes the
+    // multicast transport → 200 multipart whose part decodes as MBS_DIS_SETUP_RSP with
     // the session's real N4mb transport, equal to the SMF-path cTeid.
     #[tokio::test]
     async fn test_router_context_update_amf_multipart_setup_roundtrip() {
@@ -4600,7 +4694,10 @@ mod tests {
             .with_part(SbiPart::with_content(
                 "n2SmInfo",
                 APPLICATION_NGAP,
-                bytes::Bytes::copy_from_slice(&GOLDEN_MBS_SETUP_REQ),
+                bytes::Bytes::copy_from_slice(&golden::setup_request_minimal_octets((
+                    [0x02, 0xF8, 0x39],
+                    [0x00, 0x00, 0x01],
+                ))),
             ));
         let rsp = post_ctx_update(req).await;
         assert_eq!(rsp.status, 200);
@@ -4847,8 +4944,8 @@ mod tests {
             .session_find_by_tmgi(&tmgi)
             .expect("session still exists");
         assert!(
-            session.state == MbsSessionState::Suspended,
-            "suspended by the MBS_DIS_REL_REQ of its last node"
+            !is_held(&session),
+            "released by the MBS_DIS_REL_REQ of its last node"
         );
     }
 

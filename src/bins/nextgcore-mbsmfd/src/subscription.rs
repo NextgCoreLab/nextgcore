@@ -12,7 +12,7 @@
 //! document and derives them again. A subscription ends at its expiry time, with
 //! its session, or when the subscriber deletes it.
 
-use crate::context::{unix_to_rfc3339, MbsSession};
+use crate::context::{unix_to_rfc3339, MbsSession, SecurityContext};
 use crate::service_info::{self, Refusal};
 use crate::types::{MbsSessionId, Ssm, TunnelAddress};
 use nextgcore_pfcp::mbs::MulticastTransport;
@@ -203,6 +203,9 @@ pub struct ContextStatusEventReport {
     pub mbs_service_area: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multicast_trans_add_info: Option<MulticastTransportAddressChangeInfo>,
+    /// Holds the MBS keys: not logged, and sent to the subscribed SMFs only.
+    #[serde(default, skip_serializing_if = "SecurityContext::is_none")]
+    pub mbs_security_context: SecurityContext,
 }
 
 /// TS 29.532 `MulticastTransportAddressChangeInfo`.
@@ -223,6 +226,7 @@ impl ContextStatusEventReport {
             status_info: None,
             mbs_service_area: None,
             multicast_trans_add_info: None,
+            mbs_security_context: SecurityContext::default(),
         }
     }
 
@@ -263,6 +267,13 @@ impl ContextStatusEventReport {
                 }
                 report.mbs_service_area = Some(session.service_area.clone()?);
             }
+            "SECURITY_INFO" => {
+                if before.is_some_and(|b| b.security_context == session.security_context) {
+                    return None;
+                }
+                session.security_context.0.as_ref()?;
+                report.mbs_security_context = session.security_context.clone();
+            }
             _ => return None,
         }
         Some(report)
@@ -293,7 +304,12 @@ pub enum Family {
 }
 
 /// The ContextStatus events that report a change of the session.
-pub const CHANGE_EVENTS: [&str; 3] = ["QOS_INFO", "STATUS_INFO", "SERVICE_AREA_INFO"];
+pub const CHANGE_EVENTS: [&str; 4] = [
+    "QOS_INFO",
+    "STATUS_INFO",
+    "SERVICE_AREA_INFO",
+    "SECURITY_INFO",
+];
 
 impl Family {
     /// Whether this MB-SMF ever reports `event`. Another one is left out of the

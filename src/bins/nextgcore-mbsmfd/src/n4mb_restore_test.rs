@@ -18,7 +18,7 @@ use std::time::Duration;
 
 /// Run `test` with a stand-in MB-UPF and an MB-SMF of its own: a pass looks at every
 /// session.
-async fn with_mb_upf<F: Future>(test: impl FnOnce(TestUpf, Arc<N4mbPfcpNode>) -> F) {
+pub(crate) async fn with_mb_upf<F: Future>(test: impl FnOnce(TestUpf, Arc<N4mbPfcpNode>) -> F) {
     let upf = TestUpf::start(Answer::Full).await;
     let node = upf.node().await;
     let context = Arc::new(RwLock::new(MbSmfContext::new()));
@@ -26,7 +26,7 @@ async fn with_mb_upf<F: Future>(test: impl FnOnce(TestUpf, Arc<N4mbPfcpNode>) ->
     TEST_CONTEXT.scope(context, test).await;
 }
 
-async fn created(service_id: &str, service_type: &str) -> String {
+pub(crate) async fn created(service_id: &str, service_type: &str) -> String {
     let rsp = create(service_id, service_type, json!({})).await;
     assert_eq!(rsp.status, 201, "{:?}", rsp.http.content);
     rsp.http.get_header("location").unwrap().to_string()
@@ -36,7 +36,7 @@ async fn delete(session: &str) -> SbiResponse {
     send(SbiRequest::delete(session), NEF).await
 }
 
-async fn subscribe(kind: &str, subscription: Value) {
+pub(crate) async fn subscribe(kind: &str, subscription: Value) {
     let body = json!({ "subscription": subscription }).to_string();
     let uri = format!("{SESSIONS}/{kind}");
     let rsp = send(
@@ -278,7 +278,7 @@ fn lost() -> bool {
     sessions.iter().any(|s| state(s) == lost)
 }
 
-async fn wait(until: impl Fn() -> bool) {
+pub(crate) async fn wait(until: impl Fn() -> bool) {
     for _ in 0..500 {
         if until() {
             return;
