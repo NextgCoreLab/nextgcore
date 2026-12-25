@@ -1,5 +1,5 @@
-//! am-data change notification: from the UDR's Nudr_DM_Notify to the AMF's
-//! Nudm_SDM_Notification (#1775), made durable (#1836).
+//! Change notification of provisioned data: from the UDR's Nudr_DM_Notify to the
+//! Nudm_SDM_Notification of the AMF and the SMF (#1775, #2783), made durable (#1836).
 //!
 //! TS 23.502 §4.5.1: "Whenever the user profile is changed for a user in the
 //! UDM/UDR and the changes affect the user profile in the AMF, the UDM shall notify
@@ -8,16 +8,21 @@
 //! (`POST /nudm-sdm/v2/{supi}/sdm-subscriptions`, #1748). The change itself is
 //! provisioned in the UDR, so this UDM learns of it from the UDR.
 //!
+//! §4.5.2 says the same of the SMF, which subscribes to the `sm-data` of a session.
+//! The NWDAF and the DCCF subscribe to the user consent, `uc-data` (TS 23.288 §6.2.9).
+//! What is said of am-data below holds for each of the `DATA_SETS`.
+//!
 //! # The UDR leg
 //!
-//! While at least one SDM subscription of a SUPI monitors its `am-data`, this UDM
+//! While at least one SDM subscription of a SUPI monitors provisioned data, this UDM
 //! holds one subscription for that SUPI at the UDR
 //! (`POST /nudr-dr/v2/subscription-data/subs-to-notify`, TS 29.505 §5.2.20 /
-//! §5.4.2.6), monitoring `/subscription-data/{supi}/provisioned-data/am-data`. Its
+//! §5.4.2.6), monitoring each of the `DATA_SETS` in
+//! `/subscription-data/{supi}`. Its
 //! `callbackReference` is `/nudm-callback/v1/{supi}/udr-data-change/{token}`, with a
 //! token minted per leg: the UDR sends no access token with a notification
 //! (TS 33.501 §13.4.1), so the token is what admits it (#1421). No `ueId` is
-//! given, so the UDR tells this leg of am-data changes only, not of every change of
+//! given, so the UDR tells this leg of changes of these only, not of every change of
 //! the UE's data.
 //!
 //! Legs are reconciled after the SDM subscribe or unsubscribe answered
@@ -32,8 +37,10 @@
 //! per changed am-data member (`op`, `path`, `newValue`, `origValue`; arrays
 //! replaced whole, TS 29.503 §5.2.2.5.2). This UDM sends them on, unchanged, in a
 //! `ModificationNotification` (TS 29.503 §6.1.6.2.21) to the `callbackReference` of
-//! each SDM subscription of the SUPI that monitors am-data, naming
-//! `/nudm-sdm/v2/{supi}/am-data` and the subscription's id. The answers
+//! each SDM subscription of the SUPI that monitors the data set, naming
+//! `/nudm-sdm/v2/{supi}/am-data` and the subscription's id. A subscription to the
+//! sm-data of one DNN and slice is told of a change of that part only
+//! (`notify_items`). The answers
 //! (TS 29.503 Table 6.1.5.2-3):
 //! - 2xx: delivered, and never sent to that consumer again;
 //! - 404: the subscription is gone at the consumer; it is removed here, and the leg
@@ -95,7 +102,7 @@ use crate::context::{udm_self, UdmSdmSubscription};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -107,7 +114,19 @@ pub const UDR_DATA_CHANGE_SEGMENT: &str = "udr-data-change";
 /// The bound on one UDR or consumer call.
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// This UDM's subscription at the UDR for one SUPI's am-data.
+/// The provisioned data sets whose changes are told: the name at this UDM (TS 29.503
+/// §6.1.3.1) and the one at the UDR (TS 29.505 §5.2.1).
+const DATA_SETS: [(&str, &str); 4] = [
+    ("am-data", "am-data"),
+    ("smf-select-data", "smf-selection-subscription-data"),
+    ("sm-data", "sm-data"),
+    ("uc-data", "uc-data"),
+];
+
+/// Of the [`DATA_SETS`], by the name at this UDM: the `ChangeItem`s, or the whole data.
+type BySet<T> = BTreeMap<String, T>;
+
+/// This UDM's subscription at the UDR for one SUPI's provisioned data.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UdrLeg {
@@ -122,6 +141,10 @@ struct UdrLeg {
     /// The expiry last confirmed by the UDR (TS 29.504 §5.2.2.6.2), if any.
     #[serde(default)]
     expiry: Option<String>,
+    /// The resources it monitors; empty for a leg from before #2783, which monitors
+    /// am-data only until its refresh.
+    #[serde(default)]
+    monitored: Vec<String>,
 }
 
 /// SUPI -> its UDR leg. Bounded by the SUPIs with an SDM subscription, which the
@@ -146,16 +169,45 @@ pub const MAX_QUEUED_PER_SUPI: usize = 32;
 /// One accepted notification waiting for delivery.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Queued {
-    /// Its am-data `ChangeItem`s.
-    changes: Vec<Value>,
+    /// What it changes.
+    #[serde(deserialize_with = "saved_changes")]
+    changes: BySet<Vec<Value>>,
     /// The SDM subscriptions still to be told (#1836): `None` until the first try,
-    /// which takes every am-data subscription of the SUPI; then the ones whose try
+    /// which takes every subscription of the SUPI to provisioned data; then the ones whose try
     /// is to be repeated. One that answered is never told again.
     #[serde(default)]
     pending: Option<BTreeSet<String>>,
 }
 
-/// SUPI -> the accepted am-data changes waiting for delivery, oldest first. An entry
+/// The `changes` of a [`Queued`]; those of a state file from before #2783 are to am-data.
+fn saved_changes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BySet<Vec<Value>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        AmData(Vec<Value>),
+        BySet(BySet<Vec<Value>>),
+    }
+    Ok(match Saved::deserialize(d)? {
+        Saved::AmData(changes) => BySet::from([("am-data".to_string(), changes)]),
+        Saved::BySet(changes) => changes,
+    })
+}
+
+/// The `docs` of a [`Told`]; in a state file from before #2783 it is `doc`, the am-data.
+fn saved_docs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BySet<Value>, D::Error> {
+    let saved = Option::<BySet<Value>>::deserialize(d)?.unwrap_or_default();
+    let known = |set: &String| DATA_SETS.iter().any(|(ours, _)| ours == set);
+    if saved.keys().all(known) {
+        return Ok(saved);
+    }
+    let am_data = saved.into_iter().collect();
+    Ok(BySet::from([(
+        "am-data".to_string(),
+        Value::Object(am_data),
+    )]))
+}
+
+/// SUPI -> the accepted changes waiting for delivery, oldest first. An entry
 /// exists exactly while that SUPI's worker runs ([`enqueue_locked`]), so the map is
 /// bounded by the SUPIs with a leg ([`LEGS`]: only a leg's token is accepted), and
 /// each queue by the one in delivery plus [`MAX_QUEUED_PER_SUPI`] waiting (plus one
@@ -164,15 +216,16 @@ struct Queued {
 /// Test lock: `crate::test_support::CONTEXT_GUARD`.
 static QUEUES: Mutex<Option<HashMap<String, VecDeque<Queued>>>> = Mutex::new(None);
 
-/// The am-data of one SUPI as the UDR last told it (#1836): read after the leg is
+/// The [`DATA_SETS`] of one SUPI as the UDR last told them (#1836): read after the leg is
 /// made, then advanced by every accepted change. It is what a re-made leg diffs the
-/// am-data read then against, so a change the UDR made while the old leg was gone
-/// still reaches the AMF.
+/// data read then against, so a change the UDR made while the old leg was gone
+/// still reaches the consumer.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Told {
-    /// `None` until read, and after a change it cannot follow (then the next read
-    /// takes its place, telling nothing).
-    doc: Option<Value>,
+    /// A data set is missing until read, and after a change it cannot follow (then the
+    /// next read takes its place, telling nothing).
+    #[serde(default, alias = "doc", deserialize_with = "saved_docs")]
+    docs: BySet<Value>,
     /// Bumped on every accepted change, so a read that a change overtook is retaken.
     #[serde(default)]
     seq: u64,
@@ -666,15 +719,38 @@ pub fn data_change_path(supi: &str, token: &str) -> String {
     format!("/nudm-callback/v1/{supi}/{UDR_DATA_CHANGE_SEGMENT}/{token}")
 }
 
-/// Whether `sub` monitors its UE's am-data.
-fn monitors_am_data(sub: &UdmSdmSubscription) -> bool {
-    sub.monitored_resource_uris
-        .iter()
-        .any(|u| u.trim_end_matches('/').ends_with("/am-data"))
+/// The data set of `supi` that the monitored `uri` names, and the query of the URI.
+fn data_set_of<'a>(supi: &str, uri: &'a str) -> Option<(&'a str, &'a str)> {
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let (parent, data_set) = path.trim_end_matches('/').rsplit_once('/')?;
+    let (_, ue) = parent.rsplit_once('/')?;
+    (nextgcore_sbi::uri_encode::decode_query_value(ue) == supi).then_some((data_set, query))
 }
 
-/// The SDM subscriptions of `supi` that monitor its am-data.
-fn am_data_subscriptions(supi: &str) -> Vec<UdmSdmSubscription> {
+/// Whether a change of `data_set` is found by this leg. The `nssai` is part of am-data.
+fn is_provisioned(data_set: &str) -> bool {
+    data_set == "nssai" || DATA_SETS.iter().any(|(ours, _)| *ours == data_set)
+}
+
+/// Whether a subscription of `supi` to `uri` can be served (#2783): a change of the data
+/// set is found here or by `crate::notify`.
+pub(crate) fn can_monitor(supi: &str, uri: &str) -> bool {
+    data_set_of(supi, uri).is_some_and(|(data_set, _)| {
+        is_provisioned(data_set)
+            || ["ue-context-in-amf-data", "ue-context-in-smf-data"].contains(&data_set)
+    })
+}
+
+/// Whether `sub` monitors provisioned data of its UE.
+fn monitors_provisioned_data(sub: &UdmSdmSubscription) -> bool {
+    sub.monitored_resource_uris
+        .iter()
+        .filter_map(|uri| data_set_of(&sub.supi, uri))
+        .any(|(data_set, _)| is_provisioned(data_set))
+}
+
+/// The SDM subscriptions of `supi` that monitor its provisioned data.
+fn provisioned_data_subscriptions(supi: &str) -> Vec<UdmSdmSubscription> {
     let ctx = udm_self();
     let Ok(context) = ctx.read() else {
         return Vec::new();
@@ -682,13 +758,22 @@ fn am_data_subscriptions(supi: &str) -> Vec<UdmSdmSubscription> {
     context
         .sdm_subscriptions_for_supi(supi)
         .into_iter()
-        .filter(monitors_am_data)
+        .filter(monitors_provisioned_data)
         .collect()
 }
 
-/// The UDR resource this UDM's leg monitors (TS 29.505).
-pub fn udr_am_data_path(supi: &str) -> String {
-    format!("/nudr-dr/v2/subscription-data/{supi}/provisioned-data/am-data")
+/// The UDR resource of `data_set`, by its name there (TS 29.505 §5.2.1). The user consent
+/// is no child of `provisioned-data` (§5.2.51.2).
+pub(crate) fn udr_data_path(supi: &str, data_set: &str) -> String {
+    match data_set {
+        "uc-data" => format!("/nudr-dr/v2/subscription-data/{supi}/uc-data"),
+        _ => format!("/nudr-dr/v2/subscription-data/{supi}/provisioned-data/{data_set}"),
+    }
+}
+
+/// The UDR resources this UDM's leg for `supi` monitors.
+fn leg_resources(supi: &str) -> Vec<String> {
+    DATA_SETS.map(|(_, udr)| udr_data_path(supi, udr)).to_vec()
 }
 
 /// The leg lifetime this UDM suggests and refreshes, in seconds: three refresh
@@ -717,7 +802,7 @@ fn suggested_expiry() -> String {
 pub(crate) fn leg_body(base: &str, supi: &str, token: &str) -> Value {
     json!({
         "callbackReference": format!("{base}{}", data_change_path(supi, token)),
-        "monitoredResourceUris": [udr_am_data_path(supi)],
+        "monitoredResourceUris": leg_resources(supi),
         "expiry": suggested_expiry(),
     })
 }
@@ -785,6 +870,7 @@ async fn udr_subscribe(base: &str, supi: &str) -> Result<UdrLeg, String> {
             .unwrap_or_default()
             .to_string(),
         expiry,
+        monitored: leg_resources(supi),
     })
 }
 
@@ -792,12 +878,12 @@ async fn udr_subscribe(base: &str, supi: &str) -> Result<UdrLeg, String> {
 async fn udr_unsubscribe(supi: &str, leg: &UdrLeg) {
     match udr_call(SbiRequest::delete(&leg.subscription_path)).await {
         Ok(resp) => log::info!(
-            "[{supi}] UDR am-data subscription {} deleted: status={}",
+            "[{supi}] UDR data subscription {} deleted: status={}",
             leg.subscription_path,
             resp.status
         ),
         Err(e) => log::warn!(
-            "[{supi}] UDR am-data subscription {} not deleted: {e}",
+            "[{supi}] UDR data subscription {} not deleted: {e}",
             leg.subscription_path
         ),
     }
@@ -839,7 +925,7 @@ fn spawn_reconcile_attempt(supi: String, attempt: u32, generation: u64) {
         let next = attempt + 1;
         if next >= MAX_RECONCILE_ATTEMPTS {
             log::error!(
-                "[{supi}] UDR am-data subscription not made after {next} attempts; tried \
+                "[{supi}] UDR data subscription not made after {next} attempts; tried \
                  again at the next leg refresh"
             );
             return;
@@ -860,7 +946,7 @@ pub async fn wait_idle() {
 }
 
 /// Make `supi`'s leg exist exactly while an SDM subscription of `supi` monitors its
-/// am-data and this UDM has a callback address to give. `true` when the leg is
+/// provisioned data and this UDM has a callback address to give. `true` when the leg is
 /// wanted and the UDR subscribe failed, so it is worth retrying.
 ///
 /// `generation` is the state the reconcile was spawned for ([`spawn_reconcile`]).
@@ -877,12 +963,12 @@ pub async fn reconcile(supi: &str, generation: u64) -> bool {
     let mut retry = false;
     {
         let _serial = lock.lock().await;
-        let want = !am_data_subscriptions(supi).is_empty();
+        let want = !provisioned_data_subscriptions(supi).is_empty();
         match (want, leg(supi), crate::ee_amf::notify_base()) {
             (true, None, Some(base)) => match udr_subscribe(&base, supi).await {
                 Ok(new_leg) => {
                     log::info!(
-                        "[{supi}] subscribed at the UDR for am-data changes: {}",
+                        "[{supi}] subscribed at the UDR for data changes: {}",
                         new_leg.subscription_path
                     );
                     let kept = {
@@ -910,12 +996,12 @@ pub async fn reconcile(supi: &str, generation: u64) -> bool {
                 }
                 // The SDM subscription stands; the leg is retried with backoff.
                 Err(e) => {
-                    log::warn!("[{supi}] UDR am-data subscription not made: {e}; retried");
+                    log::warn!("[{supi}] UDR data subscription not made: {e}; retried");
                     retry = true;
                 }
             },
             (true, None, None) => log::warn!(
-                "[{supi}] no advertised SBI address: am-data changes are not subscribed at the UDR"
+                "[{supi}] no advertised SBI address: data changes are not subscribed at the UDR"
             ),
             (false, Some(old), _) => {
                 let kept = {
@@ -981,13 +1067,22 @@ fn unpointer_token(token: &str) -> String {
     token.replace("~1", "/").replace("~0", "~")
 }
 
-/// The `ChangeItem`s (TS 29.571 §5.2.4.8) that take am-data `old` to `new`, one per
+/// The `ChangeItem`s (TS 29.571 §5.2.4.8) that take a data set from `old` to `new`, one per
 /// top-level member that differs, as the UDR words them (udrd
-/// `data_store::am_data_changes`; a test keeps the two equal): `ADD` a member `old`
+/// `data_store::provisioned_data_changes`; a test keeps the two equal): `ADD` a member `old`
 /// lacks, `REMOVE` one `new` lacks, `REPLACE` one whose value changed, the value
-/// carried whole (TS 29.503 §5.2.2.5.2) and `origValue` on `REPLACE` and `REMOVE`.
+/// carried whole (TS 29.503 §5.2.2.5.2) and `origValue` on `REPLACE` and `REMOVE`. A data
+/// set that is an array, as sm-data is, is replaced whole.
 /// No change names or carries a key-material member.
-pub(crate) fn am_data_diff(old: &Value, new: &Value) -> Vec<Value> {
+pub(crate) fn data_set_diff(old: &Value, new: &Value) -> Vec<Value> {
+    if old.is_array() || new.is_array() {
+        let (old, new) = (without_key_material(old), without_key_material(new));
+        return if old == new {
+            Vec::new()
+        } else {
+            vec![json!({"op": "REPLACE", "path": "", "newValue": new, "origValue": old})]
+        };
+    }
     let empty = serde_json::Map::new();
     let old = old.as_object().unwrap_or(&empty);
     let new = new.as_object().unwrap_or(&empty);
@@ -1047,24 +1142,36 @@ fn apply_changes(doc: &Value, changes: &[Value]) -> Option<Value> {
     Some(doc)
 }
 
-/// `supi`'s am-data as the UDR serves it now, or `None` when it cannot be read.
-async fn read_am_data(supi: &str) -> Option<Value> {
-    let resp = udr_call(SbiRequest::get(udr_am_data_path(supi)))
-        .await
-        .map_err(|e| log::warn!("[{supi}] am-data not read from the UDR: {e}"))
-        .ok()?;
-    if resp.status != 200 {
-        log::warn!(
-            "[{supi}] am-data read from the UDR answered {}",
-            resp.status
-        );
-        return None;
+/// `supi`'s [`DATA_SETS`] as the UDR serves them now, without one that it does not have
+/// (404), or `None` when one cannot be read.
+async fn read_data_sets(supi: &str) -> Option<BySet<Value>> {
+    let mut read = BySet::new();
+    for (ours, udr) in DATA_SETS {
+        let resp = udr_call(SbiRequest::get(udr_data_path(supi, udr)))
+            .await
+            .map_err(|e| log::warn!("[{supi}] {ours} not read from the UDR: {e}"))
+            .ok()?;
+        match resp.status {
+            200 => {
+                let data = json_body(&resp).filter(|v| v.is_object() || v.is_array())?;
+                read.insert(ours.to_string(), data);
+            }
+            // No consent is a state that is told: the first one given is a change.
+            404 if ours == "uc-data" => {
+                read.insert(ours.to_string(), json!({}));
+            }
+            404 => {}
+            status => {
+                log::warn!("[{supi}] {ours} read from the UDR answered {status}");
+                return None;
+            }
+        }
     }
-    json_body(&resp).filter(Value::is_object)
+    Some(read)
 }
 
-/// Re-derive what the AMF missed (#1836): read `supi`'s am-data and queue the
-/// difference from its [`Told`] am-data, which then becomes the read. Run after a
+/// Re-derive what the consumers missed (#1836): read `supi`'s data and queue the
+/// difference from its [`Told`] data, which then becomes the read. Run after a
 /// leg is made: the UDR measures a new leg's changes from the am-data as it is at
 /// the subscribe, so a change made while there was no leg (it expired, the UDR
 /// dropped it, the UDM was down) is told by nothing else. The first leg of a SUPI
@@ -1078,7 +1185,7 @@ async fn resync(supi: &str, generation: u64) {
         let Some(before) = told(supi) else {
             return;
         };
-        let Some(fresh) = read_am_data(supi).await else {
+        let Some(fresh) = read_data_sets(supi).await else {
             return;
         };
         let held = STATE_LOCK.lock().await;
@@ -1092,26 +1199,26 @@ async fn resync(supi: &str, generation: u64) {
             // A change was accepted while reading: the read may be older than it.
             continue;
         }
-        let changes = now
-            .doc
-            .as_ref()
-            .map(|old| am_data_diff(old, &fresh))
-            .unwrap_or_default();
+        let changes: BySet<Vec<Value>> = fresh
+            .iter()
+            .filter_map(|(set, new)| Some((set.clone(), data_set_diff(now.docs.get(set)?, new))))
+            .filter(|(_, changes)| !changes.is_empty())
+            .collect();
         let saved_queue = lock(&QUEUES).as_ref().and_then(|m| m.get(supi).cloned());
         let started = if changes.is_empty() {
             false
         } else {
             log::info!(
-                "[{supi}] {} am-data changes made while there was no UDR leg: told",
-                changes.len()
+                "[{supi}] {} data changes made while there was no UDR leg: told",
+                changes.values().map(Vec::len).sum::<usize>()
             );
             enqueue_locked(supi, changes, true).unwrap_or(false)
         };
-        now.doc = Some(fresh);
+        now.docs = fresh;
         now.resync = false;
         set_told(supi, Some(now));
         if let Err(e) = persist_locked(&held, &[Rec::Queue(supi), Rec::Told(supi)]).await {
-            log::error!("[{supi}] re-derived am-data changes not written: {e}");
+            log::error!("[{supi}] re-derived data changes not written: {e}");
             // Undo: the resync stays due, and nothing unwritten is delivered.
             set_told(
                 supi,
@@ -1178,6 +1285,11 @@ async fn refresh_leg(supi: &str, held_leg: UdrLeg) -> Refreshed {
     {
         items.push(json!({"op": "replace", "path": "/callbackReference", "value": cb}));
     }
+    if held_leg.monitored != leg_resources(supi) {
+        items.push(json!({
+            "op": "replace", "path": "/monitoredResourceUris", "value": leg_resources(supi)
+        }));
+    }
     let request = match SbiRequest::patch(&held_leg.subscription_path).with_json_body(&items) {
         Ok(r) => r,
         Err(_) => return Refreshed::Failed,
@@ -1195,6 +1307,7 @@ async fn refresh_leg(supi: &str, held_leg: UdrLeg) -> Refreshed {
                 .unwrap_or(expiry);
             let mut l = held_leg;
             l.expiry = Some(confirmed);
+            l.monitored = leg_resources(supi);
             if let Some(cb) = callback {
                 l.callback_reference = cb;
             }
@@ -1206,7 +1319,7 @@ async fn refresh_leg(supi: &str, held_leg: UdrLeg) -> Refreshed {
         }
         Ok(resp) if resp.status == 404 => {
             log::warn!(
-                "[{supi}] UDR am-data subscription {} is gone at the UDR: made again",
+                "[{supi}] UDR data subscription {} is gone at the UDR: made again",
                 held_leg.subscription_path
             );
             set_leg(supi, None);
@@ -1265,7 +1378,7 @@ pub async fn refresh_legs() -> Vec<(String, Refreshed)> {
             .map(|c| c.sdm_subscriptions_all())
             .unwrap_or_default()
             .into_iter()
-            .filter(monitors_am_data)
+            .filter(monitors_provisioned_data)
             .map(|s| s.supi)
             .collect()
     };
@@ -1296,16 +1409,15 @@ pub fn spawn_leg_refresh() {
 // The notification
 // ---------------------------------------------------------------------------
 
-/// The am-data `ChangeItem`s of a `DataChangeNotify` (TS 29.505 §5.4.2.6) for
-/// `supi`, or why it is malformed. Items naming another resource are skipped: the
-/// leg monitors am-data only.
-pub(crate) fn am_data_changes(supi: &str, notify: &Value) -> Result<Vec<Value>, String> {
+/// The `ChangeItem`s of a `DataChangeNotify` (TS 29.505 §5.4.2.6) for `supi`, by data set,
+/// or why it is malformed. Items naming another resource are skipped: the leg monitors
+/// the [`DATA_SETS`] only.
+fn provisioned_data_changes(supi: &str, notify: &Value) -> Result<BySet<Vec<Value>>, String> {
     let items = notify
         .get("notifyItems")
         .and_then(Value::as_array)
         .ok_or("DataChangeNotify needs notifyItems")?;
-    let ours = udr_am_data_path(supi);
-    let mut changes = Vec::new();
+    let mut changes = BySet::<Vec<Value>>::new();
     for item in items {
         let resource = item
             .get("resourceId")
@@ -1314,28 +1426,117 @@ pub(crate) fn am_data_changes(supi: &str, notify: &Value) -> Result<Vec<Value>, 
         let path = resource.split_once("://").map_or(resource, |(_, rest)| {
             rest.find('/').map_or("/", |i| &rest[i..])
         });
-        if path.trim_end_matches('/') != ours {
+        let Some((ours, _)) = DATA_SETS
+            .iter()
+            .find(|(_, udr)| path.trim_end_matches('/') == udr_data_path(supi, udr))
+        else {
             continue;
-        }
+        };
         let item_changes = item
             .get("changes")
             .and_then(Value::as_array)
             .ok_or("NotifyItem needs changes")?;
-        changes.extend(item_changes.iter().cloned());
+        if !item_changes.is_empty() {
+            let of_set = changes.entry(ours.to_string()).or_default();
+            of_set.extend(item_changes.iter().cloned());
+        }
     }
     Ok(changes)
 }
 
-/// The `ModificationNotification` (TS 29.503 §6.1.6.2.21) telling SDM subscription
-/// `subscription_id` of `changes` to `supi`'s am-data.
-pub fn modification_notification(supi: &str, subscription_id: &str, changes: &[Value]) -> Value {
-    json!({
-        "notifyItems": [{
-            "resourceId": format!("/nudm-sdm/v2/{supi}/am-data"),
+/// The changes to the `nssai` resource among those to am-data, of which it is a member.
+fn nssai_changes(am_data: &[Value]) -> Vec<Value> {
+    let of_nssai = am_data.iter().filter(|change| change["path"] == "/nssai");
+    of_nssai
+        .map(|change| {
+            let mut change = change.clone();
+            change["path"] = "".into();
+            change
+        })
+        .collect()
+}
+
+/// The changes to the part of sm-data that the `query` of a monitored URI asks for: only
+/// what differs in it. A change that does not carry the data whole is told as it is.
+fn sm_data_changes(sm_data: &[Value], query: &str) -> Vec<Value> {
+    let Ok(filter) = crate::sm_data::SmDataFilter::of_uri_query(query) else {
+        return sm_data.to_vec();
+    };
+    let asked = |change: &Value| {
+        let (Some(old), Some(new)) = (change.get("origValue"), change.get("newValue")) else {
+            return Some(change.clone());
+        };
+        if change["path"] != "" {
+            return Some(change.clone());
+        }
+        let (old, new) = (filter.apply(old), filter.apply(new));
+        let mut change = change.clone();
+        (old != new).then(|| {
+            change["origValue"] = old;
+            change["newValue"] = new;
+            change
+        })
+    };
+    sm_data.iter().filter_map(asked).collect()
+}
+
+/// The changes to uc-data for the `uc-purpose` in the `query` of a monitored URI: only
+/// what differs for it. Without the parameter, all of them.
+fn uc_data_changes(uc_data: &[Value], query: &str) -> Vec<Value> {
+    let purpose = query.split('&').find_map(|p| p.strip_prefix("uc-purpose="));
+    let Some(purpose) = purpose.map(nextgcore_sbi::uri_encode::decode_query_value) else {
+        return uc_data.to_vec();
+    };
+    let asked = |change: &Value| {
+        let of = |value: &str| change.get(value)?.get(&purpose).cloned();
+        let (old, new) = (of("origValue"), of("newValue"));
+        let op = match (&old, &new) {
+            (None, Some(_)) => "ADD",
+            (Some(_), None) => "REMOVE",
+            _ if old == new => return None,
+            _ => "REPLACE",
+        };
+        let mut change = json!({"op": op, "path": change["path"]});
+        for (name, value) in [("origValue", old), ("newValue", new)] {
+            if let Some(value) = value {
+                change[name] = json!({ &purpose: value });
+            }
+        }
+        Some(change)
+    };
+    uc_data.iter().filter_map(asked).collect()
+}
+
+/// The `NotifyItem`s (TS 29.571) that tell `sub` of what `changes` in the data it monitors.
+fn notify_items(sub: &UdmSdmSubscription, changes: &BySet<Vec<Value>>) -> Vec<Value> {
+    let supi = &sub.supi;
+    let of = |set: &str| changes.get(set).map(Vec::as_slice).unwrap_or_default();
+    let mut items = Vec::new();
+    for uri in &sub.monitored_resource_uris {
+        let Some((data_set, query)) = data_set_of(supi, uri) else {
+            continue;
+        };
+        let changes = match data_set {
+            "nssai" => nssai_changes(of("am-data")),
+            "sm-data" => sm_data_changes(of("sm-data"), query),
+            "uc-data" => uc_data_changes(of("uc-data"), query),
+            _ => of(data_set).to_vec(),
+        };
+        let item = json!({
+            "resourceId": format!("/nudm-sdm/v2/{supi}/{data_set}"),
             "changes": changes,
-        }],
-        "subscriptionId": subscription_id,
-    })
+        });
+        if !changes.is_empty() && !items.contains(&item) {
+            items.push(item);
+        }
+    }
+    items
+}
+
+/// The `ModificationNotification` (TS 29.503 §6.1.6.2.21) telling SDM subscription
+/// `subscription_id` of `items`.
+fn modification_notification(subscription_id: &str, items: Vec<Value>) -> Value {
+    json!({ "notifyItems": items, "subscriptionId": subscription_id })
 }
 
 // ---------------------------------------------------------------------------
@@ -1543,13 +1744,17 @@ enum Delivery {
     Retry,
 }
 
-/// Tell `sub` of `changes`.
-async fn deliver(supi: &str, sub: &UdmSdmSubscription, changes: &[Value]) -> Delivery {
+/// Tell `sub` of `changes`, if they are in the data it monitors.
+async fn deliver(supi: &str, sub: &UdmSdmSubscription, changes: &BySet<Vec<Value>>) -> Delivery {
+    let items = notify_items(sub, changes);
+    if items.is_empty() {
+        return Delivery::Done;
+    }
     let Some(callback) = sub.callback_reference.as_deref() else {
         return Delivery::Done;
     };
     let target = nextgcore_sbi::log_redact::redact_last_segment(callback);
-    let body = modification_notification(supi, &sub.id, changes);
+    let body = modification_notification(&sub.id, items);
     let sent = tokio::time::timeout(
         CALL_TIMEOUT,
         crate::sbi_path::udm_sbi_send_callback_notification(callback, &body),
@@ -1557,10 +1762,7 @@ async fn deliver(supi: &str, sub: &UdmSdmSubscription, changes: &[Value]) -> Del
     .await;
     match sent {
         Ok(Ok(resp)) if (200..300).contains(&resp.status) => {
-            log::info!(
-                "[{supi}] am-data change notified to {target}: {}",
-                resp.status
-            );
+            log::info!("[{supi}] data change notified to {target}: {}", resp.status);
             Delivery::Done
         }
         Ok(Ok(resp)) if resp.status == 404 => {
@@ -1583,31 +1785,31 @@ async fn deliver(supi: &str, sub: &UdmSdmSubscription, changes: &[Value]) -> Del
         }
         Ok(Ok(resp)) if matches!(resp.status, 408 | 429) || resp.status >= 500 => {
             log::warn!(
-                "[{supi}] {target} answered {} to the am-data change; resent",
+                "[{supi}] {target} answered {} to the data change; resent",
                 resp.status
             );
             Delivery::Retry
         }
         Ok(Ok(resp)) => {
             log::warn!(
-                "[{supi}] {target} refused the am-data change ({}); not resent",
+                "[{supi}] {target} refused the data change ({}); not resent",
                 resp.status
             );
             Delivery::Done
         }
         Ok(Err(e)) => {
-            log::warn!("[{supi}] am-data change not delivered: {e}; resent");
+            log::warn!("[{supi}] data change not delivered: {e}; resent");
             Delivery::Retry
         }
         Err(_) => {
-            log::warn!("[{supi}] am-data change to {target} timed out; resent");
+            log::warn!("[{supi}] data change to {target} timed out; resent");
             Delivery::Retry
         }
     }
 }
 
 /// `POST /nudm-callback/v1/{supi}/udr-data-change/{token}`: the UDR's
-/// `DataChangeNotify` for `supi`'s am-data. Answered 204 once the change is queued
+/// `DataChangeNotify` for `supi`'s provisioned data. Answered 204 once the change is queued
 /// and written; 503 when the queue is full or the write failed (nothing is then
 /// kept, and the UDR resends it).
 pub async fn handle_udr_data_change(supi: &str, token: &str, request: &SbiRequest) -> SbiResponse {
@@ -1633,7 +1835,7 @@ pub async fn handle_udr_data_change(supi: &str, token: &str, request: &SbiReques
             )
         }
     };
-    let changes = match am_data_changes(supi, &notify) {
+    let changes = match provisioned_data_changes(supi, &notify) {
         Ok(c) => c,
         Err(e) => return nextgcore_sbi::server::send_bad_request(&e, Some("INVALID_MSG_FORMAT")),
     };
@@ -1656,22 +1858,30 @@ pub async fn handle_udr_data_change(supi: &str, token: &str, request: &SbiReques
         Ok(started) => started,
         Err(()) => {
             log::warn!(
-                "[{supi}] {MAX_QUEUED_PER_SUPI} am-data changes already wait for delivery: \
+                "[{supi}] {MAX_QUEUED_PER_SUPI} data changes already wait for delivery: \
                  503, the UDR resends this one"
             );
-            return unavailable("too many am-data changes waiting for delivery");
+            return unavailable("too many data changes waiting for delivery");
         }
     };
     let mut t = saved_told.clone().unwrap_or_default();
     t.seq += 1;
-    t.doc = t.doc.as_ref().and_then(|doc| apply_changes(doc, &changes));
-    if t.doc.is_none() {
-        t.resync = true;
+    for (set, changes) in &changes {
+        let followed = t.docs.get(set).and_then(|doc| apply_changes(doc, changes));
+        match followed {
+            Some(doc) => {
+                t.docs.insert(set.clone(), doc);
+            }
+            None => {
+                t.docs.remove(set);
+                t.resync = true;
+            }
+        }
     }
     set_told(supi, Some(t));
     if let Err(e) = persist_locked(&held, &[Rec::Queue(supi), Rec::Told(supi)]).await {
         // Nothing kept: the UDR keeps its baseline and resends.
-        log::error!("[{supi}] am-data change not written to the state file: {e}; 503");
+        log::error!("[{supi}] data change not written to the state file: {e}; 503");
         restore_queue(supi, saved_queue);
         set_told(supi, saved_told);
         return unavailable("the change could not be stored");
@@ -1698,7 +1908,7 @@ fn restore_queue(supi: &str, saved: Option<VecDeque<Queued>>) {
 /// worker ([`spawn_worker`]) once the change is written. `Err` when the queue is
 /// full ([`MAX_QUEUED_PER_SUPI`]); `over_cap` lets one re-derived change in past
 /// the bound ([`resync`]). The caller holds [`STATE_LOCK`].
-fn enqueue_locked(supi: &str, changes: Vec<Value>, over_cap: bool) -> Result<bool, ()> {
+fn enqueue_locked(supi: &str, changes: BySet<Vec<Value>>, over_cap: bool) -> Result<bool, ()> {
     let mut map = lock(&QUEUES);
     let map = map.get_or_insert_with(HashMap::new);
     let entry = Queued {
@@ -1767,7 +1977,7 @@ async fn drain(supi: &str, generation: u64) {
         let Some(head) = head else {
             return;
         };
-        let subs = am_data_subscriptions(supi);
+        let subs = provisioned_data_subscriptions(supi);
         if subs.is_empty() {
             // Its subscriptions went without an unsubscribe (the UE was removed).
             spawn_reconcile(supi);
@@ -1803,7 +2013,7 @@ async fn drain(supi: &str, generation: u64) {
                     // its consumer, so the change is resent to it. Before, it
                     // counted as answered, and the change could be dropped.
                     Err(e) => {
-                        log::warn!("[{supi}] am-data delivery task ended without an answer: {e}");
+                        log::warn!("[{supi}] data delivery task ended without an answer: {e}");
                         again.extend(task_sub.get(&e.id()).cloned());
                     }
                 }
@@ -1815,7 +2025,7 @@ async fn drain(supi: &str, generation: u64) {
             && started.elapsed() >= retry_window();
         if give_up {
             log::error!(
-                "[{supi}] am-data change not delivered to {} SDM subscription(s) in {} s \
+                "[{supi}] data change not delivered to {} SDM subscription(s) in {} s \
                  ({} tries): given up",
                 again.len(),
                 retry_window().as_secs(),
@@ -1838,7 +2048,7 @@ async fn drain(supi: &str, generation: u64) {
             }
         }
         if let Err(e) = persist_locked(&held, &[Rec::Queue(supi)]).await {
-            log::error!("[{supi}] am-data delivery progress not written: {e}");
+            log::error!("[{supi}] data delivery progress not written: {e}");
         }
         drop(held);
         if again.is_empty() || give_up {
@@ -2035,9 +2245,19 @@ mod tests {
             .to_string()
     }
 
+    /// One change, to am-data.
+    fn am_data(change: Value) -> BySet<Vec<Value>> {
+        BySet::from([("am-data".to_string(), vec![change])])
+    }
+
     /// The UDR's DataChangeNotify for `supi`'s am-data going from `old` to `new`,
     /// built by udrd's REAL builders.
     fn udr_notify(supi: &str, callback: &str, old: &Value, new: &Value) -> Value {
+        udr_notify_of(supi, callback, &[("am-data", old, new)])
+    }
+
+    /// The UDR's DataChangeNotify for the data sets `changed`: name, old and new data.
+    fn udr_notify_of(supi: &str, callback: &str, changed: &[(&str, &Value, &Value)]) -> Value {
         use nextgcore_udrd::data_store as udr;
         let sub = udr::StoredSub {
             id: "77".to_string(),
@@ -2046,12 +2266,21 @@ mod tests {
             body: json!({ "callbackReference": callback }),
             owner: None,
         };
-        udr::data_change_notify(
-            &sub,
-            supi,
-            &udr::am_data_path(supi),
-            udr::am_data_changes(old, new),
-        )
+        let changed = changed.iter().map(|(set, old, new)| {
+            let changes = udr::provisioned_data_changes(old, new);
+            (udr::provisioned_data_path(supi, set), changes)
+        });
+        udr::data_change_notify(&sub, supi, changed.collect())
+    }
+
+    /// The Nudm_SDM_Notification of `changes` to `supi`'s am-data.
+    fn am_data_notification(supi: &str, subscription_id: &str, changes: &[Value]) -> Value {
+        json!({
+            "notifyItems": [
+                {"resourceId": format!("/nudm-sdm/v2/{supi}/am-data"), "changes": changes}
+            ],
+            "subscriptionId": subscription_id,
+        })
     }
 
     async fn post(uri: &str, body: &Value) -> u16 {
@@ -2156,13 +2385,12 @@ mod tests {
         assert_eq!(path, "/nudr-dr/v2/subscription-data/subs-to-notify");
         assert_eq!(
             body["monitoredResourceUris"],
-            json!([format!(
-                "/nudr-dr/v2/subscription-data/{supi}/provisioned-data/am-data"
-            )])
+            json!(nextgcore_udrd::data_store::WATCHED_DATA_SETS
+                .map(|set| nextgcore_udrd::data_store::provisioned_data_path(supi, set)))
         );
         assert!(
             body.get("ueId").is_none(),
-            "am-data only, not every change of the UE"
+            "the provisioned data only, not every change of the UE"
         );
         let token = leg_token(supi).expect("leg");
         let udm_callback = format!("{udm_base}{}", data_change_path(supi, &token));
@@ -2256,7 +2484,7 @@ mod tests {
         assert_eq!(sent.len(), 1, "a refusal is not resent: {sent:?}");
         assert_eq!(
             sent[0].1,
-            modification_notification(
+            am_data_notification(
                 supi,
                 &refusing_id,
                 &[json!({"op": "REPLACE", "path": "/gpsis",
@@ -2488,10 +2716,10 @@ mod tests {
         clear_legs();
     }
 
-    /// #1775: only the am-data items of a DataChangeNotify are passed on, with their
-    /// ChangeItems unchanged; a malformed one is refused.
+    /// #1775: only the items of a DataChangeNotify on the data monitored are passed on, with
+    /// their ChangeItems unchanged; a malformed one is refused.
     #[test]
-    fn only_am_data_changes_are_passed_on_1775() {
+    fn only_provisioned_data_changes_are_passed_on_1775() {
         let supi = "imsi-001010000017753";
         let ambr = json!({"op": "REPLACE", "path": "/subscribedUeAmbr", "newValue": {}});
         let notify = json!({
@@ -2504,9 +2732,10 @@ mod tests {
                  "changes": [ambr]},
             ],
         });
-        assert_eq!(am_data_changes(supi, &notify), Ok(vec![ambr]));
-        assert!(am_data_changes(supi, &json!({})).is_err());
-        assert!(am_data_changes(supi, &json!({"notifyItems": [{"changes": []}]})).is_err());
+        assert_eq!(provisioned_data_changes(supi, &notify), Ok(am_data(ambr)));
+        assert!(provisioned_data_changes(supi, &json!({})).is_err());
+        let unnamed = json!({"notifyItems": [{"changes": []}]});
+        assert!(provisioned_data_changes(supi, &unnamed).is_err());
     }
 
     // -----------------------------------------------------------------------
@@ -2988,10 +3217,10 @@ mod tests {
             .collect();
         assert_eq!(
             told,
-            vec![modification_notification(
+            vec![am_data_notification(
                 supi,
                 &sdm_id,
-                &nextgcore_udrd::data_store::am_data_changes(&gpsis(1), &gpsis(2))
+                &nextgcore_udrd::data_store::provisioned_data_changes(&gpsis(1), &gpsis(2))
             )],
             "the change made while it was gone"
         );
@@ -3006,7 +3235,7 @@ mod tests {
     }
 
     /// #1836: the UDM's own diff words a change as the UDR's does (udrd
-    /// `am_data_changes`), and like the UDR's notifier (#1812) it never names or
+    /// `provisioned_data_changes`), and like the UDR's notifier (#1812) it never names or
     /// carries key material; the key-material list is the UDR's. Applying a diff
     /// to the old am-data gives the new.
     #[test]
@@ -3017,16 +3246,16 @@ mod tests {
         );
         let old = json!({"gpsis": ["msisdn-1"], "rfspIndex": 3, "a/b": 1});
         let new = json!({"gpsis": ["msisdn-2"], "mpsPriority": true, "a/b": 2});
-        let ours = am_data_diff(&old, &new);
+        let ours = data_set_diff(&old, &new);
         assert_eq!(
             ours,
-            nextgcore_udrd::data_store::am_data_changes(&old, &new)
+            nextgcore_udrd::data_store::provisioned_data_changes(&old, &new)
         );
         assert_eq!(apply_changes(&old, &ours), Some(new.clone()));
 
         let leaky_old = json!({"x": {"encPermanentKey": "00"}, "encOpcKey": "11"});
         let leaky_new = json!({"x": {"encPermanentKey": "22", "y": 1}, "encOpcKey": "33"});
-        let text = Value::Array(am_data_diff(&leaky_old, &leaky_new)).to_string();
+        let text = Value::Array(data_set_diff(&leaky_old, &leaky_new)).to_string();
         for member in KEY_MATERIAL_MEMBERS {
             assert!(!text.contains(member), "{member} in {text}");
         }
@@ -3287,13 +3516,14 @@ mod tests {
                     token: token.to_string(),
                     callback_reference: String::new(),
                     expiry: None,
+                    monitored: Vec::new(),
                 },
             )]),
             queues: HashMap::from([(
                 supi.to_string(),
                 VecDeque::from([Queued {
-                    changes: vec![json!({"op": "REPLACE", "path": "/gpsis",
-                                         "newValue": ["msisdn-2"]})],
+                    changes: am_data(json!({"op": "REPLACE", "path": "/gpsis",
+                                            "newValue": ["msisdn-2"]})),
                     pending: None,
                 }]),
             )]),
@@ -3404,8 +3634,8 @@ mod tests {
             queues: HashMap::from([(
                 supi.to_string(),
                 VecDeque::from([Queued {
-                    changes: vec![json!({"op": "REPLACE", "path": "/gpsis",
-                                         "newValue": ["msisdn-2"]})],
+                    changes: am_data(json!({"op": "REPLACE", "path": "/gpsis",
+                                            "newValue": ["msisdn-2"]})),
                     pending: None,
                 }]),
             )]),
@@ -3511,13 +3741,14 @@ mod tests {
                     token: token.to_string(),
                     callback_reference: String::new(),
                     expiry: None,
+                    monitored: Vec::new(),
                 },
             )]),
             queues: HashMap::from([(
                 supi.to_string(),
                 VecDeque::from([Queued {
-                    changes: vec![json!({"op": "REPLACE", "path": "/gpsis",
-                                         "newValue": ["msisdn-2"]})],
+                    changes: am_data(json!({"op": "REPLACE", "path": "/gpsis",
+                                            "newValue": ["msisdn-2"]})),
                     pending: None,
                 }]),
             )]),
@@ -3655,6 +3886,29 @@ mod tests {
         if path.ends_with("/am-data") {
             return SbiResponse::ok().with_json_body(&gpsis(1)).unwrap();
         }
+        if path.contains("/provisioned-data/") {
+            return match udr.docs.get(path) {
+                Some(doc) => SbiResponse::ok().with_json_body(doc).unwrap(),
+                None => SbiResponse::with_status(404),
+            };
+        }
+        if path.ends_with("/uc-data") {
+            let consent = udr.docs.get(path).map(|doc| doc[PURPOSES].clone());
+            let of = |purpose: &String| consent.as_ref().and_then(|c| c.get(purpose)).cloned();
+            let asked = match req.http.params.get("uc-purpose") {
+                Some(purpose) => of(purpose).map(|given| json!({ purpose: given })),
+                None => consent,
+            };
+            let not_found = || json!({"status": 404, "cause": "DATA_NOT_FOUND"});
+            return match asked {
+                Some(consent) => SbiResponse::ok()
+                    .with_json_body(&json!({ PURPOSES: consent }))
+                    .unwrap(),
+                None => SbiResponse::with_status(404)
+                    .with_json_body(&not_found())
+                    .unwrap(),
+            };
+        }
         udr.asked += usize::from(method == "GET");
         match method {
             "PUT" => {
@@ -3715,7 +3969,9 @@ mod tests {
 
     async fn purge_amf(base: &str, supi: &str, access: &str) {
         let path = format!("/nudm-uecm/v1/{supi}/registrations/{access}");
-        let (status, _) = on_udm(base, "PATCH", &path, json!({"purgeFlag": true})).await;
+        let guami = json!({"plmnId": {"mcc": "001", "mnc": "01"}, "amfId": "cafe00"});
+        let purge = json!({"guami": guami, "purgeFlag": true});
+        let (status, _) = on_udm(base, "PATCH", &path, purge).await;
         assert_eq!(status, 204);
     }
 
@@ -4047,10 +4303,13 @@ mod tests {
         let after_refusals = held();
 
         let am_data = format!("/nudm-sdm/v2/{supi}/am-data");
-        let sm_data = format!("/nudm-sdm/v2/{supi}/sm-data");
+        let context = format!("/nudm-sdm/v2/{supi}/ue-context-in-amf-data");
         let longer = on_udm(&udm, "PATCH", &own, json!({"expires": at(7_200)})).await;
         let capped = on_udm(&udm, "PATCH", &own, json!({"expires": at(864_000)})).await;
-        let patch = json!({"monitoredResourceUris": [&sm_data]});
+        let unsupported = format!("/nudm-sdm/v2/{supi}/sms-data");
+        let patch = json!({"monitoredResourceUris": [&unsupported]});
+        let none = on_udm(&udm, "PATCH", &own, patch).await;
+        let patch = json!({"monitoredResourceUris": [&unsupported, &context]});
         let other = on_udm(&udm, "PATCH", &own, patch).await;
         wait_idle().await;
         crash().await;
@@ -4073,17 +4332,21 @@ mod tests {
         assert_eq!((longer.0, capped.0, other.0), (200, 200, 200));
         assert_eq!(longer.1["expires"], at(7_200));
         assert_eq!(longer.1["monitoredResourceUris"], json!([am_data]));
-        assert_eq!(other.1["monitoredResourceUris"], json!([sm_data]));
+        assert_eq!(other.1["monitoredResourceUris"], json!([context]));
         let granted = after.0.expect("an expiry") - now;
         assert!((86_400..86_430).contains(&granted), "{granted}");
         assert_eq!(other.1["expires"], capped.1["expires"]);
-        assert_eq!(after.1, [sm_data]);
+        assert_eq!(after.1, [context]);
+        assert_eq!(
+            (none.0, &none.1["cause"]),
+            (501, &json!("UNSUPPORTED_RESOURCE_URI"))
+        );
         assert_eq!(restored, Ok(1));
         let udr = udr.lock().expect("udr");
         assert_eq!(
             (udr.subscribed, udr.unsubscribed),
             (1, 1),
-            "no am-data any more"
+            "no provisioned data any more"
         );
     }
 
@@ -4291,5 +4554,443 @@ mod tests {
         assert_eq!(seen_again, [Some(false), None, Some(false), Some(false)]);
         assert_eq!(replaced, [None, None, Some(true), Some(true)]);
         assert_eq!(not_known, replaced);
+    }
+
+    /// sm-data as udrd serves it, with this session AMBR for `internet` and for `ims` of
+    /// the slice (1, no SD), and an unchanged second slice.
+    fn sm_data(internet: &str, ims: &str) -> Value {
+        let dnn = |ambr: &str| json!({"sessionAmbr": {"uplink": ambr, "downlink": ambr}});
+        json!([
+            {"singleNssai": {"sst": 1},
+             "dnnConfigurations": {"internet": dnn(internet), "ims": dnn(ims)}},
+            {"singleNssai": {"sst": 1, "sd": "00000a"},
+             "dnnConfigurations": {"internet": dnn("9 Mbps")}},
+        ])
+    }
+
+    /// #2783 (TS 23.502 §4.5.2, TS 29.503 §5.2.2.5.2): a changed session AMBR reaches the
+    /// SMF that subscribed to the sm-data of that DNN and slice, with the configuration of
+    /// that DNN, and nobody else. A change of the slice selection data and of the NSSAI
+    /// reaches those who monitor them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_changed_session_ambr_reaches_the_smf_2783() {
+        let (_udr, udr_base, _seen) = stub(201).await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm) = udm_server().await;
+        set_notify_base(Some(udm.clone()));
+        let supi = "imsi-001010000027831";
+        let (_consumer, consumer, seen) = stub(204).await;
+        let whole = "single-nssai=%7B%22sst%22%3A1%7D";
+        let monitored = [
+            ("internet", "sm-data?dnn=internet&sst=1".to_string()),
+            ("ims", "sm-data?dnn=ims&sst=1".to_string()),
+            ("sd", "sm-data?dnn=internet&sst=1&sd=00000A".to_string()),
+            ("slice", format!("sm-data?{whole}")),
+            ("all", "sm-data".to_string()),
+            ("selection", "smf-select-data".to_string()),
+            ("nssai", "nssai".to_string()),
+            ("am", "am-data".to_string()),
+        ];
+        for (name, data) in &monitored {
+            let callback = format!("{consumer}/{name}");
+            id_of(subscribe_as(&udm, supi, name, data, &callback, json!({})).await);
+        }
+        wait_idle().await;
+        let token = leg_token(supi).expect("a leg");
+        let callback = format!("{udm}{}", data_change_path(supi, &token));
+        // Who is told of `changed`, with the resource and the changes.
+        let told = |changed: Vec<(&'static str, Value, Value)>| {
+            let (callback, seen) = (callback.clone(), seen.clone());
+            async move {
+                seen.lock().expect("seen").clear();
+                let changed: Vec<_> = changed.iter().map(|(s, o, n)| (*s, o, n)).collect();
+                let notify = udr_notify_of(supi, &callback, &changed);
+                assert_eq!(post(&callback, &notify).await, 204);
+                wait_idle().await;
+                let mut told = requests(&seen, "POST");
+                told.sort_by(|a, b| a.0.cmp(&b.0));
+                told
+            }
+        };
+        let names = |told: &[(String, Value)]| -> Vec<String> {
+            told.iter().map(|(path, _)| path[1..].to_string()).collect()
+        };
+
+        let (old, new) = (sm_data("1 Mbps", "2 Mbps"), sm_data("5 Mbps", "2 Mbps"));
+        let of_ambr = told(vec![("sm-data", old.clone(), new.clone())]).await;
+        assert_eq!(names(&of_ambr), ["all", "internet", "slice"]);
+        let item = |n: usize| &of_ambr[n].1["notifyItems"][0];
+        assert_eq!(item(0)["changes"][0]["newValue"], new, "the array whole");
+        assert_eq!(
+            item(1)["resourceId"],
+            format!("/nudm-sdm/v2/{supi}/sm-data")
+        );
+        let change = &item(1)["changes"][0];
+        assert_eq!(
+            (&change["op"], &change["path"]),
+            (&json!("REPLACE"), &json!(""))
+        );
+        let configurations =
+            |ambr: &str| json!({"internet": {"sessionAmbr": {"uplink": ambr, "downlink": ambr}}});
+        for (member, ambr) in [("newValue", "5 Mbps"), ("origValue", "1 Mbps")] {
+            let entries = change[member].as_array().expect("entries");
+            assert_eq!(entries.len(), 1, "one slice: {change}");
+            assert_eq!(entries[0]["dnnConfigurations"], configurations(ambr));
+        }
+
+        // The subscription to a DNN that is gone is told of an empty list.
+        let mut without = new.clone();
+        without[0]["dnnConfigurations"]
+            .as_object_mut()
+            .expect("configurations")
+            .remove("ims");
+        let of_ims = told(vec![("sm-data", new, without)]).await;
+        assert_eq!(names(&of_ims), ["all", "ims", "slice"]);
+        let change = &of_ims[1].1["notifyItems"][0]["changes"][0];
+        assert_eq!(change["newValue"], json!([]));
+
+        let selection = |dnn: &str| json!({"subscribedSnssaiInfos": {"1": {"dnnInfos": [dnn]}}});
+        let nssai = |sst: u8| json!({"nssai": {"defaultSingleNssais": [{"sst": sst}]}});
+        let others = told(vec![
+            (
+                "smf-selection-subscription-data",
+                selection("a"),
+                selection("b"),
+            ),
+            ("am-data", nssai(1), nssai(2)),
+        ])
+        .await;
+        assert_eq!(names(&others), ["am", "nssai", "selection"]);
+        let items = others.iter().map(|(_, body)| &body["notifyItems"][0]);
+        let items: Vec<_> = items
+            .map(|i| (i["resourceId"].clone(), i["changes"][0]["path"].clone()))
+            .collect();
+        let want = [
+            ("am-data", "/nssai"),
+            ("nssai", ""),
+            ("smf-select-data", "/subscribedSnssaiInfos"),
+        ];
+        let want =
+            want.map(|(set, path)| (json!(format!("/nudm-sdm/v2/{supi}/{set}")), json!(path)));
+        assert_eq!(items, want);
+        // Only the GPSI: nothing for the NSSAI.
+        let of_gpsi = told(vec![("am-data", gpsis(1), gpsis(2))]).await;
+        assert_eq!(names(&of_gpsi), ["am"]);
+        clear_legs();
+    }
+
+    /// #2783 (TS 29.503 §5.2.2.3.2): 501 when no change of what is asked for is notified;
+    /// of a mixed list the answer has those that are.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_subscription_to_unsupported_data_only_is_501_2783() {
+        let (_udr, udr_base, _seen) = stub(201).await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm) = udm_server().await;
+        set_notify_base(Some(udm.clone()));
+        let supi = "imsi-001010000027832";
+        let uri = |data: &str| format!("/nudm-sdm/v2/{supi}/{data}");
+        let ask = |uris: Value| {
+            let udm = udm.clone();
+            async move {
+                let members = json!({"monitoredResourceUris": uris});
+                subscribe_as(&udm, supi, "smf-a", "x", NOWHERE, members).await
+            }
+        };
+        let count = || {
+            let ctx = udm_self();
+            let context = ctx.read().expect("ctx");
+            context.sdm_subscriptions_for_supi(supi).len()
+        };
+        let other_ue = "/nudm-sdm/v2/imsi-001010000027839/am-data";
+        for refused in [
+            json!([uri("sms-data")]),
+            json!([uri("trace-data"), uri("lcs-mo-data?x=/am-data")]),
+            json!([other_ue]),
+            json!(["am-data"]),
+            json!([""]),
+        ] {
+            let (status, body) = ask(refused.clone()).await;
+            assert_eq!(status, 501, "{refused}");
+            assert_eq!(body["cause"], "UNSUPPORTED_RESOURCE_URI");
+        }
+        assert_eq!(count(), 0, "nothing is held");
+
+        let whole = format!("http://udm:7777{}", uri("sm-data?dnn=internet"));
+        let mixed = json!([uri("sms-data"), &whole, uri("ue-context-in-smf-data")]);
+        let (status, body) = ask(mixed).await;
+        assert_eq!(status, 201);
+        assert_eq!(
+            body["monitoredResourceUris"],
+            json!([whole, uri("ue-context-in-smf-data")])
+        );
+        assert_eq!(count(), 1);
+        wait_idle().await;
+        assert!(leg_token(supi).is_some(), "sm-data alone needs a leg");
+        clear_legs();
+    }
+
+    /// #2786 (TS 29.503 §5.2.2.2.5): the sm-data of the slice and the DNN asked for, 404
+    /// when it is not subscribed and 400 for a slice that is none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn sm_data_is_that_of_the_slice_and_the_dnn_2786() {
+        let (_udr, udr_base, udr) = keeping_udr().await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm) = udm_server().await;
+        let (supi, empty) = ("imsi-001010000027861", "imsi-001010000027862");
+        for (supi, data) in [(supi, sm_data("1 Mbps", "2 Mbps")), (empty, json!([]))] {
+            let path = udr_data_path(supi, "sm-data");
+            udr.lock().expect("udr").docs.insert(path, data);
+        }
+        let get = |supi: &str, query: &str| {
+            let (udm, path) = (udm.clone(), format!("/nudm-sdm/v2/{supi}/sm-data{query}"));
+            async move { on_udm(&udm, "GET", &path, Value::Null).await }
+        };
+        // {"sst":1,"sd":"ffffff"} and {"sst":2}
+        let no_sd = "single-nssai=%7B%22sst%22%3A1%2C%22sd%22%3A%22ffffff%22%7D";
+        let other = "single-nssai=%7B%22sst%22%3A2%7D";
+        let (status, all) = get(supi, "").await;
+        assert_eq!((status, all), (200, sm_data("1 Mbps", "2 Mbps")));
+        let (status, one) = get(supi, &format!("?{no_sd}&dnn=ims")).await;
+        assert_eq!((status, one.as_array().map(Vec::len)), (200, Some(1)));
+        let left = one[0]["dnnConfigurations"].as_object().expect("left");
+        assert_eq!(left.keys().collect::<Vec<_>>(), ["ims"]);
+        let (status, both) = get(supi, "?dnn=internet").await;
+        assert_eq!((status, both.as_array().map(Vec::len)), (200, Some(2)));
+
+        for (supi, query) in [
+            (supi, format!("?{other}")),
+            (supi, "?dnn=video".to_string()),
+            (supi, format!("?{no_sd}&dnn=video")),
+            (empty, String::new()),
+        ] {
+            let (status, body) = get(supi, &query).await;
+            assert_eq!(status, 404, "{query}");
+            assert_eq!(body["cause"], "DATA_NOT_FOUND", "{query}");
+        }
+        let (status, body) = get(supi, "?single-nssai=1").await;
+        assert_eq!(status, 400);
+        assert_eq!(body["cause"], "OPTIONAL_QUERY_PARAM_INCORRECT");
+        let (status, body) = get("imsi-001010000027863", "?dnn=internet").await;
+        assert_eq!((status, body), (404, Value::Null), "the UDR's own answer");
+    }
+
+    const PURPOSES: &str = "userConsentPerPurposeList";
+
+    fn uc_data(purposes: Value) -> Value {
+        json!({ PURPOSES: purposes })
+    }
+
+    /// #3355 (TS 29.503 §5.2.2.2.24): the consent as the UDR has it, for one purpose with
+    /// `uc-purpose`. 404 when there is none, 503 when the UDR cannot say.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn the_user_consent_is_read_by_purpose_3355() {
+        let (server, udr_base, udr) = keeping_udr().await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm) = udm_server().await;
+        let supi = "imsi-001010000033551";
+        let consent = json!({"ANALYTICS": "CONSENT_GIVEN", "MODEL_TRAINING": "CONSENT_NOT_GIVEN"});
+        let path = format!("/nudr-dr/v2/subscription-data/{supi}/uc-data");
+        let keep = |data: Value| udr.lock().expect("udr").docs.insert(path.clone(), data);
+        keep(uc_data(consent.clone()));
+        let get = |supi: &str, query: &str| {
+            let (udm, path) = (udm.clone(), format!("/nudm-sdm/v2/{supi}/uc-data{query}"));
+            async move { on_udm(&udm, "GET", &path, Value::Null).await }
+        };
+        assert_eq!(get(supi, "").await, (200, uc_data(consent)));
+        for (purpose, given) in [
+            ("ANALYTICS", "CONSENT_GIVEN"),
+            ("MODEL_TRAINING", "CONSENT_NOT_GIVEN"),
+        ] {
+            let answer = get(supi, &format!("?uc-purpose={purpose}")).await;
+            assert_eq!(answer, (200, uc_data(json!({ purpose: given }))));
+        }
+        for (supi, query) in [
+            (supi, "?uc-purpose=ENERGY"),
+            (supi, "?uc-purpose=analytics"),
+            ("imsi-001010000033559", ""),
+        ] {
+            let (status, body) = get(supi, query).await;
+            assert_eq!((status, &body["cause"]), (404, &json!("DATA_NOT_FOUND")));
+        }
+        let (status, body) = get(supi, "?uc-purpose=").await;
+        assert_eq!(status, 400);
+        assert_eq!(body["cause"], "OPTIONAL_QUERY_PARAM_INCORRECT");
+        udr.lock().expect("udr").down = true;
+        assert_eq!(
+            get(supi, "").await.0,
+            503,
+            "not known is not \"no consent\""
+        );
+        server.stop().await.expect("stop");
+        assert_eq!(get(supi, "").await.0, 503, "nor is no answer");
+    }
+
+    /// #3355 (TS 23.288 §6.2.9): a revocation reaches who subscribed to the consent, for a
+    /// purpose only when the consent for that one changed. So does a consent given or
+    /// removed while this UDM had no subscription at the UDR.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_revoked_consent_reaches_the_subscriber_3355() {
+        let (_udr, udr_base, udr) = keeping_udr().await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm) = udm_server().await;
+        set_notify_base(Some(udm.clone()));
+        let supi = "imsi-001010000033552";
+        let (_consumer, consumer, seen) = stub(204).await;
+        for (name, data) in [
+            ("all", "uc-data"),
+            ("analytics", "uc-data?uc-purpose=ANALYTICS"),
+            ("training", "uc-data?uc-purpose=MODEL_TRAINING"),
+            ("am", "am-data"),
+        ] {
+            let callback = format!("{consumer}/{name}");
+            id_of(subscribe_as(&udm, supi, name, data, &callback, json!({})).await);
+        }
+        wait_idle().await;
+        let token = leg_token(supi).expect("a leg");
+        let callback = format!("{udm}{}", data_change_path(supi, &token));
+        // Who was told, and of what change.
+        let told = || {
+            let mut told: Vec<(String, Value)> = requests(&seen, "POST")
+                .into_iter()
+                .map(|(path, body)| {
+                    let item = &body["notifyItems"][0];
+                    assert_eq!(item["resourceId"], format!("/nudm-sdm/v2/{supi}/uc-data"));
+                    (path[1..].to_string(), item["changes"].clone())
+                })
+                .collect();
+            told.sort_by(|a, b| a.0.cmp(&b.0));
+            seen.lock().expect("seen").clear();
+            told
+        };
+        let change = |op: &str, old: Option<Value>, new: Option<Value>| {
+            let mut change = json!({"op": op, "path": format!("/{PURPOSES}")});
+            for (name, value) in [("origValue", old), ("newValue", new)] {
+                if let Some(value) = value {
+                    change[name] = value;
+                }
+            }
+            json!([change])
+        };
+        let consent =
+            |analytics: &str| json!({"ANALYTICS": analytics, "MODEL_TRAINING": "CONSENT_GIVEN"});
+        let (given, revoked) = (consent("CONSENT_GIVEN"), consent("CONSENT_NOT_GIVEN"));
+        let to = |name: &str, change: Value| (name.to_string(), change);
+
+        // Given while there is no leg.
+        let path = udr_data_path(supi, "uc-data");
+        udr.lock()
+            .expect("udr")
+            .docs
+            .insert(path.clone(), uc_data(given.clone()));
+        let generation = GENERATION.load(Ordering::SeqCst);
+        Box::pin(resync(supi, generation)).await;
+        wait_idle().await;
+        let of = |purpose: &str, value: &str| Some(json!({ purpose: value }));
+        assert_eq!(
+            told(),
+            [
+                to("all", change("ADD", None, Some(given.clone()))),
+                to(
+                    "analytics",
+                    change("ADD", None, of("ANALYTICS", "CONSENT_GIVEN"))
+                ),
+                to(
+                    "training",
+                    change("ADD", None, of("MODEL_TRAINING", "CONSENT_GIVEN"))
+                ),
+            ]
+        );
+
+        let (old, new) = (uc_data(given.clone()), uc_data(revoked.clone()));
+        let notify = udr_notify_of(supi, &callback, &[("uc-data", &old, &new)]);
+        assert_eq!(post(&callback, &notify).await, 204);
+        wait_idle().await;
+        let (yes, no) = ("CONSENT_GIVEN", "CONSENT_NOT_GIVEN");
+        let of_analytics = change("REPLACE", of("ANALYTICS", yes), of("ANALYTICS", no));
+        assert_eq!(
+            told(),
+            [
+                to("all", change("REPLACE", Some(given), Some(revoked.clone()))),
+                to("analytics", of_analytics),
+            ]
+        );
+
+        // Removed while there is no leg.
+        udr.lock().expect("udr").docs.remove(&path);
+        Box::pin(resync(supi, generation)).await;
+        wait_idle().await;
+        let removed = told();
+        assert_eq!(removed.len(), 3);
+        assert_eq!(removed[0], to("all", change("REMOVE", Some(revoked), None)));
+        assert_eq!(
+            removed[1],
+            to("analytics", change("REMOVE", of("ANALYTICS", no), None))
+        );
+        clear_legs();
+    }
+
+    /// #2783: the state file of a UDM from before it. Its leg gets the other data at the
+    /// refresh, what it was told and what waits is am-data, and the am-data read later is
+    /// compared with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn the_state_of_an_older_udm_is_read_2783() {
+        let queued: Queued = serde_json::from_value(json!({
+            "changes": [{"op": "REPLACE", "path": "/gpsis"}], "pending": null
+        }))
+        .expect("a queued change");
+        let gpsi = json!({"op": "REPLACE", "path": "/gpsis"});
+        assert_eq!(queued.changes, am_data(gpsi));
+        let again = serde_json::to_value(&queued).expect("JSON");
+        let again: Queued = serde_json::from_value(again).expect("read again");
+        assert_eq!(again.changes, queued.changes);
+        let old: Told = serde_json::from_value(json!({
+            "doc": gpsis(1), "seq": 3, "resync": false
+        }))
+        .expect("the am-data told");
+        assert_eq!(old.docs, BySet::from([("am-data".to_string(), gpsis(1))]));
+        let again = serde_json::to_value(&old).expect("JSON");
+        let again: Told = serde_json::from_value(again).expect("read again");
+        assert_eq!(again.docs, old.docs);
+        let none: Told =
+            serde_json::from_value(json!({"doc": null, "seq": 3, "resync": true})).expect("none");
+        assert!(none.docs.is_empty());
+
+        let (_udr, udr_base, seen) = stub(200).await;
+        let _locks = setup(&udr_base).await;
+        set_notify_base(Some("http://127.0.0.1:9".to_string()));
+        let supi = "imsi-001010000027833";
+        let leg: UdrLeg = serde_json::from_value(json!({
+            "subscriptionPath": "/nudr-dr/v2/subscription-data/subs-to-notify/77",
+            "token": "0123456789abcdef0123456789a27833",
+            "callbackReference": "http://127.0.0.1:9/x",
+        }))
+        .expect("a leg");
+        *LEGS.lock().expect("legs") = Some(HashMap::from([(supi.to_string(), leg)]));
+        let the_leg = || {
+            let held = LEGS.lock().expect("legs");
+            let held = held.as_ref().and_then(|legs| legs.get(supi));
+            held.expect("the leg").clone()
+        };
+        assert!(the_leg().monitored.is_empty());
+        for _ in 0..2 {
+            Box::pin(refresh_leg(supi, the_leg())).await;
+        }
+        let patches = requests(&seen, "PATCH");
+        let of_uris = |(_, body): &(String, Value)| {
+            let ops = body.as_array().expect("operations");
+            let mut ops = ops.iter();
+            ops.find(|op| op["path"] == "/monitoredResourceUris")
+                .map(|op| op["value"].clone())
+        };
+        let uris: Vec<_> = patches.iter().map(of_uris).collect();
+        assert_eq!(uris, [Some(json!(leg_resources(supi))), None], "once");
+        assert_eq!(the_leg().monitored, leg_resources(supi));
+        clear_legs();
     }
 }

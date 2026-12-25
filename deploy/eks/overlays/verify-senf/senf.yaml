@@ -13,6 +13,21 @@ data:
         - af_id: verify-af
           allowed_sensing_types: [OBJECT_TRACKING]
           notification_hosts: ["127.0.0.1:8090"]
+        # The area of in-pod.sh fills the opening of this U.
+        - af_id: notch-af
+          allowed_sensing_types: [OBJECT_TRACKING]
+          notification_hosts: ["127.0.0.1:8090"]
+          allowed_areas:
+            - shape: POLYGON
+              pointList:
+                - {lon: 126.970, lat: 37.5585}
+                - {lon: 126.986, lat: 37.5585}
+                - {lon: 126.986, lat: 37.5705}
+                - {lon: 126.982, lat: 37.5705}
+                - {lon: 126.982, lat: 37.5625}
+                - {lon: 126.974, lat: 37.5625}
+                - {lon: 126.974, lat: 37.5705}
+                - {lon: 126.970, lat: 37.5705}
       sen2:
         sene_ids: [west, east, out]
       tracking:

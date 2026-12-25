@@ -70,6 +70,7 @@ Recorded by the shared SBI server and NRF heartbeat worker (`nextgcore-sbi`), so
 | `nextgcore_sbi_request_duration_seconds` | histogram | `service` | time to answer |
 | `nextgcore_sbi_connections` | gauge | | connections this NF's SBI listeners hold |
 | `nextgcore_sbi_connections_refused_total` | counter | `reason` (`total`, `peer`, `descriptors`) | connections refused because of a [connection limit](configuration/overview.md#sbi-time-outs-and-connection-limits) |
+| `nextgcore_sbi_certificate_not_after_seconds` | gauge | `listener` (its address) | [end of validity](configuration/overview.md#renewed-certificates) of the certificate an SBI listener serves, in seconds since the epoch; only with TLS |
 | `nextgcore_nrf_registered` | gauge | | 1 while the NF holds an NRF registration (NFRegister answered, no 404 heartbeat since) |
 | `nextgcore_nrf_registrations_total` | counter | | successful NFRegisters, re-registrations included |
 | `nextgcore_nrf_heartbeats_total` | counter | `result` (`ok`, `not_found`, `rejected`, `transport_error`) | NFUpdate heartbeats |

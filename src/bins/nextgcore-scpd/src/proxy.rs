@@ -1293,7 +1293,11 @@ impl ScpProxy {
         if let Some(client) = self.clients.get(&key) {
             return client;
         }
-        let client = Arc::new(SbiClient::new(self.forward_client_config(target)));
+        // The requests are the consumers', which abate themselves when they see the
+        // producer's answer (TS 29.500 §6.4); the SCP's own part is its circuit breaker.
+        let client = Arc::new(
+            SbiClient::new(self.forward_client_config(target)).without_overload_shedding(),
+        );
         self.clients.insert(key, client.clone());
         client
     }
@@ -7038,7 +7042,8 @@ mod tests {
         let breaker = || proxy.circuit_breaker_for(&key);
         let breaker_state = || breaker().lock().unwrap_or_else(|p| p.into_inner()).state;
 
-        let client = fast_client(scp_port);
+        // The consumer sends every request: what is held back here is the SCP's doing.
+        let client = fast_client(scp_port).without_overload_shedding();
         let make = || {
             SbiRequest::post("/nudm-uecm/v1/registrations").with_header(
                 "3gpp-Sbi-Target-apiRoot",

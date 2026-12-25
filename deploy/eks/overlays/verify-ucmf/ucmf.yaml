@@ -1,4 +1,14 @@
 # The UCMF that verify-ucmf asks. scenario.sh runs curl in the pod, as the AF and the AMF.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: verify-ucmf-config
+data:
+  ucmf.yaml: |
+    ucmf:
+      manufacturer_assigned:
+        tacs: ["35999999"]
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -32,6 +42,8 @@ spec:
           image: nextgcore-rust/ucmf:latest
           imagePullPolicy: IfNotPresent
           args:
+            - "--config"
+            - "/etc/ucmf/ucmf.yaml"
             - "--sbi-addr"
             - "0.0.0.0"
             - "--sbi-port"
@@ -79,10 +91,16 @@ spec:
               cpu: 200m
               memory: 128Mi
           volumeMounts:
+            - name: config
+              mountPath: /etc/ucmf
+              readOnly: true
             - name: nf-tls
               mountPath: /etc/nextgcore/certs
               readOnly: true
       volumes:
+        - name: config
+          configMap:
+            name: verify-ucmf-config
         - name: nf-tls
           secret:
             secretName: nf-tls-ucmf

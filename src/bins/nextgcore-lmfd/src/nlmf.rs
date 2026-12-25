@@ -44,10 +44,6 @@ pub mod cause {
     /// deferred LDRs, which this LMF cannot arm.
     pub const UNSUPPORTED_EVENT_TYPE: &str = "UNSUPPORTED_EVENT_TYPE";
     pub const LOCATION_MEASUREMENT_UNKNOWN: &str = "LOCATION_MEASUREMENT_UNKNOWN";
-    /// #104: the cause for a `404` on a UP-location subscription that does not
-    /// exist (TS 29.572 §6.1.4.9). `up-unsubscribe` previously answered `204` for
-    /// any id, so a consumer could not tell a real delete from a no-op.
-    pub const SUBSCRIPTION_NOT_FOUND: &str = "SUBSCRIPTION_NOT_FOUND";
 }
 
 // ---------------------------------------------------------------------------
@@ -534,33 +530,6 @@ pub struct LocMeasurementResp {
     pub loc_measurements: Vec<LocMeasurements>,
 }
 
-/// `UpConfig` — POST /configure-up request body (TS 29.572 §6.1.4.7.2).
-/// M: upNotifyCallBackUri, notifCorrelationId + anyOf[supi, gpsi].
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct UpConfig {
-    pub up_notify_call_back_uri: String,
-    pub notif_correlation_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supi: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gpsi: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub amf_reallocation_ind: Option<bool>,
-}
-
-/// `UpSubscription` — POST /up-subscriptions request/response body (TS 29.572 §6.1.4.8.x).
-/// M: upNotifyCallBackUri, notifCorrelationId, supi.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct UpSubscription {
-    pub up_notify_call_back_uri: String,
-    pub notif_correlation_id: String,
-    pub supi: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gpsi: Option<String>,
-}
-
 // ---------------------------------------------------------------------------
 // GeographicArea (TS 29.572 §6.1.6.2.5) and its parts: the SBI JSON forms of the
 // TS 23.032 shapes, shared with senfd in `nextgcore_sbi::gad` since
@@ -914,20 +883,6 @@ mod tests {
     }
 
     #[test]
-    fn test_up_config_parse() {
-        let json = r#"{
-            "upNotifyCallBackUri": "http://af/up-notify",
-            "notifCorrelationId": "notif-99",
-            "supi": "imsi-001010000000077"
-        }"#;
-        let d: UpConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(d.up_notify_call_back_uri, "http://af/up-notify");
-        assert_eq!(d.notif_correlation_id, "notif-99");
-        assert!(d.supi.is_some());
-        assert!(d.gpsi.is_none());
-    }
-
-    #[test]
     fn test_loc_measurement_resp_roundtrip() {
         let resp = LocMeasurementResp {
             loc_measurements: vec![LocMeasurements {
@@ -939,21 +894,6 @@ mod tests {
         assert_eq!(v["locMeasurements"][0]["locInfo"], "info-a");
         let back: LocMeasurementResp = serde_json::from_str(&json).unwrap();
         assert_eq!(resp, back);
-    }
-
-    #[test]
-    fn test_up_subscription_roundtrip() {
-        let sub = UpSubscription {
-            up_notify_call_back_uri: "http://af/up".to_string(),
-            notif_correlation_id: "nc-1".to_string(),
-            supi: "imsi-001010000000055".to_string(),
-            gpsi: None,
-        };
-        let json = serde_json::to_string(&sub).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(v["upNotifyCallBackUri"], "http://af/up");
-        let back: UpSubscription = serde_json::from_str(&json).unwrap();
-        assert_eq!(sub, back);
     }
 
     // -- lmfd#1: InputData LDR fields parse -----------------------------------

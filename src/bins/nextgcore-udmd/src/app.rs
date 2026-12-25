@@ -1132,8 +1132,7 @@ async fn route_nudm_sdm(
             | "lcs-bca-data"
             | "v2x-data"
             | "prose-data"
-            | "mbs-data"
-            | "uc-data",
+            | "mbs-data",
             "",
             "GET",
         ) => handle_get_sdm_data_set(supi, resource, request).await,
@@ -1141,6 +1140,7 @@ async fn route_nudm_sdm(
         // `/subscription-data/{ueId}/lcs-privacy-data`), not under
         // provisioned-data.
         ("lcs-privacy-data", "", "GET") => handle_get_lcs_privacy_data(supi).await,
+        ("uc-data", "", "GET") => handle_get_uc_data(supi, request).await,
         _ => unmatched(sdm_allowed_methods(parts), method, uri),
     }
 }
@@ -2441,6 +2441,45 @@ pub async fn handle_get_lcs_privacy_data(ue_id: &str) -> SbiResponse {
     }
 }
 
+/// `GET /nudm-sdm/v2/{supi}/uc-data` (TS 29.503 §5.2.2.2.24, #3355), relayed with its
+/// `uc-purpose` to the UDR's `subscription-data/{ueId}/uc-data` (TS 29.505 §5.2.51).
+pub async fn handle_get_uc_data(supi: &str, consumer_request: &SbiRequest) -> SbiResponse {
+    let mut request = SbiRequest::get(crate::sdm_udr::udr_data_path(supi, "uc-data"));
+    if let Some(purpose) = consumer_request.http.params.get("uc-purpose") {
+        if purpose.is_empty() {
+            return send_bad_request(
+                "uc-purpose names no purpose",
+                Some("OPTIONAL_QUERY_PARAM_INCORRECT"),
+            );
+        }
+        request = request.with_param("uc-purpose", purpose);
+    }
+    let unavailable = || nextgcore_sbi::server::send_service_unavailable("UDR unavailable");
+    match crate::sbi_path::udm_sbi_discover_and_send_nudr_dr(0, 0, request).await {
+        Ok(resp) if resp.status == 200 => match resp.http.content {
+            Some(body) => SbiResponse::with_status(200).with_body(body, "application/json"),
+            None => unavailable(),
+        },
+        Ok(resp) if resp.status == 404 => {
+            let problem = resp.http.content.as_deref().unwrap_or_default();
+            let problem = serde_json::from_str::<serde_json::Value>(problem).unwrap_or_default();
+            let cause = match problem["cause"].as_str() {
+                Some("USER_NOT_FOUND") => "USER_NOT_FOUND",
+                _ => "DATA_NOT_FOUND",
+            };
+            nextgcore_sbi::server::send_not_found("no user consent data for this UE", Some(cause))
+        }
+        Ok(resp) => {
+            log::warn!("The UDR answered {} for the user consent", resp.status);
+            unavailable()
+        }
+        Err(e) => {
+            log::warn!("The user consent could not be read from the UDR: {e}");
+            unavailable()
+        }
+    }
+}
+
 pub async fn handle_get_smf_select_data(supi: &str, request: &SbiRequest) -> SbiResponse {
     log::info!("Get SMF Select Data: SUPI={supi}");
 
@@ -2481,15 +2520,18 @@ pub async fn handle_get_smf_select_data(supi: &str, request: &SbiRequest) -> Sbi
     }
 }
 
+/// The session management subscription data of the slice and the DNN asked for (TS 29.503
+/// §5.2.2.2.5), 404 when the subscription has none (#2786).
 pub async fn handle_get_sm_data(supi: &str, request: &SbiRequest) -> SbiResponse {
-    let dnn = request
-        .http
-        .params
-        .get("dnn")
-        .map(|s| s.as_str())
-        .unwrap_or("internet");
-
-    log::info!("Get SM Data: SUPI={supi}, DNN={dnn}");
+    let param = |name: &str| request.http.params.get(name).cloned();
+    let filter = match crate::sm_data::SmDataFilter::new(param) {
+        Ok(filter) => filter,
+        Err(name) => {
+            // TS 29.500 Table 5.2.7.2-1.
+            let detail = format!("the query parameter {name} is not of its type");
+            return send_bad_request(&detail, Some("OPTIONAL_QUERY_PARAM_INCORRECT"));
+        }
+    };
 
     // udmd-08: forward query params (dnn, snssai, plmn-id, supported-features).
     let params = sdm_query_params(request);
@@ -2501,11 +2543,17 @@ pub async fn handle_get_sm_data(supi: &str, request: &SbiRequest) -> SbiResponse
 
     match udr_result {
         Ok(udr_response) if udr_response.is_success() => {
-            let mut response = SbiResponse::with_status(200);
-            if let Some(body) = udr_response.http.content {
-                response = response.with_body(body, "application/json");
+            let content = udr_response.http.content.unwrap_or_default();
+            let Ok(sm_data) = serde_json::from_str::<serde_json::Value>(&content) else {
+                log::warn!("the UDR's sm-data is not JSON");
+                return nextgcore_sbi::server::send_service_unavailable("UDR answer not readable");
+            };
+            let asked = filter.apply(&sm_data);
+            if asked.as_array().is_some_and(Vec::is_empty) {
+                let detail = "no session management subscription data for this slice and DNN";
+                return send_problem(404, "DATA_NOT_FOUND", detail);
             }
-            response
+            SbiResponse::with_status(200).with_body(asked.to_string(), "application/json")
         }
         Ok(udr_response) => {
             log::warn!(
@@ -2634,6 +2682,11 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
         }
     }
 
+    let monitored_resource_uris = match supported_uris(supi, monitored_resource_uris) {
+        Ok(uris) => uris,
+        Err(refused) => return *refused,
+    };
+
     let lifetime = match sdm_lifetime(supi, nf_instance_id.as_deref(), &sub_data).await {
         Ok(lifetime) => lifetime,
         Err(refused) => return *refused,
@@ -2687,7 +2740,7 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
             crate::sdm_udr::spawn_reconcile(&other.supi);
         }
     }
-    // #1775: an am-data subscription needs this UDM's leg at the UDR.
+    // #1775: a subscription to provisioned data needs this UDM's leg at the UDR.
     crate::sdm_udr::spawn_reconcile(supi);
 
     let mut created = serde_json::json!({
@@ -2713,6 +2766,31 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
         )
         .with_json_body(&created)
         .unwrap_or_else(|_| SbiResponse::with_status(201))
+}
+
+/// Those of `uris` whose changes this UDM tells, which are the ones a subscription is
+/// accepted for; 501 when it is none of them (#2783, TS 29.503 §5.2.2.3.2).
+fn supported_uris(supi: &str, uris: Vec<String>) -> Result<Vec<String>, Box<SbiResponse>> {
+    let asked = uris.len();
+    let supported: Vec<String> = uris
+        .into_iter()
+        .filter(|uri| crate::sdm_udr::can_monitor(supi, uri))
+        .collect();
+    if supported.is_empty() {
+        let detail = "changes of none of the monitoredResourceUris are notified";
+        return Err(Box::new(send_problem(
+            501,
+            "UNSUPPORTED_RESOURCE_URI",
+            detail,
+        )));
+    }
+    if supported.len() < asked {
+        log::info!(
+            "SDM subscription to {} of {asked} resources; no change of the others is notified",
+            supported.len()
+        );
+    }
+    Ok(supported)
 }
 
 /// How long an SDM subscription lasts.
@@ -2812,7 +2890,10 @@ pub async fn handle_sdm_modify(
     let monitored = match patch.get("monitoredResourceUris") {
         None => sub.monitored_resource_uris,
         Some(uris) => match serde_json::from_value::<Vec<String>>(uris.clone()) {
-            Ok(uris) if !uris.is_empty() => uris,
+            Ok(uris) if !uris.is_empty() => match supported_uris(supi, uris) {
+                Ok(uris) => uris,
+                Err(refused) => return *refused,
+            },
             _ => return incorrect("monitoredResourceUris is not a list of URIs"),
         },
     };
@@ -8068,10 +8149,11 @@ mod tests {
         );
 
         // purgeFlag on the update PATCH deregisters (the shape amfd sends).
+        let guami = amf_reg_body("amf-n3", "VIRTUAL")["guami"].clone();
         let resp = client
             .patch_json(
                 &reg("amf-non-3gpp-access"),
-                &serde_json::json!({ "purgeFlag": true }),
+                &serde_json::json!({ "guami": guami, "purgeFlag": true }),
             )
             .await
             .expect("purge PATCH");

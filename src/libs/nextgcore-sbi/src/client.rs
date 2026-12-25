@@ -24,6 +24,8 @@ use crate::error::{SbiError, SbiResult};
 use crate::message::{SbiRequest, SbiResponse, TlsExporterSecret};
 use crate::oauth::OAuth2Client;
 use crate::overload::{OverloadRegistry, SendDecision, ShedPolicy};
+use crate::revocation::{Crls, Revocation};
+use crate::throttle::{producer_key, status_throttle, Outcome};
 use crate::tls;
 use crate::types::{NfType, UriScheme};
 
@@ -185,6 +187,9 @@ pub struct SbiClientConfig {
     pub insecure_skip_verify: bool,
     /// CA certificate path
     pub ca_cert: Option<String>,
+    /// The revocation lists the server certificate is checked with (#2928).
+    /// Defaults to the environment's setting for the SBI.
+    pub revocation: Revocation,
     /// Client certificate path
     pub client_cert: Option<String>,
     /// Client private key path
@@ -234,6 +239,7 @@ impl Default for SbiClientConfig {
             request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT),
             insecure_skip_verify: false,
             ca_cert: None,
+            revocation: Revocation::from_env(),
             client_cert: None,
             client_key: None,
             pool_size: DEFAULT_POOL_SIZE,
@@ -720,24 +726,19 @@ impl SbiClient {
         if let Some(e) = &self.config.tls_config_error {
             return Err(SbiError::TlsError(e.clone()));
         }
-        let client_config = if let (Some(cert_path), Some(key_path)) =
-            (&self.config.client_cert, &self.config.client_key)
-        {
-            // mTLS: client certificate authentication
-            let certs = tls::load_certs(cert_path)?;
-            let key = tls::load_private_key(key_path)?;
-            tls::build_client_config_mtls(
-                certs,
-                key,
-                self.config.ca_cert.as_deref(),
-                self.config.insecure_skip_verify,
-            )?
+        let skip = self.config.insecure_skip_verify;
+        let crls = if skip {
+            Crls::none()
         } else {
-            tls::build_client_config(
-                self.config.ca_cert.as_deref(),
-                self.config.insecure_skip_verify,
-            )?
+            self.config.revocation.load()?
         };
+        let pair = self
+            .config
+            .client_cert
+            .as_deref()
+            .zip(self.config.client_key.as_deref());
+        let client_config =
+            tls::client_config_from_files(pair, self.config.ca_cert.as_deref(), skip, &crls)?;
 
         Ok(TlsConnector::from(Arc::new(client_config)))
     }
@@ -931,6 +932,18 @@ impl SbiClient {
     ///   `TOKEN_REFUSAL_BACKOFF`: its `invalid_token` answers are returned
     ///   without an eviction or a resend until then.
     pub async fn send_request(&self, mut request: SbiRequest) -> SbiResult<SbiResponse> {
+        // #2923: a request made while serving another one inherits its priority.
+        if request
+            .http
+            .get_header(custom_header::MESSAGE_PRIORITY)
+            .is_none()
+        {
+            if let Some(priority) = crate::message_priority::served_priority() {
+                request
+                    .http
+                    .set_header(custom_header::MESSAGE_PRIORITY, priority.to_string());
+            }
+        }
         // The token is ours to replace only when this client attaches it: OAuth2
         // applies to the request, and the caller set no Authorization. It is
         // attached here, as `prepare_request` would, so the token the producer
@@ -1057,14 +1070,26 @@ impl SbiClient {
     async fn send_with_overload_reaction(&self, request: SbiRequest) -> SbiResult<SbiResponse> {
         let primary = self.config.base_uri();
         let now = Instant::now();
+        // #2923: which requests are held back depends on their priority.
+        let priority = crate::message_priority::stated_priority(&request.http)
+            .unwrap_or(crate::message_priority::DEFAULT_PRIORITY);
+
+        // #2917: an answer of the NRF to these can carry a new heart-beat time.
+        let nf_update = (matches!(request.header.method.as_str(), "PUT" | "PATCH")
+            && request.header.uri.contains("/nnrf-nfm/v1/nf-instances/"))
+        .then(|| request.header.uri.clone());
 
         // Pick a target: the primary, or an alternate when the primary is under a
-        // live OCI. `first_healthy_alternate` returns None when every alternate is
-        // also overloaded, which correctly collapses to shed-or-send below.
-        let reselected = match self.overload.decide(&primary, self.has_alternate(now), now) {
+        // live OCI. One decision per request: a second draw would shed more than
+        // the producer asked for (#2923).
+        let alternate = self.first_healthy_alternate(&request, now);
+        let decision = self
+            .overload
+            .decide_for(&primary, alternate.is_some(), priority, now);
+        let mut reselected = match decision {
             SendDecision::Send => None,
-            SendDecision::Reselect(oci) => match self.first_healthy_alternate(now) {
-                Some(alt) => {
+            SendDecision::Reselect(oci) => {
+                if let Some(alt) = &alternate {
                     log::info!(
                         "Reselecting away from overloaded producer {primary} \
                          (Overload-Reduction-Metric: {}) to {}://{}:{} (TS 29.500 §6.5)",
@@ -1073,14 +1098,13 @@ impl SbiClient {
                         alt.host,
                         alt.port
                     );
-                    Some(alt)
                 }
-                None => None,
-            },
+                alternate.clone()
+            }
             SendDecision::Shed(oci) => {
                 log::warn!(
                     "Shedding request to {primary}: producer asked for {}% traffic reduction \
-                     (TS 29.500 §6.4.2.2) and no alternate target is configured",
+                     (TS 29.500 §6.4.2.2) and no healthy alternate target is configured",
                     oci.reduction_metric
                 );
                 return Err(SbiError::OverloadShed(format!(
@@ -1090,20 +1114,27 @@ impl SbiClient {
             }
         };
 
-        // With no alternate chosen, a live OCI may still call for shedding — the
-        // `decide` above returned Reselect on the promise of an alternate that
-        // turned out to be overloaded too.
-        if reselected.is_none() {
-            if let SendDecision::Shed(oci) = self.overload.decide(&primary, false, now) {
-                log::warn!(
-                    "Shedding request to {primary}: producer asked for {}% traffic reduction \
-                     and every configured alternate is also overloaded",
-                    oci.reduction_metric
-                );
-                return Err(SbiError::OverloadShed(format!(
-                    "{primary} requested {}% reduction; all alternates overloaded",
-                    oci.reduction_metric
-                )));
+        // #2922: a producer that answers 503 or 429 gets less traffic too. The same
+        // policy switches it off.
+        let throttled = self.overload.sheds();
+        if throttled && reselected.is_none() {
+            let key = producer_key(&request, &self.config.host, self.config.port);
+            if let Some(reason) = status_throttle().held_back(&key, priority, now) {
+                match alternate {
+                    Some(alt) => {
+                        log::info!(
+                            "Reselecting away from {key} to {}:{}: {reason} \
+                             (TS 29.500 §6.4.2)",
+                            alt.host,
+                            alt.port
+                        );
+                        reselected = Some(alt);
+                    }
+                    None => {
+                        log::warn!("Holding back a request to {key}: {reason} (TS 29.500 §6.4.2)");
+                        return Err(SbiError::OverloadShed(format!("{key}: {reason}")));
+                    }
+                }
             }
         }
 
@@ -1118,10 +1149,22 @@ impl SbiClient {
             None => (self.config.host.clone(), self.config.port),
         };
 
+        let counted = throttled.then(|| producer_key(&request, &target_host, target_port));
+
         // Kept for a #664 failover resend; cloned only when a failover is
         // possible at all (a primary attempt, not an overload reselection).
         let failover_copy = reselected.is_none().then(|| request.clone());
         let mut result = self.dispatch(request, reselected, &target_key).await;
+        if let Some(key) = counted {
+            let outcome = match &result {
+                Ok(response) => Some(Outcome::of(response)),
+                Err(SbiError::Timeout) => Some(Outcome::TimedOut),
+                Err(_) => None,
+            };
+            if let Some(outcome) = outcome {
+                status_throttle().note(&key, priority, outcome, Instant::now());
+            }
+        }
 
         // #435/#664: a TRANSPORT failure, after any retries, is evidence that a
         // cached discovery profile naming this endpoint is stale -- the peer pod
@@ -1205,6 +1248,9 @@ impl SbiClient {
         // OCI can ride on ANY response (§6.4.3.2), and a producer signals recovery
         // by sending metric 0 — which only lands if success responses are read too.
         if let Ok(response) = &result {
+            if let Some(uri) = &nf_update {
+                crate::heartbeat::note_heartbeat_timer(uri, response);
+            }
             self.record_overload_and_binding(&target_key, response);
         }
         result
@@ -1315,17 +1361,17 @@ impl SbiClient {
         }
     }
 
-    /// Whether any configured alternate is currently free of a live OCI.
-    fn has_alternate(&self, now: Instant) -> bool {
-        self.first_healthy_alternate(now).is_some()
-    }
-
-    /// The first alternate with no live OCI recorded against it.
-    fn first_healthy_alternate(&self, now: Instant) -> Option<ConnectTarget> {
+    /// The first alternate with no live OCI recorded against it that does not reject
+    /// requests either (#2922).
+    fn first_healthy_alternate(&self, request: &SbiRequest, now: Instant) -> Option<ConnectTarget> {
         self.alternates
             .iter()
             // #1915: an alternate the target policy refuses is never chosen.
             .filter(|alt| self.check_target(alt).is_ok())
+            .filter(|alt| {
+                let named = request.http.get_header(custom_header::TARGET_APIROOT);
+                named.is_some() || !status_throttle().reduces(&alt.host, alt.port, now)
+            })
             .find(|alt| {
                 self.overload
                     .effective_oci(&alt.base_uri(), now)

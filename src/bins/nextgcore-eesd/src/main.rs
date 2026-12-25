@@ -1211,6 +1211,9 @@ fn update_error_response(err: UpdateError, resource: &str) -> SbiResponse {
         UpdateError::Incorrect(why) => send_bad_request(&why, Some(cause::MANDATORY_IE_INCORRECT)),
         UpdateError::NotAuthorized => eas_not_authorized(),
         UpdateError::EecNotAuthorized => eec_not_authorized(),
+        UpdateError::NoMatchingEas(detail) => {
+            send_not_found(&detail, Some(cause::RESOURCE_NOT_FOUND))
+        }
         UpdateError::Internal => send_error(
             500,
             "Internal Server Error",
@@ -1987,19 +1990,16 @@ fn apply_ac_profile_matching(
     context: &context::EesContext,
     reg: &mut EecRegistration,
     peer: Option<SocketAddr>,
-) -> Result<(), Box<SbiResponse>> {
+) -> Result<(), UpdateError> {
     // nextgsim#476: the request's source feeds demo d443f's EDN filter only.
     #[cfg(not(feature = "demo-d443f-compute-upf"))]
     let _ = peer;
     let profs = reg.ac_profs.clone().unwrap_or_default();
     let outcome = context.match_ac_profiles(&profs);
     if outcome.none_matched() {
-        return Err(Box::new(send_not_found(
-            &format!(
-                "No matching EAS identified for any of the {} AC profile(s)",
-                outcome.unfulfilled.len()
-            ),
-            Some(cause::RESOURCE_NOT_FOUND),
+        return Err(UpdateError::NoMatchingEas(format!(
+            "No matching EAS identified for any of the {} AC profile(s)",
+            outcome.unfulfilled.len()
         )));
     }
     if !outcome.unfulfilled.is_empty() {
@@ -2026,9 +2026,7 @@ fn apply_ac_profile_matching(
         let candidates = compute_upf::filter(peer, candidates);
         #[cfg(feature = "demo-d443a-edge-budget")]
         if let Some(choice) = edge_budget::select(reg, candidates) {
-            let sel = choice.map_err(|detail| {
-                Box::new(send_not_found(&detail, Some(cause::RESOURCE_NOT_FOUND)))
-            })?;
+            let sel = choice.map_err(UpdateError::NoMatchingEas)?;
             if !sel.unfulfilled.is_empty() {
                 let mut list: Vec<eec::UnfulfilledAcProfile> =
                     reg.unfulfilled().into_iter().cloned().collect();
@@ -2133,6 +2131,17 @@ fn may_register_eec(caller: Option<&str>, reg: &EecRegistration) -> bool {
     refused.is_none()
 }
 
+/// What the EES decides in a registration, however it was made: its end when none is given,
+/// and the features that both sides support.
+fn fill_eec_registration(reg: &mut EecRegistration) {
+    if reg.exp_time.is_none() {
+        reg.exp_time = Some(types::epoch_to_rfc3339(
+            types::now_epoch() + eec::DEFAULT_EEC_REG_LIFETIME_SECS,
+        ));
+    }
+    reg.supp_feat = types::negotiate_supp_feat(reg.supp_feat.as_deref());
+}
+
 fn eec_not_authorized() -> SbiResponse {
     send_error(
         403,
@@ -2178,21 +2187,16 @@ async fn handle_eec_register(request: &SbiRequest) -> SbiResponse {
     }
     // §5.2.2.2 step 1: match the AC profiles before anything is created.
     if let Ok(guard) = ees_self().read() {
-        if let Err(resp) = apply_ac_profile_matching(&guard, &mut reg, request.peer_addr) {
-            return *resp;
+        if let Err(e) = apply_ac_profile_matching(&guard, &mut reg, request.peer_addr) {
+            return update_error_response(e, "EEC registration");
         }
     }
     // §5.2.2.2 step 2: retrieve the EEC context from the source EES. Awaited with
     // no context guard held — `retrieve_relocated_eec_context` takes its own.
     retrieve_relocated_eec_context(&reg).await;
     // eesd-12: mint an expTime when the consumer supplied none.
-    if reg.exp_time.is_none() {
-        reg.exp_time = Some(types::epoch_to_rfc3339(
-            types::now_epoch() + eec::DEFAULT_EEC_REG_LIFETIME_SECS,
-        ));
-    }
-    // eesd-11: negotiate suppFeat.
-    reg.supp_feat = types::negotiate_supp_feat(reg.supp_feat.as_deref());
+    // eesd-11: and negotiate suppFeat.
+    fill_eec_registration(&mut reg);
 
     let ctx = ees_self();
     let stored = ctx
@@ -2308,16 +2312,11 @@ async fn handle_eec_update(registration_id: &str, request: &SbiRequest) -> SbiRe
     // the same partial-fulfilment report goes in the response. Checked BEFORE the
     // store is touched, so a refused update leaves the existing resource intact.
     if let Ok(guard) = ees_self().read() {
-        if let Err(resp) = apply_ac_profile_matching(&guard, &mut reg, request.peer_addr) {
-            return *resp;
+        if let Err(e) = apply_ac_profile_matching(&guard, &mut reg, request.peer_addr) {
+            return update_error_response(e, "EEC registration");
         }
     }
-    if reg.exp_time.is_none() {
-        reg.exp_time = Some(types::epoch_to_rfc3339(
-            types::now_epoch() + eec::DEFAULT_EEC_REG_LIFETIME_SECS,
-        ));
-    }
-    reg.supp_feat = types::negotiate_supp_feat(reg.supp_feat.as_deref());
+    fill_eec_registration(&mut reg);
 
     let ctx = ees_self();
     let result = ctx
@@ -2350,8 +2349,20 @@ async fn handle_eec_modify(registration_id: &str, request: &SbiRequest) -> SbiRe
     let ctx = ees_self();
     let result = ctx.read().map_err(|_| UpdateError::Internal).and_then(|c| {
         let caller = verified_consumer(request);
+        // TS 24.558 §5.2.2.3.2: AC profiles in a PATCH are matched as those in a PUT.
+        let selects = ["acProfs", "easSelReqInd"];
+        let selects = selects.iter().any(|member| patch.get(member).is_some());
         c.eec_modify(registration_id, &patch, |reg| {
-            may_register_eec(caller.as_deref(), reg)
+            if !may_register_eec(caller.as_deref(), reg) {
+                return Err(UpdateError::EecNotAuthorized);
+            }
+            if selects {
+                // The selection for the former profiles.
+                reg.discovered_eas = None;
+                apply_ac_profile_matching(&c, reg, request.peer_addr)?;
+            }
+            fill_eec_registration(reg);
+            Ok(())
         })
     });
     match result {
@@ -6756,6 +6767,77 @@ mod tests {
         );
 
         auth::clear_auth_jwks();
+    }
+
+    /// #3043: AC profiles in a PATCH are matched as in a PUT: without an EAS for any of them
+    /// it is refused and nothing changes, else the profile that is not served is reported. A
+    /// removed `expTime` gets the default.
+    #[test]
+    fn a_patch_with_ac_profiles_is_matched_as_a_put_3043() {
+        let _g = auth::GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ees_context_init(512);
+        let sk = signing_key();
+        auth::set_auth_jwks(jwks_for(&sk, "k1"));
+        let eas: types::EasRegistration = serde_json::from_value(serde_json::json!({
+            "easProf": { "easId": "eas-3043.example.com", "endPt": { "fqdn": "eas-3043.example.com" } }
+        }))
+        .unwrap();
+        let eas = ees_self().read().unwrap().eas_register(eas).unwrap();
+
+        let created = post_eec_registration(&sk, r#"{"eecId":"eec-3043.example.com"}"#);
+        assert_eq!(created.status, 201);
+        let uri = created.http.get_header("location").unwrap().clone();
+        let id = uri.rsplit('/').next().unwrap().to_string();
+        let send = |request: SbiRequest, body: &serde_json::Value| {
+            let request = request
+                .with_header("Authorization", bearer(&sk, "k1", "eees-eecregistration"))
+                .with_body(body.to_string(), "application/json");
+            block_on(ees_sbi_request_handler(request))
+        };
+        let stored = || {
+            let reg = ees_self().read().unwrap().eec_find(&id).unwrap();
+            serde_json::to_value(reg).unwrap()
+        };
+        let profile =
+            |ac: &str, eas: &str| serde_json::json!({ "acId": ac, "eass": [{ "easId": eas }] });
+        let ghost = profile("ac-ghost", "nowhere.example.com");
+        let served = profile("ac-3043", "eas-3043.example.com");
+
+        let before = stored();
+        let refused = send(
+            SbiRequest::patch(uri.clone()),
+            &serde_json::json!({ "acProfs": [ghost] }),
+        );
+        assert_eq!(refused.status, 404);
+        assert_eq!(stored(), before);
+
+        let change = serde_json::json!({
+            "acProfs": [served, ghost], "easSelReqInd": true, "expTime": null,
+        });
+        assert_eq!(send(SbiRequest::patch(uri.clone()), &change).status, 200);
+        let mut patched = stored();
+        assert!(patched["expTime"].is_string());
+        assert_eq!(
+            patched["discoveredEas"][0]["eas"]["easId"],
+            "eas-3043.example.com"
+        );
+        let mut whole = change.clone();
+        whole["eecId"] = serde_json::json!("eec-3043.example.com");
+        assert_eq!(send(SbiRequest::put(uri.clone()), &whole).status, 200);
+        let mut put = stored();
+        for registration in [&mut patched, &mut put] {
+            registration["expTime"].take();
+        }
+        assert_eq!(patched, put);
+
+        // Another member leaves the result of the matching as it is.
+        let other = serde_json::json!({ "ueType": "x" });
+        assert_eq!(send(SbiRequest::patch(uri), &other).status, 200);
+        assert_eq!(stored()["discoveredEas"], put["discoveredEas"]);
+        let id = eas.registration_id.unwrap();
+        ees_self().read().unwrap().eas_deregister(&id);
     }
 
     /// #105 criterion 6, refusal half: TS 24.558 §5.2.2.2 — *"when a matching EAS

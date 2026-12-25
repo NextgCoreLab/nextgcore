@@ -256,6 +256,11 @@ impl CachedNfInstance {
 /// that NRF intended.
 pub const DEFAULT_NF_DISCOVERY_VALIDITY_SECS: u64 = 3600;
 
+/// The longest a validity a peer states is believed (#2916): a discovery answer's
+/// `validityPeriod`, an OCI's `Period-of-Validity`. An absurd one must not overflow
+/// the deadline computed from it.
+pub(crate) const MAX_PEER_VALIDITY: Duration = Duration::from_secs(24 * 3600);
+
 /// Read a discovery `SearchResult`'s `validityPeriod` (seconds, TS 29.510
 /// §6.1.6.2.x) as a cache TTL, falling back to
 /// [`DEFAULT_NF_DISCOVERY_VALIDITY_SECS`].
@@ -266,7 +271,7 @@ pub const DEFAULT_NF_DISCOVERY_VALIDITY_SECS: u64 = 3600;
 /// mistake.
 pub fn search_result_validity(search_result: &serde_json::Value) -> Duration {
     match search_result.get("validityPeriod").and_then(|v| v.as_u64()) {
-        Some(secs) => Duration::from_secs(secs),
+        Some(secs) => Duration::from_secs(secs).min(MAX_PEER_VALIDITY),
         None => Duration::from_secs(DEFAULT_NF_DISCOVERY_VALIDITY_SECS),
     }
 }
@@ -404,11 +409,16 @@ impl SbiContext {
         })
     }
 
-    /// Order `instances` so held-down ones come last, keeping the rest in their
-    /// order. A held-down instance stays selectable when nothing else exists:
+    /// Order `instances` so held-down ones come last, and before them those whose
+    /// traffic is being reduced (#2922), keeping the rest in their order. A held-down instance stays selectable when nothing else exists:
     /// avoiding a peer is not the same as refusing the only one there is.
     fn healthy_first(&self, mut instances: Vec<NfInstance>) -> Vec<NfInstance> {
-        instances.sort_by_key(|i| self.instance_held_down(i));
+        let now = Instant::now();
+        let reduced = |i: &NfInstance| {
+            i.endpoints()
+                .any(|(h, p)| crate::throttle::status_throttle().reduces(h, p, now))
+        };
+        instances.sort_by_cached_key(|i| (self.instance_held_down(i), reduced(i)));
         instances
     }
 
@@ -454,7 +464,7 @@ impl SbiContext {
         for id in &dropped {
             instances.remove(id);
         }
-        let expires_at = Some(Instant::now() + validity);
+        let expires_at = Some(Instant::now() + validity.min(MAX_PEER_VALIDITY));
         for instance in fresh {
             instances.insert(
                 instance.id.clone(),
@@ -553,7 +563,7 @@ impl SbiContext {
             instance.id.clone(),
             CachedNfInstance {
                 instance,
-                expires_at: Some(Instant::now() + validity),
+                expires_at: Some(Instant::now() + validity.min(MAX_PEER_VALIDITY)),
             },
         );
     }
@@ -1415,5 +1425,46 @@ mod tests {
             search_result_validity(&serde_json::json!({"validityPeriod": "3600"})),
             Duration::from_secs(DEFAULT_NF_DISCOVERY_VALIDITY_SECS)
         );
+    }
+
+    /// #2916: `u64::MAX` seconds overflowed the deadline and panicked the caller.
+    #[tokio::test]
+    async fn a_huge_discovery_validity_is_capped() {
+        let huge = search_result_validity(&serde_json::json!({"validityPeriod": u64::MAX}));
+        assert_eq!(huge, MAX_PEER_VALIDITY);
+        let ctx = SbiContext::new();
+        let nf = |id: &str| NfInstance::new(id, NfType::Udm);
+        ctx.add_nf_instance_with_validity(nf("a"), Duration::MAX)
+            .await;
+        assert!(ctx.get_nf_instance("a").await.is_some());
+        ctx.replace_nf_instances(NfType::Udm, vec![nf("b")], Duration::MAX)
+            .await;
+        assert!(ctx.get_nf_instance("b").await.is_some());
+    }
+
+    /// #2922: an instance that rejects requests is chosen only when no other fits.
+    #[tokio::test]
+    async fn an_instance_that_rejects_requests_comes_last() {
+        let ctx = SbiContext::new();
+        for n in 1..=6u8 {
+            let mut i = NfInstance::new(format!("udm-{n}"), NfType::Udm);
+            i.ipv4_addresses = vec![format!("192.0.2.{n}")];
+            let mut s = NfService::new("nudm-sdm", SbiServiceType::NudmSdm);
+            s.port = 2922;
+            i.add_service(s);
+            ctx.add_nf_instance(i).await;
+        }
+        let first = ctx.find_nf_instances_by_type(NfType::Udm).await[0].clone();
+        crate::throttle::status_throttle().note(
+            &format!("{}:2922 nudm-sdm", first.ipv4_addresses[0]),
+            crate::message_priority::DEFAULT_PRIORITY,
+            crate::throttle::Outcome::Rejected(Some(Duration::from_secs(20))),
+            Instant::now(),
+        );
+        let found = ctx
+            .find_nf_instances_by_service(SbiServiceType::NudmSdm)
+            .await;
+        assert_eq!(found.len(), 6);
+        assert_eq!(found[5].id, first.id);
     }
 }

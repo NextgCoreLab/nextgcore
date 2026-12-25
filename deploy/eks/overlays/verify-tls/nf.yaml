@@ -1,0 +1,104 @@
+# The pod of verify-tls (kustomization.yaml): an NRF with its own certificates.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: verify-tls-config
+  labels:
+    app.kubernetes.io/part-of: nextgcore
+data:
+  nrf.yaml: |
+    logger:
+      level: info
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tls-verify
+  labels:
+    app.kubernetes.io/name: tls-verify
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  # scenario.sh starts it, so the base e2e runs on the base core.
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tls-verify
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tls-verify
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      initContainers:
+        - name: pki
+          image: nextgcore-rust/nrf:latest
+          imagePullPolicy: IfNotPresent
+          command: ["bash", "/verify/tls.sh", "init"]
+          resources: &small
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts: &mounts
+            - name: pki
+              mountPath: /pki
+            - name: script
+              mountPath: /verify
+              readOnly: true
+      containers:
+        - name: nrf
+          image: nextgcore-rust/nrf:latest
+          imagePullPolicy: IfNotPresent
+          # On loopback: only the container beside it connects.
+          args:
+            - "-c"
+            - "/etc/nextgcore/nrf.yaml"
+            - "--sbi-addr"
+            - "127.0.0.1"
+            - "--sbi-port"
+            - "7443"
+            - "--tls"
+            - "--tls-cert"
+            - "/pki/nf/server.crt"
+            - "--tls-key"
+            - "/pki/nf/server.key"
+            - "--tls-ca-cert"
+            - "/pki/nf/client-ca.crt"
+            - "--mtls"
+          env:
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: NEXTGCORE_SBI_TLS_RELOAD_SECS
+              value: "2"
+            - name: NEXTGCORE_SBI_TLS_CRL
+              value: /pki/nf/crl
+            - name: RUST_LOG
+              value: info
+          resources: *small
+          volumeMounts:
+            - name: pki
+              mountPath: /pki
+              readOnly: true
+            - name: config
+              mountPath: /etc/nextgcore/nrf.yaml
+              subPath: nrf.yaml
+              readOnly: true
+        - name: peer
+          image: nextgcore-rust/nrf:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sleep", "infinity"]
+          resources: *small
+          volumeMounts: *mounts
+      volumes:
+        - name: pki
+          emptyDir: {}
+        - name: script
+          configMap:
+            name: verify-tls-script
+        - name: config
+          configMap:
+            name: verify-tls-config

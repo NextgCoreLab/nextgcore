@@ -65,7 +65,7 @@ There is deliberately no `/models` collection — `POST /nnwdaf-mlmodelprovision
 The marketing workflow shows gNBs streaming "UE measurements (RSRP, RSRQ, SINR)" into NWDAF. In code, the **only** data source is the NRF's view of NF load. The collector is armed in `main()` and subscribes to the NRF:
 
 1. `main()` sets `NrfCollectorConfig` (nrf_uri + a callback of `<scheme>://<sbi-advertise>:<sbi-port>/nnwdaf-callback/v1/nf-status-notify/{token}`, in the listener's scheme (#1869) and with a token of its own per NFStatusSubscribe (#1421, #2093)) then calls `nrf_collector::subscribe_nf_status` — `main.rs`.
-2. `subscribe_nf_status` POSTs an `Nnrf_NFManagement` NFStatusSubscribe `SubscriptionData` to `{nrf}/nnrf-nfm/v1/subscriptions`. The body (`build_nf_status_subscription_body`, `nrf_collector.rs`) sets `reqNfType: "NWDAF"` and `reqNotifEvents: [NF_REGISTERED, NF_DEREGISTERED, NF_PROFILE_CHANGED]` and **omits** `subscrCond` so every NF matches (per code comments citing TS 29.510 §5.2.2.5). Every failure is non-fatal — logged and retried on the dispatcher tick (`maybe_renew_nrf_subscription`).
+2. `subscribe_nf_status` POSTs an `Nnrf_NFManagement` NFStatusSubscribe `SubscriptionData` to `{nrf}/nnrf-nfm/v1/subscriptions`. The body (`build_nf_status_subscription_body`, `nrf_collector.rs`) sets `reqNfType: "NWDAF"` and `reqNotifEvents: [NF_REGISTERED, NF_DEREGISTERED, NF_PROFILE_CHANGED]` and **omits** `subscrCond` so every NF matches (per code comments citing TS 29.510 §5.2.2.5). Every failure is non-fatal — logged and retried on the dispatcher tick (`maybe_renew_nrf_subscription`). At shutdown `unsubscribe_nf_status` deletes the subscription, and waits at most 2 s for the NRF.
 3. The NRF then POSTs `NotificationData` back to the callback. `parse_notification_data` (`nrf_collector.rs`) fail-closes on a missing mandatory `event`/`nfInstanceUri` (400) but ignores unknown fields, and extracts `nfProfile.load` (0–100) or a `profileChanges` `/load` add/replace/remove.
 4. `ingest_notification` (`nrf_collector.rs`) turns each observed load into an `NfLoadSample` with `cpu = load/100` via `AnalyticsEngine::ingest_nf_load`; `NF_DEREGISTERED` calls `remove_nf_instance`, so a departed NF's analytics go dark rather than serving stale numbers.
 
@@ -83,7 +83,7 @@ The marketing workflow shows gNBs streaming "UE measurements (RSRP, RSRQ, SINR)"
 
 `AnalyticsEngine::nf_load` (`analytics.rs`) is the entire "analytics engine." For a period in the past, or without a period for the last five minutes, it computes statistics: the average weighted with the time for which each value held, and the peak. For a period in the future it runs the active model up to the end of that period. The default model fits `y = a + b·x` by ordinary least squares to the last ≤5 values and gives the next one (clamped to [0,1]), with the coefficient of determination R² as `confidence`. That says how well the line fits the observed values, not how accurate a trained model is. A flat series yields `1.0`.
 
-`compute_event_infos` (`notification_dispatcher.rs`) shapes the result into the TS 29.520 `NfLoadLevelInformation` array: `nfType`, `nfInstanceId`, `nfLoadLevelAverage` and `nfLoadLevelpeak` as integers 0–100, `confidence` for a prediction only, and `nfStatus` as the object form (`statusRegistered`/`statusUnregistered`) only when an NRF profile is cached. There is no `nfCpuUsage`, as nothing measures it. No samples → an empty array, never a fabricated entry.
+`compute_event_infos` (`notification_dispatcher.rs`) shapes the result into the TS 29.520 `NfLoadLevelInformation` array: `nfType`, `nfInstanceId`, `nfLoadLevelAverage` and `nfLoadLevelpeak` as integers 0–100, `confidence` for a prediction only, and `nfStatus` when the NRF gave a status: the percentage of the period for `statusRegistered`, `statusUnregistered` (the NF was `SUSPENDED`) and `statusUndiscoverable`. Time in which the status was not known does not count, and a prediction has the status of now. There is no `nfCpuUsage`, as nothing measures it. No samples → an empty array, never a fabricated entry.
 
 ### Query path (Nnwdaf_AnalyticsInfo)
 
@@ -139,8 +139,9 @@ What the other demos use on the core side is not a learned model:
 
 ```text
 GET  /healthz                                          -> {"status":"ok"}
-POST /ndccf-datamanagement/v1/subscriptions            -> create subscription (notificURI, notifCorrId)
-GET|PUT|DELETE  …/subscriptions/{id}                   -> lookup / update / delete
+POST /ndccf-datamanagement/v1/analytics-subscriptions  -> subscribe to analytics (anaSub, anaNotifUri, anaNotifCorrId)
+POST /ndccf-datamanagement/v1/data-subscriptions       -> subscribe to data (dataSub, dataNotifUri, dataNotifCorrId)
+PUT|DELETE  …/{analytics,data}-subscriptions/{id}      -> update / delete
 POST /ndccf-datamanagement/v1/notify/dccf-data-notify/{token} -> producer data, fanned out by scope
 POST /ndccf-contextmanagement/v1/data-collection-profiles -> register what an NWDAF or ADRF holds
 PUT|DELETE  …/data-collection-profiles/{id}            -> update / deregister
@@ -150,9 +151,9 @@ The data flow on the `notify` route (#112, #1518):
 
 1. With the off-by-default `--coordination` switch (`DCCF_COORDINATION`, `dccf.coordination`), a consumer subscribe makes the DCCF subscribe once at the data source, with a tokenized notification URI pointing back at itself, and later consumers with an equal data specification reuse it (`coordination.rs`). A subscription no source accepts is refused. Without the switch the DCCF registers no service and answers 501.
 2. A producer POSTs to `/ndccf-datamanagement/v1/notify/dccf-data-notify/{token}`. A token that no producer subscription holds is 404 and nothing is sent, so a DCCF without coordination answers every notify this way.
-3. `dccf_context_fanout_for_token` (`context.rs`) returns that producer subscription's consumers whose scope matches the notification. The handler POSTs each one an `NnwdafDataManagementNotif` carrying its own `notifCorrId` (fire-and-forget `tokio::spawn`), then returns 204. A consumer that answers 404 loses its subscription.
+3. `dccf_context_fanout_for_token` (`context.rs`) returns that producer subscription's consumers whose scope matches the notification. The handler POSTs each one an `NdccfAnalyticsSubscriptionNotification` or an `NdccfDataSubscriptionNotification` carrying its own correlation ID (fire-and-forget `tokio::spawn`), then returns 204. A consumer that answers 404 loses its subscription.
 
-State lives in a process-wide `DccfContext` (`context.rs`): the subscription map (callback, `notifCorrId`, scope, owner), the producer subscriptions, and the collection profiles with their owners (`profiles.rs`). It is entirely in-memory and lost on restart.
+State lives in a process-wide `DccfContext` (`context.rs`): the subscription map (callback, correlation ID, scope, owner), the producer subscriptions, and the collection profiles with their owners (`profiles.rs`). It is entirely in-memory and lost on restart.
 
 **The load-bearing honesty point:** nothing in this repository consumes DCCF. A grep for the `Ndccf` service paths finds no client-side caller outside `nextgcore-dccfd` itself (the only other hits are the SBI type registry and a metrics service-name table in `nextgcore-metrics`). NWDAF's own load collector subscribes to the **NRF** directly (`nrf_collector.rs`), not through DCCF. So DCCF is a correct-looking broker with no in-repo producers or consumers — it is validated only by its own unit and OAuth2 strict-peer tests.
 

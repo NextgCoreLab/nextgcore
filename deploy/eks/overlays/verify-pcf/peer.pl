@@ -550,7 +550,7 @@ sub case_af_events {
 }
 
 sub case_ue_qos {
-    start("  policy:\n    ue_requested_5qis: [1]\n");
+    start("  policy:\n    ue_requested_5qis: [1]\n    home_plmns: [{ mcc: \"001\", mnc: \"01\" }]\n");
     my $at = sm_policy();
     my $asks = sub { my ($op, $five_qi, $rate, %more) = @_;
         my $r = ask('POST', "$at/update", { repPolicyCtrlReqTriggers => ['RES_MO_RE'], ueInitResReq => { ruleOp => $op, precedence => 90,

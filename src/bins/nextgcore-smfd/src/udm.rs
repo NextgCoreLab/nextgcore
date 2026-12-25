@@ -228,7 +228,7 @@ pub enum SmDataError {
     /// Not known: no UDM found, no answer, an error of the UDM, or an answer that cannot
     /// be read. Temporary, and no statement about the subscriber.
     Unavailable,
-    /// The UDM has no such subscriber, or no data of it (404).
+    /// The UDM has no such subscriber (404).
     NotFound,
     /// The operator bars packet services for the subscriber (#2973).
     Barred,
@@ -448,7 +448,15 @@ pub async fn fetch_sm_data(
             "[{supi}] Nudm_SDM_Get sm-data for DNN {dnn} returned status {}",
             response.status
         );
+        // The request names the DNN, and DATA_NOT_FOUND says that the subscriber has no
+        // data for it (#2786, TS 29.503 §5.2.2.2.5).
+        let cause = |body: &String| {
+            let problem = serde_json::from_str::<serde_json::Value>(body).ok()?;
+            Some(problem["cause"].as_str()?.to_string())
+        };
+        let cause = response.http.content.as_ref().and_then(cause);
         return Err(match response.status {
+            404 if cause.as_deref() == Some("DATA_NOT_FOUND") => SmDataError::DnnNotSubscribed,
             404 => SmDataError::NotFound,
             _ => SmDataError::Unavailable,
         });
